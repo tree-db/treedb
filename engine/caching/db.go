@@ -24150,6 +24150,16 @@ func (db *DB) parkVlogGenerationRewriteDeadlineWakeIfSuppressed(untilNS int64, c
 	return true
 }
 
+func (db *DB) vlogGenerationFollowUpCoalescePendingLen() int {
+	if db == nil {
+		return 0
+	}
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	n := len(db.vlogGenerationFollowUpCoalescePending)
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	return n
+}
+
 func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic bool) {
 	if db == nil || untilNS <= 0 || db.closeCh == nil || db.closing.Load() {
 		return
@@ -24241,12 +24251,20 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 		}
 		if len(rewriteQueue) == 0 {
 			if db.vlogGenerationFollowUpCoalesceRetryPending.Swap(false) {
-				db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				runOpts := vlogGenerationMaintenanceOptions{
 					bypassQuiet:           true,
 					skipRetainedPruneWait: true,
 					skipCheckpoint:        auto,
 					automatic:             auto,
-				})
+				}
+				db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts)
+				// A follow-up coalesce timeout clears remembered peers; run a
+				// single bounded confirmation pass if pass 1 recorded a group.
+				if !db.closing.Load() &&
+					db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+					db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts)
+				}
 			}
 			return
 		}
@@ -27225,6 +27243,13 @@ planned:
 				}
 			} else {
 				rewriteOpts.MaxSourceSegments = 0
+				if db.vlogGenerationRewriteDeadlineStreak.Load() > 0 {
+					baseCap := rewriteMaxSegments
+					if baseCap <= 1 {
+						baseCap = vlogGenerationRewriteDebtDrainMaxSegmentsEffective()
+					}
+					rewriteOpts.MaxSourceSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(baseCap)
+				}
 				rewriteOpts.MaxSourceBytes = maxSourceBytes
 				rewriteOpts.MinSegmentStaleRatio = db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				rewriteOpts.MinSegmentStaleBytes = vlogGenerationRewriteMinSegmentStaleBytes

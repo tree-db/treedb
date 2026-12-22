@@ -732,3 +732,61 @@ func TestVlogGenerationRewriteDeadline_FollowUpCoalesceShrinksAndWakes(t *testin
 		t.Fatal("expected coalesce deadline shrunk flag cleared after successful coalesce")
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_FollowUpCoalesceWakeConfirmsAndExecutesWithLoopDisabled(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	planSegs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 91, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+		{FileID: 92, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{91, 92},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 256,
+		},
+		rewriteResponse: backenddb.ValueLogRewriteStats{RecordsCopied: 2},
+	}
+	spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	db.valueLogRewriteMinSegmentAge = 0
+	// Ensure primary rewrite trigger is off so the wake executes the standalone
+	// follow-up coalesce path across both confirmation passes.
+	db.valueLogRewriteTriggerBytes = 1 << 40
+	db.valueLogRewriteTriggerRatioPPM = 0
+
+	wakeAt := time.Now().Add(40 * time.Millisecond).UnixNano()
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+	db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		_, calls := recorder.recordedRewrite()
+		if calls >= 1 && !db.vlogGenerationFollowUpCoalesceRetryPending.Load() && db.vlogGenerationRewriteDeadlineStreak.Load() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("follow-up coalesce wake did not confirm and execute: calls=%d pending=%v streak=%d peerLen=%d",
+				calls, db.vlogGenerationFollowUpCoalesceRetryPending.Load(),
+				db.vlogGenerationRewriteDeadlineStreak.Load(),
+				db.vlogGenerationFollowUpCoalescePendingLen())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

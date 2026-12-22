@@ -1199,16 +1199,30 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 
 	// Regular SQL via TreeDB/sql.
 	execSQL := c.rewriteCreateTableDefaultEngine(stmt)
-	parsed, parseErr := tdbsql.Parse(execSQL)
-	if parseErr != nil {
-		// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
-		if c.srv.mgr != nil {
-			return parseErr, nil
+	var (
+		classifyAST tdbsql.Stmt
+		isQuery     bool
+		tag         string
+		hasCount    bool
+	)
+	if c.srv.mgr != nil && c.sqlConn != nil {
+		if fastTag, ok := classifyNonReturningDML(execSQL); ok {
+			tag = fastTag
+			hasCount = true
 		}
 	}
+	if tag == "" {
+		parsed, parseErr := tdbsql.Parse(execSQL)
+		if parseErr != nil {
+			// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
+			if c.srv.mgr != nil {
+				return parseErr, nil
+			}
+		}
 
-	classifyAST := c.sqlPreparedTarget(parsed)
-	isQuery, tag, hasCount := classifyStmt(classifyAST, execSQL)
+		classifyAST = c.sqlPreparedTarget(parsed)
+		isQuery, tag, hasCount = classifyStmt(classifyAST, execSQL)
+	}
 	if isQuery {
 		rows, err := c.queryDB(ctx, execSQL)
 		if err != nil {
@@ -2257,6 +2271,15 @@ func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args 
 		c.txHasExecutedQuery = true
 	}
 	if tx := c.activeTx(); tx != nil {
+		// ps.stmt is prepared on the same pinned c.sqlConn that owns tx, so with
+		// TreeDB's driver it executes against activeTx using the pre-parsed AST
+		// instead of re-parsing ps.rewrittenSQL through tx.QueryContext.
+		if ps.stmt != nil && c.srv.mgr != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return ps.stmt.QueryContext(ctx, args...)
+		}
 		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
 	}
 	if ps.stmt != nil {
@@ -2271,6 +2294,14 @@ func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args [
 		c.txHasExecutedQuery = true
 	}
 	if tx := c.activeTx(); tx != nil {
+		// See queryPrepared: bypass tx.ExecContext's lexer scans and parseCache
+		// lookup by executing the pre-parsed ps.stmt on the pinned connection.
+		if ps.stmt != nil && c.srv.mgr != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return ps.stmt.ExecContext(ctx, args...)
+		}
 		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
 	}
 	if ps.stmt != nil {
@@ -3419,6 +3450,104 @@ done:
 }
 
 // --- AST & Schema Metadata Resolution ---
+
+// classifyNonReturningDML fast-classifies simple INSERT/UPDATE/DELETE statements
+// that do not contain RETURNING anywhere in the SQL text, avoiding a redundant
+// tdbsql.Parse call (and global parseCache mutex acquisition) in pgwire before
+// sql/driver.go parses and executes the statement.
+func classifyNonReturningDML(sqlStr string) (tag string, ok bool) {
+	i := 0
+	n := len(sqlStr)
+	for i < n {
+		c := sqlStr[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && sqlStr[i+1] == '-' {
+			i += 2
+			for i < n && sqlStr[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && sqlStr[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if sqlStr[i] == '*' && sqlStr[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", false
+			}
+			continue
+		}
+		break
+	}
+	start := i
+	for i < n {
+		c := sqlStr[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			i++
+			continue
+		}
+		break
+	}
+	word := sqlStr[start:i]
+	switch {
+	case len(word) == 6 && strings.EqualFold(word, "INSERT"):
+		tag = "INSERT 0 "
+	case len(word) == 6 && strings.EqualFold(word, "UPDATE"):
+		tag = "UPDATE "
+	case len(word) == 6 && strings.EqualFold(word, "DELETE"):
+		tag = "DELETE "
+	default:
+		return "", false
+	}
+	if containsFoldASCII(sqlStr[i:], "returning") {
+		return "", false
+	}
+	return tag, true
+}
+
+// containsFoldASCII reports whether s contains the lowercase ASCII substring needle,
+// matched case-insensitively with zero allocations.
+func containsFoldASCII(s, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	limit := len(s) - len(needle)
+	first := needle[0]
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(needle); j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
 
 func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, hasCount bool) {
 	switch s := ast.(type) {

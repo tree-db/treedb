@@ -904,9 +904,16 @@ func (w *Writer) pendingAppendBatchLimit(recLen int) int {
 	return limit
 }
 
-func (w *Writer) appendPendingRecord(record Record, keyLen uint16, valLen uint32) error {
+func (w *Writer) worldClosedErr() error {
 	if w != nil && w.world != nil && w.dstFile == nil {
 		return errors.New("commitlog: writer closed")
+	}
+	return nil
+}
+
+func (w *Writer) appendPendingRecord(record Record, keyLen uint16, valLen uint32) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
@@ -1274,8 +1281,8 @@ func syncDir(path string) (err error) {
 }
 
 func (w *Writer) Append(record Record) error {
-	if w != nil && w.world != nil && w.dstFile == nil {
-		return errors.New("commitlog: writer closed")
+	if err := w.worldClosedErr(); err != nil {
+		return err
 	}
 	if err := validateRecord(&record); err != nil {
 		return err
@@ -1346,8 +1353,8 @@ func (w *Writer) Append(record Record) error {
 }
 
 func (w *Writer) AppendBatch(records []Record) error {
-	if w != nil && w.world != nil && w.dstFile == nil {
-		return errors.New("commitlog: writer closed")
+	if err := w.worldClosedErr(); err != nil {
+		return err
 	}
 	if len(records) == 0 {
 		return nil
@@ -1553,6 +1560,9 @@ func (w *Writer) appendZeroInlineBatchIfCompact(records []Record, batchSeq uint6
 }
 
 func (w *Writer) AppendZeroInlineBatchFunc(count int, seq uint64, valueLen int, keyAt func(int) []byte) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if count == 0 {
 		return nil
 	}
@@ -1620,6 +1630,9 @@ func (w *Writer) AppendZeroInlineBatchFunc(count int, seq uint64, valueLen int, 
 }
 
 func (w *Writer) AppendCommand(env CommandEnvelope) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if env.Version == CommandFrameVersionV2 || env.DurabilityClass != 0 {
 		return w.AppendCommandV2(env)
 	}
@@ -1646,6 +1659,9 @@ func (w *Writer) AppendCommand(env CommandEnvelope) error {
 // fast-path escape hatch; specialized allocation-free V2 encoders may replace
 // it without changing the persisted contract.
 func (w *Writer) AppendCommandV2(env CommandEnvelope) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	plan, err := prepareCommandFrameV2Encoding(env)
 	if err != nil {
 		return err
@@ -2117,6 +2133,9 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 }
 
 func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op RawKVOperation) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if op.Op == RawKVOpSetMaterializedRID {
 		return ErrCommandWALUnsupportedVersion
 	}
@@ -2184,6 +2203,9 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 // AppendRawKVPointCommandDirectTrusted appends a public point Set/Delete command
 // whose key/value have already passed the public cached preflight.
 func (w *Writer) AppendRawKVPointCommandDirectTrusted(lsn, baseAppliedLSN uint64, op RawKVOp, key, value []byte) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if err := w.commandBufferError(); err != nil {
 		return err
 	}
@@ -2258,6 +2280,9 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 }
 
 func (w *Writer) AppendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64, payload []byte) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if err := validateRawKVBatchPayload(payload); err != nil {
 		return err
 	}
@@ -2268,6 +2293,9 @@ func (w *Writer) AppendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 // payload that the caller has already validated or constructed through the
 // RawKVBatchPayloadBuilder.
 func (w *Writer) AppendRawKVBatchPayloadCommandDirectTrusted(lsn, baseAppliedLSN uint64, payload []byte) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if err := w.commandBufferError(); err != nil {
 		return err
 	}
@@ -2316,6 +2344,9 @@ func (w *Writer) AppendRawKVBatchPayloadCommandDirectTrusted(lsn, baseAppliedLSN
 // from a replayable operation scanner without materializing the canonical
 // payload slice first.
 func (w *Writer) AppendRawKVBatchPayloadScanCommandDirectTrusted(lsn, baseAppliedLSN uint64, plan RawKVBatchPayloadPlan, scan RawKVBatchOperationScanner) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if err := w.commandBufferError(); err != nil {
 		return err
 	}
@@ -2371,6 +2402,9 @@ func (w *Writer) AppendRawKVBatchPayloadScanCommandDirectTrusted(lsn, baseApplie
 // AppendCommandPayloadDirectTrusted appends a canonical command payload whose
 // bytes were constructed by the matching payload encoder.
 func (w *Writer) AppendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, kind CommandKind, scope CommandScope, format PayloadFormat, payload []byte) error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if err := w.commandBufferError(); err != nil {
 		return err
 	}

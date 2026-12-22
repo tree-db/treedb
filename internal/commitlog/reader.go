@@ -111,6 +111,9 @@ func (r *Reader) StoreID() uint64 {
 // stream V2) in O(1) I/O and returns its authenticated StoreID (0 if unbound).
 // Corrupted StoreID headers fail deterministically with ErrCorrupt.
 func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
+	if opts.World != nil {
+		return 0, errors.New("commitlog: dst.World unsupported for ReadSegmentStoreID")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -177,6 +180,9 @@ func RebindSegmentStoreID(path string, newStoreID uint64, opts ...Options) error
 	var opt Options
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if opt.World != nil {
+		return errors.New("commitlog: dst.World unsupported for RebindSegmentStoreID")
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {

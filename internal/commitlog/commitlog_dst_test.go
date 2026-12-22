@@ -730,6 +730,10 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 				h.Failf("Close: %v", err)
 				return
 			}
+			if err := wr.AppendRawKVBatchPayloadCommandDirectTrusted(4, 3, p1); err == nil {
+				h.Failf("AppendRawKVBatchPayloadCommandDirectTrusted after Close succeeded unexpectedly")
+				return
+			}
 			if err := verifyCommandsUpTo(w, commitlogDSTPath, want[:3]); err != nil {
 				h.Failf("verify after Close: %v", err)
 				return
@@ -771,11 +775,12 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 	}
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		var (
-			mu   sync.Mutex
-			step int
-			b1   commitlogDSTBatch
-			b2   commitlogDSTBatch
-			b3   commitlogDSTBatch
+			mu            sync.Mutex
+			step          int
+			b1            commitlogDSTBatch
+			b2            commitlogDSTBatch
+			b3            commitlogDSTBatch
+			finalVerified bool
 		)
 		var host *dsttest.Host
 		host = h.Host("wal", func(w *dst.World) {
@@ -919,6 +924,9 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 						return
 					}
 				}
+				mu.Lock()
+				finalVerified = true
+				mu.Unlock()
 				h.Mark("rotated segments verified across power loss")
 			}
 		})
@@ -928,6 +936,15 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 			host.PowerOn()
 			w.Sleep(20 * time.Millisecond)
 			host.PowerOn()
+		})
+
+		h.Final("rotate-final-verified", func(w *dst.World) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !finalVerified {
+				return errors.New("final RotateTo recovery verification did not run")
+			}
+			return nil
 		})
 	})
 }
@@ -940,9 +957,10 @@ func TestCommitLog_DST_CompressedEncryptedRoundTrip(t *testing.T) {
 
 	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
 		var (
-			mu        sync.Mutex
-			bootCount int
-			want      []Record
+			mu            sync.Mutex
+			bootCount     int
+			want          []Record
+			finalVerified bool
 		)
 		var host *dsttest.Host
 		host = h.Host("wal", func(w *dst.World) {
@@ -1028,12 +1046,24 @@ func TestCommitLog_DST_CompressedEncryptedRoundTrip(t *testing.T) {
 				h.Failf("compressed+encrypted mismatch: %v", err)
 				return
 			}
+			mu.Lock()
+			finalVerified = true
+			mu.Unlock()
 			h.Mark("compressed+encrypted roundtrip verified")
 		})
 
 		h.Go(func(w *dst.World) {
 			w.Sleep(20 * time.Millisecond)
 			host.PowerOn()
+		})
+
+		h.Final("compressed-encrypted-final-verified", func(w *dst.World) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !finalVerified {
+				return errors.New("final compressed+encrypted recovery verification did not run")
+			}
+			return nil
 		})
 	})
 }

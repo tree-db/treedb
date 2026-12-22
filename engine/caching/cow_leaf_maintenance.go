@@ -88,12 +88,13 @@ type backendLeafGenerationDeletedPruner interface {
 }
 
 type privateCOWLeafPackBackoffState struct {
-	timeoutShift         atomic.Int32
-	singleGenCap         atomic.Bool
-	codecUpgradeDeferred atomic.Bool
-	deferredSealedGens   atomic.Int64
-	deferredSealedBytes  atomic.Int64
-	lastGCTimeoutLogNS   atomic.Int64
+	timeoutShift            atomic.Int32
+	singleGenCap            atomic.Bool
+	codecUpgradeDeferred    atomic.Bool
+	lastAttemptNoCandidates atomic.Bool
+	deferredSealedGens      atomic.Int64
+	deferredSealedBytes     atomic.Int64
+	lastGCTimeoutLogNS      atomic.Int64
 }
 
 var privateCOWLeafPackBackoffs sync.Map // map[weak.Pointer[DB]]*privateCOWLeafPackBackoffState
@@ -287,15 +288,37 @@ func (db *DB) privateCOWLeafPackInDebtMode() bool {
 		sealedBytes >= privateCOWLeafPackDebtBytes
 }
 
+func (db *DB) setPrivateCOWLeafPackLastAttemptNoCandidates(noCandidates bool) {
+	if noCandidates {
+		if st := db.ensurePrivateCOWLeafPackBackoffState(); st != nil {
+			st.lastAttemptNoCandidates.Store(true)
+		}
+		return
+	}
+	if st := db.privateCOWLeafPackBackoffState(); st != nil {
+		st.lastAttemptNoCandidates.Store(false)
+	}
+}
+
+func (db *DB) privateCOWLeafPackLastAttemptNoCandidates() bool {
+	st := db.privateCOWLeafPackBackoffState()
+	return st != nil && st.lastAttemptNoCandidates.Load()
+}
+
 func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations int, maxCopyBytes int64) {
+	sealedGenerations, sealedBytes, ok := db.privateCOWLeafPackSealedDebt()
+	return db.privateCOWLeafPackPolicyForDebt(sealedGenerations, sealedBytes, ok)
+}
+
+func (db *DB) privateCOWLeafPackPolicyForDebt(sealedGenerations int, sealedBytes int64, ok bool) (interval time.Duration, maxGenerations int, maxCopyBytes int64) {
 	interval = privateCOWLeafPackInterval
 	maxGenerations = privateCOWLeafPackGenerations
 	maxCopyBytes = privateCOWLeafPackCopyBytes
-	sealedGenerations, sealedBytes, ok := db.privateCOWLeafPackSealedDebt()
 	if !ok || (!db.vlogCodecUpgrade.leafPackDrainPending.Load() &&
 		sealedGenerations < privateCOWLeafPackDebtGenerations &&
 		sealedBytes < privateCOWLeafPackDebtBytes) {
 		db.resetPrivateCOWLeafPackDebtTimeout()
+		db.setPrivateCOWLeafPackLastAttemptNoCandidates(false)
 		return interval, maxGenerations, maxCopyBytes
 	}
 	maxGenerations = privateCOWLeafPackDebtGenerationsBatch
@@ -317,17 +340,19 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 	lastAttempt := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
 	lastSkipReason := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason)
 	lastDeleted := db.vlogGenerationLeafPackGCLastDeletedGenerations.Load()
+	indexVacuumPriority := db.indexVacuumPriorityActive()
+	lastAttemptNoCandidates := indexVacuumPriority && db.privateCOWLeafPackLastAttemptNoCandidates()
 	if !db.vlogGenerationLeafPackLastAttemptErrored.Load() &&
 		!codecUpgradeDeferred && (lastAttempt == 0 ||
-		lastSkipReason == "" ||
 		lastDeleted > 0 ||
-		(!db.indexVacuumPriorityActive() &&
-			(lastSkipReason == "plan_admission:no_candidates" ||
-				lastSkipReason == "plan_admission:too_few_generations")) ||
-		lastSkipReason == "write_burst" ||
-		lastSkipReason == "foreground_iterators" ||
-		lastSkipReason == "queue_pressure" ||
-		(timeoutShift > 0 && strings.Contains(lastSkipReason, context.DeadlineExceeded.Error()))) {
+		(!lastAttemptNoCandidates && (lastSkipReason == "" ||
+			(!indexVacuumPriority &&
+				(lastSkipReason == "plan_admission:no_candidates" ||
+					lastSkipReason == "plan_admission:too_few_generations")) ||
+			lastSkipReason == "write_burst" ||
+			lastSkipReason == "foreground_iterators" ||
+			lastSkipReason == "queue_pressure" ||
+			(timeoutShift > 0 && strings.Contains(lastSkipReason, context.DeadlineExceeded.Error()))))) {
 		interval = privateCOWLeafPackDebtInterval
 	}
 	return interval, maxGenerations, maxCopyBytes
@@ -358,6 +383,16 @@ func (db *DB) indexVacuumPriorityActive() bool {
 	return (*ptr)()
 }
 
+func (db *DB) privateCOWLeafPackEmergencyDebtForSealedGenerations(sealedGens int, ok bool) bool {
+	if db == nil {
+		return false
+	}
+	if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= privateCOWLeafPackEmergencyDebtBytes {
+		return true
+	}
+	return ok && sealedGens >= privateCOWLeafPackEmergencyDebtGenerations
+}
+
 func (db *DB) privateCOWLeafPackEmergencyDebtActive() bool {
 	if db == nil {
 		return false
@@ -374,21 +409,23 @@ func (db *DB) privateCOWLeafPackEmergencyDebtActive() bool {
 }
 
 func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) {
-	if db != nil && db.privateCOWLeafPackEmergencyDebtActive() {
-		return true, ""
-	}
+	var admission leafGenerationPackMaintenanceAdmission
 	if db != nil && db.indexVacuumPriorityActive() {
-		return false, "index_vacuum_priority"
-	}
-	admission := db.foregroundLeafPackAdmission(now)
-	if admission.allowed && db != nil {
-		if grace := privateCOWLeafPackWriteBurstGrace(); grace > 0 && !db.foregroundWriteQuietFor(now, grace) {
-			admission = leafGenerationPackMaintenanceAdmission{reason: "write_burst"}
-		} else if db.checkpointing.Load() || db.cowHasPendingFrozenCut() {
-			admission = leafGenerationPackMaintenanceAdmission{reason: "queue_pressure"}
+		admission = leafGenerationPackMaintenanceAdmission{reason: "index_vacuum_priority"}
+	} else {
+		admission = db.foregroundLeafPackAdmission(now)
+		if admission.allowed && db != nil {
+			if grace := privateCOWLeafPackWriteBurstGrace(); grace > 0 && !db.foregroundWriteQuietFor(now, grace) {
+				admission = leafGenerationPackMaintenanceAdmission{reason: "write_burst"}
+			} else if db.checkpointing.Load() || db.cowHasPendingFrozenCut() {
+				admission = leafGenerationPackMaintenanceAdmission{reason: "queue_pressure"}
+			}
 		}
 	}
 	if admission.allowed {
+		return true, ""
+	}
+	if db != nil && db.privateCOWLeafPackEmergencyDebtActive() {
 		return true, ""
 	}
 	return false, admission.reason
@@ -485,16 +522,23 @@ func (db *DB) privateCOWLeafPackCodecUpgradeCopyBytes(baseCopyBytes int64) int64
 // or retries until useful work appears. Both no-progress and failures back off.
 func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if !db.privateCOWLeafPackEnabled() || db.closing.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
-		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() ||
-		(db.indexVacuumPriorityActive() && !db.privateCOWLeafPackEmergencyDebtActive()) {
+		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() {
 		return false, nil
 	}
 	if paused, _ := vlogGenerationMaintenancePausedByFile(); paused {
 		db.vlogGenerationMaintenanceSkipPauseFile.Add(1)
 		return false, nil
 	}
-	interval, maxGenerations, maxCopyBytes := db.privateCOWLeafPackPolicy()
-	if last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load(); last != 0 && time.Since(time.Unix(0, last)) < interval {
+	last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
+	if last != 0 && time.Since(time.Unix(0, last)) < privateCOWLeafPackDebtInterval {
+		return false, nil
+	}
+	sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
+	interval, maxGenerations, maxCopyBytes := db.privateCOWLeafPackPolicyForDebt(sealedGenerations, sealedBytes, hasSealedDebt)
+	if last != 0 && time.Since(time.Unix(0, last)) < interval {
+		return false, nil
+	}
+	if db.indexVacuumPriorityActive() && !db.privateCOWLeafPackEmergencyDebtForSealedGenerations(sealedGenerations, hasSealedDebt) {
 		return false, nil
 	}
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
@@ -987,6 +1031,7 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			steppedDown := false
 			isOversizeSelectionSkip := strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring)
 			isNoCandidatePlanSkip := skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations"
+			db.setPrivateCOWLeafPackLastAttemptNoCandidates(isNoCandidatePlanSkip)
 			isCodecHiddenSkip := isNoCandidatePlanSkip || (strings.HasPrefix(skipReason, "selection:") && !isOversizeSelectionSkip)
 			sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
 			preserveCodecUpgradeDrain := isCodecHiddenSkip &&
@@ -1008,8 +1053,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			if !steppedDown && !preserveCodecUpgradeDrain {
 				db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 			}
+		} else {
+			db.setPrivateCOWLeafPackLastAttemptNoCandidates(false)
 		}
 	} else {
+		db.setPrivateCOWLeafPackLastAttemptNoCandidates(false)
 		if adaptiveDebtBackoff && !packTimedOut {
 			db.resetPrivateCOWLeafPackDebtTimeout()
 		}

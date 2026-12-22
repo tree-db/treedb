@@ -95,16 +95,23 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 			}
 
 			// When a fruitless plan returns no candidates while index vacuum priority is active,
-			// hold the slower 30s interval instead of re-planning every 3s.
+			// hold the slower 30s interval instead of re-planning every 3s, even after a GC or
+			// admission-only tick overwrites vlogGenerationLeafPackLastSkipReason.
 			cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
 			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 			cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+			cache.setPrivateCOWLeafPackLastAttemptNoCandidates(true)
 			cache.storeVlogGenerationLeafPackLastSkipReason("plan_admission:no_candidates")
-			interval, _, _ := cache.privateCOWLeafPackPolicy()
-			if interval != privateCOWLeafPackInterval {
+			if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
 				t.Fatalf("policy interval during index_vacuum_priority + no_candidates = %s, want %s",
 					interval, privateCOWLeafPackInterval)
 			}
+			cache.observeVlogGenerationLeafPackAdmissionSkip("foreground_iterators")
+			if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
+				t.Fatalf("policy interval after admission-skip overwrite = %s, want %s",
+					interval, privateCOWLeafPackInterval)
+			}
+			cache.setPrivateCOWLeafPackLastAttemptNoCandidates(false)
 		})
 	}
 }

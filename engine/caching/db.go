@@ -11141,6 +11141,7 @@ type DB struct {
 	vlogGenerationRewriteDeadlineStreak                          atomic.Uint64
 	vlogGenerationRewriteDeadlineBackoffUntilNS                  atomic.Int64
 	vlogGenerationRewriteDeadlineWakeUntilNS                     atomic.Int64
+	vlogGenerationRewriteDeadlineWakePendingUntilNS              atomic.Int64
 	vlogGenerationRewriteDeadlineWakeAutomatic                   atomic.Bool
 	vlogGenerationRewriteQueuePruneRuns                          atomic.Uint64
 	vlogGenerationRewriteQueuePruneIDs                           atomic.Uint64
@@ -24120,18 +24121,31 @@ func (db *DB) resetVlogGenerationRewriteDeadlineBackoff() {
 	db.vlogGenerationRewriteDeadlineStreak.Store(0)
 	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(0)
 	db.vlogGenerationRewriteDeadlineWakeUntilNS.Store(0)
+	db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(0)
 	db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(false)
+}
+
+func (db *DB) rearmPendingVlogGenerationRewriteDeadlineWake() {
+	if db == nil || db.closing.Load() {
+		return
+	}
+	pendingUntil := db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Swap(0)
+	if pendingUntil <= 0 || db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() != pendingUntil {
+		return
+	}
+	db.scheduleVlogGenerationRewriteDeadlineWake(pendingUntil, db.vlogGenerationRewriteDeadlineWakeAutomatic.Load())
 }
 
 func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic bool) {
 	if db == nil || untilNS <= 0 || db.closeCh == nil || db.closing.Load() {
 		return
 	}
-	if db.coalesceDeferredVectorBuildVlogMaintenance() {
-		return
-	}
 	if automatic {
 		db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(true)
+	}
+	if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
+		db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(untilNS)
+		return
 	}
 	if db.vlogGenerationRewriteDeadlineWakeUntilNS.Swap(untilNS) == untilNS {
 		return
@@ -24140,7 +24154,14 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 	go func(expectedUntilNS int64) {
 		defer db.wg.Done()
 		for {
-			if db.closing.Load() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+			if db.closing.Load() {
+				return
+			}
+			if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
+				if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == expectedUntilNS {
+					db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(expectedUntilNS)
+				}
+				db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0)
 				return
 			}
 			if db.vlogGenerationRewriteDeadlineWakeUntilNS.Load() != expectedUntilNS {
@@ -24162,11 +24183,18 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			}
 			timer.Stop()
 		}
+		if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
+			if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == expectedUntilNS {
+				db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(expectedUntilNS)
+			}
+			db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0)
+			return
+		}
 		if !db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0) {
 			return
 		}
 		auto := db.vlogGenerationRewriteDeadlineWakeAutomatic.Swap(false)
-		if db.closing.Load() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+		if db.closing.Load() {
 			return
 		}
 		if db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
@@ -25045,6 +25073,7 @@ func (db *DB) EndDeferredVectorBuildMaintenance(serviced bool) {
 		return
 	}
 	db.deferredVectorBuildVlogMaintenanceState.Store(deferredVectorBuildVlogMaintenanceInactive)
+	db.rearmPendingVlogGenerationRewriteDeadlineWake()
 	db.scheduleDeferredVectorBuildVlogMaintenanceDebt(serviced)
 }
 

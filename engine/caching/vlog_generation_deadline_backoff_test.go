@@ -475,3 +475,77 @@ func TestVlogGenerationRewriteDeadline_WakeResumesDueStageConfirmation(t *testin
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_RearmsWakeAfterVectorSuppressionEnds(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{71, 72},
+			SelectedBytesLive: 128,
+		},
+		rewriteErr: context.DeadlineExceeded,
+	}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue([]uint32{71, 72}); err != nil {
+		t.Fatalf("seed queue: %v", err)
+	}
+	if !db.BeginDeferredVectorBuildMaintenance() {
+		t.Fatal("BeginDeferredVectorBuildMaintenance failed")
+	}
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:            true,
+		skipCheckpoint:         true,
+		rewriteDebtDrain:       true,
+		deferredVectorFinalize: true,
+		debugSource:            "rewrite_queue_pending",
+		callerContext:          context.Background(),
+	})
+	if _, calls := recorder.recordedRewrite(); calls != 1 {
+		t.Fatalf("calls after suppressed deadline=%d want=1", calls)
+	}
+	if db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Load() == 0 {
+		t.Fatal("expected pending wake timestamp recorded while suppressed")
+	}
+	if db.vlogGenerationRewriteDeadlineWakeUntilNS.Load() != 0 {
+		t.Fatal("expected no active wake timer while suppressed")
+	}
+
+	// Shorten pending backoff and release suppression; wake must re-arm and resume automatically.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	recorder.mu.Lock()
+	recorder.rewriteErr = nil
+	recorder.mu.Unlock()
+	wakeAt := time.Now().Add(40 * time.Millisecond).UnixNano()
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
+	db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(wakeAt)
+	// Avoid racing an immediate checkpoint-kick from debt=true during release; isolate the re-armed wake.
+	db.deferredVectorBuildVlogMaintenanceDebt.Store(false)
+	db.EndDeferredVectorBuildMaintenance(false)
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		_, calls := recorder.recordedRewrite()
+		if calls >= 2 && db.vlogGenerationRewriteDeadlineStreak.Load() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("re-armed wake did not resume after suppression ended: calls=%d streak=%d active=%d pending=%d",
+				calls, db.vlogGenerationRewriteDeadlineStreak.Load(),
+				db.vlogGenerationRewriteDeadlineWakeUntilNS.Load(),
+				db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

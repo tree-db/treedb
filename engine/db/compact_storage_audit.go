@@ -756,11 +756,10 @@ func (db *DB) compactStorageIndexVacuumMetadataReport(snap *Snapshot) (IndexVacu
 	var freelistReclaimable uint64
 	if snap.idx.allocator != nil {
 		fs := snap.idx.allocator.Counters()
-		rf := snap.idx.allocator.ReuseFloorStats()
 		report.FreelistHead = fs.Head
 		report.FreelistPages = fs.Pages
 		report.FreelistFreeIDs = fs.FreeIDs
-		report.FreelistRetiredIDs = rf.RetiredIDs
+		report.FreelistRetiredIDs = fs.RetiredIDs
 		freelistReclaimable = fs.ReclaimablePages()
 		if gen := snap.idx.allocator.COWGenerationV1(); gen != nil {
 			if hw := gen.HighWater(); hw > report.TotalPages {

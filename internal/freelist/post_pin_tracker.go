@@ -461,7 +461,11 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 	if idx >= len(p.ring) {
 		idx = 0
 	}
-	for scanned := 0; scanned < maxScan && len(promote) < maxPromote && len(p.ring) > 0; {
+	scanLimit := len(p.ring)
+	if scanLimit > maxScan {
+		scanLimit = maxScan
+	}
+	for scanned := 0; scanned < scanLimit && len(promote) < maxPromote && len(p.ring) > 0; {
 		if idx >= len(p.ring) {
 			idx = 0
 		}

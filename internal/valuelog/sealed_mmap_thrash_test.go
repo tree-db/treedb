@@ -838,6 +838,67 @@ func TestSealedLazyMmap_DetachInvalidatesRetryAfterPreservesBlockedUntil(t *test
 	}
 }
 
+func TestSealedLazyMmap_CooldownOverflowHonorsPreLockBailout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	m, segs, clk := setupSealedThrashFixture(t, 2, 2, 4096, 1)
+	target := segs[0]
+	now := clk.now()
+
+	// Fill cooldown table with defaultSealedMmapMaxCooldownEntries active entries.
+	m.mu.Lock()
+	m.sealedMmapEvictMu.Lock()
+	m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry, defaultSealedMmapMaxCooldownEntries)
+	for i := 0; i < defaultSealedMmapMaxCooldownEntries; i++ {
+		id := uint32(100000 + i)
+		dummy := &File{ID: id}
+		m.files[id] = dummy
+		m.sealedMmapEvictCooldowns[id] = sealedMmapEvictCooldownEntry{
+			file:         dummy,
+			blockedUntil: now.Add(time.Minute),
+			countCap:     1,
+			bytesCap:     1 << 30,
+		}
+	}
+	m.sealedMmapEvictCooldownEnabled.Store(true)
+	m.sealedMmapEvictMu.Unlock()
+	m.noteSealedMmapRateLimitedLocked(target.file, now, 1, 1<<30, 2*time.Second)
+	m.sealedMmapEvictMu.RLock()
+	tableLen := len(m.sealedMmapEvictCooldowns)
+	m.sealedMmapEvictMu.RUnlock()
+	// Clean dummy entries so Manager.Close only sees real fixtures.
+	for i := 0; i < defaultSealedMmapMaxCooldownEntries; i++ {
+		delete(m.files, uint32(100000+i))
+	}
+	m.mu.Unlock()
+
+	if tableLen != defaultSealedMmapMaxCooldownEntries {
+		t.Fatalf("cooldown table grew past cap: got %d want %d", tableLen, defaultSealedMmapMaxCooldownEntries)
+	}
+	if !m.isSealedMmapEvictCooldownActiveTry(target.file, now) {
+		t.Fatalf("expected overflow retry deadline to trigger pre-lock bailout")
+	}
+
+	_, _, skipsBefore, _ := m.SealedMmapEvictionStats()
+	if _, err := target.file.ReadAppend(target.ptr, false, nil); err != nil {
+		t.Fatalf("overflow ReadAppend: %v", err)
+	}
+	_, _, skipsAfter, _ := m.SealedMmapEvictionStats()
+	if skipsAfter != skipsBefore+1 {
+		t.Fatalf("expected pre-lock bailout skip on overflow retry, skips %d -> %d", skipsBefore, skipsAfter)
+	}
+	if data, _ := target.file.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("expected overflowed target to fall back to ReadAt without mapping")
+	}
+
+	// Advancing past overflow retry deadline clears the skip.
+	clk.advance(3 * time.Second)
+	if m.isSealedMmapEvictCooldownActiveTry(target.file, clk.now()) {
+		t.Fatalf("expected overflow retry deadline expired after 3s")
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")

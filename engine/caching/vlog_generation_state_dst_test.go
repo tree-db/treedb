@@ -3,6 +3,7 @@
 package caching
 
 import (
+	"os"
 	"reflect"
 	"sync"
 	"testing"
@@ -43,10 +44,10 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 		const statePath = "db/vlog_gen_state.json"
 
 		var (
-			mu      sync.Mutex
-			states  []valueLogGenerationStateFile
-			lastAck *valueLogGenerationStateFile
-			runs    int
+			mu         sync.Mutex
+			states     []valueLogGenerationStateFile
+			lastAckIdx = -1
+			runs       int
 		)
 
 		h.Host("node", func(w *dst.World) {
@@ -70,14 +71,14 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 				}
 				for _, s := range seq {
 					mu.Lock()
+					idx := len(states)
 					states = append(states, s)
 					mu.Unlock()
 					if err := saveValueLogGenerationStateWithWorld(w, statePath, s); err != nil {
 						return
 					}
-					cp := s
 					mu.Lock()
-					lastAck = &cp
+					lastAckIdx = idx
 					mu.Unlock()
 					h.Mark("genstate acked")
 					w.Sleep(10 * time.Millisecond)
@@ -93,17 +94,47 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			// Empty state is also allowed before the first acknowledged write.
-			if lastAck == nil && len(got.RewriteSourceFileIDs) == 0 {
+			if lastAckIdx < 0 && reflect.DeepEqual(got, valueLogGenerationStateFile{}) {
 				return
 			}
-			for _, candidate := range states {
+			start := 0
+			if lastAckIdx >= 0 {
+				start = lastAckIdx
+			}
+			for _, candidate := range states[start:] {
 				if reflect.DeepEqual(got, candidate) {
 					return
 				}
 			}
-			h.Failf("recovered vlog gen state does not match any written state: got=%+v", got)
+			h.Failf("recovered vlog gen state is older than lastAckIdx=%d or unknown: got=%+v", lastAckIdx, got)
 		})
 	})
+}
+
+func TestValueLogGenState_DeterministicValidAndMalformedJSON(t *testing.T) {
+	dir := t.TempDir()
+	p := cachingWorldJoin(nil, dir, "vlog_gen_state.json")
+	want := valueLogGenerationStateFile{RewriteSourceFileIDs: []string{"77", "88"}}
+	if err := saveValueLogGenerationState(p, want); err != nil {
+		t.Fatalf("save valid genstate: %v", err)
+	}
+	got, err := loadValueLogGenerationState(p)
+	if err != nil {
+		t.Fatalf("load valid genstate: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("valid genstate mismatch: got=%+v want=%+v", got, want)
+	}
+	if err := os.WriteFile(p, []byte(`{"rewrite_source_file_ids":[`), 0o600); err != nil {
+		t.Fatalf("write malformed genstate: %v", err)
+	}
+	gotMalformed, err := loadValueLogGenerationState(p)
+	if err != nil {
+		t.Fatalf("expected malformed genstate to return nil err, got %v", err)
+	}
+	if !reflect.DeepEqual(gotMalformed, valueLogGenerationStateFile{}) {
+		t.Fatalf("expected zero genstate on malformed JSON, got %+v", gotMalformed)
+	}
 }
 
 func TestValueLogGenState_DST_DiskErrorsAndCorruptTolerance(t *testing.T) {

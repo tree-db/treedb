@@ -222,10 +222,15 @@ func saveValueLogGenerationStateWithWorld(w *dstWorld, path string, raw valueLog
 	}
 	if len(raw.RewriteSourceFileIDs) == 0 && len(raw.RewriteDebtLedger) == 0 && len(raw.RewriteDebtChunks) == 0 && len(raw.RewriteHistory) == 0 && len(raw.RewritePenalties) == 0 {
 		if err := cachingRemoveW(w, path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
-			return err
+			if w != nil {
+				// Retry after a prior Remove succeeded with a failed SyncDir
+				// must still sync the parent directory before returning nil.
+				return cachingSyncDirW(w, cachingWorldDir(w, path))
+			}
+			return nil
 		}
 		if w != nil {
 			return cachingSyncDirW(w, cachingWorldDir(w, path))

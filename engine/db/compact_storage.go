@@ -2419,8 +2419,10 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 			opts.ValueLogRewriteMinSegmentStaleBytes == 0 &&
 			(opts.ValueLogRewriteMaxSegmentBytes == 0 || opts.ValueLogRewriteMaxSegmentBytes > compactStorageFullConsolidateSmallValueLogMinCapBytes) {
 			consolidateSmallMaxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
-			if opts.ValueLogRewriteMaxSegmentBytes > 0 && consolidateSmallMaxBytes >= opts.ValueLogRewriteMaxSegmentBytes {
-				consolidateSmallMaxBytes = opts.ValueLogRewriteMaxSegmentBytes - 1
+			if opts.ValueLogRewriteMaxSegmentBytes > 0 {
+				if half := opts.ValueLogRewriteMaxSegmentBytes / 2; half < consolidateSmallMaxBytes {
+					consolidateSmallMaxBytes = half
+				}
 			}
 			consolidateSmallMinCount = compactStorageFullConsolidateSmallValueLogMinCount
 			consolidateSmallStandaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount

@@ -4276,7 +4276,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				continue
 			}
 			if _, ok := active[id]; ok {
-				if opts.coalesceWritableFileIDs != nil && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 {
+				if liveByID != nil && opts.coalesceWritableFileIDs != nil && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 {
 					if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
 						if _, isWritable := opts.coalesceWritableFileIDs[id]; !isWritable {
 							sealedSingletonSpill = true
@@ -6792,6 +6792,12 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 	}
 	retirementCandidates := make([]uint32, 0, len(oldValueIDs)+len(newValueIDs))
+	var writableForRetire map[uint32]struct{}
+	var reservedForRetire []uint32
+	if allowActiveSkip && db.valueLogManager != nil {
+		writableForRetire = db.currentWritableFileIDSet()
+		reservedForRetire = db.valueLogManager.ReservedRewriteLanes()
+	}
 	addRetirementCandidate := func(id uint32, existedBefore bool) {
 		// Remote segments are immutable external storage and must NEVER be
 		// marked zombie or passed to local deletion/os.Remove.
@@ -6807,10 +6813,22 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		// When active-segment skipping is enabled, avoid marking currently
 		// active pre-existing segments zombie. Concurrent writers may still be
 		// appending records whose pointers are not yet visible in the backend
-		// index.
+		// index. Sealed (non-writable) rewrite-lane sources are allowed through
+		// observed-source GC revalidation so coalesced singleton spill lanes
+		// can be reclaimed.
 		if existedBefore && allowActiveSkip {
 			if _, ok := activeIDs[id]; ok {
-				return
+				allowSealedRewriteSource := false
+				if writableForRetire != nil {
+					if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, reservedForRetire) {
+						if _, isWritable := writableForRetire[id]; !isWritable {
+							allowSealedRewriteSource = true
+						}
+					}
+				}
+				if !allowSealedRewriteSource {
+					return
+				}
 			}
 		}
 		retirementCandidates = append(retirementCandidates, id)

@@ -135,6 +135,21 @@ func TestSelectRewriteSourceSegments_CoalescesSingleFileSpilledRewriteLanes(t *t
 		t.Fatalf("expected 0 selected when only 1 sealed singleton lane remains, got %v", selWritable)
 	}
 
+	// Age-only rewrites (liveByID == nil) must NOT admit a sealed singleton
+	// spill lane without a peer or live-byte estimate.
+	opts.coalesceWritableFileIDs = map[uint32]struct{}{}
+	selAgeOnly, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), opts, files, singletonActive, nil, false, sizes,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodecWithSizes(age-only): %v", err)
+	}
+	for _, skip := range []uint32{l125, l126, l127} {
+		if _, ok := selAgeOnly[skip]; ok {
+			t.Fatalf("age-only rewrite unexpectedly selected singleton spill lane %d in %v", skip, selAgeOnly)
+		}
+	}
+
 	// Verify HasSmallRewriteLaneCoalesceCandidates also sees unreserved
 	// singleton lanes 125 and 126 (1 sealed file per lane) even when lane 253
 	// is reserved.
@@ -165,13 +180,13 @@ func TestCompactStorageFullSmallPrimaryConsolidationCeiling4MiB(t *testing.T) {
 	if compactStorageFullConsolidateSmallValueLogMaxBytes != 4<<20 {
 		t.Fatalf("compactStorageFullConsolidateSmallValueLogMaxBytes=%d want %d", compactStorageFullConsolidateSmallValueLogMaxBytes, int64(4<<20))
 	}
-	// Explicit output caps in (1 MiB, 4 MiB] must still consolidate segments
-	// strictly smaller than the cap.
+	// Explicit output caps in (1 MiB, 4 MiB] clamp small-primary consolidation
+	// to MaxSegmentBytes/2 so at least two segments can merge into one output.
 	cappedOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{
 		Mode:                           CompactStorageFull,
 		ValueLogRewriteMaxSegmentBytes: 2 << 20,
 	}), nil)
-	if got, want := cappedOpts.consolidateSmallPrimarySegmentsMaxBytes, int64((2<<20)-1); got != want {
+	if got, want := cappedOpts.consolidateSmallPrimarySegmentsMaxBytes, int64(1<<20); got != want {
 		t.Fatalf("2 MiB cap consolidateSmallPrimarySegmentsMaxBytes=%d want %d", got, want)
 	}
 	id := func(seq uint32) uint32 {

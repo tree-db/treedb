@@ -368,6 +368,7 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 			segOpts := opts
 			segOpts.CodecUpgradeToZSTD = false
 			segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+			segOpts.coalesceWritableFileIDs = db.currentWritableFileIDSet()
 			segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
 			segOpts.coalesceSkipGroups, segOpts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 			segOpts.coalesceCopyBytesByID = copyByFile

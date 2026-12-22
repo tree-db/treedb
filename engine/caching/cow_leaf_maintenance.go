@@ -463,6 +463,31 @@ func (db *DB) privateCOWLeafPackEmergencyDebtActiveForProbe(now time.Time, rateL
 	return false
 }
 
+func (db *DB) privateCOWLeafPackKnownMinCooldown(indexVacuumPriority bool) time.Duration {
+	if db == nil {
+		return privateCOWLeafPackDebtInterval
+	}
+	if db.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		return privateCOWLeafPackInterval
+	}
+	if db.vlogGenerationLeafPackGCLastDeletedGenerations.Load() == 0 {
+		outcome := db.privateCOWLeafPackLastAttemptOutcome()
+		if indexVacuumPriority && outcome == privateCOWLeafPackOutcomeNoCandidates {
+			return privateCOWLeafPackInterval
+		}
+		if outcome == privateCOWLeafPackOutcomeBackoff {
+			lastSkipReason := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason)
+			if isPrivateCOWLeafPackAdmissionSkipReason(lastSkipReason) ||
+				(lastSkipReason != "" &&
+					lastSkipReason != "plan_admission:no_candidates" &&
+					lastSkipReason != "plan_admission:too_few_generations") {
+				return privateCOWLeafPackInterval
+			}
+		}
+	}
+	return privateCOWLeafPackDebtInterval
+}
+
 func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) {
 	var admission leafGenerationPackMaintenanceAdmission
 	if db != nil && db.indexVacuumPriorityActive() {
@@ -486,14 +511,7 @@ func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) 
 		// backoff window. An O(1) manifest-published sealed-generation counter
 		// belongs in engine/db as a follow-up outside this engine/caching fix.
 		if last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load(); last != 0 {
-			minWait := privateCOWLeafPackDebtInterval
-			outcome := db.privateCOWLeafPackLastAttemptOutcome()
-			if db.vlogGenerationLeafPackLastAttemptErrored.Load() ||
-				(db.vlogGenerationLeafPackGCLastDeletedGenerations.Load() == 0 &&
-					(outcome == privateCOWLeafPackOutcomeBackoff ||
-						(admission.reason == "index_vacuum_priority" && outcome == privateCOWLeafPackOutcomeNoCandidates))) {
-				minWait = privateCOWLeafPackInterval
-			}
+			minWait := db.privateCOWLeafPackKnownMinCooldown(admission.reason == "index_vacuum_priority")
 			if now.Sub(time.Unix(0, last)) < minWait {
 				return false, admission.reason
 			}
@@ -603,8 +621,11 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 		db.vlogGenerationMaintenanceSkipPauseFile.Add(1)
 		return false, nil
 	}
+	// Reject known 3s/30s cooldowns from atomic retry state before acquiring
+	// vlogGenerationMaintenanceActive or flushMu so foreground flushes and
+	// checkpoints never contend with a slice that will immediately back off.
 	last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
-	if last != 0 && time.Since(time.Unix(0, last)) < privateCOWLeafPackDebtInterval {
+	if last != 0 && time.Since(time.Unix(0, last)) < db.privateCOWLeafPackKnownMinCooldown(db.indexVacuumPriorityActive()) {
 		return false, nil
 	}
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {

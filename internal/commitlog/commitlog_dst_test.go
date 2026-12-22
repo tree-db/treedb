@@ -385,6 +385,7 @@ func TestCommitLog_DST_PlantedBugMissingSync(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			bootCount   int
+			baseline    commitlogDSTBatch
 			flushedOnly int
 		)
 		var host *dsttest.Host
@@ -395,15 +396,35 @@ func TestCommitLog_DST_PlantedBugMissingSync(t *testing.T) {
 			mu.Unlock()
 
 			if !isRecovery {
-				_ = w.FS().MkdirAll(commitlogDSTDir, 0o700)
-				_ = dst.SyncDir(w.FS(), ".")
+				if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+					h.Failf("mkdir: %v", err)
+					return
+				}
+				if err := dst.SyncDir(w.FS(), "."); err != nil {
+					h.Failf("sync root: %v", err)
+					return
+				}
 				wr, err := NewWriterWithOptions(commitlogDSTPath, Options{World: w})
 				if err != nil {
 					h.Failf("open writer: %v", err)
 					return
 				}
-				// Write and Flush WITHOUT Sync (planted bug!).
-				for seq := uint64(1); seq <= 5; seq++ {
+				// Write and Sync 1 baseline batch (must survive power loss).
+				base := makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
+				if err := wr.AppendBatch(base.records); err != nil {
+					h.Failf("baseline append: %v", err)
+					return
+				}
+				if err := wr.Sync(); err != nil {
+					h.Failf("baseline sync: %v", err)
+					return
+				}
+				mu.Lock()
+				baseline = base
+				mu.Unlock()
+
+				// Write and Flush 5 suffix batches WITHOUT Sync (planted bug!).
+				for seq := uint64(2); seq <= 6; seq++ {
 					batch := makeCommitlogDSTBatch(h.Seed(), seq, w.Rand())
 					if err := wr.AppendBatch(batch.records); err != nil {
 						h.Failf("append: %v", err)
@@ -422,11 +443,24 @@ func TestCommitLog_DST_PlantedBugMissingSync(t *testing.T) {
 				return
 			}
 
-			got, _ := readAllCommitlogDSTBatches(w, commitlogDSTPath)
+			got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				h.Failf("unexpected recovery error: %v", readErr)
+				return
+			}
 			mu.Lock()
-			want := flushedOnly
+			base := baseline
+			wantSuffix := flushedOnly
 			mu.Unlock()
-			if len(got) < want {
+			if len(got) < 1 {
+				h.Failf("lost synced baseline batch after power loss")
+				return
+			}
+			if err := commitlogRecordsEqual(got[0], base.records); err != nil {
+				h.Failf("baseline batch corrupted: %v", err)
+				return
+			}
+			if errors.Is(readErr, io.EOF) && len(got) < 1+wantSuffix {
 				caught()
 			}
 		})
@@ -434,6 +468,94 @@ func TestCommitLog_DST_PlantedBugMissingSync(t *testing.T) {
 		h.Go(func(w *dst.World) {
 			w.Sleep(50 * time.Millisecond)
 			host.PowerOn()
+		})
+	})
+}
+
+type failAfterHeaderDSTFile struct {
+	dst.File
+	writes int
+	err    error
+}
+
+func (f *failAfterHeaderDSTFile) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes >= 2 {
+		return 0, f.err
+	}
+	return f.File.Write(p)
+}
+
+// Regression test for PR #922 gpt-6.2-sol P2: a failed payload write after a
+// successful header write in writev on a World writer must poison and truncate
+// back to the last complete frame so subsequent calls cannot ack past it.
+func TestCommitLog_DST_PartialWritevPoisonsAndTruncates(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 5}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{World: w, BufferSize: 64 << 10})
+			if err != nil {
+				h.Failf("open writer: %v", err)
+				return
+			}
+			b1 := makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
+			if err := wr.AppendBatch(b1.records); err != nil {
+				_ = wr.Close()
+				h.Failf("append b1: %v", err)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				_ = wr.Close()
+				h.Failf("sync b1: %v", err)
+				return
+			}
+			goodSize := wr.size
+
+			// Inject failure on the 2nd Write (payload after header).
+			injected := errors.New("injected payload write error")
+			faulty := &failAfterHeaderDSTFile{File: wr.dstFile, err: injected}
+			wr.dstFile = faulty
+			wr.fileSink.dstFile = faulty
+
+			err = wr.writev([][]byte{[]byte("hdr-1234"), []byte("payload-5678")})
+			if !errors.Is(err, injected) {
+				_ = wr.Close()
+				h.Failf("writev err = %v, want injected %v", err, injected)
+				return
+			}
+			// Subsequent Sync must remain poisoned.
+			if syncErr := wr.Sync(); !errors.Is(syncErr, injected) {
+				_ = wr.Close()
+				h.Failf("Sync after partial writev err = %v, want %v", syncErr, injected)
+				return
+			}
+			// Restore real file handle so Close cleanly flushes/closes without double-failing.
+			wr.dstFile = faulty.File
+			wr.fileSink.dstFile = faulty.File
+			_ = wr.Close()
+
+			info, statErr := w.FS().Stat(commitlogDSTPath)
+			if statErr != nil {
+				h.Failf("stat: %v", statErr)
+				return
+			}
+			if info.Size() != goodSize {
+				h.Failf("file size after partial writev = %d, want truncated %d", info.Size(), goodSize)
+				return
+			}
+			got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				h.Failf("read after partial writev: %v", readErr)
+				return
+			}
+			if len(got) != 1 || commitlogRecordsEqual(got[0], b1.records) != nil {
+				h.Failf("expected exact b1 after truncate, got %d batches", len(got))
+				return
+			}
+			h.Mark("partial writev poisoned and truncated")
 		})
 	})
 }

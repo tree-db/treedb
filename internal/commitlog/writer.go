@@ -631,8 +631,16 @@ func (w *Writer) observeWriteSyscalls(calls, bytes uint64, elapsed time.Duration
 
 func (w *Writer) writev(parts [][]byte) error {
 	if w.fixed != nil || w.dstFile != nil {
+		if w.dstFile != nil {
+			if err := w.commandBufferError(); err != nil {
+				return err
+			}
+		}
 		for _, p := range parts {
 			if err := w.writeFull(p); err != nil {
+				if w.dstFile != nil {
+					return w.poisonCommandBuffer(err)
+				}
 				return err
 			}
 		}

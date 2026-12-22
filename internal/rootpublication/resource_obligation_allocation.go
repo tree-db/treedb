@@ -305,6 +305,53 @@ type ownedObligationRef struct {
 	obligation StableLogicalObligation
 }
 
+// ownedObligationRefScratch holds a temporary slice of ownedObligationRef whose
+// backing array capacity is admitted through owner before allocation and
+// released on close.
+type ownedObligationRefScratch struct {
+	owner *retainedalloc.Owner
+	alloc *resourceAllocation
+	refs  []ownedObligationRef
+}
+
+func (s *ownedObligationRefScratch) append(ref ownedObligationRef) error {
+	if len(s.refs) == cap(s.refs) {
+		nextCap := cap(s.refs) * 2
+		if nextCap == 0 {
+			nextCap = 16
+		}
+		if nextCap < cap(s.refs) || uint64(nextCap) > ^uint64(0)/uint64(unsafe.Sizeof(ownedObligationRef{})) {
+			return retainedalloc.ErrCapacity
+		}
+		nextAlloc, err := newResourceAllocation(s.owner, retainedalloc.AllocationCharge(uint64(nextCap)*uint64(unsafe.Sizeof(ownedObligationRef{}))))
+		if err != nil {
+			return err
+		}
+		next := make([]ownedObligationRef, len(s.refs), nextCap)
+		copy(next, s.refs)
+		if s.alloc != nil {
+			if s.alloc.drop() {
+				s.alloc.refund()
+			}
+		}
+		s.alloc = nextAlloc
+		s.refs = next
+	}
+	s.refs = append(s.refs, ref)
+	return nil
+}
+
+func (s *ownedObligationRefScratch) close() {
+	if s.alloc != nil {
+		clear(s.refs)
+		s.refs = nil
+		if s.alloc.drop() {
+			s.alloc.refund()
+		}
+		s.alloc = nil
+	}
+}
+
 func ownedObligationRefKeyLess(a, b stableLogicalObligationIndex) bool {
 	return stableLogicalObligationIndexLess(a, b)
 }

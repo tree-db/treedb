@@ -284,7 +284,8 @@ func mergeOwnedResourceMembership(target **stableLogicalObligationIndexNode, sou
 	if owner == nil {
 		return 0, 0, ErrResourceOwnership
 	}
-	var refs []ownedObligationRef
+	scratch := ownedObligationRefScratch{owner: owner}
+	defer scratch.close()
 	var collectErr error
 	var collect func(*stableLogicalObligationIndexNode) bool
 	collect = func(n *stableLogicalObligationIndexNode) bool {
@@ -303,21 +304,24 @@ func mergeOwnedResourceMembership(target **stableLogicalObligationIndexNode, sou
 			collectErr = ErrResourceOwnership
 			return false
 		}
-		refs = append(refs, ownedObligationRef{
+		if err := scratch.append(ownedObligationRef{
 			backing:    n.backing,
 			ordinal:    ordinal,
 			key:        n.key,
 			obligation: n.obligation,
-		})
+		}); err != nil {
+			collectErr = err
+			return false
+		}
 		return collect(n.right)
 	}
 	if !collect(source) {
 		return 0, 0, collectErr
 	}
-	if len(refs) == 0 {
+	if len(scratch.refs) == 0 {
 		return 0, 0, nil
 	}
-	next, added, err := insertOwnedResourceObligationIndexSortedBatch(*target, refs, owner)
+	next, added, err := insertOwnedResourceObligationIndexSortedBatch(*target, scratch.refs, owner)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -325,7 +329,7 @@ func mergeOwnedResourceMembership(target **stableLogicalObligationIndexNode, sou
 		releaseOwnedResourceObligationIndex(*target)
 		*target = next
 	}
-	return len(refs), added, nil
+	return len(scratch.refs), added, nil
 }
 
 func completeOwnedResourceKindMerge(target, incoming, merged *resourceKindBacking) {

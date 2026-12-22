@@ -356,7 +356,8 @@ func cloneOwnedDirectoryRemovingEntryV2(entry *stableResourceEntry, records []ow
 	if filterPending {
 		// Only producer deltas are in this index. Reuse their original
 		// admitted arrays; persisted directory history is never rebuilt.
-		var refs []ownedObligationRef
+		scratch := ownedObligationRefScratch{owner: owner}
+		defer scratch.close()
 		var copyPending func(*stableLogicalObligationIndexNode) error
 		copyPending = func(n *stableLogicalObligationIndexNode) error {
 			if n == nil {
@@ -373,20 +374,22 @@ func cloneOwnedDirectoryRemovingEntryV2(entry *stableResourceEntry, records []ow
 				if !ok {
 					return ErrUnresolvedResource
 				}
-				refs = append(refs, ownedObligationRef{
+				if err := scratch.append(ownedObligationRef{
 					backing:    n.backing,
 					ordinal:    i,
 					key:        n.key,
 					obligation: n.obligation,
-				})
+				}); err != nil {
+					return err
+				}
 			}
 			return copyPending(n.right)
 		}
 		if err := copyPending(entry.outgoing.index); err != nil {
 			return nil, err
 		}
-		if len(refs) > 0 {
-			index, err := buildOwnedResourceObligationIndexFromRefs(refs, owner)
+		if len(scratch.refs) > 0 {
+			index, err := buildOwnedResourceObligationIndexFromRefs(scratch.refs, owner)
 			if err != nil {
 				return nil, err
 			}

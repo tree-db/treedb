@@ -91,17 +91,12 @@ func newOwnedResourceDirectoryEntry(owner *retainedalloc.Owner, token *StableRes
 		return fail(ErrResourceOwnership)
 	}
 	out.obligations = token.obligationBacking
-	if out.obligations != nil {
-		for i := range out.obligations.values {
-			next, e := insertOwnedResourceObligationIndex(out.index, out.obligations, i, owner)
-			if e != nil {
-				return fail(e)
-			}
-			if next != out.index {
-				releaseOwnedResourceObligationIndex(out.index)
-				out.index = next
-			}
+	if out.obligations != nil && len(out.obligations.values) > 0 {
+		idx, e := buildOwnedResourceObligationIndex(out.obligations, owner)
+		if e != nil {
+			return fail(e)
 		}
+		out.index = idx
 	}
 	entry.logicalLane, entry.resourceID, entry.diagnosticPath = token.logicalLane, token.resourceID, token.diagnosticPath
 	entry.reachability = out.fields

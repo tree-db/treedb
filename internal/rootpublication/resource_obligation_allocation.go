@@ -227,6 +227,77 @@ func insertOwnedResourceObligationIndex(root *stableLogicalObligationIndexNode, 
 	return next, nil
 }
 
+// buildOwnedResourceObligationIndex constructs a fresh unshared treap from all
+// values in backing without path-cloning intermediate nodes. Each unique node
+// is allocated and retained exactly once (O(N) allocations instead of O(N log N)).
+// Ownership is transferred to the caller only on success; on error all newly
+// allocated nodes are released.
+func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, error) {
+	if owner == nil || backing == nil || backing.allocation == nil || backing.allocation.owner != owner {
+		return nil, ErrResourceOwnership
+	}
+	var root *stableLogicalObligationIndexNode
+	var insertMut func(node *stableLogicalObligationIndexNode, key stableLogicalObligationIndex, value StableLogicalObligation) (*stableLogicalObligationIndexNode, error)
+	insertMut = func(node *stableLogicalObligationIndexNode, key stableLogicalObligationIndex, value StableLogicalObligation) (*stableLogicalObligationIndexNode, error) {
+		if node == nil {
+			allocation, err := newResourceAllocation(owner, retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(stableLogicalObligationIndexNode{}))))
+			if err != nil {
+				return nil, err
+			}
+			if !backing.retain() {
+				_ = releaseResourceMetadataV6(allocation, &stableLogicalObligationIndexNode{allocation: allocation})
+				return nil, ErrResourceOwnership
+			}
+			return &stableLogicalObligationIndexNode{
+				allocation: allocation,
+				backing:    backing,
+				key:        key,
+				obligation: value,
+				priority:   stableLogicalObligationPriority(key),
+			}, nil
+		}
+		if node.key == key {
+			if node.obligation != value {
+				return nil, ErrResourceConflict
+			}
+			return node, nil
+		}
+		if stableLogicalObligationIndexLess(key, node.key) {
+			child, err := insertMut(node.left, key, value)
+			if err != nil {
+				return nil, err
+			}
+			node.left = child
+			if child.priority < node.priority {
+				node.left = child.right
+				child.right = node
+				return child, nil
+			}
+		} else {
+			child, err := insertMut(node.right, key, value)
+			if err != nil {
+				return nil, err
+			}
+			node.right = child
+			if child.priority < node.priority {
+				node.right = child.left
+				child.left = node
+				return child, nil
+			}
+		}
+		return node, nil
+	}
+	for _, value := range backing.values {
+		next, err := insertMut(root, stableLogicalObligationKey(value), value)
+		if err != nil {
+			releaseOwnedResourceObligationIndex(root)
+			return nil, err
+		}
+		root = next
+	}
+	return root, nil
+}
+
 // Canonical selected history is the constructor-owned persistent index. Its
 // nodes retain exact source arrays; traversal never materializes a second list.
 func rangeOwnedResourceObligations(root *stableLogicalObligationIndexNode, visit func(StableLogicalObligation) bool) bool {

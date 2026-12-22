@@ -1,3 +1,5 @@
+//go:build !wasm
+
 package valuelog
 
 import (
@@ -671,4 +673,139 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 		t.Fatalf("planted bug (omitting dir-fsync + file Sync) was NOT caught by DST across 64 seeds")
 	}
 	t.Logf("planted bug cleanly caught at seed=%d", caughtSeed)
+}
+
+// TestValueLog_DST_RotateTo verifies that RotateTo and RotateToWithSync keep
+// world-backed writers strictly on the simulated filesystem, syncing the old
+// segment when requested, closing it, and directing subsequent appends to the
+// new segment with its new fileID and offset.
+func TestValueLog_DST_RotateTo(t *testing.T) {
+	opts := dsttest.Options{
+		Seeds:         100,
+		FaultPhase:    1 * time.Second,
+		RecoveryPhase: 1 * time.Second,
+		Faults: fault.Enable("host.power-loss").
+			Enable(faults.PowerLossEffects()...).
+			Enable(faults.StrictPOSIX()...),
+	}
+
+	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		const dir = "vlog"
+		var (
+			mu       sync.Mutex
+			acked    []dstAckedRecord
+			nextRID  uint64 = 1
+			nextFile uint32 = 1
+		)
+
+		vlogHost := h.Host("vlog", func(w *dst.World) {
+			if err := w.FS().MkdirAll(dir, 0o755); err != nil {
+				h.Failf("MkdirAll(%s): %v", dir, err)
+				return
+			}
+			if err := dst.SyncDir(w.FS(), "."); err != nil {
+				h.Failf("SyncDir(.): %v", err)
+				return
+			}
+
+			mu.Lock()
+			fid := nextFile
+			nextFile++
+			rid := nextRID
+			nextRID++
+			mu.Unlock()
+
+			segPath := dstSegmentPath(dir, fid)
+			wr, err := NewWriterWithWorld(w, segPath, fid)
+			if err != nil {
+				return
+			}
+			defer func() { _ = wr.Close() }()
+
+			// Write record to segment 1.
+			p1 := dstPayload(uint64(fid), rid, 192)
+			ptr1, err := wr.Append(0, nil, rid, p1)
+			if err != nil {
+				return
+			}
+
+			// Rotate with syncCurrent=true: segment 1 MUST be synced before RotateTo returns.
+			mu.Lock()
+			fid2 := nextFile
+			nextFile++
+			rid2 := nextRID
+			nextRID++
+			mu.Unlock()
+			segPath2 := dstSegmentPath(dir, fid2)
+			if err := wr.RotateToWithSync(segPath2, fid2, true); err != nil {
+				return
+			}
+			mu.Lock()
+			acked = append(acked, dstAckedRecord{
+				fileID: fid, segPath: segPath, ptr: ptr1, rid: rid, payload: p1,
+			})
+			mu.Unlock()
+			h.Mark("rotate_synced")
+
+			// Write record to segment 2 and verify its pointer uses fid2.
+			p2 := dstPayload(uint64(fid2), rid2, 256)
+			ptr2, err := wr.Append(0, nil, rid2, p2)
+			if err != nil {
+				return
+			}
+			if ptr2.FileID != fid2 {
+				h.Failf("post-rotate ptr.FileID=%d, want %d", ptr2.FileID, fid2)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				return
+			}
+			mu.Lock()
+			acked = append(acked, dstAckedRecord{
+				fileID: fid2, segPath: segPath2, ptr: ptr2, rid: rid2, payload: p2,
+			})
+			mu.Unlock()
+			h.Mark("post_rotate_acked")
+
+			// Rotate with syncCurrent=false to ensure the unsynced path also stays on simdisk.
+			mu.Lock()
+			fid3 := nextFile
+			nextFile++
+			rid3 := nextRID
+			nextRID++
+			mu.Unlock()
+			segPath3 := dstSegmentPath(dir, fid3)
+			if err := wr.RotateToWithSync(segPath3, fid3, false); err != nil {
+				return
+			}
+			p3 := dstPayload(uint64(fid3), rid3, 128)
+			ptr3, err := wr.Append(0, nil, rid3, p3)
+			if err != nil {
+				return
+			}
+			if ptr3.FileID != fid3 {
+				h.Failf("post-unsynced-rotate ptr.FileID=%d, want %d", ptr3.FileID, fid3)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				return
+			}
+			mu.Lock()
+			acked = append(acked, dstAckedRecord{
+				fileID: fid3, segPath: segPath3, ptr: ptr3, rid: rid3, payload: p3,
+			})
+			mu.Unlock()
+			h.Mark("rotate_unsynced_acked")
+		})
+
+		h.Final("verify_rotated_acked", func(_ *dst.World) error {
+			mu.Lock()
+			snapshot := append([]dstAckedRecord(nil), acked...)
+			mu.Unlock()
+			if len(snapshot) == 0 {
+				return nil
+			}
+			return dstVerifyAllAcked(vlogHost.World(), dir, snapshot)
+		})
+	})
 }

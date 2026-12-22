@@ -1,3 +1,5 @@
+//go:build !wasm
+
 package valuelog
 
 import (
@@ -30,9 +32,17 @@ func (w *Writer) hasFile() bool {
 	return w.f != nil || w.simFile != nil
 }
 
+func (w *Writer) dstWorld() *dst.World {
+	if w == nil || w.world == nil {
+		return nil
+	}
+	dw, _ := w.world.(*dst.World)
+	return dw
+}
+
 func (w *Writer) now() time.Time {
-	if w != nil && w.world != nil {
-		return w.world.Now()
+	if dw := w.dstWorld(); dw != nil {
+		return dw.Now()
 	}
 	return time.Now()
 }
@@ -64,6 +74,11 @@ func openLogFileWithWorld(world *dst.World, path string) (dst.File, bool, error)
 	return f, false, err
 }
 
+func syncDirWithWorldAny(world any, path string) error {
+	dw, _ := world.(*dst.World)
+	return syncDirWithWorld(dw, path)
+}
+
 func syncDirWithWorld(world *dst.World, path string) (err error) {
 	if world == nil {
 		return syncDirFn(path)
@@ -85,6 +100,48 @@ func syncDirWithWorld(world *dst.World, path string) (err error) {
 		}
 	}()
 	return f.Sync()
+}
+
+func (w *Writer) rotateWithWorld(path string, fileID uint32, syncCurrent bool) error {
+	dw := w.dstWorld()
+	if dw == nil {
+		return errors.New("valuelog: world-backed writer missing world")
+	}
+	if syncCurrent {
+		if err := w.syncFile(); err != nil {
+			return err
+		}
+		w.writebackBytes = w.writtenFileBytes
+	}
+	nextFile, created, err := openLogFileWithWorld(dw, path)
+	if err != nil {
+		return err
+	}
+	if created {
+		if err := w.syncDirectory(path); err != nil {
+			_ = nextFile.Close()
+			return err
+		}
+	}
+	info, err := nextFile.Stat()
+	if err != nil {
+		_ = nextFile.Close()
+		return err
+	}
+	oldFile := w.simFile
+	w.simFile = nextFile
+	w.exclusivelyCreated = created
+	w.fileID = fileID
+	w.size = info.Size()
+	w.writtenFileBytes = w.size
+	w.writebackBytes = w.size
+	w.appendBuf = w.appendBuf[:0]
+	if oldFile != nil {
+		if err := oldFile.Close(); err != nil {
+			return rotationInstalledError{err: err}
+		}
+	}
+	return nil
 }
 
 // NewWriterWithWorld opens or creates a value-log segment writer backed by

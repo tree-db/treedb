@@ -823,17 +823,18 @@ func TestSealedLazyMmap_DetachInvalidatesRetryAfterPreservesBlockedUntil(t *test
 		t.Fatalf("expected paced retryAfter active")
 	}
 
-	// Detaching the mapped sealed segment frees same-class capacity: retryAfter
-	// must invalidate immediately while blockedUntil stays active.
-	m.mu.Lock()
-	m.noteSealedMmapDetachedLocked(mapped.file)
-	m.mu.Unlock()
+	// Evicting the mapped sealed segment via EvictSegment closes File (clearing
+	// mmapData) before detach; retryAfter must still invalidate immediately while
+	// blockedUntil stays active.
+	if err := m.EvictSegment(mapped.file.ID); err != nil {
+		t.Fatalf("EvictSegment: %v", err)
+	}
 
 	if m.isSealedMmapEvictCooldownActive(paced.file, now) {
-		t.Fatalf("expected retryAfter invalidated after same-class mapped segment detached")
+		t.Fatalf("expected retryAfter invalidated after EvictSegment freed same-class mapping")
 	}
 	if !m.isSealedMmapEvictCooldownActive(evicted.file, now) {
-		t.Fatalf("expected blockedUntil preserved after sibling detached")
+		t.Fatalf("expected blockedUntil preserved after sibling evicted")
 	}
 }
 

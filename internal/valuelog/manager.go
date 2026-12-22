@@ -4499,10 +4499,28 @@ func (m *Manager) pruneSealedMmapCooldownsLocked(now time.Time) {
 			delete(m.sealedMmapEvictCooldowns, id)
 			continue
 		}
-		if entry.cooldown == 0 && entry.lastAdmit.IsZero() && !m.sealedMmapEntryActive(entry, id, now) {
+		if !m.sealedMmapEntryActive(entry, id, now) {
 			delete(m.sealedMmapEvictCooldowns, id)
 		}
 	}
+}
+
+// ensureSealedMmapCooldownCapacityLocked keeps sealedMmapEvictCooldowns strictly
+// bounded at defaultSealedMmapMaxCooldownEntries across all writer paths.
+// Caller must hold m.mu and m.sealedMmapEvictMu.
+func (m *Manager) ensureSealedMmapCooldownCapacityLocked(id uint32, now time.Time) bool {
+	if _, exists := m.sealedMmapEvictCooldowns[id]; exists {
+		return true
+	}
+	if len(m.sealedMmapEvictCooldowns) < defaultSealedMmapMaxCooldownEntries {
+		return true
+	}
+	m.pruneSealedMmapCooldownsLocked(now)
+	if len(m.sealedMmapEvictCooldowns) < defaultSealedMmapMaxCooldownEntries {
+		return true
+	}
+	// All retained slots are active; do not exceed the cap.
+	return false
 }
 
 // isSealedMmapEvictCooldownActiveTry is the nonblocking pre-lock bailout. If a
@@ -4554,12 +4572,9 @@ func (m *Manager) noteSealedMmapRateLimitedLocked(f *File, now time.Time, countC
 		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
 	}
 	entry, exists := m.sealedMmapEvictCooldowns[f.ID]
-	if !exists && len(m.sealedMmapEvictCooldowns) >= defaultSealedMmapMaxCooldownEntries {
-		m.pruneSealedMmapCooldownsLocked(now)
-		if len(m.sealedMmapEvictCooldowns) >= defaultSealedMmapMaxCooldownEntries {
-			m.sealedMmapEvictMu.Unlock()
-			return
-		}
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		m.sealedMmapEvictMu.Unlock()
+		return
 	}
 	if !exists || entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
 		entry = sealedMmapEvictCooldownEntry{
@@ -4586,6 +4601,10 @@ func (m *Manager) noteSealedMmapAdmittedLocked(f *File, now time.Time, countCap,
 	if m.sealedMmapEvictCooldowns == nil {
 		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
 	}
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		m.sealedMmapEvictMu.Unlock()
+		return
+	}
 	entry := m.sealedMmapEvictCooldowns[f.ID]
 	if entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
 		entry = sealedMmapEvictCooldownEntry{
@@ -4609,6 +4628,10 @@ func (m *Manager) noteSealedMmapEvictedLocked(f *File, now time.Time, countCap, 
 	m.sealedMmapEvictMu.Lock()
 	if m.sealedMmapEvictCooldowns == nil {
 		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
+	}
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		m.sealedMmapEvictMu.Unlock()
+		return
 	}
 	entry := m.sealedMmapEvictCooldowns[f.ID]
 	if entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
@@ -4638,13 +4661,20 @@ func (m *Manager) noteSealedMmapEvictedLocked(f *File, now time.Time, countCap, 
 }
 
 func (m *Manager) noteSealedMmapDetachedLocked(f *File) {
+	m.noteSealedMmapDetachedWithHintLocked(f, false)
+}
+
+func (m *Manager) noteSealedMmapDetachedWithHintLocked(f *File, hadSealedMmap bool) {
 	if m == nil || f == nil {
 		return
 	}
-	if !f.currentWritable.Load() {
+	if !hadSealedMmap && !f.currentWritable.Load() {
 		if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
-			m.sealedMmapClassEpoch[sealedMmapBucketIdx(f.ID)].Add(1)
+			hadSealedMmap = true
 		}
+	}
+	if hadSealedMmap {
+		m.sealedMmapClassEpoch[sealedMmapBucketIdx(f.ID)].Add(1)
 	}
 	m.clearSealedMmapCooldownLocked(f.ID)
 }

@@ -1,0 +1,151 @@
+package freelist
+
+import (
+	"path/filepath"
+	"testing"
+
+	"treedb.dev/internal/pager"
+)
+
+func openTestCOWAllocator(t *testing.T, initialPages uint64) (*Allocator, *pager.Pager) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "index.db")
+	p, err := pager.Open(path, 64*4096)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if err := p.Truncate(initialPages); err != nil {
+		t.Fatalf("pager.Truncate(%d): %v", initialPages, err)
+	}
+	a := New(p, 0)
+	gen := MustNewFreelistGenerationV1(100, initialPages, nil, nil)
+	if err := a.EnableCOWV1(gen, NewReservationLedger()); err != nil {
+		t.Fatalf("EnableCOWV1: %v", err)
+	}
+	return a, p
+}
+
+func TestAllocatorCOWPostPinTracker_LifecycleRollbackAndRayFloor(t *testing.T) {
+	a, p := openTestCOWAllocator(t, 8)
+	a.ConfigurePostPinTracker(PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   10,
+		RetiredRingCap: 1024,
+	})
+
+	// Lag below threshold stays inactive.
+	capLowLag, err := NewIntervalCapability(100, []uint64{95, 100}, 0, false, false)
+	if err != nil {
+		t.Fatalf("NewIntervalCapability: %v", err)
+	}
+	if _, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 101, CandidateIDV1{1}, capLowLag, nil, 1, NewCandidatePageSinkV1(), nil); err != nil {
+		t.Fatalf("prepare low lag: %v", err)
+	}
+	if a.PostPinTrackerStats().Active {
+		t.Fatal("expected tracker inactive when lag < threshold")
+	}
+	a.mu.Lock()
+	prep := a.cow.prepared
+	a.mu.Unlock()
+	if err := a.AbortCOWCandidateV1(prep); err != nil {
+		t.Fatalf("abort low lag: %v", err)
+	}
+
+	// Lag >= threshold activates tracker on prepare; abort restores inactive state.
+	capLag, err := NewIntervalCapability(100, []uint64{50, 100}, 0, false, false)
+	if err != nil {
+		t.Fatalf("NewIntervalCapability lag: %v", err)
+	}
+	prep2, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 120, CandidateIDV1{2}, capLag, nil, 1, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare lag: %v", err)
+	}
+	if !a.PostPinTrackerStats().Active {
+		t.Fatal("expected tracker active when lag >= threshold")
+	}
+	if err := a.AbortCOWCandidateV1(prep2); err != nil {
+		t.Fatalf("abort lag: %v", err)
+	}
+	if a.PostPinTrackerStats().Active {
+		t.Fatal("expected AbortCOWCandidateV1 to restore inactive tracker state")
+	}
+
+	// Prepare + publish with lag activates tracker; subsequent alloc/retire are tracked.
+	prep3, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 120, CandidateIDV1{3}, capLag, nil, 0, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare publish lag: %v", err)
+	}
+	materializeAllocatorCOWCandidateForTest(t, p, prep3)
+	if err := a.ActivateCOWCandidateV1(prep3); err != nil {
+		t.Fatalf("activate prep3: %v", err)
+	}
+	if err := a.PublishActivatedCOWPrefixWithIntervalV1([]*PreparedCOWCandidateV1{prep3}, capLag); err != nil {
+		t.Fatalf("publish prep3: %v", err)
+	}
+	if !a.PostPinTrackerStats().Active {
+		t.Fatal("expected tracker active after publish with lag >= threshold")
+	}
+
+	// Allocate two pages at generation CommitSeq=120 -> bornSeq=121.
+	postID, err := a.Alloc(0)
+	if err != nil {
+		t.Fatalf("Alloc: %v", err)
+	}
+	appendID, err := a.AllocAppend()
+	if err != nil {
+		t.Fatalf("AllocAppend: %v", err)
+	}
+	if err := a.RetireCOWV1([]uint64{postID, appendID}, 125); err != nil {
+		t.Fatalf("RetireCOWV1: %v", err)
+	}
+	if got := a.PostPinTrackerStats().RingLen; got != 2 {
+		t.Fatalf("RingLen=%d, want 2", got)
+	}
+
+	// With rayFloor=125 (<= lastReachable=125), pages MUST remain blocked.
+	capRayBlock, err := NewIntervalCapability(130, []uint64{50, 130}, 125, false, false)
+	if err != nil {
+		t.Fatalf("NewIntervalCapability rayBlock: %v", err)
+	}
+	prepRay, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(3, 131, CandidateIDV1{4}, capRayBlock, nil, 0, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare rayBlock: %v", err)
+	}
+	if got := prepRay.Candidate().Generation().FreeCount(); got != 0 {
+		t.Fatalf("rayFloor=125 freed %d pages with last=125, want 0", got)
+	}
+	if err := a.AbortCOWCandidateV1(prepRay); err != nil {
+		t.Fatalf("abort rayBlock: %v", err)
+	}
+
+	// Once rayFloor clears (or > 125), with point pins [50, 130] bracketing [121, 125],
+	// BOTH post-pin retired pages are promoted to free even while pin at 50 is held!
+	capPromote, err := NewIntervalCapability(130, []uint64{50, 130}, 130, false, false)
+	if err != nil {
+		t.Fatalf("NewIntervalCapability promote: %v", err)
+	}
+	prepPromote, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(3, 131, CandidateIDV1{5}, capPromote, nil, 0, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare promote: %v", err)
+	}
+	if got := prepPromote.Candidate().Generation().FreeCount(); got != 2 {
+		t.Fatalf("promote FreeCount=%d, want 2 (postID=%d appendID=%d)", got, postID, appendID)
+	}
+	if st := a.PostPinTrackerStats(); st.Promoted != 2 || st.RingLen != 0 {
+		t.Fatalf("unexpected stats after promote: %+v", st)
+	}
+	// Abort restores ring entries so they are not lost if publication fails.
+	if err := a.AbortCOWCandidateV1(prepPromote); err != nil {
+		t.Fatalf("abort promote: %v", err)
+	}
+	if st := a.PostPinTrackerStats(); st.RingLen != 2 {
+		t.Fatalf("RingLen after abort=%d, want 2", st.RingLen)
+	}
+
+	// Reset discards ephemeral state cleanly (reopen semantics).
+	a.ResetPostPinTracker()
+	if st := a.PostPinTrackerStats(); st.Active || st.RingLen != 0 || st.BornChunks != 0 {
+		t.Fatalf("unexpected stats after ResetPostPinTracker: %+v", st)
+	}
+}

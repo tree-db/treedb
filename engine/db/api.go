@@ -1059,6 +1059,15 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 	stats["treedb.freelist.min_pinned_snapshot_commit_seq"] = fmt.Sprintf("%d", pinFloor.MinPinnedSnapshotCommitSeq)
 	stats["treedb.freelist.history_floor_commit_seq"] = fmt.Sprintf("%d", pinFloor.HistoryFloorCommitSeq)
 	stats["treedb.freelist.last_reuse_lag"] = fmt.Sprintf("%d", pinFloor.LastReuseLag)
+	stats["treedb.freelist.post_pin.enabled"] = fmt.Sprintf("%t", pinFloor.PostPin.Enabled)
+	stats["treedb.freelist.post_pin.active"] = fmt.Sprintf("%t", pinFloor.PostPin.Active)
+	stats["treedb.freelist.post_pin.born_chunks"] = fmt.Sprintf("%d", pinFloor.PostPin.BornChunks)
+	stats["treedb.freelist.post_pin.ring_len"] = fmt.Sprintf("%d", pinFloor.PostPin.RingLen)
+	stats["treedb.freelist.post_pin.ring_dropped"] = fmt.Sprintf("%d", pinFloor.PostPin.RingDropped)
+	stats["treedb.freelist.post_pin.promoted"] = fmt.Sprintf("%d", pinFloor.PostPin.Promoted)
+	stats["treedb.freelist.post_pin.stale_dropped"] = fmt.Sprintf("%d", pinFloor.PostPin.StaleDropped)
+	stats["treedb.freelist.post_pin.activations"] = fmt.Sprintf("%d", pinFloor.PostPin.Activations)
+	stats["treedb.freelist.post_pin.deactivations"] = fmt.Sprintf("%d", pinFloor.PostPin.Deactivations)
 
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.idx == nil || snap.state == nil {

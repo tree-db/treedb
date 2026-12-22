@@ -1,0 +1,459 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/lifecycle"
+)
+
+func TestPostPinReuse_DeferredPhysicalSnapshotCutKeepsBetweenPinPagesInRayFloor(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		EnablePostPinReuse:     true,
+		PostPinLagThreshold:    1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Seed keys and take point pin p1.
+	val1 := bytes.Repeat([]byte("a"), 256)
+	for i := 0; i < 32; i++ {
+		if err := d.SetSync([]byte(fmt.Sprintf("k-%04d", i)), val1); err != nil {
+			t.Fatalf("seed SetSync %d: %v", i, err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint seed: %v", err)
+	}
+	p1 := d.AcquireSnapshot()
+	if p1 == nil {
+		t.Fatal("AcquireSnapshot p1 returned nil")
+	}
+	defer func() { _ = p1.Close() }()
+	p1Seq := p1.State().CommitSeq
+
+	// Overwrite keys several times strictly after p1, then capture a deferred
+	// PhysicalSnapshotCutV1 whose oldest floor sits after p1.
+	val2 := bytes.Repeat([]byte("b"), 256)
+	for round := 0; round < 6; round++ {
+		b := d.NewBatch()
+		for i := 0; i < 32; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), val2); err != nil {
+				t.Fatalf("round %d Set: %v", round, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("round %d WriteSync: %v", round, err)
+		}
+		_ = b.Close()
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint pre-cut: %v", err)
+	}
+
+	cut, err := d.CapturePhysicalSnapshotCutV1(context.Background())
+	if err != nil {
+		t.Fatalf("CapturePhysicalSnapshotCutV1: %v", err)
+	}
+	defer func() { _ = cut.Close() }()
+	cutOldest := cut.oldest
+
+	// Create pages born and retired strictly after cutOldest and BEFORE p2.
+	val3 := bytes.Repeat([]byte("c"), 256)
+	for round := 0; round < 8; round++ {
+		b := d.NewBatch()
+		for i := 0; i < 32; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), val3); err != nil {
+				t.Fatalf("post-cut round %d Set: %v", round, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("post-cut round %d WriteSync: %v", round, err)
+		}
+		_ = b.Close()
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint post-cut: %v", err)
+	}
+
+	p2 := d.AcquireSnapshot()
+	if p2 == nil {
+		t.Fatal("AcquireSnapshot p2 returned nil")
+	}
+	defer func() { _ = p2.Close() }()
+	p2Seq := p2.State().CommitSeq
+	if !(p1Seq < cutOldest && cutOldest < p2Seq) {
+		t.Fatalf("expected p1Seq(%d) < cutOldest(%d) < p2Seq(%d)", p1Seq, cutOldest, p2Seq)
+	}
+
+	// Verify durableRootReusePlanV1 and durableRootReusePlanForPublishV1 route
+	// PinOwnerRecoverableRoot into rayFloor so a page born strictly after p1 and
+	// retired strictly between cutOldest and p2 CANNOT be reused while cut is open.
+	d.durablePublishMu.Lock()
+	plan, err := d.durableRootReusePlanV1(d.durableRoot)
+	planPub, errPub := d.durableRootReusePlanForPublishV1(d.durableRoot)
+	d.durablePublishMu.Unlock()
+	if err != nil || errPub != nil {
+		t.Fatalf("reuse plan errs: v1=%v pub=%v", err, errPub)
+	}
+	if !plan.useInterval || !planPub.useInterval {
+		t.Fatalf("expected useInterval=true for both plans: v1=%v pub=%v", plan.useInterval, planPub.useInterval)
+	}
+	betweenBorn := cutOldest + 1
+	betweenRetired := p2Seq - 1
+	if betweenBorn > betweenRetired {
+		betweenBorn = cutOldest
+		betweenRetired = cutOldest
+	}
+	if plan.interval.PermitsInterval(betweenBorn, betweenRetired) {
+		t.Fatalf("durableRootReusePlanV1 permitted page [%d,%d] while PhysicalSnapshotCutV1 oldest=%d is open", betweenBorn, betweenRetired, cutOldest)
+	}
+	if planPub.interval.PermitsInterval(betweenBorn, betweenRetired) {
+		t.Fatalf("durableRootReusePlanForPublishV1 permitted page [%d,%d] while PhysicalSnapshotCutV1 oldest=%d is open", betweenBorn, betweenRetired, cutOldest)
+	}
+
+	// Deferred export must still produce a valid readable database image matching val2.
+	exportDir := t.TempDir()
+	exportFile, err := os.Create(filepath.Join(exportDir, indexFileName))
+	if err != nil {
+		t.Fatalf("create exported index.db: %v", err)
+	}
+	if err := cut.WriteToContext(context.Background(), exportFile); err != nil {
+		_ = exportFile.Close()
+		t.Fatalf("cut.WriteToContext: %v", err)
+	}
+	if err := exportFile.Close(); err != nil {
+		t.Fatalf("close exported index.db: %v", err)
+	}
+	if fmtBytes, err := os.ReadFile(filepath.Join(dir, "format.json")); err == nil {
+		if err := os.WriteFile(filepath.Join(exportDir, "format.json"), fmtBytes, 0o600); err != nil {
+			t.Fatalf("copy format.json: %v", err)
+		}
+	}
+	exportedDB, err := Open(Options{Dir: exportDir, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("reopen exported cut: %v", err)
+	}
+	gotCut, err := exportedDB.Get([]byte("k-0000"))
+	_ = exportedDB.Close()
+	if err != nil || !bytes.Equal(gotCut, val2) {
+		t.Fatalf("exported cut Get(k-0000) mismatch: err=%v len=%d want=%d", err, len(gotCut), len(val2))
+	}
+
+	// Verify p1 still sees val1 and p2 still sees val3.
+	if got, err := p1.Get([]byte("k-0000")); err != nil || !bytes.Equal(got, val1) {
+		t.Fatalf("p1.Get mismatch: err=%v len=%d", err, len(got))
+	}
+	if got, err := p2.Get([]byte("k-0000")); err != nil || !bytes.Equal(got, val3) {
+		t.Fatalf("p2.Get mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestPostPinReuse_OverflowFallsBackToSingleWatermark(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		EnablePostPinReuse:     true,
+		PostPinLagThreshold:    1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	for i := 0; i < 4; i++ {
+		if err := d.SetSync([]byte(fmt.Sprintf("k-%d", i)), []byte("val")); err != nil {
+			t.Fatalf("SetSync: %v", err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	idx := d.idx.Load()
+	var handles []int64
+	for i := 0; i < lifecycle.MaxPinnedSeqs+2; i++ {
+		h, err := idx.registry.RegisterWithOwner(uint64(1000+i), lifecycle.PinOwnerSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handles = append(handles, h)
+	}
+	defer func() {
+		for _, h := range handles {
+			idx.registry.Unregister(h)
+		}
+	}()
+
+	d.durablePublishMu.Lock()
+	plan, err := d.durableRootReusePlanV1(d.durableRoot)
+	planPub, errPub := d.durableRootReusePlanForPublishV1(d.durableRoot)
+	d.durablePublishMu.Unlock()
+	if err != nil || errPub != nil {
+		t.Fatalf("reuse plan errs: v1=%v pub=%v", err, errPub)
+	}
+	if plan.useInterval || planPub.useInterval {
+		t.Fatalf("expected single-watermark fallback on overflow, got useInterval v1=%v pub=%v", plan.useInterval, planPub.useInterval)
+	}
+	// Must NOT fail closed with blockAll=true; oldest recoverable page should still be checkable.
+	expectedSingle := freelist.ReuseCapability{}
+	if plan.single == expectedSingle || planPub.single == expectedSingle {
+		t.Fatalf("expected non-zero single-watermark capability on overflow")
+	}
+	// Verify retired seq strictly below oldest is permitted (not blockAll=true).
+	oldest, _ := oldestRecoverableSlotCommitV1(d.durableRoot.slotCommit)
+	if oldest > 1 {
+		g := freelist.MustNewFreelistGenerationV1(oldest, 8, nil, map[uint64]uint64{2: 1})
+		txn := freelist.NewFreelistTxn(g, freelist.NewReservationLedger())
+		txn.PruneWithCapability(plan.single)
+		cand, err := txn.MaterializeCandidate(oldest+1, oldest+1, freelist.CandidateIDV1{7}, freelist.NewMemoryPageStoreV1())
+		if err != nil {
+			t.Fatalf("MaterializeCandidate: %v", err)
+		}
+		if cand.Generation().FreeCount() != 1 {
+			t.Fatalf("overflow fallback blocked page below oldest=%d (FreeCount=%d, want 1)", oldest, cand.Generation().FreeCount())
+		}
+	}
+}
+
+func TestPostPinReuse_OnePinOverwriteBloatAndReopen(t *testing.T) {
+	runScenario := func(t *testing.T, enable bool) (pages uint64, promoted uint64, dir string) {
+		t.Helper()
+		dir = filepath.Join(t.TempDir(), "db")
+		d, err := Open(Options{
+			Dir:                    dir,
+			DisableBackgroundPrune: true,
+			EnablePostPinReuse:     enable,
+			PostPinLagThreshold:    8,
+		})
+		if err != nil {
+			t.Fatalf("Open(enable=%v): %v", enable, err)
+		}
+
+		// Populate a steady working set of 64 keys across multiple internal/leaf pages.
+		const numKeys = 128
+		payload := make([]byte, 512)
+		for i := 0; i < numKeys; i++ {
+			fill := byte('a' + (i % 26))
+			for j := range payload {
+				payload[j] = fill
+			}
+			if err := d.Set([]byte(fmt.Sprintf("key-%04d", i)), payload); err != nil {
+				t.Fatalf("seed Set: %v", err)
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("seed Checkpoint: %v", err)
+		}
+
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+
+		// Execute many hot overwrite commits while holding snap open.
+		const rounds = 200
+		for r := 0; r < rounds; r++ {
+			b := d.NewBatch()
+			fill := byte('A' + (r % 26))
+			for j := range payload {
+				payload[j] = fill
+			}
+			for i := 0; i < numKeys; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("key-%04d", i)), payload); err != nil {
+					t.Fatalf("round %d Set: %v", r, err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
+				t.Fatalf("round %d WriteSync: %v", r, err)
+			}
+			_ = b.Close()
+		}
+
+		floor := d.PinAndFreelistFloorSnapshot()
+		debt, ok := d.IndexVacuumFreelistDebtSnapshot()
+		if !ok {
+			t.Fatal("IndexVacuumFreelistDebtSnapshot returned false")
+		}
+		if debt.FreelistRetiredIDs != floor.RetiredIDs {
+			t.Logf("note: debt.FreelistRetiredIDs=%d floor.RetiredIDs=%d", debt.FreelistRetiredIDs, floor.RetiredIDs)
+		}
+		pages = floor.HighWater
+		promoted = floor.PostPin.Promoted
+
+		// Pinned snapshot must still see original seeded value.
+		gotSnap, err := snap.Get([]byte("key-0000"))
+		if err != nil {
+			t.Fatalf("snap.Get: %v", err)
+		}
+		if len(gotSnap) != len(payload) || gotSnap[0] != 'a' {
+			t.Fatalf("snap.Get corrupted: len=%d first=%q want 'a'", len(gotSnap), gotSnap[0])
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatalf("snap.Close: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("final Checkpoint: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen and verify all keys match the final round (ephemeral tracker resets cleanly).
+		wantByte := byte('A' + ((rounds - 1) % 26))
+		reopened, err := Open(Options{
+			Dir:                    dir,
+			DisableBackgroundPrune: true,
+			EnablePostPinReuse:     enable,
+			PostPinLagThreshold:    8,
+		})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		for i := 0; i < numKeys; i++ {
+			got, err := reopened.Get([]byte(fmt.Sprintf("key-%04d", i)))
+			if err != nil {
+				t.Fatalf("reopened.Get(%d): %v", i, err)
+			}
+			if len(got) != len(payload) || got[0] != wantByte {
+				t.Fatalf("reopened.Get(%d) mismatch: len=%d first=%q want %q", i, len(got), got[0], wantByte)
+			}
+		}
+		if pp := reopened.PinAndFreelistFloorSnapshot().PostPin; pp.Active || pp.BornChunks != 0 || pp.RingLen != 0 {
+			t.Fatalf("expected fresh inactive PostPin tracker after reopen, got %+v", pp)
+		}
+		return pages, promoted, dir
+	}
+
+	basePages, basePromoted, _ := runScenario(t, false)
+	optCPages, optCPromoted, _ := runScenario(t, true)
+	t.Logf("1-pin + 200-overwrite high_water: baseline=%d pages (promoted=%d) vs optionC=%d pages (promoted=%d)",
+		basePages, basePromoted, optCPages, optCPromoted)
+	if optCPromoted == 0 {
+		t.Fatalf("expected Option C to promote post-pin retired pages while snapshot was held, got promoted=0 (base=%d optC=%d)", basePages, optCPages)
+	}
+	if optCPages >= basePages {
+		t.Fatalf("expected Option C high_water (%d) < baseline (%d)", optCPages, basePages)
+	}
+}
+
+func TestIndexVacuumFreelistDebtSnapshot_ExposesRetiredIDs(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	payload := bytes.Repeat([]byte("z"), 512)
+	for i := 0; i < 64; i++ {
+		if err := d.Set([]byte(fmt.Sprintf("r-%04d", i)), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	snap := d.AcquireSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	for round := 0; round < 20; round++ {
+		b := d.NewBatch()
+		for i := 0; i < 64; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("r-%04d", i)), bytes.Repeat([]byte{byte('a' + round%26)}, 512)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatal(err)
+		}
+		_ = b.Close()
+	}
+
+	debt, ok := d.IndexVacuumFreelistDebtSnapshot()
+	if !ok {
+		t.Fatal("IndexVacuumFreelistDebtSnapshot returned false")
+	}
+	if debt.FreelistRetiredIDs == 0 {
+		t.Fatalf("expected FreelistRetiredIDs > 0 while lagging snapshot is held, got %+v", debt)
+	}
+}
+
+func BenchmarkPostPinReuse_OnePinOverwriteBloat(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		enable bool
+	}{
+		{name: "baseline", enable: false},
+		{name: "optionC", enable: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			const (
+				numKeys = 256
+				rounds  = 300
+			)
+			payload := make([]byte, 512)
+			for i := 0; i < b.N; i++ {
+				dir := b.TempDir()
+				d, err := Open(Options{
+					Dir:                    dir,
+					DisableBackgroundPrune: true,
+					EnablePostPinReuse:     tc.enable,
+					PostPinLagThreshold:    16,
+				})
+				if err != nil {
+					b.Fatalf("Open: %v", err)
+				}
+				for k := 0; k < numKeys; k++ {
+					payload[0] = byte('a' + (k % 26))
+					if err := d.Set([]byte(fmt.Sprintf("k-%04d", k)), payload); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := d.Checkpoint(); err != nil {
+					b.Fatal(err)
+				}
+				snap := d.AcquireSnapshot()
+				for r := 0; r < rounds; r++ {
+					batch := d.NewBatch()
+					fill := byte('A' + (r % 26))
+					for j := range payload {
+						payload[j] = fill
+					}
+					for k := 0; k < numKeys; k++ {
+						if err := batch.Set([]byte(fmt.Sprintf("k-%04d", k)), payload); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if err := batch.WriteSync(); err != nil {
+						b.Fatal(err)
+					}
+					_ = batch.Close()
+				}
+				floor := d.PinAndFreelistFloorSnapshot()
+				b.ReportMetric(float64(floor.HighWater), "high_water_pages")
+				b.ReportMetric(float64(floor.HighWater*4096)/(1024*1024), "index_mib")
+				b.ReportMetric(float64(floor.FreeIDs), "free_pages")
+				b.ReportMetric(float64(floor.RetiredIDs), "retired_pages")
+				b.ReportMetric(float64(floor.PostPin.Promoted), "post_pin_promoted")
+				_ = snap.Close()
+				_ = d.Close()
+			}
+		})
+	}
+}

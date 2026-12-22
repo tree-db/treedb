@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
@@ -82,6 +83,7 @@ type IndexVacuumFreelistDebtSnapshot struct {
 	FreelistHead             uint64
 	FreelistPages            uint64
 	FreelistFreeIDs          uint64
+	FreelistRetiredIDs       uint64
 	FreelistReclaimable      uint64
 	FreelistReclaimablePPM   uint64
 	FreelistReclaimableValid bool
@@ -103,6 +105,7 @@ type IndexVacuumTriggerReport struct {
 	FreelistHead                  uint64
 	FreelistPages                 uint64
 	FreelistFreeIDs               uint64
+	FreelistRetiredIDs            uint64
 	FreelistReclaimablePages      uint64
 	FreelistReclaimableRatioPPM   uint64
 	FreelistReclaimableValid      bool
@@ -228,6 +231,7 @@ type PinAndFreelistFloorSnapshot struct {
 	MinPinnedSnapshotCommitSeq uint64
 	HistoryFloorCommitSeq      uint64
 	LastReuseLag               uint64
+	PostPin                    freelist.PostPinTrackerStats
 }
 
 // PinAndFreelistFloorSnapshot captures active pin-floor and freelist reuse-floor
@@ -285,6 +289,7 @@ func (db *DB) PinAndFreelistFloorSnapshot() PinAndFreelistFloorSnapshot {
 			out.MinPinnedSnapshotCommitSeq = rf.MinPinnedSnapshotCommitSeq
 			out.HistoryFloorCommitSeq = rf.HistoryFloorCommitSeq
 			out.LastReuseLag = rf.LastReuseLag
+			out.PostPin = curIdx.allocator.PostPinTrackerStats()
 		}
 	}
 	return out
@@ -306,9 +311,11 @@ func (db *DB) IndexVacuumFreelistDebtSnapshot() (IndexVacuumFreelistDebtSnapshot
 	}
 	emitFragmentationProbeEvent(FragmentationProbeEventTriggerFreelistCounters)
 	fs := snap.idx.allocator.Counters()
+	rf := snap.idx.allocator.ReuseFloorStats()
 	out.FreelistHead = fs.Head
 	out.FreelistPages = fs.Pages
 	out.FreelistFreeIDs = fs.FreeIDs
+	out.FreelistRetiredIDs = rf.RetiredIDs
 	out.FreelistReclaimable = fs.ReclaimablePages()
 	if fs.Head != 0 && out.TotalPages > 0 {
 		out.FreelistReclaimablePPM = (out.FreelistReclaimable * 1_000_000) / out.TotalPages
@@ -393,9 +400,11 @@ func (db *DB) IndexVacuumTriggerReportContext(ctx context.Context) (IndexVacuumT
 	if snap.idx.allocator != nil {
 		emitFragmentationProbeEvent(FragmentationProbeEventTriggerFreelistCounters)
 		fs := snap.idx.allocator.Counters()
+		rf := snap.idx.allocator.ReuseFloorStats()
 		out.FreelistHead = fs.Head
 		out.FreelistPages = fs.Pages
 		out.FreelistFreeIDs = fs.FreeIDs
+		out.FreelistRetiredIDs = rf.RetiredIDs
 		out.FreelistReclaimablePages = fs.ReclaimablePages()
 		if fs.Head != 0 && out.TotalPages > 0 {
 			out.FreelistReclaimableRatioPPM = (out.FreelistReclaimablePages * 1_000_000) / out.TotalPages

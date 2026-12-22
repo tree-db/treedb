@@ -227,6 +227,7 @@ func (db *DB) recoverDurablePrimaryV5(idx *indexGen) (retErr error) {
 	if e = idx.allocator.EnableCOWV1(selected.Freelist, freelist.NewReservationLedger()); e != nil {
 		return e
 	}
+	db.configurePostPinTracker(idx.allocator)
 	p.SetPageCount(selected.Record.TotalPages)
 	db.installDurableRootSelectionV1(selected)
 	db.durableRoot.primary = primary
@@ -343,6 +344,7 @@ func (db *DB) initializeDurablePrimaryV5(idx *indexGen) (err error) {
 	if e = idx.allocator.EnableCOWV1(base, freelist.NewReservationLedger()); e != nil {
 		return e
 	}
+	db.configurePostPinTracker(idx.allocator)
 	cap, e := freelist.NewReuseCapability(1, 1, 0)
 	if e != nil {
 		return e
@@ -819,7 +821,7 @@ func (runtime *rootPublicationRuntimeV1) commitPrimarySealV5(seal *rootPublicati
 	current.slotRecord[seal.target] = seal.record
 	previousResources := current.slotResources[seal.target]
 	current.slotResources[seal.target] = seal.resources
-	cap, e := db.durableRootReuseCapabilityV1(current)
+	reusePlan, e := db.durableRootReusePlanV1(current)
 	if e != nil {
 		return 0, e
 	}
@@ -841,7 +843,12 @@ func (runtime *rootPublicationRuntimeV1) commitPrimarySealV5(seal *rootPublicati
 		a.MetadataOwner().RemovePending(retiredCharge)
 	}()
 	if len(seal.prefix) != 0 {
-		if e = seal.idx.allocator.PublishActivatedCOWPrefixV1(seal.prefix, cap); e != nil {
+		if reusePlan.useInterval {
+			e = seal.idx.allocator.PublishActivatedCOWPrefixWithIntervalV1(seal.prefix, reusePlan.interval)
+		} else {
+			e = seal.idx.allocator.PublishActivatedCOWPrefixV1(seal.prefix, reusePlan.single)
+		}
+		if e != nil {
 			return 0, e
 		}
 	}

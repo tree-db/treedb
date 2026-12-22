@@ -189,45 +189,58 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 		t.Fatalf("expected active tracker with RingLen=1 after ring-only rollback, got %+v", st)
 	}
 
-	// Exceeding the limited snapshot budget must NOT deep-copy under a.mu;
-	// aborting degrades safely via Reset().
-	a.mu.Lock()
-	for i := 0; i <= maxPostPinLimitedSnapshotChunks; i++ {
-		pageID := uint64(i)*freelistChunkSize + 2
-		a.cow.postPin.RecordAlloc(pageID, 150)
-	}
-	a.mu.Unlock()
-	intervalCap, err := NewIntervalCapability(180, []uint64{100, 180}, 0, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	limits := &COWPrepareLimitsV1{
-		MaxHighWater:                ^uint64(0),
-		MaxRetiredPages:             ^uint64(0),
-		MaxAllocatedPages:           ^uint64(0),
-		MaxAbandonedAppendExtents:   ^uint64(0),
-		MaxChangedChunks:            ^uint64(0),
-		MaxReplacedMetadataPages:    ^uint64(0),
-		MaxBaseReservationExtents:   ^uint64(0),
-		MaxBaseMetadataPages:        ^uint64(0),
-		MaxLedgerOwners:             ^uint64(0),
-		MaxLedgerCandidates:         ^uint64(0),
-		MaxLedgerBurnedTailRanges:   ^uint64(0),
-		MaxLedgerHighestReservedEnd: ^uint64(0),
-		MaxRetirementPages:          ^uint64(0),
-		MaxAuxiliaryPages:           ^uint64(0),
-	}
-	prepLim, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 202, CandidateIDV1{12}, intervalCap, nil, 0, NewCandidatePageSinkV1(), limits)
-	if err != nil {
-		t.Fatalf("prepare limited: %v", err)
-	}
-	if !prepLim.rollbackPostPinReset || prepLim.rollbackPostPin != nil {
-		t.Fatalf("expected O(1) reset rollback when over snapshot budget, got reset=%v snap=%v", prepLim.rollbackPostPinReset, prepLim.rollbackPostPin)
-	}
-	if err := a.AbortCOWCandidateV1(prepLim); err != nil {
-		t.Fatalf("abort limited: %v", err)
-	}
-	if st := a.PostPinTrackerStats(); st.Active || st.BornChunks != 0 || st.RingLen != 0 {
-		t.Fatalf("expected Reset() rollback after limited abort, got %+v", st)
+	// Exceeding the snapshot budget must NOT deep-copy under a.mu even when
+	// limits is nil (ordinary durable-root prepares); aborting degrades safely
+	// via Reset().
+	for _, tc := range []struct {
+		name   string
+		limits *COWPrepareLimitsV1
+		cid    CandidateIDV1
+		seq    uint64
+	}{
+		{name: "nil_limits", limits: nil, cid: CandidateIDV1{12}, seq: 202},
+		{name: "non_nil_limits", limits: &COWPrepareLimitsV1{
+			MaxHighWater:                ^uint64(0),
+			MaxRetiredPages:             ^uint64(0),
+			MaxAllocatedPages:           ^uint64(0),
+			MaxAbandonedAppendExtents:   ^uint64(0),
+			MaxChangedChunks:            ^uint64(0),
+			MaxReplacedMetadataPages:    ^uint64(0),
+			MaxBaseReservationExtents:   ^uint64(0),
+			MaxBaseMetadataPages:        ^uint64(0),
+			MaxLedgerOwners:             ^uint64(0),
+			MaxLedgerCandidates:         ^uint64(0),
+			MaxLedgerBurnedTailRanges:   ^uint64(0),
+			MaxLedgerHighestReservedEnd: ^uint64(0),
+			MaxRetirementPages:          ^uint64(0),
+			MaxAuxiliaryPages:           ^uint64(0),
+		}, cid: CandidateIDV1{13}, seq: 203},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a.mu.Lock()
+			a.cow.postPin.UpdateActivation(200, 100)
+			for i := 0; i <= maxPostPinLimitedSnapshotChunks; i++ {
+				pageID := uint64(i)*freelistChunkSize + 2
+				a.cow.postPin.RecordAlloc(pageID, 150)
+			}
+			a.mu.Unlock()
+			intervalCap, err := NewIntervalCapability(180, []uint64{100, 180}, 0, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepLim, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, tc.seq, tc.cid, intervalCap, nil, 0, NewCandidatePageSinkV1(), tc.limits)
+			if err != nil {
+				t.Fatalf("prepare %s: %v", tc.name, err)
+			}
+			if !prepLim.rollbackPostPinReset || prepLim.rollbackPostPin != nil {
+				t.Fatalf("expected O(1) reset rollback for %s, got reset=%v snap=%v", tc.name, prepLim.rollbackPostPinReset, prepLim.rollbackPostPin)
+			}
+			if err := a.AbortCOWCandidateV1(prepLim); err != nil {
+				t.Fatalf("abort %s: %v", tc.name, err)
+			}
+			if st := a.PostPinTrackerStats(); st.Active || st.BornChunks != 0 || st.RingLen != 0 {
+				t.Fatalf("expected Reset() rollback after %s abort, got %+v", tc.name, st)
+			}
+		})
 	}
 }

@@ -388,7 +388,11 @@ func (db *DB) activeSealProtectedCommitsV1() (commitSeq, dataCommitSeq uint64) {
 	if db == nil {
 		return 0, 0
 	}
-	return db.activeSealCommitSeq.Load(), db.activeSealDataCommitSeq.Load()
+	pin := db.activeSealPin.Load()
+	if pin == nil {
+		return 0, 0
+	}
+	return pin.commitSeq, pin.dataCommitSeq
 }
 
 func (db *DB) durableRootReuseOldestAndPointPinsV1(current durableRootRuntimeV1, dst []uint64) (uint64, []uint64, error) {

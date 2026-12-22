@@ -10,6 +10,7 @@ import (
 
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lifecycle"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestPostPinReuse_DeferredPhysicalSnapshotCutKeepsBetweenPinPagesInRayFloor(t *testing.T) {
@@ -420,16 +421,22 @@ func TestPostPinReuse_ActiveSealProtectedAcrossAllReusePlans(t *testing.T) {
 	if err != nil || oldestSlot < 8 {
 		t.Fatalf("unexpected oldestSlot=%d err=%v", oldestSlot, err)
 	}
-	// Simulate an in-flight durable seal (commit + PRIMARY data commit) strictly
-	// below the current durable slots and visible floor.
+	// Simulate an in-flight durable seal (commit + PRIMARY data commit) owned by
+	// a replacement publisher strictly below the current durable slots and visible
+	// floor. Disposing an older publisher MUST NOT clear the replacement's pin.
 	sealCommit := oldestSlot - 4
 	sealDataCommit := oldestSlot - 6
-	d.activeSealCommitSeq.Store(sealCommit)
-	d.activeSealDataCommitSeq.Store(sealDataCommit)
-	defer func() {
-		d.activeSealCommitSeq.Store(0)
-		d.activeSealDataCommitSeq.Store(0)
-	}()
+	oldPublisher := &rootPublicationRuntimeV1{db: d}
+	newPublisher := &rootPublicationRuntimeV1{db: d}
+	newPublisher.setActiveSealLocked(&rootPublicationSealV1{
+		latestSequence: sealCommit,
+		primary: &primaryPublicationSealV5{
+			projection: rootpublication.PrimaryProjectionV5{DataCommitSeq: sealDataCommit},
+		},
+	})
+	// Old publisher clearing its own nil seal must leave newPublisher's pin intact.
+	oldPublisher.setActiveSealLocked(nil)
+	defer newPublisher.setActiveSealLocked(nil)
 
 	d.durablePublishMu.Lock()
 	plan, err := d.durableRootReusePlanV1(d.durableRoot)

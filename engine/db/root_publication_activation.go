@@ -61,6 +61,12 @@ type rootPublicationRuntimeV1 struct {
 	primaryDataCertificateV6 *rootpublication.PrimaryDataCertificateV6
 }
 
+type activeSealPinV1 struct {
+	owner         *rootPublicationRuntimeV1
+	commitSeq     uint64
+	dataCommitSeq uint64
+}
+
 func (runtime *rootPublicationRuntimeV1) setActiveSealLocked(seal *rootPublicationSealV1) {
 	runtime.activeSeal = seal
 	db := runtime.db
@@ -68,9 +74,15 @@ func (runtime *rootPublicationRuntimeV1) setActiveSealLocked(seal *rootPublicati
 		return
 	}
 	if seal == nil {
-		db.activeSealCommitSeq.Store(0)
-		db.activeSealDataCommitSeq.Store(0)
-		return
+		for {
+			cur := db.activeSealPin.Load()
+			if cur == nil || cur.owner != runtime {
+				return
+			}
+			if db.activeSealPin.CompareAndSwap(cur, nil) {
+				return
+			}
+		}
 	}
 	seq := seal.record.CommitSeq
 	if seq == 0 {
@@ -80,8 +92,11 @@ func (runtime *rootPublicationRuntimeV1) setActiveSealLocked(seal *rootPublicati
 	if seal.primary != nil {
 		dataSeq = seal.primary.projection.DataCommitSeq
 	}
-	db.activeSealCommitSeq.Store(seq)
-	db.activeSealDataCommitSeq.Store(dataSeq)
+	db.activeSealPin.Store(&activeSealPinV1{
+		owner:         runtime,
+		commitSeq:     seq,
+		dataCommitSeq: dataSeq,
+	})
 }
 
 // rootPublicationVisibleMemberV1 contains only precomputed, non-fallible

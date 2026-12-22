@@ -583,7 +583,7 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 		if !useInterval {
 			rollbackPostPinRingOnly = true
 			rollbackPostPinRingLen, rollbackPostPinRingDropped = a.cow.postPin.ringCheckpoint()
-		} else if limits != nil && a.cow.postPin.ExceedsSnapshotBudget(maxPostPinLimitedSnapshotChunks, maxPostPinLimitedSnapshotRing) {
+		} else if a.cow.postPin.ExceedsSnapshotBudget(maxPostPinLimitedSnapshotChunks, maxPostPinLimitedSnapshotRing) {
 			rollbackPostPinReset = true
 		} else {
 			rollbackPostPin = a.cow.postPin.Snapshot()

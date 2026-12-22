@@ -222,8 +222,7 @@ type DB struct {
 	postPinReuseEnabled     bool
 	postPinLagThreshold     uint64
 	postPinRetiredRingCap   int
-	activeSealCommitSeq     atomic.Uint64
-	activeSealDataCommitSeq atomic.Uint64
+	activeSealPin           atomic.Pointer[activeSealPinV1]
 
 	readOnly                       bool
 	allowHybridRemoteReadWrite     bool

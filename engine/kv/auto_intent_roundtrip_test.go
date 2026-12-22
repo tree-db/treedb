@@ -980,6 +980,7 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			doc["vlog_block_codec"] = "unknown_future_codec"
+			delete(doc, "integrity_sha256")
 			corrupt, err := json.MarshalIndent(doc, "", "  ")
 			if err != nil {
 				t.Fatal(err)

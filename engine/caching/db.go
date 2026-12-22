@@ -23393,6 +23393,37 @@ func clampAdaptiveFollowUpMaxSegmentBytes(baseMax, totalBytes int64) int64 {
 	return baseMax
 }
 
+// adaptiveFollowUpCoalesceMaxSegments scales the follow-up small-segment
+// coalescing batch size when total value_vlog segments exceed the engine's
+// sealed-mmap target (valuelog.MaxMappedSealedSegments, clamped to [16, 256]
+// to match engine/db.adaptiveVlogTargetSegmentCount). When deadlineShrunk is
+// set, the AIMD backoff floor of 2 is preserved regardless of segment count.
+func adaptiveFollowUpCoalesceMaxSegments(segmentsTotal int, deadlineShrunk bool) int {
+	if deadlineShrunk {
+		return 2
+	}
+	target := valuelog.MaxMappedSealedSegments
+	if target <= 0 {
+		target = 64
+	}
+	if target < 16 {
+		target = 16
+	}
+	if target > 256 {
+		target = 256
+	}
+	switch {
+	case segmentsTotal >= 3*target:
+		return 12
+	case segmentsTotal >= 2*target:
+		return 8
+	case segmentsTotal > target:
+		return 6
+	default:
+		return 4
+	}
+}
+
 func (db *DB) runVlogGenerationFollowUpCoalesce(
 	planner backendValueLogRewritePlanner,
 	rewriter backendValueLogRewriter,
@@ -23794,12 +23825,13 @@ func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
 	if !vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, followPlan.SourceFileIDs) {
 		return nil
 	}
+	execMaxFollowUpCoalesceSegments := adaptiveFollowUpCoalesceMaxSegments(followPlan.SegmentsTotal, db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load())
 	rejected := db.snapshotVlogGenerationCoalesceRejected()
 	followIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(
 		followPlan.SelectedSegments,
 		db.vlogGenerationRewriteHistory,
 		rewritePenalties,
-		maxFollowUpCoalesceSegments,
+		execMaxFollowUpCoalesceSegments,
 		0,
 		remainingBudget,
 		rejected,
@@ -23812,7 +23844,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
 			if neededBytes, deferred := db.vlogGenerationCoalesceDeferredPairBytes(
 				followPlan.SelectedSegments,
 				rewritePenalties,
-				maxFollowUpCoalesceSegments,
+				execMaxFollowUpCoalesceSegments,
 				rejected,
 			); deferred {
 				setVlogGenerationCoalesceOutcome(opts, vlogGenerationFollowUpCoalesceBudgetDeferred, neededBytes)

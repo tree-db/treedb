@@ -2387,7 +2387,8 @@ const (
 	compactStoragePolicyValueLogRewriteMinStaleBytes = 8 << 20
 	compactStorageMaterialStaleValueLogRatioPPM      = uint64(50_000) // 5%
 
-	compactStorageFullConsolidateSmallValueLogMaxBytes        int64 = 1 << 20
+	compactStorageFullConsolidateSmallValueLogMinCapBytes     int64 = 1 << 20
+	compactStorageFullConsolidateSmallValueLogMaxBytes        int64 = 4 << 20
 	compactStorageFullConsolidateSmallValueLogMinCount        int   = 2
 	compactStorageFullConsolidateSmallValueLogStandaloneCount int   = 4
 )
@@ -2418,8 +2419,13 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 		if opts.Mode == CompactStorageFull &&
 			opts.ValueLogRewriteMinSegmentStaleRatio == 0 &&
 			opts.ValueLogRewriteMinSegmentStaleBytes == 0 &&
-			(opts.ValueLogRewriteMaxSegmentBytes == 0 || opts.ValueLogRewriteMaxSegmentBytes > compactStorageFullConsolidateSmallValueLogMaxBytes) {
+			(opts.ValueLogRewriteMaxSegmentBytes == 0 || opts.ValueLogRewriteMaxSegmentBytes > compactStorageFullConsolidateSmallValueLogMinCapBytes) {
 			consolidateSmallMaxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
+			if opts.ValueLogRewriteMaxSegmentBytes > 0 {
+				if half := opts.ValueLogRewriteMaxSegmentBytes / 2; half < consolidateSmallMaxBytes {
+					consolidateSmallMaxBytes = half
+				}
+			}
 			consolidateSmallMinCount = compactStorageFullConsolidateSmallValueLogMinCount
 			consolidateSmallStandaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount
 		}

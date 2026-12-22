@@ -404,6 +404,11 @@ type ValueLogRewriteOnlineOptions struct {
 	// coalesceSaturated indicates the bounded skip-group cache saturated and
 	// standalone coalescing is cooling down to avoid evict/retry cycling.
 	coalesceSaturated bool
+	// coalesceWritableFileIDs, when non-nil, carries the verified set of
+	// currently writable value-log file IDs from valuelog.Manager so sealed
+	// singleton spilled rewrite lanes (highest-seq file in a lane with no open
+	// writer) can still enter the coalescing pool.
+	coalesceWritableFileIDs map[uint32]struct{}
 	// coalesceOnlyPass runs a decoupled follow-up pass that considers only
 	// small sealed lane-253 coalescing candidates (skipping unrelated stale or
 	// codec-upgrade sources) so producer rewrites cannot starve coalescing
@@ -3181,6 +3186,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 			opts.promotionIntent = &intent
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		opts.coalesceWritableFileIDs = db.currentWritableFileIDSet()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		opts.coalesceCopyBytesByID = liveCopyByID
@@ -3769,6 +3775,31 @@ func isRewriteLaneReserved(lane uint32, reserved []uint32) bool {
 	return false
 }
 
+// isCoalesceableRewriteLane reports whether lane is a non-primary, non-system,
+// non-leaf rewrite lane that is not currently reserved for an active producer
+// or subsystem. This covers both the default lane (253) and historical spilled
+// rewrite lanes (e.g. 125..252).
+func isCoalesceableRewriteLane(lane uint32, reserved []uint32) bool {
+	if lane == 0 || lane == valuelog.SystemLaneID || lane == rewriteLeafLogLaneID {
+		return false
+	}
+	return !isRewriteLaneReserved(lane, reserved)
+}
+
+func (db *DB) currentWritableFileIDSet() map[uint32]struct{} {
+	if db == nil || db.valueLogManager == nil {
+		return nil
+	}
+	ids := db.valueLogManager.CurrentWritableFileIDs()
+	out := make(map[uint32]struct{}, len(ids))
+	for _, id := range ids {
+		if id != 0 {
+			out[id] = struct{}{}
+		}
+	}
+	return out
+}
+
 func effectiveRewriteCoalesceTargetBytes(opts ValueLogRewriteOnlineOptions) int64 {
 	if opts.coalesceTargetSegmentBytes > 0 {
 		return opts.coalesceTargetSegmentBytes
@@ -3792,7 +3823,7 @@ func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
 
 // HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
 // check (no reachability scan) for at least two sealed, local, non-protected,
-// small rewrite-lane (253) segments eligible for coalescing under opts.
+// small unreserved rewrite-lane segments eligible for coalescing under opts.
 func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
 	if db == nil || db.valueLogManager == nil {
 		return false
@@ -3803,9 +3834,8 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	if saturated {
 		return false
 	}
-	if isRewriteLaneReserved(defaultRewriteLaneID, db.valueLogManager.ReservedRewriteLanes()) {
-		return false
-	}
+	reservedLanes := db.valueLogManager.ReservedRewriteLanes()
+	writable := db.currentWritableFileIDSet()
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(db.effectiveValueLogRewriteMaxSegmentBytes(opts))
 	if smallCoalesceMaxBytes <= 0 {
 		return false
@@ -3855,13 +3885,16 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 		if f == nil || f.IsRemote() {
 			continue
 		}
-		if _, ok := active[id]; ok {
+		if _, ok := writable[id]; ok {
+			continue
+		}
+		if _, ok := active[id]; ok && writable == nil {
 			continue
 		}
 		if _, ok := protectedIDs[id]; ok {
 			continue
 		}
-		if lane, _ := valuelog.DecodeFileID(id); lane != defaultRewriteLaneID {
+		if lane, _ := valuelog.DecodeFileID(id); !isCoalesceableRewriteLane(lane, reservedLanes) {
 			continue
 		}
 		size := fileSize(f)
@@ -4225,7 +4258,6 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
-	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {
@@ -4238,12 +4270,22 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		if f == nil {
 			continue
 		}
+		sealedSingletonSpill := false
 		if !explicitSources {
-			if _, ok := active[id]; ok {
-				continue
-			}
 			if _, ok := protectedIDs[id]; ok {
 				continue
+			}
+			if _, ok := active[id]; ok {
+				if liveByID != nil && opts.coalesceWritableFileIDs != nil && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 {
+					if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
+						if _, isWritable := opts.coalesceWritableFileIDs[id]; !isWritable {
+							sealedSingletonSpill = true
+						}
+					}
+				}
+				if !sealedSingletonSpill {
+					continue
+				}
 			}
 		}
 		var size int64
@@ -4369,8 +4411,8 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 			}
 		}
-		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
-			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
+		if !explicitSources && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
+			if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
 				copyBytes := liveBytes
 				if opts.coalesceCopyBytesByID != nil {
 					if cb, ok := opts.coalesceCopyBytesByID[id]; ok {
@@ -4388,8 +4430,8 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				coalesceSizes[id] = size
 			}
 		}
-		if opts.coalesceOnlyPass || (!staleEligible && !codecUpgrade) {
-			if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= opts.consolidateSmallPrimarySegmentsMaxBytes {
+		if opts.coalesceOnlyPass || sealedSingletonSpill || (!staleEligible && !codecUpgrade) {
+			if !opts.coalesceOnlyPass && !sealedSingletonSpill && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= opts.consolidateSmallPrimarySegmentsMaxBytes {
 				if lane, _ := valuelog.DecodeFileID(id); lane == 0 {
 					smallPrimaryCandidates = append(smallPrimaryCandidates, rewriteSourceSegment{
 						fileID:        id,
@@ -5400,6 +5442,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			opts.promotionIntent = &intent
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		opts.coalesceWritableFileIDs = db.currentWritableFileIDSet()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		opts.coalesceCopyBytesByID = liveCopyByID
@@ -6749,6 +6792,12 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 	}
 	retirementCandidates := make([]uint32, 0, len(oldValueIDs)+len(newValueIDs))
+	var writableForRetire map[uint32]struct{}
+	var reservedForRetire []uint32
+	if allowActiveSkip && db.valueLogManager != nil {
+		writableForRetire = db.currentWritableFileIDSet()
+		reservedForRetire = db.valueLogManager.ReservedRewriteLanes()
+	}
 	addRetirementCandidate := func(id uint32, existedBefore bool) {
 		// Remote segments are immutable external storage and must NEVER be
 		// marked zombie or passed to local deletion/os.Remove.
@@ -6764,10 +6813,22 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		// When active-segment skipping is enabled, avoid marking currently
 		// active pre-existing segments zombie. Concurrent writers may still be
 		// appending records whose pointers are not yet visible in the backend
-		// index.
+		// index. Sealed (non-writable) rewrite-lane sources are allowed through
+		// observed-source GC revalidation so coalesced singleton spill lanes
+		// can be reclaimed.
 		if existedBefore && allowActiveSkip {
 			if _, ok := activeIDs[id]; ok {
-				return
+				allowSealedRewriteSource := false
+				if writableForRetire != nil {
+					if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, reservedForRetire) {
+						if _, isWritable := writableForRetire[id]; !isWritable {
+							allowSealedRewriteSource = true
+						}
+					}
+				}
+				if !allowSealedRewriteSource {
+					return
+				}
 			}
 		}
 		retirementCandidates = append(retirementCandidates, id)

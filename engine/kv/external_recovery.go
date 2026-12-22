@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,6 +36,10 @@ type ExternalRecoveryConfig struct {
 	Identity           string
 	MaxCheckpointBytes int64
 	MaxCheckpointFiles int
+	// World optionally supplies a go-dst-kit simulation World for
+	// external-recovery filesystem operations. Nil preserves exact production
+	// stdlib OS behavior with zero extra overhead.
+	World *dstWorld
 }
 
 // ExternalRecoveryCheckpoint certifies one retained physical root together
@@ -87,6 +92,7 @@ type ExternalRecovery struct {
 	retained      []externalRetainedCut
 	options       Options
 	dataDirectory string
+	world         *dstWorld
 	// Per-owner fault injection never changes another database's behavior.
 	testCut func(string) error
 }
@@ -141,7 +147,7 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 	if err != nil {
 		return nil, err
 	}
-	o := &ExternalRecovery{dir: dir, config: config, lock: lock}
+	o := &ExternalRecovery{dir: dir, config: config, lock: lock, world: config.World}
 	defer func() {
 		if err != nil {
 			_ = lock.Close()
@@ -363,13 +369,13 @@ func (o *ExternalRecovery) publishCut(ctx context.Context, cut *backenddb.Physic
 	if gen == 0 {
 		return ExternalRecoveryCheckpoint{}, ErrExternalRecovery
 	}
-	stage, err := externalMkdirTemp(filepath.Join(o.dir, "checkpoints"), ".staging-")
+	stage, err := externalMkdirTempW(o.world, filepath.Join(o.dir, "checkpoints"), ".staging-")
 	if err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
-	defer externalRemoveAll(stage)
+	defer externalRemoveAllW(o.world, stage)
 	image := filepath.Join(stage, "db")
-	if err := backenddb.EnsureStorageLayoutDirs(0700, image); err != nil {
+	if err := externalEnsureDirW(o.world, 0700, image); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
 	root, err := cut.RetainedRootV1()
@@ -386,7 +392,7 @@ func (o *ExternalRecovery) publishCut(ctx context.Context, cut *backenddb.Physic
 	if int64(len(rootBytes)) > o.config.MaxCheckpointBytes || o.config.MaxCheckpointFiles < 1 {
 		return ExternalRecoveryCheckpoint{}, ErrExternalRecovery
 	}
-	if err := externalAtomicFile(filepath.Join(image, "root.json"), rootBytes); err != nil {
+	if err := externalAtomicFileW(o.world, filepath.Join(image, "root.json"), rootBytes); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
 	cert := ExternalRecoveryCheckpoint{Version: 2, Identity: o.config.Identity, Generation: gen, Root: externalPersistentRoot(cut.StateToken()), Metadata: append([]byte(nil), metadata...), PreviousGeneration: o.checkpoint.Generation, PreviousDigest: o.checkpoint.Digest, DataDirectory: dataDirectory}
@@ -403,7 +409,7 @@ func (o *ExternalRecovery) publishCut(ctx context.Context, cut *backenddb.Physic
 	if len(raw) > 4<<20 {
 		return ExternalRecoveryCheckpoint{}, fmt.Errorf("%w: encoded certificate exceeds recovery read limit", ErrExternalRecovery)
 	}
-	if err := externalAtomicFile(filepath.Join(stage, "certificate.json"), raw); err != nil {
+	if err := externalAtomicFileW(o.world, filepath.Join(stage, "certificate.json"), raw); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
 	if err := o.cut("image-stable"); err != nil {
@@ -411,13 +417,13 @@ func (o *ExternalRecovery) publishCut(ctx context.Context, cut *backenddb.Physic
 	}
 	final := filepath.Join(o.dir, "checkpoints", fmt.Sprintf("%020d", gen))
 	// A failed previous attempt can leave the next generation unreferenced.
-	if err := externalRemoveAll(final); err != nil {
+	if err := externalRemoveAllW(o.world, final); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
-	if err := externalRename(stage, final); err != nil {
+	if err := externalRenameW(o.world, stage, final); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
-	if err := externalSyncDir(filepath.Dir(final)); err != nil {
+	if err := externalSyncDirW(o.world, filepath.Dir(final)); err != nil {
 		return ExternalRecoveryCheckpoint{}, err
 	}
 	if err := o.cut("before-current"); err != nil {
@@ -431,7 +437,7 @@ func (o *ExternalRecovery) publishCut(ctx context.Context, cut *backenddb.Physic
 	// Close as well; the poisoned owner cannot accept another mutation/checkpoint.
 	o.retained = append(o.retained, externalRetainedCut{cut: cut, dataDirectory: dataDirectory, generation: gen})
 	keepCut = true
-	if err := externalAtomicFile(filepath.Join(o.dir, "CURRENT"), pointer); err != nil {
+	if err := externalAtomicFileW(o.world, filepath.Join(o.dir, "CURRENT"), pointer); err != nil {
 		o.poison = fmt.Errorf("%w: ambiguous checkpoint publication: %v", ErrExternalRecovery, err)
 		return ExternalRecoveryCheckpoint{}, o.poison
 	}
@@ -463,7 +469,7 @@ func externalPersistentRoot(state backenddb.StateToken) backenddb.StateToken {
 
 func (o *ExternalRecovery) cleanupImages() error {
 	root := filepath.Join(o.dir, "checkpoints")
-	entries, err := os.ReadDir(root)
+	entries, err := externalReadDirW(o.world, root)
 	if err != nil {
 		return err
 	}
@@ -483,12 +489,12 @@ func (o *ExternalRecovery) cleanupImages() error {
 			remove = n > current || (n < current && current-n > 1)
 		}
 		if remove {
-			if err := externalRemoveAll(filepath.Join(root, name)); err != nil {
+			if err := externalRemoveAllW(o.world, filepath.Join(root, name)); err != nil {
 				return err
 			}
 		}
 	}
-	return errors.Join(externalSyncDir(root), o.cleanupDataDirectories())
+	return errors.Join(externalSyncDirW(o.world, root), o.cleanupDataDirectories())
 }
 
 func (o *ExternalRecovery) cut(stage string) error {
@@ -528,7 +534,7 @@ func (o *ExternalRecovery) imageDir(gen uint64) string {
 // generations require an earlier stable CURRENT and cannot be reset to genesis
 // when that authority is missing. Validate before any namespace cleanup.
 func (o *ExternalRecovery) validateUncertifiedGenesis() error {
-	entries, err := os.ReadDir(filepath.Join(o.dir, "checkpoints"))
+	entries, err := externalReadDirW(o.world, filepath.Join(o.dir, "checkpoints"))
 	if err != nil {
 		return err
 	}
@@ -539,12 +545,12 @@ func (o *ExternalRecovery) validateUncertifiedGenesis() error {
 		if entry.Name() != fmt.Sprintf("%020d", 1) || !entry.IsDir() {
 			return fmt.Errorf("%w: checkpoint %q exists without CURRENT", ErrExternalRecovery, entry.Name())
 		}
-		raw, err := readExternalBounded(filepath.Join(o.dir, "checkpoints", entry.Name(), "certificate.json"), 4<<20)
+		raw, err := readExternalBoundedW(o.world, filepath.Join(o.dir, "checkpoints", entry.Name(), "certificate.json"), 4<<20)
 		if err != nil {
 			return err
 		}
 		var cert ExternalRecoveryCheckpoint
-		if json.Unmarshal(raw, &cert) != nil || cert.Version != 2 || cert.Identity != o.config.Identity || cert.Generation != 1 || cert.PreviousGeneration != 0 || cert.PreviousDigest != "" {
+		if decodeExternalJSONStrict(raw, &cert) != nil || cert.Version != 2 || cert.Identity != o.config.Identity || cert.Generation != 1 || cert.PreviousGeneration != 0 || cert.PreviousDigest != "" {
 			return fmt.Errorf("%w: invalid initial checkpoint without CURRENT", ErrExternalRecovery)
 		}
 		digest, err := externalDigest(cert)
@@ -557,7 +563,7 @@ func (o *ExternalRecovery) validateUncertifiedGenesis() error {
 
 func (o *ExternalRecovery) readCurrent() (ExternalRecoveryCheckpoint, bool, error) {
 	var cert ExternalRecoveryCheckpoint
-	raw, err := readExternalBounded(filepath.Join(o.dir, "CURRENT"), 8192)
+	raw, err := readExternalBoundedW(o.world, filepath.Join(o.dir, "CURRENT"), 8192)
 	if errors.Is(err, os.ErrNotExist) {
 		return cert, false, nil
 	}
@@ -568,7 +574,7 @@ func (o *ExternalRecovery) readCurrent() (ExternalRecoveryCheckpoint, bool, erro
 		Generation uint64
 		Digest     string
 	}
-	if json.Unmarshal(raw, &pointer) != nil || pointer.Generation == 0 || len(pointer.Digest) != 64 {
+	if decodeExternalJSONStrict(raw, &pointer) != nil || pointer.Generation == 0 || len(pointer.Digest) != 64 {
 		return cert, false, ErrExternalRecovery
 	}
 	cert, err = o.readCertificate(pointer.Generation, pointer.Digest)
@@ -577,11 +583,11 @@ func (o *ExternalRecovery) readCurrent() (ExternalRecoveryCheckpoint, bool, erro
 
 func (o *ExternalRecovery) readCertificate(generation uint64, expectedDigest string) (ExternalRecoveryCheckpoint, error) {
 	var cert ExternalRecoveryCheckpoint
-	raw, err := readExternalBounded(filepath.Join(filepath.Dir(o.imageDir(generation)), "certificate.json"), 4<<20)
+	raw, err := readExternalBoundedW(o.world, filepath.Join(filepath.Dir(o.imageDir(generation)), "certificate.json"), 4<<20)
 	if err != nil {
 		return cert, err
 	}
-	if err := json.Unmarshal(raw, &cert); err != nil {
+	if err := decodeExternalJSONStrict(raw, &cert); err != nil {
 		return cert, err
 	}
 	digest, err := externalDigest(cert)
@@ -598,7 +604,7 @@ func (o *ExternalRecovery) verifyImage(cert ExternalRecoveryCheckpoint) error {
 	if len(cert.Files) != 1 || cert.Files[0].Path != "root.json" || cert.Files[0].Bytes < 1 || cert.Files[0].Bytes > 64<<10 || cert.Files[0].Bytes > o.config.MaxCheckpointBytes || o.config.MaxCheckpointFiles < 1 {
 		return ErrExternalRecovery
 	}
-	raw, err := readExternalBounded(filepath.Join(o.imageDir(cert.Generation), "root.json"), 64<<10)
+	raw, err := readExternalBoundedW(o.world, filepath.Join(o.imageDir(cert.Generation), "root.json"), 64<<10)
 	if err != nil {
 		return err
 	}
@@ -611,11 +617,11 @@ func (o *ExternalRecovery) verifyImage(cert ExternalRecoveryCheckpoint) error {
 
 func (o *ExternalRecovery) readRetainedRoot(cert ExternalRecoveryCheckpoint) (backenddb.RetainedPhysicalRootV1, error) {
 	var root backenddb.RetainedPhysicalRootV1
-	raw, err := readExternalBounded(filepath.Join(o.imageDir(cert.Generation), "root.json"), 64<<10)
+	raw, err := readExternalBoundedW(o.world, filepath.Join(o.imageDir(cert.Generation), "root.json"), 64<<10)
 	if err != nil {
 		return root, err
 	}
-	if err := json.Unmarshal(raw, &root); err != nil {
+	if err := decodeExternalJSONStrict(raw, &root); err != nil {
 		return root, err
 	}
 	if root.State != cert.Root {
@@ -625,6 +631,19 @@ func (o *ExternalRecovery) readRetainedRoot(cert ExternalRecoveryCheckpoint) (ba
 		return root, ErrExternalRecovery
 	}
 	return root, nil
+}
+
+func decodeExternalJSONStrict(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: invalid JSON: %v", ErrExternalRecovery, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("%w: trailing data in JSON", ErrExternalRecovery)
+	}
+	return nil
 }
 
 func externalDigest(cert ExternalRecoveryCheckpoint) (string, error) {
@@ -729,7 +748,7 @@ func (o *ExternalRecovery) cleanupDataDirectories() error {
 	for _, retained := range o.retained {
 		keep[retained.dataDirectory] = true
 	}
-	entries, err := os.ReadDir(o.dir)
+	entries, err := externalReadDirW(o.world, o.dir)
 	if err != nil {
 		return err
 	}
@@ -741,9 +760,9 @@ func (o *ExternalRecovery) cleanupDataDirectories() error {
 		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			return ErrExternalRecovery
 		}
-		if err := externalRemoveAll(filepath.Join(o.dir, name)); err != nil {
+		if err := externalRemoveAllW(o.world, filepath.Join(o.dir, name)); err != nil {
 			return err
 		}
 	}
-	return externalSyncDir(o.dir)
+	return externalSyncDirW(o.world, o.dir)
 }

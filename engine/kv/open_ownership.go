@@ -79,13 +79,18 @@ func resolveOpenOwnershipDirectory(dir string) (string, error) {
 }
 
 func refuseExternalRecoveryEnclosingLayout(dir, root string) error {
+	return refuseExternalRecoveryEnclosingLayoutW(nil, dir, root)
+}
+
+func refuseExternalRecoveryEnclosingLayoutW(w *dstWorld, dir, root string) error {
 	if dir == root {
 		return nil
 	}
-	if err := refuseExternalRecoveryDirectory(root); err != nil {
+	if err := refuseExternalRecoveryDirectoryW(w, root); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(filepath.Join(root, "index.db")); err == nil {
+	target := filepath.Join(root, "index.db")
+	if _, err := lstatWithWorld(w, target); err == nil {
 		return fmt.Errorf("%w: enclosing directory already contains a database", ErrExternalRecovery)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -94,7 +99,12 @@ func refuseExternalRecoveryEnclosingLayout(dir, root string) error {
 }
 
 func refuseExternalRecoveryDirectory(dir string) error {
-	if _, err := os.Lstat(filepath.Join(dir, externalRecoveryMarker)); err == nil {
+	return refuseExternalRecoveryDirectoryW(nil, dir)
+}
+
+func refuseExternalRecoveryDirectoryW(w *dstWorld, dir string) error {
+	target := filepath.Join(dir, externalRecoveryMarker)
+	if _, err := lstatWithWorld(w, target); err == nil {
 		return fmt.Errorf("%w: use OpenExternalRecovery for this directory", ErrExternalRecovery)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

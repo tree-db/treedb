@@ -339,6 +339,35 @@ func TestBgStorageMaintain_Sub1MiBZeroDeadLeafGenerationsConvergeToNoOp(t *testi
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	// Same-epoch co-grouping packs all 24 rolled files from one batch into
+	// one writable generation; close, split via standalone backend, and reopen
+	// so this test still exercises legacy >=12 sub-1 MiB zero-dead
+	// 1-file-per-generation convergence.
+	rawDir := db.backend.Dir()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close before manifest split: %v", err)
+	}
+	rawDB, err := treedbdb.Open(treedbdb.Options{
+		Dir:                        rawDir,
+		CommandWAL:                 true,
+		ResolvedProfile:            treedbdb.ProfileCommandWALDurable,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open raw backend for manifest split: %v", err)
+	}
+	if err := rawDB.SplitLeafGenerationManifestForTest(true); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("SplitLeafGenerationManifestForTest: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("Close raw backend after manifest split: %v", err)
+	}
+	db, err = Open(opts)
+	if err != nil {
+		t.Fatalf("reopen after manifest split: %v", err)
+	}
 
 	ctx := context.Background()
 	beforePlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageDefault})

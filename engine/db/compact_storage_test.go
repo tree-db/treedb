@@ -5106,64 +5106,7 @@ func TestCompactStorageFullConsolidatesSmallSealedPrimaryValueLogSegments(t *tes
 // 1-file-per-generation zero-dead fixtures after same-epoch co-grouping.
 func splitSealedLeafGenerationsForConsolidationTest(t *testing.T, db *DB, includeWritable bool) {
 	t.Helper()
-	db.mu.Lock()
-	base := db.leafGenerationManifest.clone()
-	db.mu.Unlock()
-	if base == nil {
-		t.Fatal("missing leaf generation manifest")
-	}
-	next := &leafGenerationManifest{
-		Version:          base.Version,
-		ManifestRevision: base.ManifestRevision,
-		NextGenerationID: 1,
-	}
-	changed := false
-	for _, gen := range base.Generations {
-		if (gen.State == leafGenerationStateSealed || (includeWritable && gen.State == leafGenerationStateWritable)) && len(gen.FileIDs) > 1 {
-			changed = true
-			for i, fid := range gen.FileIDs {
-				id := next.NextGenerationID
-				next.NextGenerationID++
-				state := leafGenerationStateSealed
-				sealedSeq := gen.SealedCommitSeq
-				if gen.State == leafGenerationStateWritable && i == len(gen.FileIDs)-1 {
-					state = leafGenerationStateWritable
-					sealedSeq = 0
-					next.CurrentGenerationID = id
-				} else if sealedSeq == 0 {
-					sealedSeq = gen.PublishedCommitSeq
-				}
-				next.Generations = append(next.Generations, leafGenerationRecord{
-					GenerationID:       id,
-					State:              state,
-					FileIDs:            []uint32{fid},
-					CreatedCommitSeq:   gen.CreatedCommitSeq,
-					SealedCommitSeq:    sealedSeq,
-					PublishedCommitSeq: gen.PublishedCommitSeq,
-				})
-			}
-			continue
-		}
-		id := next.NextGenerationID
-		next.NextGenerationID++
-		rec := gen
-		rec.GenerationID = id
-		rec.FileIDs = append([]uint32(nil), gen.FileIDs...)
-		if rec.State == leafGenerationStateWritable {
-			next.CurrentGenerationID = id
-		}
-		next.Generations = append(next.Generations, rec)
-	}
-	if !changed {
-		return
-	}
-	if err := db.replaceLeafGenerationManifest(next); err != nil {
-		t.Fatalf("replaceLeafGenerationManifest: %v", err)
-	}
-	db.mu.Lock()
-	db.leafGenerationManifest = next
-	db.mu.Unlock()
-	if err := db.publishLeafGenerationState(false); err != nil {
-		t.Fatalf("publishLeafGenerationState: %v", err)
+	if err := db.SplitLeafGenerationManifestForTest(includeWritable); err != nil {
+		t.Fatalf("SplitLeafGenerationManifestForTest: %v", err)
 	}
 }

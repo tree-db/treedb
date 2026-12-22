@@ -439,6 +439,96 @@ func TestSerialSeq_ConcurrentSameTableMonotonic(t *testing.T) {
 	}
 }
 
+func TestSerialSeq_ResetSerializesWithReplacementEntryAllocation(t *testing.T) {
+	mgr, cleanup := openSerialSeqTestManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const tbl = "seq_reset_barrier"
+	if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+		Name: tbl,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an initial reservation so backing sequence doc exists.
+	id, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+	if err != nil || id != 1 {
+		t.Fatalf("initial nextSerialValue = (%d, %v), want (1, nil)", id, err)
+	}
+
+	origDeleteDocs := deletePersistedTableSerialDocsFn
+	defer func() { deletePersistedTableSerialDocsFn = origDeleteDocs }()
+
+	inDelete := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	deletePersistedTableSerialDocsFn = func(m *collections.CollectionManager, table string) {
+		if table == tbl {
+			close(inDelete)
+			<-releaseDelete
+		}
+		origDeleteDocs(m, table)
+	}
+
+	resetDone := make(chan struct{})
+	go func() {
+		defer close(resetDone)
+		resetTableSerialSequences(mgr, tbl)
+	}()
+
+	<-inDelete
+
+	allocDone := make(chan int64, 1)
+	allocErr := make(chan error, 1)
+	go func() {
+		next, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+		if err != nil {
+			allocErr <- err
+			return
+		}
+		allocDone <- next
+	}()
+
+	// While doc deletion is still in progress, the replacement allocator MUST stay blocked.
+	select {
+	case next := <-allocDone:
+		t.Fatalf("replacement allocator returned %d before reset deleted sequence docs", next)
+	case err := <-allocErr:
+		t.Fatalf("replacement allocator failed early: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseDelete)
+	<-resetDone
+
+	select {
+	case err := <-allocErr:
+		t.Fatalf("replacement allocator failed: %v", err)
+	case next := <-allocDone:
+		if next != 1 {
+			t.Fatalf("next id after reset = %d, want 1", next)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("replacement allocator timed out after reset completed")
+	}
+
+	// The replacement entry's backing sequence doc MUST exist on disk and match the reserved block.
+	persistedVal, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id")
+	if err != nil {
+		t.Fatalf("loadPersistedSerialValue: %v", err)
+	}
+	if !hasPersisted || persistedVal != serialReserveBlockSize {
+		t.Fatalf("persisted high-water after reset+alloc = (%d, %v), want (%d, true)", persistedVal, hasPersisted, serialReserveBlockSize)
+	}
+}
+
 func BenchmarkSerialInsertDurable(b *testing.B) {
 	mgr, cleanup := openSerialSeqTestManager(b)
 	defer cleanup()

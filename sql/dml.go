@@ -2879,6 +2879,11 @@ func prepareInsertDocsWithMgr(
 
 const serialReserveBlockSize int64 = 64
 
+type serialTableKey struct {
+	dbID  any
+	table string
+}
+
 type serialSeqKey struct {
 	dbID   any
 	table  string
@@ -2894,17 +2899,26 @@ type serialSeqEntry struct {
 }
 
 var (
-	serialSeqMu  sync.Mutex
-	serialSeqMap = make(map[serialSeqKey]*serialSeqEntry)
+	serialSeqMu       sync.Mutex
+	serialSeqMap      = make(map[serialSeqKey]*serialSeqEntry)
+	serialTableResets = make(map[serialTableKey]chan struct{})
 
-	// persistSerialValueFn is indirection used by unit tests to observe
-	// concurrent persistence calls without holding serialSeqMu.
-	persistSerialValueFn = savePersistedSerialValue
+	// persistSerialValueFn and deletePersistedTableSerialDocsFn are indirections
+	// used by unit tests to observe concurrent persistence and reset behavior
+	// without holding serialSeqMu.
+	persistSerialValueFn             = savePersistedSerialValue
+	deletePersistedTableSerialDocsFn = deletePersistedTableSerialDocs
 )
 
 func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
+	tkey := serialTableKey{dbID: key.dbID, table: key.table}
 	for {
 		serialSeqMu.Lock()
+		if waitCh, resetting := serialTableResets[tkey]; resetting {
+			serialSeqMu.Unlock()
+			<-waitCh
+			continue
+		}
 		e, ok := serialSeqMap[key]
 		if !ok {
 			e = &serialSeqEntry{}
@@ -3029,28 +3043,7 @@ func savePersistedSerialValue(mgr *collections.CollectionManager, table, colName
 	return err
 }
 
-func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, table string) {
-	if mgr == nil {
-		return
-	}
-	dbID := mgr.BackendIdentity()
-	var evicted []*serialSeqEntry
-	serialSeqMu.Lock()
-	for k, e := range serialSeqMap {
-		if k.dbID == dbID && k.table == table {
-			delete(serialSeqMap, k)
-			evicted = append(evicted, e)
-		}
-	}
-	serialSeqMu.Unlock()
-	for _, e := range evicted {
-		e.mu.Lock()
-		e.evicted = true
-		e.initialized = false
-		e.cur = 0
-		e.persistedHighWater = 0
-		e.mu.Unlock()
-	}
+func deletePersistedTableSerialDocs(mgr *collections.CollectionManager, table string) {
 	col, err := mgr.OpenCollection(reservedSequencesCollection)
 	if err != nil {
 		return
@@ -3066,6 +3059,49 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 	if len(toDelete) > 0 {
 		_, _ = col.DeleteBatch(toDelete)
 	}
+}
+
+func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, table string) {
+	if mgr == nil {
+		return
+	}
+	dbID := mgr.BackendIdentity()
+	tkey := serialTableKey{dbID: dbID, table: table}
+	var done chan struct{}
+	var evicted []*serialSeqEntry
+	for {
+		serialSeqMu.Lock()
+		if waitCh, resetting := serialTableResets[tkey]; resetting {
+			serialSeqMu.Unlock()
+			<-waitCh
+			continue
+		}
+		done = make(chan struct{})
+		serialTableResets[tkey] = done
+		for k, e := range serialSeqMap {
+			if k.dbID == dbID && k.table == table {
+				delete(serialSeqMap, k)
+				evicted = append(evicted, e)
+			}
+		}
+		serialSeqMu.Unlock()
+		break
+	}
+	defer func() {
+		serialSeqMu.Lock()
+		delete(serialTableResets, tkey)
+		serialSeqMu.Unlock()
+		close(done)
+	}()
+	for _, e := range evicted {
+		e.mu.Lock()
+		e.evicted = true
+		e.initialized = false
+		e.cur = 0
+		e.persistedHighWater = 0
+		e.mu.Unlock()
+	}
+	deletePersistedTableSerialDocsFn(mgr, table)
 }
 
 func resetTableSerialSequences(mgr *collections.CollectionManager, table string) {

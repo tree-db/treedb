@@ -326,7 +326,10 @@ func (c *Collection) appendSplitInsertSystemDeltaV1(it iterator.UnsafeIterator, 
 	if len(entry.value) > inlineCapacity {
 		// Each builder attempt owns fresh pointers until the atomic root publisher
 		// consumes them. Keep pre-publication failures pinned until operation exit.
-		ptrs, appendErr := c.db.AppendValueLogValues([][]byte{entry.value})
+		// This builder runs under writeMu; use nested prepare admission so a
+		// queued GC writer cannot deadlock with an optimistic reader waiting for
+		// writeMu.RLock while preserving pending-append pointer pinning.
+		ptrs, appendErr := c.db.AppendValueLogValuesNested([][]byte{entry.value})
 		if appendErr != nil {
 			return fail(appendErr)
 		}

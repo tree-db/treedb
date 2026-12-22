@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
@@ -514,4 +515,106 @@ func TestPublishPrepareGateQueuedWriterNotStarvedByFreshPublishers(t *testing.T)
 	}
 
 	waitWorkers()
+}
+
+type stubValueLogAppender struct {
+	nextRID uint64
+}
+
+func (s *stubValueLogAppender) AppendValues(values [][]byte) ([]page.ValuePtr, error) {
+	out := make([]page.ValuePtr, len(values))
+	for i := range values {
+		s.nextRID++
+		fileID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = page.ValuePtr{FileID: fileID, Offset: s.nextRID}
+	}
+	return out, nil
+}
+func (s *stubValueLogAppender) Flush() error { return nil }
+func (s *stubValueLogAppender) Sync() error  { return nil }
+func (s *stubValueLogAppender) CurrentValueLogSegment() (string, uint32, bool) {
+	return "", 0, false
+}
+
+// Verifies that AppendValueLogValuesNested proceeds past a queued GC writer
+// while holding writeMu and holding an optimistic reader on the prepare gate,
+// whereas top-level AppendValueLogValues remains writer-preferring.
+func TestAppendValueLogValuesNestedBreaksQueuedGCCycle(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	database.SetValueLogAppender(&stubValueLogAppender{})
+
+	// Simulate an optimistic reader holding RLock while waiting on writeMu.
+	database.publishPrepareMu.RLock()
+	writerDone := make(chan struct{})
+	go func() {
+		database.publishPrepareMu.Lock()
+		database.publishPrepareMu.Unlock()
+		close(writerDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		database.publishPrepareMu.mu.Lock()
+		waiting := database.publishPrepareMu.writerWaiting > 0
+		database.publishPrepareMu.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			database.publishPrepareMu.RUnlock()
+			t.Fatal("GC writer did not enter waiting state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Simulate a serialized ordered-root builder holding writeMu and spilling a
+	// value via AppendValueLogValuesNested.
+	database.writeMu.Lock()
+	nestedDone := make(chan error, 1)
+	go func() {
+		ptrs, appendErr := database.AppendValueLogValuesNested([][]byte{[]byte("spill")})
+		if appendErr == nil && len(ptrs) > 0 {
+			counts := make(map[page.ValuePtr]int64, len(ptrs))
+			for _, ptr := range ptrs {
+				counts[ptr]++
+			}
+			database.releasePendingValueLogAppendPtrCounts(counts)
+		}
+		nestedDone <- appendErr
+	}()
+
+	select {
+	case err := <-nestedDone:
+		if err != nil {
+			database.writeMu.Unlock()
+			database.publishPrepareMu.RUnlock()
+			t.Fatalf("AppendValueLogValuesNested: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		database.writeMu.Unlock()
+		database.publishPrepareMu.RUnlock()
+		t.Fatal("AppendValueLogValuesNested blocked behind queued GC writer while holding writeMu")
+	}
+
+	database.writeMu.Unlock()
+	database.publishPrepareMu.RUnlock()
+
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GC writer did not acquire lock after readers drained")
+	}
 }

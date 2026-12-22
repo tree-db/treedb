@@ -162,6 +162,18 @@ func (db *DB) AppendValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
 	})
 }
 
+// AppendValueLogValuesNested appends values while the caller already holds
+// writeMu or durablePublishMu (for example, inside a serialized ordered-root
+// system-delta builder callback). It uses nested prepare admission so a queued
+// GC writer cannot deadlock with an optimistic reader waiting for those
+// publication locks, while preserving pending-append pointer pinning.
+func (db *DB) AppendValueLogValuesNested(values [][]byte) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectNested(values, func(ptrs []page.ValuePtr) error {
+		db.protectPendingValueLogAppendPtrs(ptrs)
+		return nil
+	})
+}
+
 // AppendValueLogValuesWithFilePin appends values through the configured
 // persistent value-log appender with an optional worker concurrency cap and
 // pins each unique referenced value-log FileID in an isolated pre-spill GC pin

@@ -4,6 +4,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"treedb.dev/internal/retainedalloc"
 )
@@ -27,16 +28,63 @@ const (
 	pageRetentionPin
 )
 
+// PinOwner identifies the subsystem that registered a snapshot/retention pin.
+type PinOwner uint32
+
+const (
+	PinOwnerUnknown PinOwner = iota
+	PinOwnerSnapshot
+	PinOwnerRecoverableRoot
+	PinOwnerBuildGroup
+	PinOwnerOptimisticWrite
+	PinOwnerPageRetention
+	PinOwnerVlogRewrite
+)
+
+// String returns a stable lowercase diagnostic label for o.
+func (o PinOwner) String() string {
+	switch o {
+	case PinOwnerSnapshot:
+		return "snapshot"
+	case PinOwnerRecoverableRoot:
+		return "recoverable_root"
+	case PinOwnerBuildGroup:
+		return "build_group"
+	case PinOwnerOptimisticWrite:
+		return "optimistic_write"
+	case PinOwnerPageRetention:
+		return "page_retention"
+	case PinOwnerVlogRewrite:
+		return "vlog_rewrite"
+	default:
+		return "unknown"
+	}
+}
+
+// PinFloorSnapshot summarizes the lowest active pin across fast and fallback
+// registry slots along with the owner and age of that oldest pin cohort.
+type PinFloorSnapshot struct {
+	MinPinnedSeq   uint64
+	ActivePins     uint64
+	OldestPinOwner PinOwner
+	OldestPinAge   time.Duration
+}
+
 type registryPin struct {
-	seq     uint64
-	purpose pinPurpose
+	seq              uint64
+	purpose          pinPurpose
+	owner            PinOwner
+	acquiredUnixNano int64
 }
 
 type readerRegistryShard struct {
-	seq     atomic.Uint64
-	count   atomic.Int32
-	purpose atomic.Uint32
-	_       [48]byte
+	seq              atomic.Uint64
+	count            atomic.Int32
+	purpose          atomic.Uint32
+	owner            atomic.Uint32
+	_                uint32
+	acquiredUnixNano atomic.Int64
+	_                [32]byte
 }
 
 type ReaderRegistry struct {
@@ -78,7 +126,13 @@ func NewReaderRegistry() *ReaderRegistry {
 // Returns a handle to be used for Unregister. Growth refusal returns zero and
 // the original admission error without publishing a pin.
 func (r *ReaderRegistry) Register(seq uint64) (int64, error) {
-	id, _, err := r.RegisterWithHint(seq, registerHintUnset)
+	id, _, err := r.RegisterWithHintAndOwner(seq, registerHintUnset, PinOwnerUnknown)
+	return id, err
+}
+
+// RegisterWithOwner adds a reader pin tagged with owner for floor telemetry.
+func (r *ReaderRegistry) RegisterWithOwner(seq uint64, owner PinOwner) (int64, error) {
+	id, _, err := r.RegisterWithHintAndOwner(seq, registerHintUnset, owner)
 	return id, err
 }
 
@@ -87,14 +141,24 @@ func (r *ReaderRegistry) Register(seq uint64) (int64, error) {
 // If hint is negative, a fresh shard hint is chosen. Owned fallback growth is
 // admitted before allocation; on refusal the caller must roll back its capture.
 func (r *ReaderRegistry) RegisterWithHint(seq uint64, hint int) (int64, int, error) {
-	return r.registerWithHint(seq, hint, readerPin, false)
+	return r.RegisterWithHintAndOwner(seq, hint, PinOwnerUnknown)
+}
+
+// RegisterWithHintAndOwner adds a reader pin tagged with owner for floor telemetry.
+func (r *ReaderRegistry) RegisterWithHintAndOwner(seq uint64, hint int, owner PinOwner) (int64, int, error) {
+	return r.registerWithHint(seq, hint, readerPin, owner, false)
 }
 
 // RegisterPageRetention pins pages without claiming that a reader can access
 // the logical assets described by them. It uses the same registry and release
 // handle as reader pins; MinPinnedSeq includes both purposes.
 func (r *ReaderRegistry) RegisterPageRetention(seq uint64) (int64, error) {
-	id, _, err := r.registerWithHint(seq, registerHintUnset, pageRetentionPin, false)
+	return r.RegisterPageRetentionWithOwner(seq, PinOwnerPageRetention)
+}
+
+// RegisterPageRetentionWithOwner pins pages tagged with owner for floor telemetry.
+func (r *ReaderRegistry) RegisterPageRetentionWithOwner(seq uint64, owner PinOwner) (int64, error) {
+	id, _, err := r.registerWithHint(seq, registerHintUnset, pageRetentionPin, owner, false)
 	return id, err
 }
 
@@ -102,11 +166,16 @@ func (r *ReaderRegistry) RegisterPageRetention(seq uint64) (int64, error) {
 // It returns zero when all shards hold other sequence/purpose cohorts. Bounded
 // callers can refuse admission without growing the fallback seqs/free arrays.
 func (r *ReaderRegistry) RegisterFastWithHint(seq uint64, hint int) (int64, int) {
-	id, shard, _ := r.registerWithHint(seq, hint, readerPin, true)
+	return r.RegisterFastWithHintAndOwner(seq, hint, PinOwnerUnknown)
+}
+
+// RegisterFastWithHintAndOwner uses only fixed shard storage and tags new cohort claims with owner.
+func (r *ReaderRegistry) RegisterFastWithHintAndOwner(seq uint64, hint int, owner PinOwner) (int64, int) {
+	id, shard, _ := r.registerWithHint(seq, hint, readerPin, owner, true)
 	return id, shard
 }
 
-func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpose, fastOnly bool) (int64, int, error) {
+func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpose, owner PinOwner, fastOnly bool) (int64, int, error) {
 	if hint < 0 {
 		hint = int(r.nextFastShard.Add(1)-1) & fastReaderShardMask
 	} else {
@@ -150,7 +219,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 	// pins continue to coalesce onto existing cohorts first to preserve full
 	// FastReaderShardCount distinct-cohort capacity.
 	if purpose == readerPin && !fastOnly {
-		if id := r.tryClaimFastForPurpose(seq, hint, purpose); id != 0 {
+		if id := r.tryClaimFastForPurpose(seq, hint, purpose, owner); id != 0 {
 			return id, hint, nil
 		}
 	}
@@ -163,7 +232,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 	}
 	for i := 0; i < fastReaderShardCount; i++ {
 		idx := (hint + i) & fastReaderShardMask
-		if id := r.tryClaimFastForPurpose(seq, idx, purpose); id != 0 {
+		if id := r.tryClaimFastForPurpose(seq, idx, purpose, owner); id != 0 {
 			return id, idx, nil
 		}
 	}
@@ -184,7 +253,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 		}
 		r.seqs = append(r.seqs, registryPin{seq: math.MaxUint64})
 	}
-	r.seqs[idx] = registryPin{seq: seq, purpose: purpose}
+	r.seqs[idx] = registryPin{seq: seq, purpose: purpose, owner: owner, acquiredUnixNano: time.Now().UnixNano()}
 	if seq < r.min {
 		r.min = seq
 	}
@@ -337,20 +406,64 @@ func (r *ReaderRegistry) tryJoinFastForPurpose(seq uint64, shard int, purpose pi
 }
 
 func (r *ReaderRegistry) tryClaimFast(seq uint64, shard int) int64 {
-	return r.tryClaimFastForPurpose(seq, shard, readerPin)
+	return r.tryClaimFastForPurpose(seq, shard, readerPin, PinOwnerUnknown)
 }
 
-func (r *ReaderRegistry) tryClaimFastForPurpose(seq uint64, shard int, purpose pinPurpose) int64 {
+func (r *ReaderRegistry) tryClaimFastForPurpose(seq uint64, shard int, purpose pinPurpose, owner PinOwner) int64 {
 	// Only the goroutine that wins this CAS is allowed to publish a new seq for
 	// the shard. This prevents claim losers from overwriting an active shard seq.
 	if !r.fastShards[shard].count.CompareAndSwap(0, -1) {
 		return r.tryJoinFastForPurpose(seq, shard, purpose)
 	}
 
-	// Publish both cohort fields before making the counter positive. First
-	// claims hold mu, so neither minimum scan can mix fields from recycled pins.
+	// Publish cohort fields before making the counter positive. First claims
+	// hold mu, so minimum/telemetry scans cannot mix fields from recycled pins.
 	r.fastShards[shard].seq.Store(seq)
 	r.fastShards[shard].purpose.Store(uint32(purpose))
+	r.fastShards[shard].owner.Store(uint32(owner))
+	r.fastShards[shard].acquiredUnixNano.Store(time.Now().UnixNano())
 	r.fastShards[shard].count.Store(1)
 	return makeFastHandle(shard)
+}
+
+// PinFloorSnapshot reports the lowest active pin sequence across fast shards
+// and fallback slots, plus active pin count, owner, and age relative to nowUnixNano.
+func (r *ReaderRegistry) PinFloorSnapshot(nowUnixNano int64) PinFloorSnapshot {
+	out := PinFloorSnapshot{MinPinnedSeq: math.MaxUint64}
+	if r == nil {
+		return out
+	}
+	if nowUnixNano <= 0 {
+		nowUnixNano = time.Now().UnixNano()
+	}
+	var oldestNS int64
+	consider := func(seq uint64, owner PinOwner, acqNS int64) {
+		if seq < out.MinPinnedSeq || (seq == out.MinPinnedSeq && acqNS > 0 && (oldestNS == 0 || acqNS < oldestNS)) {
+			out.MinPinnedSeq = seq
+			out.OldestPinOwner = owner
+			oldestNS = acqNS
+		}
+	}
+	r.mu.Lock()
+	for i := range r.fastShards {
+		seq := r.fastShards[i].seq.Load()
+		c := r.fastShards[i].count.Load()
+		if c <= 0 {
+			continue
+		}
+		out.ActivePins += uint64(c)
+		consider(seq, PinOwner(r.fastShards[i].owner.Load()), r.fastShards[i].acquiredUnixNano.Load())
+	}
+	for _, pin := range r.seqs {
+		if pin.seq == math.MaxUint64 {
+			continue
+		}
+		out.ActivePins++
+		consider(pin.seq, pin.owner, pin.acquiredUnixNano)
+	}
+	r.mu.Unlock()
+	if out.MinPinnedSeq != math.MaxUint64 && oldestNS > 0 && nowUnixNano > oldestNS {
+		out.OldestPinAge = time.Duration(nowUnixNano - oldestNS)
+	}
+	return out
 }

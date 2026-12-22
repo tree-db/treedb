@@ -3,10 +3,12 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/bits"
 	"os"
 	"sort"
 	"sync"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -210,6 +212,80 @@ func (c fragmentationPhysicalCensus) into(out map[string]string, prefix string) 
 // IndexVacuumFreelistDebtSnapshot returns the cheap freelist-debt fields used
 // to invalidate unchanged-CommitSeq background-vacuum trigger caches. It does
 // not walk the user tree, collection roots, or freelist chain.
+// PinAndFreelistFloorSnapshot exposes the current lowest active pin (owner and
+// age) alongside the COW freelist reuse-horizon floors and free/retired counts.
+type PinAndFreelistFloorSnapshot struct {
+	MinPinnedSeq               uint64
+	ActivePins                 uint64
+	OldestPinOwner             string
+	OldestPinAge               time.Duration
+	FreelistValid              bool
+	TotalPages                 uint64
+	HighWater                  uint64
+	FreeIDs                    uint64
+	RetiredIDs                 uint64
+	OldestRecoverableCommitSeq uint64
+	MinPinnedSnapshotCommitSeq uint64
+	HistoryFloorCommitSeq      uint64
+	LastReuseLag               uint64
+}
+
+// PinAndFreelistFloorSnapshot captures active pin-floor and freelist reuse-floor
+// telemetry without acquiring a snapshot pin or walking index/freelist pages.
+func (db *DB) PinAndFreelistFloorSnapshot() PinAndFreelistFloorSnapshot {
+	out := PinAndFreelistFloorSnapshot{MinPinnedSeq: math.MaxUint64, OldestPinOwner: "unknown"}
+	if db == nil {
+		return out
+	}
+	nowNS := time.Now().UnixNano()
+	db.idxMu.Lock()
+	var oldestAge time.Duration
+	var active uint64
+	considerReg := func(idx *indexGen) {
+		if idx == nil || idx.registry == nil {
+			return
+		}
+		snap := idx.registry.PinFloorSnapshot(nowNS)
+		active += snap.ActivePins
+		if snap.MinPinnedSeq < out.MinPinnedSeq || (snap.MinPinnedSeq == out.MinPinnedSeq && snap.OldestPinAge > oldestAge) {
+			out.MinPinnedSeq = snap.MinPinnedSeq
+			out.OldestPinOwner = snap.OldestPinOwner.String()
+			oldestAge = snap.OldestPinAge
+		}
+	}
+	curIdx := db.idx.Load()
+	seenCur := false
+	for _, gen := range db.idxAll {
+		if gen == curIdx {
+			seenCur = true
+		}
+		considerReg(gen)
+	}
+	if !seenCur {
+		considerReg(curIdx)
+	}
+	db.idxMu.Unlock()
+	out.ActivePins = active
+	out.OldestPinAge = oldestAge
+	if curIdx != nil {
+		if curIdx.pager != nil {
+			out.TotalPages = curIdx.pager.PageCount()
+		}
+		if curIdx.allocator != nil {
+			rf := curIdx.allocator.ReuseFloorStats()
+			out.FreelistValid = rf.Valid
+			out.HighWater = rf.HighWater
+			out.FreeIDs = rf.FreeIDs
+			out.RetiredIDs = rf.RetiredIDs
+			out.OldestRecoverableCommitSeq = rf.OldestRecoverableCommitSeq
+			out.MinPinnedSnapshotCommitSeq = rf.MinPinnedSnapshotCommitSeq
+			out.HistoryFloorCommitSeq = rf.HistoryFloorCommitSeq
+			out.LastReuseLag = rf.LastReuseLag
+		}
+	}
+	return out
+}
+
 func (db *DB) IndexVacuumFreelistDebtSnapshot() (IndexVacuumFreelistDebtSnapshot, bool) {
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.idx == nil || snap.idx.allocator == nil {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
@@ -454,7 +455,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 			oldest = floor
 		}
 	}
-	oldestRegistryID, _, registerErr := stable.idx.registry.RegisterWithHint(oldest, -1)
+	oldestRegistryID, _, registerErr := stable.idx.registry.RegisterWithHintAndOwner(oldest, -1, lifecycle.PinOwnerRecoverableRoot)
 	if registerErr != nil {
 		db.rootReuseMu.RUnlock()
 		return nil, false, nil, 0, registerErr

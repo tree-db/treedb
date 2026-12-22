@@ -1047,6 +1047,18 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 	stats["treedb.vacuum_online.last_phase"] = db.VacuumOnlinePhase()
 	stats["treedb.vacuum.noop_skips"] = fmt.Sprintf("%d", db.vacuumNoopSkips.Load())
 
+	pinFloor := db.PinAndFreelistFloorSnapshot()
+	stats["treedb.pin.min_pinned_seq"] = fmt.Sprintf("%d", pinFloor.MinPinnedSeq)
+	stats["treedb.pin.active_pins"] = fmt.Sprintf("%d", pinFloor.ActivePins)
+	stats["treedb.pin.oldest_owner"] = pinFloor.OldestPinOwner
+	stats["treedb.pin.oldest_age_ms"] = fmt.Sprintf("%d", pinFloor.OldestPinAge.Milliseconds())
+	stats["treedb.freelist.retired_ids"] = fmt.Sprintf("%d", pinFloor.RetiredIDs)
+	stats["treedb.freelist.high_water"] = fmt.Sprintf("%d", pinFloor.HighWater)
+	stats["treedb.freelist.oldest_recoverable_commit_seq"] = fmt.Sprintf("%d", pinFloor.OldestRecoverableCommitSeq)
+	stats["treedb.freelist.min_pinned_snapshot_commit_seq"] = fmt.Sprintf("%d", pinFloor.MinPinnedSnapshotCommitSeq)
+	stats["treedb.freelist.history_floor_commit_seq"] = fmt.Sprintf("%d", pinFloor.HistoryFloorCommitSeq)
+	stats["treedb.freelist.last_reuse_lag"] = fmt.Sprintf("%d", pinFloor.LastReuseLag)
+
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.idx == nil || snap.state == nil {
 		if snap != nil {

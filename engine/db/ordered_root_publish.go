@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"treedb.dev/internal/lifecycle"
 	"unsafe"
 
 	"treedb.dev/engine/batch"
@@ -3678,7 +3679,7 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 	baseSystemRoot := db.meta.SystemRootPageID
 	baseSeq := db.meta.CommitSeq
 	baseLeafGenVersion := db.leafGenerationStateVersion
-	regID, registerErr := idx.registry.Register(baseSeq)
+	regID, registerErr := idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerBuildGroup)
 	db.mu.RUnlock()
 	db.rootReuseMu.RUnlock()
 	if registerErr != nil {

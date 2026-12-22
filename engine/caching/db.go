@@ -9055,7 +9055,7 @@ func (db *DB) runWithBackendMaintenanceOptions(opts backendMaintenanceOptions, f
 		db.checkpointMu.Unlock()
 	}()
 	if !opts.skipCheckpoint {
-		if err := db.Checkpoint(); err != nil {
+		if err := db.CheckpointNoAutoVacuumContext(context.Background()); err != nil {
 			return backendMaintenanceError("checkpoint", err)
 		}
 	}

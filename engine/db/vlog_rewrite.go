@@ -6460,6 +6460,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		return stats, err
 	}
+	if canceledErr == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			canceledErr = ctxErr
+		}
+	}
 	if !deferPublishForSegmentReduction && canceledErr != nil && !publishedAnyBatch {
 		// No pointer swaps were published before cancellation; clean up the
 		// unused writer and return immediately instead of running a

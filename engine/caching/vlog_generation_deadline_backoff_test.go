@@ -595,3 +595,27 @@ func TestVlogGenerationRewriteDeadline_ParkAndSuppressionReleaseRaceFree(t *test
 		}
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_StaleWakeDoesNotOverwriteNewer(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	db := &DB{closeCh: make(chan struct{})}
+	oldUntil := time.Now().Add(time.Minute).UnixNano()
+	newUntil := time.Now().Add(2 * time.Minute).UnixNano()
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(newUntil)
+	db.vlogGenerationRewriteDeadlineWakeUntilNS.Store(newUntil)
+	db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(true)
+
+	// Attempt to re-arm a stale deadline after a newer one is installed.
+	db.scheduleVlogGenerationRewriteDeadlineWake(oldUntil, false)
+
+	if got := db.vlogGenerationRewriteDeadlineWakeUntilNS.Load(); got != newUntil {
+		t.Fatalf("stale re-arm overwrote newer wake: got=%d want=%d", got, newUntil)
+	}
+	if !db.vlogGenerationRewriteDeadlineWakeAutomatic.Load() {
+		t.Fatal("stale re-arm cleared newer automatic mode")
+	}
+	close(db.closeCh)
+	db.wg.Wait()
+}

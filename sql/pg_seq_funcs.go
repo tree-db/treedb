@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
+	"sync"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -32,6 +33,7 @@ const (
 
 // seqSession holds per-connection sequence state (currval/lastval).
 type seqSession struct {
+	mu      sync.Mutex
 	mgr     *collections.CollectionManager
 	last    map[string]int64
 	lastSeq string
@@ -124,22 +126,35 @@ func parseSeqName(v query.Value) (string, error) {
 
 // op executes one sequence operation. arg carries "val" or "val\x00is_called"
 // for setval.
+//
+// Named SQL sequences (nextval/setval) retain exact per-call persistence so
+// TestPGSeq_PersistsAcrossReopen holds unchanged. Locking is sharded per
+// (dbID, seqPseudoTable, name) via lockSerialSeqEntry so disk I/O never holds
+// the package-global serialSeqMu shared with table SERIAL allocation.
 func (s *seqSession) op(op, name, arg string) (int64, error) {
-	serialSeqMu.Lock()
-	defer serialSeqMu.Unlock()
 	switch op {
 	case "lastval":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if !s.hasLast {
 			return 0, fmt.Errorf("lastval is not yet defined in this session")
 		}
 		return s.last[s.lastSeq], nil
 	case "currval":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		v, ok := s.last[name]
 		if !ok {
 			return 0, fmt.Errorf("currval of sequence %q is not yet defined in this session", name)
 		}
 		return v, nil
 	case "nextval":
+		var dbID any
+		if s.mgr != nil {
+			dbID = s.mgr.BackendIdentity()
+		}
+		entry := lockSerialSeqEntry(serialSeqKey{dbID: dbID, table: seqPseudoTable, column: name})
+		defer entry.mu.Unlock()
 		cur, _, err := loadPersistedSerialValue(s.mgr, seqPseudoTable, name)
 		if err != nil {
 			return 0, err
@@ -151,7 +166,9 @@ func (s *seqSession) op(op, name, arg string) (int64, error) {
 		if err := savePersistedSerialValue(s.mgr, seqPseudoTable, name, next); err != nil {
 			return 0, err
 		}
+		s.mu.Lock()
 		s.last[name], s.lastSeq, s.hasLast = next, name, true
+		s.mu.Unlock()
 		return next, nil
 	case "setval":
 		valStr, calledStr, _ := strings.Cut(arg, "\x00")
@@ -168,11 +185,19 @@ func (s *seqSession) op(op, name, arg string) (int64, error) {
 			// Next nextval must return val itself; the record holds the last issued value.
 			stored = val - 1
 		}
+		var dbID any
+		if s.mgr != nil {
+			dbID = s.mgr.BackendIdentity()
+		}
+		entry := lockSerialSeqEntry(serialSeqKey{dbID: dbID, table: seqPseudoTable, column: name})
+		defer entry.mu.Unlock()
 		if err := savePersistedSerialValue(s.mgr, seqPseudoTable, name, stored); err != nil {
 			return 0, err
 		}
 		if called {
+			s.mu.Lock()
 			s.last[name] = val
+			s.mu.Unlock()
 		}
 		return val, nil
 	}

@@ -522,9 +522,7 @@ func TestCopyFromFile_SerialHighwaterPreservedOnCacheMissAndCancel(t *testing.T)
 	}
 	// Evict in-memory cache entry to simulate a cold cache miss after restart.
 	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: "ser_hw", column: "id"}
-	serialSeqMu.Lock()
-	delete(serialSeqMap, key)
-	serialSeqMu.Unlock()
+	evictSerialSeqEntry(key)
 
 	// COPY a smaller ID (id=3) on a cache miss: persisted highwater (10) MUST be preserved!
 	smallPath := filepath.Join(dataDir, "small.ndjson")

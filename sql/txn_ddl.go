@@ -147,20 +147,25 @@ func mergeStagedSerialValues(mgr *collections.CollectionManager, table string, c
 	}
 	slices.Sort(colNames)
 	dbID := mgr.BackendIdentity()
-	serialSeqMu.Lock()
-	defer serialSeqMu.Unlock()
 	for _, colName := range colNames {
 		val := cols[colName]
 		if val <= 0 {
 			continue
 		}
 		key := serialSeqKey{dbID: dbID, table: table, column: colName}
-		if existing, exists := serialSeqMap[key]; !exists || val > existing {
-			if err := savePersistedSerialValue(mgr, table, colName, val); err != nil {
+		entry := lockSerialSeqEntry(key)
+		if !entry.initialized || val > entry.persistedHighWater {
+			if err := persistSerialValueFn(mgr, table, colName, val); err != nil {
+				entry.mu.Unlock()
 				return err
 			}
-			serialSeqMap[key] = val
+			entry.persistedHighWater = val
 		}
+		if !entry.initialized || val > entry.cur {
+			entry.cur = val
+			entry.initialized = true
+		}
+		entry.mu.Unlock()
 	}
 	return nil
 }

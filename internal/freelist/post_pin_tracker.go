@@ -18,6 +18,13 @@ const (
 	// DefaultPostPinRetiredRingCap bounds the in-memory ring of post-pin
 	// retired page entries tracked for interval reuse.
 	DefaultPostPinRetiredRingCap = 65536
+
+	// DefaultPostPinMaxScanPerPrune caps ring entries inspected per prune call
+	// under the allocator lock so blocked prefixes cannot stall commits.
+	DefaultPostPinMaxScanPerPrune = 4096
+
+	// DefaultPostPinMaxPromotePerPrune caps post-pin promotions per prune call.
+	DefaultPostPinMaxPromotePerPrune = 1024
 )
 
 // IntervalCapability generalizes ReuseCapability with a bounded sorted unique
@@ -150,6 +157,8 @@ type PostPinTrackerOptions struct {
 	Enabled        bool
 	LagThreshold   uint64
 	RetiredRingCap int
+	MaxScan        int
+	MaxPromote     int
 }
 
 // PostPinTrackerStats summarizes ephemeral Option C tracker activity.
@@ -176,6 +185,7 @@ type postPinSnapshot struct {
 	active     bool
 	bornChunks map[uint64]*[freelistChunkSize]uint64
 	ring       []postPinRetiredEntry
+	ringCursor int
 	dropped    uint64
 }
 
@@ -190,6 +200,7 @@ type PostPinTracker struct {
 	active        bool
 	bornChunks    map[uint64]*[freelistChunkSize]uint64
 	ring          []postPinRetiredEntry
+	ringCursor    int
 	ringDropped   uint64
 	promoted      uint64
 	staleDropped  uint64
@@ -204,6 +215,12 @@ func NewPostPinTracker(opts PostPinTrackerOptions) *PostPinTracker {
 	}
 	if opts.RetiredRingCap <= 0 {
 		opts.RetiredRingCap = DefaultPostPinRetiredRingCap
+	}
+	if opts.MaxScan <= 0 {
+		opts.MaxScan = DefaultPostPinMaxScanPerPrune
+	}
+	if opts.MaxPromote <= 0 {
+		opts.MaxPromote = DefaultPostPinMaxPromotePerPrune
 	}
 	return &PostPinTracker{opts: opts}
 }
@@ -241,6 +258,7 @@ func (p *PostPinTracker) Reset() {
 	p.active = false
 	p.bornChunks = nil
 	p.ring = nil
+	p.ringCursor = 0
 }
 
 // UpdateActivation lazily activates the tracker once commit lag meets or
@@ -362,6 +380,7 @@ func (p *PostPinTracker) Snapshot() *postPinSnapshot {
 		active:     true,
 		bornChunks: chunks,
 		ring:       ring,
+		ringCursor: p.ringCursor,
 		dropped:    p.ringDropped,
 	}
 }
@@ -405,11 +424,13 @@ func (p *PostPinTracker) Restore(snap *postPinSnapshot) {
 		p.active = false
 		p.bornChunks = nil
 		p.ring = nil
+		p.ringCursor = 0
 		return
 	}
 	p.active = true
 	p.bornChunks = snap.bornChunks
 	p.ring = snap.ring
+	p.ringCursor = snap.ringCursor
 	p.ringDropped = snap.dropped
 }
 
@@ -426,41 +447,63 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 		return 0
 	}
 
+	maxScan := p.opts.MaxScan
+	if maxScan <= 0 {
+		maxScan = DefaultPostPinMaxScanPerPrune
+	}
+	maxPromote := p.opts.MaxPromote
+	if maxPromote <= 0 {
+		maxPromote = DefaultPostPinMaxPromotePerPrune
+	}
+
 	var promote []retiredPage
-	kept := p.ring[:0]
-	for _, entry := range p.ring {
+	idx := p.ringCursor
+	if idx >= len(p.ring) {
+		idx = 0
+	}
+	for scanned := 0; scanned < maxScan && len(promote) < maxPromote && len(p.ring) > 0; {
+		if idx >= len(p.ring) {
+			idx = 0
+		}
+		entry := p.ring[idx]
+		scanned++
+		remove := false
 		chunk := lookupChunk(txn.root, entry.pageID>>freelistChunkShift)
 		offset := entry.pageID & (freelistChunkSize - 1)
 		if chunk == nil {
 			p.staleDropped++
-			continue
-		}
-		curSeq := chunk.retired[offset]
-		if curSeq == 0 {
+			remove = true
+		} else if curSeq := chunk.retired[offset]; curSeq == 0 {
 			p.staleDropped++
 			if chunk.isFree(offset) {
 				p.ResetBorn(entry.pageID)
 			}
-			continue
-		}
-		if curSeq != entry.lastReachableCommitSeq {
+			remove = true
+		} else if curSeq != entry.lastReachableCommitSeq {
 			p.staleDropped++
-			continue
-		}
-		if curBorn := p.BornSeq(entry.pageID); curBorn == 0 || curBorn != entry.bornSeq {
+			remove = true
+		} else if curBorn := p.BornSeq(entry.pageID); curBorn == 0 || curBorn != entry.bornSeq {
 			p.staleDropped++
-			continue
-		}
-		if cap.PermitsInterval(entry.bornSeq, entry.lastReachableCommitSeq) {
+			remove = true
+		} else if cap.PermitsInterval(entry.bornSeq, entry.lastReachableCommitSeq) {
 			promote = append(promote, retiredPage{id: entry.pageID, lastReachableCommitSeq: curSeq})
 			p.ResetBorn(entry.pageID)
+			remove = true
+		}
+		if remove {
+			last := len(p.ring) - 1
+			p.ring[idx] = p.ring[last]
+			p.ring[last] = postPinRetiredEntry{}
+			p.ring = p.ring[:last]
 			continue
 		}
-		kept = append(kept, entry)
+		idx++
 	}
-	// Clear trailing references for tidy GC/reuse.
-	clear(p.ring[len(kept):])
-	p.ring = kept
+	if len(p.ring) == 0 {
+		p.ringCursor = 0
+	} else {
+		p.ringCursor = idx % len(p.ring)
+	}
 
 	if len(promote) == 0 {
 		return 0

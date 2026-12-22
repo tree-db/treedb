@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
+	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/rootpublication"
@@ -483,6 +486,138 @@ func TestPostPinReuse_ActiveSealProtectedAcrossAllReusePlans(t *testing.T) {
 		if cand.Generation().FreeCount() != 1 {
 			t.Fatalf("%s FreeCount=%d, want 1 (only seq < sealDataCommit=%d)", tc.name, cand.Generation().FreeCount(), sealDataCommit)
 		}
+	}
+}
+
+func TestPostPinReuse_RealPrimaryInFlightSealPinnedAtDurabilityCut(t *testing.T) {
+	dir := t.TempDir()
+	opts := primarySingleCutOptionsV6(dir)
+	opts.EnablePostPinReuse = true
+	opts.PostPinLagThreshold = 1
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allJoined := true
+	defer func() {
+		if d != nil && allJoined {
+			_ = d.Close()
+		}
+	}()
+
+	if err := d.SetSync([]byte("key"), []byte("A")); err != nil {
+		t.Fatal(err)
+	}
+	oldSnap := d.AcquireSnapshot()
+	defer oldSnap.Close()
+
+	held := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+
+	staged := false
+	restore := sync.OnceFunc(durabilitycut.Install(func(e durabilitycut.Event) error {
+		if filepath.Base(e.Path) != primaryIndexFileName {
+			return nil
+		}
+		if e.Point == durabilitycut.AfterMetaWrite {
+			staged = true
+		}
+		if e.Point == durabilitycut.BeforeIndexDataSync && staged {
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil
+	}))
+	defer restore()
+
+	done := make(chan error, 1)
+	joined := make(chan struct{})
+	allJoined = false
+	go func() {
+		defer close(joined)
+		done <- d.SetSync([]byte("key"), []byte("B"))
+	}()
+	defer func() {
+		releaseOnce()
+		select {
+		case <-joined:
+			allJoined = true
+		case <-time.After(10 * time.Second):
+			t.Errorf("in-flight primary SetSync did not join after releasing durability cut")
+		}
+	}()
+
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("SetSync finished before durability cut fired: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for primary seal durability cut")
+	}
+
+	sealCommit, sealDataCommit := d.activeSealProtectedCommitsV1()
+	if sealCommit == 0 {
+		t.Fatal("expected non-zero activeSealPin commitSeq while primary seal is paused at durability cut")
+	}
+	d.durablePublishMu.Lock()
+	plan, err := d.durableRootReusePlanV1(d.durableRoot)
+	planPub, errPub := d.durableRootReusePlanForPublishV1(d.durableRoot)
+	capV1, errCap := d.durableRootReuseCapabilityV1(d.durableRoot)
+	capPub, errCapPub := d.durableRootReuseCapabilityForPublishV1(d.durableRoot)
+	d.durablePublishMu.Unlock()
+	if err != nil || errPub != nil || errCap != nil || errCapPub != nil {
+		t.Fatalf("reuse plan errs: plan=%v planPub=%v cap=%v capPub=%v", err, errPub, errCap, errCapPub)
+	}
+	if !plan.useInterval || !planPub.useInterval {
+		t.Fatalf("expected interval plans: v1=%v pub=%v", plan.useInterval, planPub.useInterval)
+	}
+	if plan.interval.PermitsInterval(sealCommit, sealCommit) || planPub.interval.PermitsInterval(sealCommit, sealCommit) {
+		t.Fatalf("in-flight primary sealCommit=%d was not protected in interval plans", sealCommit)
+	}
+	if sealDataCommit != 0 && (plan.interval.PermitsInterval(sealDataCommit, sealDataCommit) || planPub.interval.PermitsInterval(sealDataCommit, sealDataCommit)) {
+		t.Fatalf("in-flight primary sealDataCommit=%d was not protected in interval plans", sealDataCommit)
+	}
+	// Watermark fallback must also block the in-flight seal's commit (and DATA commit).
+	blockSeq := sealCommit
+	if sealDataCommit != 0 && sealDataCommit < blockSeq {
+		blockSeq = sealDataCommit
+	}
+	for _, tc := range []struct {
+		name string
+		cap  freelist.ReuseCapability
+	}{
+		{"durableRootReuseCapabilityV1", capV1},
+		{"durableRootReuseCapabilityForPublishV1", capPub},
+	} {
+		g := freelist.MustNewFreelistGenerationV1(blockSeq+4, 8, nil, map[uint64]uint64{2: blockSeq})
+		txn := freelist.NewFreelistTxn(g, freelist.NewReservationLedger())
+		txn.PruneWithCapability(tc.cap)
+		cand, err := txn.MaterializeCandidate(blockSeq+5, blockSeq+5, freelist.CandidateIDV1{15}, freelist.NewMemoryPageStoreV1())
+		if err != nil {
+			t.Fatalf("%s MaterializeCandidate: %v", tc.name, err)
+		}
+		if cand.Generation().FreeCount() != 0 {
+			t.Fatalf("%s freed page at in-flight seal seq=%d", tc.name, blockSeq)
+		}
+	}
+
+	releaseOnce()
+	if err := <-done; err != nil {
+		t.Fatalf("SetSync after release: %v", err)
+	}
+	if got, _ := d.activeSealProtectedCommitsV1(); got != 0 {
+		t.Fatalf("expected activeSealPin cleared after primary seal finished, got %d", got)
+	}
+	if got, err := oldSnap.Get([]byte("key")); err != nil || string(got) != "A" {
+		t.Fatalf("oldSnap.Get=%q err=%v want A", got, err)
+	}
+	if got, err := d.Get([]byte("key")); err != nil || string(got) != "B" {
+		t.Fatalf("d.Get=%q err=%v want B", got, err)
 	}
 }
 

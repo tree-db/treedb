@@ -244,3 +244,54 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 		})
 	}
 }
+
+func TestPostPinTracker_BoundedScanAndRotatingCursor(t *testing.T) {
+	// Ring has 2 blocked prefix entries (born=50, last=60; blocked by pin=55),
+	// followed by 2 promotable entries (born=70, last=75; strictly between 55 and 100).
+	// With MaxScan=2 and MaxPromote=1, call 1 scans only the blocked prefix (0 promoted),
+	// call 2 resumes from the rotating cursor and promotes 1, and call 3 promotes the other.
+	g := MustNewFreelistGenerationV1(100, 16, nil, map[uint64]uint64{
+		2: 60,
+		3: 60,
+		4: 75,
+		5: 75,
+	})
+	p := NewPostPinTracker(PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   1,
+		RetiredRingCap: 16,
+		MaxScan:        2,
+		MaxPromote:     1,
+	})
+	p.UpdateActivation(100, 55)
+	for _, item := range []struct {
+		id, born, last uint64
+	}{
+		{2, 50, 60},
+		{3, 50, 60},
+		{4, 70, 75},
+		{5, 70, 75},
+	} {
+		p.RecordAlloc(item.id, item.born)
+		p.RecordRetire(item.id, item.last)
+	}
+
+	cap, err := NewIntervalCapability(100, []uint64{55, 100}, 0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn := NewFreelistTxn(g, NewReservationLedger())
+
+	if got := p.PruneTxnWithIntervalCapability(txn, cap); got != 0 {
+		t.Fatalf("call 1 promoted=%d, want 0 (blocked prefix)", got)
+	}
+	if got := p.PruneTxnWithIntervalCapability(txn, cap); got != 1 {
+		t.Fatalf("call 2 promoted=%d, want 1 (rotating cursor reached promotable suffix capped by MaxPromote=1)", got)
+	}
+	if got := p.PruneTxnWithIntervalCapability(txn, cap); got != 1 {
+		t.Fatalf("call 3 promoted=%d, want 1 (remaining promotable entry)", got)
+	}
+	if st := p.Stats(); st.Promoted != 2 || st.RingLen != 2 {
+		t.Fatalf("unexpected stats after bounded rotating sweeps: %+v", st)
+	}
+}

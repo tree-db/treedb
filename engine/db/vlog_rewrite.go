@@ -6582,17 +6582,15 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		var registeredCreated []rewriteCreatedSegment
 		for _, seg := range createdForCheck {
 			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
-				// No pointer swaps have been published yet: close and remove
-				// unpublished outputs, then unregister any segments registered
-				// earlier in this loop.
-				rollbackErr := abortUnpublishedDeferred(writer)
+				// No pointer swaps have been published yet: close the writer,
+				// remove already-registered segments through valueLogManager
+				// BEFORE unlinking unregistered outputs so RemoveSegment never
+				// observes ENOENT on an unlinked-while-registered file, and
+				// then release the hidden-unpublished marks.
+				rollbackErr := cleanupUnpublishedRewriteWriterWithRegistered(writer, db.valueLogManager, registeredCreated)
+				resetUnpublishedRewriteCopyStats(&stats)
 				writer = nil
 				pendingCoalesceBatches = nil
-				for _, prev := range registeredCreated {
-					if db.valueLogManager != nil {
-						rollbackErr = joinNonNilErrors(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
-					}
-				}
 				err = joinNonNilErrors(err, rollbackErr)
 				return stats, err
 			}
@@ -11340,6 +11338,10 @@ func removeUnpublishedRewriteSegmentChecked(path string, fileID uint32, expected
 }
 
 func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
+	return cleanupUnpublishedRewriteWriterWithRegistered(w, nil, nil)
+}
+
+func cleanupUnpublishedRewriteWriterWithRegistered(w *rewriteWriter, mgr *valuelog.Manager, registered []rewriteCreatedSegment) error {
 	if w == nil {
 		return nil
 	}
@@ -11385,7 +11387,18 @@ func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 		w.leafW = nil
 	}
 	w.closeTemplateCompression()
-	removedPaths := make(map[string]struct{}, len(created)+1)
+	removedPaths := make(map[string]struct{}, len(created)+len(registered)+1)
+	if mgr != nil {
+		for _, prev := range registered {
+			if prev.path != "" {
+				// Mark registered paths handled so direct unlink below never
+				// deletes a segment out from under mgr, even if manager
+				// removal refuses (e.g. pinned or identity conflict).
+				removedPaths[filepath.Clean(prev.path)] = struct{}{}
+			}
+			cleanupErr = joinNonNilErrors(cleanupErr, mgr.RemoveSegmentExpectedIdentity(prev.fileID, prev.identity))
+		}
+	}
 	for _, seg := range created {
 		if seg.path == "" {
 			continue

@@ -354,3 +354,138 @@ func TestSharedReadHandlesDuplicateCandidateCloseFailureNoDoubleClose(t *testing
 		t.Fatalf("expected rollback error to preserve both candidate close error and existing.Release() error, got %v", rollbackErr)
 	}
 }
+
+func TestSharedReadHandlesSharesHiddenUnpublishedSegments(t *testing.T) {
+	dir := t.TempDir()
+	registry := rootpublication.NewIdentityPinRegistry()
+	defer registry.Close()
+
+	m1, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m1 NewManager: %v", err)
+	}
+	defer func() { _ = m1.Close() }()
+	m2, err := NewManagerForBoundedRecoveryWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m2 NewManager: %v", err)
+	}
+	defer func() { _ = m2.Close() }()
+
+	// Pre-hide a segment on m2 before attaching to m1 to verify mergeFrom.
+	preID, err := EncodeFileID(253, 99)
+	if err != nil {
+		t.Fatalf("EncodeFileID(preID): %v", err)
+	}
+	m2.HideUnpublishedSegment(preID)
+	m2.ShareReadHandles(m1)
+	if !m1.IsUnpublishedSegment(preID) || !m2.IsUnpublishedSegment(preID) {
+		t.Fatalf("expected pre-existing hidden mark merged across managers")
+	}
+	m1.UnhideUnpublishedSegment(preID)
+	if m1.IsUnpublishedSegment(preID) || m2.IsUnpublishedSegment(preID) {
+		t.Fatalf("expected merged hidden mark released across managers")
+	}
+
+	// Simulate host185 value-l253-000012.log lifecycle:
+	// hide on primary -> create unpublished -> layered reader Refresh skips ->
+	// remove & unhide -> recreate new inode at same path/ID -> Refresh succeeds.
+	id, err := EncodeFileID(253, 12)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 12): %v", err)
+	}
+	segPath := filepath.Join(dir, "value-l253-000012.log")
+
+	m1.HideUnpublishedSegment(id)
+	if !m2.IsUnpublishedSegment(id) {
+		t.Fatalf("expected layered manager m2 to observe hidden mark from m1")
+	}
+
+	w1, err := NewWriter(segPath, id)
+	if err != nil {
+		t.Fatalf("NewWriter(unpublished): %v", err)
+	}
+	if _, err := w1.Append(0, nil, 1, bytes.Repeat([]byte("unpublished-"), 32)); err != nil {
+		_ = w1.Close()
+		t.Fatalf("Append(unpublished): %v", err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatalf("w1.Close: %v", err)
+	}
+
+	// Concurrent/layered Refresh must skip the hidden unpublished file.
+	if err := m2.Refresh(); err != nil {
+		t.Fatalf("m2.Refresh while unpublished hidden: %v", err)
+	}
+	m2.mu.RLock()
+	_, leaked := m2.files[id]
+	m2.mu.RUnlock()
+	if leaked {
+		t.Fatalf("m2.Refresh opened hidden unpublished segment %d", id)
+	}
+
+	// Abort cleanup: unlink and unhide.
+	if err := os.Remove(segPath); err != nil {
+		t.Fatalf("os.Remove(unpublished): %v", err)
+	}
+	m1.UnhideUnpublishedSegment(id)
+	if m2.IsUnpublishedSegment(id) {
+		t.Fatalf("expected hidden mark cleared on m2 after m1 unhide")
+	}
+
+	// Recreate a new segment (new inode) at the exact same lane/seq path.
+	wantVal := bytes.Repeat([]byte("published-reused-seq-"), 24)
+	w2, err := NewWriter(segPath, id)
+	if err != nil {
+		t.Fatalf("NewWriter(reused): %v", err)
+	}
+	ptr2, err := w2.Append(0, nil, 2, wantVal)
+	if err != nil {
+		_ = w2.Close()
+		t.Fatalf("Append(reused): %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("w2.Close: %v", err)
+	}
+
+	if err := m2.Refresh(); err != nil {
+		t.Fatalf("m2.Refresh after seq reuse: %v", err)
+	}
+	gotVal, err := m2.Read(ptr2)
+	if err != nil {
+		t.Fatalf("m2.Read(ptr2): %v", err)
+	}
+	if !bytes.Equal(gotVal, wantVal) {
+		t.Fatalf("m2.Read(ptr2) mismatch after seq reuse")
+	}
+
+	// Concurrent hide/unhide + Refresh race check.
+	raceID, err := EncodeFileID(253, 13)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 13): %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			m1.HideUnpublishedSegment(raceID)
+			_ = m2.IsUnpublishedSegment(raceID)
+			m1.UnhideUnpublishedSegment(raceID)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 32; i++ {
+			if err := m2.Refresh(); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Refresh failed: %v", err)
+	}
+}

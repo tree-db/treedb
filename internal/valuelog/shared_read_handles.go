@@ -4,10 +4,88 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
 )
+
+// unpublishedSegmentSet tracks reference-counted in-flight unpublished segment
+// file IDs so directory scans in Refresh skip them across layered Manager
+// instances attached via ShareReadHandles.
+//
+// Lock order: always Manager.mu -> unpublishedSegmentSet.mu.
+type unpublishedSegmentSet struct {
+	mu     sync.RWMutex
+	counts map[uint32]int
+	total  atomic.Int64
+}
+
+func newUnpublishedSegmentSet() *unpublishedSegmentSet {
+	return &unpublishedSegmentSet{}
+}
+
+func (s *unpublishedSegmentSet) hide(fileID uint32) {
+	s.mu.Lock()
+	if s.counts == nil {
+		s.counts = make(map[uint32]int)
+	}
+	s.counts[fileID]++
+	s.total.Add(1)
+	s.mu.Unlock()
+}
+
+func (s *unpublishedSegmentSet) unhide(fileID uint32) {
+	s.mu.Lock()
+	if count := s.counts[fileID]; count > 0 {
+		if count == 1 {
+			delete(s.counts, fileID)
+		} else {
+			s.counts[fileID] = count - 1
+		}
+		s.total.Add(-1)
+	}
+	s.mu.Unlock()
+}
+
+func (s *unpublishedSegmentSet) isHidden(fileID uint32) bool {
+	if s == nil || s.total.Load() == 0 {
+		return false
+	}
+	s.mu.RLock()
+	hidden := s.counts[fileID] > 0
+	s.mu.RUnlock()
+	return hidden
+}
+
+func (s *unpublishedSegmentSet) mergeFrom(other *unpublishedSegmentSet) {
+	if s == nil || other == nil || s == other || other.total.Load() == 0 {
+		return
+	}
+	other.mu.RLock()
+	var snapshot map[uint32]int
+	if len(other.counts) > 0 {
+		snapshot = make(map[uint32]int, len(other.counts))
+		for id, count := range other.counts {
+			if count > 0 {
+				snapshot[id] = count
+			}
+		}
+	}
+	other.mu.RUnlock()
+	if len(snapshot) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.counts == nil {
+		s.counts = make(map[uint32]int, len(snapshot))
+	}
+	for id, count := range snapshot {
+		s.counts[id] += count
+		s.total.Add(int64(count))
+	}
+	s.mu.Unlock()
+}
 
 type sharedReadFilePool struct {
 	mu             sync.Mutex
@@ -67,9 +145,10 @@ func (p *sharedReadFilePool) removeIfSame(identity rootpublication.StableIdentit
 }
 
 // ShareReadHandles attaches m to primary's shared read-only segment handle pool
-// so layered managers (such as engine/caching's valueLogReader alongside
-// engine/db's valueLogManager) reuse a single OS file descriptor per physical
-// segment rather than holding duplicate O_RDONLY descriptors.
+// and shared hidden-unpublished segment set so layered managers (such as
+// engine/caching's valueLogReader alongside engine/db's valueLogManager) reuse
+// a single OS file descriptor per physical segment and skip in-flight
+// unpublished segments during directory scans.
 func (m *Manager) ShareReadHandles(primary *Manager) {
 	if m == nil || primary == nil || m == primary {
 		return
@@ -82,12 +161,21 @@ func (m *Manager) ShareReadHandles(primary *Manager) {
 	if primary.readHandles == nil {
 		primary.readHandles = newSharedReadFilePool()
 	}
+	if primary.hiddenUnpublished == nil {
+		primary.hiddenUnpublished = newUnpublishedSegmentSet()
+	}
 	pool := primary.readHandles
+	hidden := primary.hiddenUnpublished
 	primary.mu.Unlock()
 
 	m.mu.Lock()
 	if !m.closing {
+		prevHidden := m.hiddenUnpublished
 		m.readHandles = pool
+		m.hiddenUnpublished = hidden
+		if prevHidden != nil && prevHidden != hidden {
+			hidden.mergeFrom(prevHidden)
+		}
 	}
 	m.mu.Unlock()
 }

@@ -1,0 +1,321 @@
+package collections
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+)
+
+func openTxnR3BTestDB(tb testing.TB, profile treedb.Profile, colName string) (*treedb.DB, *CollectionManager) {
+	tb.Helper()
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(profile, tb.TempDir()))
+	if err != nil {
+		tb.Fatalf("open semantic db (%s): %v", profile, err)
+	}
+	closeDB := collectionMaintenanceCloseOnce(pubDB.Close)
+	tb.Cleanup(func() {
+		if err := closeDB(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+			tb.Errorf("close db: %v", err)
+		}
+	})
+	d, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		tb.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	tb.Cleanup(func() {
+		if err := mgr.Close(); err != nil {
+			tb.Errorf("close manager: %v", err)
+		}
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: colName}); err != nil {
+		tb.Fatalf("create collection %q: %v", colName, err)
+	}
+	if _, err := mgr.OpenCollection(colName); err != nil {
+		tb.Fatalf("open collection %q: %v", colName, err)
+	}
+	return pubDB, mgr
+}
+
+func TestTxnMVCCConcurrentDisjointAndConflictingCommits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr := openTxnR3BTestDB(t, tc.profile, "r3b_rows")
+			ctx := context.Background()
+
+			// 1. Disjoint concurrent commits must not block each other or lose updates.
+			const workers = 16
+			const perWorker = 40
+			var wg sync.WaitGroup
+			errCh := make(chan error, workers*perWorker)
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func(worker int) {
+					defer wg.Done()
+					for i := 0; i < perWorker; i++ {
+						id := []byte(fmt.Sprintf("w%02d-k%04d", worker, i))
+						doc := []byte(fmt.Sprintf(`{"_id":"w%02d-k%04d","w":%d,"i":%d}`, worker, i, worker, i))
+						tx, err := mgr.BeginTransaction()
+						if err != nil {
+							errCh <- fmt.Errorf("begin: %w", err)
+							return
+						}
+						if _, err := tx.Insert("r3b_rows", id, doc); err != nil {
+							_ = tx.Abort()
+							errCh <- fmt.Errorf("insert: %w", err)
+							return
+						}
+						if err := tx.Commit(ctx); err != nil {
+							if errors.Is(err, ErrTxnConflict) {
+								// Retry on benign root-publication conflict.
+								i--
+								continue
+							}
+							errCh <- fmt.Errorf("commit: %w", err)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("disjoint commit failed: %v", err)
+			}
+
+			// Verify all rows persisted.
+			verifyTx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("verify begin: %v", err)
+			}
+			for w := 0; w < workers; w++ {
+				for i := 0; i < perWorker; i++ {
+					id := []byte(fmt.Sprintf("w%02d-k%04d", w, i))
+					got, err := verifyTx.Get("r3b_rows", id)
+					if err != nil || got == nil {
+						_ = verifyTx.Abort()
+						t.Fatalf("missing key %s: got=%q err=%v", id, got, err)
+					}
+				}
+			}
+			if err := verifyTx.Abort(); err != nil {
+				t.Fatalf("verify abort: %v", err)
+			}
+
+			// 2. ABA detection: T2 must detect T1 (v0->v1) + T3 (v1->v0) even if T1 is paused before finalizing.
+			seedTx, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seedTx.Insert("r3b_rows", []byte("aba"), []byte(`{"_id":"aba","v":0}`)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			if err := seedTx.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			t2, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("t2 begin: %v", err)
+			}
+			defer func() { _ = t2.Abort() }()
+			if _, err := t2.Get("r3b_rows", []byte("aba")); err != nil {
+				t.Fatalf("t2 get: %v", err)
+			}
+			if _, err := t2.Replace("r3b_rows", []byte("aba"), []byte(`{"_id":"aba","v":99}`)); err != nil {
+				t.Fatalf("t2 replace: %v", err)
+			}
+
+			t1, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("t1 begin: %v", err)
+			}
+			if _, err := t1.Replace("r3b_rows", []byte("aba"), []byte(`{"_id":"aba","v":1}`)); err != nil {
+				t.Fatalf("t1 replace: %v", err)
+			}
+			if err := t1.Commit(ctx); err != nil {
+				t.Fatalf("t1 commit: %v", err)
+			}
+
+			t3, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("t3 begin: %v", err)
+			}
+			if _, err := t3.Replace("r3b_rows", []byte("aba"), []byte(`{"_id":"aba","v":0}`)); err != nil {
+				t.Fatalf("t3 replace: %v", err)
+			}
+			if err := t3.Commit(ctx); err != nil {
+				t.Fatalf("t3 commit: %v", err)
+			}
+
+			if err := t2.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("t2 expected ErrTxnConflict on ABA, got %v", err)
+			}
+
+			// 3. Disjoint txn commits do NOT block behind a paused writer on another key.
+			pausedWriter, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("pausedWriter begin: %v", err)
+			}
+			if _, err := pausedWriter.Insert("r3b_rows", []byte("paused-key"), []byte(`{"_id":"paused-key","v":1}`)); err != nil {
+				t.Fatalf("pausedWriter insert: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			pausedWriter.beforeNativeCommit = func() {
+				close(entered)
+				<-release
+			}
+			pausedDone := make(chan error, 1)
+			go func() {
+				pausedDone <- pausedWriter.Commit(ctx)
+			}()
+			<-entered
+
+			disjointDone := make(chan error, 1)
+			go func() {
+				tx, bErr := mgr.BeginTransaction()
+				if bErr != nil {
+					disjointDone <- bErr
+					return
+				}
+				if _, iErr := tx.Insert("r3b_rows", []byte("other-key"), []byte(`{"_id":"other-key","v":1}`)); iErr != nil {
+					_ = tx.Abort()
+					disjointDone <- iErr
+					return
+				}
+				disjointDone <- tx.Commit(ctx)
+			}()
+
+			select {
+			case err := <-disjointDone:
+				if err != nil {
+					close(release)
+					<-pausedDone
+					t.Fatalf("disjoint commit failed while paused-key in flight: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(release)
+				<-pausedDone
+				t.Fatalf("disjoint commit blocked behind paused-key in flight")
+			}
+
+			// Same-key writer must conflict while paused-key is still in flight.
+			sameKeyTx, err := mgr.BeginTransaction()
+			if err != nil {
+				close(release)
+				<-pausedDone
+				t.Fatalf("sameKeyTx begin: %v", err)
+			}
+			if _, err := sameKeyTx.Insert("r3b_rows", []byte("paused-key"), []byte(`{"_id":"paused-key","v":2}`)); err != nil {
+				close(release)
+				<-pausedDone
+				t.Fatalf("sameKeyTx insert: %v", err)
+			}
+			sameKeyErr := sameKeyTx.Commit(ctx)
+			if !errors.Is(sameKeyErr, ErrTxnConflict) {
+				close(release)
+				<-pausedDone
+				t.Fatalf("sameKeyTx expected ErrTxnConflict while paused-key in flight, got %v", sameKeyErr)
+			}
+
+			close(release)
+			if err := <-pausedDone; err != nil {
+				t.Fatalf("pausedWriter commit failed: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkTxnMVCCConcurrentDisjointCommit(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, mgr := openTxnR3BTestDB(b, tc.profile, "r3b_bench")
+			ctx := context.Background()
+			const concurrency = 64
+			const keysPerWorker = 16
+
+			// Seed disjoint keys.
+			seedTx, err := mgr.BeginTransaction()
+			if err != nil {
+				b.Fatalf("seed begin: %v", err)
+			}
+			for w := 0; w < concurrency; w++ {
+				for k := 0; k < keysPerWorker; k++ {
+					id := fmt.Sprintf("w%02d-k%02d", w, k)
+					doc := []byte(fmt.Sprintf(`{"_id":"%s","v":0}`, id))
+					if _, err := seedTx.Insert("r3b_bench", []byte(id), doc); err != nil {
+						b.Fatalf("seed insert: %v", err)
+					}
+				}
+			}
+			if err := seedTx.Commit(ctx); err != nil {
+				b.Fatalf("seed commit: %v", err)
+			}
+
+			var workerSeq atomic.Int64
+			var conflicts atomic.Int64
+			var commits atomic.Int64
+
+			b.ResetTimer()
+			var wg sync.WaitGroup
+			wg.Add(concurrency)
+			perWorker := b.N / concurrency
+			if perWorker < 1 {
+				perWorker = 1
+			}
+			for w := 0; w < concurrency; w++ {
+				go func() {
+					defer wg.Done()
+					idBase := int(workerSeq.Add(1)-1) % concurrency
+					for i := 0; i < perWorker; i++ {
+						id := []byte(fmt.Sprintf("w%02d-k%02d", idBase, i%keysPerWorker))
+						doc := []byte(fmt.Sprintf(`{"_id":"w%02d-k%02d","v":%d}`, idBase, i%keysPerWorker, i+1))
+						tx, err := mgr.BeginTransaction()
+						if err != nil {
+							b.Errorf("begin: %v", err)
+							return
+						}
+						if _, err := tx.Replace("r3b_bench", id, doc); err != nil {
+							_ = tx.Abort()
+							b.Errorf("replace: %v", err)
+							return
+						}
+						if err := tx.Commit(ctx); err != nil {
+							if errors.Is(err, ErrTxnConflict) {
+								conflicts.Add(1)
+								continue
+							}
+							b.Errorf("commit: %v", err)
+							return
+						}
+						commits.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			b.StopTimer()
+			b.ReportMetric(float64(conflicts.Load()), "conflicts")
+			b.ReportMetric(float64(commits.Load()), "commits")
+		})
+	}
+}

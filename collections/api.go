@@ -484,20 +484,28 @@ type CollectionManager struct {
 	ttlDone                                  chan struct{}
 	ttlRunning                               bool
 
-	// txnCommitMu serializes MVCC conflict validation, logical install, txnSeq
-	// updates, and committed-key recording. On the native CommandWAL group-commit
-	// path when no change stream is captured, it is released in beforeDurableWait
-	// so concurrent disjoint durable transactions can share a WAL sync wave.
-	txnCommitMu       sync.Mutex
-	txnCommitInFlight atomic.Bool
-	txnSeq            atomic.Uint64
-	activeTxnCount   atomic.Int64
-	txnKeyVer        map[txnKeyID]uint64
-	txnCollectionVer map[string]uint64
-	txnEvictedSeq    uint64
-	txnKeyVerPruneAt int
-	txnActiveMu      sync.Mutex
-	txnActiveSeqs    map[*Transaction]uint64
+	// txnCommitMu serializes MVCC conflict validation, txnSeq updates,
+	// committed-key recording, and in-flight key reservations. On the native
+	// CommandWAL group-commit path when no change stream is captured, it is
+	// released in beforeDurableWait so concurrent disjoint durable transactions
+	// can share a WAL sync wave. On non-group-commit native paths (fast/relaxed)
+	// without an active change stream, write keys are reserved in
+	// txnInFlightKeys under txnCommitMu and the lock is released across
+	// nativeJSON.Begin/validation/ntx.Commit().
+	txnCommitMu         sync.Mutex
+	txnCommitSerialized bool
+	txnCommitInFlight   atomic.Bool
+	txnInFlightCount    int64
+	txnInFlightKeys     map[txnKeyID]*txnInFlightSlot
+	txnInFlightCols     map[string]int
+	txnSeq              atomic.Uint64
+	activeTxnCount      atomic.Int64
+	txnKeyVer           map[txnKeyID]uint64
+	txnCollectionVer    map[string]uint64
+	txnEvictedSeq       uint64
+	txnKeyVerPruneAt    int
+	txnActiveMu         sync.Mutex
+	txnActiveSeqs       map[*Transaction]uint64
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex

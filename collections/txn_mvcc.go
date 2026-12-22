@@ -240,6 +240,10 @@ type txnKeyID struct {
 	docID      string
 }
 
+type txnInFlightSlot struct {
+	ch chan struct{} // lazily allocated under m.txnCommitMu only when a waiter blocks
+}
+
 type txnStagedOp uint8
 
 const (
@@ -340,6 +344,7 @@ type Transaction struct {
 	hasRowLocks        bool
 	closed             bool
 	beforeNativeCommit func()
+	inFlightSlot       txnInFlightSlot
 }
 
 func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
@@ -1083,7 +1088,22 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		tbl := getRowLockTable(tx.manager)
 		acquired, waitCh := tbl.tryAcquire(key, tx, mode)
 		if acquired {
-			if tx.checkKeyVersionConflictFast(collectionName, key.docID, st) {
+			conflict, waitCh := tx.checkKeyVersionConflictOrWaitFast(collectionName, key.docID, st)
+			if waitCh != nil {
+				if prev, existed := tx.rowLocks[key]; !existed {
+					tbl.releaseOne(tx, key)
+				} else {
+					tbl.restoreMode(tx, key, prev)
+				}
+				tx.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			}
+			if conflict {
 				if prev, existed := tx.rowLocks[key]; !existed {
 					tbl.releaseOne(tx, key)
 				} else {
@@ -1175,7 +1195,22 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		tbl := getRowLockTable(tx.manager)
 		got, waitCh := tbl.tryAcquire(key, tx, mode)
 		if got {
-			if tx.checkKeyVersionConflictFast(collectionName, key.docID, st) {
+			conflict, waitCh := tx.checkKeyVersionConflictOrWaitFast(collectionName, key.docID, st)
+			if waitCh != nil {
+				if prev, existed := tx.rowLocks[key]; !existed {
+					tbl.releaseOne(tx, key)
+				} else {
+					tbl.restoreMode(tx, key, prev)
+				}
+				tx.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return false, nil, false, false, ctx.Err()
+				}
+			}
+			if conflict {
 				_, hasStagedWrite := st.writes[key.docID]
 				if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
 					if prev, existed := tx.rowLocks[key]; !existed {
@@ -1668,12 +1703,14 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	m.txnCommitMu.Lock()
+	m.txnCommitSerialized = true
 	m.txnCommitInFlight.Store(true)
 	commitMuLocked := true
 	unlockCommitMu := func() {
 		if commitMuLocked {
 			commitMuLocked = false
-			m.txnCommitInFlight.Store(false)
+			m.txnCommitSerialized = false
+			m.txnCommitInFlight.Store(m.txnInFlightCount > 0)
 			m.txnCommitMu.Unlock()
 		}
 	}
@@ -2054,7 +2091,7 @@ func (tx *Transaction) checkCollectionVersionConflictLocked(colName string) bool
 	return false
 }
 
-func (tx *Transaction) checkKeyVersionConflictFast(colName, docKey string, st *txnCollectionState) bool {
+func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string, st *txnCollectionState) (conflict bool, waitCh <-chan struct{}) {
 	baseSeq := tx.startSeq
 	if st.snapBaseSeq != nil {
 		if ks, ok := st.snapBaseSeq[docKey]; ok {
@@ -2062,15 +2099,23 @@ func (tx *Transaction) checkKeyVersionConflictFast(colName, docKey string, st *t
 		}
 	}
 	// Check txnCommitInFlight before txnSeq so a writer that has already
-	// installed its changes under txnCommitMu (but not yet incremented txnSeq)
-	// forces synchronization instead of taking the lock-free fast path.
+	// installed its changes (or reserved the key in-flight, or holds
+	// txnCommitMu) forces synchronization instead of taking the lock-free fast path.
 	if !tx.manager.txnCommitInFlight.Load() && tx.manager.txnSeq.Load() == baseSeq {
-		return false
+		return false, nil
 	}
 	tx.manager.txnCommitMu.Lock()
-	conflict := tx.checkKeyVersionConflictLocked(colName, docKey)
+	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
+	if !conflict && tx.manager.txnInFlightKeys != nil {
+		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
+			if slot.ch == nil {
+				slot.ch = make(chan struct{})
+			}
+			waitCh = slot.ch
+		}
+	}
 	tx.manager.txnCommitMu.Unlock()
-	return conflict
+	return conflict, waitCh
 }
 
 func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
@@ -2387,7 +2432,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	boundColNames := prep.boundColNames
 	boundCols := prep.boundCols
 
-	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts).
+	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts),
+	// plus in-flight key/collection conflicts against concurrent native commits.
+	m := tx.manager
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			continue
@@ -2396,9 +2443,17 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
 				return ErrTxnConflict
 			}
+			if m.txnInFlightKeys != nil {
+				if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
+					return ErrTxnConflict
+				}
+			}
 		}
 		if tx.opts.Isolation == IsolationSerializable && st.scanned {
 			if tx.checkCollectionVersionConflictLocked(colName) {
+				return ErrTxnConflict
+			}
+			if m.txnInFlightCols != nil && m.txnInFlightCols[colName] > 0 {
 				return ErrTxnConflict
 			}
 		}
@@ -2407,8 +2462,90 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if tx.checkKeyVersionConflictLocked(colName, docKey) {
 					return ErrTxnConflict
 				}
+				if m.txnInFlightKeys != nil {
+					if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
+						return ErrTxnConflict
+					}
+				}
 			}
 		}
+	}
+
+	// On non-group-commit native profiles (fast/relaxed) without an active
+	// change stream, reserve this transaction's write keys and collections
+	// under txnCommitMu and release txnCommitMu across nativeJSON.Begin,
+	// live-vs-snapshot validation, batch replay, and ntx.Commit() so disjoint
+	// transactions commit concurrently.
+	stagedMutations := len(prep.batches) > 0
+	concurrentNative := !validateOnly && stagedMutations && unlockCommitMu != nil && recorded != nil &&
+		!m.changeStreamActive.Load() && m.nativeJSON != nil && m.nativeJSON.db != nil &&
+		!m.nativeJSON.db.NativeCommandWALGroupCommitActive()
+	var (
+		inFlightSlot     *txnInFlightSlot
+		reservedKeys     []txnKeyID
+		reservedCols     []string
+		reservedKeysBuf  [4]txnKeyID
+		reservedColsBuf  [2]string
+		inFlightReleased bool
+		finishInFlight   func(shouldRecord bool)
+	)
+	if concurrentNative {
+		tx.inFlightSlot = txnInFlightSlot{}
+		inFlightSlot = &tx.inFlightSlot
+		if m.txnInFlightKeys == nil {
+			m.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot, 64)
+		}
+		if m.txnInFlightCols == nil {
+			m.txnInFlightCols = make(map[string]int, 8)
+		}
+		reservedKeys = reservedKeysBuf[:0]
+		reservedCols = reservedColsBuf[:0]
+		for _, colName := range prep.writeColNames {
+			st := tx.collections[colName]
+			if st == nil || !st.hasWrites || len(st.writes) == 0 {
+				continue
+			}
+			m.txnInFlightCols[colName]++
+			reservedCols = append(reservedCols, colName)
+			for docKey := range st.writes {
+				k := txnKeyID{collection: colName, docID: docKey}
+				m.txnInFlightKeys[k] = inFlightSlot
+				reservedKeys = append(reservedKeys, k)
+			}
+		}
+		m.txnInFlightCount++
+		m.txnCommitInFlight.Store(true)
+		finishInFlight = func(shouldRecord bool) {
+			if inFlightReleased {
+				return
+			}
+			inFlightReleased = true
+			m.txnCommitMu.Lock()
+			if shouldRecord && !*recorded {
+				*recorded = true
+				newSeq := m.txnSeq.Add(1)
+				tx.recordCommittedKeysLocked(newSeq)
+			}
+			for _, k := range reservedKeys {
+				delete(m.txnInFlightKeys, k)
+			}
+			for _, colName := range reservedCols {
+				if n := m.txnInFlightCols[colName]; n <= 1 {
+					delete(m.txnInFlightCols, colName)
+				} else {
+					m.txnInFlightCols[colName] = n - 1
+				}
+			}
+			if inFlightSlot.ch != nil {
+				close(inFlightSlot.ch)
+				inFlightSlot.ch = nil
+			}
+			m.txnInFlightCount--
+			m.txnCommitInFlight.Store(m.txnCommitSerialized || m.txnInFlightCount > 0)
+			m.txnCommitMu.Unlock()
+		}
+		defer finishInFlight(false)
+		unlockCommitMu()
 	}
 
 	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
@@ -2509,7 +2646,6 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 
 	// 4. Replay pre-sorted net staged writes into NativeJSONTxn.
-	stagedMutations := len(prep.batches) > 0
 	for i := range prep.batches {
 		b := &prep.batches[i]
 		if len(b.insertIDs) > 0 {
@@ -2550,7 +2686,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		tx.beforeNativeCommit()
 	}
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
-	defer tx.manager.exitChangeStreamCommit(csExclusive)
+	csExited := false
+	exitCS := func() {
+		if !csExited {
+			csExited = true
+			tx.manager.exitChangeStreamCommit(csExclusive)
+		}
+	}
+	defer exitCS()
 	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
 		probeIdx := -1
 		for i := 0; i < ntx.count; i++ {
@@ -2577,8 +2720,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	err = ntx.Commit()
-	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	if mustRecord && csCaptured {
 		tx.emitChangeStreamEventsLocked()
+	}
+	exitCS()
+	if concurrentNative {
+		finishInFlight(mustRecord)
 	}
 	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
@@ -2586,7 +2734,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return err
 	}
-	if unlockCommitMu != nil && recorded != nil {
+	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
 		if !*recorded {
 			*recorded = true
 			newSeq := tx.manager.txnSeq.Add(1)

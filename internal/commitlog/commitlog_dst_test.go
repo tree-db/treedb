@@ -615,6 +615,50 @@ func TestCommitLog_DST_PartialWritevPoisonsAndTruncates(t *testing.T) {
 	})
 }
 
+// Regression test: native stream writev failures must also poison and truncate
+// back to w.size so subsequent Sync/writev calls cannot ack past a torn frame.
+func TestCommitLog_NativeStreamWritevPoisonsAndTruncates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native-stream.log")
+	wr, err := NewWriterWithOptions(path, Options{BufferSize: 64 << 10})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions: %v", err)
+	}
+	if wr.fixed != nil {
+		_ = wr.Close()
+		t.Skip("fixed-container WAL selected on this filesystem")
+	}
+	b1 := Record{Op: OpSetInline, Key: []byte("k1"), Value: []byte("v1"), Seq: 1}
+	if err := wr.Append(b1); err != nil {
+		_ = wr.Close()
+		t.Fatalf("Append: %v", err)
+	}
+	if err := wr.Sync(); err != nil {
+		_ = wr.Close()
+		t.Fatalf("Sync: %v", err)
+	}
+	goodSize := wr.size
+
+	// Close underlying fd to force a native writev failure while keeping wr.f non-nil.
+	if err := wr.f.Close(); err != nil {
+		t.Fatalf("close underlying f: %v", err)
+	}
+	writeErr := wr.writev([][]byte{[]byte("hdr-1234"), []byte("payload-5678")})
+	if writeErr == nil {
+		t.Fatalf("expected error from writev on closed fd")
+	}
+	if syncErr := wr.Sync(); !errors.Is(syncErr, writeErr) && syncErr == nil {
+		t.Fatalf("expected Sync after failed native writev to remain poisoned")
+	}
+	if wr.commandErr == nil {
+		t.Fatalf("expected commandErr to be set after failed native writev")
+	}
+	if info, statErr := os.Stat(path); statErr != nil {
+		t.Fatalf("stat: %v", statErr)
+	} else if info.Size() != goodSize {
+		t.Fatalf("size = %d, want %d", info.Size(), goodSize)
+	}
+}
+
 // Regression test for PR #922 Codex P2: large >= 64 KiB command appends take
 // appendStreamCommandV2Direct -> writev -> writeFull -> dstFile on simdisk.
 func TestCommitLog_DST_LargeCommandWritev(t *testing.T) {

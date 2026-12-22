@@ -630,18 +630,21 @@ func (w *Writer) observeWriteSyscalls(calls, bytes uint64, elapsed time.Duration
 }
 
 func (w *Writer) writev(parts [][]byte) error {
-	if w.fixed != nil || w.dstFile != nil {
-		if w.dstFile != nil {
-			if err := w.commandBufferError(); err != nil {
+	if w.fixed != nil {
+		for _, p := range parts {
+			if err := w.writeFull(p); err != nil {
 				return err
 			}
 		}
+		return nil
+	}
+	if err := w.commandBufferError(); err != nil {
+		return err
+	}
+	if w.dstFile != nil {
 		for _, p := range parts {
 			if err := w.writeFull(p); err != nil {
-				if w.dstFile != nil {
-					return w.poisonCommandBuffer(err)
-				}
-				return err
+				return w.poisonCommandBuffer(err)
 			}
 		}
 		return nil
@@ -650,7 +653,10 @@ func (w *Writer) writev(parts [][]byte) error {
 	start := time.Now()
 	stats, err := writevFull(w.f, parts)
 	w.observeWriteSyscalls(stats.syscalls, stats.bytes, time.Since(start), err)
-	return err
+	if err != nil {
+		return w.poisonCommandBuffer(err)
+	}
+	return nil
 }
 
 type fixedWALPendingMmapSync struct {

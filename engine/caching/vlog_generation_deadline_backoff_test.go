@@ -1028,3 +1028,60 @@ func TestVlogGenerationRewriteDeadline_QueueWorkerResumesAfterCheckpoint(t *test
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_QueueDrainHandsOffPendingCoalesce(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	planSegs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 131, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+		{FileID: 132, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{131, 132},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 256,
+		},
+		rewriteResponse: backenddb.ValueLogRewriteStats{RecordsCopied: 2},
+	}
+	spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+	db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 1 << 40
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+
+	db.startVlogGenerationRewriteQueueMaintenance(vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		automatic:             true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		_, calls := recorder.recordedRewrite()
+		if calls >= 1 && !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue drain did not run pending coalesce retry: calls=%d pending=%v", calls, db.vlogGenerationFollowUpCoalesceRetryPending.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

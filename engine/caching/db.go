@@ -24197,6 +24197,90 @@ func (db *DB) vlogGenerationFollowUpCoalescePendingLen() int {
 	return n
 }
 
+func (db *DB) waitForCheckpointDone() bool {
+	if db == nil || !db.checkpointing.Load() || db.checkpointCond == nil {
+		return db != nil && !db.closing.Load()
+	}
+	db.checkpointMu.Lock()
+	for db.checkpointing.Load() && !db.closing.Load() {
+		db.checkpointCond.Wait()
+	}
+	db.checkpointMu.Unlock()
+	return !db.closing.Load()
+}
+
+func (db *DB) runFollowUpCoalesceRetryPasses(auto bool) {
+	runOpts := vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        auto,
+		automatic:             auto,
+	}
+	runCoalescePass := func() bool {
+		deadline := time.Now().Add(vlogGenerationDeferredRetryWindow)
+		sleep := 10 * time.Millisecond
+		for !db.closing.Load() {
+			if db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+				return false
+			}
+			if !db.waitForCheckpointDone() {
+				return false
+			}
+			if db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts) {
+				if db.checkpointing.Load() {
+					if !db.waitForCheckpointDone() {
+						return false
+					}
+					continue
+				}
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			timer := time.NewTimer(sleep)
+			select {
+			case <-timer.C:
+			case <-db.closeCh:
+				timer.Stop()
+				return false
+			}
+			timer.Stop()
+			if sleep < 100*time.Millisecond {
+				sleep *= 2
+			}
+		}
+		return false
+	}
+	handOffCoalesce := func() {
+		if !db.closing.Load() &&
+			db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+			!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+			db.queueVlogGenerationCheckpointKick(auto)
+			if !db.vlogGenerationMaintenanceActive.Load() {
+				db.schedulePendingVlogGenerationCheckpointKick()
+			}
+		}
+	}
+	// Keep retry pending until runVlogGenerationFollowUpCoalesce
+	// itself reaches a terminal outcome (never clear solely on
+	// slot acquisition). Hand off to checkpoint-kick only on
+	// admission collision so budget-gated idle DBs do not churn.
+	if !runCoalescePass() {
+		handOffCoalesce()
+		return
+	}
+	if !db.closing.Load() &&
+		db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+		db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+		!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+		if !runCoalescePass() {
+			handOffCoalesce()
+			return
+		}
+	}
+}
+
 func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic bool) {
 	if db == nil || untilNS <= 0 || db.closeCh == nil || db.closing.Load() {
 		return
@@ -24288,66 +24372,7 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 		}
 		if len(rewriteQueue) == 0 {
 			if db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
-				runOpts := vlogGenerationMaintenanceOptions{
-					bypassQuiet:           true,
-					skipRetainedPruneWait: true,
-					skipCheckpoint:        auto,
-					automatic:             auto,
-				}
-				runCoalescePass := func() bool {
-					deadline := time.Now().Add(vlogGenerationDeferredRetryWindow)
-					sleep := 10 * time.Millisecond
-					for !db.closing.Load() {
-						if db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-							return false
-						}
-						if db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts) {
-							return true
-						}
-						if time.Now().After(deadline) {
-							return false
-						}
-						timer := time.NewTimer(sleep)
-						select {
-						case <-timer.C:
-						case <-db.closeCh:
-							timer.Stop()
-							return false
-						}
-						timer.Stop()
-						if sleep < 100*time.Millisecond {
-							sleep *= 2
-						}
-					}
-					return false
-				}
-				handOffCoalesce := func() {
-					if !db.closing.Load() &&
-						db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
-						!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-						db.queueVlogGenerationCheckpointKick(auto)
-						if !db.vlogGenerationMaintenanceActive.Load() {
-							db.schedulePendingVlogGenerationCheckpointKick()
-						}
-					}
-				}
-				// Keep retry pending until runVlogGenerationFollowUpCoalesce
-				// itself reaches a terminal outcome (never clear solely on
-				// slot acquisition). Hand off to checkpoint-kick only on
-				// admission collision so budget-gated idle DBs do not churn.
-				if !runCoalescePass() {
-					handOffCoalesce()
-					return
-				}
-				if !db.closing.Load() &&
-					db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
-					db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
-					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-					if !runCoalescePass() {
-						handOffCoalesce()
-						return
-					}
-				}
+				db.runFollowUpCoalesceRetryPasses(auto)
 			}
 			return
 		}
@@ -25360,17 +25385,6 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 	if !db.vlogGenerationRewriteQueueRunning.CompareAndSwap(false, true) {
 		return
 	}
-	waitForCheckpointDone := func() bool {
-		if !db.checkpointing.Load() || db.checkpointCond == nil {
-			return !db.closing.Load()
-		}
-		db.checkpointMu.Lock()
-		for db.checkpointing.Load() && !db.closing.Load() {
-			db.checkpointCond.Wait()
-		}
-		db.checkpointMu.Unlock()
-		return !db.closing.Load()
-	}
 	db.wg.Add(1)
 	go func() {
 		defer db.wg.Done()
@@ -25402,7 +25416,7 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 			}
 			if db.checkpointing.Load() {
 				db.queueVlogGenerationRewriteQueue(automatic)
-				if !waitForCheckpointDone() {
+				if !db.waitForCheckpointDone() {
 					return
 				}
 				continue
@@ -25411,12 +25425,25 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 			rewriteQueue, _, qerr := db.currentVlogGenerationRewriteEligible(time.Now())
 			stagePending, _, serr := db.currentVlogGenerationRewriteStage()
 			if qerr == nil && serr == nil && (len(rewriteQueue) == 0 || stagePending) {
+				if !stagePending && db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+					db.runFollowUpCoalesceRetryPasses(automatic)
+				}
 				continue
 			}
 			db.runVlogGenerationMaintenanceRetries(runOpts, vlogGenerationDeferredRetryWindow, true)
 			if db.checkpointing.Load() {
-				if !waitForCheckpointDone() {
+				if !db.waitForCheckpointDone() {
 					return
+				}
+				continue
+			}
+			if !db.closing.Load() && db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+				!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+				remQueue, _, remErr := db.currentVlogGenerationRewriteEligible(time.Now())
+				remStage, _, remStageErr := db.currentVlogGenerationRewriteStage()
+				if remErr == nil && remStageErr == nil && len(remQueue) == 0 && !remStage {
+					db.runFollowUpCoalesceRetryPasses(automatic)
 				}
 			}
 		}

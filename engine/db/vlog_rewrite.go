@@ -3859,6 +3859,16 @@ func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, t
 	return maxBytes, compactStorageFullConsolidateSmallValueLogMinCount, compactStorageFullConsolidateSmallValueLogStandaloneCount
 }
 
+func (db *DB) SmallRewriteLaneCoalesceSaturated() bool {
+	if db == nil {
+		return false
+	}
+	db.rewriteCoalesceSkipMu.Lock()
+	saturated := db.rewriteCoalesceSaturatedUntil.After(time.Now())
+	db.rewriteCoalesceSkipMu.Unlock()
+	return saturated
+}
+
 func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
 	if db == nil || db.valueLogManager == nil {
 		return false

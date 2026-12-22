@@ -11140,6 +11140,7 @@ type DB struct {
 	vlogGenerationRewriteDeadlineLastNS                          atomic.Int64
 	vlogGenerationRewriteDeadlineStreak                          atomic.Uint64
 	vlogGenerationRewriteDeadlineBackoffUntilNS                  atomic.Int64
+	vlogGenerationRewriteDeadlineLastSubmitted                   atomic.Uint64
 	vlogGenerationRewriteDeadlineWakeUntilNS                     atomic.Int64
 	vlogGenerationRewriteDeadlineWakePendingUntilNS              atomic.Int64
 	vlogGenerationRewriteDeadlineWakeAutomatic                   atomic.Bool
@@ -23296,6 +23297,20 @@ type backendValueLogCoalesceCandidateChecker interface {
 	HasSmallRewriteLaneCoalesceCandidates(opts backenddb.ValueLogRewriteOnlineOptions) bool
 }
 
+type backendValueLogCoalesceSaturationChecker interface {
+	SmallRewriteLaneCoalesceSaturated() bool
+}
+
+func (db *DB) clearVlogGenerationFollowUpCoalescePending() {
+	if db == nil {
+		return
+	}
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	db.vlogGenerationFollowUpCoalescePending = nil
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
+}
+
 func vlogRewriteStatsAttemptedCopyBytes(stats backenddb.ValueLogRewriteStats) int64 {
 	completed := stats.SourceBytesProcessed
 	if completed <= 0 && stats.ValueBytesCopied > 0 {
@@ -23332,12 +23347,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		return nil
 	}
 
-	clearPending := func() {
-		db.vlogGenerationCoalesceRejectedMu.Lock()
-		db.vlogGenerationFollowUpCoalescePending = nil
-		db.vlogGenerationCoalesceRejectedMu.Unlock()
-		db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
-	}
+	clearPending := db.clearVlogGenerationFollowUpCoalescePending
 
 	protectedPaths := db.valueLogProtectedPaths()
 	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
@@ -23358,7 +23368,13 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	}
 	if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
 		if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
-			clearPending()
+			saturated := false
+			if sc, ok := db.backend.(backendValueLogCoalesceSaturationChecker); ok {
+				saturated = sc.SmallRewriteLaneCoalesceSaturated()
+			}
+			if !saturated {
+				clearPending()
+			}
 			return nil
 		}
 	}
@@ -24166,9 +24182,22 @@ func (db *DB) resetVlogGenerationRewriteDeadlineBackoff() {
 	db.vlogGenerationMaintenancePendingMu.Lock()
 	db.vlogGenerationRewriteDeadlineStreak.Store(0)
 	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(0)
+	db.vlogGenerationRewriteDeadlineLastSubmitted.Store(0)
 	db.vlogGenerationRewriteDeadlineWakeUntilNS.Store(0)
 	db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(0)
 	db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(false)
+	db.vlogGenerationMaintenancePendingMu.Unlock()
+}
+
+func (db *DB) recordVlogGenerationRewriteDeadlineSubmitted(submitted int) {
+	if db == nil || submitted <= 0 {
+		return
+	}
+	db.vlogGenerationMaintenancePendingMu.Lock()
+	prev := db.vlogGenerationRewriteDeadlineLastSubmitted.Load()
+	if prev == 0 || uint64(submitted) < prev {
+		db.vlogGenerationRewriteDeadlineLastSubmitted.Store(uint64(submitted))
+	}
 	db.vlogGenerationMaintenancePendingMu.Unlock()
 }
 
@@ -24399,6 +24428,16 @@ func (db *DB) applyVlogGenerationRewriteDeadlineSegmentCap(maxSegments int) int 
 	streak := db.vlogGenerationRewriteDeadlineStreak.Load()
 	if streak == 0 {
 		return maxSegments
+	}
+	if last := int(db.vlogGenerationRewriteDeadlineLastSubmitted.Load()); last > 0 {
+		if last < maxSegments {
+			maxSegments = last
+		}
+		shrunk := maxSegments >> 1
+		if shrunk < 1 {
+			return 1
+		}
+		return shrunk
 	}
 	shift := streak
 	if shift > 8 {
@@ -27541,6 +27580,14 @@ planned:
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if errors.Is(err, context.DeadlineExceeded) {
+					// Record the actual submitted batch size so a wake in
+					// debt-drain mode cannot inflate a timed-out 1-segment
+					// attempt to a larger batch.
+					submitted := len(rewriteOpts.SourceChunks)
+					if submitted == 0 {
+						submitted = len(rewriteOpts.SourceFileIDs)
+					}
+					db.recordVlogGenerationRewriteDeadlineSubmitted(submitted)
 					// Keep queuedDebt strictly for deadline metrics, while always
 					// arming a shutdown-aware wake for any persisted rewrite queue or
 					// pending stage (including freshly persisted plans).
@@ -28189,6 +28236,14 @@ planned:
 				})
 				if err != nil && !errors.Is(err, context.Canceled) {
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: %w", err))
+				}
+			} else {
+				saturated := false
+				if sc, ok := db.backend.(backendValueLogCoalesceSaturationChecker); ok {
+					saturated = sc.SmallRewriteLaneCoalesceSaturated()
+				}
+				if !saturated {
+					db.clearVlogGenerationFollowUpCoalescePending()
 				}
 			}
 		}

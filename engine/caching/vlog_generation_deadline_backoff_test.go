@@ -1085,3 +1085,72 @@ func TestVlogGenerationRewriteDeadline_QueueDrainHandsOffPendingCoalesce(t *test
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_ShrinksRelativeToTimedOutSubmission(t *testing.T) {
+	db := &DB{}
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.recordVlogGenerationRewriteDeadlineSubmitted(1)
+
+	// Even when debt-drain computes base cap 8, a timed-out 1-segment attempt
+	// must retry at 1 segment, never 4.
+	if got := db.applyVlogGenerationRewriteDeadlineSegmentCap(8); got != 1 {
+		t.Fatalf("after 1-seg timeout, cap(8)=%d want=1", got)
+	}
+	db.resetVlogGenerationRewriteDeadlineBackoff()
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.recordVlogGenerationRewriteDeadlineSubmitted(4)
+	if got := db.applyVlogGenerationRewriteDeadlineSegmentCap(8); got != 2 {
+		t.Fatalf("after 4-seg timeout, cap(8)=%d want=2", got)
+	}
+}
+
+type coalesceCandidateControlBackend struct {
+	*rewriteBudgetRecordingBackend
+	hasCandidates bool
+	saturated     bool
+}
+
+func (b coalesceCandidateControlBackend) HasSmallRewriteLaneCoalesceCandidates(backenddb.ValueLogRewriteOnlineOptions) bool {
+	return b.hasCandidates
+}
+
+func (b coalesceCandidateControlBackend) SmallRewriteLaneCoalesceSaturated() bool {
+	return b.saturated
+}
+
+func TestVlogGenerationRewriteDeadline_ClearsStaleCoalesceRetryOnlyWhenNotSaturated(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{DB: backend}
+	ctrl := coalesceCandidateControlBackend{rewriteBudgetRecordingBackend: recorder, hasCandidates: false, saturated: true}
+	db, cleanup := openRewriteQueueTestDB(t, dir, ctrl)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	db.valueLogRewriteTriggerBytes = 1 << 40
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+	db.vlogGenerationFollowUpCoalescePending = []uint32{1, 2}
+
+	// Temporary saturation must preserve retry and saved peers.
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true})
+	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() || db.vlogGenerationFollowUpCoalescePendingLen() != 2 {
+		t.Fatal("saturated precheck should preserve coalesce retry and saved peers")
+	}
+
+	// Confirmed absence (not saturated) must clear both retry and saved peers.
+	ctrl.saturated = false
+	db.backend = ctrl
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true})
+	if db.vlogGenerationFollowUpCoalesceRetryPending.Load() || db.vlogGenerationFollowUpCoalescePendingLen() != 0 {
+		t.Fatal("unsatisfied non-saturated precheck should clear stale coalesce retry and saved peers")
+	}
+}

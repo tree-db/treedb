@@ -662,7 +662,7 @@ func (s *leafGenerationManifestStore) replaceStable(manifest *leafGenerationMani
 			return nil, fmt.Errorf("%w: manifest revision exhausted", ErrLeafGenerationManifestIncompatible)
 		}
 		candidate.ManifestRevision++
-		data, err = json.MarshalIndent(candidate, "", "  ")
+		data, err = marshalLeafGenerationManifestWithIntegrity(candidate)
 		if err != nil {
 			return nil, err
 		}
@@ -956,7 +956,7 @@ func (s *leafGenerationManifestStore) prepareStableReplacement(manifest *leafGen
 	if err := validateLeafGenerationManifest(candidate); err != nil {
 		return nil, nil, err
 	}
-	data, err := json.MarshalIndent(candidate, "", "  ")
+	data, err := marshalLeafGenerationManifestWithIntegrity(candidate)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -982,7 +982,7 @@ func (s *leafGenerationManifestStore) prepareReplacement(manifest *leafGeneratio
 	if err := validateLeafGenerationManifest(candidate); err != nil {
 		return nil, nil, err
 	}
-	data, err := json.MarshalIndent(candidate, "", "  ")
+	data, err := marshalLeafGenerationManifestWithIntegrity(candidate)
 	if err != nil {
 		return nil, nil, err
 	}

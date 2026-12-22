@@ -3,7 +3,6 @@
 package db
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -24,7 +23,7 @@ func dbStrictPowerLossMix() fault.Mix {
 }
 
 func saveFormatConfigForDST(w *dstWorld, dir string, cfg FormatConfig) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := marshalFormatConfigWithIntegrity(cfg)
 	if err != nil {
 		return err
 	}
@@ -137,7 +136,6 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 }
 
 func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
-	t.Skip("tracked in #941: format.json has no integrity checksum envelope yet for single-bit flips inside valid JSON values")
 	dsttest.Run(t, dsttest.Options{
 		Seeds:         500,
 		Faults:        fault.Enable("disk.corrupt"),
@@ -254,7 +252,7 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 					if _, err := m.registerCurrentGenerationFileID(uint32(i), i); err != nil {
 						return
 					}
-					data, err := json.Marshal(m)
+					data, err := marshalLeafGenerationManifestWithIntegrity(m)
 					if err != nil {
 						return
 					}
@@ -309,7 +307,6 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 }
 
 func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
-	t.Skip("tracked in #941: manifest.json has no integrity checksum envelope yet (seed 74 mutated published_commit_seq 11->10)")
 	dsttest.Run(t, dsttest.Options{
 		Seeds:         500,
 		Faults:        fault.Enable("disk.corrupt"),
@@ -343,7 +340,7 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 				if err := dst.SyncDir(w.FS(), "."); err != nil {
 					return
 				}
-				data, err := json.Marshal(want)
+				data, err := marshalLeafGenerationManifestWithIntegrity(want)
 				if err != nil {
 					return
 				}
@@ -427,5 +424,53 @@ func TestFormatConfig_StrictJSONAndRelaxedWALRecovery(t *testing.T) {
 	}
 	if !cfg.RelaxedStandaloneWALStream {
 		t.Fatal("expected recoverFormatConfigForIgnoreFormat to preserve relaxed_standalone_ext4_wal_stream=true")
+	}
+	// Value bit-flip detection via integrity_sha256 on format.json.
+	validFmt, err := marshalFormatConfigWithIntegrity(FormatConfig{
+		Version:           formatConfigStoreIDVersion,
+		DurabilityProfile: ProfileCommandWALDurable,
+		StoreID:           42,
+	})
+	if err != nil {
+		t.Fatalf("marshalFormatConfigWithIntegrity: %v", err)
+	}
+	mutatedFmt := []byte(string(validFmt))
+	for i := 0; i+2 < len(mutatedFmt); i++ {
+		if mutatedFmt[i] == '4' && mutatedFmt[i+1] == '2' {
+			mutatedFmt[i+1] = '3'
+			break
+		}
+	}
+	if _, err := decodeFormatConfigBytes(mutatedFmt, formatConfigFileName); err == nil {
+		t.Fatal("expected decodeFormatConfigBytes to reject value bit flip via integrity_sha256")
+	}
+	// Value bit-flip detection via integrity_sha256 on manifest.json (repro of #941 seed 74).
+	m := newLeafGenerationManifest(10)
+	m.ManifestRevision = 7
+	if _, err := m.registerCurrentGenerationFileID(101, 10); err != nil {
+		t.Fatalf("register file 101: %v", err)
+	}
+	if _, err := m.registerCurrentGenerationFileID(102, 11); err != nil {
+		t.Fatalf("register file 102: %v", err)
+	}
+	validMan, err := marshalLeafGenerationManifestWithIntegrity(m)
+	if err != nil {
+		t.Fatalf("marshalLeafGenerationManifestWithIntegrity: %v", err)
+	}
+	mutatedMan := []byte(string(validMan))
+	idx := -1
+	needle := []byte(`"published_commit_seq": 11`)
+	for i := 0; i+len(needle) <= len(mutatedMan); i++ {
+		if string(mutatedMan[i:i+len(needle)]) == string(needle) {
+			idx = i + len(needle) - 1
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("could not locate published_commit_seq: 11 in %s", validMan)
+	}
+	mutatedMan[idx] = '0' // 11 -> 10
+	if _, err := decodeLeafGenerationManifest(mutatedMan, leafGenerationManifestFileName); err == nil {
+		t.Fatal("expected decodeLeafGenerationManifest to reject published_commit_seq 11->10 via integrity_sha256")
 	}
 }

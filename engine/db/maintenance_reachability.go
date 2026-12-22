@@ -43,6 +43,10 @@ type maintenanceReachabilityScanOptions struct {
 	ProtectedRootIDs         []uint64
 	ProtectedSystemRootIDs   []uint64
 	ProjectProtectedValueLog bool
+	// CountVisibleRootsOnly keeps result.valueLogReferencedSegments as the full
+	// union across visible and extra protected roots while counting only the
+	// snapshot's visible base roots in result.valueLogRefCounts / countRecords.
+	CountVisibleRootsOnly bool
 	// ExcludePrimaryLeafFileIDs omits snap.state.RootPageID and
 	// snap.state.SystemRootPageID from result.leafFileIDs while still
 	// collecting leaf_vlog IDs from collection descriptor roots and extra
@@ -190,30 +194,33 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	// Global reference accumulation uses exactly one collector representation.
 	// Per-page memo evidence remains transient and supplies multiplicity when an
 	// ordinary root appears in more than one maintenance projection.
+	var isExtraProtectedRoot bool
 	addCount := func(fileID uint32, n uint64) error {
 		if !collectRefs || n == 0 {
 			return nil
 		}
-		if opts.CountMetadata == nil {
-			cur := result.valueLogRefCounts[fileID]
-			if n > ^uint64(0)-cur {
-				return fmt.Errorf("maintenance ref count overflow: file %d", fileID)
-			}
-			result.valueLogRefCounts[fileID] = cur + n
-		} else {
-			if fileID == 0 || snap.state.ValueLogSet == nil {
-				return fmt.Errorf("%w: counted value-log file %d absent from captured set", valuelog.ErrFileNotFound, fileID)
-			}
-			file := snap.state.ValueLogSet.Files[fileID]
-			if file == nil || (file.File == nil && !file.IsRemote()) || file.IsZombie.Load() {
-				return fmt.Errorf("%w: counted value-log file %d is unavailable in captured set", valuelog.ErrFileNotFound, fileID)
-			}
-			cur := result.countRecords.get(fileID)
-			if n > ^uint64(0)-cur {
-				return fmt.Errorf("maintenance ref count overflow: file %d", fileID)
-			}
-			if err := result.countRecords.set(fileID, cur+n); err != nil {
-				return err
+		if !opts.CountVisibleRootsOnly || !isExtraProtectedRoot {
+			if opts.CountMetadata == nil {
+				cur := result.valueLogRefCounts[fileID]
+				if n > ^uint64(0)-cur {
+					return fmt.Errorf("maintenance ref count overflow: file %d", fileID)
+				}
+				result.valueLogRefCounts[fileID] = cur + n
+			} else {
+				if fileID == 0 || snap.state.ValueLogSet == nil {
+					return fmt.Errorf("%w: counted value-log file %d absent from captured set", valuelog.ErrFileNotFound, fileID)
+				}
+				file := snap.state.ValueLogSet.Files[fileID]
+				if file == nil || (file.File == nil && !file.IsRemote()) || file.IsZombie.Load() {
+					return fmt.Errorf("%w: counted value-log file %d is unavailable in captured set", valuelog.ErrFileNotFound, fileID)
+				}
+				cur := result.countRecords.get(fileID)
+				if n > ^uint64(0)-cur {
+					return fmt.Errorf("maintenance ref count overflow: file %d", fileID)
+				}
+				if err := result.countRecords.set(fileID, cur+n); err != nil {
+					return err
+				}
 			}
 		}
 		result.valueLogReferencedSegments[fileID] = struct{}{}
@@ -349,7 +356,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 		}
 	}
-	var isExtraProtectedRoot bool
 	var activeRootHasLeafRef bool
 	var activeRootHasNonLeafRef bool
 	var activeRootSkippedShared bool

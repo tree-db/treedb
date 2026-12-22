@@ -6430,18 +6430,16 @@ func (db *DB) ReclaimObservedValueLogSources(ctx context.Context, ids []uint32) 
 		return stats, err
 	}
 	// Rotate cached writers off any observed source before the final checkpoint.
-	// The checkpoint can then publish late cached writes, and the revalidation
-	// below prevents active reclaim if those writes re-reference a source.
-	finishRotateFence, err := db.BeginValueLogMaintenanceFence(ctx)
-	if err != nil {
+	// Only lanes currently writing an observed source ID need rotation; unrelated
+	// active value-log lanes stay open so reclaim passes never seal tiny segments.
+	if err := db.rotateObservedValueLogSources(ctx, seen); err != nil {
 		return stats, err
 	}
-	finishRotateFence()
 	if err := db.CheckpointContext(ctx); err != nil {
 		return stats, err
 	}
 	run := func() error {
-		finishFence, err := db.BeginValueLogMaintenanceFence(ctx)
+		finishFence, err := db.beginValueLogMaintenanceFence(ctx, seen)
 		if err != nil {
 			return err
 		}
@@ -6496,6 +6494,7 @@ func (db *DB) ReclaimObservedValueLogSources(ctx context.Context, ids []uint32) 
 		}
 		return nil
 	}
+	var err error
 	if db.cow != nil {
 		// GC can advance the leaf-generation view without a root commit. Keep
 		// that change and its equivalent COW basis refresh under the same
@@ -6563,6 +6562,14 @@ func (db *DB) cleanupMissingObservedValueLogRetains(observed map[uint32]struct{}
 // value-log writers so backend maintenance can reclaim formerly active
 // unreachable segments without racing mutable cached state.
 func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error) {
+	return db.beginValueLogMaintenanceFence(ctx, nil)
+}
+
+// beginValueLogMaintenanceFence blocks cached writers via writeMu and rotates
+// active value-log writers. When ids is nil, every non-empty lane is rotated
+// (full fence); when ids is non-nil, only lanes whose active segment file ID
+// is present in ids are rotated so unrelated tiny active segments remain open.
+func (db *DB) beginValueLogMaintenanceFence(ctx context.Context, ids map[uint32]struct{}) (func(), error) {
 	if db == nil {
 		return func() {}, nil
 	}
@@ -6578,67 +6585,69 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 	unlock := func() {
 		db.writeMu.Unlock()
 	}
-	for i := range db.lanes {
+	if ids != nil && len(ids) == 0 {
+		return unlock, nil
+	}
+	if err := db.rotateValueLogLanesWriteMuHeld(ctx, ids); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (db *DB) rotateValueLogLanesWriteMuHeld(ctx context.Context, ids map[uint32]struct{}) error {
+	rotateLane := func(l *lane) error {
 		if err := ctx.Err(); err != nil {
-			unlock()
-			return nil, err
+			return err
 		}
-		l := &db.lanes[i]
+		if l == nil {
+			return nil
+		}
 		l.vlogMu.Lock()
-		if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
-			db.markValueLogRetain(l.vlogPath)
-			err := db.rotateValueLogMuHeld(l)
-			l.vlogMu.Unlock()
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			continue
+		defer l.vlogMu.Unlock()
+		if l.vlogPath == "" {
+			return nil
 		}
-		l.vlogMu.Unlock()
+		if ids != nil {
+			if l.vlogSeq <= 0 {
+				return nil
+			}
+			fileID, err := valuelog.EncodeFileID(uint32(l.id), uint32(l.vlogSeq))
+			if err != nil {
+				return nil
+			}
+			if _, ok := ids[fileID]; !ok {
+				return nil
+			}
+			if l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0 {
+				db.markValueLogRetain(l.vlogPath)
+			}
+			return db.rotateValueLogMuHeld(l)
+		}
+		if l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0 {
+			db.markValueLogRetain(l.vlogPath)
+			return db.rotateValueLogMuHeld(l)
+		}
+		return nil
+	}
+	for i := range db.lanes {
+		if err := rotateLane(&db.lanes[i]); err != nil {
+			return err
+		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if err := ctx.Err(); err != nil {
-			unlock()
-			return nil, err
+		if err := rotateLane(l); err != nil {
+			return err
 		}
-		l.vlogMu.Lock()
-		if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
-			db.markValueLogRetain(l.vlogPath)
-			err := db.rotateValueLogMuHeld(l)
-			l.vlogMu.Unlock()
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			continue
-		}
-		l.vlogMu.Unlock()
 	}
 	if db.indexOuterLeavesInValueLog {
 		for _, l := range db.leafLogAppendLanesSnapshot() {
-			if err := ctx.Err(); err != nil {
-				unlock()
-				return nil, err
+			if err := rotateLane(l); err != nil {
+				return err
 			}
-			if l == nil {
-				continue
-			}
-			l.vlogMu.Lock()
-			if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
-				db.markValueLogRetain(l.vlogPath)
-				err := db.rotateValueLogMuHeld(l)
-				l.vlogMu.Unlock()
-				if err != nil {
-					unlock()
-					return nil, err
-				}
-				continue
-			}
-			l.vlogMu.Unlock()
 		}
 	}
-	return unlock, nil
+	return nil
 }
 
 func (db *DB) rotateObservedValueLogSources(ctx context.Context, ids map[uint32]struct{}) error {
@@ -6655,48 +6664,7 @@ func (db *DB) rotateObservedValueLogSources(ctx context.Context, ids map[uint32]
 		return err
 	}
 	defer db.writeMu.Unlock()
-	for i := range db.lanes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		l := &db.lanes[i]
-		l.vlogMu.Lock()
-		if l.vlogPath == "" || l.vlogSeq <= 0 {
-			l.vlogMu.Unlock()
-			continue
-		}
-		fileID, err := valuelog.EncodeFileID(uint32(l.id), uint32(l.vlogSeq))
-		if err == nil {
-			if _, ok := ids[fileID]; ok {
-				err = db.rotateValueLogMuHeld(l)
-			}
-		}
-		l.vlogMu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		l.vlogMu.Lock()
-		if l.vlogPath == "" || l.vlogSeq <= 0 {
-			l.vlogMu.Unlock()
-			continue
-		}
-		fileID, err := valuelog.EncodeFileID(uint32(l.id), uint32(l.vlogSeq))
-		if err == nil {
-			if _, ok := ids[fileID]; ok {
-				err = db.rotateValueLogMuHeld(l)
-			}
-		}
-		l.vlogMu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return db.rotateValueLogLanesWriteMuHeld(ctx, ids)
 }
 
 func (db *DB) valueLogGCOptions(dryRun bool) backenddb.ValueLogGCOptions {
@@ -28034,12 +28002,13 @@ planned:
 		)
 		db.observeVlogGenerationGCStats(gcStats)
 		if !forceObservedSourceGC &&
+			!gcStats.AbortedStaleScan &&
 			gcStats.BytesDeleted == 0 &&
 			gcStats.SegmentsDeleted == 0 &&
 			gcStats.BytesEligible == 0 &&
 			gcStats.SegmentsEligible == 0 && !leafProgress {
 			db.vlogGenerationLastGCNoopUnixNano.Store(now.UnixNano())
-		} else {
+		} else if !gcStats.AbortedStaleScan {
 			db.vlogGenerationLastGCNoopUnixNano.Store(0)
 		}
 		if gcStats.BytesProtectedRetained > 0 && gcStats.BytesEligible == 0 && db.valueLogRetainedClosedBytes.Load() > 0 {

@@ -109,13 +109,15 @@ func (db *DB) initNativeRootValueLogAppendLanesWithWidth(width int) {
 	prepMaxWorkers := canonical.vlogPrepMaxWorkers
 	canonical.vlogPrepMu.Unlock()
 	for len(db.nativeRootValueLogAppendLanes) < width {
-		db.nativeRootValueLogAppendLanes = append(db.nativeRootValueLogAppendLanes, &lane{
+		aux := &lane{
 			id:                      canonical.id,
 			vlogGenerationClass:     vlogGenerationClassHot,
 			vlogCompressionSelector: db.newValueLogCompressionSelector(),
 			vlogSeq:                 canonical.vlogSeq,
 			vlogPrepMaxWorkers:      prepMaxWorkers,
-		})
+		}
+		aux.vlogSeqAtomic.Store(int32(canonical.vlogSeq))
+		db.nativeRootValueLogAppendLanes = append(db.nativeRootValueLogAppendLanes, aux)
 	}
 }
 
@@ -183,24 +185,62 @@ func (db *DB) advanceNativeRootValueLogAppendSeqAtLeast(seq int) {
 }
 
 func (db *DB) nextNativeRootValueLogAppendSeq() (int, error) {
+	seq, _, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+	return seq, err
+}
+
+func (db *DB) nextNativeRootValueLogAppendSeqWithRecycle() (seq int, fromRecycler bool, allowWrap bool, err error) {
 	if db == nil || !db.nativeRootValueLogAppendShared || len(db.nativeRootValueLogAppendLanes) == 0 {
-		return 0, errWALUnavailable
+		return 0, false, false, errWALUnavailable
 	}
 	laneID := db.nativeRootValueLogAppendLanes[0].id
 	for {
 		cur := db.nativeRootValueLogAppendSeq.Load()
+		if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(laneID), cur) {
+			recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(laneID), cur)
+			if recErr != nil {
+				if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+					return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+				}
+				return 0, false, false, recErr
+			}
+			if wrapped {
+				db.nativeRootValueLogSeqWrapped.Store(true)
+			}
+			return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(laneID)), nil
+		}
 		next := cur + 1
 		if next <= cur {
-			return 0, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+			return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
 		}
 		if _, err := valuelog.EncodeFileID(uint32(laneID), next); err != nil {
 			if errors.Is(err, valuelog.ErrSegmentIDRange) {
-				return 0, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+				return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
 			}
-			return 0, err
+			return 0, false, false, err
+		}
+		if db.seqRecycler != nil && db.seqRecycler.InFastTrackGuard(uint32(laneID), next) {
+			claimed, routeToReserve := db.seqRecycler.ClaimAndAdvance(uint32(laneID), &db.nativeRootValueLogAppendSeq, cur, next)
+			if claimed {
+				return int(next), true, false, nil
+			}
+			if routeToReserve && !db.seqRecycler.IsWrapped(uint32(laneID)) {
+				recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(laneID), cur)
+				if recErr != nil {
+					if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+						return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+					}
+					return 0, false, false, recErr
+				}
+				if wrapped {
+					db.nativeRootValueLogSeqWrapped.Store(true)
+				}
+				return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(laneID)), nil
+			}
+			continue
 		}
 		if db.nativeRootValueLogAppendSeq.CompareAndSwap(cur, next) {
-			return int(next), nil
+			return int(next), false, false, nil
 		}
 	}
 }

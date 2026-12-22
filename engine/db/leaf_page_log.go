@@ -1135,6 +1135,11 @@ func (db *DB) setLeafPageLog(log LeafPageLog, wrap bool) {
 	installed := log
 	if wrap {
 		installed = wrapLeafPageLogWithLaneSelection(wrapLeafPageLogWithRecordLengthHints(db, log))
+		if group, ok := installed.(*leafPageLogLaneGroup); ok && group != nil && group.seqAlloc != nil && group.seqAlloc.recycler == nil {
+			group.seqAlloc.recycler = db.valueLogSeqRecycler
+			group.seqAlloc.onRecycled = db.noteRecycledLeafRawFileID
+			group.seqAlloc.onAborted = db.forgetRecycledLeafRawFileID
+		}
 	}
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()

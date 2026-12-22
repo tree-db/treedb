@@ -203,11 +203,15 @@ func (db *DB) cleanupRewriteCreatedSegments(createdSegments []rewriteCreatedSegm
 			}
 			if removeErr != nil {
 				errs = append(errs, fmt.Errorf("remove rewrite-created segment %d: %w", seg.fileID, errors.Join(removeErr, ErrRecoveryRequired)))
+			} else {
+				db.ForgetRecycledLeafLogFileID(seg.fileID)
 			}
 			continue
 		}
 		if _, err := removePersistentFile(filepath.Dir(seg.path), seg.path, valueLogResourceForPath(seg.path)); err != nil {
 			errs = append(errs, fmt.Errorf("remove rewrite-created segment %d: %w", seg.fileID, err))
+		} else {
+			db.ForgetRecycledLeafLogFileID(seg.fileID)
 		}
 	}
 	return errors.Join(errs...)

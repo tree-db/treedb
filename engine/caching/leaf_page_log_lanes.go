@@ -314,6 +314,20 @@ func (g *cachingLeafPageLogGroup) ReserveLeafPageLogSequence(floor uint32) (uint
 	return g.db.reserveLeafLogAppendSequence(floor)
 }
 
+func (g *cachingLeafPageLogGroup) ReleaseLeafPageLogSequence(seq uint32) {
+	if g == nil || g.db == nil || g.db.seqRecycler == nil || seq == 0 {
+		return
+	}
+	g.db.seqRecycler.Release(uint32(leafLogLaneID), seq)
+}
+
+func (g *cachingLeafPageLogGroup) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if g == nil || g.db == nil || seq == 0 {
+		return
+	}
+	g.db.forgetRecycledLeafLogSeq(seq)
+}
+
 func (g *cachingLeafPageLogGroup) Close() error {
 	return g.forEachLane(func(log *cachingLeafPageLog) error { return log.Close() })
 }

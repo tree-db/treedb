@@ -964,6 +964,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			writer.configureLeafStaging(stagingDir)
 		}
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.seqRecycler = db.valueLogSeqRecycler
+		writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+		writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		writer.blockCompression = blockCompression
 		writer.setLeafBlockCompression(blockCompression)
@@ -1001,6 +1004,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		var removeErr error
 		if stagingDir != "" && !errors.Is(rewriteErr, ErrRecoveryRequired) {
 			removeErr = removeLeafGenerationPackStagingDirFn(stagingDir)
+			if removeErr == nil && rewriteErr != nil {
+				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
+			}
 		}
 		rewriteStats.ApplyStages.CleanupTimeNanos += time.Since(cleanupStarted).Nanoseconds()
 		stats.CopyTimeNanos += rewriteStats.CopyTimeNanos
@@ -1106,7 +1112,7 @@ func (db *DB) advanceLeafPageLogPastPackedSources(rawSourceIDs, createdRawFileID
 }
 
 func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, reserveRIDs func(int) (uint64, error)) (LeafPageLogSequenceReserver, *rewriteRIDAllocator, error) {
-	var seqAlloc LeafPageLogSequenceReserver = newLeafLogSeqAllocator(leafStartSeq)
+	var seqAlloc LeafPageLogSequenceReserver = newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.ValueLogSeqRecycler(), db.noteRecycledLeafRawFileID, db.forgetRecycledLeafRawFileID)
 	sharedRIDReserve := reserveRIDs
 	if db != nil && sharedRIDReserve == nil {
 		if reserver := db.currentValueLogRIDReserver(); reserver != nil {
@@ -1134,7 +1140,7 @@ func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, 
 			db.writeMu.RUnlock()
 			db.leafPackFallbackSeqMu.Lock()
 			if db.leafPackFallbackSeq == nil {
-				db.leafPackFallbackSeq = newLeafLogSeqAllocator(leafStartSeq)
+				db.leafPackFallbackSeq = newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.valueLogSeqRecycler, db.noteRecycledLeafRawFileID, db.forgetRecycledLeafRawFileID)
 			} else {
 				db.leafPackFallbackSeq.AdvanceAtLeast(leafStartSeq)
 			}

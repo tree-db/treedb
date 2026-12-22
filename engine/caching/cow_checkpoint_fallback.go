@@ -338,17 +338,45 @@ func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated 
 
 func (db *DB) rotateValueLogForCodecUpgradeMuHeld(l *lane) error {
 	if db.isSharedNativeRootValueLogAppendLane(l) {
+		cur := db.nativeRootValueLogAppendSeq.Load()
+		if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(l.id), cur) {
+			nextSeq, fromRecycler, allowWrap, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+			if err != nil {
+				return err
+			}
+			if fromRecycler {
+				defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
+			}
+			return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
+		}
 		// Advance by 2 sequence numbers so the newly sealed segment is outside
 		// the recent-segment guard (valueLogKeepRecentSegmentsPerLane = 2)
 		// while remaining protected until all live pointers are rewritten.
-		if _, err := db.nextNativeRootValueLogAppendSeq(); err != nil {
-			return err
-		}
-		nextSeq, err := db.nextNativeRootValueLogAppendSeq()
+		first, firstFromRecycler, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
 		if err != nil {
 			return err
 		}
-		return db.rotateValueLogMuHeldToSeqCapture(l, nextSeq, nil)
+		if firstFromRecycler && db.seqRecycler != nil {
+			db.seqRecycler.Release(uint32(l.id), uint32(first))
+		}
+		nextSeq, fromRecycler, allowWrap, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+		if err != nil {
+			return err
+		}
+		if fromRecycler && db.seqRecycler != nil {
+			defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
+		}
+		return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
+	}
+	if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(l.id), uint32(l.vlogSeq)) {
+		nextSeq, fromRecycler, allowWrap, err := db.nextValueLogSeqMuHeld(l)
+		if err != nil {
+			return err
+		}
+		if fromRecycler {
+			defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
+		}
+		return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
 	}
 	return db.rotateValueLogMuHeldToSeqCapture(l, l.vlogSeq+2, nil)
 }
@@ -578,7 +606,7 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 			l := cand.l
 			l.vlogMu.Lock()
 			if l.vlogPath != cand.expectedPath || l.vlogSeq != cand.expectedSeq ||
-				(cand.isSharedUnopened && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
+				(cand.isSharedUnopened && !db.nativeRootValueLogSeqWrapped.Load() && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
 				if l.vlogPath != "" {
 					activePaths[l.vlogPath] = struct{}{}
 				}

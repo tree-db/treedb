@@ -506,6 +506,11 @@ func (db *DB) clearLeafGenerationPendingFileIDs(fileIDs []uint32) {
 	}
 	db.leafGenerationPendingMu.Lock()
 	defer db.leafGenerationPendingMu.Unlock()
+	for _, fileID := range fileIDs {
+		if fileID != 0 {
+			delete(db.recycledLeafRawFileIDs, fileID)
+		}
+	}
 	if len(db.leafGenerationPendingFileIDs) == 0 || len(db.leafGenerationPendingSet) == 0 {
 		return
 	}
@@ -1227,7 +1232,8 @@ func (db *DB) filterLeafGenerationRegistrableRawFileIDsWithPromoted(manifest *le
 			continue
 		}
 		_, isPromotedPack := promotedPackSet[rawFileID]
-		if !isPromotedPack {
+		isRecycled := db.isRecycledLeafRawFileID(rawFileID)
+		if !isPromotedPack && !isRecycled {
 			_, seq := valuelog.DecodeSegmentID(rawFileID)
 			if maxSeq != 0 && seq <= maxSeq {
 				continue
@@ -1263,6 +1269,27 @@ func (m *leafGenerationManifest) hasDeletedFileID(fileID uint32) bool {
 		}
 	}
 	return false
+}
+
+// collectAllFileIDs appends every segment sequence recorded in m (non-deleted
+// and deleted generations alike) for lane into dst. Used by per-lane deleted-seq
+// recycling to guarantee a recycled ID never collides with any live, sealed, or
+// pending-delete manifest entry.
+func (m *leafGenerationManifest) collectAllFileIDs(lane uint32, dst map[uint32]struct{}) {
+	if m == nil || dst == nil {
+		return
+	}
+	for _, gen := range m.Generations {
+		for _, rawFileID := range gen.FileIDs {
+			if rawFileID == 0 {
+				continue
+			}
+			l, seq := valuelog.DecodeSegmentID(rawFileID)
+			if l == lane && seq > 0 {
+				dst[seq] = struct{}{}
+			}
+		}
+	}
 }
 
 func reconcileLeafGenerationManifestWithDir(leafDir string, manifest *leafGenerationManifest, commitSeq uint64) (*leafGenerationManifest, bool, error) {

@@ -1348,7 +1348,11 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer := newRewriteWriter(layout.valueVLogDir, 0, maxLane0Seq, maxSegmentBytes, db.valueLogIdentityPins)
 	writer.cipher = db.frameCipher
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
-	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
+	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.valueLogSeqRecycler, db.noteRecycledLeafRawFileID, db.forgetRecycledLeafRawFileID))
+	writer.laneRecycle = db.recycleRewriteLaneSeq
+	writer.seqRecycler = db.valueLogSeqRecycler
+	writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+	writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 	replayDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
 	writer.blockCompression = replayDec.Enabled
 	if db.valueLogCompressionGoal == CompressionGoalAuto {
@@ -1899,6 +1903,32 @@ func (l replayInlineLeafPageLog) ReserveLeafPageLogSequence(floor uint32) (uint3
 		return 0, errors.New("commitlog: replay leaf-page log sequence reservation unavailable")
 	}
 	return l.appender.reserveLeafPageLogSequence(floor)
+}
+
+func (l replayInlineLeafPageLog) ReleaseLeafPageLogSequence(seq uint32) {
+	if l.appender == nil {
+		return
+	}
+	l.appender.mu.Lock()
+	if l.appender.writer != nil {
+		if releaser, ok := l.appender.writer.leafSeqAllocator.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
+			releaser.ReleaseLeafPageLogSequence(seq)
+		}
+	}
+	l.appender.mu.Unlock()
+}
+
+func (l replayInlineLeafPageLog) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if l.appender == nil {
+		return
+	}
+	l.appender.mu.Lock()
+	if l.appender.writer != nil {
+		if forgetter, ok := l.appender.writer.leafSeqAllocator.(interface{ ForgetRecycledLeafPageLogSequence(uint32) }); ok {
+			forgetter.ForgetRecycledLeafPageLogSequence(seq)
+		}
+	}
+	l.appender.mu.Unlock()
 }
 
 func applyCommitBatch(db *DB, records []commitlog.Record, ridMap map[uint64]page.ValuePtr, inlineAppender *replayInlineAppender) error {

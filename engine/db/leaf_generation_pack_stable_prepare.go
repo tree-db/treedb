@@ -757,7 +757,13 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 			cleanupErr = errors.Join(cleanupErr, writer.Close())
 		}
 		if stagingRoot != "" && !retainedForRecovery {
-			cleanupErr = errors.Join(cleanupErr, removeLeafGenerationPackStagingDirFn(stagingRoot))
+			rmErr := removeLeafGenerationPackStagingDirFn(stagingRoot)
+			cleanupErr = errors.Join(cleanupErr, rmErr)
+			if rmErr == nil && retErr != nil && writer != nil {
+				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
+			}
+		} else if !retainedForRecovery && retErr != nil && writer != nil {
+			db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 		}
 		if retErr != nil || cleanupErr != nil {
 			if closure != nil {
@@ -773,6 +779,9 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 		writer.configureLeafDirectDestination()
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.seqRecycler = db.valueLogSeqRecycler
+		writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+		writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		authority, err = newLeafGenerationPackDirectDestinationAuthority(db, layout.leafVLogDir)
 		if err != nil {
@@ -787,6 +796,9 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 		writer.ConfigureLeafLog(stagingLeafDir, rewriteLeafLogLaneID, leafStartSeq)
 		writer.configureLeafStaging(stagingRoot)
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.seqRecycler = db.valueLogSeqRecycler
+		writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+		writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		authority, err = newLeafGenerationPackPromotionAuthority(db, stagingRoot, stagingLeafDir, layout.leafVLogDir)
 		if err != nil {

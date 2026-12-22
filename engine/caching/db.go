@@ -4014,6 +4014,7 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 			vlogCompressionSelector: db.leafLogAppendCompressionSelector(),
 			vlogSeq:                 int(db.leafLogAppendSeq.Load()),
 		}
+		l.vlogSeqAtomic.Store(int32(l.vlogSeq))
 		// Leaf-log worker lanes append directly (never via vlogCh), so skip
 		// startVlogWriter, but configure lazy vlogPrepMaxWorkers (matching
 		// &db.leafLog) so large outer-leaf batches compress in parallel off
@@ -4171,8 +4172,13 @@ func (db *DB) nextLeafLogAppendSeq() (int, error) {
 }
 
 func (db *DB) reserveLeafLogAppendSequence(floor uint32) (uint32, error) {
+	seq, _, _, err := db.reserveLeafLogAppendSequenceWithRecycle(floor)
+	return uint32(seq), err
+}
+
+func (db *DB) reserveLeafLogAppendSequenceWithRecycle(floor uint32) (seq int, fromRecycler bool, allowWrap bool, err error) {
 	if db == nil || !db.indexOuterLeavesInValueLog {
-		return 0, errWALUnavailable
+		return 0, false, false, errWALUnavailable
 	}
 	for {
 		cur := db.leafLogAppendSeq.Load()
@@ -4180,18 +4186,53 @@ func (db *DB) reserveLeafLogAppendSequence(floor uint32) (uint32, error) {
 		if floor > base {
 			base = floor
 		}
+		if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(leafLogLaneID), base) {
+			recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(leafLogLaneID), base)
+			if recErr != nil {
+				if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+					return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
+				}
+				return 0, false, false, recErr
+			}
+			if wrapped {
+				db.leafLogSeqWrapped.Store(true)
+			}
+			db.noteRecycledLeafLogSeq(recSeq)
+			return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(leafLogLaneID)), nil
+		}
 		next := base + 1
 		if next <= base {
-			return 0, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
+			return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
 		}
 		if _, err := valuelog.EncodeFileID(uint32(leafLogLaneID), next); err != nil {
 			if errors.Is(err, valuelog.ErrSegmentIDRange) {
-				return 0, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
+				return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
 			}
-			return 0, err
+			return 0, false, false, err
+		}
+		if db.seqRecycler != nil && db.seqRecycler.InFastTrackGuard(uint32(leafLogLaneID), next) {
+			claimed, routeToReserve := db.seqRecycler.ClaimAndAdvance(uint32(leafLogLaneID), &db.leafLogAppendSeq, cur, next)
+			if claimed {
+				return int(next), true, false, nil
+			}
+			if routeToReserve && !db.seqRecycler.IsWrapped(uint32(leafLogLaneID)) {
+				recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(leafLogLaneID), base)
+				if recErr != nil {
+					if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+						return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
+					}
+					return 0, false, false, recErr
+				}
+				if wrapped {
+					db.leafLogSeqWrapped.Store(true)
+				}
+				db.noteRecycledLeafLogSeq(recSeq)
+				return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(leafLogLaneID)), nil
+			}
+			continue
 		}
 		if db.leafLogAppendSeq.CompareAndSwap(cur, next) {
-			return next, nil
+			return int(next), false, false, nil
 		}
 	}
 }
@@ -9346,22 +9387,28 @@ func (db *DB) advanceLeafLogAppendWriterPastObservedSeq(l *lane, observedMaxSeq 
 	}
 	l.vlogMu.Lock()
 	defer l.vlogMu.Unlock()
+	if db.leafLogSeqWrapped.Load() || (db.seqRecycler != nil && db.seqRecycler.IsWrapped(uint32(leafLogLaneID))) {
+		return nil
+	}
 	if observedMaxSeq <= l.vlogSeq {
 		return nil
 	}
 	if l.vlog == nil {
-		l.vlogSeq = observedMaxSeq
+		l.setVlogSeq(observedMaxSeq)
 		l.vlogPath = ""
 		l.vlogCaps = vlogWriterCaps{}
 		l.vlogModeSet = false
 		l.vlogModeWriter = nil
 		return nil
 	}
-	nextSeq, err := db.nextLeafLogAppendSeq()
+	nextSeq, fromRecycler, allowWrap, err := db.reserveLeafLogAppendSequenceWithRecycle(0)
 	if err != nil {
 		return err
 	}
-	return db.rotateValueLogMuHeldToSeq(l, nextSeq)
+	if fromRecycler && db.seqRecycler != nil {
+		defer db.seqRecycler.Release(uint32(leafLogLaneID), uint32(nextSeq))
+	}
+	return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
 }
 
 func (db *DB) advanceValueLogWriterPastObservedSeq(l *lane, observedMaxSeq int) error {
@@ -9370,11 +9417,14 @@ func (db *DB) advanceValueLogWriterPastObservedSeq(l *lane, observedMaxSeq int) 
 	}
 	l.vlogMu.Lock()
 	defer l.vlogMu.Unlock()
+	if db.seqRecycler != nil && db.seqRecycler.IsWrapped(uint32(l.id)) {
+		return nil
+	}
 	if observedMaxSeq <= l.vlogSeq {
 		return nil
 	}
 	if l.vlog == nil {
-		l.vlogSeq = observedMaxSeq
+		l.setVlogSeq(observedMaxSeq)
 		l.vlogPath = ""
 		l.vlogCaps = vlogWriterCaps{}
 		l.vlogModeSet = false
@@ -9382,11 +9432,14 @@ func (db *DB) advanceValueLogWriterPastObservedSeq(l *lane, observedMaxSeq int) 
 		return nil
 	}
 	if db.isSharedNativeRootValueLogAppendLane(l) {
-		nextSeq, err := db.nextNativeRootValueLogAppendSeq()
+		nextSeq, fromRecycler, allowWrap, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
 		if err != nil {
 			return err
 		}
-		return db.rotateValueLogMuHeldToSeq(l, nextSeq)
+		if fromRecycler && db.seqRecycler != nil {
+			defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
+		}
+		return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
 	}
 	return db.rotateValueLogMuHeldToSeq(l, observedMaxSeq+1)
 }
@@ -10450,10 +10503,15 @@ type DB struct {
 	leafLogAppendMu                sync.RWMutex
 	leafLogAppendLanes             []*lane
 	leafLogAppendSeq               atomic.Uint32
+	leafLogSeqWrapped              atomic.Bool
 	leafLogAppendLanesView         atomic.Pointer[[]*lane]
 	nativeRootValueLogAppendLanes  []*lane
 	nativeRootValueLogAppendSeq    atomic.Uint32
+	nativeRootValueLogSeqWrapped   atomic.Bool
 	nativeRootValueLogAppendShared bool
+	seqRecycler                    *valuelog.SeqRecycler
+	noteRecycledLeafLogFn          func(uint32)
+	forgetRecycledLeafLogFn        func(uint32)
 	valueLogDirSyncMu              sync.Mutex
 	valueLogDirSyncEntries         map[string]*coalescedDirSyncEntry
 	valueLogDirSyncFn              func(dir string) error
@@ -15118,7 +15176,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	for i := range lanes {
 		lanes[i].id = i
 		lanes[i].walSeq = maxWALSeq[i]
-		lanes[i].vlogSeq = maxVlogSeq[i]
+		lanes[i].setVlogSeq(maxVlogSeq[i])
 		lanes[i].vlogGenerationClass = vlogGenerationClassHot
 		lanes[i].walZeroInlineKeyProvider.keyAt = lanes[i].walZeroInlineKeyProvider.keyAtEntry
 		lanes[i].vlogCompressionSelector = newVlogCompressionSelectorWithSeed(
@@ -15294,7 +15352,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	db.storeMemtableMode(mode)
 	if opts.IndexOuterLeavesInValueLog {
 		db.leafLog.id = leafLogLaneID
-		db.leafLog.vlogSeq = maxLeafVlogSeq
+		db.leafLog.setVlogSeq(maxLeafVlogSeq)
 		db.leafLog.vlogGenerationClass = vlogGenerationClassHot
 		db.leafLog.vlogCompressionSelector = db.leafLogAppendCompressionSelector()
 		db.initLeafLogAppendState(maxLeafVlogSeq)
@@ -15329,6 +15387,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			setter.SetMultiCurrentWritableValueLogLane(laneID, true)
 		}
 	}
+	db.initSeqRecycler()
 	db.valueLogAutotuneMetrics.init(valuelog.RealClock{})
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 	db.maintenancePhase.Store(uint32(MaintenancePhaseSteady))
@@ -34502,21 +34561,21 @@ func (db *DB) rotateValueLogMuHeld(l *lane) error {
 }
 
 func (db *DB) rotateValueLogMuHeldCapture(l *lane, capture *stableOuterLeafCapture) error {
-	if db.isLeafLogAppendLane(l) {
-		nextSeq, err := db.nextLeafLogAppendSeq()
-		if err != nil {
-			return err
-		}
-		return db.rotateValueLogMuHeldToSeqCapture(l, nextSeq, capture)
+	nextSeq, fromRecycler, allowWrap, err := db.nextValueLogSeqMuHeld(l)
+	if err != nil {
+		return err
 	}
-	if db.isSharedNativeRootValueLogAppendLane(l) {
-		nextSeq, err := db.nextNativeRootValueLogAppendSeq()
-		if err != nil {
-			return err
-		}
-		return db.rotateValueLogMuHeldToSeqCapture(l, nextSeq, capture)
+	if fromRecycler && db.seqRecycler != nil {
+		defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
 	}
-	return db.rotateValueLogMuHeldToSeqCapture(l, l.vlogSeq+1, capture)
+	rotErr := db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, capture, allowWrap)
+	if rotErr != nil && fromRecycler && db.isLeafLogAppendLane(l) {
+		path := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, nextSeq))
+		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+			db.forgetRecycledLeafLogSeq(uint32(nextSeq))
+		}
+	}
+	return rotErr
 }
 
 type coalescedDirSyncEntry struct {
@@ -34608,6 +34667,10 @@ func (db *DB) rotateValueLogMuHeldToSeq(l *lane, nextSeq int) error {
 }
 
 func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *stableOuterLeafCapture) error {
+	return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, capture, false)
+}
+
+func (db *DB) rotateValueLogMuHeldToSeqCaptureWrap(l *lane, nextSeq int, capture *stableOuterLeafCapture, allowWrap bool) error {
 	if l == nil {
 		return errWALUnavailable
 	}
@@ -34616,7 +34679,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 	} else if db.isSharedNativeRootValueLogAppendLane(l) {
 		db.advanceNativeRootValueLogAppendSeqAtLeast(nextSeq)
 	}
-	if nextSeq <= l.vlogSeq {
+	if nextSeq == l.vlogSeq || (!allowWrap && nextSeq <= l.vlogSeq) {
 		return nil
 	}
 	oldSeq := l.vlogSeq
@@ -34718,7 +34781,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		if oldPath != "" && oldLiveBytes <= 0 {
 			l.vlogRotateIdleTotal.Add(1)
 		}
-		l.vlogSeq = nextSeq
+		l.setVlogSeq(nextSeq)
 		l.vlog.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
 		// Rotation can reset writer internals; force mode reapply.
 		l.vlogModeSet = false
@@ -34809,7 +34872,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		w.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
 		w.SetAsyncWriteback(!db.valueLogAsyncWritebackDisabled)
 		l.vlog = w
-		l.vlogSeq = nextSeq
+		l.setVlogSeq(nextSeq)
 		l.vlogLiveBytes.Store(0)
 	}
 	previousFileID := uint32(0)
@@ -34833,12 +34896,12 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			}
 		}
 		if rollbackErr := db.restoreValueLogWriterMuHeld(l, oldPath, oldSeq); rollbackErr != nil {
-			l.vlogSeq = oldSeq
+			l.setVlogSeq(oldSeq)
 			l.vlogPath = oldPath
 			l.vlogLiveBytes.Store(0)
 			return errors.Join(err, rotationErr, rollbackErr)
 		}
-		l.vlogSeq = oldSeq
+		l.setVlogSeq(oldSeq)
 		l.vlogPath = oldPath
 		l.vlogLiveBytes.Store(0)
 		return errors.Join(err, rotationErr)

@@ -41,16 +41,23 @@ type IntervalCapability struct {
 // NewIntervalCapability constructs an IntervalCapability.
 //
 // oldestRecoverable must be non-zero and provides the single-watermark fallback
-// bound for b == 0 pages and overflowed pin sets. pointPins should include all
-// active exact-commit pins (readerPin, pageRetentionPin, slotCommit[0..1], and
-// dataFloor[0..3]); a zero entry in pointPins conservatively sets blockAll=true.
-// rayFloor holds the minimum active ray bound (historyFloor, in-flight acquire
-// floors), where 0 means unset unless blockAll is true.
+// bound for b == 0 pages and complete (>MaxIntervalPointPins) pin sets.
+// pointPins should include all active exact-commit pins (readerPin,
+// pageRetentionPin, slotCommit[0..1], and dataFloor[0..3]); a zero entry in
+// pointPins conservatively sets blockAll=true. rayFloor holds the minimum active
+// ray bound (historyFloor, in-flight acquire floors), where 0 means unset
+// unless blockAll is true.
+//
+// When overflow is true (for example because AppendPinnedSeqs stopped early
+// before scanning every active pin), the supplied pointPins slice may omit a
+// lower active pin; NewIntervalCapability therefore fails closed with
+// blockAll=true. Callers with a complete minimum scan should construct a
+// single-watermark ReuseCapability directly instead of passing overflow=true.
 func NewIntervalCapability(oldestRecoverable uint64, pointPins []uint64, rayFloor uint64, overflow, blockAll bool) (IntervalCapability, error) {
 	if oldestRecoverable == 0 {
 		return IntervalCapability{}, fmt.Errorf("%w: missing recoverable root horizon", ErrGenerationFormat)
 	}
-	if blockAll {
+	if blockAll || overflow {
 		return IntervalCapability{
 			oldestRecoverableCommitSeq: oldestRecoverable,
 			blockAll:                   true,
@@ -85,7 +92,7 @@ func NewIntervalCapability(oldestRecoverable uint64, pointPins []uint64, rayFloo
 	if len(unique) > 0 {
 		cap.minPointPin = unique[0]
 	}
-	if overflow || len(unique) > MaxIntervalPointPins {
+	if len(unique) > MaxIntervalPointPins {
 		cap.fallbackWatermark = true
 		return cap, nil
 	}

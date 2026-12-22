@@ -131,13 +131,16 @@ func TestIntervalCapability_MultiPinAndOverflow(t *testing.T) {
 		t.Fatalf("overflowed cap must still allow pre-watermark (5,9)")
 	}
 
-	// Explicit overflow flag must also fall back.
-	flagOver, err := NewIntervalCapability(10, []uint64{10}, 0, true, false)
+	// Explicit overflow flag may have omitted a lower active pin, so it must fail closed.
+	flagOver, err := NewIntervalCapability(100, []uint64{80}, 0, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !flagOver.fallbackWatermark || flagOver.PermitsInterval(11, 19) {
-		t.Fatalf("overflow=true must fall back to single watermark")
+	if !flagOver.blockAll || flagOver.PermitsInterval(11, 19) || flagOver.PermitsInterval(0, 50) || flagOver.PermitsInterval(101, 105) {
+		t.Fatalf("overflow=true must fail closed with blockAll")
+	}
+	if reuse := flagOver.ToReuseCapability(); reuse.permits(50) || reuse.permits(1) {
+		t.Fatalf("overflow=true ToReuseCapability must block all reuse")
 	}
 }
 

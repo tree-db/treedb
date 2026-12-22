@@ -82,15 +82,25 @@ func TestReaderRegistry_AppendPinnedSeqsCapAndOverflow(t *testing.T) {
 		handles = append(handles, h)
 	}
 
-	// Exactly MaxPinnedSeqs distinct sequences must succeed without overflow.
-	got, overflow := r.AppendPinnedSeqs(make([]uint64, 0, MaxPinnedSeqs))
+	// Exactly MaxPinnedSeqs distinct sequences with a pre-seeded sequence that
+	// overlaps a registry pin must succeed without consuming a duplicate slot.
+	seeded := make([]uint64, 1, MaxPinnedSeqs)
+	seeded[0] = 1
+	got, overflow := r.AppendPinnedSeqs(seeded)
 	if overflow {
-		t.Fatalf("unexpected overflow at exact cap %d", MaxPinnedSeqs)
+		t.Fatalf("unexpected overflow at exact cap %d with overlapping seeded pin", MaxPinnedSeqs)
 	}
 	slices.Sort(got)
 	got = slices.Compact(got)
 	if len(got) != MaxPinnedSeqs {
 		t.Fatalf("got %d unique seqs, want %d", len(got), MaxPinnedSeqs)
+	}
+
+	// Duplicate sequences inside dst itself must also not consume extra capacity.
+	dupSeeded := make([]uint64, 2, MaxPinnedSeqs+1)
+	dupSeeded[0], dupSeeded[1] = 1, 1
+	if _, overflow := r.AppendPinnedSeqs(dupSeeded); overflow {
+		t.Fatalf("unexpected overflow at exact cap %d with duplicate seeded pins", MaxPinnedSeqs)
 	}
 
 	// Adding a duplicate sequence at the cap must NOT overflow.

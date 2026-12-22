@@ -18,7 +18,13 @@ func (r *ReaderRegistry) AppendPinnedSeqs(dst []uint64) (seqs []uint64, overflow
 	if r == nil {
 		return dst, false
 	}
-	if len(dst) > MaxPinnedSeqs {
+	distinct := 0
+	for i, seq := range dst {
+		if !slices.Contains(dst[:i], seq) {
+			distinct++
+		}
+	}
+	if distinct > MaxPinnedSeqs {
 		return dst, true
 	}
 
@@ -27,16 +33,15 @@ func (r *ReaderRegistry) AppendPinnedSeqs(dst []uint64) (seqs []uint64, overflow
 
 	seqs = dst
 	appendSeq := func(seq uint64) bool {
-		if len(seqs) < MaxPinnedSeqs {
-			seqs = append(seqs, seq)
-			return true
-		}
-		// Deduplicate before declaring overflow so many cohorts sharing the
-		// same sequence do not force an unnecessary watermark fallback.
 		if slices.Contains(seqs, seq) {
 			return true
 		}
-		return false
+		if distinct >= MaxPinnedSeqs {
+			return false
+		}
+		seqs = append(seqs, seq)
+		distinct++
+		return true
 	}
 
 	for i := range r.fastShards {

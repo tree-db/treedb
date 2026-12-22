@@ -338,15 +338,21 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 }
 
 func (db *DB) privateCOWLeafPackPolicyForDebt(sealedGenerations int, sealedBytes int64, ok bool) (interval time.Duration, maxGenerations int, maxCopyBytes int64) {
+	return db.privateCOWLeafPackPolicyForDebtMode(sealedGenerations, sealedBytes, ok, true)
+}
+
+func (db *DB) privateCOWLeafPackPolicyForDebtMode(sealedGenerations int, sealedBytes int64, ok bool, allowReset bool) (interval time.Duration, maxGenerations int, maxCopyBytes int64) {
 	interval = privateCOWLeafPackInterval
 	maxGenerations = privateCOWLeafPackGenerations
 	maxCopyBytes = privateCOWLeafPackCopyBytes
 	if !ok || (!db.vlogCodecUpgrade.leafPackDrainPending.Load() &&
 		sealedGenerations < privateCOWLeafPackDebtGenerations &&
 		sealedBytes < privateCOWLeafPackDebtBytes) {
-		db.resetPrivateCOWLeafPackDebtTimeout()
-		db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
-		db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
+		if allowReset {
+			db.resetPrivateCOWLeafPackDebtTimeout()
+			db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
+			db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
+		}
 		return interval, maxGenerations, maxCopyBytes
 	}
 	maxGenerations = privateCOWLeafPackDebtGenerationsBatch
@@ -359,7 +365,16 @@ func (db *DB) privateCOWLeafPackPolicyForDebt(sealedGenerations int, sealedBytes
 	if singleGenCap {
 		maxGenerations = privateCOWLeafPackDebtMinGenerations
 	}
-	codecUpgradeDeferred := db.privateCOWLeafPackCodecUpgradeDeferredActive(time.Now(), sealedGenerations, sealedBytes)
+	var codecUpgradeDeferred bool
+	if allowReset {
+		codecUpgradeDeferred = db.privateCOWLeafPackCodecUpgradeDeferredActive(time.Now(), sealedGenerations, sealedBytes)
+	} else if st := db.privateCOWLeafPackBackoffState(); st != nil && st.codecUpgradeDeferred.Load() {
+		codecUpgradeDeferred = sealedGenerations < privateCOWLeafPackDebtGenerations &&
+			sealedBytes < privateCOWLeafPackDebtBytes &&
+			int64(sealedGenerations) == st.deferredSealedGens.Load() &&
+			sealedBytes == st.deferredSealedBytes.Load() &&
+			!db.privateCOWLeafPackAllowCodecUpgrade(time.Now())
+	}
 	// Preserve existing backoff after no-progress selection skips, hard errors,
 	// or deferred codec-upgrade-only skips while reads stay active, while
 	// keeping the tighter debt cadence when draining active debt, recovering
@@ -624,9 +639,26 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	// Reject known 3s/30s cooldowns from atomic retry state before acquiring
 	// vlogGenerationMaintenanceActive or flushMu so foreground flushes and
 	// checkpoints never contend with a slice that will immediately back off.
+	indexVacuumPriority := db.indexVacuumPriorityActive()
 	last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
-	if last != 0 && time.Since(time.Unix(0, last)) < db.privateCOWLeafPackKnownMinCooldown(db.indexVacuumPriorityActive()) {
-		return false, nil
+	if last != 0 {
+		elapsed := time.Since(time.Unix(0, last))
+		if elapsed < db.privateCOWLeafPackKnownMinCooldown(indexVacuumPriority) {
+			return false, nil
+		}
+		// Between 3s and 30s, run a read-only debt/policy preflight outside
+		// flushMu so low-debt or non-emergency ticks never hold flushMu during
+		// LeafGenerationSealedDebt manifest cloning or stat calls.
+		if elapsed < privateCOWLeafPackInterval {
+			sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
+			interval, _, _ := db.privateCOWLeafPackPolicyForDebtMode(sealedGenerations, sealedBytes, hasSealedDebt, false)
+			if elapsed < interval {
+				return false, nil
+			}
+			if indexVacuumPriority && !db.privateCOWLeafPackEmergencyDebtForSealedGenerations(sealedGenerations, hasSealedDebt) {
+				return false, nil
+			}
+		}
 	}
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
 		return false, nil

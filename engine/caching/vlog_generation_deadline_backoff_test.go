@@ -1154,3 +1154,63 @@ func TestVlogGenerationRewriteDeadline_ClearsStaleCoalesceRetryOnlyWhenNotSatura
 		t.Fatal("unsatisfied non-saturated precheck should clear stale coalesce retry and saved peers")
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_WakeResumesDueStageAfterCheckpoint(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	segs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 141, BytesTotal: 1024, BytesLive: 128, BytesStale: 896, StaleRatio: 0.875},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{141},
+			SelectedSegments:  segs,
+			SelectedBytesLive: 128,
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	observedAt := time.Now().Add(-vlogGenerationRewriteStageConfirmDelay - time.Second).UnixNano()
+	if err := db.setVlogGenerationRewriteLedgerWithStage(segs, true, observedAt); err != nil {
+		t.Fatalf("seed staged ledger: %v", err)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.checkpointing.Store(true)
+
+	wakeAt := time.Now().Add(20 * time.Millisecond).UnixNano()
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
+	db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+
+	time.Sleep(60 * time.Millisecond)
+	if _, calls := recorder.recordedRewrite(); calls != 0 {
+		t.Fatalf("expected staged retry blocked while checkpoint active, got=%d", calls)
+	}
+
+	db.checkpointMu.Lock()
+	db.checkpointing.Store(false)
+	db.checkpointCond.Broadcast()
+	db.checkpointMu.Unlock()
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		if _, calls := recorder.recordedRewrite(); calls >= 1 && db.vlogGenerationRewriteDeadlineStreak.Load() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("staged deadline wake did not resume after checkpoint broadcast")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

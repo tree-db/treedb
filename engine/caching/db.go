@@ -24389,14 +24389,13 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 		if qerr != nil || serr != nil {
 			return
 		}
-		if stagePending {
+		if stagePending || db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
+			if !db.waitForCheckpointDone() {
+				return
+			}
 			if db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
 				db.scheduleDueVlogGenerationDeferredMaintenance(auto)
 			}
-			return
-		}
-		if db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
-			db.scheduleDueVlogGenerationDeferredMaintenance(auto)
 			return
 		}
 		if len(rewriteQueue) == 0 {
@@ -25552,17 +25551,43 @@ func (db *DB) startVlogGenerationDeferredMaintenance(opts vlogGenerationMaintena
 	db.wg.Add(1)
 	go func() {
 		defer db.wg.Done()
-		defer db.vlogGenerationDeferredMaintenanceRunning.Store(false)
+		clearedRunning := false
+		defer func() {
+			if !clearedRunning {
+				db.vlogGenerationDeferredMaintenanceRunning.Store(false)
+			}
+		}()
 		if db.closing.Load() {
 			return
 		}
 		for !db.closing.Load() {
 			pending, automatic := db.takeVlogGenerationDeferredMaintenance()
 			if !pending {
-				return
+				db.vlogGenerationDeferredMaintenanceRunning.Store(false)
+				clearedRunning = true
+				if db.closing.Load() || !db.vlogGenerationDeferredMaintenancePending.Load() {
+					return
+				}
+				if !db.vlogGenerationDeferredMaintenanceRunning.CompareAndSwap(false, true) {
+					return
+				}
+				clearedRunning = false
+				continue
+			}
+			if db.checkpointing.Load() {
+				db.queueVlogGenerationDeferredMaintenance(automatic)
+				if !db.waitForCheckpointDone() {
+					return
+				}
+				continue
 			}
 			runOpts := opts.withPendingMode(automatic)
 			db.runVlogGenerationMaintenanceRetries(runOpts, vlogGenerationDeferredRetryWindow, true)
+			if db.checkpointing.Load() {
+				if !db.waitForCheckpointDone() {
+					return
+				}
+			}
 		}
 	}()
 }
@@ -27580,14 +27605,10 @@ planned:
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if errors.Is(err, context.DeadlineExceeded) {
-					// Record the actual submitted batch size so a wake in
-					// debt-drain mode cannot inflate a timed-out 1-segment
-					// attempt to a larger batch.
-					submitted := len(rewriteOpts.SourceChunks)
-					if submitted == 0 {
-						submitted = len(rewriteOpts.SourceFileIDs)
-					}
-					db.recordVlogGenerationRewriteDeadlineSubmitted(submitted)
+					// Record distinct source file IDs submitted (even for chunk
+					// batches from a single file) so a debt-drain wake cannot
+					// inflate a timed-out single-file attempt.
+					db.recordVlogGenerationRewriteDeadlineSubmitted(len(rewriteOpts.SourceFileIDs))
 					// Keep queuedDebt strictly for deadline metrics, while always
 					// arming a shutdown-aware wake for any persisted rewrite queue or
 					// pending stage (including freshly persisted plans).

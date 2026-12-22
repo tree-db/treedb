@@ -3769,6 +3769,17 @@ func isRewriteLaneReserved(lane uint32, reserved []uint32) bool {
 	return false
 }
 
+// isCoalesceableRewriteLane reports whether lane is a non-primary, non-system,
+// non-leaf rewrite lane that is not currently reserved for an active producer
+// or subsystem. This covers both the default lane (253) and historical spilled
+// rewrite lanes (e.g. 125..252).
+func isCoalesceableRewriteLane(lane uint32, reserved []uint32) bool {
+	if lane == 0 || lane == valuelog.SystemLaneID || lane == rewriteLeafLogLaneID {
+		return false
+	}
+	return !isRewriteLaneReserved(lane, reserved)
+}
+
 func effectiveRewriteCoalesceTargetBytes(opts ValueLogRewriteOnlineOptions) int64 {
 	if opts.coalesceTargetSegmentBytes > 0 {
 		return opts.coalesceTargetSegmentBytes
@@ -3792,7 +3803,7 @@ func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
 
 // HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
 // check (no reachability scan) for at least two sealed, local, non-protected,
-// small rewrite-lane (253) segments eligible for coalescing under opts.
+// small unreserved rewrite-lane segments eligible for coalescing under opts.
 func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
 	if db == nil || db.valueLogManager == nil {
 		return false
@@ -3803,9 +3814,7 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	if saturated {
 		return false
 	}
-	if isRewriteLaneReserved(defaultRewriteLaneID, db.valueLogManager.ReservedRewriteLanes()) {
-		return false
-	}
+	reservedLanes := db.valueLogManager.ReservedRewriteLanes()
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(db.effectiveValueLogRewriteMaxSegmentBytes(opts))
 	if smallCoalesceMaxBytes <= 0 {
 		return false
@@ -3861,7 +3870,7 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 		if _, ok := protectedIDs[id]; ok {
 			continue
 		}
-		if lane, _ := valuelog.DecodeFileID(id); lane != defaultRewriteLaneID {
+		if lane, _ := valuelog.DecodeFileID(id); !isCoalesceableRewriteLane(lane, reservedLanes) {
 			continue
 		}
 		size := fileSize(f)
@@ -4225,7 +4234,6 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
-	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {
@@ -4369,8 +4377,8 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 			}
 		}
-		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
-			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
+		if !explicitSources && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
+			if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
 				copyBytes := liveBytes
 				if opts.coalesceCopyBytesByID != nil {
 					if cb, ok := opts.coalesceCopyBytesByID[id]; ok {

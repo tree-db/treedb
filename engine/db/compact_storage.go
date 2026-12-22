@@ -2385,7 +2385,7 @@ const (
 	compactStoragePolicyValueLogRewriteMinStaleBytes = 8 << 20
 	compactStorageMaterialStaleValueLogRatioPPM      = uint64(50_000) // 5%
 
-	compactStorageFullConsolidateSmallValueLogMaxBytes        int64 = 1 << 20
+	compactStorageFullConsolidateSmallValueLogMaxBytes        int64 = 4 << 20
 	compactStorageFullConsolidateSmallValueLogMinCount        int   = 2
 	compactStorageFullConsolidateSmallValueLogStandaloneCount int   = 4
 )

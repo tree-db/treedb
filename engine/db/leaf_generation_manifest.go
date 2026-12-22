@@ -1,7 +1,6 @@
 package db
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -881,7 +880,7 @@ func decodeLeafGenerationManifest(data []byte, diagnosticName string) (*leafGene
 		return nil, fmt.Errorf("%w: decode %s: empty file", ErrLeafGenerationManifestIncompatible, diagnosticName)
 	}
 	var manifest leafGenerationManifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
+	if err := decodeStrictJSON(data, &manifest); err != nil {
 		return nil, fmt.Errorf("%w: decode %s: %w", ErrLeafGenerationManifestIncompatible, diagnosticName, err)
 	}
 	if err := validatePersistedLeafGenerationManifest(&manifest); err != nil {

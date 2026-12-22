@@ -630,7 +630,7 @@ func (w *Writer) observeWriteSyscalls(calls, bytes uint64, elapsed time.Duration
 }
 
 func (w *Writer) writev(parts [][]byte) error {
-	if w.fixed != nil {
+	if w.fixed != nil || w.dstFile != nil {
 		for _, p := range parts {
 			if err := w.writeFull(p); err != nil {
 				return err
@@ -2677,7 +2677,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	if err := w.commandBufferError(); err != nil {
 		return err
 	}
-	if w.f == nil {
+	if w.f == nil && w.dstFile == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
 	}
 	if err := w.ensureStreamStoreIDHeader(); err != nil {

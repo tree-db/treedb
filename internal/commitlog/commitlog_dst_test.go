@@ -422,3 +422,165 @@ func TestCommitLog_DST_PlantedBugMissingSync(t *testing.T) {
 		})
 	})
 }
+
+// Regression test for PR #922 Codex P2: large >= 64 KiB command appends take
+// appendStreamCommandV2Direct -> writev -> writeFull -> dstFile on simdisk.
+func TestCommitLog_DST_LargeCommandWritev(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+				World:      w,
+				BufferSize: 128 << 10,
+			})
+			if err != nil {
+				h.Failf("open writer: %v", err)
+				return
+			}
+			payload, err := EncodeRawKVSingleOperationPayload(RawKVOperation{
+				Op:    RawKVOpSet,
+				Key:   []byte("large-key"),
+				Value: bytes.Repeat([]byte("L"), (64<<10)+1024),
+			})
+			if err != nil {
+				_ = wr.Close()
+				h.Failf("encode large payload: %v", err)
+				return
+			}
+			env := CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				LSN:             1,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				PayloadFormat:   PayloadFormatRawKVBatchV1,
+				DurabilityClass: CommandDurabilityRelaxed,
+				Payload:         payload,
+			}
+			if err := wr.AppendCommandV2(env); err != nil {
+				_ = wr.Close()
+				h.Failf("AppendCommand(large): %v", err)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				_ = wr.Close()
+				h.Failf("Sync: %v", err)
+				return
+			}
+			if err := wr.Close(); err != nil {
+				h.Failf("Close: %v", err)
+				return
+			}
+			r, err := NewReaderWithOptions(commitlogDSTPath, Options{World: w})
+			if err != nil {
+				h.Failf("open reader: %v", err)
+				return
+			}
+			defer func() { _ = r.Close() }()
+			got, err := r.ReadCommandFrameV2()
+			if err != nil {
+				h.Failf("ReadCommandFrameV2: %v", err)
+				return
+			}
+			if got.LSN != env.LSN || got.Kind != env.Kind || !bytes.Equal(got.Payload, payload) {
+				h.Failf("large command mismatch: got lsn=%d kind=%d len=%d", got.LSN, got.Kind, len(got.Payload))
+				return
+			}
+			h.Mark("large command writev verified")
+		})
+	})
+}
+
+// Regression test for PR #922 Codex P2: DeferredCommandBufferSize > 0 must
+// flush cleanly through dstFile on Flush/Sync/Close.
+func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+				World:                     w,
+				BufferSize:                64 << 10,
+				DeferredCommandBufferSize: 128 << 10,
+			})
+			if err != nil {
+				h.Failf("open writer: %v", err)
+				return
+			}
+			p1, err := EncodeRawKVSingleOperationPayload(RawKVOperation{Op: RawKVOpSet, Key: []byte("k1"), Value: []byte("cmd-one-flush")})
+			if err != nil {
+				_ = wr.Close()
+				h.Failf("encode p1: %v", err)
+				return
+			}
+			p2, err := EncodeRawKVSingleOperationPayload(RawKVOperation{Op: RawKVOpSet, Key: []byte("k2"), Value: []byte("cmd-two-sync")})
+			if err != nil {
+				_ = wr.Close()
+				h.Failf("encode p2: %v", err)
+				return
+			}
+			p3, err := EncodeRawKVSingleOperationPayload(RawKVOperation{Op: RawKVOpSet, Key: []byte("k3"), Value: []byte("cmd-three-close")})
+			if err != nil {
+				_ = wr.Close()
+				h.Failf("encode p3: %v", err)
+				return
+			}
+			want := []CommandEnvelope{
+				{Version: CommandFrameVersionV2, LSN: 1, Kind: CommandKindRawKVBatch, Scope: CommandScopeRawKV, PayloadFormat: PayloadFormatRawKVBatchV1, DurabilityClass: CommandDurabilityRelaxed, Payload: p1},
+				{Version: CommandFrameVersionV2, LSN: 2, Kind: CommandKindRawKVBatch, Scope: CommandScopeRawKV, PayloadFormat: PayloadFormatRawKVBatchV1, DurabilityClass: CommandDurabilityRelaxed, Payload: p2},
+				{Version: CommandFrameVersionV2, LSN: 3, Kind: CommandKindRawKVBatch, Scope: CommandScopeRawKV, PayloadFormat: PayloadFormatRawKVBatchV1, DurabilityClass: CommandDurabilityRelaxed, Payload: p3},
+			}
+			if err := wr.AppendCommandV2(want[0]); err != nil {
+				_ = wr.Close()
+				h.Failf("append 1: %v", err)
+				return
+			}
+			if err := wr.Flush(); err != nil {
+				_ = wr.Close()
+				h.Failf("Flush: %v", err)
+				return
+			}
+			if err := wr.AppendCommandV2(want[1]); err != nil {
+				_ = wr.Close()
+				h.Failf("append 2: %v", err)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				_ = wr.Close()
+				h.Failf("Sync: %v", err)
+				return
+			}
+			if err := wr.AppendCommandV2(want[2]); err != nil {
+				_ = wr.Close()
+				h.Failf("append 3: %v", err)
+				return
+			}
+			if err := wr.Close(); err != nil {
+				h.Failf("Close: %v", err)
+				return
+			}
+			r, err := NewReaderWithOptions(commitlogDSTPath, Options{World: w})
+			if err != nil {
+				h.Failf("open reader: %v", err)
+				return
+			}
+			defer func() { _ = r.Close() }()
+			for i, exp := range want {
+				got, err := r.ReadCommandFrameV2()
+				if err != nil {
+					h.Failf("ReadCommandFrameV2[%d]: %v", i, err)
+					return
+				}
+				if got.LSN != exp.LSN || got.Kind != exp.Kind || !bytes.Equal(got.Payload, exp.Payload) {
+					h.Failf("cmd[%d] mismatch: got (%d,%d,%q) want (%d,%d,%q)", i, got.LSN, got.Kind, got.Payload, exp.LSN, exp.Kind, exp.Payload)
+					return
+				}
+			}
+			h.Mark("deferred command buffer verified")
+		})
+	})
+}

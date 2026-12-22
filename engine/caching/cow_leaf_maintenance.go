@@ -321,8 +321,9 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 		!codecUpgradeDeferred && (lastAttempt == 0 ||
 		lastSkipReason == "" ||
 		lastDeleted > 0 ||
-		lastSkipReason == "plan_admission:no_candidates" ||
-		lastSkipReason == "plan_admission:too_few_generations" ||
+		(!db.indexVacuumPriorityActive() &&
+			(lastSkipReason == "plan_admission:no_candidates" ||
+				lastSkipReason == "plan_admission:too_few_generations")) ||
 		lastSkipReason == "write_burst" ||
 		lastSkipReason == "foreground_iterators" ||
 		lastSkipReason == "queue_pressure" ||
@@ -357,7 +358,25 @@ func (db *DB) indexVacuumPriorityActive() bool {
 	return (*ptr)()
 }
 
+func (db *DB) privateCOWLeafPackEmergencyDebtActive() bool {
+	if db == nil {
+		return false
+	}
+	if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= privateCOWLeafPackEmergencyDebtBytes {
+		return true
+	}
+	if reader, ok := db.backend.(backendLeafGenerationSealedDebtReader); ok {
+		if sealedGens, _ := reader.LeafGenerationSealedDebt(); sealedGens >= privateCOWLeafPackEmergencyDebtGenerations {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) {
+	if db != nil && db.privateCOWLeafPackEmergencyDebtActive() {
+		return true, ""
+	}
 	if db != nil && db.indexVacuumPriorityActive() {
 		return false, "index_vacuum_priority"
 	}
@@ -371,16 +390,6 @@ func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) 
 	}
 	if admission.allowed {
 		return true, ""
-	}
-	if db != nil {
-		if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= privateCOWLeafPackEmergencyDebtBytes {
-			return true, ""
-		}
-		if reader, ok := db.backend.(backendLeafGenerationSealedDebtReader); ok {
-			if sealedGens, _ := reader.LeafGenerationSealedDebt(); sealedGens >= privateCOWLeafPackEmergencyDebtGenerations {
-				return true, ""
-			}
-		}
 	}
 	return false, admission.reason
 }
@@ -476,7 +485,8 @@ func (db *DB) privateCOWLeafPackCodecUpgradeCopyBytes(baseCopyBytes int64) int64
 // or retries until useful work appears. Both no-progress and failures back off.
 func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if !db.privateCOWLeafPackEnabled() || db.closing.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
-		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() || db.indexVacuumPriorityActive() {
+		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() ||
+		(db.indexVacuumPriorityActive() && !db.privateCOWLeafPackEmergencyDebtActive()) {
 		return false, nil
 	}
 	if paused, _ := vlogGenerationMaintenancePausedByFile(); paused {

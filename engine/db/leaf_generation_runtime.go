@@ -289,6 +289,64 @@ func (t *leafGenerationPinTracker) hasManifestRevPins() bool {
 	return has
 }
 
+type leafGenerationHeldPins struct {
+	hasManifestRevPins bool
+	manifestRevs       map[uint64]struct{}
+	genIDs             map[uint64]struct{}
+}
+
+func (t *leafGenerationPinTracker) snapshotHeldPins() leafGenerationHeldPins {
+	if t == nil {
+		return leafGenerationHeldPins{}
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if len(t.manifestRevs) > 0 {
+		revs := make(map[uint64]struct{}, len(t.manifestRevs))
+		for rev, n := range t.manifestRevs {
+			if rev != 0 && n > 0 {
+				revs[rev] = struct{}{}
+			}
+		}
+		if len(revs) > 0 {
+			return leafGenerationHeldPins{
+				hasManifestRevPins: true,
+				manifestRevs:       revs,
+			}
+		}
+	}
+	if len(t.refs) == 0 {
+		return leafGenerationHeldPins{}
+	}
+	var gens map[uint64]struct{}
+	for id, ref := range t.refs {
+		if id == 0 || ref == nil || ref.count.Load() <= 0 {
+			continue
+		}
+		if gens == nil {
+			gens = make(map[uint64]struct{})
+		}
+		gens[id] = struct{}{}
+	}
+	return leafGenerationHeldPins{genIDs: gens}
+}
+
+func (h leafGenerationHeldPins) protects(m *leafGenerationManifest) bool {
+	if m == nil {
+		return false
+	}
+	if h.hasManifestRevPins {
+		_, ok := h.manifestRevs[m.ManifestRevision]
+		return ok
+	}
+	for _, gen := range m.Generations {
+		if _, ok := h.genIDs[gen.GenerationID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *leafGenerationPinTracker) refsForGenerationIDs(ids []uint64) []*leafGenerationPinRef {
 	if len(ids) == 0 {
 		return nil

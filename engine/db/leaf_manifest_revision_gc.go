@@ -29,10 +29,11 @@ func (db *DB) gcLeafManifestRevisions(ctx context.Context, opts LeafGenerationGC
 	}
 	// Compatibility stores cannot mint immutable revision authority. Preserve
 	// the lawful segment phase without requiring a stable revision capture.
-	if db.leafGenerationManifestStore == nil {
+	store := db.leafGenerationManifestStore
+	if store == nil {
 		return rootpublication.ErrUnresolvedResource
 	}
-	if db.leafGenerationManifestStore.mode == leafGenerationManifestCompatibility {
+	if store.mode == leafGenerationManifestCompatibility {
 		stats.ManifestRevisionGCUnsupported = true
 		return nil
 	}
@@ -47,39 +48,57 @@ func (db *DB) gcLeafManifestRevisions(ctx context.Context, opts LeafGenerationGC
 		return err
 	}
 	defer roots.Release()
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-	if err := roots.Revalidate(); err != nil {
+	// Snapshot the protected active, visible, and stale-view manifest revisions
+	// under writeMu and rootReuseMu, then release both before scanning the
+	// directory, renaming/unlinking, or calling stableio.SyncDirectory (fsync).
+	//
+	// Lock order: teardownMu.RLock -> [maintenanceMu] -> writeMu ->
+	// (rootReuseMu -> db.mu / leafGenerationPins.mu, released) -> store.mu.
+	// Holding store.mu across the release of writeMu guarantees no newer
+	// revision (nor any reused abandoned revision number) can be minted until
+	// gcRevisionsWithHeldViewsLocked returns, while readers calling
+	// rootReuseMu.RLock() never touch store.mu and stay non-blocking.
+	var activeRevision, visibleRevision, maxKnownRevision uint64
+	var heldPins leafGenerationHeldPins
+	func() {
+		db.writeMu.Lock()
+		defer db.writeMu.Unlock()
+		err = roots.Revalidate()
+		if err != nil {
+			return
+		}
+		db.rootReuseMu.Lock()
+		db.mu.RLock()
+		if db.leafGenerationManifest != nil {
+			activeRevision = db.leafGenerationManifest.ManifestRevision
+		}
+		db.mu.RUnlock()
+		if view := db.snapshotViewRO.Load(); view != nil && view.state != nil && view.state.LeafGenerations != nil && view.state.LeafGenerations.sourceManifest != nil {
+			visibleRevision = view.state.LeafGenerations.sourceManifest.ManifestRevision
+		}
+		heldPins = db.leafGenerationPins.snapshotHeldPins()
+		db.rootReuseMu.Unlock()
+		store.mu.Lock()
+		maxKnownRevision = store.lastRevision
+		if store.currentRevision > maxKnownRevision {
+			maxKnownRevision = store.currentRevision
+		}
+	}()
+	if err != nil {
 		return err
 	}
-	// Freeze snapshot admission while consulting existing stale-view generation
-	// pins. Ordinary snapshots retain these pins, not a manifest token. The write
-	// and snapshot-admission locks stay held for the entire explicit GC call,
-	// including every full inventory rescan; footprint limits are not pause budgets.
-	db.rootReuseMu.Lock()
-	defer db.rootReuseMu.Unlock()
-	db.mu.RLock()
-	var activeRevision uint64
-	if db.leafGenerationManifest != nil {
-		activeRevision = db.leafGenerationManifest.ManifestRevision
-	}
-	db.mu.RUnlock()
-	return db.leafGenerationManifestStore.gcRevisionsWithHeldViews(ctx, opts, stats, func(m *leafGenerationManifest) bool {
+	defer store.mu.Unlock()
+	return store.gcRevisionsWithHeldViewsLocked(ctx, opts, stats, func(m *leafGenerationManifest) bool {
+		if maxKnownRevision != 0 && m.ManifestRevision > maxKnownRevision {
+			return true
+		}
 		if activeRevision != 0 && m.ManifestRevision == activeRevision {
 			return true
 		}
-		if db.leafGenerationPins.manifestRevCount(m.ManifestRevision) > 0 {
+		if visibleRevision != 0 && m.ManifestRevision == visibleRevision {
 			return true
 		}
-		if db.leafGenerationPins.hasManifestRevPins() {
-			return false
-		}
-		for _, gen := range m.Generations {
-			if db.leafGenerationPins.count(gen.GenerationID) > 0 {
-				return true
-			}
-		}
-		return false
+		return heldPins.protects(m)
 	})
 }
 
@@ -103,6 +122,10 @@ func (s *leafGenerationManifestStore) gcRevisions(ctx context.Context, opts Leaf
 func (s *leafGenerationManifestStore) gcRevisionsWithHeldViews(ctx context.Context, opts LeafGenerationGCOptions, stats *LeafGenerationGCStats, held func(*leafGenerationManifest) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.gcRevisionsWithHeldViewsLocked(ctx, opts, stats, held)
+}
+
+func (s *leafGenerationManifestStore) gcRevisionsWithHeldViewsLocked(ctx context.Context, opts LeafGenerationGCOptions, stats *LeafGenerationGCStats, held func(*leafGenerationManifest) bool) error {
 	if s.closed {
 		return ErrClosed
 	}

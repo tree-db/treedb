@@ -394,6 +394,91 @@ func TestIndexVacuumFreelistDebtSnapshot_ExposesRetiredIDs(t *testing.T) {
 	}
 }
 
+func TestPostPinReuse_ActiveSealProtectedAcrossAllReusePlans(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		EnablePostPinReuse:     true,
+		PostPinLagThreshold:    1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Advance past commit 10 so slots sit well above our synthetic active seal.
+	for i := 0; i < 12; i++ {
+		if err := d.SetSync([]byte(fmt.Sprintf("s-%02d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	oldestSlot, err := oldestRecoverableSlotCommitV1(d.durableRoot.slotCommit)
+	if err != nil || oldestSlot < 8 {
+		t.Fatalf("unexpected oldestSlot=%d err=%v", oldestSlot, err)
+	}
+	// Simulate an in-flight durable seal (commit + PRIMARY data commit) strictly
+	// below the current durable slots and visible floor.
+	sealCommit := oldestSlot - 4
+	sealDataCommit := oldestSlot - 6
+	d.activeSealCommitSeq.Store(sealCommit)
+	d.activeSealDataCommitSeq.Store(sealDataCommit)
+	defer func() {
+		d.activeSealCommitSeq.Store(0)
+		d.activeSealDataCommitSeq.Store(0)
+	}()
+
+	d.durablePublishMu.Lock()
+	plan, err := d.durableRootReusePlanV1(d.durableRoot)
+	planPub, errPub := d.durableRootReusePlanForPublishV1(d.durableRoot)
+	capV1, errCap := d.durableRootReuseCapabilityV1(d.durableRoot)
+	capPub, errCapPub := d.durableRootReuseCapabilityForPublishV1(d.durableRoot)
+	d.durablePublishMu.Unlock()
+	if err != nil || errPub != nil || errCap != nil || errCapPub != nil {
+		t.Fatalf("errs: plan=%v planPub=%v cap=%v capPub=%v", err, errPub, errCap, errCapPub)
+	}
+	if !plan.useInterval || !planPub.useInterval {
+		t.Fatalf("expected interval capabilities: v1=%v pub=%v", plan.useInterval, planPub.useInterval)
+	}
+	// Pages intersecting sealCommit or sealDataCommit MUST be blocked by both interval plans.
+	for _, tc := range []struct {
+		name string
+		b, r uint64
+	}{
+		{"sealCommit", sealCommit - 1, sealCommit},
+		{"sealDataCommit", sealDataCommit, sealDataCommit + 1},
+	} {
+		if plan.interval.PermitsInterval(tc.b, tc.r) {
+			t.Fatalf("durableRootReusePlanV1 permitted %s [%d,%d]", tc.name, tc.b, tc.r)
+		}
+		if planPub.interval.PermitsInterval(tc.b, tc.r) {
+			t.Fatalf("durableRootReusePlanForPublishV1 permitted %s [%d,%d]", tc.name, tc.b, tc.r)
+		}
+	}
+	// Watermark fallback capabilities must also block pages >= sealDataCommit.
+	for _, tc := range []struct {
+		name string
+		cap  freelist.ReuseCapability
+	}{
+		{"durableRootReuseCapabilityV1", capV1},
+		{"durableRootReuseCapabilityForPublishV1", capPub},
+	} {
+		g := freelist.MustNewFreelistGenerationV1(oldestSlot, 8, nil, map[uint64]uint64{2: sealDataCommit, 3: sealDataCommit - 1})
+		txn := freelist.NewFreelistTxn(g, freelist.NewReservationLedger())
+		txn.PruneWithCapability(tc.cap)
+		cand, err := txn.MaterializeCandidate(oldestSlot+1, oldestSlot+1, freelist.CandidateIDV1{9}, freelist.NewMemoryPageStoreV1())
+		if err != nil {
+			t.Fatalf("%s MaterializeCandidate: %v", tc.name, err)
+		}
+		if cand.Generation().FreeCount() != 1 {
+			t.Fatalf("%s FreeCount=%d, want 1 (only seq < sealDataCommit=%d)", tc.name, cand.Generation().FreeCount(), sealDataCommit)
+		}
+	}
+}
+
 func BenchmarkPostPinReuse_OnePinOverwriteBloat(b *testing.B) {
 	for _, tc := range []struct {
 		name   string

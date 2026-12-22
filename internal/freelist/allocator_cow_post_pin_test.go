@@ -149,3 +149,85 @@ func TestAllocatorCOWPostPinTracker_LifecycleRollbackAndRayFloor(t *testing.T) {
 		t.Fatalf("unexpected stats after ResetPostPinTracker: %+v", st)
 	}
 }
+
+func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t *testing.T) {
+	a, _ := openTestCOWAllocator(t, 16)
+	a.ConfigurePostPinTracker(PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   1,
+		RetiredRingCap: 4096,
+	})
+	a.mu.Lock()
+	a.cow.postPin.UpdateActivation(200, 100)
+	// Record an active birth and retired entry, then verify single-watermark
+	// prepare uses zero-alloc ring truncation on rollback.
+	a.cow.postPin.RecordAlloc(2, 150)
+	a.cow.postPin.RecordRetire(2, 155)
+	a.mu.Unlock()
+
+	singleCap, err := NewReuseCapability(180, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	a.cow.postPin.RecordAlloc(3, 150)
+	a.mu.Unlock()
+	prepSingle, err := a.PrepareCOWCandidateRetiringWithLimitsV1(2, 201, CandidateIDV1{11}, singleCap, []COWRetirementV1{{PageIDs: []uint64{3}, LastReachableCommitSeq: 160}}, 0, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare single: %v", err)
+	}
+	if !prepSingle.rollbackPostPinRingOnly || prepSingle.rollbackPostPin != nil {
+		t.Fatalf("expected ring-only rollback on single-watermark prepare, got ringOnly=%v snap=%v", prepSingle.rollbackPostPinRingOnly, prepSingle.rollbackPostPin)
+	}
+	if st := a.PostPinTrackerStats(); st.RingLen != 2 {
+		t.Fatalf("RingLen after single prepare=%d, want 2", st.RingLen)
+	}
+	if err := a.AbortCOWCandidateV1(prepSingle); err != nil {
+		t.Fatalf("abort single: %v", err)
+	}
+	if st := a.PostPinTrackerStats(); !st.Active || st.RingLen != 1 {
+		t.Fatalf("expected active tracker with RingLen=1 after ring-only rollback, got %+v", st)
+	}
+
+	// Exceeding the limited snapshot budget must NOT deep-copy under a.mu;
+	// aborting degrades safely via Reset().
+	a.mu.Lock()
+	for i := 0; i <= maxPostPinLimitedSnapshotChunks; i++ {
+		pageID := uint64(i)*freelistChunkSize + 2
+		a.cow.postPin.RecordAlloc(pageID, 150)
+	}
+	a.mu.Unlock()
+	intervalCap, err := NewIntervalCapability(180, []uint64{100, 180}, 0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := &COWPrepareLimitsV1{
+		MaxHighWater:                ^uint64(0),
+		MaxRetiredPages:             ^uint64(0),
+		MaxAllocatedPages:           ^uint64(0),
+		MaxAbandonedAppendExtents:   ^uint64(0),
+		MaxChangedChunks:            ^uint64(0),
+		MaxReplacedMetadataPages:    ^uint64(0),
+		MaxBaseReservationExtents:   ^uint64(0),
+		MaxBaseMetadataPages:        ^uint64(0),
+		MaxLedgerOwners:             ^uint64(0),
+		MaxLedgerCandidates:         ^uint64(0),
+		MaxLedgerBurnedTailRanges:   ^uint64(0),
+		MaxLedgerHighestReservedEnd: ^uint64(0),
+		MaxRetirementPages:          ^uint64(0),
+		MaxAuxiliaryPages:           ^uint64(0),
+	}
+	prepLim, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 202, CandidateIDV1{12}, intervalCap, nil, 0, NewCandidatePageSinkV1(), limits)
+	if err != nil {
+		t.Fatalf("prepare limited: %v", err)
+	}
+	if !prepLim.rollbackPostPinReset || prepLim.rollbackPostPin != nil {
+		t.Fatalf("expected O(1) reset rollback when over snapshot budget, got reset=%v snap=%v", prepLim.rollbackPostPinReset, prepLim.rollbackPostPin)
+	}
+	if err := a.AbortCOWCandidateV1(prepLim); err != nil {
+		t.Fatalf("abort limited: %v", err)
+	}
+	if st := a.PostPinTrackerStats(); st.Active || st.BornChunks != 0 || st.RingLen != 0 {
+		t.Fatalf("expected Reset() rollback after limited abort, got %+v", st)
+	}
+}

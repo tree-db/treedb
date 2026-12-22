@@ -660,7 +660,7 @@ func (runtime *rootPublicationRuntimeV1) preparePrimarySealV5(ctx context.Contex
 	seal.metadata = a.MetadataOwner()
 	seal.disposalFailure.payload = seal
 	runtime.seals = append(runtime.seals, seal)
-	runtime.activeSeal = seal
+	runtime.setActiveSealLocked(seal)
 	owned, mOwned, tOwned, pOwned, prOwned, sealTransferred = false, false, false, false, false, true
 	return nil
 }
@@ -897,7 +897,7 @@ func (runtime *rootPublicationRuntimeV1) commitPrimarySealV5(seal *rootPublicati
 	}
 	clear(runtime.seals[len(kept):])
 	runtime.seals = kept
-	runtime.activeSeal = nil
+	runtime.setActiveSealLocked(nil)
 	unlock()
 	// The SAME predecessor descriptor owns overwritten original physical
 	// operands until their root-before-resource completion has really succeeded.

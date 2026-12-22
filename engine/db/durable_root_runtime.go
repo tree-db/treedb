@@ -384,7 +384,14 @@ func (p durableRootReusePlanV1) toReuseCapability() freelist.ReuseCapability {
 	return p.single
 }
 
-func durableRootReuseOldestAndPointPinsV1(current durableRootRuntimeV1, dst []uint64) (uint64, []uint64, error) {
+func (db *DB) activeSealProtectedCommitsV1() (commitSeq, dataCommitSeq uint64) {
+	if db == nil {
+		return 0, 0
+	}
+	return db.activeSealCommitSeq.Load(), db.activeSealDataCommitSeq.Load()
+}
+
+func (db *DB) durableRootReuseOldestAndPointPinsV1(current durableRootRuntimeV1, dst []uint64) (uint64, []uint64, error) {
 	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
 	if err != nil {
 		return 0, nil, err
@@ -402,6 +409,17 @@ func durableRootReuseOldestAndPointPinsV1(current durableRootRuntimeV1, dst []ui
 				}
 				dst = append(dst, seq)
 			}
+		}
+	}
+	// Protect any in-flight durable seal commit (and PRIMARY DATA commit)
+	// while publication I/O runs outside durablePublishMu.
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 {
+			if seq < oldest {
+				oldest = seq
+			}
+			dst = append(dst, seq)
 		}
 	}
 	return oldest, dst, nil
@@ -426,6 +444,12 @@ func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freeli
 			}
 		}
 	}
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 && seq < oldest {
+			oldest = seq
+		}
+	}
 	return reuseCapabilityForMinPinnedV1(oldest, db.MinPinnedSnapshotCommitSeq())
 }
 
@@ -443,7 +467,7 @@ func (db *DB) durableRootReusePlanV1(current durableRootRuntimeV1) (durableRootR
 		return durableRootReusePlanV1{single: single}, err
 	}
 	var stackPoints [32]uint64
-	oldest, basePoints, err := durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
+	oldest, basePoints, err := db.durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
 	if err != nil {
 		return durableRootReusePlanV1{}, err
 	}
@@ -530,6 +554,12 @@ func (db *DB) durableRootReuseCapabilityForPublishV1(current durableRootRuntimeV
 			}
 		}
 	}
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 && seq < oldest {
+			oldest = seq
+		}
+	}
 	var visibleFloor uint64
 	if state := db.state.Load(); state != nil {
 		visibleFloor = state.primaryRetentionCommitV5()
@@ -558,7 +588,7 @@ func (db *DB) durableRootReusePlanForPublishV1(current durableRootRuntimeV1) (du
 		return plan, err
 	}
 	var stackPoints [32]uint64
-	oldest, pointPins, err := durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
+	oldest, pointPins, err := db.durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
 	if err != nil {
 		return durableRootReusePlanV1{}, err
 	}

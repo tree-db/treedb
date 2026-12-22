@@ -301,15 +301,28 @@ type COWRetirementV1 struct {
 // durable-root publisher. Auxiliary page IDs are reserved as ordinary data
 // pages in the same generation so manifest and root-record pages cannot race
 // allocator metadata or later index allocation.
+const (
+	// Bound lock-held deep copies of the ephemeral post-pin tracker during
+	// limited prepares. Exceeding either bound degrades rollback to O(1)
+	// PostPinTracker.Reset() (safe single-watermark fallback) instead of
+	// blocking other allocator operations on a large copy under a.mu.
+	maxPostPinLimitedSnapshotChunks = 64
+	maxPostPinLimitedSnapshotRing   = 1024
+)
+
 type PreparedCOWCandidateV1 struct {
-	candidate       *FreelistCandidateV1
-	candidateID     CandidateIDV1
-	auxiliary       []uint64
-	rollbackTxn     *FreelistTxn
-	rollbackStats   Stats
-	rollbackPostPin *postPinSnapshot
-	activated       bool
-	published       bool
+	candidate                  *FreelistCandidateV1
+	candidateID                CandidateIDV1
+	auxiliary                  []uint64
+	rollbackTxn                *FreelistTxn
+	rollbackStats              Stats
+	rollbackPostPin            *postPinSnapshot
+	rollbackPostPinReset       bool
+	rollbackPostPinRingOnly    bool
+	rollbackPostPinRingLen     int
+	rollbackPostPinRingDropped uint64
+	activated                  bool
+	published                  bool
 }
 
 func (prepared *PreparedCOWCandidateV1) Candidate() *FreelistCandidateV1 {
@@ -559,9 +572,35 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	}
 	rollbackTxn := a.cow.txn
 	rollbackStats := a.stats
-	var rollbackPostPin *postPinSnapshot
+	var (
+		rollbackPostPin            *postPinSnapshot
+		rollbackPostPinReset       bool
+		rollbackPostPinRingOnly    bool
+		rollbackPostPinRingLen     int
+		rollbackPostPinRingDropped uint64
+	)
 	if a.cow.postPin != nil {
-		rollbackPostPin = a.cow.postPin.Snapshot()
+		if !useInterval {
+			rollbackPostPinRingOnly = true
+			rollbackPostPinRingLen, rollbackPostPinRingDropped = a.cow.postPin.ringCheckpoint()
+		} else if limits != nil && a.cow.postPin.ExceedsSnapshotBudget(maxPostPinLimitedSnapshotChunks, maxPostPinLimitedSnapshotRing) {
+			rollbackPostPinReset = true
+		} else {
+			rollbackPostPin = a.cow.postPin.Snapshot()
+		}
+	}
+	restorePostPin := func() {
+		if a.cow.postPin == nil {
+			return
+		}
+		switch {
+		case rollbackPostPinReset:
+			a.cow.postPin.Reset()
+		case rollbackPostPinRingOnly:
+			a.cow.postPin.truncateRing(rollbackPostPinRingLen, rollbackPostPinRingDropped)
+		default:
+			a.cow.postPin.Restore(rollbackPostPin)
+		}
 	}
 	staged, err := rollbackTxn.cloneForPrivateAllocatorPrepare()
 	if err != nil {
@@ -571,9 +610,7 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	rollback := func(cause error) (*PreparedCOWCandidateV1, error) {
 		a.cow.txn = rollbackTxn
 		a.stats = rollbackStats
-		if a.cow.postPin != nil {
-			a.cow.postPin.Restore(rollbackPostPin)
-		}
+		restorePostPin()
 		if rollbackErr := a.cow.ledger.RollbackPreVisible(candidateID); rollbackErr != nil {
 			return nil, errors.Join(cause, fmt.Errorf("rollback COW reservation: %w", rollbackErr))
 		}
@@ -618,7 +655,10 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	}
 	prepared := &PreparedCOWCandidateV1{
 		candidate: candidate, candidateID: candidateID, auxiliary: auxiliary,
-		rollbackTxn: rollbackTxn, rollbackStats: rollbackStats, rollbackPostPin: rollbackPostPin,
+		rollbackTxn: rollbackTxn, rollbackStats: rollbackStats,
+		rollbackPostPin: rollbackPostPin, rollbackPostPinReset: rollbackPostPinReset,
+		rollbackPostPinRingOnly: rollbackPostPinRingOnly, rollbackPostPinRingLen: rollbackPostPinRingLen,
+		rollbackPostPinRingDropped: rollbackPostPinRingDropped,
 	}
 	a.cow.prepared = prepared
 	return prepared, nil
@@ -650,11 +690,20 @@ func (a *Allocator) AbortCOWCandidateV1(prepared *PreparedCOWCandidateV1) error 
 	a.cow.txn = prepared.rollbackTxn
 	a.stats = prepared.rollbackStats
 	if a.cow.postPin != nil {
-		a.cow.postPin.Restore(prepared.rollbackPostPin)
+		switch {
+		case prepared.rollbackPostPinReset:
+			a.cow.postPin.Reset()
+		case prepared.rollbackPostPinRingOnly:
+			a.cow.postPin.truncateRing(prepared.rollbackPostPinRingLen, prepared.rollbackPostPinRingDropped)
+		default:
+			a.cow.postPin.Restore(prepared.rollbackPostPin)
+		}
 	}
 	a.cow.prepared = nil
 	prepared.rollbackTxn = nil
 	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	a.cow.ready.Broadcast()
 	return nil
 }
@@ -690,6 +739,8 @@ func (a *Allocator) ActivateCOWCandidateV1(prepared *PreparedCOWCandidateV1) err
 	a.cow.activated = append(a.cow.activated, prepared)
 	prepared.rollbackTxn = nil
 	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	prepared.activated = true
 	a.recordGenerationMetadataPostPinLocked(generation)
 	a.stats.FreeIDs = generation.FreeCount()
@@ -934,6 +985,8 @@ func (a *Allocator) publishCOWCandidateV1(prepared *PreparedCOWCandidateV1, useI
 	a.cow.prepared = nil
 	prepared.rollbackTxn = nil
 	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	prepared.activated = true
 	prepared.published = true
 	a.recordGenerationMetadataPostPinLocked(generation)

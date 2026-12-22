@@ -61,6 +61,29 @@ type rootPublicationRuntimeV1 struct {
 	primaryDataCertificateV6 *rootpublication.PrimaryDataCertificateV6
 }
 
+func (runtime *rootPublicationRuntimeV1) setActiveSealLocked(seal *rootPublicationSealV1) {
+	runtime.activeSeal = seal
+	db := runtime.db
+	if db == nil {
+		return
+	}
+	if seal == nil {
+		db.activeSealCommitSeq.Store(0)
+		db.activeSealDataCommitSeq.Store(0)
+		return
+	}
+	seq := seal.record.CommitSeq
+	if seq == 0 {
+		seq = seal.latestSequence
+	}
+	var dataSeq uint64
+	if seal.primary != nil {
+		dataSeq = seal.primary.projection.DataCommitSeq
+	}
+	db.activeSealCommitSeq.Store(seq)
+	db.activeSealDataCommitSeq.Store(dataSeq)
+}
+
 // rootPublicationVisibleMemberV1 contains only precomputed, non-fallible
 // activation state. It is installed by the transaction Activate callback
 // before the coordinator advances its visible frontier.
@@ -2046,7 +2069,7 @@ func (runtime *rootPublicationRuntimeV1) Prepare(ctx context.Context, candidate 
 	seal.disposalFailure.payload = seal
 	runtime.debt = append(runtime.debt, prepared)
 	runtime.seals = append(runtime.seals, seal)
-	runtime.activeSeal = seal
+	runtime.setActiveSealLocked(seal)
 	sealTransferred = true
 	releaseResources = false
 	releaseToken = false
@@ -2395,7 +2418,7 @@ func (runtime *rootPublicationRuntimeV1) commitPublishedSeal(seal *rootPublicati
 	}
 	clear(runtime.seals[len(keptSeals):])
 	runtime.seals = keptSeals
-	runtime.activeSeal = nil
+	runtime.setActiveSealLocked(nil)
 	runtime.mu.Unlock()
 	db.durablePublishMu.Unlock()
 
@@ -2499,7 +2522,7 @@ func (runtime *rootPublicationRuntimeV1) release() error {
 	runtime.visibleResources = nil
 	clear(runtime.seals)
 	runtime.seals = nil
-	runtime.activeSeal = nil
+	runtime.setActiveSealLocked(nil)
 	clear(runtime.visibleMembers)
 	runtime.visibleMembers = nil
 	runtime.visibleHead = 0

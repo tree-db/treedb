@@ -366,6 +366,36 @@ func (p *PostPinTracker) Snapshot() *postPinSnapshot {
 	}
 }
 
+// ExceedsSnapshotBudget reports whether deep-copying p under the allocator lock
+// would exceed the bounded chunk/ring rollback limits.
+func (p *PostPinTracker) ExceedsSnapshotBudget(maxChunks, maxRing int) bool {
+	if p == nil || !p.active {
+		return false
+	}
+	return (maxChunks >= 0 && len(p.bornChunks) > maxChunks) || (maxRing >= 0 && len(p.ring) > maxRing)
+}
+
+func (p *PostPinTracker) ringCheckpoint() (length int, dropped uint64) {
+	if p == nil {
+		return 0, 0
+	}
+	return len(p.ring), p.ringDropped
+}
+
+// truncateRing restores the ring length/dropped counter in O(1) without
+// deep-copying birth chunks (used by single-watermark prepares that only
+// append retirements).
+func (p *PostPinTracker) truncateRing(length int, dropped uint64) {
+	if p == nil {
+		return
+	}
+	if length >= 0 && length < len(p.ring) {
+		clear(p.ring[length:])
+		p.ring = p.ring[:length]
+	}
+	p.ringDropped = dropped
+}
+
 // Restore rolls the ephemeral tracker back to a prior Snapshot.
 func (p *PostPinTracker) Restore(snap *postPinSnapshot) {
 	if p == nil {

@@ -231,7 +231,11 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		verified := h.Sometimes("acked batches verified under disk errors")
-		h.Host("wal", func(w *dst.World) {
+		var (
+			mu       sync.Mutex
+			allAcked []commitlogDSTBatch
+		)
+		host := h.Host("wal", func(w *dst.World) {
 			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
 				h.Mark("init mkdir error")
 				return
@@ -261,6 +265,10 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 			if err := wr.Close(); err != nil {
 				h.Mark("close disk error")
 			}
+
+			mu.Lock()
+			allAcked = append([]commitlogDSTBatch(nil), acked...)
+			mu.Unlock()
 
 			if len(acked) == 0 {
 				h.Mark("no acked batches due to injected disk errors")
@@ -296,6 +304,30 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 				return
 			}
 			verified()
+		})
+
+		// After the fault phase ends (faults disabled), reopen and verify EVERY
+		// acknowledged batch is present and intact — even on seeds that hit EIO.
+		h.Final("verify-all-acked-after-fault-phase", func(_ *dst.World) error {
+			mu.Lock()
+			acked := append([]commitlogDSTBatch(nil), allAcked...)
+			mu.Unlock()
+			if len(acked) == 0 {
+				return nil
+			}
+			got, readErr := readAllCommitlogDSTBatches(host.World(), commitlogDSTPath)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return fmt.Errorf("final verify read error after %d acked batches: %w", len(acked), readErr)
+			}
+			if len(got) < len(acked) {
+				return fmt.Errorf("final verify recovered %d < acked %d batches", len(got), len(acked))
+			}
+			for i := range acked {
+				if err := commitlogRecordsEqual(got[i], acked[i].records); err != nil {
+					return fmt.Errorf("final verify acked batch %d mismatch: %w", i, err)
+				}
+			}
+			return nil
 		})
 	})
 }

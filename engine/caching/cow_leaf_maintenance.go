@@ -1167,13 +1167,18 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 					}
 				}
 			}
-			if atomicValueString(&db.vlogGenerationLeafPackLastSkipReason) == "" || skipReason != "" {
-				db.vlogGenerationLeafPackSkips.Add(1)
-				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
-			}
 			steppedDown := false
 			isOversizeSelectionSkip := strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring)
 			isNoCandidatePlanSkip := skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations"
+			if atomicValueString(&db.vlogGenerationLeafPackLastSkipReason) == "" || skipReason != "" {
+				db.vlogGenerationLeafPackSkips.Add(1)
+				// Explicit checkpoints disable codec-upgrade planning, so do not
+				// let a checkpoint no-candidates result overwrite periodic skip
+				// telemetry or slow down periodic emergency retries from 3s to 30s.
+				if adaptiveDebtBackoff || !isNoCandidatePlanSkip {
+					db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
+				}
+			}
 			isCodecHiddenSkip := isNoCandidatePlanSkip || (strings.HasPrefix(skipReason, "selection:") && !isOversizeSelectionSkip)
 			sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
 			preserveCodecUpgradeDrain := isCodecHiddenSkip &&
@@ -1181,7 +1186,9 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				hasSealedDebt && sealedGenerations > 0
 			belowNumericDebt := sealedGenerations < privateCOWLeafPackDebtGenerations && sealedBytes < privateCOWLeafPackDebtBytes
 			if isNoCandidatePlanSkip {
-				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeNoCandidates)
+				if adaptiveDebtBackoff {
+					db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeNoCandidates)
+				}
 			} else if preserveCodecUpgradeDrain {
 				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
 			} else {

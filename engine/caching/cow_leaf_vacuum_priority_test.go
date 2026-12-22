@@ -340,6 +340,49 @@ func TestPrivateCOWLeafPackExpiredCodecDeferralRetriesInPreflight(t *testing.T) 
 	}
 }
 
+func TestPrivateCOWLeafPackCheckpointNoCandidatesDoesNotSlowPeriodicEmergency(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.storeVlogGenerationLeafPackLastSkipReason("")
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	// Clean checkpoint runs with allowCodecUpgrade=false and returns no candidates.
+	cache.flushMu.Lock()
+	err := cache.maybeRunPrivateCOWLeafPackAtCheckpointLocked(context.Background(), false)
+	cache.flushMu.Unlock()
+	if err != nil || backend.packCalls != 1 {
+		t.Fatalf("checkpoint no-candidates pack failed: err=%v calls=%d", err, backend.packCalls)
+	}
+	if got := atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason); got != "" {
+		t.Fatalf("checkpoint no-candidates polluted periodic skip reason: got %q, want empty", got)
+	}
+	if got := cache.privateCOWLeafPackLastAttemptOutcome(); got != privateCOWLeafPackOutcomeUnknown {
+		t.Fatalf("checkpoint no-candidates polluted periodic outcome: got %d, want %d", got, privateCOWLeafPackOutcomeUnknown)
+	}
+
+	// After the 3s debt interval (well before 30s), periodic emergency pack
+	// must still be eligible under index_vacuum_priority.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok || reason != "" {
+		t.Fatalf("periodic emergency preflight slowed by checkpoint no-op: (%v, %q)", ok, reason)
+	}
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.packCalls != 2 {
+		t.Fatalf("periodic emergency slice slowed by checkpoint no-op: attempted=%v err=%v calls=%d",
+			attempted, err, backend.packCalls)
+	}
+}
+
 func TestPrivateCOWLeafPackVacuumPriorityCachesNegativeEmergencyDebtProbe(t *testing.T) {
 	cache, base := privateCOWPackFixture(t)
 	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}

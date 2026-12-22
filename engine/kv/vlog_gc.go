@@ -56,6 +56,10 @@ type ValueLogGCStats struct {
 	// FailClosedToDryRun reports that online mode intentionally converted the
 	// operation to a dry-run for safety.
 	FailClosedToDryRun bool
+	// AbortedStaleScan reports that ValueLogGC exited without deleting any
+	// segments because concurrent commits invalidated every bounded scan
+	// attempt. Callers should not treat this as a clean zero-debt no-op.
+	AbortedStaleScan bool
 }
 
 // ValueLogGC deletes fully-unreferenced value-log segments.
@@ -131,6 +135,7 @@ func (db *DB) ValueLogGC(ctx context.Context, opts ValueLogGCOptions) (ValueLogG
 	out.BytesDeleted = stats.BytesDeleted
 	out.RemoteImmutableSkippedSegments = stats.RemoteImmutableSkippedSegments
 	out.RemoteImmutableSkippedBytes = stats.RemoteImmutableSkippedBytes
-	success = true
+	out.AbortedStaleScan = stats.AbortedStaleScan
+	success = !stats.AbortedStaleScan
 	return out, nil
 }

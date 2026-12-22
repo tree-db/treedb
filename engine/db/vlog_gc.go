@@ -313,7 +313,31 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			if useTracker {
 				seq, gen := db.currentValueLogRefView()
 				if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen); ok {
+					if opts.DryRun {
+						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+					} else {
+						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+					}
+					if err != nil {
+						return stats, err
+					}
+					recoverableReferenced, err := db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+					if err != nil {
+						recoverableRoots.Release()
+						recoverableRoots = nil
+						if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
+							if attempt == maxStaleScanRetries {
+								stats.AbortedStaleScan = true
+								return stats, nil
+							}
+							continue
+						}
+						return stats, err
+					}
 					referenced = refs
+					for fileID := range recoverableReferenced {
+						referenced[fileID] = struct{}{}
+					}
 					scannedSeq = seq
 					runValueLogGCPostScanHook()
 					if opts.DryRun {
@@ -321,10 +345,21 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					}
 					db.publishPrepareMu.Lock()
 					if db.currentCommitSeq() == scannedSeq {
-						db.publishPrepareMu.Unlock()
-						break
+						revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+						if revalErr == nil {
+							publishPrepareLocked = true
+							break
+						}
+						if !IsCompactStorageOnlyStaleRootError(revalErr) {
+							db.publishPrepareMu.Unlock()
+							recoverableRoots.Release()
+							recoverableRoots = nil
+							return stats, revalErr
+						}
 					}
 					db.publishPrepareMu.Unlock()
+					recoverableRoots.Release()
+					recoverableRoots = nil
 					if attempt == maxStaleScanRetries {
 						stats.AbortedStaleScan = true
 						return stats, nil
@@ -380,7 +415,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					attempt--
 					continue
 				}
-				if !opts.DryRun && errors.Is(err, ErrRecoverableRootSetStale) {
+				if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
 					if attempt == maxStaleScanRetries {
 						stats.AbortedStaleScan = true
 						return stats, nil
@@ -413,7 +448,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld(); revalErr == nil {
 					publishPrepareLocked = true
 					break
-				} else if !errors.Is(revalErr, ErrRecoverableRootSetStale) {
+				} else if !IsCompactStorageOnlyStaleRootError(revalErr) {
 					db.publishPrepareMu.Unlock()
 					recoverableRoots.Release()
 					recoverableRoots = nil

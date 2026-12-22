@@ -24250,20 +24250,52 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			return
 		}
 		if len(rewriteQueue) == 0 {
-			if db.vlogGenerationFollowUpCoalesceRetryPending.Swap(false) {
+			if db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
 				runOpts := vlogGenerationMaintenanceOptions{
 					bypassQuiet:           true,
 					skipRetainedPruneWait: true,
 					skipCheckpoint:        auto,
 					automatic:             auto,
 				}
-				db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts)
-				// A follow-up coalesce timeout clears remembered peers; run a
-				// single bounded confirmation pass if pass 1 recorded a group.
-				if !db.closing.Load() &&
-					db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
-					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-					db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts)
+				runCoalescePass := func() bool {
+					deadline := time.Now().Add(vlogGenerationDeferredRetryWindow)
+					sleep := 10 * time.Millisecond
+					for !db.closing.Load() {
+						if db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+							return false
+						}
+						if db.maybeRunVlogGenerationMaintenanceWithOptions(false, runOpts) {
+							return true
+						}
+						if time.Now().After(deadline) {
+							return false
+						}
+						timer := time.NewTimer(sleep)
+						select {
+						case <-timer.C:
+						case <-db.closeCh:
+							timer.Stop()
+							return false
+						}
+						timer.Stop()
+						if sleep < 100*time.Millisecond {
+							sleep *= 2
+						}
+					}
+					return false
+				}
+				// Keep retry pending until maintenance acquires and finishes
+				// both passes (or a new deadline backoff takes over).
+				if runCoalescePass() {
+					if !db.closing.Load() &&
+						db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+						!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+						if runCoalescePass() && !db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+							db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
+						}
+					} else if !db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+						db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
+					}
 				}
 			}
 			return

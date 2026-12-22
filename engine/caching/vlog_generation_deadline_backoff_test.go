@@ -773,7 +773,13 @@ func TestVlogGenerationRewriteDeadline_FollowUpCoalesceWakeConfirmsAndExecutesWi
 	db.vlogGenerationRewriteDeadlineStreak.Store(1)
 	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
 	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+	// Force an admission collision when the wake initially fires; it must keep
+	// retrying until the active slot clears and then run both confirm passes.
+	db.vlogGenerationMaintenanceActive.Store(true)
 	db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+	time.AfterFunc(80*time.Millisecond, func() {
+		db.vlogGenerationMaintenanceActive.Store(false)
+	})
 
 	deadline := time.Now().Add(schedulerTestWait(t))
 	for {

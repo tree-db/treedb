@@ -17,7 +17,24 @@ type sealedThrashSeg struct {
 	want []byte
 }
 
-func setupSealedThrashFixture(tb testing.TB, numSegs, recordsPerSeg, payloadBytes, capSegs int) (*Manager, []sealedThrashSeg) {
+type fakeSealedClock struct {
+	base   time.Time
+	offset atomic.Int64 // nanoseconds
+}
+
+func newFakeSealedClock() *fakeSealedClock {
+	return &fakeSealedClock{base: time.Now()}
+}
+
+func (c *fakeSealedClock) now() time.Time {
+	return c.base.Add(time.Duration(c.offset.Load()))
+}
+
+func (c *fakeSealedClock) advance(d time.Duration) {
+	c.offset.Add(int64(d))
+}
+
+func setupSealedThrashFixture(tb testing.TB, numSegs, recordsPerSeg, payloadBytes, capSegs int) (*Manager, []sealedThrashSeg, *fakeSealedClock) {
 	tb.Helper()
 	dir := tb.TempDir()
 	segs := make([]sealedThrashSeg, numSegs)
@@ -64,6 +81,8 @@ func setupSealedThrashFixture(tb testing.TB, numSegs, recordsPerSeg, payloadByte
 		tb.Fatalf("NewManager: %v", err)
 	}
 	tb.Cleanup(func() { _ = m.Close() })
+	clk := newFakeSealedClock()
+	m.sealedMmapNow = clk.now
 
 	m.mu.RLock()
 	for i := 0; i < numSegs; i++ {
@@ -75,7 +94,7 @@ func setupSealedThrashFixture(tb testing.TB, numSegs, recordsPerSeg, payloadByte
 		}
 	}
 	m.mu.RUnlock()
-	return m, segs
+	return m, segs, clk
 }
 
 func TestSealedLazyMmap_ScanExceedingCapNoThrashStorm(t *testing.T) {
@@ -86,7 +105,7 @@ func TestSealedLazyMmap_ScanExceedingCapNoThrashStorm(t *testing.T) {
 		numSegs = 24
 		capSegs = 8
 	)
-	m, segs := setupSealedThrashFixture(t, numSegs, 8, 4096, capSegs)
+	m, segs, _ := setupSealedThrashFixture(t, numSegs, 8, 4096, capSegs)
 
 	var dst []byte
 	for round := 0; round < 20; round++ {
@@ -121,7 +140,7 @@ func TestSealedLazyMmap_ScanExceedingCapNoThrashStorm(t *testing.T) {
 		t.Fatalf("active sealedSegs=%d, want %d", sealedSegs, capSegs)
 	}
 
-	// Concurrent readers across all 24 segments must remain race-free with zero extra evictions.
+	// Concurrent readers across all 24 segments remain race-free with zero extra evictions.
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
@@ -157,7 +176,7 @@ func TestSealedLazyMmap_EvictCooldownExponentialBackoffAndReset(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap unsupported on windows")
 	}
-	m, segs := setupSealedThrashFixture(t, 2, 2, 4096, 1)
+	m, segs, clk := setupSealedThrashFixture(t, 2, 2, 4096, 1)
 	a, b := segs[0], segs[1]
 
 	// Admit a, then admit b (evicting a -> cooldown=1s).
@@ -175,23 +194,17 @@ func TestSealedLazyMmap_EvictCooldownExponentialBackoffAndReset(t *testing.T) {
 		t.Fatalf("first eviction cooldown=%v, want %v", cd1, defaultSealedMmapEvictCooldown)
 	}
 
-	// Expire a's cooldown manually, re-admit a (must reuse dead mapping, evicting b),
-	// then expire b and immediately evict a again -> cooldown doubles to 2s.
-	expire := func(f *File) {
-		m.sealedMmapEvictMu.Lock()
-		entry := m.sealedMmapEvictCooldowns[f.ID]
-		entry.blockedUntil = time.Now().Add(-time.Millisecond)
-		m.sealedMmapEvictCooldowns[f.ID] = entry
-		m.sealedMmapEvictMu.Unlock()
-	}
-	expire(a.file)
+	// Advance clock past a's 1s cooldown, re-admit a (must reuse dead mapping,
+	// evicting b), then advance past b's 1s cooldown and immediately evict a
+	// again -> a's cooldown doubles to 2s.
+	clk.advance(defaultSealedMmapEvictCooldown)
 	if _, err := a.file.ReadAppend(a.ptr, false, nil); err != nil {
 		t.Fatalf("re-read a: %v", err)
 	}
 	if rc := a.file.remapCount.Load(); rc != 1 {
 		t.Fatalf("re-admission did not reuse dead mapping: remapCount=%d want 1", rc)
 	}
-	expire(b.file)
+	clk.advance(defaultSealedMmapEvictCooldown)
 	if _, err := b.file.ReadAppend(b.ptr, false, nil); err != nil {
 		t.Fatalf("re-read b: %v", err)
 	}
@@ -203,17 +216,13 @@ func TestSealedLazyMmap_EvictCooldownExponentialBackoffAndReset(t *testing.T) {
 		t.Fatalf("rapid re-eviction cooldown=%v, want %v", cd2, 2*defaultSealedMmapEvictCooldown)
 	}
 
-	// Simulate a staying mapped >= 2*cooldown before eviction -> resets to baseline.
-	expire(a.file)
+	// Advance clock past a's 2s cooldown, re-admit a, then let it stay mapped
+	// for 3*cd2 before evicting -> cooldown resets to baseline.
+	clk.advance(cd2)
 	if _, err := a.file.ReadAppend(a.ptr, false, nil); err != nil {
 		t.Fatalf("re-read a after backoff: %v", err)
 	}
-	m.sealedMmapEvictMu.Lock()
-	entry := m.sealedMmapEvictCooldowns[a.file.ID]
-	entry.lastAdmit = time.Now().Add(-3 * cd2)
-	m.sealedMmapEvictCooldowns[a.file.ID] = entry
-	m.sealedMmapEvictMu.Unlock()
-	expire(b.file)
+	clk.advance(3 * cd2)
 	if _, err := b.file.ReadAppend(b.ptr, false, nil); err != nil {
 		t.Fatalf("evict stable a: %v", err)
 	}
@@ -230,7 +239,7 @@ func TestSealedLazyMmap_BudgetRaiseClearsCooldown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap unsupported on windows")
 	}
-	m, segs := setupSealedThrashFixture(t, 2, 2, 4096, 1)
+	_, segs, _ := setupSealedThrashFixture(t, 2, 2, 4096, 1)
 	a, b := segs[0], segs[1]
 
 	if _, err := a.file.ReadAppend(a.ptr, false, nil); err != nil {
@@ -254,7 +263,6 @@ func TestSealedLazyMmap_BudgetRaiseClearsCooldown(t *testing.T) {
 	if rc := a.file.remapCount.Load(); rc != 1 {
 		t.Fatalf("expected dead mapping reuse after budget raise, remapCount=%d want 1", rc)
 	}
-	_ = m
 }
 
 func TestSealedLazyMmap_EvictionRateLimiterCapsColdBurst(t *testing.T) {
@@ -265,7 +273,7 @@ func TestSealedLazyMmap_EvictionRateLimiterCapsColdBurst(t *testing.T) {
 		numSegs = 50
 		capSegs = 4
 	)
-	m, segs := setupSealedThrashFixture(t, numSegs, 2, 4096, capSegs)
+	m, segs, _ := setupSealedThrashFixture(t, numSegs, 2, 4096, capSegs)
 
 	for i, seg := range segs {
 		got, err := seg.file.ReadAppend(seg.ptr, false, nil)
@@ -295,7 +303,7 @@ func TestSealedLazyMmap_ReplacedHandleDoesNotInheritCooldown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap unsupported on windows")
 	}
-	m, segs := setupSealedThrashFixture(t, 2, 2, 4096, 1)
+	m, segs, clk := setupSealedThrashFixture(t, 2, 2, 4096, 1)
 	a, b := segs[0], segs[1]
 
 	if _, err := a.file.ReadAppend(a.ptr, false, nil); err != nil {
@@ -306,7 +314,7 @@ func TestSealedLazyMmap_ReplacedHandleDoesNotInheritCooldown(t *testing.T) {
 	}
 
 	clone := &File{ID: a.file.ID}
-	if m.isSealedMmapEvictCooldownActive(clone, time.Now()) {
+	if m.isSealedMmapEvictCooldownActive(clone, clk.now()) {
 		t.Fatalf("different *File handle must not inherit cooldown for ID %d", a.file.ID)
 	}
 }
@@ -417,6 +425,8 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 		t.Fatalf("NewManager: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	clk := newFakeSealedClock()
+	m.sealedMmapNow = clk.now
 
 	var bigSize int64
 	var bigFile *File
@@ -466,19 +476,12 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 		t.Fatalf("competitor stole freed capacity reserved for pending bigFile admission")
 	}
 
-	// Simulate refill of remaining needed tokens and retry deadline expiry.
+	// Advance fake clock enough for remaining tokens and retryAfter expiry.
 	neededMore := int((int64(sealedBytes1) + bigSize - budgetBytes + smallSize - 1) / smallSize)
 	if neededMore < 1 {
 		neededMore = 1
 	}
-	m.mu.Lock()
-	m.sealedMmapEvictBucket[0].lastRefill = time.Now().Add(-time.Duration(neededMore+1) * time.Second)
-	m.mu.Unlock()
-	m.sealedMmapEvictMu.Lock()
-	entry := m.sealedMmapEvictCooldowns[bigID]
-	entry.retryAfter = time.Now().Add(-time.Millisecond)
-	m.sealedMmapEvictCooldowns[bigID] = entry
-	m.sealedMmapEvictMu.Unlock()
+	clk.advance(time.Duration(neededMore+1) * time.Second)
 
 	if _, err := bigFile.ReadAppend(bigPtr, false, nil); err != nil {
 		t.Fatalf("second read big: %v", err)
@@ -513,7 +516,7 @@ func TestSealedLazyMmap_RateLimitedTargetBacksOffPreLock(t *testing.T) {
 		numSegs = 40
 		capSegs = 4
 	)
-	m, segs := setupSealedThrashFixture(t, numSegs, 2, 4096, capSegs)
+	m, segs, _ := setupSealedThrashFixture(t, numSegs, 2, 4096, capSegs)
 
 	// Drain burst (segs 0..3 fill cap, 4..35 spend 32 tokens, 36 gets rate-limited).
 	for i := 0; i < 37; i++ {
@@ -553,6 +556,63 @@ func TestSealedLazyMmap_RateLimitedTargetBacksOffPreLock(t *testing.T) {
 	}
 }
 
+func TestSealedLazyMmap_ReservationLeaseExtendedAcrossLongRefill(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	m, segs, clk := setupSealedThrashFixture(t, 4, 2, 4096, 1)
+	owner, comp := segs[0], segs[1]
+	// Map seg2 first so owner must evict seg2 and therefore hits the
+	// rate-limit preflight when the token bucket is empty.
+	if _, err := segs[2].file.ReadAppend(segs[2].ptr, false, nil); err != nil {
+		t.Fatalf("map seg2: %v", err)
+	}
+	now := clk.now()
+
+	// Seed an active reservation for owner with a 1s remaining lease and an empty token bucket.
+	m.mu.Lock()
+	m.sealedMmapEvictBucket[1] = sealedMmapEvictRateBucket{
+		initialized: true,
+		tokens:      0,
+		lastRefill:  now,
+	}
+	m.sealedMmapPendingReserve[1] = sealedMmapPendingReserve{
+		target:    owner.file,
+		targetID:  owner.file.ID,
+		bytes:     4096,
+		slots:     1,
+		expiresAt: now.Add(1 * time.Second),
+		countCap:  1,
+		bytesCap:  1 << 30,
+	}
+	resBefore := m.sealedMmapPendingReserve[1].expiresAt
+	m.mu.Unlock()
+
+	if _, err := owner.file.ReadAppend(owner.ptr, false, nil); err != nil {
+		t.Fatalf("rate-limited owner read: %v", err)
+	}
+	m.mu.RLock()
+	resAfter := m.sealedMmapPendingReserve[1].expiresAt
+	m.mu.RUnlock()
+	if !resAfter.After(resBefore) {
+		t.Fatalf("expected reservation lease to extend when owner is rate-limited: before=%v after=%v", resBefore, resAfter)
+	}
+
+	// Competing segment blocked by active reservation should record retryAfter
+	// so repeated attempts back off pre-lock.
+	_, _, skipsBefore, _ := m.SealedMmapEvictionStats()
+	if _, err := comp.file.ReadAppend(comp.ptr, false, nil); err != nil {
+		t.Fatalf("comp read 1: %v", err)
+	}
+	if _, err := comp.file.ReadAppend(comp.ptr, false, nil); err != nil {
+		t.Fatalf("comp read 2: %v", err)
+	}
+	_, _, skipsAfter, _ := m.SealedMmapEvictionStats()
+	if skipsAfter != skipsBefore+1 {
+		t.Fatalf("expected second comp read to skip pre-lock via retryAfter, skips %d -> %d", skipsBefore, skipsAfter)
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")
@@ -571,7 +631,7 @@ func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 		{name: "parallel_ReadAppend", parallel: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			m, segs := setupSealedThrashFixture(b, numSegs, recordsPerSeg, payloadBytes, capSegs)
+			m, segs, _ := setupSealedThrashFixture(b, numSegs, recordsPerSeg, payloadBytes, capSegs)
 			var dst []byte
 			// Warm one pass so every segment has been opened/faulted once.
 			for i := range segs {

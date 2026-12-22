@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -613,7 +612,7 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		}
 	}
 	if m != nil && !f.currentWritable.Load() && m.sealedMmapEvictCooldownEnabled.Load() &&
-		m.isSealedMmapEvictCooldownActive(f, time.Now()) {
+		m.isSealedMmapEvictCooldownActiveTry(f, m.sealedMmapClockNow()) {
 		m.sealedMmapCooldownSkips.Add(1)
 		return false
 	}
@@ -648,7 +647,7 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		}
 	}
 	if m != nil && !f.currentWritable.Load() && m.sealedMmapEvictCooldownEnabled.Load() &&
-		m.isSealedMmapEvictCooldownActive(f, time.Now()) {
+		m.isSealedMmapEvictCooldownActive(f, m.sealedMmapClockNow()) {
 		m.sealedMmapCooldownSkips.Add(1)
 		return false
 	}

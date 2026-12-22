@@ -2152,6 +2152,7 @@ type Manager struct {
 	sealedMmapEvictCooldowns       map[uint32]sealedMmapEvictCooldownEntry
 	sealedMmapEvictBucket          [2]sealedMmapEvictRateBucket // [0]=value, [1]=leaf
 	sealedMmapPendingReserve       [2]sealedMmapPendingReserve  // [0]=value, [1]=leaf; protected by m.mu
+	sealedMmapNow                  func() time.Time             // test-only clock hook; nil uses time.Now
 	sealedMmapEvictions            atomic.Uint64
 	sealedMmapMadviseCalls         atomic.Uint64
 	sealedMmapCooldownSkips        atomic.Uint64
@@ -4459,6 +4460,35 @@ func (m *Manager) SealedMmapEvictionStats() (evictions, madviseCalls, cooldownSk
 		m.sealedMmapRateLimited.Load()
 }
 
+func (m *Manager) sealedMmapClockNow() time.Time {
+	if m != nil && m.sealedMmapNow != nil {
+		return m.sealedMmapNow()
+	}
+	return time.Now()
+}
+
+// isSealedMmapEvictCooldownActiveTry is the nonblocking pre-lock bailout. If a
+// cooldown writer currently holds sealedMmapEvictMu, it conservatively returns
+// true so readers fall back to ReadAt without blocking.
+func (m *Manager) isSealedMmapEvictCooldownActiveTry(f *File, now time.Time) bool {
+	if m == nil || f == nil || !m.sealedMmapEvictCooldownEnabled.Load() {
+		return false
+	}
+	if !m.sealedMmapEvictMu.TryRLock() {
+		return true
+	}
+	entry, ok := m.sealedMmapEvictCooldowns[f.ID]
+	m.sealedMmapEvictMu.RUnlock()
+	if !ok || entry.file != f {
+		return false
+	}
+	countCap, bytesCap := f.sealedLazyMmapBudgetSnapshot()
+	if entry.countCap != countCap || entry.bytesCap != bytesCap {
+		return false
+	}
+	return now.Before(entry.blockedUntil) || now.Before(entry.retryAfter)
+}
+
 func (m *Manager) isSealedMmapEvictCooldownActive(f *File, now time.Time) bool {
 	if m == nil || f == nil || !m.sealedMmapEvictCooldownEnabled.Load() {
 		return false
@@ -4654,7 +4684,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	if target.currentWritable.Load() {
 		return true, sealedLazyMmapDenyNone
 	}
-	now := time.Now()
+	now := m.sealedMmapClockNow()
 	if m.isSealedMmapEvictCooldownActive(target, now) {
 		m.sealedMmapCooldownSkips.Add(1)
 		return false, sealedLazyMmapDenyNone
@@ -4802,9 +4832,21 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			})
 		}
 	}
+	deferByReserve := func() (bool, sealedLazyMmapDenyReason) {
+		wait := defaultSealedMmapEvictCooldown
+		if rem := activeRes.expiresAt.Sub(now); rem > 0 && rem < wait {
+			wait = rem
+		}
+		const minWait = 10 * time.Millisecond
+		if wait < minWait {
+			wait = minWait
+		}
+		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
+		return false, sealedLazyMmapDenyNone
+	}
 	if len(candidates) == 0 {
 		if activeRes != nil && activeRes.target != target {
-			return false, sealedLazyMmapDenyNone
+			return deferByReserve()
 		}
 		return false, reason
 	}
@@ -4843,7 +4885,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	}
 	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
 		if activeRes != nil && activeRes.target != target {
-			return false, sealedLazyMmapDenyNone
+			return deferByReserve()
 		}
 		return false, stillReason
 	}
@@ -4852,6 +4894,11 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		wait := bucket.deficitWait(now, need)
 		if wait <= 0 {
 			wait = time.Duration(math.Ceil(float64(time.Second) / defaultSealedMmapEvictRefillPerSec))
+		}
+		if res := &m.sealedMmapPendingReserve[bucketIdx]; res.target == target {
+			if nextExp := now.Add(wait + defaultSealedMmapReserveTTL); nextExp.After(res.expiresAt) {
+				res.expiresAt = nextExp
+			}
 		}
 		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
 		m.sealedMmapRateLimited.Add(1)
@@ -4912,7 +4959,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	}
 	if over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes); over {
 		if activeRes != nil && activeRes.target != target {
-			return false, sealedLazyMmapDenyNone
+			return deferByReserve()
 		}
 		return false, reason
 	}

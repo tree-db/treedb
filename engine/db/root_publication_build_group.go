@@ -702,6 +702,7 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 		prepareSnapshotReceipt:              group.prepareSnapshotReceiptLocked,
 		abortSnapshotReceipt:                group.snapshotCancel,
 		skipPrePublishFlush:                 true,
+		publishPrepareGuard:                 publishPrepareGuard,
 		skipConditionalRootConflict:         true,
 		maxEntryRevision:                    group.maxEntryRevision,
 		durablePublishLocked:                true,
@@ -720,6 +721,7 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 	if intent != nil {
 		commandOpts := commandWALFinalizeOptions(intent)
 		commandOpts.skipPrePublishFlush = opts.skipPrePublishFlush
+		commandOpts.publishPrepareGuard = opts.publishPrepareGuard
 		commandOpts.skipConditionalRootConflict = opts.skipConditionalRootConflict
 		commandOpts.maxEntryRevision = opts.maxEntryRevision
 		commandOpts.durablePublishLocked = opts.durablePublishLocked

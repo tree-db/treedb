@@ -127,7 +127,7 @@ func (db *DB) finalizeDependencySyncEvent(valueLogAppender ValueLogAppender) (du
 	return event, true, nil
 }
 
-func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepareGuard, error) {
+func (db *DB) acquireFinalizeCommitPrepareGuard() (*finalizeCommitPrepareGuard, error) {
 	if db == nil {
 		return nil, ErrClosed
 	}
@@ -137,13 +137,22 @@ func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepare
 	if err := db.commandWALPoisonedError(); err != nil {
 		return nil, err
 	}
-	idx := db.idx.Load()
-	if idx == nil {
+	if db.idx.Load() == nil {
 		return nil, errors.New("missing index")
 	}
-	valueLogAppender := db.currentValueLogAppender()
 	db.publishPrepareMu.RLock()
-	guard := &finalizeCommitPrepareGuard{db: db}
+	return &finalizeCommitPrepareGuard{db: db}, nil
+}
+
+func (db *DB) flushFinalizeCommitPrepareGuard(guard *finalizeCommitPrepareGuard, sync bool) error {
+	if db == nil || guard == nil || guard.db != db {
+		return errors.New("missing finalize commit prepare guard")
+	}
+	idx := db.idx.Load()
+	if idx == nil {
+		return errors.New("missing index")
+	}
+	valueLogAppender := db.currentValueLogAppender()
 	dependencySync := sync
 	if db.rootPublication != nil {
 		// Queued publication captures exact stable handles and owns the only
@@ -153,8 +162,19 @@ func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepare
 		dependencySync = false
 	}
 	if err := db.flushFinalizeCommitDurability(idx, valueLogAppender, dependencySync); err != nil {
+		return wrapFinalizeCommitError(err, true)
+	}
+	return nil
+}
+
+func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepareGuard, error) {
+	guard, err := db.acquireFinalizeCommitPrepareGuard()
+	if err != nil {
+		return nil, err
+	}
+	if err := db.flushFinalizeCommitPrepareGuard(guard, sync); err != nil {
 		guard.Release()
-		return nil, wrapFinalizeCommitError(err, true)
+		return nil, err
 	}
 	return guard, nil
 }

@@ -221,6 +221,18 @@ func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, plan LeafGene
 
 func (db *DB) publishOrdinaryLeafRelocation(ctx context.Context, snap *Snapshot, basis leafGenerationPackCopyBasis, rewrite *leafRefRewriteCtx, descriptors []vacuumCollectionRootDescriptor, rootIDs []uint64, pointers []page.LeafLogPtr) (post finalizeCommitPost, retErr error) {
 	db.writeMu.Lock()
+	// Acquire the builder token before publishPrepareMu.RLock so we never
+	// hold publishPrepareMu across Coordinator.AcquireBuilder waits.
+	var builder *rootpublication.BuilderToken
+	if db.rootPublication != nil {
+		var err error
+		builder, err = db.rootPublication.coordinator.AcquireBuilder(ctx)
+		if err != nil {
+			db.writeMu.Unlock()
+			return post, publicRootPublicationErrorV1(err)
+		}
+		defer builder.Release()
+	}
 	db.publishPrepareMu.RLock()
 	buildReleased := false
 	releaseBuild := func() {
@@ -231,15 +243,6 @@ func (db *DB) publishOrdinaryLeafRelocation(ctx context.Context, snap *Snapshot,
 		}
 	}
 	defer releaseBuild()
-	var builder *rootpublication.BuilderToken
-	if db.rootPublication != nil {
-		var err error
-		builder, err = db.rootPublication.coordinator.AcquireBuilder(ctx)
-		if err != nil {
-			return post, publicRootPublicationErrorV1(err)
-		}
-		defer builder.Release()
-	}
 	db.durablePublishMu.Lock()
 	durableReleased := false
 	retryCandidateRetained := false

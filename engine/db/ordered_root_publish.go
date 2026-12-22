@@ -3995,6 +3995,7 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 			true, optimisticVlogRefDelta, nil, nil,
 			finalizeCommitOptions{
 				skipPrePublishFlush:      true,
+				publishPrepareGuard:      publishPrepareGuard,
 				closeTeardownPinned:      true,
 				expectedBaseCommitSeq:    curSeq,
 				hasExpectedBaseCommitSeq: true,

@@ -1,0 +1,274 @@
+package db
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
+)
+
+func TestFinalizeCommitReleasesPublishPrepareBeforeCoordinatorWait(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var hookCalls int
+	var hookErr error
+	database.testBeforeAcceptedRootPublicationWaitHook = func(rootpublication.PhysicalSealReceipt) {
+		hookCalls++
+		if !database.publishPrepareMu.TryLock() {
+			hookErr = errors.New("publishPrepareMu was still held entering Coordinator wait")
+			return
+		}
+		database.publishPrepareMu.Unlock()
+	}
+	defer func() { database.testBeforeAcceptedRootPublicationWaitHook = nil }()
+
+	// 1. FlushStagedSystemOps -> finalizeCommitReleasingRootSerialization (exact G199 host185 path).
+	if err := database.StageSystemOps([]SystemKVOp{{Key: []byte("sys/dict/1"), Value: []byte("v1")}}, nil); err != nil {
+		t.Fatalf("StageSystemOps: %v", err)
+	}
+	if err := database.FlushStagedSystemOps(true); err != nil {
+		t.Fatalf("FlushStagedSystemOps: %v", err)
+	}
+	if hookCalls == 0 {
+		t.Fatal("expected testBeforeAcceptedRootPublicationWaitHook to run for FlushStagedSystemOps")
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+
+	// 2. Direct system-op commit (exact G4444 path).
+	prev := hookCalls
+	if _, _, _, _, _, err := database.applySystemOpsDirectWithCommitSeqGuard(
+		[]SystemKVOp{{Key: []byte("sys/direct/1"), Value: []byte("v2")}},
+		true, false, 0, 0, nil, nil, false,
+	); err != nil {
+		t.Fatalf("applySystemOpsDirectWithCommitSeqGuard: %v", err)
+	}
+	if hookCalls <= prev {
+		t.Fatal("expected testBeforeAcceptedRootPublicationWaitHook to run for applySystemOpsDirectWithCommitSeqGuard")
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+
+	// 3. Batch WriteSync (batch.go optimistic / serialized publishPrepareGuard paths).
+	prev = hookCalls
+	b := database.NewPhysicalBatch().(*Batch)
+	if err := b.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Batch.Set: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("Batch.WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Batch.Close: %v", err)
+	}
+	if hookCalls <= prev {
+		t.Fatal("expected testBeforeAcceptedRootPublicationWaitHook to run for Batch.WriteSync")
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+}
+
+// Reproduces the host185 4-goroutine interleaving (#957):
+//   - G1: FlushStagedSystemOps paused at Coordinator wait (testBeforeAcceptedRootPublicationWaitHook)
+//   - G2: MarkValueLogZombie -> valueLogGC taking publishPrepareMu.Lock
+//   - G3: concurrent applySystemOpsDirectWithCommitSeqGuard (finalizeCommitReleasingRootSerialization)
+//   - G4: Coordinator.run publishing the seal (needs durablePublishMu.Lock)
+//
+// Before the fix, G1 held publishPrepareMu.RLock across Coordinator wait,
+// blocking G2 on publishPrepareMu.Lock, which blocked G3's RLock while G3 held
+// durablePublishMu.Lock, which blocked Coordinator.run and deadlocked all four.
+func TestFinalizeCommitAndMarkValueLogZombieNoDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Seed an unreferenced value-log segment so MarkValueLogZombie enters
+	// valueLogGC and acquires publishPrepareMu.Lock.
+	zombieID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zombiePath := filepath.Join(ValueLogDirPath(dir), fmt.Sprintf("value-l0-%06d.log", 1))
+	w, err := valuelog.NewWriter(zombiePath, zombieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(0, nil, 1, []byte("unreferenced zombie payload")); err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	registerTestValueLogProducer(t, dir, zombiePath, zombieID)
+
+	if err := database.StageSystemOps([]SystemKVOp{{Key: []byte("sys/dict/deadlock"), Value: []byte("v1")}}, nil); err != nil {
+		t.Fatalf("StageSystemOps: %v", err)
+	}
+
+	g1Waiting := make(chan struct{})
+	releaseG1 := make(chan struct{})
+	var g1HookOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseG1) }) }
+	defer release()
+
+	database.testBeforeAcceptedRootPublicationWaitHook = func(rootpublication.PhysicalSealReceipt) {
+		g1HookOnce.Do(func() {
+			close(g1Waiting)
+			<-releaseG1
+		})
+	}
+	defer func() { database.testBeforeAcceptedRootPublicationWaitHook = nil }()
+
+	g1Done := make(chan error, 1)
+	go func() {
+		g1Done <- database.FlushStagedSystemOps(true)
+	}()
+
+	select {
+	case <-g1Waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushStagedSystemOps did not reach Coordinator wait hook")
+	}
+
+	// While G1 is paused waiting on Coordinator, G2 (MarkValueLogZombie) must be
+	// able to acquire publishPrepareMu.Lock and complete without waiting for G1.
+	g2Done := make(chan error, 1)
+	go func() {
+		g2Done <- database.MarkValueLogZombie(zombieID)
+	}()
+
+	// Also fire G3 concurrently (same path as G4444 in the host185 dump).
+	g3Done := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, err := database.applySystemOpsDirectWithCommitSeqGuard(
+			[]SystemKVOp{{Key: []byte("sys/concurrent/1"), Value: []byte("v2")}},
+			true, false, 0, 0, nil, nil, false,
+		)
+		g3Done <- err
+	}()
+
+	select {
+	case err := <-g2Done:
+		if err != nil {
+			t.Fatalf("MarkValueLogZombie failed while G1 waited on Coordinator: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("MarkValueLogZombie deadlocked/blocked while G1 waited on Coordinator")
+	}
+
+	release()
+
+	select {
+	case err := <-g1Done:
+		if err != nil {
+			t.Fatalf("FlushStagedSystemOps: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushStagedSystemOps did not complete after release")
+	}
+
+	select {
+	case err := <-g3Done:
+		if err != nil {
+			t.Fatalf("applySystemOpsDirectWithCommitSeqGuard: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not complete after release")
+	}
+}
+
+// Verifies that finalizeCommitReleasingRootSerialization acquires
+// publishPrepareMu.RLock BEFORE durablePublishMu.Lock so a blocked writer
+// waiting on writer-preferring valueLogGC never holds durablePublishMu.
+func TestFinalizeCommitAcquiresPublishPrepareBeforeDurablePublish(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	database.testBeforeFinalizeCommitHook = func() {
+		enteredOnce.Do(func() { close(entered) })
+	}
+	defer func() { database.testBeforeFinalizeCommitHook = nil }()
+
+	// Hold publishPrepareMu exclusively (as valueLogGC does at vlog_gc.go:489).
+	database.publishPrepareMu.Lock()
+	publishHeld := true
+	defer func() {
+		if publishHeld {
+			database.publishPrepareMu.Unlock()
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, err := database.applySystemOpsDirectWithCommitSeqGuard(
+			[]SystemKVOp{{Key: []byte("sys/order/1"), Value: []byte("v1")}},
+			true, false, 0, 0, nil, nil, false,
+		)
+		done <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not reach finalizeCommitReleasingRootSerialization")
+	}
+
+	// Give the goroutine a brief moment to block on publishPrepareMu.RLock.
+	time.Sleep(25 * time.Millisecond)
+
+	// Coordinator.run must still be able to acquire durablePublishMu.Lock while
+	// the writer is blocked on publishPrepareMu.RLock.
+	if !database.durablePublishMu.TryLock() {
+		t.Fatal("finalizeCommitReleasingRootSerialization held durablePublishMu while waiting for publishPrepareMu.RLock")
+	}
+	database.durablePublishMu.Unlock()
+
+	publishHeld = false
+	database.publishPrepareMu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("applySystemOpsDirectWithCommitSeqGuard: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not finish after releasing publishPrepareMu")
+	}
+}

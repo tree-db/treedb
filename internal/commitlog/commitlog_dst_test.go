@@ -804,9 +804,11 @@ func verifyCommandsUpTo(w *dst.World, path string, want []CommandEnvelope) error
 // through w.world.FS() when w.dstFile != nil instead of touching the host OS.
 func TestCommitLog_DST_RotateTo(t *testing.T) {
 	const nestedDir = "wal/nested"
+	const altDir = "wal/alt"
 	const seg1Path = "wal/nested/commit-000001.log"
 	const seg2Path = "wal/nested/commit-000002.log"
 	const seg3Path = "wal/nested/commit-000003.log"
+	const seg4Path = "wal/alt/commit-000004.log"
 	closedDir := t.TempDir()
 	opts := dsttest.Options{
 		Seeds:  20,
@@ -830,10 +832,14 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 
 			switch cur {
 			case 0:
-				// Phase 0: create two-level dir with strict parent dir syncs,
+				// Phase 0: create two-level dir + already-durable altDir with strict parent dir syncs,
 				// write b1, synchronous RotateTo(seg2), power off.
 				if err := w.FS().MkdirAll(nestedDir, 0o700); err != nil {
-					h.Failf("mkdir: %v", err)
+					h.Failf("mkdir nested: %v", err)
+					return
+				}
+				if err := w.FS().MkdirAll(altDir, 0o700); err != nil {
+					h.Failf("mkdir alt: %v", err)
 					return
 				}
 				if err := dst.SyncDir(w.FS(), "."); err != nil {
@@ -870,7 +876,9 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 
 			case 1:
 				// Phase 1: verify b1 and seg2 directory entry survived power loss,
-				// then write b2, Sync, relaxed RotateToWithSync(seg3, false), write b3, Sync, power off.
+				// then write b2, Sync, relaxed RotateToWithSync(seg3, false), write b3,
+				// and synchronously RotateTo(seg4) in a DIFFERENT already-durable parent dir
+				// WITHOUT calling Sync first. Power off immediately.
 				if _, err := w.FS().Stat(seg2Path); err != nil {
 					h.Failf("seg2 missing after sync RotateTo power loss: %v", err)
 					return
@@ -916,9 +924,11 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 					h.Failf("append b3: %v", err)
 					return
 				}
-				if err := wr.Sync(); err != nil {
+				// Cross-directory synchronous RotateTo without prior Sync must flush
+				// seg3's deferred parent dir sync and b3 before installing seg4.
+				if err := wr.RotateTo(seg4Path); err != nil {
 					_ = wr.Close()
-					h.Failf("Sync seg3: %v", err)
+					h.Failf("cross-dir RotateTo seg4: %v", err)
 					return
 				}
 				if err := wr.Close(); err != nil {
@@ -940,7 +950,11 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 				host.PowerOff()
 
 			case 2:
-				// Phase 2: verify all 3 segments survived power loss intact byte-for-byte.
+				// Phase 2: verify seg1/seg2/seg3 batches AND seg4 entry survived power loss.
+				if _, err := w.FS().Stat(seg4Path); err != nil {
+					h.Failf("seg4 missing after cross-dir sync RotateTo power loss: %v", err)
+					return
+				}
 				for _, tc := range []struct {
 					path string
 					want []Record

@@ -4211,16 +4211,24 @@ func (db *DB) reserveLeafLogAppendSequenceWithRecycle(floor uint32) (seq int, fr
 			return 0, false, false, err
 		}
 		if db.seqRecycler != nil && db.seqRecycler.InFastTrackGuard(uint32(leafLogLaneID), next) {
-			if !db.seqRecycler.Claim(uint32(leafLogLaneID), next) {
-				if db.seqRecycler.IsWrapped(uint32(leafLogLaneID)) || db.leafLogAppendSeq.Load() != cur {
-					continue
-				}
-				return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
-			}
-			if db.leafLogAppendSeq.CompareAndSwap(cur, next) {
+			claimed, routeToReserve := db.seqRecycler.ClaimAndAdvance(uint32(leafLogLaneID), &db.leafLogAppendSeq, cur, next)
+			if claimed {
 				return int(next), true, false, nil
 			}
-			db.seqRecycler.Release(uint32(leafLogLaneID), next)
+			if routeToReserve && !db.seqRecycler.IsWrapped(uint32(leafLogLaneID)) {
+				recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(leafLogLaneID), base)
+				if recErr != nil {
+					if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+						return 0, false, false, fmt.Errorf("cachingdb: leaf log sequence space exhausted")
+					}
+					return 0, false, false, recErr
+				}
+				if wrapped {
+					db.leafLogSeqWrapped.Store(true)
+				}
+				db.noteRecycledLeafLogSeq(recSeq)
+				return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(leafLogLaneID)), nil
+			}
 			continue
 		}
 		if db.leafLogAppendSeq.CompareAndSwap(cur, next) {

@@ -1004,6 +1004,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		var removeErr error
 		if stagingDir != "" && !errors.Is(rewriteErr, ErrRecoveryRequired) {
 			removeErr = removeLeafGenerationPackStagingDirFn(stagingDir)
+			if removeErr == nil && rewriteErr != nil {
+				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
+			}
 		}
 		rewriteStats.ApplyStages.CleanupTimeNanos += time.Since(cleanupStarted).Nanoseconds()
 		stats.CopyTimeNanos += rewriteStats.CopyTimeNanos

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -282,4 +283,66 @@ func TestCachingDB_NativeRootFastPathGuardPreventsDuplicateBeforeCreate(t *testi
 	}
 	db.seqRecycler.Release(laneID, uint32(seqB))
 	db.seqRecycler.Release(laneID, uint32(seqC))
+}
+
+func TestCachingDB_NativeRootConcurrentClaimAndAdvanceNoSpuriousExhaustion(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+		FlushThreshold:           1 << 16,
+		ForceValueLogPointers:    true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(2)
+	laneID := uint32(db.nativeRootValueLogAppendLanes[0].id)
+	const total = 64
+	db.seqRecycler.SetBounds(total, total)
+	db.nativeRootValueLogAppendSeq.Store(0)
+
+	const workers = 8
+	const perWorker = total / workers
+	seqs := make(chan int, total)
+	errs := make(chan error, total)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				seq, _, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+				if err != nil {
+					errs <- err
+					return
+				}
+				seqs <- seq
+			}
+		}()
+	}
+	wg.Wait()
+	close(seqs)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("unexpected exhaustion/error during concurrent ClaimAndAdvance: %v", err)
+	}
+	seen := make(map[int]struct{}, total)
+	for seq := range seqs {
+		if _, dup := seen[seq]; dup {
+			t.Fatalf("duplicate seq=%d", seq)
+		}
+		seen[seq] = struct{}{}
+		db.seqRecycler.Release(laneID, uint32(seq))
+	}
+	if len(seen) != total {
+		t.Fatalf("got %d unique seqs want %d", len(seen), total)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -236,7 +237,137 @@ func TestRecycleRewriteLaneSeq_AllowsCeilingWhenOnlyFreeID(t *testing.T) {
 	if !ok || gotLane != 253 || gotSeq != maxSeq {
 		t.Fatalf("recycleRewriteLaneSeq=(lane=%d, seq=%d, ok=%v), want (253, %d, true)", gotLane, gotSeq, ok, maxSeq)
 	}
+	if !r.IsWrapped(gotLane) {
+		t.Fatalf("expected lane %d marked wrapped after recycling ceiling seq %d", gotLane, gotSeq)
+	}
 	r.Release(gotLane, gotSeq)
+}
+
+func TestRecycleRewriteLaneSeq_NextRotateStaysOnRecycler(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	r := d.ValueLogSeqRecycler()
+	r.SetBounds(4, 4)
+
+	for l := uint32(0); l < 253; l++ {
+		d.valueLogManager.SetReservedRewriteLane(l, true)
+	}
+	// Occupy seq 2 and 4; leave seq 1 and 3 free.
+	for _, seq := range []uint32{2, 4} {
+		p := filepath.Join(layout.valueVLogDir, "value-l253-00000"+string(rune('0'+seq))+".log")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := newRewriteWriter(layout.valueVLogDir, 253, valuelog.MaxSegmentSeq, 1<<20, d.valueLogIdentityPins)
+	w.seqRecycler = r
+	w.laneRecycle = d.recycleRewriteLaneSeq
+	w.laneOverflow = func(map[uint32]struct{}) (uint32, uint32, bool, error) { return 0, 0, false, nil }
+	defer func() { _ = w.Close() }()
+
+	// First rotate recycles seq 1 (and must mark lane 253 wrapped).
+	if err := w.rotate(); err != nil {
+		t.Fatalf("first rotate: %v", err)
+	}
+	if w.lane != 253 || w.seq != 1 {
+		t.Fatalf("first rotate got (lane=%d, seq=%d), want (253, 1)", w.lane, w.seq)
+	}
+	// Second rotate must stay on the recycler and skip occupied seq 2 -> seq 3!
+	if err := w.rotate(); err != nil {
+		t.Fatalf("second rotate: %v", err)
+	}
+	if w.lane != 253 || w.seq != 3 {
+		t.Fatalf("second rotate got (lane=%d, seq=%d), want (253, 3) skipping occupied 2", w.lane, w.seq)
+	}
+}
+
+func TestCleanupRewriteCreatedSegments_ClearsRecycledLeafMarker(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir, IndexOuterLeavesInValueLog: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	fileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := page.ValueLogSegmentID(fileID)
+	d.NoteRecycledLeafLogFileID(fileID)
+	if !d.isRecycledLeafRawFileID(rawID) {
+		t.Fatal("expected recycled marker set")
+	}
+
+	segPath := valuelog.SegmentPath(layout.leafVLogDir, fileID)
+	if err := os.WriteFile(segPath, []byte("unpublished"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.cleanupRewriteCreatedSegments([]rewriteCreatedSegment{{path: segPath, fileID: fileID}}); err != nil {
+		t.Fatalf("cleanupRewriteCreatedSegments: %v", err)
+	}
+	if d.isRecycledLeafRawFileID(rawID) {
+		t.Fatal("expected recycled leaf marker cleared after segment removal")
+	}
+}
+
+func TestLeafLogSeqAllocator_ConcurrentClaimAndAdvanceNoSpuriousExhaustion(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir, IndexOuterLeavesInValueLog: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	r := d.ValueLogSeqRecycler()
+	const total = 64
+	r.SetBounds(total, total)
+	alloc := newLeafLogSeqAllocatorWithRecycler(0, r, d.noteRecycledLeafRawFileID, d.forgetRecycledLeafRawFileID)
+
+	const workers = 8
+	const perWorker = total / workers
+	seqs := make(chan uint32, total)
+	errs := make(chan error, total)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				seq, err := alloc.ReserveLeafPageLogSequence(0)
+				if err != nil {
+					errs <- err
+					return
+				}
+				seqs <- seq
+			}
+		}()
+	}
+	wg.Wait()
+	close(seqs)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("unexpected exhaustion/error during concurrent ClaimAndAdvance: %v", err)
+	}
+	seen := make(map[uint32]struct{}, total)
+	for seq := range seqs {
+		if _, dup := seen[seq]; dup {
+			t.Fatalf("duplicate seq=%d", seq)
+		}
+		seen[seq] = struct{}{}
+		alloc.ReleaseLeafPageLogSequence(seq)
+	}
+	if len(seen) != total {
+		t.Fatalf("got %d unique seqs want %d", len(seen), total)
+	}
 }
 
 func TestLeafLogSeqAllocator_AbortedCreationClearsRecycledMarker(t *testing.T) {

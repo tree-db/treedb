@@ -1,6 +1,9 @@
 package db
 
 import (
+	"os"
+	"path/filepath"
+
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
@@ -123,6 +126,32 @@ func (db *DB) ForgetRecycledLeafLogFileID(fileID uint32) {
 	db.forgetRecycledLeafRawFileID(rawFileID)
 }
 
+func (db *DB) forgetRecycledLeafIfAbsent(leafDir string, segments []rewriteCreatedSegment) {
+	if db == nil || len(segments) == 0 {
+		return
+	}
+	for _, seg := range segments {
+		if seg.fileID == 0 {
+			continue
+		}
+		rawFileID := page.ValueLogSegmentID(seg.fileID)
+		l, seq := valuelog.DecodeSegmentID(rawFileID)
+		if l != rewriteLeafLogLaneID || seq == 0 {
+			continue
+		}
+		destPath := filepath.Join(leafDir, filepath.Base(seg.path))
+		if seg.path == "" || leafDir == "" {
+			destPath = leafGenerationFallbackPath(db.dir, seg.fileID)
+		}
+		if destPath != "" {
+			if _, statErr := os.Lstat(destPath); !os.IsNotExist(statErr) {
+				continue
+			}
+		}
+		db.forgetRecycledLeafRawFileID(rawFileID)
+	}
+}
+
 func (db *DB) recycleRewriteLaneSeq(exhausted map[uint32]struct{}) (lane uint32, seq uint32, ok bool, err error) {
 	if db == nil || db.valueLogSeqRecycler == nil {
 		return 0, 0, false, nil
@@ -144,8 +173,11 @@ func (db *DB) recycleRewriteLaneSeq(exhausted map[uint32]struct{}) (lane uint32,
 				// Pass cur=0 so the ceiling sequence itself remains recyclable
 				// when genuinely free; active/live sequences on lane l are
 				// already excluded by disk, manager, and writer occupancy sources.
+				// MarkWrapped explicitly so subsequent rotations on lane l stay
+				// on the recycler rather than attempting blind reusedSeq+1.
 				candSeq, _, recErr := db.valueLogSeqRecycler.Reserve(l, 0)
 				if recErr == nil {
+					db.valueLogSeqRecycler.MarkWrapped(l)
 					return l, candSeq, true, nil
 				}
 				if recErr != valuelog.ErrSegmentIDRange {

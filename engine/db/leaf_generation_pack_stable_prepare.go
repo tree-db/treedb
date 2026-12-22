@@ -757,7 +757,13 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 			cleanupErr = errors.Join(cleanupErr, writer.Close())
 		}
 		if stagingRoot != "" && !retainedForRecovery {
-			cleanupErr = errors.Join(cleanupErr, removeLeafGenerationPackStagingDirFn(stagingRoot))
+			rmErr := removeLeafGenerationPackStagingDirFn(stagingRoot)
+			cleanupErr = errors.Join(cleanupErr, rmErr)
+			if rmErr == nil && retErr != nil && writer != nil {
+				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
+			}
+		} else if !retainedForRecovery && retErr != nil && writer != nil {
+			db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 		}
 		if retErr != nil || cleanupErr != nil {
 			if closure != nil {

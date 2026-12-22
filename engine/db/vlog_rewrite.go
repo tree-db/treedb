@@ -11521,7 +11521,19 @@ func cleanupUnpublishedRewriteWriterWithRegistered(w *rewriteWriter, mgr *valuel
 				// removal refuses (e.g. pinned or identity conflict).
 				skipRemove[filepath.Clean(prev.path)] = struct{}{}
 			}
-			removeErr = joinNonNilErrors(removeErr, mgr.RemoveSegmentExpectedIdentity(prev.fileID, prev.identity))
+			prevErr := mgr.RemoveSegmentExpectedIdentity(prev.fileID, prev.identity)
+			removeErr = joinNonNilErrors(removeErr, prevErr)
+			if prevErr == nil && w != nil && w.onAbortedLeaf != nil {
+				if prev.path == "" {
+					if rawID := page.ValueLogSegmentID(prev.fileID); rawID != 0 {
+						w.onAbortedLeaf(rawID)
+					}
+				} else if _, statErr := os.Lstat(prev.path); os.IsNotExist(statErr) {
+					if rawID := page.ValueLogSegmentID(prev.fileID); rawID != 0 {
+						w.onAbortedLeaf(rawID)
+					}
+				}
+			}
 		}
 	}
 	return joinNonNilErrors(joinOriginalWriterCleanup(cleanupErr, cleanupUnpublishedRewriteWriterExcluding(w, skipRemove)), removeErr)

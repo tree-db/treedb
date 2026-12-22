@@ -175,6 +175,16 @@ func (r *SeqRecycler) IsWrapped(lane uint32) bool {
 	return (word & (1 << (lane % 64))) != 0
 }
 
+// MarkWrapped transitions lane into wrap/recycle allocation mode so callers
+// continue routing subsequent allocations through Reserve rather than blind
+// monotonic cur+1.
+func (r *SeqRecycler) MarkWrapped(lane uint32) {
+	if r == nil {
+		return
+	}
+	r.markWrapped(lane)
+}
+
 func (r *SeqRecycler) markWrapped(lane uint32) {
 	if lane >= 256 {
 		return
@@ -220,17 +230,25 @@ func (r *SeqRecycler) InFastTrackGuard(lane, next uint32) bool {
 	return r.IsWrapped(lane) || next >= r.FastTrackThreshold()
 }
 
-// Claim atomically records a monotonic candidate seq in inFlight[lane] if lane
-// has not yet wrapped and seq is not already in-flight. Callers that succeed
-// must Release(lane, seq) once the file is created/registered or abandoned.
-func (r *SeqRecycler) Claim(lane, seq uint32) bool {
-	if r == nil || seq == 0 || lane > maxLaneID {
-		return false
+// ClaimAndAdvance atomically verifies !IsWrapped(lane) and cursor == expected,
+// ensures next is not already in-flight on lane, advances cursor to next, and
+// records next in inFlight[lane] under r.mu.
+//
+// When claimed is true, the caller owns next and must Release(lane, next) once
+// the segment file is created/registered or abandoned. When routeToReserve is
+// true, the lane has wrapped or next is already reserved in-flight, so the
+// caller should route through Reserve rather than returning exhaustion.
+func (r *SeqRecycler) ClaimAndAdvance(lane uint32, cursor *atomic.Uint32, expected, next uint32) (claimed bool, routeToReserve bool) {
+	if r == nil || cursor == nil || next == 0 || lane > maxLaneID {
+		return false, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.IsWrapped(lane) {
-		return false
+		return false, true
+	}
+	if cursor.Load() != expected {
+		return false, false
 	}
 	if r.inFlight == nil {
 		r.inFlight = make(map[uint32]map[uint32]struct{})
@@ -238,11 +256,14 @@ func (r *SeqRecycler) Claim(lane, seq uint32) bool {
 	if r.inFlight[lane] == nil {
 		r.inFlight[lane] = make(map[uint32]struct{})
 	}
-	if _, busy := r.inFlight[lane][seq]; busy {
-		return false
+	if _, busy := r.inFlight[lane][next]; busy {
+		return false, true
 	}
-	r.inFlight[lane][seq] = struct{}{}
-	return true
+	if !cursor.CompareAndSwap(expected, next) {
+		return false, false
+	}
+	r.inFlight[lane][next] = struct{}{}
+	return true, false
 }
 
 // ShouldRecycle reports whether allocations on lane with monotonic cursor cur

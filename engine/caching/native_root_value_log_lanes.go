@@ -220,16 +220,23 @@ func (db *DB) nextNativeRootValueLogAppendSeqWithRecycle() (seq int, fromRecycle
 			return 0, false, false, err
 		}
 		if db.seqRecycler != nil && db.seqRecycler.InFastTrackGuard(uint32(laneID), next) {
-			if !db.seqRecycler.Claim(uint32(laneID), next) {
-				if db.seqRecycler.IsWrapped(uint32(laneID)) || db.nativeRootValueLogAppendSeq.Load() != cur {
-					continue
-				}
-				return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
-			}
-			if db.nativeRootValueLogAppendSeq.CompareAndSwap(cur, next) {
+			claimed, routeToReserve := db.seqRecycler.ClaimAndAdvance(uint32(laneID), &db.nativeRootValueLogAppendSeq, cur, next)
+			if claimed {
 				return int(next), true, false, nil
 			}
-			db.seqRecycler.Release(uint32(laneID), next)
+			if routeToReserve && !db.seqRecycler.IsWrapped(uint32(laneID)) {
+				recSeq, wrapped, recErr := db.seqRecycler.Reserve(uint32(laneID), cur)
+				if recErr != nil {
+					if errors.Is(recErr, valuelog.ErrSegmentIDRange) {
+						return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+					}
+					return 0, false, false, recErr
+				}
+				if wrapped {
+					db.nativeRootValueLogSeqWrapped.Store(true)
+				}
+				return int(recSeq), true, wrapped || db.seqRecycler.IsWrapped(uint32(laneID)), nil
+			}
 			continue
 		}
 		if db.nativeRootValueLogAppendSeq.CompareAndSwap(cur, next) {

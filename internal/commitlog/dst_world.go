@@ -98,6 +98,10 @@ func openReaderWithWorld(path string, opts Options) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := rejectWorldFixedWALMagic(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	r := &Reader{
 		input:          f,
 		dstFile:        f,

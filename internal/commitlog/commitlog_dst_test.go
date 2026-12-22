@@ -1099,3 +1099,85 @@ func TestCommitLog_DST_CompressedEncryptedRoundTrip(t *testing.T) {
 		})
 	})
 }
+
+// Regression test for PR #922: both openWriterWithWorld and openReaderWithWorld
+// must reject fixed-container WAL magic values (V3 and V4).
+func TestCommitLog_DST_RejectsFixedWALMagic(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 2}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			for _, tc := range []struct {
+				name  string
+				magic [8]byte
+			}{
+				{"v3", fixedWALMagic},
+				{"v4", fixedWALMagicV4},
+			} {
+				p := fmt.Sprintf("wal/fixed-%s.log", tc.name)
+				if err := dst.WriteFile(w.FS(), p, tc.magic[:], 0o600); err != nil {
+					h.Failf("write %s: %v", tc.name, err)
+					return
+				}
+				if wr, err := NewWriterWithOptions(p, Options{World: w}); err == nil {
+					_ = wr.Close()
+					h.Failf("NewWriterWithOptions accepted fixed WAL %s magic", tc.name)
+					return
+				}
+				if r, err := NewReaderWithOptions(p, Options{World: w}); err == nil {
+					_ = r.Close()
+					h.Failf("NewReaderWithOptions accepted fixed WAL %s magic", tc.name)
+					return
+				}
+			}
+			h.Mark("fixed WAL v3/v4 magic rejected")
+		})
+	})
+}
+
+type failSyncDSTFile struct {
+	dst.File
+	err error
+}
+
+func (f *failSyncDSTFile) Sync() error { return f.err }
+
+// Regression test for PR #922: Writer.Sync must propagate an error returned by
+// the underlying simulated file's Sync instead of returning nil.
+func TestCommitLog_DST_SyncPropagatesFileError(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 2}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{World: w})
+			if err != nil {
+				h.Failf("open writer: %v", err)
+				return
+			}
+			sentinel := errors.New("sentinel sync failure")
+			faulty := &failSyncDSTFile{File: wr.dstFile, err: sentinel}
+			wr.dstFile = faulty
+			wr.fileSink.dstFile = faulty
+			defer func() {
+				wr.dstFile = faulty.File
+				wr.fileSink.dstFile = faulty.File
+				_ = wr.Close()
+			}()
+
+			batch := makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
+			if err := wr.AppendBatch(batch.records); err != nil {
+				h.Failf("append: %v", err)
+				return
+			}
+			if syncErr := wr.Sync(); !errors.Is(syncErr, sentinel) {
+				h.Failf("Writer.Sync() = %v, want sentinel %v", syncErr, sentinel)
+				return
+			}
+			h.Mark("sync sentinel error propagated")
+		})
+	})
+}

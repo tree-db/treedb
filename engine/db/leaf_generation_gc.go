@@ -513,6 +513,9 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	if len(detachedSealedRawFileIDs) > 0 {
 		db.demoteSealedLeafLogCurrentWritable(detachedSealedRawFileIDs, currentFileIDs)
 	}
+	if !dryRun && detachSealedCurrentWriters {
+		db.reconcileSealedLeafLogCurrentWritable(currentFileIDs)
+	}
 	// Optimistic root publishers also replace the manifest under db.mu.
 	db.mu.RLock()
 	// These are the decision builder's unconditional retention cases. They

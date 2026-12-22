@@ -68,21 +68,21 @@ func TestLeafGenerationSealedCount_TracksLifecycleAndReopen(t *testing.T) {
 		}
 	}()
 
-	sealed, detachedVersion, err := database.sealCompactStorageCurrentLeafGenerationWithVersion(nil)
+	sealed, detachedStamp, err := database.sealCompactStorageCurrentLeafGenerationWithStamp(nil)
 	if err != nil {
 		close(stop)
 		wg.Wait()
-		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithVersion: %v", err)
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithStamp: %v", err)
 	}
 	if !sealed {
 		close(stop)
 		wg.Wait()
 		t.Fatalf("expected current generation to seal")
 	}
-	if detachedVersion == 0 {
+	if !detachedStamp.valid || detachedStamp.leafGenerationStateVersion == 0 {
 		close(stop)
 		wg.Wait()
-		t.Fatalf("expected non-zero detached state version")
+		t.Fatalf("expected valid non-zero detached stamp, got %+v", detachedStamp)
 	}
 	if got := assertMatchesDebt("after seal"); got != 3 {
 		close(stop)
@@ -224,27 +224,38 @@ func TestDetachCompactStorageSealedLeafWriters_NoCloneAndSkipsNonActive(t *testi
 	writeLeafGenerationKeys(t, database, "det", 256, 'b')
 	// Seal current generation so gen1 and gen2 are both sealed, and no active
 	// segment is sealed.
-	sealed, v1, err := database.sealCompactStorageCurrentLeafGenerationWithVersion(nil)
+	sealed, s1, err := database.sealCompactStorageCurrentLeafGenerationWithStamp(nil)
 	if err != nil {
-		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithVersion: %v", err)
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithStamp: %v", err)
 	}
-	if !sealed || v1 == 0 {
-		t.Fatalf("expected sealed=true v1>0, got sealed=%v v1=%d", sealed, v1)
+	if !sealed || !s1.valid || s1.leafGenerationStateVersion == 0 {
+		t.Fatalf("expected sealed=true valid stamp, got sealed=%v stamp=%+v", sealed, s1)
 	}
 
 	wrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
 	database.SetLeafPageLog(wrapper)
 
+	// Replacing the leaf writer producer via SetLeafPageLog must invalidate the
+	// detach stamp even when LeafGenerationStateVersion is unchanged.
+	sAfterSet := database.currentLeafDetachStamp()
+	if sAfterSet == s1 {
+		t.Fatalf("expected SetLeafPageLog to invalidate detach stamp: before=%+v after=%+v", s1, sAfterSet)
+	}
+	if sAfterSet.leafGenerationStateVersion != s1.leafGenerationStateVersion {
+		t.Fatalf("expected LeafGenerationStateVersion unchanged across SetLeafPageLog: before=%d after=%d",
+			s1.leafGenerationStateVersion, sAfterSet.leafGenerationStateVersion)
+	}
+
 	// No active sealed writer -> must return false without invoking DetachSealedLeafPageLogSegments.
-	detached, v2, err := database.detachCompactStorageSealedLeafWritersWithVersion()
+	detached, s2, err := database.detachCompactStorageSealedLeafWritersWithStamp()
 	if err != nil {
-		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (clean): %v", err)
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithStamp (clean): %v", err)
 	}
 	if detached {
 		t.Fatalf("expected detached=false when no active writer is sealed")
 	}
-	if v2 != v1 {
-		t.Fatalf("expected unchanged version %d, got %d", v1, v2)
+	if s2 != sAfterSet {
+		t.Fatalf("expected unchanged stamp %+v, got %+v", sAfterSet, s2)
 	}
 	if got := wrapper.detachCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 detach calls when no sealed writer active, got %d", got)
@@ -254,9 +265,9 @@ func TestDetachCompactStorageSealedLeafWriters_NoCloneAndSkipsNonActive(t *testi
 	wrapper.mu.Lock()
 	wrapper.extra = []LeafPageLogSegment{{Path: path1, FileID: fileID1}}
 	wrapper.mu.Unlock()
-	detached, _, err = database.detachCompactStorageSealedLeafWritersWithVersion()
+	detached, _, err = database.detachCompactStorageSealedLeafWritersWithStamp()
 	if err != nil {
-		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (active sealed): %v", err)
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithStamp (active sealed): %v", err)
 	}
 	if !detached {
 		t.Fatalf("expected detached=true when active writer pointed at sealed raw1=%d", raw1)
@@ -273,9 +284,9 @@ func TestDetachCompactStorageSealedLeafWriters_NoCloneAndSkipsNonActive(t *testi
 	}
 
 	// Repeating detach after cleanup must not invoke DetachSealedLeafPageLogSegments again.
-	detached, _, err = database.detachCompactStorageSealedLeafWritersWithVersion()
+	detached, _, err = database.detachCompactStorageSealedLeafWritersWithStamp()
 	if err != nil {
-		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (repeat): %v", err)
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithStamp (repeat): %v", err)
 	}
 	if detached || wrapper.detachCalls.Load() != 1 {
 		t.Fatalf("expected no-op on repeat detach, detached=%v calls=%d", detached, wrapper.detachCalls.Load())
@@ -316,6 +327,54 @@ func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing
 	t.Logf("detachCalls=%d currentCalls=%d sealedCount=%d", wrapper.detachCalls.Load(), wrapper.currentCalls.Load(), database.LeafGenerationSealedCount())
 	if got := wrapper.detachCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 detach call (during initial seal), got %d", got)
+	}
+}
+
+func TestLeafGenerationGC_ReconcilesAlreadyDetachedWritableFlag(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "rec", 256, 'a')
+	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "rec", 256, 'b')
+	_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+
+	// Simulate an interrupted prior detach: fileID1 is already sealed in the
+	// manifest and no longer reported as an active writer, yet valueLogManager
+	// still tracks it as current-writable.
+	if err := database.valueLogManager.PromoteCurrentWritable(fileID1); err != nil {
+		t.Fatalf("PromoteCurrentWritable(fileID1): %v", err)
+	}
+	isWritable := func(target uint32) bool {
+		for _, id := range database.valueLogManager.CurrentWritableFileIDs() {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !isWritable(fileID1) {
+		t.Fatalf("precondition: expected fileID1=%d marked writable", fileID1)
+	}
+
+	wrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
+	database.SetLeafPageLog(wrapper)
+
+	if _, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
+		DetachSealedCurrentWriters: true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	if isWritable(fileID1) {
+		t.Fatalf("expected stale writable flag on already-detached sealed fileID1=%d to be cleared", fileID1)
+	}
+	if !isWritable(fileID2) {
+		t.Fatalf("expected active writer fileID2=%d to remain marked writable", fileID2)
+	}
+	if got := wrapper.detachCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 detach calls for already-detached fileID1, got %d", got)
 	}
 }
 

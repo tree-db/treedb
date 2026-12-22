@@ -111,6 +111,11 @@ func (m *Manager) finishTerminalFile(f *File) error {
 		return nil
 	}
 	f.terminalAttempted = true
+	hadSealedMmap := !f.currentWritable.Load()
+	if hadSealedMmap {
+		data, _ := f.mmapData.Load().([]byte)
+		hadSealedMmap = len(data) > 0
+	}
 	err := m.unobserveStableFileLocked(f)
 	m.mu.Unlock()
 	err = errors.Join(err, f.Close(), f.closeOriginalRetirementParent())
@@ -120,6 +125,7 @@ func (m *Manager) finishTerminalFile(f *File) error {
 		m.retainOriginalFileFailureLocked(f)
 	} else if m.files[f.ID] == f {
 		delete(m.files, f.ID)
+		m.noteSealedMmapDetachedWithHintLocked(f, hadSealedMmap)
 		f.producerDetached.Store(true)
 		if f.IsZombie.Load() {
 			m.retiredCount--

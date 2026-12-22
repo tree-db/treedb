@@ -37,7 +37,121 @@ const (
 	defaultGroupedFrameCacheMaxRawBytes = 1 << 20
 	defaultGroupedFrameCacheMaxBytes    = 64 << 20
 	valueLogRecordCRCPrefixBytes        = HeaderSize - headerWithoutCRC
+
+	// Per-segment cooldown after sealed lazy-mmap eviction prevents scans
+	// exceeding the cap from immediately re-admitting an evicted segment and
+	// issuing full-segment MADV_DONTNEED syscalls on every read. Repeated
+	// evictions shortly after re-admission double the cooldown up to the max.
+	defaultSealedMmapEvictCooldown    = 1 * time.Second
+	defaultSealedMmapEvictMaxCooldown = 30 * time.Second
+
+	// Per-class (value vs leaf) token-bucket pacing caps sustained eviction
+	// rate during cold scans across many segments while allowing short warm-up
+	// bursts immediately.
+	defaultSealedMmapEvictBurst        = 32.0
+	defaultSealedMmapEvictRefillPerSec = 2.0
+	// Pending paced-admission reservations expire if the target is not retried.
+	defaultSealedMmapReserveTTL = 5 * time.Second
+	// Bound retained cooldown/pacing map entries to prevent unbounded growth
+	// across large segment inventories during cold scans.
+	defaultSealedMmapMaxCooldownEntries = 4096
 )
+
+type sealedMmapOverflowDeadline struct {
+	retryAfter        time.Time
+	retryEpoch        uint64
+	countCap          int64
+	bytesCap          int64
+	reserveRetryAfter time.Time
+	reserveOwner      *File
+	reserveEpoch      uint64
+	reserveCountCap   int64
+	reserveBytesCap   int64
+}
+
+type sealedMmapPendingReserve struct {
+	target    *File
+	targetID  uint32
+	bytes     uint64
+	slots     int
+	expiresAt time.Time
+	countCap  int64
+	bytesCap  int64
+}
+
+type sealedMmapEvictCooldownEntry struct {
+	file         *File
+	blockedUntil time.Time
+	retryAfter   time.Time
+	retryEpoch   uint64
+	cooldown     time.Duration
+	lastAdmit    time.Time
+	countCap     int64
+	bytesCap     int64
+}
+
+type sealedMmapEvictRateBucket struct {
+	initialized bool
+	tokens      float64
+	lastRefill  time.Time
+}
+
+func (b *sealedMmapEvictRateBucket) refill(now time.Time) {
+	if !b.initialized {
+		b.initialized = true
+		b.tokens = defaultSealedMmapEvictBurst
+		b.lastRefill = now
+		return
+	}
+	if !now.After(b.lastRefill) {
+		return
+	}
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	b.lastRefill = now
+	b.tokens += elapsed * defaultSealedMmapEvictRefillPerSec
+	if b.tokens > defaultSealedMmapEvictBurst {
+		b.tokens = defaultSealedMmapEvictBurst
+	}
+}
+
+func (b *sealedMmapEvictRateBucket) canConsume(now time.Time, n float64) bool {
+	if n <= 0 {
+		return true
+	}
+	if n > defaultSealedMmapEvictBurst {
+		return false
+	}
+	b.refill(now)
+	return b.tokens >= n
+}
+
+func (b *sealedMmapEvictRateBucket) deficitWait(now time.Time, n float64) time.Duration {
+	b.refill(now)
+	deficit := n - b.tokens
+	if deficit <= 0 {
+		return 0
+	}
+	wait := time.Duration(math.Ceil((deficit / defaultSealedMmapEvictRefillPerSec) * float64(time.Second)))
+	const minWait = 10 * time.Millisecond
+	if wait < minWait {
+		return minWait
+	}
+	if wait > defaultSealedMmapEvictMaxCooldown {
+		return defaultSealedMmapEvictMaxCooldown
+	}
+	return wait
+}
+
+func (b *sealedMmapEvictRateBucket) consume(now time.Time, n float64) {
+	if n <= 0 {
+		return
+	}
+	b.refill(now)
+	b.tokens -= n
+	if b.tokens < 0 {
+		b.tokens = 0
+	}
+}
 
 type sealedLazyMmapDenyReason uint8
 
@@ -2045,6 +2159,22 @@ type Manager struct {
 	onSegmentRetiredMu               sync.Mutex
 	onSegmentRetired                 func(fileID uint32)
 	onRetiredBorrowReleased          func(fileID uint32)
+
+	// Sealed lazy-mmap eviction cooldown and pacing state (keeps valuelog.File
+	// at its exact 3128B layout and adds only one atomic load on un-evicted
+	// managers). Lock order: m.mu -> remapMu -> sealedMmapEvictMu.
+	sealedMmapEvictCooldownEnabled atomic.Bool
+	sealedMmapEvictMu              sync.RWMutex
+	sealedMmapEvictCooldowns       map[uint32]sealedMmapEvictCooldownEntry
+	sealedMmapOverflowRetry        [2]sealedMmapOverflowDeadline // [0]=value, [1]=leaf; guarded by sealedMmapEvictMu
+	sealedMmapEvictBucket          [2]sealedMmapEvictRateBucket  // [0]=value, [1]=leaf
+	sealedMmapPendingReserve       [2]sealedMmapPendingReserve   // [0]=value, [1]=leaf; protected by m.mu
+	sealedMmapClassEpoch           [2]atomic.Uint64              // bumped when a mapped sealed segment detaches
+	sealedMmapNow                  func() time.Time              // test-only clock hook; nil uses time.Now
+	sealedMmapEvictions            atomic.Uint64
+	sealedMmapMadviseCalls         atomic.Uint64
+	sealedMmapCooldownSkips        atomic.Uint64
+	sealedMmapRateLimited          atomic.Uint64
 }
 
 // PreparedReadProfile reports the configuration that bounds value-log reads
@@ -2747,6 +2877,7 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Lock()
 	m.closeRunning = false
+	m.resetSealedMmapCooldownsLocked()
 	owner, charge := m.detachTerminalMetadataLocked()
 	close(m.closeDone)
 	err := m.closeErr
@@ -3326,6 +3457,10 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 		return &fileNotFoundError{id: fileID}
 	}
 	key := m.currentWritableKeyLocked(lane, fileID)
+	// Clear any sealed-mmap reservation/cooldown owned by the incoming file
+	// before demoting the outgoing writer so its reservation is not counted
+	// against the sealed budget or left active while writable.
+	m.clearSealedMmapCooldownLocked(fileID)
 	if previousFileID != 0 && previousFileID != fileID {
 		m.demoteCurrentWritableLocked(previousFileID, fileID)
 	}
@@ -3367,6 +3502,7 @@ func (m *Manager) demoteCurrentWritableLocked(fileID, nextCurrentID uint32) {
 	prev.remapMu.Lock()
 	prev.bumpSealedCodecEpoch()
 	prev.currentWritable.Store(false)
+	m.clearSealedMmapCooldownLocked(prev.ID)
 	if data, _ := prev.mmapData.Load().([]byte); len(data) > 0 {
 		if nextCurrentID != 0 && m.allowDemotedCurrentMmapLocked(prev, nextCurrentID) {
 			prev.sealedLazyMmapDenied.Store(false)
@@ -4334,6 +4470,353 @@ func effectiveMappedFileBytes(f *File, data []byte) uint64 {
 	return mapped
 }
 
+// SealedMmapEvictionStats reports cumulative sealed lazy-mmap eviction and
+// thrash-damping counters for this Manager.
+func (m *Manager) SealedMmapEvictionStats() (evictions, madviseCalls, cooldownSkips, rateLimited uint64) {
+	if m == nil {
+		return 0, 0, 0, 0
+	}
+	return m.sealedMmapEvictions.Load(),
+		m.sealedMmapMadviseCalls.Load(),
+		m.sealedMmapCooldownSkips.Load(),
+		m.sealedMmapRateLimited.Load()
+}
+
+func (m *Manager) sealedMmapClockNow() time.Time {
+	if m != nil && m.sealedMmapNow != nil {
+		return m.sealedMmapNow()
+	}
+	return time.Now()
+}
+
+func sealedMmapBucketIdx(fileID uint32) int {
+	if isLeafLogFileID(fileID) {
+		return 1
+	}
+	return 0
+}
+
+func (m *Manager) sealedMmapEntryActive(entry sealedMmapEvictCooldownEntry, fileID uint32, now time.Time) bool {
+	if now.Before(entry.blockedUntil) {
+		return true
+	}
+	if now.Before(entry.retryAfter) && entry.retryEpoch == m.sealedMmapClassEpoch[sealedMmapBucketIdx(fileID)].Load() {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) pruneSealedMmapCooldownsLocked(now time.Time) {
+	for id, entry := range m.sealedMmapEvictCooldowns {
+		if m.files[id] != entry.file {
+			delete(m.sealedMmapEvictCooldowns, id)
+			continue
+		}
+		if !m.sealedMmapEntryActive(entry, id, now) {
+			delete(m.sealedMmapEvictCooldowns, id)
+		}
+	}
+}
+
+// ensureSealedMmapCooldownCapacityLocked keeps sealedMmapEvictCooldowns strictly
+// bounded at defaultSealedMmapMaxCooldownEntries across all writer paths.
+// Caller must hold m.mu and m.sealedMmapEvictMu.
+func (m *Manager) ensureSealedMmapCooldownCapacityLocked(id uint32, now time.Time) bool {
+	if _, exists := m.sealedMmapEvictCooldowns[id]; exists {
+		return true
+	}
+	if len(m.sealedMmapEvictCooldowns) < defaultSealedMmapMaxCooldownEntries {
+		return true
+	}
+	m.pruneSealedMmapCooldownsLocked(now)
+	if len(m.sealedMmapEvictCooldowns) < defaultSealedMmapMaxCooldownEntries {
+		return true
+	}
+	// All retained slots are active; do not exceed the cap.
+	return false
+}
+
+func (m *Manager) sealedMmapOverflowActiveLocked(f *File, now time.Time, countCap, bytesCap int64) bool {
+	idx := sealedMmapBucketIdx(f.ID)
+	ov := m.sealedMmapOverflowRetry[idx]
+	curEpoch := m.sealedMmapClassEpoch[idx].Load()
+	if ov.countCap == countCap && ov.bytesCap == bytesCap && ov.retryEpoch == curEpoch && now.Before(ov.retryAfter) {
+		return true
+	}
+	if ov.reserveOwner != f && ov.reserveCountCap == countCap && ov.reserveBytesCap == bytesCap &&
+		ov.reserveEpoch == curEpoch && now.Before(ov.reserveRetryAfter) {
+		return true
+	}
+	return false
+}
+
+// isSealedMmapEvictCooldownActiveTry is the nonblocking pre-lock bailout. If a
+// cooldown writer currently holds sealedMmapEvictMu, it conservatively returns
+// true so readers fall back to ReadAt without blocking.
+func (m *Manager) isSealedMmapEvictCooldownActiveTry(f *File, now time.Time) bool {
+	if m == nil || f == nil || !m.sealedMmapEvictCooldownEnabled.Load() {
+		return false
+	}
+	if !m.sealedMmapEvictMu.TryRLock() {
+		return true
+	}
+	countCap, bytesCap := f.sealedLazyMmapBudgetSnapshot()
+	entry, ok := m.sealedMmapEvictCooldowns[f.ID]
+	overflow := !ok && m.sealedMmapOverflowActiveLocked(f, now, countCap, bytesCap)
+	m.sealedMmapEvictMu.RUnlock()
+	if !ok {
+		return overflow
+	}
+	if entry.file != f {
+		return false
+	}
+	if entry.countCap != countCap || entry.bytesCap != bytesCap {
+		return false
+	}
+	return m.sealedMmapEntryActive(entry, f.ID, now)
+}
+
+func (m *Manager) isSealedMmapEvictCooldownActive(f *File, now time.Time) bool {
+	if m == nil || f == nil || !m.sealedMmapEvictCooldownEnabled.Load() {
+		return false
+	}
+	countCap, bytesCap := f.sealedLazyMmapBudgetSnapshot()
+	m.sealedMmapEvictMu.RLock()
+	entry, ok := m.sealedMmapEvictCooldowns[f.ID]
+	overflow := !ok && m.sealedMmapOverflowActiveLocked(f, now, countCap, bytesCap)
+	m.sealedMmapEvictMu.RUnlock()
+	if !ok {
+		return overflow
+	}
+	if entry.file != f {
+		return false
+	}
+	if entry.countCap != countCap || entry.bytesCap != bytesCap {
+		return false
+	}
+	return m.sealedMmapEntryActive(entry, f.ID, now)
+}
+
+func (m *Manager) noteSealedMmapRateLimitedLocked(f *File, now time.Time, countCap, bytesCap int64, wait time.Duration) {
+	m.noteSealedMmapRateLimitedForReserveLocked(f, now, countCap, bytesCap, wait, nil)
+}
+
+func (m *Manager) noteSealedMmapRateLimitedForReserveLocked(f *File, now time.Time, countCap, bytesCap int64, wait time.Duration, reserveOwner *File) {
+	if m == nil || f == nil || wait <= 0 {
+		return
+	}
+	idx := sealedMmapBucketIdx(f.ID)
+	epoch := m.sealedMmapClassEpoch[idx].Load()
+	m.sealedMmapEvictMu.Lock()
+	if m.sealedMmapEvictCooldowns == nil {
+		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
+	}
+	entry, exists := m.sealedMmapEvictCooldowns[f.ID]
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		next := now.Add(wait)
+		ov := &m.sealedMmapOverflowRetry[idx]
+		if reserveOwner != nil {
+			// Keep reservation-conflict overflow retries separate from the
+			// owner's pacing deadline so a competing retry cannot block the
+			// untracked reservation owner.
+			if ov.reserveOwner != reserveOwner || ov.reserveCountCap != countCap || ov.reserveBytesCap != bytesCap ||
+				ov.reserveEpoch != epoch || next.After(ov.reserveRetryAfter) {
+				ov.reserveRetryAfter = next
+				ov.reserveOwner = reserveOwner
+				ov.reserveEpoch = epoch
+				ov.reserveCountCap = countCap
+				ov.reserveBytesCap = bytesCap
+			}
+		} else if ov.countCap != countCap || ov.bytesCap != bytesCap || ov.retryEpoch != epoch || next.After(ov.retryAfter) {
+			ov.retryAfter = next
+			ov.retryEpoch = epoch
+			ov.countCap = countCap
+			ov.bytesCap = bytesCap
+		}
+		m.sealedMmapEvictCooldownEnabled.Store(true)
+		m.sealedMmapEvictMu.Unlock()
+		return
+	}
+	if !exists || entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
+		entry = sealedMmapEvictCooldownEntry{
+			file:     f,
+			countCap: countCap,
+			bytesCap: bytesCap,
+		}
+	}
+	next := now.Add(wait)
+	if entry.retryEpoch != epoch || next.After(entry.retryAfter) {
+		entry.retryAfter = next
+		entry.retryEpoch = epoch
+	}
+	m.sealedMmapEvictCooldowns[f.ID] = entry
+	m.sealedMmapEvictCooldownEnabled.Store(true)
+	m.sealedMmapEvictMu.Unlock()
+}
+
+func (m *Manager) noteSealedMmapAdmittedLocked(f *File, now time.Time, countCap, bytesCap int64) {
+	if m == nil || f == nil {
+		return
+	}
+	m.sealedMmapEvictMu.Lock()
+	if m.sealedMmapEvictCooldowns == nil {
+		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
+	}
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		m.sealedMmapEvictMu.Unlock()
+		return
+	}
+	entry := m.sealedMmapEvictCooldowns[f.ID]
+	if entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
+		entry = sealedMmapEvictCooldownEntry{
+			file:     f,
+			countCap: countCap,
+			bytesCap: bytesCap,
+		}
+	}
+	entry.blockedUntil = time.Time{}
+	entry.retryAfter = time.Time{}
+	entry.lastAdmit = now
+	m.sealedMmapEvictCooldowns[f.ID] = entry
+	m.sealedMmapEvictCooldownEnabled.Store(true)
+	m.sealedMmapEvictMu.Unlock()
+}
+
+func (m *Manager) noteSealedMmapEvictedLocked(f *File, now time.Time, countCap, bytesCap int64) {
+	if m == nil || f == nil {
+		return
+	}
+	m.sealedMmapEvictMu.Lock()
+	if m.sealedMmapEvictCooldowns == nil {
+		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
+	}
+	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
+		m.sealedMmapEvictMu.Unlock()
+		return
+	}
+	entry := m.sealedMmapEvictCooldowns[f.ID]
+	if entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
+		entry = sealedMmapEvictCooldownEntry{
+			file:     f,
+			countCap: countCap,
+			bytesCap: bytesCap,
+		}
+	}
+	cooldown := defaultSealedMmapEvictCooldown
+	if entry.cooldown > 0 {
+		// If evicted again within 2x the prior cooldown of its last admission,
+		// back off exponentially to extinguish steady-state thrashing. If it
+		// stayed mapped long enough to amortize admission, reset to baseline.
+		if !entry.lastAdmit.IsZero() && now.Sub(entry.lastAdmit) < 2*entry.cooldown {
+			cooldown = entry.cooldown * 2
+			if cooldown > defaultSealedMmapEvictMaxCooldown {
+				cooldown = defaultSealedMmapEvictMaxCooldown
+			}
+		}
+	}
+	entry.cooldown = cooldown
+	entry.blockedUntil = now.Add(cooldown)
+	m.sealedMmapEvictCooldowns[f.ID] = entry
+	m.sealedMmapEvictCooldownEnabled.Store(true)
+	m.sealedMmapEvictMu.Unlock()
+}
+
+func (m *Manager) noteSealedMmapDetachedLocked(f *File) {
+	m.noteSealedMmapDetachedWithHintLocked(f, false)
+}
+
+func (m *Manager) noteSealedMmapDetachedWithHintLocked(f *File, hadSealedMmap bool) {
+	if m == nil || f == nil {
+		return
+	}
+	if !hadSealedMmap && !f.currentWritable.Load() {
+		if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
+			hadSealedMmap = true
+		}
+	}
+	if hadSealedMmap {
+		m.sealedMmapClassEpoch[sealedMmapBucketIdx(f.ID)].Add(1)
+	}
+	m.clearSealedMmapCooldownLocked(f.ID)
+}
+
+func (m *Manager) clearSealedMmapCooldownLocked(fileID uint32) {
+	if m == nil {
+		return
+	}
+	for i := range m.sealedMmapPendingReserve {
+		if m.sealedMmapPendingReserve[i].targetID == fileID {
+			m.sealedMmapPendingReserve[i] = sealedMmapPendingReserve{}
+		}
+	}
+	if !m.sealedMmapEvictCooldownEnabled.Load() {
+		return
+	}
+	m.sealedMmapEvictMu.Lock()
+	delete(m.sealedMmapEvictCooldowns, fileID)
+	m.sealedMmapEvictMu.Unlock()
+}
+
+func (m *Manager) resetSealedMmapCooldownsLocked() {
+	if m == nil {
+		return
+	}
+	m.sealedMmapEvictMu.Lock()
+	clear(m.sealedMmapEvictCooldowns)
+	m.sealedMmapEvictCooldowns = nil
+	m.sealedMmapOverflowRetry = [2]sealedMmapOverflowDeadline{}
+	m.sealedMmapEvictCooldownEnabled.Store(false)
+	m.sealedMmapEvictMu.Unlock()
+	m.sealedMmapEvictBucket = [2]sealedMmapEvictRateBucket{}
+	m.sealedMmapPendingReserve = [2]sealedMmapPendingReserve{}
+}
+
+func (m *Manager) activeSealedMmapReserveLocked(bucketIdx int, now time.Time, maxSegments int, maxBytes int64) *sealedMmapPendingReserve {
+	res := &m.sealedMmapPendingReserve[bucketIdx]
+	if res.target == nil {
+		return nil
+	}
+	if !now.Before(res.expiresAt) || res.countCap != int64(maxSegments) || res.bytesCap != maxBytes || m.files[res.targetID] != res.target || res.target.currentWritable.Load() {
+		*res = sealedMmapPendingReserve{}
+		return nil
+	}
+	return res
+}
+
+func (m *Manager) setSealedMmapReserveLocked(bucketIdx int, target *File, now time.Time, maxSegments int, maxBytes int64, targetBytes uint64, targetMapped bool, mappedSealed int, mappedSealedBytes uint64, requirePriority bool) {
+	res := &m.sealedMmapPendingReserve[bucketIdx]
+	if res.target != nil && res.target != target && now.Before(res.expiresAt) &&
+		res.countCap == int64(maxSegments) && res.bytesCap == maxBytes && m.files[res.targetID] == res.target {
+		return
+	}
+	var reserveBytes uint64
+	if maxBytes > 0 && targetBytes > 0 {
+		limit := uint64(maxBytes)
+		if mappedSealedBytes < limit {
+			reserveBytes = limit - mappedSealedBytes
+			if reserveBytes > targetBytes {
+				reserveBytes = targetBytes
+			}
+		}
+	}
+	reserveSlots := 0
+	if !targetMapped && mappedSealed < maxSegments {
+		reserveSlots = 1
+	}
+	if !requirePriority && reserveBytes == 0 && reserveSlots == 0 {
+		return
+	}
+	*res = sealedMmapPendingReserve{
+		target:    target,
+		targetID:  target.ID,
+		bytes:     reserveBytes,
+		slots:     reserveSlots,
+		expiresAt: now.Add(defaultSealedMmapReserveTTL),
+		countCap:  int64(maxSegments),
+		bytesCap:  maxBytes,
+	}
+}
+
 func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (bool, sealedLazyMmapDenyReason) {
 	if m == nil || target == nil {
 		return false, sealedLazyMmapDenyCountCap
@@ -4341,15 +4824,22 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	targetIsLeaf := isLeafLogFileID(target.ID)
 	maxSegments := MaxMappedSealedSegments
 	maxBytes := MaxMappedSealedBytes
+	bucketIdx := 0
 	if targetIsLeaf {
 		maxSegments = MaxMappedLeafSealedSegments
 		maxBytes = MaxMappedLeafSealedBytes
+		bucketIdx = 1
 	}
 	if maxSegments <= 0 {
 		return false, sealedLazyMmapDenyCountCap
 	}
 	if target.currentWritable.Load() {
 		return true, sealedLazyMmapDenyNone
+	}
+	now := m.sealedMmapClockNow()
+	if m.isSealedMmapEvictCooldownActive(target, now) {
+		m.sealedMmapCooldownSkips.Add(1)
+		return false, sealedLazyMmapDenyNone
 	}
 	targetData, _ := target.mmapData.Load().([]byte)
 	targetMapped := len(targetData) > 0
@@ -4393,8 +4883,18 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 	}
 
-	needEvict := func() (bool, sealedLazyMmapDenyReason) {
-		if !targetMapped && mappedSealed >= maxSegments {
+	activeRes := m.activeSealedMmapReserveLocked(bucketIdx, now, maxSegments, maxBytes)
+	reservedSlots := 0
+	var reservedBytes uint64
+	if activeRes != nil && activeRes.target != target {
+		reservedSlots = activeRes.slots
+		reservedBytes = activeRes.bytes
+	}
+
+	wouldEvictOver := func(ms int, mb uint64) (bool, sealedLazyMmapDenyReason) {
+		effMS := ms + reservedSlots
+		effMB := mb + reservedBytes
+		if !targetMapped && effMS >= maxSegments {
 			return true, sealedLazyMmapDenyCountCap
 		}
 		if maxBytes > 0 && targetBytes > 0 {
@@ -4402,30 +4902,58 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			if targetMapped {
 				if targetBytes > targetEffectiveCurrent {
 					projected := targetBytes
-					if mappedSealedBytes > targetEffectiveCurrent {
-						projected += mappedSealedBytes - targetEffectiveCurrent
+					if effMB > targetEffectiveCurrent {
+						projected += effMB - targetEffectiveCurrent
 					}
 					if projected > limit {
 						return true, sealedLazyMmapDenyBytesCap
 					}
 				}
-			} else if mappedSealedBytes+targetBytes > limit {
+			} else if effMB+targetBytes > limit {
 				return true, sealedLazyMmapDenyBytesCap
 			}
 		}
 		return false, sealedLazyMmapDenyNone
 	}
 
-	for {
-		over, reason := needEvict()
-		if !over {
-			return true, sealedLazyMmapDenyNone
+	deferByReserve := func() (bool, sealedLazyMmapDenyReason) {
+		wait := defaultSealedMmapEvictCooldown
+		if rem := activeRes.expiresAt.Sub(now); rem > 0 && rem < wait {
+			wait = rem
 		}
-		// Pick the coldest mapped sealed segment in the same class (lowest hit
-		// count, tie-breaking by lowest file ID) that can still be retired.
-		var victim *File
-		var victimHits uint64
-		var victimBytes uint64
+		const minWait = 10 * time.Millisecond
+		if wait < minWait {
+			wait = minWait
+		}
+		m.noteSealedMmapRateLimitedForReserveLocked(target, now, int64(maxSegments), maxBytes, wait, activeRes.target)
+		return false, sealedLazyMmapDenyNone
+	}
+	over, reason := wouldEvictOver(mappedSealed, mappedSealedBytes)
+	if !over {
+		if activeRes != nil && activeRes.target == target {
+			m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
+		}
+		m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
+		return true, sealedLazyMmapDenyNone
+	}
+	// While a same-class paced admission holds a reservation, defer competing
+	// eviction-requiring admissions so they cannot consume refill tokens and
+	// starve the reservation owner.
+	if activeRes != nil && activeRes.target != target {
+		return deferByReserve()
+	}
+
+	type evictCandidate struct {
+		file      *File
+		hits      uint64
+		bytes     uint64
+		lastAdmit time.Time
+	}
+	candidates := make([]evictCandidate, 0, mappedSealed)
+	var cooldownSnapshot map[uint32]sealedMmapEvictCooldownEntry
+	if m.sealedMmapEvictCooldownEnabled.Load() {
+		m.sealedMmapEvictMu.RLock()
+		cooldownSnapshot = m.sealedMmapEvictCooldowns
 		for _, f := range m.files {
 			if f == nil || f == target || f.currentWritable.Load() {
 				continue
@@ -4440,22 +4968,189 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			if deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 				continue
 			}
-			hits := f.totalMmapReadHits()
-			if victim == nil || hits < victimHits || (hits == victimHits && f.ID < victim.ID) {
-				victim = f
-				victimHits = hits
-				victimBytes = effectiveMappedFileBytes(f, data)
+			var lastAdmit time.Time
+			if entry, ok := cooldownSnapshot[f.ID]; ok && entry.file == f {
+				lastAdmit = entry.lastAdmit
+			}
+			candidates = append(candidates, evictCandidate{
+				file:      f,
+				hits:      f.totalMmapReadHits(),
+				bytes:     effectiveMappedFileBytes(f, data),
+				lastAdmit: lastAdmit,
+			})
+		}
+		m.sealedMmapEvictMu.RUnlock()
+	} else {
+		for _, f := range m.files {
+			if f == nil || f == target || f.currentWritable.Load() {
+				continue
+			}
+			if isLeafLogFileID(f.ID) != targetIsLeaf {
+				continue
+			}
+			data, _ := f.mmapData.Load().([]byte)
+			if len(data) == 0 {
+				continue
+			}
+			if deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+				continue
+			}
+			candidates = append(candidates, evictCandidate{
+				file:  f,
+				hits:  f.totalMmapReadHits(),
+				bytes: effectiveMappedFileBytes(f, data),
+			})
+		}
+	}
+	if len(candidates) == 0 {
+		return false, reason
+	}
+	bucket := &m.sealedMmapEvictBucket[bucketIdx]
+	var needed int
+	recordRateLimit := func(need float64) (bool, sealedLazyMmapDenyReason) {
+		wait := bucket.deficitWait(now, need)
+		if wait <= 0 {
+			wait = time.Duration(math.Ceil(float64(time.Second) / defaultSealedMmapEvictRefillPerSec))
+		}
+		if res := &m.sealedMmapPendingReserve[bucketIdx]; res.target == target {
+			if nextExp := now.Add(wait + defaultSealedMmapReserveTTL); nextExp.After(res.expiresAt) {
+				res.expiresAt = nextExp
+			}
+		} else if needed > 1 && (activeRes == nil || activeRes.target == nil) {
+			// Give a feasible multi-victim admission bounded priority even when
+			// preflight defers before retiring its first victim so single-victim
+			// competitors cannot consume every refilled token.
+			m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes, true)
+			if res := &m.sealedMmapPendingReserve[bucketIdx]; res.target == target {
+				if nextExp := now.Add(wait + defaultSealedMmapReserveTTL); nextExp.After(res.expiresAt) {
+					res.expiresAt = nextExp
+				}
 			}
 		}
-		if victim == nil {
-			return false, reason
+		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
+		m.sealedMmapRateLimited.Add(1)
+		return false, sealedLazyMmapDenyNone
+	}
+	// Fast path when no eviction token is available: preserve feasibility,
+	// retry timing, and multi-victim priority with O(N) selection instead of
+	// sorting the full candidate slice under m.mu.
+	if !bucket.canConsume(now, 1) {
+		var totalEvictBytes uint64
+		coldIdx := 0
+		for i := range candidates {
+			totalEvictBytes += candidates[i].bytes
+			if i > 0 {
+				ci, cc := &candidates[i], &candidates[coldIdx]
+				if ci.hits < cc.hits || (ci.hits == cc.hits && (ci.lastAdmit.Before(cc.lastAdmit) || (ci.lastAdmit.Equal(cc.lastAdmit) && ci.file.ID < cc.file.ID))) {
+					coldIdx = i
+				}
+			}
 		}
+		remSegs := mappedSealed - len(candidates)
+		if remSegs < 0 {
+			remSegs = 0
+		}
+		var remBytes uint64
+		if mappedSealedBytes > totalEvictBytes {
+			remBytes = mappedSealedBytes - totalEvictBytes
+		}
+		if stillOver, stillReason := wouldEvictOver(remSegs, remBytes); stillOver {
+			return false, stillReason
+		}
+		oneRemSegs := mappedSealed
+		if oneRemSegs > 0 {
+			oneRemSegs--
+		}
+		var oneRemBytes uint64
+		if mappedSealedBytes > candidates[coldIdx].bytes {
+			oneRemBytes = mappedSealedBytes - candidates[coldIdx].bytes
+		}
+		if stillOver, _ := wouldEvictOver(oneRemSegs, oneRemBytes); stillOver {
+			needed = 2
+		} else {
+			needed = 1
+		}
+		return recordRateLimit(1)
+	}
+	// Pick coldest sealed segment first; break hit-count ties by oldest
+	// admission (LRU) instead of lowest file ID to avoid scan-order lockstep
+	// thrashing after restart.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].hits != candidates[j].hits {
+			return candidates[i].hits < candidates[j].hits
+		}
+		ti, tj := candidates[i].lastAdmit, candidates[j].lastAdmit
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return candidates[i].file.ID < candidates[j].file.ID
+	})
+
+	// Estimate minimum evictions required before retiring any victim so we do
+	// not perform wasted partial evictions when paced or under-capacity.
+	simSegments := mappedSealed
+	simBytes := mappedSealedBytes
+	for i := range candidates {
+		if stillOver, _ := wouldEvictOver(simSegments, simBytes); !stillOver {
+			break
+		}
+		if simSegments > 0 {
+			simSegments--
+		}
+		if simBytes >= candidates[i].bytes {
+			simBytes -= candidates[i].bytes
+		} else {
+			simBytes = 0
+		}
+		needed++
+	}
+	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
+		return false, stillReason
+	}
+	// When an admission fits within the burst cap, require all needed tokens up
+	// front to avoid wasted partial evictions. When it legitimately requires
+	// more than one full burst (e.g. a large value segment replacing many small
+	// ones), allow paced batches so retries make monotonic progress while
+	// keeping the live budget enforced before publishing the target.
+	if float64(needed) <= defaultSealedMmapEvictBurst {
+		if !bucket.canConsume(now, float64(needed)) {
+			return recordRateLimit(float64(needed))
+		}
+	} else if !bucket.canConsume(now, 1) {
+		return recordRateLimit(1)
+	}
+
+	retiredAny := false
+	for i := range candidates {
+		over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes)
+		if !over {
+			if activeRes != nil && activeRes.target == target {
+				m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
+			}
+			m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
+			return true, sealedLazyMmapDenyNone
+		}
+		if !bucket.canConsume(now, 1) {
+			if retiredAny || (activeRes != nil && activeRes.target == target) {
+				m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes, false)
+			}
+			return recordRateLimit(1)
+		}
+		victim := candidates[i].file
+		victimBytes := candidates[i].bytes
 		victim.remapMu.Lock()
-		retired := victim.retirePersistentMmapToDeadLocked()
+		retired, madvised := victim.retirePersistentMmapToDeadLockedTracked()
 		victim.remapMu.Unlock()
 		if !retired {
-			return false, reason
+			continue
 		}
+		retiredAny = true
+		bucket.consume(now, 1)
+		m.sealedMmapEvictions.Add(1)
+		if madvised {
+			m.sealedMmapMadviseCalls.Add(1)
+		}
+		m.noteSealedMmapEvictedLocked(victim, now, int64(maxSegments), maxBytes)
 		if mappedSealed > 0 {
 			mappedSealed--
 		}
@@ -4465,6 +5160,14 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			mappedSealedBytes = 0
 		}
 	}
+	if over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes); over {
+		return false, reason
+	}
+	if activeRes != nil && activeRes.target == target {
+		m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
+	}
+	m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
+	return true, sealedLazyMmapDenyNone
 }
 
 func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint32) bool {
@@ -4474,15 +5177,21 @@ func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint
 	targetIsLeaf := isLeafLogFileID(target.ID)
 	maxSegments := MaxMappedSealedSegments
 	maxBytes := MaxMappedSealedBytes
+	bucketIdx := 0
 	if targetIsLeaf {
 		maxSegments = MaxMappedLeafSealedSegments
 		maxBytes = MaxMappedLeafSealedBytes
+		bucketIdx = 1
 	}
 	if maxSegments <= 0 {
 		return false
 	}
 	mappedSealed := 0
 	var mappedSealedBytes uint64
+	if activeRes := m.activeSealedMmapReserveLocked(bucketIdx, m.sealedMmapClockNow(), maxSegments, maxBytes); activeRes != nil && activeRes.target != target {
+		mappedSealed += activeRes.slots
+		mappedSealedBytes += activeRes.bytes
+	}
 	targetData, _ := target.mmapData.Load().([]byte)
 	targetMapped := len(targetData) > 0
 	for _, f := range m.files {

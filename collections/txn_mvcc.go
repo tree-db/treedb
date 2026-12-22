@@ -71,33 +71,60 @@ type txnRowLockEntry struct {
 	waitCh  chan struct{}
 }
 
-type txnRowLockTable struct {
+const txnRowLockShards = 64
+
+type txnRowLockShard struct {
 	mu    sync.Mutex
 	locks map[txnKeyID]*txnRowLockEntry
+}
+
+type txnRowLockTable struct {
+	shards [txnRowLockShards]txnRowLockShard
+}
+
+func txnRowLockShardIndex(key txnKeyID) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(key.collection); i++ {
+		h ^= uint64(key.collection[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(key.docID); i++ {
+		h ^= uint64(key.docID[i])
+		h *= prime64
+	}
+	return h & (txnRowLockShards - 1)
 }
 
 func getRowLockTable(m *CollectionManager) *txnRowLockTable {
 	if v, ok := txnManagerRowLocks.Load(m); ok {
 		return v.(*txnRowLockTable)
 	}
-	tbl := &txnRowLockTable{
-		locks: make(map[txnKeyID]*txnRowLockEntry),
-	}
+	tbl := &txnRowLockTable{}
 	actual, _ := txnManagerRowLocks.LoadOrStore(m, tbl)
 	return actual.(*txnRowLockTable)
 }
 
 func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	s := &t.shards[txnRowLockShardIndex(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	entry := t.locks[key]
+	if s.locks == nil {
+		s.locks = make(map[txnKeyID]*txnRowLockEntry)
+	}
+	entry := s.locks[key]
 	if entry == nil {
 		entry = &txnRowLockEntry{
 			holders: map[*Transaction]RowLockMode{tx: mode},
 			waitCh:  make(chan struct{}),
 		}
-		t.locks[key] = entry
+		s.locks[key] = entry
 		return true, nil
 	}
 	for other, otherMode := range entry.holders {
@@ -115,9 +142,13 @@ func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLock
 }
 
 func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLockMode) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	entry := t.locks[key]
+	s := &t.shards[txnRowLockShardIndex(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		return
+	}
+	entry := s.locks[key]
 	if entry == nil {
 		return
 	}
@@ -129,9 +160,13 @@ func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLoc
 }
 
 func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	entry := t.locks[key]
+	s := &t.shards[txnRowLockShardIndex(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		return
+	}
+	entry := s.locks[key]
 	if entry == nil {
 		return
 	}
@@ -139,7 +174,7 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 		delete(entry.holders, tx)
 		close(entry.waitCh)
 		if len(entry.holders) == 0 {
-			delete(t.locks, key)
+			delete(s.locks, key)
 		} else {
 			entry.waitCh = make(chan struct{})
 		}
@@ -147,29 +182,26 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 }
 
 func (t *txnRowLockTable) releaseAll(tx *Transaction, keys map[txnKeyID]RowLockMode) {
-	if len(keys) == 0 {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	for key := range keys {
-		entry := t.locks[key]
-		if entry == nil {
-			continue
-		}
-		if _, ok := entry.holders[tx]; ok {
-			delete(entry.holders, tx)
-			close(entry.waitCh)
-			if len(entry.holders) == 0 {
-				delete(t.locks, key)
-			} else {
-				entry.waitCh = make(chan struct{})
-			}
-		}
+		t.releaseOne(tx, key)
 	}
 }
 
-const txnKeyVerMaxEntries = 65536
+func (t *txnRowLockTable) totalLocks() int {
+	total := 0
+	for i := range t.shards {
+		s := &t.shards[i]
+		s.mu.Lock()
+		total += len(s.locks)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+const (
+	txnKeyVerMaxEntries     = 65536
+	txnKeyVerHardMaxEntries = 4 * 1024 * 1024
+)
 
 // IsolationLevel controls the snapshot visibility semantics of a Transaction.
 type IsolationLevel uint8
@@ -310,6 +342,44 @@ type Transaction struct {
 	beforeNativeCommit func()
 }
 
+func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
+	m.txnActiveMu.Lock()
+	if m.txnActiveSeqs == nil {
+		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
+	}
+	m.txnActiveSeqs[tx] = startSeq
+	m.txnActiveMu.Unlock()
+}
+
+func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) {
+	m.txnActiveMu.Lock()
+	if _, ok := m.txnActiveSeqs[tx]; ok {
+		m.txnActiveSeqs[tx] = seq
+	}
+	m.txnActiveMu.Unlock()
+}
+
+func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) {
+	m.txnActiveMu.Lock()
+	delete(m.txnActiveSeqs, tx)
+	m.txnActiveMu.Unlock()
+}
+
+func (m *CollectionManager) minActiveTxnSeq(exclude *Transaction) uint64 {
+	m.txnActiveMu.Lock()
+	defer m.txnActiveMu.Unlock()
+	minSeq := m.txnSeq.Load()
+	for t, seq := range m.txnActiveSeqs {
+		if t == exclude {
+			continue
+		}
+		if seq < minSeq {
+			minSeq = seq
+		}
+	}
+	return minSeq
+}
+
 // BeginTransaction starts a new snapshot-isolated multi-document,
 // multi-collection ACID transaction on the CollectionManager.
 func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Transaction, error) {
@@ -365,16 +435,18 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		}
 		snap.DetachForegroundRead()
 	}
-	m.activeTxnCount.Add(1)
-	m.txnCommitMu.Unlock()
-
-	return &Transaction{
+	tx := &Transaction{
 		manager:       m,
 		opts:          opt,
 		startSeq:      startSeq,
 		snap:          snap,
 		nativeCapture: nativeCapture,
-	}, nil
+	}
+	m.activeTxnCount.Add(1)
+	m.registerActiveTxn(tx, startSeq)
+	m.txnCommitMu.Unlock()
+
+	return tx, nil
 }
 
 // Isolation returns the configured isolation level of the transaction.
@@ -582,6 +654,15 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	tx.nativeCapture = newNativeCapture
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	minTrackedSeq := newSeq
+	for _, st := range tx.collections {
+		for _, ks := range st.snapBaseSeq {
+			if ks < minTrackedSeq {
+				minTrackedSeq = ks
+			}
+		}
+	}
+	m.updateActiveTxnSeq(tx, minTrackedSeq)
 	return closeErr
 }
 
@@ -1002,9 +1083,18 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		tbl := getRowLockTable(tx.manager)
 		acquired, waitCh := tbl.tryAcquire(key, tx, mode)
 		if acquired {
-			tx.manager.txnCommitMu.Lock()
-			conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
-			tx.manager.txnCommitMu.Unlock()
+			baseSeq := tx.startSeq
+			if st.snapBaseSeq != nil {
+				if ks, ok := st.snapBaseSeq[key.docID]; ok {
+					baseSeq = ks
+				}
+			}
+			var conflict bool
+			if tx.manager.txnSeq.Load() != baseSeq {
+				tx.manager.txnCommitMu.Lock()
+				conflict = tx.checkKeyVersionConflictLocked(collectionName, key.docID)
+				tx.manager.txnCommitMu.Unlock()
+			}
 			if conflict {
 				if prev, existed := tx.rowLocks[key]; !existed {
 					tbl.releaseOne(tx, key)
@@ -1097,9 +1187,18 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		tbl := getRowLockTable(tx.manager)
 		got, waitCh := tbl.tryAcquire(key, tx, mode)
 		if got {
-			tx.manager.txnCommitMu.Lock()
-			conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
-			tx.manager.txnCommitMu.Unlock()
+			baseSeq := tx.startSeq
+			if st.snapBaseSeq != nil {
+				if ks, ok := st.snapBaseSeq[key.docID]; ok {
+					baseSeq = ks
+				}
+			}
+			var conflict bool
+			if tx.manager.txnSeq.Load() != baseSeq {
+				tx.manager.txnCommitMu.Lock()
+				conflict = tx.checkKeyVersionConflictLocked(collectionName, key.docID)
+				tx.manager.txnCommitMu.Unlock()
+			}
 			if conflict {
 				_, hasStagedWrite := st.writes[key.docID]
 				if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
@@ -1365,7 +1464,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	if m.nativeJSON != nil {
-		return tx.commitNativeLocked(ctx, true, nil, nil)
+		return tx.commitNativeLocked(ctx, true, nil, nil, nil)
 	}
 	return tx.commitLegacyLocked(ctx, nil, true)
 }
@@ -1587,6 +1686,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		return backenddb.ErrClosed
 	}
 
+	var nativePrep *txnNativeCommitPrep
+	if m.nativeJSON != nil && replayIntent == nil {
+		nativePrep = tx.prepareNativeCommitLocked()
+	}
+
 	m.txnCommitMu.Lock()
 	commitMuLocked := true
 	unlockCommitMu := func() {
@@ -1598,7 +1702,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	defer unlockCommitMu()
 
 	if m.isClosing() {
-		_ = tx.closeLocked(commitMuLocked)
+		unlockCommitMu()
+		_ = tx.closeLocked(false)
 		return backenddb.ErrClosed
 	}
 
@@ -1608,14 +1713,15 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if replayIntent != nil {
 			err = backenddb.ErrNativeSemanticUnsupported
 		} else {
-			err = tx.commitNativeLocked(ctx, false, unlockCommitMu, &recorded)
+			err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded)
 		}
 	} else {
 		err = tx.commitLegacyLocked(ctx, replayIntent, false)
 	}
 
 	if err != nil {
-		_ = tx.closeLocked(commitMuLocked)
+		unlockCommitMu()
+		_ = tx.closeLocked(false)
 		return err
 	}
 
@@ -1623,7 +1729,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		newSeq := m.txnSeq.Add(1)
 		tx.recordCommittedKeysLocked(newSeq)
 	}
-	if closeErr := tx.closeLocked(commitMuLocked); closeErr != nil {
+	unlockCommitMu()
+	if closeErr := tx.closeLocked(false); closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
 	return nil
@@ -1680,19 +1787,14 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 			tx.rowLocks = nil
 		}
 		tx.hasRowLocks = false
+		tx.manager.unregisterActiveTxn(tx)
 		remaining := tx.manager.activeTxnCount.Add(-1)
 		if remaining == 0 {
 			if commitMuHeld {
-				clear(tx.manager.txnKeyVer)
-				clear(tx.manager.txnCollectionVer)
-				tx.manager.txnEvictedSeq = 0
-				txnManagerRowLocks.Delete(tx.manager)
+				tx.manager.resetTxnVersionTrackingLocked()
 			} else if tx.manager.txnCommitMu.TryLock() {
 				if tx.manager.activeTxnCount.Load() == 0 {
-					clear(tx.manager.txnKeyVer)
-					clear(tx.manager.txnCollectionVer)
-					tx.manager.txnEvictedSeq = 0
-					txnManagerRowLocks.Delete(tx.manager)
+					tx.manager.resetTxnVersionTrackingLocked()
 				}
 				tx.manager.txnCommitMu.Unlock()
 			}
@@ -1993,6 +2095,48 @@ func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) boo
 	return false
 }
 
+func (m *CollectionManager) resetTxnVersionTrackingLocked() {
+	if len(m.txnKeyVer) > txnKeyVerMaxEntries {
+		m.txnKeyVer = nil
+	} else {
+		clear(m.txnKeyVer)
+	}
+	clear(m.txnCollectionVer)
+	m.txnEvictedSeq = 0
+	m.txnKeyVerPruneAt = 0
+	txnManagerRowLocks.Delete(m)
+}
+
+func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
+	m := tx.manager
+	minSeq := m.minActiveTxnSeq(tx)
+	for k, ver := range m.txnKeyVer {
+		if ver <= minSeq {
+			delete(m.txnKeyVer, k)
+		}
+	}
+	for col, ver := range m.txnCollectionVer {
+		if ver <= minSeq {
+			delete(m.txnCollectionVer, col)
+		}
+	}
+	if len(m.txnKeyVer) >= txnKeyVerHardMaxEntries {
+		clear(m.txnKeyVer)
+		m.txnEvictedSeq = newSeq
+		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
+		return
+	}
+	if len(m.txnKeyVer) >= txnKeyVerMaxEntries {
+		next := len(m.txnKeyVer) * 2
+		if next > txnKeyVerHardMaxEntries {
+			next = txnKeyVerHardMaxEntries
+		}
+		m.txnKeyVerPruneAt = next
+	} else {
+		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
+	}
+}
+
 func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	m := tx.manager
 	// If no other transaction is active, no transaction can observe an older
@@ -2006,6 +2150,9 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	if m.txnCollectionVer == nil {
 		m.txnCollectionVer = make(map[string]uint64, 16)
 	}
+	if m.txnKeyVerPruneAt == 0 {
+		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
+	}
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			m.txnCollectionVer[colName] = newSeq
@@ -2015,9 +2162,8 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 			m.txnCollectionVer[colName] = newSeq
 		}
 		for docKey := range st.writes {
-			if len(m.txnKeyVer) >= txnKeyVerMaxEntries {
-				clear(m.txnKeyVer)
-				m.txnEvictedSeq = newSeq
+			if len(m.txnKeyVer) >= m.txnKeyVerPruneAt {
+				tx.pruneOrEvictTxnKeyVerLocked(newSeq)
 			}
 			m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}] = newSeq
 		}
@@ -2155,10 +2301,26 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	return nil
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, unlockCommitMu func(), recorded *bool) error {
+type txnNativeColBatch struct {
+	colName    string
+	insertIDs  [][]byte
+	insertDocs [][]byte
+	updates    []UpdateBatchItem
+	deleteIDs  [][]byte
+}
+
+type txnNativeCommitPrep struct {
+	writeColNames []string
+	boundColNames []string
+	boundCols     map[string]struct{}
+	batches       []txnNativeColBatch
+}
+
+func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	writeColNames := make([]string, 0, len(tx.collections))
 	boundColNames := make([]string, 0, len(tx.collections))
 	boundCols := make(map[string]struct{}, len(tx.collections))
+	validateReads := tx.shouldValidateReadsLocked()
 	for name, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			continue
@@ -2167,13 +2329,66 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if hasWrites {
 			writeColNames = append(writeColNames, name)
 		}
-		if hasWrites || (tx.shouldValidateReadsLocked() && (len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned))) {
+		if hasWrites || (validateReads && (len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned))) {
 			boundColNames = append(boundColNames, name)
 			boundCols[name] = struct{}{}
 		}
 	}
 	sort.Strings(writeColNames)
 	sort.Strings(boundColNames)
+
+	batches := make([]txnNativeColBatch, 0, len(writeColNames))
+	for _, colName := range writeColNames {
+		st := tx.collections[colName]
+		sortedKeys := make([]string, 0, len(st.writes))
+		for k := range st.writes {
+			sortedKeys = append(sortedKeys, k)
+		}
+		sort.Strings(sortedKeys)
+
+		var b txnNativeColBatch
+		b.colName = colName
+		for _, k := range sortedKeys {
+			w := st.writes[k]
+			snapExists := st.snapExisted[k]
+			switch w.op {
+			case txnOpPut:
+				if !snapExists {
+					b.insertIDs = append(b.insertIDs, w.docID)
+					b.insertDocs = append(b.insertDocs, w.document)
+				} else {
+					replacement := w.document
+					b.updates = append(b.updates, UpdateBatchItem{
+						DocumentID: w.docID,
+						Update: func(current []byte) ([]byte, bool, error) {
+							return replacement, true, nil
+						},
+					})
+				}
+			case txnOpDelete:
+				if snapExists {
+					b.deleteIDs = append(b.deleteIDs, w.docID)
+				}
+			}
+		}
+		if len(b.insertIDs) > 0 || len(b.updates) > 0 || len(b.deleteIDs) > 0 {
+			batches = append(batches, b)
+		}
+	}
+	return &txnNativeCommitPrep{
+		writeColNames: writeColNames,
+		boundColNames: boundColNames,
+		boundCols:     boundCols,
+		batches:       batches,
+	}
+}
+
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool) error {
+	if prep == nil {
+		prep = tx.prepareNativeCommitLocked()
+	}
+	boundColNames := prep.boundColNames
+	boundCols := prep.boundCols
 
 	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts).
 	for colName, st := range tx.collections {
@@ -2296,60 +2511,22 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 
-	// 4. Replay net staged writes into NativeJSONTxn.
-	stagedMutations := false
-	for _, colName := range writeColNames {
-		st := tx.collections[colName]
-		var (
-			insertIDs  [][]byte
-			insertDocs [][]byte
-			updates    []UpdateBatchItem
-			deleteIDs  [][]byte
-		)
-		sortedKeys := make([]string, 0, len(st.writes))
-		for k := range st.writes {
-			sortedKeys = append(sortedKeys, k)
-		}
-		sort.Strings(sortedKeys)
-
-		for _, k := range sortedKeys {
-			w := st.writes[k]
-			snapExists := st.snapExisted[k]
-			switch w.op {
-			case txnOpPut:
-				if !snapExists {
-					insertIDs = append(insertIDs, w.docID)
-					insertDocs = append(insertDocs, w.document)
-				} else {
-					replacement := w.document
-					updates = append(updates, UpdateBatchItem{
-						DocumentID: w.docID,
-						Update: func(current []byte) ([]byte, bool, error) {
-							return replacement, true, nil
-						},
-					})
-				}
-			case txnOpDelete:
-				if snapExists {
-					deleteIDs = append(deleteIDs, w.docID)
-				}
-			}
-		}
-		if len(insertIDs) > 0 {
-			stagedMutations = true
-			if err := ntx.InsertBatchInto(colName, insertIDs, insertDocs); err != nil {
+	// 4. Replay pre-sorted net staged writes into NativeJSONTxn.
+	stagedMutations := len(prep.batches) > 0
+	for i := range prep.batches {
+		b := &prep.batches[i]
+		if len(b.insertIDs) > 0 {
+			if err := ntx.InsertBatchInto(b.colName, b.insertIDs, b.insertDocs); err != nil {
 				return err
 			}
 		}
-		if len(updates) > 0 {
-			stagedMutations = true
-			if _, err := ntx.UpdateBatchInto(colName, updates); err != nil {
+		if len(b.updates) > 0 {
+			if _, err := ntx.UpdateBatchInto(b.colName, b.updates); err != nil {
 				return err
 			}
 		}
-		if len(deleteIDs) > 0 {
-			stagedMutations = true
-			if _, err := ntx.DeleteBatchFrom(colName, deleteIDs); err != nil {
+		if len(b.deleteIDs) > 0 {
+			if _, err := ntx.DeleteBatchFrom(b.colName, b.deleteIDs); err != nil {
 				return err
 			}
 		}
@@ -2411,6 +2588,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return ErrTxnConflict
 		}
 		return err
+	}
+	if unlockCommitMu != nil && recorded != nil {
+		if !*recorded {
+			*recorded = true
+			newSeq := tx.manager.txnSeq.Add(1)
+			tx.recordCommittedKeysLocked(newSeq)
+		}
+		unlockCommitMu()
 	}
 	return nil
 }

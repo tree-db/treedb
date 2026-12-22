@@ -494,6 +494,9 @@ type CollectionManager struct {
 	txnKeyVer        map[txnKeyID]uint64
 	txnCollectionVer map[string]uint64
 	txnEvictedSeq    uint64
+	txnKeyVerPruneAt int
+	txnActiveMu      sync.Mutex
+	txnActiveSeqs    map[*Transaction]uint64
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex

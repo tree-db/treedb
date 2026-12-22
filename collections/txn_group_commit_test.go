@@ -282,10 +282,7 @@ func TestTxnGroupCommit_PostInstallErrorAdvancesTxnSeqAndReleasesRowLocks(t *tes
 	// Row locks from the failed post-install txn must have been released cleanly.
 	if v, ok := txnManagerRowLocks.Load(mgr); ok {
 		tbl := v.(*txnRowLockTable)
-		tbl.mu.Lock()
-		nLocks := len(tbl.locks)
-		tbl.mu.Unlock()
-		if nLocks != 0 {
+		if nLocks := tbl.totalLocks(); nLocks != 0 {
 			t.Fatalf("expected 0 retained rowLocks after post-install error, got %d", nLocks)
 		}
 	}

@@ -711,6 +711,76 @@ func uniqueIndexConflictMatchesTarget(err error, targetNames []string) bool {
 	return false
 }
 
+type onConflictDefaultCacheKey struct {
+	rowIdx      int
+	assignIdx   int
+	colName     string
+	defaultExpr string
+}
+
+type preparedOnConflictInsert struct {
+	format       collections.DocumentFormat
+	hasRowSchema bool
+	schemaCols   []collections.RowColumnDef
+	ids          [][]byte
+	docs         [][]byte
+	rawJSONs     [][]byte
+	rowValues    [][]collections.RowValue
+}
+
+type onConflictRetryCache struct {
+	prepared         *preparedOnConflictInsert
+	doUpdateDefaults map[onConflictDefaultCacheKey]collections.RowValue
+}
+
+type onConflictRetryCacheKey struct{}
+type onConflictBeforeCommitHookKey struct{}
+
+func withOnConflictRetryCache(ctx context.Context, cache *onConflictRetryCache) context.Context {
+	return context.WithValue(ctx, onConflictRetryCacheKey{}, cache)
+}
+
+func onConflictRetryCacheFromCtx(ctx context.Context) *onConflictRetryCache {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(onConflictRetryCacheKey{}).(*onConflictRetryCache)
+	return c
+}
+
+func withOnConflictBeforeCommitHook(ctx context.Context, fn func(attempt int, tx *collections.Transaction) error) context.Context {
+	return context.WithValue(ctx, onConflictBeforeCommitHookKey{}, fn)
+}
+
+func onConflictBeforeCommitHookFromCtx(ctx context.Context) func(attempt int, tx *collections.Transaction) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(onConflictBeforeCommitHookKey{}).(func(attempt int, tx *collections.Transaction) error)
+	return fn
+}
+
+func equalRowSchemaCols(a []collections.RowColumnDef, schema *collections.RowSchema) bool {
+	if schema == nil {
+		return len(a) == 0
+	}
+	if len(a) != len(schema.Columns) {
+		return false
+	}
+	for i := range a {
+		if a[i] != schema.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// execInsertOnConflictAutocommitCore executes an autocommit INSERT ... ON CONFLICT
+// with optimistic conflict retries. It pins the statement clock once and memoizes
+// prepared INSERT rows (including volatile defaults and auto-IDs) and DO UPDATE
+// DEFAULT evaluations per (row, assignment) position across internal retries so
+// retries neither shift NOW()/CURRENT_TIMESTAMP/CURRENT_DATE nor burn extra
+// sequence values (e.g. nextval(...)).
 func execInsertOnConflictAutocommitCore(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -720,6 +790,10 @@ func execInsertOnConflictAutocommitCore(
 	wantReturning bool,
 	qOpts query.QueryOptions,
 ) (int64, driver.Rows, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
+	retryCache := &onConflictRetryCache{}
+	ctx = withOnConflictRetryCache(ctx, retryCache)
+	beforeCommitHook := onConflictBeforeCommitHookFromCtx(ctx)
 	const maxConflictRetries = 64
 	// Track consecutive ErrUniqueIndexConflict retries where no targeted
 	// conflict was found so an untargeted secondary unique index violation
@@ -738,6 +812,12 @@ func execInsertOnConflictAutocommitCore(
 		if err != nil {
 			_ = tx.Abort()
 			return 0, nil, err
+		}
+		if beforeCommitHook != nil {
+			if hErr := beforeCommitHook(attempt, tx); hErr != nil {
+				_ = tx.Abort()
+				return 0, nil, hErr
+			}
 		}
 		err = tx.Commit(ctx)
 		if err == nil {
@@ -944,38 +1024,65 @@ func execInsertOnConflictInTxWithTargetInner(
 		rawJSONs  [][]byte
 		rowValues [][]collections.RowValue
 	)
-	if meta.Options.RowSchema != nil {
-		if docColIdx >= 0 {
-			return 0, target, nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
-		}
-		ids, rowValues, err = prepareInsertRowSchema(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
-		if err != nil {
-			return 0, target, nil, err
-		}
-		docs, rawJSONs, err = encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
-		if err != nil {
-			return 0, target, nil, err
-		}
+	retryCache := onConflictRetryCacheFromCtx(ctx)
+	hasRowSchema := meta.Options.RowSchema != nil
+	if retryCache != nil && retryCache.prepared != nil &&
+		retryCache.prepared.format == format &&
+		retryCache.prepared.hasRowSchema == hasRowSchema &&
+		equalRowSchemaCols(retryCache.prepared.schemaCols, meta.Options.RowSchema) {
+		ids = retryCache.prepared.ids
+		docs = retryCache.prepared.docs
+		rawJSONs = retryCache.prepared.rawJSONs
+		rowValues = retryCache.prepared.rowValues
 	} else {
-		ids, docs, err = prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
-		if err != nil {
-			return 0, target, nil, err
-		}
-		if format == collections.DocumentFormatTemplateV1 {
-			rawJSONs = make([][]byte, len(docs))
-			for i, rawJSON := range docs {
-				rawJSONs[i] = rawJSON
-				var enc collections.TemplateV1Encoder
-				b, err := enc.EncodeDocumentJSON(rawJSON)
-				if err != nil {
-					return 0, target, nil, err
+		if meta.Options.RowSchema != nil {
+			if docColIdx >= 0 {
+				return 0, target, nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+			}
+			ids, rowValues, err = prepareInsertRowSchema(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
+			if err != nil {
+				return 0, target, nil, err
+			}
+			docs, rawJSONs, err = encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+			if err != nil {
+				return 0, target, nil, err
+			}
+		} else {
+			ids, docs, err = prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+			if err != nil {
+				return 0, target, nil, err
+			}
+			if format == collections.DocumentFormatTemplateV1 {
+				rawJSONs = make([][]byte, len(docs))
+				for i, rawJSON := range docs {
+					rawJSONs[i] = rawJSON
+					var enc collections.TemplateV1Encoder
+					b, err := enc.EncodeDocumentJSON(rawJSON)
+					if err != nil {
+						return 0, target, nil, err
+					}
+					docs[i] = b
 				}
-				docs[i] = b
+			}
+			for i := range ids {
+				if len(ids[i]) == 0 {
+					ids[i] = []byte(bson.NewObjectID().Hex())
+				}
 			}
 		}
-		for i := range ids {
-			if len(ids[i]) == 0 {
-				ids[i] = []byte(bson.NewObjectID().Hex())
+		if retryCache != nil {
+			var schemaCols []collections.RowColumnDef
+			if meta.Options.RowSchema != nil {
+				schemaCols = append([]collections.RowColumnDef(nil), meta.Options.RowSchema.Columns...)
+			}
+			retryCache.prepared = &preparedOnConflictInsert{
+				format:       format,
+				hasRowSchema: hasRowSchema,
+				schemaCols:   schemaCols,
+				ids:          ids,
+				docs:         docs,
+				rawJSONs:     rawJSONs,
+				rowValues:    rowValues,
 			}
 		}
 	}
@@ -1221,10 +1328,31 @@ func execInsertOnConflictInTxWithTargetInner(
 								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 							}
 						}
-						rv, dErr := evalColumnDefaultRowValue(ctx, defCol, mgr)
+						var rv collections.RowValue
+						cacheKey := onConflictDefaultCacheKey{
+							rowIdx:      i,
+							assignIdx:   aIdx,
+							colName:     defCol.Name,
+							defaultExpr: defCol.DefaultExpr,
+						}
+						if retryCache != nil && retryCache.doUpdateDefaults != nil {
+							if cached, ok := retryCache.doUpdateDefaults[cacheKey]; ok {
+								rv = cached
+								evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+								continue
+							}
+						}
+						var dErr error
+						rv, dErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
 						if dErr != nil {
 							rollbackStmt()
 							return 0, target, nil, dErr
+						}
+						if retryCache != nil {
+							if retryCache.doUpdateDefaults == nil {
+								retryCache.doUpdateDefaults = make(map[onConflictDefaultCacheKey]collections.RowValue)
+							}
+							retryCache.doUpdateDefaults[cacheKey] = rv
 						}
 						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
 						continue

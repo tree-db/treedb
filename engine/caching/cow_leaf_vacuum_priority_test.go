@@ -14,6 +14,7 @@ type noCandidatesPackBackend struct {
 	*privateCOWPackHeldBackend
 	debtCalls int
 	packCalls int
+	ran       bool
 }
 
 func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
@@ -23,6 +24,18 @@ func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
 
 func (b *noCandidatesPackBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
 	b.packCalls++
+	if b.ran {
+		return backenddb.LeafGenerationPackRunOnceStats{
+			Ran: true,
+			Plan: backenddb.LeafGenerationPlan{
+				Admission:            "eligible",
+				ExpectedReclaimBytes: 2 * privateCOWLeafPackEmergencyDebtBytes,
+			},
+			Selection: backenddb.LeafGenerationPackSelection{
+				ExpectedReclaimBytes: privateCOWLeafPackEmergencyDebtBytes,
+			},
+		}, nil
+	}
 	return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
 }
 
@@ -137,5 +150,91 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 					attempted, err, backend.packCalls)
 			}
 		})
+	}
+}
+
+func TestPrivateCOWLeafPackProductiveEmergencyPackKeeps3sCadenceAcrossCooldownTick(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base, ran: true}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 1 {
+		t.Fatalf("initial productive emergency pack did not run: ran=%v calls=%d skip=%q",
+			ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	}
+
+	// Simulate the next 1-second cooldown tick writing index_vacuum_priority
+	// into diagnostic skip telemetry while GC deleted zero generations.
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	_ = cache.maybeRunPeriodicVlogGenerationMaintenance(false)
+	if backend.packCalls != 1 {
+		t.Fatalf("cooldown tick ran pack early: calls=%d", backend.packCalls)
+	}
+	if got := atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason); got != "index_vacuum_priority" {
+		t.Fatalf("cooldown skip reason = %q, want %q", got, "index_vacuum_priority")
+	}
+
+	// Once the 3-second debt interval elapses (well before 30s), the productive
+	// emergency pack must remain eligible on the 3-second cadence.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 2 {
+		t.Fatalf("productive emergency pack slowed down after cooldown tick: ran=%v calls=%d skip=%q",
+			ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	}
+}
+
+func TestPrivateCOWLeafPackVacuumPriorityCachesNegativeEmergencyDebtProbe(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}
+	cache.backend = backend
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	now := time.Now()
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(now); ok || reason != "index_vacuum_priority" {
+		t.Fatalf("first denied check = (%v, %q), want (false, %q)", ok, reason, "index_vacuum_priority")
+	}
+	if backend.debtCalls != 1 {
+		t.Fatalf("expected 1 LeafGenerationSealedDebt probe, got %d", backend.debtCalls)
+	}
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(now.Add(time.Second)); ok || reason != "index_vacuum_priority" {
+		t.Fatalf("cached denied check = (%v, %q), want (false, %q)", ok, reason, "index_vacuum_priority")
+	}
+	if backend.debtCalls != 1 {
+		t.Fatalf("repeated denied tick re-probed LeafGenerationSealedDebt during cache window: got %d, want 1", backend.debtCalls)
+	}
+
+	// Cheap reclaim-byte override remains immediate even while the negative
+	// sealed-generation probe is cached.
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(privateCOWLeafPackEmergencyDebtBytes)
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(now.Add(time.Second)); !ok || reason != "" {
+		t.Fatalf("reclaim-byte emergency override blocked by negative probe cache: (%v, %q)", ok, reason)
+	}
+	if backend.debtCalls != 1 {
+		t.Fatalf("reclaim-byte emergency override unexpectedly probed LeafGenerationSealedDebt: got %d, want 1", backend.debtCalls)
+	}
+
+	// After the probe interval expires, the next denied tick probes again.
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(now.Add(privateCOWLeafPackDebtInterval + time.Second)); ok || reason != "index_vacuum_priority" {
+		t.Fatalf("post-expiry denied check = (%v, %q), want (false, %q)", ok, reason, "index_vacuum_priority")
+	}
+	if backend.debtCalls != 2 {
+		t.Fatalf("expected fresh LeafGenerationSealedDebt probe after interval expiry, got %d", backend.debtCalls)
 	}
 }

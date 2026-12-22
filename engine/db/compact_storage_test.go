@@ -3655,8 +3655,11 @@ func TestCompactStorageFullLeafPackDefaultUsesByteBudgetNotGenerationCap(t *test
 	if opts.LeafPackMaxGenerationsPerPass != 0 {
 		t.Fatalf("LeafPackMaxGenerationsPerPass=%d want 0 (byte-budget only)", opts.LeafPackMaxGenerationsPerPass)
 	}
-	if opts.LeafPackMaxBytesToCopyPerPass != 1<<30 {
-		t.Fatalf("LeafPackMaxBytesToCopyPerPass=%d want %d", opts.LeafPackMaxBytesToCopyPerPass, int64(1<<30))
+	if opts.LeafPackMaxBytesToCopyPerPass != defaultCompactStorageLeafPackMaxBytesToCopyPerPass {
+		t.Fatalf("LeafPackMaxBytesToCopyPerPass=%d want %d", opts.LeafPackMaxBytesToCopyPerPass, defaultCompactStorageLeafPackMaxBytesToCopyPerPass)
+	}
+	if direct := compactStorageLeafPackFromPlanOptions(CompactStorageOptions{Mode: CompactStorageFull}, nil, nil); direct.MaxBytesToCopy != defaultCompactStorageLeafPackMaxBytesToCopyPerPass {
+		t.Fatalf("direct compactStorageLeafPackFromPlanOptions MaxBytesToCopy=%d want %d", direct.MaxBytesToCopy, defaultCompactStorageLeafPackMaxBytesToCopyPerPass)
 	}
 
 	plan := LeafGenerationPlan{Admission: leafGenerationPlanAdmissionEligible}
@@ -4114,7 +4117,7 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	}
 
 	// Write a large sequential batch that naturally rotates into multiple
-	// small (~2 MiB) sealed generations with 0 dead bytes, mirroring batch_write.
+	// small (~2 MiB) files with 0 dead bytes, mirroring batch_write.
 	writeBatch("1_seq", 0, 36000, 0x33)
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf(3): %v", err)
@@ -4124,6 +4127,10 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	// Same-epoch co-grouping packs one commit's files into one generation;
+	// split sealed multi-file generations here so this test still exercises
+	// legacy 1-file-per-generation small zero-dead consolidation.
+	splitSealedLeafGenerationsForConsolidationTest(t, db, false)
 
 	// Quick mode must NOT select 0-dead-byte small generations for consolidation.
 	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
@@ -4306,6 +4313,7 @@ func TestCompactStorageFullConsolidatesSub1MiBZeroDeadSealedLeafGenerationsAndNo
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(1): %v", err)
 	}
+	splitSealedLeafGenerationsForConsolidationTest(t, db, true)
 
 	planBelow, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageFull,
@@ -4351,6 +4359,7 @@ func TestCompactStorageFullConsolidatesSub1MiBZeroDeadSealedLeafGenerationsAndNo
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(2): %v", err)
 	}
+	splitSealedLeafGenerationsForConsolidationTest(t, db, true)
 
 	// Quick mode must NOT select 0-dead-byte sub-1 MiB generations.
 	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
@@ -5088,5 +5097,16 @@ func TestCompactStorageFullConsolidatesSmallSealedPrimaryValueLogSegments(t *tes
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopened Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
 		}
+	}
+}
+
+// splitSealedLeafGenerationsForConsolidationTest splits multi-file generations
+// into 1-file generations (preserving the latest file as writable when
+// includeWritable is true) so consolidation tests can exercise legacy
+// 1-file-per-generation zero-dead fixtures after same-epoch co-grouping.
+func splitSealedLeafGenerationsForConsolidationTest(t *testing.T, db *DB, includeWritable bool) {
+	t.Helper()
+	if err := db.SplitLeafGenerationManifestForTest(includeWritable); err != nil {
+		t.Fatalf("SplitLeafGenerationManifestForTest: %v", err)
 	}
 }

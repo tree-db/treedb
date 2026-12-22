@@ -30,6 +30,7 @@ const (
 	privateCOWLeafPackDebtGenerations            = 6
 	privateCOWLeafPackDebtBytes                  = 64 << 20
 	privateCOWLeafPackEmergencyDebtBytes         = 256 << 20
+	privateCOWLeafPackEmergencyDebtGenerations   = 64
 	privateCOWLeafPackDebtInterval               = 3 * time.Second
 	privateCOWLeafPackDebtGenerationsBatch       = 6
 	privateCOWLeafPackDebtCopyBytes              = 64 << 20
@@ -344,8 +345,11 @@ func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) 
 		return true, ""
 	}
 	if db != nil {
+		if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= privateCOWLeafPackEmergencyDebtBytes {
+			return true, ""
+		}
 		if reader, ok := db.backend.(backendLeafGenerationSealedDebtReader); ok {
-			if _, sealedBytes := reader.LeafGenerationSealedDebt(); sealedBytes >= privateCOWLeafPackEmergencyDebtBytes {
+			if sealedGens, _ := reader.LeafGenerationSealedDebt(); sealedGens >= privateCOWLeafPackEmergencyDebtGenerations {
 				return true, ""
 			}
 		}
@@ -906,6 +910,22 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 	}
 	if stats.Plan.CodecUpgradeSkippedIncompressible > 0 {
 		db.vlogCodecUpgrade.leafSkippedIncompressible.Add(uint64(stats.Plan.CodecUpgradeSkippedIncompressible))
+	}
+	if stats.Plan.Admission == "eligible" {
+		if stats.Ran {
+			rem := stats.Plan.ExpectedReclaimBytes - stats.Selection.ExpectedReclaimBytes
+			if rem < 0 {
+				rem = 0
+			}
+			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(rem)
+		} else if !packTimedOut {
+			// Selection rejected the plan (e.g. oversized candidate or below
+			// threshold); clear the emergency pack override so unselectable
+			// debt cannot permanently bypass foreground admission.
+			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
+		}
+	} else if !packTimedOut {
+		db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
 	}
 	if !stats.Ran {
 		if !packTimedOut {

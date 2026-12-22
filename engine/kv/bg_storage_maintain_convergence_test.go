@@ -102,14 +102,14 @@ func TestBgStorageMaintain_AutonomousPassesUseBoundedBudgetsAndConverge(t *testi
 		t.Fatalf("autonomous LeafPackMaxPasses=%d want %d", autoOpts.LeafPackMaxPasses, defaultBgCompactAutonomousLeafPackMaxPasses)
 	}
 	if autoOpts.LeafPackMaxBytesToCopyPerPass != 0 {
-		t.Fatalf("autonomous LeafPackMaxBytesToCopyPerPass=%d want 0 (preserve Full 1 GiB single-generation ceiling)", autoOpts.LeafPackMaxBytesToCopyPerPass)
+		t.Fatalf("autonomous LeafPackMaxBytesToCopyPerPass=%d want 0 (use bounded 256 MiB Full default)", autoOpts.LeafPackMaxBytesToCopyPerPass)
 	}
 	if autoOpts.ValueLogRewriteMaxCopiedBytes != defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes {
 		t.Fatalf("autonomous ValueLogRewriteMaxCopiedBytes=%d want %d", autoOpts.ValueLogRewriteMaxCopiedBytes, defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes)
 	}
 
-	// Verify an oversized (>256 MiB live) actionable generation remains selectable
-	// under autonomous Band-2 Full-mode options (using Full's 1 GiB per-pass cap).
+	// Verify callers needing an explicit >256 MiB single-generation ceiling can
+	// still opt into a higher MaxBytesToCopy (e.g. 1 GiB).
 	const largeGenLive = 300 << 20
 	const largeGenDead = 300 << 20
 	largePlan := treedbdb.LeafGenerationPlan{
@@ -128,7 +128,7 @@ func TestBgStorageMaintain_AutonomousPassesUseBoundedBudgetsAndConverge(t *testi
 		},
 	}
 	sel, err := treedbdb.SelectLeafGenerationPackCandidates(largePlan, treedbdb.LeafGenerationPackSelectOptions{
-		MaxBytesToCopy: 1 << 30, // Full-mode default when LeafPackMaxBytesToCopyPerPass == 0
+		MaxBytesToCopy: 1 << 30,
 	})
 	if err != nil {
 		t.Fatalf("SelectLeafGenerationPackCandidates(300 MiB live / 300 MiB dead): %v", err)

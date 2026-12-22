@@ -45,10 +45,9 @@ const (
 )
 
 func autonomousCompactStorageOptions(mode CompactStorageMode) CompactStorageOptions {
-	// Keep LeafPackMaxBytesToCopyPerPass at zero so Quick mode uses its 256 MiB
-	// default and Full mode preserves its 1 GiB single-generation ceiling
-	// (preventing >256 MiB sealed generations from becoming permanently
-	// ineligible), while capping multi-pass count and value-log rewrite bytes.
+	// Keep LeafPackMaxBytesToCopyPerPass at zero so both Quick and Full modes
+	// use their bounded 256 MiB default, while capping multi-pass count and
+	// value-log rewrite bytes.
 	opts := CompactStorageOptions{
 		Mode:                          mode,
 		AllowStaleAuditSnapshot:       true,

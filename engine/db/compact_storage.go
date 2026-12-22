@@ -2370,17 +2370,19 @@ func normalizeCompactStorageOptions(opts CompactStorageOptions) CompactStorageOp
 	if opts.LeafPackMaxBytesToCopyPerPass == 0 {
 		switch opts.Mode {
 		case CompactStorageQuick:
-			opts.LeafPackMaxBytesToCopyPerPass = 256 << 20
+			opts.LeafPackMaxBytesToCopyPerPass = defaultCompactStorageLeafPackMaxBytesToCopyPerPass
 		case CompactStorageExhaustive:
 			opts.LeafPackMaxBytesToCopyPerPass = 0
 		default:
-			opts.LeafPackMaxBytesToCopyPerPass = 1 << 30
+			opts.LeafPackMaxBytesToCopyPerPass = defaultCompactStorageLeafPackMaxBytesToCopyPerPass
 		}
 	}
 	return opts
 }
 
 const (
+	defaultCompactStorageLeafPackMaxBytesToCopyPerPass int64 = 256 << 20
+
 	compactStoragePolicyValueLogRewriteMinStaleRatio = 0.30
 	compactStoragePolicyValueLogRewriteMinStaleBytes = 8 << 20
 	compactStorageMaterialStaleValueLogRatioPPM      = uint64(50_000) // 5%
@@ -2458,6 +2460,9 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		LeafFrameK:                 clampPositiveLeafGenerationPackLeafFrameK(opts.LeafPackLeafFrameK),
 		ProtectedRootIDs:           protectedRootIDs,
 		ProtectedSystemRootIDs:     protectedSystemRootIDs,
+	}
+	if !out.Force && opts.Mode != CompactStorageExhaustive && out.MaxBytesToCopy == 0 {
+		out.MaxBytesToCopy = defaultCompactStorageLeafPackMaxBytesToCopyPerPass
 	}
 	if !out.Force && opts.Mode == CompactStorageFull {
 		out.consolidateSmallGenerationMinBytes = compactStorageFullConsolidateSmallGenMinBytes

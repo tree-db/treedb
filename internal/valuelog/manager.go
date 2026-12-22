@@ -3439,6 +3439,10 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 		return &fileNotFoundError{id: fileID}
 	}
 	key := m.currentWritableKeyLocked(lane, fileID)
+	// Clear any sealed-mmap reservation/cooldown owned by the incoming file
+	// before demoting the outgoing writer so its reservation is not counted
+	// against the sealed budget or left active while writable.
+	m.clearSealedMmapCooldownLocked(fileID)
 	if previousFileID != 0 && previousFileID != fileID {
 		m.demoteCurrentWritableLocked(previousFileID, fileID)
 	}
@@ -4624,7 +4628,7 @@ func (m *Manager) activeSealedMmapReserveLocked(bucketIdx int, now time.Time, ma
 	if res.target == nil {
 		return nil
 	}
-	if !now.Before(res.expiresAt) || res.countCap != int64(maxSegments) || res.bytesCap != maxBytes || m.files[res.targetID] != res.target {
+	if !now.Before(res.expiresAt) || res.countCap != int64(maxSegments) || res.bytesCap != maxBytes || m.files[res.targetID] != res.target || res.target.currentWritable.Load() {
 		*res = sealedMmapPendingReserve{}
 		return nil
 	}
@@ -4853,43 +4857,8 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	if len(candidates) == 0 {
 		return false, reason
 	}
-	// Pick coldest sealed segment first; break hit-count ties by oldest
-	// admission (LRU) instead of lowest file ID to avoid scan-order lockstep
-	// thrashing after restart.
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].hits != candidates[j].hits {
-			return candidates[i].hits < candidates[j].hits
-		}
-		ti, tj := candidates[i].lastAdmit, candidates[j].lastAdmit
-		if !ti.Equal(tj) {
-			return ti.Before(tj)
-		}
-		return candidates[i].file.ID < candidates[j].file.ID
-	})
-
-	// Estimate minimum evictions required before retiring any victim so we do
-	// not perform wasted partial evictions when paced or under-capacity.
-	simSegments := mappedSealed
-	simBytes := mappedSealedBytes
-	needed := 0
-	for i := range candidates {
-		if stillOver, _ := wouldEvictOver(simSegments, simBytes); !stillOver {
-			break
-		}
-		if simSegments > 0 {
-			simSegments--
-		}
-		if simBytes >= candidates[i].bytes {
-			simBytes -= candidates[i].bytes
-		} else {
-			simBytes = 0
-		}
-		needed++
-	}
-	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
-		return false, stillReason
-	}
 	bucket := &m.sealedMmapEvictBucket[bucketIdx]
+	var needed int
 	recordRateLimit := func(need float64) (bool, sealedLazyMmapDenyReason) {
 		wait := bucket.deficitWait(now, need)
 		if wait <= 0 {
@@ -4913,6 +4882,82 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
 		m.sealedMmapRateLimited.Add(1)
 		return false, sealedLazyMmapDenyNone
+	}
+	// Fast path when no eviction token is available: preserve feasibility,
+	// retry timing, and multi-victim priority with O(N) selection instead of
+	// sorting the full candidate slice under m.mu.
+	if !bucket.canConsume(now, 1) {
+		var totalEvictBytes uint64
+		coldIdx := 0
+		for i := range candidates {
+			totalEvictBytes += candidates[i].bytes
+			if i > 0 {
+				ci, cc := &candidates[i], &candidates[coldIdx]
+				if ci.hits < cc.hits || (ci.hits == cc.hits && (ci.lastAdmit.Before(cc.lastAdmit) || (ci.lastAdmit.Equal(cc.lastAdmit) && ci.file.ID < cc.file.ID))) {
+					coldIdx = i
+				}
+			}
+		}
+		remSegs := mappedSealed - len(candidates)
+		if remSegs < 0 {
+			remSegs = 0
+		}
+		var remBytes uint64
+		if mappedSealedBytes > totalEvictBytes {
+			remBytes = mappedSealedBytes - totalEvictBytes
+		}
+		if stillOver, stillReason := wouldEvictOver(remSegs, remBytes); stillOver {
+			return false, stillReason
+		}
+		oneRemSegs := mappedSealed
+		if oneRemSegs > 0 {
+			oneRemSegs--
+		}
+		var oneRemBytes uint64
+		if mappedSealedBytes > candidates[coldIdx].bytes {
+			oneRemBytes = mappedSealedBytes - candidates[coldIdx].bytes
+		}
+		if stillOver, _ := wouldEvictOver(oneRemSegs, oneRemBytes); stillOver {
+			needed = 2
+		} else {
+			needed = 1
+		}
+		return recordRateLimit(1)
+	}
+	// Pick coldest sealed segment first; break hit-count ties by oldest
+	// admission (LRU) instead of lowest file ID to avoid scan-order lockstep
+	// thrashing after restart.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].hits != candidates[j].hits {
+			return candidates[i].hits < candidates[j].hits
+		}
+		ti, tj := candidates[i].lastAdmit, candidates[j].lastAdmit
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return candidates[i].file.ID < candidates[j].file.ID
+	})
+
+	// Estimate minimum evictions required before retiring any victim so we do
+	// not perform wasted partial evictions when paced or under-capacity.
+	simSegments := mappedSealed
+	simBytes := mappedSealedBytes
+	for i := range candidates {
+		if stillOver, _ := wouldEvictOver(simSegments, simBytes); !stillOver {
+			break
+		}
+		if simSegments > 0 {
+			simSegments--
+		}
+		if simBytes >= candidates[i].bytes {
+			simBytes -= candidates[i].bytes
+		} else {
+			simBytes = 0
+		}
+		needed++
+	}
+	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
+		return false, stillReason
 	}
 	// When an admission fits within the burst cap, require all needed tokens up
 	// front to avoid wasted partial evictions. When it legitimately requires

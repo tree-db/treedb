@@ -753,6 +753,51 @@ func TestSealedLazyMmap_MultiVictimPriorityPreventsSingleVictimStarvation(t *tes
 	}
 }
 
+func TestSealedLazyMmap_PromoteReservationOwnerRetainsOutgoingMapping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	m, segs, clk := setupSealedThrashFixture(t, 2, 2, 4096, 1)
+	outgoing, incoming := segs[0], segs[1]
+
+	// Map outgoing and mark it current writable.
+	if _, err := outgoing.file.ReadAppend(outgoing.ptr, false, nil); err != nil {
+		t.Fatalf("map outgoing: %v", err)
+	}
+	if err := m.PromoteCurrentWritable(outgoing.file.ID); err != nil {
+		t.Fatalf("promote outgoing: %v", err)
+	}
+
+	// Seed a pending sealed reservation owned by incoming that consumes the
+	// sole sealed slot.
+	m.mu.Lock()
+	m.sealedMmapPendingReserve[1] = sealedMmapPendingReserve{
+		target:    incoming.file,
+		targetID:  incoming.file.ID,
+		bytes:     4096,
+		slots:     1,
+		expiresAt: clk.now().Add(defaultSealedMmapReserveTTL),
+		countCap:  1,
+		bytesCap:  1 << 30,
+	}
+	m.mu.Unlock()
+
+	// Promoting incoming must clear its reservation before demoting outgoing,
+	// so outgoing retains its mmap inside the 1-slot sealed budget.
+	if err := m.PromoteCurrentWritableReplacing(incoming.file.ID, outgoing.file.ID); err != nil {
+		t.Fatalf("promote incoming: %v", err)
+	}
+	if data, _ := outgoing.file.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected outgoing mapping to be retained when incoming reservation cleared on promote")
+	}
+	m.mu.RLock()
+	resAfter := m.sealedMmapPendingReserve[1]
+	m.mu.RUnlock()
+	if resAfter.target != nil {
+		t.Fatalf("expected incoming reservation cleared on promote, got %+v", resAfter)
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")

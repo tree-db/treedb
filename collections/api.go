@@ -6542,6 +6542,18 @@ func (c *Collection) ensureWriteDomainLocked(domain *collectionWriteDomain) (*co
 	return catalog, options, len(catalog.meta.Indexes) > 0, nil
 }
 
+var (
+	physicalRootRewriteTestHook               atomic.Pointer[func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool]
+	flushBufferedNoIndexBeforePublishTestHook atomic.Pointer[func()]
+)
+
+func (c *Collection) isPhysicalRootRewrite(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
+	if hook := physicalRootRewriteTestHook.Load(); hook != nil && *hook != nil {
+		return (*hook)(p, oldRootID, baseCommitSeq, newRootID)
+	}
+	return c.db.IsPhysicalRootRewrite(p, oldRootID, baseCommitSeq, newRootID)
+}
+
 func (c *Collection) revalidateBufferedWriteDomainLocked(domain *collectionWriteDomain) (*collectionCatalog, error) {
 	if c == nil || c.db == nil {
 		return nil, errCollectionDBNil
@@ -6605,7 +6617,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 				return errBufferedRootBaseMismatch(domain.meta.Name, rootName)
 			}
 			if rootID := catalog.rootID(rootName); rootID != baseRootID {
-				if len(domain.indexedPublishingUnits) == 0 && c.db.IsPhysicalRootRewrite(currentPager, baseRootID, domain.baseCommitSeq, rootID) {
+				if len(domain.indexedPublishingUnits) == 0 && c.isPhysicalRootRewrite(currentPager, baseRootID, domain.baseCommitSeq, rootID) {
 					needsPhysicalRebase = true
 					return nil
 				}
@@ -6622,7 +6634,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 			rebaseBufferedIndexedRootBaseIDsForCatalogLocked(domain, catalog)
 		}
 	} else {
-		if rootID := catalog.rootID(primaryRootName); rootID != domain.primaryRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.primaryRoot, domain.baseCommitSeq, rootID) {
+		if rootID := catalog.rootID(primaryRootName); rootID != domain.primaryRoot && !c.isPhysicalRootRewrite(currentPager, domain.primaryRoot, domain.baseCommitSeq, rootID) {
 			return nil, errConcurrentRootModification(domain.meta.Name, primaryRootName)
 		}
 		if !uint64SlicesEqual(catalog.overlayRootIDs(primaryRootName), domain.catalog.overlayRootIDs(primaryRootName)) {
@@ -6630,7 +6642,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 		}
 		if domain.templateTable != nil && domain.templateTable.Len() > 0 {
 			templateRootName := collectionTemplateRootName(domain.meta.Name)
-			if rootID := catalog.rootID(templateRootName); rootID != domain.templateRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.templateRoot, domain.baseCommitSeq, rootID) {
+			if rootID := catalog.rootID(templateRootName); rootID != domain.templateRoot && !c.isPhysicalRootRewrite(currentPager, domain.templateRoot, domain.baseCommitSeq, rootID) {
 				return nil, errConcurrentRootModification(domain.meta.Name, templateRootName)
 			}
 			if !uint64SlicesEqual(catalog.overlayRootIDs(templateRootName), domain.catalog.overlayRootIDs(templateRootName)) {
@@ -6825,45 +6837,79 @@ func (c *Collection) flushBufferedWritesLockedWithRawPublishState(domain *collec
 }
 
 func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, rawPublishLocked bool) error {
+	for attempt := 0; ; attempt++ {
+		retryable, err := c.flushBufferedNoIndexOnceLocked(domain, rawPublishLocked)
+		if err == nil {
+			return nil
+		}
+		if !retryable ||
+			attempt+1 >= maxCollectionMutationRetries ||
+			!isConcurrentRootModification(err) ||
+			backenddb.CommitPublicationAccepted(err) ||
+			errors.Is(err, ErrCommitAmbiguous) {
+			return err
+		}
+		var prevPager *pager.Pager
+		if domain.catalog != nil {
+			prevPager = domain.catalog.pager
+		}
+		prevSystemRoot := domain.baseSystemRoot
+		prevCommitSeq := domain.baseCommitSeq
+		prevPrimaryRoot := domain.primaryRoot
+		prevTemplateRoot := domain.templateRoot
+		if _, revalErr := c.revalidateBufferedWriteDomainLocked(domain); revalErr != nil {
+			return err
+		}
+		var curPager *pager.Pager
+		if domain.catalog != nil {
+			curPager = domain.catalog.pager
+		}
+		if curPager == prevPager &&
+			domain.baseSystemRoot == prevSystemRoot &&
+			domain.baseCommitSeq == prevCommitSeq &&
+			domain.primaryRoot == prevPrimaryRoot &&
+			domain.templateRoot == prevTemplateRoot {
+			return err
+		}
+	}
+}
+
+func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomain, rawPublishLocked bool) (bool, error) {
 	if domain == nil || domain.count == 0 || domain.table == nil {
-		return nil
+		return false, nil
 	}
 	if domain.catalog == nil {
-		return errCollectionNotFound
+		return false, errCollectionNotFound
 	}
-	catalog, err := c.revalidateBufferedWriteDomainLocked(domain)
-	if err != nil {
-		return err
+	if c == nil || c.db == nil {
+		return false, errCollectionDBNil
 	}
-	meta := catalog.meta
-	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
-		return err
-	}
-	if len(meta.Indexes) > 0 {
-		return errors.New("collections: buffered no-index writes cannot be flushed into indexed schema")
-	}
-	c.setMeta(meta)
-	rootName := collectionPrimaryRootName(meta.Name)
-	baseRoot := domain.primaryRoot
 	pin := c.db.AcquireSnapshot()
 	if pin == nil {
-		return backenddb.ErrClosed
+		return false, backenddb.ErrClosed
 	}
 	// Keep the base snapshot pinned through publish so page reuse cannot invalidate
 	// base roots before stale-root validation rejects concurrent modifications.
 	defer func() { _ = pin.Close() }()
-	pinnedCatalog, err := loadCollectionCatalog(pin, meta.Name)
+	// Revalidate directly on the pinned snapshot so a certified physical-only
+	// root rewrite (or pager swap) cannot open a TOCTOU window between
+	// revalidation and snapshot pinning.
+	catalog, err := c.revalidateBufferedWriteDomainAtSnapshotLocked(domain, pin)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if pinnedCatalog == nil {
-		return errCollectionNotFound
+	meta := catalog.meta
+	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
+		return false, err
 	}
-	if !sameCollectionMeta(pinnedCatalog.meta, meta) {
-		return fmt.Errorf("collections: concurrent schema modification detected for %q", meta.Name)
+	if len(meta.Indexes) > 0 {
+		return false, errors.New("collections: buffered no-index writes cannot be flushed into indexed schema")
 	}
-	if got := pinnedCatalog.rootID(rootName); got != baseRoot {
-		return errConcurrentRootModification(meta.Name, rootName)
+	c.setMeta(meta)
+	rootName := collectionPrimaryRootName(meta.Name)
+	baseRoot := domain.primaryRoot
+	if got := catalog.rootID(rootName); got != baseRoot {
+		return false, errConcurrentRootModification(meta.Name, rootName)
 	}
 	baseSystemRoot := snapshotSystemRoot(pin)
 	baseCommitSeq := snapshotCommitSeq(pin)
@@ -6873,8 +6919,8 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	if hasTemplateWrites {
 		templateRootName = collectionTemplateRootName(meta.Name)
 		baseTemplateRoot = domain.templateRoot
-		if got := pinnedCatalog.rootID(templateRootName); got != baseTemplateRoot {
-			return errConcurrentRootModification(meta.Name, templateRootName)
+		if got := catalog.rootID(templateRootName); got != baseTemplateRoot {
+			return false, errConcurrentRootModification(meta.Name, templateRootName)
 		}
 	}
 	rootNames := make([]string, 1, 2)
@@ -6883,12 +6929,12 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	baseRootIDs[rootName] = baseRoot
 	commandWALIntent, commandWALApplied, err := domain.pendingCommandWALCoverageIntentLocked(c.db)
 	if err != nil {
-		return err
+		return false, err
 	}
 	table := domain.table
 	publishTable, pointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, meta, rootName, table)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if pointerized {
 		defer resetCollectionRunTable(publishTable)
@@ -6906,7 +6952,7 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 		publishTemplateTable, templatePointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, meta, templateRootName, domain.templateTable)
 		if err != nil {
 			_ = iter.Close()
-			return err
+			return false, err
 		}
 		if templatePointerized {
 			defer resetCollectionRunTable(publishTemplateTable)
@@ -6919,6 +6965,9 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 			Iter:          templateIter,
 			StoragePolicy: domain.storagePolicy,
 		})
+	}
+	if hook := flushBufferedNoIndexBeforePublishTestHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
 	preflight := func() error {
 		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
@@ -6945,10 +6994,10 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 		_ = templateIter.Close()
 	}
 	if err != nil {
-		return err
+		return true, err
 	}
 	if len(rootIDs) != len(rootNames) {
-		return unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
+		return false, unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(domain.catalog, meta, rootNames, rootIDs)
 	domain.loaded = true
@@ -6982,7 +7031,7 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	if oldTemplateTable != nil {
 		resetCollectionRunTable(oldTemplateTable)
 	}
-	return nil
+	return false, nil
 }
 
 func (c *Collection) shouldBufferIndexedInserts(meta CollectionMeta) bool {

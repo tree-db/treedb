@@ -392,6 +392,75 @@ func TestPrivateCOWLeafPackCheckpointNoCandidatesDoesNotSlowPeriodicEmergency(t 
 	}
 }
 
+func TestPrivateCOWLeafPackCheckpointTimeoutStartsPeriodicBackoff(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base, packErr: context.DeadlineExceeded}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	cache.flushMu.Lock()
+	err := cache.maybeRunPrivateCOWLeafPackAtCheckpointLocked(context.Background(), false)
+	cache.flushMu.Unlock()
+	if err != nil {
+		t.Fatalf("handled checkpoint timeout returned error: %v", err)
+	}
+	if !cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		t.Fatal("handled checkpoint timeout did not set LastAttemptErrored")
+	}
+	if cache.vlogGenerationPrivateCOWPackLastAttemptNS.Load() == 0 {
+		t.Fatal("handled checkpoint timeout did not stamp LastAttemptNS")
+	}
+	callsAfterCheckpoint := backend.packCalls
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil || backend.packCalls != callsAfterCheckpoint {
+		t.Fatalf("immediate periodic retry was not suppressed after handled checkpoint timeout: attempted=%v err=%v calls=%d->%d",
+			attempted, err, callsAfterCheckpoint, backend.packCalls)
+	}
+}
+
+func TestPrivateCOWLeafPackNoopCheckpointPreservesPeriodicErrorCooldown(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeProductive)
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(true)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	cache.flushMu.Lock()
+	err := cache.maybeRunPrivateCOWLeafPackAtCheckpointLocked(context.Background(), false)
+	cache.flushMu.Unlock()
+	if err != nil || backend.packCalls != 1 {
+		t.Fatalf("no-op checkpoint failed: err=%v calls=%d", err, backend.packCalls)
+	}
+	if !cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		t.Fatal("no-op checkpoint cleared periodic LastAttemptErrored latch")
+	}
+	if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
+		t.Fatalf("error cooldown after no-op checkpoint = %s, want %s", interval, privateCOWLeafPackInterval)
+	}
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil || backend.packCalls != 1 {
+		t.Fatalf("periodic slice bypassed error cooldown after no-op checkpoint: attempted=%v err=%v calls=%d",
+			attempted, err, backend.packCalls)
+	}
+}
+
 func TestPrivateCOWLeafPackVacuumPriorityCachesNegativeEmergencyDebtProbe(t *testing.T) {
 	cache, base := privateCOWPackFixture(t)
 	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}

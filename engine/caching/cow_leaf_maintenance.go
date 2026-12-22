@@ -961,6 +961,7 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 	// timestamp when they make pack/GC progress or hit an error, so repeated
 	// no-op checkpoints cannot keep postponing periodic emergency work.
 	madeProgress := false
+	handledFailure := false
 	if adaptiveDebtBackoff {
 		db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 	}
@@ -972,7 +973,7 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			// start) so a full 5s timeout does not already expire its retry
 			// interval and retry back-to-back.
 			db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
-		} else if !adaptiveDebtBackoff && (madeProgress || retErr != nil) {
+		} else if !adaptiveDebtBackoff && (madeProgress || handledFailure || retErr != nil) {
 			db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 		}
 		if retErr != nil {
@@ -1120,6 +1121,7 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			// slower 30s cadence until a slice succeeds or debt clears.
 			fastDebtRetry := debtDeadline && !alreadyAtFloor
 			if !fastDebtRetry {
+				handledFailure = true
 				db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 			}
 			db.vlogGenerationLeafPackSkips.Add(1)
@@ -1363,21 +1365,27 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 		}
 		if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) || errors.Is(gcErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
 			db.reportPrivateCOWLeafGCTimeout("pack_followup", gcFallbackTimeout, gcErr)
+			handledFailure = true
 			db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 			return true, sliceCapped, nil
 		}
 		if gcErr != nil {
 			return true, sliceCapped, gcErr
 		}
-		db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut && !packDebtDeadline)
+		if adaptiveDebtBackoff || madeProgress || (packTimedOut && !packDebtDeadline) {
+			db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut && !packDebtDeadline)
+		}
 		return true, sliceCapped, nil
 	}
 	sliceCapped := packTimedOut || (stats.Ran && (len(stats.Selection.GenerationIDs) >= maxGenerations || stats.Selection.BytesToCopy >= maxCopyBytes/2))
 	if gcCtx.Err() != nil {
+		handledFailure = true
 		db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 		return true, sliceCapped, nil
 	}
-	db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut && !packDebtDeadline)
+	if adaptiveDebtBackoff || madeProgress || (packTimedOut && !packDebtDeadline) {
+		db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut && !packDebtDeadline)
+	}
 	return true, sliceCapped, nil
 }
 

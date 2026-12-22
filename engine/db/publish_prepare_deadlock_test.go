@@ -768,3 +768,85 @@ func TestPublishCommandWALRootsUsesNestedAdmissionUnderWriteMu(t *testing.T) {
 		t.Fatal("exclusive writer did not acquire lock after optimistic reader released")
 	}
 }
+
+// Exercises nested prepare admission through real RootPublicationBuildGroup
+// finalization (which holds durablePublishMu across prepareFlushApplyPublishNested).
+func TestBuildGroupFinalizationUsesNestedAdmissionWithQueuedWriter(t *testing.T) {
+	database, err := Open(Options{
+		Dir:                    t.TempDir(),
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	group, err := database.BeginRootPublicationBuildGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+
+	final := database.NewPhysicalBatch().(*Batch)
+	defer final.Close()
+	if err := final.Set([]byte("grouped-key"), []byte("grouped-val")); err != nil {
+		t.Fatal(err)
+	}
+	if err := final.SetRootPublicationBuildGroup(group, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an optimistic prepare read lease and queue an exclusive prepare writer.
+	database.publishPrepareMu.RLock()
+	optHeld := true
+	defer func() {
+		if optHeld {
+			database.publishPrepareMu.RUnlock()
+		}
+	}()
+	writerDone := make(chan struct{})
+	go func() {
+		database.publishPrepareMu.Lock()
+		database.publishPrepareMu.Unlock()
+		close(writerDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		database.publishPrepareMu.mu.Lock()
+		waiting := database.publishPrepareMu.writerWaiting > 0
+		database.publishPrepareMu.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("exclusive writer did not enter waiting state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Finalizing the group while holding durablePublishMu must proceed through
+	// prepareFlushApplyPublishNested before the optimistic RLock is released.
+	pubDone := make(chan error, 1)
+	go func() {
+		pubDone <- final.WriteSync()
+	}()
+	select {
+	case err := <-pubDone:
+		if err != nil {
+			t.Fatalf("final.WriteSync: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("grouped finalization blocked behind queued writer while holding durablePublishMu")
+	}
+
+	optHeld = false
+	database.publishPrepareMu.RUnlock()
+
+	select {
+	case <-writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exclusive writer did not acquire lock after optimistic reader released")
+	}
+}

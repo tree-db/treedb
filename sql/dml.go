@@ -1243,6 +1243,50 @@ func applyUpdateMultiRowAtomic(
 		}
 		return matched, stats, nil
 	}
+	if format != collections.DocumentFormatTemplateV1 && len(ids) > 1 && mgr != nil {
+		var stats UpdateStats
+		colName := col.Meta().Name
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			return 0, stats, err
+		}
+		var totalAffected int64
+		for i, id := range ids {
+			if err := ctx.Err(); err != nil {
+				_ = tx.Abort()
+				return 0, stats, err
+			}
+			var (
+				matched bool
+				uErr    error
+			)
+			if format == collections.DocumentFormatBSON {
+				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
+					return patchBSONDocument(current, allOps[i])
+				})
+			} else {
+				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
+					return patchJSONDocument(current, allOps[i])
+				})
+				if uErr == nil {
+					stats.JSONPatchUsed++
+				}
+			}
+			if uErr != nil {
+				_ = tx.Abort()
+				return 0, stats, uErr
+			}
+			if matched {
+				totalAffected++
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			return 0, stats, err
+		}
+		stats.ChunksExecuted = 1
+		return totalAffected, stats, nil
+	}
 	var stats UpdateStats
 	var totalAffected int64
 	for i, id := range ids {

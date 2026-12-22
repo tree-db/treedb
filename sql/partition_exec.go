@@ -1638,7 +1638,7 @@ func execPartitionedUpdate(
 	if len(children) == 0 {
 		return 0, stats, nil
 	}
-	if hasAnyDefault {
+	if hasAnyDefault || len(children) > 1 {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return 0, stats, err
@@ -1718,7 +1718,7 @@ func execPartitionedUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
-	if hasAnyDefault {
+	if hasAnyDefault || len(children) > 1 {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return nil, stats, err

@@ -1,4 +1,4 @@
-//go:build js
+//go:build wasm
 
 package kv
 
@@ -9,9 +9,9 @@ import (
 	backenddb "treedb.dev/engine/db"
 )
 
-// dstWorld is an opaque placeholder on js/wasm where go-dst-kit/dst does not
-// compile (syscall.EWOULDBLOCK is undefined). All helpers always delegate to
-// standard OS paths.
+// dstWorld is an opaque placeholder on wasm (js/wasm and wasip1/wasm) where
+// go-dst-kit/dst does not compile (syscall.EWOULDBLOCK is undefined). All
+// helpers always delegate to standard OS paths.
 type dstWorld struct{}
 
 func statWithWorld(_ *dstWorld, target string) (os.FileInfo, error) {

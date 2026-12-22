@@ -1,4 +1,4 @@
-//go:build !js
+//go:build !wasm
 
 package kv
 
@@ -530,4 +530,83 @@ func TestResolveOpenDir_PropagatesNonNotExistErrors(t *testing.T) {
 	if _, err := resolveOpenDir(filePath); err == nil {
 		t.Fatalf("resolveOpenDir(%q) = nil, want ENOTDIR error", filePath)
 	}
+}
+
+// TestExternalRecovery_DST_OpenInitializesWorldFS verifies that
+// OpenExternalRecovery's metadata initialization helper (initRecoveryMetadata)
+// creates the owner marker and checkpoints directory on World.FS() so a fresh
+// simdisk passes readCurrent + validateUncertifiedGenesis, and fails closed on
+// identity mismatch or nonempty unowned directories.
+//
+// Full end-to-end OpenExternalRecovery with simdisk also requires migrating
+// internal/lockfile and engine/db (Phase C3) off host-OS filepath.Abs.
+func TestExternalRecovery_DST_OpenInitializesWorldFS(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 100}, func(h *dsttest.Harness) {
+		h.Host("kv", func(w *dst.World) {
+			const dir = "kv-open-fresh"
+			o := makeDSTOwner(w, dir)
+			markerPath := filepath.Join(dir, externalRecoveryMarker)
+			markerBytes, err := json.Marshal(struct {
+				Version  int
+				Identity string
+			}{2, kvDSTIdentity})
+			if err != nil {
+				h.Failf("marshal marker: %v", err)
+				return
+			}
+
+			// 1. Fresh simulated directory: creates marker + checkpoints on World.FS().
+			if err := o.initRecoveryMetadata(markerPath, markerBytes); err != nil {
+				h.Failf("initRecoveryMetadata on fresh simdisk failed: %v", err)
+				return
+			}
+			if _, err := w.FS().Stat(markerPath); err != nil {
+				h.Failf("owner marker missing from World.FS(): %v", err)
+				return
+			}
+			if info, err := w.FS().Stat(filepath.Join(dir, "checkpoints")); err != nil || !info.IsDir() {
+				h.Failf("checkpoints dir missing from World.FS(): %v", err)
+				return
+			}
+			if _, ok, err := o.readCurrent(); err != nil || ok {
+				h.Failf("readCurrent on fresh simdisk = (ok=%v, err=%v), want (false, nil)", ok, err)
+				return
+			}
+			if err := o.validateUncertifiedGenesis(); err != nil {
+				h.Failf("validateUncertifiedGenesis failed after initRecoveryMetadata: %v", err)
+				return
+			}
+
+			// 2. Re-open with matching identity succeeds.
+			if err := o.initRecoveryMetadata(markerPath, markerBytes); err != nil {
+				h.Failf("idempotent initRecoveryMetadata failed: %v", err)
+				return
+			}
+
+			// 3. Re-open with mismatched identity fails closed with ErrExternalRecovery.
+			wrong := makeDSTOwner(w, dir)
+			wrong.config.Identity = "wrong-owner"
+			if err := wrong.initRecoveryMetadata(markerPath, markerBytes); !errors.Is(err, ErrExternalRecovery) {
+				h.Failf("expected ErrExternalRecovery on identity mismatch, got %v", err)
+				return
+			}
+
+			// 4. Nonempty unowned directory fails closed with ErrExternalRecovery.
+			const unowned = "kv-unowned-nonempty"
+			if err := externalEnsureDirW(w, 0o700, unowned); err != nil {
+				h.Failf("mkdir unowned: %v", err)
+				return
+			}
+			if err := externalAtomicFileW(w, filepath.Join(unowned, "stray"), []byte("x")); err != nil {
+				h.Failf("write stray: %v", err)
+				return
+			}
+			oUnowned := makeDSTOwner(w, unowned)
+			if err := oUnowned.initRecoveryMetadata(filepath.Join(unowned, externalRecoveryMarker), markerBytes); !errors.Is(err, ErrExternalRecovery) {
+				h.Failf("expected ErrExternalRecovery on nonempty unowned dir, got %v", err)
+				return
+			}
+			h.Mark("open metadata initialized World.FS()")
+		})
+	})
 }

@@ -137,7 +137,7 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 		return nil, err
 	}
 	ownershipDir := openOwnershipRoot(dir)
-	if err := refuseExternalRecoveryEnclosingLayout(dir, ownershipDir); err != nil {
+	if err := refuseExternalRecoveryEnclosingLayoutW(config.World, dir, ownershipDir); err != nil {
 		return nil, err
 	}
 	if err := backenddb.EnsureStorageLayoutDirsForOpen(0700, filepath.Join(ownershipDir, "INIT.LOCK"), ownershipDir); err != nil {
@@ -153,7 +153,7 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 			_ = lock.Close()
 		}
 	}()
-	if err := refuseExternalRecoveryEnclosingLayout(dir, ownershipDir); err != nil {
+	if err := refuseExternalRecoveryEnclosingLayoutW(o.world, dir, ownershipDir); err != nil {
 		return nil, err
 	}
 	if ownershipDir != dir {
@@ -162,32 +162,7 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 		}
 	}
 	markerPath := filepath.Join(dir, externalRecoveryMarker)
-	marker, readErr := readExternalBounded(markerPath, 8192)
-	if errors.Is(readErr, os.ErrNotExist) {
-		entries, e := os.ReadDir(dir)
-		if e != nil {
-			return nil, e
-		}
-		for _, entry := range entries {
-			if entry.Name() != "INIT.LOCK" {
-				return nil, fmt.Errorf("%w: refusing nonempty unowned directory", ErrExternalRecovery)
-			}
-		}
-		if err := externalAtomicFile(markerPath, markerBytes); err != nil {
-			return nil, err
-		}
-	} else if readErr != nil {
-		return nil, readErr
-	} else {
-		var m struct {
-			Version  int
-			Identity string
-		}
-		if json.Unmarshal(marker, &m) != nil || m.Version != 2 || m.Identity != config.Identity {
-			return nil, fmt.Errorf("%w: owner identity/version mismatch", ErrExternalRecovery)
-		}
-	}
-	if err := backenddb.EnsureStorageLayoutDirs(0700, filepath.Join(dir, "checkpoints")); err != nil {
+	if err := o.initRecoveryMetadata(markerPath, markerBytes); err != nil {
 		return nil, err
 	}
 	cert, ok, err := o.readCurrent()
@@ -244,15 +219,15 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 			return nil, err
 		}
 		// Without a certificate genesis has no retained user state.
-		if err := externalRemoveAll(working); err != nil {
+		if err := externalRemoveAllW(o.world, working); err != nil {
 			return nil, err
 		}
 	}
-	if err := backenddb.EnsureStorageLayoutDirs(0700, working); err != nil {
+	if err := externalEnsureDirW(o.world, 0700, working); err != nil {
 		return nil, err
 	}
 	// All ordinary public entry points refuse this internal physical namespace.
-	if err := externalAtomicFile(filepath.Join(working, externalRecoveryMarker), markerBytes); err != nil {
+	if err := externalAtomicFileW(o.world, filepath.Join(working, externalRecoveryMarker), markerBytes); err != nil {
 		return nil, err
 	}
 	opts.Dir = working
@@ -288,6 +263,42 @@ func OpenExternalRecovery(opts Options, config ExternalRecoveryConfig) (_ *Exter
 		return nil, err
 	}
 	return o, nil
+}
+
+// initRecoveryMetadata ensures the owner marker and checkpoints directory exist
+// in the configured filesystem (World.FS() when non-nil, else the host OS).
+func (o *ExternalRecovery) initRecoveryMetadata(markerPath string, markerBytes []byte) error {
+	if o.world != nil {
+		if err := externalEnsureDirW(o.world, 0700, o.dir); err != nil {
+			return err
+		}
+	}
+	marker, readErr := readExternalBoundedW(o.world, markerPath, 8192)
+	if errors.Is(readErr, os.ErrNotExist) {
+		entries, e := externalReadDirW(o.world, o.dir)
+		if e != nil {
+			return e
+		}
+		for _, entry := range entries {
+			if entry.Name() != "INIT.LOCK" {
+				return fmt.Errorf("%w: refusing nonempty unowned directory", ErrExternalRecovery)
+			}
+		}
+		if err := externalAtomicFileW(o.world, markerPath, markerBytes); err != nil {
+			return err
+		}
+	} else if readErr != nil {
+		return readErr
+	} else {
+		var m struct {
+			Version  int
+			Identity string
+		}
+		if decodeExternalJSONStrict(marker, &m) != nil || m.Version != 2 || m.Identity != o.config.Identity {
+			return fmt.Errorf("%w: owner identity/version mismatch", ErrExternalRecovery)
+		}
+	}
+	return externalEnsureDirW(o.world, 0700, filepath.Join(o.dir, "checkpoints"))
 }
 
 // DB exposes the existing TreeDB/MVCC implementation, not a second publisher.

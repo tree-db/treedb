@@ -366,6 +366,7 @@ func (db *DB) privateCOWLeafPackPolicyForDebtMode(sealedGenerations int, sealedB
 		maxGenerations = privateCOWLeafPackDebtMinGenerations
 	}
 	var codecUpgradeDeferred bool
+	clearSelectionSkipReason := false
 	if allowReset {
 		codecUpgradeDeferred = db.privateCOWLeafPackCodecUpgradeDeferredActive(time.Now(), sealedGenerations, sealedBytes)
 	} else if st := db.privateCOWLeafPackBackoffState(); st != nil && st.codecUpgradeDeferred.Load() {
@@ -374,6 +375,7 @@ func (db *DB) privateCOWLeafPackPolicyForDebtMode(sealedGenerations int, sealedB
 			int64(sealedGenerations) == st.deferredSealedGens.Load() &&
 			sealedBytes == st.deferredSealedBytes.Load() &&
 			!db.privateCOWLeafPackAllowCodecUpgrade(time.Now())
+		clearSelectionSkipReason = !codecUpgradeDeferred
 	}
 	// Preserve existing backoff after no-progress selection skips, hard errors,
 	// or deferred codec-upgrade-only skips while reads stay active, while
@@ -382,6 +384,11 @@ func (db *DB) privateCOWLeafPackPolicyForDebtMode(sealedGenerations int, sealedB
 	// transitioning out of an idle/no-candidate state.
 	lastAttempt := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
 	lastSkipReason := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason)
+	if clearSelectionSkipReason &&
+		strings.HasPrefix(lastSkipReason, "selection:") &&
+		!strings.Contains(lastSkipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
+		lastSkipReason = ""
+	}
 	lastDeleted := db.vlogGenerationLeafPackGCLastDeletedGenerations.Load()
 	indexVacuumPriority := db.indexVacuumPriorityActive()
 	outcome := db.privateCOWLeafPackLastAttemptOutcome()

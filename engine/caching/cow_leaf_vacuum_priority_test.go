@@ -305,6 +305,41 @@ func TestPrivateCOWLeafPackSelectionBackoffHoldsWithoutVacuumPriority(t *testing
 	}
 }
 
+func TestPrivateCOWLeafPackExpiredCodecDeferralRetriesInPreflight(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base, ran: true}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "0")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "10")
+	base.overrideDebt = true
+	base.debtGenerations = 2
+	base.debtBytes = 1 << 20
+	cache.vlogCodecUpgrade.leafPackDrainPending.Store(true)
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.storeVlogGenerationLeafPackLastSkipReason("selection:codec_hidden")
+	cache.setPrivateCOWLeafPackCodecUpgradeDeferred(true, base.debtGenerations, base.debtBytes)
+	// Ensure privateCOWLeafPackAllowCodecUpgrade returns true (quiet reads, ZSTD target).
+	cache.valueLogBlockCodec = 0
+	cache.lastForegroundReadUnixNano.Store(time.Now().Add(-time.Second).UnixNano())
+	// Between 3s and 30s, unlocked preflight must treat the expired deferral's
+	// stale selection: skip reason as cleared so the slice retries on the 3s cadence.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	if !cache.privateCOWLeafPackAllowCodecUpgrade(time.Now()) {
+		// In fixtures where target codec is not ZSTD, verify the read-only policy
+		// directly via a debt-change expiration (sealedGens mismatch).
+		base.debtGenerations = 3
+	}
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.packCalls != 1 {
+		t.Fatalf("slice failed to retry between 3s and 30s after codec deferral expired: attempted=%v err=%v calls=%d",
+			attempted, err, backend.packCalls)
+	}
+}
+
 func TestPrivateCOWLeafPackVacuumPriorityCachesNegativeEmergencyDebtProbe(t *testing.T) {
 	cache, base := privateCOWPackFixture(t)
 	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}

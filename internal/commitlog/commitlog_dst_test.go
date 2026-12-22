@@ -18,6 +18,8 @@ import (
 	"github.com/prince776/go-dst-kit/dsttest"
 	"github.com/prince776/go-dst-kit/fault"
 	"github.com/prince776/go-dst-kit/fault/faults"
+
+	"treedb.dev/internal/crypto"
 )
 
 const commitlogDSTDir = "wal"
@@ -359,6 +361,10 @@ func TestCommitLog_DST_CorruptDetection(t *testing.T) {
 					}
 				}
 				h.Failf("bit flip at byte %d/%d (mask=0x%02x) was not rejected by CRC/framing", idx, len(raw), mask)
+				return
+			}
+			if !errors.Is(readErr, ErrCorrupt) && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, crypto.ErrMissingKeyRing) {
+				h.Failf("unexpected non-corruption error at byte %d/%d (mask=0x%02x): %v", idx, len(raw), mask, readErr)
 				return
 			}
 			h.Mark("silent corruption detected")

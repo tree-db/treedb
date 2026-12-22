@@ -3133,28 +3133,22 @@ func (w *Writer) Close() (retErr error) {
 		w.enc = nil
 	}
 	if w.dstFile != nil {
-		if err := w.flushPendingBatch(); err != nil {
-			_ = closeWorldFile(w.dstFile)
-			return err
+		flushErr := w.flushPendingBatch()
+		if flushErr == nil {
+			flushErr = w.flushBufferedCommandFrames()
 		}
-		if err := w.flushBufferedCommandFrames(); err != nil {
-			_ = closeWorldFile(w.dstFile)
-			return err
+		if flushErr == nil && w.bw != nil {
+			flushErr = w.bw.Flush()
 		}
-		if w.bw != nil {
-			if err := w.bw.Flush(); err != nil {
-				_ = closeWorldFile(w.dstFile)
-				return err
-			}
-		}
-		err := closeWorldFile(w.dstFile)
+		closeErr := closeWorldFile(w.dstFile)
 		w.dstFile = nil
+		w.fileSink.dstFile = nil
 		if w.bw != nil && w.bwPooledSize > 0 {
 			releaseWriterBufio(w.bw, w.bwPooledSize)
 			w.bw = nil
 			w.bwPooledSize = 0
 		}
-		return err
+		return errors.Join(flushErr, closeErr)
 	}
 	if err := w.flushPendingBatch(); err != nil {
 		_ = w.f.Close()

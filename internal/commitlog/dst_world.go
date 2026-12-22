@@ -58,6 +58,10 @@ func openWriterWithWorld(path string, opts Options) (*Writer, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	if err := rejectWorldFixedWALMagic(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	if _, err := f.Seek(info.Size(), io.SeekStart); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -144,6 +148,18 @@ func worldFileName(f dstFile) string {
 	return f.Name()
 }
 
+func rejectWorldFixedWALMagic(f dstFile) error {
+	var prefix [8]byte
+	n, err := f.ReadAt(prefix[:], 0)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if n == len(prefix) && (prefix == fixedWALMagic || prefix == fixedWALMagicV4) {
+		return errors.New("commitlog: fixed-container WAL segments are unsupported on dst.World")
+	}
+	return nil
+}
+
 func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotationOutcome, error) {
 	if w.dstFile == nil {
 		return writerRotationOutcome{}, errors.New("commitlog: writer closed")
@@ -179,6 +195,10 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	}
 	info, err := successor.Stat()
 	if err != nil {
+		_ = successor.Close()
+		return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+	}
+	if err := rejectWorldFixedWALMagic(successor); err != nil {
 		_ = successor.Close()
 		return writerRotationOutcome{SuccessorMayBeVisible: true}, err
 	}

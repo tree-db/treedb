@@ -626,6 +626,133 @@ func TestSealedLazyMmap_ReservationLeaseExtendedAcrossLongRefill(t *testing.T) {
 	}
 }
 
+func TestSealedLazyMmap_MultiVictimPriorityPreventsSingleVictimStarvation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	dir := t.TempDir()
+	const smallBytes = 8 << 10
+	smallSegs := make([]struct {
+		id  uint32
+		ptr page.ValuePtr
+	}, 3)
+	var smallSize int64
+	for i := 0; i < 3; i++ {
+		id, err := EncodeFileID(0, uint32(i+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		w, err := NewWriter(SegmentPath(dir, id), id)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		ptr, err := w.Append(0, nil, uint64(i+1), bytes.Repeat([]byte{'s'}, smallBytes))
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Append small %d: %v", i, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close small %d: %v", i, err)
+		}
+		if i == 0 {
+			mTmp, err := NewManager(dir)
+			if err != nil {
+				t.Fatalf("NewManager tmp: %v", err)
+			}
+			mTmp.mu.RLock()
+			smallSize = mTmp.files[id].SizeBestEffort()
+			mTmp.mu.RUnlock()
+			_ = mTmp.Close()
+		}
+		smallSegs[i].id = id
+		smallSegs[i].ptr = ptr
+	}
+	// Big target needs 2 evictions (size > smallSize and <= 2*smallSize).
+	bigID, err := EncodeFileID(0, 10)
+	if err != nil {
+		t.Fatalf("EncodeFileID big: %v", err)
+	}
+	wb, err := NewWriter(SegmentPath(dir, bigID), bigID)
+	if err != nil {
+		t.Fatalf("NewWriter big: %v", err)
+	}
+	bigPtr, err := wb.Append(0, nil, 10, bytes.Repeat([]byte{'B'}, int(smallSize)+1024))
+	if err != nil {
+		_ = wb.Close()
+		t.Fatalf("Append big: %v", err)
+	}
+	if err := wb.Close(); err != nil {
+		t.Fatalf("Close big: %v", err)
+	}
+
+	prevSegs := MaxMappedSealedSegments
+	prevBytes := MaxMappedSealedBytes
+	MaxMappedSealedSegments = 2
+	MaxMappedSealedBytes = smallSize * 2
+	t.Cleanup(func() {
+		MaxMappedSealedSegments = prevSegs
+		MaxMappedSealedBytes = prevBytes
+	})
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	clk := newFakeSealedClock()
+	m.sealedMmapNow = clk.now
+
+	m.mu.RLock()
+	f0, f1, comp, big := m.files[smallSegs[0].id], m.files[smallSegs[1].id], m.files[smallSegs[2].id], m.files[bigID]
+	m.mu.RUnlock()
+
+	if _, err := f0.ReadAppend(smallSegs[0].ptr, false, nil); err != nil {
+		t.Fatalf("map f0: %v", err)
+	}
+	if _, err := f1.ReadAppend(smallSegs[1].ptr, false, nil); err != nil {
+		t.Fatalf("map f1: %v", err)
+	}
+	// Leave bucket with only 1 token (< 2 needed by big).
+	m.mu.Lock()
+	m.sealedMmapEvictBucket[0] = sealedMmapEvictRateBucket{
+		initialized: true,
+		tokens:      1,
+		lastRefill:  clk.now(),
+	}
+	m.mu.Unlock()
+
+	// Big hits preflight deferral and must acquire a priority reservation even
+	// though 0 victims were retired yet.
+	if _, err := big.ReadAppend(bigPtr, false, nil); err != nil {
+		t.Fatalf("big read 1: %v", err)
+	}
+	m.mu.RLock()
+	owner := m.sealedMmapPendingReserve[0].target
+	m.mu.RUnlock()
+	if owner != big {
+		t.Fatalf("expected big to hold priority reservation after multi-victim preflight defer, got %v", owner)
+	}
+
+	// Single-victim competitor arrives with 1 token available and must be deferred.
+	evBefore, _, _, _ := m.SealedMmapEvictionStats()
+	if _, err := comp.ReadAppend(smallSegs[2].ptr, false, nil); err != nil {
+		t.Fatalf("comp read: %v", err)
+	}
+	evAfter, _, _, _ := m.SealedMmapEvictionStats()
+	if evAfter != evBefore {
+		t.Fatalf("single-victim competitor evicted %d segment(s) and starved big", evAfter-evBefore)
+	}
+
+	// Advance clock by 1 token refill (500ms); big now has 2 tokens and admits.
+	clk.advance(600 * time.Millisecond)
+	if _, err := big.ReadAppend(bigPtr, false, nil); err != nil {
+		t.Fatalf("big read 2: %v", err)
+	}
+	if data, _ := big.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected big to be admitted once 2 tokens refilled")
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")
@@ -637,14 +764,19 @@ func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 		capSegs       = 8
 	)
 	for _, tc := range []struct {
-		name     string
-		parallel bool
+		name      string
+		parallel  bool
+		realClock bool
 	}{
-		{name: "serial_ReadAppend", parallel: false},
-		{name: "parallel_ReadAppend", parallel: true},
+		{name: "serial_ReadAppend", parallel: false, realClock: true},
+		{name: "parallel_ReadAppend", parallel: true, realClock: true},
+		{name: "serial_frozen_clock_ReadAppend", parallel: false, realClock: false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			m, segs, _ := setupSealedThrashFixture(b, numSegs, recordsPerSeg, payloadBytes, capSegs)
+			if tc.realClock {
+				m.sealedMmapNow = nil
+			}
 			var dst []byte
 			// Warm one pass so every segment has been opened/faulted once.
 			for i := range segs {

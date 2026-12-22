@@ -4631,7 +4631,7 @@ func (m *Manager) activeSealedMmapReserveLocked(bucketIdx int, now time.Time, ma
 	return res
 }
 
-func (m *Manager) setSealedMmapReserveLocked(bucketIdx int, target *File, now time.Time, maxSegments int, maxBytes int64, targetBytes uint64, targetMapped bool, mappedSealed int, mappedSealedBytes uint64) {
+func (m *Manager) setSealedMmapReserveLocked(bucketIdx int, target *File, now time.Time, maxSegments int, maxBytes int64, targetBytes uint64, targetMapped bool, mappedSealed int, mappedSealedBytes uint64, requirePriority bool) {
 	res := &m.sealedMmapPendingReserve[bucketIdx]
 	if res.target != nil && res.target != target && now.Before(res.expiresAt) &&
 		res.countCap == int64(maxSegments) && res.bytesCap == maxBytes && m.files[res.targetID] == res.target {
@@ -4651,7 +4651,7 @@ func (m *Manager) setSealedMmapReserveLocked(bucketIdx int, target *File, now ti
 	if !targetMapped && mappedSealed < maxSegments {
 		reserveSlots = 1
 	}
-	if reserveBytes == 0 && reserveSlots == 0 {
+	if !requirePriority && reserveBytes == 0 && reserveSlots == 0 {
 		return
 	}
 	*res = sealedMmapPendingReserve{
@@ -4899,6 +4899,16 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			if nextExp := now.Add(wait + defaultSealedMmapReserveTTL); nextExp.After(res.expiresAt) {
 				res.expiresAt = nextExp
 			}
+		} else if needed > 1 && (activeRes == nil || activeRes.target == nil) {
+			// Give a feasible multi-victim admission bounded priority even when
+			// preflight defers before retiring its first victim so single-victim
+			// competitors cannot consume every refilled token.
+			m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes, true)
+			if res := &m.sealedMmapPendingReserve[bucketIdx]; res.target == target {
+				if nextExp := now.Add(wait + defaultSealedMmapReserveTTL); nextExp.After(res.expiresAt) {
+					res.expiresAt = nextExp
+				}
+			}
 		}
 		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
 		m.sealedMmapRateLimited.Add(1)
@@ -4929,7 +4939,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 		if !bucket.canConsume(now, 1) {
 			if retiredAny || (activeRes != nil && activeRes.target == target) {
-				m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes)
+				m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes, false)
 			}
 			return recordRateLimit(1)
 		}

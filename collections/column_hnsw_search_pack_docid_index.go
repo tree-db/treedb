@@ -151,6 +151,54 @@ func (v *columnHNSWSearchPackPreparedView) docIDSingleChunk() (bool, []uint64, [
 	return false, nil, nil
 }
 
+// docIDHashTable returns the persisted power-of-2 open-addressed document_id_hash
+// table backed directly by the pack mapping (nil if absent or non-contiguous).
+func (v *columnHNSWSearchPackPreparedView) docIDHashTable() []uint64 {
+	if v == nil {
+		return nil
+	}
+	if len(v.DocumentIDHash) > 0 && (len(v.DocumentIDHash)&(len(v.DocumentIDHash)-1)) == 0 {
+		return v.DocumentIDHash
+	}
+	if len(v.documentIDHashChunks.values) == 1 {
+		c0 := v.documentIDHashChunks.values[0]
+		if len(c0) > 0 && (len(c0)&(len(c0)-1)) == 0 {
+			return c0
+		}
+	}
+	return nil
+}
+
+// lookupDocIDOrdinal probes the persisted mmap'd document_id_hash table for id
+// with zero Go-heap allocation. It returns the first matching ordinal inserted
+// during pack build (matching linear-scan semantics for duplicate IDs).
+func (v *columnHNSWSearchPackPreparedView) lookupDocIDOrdinal(id []byte, table []uint64) (int, bool) {
+	if v == nil || len(table) == 0 || v.Header.Rows <= 0 {
+		return -1, false
+	}
+	mask := uint64(len(table) - 1)
+	h := hashDocIDBytes(id)
+	tag := h >> 32
+	pos := h & mask
+	rowCount := uint64(v.Header.Rows)
+	for range len(table) {
+		entry := table[pos]
+		if entry == 0 {
+			return -1, false
+		}
+		if (entry >> 32) == tag {
+			ord := uint32(entry) - 1
+			if uint64(ord) < rowCount {
+				if baseID, ok := v.documentIDForOrdinal(int(ord)); ok && bytes.Equal(baseID, id) {
+					return int(ord), true
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+	return -1, false
+}
+
 // resolveDocIDsInto resolves allowIDs to eligible base-pack ordinals and sets
 // their corresponding bits in bitmapBuf, skipping tombstoned ordinals and
 // excludedDocIDs. Duplicate or unsorted entries in allowIDs are handled in
@@ -196,15 +244,7 @@ func (v *columnHNSWSearchPackPreparedView) resolveDocIDsInto(
 	// batches with 3-stage software prefetching (hash table slot -> docID
 	// offset -> docID bytes) so large mid-selectivity allow-sets (e.g. 50k–100k
 	// IDs) overlap L3/DRAM misses across the CPU's line fill buffers.
-	var table []uint64
-	if len(v.DocumentIDHash) > 0 && (len(v.DocumentIDHash)&(len(v.DocumentIDHash)-1)) == 0 {
-		table = v.DocumentIDHash
-	} else if len(v.documentIDHashChunks.values) == 1 {
-		c0 := v.documentIDHashChunks.values[0]
-		if len(c0) > 0 && (len(c0)&(len(c0)-1)) == 0 {
-			table = c0
-		}
-	}
+	table := v.docIDHashTable()
 	if len(table) > 0 {
 		mask := uint64(len(table) - 1)
 		rowCountU64 := uint64(rowCount)

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/vectorops"
 )
 
@@ -1572,9 +1574,10 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		var baseGen uint64
 		var baseRowCount int
 		var basePack *columnHNSWSearchPackPreparedView
+		var baseHashTable []uint64
 		// Temporary hash-to-ordinal index pointing into mmap-backed basePack bytes
-		// (zero Go strings, garbage-collected when hydration returns - never
-		// retained on onlineVectorIndexState or onlineVectorIndexSnapshot).
+		// (only built when basePack lacks a persisted document_id_hash section;
+		// never retained on onlineVectorIndexState or onlineVectorIndexSnapshot).
 		var baseHashToOrdinals map[uint64][]uint32
 
 		if status.Loaded || status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
@@ -1583,11 +1586,14 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 				baseGen = gen
 				baseRowCount = pack.Header.Rows
 				if baseRowCount > 0 {
-					baseHashToOrdinals = make(map[uint64][]uint32, baseRowCount)
-					for ord := 0; ord < baseRowCount; ord++ {
-						if id, ok := pack.documentIDForOrdinal(ord); ok {
-							h := onlineDocIDHash64(id)
-							baseHashToOrdinals[h] = append(baseHashToOrdinals[h], uint32(ord))
+					baseHashTable = pack.docIDHashTable()
+					if len(baseHashTable) == 0 {
+						baseHashToOrdinals = make(map[uint64][]uint32, baseRowCount)
+						for ord := 0; ord < baseRowCount; ord++ {
+							if id, ok := pack.documentIDForOrdinal(ord); ok {
+								h := onlineDocIDHash64(id)
+								baseHashToOrdinals[h] = append(baseHashToOrdinals[h], uint32(ord))
+							}
 						}
 					}
 				}
@@ -1595,7 +1601,13 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 
 		lookupBaseOrdinal := func(id []byte) (int, bool) {
-			if basePack == nil || len(baseHashToOrdinals) == 0 {
+			if basePack == nil {
+				return -1, false
+			}
+			if len(baseHashTable) > 0 {
+				return basePack.lookupDocIDOrdinal(id, baseHashTable)
+			}
+			if len(baseHashToOrdinals) == 0 {
 				return -1, false
 			}
 			for _, ord := range baseHashToOrdinals[onlineDocIDHash64(id)] {
@@ -1606,19 +1618,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 			return -1, false
 		}
 
-		materializer, err := c.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			if basePack != nil {
-				_ = basePack.Close()
-			}
-			return nil, err
-		}
-
-		type deltaEntry struct {
-			id  []byte
-			vec []float32
-		}
-		var deltaEntries []deltaEntry
+		var deltaEntries []onlineVectorDeltaHydrationEntry
 		seenBase := make([]uint64, (baseRowCount+63)/64)
 		var tombstones []uint64
 		if baseRowCount > 0 {
@@ -1638,56 +1638,85 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 		overflowed := false
 
-		_, scanErr := c.scanDocumentsFunc(nil, maxCollectionInt, func(record DocumentRecord) (bool, error) {
-			vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
-			if vecErr != nil {
-				ok = false
+		// Fast path: for non-null typed_column_part float32 vectors with a
+		// primary row locator, walk primary keys + row locators directly at
+		// curSnap without materializing retained JSON documents or round-tripping
+		// float32 arrays through ASCII JSON. Unchanged base rows whose
+		// DocumentRowRef matches basePack verbatim skip opening the column part.
+		typedEntries, typedOverflowed, typedHandled, scanErr := c.rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
+			curSnap,
+			def,
+			basePack,
+			lookupBaseOrdinal,
+			seenBase,
+			setLocalTombstone,
+			maxDelta,
+			enforceBound,
+		)
+		if typedHandled && scanErr == nil {
+			deltaEntries = typedEntries
+			overflowed = typedOverflowed
+		} else if scanErr == nil {
+			materializer, matErr := c.NewStoredDocumentJSONMaterializer()
+			if matErr != nil {
+				if basePack != nil {
+					_ = basePack.Close()
+				}
+				return nil, matErr
 			}
-			if ok && len(vec) == def.Dimensions {
-				if validateFloat32Vector(vec) != nil || (def.Metric == VectorMetricCosine && vectorNormSquared(vec) == 0) {
+
+			_, scanErr = c.scanDocumentsFunc(nil, maxCollectionInt, func(record DocumentRecord) (bool, error) {
+				vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
+				if vecErr != nil {
 					ok = false
 				}
-			} else {
-				ok = false
-			}
-			if baseOrd, inBase := lookupBaseOrdinal(record.ID); inBase {
-				seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
-				if !ok {
-					setLocalTombstone(baseOrd)
+				if ok && len(vec) == def.Dimensions {
+					if validateFloat32Vector(vec) != nil || (def.Metric == VectorMetricCosine && vectorNormSquared(vec) == 0) {
+						ok = false
+					}
+				} else {
+					ok = false
+				}
+				if baseOrd, inBase := lookupBaseOrdinal(record.ID); inBase {
+					seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
+					if !ok {
+						setLocalTombstone(baseOrd)
+						return true, nil
+					}
+					packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
+					if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
+						setLocalTombstone(baseOrd)
+						if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+							overflowed = true
+							deltaEntries = nil
+							return false, nil
+						}
+						deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
+							id:  bytes.Clone(record.ID),
+							vec: append([]float32(nil), vec...),
+						})
+					}
 					return true, nil
 				}
-				packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
-				if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
-					setLocalTombstone(baseOrd)
+				if ok {
 					if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
 						overflowed = true
 						deltaEntries = nil
 						return false, nil
 					}
-					deltaEntries = append(deltaEntries, deltaEntry{
+					deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
 						id:  bytes.Clone(record.ID),
 						vec: append([]float32(nil), vec...),
 					})
 				}
 				return true, nil
-			}
-			if ok {
-				if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
-					overflowed = true
-					deltaEntries = nil
-					return false, nil
-				}
-				deltaEntries = append(deltaEntries, deltaEntry{
-					id:  bytes.Clone(record.ID),
-					vec: append([]float32(nil), vec...),
-				})
-			}
-			return true, nil
-		}, false)
-		_ = materializer.Close()
+			}, false)
+			_ = materializer.Close()
+		}
 		if basePack != nil {
 			_ = basePack.Close()
 		}
+		baseHashTable = nil
 		baseHashToOrdinals = nil
 		if scanErr != nil {
 			return nil, scanErr
@@ -1742,6 +1771,281 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		return out, nil
 	}
 	return st.snapshot.Load(), nil
+}
+
+type onlineVectorDeltaHydrationEntry struct {
+	id  []byte
+	vec []float32
+}
+
+// rehydrateOnlineVectorEntriesFromTypedColumnSnapshot scans live primary keys
+// and row locators at snap without materializing retained JSON documents or
+// round-tripping float32 vectors through ASCII JSON. For rows whose immutable
+// DocumentRowRef matches basePack verbatim, it skips opening or reading the
+// backing typed_column_part entirely.
+//
+// Returns handled=false, err=nil when the collection layout is ineligible for
+// the typed-column fast path so the caller can fall back to scanDocumentsFunc.
+func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
+	snap *backenddb.Snapshot,
+	def VectorIndexDefinition,
+	basePack *columnHNSWSearchPackPreparedView,
+	lookupBaseOrdinal func([]byte) (int, bool),
+	seenBase []uint64,
+	setLocalTombstone func(int),
+	maxDelta int,
+	enforceBound bool,
+) ([]onlineVectorDeltaHydrationEntry, bool, bool, error) {
+	if c == nil || c.db == nil || snap == nil || def.Dimensions <= 0 {
+		return nil, false, false, nil
+	}
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil || catalog == nil {
+		return nil, false, false, err
+	}
+	if columnStoreOmitPrimaryKeyIndex(catalog.meta) {
+		return nil, false, false, nil
+	}
+	cfg := catalog.meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil || cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil {
+		return nil, false, false, nil
+	}
+	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
+		return nil, false, false, nil
+	}
+	manifestRootID := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
+	if manifestRootID == 0 {
+		return nil, false, false, nil
+	}
+	if err := validateColumnManifestIdentityAtRoot(snap, manifestRootID, *cfg.ActiveManifest); err != nil {
+		return nil, false, false, nil
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, manifestRootID)
+	if err != nil {
+		return nil, false, false, err
+	}
+	manifest, err := decodeColumnManifestSnapshotForScan(records)
+	if err != nil {
+		return nil, false, false, nil
+	}
+	if err := validateColumnManifestSnapshot(manifest, records, *cfg, *cfg.ActiveManifest, catalog.meta.Name, "online vector rehydrate"); err != nil {
+		return nil, false, false, nil
+	}
+	field, adapterColumn, ok, err := columnVectorGraphTypedColumnVectorField(*cfg, def.Field, def.Dimensions)
+	if err != nil || !ok {
+		return nil, false, false, nil
+	}
+	physicalRefs, _, err := columnManifestAssetRefsFromRecordsForScan(records, manifest.Generation, cfg.AssetManager.Namespace)
+	if err != nil {
+		return nil, false, false, nil
+	}
+	typedRefs, err := typedColumnPartRefsByGenerationFromManifestRecords(records, cfg.AssetManager.Namespace)
+	if err != nil {
+		return nil, false, false, nil
+	}
+	if len(typedRefs) == 0 {
+		if manifest.RowCount != 0 || validateColumnVectorGraphEmptyTypedSource(snap, catalog) != nil {
+			return nil, false, false, nil
+		}
+		return nil, false, true, nil
+	}
+	if typedColumnRefsHaveSortKey(typedRefs) {
+		return nil, false, false, nil
+	}
+	physicalRowsByGeneration, physicalPartByGeneration, err := columnVectorGraphTypedColumnPhysicalRowsByGenerationFromRefs(physicalRefs)
+	if err != nil {
+		if errors.Is(err, errColumnVectorGraphTypedColumnMultipartDeferred) {
+			return nil, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	locatorRoot := collectionColumnRowLocatorRootName(catalog.meta.Name)
+	if catalog.rootID(locatorRoot) == 0 && len(catalog.overlayRootIDs(locatorRoot)) == 0 {
+		return nil, false, false, nil
+	}
+	locatorHasRanges, err := rootHasColumnPrimaryRowLocatorRanges(snap, catalog.rootStack(locatorRoot))
+	if err != nil {
+		return nil, false, false, err
+	}
+	primary, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), nil, nil, false)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if primary == nil {
+		return nil, false, true, nil
+	}
+	defer func() { _ = primary.Close() }()
+
+	var locator iterator.UnsafeIterator
+	if !locatorHasRanges {
+		locator, err = collectionIteratorAtCatalogRoot(snap, catalog, locatorRoot, nil, nil, false)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if locator != nil {
+			defer func() { _ = locator.Close() }()
+		}
+	}
+
+	rootDir := c.db.ColumnAssetRootDir()
+	source := &columnVectorGraphTypedColumnVectorSource{
+		field:   field,
+		column:  adapterColumn,
+		dims:    def.Dimensions,
+		manager: mappedresource.NewManager(),
+	}
+	var pins []*ColumnAssetLifecyclePinSet
+	defer func() {
+		_ = source.Close()
+		for _, pin := range pins {
+			_ = pin.Close()
+		}
+	}()
+	parts := make(map[uint64]*columnVectorGraphTypedColumnVectorPart, 4)
+
+	loadVectorForRef := func(id []byte, ref DocumentRowRef) ([]float32, bool, error) {
+		if physicalPartByGeneration[ref.Generation] != ref.PartID {
+			return nil, false, fmt.Errorf("collections: online vector rehydrate document id %q generation=%d part mismatch", string(id), ref.Generation)
+		}
+		part := parts[ref.Generation]
+		if part == nil {
+			typedRef, found := typedRefs[ref.Generation]
+			if !found {
+				return nil, false, fmt.Errorf("collections: online vector rehydrate missing typed_column_part generation=%d", ref.Generation)
+			}
+			pin, pinErr := c.acquireColumnAssetLifecyclePinSetOwned(ColumnAssetLifecyclePinSetOptions{
+				Source: ColumnAssetLifecyclePinSourcePreparedQuery,
+				Owner:  "online_vector_rehydrate",
+				Refs:   []ColumnAssetRef{typedRef.Ref},
+			})
+			if pinErr != nil {
+				return nil, false, pinErr
+			}
+			pins = append(pins, pin)
+			var loadErr error
+			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRoot(
+				rootDir,
+				catalog.meta.Name,
+				*cfg,
+				typedRef,
+				physicalRowsByGeneration[ref.Generation],
+				field,
+				adapterColumn,
+				source.manager,
+				nil,
+			)
+			if loadErr != nil {
+				return nil, false, loadErr
+			}
+			source.parts = append(source.parts, part)
+			parts[ref.Generation] = part
+		}
+		if part == nil || ref.RowIndex < 0 || ref.RowIndex >= part.rows {
+			return nil, false, nil
+		}
+		start := ref.RowIndex * def.Dimensions
+		end := start + def.Dimensions
+		if start < 0 || end < start || end > len(part.values) {
+			return nil, false, nil
+		}
+		vec := part.values[start:end]
+		if validateFloat32Vector(vec) != nil || (def.Metric == VectorMetricCosine && vectorNormSquared(vec) == 0) {
+			return nil, false, nil
+		}
+		return vec, true, nil
+	}
+
+	var deltaEntries []onlineVectorDeltaHydrationEntry
+	overflowed := false
+	for primary.Valid() {
+		if primary.IsDeleted() {
+			primary.Next()
+			continue
+		}
+		id := primary.UnsafeKey()
+		var ref DocumentRowRef
+		if !locatorHasRanges && locator != nil {
+			for locator.Valid() && locator.IsDeleted() {
+				locator.Next()
+			}
+		}
+		if !locatorHasRanges && locator != nil && locator.Valid() && bytes.Equal(locator.UnsafeKey(), id) && !isColumnPrimaryRowLocatorRangeValue(locator.UnsafeValue()) {
+			var decodeErr error
+			ref, decodeErr = decodeColumnScoringRowLocatorBorrowedID(id, locator.UnsafeValue())
+			if decodeErr != nil {
+				return nil, false, true, decodeErr
+			}
+			locator.Next()
+		} else {
+			var found bool
+			var lookupErr error
+			ref, found, _, _, lookupErr = lookupColumnPrimaryRowLocatorAtCatalogRoot(snap, catalog, locatorRoot, id, nil, nil, true)
+			if lookupErr != nil {
+				return nil, false, true, lookupErr
+			}
+			if !found {
+				return nil, false, true, fmt.Errorf("collections: online vector rehydrate primary/locator ID mismatch at %q", id)
+			}
+		}
+
+		if baseOrd, inBase := lookupBaseOrdinal(id); inBase {
+			seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
+			if baseRef, hasBaseRef := basePack.rowRefForOrdinal(baseOrd); hasBaseRef &&
+				baseRef.Generation > 0 && baseRef.PartID > 0 &&
+				baseRef.Generation == ref.Generation &&
+				baseRef.PartID == ref.PartID &&
+				baseRef.RowIndex == ref.RowIndex &&
+				baseRef.AppliedCommandLSN == ref.AppliedCommandLSN {
+				primary.Next()
+				continue
+			}
+			vec, ok, vecErr := loadVectorForRef(id, ref)
+			if vecErr != nil {
+				return nil, false, true, vecErr
+			}
+			if !ok {
+				setLocalTombstone(baseOrd)
+				primary.Next()
+				continue
+			}
+			packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
+			if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
+				setLocalTombstone(baseOrd)
+				if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+					overflowed = true
+					deltaEntries = nil
+					return nil, overflowed, true, nil
+				}
+				deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
+					id:  bytes.Clone(id),
+					vec: append([]float32(nil), vec...),
+				})
+			}
+			primary.Next()
+			continue
+		}
+
+		vec, ok, vecErr := loadVectorForRef(id, ref)
+		if vecErr != nil {
+			return nil, false, true, vecErr
+		}
+		if ok {
+			if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+				overflowed = true
+				deltaEntries = nil
+				return nil, overflowed, true, nil
+			}
+			deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
+				id:  bytes.Clone(id),
+				vec: append([]float32(nil), vec...),
+			})
+		}
+		primary.Next()
+	}
+	if err := primary.Error(); err != nil {
+		return nil, false, true, err
+	}
+	return deltaEntries, overflowed, true, nil
 }
 
 func onlineDocIDHash64(b []byte) uint64 {

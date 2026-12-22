@@ -16,12 +16,37 @@ import (
 	"treedb.dev/internal/rootpublication"
 )
 
+func TestPostPinReuse_DefaultOnForZeroOptions(t *testing.T) {
+	d, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open(default): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if pp := d.PinAndFreelistFloorSnapshot().PostPin; !pp.Enabled {
+		t.Fatalf("expected PostPin tracker Enabled=true by default for Options{}, got %+v", pp)
+	}
+	if got := d.Stats()["treedb.freelist.post_pin.enabled"]; got != "true" {
+		t.Fatalf("expected treedb.freelist.post_pin.enabled=true by default, got %q", got)
+	}
+
+	disabled, err := Open(Options{Dir: t.TempDir(), DisablePostPinReuse: true})
+	if err != nil {
+		t.Fatalf("Open(DisablePostPinReuse): %v", err)
+	}
+	defer func() { _ = disabled.Close() }()
+	if pp := disabled.PinAndFreelistFloorSnapshot().PostPin; pp.Enabled {
+		t.Fatalf("expected PostPin tracker Enabled=false when DisablePostPinReuse=true, got %+v", pp)
+	}
+	if got := disabled.Stats()["treedb.freelist.post_pin.enabled"]; got != "false" {
+		t.Fatalf("expected treedb.freelist.post_pin.enabled=false when DisablePostPinReuse=true, got %q", got)
+	}
+}
+
 func TestPostPinReuse_DeferredPhysicalSnapshotCutKeepsBetweenPinPagesInRayFloor(t *testing.T) {
 	dir := t.TempDir()
 	d, err := Open(Options{
 		Dir:                    dir,
 		DisableBackgroundPrune: true,
-		EnablePostPinReuse:     true,
 		PostPinLagThreshold:    1,
 	})
 	if err != nil {
@@ -168,7 +193,6 @@ func TestPostPinReuse_OverflowFallsBackToSingleWatermark(t *testing.T) {
 	d, err := Open(Options{
 		Dir:                    dir,
 		DisableBackgroundPrune: true,
-		EnablePostPinReuse:     true,
 		PostPinLagThreshold:    1,
 	})
 	if err != nil {
@@ -238,7 +262,7 @@ func TestPostPinReuse_OnePinOverwriteBloatAndReopen(t *testing.T) {
 		d, err := Open(Options{
 			Dir:                    dir,
 			DisableBackgroundPrune: true,
-			EnablePostPinReuse:     enable,
+			DisablePostPinReuse:    !enable,
 			PostPinLagThreshold:    8,
 		})
 		if err != nil {
@@ -319,7 +343,7 @@ func TestPostPinReuse_OnePinOverwriteBloatAndReopen(t *testing.T) {
 		reopened, err := Open(Options{
 			Dir:                    dir,
 			DisableBackgroundPrune: true,
-			EnablePostPinReuse:     enable,
+			DisablePostPinReuse:    !enable,
 			PostPinLagThreshold:    8,
 		})
 		if err != nil {
@@ -403,7 +427,6 @@ func TestPostPinReuse_ActiveSealProtectedAcrossAllReusePlans(t *testing.T) {
 	d, err := Open(Options{
 		Dir:                    dir,
 		DisableBackgroundPrune: true,
-		EnablePostPinReuse:     true,
 		PostPinLagThreshold:    1,
 	})
 	if err != nil {
@@ -492,7 +515,6 @@ func TestPostPinReuse_ActiveSealProtectedAcrossAllReusePlans(t *testing.T) {
 func TestPostPinReuse_RealPrimaryInFlightSealPinnedAtDurabilityCut(t *testing.T) {
 	dir := t.TempDir()
 	opts := primarySingleCutOptionsV6(dir)
-	opts.EnablePostPinReuse = true
 	opts.PostPinLagThreshold = 1
 	d, err := Open(opts)
 	if err != nil {
@@ -640,7 +662,7 @@ func BenchmarkPostPinReuse_OnePinOverwriteBloat(b *testing.B) {
 				d, err := Open(Options{
 					Dir:                    dir,
 					DisableBackgroundPrune: true,
-					EnablePostPinReuse:     tc.enable,
+					DisablePostPinReuse:    !tc.enable,
 					PostPinLagThreshold:    16,
 				})
 				if err != nil {

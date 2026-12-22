@@ -1737,13 +1737,13 @@ type Options struct {
 	// new pages instead. This can improve scan locality under churn at the cost
 	// of file growth (space is reclaimed later via vacuum).
 	PreferAppendAlloc bool
-	// EnablePostPinReuse enables the lazy ephemeral Option C post-pin interval
-	// page reuse tracker (zero disk-format change). When enabled, pages both
-	// allocated and retired strictly after lagging point pins can be recycled
-	// while the lagging snapshot remains open; multi-commit range floors such
-	// as PinOwnerRecoverableRoot (PhysicalSnapshotCutV1) are always routed into
-	// rayFloor and never into pointPins.
-	EnablePostPinReuse bool
+	// DisablePostPinReuse disables the lazy ephemeral Option C post-pin interval
+	// page reuse tracker (zero disk-format change). When false (default), pages
+	// both allocated and retired strictly after lagging point pins can be
+	// recycled while the lagging snapshot remains open; multi-commit range
+	// floors such as PinOwnerRecoverableRoot (PhysicalSnapshotCutV1) are always
+	// routed into rayFloor and never into pointPins.
+	DisablePostPinReuse bool
 	// PostPinLagThreshold configures the commit lag before the ephemeral
 	// post-pin tracker activates (0 uses freelist.DefaultPostPinLagThreshold).
 	PostPinLagThreshold uint64
@@ -3623,7 +3623,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		preferAppendAlloc:              opts.PreferAppendAlloc,
 		freelistRegionPages:            opts.FreelistRegionPages,
 		freelistRegionRadius:           opts.FreelistRegionRadius,
-		postPinReuseEnabled:            opts.EnablePostPinReuse,
+		postPinReuseEnabled:            !opts.DisablePostPinReuse,
 		postPinLagThreshold:            opts.PostPinLagThreshold,
 		postPinRetiredRingCap:          opts.PostPinRetiredRingCap,
 		durability:                     opts.Durability,

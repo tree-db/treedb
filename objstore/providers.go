@@ -138,26 +138,19 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 	trimmedPath := strings.TrimRight(u.Path, "/")
 	host := u.Hostname()
 	isBucketHost := trimmedPath == "" && hostHasBucketPrefix(host, bucket)
+	// Only treat a path equal to "/<bucket>" as already bucket-qualified on a
+	// recognized cloud S3-compatible service host so custom endpoints with a
+	// matching service path prefix (e.g. https://gateway.example.com/storage
+	// with bucket "storage") are not mistaken for bucket endpoints.
+	isBucketPath := trimmedPath == "/"+bucket && isS3ServiceHost(strings.ToLower(host))
 
-	if cfg.UsePathStyle {
-		// If the caller supplied an endpoint that already targets the bucket
-		// (via path suffix or recognized cloud virtual-host prefix with empty
-		// path), keep it as-is.
-		if isBucketHost ||
-			trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
-			u.Path = trimmedPath
-		} else {
-			u.Path = trimmedPath + "/" + bucket
-		}
+	if isBucketHost || isBucketPath {
+		u.Path = trimmedPath
 		return strings.TrimRight(u.String(), "/"), nil
 	}
 
-	// Virtual-host style: if the endpoint already targets the bucket via a
-	// recognized cloud virtual-host prefix (with empty path) or path suffix,
-	// keep it as-is to avoid duplicating the bucket.
-	if isBucketHost ||
-		trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
-		u.Path = trimmedPath
+	if cfg.UsePathStyle {
+		u.Path = trimmedPath + "/" + bucket
 		return strings.TrimRight(u.String(), "/"), nil
 	}
 
@@ -289,13 +282,14 @@ func NewS3Backend(region, bucket, accessKeyID, secretAccessKey string, opts ...P
 		SecretAccessKey: secretAccessKey,
 		UsePathStyle:    false,
 	}
-	reg := strings.TrimSpace(region)
-	if reg != "" {
-		cfg.EndpointURL = fmt.Sprintf("https://s3.%s.amazonaws.com", reg)
-	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
+		}
+	}
+	if strings.TrimSpace(cfg.EndpointURL) == "" {
+		if reg := strings.TrimSpace(cfg.Region); reg != "" {
+			cfg.EndpointURL = fmt.Sprintf("https://s3.%s.amazonaws.com", reg)
 		}
 	}
 	return NewS3CompatBackend(cfg)

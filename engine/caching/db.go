@@ -23398,6 +23398,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	if db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
 		maxFollowUpCoalesceSegments = 2
 	}
+	rejected := db.snapshotVlogGenerationCoalesceRejected()
 	followIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(
 		followPlan.SelectedSegments,
 		db.vlogGenerationRewriteHistory,
@@ -23405,9 +23406,26 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		maxFollowUpCoalesceSegments,
 		0,
 		remainingBudget,
-		db.snapshotVlogGenerationCoalesceRejected(),
+		rejected,
 	)
 	if len(followIDs) < 2 || !vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, followIDs) {
+		// Distinguish budget deferral from terminal rejection: preserve retry
+		// intent when an eligible coalesce pair exists but cannot yet fit
+		// remainingBudget.
+		if remainingBudget > 0 {
+			unbounded := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(
+				followPlan.SelectedSegments,
+				db.vlogGenerationRewriteHistory,
+				rewritePenalties,
+				maxFollowUpCoalesceSegments,
+				0,
+				math.MaxInt64,
+				rejected,
+			)
+			if len(unbounded) >= 2 && vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, unbounded) {
+				return nil
+			}
+		}
 		clearPending()
 		return nil
 	}
@@ -24301,9 +24319,8 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 				}
 				// Keep retry pending until runVlogGenerationFollowUpCoalesce
 				// itself reaches a terminal outcome (never clear solely on
-				// slot acquisition). If admission collides past the retry
-				// window or a pass returns early (e.g. checkpoint/budget gated),
-				// hand off to checkpoint-kick instead of stranding the flag.
+				// slot acquisition). Hand off to checkpoint-kick only on
+				// admission collision so budget-gated idle DBs do not churn.
 				if !runCoalescePass() {
 					handOffCoalesce()
 					return
@@ -24317,7 +24334,6 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 						return
 					}
 				}
-				handOffCoalesce()
 			}
 			return
 		}
@@ -25359,6 +25375,10 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 			if db.coalesceDeferredVectorBuildVlogMaintenance() {
 				return
 			}
+			if db.checkpointing.Load() {
+				db.queueVlogGenerationRewriteQueue(automatic)
+				return
+			}
 			runOpts := opts.withPendingMode(automatic)
 			rewriteQueue, _, qerr := db.currentVlogGenerationRewriteEligible(time.Now())
 			stagePending, _, serr := db.currentVlogGenerationRewriteStage()
@@ -25366,6 +25386,9 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 				continue
 			}
 			db.runVlogGenerationMaintenanceRetries(runOpts, vlogGenerationDeferredRetryWindow, true)
+			if db.checkpointing.Load() {
+				return
+			}
 		}
 	}()
 }

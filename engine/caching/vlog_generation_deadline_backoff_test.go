@@ -914,3 +914,41 @@ func TestVlogGenerationRewriteDeadline_QueueSourceParkedDuringCheckpoint(t *test
 		t.Fatal("expected checkpoint-blocked queue-source pass to preserve automatic mode")
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_FollowUpCoalesceBudgetDeferralPreservesRetry(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	planSegs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 111, BytesTotal: 512, BytesLive: 512, CoalesceOnly: true},
+		{FileID: 112, BytesTotal: 512, BytesLive: 512, CoalesceOnly: true},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{111, 112},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 1024,
+		},
+	}
+	spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	db.valueLogRewriteMinSegmentAge = 0
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+
+	// Pair requires 1024 bytes; passing 256 must defer without clearing retry intent.
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true}, 0, 256, 0, nil); err != nil {
+		t.Fatalf("budget-deferred coalesce: %v", err)
+	}
+	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+		t.Fatal("expected retry intent preserved when coalesce pair exceeds remainingBudget")
+	}
+}

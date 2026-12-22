@@ -1344,8 +1344,8 @@ func TestBackgroundIndexVacuumFreelistDebtInvalidatesUnchangedCommitSkip(t *test
 	assertStable := func() {
 		t.Helper()
 		state, ok := d.backend.StateToken()
-		if !ok || state.CommitSeq != initial.CommitSeq || d.bgVac.unsupported {
-			t.Fatalf("probe changed fixture state: state=%+v initial=%+v available=%t unsupported=%t", state, initial, ok, d.bgVac.unsupported)
+		if !ok || state.CommitSeq != initial.CommitSeq || d.bgVac.unsupported.Load() {
+			t.Fatalf("probe changed fixture state: state=%+v initial=%+v available=%t unsupported=%t", state, initial, ok, d.bgVac.unsupported.Load())
 		}
 	}
 

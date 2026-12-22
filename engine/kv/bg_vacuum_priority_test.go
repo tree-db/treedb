@@ -30,17 +30,38 @@ func TestBackgroundIndexVacuumPriorityDebtPending(t *testing.T) {
 		t.Fatal("expected priorityDebtPending=true at 500_000 PPM with >=64 reclaimable pages")
 	}
 
+	// Configured ratio threshold above 500_000 PPM must govern the priority cutoff.
+	w.freelistReclaimableRatioPPM = 750_000
+	snap.FreelistReclaimablePPM = 600_000
+	if w.priorityDebtPending(db) {
+		t.Fatal("expected priorityDebtPending=false below configured 750_000 PPM threshold")
+	}
+	snap.FreelistReclaimablePPM = 750_000
+	if !w.priorityDebtPending(db) {
+		t.Fatal("expected priorityDebtPending=true at configured 750_000 PPM threshold")
+	}
+	w.freelistReclaimableRatioPPM = 0
+
 	snap.FreelistReclaimable = 63
 	if w.priorityDebtPending(db) {
 		t.Fatal("expected priorityDebtPending=false below reclaimable page threshold")
 	}
 	snap.FreelistReclaimable = 128
 
-	w.lastOutcome.Store(backgroundIndexVacuumOutcomePermanentFailure)
+	// Unresolved permanent failure must stay suppressed even if lastOutcome
+	// later becomes "unchanged".
+	w.permanentFailureActive.Store(true)
+	w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnchanged)
 	if w.priorityDebtPending(db) {
-		t.Fatal("expected priorityDebtPending=false after permanent vacuum failure")
+		t.Fatal("expected priorityDebtPending=false while permanentFailureActive=true even when lastOutcome=unchanged")
 	}
-	w.lastOutcome.Store(backgroundIndexVacuumOutcomeNone)
+	w.permanentFailureActive.Store(false)
+
+	w.unsupported.Store(true)
+	if w.priorityDebtPending(db) {
+		t.Fatal("expected priorityDebtPending=false when unsupported=true")
+	}
+	w.unsupported.Store(false)
 
 	w.enabled.Store(false)
 	if w.priorityDebtPending(db) {

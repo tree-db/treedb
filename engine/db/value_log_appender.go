@@ -296,6 +296,14 @@ func (db *DB) NativePreSpillInlineThreshold(key []byte) int {
 }
 
 func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectMode(values, protect, false)
+}
+
+func (db *DB) appendValueLogValuesWithProtectNested(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectMode(values, protect, true)
+}
+
+func (db *DB) appendValueLogValuesWithProtectMode(values [][]byte, protect func([]page.ValuePtr) error, nested bool) ([]page.ValuePtr, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -306,7 +314,11 @@ func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]pa
 	if appender == nil {
 		return nil, ErrValueLogAppenderUnavailable
 	}
-	db.publishPrepareMu.RLock()
+	if nested {
+		db.publishPrepareMu.RLockNested()
+	} else {
+		db.publishPrepareMu.RLock()
+	}
 	defer db.publishPrepareMu.RUnlock()
 	if err := durabilitycut.EmitBasic(durabilitycut.BeforeDependencyAppend, durabilitycut.ResourceValueLog, db.dir); err != nil {
 		return nil, err

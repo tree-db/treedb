@@ -170,7 +170,16 @@ func TestFinalizeCommitAndMarkValueLogZombieNoDeadlock(t *testing.T) {
 		g2Done <- database.MarkValueLogZombie(zombieID)
 	}()
 
-	// Also fire G3 concurrently (same path as G4444 in the host185 dump).
+	// Wait for MarkValueLogZombie to acquire publishPrepareMu.Lock before
+	// starting G3 so G3 cannot invalidate GC's root set prior to gcLocked.
+	select {
+	case <-gcLocked:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("MarkValueLogZombie did not acquire publishPrepareMu.Lock while G1 waited on Coordinator")
+	}
+
+	// Now fire G3 concurrently (same path as G4444 in the host185 dump).
 	g3Done := make(chan error, 1)
 	go func() {
 		_, _, _, _, _, err := database.applySystemOpsDirectWithCommitSeqGuard(
@@ -179,13 +188,6 @@ func TestFinalizeCommitAndMarkValueLogZombieNoDeadlock(t *testing.T) {
 		)
 		g3Done <- err
 	}()
-
-	select {
-	case <-gcLocked:
-	case <-time.After(5 * time.Second):
-		release()
-		t.Fatal("MarkValueLogZombie did not acquire publishPrepareMu.Lock while G1 waited on Coordinator")
-	}
 
 	select {
 	case err := <-g2Done:
@@ -384,7 +386,7 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 	dir := t.TempDir()
 	database, err := Open(Options{
 		Dir:                    dir,
-		Durability:             DurabilityWALOffRelaxed,
+		CommandWAL:             true,
 		DisableBackgroundPrune: true,
 	})
 	if err != nil {
@@ -392,12 +394,20 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 	}
 	defer database.Close()
 
-	// Poison the handle so acquireFinalizeCommitPrepareGuardNested fails after
-	// acquireCommandWALPublicationBuilderV1 has already locked writeMu.
-	database.commandWALFlushPoisoned.Store(true)
+	// Poison the handle strictly after acquireCommandWALPublicationBuilderV1
+	// has locked writeMu so acquireFinalizeCommitPrepareGuardNested returns
+	// ErrRecoveryRequired and exercises the error-path writeMu unlock.
+	var poisonedOnce sync.Once
+	database.testCommandWALBeforeDurablePublishLockHook = func() {
+		poisonedOnce.Do(func() {
+			database.commandWALFlushPoisoned.Store(true)
+		})
+	}
+	defer func() { database.testCommandWALBeforeDurablePublishLockHook = nil }()
+
 	err = database.publishCommandWALRootsWithMode(0, 0, 1, nil, false, true, false, false, false, nil)
-	if err == nil {
-		t.Fatal("expected error from poisoned command WAL publish")
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("publishCommandWALRootsWithMode err=%v, want ErrRecoveryRequired", err)
 	}
 
 	// writeMu must have been released on the error path.

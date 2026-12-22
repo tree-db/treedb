@@ -5306,7 +5306,8 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	}
 	if !opts.skipPrePublishFlush {
 		if inlinePublishPrepareGuard == nil {
-			db.publishPrepareMu.RLock()
+			// Reached only when opts.durablePublishLocked is already true.
+			db.publishPrepareMu.RLockNested()
 			inlinePublishPrepareGuard = &finalizeCommitPrepareGuard{db: db}
 			defer inlinePublishPrepareGuard.Release()
 		}

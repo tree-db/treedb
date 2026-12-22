@@ -1153,7 +1153,10 @@ func (group *RootPublicationBuildGroup) appendNativeValueLogValuesConcurrent(val
 	db := group.db
 	group.mu.Unlock()
 
-	ptrs, err := db.appendValueLogValuesWithProtect(values, func(ptrs []page.ValuePtr) error {
+	// writeMu and durablePublishMu are already held by the build group; use
+	// nested prepare admission so a waiting GC writer cannot deadlock with an
+	// optimistic reader waiting for the group's locks.
+	ptrs, err := db.appendValueLogValuesWithProtectNested(values, func(ptrs []page.ValuePtr) error {
 		if len(ptrs) != len(values) {
 			return errors.New("native physical value append returned an invalid pointer count")
 		}
@@ -1188,7 +1191,10 @@ func (group *RootPublicationBuildGroup) appendNativeValueLogValuesLocked(values 
 	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
 		return nil, ErrNativeSemanticUnsupported
 	}
-	ptrs, err := group.db.appendValueLogValuesWithProtect(values, func(ptrs []page.ValuePtr) error {
+	// writeMu and durablePublishMu are already held by the build group; use
+	// nested prepare admission so a waiting GC writer cannot deadlock with an
+	// optimistic reader waiting for the group's locks.
+	ptrs, err := group.db.appendValueLogValuesWithProtectNested(values, func(ptrs []page.ValuePtr) error {
 		if len(ptrs) != len(values) {
 			return errors.New("native physical value append returned an invalid pointer count")
 		}

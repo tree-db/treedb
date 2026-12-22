@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"treedb.dev/internal/retainedalloc"
@@ -82,9 +83,10 @@ type cowFastExtShard struct {
 }
 
 type cowFastExtPool struct {
-	carved uint64 // guarded by b.mu: sum of carved bytes across shards
-	_      [56]byte
-	shards [cowFastExtShards]cowFastExtShard
+	carved     uint64 // guarded by b.mu: sum of carved bytes across shards
+	carvedMask uint64 // guarded by b.mu: bit i set iff shards[i].carved != 0
+	_          [48]byte
+	shards     [cowFastExtShards]cowFastExtShard
 }
 
 func cowFastShardIndex() uint8 {
@@ -202,14 +204,36 @@ func (b *COWBudget) updateFastHeadroomLocked() {
 }
 
 func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
-	if b.fastExt == nil || b.fastExt.carved == 0 {
+	if b.fastExt == nil {
 		return 0, 0, 0
 	}
-	for i := range b.fastExt.shards {
-		s := &b.fastExt.shards[i]
-		if s.carved == 0 {
-			continue
+	mask := b.fastExt.carvedMask
+	if mask == 0 {
+		return 0, 0, 0
+	}
+	if bits.OnesCount64(mask) >= 24 {
+		// Dense pool: sequential scan avoids the TrailingZeros/mask-clear
+		// loop-carried dependency so the CPU pipelines shard loads.
+		for i := range b.fastExt.shards {
+			s := &b.fastExt.shards[i]
+			if s.carved == 0 {
+				continue
+			}
+			st := s.state.Load()
+			avail := st & cowFastAvailMask
+			leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
+			inUse += s.carved - avail
+			minAvail := s.minAvail.Load()
+			if minAvail > avail {
+				minAvail = avail
+			}
+			sumPeak += s.carved - minAvail
 		}
+		return inUse, sumPeak, leases
+	}
+	for ; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros64(mask)
+		s := &b.fastExt.shards[i]
 		st := s.state.Load()
 		avail := st & cowFastAvailMask
 		leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
@@ -221,6 +245,51 @@ func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
 		sumPeak += s.carved - minAvail
 	}
 	return inUse, sumPeak, leases
+}
+
+func (b *COWBudget) fastInUseLocked() uint64 {
+	if b.fastExt == nil {
+		return 0
+	}
+	mask := b.fastExt.carvedMask
+	if mask == 0 {
+		return 0
+	}
+	var inUse uint64
+	if bits.OnesCount64(mask) >= 24 {
+		for i := range b.fastExt.shards {
+			s := &b.fastExt.shards[i]
+			if s.carved == 0 {
+				continue
+			}
+			inUse += s.carved - (s.state.Load() & cowFastAvailMask)
+		}
+		return inUse
+	}
+	for ; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros64(mask)
+		s := &b.fastExt.shards[i]
+		inUse += s.carved - (s.state.Load() & cowFastAvailMask)
+	}
+	return inUse
+}
+
+func (b *COWBudget) updatePeakWithFastLocked() {
+	total := b.stats.TotalBytes
+	if total > b.stats.PeakBytes {
+		b.stats.PeakBytes = total
+	}
+	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
+		return
+	}
+	// inUse is bounded above by b.fastExt.carved; skip scanning shards when
+	// even full utilization of all carved shards cannot exceed PeakBytes.
+	if b.fastExt.carved <= b.stats.PeakBytes-total {
+		return
+	}
+	if combined := total + b.fastInUseLocked(); combined > b.stats.PeakBytes {
+		b.stats.PeakBytes = combined
+	}
 }
 
 func (b *COWBudget) statsSnapshotLocked() COWStats {
@@ -311,31 +380,35 @@ func (b *COWBudget) tryCarveFastShardLocked(idx uint8, charge uint64) bool {
 	avail := chunk - charge
 	s.carved = chunk
 	b.fastExt.carved += chunk
+	b.fastExt.carvedMask |= uint64(1) << idx
 	s.minAvail.Store(avail)
 	s.state.Store((uint64(1) << cowFastLeasesShift) | avail)
-	inUse, sumPeak, _ := b.fastUsageLocked()
-	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
-		b.stats.PeakBytes = peakTotal
-	}
-	if total := b.stats.TotalBytes + inUse; total > b.stats.PeakBytes {
+	if total := b.stats.TotalBytes; total > b.stats.PeakBytes {
 		b.stats.PeakBytes = total
+	}
+	if b.fastExt.carved > b.stats.PeakBytes-b.stats.TotalBytes {
+		inUse, sumPeak, _ := b.fastUsageLocked()
+		if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
+			b.stats.PeakBytes = peakTotal
+		}
+		if total := b.stats.TotalBytes + inUse; total > b.stats.PeakBytes {
+			b.stats.PeakBytes = total
+		}
 	}
 	b.updateFastHeadroomLocked()
 	return true
 }
 
 func (b *COWBudget) drainFastShardsLocked() bool {
-	if b.fastExt == nil || b.fastExt.carved == 0 {
+	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
 		return false
 	}
 	reclaimed := false
 	var totalInUse, sumPeak uint64
 	var totalLeases int
-	for i := range b.fastExt.shards {
+	for mask := b.fastExt.carvedMask; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros64(mask)
 		s := &b.fastExt.shards[i]
-		if s.carved == 0 {
-			continue
-		}
 		var finalState uint64
 		for {
 			cur := s.state.Load()
@@ -366,6 +439,7 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 			reclaimed = true
 		}
 	}
+	b.fastExt.carvedMask = 0
 	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
 		b.stats.PeakBytes = peakTotal
 	}
@@ -428,6 +502,9 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 			}
 			s.carved -= l.charge
 			b.fastExt.carved -= l.charge
+			if s.carved == 0 {
+				b.fastExt.carvedMask &^= uint64(1) << idx
+			}
 			b.stats.TotalBytes += l.charge
 			b.stats.ReservedBytes += l.charge
 			b.stats.ExternalBytes += l.charge
@@ -799,14 +876,7 @@ func (b *COWBudget) addLocked(n uint64) bool {
 		if ok {
 			if total, ok2 := cowAdd(used, n); ok2 && total <= b.limits.MaxTotalBytes {
 				b.stats.TotalBytes += n
-				combined := b.stats.TotalBytes
-				if b.fastExt != nil && b.fastExt.carved != 0 {
-					inUse, _, _ := b.fastUsageLocked()
-					combined += inUse
-				}
-				if combined > b.stats.PeakBytes {
-					b.stats.PeakBytes = combined
-				}
+				b.updatePeakWithFastLocked()
 				b.updateFastHeadroomLocked()
 				return true
 			}

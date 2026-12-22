@@ -25333,14 +25333,28 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 	db.wg.Add(1)
 	go func() {
 		defer db.wg.Done()
-		defer db.vlogGenerationRewriteQueueRunning.Store(false)
+		clearedRunning := false
+		defer func() {
+			if !clearedRunning {
+				db.vlogGenerationRewriteQueueRunning.Store(false)
+			}
+		}()
 		if db.closing.Load() {
 			return
 		}
 		for !db.closing.Load() {
 			pending, automatic := db.takeVlogGenerationRewriteQueue()
 			if !pending {
-				return
+				db.vlogGenerationRewriteQueueRunning.Store(false)
+				clearedRunning = true
+				if db.closing.Load() || !db.vlogGenerationRewriteQueuePending.Load() {
+					return
+				}
+				if !db.vlogGenerationRewriteQueueRunning.CompareAndSwap(false, true) {
+					return
+				}
+				clearedRunning = false
+				continue
 			}
 			if db.coalesceDeferredVectorBuildVlogMaintenance() {
 				return
@@ -25526,6 +25540,15 @@ func (db *DB) scheduleVlogGenerationCheckpointKickHotNoDebtWake(automatic bool) 
 
 func (db *DB) runVlogGenerationCheckpointKickRetries(opts vlogGenerationMaintenanceOptions) {
 	db.runVlogGenerationMaintenanceRetries(opts, vlogGenerationCheckpointKickRetryWindow, true)
+	// If a deadline-triggered follow-up coalesce retry staged a peer pair
+	// on this pass, run a single bounded confirmation pass so two-pass
+	// coalescing finishes even with the periodic loop disabled.
+	if !db.closing.Load() &&
+		db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+		db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+		!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+		db.runVlogGenerationMaintenanceRetries(opts, vlogGenerationCheckpointKickRetryWindow, true)
+	}
 }
 
 func (db *DB) runVlogGenerationMaintenanceRetries(opts vlogGenerationMaintenanceOptions, retryWindow time.Duration, stopWhenAcquired bool) {
@@ -26029,6 +26052,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 	if !opts.skipRetainedPruneWait {
 		db.waitForActiveRetainedValueLogPrune()
 	}
+	parkQueueForCheckpoint := func() {
+		if vlogGenerationIsQueueSource(opts) {
+			parkedForCheckpoint = true
+			db.queueVlogGenerationRewriteQueue(opts.automatic)
+		}
+	}
 	if db.checkpointing.Load() {
 		if opts.bypassQuiet && !opts.skipCheckpoint {
 			db.checkpointMu.Lock()
@@ -26040,11 +26069,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 				return
 			}
 		} else {
+			parkQueueForCheckpoint()
 			db.vlogGenerationMaintenanceSkipCheckpointing.Add(1)
 			return
 		}
 	}
 	if db.checkpointing.Load() {
+		parkQueueForCheckpoint()
 		db.vlogGenerationMaintenanceSkipCheckpointing.Add(1)
 		return
 	}

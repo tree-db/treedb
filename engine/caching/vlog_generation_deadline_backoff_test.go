@@ -879,3 +879,38 @@ func TestVlogGenerationRewriteDeadline_AllowsGCAndLeafPackDuringStagedBackoff(t 
 		t.Fatalf("expected staged rewrite preserved untouched during backoff, staged=%v err=%v", stillStaged, err)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_QueueSourceParkedDuringCheckpoint(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{DB: backend}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	db.vlogGenerationRewriteQueuePending.Store(false)
+	db.vlogGenerationRewriteQueuePendingAutomatic.Store(false)
+	db.checkpointing.Store(true)
+	defer db.checkpointing.Store(false)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		automatic:             true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+
+	if !db.vlogGenerationRewriteQueuePending.Load() {
+		t.Fatal("expected checkpoint-blocked queue-source pass to re-arm rewrite queue pending")
+	}
+	if !db.vlogGenerationRewriteQueuePendingAutomatic.Load() {
+		t.Fatal("expected checkpoint-blocked queue-source pass to preserve automatic mode")
+	}
+}

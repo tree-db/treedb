@@ -4101,3 +4101,145 @@ func TestVlogGenerationRewrite_PlannersForwardBatchSizeAndSelectAlternativePair(
 		assertPair(t, "generic exec", stub.lastExecOpts.SourceFileIDs, idA, idC)
 	})
 }
+
+func TestAdaptiveFollowUpCoalesceMaxSegments(t *testing.T) {
+	prev := valuelog.MaxMappedSealedSegments
+	defer func() { valuelog.MaxMappedSealedSegments = prev }()
+
+	valuelog.MaxMappedSealedSegments = 64
+	tests := []struct {
+		name           string
+		total          int
+		deadlineShrunk bool
+		want           int
+	}{
+		{name: "below_target", total: 32, want: 4},
+		{name: "at_target", total: 64, want: 4},
+		{name: "above_1x", total: 65, want: 6},
+		{name: "at_2x", total: 128, want: 8},
+		{name: "at_3x", total: 192, want: 12},
+		{name: "well_above_3x", total: 389, want: 12},
+		{name: "deadline_shrunk_overrides_pressure", total: 389, deadlineShrunk: true, want: 2},
+	}
+	for _, tc := range tests {
+		if got := adaptiveFollowUpCoalesceMaxSegments(tc.total, tc.deadlineShrunk); got != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Zero falls back to 64; values below 16 clamp to 16; above 256 clamp to 256.
+	valuelog.MaxMappedSealedSegments = 0
+	if got := adaptiveFollowUpCoalesceMaxSegments(192, false); got != 12 {
+		t.Errorf("zero cap at 192: got %d, want 12", got)
+	}
+	valuelog.MaxMappedSealedSegments = 4
+	if got := adaptiveFollowUpCoalesceMaxSegments(32, false); got != 8 {
+		t.Errorf("clamped low cap (16) at 32: got %d, want 8", got)
+	}
+	valuelog.MaxMappedSealedSegments = 1024
+	if got := adaptiveFollowUpCoalesceMaxSegments(256, false); got != 4 {
+		t.Errorf("clamped high cap (256) at 256: got %d, want 4", got)
+	}
+}
+
+type followUpPlanOverrideBackend struct {
+	*backenddb.DB
+	plan         backenddb.ValueLogRewritePlan
+	lastExecOpts backenddb.ValueLogRewriteOnlineOptions
+	execCalls    int
+}
+
+func (s *followUpPlanOverrideBackend) HasSmallRewriteLaneCoalesceCandidates(opts backenddb.ValueLogRewriteOnlineOptions) bool {
+	return len(s.plan.SelectedSegments) >= 2
+}
+
+func (s *followUpPlanOverrideBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+	return s.plan, nil
+}
+
+func (s *followUpPlanOverrideBackend) ValueLogRewriteOnline(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	s.execCalls++
+	s.lastExecOpts = opts
+	return backenddb.ValueLogRewriteStats{SourceSegmentsRequested: len(opts.SourceFileIDs)}, nil
+}
+
+func TestVlogGenerationRewrite_FollowUpCoalesceScalesBatchUnderSegmentPressure(t *testing.T) {
+	prev := valuelog.MaxMappedSealedSegments
+	valuelog.MaxMappedSealedSegments = 64
+	defer func() { valuelog.MaxMappedSealedSegments = prev }()
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	var ids []uint32
+	var segs []backenddb.ValueLogRewritePlanSegment
+	for seq := uint32(1); seq <= 14; seq++ {
+		id, err := valuelog.EncodeFileID(0, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(0, %d): %v", seq, err)
+		}
+		ids = append(ids, id)
+		segs = append(segs, backenddb.ValueLogRewritePlanSegment{
+			FileID:       id,
+			BytesTotal:   256 << 10,
+			BytesLive:    128 << 10,
+			CoalesceOnly: true,
+			CoalescePeer: true,
+		})
+	}
+	stub := &followUpPlanOverrideBackend{
+		DB: backend,
+		plan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:    ids,
+			SelectedSegments: segs,
+			SegmentsTotal:    256,
+			SegmentsSelected: len(segs),
+			BytesTotal:       4 << 30,
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 256 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	const startTokens = int64(64 << 20)
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+
+	// Under 4x target pressure, pass 1 stages 12 segments and pass 2 executes 12.
+	if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	stagedLen := len(db.vlogGenerationFollowUpCoalescePending)
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	if stagedLen != 12 {
+		t.Fatalf("staged pending len=%d, want 12 under segment pressure", stagedLen)
+	}
+	if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if stub.execCalls != 1 {
+		t.Fatalf("execCalls=%d, want 1", stub.execCalls)
+	}
+	if got := len(stub.lastExecOpts.SourceFileIDs); got != 12 {
+		t.Fatalf("executed SourceFileIDs len=%d, want 12", got)
+	}
+
+	// With deadlineShrunk set, batch size stays capped at 2 even at 4x target.
+	db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Store(true)
+	if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("shrunk pass 1: %v", err)
+	}
+	if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("shrunk pass 2: %v", err)
+	}
+	if stub.execCalls != 2 {
+		t.Fatalf("shrunk execCalls=%d, want 2", stub.execCalls)
+	}
+	if got := len(stub.lastExecOpts.SourceFileIDs); got != 2 {
+		t.Fatalf("shrunk executed SourceFileIDs len=%d, want 2", got)
+	}
+}

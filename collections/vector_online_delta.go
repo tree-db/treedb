@@ -1414,23 +1414,21 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 	if columnStoreTypedScalarIndexesSupported(catalog.meta) {
 		return nil, VectorIndexStatus{}, nil
 	}
-	storeVerifiedOnline := func(out *onlineVectorIndexSnapshot) {
+	storeVerifiedOnline := func(out *onlineVectorIndexSnapshot, effStatus VectorIndexStatus, commitSeq, systemRoot uint64) {
 		if out == nil || !out.hydrated {
 			st.verifiedOnline.Store(nil)
 			return
 		}
-		if status.BaseGraphGeneration != 0 && out.baseGraphGeneration != status.BaseGraphGeneration {
+		if effStatus.BaseGraphGeneration != 0 && out.baseGraphGeneration != effStatus.BaseGraphGeneration {
 			st.verifiedOnline.Store(nil)
 			return
 		}
-		commitSeq := snapshotCommitSeq(snap)
-		systemRoot := snapshotSystemRoot(snap)
 		if commitSeq != 0 && systemRoot != 0 {
 			st.verifiedOnline.Store(&onlineVerifiedSnapToken{
 				commitSeq:  commitSeq,
 				systemRoot: systemRoot,
 				snapGen:    out.generation,
-				status:     status,
+				status:     effStatus,
 			})
 		}
 	}
@@ -1439,23 +1437,23 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
-			storeVerifiedOnline(cur)
+			storeVerifiedOnline(cur, status, snapshotCommitSeq(snap), snapshotSystemRoot(snap))
 			return cur, status, nil
 		}
 		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 && cur.baseGraphGeneration == status.BaseGraphGeneration {
 			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
-			storeVerifiedOnline(cur)
+			storeVerifiedOnline(cur, status, snapshotCommitSeq(snap), snapshotSystemRoot(snap))
 			return cur, status, nil
 		}
 	}
-	hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, status, snap, allowAutoCompact)
+	hydratedSnap, effStatus, effCommitSeq, effSystemRoot, err := c.rehydrateOnlineVectorIndexStateWithMeta(st, def, allowAutoCompact)
 	if err != nil {
-		return nil, status, err
+		return nil, effStatus, err
 	}
-	storeVerifiedOnline(hydratedSnap)
-	return hydratedSnap, status, nil
+	storeVerifiedOnline(hydratedSnap, effStatus, effCommitSeq, effSystemRoot)
+	return hydratedSnap, effStatus, nil
 }
 
 func (c *Collection) populateOnlineDeltaVectorIndexStatus(def VectorIndexDefinition, catalog *collectionCatalog, snap *backenddb.Snapshot, status *VectorIndexStatus) {
@@ -1484,10 +1482,11 @@ func (c *Collection) populateOnlineDeltaVectorIndexStatus(def VectorIndexDefinit
 		cur.def.Field != def.Field ||
 		(status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && (cur.baseGraphGeneration == 0 || cur.baseGraphGeneration != status.BaseGraphGeneration))
 	if needsHydrate {
-		hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, *status, snap, false)
+		hydratedSnap, effStatus, _, _, err := c.rehydrateOnlineVectorIndexStateWithMeta(st, def, false)
 		if err != nil || hydratedSnap == nil {
 			return
 		}
+		*status = effStatus
 		cur = hydratedSnap
 	}
 	status.OnlineDeltaVectors = cur.DeltaLiveCount()
@@ -1524,14 +1523,12 @@ func onlineBasePackVectorMatchesPrimary(metric VectorMetric, packVec, primaryVec
 // It tracks mutationEpoch across the scan so concurrent mutations committed
 // during hydration are never dropped.
 func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, initialSnap *backenddb.Snapshot) (*onlineVectorIndexSnapshot, error) {
-	return c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, status, initialSnap, true)
+	out, _, _, _, err := c.rehydrateOnlineVectorIndexStateWithMeta(st, def, true)
+	return out, err
 }
 
-func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, initialSnap *backenddb.Snapshot, allowAutoCompact bool) (*onlineVectorIndexSnapshot, error) {
-	fieldPath, err := parseVectorFieldPath(def.Field)
-	if err != nil {
-		return nil, err
-	}
+func (c *Collection) rehydrateOnlineVectorIndexStateWithMeta(st *onlineVectorIndexState, def VectorIndexDefinition, allowAutoCompact bool) (*onlineVectorIndexSnapshot, VectorIndexStatus, uint64, uint64, error) {
+	var status VectorIndexStatus
 	maxDelta := onlineVectorDeltaMaxVectorsForDef(def)
 	const enforceBound = true
 	const maxHydrationRetries = 8
@@ -1558,15 +1555,35 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 		ownedSnap = c.db.AcquireSnapshot()
 		if ownedSnap == nil {
-			return nil, backenddb.ErrClosed
+			return nil, status, 0, 0, backenddb.ErrClosed
 		}
 		curSnap = ownedSnap
+		snapCommit := snapshotCommitSeq(curSnap)
+		snapSysRoot := snapshotSystemRoot(curSnap)
+
+		catalog, catErr := loadCollectionCatalog(curSnap, c.currentMeta().Name)
+		if catErr != nil {
+			return nil, status, 0, 0, catErr
+		}
+		if catalog == nil {
+			return nil, status, 0, 0, errCollectionNotFound
+		}
+		def, ok := findVectorIndex(catalog.meta.VectorIndexes, def.Name)
+		if !ok {
+			return nil, status, 0, 0, ErrIndexNotFound
+		}
+		fieldPath, err := parseVectorFieldPath(def.Field)
+		if err != nil {
+			return nil, status, 0, 0, err
+		}
+		maxDelta = onlineVectorDeltaMaxVectorsForDef(def)
+
 		refreshedStatus, sErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, curSnap)
 		if sErr != nil {
-			return nil, sErr
+			return nil, refreshedStatus, 0, 0, sErr
 		}
 		if isOnlineVectorFailClosedReason(refreshedStatus.Reason) {
-			return nil, fmt.Errorf("%w: column_graph %q fail-closed: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, refreshedStatus.State, refreshedStatus.Reason)
+			return nil, refreshedStatus, 0, 0, fmt.Errorf("%w: column_graph %q fail-closed: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, refreshedStatus.State, refreshedStatus.Reason)
 		}
 		status = refreshedStatus
 
@@ -1661,7 +1678,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 				if basePack != nil {
 					_ = basePack.Close()
 				}
-				return nil, matErr
+				return nil, status, 0, 0, matErr
 			}
 
 			_, scanErr = c.scanDocumentsFunc(nil, maxCollectionInt, func(record DocumentRecord) (bool, error) {
@@ -1718,7 +1735,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		baseHashTable = nil
 		baseHashToOrdinals = nil
 		if scanErr != nil {
-			return nil, scanErr
+			return nil, status, 0, 0, scanErr
 		}
 		if !overflowed {
 			for ord := 0; ord < baseRowCount; ord++ {
@@ -1741,10 +1758,10 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 			if st.hydrated && st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
 				cur := st.snapshot.Load()
 				st.mu.Unlock()
-				return cur, nil
+				return cur, status, 0, 0, nil
 			}
 			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: online vector rehydrate for %q contended with concurrent mutations", ErrVectorIndexSearchUnavailable, def.Name)
+			return nil, status, 0, 0, fmt.Errorf("%w: online vector rehydrate for %q contended with concurrent mutations", ErrVectorIndexSearchUnavailable, def.Name)
 		}
 		st.def = def
 		st.maxDeltaVectors = maxDelta
@@ -1771,9 +1788,9 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		if shouldCompact {
 			c.maybeTriggerAutoCompaction(c.getOnlineVectorCollectionState(), st)
 		}
-		return out, nil
+		return out, status, snapCommit, snapSysRoot, nil
 	}
-	return st.snapshot.Load(), nil
+	return nil, status, 0, 0, fmt.Errorf("%w: online vector rehydrate for %q exhausted retries", ErrVectorIndexSearchUnavailable, def.Name)
 }
 
 type onlineVectorDeltaHydrationEntry struct {
@@ -1890,27 +1907,64 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 		}
 	}
 
-	rootDir := c.db.ColumnAssetRootDir()
-	source := &columnVectorGraphTypedColumnVectorSource{
-		field:   field,
-		column:  adapterColumn,
-		dims:    def.Dimensions,
-		manager: mappedresource.NewManager(),
+	const (
+		maxCachedRehydrateParts = 4
+		maxCachedRehydrateBytes = int64(64 << 20)
+	)
+	type cachedRehydratePart struct {
+		gen   uint64
+		part  *columnVectorGraphTypedColumnVectorPart
+		pin   *ColumnAssetLifecyclePinSet
+		bytes int64
 	}
-	var pins []*ColumnAssetLifecyclePinSet
+	rootDir := c.db.ColumnAssetRootDir()
+	manager := mappedresource.NewManager()
+	var cachedParts []cachedRehydratePart
+	var cachedBytes int64
+	releaseCachedPart := func(entry cachedRehydratePart) {
+		if entry.part != nil && entry.part.handle != nil {
+			_ = entry.part.handle.Release()
+		}
+		if entry.pin != nil {
+			_ = entry.pin.Close()
+		}
+	}
 	defer func() {
-		_ = source.Close()
-		for _, pin := range pins {
-			_ = pin.Close()
+		for _, entry := range cachedParts {
+			releaseCachedPart(entry)
 		}
 	}()
-	parts := make(map[uint64]*columnVectorGraphTypedColumnVectorPart, 4)
+
+	lookupCachedPart := func(gen uint64) *columnVectorGraphTypedColumnVectorPart {
+		for i, entry := range cachedParts {
+			if entry.gen == gen {
+				if i != len(cachedParts)-1 {
+					copy(cachedParts[i:], cachedParts[i+1:])
+					cachedParts[len(cachedParts)-1] = entry
+				}
+				return entry.part
+			}
+		}
+		return nil
+	}
+
+	evictOldestCachedPart := func() {
+		if len(cachedParts) == 0 {
+			return
+		}
+		oldest := cachedParts[0]
+		cachedBytes -= oldest.bytes
+		copy(cachedParts, cachedParts[1:])
+		cachedParts[len(cachedParts)-1] = cachedRehydratePart{}
+		cachedParts = cachedParts[:len(cachedParts)-1]
+		releaseCachedPart(oldest)
+	}
 
 	loadVectorForRef := func(id []byte, ref DocumentRowRef) ([]float32, bool, error) {
 		if physicalPartByGeneration[ref.Generation] != ref.PartID {
 			return nil, false, fmt.Errorf("collections: online vector rehydrate document id %q generation=%d part mismatch", string(id), ref.Generation)
 		}
-		part := parts[ref.Generation]
+		part := lookupCachedPart(ref.Generation)
 		if part == nil {
 			typedRef, found := typedRefs[ref.Generation]
 			if !found {
@@ -1924,7 +1978,6 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 			if pinErr != nil {
 				return nil, false, pinErr
 			}
-			pins = append(pins, pin)
 			var loadErr error
 			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRoot(
 				rootDir,
@@ -1934,14 +1987,29 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 				physicalRowsByGeneration[ref.Generation],
 				field,
 				adapterColumn,
-				source.manager,
+				manager,
 				nil,
 			)
 			if loadErr != nil {
+				_ = pin.Close()
 				return nil, false, loadErr
 			}
-			source.parts = append(source.parts, part)
-			parts[ref.Generation] = part
+			entryBytes := int64(len(part.values)) * 4
+			if part.handle != nil {
+				if accounted := int64(part.handle.AccountedBytes()); accounted > entryBytes {
+					entryBytes = accounted
+				}
+			}
+			for len(cachedParts) > 0 && (len(cachedParts) >= maxCachedRehydrateParts || cachedBytes+entryBytes > maxCachedRehydrateBytes) {
+				evictOldestCachedPart()
+			}
+			cachedParts = append(cachedParts, cachedRehydratePart{
+				gen:   ref.Generation,
+				part:  part,
+				pin:   pin,
+				bytes: entryBytes,
+			})
+			cachedBytes += entryBytes
 		}
 		if part == nil || ref.RowIndex < 0 || ref.RowIndex >= part.rows {
 			return nil, false, nil

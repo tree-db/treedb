@@ -401,6 +401,10 @@ func (tx *Transaction) RefreshSnapshot() error {
 	if tx.closed {
 		return ErrTxnClosed
 	}
+	return tx.refreshSnapshotLocked()
+}
+
+func (tx *Transaction) refreshSnapshotLocked() error {
 	if tx.opts.Isolation != IsolationReadCommitted {
 		return nil
 	}
@@ -1036,6 +1040,210 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			return false, ctx.Err()
 		}
 	}
+}
+
+// LockKeyForReadCommittedRefresh acquires a row lock like LockKey. Under
+// IsolationReadCommitted, when a write conflict is detected on the key (either
+// after waiting for a conflicting holder or via a non-blocking race between
+// read and tryAcquire) and the row has no staged write in tx, it refreshes the
+// transaction snapshot in place while preserving held locks and baselines for
+// all other rows, updates only this key's conflict baseline, and returns the
+// refreshed document bytes and existence flag.
+//
+// If the refreshed row no longer exists, any newly acquired lock is released
+// (or restored to its prior mode) and (false, nil, false, true, nil) is
+// returned. Under REPEATABLE READ / SERIALIZABLE, behavior matches LockKey.
+func (tx *Transaction) LockKeyForReadCommittedRefresh(
+	ctx context.Context,
+	collectionName string,
+	id []byte,
+	mode RowLockMode,
+	noWait bool,
+	skipLocked bool,
+) (acquired bool, refreshedDoc []byte, refreshedExists bool, refreshed bool, err error) {
+	if tx == nil {
+		return false, nil, false, false, ErrTxnClosed
+	}
+	if mode == RowLockModeNone {
+		return true, nil, false, false, nil
+	}
+	if len(id) == 0 {
+		return false, nil, false, false, errors.New("collections: document id cannot be empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	key := txnKeyID{collection: collectionName, docID: string(id)}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, nil, false, false, err
+		}
+		tx.mu.Lock()
+		if tx.closed {
+			tx.mu.Unlock()
+			return false, nil, false, false, ErrTxnClosed
+		}
+		if tx.opts.ReadOnly {
+			tx.mu.Unlock()
+			return false, nil, false, false, ErrTxnReadOnly
+		}
+		st, err := tx.ensureCollectionLocked(collectionName)
+		if err != nil {
+			tx.mu.Unlock()
+			return false, nil, false, false, err
+		}
+		tbl := getRowLockTable(tx.manager)
+		got, waitCh := tbl.tryAcquire(key, tx, mode)
+		if got {
+			tx.manager.txnCommitMu.Lock()
+			conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
+			tx.manager.txnCommitMu.Unlock()
+			if conflict {
+				_, hasStagedWrite := st.writes[key.docID]
+				if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
+					if prev, existed := tx.rowLocks[key]; !existed {
+						tbl.releaseOne(tx, key)
+					} else {
+						tbl.restoreMode(tx, key, prev)
+					}
+					tx.mu.Unlock()
+					return false, nil, false, false, ErrTxnConflict
+				}
+				// Under READ COMMITTED with no staged write on this key, keep
+				// holding the row lock while advancing the snapshot (lock order:
+				// tx.mu -> m.txnCommitMu, with m.FlushAll before txnCommitMu on
+				// legacy m.db != nil). Other rows' locks and baselines remain
+				// intact in refreshSnapshotLocked.
+				if err := tx.refreshSnapshotLocked(); err != nil {
+					if prev, existed := tx.rowLocks[key]; !existed {
+						tbl.releaseOne(tx, key)
+					} else {
+						tbl.restoreMode(tx, key, prev)
+					}
+					tx.mu.Unlock()
+					return false, nil, false, false, err
+				}
+				doc, found, readErr := tx.readFromViewLocked(st, id, nil)
+				if readErr != nil {
+					if prev, existed := tx.rowLocks[key]; !existed {
+						tbl.releaseOne(tx, key)
+					} else {
+						tbl.restoreMode(tx, key, prev)
+					}
+					tx.mu.Unlock()
+					return false, nil, false, false, readErr
+				}
+				if st.snapExisted == nil {
+					st.snapExisted = make(map[string]bool, 4)
+					st.snapDocCache = make(map[string][]byte, 4)
+					st.snapBaseSeq = make(map[string]uint64, 4)
+				}
+				st.snapExisted[key.docID] = found
+				st.snapBaseSeq[key.docID] = tx.startSeq
+				if found {
+					st.snapDocCache[key.docID] = cloneTxnDocumentBytes(doc)
+				} else {
+					st.snapDocCache[key.docID] = nil
+					// Row was deleted before we acquired the lock; release any
+					// newly acquired lock (preserving any prior lock held by tx).
+					if prev, existed := tx.rowLocks[key]; !existed {
+						tbl.releaseOne(tx, key)
+					} else {
+						tbl.restoreMode(tx, key, prev)
+					}
+					tx.mu.Unlock()
+					return false, nil, false, true, nil
+				}
+				if tx.rowLocks == nil {
+					tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+				}
+				if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+					tx.rowLocks[key] = mode
+				}
+				tx.hasRowLocks = true
+				tx.recordReadLocked(st, id)
+				ownedDoc := cloneTxnDocumentBytes(doc)
+				tx.mu.Unlock()
+				return true, ownedDoc, true, true, nil
+			}
+			if tx.rowLocks == nil {
+				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+			}
+			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				tx.rowLocks[key] = mode
+			}
+			tx.hasRowLocks = true
+			tx.recordReadLocked(st, id)
+			tx.mu.Unlock()
+			return true, nil, false, false, nil
+		}
+		tx.mu.Unlock()
+
+		if noWait {
+			return false, nil, false, false, ErrLockNotAvailable
+		}
+		if skipLocked {
+			return false, nil, false, false, nil
+		}
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return false, nil, false, false, ctx.Err()
+		}
+	}
+}
+
+// RowLockInfo reports whether tx currently holds a row lock on (collectionName, id)
+// and its mode.
+func (tx *Transaction) RowLockInfo(collectionName string, id []byte) (RowLockMode, bool) {
+	if tx == nil || len(id) == 0 {
+		return RowLockModeNone, false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.rowLocks == nil {
+		return RowLockModeNone, false
+	}
+	mode, ok := tx.rowLocks[txnKeyID{collection: collectionName, docID: string(id)}]
+	return mode, ok
+}
+
+// RestoreRowLock restores a row lock on (collectionName, id) to prevMode if
+// existed is true, or releases it if existed is false.
+func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode RowLockMode, existed bool) {
+	if tx == nil || len(id) == 0 || tx.manager == nil {
+		return
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	key := txnKeyID{collection: collectionName, docID: string(id)}
+	tbl := getRowLockTable(tx.manager)
+	if !existed {
+		tbl.releaseOne(tx, key)
+		delete(tx.rowLocks, key)
+		tx.hasRowLocks = len(tx.rowLocks) > 0
+		if !tx.shouldTrackReadsLocked() {
+			if st := tx.collections[collectionName]; st != nil {
+				_, hasStagedWrite := st.writes[key.docID]
+				if !hasStagedWrite {
+					delete(st.reads, key.docID)
+					delete(st.snapExisted, key.docID)
+					delete(st.snapDocCache, key.docID)
+					delete(st.snapBaseSeq, key.docID)
+				}
+			}
+		}
+		return
+	}
+	tbl.restoreMode(tx, key, prevMode)
+	if tx.rowLocks == nil {
+		tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+	}
+	tx.rowLocks[key] = prevMode
+	tx.hasRowLocks = true
 }
 
 func (tx *Transaction) shouldTrackReadsLocked() bool {

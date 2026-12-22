@@ -58,10 +58,15 @@ const (
 )
 
 type sealedMmapOverflowDeadline struct {
-	retryAfter time.Time
-	retryEpoch uint64
-	countCap   int64
-	bytesCap   int64
+	retryAfter        time.Time
+	retryEpoch        uint64
+	countCap          int64
+	bytesCap          int64
+	reserveRetryAfter time.Time
+	reserveOwner      *File
+	reserveEpoch      uint64
+	reserveCountCap   int64
+	reserveBytesCap   int64
 }
 
 type sealedMmapPendingReserve struct {
@@ -4534,13 +4539,15 @@ func (m *Manager) ensureSealedMmapCooldownCapacityLocked(id uint32, now time.Tim
 func (m *Manager) sealedMmapOverflowActiveLocked(f *File, now time.Time, countCap, bytesCap int64) bool {
 	idx := sealedMmapBucketIdx(f.ID)
 	ov := m.sealedMmapOverflowRetry[idx]
-	if ov.countCap != countCap || ov.bytesCap != bytesCap {
-		return false
+	curEpoch := m.sealedMmapClassEpoch[idx].Load()
+	if ov.countCap == countCap && ov.bytesCap == bytesCap && ov.retryEpoch == curEpoch && now.Before(ov.retryAfter) {
+		return true
 	}
-	if ov.retryEpoch != m.sealedMmapClassEpoch[idx].Load() {
-		return false
+	if ov.reserveOwner != f && ov.reserveCountCap == countCap && ov.reserveBytesCap == bytesCap &&
+		ov.reserveEpoch == curEpoch && now.Before(ov.reserveRetryAfter) {
+		return true
 	}
-	return now.Before(ov.retryAfter)
+	return false
 }
 
 // isSealedMmapEvictCooldownActiveTry is the nonblocking pre-lock bailout. If a
@@ -4591,6 +4598,10 @@ func (m *Manager) isSealedMmapEvictCooldownActive(f *File, now time.Time) bool {
 }
 
 func (m *Manager) noteSealedMmapRateLimitedLocked(f *File, now time.Time, countCap, bytesCap int64, wait time.Duration) {
+	m.noteSealedMmapRateLimitedForReserveLocked(f, now, countCap, bytesCap, wait, nil)
+}
+
+func (m *Manager) noteSealedMmapRateLimitedForReserveLocked(f *File, now time.Time, countCap, bytesCap int64, wait time.Duration, reserveOwner *File) {
 	if m == nil || f == nil || wait <= 0 {
 		return
 	}
@@ -4604,13 +4615,23 @@ func (m *Manager) noteSealedMmapRateLimitedLocked(f *File, now time.Time, countC
 	if !m.ensureSealedMmapCooldownCapacityLocked(f.ID, now) {
 		next := now.Add(wait)
 		ov := &m.sealedMmapOverflowRetry[idx]
-		if ov.countCap != countCap || ov.bytesCap != bytesCap || ov.retryEpoch != epoch || next.After(ov.retryAfter) {
-			*ov = sealedMmapOverflowDeadline{
-				retryAfter: next,
-				retryEpoch: epoch,
-				countCap:   countCap,
-				bytesCap:   bytesCap,
+		if reserveOwner != nil {
+			// Keep reservation-conflict overflow retries separate from the
+			// owner's pacing deadline so a competing retry cannot block the
+			// untracked reservation owner.
+			if ov.reserveOwner != reserveOwner || ov.reserveCountCap != countCap || ov.reserveBytesCap != bytesCap ||
+				ov.reserveEpoch != epoch || next.After(ov.reserveRetryAfter) {
+				ov.reserveRetryAfter = next
+				ov.reserveOwner = reserveOwner
+				ov.reserveEpoch = epoch
+				ov.reserveCountCap = countCap
+				ov.reserveBytesCap = bytesCap
 			}
+		} else if ov.countCap != countCap || ov.bytesCap != bytesCap || ov.retryEpoch != epoch || next.After(ov.retryAfter) {
+			ov.retryAfter = next
+			ov.retryEpoch = epoch
+			ov.countCap = countCap
+			ov.bytesCap = bytesCap
 		}
 		m.sealedMmapEvictCooldownEnabled.Store(true)
 		m.sealedMmapEvictMu.Unlock()
@@ -4904,7 +4925,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		if wait < minWait {
 			wait = minWait
 		}
-		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
+		m.noteSealedMmapRateLimitedForReserveLocked(target, now, int64(maxSegments), maxBytes, wait, activeRes.target)
 		return false, sealedLazyMmapDenyNone
 	}
 	over, reason := wouldEvictOver(mappedSealed, mappedSealedBytes)

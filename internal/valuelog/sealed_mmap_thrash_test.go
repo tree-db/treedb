@@ -897,6 +897,37 @@ func TestSealedLazyMmap_CooldownOverflowHonorsPreLockBailout(t *testing.T) {
 	if m.isSealedMmapEvictCooldownActiveTry(target.file, clk.now()) {
 		t.Fatalf("expected overflow retry deadline expired after 3s")
 	}
+
+	// Reservation-conflict overflow retry set by a competitor must never block
+	// the untracked reservation owner.
+	comp := segs[1]
+	now2 := clk.now()
+	m.mu.Lock()
+	m.sealedMmapEvictMu.Lock()
+	for i := 0; i < defaultSealedMmapMaxCooldownEntries; i++ {
+		id := uint32(200000 + i)
+		dummy := &File{ID: id}
+		m.files[id] = dummy
+		m.sealedMmapEvictCooldowns[id] = sealedMmapEvictCooldownEntry{
+			file:         dummy,
+			blockedUntil: now2.Add(time.Minute),
+			countCap:     1,
+			bytesCap:     1 << 30,
+		}
+	}
+	m.sealedMmapEvictMu.Unlock()
+	m.noteSealedMmapRateLimitedForReserveLocked(comp.file, now2, 1, 1<<30, 5*time.Second, target.file)
+	for i := 0; i < defaultSealedMmapMaxCooldownEntries; i++ {
+		delete(m.files, uint32(200000+i))
+	}
+	m.mu.Unlock()
+
+	if !m.isSealedMmapEvictCooldownActiveTry(comp.file, now2) {
+		t.Fatalf("expected competitor blocked by reservation-conflict overflow retry")
+	}
+	if m.isSealedMmapEvictCooldownActiveTry(target.file, now2) {
+		t.Fatalf("expected reservation owner exempt from competitor reservation-conflict overflow retry")
+	}
 }
 
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {

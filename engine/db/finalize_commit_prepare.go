@@ -54,6 +54,24 @@ func (g *publishPrepareGate) RLockNested() {
 	g.mu.Unlock()
 }
 
+// WaitWhileWriterWaiting yields to a queued exclusive writer (such as
+// valueLogGC) before a fresh publisher acquires writeMu or durablePublishMu,
+// preventing sustained nested-read traffic from starving GC without ever
+// blocking while holding publication locks. When no writer is waiting (even if
+// a writer is already active), it returns immediately so callers that enter
+// while GC holds the gate preserve TryLock deferral behavior.
+func (g *publishPrepareGate) WaitWhileWriterWaiting() {
+	g.mu.Lock()
+	if g.writerWaiting == 0 {
+		g.mu.Unlock()
+		return
+	}
+	for g.writerWaiting > 0 || g.writerActive {
+		g.waitLocked()
+	}
+	g.mu.Unlock()
+}
+
 func (g *publishPrepareGate) RUnlock() {
 	g.mu.Lock()
 	if g.readers <= 0 {

@@ -233,6 +233,9 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		db.teardownMu.RLock()
 		defer db.teardownMu.RUnlock()
 	}
+	if !maintenanceCommit {
+		db.publishPrepareMu.WaitWhileWriterWaiting()
+	}
 	builder, err := db.acquireCommandWALPublicationBuilderV1()
 	if err != nil {
 		return err

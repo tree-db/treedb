@@ -5973,6 +5973,7 @@ func (db *DB) commitManualRoot(newRootID uint64, basis StateToken, conditional b
 }
 
 func (db *DB) commitManualRootAttempt(newRootID uint64, basis StateToken, conditional bool) (finalizeCommitPost, error) {
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	writeLocked := true
 	defer func() {

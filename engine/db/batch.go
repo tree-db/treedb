@@ -707,6 +707,7 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 	}
 	defer releaseDurablePublish()
 	commitWaitStart := time.Now()
+	b.db.publishPrepareMu.WaitWhileWriterWaiting()
 	b.db.writeMu.Lock()
 	b.db.observeFlushApplyCommitWait(time.Since(commitWaitStart))
 	rootLocksReleased := false

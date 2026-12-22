@@ -3712,6 +3712,7 @@ func (db *DB) publishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
 		return ErrCommandWALUnsupported
 	}
 	sync = commandWALIntentPublishSync(intent, sync)
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	builder, err := db.acquireCommandWALPublicationBuilderV1()
 	if err != nil {
 		return err

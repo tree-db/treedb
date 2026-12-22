@@ -416,3 +416,83 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 	}
 	database.writeMu.Unlock()
 }
+
+func TestPublishPrepareGateQueuedWriterNotStarvedByFreshPublishers(t *testing.T) {
+	var gate publishPrepareGate
+
+	// Active writer with no queued waiter must let WaitWhileWriterWaiting return
+	// immediately so TryLock deferral tests keep their existing admission order.
+	gate.Lock()
+	gate.WaitWhileWriterWaiting()
+	gate.Unlock()
+
+	// Seed an initial overlapping reader so the queued writer enters waiting state.
+	gate.RLockNested()
+	writerAcquired := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		gate.Lock()
+		close(writerAcquired)
+		gate.Unlock()
+		close(writerDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		gate.mu.Lock()
+		waiting := gate.writerWaiting > 0
+		gate.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not enter waiting state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Start a sustained stream of fresh publishers that yield via
+	// WaitWhileWriterWaiting before taking RLockNested (mirroring ForceCommit,
+	// applySystemOpsDirect, publishCommandWAL, writeSerializedAttempt, and
+	// BeginRootPublicationBuildGroup).
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				gate.WaitWhileWriterWaiting()
+				gate.RLockNested()
+				gate.RUnlock()
+			}
+		}()
+	}
+
+	// Release the initial reader; the queued writer must acquire Lock promptly
+	// instead of being starved by the sustained fresh-publisher stream.
+	gate.RUnlock()
+
+	select {
+	case <-writerAcquired:
+	case <-time.After(2 * time.Second):
+		close(stop)
+		wg.Wait()
+		t.Fatal("queued writer was starved by fresh publishers")
+	}
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		close(stop)
+		wg.Wait()
+		t.Fatal("writer did not complete")
+	}
+
+	close(stop)
+	wg.Wait()
+}

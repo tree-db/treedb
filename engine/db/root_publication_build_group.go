@@ -249,6 +249,7 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 			return nil, publicRootPublicationErrorV1(err)
 		}
 
+		db.publishPrepareMu.WaitWhileWriterWaiting()
 		db.writeMu.Lock()
 		var admissionErr error
 		if lease == nil {

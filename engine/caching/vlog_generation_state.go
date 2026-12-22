@@ -1635,6 +1635,10 @@ type valueLogGenerationRewriteChunkKey struct {
 }
 
 func vlogGenerationRewriteChunkLedgerChunk(chunks []backenddb.ValueLogRewritePlanChunk, maxSegments int, budgetLiveBytes int64) []backenddb.ValueLogRewritePlanChunk {
+	return vlogGenerationRewriteChunkLedgerChunkWithMaxChunks(chunks, maxSegments, 0, budgetLiveBytes)
+}
+
+func vlogGenerationRewriteChunkLedgerChunkWithMaxChunks(chunks []backenddb.ValueLogRewritePlanChunk, maxSegments int, maxChunks int, budgetLiveBytes int64) []backenddb.ValueLogRewritePlanChunk {
 	if len(chunks) == 0 || maxSegments <= 0 {
 		return nil
 	}
@@ -1674,6 +1678,9 @@ func vlogGenerationRewriteChunkLedgerChunk(chunks []backenddb.ValueLogRewritePla
 	for _, chunk := range candidates {
 		if chunk.FileID == 0 {
 			continue
+		}
+		if maxChunks > 0 && len(selected) >= maxChunks {
+			break
 		}
 		if _, ok := selectedIDs[chunk.FileID]; !ok && len(selectedIDs) >= maxSegments {
 			continue

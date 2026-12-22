@@ -1,0 +1,327 @@
+package db
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"treedb.dev/engine/page"
+)
+
+func TestLeafGenerationSealedCount_TracksLifecycleAndReopen(t *testing.T) {
+	var nilDB *DB
+	if got := nilDB.LeafGenerationSealedCount(); got != 0 {
+		t.Fatalf("nil DB LeafGenerationSealedCount=%d, want 0", got)
+	}
+
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	assertMatchesDebt := func(label string) int {
+		t.Helper()
+		want, _ := database.LeafGenerationSealedDebt()
+		got := database.LeafGenerationSealedCount()
+		if got != want {
+			t.Fatalf("%s: LeafGenerationSealedCount=%d, want LeafGenerationSealedDebt gens=%d", label, got, want)
+		}
+		return got
+	}
+
+	if got := assertMatchesDebt("empty"); got != 0 {
+		t.Fatalf("empty DB LeafGenerationSealedCount=%d, want 0", got)
+	}
+
+	writeLeafGenerationKeys(t, database, "cnt", 256, 'a')
+	if got := assertMatchesDebt("after gen1 writes"); got != 0 {
+		t.Fatalf("after gen1 writes LeafGenerationSealedCount=%d, want 0", got)
+	}
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 1->2: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "cnt", 256, 'b')
+	if got := assertMatchesDebt("after gen2 overwrite"); got != 1 {
+		t.Fatalf("after gen2 overwrite LeafGenerationSealedCount=%d, want 1", got)
+	}
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 2->3: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "cnt", 256, 'c')
+	if got := assertMatchesDebt("after gen3 overwrite"); got != 2 {
+		t.Fatalf("after gen3 overwrite LeafGenerationSealedCount=%d, want 2", got)
+	}
+
+	// Concurrent reads during seal + GC must remain race-free.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = database.LeafGenerationSealedCount()
+			}
+		}
+	}()
+
+	sealed, detachedVersion, err := database.sealCompactStorageCurrentLeafGenerationWithVersion(nil)
+	if err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithVersion: %v", err)
+	}
+	if !sealed {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("expected current generation to seal")
+	}
+	if detachedVersion == 0 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("expected non-zero detached state version")
+	}
+	if got := assertMatchesDebt("after seal"); got != 3 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("after seal LeafGenerationSealedCount=%d, want 3", got)
+	}
+
+	gcStats, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{ConvergeFallback: true})
+	close(stop)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	if gcStats.GenerationsDeleted == 0 {
+		t.Fatalf("expected GC to delete dead sealed generations, stats=%+v", gcStats)
+	}
+	afterGC := assertMatchesDebt("after gc")
+	if afterGC >= 3 {
+		t.Fatalf("expected sealed count to drop after GC, got %d", afterGC)
+	}
+
+	dir := database.dir
+	if err := database.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	wantReopened, _ := reopened.LeafGenerationSealedDebt()
+	if got := reopened.LeafGenerationSealedCount(); got != wantReopened {
+		t.Fatalf("reopened LeafGenerationSealedCount=%d, want %d", got, wantReopened)
+	}
+}
+
+func TestLeafGenerationSealedCount_SyncsOnPublishLeafGenerationState(t *testing.T) {
+	database, _ := openLeafGenerationGCTestDB(t)
+	database.mu.Lock()
+	database.leafGenerationManifest = &leafGenerationManifest{
+		Version:             leafGenerationManifestVersion,
+		ManifestRevision:    1,
+		CurrentGenerationID: 3,
+		NextGenerationID:    4,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateSealed, FileIDs: []uint32{101}},
+			{GenerationID: 2, State: leafGenerationStateRetiring, FileIDs: []uint32{102}},
+			{GenerationID: 3, State: leafGenerationStateWritable, FileIDs: []uint32{103}},
+		},
+	}
+	database.mu.Unlock()
+	if err := database.publishLeafGenerationState(false); err != nil {
+		t.Fatalf("publishLeafGenerationState: %v", err)
+	}
+	if got := database.LeafGenerationSealedCount(); got != 1 {
+		t.Fatalf("LeafGenerationSealedCount=%d, want 1", got)
+	}
+	if got := database.leafGenerationRetiringCount.Load(); got != 1 {
+		t.Fatalf("leafGenerationRetiringCount=%d, want 1", got)
+	}
+}
+
+type countingDetachingLeafLog struct {
+	LeafPageLog
+	mu             sync.Mutex
+	extra          []LeafPageLogSegment
+	seq            *leafLogSeqAllocator
+	detachCalls    atomic.Int64
+	currentCalls   atomic.Int64
+	lastDetachedID uint32
+}
+
+func (l *countingDetachingLeafLog) ReserveLeafPageLogSequence(floor uint32) (uint32, error) {
+	l.mu.Lock()
+	if l.seq == nil {
+		l.seq = newLeafLogSeqAllocator(floor)
+	}
+	seq := l.seq
+	l.mu.Unlock()
+	return seq.ReserveLeafPageLogSequence(floor)
+}
+
+func (l *countingDetachingLeafLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	return leafPageLogCreatedSegments(l.LeafPageLog)
+}
+
+func (l *countingDetachingLeafLog) MarkLeafPageLogSegmentsRegistered(segments []LeafPageLogSegment) {
+	markLeafPageLogSegmentsRegistered(l.LeafPageLog, segments)
+}
+
+func (l *countingDetachingLeafLog) CurrentLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	l.currentCalls.Add(1)
+	base, err := leafPageLogCurrentSegments(l.LeafPageLog)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.extra) == 0 {
+		return base, nil
+	}
+	out := make([]LeafPageLogSegment, 0, len(base)+len(l.extra))
+	out = append(out, base...)
+	out = append(out, l.extra...)
+	return out, nil
+}
+
+func (l *countingDetachingLeafLog) DetachSealedLeafPageLogSegments(sealedRawFileIDs map[uint32]struct{}) error {
+	l.detachCalls.Add(1)
+	l.mu.Lock()
+	kept := l.extra[:0]
+	for _, seg := range l.extra {
+		if rawID, ok := rawLeafGenerationFileID(seg.FileID); ok {
+			if _, drop := sealedRawFileIDs[rawID]; drop {
+				l.lastDetachedID = rawID
+				continue
+			}
+		}
+		kept = append(kept, seg)
+	}
+	l.extra = kept
+	l.mu.Unlock()
+	return detachSealedLeafPageLogSegments(l.LeafPageLog, sealedRawFileIDs)
+}
+
+func TestDetachCompactStorageSealedLeafWriters_NoCloneAndSkipsNonActive(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "det", 256, 'a')
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	raw1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "det", 256, 'b')
+	// Seal current generation so gen1 and gen2 are both sealed, and no active
+	// segment is sealed.
+	sealed, v1, err := database.sealCompactStorageCurrentLeafGenerationWithVersion(nil)
+	if err != nil {
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithVersion: %v", err)
+	}
+	if !sealed || v1 == 0 {
+		t.Fatalf("expected sealed=true v1>0, got sealed=%v v1=%d", sealed, v1)
+	}
+
+	wrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
+	database.SetLeafPageLog(wrapper)
+
+	// No active sealed writer -> must return false without invoking DetachSealedLeafPageLogSegments.
+	detached, v2, err := database.detachCompactStorageSealedLeafWritersWithVersion()
+	if err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (clean): %v", err)
+	}
+	if detached {
+		t.Fatalf("expected detached=false when no active writer is sealed")
+	}
+	if v2 != v1 {
+		t.Fatalf("expected unchanged version %d, got %d", v1, v2)
+	}
+	if got := wrapper.detachCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 detach calls when no sealed writer active, got %d", got)
+	}
+
+	// Simulate an active lane parked on already-sealed raw1 -> must detach it.
+	wrapper.mu.Lock()
+	wrapper.extra = []LeafPageLogSegment{{Path: path1, FileID: fileID1}}
+	wrapper.mu.Unlock()
+	detached, _, err = database.detachCompactStorageSealedLeafWritersWithVersion()
+	if err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (active sealed): %v", err)
+	}
+	if !detached {
+		t.Fatalf("expected detached=true when active writer pointed at sealed raw1=%d", raw1)
+	}
+	if got := wrapper.detachCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 detach call, got %d", got)
+	}
+	wrapper.mu.Lock()
+	gotLast := wrapper.lastDetachedID
+	remaining := len(wrapper.extra)
+	wrapper.mu.Unlock()
+	if gotLast != raw1 || remaining != 0 {
+		t.Fatalf("expected raw1=%d detached and 0 remaining, got last=%d remaining=%d", raw1, gotLast, remaining)
+	}
+
+	// Repeating detach after cleanup must not invoke DetachSealedLeafPageLogSegments again.
+	detached, _, err = database.detachCompactStorageSealedLeafWritersWithVersion()
+	if err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWritersWithVersion (repeat): %v", err)
+	}
+	if detached || wrapper.detachCalls.Load() != 1 {
+		t.Fatalf("expected no-op on repeat detach, detached=%v calls=%d", detached, wrapper.detachCalls.Load())
+	}
+}
+
+func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "cs", 1024, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 1->2: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, database, "cs", 0, 512, 'b')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 2->3: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, database, "cs", 0, 512, 'c')
+
+	wrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
+	database.SetLeafPageLog(wrapper)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := database.CompactStorage(ctx, CompactStorageOptions{
+		Mode:              CompactStorageDefault,
+		LeafPackMaxPasses: 2,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if got := database.LeafGenerationSealedCount(); got != mustCountSealedFromManifest(database) {
+		t.Fatalf("LeafGenerationSealedCount=%d, want %d", got, mustCountSealedFromManifest(database))
+	}
+	// Because sealCompactStorageCurrentLeafGenerationWithVersion detaches the
+	// newly-sealed current generation once and the wrapper has no extra sealed
+	// segments, subsequent pack passes and leaf-generation-gc must not issue
+	// redundant detach calls while no active writer points at a sealed segment.
+	t.Logf("detachCalls=%d currentCalls=%d sealedCount=%d", wrapper.detachCalls.Load(), wrapper.currentCalls.Load(), database.LeafGenerationSealedCount())
+	if got := wrapper.detachCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 detach call (during initial seal), got %d", got)
+	}
+}
+
+func mustCountSealedFromManifest(database *DB) int {
+	database.mu.RLock()
+	defer database.mu.RUnlock()
+	sealed, _ := countLeafGenerationStatesForCounters(database.leafGenerationManifest)
+	return int(sealed)
+}

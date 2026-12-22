@@ -160,6 +160,8 @@ type DB struct {
 	leafPageLogVersion                uint64
 	leafPageReadCache                 *leafPageReadCache
 	leafGenerationManifest            *leafGenerationManifest
+	leafGenerationSealedCount         atomic.Int64
+	leafGenerationRetiringCount       atomic.Int64
 	leafPackFallbackSeqMu             sync.Mutex
 	leafPackFallbackSeq               *leafLogSeqAllocator
 	leafGenerationManifestStore       *leafGenerationManifestStore
@@ -3726,7 +3728,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			if err != nil {
 				return nil, err
 			}
-			db.leafGenerationManifest = manifest
+			db.setLeafGenerationManifestLocked(manifest)
 		}
 		db.initializeRecoveredSnapshotV1(gen, vm)
 		if err := db.initializeRootPublicationRuntimeModeV1(gen, true); err != nil {
@@ -3942,7 +3944,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		if err != nil {
 			return nil, err
 		}
-		db.leafGenerationManifest = manifest
+		db.setLeafGenerationManifestLocked(manifest)
 	}
 
 	// Replay may already have installed visible states through the SAME
@@ -5559,7 +5561,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	}
 	var leafGenerationView *leafGenerationView
 	if leafManifest != nil {
-		db.leafGenerationManifest = leafManifest
+		db.setLeafGenerationManifestLocked(leafManifest)
 		post.persistLeafGenerationManifest = !opts.leafManifestAlreadyPersistent
 		post.persistLeafGenerationIndexesOnly = opts.leafManifestAlreadyPersistent
 		post.persistLeafGenerationManifestView = leafManifest
@@ -5752,7 +5754,7 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 						if assignPersisted {
 							db.mu.Lock()
 							if state := db.state.Load(); state != nil && state.LeafGenerations == post.persistLeafGenerationStateView {
-								db.leafGenerationManifest = post.persistLeafGenerationManifestView
+								db.setLeafGenerationManifestLocked(post.persistLeafGenerationManifestView)
 							}
 							db.mu.Unlock()
 						}
@@ -5766,7 +5768,7 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 					if assignPersisted {
 						db.mu.Lock()
 						if state := db.state.Load(); state != nil && state.LeafGenerations == post.persistLeafGenerationStateView {
-							db.leafGenerationManifest = post.persistLeafGenerationManifestView
+							db.setLeafGenerationManifestLocked(post.persistLeafGenerationManifestView)
 						}
 						db.mu.Unlock()
 					}

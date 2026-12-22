@@ -66,6 +66,41 @@ func newLeafGenerationView(manifest *leafGenerationManifest) *leafGenerationView
 	return view
 }
 
+func countLeafGenerationStatesForCounters(manifest *leafGenerationManifest) (sealed, retiring int64) {
+	if manifest == nil {
+		return 0, 0
+	}
+	for _, gen := range manifest.Generations {
+		switch gen.State {
+		case leafGenerationStateSealed:
+			sealed++
+		case leafGenerationStateRetiring:
+			retiring++
+		}
+	}
+	return sealed, retiring
+}
+
+func (db *DB) setLeafGenerationManifestLocked(manifest *leafGenerationManifest) {
+	db.leafGenerationManifest = manifest
+	sealed, retiring := countLeafGenerationStatesForCounters(manifest)
+	db.leafGenerationSealedCount.Store(sealed)
+	db.leafGenerationRetiringCount.Store(retiring)
+}
+
+func (db *DB) currentLeafGenerationStateVersion() uint64 {
+	if db == nil {
+		return 0
+	}
+	if state := db.state.Load(); state != nil {
+		return state.LeafGenerationStateVersion
+	}
+	db.mu.RLock()
+	version := db.leafGenerationStateVersion
+	db.mu.RUnlock()
+	return version
+}
+
 func (db *DB) currentLeafGenerationView() *leafGenerationView {
 	if db == nil || db.leafGenerationManifest == nil {
 		return nil

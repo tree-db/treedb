@@ -1439,7 +1439,7 @@ func (db *DB) noteCreatedLeafGenerationFileIDs(commitSeq uint64, fileIDs []uint3
 		return err
 	}
 	db.mu.Lock()
-	db.leafGenerationManifest = nextManifest
+	db.setLeafGenerationManifestLocked(nextManifest)
 	db.mu.Unlock()
 	return db.publishLeafGenerationState(false)
 }

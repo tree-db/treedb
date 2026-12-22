@@ -728,6 +728,16 @@ func (db *DB) CompactStorageForPrivateCOW(owner *transactionowner.Owner, ctx con
 	return db.compactStorageWithOwner(ctx, opts, owner, false)
 }
 
+// LeafGenerationSealedCount reports the current count of sealed leaf-log
+// generations in O(1) without locking, cloning the manifest, or scanning
+// segment files.
+func (db *DB) LeafGenerationSealedCount() int {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return 0
+	}
+	return int(db.leafGenerationSealedCount.Load())
+}
+
 // LeafGenerationSealedDebt reports the current count and best-effort byte
 // footprint of sealed leaf-log generations without scanning the index tree.
 func (db *DB) LeafGenerationSealedDebt() (generations int, bytes int64) {
@@ -1164,11 +1174,14 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	compactLeafPackCreatedFileIDs := make(map[uint32]struct{})
 	var compactLeafPackPlanState compactStorageLeafPackPlanState
 	compactLeafPackPlanState.resetFromPlan(stats.LeafGenerationPlan)
+	var lastDetachedLeafStateVersion uint64
 	if opts.Mode != CompactStorageQuick {
 		sealedCurrent := false
 		if err := db.runCompactStoragePhase(ctx, &stats, "seal-current-leaf-generation", func() error {
 			var err error
-			sealedCurrent, err = db.sealCompactStorageCurrentLeafGeneration(compactLeafLog)
+			var detachedVersion uint64
+			sealedCurrent, detachedVersion, err = db.sealCompactStorageCurrentLeafGenerationWithVersion(compactLeafLog)
+			lastDetachedLeafStateVersion = detachedVersion
 			return err
 		}); err != nil {
 			return stats, err
@@ -1259,8 +1272,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			return stats, err
 		}
 		if opts.Mode != CompactStorageQuick && compactLeafLog == nil {
-			if _, err := db.detachCompactStorageSealedLeafWriters(); err != nil {
-				return stats, err
+			curVersion := db.currentLeafGenerationStateVersion()
+			if lastDetachedLeafStateVersion == 0 || curVersion != lastDetachedLeafStateVersion {
+				_, detachedVersion, err := db.detachCompactStorageSealedLeafWritersWithVersion()
+				if err != nil {
+					return stats, err
+				}
+				lastDetachedLeafStateVersion = detachedVersion
 			}
 		}
 	}
@@ -1953,8 +1971,13 @@ func compactStorageHasMaterialStaleValueLogDebt(plan ValueLogRewritePlan) bool {
 }
 
 func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWriter) (bool, error) {
+	changedOrDetached, _, err := db.sealCompactStorageCurrentLeafGenerationWithVersion(compactLeafLog)
+	return changedOrDetached, err
+}
+
+func (db *DB) sealCompactStorageCurrentLeafGenerationWithVersion(compactLeafLog *rewriteWriter) (bool, uint64, error) {
 	if db == nil {
-		return false, nil
+		return false, 0, nil
 	}
 	var sealedFileIDs []uint32
 	// Sidecar errors may call back into the DB. Report them after releasing
@@ -1971,31 +1994,32 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 	db.mu.Lock()
 	if db.leafGenerationManifest == nil {
 		db.mu.Unlock()
-		return false, nil
+		return false, 0, nil
 	}
 	nextManifest := db.leafGenerationManifest.clone()
 	db.mu.Unlock()
 
 	rawFileIDs, changed, err := nextManifest.sealCurrentGeneration(commitSeq)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	detachedAny := false
+	detachedChecked := false
 	if compactLeafLog != nil {
 		if !changed {
-			return false, nil
+			return false, 0, nil
 		}
 		if _, currentFileID, ok := compactLeafLog.CurrentValueLogSegment(); ok {
 			if currentRawFileID, ok := rawLeafGenerationFileID(currentFileID); ok {
 				for _, sealedRawFileID := range rawFileIDs {
 					if sealedRawFileID == currentRawFileID {
 						if err := compactLeafLog.rotateLeaf(); err != nil {
-							return false, err
+							return false, 0, err
 						}
 						if db.valueLogManager != nil {
 							if rotatedPath, rotatedFileID, ok := compactLeafLog.CurrentValueLogSegment(); ok {
 								if err := db.valueLogManager.RegisterSegment(rotatedPath, rotatedFileID); err != nil {
-									return false, err
+									return false, 0, err
 								}
 							}
 						}
@@ -2011,70 +2035,99 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 		// not skip them as active writers.
 		detached, err := db.detachCompactStorageSealedLeafWritersLocked(nextManifest)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		detachedAny = detached
+		detachedChecked = true
 	}
 	if !changed {
-		return detachedAny, nil
+		var detachedVersion uint64
+		if detachedChecked {
+			detachedVersion = db.currentLeafGenerationStateVersion()
+		}
+		return detachedAny, detachedVersion, nil
 	}
 
 	if err := db.replaceLeafGenerationManifest(nextManifest); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	sealedFileIDs = rawFileIDs
 	db.mu.Lock()
-	db.leafGenerationManifest = nextManifest
+	db.setLeafGenerationManifestLocked(nextManifest)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return true, nil
+	var detachedVersion uint64
+	if detachedChecked {
+		detachedVersion = db.currentLeafGenerationStateVersion()
+	}
+	return true, detachedVersion, nil
 }
 
 func (db *DB) detachCompactStorageSealedLeafWriters() (bool, error) {
+	detached, _, err := db.detachCompactStorageSealedLeafWritersWithVersion()
+	return detached, err
+}
+
+func (db *DB) detachCompactStorageSealedLeafWritersWithVersion() (bool, uint64, error) {
 	if db == nil {
-		return false, nil
+		return false, 0, nil
 	}
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()
 	db.durablePublishMu.Lock()
 	defer db.durablePublishMu.Unlock()
 	if db.leafPageLog == nil {
-		return false, nil
+		return false, 0, nil
 	}
-	db.mu.RLock()
-	manifest := db.leafGenerationManifest.clone()
-	db.mu.RUnlock()
-	return db.detachCompactStorageSealedLeafWritersLocked(manifest)
+	detached, err := db.detachCompactStorageSealedLeafWritersLocked(nil)
+	if err != nil {
+		return false, 0, err
+	}
+	return detached, db.currentLeafGenerationStateVersion(), nil
 }
 
-func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
-	if db == nil || db.leafPageLog == nil || manifest == nil {
-		return false, nil
+func collectActiveSealedLeafRawFileIDs(manifest *leafGenerationManifest, activeRawFileIDs map[uint32]struct{}) map[uint32]struct{} {
+	if manifest == nil || len(activeRawFileIDs) == 0 {
+		return nil
 	}
-	detachSet := make(map[uint32]struct{})
+	var detachSet map[uint32]struct{}
 	for _, gen := range manifest.Generations {
 		if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
 			continue
 		}
 		for _, rawID := range gen.FileIDs {
-			if rawID != 0 {
-				detachSet[rawID] = struct{}{}
+			if rawID == 0 {
+				continue
 			}
+			if _, active := activeRawFileIDs[rawID]; !active {
+				continue
+			}
+			if detachSet == nil {
+				detachSet = make(map[uint32]struct{}, len(activeRawFileIDs))
+			}
+			detachSet[rawID] = struct{}{}
 		}
 	}
-	if len(detachSet) == 0 {
+	return detachSet
+}
+
+func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
+	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
 	beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil {
+	if err != nil || len(beforeCurrent) == 0 {
 		return false, err
 	}
-	for rawID := range detachSet {
-		if _, active := beforeCurrent[rawID]; !active {
-			delete(detachSet, rawID)
-		}
+	var detachSet map[uint32]struct{}
+	if manifest != nil {
+		detachSet = collectActiveSealedLeafRawFileIDs(manifest, beforeCurrent)
+	} else {
+		db.mu.RLock()
+		detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, beforeCurrent)
+		db.mu.RUnlock()
 	}
 	if len(detachSet) == 0 {
 		return false, nil

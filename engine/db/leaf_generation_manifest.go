@@ -805,7 +805,7 @@ func (db *DB) noteLeafGenerationWritableFileIDs(fileIDs []uint32, commitSeq uint
 		return err
 	}
 	db.mu.Lock()
-	db.leafGenerationManifest = nextManifest
+	db.setLeafGenerationManifestLocked(nextManifest)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
 		return err
@@ -1029,7 +1029,7 @@ func (db *DB) flushDeferredLeafGenerationManifestLocked() error {
 		}
 		db.mu.Lock()
 		if db.leafGenerationManifest == current {
-			db.leafGenerationManifest = snapshot
+			db.setLeafGenerationManifestLocked(snapshot)
 			db.leafGenerationManifestDirty.Store(false)
 			db.mu.Unlock()
 			return nil
@@ -1573,7 +1573,7 @@ func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bo
 		return false, err
 	}
 	db.mu.Lock()
-	db.leafGenerationManifest = reconciled
+	db.setLeafGenerationManifestLocked(reconciled)
 	db.leafGenerationManifestDirty.Store(false)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {

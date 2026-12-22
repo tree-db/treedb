@@ -742,7 +742,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 	db.advanceEntryRevisionFloor(page.EntryRevision(install.next.MaxEntryRevision))
 	install.post.oldState = db.state.Load()
 	if install.installLeafManifest {
-		db.leafGenerationManifest = install.leafManifest
+		db.setLeafGenerationManifestLocked(install.leafManifest)
 	}
 	newState := install.prepareState()
 	if install.leafGenerationView != nil {

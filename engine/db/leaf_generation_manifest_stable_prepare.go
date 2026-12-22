@@ -417,7 +417,7 @@ func (db *DB) PrepareLeafGenerationManifestStableClosure() (*LeafGenerationManif
 	// manifest view. Durable-root callers use the internal candidate helper and
 	// transfer its exact immutable revision into their root transaction instead.
 	db.mu.Lock()
-	db.leafGenerationManifest = candidate
+	db.setLeafGenerationManifestLocked(candidate)
 	db.mu.Unlock()
 	return closure, nil
 }

@@ -473,42 +473,42 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	if _, err := db.reconcileLeafGenerationManifestWithDirLocked(commitSeq); err != nil {
 		return stats, false, err
 	}
+	var currentFileIDs map[uint32]struct{}
+	haveCurrentFileIDs := false
 	var detachedSealedRawFileIDs map[uint32]struct{}
 	if !dryRun {
 		if err := db.flushDeferredLeafGenerationManifestLocked(); err != nil {
 			return stats, false, err
 		}
 		if detachSealedCurrentWriters && db.leafPageLog != nil {
-			db.mu.RLock()
-			if db.leafGenerationManifest != nil {
-				for _, gen := range db.leafGenerationManifest.Generations {
-					if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
-						continue
-					}
-					if detachedSealedRawFileIDs == nil {
-						detachedSealedRawFileIDs = make(map[uint32]struct{}, len(db.leafGenerationManifest.Generations))
-					}
-					for _, rawID := range gen.FileIDs {
-						if rawID != 0 {
-							detachedSealedRawFileIDs[rawID] = struct{}{}
-						}
-					}
-				}
+			var err error
+			currentFileIDs, err = db.currentLeafPageLogRawFileIDSet()
+			if err != nil {
+				return stats, false, err
 			}
-			db.mu.RUnlock()
+			haveCurrentFileIDs = true
+			if len(currentFileIDs) > 0 {
+				db.mu.RLock()
+				detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, currentFileIDs)
+				db.mu.RUnlock()
+			}
 			if len(detachedSealedRawFileIDs) > 0 {
 				if err := detachSealedLeafPageLogSegments(db.leafPageLog, detachedSealedRawFileIDs); err != nil {
 					return stats, false, err
 				}
+				haveCurrentFileIDs = false
 			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return stats, false, err
 	}
-	currentFileIDs, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil {
-		return stats, false, err
+	if !haveCurrentFileIDs {
+		var err error
+		currentFileIDs, err = db.currentLeafPageLogRawFileIDSet()
+		if err != nil {
+			return stats, false, err
+		}
 	}
 	if len(detachedSealedRawFileIDs) > 0 {
 		db.demoteSealedLeafLogCurrentWritable(detachedSealedRawFileIDs, currentFileIDs)
@@ -702,7 +702,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 			return outcome, err
 		}
 		db.mu.Lock()
-		db.leafGenerationManifest = manifest
+		db.setLeafGenerationManifestLocked(manifest)
 		db.mu.Unlock()
 	}
 	if decision.intermediateChanged || len(decision.zombieFileIDs) > 0 {
@@ -752,7 +752,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		return outcome, err
 	}
 	db.mu.Lock()
-	db.leafGenerationManifest = manifest
+	db.setLeafGenerationManifestLocked(manifest)
 	db.mu.Unlock()
 	return outcome, db.publishLeafGenerationState(false)
 }
@@ -828,7 +828,7 @@ func (db *DB) pruneDeletedLeafGenerations(lockMaintenance bool) (generationsDele
 		return 0, 0, err
 	}
 	db.mu.Lock()
-	db.leafGenerationManifest = prunedManifest
+	db.setLeafGenerationManifestLocked(prunedManifest)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
 		return 0, 0, err
@@ -1448,6 +1448,9 @@ func (db *DB) publishLeafGenerationState(refreshValueLogSet bool) error {
 		db.valueLogManager.Acquire(valueLogSet)
 	}
 
+	// Keep atomic counters aligned even for tests that assign
+	// db.leafGenerationManifest directly before calling publishLeafGenerationState.
+	db.setLeafGenerationManifestLocked(db.leafGenerationManifest)
 	newState := &DBState{
 		primaryRoot:       oldState.primaryRoot,
 		CommitSeq:         oldState.CommitSeq,

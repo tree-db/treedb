@@ -278,6 +278,157 @@ func TestNewS3Backend_URLConstruction(t *testing.T) {
 	if want := "https://demo.demo.s3.us-east-1.amazonaws.com/prefix"; bVHostWithPathVH.BaseURL != want {
 		t.Fatalf("virtual-host with path (vhost mode) BaseURL = %q, want %q", bVHostWithPathVH.BaseURL, want)
 	}
+
+	// Custom service path prefix matching the bucket name must not be mistaken
+	// for an already bucket-qualified endpoint in either addressing mode.
+	bCustomPrefixPath, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://gateway.example.com/storage",
+		Bucket:          "storage",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend custom service path prefix (path-style): %v", err)
+	}
+	if want := "https://gateway.example.com/storage/storage"; bCustomPrefixPath.BaseURL != want {
+		t.Fatalf("custom service path prefix (path-style) BaseURL = %q, want %q", bCustomPrefixPath.BaseURL, want)
+	}
+
+	bCustomPrefixVH, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://gateway.example.com/storage",
+		Bucket:          "storage",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend custom service path prefix (vhost): %v", err)
+	}
+	if want := "https://storage.gateway.example.com/storage"; bCustomPrefixVH.BaseURL != want {
+		t.Fatalf("custom service path prefix (vhost) BaseURL = %q, want %q", bCustomPrefixVH.BaseURL, want)
+	}
+
+	// Multi-segment path ending in the bucket name on a recognized cloud host
+	// must not be mistaken for a bucket-only endpoint.
+	bMultiSegCloudPath, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://s3.us-east-1.amazonaws.com/prefix/demo",
+		Bucket:          "demo",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend multi-segment cloud path (path-style): %v", err)
+	}
+	if want := "https://s3.us-east-1.amazonaws.com/prefix/demo/demo"; bMultiSegCloudPath.BaseURL != want {
+		t.Fatalf("multi-segment cloud path (path-style) BaseURL = %q, want %q", bMultiSegCloudPath.BaseURL, want)
+	}
+
+	bMultiSegCloudVH, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://s3.us-east-1.amazonaws.com/prefix/demo",
+		Bucket:          "demo",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend multi-segment cloud path (vhost): %v", err)
+	}
+	if want := "https://demo.s3.us-east-1.amazonaws.com/prefix/demo"; bMultiSegCloudVH.BaseURL != want {
+		t.Fatalf("multi-segment cloud path (vhost) BaseURL = %q, want %q", bMultiSegCloudVH.BaseURL, want)
+	}
+
+	// Recognized cloud service host with path equal to "/<bucket>" remains
+	// treated as already bucket-qualified in both addressing modes.
+	for _, pathStyle := range []bool{true, false} {
+		bR2Qualified, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+			EndpointURL:     "https://acct123.r2.cloudflarestorage.com/my-bucket",
+			Bucket:          "my-bucket",
+			Region:          "auto",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    pathStyle,
+		})
+		if err != nil {
+			t.Fatalf("NewS3CompatBackend R2 qualified path (pathStyle=%v): %v", pathStyle, err)
+		}
+		if want := "https://acct123.r2.cloudflarestorage.com/my-bucket"; bR2Qualified.BaseURL != want {
+			t.Fatalf("R2 qualified path (pathStyle=%v) BaseURL = %q, want %q", pathStyle, bR2Qualified.BaseURL, want)
+		}
+	}
+
+	// WithRegion option must affect both the derived default AWS endpoint URL
+	// and the SigV4 signing scope.
+	fixed := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	var gotAuth string
+	var gotHost string
+	customRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotAuth = req.Header.Get("Authorization")
+		gotHost = req.URL.Host
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Length": {"0"}, "Etag": {`"abc"`}},
+			Body:       http.NoBody,
+		}, nil
+	})
+	bWithRegion, err := objstore.NewS3Backend(
+		"us-east-1",
+		"my-bucket",
+		"AKIA",
+		"SECRET",
+		objstore.WithRegion("us-west-2"),
+		objstore.WithHTTPClient(&http.Client{Transport: customRT}),
+		objstore.WithNow(func() time.Time { return fixed }),
+	)
+	if err != nil {
+		t.Fatalf("NewS3Backend WithRegion override: %v", err)
+	}
+	if want := "https://my-bucket.s3.us-west-2.amazonaws.com"; bWithRegion.BaseURL != want {
+		t.Fatalf("WithRegion override BaseURL = %q, want %q", bWithRegion.BaseURL, want)
+	}
+	if _, err := bWithRegion.Stat(context.Background(), "hello.bin"); err != nil {
+		t.Fatalf("WithRegion override Stat: %v", err)
+	}
+	if wantHost := "my-bucket.s3.us-west-2.amazonaws.com"; gotHost != wantHost {
+		t.Fatalf("WithRegion override Host = %q, want %q", gotHost, wantHost)
+	}
+	if wantScope := "Credential=AKIA/20260203/us-west-2/s3/aws4_request"; !strings.Contains(gotAuth, wantScope) {
+		t.Fatalf("WithRegion override Authorization = %q, want substring %q", gotAuth, wantScope)
+	}
+
+	bEmptyRegionWithOpt, err := objstore.NewS3Backend(
+		"",
+		"my-bucket",
+		"AKIA",
+		"SECRET",
+		objstore.WithRegion("eu-west-1"),
+	)
+	if err != nil {
+		t.Fatalf("NewS3Backend empty region with WithRegion: %v", err)
+	}
+	if want := "https://my-bucket.s3.eu-west-1.amazonaws.com"; bEmptyRegionWithOpt.BaseURL != want {
+		t.Fatalf("empty region with WithRegion BaseURL = %q, want %q", bEmptyRegionWithOpt.BaseURL, want)
+	}
+
+	bRegionAndEndpoint, err := objstore.NewS3Backend(
+		"us-east-1",
+		"my-bucket",
+		"AKIA",
+		"SECRET",
+		objstore.WithRegion("eu-west-1"),
+		objstore.WithEndpointURL("https://s3.ap-south-1.amazonaws.com"),
+	)
+	if err != nil {
+		t.Fatalf("NewS3Backend WithRegion and WithEndpointURL: %v", err)
+	}
+	if want := "https://my-bucket.s3.ap-south-1.amazonaws.com"; bRegionAndEndpoint.BaseURL != want {
+		t.Fatalf("WithRegion and WithEndpointURL BaseURL = %q, want %q", bRegionAndEndpoint.BaseURL, want)
+	}
 }
 
 func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {

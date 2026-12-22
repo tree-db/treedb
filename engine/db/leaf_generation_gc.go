@@ -487,9 +487,13 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 				return stats, false, err
 			}
 			haveCurrentFileIDs = true
-			if len(currentFileIDs) > 0 {
+			detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
+			if err != nil {
+				return stats, false, err
+			}
+			if len(detachCandidates) > 0 {
 				db.mu.RLock()
-				detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, currentFileIDs)
+				detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
 				db.mu.RUnlock()
 			}
 			if len(detachedSealedRawFileIDs) > 0 {
@@ -513,7 +517,7 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	if len(detachedSealedRawFileIDs) > 0 {
 		db.demoteSealedLeafLogCurrentWritable(detachedSealedRawFileIDs, currentFileIDs)
 	}
-	if !dryRun && detachSealedCurrentWriters {
+	if !dryRun && detachSealedCurrentWriters && leafPageLogReportsCurrentSegments(db.leafPageLog) {
 		db.reconcileSealedLeafLogCurrentWritable(currentFileIDs)
 	}
 	// Optimistic root publishers also replace the manifest under db.mu.

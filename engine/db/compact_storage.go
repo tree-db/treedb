@@ -2136,20 +2136,69 @@ func collectActiveSealedLeafRawFileIDs(manifest *leafGenerationManifest, activeR
 	return detachSet
 }
 
+func leafPageLogReportsCurrentSegments(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsCurrentSegments(wrapped.inner)
+	}
+	if _, ok := log.(LeafPageLogCurrentSegmentProvider); ok {
+		return true
+	}
+	_, ok := log.(leafPageLogCurrentSegmentProvider)
+	return ok
+}
+
+func (db *DB) leafPageLogCreatedAndCurrentRawFileIDSet(currentRaw map[uint32]struct{}) (map[uint32]struct{}, error) {
+	if db == nil || db.leafPageLog == nil {
+		return currentRaw, nil
+	}
+	created, err := leafPageLogCreatedSegments(db.leafPageLog)
+	if err != nil || len(created) == 0 {
+		return currentRaw, err
+	}
+	var out map[uint32]struct{}
+	for _, seg := range created {
+		rawID, ok := rawLeafGenerationFileID(seg.FileID)
+		if !ok {
+			continue
+		}
+		if _, exists := currentRaw[rawID]; exists {
+			continue
+		}
+		if out == nil {
+			out = make(map[uint32]struct{}, len(currentRaw)+len(created))
+			for id := range currentRaw {
+				out[id] = struct{}{}
+			}
+		}
+		out[rawID] = struct{}{}
+	}
+	if out == nil {
+		return currentRaw, nil
+	}
+	return out, nil
+}
+
 func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
 	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
 	beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil || len(beforeCurrent) == 0 {
+	if err != nil {
+		return false, err
+	}
+	detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
+	if err != nil || len(detachCandidates) == 0 {
 		return false, err
 	}
 	var detachSet map[uint32]struct{}
 	if manifest != nil {
-		detachSet = collectActiveSealedLeafRawFileIDs(manifest, beforeCurrent)
+		detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
 	} else {
 		db.mu.RLock()
-		detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, beforeCurrent)
+		detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
 		db.mu.RUnlock()
 	}
 	if len(detachSet) == 0 {

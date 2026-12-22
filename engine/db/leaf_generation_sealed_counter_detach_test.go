@@ -153,6 +153,7 @@ type countingDetachingLeafLog struct {
 	LeafPageLog
 	mu             sync.Mutex
 	extra          []LeafPageLogSegment
+	extraCreated   []LeafPageLogSegment
 	seq            *leafLogSeqAllocator
 	detachCalls    atomic.Int64
 	currentCalls   atomic.Int64
@@ -170,7 +171,19 @@ func (l *countingDetachingLeafLog) ReserveLeafPageLogSequence(floor uint32) (uin
 }
 
 func (l *countingDetachingLeafLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
-	return leafPageLogCreatedSegments(l.LeafPageLog)
+	base, err := leafPageLogCreatedSegments(l.LeafPageLog)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.extraCreated) == 0 {
+		return base, nil
+	}
+	out := make([]LeafPageLogSegment, 0, len(base)+len(l.extraCreated))
+	out = append(out, base...)
+	out = append(out, l.extraCreated...)
+	return out, nil
 }
 
 func (l *countingDetachingLeafLog) MarkLeafPageLogSegmentsRegistered(segments []LeafPageLogSegment) {
@@ -208,6 +221,17 @@ func (l *countingDetachingLeafLog) DetachSealedLeafPageLogSegments(sealedRawFile
 		kept = append(kept, seg)
 	}
 	l.extra = kept
+	keptCreated := l.extraCreated[:0]
+	for _, seg := range l.extraCreated {
+		if rawID, ok := rawLeafGenerationFileID(seg.FileID); ok {
+			if _, drop := sealedRawFileIDs[rawID]; drop {
+				l.lastDetachedID = rawID
+				continue
+			}
+		}
+		keptCreated = append(keptCreated, seg)
+	}
+	l.extraCreated = keptCreated
 	l.mu.Unlock()
 	return detachSealedLeafPageLogSegments(l.LeafPageLog, sealedRawFileIDs)
 }
@@ -375,6 +399,42 @@ func TestLeafGenerationGC_ReconcilesAlreadyDetachedWritableFlag(t *testing.T) {
 	}
 	if got := wrapper.detachCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 detach calls for already-detached fileID1, got %d", got)
+	}
+}
+
+func TestLeafGenerationGC_DetachesPendingCreatedSealedSegment(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "pend", 256, 'a')
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	raw1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "pend", 256, 'b')
+
+	// Simulate a rotated sealed segment that is no longer current yet still
+	// queued in the cached leaf-page-log owner's pending created-segments queue.
+	wrapper := &countingDetachingLeafLog{
+		LeafPageLog:  leafLog,
+		extraCreated: []LeafPageLogSegment{{Path: path1, FileID: fileID1}},
+	}
+	database.SetLeafPageLog(wrapper)
+
+	if _, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
+		DetachSealedCurrentWriters: true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	wrapper.mu.Lock()
+	remainingCreated := len(wrapper.extraCreated)
+	lastDetached := wrapper.lastDetachedID
+	wrapper.mu.Unlock()
+	if remainingCreated != 0 || lastDetached != raw1 {
+		t.Fatalf("expected pending sealed raw1=%d pruned, got lastDetached=%d remainingCreated=%d", raw1, lastDetached, remainingCreated)
+	}
+	if got := wrapper.detachCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 detach call for pending sealed segment, got %d", got)
 	}
 }
 

@@ -305,7 +305,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		// commit sequence is retried outside the lock once and then conservatively
 		// aborts this GC pass.
 		const maxStaleScanRetries = 1
-		useTracker := db.valueLogRefTracker != nil && !db.indexOuterLeavesInValueLog
+		repairTracker := db.valueLogRefTracker != nil
+		useTracker := repairTracker && !db.indexOuterLeavesInValueLog
+		refreshedForMissingFile := false
 		for attempt := 0; ; attempt++ {
 			var err error
 			if useTracker {
@@ -359,17 +361,25 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			}
 			scannedSeq = visibleSeq
 			var trackerRevisionBeforeScan uint64
-			if useTracker {
+			if repairTracker {
 				trackerRevisionBeforeScan = db.valueLogRefTracker.revisionSnapshot()
 			}
 			runScanValueLogRefCountsHook()
 			var visibleCounts valueLogRefCounts
 			var scanBasis valueLogRefScanBasis
-			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, useTracker)
+			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
 			if err != nil {
 				visibleCounts.close()
 				recoverableRoots.Release()
 				recoverableRoots = nil
+				if !refreshedForMissingFile && errors.Is(err, valuelog.ErrFileNotFound) {
+					refreshedForMissingFile = true
+					if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
+						return stats, refreshErr
+					}
+					attempt--
+					continue
+				}
 				if !opts.DryRun && errors.Is(err, ErrRecoverableRootSetStale) {
 					if attempt == maxStaleScanRetries {
 						stats.AbortedStaleScan = true
@@ -379,7 +389,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				}
 				return stats, err
 			}
-			if useTracker {
+			if repairTracker {
 				if db.durablePublishMu.TryLock() {
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil &&

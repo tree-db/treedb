@@ -29,6 +29,7 @@ func TestValueLogGC_OuterLeafSingleCombinedScan(t *testing.T) {
 	oldPath := filepath.Join(ValueLogDirPath(db.dir), "value-l0-000001.log")
 
 	var reachabilityScans int
+	db.valueLogRefTracker.invalidate()
 	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
 		reachabilityScans++
 	})
@@ -39,6 +40,10 @@ func TestValueLogGC_OuterLeafSingleCombinedScan(t *testing.T) {
 	}
 	if reachabilityScans != 1 {
 		t.Fatalf("outer-leaf ValueLogGC reachability scans=%d want=1 (single combined recoverable-root scan)", reachabilityScans)
+	}
+	seq, gen := db.currentValueLogRefView()
+	if _, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen); !ok {
+		t.Fatalf("expected outer-leaf GC scan to repair valueLogRefTracker at seq=%d gen=%d", seq, gen)
 	}
 	if stats.AbortedStaleScan {
 		t.Fatalf("unexpected AbortedStaleScan on quiescent GC: %+v", stats)

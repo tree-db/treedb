@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -331,63 +332,91 @@ func LoadFormatConfig(dir string) (FormatConfig, bool, error) {
 	if len(data) == 0 {
 		return cfg, false, nil
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: %w", filepath.Base(path), err)
+	cfg, err = decodeFormatConfigBytes(data, filepath.Base(path))
+	if err != nil {
+		return FormatConfig{}, false, err
+	}
+	return cfg, true, nil
+}
+
+func decodeStrictJSON(data []byte, dst any) error {
+	if err := json.Unmarshal(data, dst); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
+func decodeFormatConfigBytes(data []byte, diagnosticName string) (FormatConfig, error) {
+	var cfg FormatConfig
+	if err := decodeStrictJSON(data, &cfg); err != nil {
+		return FormatConfig{}, fmt.Errorf("treedb: decode %s: %w", diagnosticName, err)
 	}
 	switch cfg.Version {
 	case formatConfigVersion:
 		if len(cfg.RequiredFeatures) != 0 {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: required_features require format version %d", filepath.Base(path), formatConfigRequiredFeaturesVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: required_features require format version %d", diagnosticName, formatConfigRequiredFeaturesVersion)
 		}
 		if cfg.DurabilityProfile != "" {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", filepath.Base(path), formatConfigDurabilityProfileVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", diagnosticName, formatConfigDurabilityProfileVersion)
 		}
 		if cfg.StoreID != 0 {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: store_id requires format version %d", diagnosticName, formatConfigStoreIDVersion)
 		}
 	case formatConfigRequiredFeaturesVersion:
 		if cfg.DurabilityProfile != "" {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", filepath.Base(path), formatConfigDurabilityProfileVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", diagnosticName, formatConfigDurabilityProfileVersion)
 		}
 		if cfg.StoreID != 0 {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: store_id requires format version %d", diagnosticName, formatConfigStoreIDVersion)
 		}
 	case formatConfigDurabilityProfileVersion:
 		if cfg.DurabilityProfile == "" {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: format version %d requires durability_profile", filepath.Base(path), formatConfigDurabilityProfileVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: format version %d requires durability_profile", diagnosticName, formatConfigDurabilityProfileVersion)
 		}
 		if cfg.StoreID != 0 {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: store_id requires format version %d", diagnosticName, formatConfigStoreIDVersion)
 		}
 	case formatConfigStoreIDVersion:
 		if cfg.StoreID == 0 {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: format version %d requires store_id", filepath.Base(path), formatConfigStoreIDVersion)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: format version %d requires store_id", diagnosticName, formatConfigStoreIDVersion)
 		}
 	default:
-		return FormatConfig{}, false, fmt.Errorf("treedb: unsupported %s version %d", filepath.Base(path), cfg.Version)
+		return FormatConfig{}, fmt.Errorf("treedb: unsupported %s version %d", diagnosticName, cfg.Version)
 	}
 	if err := validateRequiredFormatFeatures(cfg.RequiredFeatures); err != nil {
-		return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: %w", filepath.Base(path), err)
+		return FormatConfig{}, fmt.Errorf("treedb: decode %s: %w", diagnosticName, err)
 	}
 	if cfg.DurabilityProfile != "" && !cfg.DurabilityProfile.Valid() {
-		return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported durability_profile %q", filepath.Base(path), cfg.DurabilityProfile)
+		return FormatConfig{}, fmt.Errorf("treedb: decode %s: unsupported durability_profile %q", diagnosticName, cfg.DurabilityProfile)
 	}
 	if raw := normalizeFormatConfigMode(cfg.ValueLogCompression); raw != "" {
 		if _, ok := parseValueLogCompressionMode(raw); !ok {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_compression %q", filepath.Base(path), cfg.ValueLogCompression)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: unsupported vlog_compression %q", diagnosticName, cfg.ValueLogCompression)
 		}
 	}
 	if raw := normalizeFormatConfigMode(cfg.ValueLogBlockCodec); raw != "" {
 		if _, ok := parseValueLogBlockCodec(raw); !ok {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_block_codec %q", filepath.Base(path), cfg.ValueLogBlockCodec)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: unsupported vlog_block_codec %q", diagnosticName, cfg.ValueLogBlockCodec)
 		}
 	}
 	if raw := normalizeFormatConfigMode(cfg.ValueLogAutoPolicy); raw != "" {
 		if _, ok := parseValueLogAutoPolicy(raw); !ok {
-			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_auto_policy %q", filepath.Base(path), cfg.ValueLogAutoPolicy)
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: unsupported vlog_auto_policy %q", diagnosticName, cfg.ValueLogAutoPolicy)
 		}
 	}
-	return cfg, true, nil
+	return cfg, nil
 }
 
 type durabilityProfileGateState struct {
@@ -773,10 +802,10 @@ func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConf
 	}
 	var gate struct {
 		RequiredFeatures           []string `json:"required_features"`
-		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_wal_stream"`
+		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_ext4_wal_stream"`
 	}
 	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil &&
-		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_wal_stream"))) {
+		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_ext4_wal_stream"))) {
 		return FormatConfig{}, loadErr
 	}
 	cfg := formatConfigFromOptions(opts)

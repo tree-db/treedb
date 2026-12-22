@@ -113,6 +113,7 @@ func TestCommitLog_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		verifiedAcked := h.Sometimes("recovered and verified acked batches")
 		var (
 			mu         sync.Mutex
 			intended   []commitlogDSTBatch
@@ -206,7 +207,7 @@ func TestCommitLog_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 				h.Mark("torn/partial un-acked tail rejected safely")
 			}
 			if wantAcked > 0 {
-				h.Mark("recovered and verified acked batches")
+				verifiedAcked()
 			}
 		})
 
@@ -541,9 +542,14 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 				{Version: CommandFrameVersionV2, LSN: 2, Kind: CommandKindRawKVBatch, Scope: CommandScopeRawKV, PayloadFormat: PayloadFormatRawKVBatchV1, DurabilityClass: CommandDurabilityRelaxed, Payload: p2},
 				{Version: CommandFrameVersionV2, LSN: 3, Kind: CommandKindRawKVBatch, Scope: CommandScopeRawKV, PayloadFormat: PayloadFormatRawKVBatchV1, DurabilityClass: CommandDurabilityRelaxed, Payload: p3},
 			}
-			if err := wr.AppendCommandV2(want[0]); err != nil {
+			if err := wr.AppendRawKVBatchPayloadCommandDirectTrusted(want[0].LSN, 0, p1); err != nil {
 				_ = wr.Close()
 				h.Failf("append 1: %v", err)
+				return
+			}
+			if wr.BufferStats().CommandBufferLength == 0 {
+				_ = wr.Close()
+				h.Failf("expected CommandBufferLength > 0 before Flush")
 				return
 			}
 			if err := wr.Flush(); err != nil {
@@ -551,9 +557,19 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 				h.Failf("Flush: %v", err)
 				return
 			}
-			if err := wr.AppendCommandV2(want[1]); err != nil {
+			if err := verifyCommandsUpTo(w, commitlogDSTPath, want[:1]); err != nil {
+				_ = wr.Close()
+				h.Failf("verify after Flush: %v", err)
+				return
+			}
+			if err := wr.AppendRawKVBatchPayloadCommandDirectTrusted(want[1].LSN, 1, p2); err != nil {
 				_ = wr.Close()
 				h.Failf("append 2: %v", err)
+				return
+			}
+			if wr.BufferStats().CommandBufferLength == 0 {
+				_ = wr.Close()
+				h.Failf("expected CommandBufferLength > 0 before Sync")
 				return
 			}
 			if err := wr.Sync(); err != nil {
@@ -561,35 +577,50 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 				h.Failf("Sync: %v", err)
 				return
 			}
-			if err := wr.AppendCommandV2(want[2]); err != nil {
+			if err := verifyCommandsUpTo(w, commitlogDSTPath, want[:2]); err != nil {
+				_ = wr.Close()
+				h.Failf("verify after Sync: %v", err)
+				return
+			}
+			if err := wr.AppendRawKVBatchPayloadCommandDirectTrusted(want[2].LSN, 2, p3); err != nil {
 				_ = wr.Close()
 				h.Failf("append 3: %v", err)
+				return
+			}
+			if wr.BufferStats().CommandBufferLength == 0 {
+				_ = wr.Close()
+				h.Failf("expected CommandBufferLength > 0 before Close")
 				return
 			}
 			if err := wr.Close(); err != nil {
 				h.Failf("Close: %v", err)
 				return
 			}
-			r, err := NewReaderWithOptions(commitlogDSTPath, Options{World: w})
-			if err != nil {
-				h.Failf("open reader: %v", err)
+			if err := verifyCommandsUpTo(w, commitlogDSTPath, want[:3]); err != nil {
+				h.Failf("verify after Close: %v", err)
 				return
-			}
-			defer func() { _ = r.Close() }()
-			for i, exp := range want {
-				got, err := r.ReadCommandFrameV2()
-				if err != nil {
-					h.Failf("ReadCommandFrameV2[%d]: %v", i, err)
-					return
-				}
-				if got.LSN != exp.LSN || got.Kind != exp.Kind || !bytes.Equal(got.Payload, exp.Payload) {
-					h.Failf("cmd[%d] mismatch: got (%d,%d,%q) want (%d,%d,%q)", i, got.LSN, got.Kind, got.Payload, exp.LSN, exp.Kind, exp.Payload)
-					return
-				}
 			}
 			h.Mark("deferred command buffer verified")
 		})
 	})
+}
+
+func verifyCommandsUpTo(w *dst.World, path string, want []CommandEnvelope) error {
+	r, err := NewReaderWithOptions(path, Options{World: w})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	for i, exp := range want {
+		got, err := r.ReadCommandFrame()
+		if err != nil {
+			return fmt.Errorf("ReadCommandFrame[%d]: %w", i, err)
+		}
+		if got.LSN != exp.LSN || got.Kind != exp.Kind || !bytes.Equal(got.Payload, exp.Payload) {
+			return fmt.Errorf("cmd[%d] mismatch: got (%d,%d,%q) want (%d,%d,%q)", i, got.LSN, got.Kind, got.Payload, exp.LSN, exp.Kind, exp.Payload)
+		}
+	}
+	return nil
 }
 
 // Regression test for PR #922 Codex P2: RotateTo / RotateToWithSync must route
@@ -599,98 +630,155 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 	const seg3Path = "wal/commit-000003.log"
 	closedDir := t.TempDir()
 	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
-		h.Host("wal", func(w *dst.World) {
-			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
-				h.Failf("mkdir: %v", err)
-				return
-			}
-			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
-				World:      w,
-				BufferSize: 64 << 10,
-			})
-			if err != nil {
-				h.Failf("open writer: %v", err)
-				return
-			}
-			b1 := makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
-			b2 := makeCommitlogDSTBatch(h.Seed(), 2, w.Rand())
-			b3 := makeCommitlogDSTBatch(h.Seed(), 3, w.Rand())
+		var (
+			mu   sync.Mutex
+			step int
+			b1   commitlogDSTBatch
+			b2   commitlogDSTBatch
+			b3   commitlogDSTBatch
+		)
+		var host *dsttest.Host
+		host = h.Host("wal", func(w *dst.World) {
+			mu.Lock()
+			cur := step
+			step++
+			mu.Unlock()
 
-			if err := wr.AppendBatch(b1.records); err != nil {
-				_ = wr.Close()
-				h.Failf("append b1: %v", err)
-				return
-			}
-			if err := wr.RotateTo(seg2Path); err != nil {
-				_ = wr.Close()
-				h.Failf("RotateTo seg2: %v", err)
-				return
-			}
-			if err := wr.AppendBatch(b2.records); err != nil {
-				_ = wr.Close()
-				h.Failf("append b2: %v", err)
-				return
-			}
-			if err := wr.RotateToWithSync(seg3Path, false); err != nil {
-				_ = wr.Close()
-				h.Failf("RotateToWithSync seg3: %v", err)
-				return
-			}
-			if !wr.dirSyncPending {
-				_ = wr.Close()
-				h.Failf("expected dirSyncPending=true after relaxed RotateToWithSync")
-				return
-			}
-			if err := wr.AppendBatch(b3.records); err != nil {
-				_ = wr.Close()
-				h.Failf("append b3: %v", err)
-				return
-			}
-			if err := wr.Sync(); err != nil {
-				_ = wr.Close()
-				h.Failf("Sync seg3: %v", err)
-				return
-			}
-			if err := wr.Close(); err != nil {
-				h.Failf("Close: %v", err)
-				return
-			}
-
-			// Regression check: rotating a closed World writer must fail closed
-			// without touching the host OS filesystem.
-			closedTarget := filepath.Join(closedDir, fmt.Sprintf("should-not-exist-%d.log", h.Seed()))
-			if err := wr.RotateTo(closedTarget); err == nil {
-				h.Failf("RotateTo after Close succeeded unexpectedly")
-				return
-			}
-			if _, statErr := os.Stat(closedTarget); !errors.Is(statErr, os.ErrNotExist) {
-				h.Failf("RotateTo after Close touched host FS: %v", statErr)
-				return
-			}
-
-			for _, tc := range []struct {
-				path string
-				want []Record
-			}{
-				{commitlogDSTPath, b1.records},
-				{seg2Path, b2.records},
-				{seg3Path, b3.records},
-			} {
-				got, readErr := readAllCommitlogDSTBatches(w, tc.path)
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					h.Failf("read %s: %v", tc.path, readErr)
+			switch cur {
+			case 0:
+				// Phase 0: write b1, synchronous RotateTo(seg2), power off.
+				if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+					h.Failf("mkdir: %v", err)
 					return
 				}
-				if len(got) != 1 {
-					h.Failf("read %s: got %d batches, want 1", tc.path, len(got))
+				wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+					World:      w,
+					BufferSize: 64 << 10,
+				})
+				if err != nil {
+					h.Failf("open writer: %v", err)
 					return
 				}
-				if err := commitlogRecordsEqual(got[0], tc.want); err != nil {
-					h.Failf("verify %s: %v", tc.path, err)
+				b1 = makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
+				b2 = makeCommitlogDSTBatch(h.Seed(), 2, w.Rand())
+				b3 = makeCommitlogDSTBatch(h.Seed(), 3, w.Rand())
+				if err := wr.AppendBatch(b1.records); err != nil {
+					_ = wr.Close()
+					h.Failf("append b1: %v", err)
 					return
 				}
+				if err := wr.RotateTo(seg2Path); err != nil {
+					_ = wr.Close()
+					h.Failf("RotateTo seg2: %v", err)
+					return
+				}
+				_ = wr.Close()
+				host.PowerOff()
+
+			case 1:
+				// Phase 1: verify b1 and seg2 directory entry survived power loss,
+				// then write b2, relaxed RotateToWithSync(seg3, false), write b3, Sync, power off.
+				if _, err := w.FS().Stat(seg2Path); err != nil {
+					h.Failf("seg2 missing after sync RotateTo power loss: %v", err)
+					return
+				}
+				if got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath); (readErr != nil && !errors.Is(readErr, io.EOF)) || len(got) != 1 {
+					h.Failf("read seg1 after power loss: len=%d err=%v", len(got), readErr)
+					return
+				} else if err := commitlogRecordsEqual(got[0], b1.records); err != nil {
+					h.Failf("verify seg1 after power loss: %v", err)
+					return
+				}
+
+				wr, err := NewWriterWithOptions(seg2Path, Options{
+					World:      w,
+					BufferSize: 64 << 10,
+				})
+				if err != nil {
+					h.Failf("reopen seg2: %v", err)
+					return
+				}
+				if err := wr.AppendBatch(b2.records); err != nil {
+					_ = wr.Close()
+					h.Failf("append b2: %v", err)
+					return
+				}
+				if err := wr.Sync(); err != nil {
+					_ = wr.Close()
+					h.Failf("Sync b2 before relaxed rotate: %v", err)
+					return
+				}
+				if err := wr.RotateToWithSync(seg3Path, false); err != nil {
+					_ = wr.Close()
+					h.Failf("RotateToWithSync seg3: %v", err)
+					return
+				}
+				if !wr.dirSyncPending {
+					_ = wr.Close()
+					h.Failf("expected dirSyncPending=true after relaxed RotateToWithSync")
+					return
+				}
+				if err := wr.AppendBatch(b3.records); err != nil {
+					_ = wr.Close()
+					h.Failf("append b3: %v", err)
+					return
+				}
+				if err := wr.Sync(); err != nil {
+					_ = wr.Close()
+					h.Failf("Sync seg3: %v", err)
+					return
+				}
+				if err := wr.Close(); err != nil {
+					h.Failf("Close: %v", err)
+					return
+				}
+
+				// Regression check: rotating a closed World writer must fail closed
+				// without touching the host OS filesystem.
+				closedTarget := filepath.Join(closedDir, fmt.Sprintf("should-not-exist-%d.log", h.Seed()))
+				if err := wr.RotateTo(closedTarget); err == nil {
+					h.Failf("RotateTo after Close succeeded unexpectedly")
+					return
+				}
+				if _, statErr := os.Stat(closedTarget); !errors.Is(statErr, os.ErrNotExist) {
+					h.Failf("RotateTo after Close touched host FS: %v", statErr)
+					return
+				}
+				host.PowerOff()
+
+			case 2:
+				// Phase 2: verify all 3 segments survived power loss intact byte-for-byte.
+				for _, tc := range []struct {
+					path string
+					want []Record
+				}{
+					{commitlogDSTPath, b1.records},
+					{seg2Path, b2.records},
+					{seg3Path, b3.records},
+				} {
+					got, readErr := readAllCommitlogDSTBatches(w, tc.path)
+					if readErr != nil && !errors.Is(readErr, io.EOF) {
+						h.Failf("read %s after power loss: %v", tc.path, readErr)
+						return
+					}
+					if len(got) != 1 {
+						h.Failf("read %s after power loss: got %d batches, want 1", tc.path, len(got))
+						return
+					}
+					if err := commitlogRecordsEqual(got[0], tc.want); err != nil {
+						h.Failf("verify %s after power loss: %v", tc.path, err)
+						return
+					}
+				}
+				h.Mark("rotated segments verified across power loss")
 			}
-			h.Mark("rotated segments verified on simdisk")
+		})
+
+		h.Go(func(w *dst.World) {
+			w.Sleep(20 * time.Millisecond)
+			host.PowerOn()
+			w.Sleep(20 * time.Millisecond)
+			host.PowerOn()
 		})
 	})
 }

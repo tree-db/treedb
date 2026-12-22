@@ -6606,6 +6606,15 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 	return db.beginValueLogMaintenanceFence(ctx, nil)
 }
 
+// BeginValueLogWriterFence blocks cached writers via writeMu without rotating
+// active value-log or leaf-log append lanes. Callers reclaiming unreferenced
+// value-log segments under UnsafeValueLogReclaimFencedUnreferenced must pair
+// this fence with ValueLogInUsePaths protection so active writer segments
+// remain protected while already-rotated unreferenced segments are reclaimed.
+func (db *DB) BeginValueLogWriterFence(ctx context.Context) (func(), error) {
+	return db.beginValueLogMaintenanceFence(ctx, map[uint32]struct{}{})
+}
+
 // beginValueLogMaintenanceFence blocks cached writers via writeMu and rotates
 // active value-log writers. When ids is nil, every non-empty lane is rotated
 // (full fence); when ids is non-nil, only lanes whose active segment file ID

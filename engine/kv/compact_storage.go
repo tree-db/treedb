@@ -105,7 +105,7 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 	if db.backend == nil {
 		return out, ErrClosed
 	}
-	if err := db.applyCachedCompactStorageOptions(ctx, &opts, false); err != nil {
+	if _, err := db.applyCachedCompactStorageOptions(ctx, &opts, false); err != nil {
 		return out, err
 	}
 	return db.backend.CompactStoragePlan(ctx, treedbdb.CompactStorageOptions(opts))
@@ -161,7 +161,9 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	success := false
 	defer func() { finishMaintenance(success) }()
 
-	if err := db.applyCachedCompactStorageOptions(ctx, &opts, true); err != nil {
+	callerExplicitFence := opts.UnsafeValueLogReclaimFencedUnreferenced
+	autoFencedInUseOnly, err := db.applyCachedCompactStorageOptions(ctx, &opts, true)
+	if err != nil {
 		return out, err
 	}
 	if db.cached != nil && db.cached.COWMode() && db.cached.HotBlockCodecMinLZEnabled() &&
@@ -179,7 +181,11 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	finishValueLogFence := func() {}
 	if db.cached != nil && opts.UnsafeValueLogReclaimFencedUnreferenced {
 		var err error
-		finishValueLogFence, err = db.cached.BeginValueLogMaintenanceFence(ctx)
+		if !callerExplicitFence && autoFencedInUseOnly {
+			finishValueLogFence, err = db.cached.BeginValueLogWriterFence(ctx)
+		} else {
+			finishValueLogFence, err = db.cached.BeginValueLogMaintenanceFence(ctx)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -277,13 +283,13 @@ func (db *DB) CompactStorageLeafPageLogOwnerClassification(lifecycle CompactStor
 	return db.backend.CompactStorageLeafPageLogOwnerClassification(lifecycle)
 }
 
-func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *CompactStorageOptions, checkpoint bool) error {
+func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *CompactStorageOptions, checkpoint bool) (autoFencedInUseOnly bool, err error) {
 	if db == nil || db.cached == nil || opts == nil {
-		return nil
+		return false, nil
 	}
 	if checkpoint {
 		if err := db.checkpointContextNoAutoVacuum(ctx); err != nil {
-			return err
+			return false, err
 		}
 	}
 	explicitProtectedPaths := append([]string(nil), opts.ValueLogProtectedPaths...)
@@ -346,9 +352,10 @@ func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *Compac
 		// read-only planning.
 		if opts.ValueLogFencedProtectedPathsFunc == nil {
 			opts.ValueLogFencedProtectedPathsFunc = db.cached.ValueLogInUsePaths
+			autoFencedInUseOnly = checkpoint
 		}
 	}
-	return nil
+	return autoFencedInUseOnly, nil
 }
 
 func appendCompactStorageProtectedRootIDs(dst []uint64, src []uint64) []uint64 {

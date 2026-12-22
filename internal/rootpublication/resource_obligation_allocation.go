@@ -298,6 +298,172 @@ func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner
 	return root, nil
 }
 
+type ownedObligationRef struct {
+	backing    *resourceObligationBacking
+	ordinal    int
+	key        stableLogicalObligationIndex
+	obligation StableLogicalObligation
+}
+
+func ownedObligationRefKeyLess(a, b stableLogicalObligationIndex) bool {
+	return stableLogicalObligationIndexLess(a, b)
+}
+
+// buildOwnedResourceObligationIndexFromRefs constructs a fresh unshared treap
+// from refs (no path cloning, exactly 1 node allocation + retain per unique key).
+func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	var root *stableLogicalObligationIndexNode
+	var insertMut func(node *stableLogicalObligationIndexNode, ref ownedObligationRef) (*stableLogicalObligationIndexNode, error)
+	insertMut = func(node *stableLogicalObligationIndexNode, ref ownedObligationRef) (*stableLogicalObligationIndexNode, error) {
+		if node == nil {
+			allocation, err := newResourceAllocation(owner, retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(stableLogicalObligationIndexNode{}))))
+			if err != nil {
+				return nil, err
+			}
+			if !ref.backing.retain() {
+				_ = releaseResourceMetadataV6(allocation, &stableLogicalObligationIndexNode{allocation: allocation})
+				return nil, ErrResourceOwnership
+			}
+			return &stableLogicalObligationIndexNode{
+				allocation: allocation,
+				backing:    ref.backing,
+				key:        ref.key,
+				obligation: ref.obligation,
+				priority:   stableLogicalObligationPriority(ref.key),
+			}, nil
+		}
+		if node.key == ref.key {
+			if node.obligation != ref.obligation {
+				return nil, ErrResourceConflict
+			}
+			return node, nil
+		}
+		if stableLogicalObligationIndexLess(ref.key, node.key) {
+			child, err := insertMut(node.left, ref)
+			if err != nil {
+				return nil, err
+			}
+			node.left = child
+			if child.priority < node.priority {
+				node.left = child.right
+				child.right = node
+				return child, nil
+			}
+		} else {
+			child, err := insertMut(node.right, ref)
+			if err != nil {
+				return nil, err
+			}
+			node.right = child
+			if child.priority < node.priority {
+				node.right = child.left
+				child.left = node
+				return child, nil
+			}
+		}
+		return node, nil
+	}
+	for _, ref := range refs {
+		if ref.backing == nil || ref.backing.allocation == nil || ref.backing.allocation.owner != owner || ref.ordinal < 0 || ref.ordinal >= len(ref.backing.values) {
+			releaseOwnedResourceObligationIndex(root)
+			return nil, ErrResourceOwnership
+		}
+		next, err := insertMut(root, ref)
+		if err != nil {
+			releaseOwnedResourceObligationIndex(root)
+			return nil, err
+		}
+		root = next
+	}
+	return root, nil
+}
+
+// insertOwnedResourceObligationIndexSortedBatch inserts strictly sorted refs
+// into an immutable persistent treap, cloning each ancestor node at most once.
+// Returns (nextRoot, addedCount, err). When nextRoot == root, no new root
+// allocation was made (matching insertOwnedResourceObligationIndex semantics).
+func insertOwnedResourceObligationIndexSortedBatch(root *stableLogicalObligationIndexNode, refs []ownedObligationRef, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, int, error) {
+	if len(refs) == 0 {
+		return root, 0, nil
+	}
+	if root == nil {
+		built, err := buildOwnedResourceObligationIndexFromRefs(refs, owner)
+		if err != nil {
+			return nil, 0, err
+		}
+		return built, len(refs), nil
+	}
+	// Partition sorted refs around root.key using binary search.
+	lo, hi := 0, len(refs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if ownedObligationRefKeyLess(refs[mid].key, root.key) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	leftRefs := refs[:lo]
+	rightStart := lo
+	if rightStart < len(refs) && refs[rightStart].key == root.key {
+		if refs[rightStart].obligation != root.obligation {
+			return nil, 0, ErrResourceConflict
+		}
+		rightStart++
+	}
+	rightRefs := refs[rightStart:]
+	newLeft, addedL, err := insertOwnedResourceObligationIndexSortedBatch(root.left, leftRefs, owner)
+	if err != nil {
+		return nil, 0, err
+	}
+	newRight, addedR, err := insertOwnedResourceObligationIndexSortedBatch(root.right, rightRefs, owner)
+	if err != nil {
+		if newLeft != root.left {
+			releaseOwnedResourceObligationIndex(newLeft)
+		}
+		return nil, 0, err
+	}
+	if newLeft == root.left && newRight == root.right {
+		return root, 0, nil
+	}
+	next, err := cloneOwnedResourceObligationIndex(root, owner)
+	if err != nil {
+		if newLeft != root.left {
+			releaseOwnedResourceObligationIndex(newLeft)
+		}
+		if newRight != root.right {
+			releaseOwnedResourceObligationIndex(newRight)
+		}
+		return nil, 0, err
+	}
+	if newLeft != root.left {
+		releaseOwnedResourceObligationIndex(next.left)
+		next.left = newLeft
+	}
+	if newRight != root.right {
+		releaseOwnedResourceObligationIndex(next.right)
+		next.right = newRight
+	}
+	// Re-establish heap order via single rotation if a newly built/cloned child
+	// gained higher priority. Unchanged shared children already satisfy heap order.
+	if newLeft != root.left && next.left != nil && next.left.priority < next.priority {
+		child := next.left
+		next.left = child.right
+		child.right = next
+		return child, addedL + addedR, nil
+	}
+	if newRight != root.right && next.right != nil && next.right.priority < next.priority {
+		child := next.right
+		next.right = child.left
+		child.left = next
+		return child, addedL + addedR, nil
+	}
+	return next, addedL + addedR, nil
+}
+
 // Canonical selected history is the constructor-owned persistent index. Its
 // nodes retain exact source arrays; traversal never materializes a second list.
 func rangeOwnedResourceObligations(root *stableLogicalObligationIndexNode, visit func(StableLogicalObligation) bool) bool {

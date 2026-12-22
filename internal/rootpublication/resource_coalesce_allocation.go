@@ -954,6 +954,7 @@ func appendOwnedPhysicalHistoryToViewWithScope(view *stableResourceKindView, old
 	view.physical = physical
 	// Persisted duplicates are absent from the pending index. Do not count or
 	// emit them again merely because a producer repeats an existing member.
+	var refs []ownedObligationRef
 	var merge func(*stableLogicalObligationIndexNode) error
 	merge = func(n *stableLogicalObligationIndexNode) error {
 		if n == nil {
@@ -971,20 +972,28 @@ func appendOwnedPhysicalHistoryToViewWithScope(view *stableResourceKindView, old
 			if !found {
 				return ErrResourceOwnership
 			}
-			next, err := insertOwnedResourceObligationIndex(view.logicalMembership, n.backing, i, owner)
-			if err != nil {
-				return err
-			}
-			if next != view.logicalMembership {
-				releaseOwnedResourceObligationIndex(view.logicalMembership)
-				view.logicalMembership = next
-			}
+			refs = append(refs, ownedObligationRef{
+				backing:    n.backing,
+				ordinal:    i,
+				key:        n.key,
+				obligation: n.obligation,
+			})
 		}
 		return merge(n.right)
 	}
 	e = merge(child.outgoing.index)
 	if e != nil {
 		return e
+	}
+	if len(refs) > 0 {
+		next, _, err := insertOwnedResourceObligationIndexSortedBatch(view.logicalMembership, refs, owner)
+		if err != nil {
+			return err
+		}
+		if next != view.logicalMembership {
+			releaseOwnedResourceObligationIndex(view.logicalMembership)
+			view.logicalMembership = next
+		}
 	}
 	delta := entry.logicalObligations.count - old.logicalObligations.count
 	if delta < 0 || delta > int(^uint(0)>>1)-view.logicalMembershipCount {

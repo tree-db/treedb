@@ -356,6 +356,7 @@ func cloneOwnedDirectoryRemovingEntryV2(entry *stableResourceEntry, records []ow
 	if filterPending {
 		// Only producer deltas are in this index. Reuse their original
 		// admitted arrays; persisted directory history is never rebuilt.
+		var refs []ownedObligationRef
 		var copyPending func(*stableLogicalObligationIndexNode) error
 		copyPending = func(n *stableLogicalObligationIndexNode) error {
 			if n == nil {
@@ -372,19 +373,24 @@ func cloneOwnedDirectoryRemovingEntryV2(entry *stableResourceEntry, records []ow
 				if !ok {
 					return ErrUnresolvedResource
 				}
-				index, err := insertOwnedResourceObligationIndex(out.index, n.backing, i, owner)
-				if err != nil {
-					return err
-				}
-				if index != out.index {
-					releaseOwnedResourceObligationIndex(out.index)
-					out.index = index
-				}
+				refs = append(refs, ownedObligationRef{
+					backing:    n.backing,
+					ordinal:    i,
+					key:        n.key,
+					obligation: n.obligation,
+				})
 			}
 			return copyPending(n.right)
 		}
 		if err := copyPending(entry.outgoing.index); err != nil {
 			return nil, err
+		}
+		if len(refs) > 0 {
+			index, err := buildOwnedResourceObligationIndexFromRefs(refs, owner)
+			if err != nil {
+				return nil, err
+			}
+			out.index = index
 		}
 		// No ownedValues fallback: if every pending key was removed the
 		// empty index must stay empty in entry and kind membership alike.

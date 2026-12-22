@@ -788,16 +788,29 @@ func TestBuildGroupFinalizationUsesNestedAdmissionWithQueuedWriter(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	skipClose := false
+	defer func() {
+		if !skipClose {
+			_ = database.Close()
+		}
+	}()
 
 	group, err := database.BeginRootPublicationBuildGroup()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer group.Close()
+	defer func() {
+		if !skipClose {
+			_ = group.Close()
+		}
+	}()
 
 	final := database.NewPhysicalBatch().(*Batch)
-	defer final.Close()
+	defer func() {
+		if !skipClose {
+			_ = final.Close()
+		}
+	}()
 	if err := final.Set([]byte("grouped-key"), []byte("grouped-val")); err != nil {
 		t.Fatal(err)
 	}
@@ -846,6 +859,13 @@ func TestBuildGroupFinalizationUsesNestedAdmissionWithQueuedWriter(t *testing.T)
 			t.Fatalf("final.WriteSync: %v", err)
 		}
 	case <-time.After(5 * time.Second):
+		optHeld = false
+		database.publishPrepareMu.RUnlock()
+		select {
+		case <-pubDone:
+		case <-time.After(2 * time.Second):
+			skipClose = true
+		}
 		t.Fatal("grouped finalization blocked behind queued writer while holding durablePublishMu")
 	}
 

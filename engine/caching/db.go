@@ -23031,6 +23031,12 @@ func (db *DB) vlogGenerationRewritePerSegmentBudgetBytes(queueLen int, queueLive
 }
 
 func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budgetTokens int64, queueLiveBytes int64, queueLiveKnown bool, opts vlogGenerationMaintenanceOptions) vlogGenerationRewriteSegmentCapDecision {
+	decision := db.vlogGenerationRewriteSegmentCapForRunWithHintUnshrunk(queueLen, budgetTokens, queueLiveBytes, queueLiveKnown, opts)
+	decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
+	return decision
+}
+
+func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHintUnshrunk(queueLen int, budgetTokens int64, queueLiveBytes int64, queueLiveKnown bool, opts vlogGenerationMaintenanceOptions) vlogGenerationRewriteSegmentCapDecision {
 	resumeMaxSegments := vlogGenerationRewriteResumeMaxSegmentsEffective()
 	decision := vlogGenerationRewriteSegmentCapDecision{
 		maxSegments:        resumeMaxSegments,
@@ -23042,7 +23048,6 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 		debtDrainMaxTarget: vlogGenerationRewriteDebtDrainMaxSegmentsEffective(),
 	}
 	if db == nil || queueLen <= 1 || !opts.rewriteDebtDrain {
-		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	// Checkpoint-kick retries should keep each debt-drain run small to reduce
@@ -23083,7 +23088,6 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 				}
 			}
 		}
-		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	decision.maxSegments = queueLen
@@ -23097,7 +23101,6 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 		decision.maxSegments = 1
 	}
 	if !decision.budgetEnabled {
-		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	if budgetTokens <= 0 {
@@ -23124,7 +23127,6 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 	if decision.maxSegments < 1 {
 		decision.maxSegments = 1
 	}
-	decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 	return decision
 }
 
@@ -23157,7 +23159,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForFreshPlanWithHint(queueLen int, 
 		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
-	decision = db.vlogGenerationRewriteSegmentCapForRunWithHint(queueLen, budgetTokens, queueLiveBytes, queueLiveKnown, opts)
+	decision = db.vlogGenerationRewriteSegmentCapForRunWithHintUnshrunk(queueLen, budgetTokens, queueLiveBytes, queueLiveKnown, opts)
 	if decision.maxSegments > freshPlanMax {
 		decision.maxSegments = freshPlanMax
 		decision.limiter = vlogGenerationRewriteSegmentCapLimiterFreshPlanCap
@@ -23165,6 +23167,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForFreshPlanWithHint(queueLen int, 
 	if decision.maxSegments < 1 {
 		decision.maxSegments = 1
 	}
+	decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 	return decision
 }
 
@@ -23457,7 +23460,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	if execErr != nil {
 		db.debugVlogMaintf("rewrite_followup_coalesce_err err=%v", execErr)
 		if errors.Is(execErr, context.DeadlineExceeded) {
-			db.observeVlogGenerationRewriteDeadline(false)
+			db.recordVlogGenerationRewriteDeadlineAndWake(false, opts.automatic)
 		}
 		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
 	}
@@ -24171,7 +24174,16 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 		}
 		rewriteQueue, _, qerr := db.currentVlogGenerationRewriteEligible(time.Now())
 		stagePending, _, serr := db.currentVlogGenerationRewriteStage()
-		if qerr != nil || serr != nil || len(rewriteQueue) == 0 || stagePending {
+		if qerr != nil || serr != nil {
+			return
+		}
+		if stagePending {
+			if db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
+				db.scheduleDueVlogGenerationDeferredMaintenance(auto)
+			}
+			return
+		}
+		if len(rewriteQueue) == 0 {
 			return
 		}
 		db.startVlogGenerationRewriteQueueMaintenance(vlogGenerationMaintenanceOptions{
@@ -24183,6 +24195,11 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			debugSource:           "rewrite_queue_pending",
 		})
 	}(untilNS)
+}
+
+func (db *DB) recordVlogGenerationRewriteDeadlineAndWake(queuedDebt bool, automatic bool) {
+	db.observeVlogGenerationRewriteDeadline(queuedDebt)
+	db.scheduleVlogGenerationRewriteDeadlineWake(db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load(), automatic)
 }
 
 func (db *DB) applyVlogGenerationRewriteDeadlineSegmentCap(maxSegments int) int {
@@ -27249,13 +27266,10 @@ planned:
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if errors.Is(err, context.DeadlineExceeded) {
-					db.observeVlogGenerationRewriteDeadline(queuedDebt)
-					if queuedDebt {
-						// Leave the persisted queue intact and arm a single
-						// shutdown-aware wake at backoff expiry so queued debt
-						// still resumes when the periodic loop is disabled.
-						db.scheduleVlogGenerationRewriteDeadlineWake(db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load(), opts.automatic)
-					}
+					// Keep queuedDebt strictly for deadline metrics, while always
+					// arming a shutdown-aware wake for any persisted rewrite queue or
+					// pending stage (including freshly persisted plans).
+					db.recordVlogGenerationRewriteDeadlineAndWake(queuedDebt, opts.automatic)
 				} else {
 					if queuedDebt {
 						db.queueVlogGenerationRewriteQueue(opts.automatic)

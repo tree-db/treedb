@@ -2443,10 +2443,15 @@ func collectPartitionReturningRows(
 	runChild func(childName string) (driver.Rows, error),
 ) (driver.Rows, error) {
 	var (
-		outCols []string
-		outRows [][]query.Value
+		outCols          []string
+		outRows          [][]query.Value
+		totalResultBytes int64
 	)
+	budget := newMemBudget(qOpts)
 	for _, child := range children {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		r, err := runChild(child.Name)
 		if err != nil {
 			return nil, err
@@ -2455,6 +2460,18 @@ func collectPartitionReturningRows(
 		if err != nil {
 			return nil, err
 		}
+		for _, row := range rows {
+			rowBytes := estimateRowBytes(row)
+			if err := budget.addBytes(rowBytes); err != nil {
+				return nil, err
+			}
+			if budget.maxResultBytes > 0 {
+				totalResultBytes += rowBytes
+				if totalResultBytes > budget.maxResultBytes {
+					return nil, fmt.Errorf("%w: query result limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, totalResultBytes, budget.maxResultBytes)
+				}
+			}
+		}
 		if len(outCols) == 0 {
 			outCols = cols
 		}
@@ -2462,9 +2479,6 @@ func collectPartitionReturningRows(
 	}
 	if len(outCols) == 0 {
 		return emptyPartitionReturningRows(ctx, parentMeta, table, alias, returning, params, qOpts)
-	}
-	if err := newMemBudget(qOpts).checkResultRows(outRows); err != nil {
-		return nil, err
 	}
 	return &memTableRows{cols: outCols, rows: outRows}, nil
 }

@@ -91,6 +91,19 @@ func (a *leafLogSeqAllocator) ReserveLeafPageLogSequence(floor uint32) (uint32, 
 			}
 			return 0, err
 		}
+		if a.recycler != nil && a.recycler.InFastTrackGuard(rewriteLeafLogLaneID, next) {
+			if !a.recycler.Claim(rewriteLeafLogLaneID, next) {
+				if a.recycler.IsWrapped(rewriteLeafLogLaneID) || a.next.Load() != current {
+					continue
+				}
+				return 0, fmt.Errorf("leaf log sequence space exhausted")
+			}
+			if a.next.CompareAndSwap(current, next) {
+				return next, nil
+			}
+			a.recycler.Release(rewriteLeafLogLaneID, next)
+			continue
+		}
 		if a.next.CompareAndSwap(current, next) {
 			return next, nil
 		}

@@ -191,6 +191,60 @@ func (r *SeqRecycler) markWrapped(lane uint32) {
 	}
 }
 
+// defaultSeqFastTrackGuard is the number of sequence numbers immediately below
+// Threshold where concurrent lock-free allocators begin registering their
+// reservations in inFlight via Claim so wrap-around Reserve cannot race with
+// an uncreated fast-path reservation.
+const defaultSeqFastTrackGuard uint32 = 65536
+
+// FastTrackThreshold returns the sequence number at or above which concurrent
+// monotonic allocators must Claim their reservation in inFlight before returning.
+// Below this boundary normal databases stay 100% lock-free.
+func (r *SeqRecycler) FastTrackThreshold() uint32 {
+	if r == nil {
+		return MaxSegmentSeq
+	}
+	th := r.Threshold()
+	if th <= defaultSeqFastTrackGuard {
+		return 1
+	}
+	return th - defaultSeqFastTrackGuard
+}
+
+// InFastTrackGuard reports whether a monotonic candidate seq on lane must be
+// claimed in inFlight so a concurrent wrap-around Reserve cannot reissue it.
+func (r *SeqRecycler) InFastTrackGuard(lane, next uint32) bool {
+	if r == nil {
+		return false
+	}
+	return r.IsWrapped(lane) || next >= r.FastTrackThreshold()
+}
+
+// Claim atomically records a monotonic candidate seq in inFlight[lane] if lane
+// has not yet wrapped and seq is not already in-flight. Callers that succeed
+// must Release(lane, seq) once the file is created/registered or abandoned.
+func (r *SeqRecycler) Claim(lane, seq uint32) bool {
+	if r == nil || seq == 0 || lane > maxLaneID {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.IsWrapped(lane) {
+		return false
+	}
+	if r.inFlight == nil {
+		r.inFlight = make(map[uint32]map[uint32]struct{})
+	}
+	if r.inFlight[lane] == nil {
+		r.inFlight[lane] = make(map[uint32]struct{})
+	}
+	if _, busy := r.inFlight[lane][seq]; busy {
+		return false
+	}
+	r.inFlight[lane][seq] = struct{}{}
+	return true
+}
+
 // ShouldRecycle reports whether allocations on lane with monotonic cursor cur
 // must route through Reserve instead of monotonic cur+1.
 func (r *SeqRecycler) ShouldRecycle(lane, cur uint32) bool {

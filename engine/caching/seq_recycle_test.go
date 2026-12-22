@@ -234,3 +234,52 @@ func TestCachingLeafPageLog_ReleasesAndForgetsRecycledSeq(t *testing.T) {
 	group.ForgetRecycledLeafPageLogSequence(seq2)
 	group.ReleaseLeafPageLogSequence(seq2)
 }
+
+func TestCachingDB_NativeRootFastPathGuardPreventsDuplicateBeforeCreate(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+		FlushThreshold:           1 << 16,
+		ForceValueLogPointers:    true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(2)
+	laneID := uint32(db.nativeRootValueLogAppendLanes[0].id)
+	valDir := db.valueLogDirForLane(db.nativeRootValueLogAppendLanes[0])
+	for _, s := range []int{1, 2} {
+		if err := os.WriteFile(filepath.Join(valDir, valueLogName(int(laneID), s)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.seqRecycler.SetBounds(4, 4)
+	db.nativeRootValueLogAppendSeq.Store(2)
+
+	seqA, fromA, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+	if err != nil || seqA != 3 || !fromA {
+		t.Fatalf("writer A got (%d, from=%v, %v), want (3, true, nil)", seqA, fromA, err)
+	}
+	seqB, fromB, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+	if err != nil || seqB != 4 || !fromB {
+		t.Fatalf("writer B got (%d, from=%v, %v), want (4, true, nil)", seqB, fromB, err)
+	}
+	if seqC, _, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle(); err == nil {
+		t.Fatalf("writer C unexpectedly reissued seq=%d while 3 and 4 were uncreated in-flight", seqC)
+	}
+	db.seqRecycler.Release(laneID, uint32(seqA))
+	seqC, _, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+	if err != nil || seqC != 3 {
+		t.Fatalf("writer C after A release got (%d, %v), want (3, nil)", seqC, err)
+	}
+	db.seqRecycler.Release(laneID, uint32(seqB))
+	db.seqRecycler.Release(laneID, uint32(seqC))
+}

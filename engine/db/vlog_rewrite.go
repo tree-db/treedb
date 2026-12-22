@@ -8542,6 +8542,9 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 		}
 	}
 	layout := resolveStorageLayout(opts.Dir)
+	if d.valueLogSeqRecycler == nil {
+		d.initValueLogSeqRecycler(layout)
+	}
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, d.valueLogIdentityPins)
 	writer.laneOverflow = newRewriteLaneOverflowFunc(opts.Dir, d.valueLogManager, rewriteUsesLeafLog)
 	writer.laneRecycle = d.recycleRewriteLaneSeq

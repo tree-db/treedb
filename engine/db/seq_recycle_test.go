@@ -295,3 +295,48 @@ func TestLeafLogSeqAllocator_AbortedCreationClearsRecycledMarker(t *testing.T) {
 		t.Fatalf("expected clearLeafGenerationPendingFileIDs to clear recycled marker even with empty pending slice")
 	}
 }
+
+func TestLeafLogSeqAllocator_FastPathGuardPreventsDuplicateBeforeCreate(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir, IndexOuterLeavesInValueLog: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	r := d.ValueLogSeqRecycler()
+	r.SetBounds(4, 4)
+
+	// Files 1 and 2 exist on disk; 3 and 4 have not been created yet.
+	for _, seq := range []uint32{1, 2} {
+		p := filepath.Join(layout.leafVLogDir, "value-l255-00000"+string(rune('0'+seq))+".log")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alloc := newLeafLogSeqAllocatorWithRecycler(2, r, d.noteRecycledLeafRawFileID, d.forgetRecycledLeafRawFileID)
+	// Worker A reserves 3 and pauses before file creation.
+	seqA, err := alloc.ReserveLeafPageLogSequence(0)
+	if err != nil || seqA != 3 {
+		t.Fatalf("worker A got (%d, %v), want (3, nil)", seqA, err)
+	}
+	// Worker B reserves 4 and pauses before file creation.
+	seqB, err := alloc.ReserveLeafPageLogSequence(0)
+	if err != nil || seqB != 4 {
+		t.Fatalf("worker B got (%d, %v), want (4, nil)", seqB, err)
+	}
+	// Worker C enters recycling with cursor at 4: neither 3 nor 4 may be reissued.
+	if seqC, err := alloc.ReserveLeafPageLogSequence(0); err == nil {
+		t.Fatalf("worker C unexpectedly reissued seq=%d while 3 and 4 were uncreated in-flight", seqC)
+	}
+	// Once Worker A releases 3 (without creating it on disk), Worker C can acquire 3.
+	alloc.ReleaseLeafPageLogSequence(seqA)
+	seqC, err := alloc.ReserveLeafPageLogSequence(0)
+	if err != nil || seqC != 3 {
+		t.Fatalf("worker C after A release got (%d, %v), want (3, nil)", seqC, err)
+	}
+	alloc.ReleaseLeafPageLogSequence(seqB)
+	alloc.ReleaseLeafPageLogSequence(seqC)
+}

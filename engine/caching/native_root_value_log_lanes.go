@@ -219,6 +219,19 @@ func (db *DB) nextNativeRootValueLogAppendSeqWithRecycle() (seq int, fromRecycle
 			}
 			return 0, false, false, err
 		}
+		if db.seqRecycler != nil && db.seqRecycler.InFastTrackGuard(uint32(laneID), next) {
+			if !db.seqRecycler.Claim(uint32(laneID), next) {
+				if db.seqRecycler.IsWrapped(uint32(laneID)) || db.nativeRootValueLogAppendSeq.Load() != cur {
+					continue
+				}
+				return 0, false, false, fmt.Errorf("cachingdb: native-root value-log sequence space exhausted")
+			}
+			if db.nativeRootValueLogAppendSeq.CompareAndSwap(cur, next) {
+				return int(next), true, false, nil
+			}
+			db.seqRecycler.Release(uint32(laneID), next)
+			continue
+		}
 		if db.nativeRootValueLogAppendSeq.CompareAndSwap(cur, next) {
 			return int(next), false, false, nil
 		}

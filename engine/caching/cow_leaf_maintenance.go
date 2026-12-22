@@ -912,14 +912,18 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 		db.vlogCodecUpgrade.leafSkippedIncompressible.Add(uint64(stats.Plan.CodecUpgradeSkippedIncompressible))
 	}
 	if stats.Plan.Admission == "eligible" {
-		rem := stats.Plan.ExpectedReclaimBytes
 		if stats.Ran {
-			rem -= stats.Selection.ExpectedReclaimBytes
+			rem := stats.Plan.ExpectedReclaimBytes - stats.Selection.ExpectedReclaimBytes
 			if rem < 0 {
 				rem = 0
 			}
+			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(rem)
+		} else if !packTimedOut {
+			// Selection rejected the plan (e.g. oversized candidate or below
+			// threshold); clear the emergency pack override so unselectable
+			// debt cannot permanently bypass foreground admission.
+			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
 		}
-		db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(rem)
 	} else if !packTimedOut {
 		db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
 	}

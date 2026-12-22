@@ -4117,7 +4117,7 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	}
 
 	// Write a large sequential batch that naturally rotates into multiple
-	// small (~2 MiB) sealed generations with 0 dead bytes, mirroring batch_write.
+	// small (~2 MiB) files with 0 dead bytes, mirroring batch_write.
 	writeBatch("1_seq", 0, 36000, 0x33)
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf(3): %v", err)
@@ -4127,6 +4127,10 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	// Same-epoch co-grouping packs one commit's files into one generation;
+	// split sealed multi-file generations here so this test still exercises
+	// legacy 1-file-per-generation small zero-dead consolidation.
+	splitSealedLeafGenerationsForConsolidationTest(t, db, false)
 
 	// Quick mode must NOT select 0-dead-byte small generations for consolidation.
 	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
@@ -4309,6 +4313,7 @@ func TestCompactStorageFullConsolidatesSub1MiBZeroDeadSealedLeafGenerationsAndNo
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(1): %v", err)
 	}
+	splitSealedLeafGenerationsForConsolidationTest(t, db, true)
 
 	planBelow, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageFull,
@@ -4354,6 +4359,7 @@ func TestCompactStorageFullConsolidatesSub1MiBZeroDeadSealedLeafGenerationsAndNo
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(2): %v", err)
 	}
+	splitSealedLeafGenerationsForConsolidationTest(t, db, true)
 
 	// Quick mode must NOT select 0-dead-byte sub-1 MiB generations.
 	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
@@ -5091,5 +5097,73 @@ func TestCompactStorageFullConsolidatesSmallSealedPrimaryValueLogSegments(t *tes
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopened Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
 		}
+	}
+}
+
+// splitSealedLeafGenerationsForConsolidationTest splits multi-file generations
+// into 1-file generations (preserving the latest file as writable when
+// includeWritable is true) so consolidation tests can exercise legacy
+// 1-file-per-generation zero-dead fixtures after same-epoch co-grouping.
+func splitSealedLeafGenerationsForConsolidationTest(t *testing.T, db *DB, includeWritable bool) {
+	t.Helper()
+	db.mu.Lock()
+	base := db.leafGenerationManifest.clone()
+	db.mu.Unlock()
+	if base == nil {
+		t.Fatal("missing leaf generation manifest")
+	}
+	next := &leafGenerationManifest{
+		Version:          base.Version,
+		ManifestRevision: base.ManifestRevision,
+		NextGenerationID: 1,
+	}
+	changed := false
+	for _, gen := range base.Generations {
+		if (gen.State == leafGenerationStateSealed || (includeWritable && gen.State == leafGenerationStateWritable)) && len(gen.FileIDs) > 1 {
+			changed = true
+			for i, fid := range gen.FileIDs {
+				id := next.NextGenerationID
+				next.NextGenerationID++
+				state := leafGenerationStateSealed
+				sealedSeq := gen.SealedCommitSeq
+				if gen.State == leafGenerationStateWritable && i == len(gen.FileIDs)-1 {
+					state = leafGenerationStateWritable
+					sealedSeq = 0
+					next.CurrentGenerationID = id
+				} else if sealedSeq == 0 {
+					sealedSeq = gen.PublishedCommitSeq
+				}
+				next.Generations = append(next.Generations, leafGenerationRecord{
+					GenerationID:       id,
+					State:              state,
+					FileIDs:            []uint32{fid},
+					CreatedCommitSeq:   gen.CreatedCommitSeq,
+					SealedCommitSeq:    sealedSeq,
+					PublishedCommitSeq: gen.PublishedCommitSeq,
+				})
+			}
+			continue
+		}
+		id := next.NextGenerationID
+		next.NextGenerationID++
+		rec := gen
+		rec.GenerationID = id
+		rec.FileIDs = append([]uint32(nil), gen.FileIDs...)
+		if rec.State == leafGenerationStateWritable {
+			next.CurrentGenerationID = id
+		}
+		next.Generations = append(next.Generations, rec)
+	}
+	if !changed {
+		return
+	}
+	if err := db.replaceLeafGenerationManifest(next); err != nil {
+		t.Fatalf("replaceLeafGenerationManifest: %v", err)
+	}
+	db.mu.Lock()
+	db.leafGenerationManifest = next
+	db.mu.Unlock()
+	if err := db.publishLeafGenerationState(false); err != nil {
+		t.Fatalf("publishLeafGenerationState: %v", err)
 	}
 }

@@ -2899,7 +2899,7 @@ type serialSeqEntry struct {
 }
 
 var (
-	serialSeqMu       sync.Mutex
+	serialSeqMu       sync.RWMutex
 	serialSeqMap      = make(map[serialSeqKey]*serialSeqEntry)
 	serialTableResets = make(map[serialTableKey]chan struct{})
 
@@ -2913,18 +2913,28 @@ var (
 func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 	tkey := serialTableKey{dbID: key.dbID, table: key.table}
 	for {
-		serialSeqMu.Lock()
+		serialSeqMu.RLock()
 		if waitCh, resetting := serialTableResets[tkey]; resetting {
-			serialSeqMu.Unlock()
+			serialSeqMu.RUnlock()
 			<-waitCh
 			continue
 		}
 		e, ok := serialSeqMap[key]
+		serialSeqMu.RUnlock()
 		if !ok {
-			e = &serialSeqEntry{}
-			serialSeqMap[key] = e
+			serialSeqMu.Lock()
+			if waitCh, resetting := serialTableResets[tkey]; resetting {
+				serialSeqMu.Unlock()
+				<-waitCh
+				continue
+			}
+			e, ok = serialSeqMap[key]
+			if !ok {
+				e = &serialSeqEntry{}
+				serialSeqMap[key] = e
+			}
+			serialSeqMu.Unlock()
 		}
-		serialSeqMu.Unlock()
 		e.mu.Lock()
 		if !e.evicted {
 			return e

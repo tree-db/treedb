@@ -702,6 +702,142 @@ func TestPGWire_ForUpdate_BlockingWaitAndConflict(t *testing.T) {
 				t.Fatalf("s2 COMMIT: %v", res.err)
 			}
 		})
+
+		t.Run(v.name+"/delete_first_refreshes_sibling_rows", func(t *testing.T) {
+			env := startNativeTestServer(t, Config{})
+			s1 := dialPG(t, "tcp", env.addr, false)
+			defer s1.close()
+			s2 := dialPG(t, "tcp", env.addr, false)
+			defer s2.close()
+
+			for _, q := range []string{
+				v.createSQL,
+				v.insertRow(1, "pending", 10),
+				v.insertRow(2, "pending", 20),
+			} {
+				if res := s1.simpleQuery(q); res.err != nil {
+					t.Fatalf("setup %q: %v", q, res.err)
+				}
+			}
+
+			if res := s1.simpleQuery(`BEGIN`); res.err != nil {
+				t.Fatalf("s1 BEGIN: %v", res.err)
+			}
+			if res := s2.simpleQuery(`BEGIN ISOLATION LEVEL READ COMMITTED`); res.err != nil {
+				t.Fatalf("s2 BEGIN: %v", res.err)
+			}
+			// S1 deletes row 1 and updates sibling row 2 in one commit.
+			if res := s1.simpleQuery(fmt.Sprintf(`SELECT id FROM jobs WHERE %s FOR UPDATE`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 FOR UPDATE: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`DELETE FROM jobs WHERE %s`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 DELETE row 1: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`UPDATE jobs SET val = 222 WHERE %s`, v.idPred(2))); res.err != nil {
+				t.Fatalf("s1 UPDATE row 2: %v", res.err)
+			}
+
+			done := make(chan queryResult, 1)
+			go func() {
+				done <- s2.simpleQuery(`SELECT id, val FROM jobs WHERE status = 'pending' ORDER BY id FOR UPDATE`)
+			}()
+
+			select {
+			case res := <-done:
+				t.Fatalf("s2 returned prematurely while s1 held lock: err=%v rows=%v", res.err, res.rows)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			if res := s1.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s1 COMMIT: %v", res.err)
+			}
+			select {
+			case res := <-done:
+				if res.err != nil {
+					t.Fatalf("s2 FOR UPDATE after delete+update: unexpected err=%v", res.err)
+				}
+				if len(res.rows) != 1 || string(res.rows[0][0]) != "2" || string(res.rows[0][1]) != "222" {
+					t.Fatalf("s2 FOR UPDATE rows = %v, want [[2 222]]", res.rows)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for s2 to unblock after s1 commit")
+			}
+			if res := s2.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s2 COMMIT: %v", res.err)
+			}
+		})
+
+		t.Run(v.name+"/predicate_drop_does_not_spuriously_conflict_on_commit", func(t *testing.T) {
+			env := startNativeTestServer(t, Config{})
+			s1 := dialPG(t, "tcp", env.addr, false)
+			defer s1.close()
+			s2 := dialPG(t, "tcp", env.addr, false)
+			defer s2.close()
+			s3 := dialPG(t, "tcp", env.addr, false)
+			defer s3.close()
+
+			for _, q := range []string{
+				v.createSQL,
+				v.insertRow(1, "pending", 10),
+				v.insertRow(2, "pending", 20),
+			} {
+				if res := s1.simpleQuery(q); res.err != nil {
+					t.Fatalf("setup %q: %v", q, res.err)
+				}
+			}
+
+			if res := s1.simpleQuery(`BEGIN`); res.err != nil {
+				t.Fatalf("s1 BEGIN: %v", res.err)
+			}
+			if res := s2.simpleQuery(`BEGIN ISOLATION LEVEL READ COMMITTED`); res.err != nil {
+				t.Fatalf("s2 BEGIN: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`SELECT id FROM jobs WHERE %s FOR UPDATE`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 FOR UPDATE: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`UPDATE jobs SET status = 'done' WHERE %s`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 UPDATE status='done': %v", res.err)
+			}
+
+			done := make(chan queryResult, 1)
+			go func() {
+				done <- s2.simpleQuery(`SELECT id, val FROM jobs WHERE status = 'pending' ORDER BY id FOR UPDATE`)
+			}()
+
+			select {
+			case res := <-done:
+				t.Fatalf("s2 returned prematurely while s1 held lock: err=%v rows=%v", res.err, res.rows)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			if res := s1.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s1 COMMIT: %v", res.err)
+			}
+			select {
+			case res := <-done:
+				if res.err != nil {
+					t.Fatalf("s2 FOR UPDATE: unexpected err=%v", res.err)
+				}
+				if len(res.rows) != 1 || string(res.rows[0][0]) != "2" || string(res.rows[0][1]) != "20" {
+					t.Fatalf("s2 FOR UPDATE rows = %v, want [[2 20]]", res.rows)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for s2 to unblock after s1 commit")
+			}
+
+			// S3 modifies the rejected row 1 while S2 holds a lock on row 2.
+			if res := s3.simpleQuery(fmt.Sprintf(`UPDATE jobs SET val = 999 WHERE %s`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s3 UPDATE rejected row 1: %v", res.err)
+			}
+
+			// S2 updates row 2 and commits: must NOT fail with 40001 for rejected row 1.
+			if res := s2.simpleQuery(fmt.Sprintf(`UPDATE jobs SET val = 200 WHERE %s`, v.idPred(2))); res.err != nil {
+				t.Fatalf("s2 UPDATE row 2: %v", res.err)
+			}
+			if res := s2.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s2 COMMIT after third-party update to rejected row 1: %v", res.err)
+			}
+		})
 	}
 }
 

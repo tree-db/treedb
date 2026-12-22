@@ -1225,6 +1225,17 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 		tbl.releaseOne(tx, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
+		if !tx.shouldTrackReadsLocked() {
+			if st := tx.collections[collectionName]; st != nil {
+				_, hasStagedWrite := st.writes[key.docID]
+				if !hasStagedWrite {
+					delete(st.reads, key.docID)
+					delete(st.snapExisted, key.docID)
+					delete(st.snapDocCache, key.docID)
+					delete(st.snapBaseSeq, key.docID)
+				}
+			}
+		}
 		return
 	}
 	tbl.restoreMode(tx, key, prevMode)

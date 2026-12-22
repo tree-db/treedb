@@ -4175,6 +4175,12 @@ func executeSelectInTx(
 				if err != nil {
 					return nil, nil, err
 				}
+				if refreshed {
+					// Record snapshot advancement before skipping a deleted
+					// candidate (acquired=false, refreshed=true) so remaining
+					// staged rows are re-read and re-evaluated.
+					anyRefreshed = true
+				}
 				if !acquired {
 					continue
 				}

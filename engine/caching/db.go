@@ -24125,31 +24125,41 @@ func (db *DB) resetVlogGenerationRewriteDeadlineBackoff() {
 	db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(false)
 }
 
-func (db *DB) rearmPendingVlogGenerationRewriteDeadlineWake() {
-	if db == nil || db.closing.Load() {
-		return
+func (db *DB) parkVlogGenerationRewriteDeadlineWakeIfSuppressed(untilNS int64, clearActive bool) bool {
+	db.vlogGenerationMaintenancePendingMu.Lock()
+	defer db.vlogGenerationMaintenancePendingMu.Unlock()
+	if db.deferredVectorBuildVlogMaintenanceState.Load() == deferredVectorBuildVlogMaintenanceInactive {
+		return false
 	}
-	pendingUntil := db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Swap(0)
-	if pendingUntil <= 0 || db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() != pendingUntil {
-		return
+	if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == untilNS {
+		db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(untilNS)
 	}
-	db.scheduleVlogGenerationRewriteDeadlineWake(pendingUntil, db.vlogGenerationRewriteDeadlineWakeAutomatic.Load())
+	if clearActive {
+		db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(untilNS, 0)
+	}
+	return true
 }
 
 func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic bool) {
 	if db == nil || untilNS <= 0 || db.closeCh == nil || db.closing.Load() {
 		return
 	}
+	db.vlogGenerationMaintenancePendingMu.Lock()
 	if automatic {
 		db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(true)
 	}
 	if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
-		db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(untilNS)
+		if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == untilNS {
+			db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(untilNS)
+		}
+		db.vlogGenerationMaintenancePendingMu.Unlock()
 		return
 	}
 	if db.vlogGenerationRewriteDeadlineWakeUntilNS.Swap(untilNS) == untilNS {
+		db.vlogGenerationMaintenancePendingMu.Unlock()
 		return
 	}
+	db.vlogGenerationMaintenancePendingMu.Unlock()
 	db.wg.Add(1)
 	go func(expectedUntilNS int64) {
 		defer db.wg.Done()
@@ -24157,11 +24167,7 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			if db.closing.Load() {
 				return
 			}
-			if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
-				if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == expectedUntilNS {
-					db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(expectedUntilNS)
-				}
-				db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0)
+			if db.parkVlogGenerationRewriteDeadlineWakeIfSuppressed(expectedUntilNS, true) {
 				return
 			}
 			if db.vlogGenerationRewriteDeadlineWakeUntilNS.Load() != expectedUntilNS {
@@ -24183,11 +24189,7 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			}
 			timer.Stop()
 		}
-		if db.deferredVectorBuildVlogMaintenanceState.Load() != deferredVectorBuildVlogMaintenanceInactive {
-			if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == expectedUntilNS {
-				db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Store(expectedUntilNS)
-			}
-			db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0)
+		if db.parkVlogGenerationRewriteDeadlineWakeIfSuppressed(expectedUntilNS, true) {
 			return
 		}
 		if !db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0) {
@@ -25072,8 +25074,14 @@ func (db *DB) EndDeferredVectorBuildMaintenance(serviced bool) {
 	if db == nil {
 		return
 	}
+	db.vlogGenerationMaintenancePendingMu.Lock()
 	db.deferredVectorBuildVlogMaintenanceState.Store(deferredVectorBuildVlogMaintenanceInactive)
-	db.rearmPendingVlogGenerationRewriteDeadlineWake()
+	pendingUntil := db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Swap(0)
+	auto := db.vlogGenerationRewriteDeadlineWakeAutomatic.Load()
+	db.vlogGenerationMaintenancePendingMu.Unlock()
+	if pendingUntil > 0 && db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() == pendingUntil {
+		db.scheduleVlogGenerationRewriteDeadlineWake(pendingUntil, auto)
+	}
 	db.scheduleDeferredVectorBuildVlogMaintenanceDebt(serviced)
 }
 

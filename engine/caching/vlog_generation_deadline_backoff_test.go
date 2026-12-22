@@ -549,3 +549,49 @@ func TestVlogGenerationRewriteDeadline_RearmsWakeAfterVectorSuppressionEnds(t *t
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_ParkAndSuppressionReleaseRaceFree(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	for range 100 {
+		db := &DB{
+			closeCh: make(chan struct{}),
+		}
+		until := time.Now().Add(time.Hour).UnixNano()
+		db.deferredVectorBuildVlogMaintenanceState.Store(deferredVectorBuildVlogMaintenanceSuppressed)
+		db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(until)
+		db.vlogGenerationRewriteDeadlineWakeUntilNS.Store(until)
+
+		start := make(chan struct{})
+		parkedCh := make(chan bool, 1)
+		doneEnd := make(chan struct{})
+
+		go func() {
+			<-start
+			parkedCh <- db.parkVlogGenerationRewriteDeadlineWakeIfSuppressed(until, true)
+		}()
+		go func() {
+			<-start
+			db.EndDeferredVectorBuildMaintenance(false)
+			close(doneEnd)
+		}()
+		close(start)
+		parked := <-parkedCh
+		<-doneEnd
+		close(db.closeCh)
+		db.wg.Wait()
+
+		pending := db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Load()
+		active := db.vlogGenerationRewriteDeadlineWakeUntilNS.Load()
+		if parked && pending != 0 {
+			t.Fatalf("pending wake stranded after EndDeferredVectorBuildMaintenance: pending=%d active=%d", pending, active)
+		}
+		if parked && active != until {
+			t.Fatalf("expected EndDeferredVectorBuildMaintenance to re-arm active wake=%d, got active=%d", until, active)
+		}
+		if !parked && active != until {
+			t.Fatalf("expected unparked wake to remain active=%d, got active=%d", until, active)
+		}
+	}
+}

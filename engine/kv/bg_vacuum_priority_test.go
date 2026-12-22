@@ -65,6 +65,20 @@ func TestBackgroundIndexVacuumPriorityDebtPending(t *testing.T) {
 	}
 	snap.FreelistReclaimable = 128
 
+	// Repeated retryable vacuum failures bound priority deferral so leaf
+	// packing cannot starve behind non-progressing vacuum retries.
+	for i := uint32(1); i < backgroundIndexVacuumMaxPriorityRetries; i++ {
+		w.recordVacuumError(backenddb.ErrVacuumConcurrentMutation)
+		if !w.priorityDebtPending(db) {
+			t.Fatalf("expected priorityDebtPending=true after %d retryable failure(s)", i)
+		}
+	}
+	w.recordVacuumError(backenddb.ErrVacuumConcurrentMutation)
+	if w.priorityDebtPending(db) {
+		t.Fatal("expected priorityDebtPending=false after reaching max consecutive retryable failures")
+	}
+	w.consecutiveRetryFailures.Store(0)
+
 	// Unresolved permanent failure must stay suppressed even if lastOutcome
 	// later becomes "unchanged".
 	w.permanentFailureActive.Store(true)

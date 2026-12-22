@@ -108,7 +108,7 @@ func (m *leafGenerationManifest) registerCurrentGenerationFileID(fileID uint32, 
 			}
 		}
 	}
-	if len(gen.FileIDs) == 0 {
+	if len(gen.FileIDs) == 0 || (commitSeq > 0 && gen.PublishedCommitSeq == commitSeq) {
 		gen.FileIDs = append(gen.FileIDs, fileID)
 		if commitSeq > gen.PublishedCommitSeq {
 			gen.PublishedCommitSeq = commitSeq
@@ -595,25 +595,10 @@ func noteLeafGenerationWritableFileIDsInManifest(manifest *leafGenerationManifes
 		if rawFileID == 0 {
 			continue
 		}
-		idx := manifest.currentGenerationIndex()
-		if idx >= 0 {
-			current := manifest.Generations[idx]
-			if current.State == leafGenerationStateWritable && len(current.FileIDs) > 0 {
-				duplicate := false
-				for _, existing := range current.FileIDs {
-					if existing == rawFileID {
-						duplicate = true
-						break
-					}
-				}
-				if !duplicate {
-					for _, sealedRawFileID := range current.FileIDs {
-						if sealedRawFileID != 0 {
-							sealedFileIDs[sealedRawFileID] = struct{}{}
-						}
-					}
-				}
-			}
+		prevGenID := manifest.CurrentGenerationID
+		var prevFileIDs []uint32
+		if idx := manifest.currentGenerationIndex(); idx >= 0 && manifest.Generations[idx].State == leafGenerationStateWritable {
+			prevFileIDs = manifest.Generations[idx].FileIDs
 		}
 		changed, err := manifest.registerCurrentGenerationFileID(rawFileID, commitSeq)
 		if err != nil {
@@ -621,6 +606,13 @@ func noteLeafGenerationWritableFileIDsInManifest(manifest *leafGenerationManifes
 		}
 		if changed {
 			changedAny = true
+			if manifest.CurrentGenerationID != prevGenID {
+				for _, sealedRawFileID := range prevFileIDs {
+					if sealedRawFileID != 0 {
+						sealedFileIDs[sealedRawFileID] = struct{}{}
+					}
+				}
+			}
 		}
 	}
 	if !changedAny {

@@ -355,6 +355,48 @@ func TestLeafGenerationManifest_RegisterCurrentGenerationFileID_RollsGenerationO
 	}
 }
 
+func TestLeafGenerationManifest_RegisterCurrentGenerationFileID_CoGroupsSameEpoch(t *testing.T) {
+	manifest := newLeafGenerationManifest(10)
+	if _, err := manifest.registerCurrentGenerationFileID(70, 40); err != nil {
+		t.Fatalf("register initial: %v", err)
+	}
+	// Multi-lane flush at a new commitSeq=44 seals gen 1 ([70]) once and
+	// co-groups all same-epoch lane files [71..76] into gen 2.
+	sealed, changed, err := noteLeafGenerationWritableFileIDsInManifest(manifest, []uint32{71, 72, 73, 74, 75, 76}, 44)
+	if err != nil {
+		t.Fatalf("noteLeafGenerationWritableFileIDsInManifest: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected manifest change")
+	}
+	if got, want := sealed, []uint32{70}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sealed=%v want %v (must not seal intra-epoch files)", got, want)
+	}
+	if got, want := len(manifest.Generations), 2; got != want {
+		t.Fatalf("len(Generations)=%d want %d", got, want)
+	}
+	if got, want := manifest.Generations[1].FileIDs, []uint32{71, 72, 73, 74, 75, 76}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("gen2 FileIDs=%v want %v", got, want)
+	}
+	if got, want := manifest.Generations[1].State, leafGenerationStateWritable; got != want {
+		t.Fatalf("gen2 state=%q want %q", got, want)
+	}
+	// A subsequent different commitSeq=45 rolls gen 2 -> gen 3 cleanly.
+	sealed2, changed2, err := noteLeafGenerationWritableFileIDsInManifest(manifest, []uint32{80}, 45)
+	if err != nil {
+		t.Fatalf("second epoch: %v", err)
+	}
+	if !changed2 {
+		t.Fatal("expected second epoch change")
+	}
+	if got, want := sealed2, []uint32{71, 72, 73, 74, 75, 76}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sealed2=%v want %v", got, want)
+	}
+	if got, want := len(manifest.Generations), 3; got != want {
+		t.Fatalf("len(Generations)=%d want %d", got, want)
+	}
+}
+
 func TestLoadOrCreateLeafGenerationManifest_ReadOnlyMissingReturnsSynthetic(t *testing.T) {
 	leafDir := t.TempDir()
 	manifest, err := loadOrCreateLeafGenerationManifest(leafDir, 77, true)

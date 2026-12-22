@@ -11288,6 +11288,7 @@ type DB struct {
 	vlogGenerationLeafPackSelectionGenerations                   atomic.Uint64
 	vlogGenerationLeafPackLastWallNanos                          atomic.Uint64
 	vlogGenerationLeafPackLastExpectedReclaimBytes               atomic.Int64
+	vlogGenerationLeafPackLastPlanReclaimBytes                   atomic.Int64
 	vlogGenerationLeafPackLastExpectedReclaimPerByteCopiedPPM    atomic.Int64
 	vlogGenerationLeafPackLastSelectionBytesToCopy               atomic.Int64
 	vlogGenerationLeafPackLastSelectionBytesDead                 atomic.Int64

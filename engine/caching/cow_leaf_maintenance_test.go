@@ -466,6 +466,27 @@ func testPrivateCOWLeafPackSourceRetirement(t *testing.T, closed bool) {
 	requireLeafGenerationPackPromotionSupport(t)
 	cache, backend := privateCOWPackFixture(t)
 	preparePrivateCOWPack(t, cache, backend.DB)
+	// With same-epoch multi-lane co-grouping, rounds 2..4 share one writable
+	// generation across all active lanes. For the active-source retirement
+	// case, rotate lane 0 once more and commit round 5 so that multi-file
+	// generation seals while the unrotated lanes remain open active writers
+	// and lane 0 sits on a separate unrelated writable generation.
+	if !closed {
+		cache.leafLog.vlogMu.Lock()
+		rotateErr := cache.rotateValueLogMuHeld(&cache.leafLog)
+		cache.leafLog.vlogMu.Unlock()
+		if rotateErr != nil {
+			t.Fatal(rotateErr)
+		}
+		privateCOWPackWrite(t, cache, backend.DB, 4, 2048)
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		privateCOWPackWrite(t, cache, backend.DB, 4, 2048)
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Keep the already-closed source control as well as the actual active
 	// source workload. Production must close only the selected active sources.
 	if closed {
@@ -951,17 +972,43 @@ func TestPrivateCOWLeafPackPeriodicWriteBurstGateAndRecovery(t *testing.T) {
 		t.Fatalf("quiet recovery failed: ran=%v calls=%d", ran, backend.calls)
 	}
 
-	// 3. Emergency debt override: under an active write burst with sealed debt
-	// >= 256 MiB, periodic maintenance overrides write-burst gating.
+	// 3a. Dense raw sealedBytes >= 256 MiB (e.g. 5.95 GiB dense DB) without
+	// observed reclaimable dead bytes or emergency generation count MUST NOT
+	// bypass write-burst gating.
 	skipsBefore := cache.vlogGenerationLeafPackSkipWriteBurst.Load()
-	backend.debtBytes = privateCOWLeafPackEmergencyDebtBytes
+	backend.debtBytes = 6 << 30
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.noteWrite()
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); ran || backend.calls != 1 {
+		t.Fatalf("dense sealedBytes bypassed write_burst: ran=%v calls=%d", ran, backend.calls)
+	}
+	if got := cache.vlogGenerationLeafPackSkipWriteBurst.Load(); got != skipsBefore+1 {
+		t.Fatalf("dense sealedBytes did not record skip.write_burst: %d -> %d", skipsBefore, got)
+	}
+
+	// 3b. Emergency debt override: under an active write burst with observed
+	// reclaimable dead bytes >= 256 MiB, periodic maintenance overrides
+	// write-burst gating.
+	skipsBefore = cache.vlogGenerationLeafPackSkipWriteBurst.Load()
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(privateCOWLeafPackEmergencyDebtBytes)
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	cache.noteWrite()
 	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.calls != 2 {
-		t.Fatalf("emergency debt override failed: ran=%v calls=%d", ran, backend.calls)
+		t.Fatalf("emergency reclaimable debt override failed: ran=%v calls=%d", ran, backend.calls)
 	}
 	if got := cache.vlogGenerationLeafPackSkipWriteBurst.Load(); got != skipsBefore {
-		t.Fatalf("emergency debt override incremented skip.write_burst: %d -> %d", skipsBefore, got)
+		t.Fatalf("emergency reclaimable debt override incremented skip.write_burst: %d -> %d", skipsBefore, got)
+	}
+
+	// 3c. Emergency generation-count override: >= 64 sealed generations also
+	// overrides write-burst gating even when lastPlanReclaimBytes is zero.
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
+	backend.debtBytes = 0
+	backend.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.noteWrite()
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.calls != 3 {
+		t.Fatalf("emergency generation-count override failed: ran=%v calls=%d", ran, backend.calls)
 	}
 }
 

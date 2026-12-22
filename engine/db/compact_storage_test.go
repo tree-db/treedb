@@ -3655,8 +3655,11 @@ func TestCompactStorageFullLeafPackDefaultUsesByteBudgetNotGenerationCap(t *test
 	if opts.LeafPackMaxGenerationsPerPass != 0 {
 		t.Fatalf("LeafPackMaxGenerationsPerPass=%d want 0 (byte-budget only)", opts.LeafPackMaxGenerationsPerPass)
 	}
-	if opts.LeafPackMaxBytesToCopyPerPass != 1<<30 {
-		t.Fatalf("LeafPackMaxBytesToCopyPerPass=%d want %d", opts.LeafPackMaxBytesToCopyPerPass, int64(1<<30))
+	if opts.LeafPackMaxBytesToCopyPerPass != defaultCompactStorageLeafPackMaxBytesToCopyPerPass {
+		t.Fatalf("LeafPackMaxBytesToCopyPerPass=%d want %d", opts.LeafPackMaxBytesToCopyPerPass, defaultCompactStorageLeafPackMaxBytesToCopyPerPass)
+	}
+	if direct := compactStorageLeafPackFromPlanOptions(CompactStorageOptions{Mode: CompactStorageFull}, nil, nil); direct.MaxBytesToCopy != defaultCompactStorageLeafPackMaxBytesToCopyPerPass {
+		t.Fatalf("direct compactStorageLeafPackFromPlanOptions MaxBytesToCopy=%d want %d", direct.MaxBytesToCopy, defaultCompactStorageLeafPackMaxBytesToCopyPerPass)
 	}
 
 	plan := LeafGenerationPlan{Admission: leafGenerationPlanAdmissionEligible}

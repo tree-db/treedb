@@ -484,6 +484,10 @@ type CollectionManager struct {
 	ttlDone                                  chan struct{}
 	ttlRunning                               bool
 
+	// txnCommitMu serializes MVCC conflict validation, logical install, txnSeq
+	// updates, and committed-key recording. On the native CommandWAL group-commit
+	// path when no change stream is captured, it is released in beforeDurableWait
+	// so concurrent disjoint durable transactions can share a WAL sync wave.
 	txnCommitMu      sync.Mutex
 	txnSeq           atomic.Uint64
 	activeTxnCount   atomic.Int64

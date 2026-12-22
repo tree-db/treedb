@@ -8,11 +8,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
+
+func estimateCompiledUpdateOpsBytes(ops []compiledUpdateOp) int64 {
+	var total int64
+	for _, op := range ops {
+		total += int64(unsafe.Sizeof(compiledUpdateOp{})) + int64(len(op.Path)) + estimateValueBytes(op.Val) + int64(len(op.Vec))*4
+	}
+	return total
+}
 
 func validateReturningItems(items []SelectItem) error {
 	if len(items) == 0 {
@@ -1832,6 +1841,9 @@ func execUpdateReturning(
 			if changed {
 				postDoc = repl
 			}
+			if err := budget.addBytes(int64(len(id)) + int64(len(postDoc)) + 24 + estimateCompiledUpdateOpsBytes(allOps[i])); err != nil {
+				return nil, stats, err
+			}
 			matchedIDs = append(matchedIDs, id)
 			postDocs = append(postDocs, postDoc)
 			rowIndices = append(rowIndices, i)
@@ -1887,7 +1899,7 @@ func execUpdateReturning(
 			if changed {
 				postDoc = repl
 			}
-			if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+			if err := budget.addBytes(int64(len(id)) + int64(len(postDoc)) + 24 + estimateCompiledUpdateOpsBytes(rowOps)); err != nil {
 				return nil, stats, err
 			}
 			matchedIDs = append(matchedIDs, id)
@@ -1961,7 +1973,7 @@ func execUpdateReturning(
 			if changed {
 				postDoc = repl
 			}
-			if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+			if err := budget.addBytes(int64(len(id)) + int64(len(postDoc)) + 24 + estimateCompiledUpdateOpsBytes(rowOps)); err != nil {
 				return nil, stats, err
 			}
 			matchedIDs = append(matchedIDs, id)

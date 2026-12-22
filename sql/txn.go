@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
@@ -1896,7 +1897,14 @@ func (c *sqlConn) execUpdateReturningInTx(
 				return nil, err
 			}
 		}
-		if err := budget.addBytes(int64(len(newID)) + 24); err != nil {
+		retainedBytes := int64(len(id)) + int64(len(cur)) + int64(len(stagedRaw)) + int64(unsafe.Sizeof(pendingTxUpdate{})) + 24
+		if changed {
+			retainedBytes += int64(len(repl)) + int64(len(patchedJSON))
+			if !bytes.Equal(id, newID) {
+				retainedBytes += int64(len(newID))
+			}
+		}
+		if err := budget.addBytes(retainedBytes); err != nil {
 			return nil, err
 		}
 		postDoc := cur

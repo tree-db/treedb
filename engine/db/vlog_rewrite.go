@@ -374,6 +374,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// MinSegmentStaleBytes > 0 so direct callers' explicit stale thresholds
 	// remain exact conjunctive admission gates.
 	AllowSmallRewriteLaneCoalesce bool
+	// AllowSmallPrimarySegmentConsolidation opts online selection/follow-up
+	// coalescing into consolidating small sealed primary (lane 0) segments up
+	// to 4 MiB (capped at target/2) when rewrite lanes have no coalesce peers.
+	AllowSmallPrimarySegmentConsolidation bool
 	// RequireSegmentCountReduction aborts without publishing when a rewrite
 	// pass emits at least as many output segments as input segments (used for
 	// CoalesceOnly passes so compressed segments whose decoded payloads exceed
@@ -2999,7 +3003,7 @@ func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {
 	if opts.CodecUpgradeToZSTD {
 		return true
 	}
-	if (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.consolidateSmallPrimarySegmentsMaxBytes > 0 {
+	if (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.AllowSmallPrimarySegmentConsolidation || opts.consolidateSmallPrimarySegmentsMaxBytes > 0 {
 		return true
 	}
 	return false
@@ -3096,7 +3100,7 @@ func rewritePlanNeedsLiveEstimate(opts ValueLogRewriteOnlineOptions) bool {
 		return false
 	}
 	if len(opts.SourceFileIDs) == 0 {
-		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD || (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.consolidateSmallPrimarySegmentsMaxBytes > 0
+		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD || (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.AllowSmallPrimarySegmentConsolidation || opts.consolidateSmallPrimarySegmentsMaxBytes > 0
 	}
 	return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0
 }
@@ -3824,6 +3828,36 @@ func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
 // HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
 // check (no reachability scan) for at least two sealed, local, non-protected,
 // small unreserved rewrite-lane segments eligible for coalescing under opts.
+func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, targetSegBytes int64) (maxBytes int64, minCount int, standaloneCount int) {
+	if opts.consolidateSmallPrimarySegmentsMaxBytes > 0 {
+		minCount = opts.consolidateSmallPrimarySegmentsMinCount
+		if minCount <= 0 {
+			minCount = compactStorageFullConsolidateSmallValueLogMinCount
+		}
+		standaloneCount = opts.consolidateSmallPrimarySegmentsStandaloneCount
+		if standaloneCount < minCount {
+			standaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount
+		}
+		if standaloneCount < minCount {
+			standaloneCount = minCount
+		}
+		return opts.consolidateSmallPrimarySegmentsMaxBytes, minCount, standaloneCount
+	}
+	if !opts.AllowSmallPrimarySegmentConsolidation {
+		return 0, 0, 0
+	}
+	if targetSegBytes > 0 && targetSegBytes <= compactStorageFullConsolidateSmallValueLogMinCapBytes {
+		return 0, 0, 0
+	}
+	maxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
+	if targetSegBytes > 0 {
+		if half := targetSegBytes / 2; half < maxBytes {
+			maxBytes = half
+		}
+	}
+	return maxBytes, compactStorageFullConsolidateSmallValueLogMinCount, compactStorageFullConsolidateSmallValueLogStandaloneCount
+}
+
 func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
 	if db == nil || db.valueLogManager == nil {
 		return false
@@ -3836,8 +3870,10 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	}
 	reservedLanes := db.valueLogManager.ReservedRewriteLanes()
 	writable := db.currentWritableFileIDSet()
-	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(db.effectiveValueLogRewriteMaxSegmentBytes(opts))
-	if smallCoalesceMaxBytes <= 0 {
+	targetSegBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
+	smallPrimaryMaxBytes, _, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes)
+	if smallCoalesceMaxBytes <= 0 && smallPrimaryMaxBytes <= 0 {
 		return false
 	}
 	set := db.valueLogManager.CurrentSetNoRefresh()
@@ -3881,24 +3917,28 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	}
 	now := time.Now()
 	eligible := 0
+	eligiblePrimary := 0
 	for id, f := range files {
 		if f == nil || f.IsRemote() {
 			continue
 		}
+		lane, _ := valuelog.DecodeFileID(id)
 		if _, ok := writable[id]; ok {
 			continue
 		}
-		if _, ok := active[id]; ok && writable == nil {
+		if _, ok := active[id]; ok && (writable == nil || lane == defaultRewriteLaneID || lane == 0) {
 			continue
 		}
 		if _, ok := protectedIDs[id]; ok {
 			continue
 		}
-		if lane, _ := valuelog.DecodeFileID(id); !isCoalesceableRewriteLane(lane, reservedLanes) {
+		size := fileSize(f)
+		if size <= 0 {
 			continue
 		}
-		size := fileSize(f)
-		if size <= 0 || size > smallCoalesceMaxBytes {
+		checkRewrite := smallCoalesceMaxBytes > 0 && isCoalesceableRewriteLane(lane, reservedLanes) && size <= smallCoalesceMaxBytes
+		checkPrimary := smallPrimaryMaxBytes > 0 && lane == 0 && size <= smallPrimaryMaxBytes
+		if !checkRewrite && !checkPrimary {
 			continue
 		}
 		if opts.MinSegmentAge > 0 && f.Path != "" {
@@ -3906,9 +3946,17 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 				continue
 			}
 		}
-		eligible++
-		if eligible >= 2 {
-			return true
+		if checkRewrite {
+			eligible++
+			if eligible >= 2 {
+				return true
+			}
+		}
+		if checkPrimary {
+			eligiblePrimary++
+			if smallPrimaryStandaloneCount > 0 && eligiblePrimary >= smallPrimaryStandaloneCount {
+				return true
+			}
 		}
 	}
 	return false
@@ -4258,6 +4306,8 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
+	smallPrimaryMaxBytes, smallPrimaryMinCount, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes)
+	followUpCoalesceOnly := opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 && minStaleBytes == math.MaxInt64
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {
@@ -4277,7 +4327,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 			if _, ok := active[id]; ok {
 				if liveByID != nil && opts.coalesceWritableFileIDs != nil && !explicitChunks && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 {
-					if segLane, _ := valuelog.DecodeFileID(id); isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
+					if segLane, _ := valuelog.DecodeFileID(id); segLane != defaultRewriteLaneID && isCoalesceableRewriteLane(segLane, opts.reservedRewriteLanes) {
 						if _, isWritable := opts.coalesceWritableFileIDs[id]; !isWritable {
 							sealedSingletonSpill = true
 						}
@@ -4431,7 +4481,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 		}
 		if opts.coalesceOnlyPass || sealedSingletonSpill || (!staleEligible && !codecUpgrade) {
-			if !opts.coalesceOnlyPass && !sealedSingletonSpill && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= opts.consolidateSmallPrimarySegmentsMaxBytes {
+			if !opts.coalesceOnlyPass && !sealedSingletonSpill && !explicitSources && !explicitChunks && smallPrimaryMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= smallPrimaryMaxBytes {
 				if lane, _ := valuelog.DecodeFileID(id); lane == 0 {
 					smallPrimaryCandidates = append(smallPrimaryCandidates, rewriteSourceSegment{
 						fileID:        id,
@@ -4454,18 +4504,12 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		})
 	}
 
-	if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && len(smallPrimaryCandidates) > 0 {
-		minCount := opts.consolidateSmallPrimarySegmentsMinCount
-		if minCount <= 0 {
-			minCount = 2
-		}
-		standaloneCount := opts.consolidateSmallPrimarySegmentsStandaloneCount
-		if standaloneCount < minCount {
-			standaloneCount = minCount
-		}
-		if (len(candidates) > 0 && len(smallPrimaryCandidates) >= minCount) ||
-			(len(candidates) == 0 && len(smallPrimaryCandidates) >= standaloneCount) {
-			candidates = append(candidates, smallPrimaryCandidates...)
+	if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && smallPrimaryMaxBytes > 0 && len(smallPrimaryCandidates) > 0 {
+		if !(followUpCoalesceOnly && len(coalescePool) >= rewriteCoalesceMinCount) {
+			if (len(candidates) > 0 && len(smallPrimaryCandidates) >= smallPrimaryMinCount) ||
+				(len(candidates) == 0 && len(smallPrimaryCandidates) >= smallPrimaryStandaloneCount) {
+				candidates = append(candidates, smallPrimaryCandidates...)
+			}
 		}
 	}
 
@@ -4526,6 +4570,12 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				stats.codecUpgradeIDs = make(map[uint32]struct{})
 			}
 			stats.codecUpgradeIDs[candidate.fileID] = struct{}{}
+		}
+		if candidate.consolidation && followUpCoalesceOnly {
+			if stats.coalesceOnlyIDs == nil {
+				stats.coalesceOnlyIDs = make(map[uint32]struct{})
+			}
+			stats.coalesceOnlyIDs[candidate.fileID] = struct{}{}
 		}
 	}
 	selectedHasUnrelatedStale := false

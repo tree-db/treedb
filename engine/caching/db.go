@@ -22771,9 +22771,10 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 			return false
 		}
 	}
-	if leafPackSkipped {
-		return false
-	}
+	// Do not starve online value_vlog maintenance on non-GC ticks when
+	// private-COW leaf pack was skipped (e.g. no reclaimable leaf debt or
+	// vacuum priority yield). Foreground write-burst/queue-pressure ticks are
+	// still gated below by quiet and allowLeafPackPreflight.
 
 	if db.coalesceDeferredVectorBuildVlogMaintenance() {
 		return false
@@ -22793,13 +22794,15 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 	quiet := db.foregroundActivityQuietFor(now, vlogGenerationMaintenanceQuietWindow, vlogForegroundReadQuietWindow)
 	leafPackAdmission := db.foregroundLeafPackAdmission(now)
 	hardRetainedPressure := db.vlogGenerationHardRetainedPressure()
-	allowLeafPackPreflight := !runGC && leafPackAdmission.allowed
+	allowLeafPackPreflight := !leafPackSkipped && !runGC && leafPackAdmission.allowed
 	if !quiet && !hardRetainedPressure && !allowLeafPackPreflight &&
 		!db.vlogGenerationCheckpointKickPending.Load() &&
 		!db.vlogGenerationDeferredMaintenancePending.Load() &&
 		!db.vlogGenerationDeferredMaintenanceDue(now) {
 		db.vlogGenerationMaintenanceSkipQuiet.Add(1)
-		db.observeVlogGenerationLeafPackAdmissionSkip(leafPackAdmission.reason)
+		if !leafPackSkipped {
+			db.observeVlogGenerationLeafPackAdmissionSkip(leafPackAdmission.reason)
+		}
 		return false
 	}
 	db.maybeRunVlogGenerationMaintenanceWithOptions(runGC, vlogGenerationMaintenanceOptions{periodic: true})
@@ -23352,18 +23355,19 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	protectedPaths := db.valueLogProtectedPaths()
 	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 	followPlanOpts := backenddb.ValueLogRewriteOnlineOptions{
-		BatchSize:                            db.valueLogRewriteBatchSize(),
-		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
-		MaxSourceSegments:                    0,
-		MaxSourceBytes:                       remainingBudget,
-		MaxCopiedBytes:                       remainingBudget,
-		MinSegmentStaleBytes:                 math.MaxInt64,
-		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
-		AllowSmallRewriteLaneCoalesce:        true,
-		AllowRemoteRehydration:               false,
-		ProtectedPaths:                       protectedPaths,
-		LeafGenerationProtectedRootIDs:       protectedRootIDs,
-		LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+		BatchSize:                             db.valueLogRewriteBatchSize(),
+		MaxSegmentBytes:                       db.valueLogGenerationWarmTarget,
+		MaxSourceSegments:                     0,
+		MaxSourceBytes:                        remainingBudget,
+		MaxCopiedBytes:                        remainingBudget,
+		MinSegmentStaleBytes:                  math.MaxInt64,
+		MinSegmentAge:                         db.valueLogRewriteMinSegmentAge,
+		AllowSmallRewriteLaneCoalesce:         true,
+		AllowSmallPrimarySegmentConsolidation: true,
+		AllowRemoteRehydration:                false,
+		ProtectedPaths:                        protectedPaths,
+		LeafGenerationProtectedRootIDs:        protectedRootIDs,
+		LeafGenerationProtectedSystemRootIDs:  protectedSystemRootIDs,
 	}
 	if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
 		if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
@@ -27733,6 +27737,49 @@ planned:
 	// rewrite confirmation/age retry get the next opportunity instead.
 	if !opts.bypassQuiet && !shouldRewrite && (stagePending || db.vlogGenerationRewriteAgeBlockedUntilNS.Load() > 0) {
 		return
+	}
+
+	// When no stale producer rewrite ran in this tick, still allow bounded
+	// two-pass coalescing/consolidation of small spilled rewrite lanes and
+	// small primary (lane 0) segments during quiet windows so they do not wait
+	// indefinitely for an unrelated stale rewrite pass.
+	if !shouldRewrite && !opts.deferredVectorFinalize && (quiet || opts.bypassQuiet) &&
+		hasPlanner && hasRewriter &&
+		!stagePending && db.vlogGenerationRewriteAgeBlockedUntilNS.Load() == 0 &&
+		!envBool(envDisableVlogGenerationRewrite) {
+		budgetTokens := db.vlogGenerationRewriteBudgetTokensBytes.Load()
+		if budgetTokens > 0 || !db.vlogGenerationRewriteBudgetEnabled() {
+			protectedPaths := db.valueLogProtectedPaths()
+			protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
+			checkOpts := backenddb.ValueLogRewriteOnlineOptions{
+				BatchSize:                             db.valueLogRewriteBatchSize(),
+				MaxSegmentBytes:                       db.valueLogGenerationWarmTarget,
+				MinSegmentStaleBytes:                  math.MaxInt64,
+				MinSegmentAge:                         db.valueLogRewriteMinSegmentAge,
+				AllowSmallRewriteLaneCoalesce:         true,
+				AllowSmallPrimarySegmentConsolidation: true,
+				AllowRemoteRehydration:                false,
+				ProtectedPaths:                        protectedPaths,
+				LeafGenerationProtectedRootIDs:        protectedRootIDs,
+				LeafGenerationProtectedSystemRootIDs:  protectedSystemRootIDs,
+			}
+			shouldCheck := true
+			if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
+				shouldCheck = checker.HasSmallRewriteLaneCoalesceCandidates(checkOpts)
+			}
+			if shouldCheck {
+				penalties, _ := db.currentVlogGenerationRewritePenalties()
+				err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
+					skipCheckpoint:        opts.skipCheckpoint,
+					skipRetainedPruneWait: opts.skipRetainedPruneWait,
+				}, func() error {
+					return db.runVlogGenerationFollowUpCoalesce(planner, rewriter, opts, activeSourceIdx, budgetTokens, 0, penalties)
+				})
+				if err != nil && !errors.Is(err, context.Canceled) {
+					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: %w", err))
+				}
+			}
+		}
 	}
 
 	leafPackAttempted, leafPackRan, err := db.maybeRunLeafGenerationPackMaintenance(runGC, quiet, leafPackAdmission, opts)

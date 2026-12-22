@@ -826,18 +826,31 @@ func reconcileCopySerialHighwater(
 			highwater = persisted
 		}
 		key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
-		serialSeqMu.Lock()
-		if cur, exists := serialSeqMap[key]; exists && cur > highwater {
-			highwater = cur
+		entry := lockSerialSeqEntry(key)
+		if entry.initialized {
+			if entry.cur > highwater {
+				highwater = entry.cur
+			}
+			if entry.persistedHighWater > highwater {
+				highwater = entry.persistedHighWater
+			}
 		}
 		if highwater > persisted {
-			if err := savePersistedSerialValue(mgr, tableName, sc.Name, highwater); err != nil {
-				serialSeqMu.Unlock()
+			if err := persistSerialValueFn(mgr, tableName, sc.Name, highwater); err != nil {
+				entry.mu.Unlock()
 				continue
 			}
 		}
-		serialSeqMap[key] = highwater
-		serialSeqMu.Unlock()
+		if highwater > entry.persistedHighWater {
+			entry.persistedHighWater = highwater
+		}
+		if !entry.initialized {
+			entry.cur = highwater
+			entry.initialized = true
+		} else if maxVal > entry.cur {
+			entry.cur = maxVal
+		}
+		entry.mu.Unlock()
 	}
 }
 

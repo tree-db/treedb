@@ -2877,16 +2877,78 @@ func prepareInsertDocsWithMgr(
 	return ids, docs, nil
 }
 
+const serialReserveBlockSize int64 = 64
+
+type serialTableKey struct {
+	dbID  any
+	table string
+}
+
 type serialSeqKey struct {
 	dbID   any
 	table  string
 	column string
 }
 
+type serialSeqEntry struct {
+	mu                 sync.Mutex
+	evicted            bool
+	initialized        bool
+	cur                int64
+	persistedHighWater int64
+}
+
 var (
-	serialSeqMu  sync.Mutex
-	serialSeqMap = make(map[serialSeqKey]int64)
+	serialSeqMu       sync.Mutex
+	serialSeqMap      = make(map[serialSeqKey]*serialSeqEntry)
+	serialTableResets = make(map[serialTableKey]chan struct{})
+
+	// persistSerialValueFn and deletePersistedTableSerialDocsFn are indirections
+	// used by unit tests to observe concurrent persistence and reset behavior
+	// without holding serialSeqMu.
+	persistSerialValueFn             = savePersistedSerialValue
+	deletePersistedTableSerialDocsFn = deletePersistedTableSerialDocs
 )
+
+func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
+	tkey := serialTableKey{dbID: key.dbID, table: key.table}
+	for {
+		serialSeqMu.Lock()
+		if waitCh, resetting := serialTableResets[tkey]; resetting {
+			serialSeqMu.Unlock()
+			<-waitCh
+			continue
+		}
+		e, ok := serialSeqMap[key]
+		if !ok {
+			e = &serialSeqEntry{}
+			serialSeqMap[key] = e
+		}
+		serialSeqMu.Unlock()
+		e.mu.Lock()
+		if !e.evicted {
+			return e
+		}
+		e.mu.Unlock()
+	}
+}
+
+func evictSerialSeqEntry(key serialSeqKey) {
+	serialSeqMu.Lock()
+	e, ok := serialSeqMap[key]
+	if ok {
+		delete(serialSeqMap, key)
+	}
+	serialSeqMu.Unlock()
+	if ok {
+		e.mu.Lock()
+		e.evicted = true
+		e.initialized = false
+		e.cur = 0
+		e.persistedHighWater = 0
+		e.mu.Unlock()
+	}
+}
 
 type persistedSerialRecord struct {
 	Table  string `json:"table"`
@@ -2981,10 +3043,7 @@ func savePersistedSerialValue(mgr *collections.CollectionManager, table, colName
 	return err
 }
 
-func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, table string) {
-	if mgr == nil {
-		return
-	}
+func deletePersistedTableSerialDocs(mgr *collections.CollectionManager, table string) {
 	col, err := mgr.OpenCollection(reservedSequencesCollection)
 	if err != nil {
 		return
@@ -3002,19 +3061,51 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 	}
 }
 
-func resetTableSerialSequences(mgr *collections.CollectionManager, table string) {
+func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, table string) {
 	if mgr == nil {
 		return
 	}
 	dbID := mgr.BackendIdentity()
-	serialSeqMu.Lock()
-	for k := range serialSeqMap {
-		if k.dbID == dbID && k.table == table {
-			delete(serialSeqMap, k)
+	tkey := serialTableKey{dbID: dbID, table: table}
+	var done chan struct{}
+	var evicted []*serialSeqEntry
+	for {
+		serialSeqMu.Lock()
+		if waitCh, resetting := serialTableResets[tkey]; resetting {
+			serialSeqMu.Unlock()
+			<-waitCh
+			continue
 		}
+		done = make(chan struct{})
+		serialTableResets[tkey] = done
+		for k, e := range serialSeqMap {
+			if k.dbID == dbID && k.table == table {
+				delete(serialSeqMap, k)
+				evicted = append(evicted, e)
+			}
+		}
+		serialSeqMu.Unlock()
+		break
 	}
+	defer func() {
+		serialSeqMu.Lock()
+		delete(serialTableResets, tkey)
+		serialSeqMu.Unlock()
+		close(done)
+	}()
+	for _, e := range evicted {
+		e.mu.Lock()
+		e.evicted = true
+		e.initialized = false
+		e.cur = 0
+		e.persistedHighWater = 0
+		e.mu.Unlock()
+	}
+	deletePersistedTableSerialDocsFn(mgr, table)
+}
+
+func resetTableSerialSequences(mgr *collections.CollectionManager, table string) {
 	deletePersistedTableSerialSequences(mgr, table)
-	serialSeqMu.Unlock()
 }
 
 func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName string, initialVal int64) {
@@ -3022,14 +3113,16 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 		return
 	}
 	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: table, column: colName}
-	serialSeqMu.Lock()
-	defer serialSeqMu.Unlock()
 	if initialVal > 0 {
-		serialSeqMap[key] = initialVal
-		_ = savePersistedSerialValue(mgr, table, colName, initialVal)
+		entry := lockSerialSeqEntry(key)
+		defer entry.mu.Unlock()
+		entry.initialized = true
+		entry.cur = initialVal
+		entry.persistedHighWater = initialVal
+		_ = persistSerialValueFn(mgr, table, colName, initialVal)
 		return
 	}
-	delete(serialSeqMap, key)
+	evictSerialSeqEntry(key)
 	if col, err := mgr.OpenCollection(reservedSequencesCollection); err == nil {
 		_, _ = col.DeleteDocument(serialSeqDocID(table, colName))
 	}
@@ -3101,10 +3194,9 @@ func nextSerialValue(
 		dbID = mgr.BackendIdentity()
 	}
 	key := serialSeqKey{dbID: dbID, table: table, column: colName}
-	serialSeqMu.Lock()
-	cur, ok := serialSeqMap[key]
-	serialSeqMu.Unlock()
-	if !ok {
+	entry := lockSerialSeqEntry(key)
+	defer entry.mu.Unlock()
+	if !entry.initialized {
 		persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
 		if err != nil {
 			return 0, err
@@ -3116,33 +3208,27 @@ func nextSerialValue(
 		if persisted > maxVal {
 			maxVal = persisted
 		}
-		serialSeqMu.Lock()
-		defer serialSeqMu.Unlock()
-		if existing, exists := serialSeqMap[key]; !exists || maxVal > existing {
-			serialSeqMap[key] = maxVal
-		}
-		cur = serialSeqMap[key]
-		if cur == math.MaxInt64 {
-			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
-		}
-		next := cur + 1
-		if err := savePersistedSerialValue(mgr, table, colName, next); err != nil {
-			return 0, err
-		}
-		serialSeqMap[key] = next
-		return next, nil
+		entry.cur = maxVal
+		entry.persistedHighWater = persisted
+		entry.initialized = true
 	}
-	serialSeqMu.Lock()
-	defer serialSeqMu.Unlock()
-	cur = serialSeqMap[key]
-	if cur == math.MaxInt64 {
+	if entry.cur == math.MaxInt64 {
 		return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 	}
-	next := cur + 1
-	if err := savePersistedSerialValue(mgr, table, colName, next); err != nil {
-		return 0, err
+	if entry.cur >= entry.persistedHighWater {
+		remaining := math.MaxInt64 - entry.cur
+		step := serialReserveBlockSize
+		if remaining < step {
+			step = remaining
+		}
+		newHighWater := entry.cur + step
+		if err := persistSerialValueFn(mgr, table, colName, newHighWater); err != nil {
+			return 0, err
+		}
+		entry.persistedHighWater = newHighWater
 	}
-	serialSeqMap[key] = next
+	next := entry.cur + 1
+	entry.cur = next
 	return next, nil
 }
 
@@ -3163,41 +3249,36 @@ func observeSerialValue(
 		dbID = mgr.BackendIdentity()
 	}
 	key := serialSeqKey{dbID: dbID, table: table, column: colName}
-	serialSeqMu.Lock()
-	cur, ok := serialSeqMap[key]
-	if ok {
-		if val > cur {
-			if err := savePersistedSerialValue(mgr, table, colName, val); err != nil {
-				serialSeqMu.Unlock()
-				return err
-			}
-			serialSeqMap[key] = val
-		}
-		serialSeqMu.Unlock()
-		return nil
-	}
-	serialSeqMu.Unlock()
-	persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
-	if err != nil {
-		return err
-	}
-	maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
-	if err != nil {
-		return err
-	}
-	if persisted > maxVal {
-		maxVal = persisted
-	}
-	if val > maxVal {
-		maxVal = val
-	}
-	serialSeqMu.Lock()
-	defer serialSeqMu.Unlock()
-	if existing, exists := serialSeqMap[key]; !exists || maxVal > existing {
-		if err := savePersistedSerialValue(mgr, table, colName, maxVal); err != nil {
+	entry := lockSerialSeqEntry(key)
+	defer entry.mu.Unlock()
+	if !entry.initialized {
+		persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+		if err != nil {
 			return err
 		}
-		serialSeqMap[key] = maxVal
+		maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+		if err != nil {
+			return err
+		}
+		if persisted > maxVal {
+			maxVal = persisted
+		}
+		entry.cur = maxVal
+		entry.persistedHighWater = persisted
+		entry.initialized = true
+	}
+	target := val
+	if entry.cur > target {
+		target = entry.cur
+	}
+	if target > entry.persistedHighWater {
+		if err := persistSerialValueFn(mgr, table, colName, target); err != nil {
+			return err
+		}
+		entry.persistedHighWater = target
+	}
+	if target > entry.cur {
+		entry.cur = target
 	}
 	return nil
 }

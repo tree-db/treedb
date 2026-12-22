@@ -1890,9 +1890,12 @@ func TestStagedCreateTableSerialLosingMaxInt64DoesNotOverflowWinner(t *testing.T
 	// Uncommitted staged table advances must NOT leak into global or persisted sequence state.
 	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
 	serialSeqMu.Lock()
-	globalVal, hasGlobal := serialSeqMap[key]
+	entry, hasGlobal := serialSeqMap[key]
 	serialSeqMu.Unlock()
 	if hasGlobal {
+		entry.mu.Lock()
+		globalVal := entry.cur
+		entry.mu.Unlock()
 		t.Fatalf("global serialSeqMap unexpectedly populated for unpublished staged table: %d", globalVal)
 	}
 	if persistedVal, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id"); err != nil {
@@ -2008,9 +2011,7 @@ func TestStagedCreateTableSerialWinnerMergesAdvancesOnCommit(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE id = 11`); err != nil {
 		t.Fatalf("DELETE id=11: %v", err)
 	}
-	serialSeqMu.Lock()
-	delete(serialSeqMap, key)
-	serialSeqMu.Unlock()
+	evictSerialSeqEntry(key)
 
 	var id4 int64
 	if err := db.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('d') RETURNING id`).Scan(&id4); err != nil {
@@ -2116,8 +2117,14 @@ func TestStagedCreateTableSerialSavepointAndRecreate(t *testing.T) {
 		// Live sequence for the still-published old table remains 100 until commit.
 		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
 		serialSeqMu.Lock()
-		liveVal := serialSeqMap[key]
+		liveEntry := serialSeqMap[key]
 		serialSeqMu.Unlock()
+		var liveVal int64
+		if liveEntry != nil {
+			liveEntry.mu.Lock()
+			liveVal = liveEntry.cur
+			liveEntry.mu.Unlock()
+		}
 		if liveVal != 100 {
 			t.Fatalf("live sequence before recreate commit = %d, want 100", liveVal)
 		}

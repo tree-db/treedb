@@ -192,21 +192,24 @@ func TestPGSerialAutoIncrementExplicitAndReopen(t *testing.T) {
 			}
 			got = append(got, r)
 		}
-		want := []rec{
+		wantPrefix := []rec{
 			{1, "a"},
 			{2, "b"},
 			{10, "explicit"},
 			{11, "after_explicit"},
 			{12, "via_default"},
-			{13, "after_reopen"},
 		}
-		if len(got) != len(want) {
-			t.Fatalf("got %v, want %v", got, want)
+		if len(got) != len(wantPrefix)+1 {
+			t.Fatalf("got %v, want %d rows", got, len(wantPrefix)+1)
 		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("row[%d] = %v, want %v", i, got[i], want[i])
+		for i := range wantPrefix {
+			if got[i] != wantPrefix[i] {
+				t.Fatalf("row[%d] = %v, want %v", i, got[i], wantPrefix[i])
 			}
+		}
+		reopenRow := got[len(wantPrefix)]
+		if reopenRow.label != "after_reopen" || reopenRow.id < 13 || reopenRow.id > 12+64 {
+			t.Fatalf("row[%d] = %v, want label=after_reopen and 13 <= id <= %d", len(wantPrefix), reopenRow, 12+64)
 		}
 
 		// TRUNCATE resets sequence back to 1.
@@ -376,8 +379,8 @@ func TestPGSerialPersistedHighWaterMarkAcrossDeleteAndReopen(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "INSERT INTO seq_del (name) VALUES ('after_delete_reopen') RETURNING id").Scan(&nextID); err != nil {
 			t.Fatalf("INSERT after delete+reopen: %v", err)
 		}
-		if nextID != 3 {
-			t.Fatalf("next SERIAL id after delete+reopen = %d, want 3", nextID)
+		if nextID < 3 || nextID > 2+64 {
+			t.Fatalf("next SERIAL id after delete+reopen = %d, want in [3, %d]", nextID, 2+64)
 		}
 
 		// TRUNCATE resets persisted high-water mark as well.
@@ -467,8 +470,8 @@ func TestPGSerialAddSecondSerialPreservesExistingCounter(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "INSERT INTO multi_seq (name) VALUES ('r5') RETURNING id, other").Scan(&id, &other); err != nil {
 			t.Fatalf("INSERT after reopen: %v", err)
 		}
-		if id != 5 || other != 3 {
-			t.Fatalf("after reopen got (id=%d, other=%d), want (5, 3)", id, other)
+		if id < 5 || id > 4+64 || other < 3 || other > 2+64 || id == other {
+			t.Fatalf("after reopen got (id=%d, other=%d), want id in [5, %d], other in [3, %d], id != other", id, other, 4+64, 2+64)
 		}
 	}
 }

@@ -439,95 +439,103 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 }
 
 func TestPublishPrepareGateQueuedWriterNotStarvedByFreshPublishers(t *testing.T) {
-	var gate publishPrepareGate
+	database, err := Open(Options{
+		Dir:                    t.TempDir(),
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
 
 	// Active writer with no queued waiter must let WaitWhileWriterWaiting return
 	// immediately so TryLock deferral tests keep their existing admission order.
-	gate.Lock()
-	gate.WaitWhileWriterWaiting()
-	gate.Unlock()
+	database.publishPrepareMu.Lock()
+	database.publishPrepareMu.WaitWhileWriterWaiting()
+	database.publishPrepareMu.Unlock()
 
 	// Seed an initial overlapping reader so the queued writer enters waiting state.
-	gate.RLockNested()
+	database.publishPrepareMu.RLockNested()
 	writerAcquired := make(chan struct{})
 	writerDone := make(chan struct{})
 	go func() {
-		gate.Lock()
+		database.publishPrepareMu.Lock()
 		close(writerAcquired)
-		gate.Unlock()
+		database.publishPrepareMu.Unlock()
 		close(writerDone)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		gate.mu.Lock()
-		waiting := gate.writerWaiting > 0
-		gate.mu.Unlock()
+		database.publishPrepareMu.mu.Lock()
+		waiting := database.publishPrepareMu.writerWaiting > 0
+		database.publishPrepareMu.mu.Unlock()
 		if waiting {
 			break
 		}
 		if time.Now().After(deadline) {
+			database.publishPrepareMu.RUnlock()
 			t.Fatal("writer did not enter waiting state")
 		}
 		time.Sleep(time.Millisecond)
 	}
 
-	// Start a sustained stream of fresh publishers that yield via
-	// WaitWhileWriterWaiting before taking RLockNested (mirroring ForceCommit,
-	// applySystemOpsDirect, publishCommandWAL, writeSerializedAttempt, and
-	// BeginRootPublicationBuildGroup).
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				gate.WaitWhileWriterWaiting()
-				gate.RLockNested()
-				gate.RUnlock()
-			}
-		}()
+	// Start a real production publisher; it must block in
+	// WaitWhileWriterWaiting BEFORE acquiring writeMu.
+	pubDone := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, pubErr := database.applySystemOpsDirectWithCommitSeqGuard(
+			[]SystemKVOp{{Key: []byte("sys/yield/1"), Value: []byte("v1")}},
+			true, false, 0, 0, nil, nil, false,
+		)
+		pubDone <- pubErr
+	}()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		database.publishPrepareMu.mu.Lock()
+		yielding := database.publishPrepareMu.yieldWaiters > 0
+		database.publishPrepareMu.mu.Unlock()
+		if yielding {
+			break
+		}
+		if time.Now().After(deadline) {
+			database.publishPrepareMu.RUnlock()
+			t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not wait in WaitWhileWriterWaiting")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
-	waitWorkers := func() {
-		t.Helper()
-		close(stop)
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Error("workers did not exit after stop closed")
-		}
+	// Confirm the publisher yielded before taking writeMu and has not finished.
+	if !database.writeMu.TryLock() {
+		database.publishPrepareMu.RUnlock()
+		t.Fatal("publisher acquired writeMu while writer was queued")
 	}
+	database.writeMu.Unlock()
 
 	// Release the initial reader; the queued writer must acquire Lock promptly
-	// instead of being starved by the sustained fresh-publisher stream.
-	gate.RUnlock()
+	// before the yielding publisher completes.
+	database.publishPrepareMu.RUnlock()
 
 	select {
 	case <-writerAcquired:
 	case <-time.After(2 * time.Second):
-		waitWorkers()
-		t.Fatal("queued writer was starved by fresh publishers")
+		t.Fatal("queued writer was starved by fresh publisher")
 	}
 	select {
 	case <-writerDone:
 	case <-time.After(2 * time.Second):
-		waitWorkers()
 		t.Fatal("writer did not complete")
 	}
-
-	waitWorkers()
+	select {
+	case err := <-pubDone:
+		if err != nil {
+			t.Fatalf("applySystemOpsDirectWithCommitSeqGuard: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("yielding publisher did not finish after queued writer completed")
+	}
 }
 
 type stubValueLogAppender struct {

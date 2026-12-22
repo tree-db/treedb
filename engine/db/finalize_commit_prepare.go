@@ -28,6 +28,7 @@ type publishPrepareGate struct {
 	writerActive  bool
 	writerWaiting int
 	nestedWaiters int
+	yieldWaiters  int
 }
 
 func (g *publishPrepareGate) waitLocked() {
@@ -70,7 +71,9 @@ func (g *publishPrepareGate) WaitWhileWriterWaiting() {
 		return
 	}
 	for g.writerWaiting > 0 || g.writerActive {
+		g.yieldWaiters++
 		g.waitLocked()
+		g.yieldWaiters--
 	}
 	g.mu.Unlock()
 }

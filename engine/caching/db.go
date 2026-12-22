@@ -23485,12 +23485,18 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	db.vlogGenerationCoalesceRejectedMu.Unlock()
 	sort.Slice(confirmed, func(i, j int) bool { return confirmed[i] < confirmed[j] })
 
+	execMaxSegmentBytes := db.valueLogGenerationWarmTarget
+	if followPlan.BytesTotal > 0 {
+		if adaptiveTarget := backenddb.AdaptiveValueLogTargetSegmentBytes(followPlan.BytesTotal); execMaxSegmentBytes <= 0 || adaptiveTarget < execMaxSegmentBytes {
+			execMaxSegmentBytes = adaptiveTarget
+		}
+	}
 	execCtx, execCancel := db.vlogGenerationMaintenanceContext(vlogGenerationRewriteBoundedExecTimeout, opts)
 	followStats, execErr := rewriter.ValueLogRewriteOnline(execCtx, backenddb.ValueLogRewriteOnlineOptions{
 		BatchSize:                            db.valueLogRewriteBatchSize(),
 		SyncEachBatch:                        false,
 		SourceFileIDs:                        confirmed,
-		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+		MaxSegmentBytes:                      execMaxSegmentBytes,
 		MaxCopiedBytes:                       remainingBudget,
 		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
 		LocalityPolicy:                       backenddb.ValueLogRewriteLocalityGrouped,

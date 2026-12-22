@@ -67,7 +67,98 @@ const (
 	// bytes to be at least 1/4 of a candidate's live bytes (unless the
 	// standalone count cap is reached) to avoid O(N^2) rewrite amplification.
 	rewriteCoalesceMinPeerRatioDenom = 4
+
+	// Adaptive value_vlog segment-size bounds derived from the Phase 1
+	// 3-scale U-curve benchmark (#968: 256 MiB / 1.5 GiB / 4.0 GiB on main
+	// >= 21869ef1 with #963 active):
+	// - Small DBs (<= 512 MiB) stay at 8 MiB target / 4 MiB lane-0 coalesce
+	//   ceiling to keep mixed-TTL GC write amplification tight (~2.37x vs
+	//   3.09-7.76x at 32-64 MiB).
+	// - Multi-GiB DBs scale target linearly as totalBytes / sealedMmapCap
+	//   toward 64 MiB (32 MiB coalesce ceiling), eliminating 3.2-3.5x open/FD
+	//   overhead and peaking warm scan (1,655 MB/s) while keeping GC WA ~2.42x
+	//   (vs 4.78x at 256 MiB).
+	adaptiveVlogMinTargetBytes     int64 = 8 << 20
+	adaptiveVlogMaxTargetBytes     int64 = 64 << 20
+	adaptiveVlogMinSealedTargetCnt       = 16
+	adaptiveVlogMaxSealedTargetCnt       = 256
 )
+
+func adaptiveVlogTargetSegmentCount() int {
+	n := valuelog.MaxMappedSealedSegments
+	if n <= 0 {
+		n = 64
+	}
+	if n < adaptiveVlogMinSealedTargetCnt {
+		return adaptiveVlogMinSealedTargetCnt
+	}
+	if n > adaptiveVlogMaxSealedTargetCnt {
+		return adaptiveVlogMaxSealedTargetCnt
+	}
+	return n
+}
+
+// AdaptiveValueLogTargetSegmentBytes computes the self-tuning consolidation
+// target segment size for a value_vlog directory given its total bytes and the
+// active sealed-mmap segment count cap (valuelog.MaxMappedSealedSegments).
+func AdaptiveValueLogTargetSegmentBytes(totalBytes int64) int64 {
+	if totalBytes <= 0 {
+		return adaptiveVlogMinTargetBytes
+	}
+	target := totalBytes / int64(adaptiveVlogTargetSegmentCount())
+	if target < adaptiveVlogMinTargetBytes {
+		return adaptiveVlogMinTargetBytes
+	}
+	if target > adaptiveVlogMaxTargetBytes {
+		return adaptiveVlogMaxTargetBytes
+	}
+	return target
+}
+
+// AdaptiveValueLogCoalesceMaxBytes returns the small-segment consolidation
+// ceiling given the current value_vlog footprint, segment count, baseline
+// ceiling (e.g. 4 MiB for lane 0 or 8 MiB for rewrite lanes), and any explicit
+// target segment cap. Scaling above baselineMaxBytes activates only when
+// totalSegCount exceeds the engine's sealed-mmap target count, avoiding
+// unnecessary rewrite churn on already-consolidated databases.
+func AdaptiveValueLogCoalesceMaxBytes(totalBytes int64, totalSegCount int, baselineMaxBytes, explicitTargetBytes int64) int64 {
+	maxBytes := baselineMaxBytes
+	if totalSegCount > adaptiveVlogTargetSegmentCount() && totalBytes > 0 {
+		if scaledHalf := AdaptiveValueLogTargetSegmentBytes(totalBytes) / 2; scaledHalf > maxBytes {
+			maxBytes = scaledHalf
+		}
+	}
+	if explicitTargetBytes > 0 {
+		if half := explicitTargetBytes / 2; half < maxBytes {
+			maxBytes = half
+		}
+	}
+	return maxBytes
+}
+
+func vlogInventoryBytesAndCount(files map[uint32]*valuelog.File, knownSizes map[uint32]int64) (totalBytes int64, totalSegs int) {
+	for id, f := range files {
+		if f == nil || f.IsRemote() {
+			continue
+		}
+		var sz int64
+		if knownSizes != nil {
+			if ksz, ok := knownSizes[id]; ok {
+				sz = ksz
+			} else {
+				sz = fileSize(f)
+			}
+		} else {
+			sz = fileSize(f)
+		}
+		if sz <= 0 {
+			continue
+		}
+		totalBytes += sz
+		totalSegs++
+	}
+	return totalBytes, totalSegs
+}
 
 const rewriteDictMinPayloadBytes = 32 << 10
 const rewriteDictBatchMaxK = 64
@@ -376,8 +467,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// remain exact conjunctive admission gates.
 	AllowSmallRewriteLaneCoalesce bool
 	// AllowSmallPrimarySegmentConsolidation opts online selection/follow-up
-	// coalescing into consolidating small sealed primary (lane 0) segments up
-	// to 4 MiB (capped at target/2) when rewrite lanes have no coalesce peers.
+	// coalescing into consolidating small sealed primary (lane 0) segments
+	// (baseline 4 MiB on small DBs, scaling adaptively up to 32 MiB when
+	// total segment count exceeds valuelog.MaxMappedSealedSegments, capped at
+	// target/2) when rewrite lanes have no coalesce peers.
 	AllowSmallPrimarySegmentConsolidation bool
 	// RequireSegmentCountReduction aborts without publishing when a rewrite
 	// pass emits at least as many output segments as input segments (used for
@@ -3816,20 +3909,20 @@ func effectiveRewriteCoalesceTargetBytes(opts ValueLogRewriteOnlineOptions) int6
 }
 
 func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
+	return rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, 0, 0)
+}
+
+func rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes int64, totalVlogBytes int64, totalVlogSegs int) int64 {
 	if targetSegBytes <= 0 {
 		return 0
 	}
-	half := targetSegBytes / 2
-	if half > defaultRewriteCoalesceMaxSegmentBytes {
-		return defaultRewriteCoalesceMaxSegmentBytes
-	}
-	return half
+	return AdaptiveValueLogCoalesceMaxBytes(totalVlogBytes, totalVlogSegs, defaultRewriteCoalesceMaxSegmentBytes, targetSegBytes)
 }
 
 // HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
 // check (no reachability scan) for at least two sealed, local, non-protected,
 // small unreserved rewrite-lane segments eligible for coalescing under opts.
-func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, targetSegBytes int64) (maxBytes int64, minCount int, standaloneCount int) {
+func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, targetSegBytes int64, totalVlogBytes int64, totalVlogSegs int) (maxBytes int64, minCount int, standaloneCount int) {
 	if opts.consolidateSmallPrimarySegmentsMaxBytes > 0 {
 		minCount = opts.consolidateSmallPrimarySegmentsMinCount
 		if minCount <= 0 {
@@ -3850,12 +3943,7 @@ func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, t
 	if targetSegBytes > 0 && targetSegBytes <= compactStorageFullConsolidateSmallValueLogMinCapBytes {
 		return 0, 0, 0
 	}
-	maxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
-	if targetSegBytes > 0 {
-		if half := targetSegBytes / 2; half < maxBytes {
-			maxBytes = half
-		}
-	}
+	maxBytes = AdaptiveValueLogCoalesceMaxBytes(totalVlogBytes, totalVlogSegs, compactStorageFullConsolidateSmallValueLogMaxBytes, targetSegBytes)
 	return maxBytes, compactStorageFullConsolidateSmallValueLogMinCount, compactStorageFullConsolidateSmallValueLogStandaloneCount
 }
 
@@ -3881,12 +3969,6 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	}
 	reservedLanes := db.valueLogManager.ReservedRewriteLanes()
 	writable := db.currentWritableFileIDSet()
-	targetSegBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
-	smallPrimaryMaxBytes, _, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes)
-	if smallCoalesceMaxBytes <= 0 && smallPrimaryMaxBytes <= 0 {
-		return false
-	}
 	set := db.valueLogManager.CurrentSetNoRefresh()
 	if set == nil {
 		return false
@@ -3894,6 +3976,13 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	defer func() { _ = db.valueLogManager.Release(set) }()
 	files := db.valueOnlyValueLogFiles(set.Files)
 	if len(files) < 2 {
+		return false
+	}
+	totalVlogBytes, totalVlogSegs := vlogInventoryBytesAndCount(files, nil)
+	targetSegBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
+	smallPrimaryMaxBytes, _, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
+	if smallCoalesceMaxBytes <= 0 && smallPrimaryMaxBytes <= 0 {
 		return false
 	}
 	active := currentValueLogIDs(&valuelog.Set{Files: files})
@@ -4316,8 +4405,9 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	explicitChunks := len(opts.SourceChunks) > 0
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
-	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
-	smallPrimaryMaxBytes, smallPrimaryMinCount, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes)
+	totalVlogBytes, totalVlogSegs := vlogInventoryBytesAndCount(files, knownSizes)
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
+	smallPrimaryMaxBytes, smallPrimaryMinCount, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
 	followUpCoalesceOnly := opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 && minStaleBytes == math.MaxInt64
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64

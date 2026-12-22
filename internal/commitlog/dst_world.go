@@ -194,17 +194,6 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	if err != nil {
 		return writerRotationOutcome{SuccessorMayBeVisible: !created}, err
 	}
-	// On synchronous rotation, always sync the successor parent directory even
-	// when reopening an existing entry (handles retries after failed dir-sync).
-	// On relaxed rotation (!syncCurrent), defer the directory sync to the next
-	// Sync/durable rotation via dirSyncPending.
-	dirSyncPending := !syncCurrent
-	if syncCurrent {
-		if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
-			_ = successor.Close()
-			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
-		}
-	}
 	info, err := successor.Stat()
 	if err != nil {
 		_ = successor.Close()
@@ -217,6 +206,17 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	if _, err := successor.Seek(info.Size(), io.SeekStart); err != nil {
 		_ = successor.Close()
 		return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+	}
+	// On synchronous rotation, always sync the successor parent directory even
+	// when reopening an existing entry (handles retries after failed dir-sync).
+	// On relaxed rotation (!syncCurrent), defer the directory sync to the next
+	// Sync/durable rotation via dirSyncPending.
+	dirSyncPending := !syncCurrent
+	if syncCurrent {
+		if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
+			_ = successor.Close()
+			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+		}
 	}
 	old := w.dstFile
 	w.dstFile = successor

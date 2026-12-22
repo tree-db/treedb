@@ -232,12 +232,24 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		verified := h.Sometimes("acked batches verified under disk errors")
 		var (
-			mu       sync.Mutex
-			allAcked []commitlogDSTBatch
+			mu        sync.Mutex
+			allAcked  []commitlogDSTBatch
+			bootCount int
 		)
 		host := h.Host("wal", func(w *dst.World) {
+			mu.Lock()
+			bootCount++
+			isInitial := bootCount == 1
+			mu.Unlock()
+			if !isInitial {
+				return
+			}
 			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
 				h.Mark("init mkdir error")
+				return
+			}
+			if err := dst.SyncDir(w.FS(), "."); err != nil {
+				h.Mark("init root syncdir error")
 				return
 			}
 			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
@@ -306,7 +318,8 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 			verified()
 		})
 
-		// After the fault phase ends (faults disabled), reopen and verify EVERY
+		// After the fault phase ends (faults disabled), power-cycle the simulated
+		// host so volatile unsynced state is dropped, then reopen and verify EVERY
 		// acknowledged batch is present and intact — even on seeds that hit EIO.
 		h.Final("verify-all-acked-after-fault-phase", func(_ *dst.World) error {
 			mu.Lock()
@@ -315,6 +328,8 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 			if len(acked) == 0 {
 				return nil
 			}
+			host.PowerOff()
+			host.PowerOn()
 			got, readErr := readAllCommitlogDSTBatches(host.World(), commitlogDSTPath)
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				return fmt.Errorf("final verify read error after %d acked batches: %w", len(acked), readErr)

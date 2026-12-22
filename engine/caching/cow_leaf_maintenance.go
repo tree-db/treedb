@@ -332,7 +332,35 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 	return interval, maxGenerations, maxCopyBytes
 }
 
+// SetIndexVacuumPriorityCheck registers an O(1) predicate indicating that an
+// enabled background index vacuum has high freelist reclaim debt (>= 50%) and
+// periodic private-COW leaf-pack slices should yield until vacuum clears it.
+func (db *DB) SetIndexVacuumPriorityCheck(fn func() bool) {
+	if db == nil {
+		return
+	}
+	if fn == nil {
+		db.indexVacuumPriorityCheck.Store(nil)
+		return
+	}
+	db.indexVacuumPriorityCheck.Store(&fn)
+}
+
+func (db *DB) indexVacuumPriorityActive() bool {
+	if db == nil {
+		return false
+	}
+	ptr := db.indexVacuumPriorityCheck.Load()
+	if ptr == nil || *ptr == nil {
+		return false
+	}
+	return (*ptr)()
+}
+
 func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) {
+	if db != nil && db.indexVacuumPriorityActive() {
+		return false, "index_vacuum_priority"
+	}
 	admission := db.foregroundLeafPackAdmission(now)
 	if admission.allowed && db != nil {
 		if grace := privateCOWLeafPackWriteBurstGrace(); grace > 0 && !db.foregroundWriteQuietFor(now, grace) {
@@ -448,7 +476,7 @@ func (db *DB) privateCOWLeafPackCodecUpgradeCopyBytes(baseCopyBytes int64) int64
 // or retries until useful work appears. Both no-progress and failures back off.
 func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if !db.privateCOWLeafPackEnabled() || db.closing.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
-		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() {
+		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() || db.indexVacuumPriorityActive() {
 		return false, nil
 	}
 	if paused, _ := vlogGenerationMaintenancePausedByFile(); paused {

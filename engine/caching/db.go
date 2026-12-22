@@ -11294,6 +11294,7 @@ type DB struct {
 	vlogGenerationLeafPackLastSelectionBytesDead                 atomic.Int64
 	vlogGenerationLeafPackLastSelectionGenerations               atomic.Int64
 	vlogGenerationLeafPackLastBytesCopied                        atomic.Int64
+	indexVacuumPriorityCheck                                     atomic.Pointer[func() bool]
 	vlogGenerationLeafGCRuns                                     atomic.Uint64
 	vlogGenerationLeafGCErrors                                   atomic.Uint64
 	vlogGenerationLeafGCExecNanos                                atomic.Uint64

@@ -32,6 +32,8 @@ const (
 	defaultBackgroundIndexVacuumMaxBacklogSkips             uint32 = 3
 	defaultBackgroundIndexVacuumFreelistReclaimableRatioPPM uint32 = 250_000
 	defaultBackgroundIndexVacuumFreelistReclaimablePages    uint64 = 64
+	backgroundIndexVacuumPriorityRatioPPM                   uint32 = 500_000
+	backgroundIndexVacuumMaxPriorityRetries                 uint32 = 3
 	defaultBackgroundIndexVacuumCollectionRootSpanRatioPPM  uint32 = 1_200_000
 	defaultBackgroundIndexVacuumCollectionRootPages         uint64 = 16
 	backgroundIndexVacuumDebtReasonNone                            = "none"
@@ -172,7 +174,9 @@ type bgIndexVacuumWorker struct {
 	lastProbeFreelistValid          bool
 	lastProbeValid                  bool
 	retryProbe                      bool
-	unsupported                     bool
+	unsupported                     atomic.Bool
+	permanentFailureActive          atomic.Bool
+	consecutiveRetryFailures        atomic.Uint32
 }
 
 type deferredVectorBuildEpoch struct {
@@ -756,6 +760,34 @@ func (w *bgIndexVacuumWorker) Enabled() bool {
 	return w.enabled.Load()
 }
 
+// priorityDebtPending reports whether an enabled, healthy background index
+// vacuum worker sees high reclaimable freelist debt (>= 50%), signaling
+// periodic leaf-pack slices to yield so index vacuum is not starved.
+func (w *bgIndexVacuumWorker) priorityDebtPending(db *DB) bool {
+	if w == nil || !w.Enabled() || w.unsupported.Load() || db == nil {
+		return false
+	}
+	if db.backend != nil && db.backend.BulkIngestActive() {
+		return false
+	}
+	if w.permanentFailureActive.Load() {
+		return false
+	}
+	if w.consecutiveRetryFailures.Load() >= backgroundIndexVacuumMaxPriorityRetries {
+		return false
+	}
+	snap, ok := backgroundIndexVacuumFreelistDebtSnapshot(db)
+	if !ok || !snap.FreelistReclaimableValid {
+		return false
+	}
+	minRatio := backgroundIndexVacuumPriorityRatioPPM
+	if configured := w.freelistReclaimableRatioThreshold(); configured > minRatio {
+		minRatio = configured
+	}
+	return snap.FreelistReclaimable >= w.freelistReclaimablePagesThreshold() &&
+		snap.FreelistReclaimablePPM >= uint64(minRatio)
+}
+
 // Kick requests an immediate vacuum pass (best-effort).
 func (w *bgIndexVacuumWorker) Kick() {
 	if !w.Enabled() || w.kickCh == nil {
@@ -799,7 +831,7 @@ func (w *bgIndexVacuumWorker) runOnceContext(ctx context.Context, db *DB) {
 }
 
 func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, force bool) error {
-	if w.unsupported {
+	if w.unsupported.Load() {
 		if force {
 			return errVacuumUnsupported
 		}
@@ -896,6 +928,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 			w.lastProbeFreelistValid = snap.FreelistReclaimableValid
 		}
 		w.lastProbeValid = true
+		w.permanentFailureActive.Store(true)
 		w.permanentFailuresTotal.Add(1)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomePermanentFailure)
 		w.finishRun(now, err.Error())
@@ -915,6 +948,8 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	if reason == backgroundIndexVacuumDebtReasonNone {
 		w.deferredVectorBuildDebt.Store(false)
 		w.retryProbe = false
+		w.permanentFailureActive.Store(false)
+		w.consecutiveRetryFailures.Store(0)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeNoDebt)
 		w.finishRun(now, "")
 		return nil
@@ -942,6 +977,8 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		return err
 	}
 	w.retryProbe = false
+	w.permanentFailureActive.Store(false)
+	w.consecutiveRetryFailures.Store(0)
 	w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 	w.lastOutcome.Store(backgroundIndexVacuumOutcomeSuccess)
 	w.lastErr.Store("")
@@ -975,36 +1012,41 @@ func (w *bgIndexVacuumWorker) recordVacuumError(err error) {
 	switch {
 	case errors.Is(err, backenddb.ErrVacuumUnsupported):
 		w.retryProbe = false
-		w.unsupported = true
+		w.unsupported.Store(true)
 		w.unsupportedTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnsupported)
 	case backgroundIndexVacuumContextEnded(err):
-		w.retryProbe = false
+		w.retryProbe = true
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeCanceled)
 	case errors.Is(err, backenddb.ErrVacuumConcurrentMutation):
 		w.retryProbe = true
+		w.consecutiveRetryFailures.Add(1)
 		w.retryConcurrentMutationTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonConcurrentMutation)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeRetry)
 	case errors.Is(err, backenddb.ErrRecoverableRootSetStale), errors.Is(err, backenddb.ErrVacuumRecoverableRootSetRequired):
 		w.retryProbe = true
+		w.consecutiveRetryFailures.Add(1)
 		w.retryRecoverableRootSetTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonRecoverableRootSet)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeRetry)
 	case errors.Is(err, backenddb.ErrDurableWALCleanupProofStale):
 		w.retryProbe = true
+		w.consecutiveRetryFailures.Add(1)
 		w.retryCheckpointCleanupTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonCheckpointCleanup)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeRetry)
 	case errors.Is(err, rootpublication.ErrResourcePinned):
 		w.retryProbe = true
+		w.consecutiveRetryFailures.Add(1)
 		w.retryResourcePinnedTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonResourcePinned)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeRetry)
 	default:
 		w.retryProbe = false
+		w.permanentFailureActive.Store(true)
 		w.permanentFailuresTotal.Add(1)
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomePermanentFailure)

@@ -1314,6 +1314,9 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			CollectionRootSpanRatioPPM:  opts.BackgroundIndexVacuumCollectionRootSpanRatioPPM,
 			CollectionRootPages:         opts.BackgroundIndexVacuumCollectionRootPages,
 		})
+		cached.SetIndexVacuumPriorityCheck(func() bool {
+			return out.bgVac.priorityDebtPending(out)
+		})
 	}
 	storageCompactInterval := opts.BackgroundStorageCompactionInterval
 	if storageCompactInterval == 0 {
@@ -3375,7 +3378,7 @@ func (db *DB) vacuumIndexOnlineStatsWithSkipGate(ctx context.Context, skipBelowT
 	// that temporarily "forgets" keys that only existed in memtables/WAL, which
 	// can break higher layers that assume a stable durable boundary.
 	if db.cached != nil {
-		if err := db.cached.CheckpointContext(ctx); err != nil {
+		if err := db.cached.CheckpointNoAutoVacuumContext(ctx); err != nil {
 			return VacuumOnlineStats{}, err
 		}
 	}

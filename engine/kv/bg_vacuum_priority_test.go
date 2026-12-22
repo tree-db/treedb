@@ -30,6 +30,23 @@ func TestBackgroundIndexVacuumPriorityDebtPending(t *testing.T) {
 		t.Fatal("expected priorityDebtPending=true at 500_000 PPM with >=64 reclaimable pages")
 	}
 
+	// Bulk ingest suppresses background vacuum, so it must not reserve priority.
+	backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+	db.backend = backend
+	endBulk := backend.BeginBulkIngest()
+	if w.priorityDebtPending(db) {
+		endBulk()
+		t.Fatal("expected priorityDebtPending=false during active bulk ingest")
+	}
+	endBulk()
+	if !w.priorityDebtPending(db) {
+		t.Fatal("expected priorityDebtPending=true after bulk ingest ends")
+	}
+
 	// Configured ratio threshold above 500_000 PPM must govern the priority cutoff.
 	w.freelistReclaimableRatioPPM = 750_000
 	snap.FreelistReclaimablePPM = 600_000

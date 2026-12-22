@@ -765,6 +765,9 @@ func (w *bgIndexVacuumWorker) priorityDebtPending(db *DB) bool {
 	if w == nil || !w.Enabled() || w.unsupported.Load() || db == nil {
 		return false
 	}
+	if db.backend != nil && db.backend.BulkIngestActive() {
+		return false
+	}
 	if w.permanentFailureActive.Load() {
 		return false
 	}

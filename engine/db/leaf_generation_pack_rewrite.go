@@ -4025,6 +4025,11 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		afterActivation:          unlockVisibility,
 		afterManifestPreparation: afterManifestPreparation,
 	}
+	// Invalidate any cached subtree statistics for pages allocated/reused by
+	// this pack BEFORE exposing the replacement roots through the finalizer,
+	// so concurrent maintenance snapshots cannot read stale totals for reused
+	// page IDs even if the finalizer later returns an accepted error.
+	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
 	finalizeStarted := time.Now()
 	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0 || leafCtx.fencedLeafAppended, nil, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
 		maintenanceCommit:         true,
@@ -4115,7 +4120,6 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		unlockPublish()
 		return 0, 0, errors.Join(fmt.Errorf("vlog-rewrite: release packed promotion authority: %w", err), ErrRecoveryRequired)
 	}
-	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
 	if runStats != nil && runStats.trackCarry && !rebased {
 		runStats.publishedState = db.state.Load()
 		runStats.absorbedCrossGen = leafCtx.absorbedCrossGen

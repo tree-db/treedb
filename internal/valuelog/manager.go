@@ -50,7 +50,19 @@ const (
 	// bursts immediately.
 	defaultSealedMmapEvictBurst        = 32.0
 	defaultSealedMmapEvictRefillPerSec = 2.0
+	// Pending paced-admission reservations expire if the target is not retried.
+	defaultSealedMmapReserveTTL = 5 * time.Second
 )
+
+type sealedMmapPendingReserve struct {
+	target    *File
+	targetID  uint32
+	bytes     uint64
+	slots     int
+	expiresAt time.Time
+	countCap  int64
+	bytesCap  int64
+}
 
 type sealedMmapEvictCooldownEntry struct {
 	file         *File
@@ -2139,6 +2151,7 @@ type Manager struct {
 	sealedMmapEvictMu              sync.RWMutex
 	sealedMmapEvictCooldowns       map[uint32]sealedMmapEvictCooldownEntry
 	sealedMmapEvictBucket          [2]sealedMmapEvictRateBucket // [0]=value, [1]=leaf
+	sealedMmapPendingReserve       [2]sealedMmapPendingReserve  // [0]=value, [1]=leaf; protected by m.mu
 	sealedMmapEvictions            atomic.Uint64
 	sealedMmapMadviseCalls         atomic.Uint64
 	sealedMmapCooldownSkips        atomic.Uint64
@@ -4547,7 +4560,15 @@ func (m *Manager) noteSealedMmapEvictedLocked(f *File, now time.Time, countCap, 
 }
 
 func (m *Manager) clearSealedMmapCooldownLocked(fileID uint32) {
-	if m == nil || !m.sealedMmapEvictCooldownEnabled.Load() {
+	if m == nil {
+		return
+	}
+	for i := range m.sealedMmapPendingReserve {
+		if m.sealedMmapPendingReserve[i].targetID == fileID {
+			m.sealedMmapPendingReserve[i] = sealedMmapPendingReserve{}
+		}
+	}
+	if !m.sealedMmapEvictCooldownEnabled.Load() {
 		return
 	}
 	m.sealedMmapEvictMu.Lock()
@@ -4565,6 +4586,53 @@ func (m *Manager) resetSealedMmapCooldownsLocked() {
 	m.sealedMmapEvictCooldownEnabled.Store(false)
 	m.sealedMmapEvictMu.Unlock()
 	m.sealedMmapEvictBucket = [2]sealedMmapEvictRateBucket{}
+	m.sealedMmapPendingReserve = [2]sealedMmapPendingReserve{}
+}
+
+func (m *Manager) activeSealedMmapReserveLocked(bucketIdx int, now time.Time, maxSegments int, maxBytes int64) *sealedMmapPendingReserve {
+	res := &m.sealedMmapPendingReserve[bucketIdx]
+	if res.target == nil {
+		return nil
+	}
+	if !now.Before(res.expiresAt) || res.countCap != int64(maxSegments) || res.bytesCap != maxBytes || m.files[res.targetID] != res.target {
+		*res = sealedMmapPendingReserve{}
+		return nil
+	}
+	return res
+}
+
+func (m *Manager) setSealedMmapReserveLocked(bucketIdx int, target *File, now time.Time, maxSegments int, maxBytes int64, targetBytes uint64, targetMapped bool, mappedSealed int, mappedSealedBytes uint64) {
+	res := &m.sealedMmapPendingReserve[bucketIdx]
+	if res.target != nil && res.target != target && now.Before(res.expiresAt) &&
+		res.countCap == int64(maxSegments) && res.bytesCap == maxBytes && m.files[res.targetID] == res.target {
+		return
+	}
+	var reserveBytes uint64
+	if maxBytes > 0 && targetBytes > 0 {
+		limit := uint64(maxBytes)
+		if mappedSealedBytes < limit {
+			reserveBytes = limit - mappedSealedBytes
+			if reserveBytes > targetBytes {
+				reserveBytes = targetBytes
+			}
+		}
+	}
+	reserveSlots := 0
+	if !targetMapped && mappedSealed < maxSegments {
+		reserveSlots = 1
+	}
+	if reserveBytes == 0 && reserveSlots == 0 {
+		return
+	}
+	*res = sealedMmapPendingReserve{
+		target:    target,
+		targetID:  target.ID,
+		bytes:     reserveBytes,
+		slots:     reserveSlots,
+		expiresAt: now.Add(defaultSealedMmapReserveTTL),
+		countCap:  int64(maxSegments),
+		bytesCap:  maxBytes,
+	}
 }
 
 func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (bool, sealedLazyMmapDenyReason) {
@@ -4633,8 +4701,18 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 	}
 
+	activeRes := m.activeSealedMmapReserveLocked(bucketIdx, now, maxSegments, maxBytes)
+	reservedSlots := 0
+	var reservedBytes uint64
+	if activeRes != nil && activeRes.target != target {
+		reservedSlots = activeRes.slots
+		reservedBytes = activeRes.bytes
+	}
+
 	wouldEvictOver := func(ms int, mb uint64) (bool, sealedLazyMmapDenyReason) {
-		if !targetMapped && ms >= maxSegments {
+		effMS := ms + reservedSlots
+		effMB := mb + reservedBytes
+		if !targetMapped && effMS >= maxSegments {
 			return true, sealedLazyMmapDenyCountCap
 		}
 		if maxBytes > 0 && targetBytes > 0 {
@@ -4642,14 +4720,14 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			if targetMapped {
 				if targetBytes > targetEffectiveCurrent {
 					projected := targetBytes
-					if mb > targetEffectiveCurrent {
-						projected += mb - targetEffectiveCurrent
+					if effMB > targetEffectiveCurrent {
+						projected += effMB - targetEffectiveCurrent
 					}
 					if projected > limit {
 						return true, sealedLazyMmapDenyBytesCap
 					}
 				}
-			} else if mb+targetBytes > limit {
+			} else if effMB+targetBytes > limit {
 				return true, sealedLazyMmapDenyBytesCap
 			}
 		}
@@ -4658,6 +4736,9 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 
 	over, reason := wouldEvictOver(mappedSealed, mappedSealedBytes)
 	if !over {
+		if activeRes != nil && activeRes.target == target {
+			m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
+		}
 		m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
 		return true, sealedLazyMmapDenyNone
 	}
@@ -4722,6 +4803,9 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 	}
 	if len(candidates) == 0 {
+		if activeRes != nil && activeRes.target != target {
+			return false, sealedLazyMmapDenyNone
+		}
 		return false, reason
 	}
 	// Pick coldest sealed segment first; break hit-count ties by oldest
@@ -4758,6 +4842,9 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		needed++
 	}
 	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
+		if activeRes != nil && activeRes.target != target {
+			return false, sealedLazyMmapDenyNone
+		}
 		return false, stillReason
 	}
 	bucket := &m.sealedMmapEvictBucket[bucketIdx]
@@ -4783,13 +4870,20 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		return recordRateLimit(1)
 	}
 
+	retiredAny := false
 	for i := range candidates {
 		over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes)
 		if !over {
+			if activeRes != nil && activeRes.target == target {
+				m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
+			}
 			m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
 			return true, sealedLazyMmapDenyNone
 		}
 		if !bucket.canConsume(now, 1) {
+			if retiredAny || (activeRes != nil && activeRes.target == target) {
+				m.setSealedMmapReserveLocked(bucketIdx, target, now, maxSegments, maxBytes, targetBytes, targetMapped, mappedSealed, mappedSealedBytes)
+			}
 			return recordRateLimit(1)
 		}
 		victim := candidates[i].file
@@ -4800,6 +4894,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		if !retired {
 			continue
 		}
+		retiredAny = true
 		bucket.consume(now, 1)
 		m.sealedMmapEvictions.Add(1)
 		if madvised {
@@ -4816,7 +4911,13 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 	}
 	if over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes); over {
+		if activeRes != nil && activeRes.target != target {
+			return false, sealedLazyMmapDenyNone
+		}
 		return false, reason
+	}
+	if activeRes != nil && activeRes.target == target {
+		m.sealedMmapPendingReserve[bucketIdx] = sealedMmapPendingReserve{}
 	}
 	m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
 	return true, sealedLazyMmapDenyNone

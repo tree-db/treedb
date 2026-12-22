@@ -383,6 +383,25 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 		t.Fatalf("Close big: %v", err)
 	}
 
+	// Build a competing never-evicted small segment that tries to steal the
+	// capacity freed by bigFile's first paced batch.
+	compID, err := EncodeFileID(0, smallCount+2)
+	if err != nil {
+		t.Fatalf("EncodeFileID competitor: %v", err)
+	}
+	wc, err := NewWriter(SegmentPath(dir, compID), compID)
+	if err != nil {
+		t.Fatalf("NewWriter competitor: %v", err)
+	}
+	compPtr, err := wc.Append(0, nil, 10000, bytes.Repeat([]byte{'c'}, smallBytes))
+	if err != nil {
+		_ = wc.Close()
+		t.Fatalf("Append competitor: %v", err)
+	}
+	if err := wc.Close(); err != nil {
+		t.Fatalf("Close competitor: %v", err)
+	}
+
 	prevSegs := MaxMappedSealedSegments
 	prevBytes := MaxMappedSealedBytes
 	budgetBytes := smallSize * smallCount
@@ -401,6 +420,7 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 
 	var bigSize int64
 	var bigFile *File
+	var compFile *File
 	m.mu.RLock()
 	for _, s := range smallSegs {
 		f := m.files[s.id]
@@ -411,6 +431,7 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 		m.mu.RLock()
 	}
 	bigFile = m.files[bigID]
+	compFile = m.files[compID]
 	bigSize = bigFile.SizeBestEffort()
 	m.mu.RUnlock()
 
@@ -437,6 +458,14 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 		t.Fatalf("sealedBytes1=%d exceeded budget=%d", sealedBytes1, budgetBytes)
 	}
 
+	// Competing small segment must not steal the reserved freed capacity between batches.
+	if _, err := compFile.ReadAppend(compPtr, false, nil); err != nil {
+		t.Fatalf("read competitor between batches: %v", err)
+	}
+	if data, _ := compFile.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("competitor stole freed capacity reserved for pending bigFile admission")
+	}
+
 	// Simulate refill of remaining needed tokens and retry deadline expiry.
 	neededMore := int((int64(sealedBytes1) + bigSize - budgetBytes + smallSize - 1) / smallSize)
 	if neededMore < 1 {
@@ -456,6 +485,16 @@ func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T)
 	}
 	if data, _ := bigFile.mmapData.Load().([]byte); len(data) == 0 {
 		t.Fatalf("expected bigFile to be admitted after paced refill")
+	}
+	ev2, _, _, _ := m.SealedMmapEvictionStats()
+	if ev2 != ev1+uint64(neededMore) {
+		t.Fatalf("expected exactly %d additional evictions after reservation, got %d", neededMore, ev2-ev1)
+	}
+	m.mu.RLock()
+	resAfter := m.sealedMmapPendingReserve[0]
+	m.mu.RUnlock()
+	if resAfter.target != nil {
+		t.Fatalf("expected reservation to be cleared on publication, got %+v", resAfter)
 	}
 	_, _, _, sealedBytes2, _, _ := m.MmapResidencyStats()
 	if sealedBytes2 > uint64(budgetBytes) {

@@ -267,11 +267,24 @@ func TestFinalizeCommitAcquiresPublishPrepareBeforeDurablePublish(t *testing.T) 
 		t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not reach finalizeCommitReleasingRootSerialization")
 	}
 
-	// Give the goroutine a brief moment to block on publishPrepareMu.RLock.
-	time.Sleep(25 * time.Millisecond)
+	// Wait deterministically until the goroutine is blocked inside
+	// publishPrepareMu.RLockNested() (not merely past testBeforeFinalizeCommitHook).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		database.publishPrepareMu.mu.Lock()
+		waiting := database.publishPrepareMu.nestedWaiters > 0
+		database.publishPrepareMu.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not block on publishPrepareMu.RLockNested")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Coordinator.run must still be able to acquire durablePublishMu.Lock while
-	// the writer is blocked on publishPrepareMu.RLock.
+	// the writer is blocked on publishPrepareMu.RLockNested.
 	if !database.durablePublishMu.TryLock() {
 		t.Fatal("finalizeCommitReleasingRootSerialization held durablePublishMu while waiting for publishPrepareMu.RLock")
 	}
@@ -658,5 +671,100 @@ func TestFlushFinalizeCommitPrepareGuardRechecksPoison(t *testing.T) {
 	}
 	if appender.flushed {
 		t.Fatal("flushFinalizeCommitPrepareGuard flushed dependencies on poisoned handle")
+	}
+}
+
+// Exercises nested prepare admission through the real serialized
+// publishCommandWALRootsWithMode path: pauses after writeMu is acquired (before
+// prepare admission), holds an optimistic RLock, queues an exclusive Lock writer,
+// resumes the publisher, and asserts it completes before the optimistic RLock is
+// released.
+func TestPublishCommandWALRootsUsesNestedAdmissionUnderWriteMu(t *testing.T) {
+	database, err := Open(Options{
+		Dir:                    t.TempDir(),
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var pauseOnce sync.Once
+	var resumeOnce sync.Once
+	release := func() { resumeOnce.Do(func() { close(resume) }) }
+	defer release()
+
+	database.testCommandWALBeforeDurablePublishLockHook = func() {
+		pauseOnce.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}
+	defer func() { database.testCommandWALBeforeDurablePublishLockHook = nil }()
+
+	pubDone := make(chan error, 1)
+	go func() {
+		pubDone <- database.publishCommandWALRootsWithMode(0, 0, 1, []CommandWALLSNRange{{First: 1, Last: 1}}, false, true, false, false, false, nil)
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishCommandWALRootsWithMode did not reach pre-prepare hook")
+	}
+
+	// Hold an optimistic prepare read lease and queue an exclusive GC writer.
+	database.publishPrepareMu.RLock()
+	optHeld := true
+	defer func() {
+		if optHeld {
+			database.publishPrepareMu.RUnlock()
+		}
+	}()
+	writerDone := make(chan struct{})
+	go func() {
+		database.publishPrepareMu.Lock()
+		database.publishPrepareMu.Unlock()
+		close(writerDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		database.publishPrepareMu.mu.Lock()
+		waiting := database.publishPrepareMu.writerWaiting > 0
+		database.publishPrepareMu.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("exclusive writer did not enter waiting state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Resume publishCommandWALRootsWithMode while the optimistic RLock is still
+	// held and the exclusive writer is queued. It must finish promptly via
+	// RLockNested rather than blocking behind the waiting writer.
+	release()
+	select {
+	case err := <-pubDone:
+		if err != nil {
+			t.Fatalf("publishCommandWALRootsWithMode: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishCommandWALRootsWithMode blocked behind waiting writer while holding writeMu")
+	}
+
+	optHeld = false
+	database.publishPrepareMu.RUnlock()
+
+	select {
+	case <-writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exclusive writer did not acquire lock after optimistic reader released")
 	}
 }

@@ -47,6 +47,10 @@ declarations from source documents in a fresh directory.
 - [Hybrid search guide](hybrid-search.md) — create text, vector, and scalar
   indexes for `SearchHybrid`, issue bounded hybrid queries, interpret counters,
   and keep score-fusion/analyzer/vector-route/reranking caveats explicit.
+- [Embedded bindings (Rust and Python)](embedded-bindings.md) — DuckDB-style
+  in-process bindings over Go `c-shared`, safe Rust (`treedb-embedded`), and
+  Python (`PyO3`/`maturin`, `import treedb`) hosted in
+  `tree-db/treedb-integrations` so `tree-db/treedb` stays pure Go.
 - [Collection JSONL migration runbook](jsonl-migration.md) — portable,
   checksummed NDJSON export/import (`ExportManagerJSONL` / `ImportManagerJSONL`
   and `treedb collections-export-jsonl` / `collections-import-jsonl`) for

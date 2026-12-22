@@ -618,3 +618,45 @@ func TestAppendValueLogValuesNestedBreaksQueuedGCCycle(t *testing.T) {
 		t.Fatal("GC writer did not acquire lock after readers drained")
 	}
 }
+
+type failFlushAppender struct {
+	stubValueLogAppender
+	flushed bool
+}
+
+func (a *failFlushAppender) Flush() error {
+	a.flushed = true
+	return errors.New("unexpected dependency flush")
+}
+
+func TestFlushFinalizeCommitPrepareGuardRechecksPoison(t *testing.T) {
+	database, err := Open(Options{
+		Dir:                    t.TempDir(),
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	appender := &failFlushAppender{}
+	database.SetValueLogAppender(appender)
+
+	guard, err := database.acquireFinalizeCommitPrepareGuardNested()
+	if err != nil {
+		t.Fatalf("acquireFinalizeCommitPrepareGuardNested: %v", err)
+	}
+	defer guard.Release()
+
+	// Poison after guard acquisition (simulating a predecessor poisoning the
+	// handle while this caller waited on durablePublishMu).
+	database.commandWALFlushPoisoned.Store(true)
+	err = database.flushFinalizeCommitPrepareGuard(guard, false)
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("flushFinalizeCommitPrepareGuard err=%v, want ErrRecoveryRequired", err)
+	}
+	if appender.flushed {
+		t.Fatal("flushFinalizeCommitPrepareGuard flushed dependencies on poisoned handle")
+	}
+}

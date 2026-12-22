@@ -272,6 +272,9 @@ func (db *DB) flushFinalizeCommitPrepareGuard(guard *finalizeCommitPrepareGuard,
 	if db == nil || guard == nil || guard.db != db {
 		return errors.New("missing finalize commit prepare guard")
 	}
+	if err := db.commandWALPoisonedError(); err != nil {
+		return err
+	}
 	idx := db.idx.Load()
 	if idx == nil {
 		return errors.New("missing index")

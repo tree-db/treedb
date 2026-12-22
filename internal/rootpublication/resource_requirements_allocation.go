@@ -178,8 +178,11 @@ func cloneSelectedResourceFiltered(source *StableResourceSet, r StableLogicalObl
 // Physical selection is a synchronous caller-owned proof. The only new scratch
 // is exact found membership, admitted alongside the source borrow and output.
 func cloneSelectedResourceFilteredWithPhysicalSelection(source *StableResourceSet, r StableLogicalObligationRequirements, removed []StableLogicalObligation, excluded []ResourceKind, work StableResourceClosureWork, selectedKind ResourceKind, selected []StableIdentity) (output *StableResourceSet, outputWork StableResourceClosureWork, retErr error) {
+	sorted := false
 	if removed == nil {
-		if err := validateBorrowedRequirements(r); err != nil {
+		var err error
+		sorted, _, err = validateBorrowedRequirementsSorted(r)
+		if err != nil {
 			return nil, work, err
 		}
 	}
@@ -344,7 +347,7 @@ func cloneSelectedResourceFilteredWithPhysicalSelection(source *StableResourceSe
 				} else {
 					if requirementContainsScope(r, o) {
 						var keep bool
-						keep, buildErr = requirementHasValue(r, o)
+						keep, buildErr = requirementHasValueSorted(r, o, sorted)
 						if buildErr != nil {
 							return false
 						}
@@ -542,7 +545,7 @@ func validateSelectedResourceRequirements(source *StableResourceSet, r StableLog
 			return nil
 		}
 		if len(r.Streams) != 0 {
-			present, err := requirementHasValue(r, o)
+			present, err := requirementHasValueSorted(r, o, sorted)
 			if err != nil {
 				return err
 			}

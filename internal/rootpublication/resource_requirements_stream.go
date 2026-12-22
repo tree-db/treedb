@@ -61,7 +61,17 @@ func lookupRequirement(r StableLogicalObligationRequirements, key StableLogicalO
 
 func requirementHasValue(r StableLogicalObligationRequirements, o StableLogicalObligation) (bool, error) {
 	if len(r.Streams) == 0 {
-		return requirementDesired(r, o) >= 0, nil
+		// NormalizeStableLogicalObligationRequirements sets commitments only
+		// when r.Obligations is canonically grouped-sorted.
+		return requirementDesiredSorted(r, o, r.commitments != nil) >= 0, nil
+	}
+	value, found, err := lookupRequirement(r, o)
+	return found && value == o, err
+}
+
+func requirementHasValueSorted(r StableLogicalObligationRequirements, o StableLogicalObligation, sorted bool) (bool, error) {
+	if len(r.Streams) == 0 {
+		return requirementDesiredSorted(r, o, sorted) >= 0, nil
 	}
 	value, found, err := lookupRequirement(r, o)
 	return found && value == o, err

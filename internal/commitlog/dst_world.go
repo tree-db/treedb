@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -19,16 +20,23 @@ type dstWorld = dst.World
 
 type dstFile = dst.File
 
-func openWorldLogFile(w *dstWorld, path string, flags int) (dstFile, bool, error) {
+func worldDir(w *dstWorld, p string) string {
+	if w != nil && dst.Simulated(w) {
+		return path.Dir(path.Clean(p))
+	}
+	return filepath.Dir(p)
+}
+
+func openWorldLogFile(w *dstWorld, p string, flags int) (dstFile, bool, error) {
 	fsys := w.FS()
-	created, err := fsys.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0o600)
+	created, err := fsys.OpenFile(p, flags|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
 		return created, true, nil
 	}
 	if !errors.Is(err, os.ErrExist) {
 		return nil, false, err
 	}
-	existing, err := fsys.OpenFile(path, flags, 0o600)
+	existing, err := fsys.OpenFile(p, flags, 0o600)
 	if err != nil {
 		return nil, false, err
 	}
@@ -48,7 +56,7 @@ func openWriterWithWorld(path string, opts Options) (*Writer, error) {
 	w.fileSink = writerFileSink{owner: w, dstFile: f}
 	// Always sync the parent directory on initial open, even when reopening an
 	// existing entry, so a retry after a failed dir-sync never drops durability.
-	if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
+	if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -168,7 +176,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 		return writerRotationOutcome{}, err
 	}
 	if w.dirSyncPending && w.ActiveBytes() > 0 {
-		if err := syncWorldDir(w, filepath.Dir(w.dstFile.Name())); err != nil {
+		if err := syncWorldDir(w, worldDir(w.world, w.dstFile.Name())); err != nil {
 			return writerRotationOutcome{}, err
 		}
 		w.dirSyncPending = false
@@ -188,7 +196,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	// Sync/durable rotation via dirSyncPending.
 	dirSyncPending := !syncCurrent
 	if syncCurrent {
-		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
+		if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
 			_ = successor.Close()
 			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
 		}

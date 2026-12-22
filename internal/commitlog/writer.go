@@ -3077,7 +3077,7 @@ func (w *Writer) Sync() error {
 			return err
 		}
 		if w.dirSyncPending {
-			if err := syncWorldDir(w, filepath.Dir(worldFileName(w.dstFile))); err != nil {
+			if err := syncWorldDir(w, worldDir(w.world, worldFileName(w.dstFile))); err != nil {
 				return err
 			}
 			w.dirSyncPending = false

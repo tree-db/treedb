@@ -45,6 +45,10 @@ func worldFileName(dstFile) string {
 	return ""
 }
 
+func worldDir(*dstWorld, string) string {
+	return ""
+}
+
 func rotateWorldWriter(*Writer, string, bool) (writerRotationOutcome, error) {
 	return writerRotationOutcome{}, errDSTUnsupportedWasm
 }

@@ -4,6 +4,7 @@ package commitlog
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -632,10 +633,16 @@ func verifyCommandsUpTo(w *dst.World, path string, want []CommandEnvelope) error
 // Regression test for PR #922 Codex P2: RotateTo / RotateToWithSync must route
 // through w.world.FS() when w.dstFile != nil instead of touching the host OS.
 func TestCommitLog_DST_RotateTo(t *testing.T) {
-	const seg2Path = "wal/commit-000002.log"
-	const seg3Path = "wal/commit-000003.log"
+	const nestedDir = "wal/nested"
+	const seg1Path = "wal/nested/commit-000001.log"
+	const seg2Path = "wal/nested/commit-000002.log"
+	const seg3Path = "wal/nested/commit-000003.log"
 	closedDir := t.TempDir()
-	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+	opts := dsttest.Options{
+		Seeds:  20,
+		Faults: fault.Enable("disk.fsync-strict").Set("disk.fsync-strict", fault.OffShare(0)),
+	}
+	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		var (
 			mu   sync.Mutex
 			step int
@@ -652,12 +659,21 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 
 			switch cur {
 			case 0:
-				// Phase 0: write b1, synchronous RotateTo(seg2), power off.
-				if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				// Phase 0: create two-level dir with strict parent dir syncs,
+				// write b1, synchronous RotateTo(seg2), power off.
+				if err := w.FS().MkdirAll(nestedDir, 0o700); err != nil {
 					h.Failf("mkdir: %v", err)
 					return
 				}
-				wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+				if err := dst.SyncDir(w.FS(), "."); err != nil {
+					h.Failf("sync root: %v", err)
+					return
+				}
+				if err := dst.SyncDir(w.FS(), commitlogDSTDir); err != nil {
+					h.Failf("sync wal: %v", err)
+					return
+				}
+				wr, err := NewWriterWithOptions(seg1Path, Options{
 					World:      w,
 					BufferSize: 64 << 10,
 				})
@@ -683,12 +699,12 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 
 			case 1:
 				// Phase 1: verify b1 and seg2 directory entry survived power loss,
-				// then write b2, relaxed RotateToWithSync(seg3, false), write b3, Sync, power off.
+				// then write b2, Sync, relaxed RotateToWithSync(seg3, false), write b3, Sync, power off.
 				if _, err := w.FS().Stat(seg2Path); err != nil {
 					h.Failf("seg2 missing after sync RotateTo power loss: %v", err)
 					return
 				}
-				if got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath); (readErr != nil && !errors.Is(readErr, io.EOF)) || len(got) != 1 {
+				if got, readErr := readAllCommitlogDSTBatches(w, seg1Path); (readErr != nil && !errors.Is(readErr, io.EOF)) || len(got) != 1 {
 					h.Failf("read seg1 after power loss: len=%d err=%v", len(got), readErr)
 					return
 				} else if err := commitlogRecordsEqual(got[0], b1.records); err != nil {
@@ -758,7 +774,7 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 					path string
 					want []Record
 				}{
-					{commitlogDSTPath, b1.records},
+					{seg1Path, b1.records},
 					{seg2Path, b2.records},
 					{seg3Path, b3.records},
 				} {
@@ -783,6 +799,112 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 		h.Go(func(w *dst.World) {
 			w.Sleep(20 * time.Millisecond)
 			host.PowerOn()
+			w.Sleep(20 * time.Millisecond)
+			host.PowerOn()
+		})
+	})
+}
+
+func TestCommitLog_DST_CompressedEncryptedRoundTrip(t *testing.T) {
+	fc := testWALFrameCipher(t, 1, 0x21)
+	const laneID = uint32(0)
+	const segID = uint32(1)
+	compressibleVal := bytes.Repeat([]byte("compressible-wal-payload-"), 4096)
+
+	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+		var (
+			mu        sync.Mutex
+			bootCount int
+			want      []Record
+		)
+		var host *dsttest.Host
+		host = h.Host("wal", func(w *dst.World) {
+			mu.Lock()
+			bootCount++
+			isRecovery := bootCount > 1
+			mu.Unlock()
+
+			if !isRecovery {
+				if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+					h.Failf("mkdir: %v", err)
+					return
+				}
+				if err := dst.SyncDir(w.FS(), "."); err != nil {
+					h.Failf("sync root: %v", err)
+					return
+				}
+				wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+					World:      w,
+					Compress:   true,
+					Cipher:     fc,
+					LaneID:     laneID,
+					SegmentID:  segID,
+					BufferSize: 128 << 10,
+				})
+				if err != nil {
+					h.Failf("open writer: %v", err)
+					return
+				}
+				want = []Record{{
+					Op:    OpSetInline,
+					Key:   []byte(fmt.Sprintf("enc-comp-%d", h.Seed())),
+					Value: compressibleVal,
+					Seq:   1,
+				}}
+				if err := wr.AppendBatch(want); err != nil {
+					_ = wr.Close()
+					h.Failf("append: %v", err)
+					return
+				}
+				if err := wr.Sync(); err != nil {
+					_ = wr.Close()
+					h.Failf("sync: %v", err)
+					return
+				}
+				_ = wr.Close()
+				host.PowerOff()
+				return
+			}
+
+			raw, err := dst.ReadFile(w.FS(), commitlogDSTPath)
+			if err != nil || len(raw) < segmentHeaderSize {
+				h.Failf("read raw segment: err=%v len=%d", err, len(raw))
+				return
+			}
+			lenField := binary.LittleEndian.Uint32(raw[0:4])
+			if lenField&segmentFlagCompressed == 0 {
+				h.Failf("expected segmentFlagCompressed bit set (lenField=0x%08x)", lenField)
+				return
+			}
+			if lenField&segmentFlagEncrypted == 0 {
+				h.Failf("expected segmentFlagEncrypted bit set (lenField=0x%08x)", lenField)
+				return
+			}
+
+			r, err := NewReaderWithOptions(commitlogDSTPath, Options{
+				World:     w,
+				Cipher:    fc,
+				LaneID:    laneID,
+				SegmentID: segID,
+			})
+			if err != nil {
+				h.Failf("open reader: %v", err)
+				return
+			}
+			defer func() { _ = r.Close() }()
+			got, err := r.ReadBatch()
+			if err != nil {
+				h.Failf("ReadBatch: %v", err)
+				return
+			}
+			if err := commitlogRecordsEqual(got, want); err != nil {
+				h.Failf("compressed+encrypted mismatch: %v", err)
+				return
+			}
+			h.Mark("compressed+encrypted roundtrip verified")
+		})
+
+		h.Go(func(w *dst.World) {
 			w.Sleep(20 * time.Millisecond)
 			host.PowerOn()
 		})

@@ -264,6 +264,90 @@ func TestVectorOnlineDeltaRehydrateTypedFastPathParity(t *testing.T) {
 	}
 }
 
+func TestVectorOnlineDeltaRehydrateInterleavedGenerations(t *testing.T) {
+	const dims = 32
+	const gens = 6
+	const rowsPerGen = 4
+	col, cleanup := openOnlineDeltaStatusTestCollection(t, dims, 256)
+	defer cleanup()
+
+	rng := rand.New(rand.NewSource(946))
+	// Build a small base graph first.
+	baseIDs := [][]byte{[]byte("base-000"), []byte("base-001")}
+	baseDocs := [][]byte{
+		makeVectorStatusTestDoc("base-000", 0, makeUnitVectorForStatusTest(rng, dims)),
+		makeVectorStatusTestDoc("base-001", 1, makeUnitVectorForStatusTest(rng, dims)),
+	}
+	if _, err := col.InsertBatch(baseIDs, baseDocs); err != nil {
+		t.Fatalf("InsertBatch base: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Insert rows whose primary keys interleave across 6 distinct generations.
+	for g := 0; g < gens; g++ {
+		ids := make([][]byte, rowsPerGen)
+		docs := make([][]byte, rowsPerGen)
+		for r := 0; r < rowsPerGen; r++ {
+			id := fmt.Sprintf("key-%03d-%02d", r*gens+g, g)
+			ids[r] = []byte(id)
+			docs[r] = makeVectorStatusTestDoc(id, g*100+r, makeUnitVectorForStatusTest(rng, dims))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch gen %d: %v", g, err)
+		}
+	}
+
+	// Verify batched-by-generation scan loads each of the 6 interleaved
+	// generations exactly once (not once per row = 24 loads).
+	snap := col.db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	def := col.Meta().VectorIndexes[0]
+	pack, _, ok := col.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+	if !ok || pack == nil {
+		t.Fatal("openOnlineBaseHNSWSearchPackAtSnapshot failed")
+	}
+	defer func() { _ = pack.Close() }()
+	table := pack.docIDHashTable()
+	seenBase := make([]uint64, (pack.Header.Rows+63)/64)
+	loadsByGen := make(map[uint64]int)
+	totalLoads := 0
+	entries, overflowed, handled, err := col.rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
+		snap,
+		def,
+		pack,
+		func(id []byte) (int, bool) { return pack.lookupDocIDOrdinal(id, table) },
+		seenBase,
+		func(int) {},
+		256,
+		true,
+		func(gen uint64) {
+			loadsByGen[gen]++
+			totalLoads++
+		},
+	)
+	if err != nil || !handled || overflowed || len(entries) != gens*rowsPerGen {
+		t.Fatalf("rehydrate entries=%d overflowed=%v handled=%v err=%v", len(entries), overflowed, handled, err)
+	}
+	if totalLoads != gens {
+		t.Fatalf("part loads=%d want %d (loadsByGen=%v)", totalLoads, gens, loadsByGen)
+	}
+
+	col.invalidateOnlineVectorStates()
+	st, err := col.VectorIndexStatus("embedding")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus interleaved: %v", err)
+	}
+	wantDelta := gens * rowsPerGen
+	if st.Loaded || !st.OnlineDeltaActive || st.OnlineDeltaVectors != wantDelta || st.OnlineDeltaTombstones != 0 {
+		t.Fatalf("interleaved status=%+v want active=true delta=%d tomb=0", st, wantDelta)
+	}
+}
+
 func BenchmarkVectorIndexStatusColdRehydrate(b *testing.B) {
 	const dims = 1024
 	const baseCount = 4000

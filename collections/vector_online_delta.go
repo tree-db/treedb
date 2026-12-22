@@ -1668,6 +1668,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateWithMeta(st *onlineVectorInd
 			setLocalTombstone,
 			maxDelta,
 			enforceBound,
+			nil,
 		)
 		if typedHandled && scanErr == nil {
 			deltaEntries = typedEntries
@@ -1815,6 +1816,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 	setLocalTombstone func(int),
 	maxDelta int,
 	enforceBound bool,
+	onPartLoad func(gen uint64),
 ) ([]onlineVectorDeltaHydrationEntry, bool, bool, error) {
 	if c == nil || c.db == nil || snap == nil || def.Dimensions <= 0 {
 		return nil, false, false, nil
@@ -1907,127 +1909,137 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 		}
 	}
 
-	const (
-		maxCachedRehydrateParts = 4
-		maxCachedRehydrateBytes = int64(64 << 20)
-	)
-	type cachedRehydratePart struct {
-		gen   uint64
-		part  *columnVectorGraphTypedColumnVectorPart
-		pin   *ColumnAssetLifecyclePinSet
-		bytes int64
+	const maxPendingRehydrateRows = 1024
+	type pendingRehydrateRow struct {
+		id      []byte
+		ref     DocumentRowRef
+		baseOrd int
+		inBase  bool
 	}
 	rootDir := c.db.ColumnAssetRootDir()
 	manager := mappedresource.NewManager()
-	var cachedParts []cachedRehydratePart
-	var cachedBytes int64
-	releaseCachedPart := func(entry cachedRehydratePart) {
-		if entry.part != nil && entry.part.handle != nil {
-			_ = entry.part.handle.Release()
-		}
-		if entry.pin != nil {
-			_ = entry.pin.Close()
-		}
-	}
-	defer func() {
-		for _, entry := range cachedParts {
-			releaseCachedPart(entry)
-		}
-	}()
-
-	lookupCachedPart := func(gen uint64) *columnVectorGraphTypedColumnVectorPart {
-		for i, entry := range cachedParts {
-			if entry.gen == gen {
-				if i != len(cachedParts)-1 {
-					copy(cachedParts[i:], cachedParts[i+1:])
-					cachedParts[len(cachedParts)-1] = entry
-				}
-				return entry.part
-			}
-		}
-		return nil
-	}
-
-	evictOldestCachedPart := func() {
-		if len(cachedParts) == 0 {
-			return
-		}
-		oldest := cachedParts[0]
-		cachedBytes -= oldest.bytes
-		copy(cachedParts, cachedParts[1:])
-		cachedParts[len(cachedParts)-1] = cachedRehydratePart{}
-		cachedParts = cachedParts[:len(cachedParts)-1]
-		releaseCachedPart(oldest)
-	}
-
-	loadVectorForRef := func(id []byte, ref DocumentRowRef) ([]float32, bool, error) {
-		if physicalPartByGeneration[ref.Generation] != ref.PartID {
-			return nil, false, fmt.Errorf("collections: online vector rehydrate document id %q generation=%d part mismatch", string(id), ref.Generation)
-		}
-		part := lookupCachedPart(ref.Generation)
-		if part == nil {
-			typedRef, found := typedRefs[ref.Generation]
-			if !found {
-				return nil, false, fmt.Errorf("collections: online vector rehydrate missing typed_column_part generation=%d", ref.Generation)
-			}
-			pin, pinErr := c.acquireColumnAssetLifecyclePinSetOwned(ColumnAssetLifecyclePinSetOptions{
-				Source: ColumnAssetLifecyclePinSourcePreparedQuery,
-				Owner:  "online_vector_rehydrate",
-				Refs:   []ColumnAssetRef{typedRef.Ref},
-			})
-			if pinErr != nil {
-				return nil, false, pinErr
-			}
-			var loadErr error
-			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRoot(
-				rootDir,
-				catalog.meta.Name,
-				*cfg,
-				typedRef,
-				physicalRowsByGeneration[ref.Generation],
-				field,
-				adapterColumn,
-				manager,
-				nil,
-			)
-			if loadErr != nil {
-				_ = pin.Close()
-				return nil, false, loadErr
-			}
-			entryBytes := int64(len(part.values)) * 4
-			if part.handle != nil {
-				if accounted := int64(part.handle.AccountedBytes()); accounted > entryBytes {
-					entryBytes = accounted
-				}
-			}
-			for len(cachedParts) > 0 && (len(cachedParts) >= maxCachedRehydrateParts || cachedBytes+entryBytes > maxCachedRehydrateBytes) {
-				evictOldestCachedPart()
-			}
-			cachedParts = append(cachedParts, cachedRehydratePart{
-				gen:   ref.Generation,
-				part:  part,
-				pin:   pin,
-				bytes: entryBytes,
-			})
-			cachedBytes += entryBytes
-		}
-		if part == nil || ref.RowIndex < 0 || ref.RowIndex >= part.rows {
-			return nil, false, nil
-		}
-		start := ref.RowIndex * def.Dimensions
-		end := start + def.Dimensions
-		if start < 0 || end < start || end > len(part.values) {
-			return nil, false, nil
-		}
-		vec := part.values[start:end]
-		if validateFloat32Vector(vec) != nil || (def.Metric == VectorMetricCosine && vectorNormSquared(vec) == 0) {
-			return nil, false, nil
-		}
-		return vec, true, nil
-	}
+	pendingByGen := make(map[uint64][]pendingRehydrateRow, 4)
+	pendingCount := 0
 
 	var deltaEntries []onlineVectorDeltaHydrationEntry
 	overflowed := false
+
+	processGeneration := func(gen uint64, rows []pendingRehydrateRow) (bool, error) {
+		if len(rows) == 0 {
+			return false, nil
+		}
+		typedRef, found := typedRefs[gen]
+		if !found {
+			return false, fmt.Errorf("collections: online vector rehydrate missing typed_column_part generation=%d", gen)
+		}
+		pin, pinErr := c.acquireColumnAssetLifecyclePinSetOwned(ColumnAssetLifecyclePinSetOptions{
+			Source: ColumnAssetLifecyclePinSourcePreparedQuery,
+			Owner:  "online_vector_rehydrate",
+			Refs:   []ColumnAssetRef{typedRef.Ref},
+		})
+		if pinErr != nil {
+			return false, pinErr
+		}
+		if onPartLoad != nil {
+			onPartLoad(gen)
+		}
+		part, _, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRoot(
+			rootDir,
+			catalog.meta.Name,
+			*cfg,
+			typedRef,
+			physicalRowsByGeneration[gen],
+			field,
+			adapterColumn,
+			manager,
+			nil,
+		)
+		release := func() {
+			if part != nil && part.handle != nil {
+				_ = part.handle.Release()
+			}
+			_ = pin.Close()
+		}
+		if loadErr != nil {
+			release()
+			return false, loadErr
+		}
+		defer release()
+
+		for _, row := range rows {
+			if physicalPartByGeneration[row.ref.Generation] != row.ref.PartID {
+				return false, fmt.Errorf("collections: online vector rehydrate document id %q generation=%d part mismatch", string(row.id), row.ref.Generation)
+			}
+			var vec []float32
+			ok := false
+			if part != nil && row.ref.RowIndex >= 0 && row.ref.RowIndex < part.rows {
+				start := row.ref.RowIndex * def.Dimensions
+				end := start + def.Dimensions
+				if start >= 0 && end >= start && end <= len(part.values) {
+					cand := part.values[start:end]
+					if validateFloat32Vector(cand) == nil && (def.Metric != VectorMetricCosine || vectorNormSquared(cand) != 0) {
+						vec = cand
+						ok = true
+					}
+				}
+			}
+			if row.inBase {
+				if !ok {
+					setLocalTombstone(row.baseOrd)
+					continue
+				}
+				packVec, hasPackVec := basePack.normalizedVectorForOrdinal(row.baseOrd)
+				if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
+					setLocalTombstone(row.baseOrd)
+					if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+						overflowed = true
+						deltaEntries = nil
+						return true, nil
+					}
+					deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
+						id:  row.id,
+						vec: append([]float32(nil), vec...),
+					})
+				}
+				continue
+			}
+			if ok {
+				if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+					overflowed = true
+					deltaEntries = nil
+					return true, nil
+				}
+				deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
+					id:  row.id,
+					vec: append([]float32(nil), vec...),
+				})
+			}
+		}
+		return false, nil
+	}
+
+	flushPending := func() (bool, error) {
+		if pendingCount == 0 {
+			return false, nil
+		}
+		for gen, rows := range pendingByGen {
+			stop, ferr := processGeneration(gen, rows)
+			delete(pendingByGen, gen)
+			if ferr != nil {
+				clear(pendingByGen)
+				pendingCount = 0
+				return false, ferr
+			}
+			if stop {
+				clear(pendingByGen)
+				pendingCount = 0
+				return true, nil
+			}
+		}
+		pendingCount = 0
+		return false, nil
+	}
+
 	for primary.Valid() {
 		if primary.IsDeleted() {
 			primary.Next()
@@ -2059,7 +2071,8 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 			}
 		}
 
-		if baseOrd, inBase := lookupBaseOrdinal(id); inBase {
+		baseOrd, inBase := lookupBaseOrdinal(id)
+		if inBase {
 			seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
 			if baseRef, hasBaseRef := basePack.rowRefForOrdinal(baseOrd); hasBaseRef &&
 				baseRef.Generation > 0 && baseRef.PartID > 0 &&
@@ -2070,51 +2083,31 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 				primary.Next()
 				continue
 			}
-			vec, ok, vecErr := loadVectorForRef(id, ref)
-			if vecErr != nil {
-				return nil, false, true, vecErr
-			}
-			if !ok {
-				setLocalTombstone(baseOrd)
-				primary.Next()
-				continue
-			}
-			packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
-			if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
-				setLocalTombstone(baseOrd)
-				if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
-					overflowed = true
-					deltaEntries = nil
-					return nil, overflowed, true, nil
-				}
-				deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
-					id:  bytes.Clone(id),
-					vec: append([]float32(nil), vec...),
-				})
-			}
-			primary.Next()
-			continue
 		}
 
-		vec, ok, vecErr := loadVectorForRef(id, ref)
-		if vecErr != nil {
-			return nil, false, true, vecErr
-		}
-		if ok {
-			if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
-				overflowed = true
-				deltaEntries = nil
+		pendingByGen[ref.Generation] = append(pendingByGen[ref.Generation], pendingRehydrateRow{
+			id:      bytes.Clone(id),
+			ref:     ref,
+			baseOrd: baseOrd,
+			inBase:  inBase,
+		})
+		pendingCount++
+		if pendingCount >= maxPendingRehydrateRows {
+			stop, ferr := flushPending()
+			if ferr != nil {
+				return nil, false, true, ferr
+			}
+			if stop {
 				return nil, overflowed, true, nil
 			}
-			deltaEntries = append(deltaEntries, onlineVectorDeltaHydrationEntry{
-				id:  bytes.Clone(id),
-				vec: append([]float32(nil), vec...),
-			})
 		}
 		primary.Next()
 	}
 	if err := primary.Error(); err != nil {
 		return nil, false, true, err
+	}
+	if _, ferr := flushPending(); ferr != nil {
+		return nil, false, true, ferr
 	}
 	return deltaEntries, overflowed, true, nil
 }

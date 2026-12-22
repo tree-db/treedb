@@ -1112,7 +1112,7 @@ func (m *Manager) detachSegmentLocked(file *File) {
 		m.retiredCount--
 	}
 	delete(m.files, file.ID)
-	m.clearSealedMmapCooldownLocked(file.ID)
+	m.noteSealedMmapDetachedLocked(file)
 	file.producerDetached.Store(true)
 }
 

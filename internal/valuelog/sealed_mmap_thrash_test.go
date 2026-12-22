@@ -798,6 +798,45 @@ func TestSealedLazyMmap_PromoteReservationOwnerRetainsOutgoingMapping(t *testing
 	}
 }
 
+func TestSealedLazyMmap_DetachInvalidatesRetryAfterPreservesBlockedUntil(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	m, segs, clk := setupSealedThrashFixture(t, 3, 2, 4096, 1)
+	mapped, evicted, paced := segs[0], segs[1], segs[2]
+
+	// Map seg0, then record an eviction cooldown (blockedUntil) on seg1 and a
+	// pacing deadline (retryAfter) on seg2.
+	if _, err := mapped.file.ReadAppend(mapped.ptr, false, nil); err != nil {
+		t.Fatalf("map seg0: %v", err)
+	}
+	now := clk.now()
+	m.mu.Lock()
+	m.noteSealedMmapEvictedLocked(evicted.file, now, 1, 1<<30)
+	m.noteSealedMmapRateLimitedLocked(paced.file, now, 1, 1<<30, 5*time.Second)
+	m.mu.Unlock()
+
+	if !m.isSealedMmapEvictCooldownActive(evicted.file, now) {
+		t.Fatalf("expected evicted blockedUntil active")
+	}
+	if !m.isSealedMmapEvictCooldownActive(paced.file, now) {
+		t.Fatalf("expected paced retryAfter active")
+	}
+
+	// Detaching the mapped sealed segment frees same-class capacity: retryAfter
+	// must invalidate immediately while blockedUntil stays active.
+	m.mu.Lock()
+	m.noteSealedMmapDetachedLocked(mapped.file)
+	m.mu.Unlock()
+
+	if m.isSealedMmapEvictCooldownActive(paced.file, now) {
+		t.Fatalf("expected retryAfter invalidated after same-class mapped segment detached")
+	}
+	if !m.isSealedMmapEvictCooldownActive(evicted.file, now) {
+		t.Fatalf("expected blockedUntil preserved after sibling detached")
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")

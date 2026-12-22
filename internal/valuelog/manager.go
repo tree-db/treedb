@@ -55,6 +55,7 @@ const (
 type sealedMmapEvictCooldownEntry struct {
 	file         *File
 	blockedUntil time.Time
+	retryAfter   time.Time
 	cooldown     time.Duration
 	lastAdmit    time.Time
 	countCap     int64
@@ -94,6 +95,23 @@ func (b *sealedMmapEvictRateBucket) canConsume(now time.Time, n float64) bool {
 	}
 	b.refill(now)
 	return b.tokens >= n
+}
+
+func (b *sealedMmapEvictRateBucket) deficitWait(now time.Time, n float64) time.Duration {
+	b.refill(now)
+	deficit := n - b.tokens
+	if deficit <= 0 {
+		return 0
+	}
+	wait := time.Duration(math.Ceil((deficit / defaultSealedMmapEvictRefillPerSec) * float64(time.Second)))
+	const minWait = 10 * time.Millisecond
+	if wait < minWait {
+		return minWait
+	}
+	if wait > defaultSealedMmapEvictMaxCooldown {
+		return defaultSealedMmapEvictMaxCooldown
+	}
+	return wait
 }
 
 func (b *sealedMmapEvictRateBucket) consume(now time.Time, n float64) {
@@ -4442,7 +4460,31 @@ func (m *Manager) isSealedMmapEvictCooldownActive(f *File, now time.Time) bool {
 	if entry.countCap != countCap || entry.bytesCap != bytesCap {
 		return false
 	}
-	return now.Before(entry.blockedUntil)
+	return now.Before(entry.blockedUntil) || now.Before(entry.retryAfter)
+}
+
+func (m *Manager) noteSealedMmapRateLimitedLocked(f *File, now time.Time, countCap, bytesCap int64, wait time.Duration) {
+	if m == nil || f == nil || wait <= 0 {
+		return
+	}
+	m.sealedMmapEvictMu.Lock()
+	if m.sealedMmapEvictCooldowns == nil {
+		m.sealedMmapEvictCooldowns = make(map[uint32]sealedMmapEvictCooldownEntry)
+	}
+	entry := m.sealedMmapEvictCooldowns[f.ID]
+	if entry.file != f || entry.countCap != countCap || entry.bytesCap != bytesCap {
+		entry = sealedMmapEvictCooldownEntry{
+			file:     f,
+			countCap: countCap,
+			bytesCap: bytesCap,
+		}
+	}
+	if next := now.Add(wait); next.After(entry.retryAfter) {
+		entry.retryAfter = next
+	}
+	m.sealedMmapEvictCooldowns[f.ID] = entry
+	m.sealedMmapEvictCooldownEnabled.Store(true)
+	m.sealedMmapEvictMu.Unlock()
 }
 
 func (m *Manager) noteSealedMmapAdmittedLocked(f *File, now time.Time, countCap, bytesCap int64) {
@@ -4462,6 +4504,7 @@ func (m *Manager) noteSealedMmapAdmittedLocked(f *File, now time.Time, countCap,
 		}
 	}
 	entry.blockedUntil = time.Time{}
+	entry.retryAfter = time.Time{}
 	entry.lastAdmit = now
 	m.sealedMmapEvictCooldowns[f.ID] = entry
 	m.sealedMmapEvictCooldownEnabled.Store(true)
@@ -4718,9 +4761,26 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		return false, stillReason
 	}
 	bucket := &m.sealedMmapEvictBucket[bucketIdx]
-	if !bucket.canConsume(now, float64(needed)) {
+	recordRateLimit := func(need float64) (bool, sealedLazyMmapDenyReason) {
+		wait := bucket.deficitWait(now, need)
+		if wait <= 0 {
+			wait = time.Duration(math.Ceil(float64(time.Second) / defaultSealedMmapEvictRefillPerSec))
+		}
+		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
 		m.sealedMmapRateLimited.Add(1)
 		return false, sealedLazyMmapDenyNone
+	}
+	// When an admission fits within the burst cap, require all needed tokens up
+	// front to avoid wasted partial evictions. When it legitimately requires
+	// more than one full burst (e.g. a large value segment replacing many small
+	// ones), allow paced batches so retries make monotonic progress while
+	// keeping the live budget enforced before publishing the target.
+	if float64(needed) <= defaultSealedMmapEvictBurst {
+		if !bucket.canConsume(now, float64(needed)) {
+			return recordRateLimit(float64(needed))
+		}
+	} else if !bucket.canConsume(now, 1) {
+		return recordRateLimit(1)
 	}
 
 	for i := range candidates {
@@ -4730,8 +4790,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			return true, sealedLazyMmapDenyNone
 		}
 		if !bucket.canConsume(now, 1) {
-			m.sealedMmapRateLimited.Add(1)
-			return false, sealedLazyMmapDenyNone
+			return recordRateLimit(1)
 		}
 		victim := candidates[i].file
 		victimBytes := candidates[i].bytes

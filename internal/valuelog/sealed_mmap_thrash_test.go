@@ -311,6 +311,209 @@ func TestSealedLazyMmap_ReplacedHandleDoesNotInheritCooldown(t *testing.T) {
 	}
 }
 
+func TestSealedLazyMmap_AdmissionLargerThanBurstMakesPacedProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	dir := t.TempDir()
+	const (
+		smallCount = 64
+		smallBytes = 8 << 10 // ~8 KiB each
+		bigBytes   = 264 << 10
+	)
+	smallSegs := make([]struct {
+		id  uint32
+		ptr page.ValuePtr
+	}, smallCount)
+	var smallSize int64
+	for i := 0; i < smallCount; i++ {
+		id, err := EncodeFileID(0, uint32(i+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		path := SegmentPath(dir, id)
+		w, err := NewWriter(path, id)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		ptr, err := w.Append(0, nil, uint64(i+1), bytes.Repeat([]byte{'s'}, smallBytes))
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Append small %d: %v", i, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close small %d: %v", i, err)
+		}
+		if i == 0 {
+			mTmp, err := NewManager(dir)
+			if err != nil {
+				t.Fatalf("NewManager tmp: %v", err)
+			}
+			mTmp.mu.RLock()
+			smallSize = mTmp.files[id].SizeBestEffort()
+			mTmp.mu.RUnlock()
+			_ = mTmp.Close()
+		}
+		smallSegs[i].id = id
+		smallSegs[i].ptr = ptr
+	}
+
+	// Build a large segment strictly larger than 32*smallSize so admitting it
+	// requires 33 evictions (> defaultSealedMmapEvictBurst=32), while still
+	// fitting inside budget=64*smallSize.
+	bigID, err := EncodeFileID(0, smallCount+1)
+	if err != nil {
+		t.Fatalf("EncodeFileID big: %v", err)
+	}
+	bigPath := SegmentPath(dir, bigID)
+	wb, err := NewWriter(bigPath, bigID)
+	if err != nil {
+		t.Fatalf("NewWriter big: %v", err)
+	}
+	bigPayload := bytes.Repeat([]byte{'B'}, int(smallSize)*32+4096)
+	if len(bigPayload) < bigBytes {
+		bigPayload = bytes.Repeat([]byte{'B'}, bigBytes)
+	}
+	bigPtr, err := wb.Append(0, nil, 9999, bigPayload)
+	if err != nil {
+		_ = wb.Close()
+		t.Fatalf("Append big: %v", err)
+	}
+	if err := wb.Close(); err != nil {
+		t.Fatalf("Close big: %v", err)
+	}
+
+	prevSegs := MaxMappedSealedSegments
+	prevBytes := MaxMappedSealedBytes
+	budgetBytes := smallSize * smallCount
+	MaxMappedSealedSegments = smallCount
+	MaxMappedSealedBytes = budgetBytes
+	t.Cleanup(func() {
+		MaxMappedSealedSegments = prevSegs
+		MaxMappedSealedBytes = prevBytes
+	})
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	var bigSize int64
+	var bigFile *File
+	m.mu.RLock()
+	for _, s := range smallSegs {
+		f := m.files[s.id]
+		m.mu.RUnlock()
+		if _, err := f.ReadAppend(s.ptr, false, nil); err != nil {
+			t.Fatalf("map small %d: %v", s.id, err)
+		}
+		m.mu.RLock()
+	}
+	bigFile = m.files[bigID]
+	bigSize = bigFile.SizeBestEffort()
+	m.mu.RUnlock()
+
+	if bigSize <= smallSize*int64(defaultSealedMmapEvictBurst) || bigSize > budgetBytes {
+		t.Fatalf("fixture geometry wrong: smallSize=%d bigSize=%d budget=%d", smallSize, bigSize, budgetBytes)
+	}
+
+	// First attempt retires a paced batch of 32 victims without publishing bigFile.
+	if _, err := bigFile.ReadAppend(bigPtr, false, nil); err != nil {
+		t.Fatalf("first read big: %v", err)
+	}
+	ev1, _, _, rl1 := m.SealedMmapEvictionStats()
+	if ev1 != uint64(defaultSealedMmapEvictBurst) {
+		t.Fatalf("first batch evictions=%d, want %d", ev1, int(defaultSealedMmapEvictBurst))
+	}
+	if rl1 != 1 {
+		t.Fatalf("first batch rateLimited=%d, want 1", rl1)
+	}
+	if data, _ := bigFile.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("bigFile must not be published before budget allows")
+	}
+	_, _, _, sealedBytes1, _, _ := m.MmapResidencyStats()
+	if sealedBytes1 > uint64(budgetBytes) {
+		t.Fatalf("sealedBytes1=%d exceeded budget=%d", sealedBytes1, budgetBytes)
+	}
+
+	// Simulate refill of remaining needed tokens and retry deadline expiry.
+	neededMore := int((int64(sealedBytes1) + bigSize - budgetBytes + smallSize - 1) / smallSize)
+	if neededMore < 1 {
+		neededMore = 1
+	}
+	m.mu.Lock()
+	m.sealedMmapEvictBucket[0].lastRefill = time.Now().Add(-time.Duration(neededMore+1) * time.Second)
+	m.mu.Unlock()
+	m.sealedMmapEvictMu.Lock()
+	entry := m.sealedMmapEvictCooldowns[bigID]
+	entry.retryAfter = time.Now().Add(-time.Millisecond)
+	m.sealedMmapEvictCooldowns[bigID] = entry
+	m.sealedMmapEvictMu.Unlock()
+
+	if _, err := bigFile.ReadAppend(bigPtr, false, nil); err != nil {
+		t.Fatalf("second read big: %v", err)
+	}
+	if data, _ := bigFile.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected bigFile to be admitted after paced refill")
+	}
+	_, _, _, sealedBytes2, _, _ := m.MmapResidencyStats()
+	if sealedBytes2 > uint64(budgetBytes) {
+		t.Fatalf("sealedBytes2=%d exceeded budget=%d", sealedBytes2, budgetBytes)
+	}
+	if denied := m.SealedMapDeniedStats(); denied != 0 {
+		t.Fatalf("expected zero permanent denials, got %d", denied)
+	}
+}
+
+func TestSealedLazyMmap_RateLimitedTargetBacksOffPreLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	const (
+		numSegs = 40
+		capSegs = 4
+	)
+	m, segs := setupSealedThrashFixture(t, numSegs, 2, 4096, capSegs)
+
+	// Drain burst (segs 0..3 fill cap, 4..35 spend 32 tokens, 36 gets rate-limited).
+	for i := 0; i < 37; i++ {
+		if _, err := segs[i].file.ReadAppend(segs[i].ptr, false, nil); err != nil {
+			t.Fatalf("read seg %d: %v", i, err)
+		}
+	}
+	target := segs[36]
+	m.sealedMmapEvictMu.RLock()
+	entry := m.sealedMmapEvictCooldowns[target.file.ID]
+	m.sealedMmapEvictMu.RUnlock()
+	if entry.retryAfter.IsZero() || !entry.blockedUntil.IsZero() || entry.cooldown != 0 {
+		t.Fatalf("expected retryAfter-only pacing entry, got %+v", entry)
+	}
+
+	_, _, skipsBefore, rlBefore := m.SealedMmapEvictionStats()
+	for i := 0; i < 10; i++ {
+		if _, err := target.file.ReadAppend(target.ptr, false, nil); err != nil {
+			t.Fatalf("repeat read target: %v", err)
+		}
+	}
+	_, _, skipsAfter, rlAfter := m.SealedMmapEvictionStats()
+	if skipsAfter != skipsBefore+10 {
+		t.Fatalf("expected 10 pre-lock pacing skips, got %d (before=%d after=%d)", skipsAfter-skipsBefore, skipsBefore, skipsAfter)
+	}
+	if rlAfter != rlBefore {
+		t.Fatalf("expected no repeated rate-limit rescans during retryAfter, got rl %d -> %d", rlBefore, rlAfter)
+	}
+
+	// Raising the budget immediately bypasses retryAfter.
+	MaxMappedLeafSealedSegments = numSegs
+	if _, err := target.file.ReadAppend(target.ptr, false, nil); err != nil {
+		t.Fatalf("read target after budget raise: %v", err)
+	}
+	if data, _ := target.file.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected target admitted after budget raise")
+	}
+}
+
 func BenchmarkSealedLazyMmapScanExceedingCap(b *testing.B) {
 	if runtime.GOOS == "windows" {
 		b.Skip("mmap unsupported on windows")

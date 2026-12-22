@@ -4036,9 +4036,8 @@ func executeSelectInTx(
 	var staged []stagedRow
 	var memUsed int64
 	var scanned int64
-	rcLocking := lockMode != collections.RowLockModeNone && tx.Isolation() == collections.IsolationReadCommitted
 	stopAfter := 0
-	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked && !rcLocking {
+	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
 		off := plan.Offset
 		if off < 0 {
 			off = 0
@@ -4167,63 +4166,157 @@ func executeSelectInTx(
 	var outRows []query.Row
 	if lockMode != collections.RowLockModeNone {
 		if tx.Isolation() == collections.IsolationReadCommitted {
+			type rowLockPrev struct {
+				mode    collections.RowLockMode
+				hadLock bool
+			}
 			surviving := make([]stagedRow, 0, len(staged))
+			lockMeta := make(map[string]rowLockPrev, len(staged))
 			anyRefreshed := false
-			for _, sr := range staged {
-				prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
-				acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
-				if err != nil {
-					return nil, nil, err
-				}
-				if refreshed {
-					// Record snapshot advancement before skipping a deleted
-					// candidate (acquired=false, refreshed=true) so remaining
-					// staged rows are re-read and re-evaluated.
-					anyRefreshed = true
-				}
-				if !acquired {
-					continue
-				}
-				if refreshed || anyRefreshed {
-					// If this row conflicted (refreshed) or an earlier row in
-					// this scan already advanced tx's snapshot (anyRefreshed),
-					// re-evaluate against the latest committed row while
-					// holding this row's lock so no sibling staged row keeps
-					// stale values or a stale predicate result.
-					docBytes, exists := refreshedDoc, refreshedExists
-					if !refreshed {
-						var readErr error
-						docBytes, exists, readErr = tx.GetInto(sel.From.Name, sr.row.ID, nil)
-						if readErr != nil {
+			lockBatch := func(candidates []stagedRow) error {
+				for _, sr := range candidates {
+					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
+					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
+					if err != nil {
+						return err
+					}
+					if refreshed {
+						// Record snapshot advancement before skipping a deleted
+						// candidate (acquired=false, refreshed=true) so remaining
+						// staged rows are re-read and re-evaluated.
+						anyRefreshed = true
+					}
+					if !acquired {
+						continue
+					}
+					if refreshed || anyRefreshed {
+						// If this row conflicted (refreshed) or an earlier row in
+						// this scan already advanced tx's snapshot (anyRefreshed),
+						// re-evaluate against the latest committed row while
+						// holding this row's lock so no sibling staged row keeps
+						// stale values or a stale predicate result.
+						docBytes, exists := refreshedDoc, refreshedExists
+						if !refreshed {
+							var readErr error
+							docBytes, exists, readErr = tx.GetInto(sel.From.Name, sr.row.ID, nil)
+							if readErr != nil {
+								tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+								return readErr
+							}
+						}
+						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							return nil, nil, readErr
+							anyRefreshed = true
+							continue
+						}
+						arena.Reset()
+						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
+						if err != nil {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							return err
+						}
+						if !stillMatched {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							anyRefreshed = true
+							continue
+						}
+						sr.row = refreshedRow
+						sr.orderVals = refreshedOrderVals
+						anyRefreshed = true
+					}
+					lockMeta[string(sr.row.ID)] = rowLockPrev{mode: prevMode, hadLock: hadLock}
+					surviving = append(surviving, sr)
+					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
+						break
+					}
+				}
+				return nil
+			}
+
+			if err := lockBatch(staged); err != nil {
+				return nil, nil, err
+			}
+
+			// If stopAfter cut the initial scan short and refreshed candidates
+			// were dropped, refill incrementally strictly after the last
+			// candidate ID seen so uncontended LIMIT scans stay bounded while
+			// contended scans still satisfy LIMIT when later rows match.
+			if stopAfter > 0 && stoppedEarly && len(surviving) < start+plan.Limit {
+				lastID := append([]byte(nil), staged[len(staged)-1].row.ID...)
+				for len(surviving) < start+plan.Limit {
+					need := (start + plan.Limit) - len(surviving)
+					var refill []stagedRow
+					refillStoppedEarly := false
+					refillVisit := func(rec collections.DocumentRecord) (bool, error) {
+						if bytes.Compare(rec.ID, lastID) <= 0 {
+							return true, nil
+						}
+						scanned++
+						if scanned&255 == 0 {
+							if err := ctx.Err(); err != nil {
+								return false, err
+							}
+						}
+						arena.Reset()
+						row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
+						if err != nil {
+							return false, err
+						}
+						if !matched {
+							return true, nil
+						}
+						refill = append(refill, stagedRow{row: row, orderVals: orderVals})
+						if len(refill) >= need {
+							refillStoppedEarly = true
+							return false, nil
+						}
+						return true, nil
+					}
+					var refillTrunc bool
+					var refillErr error
+					if !sessionEval {
+						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, refillVisit)
+					} else {
+						var records []collections.DocumentRecord
+						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+							if err := ctx.Err(); err != nil {
+								return false, err
+							}
+							if bytes.Compare(rec.ID, lastID) <= 0 {
+								return true, nil
+							}
+							records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
+							return true, nil
+						})
+						if refillErr == nil {
+							for _, rec := range records {
+								more, vErr := refillVisit(rec)
+								if vErr != nil || !more {
+									refillErr = vErr
+									break
+								}
+							}
 						}
 					}
-					if !exists {
-						tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-						anyRefreshed = true
-						continue
+					if refillErr != nil {
+						return nil, nil, refillErr
 					}
-					arena.Reset()
-					refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
-					if err != nil {
-						tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+					if refillTrunc && !refillStoppedEarly && opts.MaxScanDocs > 0 {
+						return nil, nil, query.ErrScanLimitExceeded
+					}
+					if len(refill) == 0 {
+						break
+					}
+					lastID = append(lastID[:0], refill[len(refill)-1].row.ID...)
+					if err := lockBatch(refill); err != nil {
 						return nil, nil, err
 					}
-					if !stillMatched {
-						tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-						anyRefreshed = true
-						continue
+					if !refillStoppedEarly {
+						break
 					}
-					sr.row = refreshedRow
-					sr.orderVals = refreshedOrderVals
-					anyRefreshed = true
-				}
-				surviving = append(surviving, sr)
-				if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
-					break
 				}
 			}
+
 			if anyRefreshed {
 				surviving = applyDistinct(surviving)
 				applyOrderBy(surviving)
@@ -4238,6 +4331,19 @@ func executeSelectInTx(
 			outRows = make([]query.Row, len(surviving))
 			for i, sr := range surviving {
 				outRows[i] = sr.row
+			}
+			// Release any newly acquired locks (and lock-only read tracking)
+			// on candidates discarded by OFFSET, LIMIT, or DISTINCT after refresh.
+			if len(lockMeta) > len(outRows) {
+				kept := make(map[string]struct{}, len(outRows))
+				for _, r := range outRows {
+					kept[string(r.ID)] = struct{}{}
+				}
+				for idKey, pm := range lockMeta {
+					if _, ok := kept[idKey]; !ok {
+						tx.RestoreRowLock(sel.From.Name, []byte(idKey), pm.mode, pm.hadLock)
+					}
+				}
 			}
 		} else {
 			outRows = make([]query.Row, 0, len(staged))

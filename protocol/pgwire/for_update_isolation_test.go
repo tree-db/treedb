@@ -838,6 +838,77 @@ func TestPGWire_ForUpdate_BlockingWaitAndConflict(t *testing.T) {
 				t.Fatalf("s2 COMMIT after third-party update to rejected row 1: %v", res.err)
 			}
 		})
+
+		t.Run(v.name+"/order_by_limit_releases_discarded_locks_after_refresh", func(t *testing.T) {
+			env := startNativeTestServer(t, Config{})
+			s1 := dialPG(t, "tcp", env.addr, false)
+			defer s1.close()
+			s2 := dialPG(t, "tcp", env.addr, false)
+			defer s2.close()
+			s3 := dialPG(t, "tcp", env.addr, false)
+			defer s3.close()
+
+			for _, q := range []string{
+				v.createSQL,
+				v.insertRow(1, "pending", 10),
+				v.insertRow(2, "pending", 20),
+			} {
+				if res := s1.simpleQuery(q); res.err != nil {
+					t.Fatalf("setup %q: %v", q, res.err)
+				}
+			}
+
+			if res := s1.simpleQuery(`BEGIN`); res.err != nil {
+				t.Fatalf("s1 BEGIN: %v", res.err)
+			}
+			if res := s2.simpleQuery(`BEGIN ISOLATION LEVEL READ COMMITTED`); res.err != nil {
+				t.Fatalf("s2 BEGIN: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`SELECT id FROM jobs WHERE %s FOR UPDATE`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 FOR UPDATE: %v", res.err)
+			}
+			if res := s1.simpleQuery(fmt.Sprintf(`UPDATE jobs SET val = 99 WHERE %s`, v.idPred(1))); res.err != nil {
+				t.Fatalf("s1 UPDATE row 1: %v", res.err)
+			}
+
+			done := make(chan queryResult, 1)
+			go func() {
+				done <- s2.simpleQuery(`SELECT id, val FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE`)
+			}()
+
+			select {
+			case res := <-done:
+				t.Fatalf("s2 returned prematurely while s1 held lock: err=%v rows=%v", res.err, res.rows)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			if res := s1.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s1 COMMIT: %v", res.err)
+			}
+			select {
+			case res := <-done:
+				if res.err != nil {
+					t.Fatalf("s2 ORDER BY LIMIT 1 FOR UPDATE: unexpected err=%v", res.err)
+				}
+				if len(res.rows) != 1 || string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "99" {
+					t.Fatalf("s2 ORDER BY LIMIT 1 FOR UPDATE rows = %v, want [[1 99]]", res.rows)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for s2 to unblock after s1 commit")
+			}
+
+			// Verify S2 did not retain a lock on row 2 (discarded by LIMIT 1).
+			if res := s3.simpleQuery(`BEGIN`); res.err != nil {
+				t.Fatalf("s3 BEGIN: %v", res.err)
+			}
+			if res := s3.simpleQuery(fmt.Sprintf(`SELECT id FROM jobs WHERE %s FOR UPDATE NOWAIT`, v.idPred(2))); res.err != nil {
+				t.Fatalf("s3 FOR UPDATE NOWAIT row 2 failed (lock retained past LIMIT?): %v", res.err)
+			}
+			_ = s3.simpleQuery(`ROLLBACK`)
+			if res := s2.simpleQuery(`COMMIT`); res.err != nil {
+				t.Fatalf("s2 COMMIT: %v", res.err)
+			}
+		})
 	}
 }
 

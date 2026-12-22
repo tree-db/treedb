@@ -599,17 +599,30 @@ func TestSealedLazyMmap_ReservationLeaseExtendedAcrossLongRefill(t *testing.T) {
 	}
 
 	// Competing segment blocked by active reservation should record retryAfter
-	// so repeated attempts back off pre-lock.
-	_, _, skipsBefore, _ := m.SealedMmapEvictionStats()
+	// and must not spend refilled tokens while owner's reservation is active.
+	m.mu.Lock()
+	m.sealedMmapEvictBucket[1].tokens = 5
+	m.mu.Unlock()
+	evBeforeComp, _, skipsBefore, _ := m.SealedMmapEvictionStats()
 	if _, err := comp.file.ReadAppend(comp.ptr, false, nil); err != nil {
 		t.Fatalf("comp read 1: %v", err)
 	}
 	if _, err := comp.file.ReadAppend(comp.ptr, false, nil); err != nil {
 		t.Fatalf("comp read 2: %v", err)
 	}
-	_, _, skipsAfter, _ := m.SealedMmapEvictionStats()
+	evAfterComp, _, skipsAfter, _ := m.SealedMmapEvictionStats()
+	if evAfterComp != evBeforeComp {
+		t.Fatalf("comp evicted %d segment(s) and spent tokens while owner reservation was active", evAfterComp-evBeforeComp)
+	}
 	if skipsAfter != skipsBefore+1 {
 		t.Fatalf("expected second comp read to skip pre-lock via retryAfter, skips %d -> %d", skipsBefore, skipsAfter)
+	}
+	// Rotating outgoing writable segment must also honor the active reservation.
+	m.mu.Lock()
+	demoteAllowed := m.allowDemotedCurrentMmapLocked(segs[3].file, 0)
+	m.mu.Unlock()
+	if demoteAllowed {
+		t.Fatalf("expected allowDemotedCurrentMmapLocked to honor active reservation")
 	}
 }
 

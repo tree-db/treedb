@@ -4764,6 +4764,18 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		return false, sealedLazyMmapDenyNone
 	}
 
+	deferByReserve := func() (bool, sealedLazyMmapDenyReason) {
+		wait := defaultSealedMmapEvictCooldown
+		if rem := activeRes.expiresAt.Sub(now); rem > 0 && rem < wait {
+			wait = rem
+		}
+		const minWait = 10 * time.Millisecond
+		if wait < minWait {
+			wait = minWait
+		}
+		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
+		return false, sealedLazyMmapDenyNone
+	}
 	over, reason := wouldEvictOver(mappedSealed, mappedSealedBytes)
 	if !over {
 		if activeRes != nil && activeRes.target == target {
@@ -4771,6 +4783,12 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 		m.noteSealedMmapAdmittedLocked(target, now, int64(maxSegments), maxBytes)
 		return true, sealedLazyMmapDenyNone
+	}
+	// While a same-class paced admission holds a reservation, defer competing
+	// eviction-requiring admissions so they cannot consume refill tokens and
+	// starve the reservation owner.
+	if activeRes != nil && activeRes.target != target {
+		return deferByReserve()
 	}
 
 	type evictCandidate struct {
@@ -4832,22 +4850,7 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 			})
 		}
 	}
-	deferByReserve := func() (bool, sealedLazyMmapDenyReason) {
-		wait := defaultSealedMmapEvictCooldown
-		if rem := activeRes.expiresAt.Sub(now); rem > 0 && rem < wait {
-			wait = rem
-		}
-		const minWait = 10 * time.Millisecond
-		if wait < minWait {
-			wait = minWait
-		}
-		m.noteSealedMmapRateLimitedLocked(target, now, int64(maxSegments), maxBytes, wait)
-		return false, sealedLazyMmapDenyNone
-	}
 	if len(candidates) == 0 {
-		if activeRes != nil && activeRes.target != target {
-			return deferByReserve()
-		}
 		return false, reason
 	}
 	// Pick coldest sealed segment first; break hit-count ties by oldest
@@ -4884,9 +4887,6 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		needed++
 	}
 	if stillOver, stillReason := wouldEvictOver(simSegments, simBytes); stillOver {
-		if activeRes != nil && activeRes.target != target {
-			return deferByReserve()
-		}
 		return false, stillReason
 	}
 	bucket := &m.sealedMmapEvictBucket[bucketIdx]
@@ -4958,9 +4958,6 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		}
 	}
 	if over, reason = wouldEvictOver(mappedSealed, mappedSealedBytes); over {
-		if activeRes != nil && activeRes.target != target {
-			return deferByReserve()
-		}
 		return false, reason
 	}
 	if activeRes != nil && activeRes.target == target {
@@ -4977,15 +4974,21 @@ func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint
 	targetIsLeaf := isLeafLogFileID(target.ID)
 	maxSegments := MaxMappedSealedSegments
 	maxBytes := MaxMappedSealedBytes
+	bucketIdx := 0
 	if targetIsLeaf {
 		maxSegments = MaxMappedLeafSealedSegments
 		maxBytes = MaxMappedLeafSealedBytes
+		bucketIdx = 1
 	}
 	if maxSegments <= 0 {
 		return false
 	}
 	mappedSealed := 0
 	var mappedSealedBytes uint64
+	if activeRes := m.activeSealedMmapReserveLocked(bucketIdx, m.sealedMmapClockNow(), maxSegments, maxBytes); activeRes != nil && activeRes.target != target {
+		mappedSealed += activeRes.slots
+		mappedSealedBytes += activeRes.bytes
+	}
 	targetData, _ := target.mmapData.Load().([]byte)
 	targetMapped := len(targetData) > 0
 	for _, f := range m.files {

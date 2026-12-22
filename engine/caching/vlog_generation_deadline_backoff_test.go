@@ -837,3 +837,45 @@ func TestVlogGenerationRewriteDeadline_FollowUpCoalesceKeepsRetryPendingWhenGate
 		t.Fatal("expected coalesce retry to remain pending when maintenance pass was budget-gated")
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_AllowsGCAndLeafPackDuringStagedBackoff(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{DB: backend}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+
+	segs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 101, BytesTotal: 1024, BytesLive: 128, BytesStale: 896, StaleRatio: 0.875},
+	}
+	observedAt := time.Now().Add(-vlogGenerationRewriteStageConfirmDelay - time.Second).UnixNano()
+	if err := db.setVlogGenerationRewriteLedgerWithStage(segs, true, observedAt); err != nil {
+		t.Fatalf("seed staged ledger: %v", err)
+	}
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(time.Now().Add(time.Minute).UnixNano())
+	db.vlogGenerationLastGCUnixNano.Store(0)
+	db.vlogGenerationLastGCNoopUnixNano.Store(0)
+
+	db.maybeRunVlogGenerationMaintenance(true)
+
+	if got := db.vlogGenerationMaintenanceSkipStageGate.Load(); got != 0 {
+		t.Fatalf("expected staged gate bypassed during deadline backoff, got skip=%d", got)
+	}
+	if _, rwCalls := recorder.recordedRewrite(); rwCalls != 0 {
+		t.Fatalf("expected rewrite suppressed during deadline backoff, got=%d", rwCalls)
+	}
+	if _, gcCalls := recorder.recordedGC(); gcCalls == 0 {
+		t.Fatal("expected eligible GC to run during staged rewrite deadline backoff")
+	}
+	if stillStaged, _, err := db.currentVlogGenerationRewriteStage(); err != nil || !stillStaged {
+		t.Fatalf("expected staged rewrite preserved untouched during backoff, staged=%v err=%v", stillStaged, err)
+	}
+}

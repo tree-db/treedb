@@ -24289,12 +24289,7 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 					}
 					return false
 				}
-				// Keep retry pending until runVlogGenerationFollowUpCoalesce
-				// itself reaches a terminal outcome (never clear solely on
-				// slot acquisition). If admission collides past the retry
-				// window, hand off to checkpoint-kick so the active holder's
-				// release hook resumes it without stranding.
-				if !runCoalescePass() {
+				handOffCoalesce := func() {
 					if !db.closing.Load() &&
 						db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
 						!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
@@ -24303,6 +24298,14 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 							db.schedulePendingVlogGenerationCheckpointKick()
 						}
 					}
+				}
+				// Keep retry pending until runVlogGenerationFollowUpCoalesce
+				// itself reaches a terminal outcome (never clear solely on
+				// slot acquisition). If admission collides past the retry
+				// window or a pass returns early (e.g. checkpoint/budget gated),
+				// hand off to checkpoint-kick instead of stranding the flag.
+				if !runCoalescePass() {
+					handOffCoalesce()
 					return
 				}
 				if !db.closing.Load() &&
@@ -24310,16 +24313,11 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 					db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
 					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
 					if !runCoalescePass() {
-						if !db.closing.Load() &&
-							db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
-							!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-							db.queueVlogGenerationCheckpointKick(auto)
-							if !db.vlogGenerationMaintenanceActive.Load() {
-								db.schedulePendingVlogGenerationCheckpointKick()
-							}
-						}
+						handOffCoalesce()
+						return
 					}
 				}
+				handOffCoalesce()
 			}
 			return
 		}
@@ -25963,7 +25961,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 	}
 	ageBlockedDue := db.vlogGenerationRewriteAgeBlockedDue(now)
 	stageConfirmDue := db.vlogGenerationRewriteStageConfirmDue(now)
-	if stagePending {
+	if stagePending && !rewriteDeadlineBackoff {
 		if !stageConfirmDue {
 			// Once debt is staged, do not let generic periodic or checkpoint-kick
 			// passes spend long maintenance windows before the confirmation delay
@@ -28036,10 +28034,9 @@ planned:
 		}
 	}
 
-	// If rewrite debt is already staged or waiting on segment age, do not spend
-	// the active maintenance slot on generic periodic GC. Let the deferred
-	// rewrite confirmation/age retry get the next opportunity instead.
-	if !opts.bypassQuiet && !shouldRewrite && (stagePending || db.vlogGenerationRewriteAgeBlockedUntilNS.Load() > 0) {
+	// During rewrite deadline backoff, do not block unrelated leaf-pack or GC
+	// cleanup behind a staged or age-blocked rewrite that cannot run yet.
+	if !opts.bypassQuiet && !shouldRewrite && !rewriteDeadlineBackoff && (stagePending || db.vlogGenerationRewriteAgeBlockedUntilNS.Load() > 0) {
 		return
 	}
 

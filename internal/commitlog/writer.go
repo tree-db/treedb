@@ -1036,7 +1036,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	if err := w.commandBufferError(); err != nil {
 		return writerRotationOutcome{}, err
 	}
-	if w.dstFile != nil {
+	if w.world != nil {
 		return rotateWorldWriter(w, path, syncCurrent)
 	}
 	plan, err := w.fixedSuccessorSizePlan()

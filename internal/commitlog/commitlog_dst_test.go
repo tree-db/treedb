@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -224,6 +226,7 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		verified := h.Sometimes("acked batches verified under disk errors")
 		h.Host("wal", func(w *dst.World) {
 			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
 				h.Mark("init mkdir error")
@@ -262,7 +265,11 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 
 			got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath)
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				if h.FaultOn("disk.errors.read") && !errors.Is(readErr, ErrCorrupt) {
+				if errors.Is(readErr, os.ErrNotExist) {
+					h.Failf("commitlog file missing after %d acked batches: %v", len(acked), readErr)
+					return
+				}
+				if h.FaultOn("disk.errors.read") && errors.Is(readErr, syscall.EIO) {
 					h.Mark("transient read error on verify")
 					return
 				}
@@ -279,7 +286,7 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 					return
 				}
 			}
-			h.Mark("acked batches verified under disk errors")
+			verified()
 		})
 	})
 }
@@ -590,6 +597,7 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 func TestCommitLog_DST_RotateTo(t *testing.T) {
 	const seg2Path = "wal/commit-000002.log"
 	const seg3Path = "wal/commit-000003.log"
+	closedDir := t.TempDir()
 	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
 		h.Host("wal", func(w *dst.World) {
 			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
@@ -628,6 +636,11 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 				h.Failf("RotateToWithSync seg3: %v", err)
 				return
 			}
+			if !wr.dirSyncPending {
+				_ = wr.Close()
+				h.Failf("expected dirSyncPending=true after relaxed RotateToWithSync")
+				return
+			}
 			if err := wr.AppendBatch(b3.records); err != nil {
 				_ = wr.Close()
 				h.Failf("append b3: %v", err)
@@ -640,6 +653,18 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 			}
 			if err := wr.Close(); err != nil {
 				h.Failf("Close: %v", err)
+				return
+			}
+
+			// Regression check: rotating a closed World writer must fail closed
+			// without touching the host OS filesystem.
+			closedTarget := filepath.Join(closedDir, fmt.Sprintf("should-not-exist-%d.log", h.Seed()))
+			if err := wr.RotateTo(closedTarget); err == nil {
+				h.Failf("RotateTo after Close succeeded unexpectedly")
+				return
+			}
+			if _, statErr := os.Stat(closedTarget); !errors.Is(statErr, os.ErrNotExist) {
+				h.Failf("RotateTo after Close touched host FS: %v", statErr)
 				return
 			}
 

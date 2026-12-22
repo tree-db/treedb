@@ -36,23 +36,23 @@ func openWorldLogFile(w *dstWorld, path string, flags int) (dstFile, bool, error
 }
 
 func openWriterWithWorld(path string, opts Options) (*Writer, error) {
-	f, created, err := openWorldLogFile(opts.World, path, os.O_RDWR)
+	f, _, err := openWorldLogFile(opts.World, path, os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}
 	w := &Writer{
 		world:          opts.World,
 		dstFile:        f,
-		dirSyncPending: created,
+		dirSyncPending: true,
 	}
 	w.fileSink = writerFileSink{owner: w, dstFile: f}
-	if created {
-		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		w.dirSyncPending = false
+	// Always sync the parent directory on initial open, even when reopening an
+	// existing entry, so a retry after a failed dir-sync never drops durability.
+	if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
+	w.dirSyncPending = false
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -145,6 +145,9 @@ func worldFileName(f dstFile) string {
 }
 
 func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotationOutcome, error) {
+	if w.dstFile == nil {
+		return writerRotationOutcome{}, errors.New("commitlog: writer closed")
+	}
 	if err := w.Flush(); err != nil {
 		return writerRotationOutcome{}, err
 	}
@@ -163,7 +166,12 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	if err != nil {
 		return writerRotationOutcome{SuccessorMayBeVisible: !created}, err
 	}
-	if created {
+	// On synchronous rotation, always sync the successor parent directory even
+	// when reopening an existing entry (handles retries after failed dir-sync).
+	// On relaxed rotation (!syncCurrent), defer the directory sync to the next
+	// Sync/durable rotation via dirSyncPending.
+	dirSyncPending := !syncCurrent
+	if syncCurrent {
 		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
 			_ = successor.Close()
 			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
@@ -183,7 +191,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	w.fileSink.dstFile = successor
 	w.size = info.Size()
 	w.writtenFileBytes = 0
-	w.dirSyncPending = false
+	w.dirSyncPending = dirSyncPending
 	w.cleanEmptySynced = info.Size() == 0
 	w.streamStoreIDWritten = false
 	w.streamWrittenBytes = 0

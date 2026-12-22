@@ -1,0 +1,136 @@
+package db
+
+import (
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
+)
+
+func (db *DB) initValueLogSeqRecycler(layout storageLayout) {
+	if db == nil {
+		return
+	}
+	r := valuelog.NewSeqRecycler(valuelog.SeqRecyclerOptions{
+		Dirs:     []string{layout.valueVLogDir, layout.leafVLogDir},
+		RootDir:  db.dir,
+		Managers: []*valuelog.Manager{db.valueLogManager},
+		Sources: []valuelog.SeqOccupancySource{
+			db.collectLeafManifestOccupiedSeqs,
+		},
+	})
+	db.valueLogSeqRecycler = r
+}
+
+// ValueLogSeqRecycler returns the DB's per-lane deleted-seq recycler used to
+// avoid permanent 23-bit ErrSegmentIDRange exhaustion near maxSegmentSeq.
+func (db *DB) ValueLogSeqRecycler() *valuelog.SeqRecycler {
+	if db == nil {
+		return nil
+	}
+	return db.valueLogSeqRecycler
+}
+
+func (db *DB) collectLeafManifestOccupiedSeqs(lane uint32, dst map[uint32]struct{}) error {
+	if db == nil || lane != rewriteLeafLogLaneID {
+		return nil
+	}
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest
+	if manifest != nil {
+		manifest.collectAllFileIDs(lane, dst)
+	}
+	db.mu.RUnlock()
+
+	db.leafGenerationPendingMu.Lock()
+	for _, rawFileID := range db.leafGenerationPendingFileIDs {
+		if rawFileID == 0 {
+			continue
+		}
+		l, seq := valuelog.DecodeSegmentID(rawFileID)
+		if l == lane && seq > 0 {
+			dst[seq] = struct{}{}
+		}
+	}
+	for rawFileID := range db.recycledLeafRawFileIDs {
+		if rawFileID == 0 {
+			continue
+		}
+		l, seq := valuelog.DecodeSegmentID(rawFileID)
+		if l == lane && seq > 0 {
+			dst[seq] = struct{}{}
+		}
+	}
+	db.leafGenerationPendingMu.Unlock()
+	return nil
+}
+
+func (db *DB) noteRecycledLeafRawFileID(rawFileID uint32) {
+	if db == nil || rawFileID == 0 {
+		return
+	}
+	db.leafGenerationPendingMu.Lock()
+	if db.recycledLeafRawFileIDs == nil {
+		db.recycledLeafRawFileIDs = make(map[uint32]struct{}, 4)
+	}
+	db.recycledLeafRawFileIDs[rawFileID] = struct{}{}
+	db.leafGenerationPendingMu.Unlock()
+}
+
+func (db *DB) isRecycledLeafRawFileID(rawFileID uint32) bool {
+	if db == nil || rawFileID == 0 {
+		return false
+	}
+	db.leafGenerationPendingMu.Lock()
+	_, ok := db.recycledLeafRawFileIDs[rawFileID]
+	db.leafGenerationPendingMu.Unlock()
+	return ok
+}
+
+// NoteRecycledLeafLogFileID marks a recycled lane-255 fileID (either raw or
+// encoded ValueLogFileID) so leaf_generation_manifest staging allows
+// registering it even when seq <= current maxSeq.
+func (db *DB) NoteRecycledLeafLogFileID(fileID uint32) {
+	if db == nil || fileID == 0 {
+		return
+	}
+	rawFileID := page.ValueLogSegmentID(fileID)
+	l, seq := valuelog.DecodeSegmentID(rawFileID)
+	if l != rewriteLeafLogLaneID || seq == 0 {
+		return
+	}
+	db.noteRecycledLeafRawFileID(rawFileID)
+}
+
+func (db *DB) recycleRewriteLaneSeq(exhausted map[uint32]struct{}) (lane uint32, seq uint32, ok bool, err error) {
+	if db == nil || db.valueLogSeqRecycler == nil {
+		return 0, 0, false, nil
+	}
+	reserved := make(map[uint32]struct{}, 2)
+	reserved[rewriteLeafLogLaneID] = struct{}{}
+	reserved[SystemValueLogLaneID] = struct{}{}
+	if db.valueLogManager != nil {
+		for _, l := range db.valueLogManager.ReservedRewriteLanes() {
+			reserved[l] = struct{}{}
+		}
+	}
+	if db.indexOuterLeavesInValueLog {
+		reserved[rewriteLeafLogLaneID] = struct{}{}
+	}
+	for l := uint32(rewriteLeafLogLaneID - 1); ; l-- {
+		if _, skip := reserved[l]; !skip {
+			if _, alreadyExhausted := exhausted[l]; !alreadyExhausted || len(exhausted) > 0 {
+				// Try recycling even lanes that hit monotonic maxSegmentSeq.
+				candSeq, _, recErr := db.valueLogSeqRecycler.Reserve(l, db.valueLogSeqRecycler.MaxSeq())
+				if recErr == nil {
+					return l, candSeq, true, nil
+				}
+				if recErr != valuelog.ErrSegmentIDRange {
+					return 0, 0, false, recErr
+				}
+			}
+		}
+		if l == 0 {
+			break
+		}
+	}
+	return 0, 0, false, nil
+}

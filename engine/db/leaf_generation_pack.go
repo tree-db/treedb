@@ -1106,7 +1106,7 @@ func (db *DB) advanceLeafPageLogPastPackedSources(rawSourceIDs, createdRawFileID
 }
 
 func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, reserveRIDs func(int) (uint64, error)) (LeafPageLogSequenceReserver, *rewriteRIDAllocator, error) {
-	var seqAlloc LeafPageLogSequenceReserver = newLeafLogSeqAllocator(leafStartSeq)
+	var seqAlloc LeafPageLogSequenceReserver = newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.ValueLogSeqRecycler(), db.noteRecycledLeafRawFileID)
 	sharedRIDReserve := reserveRIDs
 	if db != nil && sharedRIDReserve == nil {
 		if reserver := db.currentValueLogRIDReserver(); reserver != nil {
@@ -1134,7 +1134,7 @@ func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, 
 			db.writeMu.RUnlock()
 			db.leafPackFallbackSeqMu.Lock()
 			if db.leafPackFallbackSeq == nil {
-				db.leafPackFallbackSeq = newLeafLogSeqAllocator(leafStartSeq)
+				db.leafPackFallbackSeq = newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.valueLogSeqRecycler, db.noteRecycledLeafRawFileID)
 			} else {
 				db.leafPackFallbackSeq.AdvanceAtLeast(leafStartSeq)
 			}

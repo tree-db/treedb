@@ -5889,6 +5889,9 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		writer.hideUnpublishedManager = db.valueLogManager
 	}
 	writer.laneOverflow = newRewriteLaneOverflowFunc(db.dir, db.valueLogManager, db.indexOuterLeavesInValueLog)
+	writer.laneRecycle = db.recycleRewriteLaneSeq
+	writer.seqRecycler = db.valueLogSeqRecycler
+	writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
 	writer.coldValueFrameCap = coldValueFrameCap
 	writer.cipher = db.frameCipher
 	if db.indexOuterLeavesInValueLog {
@@ -8540,6 +8543,9 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 	layout := resolveStorageLayout(opts.Dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, d.valueLogIdentityPins)
 	writer.laneOverflow = newRewriteLaneOverflowFunc(opts.Dir, d.valueLogManager, rewriteUsesLeafLog)
+	writer.laneRecycle = d.recycleRewriteLaneSeq
+	writer.seqRecycler = d.valueLogSeqRecycler
+	writer.onRecycledLeaf = d.noteRecycledLeafRawFileID
 	writer.cipher = d.frameCipher
 	writerCleanupAttempted := false
 	defer func() {
@@ -9104,6 +9110,9 @@ type rewriteWriter struct {
 	leafSeq          uint32
 	leafSeqAllocator LeafPageLogSequenceReserver
 	laneOverflow     func(exhausted map[uint32]struct{}) (lane uint32, startSeq uint32, ok bool, err error)
+	laneRecycle      func(exhausted map[uint32]struct{}) (lane uint32, seq uint32, ok bool, err error)
+	seqRecycler      *valuelog.SeqRecycler
+	onRecycledLeaf   func(rawFileID uint32)
 	exhaustedLanes   map[uint32]struct{}
 	nextRID          uint64
 	ridAlloc         *rewriteRIDAllocator
@@ -10399,9 +10408,37 @@ func (w *rewriteWriter) rotate() error {
 	}
 	nextLane := w.lane
 	nextSeq := w.seq + 1
-	var fileID uint32
-	var err error
+	var (
+		fileID              uint32
+		err                 error
+		reservedRecycleLane uint32
+		reservedRecycleSeq  uint32
+	)
+	defer func() {
+		if w.seqRecycler != nil && reservedRecycleSeq != 0 {
+			w.seqRecycler.Release(reservedRecycleLane, reservedRecycleSeq)
+		}
+	}()
 	for {
+		if w.seqRecycler != nil && w.laneRecycle != nil && w.seqRecycler.IsWrapped(nextLane) {
+			recLane, recSeq, recOK, recErr := w.laneRecycle(w.exhaustedLanes)
+			if recErr != nil {
+				return recErr
+			}
+			if !recOK || recSeq == 0 {
+				return valuelog.ErrSegmentIDRange
+			}
+			fileID, err = valuelog.EncodeFileID(recLane, recSeq)
+			if err != nil {
+				w.seqRecycler.Release(recLane, recSeq)
+				return err
+			}
+			reservedRecycleLane = recLane
+			reservedRecycleSeq = recSeq
+			nextLane = recLane
+			nextSeq = recSeq
+			break
+		}
 		if nextSeq == 0 {
 			err = valuelog.ErrSegmentIDRange
 		} else {
@@ -10410,22 +10447,53 @@ func (w *rewriteWriter) rotate() error {
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, valuelog.ErrSegmentIDRange) || w.laneOverflow == nil {
+		if !errors.Is(err, valuelog.ErrSegmentIDRange) || (w.laneOverflow == nil && w.laneRecycle == nil) {
 			return err
 		}
 		if w.exhaustedLanes == nil {
 			w.exhaustedLanes = make(map[uint32]struct{}, 2)
 		}
 		w.exhaustedLanes[nextLane] = struct{}{}
-		candLane, candStartSeq, ok, overflowErr := w.laneOverflow(w.exhaustedLanes)
-		if overflowErr != nil {
-			return overflowErr
+		var (
+			candLane     uint32
+			candStartSeq uint32
+			ok           bool
+			overflowErr  error
+		)
+		if w.laneOverflow != nil {
+			candLane, candStartSeq, ok, overflowErr = w.laneOverflow(w.exhaustedLanes)
+			if overflowErr != nil {
+				return overflowErr
+			}
+		}
+		if ok {
+			if _, alreadyExhausted := w.exhaustedLanes[candLane]; alreadyExhausted {
+				ok = false
+			}
 		}
 		if !ok {
-			return err
-		}
-		if _, alreadyExhausted := w.exhaustedLanes[candLane]; alreadyExhausted {
-			return err
+			if w.laneRecycle == nil {
+				return err
+			}
+			recLane, recSeq, recOK, recErr := w.laneRecycle(w.exhaustedLanes)
+			if recErr != nil {
+				return recErr
+			}
+			if !recOK || recSeq == 0 {
+				return err
+			}
+			fileID, err = valuelog.EncodeFileID(recLane, recSeq)
+			if err != nil {
+				if w.seqRecycler != nil {
+					w.seqRecycler.Release(recLane, recSeq)
+				}
+				return err
+			}
+			reservedRecycleLane = recLane
+			reservedRecycleSeq = recSeq
+			nextLane = recLane
+			nextSeq = recSeq
+			break
 		}
 		if candStartSeq == ^uint32(0) {
 			w.exhaustedLanes[candLane] = struct{}{}
@@ -10577,6 +10645,22 @@ func (w *rewriteWriter) nextLeafSeq() (uint32, error) {
 		return seq, nil
 	}
 	nextSeq := w.leafSeq + 1
+	if w.seqRecycler != nil && w.seqRecycler.ShouldRecycle(w.leafLane, w.leafSeq) {
+		recSeq, _, err := w.seqRecycler.Reserve(w.leafLane, w.leafSeq)
+		if err != nil {
+			if errors.Is(err, valuelog.ErrSegmentIDRange) {
+				return 0, fmt.Errorf("vlog-rewrite: leaf log sequence space exhausted")
+			}
+			return 0, err
+		}
+		if w.onRecycledLeaf != nil {
+			if rawID, encErr := valuelog.EncodeSegmentID(w.leafLane, recSeq); encErr == nil {
+				w.onRecycledLeaf(rawID)
+			}
+		}
+		w.leafSeq = recSeq
+		return recSeq, nil
+	}
 	if nextSeq <= w.leafSeq {
 		return 0, fmt.Errorf("vlog-rewrite: leaf log sequence space exhausted")
 	}
@@ -10603,6 +10687,11 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 	nextSeq, err := w.nextLeafSeq()
 	if err != nil {
 		return err
+	}
+	if releaser, ok := w.leafSeqAllocator.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
+		defer releaser.ReleaseLeafPageLogSequence(nextSeq)
+	} else if w.seqRecycler != nil {
+		defer w.seqRecycler.Release(w.leafLane, nextSeq)
 	}
 	fileID, err := valuelog.EncodeFileID(w.leafLane, nextSeq)
 	if err != nil {

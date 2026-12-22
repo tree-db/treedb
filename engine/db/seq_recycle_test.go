@@ -1,0 +1,204 @@
+package db
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
+)
+
+func TestLeafLogSeqAllocator_RecyclesSafelyAndSkipsManifestEntries(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir, IndexOuterLeavesInValueLog: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	// Simulate manifest referencing seq 1 (writable) and seq 2 (deleted, not yet pruned).
+	raw1, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.leafGenerationManifest = &leafGenerationManifest{
+		Version:             leafGenerationManifestVersion,
+		CurrentGenerationID: 2,
+		NextGenerationID:    3,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateDeleted, FileIDs: []uint32{raw2}, CreatedCommitSeq: 1, DeletedCommitSeq: 2, PublishedCommitSeq: 2},
+			{GenerationID: 2, State: leafGenerationStateWritable, FileIDs: []uint32{raw1}, CreatedCommitSeq: 3, PublishedCommitSeq: 3},
+		},
+	}
+	d.mu.Unlock()
+
+	// seq 3 exists on disk in leaf_vlog/.
+	seg3 := filepath.Join(layout.leafVLogDir, "value-l255-000003.log")
+	if err := os.WriteFile(seg3, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// seq 4 is hiddenUnpublished.
+	id4, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.valueLogManager.HideUnpublishedSegment(id4)
+	defer d.valueLogManager.UnhideUnpublishedSegment(id4)
+
+	// seq 5 is genuinely free; seq 6 is maxSeq/cursor.
+	r := d.ValueLogSeqRecycler()
+	r.SetBounds(6, 6)
+
+	alloc := newLeafLogSeqAllocatorWithRecycler(6, r, d.noteRecycledLeafRawFileID)
+	seq, err := alloc.ReserveLeafPageLogSequence(6)
+	if err != nil {
+		t.Fatalf("ReserveLeafPageLogSequence: %v", err)
+	}
+	if seq != 5 {
+		t.Fatalf("recycled leaf seq=%d want 5 (skipping manifest live=1, manifest deleted=2, disk=3, hidden=4, cur=6)", seq)
+	}
+
+	// Verify recycled raw fileID 5 is allowed by filterLeafGenerationRegistrableRawFileIDs
+	// even though 5 <= maxNonDeletedRecoveredSeq (fake high seq 6).
+	raw5, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg5 := filepath.Join(layout.leafVLogDir, "value-l255-000005.log")
+	if err := os.WriteFile(seg5, []byte("leaf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw6, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.RLock()
+	m := d.leafGenerationManifest.clone()
+	d.mu.RUnlock()
+	m.Generations[1].FileIDs = append(m.Generations[1].FileIDs, raw6)
+	registrable, err := d.filterLeafGenerationRegistrableRawFileIDs(m, []uint32{raw5})
+	if err != nil {
+		t.Fatalf("filterLeafGenerationRegistrableRawFileIDs: %v", err)
+	}
+	if len(registrable) != 1 || registrable[0] != raw5 {
+		t.Fatalf("registrable=%v want [%d]", registrable, raw5)
+	}
+	// A non-recycled stale fileID below maxSeq (e.g. raw7=4 not marked recycled) is still rejected.
+	raw4 := page.ValueLogSegmentID(id4)
+	seg4 := filepath.Join(layout.leafVLogDir, "value-l255-000004.log")
+	if err := os.WriteFile(seg4, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleRegistrable, err := d.filterLeafGenerationRegistrableRawFileIDs(m, []uint32{raw4})
+	if err != nil {
+		t.Fatalf("filterLeafGenerationRegistrableRawFileIDs stale: %v", err)
+	}
+	if len(staleRegistrable) != 0 {
+		t.Fatalf("expected non-recycled stale fileID rejected, got %v", staleRegistrable)
+	}
+
+	// Exhaustion: seq 5 is now on disk + in recycled set, so no free IDs remain.
+	alloc.ReleaseLeafPageLogSequence(seq)
+	if _, err := alloc.ReserveLeafPageLogSequence(6); err == nil || !strings.Contains(err.Error(), "sequence space exhausted") {
+		t.Fatalf("expected sequence space exhausted, got %v", err)
+	}
+}
+
+func TestRewriteWriter_RecyclesHoleWhenAllLanesExhaustedAndReopens(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	layout := resolveStorageLayout(dir)
+	r := d.ValueLogSeqRecycler()
+	// Use a small maxSeq=4 and point lane 253 at seq=4 with seq=2 free (1, 3, 4 on disk).
+	r.SetBounds(4, 4)
+	const targetLane = uint32(253)
+	for _, seq := range []uint32{1, 3, 4} {
+		p := filepath.Join(layout.valueVLogDir, "value-l253-00000"+string(rune('0'+seq))+".log")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := newRewriteWriter(layout.valueVLogDir, targetLane, valuelog.MaxSegmentSeq, 1<<20, d.valueLogIdentityPins)
+	w.seqRecycler = r
+	w.laneRecycle = func(map[uint32]struct{}) (uint32, uint32, bool, error) {
+		seq, _, err := r.Reserve(targetLane, 4)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		return targetLane, seq, true, nil
+	}
+	w.laneOverflow = func(map[uint32]struct{}) (uint32, uint32, bool, error) {
+		return 0, 0, false, nil
+	}
+
+	wantPayload := bytes.Repeat([]byte("R"), 128)
+	ptr, err := w.appendRawUnencodedValue(9001, wantPayload)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("appendRawUnencodedValue: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Flush: %v", err)
+	}
+	lane, seq := valuelog.DecodeFileID(ptr.FileID)
+	if lane != targetLane || seq != 2 {
+		_ = w.Close()
+		t.Fatalf("recycled ptr lane/seq=(%d,%d), want (253,2)", lane, seq)
+	}
+	// With {1, 2, 3, 4} now all on disk and lane 253 marked wrapped, rotating again
+	// must NOT blindly try 2+1=3 and must fail closed with ErrSegmentIDRange.
+	if err := w.rotate(); err == nil {
+		_ = w.Close()
+		t.Fatalf("expected ErrSegmentIDRange when all seqs 1..4 occupied after wrap, got nil (lane=%d seq=%d)", w.lane, w.seq)
+	}
+	// Remove placeholder empty files so reopen sees only valid segments.
+	for _, s := range []string{"1", "3", "4"} {
+		_ = os.Remove(filepath.Join(layout.valueVLogDir, "value-l253-00000"+s+".log"))
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("writer.Close: %v", err)
+	}
+	seg2Path := valuelog.SegmentPath(layout.valueVLogDir, ptr.FileID)
+	if err := d.valueLogManager.RegisterSegment(seg2Path, ptr.FileID); err != nil {
+		t.Fatalf("RegisterSegment: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("recycled-key"), ptr); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatal(err)
+	}
+	closeNoErr(t, b)
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d2, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	got, err := d2.Get([]byte("recycled-key"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !bytes.Equal(got, wantPayload) {
+		t.Fatalf("payload mismatch after reopen")
+	}
+}

@@ -36,6 +36,7 @@ type lane struct {
 	vlog                           valueWriter
 	vlogPath                       string
 	vlogSeq                        int
+	vlogSeqAtomic                  atomic.Int32
 	vlogRetainedPath               string
 	vlogModeWriter                 valueWriter
 	vlogModeSet                    bool
@@ -161,6 +162,15 @@ func commitLogName(laneID, seq int) string {
 
 func valueLogName(laneID, seq int) string {
 	return fmt.Sprintf("value-l%d-%06d.log", laneID, seq)
+}
+
+func (l *lane) setVlogSeq(seq int) {
+	l.vlogSeq = seq
+	l.vlogSeqAtomic.Store(int32(seq))
+}
+
+func (l *lane) loadVlogSeqAtomic() int {
+	return int(l.vlogSeqAtomic.Load())
 }
 
 func (l *lane) pinInFlightValueLogFileID(fileID uint32) {

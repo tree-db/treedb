@@ -170,6 +170,8 @@ type DB struct {
 	leafGenerationPendingFileIDs      []uint32
 	leafGenerationPendingSet          map[uint32]struct{}
 	leafGenerationPendingCommitSeq    map[uint32]uint64
+	recycledLeafRawFileIDs            map[uint32]struct{}
+	valueLogSeqRecycler               *valuelog.SeqRecycler
 	leafSegmentObserverMu             sync.Mutex
 	leafSegmentObserverActive         bool
 	leafSegmentObserverIDs            []uint32
@@ -3654,6 +3656,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		)
 	})
 	db.initializeLeafGenerationManifestStore(layout.leafVLogDir, valueLogIdentityPins)
+	db.initValueLogSeqRecycler(layout)
 	db.ghostManager.start(db)
 	db.idx.Store(gen)
 	gen.startupConstructed = true

@@ -1348,7 +1348,9 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer := newRewriteWriter(layout.valueVLogDir, 0, maxLane0Seq, maxSegmentBytes, db.valueLogIdentityPins)
 	writer.cipher = db.frameCipher
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
-	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
+	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocatorWithRecycler(leafStartSeq, db.valueLogSeqRecycler, db.noteRecycledLeafRawFileID))
+	writer.laneRecycle = db.recycleRewriteLaneSeq
+	writer.seqRecycler = db.valueLogSeqRecycler
 	replayDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
 	writer.blockCompression = replayDec.Enabled
 	if db.valueLogCompressionGoal == CompressionGoalAuto {

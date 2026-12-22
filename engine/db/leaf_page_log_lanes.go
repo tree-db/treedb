@@ -29,11 +29,22 @@ type leafPageLogRIDAllocatorProvider interface {
 }
 
 type leafLogSeqAllocator struct {
-	next atomic.Uint32
+	next       atomic.Uint32
+	recycler   *valuelog.SeqRecycler
+	onRecycled func(rawFileID uint32)
 }
 
 func newLeafLogSeqAllocator(start uint32) *leafLogSeqAllocator {
 	a := &leafLogSeqAllocator{}
+	a.next.Store(start)
+	return a
+}
+
+func newLeafLogSeqAllocatorWithRecycler(start uint32, recycler *valuelog.SeqRecycler, onRecycled func(rawFileID uint32)) *leafLogSeqAllocator {
+	a := &leafLogSeqAllocator{
+		recycler:   recycler,
+		onRecycled: onRecycled,
+	}
 	a.next.Store(start)
 	return a
 }
@@ -52,6 +63,20 @@ func (a *leafLogSeqAllocator) ReserveLeafPageLogSequence(floor uint32) (uint32, 
 		if floor > base {
 			base = floor
 		}
+		if a.recycler != nil && a.recycler.ShouldRecycle(rewriteLeafLogLaneID, base) {
+			recycled, _, err := a.recycler.Reserve(rewriteLeafLogLaneID, base)
+			if err != nil {
+				if errors.Is(err, valuelog.ErrSegmentIDRange) {
+					return 0, fmt.Errorf("leaf log sequence space exhausted")
+				}
+				return 0, err
+			}
+			rawID, encodeErr := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, recycled)
+			if encodeErr == nil && a.onRecycled != nil {
+				a.onRecycled(rawID)
+			}
+			return recycled, nil
+		}
 		next := base + 1
 		if next <= base {
 			return 0, fmt.Errorf("leaf log sequence space exhausted")
@@ -66,6 +91,13 @@ func (a *leafLogSeqAllocator) ReserveLeafPageLogSequence(floor uint32) (uint32, 
 			return next, nil
 		}
 	}
+}
+
+func (a *leafLogSeqAllocator) ReleaseLeafPageLogSequence(seq uint32) {
+	if a == nil || a.recycler == nil || seq == 0 {
+		return
+	}
+	a.recycler.Release(rewriteLeafLogLaneID, seq)
 }
 
 func (a *leafLogSeqAllocator) AdvanceAtLeast(seq uint32) {

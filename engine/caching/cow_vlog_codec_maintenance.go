@@ -504,7 +504,7 @@ func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, ca
 		}
 		l.vlogMu.Lock()
 		if l.vlogPath != cand.expectedPath || l.vlogSeq != cand.expectedSeq ||
-			(cand.isSharedUnopened && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
+			(cand.isSharedUnopened && !db.nativeRootValueLogSeqWrapped.Load() && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
 			l.vlogMu.Unlock()
 			return nil
 		}

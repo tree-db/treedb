@@ -11143,6 +11143,8 @@ type DB struct {
 	vlogGenerationRewriteDeadlineWakeUntilNS                     atomic.Int64
 	vlogGenerationRewriteDeadlineWakePendingUntilNS              atomic.Int64
 	vlogGenerationRewriteDeadlineWakeAutomatic                   atomic.Bool
+	vlogGenerationFollowUpCoalesceDeadlineShrunk                 atomic.Bool
+	vlogGenerationFollowUpCoalesceRetryPending                   atomic.Bool
 	vlogGenerationRewriteQueuePruneRuns                          atomic.Uint64
 	vlogGenerationRewriteQueuePruneIDs                           atomic.Uint64
 	vlogGenerationGCSegmentsDeleted                              atomic.Uint64
@@ -23391,7 +23393,10 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	if !vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, followPlan.SourceFileIDs) {
 		return nil
 	}
-	const maxFollowUpCoalesceSegments = 4
+	maxFollowUpCoalesceSegments := 4
+	if db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
+		maxFollowUpCoalesceSegments = 2
+	}
 	followIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(
 		followPlan.SelectedSegments,
 		db.vlogGenerationRewriteHistory,
@@ -23461,10 +23466,13 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	if execErr != nil {
 		db.debugVlogMaintf("rewrite_followup_coalesce_err err=%v", execErr)
 		if errors.Is(execErr, context.DeadlineExceeded) {
+			db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Store(true)
+			db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
 			db.recordVlogGenerationRewriteDeadlineAndWake(false, opts.automatic)
 		}
 		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
 	}
+	db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Store(false)
 	db.resetVlogGenerationRewriteDeadlineBackoff()
 	db.debugVlogMaintf("rewrite_followup_coalesce_done confirmed=%v records=%d unref=%v aborted=%t", confirmed, followStats.RecordsCopied, followStats.SourceFileIDsUnreferenced, followStats.SegmentCountReductionAborted)
 	if followStats.RecordsCopied > 0 {
@@ -24227,7 +24235,19 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 			}
 			return
 		}
+		if db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
+			db.scheduleDueVlogGenerationDeferredMaintenance(auto)
+			return
+		}
 		if len(rewriteQueue) == 0 {
+			if db.vlogGenerationFollowUpCoalesceRetryPending.Swap(false) {
+				db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+					bypassQuiet:           true,
+					skipRetainedPruneWait: true,
+					skipCheckpoint:        auto,
+					automatic:             auto,
+				})
+			}
 			return
 		}
 		db.startVlogGenerationRewriteQueueMaintenance(vlogGenerationMaintenanceOptions{
@@ -25855,6 +25875,19 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 	}
 	rewriteQueueFollowupBlocked := len(rewriteQueue) > 0 && !stagePending && db.vlogGenerationRewriteQueueFollowupBlockedActive(now)
 	rewriteDeadlineBackoff := !opts.deferredVectorFinalize && db.vlogGenerationRewriteDeadlineBackoffActive(now)
+	if rewriteDeadlineBackoff {
+		if backoffUntil := db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load(); backoffUntil > 0 {
+			for {
+				ageUntil := db.vlogGenerationRewriteAgeBlockedUntilNS.Load()
+				if ageUntil <= 0 || ageUntil >= backoffUntil {
+					break
+				}
+				if db.vlogGenerationRewriteAgeBlockedUntilNS.CompareAndSwap(ageUntil, backoffUntil) {
+					break
+				}
+			}
+		}
+	}
 	ageBlockedDue := db.vlogGenerationRewriteAgeBlockedDue(now)
 	stageConfirmDue := db.vlogGenerationRewriteStageConfirmDue(now)
 	if stagePending {

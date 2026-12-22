@@ -619,3 +619,116 @@ func TestVlogGenerationRewriteDeadline_StaleWakeDoesNotOverwriteNewer(t *testing
 	close(db.closeCh)
 	db.wg.Wait()
 }
+
+func TestVlogGenerationRewriteDeadline_DefersAgeBlockedDueUntilBackoffExpires(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{DB: backend}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+
+	backoffUntil := time.Now().Add(time.Minute).UnixNano()
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(backoffUntil)
+	db.setVlogGenerationRewriteAgeBlockedUntil(time.Now().Add(-time.Second), true)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		debugSource:    "rewrite_age_blocked_exit",
+	})
+	if db.vlogGenerationRewriteAgeBlockedDue(time.Now()) {
+		t.Fatal("expected age-blocked retry deferred until deadline backoff expires")
+	}
+	if got := db.vlogGenerationRewriteAgeBlockedUntilNS.Load(); got != backoffUntil {
+		t.Fatalf("ageBlockedUntil=%d want backoffUntil=%d", got, backoffUntil)
+	}
+}
+
+func TestVlogGenerationRewriteDeadline_FollowUpCoalesceShrinksAndWakes(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	planSegs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 81, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+		{FileID: 82, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+		{FileID: 83, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+		{FileID: 84, BytesTotal: 128, BytesLive: 128, CoalesceOnly: true},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{81, 82, 83, 84},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 512,
+		},
+		rewriteErr: context.DeadlineExceeded,
+	}
+	spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	db.valueLogRewriteMinSegmentAge = 0
+	opts := vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true}
+
+	// Pass 1 confirms 4 segments; pass 2 times out and shrinks coalesce cap 4 -> 2 + sets retry pending.
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err != nil {
+		t.Fatalf("confirm pass: %v", err)
+	}
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err == nil {
+		t.Fatal("expected deadline error from follow-up coalesce")
+	}
+	if !db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
+		t.Fatal("expected coalesce deadline shrunk flag set")
+	}
+	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+		t.Fatal("expected coalesce retry pending flag set")
+	}
+
+	// Primary rewrite reset must NOT clear the coalesce-specific shrink flag.
+	db.resetVlogGenerationRewriteDeadlineBackoff()
+	if !db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
+		t.Fatal("primary rewrite reset must not clear coalesce-specific deadline cap")
+	}
+
+	// Confirm + execute again with success; selection must be capped at 2 segments and clear the flag.
+	recorder.mu.Lock()
+	recorder.rewriteErr = nil
+	recorder.rewriteResponse = backenddb.ValueLogRewriteStats{RecordsCopied: 2}
+	recorder.mu.Unlock()
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err != nil {
+		t.Fatalf("re-confirm pass: %v", err)
+	}
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err != nil {
+		t.Fatalf("shrunk exec pass: %v", err)
+	}
+	rewrites := recorder.recordedRewrites()
+	if len(rewrites) != 2 {
+		t.Fatalf("rewrite calls=%d want=2", len(rewrites))
+	}
+	if got := len(rewrites[1].SourceFileIDs); got != 2 {
+		t.Fatalf("shrunk follow-up coalesce SourceFileIDs=%d want=2 (%v)", got, rewrites[1].SourceFileIDs)
+	}
+	if db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
+		t.Fatal("expected coalesce deadline shrunk flag cleared after successful coalesce")
+	}
+}

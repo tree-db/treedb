@@ -23369,6 +23369,20 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		return nil
 	}
 	followPlan, planErr := planner.ValueLogRewritePlan(planCtx, followPlanOpts)
+	if planErr == nil && len(followPlan.SelectedSegments) < 2 &&
+		remainingBudget > 0 && (followPlanOpts.MaxSourceBytes > 0 || followPlanOpts.MaxCopiedBytes > 0) &&
+		planCtx.Err() == nil {
+		// Distinguish budget-limited planning from genuinely absent work before
+		// clearing saved peer/retry state.
+		unboundedOpts := followPlanOpts
+		unboundedOpts.MaxSourceBytes = 0
+		unboundedOpts.MaxCopiedBytes = 0
+		unboundedPlan, unboundedErr := planner.ValueLogRewritePlan(planCtx, unboundedOpts)
+		if unboundedErr != nil || len(unboundedPlan.SelectedSegments) >= 2 {
+			planCancel()
+			return nil
+		}
+	}
 	planCancel()
 	if planErr != nil {
 		if isVlogGenerationPlannerCancellationBenign(planErr, opts) {
@@ -25346,6 +25360,17 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 	if !db.vlogGenerationRewriteQueueRunning.CompareAndSwap(false, true) {
 		return
 	}
+	waitForCheckpointDone := func() bool {
+		if !db.checkpointing.Load() || db.checkpointCond == nil {
+			return !db.closing.Load()
+		}
+		db.checkpointMu.Lock()
+		for db.checkpointing.Load() && !db.closing.Load() {
+			db.checkpointCond.Wait()
+		}
+		db.checkpointMu.Unlock()
+		return !db.closing.Load()
+	}
 	db.wg.Add(1)
 	go func() {
 		defer db.wg.Done()
@@ -25377,7 +25402,10 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 			}
 			if db.checkpointing.Load() {
 				db.queueVlogGenerationRewriteQueue(automatic)
-				return
+				if !waitForCheckpointDone() {
+					return
+				}
+				continue
 			}
 			runOpts := opts.withPendingMode(automatic)
 			rewriteQueue, _, qerr := db.currentVlogGenerationRewriteEligible(time.Now())
@@ -25387,7 +25415,9 @@ func (db *DB) startVlogGenerationRewriteQueueMaintenance(opts vlogGenerationMain
 			}
 			db.runVlogGenerationMaintenanceRetries(runOpts, vlogGenerationDeferredRetryWindow, true)
 			if db.checkpointing.Load() {
-				return
+				if !waitForCheckpointDone() {
+					return
+				}
 			}
 		}
 	}()

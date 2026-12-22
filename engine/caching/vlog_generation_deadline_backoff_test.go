@@ -951,4 +951,80 @@ func TestVlogGenerationRewriteDeadline_FollowUpCoalesceBudgetDeferralPreservesRe
 	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
 		t.Fatal("expected retry intent preserved when coalesce pair exceeds remainingBudget")
 	}
+
+	// Also verify when the planner itself omits the pair under byte caps.
+	recorder.mu.Lock()
+	recorder.planFn = func(opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+		if opts.MaxSourceBytes > 0 || opts.MaxCopiedBytes > 0 {
+			return backenddb.ValueLogRewritePlan{}, nil
+		}
+		return backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{111, 112},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 1024,
+		}, nil
+	}
+	recorder.mu.Unlock()
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true}, 0, 256, 0, nil); err != nil {
+		t.Fatalf("budget-limited plan coalesce: %v", err)
+	}
+	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+		t.Fatal("expected retry intent preserved when planner omitted coalesce pair due to byte caps")
+	}
+}
+
+func TestVlogGenerationRewriteDeadline_QueueWorkerResumesAfterCheckpoint(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{121, 122},
+			SelectedBytesLive: 128,
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue([]uint32{121, 122}); err != nil {
+		t.Fatalf("seed queue: %v", err)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.checkpointing.Store(true)
+
+	db.startVlogGenerationRewriteQueueMaintenance(vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		automatic:             true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	time.Sleep(40 * time.Millisecond)
+	if _, calls := recorder.recordedRewrite(); calls != 0 {
+		t.Fatalf("expected rewrite blocked during checkpoint, got=%d", calls)
+	}
+
+	db.checkpointMu.Lock()
+	db.checkpointing.Store(false)
+	db.checkpointCond.Broadcast()
+	db.checkpointMu.Unlock()
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		if _, calls := recorder.recordedRewrite(); calls >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("queue worker did not resume after checkpoint broadcast")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

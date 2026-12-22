@@ -410,9 +410,7 @@ func (db *DB) privateCOWLeafPackPolicyForDebtMode(sealedGenerations int, sealedB
 				(!indexVacuumPriority &&
 					(lastSkipReason == "plan_admission:no_candidates" ||
 						lastSkipReason == "plan_admission:too_few_generations")) ||
-				lastSkipReason == "write_burst" ||
-				lastSkipReason == "foreground_iterators" ||
-				lastSkipReason == "queue_pressure" ||
+				isPrivateCOWLeafPackAdmissionSkipReason(lastSkipReason) ||
 				(timeoutShift > 0 && strings.Contains(lastSkipReason, context.DeadlineExceeded.Error()))
 		}
 	}
@@ -1143,13 +1141,15 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				rem = 0
 			}
 			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(rem)
-		} else if !packTimedOut {
+		} else if !packTimedOut && adaptiveDebtBackoff {
 			// Selection rejected the plan (e.g. oversized candidate or below
 			// threshold); clear the emergency pack override so unselectable
-			// debt cannot permanently bypass foreground admission.
+			// debt cannot permanently bypass foreground admission. Only
+			// periodic slices clear this estimate because clean checkpoints
+			// disable codec-upgrade planning.
 			db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
 		}
-	} else if !packTimedOut {
+	} else if !packTimedOut && adaptiveDebtBackoff {
 		db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
 	}
 	if !stats.Ran {

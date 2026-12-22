@@ -351,6 +351,7 @@ func TestPrivateCOWLeafPackCheckpointNoCandidatesDoesNotSlowPeriodicEmergency(t 
 	base.overrideDebt = true
 	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
 	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(privateCOWLeafPackEmergencyDebtBytes)
 	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
@@ -364,6 +365,9 @@ func TestPrivateCOWLeafPackCheckpointNoCandidatesDoesNotSlowPeriodicEmergency(t 
 	if err != nil || backend.packCalls != 1 {
 		t.Fatalf("checkpoint no-candidates pack failed: err=%v calls=%d", err, backend.packCalls)
 	}
+	if got := cache.vlogGenerationLeafPackLastPlanReclaimBytes.Load(); got != privateCOWLeafPackEmergencyDebtBytes {
+		t.Fatalf("checkpoint no-candidates cleared periodic reclaim-byte estimate: got %d, want %d", got, privateCOWLeafPackEmergencyDebtBytes)
+	}
 	if got := atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason); got != "" {
 		t.Fatalf("checkpoint no-candidates polluted periodic skip reason: got %q, want empty", got)
 	}
@@ -371,14 +375,24 @@ func TestPrivateCOWLeafPackCheckpointNoCandidatesDoesNotSlowPeriodicEmergency(t 
 		t.Fatalf("checkpoint no-candidates polluted periodic outcome: got %d, want %d", got, privateCOWLeafPackOutcomeUnknown)
 	}
 
+	// Simulate an intervening cooldown tick writing index_vacuum_priority into
+	// skip telemetry inside the 3s window.
+	_ = cache.maybeRunPeriodicVlogGenerationMaintenance(false)
+	if backend.packCalls != 1 {
+		t.Fatalf("cooldown tick ran pack early: calls=%d", backend.packCalls)
+	}
+	if got := atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason); got != "index_vacuum_priority" {
+		t.Fatalf("cooldown skip reason = %q, want %q", got, "index_vacuum_priority")
+	}
+
 	// After the 3s debt interval (well before 30s), periodic emergency pack
-	// must still be eligible under index_vacuum_priority.
+	// must still be eligible under index_vacuum_priority despite the cooldown tick.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
 	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok || reason != "" {
-		t.Fatalf("periodic emergency preflight slowed by checkpoint no-op: (%v, %q)", ok, reason)
+		t.Fatalf("periodic emergency preflight slowed by checkpoint no-op + cooldown tick: (%v, %q)", ok, reason)
 	}
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.packCalls != 2 {
-		t.Fatalf("periodic emergency slice slowed by checkpoint no-op: attempted=%v err=%v calls=%d",
+		t.Fatalf("periodic emergency slice slowed by checkpoint no-op + cooldown tick: attempted=%v err=%v calls=%d",
 			attempted, err, backend.packCalls)
 	}
 }

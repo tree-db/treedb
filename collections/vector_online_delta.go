@@ -1545,31 +1545,30 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 	}()
 
 	for attempt := 0; attempt < maxHydrationRetries; attempt++ {
-		if attempt == 0 && initialSnap != nil {
-			curSnap = initialSnap
-		} else {
-			if ownedSnap != nil {
-				_ = ownedSnap.Close()
-				ownedSnap = nil
-			}
-			ownedSnap = c.db.AcquireSnapshot()
-			if ownedSnap == nil {
-				return nil, backenddb.ErrClosed
-			}
-			curSnap = ownedSnap
-			refreshedStatus, sErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, curSnap)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if isOnlineVectorFailClosedReason(refreshedStatus.Reason) {
-				return nil, fmt.Errorf("%w: column_graph %q fail-closed: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, refreshedStatus.State, refreshedStatus.Reason)
-			}
-			status = refreshedStatus
-		}
-
+		// Sample mutationEpoch BEFORE acquiring the snapshot so any write that
+		// commits and notifies after this sample is guaranteed to bump
+		// mutationEpoch relative to startEpoch (preventing stale publication).
 		st.mu.Lock()
 		startEpoch := st.mutationEpoch
 		st.mu.Unlock()
+
+		if ownedSnap != nil {
+			_ = ownedSnap.Close()
+			ownedSnap = nil
+		}
+		ownedSnap = c.db.AcquireSnapshot()
+		if ownedSnap == nil {
+			return nil, backenddb.ErrClosed
+		}
+		curSnap = ownedSnap
+		refreshedStatus, sErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, curSnap)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if isOnlineVectorFailClosedReason(refreshedStatus.Reason) {
+			return nil, fmt.Errorf("%w: column_graph %q fail-closed: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, refreshedStatus.State, refreshedStatus.Reason)
+		}
+		status = refreshedStatus
 
 		var baseGen uint64
 		var baseRowCount int
@@ -1738,10 +1737,14 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 			st.mu.Unlock()
 			continue
 		}
-		if raced && st.hydrated && st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
-			cur := st.snapshot.Load()
+		if raced {
+			if st.hydrated && st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
+				cur := st.snapshot.Load()
+				st.mu.Unlock()
+				return cur, nil
+			}
 			st.mu.Unlock()
-			return cur, nil
+			return nil, fmt.Errorf("%w: online vector rehydrate for %q contended with concurrent mutations", ErrVectorIndexSearchUnavailable, def.Name)
 		}
 		st.def = def
 		st.maxDeltaVectors = maxDelta

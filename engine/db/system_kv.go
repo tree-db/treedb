@@ -1110,6 +1110,9 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 		// SystemRootPageID activation. SystemMetadataGC (maintenanceCommit=true)
 		// already holds this lock and unlocks it inside onAccepted.
 		// Lock order: systemMetaPublishMu -> writeMu -> stagedSystemOpsMu -> db.mu.
+		if !maintenanceCommit {
+			db.publishPrepareMu.WaitWhileWriterWaiting()
+		}
 		if touchesMetaRefs && !maintenanceCommit {
 			db.systemMetaPublishMu.Lock()
 			publishLocked = true

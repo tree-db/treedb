@@ -3688,7 +3688,22 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	if runStats != nil {
 		runStats.PublishWaitNanos = publishWait.Nanoseconds()
 	}
-	db.publishPrepareMu.RLock()
+	// Acquire the builder token before publishPrepareMu.RLock so we never
+	// hold publishPrepareMu across Coordinator.AcquireBuilder waits.
+	var rootBuilder *rootpublication.BuilderToken
+	if runtime := db.rootPublication; runtime != nil {
+		var err error
+		rootBuilder, err = runtime.coordinator.AcquireBuilder(ctx)
+		if err != nil {
+			db.writeMu.Unlock()
+			_, _, cleanupErr := cleanupCreatedSegments(publicRootPublicationErrorV1(err))
+			return 0, 0, cleanupErr
+		}
+		defer rootBuilder.Release()
+	}
+	// writeMu is already held; use nested read admission so a waiting GC writer
+	// cannot deadlock with an optimistic reader waiting for writeMu.RLock.
+	db.publishPrepareMu.RLockNested()
 	buildLocked := true
 	unlockBuild := func() {
 		if !buildLocked {
@@ -3700,17 +3715,6 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			runStats.PublishHoldNanos = time.Since(publishStarted).Nanoseconds()
 		}
 		db.writeMu.Unlock()
-	}
-	var rootBuilder *rootpublication.BuilderToken
-	if runtime := db.rootPublication; runtime != nil {
-		var err error
-		rootBuilder, err = runtime.coordinator.AcquireBuilder(ctx)
-		if err != nil {
-			unlockBuild()
-			_, _, cleanupErr := cleanupCreatedSegments(publicRootPublicationErrorV1(err))
-			return 0, 0, cleanupErr
-		}
-		defer rootBuilder.Release()
 	}
 	db.durablePublishMu.Lock()
 	durableLocked := true

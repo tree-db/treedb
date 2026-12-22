@@ -108,13 +108,17 @@ type finalizeCommitOptions struct {
 	// prepareSnapshotReceipt runs with candidate/teardown custody and rootReuseMu
 	abortSnapshotReceipt func() error
 	// before EnqueueBuilt. Failure is preaccept; original cleanup remains owned.
-	prepareSnapshotReceipt      func(*rootPublicationVisibleInstallV1) error
-	preparedLimits              *PreparedRootPublicationLimits
-	commandWALPublish           bool
-	poisonUnacceptedRawWAL      bool
-	appliedCommandLSN           uint64
-	appliedRanges               []CommandWALLSNRange
-	skipPrePublishFlush         bool
+	prepareSnapshotReceipt func(*rootPublicationVisibleInstallV1) error
+	preparedLimits         *PreparedRootPublicationLimits
+	commandWALPublish      bool
+	poisonUnacceptedRawWAL bool
+	appliedCommandLSN      uint64
+	appliedRanges          []CommandWALLSNRange
+	skipPrePublishFlush    bool
+	// publishPrepareGuard transfers a caller-owned publishPrepareMu.RLock lease
+	// when skipPrePublishFlush is true so queued publication releases it before
+	// waiting on Coordinator admission or durability barriers.
+	publishPrepareGuard         *finalizeCommitPrepareGuard
 	syncMetaPageOnly            bool
 	skipConditionalRootConflict bool
 	// maintenanceCommit marks internal storage-maintenance publications (value-log
@@ -229,6 +233,9 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		db.teardownMu.RLock()
 		defer db.teardownMu.RUnlock()
 	}
+	if !maintenanceCommit {
+		db.publishPrepareMu.WaitWhileWriterWaiting()
+	}
 	builder, err := db.acquireCommandWALPublicationBuilderV1()
 	if err != nil {
 		return err
@@ -236,6 +243,14 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if builder != nil {
 		defer builder.Release()
 	}
+	writeLocked := true
+	unlockWrite := func() {
+		if writeLocked {
+			writeLocked = false
+			db.writeMu.Unlock()
+		}
+	}
+	defer unlockWrite()
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
 		if durablePublishLocked {
@@ -258,6 +273,14 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if hook := db.testCommandWALBeforeDurablePublishLockHook; hook != nil {
 		hook()
 	}
+	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so
+	// holding writeMu never blocks behind a waiting GC writer and never inverts
+	// against optimistic/rewrite publishers.
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
+	if err != nil {
+		return err
+	}
+	defer publishPrepareGuard.Release()
 	db.durablePublishMu.Lock()
 	durablePublishLocked = true
 	idx := db.idx.Load()
@@ -286,15 +309,13 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if rootsUnchanged && !forceExactDependencyScan {
 		vlogRefDelta = db.newNoopValueLogRefDeltaForRootsIfTrackable(idx, baseSeq, newRootID)
 	}
-	db.writeMu.Unlock()
-	publishPrepareGuard, err := db.prepareFlushApplyPublish(sync)
-	if err != nil {
+	unlockWrite()
+	if err := db.flushFlushApplyPrepareGuard(publishPrepareGuard, sync); err != nil {
 		if vlogRefDelta != nil {
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 		return err
 	}
-	defer publishPrepareGuard.Release()
 
 	finalizeOpts := finalizeCommitOptions{
 		negativeCoverage:         negativeCoverage,
@@ -302,6 +323,7 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		appliedCommandLSN:        appliedLSN,
 		appliedRanges:            covered,
 		skipPrePublishFlush:      true,
+		publishPrepareGuard:      publishPrepareGuard,
 		maintenanceCommit:        maintenanceCommit,
 		refreshDeletedLeaves:     forceExactDependencyScan,
 		durablePublishLocked:     true,

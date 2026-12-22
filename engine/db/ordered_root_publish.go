@@ -2407,6 +2407,7 @@ func (db *DB) PublishOrderedRootIterator(baseRoot uint64, iter iterator.UnsafeIt
 	db.teardownMu.RLock()
 	defer db.teardownMu.RUnlock()
 
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	writeLocked := true
 	defer func() {
@@ -2512,6 +2513,7 @@ func (db *DB) PublishOrderedRootDeltaGroupWithSystemBuilder(ordered []OrderedRoo
 	defer db.teardownMu.RUnlock()
 
 	lockStart := time.Now()
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -3092,6 +3094,7 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 	}
 	defer unlockPublication()
 	lockStart := time.Now()
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -3995,6 +3998,7 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 			true, optimisticVlogRefDelta, nil, nil,
 			finalizeCommitOptions{
 				skipPrePublishFlush:      true,
+				publishPrepareGuard:      publishPrepareGuard,
 				closeTeardownPinned:      true,
 				expectedBaseCommitSeq:    curSeq,
 				hasExpectedBaseCommitSeq: true,
@@ -4052,6 +4056,7 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 	}
 	defer unlockPublication()
 	lockStart := time.Now()
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -4316,6 +4321,7 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	defer unlockPublication()
 	timing := commandWALIntent.publishTiming
 	lockStart := time.Now()
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -5008,6 +5014,7 @@ func (db *DB) publishOrderedRootGroup(systemIter iterator.UnsafeIterator, ordere
 	db.teardownMu.RLock()
 	defer db.teardownMu.RUnlock()
 
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	writeLocked := true
 	defer func() {

@@ -4,9 +4,127 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"treedb.dev/internal/durabilitycut"
 )
+
+// publishPrepareGate prevents value-log GC from scanning reachability and
+// deleting freshly flushed publish output before the referencing root is
+// installed or abandoned.
+//
+// Top-level callers acquire RLock (writer-preferring so GC is not starved by
+// unserialized writes). Callers that already hold writeMu or durablePublishMu
+// acquire RLockNested, which blocks only while an exclusive Lock is active and
+// never behind a waiting writer. Because exclusive Lock holders never block on
+// writeMu or durablePublishMu (using TryLock on durablePublishMu), RLockNested
+// breaks every 3-way AB-BA cycle between a waiting GC writer, an optimistic
+// reader waiting on writeMu/durablePublishMu, and a serialized/grouped writer
+// holding writeMu/durablePublishMu.
+type publishPrepareGate struct {
+	mu            sync.Mutex
+	cond          *sync.Cond
+	readers       int
+	writerActive  bool
+	writerWaiting int
+	nestedWaiters int
+	yieldWaiters  int
+}
+
+func (g *publishPrepareGate) waitLocked() {
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	g.cond.Wait()
+}
+
+func (g *publishPrepareGate) RLock() {
+	g.mu.Lock()
+	for g.writerActive || g.writerWaiting > 0 {
+		g.waitLocked()
+	}
+	g.readers++
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) RLockNested() {
+	g.mu.Lock()
+	for g.writerActive {
+		g.nestedWaiters++
+		g.waitLocked()
+		g.nestedWaiters--
+	}
+	g.readers++
+	g.mu.Unlock()
+}
+
+// WaitWhileWriterWaiting yields to a queued exclusive writer (such as
+// valueLogGC) before a fresh publisher acquires writeMu or durablePublishMu,
+// preventing sustained nested-read traffic from starving GC without ever
+// blocking while holding publication locks. When no writer is waiting (even if
+// a writer is already active), it returns immediately so callers that enter
+// while GC holds the gate preserve TryLock deferral behavior.
+func (g *publishPrepareGate) WaitWhileWriterWaiting() {
+	g.mu.Lock()
+	if g.writerWaiting == 0 {
+		g.mu.Unlock()
+		return
+	}
+	for g.writerWaiting > 0 || g.writerActive {
+		g.yieldWaiters++
+		g.waitLocked()
+		g.yieldWaiters--
+	}
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) RUnlock() {
+	g.mu.Lock()
+	if g.readers <= 0 {
+		g.mu.Unlock()
+		panic("treedb: RUnlock of unlocked publishPrepareGate")
+	}
+	g.readers--
+	if g.readers == 0 && g.writerWaiting > 0 && g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) Lock() {
+	g.mu.Lock()
+	g.writerWaiting++
+	for g.writerActive || g.readers > 0 {
+		g.waitLocked()
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) TryLock() bool {
+	g.mu.Lock()
+	if g.writerActive || g.readers > 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.writerActive = true
+	g.mu.Unlock()
+	return true
+}
+
+func (g *publishPrepareGate) Unlock() {
+	g.mu.Lock()
+	if !g.writerActive {
+		g.mu.Unlock()
+		panic("treedb: Unlock of unlocked publishPrepareGate")
+	}
+	g.writerActive = false
+	if g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
 
 // finalizeCommitPrepareGuard keeps value-log GC from scanning reachability and
 // deleting freshly flushed publish output before the root that references it is
@@ -127,7 +245,15 @@ func (db *DB) finalizeDependencySyncEvent(valueLogAppender ValueLogAppender) (du
 	return event, true, nil
 }
 
-func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepareGuard, error) {
+func (db *DB) acquireFinalizeCommitPrepareGuard() (*finalizeCommitPrepareGuard, error) {
+	return db.acquireFinalizeCommitPrepareGuardMode(false)
+}
+
+func (db *DB) acquireFinalizeCommitPrepareGuardNested() (*finalizeCommitPrepareGuard, error) {
+	return db.acquireFinalizeCommitPrepareGuardMode(true)
+}
+
+func (db *DB) acquireFinalizeCommitPrepareGuardMode(nested bool) (*finalizeCommitPrepareGuard, error) {
 	if db == nil {
 		return nil, ErrClosed
 	}
@@ -137,13 +263,29 @@ func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepare
 	if err := db.commandWALPoisonedError(); err != nil {
 		return nil, err
 	}
-	idx := db.idx.Load()
-	if idx == nil {
+	if db.idx.Load() == nil {
 		return nil, errors.New("missing index")
 	}
+	if nested {
+		db.publishPrepareMu.RLockNested()
+	} else {
+		db.publishPrepareMu.RLock()
+	}
+	return &finalizeCommitPrepareGuard{db: db}, nil
+}
+
+func (db *DB) flushFinalizeCommitPrepareGuard(guard *finalizeCommitPrepareGuard, sync bool) error {
+	if db == nil || guard == nil || guard.db != db {
+		return errors.New("missing finalize commit prepare guard")
+	}
+	if err := db.commandWALPoisonedError(); err != nil {
+		return err
+	}
+	idx := db.idx.Load()
+	if idx == nil {
+		return errors.New("missing index")
+	}
 	valueLogAppender := db.currentValueLogAppender()
-	db.publishPrepareMu.RLock()
-	guard := &finalizeCommitPrepareGuard{db: db}
 	dependencySync := sync
 	if db.rootPublication != nil {
 		// Queued publication captures exact stable handles and owns the only
@@ -153,8 +295,31 @@ func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepare
 		dependencySync = false
 	}
 	if err := db.flushFinalizeCommitDurability(idx, valueLogAppender, dependencySync); err != nil {
+		return wrapFinalizeCommitError(err, true)
+	}
+	return nil
+}
+
+func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepareGuard, error) {
+	guard, err := db.acquireFinalizeCommitPrepareGuard()
+	if err != nil {
+		return nil, err
+	}
+	if err := db.flushFinalizeCommitPrepareGuard(guard, sync); err != nil {
 		guard.Release()
-		return nil, wrapFinalizeCommitError(err, true)
+		return nil, err
+	}
+	return guard, nil
+}
+
+func (db *DB) prepareFinalizeCommitDurabilityNested(sync bool) (*finalizeCommitPrepareGuard, error) {
+	guard, err := db.acquireFinalizeCommitPrepareGuardNested()
+	if err != nil {
+		return nil, err
+	}
+	if err := db.flushFinalizeCommitPrepareGuard(guard, sync); err != nil {
+		guard.Release()
+		return nil, err
 	}
 	return guard, nil
 }

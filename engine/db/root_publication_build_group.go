@@ -249,6 +249,7 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 			return nil, publicRootPublicationErrorV1(err)
 		}
 
+		db.publishPrepareMu.WaitWhileWriterWaiting()
 		db.writeMu.Lock()
 		var admissionErr error
 		if lease == nil {
@@ -589,7 +590,10 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 		}
 	}
 	group.releaseWriteLocked()
-	publishPrepareGuard, err := db.prepareFlushApplyPublish(syncWrite)
+	// durablePublishMu is already held for the build group; use nested read
+	// admission so a waiting GC writer cannot deadlock with an optimistic reader
+	// waiting for durablePublishMu.
+	publishPrepareGuard, err := db.prepareFlushApplyPublishNested(syncWrite)
 	if err != nil {
 		return err
 	}
@@ -702,6 +706,7 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 		prepareSnapshotReceipt:              group.prepareSnapshotReceiptLocked,
 		abortSnapshotReceipt:                group.snapshotCancel,
 		skipPrePublishFlush:                 true,
+		publishPrepareGuard:                 publishPrepareGuard,
 		skipConditionalRootConflict:         true,
 		maxEntryRevision:                    group.maxEntryRevision,
 		durablePublishLocked:                true,
@@ -720,6 +725,7 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 	if intent != nil {
 		commandOpts := commandWALFinalizeOptions(intent)
 		commandOpts.skipPrePublishFlush = opts.skipPrePublishFlush
+		commandOpts.publishPrepareGuard = opts.publishPrepareGuard
 		commandOpts.skipConditionalRootConflict = opts.skipConditionalRootConflict
 		commandOpts.maxEntryRevision = opts.maxEntryRevision
 		commandOpts.durablePublishLocked = opts.durablePublishLocked

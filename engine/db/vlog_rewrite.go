@@ -8075,6 +8075,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 			maintenanceCommit:        true,
 			privateCOWRewrite:        newPrivateCOWRewriteFinalization(owner, nil),
 			skipPrePublishFlush:      true,
+			publishPrepareGuard:      publishPrepareGuard,
 			expectedBaseCommitSeq:    baseSeq,
 			hasExpectedBaseCommitSeq: true,
 			recordVacuumMutation: func() {

@@ -316,6 +316,26 @@ func (db *DB) prepareFlushApplyPublish(sync bool) (*finalizeCommitPrepareGuard, 
 	return guard, err
 }
 
+func (db *DB) prepareFlushApplyPublishNested(sync bool) (*finalizeCommitPrepareGuard, error) {
+	if db == nil {
+		return nil, ErrClosed
+	}
+	start := time.Now()
+	guard, err := db.prepareFinalizeCommitDurabilityNested(sync)
+	db.observeFlushApplyPublishPrepare(time.Since(start), err)
+	return guard, err
+}
+
+func (db *DB) flushFlushApplyPrepareGuard(guard *finalizeCommitPrepareGuard, sync bool) error {
+	if db == nil {
+		return ErrClosed
+	}
+	start := time.Now()
+	err := db.flushFinalizeCommitPrepareGuard(guard, sync)
+	db.observeFlushApplyPublishPrepare(time.Since(start), err)
+	return err
+}
+
 func (db *DB) observeFlushApplyGuardedPublish(hold time.Duration, installed bool) {
 	if db == nil {
 		return

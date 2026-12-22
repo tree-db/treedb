@@ -3712,6 +3712,7 @@ func (db *DB) publishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
 		return ErrCommandWALUnsupported
 	}
 	sync = commandWALIntentPublishSync(intent, sync)
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	builder, err := db.acquireCommandWALPublicationBuilderV1()
 	if err != nil {
 		return err
@@ -3727,6 +3728,15 @@ func (db *DB) publishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
 		}
 	}
 	defer releaseDurablePublish()
+	// Acquire publishPrepareMu.RLockNested before commitMu and durablePublishMu
+	// so holding writeMu never blocks behind a waiting GC writer and never
+	// inverts against optimistic/rewrite publishers.
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
+	if err != nil {
+		db.writeMu.Unlock()
+		return err
+	}
+	defer publishPrepareGuard.Release()
 	db.commitMu.Lock()
 	if _, err := db.appendPublicCommandWALIntent(intent, sync); err != nil {
 		db.commitMu.Unlock()
@@ -3750,17 +3760,16 @@ func (db *DB) publishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
 	vlogRefDelta := db.newNoopValueLogRefDeltaForRootsIfTrackable(idx, baseSeq, userRoot)
 	db.commitMu.Unlock()
 	db.writeMu.Unlock()
-	publishPrepareGuard, err := db.prepareFlushApplyPublish(sync)
-	if err != nil {
+	if err := db.flushFlushApplyPrepareGuard(publishPrepareGuard, sync); err != nil {
 		if vlogRefDelta != nil {
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 		db.poisonCommandWALAfterPublicPostAppendFailure(intent)
 		return err
 	}
-	defer publishPrepareGuard.Release()
 	finalizeOpts := commandWALFinalizeOptionsForPublicIntent(intent)
 	finalizeOpts.skipPrePublishFlush = true
+	finalizeOpts.publishPrepareGuard = publishPrepareGuard
 	finalizeOpts.durablePublishLocked = true
 	finalizeOpts.durablePublishRelease = releaseDurablePublish
 	finalizeOpts.rootPublicationBuilder = builder

@@ -162,6 +162,18 @@ func (db *DB) AppendValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
 	})
 }
 
+// AppendValueLogValuesNested appends values while the caller already holds
+// writeMu or durablePublishMu (for example, inside a serialized ordered-root
+// system-delta builder callback). It uses nested prepare admission so a queued
+// GC writer cannot deadlock with an optimistic reader waiting for those
+// publication locks, while preserving pending-append pointer pinning.
+func (db *DB) AppendValueLogValuesNested(values [][]byte) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectNested(values, func(ptrs []page.ValuePtr) error {
+		db.protectPendingValueLogAppendPtrs(ptrs)
+		return nil
+	})
+}
+
 // AppendValueLogValuesWithFilePin appends values through the configured
 // persistent value-log appender with an optional worker concurrency cap and
 // pins each unique referenced value-log FileID in an isolated pre-spill GC pin
@@ -296,6 +308,14 @@ func (db *DB) NativePreSpillInlineThreshold(key []byte) int {
 }
 
 func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectMode(values, protect, false)
+}
+
+func (db *DB) appendValueLogValuesWithProtectNested(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtectMode(values, protect, true)
+}
+
+func (db *DB) appendValueLogValuesWithProtectMode(values [][]byte, protect func([]page.ValuePtr) error, nested bool) ([]page.ValuePtr, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -306,7 +326,11 @@ func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]pa
 	if appender == nil {
 		return nil, ErrValueLogAppenderUnavailable
 	}
-	db.publishPrepareMu.RLock()
+	if nested {
+		db.publishPrepareMu.RLockNested()
+	} else {
+		db.publishPrepareMu.RLock()
+	}
 	defer db.publishPrepareMu.RUnlock()
 	if err := durabilitycut.EmitBasic(durabilitycut.BeforeDependencyAppend, durabilitycut.ResourceValueLog, db.dir); err != nil {
 		return nil, err

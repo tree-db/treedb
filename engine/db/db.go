@@ -319,7 +319,7 @@ type DB struct {
 	// Lock order: valueLogPublicationMu -> boundedSnapshotCaptureMu -> rootReuseMu -> db.mu.
 	boundedSnapshotCaptureMu    sync.RWMutex
 	boundedSnapshotCaptureCount atomic.Int32
-	publishPrepareMu            sync.RWMutex
+	publishPrepareMu            publishPrepareGate
 	// valueLogPublicationMu prevents snapshots and RefreshValueLogSet from
 	// observing segments while maintenance is promoting/registering them before
 	// the root/meta publication that makes them authoritative.
@@ -5224,6 +5224,18 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	// publication may already have synced its durable meta while it is still
 	// installing the matching in-memory state; preparing nextMeta before this
 	// gate would then reuse the just-published commit sequence.
+	// Acquire publishPrepareMu.RLock before durablePublishMu.Lock to keep a
+	// single global order with optimistic/rewrite publishers and prevent AB-BA
+	// deadlocks with writer-preferring valueLogGC.
+	var inlinePublishPrepareGuard *finalizeCommitPrepareGuard
+	if !opts.skipPrePublishFlush && !opts.durablePublishLocked {
+		db.publishPrepareMu.RLock()
+		inlinePublishPrepareGuard = &finalizeCommitPrepareGuard{db: db}
+		defer inlinePublishPrepareGuard.Release()
+	} else if opts.skipPrePublishFlush && opts.publishPrepareGuard != nil {
+		inlinePublishPrepareGuard = opts.publishPrepareGuard
+		defer inlinePublishPrepareGuard.Release()
+	}
 	durablePublishLocked := true
 	releaseDurablePublishAction := opts.durablePublishRelease
 	if opts.durablePublishLocked {
@@ -5292,11 +5304,13 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	if debugTiming {
 		start = time.Now()
 	}
-	var inlinePublishPrepareGuard *finalizeCommitPrepareGuard
 	if !opts.skipPrePublishFlush {
-		db.publishPrepareMu.RLock()
-		inlinePublishPrepareGuard = &finalizeCommitPrepareGuard{db: db}
-		defer inlinePublishPrepareGuard.Release()
+		if inlinePublishPrepareGuard == nil {
+			// Reached only when opts.durablePublishLocked is already true.
+			db.publishPrepareMu.RLockNested()
+			inlinePublishPrepareGuard = &finalizeCommitPrepareGuard{db: db}
+			defer inlinePublishPrepareGuard.Release()
+		}
 		t0 := time.Now()
 		if err := db.flushFinalizeCommitDurability(idx, valueLogAppender, sync); err != nil {
 			return post, prePublishErr(err)
@@ -5856,6 +5870,20 @@ func (db *DB) finalizeCommitReleasingRootSerialization(
 		}
 		defer builder.Release()
 	}
+	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so this
+	// path never blocks behind a waiting GC writer while holding caller writeMu
+	// and never inverts against optimistic/rewrite publishers. Transfer the guard
+	// into finalizeCommitLockedWithOptions so queued publication releases it
+	// before waiting on Coordinator admission or durability barriers.
+	guard, err := db.acquireFinalizeCommitPrepareGuardNested()
+	if err != nil {
+		if onError != nil {
+			onError(err)
+		}
+		return finalizeCommitPost{}, err
+	}
+	defer guard.Release()
+
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
 		if durablePublishLocked {
@@ -5872,19 +5900,21 @@ func (db *DB) finalizeCommitReleasingRootSerialization(
 	}
 
 	prepareStart := time.Now()
-	guard, err := db.prepareFinalizeCommitDurability(sync)
-	if opts.publishTiming != nil {
-		opts.publishTiming.FinalizePrepareDurability += time.Since(prepareStart)
-	}
-	if err != nil {
+	if err := db.flushFinalizeCommitPrepareGuard(guard, sync); err != nil {
+		if opts.publishTiming != nil {
+			opts.publishTiming.FinalizePrepareDurability += time.Since(prepareStart)
+		}
 		if onError != nil {
 			onError(err)
 		}
 		return finalizeCommitPost{}, err
 	}
-	defer guard.Release()
+	if opts.publishTiming != nil {
+		opts.publishTiming.FinalizePrepareDurability += time.Since(prepareStart)
+	}
 
 	opts.skipPrePublishFlush = true
+	opts.publishPrepareGuard = guard
 	opts.durablePublishLocked = true
 	opts.durablePublishRelease = releaseDurablePublish
 	opts.rootPublicationBuilder = builder
@@ -5943,6 +5973,7 @@ func (db *DB) commitManualRoot(newRootID uint64, basis StateToken, conditional b
 }
 
 func (db *DB) commitManualRootAttempt(newRootID uint64, basis StateToken, conditional bool) (finalizeCommitPost, error) {
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	writeLocked := true
 	defer func() {

@@ -64,8 +64,10 @@ func TestSealedMmapResidencyIndex_ParityAcrossTransitions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap unsupported on windows")
 	}
-	if got := unsafe.Sizeof(File{}); got != 3128 {
-		t.Fatalf("unsafe.Sizeof(File{}) = %d, want 3128", got)
+	if ^uintptr(0)>>63 != 0 {
+		if got := unsafe.Sizeof(File{}); got != 3128 {
+			t.Fatalf("unsafe.Sizeof(File{}) = %d, want 3128", got)
+		}
 	}
 
 	dir := t.TempDir()

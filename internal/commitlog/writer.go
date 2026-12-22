@@ -3112,6 +3112,9 @@ func isDefaultCommitlogSyncFn(fn func(*os.File) error) bool {
 }
 
 func (w *Writer) Sync() error {
+	if err := w.worldClosedErr(); err != nil {
+		return err
+	}
 	if w == nil || (w.f == nil && w.dstFile == nil) {
 		return nil
 	}

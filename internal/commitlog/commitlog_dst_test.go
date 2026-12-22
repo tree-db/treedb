@@ -385,18 +385,21 @@ func TestCommitLog_DST_CorruptDetection(t *testing.T) {
 			}
 
 			got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath)
+			if len(got) > len(written) {
+				h.Failf("silent corruption produced extra batches: got %d want <= %d (byte %d/%d mask=0x%02x)", len(got), len(written), idx, len(raw), mask)
+				return
+			}
+			for i := range got {
+				if err := commitlogRecordsEqual(got[i], written[i].records); err != nil {
+					h.Failf("SILENT CORRUPTION in batch %d at byte %d/%d (mask=0x%02x): %v", i, idx, len(raw), mask, err)
+					return
+				}
+			}
 			if readErr == nil || errors.Is(readErr, io.EOF) {
-				// A single-byte flip anywhere in the file MUST either trigger a CRC/framing
-				// error OR (if impossible) must not silently alter any decoded record.
+				// A single-byte flip anywhere in the file MUST trigger a CRC/framing error.
 				if len(got) != len(written) {
 					h.Failf("silent corruption altered batch count: got %d want %d (byte %d/%d mask=0x%02x)", len(got), len(written), idx, len(raw), mask)
 					return
-				}
-				for i := range written {
-					if err := commitlogRecordsEqual(got[i], written[i].records); err != nil {
-						h.Failf("SILENT CORRUPTION in batch %d at byte %d/%d (mask=0x%02x): %v", i, idx, len(raw), mask, err)
-						return
-					}
 				}
 				h.Failf("bit flip at byte %d/%d (mask=0x%02x) was not rejected by CRC/framing", idx, len(raw), mask)
 				return
@@ -764,6 +767,10 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 			}
 			if err := wr.AppendRawKVBatchPayloadCommandDirectTrusted(4, 3, p1); err == nil {
 				h.Failf("AppendRawKVBatchPayloadCommandDirectTrusted after Close succeeded unexpectedly")
+				return
+			}
+			if err := wr.Sync(); err == nil || err.Error() != "commitlog: writer closed" {
+				h.Failf("Sync after Close = %v, want commitlog: writer closed", err)
 				return
 			}
 			if err := verifyCommandsUpTo(w, commitlogDSTPath, want[:3]); err != nil {

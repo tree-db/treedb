@@ -1083,19 +1083,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		tbl := getRowLockTable(tx.manager)
 		acquired, waitCh := tbl.tryAcquire(key, tx, mode)
 		if acquired {
-			baseSeq := tx.startSeq
-			if st.snapBaseSeq != nil {
-				if ks, ok := st.snapBaseSeq[key.docID]; ok {
-					baseSeq = ks
-				}
-			}
-			var conflict bool
-			if tx.manager.txnSeq.Load() != baseSeq {
-				tx.manager.txnCommitMu.Lock()
-				conflict = tx.checkKeyVersionConflictLocked(collectionName, key.docID)
-				tx.manager.txnCommitMu.Unlock()
-			}
-			if conflict {
+			if tx.checkKeyVersionConflictFast(collectionName, key.docID, st) {
 				if prev, existed := tx.rowLocks[key]; !existed {
 					tbl.releaseOne(tx, key)
 				} else {
@@ -1187,19 +1175,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		tbl := getRowLockTable(tx.manager)
 		got, waitCh := tbl.tryAcquire(key, tx, mode)
 		if got {
-			baseSeq := tx.startSeq
-			if st.snapBaseSeq != nil {
-				if ks, ok := st.snapBaseSeq[key.docID]; ok {
-					baseSeq = ks
-				}
-			}
-			var conflict bool
-			if tx.manager.txnSeq.Load() != baseSeq {
-				tx.manager.txnCommitMu.Lock()
-				conflict = tx.checkKeyVersionConflictLocked(collectionName, key.docID)
-				tx.manager.txnCommitMu.Unlock()
-			}
-			if conflict {
+			if tx.checkKeyVersionConflictFast(collectionName, key.docID, st) {
 				_, hasStagedWrite := st.writes[key.docID]
 				if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
 					if prev, existed := tx.rowLocks[key]; !existed {
@@ -1692,10 +1668,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	m.txnCommitMu.Lock()
+	m.txnCommitInFlight.Store(true)
 	commitMuLocked := true
 	unlockCommitMu := func() {
 		if commitMuLocked {
 			commitMuLocked = false
+			m.txnCommitInFlight.Store(false)
 			m.txnCommitMu.Unlock()
 		}
 	}
@@ -2074,6 +2052,25 @@ func (tx *Transaction) checkCollectionVersionConflictLocked(colName string) bool
 		}
 	}
 	return false
+}
+
+func (tx *Transaction) checkKeyVersionConflictFast(colName, docKey string, st *txnCollectionState) bool {
+	baseSeq := tx.startSeq
+	if st.snapBaseSeq != nil {
+		if ks, ok := st.snapBaseSeq[docKey]; ok {
+			baseSeq = ks
+		}
+	}
+	// Check txnCommitInFlight before txnSeq so a writer that has already
+	// installed its changes under txnCommitMu (but not yet incremented txnSeq)
+	// forces synchronization instead of taking the lock-free fast path.
+	if !tx.manager.txnCommitInFlight.Load() && tx.manager.txnSeq.Load() == baseSeq {
+		return false
+	}
+	tx.manager.txnCommitMu.Lock()
+	conflict := tx.checkKeyVersionConflictLocked(colName, docKey)
+	tx.manager.txnCommitMu.Unlock()
+	return conflict
 }
 
 func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {

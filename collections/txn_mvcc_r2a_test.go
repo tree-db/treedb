@@ -2,9 +2,11 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestTxnKeyVer_PruneAndNoFalseConflictBeyond65536(t *testing.T) {
@@ -258,6 +260,126 @@ func TestTxnLockKeyReadCommittedRefresh_AtomicFastPath(t *testing.T) {
 	}
 	if string(doc) != `{"_id":"r1","v":2}` {
 		t.Fatalf("refreshed doc = %q, want v:2", string(doc))
+	}
+}
+
+func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
+	cases := []struct {
+		name string
+		rc   bool
+	}{
+		{name: "read_committed_refresh", rc: true},
+		{name: "repeatable_read_lock_key", rc: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr, _ := openTxnGroupCommitTestDB(t, "inflight_sync_rows")
+			ctx := context.Background()
+
+			seed, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seed.Insert("inflight_sync_rows", []byte("r1"), []byte(`{"_id":"r1","v":1}`)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			if err := seed.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			opts := TransactionOptions{Isolation: IsolationRepeatableRead}
+			if tc.rc {
+				opts.Isolation = IsolationReadCommitted
+			}
+			reader, err := mgr.BeginTransaction(opts)
+			if err != nil {
+				t.Fatalf("reader begin: %v", err)
+			}
+			defer func() { _ = reader.Abort() }()
+			if _, err := reader.Get("inflight_sync_rows", []byte("r1")); err != nil {
+				t.Fatalf("reader get: %v", err)
+			}
+
+			// Writer does not acquire a row lock; pause it inside txnCommitMu
+			// before txnSeq is incremented.
+			writer, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("writer begin: %v", err)
+			}
+			if _, err := writer.Replace("inflight_sync_rows", []byte("r1"), []byte(`{"_id":"r1","v":2}`)); err != nil {
+				_ = writer.Abort()
+				t.Fatalf("writer replace: %v", err)
+			}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			writer.beforeNativeCommit = func() {
+				close(entered)
+				<-release
+			}
+
+			writerDone := make(chan error, 1)
+			go func() {
+				writerDone <- writer.Commit(ctx)
+			}()
+
+			<-entered
+			if !mgr.txnCommitInFlight.Load() {
+				close(release)
+				t.Fatalf("expected txnCommitInFlight == true while writer holds txnCommitMu")
+			}
+			if mgr.txnSeq.Load() != reader.startSeq {
+				close(release)
+				t.Fatalf("expected txnSeq unchanged before writer commits: got %d want %d", mgr.txnSeq.Load(), reader.startSeq)
+			}
+
+			type lockResult struct {
+				acquired  bool
+				doc       []byte
+				exists    bool
+				refreshed bool
+				err       error
+			}
+			lockDone := make(chan lockResult, 1)
+			go func() {
+				if tc.rc {
+					acq, doc, exists, ref, lErr := reader.LockKeyForReadCommittedRefresh(ctx, "inflight_sync_rows", []byte("r1"), RowLockModeUpdate, false, false)
+					lockDone <- lockResult{acquired: acq, doc: doc, exists: exists, refreshed: ref, err: lErr}
+					return
+				}
+				acq, lErr := reader.LockKey(ctx, "inflight_sync_rows", []byte("r1"), RowLockModeUpdate, false, false)
+				lockDone <- lockResult{acquired: acq, err: lErr}
+			}()
+
+			// Must wait for the in-flight commit instead of returning on the fast path.
+			select {
+			case res := <-lockDone:
+				close(release)
+				<-writerDone
+				t.Fatalf("lock bypassed in-flight commit and returned early: %+v", res)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(release)
+			if err := <-writerDone; err != nil {
+				t.Fatalf("writer commit: %v", err)
+			}
+
+			res := <-lockDone
+			if tc.rc {
+				if res.err != nil || !res.acquired || !res.exists || !res.refreshed {
+					t.Fatalf("RC lock = %+v, want acquired=true exists=true refreshed=true err=nil", res)
+				}
+				if string(res.doc) != `{"_id":"r1","v":2}` {
+					t.Fatalf("RC refreshed doc = %q, want v:2", string(res.doc))
+				}
+			} else {
+				if !errors.Is(res.err, ErrTxnConflict) {
+					t.Fatalf("RR LockKey = %+v, want ErrTxnConflict", res)
+				}
+			}
+		})
 	}
 }
 

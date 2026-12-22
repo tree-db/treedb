@@ -488,8 +488,9 @@ type CollectionManager struct {
 	// updates, and committed-key recording. On the native CommandWAL group-commit
 	// path when no change stream is captured, it is released in beforeDurableWait
 	// so concurrent disjoint durable transactions can share a WAL sync wave.
-	txnCommitMu      sync.Mutex
-	txnSeq           atomic.Uint64
+	txnCommitMu       sync.Mutex
+	txnCommitInFlight atomic.Bool
+	txnSeq            atomic.Uint64
 	activeTxnCount   atomic.Int64
 	txnKeyVer        map[txnKeyID]uint64
 	txnCollectionVer map[string]uint64

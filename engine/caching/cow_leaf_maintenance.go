@@ -425,8 +425,26 @@ func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) 
 	if admission.allowed {
 		return true, ""
 	}
-	if db != nil && db.privateCOWLeafPackEmergencyDebtActive() {
-		return true, ""
+	if db != nil {
+		// Avoid calling LeafGenerationSealedDebt (which clones the manifest and
+		// may stat segment files) on ticks that are still inside the retry
+		// backoff window. An O(1) manifest-published sealed-generation counter
+		// belongs in engine/db as a follow-up outside this engine/caching fix.
+		if last := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load(); last != 0 {
+			minWait := privateCOWLeafPackDebtInterval
+			if db.vlogGenerationLeafPackLastAttemptErrored.Load() ||
+				(admission.reason == "index_vacuum_priority" &&
+					db.privateCOWLeafPackLastAttemptNoCandidates() &&
+					db.vlogGenerationLeafPackGCLastDeletedGenerations.Load() == 0) {
+				minWait = privateCOWLeafPackInterval
+			}
+			if now.Sub(time.Unix(0, last)) < minWait {
+				return false, admission.reason
+			}
+		}
+		if db.privateCOWLeafPackEmergencyDebtActive() {
+			return true, ""
+		}
 	}
 	return false, admission.reason
 }

@@ -1,10 +1,30 @@
 package caching
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
+
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/transactionowner"
 )
+
+type noCandidatesPackBackend struct {
+	*privateCOWPackHeldBackend
+	debtCalls int
+	packCalls int
+}
+
+func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
+	b.debtCalls++
+	return b.privateCOWPackHeldBackend.LeafGenerationSealedDebt()
+}
+
+func (b *noCandidatesPackBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+	b.packCalls++
+	return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+}
 
 func TestPrivateCOWLeafPackYieldsToIndexVacuumPriority(t *testing.T) {
 	cache, backend := privateCOWPackFixture(t)
@@ -64,15 +84,16 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cache, backend := privateCOWPackFixture(t)
+			cache, base := privateCOWPackFixture(t)
+			backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base}
+			cache.backend = backend
 			t.Setenv(envDisableVlogGenerationLoop, "0")
 			if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
 				t.Fatal(err)
 			}
-			backend.forceNoop = true
-			backend.overrideDebt = true
-			backend.debtGenerations = tc.debtGenerations
-			backend.debtBytes = 0
+			base.overrideDebt = true
+			base.debtGenerations = tc.debtGenerations
+			base.debtBytes = 0
 			cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(tc.lastPlanReclaimBytes)
 			cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
 			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
@@ -81,37 +102,40 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 			if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok || reason != "" {
 				t.Fatalf("shouldRunPeriodicPrivateCOWLeafPack() = (%v, %q), want (true, \"\")", ok, reason)
 			}
-			if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.calls != 1 {
+			if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 1 {
 				t.Fatalf("periodic emergency leaf pack starved by index vacuum priority: ran=%v calls=%d skip=%q",
-					ran, backend.calls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+					ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
 			}
 
-			// Direct runPrivateCOWLeafPackSlice also bypasses index_vacuum_priority under emergency debt.
-			cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(tc.lastPlanReclaimBytes)
-			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
-			if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.calls != 2 {
-				t.Fatalf("runPrivateCOWLeafPackSlice emergency override failed: attempted=%v err=%v calls=%d",
-					attempted, err, backend.calls)
-			}
-
-			// When a fruitless plan returns no candidates while index vacuum priority is active,
-			// hold the slower 30s interval instead of re-planning every 3s, even after a GC or
-			// admission-only tick overwrites vlogGenerationLeafPackLastSkipReason.
-			cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
-			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
-			cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
-			cache.setPrivateCOWLeafPackLastAttemptNoCandidates(true)
-			cache.storeVlogGenerationLeafPackLastSkipReason("plan_admission:no_candidates")
-			if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
-				t.Fatalf("policy interval during index_vacuum_priority + no_candidates = %s, want %s",
-					interval, privateCOWLeafPackInterval)
-			}
+			// The first real slice returned plan_admission:no_candidates. Without
+			// seeding the latch manually, overwrite diagnostic skip telemetry and
+			// verify another slice does NOT re-enter the planner (or walk
+			// LeafGenerationSealedDebt in periodic preflight) past the 3s debt
+			// interval but before the 30s retry interval.
 			cache.observeVlogGenerationLeafPackAdmissionSkip("foreground_iterators")
-			if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
-				t.Fatalf("policy interval after admission-skip overwrite = %s, want %s",
-					interval, privateCOWLeafPackInterval)
+			cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(tc.lastPlanReclaimBytes)
+			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+			debtBefore := backend.debtCalls
+			if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); ok || reason != "index_vacuum_priority" {
+				t.Fatalf("shouldRunPeriodicPrivateCOWLeafPack during 30s no-candidate backoff = (%v, %q), want (false, %q)",
+					ok, reason, "index_vacuum_priority")
 			}
-			cache.setPrivateCOWLeafPackLastAttemptNoCandidates(false)
+			if backend.debtCalls != debtBefore {
+				t.Fatalf("shouldRunPeriodicPrivateCOWLeafPack walked LeafGenerationSealedDebt during backoff: before=%d after=%d",
+					debtBefore, backend.debtCalls)
+			}
+			if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil || backend.packCalls != 1 {
+				t.Fatalf("runPrivateCOWLeafPackSlice bypassed 30s no-candidate backoff after admission skip overwrite: attempted=%v err=%v calls=%d",
+					attempted, err, backend.packCalls)
+			}
+
+			// Once the 30s retry interval expires, direct runPrivateCOWLeafPackSlice
+			// reaches the planner again under emergency debt.
+			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackInterval + time.Second)).UnixNano())
+			if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.packCalls != 2 {
+				t.Fatalf("runPrivateCOWLeafPackSlice emergency override failed after 30s backoff: attempted=%v err=%v calls=%d",
+					attempted, err, backend.packCalls)
+			}
 		})
 	}
 }

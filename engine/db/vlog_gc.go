@@ -70,11 +70,11 @@ type ValueLogGCOptions struct {
 	// ObservedSourceFileIDs enables per-classification probe counters for a
 	// caller-provided subset of segment IDs (for example, rewrite-selected
 	// source segments). IDs not present in the current set are ignored.
-	ObservedSourceFileIDs          []uint32
+	ObservedSourceFileIDs []uint32
 	// When non-nil with DryRun, ValueLogGC records referenced and local
 	// unreferenced observed source file IDs from the single scan.
-	ObservedSourceReferencedOut    *[]uint32
-	ObservedSourceUnreferencedOut  *[]uint32
+	ObservedSourceReferencedOut   *[]uint32
+	ObservedSourceUnreferencedOut *[]uint32
 	// ObservedSourceAssumeUnreferenced indicates ObservedSourceFileIDs are
 	// already known to be unreferenced. When true, ValueLogGC skips the
 	// reachability scan and only classifies (and, if !DryRun, zombifies) the
@@ -138,6 +138,10 @@ type ValueLogGCStats struct {
 	ObservedSourceBytesPending              int64
 	RemoteImmutableSkippedSegments          int
 	RemoteImmutableSkippedBytes             int64
+	// AbortedStaleScan reports that ValueLogGC exited without deleting any
+	// segments because concurrent commits invalidated every bounded scan
+	// attempt. Callers should not treat this as a clean zero-debt no-op.
+	AbortedStaleScan bool
 }
 
 // ValueLogGC deletes fully-unreferenced value-log segments from value_vlog.
@@ -288,6 +292,11 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 	var referenced map[uint32]struct{}
 	var scannedSeq uint64
 	var recoverableRoots *RecoverableRootSet
+	defer func() {
+		if recoverableRoots != nil {
+			recoverableRoots.Release()
+		}
+	}()
 	if !observedOnly {
 		// A full scan is O(N), so it must never run while publishPrepareMu is
 		// exclusively held. Safety invariant: GC never zombifies a segment from a
@@ -296,10 +305,71 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		// commit sequence is retried outside the lock once and then conservatively
 		// aborts this GC pass.
 		const maxStaleScanRetries = 1
+		useTracker := db.valueLogRefTracker != nil && !db.indexOuterLeavesInValueLog
 		for attempt := 0; ; attempt++ {
 			var err error
-			referenced, _, scannedSeq, err = db.referencedValueLogSegmentsForGCAtSeq(ctx)
+			if useTracker {
+				seq, gen := db.currentValueLogRefView()
+				if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen); ok {
+					referenced = refs
+					scannedSeq = seq
+					runValueLogGCPostScanHook()
+					if opts.DryRun {
+						break
+					}
+					db.publishPrepareMu.Lock()
+					if db.currentCommitSeq() == scannedSeq {
+						db.publishPrepareMu.Unlock()
+						break
+					}
+					db.publishPrepareMu.Unlock()
+					if attempt == maxStaleScanRetries {
+						stats.AbortedStaleScan = true
+						return stats, nil
+					}
+					continue
+				}
+			}
+			// Non-tracker path (including indexOuterLeavesInValueLog): capture
+			// the recoverable root set first and run ONE combined reachability
+			// scan covering both the current root and any alternate recoverable
+			// roots. This avoids scanning the full tree twice back-to-back and
+			// keeps publishPrepareMu held directly once the scan matches.
+			if opts.DryRun {
+				recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+			} else {
+				recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+			}
 			if err != nil {
+				return stats, err
+			}
+			captured := recoverableRoots.Roots()
+			if len(captured) == 0 {
+				recoverableRoots.Release()
+				recoverableRoots = nil
+				return stats, ErrRecoverableRootSetStale
+			}
+			visibleSeq := captured[0].CommitSeq
+			hasVisible := false
+			for _, r := range captured {
+				if r.Visible && (!hasVisible || r.CommitSeq > visibleSeq) {
+					visibleSeq = r.CommitSeq
+					hasVisible = true
+				}
+			}
+			scannedSeq = visibleSeq
+			runScanValueLogRefCountsHook()
+			referenced, err = db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+			if err != nil {
+				recoverableRoots.Release()
+				recoverableRoots = nil
+				if !opts.DryRun && errors.Is(err, ErrRecoverableRootSetStale) {
+					if attempt == maxStaleScanRetries {
+						stats.AbortedStaleScan = true
+						return stats, nil
+					}
+					continue
+				}
 				return stats, err
 			}
 			runValueLogGCPostScanHook()
@@ -309,16 +379,19 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 
 			db.publishPrepareMu.Lock()
 			if db.currentCommitSeq() == scannedSeq {
-				db.publishPrepareMu.Unlock()
+				publishPrepareLocked = true
 				break
 			}
 			db.publishPrepareMu.Unlock()
+			recoverableRoots.Release()
+			recoverableRoots = nil
 			if attempt == maxStaleScanRetries {
+				stats.AbortedStaleScan = true
 				return stats, nil
 			}
 		}
 	}
-	{
+	if recoverableRoots == nil {
 		var err error
 		if opts.DryRun {
 			recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
@@ -328,7 +401,6 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		if err != nil {
 			return stats, err
 		}
-		defer recoverableRoots.Release()
 		recoverableReferenced, err := db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
 		if err != nil {
 			return stats, err

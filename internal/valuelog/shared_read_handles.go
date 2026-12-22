@@ -149,6 +149,11 @@ func (p *sharedReadFilePool) removeIfSame(identity rootpublication.StableIdentit
 // engine/caching's valueLogReader alongside engine/db's valueLogManager) reuse
 // a single OS file descriptor per physical segment and skip in-flight
 // unpublished segments during directory scans.
+//
+// Each manager belongs to a single sharing group for its lifetime; calling
+// ShareReadHandles to reattach m from one sharing group to a different group
+// is a no-op so hidden marks and read handles stay owned by their original
+// group.
 func (m *Manager) ShareReadHandles(primary *Manager) {
 	if m == nil || primary == nil || m == primary {
 		return
@@ -164,15 +169,21 @@ func (m *Manager) ShareReadHandles(primary *Manager) {
 	if primary.hiddenUnpublished == nil {
 		primary.hiddenUnpublished = newUnpublishedSegmentSet()
 	}
+	primary.hiddenUnpublishedShared = true
 	pool := primary.readHandles
 	hidden := primary.hiddenUnpublished
 	primary.mu.Unlock()
 
 	m.mu.Lock()
 	if !m.closing {
+		if m.hiddenUnpublishedShared && m.hiddenUnpublished != hidden {
+			m.mu.Unlock()
+			return
+		}
 		prevHidden := m.hiddenUnpublished
 		m.readHandles = pool
 		m.hiddenUnpublished = hidden
+		m.hiddenUnpublishedShared = true
 		if prevHidden != nil && prevHidden != hidden {
 			hidden.mergeFrom(prevHidden)
 		}

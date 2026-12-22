@@ -458,27 +458,77 @@ func TestSharedReadHandlesSharesHiddenUnpublishedSegments(t *testing.T) {
 		t.Fatalf("m2.Read(ptr2) mismatch after seq reuse")
 	}
 
-	// Concurrent hide/unhide + Refresh race check.
+	// Verify reattaching m2 from m1's group to a different group m3 does not
+	// copy m1's active hidden marks into m3.
+	m3, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m3 NewManager: %v", err)
+	}
+	defer func() { _ = m3.Close() }()
+	crossID, err := EncodeFileID(253, 14)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 14): %v", err)
+	}
+	m1.HideUnpublishedSegment(crossID)
+	m2.ShareReadHandles(m3)
+	if m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("cross-group ShareReadHandles leaked m1 hidden mark into m3")
+	}
+	m1.UnhideUnpublishedSegment(crossID)
+	if m1.IsUnpublishedSegment(crossID) || m2.IsUnpublishedSegment(crossID) || m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("expected hidden mark released cleanly across all managers")
+	}
+
+	// Concurrent hide -> create -> remove -> unhide on the same path/ID while
+	// m2 repeatedly calls Refresh must never leak the unpublished file or
+	// fail with path was rebound.
 	raceID, err := EncodeFileID(253, 13)
 	if err != nil {
 		t.Fatalf("EncodeFileID(253, 13): %v", err)
 	}
+	racePath := filepath.Join(dir, "value-l253-000013.log")
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	errCh := make(chan error, 8)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 64; i++ {
+		defer close(stop)
+		for i := 0; i < 32; i++ {
 			m1.HideUnpublishedSegment(raceID)
-			_ = m2.IsUnpublishedSegment(raceID)
+			w, err := NewWriter(racePath, raceID)
+			if err != nil {
+				m1.UnhideUnpublishedSegment(raceID)
+				errCh <- err
+				return
+			}
+			_, appendErr := w.Append(0, nil, uint64(100+i), bytes.Repeat([]byte("race-"), 16))
+			closeErr := w.Close()
+			rmErr := os.Remove(racePath)
 			m1.UnhideUnpublishedSegment(raceID)
+			if err := errors.Join(appendErr, closeErr, rmErr); err != nil {
+				errCh <- err
+				return
+			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 32; i++ {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			if err := m2.Refresh(); err != nil {
 				errCh <- err
+				return
+			}
+			m2.mu.RLock()
+			_, leaked := m2.files[raceID]
+			m2.mu.RUnlock()
+			if leaked {
+				errCh <- errors.New("concurrent Refresh opened hidden unpublished race segment")
 				return
 			}
 		}
@@ -486,6 +536,6 @@ func TestSharedReadHandlesSharesHiddenUnpublishedSegments(t *testing.T) {
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("concurrent Refresh failed: %v", err)
+		t.Fatalf("concurrent hide/create/remove/Refresh failed: %v", err)
 	}
 }

@@ -2012,6 +2012,7 @@ type Manager struct {
 	multiCurrentWritableLanes map[uint32]bool
 	reservedRewriteLanes      [256]bool
 	hiddenUnpublished         *unpublishedSegmentSet
+	hiddenUnpublishedShared   bool
 
 	refreshScans atomic.Uint64
 
@@ -2916,17 +2917,32 @@ func (m *Manager) refreshDiscover() error {
 				}
 			}
 		}
+		hidden := m.hiddenUnpublished
 		for _, seg := range segments {
-			if m.hiddenUnpublished.isHidden(seg.id) {
-				continue
+			if hidden != nil {
+				// Hold the shared hidden-set read lock from membership check
+				// through discovery registration so a concurrent Hide + create
+				// cannot slip between the check and os.Open on a stale listing.
+				hidden.mu.RLock()
+				if hidden.counts[seg.id] > 0 {
+					hidden.mu.RUnlock()
+					continue
+				}
 			}
 			if existing := m.files[seg.id]; existing != nil && existing.IsZombie.Load() && filepath.Clean(existing.Path) == filepath.Clean(seg.path) {
+				if hidden != nil {
+					hidden.mu.RUnlock()
+				}
 				// Retirement owns this entry until deletion (including any retry)
 				// completes. Its handle may already be closed before unlink, so
 				// refresh must neither stat it nor resurrect it as a live segment.
 				continue
 			}
-			if err := m.registerSegmentLocked(seg.path, seg.id, true); err != nil {
+			err := m.registerSegmentLocked(seg.path, seg.id, true)
+			if hidden != nil {
+				hidden.mu.RUnlock()
+			}
+			if err != nil {
 				cleanupRefused := m.closeErr != nil
 				m.mu.Unlock()
 				// Error traversal can consult the same original Manager receipt.

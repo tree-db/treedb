@@ -160,6 +160,7 @@ type DB struct {
 	leafPageLogVersion                uint64
 	leafPageReadCache                 *leafPageReadCache
 	leafGenerationManifest            *leafGenerationManifest
+	leafGenerationManifestEpoch       atomic.Uint64
 	leafGenerationSealedCount         atomic.Int64
 	leafGenerationRetiringCount       atomic.Int64
 	leafPackFallbackSeqMu             sync.Mutex
@@ -185,6 +186,7 @@ type DB struct {
 	// Test hooks used for exact compaction phase-boundary coordination.
 	compactStorageBeforePhase           func(string)
 	compactStorageAfterPhase            func(string)
+	compactStorageBeforeDetachCheck     func(bool)
 	compactStorageVacuumIndexOnlineHook func(context.Context, bool) error
 	// Test hook used to observe whether fenced value-log reclaim resolved
 	// referenced segments through the tracker or the full-scan fallback.

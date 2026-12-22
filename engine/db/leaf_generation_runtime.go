@@ -86,6 +86,7 @@ func (db *DB) setLeafGenerationManifestLocked(manifest *leafGenerationManifest) 
 	sealed, retiring := countLeafGenerationStatesForCounters(manifest)
 	db.leafGenerationSealedCount.Store(sealed)
 	db.leafGenerationRetiringCount.Store(retiring)
+	db.leafGenerationManifestEpoch.Add(1)
 }
 
 func (db *DB) currentLeafGenerationStateVersion() uint64 {

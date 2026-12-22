@@ -332,6 +332,12 @@ func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing
 	wrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
 	database.SetLeafPageLog(wrapper)
 
+	var detachChecks []bool
+	database.compactStorageBeforeDetachCheck = func(skipped bool) {
+		detachChecks = append(detachChecks, skipped)
+	}
+	t.Cleanup(func() { database.compactStorageBeforeDetachCheck = nil })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := database.CompactStorage(ctx, CompactStorageOptions{
@@ -344,13 +350,56 @@ func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing
 	if got := database.LeafGenerationSealedCount(); got != mustCountSealedFromManifest(database) {
 		t.Fatalf("LeafGenerationSealedCount=%d, want %d", got, mustCountSealedFromManifest(database))
 	}
-	// Because sealCompactStorageCurrentLeafGenerationWithVersion detaches the
-	// newly-sealed current generation once and the wrapper has no extra sealed
-	// segments, subsequent pack passes and leaf-generation-gc must not issue
-	// redundant detach calls while no active writer points at a sealed segment.
-	t.Logf("detachCalls=%d currentCalls=%d sealedCount=%d", wrapper.detachCalls.Load(), wrapper.currentCalls.Load(), database.LeafGenerationSealedCount())
+	// leaf-generation-pack-1 installs a new manifest revision for the rewritten
+	// segment, so the post-pack guard must re-check (not falsely skip) and
+	// still avoid calling DetachSealedLeafPageLogSegments again.
+	t.Logf("detachChecks=%v detachCalls=%d currentCalls=%d sealedCount=%d", detachChecks, wrapper.detachCalls.Load(), wrapper.currentCalls.Load(), database.LeafGenerationSealedCount())
+	if len(detachChecks) == 0 || detachChecks[0] {
+		t.Fatalf("expected post-pack detach check to run after pack manifest install, got checks=%v", detachChecks)
+	}
 	if got := wrapper.detachCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 detach call (during initial seal), got %d", got)
+	}
+
+	// Directly verify shouldSkipCompactStorageDetach returns true when the
+	// stamp is unchanged and false when manifestEpoch, leafGenerationStateVersion,
+	// or leafPageLogVersion changes.
+	_, sealedStamp, err := database.sealCompactStorageCurrentLeafGenerationWithStamp(nil)
+	if err != nil {
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithStamp: %v", err)
+	}
+	if !database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected unchanged stamp %+v to skip detach check", sealedStamp)
+	}
+	database.mu.Lock()
+	database.setLeafGenerationManifestLocked(database.leafGenerationManifest)
+	database.mu.Unlock()
+	if database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected manifest epoch install to invalidate detach stamp %+v", sealedStamp)
+	}
+	_, sealedStamp, err = database.sealCompactStorageCurrentLeafGenerationWithStamp(nil)
+	if err != nil {
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithStamp (2): %v", err)
+	}
+	if !database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected refreshed stamp %+v to skip detach check", sealedStamp)
+	}
+	if err := database.publishLeafGenerationState(false); err != nil {
+		t.Fatalf("publishLeafGenerationState: %v", err)
+	}
+	if database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected LeafGenerationStateVersion bump to invalidate detach stamp %+v", sealedStamp)
+	}
+	_, sealedStamp, err = database.sealCompactStorageCurrentLeafGenerationWithStamp(nil)
+	if err != nil {
+		t.Fatalf("sealCompactStorageCurrentLeafGenerationWithStamp (3): %v", err)
+	}
+	if !database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected refreshed stamp %+v to skip detach check", sealedStamp)
+	}
+	database.SetLeafPageLog(wrapper)
+	if database.shouldSkipCompactStorageDetach(sealedStamp) {
+		t.Fatalf("expected SetLeafPageLog leafPageLogVersion bump to invalidate detach stamp %+v", sealedStamp)
 	}
 }
 
@@ -435,6 +484,51 @@ func TestLeafGenerationGC_DetachesPendingCreatedSealedSegment(t *testing.T) {
 	}
 	if got := wrapper.detachCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 detach call for pending sealed segment, got %d", got)
+	}
+}
+
+type detachOnlyLeafLog struct {
+	LeafPageLog
+	detachCalls atomic.Int64
+	lastIDs     map[uint32]struct{}
+}
+
+func (l *detachOnlyLeafLog) DetachSealedLeafPageLogSegments(sealedRawFileIDs map[uint32]struct{}) error {
+	l.detachCalls.Add(1)
+	l.lastIDs = make(map[uint32]struct{}, len(sealedRawFileIDs))
+	for id := range sealedRawFileIDs {
+		l.lastIDs[id] = struct{}{}
+	}
+	return nil
+}
+
+func TestLeafGenerationGC_DetachesFallbackWhenLogDoesNotReportSegments(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "fb", 256, 'a')
+	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	raw1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "fb", 256, 'b')
+
+	// Wrap a nil-reporting stub so it implements ONLY LeafPageLogSealedSegmentDetacher.
+	var emptyBase LeafPageLog
+	detacher := &detachOnlyLeafLog{LeafPageLog: emptyBase}
+	database.SetLeafPageLog(detacher)
+	t.Cleanup(func() { database.SetLeafPageLog(leafLog) })
+
+	if _, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
+		DetachSealedCurrentWriters: true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	if got := detacher.detachCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 fallback detach call for detach-only log, got %d", got)
+	}
+	if _, ok := detacher.lastIDs[raw1]; !ok {
+		t.Fatalf("expected sealed raw1=%d passed to detach-only log, got %v", raw1, detacher.lastIDs)
 	}
 }
 

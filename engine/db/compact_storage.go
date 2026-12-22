@@ -1272,7 +1272,11 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			return stats, err
 		}
 		if opts.Mode != CompactStorageQuick && compactLeafLog == nil {
-			if !lastDetachedLeafStamp.valid || db.currentLeafDetachStamp() != lastDetachedLeafStamp {
+			skipped := db.shouldSkipCompactStorageDetach(lastDetachedLeafStamp)
+			if db.compactStorageBeforeDetachCheck != nil {
+				db.compactStorageBeforeDetachCheck(skipped)
+			}
+			if !skipped {
 				_, detachedStamp, err := db.detachCompactStorageSealedLeafWritersWithStamp()
 				if err != nil {
 					return stats, err
@@ -1971,6 +1975,7 @@ func compactStorageHasMaterialStaleValueLogDebt(plan ValueLogRewritePlan) bool {
 
 type compactStorageLeafDetachStamp struct {
 	valid                      bool
+	manifestEpoch              uint64
 	leafGenerationStateVersion uint64
 	leafPageLogVersion         uint64
 }
@@ -1978,6 +1983,7 @@ type compactStorageLeafDetachStamp struct {
 func (db *DB) currentLeafDetachStampLocked() compactStorageLeafDetachStamp {
 	return compactStorageLeafDetachStamp{
 		valid:                      true,
+		manifestEpoch:              db.leafGenerationManifestEpoch.Load(),
 		leafGenerationStateVersion: db.currentLeafGenerationStateVersion(),
 		leafPageLogVersion:         db.leafPageLogVersion,
 	}
@@ -2111,6 +2117,28 @@ func (db *DB) detachCompactStorageSealedLeafWritersWithStamp() (bool, compactSto
 	return detached, db.currentLeafDetachStampLocked(), nil
 }
 
+func collectAllSealedLeafRawFileIDs(manifest *leafGenerationManifest) map[uint32]struct{} {
+	if manifest == nil {
+		return nil
+	}
+	var detachSet map[uint32]struct{}
+	for _, gen := range manifest.Generations {
+		if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
+			continue
+		}
+		for _, rawID := range gen.FileIDs {
+			if rawID == 0 {
+				continue
+			}
+			if detachSet == nil {
+				detachSet = make(map[uint32]struct{}, len(manifest.Generations))
+			}
+			detachSet[rawID] = struct{}{}
+		}
+	}
+	return detachSet
+}
+
 func collectActiveSealedLeafRawFileIDs(manifest *leafGenerationManifest, activeRawFileIDs map[uint32]struct{}) map[uint32]struct{} {
 	if manifest == nil || len(activeRawFileIDs) == 0 {
 		return nil
@@ -2136,12 +2164,33 @@ func collectActiveSealedLeafRawFileIDs(manifest *leafGenerationManifest, activeR
 	return detachSet
 }
 
+func (db *DB) shouldSkipCompactStorageDetach(lastDetached compactStorageLeafDetachStamp) bool {
+	return lastDetached.valid && db.currentLeafDetachStamp() == lastDetached
+}
+
 func leafPageLogReportsCurrentSegments(log LeafPageLog) bool {
 	if log == nil {
 		return false
 	}
 	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
 		return leafPageLogReportsCurrentSegments(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		if len(lanes) == 0 {
+			return false
+		}
+		sawLane := false
+		for _, lane := range lanes {
+			if lane == nil {
+				continue
+			}
+			sawLane = true
+			if !leafPageLogReportsCurrentSegments(lane) {
+				return false
+			}
+		}
+		return sawLane
 	}
 	if _, ok := log.(LeafPageLogCurrentSegmentProvider); ok {
 		return true
@@ -2185,21 +2234,31 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
-	beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil {
-		return false, err
-	}
-	detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
-	if err != nil || len(detachCandidates) == 0 {
-		return false, err
-	}
 	var detachSet map[uint32]struct{}
-	if manifest != nil {
-		detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
+	if !leafPageLogReportsCurrentSegments(db.leafPageLog) {
+		if manifest != nil {
+			detachSet = collectAllSealedLeafRawFileIDs(manifest)
+		} else {
+			db.mu.RLock()
+			detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+			db.mu.RUnlock()
+		}
 	} else {
-		db.mu.RLock()
-		detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
-		db.mu.RUnlock()
+		beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
+		if err != nil {
+			return false, err
+		}
+		detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
+		if err != nil || len(detachCandidates) == 0 {
+			return false, err
+		}
+		if manifest != nil {
+			detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
+		} else {
+			db.mu.RLock()
+			detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+			db.mu.RUnlock()
+		}
 	}
 	if len(detachSet) == 0 {
 		return false, nil

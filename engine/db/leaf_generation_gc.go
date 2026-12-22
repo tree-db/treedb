@@ -481,20 +481,26 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 			return stats, false, err
 		}
 		if detachSealedCurrentWriters && db.leafPageLog != nil {
-			var err error
-			currentFileIDs, err = db.currentLeafPageLogRawFileIDSet()
-			if err != nil {
-				return stats, false, err
-			}
-			haveCurrentFileIDs = true
-			detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
-			if err != nil {
-				return stats, false, err
-			}
-			if len(detachCandidates) > 0 {
+			if !leafPageLogReportsCurrentSegments(db.leafPageLog) {
 				db.mu.RLock()
-				detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+				detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 				db.mu.RUnlock()
+			} else {
+				var err error
+				currentFileIDs, err = db.currentLeafPageLogRawFileIDSet()
+				if err != nil {
+					return stats, false, err
+				}
+				haveCurrentFileIDs = true
+				detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
+				if err != nil {
+					return stats, false, err
+				}
+				if len(detachCandidates) > 0 {
+					db.mu.RLock()
+					detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+					db.mu.RUnlock()
+				}
 			}
 			if len(detachedSealedRawFileIDs) > 0 {
 				if err := detachSealedLeafPageLogSegments(db.leafPageLog, detachedSealedRawFileIDs); err != nil {

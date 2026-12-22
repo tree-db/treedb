@@ -4860,7 +4860,7 @@ func TestCompactStorageFullSmallPrimaryConsolidationSelectorRules(t *testing.T) 
 		{Mode: CompactStorageQuick},
 		{Mode: CompactStorageFull, ValueLogRewriteMinSegmentStaleRatio: 0.30},
 		{Mode: CompactStorageFull, ValueLogRewriteMinSegmentStaleBytes: 4096},
-		{Mode: CompactStorageFull, ValueLogRewriteMaxSegmentBytes: compactStorageFullConsolidateSmallValueLogMaxBytes},
+		{Mode: CompactStorageFull, ValueLogRewriteMaxSegmentBytes: compactStorageFullConsolidateSmallValueLogMinCapBytes},
 	} {
 		got := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(opts), nil)
 		if got.consolidateSmallPrimarySegmentsMaxBytes != 0 {

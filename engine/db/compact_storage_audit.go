@@ -1048,6 +1048,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 		activeValid = true
 		if db.valueLogManager != nil {
 			opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+			opts.coalesceWritableFileIDs = db.currentWritableFileIDSet()
 		}
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()

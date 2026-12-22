@@ -102,8 +102,42 @@ func TestSelectRewriteSourceSegments_CoalescesSingleFileSpilledRewriteLanes(t *t
 		}
 	}
 
-	// Verify HasSmallRewriteLaneCoalesceCandidates also sees unreserved lanes
-	// 125..127 even when default lane 253 is reserved.
+	// Verify selector admits sealed singleton spill lanes even when
+	// currentValueLogIDs marks the highest-seq file in each lane as active,
+	// provided coalesceWritableFileIDs excludes those files.
+	singletonActive := currentValueLogIDs(&valuelog.Set{Files: files})
+	opts.coalesceWritableFileIDs = map[uint32]struct{}{}
+	selSingleton, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), opts, files, singletonActive, live, false, sizes,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodecWithSizes(singleton): %v", err)
+	}
+	for _, want := range []uint32{l125, l126, l127} {
+		if _, ok := selSingleton[want]; !ok {
+			t.Fatalf("expected singleton spilled lane segment %d selected when not writable, got %v", want, selSingleton)
+		}
+	}
+	for _, skip := range []uint32{l253, l254, l255, l0} {
+		if _, ok := selSingleton[skip]; ok {
+			t.Fatalf("unexpectedly selected reserved/system/leaf/primary segment %d in singleton pass %v", skip, selSingleton)
+		}
+	}
+	// If a singleton spill lane IS marked writable, it must remain excluded.
+	opts.coalesceWritableFileIDs = map[uint32]struct{}{l125: {}, l126: {}}
+	selWritable, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), opts, files, singletonActive, live, false, sizes,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodecWithSizes(writable): %v", err)
+	}
+	if len(selWritable) != 0 {
+		t.Fatalf("expected 0 selected when only 1 sealed singleton lane remains, got %v", selWritable)
+	}
+
+	// Verify HasSmallRewriteLaneCoalesceCandidates also sees unreserved
+	// singleton lanes 125 and 126 (1 sealed file per lane) even when lane 253
+	// is reserved.
 	dir := t.TempDir()
 	d, err := Open(Options{Dir: dir})
 	if err != nil {
@@ -117,21 +151,28 @@ func TestSelectRewriteSourceSegments_CoalescesSingleFileSpilledRewriteLanes(t *t
 	}{
 		{l125, files[l125]},
 		{l126, files[l126]},
-		{id(125, 2), rewriteSelectorTestFile(t, "value-l125-000002.log", 200<<10)},
-		{id(126, 2), rewriteSelectorTestFile(t, "value-l126-000002.log", 200<<10)},
 	} {
 		if err := d.valueLogManager.RegisterSegment(pair.file.Path, pair.id); err != nil {
 			t.Fatalf("RegisterSegment(%d): %v", pair.id, err)
 		}
 	}
 	if !d.HasSmallRewriteLaneCoalesceCandidates(ValueLogRewriteOnlineOptions{MaxSegmentBytes: 64 << 20}) {
-		t.Fatal("HasSmallRewriteLaneCoalesceCandidates=false want true for unreserved single-file lanes 125/126 when lane 253 is reserved")
+		t.Fatal("HasSmallRewriteLaneCoalesceCandidates=false want true for unreserved singleton lanes 125/126 when lane 253 is reserved")
 	}
 }
 
 func TestCompactStorageFullSmallPrimaryConsolidationCeiling4MiB(t *testing.T) {
 	if compactStorageFullConsolidateSmallValueLogMaxBytes != 4<<20 {
 		t.Fatalf("compactStorageFullConsolidateSmallValueLogMaxBytes=%d want %d", compactStorageFullConsolidateSmallValueLogMaxBytes, int64(4<<20))
+	}
+	// Explicit output caps in (1 MiB, 4 MiB] must still consolidate segments
+	// strictly smaller than the cap.
+	cappedOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		ValueLogRewriteMaxSegmentBytes: 2 << 20,
+	}), nil)
+	if got, want := cappedOpts.consolidateSmallPrimarySegmentsMaxBytes, int64((2<<20)-1); got != want {
+		t.Fatalf("2 MiB cap consolidateSmallPrimarySegmentsMaxBytes=%d want %d", got, want)
 	}
 	id := func(seq uint32) uint32 {
 		t.Helper()

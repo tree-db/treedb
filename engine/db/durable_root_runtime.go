@@ -363,6 +363,13 @@ func oldestRecoverableSlotCommitV1(commits [2]uint64) (uint64, error) {
 	return oldest, nil
 }
 
+func reuseCapabilityForMinPinnedV1(oldest, minPinned uint64) (freelist.ReuseCapability, error) {
+	if minPinned == 0 {
+		return freelist.NewBlockingReuseCapability(oldest)
+	}
+	return freelist.NewReuseCapability(oldest, minPinned, 0)
+}
+
 func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freelist.ReuseCapability, error) {
 	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
 	if err != nil {
@@ -375,7 +382,7 @@ func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freeli
 			}
 		}
 	}
-	return freelist.NewReuseCapability(oldest, db.MinPinnedSnapshotCommitSeq(), 0)
+	return reuseCapabilityForMinPinnedV1(oldest, db.MinPinnedSnapshotCommitSeq())
 }
 
 // durableRootReuseCapabilityForPublishV1 derives the reuse capability while
@@ -397,7 +404,7 @@ func (db *DB) durableRootReuseCapabilityForPublishV1(current durableRootRuntimeV
 	if state := db.state.Load(); state != nil {
 		visibleFloor = state.primaryRetentionCommitV5()
 	}
-	return freelist.NewReuseCapability(oldest, db.minPinnedSnapshotCommitSeqForDurablePublish(visibleFloor), 0)
+	return reuseCapabilityForMinPinnedV1(oldest, db.minPinnedSnapshotCommitSeqForDurablePublish(visibleFloor))
 }
 
 func durableManifestFromResourcesV1(resources *rootpublication.StableResourceSet) (*rootpublication.DependencyManifestV1, error) {

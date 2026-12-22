@@ -147,8 +147,14 @@ type ReuseCapability struct {
 	oldestRecoverableCommitSeq uint64
 	minPinnedSnapshotCommitSeq uint64
 	historyFloorCommitSeq      uint64
+	blockAll                   bool
 }
 
+// NewReuseCapability constructs a reuse capability where minPinned==0 and
+// historyFloor==0 mean "unconstrained" for standalone callers. Callers whose
+// pin scanner uses 0 to mean "block all reuse" (for example
+// DB.MinPinnedSnapshotCommitSeq during an in-flight snapshot acquisition) must
+// call NewBlockingReuseCapability instead.
 func NewReuseCapability(oldestRecoverable, minPinned, historyFloor uint64) (ReuseCapability, error) {
 	if oldestRecoverable == 0 {
 		return ReuseCapability{}, fmt.Errorf("%w: missing recoverable root horizon", ErrGenerationFormat)
@@ -156,7 +162,20 @@ func NewReuseCapability(oldestRecoverable, minPinned, historyFloor uint64) (Reus
 	return ReuseCapability{oldestRecoverableCommitSeq: oldestRecoverable, minPinnedSnapshotCommitSeq: minPinned, historyFloorCommitSeq: historyFloor}, nil
 }
 
+// NewBlockingReuseCapability constructs a reuse capability that preserves
+// oldestRecoverable for telemetry while unconditionally blocking all retired
+// page reuse and pruning (e.g. when a pin scan returns 0 conservatively).
+func NewBlockingReuseCapability(oldestRecoverable uint64) (ReuseCapability, error) {
+	if oldestRecoverable == 0 {
+		return ReuseCapability{}, fmt.Errorf("%w: missing recoverable root horizon", ErrGenerationFormat)
+	}
+	return ReuseCapability{oldestRecoverableCommitSeq: oldestRecoverable, blockAll: true}, nil
+}
+
 func (h ReuseCapability) permits(last uint64) bool {
+	if h.blockAll {
+		return false
+	}
 	return h.oldestRecoverableCommitSeq != 0 && last < h.oldestRecoverableCommitSeq && (h.minPinnedSnapshotCommitSeq == 0 || last < h.minPinnedSnapshotCommitSeq) && (h.historyFloorCommitSeq == 0 || last < h.historyFloorCommitSeq)
 }
 
@@ -165,7 +184,11 @@ func (h ReuseCapability) permits(last uint64) bool {
 type RecoveryHorizon struct{ OldestRecoverableCommitSeq, MinPinnedSnapshotCommitSeq, HistoryFloorCommitSeq uint64 }
 
 func (h RecoveryHorizon) capability() ReuseCapability {
-	return ReuseCapability{h.OldestRecoverableCommitSeq, h.MinPinnedSnapshotCommitSeq, h.HistoryFloorCommitSeq}
+	return ReuseCapability{
+		oldestRecoverableCommitSeq: h.OldestRecoverableCommitSeq,
+		minPinnedSnapshotCommitSeq: h.MinPinnedSnapshotCommitSeq,
+		historyFloorCommitSeq:      h.HistoryFloorCommitSeq,
+	}
 }
 
 type FreelistTxnStats struct {
@@ -521,6 +544,9 @@ func (t *FreelistTxn) Retire(id, seq uint64) {
 }
 
 func capabilityThreshold(c ReuseCapability) uint64 {
+	if c.blockAll {
+		return 0
+	}
 	threshold := c.oldestRecoverableCommitSeq
 	for _, value := range []uint64{c.minPinnedSnapshotCommitSeq, c.historyFloorCommitSeq} {
 		if value != 0 && (threshold == 0 || value < threshold) {

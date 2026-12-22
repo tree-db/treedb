@@ -144,6 +144,8 @@ func (p *sharedReadFilePool) removeIfSame(identity rootpublication.StableIdentit
 	p.mu.Unlock()
 }
 
+var shareReadHandlesMu sync.Mutex
+
 // ShareReadHandles attaches m to primary's shared read-only segment handle pool
 // and shared hidden-unpublished segment set so layered managers (such as
 // engine/caching's valueLogReader alongside engine/db's valueLogManager) reuse
@@ -152,14 +154,26 @@ func (p *sharedReadFilePool) removeIfSame(identity rootpublication.StableIdentit
 //
 // Each manager belongs to a single sharing group for its lifetime; calling
 // ShareReadHandles to reattach m from one sharing group to a different group
-// is a no-op so hidden marks and read handles stay owned by their original
-// group.
+// is a no-op that leaves both managers unchanged so hidden marks and read
+// handles stay owned by their original group.
 func (m *Manager) ShareReadHandles(primary *Manager) {
 	if m == nil || primary == nil || m == primary {
 		return
 	}
+	shareReadHandlesMu.Lock()
+	defer shareReadHandlesMu.Unlock()
+
+	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return
+	}
+	mAlreadyShared := m.hiddenUnpublishedShared
+	mPrevHidden := m.hiddenUnpublished
+	m.mu.Unlock()
+
 	primary.mu.Lock()
-	if primary.closing {
+	if primary.closing || (mAlreadyShared && mPrevHidden != primary.hiddenUnpublished) {
 		primary.mu.Unlock()
 		return
 	}
@@ -175,11 +189,7 @@ func (m *Manager) ShareReadHandles(primary *Manager) {
 	primary.mu.Unlock()
 
 	m.mu.Lock()
-	if !m.closing {
-		if m.hiddenUnpublishedShared && m.hiddenUnpublished != hidden {
-			m.mu.Unlock()
-			return
-		}
+	if !m.closing && (!m.hiddenUnpublishedShared || m.hiddenUnpublished == hidden) {
 		prevHidden := m.hiddenUnpublished
 		m.readHandles = pool
 		m.hiddenUnpublished = hidden

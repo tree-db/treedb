@@ -474,6 +474,12 @@ func TestSharedReadHandlesSharesHiddenUnpublishedSegments(t *testing.T) {
 	if m3.IsUnpublishedSegment(crossID) {
 		t.Fatalf("cross-group ShareReadHandles leaked m1 hidden mark into m3")
 	}
+	// Rejected m2.ShareReadHandles(m3) must leave m3 unattached so it can still
+	// perform its first attachment to m1's group.
+	m3.ShareReadHandles(m1)
+	if !m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("expected m3 to attach to m1 after rejected cross-group call")
+	}
 	m1.UnhideUnpublishedSegment(crossID)
 	if m1.IsUnpublishedSegment(crossID) || m2.IsUnpublishedSegment(crossID) || m3.IsUnpublishedSegment(crossID) {
 		t.Fatalf("expected hidden mark released cleanly across all managers")

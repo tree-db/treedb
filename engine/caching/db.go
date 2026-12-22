@@ -22708,7 +22708,7 @@ func (db *DB) startVlogGenerationLoop() {
 		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 		return
 	}
-	if !db.disableJournal && !db.privateCOWLeafPackEnabled() && !db.privateCOWValueLogCodecUpgradeEnabled() {
+	if !db.disableJournal && !db.privateCOWLeafPackEnabled() && !db.privateCOWValueLogCodecUpgradeEnabled() && !db.nonCOWLeafMaintenanceEnabled() {
 		// Other WAL-on profiles start with the periodic scheduler disabled and re-enable
 		// it only after the caller transitions back to steady phase. The loop still
 		// starts here so later steady-phase arming never needs to spawn a new
@@ -22808,6 +22808,14 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 		// On WAL-on stores, the vlogGenerationLoop is armed solely for
 		// private-COW maintenance unless legacy periodic maintenance was
 		// explicitly enabled; do not fall through to legacy non-COW rewrite.
+		if !db.disableJournal {
+			return false
+		}
+	}
+	if db.nonCOWLeafMaintenanceEnabled() {
+		if db.maybeRunPeriodicNonCOWLeafMaintenance(time.Now(), runGC) {
+			return true
+		}
 		if !db.disableJournal {
 			return false
 		}

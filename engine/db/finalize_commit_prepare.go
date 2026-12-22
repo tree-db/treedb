@@ -4,9 +4,103 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"treedb.dev/internal/durabilitycut"
 )
+
+// publishPrepareGate prevents value-log GC from scanning reachability and
+// deleting freshly flushed publish output before the referencing root is
+// installed or abandoned.
+//
+// Top-level callers acquire RLock (writer-preferring so GC is not starved by
+// unserialized writes). Callers that already hold writeMu or durablePublishMu
+// acquire RLockNested, which blocks only while an exclusive Lock is active and
+// never behind a waiting writer. Because exclusive Lock holders never block on
+// writeMu or durablePublishMu (using TryLock on durablePublishMu), RLockNested
+// breaks every 3-way AB-BA cycle between a waiting GC writer, an optimistic
+// reader waiting on writeMu/durablePublishMu, and a serialized/grouped writer
+// holding writeMu/durablePublishMu.
+type publishPrepareGate struct {
+	mu            sync.Mutex
+	cond          *sync.Cond
+	readers       int
+	writerActive  bool
+	writerWaiting int
+}
+
+func (g *publishPrepareGate) waitLocked() {
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	g.cond.Wait()
+}
+
+func (g *publishPrepareGate) RLock() {
+	g.mu.Lock()
+	for g.writerActive || g.writerWaiting > 0 {
+		g.waitLocked()
+	}
+	g.readers++
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) RLockNested() {
+	g.mu.Lock()
+	for g.writerActive {
+		g.waitLocked()
+	}
+	g.readers++
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) RUnlock() {
+	g.mu.Lock()
+	if g.readers <= 0 {
+		g.mu.Unlock()
+		panic("treedb: RUnlock of unlocked publishPrepareGate")
+	}
+	g.readers--
+	if g.readers == 0 && g.writerWaiting > 0 && g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) Lock() {
+	g.mu.Lock()
+	g.writerWaiting++
+	for g.writerActive || g.readers > 0 {
+		g.waitLocked()
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+}
+
+func (g *publishPrepareGate) TryLock() bool {
+	g.mu.Lock()
+	if g.writerActive || g.readers > 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.writerActive = true
+	g.mu.Unlock()
+	return true
+}
+
+func (g *publishPrepareGate) Unlock() {
+	g.mu.Lock()
+	if !g.writerActive {
+		g.mu.Unlock()
+		panic("treedb: Unlock of unlocked publishPrepareGate")
+	}
+	g.writerActive = false
+	if g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
 
 // finalizeCommitPrepareGuard keeps value-log GC from scanning reachability and
 // deleting freshly flushed publish output before the root that references it is
@@ -128,6 +222,14 @@ func (db *DB) finalizeDependencySyncEvent(valueLogAppender ValueLogAppender) (du
 }
 
 func (db *DB) acquireFinalizeCommitPrepareGuard() (*finalizeCommitPrepareGuard, error) {
+	return db.acquireFinalizeCommitPrepareGuardMode(false)
+}
+
+func (db *DB) acquireFinalizeCommitPrepareGuardNested() (*finalizeCommitPrepareGuard, error) {
+	return db.acquireFinalizeCommitPrepareGuardMode(true)
+}
+
+func (db *DB) acquireFinalizeCommitPrepareGuardMode(nested bool) (*finalizeCommitPrepareGuard, error) {
 	if db == nil {
 		return nil, ErrClosed
 	}
@@ -140,7 +242,11 @@ func (db *DB) acquireFinalizeCommitPrepareGuard() (*finalizeCommitPrepareGuard, 
 	if db.idx.Load() == nil {
 		return nil, errors.New("missing index")
 	}
-	db.publishPrepareMu.RLock()
+	if nested {
+		db.publishPrepareMu.RLockNested()
+	} else {
+		db.publishPrepareMu.RLock()
+	}
 	return &finalizeCommitPrepareGuard{db: db}, nil
 }
 
@@ -169,6 +275,18 @@ func (db *DB) flushFinalizeCommitPrepareGuard(guard *finalizeCommitPrepareGuard,
 
 func (db *DB) prepareFinalizeCommitDurability(sync bool) (*finalizeCommitPrepareGuard, error) {
 	guard, err := db.acquireFinalizeCommitPrepareGuard()
+	if err != nil {
+		return nil, err
+	}
+	if err := db.flushFinalizeCommitPrepareGuard(guard, sync); err != nil {
+		guard.Release()
+		return nil, err
+	}
+	return guard, nil
+}
+
+func (db *DB) prepareFinalizeCommitDurabilityNested(sync bool) (*finalizeCommitPrepareGuard, error) {
+	guard, err := db.acquireFinalizeCommitPrepareGuardNested()
 	if err != nil {
 		return nil, err
 	}

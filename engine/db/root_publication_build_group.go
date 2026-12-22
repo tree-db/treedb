@@ -589,7 +589,10 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 		}
 	}
 	group.releaseWriteLocked()
-	publishPrepareGuard, err := db.prepareFlushApplyPublish(syncWrite)
+	// durablePublishMu is already held for the build group; use nested read
+	// admission so a waiting GC writer cannot deadlock with an optimistic reader
+	// waiting for durablePublishMu.
+	publishPrepareGuard, err := db.prepareFlushApplyPublishNested(syncWrite)
 	if err != nil {
 		return err
 	}

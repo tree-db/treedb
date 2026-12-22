@@ -856,7 +856,10 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 
 	b.db.writeMu.Unlock()
 	rootLocksReleased = true
-	publishPrepareGuard, err := b.db.prepareFlushApplyPublish(sync)
+	// durablePublishMu is already held by writeSerializedAttempt; use nested
+	// read admission so a waiting GC writer cannot deadlock with an optimistic
+	// reader waiting for durablePublishMu.
+	publishPrepareGuard, err := b.db.prepareFlushApplyPublishNested(sync)
 	if err != nil {
 		b.db.releasePendingValueLogAppendFileIDsFromBatch(b.batch)
 		b.db.observeRawBatchSpanNativePublishFallback(rawSpanPlan, spanNativePublishSnapshot, FlushSpanRunFallbackOutputOwnershipFailure)

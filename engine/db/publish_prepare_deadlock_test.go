@@ -156,6 +156,13 @@ func TestFinalizeCommitAndMarkValueLogZombieNoDeadlock(t *testing.T) {
 		t.Fatal("FlushStagedSystemOps did not reach Coordinator wait hook")
 	}
 
+	gcLocked := make(chan struct{})
+	var gcLockedOnce sync.Once
+	database.testValueLogGCBeforeRevalidateHook = func() {
+		gcLockedOnce.Do(func() { close(gcLocked) })
+	}
+	defer func() { database.testValueLogGCBeforeRevalidateHook = nil }()
+
 	// While G1 is paused waiting on Coordinator, G2 (MarkValueLogZombie) must be
 	// able to acquire publishPrepareMu.Lock and complete without waiting for G1.
 	g2Done := make(chan error, 1)
@@ -174,8 +181,15 @@ func TestFinalizeCommitAndMarkValueLogZombieNoDeadlock(t *testing.T) {
 	}()
 
 	select {
+	case <-gcLocked:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("MarkValueLogZombie did not acquire publishPrepareMu.Lock while G1 waited on Coordinator")
+	}
+
+	select {
 	case err := <-g2Done:
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrValueLogZombieDeferred) {
 			t.Fatalf("MarkValueLogZombie failed while G1 waited on Coordinator: %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -271,4 +285,124 @@ func TestFinalizeCommitAcquiresPublishPrepareBeforeDurablePublish(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("applySystemOpsDirectWithCommitSeqGuard did not finish after releasing publishPrepareMu")
 	}
+}
+
+func TestPublishPrepareGateBreaksNestedLockCycles(t *testing.T) {
+	var gate publishPrepareGate
+
+	// Simulate an optimistic reader holding RLock while waiting on writeMu or
+	// durablePublishMu.
+	gate.RLock()
+
+	// Start a GC writer that queues behind the optimistic reader.
+	writerDone := make(chan struct{})
+	go func() {
+		gate.Lock()
+		defer gate.Unlock()
+		close(writerDone)
+	}()
+
+	// Wait until the writer is registered as waiting.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		gate.mu.Lock()
+		waiting := gate.writerWaiting > 0
+		gate.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not enter waiting state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// A normal top-level RLock must remain writer-preferring (blocked behind
+	// the waiting writer) so GC is not starved by unserialized callers.
+	normalAcquired := make(chan struct{})
+	go func() {
+		gate.RLock()
+		gate.RUnlock()
+		close(normalAcquired)
+	}()
+	select {
+	case <-normalAcquired:
+		t.Fatal("normal RLock bypassed waiting writer")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	// A nested RLock (caller already holds writeMu or durablePublishMu) must
+	// proceed immediately while the writer is only waiting, breaking the 3-way
+	// cycle with the optimistic reader waiting on writeMu/durablePublishMu.
+	nestedDone := make(chan struct{})
+	go func() {
+		gate.RLockNested()
+		gate.RUnlock()
+		close(nestedDone)
+	}()
+	select {
+	case <-nestedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RLockNested blocked behind waiting writer")
+	}
+
+	// Release the optimistic reader; writer and blocked normal reader finish.
+	gate.RUnlock()
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not acquire lock after readers drained")
+	}
+	select {
+	case <-normalAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("normal RLock did not acquire lock after writer finished")
+	}
+
+	// An actively held Lock must still block RLockNested until Unlock.
+	gate.Lock()
+	nestedWhileActive := make(chan struct{})
+	go func() {
+		gate.RLockNested()
+		gate.RUnlock()
+		close(nestedWhileActive)
+	}()
+	select {
+	case <-nestedWhileActive:
+		t.Fatal("RLockNested bypassed active writer")
+	case <-time.After(25 * time.Millisecond):
+	}
+	gate.Unlock()
+	select {
+	case <-nestedWhileActive:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RLockNested did not wake after writer Unlock")
+	}
+}
+
+func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Poison the handle so acquireFinalizeCommitPrepareGuardNested fails after
+	// acquireCommandWALPublicationBuilderV1 has already locked writeMu.
+	database.commandWALFlushPoisoned.Store(true)
+	err = database.publishCommandWALRootsWithMode(0, 0, 1, nil, false, true, false, false, false, nil)
+	if err == nil {
+		t.Fatal("expected error from poisoned command WAL publish")
+	}
+
+	// writeMu must have been released on the error path.
+	if !database.writeMu.TryLock() {
+		t.Fatal("publishCommandWALRootsWithMode leaked writeMu on prepare admission error")
+	}
+	database.writeMu.Unlock()
 }

@@ -319,7 +319,7 @@ type DB struct {
 	// Lock order: valueLogPublicationMu -> boundedSnapshotCaptureMu -> rootReuseMu -> db.mu.
 	boundedSnapshotCaptureMu    sync.RWMutex
 	boundedSnapshotCaptureCount atomic.Int32
-	publishPrepareMu            sync.RWMutex
+	publishPrepareMu            publishPrepareGate
 	// valueLogPublicationMu prevents snapshots and RefreshValueLogSet from
 	// observing segments while maintenance is promoting/registering them before
 	// the root/meta publication that makes them authoritative.
@@ -5869,12 +5869,12 @@ func (db *DB) finalizeCommitReleasingRootSerialization(
 		}
 		defer builder.Release()
 	}
-	// Acquire publishPrepareMu.RLock before durablePublishMu.Lock so this path
-	// never inverts against optimistic/rewrite publishers and writer-preferring
-	// valueLogGC. Transfer the guard into finalizeCommitLockedWithOptions so
-	// queued publication releases it before waiting on Coordinator admission or
-	// durability barriers.
-	guard, err := db.acquireFinalizeCommitPrepareGuard()
+	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so this
+	// path never blocks behind a waiting GC writer while holding caller writeMu
+	// and never inverts against optimistic/rewrite publishers. Transfer the guard
+	// into finalizeCommitLockedWithOptions so queued publication releases it
+	// before waiting on Coordinator admission or durability barriers.
+	guard, err := db.acquireFinalizeCommitPrepareGuardNested()
 	if err != nil {
 		if onError != nil {
 			onError(err)

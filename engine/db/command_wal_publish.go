@@ -240,6 +240,14 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if builder != nil {
 		defer builder.Release()
 	}
+	writeLocked := true
+	unlockWrite := func() {
+		if writeLocked {
+			writeLocked = false
+			db.writeMu.Unlock()
+		}
+	}
+	defer unlockWrite()
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
 		if durablePublishLocked {
@@ -262,9 +270,10 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if hook := db.testCommandWALBeforeDurablePublishLockHook; hook != nil {
 		hook()
 	}
-	// Acquire publishPrepareMu.RLock before durablePublishMu.Lock to avoid
-	// inverting against optimistic/rewrite publishers and writer-preferring GC.
-	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuard()
+	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so
+	// holding writeMu never blocks behind a waiting GC writer and never inverts
+	// against optimistic/rewrite publishers.
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
 	if err != nil {
 		return err
 	}
@@ -297,7 +306,7 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 	if rootsUnchanged && !forceExactDependencyScan {
 		vlogRefDelta = db.newNoopValueLogRefDeltaForRootsIfTrackable(idx, baseSeq, newRootID)
 	}
-	db.writeMu.Unlock()
+	unlockWrite()
 	if err := db.flushFlushApplyPrepareGuard(publishPrepareGuard, sync); err != nil {
 		if vlogRefDelta != nil {
 			releaseValueLogRefDelta(vlogRefDelta)

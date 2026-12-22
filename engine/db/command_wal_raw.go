@@ -3727,10 +3727,10 @@ func (db *DB) publishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
 		}
 	}
 	defer releaseDurablePublish()
-	// Acquire publishPrepareMu.RLock before commitMu and durablePublishMu to
-	// match optimistic publishers and prevent AB-BA deadlocks with writer-
-	// preferring valueLogGC.
-	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuard()
+	// Acquire publishPrepareMu.RLockNested before commitMu and durablePublishMu
+	// so holding writeMu never blocks behind a waiting GC writer and never
+	// inverts against optimistic/rewrite publishers.
+	publishPrepareGuard, err := db.acquireFinalizeCommitPrepareGuardNested()
 	if err != nil {
 		db.writeMu.Unlock()
 		return err

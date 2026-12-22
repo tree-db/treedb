@@ -233,7 +233,9 @@ func (db *DB) publishOrdinaryLeafRelocation(ctx context.Context, snap *Snapshot,
 		}
 		defer builder.Release()
 	}
-	db.publishPrepareMu.RLock()
+	// writeMu is already held; use nested read admission so a waiting GC writer
+	// cannot deadlock with an optimistic reader waiting for writeMu.RLock.
+	db.publishPrepareMu.RLockNested()
 	buildReleased := false
 	releaseBuild := func() {
 		if !buildReleased {

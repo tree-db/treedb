@@ -773,6 +773,9 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 		writer.configureLeafDirectDestination()
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.seqRecycler = db.valueLogSeqRecycler
+		writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+		writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		authority, err = newLeafGenerationPackDirectDestinationAuthority(db, layout.leafVLogDir)
 		if err != nil {
@@ -787,6 +790,9 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 		writer.ConfigureLeafLog(stagingLeafDir, rewriteLeafLogLaneID, leafStartSeq)
 		writer.configureLeafStaging(stagingRoot)
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.seqRecycler = db.valueLogSeqRecycler
+		writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+		writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		authority, err = newLeafGenerationPackPromotionAuthority(db, stagingRoot, stagingLeafDir, layout.leafVLogDir)
 		if err != nil {

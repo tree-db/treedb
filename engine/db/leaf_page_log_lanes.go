@@ -32,6 +32,7 @@ type leafLogSeqAllocator struct {
 	next       atomic.Uint32
 	recycler   *valuelog.SeqRecycler
 	onRecycled func(rawFileID uint32)
+	onAborted  func(rawFileID uint32)
 }
 
 func newLeafLogSeqAllocator(start uint32) *leafLogSeqAllocator {
@@ -40,10 +41,13 @@ func newLeafLogSeqAllocator(start uint32) *leafLogSeqAllocator {
 	return a
 }
 
-func newLeafLogSeqAllocatorWithRecycler(start uint32, recycler *valuelog.SeqRecycler, onRecycled func(rawFileID uint32)) *leafLogSeqAllocator {
+func newLeafLogSeqAllocatorWithRecycler(start uint32, recycler *valuelog.SeqRecycler, onRecycled func(rawFileID uint32), onAborted ...func(rawFileID uint32)) *leafLogSeqAllocator {
 	a := &leafLogSeqAllocator{
 		recycler:   recycler,
 		onRecycled: onRecycled,
+	}
+	if len(onAborted) > 0 {
+		a.onAborted = onAborted[0]
 	}
 	a.next.Store(start)
 	return a
@@ -98,6 +102,15 @@ func (a *leafLogSeqAllocator) ReleaseLeafPageLogSequence(seq uint32) {
 		return
 	}
 	a.recycler.Release(rewriteLeafLogLaneID, seq)
+}
+
+func (a *leafLogSeqAllocator) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if a == nil || a.onAborted == nil || seq == 0 {
+		return
+	}
+	if rawID, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, seq); err == nil {
+		a.onAborted(rawID)
+	}
 }
 
 func (a *leafLogSeqAllocator) AdvanceAtLeast(seq uint32) {
@@ -376,6 +389,26 @@ func (g *leafPageLogLaneGroup) ReserveLeafPageLogSequence(floor uint32) (uint32,
 	return reserver.ReserveLeafPageLogSequence(floor)
 }
 
+func (g *leafPageLogLaneGroup) ReleaseLeafPageLogSequence(seq uint32) {
+	reserver, ok := leafPageLogSequenceReserver(g)
+	if !ok {
+		return
+	}
+	if releaser, ok := reserver.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
+		releaser.ReleaseLeafPageLogSequence(seq)
+	}
+}
+
+func (g *leafPageLogLaneGroup) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	reserver, ok := leafPageLogSequenceReserver(g)
+	if !ok {
+		return
+	}
+	if forgetter, ok := reserver.(interface{ ForgetRecycledLeafPageLogSequence(uint32) }); ok {
+		forgetter.ForgetRecycledLeafPageLogSequence(seq)
+	}
+}
+
 func leafPageLogSequenceReserver(log LeafPageLog) (LeafPageLogSequenceReserver, bool) {
 	if log == nil {
 		return nil, false
@@ -433,6 +466,20 @@ func (h *leafPageLogLaneHandle) ReserveLeafPageLogSequence(floor uint32) (uint32
 		return 0, errors.New("leaf page log sequence reservation unavailable")
 	}
 	return h.group.ReserveLeafPageLogSequence(floor)
+}
+
+func (h *leafPageLogLaneHandle) ReleaseLeafPageLogSequence(seq uint32) {
+	if h == nil || h.group == nil {
+		return
+	}
+	h.group.ReleaseLeafPageLogSequence(seq)
+}
+
+func (h *leafPageLogLaneHandle) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if h == nil || h.group == nil {
+		return
+	}
+	h.group.ForgetRecycledLeafPageLogSequence(seq)
 }
 
 func (h *leafPageLogLaneHandle) supportsLeafPageNoDict() bool {
@@ -904,6 +951,24 @@ func (l *leafPageLogWithRecordLengthHints) ReserveLeafPageLogSequence(floor uint
 		return 0, fmt.Errorf("leaf page log %T does not support sequence reservation", l.inner)
 	}
 	return reserver.ReserveLeafPageLogSequence(floor)
+}
+
+func (l *leafPageLogWithRecordLengthHints) ReleaseLeafPageLogSequence(seq uint32) {
+	if l == nil || l.inner == nil {
+		return
+	}
+	if releaser, ok := l.inner.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
+		releaser.ReleaseLeafPageLogSequence(seq)
+	}
+}
+
+func (l *leafPageLogWithRecordLengthHints) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if l == nil || l.inner == nil {
+		return
+	}
+	if forgetter, ok := l.inner.(interface{ ForgetRecycledLeafPageLogSequence(uint32) }); ok {
+		forgetter.ForgetRecycledLeafPageLogSequence(seq)
+	}
 }
 
 func (l *leafPageLogWithRecordLengthHints) leafPageLogSeqFloor() uint32 {

@@ -10490,6 +10490,7 @@ type DB struct {
 	nativeRootValueLogAppendShared bool
 	seqRecycler                    *valuelog.SeqRecycler
 	noteRecycledLeafLogFn          func(uint32)
+	forgetRecycledLeafLogFn        func(uint32)
 	valueLogDirSyncMu              sync.Mutex
 	valueLogDirSyncEntries         map[string]*coalescedDirSyncEntry
 	valueLogDirSyncFn              func(dir string) error
@@ -34546,7 +34547,14 @@ func (db *DB) rotateValueLogMuHeldCapture(l *lane, capture *stableOuterLeafCaptu
 	if fromRecycler && db.seqRecycler != nil {
 		defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
 	}
-	return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, capture, allowWrap)
+	rotErr := db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, capture, allowWrap)
+	if rotErr != nil && fromRecycler && db.isLeafLogAppendLane(l) {
+		path := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, nextSeq))
+		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+			db.forgetRecycledLeafLogSeq(uint32(nextSeq))
+		}
+	}
+	return rotErr
 }
 
 type coalescedDirSyncEntry struct {

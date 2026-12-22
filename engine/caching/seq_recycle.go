@@ -29,6 +29,9 @@ func (db *DB) initSeqRecycler() {
 	if notifier, ok := db.backend.(interface{ NoteRecycledLeafLogFileID(uint32) }); ok {
 		db.noteRecycledLeafLogFn = notifier.NoteRecycledLeafLogFileID
 	}
+	if forgetter, ok := db.backend.(interface{ ForgetRecycledLeafLogFileID(uint32) }); ok {
+		db.forgetRecycledLeafLogFn = forgetter.ForgetRecycledLeafLogFileID
+	}
 }
 
 func (db *DB) noteRecycledLeafLogSeq(seq uint32) {
@@ -40,6 +43,17 @@ func (db *DB) noteRecycledLeafLogSeq(seq uint32) {
 		return
 	}
 	db.noteRecycledLeafLogFn(fileID)
+}
+
+func (db *DB) forgetRecycledLeafLogSeq(seq uint32) {
+	if db == nil || seq == 0 || db.forgetRecycledLeafLogFn == nil {
+		return
+	}
+	fileID, err := valuelog.EncodeFileID(uint32(leafLogLaneID), seq)
+	if err != nil {
+		return
+	}
+	db.forgetRecycledLeafLogFn(fileID)
 }
 
 // collectCachingOccupiedSeqs reports active writer-lane sequences and in-flight

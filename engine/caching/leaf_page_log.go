@@ -746,6 +746,20 @@ func (l *cachingLeafPageLog) ReserveLeafPageLogSequence(floor uint32) (uint32, e
 	return l.db.reserveLeafLogAppendSequence(floor)
 }
 
+func (l *cachingLeafPageLog) ReleaseLeafPageLogSequence(seq uint32) {
+	if l == nil || l.db == nil || l.db.seqRecycler == nil || seq == 0 {
+		return
+	}
+	l.db.seqRecycler.Release(uint32(leafLogLaneID), seq)
+}
+
+func (l *cachingLeafPageLog) ForgetRecycledLeafPageLogSequence(seq uint32) {
+	if l == nil || l.db == nil || seq == 0 {
+		return
+	}
+	l.db.forgetRecycledLeafLogSeq(seq)
+}
+
 // CurrentValueLogSegment reports the lane's current writable value-log segment.
 // Backend publish paths use this to avoid full manager refresh scans.
 func (l *cachingLeafPageLog) CurrentValueLogSegment() (string, uint32, bool) {

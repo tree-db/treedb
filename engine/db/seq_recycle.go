@@ -75,6 +75,15 @@ func (db *DB) noteRecycledLeafRawFileID(rawFileID uint32) {
 	db.leafGenerationPendingMu.Unlock()
 }
 
+func (db *DB) forgetRecycledLeafRawFileID(rawFileID uint32) {
+	if db == nil || rawFileID == 0 {
+		return
+	}
+	db.leafGenerationPendingMu.Lock()
+	delete(db.recycledLeafRawFileIDs, rawFileID)
+	db.leafGenerationPendingMu.Unlock()
+}
+
 func (db *DB) isRecycledLeafRawFileID(rawFileID uint32) bool {
 	if db == nil || rawFileID == 0 {
 		return false
@@ -100,6 +109,20 @@ func (db *DB) NoteRecycledLeafLogFileID(fileID uint32) {
 	db.noteRecycledLeafRawFileID(rawFileID)
 }
 
+// ForgetRecycledLeafLogFileID clears a recycled lane-255 marker when segment
+// creation is aborted before any file is installed on disk.
+func (db *DB) ForgetRecycledLeafLogFileID(fileID uint32) {
+	if db == nil || fileID == 0 {
+		return
+	}
+	rawFileID := page.ValueLogSegmentID(fileID)
+	l, seq := valuelog.DecodeSegmentID(rawFileID)
+	if l != rewriteLeafLogLaneID || seq == 0 {
+		return
+	}
+	db.forgetRecycledLeafRawFileID(rawFileID)
+}
+
 func (db *DB) recycleRewriteLaneSeq(exhausted map[uint32]struct{}) (lane uint32, seq uint32, ok bool, err error) {
 	if db == nil || db.valueLogSeqRecycler == nil {
 		return 0, 0, false, nil
@@ -118,8 +141,10 @@ func (db *DB) recycleRewriteLaneSeq(exhausted map[uint32]struct{}) (lane uint32,
 	for l := uint32(rewriteLeafLogLaneID - 1); ; l-- {
 		if _, skip := reserved[l]; !skip {
 			if _, alreadyExhausted := exhausted[l]; !alreadyExhausted || len(exhausted) > 0 {
-				// Try recycling even lanes that hit monotonic maxSegmentSeq.
-				candSeq, _, recErr := db.valueLogSeqRecycler.Reserve(l, db.valueLogSeqRecycler.MaxSeq())
+				// Pass cur=0 so the ceiling sequence itself remains recyclable
+				// when genuinely free; active/live sequences on lane l are
+				// already excluded by disk, manager, and writer occupancy sources.
+				candSeq, _, recErr := db.valueLogSeqRecycler.Reserve(l, 0)
 				if recErr == nil {
 					return l, candSeq, true, nil
 				}

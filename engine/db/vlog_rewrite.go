@@ -5892,6 +5892,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	writer.laneRecycle = db.recycleRewriteLaneSeq
 	writer.seqRecycler = db.valueLogSeqRecycler
 	writer.onRecycledLeaf = db.noteRecycledLeafRawFileID
+	writer.onAbortedLeaf = db.forgetRecycledLeafRawFileID
 	writer.coldValueFrameCap = coldValueFrameCap
 	writer.cipher = db.frameCipher
 	if db.indexOuterLeavesInValueLog {
@@ -8546,6 +8547,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 	writer.laneRecycle = d.recycleRewriteLaneSeq
 	writer.seqRecycler = d.valueLogSeqRecycler
 	writer.onRecycledLeaf = d.noteRecycledLeafRawFileID
+	writer.onAbortedLeaf = d.forgetRecycledLeafRawFileID
 	writer.cipher = d.frameCipher
 	writerCleanupAttempted := false
 	defer func() {
@@ -9113,6 +9115,7 @@ type rewriteWriter struct {
 	laneRecycle      func(exhausted map[uint32]struct{}) (lane uint32, seq uint32, ok bool, err error)
 	seqRecycler      *valuelog.SeqRecycler
 	onRecycledLeaf   func(rawFileID uint32)
+	onAbortedLeaf    func(rawFileID uint32)
 	exhaustedLanes   map[uint32]struct{}
 	nextRID          uint64
 	ridAlloc         *rewriteRIDAllocator
@@ -10682,22 +10685,46 @@ func (w *rewriteWriter) rotateLeafCapture(capture *rewriteStableOuterLeafCapture
 	return w.rotateLeafCaptureWith(captureRotation)
 }
 
-func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCaptureFunc) error {
+func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCaptureFunc) (retErr error) {
 	var rotationErr error
 	nextSeq, err := w.nextLeafSeq()
 	if err != nil {
 		return err
 	}
-	if releaser, ok := w.leafSeqAllocator.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
-		defer releaser.ReleaseLeafPageLogSequence(nextSeq)
-	} else if w.seqRecycler != nil {
-		defer w.seqRecycler.Release(w.leafLane, nextSeq)
-	}
 	fileID, err := valuelog.EncodeFileID(w.leafLane, nextSeq)
+	path := ""
+	if err == nil {
+		path = filepath.Join(w.leafDir, fmt.Sprintf("value-l%d-%06d.log", w.leafLane, nextSeq))
+	}
+	defer func() {
+		if releaser, ok := w.leafSeqAllocator.(interface{ ReleaseLeafPageLogSequence(uint32) }); ok {
+			releaser.ReleaseLeafPageLogSequence(nextSeq)
+		} else if w.seqRecycler != nil {
+			w.seqRecycler.Release(w.leafLane, nextSeq)
+		}
+		if retErr != nil {
+			// Clear recycled leaf marker only when no segment file exists on disk.
+			// Installed files keep their marker until manifest registration clears it.
+			fileAbsent := path == ""
+			if !fileAbsent {
+				if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+					fileAbsent = true
+				}
+			}
+			if fileAbsent {
+				if forgetter, ok := w.leafSeqAllocator.(interface{ ForgetRecycledLeafPageLogSequence(uint32) }); ok {
+					forgetter.ForgetRecycledLeafPageLogSequence(nextSeq)
+				} else if w.onAbortedLeaf != nil {
+					if rawID, encErr := valuelog.EncodeSegmentID(w.leafLane, nextSeq); encErr == nil {
+						w.onAbortedLeaf(rawID)
+					}
+				}
+			}
+		}
+	}()
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(w.leafDir, fmt.Sprintf("value-l%d-%06d.log", w.leafLane, nextSeq))
 	var (
 		directWriterFile       *os.File
 		expectedDirectIdentity rootpublication.StableIdentity

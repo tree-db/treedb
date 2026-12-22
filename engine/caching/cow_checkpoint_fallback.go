@@ -338,33 +338,30 @@ func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated 
 
 func (db *DB) rotateValueLogForCodecUpgradeMuHeld(l *lane) error {
 	if db.isSharedNativeRootValueLogAppendLane(l) {
+		cur := db.nativeRootValueLogAppendSeq.Load()
+		if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(l.id), cur) {
+			nextSeq, fromRecycler, allowWrap, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+			if err != nil {
+				return err
+			}
+			if fromRecycler {
+				defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
+			}
+			return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
+		}
 		// Advance by 2 sequence numbers so the newly sealed segment is outside
 		// the recent-segment guard (valueLogKeepRecentSegmentsPerLane = 2)
 		// while remaining protected until all live pointers are rewritten.
-		first, firstFromRecycler, _, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
+		if _, err := db.nextNativeRootValueLogAppendSeq(); err != nil {
+			return err
+		}
+		nextSeq, err := db.nextNativeRootValueLogAppendSeq()
 		if err != nil {
 			return err
 		}
-		if firstFromRecycler && db.seqRecycler != nil {
-			defer db.seqRecycler.Release(uint32(l.id), uint32(first))
-		}
-		nextSeq, fromRecycler, allowWrap, err := db.nextNativeRootValueLogAppendSeqWithRecycle()
-		if err != nil {
-			return err
-		}
-		if fromRecycler && db.seqRecycler != nil {
-			defer db.seqRecycler.Release(uint32(l.id), uint32(nextSeq))
-		}
-		return db.rotateValueLogMuHeldToSeqCaptureWrap(l, nextSeq, nil, allowWrap)
+		return db.rotateValueLogMuHeldToSeqCapture(l, nextSeq, nil)
 	}
 	if db.seqRecycler != nil && db.seqRecycler.ShouldRecycle(uint32(l.id), uint32(l.vlogSeq)) {
-		first, firstFromRecycler, _, err := db.nextValueLogSeqMuHeld(l)
-		if err != nil {
-			return err
-		}
-		if firstFromRecycler {
-			defer db.seqRecycler.Release(uint32(l.id), uint32(first))
-		}
 		nextSeq, fromRecycler, allowWrap, err := db.nextValueLogSeqMuHeld(l)
 		if err != nil {
 			return err

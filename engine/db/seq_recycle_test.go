@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -200,5 +201,97 @@ func TestRewriteWriter_RecyclesHoleWhenAllLanesExhaustedAndReopens(t *testing.T)
 	}
 	if !bytes.Equal(got, wantPayload) {
 		t.Fatalf("payload mismatch after reopen")
+	}
+}
+
+func TestRecycleRewriteLaneSeq_AllowsCeilingWhenOnlyFreeID(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	r := d.ValueLogSeqRecycler()
+	const maxSeq = uint32(4)
+	r.SetBounds(maxSeq, maxSeq)
+
+	// Reserve all lanes except lane 253, and occupy seqs 1..3 on lane 253 so only
+	// the ceiling ID (seq=4) is free.
+	for l := uint32(0); l < 253; l++ {
+		d.valueLogManager.SetReservedRewriteLane(l, true)
+	}
+	for _, seq := range []uint32{1, 2, 3} {
+		p := filepath.Join(layout.valueVLogDir, "value-l253-00000"+string(rune('0'+seq))+".log")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotLane, gotSeq, ok, err := d.recycleRewriteLaneSeq(map[uint32]struct{}{253: {}})
+	if err != nil {
+		t.Fatalf("recycleRewriteLaneSeq: %v", err)
+	}
+	if !ok || gotLane != 253 || gotSeq != maxSeq {
+		t.Fatalf("recycleRewriteLaneSeq=(lane=%d, seq=%d, ok=%v), want (253, %d, true)", gotLane, gotSeq, ok, maxSeq)
+	}
+	r.Release(gotLane, gotSeq)
+}
+
+func TestLeafLogSeqAllocator_AbortedCreationClearsRecycledMarker(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir, IndexOuterLeavesInValueLog: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	layout := resolveStorageLayout(dir)
+	r := d.ValueLogSeqRecycler()
+	r.SetBounds(3, 3)
+
+	// Occupy seq 1 and 3 on disk; leave seq 2 free.
+	for _, seq := range []uint32{1, 3} {
+		p := filepath.Join(layout.leafVLogDir, "value-l255-00000"+string(rune('0'+seq))+".log")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alloc := newLeafLogSeqAllocatorWithRecycler(3, r, d.noteRecycledLeafRawFileID, d.forgetRecycledLeafRawFileID)
+	w := newRewriteWriter(layout.valueVLogDir, 0, 0, 1<<20, d.valueLogIdentityPins)
+	w.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, 3)
+	w.setLeafPageLogSeqAllocator(alloc)
+	w.leafDirectDest = true
+	w.leafDirectDestCreate = func(string, uint32) (*os.File, rootpublication.StableIdentity, error) {
+		return nil, rootpublication.StableIdentity{}, os.ErrPermission
+	}
+
+	if err := w.rotateLeaf(); err == nil {
+		t.Fatal("expected rotateLeaf failure from leafDirectDestCreate")
+	}
+
+	raw2, err := valuelog.EncodeSegmentID(rewriteLeafLogLaneID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.isRecycledLeafRawFileID(raw2) {
+		t.Fatalf("expected recycled marker for rawFileID %d cleared after aborted creation", raw2)
+	}
+	// Verify seq 2 is immediately reservable again (reservation was released too).
+	retrySeq, err := alloc.ReserveLeafPageLogSequence(3)
+	if err != nil {
+		t.Fatalf("ReserveLeafPageLogSequence retry: %v", err)
+	}
+	if retrySeq != 2 {
+		t.Fatalf("retrySeq=%d want 2", retrySeq)
+	}
+	alloc.ReleaseLeafPageLogSequence(retrySeq)
+
+	// Verify clearLeafGenerationPendingFileIDs clears recycled marker even when pending slice is empty.
+	d.clearLeafGenerationPendingFileIDs([]uint32{raw2})
+	if d.isRecycledLeafRawFileID(raw2) {
+		t.Fatalf("expected clearLeafGenerationPendingFileIDs to clear recycled marker even with empty pending slice")
 	}
 }

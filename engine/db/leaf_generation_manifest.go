@@ -506,6 +506,11 @@ func (db *DB) clearLeafGenerationPendingFileIDs(fileIDs []uint32) {
 	}
 	db.leafGenerationPendingMu.Lock()
 	defer db.leafGenerationPendingMu.Unlock()
+	for _, fileID := range fileIDs {
+		if fileID != 0 {
+			delete(db.recycledLeafRawFileIDs, fileID)
+		}
+	}
 	if len(db.leafGenerationPendingFileIDs) == 0 || len(db.leafGenerationPendingSet) == 0 {
 		return
 	}
@@ -517,7 +522,6 @@ func (db *DB) clearLeafGenerationPendingFileIDs(fileIDs []uint32) {
 		remove[fileID] = struct{}{}
 		delete(db.leafGenerationPendingSet, fileID)
 		delete(db.leafGenerationPendingCommitSeq, fileID)
-		delete(db.recycledLeafRawFileIDs, fileID)
 	}
 	dst := db.leafGenerationPendingFileIDs[:0]
 	for _, fileID := range db.leafGenerationPendingFileIDs {

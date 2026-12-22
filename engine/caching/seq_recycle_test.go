@@ -147,3 +147,90 @@ func TestCachingDB_SeqRecyclingWrapAndReopen(t *testing.T) {
 	}
 	_ = fmt.Sprintf("%v", err)
 }
+
+func TestCachingDB_CodecUpgradeRotateWithSingleFreeRecycledID(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+		FlushThreshold:           1 << 16,
+		ForceValueLogPointers:    true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	l := &db.lanes[0]
+	valDir := db.valueLogDirForLane(l)
+	// Occupy 1, 2, 4 on disk and leave ONLY seq=3 free.
+	for _, s := range []int{1, 2, 4} {
+		if err := os.WriteFile(filepath.Join(valDir, valueLogName(l.id, s)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.seqRecycler.SetBounds(4, 4)
+	l.vlogMu.Lock()
+	l.setVlogSeq(4)
+	err = db.rotateValueLogForCodecUpgradeMuHeld(l)
+	gotSeq := l.vlogSeq
+	l.vlogMu.Unlock()
+	if err != nil {
+		t.Fatalf("rotateValueLogForCodecUpgradeMuHeld with 1 free recycled ID failed: %v", err)
+	}
+	if gotSeq != 3 {
+		t.Fatalf("gotSeq=%d want 3", gotSeq)
+	}
+}
+
+func TestCachingLeafPageLog_ReleasesAndForgetsRecycledSeq(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:               1,
+		ValueLogGenerationPolicy:   uint8(backenddb.ValueLogGenerationOff),
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	db.seqRecycler.SetBounds(2, 2)
+	db.leafLogAppendSeq.Store(2)
+	group := &cachingLeafPageLogGroup{db: db}
+	laneLog := &cachingLeafPageLog{db: db, lane: &db.leafLog}
+
+	seq, err := group.ReserveLeafPageLogSequence(2)
+	if err != nil {
+		t.Fatalf("group.ReserveLeafPageLogSequence: %v", err)
+	}
+	if seq != 1 {
+		t.Fatalf("seq=%d want 1", seq)
+	}
+	// Release via laneLog and verify seq=1 is free again (no leaked in-flight reservation).
+	laneLog.ForgetRecycledLeafPageLogSequence(seq)
+	laneLog.ReleaseLeafPageLogSequence(seq)
+
+	seq2, err := laneLog.ReserveLeafPageLogSequence(2)
+	if err != nil {
+		t.Fatalf("laneLog.ReserveLeafPageLogSequence after release: %v", err)
+	}
+	if seq2 != 1 {
+		t.Fatalf("seq2=%d want 1", seq2)
+	}
+	group.ForgetRecycledLeafPageLogSequence(seq2)
+	group.ReleaseLeafPageLogSequence(seq2)
+}

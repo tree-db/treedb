@@ -11140,6 +11140,8 @@ type DB struct {
 	vlogGenerationRewriteDeadlineLastNS                          atomic.Int64
 	vlogGenerationRewriteDeadlineStreak                          atomic.Uint64
 	vlogGenerationRewriteDeadlineBackoffUntilNS                  atomic.Int64
+	vlogGenerationRewriteDeadlineWakeUntilNS                     atomic.Int64
+	vlogGenerationRewriteDeadlineWakeAutomatic                   atomic.Bool
 	vlogGenerationRewriteQueuePruneRuns                          atomic.Uint64
 	vlogGenerationRewriteQueuePruneIDs                           atomic.Uint64
 	vlogGenerationGCSegmentsDeleted                              atomic.Uint64
@@ -23040,6 +23042,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 		debtDrainMaxTarget: vlogGenerationRewriteDebtDrainMaxSegmentsEffective(),
 	}
 	if db == nil || queueLen <= 1 || !opts.rewriteDebtDrain {
+		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	// Checkpoint-kick retries should keep each debt-drain run small to reduce
@@ -23145,11 +23148,13 @@ func (db *DB) vlogGenerationRewriteSegmentCapForFreshPlanWithHint(queueLen int, 
 		debtDrainMaxTarget: vlogGenerationRewriteDebtDrainMaxSegmentsEffective(),
 	}
 	if db == nil || queueLen <= 1 || !opts.rewriteDebtDrain {
+		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	freshPlanMin, freshPlanMax := vlogGenerationRewriteFreshPlanDebtDrainLimitsEffective()
 	if queueLen < freshPlanMin {
 		decision.limiter = vlogGenerationRewriteSegmentCapLimiterFreshPlanQueueThreshold
+		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	decision = db.vlogGenerationRewriteSegmentCapForRunWithHint(queueLen, budgetTokens, queueLiveBytes, queueLiveKnown, opts)
@@ -23456,6 +23461,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		}
 		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
 	}
+	db.resetVlogGenerationRewriteDeadlineBackoff()
 	db.debugVlogMaintf("rewrite_followup_coalesce_done confirmed=%v records=%d unref=%v aborted=%t", confirmed, followStats.RecordsCopied, followStats.SourceFileIDsUnreferenced, followStats.SegmentCountReductionAborted)
 	if followStats.RecordsCopied > 0 {
 		db.vlogGenerationFollowUpCoalesceRuns.Add(1)
@@ -24110,6 +24116,73 @@ func (db *DB) resetVlogGenerationRewriteDeadlineBackoff() {
 	}
 	db.vlogGenerationRewriteDeadlineStreak.Store(0)
 	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(0)
+	db.vlogGenerationRewriteDeadlineWakeUntilNS.Store(0)
+	db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(false)
+}
+
+func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic bool) {
+	if db == nil || untilNS <= 0 || db.closeCh == nil || db.closing.Load() {
+		return
+	}
+	if db.coalesceDeferredVectorBuildVlogMaintenance() {
+		return
+	}
+	if automatic {
+		db.vlogGenerationRewriteDeadlineWakeAutomatic.Store(true)
+	}
+	if db.vlogGenerationRewriteDeadlineWakeUntilNS.Swap(untilNS) == untilNS {
+		return
+	}
+	db.wg.Add(1)
+	go func(expectedUntilNS int64) {
+		defer db.wg.Done()
+		for {
+			if db.closing.Load() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+				return
+			}
+			if db.vlogGenerationRewriteDeadlineWakeUntilNS.Load() != expectedUntilNS {
+				return
+			}
+			if db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load() != expectedUntilNS {
+				return
+			}
+			wait := time.Until(time.Unix(0, expectedUntilNS))
+			if wait <= 0 {
+				break
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-db.closeCh:
+				timer.Stop()
+				return
+			}
+			timer.Stop()
+		}
+		if !db.vlogGenerationRewriteDeadlineWakeUntilNS.CompareAndSwap(expectedUntilNS, 0) {
+			return
+		}
+		auto := db.vlogGenerationRewriteDeadlineWakeAutomatic.Swap(false)
+		if db.closing.Load() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+			return
+		}
+		if db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+			return
+		}
+		rewriteQueue, _, qerr := db.currentVlogGenerationRewriteEligible(time.Now())
+		stagePending, _, serr := db.currentVlogGenerationRewriteStage()
+		if qerr != nil || serr != nil || len(rewriteQueue) == 0 || stagePending {
+			return
+		}
+		db.startVlogGenerationRewriteQueueMaintenance(vlogGenerationMaintenanceOptions{
+			bypassQuiet:           true,
+			skipRetainedPruneWait: true,
+			skipCheckpoint:        auto,
+			automatic:             auto,
+			rewriteDebtDrain:      true,
+			debugSource:           "rewrite_queue_pending",
+		})
+	}(untilNS)
 }
 
 func (db *DB) applyVlogGenerationRewriteDeadlineSegmentCap(maxSegments int) int {
@@ -25738,7 +25811,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		return
 	}
 	hasExecutableRewriteQueue := len(rewriteQueueEligible) > 0 && !stagePending && !rewriteQueueFollowupBlocked
-	if hasExecutableRewriteQueue && !rewriteDeadlineBackoff && !vlogGenerationIsQueueSource(opts) && !vlogGenerationIsStageConfirmSource(opts) {
+	if hasExecutableRewriteQueue && !rewriteDeadlineBackoff && !(opts.deferredVectorFinalize && db.vlogGenerationRewriteDeadlineBackoffActive(now)) && !vlogGenerationIsQueueSource(opts) && !vlogGenerationIsStageConfirmSource(opts) {
 		db.queueVlogGenerationRewriteQueue(opts.automatic)
 		db.vlogGenerationMaintenanceSkipPriority.Add(1)
 		return
@@ -27177,9 +27250,12 @@ planned:
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if errors.Is(err, context.DeadlineExceeded) {
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
-					// Leave the persisted queue intact without immediately
-					// re-triggering startVlogGenerationRewriteQueueMaintenance;
-					// periodic maintenance will re-admit it after backoff.
+					if queuedDebt {
+						// Leave the persisted queue intact and arm a single
+						// shutdown-aware wake at backoff expiry so queued debt
+						// still resumes when the periodic loop is disabled.
+						db.scheduleVlogGenerationRewriteDeadlineWake(db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load(), opts.automatic)
+					}
 				} else {
 					if queuedDebt {
 						db.queueVlogGenerationRewriteQueue(opts.automatic)

@@ -6242,6 +6242,8 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if err := db.applyRewriteSwapBatchToMaintenanceRootWithOwner(root, collectionState, swaps, opts.SyncEachBatch, owner); err != nil {
 			return err
 		}
+		// Mark true once flushBatch registers segments and finishes apply so
+		// manager-registered outputs always take normal retirement cleanup.
 		publishedAnyBatch = true
 		candidates = candidates[:0]
 		if cap(candidateKeyArena) > rewriteKeyArenaMaxCap {

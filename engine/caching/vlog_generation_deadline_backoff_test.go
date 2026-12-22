@@ -216,3 +216,183 @@ func TestVlogGenerationRewriteDeadline_SecondConsecutiveDeadlineDoublesBackoff(t
 		t.Fatalf("second backoff window=%s want ~60s (firstUntil=%s)", got, firstUntil)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_NonDebtDrainAndFreshPlanShrinkWithOverride(t *testing.T) {
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 4
+	t.Cleanup(func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume })
+
+	db := &DB{}
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+
+	nonDebt := db.vlogGenerationRewriteSegmentCapForRunWithHint(4, 0, 0, false, vlogGenerationMaintenanceOptions{})
+	if nonDebt.maxSegments != 2 {
+		t.Fatalf("non-debt-drain RunWithHint streak=1 maxSegments=%d want=2", nonDebt.maxSegments)
+	}
+	freshNonDebt := db.vlogGenerationRewriteSegmentCapForFreshPlanWithHint(4, 0, 0, false, vlogGenerationMaintenanceOptions{})
+	if freshNonDebt.maxSegments != 2 {
+		t.Fatalf("non-debt-drain FreshPlanWithHint streak=1 maxSegments=%d want=2", freshNonDebt.maxSegments)
+	}
+	freshBelowMin := db.vlogGenerationRewriteSegmentCapForFreshPlanWithHint(2, 0, 0, false, vlogGenerationMaintenanceOptions{rewriteDebtDrain: true})
+	if freshBelowMin.maxSegments != 2 {
+		t.Fatalf("below-freshPlanMin FreshPlanWithHint streak=1 maxSegments=%d want=2", freshBelowMin.maxSegments)
+	}
+}
+
+func TestVlogGenerationRewriteDeadline_WakeFiresAfterBackoffWithLoopDisabled(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{31, 32},
+			SelectedBytesLive: 128,
+		},
+		rewriteErr: context.DeadlineExceeded,
+	}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+
+	db.maybeRunVlogGenerationMaintenance(false)
+	_, callsAfterFirst := recorder.recordedRewrite()
+	if callsAfterFirst != 1 {
+		t.Fatalf("calls after first deadline=%d want=1", callsAfterFirst)
+	}
+
+	// Shorten the active backoff deadline and re-arm the wake so the test verifies
+	// automatic resumption with the periodic loop disabled.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	recorder.mu.Lock()
+	recorder.rewriteErr = nil
+	recorder.mu.Unlock()
+	wakeAt := time.Now().Add(40 * time.Millisecond).UnixNano()
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
+	db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for {
+		_, calls := recorder.recordedRewrite()
+		if calls >= 2 && db.vlogGenerationRewriteDeadlineStreak.Load() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wake did not retry and clear streak: calls=%d streak=%d until=%d",
+				calls, db.vlogGenerationRewriteDeadlineStreak.Load(), db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type followUpCoalesceAlwaysHasCandidatesBackend struct {
+	*rewriteBudgetRecordingBackend
+}
+
+func (followUpCoalesceAlwaysHasCandidatesBackend) HasSmallRewriteLaneCoalesceCandidates(backenddb.ValueLogRewriteOnlineOptions) bool {
+	return true
+}
+
+func TestVlogGenerationRewriteDeadline_FollowUpCoalesceResetsBackoff(t *testing.T) {
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	planSegs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: 41, BytesTotal: 128, BytesLive: 128, BytesStale: 0, StaleRatio: 0, CoalesceOnly: true},
+		{FileID: 42, BytesTotal: 128, BytesLive: 128, BytesStale: 0, StaleRatio: 0, CoalesceOnly: true},
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{41, 42},
+			SelectedSegments:  planSegs,
+			SelectedBytesLive: 256,
+		},
+		rewriteResponse: backenddb.ValueLogRewriteStats{
+			RecordsCopied: 2,
+		},
+	}
+	spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	db.valueLogRewriteMinSegmentAge = 0
+	db.vlogGenerationRewriteDeadlineStreak.Store(2)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(time.Now().Add(time.Minute).UnixNano())
+
+	opts := vlogGenerationMaintenanceOptions{bypassQuiet: true, skipCheckpoint: true}
+	// First call confirms the peer pair without executing a rewrite.
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err != nil {
+		t.Fatalf("confirm pass: %v", err)
+	}
+	if db.vlogGenerationRewriteDeadlineStreak.Load() != 2 {
+		t.Fatalf("confirmation-only pass should not reset deadline streak, got=%d", db.vlogGenerationRewriteDeadlineStreak.Load())
+	}
+	// Second call executes coalescing and resets the deadline streak.
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, opts, 0, 1024, 0, nil); err != nil {
+		t.Fatalf("exec pass: %v", err)
+	}
+	if _, got := recorder.recordedRewrite(); got != 1 {
+		t.Fatalf("expected follow-up coalesce rewrite to execute once, got=%d", got)
+	}
+	if got := db.vlogGenerationRewriteDeadlineStreak.Load(); got != 0 {
+		t.Fatalf("deadline_streak after successful follow-up coalesce=%d want=0", got)
+	}
+	if got := db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load(); got != 0 {
+		t.Fatalf("deadline_backoff_until_unix_nano after successful follow-up coalesce=%d want=0", got)
+	}
+}
+
+func TestVlogGenerationRewriteDeadline_DeferredVectorFinalizeBypassesQueueRedirect(t *testing.T) {
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:     []uint32{51, 52},
+			SelectedBytesLive: 128,
+		},
+	}
+
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue([]uint32{51, 52}); err != nil {
+		t.Fatalf("seed queue: %v", err)
+	}
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(time.Now().Add(time.Minute).UnixNano())
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:            true,
+		skipCheckpoint:         true,
+		rewriteDebtDrain:       true,
+		deferredVectorFinalize: true,
+		callerContext:          context.Background(),
+	})
+
+	_, calls := recorder.recordedRewrite()
+	if calls != 1 {
+		t.Fatalf("deferredVectorFinalize rewrite calls during active deadline backoff=%d want=1", calls)
+	}
+	if db.vlogGenerationRewriteDeadlineStreak.Load() != 0 {
+		t.Fatalf("expected deadline streak cleared after deferredVectorFinalize rewrite succeeded")
+	}
+}

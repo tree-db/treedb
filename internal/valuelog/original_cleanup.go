@@ -123,6 +123,8 @@ func (m *Manager) finishTerminalFile(f *File) error {
 	if err != nil {
 		f.terminalErr = err
 		m.retainOriginalFileFailureLocked(f)
+		// f.Close() cleared f.mmapData even though f stays in m.files.
+		m.untrackSealedMmapResidentLocked(f)
 	} else if m.files[f.ID] == f {
 		delete(m.files, f.ID)
 		m.noteSealedMmapDetachedWithHintLocked(f, hadSealedMmap)

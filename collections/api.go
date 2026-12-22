@@ -1766,6 +1766,7 @@ type indexedFlushPublishWork struct {
 	catalog                 *collectionCatalog
 	baseSystemRoot          uint64
 	baseCommitSeq           uint64
+	publishedCommitSeq      uint64
 	units                   []indexedFlushUnit
 	flushUnit               indexedFlushUnit
 	rootNames               []string
@@ -6545,6 +6546,7 @@ func (c *Collection) ensureWriteDomainLocked(domain *collectionWriteDomain) (*co
 var (
 	physicalRootRewriteTestHook               atomic.Pointer[func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool]
 	flushBufferedNoIndexBeforePublishTestHook atomic.Pointer[func()]
+	afterPublishBeforeCommitSeqTestHook       atomic.Pointer[func()]
 )
 
 func (c *Collection) isPhysicalRootRewrite(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
@@ -6969,9 +6971,10 @@ func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomai
 	if hook := flushBufferedNoIndexBeforePublishTestHook.Load(); hook != nil && *hook != nil {
 		(*hook)()
 	}
-	preflight := func() error {
+	var preCommitSeq uint64
+	preflight := c.capturePublishedCommitSeqPreflight(func() error {
 		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
-	}
+	}, &preCommitSeq)
 	var newSystemRoot uint64
 	var rootIDs []uint64
 	if commandWALIntent != nil {
@@ -6999,11 +7002,12 @@ func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomai
 	if len(rootIDs) != len(rootNames) {
 		return false, unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
 	}
+	publishedCommitSeq := c.commitSeqForPublishedSystemRoot(newSystemRoot, publishedCommitSeqFromPreCommit(preCommitSeq))
 	nextCatalog := cloneCatalogWithRootUpdates(domain.catalog, meta, rootNames, rootIDs)
 	domain.loaded = true
 	domain.meta = meta
 	domain.catalog = nextCatalog
-	domain.baseCommitSeq = c.commitSeqForSystemRoot(newSystemRoot)
+	domain.baseCommitSeq = publishedCommitSeq
 	domain.baseSystemRoot = newSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = rootIDs[0]
@@ -7026,7 +7030,7 @@ func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomai
 		domain.clearPendingCommandWALThroughLocked(commandWALApplied)
 	}
 	c.setMeta(meta)
-	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+	c.rememberCatalogAtSystemRootWithCommitSeq(newSystemRoot, publishedCommitSeq, nextCatalog)
 	resetCollectionRunTable(table)
 	if oldTemplateTable != nil {
 		resetCollectionRunTable(oldTemplateTable)
@@ -11657,12 +11661,17 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 		var newSystemRoot uint64
 		var rootIDs []uint64
 		var publishErr error
+		var preCommitSeq uint64
+		preflight := c.capturePublishedCommitSeqPreflight(
+			c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs),
+			&preCommitSeq,
+		)
 		if lease != nil {
-			newSystemRoot, rootIDs, publishErr = c.publishBufferedOrderedRootDeltaBatchGroupWithCommandWAL(ordered, c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs), lease.intent, true, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			newSystemRoot, rootIDs, publishErr = c.publishBufferedOrderedRootDeltaBatchGroupWithCommandWAL(ordered, preflight, lease.intent, true, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootOverlayDescriptorSystemDeltaIteratorForMeta(work.meta, work.baseCommitSeq, work.baseSystemRoot, work.rootNames, work.rootBaseIDs, work.rootOverlays, rootIDs)
 			})
 		} else {
-			newSystemRoot, rootIDs, publishErr = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs), func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			newSystemRoot, rootIDs, publishErr = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootOverlayDescriptorSystemDeltaIteratorForMeta(work.meta, work.baseCommitSeq, work.baseSystemRoot, work.rootNames, work.rootBaseIDs, work.rootOverlays, rootIDs)
 			})
 		}
@@ -11673,6 +11682,9 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 			if publishErr == nil {
 				work.commandWALApplied = lease.applied
 			}
+		}
+		if publishErr == nil {
+			work.publishedCommitSeq = publishedCommitSeqFromPreCommit(preCommitSeq)
 		}
 		if publishErr == nil && len(rootIDs) != len(work.rootNames) {
 			publishErr = unexpectedOrderedRootCountError(work.meta.Name, len(work.rootNames), len(rootIDs))
@@ -11718,6 +11730,11 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 	var newSystemRoot uint64
 	var rootIDs []uint64
 	var publishErr error
+	var preCommitSeq uint64
+	preflight := c.capturePublishedCommitSeqPreflight(
+		c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs),
+		&preCommitSeq,
+	)
 	if columnStoreWriteEnabled(work.meta) {
 		if lease == nil {
 			publishErr = fmt.Errorf("%w: typed-column indexed async publish missing command WAL lease", backenddb.ErrCommandWALContextMissingFrame)
@@ -11725,17 +11742,17 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 			columnInput.commandWALIntent, columnInput.rawPublishLocked = lease.intent, true
 			var publishMeta CollectionMeta
 			var publishRootNames []string
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, publishErr = c.publishRootDeltaBatchGroupMaybeColumn(ordered, c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs), columnInput)
+			newSystemRoot, rootIDs, publishMeta, publishRootNames, publishErr = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, columnInput)
 			if publishErr == nil {
 				work.meta, work.rootNames = publishMeta, publishRootNames
 			}
 		}
 	} else if lease != nil {
-		newSystemRoot, rootIDs, publishErr = c.publishBufferedOrderedRootDeltaBatchGroupWithCommandWAL(ordered, c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs), lease.intent, true, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		newSystemRoot, rootIDs, publishErr = c.publishBufferedOrderedRootDeltaBatchGroupWithCommandWAL(ordered, preflight, lease.intent, true, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIteratorForMeta(work.meta, work.baseCommitSeq, work.baseSystemRoot, work.rootNames, work.rootBaseIDs, rootIDs)
 		})
 	} else {
-		newSystemRoot, rootIDs, publishErr = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, c.bufferedIndexedRootPublishPreflight(work.pin.Pager(), work.baseSystemRoot, work.baseCommitSeq, work.meta, work.rootNames, work.rootBaseIDs), func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		newSystemRoot, rootIDs, publishErr = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIteratorForMeta(work.meta, work.baseCommitSeq, work.baseSystemRoot, work.rootNames, work.rootBaseIDs, rootIDs)
 		})
 	}
@@ -11746,6 +11763,9 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 		if publishErr == nil {
 			work.commandWALApplied = lease.applied
 		}
+	}
+	if publishErr == nil {
+		work.publishedCommitSeq = publishedCommitSeqFromPreCommit(preCommitSeq)
 	}
 	if publishErr == nil && len(rootIDs) != len(work.rootNames) {
 		publishErr = unexpectedOrderedRootCountError(work.meta.Name, len(work.rootNames), len(rootIDs))
@@ -12273,10 +12293,11 @@ func (c *Collection) completePreparedIndexedFlush(work *indexedFlushPublishWork,
 		domain.observeIndexedFlush(len(work.units), work.docCount, work.byteCount, work.rootRunCount, work.rootCount, observedElapsed(), materializeElapsed, publishElapsed, errIndexedFlushLostOwnership)
 		return errIndexedFlushLostOwnership
 	}
+	publishedCommitSeq := c.commitSeqForPublishedSystemRoot(newSystemRoot, work.publishedCommitSeq)
 	domain.loaded = true
 	domain.meta = work.meta
 	domain.catalog = nextCatalog
-	domain.baseCommitSeq = c.commitSeqForSystemRoot(newSystemRoot)
+	domain.baseCommitSeq = publishedCommitSeq
 	domain.baseSystemRoot = newSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(work.meta.Name))
@@ -12294,7 +12315,7 @@ func (c *Collection) completePreparedIndexedFlush(work *indexedFlushPublishWork,
 		domain.primaryWriteIndex = nil
 	}
 	c.setMeta(work.meta)
-	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+	c.rememberCatalogAtSystemRootWithCommitSeq(newSystemRoot, publishedCommitSeq, nextCatalog)
 	resetIndexedFlushUnits(oldPublishing)
 	if work.commandWALApplied != 0 {
 		domain.clearPendingCommandWALThroughLocked(work.commandWALApplied)
@@ -12741,7 +12762,11 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		baseRootIDs[rootName] = baseRoot
 		rootOverlays[rootName] = append([]uint64(nil), catalog.overlayRootIDs(rootName)...)
 	}
-	preflight := c.bufferedIndexedRootPublishPreflight(pin.Pager(), baseSystemRoot, baseCommitSeq, meta, rootNames, baseRootIDs)
+	var preCommitSeq uint64
+	preflight := c.capturePublishedCommitSeqPreflight(
+		c.bufferedIndexedRootPublishPreflight(pin.Pager(), baseSystemRoot, baseCommitSeq, meta, rootNames, baseRootIDs),
+		&preCommitSeq,
+	)
 	if err := c.beginBufferedTypedGraphEncodedFlush(columnWritePublishInput{
 		meta: meta, catalog: pinnedCatalog, operation: ColumnPublishOperationInsert,
 		documents: flushUnit.columnDocuments, typedReceipts: flushUnit.typedReceipts,
@@ -12876,10 +12901,11 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	}
 	oldUnits := domain.indexedFlushUnits
 	oldRuns := domain.rootRuns
+	publishedCommitSeq := c.commitSeqForPublishedSystemRoot(newSystemRoot, publishedCommitSeqFromPreCommit(preCommitSeq))
 	domain.loaded = true
 	domain.meta = publishMeta
 	domain.catalog = nextCatalog
-	domain.baseCommitSeq = c.commitSeqForSystemRoot(newSystemRoot)
+	domain.baseCommitSeq = publishedCommitSeq
 	domain.baseSystemRoot = newSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(publishMeta.Name))
@@ -12921,7 +12947,7 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		domain.clearCommandWALCoordinatorOwnerIfNoPendingLocked()
 	}
 	c.setMeta(publishMeta)
-	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+	c.rememberCatalogAtSystemRootWithCommitSeq(newSystemRoot, publishedCommitSeq, nextCatalog)
 	resetIndexedFlushUnits(oldUnits)
 	for _, runs := range oldRuns {
 		resetCollectionTables(runs)
@@ -25217,6 +25243,51 @@ func (c *Collection) commitSeqForSystemRoot(systemRoot uint64) uint64 {
 	return commitSeq
 }
 
+func publishedCommitSeqFromPreCommit(preCommitSeq uint64) uint64 {
+	if preCommitSeq == 0 || preCommitSeq == ^uint64(0) {
+		return 0
+	}
+	return preCommitSeq + 1
+}
+
+// capturePublishedCommitSeqPreflight captures the serialized pre-commit
+// CommitSeq after preflight succeeds. For serialized engine/db root-delta
+// publishes (preflight != nil), engine/db holds writeMu exclusively from
+// preflight through finalizeCommitLockedWithOptions, guaranteeing the
+// committed CommitSeq is preCommitSeq + 1 even if a later commit advances
+// SystemRootPageID before the caller reads db.StateToken().
+func (c *Collection) capturePublishedCommitSeqPreflight(preflight backenddb.OrderedRootGroupPreflight, preCommitSeq *uint64) backenddb.OrderedRootGroupPreflight {
+	return func() error {
+		if preCommitSeq != nil {
+			*preCommitSeq = 0
+		}
+		if preflight != nil {
+			if err := preflight(); err != nil {
+				return err
+			}
+		}
+		if c != nil && c.db != nil && preCommitSeq != nil {
+			if state, ok := c.db.StateToken(); ok && state.CommitSeq != 0 {
+				*preCommitSeq = state.CommitSeq
+			}
+		}
+		return nil
+	}
+}
+
+func (c *Collection) commitSeqForPublishedSystemRoot(systemRoot, publishedCommitSeq uint64) uint64 {
+	if c == nil {
+		return 0
+	}
+	if hook := afterPublishBeforeCommitSeqTestHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+	if publishedCommitSeq != 0 {
+		return publishedCommitSeq
+	}
+	return c.commitSeqForSystemRoot(systemRoot)
+}
+
 func catalogTemplateRootID(catalog *collectionCatalog) uint64 {
 	if catalog == nil {
 		return 0
@@ -25314,7 +25385,13 @@ func (c *Collection) rememberCatalogAtSystemRoot(systemRoot uint64, catalog *col
 	if c == nil || catalog == nil {
 		return
 	}
-	commitSeq := c.commitSeqForSystemRoot(systemRoot)
+	c.rememberCatalogAtSystemRootWithCommitSeq(systemRoot, c.commitSeqForSystemRoot(systemRoot), catalog)
+}
+
+func (c *Collection) rememberCatalogAtSystemRootWithCommitSeq(systemRoot, commitSeq uint64, catalog *collectionCatalog) {
+	if c == nil || catalog == nil {
+		return
+	}
 	entry := &cachedCollectionCatalog{
 		pager:      catalog.pager,
 		systemRoot: systemRoot,

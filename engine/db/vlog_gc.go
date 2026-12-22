@@ -410,8 +410,15 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 
 			db.publishPrepareMu.Lock()
 			if db.currentCommitSeq() == scannedSeq {
-				publishPrepareLocked = true
-				break
+				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld(); revalErr == nil {
+					publishPrepareLocked = true
+					break
+				} else if !errors.Is(revalErr, ErrRecoverableRootSetStale) {
+					db.publishPrepareMu.Unlock()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					return stats, revalErr
+				}
 			}
 			db.publishPrepareMu.Unlock()
 			recoverableRoots.Release()

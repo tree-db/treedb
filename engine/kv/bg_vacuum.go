@@ -32,6 +32,7 @@ const (
 	defaultBackgroundIndexVacuumMaxBacklogSkips             uint32 = 3
 	defaultBackgroundIndexVacuumFreelistReclaimableRatioPPM uint32 = 250_000
 	defaultBackgroundIndexVacuumFreelistReclaimablePages    uint64 = 64
+	backgroundIndexVacuumPriorityRatioPPM                   uint32 = 500_000
 	defaultBackgroundIndexVacuumCollectionRootSpanRatioPPM  uint32 = 1_200_000
 	defaultBackgroundIndexVacuumCollectionRootPages         uint64 = 16
 	backgroundIndexVacuumDebtReasonNone                            = "none"
@@ -754,6 +755,24 @@ func (w *bgIndexVacuumWorker) Start(db *DB, cfg bgIndexVacuumConfig) {
 // Enabled reports whether the background vacuum loop is running.
 func (w *bgIndexVacuumWorker) Enabled() bool {
 	return w.enabled.Load()
+}
+
+// priorityDebtPending reports whether an enabled, healthy background index
+// vacuum worker sees high reclaimable freelist debt (>= 50%), signaling
+// periodic leaf-pack slices to yield so index vacuum is not starved.
+func (w *bgIndexVacuumWorker) priorityDebtPending(db *DB) bool {
+	if w == nil || !w.Enabled() || w.unsupported || db == nil {
+		return false
+	}
+	if outcome, _ := w.lastOutcome.Load().(string); outcome == backgroundIndexVacuumOutcomePermanentFailure {
+		return false
+	}
+	snap, ok := backgroundIndexVacuumFreelistDebtSnapshot(db)
+	if !ok || !snap.FreelistReclaimableValid {
+		return false
+	}
+	return snap.FreelistReclaimable >= w.freelistReclaimablePagesThreshold() &&
+		snap.FreelistReclaimablePPM >= uint64(backgroundIndexVacuumPriorityRatioPPM)
 }
 
 // Kick requests an immediate vacuum pass (best-effort).

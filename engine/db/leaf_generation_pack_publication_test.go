@@ -53,8 +53,11 @@ func TestLeafGenerationPackPublishAllocatorSharesCOWHighWater(t *testing.T) {
 			t.Fatalf("publish Alloc: %v", err)
 		}
 	}
-	if got := publish.Pages(); len(got) != 2 || got[0] != 12 || got[1] != 13 {
-		t.Fatalf("publish pages=%v want [12 13]", got)
+	if got := publish.Pages(); len(got) != 2 || got[0] != 5 || got[1] != 12 {
+		t.Fatalf("publish pages=%v want [5 12] (reuse free page before appending)", got)
+	}
+	if counters := allocator.Counters(); counters.ReuseAllocPages != 1 || counters.AppendAllocPages != 1 {
+		t.Fatalf("allocator counters reuse=%d append=%d want reuse=1 append=1", counters.ReuseAllocPages, counters.AppendAllocPages)
 	}
 	publishedPages := publish.Pages()
 	if err := publish.Rollback(); err != nil {

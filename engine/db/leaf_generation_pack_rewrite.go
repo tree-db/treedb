@@ -64,10 +64,11 @@ func (a *leafGenerationPackStagingAllocator) Pages() []uint64 {
 	return append([]uint64(nil), a.pages...)
 }
 
-// leafGenerationPackPublishAllocator appends pages through the generation-COW
-// allocator after exact revalidation while writeMu is held. Failed publication
-// retires the unpublished pages rather than shrinking the pager behind the
-// allocator's logical high-water.
+// leafGenerationPackPublishAllocator allocates pages through the generation-COW
+// allocator (reusing certified free pages before appending above high-water)
+// after exact revalidation while writeMu is held. Failed publication retires
+// the unpublished pages rather than shrinking the pager behind the allocator's
+// logical high-water.
 type leafGenerationPackPublishAllocator struct {
 	primary         *primaryarena.Arena
 	zipper          *zipper.Zipper
@@ -87,11 +88,11 @@ func newLeafGenerationPackPublishAllocator(idx *indexGen, retireCommitSeq uint64
 	}
 }
 
-func (a *leafGenerationPackPublishAllocator) Alloc(uint64) (uint64, error) {
+func (a *leafGenerationPackPublishAllocator) Alloc(hint uint64) (uint64, error) {
 	if a == nil || a.pager == nil || a.allocator == nil {
 		return 0, errors.New("leaf generation pack: missing publish allocator")
 	}
-	id, err := a.allocator.AllocAppend()
+	id, err := a.allocator.Alloc(hint)
 	if err != nil {
 		return 0, err
 	}

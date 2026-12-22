@@ -1314,6 +1314,9 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			CollectionRootSpanRatioPPM:  opts.BackgroundIndexVacuumCollectionRootSpanRatioPPM,
 			CollectionRootPages:         opts.BackgroundIndexVacuumCollectionRootPages,
 		})
+		cached.SetIndexVacuumPriorityCheck(func() bool {
+			return out.bgVac.priorityDebtPending(out)
+		})
 	}
 	storageCompactInterval := opts.BackgroundStorageCompactionInterval
 	if storageCompactInterval == 0 {

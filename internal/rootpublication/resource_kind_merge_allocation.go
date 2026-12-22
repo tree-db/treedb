@@ -281,29 +281,55 @@ func mergeOwnedResourceMembership(target **stableLogicalObligationIndexNode, sou
 	if source == nil {
 		return 0, 0, nil
 	}
-	visited, added, err := mergeOwnedResourceMembership(target, source.left, owner)
+	if owner == nil {
+		return 0, 0, ErrResourceOwnership
+	}
+	scratch := ownedObligationRefScratch{owner: owner}
+	defer scratch.close()
+	var collectErr error
+	var collect func(*stableLogicalObligationIndexNode) bool
+	collect = func(n *stableLogicalObligationIndexNode) bool {
+		if n == nil {
+			return true
+		}
+		if !collect(n.left) {
+			return false
+		}
+		if n.backing == nil || n.backing.allocation == nil || n.backing.allocation.owner != owner {
+			collectErr = ErrResourceOwnership
+			return false
+		}
+		ordinal, found := slices.BinarySearchFunc(n.backing.values, n.obligation, compareResourceObligation)
+		if !found || n.backing.values[ordinal] != n.obligation {
+			collectErr = ErrResourceOwnership
+			return false
+		}
+		if err := scratch.append(ownedObligationRef{
+			backing:    n.backing,
+			ordinal:    ordinal,
+			key:        n.key,
+			obligation: n.obligation,
+		}); err != nil {
+			collectErr = err
+			return false
+		}
+		return collect(n.right)
+	}
+	if !collect(source) {
+		return 0, 0, collectErr
+	}
+	if len(scratch.refs) == 0 {
+		return 0, 0, nil
+	}
+	next, added, err := insertOwnedResourceObligationIndexSortedBatch(*target, scratch.refs, owner)
 	if err != nil {
-		return visited, added, err
+		return 0, 0, err
 	}
-	if source.backing == nil || source.backing.allocation == nil || source.backing.allocation.owner != owner {
-		return visited, added, ErrResourceOwnership
-	}
-	ordinal, found := slices.BinarySearchFunc(source.backing.values, source.obligation, compareResourceObligation)
-	if !found || source.backing.values[ordinal] != source.obligation {
-		return visited, added, ErrResourceOwnership
-	}
-	next, err := insertOwnedResourceObligationIndex(*target, source.backing, ordinal, owner)
-	if err != nil {
-		return visited, added, err
-	}
-	visited++
 	if next != *target {
 		releaseOwnedResourceObligationIndex(*target)
 		*target = next
-		added++
 	}
-	v, a, err := mergeOwnedResourceMembership(target, source.right, owner)
-	return visited + v, added + a, err
+	return len(scratch.refs), added, nil
 }
 
 func completeOwnedResourceKindMerge(target, incoming, merged *resourceKindBacking) {

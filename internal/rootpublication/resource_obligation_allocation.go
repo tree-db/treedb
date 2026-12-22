@@ -298,6 +298,329 @@ func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner
 	return root, nil
 }
 
+type ownedObligationRef struct {
+	backing    *resourceObligationBacking
+	ordinal    int
+	key        stableLogicalObligationIndex
+	obligation StableLogicalObligation
+}
+
+// ownedObligationRefScratch holds a temporary slice of ownedObligationRef whose
+// backing array capacity is admitted through owner before allocation and
+// released on close.
+type ownedObligationRefScratch struct {
+	owner *retainedalloc.Owner
+	alloc *resourceAllocation
+	refs  []ownedObligationRef
+}
+
+func (s *ownedObligationRefScratch) append(ref ownedObligationRef) error {
+	if len(s.refs) == cap(s.refs) {
+		nextCap := cap(s.refs) * 2
+		if nextCap == 0 {
+			nextCap = 16
+		}
+		if nextCap < cap(s.refs) || uint64(nextCap) > ^uint64(0)/uint64(unsafe.Sizeof(ownedObligationRef{})) {
+			return retainedalloc.ErrCapacity
+		}
+		nextAlloc, err := newResourceAllocation(s.owner, retainedalloc.AllocationCharge(uint64(nextCap)*uint64(unsafe.Sizeof(ownedObligationRef{}))))
+		if err != nil {
+			return err
+		}
+		next := make([]ownedObligationRef, len(s.refs), nextCap)
+		copy(next, s.refs)
+		if s.alloc != nil {
+			if s.alloc.drop() {
+				s.alloc.refund()
+			}
+		}
+		s.alloc = nextAlloc
+		s.refs = next
+	}
+	s.refs = append(s.refs, ref)
+	return nil
+}
+
+func (s *ownedObligationRefScratch) close() {
+	if s.alloc != nil {
+		clear(s.refs)
+		s.refs = nil
+		if s.alloc.drop() {
+			s.alloc.refund()
+		}
+		s.alloc = nil
+	}
+}
+
+func ownedObligationRefKeyLess(a, b stableLogicalObligationIndex) bool {
+	return stableLogicalObligationIndexLess(a, b)
+}
+
+// buildOwnedResourceObligationIndexFromRefs constructs a fresh unshared treap
+// from refs (no path cloning, exactly 1 node allocation + retain per unique key).
+func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	var root *stableLogicalObligationIndexNode
+	var insertMut func(node *stableLogicalObligationIndexNode, ref ownedObligationRef) (*stableLogicalObligationIndexNode, error)
+	insertMut = func(node *stableLogicalObligationIndexNode, ref ownedObligationRef) (*stableLogicalObligationIndexNode, error) {
+		if node == nil {
+			allocation, err := newResourceAllocation(owner, retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(stableLogicalObligationIndexNode{}))))
+			if err != nil {
+				return nil, err
+			}
+			if !ref.backing.retain() {
+				_ = releaseResourceMetadataV6(allocation, &stableLogicalObligationIndexNode{allocation: allocation})
+				return nil, ErrResourceOwnership
+			}
+			return &stableLogicalObligationIndexNode{
+				allocation: allocation,
+				backing:    ref.backing,
+				key:        ref.key,
+				obligation: ref.obligation,
+				priority:   stableLogicalObligationPriority(ref.key),
+			}, nil
+		}
+		if node.key == ref.key {
+			if node.obligation != ref.obligation {
+				return nil, ErrResourceConflict
+			}
+			return node, nil
+		}
+		if stableLogicalObligationIndexLess(ref.key, node.key) {
+			child, err := insertMut(node.left, ref)
+			if err != nil {
+				return nil, err
+			}
+			node.left = child
+			if child.priority < node.priority {
+				node.left = child.right
+				child.right = node
+				return child, nil
+			}
+		} else {
+			child, err := insertMut(node.right, ref)
+			if err != nil {
+				return nil, err
+			}
+			node.right = child
+			if child.priority < node.priority {
+				node.right = child.left
+				child.left = node
+				return child, nil
+			}
+		}
+		return node, nil
+	}
+	for _, ref := range refs {
+		if ref.backing == nil || ref.backing.allocation == nil || ref.backing.allocation.owner != owner || ref.ordinal < 0 || ref.ordinal >= len(ref.backing.values) {
+			releaseOwnedResourceObligationIndex(root)
+			return nil, ErrResourceOwnership
+		}
+		next, err := insertMut(root, ref)
+		if err != nil {
+			releaseOwnedResourceObligationIndex(root)
+			return nil, err
+		}
+		root = next
+	}
+	return root, nil
+}
+
+// splitOwnedResourceObligationIndex splits immutable treap root by key into
+// (left, dupObligation, dupFound, right) where left holds all keys < key and
+// right holds all keys > key. Both non-nil returned subtrees carry a caller-owned
+// retain edge (so the caller must release them or transfer them to a new parent)
+// and preserve both the BST and min-heap priority invariants.
+func splitOwnedResourceObligationIndex(root *stableLogicalObligationIndexNode, key stableLogicalObligationIndex, owner *retainedalloc.Owner) (left *stableLogicalObligationIndexNode, dup StableLogicalObligation, dupFound bool, right *stableLogicalObligationIndexNode, err error) {
+	if root == nil {
+		return nil, StableLogicalObligation{}, false, nil, nil
+	}
+	if root.allocation == nil || root.allocation.owner != owner {
+		return nil, StableLogicalObligation{}, false, nil, ErrResourceOwnership
+	}
+	if root.key == key {
+		if !root.left.retainAllocation() {
+			return nil, StableLogicalObligation{}, false, nil, ErrResourceOwnership
+		}
+		if !root.right.retainAllocation() {
+			releaseOwnedResourceObligationIndex(root.left)
+			return nil, StableLogicalObligation{}, false, nil, ErrResourceOwnership
+		}
+		return root.left, root.obligation, true, root.right, nil
+	}
+	if stableLogicalObligationIndexLess(key, root.key) {
+		ll, d, df, lr, e := splitOwnedResourceObligationIndex(root.left, key, owner)
+		if e != nil {
+			return nil, StableLogicalObligation{}, false, nil, e
+		}
+		next, e := cloneOwnedResourceObligationIndex(root, owner)
+		if e != nil {
+			releaseOwnedResourceObligationIndex(ll)
+			releaseOwnedResourceObligationIndex(lr)
+			return nil, StableLogicalObligation{}, false, nil, e
+		}
+		releaseOwnedResourceObligationIndex(next.left)
+		next.left = lr
+		return ll, d, df, next, nil
+	}
+	rl, d, df, rr, e := splitOwnedResourceObligationIndex(root.right, key, owner)
+	if e != nil {
+		return nil, StableLogicalObligation{}, false, nil, e
+	}
+	next, e := cloneOwnedResourceObligationIndex(root, owner)
+	if e != nil {
+		releaseOwnedResourceObligationIndex(rl)
+		releaseOwnedResourceObligationIndex(rr)
+		return nil, StableLogicalObligation{}, false, nil, e
+	}
+	releaseOwnedResourceObligationIndex(next.right)
+	next.right = rl
+	return next, d, df, rr, nil
+}
+
+// insertOwnedResourceObligationIndexSortedBatch inserts strictly sorted refs
+// into an immutable persistent treap while strictly preserving both the BST
+// key invariant and the min-heap priority invariant throughout every subtree.
+// Returns (nextRoot, addedCount, err). When nextRoot == root, no new root
+// allocation was made (matching insertOwnedResourceObligationIndex semantics).
+func insertOwnedResourceObligationIndexSortedBatch(root *stableLogicalObligationIndexNode, refs []ownedObligationRef, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, int, error) {
+	if len(refs) == 0 {
+		return root, 0, nil
+	}
+	if root == nil {
+		built, err := buildOwnedResourceObligationIndexFromRefs(refs, owner)
+		if err != nil {
+			return nil, 0, err
+		}
+		return built, len(refs), nil
+	}
+	// Find the minimum-priority element in refs.
+	pivotIdx := 0
+	pivotPrio := stableLogicalObligationPriority(refs[0].key)
+	for i := 1; i < len(refs); i++ {
+		if p := stableLogicalObligationPriority(refs[i].key); p < pivotPrio {
+			pivotPrio = p
+			pivotIdx = i
+		}
+	}
+	// If root already has <= priority than every ref in the batch, root stays
+	// at the top of this subtree with no rotation needed.
+	if root.priority <= pivotPrio {
+		lo, hi := 0, len(refs)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if ownedObligationRefKeyLess(refs[mid].key, root.key) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		leftRefs := refs[:lo]
+		rightStart := lo
+		if rightStart < len(refs) && refs[rightStart].key == root.key {
+			if refs[rightStart].obligation != root.obligation {
+				return nil, 0, ErrResourceConflict
+			}
+			rightStart++
+		}
+		rightRefs := refs[rightStart:]
+		newLeft, addedL, err := insertOwnedResourceObligationIndexSortedBatch(root.left, leftRefs, owner)
+		if err != nil {
+			return nil, 0, err
+		}
+		newRight, addedR, err := insertOwnedResourceObligationIndexSortedBatch(root.right, rightRefs, owner)
+		if err != nil {
+			if newLeft != root.left {
+				releaseOwnedResourceObligationIndex(newLeft)
+			}
+			return nil, 0, err
+		}
+		if newLeft == root.left && newRight == root.right {
+			return root, 0, nil
+		}
+		next, err := cloneOwnedResourceObligationIndex(root, owner)
+		if err != nil {
+			if newLeft != root.left {
+				releaseOwnedResourceObligationIndex(newLeft)
+			}
+			if newRight != root.right {
+				releaseOwnedResourceObligationIndex(newRight)
+			}
+			return nil, 0, err
+		}
+		if newLeft != root.left {
+			releaseOwnedResourceObligationIndex(next.left)
+			next.left = newLeft
+		}
+		if newRight != root.right {
+			releaseOwnedResourceObligationIndex(next.right)
+			next.right = newRight
+		}
+		return next, addedL + addedR, nil
+	}
+
+	// Otherwise pivot has strictly higher priority (smaller value) than root,
+	// so split root around pivot.key and place pivot at the root of this subtree.
+	pivot := refs[pivotIdx]
+	if pivot.backing == nil || pivot.backing.allocation == nil || pivot.backing.allocation.owner != owner || pivot.ordinal < 0 || pivot.ordinal >= len(pivot.backing.values) {
+		return nil, 0, ErrResourceOwnership
+	}
+	lRoot, dup, dupFound, rRoot, err := splitOwnedResourceObligationIndex(root, pivot.key, owner)
+	if err != nil {
+		return nil, 0, err
+	}
+	if dupFound && dup != pivot.obligation {
+		releaseOwnedResourceObligationIndex(lRoot)
+		releaseOwnedResourceObligationIndex(rRoot)
+		return nil, 0, ErrResourceConflict
+	}
+	newLeft, addedL, err := insertOwnedResourceObligationIndexSortedBatch(lRoot, refs[:pivotIdx], owner)
+	if err != nil {
+		releaseOwnedResourceObligationIndex(lRoot)
+		releaseOwnedResourceObligationIndex(rRoot)
+		return nil, 0, err
+	}
+	if newLeft != lRoot {
+		releaseOwnedResourceObligationIndex(lRoot)
+	}
+	newRight, addedR, err := insertOwnedResourceObligationIndexSortedBatch(rRoot, refs[pivotIdx+1:], owner)
+	if err != nil {
+		releaseOwnedResourceObligationIndex(newLeft)
+		releaseOwnedResourceObligationIndex(rRoot)
+		return nil, 0, err
+	}
+	if newRight != rRoot {
+		releaseOwnedResourceObligationIndex(rRoot)
+	}
+	allocation, err := newResourceAllocation(owner, retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(stableLogicalObligationIndexNode{}))))
+	if err != nil {
+		releaseOwnedResourceObligationIndex(newLeft)
+		releaseOwnedResourceObligationIndex(newRight)
+		return nil, 0, err
+	}
+	if !pivot.backing.retain() {
+		releaseOwnedResourceObligationIndex(newLeft)
+		releaseOwnedResourceObligationIndex(newRight)
+		_ = releaseResourceMetadataV6(allocation, &stableLogicalObligationIndexNode{allocation: allocation})
+		return nil, 0, ErrResourceOwnership
+	}
+	addedSelf := 1
+	if dupFound {
+		addedSelf = 0
+	}
+	return &stableLogicalObligationIndexNode{
+		allocation: allocation,
+		backing:    pivot.backing,
+		key:        pivot.key,
+		obligation: pivot.obligation,
+		priority:   pivotPrio,
+		left:       newLeft,
+		right:      newRight,
+	}, addedL + addedR + addedSelf, nil
+}
+
 // Canonical selected history is the constructor-owned persistent index. Its
 // nodes retain exact source arrays; traversal never materializes a second list.
 func rangeOwnedResourceObligations(root *stableLogicalObligationIndexNode, visit func(StableLogicalObligation) bool) bool {

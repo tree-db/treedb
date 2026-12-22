@@ -4036,8 +4036,9 @@ func executeSelectInTx(
 	var staged []stagedRow
 	var memUsed int64
 	var scanned int64
+	rcLocking := lockMode != collections.RowLockModeNone && tx.Isolation() == collections.IsolationReadCommitted
 	stopAfter := 0
-	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
+	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked && !rcLocking {
 		off := plan.Offset
 		if off < 0 {
 			off = 0
@@ -4177,14 +4178,28 @@ func executeSelectInTx(
 				if !acquired {
 					continue
 				}
-				if refreshed {
-					if !refreshedExists {
+				if refreshed || anyRefreshed {
+					// If this row conflicted (refreshed) or an earlier row in
+					// this scan already advanced tx's snapshot (anyRefreshed),
+					// re-evaluate against the latest committed row while
+					// holding this row's lock so no sibling staged row keeps
+					// stale values or a stale predicate result.
+					docBytes, exists := refreshedDoc, refreshedExists
+					if !refreshed {
+						var readErr error
+						docBytes, exists, readErr = tx.GetInto(sel.From.Name, sr.row.ID, nil)
+						if readErr != nil {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							return nil, nil, readErr
+						}
+					}
+					if !exists {
 						tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 						anyRefreshed = true
 						continue
 					}
 					arena.Reset()
-					refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, refreshedDoc)
+					refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
 					if err != nil {
 						tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 						return nil, nil, err
@@ -4199,7 +4214,7 @@ func executeSelectInTx(
 					anyRefreshed = true
 				}
 				surviving = append(surviving, sr)
-				if !anyRefreshed && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
+				if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
 					break
 				}
 			}

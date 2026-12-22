@@ -4220,6 +4220,18 @@ func executeSelectInTx(
 							anyRefreshed = true
 							continue
 						}
+						rowBytes := int64(len(refreshedRow.ID)) + 64
+						for _, v := range refreshedRow.Values {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						for _, v := range refreshedOrderVals {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						memUsed += rowBytes
+						if maxMem > 0 && memUsed > maxMem {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							return query.ErrMemoryLimitExceeded
+						}
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
@@ -4339,20 +4351,22 @@ func executeSelectInTx(
 			if start > len(surviving) {
 				start = len(surviving)
 			}
-			surviving = surviving[start:]
-			if plan.Limit > 0 && len(surviving) > plan.Limit {
-				surviving = surviving[:plan.Limit]
+			keptRows := surviving
+			if plan.Limit > 0 && len(keptRows) > start+plan.Limit {
+				keptRows = keptRows[:start+plan.Limit]
 			}
-			outRows = make([]query.Row, len(surviving))
-			for i, sr := range surviving {
+			outSlice := keptRows[start:]
+			outRows = make([]query.Row, len(outSlice))
+			for i, sr := range outSlice {
 				outRows[i] = sr.row
 			}
-			// Release any newly acquired locks (and lock-only read tracking)
-			// on candidates discarded by OFFSET, LIMIT, or DISTINCT after refresh.
-			if len(lockMeta) > len(outRows) {
-				kept := make(map[string]struct{}, len(outRows))
-				for _, r := range outRows {
-					kept[string(r.ID)] = struct{}{}
+			// Release any newly acquired locks (and lock-only read tracking) on
+			// candidates discarded by LIMIT or DISTINCT after refresh, while
+			// keeping locks on qualifying rows consumed by OFFSET.
+			if len(lockMeta) > len(keptRows) {
+				kept := make(map[string]struct{}, len(keptRows))
+				for _, sr := range keptRows {
+					kept[string(sr.row.ID)] = struct{}{}
 				}
 				for idKey, pm := range lockMeta {
 					if _, ok := kept[idKey]; !ok {

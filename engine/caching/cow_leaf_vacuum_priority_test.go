@@ -12,9 +12,11 @@ import (
 
 type noCandidatesPackBackend struct {
 	*privateCOWPackHeldBackend
-	debtCalls int
-	packCalls int
-	ran       bool
+	debtCalls  int
+	packCalls  int
+	ran        bool
+	skipReason string
+	packErr    error
 }
 
 func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
@@ -24,6 +26,9 @@ func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
 
 func (b *noCandidatesPackBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
 	b.packCalls++
+	if b.packErr != nil {
+		return backenddb.LeafGenerationPackRunOnceStats{}, b.packErr
+	}
 	if b.ran {
 		return backenddb.LeafGenerationPackRunOnceStats{
 			Ran: true,
@@ -36,7 +41,11 @@ func (b *noCandidatesPackBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *
 			},
 		}, nil
 	}
-	return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	reason := b.skipReason
+	if reason == "" {
+		reason = "plan_admission:no_candidates"
+	}
+	return backenddb.LeafGenerationPackRunOnceStats{SkipReason: reason}, nil
 }
 
 func TestPrivateCOWLeafPackYieldsToIndexVacuumPriority(t *testing.T) {
@@ -167,7 +176,8 @@ func TestPrivateCOWLeafPackProductiveEmergencyPackKeeps3sCadenceAcrossCooldownTi
 	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
-	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+	priority := true
+	cache.SetIndexVacuumPriorityCheck(func() bool { return priority })
 
 	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 1 {
 		t.Fatalf("initial productive emergency pack did not run: ran=%v calls=%d skip=%q",
@@ -186,11 +196,100 @@ func TestPrivateCOWLeafPackProductiveEmergencyPackKeeps3sCadenceAcrossCooldownTi
 	}
 
 	// Once the 3-second debt interval elapses (well before 30s), the productive
-	// emergency pack must remain eligible on the 3-second cadence.
+	// emergency pack must remain eligible on the 3-second cadence while vacuum
+	// priority is still active.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
 	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 2 {
 		t.Fatalf("productive emergency pack slowed down after cooldown tick: ran=%v calls=%d skip=%q",
 			ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	}
+
+	// Also verify the 3-second cadence holds if vacuum priority clears after
+	// a cooldown tick wrote index_vacuum_priority into diagnostic skip text.
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	_ = cache.maybeRunPeriodicVlogGenerationMaintenance(false)
+	priority = false
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 3 {
+		t.Fatalf("productive emergency pack slowed down after vacuum priority cleared: ran=%v calls=%d skip=%q",
+			ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	}
+}
+
+func TestPrivateCOWLeafPackAdaptiveTimeoutKeepsFastRetryAcrossCooldownTick(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base, packErr: context.DeadlineExceeded}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 1 {
+		t.Fatalf("initial emergency timeout slice did not run: ran=%v calls=%d", ran, backend.packCalls)
+	}
+	// Cooldown tick writes index_vacuum_priority over the deadline skip text.
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	_ = cache.maybeRunPeriodicVlogGenerationMaintenance(false)
+	if backend.packCalls != 1 {
+		t.Fatalf("cooldown tick ran pack early: calls=%d", backend.packCalls)
+	}
+	if got := atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason); got != "index_vacuum_priority" {
+		t.Fatalf("cooldown skip reason = %q, want %q", got, "index_vacuum_priority")
+	}
+
+	// Pre-floor adaptive deadline must keep the 3s fast retry interval.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	if ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false); !ran || backend.packCalls != 2 {
+		t.Fatalf("adaptive timeout lost 3s fast retry after cooldown tick: ran=%v calls=%d skip=%q",
+			ran, backend.packCalls, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	}
+}
+
+func TestPrivateCOWLeafPackSelectionBackoffHoldsWithoutVacuumPriority(t *testing.T) {
+	cache, base := privateCOWPackFixture(t)
+	backend := &noCandidatesPackBackend{privateCOWPackHeldBackend: base, skipReason: "selection:below_min_reclaim"}
+	cache.backend = backend
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	base.overrideDebt = true
+	base.debtGenerations = privateCOWLeafPackEmergencyDebtGenerations
+	base.debtBytes = 0
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.SetIndexVacuumPriorityCheck(func() bool { return false })
+
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil || backend.packCalls != 1 {
+		t.Fatalf("initial selection-skip slice failed: attempted=%v err=%v calls=%d", attempted, err, backend.packCalls)
+	}
+
+	// Foreground admission denial overwrites lastSkipReason; backoff must still
+	// hold for 30s in both periodic preflight (without walking debt) and slice.
+	cache.noteWrite()
+	cache.vlogGenerationLeafPackGCLastDeletedGenerations.Store(0)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-(privateCOWLeafPackDebtInterval + time.Second)).UnixNano())
+	debtBefore := backend.debtCalls
+	if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); ok || reason != "write_burst" {
+		t.Fatalf("preflight during selection backoff = (%v, %q), want (false, %q)", ok, reason, "write_burst")
+	}
+	if backend.debtCalls != debtBefore {
+		t.Fatalf("preflight walked LeafGenerationSealedDebt during selection backoff: before=%d after=%d",
+			debtBefore, backend.debtCalls)
+	}
+	cache.observeVlogGenerationLeafPackAdmissionSkip("foreground_iterators")
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil || backend.packCalls != 1 {
+		t.Fatalf("slice bypassed 30s selection backoff after admission overwrite: attempted=%v err=%v calls=%d",
+			attempted, err, backend.packCalls)
 	}
 }
 

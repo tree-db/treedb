@@ -92,6 +92,7 @@ const (
 	privateCOWLeafPackOutcomeProductive   int32 = 1
 	privateCOWLeafPackOutcomeNoCandidates int32 = 2
 	privateCOWLeafPackOutcomeBackoff      int32 = 3
+	privateCOWLeafPackOutcomeFastRetry    int32 = 4
 )
 
 type privateCOWLeafPackBackoffState struct {
@@ -316,6 +317,15 @@ func (db *DB) privateCOWLeafPackLastAttemptOutcome() int32 {
 	return st.lastAttemptOutcome.Load()
 }
 
+func isPrivateCOWLeafPackAdmissionSkipReason(reason string) bool {
+	switch reason {
+	case "index_vacuum_priority", "write_burst", "foreground_iterators", "queue_pressure":
+		return true
+	default:
+		return false
+	}
+}
+
 func (db *DB) clearPrivateCOWLeafPackEmergencyDebtNegProbe() {
 	if st := db.privateCOWLeafPackBackoffState(); st != nil {
 		st.lastEmergencyDebtNegProbeNS.Store(0)
@@ -363,13 +373,15 @@ func (db *DB) privateCOWLeafPackPolicyForDebt(sealedGenerations int, sealedBytes
 	useDebtInterval := false
 	if !db.vlogGenerationLeafPackLastAttemptErrored.Load() && !codecUpgradeDeferred {
 		switch {
-		case lastAttempt == 0 || lastDeleted > 0:
-			useDebtInterval = true
-		case indexVacuumPriority && outcome == privateCOWLeafPackOutcomeProductive:
+		case lastAttempt == 0 || lastDeleted > 0 || outcome == privateCOWLeafPackOutcomeProductive:
 			// Do not let admission/cooldown telemetry written between slices
-			// slow down a productive emergency pack from 3s to 30s.
+			// slow down a productive debt-mode pack from 3s to 30s.
 			useDebtInterval = true
-		case indexVacuumPriority && (outcome == privateCOWLeafPackOutcomeNoCandidates || outcome == privateCOWLeafPackOutcomeBackoff):
+		case outcome == privateCOWLeafPackOutcomeFastRetry && timeoutShift > 0:
+			useDebtInterval = true
+		case outcome == privateCOWLeafPackOutcomeBackoff && isPrivateCOWLeafPackAdmissionSkipReason(lastSkipReason):
+			useDebtInterval = false
+		case indexVacuumPriority && outcome == privateCOWLeafPackOutcomeNoCandidates:
 			useDebtInterval = false
 		default:
 			useDebtInterval = lastSkipReason == "" ||
@@ -477,9 +489,9 @@ func (db *DB) shouldRunPeriodicPrivateCOWLeafPack(now time.Time) (bool, string) 
 			minWait := privateCOWLeafPackDebtInterval
 			outcome := db.privateCOWLeafPackLastAttemptOutcome()
 			if db.vlogGenerationLeafPackLastAttemptErrored.Load() ||
-				(admission.reason == "index_vacuum_priority" &&
-					(outcome == privateCOWLeafPackOutcomeNoCandidates || outcome == privateCOWLeafPackOutcomeBackoff) &&
-					db.vlogGenerationLeafPackGCLastDeletedGenerations.Load() == 0) {
+				(db.vlogGenerationLeafPackGCLastDeletedGenerations.Load() == 0 &&
+					(outcome == privateCOWLeafPackOutcomeBackoff ||
+						(admission.reason == "index_vacuum_priority" && outcome == privateCOWLeafPackOutcomeNoCandidates))) {
 				minWait = privateCOWLeafPackInterval
 			}
 			if now.Sub(time.Unix(0, last)) < minWait {
@@ -1093,18 +1105,20 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			steppedDown := false
 			isOversizeSelectionSkip := strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring)
 			isNoCandidatePlanSkip := skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations"
-			if isNoCandidatePlanSkip {
-				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeNoCandidates)
-			} else {
-				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeBackoff)
-			}
-			db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
 			isCodecHiddenSkip := isNoCandidatePlanSkip || (strings.HasPrefix(skipReason, "selection:") && !isOversizeSelectionSkip)
 			sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
 			preserveCodecUpgradeDrain := isCodecHiddenSkip &&
 				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
 				hasSealedDebt && sealedGenerations > 0
 			belowNumericDebt := sealedGenerations < privateCOWLeafPackDebtGenerations && sealedBytes < privateCOWLeafPackDebtBytes
+			if isNoCandidatePlanSkip {
+				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeNoCandidates)
+			} else if preserveCodecUpgradeDrain {
+				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
+			} else {
+				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeBackoff)
+			}
+			db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
 			if adaptiveDebtBackoff {
 				db.setPrivateCOWLeafPackCodecUpgradeDeferred(preserveCodecUpgradeDrain && belowNumericDebt, sealedGenerations, sealedBytes)
 			} else if preserveCodecUpgradeDrain && belowNumericDebt {
@@ -1121,7 +1135,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 			}
 		} else {
-			db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
+			if packDebtDeadline {
+				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeFastRetry)
+			} else {
+				db.setPrivateCOWLeafPackLastAttemptOutcome(privateCOWLeafPackOutcomeUnknown)
+			}
 			db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
 		}
 	} else {

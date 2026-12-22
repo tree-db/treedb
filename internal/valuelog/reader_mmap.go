@@ -737,6 +737,13 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		f.currentMappingV6 = ownedMmapV6{}
 	}
 	f.mmapData.Store(mapping.data)
+	if m != nil {
+		if f.currentWritable.Load() {
+			m.untrackSealedMmapResidentLocked(f)
+		} else {
+			m.trackSealedMmapResidentLocked(f, effectiveMappedFileBytes(f, mapping.data))
+		}
+	}
 	if !reused {
 		f.remapCount.Add(1)
 	}

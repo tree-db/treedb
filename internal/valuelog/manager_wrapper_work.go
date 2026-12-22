@@ -44,6 +44,7 @@ func (m *Manager) ReleaseSnapshotWrapper() {
 func (m *Manager) clearTerminalAliasesLocked() {
 	m.producerMetadata, m.producerCharge = nil, 0
 	m.files, m.currentWritableByLane, m.multiCurrentWritableLanes = nil, nil, nil
+	m.sealedMmapResidency = [2]sealedMmapResidencyClass{}
 	m.retirementParents, m.recoveredStableDeleteDirs = nil, nil
 	m.dictLookup, m.templateLookup, m.templateDefCache = nil, nil, nil
 	m.deferredDeletionSync = nil

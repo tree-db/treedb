@@ -109,6 +109,11 @@ type Options struct {
 	// When nil, encryption is disabled with zero hot-path overhead.
 	Cipher *crypto.FrameCipher
 
+	// World optionally supplies a go-dst-kit simulation World for stream
+	// Writer/Reader filesystem operations. When nil, stdlib OS paths are used
+	// with zero overhead.
+	World *dstWorld
+
 	// LaneID and SegmentID bind encrypted WAL segment frames via AEAD AAD
 	// (file_kind="wal", lane_id, segment_id, offset).
 	LaneID    uint32

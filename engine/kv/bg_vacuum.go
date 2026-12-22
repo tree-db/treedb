@@ -1017,7 +1017,7 @@ func (w *bgIndexVacuumWorker) recordVacuumError(err error) {
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnsupported)
 	case backgroundIndexVacuumContextEnded(err):
-		w.retryProbe = false
+		w.retryProbe = true
 		w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeCanceled)
 	case errors.Is(err, backenddb.ErrVacuumConcurrentMutation):

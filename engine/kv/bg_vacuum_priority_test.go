@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -78,6 +79,15 @@ func TestBackgroundIndexVacuumPriorityDebtPending(t *testing.T) {
 		t.Fatal("expected priorityDebtPending=false after reaching max consecutive retryable failures")
 	}
 	w.consecutiveRetryFailures.Store(0)
+
+	// A caller-canceled vacuum leaves retryProbe set so an unchanged periodic
+	// pass re-probes with the worker's live context instead of stalling.
+	w.retryProbe = false
+	w.recordVacuumError(context.Canceled)
+	if !w.retryProbe {
+		t.Fatal("expected retryProbe=true after canceled vacuum pass")
+	}
+	w.retryProbe = false
 
 	// Unresolved permanent failure must stay suppressed even if lastOutcome
 	// later becomes "unchanged".

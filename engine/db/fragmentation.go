@@ -264,10 +264,14 @@ func (db *DB) PinAndFreelistFloorSnapshot() PinAndFreelistFloorSnapshot {
 	if !seenCur {
 		considerReg(curIdx)
 	}
+	if curIdx != nil {
+		curIdx.retainWrapperBorrow()
+	}
 	db.idxMu.Unlock()
 	out.ActivePins = active
 	out.OldestPinAge = oldestAge
 	if curIdx != nil {
+		defer curIdx.releaseWrapperBorrow(nil, nil)
 		if curIdx.pager != nil {
 			out.TotalPages = curIdx.pager.PageCount()
 		}

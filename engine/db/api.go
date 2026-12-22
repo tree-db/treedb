@@ -1052,6 +1052,7 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 	stats["treedb.pin.active_pins"] = fmt.Sprintf("%d", pinFloor.ActivePins)
 	stats["treedb.pin.oldest_owner"] = pinFloor.OldestPinOwner
 	stats["treedb.pin.oldest_age_ms"] = fmt.Sprintf("%d", pinFloor.OldestPinAge.Milliseconds())
+	stats["treedb.freelist.free_ids"] = fmt.Sprintf("%d", pinFloor.FreeIDs)
 	stats["treedb.freelist.retired_ids"] = fmt.Sprintf("%d", pinFloor.RetiredIDs)
 	stats["treedb.freelist.high_water"] = fmt.Sprintf("%d", pinFloor.HighWater)
 	stats["treedb.freelist.oldest_recoverable_commit_seq"] = fmt.Sprintf("%d", pinFloor.OldestRecoverableCommitSeq)

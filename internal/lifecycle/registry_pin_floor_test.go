@@ -58,4 +58,20 @@ func TestReaderRegistry_PinFloorSnapshotOwnerAndAge(t *testing.T) {
 	if empty.MinPinnedSeq != math.MaxUint64 || empty.ActivePins != 0 {
 		t.Fatalf("after release all got=%+v", empty)
 	}
+
+	// Verify shared fast cohort reports a still-active owner after the first claimant releases.
+	firstID, _, err := r.RegisterWithHintAndOwner(100, 0, PinOwnerOptimisticWrite)
+	if err != nil {
+		t.Fatalf("first RegisterWithHintAndOwner: %v", err)
+	}
+	secondID, _, err := r.RegisterWithHintAndOwner(100, 0, PinOwnerSnapshot)
+	if err != nil {
+		t.Fatalf("second RegisterWithHintAndOwner: %v", err)
+	}
+	r.Unregister(firstID)
+	snap = r.PinFloorSnapshot(0)
+	if snap.ActivePins != 1 || snap.MinPinnedSeq != 100 || snap.OldestPinOwner != PinOwnerSnapshot {
+		t.Fatalf("after first cohort claimant released got=%+v want active=1 min=100 owner=snapshot", snap)
+	}
+	r.Unregister(secondID)
 }

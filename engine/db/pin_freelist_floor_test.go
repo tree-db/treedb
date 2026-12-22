@@ -30,6 +30,7 @@ func TestPinAndFreelistFloorSnapshotAndStats(t *testing.T) {
 		t.Fatalf("idle active_pins=%q want 0", got)
 	}
 	for _, k := range []string{
+		"treedb.freelist.free_ids",
 		"treedb.freelist.retired_ids",
 		"treedb.freelist.high_water",
 		"treedb.freelist.oldest_recoverable_commit_seq",

@@ -755,6 +755,9 @@ func (a *Allocator) PublishCOWCandidateV1(prepared *PreparedCOWCandidateV1, next
 		return err
 	}
 	next.PruneWithCapability(nextCapability)
+	a.cow.hasLastReuseCap = true
+	a.cow.lastReuseCap = nextCapability
+	a.cow.lastReuseLag = next.stats.ReuseLag
 	a.cow.generation = generation
 	a.cow.txn = next
 	a.cow.prepared = nil

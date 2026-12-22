@@ -39,6 +39,7 @@ const (
 	PinOwnerOptimisticWrite
 	PinOwnerPageRetention
 	PinOwnerVlogRewrite
+	pinOwnerCount
 )
 
 // String returns a stable lowercase diagnostic label for o.
@@ -84,7 +85,8 @@ type readerRegistryShard struct {
 	owner            atomic.Uint32
 	_                uint32
 	acquiredUnixNano atomic.Int64
-	_                [32]byte
+	ownerCounts      [pinOwnerCount]atomic.Int32
+	_                uint32
 }
 
 type ReaderRegistry struct {
@@ -184,7 +186,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 
 	// Joining an already-published sequence/purpose cohort cannot lower either
 	// minimum. First publication can, so serialize it with both minimum scans.
-	if id := r.tryJoinFastForPurpose(seq, hint, purpose); id != 0 {
+	if id := r.tryJoinFastForPurpose(seq, hint, purpose, owner); id != 0 {
 		return id, hint, nil
 	}
 
@@ -194,7 +196,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 	const lockFreeProbeWindow = 4
 	for i := 1; i < lockFreeProbeWindow; i++ {
 		idx := (hint + i) & fastReaderShardMask
-		if id := r.tryJoinFastForPurpose(seq, idx, purpose); id != 0 {
+		if id := r.tryJoinFastForPurpose(seq, idx, purpose, owner); id != 0 {
 			return id, idx, nil
 		}
 	}
@@ -205,7 +207,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 	if !r.mu.TryLock() {
 		for i := lockFreeProbeWindow; i < fastReaderShardCount; i++ {
 			idx := (hint + i) & fastReaderShardMask
-			if id := r.tryJoinFastForPurpose(seq, idx, purpose); id != 0 {
+			if id := r.tryJoinFastForPurpose(seq, idx, purpose, owner); id != 0 {
 				return id, idx, nil
 			}
 		}
@@ -226,7 +228,7 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 
 	for i := 0; i < fastReaderShardCount; i++ {
 		idx := (hint + i) & fastReaderShardMask
-		if id := r.tryJoinFastForPurpose(seq, idx, purpose); id != 0 {
+		if id := r.tryJoinFastForPurpose(seq, idx, purpose, owner); id != 0 {
 			return id, idx, nil
 		}
 	}
@@ -264,9 +266,14 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 // admitted and allocated with the corresponding sequence-slot capacity.
 func (r *ReaderRegistry) Unregister(id int64) {
 	if id < 0 {
-		shard := int(-id - 1)
+		raw := int(-id - 1)
+		shard := raw & 0xff
+		owner := normalizePinOwner(PinOwner(raw >> 8))
 		if shard < 0 || shard >= fastReaderShardCount {
 			return
+		}
+		if oc := r.fastShards[shard].ownerCounts[owner].Add(-1); oc < 0 {
+			r.fastShards[shard].ownerCounts[owner].Store(0)
 		}
 		c := r.fastShards[shard].count.Add(-1)
 		if c >= 0 {
@@ -365,8 +372,16 @@ func (r *ReaderRegistry) loadFastMinForPurpose(readersOnly bool) uint64 {
 	return min
 }
 
-func makeFastHandle(shard int) int64 {
-	return int64(-1 - shard)
+func normalizePinOwner(owner PinOwner) PinOwner {
+	if owner >= pinOwnerCount {
+		return PinOwnerUnknown
+	}
+	return owner
+}
+
+func makeFastHandle(shard int, owner PinOwner) int64 {
+	owner = normalizePinOwner(owner)
+	return int64(-1 - (shard | (int(owner) << 8)))
 }
 
 func (r *ReaderRegistry) tryAcquireFast(seq uint64, hint int) int64 {
@@ -377,10 +392,11 @@ func (r *ReaderRegistry) tryAcquireFast(seq uint64, hint int) int64 {
 }
 
 func (r *ReaderRegistry) tryJoinFast(seq uint64, shard int) int64 {
-	return r.tryJoinFastForPurpose(seq, shard, readerPin)
+	return r.tryJoinFastForPurpose(seq, shard, readerPin, PinOwnerUnknown)
 }
 
-func (r *ReaderRegistry) tryJoinFastForPurpose(seq uint64, shard int, purpose pinPurpose) int64 {
+func (r *ReaderRegistry) tryJoinFastForPurpose(seq uint64, shard int, purpose pinPurpose, owner PinOwner) int64 {
+	owner = normalizePinOwner(owner)
 	s := &r.fastShards[shard]
 	c := s.count.Load()
 	if c <= 0 || c >= math.MaxInt32 {
@@ -393,7 +409,8 @@ func (r *ReaderRegistry) tryJoinFastForPurpose(seq uint64, shard int, purpose pi
 	for {
 		if s.count.CompareAndSwap(c, c+1) {
 			if s.seq.Load() == seq && pinPurpose(s.purpose.Load()) == purpose {
-				return makeFastHandle(shard)
+				s.ownerCounts[owner].Add(1)
+				return makeFastHandle(shard, owner)
 			}
 			s.count.Add(-1)
 			return 0
@@ -410,10 +427,11 @@ func (r *ReaderRegistry) tryClaimFast(seq uint64, shard int) int64 {
 }
 
 func (r *ReaderRegistry) tryClaimFastForPurpose(seq uint64, shard int, purpose pinPurpose, owner PinOwner) int64 {
+	owner = normalizePinOwner(owner)
 	// Only the goroutine that wins this CAS is allowed to publish a new seq for
 	// the shard. This prevents claim losers from overwriting an active shard seq.
 	if !r.fastShards[shard].count.CompareAndSwap(0, -1) {
-		return r.tryJoinFastForPurpose(seq, shard, purpose)
+		return r.tryJoinFastForPurpose(seq, shard, purpose, owner)
 	}
 
 	// Publish cohort fields before making the counter positive. First claims
@@ -421,9 +439,13 @@ func (r *ReaderRegistry) tryClaimFastForPurpose(seq uint64, shard int, purpose p
 	r.fastShards[shard].seq.Store(seq)
 	r.fastShards[shard].purpose.Store(uint32(purpose))
 	r.fastShards[shard].owner.Store(uint32(owner))
+	for i := range r.fastShards[shard].ownerCounts {
+		r.fastShards[shard].ownerCounts[i].Store(0)
+	}
+	r.fastShards[shard].ownerCounts[owner].Store(1)
 	r.fastShards[shard].acquiredUnixNano.Store(time.Now().UnixNano())
 	r.fastShards[shard].count.Store(1)
-	return makeFastHandle(shard)
+	return makeFastHandle(shard, owner)
 }
 
 // PinFloorSnapshot reports the lowest active pin sequence across fast shards
@@ -452,7 +474,16 @@ func (r *ReaderRegistry) PinFloorSnapshot(nowUnixNano int64) PinFloorSnapshot {
 			continue
 		}
 		out.ActivePins += uint64(c)
-		consider(seq, PinOwner(r.fastShards[i].owner.Load()), r.fastShards[i].acquiredUnixNano.Load())
+		shardOwner := normalizePinOwner(PinOwner(r.fastShards[i].owner.Load()))
+		if r.fastShards[i].ownerCounts[shardOwner].Load() <= 0 {
+			for o := PinOwner(0); o < pinOwnerCount; o++ {
+				if r.fastShards[i].ownerCounts[o].Load() > 0 {
+					shardOwner = o
+					break
+				}
+			}
+		}
+		consider(seq, shardOwner, r.fastShards[i].acquiredUnixNano.Load())
 	}
 	for _, pin := range r.seqs {
 		if pin.seq == math.MaxUint64 {

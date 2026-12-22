@@ -136,8 +136,13 @@ func AdaptiveValueLogCoalesceMaxBytes(totalBytes int64, totalSegCount int, basel
 	return maxBytes
 }
 
-func vlogInventoryBytesAndCount(files map[uint32]*valuelog.File, knownSizes map[uint32]int64) (totalBytes int64, totalSegs int) {
+func vlogInventoryBytesAndCountCtx(ctx context.Context, files map[uint32]*valuelog.File, knownSizes map[uint32]int64, bestEffort bool) (totalBytes int64, totalSegs int, err error) {
 	for id, f := range files {
+		if ctx != nil && knownSizes == nil && !bestEffort {
+			if err = ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+		}
 		if f == nil || f.IsRemote() {
 			continue
 		}
@@ -145,9 +150,13 @@ func vlogInventoryBytesAndCount(files map[uint32]*valuelog.File, knownSizes map[
 		if knownSizes != nil {
 			if ksz, ok := knownSizes[id]; ok {
 				sz = ksz
+			} else if bestEffort {
+				sz = f.SizeBestEffort()
 			} else {
 				sz = fileSize(f)
 			}
+		} else if bestEffort {
+			sz = f.SizeBestEffort()
 		} else {
 			sz = fileSize(f)
 		}
@@ -157,7 +166,22 @@ func vlogInventoryBytesAndCount(files map[uint32]*valuelog.File, knownSizes map[
 		totalBytes += sz
 		totalSegs++
 	}
-	return totalBytes, totalSegs
+	return totalBytes, totalSegs, nil
+}
+
+func isFollowUpCoalesceOnlyOptions(opts ValueLogRewriteOnlineOptions, minStaleBytes int64) bool {
+	return opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 && minStaleBytes == math.MaxInt64
+}
+
+func clampFollowUpCoalesceTargetBytes(baseTargetBytes, totalVlogBytes int64) int64 {
+	if totalVlogBytes <= 0 {
+		return baseTargetBytes
+	}
+	adaptiveTarget := AdaptiveValueLogTargetSegmentBytes(totalVlogBytes)
+	if baseTargetBytes <= 0 || adaptiveTarget < baseTargetBytes {
+		return adaptiveTarget
+	}
+	return baseTargetBytes
 }
 
 const rewriteDictMinPayloadBytes = 32 << 10
@@ -3978,8 +4002,11 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	if len(files) < 2 {
 		return false
 	}
-	totalVlogBytes, totalVlogSegs := vlogInventoryBytesAndCount(files, nil)
+	totalVlogBytes, totalVlogSegs, _ := vlogInventoryBytesAndCountCtx(nil, files, nil, true)
 	targetSegBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+	if isFollowUpCoalesceOnlyOptions(opts, opts.MinSegmentStaleBytes) {
+		targetSegBytes = clampFollowUpCoalesceTargetBytes(targetSegBytes, totalVlogBytes)
+	}
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
 	smallPrimaryMaxBytes, _, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
 	if smallCoalesceMaxBytes <= 0 && smallPrimaryMaxBytes <= 0 {
@@ -4032,7 +4059,7 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 		if _, ok := protectedIDs[id]; ok {
 			continue
 		}
-		size := fileSize(f)
+		size := f.SizeBestEffort()
 		if size <= 0 {
 			continue
 		}
@@ -4405,10 +4432,25 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	explicitChunks := len(opts.SourceChunks) > 0
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
-	totalVlogBytes, totalVlogSegs := vlogInventoryBytesAndCount(files, knownSizes)
+	followUpCoalesceOnly := isFollowUpCoalesceOnlyOptions(opts, minStaleBytes)
+	needsAdaptiveInventory := !opts.coalesceOnlyPass && !explicitSources && !explicitChunks &&
+		(coalesceAllowed || (opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0))
+	var (
+		totalVlogBytes int64
+		totalVlogSegs  int
+	)
+	if needsAdaptiveInventory {
+		var invErr error
+		totalVlogBytes, totalVlogSegs, invErr = vlogInventoryBytesAndCountCtx(ctx, files, knownSizes, false)
+		if invErr != nil {
+			return nil, stats, invErr
+		}
+		if followUpCoalesceOnly {
+			targetSegBytes = clampFollowUpCoalesceTargetBytes(targetSegBytes, totalVlogBytes)
+		}
+	}
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
 	smallPrimaryMaxBytes, smallPrimaryMinCount, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
-	followUpCoalesceOnly := opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 && minStaleBytes == math.MaxInt64
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {

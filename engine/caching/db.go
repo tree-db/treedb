@@ -23328,6 +23328,19 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	consumed int64,
 	rewritePenalties map[uint32]valueLogGenerationRewritePenalty,
 ) error {
+	return db.runVlogGenerationFollowUpCoalesceWithPrecheck(planner, rewriter, opts, activeSourceIdx, budgetTokens, consumed, rewritePenalties, false)
+}
+
+func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
+	planner backendValueLogRewritePlanner,
+	rewriter backendValueLogRewriter,
+	opts vlogGenerationMaintenanceOptions,
+	activeSourceIdx int,
+	budgetTokens int64,
+	consumed int64,
+	rewritePenalties map[uint32]valueLogGenerationRewritePenalty,
+	skipPrecheck bool,
+) error {
 	if db == nil || planner == nil || rewriter == nil {
 		return nil
 	}
@@ -23366,16 +23379,18 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		LeafGenerationProtectedRootIDs:        protectedRootIDs,
 		LeafGenerationProtectedSystemRootIDs:  protectedSystemRootIDs,
 	}
-	if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
-		if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
-			saturated := false
-			if sc, ok := db.backend.(backendValueLogCoalesceSaturationChecker); ok {
-				saturated = sc.SmallRewriteLaneCoalesceSaturated()
+	if !skipPrecheck {
+		if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
+			if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
+				saturated := false
+				if sc, ok := db.backend.(backendValueLogCoalesceSaturationChecker); ok {
+					saturated = sc.SmallRewriteLaneCoalesceSaturated()
+				}
+				if !saturated {
+					clearPending()
+				}
+				return nil
 			}
-			if !saturated {
-				clearPending()
-			}
-			return nil
 		}
 	}
 
@@ -28259,7 +28274,7 @@ planned:
 					skipCheckpoint:        opts.skipCheckpoint,
 					skipRetainedPruneWait: opts.skipRetainedPruneWait,
 				}, func() error {
-					return db.runVlogGenerationFollowUpCoalesce(planner, rewriter, opts, activeSourceIdx, budgetTokens, 0, penalties)
+					return db.runVlogGenerationFollowUpCoalesceWithPrecheck(planner, rewriter, opts, activeSourceIdx, budgetTokens, 0, penalties, true)
 				})
 				if err != nil && !errors.Is(err, context.Canceled) {
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: %w", err))

@@ -259,3 +259,152 @@ func TestAdaptiveConsolidation_FollowUpReductionAtLeast2To1(t *testing.T) {
 			ceil>>20, target>>20, outCount)
 	}
 }
+
+func TestSelectRewriteSourceSegments_FollowUpAdaptiveTargetRejectsWarmOnlyPeers(t *testing.T) {
+	origCap := valuelog.MaxMappedSealedSegments
+	t.Cleanup(func() { valuelog.MaxMappedSealedSegments = origCap })
+	valuelog.MaxMappedSealedSegments = 64
+
+	dir := t.TempDir()
+	mk := func(name string) *valuelog.File {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &valuelog.File{Path: p}
+	}
+	id := func(lane, seq uint32) uint32 {
+		fid, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fid
+	}
+
+	// 256 MiB DB with two 6 MiB spilled rewrite-lane peers and warm target 256 MiB.
+	// Execution clamps to the adaptive 8 MiB target, so two 6 MiB peers cannot
+	// reduce into 1 segment (12 MiB > 8 MiB). Probe/planner must match that
+	// 8 MiB target (ceiling = 4 MiB) and exclude both peers.
+	rl1, rl2 := id(125, 1), id(126, 1)
+	l0big := id(0, 1)
+	files := map[uint32]*valuelog.File{
+		rl1:   mk("rl1.log"),
+		rl2:   mk("rl2.log"),
+		l0big: mk("l0big.log"),
+	}
+	live := map[uint32]int64{rl1: 6 << 20, rl2: 6 << 20, l0big: 244 << 20}
+	sizes := map[uint32]int64{rl1: 6 << 20, rl2: 6 << 20, l0big: 244 << 20}
+
+	followOpts := ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:                       256 << 20,
+		MinSegmentStaleBytes:                  math.MaxInt64,
+		AllowSmallRewriteLaneCoalesce:         true,
+		AllowSmallPrimarySegmentConsolidation: true,
+	}
+	sel, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), followOpts, files, map[uint32]struct{}{}, live, false, sizes,
+	)
+	if err != nil {
+		t.Fatalf("select follow-up: %v", err)
+	}
+	if len(sel) != 0 {
+		t.Fatalf("expected two 6 MiB peers excluded under adaptive 8 MiB follow-up target, got %v", sel)
+	}
+
+	// Also verify HasSmallRewriteLaneCoalesceCandidates agrees with the planner.
+	dbDir := t.TempDir()
+	d, err := Open(Options{Dir: dbDir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	writeDummy := func(lane, seq uint32, sz int64) uint32 {
+		fid := id(lane, seq)
+		p := filepath.Join(ValueLogDirPath(dbDir), fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(sz); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.valueLogManager.RegisterSegment(p, fid); err != nil {
+			t.Fatal(err)
+		}
+		return fid
+	}
+	writeDummy(125, 1, 6<<20)
+	writeDummy(126, 1, 6<<20)
+	writeDummy(0, 1, 244<<20)
+	if d.HasSmallRewriteLaneCoalesceCandidates(followOpts) {
+		t.Fatalf("expected HasSmallRewriteLaneCoalesceCandidates=false for two 6 MiB peers under adaptive 8 MiB follow-up target")
+	}
+}
+
+func TestSelectRewriteSourceSegments_AdaptiveInventorySkippedAndCancelable(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string) *valuelog.File {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &valuelog.File{Path: p}
+	}
+	id := func(lane, seq uint32) uint32 {
+		fid, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fid
+	}
+	f1, f2 := id(0, 1), id(0, 2)
+	files := map[uint32]*valuelog.File{f1: mk("s1.log"), f2: mk("s2.log")}
+	live := map[uint32]int64{f1: 1024, f2: 1024}
+
+	// Explicit SourceFileIDs must not walk unrelated inventory with fileSize.
+	var calls int
+	fileSizeHook.mu.Lock()
+	prev := fileSizeHook.fn
+	fileSizeHook.fn = func(uint32) { calls++ }
+	fileSizeHook.mu.Unlock()
+	t.Cleanup(func() {
+		fileSizeHook.mu.Lock()
+		fileSizeHook.fn = prev
+		fileSizeHook.mu.Unlock()
+	})
+	explicitOpts := ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                   []uint32{f1},
+		MinSegmentStaleBytes:            1,
+		disableSmallRewriteLaneCoalesce: true,
+	}
+	if _, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), explicitOpts, files, map[uint32]struct{}{}, live, false, map[uint32]int64{f1: 4096},
+	); err != nil {
+		t.Fatalf("explicit select: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 fileSize calls for explicit stale-only selection, got %d", calls)
+	}
+
+	// Cancelled context during adaptive inventory walk (knownSizes == nil) must
+	// return context.Canceled immediately without statting files.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	adaptiveOpts := ValueLogRewriteOnlineOptions{
+		AllowSmallRewriteLaneCoalesce:         true,
+		AllowSmallPrimarySegmentConsolidation: true,
+		MinSegmentStaleBytes:                  math.MaxInt64,
+	}
+	if _, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		ctx, adaptiveOpts, files, map[uint32]struct{}{}, live, false, nil,
+	); err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 fileSize calls after cancellation, got %d", calls)
+	}
+}

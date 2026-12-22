@@ -5852,3 +5852,137 @@ func TestValueLogRewriteOnline_DeferredCoalesceStrictFirstRecordCopyBudget(t *te
 		})
 	}
 }
+
+func TestValueLogRewrite_SharedReaderSkipsUnpublishedDeferredAndReusesSeq(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	valueDir := filepath.Join(dir, "value_vlog")
+	reader, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(valueDir, d.ValueLogIdentityPinRegistry())
+	if err != nil {
+		t.Fatalf("NewManagerForBoundedRecoveryWithStableResourcePinRegistry: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	d.ShareValueLogReadHandles(reader)
+
+	id12 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 12)
+	w := newRewriteWriter(valueDir, defaultRewriteLaneID, 11, 1<<20, d.valueLogIdentityPins)
+	w.hideUnpublishedManager = d.valueLogManager
+	if _, err := w.appendRawUnencodedValue(40_000_001, bytes.Repeat([]byte("D"), 1024)); err != nil {
+		t.Fatalf("appendRawUnencodedValue: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Layered reader Refresh must skip the hidden unpublished deferred segment.
+	if err := reader.Refresh(); err != nil {
+		_ = cleanupUnpublishedRewriteWriter(w)
+		t.Fatalf("reader.Refresh while deferred output hidden: %v", err)
+	}
+	set := reader.CurrentSetNoRefresh()
+	_, leaked := set.Files[id12]
+	_ = reader.Release(set)
+	if leaked {
+		_ = cleanupUnpublishedRewriteWriter(w)
+		t.Fatalf("layered reader discovered unpublished deferred output %d", id12)
+	}
+
+	if err := cleanupUnpublishedRewriteWriter(w); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriter: %v", err)
+	}
+	if d.valueLogManager.IsUnpublishedSegment(id12) || reader.IsUnpublishedSegment(id12) {
+		t.Fatalf("expected hidden mark released on both managers for %d", id12)
+	}
+
+	// Reuse the exact same lane/seq (new inode) and verify reader.Refresh succeeds.
+	ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 12, 40_000_002, 1, func(int) []byte {
+		return bytes.Repeat([]byte("R"), 1024)
+	})
+	if err := reader.Refresh(); err != nil {
+		t.Fatalf("reader.Refresh after lane-253 seq-12 reuse: %v", err)
+	}
+	got, err := reader.Read(ptrs[0])
+	if err != nil {
+		t.Fatalf("reader.Read after seq reuse: %v", err)
+	}
+	if !bytes.Equal(got, bytes.Repeat([]byte("R"), 1024)) {
+		t.Fatalf("reader.Read payload mismatch after seq reuse")
+	}
+}
+
+func TestCleanupUnpublishedRewriteWriterWithRegistered_RemovesBeforeUnlink(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	valueDir := filepath.Join(dir, "value_vlog")
+	reader, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(valueDir, d.ValueLogIdentityPinRegistry())
+	if err != nil {
+		t.Fatalf("NewManagerForBoundedRecoveryWithStableResourcePinRegistry: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	d.ShareValueLogReadHandles(reader)
+
+	w := newRewriteWriter(valueDir, defaultRewriteLaneID, 0, 2048, d.valueLogIdentityPins)
+	w.hideUnpublishedManager = d.valueLogManager
+	if _, err := w.appendRawUnencodedValue(40_010_001, bytes.Repeat([]byte("A"), 2048)); err != nil {
+		t.Fatalf("append 1: %v", err)
+	}
+	if _, err := w.appendRawUnencodedValue(40_010_002, bytes.Repeat([]byte("B"), 2048)); err != nil {
+		t.Fatalf("append 2: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	created, err := w.createdSegmentsSnapshot()
+	if err != nil {
+		t.Fatalf("createdSegmentsSnapshot: %v", err)
+	}
+	if len(created) < 2 {
+		_ = cleanupUnpublishedRewriteWriter(w)
+		t.Fatalf("expected at least 2 segments, got %d", len(created))
+	}
+
+	// Simulate partial registration: created[0] registered, created[1] failed.
+	reg := created[:1]
+	if err := d.valueLogManager.RegisterSegment(reg[0].path, reg[0].fileID); err != nil {
+		_ = cleanupUnpublishedRewriteWriter(w)
+		t.Fatalf("RegisterSegment(created[0]): %v", err)
+	}
+	if err := cleanupUnpublishedRewriteWriterWithRegistered(w, d.valueLogManager, reg); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriterWithRegistered: %v", err)
+	}
+	for _, seg := range created {
+		if _, statErr := os.Stat(seg.path); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s removed, statErr=%v", seg.path, statErr)
+		}
+		if d.valueLogManager.IsUnpublishedSegment(seg.fileID) || reader.IsUnpublishedSegment(seg.fileID) {
+			t.Fatalf("expected hidden mark released for %d", seg.fileID)
+		}
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	_, stillRegistered := set.Files[reg[0].fileID]
+	_ = d.valueLogManager.Release(set)
+	if stillRegistered {
+		t.Fatalf("expected registered segment %d cleanly removed from manager", reg[0].fileID)
+	}
+
+	// Recreate seq 1 at the same path and ensure both managers refresh cleanly.
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 40_010_010, 1, func(int) []byte {
+		return bytes.Repeat([]byte("C"), 1024)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("d.RefreshValueLogSet after rollback cleanup: %v", err)
+	}
+	if err := reader.Refresh(); err != nil {
+		t.Fatalf("reader.Refresh after rollback cleanup: %v", err)
+	}
+}

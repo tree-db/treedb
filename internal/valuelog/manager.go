@@ -2011,7 +2011,8 @@ type Manager struct {
 	currentWritableByLane     map[uint32]uint32
 	multiCurrentWritableLanes map[uint32]bool
 	reservedRewriteLanes      [256]bool
-	hiddenUnpublished         map[uint32]int
+	hiddenUnpublished         *unpublishedSegmentSet
+	hiddenUnpublishedShared   bool
 
 	refreshScans atomic.Uint64
 
@@ -2823,16 +2824,17 @@ func (m *Manager) RefreshScanCount() uint64 {
 
 // HideUnpublishedSegment marks fileID as an in-flight unpublished segment so
 // directory scans in Refresh skip it until it is explicitly registered or
-// unlinked. Calls are reference-counted per fileID.
+// unlinked. Calls are reference-counted per fileID and shared across managers
+// attached via ShareReadHandles.
 func (m *Manager) HideUnpublishedSegment(fileID uint32) {
 	if m == nil || fileID == 0 {
 		return
 	}
 	m.mu.Lock()
 	if m.hiddenUnpublished == nil {
-		m.hiddenUnpublished = make(map[uint32]int)
+		m.hiddenUnpublished = newUnpublishedSegmentSet()
 	}
-	m.hiddenUnpublished[fileID]++
+	m.hiddenUnpublished.hide(fileID)
 	m.mu.Unlock()
 }
 
@@ -2844,11 +2846,7 @@ func (m *Manager) UnhideUnpublishedSegment(fileID uint32) {
 	}
 	m.mu.Lock()
 	if m.hiddenUnpublished != nil {
-		if count := m.hiddenUnpublished[fileID]; count <= 1 {
-			delete(m.hiddenUnpublished, fileID)
-		} else {
-			m.hiddenUnpublished[fileID] = count - 1
-		}
+		m.hiddenUnpublished.unhide(fileID)
 	}
 	m.mu.Unlock()
 }
@@ -2860,7 +2858,7 @@ func (m *Manager) IsUnpublishedSegment(fileID uint32) bool {
 		return false
 	}
 	m.mu.RLock()
-	hidden := m.hiddenUnpublished != nil && m.hiddenUnpublished[fileID] > 0
+	hidden := m.hiddenUnpublished.isHidden(fileID)
 	m.mu.RUnlock()
 	return hidden
 }
@@ -2920,16 +2918,31 @@ func (m *Manager) refreshDiscover() error {
 			}
 		}
 		for _, seg := range segments {
-			if m.hiddenUnpublished != nil && m.hiddenUnpublished[seg.id] > 0 {
-				continue
+			hidden := m.hiddenUnpublished
+			if hidden != nil {
+				// Hold the shared hidden-set read lock from membership check
+				// through discovery registration so a concurrent Hide + create
+				// cannot slip between the check and os.Open on a stale listing.
+				hidden.mu.RLock()
+				if hidden.counts[seg.id] > 0 {
+					hidden.mu.RUnlock()
+					continue
+				}
 			}
 			if existing := m.files[seg.id]; existing != nil && existing.IsZombie.Load() && filepath.Clean(existing.Path) == filepath.Clean(seg.path) {
+				if hidden != nil {
+					hidden.mu.RUnlock()
+				}
 				// Retirement owns this entry until deletion (including any retry)
 				// completes. Its handle may already be closed before unlink, so
 				// refresh must neither stat it nor resurrect it as a live segment.
 				continue
 			}
-			if err := m.registerSegmentLocked(seg.path, seg.id, true); err != nil {
+			err := m.registerSegmentLocked(seg.path, seg.id, true)
+			if hidden != nil {
+				hidden.mu.RUnlock()
+			}
+			if err != nil {
 				cleanupRefused := m.closeErr != nil
 				m.mu.Unlock()
 				// Error traversal can consult the same original Manager receipt.

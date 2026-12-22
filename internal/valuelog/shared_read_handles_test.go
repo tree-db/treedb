@@ -354,3 +354,194 @@ func TestSharedReadHandlesDuplicateCandidateCloseFailureNoDoubleClose(t *testing
 		t.Fatalf("expected rollback error to preserve both candidate close error and existing.Release() error, got %v", rollbackErr)
 	}
 }
+
+func TestSharedReadHandlesSharesHiddenUnpublishedSegments(t *testing.T) {
+	dir := t.TempDir()
+	registry := rootpublication.NewIdentityPinRegistry()
+	defer registry.Close()
+
+	m1, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m1 NewManager: %v", err)
+	}
+	defer func() { _ = m1.Close() }()
+	m2, err := NewManagerForBoundedRecoveryWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m2 NewManager: %v", err)
+	}
+	defer func() { _ = m2.Close() }()
+
+	// Pre-hide a segment on m2 before attaching to m1 to verify mergeFrom.
+	preID, err := EncodeFileID(253, 99)
+	if err != nil {
+		t.Fatalf("EncodeFileID(preID): %v", err)
+	}
+	m2.HideUnpublishedSegment(preID)
+	m2.ShareReadHandles(m1)
+	if !m1.IsUnpublishedSegment(preID) || !m2.IsUnpublishedSegment(preID) {
+		t.Fatalf("expected pre-existing hidden mark merged across managers")
+	}
+	m1.UnhideUnpublishedSegment(preID)
+	if m1.IsUnpublishedSegment(preID) || m2.IsUnpublishedSegment(preID) {
+		t.Fatalf("expected merged hidden mark released across managers")
+	}
+
+	// Simulate host185 value-l253-000012.log lifecycle:
+	// hide on primary -> create unpublished -> layered reader Refresh skips ->
+	// remove & unhide -> recreate new inode at same path/ID -> Refresh succeeds.
+	id, err := EncodeFileID(253, 12)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 12): %v", err)
+	}
+	segPath := filepath.Join(dir, "value-l253-000012.log")
+
+	m1.HideUnpublishedSegment(id)
+	if !m2.IsUnpublishedSegment(id) {
+		t.Fatalf("expected layered manager m2 to observe hidden mark from m1")
+	}
+
+	w1, err := NewWriter(segPath, id)
+	if err != nil {
+		t.Fatalf("NewWriter(unpublished): %v", err)
+	}
+	if _, err := w1.Append(0, nil, 1, bytes.Repeat([]byte("unpublished-"), 32)); err != nil {
+		_ = w1.Close()
+		t.Fatalf("Append(unpublished): %v", err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatalf("w1.Close: %v", err)
+	}
+
+	// Concurrent/layered Refresh must skip the hidden unpublished file.
+	if err := m2.Refresh(); err != nil {
+		t.Fatalf("m2.Refresh while unpublished hidden: %v", err)
+	}
+	m2.mu.RLock()
+	_, leaked := m2.files[id]
+	m2.mu.RUnlock()
+	if leaked {
+		t.Fatalf("m2.Refresh opened hidden unpublished segment %d", id)
+	}
+
+	// Abort cleanup: unlink and unhide.
+	if err := os.Remove(segPath); err != nil {
+		t.Fatalf("os.Remove(unpublished): %v", err)
+	}
+	m1.UnhideUnpublishedSegment(id)
+	if m2.IsUnpublishedSegment(id) {
+		t.Fatalf("expected hidden mark cleared on m2 after m1 unhide")
+	}
+
+	// Recreate a new segment (new inode) at the exact same lane/seq path.
+	wantVal := bytes.Repeat([]byte("published-reused-seq-"), 24)
+	w2, err := NewWriter(segPath, id)
+	if err != nil {
+		t.Fatalf("NewWriter(reused): %v", err)
+	}
+	ptr2, err := w2.Append(0, nil, 2, wantVal)
+	if err != nil {
+		_ = w2.Close()
+		t.Fatalf("Append(reused): %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("w2.Close: %v", err)
+	}
+
+	if err := m2.Refresh(); err != nil {
+		t.Fatalf("m2.Refresh after seq reuse: %v", err)
+	}
+	gotVal, err := m2.Read(ptr2)
+	if err != nil {
+		t.Fatalf("m2.Read(ptr2): %v", err)
+	}
+	if !bytes.Equal(gotVal, wantVal) {
+		t.Fatalf("m2.Read(ptr2) mismatch after seq reuse")
+	}
+
+	// Verify reattaching m2 from m1's group to a different group m3 does not
+	// copy m1's active hidden marks into m3.
+	m3, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m3 NewManager: %v", err)
+	}
+	defer func() { _ = m3.Close() }()
+	crossID, err := EncodeFileID(253, 14)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 14): %v", err)
+	}
+	m1.HideUnpublishedSegment(crossID)
+	m2.ShareReadHandles(m3)
+	if m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("cross-group ShareReadHandles leaked m1 hidden mark into m3")
+	}
+	// Rejected m2.ShareReadHandles(m3) must leave m3 unattached so it can still
+	// perform its first attachment to m1's group.
+	m3.ShareReadHandles(m1)
+	if !m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("expected m3 to attach to m1 after rejected cross-group call")
+	}
+	m1.UnhideUnpublishedSegment(crossID)
+	if m1.IsUnpublishedSegment(crossID) || m2.IsUnpublishedSegment(crossID) || m3.IsUnpublishedSegment(crossID) {
+		t.Fatalf("expected hidden mark released cleanly across all managers")
+	}
+
+	// Concurrent hide -> create -> remove -> unhide on the same path/ID while
+	// m2 repeatedly calls Refresh must never leak the unpublished file or
+	// fail with path was rebound.
+	raceID, err := EncodeFileID(253, 13)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 13): %v", err)
+	}
+	racePath := filepath.Join(dir, "value-l253-000013.log")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer close(stop)
+		for i := 0; i < 32; i++ {
+			m1.HideUnpublishedSegment(raceID)
+			w, err := NewWriter(racePath, raceID)
+			if err != nil {
+				m1.UnhideUnpublishedSegment(raceID)
+				errCh <- err
+				return
+			}
+			_, appendErr := w.Append(0, nil, uint64(100+i), bytes.Repeat([]byte("race-"), 16))
+			closeErr := w.Close()
+			rmErr := os.Remove(racePath)
+			m1.UnhideUnpublishedSegment(raceID)
+			if err := errors.Join(appendErr, closeErr, rmErr); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := m2.Refresh(); err != nil {
+				errCh <- err
+				return
+			}
+			m2.mu.RLock()
+			_, leaked := m2.files[raceID]
+			m2.mu.RUnlock()
+			if leaked {
+				errCh <- errors.New("concurrent Refresh opened hidden unpublished race segment")
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent hide/create/remove/Refresh failed: %v", err)
+	}
+}

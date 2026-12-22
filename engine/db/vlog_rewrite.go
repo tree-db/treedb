@@ -3859,6 +3859,16 @@ func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, t
 	return maxBytes, compactStorageFullConsolidateSmallValueLogMinCount, compactStorageFullConsolidateSmallValueLogStandaloneCount
 }
 
+func (db *DB) SmallRewriteLaneCoalesceSaturated() bool {
+	if db == nil {
+		return false
+	}
+	db.rewriteCoalesceSkipMu.Lock()
+	saturated := db.rewriteCoalesceSaturatedUntil.After(time.Now())
+	db.rewriteCoalesceSkipMu.Unlock()
+	return saturated
+}
+
 func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
 	if db == nil || db.valueLogManager == nil {
 		return false
@@ -5966,6 +5976,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	const rewriteReadScratchInitCap = 1024
 	rewriteReadScratch := make([]byte, 0, rewriteReadScratchInitCap)
 	var canceledErr error
+	publishedAnyBatch := false
 	readRefreshRetried := false
 	maxCopiedBytes := opts.MaxCopiedBytes
 	if maxCopiedBytes < 0 {
@@ -6241,6 +6252,9 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if err := db.applyRewriteSwapBatchToMaintenanceRootWithOwner(root, collectionState, swaps, opts.SyncEachBatch, owner); err != nil {
 			return err
 		}
+		// Mark true once flushBatch registers segments and finishes apply so
+		// manager-registered outputs always take normal retirement cleanup.
+		publishedAnyBatch = true
 		candidates = candidates[:0]
 		if cap(candidateKeyArena) > rewriteKeyArenaMaxCap {
 			candidateKeyArena = nil
@@ -6455,6 +6469,20 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			writer = nil
 		}
 		return stats, err
+	}
+	if canceledErr == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			canceledErr = ctxErr
+		}
+	}
+	if !deferPublishForSegmentReduction && canceledErr != nil && !publishedAnyBatch {
+		// No pointer swaps were published before cancellation; clean up the
+		// unused writer and return immediately instead of running a
+		// non-cancelable full tree scan, GC pass, and health-file rewrite.
+		cleanupErr := cleanupUnpublishedRewriteWriter(writer)
+		writer = nil
+		resetUnpublishedRewriteCopyStats(&stats)
+		return stats, joinNonNilErrors(canceledErr, cleanupErr)
 	}
 	if deferPublishForSegmentReduction {
 		if canceledErr != nil {

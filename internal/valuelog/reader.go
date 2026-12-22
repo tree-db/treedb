@@ -448,6 +448,7 @@ func sliceAliasesBytes(buf, candidate []byte) bool {
 
 type Reader struct {
 	f                  *os.File
+	simFile            simFileHandle
 	closeFn            func() error
 	r                  *bufio.Reader
 	pos                int64
@@ -604,7 +605,7 @@ func (r *Reader) ReadNext() (uint64, []byte, page.ValuePtr, error) {
 		if r.fileID == 0 {
 			return rid, payload, ptr, nil
 		}
-		payload, _, _, err := maybeDecodeLeafLogPayloadTo(r.fileID, r.f.Name(), payload, nil)
+		payload, _, _, err := maybeDecodeLeafLogPayloadTo(r.fileID, r.fileName(), payload, nil)
 		if err != nil {
 			return 0, nil, page.ValuePtr{}, err
 		}
@@ -672,7 +673,7 @@ func (r *Reader) ReadNext() (uint64, []byte, page.ValuePtr, error) {
 				}
 				val = decoded
 			}
-			val, _, _, err = maybeDecodeLeafLogPayloadTo(r.fileID, r.f.Name(), val, nil)
+			val, _, _, err = maybeDecodeLeafLogPayloadTo(r.fileID, r.fileName(), val, nil)
 			if err != nil {
 				return 0, nil, page.ValuePtr{}, err
 			}

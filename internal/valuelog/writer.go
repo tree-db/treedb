@@ -113,6 +113,8 @@ type Writer struct {
 	producedFrameObserver   ProducedFrameObserver
 	flushedSizeObserver     func(fileID uint32, flushedBytes int64)
 	f                       *os.File
+	simFile                 simFileHandle
+	world                   any
 	stableParent            *os.File
 	stableParentErr         error
 	creationProof           *rootpublication.StableNamespaceCreationProof
@@ -365,18 +367,20 @@ func (w *Writer) DurabilityStats() DurabilityStats {
 }
 
 func (w *Writer) syncFile() error {
-	if w == nil || w.f == nil {
+	if w == nil || !w.hasFile() {
 		return nil
 	}
-	start := time.Now()
+	start := w.now()
 	var err error
-	if w.syncFn != nil {
+	if w.simFile != nil {
+		err = w.simFile.Sync()
+	} else if w.syncFn != nil {
 		err = w.syncFn(w.f)
 	} else {
 		err = w.f.Sync()
 	}
 	w.fileSyncCalls.Add(1)
-	if ns := time.Since(start).Nanoseconds(); ns > 0 {
+	if ns := w.now().Sub(start).Nanoseconds(); ns > 0 {
 		w.fileSyncNs.Add(uint64(ns))
 	}
 	if err != nil {
@@ -389,7 +393,7 @@ func (w *Writer) syncDirectory(path string) error {
 	if w == nil {
 		return syncDirFn(path)
 	}
-	start := time.Now()
+	start := w.now()
 	var err error
 	if w.dirSyncFn != nil {
 		if runtime.GOOS != "windows" && path != "" {
@@ -398,11 +402,13 @@ func (w *Writer) syncDirectory(path string) error {
 				err = w.dirSyncFn(dir)
 			}
 		}
+	} else if w.world != nil {
+		err = syncDirWithWorldAny(w.world, path)
 	} else {
 		err = syncDirFn(path)
 	}
 	w.directorySyncCalls.Add(1)
-	if ns := time.Since(start).Nanoseconds(); ns > 0 {
+	if ns := w.now().Sub(start).Nanoseconds(); ns > 0 {
 		w.directorySyncNs.Add(uint64(ns))
 	}
 	if err != nil {
@@ -433,14 +439,18 @@ func (w *Writer) writeAllToFile(buf []byte) error {
 	if w == nil {
 		return errors.New("valuelog: nil file writer")
 	}
-	if w.f == nil {
+	if !w.hasFile() {
 		return errors.New("valuelog: nil file writer")
+	}
+	var dstWriter io.Writer = w.f
+	if w.simFile != nil {
+		dstWriter = w.simFile
 	}
 	w.rawWriteCalls.Add(1)
 	written := 0
 	for written < len(buf) {
 		w.rawWriteSyscalls.Add(1)
-		n, err := w.f.Write(buf[written:])
+		n, err := dstWriter.Write(buf[written:])
 		if n > 0 {
 			w.rawWriteBytes.Add(uint64(n))
 			written += n
@@ -465,7 +475,7 @@ func (w *Writer) flushAppendBuf() error {
 	if len(w.appendBuf) == 0 {
 		return nil
 	}
-	if w.f == nil {
+	if !w.hasFile() {
 		_, err := w.bw.Write(w.appendBuf)
 		w.appendBuf = w.appendBuf[:0]
 		return err
@@ -671,7 +681,7 @@ func (w *Writer) writeBytes(buf []byte) error {
 	if len(buf) == 0 {
 		return nil
 	}
-	if w.f == nil {
+	if !w.hasFile() {
 		_, err := w.bw.Write(buf)
 		return err
 	}
@@ -724,7 +734,7 @@ func (w *Writer) writeBytesBuffered(buf []byte) error {
 	if len(buf) == 0 {
 		return nil
 	}
-	if w.f == nil {
+	if !w.hasFile() {
 		_, err := w.bw.Write(buf)
 		return err
 	}
@@ -1393,6 +1403,9 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 	if err := w.flushNoTrim(); err != nil {
 		return err
 	}
+	if w.simFile != nil {
+		return w.rotateWithWorld(path, fileID, syncCurrent)
+	}
 	if syncCurrent && w.f != nil {
 		if err := w.syncFile(); err != nil {
 			return err
@@ -1592,7 +1605,7 @@ func (w *Writer) Append(dictID uint64, dict []byte, rid uint64, value []byte) (p
 
 		// Hot path: build directly into the writer append buffer to avoid copying
 		// through a scratch buffer.
-		if w.f != nil && recordLen <= max {
+		if w.hasFile() && recordLen <= max {
 			if len(w.appendBuf)+recordLen > max {
 				if err := w.flushAppendBuf(); err != nil {
 					return page.ValuePtr{}, err
@@ -2154,7 +2167,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 
 		// Hot path (wal_off): write directly into the writer append buffer so we
 		// don't copy `frame` into `appendBuf` after building it.
-		if w.f != nil && totalLen <= max {
+		if w.hasFile() && totalLen <= max {
 			if len(w.appendBuf)+totalLen > max {
 				if err := w.flushAppendBuf(); err != nil {
 					return nil, FrameStats{}, err
@@ -2386,7 +2399,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 			return nil, FrameStats{}, err
 		}
 
-		canDirectEncodeAll := w.f != nil && (k == 1 || rawPayloadBytes <= (1<<20))
+		canDirectEncodeAll := w.hasFile() && (k == 1 || rawPayloadBytes <= (1<<20))
 		if canDirectEncodeAll && w.cipher == nil {
 			recordMaxLen := HeaderSize + prefixLen + enc.MaxEncodedSize(rawPayloadBytes)
 			// EncodeAllParts can emit more blocks than EncodeAll (but still within a
@@ -3297,7 +3310,7 @@ func (w *Writer) appendRawFrameWithDictID(dictID uint64, records []Record, offse
 
 	// Fast path: build directly into the writer append buffer (wal_off),
 	// avoiding an additional copy into appendBuf.
-	if w.f != nil && totalLen <= max {
+	if w.hasFile() && totalLen <= max {
 		if len(w.appendBuf)+totalLen > max {
 			if err := w.flushAppendBuf(); err != nil {
 				return nil, FrameStats{}, err
@@ -3437,7 +3450,7 @@ func (w *Writer) Sync() error {
 	if err := w.stableRotationFailStopError(); err != nil {
 		return err
 	}
-	if w.f == nil {
+	if !w.hasFile() {
 		return nil
 	}
 	if err := w.flushNoTrim(); err != nil {
@@ -3470,6 +3483,13 @@ func (w *Writer) Close() error {
 			w.addCleanupFailureLocked(err)
 		} else {
 			w.f = nil
+		}
+	}
+	if w.simFile != nil {
+		if err := w.simFile.Close(); err != nil {
+			w.addCleanupFailureLocked(err)
+		} else {
+			w.simFile = nil
 		}
 	}
 	if w.stableParent != nil && !w.parentCloseAttempted {

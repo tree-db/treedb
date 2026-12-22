@@ -83,7 +83,7 @@ func discardAndUpdateCRC(r io.Reader, n int64, sum uint32, scratch []byte) (uint
 	return sum, nil
 }
 
-func scanSegmentDictIDs(f *os.File) (SegmentCompressionIDs, error) {
+func scanSegmentDictIDs(f io.Reader) (SegmentCompressionIDs, error) {
 	var res SegmentCompressionIDs
 	br := bufio.NewReaderSize(f, 64<<10)
 	var hdr [HeaderSize]byte
@@ -167,7 +167,7 @@ func scanSegmentDictIDs(f *os.File) (SegmentCompressionIDs, error) {
 	return res, nil
 }
 
-func scanSegmentDictAndTemplateIDs(f *os.File, fileID uint32, dictLookup DictLookup, fc *crypto.FrameCipher) (SegmentCompressionIDs, error) {
+func scanSegmentDictAndTemplateIDs(f io.Reader, fileID uint32, dictLookup DictLookup, fc *crypto.FrameCipher) (SegmentCompressionIDs, error) {
 	var res SegmentCompressionIDs
 	br := bufio.NewReaderSize(f, 64<<10)
 	var hdr [HeaderSize]byte

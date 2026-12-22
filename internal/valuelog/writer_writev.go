@@ -536,7 +536,7 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 		}
 
 		totalLen := HeaderSize + bodyLen
-		if w.f != nil {
+		if w.hasFile() {
 			max := w.appendMax
 			if max <= 0 {
 				max = defaultBufferSize

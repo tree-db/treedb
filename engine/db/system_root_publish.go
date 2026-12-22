@@ -236,6 +236,7 @@ func (db *DB) PublishSystemRootIterator(iter iterator.UnsafeIterator) (uint64, e
 		return 0, errors.New("nil system root iterator")
 	}
 
+	db.publishPrepareMu.WaitWhileWriterWaiting()
 	db.writeMu.Lock()
 	writeLocked := true
 	defer func() {

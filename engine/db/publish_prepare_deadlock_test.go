@@ -392,7 +392,12 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	skipClose := false
+	defer func() {
+		if !skipClose {
+			_ = database.Close()
+		}
+	}()
 
 	// Poison the handle strictly after acquireCommandWALPublicationBuilderV1
 	// has locked writeMu so acquireFinalizeCommitPrepareGuardNested returns
@@ -410,8 +415,10 @@ func TestPublishCommandWALRootsReleasesWriteMuOnPrepareError(t *testing.T) {
 		t.Fatalf("publishCommandWALRootsWithMode err=%v, want ErrRecoveryRequired", err)
 	}
 
-	// writeMu must have been released on the error path.
+	// writeMu must have been released on the error path. Avoid hanging in
+	// database.Close() if a regression leaked writeMu.
 	if !database.writeMu.TryLock() {
+		skipClose = true
 		t.Fatal("publishCommandWALRootsWithMode leaked writeMu on prepare admission error")
 	}
 	database.writeMu.Unlock()
@@ -474,6 +481,21 @@ func TestPublishPrepareGateQueuedWriterNotStarvedByFreshPublishers(t *testing.T)
 		}()
 	}
 
+	waitWorkers := func() {
+		t.Helper()
+		close(stop)
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("workers did not exit after stop closed")
+		}
+	}
+
 	// Release the initial reader; the queued writer must acquire Lock promptly
 	// instead of being starved by the sustained fresh-publisher stream.
 	gate.RUnlock()
@@ -481,18 +503,15 @@ func TestPublishPrepareGateQueuedWriterNotStarvedByFreshPublishers(t *testing.T)
 	select {
 	case <-writerAcquired:
 	case <-time.After(2 * time.Second):
-		close(stop)
-		wg.Wait()
+		waitWorkers()
 		t.Fatal("queued writer was starved by fresh publishers")
 	}
 	select {
 	case <-writerDone:
 	case <-time.After(2 * time.Second):
-		close(stop)
-		wg.Wait()
+		waitWorkers()
 		t.Fatal("writer did not complete")
 	}
 
-	close(stop)
-	wg.Wait()
+	waitWorkers()
 }

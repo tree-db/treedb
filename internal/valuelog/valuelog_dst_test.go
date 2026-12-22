@@ -607,21 +607,25 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 			Enable(faults.StrictPOSIX()...),
 	}
 
-	var caughtSeed uint64
-	var caught bool
-	for seed := uint64(1); seed <= 64; seed++ {
+	run := func(seed uint64, withSync bool) dsttest.Result {
 		var (
 			mu       sync.Mutex
 			acked    []dstAckedRecord
 			nextRID  uint64 = 1
 			nextFile uint32 = 1
 		)
-		res := dsttest.RunSeed(seed, opts, func(h *dsttest.Harness) {
+		return dsttest.RunSeed(seed, opts, func(h *dsttest.Harness) {
 			const dir = "vlog"
-			h.Host("vlog", func(w *dst.World) {
+			vlogHost := h.Host("vlog", func(w *dst.World) {
 				if err := w.FS().MkdirAll(dir, 0o755); err != nil {
 					h.Failf("MkdirAll: %v", err)
 					return
+				}
+				if withSync {
+					if err := dst.SyncDir(w.FS(), "."); err != nil {
+						h.Failf("SyncDir(.): %v", err)
+						return
+					}
 				}
 				for round := 0; round < 3; round++ {
 					mu.Lock()
@@ -631,9 +635,7 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 					nextRID++
 					mu.Unlock()
 					segPath := dstSegmentPath(dir, fid)
-					// PLANTED BUG: omit directory fsync on creation AND omit file Sync()
-					// before acknowledging the written record.
-					wr, err := newWriterWithWorld(w, segPath, fid, false)
+					wr, err := newWriterWithWorld(w, segPath, fid, withSync)
 					if err != nil {
 						return
 					}
@@ -643,7 +645,12 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 						_ = wr.Close()
 						return
 					}
-					if ferr := wr.Flush(); ferr != nil {
+					if withSync {
+						if serr := wr.Sync(); serr != nil {
+							_ = wr.Close()
+							return
+						}
+					} else if ferr := wr.Flush(); ferr != nil {
 						_ = wr.Close()
 						return
 					}
@@ -656,14 +663,19 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 					w.Sleep(25 * time.Millisecond)
 				}
 			})
-			h.Final("verify_all_acked", func(w *dst.World) error {
+			h.Final("verify_all_acked", func(_ *dst.World) error {
 				mu.Lock()
 				snapshot := append([]dstAckedRecord(nil), acked...)
 				mu.Unlock()
-				return dstVerifyAllAcked(w, dir, snapshot)
+				return dstVerifyAllAcked(vlogHost.World(), dir, snapshot)
 			})
 		}, nil)
-		if res.Err != nil {
+	}
+
+	var caughtSeed uint64
+	var caught bool
+	for seed := uint64(1); seed <= 64; seed++ {
+		if res := run(seed, false); res.Err != nil {
 			caught = true
 			caughtSeed = seed
 			break
@@ -672,7 +684,10 @@ func TestValueLog_DST_PlantedBug_OmittingSyncFails(t *testing.T) {
 	if !caught {
 		t.Fatalf("planted bug (omitting dir-fsync + file Sync) was NOT caught by DST across 64 seeds")
 	}
-	t.Logf("planted bug cleanly caught at seed=%d", caughtSeed)
+	if ctrl := run(caughtSeed, true); ctrl.Err != nil {
+		t.Fatalf("control run with sync enabled failed on seed=%d: %v", caughtSeed, ctrl.Err)
+	}
+	t.Logf("planted bug cleanly caught at seed=%d (control with sync passed)", caughtSeed)
 }
 
 // TestValueLog_DST_RotateTo verifies that RotateTo and RotateToWithSync keep

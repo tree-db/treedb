@@ -37,6 +37,13 @@ func requirementContainsScope(r StableLogicalObligationRequirements, o StableLog
 	}
 	return false
 }
+func stableLogicalObligationGroupedLess(left, right StableLogicalObligation) bool {
+	if left.Reachability != right.Reachability {
+		return left.Reachability < right.Reachability
+	}
+	return stableLogicalObligationLess(left, right)
+}
+
 func requirementDesired(r StableLogicalObligationRequirements, o StableLogicalObligation) int {
 	for i, value := range r.Obligations {
 		if value == o {
@@ -45,44 +52,99 @@ func requirementDesired(r StableLogicalObligationRequirements, o StableLogicalOb
 	}
 	return -1
 }
+
+// requirementDesiredSorted performs O(log N) binary search when r.Obligations
+// is verified sorted by stableLogicalObligationGroupedLess, falling back to
+// linear scan otherwise.
+func requirementDesiredSorted(r StableLogicalObligationRequirements, o StableLogicalObligation, sorted bool) int {
+	if !sorted || len(r.Obligations) <= 16 {
+		return requirementDesired(r, o)
+	}
+	lo, hi := 0, len(r.Obligations)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if stableLogicalObligationGroupedLess(r.Obligations[mid], o) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(r.Obligations) && r.Obligations[lo] == o {
+		return lo
+	}
+	return -1
+}
+
 func validateBorrowedRequirements(r StableLogicalObligationRequirements) error {
+	_, _, err := validateBorrowedRequirementsSorted(r)
+	return err
+}
+
+// validateBorrowedRequirementsSorted validates borrowed requirements in O(N)
+// with zero allocations when r.Obligations is already ordered by
+// stableLogicalObligationGroupedLess (the canonical order produced by
+// NormalizeStableLogicalObligationRequirements), falling back to exact linear
+// conflict checks only for unsorted caller inputs.
+// Returns (sorted, strictlySorted, err).
+func validateBorrowedRequirementsSorted(r StableLogicalObligationRequirements) (bool, bool, error) {
 	if len(r.ScopedFields)+len(r.ScopedNamespaces) == 0 && len(r.Obligations)+len(r.Streams) != 0 {
-		return ErrUnresolvedResource
+		return false, false, ErrUnresolvedResource
 	}
 	for _, stream := range r.Streams {
 		if stream == nil {
-			return ErrResourceOwnership
+			return false, false, ErrResourceOwnership
 		}
 	}
 	for _, field := range r.ScopedFields {
 		if field == "" {
-			return ErrUnresolvedResource
+			return false, false, ErrUnresolvedResource
 		}
 	}
 	for _, scope := range r.ScopedNamespaces {
 		if scope.Field == "" || scope.Namespace == "" {
-			return ErrUnresolvedResource
+			return false, false, ErrUnresolvedResource
 		}
 		for _, field := range r.ScopedFields {
 			if field == scope.Field {
-				return ErrResourceConflict
+				return false, false, ErrResourceConflict
 			}
 		}
 	}
+	sorted := true
+	strictlySorted := true
 	for i, o := range r.Obligations {
 		if !requirementContainsScope(r, o) {
-			return ErrResourceConflict
+			return false, false, ErrResourceConflict
 		}
 		if err := validateStableLogicalObligation(o, o.Reachability); err != nil {
-			return err
+			return false, false, err
 		}
-		for j := 0; j < i; j++ {
-			if stableLogicalObligationKey(o) == stableLogicalObligationKey(r.Obligations[j]) && o != r.Obligations[j] {
-				return ErrResourceConflict
+		if i > 0 {
+			prev := r.Obligations[i-1]
+			if stableLogicalObligationGroupedLess(prev, o) {
+				// Strictly ascending; cannot conflict with any earlier element when sorted.
+			} else if stableLogicalObligationKey(prev) == stableLogicalObligationKey(o) {
+				strictlySorted = false
+				if prev != o {
+					return false, false, ErrResourceConflict
+				}
+			} else {
+				sorted = false
+				strictlySorted = false
 			}
 		}
 	}
-	return nil
+	if !sorted {
+		for i, o := range r.Obligations {
+			oKey := stableLogicalObligationKey(o)
+			for j := 0; j < i; j++ {
+				if oKey == stableLogicalObligationKey(r.Obligations[j]) && o != r.Obligations[j] {
+					return false, false, ErrResourceConflict
+				}
+			}
+		}
+	}
+	return sorted, strictlySorted, nil
 }
 func resourceKindExcluded(kind ResourceKind, excluded []ResourceKind) bool {
 	for _, candidate := range excluded {
@@ -387,7 +449,8 @@ func cloneSelectedResourceFilteredWithPhysicalSelection(source *StableResourceSe
 // admitted diagnostic streams complete directory history with only physical
 // and bounded producer scratch, never detached or flattened retained values.
 func validateSelectedResourceRequirements(source *StableResourceSet, r StableLogicalObligationRequirements, work StableResourceClosureWork) (_ StableResourceClosureWork, retErr error) {
-	if err := validateBorrowedRequirements(r); err != nil {
+	sorted, strictlySorted, err := validateBorrowedRequirementsSorted(r)
+	if err != nil {
 		return work, err
 	}
 	if len(r.ScopedFields)+len(r.ScopedNamespaces) == 0 {
@@ -488,7 +551,7 @@ func validateSelectedResourceRequirements(source *StableResourceSet, r StableLog
 			}
 			return uniqueSelectedRequirementOwner(diagnostics.borrow.backing, &scope, o, &work)
 		}
-		index := requirementDesired(r, o)
+		index := requirementDesiredSorted(r, o, sorted)
 		if index < 0 || seen[index] {
 			return ErrResourceConflict
 		}
@@ -505,9 +568,17 @@ func validateSelectedResourceRequirements(source *StableResourceSet, r StableLog
 	if len(r.Streams) != 0 {
 		return validateSelectedStreamRequirementValues(diagnostics.borrow.backing, &scope, r, work)
 	}
-	for _, o := range r.Obligations {
-		if !seen[requirementDesired(r, o)] {
-			return work, ErrUnresolvedResource
+	if strictlySorted {
+		for _, ok := range seen {
+			if !ok {
+				return work, ErrUnresolvedResource
+			}
+		}
+	} else {
+		for _, o := range r.Obligations {
+			if !seen[requirementDesiredSorted(r, o, sorted)] {
+				return work, ErrUnresolvedResource
+			}
 		}
 	}
 	return work, nil

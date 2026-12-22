@@ -11338,10 +11338,48 @@ func removeUnpublishedRewriteSegmentChecked(path string, fileID uint32, expected
 }
 
 func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
-	return cleanupUnpublishedRewriteWriterWithRegistered(w, nil, nil)
+	return cleanupUnpublishedRewriteWriterExcluding(w, nil)
 }
 
 func cleanupUnpublishedRewriteWriterWithRegistered(w *rewriteWriter, mgr *valuelog.Manager, registered []rewriteCreatedSegment) error {
+	if w == nil {
+		return nil
+	}
+	var cleanupErr error
+	if w.currentPath != "" && w.currentIdentity == (rootpublication.StableIdentity{}) && w.w != nil {
+		if ident, err := w.w.StableIdentity(); err != nil {
+			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
+		} else {
+			w.currentIdentity = ident
+		}
+	}
+	if w.w != nil {
+		cleanupErr = joinOriginalWriterCleanup(cleanupErr, w.w.Close())
+		w.w = nil
+	}
+	if w.leafW != nil {
+		cleanupErr = joinOriginalWriterCleanup(cleanupErr, w.leafW.Close())
+		w.leafW = nil
+	}
+	w.closeTemplateCompression()
+	var removeErr error
+	var skipRemove map[string]struct{}
+	if mgr != nil && len(registered) > 0 {
+		skipRemove = make(map[string]struct{}, len(registered))
+		for _, prev := range registered {
+			if prev.path != "" {
+				// Mark registered paths handled so direct unlink below never
+				// deletes a segment out from under mgr, even if manager
+				// removal refuses (e.g. pinned or identity conflict).
+				skipRemove[filepath.Clean(prev.path)] = struct{}{}
+			}
+			removeErr = joinNonNilErrors(removeErr, mgr.RemoveSegmentExpectedIdentity(prev.fileID, prev.identity))
+		}
+	}
+	return joinNonNilErrors(joinOriginalWriterCleanup(cleanupErr, cleanupUnpublishedRewriteWriterExcluding(w, skipRemove)), removeErr)
+}
+
+func cleanupUnpublishedRewriteWriterExcluding(w *rewriteWriter, skipRemove map[string]struct{}) error {
 	if w == nil {
 		return nil
 	}
@@ -11387,17 +11425,9 @@ func cleanupUnpublishedRewriteWriterWithRegistered(w *rewriteWriter, mgr *valuel
 		w.leafW = nil
 	}
 	w.closeTemplateCompression()
-	removedPaths := make(map[string]struct{}, len(created)+len(registered)+1)
-	if mgr != nil {
-		for _, prev := range registered {
-			if prev.path != "" {
-				// Mark registered paths handled so direct unlink below never
-				// deletes a segment out from under mgr, even if manager
-				// removal refuses (e.g. pinned or identity conflict).
-				removedPaths[filepath.Clean(prev.path)] = struct{}{}
-			}
-			cleanupErr = joinNonNilErrors(cleanupErr, mgr.RemoveSegmentExpectedIdentity(prev.fileID, prev.identity))
-		}
+	removedPaths := make(map[string]struct{}, len(created)+len(skipRemove)+1)
+	for path := range skipRemove {
+		removedPaths[path] = struct{}{}
 	}
 	for _, seg := range created {
 		if seg.path == "" {

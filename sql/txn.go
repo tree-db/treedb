@@ -3959,7 +3959,12 @@ func executeSelectInTx(
 	if pointID, ok, err := extractPointIDPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias); err != nil {
 		return nil, nil, err
 	} else if ok {
-		rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, nil)
+		bufPtr := pkPointDocPool.Get().(*[]byte)
+		rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, (*bufPtr)[:0])
+		if cap(rawDoc) <= 1<<20 {
+			*bufPtr = rawDoc[:0]
+		}
+		defer pkPointDocPool.Put(bufPtr)
 		if err != nil {
 			return nil, nil, err
 		}

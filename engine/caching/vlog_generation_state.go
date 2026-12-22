@@ -187,13 +187,17 @@ func (db *DB) valueLogGenerationStatePath() string {
 }
 
 func loadValueLogGenerationState(path string) (valueLogGenerationStateFile, error) {
+	return loadValueLogGenerationStateWithWorld(nil, path)
+}
+
+func loadValueLogGenerationStateWithWorld(w *dstWorld, path string) (valueLogGenerationStateFile, error) {
 	var raw valueLogGenerationStateFile
 	if path == "" {
 		return raw, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := cachingReadFileW(w, path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return raw, nil
 		}
 		return raw, err
@@ -209,15 +213,27 @@ func loadValueLogGenerationState(path string) (valueLogGenerationStateFile, erro
 }
 
 func saveValueLogGenerationState(path string, raw valueLogGenerationStateFile) error {
+	return saveValueLogGenerationStateWithWorld(nil, path, raw)
+}
+
+func saveValueLogGenerationStateWithWorld(w *dstWorld, path string, raw valueLogGenerationStateFile) error {
 	if path == "" {
 		return nil
 	}
 	if len(raw.RewriteSourceFileIDs) == 0 && len(raw.RewriteDebtLedger) == 0 && len(raw.RewriteDebtChunks) == 0 && len(raw.RewriteHistory) == 0 && len(raw.RewritePenalties) == 0 {
-		if err := os.Remove(path); err != nil {
-			if os.IsNotExist(err) {
-				return nil
+		if err := cachingRemoveW(w, path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
-			return err
+			if w != nil {
+				// Retry after a prior Remove succeeded with a failed SyncDir
+				// must still sync the parent directory before returning nil.
+				return cachingSyncDirW(w, cachingWorldDir(w, path))
+			}
+			return nil
+		}
+		if w != nil {
+			return cachingSyncDirW(w, cachingWorldDir(w, path))
 		}
 		if err := durabilitycut.EmitNamespace(
 			durabilitycut.NamespaceUnlink,
@@ -233,6 +249,9 @@ func saveValueLogGenerationState(path string, raw valueLogGenerationStateFile) e
 	data, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
+	}
+	if w != nil {
+		return cachingWriteFileAtomicW(w, path, data, 0o600)
 	}
 	return atomicfile.Write(path, data, 0o600)
 }

@@ -44,3 +44,7 @@ func closeWorldFile(dstFile) error {
 func worldFileName(dstFile) string {
 	return ""
 }
+
+func rotateWorldWriter(*Writer, string, bool) (writerRotationOutcome, error) {
+	return writerRotationOutcome{}, errDSTUnsupportedWasm
+}

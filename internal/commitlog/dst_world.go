@@ -143,3 +143,57 @@ func closeWorldFile(f dstFile) error {
 func worldFileName(f dstFile) string {
 	return f.Name()
 }
+
+func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotationOutcome, error) {
+	if err := w.Flush(); err != nil {
+		return writerRotationOutcome{}, err
+	}
+	if w.dirSyncPending && w.ActiveBytes() > 0 {
+		if err := syncWorldDir(w, filepath.Dir(w.dstFile.Name())); err != nil {
+			return writerRotationOutcome{}, err
+		}
+		w.dirSyncPending = false
+	}
+	if syncCurrent {
+		if err := syncWorldFile(w); err != nil {
+			return writerRotationOutcome{}, err
+		}
+	}
+	successor, created, err := openWorldLogFile(w.world, path, os.O_RDWR)
+	if err != nil {
+		return writerRotationOutcome{SuccessorMayBeVisible: !created}, err
+	}
+	if created {
+		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
+			_ = successor.Close()
+			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+		}
+	}
+	info, err := successor.Stat()
+	if err != nil {
+		_ = successor.Close()
+		return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+	}
+	if _, err := successor.Seek(info.Size(), io.SeekStart); err != nil {
+		_ = successor.Close()
+		return writerRotationOutcome{SuccessorMayBeVisible: true}, err
+	}
+	old := w.dstFile
+	w.dstFile = successor
+	w.fileSink.dstFile = successor
+	w.size = info.Size()
+	w.writtenFileBytes = 0
+	w.dirSyncPending = false
+	w.cleanEmptySynced = info.Size() == 0
+	w.streamStoreIDWritten = false
+	w.streamWrittenBytes = 0
+	w.segmentSeq++
+	if w.bw != nil {
+		w.bw.Reset(&w.fileSink)
+	}
+	closeErr := old.Close()
+	return writerRotationOutcome{
+		Installed:             true,
+		SuccessorMayBeVisible: true,
+	}, closeErr
+}

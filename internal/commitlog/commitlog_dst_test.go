@@ -584,3 +584,88 @@ func TestCommitLog_DST_DeferredCommandBuffer(t *testing.T) {
 		})
 	})
 }
+
+// Regression test for PR #922 Codex P2: RotateTo / RotateToWithSync must route
+// through w.world.FS() when w.dstFile != nil instead of touching the host OS.
+func TestCommitLog_DST_RotateTo(t *testing.T) {
+	const seg2Path = "wal/commit-000002.log"
+	const seg3Path = "wal/commit-000003.log"
+	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			wr, err := NewWriterWithOptions(commitlogDSTPath, Options{
+				World:      w,
+				BufferSize: 64 << 10,
+			})
+			if err != nil {
+				h.Failf("open writer: %v", err)
+				return
+			}
+			b1 := makeCommitlogDSTBatch(h.Seed(), 1, w.Rand())
+			b2 := makeCommitlogDSTBatch(h.Seed(), 2, w.Rand())
+			b3 := makeCommitlogDSTBatch(h.Seed(), 3, w.Rand())
+
+			if err := wr.AppendBatch(b1.records); err != nil {
+				_ = wr.Close()
+				h.Failf("append b1: %v", err)
+				return
+			}
+			if err := wr.RotateTo(seg2Path); err != nil {
+				_ = wr.Close()
+				h.Failf("RotateTo seg2: %v", err)
+				return
+			}
+			if err := wr.AppendBatch(b2.records); err != nil {
+				_ = wr.Close()
+				h.Failf("append b2: %v", err)
+				return
+			}
+			if err := wr.RotateToWithSync(seg3Path, false); err != nil {
+				_ = wr.Close()
+				h.Failf("RotateToWithSync seg3: %v", err)
+				return
+			}
+			if err := wr.AppendBatch(b3.records); err != nil {
+				_ = wr.Close()
+				h.Failf("append b3: %v", err)
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				_ = wr.Close()
+				h.Failf("Sync seg3: %v", err)
+				return
+			}
+			if err := wr.Close(); err != nil {
+				h.Failf("Close: %v", err)
+				return
+			}
+
+			for _, tc := range []struct {
+				path string
+				want []Record
+			}{
+				{commitlogDSTPath, b1.records},
+				{seg2Path, b2.records},
+				{seg3Path, b3.records},
+			} {
+				got, readErr := readAllCommitlogDSTBatches(w, tc.path)
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					h.Failf("read %s: %v", tc.path, readErr)
+					return
+				}
+				if len(got) != 1 {
+					h.Failf("read %s: got %d batches, want 1", tc.path, len(got))
+					return
+				}
+				if err := commitlogRecordsEqual(got[0], tc.want); err != nil {
+					h.Failf("verify %s: %v", tc.path, err)
+					return
+				}
+			}
+			h.Mark("rotated segments verified on simdisk")
+		})
+	})
+}

@@ -2547,6 +2547,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			oldGen.primary.MetadataOwner().Retire()
 		}
 		db.idx.Store(newGen)
+		db.resetPhysicalRootRewritesLocked(newGen.pager)
 		db.installDurableRootSelectionV1(*replacementSelection)
 		db.durableRoot.primary = replacementPrimary
 		replacementSelection = nil

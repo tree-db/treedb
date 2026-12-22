@@ -349,8 +349,8 @@ func TestNativePreparedInsertRejectsNonDurableProfiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			formatCfg["durability_profile"] = string(profile)
+			delete(formatCfg, "integrity_sha256")
 			if profile == ProfileNoWALFast {
-				formatCfg["command_wal"] = false
 				if rawReqs, ok := formatCfg["required_features"].([]any); ok {
 					filtered := make([]any, 0, len(rawReqs))
 					for _, req := range rawReqs {

@@ -185,7 +185,9 @@ func TestR1NativeAppenderCreationMetadataRetainsFailedAndAmbiguousHandoffs(t *te
 	if ptr.FileID == failed.fileID {
 		t.Fatal("fixture did not naturally rotate")
 	}
-	if len(appender.writer.createdSegments) != 1 || appender.writer.createdSegments[0] != failed || len(appender.writer.createdIDs) != 1 || appender.writer.createdIDs[0] != failed.fileID {
+	wantFailed := failed
+	wantFailed.rotatedForMaxSize = true
+	if len(appender.writer.createdSegments) != 1 || appender.writer.createdSegments[0] != wantFailed || len(appender.writer.createdIDs) != 1 || appender.writer.createdIDs[0] != failed.fileID {
 		t.Fatal("successful new-file handoff erased unrelated failed creation evidence")
 	}
 	if err := appender.Flush(); err != nil {

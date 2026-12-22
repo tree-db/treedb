@@ -237,6 +237,7 @@ func TestStoreIDFormatConfigMismatchRejectedOnOpen(t *testing.T) {
 		mutatedID = origID ^ 0x1
 	}
 	doc["store_id"] = mutatedID
+	delete(doc, "integrity_sha256")
 	mutated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal mutated format.json: %v", err)
@@ -854,6 +855,7 @@ func TestStoreIDValueLogRewriteOfflinePreservesIdentity(t *testing.T) {
 		mutatedID = origID ^ 0x2
 	}
 	doc["store_id"] = mutatedID
+	delete(doc, "integrity_sha256")
 	mutated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal mutated format.json: %v", err)

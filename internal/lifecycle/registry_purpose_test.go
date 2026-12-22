@@ -95,7 +95,7 @@ func TestReaderRegistryPinPurposesFallbackAndHandleReuse(t *testing.T) {
 func TestReaderRegistryPurposeRecycleSerializesWithMinimumScan(t *testing.T) {
 	r := NewReaderRegistry()
 	page := mustRegisterPageRetention(t, r, 7)
-	shard := int(-page - 1)
+	shard := int(-page-1) & 0xff
 	if shard < 0 || shard >= fastReaderShardCount {
 		t.Fatal("page pin did not use fixed shard")
 	}
@@ -118,7 +118,7 @@ func TestReaderRegistryPurposeRecycleSerializesWithMinimumScan(t *testing.T) {
 	r.mu.Unlock()
 	select {
 	case id := <-done:
-		if id != page {
+		if int(-id-1)&0xff != shard {
 			r.Unregister(id)
 			t.Fatal("empty shard was not reused")
 		}

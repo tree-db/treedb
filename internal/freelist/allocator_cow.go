@@ -23,13 +23,62 @@ var TestHookCOWWaitBeforeSleep func()
 var TestHookAbortCOWCandidateFailure func() error
 
 type allocatorCOWStateV1 struct {
-	generation *FreelistGenerationV1
-	txn        *FreelistTxn
-	ledger     *ReservationLedger
-	prepared   *PreparedCOWCandidateV1
-	activated  []*PreparedCOWCandidateV1
-	waitErr    error
-	ready      *sync.Cond
+	generation      *FreelistGenerationV1
+	txn             *FreelistTxn
+	ledger          *ReservationLedger
+	prepared        *PreparedCOWCandidateV1
+	activated       []*PreparedCOWCandidateV1
+	waitErr         error
+	ready           *sync.Cond
+	hasLastReuseCap bool
+	lastReuseCap    ReuseCapability
+	lastReuseLag    uint64
+}
+
+// ReuseFloorStats exposes the latest COW freelist reuse horizon and
+// free/retired page counts without walking freelist pages.
+type ReuseFloorStats struct {
+	Valid                      bool
+	OldestRecoverableCommitSeq uint64
+	MinPinnedSnapshotCommitSeq uint64
+	HistoryFloorCommitSeq      uint64
+	FreeIDs                    uint64
+	RetiredIDs                 uint64
+	HighWater                  uint64
+	LastReuseLag               uint64
+}
+
+// ReuseFloorStats returns the latest COW freelist reuse horizon and counts.
+func (a *Allocator) ReuseFloorStats() ReuseFloorStats {
+	var out ReuseFloorStats
+	if a == nil {
+		return out
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow == nil {
+		out.FreeIDs = a.stats.FreeIDs
+		return out
+	}
+	out.Valid = true
+	if a.cow.txn != nil {
+		out.HighWater = a.cow.txn.highWater
+		if a.cow.txn.root != nil {
+			out.FreeIDs = a.cow.txn.root.freeCount
+			out.RetiredIDs = a.cow.txn.root.retiredCount
+		}
+	} else if a.cow.generation != nil {
+		out.HighWater = a.cow.generation.HighWater()
+		out.FreeIDs = a.cow.generation.FreeCount()
+		out.RetiredIDs = a.cow.generation.RetiredCount()
+	}
+	if a.cow.hasLastReuseCap {
+		out.OldestRecoverableCommitSeq = a.cow.lastReuseCap.oldestRecoverableCommitSeq
+		out.MinPinnedSnapshotCommitSeq = a.cow.lastReuseCap.minPinnedSnapshotCommitSeq
+		out.HistoryFloorCommitSeq = a.cow.lastReuseCap.historyFloorCommitSeq
+		out.LastReuseLag = a.cow.lastReuseLag
+	}
+	return out
 }
 
 // COWPrepareProfileV1 is an allocation-free census of the live transaction
@@ -588,6 +637,9 @@ func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandi
 	// Pruning it with the newly advanced recovery horizon is conservative and
 	// does not alter any immutable activated generation.
 	a.cow.txn.PruneWithCapability(nextCapability)
+	a.cow.hasLastReuseCap = true
+	a.cow.lastReuseCap = nextCapability
+	a.cow.lastReuseLag = a.cow.txn.stats.ReuseLag
 	a.cow.ready.Broadcast()
 	return nil
 }
@@ -703,6 +755,9 @@ func (a *Allocator) PublishCOWCandidateV1(prepared *PreparedCOWCandidateV1, next
 		return err
 	}
 	next.PruneWithCapability(nextCapability)
+	a.cow.hasLastReuseCap = true
+	a.cow.lastReuseCap = nextCapability
+	a.cow.lastReuseLag = next.stats.ReuseLag
 	a.cow.generation = generation
 	a.cow.txn = next
 	a.cow.prepared = nil

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"treedb.dev/internal/lifecycle"
 
 	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
@@ -305,14 +306,14 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 	group.baseSeq = db.meta.CommitSeq
 	if basis == nil {
 		var registerErr error
-		group.registryID, registerErr = idx.registry.Register(group.baseSeq)
+		group.registryID, registerErr = idx.registry.RegisterWithOwner(group.baseSeq, lifecycle.PinOwnerBuildGroup)
 		if registerErr != nil {
 			db.mu.RUnlock()
 			db.rootReuseMu.RUnlock()
 			return nil, registerErr
 		}
 	} else {
-		group.registryID, _ = idx.registry.RegisterFastWithHint(group.baseSeq, -1)
+		group.registryID, _ = idx.registry.RegisterFastWithHintAndOwner(group.baseSeq, -1, lifecycle.PinOwnerBuildGroup)
 		if group.registryID == 0 {
 			db.mu.RUnlock()
 			db.rootReuseMu.RUnlock()

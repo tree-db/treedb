@@ -2370,7 +2370,7 @@ func (db *DB) captureSnapshotForReadWithValueLogPublicationLockHeld(snap *Snapsh
 			return false
 		}
 		var registerErr error
-		registryID, snap.registryShardHint, registerErr = idx.registry.RegisterWithHint(state.primaryRetentionCommitV5(), snap.registryShardHint)
+		registryID, snap.registryShardHint, registerErr = idx.registry.RegisterWithHintAndOwner(state.primaryRetentionCommitV5(), snap.registryShardHint, lifecycle.PinOwnerSnapshot)
 		if registerErr != nil {
 			if vlogNeedsPin && vm != nil {
 				_ = vm.Release(vlogSet)
@@ -2579,10 +2579,10 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 		}
 
 		if bounded {
-			registryID, snap.registryShardHint = idx.registry.RegisterFastWithHint(state.primaryRetentionCommitV5(), snap.registryShardHint)
+			registryID, snap.registryShardHint = idx.registry.RegisterFastWithHintAndOwner(state.primaryRetentionCommitV5(), snap.registryShardHint, lifecycle.PinOwnerSnapshot)
 		} else {
 			var registerErr error
-			registryID, snap.registryShardHint, registerErr = idx.registry.RegisterWithHint(state.primaryRetentionCommitV5(), snap.registryShardHint)
+			registryID, snap.registryShardHint, registerErr = idx.registry.RegisterWithHintAndOwner(state.primaryRetentionCommitV5(), snap.registryShardHint, lifecycle.PinOwnerSnapshot)
 			if registerErr != nil {
 				db.mu.RUnlock()
 				return nil, registerErr

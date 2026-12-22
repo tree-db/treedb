@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"treedb.dev/internal/lifecycle"
 	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
@@ -7915,7 +7916,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	if state != nil {
 		vlogSet = state.ValueLogSet
 	}
-	regID, registerErr := idx.registry.Register(baseSeq)
+	regID, registerErr := idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerVlogRewrite)
 	if registerErr == nil {
 		db.acquireStateValueLogSetLocked(state)
 	}
@@ -8120,7 +8121,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	if state != nil {
 		vlogSet = state.ValueLogSet
 	}
-	regID, registerErr := idx.registry.Register(baseSeq)
+	regID, registerErr := idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerVlogRewrite)
 	if registerErr == nil {
 		db.acquireStateValueLogSetLocked(state)
 	}

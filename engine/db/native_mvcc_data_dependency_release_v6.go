@@ -2,6 +2,7 @@ package db
 
 import (
 	"sync"
+	"treedb.dev/internal/lifecycle"
 	"unsafe"
 
 	"treedb.dev/internal/retainedalloc"
@@ -40,7 +41,7 @@ func (db *DB) pinDataDependencyDirectoryV6(idx *indexGen, sequence uint64, ref r
 	// This edge keeps directory pages and their generation reusable only after
 	// release; it does not itself expose an old logical asset view to a reader.
 	var err error
-	lease.registryID, err = idx.registry.RegisterPageRetention(sequence)
+	lease.registryID, err = idx.registry.RegisterPageRetentionWithOwner(sequence, lifecycle.PinOwnerPageRetention)
 	var directory *rootpublication.DependencyDirectoryV2
 	if err == nil {
 		directory, err = rootpublication.NewOwnedTypedDependencyDirectoryV6(idx.pager, ref, totalPages, metadata, lease)

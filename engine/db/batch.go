@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"treedb.dev/internal/lifecycle"
 
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
@@ -403,7 +404,7 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	baseLeafGenVersion := b.db.leafGenerationStateVersion
 	// Register this writer as a "reader" of the base state to prevent the
 	// pruner from reclaiming pages we are about to read during z.Apply.
-	regID, registerErr := idx.registry.Register(baseSeq)
+	regID, registerErr := idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerOptimisticWrite)
 	b.db.mu.RUnlock()
 	b.db.rootReuseMu.RUnlock()
 	if registerErr != nil {
@@ -739,7 +740,7 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 	b.db.mu.RLock()
 	rootID := b.db.meta.UserRootPageID
 	baseSeq := b.db.meta.CommitSeq
-	regID, registerErr := idx.registry.Register(baseSeq)
+	regID, registerErr := idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerOptimisticWrite)
 	b.db.mu.RUnlock()
 	b.db.rootReuseMu.RUnlock()
 	if registerErr != nil {

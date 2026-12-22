@@ -59,10 +59,10 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 	}, func(h *dsttest.Harness) {
 		const dir = "db"
 		var (
-			mu      sync.Mutex
-			states  []FormatConfig
-			lastAck *FormatConfig
-			runs    int
+			mu         sync.Mutex
+			states     []FormatConfig
+			lastAckIdx = -1
+			runs       int
 		)
 
 		h.Host("node", func(w *dst.World) {
@@ -83,7 +83,7 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 						Version:                    formatConfigStoreIDVersion,
 						RequiredFeatures:           []string{RequiredFeatureCommandWALV2, RequiredFeatureFreelistPatriciaV2},
 						DurabilityProfile:          ProfileCommandWALDurable,
-						StoreID:                    uint64(100 + i),
+						StoreID:                    4242, // fixed StoreID matches SaveFormatConfig invariants
 						RelaxedStandaloneWALStream: i%2 == 0,
 						IndexOuterLeavesInValueLog: true,
 						LeafPrefixCompression:      i%2 == 1,
@@ -93,14 +93,14 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 						ValueLogAutoPolicy:         "balanced",
 					}
 					mu.Lock()
+					idx := len(states)
 					states = append(states, cfg)
 					mu.Unlock()
 					if err := saveFormatConfigForDST(w, dir, cfg); err != nil {
 						return
 					}
-					cp := cfg
 					mu.Lock()
-					lastAck = &cp
+					lastAckIdx = idx
 					mu.Unlock()
 					h.Mark("format acked")
 					w.Sleep(10 * time.Millisecond)
@@ -115,19 +115,23 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if lastAck != nil && !ok {
-				h.Failf("acknowledged format.json disappeared after crash: want store_id=%d", lastAck.StoreID)
+			if lastAckIdx >= 0 && !ok {
+				h.Failf("acknowledged format.json disappeared after crash: want idx>=%d", lastAckIdx)
 				return
 			}
 			if !ok {
 				return
 			}
-			for _, candidate := range states {
+			start := 0
+			if lastAckIdx >= 0 {
+				start = lastAckIdx
+			}
+			for _, candidate := range states[start:] {
 				if reflect.DeepEqual(got, candidate) {
 					return
 				}
 			}
-			h.Failf("recovered format.json does not match any written state: got=%+v", got)
+			h.Failf("recovered format.json is older than lastAckIdx=%d or unknown: got=%+v", lastAckIdx, got)
 		})
 	})
 }
@@ -224,10 +228,10 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 	}, func(h *dsttest.Harness) {
 		const dir = "leaf_vlog"
 		var (
-			mu      sync.Mutex
-			states  []*leafGenerationManifest
-			lastAck *leafGenerationManifest
-			runs    int
+			mu         sync.Mutex
+			states     []*leafGenerationManifest
+			lastAckIdx = -1
+			runs       int
 		)
 
 		h.Host("node", func(w *dst.World) {
@@ -255,14 +259,14 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 						return
 					}
 					mu.Lock()
+					idx := len(states)
 					states = append(states, m.clone())
 					mu.Unlock()
 					if err := writeFileAtomicWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName), data, 0o600); err != nil {
 						return
 					}
-					cp := m.clone()
 					mu.Lock()
-					lastAck = cp
+					lastAckIdx = idx
 					mu.Unlock()
 					h.Mark("manifest acked")
 					w.Sleep(10 * time.Millisecond)
@@ -275,8 +279,8 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 				if errors.Is(err, os.ErrNotExist) {
 					mu.Lock()
 					defer mu.Unlock()
-					if lastAck != nil {
-						h.Failf("acknowledged leaf manifest disappeared after crash: want rev=%d", lastAck.ManifestRevision)
+					if lastAckIdx >= 0 {
+						h.Failf("acknowledged leaf manifest disappeared after crash: want idx>=%d", lastAckIdx)
 					}
 					return
 				}
@@ -290,12 +294,16 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			for _, candidate := range states {
+			start := 0
+			if lastAckIdx >= 0 {
+				start = lastAckIdx
+			}
+			for _, candidate := range states[start:] {
 				if reflect.DeepEqual(got, candidate) {
 					return
 				}
 			}
-			h.Failf("recovered leaf manifest does not match any written revision: got=%+v", got)
+			h.Failf("recovered leaf manifest is older than lastAckIdx=%d or unknown: got=%+v", lastAckIdx, got)
 		})
 	})
 }

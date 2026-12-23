@@ -417,6 +417,10 @@ func (c *Collection) maintainTextIndexWithRetry(ctx context.Context, indexName s
 }
 
 func (c *Collection) maintainTextIndex(ctx context.Context, indexName string, opts TextIndexMaintenanceOptions) (TextIndexMaintenanceIndexStats, error) {
+	return c.maintainTextIndexWithOptions(ctx, indexName, opts, false)
+}
+
+func (c *Collection) maintainTextIndexWithOptions(ctx context.Context, indexName string, opts TextIndexMaintenanceOptions, skipStorageInspection bool) (TextIndexMaintenanceIndexStats, error) {
 	policy := normalizeTextIndexMaintenancePolicy(opts.Policy)
 	rewriteOpts := TextIndexRewriteOptions{
 		TargetPostingsPerBlock: opts.TargetPostingsPerBlock,
@@ -444,7 +448,8 @@ func (c *Collection) maintainTextIndex(ctx context.Context, indexName string, op
 	rewrite, before, skippedReason, err := c.rewriteTextIndexInternal(ctx, indexName, textV2RewriteRunOptions{
 		Rewrite:               rewriteOpts,
 		DryRun:                opts.DryRun,
-		NeedStorageStats:      true,
+		NeedStorageStats:      !skipStorageInspection,
+		SkipStorageInspection: skipStorageInspection,
 		AllowZeroDebtFastSkip: !opts.Force && opts.TargetPostingsPerBlock == 0 && !opts.DryRun,
 		Decide:                decide,
 	})
@@ -478,7 +483,7 @@ func (c *Collection) maintainTextIndex(ctx context.Context, indexName string, op
 		idx.SkippedReason = rewrite.BudgetExhaustedReason
 	}
 	idx.Applied = !rewrite.Noop && !opts.DryRun && !rewrite.BudgetExhausted
-	if idx.Applied {
+	if idx.Applied && !skipStorageInspection {
 		after, err := c.textIndexStorageStatsForMaintenanceContext(ctx, indexName)
 		if err != nil {
 			return idx, err

@@ -167,9 +167,23 @@ func TestTextV2RewriteConcurrentDropTextIndexFailsClosed(t *testing.T) {
 		t.Fatal("timed out waiting for text_v2 rewrite to enter plan phase")
 	}
 
-	if _, err := col.DropTextIndex("lexical"); err != nil {
+	dropDone := make(chan error, 1)
+	go func() {
+		_, err := col.DropTextIndex("lexical")
+		dropDone <- err
+	}()
+	select {
+	case err := <-dropDone:
+		if err != nil {
+			close(releasePlan)
+			<-rewriteDone
+			t.Fatalf("DropTextIndex during rewrite plan: %v", err)
+		}
+	case <-time.After(10 * time.Second):
 		close(releasePlan)
-		t.Fatalf("DropTextIndex during rewrite plan: %v", err)
+		<-rewriteDone
+		<-dropDone
+		t.Fatal("DropTextIndex blocked on coord.schemaMu during text_v2 rewrite planning")
 	}
 	close(releasePlan)
 

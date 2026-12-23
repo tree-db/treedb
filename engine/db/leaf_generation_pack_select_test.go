@@ -448,3 +448,53 @@ func TestSelectLeafGenerationPackCandidates_CodecUpgradeContinuesPastThresholdRe
 		t.Fatalf("selected generation IDs = %v, want [20]", sel.GenerationIDs)
 	}
 }
+
+func TestLeafGenerationPlan_SmallGenWithMinorDeadBytesConsolidates(t *testing.T) {
+	// Four sealed <12 MiB generations each with small non-zero dead bytes
+	// (100 KiB / 8 MiB = 1.25%) must be admitted and consolidated instead of
+	// falling into the dead zone between normal pack and zero-dead consolidation.
+	var cands []LeafGenerationPlanGeneration
+	for i := uint64(1); i <= 4; i++ {
+		cands = append(cands, LeafGenerationPlanGeneration{
+			GenerationID:          i,
+			State:                 leafGenerationStateSealed,
+			BytesTotal:            8 << 20,
+			BytesLive:             (8 << 20) - (100 << 10),
+			BytesDead:             100 << 10,
+			BytesToCopy:           (8 << 20) - (100 << 10),
+			Eligible:              true,
+			ConsolidationEligible: true,
+		})
+	}
+	plan := LeafGenerationPlan{
+		Generations:             cands,
+		Candidates:              cands,
+		ConsolidationCandidates: len(cands),
+		ExpectedReclaimBytes:    4 * (100 << 10),
+		ExpectedReclaimRatioPPM: ratioPPM(4*(100<<10), 4*(8<<20)),
+	}
+	planOpts := LeafGenerationPlanOptions{
+		MinExpectedReclaimBytes:                   256 << 10,
+		MinExpectedReclaimRatioPPM:                250_000,
+		consolidateSmallGenerationMinBytes:        compactStorageFullConsolidateSmallGenMinBytes,
+		consolidateSmallGenerationMaxBytes:        compactStorageFullConsolidateSmallGenMaxBytes,
+		consolidateSmallGenerationMinCount:        compactStorageFullConsolidateSmallGenMinCount,
+		consolidateSmallGenerationStandaloneCount: compactStorageFullConsolidateSmallGenStandaloneCount,
+	}
+	plan.Admission = leafGenerationPlanAdmission(planOpts, plan)
+	if plan.Admission != leafGenerationPlanAdmissionEligible {
+		t.Fatalf("Admission=%q, want %q", plan.Admission, leafGenerationPlanAdmissionEligible)
+	}
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinExpectedReclaimBytes:    256 << 10,
+		MinExpectedReclaimRatioPPM: 250_000,
+		MaxBytesToCopy:             256 << 20,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 4 {
+		t.Fatalf("selected %d generations (%v), want 4", len(sel.GenerationIDs), sel.GenerationIDs)
+	}
+}

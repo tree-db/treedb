@@ -23,7 +23,7 @@ import (
 
 const (
 	leafGenerationLedgerFileName = "leaf_gen_ledger.meta"
-	leafGenerationLedgerVersion  = uint32(1)
+	leafGenerationLedgerVersion  = uint32(2)
 
 	leafGenerationLedgerHeaderSize = 8 + // magic
 		4 + // version
@@ -313,6 +313,37 @@ func (l *leafGenerationLedger) isValidFor(basis leafGenerationLedgerBasis) bool 
 	ok := l.valid && l.basis.matchesLive(basis)
 	l.mu.RUnlock()
 	return ok
+}
+
+func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view *leafGenerationView, totals map[uint64]leafGenerationLiveTotals) {
+	if l == nil || l.disabled.Load() {
+		return
+	}
+	if view == nil {
+		l.mu.Lock()
+		if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+			l.resetInvalidLocked()
+		}
+		l.mu.Unlock()
+		return
+	}
+	for genID, t := range totals {
+		if genID == 0 || (t.LivePages <= 0 && t.LiveBytes <= 0) {
+			continue
+		}
+		if _, exists := view.Generations[genID]; !exists {
+			// Refuse to seed a ledger containing a generation absent from the
+			// snapshot's active view (e.g. deleted or retiring), without
+			// needlessly dropping a newer valid ledger on the same incarnation.
+			l.mu.Lock()
+			if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+				l.resetInvalidLocked()
+			}
+			l.mu.Unlock()
+			return
+		}
+	}
+	l.seed(basis, totals)
 }
 
 func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[uint64]leafGenerationLiveTotals) {
@@ -834,6 +865,19 @@ func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBS
 		l.basis.systemRootPageID == newState.SystemRootPageID &&
 		oldState.RootPageID == newState.RootPageID &&
 		oldState.SystemRootPageID == newState.SystemRootPageID {
+		if newState.LeafGenerations == nil {
+			l.resetInvalidLocked()
+			return
+		}
+		for genID, t := range l.totals {
+			if t.LivePages <= 0 && t.LiveBytes <= 0 {
+				continue
+			}
+			if _, exists := newState.LeafGenerations.Generations[genID]; !exists {
+				l.resetInvalidLocked()
+				return
+			}
+		}
 		l.basis.leafGenerationStateVersion = newState.LeafGenerationStateVersion
 		l.basis.manifestRevision = manifestRev
 		l.dirty = true

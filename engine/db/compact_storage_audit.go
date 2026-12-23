@@ -533,9 +533,10 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 		return compactStorageAuditRaw{}, fmt.Errorf("compact storage audit: missing input")
 	}
 	scanOpts := maintenanceReachabilityScanOptions{
-		Collectors:             maintenanceReachabilityLeafGenerationTotals,
-		ProtectedRootIDs:       in.protectedRootIDs,
-		ProtectedSystemRootIDs: in.protectedSystemRootIDs,
+		Collectors:              maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:        in.protectedRootIDs,
+		ProtectedSystemRootIDs:  in.protectedSystemRootIDs,
+		DisableLeafSubtreeCache: db.indexOuterLeavesInValueLog,
 	}
 	var vlogSet *valuelog.Set
 	if in.snap != nil && in.snap.state != nil {
@@ -788,7 +789,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				if raw.leafGenerationLive.Generations != nil {
 					if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
 						if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
-							leafLedger.seed(leafBasis, raw.leafGenerationLive.Generations)
+							leafLedger.seedForView(leafBasis, in.snap.state.LeafGenerations, raw.leafGenerationLive.Generations)
 							if !db.readOnly && !db.publicationPoisoned.Load() {
 								db.persistLeafGenerationLedger()
 							}

@@ -861,6 +861,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		db.mu.Unlock()
 	}
 	if decision.intermediateChanged || len(decision.zombieFileIDs) > 0 {
+		db.clearLeafGenerationReachabilityCaches()
 		if err := db.publishLeafGenerationState(len(decision.zombieFileIDs) > 0); err != nil {
 			return outcome, err
 		}

@@ -135,7 +135,8 @@ type LeafGenerationPlan struct {
 }
 
 type leafGenerationLiveScanStats struct {
-	Generations map[uint64]leafGenerationLiveTotals
+	Generations      map[uint64]leafGenerationLiveTotals
+	usedSubtreeCache bool
 }
 
 type leafGenerationLiveTotals struct {
@@ -416,9 +417,9 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		if err != nil {
 			return plan, err
 		}
-		if haveLedBasis && !hasProtectedRoots {
+		if haveLedBasis && !hasProtectedRoots && !liveScan.usedSubtreeCache {
 			if ledger := db.leafGenerationLedger(); ledger != nil {
-				ledger.seed(ledgerBasis, liveScan.Generations)
+				ledger.seedForView(ledgerBasis, snap.state.LeafGenerations, liveScan.Generations)
 				if !db.readOnly {
 					db.persistLeafGenerationLedger()
 				}
@@ -1083,7 +1084,8 @@ func cloneLeafGenerationLiveTotalsMap(src map[uint64]leafGenerationLiveTotals) m
 
 func cloneLeafGenerationLiveScanStats(src leafGenerationLiveScanStats) leafGenerationLiveScanStats {
 	return leafGenerationLiveScanStats{
-		Generations: cloneLeafGenerationLiveTotalsMap(src.Generations),
+		Generations:      cloneLeafGenerationLiveTotalsMap(src.Generations),
+		usedSubtreeCache: src.usedSubtreeCache,
 	}
 }
 
@@ -1718,7 +1720,13 @@ func (db *DB) scanLeafGenerationLiveStatsWithOptions(ctx context.Context, snap *
 	if db.indexOuterLeavesInValueLog && snap.idx != nil {
 		session = db.leafGenerationResumeSession()
 		if session != nil && session.prepareForIndexGen(db, snap.idx, snap.idx.pager.VerifyOnRead()) {
-			if opts.scanPageBudget > 0 || session.hasPlanResume(snap.idx) {
+			var manifestRev uint64
+			if snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
+				manifestRev = snap.state.LeafGenerations.sourceManifest.ManifestRevision
+			}
+			session.syncPlanManifestRevision(manifestRev)
+			_, hasDeadline := ctx.Deadline()
+			if opts.scanPageBudget > 0 || (hasDeadline && session.hasPlanResume(snap.idx)) {
 				disableStreamDirect = true
 			}
 		} else {

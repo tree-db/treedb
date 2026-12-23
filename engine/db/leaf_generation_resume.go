@@ -77,6 +77,8 @@ type leafGenerationResumeSession struct {
 	totalBytes       int64
 	hasEntries       atomic.Bool
 	planResumeActive atomic.Bool
+	reuseEpoch       atomic.Uint64
+	planManifestRev  uint64
 }
 
 var leafGenerationResumeSessions sync.Map // map[weak.Pointer[DB]]*leafGenerationResumeSession
@@ -129,7 +131,30 @@ func (s *leafGenerationResumeSession) clearLocked() {
 	s.countByDepth = [maxLeafGenerationResumeDepth + 1]int{}
 	s.totalEntries = 0
 	s.totalBytes = 0
+	s.planManifestRev = 0
 	s.hasEntries.Store(false)
+}
+
+func (s *leafGenerationResumeSession) syncPlanManifestRevision(rev uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if rev > s.planManifestRev {
+		for pageID, entry := range s.plan {
+			delete(s.plan, pageID)
+			s.totalEntries--
+			s.totalBytes -= entry.bytes
+			s.countByDepth[entry.depth]--
+		}
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		s.planManifestRev = rev
+	}
+	s.mu.Unlock()
 }
 
 func (s *leafGenerationResumeSession) prepareForIndexGen(db *DB, idx *indexGen, verifyAlways bool) bool {
@@ -169,7 +194,11 @@ func (s *leafGenerationResumeSession) prepareForIndexGen(db *DB, idx *indexGen, 
 }
 
 func (s *leafGenerationResumeSession) onReusePage(pageID uint64) {
-	if s == nil || !s.hasEntries.Load() {
+	if s == nil {
+		return
+	}
+	s.reuseEpoch.Add(1)
+	if !s.hasEntries.Load() {
 		return
 	}
 	s.mu.Lock()
@@ -261,6 +290,10 @@ func (s *leafGenerationResumeSession) loadGC(idx *indexGen, pageID uint64) ([]ui
 }
 
 func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, depth int, rawIDs []uint32) bool {
+	return s.storeGCIfEpoch(idx, pageID, depth, rawIDs, false, 0)
+}
+
+func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint64, depth int, rawIDs []uint32, checkEpoch bool, wantEpoch uint64) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -273,7 +306,7 @@ func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, dept
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) {
 		return false
 	}
 	if s.gc == nil {
@@ -300,15 +333,32 @@ func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, dept
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
+	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+		// Close the false->true hasEntries transition race with onReusePage.
+		delete(s.gc, pageID)
+		s.totalEntries--
+		s.totalBytes -= entryBytes
+		s.countByDepth[d]--
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		return false
+	}
 	return true
 }
 
 func (s *leafGenerationResumeSession) loadPlan(idx *indexGen, pageID uint64) (leafGenerationSubtreeStats, bool) {
+	return s.loadPlanForRev(idx, pageID, false, 0)
+}
+
+func (s *leafGenerationResumeSession) loadPlanForRev(idx *indexGen, pageID uint64, checkRev bool, wantRev uint64) (leafGenerationSubtreeStats, bool) {
 	if s == nil || idx == nil || !s.hasEntries.Load() {
 		return nil, false
 	}
 	s.mu.Lock()
-	if s.idx != idx {
+	if s.idx != idx || (checkRev && s.planManifestRev != wantRev) {
 		s.mu.Unlock()
 		return nil, false
 	}
@@ -351,6 +401,10 @@ func canonicalizeResumePlanItems(totals leafGenerationSubtreeStats) []leafGenera
 }
 
 func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats) bool {
+	return s.storePlanIfEpochAndRev(idx, pageID, depth, totals, false, 0, false, 0)
+}
+
+func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats, checkEpoch bool, wantEpoch uint64, checkRev bool, wantRev uint64) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -363,7 +417,7 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkRev && s.planManifestRev != wantRev) {
 		return false
 	}
 	if s.plan == nil {
@@ -390,6 +444,19 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
+	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+		// Close the false->true hasEntries transition race with onReusePage.
+		delete(s.plan, pageID)
+		s.totalEntries--
+		s.totalBytes -= entryBytes
+		s.countByDepth[d]--
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		return false
+	}
 	return true
 }
 

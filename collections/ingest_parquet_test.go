@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -4848,5 +4849,188 @@ func TestIngestFiles_ParquetCompactRollbackRestoresNilFlags(t *testing.T) {
 	}
 	if b.cols[optIdx].flags != nil {
 		t.Fatalf("expected opt_i64.flags restored to nil after rollback, got len=%d", len(b.cols[optIdx].flags))
+	}
+}
+
+func TestIngestFiles_ParquetDeclaredTemporalTargets(t *testing.T) {
+	type declaredTemporalRow struct {
+		ID           string `parquet:"_id"`
+		EventTime    int64  `parquet:"EventTime"`
+		EventDate    int32  `parquet:"EventDate"`
+		EventDateU16 uint16 `parquet:"EventDateU16"`
+	}
+	rows := []declaredTemporalRow{
+		{ID: "r1", EventTime: 0, EventDate: 0, EventDateU16: 0},
+		{ID: "r2", EventTime: 1372636800, EventDate: 15918, EventDateU16: 15918},
+	}
+	wantTS := []string{"1970-01-01 00:00:00", "2013-07-01 00:00:00"}
+	wantDate := []string{"1970-01-01", "2013-08-01"}
+
+	pqPath := filepath.Join(t.TempDir(), "declared_temporal.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+	f, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+
+	meta := CollectionMeta{
+		Name: "declared_temporal",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString},
+					{Name: "EventTime", Path: "EventTime", ValueType: ColumnStoreValueString, DeclaredType: "TIMESTAMP", Dictionary: true},
+					{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, DeclaredType: "DATE", Dictionary: true},
+					{Name: "EventDateU16", Path: "EventDateU16", ValueType: ColumnStoreValueString, DeclaredType: "DATE", Dictionary: true},
+				},
+			},
+		},
+	}
+	declared := buildIngestParquetDeclaredSchema(meta)
+	plan, _, err := buildIngestParquetPlan(pqPath, pf, nil, nil, declared, IngestFilesOptions{})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	if !plan.canUseCompactBucket {
+		t.Fatal("expected plan.canUseCompactBucket=true for ENGINE = column declared temporal schema")
+	}
+
+	nodeByName := make(map[string]*parquetNode, len(plan.leafNodes))
+	for _, n := range plan.leafNodes {
+		nodeByName[n.name] = n
+	}
+	if nodeByName["EventTime"].temporalTarget != pqTemporalTimestamp {
+		t.Fatalf("EventTime.temporalTarget = %v, want %v", nodeByName["EventTime"].temporalTarget, pqTemporalTimestamp)
+	}
+	if nodeByName["EventDate"].temporalTarget != pqTemporalDate {
+		t.Fatalf("EventDate.temporalTarget = %v, want %v", nodeByName["EventDate"].temporalTarget, pqTemporalDate)
+	}
+	if nodeByName["EventDateU16"].temporalTarget != pqTemporalDate {
+		t.Fatalf("EventDateU16.temporalTarget = %v, want %v", nodeByName["EventDateU16"].temporalTarget, pqTemporalDate)
+	}
+
+	// 1. Direct compact bucket path (A3).
+	rg := pf.RowGroups()[0]
+	chunks := rg.ColumnChunks()
+	cursors := make([]parquetFlatColumnCursor, len(plan.projectedLeafIndices))
+	for s, origIdx := range plan.projectedLeafIndices {
+		cursors[s] = parquetFlatColumnCursor{node: plan.leafNodes[s], pages: chunks[origIdx].Pages()}
+	}
+	defer func() {
+		for s := range cursors {
+			cursors[s].close()
+		}
+	}()
+	w := &ingestWorkerState{}
+	b := newCompactSortBucket(plan.declaredCfg.Columns, 8)
+	var idScratch, convertScratch []byte
+	var pending []parquetPendingCompactString
+	for r := int64(1); r <= int64(len(rows)); r++ {
+		for s := range cursors {
+			if ok, err := cursors[s].ensurePage(); err != nil || !ok {
+				t.Fatalf("row %d cursor %d ensurePage: ok=%v err=%v", r, s, ok, err)
+			}
+		}
+		if _, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, r, b, 1, &idScratch, &convertScratch, &pending); err != nil {
+			t.Fatalf("compact row %d decode: %v", r, err)
+		}
+	}
+	if b.rows != len(rows) {
+		t.Fatalf("b.rows = %d, want %d", b.rows, len(rows))
+	}
+	dictVal := func(colName string, rowIdx int) string {
+		col := &b.cols[b.colByName[colName]]
+		return col.strDict.stringAt(col.codes[rowIdx])
+	}
+	for i := range rows {
+		if got := dictVal("EventTime", i); got != wantTS[i] {
+			t.Fatalf("compact EventTime[%d] = %q, want %q", i, got, wantTS[i])
+		}
+		if got := dictVal("EventDate", i); got != wantDate[i] {
+			t.Fatalf("compact EventDate[%d] = %q, want %q", i, got, wantDate[i])
+		}
+		if got := dictVal("EventDateU16", i); got != wantDate[i] {
+			t.Fatalf("compact EventDateU16[%d] = %q, want %q", i, got, wantDate[i])
+		}
+	}
+
+	// 2. Row-major fallback decoder (decodeParquetLeafToDeclaredValue).
+	colByName := make(map[string]ColumnStoreColumn, len(meta.Options.ColumnStore.Columns))
+	for _, c := range meta.Options.ColumnStore.Columns {
+		colByName[c.Name] = c
+	}
+	readAll := func(colName string) []parquet.Value {
+		n := nodeByName[colName]
+		pages := chunks[n.leafIdx].Pages()
+		defer func() { _ = pages.Close() }()
+		var out []parquet.Value
+		buf := make([]parquet.Value, 8)
+		for {
+			pg, err := pages.ReadPage()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("ReadPage(%s): %v", colName, err)
+			}
+			vr := pg.Values()
+			for {
+				k, err := vr.ReadValues(buf)
+				if k > 0 {
+					for i := 0; i < k; i++ {
+						out = append(out, buf[i].Clone())
+					}
+				}
+				if err != nil {
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					t.Fatalf("ReadValues(%s): %v", colName, err)
+				}
+			}
+		}
+		return out
+	}
+	for i, v := range readAll("EventTime") {
+		var scratch []byte
+		got, err := decodeParquetLeafToDeclaredValue(nodeByName["EventTime"], v, colByName["EventTime"], nil, &scratch)
+		if err != nil {
+			t.Fatalf("EventTime[%d] fallback decode: %v", i, err)
+		}
+		if got.String != wantTS[i] {
+			t.Fatalf("fallback EventTime[%d] = %q, want %q", i, got.String, wantTS[i])
+		}
+	}
+	for _, colName := range []string{"EventDate", "EventDateU16"} {
+		for i, v := range readAll(colName) {
+			var scratch []byte
+			got, err := decodeParquetLeafToDeclaredValue(nodeByName[colName], v, colByName[colName], nil, &scratch)
+			if err != nil {
+				t.Fatalf("%s[%d] fallback decode: %v", colName, i, err)
+			}
+			if got.String != wantDate[i] {
+				t.Fatalf("fallback %s[%d] = %q, want %q", colName, i, got.String, wantDate[i])
+			}
+		}
+	}
+
+	// Plain string column without temporal DeclaredType still fails closed on INT64.
+	plainNode := *nodeByName["EventTime"]
+	plainNode.temporalTarget = pqTemporalNone
+	var scratch []byte
+	if _, err := decodeParquetLeafToDeclaredValue(&plainNode, readAll("EventTime")[0], ColumnStoreColumn{Name: "EventTime", Path: "EventTime", ValueType: ColumnStoreValueString}, nil, &scratch); err == nil || !strings.Contains(err.Error(), "expects string, got parquet INT64") {
+		t.Fatalf("plain EventTime err = %v, want 'expects string, got parquet INT64'", err)
 	}
 }

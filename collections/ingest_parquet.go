@@ -241,6 +241,29 @@ func buildParquetTemporalTargets(schema *RowSchema) map[string]parquetTemporalTa
 	return out
 }
 
+func buildParquetTemporalTargetsFromDeclared(declared *ingestParquetDeclaredSchema) map[string]parquetTemporalTarget {
+	if declared == nil || len(declared.cfg.Columns) == 0 {
+		return nil
+	}
+	var out map[string]parquetTemporalTarget
+	for _, col := range declared.cfg.Columns {
+		t := parquetTemporalTargetFromDeclaredType(col.DeclaredType)
+		if t == pqTemporalNone {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]parquetTemporalTarget, 4)
+		}
+		if col.Name != "" {
+			out[col.Name] = t
+		}
+		if col.Path != "" {
+			out[col.Path] = t
+		}
+	}
+	return out
+}
+
 func parquetEpochDaysFromInt32(n *parquetNode, i32 int32) (int64, bool) {
 	if n.logical == pqLogUnsignedInt && n.intBitWidth == 16 {
 		return int64(uint16(i32)), true
@@ -818,6 +841,9 @@ func buildIngestParquetPlan(
 	}
 
 	temporalTargets := buildParquetTemporalTargets(schema)
+	if temporalTargets == nil && declared != nil {
+		temporalTargets = buildParquetTemporalTargetsFromDeclared(declared)
+	}
 	for _, tc := range selected {
 		var childProj *parquetProjectionNode
 		if projRoot != nil {

@@ -1262,10 +1262,11 @@ func buildCreateTableMetaWithTxAndCatalog(
 				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column storage", col.Name, col.TypeName)
 			}
 			out := collections.ColumnStoreColumn{
-				Name:      col.Name,
-				Path:      col.Name,
-				ValueType: mc.colType,
-				Nullable:  col.Nullable,
+				Name:         col.Name,
+				Path:         col.Name,
+				ValueType:    mc.colType,
+				DeclaredType: declaredRowColumnType(col.TypeName, col.declaredType),
+				Nullable:     col.Nullable,
 			}
 			if mc.colType == collections.ColumnStoreValueString {
 				out.Dictionary = true

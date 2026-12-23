@@ -247,9 +247,14 @@ func parseColumnPartImage(data []byte, totalBytes int) (ColumnPartImage, error) 
 	if err := validateImageSectionMultiplicity(sections); err != nil {
 		return ColumnPartImage{}, err
 	}
+	policyStamp, autoProfile, err := DecodeColumnPartImagePolicyStampFlags(headerFlags)
+	if err != nil {
+		return ColumnPartImage{}, err
+	}
 	return ColumnPartImage{
 		Version:          version,
-		AutoCodecProfile: decodeColumnPartImageAutoCodecProfileFlag(headerFlags),
+		AutoCodecProfile: autoProfile,
+		PolicyStamp:      policyStamp,
 		PartID:           partID,
 		Rows:             imageRows,
 		ManifestBytes:    int(manifestBytes),
@@ -2296,6 +2301,89 @@ func attachBytesColumnPayloadsFromImage(image ColumnPartImage, name string, colu
 	return nil
 }
 
+func byteSlicesOverlap(a, b []byte) bool {
+	if cap(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aFull := a[:cap(a)]
+	aStart := uintptr(unsafe.Pointer(&aFull[0]))
+	aEnd := aStart + uintptr(len(aFull))
+	bStart := uintptr(unsafe.Pointer(&b[0]))
+	bEnd := bStart + uintptr(len(b))
+	return aStart < bEnd && bStart < aEnd
+}
+
+// DecompressSectionPayloadInto decompresses a single columnar section payload
+// using typedcolumn's pooled codec readers (ZSTD, MinLZ, LZ4, Snappy/S2) with
+// overlap safety and optional maxDecodeBytes enforcement (when > 0).
+// For CompressionNone, payload is returned directly without copying.
+func DecompressSectionPayloadInto(dst []byte, codec Compression, rawLen int, payload []byte, maxDecodeBytes int) ([]byte, error) {
+	if codec == CompressionNone {
+		if rawLen == 0 {
+			rawLen = len(payload)
+		}
+		if rawLen < 0 || len(payload) != rawLen {
+			return nil, fmt.Errorf("typedcolumn: section bytes=%d want raw bytes=%d", len(payload), rawLen)
+		}
+		if maxDecodeBytes > 0 && rawLen > maxDecodeBytes {
+			return nil, fmt.Errorf("typedcolumn: section raw bytes=%d exceeds max=%d", rawLen, maxDecodeBytes)
+		}
+		return payload, nil
+	}
+	if rawLen <= 0 {
+		return nil, fmt.Errorf("typedcolumn: section compressed raw bytes=%d is invalid", rawLen)
+	}
+	if maxDecodeBytes > 0 && rawLen > maxDecodeBytes {
+		return nil, fmt.Errorf("typedcolumn: section compressed raw bytes=%d exceeds max=%d", rawLen, maxDecodeBytes)
+	}
+	if byteSlicesOverlap(dst, payload) {
+		dst = nil
+	}
+	switch codec {
+	case CompressionSnappy:
+		decodedLen, err := s2.DecodedLen(payload)
+		if err != nil {
+			return nil, fmt.Errorf("typedcolumn: section snappy decoded length: %w", err)
+		}
+		if decodedLen != rawLen {
+			return nil, fmt.Errorf("typedcolumn: section snappy decoded length=%d want=%d", decodedLen, rawLen)
+		}
+		if cap(dst) < decodedLen {
+			dst = make([]byte, decodedLen)
+		} else {
+			dst = dst[:decodedLen]
+		}
+		out, err := s2.Decode(dst, payload)
+		if err != nil {
+			return nil, fmt.Errorf("typedcolumn: section snappy decode: %w", err)
+		}
+		if len(out) != rawLen {
+			return nil, fmt.Errorf("typedcolumn: section snappy decoded length=%d want=%d", len(out), rawLen)
+		}
+		return out, nil
+	case CompressionLZ4:
+		if cap(dst) < rawLen {
+			dst = make([]byte, rawLen)
+		} else {
+			dst = dst[:rawLen]
+		}
+		n, err := lz4.UncompressBlock(payload, dst)
+		if err != nil {
+			return nil, fmt.Errorf("typedcolumn: section lz4 decode: %w", err)
+		}
+		if n != rawLen {
+			return nil, fmt.Errorf("typedcolumn: section lz4 decoded length=%d want=%d", n, rawLen)
+		}
+		return dst[:n], nil
+	case CompressionZSTD:
+		return decodeZstdPayload("section", payload, rawLen, dst)
+	case CompressionMinLZ:
+		return decodeMinLZPayload("section", payload, rawLen, dst)
+	default:
+		return nil, fmt.Errorf("typedcolumn: section compression=%s is unsupported", codec)
+	}
+}
+
 func restoreColumnDefinitionCompressionFromImageSections(image ColumnPartImage, columns map[string]ColumnPartColumn) error {
 	for name, column := range columns {
 		if column.Definition.Encoding == EncodingRawUint32OffsetsList || column.Definition.Encoding == EncodingRawBytesOffsets {
@@ -2308,21 +2396,27 @@ func restoreColumnDefinitionCompressionFromImageSections(image ColumnPartImage, 
 		if section.Encoding != column.Definition.Encoding {
 			return fmt.Errorf("typedcolumn: image column %s section encoding=%s definition=%s", name, section.Encoding, column.Definition.Encoding)
 		}
+		if err := validateCompression(section.Compression); err != nil {
+			return fmt.Errorf("typedcolumn: image column %s section compression=%s is unsupported", name, section.Compression)
+		}
+		bitsPerElement := 0
+		if bits, ok := PackedUintVectorBits(column.Definition.Type); ok {
+			bitsPerElement = bits
+		}
 		for i, block := range column.Blocks {
-			if block.Descriptor.Encoding != section.Encoding {
-				return fmt.Errorf("typedcolumn: image column %s block %d encoding=%s section=%s", name, i, block.Descriptor.Encoding, section.Encoding)
+			if block.Descriptor.Encoding == EncodingRawUint32OffsetsList || block.Descriptor.Encoding == EncodingRawBytesOffsets {
+				return fmt.Errorf("typedcolumn: image column %s block %d split-section encoding=%s is not allowed in column_data section", name, i, block.Descriptor.Encoding)
 			}
-			switch section.Compression {
-			case CompressionNone:
-				if block.Descriptor.Compression != CompressionNone {
-					return fmt.Errorf("typedcolumn: image column %s block %d compression=%s section=%s", name, i, block.Descriptor.Compression, section.Compression)
+			if _, err := maxDecodedBlockRawBytes(column.Definition.Type, column.Definition.Cardinality, column.Definition.FixedWidthElements, bitsPerElement, block.Descriptor.Encoding, block.Descriptor.RowCount); err != nil {
+				return fmt.Errorf("typedcolumn: image column %s block %d incompatible encoding=%s for type=%s: %w", name, i, block.Descriptor.Encoding, column.Definition.Type, err)
+			}
+			if err := validateCompression(block.Descriptor.Compression); err != nil {
+				return fmt.Errorf("typedcolumn: image column %s block %d compression=%s is unsupported", name, i, block.Descriptor.Compression)
+			}
+			if IsByteSplitVectorEncoding(block.Descriptor.Encoding) {
+				if err := validateByteSplitVectorCompression(block.Descriptor.Compression); err != nil {
+					return fmt.Errorf("typedcolumn: image column %s block %d %w", name, i, err)
 				}
-			case CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ:
-				if block.Descriptor.Compression != section.Compression && block.Descriptor.Compression != CompressionNone {
-					return fmt.Errorf("typedcolumn: image column %s block %d compression=%s section requested=%s", name, i, block.Descriptor.Compression, section.Compression)
-				}
-			default:
-				return fmt.Errorf("typedcolumn: image column %s section compression=%s is unsupported", name, section.Compression)
 			}
 		}
 		column.Definition.Compression = section.Compression

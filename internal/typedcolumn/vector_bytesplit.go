@@ -39,10 +39,10 @@ func IsByteSplitVectorEncoding(encoding Encoding) bool {
 
 func validateByteSplitVectorCompression(compression Compression) error {
 	switch compression {
-	case CompressionNone, CompressionLZ4, CompressionZSTD:
+	case CompressionNone, CompressionLZ4, CompressionZSTD, CompressionMinLZ:
 		return nil
 	default:
-		return fmt.Errorf("byte-split vector encoding supports compression none/lz4/zstd, got %s", compression)
+		return fmt.Errorf("byte-split vector encoding supports compression none/lz4/zstd/minlz, got %s", compression)
 	}
 }
 

@@ -360,9 +360,12 @@ type ColumnStoreConfig struct {
 }
 
 type ColumnStoreColumn struct {
-	Name      string               `json:"name"`
-	Path      string               `json:"path"`
-	ValueType ColumnStoreValueType `json:"value_type"`
+	Name         string               `json:"name"`
+	Path         string               `json:"path"`
+	ValueType    ColumnStoreValueType `json:"value_type"`
+	// DeclaredType preserves SQL types (for example DATE, TIMESTAMP) that share
+	// a typed column storage value type.
+	DeclaredType string `json:"declared_type,omitempty"`
 	// Owner is typed-storage metadata. The zero value preserves compatibility and
 	// resolves to typed_row_asset; typed_column_part is opt-in/experimental.
 	Owner      TypedStorageFieldOwner `json:"owner,omitempty"`
@@ -1851,6 +1854,9 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 		writeHashString(&d, col.Name)
 		writeHashString(&d, col.Path)
 		writeHashString(&d, string(col.ValueType))
+		if col.DeclaredType != "" {
+			writeHashString(&d, col.DeclaredType)
+		}
 		writeHashString(&d, string(columnStoreColumnOwnerOrRowAsset(col)))
 		if col.ValueType == ColumnStoreValueFloat32Vector {
 			writeHashUint64(&d, uint64(columnStoreFloat32VectorElementsPerRow(col)))

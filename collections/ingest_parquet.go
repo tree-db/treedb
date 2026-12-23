@@ -241,6 +241,31 @@ func buildParquetTemporalTargets(schema *RowSchema) map[string]parquetTemporalTa
 	return out
 }
 
+func buildParquetTemporalTargetsFromDeclared(declared *ingestParquetDeclaredSchema) map[string]parquetTemporalTarget {
+	if declared == nil || len(declared.cfg.Columns) == 0 {
+		return nil
+	}
+	var out map[string]parquetTemporalTarget
+	for _, col := range declared.cfg.Columns {
+		t := parquetTemporalTargetFromDeclaredType(col.DeclaredType)
+		if t == pqTemporalNone {
+			continue
+		}
+		srcPath := col.Path
+		if srcPath == "" {
+			srcPath = col.Name
+		}
+		if srcPath == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]parquetTemporalTarget, 4)
+		}
+		out[srcPath] = t
+	}
+	return out
+}
+
 func parquetEpochDaysFromInt32(n *parquetNode, i32 int32) (int64, bool) {
 	if n.logical == pqLogUnsignedInt && n.intBitWidth == 16 {
 		return int64(uint16(i32)), true
@@ -818,6 +843,9 @@ func buildIngestParquetPlan(
 	}
 
 	temporalTargets := buildParquetTemporalTargets(schema)
+	if temporalTargets == nil && declared != nil {
+		temporalTargets = buildParquetTemporalTargetsFromDeclared(declared)
+	}
 	for _, tc := range selected {
 		var childProj *parquetProjectionNode
 		if projRoot != nil {
@@ -986,9 +1014,6 @@ func compileParquetNode(
 				declaredType = dc.valueType
 				nullable = dc.nullable
 				reqNonNull = !dc.nullable
-				if temporalTarget == pqTemporalNone && temporalTargets != nil && dc.name != "" {
-					temporalTarget = temporalTargets[dc.name]
-				}
 				if plan.canDirectDecodeDeclared {
 					if strings.Contains(col.Name(), ".") || col.MaxRepetitionLevel() != 0 {
 						plan.canDirectDecodeDeclared = false
@@ -5844,11 +5869,6 @@ func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value)
 		case pqLogUnsignedInt:
 			return strconv.AppendUint(dst, uint64(uint32(i32)), 10)
 		default:
-			if n.temporalTarget != pqTemporalNone {
-				if out, coerced, err := appendParquetTemporalEpochString(dst, n, v); err == nil && coerced {
-					return out
-				}
-			}
 			return strconv.AppendInt(dst, int64(i32), 10)
 		}
 	case parquet.Int64:
@@ -5863,11 +5883,6 @@ func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value)
 		case pqLogUnsignedInt:
 			return strconv.AppendUint(dst, v.Uint64(), 10)
 		default:
-			if n.temporalTarget != pqTemporalNone {
-				if out, coerced, err := appendParquetTemporalEpochString(dst, n, v); err == nil && coerced {
-					return out
-				}
-			}
 			return strconv.AppendInt(dst, i64, 10)
 		}
 	case parquet.Int96:

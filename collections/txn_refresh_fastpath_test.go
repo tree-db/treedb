@@ -157,3 +157,111 @@ func TestTxnReadCommittedRefreshFastPath_ObservesDirectWrite(t *testing.T) {
 		t.Fatalf("post-refresh balance=%d want 99", acc.Balance)
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_SavepointRollbackPrunesStaleBaseline(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_prune", true)
+	elrMustSeedBalance(t, mgr, "rc_sp_prune", "k1", 10)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if err := rc.Savepoint("sp1"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if _, err := rc.Replace("rc_sp_prune", []byte("k1"), []byte(`{"balance":20}`)); err != nil {
+		t.Fatalf("staged replace: %v", err)
+	}
+
+	// Concurrent writer commits k1=30 while rc has a staged write to k1.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_sp_prune", []byte("k1"), []byte(`{"balance":30}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	// Refresh retains the old baseline for k1 because the write is still staged.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh with staged write: %v", err)
+	}
+
+	// Rolling back removes the staged write, leaving the stale baseline until next refresh.
+	if err := rc.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+
+	// No intervening commits: RefreshSnapshot must still run full refresh to prune
+	// the stale baseline so a subsequent Replace succeeds cleanly on commit.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after rollback: %v", err)
+	}
+	if _, err := rc.Replace("rc_sp_prune", []byte("k1"), []byte(`{"balance":40}`)); err != nil {
+		t.Fatalf("replace after rollback+refresh: %v", err)
+	}
+	if err := rc.Commit(context.Background()); err != nil {
+		t.Fatalf("expected commit to succeed with refreshed baseline, got: %v", err)
+	}
+}
+
+func TestTxnReadCommittedRefreshFastPath_SavepointRollbackRestoresCurrentMeta(t *testing.T) {
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_meta", true)
+	elrMustSeedBalance(t, mgr, "rc_sp_meta", "k1", 10)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if _, err := rc.Meta("rc_sp_meta"); err != nil {
+		t.Fatalf("initial meta: %v", err)
+	}
+	if err := rc.Savepoint("sp1"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+
+	// Concurrently add an index outside the RC transaction.
+	if _, err := col.CreateIndex(IndexDefinition{
+		Name:  "idx_balance",
+		Field: "balance",
+	}); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+
+	// First refresh picks up the new index in st.meta and nativeCapture.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after CreateIndex: %v", err)
+	}
+	meta, err := rc.Meta("rc_sp_meta")
+	if err != nil {
+		t.Fatalf("meta after refresh: %v", err)
+	}
+	if len(meta.Indexes) != 1 || meta.Indexes[0].Name != "idx_balance" {
+		t.Fatalf("expected idx_balance after refresh, got %+v", meta.Indexes)
+	}
+
+	// Rollback restores st.meta from the older origMeta without changing nativeCapture.
+	if err := rc.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+
+	// Next RefreshSnapshot must bypass the fast path and restore the committed index.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after rollback: %v", err)
+	}
+	meta, err = rc.Meta("rc_sp_meta")
+	if err != nil {
+		t.Fatalf("meta after rollback+refresh: %v", err)
+	}
+	if len(meta.Indexes) != 1 || meta.Indexes[0].Name != "idx_balance" {
+		t.Fatalf("expected idx_balance restored after rollback+refresh, got %+v", meta.Indexes)
+	}
+}

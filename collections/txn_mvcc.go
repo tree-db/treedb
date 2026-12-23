@@ -406,6 +406,7 @@ type Transaction struct {
 	rowLocks           map[txnKeyID]RowLockMode
 	hasRowLocks        bool
 	elrDepTicket       uint64
+	forceFullRefresh   bool
 	closed             bool
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
@@ -578,7 +579,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	// transaction commit is in flight, and no newer ELR WAL ticket exists.
 	// This also catches direct non-transactional writes because they install
 	// a new semantic root set pointer.
-	if m.nativeJSON != nil && tx.nativeCapture != nil &&
+	if !tx.forceFullRefresh && m.nativeJSON != nil && tx.nativeCapture != nil &&
 		newSeq == tx.startSeq &&
 		m.txnInFlightCount == 0 && !m.txnCommitSerialized &&
 		tx.elrDepTicket == m.currentELRTicket() {
@@ -755,6 +756,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	tx.nativeCapture = newNativeCapture
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	tx.forceFullRefresh = false
 	if ticket := m.currentELRTicket(); ticket > tx.elrDepTicket {
 		tx.elrDepTicket = ticket
 	}
@@ -1729,6 +1731,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	}
 	// Discard nested savepoints created after the target, keeping target active.
 	tx.savepoints = tx.savepoints[:idx+1]
+	// Force the next READ COMMITTED RefreshSnapshot to run a full refresh so
+	// stale write baselines are pruned and st.meta is reconciled with the view.
+	tx.forceFullRefresh = true
 	return nil
 }
 

@@ -135,6 +135,10 @@ func (root *resourceReleaseFrameV6) releaseGraph() (resourceGraphReleaseCompleti
 		if a != nil {
 			owner, charge = a.owner, a.charge
 			a.owner, a.charge = nil, 0
+			if slab := a.slab; slab != nil {
+				a.slab = nil
+				owner, charge = slab.releaseOne()
+			}
 		}
 		f.owner, f.charge = nil, 0
 		f.parent, f.allocation = nil, nil

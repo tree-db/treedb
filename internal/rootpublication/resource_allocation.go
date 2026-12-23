@@ -15,9 +15,32 @@ import (
 // Constructors must admit the full rounded containing allocation BEFORE make.
 // Selected clones acquire each directly shared allocation edge; children are
 // held by the containing node, so root retention requires no graph traversal.
+type resourceAllocationSlab struct {
+	owner  *retainedalloc.Owner
+	charge uint64
+	live   atomic.Int64
+}
+
+func (s *resourceAllocationSlab) releaseOne() (*retainedalloc.Owner, uint64) {
+	if s == nil {
+		return nil, 0
+	}
+	n := s.live.Add(-1)
+	if n < 0 {
+		panic("unbalanced resource allocation slab reference")
+	}
+	if n == 0 {
+		owner, charge := s.owner, s.charge
+		s.owner, s.charge = nil, 0
+		return owner, charge
+	}
+	return nil, 0
+}
+
 type resourceAllocation struct {
 	release resourceReleaseFrameV6
 	owner   *retainedalloc.Owner
+	slab    *resourceAllocationSlab
 	charge  uint64
 	refs    atomic.Int64
 	failure originalReleaseFailure
@@ -75,6 +98,13 @@ func (allocation *resourceAllocation) refund() {
 	}
 	if allocation.refs.Load() != 0 {
 		panic("live resource allocation refund")
+	}
+	if slab := allocation.slab; slab != nil {
+		allocation.owner, allocation.charge, allocation.slab = nil, 0, nil
+		if owner, charge := slab.releaseOne(); owner != nil {
+			owner.RemovePending(charge)
+		}
+		return
 	}
 	owner, charge := allocation.owner, allocation.charge
 	allocation.owner, allocation.charge = nil, 0

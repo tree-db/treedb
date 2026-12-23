@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -83,16 +83,19 @@ type stableLogicalObligationCommitment struct {
 
 func stableLogicalObligationHash(obligation StableLogicalObligation) [sha256.Size]byte {
 	h := sha256.New()
+	var buf [256]byte
 	writeString := func(value string) {
-		var size [8]byte
-		binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-		_, _ = h.Write(size[:])
-		_, _ = h.Write([]byte(value))
+		binary.LittleEndian.PutUint64(buf[:8], uint64(len(value)))
+		_, _ = h.Write(buf[:8])
+		for len(value) > 0 {
+			n := copy(buf[:], value)
+			_, _ = h.Write(buf[:n])
+			value = value[n:]
+		}
 	}
 	writeUint64 := func(value uint64) {
-		var raw [8]byte
-		binary.LittleEndian.PutUint64(raw[:], value)
-		_, _ = h.Write(raw[:])
+		binary.LittleEndian.PutUint64(buf[:8], value)
+		_, _ = h.Write(buf[:8])
 	}
 	writeString(obligation.Class)
 	writeString(obligation.Kind)
@@ -356,29 +359,52 @@ func stableLogicalObligationIndexLess(left, right stableLogicalObligationIndex) 
 	return left.reachability < right.reachability
 }
 
+const (
+	fnv64aOffset = uint64(14695981039346656037)
+	fnv64aPrime  = uint64(1099511628211)
+)
+
+func fnv64aWriteUint64(h, v uint64) uint64 {
+	h ^= v & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 8) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 16) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 24) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 32) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 40) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 48) & 0xff
+	h *= fnv64aPrime
+	h ^= (v >> 56) & 0xff
+	h *= fnv64aPrime
+	return h
+}
+
+func fnv64aWriteString(h uint64, s string) uint64 {
+	h = fnv64aWriteUint64(h, uint64(len(s)))
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnv64aPrime
+	}
+	return h
+}
+
 func stableLogicalObligationPriority(key stableLogicalObligationIndex) uint64 {
-	h := fnv.New64a()
-	writeString := func(value string) {
-		var size [8]byte
-		binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-		_, _ = h.Write(size[:])
-		_, _ = h.Write([]byte(value))
-	}
-	writeUint64 := func(value uint64) {
-		var raw [8]byte
-		binary.LittleEndian.PutUint64(raw[:], value)
-		_, _ = h.Write(raw[:])
-	}
-	writeString(key.class)
-	writeString(key.kind)
-	writeString(key.namespace)
-	writeUint64(key.generation)
-	writeUint64(key.partID)
-	writeUint64(key.fileID)
-	writeUint64(uint64(key.offset))
-	writeUint64(uint64(key.length))
-	writeString(string(key.reachability))
-	return h.Sum64()
+	h := fnv64aOffset
+	h = fnv64aWriteString(h, key.class)
+	h = fnv64aWriteString(h, key.kind)
+	h = fnv64aWriteString(h, key.namespace)
+	h = fnv64aWriteUint64(h, key.generation)
+	h = fnv64aWriteUint64(h, key.partID)
+	h = fnv64aWriteUint64(h, key.fileID)
+	h = fnv64aWriteUint64(h, uint64(key.offset))
+	h = fnv64aWriteUint64(h, uint64(key.length))
+	h = fnv64aWriteString(h, string(key.reachability))
+	return h
 }
 
 func insertStableLogicalObligationIndex(root *stableLogicalObligationIndexNode, obligation StableLogicalObligation, work *StableResourceClosureWork) (*stableLogicalObligationIndexNode, error) {
@@ -3346,6 +3372,16 @@ func stableResourceSetLogicalObligationCommitments(source *StableResourceSet, fi
 	return result, true, nil
 }
 
+func compareResourceObligationByField(a, b StableLogicalObligation) int {
+	if a.Reachability != b.Reachability {
+		if a.Reachability < b.Reachability {
+			return -1
+		}
+		return 1
+	}
+	return compareResourceObligation(a, b)
+}
+
 // NormalizeStableLogicalObligationRequirements validates, de-duplicates, and
 // deterministically sorts one exact logical-reference closure.
 func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObligationRequirements) (StableLogicalObligationRequirements, error) {
@@ -3354,31 +3390,77 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 			return StableLogicalObligationRequirements{}, ErrResourceOwnership
 		}
 	}
-	fields := append([]ReachabilityField(nil), requirements.ScopedFields...)
-	sort.Slice(fields, func(i, j int) bool { return fields[i] < fields[j] })
-	uniqueFields := fields[:0]
-	for _, field := range fields {
-		if field == "" {
+	// Fast path: single global field, no namespace scopes (common bulk commit).
+	if len(requirements.ScopedFields) == 1 && len(requirements.ScopedNamespaces) == 0 {
+		onlyField := requirements.ScopedFields[0]
+		if onlyField == "" {
 			return StableLogicalObligationRequirements{}, fmt.Errorf("%w: empty scoped logical-obligation field", ErrUnresolvedResource)
 		}
-		if len(uniqueFields) == 0 || uniqueFields[len(uniqueFields)-1] != field {
-			uniqueFields = append(uniqueFields, field)
+		for _, obligation := range requirements.Obligations {
+			if obligation.Reachability != onlyField {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation field %q is not scoped", ErrResourceConflict, obligation.Reachability)
+			}
+		}
+		normalized, err := normalizeStableLogicalObligations(requirements.Obligations, onlyField)
+		if err != nil {
+			return StableLogicalObligationRequirements{}, err
+		}
+		uniqueFields := []ReachabilityField{onlyField}
+		var commitments map[ReachabilityField]stableLogicalObligationCommitment
+		if len(requirements.Streams) == 0 {
+			commitments = stableLogicalObligationRequirementCommitments(uniqueFields, normalized)
+		}
+		return StableLogicalObligationRequirements{
+			ScopedFields: uniqueFields,
+			Obligations:  normalized,
+			Streams:      requirements.Streams,
+			commitments:  commitments,
+		}, nil
+	}
+	var uniqueFields []ReachabilityField
+	if len(requirements.ScopedFields) > 0 {
+		fields := append([]ReachabilityField(nil), requirements.ScopedFields...)
+		if len(fields) > 1 && !slices.IsSorted(fields) {
+			slices.Sort(fields)
+		}
+		uniqueFields = fields[:0]
+		for _, field := range fields {
+			if field == "" {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: empty scoped logical-obligation field", ErrUnresolvedResource)
+			}
+			if len(uniqueFields) == 0 || uniqueFields[len(uniqueFields)-1] != field {
+				uniqueFields = append(uniqueFields, field)
+			}
 		}
 	}
-	namespaces := append([]StableLogicalObligationNamespaceScope(nil), requirements.ScopedNamespaces...)
-	sort.Slice(namespaces, func(i, j int) bool {
-		if namespaces[i].Field != namespaces[j].Field {
-			return namespaces[i].Field < namespaces[j].Field
+	var uniqueNamespaces []StableLogicalObligationNamespaceScope
+	if len(requirements.ScopedNamespaces) > 0 {
+		namespaces := append([]StableLogicalObligationNamespaceScope(nil), requirements.ScopedNamespaces...)
+		if len(namespaces) > 1 {
+			slices.SortFunc(namespaces, func(a, b StableLogicalObligationNamespaceScope) int {
+				if a.Field != b.Field {
+					if a.Field < b.Field {
+						return -1
+					}
+					return 1
+				}
+				if a.Namespace < b.Namespace {
+					return -1
+				}
+				if a.Namespace > b.Namespace {
+					return 1
+				}
+				return 0
+			})
 		}
-		return namespaces[i].Namespace < namespaces[j].Namespace
-	})
-	uniqueNamespaces := namespaces[:0]
-	for _, scope := range namespaces {
-		if scope.Field == "" || scope.Namespace == "" {
-			return StableLogicalObligationRequirements{}, fmt.Errorf("%w: incomplete logical-obligation namespace scope", ErrUnresolvedResource)
-		}
-		if len(uniqueNamespaces) == 0 || uniqueNamespaces[len(uniqueNamespaces)-1] != scope {
-			uniqueNamespaces = append(uniqueNamespaces, scope)
+		uniqueNamespaces = namespaces[:0]
+		for _, scope := range namespaces {
+			if scope.Field == "" || scope.Namespace == "" {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: incomplete logical-obligation namespace scope", ErrUnresolvedResource)
+			}
+			if len(uniqueNamespaces) == 0 || uniqueNamespaces[len(uniqueNamespaces)-1] != scope {
+				uniqueNamespaces = append(uniqueNamespaces, scope)
+			}
 		}
 	}
 	if len(uniqueFields) == 0 && len(uniqueNamespaces) == 0 {
@@ -3391,21 +3473,22 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 	for _, field := range uniqueFields {
 		scoped[field] = struct{}{}
 	}
-	namespaceScopes := make(map[StableLogicalObligationNamespaceScope]struct{}, len(uniqueNamespaces))
+	var namespaceScopes map[StableLogicalObligationNamespaceScope]struct{}
 	allFields := uniqueFields
 	if len(uniqueNamespaces) != 0 {
+		namespaceScopes = make(map[StableLogicalObligationNamespaceScope]struct{}, len(uniqueNamespaces))
 		allFields = append([]ReachabilityField(nil), uniqueFields...)
-	}
-	for _, scope := range uniqueNamespaces {
-		if _, global := scoped[scope.Field]; global {
-			return StableLogicalObligationRequirements{}, fmt.Errorf("%w: overlapping global and namespace scope for %q", ErrResourceConflict, scope.Field)
+		for _, scope := range uniqueNamespaces {
+			if _, global := scoped[scope.Field]; global {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: overlapping global and namespace scope for %q", ErrResourceConflict, scope.Field)
+			}
+			namespaceScopes[scope] = struct{}{}
+			if len(allFields) == 0 || allFields[len(allFields)-1] != scope.Field {
+				allFields = append(allFields, scope.Field)
+			}
 		}
-		namespaceScopes[scope] = struct{}{}
-		if len(allFields) == 0 || allFields[len(allFields)-1] != scope.Field {
-			allFields = append(allFields, scope.Field)
-		}
+		slices.Sort(allFields)
 	}
-	sort.Slice(allFields, func(i, j int) bool { return allFields[i] < allFields[j] })
 	var normalized []StableLogicalObligation
 	if len(allFields) == 1 {
 		onlyField := allFields[0]
@@ -3421,33 +3504,49 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 		if err != nil {
 			return StableLogicalObligationRequirements{}, err
 		}
-	} else {
-		counts := make(map[ReachabilityField]int, len(allFields))
-		for _, obligation := range requirements.Obligations {
+	} else if len(requirements.Obligations) > 0 {
+		normalized = make([]StableLogicalObligation, len(requirements.Obligations))
+		strictlySorted := true
+		for i, obligation := range requirements.Obligations {
 			_, global := scoped[obligation.Reachability]
-			_, local := namespaceScopes[StableLogicalObligationNamespaceScope{Field: obligation.Reachability, Namespace: obligation.Namespace}]
+			var local bool
+			if !global && namespaceScopes != nil {
+				_, local = namespaceScopes[StableLogicalObligationNamespaceScope{Field: obligation.Reachability, Namespace: obligation.Namespace}]
+			}
 			if !global && !local {
 				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation field %q is not scoped", ErrResourceConflict, obligation.Reachability)
 			}
-			counts[obligation.Reachability]++
-		}
-		byField := make(map[ReachabilityField][]StableLogicalObligation, len(counts))
-		for field, n := range counts {
-			byField[field] = make([]StableLogicalObligation, 0, n)
-		}
-		for _, obligation := range requirements.Obligations {
-			byField[obligation.Reachability] = append(byField[obligation.Reachability], obligation)
-		}
-		normalized = make([]StableLogicalObligation, 0, len(requirements.Obligations))
-		for _, field := range allFields {
-			obligations, err := normalizeStableLogicalObligations(byField[field], field)
-			if err != nil {
+			if err := validateStableLogicalObligation(obligation, obligation.Reachability); err != nil {
 				return StableLogicalObligationRequirements{}, err
 			}
-			normalized = append(normalized, obligations...)
+			normalized[i] = obligation
+			if i > 0 && compareResourceObligationByField(normalized[i-1], obligation) >= 0 {
+				strictlySorted = false
+			}
+		}
+		if !strictlySorted {
+			slices.SortFunc(normalized, compareResourceObligationByField)
+			write := 0
+			for _, obligation := range normalized {
+				if write > 0 {
+					prev := normalized[write-1]
+					if stableLogicalObligationSameKey(prev, obligation) {
+						if prev != obligation {
+							key := stableLogicalObligationKey(obligation)
+							return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
+						}
+						continue
+					}
+				}
+				normalized[write] = obligation
+				write++
+			}
+			normalized = normalized[:write]
 		}
 	}
-	normalized = normalized[:len(normalized):len(normalized)]
+	if len(normalized) > 0 {
+		normalized = normalized[:len(normalized):len(normalized)]
+	}
 	var commitments map[ReachabilityField]stableLogicalObligationCommitment
 	if len(uniqueNamespaces) == 0 && len(requirements.Streams) == 0 {
 		commitments = stableLogicalObligationRequirementCommitments(uniqueFields, normalized)

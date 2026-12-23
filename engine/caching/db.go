@@ -44980,7 +44980,153 @@ func (b *Batch) writeRegular(syncWrite bool) (err error) {
 	return b.writeRegularLocked(syncWrite, b.db.writeMu.RUnlock, true)
 }
 
+func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
+	allDeletes bool,
+	durability journalDurability,
+	debugPtr bool,
+	valueLogEnabled bool,
+	eligibleIdxs []int,
+) {
+	shardCount := len(b.db.mutableShards)
+	shardAdds := b.shardAdds
+	if cap(shardAdds) < shardCount {
+		if cap(shardAdds) > 0 {
+			b.db.putBatchInt64Slice(shardAdds)
+		}
+		shardAdds = b.db.getBatchInt64Slice(shardCount)
+		shardAdds = shardAdds[:shardCount]
+	} else {
+		shardAdds = shardAdds[:shardCount]
+	}
+	clear(shardAdds)
+	b.shardAdds = shardAdds
+
+	shardCounts := b.shardCnts
+	if cap(shardCounts) < shardCount {
+		if cap(shardCounts) > 0 {
+			b.db.putBatchIntSlice(shardCounts)
+		}
+		shardCounts = b.db.getBatchIntSlice(shardCount)
+		shardCounts = shardCounts[:shardCount]
+	} else {
+		shardCounts = shardCounts[:shardCount]
+	}
+	b.shardCnts = shardCounts
+
+	shardIdxs := b.shardIdxs
+	if cap(shardIdxs) < len(b.entries) {
+		if cap(shardIdxs) > 0 {
+			b.db.putBatchIntSlice(shardIdxs)
+		}
+		shardIdxs = b.db.getBatchIntSlice(len(b.entries))
+		shardIdxs = shardIdxs[:len(b.entries)]
+	} else {
+		shardIdxs = shardIdxs[:len(b.entries)]
+	}
+	b.shardIdxs = shardIdxs
+
+	allDeletes = true
+	maxPutValLen := -1
+	for i := range b.entries {
+		op := &b.entries[i]
+		if op.Type != batch.OpDelete {
+			allDeletes = false
+		}
+		idx := shardIdxs[i]
+		add := int64(len(op.Key))
+		if op.Type == batch.OpPut {
+			valLen := len(op.Value)
+			add += int64(valLen)
+			if valLen > maxPutValLen {
+				maxPutValLen = valLen
+			}
+		}
+		shardAdds[idx] += add
+	}
+
+	durability = journalDurabilityNone
+	if syncWrite {
+		if b.db.relaxedSync {
+			durability = journalDurabilityFlush
+		} else {
+			durability = journalDurabilitySync
+		}
+	} else if b.db.disableJournal && b.db.relaxedSync && b.db.indexOuterLeavesInValueLog {
+		durability = journalDurabilityFlush
+	}
+	debugPtr = b.db.debugFlushPointers
+	valueLogEnabled = b.db.valueLogEnabled()
+	if !allDeletes {
+		eligibleIdxs = b.eligibleIdxs
+		if cap(eligibleIdxs) < len(b.entries) {
+			if cap(eligibleIdxs) > 0 {
+				b.db.putBatchIntSlice(eligibleIdxs)
+			}
+			eligibleIdxs = b.db.getBatchIntSlice(len(b.entries))
+		}
+		eligibleIdxs = eligibleIdxs[:0]
+		b.eligibleIdxs = eligibleIdxs
+		if valueLogEnabled || debugPtr {
+			skipValueLogScan := !b.db.forceValueLogPointers &&
+				len(b.db.valueLogDomainThresholds) == 0 &&
+				b.db.valueLogThreshold >= 0 &&
+				maxPutValLen <= b.db.valueLogThreshold
+			if !skipValueLogScan {
+				for i := range b.entries {
+					op := &b.entries[i]
+					if op.Type != batch.OpPut || !b.db.shouldWriteViaValueLogForKeyValue(op.Key, op.Value) {
+						continue
+					}
+					eligibleIdxs = append(eligibleIdxs, i)
+				}
+			}
+		}
+		b.eligibleIdxs = eligibleIdxs
+	}
+	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs
+}
+
+func (b *Batch) batchArenaBorrowAdmission() (stableViewValueLeaseBytes int64, allowBatchArenaBorrow, allowStableViewValueBorrow bool) {
+	stableViewValueLeaseBytes = batchArenaChunksCapBytes(b.stableViewValueLeaseChunks)
+	prospectiveRetainBytes := stableViewValueLeaseBytes
+	if b.ordinaryBatchState != nil {
+		prospectiveRetainBytes += batchArenaChunksCapBytes(b.copyArenaChunks) + batchArenaChunksCapBytes(b.ptrCopyArenaChunks)
+	}
+	var preflightBlocked bool
+	allowBatchArenaBorrow, preflightBlocked = shouldBorrowBatchArenaBytesForWriteWithHardCap(
+		prospectiveRetainBytes,
+		b.db.currentBatchArenaRetainedHardCapEffectiveBytes(),
+	)
+	// SetView/DeleteView callers provide externally-owned slices that are only
+	// guaranteed immutable until Write/Close returns. Do not retain or steal
+	// those slices into memtables unless the owner attaches an explicit stable
+	// value lease that can outlive this batch.
+	if b.hasViewOps {
+		allowStableViewValueBorrow = len(b.stableViewValueLeaseChunks) > 0 && allowBatchArenaBorrow
+		allowBatchArenaBorrow = false
+		batchArenaBorrowViewOpsBlockedTotal.Add(1)
+	}
+	if !allowBatchArenaBorrow {
+		batchArenaBorrowBlockedTotal.Add(1)
+		if preflightBlocked {
+			batchArenaBorrowPreflightBlockedTotal.Add(1)
+			if prospectiveRetainBytes > 0 {
+				batchArenaBorrowPreflightBlockedBytesTotal.Add(uint64(prospectiveRetainBytes))
+			}
+		}
+	}
+	return stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow
+}
+
 func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), releaseCallbackLeaseOnUnwind bool) error {
+	var (
+		cowPrechecked      bool
+		cowAllDeletes      bool
+		cowDurability      journalDurability
+		cowDebugPtr        bool
+		cowValueLogEnabled bool
+		cowEligibleIdxs    []int
+	)
 	if b.db.cow != nil {
 		if len(b.entries) == 0 && b.cowState.native == nil {
 			// Empty writes publish no cut. A WAL-off explicit sync still covers
@@ -45003,6 +45149,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		if err := b.cowPrepareWriteStorage(); err != nil {
 			unlockWriteMu()
 			return err
+		}
+		if !(len(b.entries) == 0 && b.db.disableJournal && !b.hasViewOps && len(b.stableViewValueLeaseChunks) == 0) {
+			// Run batch-local pre-checks and value-log eligibility scanning
+			// before acquiring writerMu to shorten the publication lock hold.
+			cowPrechecked = true
+			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs = b.cowWriteRegularPrecheck(syncWrite)
 		}
 		var leaseWaitStart time.Time
 		if valuelog.HotPathStatsCompiledIn {
@@ -45088,10 +45240,14 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		unlockWriteMu = func() {
 			capture := b.cowState.producer
 			b.cowState.inPublication = false
+			var holdDur time.Duration
 			if valuelog.HotPathStatsCompiledIn {
-				b.db.cow.commitHoldNs.Add(uint64(time.Since(b.cowState.holdBegan)))
+				holdDur = time.Since(b.cowState.holdBegan)
 			}
 			b.db.cow.writerMu.Unlock()
+			if valuelog.HotPathStatsCompiledIn {
+				b.db.cow.commitHoldNs.Add(uint64(holdDur))
+			}
 			if b.cowState.guard != nil {
 				b.cowState.guard.Release()
 				b.cowState.guard = nil
@@ -45162,216 +45318,23 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	}
 
 	// 1. Memtable capacity pre-check
-	shardCount := len(b.db.mutableShards)
-	shardAdds := b.shardAdds
-	if cap(shardAdds) < shardCount {
-		if cap(shardAdds) > 0 {
-			b.db.putBatchInt64Slice(shardAdds)
-		}
-		shardAdds = b.db.getBatchInt64Slice(shardCount)
-		shardAdds = shardAdds[:shardCount]
-	} else {
-		shardAdds = shardAdds[:shardCount]
-	}
-	clear(shardAdds)
-	b.shardAdds = shardAdds
-
-	shardCounts := b.shardCnts
-	if cap(shardCounts) < shardCount {
-		if cap(shardCounts) > 0 {
-			b.db.putBatchIntSlice(shardCounts)
-		}
-		shardCounts = b.db.getBatchIntSlice(shardCount)
-		shardCounts = shardCounts[:shardCount]
-	} else {
-		shardCounts = shardCounts[:shardCount]
-	}
-	if b.db.cow == nil {
-		clear(shardCounts)
-	}
-	b.shardCnts = shardCounts
-
-	shardIdxs := b.shardIdxs
-	if cap(shardIdxs) < len(b.entries) {
-		if cap(shardIdxs) > 0 {
-			b.db.putBatchIntSlice(shardIdxs)
-		}
-		shardIdxs = b.db.getBatchIntSlice(len(b.entries))
-		shardIdxs = shardIdxs[:len(b.entries)]
-	} else {
-		shardIdxs = shardIdxs[:len(b.entries)]
-	}
-	b.shardIdxs = shardIdxs
-	var shardHashes []uint64
-	allFullKeyHashes := false
-	if b.db.cow == nil && shardCount > 1 {
-		b.ensureOrdinaryState()
-		shardHashes = b.shardHashes
-		if cap(shardHashes) < len(b.entries) {
-			shardHashes = make([]uint64, len(b.entries))
-		} else {
-			shardHashes = shardHashes[:len(b.entries)]
-		}
-		b.shardHashes = shardHashes
-		allFullKeyHashes = true
-	}
-	allDeletes := true
-	zeroInlineWALBatch := !b.db.disableJournal
-	zeroInlineValueLen := -1
-	var zeroInlineValueRef []byte
-	maxPutValLen := -1
-	allLegacyRevisions := true
-	if b.db.cow == nil && b.db.disableJournal {
-		allDeletes, allFullKeyHashes, maxPutValLen, allLegacyRevisions = b.classifyBatchEntriesParallel(
-			shardCount,
-			shardIdxs,
-			shardHashes,
-			shardCounts,
-			shardAdds,
-		)
-	} else {
-		for i := range b.entries {
-			op := &b.entries[i]
-			if op.Type != batch.OpDelete {
-				allDeletes = false
-			}
-			if op.Type == batch.OpDeleteRange || op.Revision != page.LegacyEntryRevision {
-				allLegacyRevisions = false
-			}
-			if zeroInlineWALBatch {
-				if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
-					zeroInlineWALBatch = false
-				} else {
-					if zeroInlineValueLen < 0 {
-						zeroInlineValueLen = len(op.Value)
-					} else if zeroInlineValueLen != len(op.Value) {
-						zeroInlineWALBatch = false
-					}
-					if zeroInlineWALBatch {
-						if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
-							// Same immutable value buffer as the first zero value in this batch.
-						} else if allZeroBytes(op.Value) {
-							zeroInlineValueRef = op.Value
-						} else {
-							zeroInlineWALBatch = false
-						}
-					}
-				}
-			}
-			idx := shardIdxs[i]
-			if b.db.cow == nil {
-				var (
-					h       uint64
-					hasHash bool
-				)
-				idx, h, hasHash = b.db.shardIndexAndKeyHash(op.Key)
-				shardIdxs[i] = idx
-				if shardHashes != nil {
-					if hasHash {
-						shardHashes[i] = h
-					} else {
-						allFullKeyHashes = false
-					}
-				}
-				shardCounts[idx]++
-			}
-			add := int64(len(op.Key))
-			if op.Type == batch.OpPut {
-				valLen := len(op.Value)
-				add += int64(valLen)
-				if valLen > maxPutValLen {
-					maxPutValLen = valLen
-				}
-			}
-			shardAdds[idx] += add
-		}
-	}
-	var retainMainMems []memtable.Table
-	if b.db.cow == nil {
-		// These arrays escape through ordinary memtable retention. COW
-		// publication owns its immutable payloads separately and returns before
-		// that retention path, so it must not allocate the ordinary scratch.
-		var retainMainMemStack [batchMemtableRetainStackCap]memtable.Table
-		retainMainMems = retainMainMemStack[:0]
-		if shardCount > len(retainMainMemStack) {
-			retainMainMems = make([]memtable.Table, 0, shardCount)
-		}
-		var retainStableViewValueMemStack [batchMemtableRetainStackCap]memtable.Table
-		retainStableViewValueMems = retainStableViewValueMemStack[:0]
-		if shardCount > len(retainStableViewValueMemStack) {
-			retainStableViewValueMems = make([]memtable.Table, 0, shardCount)
-		}
-	}
-	for i, add := range shardAdds {
-		if b.db.cow != nil {
-			break
-		}
-		if add == 0 {
-			continue
-		}
-		shard := &b.db.mutableShards[i]
-		shard.mu.Lock()
-		over := b.db.shardExceedsLimit(shard, add)
-		shard.mu.Unlock()
-		if over {
-			unlockWriteMu()
-			return ErrMemtableFull
-		}
-	}
-	stableViewValueLeaseBytes = batchArenaChunksCapBytes(b.stableViewValueLeaseChunks)
-	prospectiveRetainBytes := stableViewValueLeaseBytes
-	if b.ordinaryBatchState != nil {
-		prospectiveRetainBytes += batchArenaChunksCapBytes(b.copyArenaChunks) + batchArenaChunksCapBytes(b.ptrCopyArenaChunks)
-	}
-	allowBatchArenaBorrow, preflightBlocked := shouldBorrowBatchArenaBytesForWriteWithHardCap(
-		prospectiveRetainBytes,
-		b.db.currentBatchArenaRetainedHardCapEffectiveBytes(),
-	)
-	allowStableViewValueBorrow := false
-	// SetView/DeleteView callers provide externally-owned slices that are only
-	// guaranteed immutable until Write/Close returns. Do not retain or steal
-	// those slices into memtables unless the owner attaches an explicit stable
-	// value lease that can outlive this batch.
-	if b.hasViewOps {
-		allowStableViewValueBorrow = len(b.stableViewValueLeaseChunks) > 0 && allowBatchArenaBorrow
-		allowBatchArenaBorrow = false
-		batchArenaBorrowViewOpsBlockedTotal.Add(1)
-	}
-	if !allowBatchArenaBorrow {
-		batchArenaBorrowBlockedTotal.Add(1)
-		if preflightBlocked {
-			batchArenaBorrowPreflightBlockedTotal.Add(1)
-			if prospectiveRetainBytes > 0 {
-				batchArenaBorrowPreflightBlockedBytesTotal.Add(uint64(prospectiveRetainBytes))
-			}
-		}
-	}
-
-	// 2. Optional value-log + journal append loop.
-	//
-	// The value log (value store) and journal (redo log) are decoupled:
-	// - When DisableWAL=true, we still append large values to the value log
-	//   and store pointers in memory; there is simply no redo log for crash replay.
-	// - When DisableWAL=false, we also append commit-intent records that can
-	//   be replayed to recover unflushed writes.
-	durability := journalDurabilityNone
-	if syncWrite {
-		if b.db.relaxedSync {
-			durability = journalDurabilityFlush
-		} else {
-			durability = journalDurabilitySync
-		}
-	} else if b.db.disableJournal && b.db.relaxedSync && b.db.indexOuterLeavesInValueLog {
-		// In WAL-off fast profiles, staged importer batches can publish pointer
-		// metadata via later sync writes before a fresh logical reader reloads the
-		// version. Keep unsynced batch commits cheap, but flush value-log writer
-		// buffers so pointer-backed payload bytes are visible to subsequent readers.
-		durability = journalDurabilityFlush
-	}
-	debugPtr := b.db.debugFlushPointers
-	valueLogEnabled := b.db.valueLogEnabled()
-
 	var (
+		shardCount                    int
+		shardCounts                   []int
+		shardIdxs                     []int
+		shardHashes                   []uint64
+		allFullKeyHashes              bool
+		allDeletes                    bool
+		allLegacyRevisions            bool
+		zeroInlineWALBatch            bool
+		zeroInlineValueLen            int
+		zeroInlineValueRef            []byte
+		retainMainMems                []memtable.Table
+		allowBatchArenaBorrow         bool
+		allowStableViewValueBorrow    bool
+		durability                    journalDurability
+		debugPtr                      bool
+		valueLogEnabled               bool
 		eligibleIdxs                  []int
 		eligibleCountTotal            int
 		allowPointers                 bool
@@ -45379,54 +45342,287 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		multiLanePointers             bool
 		materializeCommandWALPointers bool
 	)
-	if !allDeletes {
-		eligibleIdxs = b.eligibleIdxs
-		if cap(eligibleIdxs) < len(b.entries) {
-			if cap(eligibleIdxs) > 0 {
-				b.db.putBatchIntSlice(eligibleIdxs)
-			}
-			eligibleIdxs = b.db.getBatchIntSlice(len(b.entries))
-		}
-		eligibleIdxs = eligibleIdxs[:0]
-		b.eligibleIdxs = eligibleIdxs
-		if valueLogEnabled || debugPtr {
-			skipValueLogScan := !b.db.forceValueLogPointers &&
-				len(b.db.valueLogDomainThresholds) == 0 &&
-				b.db.valueLogThreshold >= 0 &&
-				maxPutValLen <= b.db.valueLogThreshold
-			if !skipValueLogScan {
-				for i := range b.entries {
-					op := &b.entries[i]
-					if op.Type != batch.OpPut || !b.db.shouldWriteViaValueLogForKeyValue(op.Key, op.Value) {
-						continue
-					}
-					eligibleIdxs = append(eligibleIdxs, i)
+	if cowPrechecked {
+		shardIdxs = b.shardIdxs
+		allDeletes = cowAllDeletes
+		durability = cowDurability
+		debugPtr = cowDebugPtr
+		valueLogEnabled = cowValueLogEnabled
+		eligibleIdxs = cowEligibleIdxs
+		// Recompute batch-arena admission under writerMu, as the non-COW path does.
+		stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow = b.batchArenaBorrowAdmission()
+		eligibleCountTotal = len(eligibleIdxs)
+		eligibleCount = eligibleCountTotal
+		if !allDeletes {
+			// Evaluate value-log hard-cap policy under writerMu so it stays
+			// consistent with rollover preflight and lane path state.
+			allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
+			materializeCommandWALPointers = durability == journalDurabilitySync &&
+				allowPointers &&
+				b.commandWALCanMaterializeValueLogPointers(eligibleIdxs)
+			if debugPtr && eligibleCountTotal > 0 {
+				b.db.debugPtrEligible.Add(int64(eligibleCountTotal))
+				if !valueLogEnabled {
+					b.db.debugPtrDisabled.Add(int64(eligibleCountTotal))
+				} else if !allowPointers {
+					b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
 				}
 			}
 		}
-		eligibleCountTotal = len(eligibleIdxs)
-		allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
-		eligibleCount = len(eligibleIdxs)
-		materializeCommandWALPointers = durability == journalDurabilitySync &&
-			allowPointers &&
-			b.commandWALCanMaterializeValueLogPointers(eligibleIdxs)
-		if debugPtr && eligibleCountTotal > 0 {
-			b.db.debugPtrEligible.Add(int64(eligibleCountTotal))
-			if !valueLogEnabled {
-				b.db.debugPtrDisabled.Add(int64(eligibleCountTotal))
-			} else if !allowPointers {
-				b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
+		zeroInlineWALBatch = !b.db.disableJournal
+		zeroInlineValueLen = -1
+		if zeroInlineWALBatch {
+			for i := range b.entries {
+				op := &b.entries[i]
+				if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
+					zeroInlineWALBatch = false
+					break
+				}
+				if zeroInlineValueLen < 0 {
+					zeroInlineValueLen = len(op.Value)
+				} else if zeroInlineValueLen != len(op.Value) {
+					zeroInlineWALBatch = false
+					break
+				}
+				if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
+					continue
+				}
+				if allZeroBytes(op.Value) {
+					zeroInlineValueRef = op.Value
+					continue
+				}
+				zeroInlineWALBatch = false
+				break
 			}
 		}
-		multiLanePointers = b.db.cow == nil && allowPointers &&
-			!materializeCommandWALPointers &&
-			b.db.disableJournal &&
-			// journalDurabilityFlush is still an unsynced fast-path write. We widen
-			// multi-lane pointer batching to include it so unsynced importer batches
-			// can flush pointer payload bytes without collapsing back to a single lane.
-			(durability == journalDurabilityNone || durability == journalDurabilityFlush) &&
-			len(b.db.lanes) > 1 &&
-			eligibleCount >= multiLaneValueLogMinRecords
+	} else {
+		shardCount = len(b.db.mutableShards)
+		shardAdds := b.shardAdds
+		if cap(shardAdds) < shardCount {
+			if cap(shardAdds) > 0 {
+				b.db.putBatchInt64Slice(shardAdds)
+			}
+			shardAdds = b.db.getBatchInt64Slice(shardCount)
+			shardAdds = shardAdds[:shardCount]
+		} else {
+			shardAdds = shardAdds[:shardCount]
+		}
+		clear(shardAdds)
+		b.shardAdds = shardAdds
+
+		shardCounts = b.shardCnts
+		if cap(shardCounts) < shardCount {
+			if cap(shardCounts) > 0 {
+				b.db.putBatchIntSlice(shardCounts)
+			}
+			shardCounts = b.db.getBatchIntSlice(shardCount)
+			shardCounts = shardCounts[:shardCount]
+		} else {
+			shardCounts = shardCounts[:shardCount]
+		}
+		if b.db.cow == nil {
+			clear(shardCounts)
+		}
+		b.shardCnts = shardCounts
+
+		shardIdxs = b.shardIdxs
+		if cap(shardIdxs) < len(b.entries) {
+			if cap(shardIdxs) > 0 {
+				b.db.putBatchIntSlice(shardIdxs)
+			}
+			shardIdxs = b.db.getBatchIntSlice(len(b.entries))
+			shardIdxs = shardIdxs[:len(b.entries)]
+		} else {
+			shardIdxs = shardIdxs[:len(b.entries)]
+		}
+		b.shardIdxs = shardIdxs
+		if b.db.cow == nil && shardCount > 1 {
+			b.ensureOrdinaryState()
+			shardHashes = b.shardHashes
+			if cap(shardHashes) < len(b.entries) {
+				shardHashes = make([]uint64, len(b.entries))
+			} else {
+				shardHashes = shardHashes[:len(b.entries)]
+			}
+			b.shardHashes = shardHashes
+			allFullKeyHashes = true
+		}
+		allDeletes = true
+		zeroInlineWALBatch = !b.db.disableJournal
+		zeroInlineValueLen = -1
+		maxPutValLen := -1
+		allLegacyRevisions = true
+		if b.db.cow == nil && b.db.disableJournal {
+			allDeletes, allFullKeyHashes, maxPutValLen, allLegacyRevisions = b.classifyBatchEntriesParallel(
+				shardCount,
+				shardIdxs,
+				shardHashes,
+				shardCounts,
+				shardAdds,
+			)
+		} else {
+			for i := range b.entries {
+				op := &b.entries[i]
+				if op.Type != batch.OpDelete {
+					allDeletes = false
+				}
+				if op.Type == batch.OpDeleteRange || op.Revision != page.LegacyEntryRevision {
+					allLegacyRevisions = false
+				}
+				if zeroInlineWALBatch {
+					if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
+						zeroInlineWALBatch = false
+					} else {
+						if zeroInlineValueLen < 0 {
+							zeroInlineValueLen = len(op.Value)
+						} else if zeroInlineValueLen != len(op.Value) {
+							zeroInlineWALBatch = false
+						}
+						if zeroInlineWALBatch {
+							if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
+								// Same immutable value buffer as the first zero value in this batch.
+							} else if allZeroBytes(op.Value) {
+								zeroInlineValueRef = op.Value
+							} else {
+								zeroInlineWALBatch = false
+							}
+						}
+					}
+				}
+				idx := shardIdxs[i]
+				if b.db.cow == nil {
+					var (
+						h       uint64
+						hasHash bool
+					)
+					idx, h, hasHash = b.db.shardIndexAndKeyHash(op.Key)
+					shardIdxs[i] = idx
+					if shardHashes != nil {
+						if hasHash {
+							shardHashes[i] = h
+						} else {
+							allFullKeyHashes = false
+						}
+					}
+					shardCounts[idx]++
+				}
+				add := int64(len(op.Key))
+				if op.Type == batch.OpPut {
+					valLen := len(op.Value)
+					add += int64(valLen)
+					if valLen > maxPutValLen {
+						maxPutValLen = valLen
+					}
+				}
+				shardAdds[idx] += add
+			}
+		}
+		if b.db.cow == nil {
+			// These arrays escape through ordinary memtable retention. COW
+			// publication owns its immutable payloads separately and returns before
+			// that retention path, so it must not allocate the ordinary scratch.
+			var retainMainMemStack [batchMemtableRetainStackCap]memtable.Table
+			retainMainMems = retainMainMemStack[:0]
+			if shardCount > len(retainMainMemStack) {
+				retainMainMems = make([]memtable.Table, 0, shardCount)
+			}
+			var retainStableViewValueMemStack [batchMemtableRetainStackCap]memtable.Table
+			retainStableViewValueMems = retainStableViewValueMemStack[:0]
+			if shardCount > len(retainStableViewValueMemStack) {
+				retainStableViewValueMems = make([]memtable.Table, 0, shardCount)
+			}
+		}
+		for i, add := range shardAdds {
+			if b.db.cow != nil {
+				break
+			}
+			if add == 0 {
+				continue
+			}
+			shard := &b.db.mutableShards[i]
+			shard.mu.Lock()
+			over := b.db.shardExceedsLimit(shard, add)
+			shard.mu.Unlock()
+			if over {
+				unlockWriteMu()
+				return ErrMemtableFull
+			}
+		}
+		stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow = b.batchArenaBorrowAdmission()
+
+		// 2. Optional value-log + journal append loop.
+		//
+		// The value log (value store) and journal (redo log) are decoupled:
+		// - When DisableWAL=true, we still append large values to the value log
+		//   and store pointers in memory; there is simply no redo log for crash replay.
+		// - When DisableWAL=false, we also append commit-intent records that can
+		//   be replayed to recover unflushed writes.
+		durability = journalDurabilityNone
+		if syncWrite {
+			if b.db.relaxedSync {
+				durability = journalDurabilityFlush
+			} else {
+				durability = journalDurabilitySync
+			}
+		} else if b.db.disableJournal && b.db.relaxedSync && b.db.indexOuterLeavesInValueLog {
+			// In WAL-off fast profiles, staged importer batches can publish pointer
+			// metadata via later sync writes before a fresh logical reader reloads the
+			// version. Keep unsynced batch commits cheap, but flush value-log writer
+			// buffers so pointer-backed payload bytes are visible to subsequent readers.
+			durability = journalDurabilityFlush
+		}
+		debugPtr = b.db.debugFlushPointers
+		valueLogEnabled = b.db.valueLogEnabled()
+
+		if !allDeletes {
+			eligibleIdxs = b.eligibleIdxs
+			if cap(eligibleIdxs) < len(b.entries) {
+				if cap(eligibleIdxs) > 0 {
+					b.db.putBatchIntSlice(eligibleIdxs)
+				}
+				eligibleIdxs = b.db.getBatchIntSlice(len(b.entries))
+			}
+			eligibleIdxs = eligibleIdxs[:0]
+			b.eligibleIdxs = eligibleIdxs
+			if valueLogEnabled || debugPtr {
+				skipValueLogScan := !b.db.forceValueLogPointers &&
+					len(b.db.valueLogDomainThresholds) == 0 &&
+					b.db.valueLogThreshold >= 0 &&
+					maxPutValLen <= b.db.valueLogThreshold
+				if !skipValueLogScan {
+					for i := range b.entries {
+						op := &b.entries[i]
+						if op.Type != batch.OpPut || !b.db.shouldWriteViaValueLogForKeyValue(op.Key, op.Value) {
+							continue
+						}
+						eligibleIdxs = append(eligibleIdxs, i)
+					}
+				}
+			}
+			eligibleCountTotal = len(eligibleIdxs)
+			allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
+			eligibleCount = len(eligibleIdxs)
+			materializeCommandWALPointers = durability == journalDurabilitySync &&
+				allowPointers &&
+				b.commandWALCanMaterializeValueLogPointers(eligibleIdxs)
+			if debugPtr && eligibleCountTotal > 0 {
+				b.db.debugPtrEligible.Add(int64(eligibleCountTotal))
+				if !valueLogEnabled {
+					b.db.debugPtrDisabled.Add(int64(eligibleCountTotal))
+				} else if !allowPointers {
+					b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
+				}
+			}
+			multiLanePointers = b.db.cow == nil && allowPointers &&
+				!materializeCommandWALPointers &&
+				b.db.disableJournal &&
+				// journalDurabilityFlush is still an unsynced fast-path write. We widen
+				// multi-lane pointer batching to include it so unsynced importer batches
+				// can flush pointer payload bytes without collapsing back to a single lane.
+				(durability == journalDurabilityNone || durability == journalDurabilityFlush) &&
+				len(b.db.lanes) > 1 &&
+				eligibleCount >= multiLaneValueLogMinRecords
+		}
 	}
 
 	// Inline publications need no producer observer or frame vector. Admit the

@@ -2199,6 +2199,44 @@ func leafPageLogReportsCurrentSegments(log LeafPageLog) bool {
 	return ok
 }
 
+func leafPageLogReportsCreatedSegments(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsCreatedSegments(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		if len(lanes) == 0 {
+			return false
+		}
+		sawLane := false
+		for _, lane := range lanes {
+			if lane == nil {
+				continue
+			}
+			sawLane = true
+			if !leafPageLogReportsCreatedSegments(lane) {
+				return false
+			}
+		}
+		return sawLane
+	}
+	if _, ok := log.(LeafPageLogCreatedSegmentProvider); ok {
+		return true
+	}
+	_, ok := log.(interface {
+		createdSegmentsSnapshot() ([]rewriteCreatedSegment, error)
+	})
+	return ok
+}
+
+func leafPageLogCanFilterSealedDetach(log LeafPageLog) (reportsCurrent, canFilter bool) {
+	reportsCurrent = leafPageLogReportsCurrentSegments(log)
+	return reportsCurrent, reportsCurrent && leafPageLogReportsCreatedSegments(log)
+}
+
 func (db *DB) leafPageLogCreatedAndCurrentRawFileIDSet(currentRaw map[uint32]struct{}) (map[uint32]struct{}, error) {
 	if db == nil || db.leafPageLog == nil {
 		return currentRaw, nil
@@ -2234,9 +2272,9 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
-	reportsCurrent := leafPageLogReportsCurrentSegments(db.leafPageLog)
+	reportsCurrent, canFilter := leafPageLogCanFilterSealedDetach(db.leafPageLog)
 	var detachSet map[uint32]struct{}
-	if !reportsCurrent {
+	if !canFilter {
 		if manifest != nil {
 			detachSet = collectAllSealedLeafRawFileIDs(manifest)
 		} else {

@@ -476,13 +476,13 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	var currentFileIDs map[uint32]struct{}
 	haveCurrentFileIDs := false
 	var detachedSealedRawFileIDs map[uint32]struct{}
-	reportsCurrent := leafPageLogReportsCurrentSegments(db.leafPageLog)
+	reportsCurrent, canFilterDetach := leafPageLogCanFilterSealedDetach(db.leafPageLog)
 	if !dryRun {
 		if err := db.flushDeferredLeafGenerationManifestLocked(); err != nil {
 			return stats, false, err
 		}
 		if detachSealedCurrentWriters && db.leafPageLog != nil {
-			if !reportsCurrent {
+			if !canFilterDetach {
 				db.mu.RLock()
 				detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 				db.mu.RUnlock()

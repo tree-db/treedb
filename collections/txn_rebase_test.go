@@ -1,0 +1,1093 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/durabilitycut"
+)
+
+type rebaseAccountDoc struct {
+	Balance int64 `json:"balance"`
+}
+
+func rebaseAddDelta(delta int64, minBalance int64, errConstraint error) TxnReadCommittedRebaseFunc {
+	return func(liveDoc []byte) ([]byte, bool, error) {
+		var acct rebaseAccountDoc
+		if err := json.Unmarshal(liveDoc, &acct); err != nil {
+			return nil, false, err
+		}
+		next := acct.Balance + delta
+		if next < minBalance {
+			return nil, false, errConstraint
+		}
+		if next == acct.Balance {
+			return nil, false, nil
+		}
+		acct.Balance = next
+		encoded, err := json.Marshal(acct)
+		if err != nil {
+			return nil, false, err
+		}
+		return encoded, true, nil
+	}
+}
+
+func decodeRebaseBalance(t testing.TB, raw []byte) int64 {
+	t.Helper()
+	var acct rebaseAccountDoc
+	if err := json.Unmarshal(raw, &acct); err != nil {
+		t.Fatalf("unmarshal account %q: %v", string(raw), err)
+	}
+	return acct.Balance
+}
+
+func mustGetRebaseBalance(t testing.TB, col *Collection, id string) int64 {
+	t.Helper()
+	raw, err := col.Get([]byte(id))
+	if err != nil {
+		t.Fatalf("get %q: %v", id, err)
+	}
+	return decodeRebaseBalance(t, raw)
+}
+
+func openLegacyRebaseTestManager(t testing.TB, colName string) (*CollectionManager, *Collection) {
+	t.Helper()
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close legacy db: %v", err)
+		}
+	})
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() {
+		if err := mgr.Close(); err != nil {
+			t.Errorf("close legacy manager: %v", err)
+		}
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: colName}); err != nil {
+		t.Fatalf("create collection %q: %v", colName, err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("open collection %q: %v", colName, err)
+	}
+	return mgr, col
+}
+
+func TestTxnStageReadCommittedRebaseConcurrentHotKey(t *testing.T) {
+	const (
+		goroutines    = 32
+		itersPerG     = 2
+		transfersPerT = 128
+		delta         = int64(10)
+		initialBal    = int64(1000)
+	)
+	for _, tc := range []struct {
+		name         string
+		trackReadSet bool
+	}{
+		{name: "track_read_set_false", trackReadSet: false},
+		{name: "track_read_set_true", trackReadSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, mgr, accountsCol := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+				t.Fatalf("create transfers: %v", err)
+			}
+			transfersCol, err := mgr.OpenCollection("transfers")
+			if err != nil {
+				t.Fatalf("open transfers: %v", err)
+			}
+			elrMustSeedBalance(t, mgr, "accounts", "1", initialBal)
+
+			errConstraint := errors.New("balance below minimum")
+			var startBarrier sync.WaitGroup
+			startBarrier.Add(goroutines)
+			releaseStart := make(chan struct{})
+			var conflictCount atomic.Int64
+			var otherErrCount atomic.Int64
+			errCh := make(chan error, goroutines*itersPerG)
+
+			var wg sync.WaitGroup
+			wg.Add(goroutines)
+			for g := 0; g < goroutines; g++ {
+				go func(gid int) {
+					defer wg.Done()
+					startBarrier.Done()
+					<-releaseStart
+					for iter := 0; iter < itersPerG; iter++ {
+						tx, err := mgr.BeginTransaction(TransactionOptions{
+							Isolation:    IsolationReadCommitted,
+							TrackReadSet: tc.trackReadSet,
+						})
+						if err != nil {
+							otherErrCount.Add(1)
+							errCh <- fmt.Errorf("g%d iter%d begin: %w", gid, iter, err)
+							return
+						}
+						if tc.trackReadSet {
+							if _, err := tx.Get("accounts", []byte("1")); err != nil {
+								_ = tx.Abort()
+								otherErrCount.Add(1)
+								errCh <- fmt.Errorf("g%d iter%d get: %w", gid, iter, err)
+								return
+							}
+						}
+						matched, changed, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(delta, 0, errConstraint))
+						if err != nil || !matched || !changed {
+							_ = tx.Abort()
+							otherErrCount.Add(1)
+							errCh <- fmt.Errorf("g%d iter%d stage: matched=%v changed=%v err=%v", gid, iter, matched, changed, err)
+							return
+						}
+						for k := 0; k < transfersPerT; k++ {
+							tid := fmt.Sprintf("t-%02d-%02d-%04d", gid, iter, k)
+							if _, err := tx.Insert("transfers", []byte(tid), []byte(`{"amount":10}`)); err != nil {
+								_ = tx.Abort()
+								otherErrCount.Add(1)
+								errCh <- fmt.Errorf("g%d iter%d insert %s: %w", gid, iter, tid, err)
+								return
+							}
+						}
+						if err := tx.Commit(ctx); err != nil {
+							if errors.Is(err, ErrTxnConflict) {
+								conflictCount.Add(1)
+							} else {
+								otherErrCount.Add(1)
+							}
+							errCh <- fmt.Errorf("g%d iter%d commit: %w", gid, iter, err)
+							return
+						}
+					}
+				}(g)
+			}
+			startBarrier.Wait()
+			close(releaseStart)
+			wg.Wait()
+			close(errCh)
+
+			for err := range errCh {
+				t.Errorf("worker error: %v", err)
+			}
+			if got := conflictCount.Load(); got != 0 {
+				t.Fatalf("expected 0 ErrTxnConflict, got %d", got)
+			}
+			if got := otherErrCount.Load(); got != 0 {
+				t.Fatalf("expected 0 other errors, got %d", got)
+			}
+
+			wantBal := initialBal + int64(goroutines*itersPerG)*delta
+			if gotBal := mustGetRebaseBalance(t, accountsCol, "1"); gotBal != wantBal {
+				t.Fatalf("final balance = %d, want %d", gotBal, wantBal)
+			}
+
+			var transferCount int
+			if _, err := transfersCol.ScanDocumentsFunc(goroutines*itersPerG*transfersPerT+16, func(DocumentRecord) (bool, error) {
+				transferCount++
+				return true, nil
+			}); err != nil {
+				t.Fatalf("scan transfers: %v", err)
+			}
+			wantTransfers := goroutines * itersPerG * transfersPerT
+			if transferCount != wantTransfers {
+				t.Fatalf("persisted transfers = %d, want %d", transferCount, wantTransfers)
+			}
+
+			stats := mgr.ReadCommittedRebaseStats()
+			if stats.Staged != uint64(goroutines*itersPerG) {
+				t.Fatalf("stats.Staged = %d, want %d", stats.Staged, goroutines*itersPerG)
+			}
+			if stats.RebasedAtCommit == 0 {
+				t.Fatalf("expected RebasedAtCommit > 0, got %+v", stats)
+			}
+			if stats.RebaseRejected != 0 {
+				t.Fatalf("expected RebaseRejected == 0, got %+v", stats)
+			}
+		})
+	}
+}
+
+func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
+	errInsufficient := errors.New("insufficient funds")
+	errCheck := errors.New("check constraint violated")
+
+	t.Run("unsupported_isolation_and_guards", func(t *testing.T) {
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		var nilTx *Transaction
+		if _, _, err := nilTx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnClosed) {
+			t.Fatalf("nil tx err = %v, want ErrTxnClosed", err)
+		}
+
+		for _, iso := range []IsolationLevel{IsolationRepeatableRead, IsolationSerializable} {
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: iso})
+			if err != nil {
+				t.Fatalf("begin iso=%v: %v", iso, err)
+			}
+			matched, changed, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck))
+			if !errors.Is(err, ErrTxnRebaseUnsupported) || matched || changed {
+				_ = tx.Abort()
+				t.Fatalf("iso=%v: matched=%v changed=%v err=%v, want (false,false,ErrTxnRebaseUnsupported)", iso, matched, changed, err)
+			}
+			_ = tx.Abort()
+		}
+
+		roTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("begin ro: %v", err)
+		}
+		if _, _, err := roTx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnReadOnly) {
+			_ = roTx.Abort()
+			t.Fatalf("read-only err = %v, want ErrTxnReadOnly", err)
+		}
+		_ = roTx.Abort()
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin rc: %v", err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", nil, rebaseAddDelta(1, 0, errCheck)); err == nil {
+			_ = tx.Abort()
+			t.Fatalf("expected error for empty id")
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), nil); err == nil {
+			_ = tx.Abort()
+			t.Fatalf("expected error for nil rebase callback")
+		}
+		matched, changed, err := tx.StageReadCommittedRebase("accounts", []byte("missing"), rebaseAddDelta(1, 0, errCheck))
+		if err != nil || matched || changed {
+			_ = tx.Abort()
+			t.Fatalf("missing row: matched=%v changed=%v err=%v, want (false,false,nil)", matched, changed, err)
+		}
+		// Statement-time validation error must leave zero state mutation.
+		matched, changed, err = tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(-200, 0, errInsufficient))
+		if !errors.Is(err, errInsufficient) || !matched || changed {
+			_ = tx.Abort()
+			t.Fatalf("stmt err: matched=%v changed=%v err=%v, want (true,false,errInsufficient)", matched, changed, err)
+		}
+		if err := tx.Commit(context.Background()); err != nil {
+			t.Fatalf("commit after stmt err: %v", err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnClosed) {
+			t.Fatalf("closed tx err = %v, want ErrTxnClosed", err)
+		}
+	})
+
+	t.Run("noop_rebase_revalidates_constraint_at_commit", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 50)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched, changed, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(0, 20, errCheck))
+		if err != nil || !matched || changed {
+			_ = tx1.Abort()
+			t.Fatalf("stage noop: matched=%v changed=%v err=%v", matched, changed, err)
+		}
+
+		// Intervening tx drops balance below 20.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":10}`)); err != nil {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		if err := tx1.Commit(ctx); !errors.Is(err, errCheck) {
+			t.Fatalf("expected errCheck on noop rebase revalidation, got %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 10 {
+			t.Fatalf("balance = %d, want 10", got)
+		}
+	})
+
+	t.Run("chained_composition_and_non_rebase_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+		elrMustSeedBalance(t, mgr, "accounts", "2", 100)
+
+		// Chained +10 then +25 onto concurrent +50 => 185.
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx1.Get("accounts", []byte("1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decodeRebaseBalance(t, raw); got != 110 {
+			t.Fatalf("RYOW after first rebase = %d, want 110", got)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(25, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		raw, err = tx1.Get("accounts", []byte("1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decodeRebaseBalance(t, raw); got != 135 {
+			t.Fatalf("RYOW after second rebase = %d, want 135", got)
+		}
+
+		// Non-rebase Replace on key "2" after StageReadCommittedRebase must clear st.rebases["2"].
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("2"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := tx1.Replace("accounts", []byte("2"), []byte(`{"balance":999}`)); err != nil || !ok {
+			t.Fatalf("replace key 2: ok=%v err=%v", ok, err)
+		}
+
+		// Intervening commit modifies "1" (+50) and "2" (+1).
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":150}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("2"), []byte(`{"balance":101}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// tx1 must fail with ErrTxnConflict because key "2" reverted to non-rebase.
+		if err := tx1.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("expected ErrTxnConflict after non-rebase Replace cleared rebase, got %v", err)
+		}
+
+		// Retry with only chained rebase on "1": +10 then +25 onto 150 => 185.
+		tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx3.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx3.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(25, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		tx4, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx4.Replace("accounts", []byte("1"), []byte(`{"balance":200}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx4.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx3.Commit(ctx); err != nil {
+			t.Fatalf("chained rebase commit failed: %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 235 {
+			t.Fatalf("final balance = %d, want 235", got)
+		}
+	})
+
+	t.Run("savepoint_rollback_restores_rebases", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Savepoint sp0 before any write/rebase on accounts.
+		if err := tx1.Savepoint("sp0"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(500, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx1.RollbackToSavepoint("sp0"); err != nil {
+			t.Fatal(err)
+		}
+		// After rolling back to sp0, rebase on "1" should be completely gone.
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx1.Savepoint("sp1"); err != nil {
+			t.Fatal(err)
+		}
+		// Second rebase after sp1, then rollback to sp1.
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(777, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx1.RollbackToSavepoint("sp1"); err != nil {
+			t.Fatal(err)
+		}
+		// Also test non-rebase overwrite after sp1 rolled back.
+		if _, err := tx1.Replace("accounts", []byte("1"), []byte(`{"balance":9999}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx1.RollbackToSavepoint("sp1"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Intervening write +40 => 140.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":140}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// tx1 must still rebase (+10 only!) onto 140 => 150.
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit after savepoint rollback failed: %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 150 {
+			t.Fatalf("balance = %d, want 150", got)
+		}
+	})
+
+	t.Run("concurrent_delete_returns_conflict", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+			t.Fatal(err)
+		}
+		transfersCol, err := mgr.OpenCollection("transfers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx1.Insert("transfers", []byte("t1"), []byte(`{"amount":10}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := tx2.Delete("accounts", []byte("1")); err != nil || !ok {
+			t.Fatalf("delete: ok=%v err=%v", ok, err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := tx1.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("expected ErrTxnConflict on concurrent DELETE, got %v", err)
+		}
+		if doc, err := transfersCol.Get([]byte("t1")); err != nil || doc != nil {
+			t.Fatalf("expected zero partial transfer t1, got doc=%q err=%v", doc, err)
+		}
+		if stats := mgr.ReadCommittedRebaseStats(); stats.RebaseRejected != 1 {
+			t.Fatalf("RebaseRejected = %d, want 1", stats.RebaseRejected)
+		}
+	})
+
+	t.Run("constraint_error_aborts_and_awaits_elr_ticket", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+			t.Fatal(err)
+		}
+		transfersCol, err := mgr.OpenCollection("transfers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx2.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(-80, 0, errInsufficient)); err != nil {
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx2.Insert("transfers", []byte("t-abort"), []byte(`{"amount":80}`)); err != nil {
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+
+		// Pause tx1's fdatasync via durabilitycut hook so tx1 installs logically
+		// via ELR and holds an un-synced WAL ticket.
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var enteredOnce sync.Once
+		undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+			if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+				enteredOnce.Do(func() {
+					close(syncEntered)
+					<-releaseSync
+				})
+			}
+			return nil
+		})
+		t.Cleanup(undo)
+
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseSync) }) }
+		t.Cleanup(release)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx1.Replace("accounts", []byte("1"), []byte(`{"balance":50}`)); err != nil {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		tx1Done := make(chan error, 1)
+		go func() { tx1Done <- tx1.Commit(ctx) }()
+
+		select {
+		case <-syncEntered:
+		case err := <-tx1Done:
+			release()
+			_ = tx2.Abort()
+			t.Fatalf("tx1 exited before fdatasync pause: %v", err)
+		case <-time.After(5 * time.Second):
+			release()
+			_ = tx2.Abort()
+			t.Fatalf("timed out waiting for tx1 fdatasync pause")
+		}
+
+		elrWaitEntered := make(chan struct{})
+		tx2.testBeforeELRWait = func() { close(elrWaitEntered) }
+
+		tx2Done := make(chan error, 1)
+		go func() { tx2Done <- tx2.Commit(ctx) }()
+
+		select {
+		case <-elrWaitEntered:
+		case got := <-tx2Done:
+			release()
+			t.Fatalf("tx2 returned before waiting on predecessor elrDepTicket: %v", got)
+		case <-time.After(5 * time.Second):
+			release()
+			t.Fatalf("timed out waiting for tx2 to enter elrDepTicket wait")
+		}
+
+		// tx2 MUST remain blocked until tx1's fdatasync completes.
+		select {
+		case got := <-tx2Done:
+			release()
+			t.Fatalf("tx2 returned rejection before tx1 fdatasync finished: %v", got)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		release()
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("tx1 commit failed: %v", err)
+		}
+		select {
+		case got := <-tx2Done:
+			if !errors.Is(got, errInsufficient) {
+				t.Fatalf("tx2 commit = %v, want errInsufficient", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("tx2 did not unblock after tx1 fdatasync finished")
+		}
+
+		if got := mustGetRebaseBalance(t, col, "1"); got != 50 {
+			t.Fatalf("balance = %d, want 50", got)
+		}
+		if doc, err := transfersCol.Get([]byte("t-abort")); err != nil || doc != nil {
+			t.Fatalf("expected zero partial transfer t-abort, got doc=%q err=%v", doc, err)
+		}
+		if stats := mgr.ReadCommittedRebaseStats(); stats.RebaseRejected != 1 {
+			t.Fatalf("RebaseRejected = %d, want 1", stats.RebaseRejected)
+		}
+	})
+
+	t.Run("mutual_exclusion_with_row_lock_and_ctx_cancel", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+		elrMustSeedBalance(t, mgr, "accounts", "2", 100)
+
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := holder.LockKey(ctx, "accounts", []byte("2"), RowLockModeUpdate, false, false)
+		if err != nil || !ok {
+			_ = holder.Abort()
+			t.Fatalf("holder lock: ok=%v err=%v", ok, err)
+		}
+
+		// Cancel while waiting on "2" after already acquiring "1"; lock on "1" must be rolled back.
+		txCancel, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := txCancel.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(5, 0, errCheck)); err != nil {
+			_ = holder.Abort()
+			_ = txCancel.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := txCancel.StageReadCommittedRebase("accounts", []byte("2"), rebaseAddDelta(5, 0, errCheck)); err != nil {
+			_ = holder.Abort()
+			_ = txCancel.Abort()
+			t.Fatal(err)
+		}
+		cctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		if err := txCancel.Commit(cctx); !errors.Is(err, context.DeadlineExceeded) {
+			_ = holder.Abort()
+			t.Fatalf("expected DeadlineExceeded waiting on FOR UPDATE holder, got %v", err)
+		}
+
+		// Key "1" must now be unlocked immediately.
+		probe, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		if ok, err := probe.LockKey(ctx, "accounts", []byte("1"), RowLockModeUpdate, true, false); err != nil || !ok {
+			_ = probe.Abort()
+			_ = holder.Abort()
+			t.Fatalf("key 1 leaked lock after partial acquire rollback: ok=%v err=%v", ok, err)
+		}
+		_ = probe.Abort()
+
+		// Now verify a rebase commit waits for holder to commit, then rebases onto holder's update.
+		txWait, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := txWait.StageReadCommittedRebase("accounts", []byte("2"), rebaseAddDelta(15, 0, errCheck)); err != nil {
+			_ = holder.Abort()
+			_ = txWait.Abort()
+			t.Fatal(err)
+		}
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- txWait.Commit(ctx) }()
+
+		select {
+		case got := <-waitDone:
+			_ = holder.Abort()
+			t.Fatalf("rebase commit bypassed active RowLockModeUpdate holder: %v", got)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		if _, err := holder.Replace("accounts", []byte("2"), []byte(`{"balance":200}`)); err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		if err := holder.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-waitDone:
+			if got != nil {
+				t.Fatalf("waiting rebase commit failed: %v", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("waiting rebase commit did not unblock")
+		}
+		if got := mustGetRebaseBalance(t, col, "2"); got != 215 {
+			t.Fatalf("balance = %d, want 215", got)
+		}
+	})
+
+	t.Run("lazy_slot_ch_wait_on_in_flight_key", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		// Simulate an in-flight writer with an unallocated slot.ch.
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		slot := &txnInFlightSlot{}
+		mgr.txnCommitMu.Lock()
+		if mgr.txnInFlightKeys == nil {
+			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
+		}
+		mgr.txnInFlightKeys[key] = slot
+		mgr.txnInFlightCount++
+		mgr.txnCommitInFlight.Store(true)
+		mgr.txnCommitMu.Unlock()
+
+		done := make(chan error, 1)
+		go func() { done <- tx1.Commit(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			mgr.txnCommitMu.Lock()
+			allocated := slot.ch != nil
+			mgr.txnCommitMu.Unlock()
+			if allocated {
+				break
+			}
+			if time.Now().After(deadline) {
+				mgr.txnCommitMu.Lock()
+				delete(mgr.txnInFlightKeys, key)
+				if slot.ch != nil {
+					close(slot.ch)
+					slot.ch = nil
+				}
+				mgr.txnInFlightCount--
+				mgr.txnCommitInFlight.Store(false)
+				mgr.txnCommitMu.Unlock()
+				t.Fatalf("timed out waiting for lazy slot.ch allocation")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		select {
+		case got := <-done:
+			t.Fatalf("rebase commit returned while in-flight slot was active: %v", got)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		mgr.txnCommitMu.Lock()
+		delete(mgr.txnInFlightKeys, key)
+		ch := slot.ch
+		slot.ch = nil
+		mgr.txnInFlightCount--
+		mgr.txnCommitInFlight.Store(false)
+		mgr.txnCommitMu.Unlock()
+		close(ch)
+
+		select {
+		case got := <-done:
+			if got != nil {
+				t.Fatalf("rebase commit failed after slot closed: %v", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("rebase commit did not unblock after slot.ch closed")
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 110 {
+			t.Fatalf("balance = %d, want 110", got)
+		}
+	})
+
+	t.Run("projected_refusal_retry_nondestructive", func(t *testing.T) {
+		ctx := context.Background()
+		opts := treedb.OptionsForBenchmark(treedb.ProfileCommandWALRelaxed, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		opts.COWMemtableLimits.MaxGenerationBytes = 1536 << 10 // 1.5 MiB
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.MaxWALBytes = -1
+		opts.BackgroundIndexVacuumInterval = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = owner.Close() })
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(backend)
+		t.Cleanup(func() { _ = mgr.Close() })
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "accounts"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+			t.Fatal(err)
+		}
+		accountsCol, err := mgr.OpenCollection("accounts")
+		if err != nil {
+			t.Fatal(err)
+		}
+		transfersCol, err := mgr.OpenCollection("transfers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		// Seed transfers below the advisory watermark (~1.125 MiB) so the next
+		// ~1000-row tx (~460 KiB composite WAL command, below the 768 KiB cap)
+		// projects past MaxGenerationBytes (1.5 MiB) and triggers projectedRefusal.
+		padDoc := fmt.Sprintf(`{"pad":"%s"}`, bytes.Repeat([]byte("a"), 440))
+		const seedRows = 1800
+		seedIDs := make([][]byte, seedRows)
+		seedDocs := make([][]byte, seedRows)
+		for i := range seedIDs {
+			seedIDs[i] = []byte(fmt.Sprintf("s-%09d", i))
+			seedDocs[i] = []byte(padDoc)
+		}
+		if _, err := transfersCol.InsertBatch(seedIDs, seedDocs); err != nil {
+			t.Fatalf("seed batch: %v", err)
+		}
+		beforeStats := owner.Stats()
+
+		const txRows = 1000
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		for i := 0; i < txRows; i++ {
+			id := []byte(fmt.Sprintf("n-%09d", i))
+			if _, err := tx.Insert("transfers", id, []byte(padDoc)); err != nil {
+				_ = tx.Abort()
+				t.Fatal(err)
+			}
+		}
+
+		// Intervening commit bumps account "1" from 100 -> 150.
+		other, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if _, err := other.Replace("accounts", []byte("1"), []byte(`{"balance":150}`)); err != nil {
+			_ = other.Abort()
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if err := other.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit across projectedRefusal retry failed: %v", err)
+		}
+		afterStats := owner.Stats()
+		t.Logf("projected_refusal stats: rollovers %s -> %s, refusals %s -> %s",
+			beforeStats["treedb.cache.cow.rollovers_total"], afterStats["treedb.cache.cow.rollovers_total"],
+			beforeStats["treedb.cache.cow.native_projected_refusals_total"], afterStats["treedb.cache.cow.native_projected_refusals_total"])
+		if afterStats["treedb.cache.cow.native_projected_refusals_total"] == beforeStats["treedb.cache.cow.native_projected_refusals_total"] {
+			t.Fatalf("expected projected refusal counter to advance, stayed at %s", afterStats["treedb.cache.cow.native_projected_refusals_total"])
+		}
+		if got := mustGetRebaseBalance(t, accountsCol, "1"); got != 160 {
+			t.Fatalf("balance after retry = %d, want 160", got)
+		}
+		if got, err := transfersCol.Get([]byte(fmt.Sprintf("n-%09d", txRows-1))); err != nil || len(got) == 0 {
+			t.Fatalf("missing last inserted transfer after retry: err=%v", err)
+		}
+		if stats := mgr.ReadCommittedRebaseStats(); stats.RebasedAtCommit == 0 {
+			t.Fatalf("expected RebasedAtCommit > 0, got %+v", stats)
+		}
+	})
+
+	t.Run("legacy_manager_parity", func(t *testing.T) {
+		ctx := context.Background()
+		mgr, col := openLegacyRebaseTestManager(t, "accounts")
+		if _, err := col.Insert([]byte("1"), []byte(`{"balance":100}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":140}`)); err != nil {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("legacy rebase commit failed: %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 150 {
+			t.Fatalf("legacy balance = %d, want 150", got)
+		}
+
+		// Legacy noop rebase CHECK revalidation failure.
+		txNoop, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := txNoop.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(0, 120, errCheck)); err != nil {
+			_ = txNoop.Abort()
+			t.Fatal(err)
+		}
+		if _, err := col.Replace([]byte("1"), []byte(`{"balance":50}`)); err != nil {
+			_ = txNoop.Abort()
+			t.Fatal(err)
+		}
+		if err := txNoop.Commit(ctx); !errors.Is(err, errCheck) {
+			t.Fatalf("legacy noop check err = %v, want errCheck", err)
+		}
+
+		// Legacy concurrent DELETE -> ErrTxnConflict.
+		txDel, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := txDel.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(5, 0, errCheck)); err != nil {
+			_ = txDel.Abort()
+			t.Fatal(err)
+		}
+		if err := col.Delete([]byte("1")); err != nil {
+			_ = txDel.Abort()
+			t.Fatalf("legacy delete: %v", err)
+		}
+		if err := txDel.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("legacy concurrent delete err = %v, want ErrTxnConflict", err)
+		}
+	})
+}
+
+func BenchmarkTxnReadCommittedHotKeyRebaseVsPessimisticLock(b *testing.B) {
+	const (
+		goroutines    = 16
+		transfersPerT = 256
+		delta         = int64(10)
+	)
+	errCheck := errors.New("balance below minimum")
+
+	runMode := func(b *testing.B, useRebase bool) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(b, b.TempDir(), "accounts", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+			b.Fatal(err)
+		}
+		elrMustSeedBalance(b, mgr, "accounts", "1", 1000)
+
+		var nextSeq atomic.Int64
+		var failed atomic.Bool
+		transferDoc := []byte(`{"from":1,"to":2,"amount":10}`)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		start := time.Now()
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for g := 0; g < goroutines; g++ {
+			go func() {
+				defer wg.Done()
+				for {
+					seq := nextSeq.Add(1)
+					if seq > int64(b.N) || failed.Load() {
+						return
+					}
+					tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+					if err != nil {
+						failed.Store(true)
+						b.Errorf("begin: %v", err)
+						return
+					}
+					if useRebase {
+						if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(delta, 0, errCheck)); err != nil {
+							_ = tx.Abort()
+							failed.Store(true)
+							b.Errorf("stage rebase: %v", err)
+							return
+						}
+					} else {
+						ok, _, _, _, err := tx.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false)
+						if err != nil || !ok {
+							_ = tx.Abort()
+							failed.Store(true)
+							b.Errorf("lock: ok=%v err=%v", ok, err)
+							return
+						}
+						if _, _, err := tx.Update("accounts", []byte("1"), rebaseAddDelta(delta, 0, errCheck)); err != nil {
+							_ = tx.Abort()
+							failed.Store(true)
+							b.Errorf("update: %v", err)
+							return
+						}
+					}
+					for i := 0; i < transfersPerT; i++ {
+						tid := fmt.Sprintf("tr-%012d-%04d", seq, i)
+						if _, err := tx.Insert("transfers", []byte(tid), transferDoc); err != nil {
+							_ = tx.Abort()
+							failed.Store(true)
+							b.Errorf("insert: %v", err)
+							return
+						}
+					}
+					if err := tx.Commit(ctx); err != nil {
+						failed.Store(true)
+						b.Errorf("commit: %v", err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		b.StopTimer()
+		if elapsed > 0 {
+			b.ReportMetric(float64(b.N)/elapsed.Seconds(), "tx/s")
+		}
+		if useRebase {
+			stats := mgr.ReadCommittedRebaseStats()
+			b.ReportMetric(float64(stats.RebasedAtCommit), "rebased")
+			b.ReportMetric(float64(stats.FastPathUnchanged), "fastpath")
+		}
+	}
+
+	b.Run("pessimistic_lock_stmt1", func(b *testing.B) {
+		runMode(b, false)
+	})
+	b.Run("commit_time_rebase", func(b *testing.B) {
+		runMode(b, true)
+	})
+}

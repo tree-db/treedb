@@ -7145,6 +7145,57 @@ func (db *DB) publishValueLogSetNoRefresh() error {
 	return nil
 }
 
+// MarkValueLogZombies marks multiple value-log segments as zombies in a single
+// valueLogGC / reachability-scan pass, returning per-ID errors (nil when marked
+// or already tracked as a zombie).
+func (db *DB) MarkValueLogZombies(ctx context.Context, ids []uint32) (map[uint32]error, error) {
+	if db == nil || db.valueLogManager == nil {
+		return nil, fmt.Errorf("value log manager unavailable")
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) == 1 {
+		id := ids[0]
+		err := db.MarkValueLogZombie(id)
+		return map[uint32]error{id: err}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	outcomes := make(map[uint32]error, len(ids))
+	_, err := db.valueLogGC(ctx, ValueLogGCOptions{
+		ObservedSourceFileIDs:            ids,
+		ObservedSourceAssumeUnreferenced: true,
+		ObservedSourceReclaimActive:      true,
+		observedSourceMissingIsError:     false,
+		observedSourceOutcomeOut:         outcomes,
+	}, true)
+	if err != nil {
+		if errors.Is(err, ErrRecoverableRootSetStale) {
+			return nil, errors.Join(ErrValueLogZombieDeferred, err)
+		}
+		return nil, err
+	}
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if idErr, ok := outcomes[id]; ok {
+			if errors.Is(idErr, valuelog.ErrFileNotFound) && db.valueLogManager.IsTrackedZombie(id) {
+				outcomes[id] = nil
+			}
+			continue
+		}
+		if db.valueLogManager.IsTrackedZombie(id) {
+			outcomes[id] = nil
+		} else {
+			outcomes[id] = fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
+		}
+	}
+	return outcomes, nil
+}
+
 // MarkValueLogZombie marks a value-log segment as zombie so it can be removed
 // once all snapshots release it.
 func (db *DB) MarkValueLogZombie(id uint32) error {

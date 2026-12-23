@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -129,5 +130,99 @@ func TestRetainedPrunePreservesBackendTrackedZombieUntilLastSnapshot(t *testing.
 	stats, ran := database.runRetainedValueLogPruneInline(true, map[uint32]struct{}{fileID: {}})
 	if !ran || stats.ScanError || database.valueLogRetained(path) {
 		t.Fatalf("completed retirement left cached retention: ran=%t stats=%+v", ran, stats)
+	}
+}
+
+type recordingBatchZombieBackend struct {
+	*MockBackend
+	singleCalls int
+	batchCalls  int
+	lastIDs     []uint32
+	outcomes    map[uint32]error
+}
+
+func (b *recordingBatchZombieBackend) MarkValueLogZombie(id uint32) error {
+	b.singleCalls++
+	return b.outcomes[id]
+}
+
+func (b *recordingBatchZombieBackend) MarkValueLogZombies(_ context.Context, ids []uint32) (map[uint32]error, error) {
+	b.batchCalls++
+	b.lastIDs = append([]uint32(nil), ids...)
+	out := make(map[uint32]error, len(ids))
+	for _, id := range ids {
+		out[id] = b.outcomes[id]
+	}
+	return out, nil
+}
+
+func TestRetainedPrune_ObservedSourceFastPathBatchesMarkValueLogZombies(t *testing.T) {
+	dir := t.TempDir()
+	mock := NewMockBackend()
+	backend := &recordingBatchZombieBackend{
+		MockBackend: mock,
+		outcomes:    make(map[uint32]error),
+	}
+	database, err := Open(dir, backend, Options{
+		DisableWAL: true, RelaxedSync: true, AllowUnsafe: true,
+		FlushThreshold: 256 << 20, MemtableShards: 1, JournalLanes: 1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	var paths [3]string
+	var ids [3]uint32
+	observed := make(map[uint32]struct{}, 3)
+	for i := 0; i < 3; i++ {
+		id, err := valuelog.EncodeFileID(0, uint32(200+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = id
+		paths[i] = filepath.Join(database.valueLogDir, valueLogName(0, 200+i))
+		w, err := valuelog.NewWriter(paths[i], id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Append(0, nil, uint64(i+1), bytes.Repeat([]byte("z"), 128)); err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		database.markValueLogRetain(paths[i])
+		seedRetainedPrunePressure(database, paths[i], 128)
+		observed[id] = struct{}{}
+	}
+	// 0: marked ok, 1: deferred, 2: missing orphan (removed)
+	backend.outcomes[ids[0]] = nil
+	backend.outcomes[ids[1]] = backenddb.ErrValueLogZombieDeferred
+	backend.outcomes[ids[2]] = valuelog.ErrFileNotFound
+
+	stats, ran := database.runRetainedValueLogPruneInline(true, observed)
+	if !ran || stats.ScanError {
+		t.Fatalf("unexpected prune result: ran=%t stats=%+v", ran, stats)
+	}
+	if backend.batchCalls != 1 {
+		t.Fatalf("batchCalls=%d want 1", backend.batchCalls)
+	}
+	if backend.singleCalls != 0 {
+		t.Fatalf("singleCalls=%d want 0 (expected batch path)", backend.singleCalls)
+	}
+	if len(backend.lastIDs) != 3 {
+		t.Fatalf("lastIDs=%v want 3 IDs", backend.lastIDs)
+	}
+	if stats.ObservedSourceZombieMarkedSegments != 1 {
+		t.Fatalf("ObservedSourceZombieMarkedSegments=%d want 1 (stats=%+v)", stats.ObservedSourceZombieMarkedSegments, stats)
+	}
+	if stats.ObservedSourceRemovedSegments != 1 {
+		t.Fatalf("ObservedSourceRemovedSegments=%d want 1 (stats=%+v)", stats.ObservedSourceRemovedSegments, stats)
+	}
+	if !database.valueLogRetained(paths[1]) {
+		t.Fatalf("expected deferred segment %s to remain retained", paths[1])
 	}
 }

@@ -88,6 +88,11 @@ type ValueLogGCOptions struct {
 	// missing-manager signal without changing rewrite cleanup's documented
 	// best-effort treatment of already-retired observed IDs.
 	observedSourceMissingIsError bool
+	// observedSourceOutcomeOut optionally records per-ID status for
+	// observed-only MarkValueLogZombies calls (nil = eligible/marked,
+	// ErrFileNotFound = missing from manager, ErrValueLogZombieDeferred =
+	// referenced/active/protected/remote).
+	observedSourceOutcomeOut map[uint32]error
 }
 
 // ValueLogGCStats summarizes value-log GC work.
@@ -710,11 +715,17 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					// retained path that the manager no longer tracks.
 					return stats, fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
 				}
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
+				}
 				continue
 			}
 			if f != nil && f.IsRemote() {
 				stats.RemoteImmutableSkippedSegments++
 				stats.RemoteImmutableSkippedBytes += fileSize(f)
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d remote=1", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 			size := fileSize(f)
@@ -731,6 +742,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
 					*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
 				}
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=1 active=0 protected=0", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 			if opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
@@ -746,6 +760,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.ObservedSourceBytesProtected += size
 				stats.ObservedSourceSegmentsProtectedOther++
 				stats.ObservedSourceBytesProtectedOther += size
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 			if _, ok := keptIDs[id]; ok && !opts.ObservedSourceReclaimActive {
@@ -753,6 +770,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.BytesActive += size
 				stats.ObservedSourceSegmentsActive++
 				stats.ObservedSourceBytesActive += size
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=1 protected=0", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 			_, inUseProtected := protectedInUsePaths[f.Path]
@@ -779,6 +799,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					stats.ObservedSourceSegmentsProtectedRetained++
 					stats.ObservedSourceBytesProtectedRetained += size
 				}
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 			if _, ok := protectedPaths[f.Path]; ok {
@@ -790,6 +813,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.ObservedSourceBytesProtected += size
 				stats.ObservedSourceSegmentsProtectedOther++
 				stats.ObservedSourceBytesProtectedOther += size
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+				}
 				continue
 			}
 
@@ -804,6 +830,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.ObservedSourceSegmentsPending++
 				stats.ObservedSourceBytesPending += size
 				continue
+			}
+			if opts.observedSourceOutcomeOut != nil {
+				opts.observedSourceOutcomeOut[id] = nil
 			}
 			candidates[id] = candidate{path: f.Path, size: size, observed: true}
 		}

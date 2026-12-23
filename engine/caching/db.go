@@ -45188,6 +45188,53 @@ func (b *Batch) batchArenaBorrowAdmission() (stableViewValueLeaseBytes int64, al
 	return stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow
 }
 
+const (
+	cowWritePressureMaxJoins   = 8
+	cowWritePressureBackoffMin = time.Millisecond
+	cowWritePressureBackoffMax = 16 * time.Millisecond
+)
+
+func cowWritePressureMadeProgress(beforeStats, afterStats memtable.COWStats, beforeHandoffs, afterHandoffs uint64, beforeSealed, afterSealed rootpublication.LogicalFrontiers) bool {
+	if afterStats.TotalBytes < beforeStats.TotalBytes ||
+		afterStats.RetiredBytes < beforeStats.RetiredBytes ||
+		afterStats.ReservedBytes < beforeStats.ReservedBytes ||
+		afterStats.HistoryBytes < beforeStats.HistoryBytes ||
+		afterStats.Sources < beforeStats.Sources ||
+		afterStats.Generations < beforeStats.Generations {
+		return true
+	}
+	// When a live reader is pinning capacity, only actual budget/source
+	// reclamation counts as progress; flushing to disk without releasing
+	// memory or source slots must fail fast instead of looping.
+	if afterStats.Views > 0 {
+		return false
+	}
+	if afterHandoffs > beforeHandoffs {
+		return true
+	}
+	return afterSealed.S.LogicalSequence > beforeSealed.S.LogicalSequence ||
+		afterSealed.S.CanonicalLSN > beforeSealed.S.CanonicalLSN
+}
+
+func (c *cowCache) hasReclaimableWork() bool {
+	if c == nil {
+		return false
+	}
+	c.cutMu.Lock()
+	hasFrozen := c.cut != nil && len(c.cut.frozen) > 0
+	c.cutMu.Unlock()
+	if hasFrozen {
+		return true
+	}
+	if c.ownerDB != nil && c.ownerDB.maintenanceActive.Load() {
+		return true
+	}
+	c.semanticMu.Lock()
+	semanticActive := c.semanticRunning || c.semanticHead != nil
+	c.semanticMu.Unlock()
+	return semanticActive
+}
+
 func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), releaseCallbackLeaseOnUnwind bool) error {
 	var (
 		cowPrechecked      bool
@@ -45244,7 +45291,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			}
 		}()
 
-		pressureJoined := false
+		pressureJoins := 0
+		var (
+			lastPressureStats    memtable.COWStats
+			lastPressureHandoffs uint64
+			lastPressureSealed   rootpublication.LogicalFrontiers
+		)
 		pressureRolloverUsed := false
 		for {
 			b.db.cow.writerMu.Lock()
@@ -45253,23 +45305,53 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				pressureRolloverUsed = true
 			}
 			if pressure {
+				statsNow := b.db.cow.budget.Stats()
+				handoffsNow := b.db.cow.handoffs.Load()
+				var sealedNow rootpublication.LogicalFrontiers
+				if b.db.cow.prefix != nil {
+					sealedNow = b.db.cow.prefix.LogicalFrontiers()
+				}
 				b.db.cow.writerMu.Unlock()
 				unlockWriteMu()
 				if b.cowState.guard != nil {
 					b.cowState.guard.Release()
 					b.cowState.guard = nil
 				}
-				if pressureJoined {
-					return memtable.ErrCOWCapacity
+				if pressureJoins > 0 {
+					madeProgress := cowWritePressureMadeProgress(lastPressureStats, statsNow, lastPressureHandoffs, handoffsNow, lastPressureSealed, sealedNow)
+					reclaimableDrain := !madeProgress && statsNow.Views == 0 && b.db.cow.hasReclaimableWork()
+					if pressureJoins >= cowWritePressureMaxJoins || (!madeProgress && !reclaimableDrain) {
+						return memtable.ErrCOWCapacity
+					}
+					if madeProgress {
+						pressureRolloverUsed = false
+					} else {
+						backoff := cowWritePressureBackoffMin << min(pressureJoins-1, 4)
+						if backoff > cowWritePressureBackoffMax {
+							backoff = cowWritePressureBackoffMax
+						}
+						time.Sleep(backoff)
+						if b.db.closing.Load() {
+							return backenddb.ErrClosed
+						}
+					}
 				}
 				// The command still owns only staged input and an unassigned
 				// accepted ticket. Join the same original covered-prefix handoff
 				// outside ALL foreground gates; it needs writerMu to install.
-				// Retained readers may prevent reclamation: retry admission once,
-				// never the producer, revision assignment, WAL append or publish.
-				pressureJoined = true
+				// Retained readers may prevent reclamation: fail fast when live
+				// views pin capacity with zero progress, otherwise retry boundedly
+				// while checkpoints/background flushes drain, never retrying the
+				// producer, revision assignment, WAL append or publish.
+				lastPressureStats = statsNow
+				lastPressureHandoffs = handoffsNow
+				lastPressureSealed = sealedNow
+				pressureJoins++
 				if err := b.db.Checkpoint(); err != nil {
 					return err
+				}
+				if b.db.closing.Load() {
+					return backenddb.ErrClosed
 				}
 				if err := b.db.beginDirectWriteWithCOWRefreshWait(b.rawTxnPairAdmission() != nil); err != nil {
 					return err

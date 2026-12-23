@@ -421,14 +421,45 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		return CountResult{Count: count, Covering: true}, nil
 	}
 
-	// Covering index fast path (disabled when RLS is enforced because covering
-	// index entries do not evaluate document-level RLS policies).
+	// Covering index fast path. When RLS is enforced with a simple single-tenant
+	// policy (no ReadPredicate/ReadFilter), inject the exact tenant equality
+	// predicate into the planned covering count so single-field tenant indexes
+	// serve COUNT without reading primary row documents.
 	meta := c.currentMeta()
 	if columnStoreOmitPrimaryKeyIndex(meta) {
 		return CountResult{}, ErrPrimaryKeyIndexOmitted
 	}
-	if !rlsEnforce {
-		if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+	covFilter := filter
+	canTryCovering := !rlsEnforce
+	if rlsEnforce && rlsPolicy.ReadPredicate == nil && rlsPolicy.ReadFilter == nil {
+		rowSchemaStrict := meta.Options.RowSchema != nil
+		colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
+		if (rowSchemaStrict || colOnly) && !filter.hasLogicalCombinators() {
+			if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 {
+				tenantField := rlsPolicy.EffectiveTenantField()
+				covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)
+				covPreds = append(covPreds, filter.Predicates...)
+				covPreds = append(covPreds, FieldPredicate{
+					Field: tenantField,
+					Op:    FilterOpEq,
+					Value: FieldString(tids[0]),
+				})
+				covFilter = filter
+				covFilter.Predicates = covPreds
+				canTryCovering = true
+			}
+		}
+	}
+	if canTryCovering {
+		covLimit := opts.Limit
+		if covLimit < 0 {
+			covLimit = 0
+		}
+		covMaxScan := maxScan
+		if covMaxScan < 0 {
+			covMaxScan = 0
+		}
+		if req, empty, ok := planCoveringCountQuery(meta, covFilter, covLimit, covMaxScan); ok {
 			if empty {
 				return CountResult{Count: 0, Covering: true}, nil
 			}

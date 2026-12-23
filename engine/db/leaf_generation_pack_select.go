@@ -772,8 +772,9 @@ func betterLeafGenerationPackSelectionEntry(arena leafGenerationPackStateArena, 
 }
 
 func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int, rejectedOversizeActionable bool, rejected leafGenerationPackSelectionThresholdRejections) (LeafGenerationPackSelection, error) {
+	var out LeafGenerationPackSelection
+	hasCodecUpgrade := false
 	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 {
-		var out LeafGenerationPackSelection
 		for _, gen := range plan.Candidates {
 			if !gen.CodecUpgradeEligible {
 				continue
@@ -786,13 +787,48 @@ func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafG
 				continue
 			}
 			appendLeafGenerationPackSelection(&out, gen)
+			hasCodecUpgrade = true
 		}
-		finalizeOpts := opts
 		if len(out.GenerationIDs) > 0 {
+			finalizeOpts := opts
 			finalizeOpts.Force = true
+			return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 		}
-		return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 	}
+	// Mirror greedy allowSingleOversize fallback for bounded MaxOne/DP paths so
+	// autonomous CompactStorageFull cannot permanently strand an actionable
+	// oversize generation (e.g. 547-1107 MiB under a 256 MiB copy budget).
+	if opts.allowSingleOversize && opts.MaxBytesToCopy > 0 {
+		var bestOversize *LeafGenerationPlanGeneration
+		bestIsCodecUpgrade := false
+		for i := range plan.Candidates {
+			gen := plan.Candidates[i]
+			if gen.BytesToCopy <= opts.MaxBytesToCopy {
+				continue
+			}
+			isCodecUpgrade := opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible
+			if !isCodecUpgrade {
+				if ok, _ := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts); !ok {
+					continue
+				}
+			}
+			if bestOversize == nil || betterLeafGenerationPackSelectionMetrics(gen.BytesDead, gen.BytesToCopy, bestOversize.BytesDead, bestOversize.BytesToCopy) {
+				cand := gen
+				bestOversize = &cand
+				bestIsCodecUpgrade = isCodecUpgrade
+			}
+		}
+		if bestOversize != nil {
+			appendLeafGenerationPackSelection(&out, *bestOversize)
+			rejectedOversizeActionable = false
+			finalizeOpts := opts
+			if bestIsCodecUpgrade {
+				finalizeOpts.Force = true
+			}
+			return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
+		}
+	}
+	_ = hasCodecUpgrade
 	return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
 }
 

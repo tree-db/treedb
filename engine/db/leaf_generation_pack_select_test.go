@@ -86,6 +86,46 @@ func TestSelectLeafGenerationPackCandidates_SelectsSingleOversizeActionableWhenN
 	}
 }
 
+func TestSelectLeafGenerationPackCandidates_BoundedSelectsSingleOversizeActionableWhenNothingFits(t *testing.T) {
+	plan := LeafGenerationPlan{
+		Admission: leafGenerationPlanAdmissionEligible,
+		Candidates: []LeafGenerationPlanGeneration{
+			{GenerationID: 42, BytesTotal: 1000, BytesDead: 500, BytesLive: 500, BytesToCopy: 500},
+			{GenerationID: 43, BytesTotal: 1200, BytesDead: 700, BytesLive: 500, BytesToCopy: 500},
+		},
+	}
+	for _, tc := range []struct {
+		name    string
+		maxGens int
+	}{
+		{name: "maxGens=1", maxGens: 1},
+		{name: "maxGens=2", maxGens: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+				MaxGenerations:             tc.maxGens,
+				MaxBytesToCopy:             256,
+				MinReclaimPerByteCopiedPPM: 100_000,
+				allowSingleOversize:        true,
+			})
+			if err != nil {
+				t.Fatalf("SelectLeafGenerationPackCandidates(allowSingleOversize=true): %v", err)
+			}
+			if got, want := selected.GenerationIDs, []uint64{43}; len(got) != len(want) || got[0] != want[0] {
+				t.Fatalf("GenerationIDs=%v, want %v", got, want)
+			}
+			if _, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+				MaxGenerations:             tc.maxGens,
+				MaxBytesToCopy:             256,
+				MinReclaimPerByteCopiedPPM: 100_000,
+				allowSingleOversize:        false,
+			}); err == nil {
+				t.Fatalf("expected error when allowSingleOversize=false")
+			}
+		})
+	}
+}
+
 func TestSelectLeafGenerationPackCandidates_StopsBeforeLowYieldCandidate(t *testing.T) {
 	plan := LeafGenerationPlan{
 		Admission: leafGenerationPlanAdmissionEligible,

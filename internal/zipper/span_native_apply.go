@@ -754,6 +754,12 @@ func (g *spanNativeLeafLogOutputGate) persistLeafPageBatchDataToLog(z *Zipper, l
 	return out, err
 }
 
+// spanNativeMinOpBytesForPerWorkerLeafLogLane gates per-worker leaf-log lane
+// fan-out on substantial op payload bytes so scattered small flushes do not
+// mint one tiny sealed generation per worker. Tests exercising lane mechanics
+// with small synthetic fixtures may temporarily override this value.
+var spanNativeMinOpBytesForPerWorkerLeafLogLane = 4 << 20
+
 func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, prepared ReadOnlyPrepareResult, opts ApplyOptions, workers int, workerPool *ApplyWorkerPool) (ApplyResult, bool, error) {
 	if !validateSpanNativePreparedPlan(ops, prepared, opts) {
 		return ApplyResult{}, false, nil
@@ -834,6 +840,29 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 	var workerBusyNs atomic.Int64
 	var dispatchedTasks atomic.Uint64
 	var completedTasks atomic.Uint64
+	var totalOpBytes int64
+	// Only fan out across per-worker leaf-log lanes (value-l255-*.log) for
+	// substantial flushes; small parallel flushes otherwise mint 6 tiny
+	// sealed generations per burst (e.g. 0.3-0.7 MiB each on traces-db).
+	const minSpanCountForPerWorkerLeafLogLane = 32
+	allowPerWorkerLeafLogLanes := false
+	if leafLogOutput != nil && scheduledWorkers > 1 && spanCount >= minSpanCountForPerWorkerLeafLogLane {
+		minBytes := int64(spanNativeMinOpBytesForPerWorkerLeafLogLane)
+		if minBytes <= 0 {
+			allowPerWorkerLeafLogLanes = true
+		} else {
+			for i := range ops {
+				totalOpBytes += int64(len(ops[i].Key) + len(ops[i].Value))
+				if ops[i].IsPtr {
+					totalOpBytes += 20
+				}
+				if totalOpBytes >= minBytes {
+					allowPerWorkerLeafLogLanes = true
+					break
+				}
+			}
+		}
+	}
 	runRange := func(workerID int, job int) {
 		dispatchedTasks.Add(1)
 		busyStart := time.Now()
@@ -861,11 +890,7 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 		}
 		var leafPagePersister leafPagePersistSink = leafLogOutput
 		targetLeafLog := z.leafPageLog
-		// Only fan out across per-worker leaf-log lanes (value-l255-*.log) for
-		// substantial flushes; small parallel flushes otherwise mint 6 tiny
-		// sealed generations per burst (e.g. 3-7 MiB each on traces-db).
-		const minSpanCountForPerWorkerLeafLogLane = 32
-		if leafLogOutput != nil && scheduledWorkers > 1 && spanCount >= minSpanCountForPerWorkerLeafLogLane {
+		if allowPerWorkerLeafLogLanes {
 			laneIndex := workerID + 1
 			if laneLog, ok := leafLogOutput.selectedLeafPageLogForWorker(z, laneIndex); ok {
 				localMetrics.ZipperLeafLogOutputLaneTaskTotal++

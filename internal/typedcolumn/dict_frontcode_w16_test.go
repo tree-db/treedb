@@ -725,3 +725,111 @@ func BenchmarkW16FrontCodedDictColdDecode(b *testing.B) {
 		b.ReportMetric(float64(len(frontEncoded))*100.0/float64(totalStrBytes), "ratio_%")
 	})
 }
+
+func BenchmarkDecodeIndexedFrontCodedColumnBlock(b *testing.B) {
+	// Representative sorted URL-like dictionary entries (similar to ClickBench URL/Referer).
+	const numEntries = 100000
+	vals := make([]string, numEntries)
+	var totalStrBytes uint64
+	for i := 0; i < numEntries; i++ {
+		s := fmt.Sprintf("https://example-%04d.org/catalog/items/category-%03d/product-%06d?ref=search&sort=asc", i/250, (i/25)%100, i)
+		vals[i] = s
+		totalStrBytes += uint64(len(s))
+	}
+	frontRaw, ok := encodeFrontCodedDictionaryBlock(nil, vals, totalStrBytes, 0)
+	if !ok {
+		b.Fatalf("encodeFrontCodedDictionaryBlock failed")
+	}
+
+	b.Run("FlatOnly_SkipUTF8", func(b *testing.B) {
+		mode := DictionaryDecodeMode{FlatValuesByCode: true, SkipUTF8Validation: true}
+		out := DecodedDictionaries{FlatValuesByCode: make(map[string]FlatDictionary, 1)}
+		b.SetBytes(int64(totalStrBytes))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := decodeIndexedFrontCodedColumnBlockForMode("url", frontRaw, numEntries, mode, &out); err != nil {
+				b.Fatal(err)
+			}
+			if out.FlatValuesByCode["url"].Len() != numEntries {
+				b.Fatalf("unexpected len")
+			}
+		}
+	})
+
+	b.Run("FlatOnly_ValidateUTF8", func(b *testing.B) {
+		mode := DictionaryDecodeMode{FlatValuesByCode: true, SkipUTF8Validation: false}
+		out := DecodedDictionaries{FlatValuesByCode: make(map[string]FlatDictionary, 1)}
+		b.SetBytes(int64(totalStrBytes))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := decodeIndexedFrontCodedColumnBlockForMode("url", frontRaw, numEntries, mode, &out); err != nil {
+				b.Fatal(err)
+			}
+			if out.FlatValuesByCode["url"].Len() != numEntries {
+				b.Fatalf("unexpected len")
+			}
+		}
+	})
+
+	b.Run("FlatAndForward", func(b *testing.B) {
+		mode := DictionaryDecodeMode{FlatValuesByCode: true, Forward: true, SkipUTF8Validation: true}
+		out := DecodedDictionaries{
+			Forward:          make(map[string]map[string]int64, 1),
+			FlatValuesByCode: make(map[string]FlatDictionary, 1),
+		}
+		b.SetBytes(int64(totalStrBytes))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := decodeIndexedFrontCodedColumnBlockForMode("url", frontRaw, numEntries, mode, &out); err != nil {
+				b.Fatal(err)
+			}
+			if out.FlatValuesByCode["url"].Len() != numEntries {
+				b.Fatalf("unexpected len")
+			}
+		}
+	})
+
+	// Also benchmark decodeIndexedDictionarySectionForModes with a compressed front-coded block.
+	frontCodec, frontEncoded, err := EncodeAutoBlock(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+	if err != nil {
+		b.Fatalf("EncodeAutoBlock(front-coded): %v", err)
+	}
+	var section []byte
+	section = binary.LittleEndian.AppendUint32(section, dictionaryDenseMagic)
+	section = binary.LittleEndian.AppendUint16(section, dictionaryIndexedVersion)
+	section = binary.LittleEndian.AppendUint16(section, 0)
+	section = binary.LittleEndian.AppendUint32(section, 1) // count
+	name := "url"
+	section = binary.LittleEndian.AppendUint32(section, uint32(len(name)))
+	section = append(section, name...)
+	section = binary.LittleEndian.AppendUint32(section, uint32(numEntries))
+	section = binary.LittleEndian.AppendUint16(section, dictionaryIndexedFlagFrontCoded)
+	section = binary.LittleEndian.AppendUint16(section, uint16(frontCodec))
+	payloadOff := uint64(len(section) + 24)
+	section = binary.LittleEndian.AppendUint64(section, payloadOff)
+	section = binary.LittleEndian.AppendUint64(section, uint64(len(frontEncoded)))
+	section = binary.LittleEndian.AppendUint64(section, uint64(len(frontRaw)))
+	section = append(section, frontEncoded...)
+	modes := map[string]DictionaryDecodeMode{
+		"url": {FlatValuesByCode: true, SkipUTF8Validation: true},
+	}
+
+	b.Run("Section_FlatOnly_SkipUTF8", func(b *testing.B) {
+		b.SetBytes(int64(totalStrBytes))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			dec := columnPartImageDecoder{data: section, offset: 12}
+			out, err := decodeIndexedDictionarySectionForModes(section, &dec, 1, modes, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if out.FlatValuesByCode["url"].Len() != numEntries {
+				b.Fatalf("unexpected len")
+			}
+		}
+	})
+}

@@ -1936,8 +1936,9 @@ func extractPointIDPredicateForSchema(
 
 // extractPointIDSetPredicateForSchema recognizes non-negated WHERE _id IN (...)
 // or WHERE <pk_col> IN (...) predicates whose list contains only literal or
-// non-vector parameter expressions. SQL NULL elements are skipped; if every
-// element is NULL, an empty non-nil ids slice is returned with ok=true.
+// non-vector parameter expressions. SQL NULL elements and empty non-UUID _id
+// strings are skipped; if no usable IDs remain, an empty non-nil ids slice is
+// returned with ok=true.
 // Matching IDs are sorted and deduplicated in canonical bytes.Compare order.
 func extractPointIDSetPredicateForSchema(
 	where Expr,
@@ -2007,6 +2008,9 @@ func extractPointIDSetPredicateForSchema(
 				}
 			}
 			ids = append(ids, []byte(norm))
+			continue
+		}
+		if len(v.Bytes) == 0 {
 			continue
 		}
 		ids = append(ids, append([]byte(nil), v.Bytes...))

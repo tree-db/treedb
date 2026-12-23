@@ -2378,10 +2378,11 @@ func execInsertInTx(
 			setAllStagedJSON()
 			return int64(len(ids)), nil
 		}
-		if conn == nil {
-			// Without a connection savepoint, precheck PKs before CHECKs to
-			// preserve PK-before-CHECK error precedence without leaving delete
-			// tombstones in st.writes on constraint failure.
+		if !hasFKs {
+			// Without FKs, precheck PKs before CHECKs to preserve
+			// PK-before-CHECK error precedence without taking a statement
+			// savepoint (which clones st.writes/st.rebases/stagedTemplateJSON)
+			// or leaving delete tombstones in st.writes on constraint failure.
 			if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
 				return 0, err
 			}
@@ -5017,11 +5018,25 @@ func executeSelectInTx(
 		if len(pointIDs) == 0 {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
+		if lockMode == collections.RowLockModeNone && !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
+			off := plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			if off > math.MaxInt-plan.Limit {
+				stopAfter = math.MaxInt
+			} else {
+				stopAfter = off + plan.Limit
+			}
+		}
+		stagedCap := len(pointIDs)
+		if stopAfter > 0 && stopAfter < stagedCap {
+			stagedCap = stopAfter
+		}
 		pkInBufPtr = pkPointDocPool.Get().(*[]byte)
-		staged = make([]stagedRow, 0, len(pointIDs))
-		for _, id := range pointIDs {
-			scanned++
-			if scanned&255 == 0 {
+		staged = make([]stagedRow, 0, stagedCap)
+		for i, id := range pointIDs {
+			if i&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, nil, err
 				}
@@ -5035,6 +5050,10 @@ func executeSelectInTx(
 			}
 			if !found {
 				continue
+			}
+			scanned++
+			if opts.MaxScanDocs > 0 && scanned > opts.MaxScanDocs {
+				return nil, nil, query.ErrScanLimitExceeded
 			}
 			arena.Reset()
 			row, orderVals, matched, err := evalDoc(id, rawDoc)
@@ -5056,6 +5075,10 @@ func executeSelectInTx(
 				return nil, nil, query.ErrMemoryLimitExceeded
 			}
 			staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+			if stopAfter > 0 && len(staged) >= stopAfter {
+				stoppedEarly = true
+				break
+			}
 		}
 	} else {
 		// General scan path via tx.Scan (snapshot + staged RYOW merge).

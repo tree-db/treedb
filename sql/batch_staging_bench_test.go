@@ -308,7 +308,7 @@ func TestSelectInTxPKInOrderByLimitAndNulls(t *testing.T) {
 		}
 	}
 
-	limitedDB := stdsql.OpenDB(NewConnector(conn.mgr, WithMaxScanDocs(2)))
+	limitedDB := stdsql.OpenDB(NewConnector(conn.mgr, WithMaxScanDocs(10)))
 	defer func() { _ = limitedDB.Close() }()
 
 	// 1. All-NULL IN list returns 0 rows without scanning.
@@ -490,6 +490,124 @@ func TestSelectInTxPKInOrderByLimitAndNulls(t *testing.T) {
 	)
 	if !hasSQLState(uuidErr, "22P02") {
 		t.Fatalf("invalid UUID in IN list err = %v, want SQLSTATE 22P02", uuidErr)
+	}
+
+	// 7. Empty non-UUID _id strings in IN list are skipped (and UUID _id still rejects "").
+	if _, err := db.ExecContext(ctx, `CREATE TABLE raw_id_in ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE raw_id_in: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO raw_id_in (_id, _doc) VALUES ('existing', '{"val":42}')`); err != nil {
+		t.Fatalf("INSERT raw_id_in: %v", err)
+	}
+	tx, err = db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx empty _id: %v", err)
+	}
+	rs, err = tx.QueryContext(ctx, `SELECT _id FROM raw_id_in WHERE _id IN ('')`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("_id IN (''): %v", err)
+	}
+	emptyCount := 0
+	for rs.Next() {
+		emptyCount++
+	}
+	if err := rs.Err(); err != nil {
+		_ = rs.Close()
+		_ = tx.Rollback()
+		t.Fatalf("_id IN ('') rs.Err: %v", err)
+	}
+	_ = rs.Close()
+	if emptyCount != 0 {
+		_ = tx.Rollback()
+		t.Fatalf("_id IN ('') returned %d rows, want 0", emptyCount)
+	}
+	rs, err = tx.QueryContext(ctx, `SELECT _id FROM raw_id_in WHERE _id IN ('', 'existing')`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("_id IN ('', 'existing'): %v", err)
+	}
+	var gotRawIDs []string
+	for rs.Next() {
+		var s string
+		if err := rs.Scan(&s); err != nil {
+			_ = rs.Close()
+			_ = tx.Rollback()
+			t.Fatalf("Scan raw _id: %v", err)
+		}
+		gotRawIDs = append(gotRawIDs, s)
+	}
+	if err := rs.Err(); err != nil {
+		_ = rs.Close()
+		_ = tx.Rollback()
+		t.Fatalf("_id IN ('', 'existing') rs.Err: %v", err)
+	}
+	_ = rs.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit empty _id: %v", err)
+	}
+	if len(gotRawIDs) != 1 || gotRawIDs[0] != "existing" {
+		t.Fatalf("_id IN ('', 'existing') got %v, want [existing]", gotRawIDs)
+	}
+	_, _, uuidEmptyErr := extractPointIDSetPredicateForSchema(
+		&InExpr{
+			Child: &IdentExpr{Parts: []string{"_id"}},
+			List:  []Expr{&LiteralExpr{Val: query.StringValue("")}},
+		},
+		nil,
+		uuidSchema,
+		"u",
+		"u",
+	)
+	if !hasSQLState(uuidEmptyErr, "22P02") {
+		t.Fatalf("empty UUID in IN list err = %v, want SQLSTATE 22P02", uuidEmptyErr)
+	}
+
+	// 8. MaxScanDocs(1) rejects 2 existing IDs with ErrScanLimitExceeded, while
+	//    unordered non-DISTINCT unlocked LIMIT 1 stops after 1 row cleanly.
+	oneDocDB := stdsql.OpenDB(NewConnector(conn.mgr, WithMaxScanDocs(1)))
+	defer func() { _ = oneDocDB.Close() }()
+
+	tx, err = oneDocDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx MaxScanDocs(1) overflow: %v", err)
+	}
+	_, scanLimitErr := tx.QueryContext(ctx, `SELECT id FROM kv_in WHERE id IN (1, 2)`)
+	_ = tx.Rollback()
+	if !errors.Is(scanLimitErr, query.ErrScanLimitExceeded) {
+		t.Fatalf("MaxScanDocs(1) with 2 existing IDs err = %v, want ErrScanLimitExceeded", scanLimitErr)
+	}
+
+	tx, err = oneDocDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx MaxScanDocs(1) LIMIT 1: %v", err)
+	}
+	rs, err = tx.QueryContext(ctx, `SELECT id FROM kv_in WHERE id IN (1, 2, 3, 4, 5) LIMIT 1`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("MaxScanDocs(1) LIMIT 1: %v", err)
+	}
+	var limitOneIDs []int64
+	for rs.Next() {
+		var id int64
+		if err := rs.Scan(&id); err != nil {
+			_ = rs.Close()
+			_ = tx.Rollback()
+			t.Fatalf("Scan LIMIT 1: %v", err)
+		}
+		limitOneIDs = append(limitOneIDs, id)
+	}
+	if err := rs.Err(); err != nil {
+		_ = rs.Close()
+		_ = tx.Rollback()
+		t.Fatalf("LIMIT 1 rs.Err: %v", err)
+	}
+	_ = rs.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit LIMIT 1: %v", err)
+	}
+	if len(limitOneIDs) != 1 || limitOneIDs[0] != 1 {
+		t.Fatalf("LIMIT 1 got %v, want [1]", limitOneIDs)
 	}
 }
 

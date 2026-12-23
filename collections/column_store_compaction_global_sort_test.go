@@ -1732,6 +1732,36 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 		t.Fatalf("expected exact-fit reservation to succeed with total=100, got %d", total.Load())
 	}
 
+	// Verify appendPointerFreePartToCompactBucket tracks fallbackBytes on the direct path.
+	directBkt := newCompactSortBucket([]ColumnStoreColumn{vecCol}, 0)
+	var directIDs globalSortPartIDs
+	directIDs.isDenseRange = true
+	directIDs.baseID = 1
+	directPartBuf := globalSortTypedPartBuffer{
+		rows: 1,
+		columns: []globalSortTypedPartCol{
+			{
+				kind:      gsPartColFallback,
+				valueType: ColumnStoreValueFloat32Vector,
+				colName:   "Vec",
+				fallbackVals: []columnDeclaredValue{
+					{
+						Type:          ColumnStoreValueFloat32Vector,
+						Present:       true,
+						Float32Vector: make([]float32, 1024), // 4096 bytes
+					},
+				},
+			},
+		},
+	}
+	directRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}}
+	if err := appendPointerFreePartToCompactBucket(directBkt, &directIDs, 1, directRoutes, &directPartBuf, nil); err != nil {
+		t.Fatalf("appendPointerFreePartToCompactBucket: %v", err)
+	}
+	if directEst := directBkt.recomputeEstimatedBytes(); directEst < 4096+256 {
+		t.Fatalf("direct path recomputeEstimatedBytes()=%d want >= %d", directEst, 4096+256)
+	}
+
 	// 2. Integration check: overlapping parts with highly compressible Float32Vector
 	// payloads whose pre-flight estimate fits inside memBudget, while retained decoded
 	// fallback payload bytes exceed memBudget, MUST fall back cleanly to Phase 2 spill.

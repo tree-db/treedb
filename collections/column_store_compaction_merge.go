@@ -2252,7 +2252,7 @@ func appendPointerFreePartToCompactBucket(
 				if err := partBuf.writeValueAt(route.srcIdx, pr, &dv); err != nil {
 					return err
 				}
-				dstCol.fallback = append(dstCol.fallback, dv)
+				dstCol.appendFallback(dv)
 			}
 			continue
 		}

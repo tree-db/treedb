@@ -8791,12 +8791,28 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 						livePartBytes = 0
 					}
 				}
+				var typedRefLen int64
+				if tref, ok := typedRefsByGen[ref.Generation]; ok && tref.Ref.Length > 0 {
+					typedRefLen = tref.Ref.Length
+				}
+				prePartBytes := typedRefLen*2 + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
+				if prePartBytes < 0 {
+					prePartBytes = math.MaxInt64
+				}
+				if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, prePartBytes) {
+					setErr(errGlobalSortInMemBudgetExceeded)
+					return
+				}
+				livePartBytes = prePartBytes
 				if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
+					releasePartBytes()
 					setErr(err)
 					return
 				}
-				livePartBytes = estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
-				if cur := totalInMemBytes.Add(livePartBytes); inMemBudget > 0 && cur > inMemBudget {
+				actualPartBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
+				deltaPartBytes := actualPartBytes - livePartBytes
+				livePartBytes = actualPartBytes
+				if cur := totalInMemBytes.Add(deltaPartBytes); inMemBudget > 0 && cur > inMemBudget {
 					releasePartBytes()
 					partBuf.resetRefs()
 					setErr(errGlobalSortInMemBudgetExceeded)
@@ -9023,7 +9039,7 @@ func estimateGlobalSortRefsReserveBytes(
 		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
 			total += n
 		case ColumnStoreValueString:
-			total += n * 4 // codes slice; dict arena growth is reconciled after append
+			total += n * 20 // 4B code + conservative 16B dict/slot allowance, reconciled after append
 		default:
 			if !route.isTyped && len(rowAssetVals) > 0 {
 				for _, ref := range refs {

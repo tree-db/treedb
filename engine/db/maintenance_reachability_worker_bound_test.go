@@ -95,8 +95,8 @@ func TestMaintenanceReachability_ExtraWorkerPoolBoundAndNoDeadlock(t *testing.T)
 	if err != nil {
 		t.Fatalf("saturated maintenanceReachabilityScan: %v", err)
 	}
-	if saturated.outerLeafRecords < 32 {
-		t.Fatalf("expected >= 32 outer leaves, got %d", saturated.outerLeafRecords)
+	if saturated.leafFrameProjections < 32 {
+		t.Fatalf("expected >= 32 outer leaf projections, got %d", saturated.leafFrameProjections)
 	}
 	releaseReachabilityExtraWorkers(1)
 	held = false

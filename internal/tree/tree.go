@@ -1582,11 +1582,11 @@ func childRefEqual(a, b page.ChildRef) bool {
 		a.Log.Offset == b.Log.Offset &&
 		a.Log.FileID == b.Log.FileID &&
 		a.Log.RecordLengthHint == b.Log.RecordLengthHint &&
-		a.Log.SubIndex == b.Log.SubIndex
+		a.Log.GroupedSubIndex() == b.Log.GroupedSubIndex()
 }
 
 func childRefHash(ref page.ChildRef) uint64 {
-	h := ref.Page ^ ref.Log.Offset ^ (uint64(ref.Log.FileID) << 32) ^ (uint64(ref.Log.RecordLengthHint) << 16) ^ uint64(ref.Log.SubIndex) ^ (uint64(ref.Kind) << 56)
+	h := ref.Page ^ ref.Log.Offset ^ (uint64(ref.Log.FileID) << 32) ^ (uint64(ref.Log.RecordLengthHint) << 16) ^ uint64(ref.Log.GroupedSubIndex()) ^ (uint64(ref.Kind) << 56)
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
 	h ^= h >> 27

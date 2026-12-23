@@ -9,11 +9,26 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
 )
+
+func leafPageHasKnownNoValuePtrs(leafPage []byte) bool {
+	if len(leafPage) != page.PageSize {
+		return false
+	}
+	n := node.NewNodeView(leafPage)
+	return !n.HasAnyLeafValuePtr()
+}
+
+func stampLeafLogPtrsKnownNoValuePtrs(ptrs []page.LeafLogPtr, leafPages [][]byte) {
+	for i := range ptrs {
+		ptrs[i] = ptrs[i].WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
+	}
+}
 
 // LeafPageLog appends and flushes B+Tree leaf pages stored in the value log.
 //
@@ -326,6 +341,7 @@ func (l *leafPageLogWithRecordLengthHints) appendLeafPage(leafPage []byte, noDic
 	if err != nil {
 		return page.LeafLogPtr{}, err
 	}
+	ptr = ptr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptr); err != nil {
 		return page.LeafLogPtr{}, err
 	}
@@ -396,6 +412,7 @@ func (l *leafPageLogWithRecordLengthHints) appendLeafPageWithStableResources(lea
 	if err := validateLeafPageStableResources([]page.LeafLogPtr{ptr}, resources); err != nil {
 		return page.LeafLogPtr{}, nil, l.discardStableAppend(resources, err)
 	}
+	ptr = ptr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptr); err != nil {
 		return page.LeafLogPtr{}, nil, l.discardStableAppend(resources, err)
 	}
@@ -488,6 +505,9 @@ func (l *leafPageLogWithRecordLengthHints) appendLeafPages(leafPages [][]byte, n
 			ptrs[i] = ptr
 		}
 	}
+	if len(ptrs) == len(leafPages) {
+		stampLeafLogPtrsKnownNoValuePtrs(ptrs, leafPages)
+	}
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 		return nil, err
 	}
@@ -542,6 +562,7 @@ func (l *leafPageLogWithRecordLengthHints) appendLeafPagesWithStableResources(le
 	if len(ptrs) != len(leafPages) {
 		return nil, nil, l.discardStableAppend(resources, fmt.Errorf("stable leaf batch returned %d ptrs for %d pages", len(ptrs), len(leafPages)))
 	}
+	stampLeafLogPtrsKnownNoValuePtrs(ptrs, leafPages)
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 		return nil, nil, l.discardStableAppend(resources, err)
 	}
@@ -566,6 +587,7 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPage(leafPage []byt
 	if err != nil {
 		return page.LeafLogPtr{}, err
 	}
+	ptr = ptr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptr); err != nil {
 		return page.LeafLogPtr{}, err
 	}
@@ -591,6 +613,7 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPageWithStableResou
 	if err := validateLeafPageStableResources([]page.LeafLogPtr{ptr}, resources); err != nil {
 		return page.LeafLogPtr{}, nil, l.discardStableAppend(resources, err)
 	}
+	ptr = ptr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptr); err != nil {
 		return page.LeafLogPtr{}, nil, l.discardStableAppend(resources, err)
 	}
@@ -618,6 +641,9 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPages(leafPages [][
 	ptrs, err := prepared.AppendPreparedLeafPages(leafPages, preparedPayloads)
 	if err != nil {
 		return nil, err
+	}
+	if len(ptrs) == len(leafPages) {
+		stampLeafLogPtrsKnownNoValuePtrs(ptrs, leafPages)
 	}
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 		return nil, err
@@ -655,6 +681,7 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPagesWithStableReso
 	if len(ptrs) != len(leafPages) {
 		return nil, nil, l.discardStableAppend(resources, fmt.Errorf("stable prepared leaf batch returned %d ptrs for %d pages", len(ptrs), len(leafPages)))
 	}
+	stampLeafLogPtrsKnownNoValuePtrs(ptrs, leafPages)
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 		return nil, nil, l.discardStableAppend(resources, err)
 	}
@@ -690,7 +717,8 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPageChildRefs(leafP
 			if !ref.IsLeafLog() {
 				return nil, fmt.Errorf("leaf page prepared child-ref batch returned non-leaf-log ref at %d", i)
 			}
-			l.noteLeafPagePointer(leafPages[i], ref.Log)
+			out[i].Log = ref.Log.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
+			l.noteLeafPagePointer(leafPages[i], out[i].Log)
 		}
 		if durabilitycut.Enabled() {
 			ptrs := make([]page.LeafLogPtr, len(out))
@@ -760,7 +788,9 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPageChildRefsWithSt
 		if !ref.IsLeafLog() {
 			return nil, nil, l.discardStableAppend(resources, fmt.Errorf("leaf page prepared stable child-ref batch returned non-leaf-log ref at %d", i))
 		}
-		ptrs[i] = ref.Log
+		stamped := ref.Log.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
+		out[i].Log = stamped
+		ptrs[i] = stamped
 	}
 	if err := validateLeafPageStableResources(ptrs, resources); err != nil {
 		return nil, nil, l.discardStableAppend(resources, err)

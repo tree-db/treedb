@@ -1842,7 +1842,8 @@ func (c *leafRefRewriteCtx) recordEmittedLeafPtr(ptr page.LeafLogPtr) {
 }
 
 func (c *leafRefRewriteCtx) markSourceLeafMoved(ptr page.LeafLogPtr) bool {
-	if ptr.Offset <= uint64(^uint32(0)) && ptr.SubIndex < 64 {
+	sub := ptr.GroupedSubIndex()
+	if ptr.Offset <= uint64(^uint32(0)) && sub < 64 {
 		if c.movedSourceByFile == nil {
 			c.movedSourceByFile = make(map[uint32]map[uint32]uint64, 4)
 		}
@@ -1852,7 +1853,7 @@ func (c *leafRefRewriteCtx) markSourceLeafMoved(ptr page.LeafLogPtr) bool {
 			c.movedSourceByFile[ptr.FileID] = byOffset
 		}
 		off := uint32(ptr.Offset)
-		bit := uint64(1) << ptr.SubIndex
+		bit := uint64(1) << sub
 		mask := byOffset[off]
 		if mask&bit != 0 {
 			return false
@@ -1860,6 +1861,7 @@ func (c *leafRefRewriteCtx) markSourceLeafMoved(ptr page.LeafLogPtr) bool {
 		byOffset[off] = mask | bit
 		return true
 	}
+	ptr = ptr.WithKnownNoValuePtrs(false)
 	if c.movedSourceOverflow == nil {
 		c.movedSourceOverflow = make(map[page.LeafLogPtr]struct{})
 	}
@@ -1899,7 +1901,7 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 			return err
 		}
 		if grouped {
-			if contribution, ok := info.liveByteContribution(ptr.SubIndex); ok {
+			if contribution, ok := info.liveByteContribution(uint16(ptr.GroupedSubIndex())); ok {
 				liveBytes = contribution
 			}
 		}

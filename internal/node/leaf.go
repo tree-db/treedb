@@ -898,6 +898,53 @@ func (n *Node) GetLeafValueViewWithRevision(index uint16) (val []byte, valPtr pa
 	return val, valPtr, flags, revision, err
 }
 
+// HasAnyLeafValuePtr reports whether the leaf contains any non-tombstone
+// FlagPointer entry. It returns true conservatively if the node is not a leaf
+// or appears corrupted so callers fall back to full validation/scanning.
+func (n *Node) HasAnyLeafValuePtr() bool {
+	if n.Type() != page.PageTypeLeaf {
+		return true
+	}
+	count := n.Count()
+	if count == 0 {
+		return false
+	}
+	if n.leafColumnar() {
+		data := n.data
+		var flagsCol []byte
+		if n.leafPrefixCompressed() && n.leafPrefixV2() {
+			if err := n.leafColumnarPrefixV2EnsureMeta(); err != nil {
+				return true
+			}
+			flagsCol = data[n.leafColPrefixFlagsStart : n.leafColPrefixFlagsStart+int(count)]
+		} else if n.leafColumnarV2() && !n.leafPrefixCompressed() {
+			_, _, flagsStart, _, hdrEnd := n.leafColumnarV2MetaOffsets(count)
+			if hdrEnd > len(data) || flagsStart+int(count) > len(data) {
+				return true
+			}
+			flagsCol = data[flagsStart : flagsStart+int(count)]
+		}
+		if flagsCol != nil {
+			for _, flags := range flagsCol {
+				if flags&(FlagPointer|FlagTombstone) == FlagPointer {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for i := uint16(0); i < count; i++ {
+		_, _, flags, err := n.GetLeafValueView(i)
+		if err != nil {
+			return true
+		}
+		if flags&(FlagPointer|FlagTombstone) == FlagPointer {
+			return true
+		}
+	}
+	return false
+}
+
 // ForEachLeafValuePtr visits every non-tombstone FlagPointer value pointer in a
 // leaf node without slicing inline values or re-validating columnar metadata
 // per entry. On non-columnar layouts it falls back to GetLeafValueView.

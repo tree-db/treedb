@@ -143,7 +143,7 @@ func newLeafPageReadCacheKey(ptr page.LeafLogPtr) leafPageReadCacheKey {
 	return leafPageReadCacheKey{
 		offset:   ptr.Offset,
 		fileID:   ptr.FileID,
-		subIndex: ptr.SubIndex,
+		subIndex: uint16(ptr.GroupedSubIndex()),
 	}
 }
 

@@ -77,6 +77,11 @@ type IteratorOptions struct {
 	// IncludeTombstones keeps tombstone rows visible to iteration callers.
 	// Default false preserves user-facing behavior (tombstones hidden).
 	IncludeTombstones bool
+	// SkipKnownInlineOnlyOuterLeaves skips outer-leaf log references stamped
+	// with page.LeafLogPtrFlagKnownNoValuePtrs without reading, decrypting, or
+	// decompressing their payloads. Intended for pointer-only scans such as
+	// value-log rewrite.
+	SkipKnownInlineOnlyOuterLeaves bool
 }
 
 const (
@@ -148,7 +153,7 @@ func sameChildRef(a, b page.ChildRef) bool {
 	if a.Kind == page.ChildRefPage {
 		return a.Page == b.Page
 	}
-	return a.Log.FileID == b.Log.FileID && a.Log.Offset == b.Log.Offset && a.Log.SubIndex == b.Log.SubIndex
+	return a.Log.FileID == b.Log.FileID && a.Log.Offset == b.Log.Offset && a.Log.GroupedSubIndex() == b.Log.GroupedSubIndex()
 }
 
 func (s *combinedLeafKeyState) init(ref page.ChildRef, n *node.Node) (bool, error) {
@@ -449,23 +454,29 @@ type Iterator struct {
 	vlogKeyAppender     vlogUnsafeKeyAppender
 	vlogKeyBatcher      vlogUnsafeKeyBatchAppender
 
-	prefetchRef        page.ChildRef
-	prefetchStart      int
-	prefetchLen        int
-	prefetchStep       int
-	prefetchPtrs       []page.ValuePtr
-	prefetchKeys       [][]byte
-	prefetchKeysArena  []byte
-	prefetchVals       [][]byte
-	prefetchKeyScratch []byte
-	prefetchArmed      bool
-	leafEndBound       int
-	leafSamePageSteps  int
-	mode               IteratorMode
-	includeTombstones  bool
-	reverse            bool
-	emptyDomain        bool
-	verifyAlways       bool
+	prefetchRef                    page.ChildRef
+	prefetchStart                  int
+	prefetchLen                    int
+	prefetchStep                   int
+	prefetchPtrs                   []page.ValuePtr
+	prefetchKeys                   [][]byte
+	prefetchKeysArena              []byte
+	prefetchVals                   [][]byte
+	prefetchKeyScratch             []byte
+	prefetchArmed                  bool
+	leafEndBound                   int
+	leafSamePageSteps              int
+	mode                           IteratorMode
+	includeTombstones              bool
+	skipKnownInlineOnlyOuterLeaves bool
+	seekExhaustedLeft              bool
+	reverse                        bool
+	emptyDomain                    bool
+	verifyAlways                   bool
+}
+
+func (it *Iterator) shouldSkipLeafRef(ref page.ChildRef) bool {
+	return it.skipKnownInlineOnlyOuterLeaves && ref.IsLeafLog() && ref.Log.HasKnownNoValuePtrs()
 }
 
 const (
@@ -550,6 +561,8 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 	it.end = end
 	it.mode = mode
 	it.includeTombstones = includeTombstones
+	it.skipKnownInlineOnlyOuterLeaves = false
+	it.seekExhaustedLeft = false
 	it.reverse = reverse
 	it.emptyDomain = start != nil && end != nil && compareTreeKey(start, end) >= 0
 	it.verifyAlways = t.pager != nil && t.pager.VerifyOnRead()
@@ -576,6 +589,7 @@ func (t *Tree) IteratorWithOptions(start, end []byte, opts IteratorOptions) iter
 		return t.acquireIterator(start, end, mode, opts.IncludeTombstones, false)
 	}
 	it := t.acquireIterator(start, end, mode, opts.IncludeTombstones, false)
+	it.skipKnownInlineOnlyOuterLeaves = opts.SkipKnownInlineOnlyOuterLeaves
 	if p, err := t.initPrimaryIterator(nil, it, start, end, opts, false, nil, nil, false); p != nil || err != nil {
 		if err != nil {
 			it.err = err
@@ -602,6 +616,7 @@ func (t *Tree) ReverseIteratorWithOptions(start, end []byte, opts IteratorOption
 		return t.acquireIterator(start, end, mode, opts.IncludeTombstones, true)
 	}
 	it := t.acquireIterator(start, end, mode, opts.IncludeTombstones, true)
+	it.skipKnownInlineOnlyOuterLeaves = opts.SkipKnownInlineOnlyOuterLeaves
 	if p, err := t.initPrimaryIterator(nil, it, start, end, opts, true, nil, nil, false); p != nil || err != nil {
 		if err != nil {
 			it.err = err
@@ -671,6 +686,7 @@ func (it *Iterator) seekRightMost() {
 	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
+	it.seekExhaustedLeft = false
 	it.valid = false
 	it.err = nil
 	currRef := page.PageChildRef(it.tree.rootPageID)
@@ -710,6 +726,10 @@ func (it *Iterator) seekRightMost() {
 				it.err = err
 				return
 			}
+			if it.shouldSkipLeafRef(childRef) {
+				it.stepBackward()
+				return
+			}
 			currRef = childRef
 		} else {
 			it.err = page.ErrInvalidPageType
@@ -726,6 +746,7 @@ func (it *Iterator) seek(key []byte) {
 	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
+	it.seekExhaustedLeft = false
 	it.valid = false
 	it.err = nil
 	it.currKey = nil
@@ -807,6 +828,17 @@ func (it *Iterator) seek(key []byte) {
 			childRef, err := n.GetInternalChildRef(uint16(index))
 			if err != nil {
 				it.err = err
+				return
+			}
+			if it.shouldSkipLeafRef(childRef) {
+				if it.reverse {
+					it.stepBackward()
+					if !it.valid && it.err == nil {
+						it.seekExhaustedLeft = true
+					}
+				} else {
+					it.stepForward()
+				}
 				return
 			}
 			currRef = childRef
@@ -969,6 +1001,9 @@ func (it *Iterator) stepForward() {
 				it.valid = false
 				return
 			}
+			if it.shouldSkipLeafRef(childRef) {
+				continue
+			}
 			currRef = childRef
 		} else {
 			if !it.owned {
@@ -1019,6 +1054,9 @@ func (it *Iterator) stepForward() {
 				it.valid = false
 				return
 			}
+			if it.shouldSkipLeafRef(childRef) {
+				break
+			}
 			currRef = childRef
 		}
 	}
@@ -1027,6 +1065,7 @@ func (it *Iterator) stepForward() {
 
 func (it *Iterator) stepBackward() {
 	levelsPopped := 0
+outer:
 	for len(it.stack) > 0 {
 		idx := len(it.stack) - 1
 		top := &it.stack[idx]
@@ -1057,6 +1096,9 @@ func (it *Iterator) stepBackward() {
 					it.err = err
 					it.valid = false
 					return
+				}
+				if it.shouldSkipLeafRef(childRef) {
+					continue
 				}
 				currRef = childRef
 			}
@@ -1109,6 +1151,9 @@ func (it *Iterator) stepBackward() {
 					it.err = err
 					it.valid = false
 					return
+				}
+				if it.shouldSkipLeafRef(childRef) {
+					continue outer
 				}
 				currRef = childRef
 			}
@@ -1420,6 +1465,8 @@ func (it *Iterator) Close() error {
 	it.leafSamePageSteps = 0
 	it.mode = 0
 	it.includeTombstones = false
+	it.skipKnownInlineOnlyOuterLeaves = false
+	it.seekExhaustedLeft = false
 	it.reverse = false
 	it.emptyDomain = false
 	it.verifyAlways = false
@@ -1509,7 +1556,7 @@ func (it *Iterator) seekReverse(key []byte) {
 				if compareTreeKey(it.currKey, it.end) >= 0 {
 					it.stepBackward()
 				}
-			} else if it.err == nil {
+			} else if it.err == nil && !it.seekExhaustedLeft {
 				it.seekRightMost()
 			}
 		}
@@ -1524,7 +1571,7 @@ func (it *Iterator) seekReverse(key []byte) {
 		if compareTreeKey(it.currKey, key) > 0 {
 			it.stepBackward()
 		}
-	} else if it.err == nil && (it.start == nil || compareTreeKey(key, it.start) >= 0) {
+	} else if it.err == nil && !it.seekExhaustedLeft && (it.start == nil || compareTreeKey(key, it.start) >= 0) {
 		it.seekRightMost()
 	}
 	if it.valid && it.start != nil && compareTreeKey(it.currKey, it.start) < 0 {

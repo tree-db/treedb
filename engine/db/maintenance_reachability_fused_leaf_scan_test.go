@@ -72,8 +72,8 @@ func TestMaintenanceReachabilityScan_FusedParallelLeafScanMatchesMemo(t *testing
 	if err != nil {
 		t.Fatalf("fused maintenanceReachabilityScan: %v", err)
 	}
-	if fused.outerLeafRecords < 32 {
-		t.Fatalf("expected >= 32 outer leaves to exercise parallel worker fan-out, got %d", fused.outerLeafRecords)
+	if fused.leafFrameProjections < 32 {
+		t.Fatalf("expected >= 32 outer leaf projections to exercise parallel worker fan-out, got %d", fused.leafFrameProjections)
 	}
 
 	// 2. Parallel streamDirect leaf-totals-only path (!runValueLog, DisableLeafSubtreeCache=true).

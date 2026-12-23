@@ -43,6 +43,17 @@ type ChildRef struct {
 	Log  LogRecordRef
 }
 
+const (
+	// LeafLogPtrSubIndexMask extracts the grouped frame sub-index (0..254).
+	LeafLogPtrSubIndexMask uint16 = 0x00FF
+	// LeafLogPtrFlagKnownNoValuePtrs marks an outer-leaf LogRecordRef whose
+	// referenced leaf page provably contains zero non-tombstone FlagPointer
+	// entries. Bit 8 (0x0100) keeps varint-encoded SubIndex values in compact
+	// internal nodes at 2 bytes instead of 3. Zero means legacy / unknown /
+	// has ValuePtrs so pre-patch databases fall back conservatively.
+	LeafLogPtrFlagKnownNoValuePtrs uint16 = 0x0100
+)
+
 const LogRecordRefSize = 18 // u32 file | u64 offset | u32 length hint | u16 sub-index
 
 func PageChildRef(pageID uint64) ChildRef {
@@ -91,10 +102,27 @@ func (ptr LogRecordRef) IsGrouped() bool {
 	return ValuePtrIsGrouped(ValuePtr{Length: ptr.RecordLengthHint})
 }
 
+func (ptr LogRecordRef) GroupedSubIndex() uint8 {
+	return uint8(ptr.SubIndex & LeafLogPtrSubIndexMask)
+}
+
+func (ptr LogRecordRef) HasKnownNoValuePtrs() bool {
+	return ptr.SubIndex&LeafLogPtrFlagKnownNoValuePtrs != 0
+}
+
+func (ptr LogRecordRef) WithKnownNoValuePtrs(known bool) LogRecordRef {
+	if known {
+		ptr.SubIndex |= LeafLogPtrFlagKnownNoValuePtrs
+	} else {
+		ptr.SubIndex &^= LeafLogPtrFlagKnownNoValuePtrs
+	}
+	return ptr
+}
+
 func (ptr LogRecordRef) ValuePtr() ValuePtr {
 	length := ptr.RecordLengthHint
 	if ValuePtrIsGrouped(ValuePtr{Length: length}) {
-		length = ValuePtrMarkGrouped(ValuePtrRecordLength(ValuePtr{Length: length}), uint8(ptr.SubIndex))
+		length = ValuePtrMarkGrouped(ValuePtrRecordLength(ValuePtr{Length: length}), ptr.GroupedSubIndex())
 	}
 	return ValuePtr{
 		Offset: ptr.Offset,

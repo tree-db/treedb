@@ -113,9 +113,50 @@ func TestForEachLeafValuePtr_MatchesGetLeafValueView(t *testing.T) {
 					if !reflect.DeepEqual(got, want) {
 						t.Fatalf("count=%d got=%v want=%v", count, got, want)
 					}
+					if gotHas, wantHas := n.HasAnyLeafValuePtr(), len(want) > 0; gotHas != wantHas {
+						t.Fatalf("HasAnyLeafValuePtr(count=%d)=%t want %t", count, gotHas, wantHas)
+					}
 				}
 			})
 		}
+	}
+}
+
+func TestHasAnyLeafValuePtr_TombstoneOnlyAndConservativeErrors(t *testing.T) {
+	for _, cfg := range []struct {
+		name string
+		opts BuilderOptions
+	}{
+		{"legacy", BuilderOptions{}},
+		{"columnar_v2", BuilderOptions{LeafColumnar: true}},
+		{"columnar_prefix_v2", BuilderOptions{LeafColumnar: true, LeafPrefixCompression: true}},
+	} {
+		t.Run(cfg.name, func(t *testing.T) {
+			buf := make([]byte, page.PageSize)
+			b := NewBuilderWithOptions(buf, page.PageTypeLeaf, cfg.opts)
+			b.SetPageID(7)
+			if err := b.AddLeafEntry([]byte("k1"), nil, FlagTombstone|FlagPointer, page.ValuePtr{FileID: page.ValueLogFileID(1), Offset: 64, Length: 32}); err != nil {
+				t.Fatalf("AddLeafEntry tombstone pointer: %v", err)
+			}
+			if err := b.AddLeafEntry([]byte("k2"), []byte("inline"), FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatalf("AddLeafEntry inline: %v", err)
+			}
+			b.Finish()
+			n := NewNodeView(buf)
+			if n.HasAnyLeafValuePtr() {
+				t.Fatalf("expected tombstone+inline leaf to report HasAnyLeafValuePtr=false")
+			}
+		})
+	}
+
+	// Non-leaf node must conservatively return true.
+	internalBuf := make([]byte, page.PageSize)
+	ib := NewBuilder(internalBuf, page.PageTypeInternal)
+	ib.SetPageID(8)
+	ib.Finish()
+	in := NewNodeView(internalBuf)
+	if !in.HasAnyLeafValuePtr() {
+		t.Fatalf("expected internal node to conservatively report HasAnyLeafValuePtr=true")
 	}
 }
 

@@ -345,11 +345,37 @@ func TestLeafVlogHotMinLZ_QuickNoRewriteBgMaintainNoStormFullUpgradesAfterReopen
 		t.Fatalf("expected autonomous bgStorageMaintain band=0 (converged), got %d", gotBand)
 	}
 
-	// 3. Reopen before maintenance, then run CompactStorageFull -> 0 MinLZ, 0 LZ4, >0 ZSTD.
+	// 3. Reopen under GoalAuto -> CompactStorageFull must keep 100%-live MinLZ
+	// leaf_vlog without forcing ZSTD (#1103). Then reopen under explicit
+	// CompressionGoalStorageDense -> 0 MinLZ, 0 LZ4, >0 ZSTD.
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close(1): %v", err)
 	}
-	db2, err := Open(opts)
+	dbAuto, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen(auto): %v", err)
+	}
+	autoFullStats, err := dbAuto.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		_ = dbAuto.Close()
+		t.Fatalf("CompactStorage(Full, Auto): %v", err)
+	}
+	afterAutoFull := scanLeafVlogCodecsForTest(t, dir)
+	if afterAutoFull.zstdFrames != 0 || afterAutoFull.lz4Frames != 0 || afterAutoFull.minlzFrames != before.minlzFrames {
+		_ = dbAuto.Close()
+		t.Fatalf("expected GoalAuto CompactStorageFull to keep 100%%-live MinLZ leaf_vlog untouched, got %+v (before %+v)", afterAutoFull, before)
+	}
+	if autoFullStats.RemainingDebt.LeafPackGenerations != 0 || autoFullStats.RemainingDebt.LeafGCGenerations != 0 {
+		_ = dbAuto.Close()
+		t.Fatalf("expected zero leaf debt under GoalAuto CompactStorageFull, got %+v", autoFullStats.RemainingDebt)
+	}
+	if err := dbAuto.Close(); err != nil {
+		t.Fatalf("Close(auto): %v", err)
+	}
+
+	denseOpts := opts
+	denseOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+	db2, err := Open(denseOpts)
 	if err != nil {
 		t.Fatalf("Reopen(1): %v", err)
 	}
@@ -463,10 +489,13 @@ func TestLeafVlogHotMinLZ_QuietBackgroundPrivateCOWLeafPackUpgradesAndConverges(
 		t.Fatalf("Close(1): %v", err)
 	}
 
-	// Reopen with background vlog generation loop enabled; wait for quiet
+	// Reopen with background vlog generation loop enabled and explicit
+	// CompressionGoalStorageDense opt-in (#1103); wait for quiet
 	// privateCOWLeafPack to upgrade sealed MinLZ leaf generations to ZSTD.
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
-	db2, err := Open(opts)
+	denseOpts := opts
+	denseOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+	db2, err := Open(denseOpts)
 	if err != nil {
 		t.Fatalf("Open(2): %v", err)
 	}

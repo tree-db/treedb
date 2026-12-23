@@ -65,9 +65,9 @@ func TestCompressPolicyParity_CachingPredicates(t *testing.T) {
 								}
 								db.leafLog = lane{id: leafLogLaneID}
 
-								wantTargetZSTD := compresspolicy.TargetCodecIsZSTD(
-									db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, codec),
-								)
+								leafIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, codec)
+								leafIntent.Stream = compresspolicy.StreamLeafVLog
+								wantTargetZSTD := compresspolicy.TargetCodecIsZSTD(leafIntent)
 								if got := db.privateCOWLeafPackTargetCodecIsZSTD(); got != wantTargetZSTD {
 									t.Fatalf("goal=%s mode=%d codec=%v ap=%d gp=%d: privateCOWLeafPackTargetCodecIsZSTD=%t want %t",
 										goal, mode, codec, ap, gp, got, wantTargetZSTD)

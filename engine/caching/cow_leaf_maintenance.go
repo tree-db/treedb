@@ -590,6 +590,7 @@ func (db *DB) privateCOWLeafPackTargetCodecIsZSTD() bool {
 		return false
 	}
 	intent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec)
+	intent.Stream = compresspolicy.StreamLeafVLog
 	return compresspolicy.TargetCodecIsZSTD(intent)
 }
 

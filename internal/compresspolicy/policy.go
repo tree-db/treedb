@@ -243,6 +243,7 @@ type StreamObservation struct {
 type Intent struct {
 	Goal       CompressionGoal
 	Tier       LifecycleTier
+	Stream     StreamClass
 	Access     AccessHint
 	Durability DurabilitySensitivity
 	Override   ExplicitOverride
@@ -276,7 +277,49 @@ const (
 	// Default adaptive dictionary guardrails.
 	adaptiveDictMaxAvgRecordBytes = 16 << 10
 	adaptiveDictMaxRatio          = 0.85
+
+	// DefaultLeafVLogAutoTargetFrameBytes bounds grouped raw frame size for
+	// StreamLeafVLog under GoalAuto (<= 16 KiB raw, K <= 4 pages of 4 KiB).
+	DefaultLeafVLogAutoTargetFrameBytes = 16 << 10
+	// DefaultLeafVLogAutoMaxFrameK caps grouped outer-leaf frame size for
+	// StreamLeafVLog under GoalAuto so single-leaf cache misses avoid high
+	// read amplification.
+	DefaultLeafVLogAutoMaxFrameK = 4
 )
+
+func isLeafVLogFastAuto(intent Intent) bool {
+	if intent.Goal != GoalAuto || intent.Stream != StreamLeafVLog {
+		return false
+	}
+	ov := intent.Override
+	if ov.AllowOuterLeafZSTD {
+		return false
+	}
+	if ov.HasBlockCodec && IsZSTDCodec(ov.BlockCodec) {
+		return false
+	}
+	// Preserve explicit dictionary mode and explicit legacy ModeBlock pins on
+	// settled (non-Gen0) tiers for callers that explicitly configure
+	// ValueLogCompressionDict or ValueLogCompressionBlock.
+	if ov.HasMode && (ov.Mode == ModeDict || ov.Mode == ModeBlock) && !isGen0Tier(intent.Tier) {
+		return false
+	}
+	return true
+}
+
+func leafVLogAutoFastCodec(ov ExplicitOverride) valuelog.BlockCodec {
+	if ov.HasBlockCodec && isExplicitAutoBlockCodec(ov.BlockCodec) && !IsZSTDCodec(ov.BlockCodec) {
+		return ov.BlockCodec
+	}
+	if ov.HasBlockCodec && ov.BlockCodec == valuelog.BlockCodecSnappy &&
+		((ov.HasMode && ov.Mode == ModeBlock) || (ov.HasAutoPolicy && ov.AutoPolicy == AutoPolicyThroughput)) {
+		return valuelog.BlockCodecSnappy
+	}
+	// Benchmark-backed winner for 4-16 KiB prefix+columnar outer-leaf frames
+	// (BenchmarkOuterLeafFrameCodecs_RandomAndSequentialDecode): LZ4 beats
+	// MinLZ by 2.25x random single-leaf decode / 2.37x seq scan at K=4.
+	return valuelog.BlockCodecLZ4
+}
 
 // IsZSTDCodec reports whether codec is a ZSTD block codec variant.
 func IsZSTDCodec(codec valuelog.BlockCodec) bool {
@@ -354,9 +397,14 @@ func isExplicitAutoBlockCodec(codec valuelog.BlockCodec) bool {
 		codec == valuelog.BlockCodecMinLZ
 }
 
-func frameGeometry(goal CompressionGoal, tier LifecycleTier, access AccessHint) (targetBytes int, maxK int) {
+func frameGeometry(intent Intent) (targetBytes int, maxK int) {
+	goal, tier, access := intent.Goal, intent.Tier, intent.Access
 	if goal == GoalOff {
 		return 0, 0
+	}
+	if isLeafVLogFastAuto(intent) ||
+		(goal == GoalAuto && tier == TierGen0HotLeaf && !intent.Override.AllowOuterLeafZSTD && !(intent.Override.HasBlockCodec && IsZSTDCodec(intent.Override.BlockCodec))) {
+		return DefaultLeafVLogAutoTargetFrameBytes, DefaultLeafVLogAutoMaxFrameK
 	}
 	if goal == GoalReadLatency {
 		switch tier {
@@ -498,13 +546,18 @@ func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {
 	if ov.HasBlockCodec {
 		configured = ov.BlockCodec
 	}
-	targetBytes, maxK := frameGeometry(GoalAuto, intent.Tier, intent.Access)
+	targetBytes, maxK := frameGeometry(intent)
 	dec := Decision{
 		Enabled:          true,
 		ZSTDLevel:        ZSTDLevelFastest,
 		TargetFrameBytes: targetBytes,
 		MaxFrameK:        maxK,
 		ZSTDMinExtraSave: legacyZSTDMinExtraSave(autoPolicy),
+	}
+
+	if isLeafVLogFastAuto(intent) {
+		dec.Codec = leafVLogAutoFastCodec(ov)
+		return dec
 	}
 
 	switch intent.Tier {
@@ -626,12 +679,19 @@ func resolveSemanticGoal(intent Intent, obs StreamObservation) Decision {
 	if !goal.Valid() {
 		goal = GoalAuto
 	}
-	targetBytes, maxK := frameGeometry(goal, intent.Tier, intent.Access)
+	targetBytes, maxK := frameGeometry(intent)
 	dec := Decision{
 		Enabled:          true,
 		ZSTDLevel:        defaultZSTDLevelForTier(intent.Tier, goal),
 		TargetFrameBytes: targetBytes,
 		MaxFrameK:        maxK,
+	}
+
+	if isLeafVLogFastAuto(intent) {
+		dec.ZSTDMinExtraSave = zstdMinExtraSaveBalanced
+		dec.Codec = leafVLogAutoFastCodec(ov)
+		applyStreamObservation(&dec, intent, obs)
+		return dec
 	}
 
 	switch goal {
@@ -794,7 +854,7 @@ func applyStreamObservation(dec *Decision, intent Intent, obs StreamObservation)
 		intent.Tier != TierGen0CommandWAL &&
 		intent.Tier != TierGen0ColumnL0 {
 		dictRatio := normalizeRatio(obs.DictRatio)
-		leafAllowed := intent.Tier != TierGen0HotLeaf || intent.Goal == GoalStorageDense || intent.Override.AllowOuterLeafZSTD
+		leafAllowed := (intent.Tier != TierGen0HotLeaf && !isLeafVLogFastAuto(intent)) || intent.Goal == GoalStorageDense || intent.Override.AllowOuterLeafZSTD
 		sizeAllowed := obs.AvgRecordBytes <= 0 || obs.AvgRecordBytes <= adaptiveDictMaxAvgRecordBytes
 		ratioAllowed := dictRatio > 0 && dictRatio < adaptiveDictMaxRatio
 		if ratioAllowed && obs.ObservedMinLZRatio > 0 {
@@ -844,6 +904,9 @@ func AllowsDict(intent Intent) bool {
 		return false
 	}
 	if intent.Goal == GoalOff || intent.Goal == GoalReadLatency || intent.Goal == GoalWriteSpeed {
+		return false
+	}
+	if isLeafVLogFastAuto(intent) {
 		return false
 	}
 	if intent.Tier == TierGen0CommandWAL || intent.Tier == TierGen0ColumnL0 {

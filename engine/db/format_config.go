@@ -256,8 +256,17 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 	}
 	if !hasCallerCodec {
 		if c, ok := parseValueLogBlockCodec(cfg.ValueLogBlockCodec); ok && c != ValueLogBlockAuto {
-			opts.ValueLog.BlockCodec = c
-			opts.ValueLogIntent.PersistedCodec = true
+			// Legacy format.json stores may record "vlog_compression": "auto"
+			// and allow_outer_leaf_zstd: false alongside a historical
+			// "vlog_block_codec": "zstd" seed. Do not promote that historical
+			// seed into an explicit PersistedCodec pin that would override
+			// StreamLeafVLog's fast-decode Auto policy.
+			m, modeOK := parseValueLogCompressionMode(cfg.ValueLogCompression)
+			isAutoMode := !modeOK || m == 0 || m == ValueLogCompressionAuto
+			if !(isAutoMode && !cfg.AllowOuterLeafZSTD && c == ValueLogBlockZSTD) {
+				opts.ValueLog.BlockCodec = c
+				opts.ValueLogIntent.PersistedCodec = true
+			}
 		}
 	}
 	if !hasCallerPolicy {

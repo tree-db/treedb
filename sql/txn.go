@@ -3159,6 +3159,27 @@ func resolveAndLockDMLIDsInTx(
 	return ids, nil
 }
 
+func filterMultiDMLJoinResult(joinRes *multiDMLJoinResult, allowed map[string]struct{}) {
+	if joinRes == nil || allowed == nil || len(joinRes.matchedIDs) == 0 {
+		return
+	}
+	keep := 0
+	for i, id := range joinRes.matchedIDs {
+		if _, ok := allowed[string(id)]; !ok {
+			continue
+		}
+		joinRes.matchedIDs[keep] = id
+		if joinRes.joinedTbl != nil && i < len(joinRes.joinedTbl.rows) {
+			joinRes.joinedTbl.rows[keep] = joinRes.joinedTbl.rows[i]
+		}
+		keep++
+	}
+	joinRes.matchedIDs = joinRes.matchedIDs[:keep]
+	if joinRes.joinedTbl != nil && keep <= len(joinRes.joinedTbl.rows) {
+		joinRes.joinedTbl.rows = joinRes.joinedTbl.rows[:keep]
+	}
+}
+
 func evalMultiDMLJoinWithRCLock(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -3177,6 +3198,7 @@ func evalMultiDMLJoinWithRCLock(
 	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
 	}
+	var origCandSet map[string]struct{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -3205,6 +3227,17 @@ func evalMultiDMLJoinWithRCLock(
 			}
 			return joinRes, budget, nil
 		}
+		if origCandSet == nil {
+			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
+			for _, id := range joinRes.matchedIDs {
+				origCandSet[string(id)] = struct{}{}
+			}
+		} else {
+			// Keep refreshed fallback join retries restricted to the initial
+			// target set so a concurrent commit cannot cause this statement to
+			// lock or mutate rows that did not qualify in its initial view.
+			filterMultiDMLJoinResult(joinRes, origCandSet)
+		}
 		allLocked := true
 		for _, id := range joinRes.matchedIDs {
 			if !lockTracker.hasLocked(id) {
@@ -3216,10 +3249,10 @@ func evalMultiDMLJoinWithRCLock(
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
 			return joinRes, budget, nil
 		}
-		// Deadlock-freedom rule: if a refreshed pass produces any newly matched
-		// target PK not already locked by this statement, never block waiting on
-		// an out-of-order lock. Restore all locks newly acquired by this
-		// statement and restart sorted bytes.Compare lock acquisition.
+		// Deadlock-freedom rule: if any target ID in the original candidate set
+		// is not yet locked by this statement (e.g. initial pass or reappeared
+		// key), restore all locks newly acquired by this statement and restart
+		// sorted bytes.Compare lock acquisition.
 		if lockTracker.len() > 0 {
 			lockTracker.restoreAll()
 		}
@@ -3524,7 +3557,7 @@ func lockAndReevalIDsInTx(
 		if !already {
 			lockTracker.record(id, prevMode, hadLock)
 		}
-		if anyRefreshed {
+		if anyRefreshed || isPointPK {
 			docBytes, exists := refreshedDoc, refreshedExists
 			if !refreshed {
 				var rErr error
@@ -3541,7 +3574,7 @@ func lockAndReevalIDsInTx(
 				allSurvived = false
 				continue
 			}
-			if !isPointPK && where != nil {
+			if anyRefreshed && !isPointPK && where != nil {
 				stillMatched, wErr := evalDoc(id, docBytes)
 				if wErr != nil {
 					return nil, nil, wErr

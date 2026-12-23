@@ -435,7 +435,7 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 		}
 	})
 
-	t.Run("non_pk_join_newly_matched_row_restarts_sorted", func(t *testing.T) {
+	t.Run("non_pk_join_retry_stays_within_original_target_set", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
@@ -448,9 +448,9 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 			t.Fatalf("INSERT: %v", err)
 		}
 
-		// Tx1 updates row 2 (holding lock on 2) AND flips row 1 (1 < 2) into grp=1,
-		// forcing Tx2's pass 2 to discover newly matched out-of-order row 1 and
-		// perform a full restore + sorted restart.
+		// Tx1 updates row 2 (holding lock on 2) AND flips row 1 (grp 0 -> 1).
+		// Tx2's initial fallback join matched only {2, 3}; on refresh retry, it
+		// must stay within {2, 3} and NOT lock or mutate row 1.
 		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 		if err != nil {
 			t.Fatalf("tx1 BeginTx: %v", err)
@@ -463,7 +463,6 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 			t.Fatalf("tx1 UPDATE 1: %v", err)
 		}
 
-		// Tx2 runs a non-PK-fastpath join matching rows 2 and 3 (blocks on 2).
 		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 		if err != nil {
 			t.Fatalf("tx2 BeginTx: %v", err)
@@ -493,6 +492,18 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out waiting for tx2")
 		}
+
+		// Row 1 did not match pass 0, so tx2 must NOT hold a lock on row 1.
+		tx3, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx3 BeginTx: %v", err)
+		}
+		defer func() { _ = tx3.Rollback() }()
+		var id int64
+		if err := tx3.QueryRowContext(ctx, `SELECT id FROM items2 WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&id); err != nil {
+			t.Fatalf("tx3 NOWAIT on row 1 failed (tx2 locked newly-matching row 1!): %v", err)
+		}
+
 		if err := tx2.Commit(); err != nil {
 			t.Fatalf("tx2 Commit: %v", err)
 		}
@@ -501,8 +512,8 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 1`).Scan(&v1)
 		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 2`).Scan(&v2)
 		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 3`).Scan(&v3)
-		if v1 != 110 || v2 != 125 || v3 != 130 {
-			t.Fatalf("items2 after refresh restart: v1=%d v2=%d v3=%d, want 110, 125, 130", v1, v2, v3)
+		if v1 != 10 || v2 != 125 || v3 != 130 {
+			t.Fatalf("items2 after refresh retry: v1=%d v2=%d v3=%d, want 10, 125, 130", v1, v2, v3)
 		}
 	})
 
@@ -1445,5 +1456,78 @@ func TestUpdateReadCommittedContendedMoreThan8AndDuplicates(t *testing.T) {
 		if bal != want {
 			t.Fatalf("id=%d balance=%d, want %d", id, bal, want)
 		}
+	}
+}
+
+func TestUpdateAndDeleteReturningMissingKeyReleasesLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	drvConnector, err := (&treedbDriver{}).OpenConnector(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenConnector: %v", err)
+	}
+	conn := drvConnector.(*Connector)
+	db := stdsql.OpenDB(conn)
+	defer func() {
+		_ = db.Close()
+		_ = conn.Close()
+	}()
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(16)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE miss_tbl (id INT PRIMARY KEY, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO miss_tbl (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("miss_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	missingID, ok := encodePKQueryValueForSeek(col.Meta().Options.RowSchema.Columns[0], mustIntValForTest(999))
+	if !ok {
+		t.Fatalf("failed to encode missing pk 999")
+	}
+
+	tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("tx1 BeginTx: %v", err)
+	}
+	defer func() { _ = tx1.Rollback() }()
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "update_returning_missing", sql: `UPDATE miss_tbl SET v = 99 WHERE id = 999 RETURNING id`},
+		{name: "delete_returning_missing", sql: `DELETE FROM miss_tbl WHERE id = 999 RETURNING id`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := tx1.QueryContext(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			cnt := 0
+			for rows.Next() {
+				cnt++
+			}
+			rErr := rows.Err()
+			_ = rows.Close()
+			if rErr != nil || cnt != 0 {
+				t.Fatalf("%s: cnt=%d err=%v, want 0, nil", tc.name, cnt, rErr)
+			}
+
+			// Prove tx1 holds NO lock on missing key 999 via NOWAIT LockKey from a separate tx.
+			probe, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction probe: %v", err)
+			}
+			defer func() { _ = probe.Abort() }()
+			acquired, _, _, _, lErr := probe.LockKeyForReadCommittedRefresh(ctx, "miss_tbl", missingID, collections.RowLockModeUpdate, true, false)
+			if lErr != nil || !acquired {
+				t.Fatalf("%s: probe LockKey(NOWAIT) on missing key 999 got acquired=%v err=%v (tx1 leaked lock!)", tc.name, acquired, lErr)
+			}
+		})
 	}
 }

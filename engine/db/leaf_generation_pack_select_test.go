@@ -66,6 +66,26 @@ func TestSelectLeafGenerationPackCandidates_SkipsOversizeCandidateToFitLaterRank
 	}
 }
 
+func TestSelectLeafGenerationPackCandidates_SelectsSingleOversizeActionableWhenNothingFits(t *testing.T) {
+	plan := LeafGenerationPlan{
+		Admission: leafGenerationPlanAdmissionEligible,
+		Candidates: []LeafGenerationPlanGeneration{
+			{GenerationID: 42, BytesTotal: 1000, BytesDead: 600, BytesLive: 400, BytesToCopy: 400},
+		},
+	}
+	selected, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxBytesToCopy:             256,
+		MinReclaimPerByteCopiedPPM: 100_000,
+		allowSingleOversize:        true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if got, want := selected.GenerationIDs, []uint64{42}; len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("GenerationIDs=%v, want %v", got, want)
+	}
+}
+
 func TestSelectLeafGenerationPackCandidates_StopsBeforeLowYieldCandidate(t *testing.T) {
 	plan := LeafGenerationPlan{
 		Admission: leafGenerationPlanAdmissionEligible,

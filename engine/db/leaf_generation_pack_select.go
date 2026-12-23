@@ -18,6 +18,7 @@ type LeafGenerationPackSelectOptions struct {
 	MinReclaimPerByteCopiedPPM int
 	allowZeroDeadConsolidation bool
 	allowCodecUpgradeRepack    bool
+	allowSingleOversize        bool
 }
 
 // LeafGenerationPackSelection summarizes a bounded subset of pack candidates.
@@ -192,7 +193,9 @@ func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGene
 		}
 	}
 	var rejected leafGenerationPackSelectionThresholdRejections
-	for _, gen := range plan.Candidates {
+	var firstOversizeActionable *LeafGenerationPlanGeneration
+	for i := range plan.Candidates {
+		gen := plan.Candidates[i]
 		if err := ctx.Err(); err != nil {
 			return LeafGenerationPackSelection{}, err
 		}
@@ -206,6 +209,13 @@ func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGene
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
 			if ok, flags := leafGenerationPackSelectionThresholdsOK(out.BytesDead+gen.BytesDead, out.BytesToCopy+gen.BytesToCopy, opts); ok || isCodecUpgrade {
 				rejectedOversizeActionable = true
+				if firstOversizeActionable == nil && len(out.GenerationIDs) == 0 && (isCodecUpgrade || func() bool {
+					singleOK, _ := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts)
+					return singleOK
+				}()) {
+					cand := gen
+					firstOversizeActionable = &cand
+				}
 			} else {
 				rejected.merge(flags)
 			}
@@ -225,6 +235,17 @@ func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGene
 			}
 		}
 		appendLeafGenerationPackSelection(&out, gen)
+	}
+	// If opts.allowSingleOversize is enabled (autonomous CompactStorageFull) and
+	// no normal candidate fit within MaxBytesToCopy, still select a single
+	// actionable oversize generation so large packed files (e.g. 547-1107 MiB
+	// under a 256 MiB autonomous budget) cannot be stranded permanently.
+	if opts.allowSingleOversize && len(out.GenerationIDs) == 0 && firstOversizeActionable != nil {
+		if opts.allowCodecUpgradeRepack && firstOversizeActionable.CodecUpgradeEligible {
+			hasCodecUpgrade = true
+		}
+		appendLeafGenerationPackSelection(&out, *firstOversizeActionable)
+		rejectedOversizeActionable = false
 	}
 	finalizeOpts := opts
 	if opts.allowCodecUpgradeRepack && hasCodecUpgrade {

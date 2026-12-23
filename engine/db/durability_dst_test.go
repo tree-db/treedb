@@ -140,11 +140,12 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 	dsttest.Run(t, dsttest.Options{
 		Seeds:         500,
-		Faults:        fault.Enable("disk.corrupt"),
+		Faults:        fault.Enable("disk.corrupt", "host.power-loss").Enable(faults.PowerLossEffects()...),
 		FaultPhase:    2 * time.Second,
 		RecoveryPhase: 1 * time.Second,
 	}, func(h *dsttest.Harness) {
 		corruptRejectedOnRead := h.Sometimes("corruption rejected on read")
+		corruptRejectedOnRecovery := h.Sometimes("corruption rejected on recovery")
 		const dir = "db"
 		want := FormatConfig{
 			Version:                    formatConfigStoreIDVersion,
@@ -212,9 +213,7 @@ func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 			}
 			got, ok, err := loadFormatConfigForDST(w, dir)
 			if err != nil {
-				// Leave as h.Mark: Faults only enables disk.corrupt (no host.power-loss),
-				// so the restart/recovery branch (runs > 1) is never reached in this sweep.
-				h.Mark("corruption rejected on recovery")
+				corruptRejectedOnRecovery()
 				return
 			}
 			if ok && !reflect.DeepEqual(got, want) {
@@ -317,11 +316,12 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 	dsttest.Run(t, dsttest.Options{
 		Seeds:         500,
-		Faults:        fault.Enable("disk.corrupt"),
+		Faults:        fault.Enable("disk.corrupt", "host.power-loss").Enable(faults.PowerLossEffects()...),
 		FaultPhase:    2 * time.Second,
 		RecoveryPhase: 1 * time.Second,
 	}, func(h *dsttest.Harness) {
 		corruptRejectedOnRead := h.Sometimes("corruption rejected on read")
+		corruptRejectedOnRecovery := h.Sometimes("corruption rejected on recovery")
 		const dir = "leaf_vlog"
 		want := newLeafGenerationManifest(10)
 		want.ManifestRevision = 7
@@ -392,9 +392,7 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 			}
 			got, decErr := decodeLeafGenerationManifest(raw, leafGenerationManifestFileName)
 			if decErr != nil {
-				// Leave as h.Mark: Faults only enables disk.corrupt (no host.power-loss),
-				// so the restart/recovery branch (runs > 1) is never reached in this sweep.
-				h.Mark("corruption rejected on recovery")
+				corruptRejectedOnRecovery()
 				return
 			}
 			if !reflect.DeepEqual(got, want) {

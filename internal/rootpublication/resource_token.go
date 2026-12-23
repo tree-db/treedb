@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -204,33 +205,44 @@ func stableLogicalObligationKey(obligation StableLogicalObligation) stableLogica
 	}
 }
 
+func stableLogicalObligationSameKey(left, right StableLogicalObligation) bool {
+	return left.Class == right.Class &&
+		left.Kind == right.Kind &&
+		left.Namespace == right.Namespace &&
+		left.Generation == right.Generation &&
+		left.PartID == right.PartID &&
+		left.FileID == right.FileID &&
+		left.Offset == right.Offset &&
+		left.Length == right.Length &&
+		left.Reachability == right.Reachability
+}
+
 func stableLogicalObligationLess(left, right StableLogicalObligation) bool {
-	leftKey, rightKey := stableLogicalObligationKey(left), stableLogicalObligationKey(right)
-	if leftKey.class != rightKey.class {
-		return leftKey.class < rightKey.class
+	if left.Class != right.Class {
+		return left.Class < right.Class
 	}
-	if leftKey.kind != rightKey.kind {
-		return leftKey.kind < rightKey.kind
+	if left.Kind != right.Kind {
+		return left.Kind < right.Kind
 	}
-	if leftKey.namespace != rightKey.namespace {
-		return leftKey.namespace < rightKey.namespace
+	if left.Namespace != right.Namespace {
+		return left.Namespace < right.Namespace
 	}
-	if leftKey.generation != rightKey.generation {
-		return leftKey.generation < rightKey.generation
+	if left.Generation != right.Generation {
+		return left.Generation < right.Generation
 	}
-	if leftKey.partID != rightKey.partID {
-		return leftKey.partID < rightKey.partID
+	if left.PartID != right.PartID {
+		return left.PartID < right.PartID
 	}
-	if leftKey.fileID != rightKey.fileID {
-		return leftKey.fileID < rightKey.fileID
+	if left.FileID != right.FileID {
+		return left.FileID < right.FileID
 	}
-	if leftKey.offset != rightKey.offset {
-		return leftKey.offset < rightKey.offset
+	if left.Offset != right.Offset {
+		return left.Offset < right.Offset
 	}
-	if leftKey.length != rightKey.length {
-		return leftKey.length < rightKey.length
+	if left.Length != right.Length {
+		return left.Length < right.Length
 	}
-	return leftKey.reachability < rightKey.reachability
+	return left.Reachability < right.Reachability
 }
 
 func validateStableLogicalObligation(obligation StableLogicalObligation, reachability ReachabilityField) error {
@@ -272,14 +284,12 @@ func normalizeStableLogicalObligations(obligations []StableLogicalObligation, re
 		if strictlySorted {
 			return normalized[:len(normalized):len(normalized)], nil
 		}
-		sort.Slice(normalized, func(i, j int) bool {
-			return stableLogicalObligationLess(normalized[i], normalized[j])
-		})
+		slices.SortFunc(normalized, compareResourceObligation)
 		write := 0
 		for _, obligation := range normalized {
 			if write > 0 {
 				prev := normalized[write-1]
-				if stableLogicalObligationKey(prev) == stableLogicalObligationKey(obligation) {
+				if stableLogicalObligationSameKey(prev, obligation) {
 					if prev != obligation {
 						key := stableLogicalObligationKey(obligation)
 						return nil, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
@@ -298,14 +308,13 @@ func normalizeStableLogicalObligations(obligations []StableLogicalObligation, re
 		if err := validateStableLogicalObligation(obligation, reachability); err != nil {
 			return nil, err
 		}
-		key := stableLogicalObligationKey(obligation)
 		duplicate := false
 		for _, existing := range normalized {
-			if stableLogicalObligationKey(existing) != key {
+			if !stableLogicalObligationSameKey(existing, obligation) {
 				continue
 			}
 			if existing != obligation {
-				return nil, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
+				return nil, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, stableLogicalObligationKey(obligation))
 			}
 			duplicate = true
 			break
@@ -314,9 +323,7 @@ func normalizeStableLogicalObligations(obligations []StableLogicalObligation, re
 			normalized = append(normalized, obligation)
 		}
 	}
-	sort.Slice(normalized, func(i, j int) bool {
-		return stableLogicalObligationLess(normalized[i], normalized[j])
-	})
+	slices.SortFunc(normalized, compareResourceObligation)
 	return normalized[:len(normalized):len(normalized)], nil
 }
 

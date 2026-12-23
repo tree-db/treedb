@@ -580,6 +580,86 @@ func TestRLS_TextSearch_Isolation(t *testing.T) {
 	}
 }
 
+func TestRLS_TextSearch_FastPathSkipsAllowSetAndFallsBack(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_text_fastpath",
+		Indexes: []IndexDefinition{
+			{Name: "tenant_idx", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		TextIndexes: []TextIndexDefinition{
+			{
+				Name:    "body_idx",
+				Version: TextIndexVersionV2,
+				Fields:  []TextIndexField{{Field: "body", Weight: 1}},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_text_fastpath")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	var ids, docs [][]byte
+	// Seed many tenant-a docs so materializing the tenant allow-set would be visible.
+	for i := 0; i < 64; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("a%03d", i)))
+		body := "routine filler entry"
+		if i == 0 {
+			body = "uniquetokenalpha owned hit"
+		}
+		docs = append(docs, []byte(fmt.Sprintf(`{"tenant_id":"tenant-a","body":"%s"}`, body)))
+	}
+	// Seed a tenant-b doc that strictly outranks tenant-a's hit (TF=2 vs TF=1)
+	// so the foreign doc lands in top-1 and must trigger the exact fallback.
+	ids = append(ids, []byte("b1"))
+	docs = append(docs, []byte(`{"tenant_id":"tenant-b","body":"uniquetokenbeta uniquetokenbeta foreign top"}`))
+	ids = append(ids, []byte("a_beta"))
+	docs = append(docs, []byte(`{"tenant_id":"tenant-a","body":"uniquetokenbeta owned second"}`))
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+
+	// 1. All top-K hits owned -> fast path must bypass buildRLSAllowedDocIDSet.
+	fastResp, err := col.SearchTextContext(ctxA, TextSearchOptions{
+		IndexName: "body_idx",
+		Query:     "uniquetokenalpha",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("SearchTextContext(fast): %v", err)
+	}
+	if len(fastResp.Results) != 1 || string(fastResp.Results[0].DocumentID) != "a000" {
+		t.Fatalf("fast got=%+v, want only a000", fastResp.Results)
+	}
+	if fastResp.Stats.TextScalarPrefilterIDs != 0 {
+		t.Fatalf("fast path materialized allow-set: TextScalarPrefilterIDs=%d want 0", fastResp.Stats.TextScalarPrefilterIDs)
+	}
+
+	// 2. Foreign doc in top-K -> exact fallback must run and return only owned hit.
+	fbResp, err := col.SearchTextContext(ctxA, TextSearchOptions{
+		IndexName: "body_idx",
+		Query:     "uniquetokenbeta",
+		TopK:      1,
+	})
+	if err != nil {
+		t.Fatalf("SearchTextContext(fallback): %v", err)
+	}
+	if len(fbResp.Results) != 1 || string(fbResp.Results[0].DocumentID) != "a_beta" {
+		t.Fatalf("fallback got=%+v, want only a_beta", fbResp.Results)
+	}
+	if fbResp.Stats.TextScalarPrefilterIDs == 0 {
+		t.Fatalf("expected fallback to apply tenant prefilter, got TextScalarPrefilterIDs=0")
+	}
+}
+
 func TestRLS_ColumnAggregateMetadataGuard(t *testing.T) {
 	// 1. Direct unit test of prepareColumnAggregateMetadataRunner guard.
 	if _, err := prepareColumnAggregateMetadataRunner(columnPhysicalScanSnapshotView{rlsEnforced: true}, ColumnPhysicalQueryRequest{

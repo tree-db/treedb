@@ -1345,13 +1345,80 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	if bypass {
 		return c.searchTextUncheckedContext(ctx, opts)
 	}
-	// Build the RLS-visible document ID set and apply it inside text search
-	// before TopK truncation so foreign documents never crowd out owned hits.
+	wantDocs := opts.IncludeDocuments
+	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
+	filterResults := func(results []TextSearchResult) (filtered []TextSearchResult, allAllowed bool, err error) {
+		filtered = make([]TextSearchResult, 0, len(results))
+		var scratch []byte
+		allAllowed = true
+		for _, r := range results {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			doc := r.Document
+			if projected || len(doc) == 0 {
+				fetched, found, getErr := c.getIntoUnchecked(r.DocumentID, scratch[:0])
+				if getErr != nil {
+					return nil, false, getErr
+				}
+				scratch = fetched
+				if !found {
+					allAllowed = false
+					continue
+				}
+				doc = fetched
+			}
+			allowed, checkErr := c.CheckRLSRead(ctx, p, policy, doc)
+			if checkErr != nil {
+				return nil, false, checkErr
+			}
+			if !allowed {
+				allAllowed = false
+				continue
+			}
+			if !wantDocs {
+				r.Document = nil
+			}
+			r.Rank = len(filtered) + 1
+			filtered = append(filtered, r)
+		}
+		return filtered, allAllowed, nil
+	}
+
+	// Fast path: probe top-K without materializing the full tenant allow-set.
+	// On single-tenant collections (or queries whose top-K hits are all owned),
+	// if every returned hit passes CheckRLSRead and the candidate search did not
+	// truncate, no foreign document could have crowded out an owned hit. This
+	// avoids scanning and bytes.Clone-ing the entire tenant posting list into a
+	// SortedDocIDSet (#1222).
+	if !opts.Explain {
+		fastOpts := opts
+		fastOpts.IncludeDocuments = true
+		if fastResp, fastErr := c.searchTextUncheckedContext(ctx, fastOpts); fastErr == nil {
+			if !fastResp.Stats.Truncated {
+				filtered, allAllowed, fErr := filterResults(fastResp.Results)
+				if fErr != nil {
+					return TextSearchResponse{}, fErr
+				}
+				if allAllowed {
+					fastResp.Results = filtered
+					return fastResp, nil
+				}
+			}
+		} else if ctx != nil && ctx.Err() != nil {
+			return TextSearchResponse{}, ctx.Err()
+		}
+	}
+
+	// Exact fallback: build the RLS-visible document ID set and apply it inside
+	// text search before TopK truncation so foreign documents cannot crowd out
+	// owned hits.
 	allowedSet, err := c.buildRLSAllowedDocIDSet(ctx, p, policy, nil)
 	if err != nil {
 		return TextSearchResponse{}, err
 	}
-	wantDocs := opts.IncludeDocuments
 	fetchOpts := opts
 	fetchOpts.IncludeDocuments = true
 	rlsIDs := sortedScalarIDs(&allowedSet)
@@ -1361,39 +1428,9 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	if err != nil {
 		return resp, err
 	}
-	filtered := make([]TextSearchResult, 0, len(resp.Results))
-	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
-	var scratch []byte
-	for _, r := range resp.Results {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return TextSearchResponse{}, err
-			}
-		}
-		doc := r.Document
-		if projected || len(doc) == 0 {
-			fetched, found, getErr := c.getIntoUnchecked(r.DocumentID, scratch[:0])
-			if getErr != nil {
-				return TextSearchResponse{}, getErr
-			}
-			scratch = fetched
-			if !found {
-				continue
-			}
-			doc = fetched
-		}
-		allowed, checkErr := c.CheckRLSRead(ctx, p, policy, doc)
-		if checkErr != nil {
-			return TextSearchResponse{}, checkErr
-		}
-		if !allowed {
-			continue
-		}
-		if !wantDocs {
-			r.Document = nil
-		}
-		r.Rank = len(filtered) + 1
-		filtered = append(filtered, r)
+	filtered, _, err := filterResults(resp.Results)
+	if err != nil {
+		return TextSearchResponse{}, err
 	}
 	resp.Results = filtered
 	return resp, nil

@@ -951,7 +951,8 @@ func CompeteCandidates(
 	incompressibleStreak int,
 	cands []CandidateObservation,
 ) (CompetitionResult, error) {
-	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+	if (intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid()) ||
+		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) {
 		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
 	}
 	effObj := resolveCompetitionObjective(intent, obj)
@@ -1373,10 +1374,10 @@ func CompeteCandidatesWithProfile(
 	}
 
 	effLim := lim
-	if !validPositiveFloat(effLim.MaxReadAmpFactor) {
+	if validPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) || !validPositiveFloat(effLim.MaxReadAmpFactor) {
 		effLim.MaxReadAmpFactor = spec.MaxReadAmpFactor
 	}
-	if effLim.MaxDecodeNsPerByte <= 0 {
+	if validPositiveFloat(intent.ObjectiveOverrides.MaxDecodeNsPerByte) || effLim.MaxDecodeNsPerByte <= 0 {
 		effLim.MaxDecodeNsPerByte = spec.MaxDecodeNsPerByte
 	}
 	if !validPositiveFloat(effLim.MinCompressibilitySave) || effLim.MinCompressibilitySave >= 1.0 {

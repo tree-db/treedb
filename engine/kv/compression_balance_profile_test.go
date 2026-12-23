@@ -166,6 +166,7 @@ func TestPublicCompressionBalanceProfiles_AllConstructorsReopenAndRootFacade(t *
 			{SavedBytesWeight: -1},
 			{EncodeTimeWeight: math.NaN()},
 			{DecodeTimeWeight: math.Inf(1)},
+			{MaxReadAmpFactor: 0.5},
 			{CalibrationMode: treedb.CompressionCalibrationMode(9)},
 		}
 		for i, pc := range badCfgCases {
@@ -197,6 +198,83 @@ func TestPublicCompressionBalanceProfiles_AllConstructorsReopenAndRootFacade(t *
 		}
 		if cfg.CompressionProfile != "" {
 			t.Fatalf("transient TREEDB_COMPRESSION_PROFILE persisted into format.json: %q", cfg.CompressionProfile)
+		}
+
+		// Env override on an EXISTING persisted format.json must NOT clobber it.
+		t.Setenv("TREEDB_COMPRESSION_PROFILE", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_PROFILE")
+		persistDir := t.TempDir()
+		pOpts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, persistDir)
+		pOpts.ValueLog.BalanceProfile = treedb.CompressionBalanceBalanced
+		pOpts.BackgroundCheckpointInterval = -1
+		pOpts.BackgroundCheckpointIdleDuration = -1
+		pOpts.BackgroundStorageCompactionInterval = -1
+		pDB, err := treedb.Open(pOpts)
+		if err != nil {
+			t.Fatalf("Open(persisted balanced): %v", err)
+		}
+		if err := pDB.Set([]byte("p"), []byte(strings.Repeat("persist-", 16))); err != nil {
+			_ = pDB.Close()
+			t.Fatalf("Set: %v", err)
+		}
+		if err := pDB.Close(); err != nil {
+			t.Fatalf("Close(persisted balanced): %v", err)
+		}
+
+		t.Setenv("TREEDB_COMPRESSION_PROFILE", "fastest_prefer_speed")
+		envReopenOpts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, persistDir)
+		envReopenOpts.BackgroundCheckpointInterval = -1
+		envReopenOpts.BackgroundCheckpointIdleDuration = -1
+		envReopenOpts.BackgroundStorageCompactionInterval = -1
+		envReopenDB, err := treedb.Open(envReopenOpts)
+		if err != nil {
+			t.Fatalf("Open(env override existing): %v", err)
+		}
+		if val, err := envReopenDB.Get([]byte("p")); err != nil || string(val) != strings.Repeat("persist-", 16) {
+			_ = envReopenDB.Close()
+			t.Fatalf("Get after env override: err=%v val=%q", err, val)
+		}
+		if err := envReopenDB.Close(); err != nil {
+			t.Fatalf("Close(env override existing): %v", err)
+		}
+		afterEnvCfg, ok, err := treedbdb.LoadFormatConfig(persistDir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig(after env override existing): ok=%t err=%v", ok, err)
+		}
+		if afterEnvCfg.CompressionProfile != "balanced" {
+			t.Fatalf("TREEDB_COMPRESSION_PROFILE clobbered persisted CompressionProfile: got %q, want %q", afterEnvCfg.CompressionProfile, "balanced")
+		}
+
+		// Backwards-compat reopen of an existing format.json lacking compression_profile.
+		t.Setenv("TREEDB_COMPRESSION_PROFILE", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_PROFILE")
+		legacyDir := t.TempDir()
+		if err := treedbdb.SaveFormatConfig(legacyDir, treedbdb.FormatConfig{
+			DurabilityProfile:   treedbdb.ProfileCommandWALDurable,
+			RequiredFeatures:    []string{treedbdb.RequiredFeatureCommandWALV2, treedbdb.RequiredFeatureFreelistPatriciaV2},
+			ValueLogCompression: "auto",
+			ValueLogBlockCodec:  "auto",
+			ValueLogAutoPolicy:  "balanced",
+		}); err != nil {
+			t.Fatalf("SaveFormatConfig(legacy format.json): %v", err)
+		}
+		legacyRaw, err := os.ReadFile(filepath.Join(legacyDir, "format.json"))
+		if err != nil {
+			t.Fatalf("ReadFile(legacy format.json): %v", err)
+		}
+		if strings.Contains(string(legacyRaw), `"compression_profile"`) {
+			t.Fatalf("expected legacy format.json to omit compression_profile, got %s", legacyRaw)
+		}
+		legacyOpts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, legacyDir)
+		legacyOpts.BackgroundCheckpointInterval = -1
+		legacyOpts.BackgroundCheckpointIdleDuration = -1
+		legacyOpts.BackgroundStorageCompactionInterval = -1
+		legacyDB, err := treedb.Open(legacyOpts)
+		if err != nil {
+			t.Fatalf("Open(legacy format.json without compression_profile): %v", err)
+		}
+		if err := legacyDB.Close(); err != nil {
+			t.Fatalf("Close(legacyDB): %v", err)
 		}
 	})
 }

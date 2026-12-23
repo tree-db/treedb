@@ -1234,10 +1234,28 @@ func (c *CompressionPolicyConfig) Validate() error {
 			return fmt.Errorf("treedb: invalid compression policy config %s=%v", f.name, f.val)
 		}
 	}
+	if c.MaxReadAmpFactor > 0 && c.MaxReadAmpFactor < 1.0 {
+		return fmt.Errorf("treedb: invalid compression policy config MaxReadAmpFactor=%v (must be 0 or >= 1.0)", c.MaxReadAmpFactor)
+	}
 	if !c.CalibrationMode.Valid() {
 		return fmt.Errorf("treedb: invalid compression calibration mode %d", c.CalibrationMode)
 	}
 	return nil
+}
+
+func applyCompressionPolicyConfig(intent *compresspolicy.Intent, cfg *CompressionPolicyConfig) {
+	if intent == nil || cfg == nil {
+		return
+	}
+	intent.CalibrationMode = compresspolicy.CalibrationMode(cfg.CalibrationMode)
+	intent.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{
+		SavedBytesWeight:   cfg.SavedBytesWeight,
+		EncodeTimeWeight:   cfg.EncodeTimeWeight,
+		DecodeTimeWeight:   cfg.DecodeTimeWeight,
+		MinEncodeMBps:      cfg.MinEncodeMBps,
+		MaxDecodeNsPerByte: cfg.MaxDecodeNsPerByte,
+		MaxReadAmpFactor:   cfg.MaxReadAmpFactor,
+	}
 }
 
 func cloneCompressionPolicyConfig(c *CompressionPolicyConfig) *CompressionPolicyConfig {
@@ -3234,6 +3252,8 @@ func open(opts Options, nativeSemanticOwner bool) (*DB, error) {
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
+			hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD := valueLogCallerExplicitnessForMerge(opts)
+			cfg.applyPersistedCompressionProfile(&opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 		}
 	}
 	if opts.ChunkSize == 0 {

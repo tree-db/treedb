@@ -2878,6 +2878,21 @@ func (db *DB) valueLogGenerationDisabled() bool {
 	return db == nil || db.valueLogGenerationPolicy == uint8(backenddb.ValueLogGenerationOff)
 }
 
+func applyCompressionPolicyConfig(intent *compresspolicy.Intent, cfg *backenddb.CompressionPolicyConfig) {
+	if intent == nil || cfg == nil {
+		return
+	}
+	intent.CalibrationMode = compresspolicy.CalibrationMode(cfg.CalibrationMode)
+	intent.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{
+		SavedBytesWeight:   cfg.SavedBytesWeight,
+		EncodeTimeWeight:   cfg.EncodeTimeWeight,
+		DecodeTimeWeight:   cfg.DecodeTimeWeight,
+		MinEncodeMBps:      cfg.MinEncodeMBps,
+		MaxDecodeNsPerByte: cfg.MaxDecodeNsPerByte,
+		MaxReadAmpFactor:   cfg.MaxReadAmpFactor,
+	}
+}
+
 func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec valuelog.BlockCodec) compresspolicy.Intent {
 	stream := compresspolicy.StreamValueVLog
 	if tier == compresspolicy.TierGen0HotLeaf {
@@ -2886,17 +2901,12 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec
 	if db == nil {
 		return compresspolicy.Intent{Tier: tier, Stream: stream}
 	}
-	var calibMode compresspolicy.CalibrationMode
-	if db.valueLogPolicyConfig != nil {
-		calibMode = compresspolicy.CalibrationMode(db.valueLogPolicyConfig.CalibrationMode)
-	}
-	return compresspolicy.Intent{
-		Goal:            db.valueLogCompressionGoal,
-		BalanceProfile:  db.valueLogBalanceProfile,
-		CalibrationMode: calibMode,
-		Tier:            tier,
-		Stream:          stream,
-		Durability:      db.compressPolicyDurability(),
+	intent := compresspolicy.Intent{
+		Goal:           db.valueLogCompressionGoal,
+		BalanceProfile: db.valueLogBalanceProfile,
+		Tier:           tier,
+		Stream:         stream,
+		Durability:     db.compressPolicyDurability(),
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:             true,
 			Mode:                vlogCompressionModeToPolicy(db.valueLogCompressionMode),
@@ -2910,6 +2920,8 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec
 			DisableGenerational: db.valueLogGenerationDisabled(),
 		},
 	}
+	applyCompressionPolicyConfig(&intent, db.valueLogPolicyConfig)
+	return intent
 }
 
 func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {

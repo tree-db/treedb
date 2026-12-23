@@ -625,3 +625,65 @@ func TestCP5_AutotuneCandidatePreservesMeasuredDecodeCost(t *testing.T) {
 		t.Fatalf("DecodeNsEstimate = %d, want measured %d", got.DecodeNsEstimate, measured)
 	}
 }
+
+func TestCompressPolicy_BalanceProfilePreservesExplicitBlockAndDictModes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rawMode  vlogCompressionMode
+		wantMode vlogCompressionMode
+	}{
+		{name: "default_becomes_auto", rawMode: vlogCompressionDefault, wantMode: vlogCompressionAuto},
+		{name: "auto_stays_auto", rawMode: vlogCompressionAuto, wantMode: vlogCompressionAuto},
+		{name: "block_preserved", rawMode: vlogCompressionBlock, wantMode: vlogCompressionBlock},
+		{name: "dict_preserved", rawMode: vlogCompressionDict, wantMode: vlogCompressionDict},
+		{name: "off_preserved", rawMode: vlogCompressionOff, wantMode: vlogCompressionOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			cached, err := Open(dir, backend, Options{
+				MemtableMode:           "cow_btree",
+				DisableWAL:             true,
+				AllowUnsafe:            true,
+				ValueLogCompression:    uint8(tc.rawMode),
+				ValueLogBalanceProfile: uint8(compresspolicy.BalanceReadHeavyFullSection),
+				ValueLogPolicyConfig: &backenddb.CompressionPolicyConfig{
+					SavedBytesWeight:   1.5,
+					EncodeTimeWeight:   2.5,
+					DecodeTimeWeight:   3.5,
+					MinEncodeMBps:      120,
+					MaxDecodeNsPerByte: 4.0,
+					MaxReadAmpFactor:   3.0,
+					CalibrationMode:    backenddb.CompressionCalibrationDeterministicPriors,
+				},
+			})
+			if err != nil {
+				_ = backend.Close()
+				t.Fatalf("open cached: %v", err)
+			}
+			defer func() { _ = cached.Close() }()
+
+			if cached.valueLogCompressionMode != uint8(tc.wantMode) {
+				t.Fatalf("valueLogCompressionMode=%d, want %d", cached.valueLogCompressionMode, tc.wantMode)
+			}
+			intent := cached.compressPolicyIntent(compresspolicy.TierGen0HotValue, cached.valueLogBlockCodec)
+			wantOv := compresspolicy.BalanceObjectiveOverrides{
+				SavedBytesWeight:   1.5,
+				EncodeTimeWeight:   2.5,
+				DecodeTimeWeight:   3.5,
+				MinEncodeMBps:      120,
+				MaxDecodeNsPerByte: 4.0,
+				MaxReadAmpFactor:   3.0,
+			}
+			if intent.ObjectiveOverrides != wantOv {
+				t.Fatalf("ObjectiveOverrides=%+v, want %+v", intent.ObjectiveOverrides, wantOv)
+			}
+			if intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors {
+				t.Fatalf("CalibrationMode=%v, want deterministic_priors", intent.CalibrationMode)
+			}
+		})
+	}
+}

@@ -15057,43 +15057,46 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	policyDisableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
 	explicitOffMode := rawValueLogCompressionMode == vlogCompressionOff
 	if valueLogCompressionGoal != compresspolicy.GoalAuto || (valueLogBalanceProfile != compresspolicy.BalanceAuto && !explicitOffMode) {
-		var calibMode compresspolicy.CalibrationMode
-		if valueLogPolicyConfig != nil {
-			calibMode = compresspolicy.CalibrationMode(valueLogPolicyConfig.CalibrationMode)
+		gen0ValIntentCfg := compresspolicy.Intent{
+			Goal:           valueLogCompressionGoal,
+			BalanceProfile: valueLogBalanceProfile,
+			Tier:           compresspolicy.TierGen0HotValue,
+			Durability:     policyDurability,
+			Override:       compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}
-		gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:            valueLogCompressionGoal,
-			BalanceProfile:  valueLogBalanceProfile,
-			CalibrationMode: calibMode,
-			Tier:            compresspolicy.TierGen0HotValue,
-			Durability:      policyDurability,
-			Override:        compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
-		}, compresspolicy.StreamObservation{})
-		gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:            valueLogCompressionGoal,
-			BalanceProfile:  valueLogBalanceProfile,
-			CalibrationMode: calibMode,
-			Tier:            compresspolicy.TierGen0HotLeaf,
-			Durability:      policyDurability,
+		applyCompressionPolicyConfig(&gen0ValIntentCfg, valueLogPolicyConfig)
+		gen0Val := compresspolicy.Resolve(gen0ValIntentCfg, compresspolicy.StreamObservation{})
+		gen0LeafIntentCfg := compresspolicy.Intent{
+			Goal:           valueLogCompressionGoal,
+			BalanceProfile: valueLogBalanceProfile,
+			Tier:           compresspolicy.TierGen0HotLeaf,
+			Durability:     policyDurability,
 			Override: compresspolicy.ExplicitOverride{
 				AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
 				DisableGenerational: policyDisableGen,
 			},
-		}, compresspolicy.StreamObservation{})
-		gen1 := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:            valueLogCompressionGoal,
-			BalanceProfile:  valueLogBalanceProfile,
-			CalibrationMode: calibMode,
-			Tier:            compresspolicy.TierGen1WarmRewrite,
-			Durability:      policyDurability,
-			Override:        compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
-		}, compresspolicy.StreamObservation{})
+		}
+		applyCompressionPolicyConfig(&gen0LeafIntentCfg, valueLogPolicyConfig)
+		gen0Leaf := compresspolicy.Resolve(gen0LeafIntentCfg, compresspolicy.StreamObservation{})
+		gen1IntentCfg := compresspolicy.Intent{
+			Goal:           valueLogCompressionGoal,
+			BalanceProfile: valueLogBalanceProfile,
+			Tier:           compresspolicy.TierGen1WarmRewrite,
+			Durability:     policyDurability,
+			Override:       compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
+		}
+		applyCompressionPolicyConfig(&gen1IntentCfg, valueLogPolicyConfig)
+		gen1 := compresspolicy.Resolve(gen1IntentCfg, compresspolicy.StreamObservation{})
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
 			valueLogHotBlockCodecMinLZ = false
 			valueLogHotLeafBlockCodecMinLZ = false
 		} else {
-			valueLogCompressionMode = vlogCompressionAuto
+			if valueLogCompressionGoal != compresspolicy.GoalAuto ||
+				rawValueLogCompressionMode == vlogCompressionDefault ||
+				rawValueLogCompressionMode == vlogCompressionAuto {
+				valueLogCompressionMode = vlogCompressionAuto
+			}
 			// Keep an explicit caller BlockCodec override when configured via
 			// BalanceProfile (e.g. BlockCodec != ValueLogBlockAuto).
 			if valueLogCompressionGoal != compresspolicy.GoalAuto || rawBlockCodecAuto {
@@ -15129,6 +15132,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			DisableGenerational: policyDisableGen,
 		},
 	}
+	applyCompressionPolicyConfig(&gen0ValIntent, valueLogPolicyConfig)
 	defaultHoldBytes, defaultProbeBytes := compresspolicy.Gen0IncompressibleHoldCadence(gen0ValIntent)
 	valueLogIncompressibleHold := opts.ValueLogIncompressibleHoldBytes
 	if valueLogIncompressibleHold <= 0 {

@@ -268,14 +268,53 @@ func BalanceObjectiveSpecForProfile(profile BalanceProfile) BalanceObjectiveSpec
 	}
 }
 
+// BalanceObjectiveOverrides carries optional positive overrides for continuous
+// utility weights and hard feasibility bounds applied on top of the resolved
+// BalanceObjectiveSpec. Zero values inherit the profile default.
+// It is a flat value struct of float64 fields so Intent remains comparable.
+type BalanceObjectiveOverrides struct {
+	SavedBytesWeight   float64
+	EncodeTimeWeight   float64
+	DecodeTimeWeight   float64
+	MinEncodeMBps      float64
+	MaxDecodeNsPerByte float64
+	MaxReadAmpFactor   float64
+}
+
+func applyBalanceObjectiveOverrides(spec BalanceObjectiveSpec, ov BalanceObjectiveOverrides) BalanceObjectiveSpec {
+	if validPositiveFloat(ov.SavedBytesWeight) {
+		spec.SavedBytesWeight = ov.SavedBytesWeight
+	}
+	if validPositiveFloat(ov.EncodeTimeWeight) {
+		spec.EncodeTimeWeight = ov.EncodeTimeWeight
+	}
+	if validPositiveFloat(ov.DecodeTimeWeight) {
+		spec.DecodeTimeWeight = ov.DecodeTimeWeight
+	}
+	if validPositiveFloat(ov.MinEncodeMBps) {
+		spec.MinEncodeMBps = ov.MinEncodeMBps
+	}
+	if validPositiveFloat(ov.MaxDecodeNsPerByte) {
+		spec.MaxDecodeNsPerByte = ov.MaxDecodeNsPerByte
+	}
+	if validPositiveFloat(ov.MaxReadAmpFactor) {
+		spec.MaxReadAmpFactor = ov.MaxReadAmpFactor
+	}
+	return spec
+}
+
 // ResolveBalanceObjective deterministically maps (Intent, SectionRole) onto the
 // effective BalanceProfile and BalanceObjectiveSpec.
 func ResolveBalanceObjective(intent Intent, role SectionRole) (BalanceProfile, BalanceObjectiveSpec) {
-	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
 		return BalanceOff, BalanceObjectiveSpec{}
 	}
 	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
-		return intent.BalanceProfile, BalanceObjectiveSpecForProfile(intent.BalanceProfile)
+		return intent.BalanceProfile, applyBalanceObjectiveOverrides(
+			BalanceObjectiveSpecForProfile(intent.BalanceProfile),
+			intent.ObjectiveOverrides,
+		)
 	}
 
 	var prof BalanceProfile
@@ -322,5 +361,8 @@ func ResolveBalanceObjective(intent Intent, role SectionRole) (BalanceProfile, B
 		}
 	}
 
-	return prof, BalanceObjectiveSpecForProfile(prof)
+	return prof, applyBalanceObjectiveOverrides(
+		BalanceObjectiveSpecForProfile(prof),
+		intent.ObjectiveOverrides,
+	)
 }

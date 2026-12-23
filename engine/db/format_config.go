@@ -202,6 +202,10 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 			cfg.AllowOuterLeafZSTD = existing.AllowOuterLeafZSTD
 			cfg.ValueLogBlockCodecExplicit = existing.ValueLogBlockCodecExplicit
 			cfg.CompressionProfile = existing.CompressionProfile
+		} else if existing.CompressionProfile != "" {
+			// Bare reopen on an existing store (e.g. direct engine/db.Open)
+			// must not erase a persisted compression_profile.
+			cfg.CompressionProfile = existing.CompressionProfile
 		}
 		if cfg.StoreID == 0 && existing.StoreID != 0 {
 			cfg.StoreID = existing.StoreID
@@ -303,6 +307,13 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLogIntent.PersistedAllowLeafZSTD = true
 	}
+	cfg.applyPersistedCompressionProfile(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
+}
+
+func (cfg FormatConfig) applyPersistedCompressionProfile(opts *Options, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts == nil {
+		return
+	}
 	if !opts.ValueLogIntent.CallerBalanceProfile &&
 		!hasCallerMode && !hasCallerCodec && !hasCallerPolicy && !hasCallerAllowLeafZSTD &&
 		opts.ValueLog.BalanceProfile == CompressionBalanceAuto &&
@@ -314,6 +325,19 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 			}
 		}
 	}
+}
+
+func valueLogCallerExplicitnessForMerge(opts Options) (hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts.ValueLogIntent.HasSeeded {
+		return opts.ValueLogIntent.CallerMode,
+			opts.ValueLogIntent.CallerCodec,
+			opts.ValueLogIntent.CallerPolicy,
+			opts.ValueLogIntent.CallerAllowLeafZSTD
+	}
+	return opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto),
+		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+		opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
 }
 
 func valueLogIntentInheritance(opts Options) (modeInherited, codecInherited, policyInherited bool) {
@@ -1139,18 +1163,7 @@ func applyFormatConfigForMaintenanceWithOptions(opts *Options, allowCommandWAL b
 	}
 	opts.CommandWAL = opts.CommandWAL || requiresCommandWAL
 	cfg.ApplyIndexFormatToOptions(opts)
-	var hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool
-	if opts.ValueLogIntent.HasSeeded {
-		hasCallerMode = opts.ValueLogIntent.CallerMode
-		hasCallerCodec = opts.ValueLogIntent.CallerCodec
-		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy
-		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD
-	} else {
-		hasCallerMode = opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto)
-		hasCallerCodec = opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto
-		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
-		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
-	}
+	hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD := valueLogCallerExplicitnessForMerge(*opts)
 	cfg.ApplyCompressionFormatToOptions(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 	return nil
 }

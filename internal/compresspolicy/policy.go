@@ -242,16 +242,17 @@ type StreamObservation struct {
 
 // Intent is the full semantic input to the compression policy compiler.
 type Intent struct {
-	Goal            CompressionGoal
-	Tier            LifecycleTier
-	Stream          StreamClass
-	Access          AccessHint
-	Durability      DurabilitySensitivity
-	Override        ExplicitOverride
-	BalanceProfile  BalanceProfile
-	CalibrationMode CalibrationMode
-	Calibrator      *Calibrator
-	Registry        *CodecRegistry
+	Goal               CompressionGoal
+	Tier               LifecycleTier
+	Stream             StreamClass
+	Access             AccessHint
+	Durability         DurabilitySensitivity
+	Override           ExplicitOverride
+	BalanceProfile     BalanceProfile
+	ObjectiveOverrides BalanceObjectiveOverrides
+	CalibrationMode    CalibrationMode
+	Calibrator         *Calibrator
+	Registry           *CodecRegistry
 }
 
 // Decision is the compiled compression plan for a given Intent and observation.
@@ -527,7 +528,8 @@ func defaultZSTDLevelForTier(tier LifecycleTier, goal CompressionGoal) ZSTDLevel
 //     winner_codec, skip_reason, holdoff_active) with zero per-key or per-dict
 //     cardinality.
 func Resolve(intent Intent, obs StreamObservation) Decision {
-	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
 		return Decision{
 			Enabled: false,
 			Codec:   valuelog.BlockCodecNone,

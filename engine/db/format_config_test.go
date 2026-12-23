@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -380,6 +381,178 @@ func TestFormatConfig_CompressionProfile_RoundTripAndRejectInvalid(t *testing.T)
 	}
 	if _, _, err := LoadFormatConfig(badDir); err == nil {
 		t.Fatalf("expected LoadFormatConfig to reject bogus compression_profile")
+	}
+
+	// Backwards-compat: existing format.json lacking compression_profile opens cleanly as Auto.
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, formatConfigFileName), []byte(`{"version":2,"vlog_compression":"auto","vlog_block_codec":"auto","vlog_auto_policy":"balanced"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(legacy): %v", err)
+	}
+	legacyLoaded, ok, err := LoadFormatConfig(legacyDir)
+	if err != nil || !ok {
+		t.Fatalf("LoadFormatConfig(legacy): ok=%t err=%v", ok, err)
+	}
+	if legacyLoaded.CompressionProfile != "" {
+		t.Fatalf("legacy CompressionProfile=%q, want empty", legacyLoaded.CompressionProfile)
+	}
+	var legacyOpts Options
+	legacyLoaded.ApplyCompressionFormatToOptions(&legacyOpts, false, false, false, false)
+	if legacyOpts.ValueLog.BalanceProfile != CompressionBalanceAuto || legacyOpts.ValueLogIntent.PersistedBalanceProfile {
+		t.Fatalf("legacy ApplyCompressionFormatToOptions=(%v, persisted=%t), want Auto/false", legacyOpts.ValueLog.BalanceProfile, legacyOpts.ValueLogIntent.PersistedBalanceProfile)
+	}
+}
+
+func TestFormatConfig_BareDBOpenPreservesAndAppliesCompressionProfile(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			BalanceProfile: CompressionBalanceReadHeavyFullSection,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("initial db.Open: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("initial Close: %v", err)
+	}
+
+	cfgBefore, ok, err := LoadFormatConfig(dir)
+	if err != nil || !ok || cfgBefore.CompressionProfile != "read_heavy_full_section" {
+		t.Fatalf("initial format.json: ok=%t err=%v profile=%q", ok, err, cfgBefore.CompressionProfile)
+	}
+
+	// Bare writable db.Open must apply AND preserve persisted compression_profile.
+	reopen, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("bare reopen db.Open: %v", err)
+	}
+	if reopen.valueLogBalanceProfile != CompressionBalanceReadHeavyFullSection {
+		_ = reopen.Close()
+		t.Fatalf("bare reopen valueLogBalanceProfile=%v, want read_heavy_full_section", reopen.valueLogBalanceProfile)
+	}
+	if err := reopen.Close(); err != nil {
+		t.Fatalf("bare reopen Close: %v", err)
+	}
+
+	cfgAfter, ok, err := LoadFormatConfig(dir)
+	if err != nil || !ok || cfgAfter.CompressionProfile != "read_heavy_full_section" {
+		t.Fatalf("format.json after bare db.Open: ok=%t err=%v profile=%q", ok, err, cfgAfter.CompressionProfile)
+	}
+
+	// formatConfigFromOptionsPreservingRequiredFeatures must retain existing
+	// CompressionProfile even when BalanceProfile is Auto and PreservePersisted is false.
+	merged, err := formatConfigFromOptionsPreservingRequiredFeatures(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("formatConfigFromOptionsPreservingRequiredFeatures: %v", err)
+	}
+	if merged.CompressionProfile != "read_heavy_full_section" {
+		t.Fatalf("merged.CompressionProfile=%q, want read_heavy_full_section", merged.CompressionProfile)
+	}
+}
+
+func TestValueLogRewriteOffline_HonorsBalanceProfileAndPolicyConfig(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			Compression:    ValueLogCompressionAuto,
+			BalanceProfile: CompressionBalanceOff,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+	const count = 16
+	recs := make([]valuelog.Record, count)
+	keys := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		keys[i] = []byte(fmt.Sprintf("bp-offline-k-%04d", i))
+		recs[i] = valuelog.Record{
+			RID:   uint64(i + 1),
+			Value: []byte(strings.Repeat("offline-rewrite-balance-profile-", 64)),
+		}
+	}
+	ptrs, err := w.AppendFrame(0, nil, recs)
+	if err != nil {
+		_ = w.Close()
+		_ = d.Close()
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Close writer: %v", err)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Refresh: %v", err)
+	}
+	b := d.NewBatch()
+	pb := b.(interface {
+		SetPointer(key []byte, ptr page.ValuePtr) error
+	})
+	for i := 0; i < count; i++ {
+		if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen with BalanceProfile=Auto (picks up persisted "off" from format.json)
+	// and verify offline rewrite emits zero compressed frames.
+	stats, err := ValueLogRewriteOffline(Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			PolicyConfig: &CompressionPolicyConfig{
+				SavedBytesWeight: 1.0,
+				EncodeTimeWeight: 5.0,
+				MaxReadAmpFactor: 2.0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOffline: %v", err)
+	}
+	if stats.SegmentsAfter == 0 {
+		t.Fatalf("expected rewritten segments, got %+v", stats)
+	}
+	entries, err := os.ReadDir(ValueLogDirPath(dir))
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		_, _, minlzFrames, zstdFrames, dictFrames, compressedFrames := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+		if compressedFrames != 0 || minlzFrames != 0 || zstdFrames != 0 || dictFrames != 0 {
+			t.Fatalf("offline persisted off segment %s had compressed=%d minlz=%d zstd=%d dict=%d, want all 0",
+				e.Name(), compressedFrames, minlzFrames, zstdFrames, dictFrames)
+		}
 	}
 }
 

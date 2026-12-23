@@ -111,8 +111,12 @@ func normalizeGen0Throughput(tp float64) float64 {
 // Gen0IncompressibleHoldCadence returns the policy holdoff and probe byte
 // cadence when Gen 0 enters incompressible fast-bypass.
 func Gen0IncompressibleHoldCadence(intent Intent) (holdBytes, probeBytes uint64) {
-	if intent.Goal == GoalStorageDense ||
-		(intent.Goal == GoalAuto && intent.Override.HasAutoPolicy && intent.Override.AutoPolicy == AutoPolicySize) {
+	goal := intent.Goal
+	if goal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		goal = GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	if goal == GoalStorageDense ||
+		(goal == GoalAuto && intent.Override.HasAutoPolicy && intent.Override.AutoPolicy == AutoPolicySize) {
 		return Gen0DenseHoldBytes, Gen0DenseProbeBytes
 	}
 	return Gen0DefaultHoldBytes, Gen0DefaultProbeBytes

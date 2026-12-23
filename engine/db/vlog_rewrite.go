@@ -1289,9 +1289,7 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
 	)
 	intent.BalanceProfile = compresspolicy.BalanceProfile(db.valueLogBalanceProfile)
-	if db.valueLogPolicyConfig != nil {
-		intent.CalibrationMode = compresspolicy.CalibrationMode(db.valueLogPolicyConfig.CalibrationMode)
-	}
+	applyCompressionPolicyConfig(&intent, db.valueLogPolicyConfig)
 	return intent
 }
 
@@ -2335,17 +2333,16 @@ func (db *DB) leafPageBlockCodecForTier(tier compresspolicy.LifecycleTier) value
 	if db == nil {
 		return valuelog.BlockCodecSnappy
 	}
-	return leafPageBlockCodecForTier(
-		tier,
-		db.valueLogCompressionGoal,
-		db.durability,
-		db.effectiveValueLogCompression(),
-		db.effectiveValueLogAutoPolicy(),
-		db.effectiveValueLogBlockCodec(),
-		db.indexOuterLeavesInValueLog,
-		db.allowOuterLeafZSTD,
-		db.valueLogGenerationPolicy == ValueLogGenerationOff,
-	)
+	if !db.indexOuterLeavesInValueLog && db.valueLogCompressionGoal == CompressionGoalAuto && db.valueLogBalanceProfile == CompressionBalanceAuto {
+		return valuelogBlockCodecFromDB(db.effectiveValueLogBlockCodec())
+	}
+	intent := db.compressPolicyIntent(tier)
+	intent.Stream = compresspolicy.StreamLeafVLog
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(db.effectiveValueLogBlockCodec())
+	}
+	return dec.Codec
 }
 
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
@@ -9160,12 +9157,31 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 		opts.ValueLog.AllowOuterLeafZSTD,
 		opts.ValueLog.Generational.Policy == ValueLogGenerationOff,
 	)
+	offlineIntent.BalanceProfile = compresspolicy.BalanceProfile(opts.ValueLog.BalanceProfile)
+	applyCompressionPolicyConfig(&offlineIntent, opts.ValueLog.PolicyConfig)
 	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = offlineDec.Enabled
 	writer.setLeafBlockCompression(offlineDec.Enabled)
-	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	offlineBaseIntent := offlineIntent
+	offlineBaseIntent.Override.AllowOuterLeafZSTD = false
+	offlineBaseDec := compresspolicy.Resolve(offlineBaseIntent, compresspolicy.StreamObservation{})
+	offlineBaseBlockCodec := offlineBaseDec.Codec
+	if !offlineBaseDec.Enabled || offlineBaseBlockCodec == valuelog.BlockCodecNone {
+		offlineBaseBlockCodec = valuelogBlockCodecFromDB(blockCodec)
+	}
 	writer.blockCodec = offlineBaseBlockCodec
-	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	if !rewriteUsesLeafLog && opts.ValueLog.CompressionGoal == CompressionGoalAuto && opts.ValueLog.BalanceProfile == CompressionBalanceAuto {
+		writer.leafBlockCodec = valuelogBlockCodecFromDB(blockCodec)
+	} else {
+		offlineLeafResolveIntent := offlineIntent
+		offlineLeafResolveIntent.Stream = compresspolicy.StreamLeafVLog
+		offlineLeafDec := compresspolicy.Resolve(offlineLeafResolveIntent, compresspolicy.StreamObservation{})
+		if !offlineLeafDec.Enabled || offlineLeafDec.Codec == valuelog.BlockCodecNone {
+			writer.leafBlockCodec = valuelogBlockCodecFromDB(blockCodec)
+		} else {
+			writer.leafBlockCodec = offlineLeafDec.Codec
+		}
+	}
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	var offlineLeafIncompressible bool
@@ -9311,7 +9327,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
 			disableDict:         !allowOfflineValueDict,
-			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto || (offlineIntent.Override.HasMode && offlineIntent.Override.Mode == compresspolicy.ModeBlock && offlineIntent.Override.HasBlockCodec),
+			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto || opts.ValueLog.BalanceProfile != CompressionBalanceAuto || (offlineIntent.Override.HasMode && offlineIntent.Override.Mode == compresspolicy.ModeBlock && offlineIntent.Override.HasBlockCodec),
 			enforceFrameRawCap:  maxGroupedFrameRawBytes > 0,
 			intent:              offlineIntent,
 			baseDecision:        offlineDec,

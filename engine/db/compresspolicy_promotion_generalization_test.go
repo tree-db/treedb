@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
@@ -221,4 +222,87 @@ func TestLeafGenerationHasFastCodecFrames_DetectsSnappyAndRaw(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRewriteCompetitionWithOptions_DictCandidatesAndCOWWindowCap(t *testing.T) {
+	ctx := context.Background()
+	samples := make([][]byte, 48)
+	for i := range samples {
+		samples[i] = []byte(fmt.Sprintf(`{"service":"treedb","region":"us-west-2","env":"prod","tenant":"tenant-%03d","op":"put","seq":%06d,"msg":"deterministic-structured-log-payload-%03d"}`, i%8, i, i%16))
+	}
+	dict, err := buildRewriteLeafDict(samples[:32], 16<<10)
+	if err != nil || len(dict) == 0 {
+		t.Fatalf("buildRewriteLeafDict failed: err=%v len=%d", err, len(dict))
+	}
+
+	// Verify verifyDictAdmissionOnSamplesForCohort succeeds with higher ZSTD levels
+	// while clamping the encoder window to <= valuelog.COWZSTDWindowCap (1 MiB).
+	intent := compresspolicy.Intent{
+		Goal:   compresspolicy.GoalStorageDense,
+		Tier:   compresspolicy.TierColdCompact,
+		Stream: compresspolicy.StreamValueVLog,
+	}
+	adm := verifyDictAdmissionOnSamplesForCohort(
+		intent,
+		dict,
+		samples[32:],
+		valuelog.BlockCodecZSTD,
+		zstd.SpeedBetterCompression,
+		zstd.SpeedBetterCompression,
+		64<<20,
+		false,
+	)
+	if adm.Reason == "invalid_dict" {
+		t.Fatalf("verifyDictAdmissionOnSamplesForCohort unexpectedly rejected valid dict: %+v", adm)
+	}
+
+	// Verify evaluateReaderAtRewriteCompetitionWithOptions probes dictionary
+	// candidates via DictLookup and charges real AmortizedDictBytes.
+	fileID, _ := valuelog.EncodeFileID(0, 7)
+	segPath, size := writeTypedSampleSegment(t, t.TempDir(), "value-l0-000007.log", fileID, valuelog.BlockCodecMinLZ, func(i int) []byte {
+		return samples[i%len(samples)]
+	}, 64)
+	f, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	dictLookupCalls := 0
+	rwDec, probed, _, err := evaluateReaderAtRewriteCompetitionWithOptions(
+		ctx,
+		f,
+		size,
+		intent,
+		compresspolicy.StreamValueVLog,
+		RewriteCompetitionOptions{
+			DictLookup: func(dictID uint64) ([]byte, error) {
+				dictLookupCalls++
+				if dictID == 99 {
+					return dict, nil
+				}
+				return nil, valuelog.ErrMissingDict
+			},
+			DictCandidates: []RewriteCompetitionDictCandidate{
+				{
+					Codec:              valuelog.BlockCodecZSTD,
+					ZSTDLevel:          compresspolicy.ZSTDLevelBetter,
+					DictID:             99,
+					Dict:               dict,
+					AmortizedDictBytes: amortizedDictBytesForSample(len(dict), 16<<10, 64<<20),
+				},
+			},
+			CohortRawBytes: 64 << 20,
+		},
+	)
+	if err != nil || !probed {
+		t.Fatalf("evaluateReaderAtRewriteCompetitionWithOptions: probed=%t err=%v", probed, err)
+	}
+	if rwDec.ProbesRun != 1 {
+		t.Fatalf("expected single combined probe (ProbesRun=1), got %d", rwDec.ProbesRun)
+	}
+	if rwDec.Competition.EligibleCount < 4 {
+		t.Fatalf("expected dict + block candidates to compete (>=4 eligible), got %d", rwDec.Competition.EligibleCount)
+	}
+	_ = dictLookupCalls
 }

@@ -1522,6 +1522,10 @@ type RewriteCompetitionDictCandidate struct {
 	AmortizedDictBytes int64
 }
 
+// RewriteCompetitionOptions configures optional dictionary lookup, dictionary
+// competition candidates, EWMA calibrator, and cohort size for
+// evaluateReaderAtRewriteCompetitionWithOptions. Live dict-candidate wiring
+// for the online/leaf rewrite loops is deferred to CP5/CP9a.
 type RewriteCompetitionOptions struct {
 	DictLookup     func(dictID uint64) ([]byte, error)
 	DictCandidates []RewriteCompetitionDictCandidate
@@ -1545,6 +1549,9 @@ type RewriteCompetitionDecision struct {
 
 func rewriteCompetitionObjective(intent compresspolicy.Intent) compresspolicy.CompetitionObjective {
 	prof, _ := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault)
+	if intent.Tier == compresspolicy.TierColdCompact && intent.Goal == compresspolicy.GoalWriteSpeed && intent.Override.DisableGenerational {
+		return compresspolicy.ObjectiveNetBytesCold
+	}
 	switch prof {
 	case compresspolicy.BalanceOff, compresspolicy.BalanceReadLatency, compresspolicy.BalanceFastestPreferSpeed:
 		return compresspolicy.ObjectiveThroughputHot
@@ -2070,6 +2077,13 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 			f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionNoSamples)
 		} else {
 			v := sealedPromotionVerdictFromAction(rwDec.Promotion.Action)
+			if rwDec.Promotion.Action == compresspolicy.PromotionUpgrade && rwDec.Promotion.TargetCodec != targetCodec {
+				// SealedPromotionUpgrade only stores the action bit and reconstructs
+				// targetCodec on cache hit; avoid caching upgrades targeting a
+				// different codec (e.g. LZ4/Snappy/ZSTDByteSplit4) to prevent
+				// mis-rewriting to targetCodec on subsequent passes.
+				v = valuelog.SealedPromotionUnknown
+			}
 			if rwDec.Promotion.Action == compresspolicy.PromotionKeepCurrent && rwDec.Promotion.TargetCodec == valuelog.BlockCodecMinLZ {
 				v = valuelog.SealedPromotionKeepMinLZ
 			}
@@ -2082,6 +2096,12 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 }
 
 func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
+	if f != nil && !f.IsRemote() {
+		cacheKey := compresspolicy.PromotionCacheKey(intent)
+		if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict != valuelog.SealedPromotionUnknown {
+			return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
+		}
+	}
 	rwDec, probed, err := evaluateValueLogFileRewriteCompetition(ctx, f, intent, intent.Stream)
 	if err != nil {
 		return compresspolicy.PromotionDecision{}, false, err
@@ -2229,6 +2249,16 @@ func applyPromotionDecisionToRewriteWriter(w *rewriteWriter, baseDec compresspol
 			w.blockCodec = valuelog.BlockCodecNone
 		}
 	case compresspolicy.PromotionKeepCurrent:
+		if promo.TargetCodec == valuelog.BlockCodecMinLZ {
+			if forLeaf {
+				w.setLeafBlockCompression(true)
+				w.leafBlockCodec = valuelog.BlockCodecMinLZ
+			} else {
+				w.blockCompression = true
+				w.blockCodec = valuelog.BlockCodecMinLZ
+			}
+			return
+		}
 		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && compresspolicy.IsZSTDCodec(promo.TargetCodec) {
 			level := zstdEncoderLevelFromPolicy(baseDec.ZSTDLevel)
 			if forLeaf {
@@ -2555,10 +2585,16 @@ func verifyDictAdmissionOnSamplesForCohort(
 	if dictLevel == 0 {
 		dictLevel = rewriteValueDictEncoderLevel
 	}
+	const cowMaxZSTDWindow = 1 << 20
+	dictWindow := valuelog.COWZSTDWindowCap(uint64(dictHoldoutMaxRawBytes))
+	if dictWindow > cowMaxZSTDWindow {
+		dictWindow = cowMaxZSTDWindow
+	}
 	dictEnc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(dictLevel),
 		zstd.WithEncoderCRC(false),
 		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(int(dictWindow)),
 		zstd.WithEncoderDict(dict),
 	)
 	if err != nil {
@@ -2743,6 +2779,26 @@ func trainRewriteLeafDictFromLiveLeafRefs(p *pager.Pager, state *DBState, cfg co
 	})
 }
 
+func valueLogSetLocalBytes(set *valuelog.Set, leafOnly bool) int64 {
+	if set == nil {
+		return 0
+	}
+	var total int64
+	for id, f := range set.Files {
+		if f == nil || f.IsRemote() {
+			continue
+		}
+		if leafOnly {
+			laneID, _ := valuelog.DecodeFileID(id)
+			if laneID != rewriteLeafLogLaneID {
+				continue
+			}
+		}
+		total += fileSize(f)
+	}
+	return total
+}
+
 func trainRewriteLeafDictFromLiveLeafRefsForIntent(p *pager.Pager, state *DBState, cfg compression.TrainConfig, intent compresspolicy.Intent) ([]byte, error) {
 	if p == nil || state == nil || state.ValueLogSet == nil {
 		return nil, nil
@@ -2825,7 +2881,11 @@ func trainRewriteLeafDictFromLiveLeafRefsForIntent(p *pager.Pager, state *DBStat
 	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
 	noDictLevel := zstdEncoderLevelFromPolicy(targetLevel)
-	adm := verifyDictAdmissionOnSamples(intent, dict, holdoutSamples, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel))
+	cohortBytes := valueLogSetLocalBytes(state.ValueLogSet, true)
+	if cohortBytes <= 0 {
+		cohortBytes = valueLogSetLocalBytes(state.ValueLogSet, false)
+	}
+	adm := verifyDictAdmissionOnSamplesForCohort(intent, dict, holdoutSamples, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel), cohortBytes, false)
 	if !adm.Admit {
 		return nil, nil
 	}
@@ -2965,7 +3025,11 @@ func prepareRewriteLeafDictWithAtomicPublishForIntent(p *pager.Pager, state *DBS
 			return true
 		}
 		noDictLevel := zstdEncoderLevelFromPolicy(targetLevel)
-		adm := verifyDictAdmissionOnSamples(intent, dictBytes, holdout, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel))
+		cohortBytes := valueLogSetLocalBytes(state.ValueLogSet, true)
+		if cohortBytes <= 0 {
+			cohortBytes = valueLogSetLocalBytes(state.ValueLogSet, false)
+		}
+		adm := verifyDictAdmissionOnSamplesForCohort(intent, dictBytes, holdout, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel), cohortBytes, false)
 		return adm.Admit
 	}
 	if currentForClass != nil && canLookupDict {
@@ -6038,7 +6102,18 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				admit := true
 				if len(valueDictHoldout) > 0 {
 					_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(rewriteIntent)
-					adm := verifyDictAdmissionOnSamples(rewriteIntent, dictBytes, valueDictHoldout, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteDictEncoderLevelFromCandidate(targetLevel))
+					dictLevel := targetLevel
+					if sourcePromoProbed && sourcePromo.TargetZSTDLevel != 0 {
+						dictLevel = sourcePromo.TargetZSTDLevel
+					}
+					cohortBytes := int64(0)
+					if db.valueLogManager != nil {
+						if curSet := db.valueLogManager.CurrentSetNoRefresh(); curSet != nil {
+							cohortBytes = valueLogSetLocalBytes(curSet, false)
+							_ = db.valueLogManager.Release(curSet)
+						}
+					}
+					adm := verifyDictAdmissionOnSamplesForCohort(rewriteIntent, dictBytes, valueDictHoldout, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteDictEncoderLevelFromCandidate(dictLevel), cohortBytes, false)
 					admit = adm.Admit
 				}
 				if admit {
@@ -9078,7 +9153,9 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedF
 		}
 		sort.Slice(leafIDs, func(i, j int) bool { return leafIDs[i] < leafIDs[j] })
 		if len(leafIDs) > 0 {
-			if leafPromo, probed, promoErr := evaluateValueLogFilesPromotion(context.Background(), state.ValueLogSet.Files, leafIDs, offlineIntent); promoErr == nil && probed {
+			offlineLeafIntent := offlineIntent
+			offlineLeafIntent.Stream = compresspolicy.StreamLeafVLog
+			if leafPromo, probed, promoErr := evaluateValueLogFilesPromotion(context.Background(), state.ValueLogSet.Files, leafIDs, offlineLeafIntent); promoErr == nil && probed {
 				applyPromotionDecisionToRewriteWriter(writer, offlineDec, leafPromo, probed, true)
 				offlineLeafIncompressible = leafPromo.Incompressible
 			}
@@ -12505,7 +12582,11 @@ func (it *rewriteIterator) dictAdmittedForFile(fileID uint32, dictID uint64, dic
 		return true
 	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(it.intent)
-	adm := verifyDictAdmissionOnSamplesForCohort(it.intent, dict, samples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteDictEncoderLevelFromCandidate(targetLevel), size, false)
+	dictLevel := targetLevel
+	if entry := it.segmentPromotionEntry(fileID); entry.probed && entry.decision.TargetZSTDLevel != 0 {
+		dictLevel = entry.decision.TargetZSTDLevel
+	}
+	adm := verifyDictAdmissionOnSamplesForCohort(it.intent, dict, samples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteDictEncoderLevelFromCandidate(dictLevel), size, false)
 	it.dictAdmissionCache[key] = adm.Admit
 	return adm.Admit
 }

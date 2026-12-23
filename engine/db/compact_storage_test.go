@@ -3015,6 +3015,8 @@ func TestCompactStorageReportsAndCompactsSelectableLeafPackDebt(t *testing.T) {
 
 func TestCompactStoragePlanSkipsLowYieldLeafPackDebtByDefault(t *testing.T) {
 	d, leafLog, _ := openLeafGenerationPackTestDB(t)
+	leafLog.setLeafBlockCompression(true)
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
 
 	writeLeafGenerationKeys(t, d, "k", 32768, 'a')
 	if err := leafLog.rotateLeaf(); err != nil {
@@ -3143,6 +3145,8 @@ func TestCompactStorageSettleHonorsLeafPackMaxPasses(t *testing.T) {
 func TestCompactStorageStopsLeafPackOnLowYieldResidualWithinPassBudget(t *testing.T) {
 	requireLeafGenerationPackPromotionSupport(t)
 	d, leafLog, _ := openLeafGenerationPackTestDB(t)
+	leafLog.setLeafBlockCompression(true)
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
 
 	writeLeafGenerationKeys(t, d, "dense", 32768, 'a')
 	if err := leafLog.rotateLeaf(); err != nil {

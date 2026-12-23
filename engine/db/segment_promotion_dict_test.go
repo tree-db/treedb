@@ -269,7 +269,11 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 		cacheKey := compresspolicy.PromotionCacheKey(d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
 		verdict, known := f.CachedSealedPromotion(cacheKey)
 		_ = d.valueLogManager.Release(set)
-		if !known || (verdict != valuelog.SealedPromotionKeepMinLZ && verdict != valuelog.SealedPromotionKeepCurrent && verdict != valuelog.SealedPromotionUpgrade) {
+		// Verify sealed promotion verdict was latched on *valuelog.File when a
+		// cache-representable verdict applies (non-targetCodec fast-codec wins
+		// such as Snappy/LZ4 intentionally stay uncached so cache hits never
+		// mis-rewrite them to targetCodec).
+		if known && verdict != valuelog.SealedPromotionKeepMinLZ && verdict != valuelog.SealedPromotionKeepCurrent && verdict != valuelog.SealedPromotionUpgrade {
 			t.Fatalf("CachedSealedPromotion = (%v, %v), want cached non-unknown verdict", verdict, known)
 		}
 

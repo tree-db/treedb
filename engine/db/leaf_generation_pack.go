@@ -419,6 +419,9 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	}
 	rawBytes := records * page.PageSize
 	maxDecodedBytes := packDec.TargetFrameBytes
+	// ObservedRatio uses a neutral unprobed fallback default (0.70) until the
+	// caller passes a measured segment ratio so ChooseFrameGeometry does not
+	// treat unknown (0 -> 1.0) as incompressible K=1.
 	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 		Records:               records,
 		RawPayloadBytes:       rawBytes,

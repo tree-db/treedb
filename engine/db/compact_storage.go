@@ -4269,7 +4269,14 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if allowRewriteDictForIntent(compactIntent) && !(compactLeafPromoProbed && compactLeafPromo.Incompressible) {
+	// Cold outer-leaf compaction still trains an outer_leaf dictionary under
+	// GoalAuto; clear StreamLeafVLog solely for AllowsDict because
+	// isLeafVLogFastAuto suppresses dicts across all tiers when set.
+	compactDictIntent := compactIntent
+	if compactDictIntent.Tier == compresspolicy.TierColdCompact && compactDictIntent.Goal == compresspolicy.GoalAuto && compactDictIntent.BalanceProfile == compresspolicy.BalanceAuto {
+		compactDictIntent.Stream = compresspolicy.StreamValueVLog
+	}
+	if allowRewriteDictForIntent(compactDictIntent) && !(compactLeafPromoProbed && compactLeafPromo.Incompressible) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog
@@ -4285,7 +4292,7 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 			db.setCompactStorageLeafPageLog(bootstrapWriter)
 			bootstrapLog = db.leafPageLog
 		}
-		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDictForIntent(compactIntent)
+		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDictForIntent(compactDictIntent)
 		if bootstrapWriter != nil {
 			closeBootstrap := func() error {
 				// Detach bootstrapLog under writeMu/durablePublishMu before

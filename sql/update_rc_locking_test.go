@@ -1531,3 +1531,346 @@ func TestUpdateAndDeleteReturningMissingKeyReleasesLock(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateFromPartitionBoundsReadCommittedNoTriggers(t *testing.T) {
+	runCase := func(t *testing.T, returning bool, multiChild bool, outOfRange bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE part_rc (id INT, part_key INT, val INT) PARTITION BY RANGE (part_key)`); err != nil {
+			t.Fatalf("CREATE TABLE part_rc: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE part_rc_0 PARTITION OF part_rc FOR VALUES FROM (0) TO (100)`); err != nil {
+			t.Fatalf("CREATE TABLE part_rc_0: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE part_rc_1 PARTITION OF part_rc FOR VALUES FROM (100) TO (200)`); err != nil {
+			t.Fatalf("CREATE TABLE part_rc_1: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO part_rc (id, part_key, val) VALUES (1, 90, 10), (2, 150, 20)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		initKey := int64(90)
+		tx1NewKey := int64(95)
+		delta := int64(8) // preflight: 90+8=98 (valid in p0); locked: 95+8=103 (moves to p1)
+		wantErrSubstr := "moving row across partitions"
+		if outOfRange {
+			initKey = 150
+			tx1NewKey = 195
+			delta = 10 // preflight: 150+10=160 (valid in p1); locked: 195+10=205 (no partition)
+			wantErrSubstr = "no partition of relation"
+		}
+		lockID := int64(1)
+		if outOfRange {
+			lockID = 2
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, fmt.Sprintf(`UPDATE part_rc SET part_key = %d WHERE id = %d`, tx1NewKey, lockID)); err != nil {
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		values := fmt.Sprintf(`(%d, %d)`, lockID, delta)
+		if multiChild {
+			values = fmt.Sprintf(`(%d, %d), (2, 1)`, lockID, delta)
+		}
+		query := fmt.Sprintf(`UPDATE part_rc SET part_key = part_rc.part_key + v.delta FROM (VALUES %s) AS v(id, delta) WHERE part_rc.id = v.id`, values)
+		if returning {
+			query += ` RETURNING id, part_key`
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			if returning {
+				rows, qErr := tx2.QueryContext(ctx, query)
+				if qErr != nil {
+					done <- qErr
+					return
+				}
+				for rows.Next() {
+				}
+				rErr := rows.Err()
+				_ = rows.Close()
+				done <- rErr
+				return
+			}
+			_, eErr := tx2.ExecContext(ctx, query)
+			done <- eErr
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("tx2 UPDATE did not block on tx1 lock (initKey=%d): err=%v", initKey, err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		var gotErr error
+		select {
+		case gotErr = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2 UPDATE")
+		}
+		if gotErr == nil {
+			t.Fatalf("tx2 UPDATE succeeded, want error containing %q", wantErrSubstr)
+		}
+		if !outOfRange && !errors.Is(gotErr, ErrUnsupportedSQL) {
+			t.Fatalf("tx2 UPDATE error = %v, want ErrUnsupportedSQL", gotErr)
+		}
+		if !strings.Contains(gotErr.Error(), wantErrSubstr) {
+			t.Fatalf("tx2 UPDATE error = %v, want substring %q", gotErr, wantErrSubstr)
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		// Verify zero out-of-bounds row was written and sibling child rolled back.
+		var gotKey1, gotKey2 int64
+		if err := db.QueryRowContext(ctx, `SELECT part_key FROM part_rc_0 WHERE id = 1`).Scan(&gotKey1); err != nil {
+			t.Fatalf("SELECT part_rc_0 id=1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT part_key FROM part_rc_1 WHERE id = 2`).Scan(&gotKey2); err != nil {
+			t.Fatalf("SELECT part_rc_1 id=2: %v", err)
+		}
+		if outOfRange {
+			if gotKey1 != 90 || gotKey2 != 195 {
+				t.Fatalf("post-error keys = (p0:%d, p1:%d), want (90, 195)", gotKey1, gotKey2)
+			}
+		} else {
+			if gotKey1 != 95 || gotKey2 != 150 {
+				t.Fatalf("post-error keys = (p0:%d, p1:%d), want (95, 150)", gotKey1, gotKey2)
+			}
+		}
+	}
+
+	t.Run("exec_cross_partition", func(t *testing.T) { runCase(t, false, false, false) })
+	t.Run("returning_cross_partition", func(t *testing.T) { runCase(t, true, false, false) })
+	t.Run("exec_multi_child_rollback", func(t *testing.T) { runCase(t, false, true, false) })
+	t.Run("returning_multi_child_rollback", func(t *testing.T) { runCase(t, true, true, false) })
+	t.Run("exec_no_partition_found", func(t *testing.T) { runCase(t, false, false, true) })
+}
+
+func TestMultiDMLPKJoinResidualPredicateReadCommitted(t *testing.T) {
+	runCase := func(t *testing.T, isDelete bool, returning bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE pk_res_tbl (id INT PRIMARY KEY, status TEXT, v INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO pk_res_tbl (id, status, v) VALUES (1, 'open', 10), (2, 'closed', 20)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `UPDATE pk_res_tbl SET v = 11 WHERE id = 1`); err != nil {
+			t.Fatalf("tx1 UPDATE row 1: %v", err)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		var query string
+		if isDelete {
+			query = `DELETE FROM pk_res_tbl USING (VALUES (1), (2)) AS f(id) WHERE pk_res_tbl.id = f.id AND pk_res_tbl.status = 'open'`
+			if returning {
+				query += ` RETURNING pk_res_tbl.id`
+			}
+		} else {
+			query = `UPDATE pk_res_tbl SET v = v + f.d FROM (VALUES (1, 100), (2, 200)) AS f(id, d) WHERE pk_res_tbl.id = f.id AND pk_res_tbl.status = 'open'`
+			if returning {
+				query += ` RETURNING pk_res_tbl.id, pk_res_tbl.v`
+			}
+		}
+
+		beforeHits := multiDMLPointFastPathHits.Load()
+		type dmlRes struct {
+			affected int64
+			ids      []int64
+			err      error
+		}
+		done := make(chan dmlRes, 1)
+		go func() {
+			if returning {
+				rows, qErr := tx2.QueryContext(ctx, query)
+				if qErr != nil {
+					done <- dmlRes{err: qErr}
+					return
+				}
+				var ids []int64
+				for rows.Next() {
+					var id, v int64
+					if isDelete {
+						if sErr := rows.Scan(&id); sErr != nil {
+							_ = rows.Close()
+							done <- dmlRes{err: sErr}
+							return
+						}
+					} else {
+						if sErr := rows.Scan(&id, &v); sErr != nil {
+							_ = rows.Close()
+							done <- dmlRes{err: sErr}
+							return
+						}
+					}
+					ids = append(ids, id)
+				}
+				rErr := rows.Err()
+				_ = rows.Close()
+				done <- dmlRes{affected: int64(len(ids)), ids: ids, err: rErr}
+				return
+			}
+			res, eErr := tx2.ExecContext(ctx, query)
+			if eErr != nil {
+				done <- dmlRes{err: eErr}
+				return
+			}
+			n, _ := res.RowsAffected()
+			done <- dmlRes{affected: n}
+		}()
+
+		select {
+		case r := <-done:
+			t.Fatalf("tx2 DML did not block on tx1 lock: %+v", r)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		// Flip row 2 to match the residual predicate before tx1 commits.
+		// If tx2 had eagerly locked candidate PK 2 before checking the residual
+		// predicate, this statement would block or deadlock.
+		if _, err := tx1.ExecContext(ctx, `UPDATE pk_res_tbl SET status = 'open' WHERE id = 2`); err != nil {
+			t.Fatalf("tx1 UPDATE row 2: %v", err)
+		}
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		var got dmlRes
+		select {
+		case got = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2 DML")
+		}
+		if got.err != nil {
+			t.Fatalf("tx2 DML error: %v", got.err)
+		}
+		if multiDMLPointFastPathHits.Load()-beforeHits < 1 {
+			t.Fatalf("expected PK point fast path to execute")
+		}
+		if got.affected != 1 {
+			t.Fatalf("tx2 affected = %d (ids=%v), want 1 (row 1 only)", got.affected, got.ids)
+		}
+		if returning && (len(got.ids) != 1 || got.ids[0] != 1) {
+			t.Fatalf("tx2 RETURNING ids = %v, want [1]", got.ids)
+		}
+
+		// While tx2 is still open, verify row 2 is NOT locked by tx2.
+		tx3, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx3 BeginTx: %v", err)
+		}
+		defer func() { _ = tx3.Rollback() }()
+		var probeID int64
+		if err := tx3.QueryRowContext(ctx, `SELECT id FROM pk_res_tbl WHERE id = 2 FOR UPDATE NOWAIT`).Scan(&probeID); err != nil {
+			t.Fatalf("tx3 NOWAIT on row 2 failed (tx2 locked non-qualifying row!): %v", err)
+		}
+		_ = tx3.Rollback()
+
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		// Row 2 must be untouched by tx2 (still v=20, status='open').
+		var status2 string
+		var v2 int64
+		if err := db.QueryRowContext(ctx, `SELECT status, v FROM pk_res_tbl WHERE id = 2`).Scan(&status2, &v2); err != nil {
+			t.Fatalf("SELECT row 2: %v", err)
+		}
+		if status2 != "open" || v2 != 20 {
+			t.Fatalf("row 2 = (%q, %d), want (\"open\", 20)", status2, v2)
+		}
+		// Row 1 must reflect tx1's committed update plus tx2's DML.
+		var v1 int64
+		err1 := db.QueryRowContext(ctx, `SELECT v FROM pk_res_tbl WHERE id = 1`).Scan(&v1)
+		if isDelete {
+			if !errors.Is(err1, stdsql.ErrNoRows) {
+				t.Fatalf("row 1 after DELETE: v=%d err=%v, want ErrNoRows", v1, err1)
+			}
+		} else {
+			if err1 != nil || v1 != 111 {
+				t.Fatalf("row 1 after UPDATE: v=%d err=%v, want 111, nil", v1, err1)
+			}
+		}
+	}
+
+	t.Run("update_from_exec", func(t *testing.T) { runCase(t, false, false) })
+	t.Run("update_from_returning", func(t *testing.T) { runCase(t, false, true) })
+	t.Run("delete_using_exec", func(t *testing.T) { runCase(t, true, false) })
+	t.Run("delete_using_returning", func(t *testing.T) { runCase(t, true, true) })
+
+	t.Run("all_fail_residual_no_locks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE pk_res_none (id INT PRIMARY KEY, status TEXT, v INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO pk_res_none (id, status, v) VALUES (1, 'closed', 10), (2, 'closed', 20)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+
+		before := multiDMLPointFastPathHits.Load()
+		res, err := tx1.ExecContext(ctx, `UPDATE pk_res_none SET v = v + f.d FROM (VALUES (1, 100), (2, 200)) AS f(id, d) WHERE pk_res_none.id = f.id AND pk_res_none.status = 'open'`)
+		if err != nil {
+			t.Fatalf("UPDATE: %v", err)
+		}
+		if delta := multiDMLPointFastPathHits.Load() - before; delta != 1 {
+			t.Fatalf("fast path delta = %d, want 1", delta)
+		}
+		if n, _ := res.RowsAffected(); n != 0 {
+			t.Fatalf("RowsAffected = %d, want 0", n)
+		}
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+		for _, id := range []int{1, 2} {
+			var got int
+			if err := tx2.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM pk_res_none WHERE id = %d FOR UPDATE NOWAIT`, id)).Scan(&got); err != nil {
+				t.Fatalf("tx2 NOWAIT on id=%d failed (tx1 locked non-qualifying row!): %v", id, err)
+			}
+		}
+	})
+}

@@ -1106,6 +1106,87 @@ func preflightedChildUpdateFromCtx(ctx context.Context, table string) *preflight
 	return pf
 }
 
+type childPartitionBoundsGuardKey struct{}
+
+type childPartitionBoundsGuard struct {
+	partMeta  *TablePartitionMeta
+	colTypes  []collections.RowColumnType
+	childName string
+}
+
+func withChildPartitionBoundsGuard(ctx context.Context, guard *childPartitionBoundsGuard) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, childPartitionBoundsGuardKey{}, guard)
+}
+
+func childPartitionBoundsGuardFromCtx(ctx context.Context, table string) *childPartitionBoundsGuard {
+	if ctx == nil {
+		return nil
+	}
+	g, _ := ctx.Value(childPartitionBoundsGuardKey{}).(*childPartitionBoundsGuard)
+	if g == nil || !strings.EqualFold(g.childName, table) {
+		return nil
+	}
+	return g
+}
+
+func validateChildPartitionTableRowsBounds(
+	partMeta *TablePartitionMeta,
+	colTypes []collections.RowColumnType,
+	childName string,
+	tbl *memTable,
+) error {
+	if partMeta == nil || tbl == nil {
+		return nil
+	}
+	keyDatums := make([]PartitionBoundDatum, len(partMeta.Spec.Columns))
+	for _, row := range tbl.rows {
+		for ki, colName := range partMeta.Spec.Columns {
+			slot, ok := tbl.colIndex[colName]
+			qv := query.NullValue()
+			if ok && slot < len(row) {
+				qv = row[slot]
+			}
+			d, err := queryValueToPartitionDatum(qv, colName, colTypes[ki])
+			if err != nil {
+				return err
+			}
+			keyDatums[ki] = d
+		}
+		targetChild, ok := routeRowToPartition(partMeta, keyDatums, colTypes)
+		if !ok {
+			return partErr("23514", "no partition of relation %q found for row", partMeta.Table)
+		}
+		if targetChild != childName {
+			return fmt.Errorf("%w: moving row across partitions on UPDATE of %q is not supported", ErrUnsupportedSQL, partMeta.Table)
+		}
+	}
+	return nil
+}
+
+func validateChildPartitionDocsBounds(
+	ctx context.Context,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	guard *childPartitionBoundsGuard,
+	format collections.DocumentFormat,
+	ids [][]byte,
+	docs [][]byte,
+	qOpts query.QueryOptions,
+) error {
+	if guard == nil || len(ids) == 0 {
+		return nil
+	}
+	budget := newMemBudget(qOpts)
+	tbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, guard.childName, ids, docs, format, budget)
+	if err != nil {
+		return err
+	}
+	return validateChildPartitionTableRowsBounds(guard.partMeta, guard.colTypes, guard.childName, tbl)
+}
+
 type preflightedPartitionChild struct {
 	name string
 	pf   *preflightedChildUpdate
@@ -1369,29 +1450,8 @@ func preflightPartitionedUpdateNoMove(
 		if err != nil {
 			return nil, err
 		}
-		keyDatums := make([]PartitionBoundDatum, len(partMeta.Spec.Columns))
-		for _, row := range postTbl.rows {
-			for ki, colName := range partMeta.Spec.Columns {
-				slot, ok := postTbl.colIndex[colName]
-				var qv query.Value
-				if ok && slot < len(row) {
-					qv = row[slot]
-				} else {
-					qv = query.NullValue()
-				}
-				d, err := queryValueToPartitionDatum(qv, colName, colTypes[ki])
-				if err != nil {
-					return nil, err
-				}
-				keyDatums[ki] = d
-			}
-			targetChild, ok := routeRowToPartition(partMeta, keyDatums, colTypes)
-			if !ok {
-				return nil, partErr("23514", "no partition of relation %q found for row", partMeta.Table)
-			}
-			if targetChild != child.Name {
-				return nil, fmt.Errorf("%w: moving row across partitions on UPDATE of %q is not supported", ErrUnsupportedSQL, partMeta.Table)
-			}
+		if err := validateChildPartitionTableRowsBounds(partMeta, colTypes, child.Name, postTbl); err != nil {
+			return nil, err
 		}
 		if capturePreflight {
 			captured = append(captured, preflightedPartitionChild{
@@ -2057,27 +2117,8 @@ func validateChildPartitionBoundsAfterTrigger(
 	if err != nil {
 		return err
 	}
-	keyDatums := make([]PartitionBoundDatum, len(partMeta.Spec.Columns))
-	for _, row := range tbl.rows {
-		for ki, colName := range partMeta.Spec.Columns {
-			slot, ok := tbl.colIndex[colName]
-			qv := query.NullValue()
-			if ok && slot < len(row) {
-				qv = row[slot]
-			}
-			d, err := queryValueToPartitionDatum(qv, colName, colTypes[ki])
-			if err != nil {
-				return err
-			}
-			keyDatums[ki] = d
-		}
-		targetChild, ok := routeRowToPartition(partMeta, keyDatums, colTypes)
-		if !ok {
-			return partErr("23514", "no partition of relation %q found for row", partMeta.Table)
-		}
-		if targetChild != childName {
-			return fmt.Errorf("%w: moving row across partitions on UPDATE of %q is not supported", ErrUnsupportedSQL, partMeta.Table)
-		}
+	if err := validateChildPartitionTableRowsBounds(partMeta, colTypes, childName, tbl); err != nil {
+		return err
 	}
 	_ = format
 	return nil
@@ -2160,6 +2201,7 @@ func execPartitionedUpdateInTx(
 			}
 		}
 	}
+	touchesPartKey := updateTouchesPartitionKey(partMeta.Spec, parentMeta.Options.RowSchema, stmt.Assignments)
 	var total int64
 	if err := withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
 		updCols := updateAssignmentColumns(stmt.Assignments)
@@ -2186,6 +2228,13 @@ func execPartitionedUpdateInTx(
 			}
 			if childPF != nil {
 				childCtx = withPreflightedChildUpdate(ctx, childPF)
+			}
+			if touchesPartKey {
+				childCtx = withChildPartitionBoundsGuard(childCtx, &childPartitionBoundsGuard{
+					partMeta:  partMeta,
+					colTypes:  colTypes,
+					childName: child.Name,
+				})
 			}
 			if conn != nil {
 				if childPF != nil {
@@ -2263,6 +2312,7 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 			}
 		}
 	}
+	touchesPartKey := updateTouchesPartitionKey(partMeta.Spec, parentMeta.Options.RowSchema, stmt.Assignments)
 	var out driver.Rows
 	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
 		updCols := updateAssignmentColumns(stmt.Assignments)
@@ -2295,6 +2345,13 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 				if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 					return nil, err
 				}
+			}
+			if touchesPartKey {
+				childCtx = withChildPartitionBoundsGuard(childCtx, &childPartitionBoundsGuard{
+					partMeta:  partMeta,
+					colTypes:  colTypes,
+					childName: childName,
+				})
 			}
 			r, err := c.execUpdateReturningInTx(childCtx, &childStmt, params)
 			if err != nil {

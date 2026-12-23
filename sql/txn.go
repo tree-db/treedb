@@ -1947,10 +1947,16 @@ func (c *sqlConn) execUpdateReturningInTx(
 	}
 
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
-	// memory-budget or runtime expression errors leave zero partial writes.
+	// memory-budget, partition-bounds, or runtime expression errors leave zero
+	// partial writes.
 	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 	if err != nil {
 		return nil, err
+	}
+	if guard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table); guard != nil {
+		if err := validateChildPartitionTableRowsBounds(guard.partMeta, guard.colTypes, guard.childName, src); err != nil {
+			return nil, err
+		}
 	}
 	if joinRes != nil {
 		src = attachFromColsForReturning(src, stmt.Table, stmt.Alias, joinRes, rowIndices)
@@ -2562,6 +2568,7 @@ func execUpdateInTx(
 	format := docFormatForTx(col, meta)
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
+	partGuard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table)
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
 	var lockTracker stmtRowLockTracker
@@ -2652,6 +2659,11 @@ func execUpdateInTx(
 					if chg {
 						if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
 							return nil, false, dErr
+						}
+						if partGuard != nil {
+							if bErr := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, [][]byte{pointID}, [][]byte{repl}, qOpts); bErr != nil {
+								return nil, false, bErr
+							}
 						}
 						newRawJSON = patchedJSON
 					}
@@ -2769,6 +2781,20 @@ func execUpdateInTx(
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if partGuard != nil && len(pending) > 0 {
+		var changedIDs, changedDocs [][]byte
+		for _, pu := range pending {
+			if pu.changed {
+				changedIDs = append(changedIDs, pu.newID)
+				changedDocs = append(changedDocs, pu.replacement)
+			}
+		}
+		if len(changedIDs) > 0 {
+			if err := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, changedIDs, changedDocs, qOpts); err != nil {
+				return 0, err
+			}
+		}
 	}
 	var (
 		oldTuples [][]query.Value
@@ -3203,39 +3229,46 @@ func evalMultiDMLJoinWithRCLock(
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		usedPKFastPath := false
 		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
-			usedPKFastPath = true
 			loadIDs := candIDs
-			if rcLock && len(candIDs) > 0 && !multiDMLSkipRCLockFromCtx(loadCtx) {
-				var lErr error
-				loadIDs, _, lErr = lockTracker.lockIDsSorted(loadCtx, candIDs)
-				if lErr != nil {
-					return nil, lErr
+			if rcLock && origCandSet != nil && len(candIDs) > 0 {
+				filtered := make([][]byte, 0, len(candIDs))
+				for _, id := range candIDs {
+					if _, ok := origCandSet[string(id)]; ok {
+						filtered = append(filtered, id)
+					}
 				}
+				loadIDs = filtered
 			}
 			return loadCollectionRowsByIDs(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, loadIDs, b)
 		}
+		// Always evaluate the join + full WHERE without acquiring row locks in
+		// pointLoader first so a snapshot refresh while locking cannot admit a
+		// target row that failed a residual predicate in the initial view.
+		evalCtx := ctx
+		if rcLock {
+			evalCtx = withMultiDMLSkipRCLock(ctx)
+		}
 		budget := newMemBudget(qOpts)
-		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(ctx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
+		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !rcLock || usedPKFastPath {
-			if rcLock && usedPKFastPath {
-				lockTracker.restoreUnmatched(joinRes.matchedIDs)
-			}
+		if !rcLock {
 			return joinRes, budget, nil
 		}
 		if origCandSet == nil {
+			if len(joinRes.matchedIDs) == 0 {
+				return joinRes, budget, nil
+			}
 			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
 			for _, id := range joinRes.matchedIDs {
 				origCandSet[string(id)] = struct{}{}
 			}
 		} else {
-			// Keep refreshed fallback join retries restricted to the initial
-			// target set so a concurrent commit cannot cause this statement to
-			// lock or mutate rows that did not qualify in its initial view.
+			// Keep refreshed join retries restricted to the initial target set
+			// so a concurrent commit cannot cause this statement to lock or
+			// mutate rows that did not qualify in its initial view.
 			filterMultiDMLJoinResult(joinRes, origCandSet)
 		}
 		allLocked := true
@@ -3261,6 +3294,23 @@ func evalMultiDMLJoinWithRCLock(
 			return nil, nil, err
 		}
 		if !anyRefreshed {
+			missingAny := false
+			for _, id := range joinRes.matchedIDs {
+				if !lockTracker.hasLocked(id) {
+					missingAny = true
+					break
+				}
+			}
+			if missingAny {
+				keepSet := make(map[string]struct{}, len(joinRes.matchedIDs))
+				for _, id := range joinRes.matchedIDs {
+					if lockTracker.hasLocked(id) {
+						keepSet[string(id)] = struct{}{}
+					}
+				}
+				filterMultiDMLJoinResult(joinRes, keepSet)
+			}
+			lockTracker.restoreUnmatched(joinRes.matchedIDs)
 			return joinRes, budget, nil
 		}
 	}

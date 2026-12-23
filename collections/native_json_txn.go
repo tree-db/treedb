@@ -92,7 +92,6 @@ type NativeJSONTxn struct {
 	logicalGroup               nativeJSONLogicalGroup
 	preparedPub                backenddb.NativePreparedPublication
 	beforeDurableWait          func()
-	beforeDurableWaitTicket    uint64
 	beforeDurableWaitInstalled bool
 	admitStage0                func(uint64) error
 	charge                     uint64
@@ -730,7 +729,6 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}()
 	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
-	t.beforeDurableWaitTicket = 0
 	t.beforeDurableWaitInstalled = false
 	releaseAfterCommit := func() {
 		if afterCommit != nil {
@@ -1065,14 +1063,12 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 				// that are already logically installed.
 				applyInstalledLiveDocCount()
 				t.releaseStageBuffersBeforeDurableWait()
-				t.beforeDurableWaitTicket = native.BeforeDurableWaitTicket
 				t.beforeDurableWaitInstalled = true
 				releaseAfterCommit()
 			}
 		} else {
 			native.BeforeDurableWait = func() {
 				applyInstalledLiveDocCount()
-				t.beforeDurableWaitTicket = native.BeforeDurableWaitTicket
 				t.beforeDurableWaitInstalled = true
 				releaseAfterCommit()
 			}
@@ -1345,7 +1341,6 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	clear(t.inlineDeps[:])
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
-	t.beforeDurableWaitTicket = 0
 	t.beforeDurableWaitInstalled = false
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false

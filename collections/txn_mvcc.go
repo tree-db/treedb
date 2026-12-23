@@ -1761,7 +1761,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		unlockTxMu()
 		if depTicket != 0 && m != nil {
 			if depErr := m.awaitELRTicket(depTicket); depErr != nil {
-				return depErr
+				return errors.Join(err, depErr)
 			}
 		}
 		if err != nil {
@@ -1814,9 +1814,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	if err != nil {
-		var depTicket uint64
+		depTicket := tx.elrDepTicket
 		if errors.Is(err, ErrTxnConflict) {
-			depTicket = tx.elrDepTicket
 			if cur := m.currentELRTicket(); cur > depTicket {
 				depTicket = cur
 			}

@@ -66,7 +66,45 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 	if _, err := p.expect(TokValues); err != nil {
 		return nil, err
 	}
-	var rows [][]Expr
+	const (
+		minSlabRows  = 16
+		maxSlabRows  = 1024
+		maxSlabExprs = 4096
+	)
+	var (
+		rows     [][]Expr
+		rowWidth int
+		slab     []Expr
+		slabOff  int
+		slabRows int
+	)
+	allocRow := func() []Expr {
+		if rowWidth >= maxSlabExprs {
+			return make([]Expr, 0, rowWidth)
+		}
+		if slabOff+rowWidth > len(slab) {
+			if slabRows == 0 {
+				slabRows = minSlabRows
+			} else if slabRows < maxSlabRows {
+				slabRows *= 2
+				if slabRows > maxSlabRows {
+					slabRows = maxSlabRows
+				}
+			}
+			rowsInSlab := slabRows
+			if rowsInSlab*rowWidth > maxSlabExprs {
+				rowsInSlab = maxSlabExprs / rowWidth
+				if rowsInSlab < 1 {
+					rowsInSlab = 1
+				}
+			}
+			slab = make([]Expr, rowsInSlab*rowWidth)
+			slabOff = 0
+		}
+		r := slab[slabOff : slabOff : slabOff+rowWidth]
+		slabOff += rowWidth
+		return r
+	}
 	for {
 		if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
@@ -75,6 +113,9 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 			return nil, fmt.Errorf("%w: VALUES row cannot be empty", ErrSyntax)
 		}
 		var row []Expr
+		if rowWidth > 0 {
+			row = allocRow()
+		}
 		for {
 			e, err := p.parseExpr()
 			if err != nil {
@@ -89,8 +130,10 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
-		if len(rows) > 0 && len(row) != len(rows[0]) {
-			return nil, fmt.Errorf("%w: VALUES lists must all be the same length (expected %d, got %d)", ErrSyntax, len(rows[0]), len(row))
+		if rowWidth == 0 {
+			rowWidth = len(row)
+		} else if len(row) != rowWidth {
+			return nil, fmt.Errorf("%w: VALUES lists must all be the same length (expected %d, got %d)", ErrSyntax, rowWidth, len(row))
 		}
 		rows = append(rows, row)
 		if p.cur.Kind != TokComma {

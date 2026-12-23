@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -448,7 +449,7 @@ func sliceAliasesBytes(buf, candidate []byte) bool {
 
 type Reader struct {
 	f                  *os.File
-	simFile            simFileHandle
+	simFile            dst.File
 	closeFn            func() error
 	r                  *bufio.Reader
 	pos                int64

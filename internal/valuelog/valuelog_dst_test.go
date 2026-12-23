@@ -824,3 +824,80 @@ func TestValueLog_DST_RotateTo(t *testing.T) {
 		})
 	})
 }
+
+// TestValueLog_DST_RootDirCreateStrictPOSIX verifies that creating a value-log
+// segment directly in the root/current directory ("seg-000001.log", no
+// subdirectory prefix) syncs "." via dst.SyncDir so the segment directory entry
+// survives host.power-loss under StrictPOSIX.
+func TestValueLog_DST_RootDirCreateStrictPOSIX(t *testing.T) {
+	opts := dsttest.Options{
+		Seeds:         200,
+		FaultPhase:    2 * time.Second,
+		RecoveryPhase: 1 * time.Second,
+		Faults: fault.Enable("host.power-loss").
+			Enable(faults.PowerLossEffects()...).
+			Enable(faults.StrictPOSIX()...),
+	}
+
+	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		const segPath = "seg-000001.log"
+		h.Sometimes("root_seg_acked")
+		var (
+			mu    sync.Mutex
+			acked *dstAckedRecord
+			boots int
+		)
+
+		vlogHost := h.Host("vlog", func(w *dst.World) {
+			mu.Lock()
+			boot := boots
+			boots++
+			rec := acked
+			mu.Unlock()
+
+			if boot > 0 {
+				if rec != nil {
+					if err := dstVerifyAllAcked(w, ".", []dstAckedRecord{*rec}); err != nil {
+						h.Failf("root-dir segment lost after crash (boot %d): %v", boot, err)
+					}
+				}
+				return
+			}
+
+			wr, err := NewWriterWithWorld(w, segPath, 1)
+			if err != nil {
+				return
+			}
+			payload := dstPayload(1, 1, 256)
+			ptr, err := wr.Append(0, nil, 1, payload)
+			if err != nil {
+				_ = wr.Close()
+				return
+			}
+			if err := wr.Sync(); err != nil {
+				_ = wr.Close()
+				return
+			}
+			if err := wr.Close(); err != nil {
+				return
+			}
+			mu.Lock()
+			acked = &dstAckedRecord{
+				fileID: 1, segPath: segPath, ptr: ptr, rid: 1, payload: payload,
+			}
+			mu.Unlock()
+			h.Mark("root_seg_acked")
+			w.Sleep(100 * time.Millisecond)
+		})
+
+		h.Final("verify_root_seg", func(_ *dst.World) error {
+			mu.Lock()
+			rec := acked
+			mu.Unlock()
+			if rec == nil {
+				return nil
+			}
+			return dstVerifyAllAcked(vlogHost.World(), ".", []dstAckedRecord{*rec})
+		})
+	})
+}

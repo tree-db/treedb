@@ -1,34 +1,14 @@
-//go:build !wasm
-
 package caching
 
 import (
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 
 	"github.com/prince776/go-dst-kit/dst"
 )
 
-// dstWorld aliases dst.World on non-wasm targets. On wasm (js/wasm and
-// wasip1/wasm), go-dst-kit/dst does not compile because syscall.EWOULDBLOCK
-// is undefined; see dst_world_wasm.go.
 type dstWorld = dst.World
-
-func cachingWorldDir(w *dstWorld, p string) string {
-	if w != nil && dst.Simulated(w) {
-		return path.Dir(path.Clean(p))
-	}
-	return filepath.Dir(p)
-}
-
-func cachingWorldJoin(w *dstWorld, dir, name string) string {
-	if w != nil && dst.Simulated(w) {
-		return path.Join(dir, name)
-	}
-	return filepath.Join(dir, name)
-}
 
 func cachingReadFileW(w *dstWorld, filePath string) ([]byte, error) {
 	if w == nil {
@@ -55,8 +35,8 @@ func cachingSyncDirW(w *dstWorld, dir string) error {
 
 func cachingWriteFileAtomicW(w *dstWorld, filePath string, data []byte, perm os.FileMode) error {
 	fsys := w.FS()
-	dir := cachingWorldDir(w, filePath)
-	f, err := dst.CreateTemp(fsys, dir, "."+path.Base(filePath)+".tmp-*")
+	dir := filepath.Dir(filePath)
+	f, err := dst.CreateTemp(fsys, dir, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
 		return err
 	}

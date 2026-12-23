@@ -15,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -113,8 +114,8 @@ type Writer struct {
 	producedFrameObserver   ProducedFrameObserver
 	flushedSizeObserver     func(fileID uint32, flushedBytes int64)
 	f                       *os.File
-	simFile                 simFileHandle
-	world                   any
+	simFile                 dst.File
+	world                   *dst.World
 	stableParent            *os.File
 	stableParentErr         error
 	creationProof           *rootpublication.StableNamespaceCreationProof
@@ -453,7 +454,7 @@ func (w *Writer) syncDirectory(path string) error {
 			}
 		}
 	} else if w.world != nil {
-		err = syncDirWithWorldAny(w.world, path)
+		err = syncDirWithWorld(w.world, path)
 	} else {
 		err = syncDirFn(path)
 	}

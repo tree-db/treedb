@@ -228,12 +228,12 @@ func saveValueLogGenerationStateWithWorld(w *dstWorld, path string, raw valueLog
 			if w != nil {
 				// Retry after a prior Remove succeeded with a failed SyncDir
 				// must still sync the parent directory before returning nil.
-				return cachingSyncDirW(w, cachingWorldDir(w, path))
+				return cachingSyncDirW(w, filepath.Dir(path))
 			}
 			return nil
 		}
 		if w != nil {
-			return cachingSyncDirW(w, cachingWorldDir(w, path))
+			return cachingSyncDirW(w, filepath.Dir(path))
 		}
 		if err := durabilitycut.EmitNamespace(
 			durabilitycut.NamespaceUnlink,

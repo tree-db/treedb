@@ -6,10 +6,23 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
 )
 
 func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testing.T) {
-	_, mgr := openRowSchemaTestDB(t)
+	bopts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	bopts.BackgroundCheckpointInterval = -1
+	bopts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(bopts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
 	opts, err := NewHybridCollectionOptions(EnginePresetConfig{
 		DocumentFormat: DocumentFormatTemplateV1,
 		RowSchema: &RowSchema{
@@ -115,7 +128,36 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 	col.catalog = savedColCat
 	col.catalogMu.Unlock()
 
-	// 5. Concurrent writers + empty/non-empty flushers under -race never miss committed writes.
+	// 5. Verify buffered writes are actually queued before flush, then run
+	// concurrent writers + empty/non-empty flushers under -race.
+	seedID := []byte("k-seed")
+	if _, err := col.InsertRowBatch([][]byte{seedID}, [][]RowValue{{RowInt64(-1), RowString("t1")}}); err != nil {
+		t.Fatalf("InsertRowBatch(seed): %v", err)
+	}
+	domain.mu.RLock()
+	pending := domain.count
+	domain.mu.RUnlock()
+	if pending == 0 {
+		t.Fatalf("expected InsertRowBatch(seed) to buffer pending work before flush")
+	}
+	if err := col.flushBufferedWrites(); err != nil {
+		t.Fatalf("flushBufferedWrites(seed): %v", err)
+	}
+	snap := col.db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatalf("AcquireSnapshot(seed) returned nil")
+	}
+	catalog, err := col.catalogForSnapshot(snap)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("catalogForSnapshot(seed): %v", err)
+	}
+	_, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), seedID, nil)
+	_ = snap.Close()
+	if err != nil || !found {
+		t.Fatalf("published snapshot lookup(seed) after flush: found=%v err=%v", found, err)
+	}
+
 	const numWrites = 40
 	var wg sync.WaitGroup
 	wg.Add(16)

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -250,7 +251,12 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	if path == "" {
 		return
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, valueLogSegmentLedgerMaxDiskBytes+1))
+	_ = f.Close()
 	if err != nil || len(data) == 0 || len(data) > valueLogSegmentLedgerMaxDiskBytes {
 		return
 	}

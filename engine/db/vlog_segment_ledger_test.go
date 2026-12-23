@@ -16,6 +16,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -311,6 +312,151 @@ func TestValueLogSegmentLedger_OpenRejectsAbandonedHistorySidecar(t *testing.T) 
 		if _, leaked := refs[sentinelFID]; leaked {
 			t.Fatalf("abandoned ledger sentinel segment %d leaked after reopen!", sentinelFID)
 		}
+	}
+}
+
+func TestValueLogSegmentLedger_VisibleDeleteCannotUnlinkOlderDurableRootSegmentWithoutScan(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		rootPublicationFixedDelay:  100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	database.SetLeafPageLog(leafLog)
+	t.Cleanup(func() {
+		_ = leafLog.Close()
+		_ = database.Close()
+	})
+
+	oldValue := bytes.Repeat([]byte("ledger-older-durable-root-value|"), 32)
+	oldPtr := appendPointersInNewSegment(t, dir, 0, 1, 300_000, 1, func(int) []byte {
+		return oldValue
+	})[0]
+	appendPointersInNewSegment(t, dir, 0, 2, 400_000, 1, func(int) []byte {
+		return []byte("active-segment")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the ledger before writing oldPtr (commitSeq=1) so every durable
+	// meta-page slot is within minTrackedHistoryCommitSeq.
+	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+
+	b := database.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("durable"), oldPtr); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	durableBefore := database.durableRoot.record.CommitSeq
+	if durableBefore == 0 || database.rootPublication.coordinator.Stats().VisibleCommitSeq != durableBefore {
+		t.Fatalf("initial durable/visible frontier=(%d,%d), want equal non-zero frontiers", durableBefore, database.rootPublication.coordinator.Stats().VisibleCommitSeq)
+	}
+
+	releasePublisher := make(chan struct{})
+	releasedPublisher := false
+	release := func() {
+		if !releasedPublisher {
+			close(releasePublisher)
+			releasedPublisher = true
+		}
+	}
+	restoreCuts := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Root == dir && event.Point == durabilitycut.BeforePublicationSealWrite {
+			<-releasePublisher
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		release()
+		restoreCuts()
+	})
+
+	if err := database.Delete([]byte("durable")); err != nil {
+		t.Fatalf("delete durable key: %v", err)
+	}
+	publication := database.rootPublication.coordinator.Stats()
+	if publication.VisibleCommitSeq <= durableBefore || publication.DurableCommitSeq != durableBefore {
+		t.Fatalf("post-delete visible/durable frontier=(%d,%d), want visible > durable=%d", publication.VisibleCommitSeq, publication.DurableCommitSeq, durableBefore)
+	}
+
+	var scans atomic.Uint64
+	restoreScanHook := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scans.Add(1)
+	})
+	defer restoreScanHook()
+
+	dryRun, err := database.ValueLogGC(context.Background(), ValueLogGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run ValueLogGC: %v", err)
+	}
+	if scans.Load() != 0 {
+		t.Fatalf("dry-run ValueLogGC unexpectedly ran %d reachability scans", scans.Load())
+	}
+	if dryRun.SegmentsReferenced == 0 || dryRun.SegmentsEligible != 0 || dryRun.SegmentsPending != 0 {
+		t.Fatalf("dry-run GC did not retain older-root segment: %+v", dryRun)
+	}
+
+	stats, err := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if err != nil {
+		t.Fatalf("ValueLogGC while older durable slot pinned: %v", err)
+	}
+	if scans.Load() != 0 {
+		t.Fatalf("ValueLogGC unexpectedly ran %d reachability scans", scans.Load())
+	}
+	if stats.SegmentsReferenced == 0 || stats.SegmentsEligible != 0 || stats.SegmentsPending != 0 {
+		t.Fatalf("GC did not retain older-root segment: %+v", stats)
+	}
+	oldPath := filepath.Join(dir, "value_vlog", "value-l0-000001.log")
+	if _, err := os.Stat(oldPath); err != nil {
+		t.Fatalf("ledger-backed GC unlinked segment retained by older durable root: %v", err)
+	}
+
+	release()
+	restoreCuts()
+	restoreCuts = func() {}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	// Advance both durable meta-page slots past the deleted commit via an
+	// ordinary Set+Checkpoint (preserving the incremental ledger, unlike raw
+	// PublishSystemRootIterator which intentionally invalidates it).
+	if err := database.Set([]byte("advance"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	converged, err := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if err != nil {
+		t.Fatalf("ValueLogGC after durable-root advance: %v", err)
+	}
+	if scans.Load() != 0 {
+		t.Fatalf("converged ValueLogGC unexpectedly ran %d reachability scans", scans.Load())
+	}
+	if converged.SegmentsDeleted == 0 || converged.BytesDeleted == 0 {
+		t.Fatalf("older-root segment did not converge after durable slots advanced: %+v", converged)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ledger-backed GC to unlink %s after durable slots advanced, err=%v", oldPath, err)
 	}
 }
 

@@ -187,6 +187,8 @@ func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 				mu.Lock()
 				saved = true
 				mu.Unlock()
+				// Wait across the fault window so disk.corrupt can flip bytes on disk.
+				w.Sleep(1500 * time.Millisecond)
 				// Read back repeatedly during fault phase to exercise disk.corrupt on reads.
 				for i := 0; i < 5; i++ {
 					got, ok, err := loadFormatConfigForDST(w, dir)
@@ -357,6 +359,8 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 				mu.Lock()
 				saved = true
 				mu.Unlock()
+				// Wait across the fault window so disk.corrupt can flip bytes on disk.
+				w.Sleep(1500 * time.Millisecond)
 				for i := 0; i < 5; i++ {
 					raw, readErr := readFileWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName))
 					if readErr != nil {

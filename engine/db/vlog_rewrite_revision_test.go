@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
@@ -214,5 +215,136 @@ func assertSelectedRewriteRevision(t *testing.T, s *Snapshot, key string, want [
 	got, gotRevision, err := s.GetVersioned([]byte(key))
 	if err != nil || !bytes.Equal(got, want) || gotRevision != revision {
 		t.Fatalf("value %s len%d revision%d want len%d revision%d err%v", key, len(got), gotRevision, len(want), revision, err)
+	}
+}
+
+func TestCollectRewriteSwapPointerMatches_SparseAndDenseWithDelta(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		Durability:             DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			ForcePointers: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, database)
+
+	const totalKeys = 20000
+	oldPtrs := appendPointersInNewSegment(t, dir, 0, 1, 100000, totalKeys, func(int) []byte { return []byte("old") })
+	newPtrs := appendPointersInNewSegment(t, dir, 0, 2, 200000, totalKeys, func(int) []byte { return []byte("new") })
+	otherPtrs := appendPointersInNewSegment(t, dir, 0, 3, 300000, 1, func(int) []byte { return []byte("other") })
+	oldSegID := oldPtrs[0].FileID
+	newSegID := newPtrs[0].FileID
+	otherSegID := otherPtrs[0].FileID
+
+	seed := database.NewBatch().(*Batch)
+	defer seed.Close()
+	keyAt := func(i int) []byte {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(i*2)) // even keys only so odd keys are missing
+		return k[:]
+	}
+	for i := 0; i < totalKeys; i++ {
+		if err := seed.SetPointerWithRevision(keyAt(i), oldPtrs[i], page.EntryRevision(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Make key index 15000 hold a newer pointer so stale swap must be ignored.
+	if err := seed.SetPointerWithRevision(keyAt(15000), otherPtrs[0], page.EntryRevision(999999)); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	closeNoErr(t, seed)
+
+	missingKey := func(i int) []byte {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(i*2+1))
+		return k[:]
+	}
+	// Mix unsorted sparse hits spanning the full tree, a missing key, a stale
+	// pointer, and a dense contiguous run exercising both linear probe and Seek.
+	swaps := []rewriteSwap{
+		{key: keyAt(19999), oldPtr: oldPtrs[19999], newPtr: newPtrs[19999]},
+		{key: missingKey(12345), oldPtr: oldPtrs[12345], newPtr: newPtrs[12345]},
+		{key: keyAt(15000), oldPtr: oldPtrs[15000], newPtr: newPtrs[15000]}, // stale pointer
+		{key: keyAt(0), oldPtr: oldPtrs[0], newPtr: newPtrs[0]},
+		{key: keyAt(10000), oldPtr: oldPtrs[10000], newPtr: newPtrs[10000]},
+		{key: missingKey(19999), oldPtr: oldPtrs[19999], newPtr: newPtrs[19999]}, // past end
+	}
+	// Add a contiguous dense run [5000..5024] (25 keys).
+	for i := 5000; i < 5025; i++ {
+		swaps = append(swaps, rewriteSwap{
+			key:    keyAt(i),
+			oldPtr: oldPtrs[i],
+			newPtr: newPtrs[i],
+		})
+	}
+
+	snapshot := database.AcquireSnapshot()
+	defer snapshot.Close()
+	physical := batchpkg.New(database.valueLogManager, database.InlineThreshold())
+	defer physical.Close()
+	delta, err := collectRewriteSwapPointerMatches(&snapshot.tree, physical, swaps, true)
+	defer releaseValueLogRefDelta(delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantMatches := 3 + 25 // 0, 10000, 19999 + [5000..5024]
+	entries := physical.SortedEntries()
+	if len(entries) != wantMatches {
+		t.Fatalf("matched %d entries, want %d", len(entries), wantMatches)
+	}
+	wantByKey := map[string]struct {
+		ptr page.ValuePtr
+		rev page.EntryRevision
+	}{
+		string(keyAt(0)):     {ptr: newPtrs[0], rev: 100},
+		string(keyAt(10000)): {ptr: newPtrs[10000], rev: 10100},
+		string(keyAt(19999)): {ptr: newPtrs[19999], rev: 20099},
+	}
+	for i := 5000; i < 5025; i++ {
+		wantByKey[string(keyAt(i))] = struct {
+			ptr page.ValuePtr
+			rev page.EntryRevision
+		}{ptr: newPtrs[i], rev: page.EntryRevision(100 + i)}
+	}
+	for _, entry := range entries {
+		want, ok := wantByKey[string(entry.Key)]
+		if !ok {
+			t.Fatalf("unexpected matched key %x", entry.Key)
+		}
+		if entry.ValuePtr != want.ptr || entry.Revision != want.rev {
+			t.Fatalf("key %x got ptr=%+v rev=%d, want ptr=%+v rev=%d", entry.Key, entry.ValuePtr, entry.Revision, want.ptr, want.rev)
+		}
+		delete(wantByKey, string(entry.Key))
+	}
+	if len(wantByKey) != 0 {
+		t.Fatalf("missing %d expected matches", len(wantByKey))
+	}
+	if delta == nil {
+		t.Fatal("expected non-nil valueLogRefDelta")
+	}
+	gotChanges := make(map[uint32]int64)
+	if err := delta.forEachChange(func(fileID uint32, change int64) error {
+		gotChanges[fileID] += change
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := gotChanges[oldSegID]; got != -int64(wantMatches) {
+		t.Fatalf("oldSegID ref delta = %d, want %d", got, -int64(wantMatches))
+	}
+	if got := gotChanges[newSegID]; got != int64(wantMatches) {
+		t.Fatalf("newSegID ref delta = %d, want %d", got, int64(wantMatches))
+	}
+	if got := gotChanges[otherSegID]; got != 0 {
+		t.Fatalf("otherSegID ref delta = %d, want 0", got)
 	}
 }

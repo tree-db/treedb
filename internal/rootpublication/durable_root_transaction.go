@@ -72,9 +72,13 @@ type DurableRootTransactionSpec struct {
 	Payload                 DurableRootPayload
 	PreparedCOW             *freelist.PreparedCOWCandidateV1
 	PreparedPrimary         *PreparedPrimaryRootV5
-	Activate                func(DurableRootCallbackInput) error
-	Consume                 func(DurableRootCallbackInput) error
-	Abort                   func(DurableRootCallbackInput) error
+	// EphemeralDATA marks a default DATA-authority visible commit whose
+	// freelist mutation stays in memory until the durable seal materializes
+	// one coalesced FreelistCandidateV1.
+	EphemeralDATA bool
+	Activate      func(DurableRootCallbackInput) error
+	Consume       func(DurableRootCallbackInput) error
+	Abort         func(DurableRootCallbackInput) error
 	// AbortComplete consumes callback payload only after BOTH original physical
 	// callback cleanup and constructor root cleanup have actually succeeded.
 	AbortComplete         func(DurableRootCallbackInput) error
@@ -101,6 +105,7 @@ type DurableRootTransaction struct {
 	mu sync.Mutex
 
 	input                  DurableRootCallbackInput
+	ephemeralDATA          bool
 	activate               func(DurableRootCallbackInput) error
 	consume                func(DurableRootCallbackInput) error
 	abort                  func(DurableRootCallbackInput) error
@@ -199,7 +204,7 @@ func (transaction *DurableRootTransaction) RetainFailedCleanupV6(owner any, next
 }
 
 func NewDurableRootTransaction(spec DurableRootTransactionSpec) (*DurableRootTransaction, error) {
-	if spec.Lineage == (DurableRootLineageID{}) || spec.Sequence == 0 || (spec.PreparedCOW == nil && spec.PreparedPrimary == nil) ||
+	if spec.Lineage == (DurableRootLineageID{}) || spec.Sequence == 0 || (spec.PreparedCOW == nil && spec.PreparedPrimary == nil && !spec.EphemeralDATA) ||
 		spec.Abort == nil || spec.Fail == nil || (spec.Activate == nil || spec.Consume == nil) {
 		return nil, fmt.Errorf("%w: incomplete durable-root transaction", ErrInvalidCandidate)
 	}
@@ -219,6 +224,7 @@ func NewDurableRootTransaction(spec DurableRootTransactionSpec) (*DurableRootTra
 	}
 	return &DurableRootTransaction{
 		terminalMetadataV6: terminal,
+		ephemeralDATA:      spec.EphemeralDATA,
 		input: DurableRootCallbackInput{
 			Lineage: spec.Lineage, Sequence: spec.Sequence, Payload: spec.Payload,
 			PreparedCOW: spec.PreparedCOW, PreparedPrimary: spec.PreparedPrimary, PublicationProjection: spec.PublicationProjection,
@@ -230,10 +236,16 @@ func NewDurableRootTransaction(spec DurableRootTransactionSpec) (*DurableRootTra
 
 func validateDurableRootTransactionSpec(spec DurableRootTransactionSpec) error {
 	if spec.PreparedPrimary != nil {
-		if spec.PreparedCOW != nil || !durableRootPayloadIsZero(spec.Payload) {
+		if spec.PreparedCOW != nil || spec.EphemeralDATA || !durableRootPayloadIsZero(spec.Payload) {
 			return errors.New("primary transaction cannot carry V1 COW or payload authority")
 		}
 		return spec.PreparedPrimary.validateSequence(spec.Sequence)
+	}
+	if spec.EphemeralDATA {
+		if spec.PreparedCOW != nil || !durableRootPayloadIsZero(spec.Payload) {
+			return errors.New("ephemeral DATA transaction cannot carry materialized COW or payload authority")
+		}
+		return nil
 	}
 	prepared := spec.PreparedCOW
 	candidate := prepared.Candidate()
@@ -312,6 +324,10 @@ func (transaction *DurableRootTransaction) PreparedPrimary() *PreparedPrimaryRoo
 		return nil
 	}
 	return transaction.input.PreparedPrimary
+}
+
+func (transaction *DurableRootTransaction) EphemeralDATA() bool {
+	return transaction != nil && transaction.ephemeralDATA
 }
 
 // Abort releases a transaction that has not yet been moved into a candidate.

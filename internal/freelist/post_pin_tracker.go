@@ -540,6 +540,7 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 			start = end
 		}
 	}
+	txn.removeAllocatedMany(promote)
 	p.promoted += uint64(len(promote))
 	return uint64(len(promote))
 }

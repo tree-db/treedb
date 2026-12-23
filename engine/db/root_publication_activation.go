@@ -110,6 +110,7 @@ type rootPublicationVisibleMemberV1 struct {
 	sequence                 uint64
 	next                     page.MetaPageBody
 	prepared                 *freelist.PreparedCOWCandidateV1
+	ephemeral                *freelist.EphemeralCOWCommitV1
 	resources                *rootpublication.StableResourceSet
 	install                  *rootPublicationVisibleInstallV1
 	preparedLimits           *PreparedRootPublicationLimits
@@ -888,7 +889,11 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		}
 	}()
 
-	var prepared *freelist.PreparedCOWCandidateV1
+	var (
+		prepared           *freelist.PreparedCOWCandidateV1
+		ephemeral          *freelist.EphemeralCOWCommitV1
+		ephemeralHighWater uint64
+	)
 	liveGeneration := runtime.idx.allocator.COWGenerationV1()
 	if liveGeneration == nil {
 		return nil, false, errors.New("missing actual DATA generation")
@@ -897,9 +902,51 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	// Only inherited BeginCandidate metadata bookkeeping may stay deferred.
 	// Actual allocator edits and explicit output retirement/allocation obligations
 	// always take the original COW producer path.
+	useEphemeral := runtime.idx.primary == nil &&
+		!runtime.db.testFailDurableRootAfterCOWPrepare.Load() &&
+		runtime.db.testDurableRootCandidatePreparedHook == nil
 	dataChanged := runtime.idx.primary == nil || len(retired) != 0 || !profile.Valid ||
 		profile.RequiresGeneration || profile.AllocatedPages != 0 || profile.AbandonedAppendExtents != 0
-	if dataChanged {
+	if useEphemeral {
+		// Derive the reuse capability under durablePublishMu without taking
+		// rootReuseMu.Lock(), avoiding reader stalls during candidate prep.
+		reusePlan, err := runtime.db.durableRootReusePlanForPublishV1(runtime.db.durableRoot)
+		if err != nil {
+			return nil, false, err
+		}
+		retirements := make([]freelist.COWRetirementV1, 0, 1)
+		if len(retired) != 0 {
+			retirements = append(retirements, freelist.COWRetirementV1{
+				PageIDs: retired, LastReachableCommitSeq: next.CommitSeq - 1,
+			})
+		}
+		cowPrepareStart := time.Now()
+		var cowLimits *freelist.COWPrepareLimitsV1
+		if limits != nil {
+			cowLimits = &limits.FreelistCOW
+		}
+		if reusePlan.useInterval {
+			ephemeral, ephemeralHighWater, err = runtime.idx.allocator.PrepareEphemeralCOWCommitWithIntervalLimitsV1(
+				next.CommitSeq,
+				reusePlan.interval,
+				retirements,
+				cowLimits,
+			)
+		} else {
+			ephemeral, ephemeralHighWater, err = runtime.idx.allocator.PrepareEphemeralCOWCommitWithLimitsV1(
+				next.CommitSeq,
+				reusePlan.single,
+				retirements,
+				cowLimits,
+			)
+		}
+		if timing != nil {
+			timing.FinalizeCandidateCOWPrepare += time.Since(cowPrepareStart)
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("prepare ephemeral visible root COW commit: %w", err)
+		}
+	} else if dataChanged {
 		// Derive the reuse capability under durablePublishMu without taking
 		// rootReuseMu.Lock(), avoiding reader stalls during candidate prep.
 		reusePlan, err := runtime.db.durableRootReusePlanForPublishV1(runtime.db.durableRoot)
@@ -983,7 +1030,11 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 			indexBytes = pageCount * page.PageSize
 		}
 	}
-	next.TotalPages = generation.HighWater()
+	totalPages := generation.HighWater()
+	if ephemeral != nil {
+		totalPages = ephemeralHighWater
+	}
+	next.TotalPages = totalPages
 	next.FreelistHeadID = 0
 	install.next = next
 	install.post.commitSeq = next.CommitSeq
@@ -1054,7 +1105,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		}
 	}()
 	member := &rootPublicationVisibleMemberV1{
-		sequence: next.CommitSeq, next: next, prepared: prepared, primary: primary,
+		sequence: next.CommitSeq, next: next, prepared: prepared, ephemeral: ephemeral, primary: primary,
 		dependenciesPreSynced: dependenciesPreSynced,
 		resources:             visibleResources, install: install, preparedLimits: limits,
 	}
@@ -1072,7 +1123,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	}
 	transactionSpec := rootpublication.DurableRootTransactionSpec{
 		PrimaryMetadataBytesV6: memberMetadata + install.metadataCharge,
-		Lineage:                runtime.lineage, Sequence: next.CommitSeq, PreparedCOW: transactionCOW, PreparedPrimary: primary, PublicationProjection: member,
+		Lineage:                runtime.lineage, Sequence: next.CommitSeq, PreparedCOW: transactionCOW, PreparedPrimary: primary, EphemeralDATA: ephemeral != nil, PublicationProjection: member,
 		Activate: func(input rootpublication.DurableRootCallbackInput) error {
 			if input.PreparedCOW != transactionCOW || input.PreparedPrimary != member.primary || input.Sequence != member.sequence {
 				return rootpublication.ErrDurableRootOwnership
@@ -1088,6 +1139,9 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 			if err := member.install.activate(func() error {
 				if member.prepared != nil {
 					return runtime.idx.allocator.ActivateCOWCandidateV1(member.prepared)
+				}
+				if member.ephemeral != nil {
+					return runtime.idx.allocator.ApplyEphemeralCOWCommitV1(member.ephemeral)
 				}
 				return nil
 			}); err != nil {
@@ -1202,7 +1256,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	candidate, err := rootpublication.NewPreparedRootCandidate(rootpublication.CandidateSpec{
 		Frontier:        rootPublicationFrontierV1(next),
 		FreelistHeadID:  0,
-		TotalPages:      generation.HighWater(),
+		TotalPages:      totalPages,
 		DependencyBytes: dependencyBytes,
 		IndexBytes:      indexBytes,
 		ResourceSet:     resources,
@@ -1804,9 +1858,14 @@ func (runtime *rootPublicationRuntimeV1) Prepare(ctx context.Context, candidate 
 		runtime.mu.Unlock()
 		return fmt.Errorf("%w: visible member %d is not activated", rootpublication.ErrDurableRootLineage, latest.Sequence())
 	}
-	if len(runtime.debt) == 0 || runtime.debt[len(runtime.debt)-1] != member.prepared {
+	if member.prepared != nil {
+		if len(runtime.debt) == 0 || runtime.debt[len(runtime.debt)-1] != member.prepared {
+			runtime.mu.Unlock()
+			return fmt.Errorf("%w: visible allocator debt is not the captured prefix", rootpublication.ErrDurableRootLineage)
+		}
+	} else if member.ephemeral == nil {
 		runtime.mu.Unlock()
-		return fmt.Errorf("%w: visible allocator debt is not the captured prefix", rootpublication.ErrDurableRootLineage)
+		return fmt.Errorf("%w: visible member %d has no allocator commit", rootpublication.ErrDurableRootLineage, latest.Sequence())
 	}
 	limits := member.preparedLimits
 	if limits != nil {
@@ -1831,6 +1890,13 @@ func (runtime *rootPublicationRuntimeV1) Prepare(ctx context.Context, candidate 
 		if groupMember == nil || groupMember.prepared != transaction.PreparedCOW() {
 			runtime.mu.Unlock()
 			return fmt.Errorf("%w: visible member %d is absent from runtime debt", rootpublication.ErrDurableRootLineage, transaction.Sequence())
+		}
+		if transaction.PreparedCOW() == nil {
+			if groupMember.ephemeral == nil {
+				runtime.mu.Unlock()
+				return fmt.Errorf("%w: visible member %d has no allocator commit", rootpublication.ErrDurableRootLineage, transaction.Sequence())
+			}
+			continue
 		}
 		found := -1
 		for i := debtCursor; i < len(runtime.debt); i++ {

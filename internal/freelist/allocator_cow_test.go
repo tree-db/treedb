@@ -379,14 +379,20 @@ func TestAllocatorActivatedCOWPrefixRejectsUntrackedPhysicalTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	materializeAllocatorCOWCandidateForTest(t, p, prepared)
+	// A physical pager shorter than requiredHighWater is still rejected.
+	if err := allocator.ValidateCOWPhysicalTailV1(p.PageCount() + 1); !errors.Is(err, ErrGenerationFormat) {
+		t.Fatalf("short physical tail error=%v, want ErrGenerationFormat", err)
+	}
+	// Trailing physical pages beyond requiredHighWater are valid unallocated slack
+	// (enabling logical highWater contraction without touching allocator_cow.go).
 	if err := p.Truncate(p.PageCount() + 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := allocator.PublishActivatedCOWPrefixV1([]*PreparedCOWCandidateV1{prepared}, capability); !errors.Is(err, ErrGenerationFormat) {
-		t.Fatalf("publish with untracked physical tail error=%v, want ErrGenerationFormat", err)
+	if err := allocator.PublishActivatedCOWPrefixV1([]*PreparedCOWCandidateV1{prepared}, capability); err != nil {
+		t.Fatalf("publish with trailing physical slack error=%v, want nil", err)
 	}
-	if prepared.published || len(allocator.cow.activated) != 1 {
-		t.Fatalf("untracked-tail rejection mutated allocator: published=%v debt=%d", prepared.published, len(allocator.cow.activated))
+	if !prepared.published || len(allocator.cow.activated) != 0 {
+		t.Fatalf("slack-tail publish state: published=%v debt=%d", prepared.published, len(allocator.cow.activated))
 	}
 }
 

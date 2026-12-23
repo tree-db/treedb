@@ -24,7 +24,12 @@ import (
 const (
 	columnBlockCacheEnvMB = "TREEDB_COLUMN_BLOCK_CACHE_MB"
 
-	defaultColumnBlockCacheMaxBytes64 int64 = 512 << 20 // 512 MiB on 64-bit
+	// 1.5 GiB on 64-bit prevents cyclic LRU thrashing when wide multi-column
+	// string dictionaries (e.g., ClickBench 10M SearchPhrase+URL+Title ≈ 989 MiB
+	// across 79 parts) are scanned repeatedly. The cache is pointer-free (noscan),
+	// GOMEMLIMIT-trimmed via maybeTrimForMemoryLimit, and overridable via
+	// TREEDB_COLUMN_BLOCK_CACHE_MB.
+	defaultColumnBlockCacheMaxBytes64 int64 = 1536 << 20 // 1.5 GiB on 64-bit
 	defaultColumnBlockCacheMaxBytes32 int64 = 64 << 20  // 64 MiB on 32-bit
 
 	columnBlockCacheEntryOverheadBytes   int64 = 128

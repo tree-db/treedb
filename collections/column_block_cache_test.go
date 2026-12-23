@@ -1813,3 +1813,29 @@ func BenchmarkColumnBlockCache_NonResidentDictXXH3Hashes(b *testing.B) {
 		}
 	}
 }
+
+func TestColumnBlockCache_Default64BitCapSupportsMultiColDictWorkingSet(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("64-bit default budget check")
+	}
+	// ClickBench 10M Q22 (SearchPhrase + URL + Title across 79 parts) requires
+	// ~989 MiB total and ~430 MiB for Title alone. The default 64-bit budget
+	// must accommodate both the combined working set and the per-column soft cap
+	// without cyclic LRU thrashing, while staying reasonably bounded.
+	const (
+		minCombinedWorkingSet int64 = 1024 << 20 // 1 GiB
+		maxSingleColDict      int64 = 512 << 20  // 512 MiB
+		maxReasonableDefault  int64 = 4096 << 20 // 4 GiB
+	)
+	if defaultColumnBlockCacheMaxBytes64 < minCombinedWorkingSet {
+		t.Fatalf("defaultColumnBlockCacheMaxBytes64=%d MiB < %d MiB", defaultColumnBlockCacheMaxBytes64>>20, minCombinedWorkingSet>>20)
+	}
+	if defaultColumnBlockCacheMaxBytes64 > maxReasonableDefault {
+		t.Fatalf("defaultColumnBlockCacheMaxBytes64=%d MiB > %d MiB", defaultColumnBlockCacheMaxBytes64>>20, maxReasonableDefault>>20)
+	}
+	c := newColumnBlockCache(defaultColumnBlockCacheMaxBytes64)
+	defer c.Close()
+	if got := c.dictColSoftCap(); got < maxSingleColDict {
+		t.Fatalf("dictColSoftCap=%d MiB < %d MiB", got>>20, maxSingleColDict>>20)
+	}
+}

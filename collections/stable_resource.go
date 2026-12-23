@@ -105,6 +105,7 @@ func stableColumnManifestDurableRequirementRecord(key []byte) bool {
 func stableColumnManifestDurableRequirementsWithWork(records []columnManifestRecord, activeGeneration uint64, expectedNamespace string, work *rootpublication.StableResourceClosureWork) (rootpublication.StableLogicalObligationRequirements, error) {
 	requirements := rootpublication.StableLogicalObligationRequirements{
 		ScopedNamespaces: make([]rootpublication.StableLogicalObligationNamespaceScope, 0, len(stableColumnDurableRequirementFields)),
+		Obligations:      make([]rootpublication.StableLogicalObligation, 0, len(records)),
 	}
 	for _, field := range stableColumnDurableRequirementFields {
 		requirements.ScopedNamespaces = append(requirements.ScopedNamespaces, rootpublication.StableLogicalObligationNamespaceScope{Field: field, Namespace: expectedNamespace})
@@ -154,11 +155,11 @@ func walkStableColumnManifestRequirementRecord(record columnManifestRecord, acti
 	}
 	switch {
 	case bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes):
-		part, err := decodeColumnManifestPartRecord(record.value)
+		ref, err := decodeColumnManifestPartRecordRef(record.value, expectedNamespace)
 		if err != nil {
 			return err
 		}
-		if err := appendClassified(part.AssetRef); err != nil {
+		if err := appendClassified(ref); err != nil {
 			return err
 		}
 	case bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes):

@@ -7,7 +7,10 @@ import (
 	"treedb.dev/internal/rootpublication"
 )
 
-var stableColumnRequirementBenchmarkSink rootpublication.StableLogicalObligationRequirements
+var (
+	stableColumnRequirementBenchmarkSink rootpublication.StableLogicalObligationRequirements
+	columnSortKeysBenchmarkSink          []ColumnSortKey
+)
 
 func TestStableColumnAppendRequirementProofWorkIsMutationLocal(t *testing.T) {
 	const retained = 4096
@@ -132,7 +135,13 @@ func TestStableColumnAppendIdentityMismatchRejectsBeforeRegistration4366(t *test
 }
 
 func BenchmarkStableColumnFinalRequirements4366(b *testing.B) {
-	for _, retained := range []int{32, 4096} {
+	typedSortKey := columnSortKeyMatchString([]ColumnSortKey{
+		{Column: "CounterID", Direction: ColumnSortAscending},
+		{Column: "EventDate", Direction: ColumnSortAscending},
+		{Column: "UserID", Direction: ColumnSortAscending},
+		{Column: "EventTime", Direction: ColumnSortDescending},
+	})
+	for _, retained := range []int{32, 64, 256, 4096} {
 		b.Run(fmt.Sprintf("retained_%d", retained), func(b *testing.B) {
 			records := make([]columnManifestRecord, retained+1)
 			for index := range records {
@@ -142,6 +151,10 @@ func BenchmarkStableColumnFinalRequirements4366(b *testing.B) {
 				asset.Ref.FileID = uint32(index + 1)
 				asset.Ref.Offset = int64(index) * asset.Ref.Length
 				asset.GenerationID = 1
+				if retained == 64 || retained == 256 {
+					asset.Ref.Kind = ColumnAssetKindTCS1TypedColumnPart
+					asset.SortKey = typedSortKey
+				}
 				records[index] = encodeColumnManifestPartRecordForTest1787(b, asset)
 			}
 			current, next := records[:retained], records
@@ -185,6 +198,46 @@ func BenchmarkStableColumnFinalRequirements4366(b *testing.B) {
 				b.ReportMetric(float64(decoded)/float64(b.N), "records_decoded/op")
 				b.ReportMetric(float64(materialized)/float64(b.N), "obligations_materialized/op")
 			})
+		})
+	}
+}
+
+func BenchmarkColumnSortKeysFromMatchString(b *testing.B) {
+	cases := []struct {
+		name string
+		keys []ColumnSortKey
+	}{
+		{name: "empty"},
+		{name: "cols_1", keys: []ColumnSortKey{{Column: "CounterID", Direction: ColumnSortAscending}}},
+		{name: "cols_4", keys: []ColumnSortKey{
+			{Column: "CounterID", Direction: ColumnSortAscending},
+			{Column: "EventDate", Direction: ColumnSortAscending},
+			{Column: "UserID", Direction: ColumnSortAscending},
+			{Column: "EventTime", Direction: ColumnSortDescending},
+		}},
+		{name: "cols_8", keys: []ColumnSortKey{
+			{Column: "CounterID", Direction: ColumnSortAscending},
+			{Column: "EventDate", Direction: ColumnSortAscending},
+			{Column: "UserID", Direction: ColumnSortAscending},
+			{Column: "EventTime", Direction: ColumnSortDescending},
+			{Column: "RegionID", Direction: ColumnSortAscending},
+			{Column: "URLHash", Direction: ColumnSortAscending},
+			{Column: "OS", Direction: ColumnSortAscending},
+			{Column: "IsRefresh", Direction: ColumnSortDescending},
+		}},
+	}
+	for _, tc := range cases {
+		raw := columnSortKeyMatchString(tc.keys)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				got, err := columnSortKeysFromMatchString(raw)
+				if err != nil {
+					b.Fatal(err)
+				}
+				columnSortKeysBenchmarkSink = got
+			}
 		})
 	}
 }

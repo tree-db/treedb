@@ -1115,29 +1115,69 @@ func columnSortKeyMatchString(sortKeys []ColumnSortKey) string {
 	if len(sortKeys) == 0 {
 		return ""
 	}
-	var out string
+	size := 0
 	for _, sortKey := range sortKeys {
-		out += sortKey.Column + "\x00" + string(sortKey.Direction) + "\x00"
+		size += len(sortKey.Column) + len(sortKey.Direction) + 2
 	}
-	return out
+	var b strings.Builder
+	b.Grow(size)
+	for _, sortKey := range sortKeys {
+		b.WriteString(sortKey.Column)
+		b.WriteByte(0)
+		b.WriteString(string(sortKey.Direction))
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+func internColumnSortDirectionString(raw string) ColumnSortDirection {
+	switch raw {
+	case string(ColumnSortAscending):
+		return ColumnSortAscending
+	case string(ColumnSortDescending):
+		return ColumnSortDescending
+	default:
+		return ColumnSortDirection(raw)
+	}
 }
 
 func columnSortKeysFromMatchString(raw string) ([]ColumnSortKey, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	parts := strings.Split(raw, "\x00")
-	if len(parts) < 3 || parts[len(parts)-1] != "" || (len(parts)-1)%2 != 0 {
+	if raw[len(raw)-1] != 0 {
 		return nil, fmt.Errorf("collections: malformed column sort key metadata")
 	}
-	out := make([]ColumnSortKey, 0, (len(parts)-1)/2)
-	for i := 0; i < len(parts)-1; i += 2 {
-		out = append(out, ColumnSortKey{Column: parts[i], Direction: ColumnSortDirection(parts[i+1])})
+	nulCount := strings.Count(raw, "\x00")
+	if nulCount < 2 || nulCount%2 != 0 {
+		return nil, fmt.Errorf("collections: malformed column sort key metadata")
+	}
+	out := make([]ColumnSortKey, 0, nulCount/2)
+	rest := raw
+	for rest != "" {
+		colEnd := strings.IndexByte(rest, 0)
+		column := rest[:colEnd]
+		rest = rest[colEnd+1:]
+		dirEnd := strings.IndexByte(rest, 0)
+		direction := internColumnSortDirectionString(rest[:dirEnd])
+		rest = rest[dirEnd+1:]
+		out = append(out, ColumnSortKey{Column: column, Direction: direction})
 	}
 	return out, nil
 }
 
 func validateColumnPreparedAssetForPlan(asset ColumnPreparedAsset) error {
+	if asset.SortKey != "" && asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
+		return fmt.Errorf("collections: column prepared asset sort key is only valid for %s refs, got %s", ColumnAssetKindTCS1TypedColumnPart, asset.Ref.Kind)
+	}
+	sortKeys, err := columnSortKeysFromMatchString(asset.SortKey)
+	if err != nil {
+		return err
+	}
+	return validateColumnPreparedAssetForPlanWithSortKeys(asset, sortKeys)
+}
+
+func validateColumnPreparedAssetForPlanWithSortKeys(asset ColumnPreparedAsset, sortKeys []ColumnSortKey) error {
 	if err := validateColumnAssetRefForPlan(asset.Ref); err != nil {
 		return err
 	}
@@ -1157,28 +1197,45 @@ func validateColumnPreparedAssetForPlan(asset ColumnPreparedAsset) error {
 	if err := validateColumnManifestPartRoleForAsset(asset.PartRole, asset.Ref.Kind, asset.Reason); err != nil {
 		return err
 	}
-	if asset.SortKey != "" && asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
+	if len(sortKeys) > 0 && asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
 		return fmt.Errorf("collections: column prepared asset sort key is only valid for %s refs, got %s", ColumnAssetKindTCS1TypedColumnPart, asset.Ref.Kind)
 	}
-	sortKeys, err := columnSortKeysFromMatchString(asset.SortKey)
-	if err != nil {
-		return err
-	}
+	return validateColumnAssetSortKeys(asset.Ref.Kind, sortKeys)
+}
+
+func validateColumnAssetSortKeys(kind ColumnAssetKind, sortKeys []ColumnSortKey) error {
 	if uint64(len(sortKeys)) > columnManifestSortKeyMaxColumns {
 		return fmt.Errorf("collections: column prepared asset sort key columns=%d exceeds cap %d", len(sortKeys), columnManifestSortKeyMaxColumns)
 	}
-	if asset.Ref.Kind == ColumnAssetKindTCS1TypedColumnPart && len(sortKeys) > typedColumnPartSortKeyMaxColumns {
+	if kind == ColumnAssetKindTCS1TypedColumnPart && len(sortKeys) > typedColumnPartSortKeyMaxColumns {
 		return fmt.Errorf("collections: column prepared asset sort key columns=%d exceeds cap %d", len(sortKeys), typedColumnPartSortKeyMaxColumns)
 	}
-	seenSortKeyColumns := make(map[string]struct{}, len(sortKeys))
-	for _, sortKey := range sortKeys {
+	var seenSortKeyColumns map[string]struct{}
+	for i, sortKey := range sortKeys {
 		if sortKey.Column == "" {
 			return errors.New("collections: column prepared asset sort key column is required")
 		}
-		if _, exists := seenSortKeyColumns[sortKey.Column]; exists {
-			return fmt.Errorf("collections: column prepared asset duplicate sort key column %q", sortKey.Column)
+		if strings.IndexByte(sortKey.Column, 0) >= 0 || strings.IndexByte(string(sortKey.Direction), 0) >= 0 {
+			return fmt.Errorf("collections: malformed column sort key metadata")
 		}
-		seenSortKeyColumns[sortKey.Column] = struct{}{}
+		if len(sortKeys) <= 8 {
+			for j := 0; j < i; j++ {
+				if sortKeys[j].Column == sortKey.Column {
+					return fmt.Errorf("collections: column prepared asset duplicate sort key column %q", sortKey.Column)
+				}
+			}
+		} else {
+			if seenSortKeyColumns == nil {
+				seenSortKeyColumns = make(map[string]struct{}, len(sortKeys))
+				for j := 0; j < i; j++ {
+					seenSortKeyColumns[sortKeys[j].Column] = struct{}{}
+				}
+			}
+			if _, exists := seenSortKeyColumns[sortKey.Column]; exists {
+				return fmt.Errorf("collections: column prepared asset duplicate sort key column %q", sortKey.Column)
+			}
+			seenSortKeyColumns[sortKey.Column] = struct{}{}
+		}
 		switch sortKey.effectiveDirection() {
 		case ColumnSortAscending, ColumnSortDescending:
 		default:

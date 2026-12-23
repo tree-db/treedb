@@ -11712,9 +11712,12 @@ const (
 	// safety net, so they must target only nearly-cold segments.
 	vlogGenerationRewriteMinSegmentStaleRatio        = 0.50
 	vlogGenerationRewriteGenericMinSegmentStaleRatio = 0.85
-	vlogGenerationRewriteMinSegmentStaleBytes        = int64(1)
-	vlogGenerationRewriteMinSegmentAge               = 30 * time.Second
-	vlogGenerationRewriteEfficacyMinTotalBytes       = int64(512 << 20)
+	// Match CompactStorageFull's 8 MiB per-segment stale-byte floor (capped per
+	// segment via MinSegmentStaleBytesCapRatio) so automatic rewrites do not
+	// churn on tiny stale fragments that CompactStoragePlan reports clean.
+	vlogGenerationRewriteMinSegmentStaleBytes  = int64(8 << 20)
+	vlogGenerationRewriteMinSegmentAge         = 30 * time.Second
+	vlogGenerationRewriteEfficacyMinTotalBytes = int64(512 << 20)
 	// Treat rewrites that materially increase bytes as harmful and stop resuming
 	// the remaining queued plan in the same debt cycle.
 	vlogGenerationRewriteIneffectiveGrowthMinBytes = int64(4 << 20)
@@ -27019,7 +27022,8 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			MaxSourceSegments:                    0,
 			MaxSourceBytes:                       maxSourceBytes,
 			MinSegmentStaleRatio:                 minStaleRatio,
-			MinSegmentStaleBytes:                 1,
+			MinSegmentStaleBytes:                 vlogGenerationRewriteMinSegmentStaleBytes,
+			MinSegmentStaleBytesCapRatio:         minStaleRatio,
 			AllowSmallRewriteLaneCoalesce:        true,
 			MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
 			LeafGenerationProtectedRootIDs:       protectedRootIDs,
@@ -27497,6 +27501,7 @@ planned:
 					MaxSourceBytes:                       maxSourceBytes,
 					MinSegmentStaleRatio:                 minStaleRatio,
 					MinSegmentStaleBytes:                 vlogGenerationRewriteMinSegmentStaleBytes,
+					MinSegmentStaleBytesCapRatio:         minStaleRatio,
 					MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
 					AllowSmallRewriteLaneCoalesce:        true,
 					LeafGenerationProtectedRootIDs:       protectedRootIDs,
@@ -28146,6 +28151,7 @@ planned:
 				rewriteOpts.MaxSourceBytes = maxSourceBytes
 				rewriteOpts.MinSegmentStaleRatio = db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				rewriteOpts.MinSegmentStaleBytes = vlogGenerationRewriteMinSegmentStaleBytes
+				rewriteOpts.MinSegmentStaleBytesCapRatio = rewriteOpts.MinSegmentStaleRatio
 				rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
 				rewriteOpts.AllowSmallRewriteLaneCoalesce = true
 			}

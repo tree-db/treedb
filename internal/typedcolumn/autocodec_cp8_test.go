@@ -719,3 +719,35 @@ func TestFSSTDecodeIntoBounded_ZeroMaxBytesWithNonEmptySrc(t *testing.T) {
 		t.Fatalf("DecodeIntoBounded(nil, nil, 0) = (%v, %v), want (empty, nil)", out, err)
 	}
 }
+
+func TestNewColumnPartBuilder_ReusingOptionsPreservesAutoEncoding(t *testing.T) {
+	opts := Options{
+		SchemaVersion:     1,
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64},
+			{Name: "val", Type: ColumnTypeInt64},
+		},
+		Compression: ColumnCompressionPolicy{
+			AutoCodec: true,
+		},
+	}
+	b1, err := NewColumnPartBuilder(opts)
+	if err != nil {
+		t.Fatalf("first NewColumnPartBuilder: %v", err)
+	}
+	if opts.Columns[0].Encoding != 0 || opts.Columns[1].Encoding != 0 {
+		t.Fatalf("normalizeOptions mutated caller opts.Columns: %+v", opts.Columns)
+	}
+	if !b1.autoEncodingColumns["val"] {
+		t.Fatalf("expected b1 to mark val for auto encoding, got %+v", b1.autoEncodingColumns)
+	}
+	b2, err := NewColumnPartBuilder(opts)
+	if err != nil {
+		t.Fatalf("second NewColumnPartBuilder: %v", err)
+	}
+	if !b2.autoEncodingColumns["val"] {
+		t.Fatalf("expected b2 to preserve auto encoding for val on reused opts, got %+v", b2.autoEncodingColumns)
+	}
+}

@@ -1067,6 +1067,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.Compression.AutoCodec {
 		defaultCompression = CompressionNone
 	}
+	cols := make([]ColumnDefinition, len(opts.Columns))
+	copy(cols, opts.Columns)
+	opts.Columns = cols
 	seen := make(map[string]struct{}, len(opts.Columns))
 	columnsByName := make(map[string]ColumnDefinition, len(opts.Columns))
 	for i := range opts.Columns {

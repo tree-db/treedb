@@ -80,6 +80,8 @@ jobs:
           go test -trimpath ./internal/node -bench=BenchmarkLeafPageDensity -run='^$' -benchtime=1x
           GOOS=js GOARCH=wasm go build -trimpath ./readonly
           GOOS=wasip1 GOARCH=wasm go build -trimpath -o /dev/null ./examples/treedb_wasi
+      - name: dstlint (map-order)
+        run: go run github.com/prince776/go-dst-kit/dstlint/cmd/dstlint@v0.4.0 -only map-order ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog ./engine/db ./engine/caching
       - name: Continuous Power-Loss Smoke & Zero-Lean Golden Verification
         run: |
           umask 0022

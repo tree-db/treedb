@@ -453,6 +453,22 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if colName == "" {
 				colName = f.Path
 			}
+			// Fail closed if the resolved storage column name collides with
+			// any other field's Name or Path, since downstream zone-map and
+			// cache lookups share the Name/Path namespace.
+			for fi := range fields {
+				other := &fields[fi]
+				otherPath := other.Path
+				if otherPath == "" {
+					otherPath = other.Name
+				}
+				if otherPath == pred.Field {
+					continue
+				}
+				if other.Name == colName || other.Path == colName {
+					return ColumnarBatchScanStats{}, fmt.Errorf("%w: ambiguous RLS storage column %q for path %q", ErrColumnQueryPlanUnsupported, colName, pred.Field)
+				}
+			}
 			colIdx := -1
 			for i, existing := range resolvedNames {
 				if existing == colName {

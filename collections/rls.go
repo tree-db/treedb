@@ -764,8 +764,9 @@ func (c *Collection) checkRLSMutatePreimageWithMaterializer(
 	// Independently enforce mutation authorization on the existing document so
 	// read-only TenantIDs memberships can never authorize deleting or moving a
 	// row owned by another tenant into the caller's writable TenantID.
-	// Preserve replacement-only semantics for existing custom WriteCheck hooks;
-	// custom policies that want preimage checks opt in via WritePreimageCheck.
+	// Preserve replacement-only semantics for existing custom WriteCheck hooks:
+	// never invoke WriteCheck on preimages; use WritePreimageCheck when
+	// configured, otherwise enforce default tenant ownership.
 	if policy.WritePreimageCheck != nil {
 		evalDoc, _, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
 		if err != nil {
@@ -773,10 +774,18 @@ func (c *Collection) checkRLSMutatePreimageWithMaterializer(
 		}
 		return policy.WritePreimageCheck(ctx, p, evalDoc)
 	}
-	if policy.WriteCheck != nil {
-		return nil
+	if p.TenantID == "" {
+		return ErrRLSDenied
 	}
-	return c.checkRLSWriteWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch)
+	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	if err != nil {
+		return err
+	}
+	tenantVal, ok := extractRLSTenantValue(evalDoc, evalFormat, policy.EffectiveTenantField())
+	if !ok || tenantVal != p.TenantID {
+		return ErrRLSDenied
+	}
+	return nil
 }
 
 // CheckRLSWrite evaluates the RLS write policy against doc for principal p.

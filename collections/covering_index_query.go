@@ -132,8 +132,11 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 			return CoveringIndexQueryResult{}, rlsErr
 		}
 		if !bypass {
-			if policy.ReadPredicate != nil {
+			if policy.ReadPredicate != nil || policy.ReadFilter != nil {
 				return CoveringIndexQueryResult{}, ErrRLSDenied
+			}
+			if len(p.EffectiveTenantIDs()) == 0 {
+				return CoveringIndexQueryResult{}, ErrRLSMissingPrincipal
 			}
 			// Require the covering index to enforce strict leading equality on
 			// the tenant field for the authenticated principal.
@@ -166,7 +169,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 			for i, field := range compFields {
 				if field == tenantField {
 					if i < len(req.Prefix) {
-						if s, ok := req.Prefix[i].(string); ok && s == p.TenantID {
+						if s, ok := req.Prefix[i].(string); ok && s != "" && p.HasTenant(s) {
 							tenantBound = true
 						}
 					} else if i == len(req.Prefix) && !req.Lower.Unbounded && !req.Upper.Unbounded && req.Lower.Inclusive && req.Upper.Inclusive {

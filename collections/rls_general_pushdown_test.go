@@ -368,4 +368,58 @@ func TestRLS_CustomWriteCheckReplacementOnlyAndWritePreimageCheck(t *testing.T) 
 	if _, err := col.DeleteDocumentContext(ctxT1, []byte("locked")); !errors.Is(err, ErrRLSDenied) {
 		t.Fatalf("DeleteDocumentContext(locked) err=%v, want ErrRLSDenied", err)
 	}
+
+	// Custom replacement-only WriteCheck must NOT waive default preimage
+	// ownership for read-only TenantIDs memberships.
+	if _, err := col.InsertContext(WithPrincipal(context.Background(), Principal{TenantID: "t2"}), []byte("ro_t2"), []byte(`{"tenant_id":"t2","status":"valid"}`)); err != nil {
+		t.Fatalf("insert ro_t2: %v", err)
+	}
+	roWriteCheckCalls := 0
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		WriteCheck: func(_ context.Context, _ Principal, _ []byte) error {
+			roWriteCheckCalls++
+			return nil
+		},
+	})
+	ctxRO := WithPrincipal(context.Background(), Principal{TenantID: "t1", TenantIDs: []string{"t2"}})
+	if _, err := col.DeleteDocumentContext(ctxRO, []byte("ro_t2")); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("DeleteDocumentContext(ro_t2 with custom WriteCheck) err=%v, want ErrRLSDenied", err)
+	}
+	if _, err := col.ReplaceContext(ctxRO, []byte("ro_t2"), []byte(`{"tenant_id":"t1","status":"valid"}`)); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("ReplaceContext(ro_t2->t1 with custom WriteCheck) err=%v, want ErrRLSDenied", err)
+	}
+	if roWriteCheckCalls != 1 {
+		// Only ReplaceContext validates the replacement doc; DeleteDocumentContext must not invoke WriteCheck.
+		t.Fatalf("roWriteCheckCalls=%d, want 1", roWriteCheckCalls)
+	}
+}
+
+func TestRLS_ChangeStream_TenantIDsOnlyPrincipal(t *testing.T) {
+	mgr, col := openGeneralRLSTestCol(t, "rls_cs_tids", "")
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxSub := WithPrincipal(context.Background(), Principal{TenantIDs: []string{"t2"}})
+	cs, err := mgr.Watch(ctxSub, WatchOptions{Collection: "rls_cs_tids"})
+	if err != nil {
+		t.Fatalf("Watch(TenantIDs-only): %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	ctxAdmin := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	if _, err := col.InsertContext(ctxAdmin, []byte("d3"), []byte(`{"tenant_id":"t3","v":3}`)); err != nil {
+		t.Fatalf("insert t3: %v", err)
+	}
+	if _, err := col.InsertContext(ctxAdmin, []byte("d2"), []byte(`{"tenant_id":"t2","v":2}`)); err != nil {
+		t.Fatalf("insert t2: %v", err)
+	}
+
+	ev, err := cs.Next(context.Background())
+	if err != nil {
+		t.Fatalf("cs.Next: %v", err)
+	}
+	if string(ev.DocumentID) != "d2" {
+		t.Fatalf("cs.Next got doc=%q, want d2 (must skip unauthorized t3)", string(ev.DocumentID))
+	}
 }

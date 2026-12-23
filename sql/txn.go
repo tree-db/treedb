@@ -3453,11 +3453,11 @@ func evalMultiDMLJoinWithRCLock(
 			return nil, nil, false, err
 		}
 		if !rcLock {
-			return joinRes, budget, usedPKFastPath, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 		if origCandSet == nil {
 			if len(joinRes.matchedIDs) == 0 {
-				return joinRes, budget, usedPKFastPath, nil
+				return joinRes, budget, joinRes.usedPKFastPath, nil
 			}
 			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
 			for _, id := range joinRes.matchedIDs {
@@ -3478,7 +3478,7 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		if allLocked {
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
-			return joinRes, budget, usedPKFastPath, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 		// Deadlock-freedom rule: if any target ID in the original candidate set
 		// is not yet locked by this statement (e.g. initial pass or reappeared
@@ -3509,7 +3509,7 @@ func evalMultiDMLJoinWithRCLock(
 				filterMultiDMLJoinResult(joinRes, keepSet)
 			}
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
-			return joinRes, budget, usedPKFastPath, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 	}
 }

@@ -4092,13 +4092,14 @@ func dmlTargetAlias(table, alias string) string {
 }
 
 type multiDMLJoinResult struct {
-	ec          *extendedExecCtx
-	curScope    *outerScope
-	joinedTbl   *memTable
-	fromTbl     *memTable
-	targetTable string
-	nTarget     int
-	matchedIDs  [][]byte
+	ec             *extendedExecCtx
+	curScope       *outerScope
+	joinedTbl      *memTable
+	fromTbl        *memTable
+	targetTable    string
+	nTarget        int
+	matchedIDs     [][]byte
+	usedPKFastPath bool
 }
 
 // evalMultiDMLJoin evaluates the target table cross-joined with the FROM/USING
@@ -4480,13 +4481,14 @@ func evalMultiDMLJoin(
 	}
 
 	return &multiDMLJoinResult{
-		ec:          ec,
-		curScope:    curScope,
-		joinedTbl:   joinedTbl,
-		fromTbl:     fromTbl,
-		targetTable: targetTable,
-		nTarget:     nTarget,
-		matchedIDs:  matchedIDs,
+		ec:             ec,
+		curScope:       curScope,
+		joinedTbl:      joinedTbl,
+		fromTbl:        fromTbl,
+		targetTable:    targetTable,
+		nTarget:        nTarget,
+		matchedIDs:     matchedIDs,
+		usedPKFastPath: usePKFast,
 	}, nil
 }
 

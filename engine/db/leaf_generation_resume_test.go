@@ -698,3 +698,64 @@ func TestLeafGenerationResumeSession_PlanCompactSliceAndByteCap(t *testing.T) {
 		t.Fatalf("plan bounds violated: entries=%d bytes=%d", entries, totalBytes)
 	}
 }
+
+func TestLeafGenerationResumeSession_PerPageReuseInvalidation(t *testing.T) {
+	s := newLeafGenerationResumeSession()
+	idx := &indexGen{}
+	s.idx = idx
+	s.syncPlanManifestRevision(10)
+
+	var walked leafGenerationPageFilter
+	walked.add(100)
+	walked.add(200)
+	walked.add(300)
+
+	// 1. Unrelated page reuse during an active scan must NOT veto GC or Plan checkpoints.
+	startEpoch := s.beginScan()
+	s.onReusePage(999)
+	if s.reuseEpoch.Load() <= startEpoch {
+		t.Fatal("expected onReusePage to keep advancing reuseEpoch")
+	}
+	if !s.storeGCForScan(idx, 100, 0, []uint32{7}, startEpoch, &walked) {
+		t.Fatal("expected unrelated page reuse not to veto storeGCForScan")
+	}
+	if !s.storePlanForScanAndRev(idx, 100, 0, leafGenerationSubtreeStats{7: {LivePages: 2, LiveBytes: 256}}, startEpoch, &walked, true, 10) {
+		t.Fatal("expected unrelated page reuse not to veto storePlanForScanAndRev")
+	}
+	s.endScan()
+
+	// 2. Reusing a walked descendant page MUST veto both GC and Plan checkpoints.
+	startEpoch = s.beginScan()
+	s.onReusePage(200)
+	if s.storeGCForScan(idx, 101, 0, []uint32{8}, startEpoch, &walked) {
+		t.Fatal("expected reusing walked descendant page 200 to veto storeGCForScan")
+	}
+	if s.storePlanForScanAndRev(idx, 101, 0, leafGenerationSubtreeStats{8: {LivePages: 1, LiveBytes: 128}}, startEpoch, &walked, true, 10) {
+		t.Fatal("expected reusing walked descendant page 200 to veto storePlanForScanAndRev")
+	}
+	s.endScan()
+
+	// 3. Reusing the subtree root page itself MUST veto both GC and Plan checkpoints.
+	startEpoch = s.beginScan()
+	s.onReusePage(102)
+	if s.storeGCForScan(idx, 102, 0, []uint32{9}, startEpoch, nil) {
+		t.Fatal("expected reusing subtree root page 102 to veto storeGCForScan")
+	}
+	if s.storePlanForScanAndRev(idx, 102, 0, leafGenerationSubtreeStats{9: {LivePages: 1, LiveBytes: 128}}, startEpoch, nil, true, 10) {
+		t.Fatal("expected reusing subtree root page 102 to veto storePlanForScanAndRev")
+	}
+	s.endScan()
+
+	// 4. Overflowing the bounded reuse ring during an active scan MUST fail closed.
+	startEpoch = s.beginScan()
+	for i := 0; i <= maxLeafGenerationReuseRing; i++ {
+		s.onReusePage(100000 + uint64(i))
+	}
+	if s.storeGCForScan(idx, 103, 0, []uint32{10}, startEpoch, &walked) {
+		t.Fatal("expected reuse ring overflow to fail closed and veto storeGCForScan")
+	}
+	if s.storePlanForScanAndRev(idx, 103, 0, leafGenerationSubtreeStats{10: {LivePages: 1, LiveBytes: 128}}, startEpoch, &walked, true, 10) {
+		t.Fatal("expected reuse ring overflow to fail closed and veto storePlanForScanAndRev")
+	}
+	s.endScan()
+}

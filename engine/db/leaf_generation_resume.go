@@ -18,11 +18,65 @@ const (
 	maxLeafGenerationResumeEntries = 16384
 	maxLeafGenerationResumeBytes   = 2 << 20 // 2 MiB hard cap across GC + Plan memos
 	maxLeafGenerationResumeDepth   = 2       // root (0) + depth 1 + depth 2
+	maxLeafGenerationReuseRing     = 1024    // bounded per-page reuse event ring; overflow falls back to global reuseEpoch
+	leafGenerationPageFilterWords  = 512     // 32,768-bit (4 KiB) Bloom filter per depth; zero false negatives
 
 	leafGenerationResumeGCOverheadBytes   = 80
 	leafGenerationResumePlanOverheadBytes = 96
 	leafGenerationResumePlanItemBytes     = 24 // unsafe.Sizeof(leafGenerationResumePlanItem{})
 )
+
+type leafGenerationReuseEvent struct {
+	seq    uint64
+	pageID uint64
+}
+
+type leafGenerationPageFilter [leafGenerationPageFilterWords]uint64
+
+func (f *leafGenerationPageFilter) clear() {
+	clear(f[:])
+}
+
+func (f *leafGenerationPageFilter) add(pageID uint64) {
+	if f == nil {
+		return
+	}
+	h1, h2, h3 := leafGenerationPageHashes(pageID)
+	f[h1>>6] |= 1 << (h1 & 63)
+	f[h2>>6] |= 1 << (h2 & 63)
+	f[h3>>6] |= 1 << (h3 & 63)
+}
+
+func (f *leafGenerationPageFilter) merge(other *leafGenerationPageFilter) {
+	if f == nil || other == nil {
+		return
+	}
+	for i := range f {
+		f[i] |= other[i]
+	}
+}
+
+func (f *leafGenerationPageFilter) maybeContains(pageID uint64) bool {
+	if f == nil {
+		return false
+	}
+	h1, h2, h3 := leafGenerationPageHashes(pageID)
+	return (f[h1>>6]&(1<<(h1&63))) != 0 &&
+		(f[h2>>6]&(1<<(h2&63))) != 0 &&
+		(f[h3>>6]&(1<<(h3&63))) != 0
+}
+
+func leafGenerationPageHashes(pageID uint64) (uint64, uint64, uint64) {
+	const mask = leafGenerationPageFilterWords*64 - 1
+	x := pageID + 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x ^= x >> 31
+	h1 := x & mask
+	h2 := (x >> 15) & mask
+	h3 := (x >> 30) & mask
+	return h1, h2, h3
+}
 
 // ErrLeafGenerationScanIncomplete indicates a bounded LeafGenerationGC or
 // LeafGenerationPlan reachability slice stopped at its context deadline or
@@ -77,7 +131,13 @@ type leafGenerationResumeSession struct {
 	totalBytes       int64
 	hasEntries       atomic.Bool
 	planResumeActive atomic.Bool
+	activeScans      atomic.Int32
+	inFlightReuse    atomic.Int32
 	reuseEpoch       atomic.Uint64
+	reuseRing        [maxLeafGenerationReuseRing]leafGenerationReuseEvent
+	reuseRingLen     int
+	reuseRingPos     int
+	reuseOverflowSeq uint64
 	planManifestRev  uint64
 }
 
@@ -132,6 +192,9 @@ func (s *leafGenerationResumeSession) clearLocked() {
 	s.totalEntries = 0
 	s.totalBytes = 0
 	s.planManifestRev = 0
+	s.reuseRingLen = 0
+	s.reuseRingPos = 0
+	s.reuseOverflowSeq = 0
 	s.hasEntries.Store(false)
 }
 
@@ -193,15 +256,70 @@ func (s *leafGenerationResumeSession) prepareForIndexGen(db *DB, idx *indexGen, 
 	return true
 }
 
+func (s *leafGenerationResumeSession) beginScan() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.activeScans.Add(1)
+	return s.reuseEpoch.Load()
+}
+
+func (s *leafGenerationResumeSession) endScan() {
+	if s == nil {
+		return
+	}
+	s.activeScans.Add(-1)
+}
+
+func (s *leafGenerationResumeSession) hasReusedPageSinceLocked(pageID uint64, startEpoch uint64, walked *leafGenerationPageFilter) bool {
+	if s.inFlightReuse.Load() != 0 {
+		return true
+	}
+	if s.reuseEpoch.Load() == startEpoch {
+		return false
+	}
+	if s.reuseOverflowSeq > startEpoch {
+		return true
+	}
+	for i := 0; i < s.reuseRingLen; i++ {
+		ev := s.reuseRing[i]
+		if ev.seq <= startEpoch {
+			continue
+		}
+		if ev.pageID == pageID || (walked != nil && walked.maybeContains(ev.pageID)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *leafGenerationResumeSession) onReusePage(pageID uint64) {
 	if s == nil {
 		return
 	}
-	s.reuseEpoch.Add(1)
-	if !s.hasEntries.Load() {
+	s.inFlightReuse.Add(1)
+	defer s.inFlightReuse.Add(-1)
+	seq := s.reuseEpoch.Add(1)
+	if !s.hasEntries.Load() && s.activeScans.Load() == 0 {
 		return
 	}
 	s.mu.Lock()
+	if s.activeScans.Load() > 0 {
+		if s.reuseRingLen < maxLeafGenerationReuseRing {
+			s.reuseRing[s.reuseRingLen] = leafGenerationReuseEvent{seq: seq, pageID: pageID}
+			s.reuseRingLen++
+		} else {
+			evicted := s.reuseRing[s.reuseRingPos]
+			if evicted.seq > s.reuseOverflowSeq {
+				s.reuseOverflowSeq = evicted.seq
+			}
+			s.reuseRing[s.reuseRingPos] = leafGenerationReuseEvent{seq: seq, pageID: pageID}
+			s.reuseRingPos++
+			if s.reuseRingPos >= maxLeafGenerationReuseRing {
+				s.reuseRingPos = 0
+			}
+		}
+	}
 	if entry, ok := s.gc[pageID]; ok {
 		delete(s.gc, pageID)
 		s.totalEntries--
@@ -294,6 +412,14 @@ func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, dept
 }
 
 func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint64, depth int, rawIDs []uint32, checkEpoch bool, wantEpoch uint64) bool {
+	return s.storeGCInternal(idx, pageID, depth, rawIDs, checkEpoch, false, wantEpoch, nil)
+}
+
+func (s *leafGenerationResumeSession) storeGCForScan(idx *indexGen, pageID uint64, depth int, rawIDs []uint32, startEpoch uint64, walked *leafGenerationPageFilter) bool {
+	return s.storeGCInternal(idx, pageID, depth, rawIDs, false, true, startEpoch, walked)
+}
+
+func (s *leafGenerationResumeSession) storeGCInternal(idx *indexGen, pageID uint64, depth int, rawIDs []uint32, checkEpoch, checkWalked bool, wantEpoch uint64, walked *leafGenerationPageFilter) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -306,7 +432,7 @@ func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint6
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkWalked && s.hasReusedPageSinceLocked(pageID, wantEpoch, walked)) {
 		return false
 	}
 	if s.gc == nil {
@@ -333,7 +459,7 @@ func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint6
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
-	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+	if (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkWalked && s.hasReusedPageSinceLocked(pageID, wantEpoch, walked)) {
 		// Close the false->true hasEntries transition race with onReusePage.
 		delete(s.gc, pageID)
 		s.totalEntries--
@@ -405,6 +531,14 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 }
 
 func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats, checkEpoch bool, wantEpoch uint64, checkRev bool, wantRev uint64) bool {
+	return s.storePlanInternal(idx, pageID, depth, totals, checkEpoch, false, wantEpoch, nil, checkRev, wantRev)
+}
+
+func (s *leafGenerationResumeSession) storePlanForScanAndRev(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats, startEpoch uint64, walked *leafGenerationPageFilter, checkRev bool, wantRev uint64) bool {
+	return s.storePlanInternal(idx, pageID, depth, totals, false, true, startEpoch, walked, checkRev, wantRev)
+}
+
+func (s *leafGenerationResumeSession) storePlanInternal(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats, checkEpoch, checkWalked bool, wantEpoch uint64, walked *leafGenerationPageFilter, checkRev bool, wantRev uint64) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -417,7 +551,7 @@ func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, page
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkRev && s.planManifestRev != wantRev) {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkWalked && s.hasReusedPageSinceLocked(pageID, wantEpoch, walked)) || (checkRev && s.planManifestRev != wantRev) {
 		return false
 	}
 	if s.plan == nil {
@@ -444,7 +578,7 @@ func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, page
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
-	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+	if (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkWalked && s.hasReusedPageSinceLocked(pageID, wantEpoch, walked)) {
 		// Close the false->true hasEntries transition race with onReusePage.
 		delete(s.plan, pageID)
 		s.totalEntries--

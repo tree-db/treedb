@@ -774,6 +774,19 @@ func TestMarkSourceLeafMoved_CompactBitmaskAndOverflow(t *testing.T) {
 	if got := len(ctx.movedSourceOverflow); got != 2 {
 		t.Fatalf("expected 2 overflow entries, got %d", got)
 	}
+	// KnownNoValuePtrs hint bit must be masked out for both bitmap and overflow dedup.
+	p0Flagged := page.LeafLogPtr{FileID: 3, Offset: 4096, RecordLengthHint: 1024, SubIndex: 0}.WithKnownNoValuePtrs(true)
+	if ctx.markSourceLeafMoved(p0Flagged) {
+		t.Fatalf("expected flagged SubIndex=0 to deduplicate against unflagged SubIndex=0")
+	}
+	pSub64Flagged := pSub64.WithKnownNoValuePtrs(true)
+	if ctx.markSourceLeafMoved(pSub64Flagged) {
+		t.Fatalf("expected flagged overflow SubIndex=64 to deduplicate against unflagged SubIndex=64")
+	}
+	pBigOffFlagged := pBigOff.WithKnownNoValuePtrs(true)
+	if ctx.markSourceLeafMoved(pBigOffFlagged) {
+		t.Fatalf("expected flagged big-offset ref to deduplicate against unflagged ref")
+	}
 }
 
 func collectHeight1LeafPtrsByFileID(t *testing.T, db *DB) (total int, byFile map[uint32]int, ptrsByFile map[uint32][]page.LeafLogPtr, h1Nodes int) {

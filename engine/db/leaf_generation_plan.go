@@ -1623,7 +1623,7 @@ func (db *DB) scanLeafGenerationPtrTotals(scan *leafGenerationScanContext, dst l
 			return dst, err
 		} else if grouped {
 			liveBytes = info.recordLen
-			if contribution, ok := info.liveByteContribution(ptr.SubIndex); ok {
+			if contribution, ok := info.liveByteContribution(uint16(ptr.GroupedSubIndex())); ok {
 				liveBytes = contribution
 			}
 		}

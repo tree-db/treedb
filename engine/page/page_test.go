@@ -100,6 +100,53 @@ func TestLeafLogPtrValuePtrLeavesUngroupedPointersUngrouped(t *testing.T) {
 	}
 }
 
+func TestLogRecordRefKnownNoValuePtrsFlagAndGroupedSubIndex(t *testing.T) {
+	if LeafLogPtrFlagKnownNoValuePtrs != 0x0100 {
+		t.Fatalf("LeafLogPtrFlagKnownNoValuePtrs=0x%04x want 0x0100 (2-byte varint)", LeafLogPtrFlagKnownNoValuePtrs)
+	}
+	original := ValuePtr{
+		Offset: 4096,
+		Length: ValuePtrMarkGrouped(2048, 254),
+		FileID: ValueLogFileID(9),
+	}
+	base, err := LeafLogPtrFromValuePtr(original)
+	if err != nil {
+		t.Fatalf("LeafLogPtrFromValuePtr: %v", err)
+	}
+	if base.HasKnownNoValuePtrs() {
+		t.Fatalf("base ptr unexpectedly flagged: %+v", base)
+	}
+	if got := base.GroupedSubIndex(); got != 254 {
+		t.Fatalf("base GroupedSubIndex=%d want 254", got)
+	}
+
+	flagged := base.WithKnownNoValuePtrs(true)
+	if !flagged.HasKnownNoValuePtrs() {
+		t.Fatalf("flagged ptr missing KnownNoValuePtrs bit: %+v", flagged)
+	}
+	if got := flagged.GroupedSubIndex(); got != 254 {
+		t.Fatalf("flagged GroupedSubIndex=%d want 254", got)
+	}
+	if flagged.SubIndex != 0x01FE {
+		t.Fatalf("flagged SubIndex=0x%04x want 0x01FE", flagged.SubIndex)
+	}
+	if got := flagged.ValuePtr(); got != original {
+		t.Fatalf("flagged ValuePtr round trip=%+v want %+v", got, original)
+	}
+
+	var buf [LogRecordRefSize]byte
+	EncodeLogRecordRef(buf[:], flagged)
+	decoded := DecodeLogRecordRef(buf[:])
+	if decoded != flagged {
+		t.Fatalf("Encode/Decode mismatch: got=%+v want=%+v", decoded, flagged)
+	}
+
+	cleared := flagged.WithKnownNoValuePtrs(false)
+	if cleared != base {
+		t.Fatalf("cleared=%+v want base=%+v", cleared, base)
+	}
+}
+
 func TestPackedValuePtrEncoding(t *testing.T) {
 	original := ValuePtr{
 		Offset: 123456789,

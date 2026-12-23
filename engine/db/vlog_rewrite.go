@@ -6415,7 +6415,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		var collectionState *collectionRewriteRootState
 		runValueLogRewriteScanRootHook(root.rootID)
 		it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
-			IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
+			IteratorWithOptions(nil, nil, tree.IteratorOptions{
+				Mode:                           tree.IteratorModePointerProjection,
+				SkipKnownInlineOnlyOuterLeaves: true,
+			})
 		defer func() { _ = it.Close() }()
 		for ; it.Valid(); it.Next() {
 			if err := ctx.Err(); err != nil {
@@ -9888,6 +9891,7 @@ func (w *rewriteWriter) appendLeafPageWithRIDCapture(rid uint64, leafPage []byte
 	if rid == 0 {
 		return page.LeafLogPtr{}, fmt.Errorf("value-log rid space exhausted")
 	}
+	knownNoValuePtrs := leafPageHasKnownNoValuePtrs(leafPage)
 	encodedLeafPage := leafPage
 	if w.leafPagesUseCompactPayload() {
 		var err error
@@ -9905,7 +9909,11 @@ func (w *rewriteWriter) appendLeafPageWithRIDCapture(rid uint64, leafPage []byte
 		}
 	}
 	if w.leafDir != "" {
-		return w.appendLeafPageSplitCapture(rid, encodedLeafPage, capture, disableLeafDict)
+		leafPtr, err := w.appendLeafPageSplitCapture(rid, encodedLeafPage, capture, disableLeafDict)
+		if err != nil {
+			return page.LeafLogPtr{}, err
+		}
+		return leafPtr.WithKnownNoValuePtrs(knownNoValuePtrs), nil
 	}
 	if capture != nil {
 		return page.LeafLogPtr{}, fmt.Errorf("%w: raw outer-leaf stable capture requires a split leaf log", rootpublication.ErrUnresolvedResource)
@@ -9918,7 +9926,7 @@ func (w *rewriteWriter) appendLeafPageWithRIDCapture(rid uint64, leafPage []byte
 			if convErr != nil {
 				return page.LeafLogPtr{}, convErr
 			}
-			return leafPtr, nil
+			return leafPtr.WithKnownNoValuePtrs(knownNoValuePtrs), nil
 		}
 		if !errors.Is(err, valuelog.ErrMissingDict) {
 			return page.LeafLogPtr{}, err
@@ -9933,7 +9941,7 @@ func (w *rewriteWriter) appendLeafPageWithRIDCapture(rid uint64, leafPage []byte
 	if convErr != nil {
 		return page.LeafLogPtr{}, convErr
 	}
-	return leafPtr, nil
+	return leafPtr.WithKnownNoValuePtrs(knownNoValuePtrs), nil
 }
 
 func (w *rewriteWriter) appendLeafPagesWithRIDStart(startRID uint64, leafPages [][]byte) ([]page.LeafLogPtr, error) {
@@ -10019,6 +10027,10 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 				if err != nil {
 					return nil, err
 				}
+				start := len(ptrs)
+				if start+len(chunkPtrs) <= len(leafPages) {
+					stampLeafLogPtrsKnownNoValuePtrs(chunkPtrs, leafPages[start:start+len(chunkPtrs)])
+				}
 				ptrs = append(ptrs, chunkPtrs...)
 			}
 			return ptrs, nil
@@ -10065,7 +10077,14 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 	if err != nil {
 		return nil, err
 	}
-	return w.appendPreparedLeafPageBatch(prepared, capture)
+	ptrs, err := w.appendPreparedLeafPageBatch(prepared, capture)
+	if err != nil {
+		return nil, err
+	}
+	if len(ptrs) == len(leafPages) {
+		stampLeafLogPtrsKnownNoValuePtrs(ptrs, leafPages)
+	}
+	return ptrs, nil
 }
 
 func (w *rewriteWriter) prepareLeafPageBatch(startRID uint64, leafPages [][]byte, capture *rewriteStableOuterLeafCapture, disableLeafDict bool) (rewritePreparedLeafBatch, error) {
@@ -10414,7 +10433,11 @@ func (w *rewriteWriter) leafPagesUseCompactPayload() bool {
 }
 
 func (w *rewriteWriter) appendLeafPageSplit(rid uint64, leafPage []byte) (page.LeafLogPtr, error) {
-	return w.appendLeafPageSplitCapture(rid, leafPage, nil, false)
+	ptr, err := w.appendLeafPageSplitCapture(rid, leafPage, nil, false)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	return ptr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage)), nil
 }
 
 func (w *rewriteWriter) appendLeafPageSplitCapture(rid uint64, leafPage []byte, capture *rewriteStableOuterLeafCapture, disableLeafDict bool) (page.LeafLogPtr, error) {

@@ -8,9 +8,18 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
+
+func leafPageHasKnownNoValuePtrs(leafPage []byte) bool {
+	if len(leafPage) != page.PageSize {
+		return false
+	}
+	n := node.NewNodeView(leafPage)
+	return !n.HasAnyLeafValuePtr()
+}
 
 type cachingLeafPageLog struct {
 	db   *DB
@@ -219,6 +228,7 @@ func (l *cachingLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, e
 	if convErr != nil {
 		return page.LeafLogPtr{}, convErr
 	}
+	leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	l.db.noteLeafGenerationRecordLength(ptr)
 	return leafPtr, nil
 }
@@ -400,7 +410,7 @@ func (l *cachingLeafPageLog) appendLeafPages(leafPages [][]byte, stable bool) ([
 		if convErr != nil {
 			return nil, nil, convErr
 		}
-		leafPtrs[i] = leafPtr
+		leafPtrs[i] = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 	}
 	l.db.noteLeafGenerationRecordLengths(valuePtrs)
 	releaseResources = false
@@ -427,6 +437,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPage(leafPage []byte, preparedPay
 	if convErr != nil {
 		return page.LeafLogPtr{}, convErr
 	}
+	leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
 	l.db.noteLeafGenerationRecordLength(ptr)
 	return leafPtr, nil
 }
@@ -517,7 +528,7 @@ func (l *cachingLeafPageLog) appendPreparedLeafPages(leafPages [][]byte, prepare
 		if convErr != nil {
 			return nil, nil, convErr
 		}
-		leafPtrs[i] = leafPtr
+		leafPtrs[i] = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 	}
 	l.db.noteLeafGenerationRecordLengths(valuePtrs)
 	releaseResources = false
@@ -582,6 +593,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefs(leafPages [][]byte,
 		if convErr != nil {
 			return nil, convErr
 		}
+		leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 		refs[i] = page.LeafLogChildRef(leafPtr)
 		l.db.noteLeafGenerationRecordLength(ptr)
 	}
@@ -645,6 +657,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefsWithStableResources(
 		if convErr != nil {
 			return nil, nil, convErr
 		}
+		leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 		refs[i] = page.LeafLogChildRef(leafPtr)
 		l.db.noteLeafGenerationRecordLength(ptr)
 	}

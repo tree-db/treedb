@@ -1,10 +1,47 @@
 package tree
 
 import (
+	"fmt"
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 )
+
+type stubSkipLeafLogReader struct {
+	pages map[page.LeafLogPtr][]byte
+	reads map[page.LeafLogPtr]int
+}
+
+func (r *stubSkipLeafLogReader) Read(ptr page.ValuePtr) ([]byte, error) {
+	key, err := page.LeafLogPtrFromValuePtr(ptr)
+	if err != nil {
+		return nil, err
+	}
+	r.reads[key]++
+	data, ok := r.pages[key]
+	if !ok {
+		return nil, fmt.Errorf("unexpected leaf read for %+v", key)
+	}
+	out := make([]byte, len(data))
+	copy(out, data)
+	return out, nil
+}
+
+func (r *stubSkipLeafLogReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+	return r.Read(ptr)
+}
+
+func (r *stubSkipLeafLogReader) ReadLeafLogPageUnsafeTo(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, error) {
+	key := ptr.WithKnownNoValuePtrs(false)
+	r.reads[key]++
+	data, ok := r.pages[key]
+	if !ok {
+		return nil, false, fmt.Errorf("unexpected leaf read for %+v", ptr)
+	}
+	return append(dst[:0], data...), true, nil
+}
 
 func TestSameChildRefGroupedLeafLogSubIndex(t *testing.T) {
 	base := page.LeafLogChildRef(page.LogRecordRef{
@@ -25,13 +62,157 @@ func TestSameChildRefGroupedLeafLogSubIndex(t *testing.T) {
 		RecordLengthHint: 1024,
 		SubIndex:         1,
 	})
+	flagged := page.LeafLogChildRef(base.Log.WithKnownNoValuePtrs(true))
 	if !sameChildRef(base, same) {
 		t.Fatalf("expected identical (FileID, Offset, SubIndex) leaf-log refs to match")
+	}
+	if !sameChildRef(base, flagged) {
+		t.Fatalf("expected KnownNoValuePtrs flag not to split sameChildRef")
+	}
+	if !childRefEqual(base, flagged) {
+		t.Fatalf("expected KnownNoValuePtrs flag not to split childRefEqual")
+	}
+	if childRefHash(base) != childRefHash(flagged) {
+		t.Fatalf("expected KnownNoValuePtrs flag not to split childRefHash")
 	}
 	if sameChildRef(base, diffSubIndex) {
 		t.Fatalf("expected distinct grouped leaf-log SubIndex refs not to match")
 	}
 	if sameChildRef(base, page.PageChildRef(4096)) {
 		t.Fatalf("expected distinct ChildRefKind not to match")
+	}
+}
+
+func TestIteratorSkipKnownInlineOnlyOuterLeaves(t *testing.T) {
+	p, err := pager.Open(t.TempDir()+"/index.db", 1<<16)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	buildLeaf := func(key, val []byte, ptr page.ValuePtr, isPtr bool) []byte {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{LeafColumnar: true, LeafPrefixCompression: true})
+		b.SetPageID(100)
+		flags := byte(node.FlagInline)
+		if isPtr {
+			flags = node.FlagPointer
+			val = nil
+		}
+		if err := b.AddLeafEntry(key, val, flags, ptr); err != nil {
+			t.Fatalf("AddLeafEntry: %v", err)
+		}
+		b.Finish()
+		return buf
+	}
+
+	ptr0 := page.LeafLogPtr{FileID: 1, Offset: 100, RecordLengthHint: 128, SubIndex: 0}.WithKnownNoValuePtrs(true)
+	ptr1 := page.LeafLogPtr{FileID: 1, Offset: 200, RecordLengthHint: 128, SubIndex: 1}
+	ptr2 := page.LeafLogPtr{FileID: 1, Offset: 300, RecordLengthHint: 128, SubIndex: 2}.WithKnownNoValuePtrs(true)
+	ptr3 := page.LeafLogPtr{FileID: 1, Offset: 400, RecordLengthHint: 128, SubIndex: 3}
+	ptr4 := page.LeafLogPtr{FileID: 1, Offset: 500, RecordLengthHint: 128, SubIndex: 4}.WithKnownNoValuePtrs(true)
+
+	vptr1 := page.ValuePtr{FileID: page.ValueLogFileID(2), Offset: 64, Length: 64}
+	vptr3 := page.ValuePtr{FileID: page.ValueLogFileID(2), Offset: 128, Length: 64}
+
+	reader := &stubSkipLeafLogReader{
+		pages: map[page.LeafLogPtr][]byte{
+			ptr0.WithKnownNoValuePtrs(false): buildLeaf([]byte("a"), []byte("inline-a"), page.ValuePtr{}, false),
+			ptr1:                             buildLeaf([]byte("b"), nil, vptr1, true),
+			ptr2.WithKnownNoValuePtrs(false): buildLeaf([]byte("c"), []byte("inline-c"), page.ValuePtr{}, false),
+			ptr3:                             buildLeaf([]byte("d"), nil, vptr3, true),
+			ptr4.WithKnownNoValuePtrs(false): buildLeaf([]byte("e"), []byte("inline-e"), page.ValuePtr{}, false),
+		},
+		reads: make(map[page.LeafLogPtr]int),
+	}
+
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc: %v", err)
+	}
+	rootBuf := make([]byte, page.PageSize)
+	ib := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, node.BuilderOptions{})
+	ib.SetPageID(rootID)
+	for _, entry := range []struct {
+		key string
+		ref page.LeafLogPtr
+	}{
+		{"a", ptr0},
+		{"b", ptr1},
+		{"c", ptr2},
+		{"d", ptr3},
+		{"e", ptr4},
+	} {
+		if err := ib.AddInternalChildRef([]byte(entry.key), page.LeafLogChildRef(entry.ref)); err != nil {
+			t.Fatalf("AddInternalChildRef(%s): %v", entry.key, err)
+		}
+	}
+	ib.Finish()
+	if err := p.Write(rootID, rootBuf); err != nil {
+		t.Fatalf("p.Write: %v", err)
+	}
+
+	tr := New(p, reader, rootID)
+	it := tr.IteratorWithOptions(nil, nil, IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	var gotKeys []string
+	for ; it.Valid(); it.Next() {
+		gotKeys = append(gotKeys, string(it.UnsafeKey()))
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("forward iterator error: %v", err)
+	}
+	if err := it.Close(); err != nil {
+		t.Fatalf("forward iterator close: %v", err)
+	}
+	if len(gotKeys) != 2 || gotKeys[0] != "b" || gotKeys[1] != "d" {
+		t.Fatalf("forward gotKeys=%v want [b d]", gotKeys)
+	}
+	for _, skipped := range []page.LeafLogPtr{ptr0, ptr2, ptr4} {
+		if n := reader.reads[skipped.WithKnownNoValuePtrs(false)]; n != 0 {
+			t.Fatalf("forward iterator read skipped inline leaf %+v %d times", skipped, n)
+		}
+	}
+
+	// Reverse iteration must also skip inline-only leaves without reading them.
+	clear(reader.reads)
+	rev := tr.ReverseIteratorWithOptions(nil, nil, IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	gotKeys = nil
+	for ; rev.Valid(); rev.Next() {
+		gotKeys = append(gotKeys, string(rev.UnsafeKey()))
+	}
+	if err := rev.Error(); err != nil {
+		t.Fatalf("reverse iterator error: %v", err)
+	}
+	if err := rev.Close(); err != nil {
+		t.Fatalf("reverse iterator close: %v", err)
+	}
+	if len(gotKeys) != 2 || gotKeys[0] != "d" || gotKeys[1] != "b" {
+		t.Fatalf("reverse gotKeys=%v want [d b]", gotKeys)
+	}
+	for _, skipped := range []page.LeafLogPtr{ptr0, ptr2, ptr4} {
+		if n := reader.reads[skipped.WithKnownNoValuePtrs(false)]; n != 0 {
+			t.Fatalf("reverse iterator read skipped inline leaf %+v %d times", skipped, n)
+		}
+	}
+
+	// Pooled iterator must NOT leak skipKnownInlineOnlyOuterLeaves to callers
+	// with default options.
+	clear(reader.reads)
+	full := tr.IteratorWithOptions(nil, nil, IteratorOptions{Mode: IteratorModePointerProjection})
+	gotKeys = nil
+	for ; full.Valid(); full.Next() {
+		gotKeys = append(gotKeys, string(full.UnsafeKey()))
+	}
+	if err := full.Close(); err != nil {
+		t.Fatalf("full iterator close: %v", err)
+	}
+	if len(gotKeys) != 5 {
+		t.Fatalf("default pooled iterator gotKeys=%v want 5 keys", gotKeys)
 	}
 }

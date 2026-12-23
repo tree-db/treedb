@@ -306,8 +306,11 @@ func TestCachingLeafPageLog_AppendLeafPagesGroupsPointersAndPayloads(t *testing.
 		if ptr.Offset != ptrs[0].Offset || ptr.FileID != ptrs[0].FileID {
 			t.Fatalf("ptr[%d]=%+v not grouped with ptr[0]=%+v", i, ptr, ptrs[0])
 		}
-		if ptr.SubIndex != uint16(i) {
-			t.Fatalf("ptr[%d].SubIndex=%d want %d", i, ptr.SubIndex, i)
+		if ptr.GroupedSubIndex() != uint8(i) {
+			t.Fatalf("ptr[%d].GroupedSubIndex()=%d want %d (raw SubIndex=0x%04x)", i, ptr.GroupedSubIndex(), i, ptr.SubIndex)
+		}
+		if !ptr.HasKnownNoValuePtrs() {
+			t.Fatalf("ptr[%d] inline-only leaf missing KnownNoValuePtrs flag: %+v", i, ptr)
 		}
 		if ptr.RecordLengthHint == 0 {
 			t.Fatalf("ptr[%d] missing record length hint: %+v", i, ptr)
@@ -349,8 +352,8 @@ func TestCachingLeafPageLog_AppendLeafPagesGroupsPointersAndPayloads(t *testing.
 		if err != nil {
 			t.Fatalf("LeafLogPtrFromValuePtr(%d): %v", i, err)
 		}
-		if gotLeafPtr != ptrs[i] {
-			t.Fatalf("reader ptr[%d]=%+v want %+v", i, gotLeafPtr, ptrs[i])
+		if gotLeafPtr != ptrs[i].WithKnownNoValuePtrs(false) {
+			t.Fatalf("reader ptr[%d]=%+v want %+v", i, gotLeafPtr, ptrs[i].WithKnownNoValuePtrs(false))
 		}
 	}
 	if _, _, _, err := reader.ReadNext(); !errors.Is(err, io.EOF) {

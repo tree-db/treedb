@@ -835,8 +835,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if a.offset != b.offset {
 					return cmp.Compare(a.offset, b.offset)
 				}
-				if a.subIndex != b.subIndex {
-					return cmp.Compare(a.subIndex, b.subIndex)
+				if a.groupedSubIndex() != b.groupedSubIndex() {
+					return cmp.Compare(a.groupedSubIndex(), b.groupedSubIndex())
 				}
 				return cmp.Compare(a.pageID, b.pageID)
 			})
@@ -978,7 +978,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								}
 							}
 							liveBytes := frameInfo.recordLen
-							if contribution, ok := frameInfo.liveByteContribution(ptr.SubIndex); ok {
+							if contribution, ok := frameInfo.liveByteContribution(uint16(ptr.GroupedSubIndex())); ok {
 								liveBytes = contribution
 							}
 							totals.LivePages += int(weight)
@@ -1097,6 +1097,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 
 				if runEnd-j == 1 {
+					if firstPtr.HasKnownNoValuePtrs() {
+						j = runEnd
+						continue
+					}
 					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(firstPtr)
 					if err != nil {
 						wr.err = err
@@ -1140,6 +1144,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				for idx := j; idx < runEnd; idx++ {
 					item := pendingOuterLeaves[idx]
 					itemPtr := item.ptr()
+					if itemPtr.HasKnownNoValuePtrs() {
+						continue
+					}
 					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(itemPtr)
 					if err != nil {
 						wr.err = err
@@ -1493,6 +1500,10 @@ func (p pendingOuterLeaf) ptr() page.LeafLogPtr {
 		RecordLengthHint: p.recordLengthHint,
 		SubIndex:         p.subIndex,
 	}
+}
+
+func (p pendingOuterLeaf) groupedSubIndex() uint8 {
+	return uint8(p.subIndex & page.LeafLogPtrSubIndexMask)
 }
 
 func (p pendingOuterLeaf) leafWeight() int64 {

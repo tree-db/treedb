@@ -258,8 +258,8 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 				if a.offset != b.offset {
 					return cmp.Compare(a.offset, b.offset)
 				}
-				if a.subIndex != b.subIndex {
-					return cmp.Compare(a.subIndex, b.subIndex)
+				if a.groupedSubIndex() != b.groupedSubIndex() {
+					return cmp.Compare(a.groupedSubIndex(), b.groupedSubIndex())
 				}
 				return cmp.Compare(a.pageID, b.pageID)
 			})
@@ -360,6 +360,10 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 				}
 
 				if runEnd-j == 1 {
+					if firstPtr.HasKnownNoValuePtrs() {
+						j = runEnd
+						continue
+					}
 					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(firstPtr)
 					if err != nil {
 						wr.err = err
@@ -400,6 +404,9 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 				for idx := j; idx < runEnd; idx++ {
 					item := pendingOuterLeaves[idx]
 					itemPtr := item.ptr()
+					if itemPtr.HasKnownNoValuePtrs() {
+						continue
+					}
 					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(itemPtr)
 					if err != nil {
 						wr.err = err

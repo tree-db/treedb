@@ -516,12 +516,29 @@ func (t *memTable) resolveSlot(path string) int {
 
 type memTableRows struct {
 	cols          []string
+	colTypes      []string
 	rows          [][]query.Value
 	asPGArrayCols []bool
 	pos           int
 }
 
 func (r *memTableRows) Columns() []string { return r.cols }
+func (r *memTableRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index < 0 || index >= len(r.cols) {
+		return ""
+	}
+	if index < len(r.colTypes) && r.colTypes[index] != "" {
+		return r.colTypes[index]
+	}
+	for i := range r.rows {
+		if index < len(r.rows[i]) {
+			if st := sqlTypeNameFromQueryValueKind(r.rows[i][index].Kind); st != "" {
+				return st
+			}
+		}
+	}
+	return ""
+}
 func (r *memTableRows) Close() error {
 	r.rows = nil
 	return nil

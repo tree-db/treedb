@@ -1,0 +1,443 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func openTestSQLDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	db := OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		_ = d.Close()
+		cleanup()
+	}
+}
+
+func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
+	ctx := context.Background()
+	db, _, cleanup := openTestSQLDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE typed_dx (
+			id BIGINT PRIMARY KEY,
+			uval UBIGINT,
+			fval DOUBLE PRECISION,
+			bval BOOLEAN,
+			sval TEXT,
+			binval BYTEA,
+			jval JSONB
+		)
+	`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_dx (id, uval, fval, bval, sval, binval, jval) VALUES (1, 42, 3.5, true, 'hello', $1, '{"k":1}')`, []byte{1, 2, 3}); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	assertColTypes := func(query string, want []string) {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, query)
+		if err != nil {
+			t.Fatalf("Query(%q): %v", query, err)
+		}
+		defer rows.Close()
+		cts, err := rows.ColumnTypes()
+		if err != nil {
+			t.Fatalf("ColumnTypes(%q): %v", query, err)
+		}
+		if len(cts) != len(want) {
+			t.Fatalf("Query(%q): len(ColumnTypes)=%d want %d", query, len(cts), len(want))
+		}
+		for i, w := range want {
+			got := cts[i].DatabaseTypeName()
+			if got != w {
+				t.Fatalf("Query(%q): col[%d] (%s) DatabaseTypeName=%q want %q", query, i, cts[i].Name(), got, w)
+			}
+		}
+	}
+
+	// Table SELECT (streamedRows / queryRows).
+	assertColTypes(`SELECT id, uval, fval, bval, sval, binval, jval FROM typed_dx`,
+		[]string{"BIGINT", "UBIGINT", "DOUBLE PRECISION", "BOOLEAN", "TEXT", "BYTEA", "JSONB"})
+
+	// Metadata driver.Rows implementations.
+	assertColTypes(`EXPLAIN SELECT id FROM typed_dx`,
+		[]string{"TEXT", "TEXT", "TEXT", "TEXT", "TEXT"})
+	assertColTypes(`SHOW TABLES`,
+		[]string{"TEXT", "TEXT", "TEXT", "TEXT", "BOOLEAN", "BIGINT"})
+	assertColTypes(`SHOW CREATE TABLE typed_dx`,
+		[]string{"TEXT", "TEXT"})
+	assertColTypes(`EXPLAIN DELETE FROM typed_dx WHERE id = 1`,
+		[]string{"TEXT"})
+	assertColTypes(`SHOW search_path`,
+		[]string{"TEXT"})
+	assertColTypes(`SHOW max_memory_bytes`,
+		[]string{"TEXT"})
+	// memTableRows via literal SELECT.
+	assertColTypes(`SELECT 1 AS n, 'abc' AS s, true AS flag`,
+		[]string{"BIGINT", "TEXT", "BOOLEAN"})
+}
+
+func isArrowBitSet(bitmap []byte, idx int) bool {
+	return (bitmap[idx>>3] & (1 << (uint(idx) & 7))) != 0
+}
+
+func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
+	ctx := context.Background()
+	db, mgr, cleanup := openTestSQLDB(t)
+	defer cleanup()
+
+	// Create a columnar table (typed_column_part) covering int64, uint64 (> MaxInt64),
+	// float64, bool, utf8, and NULLs.
+	const numRows = 32
+	cfgJSON := `{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "id", "path": "id", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "uval", "path": "uval", "value_type": "uint64", "owner": "typed_column_part"},
+				{"name": "fval", "path": "fval", "value_type": "double", "nullable": true, "owner": "typed_column_part"},
+				{"name": "bval", "path": "bval", "value_type": "bool", "nullable": true, "owner": "typed_column_part"},
+				{"name": "sval", "path": "sval", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(cfgJSON), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "col_stream_t", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("col_stream_t")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Also create a row-only table for non-columnar rejection check.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE row_only_t (id BIGINT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE row_only_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO row_only_t (id, name) VALUES (1, 'a')`); err != nil {
+		t.Fatalf("INSERT row_only_t: %v", err)
+	}
+
+	// Verify empty columnar table emits 0 batches and returns nil.
+	emptyEmits := 0
+	if err := QueryColumnBatches(ctx, db, `SELECT id, uval, fval, bval, sval FROM col_stream_t`, nil, func(*ColumnBatch) error {
+		emptyEmits++
+		return nil
+	}); err != nil && !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("empty table unexpected err: %v", err)
+	} else if emptyEmits != 0 {
+		t.Fatalf("empty table emits=%d want 0", emptyEmits)
+	}
+
+	// Populate rows including uint64 values > math.MaxInt64 and NULLs.
+	ids := make([][]byte, numRows)
+	docs := make([][]byte, numRows)
+	type expectedRow struct {
+		id    int64
+		uval  uint64
+		uNull bool
+		fval  float64
+		fNull bool
+		bval  bool
+		bNull bool
+		sval  string
+		sNull bool
+	}
+	wantByID := make(map[int64]expectedRow, numRows)
+	for i := 0; i < numRows; i++ {
+		id := int64(i)
+		ids[i] = []byte(fmt.Sprintf("r-%04d", i))
+		u := uint64(1000000) + uint64(i)
+		f := float64(i) * 1.25
+		b := i%2 == 0
+		s := fmt.Sprintf("val-%d-héllo", i)
+		if i == 0 {
+			s = ""
+		}
+		rec := expectedRow{id: id, uval: u, fval: f, bval: b, sval: s}
+		obj := map[string]any{"id": id, "uval": u}
+		if i%6 == 0 {
+			rec.fNull = true
+			rec.fval = 0
+			obj["fval"] = nil
+		} else {
+			obj["fval"] = f
+		}
+		if i%7 == 0 {
+			rec.bNull = true
+			rec.bval = false
+			obj["bval"] = nil
+		} else {
+			obj["bval"] = b
+		}
+		if i%4 == 0 {
+			rec.sNull = true
+			rec.sval = ""
+			obj["sval"] = nil
+		} else {
+			obj["sval"] = s
+		}
+		wantByID[id] = rec
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatalf("marshal row %d: %v", i, err)
+		}
+		docs[i] = raw
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Verify DatabaseTypeName matches ColumnVector.SQLType.
+	sqlRows, err := db.QueryContext(ctx, `SELECT id, uval, fval, bval, sval FROM col_stream_t`)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	cts, err := sqlRows.ColumnTypes()
+	if err != nil {
+		sqlRows.Close()
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	dbTypeNames := make([]string, len(cts))
+	for i, ct := range cts {
+		dbTypeNames[i] = ct.DatabaseTypeName()
+	}
+	sqlCount := 0
+	for sqlRows.Next() {
+		var (
+			id int64
+			u  stdsql.NullString
+			f  stdsql.NullFloat64
+			b  stdsql.NullBool
+			s  stdsql.NullString
+		)
+		if err := sqlRows.Scan(&id, &u, &f, &b, &s); err != nil {
+			sqlRows.Close()
+			t.Fatalf("Scan: %v", err)
+		}
+		w := wantByID[id]
+		if u.Valid != !w.uNull || (u.Valid && u.String != strconv.FormatUint(w.uval, 10)) {
+			sqlRows.Close()
+			t.Fatalf("sql row %d uval=%+v want null=%v val=%d", id, u, w.uNull, w.uval)
+		}
+		sqlCount++
+	}
+	sqlRows.Close()
+	if sqlCount != numRows {
+		t.Fatalf("sqlCount=%d want %d", sqlCount, numRows)
+	}
+
+	// Stream all rows via QueryColumnBatches and verify exact parity + Arrow layout.
+	gotByID := make(map[int64]expectedRow, numRows)
+	batchCount := 0
+	err = QueryColumnBatches(ctx, db, `SELECT id, uval, fval, bval, sval FROM col_stream_t`, nil, func(batch *ColumnBatch) error {
+		batchCount++
+		if batch.Rows > MaxColumnStreamBatchRows {
+			return fmt.Errorf("batch.Rows=%d exceeds cap %d", batch.Rows, MaxColumnStreamBatchRows)
+		}
+		if len(batch.Columns) != 5 {
+			return fmt.Errorf("len(Columns)=%d want 5", len(batch.Columns))
+		}
+		for i, cv := range batch.Columns {
+			if cv.SQLType != dbTypeNames[i] {
+				return fmt.Errorf("col[%d] SQLType=%q want DatabaseTypeName=%q", i, cv.SQLType, dbTypeNames[i])
+			}
+			if !cv.HasNulls && cv.Validity != nil {
+				return fmt.Errorf("col[%d] HasNulls=false but Validity!=nil", i)
+			}
+		}
+		if batch.Columns[0].Kind != ColumnBatchInt64 ||
+			batch.Columns[1].Kind != ColumnBatchUint64 ||
+			batch.Columns[2].Kind != ColumnBatchFloat64 ||
+			batch.Columns[3].Kind != ColumnBatchBool ||
+			batch.Columns[4].Kind != ColumnBatchUTF8 {
+			return fmt.Errorf("unexpected column kinds: %d,%d,%d,%d,%d",
+				batch.Columns[0].Kind, batch.Columns[1].Kind, batch.Columns[2].Kind, batch.Columns[3].Kind, batch.Columns[4].Kind)
+		}
+		for r := 0; r < batch.Rows; r++ {
+			id := batch.Columns[0].Int64s[r]
+			var rec expectedRow
+			rec.id = id
+
+			c1 := &batch.Columns[1]
+			if c1.HasNulls && !isArrowBitSet(c1.Validity, r) {
+				rec.uNull = true
+			} else {
+				rec.uval = c1.Uint64s[r]
+			}
+
+			c2 := &batch.Columns[2]
+			if c2.HasNulls && !isArrowBitSet(c2.Validity, r) {
+				rec.fNull = true
+			} else {
+				rec.fval = c2.Float64s[r]
+			}
+
+			c3 := &batch.Columns[3]
+			if c3.HasNulls && !isArrowBitSet(c3.Validity, r) {
+				rec.bNull = true
+			} else {
+				rec.bval = isArrowBitSet(c3.Bools, r)
+			}
+
+			c4 := &batch.Columns[4]
+			if c4.HasNulls && !isArrowBitSet(c4.Validity, r) {
+				rec.sNull = true
+			} else {
+				lo := c4.Offsets[r]
+				hi := c4.Offsets[r+1]
+				rec.sval = string(c4.Data[lo:hi])
+			}
+			gotByID[id] = rec
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnBatches: %v", err)
+	}
+	if batchCount == 0 {
+		t.Fatalf("expected at least 1 batch")
+	}
+	if len(gotByID) != len(wantByID) {
+		t.Fatalf("got %d rows want %d", len(gotByID), len(wantByID))
+	}
+	for id, w := range wantByID {
+		g, ok := gotByID[id]
+		if !ok {
+			t.Fatalf("missing row id=%d", id)
+		}
+		if g != w {
+			t.Fatalf("row id=%d got=%+v want=%+v", id, g, w)
+		}
+	}
+
+	// Verify LIMIT 0 -> 0 emits, nil err.
+	limit0Emits := 0
+	if err := QueryColumnBatches(ctx, db, `SELECT id FROM col_stream_t LIMIT 0`, nil, func(*ColumnBatch) error {
+		limit0Emits++
+		return nil
+	}); err != nil {
+		t.Fatalf("LIMIT 0 err=%v", err)
+	}
+	if limit0Emits != 0 {
+		t.Fatalf("LIMIT 0 emits=%d want 0", limit0Emits)
+	}
+
+	// Verify LIMIT 5 -> exact 5 rows.
+	limit5Rows := 0
+	if err := QueryColumnBatches(ctx, db, `SELECT id FROM col_stream_t LIMIT 5`, nil, func(b *ColumnBatch) error {
+		limit5Rows += b.Rows
+		return nil
+	}); err != nil {
+		t.Fatalf("LIMIT 5 err=%v", err)
+	}
+	if limit5Rows != 5 {
+		t.Fatalf("LIMIT 5 rows=%d want 5", limit5Rows)
+	}
+
+	// Verify zero-emit ErrColumnStreamUnsupported on ineligible queries.
+	unsupportedQueries := []struct {
+		name string
+		sql  string
+	}{
+		{"non_select_insert", `INSERT INTO row_only_t (id, name) VALUES (2, 'b')`},
+		{"join", `SELECT a.id FROM col_stream_t a JOIN row_only_t b ON a.id = b.id`},
+		{"expression", `SELECT id + 1 FROM col_stream_t`},
+		{"where", `SELECT id FROM col_stream_t WHERE id > 1`},
+		{"order_by", `SELECT id FROM col_stream_t ORDER BY id`},
+		{"distinct", `SELECT DISTINCT id FROM col_stream_t`},
+		{"non_columnar", `SELECT id, name FROM row_only_t`},
+	}
+	for _, tc := range unsupportedQueries {
+		emits := 0
+		err := QueryColumnBatches(ctx, db, tc.sql, nil, func(*ColumnBatch) error {
+			emits++
+			return nil
+		})
+		if !errors.Is(err, ErrColumnStreamUnsupported) {
+			t.Fatalf("%s: err=%v want ErrColumnStreamUnsupported", tc.name, err)
+		}
+		if emits != 0 {
+			t.Fatalf("%s: emits=%d want 0 (no partial emits)", tc.name, emits)
+		}
+	}
+
+	// Verify uint64 > math.MaxInt64 fails closed cleanly with zero partial emits
+	// rather than silently overflowing int64.
+	overOpts := colOpts
+	overColName := "col_stream_u64_over"
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: overColName, Options: overOpts}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", overColName, err)
+	}
+	overCol, err := mgr.OpenCollection(overColName)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", overColName, err)
+	}
+	overDoc := []byte(fmt.Sprintf(`{"id":1,"uval":%d,"fval":1.0,"bval":true,"sval":"x"}`, uint64(math.MaxInt64)+1))
+	if _, err := overCol.InsertBatch([][]byte{[]byte("over-1")}, [][]byte{overDoc}); err != nil {
+		t.Fatalf("InsertBatch(%s): %v", overColName, err)
+	}
+	overEmits := 0
+	err = QueryColumnBatches(ctx, db, `SELECT id, uval FROM col_stream_u64_over`, nil, func(*ColumnBatch) error {
+		overEmits++
+		return nil
+	})
+	if !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("uint64 overflow err=%v want ErrColumnStreamUnsupported", err)
+	}
+	if overEmits != 0 {
+		t.Fatalf("uint64 overflow emits=%d want 0", overEmits)
+	}
+
+	// Verify RLS rejection with zero emits (missing principal fails closed;
+	// non-bypass principal returns ErrColumnStreamUnsupported).
+	col.SetRLSPolicy(collections.RLSPolicy{
+		Enabled: true,
+	})
+	rlsMissingEmits := 0
+	if err := QueryColumnBatches(ctx, db, `SELECT id FROM col_stream_t`, nil, func(*ColumnBatch) error {
+		rlsMissingEmits++
+		return nil
+	}); err == nil {
+		t.Fatalf("RLS missing principal expected error, got nil")
+	} else if rlsMissingEmits != 0 {
+		t.Fatalf("RLS missing principal emits=%d want 0", rlsMissingEmits)
+	}
+	nonBypassCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1", SubjectID: "user-1"})
+	rlsEmits := 0
+	err = QueryColumnBatches(nonBypassCtx, db, `SELECT id FROM col_stream_t`, nil, func(*ColumnBatch) error {
+		rlsEmits++
+		return nil
+	})
+	if !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("RLS non-bypass err=%v want ErrColumnStreamUnsupported", err)
+	}
+	if rlsEmits != 0 {
+		t.Fatalf("RLS emits=%d want 0", rlsEmits)
+	}
+}

@@ -685,7 +685,13 @@ type showSearchPathRows struct {
 }
 
 func (r *showSearchPathRows) Columns() []string { return []string{"search_path"} }
-func (r *showSearchPathRows) Close() error      { r.done = true; return nil }
+func (r *showSearchPathRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index != 0 {
+		return ""
+	}
+	return "TEXT"
+}
+func (r *showSearchPathRows) Close() error { r.done = true; return nil }
 func (r *showSearchPathRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF

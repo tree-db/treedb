@@ -1703,6 +1703,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		var pkFast preparedPKFastExec
 		if preparePKFastExec(col, sel, params, nil, &pkFast) {
 			sr := c.acquireStreamedRows(pkFast.shape.outCols, qopts.MaxMemoryBytes)
+			sr.setColTypes(inferCollectionOutputSQLTypes(col, pkFast.shape.outCols))
 			handled, rerr := runPKFastExec(ctx, col, &pkFast, qopts.MaxScanDocs, sr.appendFn)
 			if handled {
 				if rerr != nil {
@@ -1718,6 +1719,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, err
 		} else if read != nil {
 			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
+			sr.setColTypes(inferCollectionOutputSQLTypes(col, cols))
 			if err := streamSecondaryRead(ctx, read, sr.appendFn); err != nil {
 				_ = sr.Close()
 				return nil, err
@@ -1781,6 +1783,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		if len(cols) > 0 {
 			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
+			sr.setColTypes(inferCollectionOutputSQLTypes(col, cols))
 			if _, err := cs.Plan.Stream(ctx, sr.appendFn); err != nil {
 				_ = sr.Close()
 				return nil, err
@@ -2326,6 +2329,7 @@ type streamCell struct {
 type streamedRows struct {
 	owner       *sqlConn
 	cols        []string
+	colTypes    []string
 	numCols     int
 	numRows     int
 	pos         int
@@ -2373,6 +2377,7 @@ func (c *sqlConn) acquireStreamedRows(cols []string, maxMemBytes int64) *streame
 		maxMemBytes = query.DefaultMaxMemoryBytes
 	}
 	r.cols = cols
+	r.colTypes = nil
 	r.numCols = len(cols)
 	r.numRows = 0
 	r.pos = 0
@@ -2543,8 +2548,35 @@ func (r *streamedRows) finalize() {
 	}
 }
 
+func (r *streamedRows) setColTypes(colTypes []string) {
+	r.colTypes = colTypes
+}
+
 func (r *streamedRows) Columns() []string {
 	return r.cols
+}
+
+func (r *streamedRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index < 0 || index >= len(r.cols) {
+		return ""
+	}
+	if index < len(r.colTypes) && r.colTypes[index] != "" {
+		return r.colTypes[index]
+	}
+	nCols := r.numCols
+	if nCols <= 0 {
+		return ""
+	}
+	for row := 0; row < r.numRows; row++ {
+		cellIdx := row*nCols + index
+		if cellIdx >= len(r.cells) {
+			break
+		}
+		if st := sqlTypeNameFromQueryValueKind(r.cells[cellIdx].kind); st != "" {
+			return st
+		}
+	}
+	return ""
 }
 
 func (r *streamedRows) Close() error {
@@ -2553,6 +2585,7 @@ func (r *streamedRows) Close() error {
 	}
 	r.closed = true
 	r.cols = nil
+	r.colTypes = nil
 	r.strBuilder = strings.Builder{}
 	r.strSlab = ""
 	r.numRows = 0

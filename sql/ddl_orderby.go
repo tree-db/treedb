@@ -457,7 +457,13 @@ type showCreateTableRows struct {
 }
 
 func (r *showCreateTableRows) Columns() []string { return []string{"Table", "Create Table"} }
-func (r *showCreateTableRows) Close() error      { return nil }
+func (r *showCreateTableRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index < 0 || index >= 2 {
+		return ""
+	}
+	return "TEXT"
+}
+func (r *showCreateTableRows) Close() error { return nil }
 func (r *showCreateTableRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF

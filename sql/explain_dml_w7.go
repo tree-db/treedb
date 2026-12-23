@@ -79,6 +79,13 @@ func (r *explainDMLRows) Columns() []string {
 	return []string{"QUERY PLAN"}
 }
 
+func (r *explainDMLRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index != 0 {
+		return ""
+	}
+	return "TEXT"
+}
+
 func (r *explainDMLRows) Close() error {
 	r.pos = len(r.lines)
 	return nil

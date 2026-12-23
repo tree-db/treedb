@@ -18,7 +18,7 @@ func (c *Collection) findNativeCompoundIndexRange(name string, opts CompoundInde
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, r.Close()) }()
 	r.mu.Lock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
 		r.mu.Unlock()

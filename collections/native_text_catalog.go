@@ -260,7 +260,7 @@ func (n *nativeTextCatalog) iterator(root string, start, end []byte, deleted boo
 	it.cursor.projectionOwner = n
 	it.Seek(start)
 	if it.err != nil {
-		return nil, errors.Join(it.err, it.Close())
+		return nil, joinErrors(it.err, it.Close())
 	}
 	return it, nil
 }
@@ -430,7 +430,7 @@ func (it *nativeTextIterator) Close() error {
 	// The original Close acquires r.mu and releases the original capture and
 	// receipts. All borrowed aliases must be gone before its final disposal.
 	if closeRequested {
-		err = errors.Join(err, r.Close())
+		err = joinErrors(err, r.Close())
 	}
 	return err
 }

@@ -39,7 +39,7 @@ func (c *Collection) warmNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 	if err != nil {
 		return response, fmt.Errorf("native prepared search capture: %w", err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	prepared, response, stats, err := c.acquireNativeColumnGraphPreparedSearchAtRead(opts, read)
 	if err != nil {
 		return response, err
@@ -320,7 +320,7 @@ func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 		if e := nativeTypedCheckedAdd(&owned, stateBacking); e == nil {
 			if e = nativeTypedCheckedAdd(&owned, retainedCharge); e == nil && owned < packCharge {
 				if e = retained.ShrinkNativeBytes(packCharge-owned, owned); e != nil {
-					return nil, response, errors.Join(e, p.Close())
+					return nil, response, joinErrors(e, p.Close())
 				}
 			}
 		}
@@ -650,7 +650,7 @@ func (c *Collection) searchNativeVectorWithBufferReadView(opts VectorIndexSearch
 	}
 	if err != nil {
 		buffer.Reset()
-		return response, nil, errors.Join(err, view.Close())
+		return response, nil, joinErrors(err, view.Close())
 	}
 	return response, view, nil
 }
@@ -670,7 +670,7 @@ func (c *Collection) searchNativeVectorOwned(opts VectorIndexSearchOptions) (res
 		return response, err
 	}
 	defer func() {
-		resultErr = errors.Join(resultErr, view.Close())
+		resultErr = joinErrors(resultErr, view.Close())
 		if resultErr != nil {
 			response.Results = nil
 		}

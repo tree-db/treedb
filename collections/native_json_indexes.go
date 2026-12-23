@@ -411,7 +411,7 @@ func (r *NativeJSONRead) visitIndexValueIDs(name string, value any, visit func([
 		closeRequested := r.closing && r.visits == 0
 		r.mu.Unlock()
 		if closeRequested {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	if r.capture == nil || r.failure != nil {
@@ -506,7 +506,7 @@ func (r *NativeJSONRead) visitIndexValueIDs(name string, value any, visit func([
 		}
 		curStart := encoded
 		defer func() {
-			operationErr = errors.Join(operationErr, physical.close())
+			operationErr = joinErrors(operationErr, physical.close())
 			cursor, curStart, encoded, end = nil, nil, nil, nil
 		}()
 		admit := func(n uint64) error {
@@ -612,7 +612,7 @@ func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions,
 		closeRequested := r.closing && r.visits == 0
 		r.mu.Unlock()
 		if closeRequested {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	if r.capture == nil || r.failure != nil {
@@ -692,7 +692,7 @@ func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions,
 		curStart := start
 		var seen map[string]struct{}
 		defer func() {
-			operationErr = errors.Join(operationErr, physical.close())
+			operationErr = joinErrors(operationErr, physical.close())
 			cursor, curStart, seen = nil, nil, nil
 		}()
 		admit := func(n uint64) error {

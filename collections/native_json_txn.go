@@ -185,7 +185,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 	}
 	lease, err := core.NativeAllocator().AdmitNativeBytes(charge)
 	if err != nil {
-		return nil, errors.Join(err, releaseNativeConditionalCore(core))
+		return nil, joinErrors(err, releaseNativeConditionalCore(core))
 	}
 	var t *NativeJSONTxn
 	if count == 1 && pooled {
@@ -211,7 +211,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, t.releasePooled())
+			resultErr = joinErrors(resultErr, t.releasePooled())
 		}
 	}()
 	base, ok := core.State().(*nativeEngineVersion)
@@ -705,7 +705,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			clearNativeCommitRetry(expired, retry, projected)
 			commitNativePrePublication = false
 		}
-		resultErr = errors.Join(resultErr, err)
+		resultErr = joinErrors(resultErr, err)
 		if err == nil && apply == nil && (!commitNativeAttempted || commitNativePrePublication) &&
 			resultErr != nil &&
 			errors.Is(resultErr, memtable.ErrCOWCapacity) &&
@@ -914,7 +914,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 				clearNativeCommitRetry(expired, retry, projected)
 				commitNativePrePublication = false
 			}
-			resultErr = errors.Join(resultErr, cleanupErr)
+			resultErr = joinErrors(resultErr, cleanupErr)
 		}
 	}(plan)
 	var prebuiltEffects *txnhistory.PrebuiltEffects
@@ -979,12 +979,12 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}
 	if err != nil {
 		t.custody = nil
-		return errors.Join(err, cancelPrivateNativePublication(native))
+		return joinErrors(err, cancelPrivateNativePublication(native))
 	}
 	if sealed {
 		if err = intent.PrepareSealedReceiptWithAdmission(t.core.NativeAllocator()); err != nil {
 			t.custody = nil
-			return errors.Join(err, cancelPrivateNativePublication(native))
+			return joinErrors(err, cancelPrivateNativePublication(native))
 		}
 		defer intent.ReleaseNativeSealedReceipt()
 	}
@@ -1154,7 +1154,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			clearNativeCommitRetry(expired, retry, projected)
 			commitNativePrePublication = false
 		}
-		err = errors.Join(err, cleanupErr)
+		err = joinErrors(err, cleanupErr)
 	}
 	native, intent, plan, payload, effects = nil, nil, nil, nil, nil
 	return err
@@ -1353,12 +1353,12 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	if t.imported != nil {
 		record := t.imported.Release()
 		t.imported = nil
-		err = errors.Join(err, finishPrivateNative(record))
+		err = joinErrors(err, finishPrivateNative(record))
 	}
 	if t.core != nil {
 		core := t.core
 		t.core = nil
-		err = errors.Join(err, releaseNativeConditionalCore(core))
+		err = joinErrors(err, releaseNativeConditionalCore(core))
 	}
 	t.db = nil
 	stages, lease := t.stageLeases, t.lease

@@ -164,7 +164,7 @@ func (c *Collection) nativeImportVectorPartitionSourceChunkV2(ownership sourcepa
 	if err != nil {
 		return out, fmt.Errorf("collections: native source begin: %w", err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	g := &tx.bindings[0]
 	if !nativeSourceImportMetaV2(g.probe.meta) {
 		return out, backenddb.ErrNativeSemanticUnsupported

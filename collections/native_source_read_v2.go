@@ -114,7 +114,7 @@ func (c *Collection) openNativeSourceReaderV2(expected VectorPartitionSourceSnap
 			if lease != nil {
 				lease.Close()
 			}
-			resultErr = errors.Join(resultErr, read.Close())
+			resultErr = joinErrors(resultErr, read.Close())
 		}
 	}()
 	if !nativeSourceImportMetaV2(read.meta) {

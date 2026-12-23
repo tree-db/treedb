@@ -471,20 +471,37 @@ func copyRowSchema(s *RowSchema) *RowSchema {
 		return nil
 	}
 	out := &RowSchema{
-		Columns:              slices.Clone(s.Columns),
 		OrderedPrimaryKeyIDs: s.OrderedPrimaryKeyIDs,
 	}
+	if len(s.Columns) > 0 {
+		out.Columns = make([]RowColumnDef, len(s.Columns))
+		copy(out.Columns, s.Columns)
+	}
 	if len(s.TypedColumnOrderBy) > 0 {
-		out.TypedColumnOrderBy = slices.Clone(s.TypedColumnOrderBy)
+		out.TypedColumnOrderBy = make([]string, len(s.TypedColumnOrderBy))
+		copy(out.TypedColumnOrderBy, s.TypedColumnOrderBy)
 	}
 	if len(s.CheckConstraints) > 0 {
-		out.CheckConstraints = slices.Clone(s.CheckConstraints)
+		out.CheckConstraints = make([]RowCheckConstraint, len(s.CheckConstraints))
+		copy(out.CheckConstraints, s.CheckConstraints)
 	}
 	if len(s.ForeignKeys) > 0 {
 		out.ForeignKeys = make([]RowForeignKeyConstraint, len(s.ForeignKeys))
 		for i, fk := range s.ForeignKeys {
-			fk.Columns = slices.Clone(fk.Columns)
-			fk.RefColumns = slices.Clone(fk.RefColumns)
+			if len(fk.Columns) > 0 {
+				cols := make([]string, len(fk.Columns))
+				copy(cols, fk.Columns)
+				fk.Columns = cols
+			} else {
+				fk.Columns = nil
+			}
+			if len(fk.RefColumns) > 0 {
+				refCols := make([]string, len(fk.RefColumns))
+				copy(refCols, fk.RefColumns)
+				fk.RefColumns = refCols
+			} else {
+				fk.RefColumns = nil
+			}
 			out.ForeignKeys[i] = fk
 		}
 	}

@@ -2632,7 +2632,7 @@ func (m *NativeJSONManager) insertBulkBatch(name string, ids, documents [][]byte
 		}
 		if capacityRetry && !capacityRetried {
 			if reliefErr := m.db.PrepareNativeProducer(); reliefErr != nil {
-				return errors.Join(err, reliefErr)
+				return joinErrors(err, reliefErr)
 			}
 			capacityRetried = true
 			allowBulkPreimage = false

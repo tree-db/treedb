@@ -2,7 +2,6 @@ package collections
 
 import (
 	"bytes"
-	"errors"
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
@@ -50,7 +49,7 @@ func (m *CollectionManager) ApplyNativeCommandWALMutation(name string, format Do
 	if err != nil {
 		return result, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	var docs []commitlog.CollectionDocument
 	result, docs, err = tx.stageNativeCommandWALMutation(name, kind, ids, documents, templateRecords...)
 	if err != nil {
@@ -126,7 +125,7 @@ func (m *CollectionManager) PreflightNativeCommandWALMutation(name string, forma
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	if _, _, err = tx.stageNativeCommandWALMutation(name, kind, ids, documents, templateRecords...); err != nil {
 		return err
 	}
@@ -166,15 +165,15 @@ func (m *CollectionManager) beginNativeCommandWALMutation(name string, format Do
 	}
 	g := tx.binding(name)
 	if g == nil || g.probe.meta.Options.ColumnStore != nil {
-		return nil, errors.Join(backenddb.ErrNativeSemanticUnsupported, tx.Close())
+		return nil, joinErrors(backenddb.ErrNativeSemanticUnsupported, tx.Close())
 	}
 	if kind != commitlog.CommandKindCollectionDeleteBatchByID {
 		requested, err := normalizeDocumentFormat(format)
 		if err != nil {
-			return nil, errors.Join(err, tx.Close())
+			return nil, joinErrors(err, tx.Close())
 		}
 		if requested != normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) {
-			return nil, errors.Join(backenddb.ErrNativeSemanticUnsupported, tx.Close())
+			return nil, joinErrors(backenddb.ErrNativeSemanticUnsupported, tx.Close())
 		}
 	}
 	return tx, nil

@@ -439,7 +439,7 @@ func (r *NativeJSONRead) typedRowEqual(id, retained []byte, wanted []columnDecla
 	var view *CollectionReadView
 	defer func() {
 		if view != nil {
-			resultErr = errors.Join(resultErr, view.Close())
+			resultErr = joinErrors(resultErr, view.Close())
 		}
 		view = nil
 		wrapper = nil

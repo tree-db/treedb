@@ -2,7 +2,6 @@ package collections
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"unsafe"
 
@@ -82,7 +81,7 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 			}
 			break
 		}
-		defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+		defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	}
 	var err error
 	if admit == nil {
@@ -172,7 +171,7 @@ func (c *Collection) nativeTextStorageStatsContext(ctx context.Context, indexNam
 		}
 		break
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	def, ok := findTextIndex(read.meta.TextIndexes, indexName)
 	if !ok {
 		return stats, ErrIndexNotFound
@@ -220,7 +219,7 @@ func (c *Collection) nativeTextIndexStatus(indexName string) (status TextIndexSt
 		}
 		break
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	def, ok := findTextIndex(read.meta.TextIndexes, indexName)
 	if !ok {
 		return TextIndexStatus{}, ErrIndexNotFound

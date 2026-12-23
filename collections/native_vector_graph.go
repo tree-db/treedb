@@ -422,7 +422,7 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 	}
 	defer func() {
 		if closeErr := tx.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, closeErr)
+			resultErr = joinErrors(resultErr, closeErr)
 			reprepare = false
 		}
 	}()
@@ -557,7 +557,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 	if err != nil {
 		return out, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, r.Close()) }()
 	def, ok := findVectorIndex(r.meta.VectorIndexes, name)
 	if !ok {
 		return out, ErrIndexNotFound
@@ -1303,7 +1303,7 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err == nil {
 		err = w.buildIterator(1, it, policy)
 	}
-	err = errors.Join(err, it.Close())
+	err = joinErrors(err, it.Close())
 	if err != nil {
 		return err
 	}

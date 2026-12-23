@@ -50,7 +50,7 @@ func (c *Collection) prepareNativeInsertBatchOwned(ids, documents [][]byte, maxO
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, tx.Close())
+			resultErr = joinErrors(resultErr, tx.Close())
 		}
 	}()
 	meta := tx.bindings[0].probe.meta

@@ -96,7 +96,7 @@ func finishNativeJSONInsertWithPreimage(tx *NativeJSONTxn, err error, expectedIn
 		if cleanupErr != nil {
 			clearNativeCommitRetry(&retry, nil, projected)
 		}
-		resultErr = errors.Join(resultErr, cleanupErr)
+		resultErr = joinErrors(resultErr, cleanupErr)
 		if resultErr != nil && journal != nil {
 			journal.completion = journal.completion.WithoutSuccess()
 		}
@@ -920,7 +920,7 @@ func prepareNativeJSONInsertCommand(_ *backenddb.DB, env commitlog.CommandEnvelo
 		if next != nil {
 			record := next.Release()
 			next = nil
-			err = errors.Join(err, finishPrivateNative(record))
+			err = joinErrors(err, finishPrivateNative(record))
 		}
 		return nil, err
 	}
@@ -928,7 +928,7 @@ func prepareNativeJSONInsertCommand(_ *backenddb.DB, env commitlog.CommandEnvelo
 	if err != nil {
 		record := next.Release()
 		next = nil
-		return nil, errors.Join(err, finishPrivateNative(record))
+		return nil, joinErrors(err, finishPrivateNative(record))
 	}
 	replacement, _ := next.collections.Get(c.incarnation)
 	(nativeCollectionLifetime{}).Retain(replacement)

@@ -197,7 +197,7 @@ func (c *Collection) nativeUpdateBSONSetWithJournalObserved(id []byte, fields []
 		}
 		if len(results) != 1 {
 			countErr := fmt.Errorf("collections: BSON $set result count %d for single update", len(results))
-			return false, false, completion.WithoutSuccess(), contended, errors.Join(err, countErr)
+			return false, false, completion.WithoutSuccess(), contended, joinErrors(err, countErr)
 		}
 		return results[0].Matched, results[0].Modified, completion, contended, err
 	}
@@ -337,7 +337,7 @@ func (m *CollectionManager) PreflightNativeCommandWALBSONSet(name string, items 
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	if _, _, err = tx.stageNativeCommandWALBSONSet(name, items); err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func (m *CollectionManager) ApplyNativeCommandWALBSONSet(name string, items []BS
 	if err != nil {
 		return result, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	var docs []commitlog.CollectionDocument
 	result, docs, err = tx.stageNativeCommandWALBSONSet(name, items)
 	if err != nil {

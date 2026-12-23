@@ -65,10 +65,10 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 		return nil, err
 	}
 	_, state, privateEngine, err := resolveNativeCatalog(capture, name)
-	defer func() { resultErr = errors.Join(resultErr, closeNativeCatalog(capture, privateEngine)) }()
+	defer func() { resultErr = joinErrors(resultErr, closeNativeCatalog(capture, privateEngine)) }()
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		m.nativeJSON.openCache.Delete(name)
-		return nil, errors.Join(ErrCollectionNotFound, err)
+		return nil, joinErrors(ErrCollectionNotFound, err)
 	}
 	if err != nil {
 		return nil, err
@@ -217,7 +217,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 				err = validateTrustedFloat32ProjectionMeta(read.meta, projection)
 			}
 			if err != nil {
-				return nil, errors.Join(err, read.Close())
+				return nil, joinErrors(err, read.Close())
 			}
 		}
 		stats.Indexes = len(read.meta.Indexes)
@@ -271,10 +271,10 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 				(*hook)()
 			}
 			if joinErr := c.nativeJSON.db.JoinNativeSemanticCleanup(); joinErr != nil && !errors.Is(joinErr, backenddb.ErrNativeSemanticUnsupported) {
-				return nil, errors.Join(err, joinErr)
+				return nil, joinErrors(err, joinErr)
 			}
 			if reliefErr := c.nativeJSON.db.PrepareNativeProducer(); reliefErr != nil {
-				return nil, errors.Join(err, reliefErr)
+				return nil, joinErrors(err, reliefErr)
 			}
 			capacityRetried = true
 			allowBulkPreimage = false
@@ -293,7 +293,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 					return nil, backenddb.ErrClosed
 				}
 				if reliefErr := c.nativeJSON.db.PrepareNativeProjectedGeneration(refusal.pressure); reliefErr != nil {
-					return nil, errors.Join(err, reliefErr)
+					return nil, joinErrors(err, reliefErr)
 				}
 			}
 			if retry {
@@ -934,7 +934,7 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 		}
 		lease, err := read.capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
 		if err != nil {
-			return nil, errors.Join(err, read.Close())
+			return nil, joinErrors(err, read.Close())
 		}
 		return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
 	}
@@ -950,7 +950,7 @@ func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSeman
 	}
 	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
 	if err != nil {
-		return nil, errors.Join(err, read.Close())
+		return nil, joinErrors(err, read.Close())
 	}
 	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
 }
@@ -991,7 +991,7 @@ func (c *Collection) InspectNativeMeta(fn func(meta *CollectionMeta) error) (han
 	defer func() {
 		relErr := cut.Release()
 		if handled {
-			resultErr = errors.Join(resultErr, relErr)
+			resultErr = joinErrors(resultErr, relErr)
 		}
 	}()
 	engine, ok := cut.State().(*nativeEngineVersion)
@@ -1001,7 +1001,7 @@ func (c *Collection) InspectNativeMeta(fn func(meta *CollectionMeta) error) (han
 	col, ok := engine.names.Get(c.name)
 	if !ok {
 		handled = true
-		return true, errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)
+		return true, joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)
 	}
 	if col.schema == nil || col.schema.meta == nil {
 		return false, nil
@@ -1084,7 +1084,7 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	if err != nil {
 		return nil, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	g := tx.binding(c.name)
 	if c.nativeIncarnation != 0 && g.incarnation != c.nativeIncarnation {
 		return nil, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)

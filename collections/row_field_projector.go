@@ -412,6 +412,27 @@ func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSO
 	if c.nativeJSON != nil {
 		read := externalNativeRead
 		ownsRead := read == nil
+		if ownsRead && c.nativeJSON.db != nil {
+			var fastFormat DocumentFormat
+			var foundLive bool
+			name := c.collectionName()
+			c.nativeJSON.db.WithNativeSemanticStateReadOnly(func(state backenddb.NativeSemanticState) bool {
+				engine, isEngine := state.(*nativeEngineVersion)
+				if !isEngine || engine == nil || engine.inventory != nil {
+					return false
+				}
+				colState, found := engine.names.Get(name)
+				if !found || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+					return false
+				}
+				fastFormat = normalizedDocumentFormat(colState.schema.meta.Options.DocumentFormat)
+				foundLive = true
+				return true
+			})
+			if foundLive && (fastFormat == DocumentFormatJSON || fastFormat == DocumentFormatBSON) {
+				return fastFormat, nil, nil
+			}
+		}
 		if ownsRead {
 			read, err = c.nativeJSON.Capture(c.name)
 			if err != nil {

@@ -174,7 +174,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 	if snapshot == nil {
 		return backenddb.ErrClosed
 	}
-	defer func() { resultErr = errors.Join(resultErr, snapshot.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, snapshot.Close()) }()
 	token, ok := snapshot.StateToken()
 	if !ok {
 		return backenddb.ErrClosed
@@ -248,7 +248,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 				return e
 			}
 			e = func() (ret error) {
-				defer func() { ret = errors.Join(ret, it.Close()) }()
+				defer func() { ret = joinErrors(ret, it.Close()) }()
 				for ; it.Valid(); it.Next() {
 					if it.IsDeleted() {
 						continue
@@ -318,7 +318,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, group.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, group.Close()) }()
 	system := batch.New(nil, int(^uint(0)>>1))
 	defer system.CloseWithoutPooling()
 	for _, effect := range effects {
@@ -384,7 +384,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 		return err
 	}
 	physical := db.NewPhysicalBatch().(*backenddb.Batch)
-	defer func() { resultErr = errors.Join(resultErr, physical.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, physical.Close()) }()
 	if err = physical.AttachCatalogIndexReplayGroup(intent, group); err != nil {
 		return err
 	}

@@ -96,7 +96,7 @@ func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticC
 	r := &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	var err error
@@ -173,7 +173,7 @@ func joinReleaseErr(err, releaseErr error) error {
 	if err == nil {
 		return releaseErr
 	}
-	return errors.Join(err, releaseErr)
+	return joinErrors(err, releaseErr)
 }
 
 func nativeTypedStorageFlags(meta *CollectionMeta) (enabled bool, retainedFull bool) {
@@ -343,7 +343,7 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 	var scratchLease *memtable.COWExternalLease
 	defer func() {
 		col = nil
-		resultErr = errors.Join(resultErr, closeNativeCatalog(capture, privateEngine))
+		resultErr = joinErrors(resultErr, closeNativeCatalog(capture, privateEngine))
 		if scratchLease != nil {
 			scratchLease.Close()
 		}
@@ -547,7 +547,7 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 		r.privateEngine = nil
 		capToClose := r.capture
 		r.capture = nil
-		resultErr = errors.Join(resultErr, closeNativeCatalog(capToClose, privateEngine))
+		resultErr = joinErrors(resultErr, closeNativeCatalog(capToClose, privateEngine))
 		if scratchLease != nil {
 			scratchLease.Close()
 		}

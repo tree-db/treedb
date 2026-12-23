@@ -3,7 +3,6 @@ package collections
 import (
 	"bytes"
 	"context"
-	"errors"
 	"slices"
 	"strings"
 
@@ -51,7 +50,7 @@ func (e *nativeEngineVersion) PrepareColumnStoreCompaction(request backenddb.Nat
 	}
 	c, ok := e.names.Get(operation.collection.name)
 	if !ok {
-		return backenddb.NativeSemanticBuildRetryableRefusal{Cause: errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)}
+		return backenddb.NativeSemanticBuildRetryableRefusal{Cause: joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)}
 	}
 	if !nativeTypedMeta(*c.schema.meta) {
 		return backenddb.NativeSemanticBuildRetryableRefusal{Cause: backenddb.ErrNativeSemanticUnsupported}
@@ -231,7 +230,7 @@ func (w *nativeTypedMaterialization) materializeCompaction(context columnPhysica
 	if err == nil {
 		err = w.buildIterator(1, it, policy)
 	}
-	err = errors.Join(err, it.Close())
+	err = joinErrors(err, it.Close())
 	if err != nil {
 		return err
 	}

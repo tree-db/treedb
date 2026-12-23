@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"errors"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -19,7 +18,7 @@ func (m *NativeJSONManager) listCollectionsBounded(maxCollections int) (out []Co
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, capture.Close()) }()
 	base, ok := capture.State().(*nativeEngineVersion)
 	if capture.State() != nil && !ok {
 		return nil, false, backenddb.ErrNativeSemanticUnsupported
@@ -30,7 +29,7 @@ func (m *NativeJSONManager) listCollectionsBounded(maxCollections int) (out []Co
 			defer func() {
 				record := base.Release()
 				base = nil
-				resultErr = errors.Join(resultErr, finishPrivateNative(record))
+				resultErr = joinErrors(resultErr, finishPrivateNative(record))
 			}()
 		}
 		if err != nil {

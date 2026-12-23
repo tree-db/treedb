@@ -314,6 +314,32 @@ func appendParquetEpochSecTimestampUTC(dst []byte, sec int64) ([]byte, bool) {
 	), true
 }
 
+func appendParquetTemporalEpochString(dst []byte, n *parquetNode, v parquet.Value) ([]byte, bool, error) {
+	switch n.physKind {
+	case parquet.Int32:
+		if n.temporalTarget == pqTemporalDate {
+			i32 := v.Int32()
+			if days, ok := parquetEpochDaysFromInt32(n, i32); ok {
+				out, okFmt := appendParquetEpochDaysYYYYMMDD(dst, days)
+				if !okFmt {
+					return nil, false, fmt.Errorf("column %q epoch day %d out of range [0000-01-01, 9999-12-31]", n.fullPath, days)
+				}
+				return out, true, nil
+			}
+		}
+	case parquet.Int64:
+		if n.temporalTarget == pqTemporalTimestamp && (n.logical == pqLogNone || n.logical == pqLogSignedInt) {
+			i64 := v.Int64()
+			out, okFmt := appendParquetEpochSecTimestampUTC(dst, i64)
+			if !okFmt {
+				return nil, false, fmt.Errorf("column %q epoch second %d out of range [0000-01-01 00:00:00, 9999-12-31 23:59:59]", n.fullPath, i64)
+			}
+			return out, true, nil
+		}
+	}
+	return dst, false, nil
+}
+
 type parquetNode struct {
 	name      string
 	quotedKey []byte
@@ -3839,6 +3865,17 @@ func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDe
 			s := strArena.copyBytes(v.ByteArray())
 			return RowString(s), int64(len(s)), nil
 		}
+		if n.temporalTarget != pqTemporalNone {
+			buf, coerced, err := appendParquetTemporalEpochString((*scratch)[:0], n, v)
+			if err != nil {
+				return RowValue{}, 0, err
+			}
+			if coerced {
+				*scratch = buf
+				s := strArena.copyBytes(buf)
+				return RowString(s), int64(len(s)), nil
+			}
+		}
 		buf := appendParquetLeafAsPlainString((*scratch)[:0], n, v)
 		*scratch = buf
 		s := strArena.copyBytes(buf)
@@ -4629,13 +4666,13 @@ func decodeParquetLeafToDeclaredValue(
 			case pqLogDecimal:
 				buf = appendParquetDecimalInt64((*scratch)[:0], int64(i32), n.decScale)
 			default:
-				if n.temporalTarget == pqTemporalDate {
-					if days, ok := parquetEpochDaysFromInt32(n, i32); ok {
-						var okFmt bool
-						buf, okFmt = appendParquetEpochDaysYYYYMMDD((*scratch)[:0], days)
-						if !okFmt {
-							return columnDeclaredValue{}, fmt.Errorf("column %q epoch day %d out of range [0000-01-01, 9999-12-31]", n.fullPath, days)
-						}
+				if n.temporalTarget != pqTemporalNone {
+					out, coerced, err := appendParquetTemporalEpochString((*scratch)[:0], n, v)
+					if err != nil {
+						return columnDeclaredValue{}, err
+					}
+					if coerced {
+						buf = out
 						break
 					}
 				}
@@ -4655,13 +4692,15 @@ func decodeParquetLeafToDeclaredValue(
 			case pqLogDecimal:
 				buf = appendParquetDecimalInt64((*scratch)[:0], i64, n.decScale)
 			default:
-				if n.temporalTarget == pqTemporalTimestamp && (n.logical == pqLogNone || n.logical == pqLogSignedInt) {
-					var okFmt bool
-					buf, okFmt = appendParquetEpochSecTimestampUTC((*scratch)[:0], i64)
-					if !okFmt {
-						return columnDeclaredValue{}, fmt.Errorf("column %q epoch second %d out of range [0000-01-01 00:00:00, 9999-12-31 23:59:59]", n.fullPath, i64)
+				if n.temporalTarget != pqTemporalNone {
+					out, coerced, err := appendParquetTemporalEpochString((*scratch)[:0], n, v)
+					if err != nil {
+						return columnDeclaredValue{}, err
 					}
-					break
+					if coerced {
+						buf = out
+						break
+					}
 				}
 				return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
@@ -4810,13 +4849,12 @@ func appendParquetDeclaredLeafJSON(dst []byte, n *parquetNode, v parquet.Value) 
 				dst = appendParquetDecimalInt64(dst, int64(i32), n.decScale)
 				return append(dst, '"'), nil
 			default:
-				if n.temporalTarget == pqTemporalDate {
-					if days, ok := parquetEpochDaysFromInt32(n, i32); ok {
-						dst = append(dst, '"')
-						out, okFmt := appendParquetEpochDaysYYYYMMDD(dst, days)
-						if !okFmt {
-							return nil, fmt.Errorf("column %q epoch day %d out of range [0000-01-01, 9999-12-31]", n.fullPath, days)
-						}
+				if n.temporalTarget != pqTemporalNone {
+					out, coerced, err := appendParquetTemporalEpochString(append(dst, '"'), n, v)
+					if err != nil {
+						return nil, err
+					}
+					if coerced {
 						return append(out, '"'), nil
 					}
 				}
@@ -4839,13 +4877,14 @@ func appendParquetDeclaredLeafJSON(dst []byte, n *parquetNode, v parquet.Value) 
 				dst = appendParquetDecimalInt64(dst, i64, n.decScale)
 				return append(dst, '"'), nil
 			default:
-				if n.temporalTarget == pqTemporalTimestamp && (n.logical == pqLogNone || n.logical == pqLogSignedInt) {
-					dst = append(dst, '"')
-					out, okFmt := appendParquetEpochSecTimestampUTC(dst, i64)
-					if !okFmt {
-						return nil, fmt.Errorf("column %q epoch second %d out of range [0000-01-01 00:00:00, 9999-12-31 23:59:59]", n.fullPath, i64)
+				if n.temporalTarget != pqTemporalNone {
+					out, coerced, err := appendParquetTemporalEpochString(append(dst, '"'), n, v)
+					if err != nil {
+						return nil, err
 					}
-					return append(out, '"'), nil
+					if coerced {
+						return append(out, '"'), nil
+					}
 				}
 				return nil, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
@@ -5003,6 +5042,11 @@ func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value)
 		case pqLogUnsignedInt:
 			return strconv.AppendUint(dst, uint64(uint32(i32)), 10)
 		default:
+			if n.temporalTarget != pqTemporalNone {
+				if out, coerced, err := appendParquetTemporalEpochString(dst, n, v); err == nil && coerced {
+					return out
+				}
+			}
 			return strconv.AppendInt(dst, int64(i32), 10)
 		}
 	case parquet.Int64:
@@ -5017,6 +5061,11 @@ func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value)
 		case pqLogUnsignedInt:
 			return strconv.AppendUint(dst, v.Uint64(), 10)
 		default:
+			if n.temporalTarget != pqTemporalNone {
+				if out, coerced, err := appendParquetTemporalEpochString(dst, n, v); err == nil && coerced {
+					return out
+				}
+			}
 			return strconv.AppendInt(dst, i64, 10)
 		}
 	case parquet.Int96:

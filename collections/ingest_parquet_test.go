@@ -4125,3 +4125,123 @@ func TestIngestFiles_ParquetEpochIntCoercionForTemporalColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestFiles_ParquetRowSchemaEpochIntCoercion(t *testing.T) {
+	type epochRowWithID struct {
+		ID           string `parquet:"_id"`
+		EventTime    int64  `parquet:"EventTime"`
+		EventDate    int32  `parquet:"EventDate"`
+		EventDateU16 uint16 `parquet:"EventDateU16"`
+		NullableTime *int64 `parquet:"NullableTime,optional"`
+		PlainText    int64  `parquet:"PlainText"`
+	}
+
+	ts1 := int64(1374019200) // 2013-07-17 00:00:00 UTC
+	ts2 := int64(1374067845) // 2013-07-17 13:30:45 UTC
+	rows := []epochRowWithID{
+		{
+			ID:           "r0",
+			EventTime:    ts1,
+			EventDate:    15903, // 2013-07-17
+			EventDateU16: 32768, // 2059-09-19
+			NullableTime: &ts2,
+			PlainText:    42,
+		},
+		{
+			ID:           "r1",
+			EventTime:    -62167219200, // 0000-01-01 00:00:00 UTC
+			EventDate:    2932896,      // 9999-12-31
+			EventDateU16: 40000,        // 2079-07-08
+			NullableTime: nil,
+			PlainText:    99,
+		},
+	}
+
+	pqPath := filepath.Join(t.TempDir(), "row_schema_epoch.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	rowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "EventTime", Type: RowColString, DeclaredType: "TIMESTAMP"},
+			{Name: "EventDate", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "EventDateU16", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "NullableTime", Type: RowColString, DeclaredType: "TIMESTAMPTZ", Nullable: true},
+			{Name: "PlainText", Type: RowColString, DeclaredType: "TEXT"},
+		},
+	}
+
+	mgr := ingestFilesOpenTestManager(t)
+	colOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: rowSchema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "hits_row_epoch", colOpts)
+
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted = %d, want 2", res.RowsInserted)
+	}
+
+	r0, found, err := col.GetRow([]byte("r0"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r0): found=%v err=%v", found, err)
+	}
+	if r0[0].String != "2013-07-17 00:00:00" {
+		t.Fatalf("r0.EventTime = %q, want %q", r0[0].String, "2013-07-17 00:00:00")
+	}
+	if r0[1].String != "2013-07-17" {
+		t.Fatalf("r0.EventDate = %q, want %q", r0[1].String, "2013-07-17")
+	}
+	if r0[2].String != "2059-09-19" {
+		t.Fatalf("r0.EventDateU16 = %q, want %q", r0[2].String, "2059-09-19")
+	}
+	if r0[3].IsNull || r0[3].String != "2013-07-17 13:30:45" {
+		t.Fatalf("r0.NullableTime = %+v, want %q", r0[3], "2013-07-17 13:30:45")
+	}
+	if r0[4].String != "42" {
+		t.Fatalf("r0.PlainText = %q, want %q (must not coerce plain TEXT)", r0[4].String, "42")
+	}
+
+	r1, found, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r1): found=%v err=%v", found, err)
+	}
+	if r1[0].String != "0000-01-01 00:00:00" {
+		t.Fatalf("r1.EventTime = %q, want %q", r1[0].String, "0000-01-01 00:00:00")
+	}
+	if r1[1].String != "9999-12-31" {
+		t.Fatalf("r1.EventDate = %q, want %q", r1[1].String, "9999-12-31")
+	}
+	if r1[2].String != "2079-07-08" {
+		t.Fatalf("r1.EventDateU16 = %q, want %q", r1[2].String, "2079-07-08")
+	}
+	if !r1[3].IsNull {
+		t.Fatalf("r1.NullableTime = %+v, want NULL", r1[3])
+	}
+	if r1[4].String != "99" {
+		t.Fatalf("r1.PlainText = %q, want %q", r1[4].String, "99")
+	}
+
+	// Out-of-range epoch seconds must fail closed through IngestFiles.
+	badRows := []epochRowWithID{
+		{ID: "bad", EventTime: 253402300800, EventDate: 0, EventDateU16: 0, PlainText: 1},
+	}
+	badPath := filepath.Join(t.TempDir(), "row_schema_epoch_bad.parquet")
+	if err := parquet.WriteFile(badPath, badRows); err != nil {
+		t.Fatalf("write bad parquet: %v", err)
+	}
+	if _, err := col.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	}); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("out-of-range IngestFiles err = %v, want out of range", err)
+	}
+}

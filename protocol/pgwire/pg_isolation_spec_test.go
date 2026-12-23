@@ -140,8 +140,8 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 			},
 			sessions: []string{"s1", "s2"},
 			steps: map[string]isolationStep{
-				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN`},
-				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN`},
+				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
+				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
 				"s1_upd":    {name: "s1_upd", session: "s1", sql: `UPDATE t SET v = 11 WHERE id = '1'`},
 				"s2_upd":    {name: "s2_upd", session: "s2", sql: `UPDATE t SET v = 22 WHERE id = '1'`},
 				"s1_commit": {name: "s1_commit", session: "s1", sql: `COMMIT`},
@@ -162,8 +162,8 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 			},
 			sessions: []string{"s1", "s2"},
 			steps: map[string]isolationStep{
-				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN`},
-				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN`},
+				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
+				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
 				"s1_del":    {name: "s1_del", session: "s1", sql: `DELETE FROM t WHERE id = '1'`},
 				"s2_upd":    {name: "s2_upd", session: "s2", sql: `UPDATE t SET v = 99 WHERE id = '1'`},
 				"s1_commit": {name: "s1_commit", session: "s1", sql: `COMMIT`},
@@ -310,8 +310,8 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 			},
 			sessions: []string{"s1", "s2"},
 			steps: map[string]isolationStep{
-				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN`},
-				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN`},
+				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
+				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ`},
 				"s1_lit":    {name: "s1_lit", session: "s1", sql: `SELECT 1 + 1`, wantScalar: "2"},
 				"s1_upd":    {name: "s1_upd", session: "s1", sql: `UPDATE t SET v = 11 WHERE id = '1'`},
 				"s2_upd":    {name: "s2_upd", session: "s2", sql: `UPDATE t SET v = 22 WHERE id = '1'`},

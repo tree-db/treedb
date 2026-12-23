@@ -981,10 +981,10 @@ func TestPGWire_LiveMVCCTransactions(t *testing.T) {
 	}
 
 	// 4. Live optimistic write-write conflict -> collections.ErrTxnConflict mapped to SQLSTATE 40001.
-	if res := c1.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+	if res := c1.simpleQuery("BEGIN ISOLATION LEVEL REPEATABLE READ"); res.err != nil || res.state != 'T' {
 		t.Fatalf("c1 BEGIN conflict: %+v", res)
 	}
-	if res := c2.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+	if res := c2.simpleQuery("BEGIN ISOLATION LEVEL REPEATABLE READ"); res.err != nil || res.state != 'T' {
 		t.Fatalf("c2 BEGIN conflict: %+v", res)
 	}
 	if res := c1.simpleQuery(`UPDATE accounts SET balance = 111 WHERE _id = 'a1'`); res.err != nil || res.state != 'T' {

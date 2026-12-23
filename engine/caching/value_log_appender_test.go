@@ -447,7 +447,7 @@ func TestCachingValueLogAppenderStripesLanesAndPreservesOrderAfterReopen(t *test
 
 	values := make([][]byte, 32)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, 1024+i)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, (32<<10)+i)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
@@ -626,7 +626,10 @@ func TestCachingValueLogAppenderLaneFailureReturnsNoPointers(t *testing.T) {
 	db.lanes[1].vlog.(*vlogDirtyOrderWriter).appendErr = injected
 	appender := &cachingValueLogAppender{db: db, lane: &db.lanes[0]}
 
-	ptrs, err := appender.AppendValues([][]byte{[]byte("lane-0"), []byte("lane-1")})
+	ptrs, err := appender.AppendValues([][]byte{
+		bytes.Repeat([]byte("0"), valueLogSmallAppendSingleLaneBytes/2),
+		bytes.Repeat([]byte("1"), valueLogSmallAppendSingleLaneBytes/2),
+	})
 	if !errors.Is(err, injected) {
 		t.Fatalf("AppendValues error=%v, want %v", err, injected)
 	}

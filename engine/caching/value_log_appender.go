@@ -146,12 +146,19 @@ func (a *cachingValueLogAppender) appendValuesBounded(startRID uint64, values []
 
 	laneLimit := min(laneCount, maxWorkers)
 	chunks := min(laneLimit, n)
+	smallBatch := !valueLogValuesMeetsBytes(values, valueLogSmallAppendSingleLaneBytes)
+	if smallBatch {
+		chunks = 1
+	}
 
 	baseStart := int((startRID - 1) % uint64(laneCount))
-	if chunks < laneCount && laneCount > 1 {
+	if !smallBatch && chunks < laneCount && laneCount > 1 {
 		baseStart = int((a.nextLaneRR.Add(uint64(chunks)) - uint64(chunks)) % uint64(laneCount))
 	}
-	startLane := a.selectSequentialAppendStartLane(laneCount, baseStart, active)
+	startLane := 0
+	if !smallBatch {
+		startLane = a.selectSequentialAppendStartLane(laneCount, baseStart, active)
+	}
 
 	if chunks == 1 {
 		records := getValueLogRecords(n)
@@ -265,7 +272,7 @@ func (a *cachingValueLogAppender) appendValuesSequential(startRID uint64, values
 			laneCount = len(a.db.lanes)
 		}
 	}
-	if usesHotLaneMap || laneCount <= 1 || len(values) <= 1 {
+	if usesHotLaneMap || laneCount <= 1 || len(values) <= 1 || !valueLogValuesMeetsBytes(values, valueLogSmallAppendSingleLaneBytes) {
 		records := getValueLogRecords(len(values))
 		defer putValueLogRecordsNoClear(records)
 		for i := range values {
@@ -360,7 +367,34 @@ func (a *cachingValueLogAppender) appendValuesSequential(startRID uint64, values
 	return out, nil
 }
 
+const valueLogSmallAppendSingleLaneBytes = 1 << 20 // 1 MiB
+
+func valueLogBatchMeetsBytes(records []valuelog.Record, limit int) bool {
+	total := 0
+	for i := range records {
+		total += len(records[i].Value)
+		if total >= limit {
+			return true
+		}
+	}
+	return false
+}
+
+func valueLogValuesMeetsBytes(values [][]byte, limit int) bool {
+	total := 0
+	for i := range values {
+		total += len(values[i])
+		if total >= limit {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]page.ValuePtr, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
 	nativeLanes := a.db.nativeRootValueLogAppendLanesSnapshot()
 	laneCount := len(nativeLanes)
 	usesHotLaneMap := false
@@ -387,10 +421,21 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 		}
 		return int((rid - 1) % uint64(len(a.db.lanes)))
 	}
-	if laneCount <= 1 || len(records) == 1 {
+	// Route small batches onto a single canonical lane so low-rate workloads
+	// (e.g. trace ingestion) do not fan out 4-8 tiny value-l0-*.log segments
+	// per flush/rotation cycle. Large batches (>= 1 MiB) keep full striping.
+	if laneCount <= 1 || len(records) == 1 || !valueLogBatchMeetsBytes(records, valueLogSmallAppendSingleLaneBytes) {
 		l := a.lane
 		if laneCount > 1 {
-			l = resolveLane(resolveLaneIdx(records[0].RID))
+			if len(nativeLanes) > 0 {
+				l = nativeLanes[0]
+			} else if usesHotLaneMap {
+				l = &a.db.lanes[a.db.valueLogHotLanes[0]]
+			} else if len(records) == 1 {
+				l = resolveLane(resolveLaneIdx(records[0].RID))
+			} else {
+				l = resolveLane(0)
+			}
 		}
 		ptrs, err := a.appendRecordsToLane(l, records)
 		if err != nil {

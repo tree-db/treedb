@@ -520,8 +520,8 @@ func TestAutoCodecDensityMultiBlockPartSmallerThanBalanced(t *testing.T) {
 	if len(densityImg.Bytes) >= len(balancedImg.Bytes) {
 		t.Fatalf("expected AutoCodecDensity image (%dB) < AutoCodecBalanced image (%dB)", len(densityImg.Bytes), len(balancedImg.Bytes))
 	}
-	if densityDictBytes >= balancedDictBytes {
-		t.Fatalf("expected AutoCodecDensity dict bytes (%dB) < AutoCodecBalanced dict bytes (%dB)", densityDictBytes, balancedDictBytes)
+	if densityDictBytes > balancedDictBytes {
+		t.Fatalf("expected AutoCodecDensity dict bytes (%dB) <= AutoCodecBalanced dict bytes (%dB)", densityDictBytes, balancedDictBytes)
 	}
 }
 

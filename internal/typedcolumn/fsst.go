@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -238,17 +239,34 @@ func (t *FSSTTable) EncodeInto(ix *FSSTEncodeIndex, dst, src []byte) []byte {
 // DecodeInto expands FSST-encoded bytes src using t, appending to dst.
 // Returns an error on truncated escape sequences or out-of-range symbol codes.
 func (t *FSSTTable) DecodeInto(dst, src []byte) ([]byte, error) {
+	return t.DecodeIntoBounded(dst, src, math.MaxInt)
+}
+
+// DecodeIntoBounded expands FSST-encoded bytes src using t, appending to dst,
+// and failing closed without exceeding maxBytes appended bytes.
+func (t *FSSTTable) DecodeIntoBounded(dst, src []byte, maxBytes int) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, errors.New("typedcolumn: fsst negative decode budget")
+	}
 	if len(src) == 0 {
 		return dst, nil
 	}
-	// Pre-size conservatively (2x) and leave 8-byte tail slack for word copies.
-	need := len(dst) + len(src)*2 + 8
+	if maxBytes == 0 {
+		return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
+	}
+	// Pre-size conservatively (2x, clamped to maxBytes) and leave 8-byte tail slack.
+	est := len(src) * 2
+	if est > maxBytes {
+		est = maxBytes
+	}
+	need := len(dst) + est + 8
 	if cap(dst) < need {
 		grown := make([]byte, len(dst), need)
 		copy(grown, dst)
 		dst = grown
 	}
 	count := t.Count
+	startLen := len(dst)
 	i := 0
 	for i < len(src) {
 		code := src[i]
@@ -256,6 +274,9 @@ func (t *FSSTTable) DecodeInto(dst, src []byte) ([]byte, error) {
 		if code == FSSTEscape {
 			if i >= len(src) {
 				return nil, errors.New("typedcolumn: fsst truncated escape sequence")
+			}
+			if len(dst)-startLen >= maxBytes {
+				return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
 			}
 			dst = append(dst, src[i])
 			i++
@@ -267,6 +288,9 @@ func (t *FSSTTable) DecodeInto(dst, src []byte) ([]byte, error) {
 		l := int(t.Lens[code])
 		if l == 0 || l > 8 {
 			return nil, fmt.Errorf("typedcolumn: invalid fsst symbol[%d] len=%d", code, l)
+		}
+		if maxBytes-(len(dst)-startLen) < l {
+			return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
 		}
 		dst = append(dst, t.Symbols[code][:l]...)
 	}

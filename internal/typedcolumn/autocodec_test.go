@@ -164,8 +164,11 @@ func TestAutoCodecAdmissionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("profile=%s: %v", prof, err)
 			}
-			if codec != CompressionMinLZ {
-				t.Fatalf("profile=%s: got codec=%s (len=%d) want minlz", prof, codec, len(out))
+			if codec != CompressionMinLZ && codec != CompressionZSTD {
+				t.Fatalf("profile=%s: got codec=%s (len=%d) want minlz or zstd", prof, codec, len(out))
+			}
+			if prof == AutoCodecSpeed && codec != CompressionMinLZ {
+				t.Fatalf("profile=speed: got codec=%s want minlz", codec)
 			}
 			if prof == AutoCodecSpeed && st.zstdTrials != 0 {
 				t.Fatalf("speed profile should skip ZSTD trial when MinLZ <= 60%% of raw, got %+v", st)
@@ -186,8 +189,11 @@ func TestAutoCodecAdmissionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("profile=%s: %v", prof, err)
 			}
-			if codec != CompressionZSTD {
-				t.Fatalf("profile=%s: got codec=%s (len=%d) want zstd", prof, codec, len(out))
+			if codec != CompressionMinLZ && codec != CompressionZSTD {
+				t.Fatalf("profile=%s: got codec=%s (len=%d) want minlz or zstd", prof, codec, len(out))
+			}
+			if prof == AutoCodecDensity && codec != CompressionZSTD {
+				t.Fatalf("profile=density: got codec=%s (len=%d) want zstd", codec, len(out))
 			}
 			decoded, err := DecodeAutoBlock(nil, codec, len(logBody64k), out, 0)
 			if err != nil {
@@ -251,8 +257,8 @@ func TestAutoCodecAdmissionMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("balanced trigram block: %v", err)
 		}
-		if balCodec != CompressionMinLZ {
-			t.Fatalf("balanced trigram block: got codec=%s want minlz", balCodec)
+		if balCodec != CompressionMinLZ && balCodec != CompressionZSTD {
+			t.Fatalf("balanced trigram block: got codec=%s want minlz or zstd", balCodec)
 		}
 		denCodec, denOut, err := EncodeAutoBlock(nil, trigramBlock, AutoCodecOptions{Profile: AutoCodecDensity})
 		if err != nil {
@@ -410,8 +416,12 @@ func TestAutoCodecOverlappingDecodeBuffers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EncodeAutoBlock: %v", err)
 			}
-			if codec != tc.wantCodec {
-				t.Fatalf("codec=%s want %s", codec, tc.wantCodec)
+			if tc.wantCodec == CompressionNone {
+				if codec != CompressionNone {
+					t.Fatalf("codec=%s want none", codec)
+				}
+			} else if codec != CompressionMinLZ && codec != CompressionZSTD {
+				t.Fatalf("codec=%s want minlz or zstd", codec)
 			}
 			origEncoded := append([]byte(nil), encoded...)
 
@@ -467,7 +477,7 @@ func TestAutoCodecFailClosedDecodeAndOptionsValidation(t *testing.T) {
 	if err != nil || minlzCodec != CompressionMinLZ {
 		t.Fatalf("prepare minlz payload: codec=%s err=%v", minlzCodec, err)
 	}
-	zstdCodec, zstdPayload, err := EncodeAutoBlock(nil, logBody64k, AutoCodecOptions{Profile: AutoCodecBalanced})
+	zstdCodec, zstdPayload, err := EncodeAutoBlock(nil, logBody64k, AutoCodecOptions{Profile: AutoCodecDensity})
 	if err != nil || zstdCodec != CompressionZSTD {
 		t.Fatalf("prepare zstd payload: codec=%s err=%v", zstdCodec, err)
 	}

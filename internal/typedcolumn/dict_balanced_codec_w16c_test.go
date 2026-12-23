@@ -754,7 +754,7 @@ func TestW16CFrontCodedCompressedGatingUnit(t *testing.T) {
 		},
 		{
 			name: "balanced_cliff_front_minlz_equal_to_dense_zstd", denseRawLen: 10 << 20, denseStoredLen: 3662822, denseCodec: CompressionZSTD,
-			frontStoredLen: 3662822, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
+			frontStoredLen: 3662822, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
 		{
 			name: "balanced_cliff_front_minlz_strictly_smaller_and_faster", denseRawLen: 10 << 20, denseStoredLen: 3662822, denseCodec: CompressionZSTD,
@@ -764,14 +764,14 @@ func TestW16CFrontCodedCompressedGatingUnit(t *testing.T) {
 			name: "balanced_cliff_front_minlz_wins_13pct", denseRawLen: 10 << 20, denseStoredLen: 2240040, denseCodec: CompressionZSTD,
 			frontStoredLen: 1950410, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
-		// AutoCodecBalanced: same-tier Front+ZSTD vs Dense+ZSTD requires >= 12% savings to pay unpack CPU.
+		// AutoCodecBalanced: same-tier Front+ZSTD vs Dense+ZSTD trades savings against unpack CPU.
 		{
 			name: "balanced_zstd_marginal_3pct_stays_dense", denseRawLen: 10 << 20, denseStoredLen: 3809070, denseCodec: CompressionZSTD,
 			frontStoredLen: 3693236, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
 		},
 		{
-			name: "balanced_zstd_marginal_8pct_stays_dense", denseRawLen: 14 << 20, denseStoredLen: 5093809, denseCodec: CompressionZSTD,
-			frontStoredLen: 4695525, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
+			name: "balanced_zstd_7_8pct_uses_front", denseRawLen: 14 << 20, denseStoredLen: 5093809, denseCodec: CompressionZSTD,
+			frontStoredLen: 4695525, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
 		{
 			name: "balanced_zstd_strong_18pct_uses_front", denseRawLen: 10 << 20, denseStoredLen: 2240040, denseCodec: CompressionZSTD,
@@ -796,30 +796,32 @@ func TestW16CFrontCodedCompressedGatingUnit(t *testing.T) {
 			frontStoredLen: 699000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
 		{
-			name: "balanced_small_dict_front_zstd_vs_dense_minlz_15pct_accepted", denseRawLen: 64 << 10, denseStoredLen: 100000, denseCodec: CompressionMinLZ,
-			frontStoredLen: 85000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
+			name: "balanced_small_dict_front_zstd_vs_dense_minlz_37_5pct_accepted", denseRawLen: 64 << 10, denseStoredLen: 40000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 25000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
 		{
 			name: "balanced_large_dict_explicit_override_15pct_accepted", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
 			frontStoredLen: 849000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced, ZSTDExtraSavingsRatio: 0.15}, want: true,
 		},
-		// AutoCodecDensity: >= 3% savings wins.
+		// AutoCodecDensity: continuous utility under GoalStorageDense favors
+		// smaller stored size without an arbitrary 3% cliff.
 		{
-			name: "density_2pct_rejected", denseRawLen: 10 << 20, denseStoredLen: 1000000, denseCodec: CompressionZSTD,
-			frontStoredLen: 980000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecDensity}, want: false,
+			name: "density_2pct_accepted", denseRawLen: 10 << 20, denseStoredLen: 1000000, denseCodec: CompressionZSTD,
+			frontStoredLen: 980000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecDensity}, want: true,
 		},
 		{
 			name: "density_4pct_accepted", denseRawLen: 10 << 20, denseStoredLen: 3665657, denseCodec: CompressionZSTD,
 			frontStoredLen: 3530844, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecDensity}, want: true,
 		},
-		// AutoCodecSpeed: allows Front+MinLZ over Dense+ZSTD when ZSTD saves < 25%, rejects F+MinLZ > D+MinLZ.
+		// AutoCodecSpeed: GoalWriteSpeed excludes slow ZSTD under MinEncodeMBps=200,
+		// so eligible Front+MinLZ wins without a hardcoded SkipZSTDWhenMinLZRatioLE cliff.
 		{
 			name: "speed_front_minlz_over_dense_zstd_20pct_gap_accepted", denseRawLen: 10 << 20, denseStoredLen: 2809366, denseCodec: CompressionZSTD,
 			frontStoredLen: 3388430, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecSpeed}, want: true,
 		},
 		{
-			name: "speed_front_minlz_over_dense_zstd_30pct_gap_rejected", denseRawLen: 10 << 20, denseStoredLen: 2000000, denseCodec: CompressionZSTD,
-			frontStoredLen: 3000000, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecSpeed}, want: false,
+			name: "speed_front_minlz_over_dense_zstd_50pct_larger_accepted", denseRawLen: 10 << 20, denseStoredLen: 2000000, denseCodec: CompressionZSTD,
+			frontStoredLen: 3000000, frontCodec: CompressionMinLZ, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecSpeed}, want: true,
 		},
 		{
 			name: "speed_front_minlz_regresses_vs_dense_minlz", denseRawLen: 4 << 20, denseStoredLen: 1774955, denseCodec: CompressionMinLZ,

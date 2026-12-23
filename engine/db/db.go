@@ -3715,6 +3715,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		db.storeID = expectedStoreID
 	}
 	db.seedEntryRevisionFloor()
+	db.reconcileValueLogSegmentLedgerOnOpen(gen)
 
 	// Typed replay can build several roots in one original publication group.
 	// DATA WAL replay and original PRIMARY capsules use the same coordinator

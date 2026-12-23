@@ -197,6 +197,123 @@ func TestValueLogSegmentLedger_StagingAndRecoverableHorizon(t *testing.T) {
 	}
 }
 
+func TestValueLogSegmentLedger_StagedLimitInvalidatesAfterCollapse(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        100,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	l := newValueLogSegmentLedger()
+	totals := make(map[uint32]valueLogSegmentTotals, valueLogSegmentLedgerMaxStagedTotal+2)
+	for i := uint32(1); i <= valueLogSegmentLedgerMaxStagedTotal+2; i++ {
+		fid, err := valuelog.EncodeFileID(0, i)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", i, err)
+		}
+		totals[fid] = valueLogSegmentTotals{liveRefs: 1, liveBytes: 10, liveRecords: 1}
+	}
+	l.seed(basis, totals, true)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := uint32(1); i <= valueLogSegmentLedgerMaxStagedTotal; i++ {
+		fid, _ := valuelog.EncodeFileID(0, i)
+		if !l.stageRetirementLocked(99, fid, 1, 10) {
+			t.Fatalf("stageRetirementLocked unexpectedly invalidated at %d distinct segments", i)
+		}
+	}
+	// Adding one more distinct segment forces collapse, which still leaves > limit.
+	extraFID, _ := valuelog.EncodeFileID(0, valueLogSegmentLedgerMaxStagedTotal+1)
+	if l.stageRetirementLocked(99, extraFID, 1, 10) {
+		t.Fatal("expected stageRetirementLocked to return false when collapsed staged exceeds limit")
+	}
+	if l.valid || len(l.staged) != 0 {
+		t.Fatalf("expected ledger invalidated after overflow, got valid=%v staged=%d", l.valid, len(l.staged))
+	}
+}
+
+func TestValueLogSegmentLedger_OpenRejectsAbandonedHistorySidecar(t *testing.T) {
+	dir := t.TempDir()
+	openDB := func() (*DB, *rewriteWriter) {
+		d, err := Open(Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		ll := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		ll.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(ll)
+		return d, ll
+	}
+
+	d, ll := openDB()
+	if err := d.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	snap := d.AcquireSnapshot()
+	curBasis, ok := captureValueLogSegmentLedgerBasis(snap)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis failed")
+	}
+	closeNoErr(t, ll)
+	closeNoErr(t, d)
+
+	// Plant a valid sidecar from an abandoned future commit (commitSeq+1)
+	// carrying a sentinel segment ID.
+	abandoned := curBasis
+	abandoned.commitSeq++
+	sentinelFID, _ := valuelog.EncodeFileID(0, 999)
+	blob, ok := encodeValueLogSegmentLedger(abandoned, abandoned.commitSeq, true, map[uint32]valueLogSegmentTotals{
+		sentinelFID: {liveRefs: 7, liveBytes: 700, liveRecords: 7},
+	}, nil)
+	if !ok {
+		t.Fatal("encodeValueLogSegmentLedger failed")
+	}
+	ledgerPath := filepath.Join(dir, valueLogSegmentLedgerFileName)
+	if err := os.WriteFile(ledgerPath, blob, 0o600); err != nil {
+		t.Fatalf("WriteFile abandoned ledger: %v", err)
+	}
+
+	// Reopen at recovered commitSeq: Open must remove the abandoned sidecar
+	// immediately before any new commit can reach commitSeq+1.
+	d, ll = openDB()
+	defer closeNoErr(t, d)
+	defer closeNoErr(t, ll)
+	if _, err := os.Stat(ledgerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected Open to remove abandoned history ledger %s, err=%v", ledgerPath, err)
+	}
+	if err := d.Set([]byte("k2"), []byte("v2")); err != nil {
+		t.Fatalf("Set k2: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint k2: %v", err)
+	}
+	snap = d.AcquireSnapshot()
+	nextBasis, ok := captureValueLogSegmentLedgerBasis(snap)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis after k2 failed")
+	}
+	if refs, hit := d.valueLogSegmentLedger().lookupReferencedSet(d, nextBasis); hit {
+		if _, leaked := refs[sentinelFID]; leaked {
+			t.Fatalf("abandoned ledger sentinel segment %d leaked after reopen!", sentinelFID)
+		}
+	}
+}
+
 func TestValueLogSegmentLedger_PersistenceVersionGuardAndNoLogWrites(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(Options{
@@ -617,6 +734,16 @@ func TestValueLogSegmentLedger_OuterLeafDBMatchesFullAuditAcrossChurnDropReopenA
 		t.Fatalf("expected 0 page/outer-leaf reads after clean reopen, got pages=%d outer=%d", pagesVisited.Load(), outerReads.Load())
 	}
 	assertMatchesFullScan(t, d, "after-clean-reopen", true)
+
+	// Reopened ledger must have restored the live process-local indexID so
+	// subsequent commits advance incrementally instead of invalidating.
+	if err := d.Set([]byte("post-reopen-key"), []byte("post-reopen-val")); err != nil {
+		t.Fatalf("Set after clean reopen: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after clean reopen write: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-clean-reopen-write", true)
 
 	// Simulated unclean crash recovery: corrupt vlog_seg_ledger.meta and reopen.
 	closeNoErr(t, ll)

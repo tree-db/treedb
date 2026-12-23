@@ -261,6 +261,9 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	if !basis.matchesPersisted(expected) {
 		return
 	}
+	// Restore the current process's live indexID now that commit/roots and
+	// physical file identities matched.
+	basis.incarnation = expected.incarnation
 	l.basis = basis
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.liveBytesValid = liveBytesValid
@@ -269,6 +272,39 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	l.valid = true
 	l.dirty = false
 	l.version++
+}
+
+// reconcileValueLogSegmentLedgerOnOpen validates any persisted sidecar against
+// the recovered durable frontier before WAL replay or new commits can run.
+// Stale or corrupt sidecars are removed immediately so a new commit history
+// reusing an abandoned commitSeq/root pair cannot resurrect an old ledger.
+func (db *DB) reconcileValueLogSegmentLedgerOnOpen(gen *indexGen) {
+	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog || gen == nil {
+		return
+	}
+	l := db.valueLogSegmentLedger()
+	if l == nil {
+		return
+	}
+	basis, ok := captureValueLogSegmentLedgerBasisForIdx(gen, db.meta.CommitSeq, db.meta.UserRootPageID, db.meta.SystemRootPageID)
+	if !ok {
+		if path := db.valueLogSegmentLedgerPath(); path != "" {
+			_ = os.Remove(path)
+		}
+		l.mu.Lock()
+		l.loadAttempted = true
+		l.mu.Unlock()
+		return
+	}
+	l.ensureLoaded(db, basis)
+	l.mu.RLock()
+	valid := l.valid
+	l.mu.RUnlock()
+	if !valid {
+		if path := db.valueLogSegmentLedgerPath(); path != "" {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 func (l *valueLogSegmentLedger) resetInvalidLocked() {
@@ -505,9 +541,9 @@ func (l *valueLogSegmentLedger) drainStagedBeforeLocked(oldestRecoverable uint64
 	}
 }
 
-func (l *valueLogSegmentLedger) stageRetirementLocked(lastReachableCommitSeq uint64, fileID uint32, refs uint64, bytes int64) {
+func (l *valueLogSegmentLedger) stageRetirementLocked(lastReachableCommitSeq uint64, fileID uint32, refs uint64, bytes int64) bool {
 	if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || (refs == 0 && bytes <= 0) {
-		return
+		return true
 	}
 	for i := range l.staged {
 		if l.staged[i].fileID == fileID && l.staged[i].lastReachableCommitSeq == lastReachableCommitSeq {
@@ -519,7 +555,7 @@ func (l *valueLogSegmentLedger) stageRetirementLocked(lastReachableCommitSeq uin
 			if bytes > 0 && bytes <= math.MaxInt64-l.staged[i].bytes {
 				l.staged[i].bytes += bytes
 			}
-			return
+			return true
 		}
 	}
 	l.staged = append(l.staged, valueLogSegmentLedgerStagedRetirement{
@@ -530,7 +566,12 @@ func (l *valueLogSegmentLedger) stageRetirementLocked(lastReachableCommitSeq uin
 	})
 	if len(l.staged) > valueLogSegmentLedgerMaxStagedTotal {
 		l.staged = collapseValueLogSegmentLedgerStaged(l.staged)
+		if len(l.staged) > valueLogSegmentLedgerMaxStagedTotal {
+			l.resetInvalidLocked()
+			return false
+		}
 	}
+	return true
 }
 
 func collapseValueLogSegmentLedgerStaged(staged []valueLogSegmentLedgerStagedRetirement) []valueLogSegmentLedgerStagedRetirement {
@@ -729,7 +770,9 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 		if bd, ok := byteDeltas[fileID]; ok && !bd.hasGrouped && !bd.unknownLen && bd.bytes < 0 {
 			stagedBytes = -bd.bytes
 		}
-		l.stageRetirementLocked(lastReachable, fileID, dec, stagedBytes)
+		if !l.stageRetirementLocked(lastReachable, fileID, dec, stagedBytes) {
+			return
+		}
 		if cur.liveRefs == 0 {
 			delete(l.totals, fileID)
 		} else {
@@ -764,13 +807,6 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			}
 			cur.liveBytes = nextBytes
 			cur.liveRecords = nextRecs
-			l.totals[fileID] = cur
-		}
-	}
-	if !l.liveBytesValid {
-		for fileID, cur := range l.totals {
-			cur.liveBytes = 0
-			cur.liveRecords = 0
 			l.totals[fileID] = cur
 		}
 	}

@@ -327,12 +327,16 @@ type CompactStorageDebt struct {
 	LeafPackBytes                  int64 `json:"leaf_pack_bytes"`
 	LeafGCGenerations              int   `json:"leaf_gc_generations"`
 	LeafGCBytes                    int64 `json:"leaf_gc_bytes"`
+	LeafGenerationStatsKnown       bool  `json:"leaf_generation_stats_known,omitempty"`
+	LeafSealedGenerations          int   `json:"leaf_sealed_generations,omitempty"`
 	ZeroByteValueLogFiles          int   `json:"zero_byte_value_log_files"`
 	RemoteImmutableSkippedSegments int   `json:"remote_immutable_skipped_segments,omitempty"`
 	RemoteImmutableSkippedBytes    int64 `json:"remote_immutable_skipped_bytes,omitempty"`
 
 	IndexVacuumRequired                    bool   `json:"index_vacuum_required"`
 	IndexVacuumReason                      string `json:"index_vacuum_reason"`
+	IndexVacuumActionable                  bool   `json:"index_vacuum_actionable,omitempty"`
+	IndexVacuumSkipReason                  string `json:"index_vacuum_skip_reason,omitempty"`
 	IndexVacuumTotalPages                  uint64 `json:"index_vacuum_total_pages"`
 	IndexVacuumUserPages                   uint64 `json:"index_vacuum_user_pages"`
 	IndexVacuumUserSpan                    uint64 `json:"index_vacuum_user_span"`
@@ -1620,6 +1624,12 @@ func (db *DB) compactStorageIndexVacuumPlanPhase(debt CompactStorageDebt, owner 
 		phase.SkipReason = ErrVacuumUnsupported.Error()
 		return phase
 	}
+	if !debt.IndexVacuumActionable && debt.IndexVacuumSkipReason != "" {
+		// Preserve IndexVacuumRequired for CompactStorageExhaustive callers
+		// while making policy-level non-actionability explicit.
+		phase.Status = CompactStoragePhaseStatusPlanned
+		return phase
+	}
 	phase.Status = CompactStoragePhaseStatusPlanned
 	return phase
 }
@@ -1630,6 +1640,8 @@ func (db *DB) compactStorageIndexVacuumDebtFromReport(opts CompactStorageOptions
 	if !debt.IndexVacuumRequired && opts.Mode != CompactStorageQuick && db.compactStorageIndexChunkSlackReclaimable(opts, report, slotCopies) {
 		debt.IndexVacuumRequired = true
 		debt.IndexVacuumReason = "chunk_slack"
+		debt.IndexVacuumActionable = true
+		debt.IndexVacuumSkipReason = ""
 	}
 	return debt
 }
@@ -2811,6 +2823,7 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		out.consolidateSmallGenerationMinCount = compactStorageFullConsolidateSmallGenMinCount
 		out.consolidateSmallGenerationStandaloneCount = compactStorageFullConsolidateSmallGenStandaloneCount
 		out.RepackCodecUpgradeToZSTD = true
+		out.allowSingleOversize = true
 	}
 	if !out.Force && out.MinExpectedReclaimBytes == 0 && out.MinExpectedReclaimRatioPPM == 0 && out.MinReclaimPerByteCopiedPPM == 0 {
 		out.MinReclaimPerByteCopiedPPM = leafGenerationPackDefaultMinReclaimPerByteCopiedPPM
@@ -3315,6 +3328,44 @@ func populateCompactStorageIndexDebtWithSlotCopies(opts CompactStorageOptions, r
 	debt.IndexVacuumCollectionRootSpanRatioPPM = report.CollectionRootSpanRatioPPM
 
 	expectedPostVacuumPages := compactStorageExpectedPostVacuumPages(report, slotCopies)
+	debt.IndexVacuumActionable = false
+	debt.IndexVacuumSkipReason = ""
+
+	fullReason := "none"
+	switch {
+	case report.UserPages > 0 && report.UserSpanRatioPPM >= compactStorageIndexUserSpanRatioPPM:
+		fullReason = "user"
+	case report.FreelistReclaimableValid &&
+		report.FreelistReclaimablePages >= compactStorageIndexFreelistReclaimablePages &&
+		report.FreelistReclaimableRatioPPM >= compactStorageIndexFreelistReclaimablePPM:
+		fullReason = "freelist"
+	case report.CollectionRootSpanRatioValid &&
+		report.CollectionRootPages >= compactStorageIndexCollectionRootPages &&
+		report.CollectionRootSpanRatioPPM >= compactStorageIndexCollectionRootSpanRatioPPM:
+		fullReason = "collection_roots"
+	case compactStorageWholeFileSlackDebt(report.TotalPages, expectedPostVacuumPages):
+		fullReason = "whole_file_slack"
+	case compactStorageCollectionLeafFillUnderfullDebt(report):
+		fullReason = "collection_leaf_fill"
+	}
+
+	freelistSkipReason := func() string {
+		if !report.FreelistReclaimableValid || report.FreelistReclaimablePages == 0 {
+			return ""
+		}
+		if report.FreelistReclaimablePages < compactStorageIndexFreelistReclaimablePages &&
+			report.FreelistReclaimableRatioPPM >= compactStorageIndexFreelistReclaimablePPM {
+			return "freelist_below_min_pages"
+		}
+		if report.FreelistReclaimablePages >= compactStorageIndexFreelistReclaimablePages &&
+			report.FreelistReclaimableRatioPPM < compactStorageIndexFreelistReclaimablePPM {
+			return "freelist_below_ratio"
+		}
+		if report.FreelistReclaimablePages < compactStorageIndexFreelistReclaimablePages {
+			return "freelist_below_min_pages"
+		}
+		return ""
+	}
 
 	if opts.Mode == CompactStorageExhaustive {
 		switch {
@@ -3336,29 +3387,28 @@ func populateCompactStorageIndexDebtWithSlotCopies(opts CompactStorageOptions, r
 			debt.IndexVacuumRequired = true
 			debt.IndexVacuumReason = "whole_file_slack"
 		}
+		if fullReason != "none" {
+			debt.IndexVacuumActionable = true
+		} else if debt.IndexVacuumRequired {
+			if sr := freelistSkipReason(); sr != "" && debt.IndexVacuumReason == "freelist" {
+				debt.IndexVacuumSkipReason = sr
+			} else {
+				debt.IndexVacuumSkipReason = "exhaustive_only"
+			}
+		} else if sr := freelistSkipReason(); sr != "" {
+			debt.IndexVacuumSkipReason = sr
+		}
 		return
 	}
 
-	switch {
-	case report.UserPages > 0 && report.UserSpanRatioPPM >= compactStorageIndexUserSpanRatioPPM:
+	if fullReason != "none" {
 		debt.IndexVacuumRequired = true
-		debt.IndexVacuumReason = "user"
-	case report.FreelistReclaimableValid &&
-		report.FreelistReclaimablePages >= compactStorageIndexFreelistReclaimablePages &&
-		report.FreelistReclaimableRatioPPM >= compactStorageIndexFreelistReclaimablePPM:
-		debt.IndexVacuumRequired = true
-		debt.IndexVacuumReason = "freelist"
-	case report.CollectionRootSpanRatioValid &&
-		report.CollectionRootPages >= compactStorageIndexCollectionRootPages &&
-		report.CollectionRootSpanRatioPPM >= compactStorageIndexCollectionRootSpanRatioPPM:
-		debt.IndexVacuumRequired = true
-		debt.IndexVacuumReason = "collection_roots"
-	case compactStorageWholeFileSlackDebt(report.TotalPages, expectedPostVacuumPages):
-		debt.IndexVacuumRequired = true
-		debt.IndexVacuumReason = "whole_file_slack"
-	case compactStorageCollectionLeafFillUnderfullDebt(report):
-		debt.IndexVacuumRequired = true
-		debt.IndexVacuumReason = "collection_leaf_fill"
+		debt.IndexVacuumReason = fullReason
+		debt.IndexVacuumActionable = true
+		return
+	}
+	if sr := freelistSkipReason(); sr != "" {
+		debt.IndexVacuumSkipReason = sr
 	}
 }
 
@@ -3368,6 +3418,8 @@ func mergeCompactStorageIndexDebt(dst *CompactStorageDebt, src CompactStorageDeb
 	}
 	dst.IndexVacuumRequired = src.IndexVacuumRequired
 	dst.IndexVacuumReason = src.IndexVacuumReason
+	dst.IndexVacuumActionable = src.IndexVacuumActionable
+	dst.IndexVacuumSkipReason = src.IndexVacuumSkipReason
 	dst.IndexVacuumTotalPages = src.IndexVacuumTotalPages
 	dst.IndexVacuumUserPages = src.IndexVacuumUserPages
 	dst.IndexVacuumUserSpan = src.IndexVacuumUserSpan
@@ -3383,6 +3435,8 @@ func compactStorageApplyLeafGenerationIndexDebt(debt *CompactStorageDebt, leafGC
 	if !debt.IndexVacuumRequired && leafGC.GenerationsRetiring > 0 {
 		debt.IndexVacuumRequired = true
 		debt.IndexVacuumReason = "leaf_generation"
+		debt.IndexVacuumActionable = true
+		debt.IndexVacuumSkipReason = ""
 	}
 }
 

@@ -71,15 +71,22 @@ type CandidateID struct {
 	Codec     valuelog.BlockCodec
 	ZSTDLevel ZSTDLevelHint
 	IsDict    bool
+	CodecSlot uint16
 }
 
 // IsRaw reports whether c represents the uncompressed baseline.
 func (c CandidateID) IsRaw() bool {
-	return !c.IsDict && c.Codec == valuelog.BlockCodecNone
+	return c.CodecSlot == 0 && !c.IsDict && c.Codec == valuelog.BlockCodecNone
 }
 
 // Name returns a bounded canonical name for metrics and diagnostics.
 func (c CandidateID) Name() string {
+	if c.CodecSlot != 0 {
+		if d, ok := LookupCodecDescriptor(c); ok && d.Name != "" {
+			return d.Name
+		}
+		return "custom_unknown"
+	}
 	if c.IsRaw() {
 		return "raw"
 	}
@@ -118,6 +125,12 @@ func (c CandidateID) Name() string {
 
 // OrderRank returns the stable deterministic tie-break rank for c.
 func (c CandidateID) OrderRank() int {
+	if c.CodecSlot != 0 {
+		if d, ok := LookupCodecDescriptor(c); ok {
+			return int(d.OrderRank)
+		}
+		return 99
+	}
 	if c.IsRaw() {
 		return 0
 	}
@@ -167,6 +180,8 @@ const (
 	CandidateExcludeDictCodecIllegal
 	CandidateExcludeReadAmpCeiling
 	CandidateExcludeDecodeCeiling
+	CandidateExcludeEncodeCeiling
+	CandidateExcludeStateSize
 	CandidateExcludeIncomparable
 	CandidateExcludeProbeFailed
 	CandidateExcludeIncompressible
@@ -193,6 +208,10 @@ func (r CandidateExclusionReason) String() string {
 		return "read_amp_ceiling"
 	case CandidateExcludeDecodeCeiling:
 		return "decode_ceiling"
+	case CandidateExcludeEncodeCeiling:
+		return "encode_ceiling"
+	case CandidateExcludeStateSize:
+		return "state_size"
 	case CandidateExcludeIncomparable:
 		return "incomparable"
 	case CandidateExcludeProbeFailed:
@@ -335,6 +354,8 @@ type CompetitionResult struct {
 // It is a pure comparable value type so lookups allocate zero bytes.
 type CompetitionCacheKey struct {
 	Goal                CompressionGoal
+	BalanceProfile      BalanceProfile
+	CalibrationMode     CalibrationMode
 	Tier                LifecycleTier
 	Stream              StreamClass
 	Durability          DurabilitySensitivity
@@ -354,6 +375,7 @@ type CompetitionCacheKey struct {
 	DisableGenerational bool
 	DisableLeafHotMinLZ bool
 	HotValueLogMinLZ    bool
+	DisableCOWDictLZ4   bool
 }
 
 // BuildCompetitionCacheKey constructs a cache key capturing all invalidation
@@ -380,6 +402,8 @@ func BuildCompetitionCacheKeyWithEpoch(
 	ov := intent.Override
 	return CompetitionCacheKey{
 		Goal:                intent.Goal,
+		BalanceProfile:      intent.BalanceProfile,
+		CalibrationMode:     intent.CalibrationMode,
 		Tier:                intent.Tier,
 		Stream:              stream,
 		Durability:          intent.Durability,
@@ -399,6 +423,7 @@ func BuildCompetitionCacheKeyWithEpoch(
 		DisableGenerational: ov.DisableGenerational,
 		DisableLeafHotMinLZ: ov.DisableLeafHotMinLZ,
 		HotValueLogMinLZ:    ov.HotValueLogMinLZ,
+		DisableCOWDictLZ4:   ov.DisableCOWDictLZ4,
 	}
 }
 
@@ -421,6 +446,7 @@ func CompetitionDecisionEpoch(incompressibleStreak int, cands []CandidateObserva
 		obs := cands[i]
 		h = mix(h, uint64(obs.ID.Codec))
 		h = mix(h, uint64(obs.ID.ZSTDLevel))
+		h = mix(h, uint64(obs.ID.CodecSlot))
 		if obs.ID.IsDict {
 			h = mix(h, 1)
 		}
@@ -559,6 +585,24 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	dec := Resolve(intent, StreamObservation{})
 	if !dec.Enabled {
 		return CandidateExcludePolicyDisallows
+	}
+	// Pluggable custom descriptor path (CodecSlot != 0): legality is governed
+	// entirely by the registered CodecDescriptor.
+	if id.CodecSlot != 0 {
+		reg := currentCodecRegistry(intent.Registry)
+		desc, ok := reg.Lookup(id)
+		if !ok {
+			return CandidateExcludeUnsupported
+		}
+		caps := StreamCapabilities{
+			DictAvailable:     dictAvailable,
+			DisableCOWDictLZ4: intent.Override.DisableCOWDictLZ4,
+		}
+		return desc.IsEligible(stream, rawBytes, caps)
+	}
+	// Enforce COW dict_lz4 capability gate when explicitly disabled by caller.
+	if id.IsDict && id.Codec == valuelog.BlockCodecLZ4 && intent.Override.DisableCOWDictLZ4 {
+		return CandidateExcludeUnsupported
 	}
 	if stream == StreamLeafVLog && isLeafVLogFastAuto(intent) {
 		if id.IsDict || IsZSTDCodec(id.Codec) {
@@ -907,6 +951,9 @@ func CompeteCandidates(
 	incompressibleStreak int,
 	cands []CandidateObservation,
 ) (CompetitionResult, error) {
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
+	}
 	effObj := resolveCompetitionObjective(intent, obj)
 	effLim := normalizeCompetitionLimits(intent, effObj, lim)
 	holdBytes, probeBytes := Gen0IncompressibleHoldCadence(intent)
@@ -1283,6 +1330,321 @@ func CompeteCandidates(
 	if winner.IsRaw() && !keptIncumbent && compEligible == 0 && excludedCount > 0 {
 		skipReason = "no_valid_probe"
 	}
+	return CompetitionResult{
+		Winner:         winner,
+		WinnerIndex:    bestIdx,
+		Objective:      effObj,
+		NetStoredBytes: bestNet,
+		NetRatio:       bestRatio,
+		Score:          bestScore,
+		KeptIncumbent:  keptIncumbent,
+		EligibleCount:  eligibleCount,
+		ExcludedCount:  excludedCount,
+		SkipReason:     skipReason,
+		Counters: BoundedDecisionCounters{
+			RequestedIntent: requestedIntent,
+			EffectiveIntent: effectiveIntent,
+			WinnerCodec:     winner.Name(),
+			SkipReason:      skipReason,
+		},
+	}, nil
+}
+
+// CompeteCandidatesWithProfile evaluates candidates using the semantic
+// BalanceObjectiveSpec, CodecDescriptor registry, and optional EWMA Calibrator.
+// Allocates zero heap bytes for <= 12 candidates.
+func CompeteCandidatesWithProfile(
+	intent Intent,
+	stream StreamClass,
+	role SectionRole,
+	lim CompetitionLimits,
+	incompressibleStreak int,
+	cands []CandidateObservation,
+) (CompetitionResult, error) {
+	prof, spec := ResolveBalanceObjective(intent, role)
+	effObj := resolveCompetitionObjective(intent, ObjectiveAuto)
+	switch prof {
+	case BalanceFastestPreferSpeed, BalanceReadLatency:
+		effObj = ObjectiveThroughputHot
+	case BalanceBestCompressionBoundedSlow, BalanceReadHeavyFullSection:
+		effObj = ObjectiveNetBytesCold
+	case BalanceBalanced, BalanceBalancedPreferFast:
+		effObj = ObjectiveBalanced
+	}
+
+	effLim := lim
+	if !validPositiveFloat(effLim.MaxReadAmpFactor) {
+		effLim.MaxReadAmpFactor = spec.MaxReadAmpFactor
+	}
+	if effLim.MaxDecodeNsPerByte <= 0 {
+		effLim.MaxDecodeNsPerByte = spec.MaxDecodeNsPerByte
+	}
+	if !validPositiveFloat(effLim.MinCompressibilitySave) || effLim.MinCompressibilitySave >= 1.0 {
+		effLim.MinCompressibilitySave = spec.MinCompressibilitySave
+	}
+	if effLim.HysteresisMargin <= 0 {
+		effLim.HysteresisMargin = spec.HysteresisMargin
+	}
+	effLim = normalizeCompetitionLimits(intent, effObj, effLim)
+	maxEncNsPerB := spec.MaxEncodeNsPerByte()
+
+	holdBytes, probeBytes := Gen0IncompressibleHoldCadence(intent)
+	requestedIntent := prof.String()
+	effectiveIntent := effectiveIntentLabel(stream, effObj)
+
+	// Surface real encode errors immediately.
+	for i := range cands {
+		if cands[i].EncodeErr != nil {
+			return CompetitionResult{}, cands[i].EncodeErr
+		}
+	}
+
+	if prof == BalanceOff || intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		return CompetitionResult{
+			Winner:      CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex: -1,
+			Objective:   effObj,
+			NetRatio:    1.0,
+			SkipReason:  "policy_disabled",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "policy_disabled",
+			},
+		}, nil
+	}
+
+	if incompressibleStreak >= Gen0IncompressibleBypassStreak {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			BypassToOff:   true,
+			HoldoffActive: true,
+			HoldBytes:     holdBytes,
+			ProbeBytes:    probeBytes,
+			SkipReason:    "incompressible_holdoff",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "incompressible_holdoff",
+				HoldoffActive:   true,
+			},
+		}, nil
+	}
+
+	reg := currentCodecRegistry(intent.Registry)
+	var cal *Calibrator
+	if intent.CalibrationMode != CalibrationDeterministicPriors {
+		cal = intent.Calibrator
+	}
+
+	var stackBuf [12]CandidateObservation
+	work := cands
+	if len(cands) <= len(stackBuf) {
+		copy(stackBuf[:len(cands)], cands)
+		work = stackBuf[:len(cands)]
+	}
+
+	effectiveEncDecNsPerByte := func(obs CandidateObservation, desc CodecDescriptor) (encNsPerB, decNsPerB float64) {
+		if intent.CalibrationMode == CalibrationDeterministicPriors || cal == nil {
+			priors := desc.PriorsForBytes(obs.RawBytes)
+			encNsPerB = priors.PriorEncodeNsPerKiB / 1024.0
+			decNsPerB = priors.PriorDecodeNsPerKiB / 1024.0
+			// If caller supplied explicit measured EncodeNs/DecodeNs and no calibrator
+			// is attached in live mode, honor the measured observation for ceiling checks.
+			if intent.CalibrationMode != CalibrationDeterministicPriors && obs.RawBytes > 0 {
+				if obs.EncodeNs > 0 {
+					encNsPerB = float64(obs.EncodeNs) / float64(obs.RawBytes)
+				}
+				if obs.DecodeNs > 0 {
+					decNsPerB = float64(obs.DecodeNs) / float64(obs.RawBytes)
+				}
+			}
+			return encNsPerB, decNsPerB
+		}
+		encKiB, decKiB := cal.EffectiveCostsWithRegistry(reg, obs.ID, obs.RawBytes)
+		return encKiB / 1024.0, decKiB / 1024.0
+	}
+
+	// Determine common baseline raw bytes.
+	var (
+		hasBaseline bool
+		baselineRaw int64
+		savingsBase int64
+		hasRawFrame bool
+	)
+	for i := range work {
+		obs := work[i]
+		if obs.EncoderUnsupported || obs.ReaderUnsupported || obs.ProbeFailed || obs.SampleCount == 0 || obs.RawBytes <= 0 {
+			continue
+		}
+		if obs.ID.IsRaw() {
+			if !hasBaseline {
+				hasBaseline = true
+				baselineRaw = obs.RawBytes
+			}
+			net := obs.NetStoredBytes()
+			if net > 0 && (!hasRawFrame || net < savingsBase) {
+				hasRawFrame = true
+				savingsBase = net
+			}
+		} else if !hasBaseline {
+			hasBaseline = true
+			baselineRaw = obs.RawBytes
+		}
+	}
+	if !hasRawFrame {
+		savingsBase = baselineRaw
+	}
+
+	var (
+		eligibleCount int
+		excludedCount int
+		bestIdx       = -1
+		bestScore     = math.Inf(-1)
+		bestNet       int64
+		bestRatio     = 1.0
+		incumbentIdx  = -1
+		incScore      = math.Inf(-1)
+		incNet        int64
+		incRatio      = 1.0
+	)
+
+	for i := range work {
+		obs := work[i]
+		if obs.EncoderUnsupported || obs.ReaderUnsupported || obs.ProbeFailed || obs.SampleCount == 0 || obs.RawBytes <= 0 {
+			excludedCount++
+			continue
+		}
+		if baselineRaw > 0 && obs.RawBytes != baselineRaw {
+			excludedCount++
+			continue
+		}
+		if obs.ID.IsRaw() {
+			if obs.StoredPayloadBytes < obs.RawBytes {
+				excludedCount++
+				continue
+			}
+		} else if obs.StoredPayloadBytes <= 0 {
+			excludedCount++
+			continue
+		}
+		if reason := IsCandidateLegalForStream(intent, stream, obs.ID, obs.RawBytes, obs.DictAvailable); reason != CandidateExcludeNone {
+			excludedCount++
+			continue
+		}
+		desc, ok := reg.Lookup(obs.ID)
+		if !ok {
+			excludedCount++
+			continue
+		}
+		encNsPerB, decNsPerB := effectiveEncDecNsPerByte(obs, desc)
+		if !obs.ID.IsRaw() {
+			readAmp := obs.ReadAmpFactor
+			if readAmp <= 0 {
+				readAmp = 1.0
+			}
+			if readAmp > effLim.MaxReadAmpFactor {
+				excludedCount++
+				continue
+			}
+			if effLim.MaxDecodeNsPerByte > 0 && decNsPerB > effLim.MaxDecodeNsPerByte {
+				excludedCount++
+				continue
+			}
+			if maxEncNsPerB > 0 && encNsPerB > maxEncNsPerB {
+				excludedCount++
+				continue
+			}
+			if spec.MaxEncoderStateBytes > 0 && desc.EncoderStateBytes > spec.MaxEncoderStateBytes {
+				excludedCount++
+				continue
+			}
+		}
+		eligibleCount++
+		net := obs.NetStoredBytes()
+		ratio := float64(net) / float64(savingsBase)
+		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+			continue
+		}
+
+		// Continuous physical linear utility (higher is better).
+		encPenalty := spec.EncodeTimeWeight * (encNsPerB / objectiveCPURefNsPerByte)
+		decPenalty := spec.DecodeTimeWeight * spec.ExpectedDecodeMultiplier * (decNsPerB / objectiveCPURefNsPerByte)
+		memPenalty := spec.WorkingSetMemoryWeight * (float64(desc.EncoderStateBytes) / objectiveMemRefBytes)
+		score := -(spec.SavedBytesWeight*ratio + encPenalty + decPenalty + memPenalty)
+
+		if obs.IsIncumbent && incumbentIdx < 0 {
+			incumbentIdx = i
+			incScore = score
+			incNet = net
+			incRatio = ratio
+		}
+		if bestIdx < 0 || score > bestScore+promotionRatioEpsilon ||
+			(math.Abs(score-bestScore) <= promotionRatioEpsilon && candidateTieLess(obs, work[bestIdx])) {
+			bestIdx = i
+			bestScore = score
+			bestNet = net
+			bestRatio = ratio
+		}
+	}
+
+	if eligibleCount == 0 {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			EligibleCount: 0,
+			ExcludedCount: excludedCount,
+			SkipReason:    "no_valid_probe",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "no_valid_probe",
+			},
+		}, nil
+	}
+
+	if bestIdx < 0 {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			EligibleCount: eligibleCount,
+			ExcludedCount: excludedCount,
+			SkipReason:    "no_beneficial_candidate",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "no_beneficial_candidate",
+			},
+		}, nil
+	}
+
+	keptIncumbent := false
+	skipReason := "none"
+	if incumbentIdx >= 0 && incumbentIdx != bestIdx {
+		diff := bestScore - incScore
+		margin := effLim.HysteresisMargin
+		if diff <= margin+promotionRatioEpsilon {
+			bestIdx = incumbentIdx
+			bestScore = incScore
+			bestNet = incNet
+			bestRatio = incRatio
+			keptIncumbent = true
+			skipReason = "within_hysteresis"
+		}
+	}
+
+	winner := work[bestIdx].ID
 	return CompetitionResult{
 		Winner:         winner,
 		WinnerIndex:    bestIdx,

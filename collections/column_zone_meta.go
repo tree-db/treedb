@@ -17,10 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/pierrec/lz4/v4"
-	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
-	"github.com/tree-db/minlz"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -1313,63 +1310,14 @@ func extractColumnPartStringDictMinMax(
 		return scanColumnMetaDictBytes(payload, sec.Encoding, wantIdx, out, ws)
 	case typedcolumn.CompressionZSTD:
 		return scanColumnMetaDictZSTDStream(payload, rawBytes, sec.Encoding, wantIdx, out, ws)
-	case typedcolumn.CompressionMinLZ:
-		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
-		if err != nil {
-			return fmt.Errorf("dictionaries minlz decoded length: %w", err)
-		}
-		if !isMLZ {
-			return fmt.Errorf("dictionaries minlz payload is not valid minlz")
-		}
-		if decodedLen != rawBytes {
-			return fmt.Errorf("dictionaries minlz decoded length=%d want=%d", decodedLen, rawBytes)
-		}
+	case typedcolumn.CompressionMinLZ, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4:
 		dst := ws.allocDictScratch(rawBytes)
-		decoded, err := minlz.Decode(dst, payload)
+		decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, sec.Compression, rawBytes, payload, columnMetaMaxDictSectionRawBytes)
 		if err != nil {
 			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries minlz decode: %w", err)
-		}
-		if len(decoded) != rawBytes {
-			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries minlz decoded length=%d want=%d", len(decoded), rawBytes)
+			return fmt.Errorf("dictionaries %s decode: %w", sec.Compression, err)
 		}
 		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out, nil)
-		ws.trimDictScratch()
-		return err
-	case typedcolumn.CompressionSnappy:
-		decodedLen, err := s2.DecodedLen(payload)
-		if err != nil {
-			return fmt.Errorf("dictionaries snappy decoded length: %w", err)
-		}
-		if decodedLen != rawBytes {
-			return fmt.Errorf("dictionaries snappy decoded length=%d want=%d", decodedLen, rawBytes)
-		}
-		dst := ws.allocDictScratch(rawBytes)
-		decoded, err := s2.Decode(dst, payload)
-		if err != nil {
-			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries snappy decode: %w", err)
-		}
-		if len(decoded) != rawBytes {
-			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries snappy decoded length=%d want=%d", len(decoded), rawBytes)
-		}
-		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out, nil)
-		ws.trimDictScratch()
-		return err
-	case typedcolumn.CompressionLZ4:
-		dst := ws.allocDictScratch(rawBytes)
-		n, err := lz4.UncompressBlock(payload, dst)
-		if err != nil {
-			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries lz4 decode: %w", err)
-		}
-		if n != rawBytes {
-			ws.trimDictScratch()
-			return fmt.Errorf("dictionaries lz4 decoded length=%d want=%d", n, rawBytes)
-		}
-		err = scanColumnMetaDictBytes(dst[:n], sec.Encoding, wantIdx, out, nil)
 		ws.trimDictScratch()
 		return err
 	default:
@@ -1877,79 +1825,23 @@ func decompressColumnMetaDictV2Block(
 	rawLen int,
 	ws *columnMetaWorkerScratch,
 ) ([]byte, error) {
-	switch codec {
-	case typedcolumn.CompressionNone:
-		if len(payload) != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q bytes=%d want raw bytes=%d", name, len(payload), rawLen)
-		}
-		return payload, nil
-	case typedcolumn.CompressionZSTD:
-		if ws.zstdState == nil {
-			st, err := getColumnMetaZSTDStreamState()
-			if err != nil {
-				return nil, fmt.Errorf("indexed dictionary %q zstd reader: %w", name, err)
-			}
-			ws.zstdState = st
-		}
-		dst := ws.allocDictScratch(rawLen + zstdDecodeFastSlack)
-		decoded, err := ws.zstdState.dec.DecodeAll(payload, dst[:0])
+	if codec == typedcolumn.CompressionNone {
+		decoded, err := typedcolumn.DecompressSectionPayloadInto(nil, codec, rawLen, payload, columnMetaMaxDictSectionRawBytes)
 		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q zstd decode: %w", name, err)
-		}
-		if len(decoded) != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q zstd decoded length=%d want=%d", name, len(decoded), rawLen)
+			return nil, fmt.Errorf("indexed dictionary %q: %w", name, err)
 		}
 		return decoded, nil
-	case typedcolumn.CompressionMinLZ:
-		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
-		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length: %w", name, err)
-		}
-		if !isMLZ {
-			return nil, fmt.Errorf("indexed dictionary %q minlz payload is not valid minlz", name)
-		}
-		if decodedLen != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length=%d want=%d", name, decodedLen, rawLen)
-		}
-		dst := ws.allocDictScratch(rawLen)
-		decoded, err := minlz.Decode(dst, payload)
-		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q minlz decode: %w", name, err)
-		}
-		if len(decoded) != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length=%d want=%d", name, len(decoded), rawLen)
-		}
-		return decoded, nil
-	case typedcolumn.CompressionSnappy:
-		decodedLen, err := s2.DecodedLen(payload)
-		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length: %w", name, err)
-		}
-		if decodedLen != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length=%d want=%d", name, decodedLen, rawLen)
-		}
-		dst := ws.allocDictScratch(rawLen)
-		decoded, err := s2.Decode(dst, payload)
-		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q snappy decode: %w", name, err)
-		}
-		if len(decoded) != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length=%d want=%d", name, len(decoded), rawLen)
-		}
-		return decoded, nil
-	case typedcolumn.CompressionLZ4:
-		dst := ws.allocDictScratch(rawLen)
-		n, err := lz4.UncompressBlock(payload, dst)
-		if err != nil {
-			return nil, fmt.Errorf("indexed dictionary %q lz4 decode: %w", name, err)
-		}
-		if n != rawLen {
-			return nil, fmt.Errorf("indexed dictionary %q lz4 decoded length=%d want=%d", name, n, rawLen)
-		}
-		return dst[:n], nil
-	default:
-		return nil, fmt.Errorf("indexed dictionary %q compression=%s is unsupported", name, codec)
 	}
+	scratchCap := rawLen
+	if codec == typedcolumn.CompressionZSTD {
+		scratchCap = rawLen + zstdDecodeFastSlack
+	}
+	dst := ws.allocDictScratch(scratchCap)
+	decoded, err := typedcolumn.DecompressSectionPayloadInto(dst, codec, rawLen, payload, columnMetaMaxDictSectionRawBytes)
+	if err != nil {
+		return nil, fmt.Errorf("indexed dictionary %q %s decode: %w", name, codec, err)
+	}
+	return decoded, nil
 }
 
 type columnMetaDictStreamCursor struct {

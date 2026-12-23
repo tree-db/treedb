@@ -41,6 +41,7 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 		FaultPhase:    3 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, func(h *dsttest.Harness) {
+		genStateAcked := h.Sometimes("genstate acked")
 		const dir = "db"
 		const statePath = "db/vlog_gen_state.json"
 
@@ -81,7 +82,7 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 					mu.Lock()
 					lastAckIdx = idx
 					mu.Unlock()
-					h.Mark("genstate acked")
+					genStateAcked()
 					w.Sleep(10 * time.Millisecond)
 				}
 				return

@@ -1111,8 +1111,8 @@ func TestBgStorageMaintain_TextV2PassBudgetYieldsAfterBudgetExhaustedAttempt(t *
 	if err != nil {
 		t.Fatalf("autoMaintainTextV2Pass pass 2: %v", err)
 	}
-	if rewritten2 != 1 || attempted2 != 1 || !budgetHit2 {
-		t.Fatalf("expected pass 2 to rotate to idx_b and yield after 1 attempt: rewritten=%d attempted=%d budgetHit=%v", rewritten2, attempted2, budgetHit2)
+	if rewritten2 != 1 || attempted2 != 1 || budgetHit2 {
+		t.Fatalf("expected pass 2 to rewrite sole eligible idx_b without spurious budgetHit (idx_a backed off): rewritten=%d attempted=%d budgetHit=%v", rewritten2, attempted2, budgetHit2)
 	}
 	stA, err := col.TextIndexStatus("idx_a")
 	if err != nil {

@@ -556,6 +556,16 @@ func walkSelectTableRefs(sel *SelectStmt, outerCTEs, seen map[string]bool, out *
 	if sel.recursive != nil && sel.recursive.term != nil {
 		walkSelectTableRefs(sel.recursive.term, cteScope, seen, out)
 	}
+	for _, rhs := range sel.SetOpQueries() {
+		walkSelectTableRefs(rhs, cteScope, seen, out)
+	}
+	for _, row := range sel.Values {
+		for _, e := range row {
+			walkExprTableRefs(e, cteScope, seen, out)
+		}
+	}
+	walkExprTableRefs(sel.Limit, cteScope, seen, out)
+	walkExprTableRefs(sel.Offset, cteScope, seen, out)
 }
 
 func walkExprTableRefs(e Expr, cteScope, seen map[string]bool, out *[]string) {
@@ -616,6 +626,260 @@ func walkExprTableRefs(e Expr, cteScope, seen map[string]bool, out *[]string) {
 			}
 		}
 	}
+}
+
+// --- RLS guard & safe inheritance ---
+
+type matViewRLSPlan struct {
+	requiresBypass bool
+	policy         collections.RLSPolicy
+}
+
+func requireMatViewRLSBypass(ctx context.Context) error {
+	p, ok := collections.PrincipalFromContext(ctx)
+	if !ok {
+		return collections.ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return collections.ErrRLSDenied
+	}
+	return nil
+}
+
+func matViewFailClosedRLSPolicy(tenantField string) collections.RLSPolicy {
+	return collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: tenantField,
+		FailClosed:  true,
+		ReadPredicate: func(_ context.Context, _ collections.Principal, _ []byte) (bool, error) {
+			return false, nil
+		},
+		WriteCheck: func(_ context.Context, _ collections.Principal, _ []byte) error {
+			return collections.ErrRLSDenied
+		},
+	}
+}
+
+func collectMatViewRLSSources(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	mvCol *collections.Collection,
+	refs []string,
+	searchPath []string,
+	seenViews map[string]bool,
+	seenMVs map[string]bool,
+	rlsSources map[string]collections.RLSPolicy,
+) error {
+	for _, rawName := range refs {
+		if rawName == "" {
+			continue
+		}
+		name := rawName
+		if len(searchPath) > 0 {
+			name, _ = resolveExistingRelation(ctx, mgr, searchPath, rawName)
+		}
+		if mvCol != nil {
+			if rec, ok, err := lookupMatViewInCol(mvCol, name); err != nil {
+				return err
+			} else if ok {
+				if p := mgr.CollectionRLSPolicy(rec.Name); p.Enabled {
+					rlsSources[rec.Name] = p
+				}
+				if !seenMVs[rec.Name] {
+					seenMVs[rec.Name] = true
+					if parsed, pErr := Parse(rec.SQL); pErr == nil {
+						if mvSel, ok := parsed.(*SelectStmt); ok {
+							sp := rec.SearchPath
+							if len(sp) > 0 {
+								if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, sp, mvSel); rErr == nil && resolved != nil {
+									mvSel = resolved
+								}
+							}
+							if err := collectMatViewRLSSources(ctx, mgr, mvCol, collectSelectTableRefs(mvSel), sp, seenViews, seenMVs, rlsSources); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				continue
+			}
+		}
+		if viewSQL, viewSP, isView, vErr := lookupViewWithSearchPath(ctx, mgr, name); vErr == nil && isView {
+			if !seenViews[name] {
+				seenViews[name] = true
+				if parsed, pErr := Parse(viewSQL); pErr == nil {
+					if vSel, ok := parsed.(*SelectStmt); ok {
+						if len(viewSP) > 0 {
+							if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, viewSP, vSel); rErr == nil && resolved != nil {
+								vSel = resolved
+							}
+						}
+						if err := collectMatViewRLSSources(ctx, mgr, mvCol, collectSelectTableRefs(vSel), viewSP, seenViews, seenMVs, rlsSources); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			continue
+		}
+		if p := mgr.CollectionRLSPolicy(name); p.Enabled {
+			rlsSources[name] = p
+		}
+	}
+	return nil
+}
+
+func isSafeDirectTenantProjection(sel *SelectStmt, mvAliases []string, baseTable, tf string) bool {
+	if sel == nil || baseTable == "" || tf == "" {
+		return false
+	}
+	// Require a single direct base-table query without set ops, CTEs, VALUES,
+	// joins, UNNEST, subqueries, or table-valued functions.
+	if len(sel.With) > 0 || len(sel.Values) > 0 || len(sel.SetOpQueries()) > 0 || sel.recursive != nil {
+		return false
+	}
+	if sel.From.Name == "" || sel.From.Name != baseTable || sel.From.Subquery != nil || sel.From.TableFunc != nil || len(sel.From.ColumnAliases) > 0 {
+		return false
+	}
+	if sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 {
+		return false
+	}
+	if len(sel.Select) == 0 {
+		return false
+	}
+	if sel.Having != nil && (exprContainsSubquery(sel.Having) || exprContainsWindow(sel.Having)) {
+		return false
+	}
+	if sel.Where != nil && exprContainsSubquery(sel.Where) {
+		return false
+	}
+	for _, ob := range sel.OrderBy {
+		if exprContainsSubquery(ob.Expr) || exprContainsWindow(ob.Expr) {
+			return false
+		}
+	}
+
+	grouped := len(sel.GroupBy) > 0
+	if grouped {
+		tfGrouped := false
+		for _, g := range sel.GroupBy {
+			if col, ok := extractSimpleViewColumnRef(g, sel.From); ok && col == tf {
+				tfGrouped = true
+				break
+			}
+		}
+		if !tfGrouped {
+			return false
+		}
+	}
+
+	hasDirectTenant := false
+	tenantOutCount := 0
+	hasStar := false
+	for i, item := range sel.Select {
+		if item.Star {
+			if len(mvAliases) > 0 || grouped {
+				return false
+			}
+			if item.Expr != nil {
+				q, ok := starQualifier(item)
+				if !ok || !sourceMatchesStarQualifier(q, sel.From.Alias, sel.From.Name) {
+					return false
+				}
+			}
+			hasStar = true
+			hasDirectTenant = true
+			continue
+		}
+		if exprContainsSubquery(item.Expr) || exprContainsWindow(item.Expr) {
+			return false
+		}
+		if !grouped && exprHasAggOrWindow(item.Expr) {
+			return false
+		}
+		srcCol, isSimpleRef := extractSimpleViewColumnRef(item.Expr, sel.From)
+		outName := item.Alias
+		if outName == "" && isSimpleRef {
+			outName = srcCol
+		}
+		if i < len(mvAliases) {
+			outName = mvAliases[i]
+		}
+		if outName == tf {
+			tenantOutCount++
+			if !isSimpleRef || srcCol != tf {
+				return false
+			}
+			hasDirectTenant = true
+		} else if strings.EqualFold(outName, tf) {
+			return false
+		}
+	}
+	if hasStar && tenantOutCount > 0 {
+		return false
+	}
+	return hasDirectTenant && (hasStar || tenantOutCount == 1)
+}
+
+// matViewRLSPlanForQuery determines whether a materialized view query touches
+// any RLS-enabled source (recursing through views, nested materialized views,
+// and set-op branches with search_path resolution).
+//
+// Note: SetCollectionRLSPolicy is currently in-memory on CollectionManager;
+// persisting MV RLS policies across DB reopen is out of scope here.
+func matViewRLSPlanForQuery(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	mvAliases []string,
+	searchPath []string,
+	selfMVName string,
+) (matViewRLSPlan, error) {
+	if mgr == nil || sel == nil {
+		return matViewRLSPlan{}, nil
+	}
+	mvCol, err := mgr.OpenCollection(reservedMatViewsCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			mvCol = nil
+		} else {
+			return matViewRLSPlan{}, err
+		}
+	}
+	seenMVs := make(map[string]bool)
+	if selfMVName != "" {
+		seenMVs[selfMVName] = true
+	}
+	rlsSources := make(map[string]collections.RLSPolicy)
+	if err := collectMatViewRLSSources(ctx, mgr, mvCol, collectSelectTableRefs(sel), searchPath, make(map[string]bool), seenMVs, rlsSources); err != nil {
+		return matViewRLSPlan{}, err
+	}
+	if len(rlsSources) == 0 {
+		return matViewRLSPlan{}, nil
+	}
+	if len(rlsSources) == 1 {
+		for baseName, srcPolicy := range rlsSources {
+			// collections.RLSPolicy only has ReadPredicate (no ReadFilter field).
+			tf := srcPolicy.EffectiveTenantField()
+			if srcPolicy.ReadPredicate == nil && isSafeDirectTenantProjection(sel, mvAliases, baseName, tf) {
+				return matViewRLSPlan{
+					requiresBypass: true,
+					policy: collections.RLSPolicy{
+						Enabled:     true,
+						TenantField: tf,
+					},
+				}, nil
+			}
+			return matViewRLSPlan{
+				requiresBypass: true,
+				policy:         matViewFailClosedRLSPolicy(tf),
+			}, nil
+		}
+	}
+	return matViewRLSPlan{
+		requiresBypass: true,
+		policy:         matViewFailClosedRLSPolicy(collections.DefaultRLSTenantField),
+	}, nil
 }
 
 // --- Execution ---
@@ -760,11 +1024,34 @@ func ExecCreateMaterializedView(ctx context.Context, mgr *collections.Collection
 		return 0, matViewErr(matViewSQLStateDuplicateTable, "relation %q already exists", stmt.Name)
 	}
 
-	m, err := materializeMatViewQuery(ctx, mgr, stmt.Query, stmt.Columns, stmt.Name, stmt.WithNoData, qOpts)
+	rlsQuery := stmt.Query
+	if expanded, expErr := expandUserFunctionsInStmt(ctx, mgr, rlsQuery); expErr != nil {
+		return 0, expErr
+	} else if expSel, ok := expanded.(*SelectStmt); ok {
+		rlsQuery = expSel
+	}
+	if len(stmt.SearchPath) > 0 {
+		if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, stmt.SearchPath, rlsQuery); rErr != nil {
+			return 0, rErr
+		} else if resolved != nil {
+			rlsQuery = resolved
+		}
+	}
+	rlsPlan, err := matViewRLSPlanForQuery(ctx, mgr, rlsQuery, stmt.Columns, stmt.SearchPath, "")
 	if err != nil {
 		return 0, err
 	}
-	createStmt, err := buildMatViewBackingCreateStmt(stmt.Name, m, stmt.Query)
+	if rlsPlan.requiresBypass {
+		if err := requireMatViewRLSBypass(ctx); err != nil {
+			return 0, err
+		}
+	}
+
+	m, err := materializeMatViewQuery(ctx, mgr, rlsQuery, stmt.Columns, stmt.Name, stmt.WithNoData, qOpts)
+	if err != nil {
+		return 0, err
+	}
+	createStmt, err := buildMatViewBackingCreateStmt(stmt.Name, m, rlsQuery)
 	if err != nil {
 		return 0, err
 	}
@@ -784,23 +1071,77 @@ func ExecCreateMaterializedView(ctx context.Context, mgr *collections.Collection
 		return 0, matViewErr(matViewSQLStateDuplicateTable, "relation %q already exists", stmt.Name)
 	}
 
-	var created bool
-	if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, nil, &created, true); err != nil || !created {
-		return 0, err
-	}
 	var inserted int64
-	if !stmt.WithNoData && len(m.rows) > 0 {
-		insStmt := &InsertStmt{Table: stmt.Name, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
+	rollbackCreated := func() {
+		if rlsPlan.requiresBypass {
+			mgr.SetCollectionRLSPolicy(stmt.Name, collections.RLSPolicy{})
+		}
+		_, _ = mgr.DropCollection(stmt.Name)
+	}
+	if rlsPlan.requiresBypass && !stmt.WithNoData && len(m.rows) > 0 {
+		// Stage RLS-protected rows in a temporary collection before attaching
+		// the policy on stmt.Name and publishing via RenameCollection so there
+		// is no exposure window and execInsertLocked's non-ctx batch writes
+		// never trip ErrRLSMissingPrincipal/WriteCheck on stmt.Name.
+		var tempName string
+		for attempt := 0; attempt < 32; attempt++ {
+			cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+			tempCreate := createStmt
+			tempCreate.Name = cand
+			var tempCreated bool
+			if cErr := execCreateTableWithCreatedLocked(ctx, mgr, &tempCreate, nil, &tempCreated, true); cErr != nil {
+				return 0, cErr
+			}
+			if tempCreated {
+				tempName = cand
+				break
+			}
+		}
+		if tempName == "" {
+			return 0, fmt.Errorf("treedb/sql: failed to allocate staging collection for CREATE MATERIALIZED VIEW %q", stmt.Name)
+		}
+		published := false
+		defer func() {
+			if !published {
+				_, _ = mgr.DropCollection(tempName)
+			}
+		}()
+		insStmt := &InsertStmt{Table: tempName, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
 		n, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts)
 		if err != nil {
-			_, _ = mgr.DropCollection(stmt.Name)
 			return 0, err
 		}
+		mgr.SetCollectionRLSPolicy(stmt.Name, rlsPlan.policy)
+		if err := mgr.RenameCollection(tempName, stmt.Name, false); err != nil {
+			mgr.SetCollectionRLSPolicy(stmt.Name, collections.RLSPolicy{})
+			if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+				return 0, fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+			}
+			return 0, err
+		}
+		published = true
 		inserted = n
+	} else {
+		var created bool
+		if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, nil, &created, true); err != nil || !created {
+			return 0, err
+		}
+		if rlsPlan.requiresBypass {
+			mgr.SetCollectionRLSPolicy(stmt.Name, rlsPlan.policy)
+		}
+		if !stmt.WithNoData && len(m.rows) > 0 {
+			insStmt := &InsertStmt{Table: stmt.Name, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
+			n, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts)
+			if err != nil {
+				rollbackCreated()
+				return 0, err
+			}
+			inserted = n
+		}
 	}
 	mvCol, err := openOrCreateMatViewsCollection(mgr)
 	if err != nil {
-		_, _ = mgr.DropCollection(stmt.Name)
+		rollbackCreated()
 		return 0, err
 	}
 	rec := persistedMatViewRecord{
@@ -811,7 +1152,7 @@ func ExecCreateMaterializedView(ctx context.Context, mgr *collections.Collection
 		SearchPath: append([]string(nil), stmt.SearchPath...),
 	}
 	if err := putMatViewRecord(mvCol, rec); err != nil {
-		_, _ = mgr.DropCollection(stmt.Name)
+		rollbackCreated()
 		return 0, err
 	}
 	return inserted, nil
@@ -882,6 +1223,37 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 	if stmt.Concurrently && !rec.Populated {
 		return matViewWrapErr(matViewSQLStateFeatureNotSupp, ErrUnsupportedSQL, "CONCURRENTLY cannot be used when the materialized view is not populated")
 	}
+
+	parsed, err := Parse(rec.SQL)
+	if err != nil {
+		return err
+	}
+	sel, ok := parsed.(*SelectStmt)
+	if !ok {
+		return fmt.Errorf("treedb/sql: materialized view %q does not contain a SELECT statement", stmt.Name)
+	}
+	if expanded, expErr := expandUserFunctionsInStmt(ctx, mgr, sel); expErr != nil {
+		return expErr
+	} else if expSel, ok := expanded.(*SelectStmt); ok {
+		sel = expSel
+	}
+	if len(rec.SearchPath) > 0 {
+		if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, rec.SearchPath, sel); rErr != nil {
+			return rErr
+		} else if resolved != nil {
+			sel = resolved
+		}
+	}
+	rlsPlan, err := matViewRLSPlanForQuery(ctx, mgr, sel, rec.Columns, rec.SearchPath, stmt.Name)
+	if err != nil {
+		return err
+	}
+	if rlsPlan.requiresBypass || mgr.CollectionRLSPolicy(stmt.Name).Enabled {
+		if err := requireMatViewRLSBypass(ctx); err != nil {
+			return err
+		}
+	}
+
 	if stmt.WithNoData {
 		unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 		if err != nil {
@@ -892,8 +1264,47 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 		if err != nil {
 			return err
 		}
-		if err := clearMatViewBackingLocked(ctx, col); err != nil {
-			return err
+		if rlsPlan.requiresBypass || mgr.CollectionRLSPolicy(stmt.Name).Enabled {
+			// Replace with an empty staged collection via RenameCollection because
+			// clearMatViewBackingLocked uses non-ctx ScanDocumentIDsFunc/DeleteBatch
+			// which cannot carry the verified AllowBypass principal.
+			var tempName string
+			for attempt := 0; attempt < 32; attempt++ {
+				cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+				tempMeta := col.Meta()
+				tempMeta.Name = cand
+				_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+				if cErr != nil {
+					return cErr
+				}
+				if !existed {
+					tempName = cand
+					break
+				}
+			}
+			if tempName == "" {
+				return fmt.Errorf("treedb/sql: failed to allocate staging collection for REFRESH MATERIALIZED VIEW %q WITH NO DATA", stmt.Name)
+			}
+			published := false
+			defer func() {
+				if !published {
+					_, _ = mgr.DropCollection(tempName)
+				}
+			}()
+			if rlsPlan.requiresBypass {
+				mgr.SetCollectionRLSPolicy(stmt.Name, rlsPlan.policy)
+			}
+			if err := mgr.RenameCollection(tempName, stmt.Name, true); err != nil {
+				if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+					return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+				}
+				return err
+			}
+			published = true
+		} else {
+			if err := clearMatViewBackingLocked(ctx, col); err != nil {
+				return err
+			}
 		}
 		mvCol, err := openOrCreateMatViewsCollection(mgr)
 		if err != nil {
@@ -903,21 +1314,6 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 		return putMatViewRecord(mvCol, rec)
 	}
 
-	parsed, err := Parse(rec.SQL)
-	if err != nil {
-		return err
-	}
-	sel, ok := parsed.(*SelectStmt)
-	if !ok {
-		return fmt.Errorf("treedb/sql: materialized view %q does not contain a SELECT statement", stmt.Name)
-	}
-	if len(rec.SearchPath) > 0 {
-		if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, rec.SearchPath, sel); rErr != nil {
-			return rErr
-		} else if resolved != nil {
-			sel = resolved
-		}
-	}
 	m, err := materializeMatViewQuery(ctx, mgr, sel, rec.Columns, stmt.Name, false, qOpts)
 	if err != nil {
 		return err
@@ -992,6 +1388,9 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 		if _, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts); err != nil {
 			return err
 		}
+	}
+	if rlsPlan.requiresBypass {
+		mgr.SetCollectionRLSPolicy(stmt.Name, rlsPlan.policy)
 	}
 	if err := mgr.RenameCollection(tempName, stmt.Name, true); err != nil {
 		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {

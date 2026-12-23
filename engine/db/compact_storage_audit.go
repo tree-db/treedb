@@ -1040,11 +1040,17 @@ func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts Compac
 		}
 
 		if db.indexOuterLeavesInValueLog && snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
+			for _, gen := range snap.state.LeafGenerations.sourceManifest.Generations {
+				if gen.State == leafGenerationStateSealed {
+					debt.LeafSealedGenerations++
+				}
+			}
 			if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(snap.state); cacheable {
 				if len(basis.rootIDs) > 0 || len(basis.systemRootIDs) > 0 {
 					cacheKey.protectedRoots = leafGenerationProtectedRootsHash(basis.rootIDs, basis.systemRootIDs)
 				}
 				if liveScan, ok := db.loadCachedLeafGenerationLiveStats(cacheKey); ok {
+					debt.LeafGenerationStatsKnown = true
 					metaInput := &compactStorageAuditInput{
 						db:                     db,
 						snap:                   snap,

@@ -90,6 +90,8 @@ type auditSummaryDebt struct {
 	ZeroByteValueLogFiles                  int    `json:"zero_byte_value_log_files"`
 	IndexVacuumRequired                    bool   `json:"index_vacuum_required"`
 	IndexVacuumReason                      string `json:"index_vacuum_reason"`
+	IndexVacuumActionable                  bool   `json:"index_vacuum_actionable,omitempty"`
+	IndexVacuumSkipReason                  string `json:"index_vacuum_skip_reason,omitempty"`
 	IndexVacuumTotalPages                  uint64 `json:"index_vacuum_total_pages"`
 	IndexVacuumUserPages                   uint64 `json:"index_vacuum_user_pages"`
 	IndexVacuumUserSpan                    uint64 `json:"index_vacuum_user_span"`
@@ -530,6 +532,8 @@ func summarizeAuditDebt(debt treedbdb.CompactStorageDebt) auditSummaryDebt {
 		ZeroByteValueLogFiles:                  debt.ZeroByteValueLogFiles,
 		IndexVacuumRequired:                    debt.IndexVacuumRequired,
 		IndexVacuumReason:                      debt.IndexVacuumReason,
+		IndexVacuumActionable:                  debt.IndexVacuumActionable,
+		IndexVacuumSkipReason:                  debt.IndexVacuumSkipReason,
 		IndexVacuumTotalPages:                  debt.IndexVacuumTotalPages,
 		IndexVacuumUserPages:                   debt.IndexVacuumUserPages,
 		IndexVacuumUserSpan:                    debt.IndexVacuumUserSpan,

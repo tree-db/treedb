@@ -460,8 +460,8 @@ func CompeteColumnarCandidates(
 	obj := resolveColumnarCompetitionObjective(intent)
 
 	// Apply transform metadata + large logical dictionary decode amplification
-	// on a fixed stack buffer (zero heap allocations for standard <= 4 choices).
-	var stackBuf [4]CandidateObservation
+	// on a fixed stack buffer (zero heap allocations for standard <= 12 choices).
+	var stackBuf [12]CandidateObservation
 	work := cands
 	if len(cands) <= len(stackBuf) {
 		copy(stackBuf[:len(cands)], cands)

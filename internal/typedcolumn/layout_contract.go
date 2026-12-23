@@ -422,7 +422,7 @@ func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, columnDesc
 	contractDef := column.Definition
 	contractDef.Encoding = sectionEncoding
 	contractDef.Compression = sectionCompression
-	layout := physicalColumnLayoutForContract(logicalType, contractDef)
+	layout := columnPartContractLayoutForBlocks(logicalType, contractDef, column.Blocks)
 	contract := ColumnPartLayoutContractColumn{
 		Name:                columnDesc.Name,
 		LogicalType:         logicalType,
@@ -525,6 +525,47 @@ type columnPartContractLayout struct {
 	streaming         bool
 	stats             bool
 	pruning           bool
+}
+
+func columnPartContractLayoutForBlocks(logicalType string, sectionDef ColumnDefinition, blocks []ColumnBlock) columnPartContractLayout {
+	base := physicalColumnLayoutForContract(logicalType, sectionDef)
+	if len(blocks) == 0 {
+		return base
+	}
+	direct := base.direct
+	streaming := base.streaming
+	stats := base.stats
+	pruning := base.pruning
+	for _, block := range blocks {
+		blockDef := sectionDef
+		blockDef.Encoding = block.Descriptor.Encoding
+		blockDef.Compression = block.Descriptor.Compression
+		bl := physicalColumnLayoutForContract(logicalType, blockDef)
+		if block.Descriptor.Encoding != sectionDef.Encoding || block.Descriptor.Compression != CompressionNone {
+			direct = false
+		} else {
+			direct = direct && bl.direct
+		}
+		blockStreaming := bl.streaming
+		if sectionDef.Encoding == EncodingRawInt64 &&
+			sectionDef.Compression != CompressionNone &&
+			block.Descriptor.Encoding == EncodingRawInt64 &&
+			block.Descriptor.Compression == CompressionNone &&
+			bl.direct {
+			// Preserve legacy StreamingCertified for compressed raw_int64 sections
+			// where an individual block fell back to CompressionNone, while keeping
+			// DirectViewCertified false.
+			blockStreaming = true
+		}
+		streaming = streaming && blockStreaming
+		stats = stats && bl.stats
+		pruning = pruning && bl.pruning
+	}
+	base.direct = direct
+	base.streaming = streaming
+	base.stats = stats
+	base.pruning = pruning
+	return base
 }
 
 func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) columnPartContractLayout {
@@ -673,7 +714,7 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 	expectedDef := column.Definition
 	expectedDef.Encoding = contract.Encoding
 	expectedDef.Compression = contract.Compression
-	expectedLayout := physicalColumnLayoutForContract(contract.LogicalType, expectedDef)
+	expectedLayout := columnPartContractLayoutForBlocks(contract.LogicalType, expectedDef, column.Blocks)
 	if contract.Dictionary && contract.DictionarySection == (ColumnPartLayoutContractSection{}) {
 		expectedLayout.streaming = false
 		expectedLayout.stats = false

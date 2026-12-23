@@ -63,7 +63,7 @@ func TestW7BBoundedWorkerAppenderOrderBalanceAndConcurrencyCap(t *testing.T) {
 				values := make([][]byte, 32)
 				origCopies := make([][]byte, 32)
 				for i := range values {
-					v := bytes.Repeat([]byte{byte(batchIdx*37 + i + 1)}, 512+i)
+					v := bytes.Repeat([]byte{byte(batchIdx*37 + i + 1)}, (32<<10)+i)
 					values[i] = v
 					origCopies[i] = append([]byte(nil), v...)
 				}
@@ -158,8 +158,9 @@ func BenchmarkW7BBoundedWorkerAppender(b *testing.B) {
 
 	appender := &cachingValueLogAppender{db: db, lane: &db.lanes[0]}
 	values := make([][]byte, 64)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, 1024)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, perVal)
 	}
 
 	for _, maxWorkers := range []int{1, 2, 4} {

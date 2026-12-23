@@ -300,9 +300,12 @@ type bgIndexVacuumWorker struct {
 
 	lastFreelistReclaimablePages atomic.Uint64
 	lastFreelistReclaimableRatio atomic.Uint64
+	lastTotalPages               atomic.Uint64
 	lastCollectionRootPages      atomic.Uint64
 	lastCollectionRootSpanRatio  atomic.Uint64
 	lastDebtReason               atomic.Value // string
+	lastSkipReason               atomic.Value // string
+	lastNoDebtReason             atomic.Value // string
 	lastOnlineVacuum             atomic.Pointer[backenddb.VacuumOnlineStats]
 
 	lastProbeCommitSeq              uint64
@@ -986,6 +989,8 @@ func (w *bgIndexVacuumWorker) runOnceContext(ctx context.Context, db *DB) {
 func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, force bool) error {
 	if w.unsupported.Load() {
 		clearBgIndexVacuumHighDebtReservation(w)
+		w.lastSkipReason.Store("unsupported")
+		w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnsupported)
 		if force {
 			return errVacuumUnsupported
 		}
@@ -996,6 +1001,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	state, ok := db.backend.StateToken()
 	if !ok || db.backend.IsClosing() {
 		clearBgIndexVacuumHighDebtReservation(w)
+		w.lastSkipReason.Store("closing")
 		if force {
 			return ErrClosed
 		}
@@ -1007,6 +1013,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
 		w.bulkIngestSkips.Add(1)
+		w.lastSkipReason.Store("bulk_ingest")
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeBulkIngestSkip)
 		w.finishRun(now, "")
 		return nil
@@ -1019,6 +1026,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		if w.deferredVectorBuildDebt.CompareAndSwap(false, true) {
 			w.deferredVectorBuildDebtSet.Add(1)
 		}
+		w.lastSkipReason.Store("deferred_vector_build")
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeDeferredVectorBuildSkip)
 		w.finishRun(time.Now(), "")
 		return nil
@@ -1034,6 +1042,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 			w.backlogConsecutiveSkips.Store(consecutive)
 			w.backlogSkips.Add(1)
 			w.foregroundConsecutiveSkips.Store(0)
+			w.lastSkipReason.Store("backlog")
 			w.lastOutcome.Store(backgroundIndexVacuumOutcomeBacklogSkip)
 			w.finishRun(now, "")
 			return nil
@@ -1078,6 +1087,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 				clearBgIndexVacuumHighDebtReservation(w)
 				w.foregroundConsecutiveSkips.Store(consecutive + 1)
 				w.foregroundSkips.Add(1)
+				w.lastSkipReason.Store("foreground")
 				w.lastOutcome.Store(backgroundIndexVacuumOutcomeForegroundSkip)
 				w.finishRun(now, "")
 				return nil
@@ -1092,6 +1102,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 
 	if !force && !forcedAfterBacklog && !forcedAfterForeground && w.lastProbeValid && !w.retryProbe && state.CommitSeq == w.lastProbeCommitSeq && !w.freelistDebtChangedSinceLastProbeUsing(loadFreelistSnap) {
 		clearBgIndexVacuumHighDebtReservation(w)
+		w.lastSkipReason.Store("unchanged")
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnchanged)
 		w.finishRun(now, "")
 		return nil
@@ -1100,6 +1111,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	if !force {
 		if !tryAcquireBgIndexVacuumGateWithPriority(w, isHighDebt, now) {
 			w.gateSkips.Add(1)
+			w.lastSkipReason.Store("gate")
 			w.lastOutcome.Store(backgroundIndexVacuumOutcomeGateSkip)
 			w.finishRun(now, "")
 			return nil
@@ -1148,10 +1160,14 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		w.retryProbe = false
 		w.permanentFailureActive.Store(false)
 		w.consecutiveRetryFailures.Store(0)
+		w.lastSkipReason.Store("")
+		w.lastNoDebtReason.Store(w.noDebtReason(rep))
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeNoDebt)
 		w.finishRun(now, "")
 		return nil
 	}
+	w.lastSkipReason.Store("")
+	w.lastNoDebtReason.Store("")
 
 	w.vacuumAttempts.Add(1)
 	vacuumStarted := time.Now()
@@ -1279,6 +1295,7 @@ func (w *bgIndexVacuumWorker) finishRun(now time.Time, err string) {
 }
 
 func (w *bgIndexVacuumWorker) recordLastTriggerReport(rep backenddb.IndexVacuumTriggerReport) {
+	w.lastTotalPages.Store(rep.TotalPages)
 	w.lastPages.Store(rep.UserPages)
 	if rep.UserPages > 0 {
 		w.lastSpanRatio.Store(rep.UserSpanRatioPPM)
@@ -1319,6 +1336,21 @@ func (w *bgIndexVacuumWorker) triggerReasonWithSlotCopies(rep backenddb.IndexVac
 	}
 	if backenddb.IndexVacuumWholeFileSlackDebt(rep, slotCopies) {
 		return backgroundIndexVacuumDebtReasonWholeFileSlack
+	}
+	return backgroundIndexVacuumDebtReasonNone
+}
+
+func (w *bgIndexVacuumWorker) noDebtReason(rep backenddb.IndexVacuumTriggerReport) string {
+	if !rep.FreelistReclaimableValid || rep.FreelistReclaimablePages == 0 {
+		return backgroundIndexVacuumDebtReasonNone
+	}
+	minPages := w.freelistReclaimablePagesThreshold()
+	minPPM := uint64(w.freelistReclaimableRatioThreshold())
+	if rep.FreelistReclaimablePages < minPages {
+		return "freelist_below_min_pages"
+	}
+	if rep.FreelistReclaimableRatioPPM < minPPM {
+		return "freelist_below_ratio"
 	}
 	return backgroundIndexVacuumDebtReasonNone
 }
@@ -1423,9 +1455,15 @@ type bgIndexVacuumStats struct {
 
 	LastFreelistReclaimablePages uint64
 	LastFreelistReclaimableRatio uint64
+	LastTotalPages               uint64
 	LastCollectionRootPages      uint64
 	LastCollectionRootSpanRatio  uint64
 	LastDebtReason               string
+	LastSkipReason               string
+	LastNoDebtReason             string
+	Unsupported                  bool
+	PermanentFailureActive       bool
+	ConsecutiveRetryFailures     uint32
 	LastOnlineVacuum             backenddb.VacuumOnlineStats
 }
 
@@ -1476,8 +1514,12 @@ func (w *bgIndexVacuumWorker) Stats() bgIndexVacuumStats {
 		PermanentFailuresTotal:       w.permanentFailuresTotal.Load(),
 		LastFreelistReclaimablePages: w.lastFreelistReclaimablePages.Load(),
 		LastFreelistReclaimableRatio: w.lastFreelistReclaimableRatio.Load(),
+		LastTotalPages:               w.lastTotalPages.Load(),
 		LastCollectionRootPages:      w.lastCollectionRootPages.Load(),
 		LastCollectionRootSpanRatio:  w.lastCollectionRootSpanRatio.Load(),
+		Unsupported:                  w.unsupported.Load(),
+		PermanentFailureActive:       w.permanentFailureActive.Load(),
+		ConsecutiveRetryFailures:     w.consecutiveRetryFailures.Load(),
 	}
 	if epoch := w.deferredVectorBuildEpoch.Load(); epoch != nil {
 		out.DeferredVectorBuildActive = true
@@ -1490,6 +1532,12 @@ func (w *bgIndexVacuumWorker) Stats() bgIndexVacuumStats {
 	}
 	if out.LastDebtReason == "" {
 		out.LastDebtReason = backgroundIndexVacuumDebtReasonNone
+	}
+	if v := w.lastSkipReason.Load(); v != nil {
+		out.LastSkipReason, _ = v.(string)
+	}
+	if v := w.lastNoDebtReason.Load(); v != nil {
+		out.LastNoDebtReason, _ = v.(string)
 	}
 	if v := w.lastRetryReason.Load(); v != nil {
 		out.LastRetryReason, _ = v.(string)
@@ -1558,9 +1606,15 @@ func bgIndexVacuumStatsInto(out map[string]string, w *bgIndexVacuumWorker, phase
 	out["treedb.bg_vacuum.last_pages"] = fmt.Sprintf("%d", stats.LastPages)
 	out["treedb.bg_vacuum.last_freelist_reclaimable_pages"] = fmt.Sprintf("%d", stats.LastFreelistReclaimablePages)
 	out["treedb.bg_vacuum.last_freelist_reclaimable_ratio_ppm"] = fmt.Sprintf("%d", stats.LastFreelistReclaimableRatio)
+	out["treedb.bg_vacuum.last_total_pages"] = fmt.Sprintf("%d", stats.LastTotalPages)
 	out["treedb.bg_vacuum.last_collection_roots_pages"] = fmt.Sprintf("%d", stats.LastCollectionRootPages)
 	out["treedb.bg_vacuum.last_collection_roots_span_ratio_ppm"] = fmt.Sprintf("%d", stats.LastCollectionRootSpanRatio)
 	out["treedb.bg_vacuum.last_debt_reason"] = stats.LastDebtReason
+	out["treedb.bg_vacuum.last_skip_reason"] = stats.LastSkipReason
+	out["treedb.bg_vacuum.last_no_debt_reason"] = stats.LastNoDebtReason
+	out["treedb.bg_vacuum.unsupported"] = fmt.Sprintf("%t", stats.Unsupported)
+	out["treedb.bg_vacuum.permanent_failure_active"] = fmt.Sprintf("%t", stats.PermanentFailureActive)
+	out["treedb.bg_vacuum.retry_consecutive_failures"] = fmt.Sprintf("%d", stats.ConsecutiveRetryFailures)
 	out["treedb.bg_vacuum.last_online.total_ns"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.TotalDuration.Nanoseconds())
 	out["treedb.bg_vacuum.last_online.user_tree_ns"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.UserTreeDuration.Nanoseconds())
 	out["treedb.bg_vacuum.last_online.system_reserve_ns"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.SystemReserveDuration.Nanoseconds())

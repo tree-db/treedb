@@ -23,7 +23,7 @@ const (
 	defaultAutoMaintainTextIndexPassBudget = 5 * time.Second
 	// defaultAutoMaintainTextIndexMaxDuration caps wall-clock rewrite time for
 	// any single text_v2 index inside an autonomous background maintenance pass.
-	defaultAutoMaintainTextIndexMaxDuration = 30 * time.Second
+	defaultAutoMaintainTextIndexMaxDuration = 10 * time.Second
 	// defaultAutoMaintainColumnAssetGCPassBudget caps how long a single
 	// background storage maintenance pass continues running debt-gated
 	// ColumnAssetGC across additional collections before yielding.
@@ -35,6 +35,16 @@ const (
 	// per-collection deadline after consecutive local timeouts on large
 	// collections so reachability discovery and reclamation still converge.
 	defaultAutoMaintainColumnAssetGCMaxAdaptiveDuration = 2 * time.Minute
+	// defaultAutoMaintainVectorIndexMaxDuration caps wall-clock entry and
+	// inter-index work for autonomous vector-index maintenance per collection.
+	defaultAutoMaintainVectorIndexMaxDuration = 15 * time.Second
+	// defaultAutoMaintainDurableFallbackMaxDuration caps wall-clock entry and
+	// inter-step work for autonomous durable-fallback advancement.
+	defaultAutoMaintainDurableFallbackMaxDuration = 15 * time.Second
+	// defaultAutoMaintainStandaloneRewriteMaxDuration caps pre-publish work
+	// for autonomous standalone mixed/unknown-segment rewrites while leaving
+	// post-publish serving restoration bound to the outer maintenance context.
+	defaultAutoMaintainStandaloneRewriteMaxDuration = 2 * time.Minute
 )
 
 // CompactStorageOptions controls collection-aware storage compaction.
@@ -532,6 +542,10 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 }
 
 func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts CompactStorageOptions, skipStandaloneGC bool, rewriteLockTimeout time.Duration) (TypedStorageCompactionStats, error) {
+	return c.compactTypedStorageWithContexts(ctx, ctx, opts, skipStandaloneGC, rewriteLockTimeout)
+}
+
+func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx context.Context, opts CompactStorageOptions, skipStandaloneGC bool, rewriteLockTimeout time.Duration) (TypedStorageCompactionStats, error) {
 	if err := c.flushBufferedWrites(); err != nil {
 		return TypedStorageCompactionStats{}, err
 	}
@@ -696,8 +710,12 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 		}
 	}
 	if len(loadedVectorIndexes) > 0 && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || staleEmptyCapturedBase) {
+		restoreCtx := postPublishRestoreCtx
+		if restoreCtx == nil {
+			restoreCtx = ctx
+		}
 		for _, idxName := range loadedVectorIndexes {
-			if err := ctx.Err(); err != nil {
+			if err := restoreCtx.Err(); err != nil {
 				return stats, err
 			}
 			isAdmittedServing := servingPolicy != nil && idxName == servingPolicy.index
@@ -719,7 +737,7 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 					return stats, err
 				}
 				c.invalidateOnlineVectorStates()
-				if err := c.EnsureColumnGraphServing(ctx, servingPolicy.index, servingPolicy.options); err != nil {
+				if err := c.EnsureColumnGraphServing(restoreCtx, servingPolicy.index, servingPolicy.options); err != nil {
 					return stats, err
 				}
 				c.retireTypedGraphCapturedBaseKeepers(servingPolicy.index)
@@ -1154,39 +1172,70 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				continue
 			}
 			typedErrBenign := false
-			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
-			tsMutated := tsStats.PartsCompacted ||
-				tsStats.VectorIndexesRebuilt > 0 ||
-				tsStats.RewriteSegmentsRewritten > 0 ||
-				tsStats.GCSegmentsDeleted > 0
-			if err != nil {
-				if isLocalDeadlineOnlyError(ctx, err) || isBenignCollectionAutoMaintainError(err) {
-					typedErrBenign = true
-					if tsStats.Enabled && tsMutated {
-						didWork = true
-						if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
-							typedStorageMutatedWithoutCheckpoint = true
+			if !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseCompaction, meta.Name) {
+				tsTimeout := m.autoMaintainCollectionTimeout(false, meta.Name, defaultAutoMaintainColumnAssetGCMaxDuration)
+				tsCtx, tsCancel := autoMaintainBoundedSubContext(ctx, tsTimeout)
+				tsStats, err := collection.compactTypedStorageWithContexts(tsCtx, ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
+				if tsCancel != nil {
+					tsCancel()
+				}
+				tsMutated := tsStats.PartsCompacted ||
+					tsStats.VectorIndexesRebuilt > 0 ||
+					tsStats.RewriteSegmentsRewritten > 0 ||
+					tsStats.GCSegmentsDeleted > 0
+				if err != nil {
+					if isLocalDeadlineOnlyError(ctx, err) {
+						typedErrBenign = true
+						m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseCompaction, meta.Name)
+						if tsStats.Enabled && tsMutated {
+							didWork = true
+							if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+								typedStorageMutatedWithoutCheckpoint = true
+							}
 						}
+					} else if isBenignCollectionAutoMaintainError(err) {
+						typedErrBenign = true
+						if tsStats.Enabled && tsMutated {
+							didWork = true
+							if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+								typedStorageMutatedWithoutCheckpoint = true
+							}
+						}
+					} else {
+						return false, err
 					}
-				} else {
-					return false, err
+				} else if tsStats.Enabled {
+					m.resetAutoMaintainCollectionTimeout(false, meta.Name)
+					m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseCompaction, meta.Name)
+					if tsMutated {
+						didWork = true
+					}
+					if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+						typedStorageMutatedWithoutCheckpoint = true
+					}
 				}
-			} else if tsStats.Enabled {
-				if tsMutated {
-					didWork = true
-				}
-				if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
-					typedStorageMutatedWithoutCheckpoint = true
-				}
+			} else {
+				typedErrBenign = true
 			}
-			if !typedErrBenign && len(meta.VectorIndexes) > 0 {
-				vecDidWork, vecErr := collection.autoMaintainVectorIndexes(ctx)
+			if !typedErrBenign && len(meta.VectorIndexes) > 0 && !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseVector, meta.Name) {
+				vecCtx, vecCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainVectorIndexMaxDuration)
+				vecDidWork, vecErr := collection.autoMaintainVectorIndexes(vecCtx)
+				if vecCancel != nil {
+					vecCancel()
+				}
 				if vecDidWork {
 					didWork = true
 					typedStorageMutatedWithoutCheckpoint = true
 				}
-				if vecErr != nil && !isBenignCollectionAutoMaintainError(vecErr) {
-					return didWork, vecErr
+				if vecErr != nil {
+					if isLocalDeadlineOnlyError(ctx, vecErr) {
+						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseVector, meta.Name)
+					} else if !isBenignCollectionAutoMaintainError(vecErr) {
+						return didWork, vecErr
+					}
+				} else {
+					m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseVector, meta.Name)
 				}
 			}
 		}
@@ -1238,12 +1287,20 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 			return didWork, drainErr
 		}
-		if !deferredDrain && drainErr == nil {
-			if advErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx); advErr != nil {
-				if !isBenignCollectionAutoMaintainError(advErr) {
+		if !deferredDrain && drainErr == nil && !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseFallback, fallbackCol.Name()) {
+			advCtx, advCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainDurableFallbackMaxDuration)
+			advErr := fallbackCol.AdvanceColumnAssetDurableFallback(advCtx)
+			if advCancel != nil {
+				advCancel()
+			}
+			if advErr != nil {
+				if isLocalDeadlineOnlyError(ctx, advErr) {
+					m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseFallback, fallbackCol.Name())
+				} else if !isBenignCollectionAutoMaintainError(advErr) {
 					return didWork, advErr
 				}
 			} else {
+				m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseFallback, fallbackCol.Name())
 				retryCtx, retryCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
 				retryStats, retryErr := fallbackCol.ColumnAssetGC(retryCtx, ColumnAssetGCOptions{
 					MaxStalePlanRetries: 2,
@@ -1303,9 +1360,17 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 			break
 		}
+		if m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseRewrite, rwCol.Name()) {
+			continue
+		}
 		rewriteStarted++
-		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false, rewriteLockTimeout)
-		if tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0 {
+		rwCtx, rwCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainStandaloneRewriteMaxDuration)
+		tsStats, rwErr := rwCol.compactTypedStorageWithContexts(rwCtx, ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false, rewriteLockTimeout)
+		if rwCancel != nil {
+			rwCancel()
+		}
+		rwMutated := tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0
+		if rwMutated {
 			didWork = true
 			m.autoMaintainColumnAssetGCNoProgress.Store(0)
 			if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
@@ -1316,11 +1381,16 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		}
 		if rwErr != nil {
 			if isLocalDeadlineOnlyError(ctx, rwErr) {
+				if !rwMutated {
+					m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseRewrite, rwCol.Name())
+				}
 				continue
 			}
 			if !isBenignCollectionAutoMaintainError(rwErr) {
 				return didWork, rwErr
 			}
+		} else {
+			m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseRewrite, rwCol.Name())
 		}
 	}
 	if len(rewriteCols) > 0 && !rewriteBudgetExhausted && !gcYieldContinue {
@@ -1531,7 +1601,7 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 	return false, nil
 }
 
-func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, policy TextIndexMaintenancePolicy) ([]string, error) {
+func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, mgr *CollectionManager, policy TextIndexMaintenancePolicy) ([]autoMaintainTextV2DueIndex, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil {
 		return nil, nil
 	}
@@ -1553,7 +1623,7 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 	if catalog == nil {
 		return nil, nil
 	}
-	var due []string
+	var due []autoMaintainTextV2DueIndex
 	for _, def := range catalog.meta.TextIndexes {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -1576,6 +1646,9 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 		if !found {
 			continue
 		}
+		if mgr != nil && mgr.isAutoMaintainTextBackedOff(catalog.meta.Name, def.Name, v2Status.RootGeneration) {
+			continue
+		}
 		meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
 		if err != nil {
 			if isBenignCollectionAutoMaintainError(err) {
@@ -1584,15 +1657,24 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 			return nil, err
 		}
 		if meets {
-			due = append(due, def.Name)
+			due = append(due, autoMaintainTextV2DueIndex{
+				indexName:      def.Name,
+				rootGeneration: v2Status.RootGeneration,
+			})
 		}
 	}
 	return due, nil
 }
 
+type autoMaintainTextV2DueIndex struct {
+	indexName      string
+	rootGeneration uint64
+}
+
 type autoMaintainTextV2Target struct {
-	collection *Collection
-	indexName  string
+	collection     *Collection
+	indexName      string
+	rootGeneration uint64
 }
 
 func (m *CollectionManager) autoMaintainTextV2Pass(
@@ -1623,17 +1705,18 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			}
 			return 0, 0, false, openErr
 		}
-		due, dueErr := col.textV2IndexesMeetingMaintenancePolicy(ctx, policy)
+		due, dueErr := col.textV2IndexesMeetingMaintenancePolicy(ctx, m, policy)
 		if dueErr != nil {
 			if isBenignCollectionAutoMaintainError(dueErr) {
 				continue
 			}
 			return 0, 0, false, dueErr
 		}
-		for _, indexName := range due {
+		for _, target := range due {
 			targets = append(targets, autoMaintainTextV2Target{
-				collection: col,
-				indexName:  indexName,
+				collection:     col,
+				indexName:      target.indexName,
+				rootGeneration: target.rootGeneration,
 			})
 		}
 	}
@@ -1672,19 +1755,20 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			}
 			indexCtx, indexCancel = context.WithTimeout(indexCtx, maxDur)
 		}
-		mStats, mErr := target.collection.MaintainTextIndex(indexCtx, target.indexName, TextIndexMaintenanceOptions{
+		mStats, mErr := target.collection.maintainTextIndexWithRetryOptions(indexCtx, target.indexName, TextIndexMaintenanceOptions{
 			Policy:                            policy,
 			MaxDuration:                       maxDur,
 			RunStorageCompaction:              false,
 			RunStorageCompactionOnStorageDebt: false,
-		})
+		}, true)
 		if indexCancel != nil {
 			indexCancel()
 		}
 		if mErr != nil {
 			if errors.Is(mErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
 				// Local per-index timeout expired across retries while parent
-				// context remains active; treat as budget exhaustion and yield.
+				// context remains active; record backoff and yield.
+				m.recordAutoMaintainTextBackoff(target.collection.currentMeta().Name, target.indexName, target.rootGeneration)
 				return rewritten, attempted, true, nil
 			}
 			if isBenignCollectionAutoMaintainError(mErr) {
@@ -1692,10 +1776,12 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			}
 			return rewritten, attempted, false, mErr
 		}
-		if mStats.IndexesRewritten > 0 {
-			rewritten += int(mStats.IndexesRewritten)
+		if mStats.Applied {
+			rewritten++
+			m.resetAutoMaintainTextBackoff(target.collection.currentMeta().Name, target.indexName)
 		}
 		if mStats.BudgetExhausted {
+			m.recordAutoMaintainTextBackoff(target.collection.currentMeta().Name, target.indexName, target.rootGeneration)
 			return rewritten, attempted, true, nil
 		}
 	}
@@ -1946,6 +2032,135 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 	}
 	return didWork, nil
+}
+
+const (
+	autoMaintainTypedPhaseCompaction = "typed_compact"
+	autoMaintainTypedPhaseVector     = "vector_maintain"
+	autoMaintainTypedPhaseFallback   = "durable_fallback"
+	autoMaintainTypedPhaseRewrite    = "standalone_rewrite"
+)
+
+type autoMaintainTimeoutBackoffState struct {
+	consecutiveTimeouts uint32
+	nextEligibleAt      time.Time
+}
+
+func autoMaintainTypedBackoffKey(phase, colName string) string {
+	return phase + "\x00" + colName
+}
+
+func (m *CollectionManager) isAutoMaintainTypedBackedOff(phase, colName string) bool {
+	if m == nil || phase == "" || colName == "" {
+		return false
+	}
+	key := autoMaintainTypedBackoffKey(phase, colName)
+	now := time.Now()
+	m.autoMaintainTimeoutMu.Lock()
+	st, ok := m.autoMaintainTypedBackoff[key]
+	m.autoMaintainTimeoutMu.Unlock()
+	return ok && now.Before(st.nextEligibleAt)
+}
+
+func (m *CollectionManager) recordAutoMaintainTypedBackoff(phase, colName string) {
+	if m == nil || phase == "" || colName == "" {
+		return
+	}
+	key := autoMaintainTypedBackoffKey(phase, colName)
+	m.autoMaintainTimeoutMu.Lock()
+	if m.autoMaintainTypedBackoff == nil {
+		m.autoMaintainTypedBackoff = make(map[string]autoMaintainTimeoutBackoffState)
+	}
+	prev := m.autoMaintainTypedBackoff[key]
+	timeouts := prev.consecutiveTimeouts + 1
+	m.autoMaintainTypedBackoff[key] = autoMaintainTimeoutBackoffState{
+		consecutiveTimeouts: timeouts,
+		nextEligibleAt:      time.Now().Add(autoMaintainTextBackoffDuration(timeouts)),
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+}
+
+func (m *CollectionManager) resetAutoMaintainTypedBackoff(phase, colName string) {
+	if m == nil || phase == "" || colName == "" {
+		return
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	delete(m.autoMaintainTypedBackoff, autoMaintainTypedBackoffKey(phase, colName))
+	m.autoMaintainTimeoutMu.Unlock()
+}
+
+type autoMaintainTextBackoffState struct {
+	rootGeneration      uint64
+	consecutiveTimeouts uint32
+	nextEligibleAt      time.Time
+}
+
+func autoMaintainTextBackoffKey(colName, indexName string) string {
+	return colName + "\x00" + indexName
+}
+
+func autoMaintainTextBackoffDuration(consecutiveTimeouts uint32) time.Duration {
+	switch consecutiveTimeouts {
+	case 0:
+		return 0
+	case 1:
+		return time.Minute
+	case 2:
+		return 2 * time.Minute
+	case 3:
+		return 5 * time.Minute
+	case 4:
+		return 15 * time.Minute
+	default:
+		return 30 * time.Minute
+	}
+}
+
+func (m *CollectionManager) isAutoMaintainTextBackedOff(colName, indexName string, rootGeneration uint64) bool {
+	if m == nil || colName == "" || indexName == "" {
+		return false
+	}
+	key := autoMaintainTextBackoffKey(colName, indexName)
+	now := time.Now()
+	m.autoMaintainTimeoutMu.Lock()
+	st, ok := m.autoMaintainTextBackoff[key]
+	if ok && st.rootGeneration != rootGeneration {
+		delete(m.autoMaintainTextBackoff, key)
+		ok = false
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+	return ok && now.Before(st.nextEligibleAt)
+}
+
+func (m *CollectionManager) recordAutoMaintainTextBackoff(colName, indexName string, rootGeneration uint64) {
+	if m == nil || colName == "" || indexName == "" {
+		return
+	}
+	key := autoMaintainTextBackoffKey(colName, indexName)
+	m.autoMaintainTimeoutMu.Lock()
+	if m.autoMaintainTextBackoff == nil {
+		m.autoMaintainTextBackoff = make(map[string]autoMaintainTextBackoffState)
+	}
+	prev := m.autoMaintainTextBackoff[key]
+	timeouts := uint32(1)
+	if prev.rootGeneration == rootGeneration {
+		timeouts = prev.consecutiveTimeouts + 1
+	}
+	m.autoMaintainTextBackoff[key] = autoMaintainTextBackoffState{
+		rootGeneration:      rootGeneration,
+		consecutiveTimeouts: timeouts,
+		nextEligibleAt:      time.Now().Add(autoMaintainTextBackoffDuration(timeouts)),
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+}
+
+func (m *CollectionManager) resetAutoMaintainTextBackoff(colName, indexName string) {
+	if m == nil || colName == "" || indexName == "" {
+		return
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	delete(m.autoMaintainTextBackoff, autoMaintainTextBackoffKey(colName, indexName))
+	m.autoMaintainTimeoutMu.Unlock()
 }
 
 func (m *CollectionManager) autoMaintainCollectionTimeout(isPlan bool, colName string, base time.Duration) time.Duration {

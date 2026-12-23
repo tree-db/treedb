@@ -634,7 +634,7 @@ func BuildRawOrdinalColumnPartImage(partID uint64, opts Options, values RawOrdin
 	for _, section := range b.sections {
 		copy(out[section.section.Offset:], section.data)
 	}
-	image := ColumnPartImage{Version: columnPartImageVersion, PartID: partID, Rows: rows, ManifestBytes: len(manifest), Sections: sections, Bytes: out}
+	image := ColumnPartImage{Version: columnPartImageVersion, PolicyStamp: imageOpts.PolicyStamp, PartID: partID, Rows: rows, ManifestBytes: len(manifest), Sections: sections, Bytes: out}
 	if _, err = CertifyColumnPartLayoutContractFromImage(image); err != nil {
 		return RawOrdinalColumnPartImageResult{}, fmt.Errorf("typedcolumn: writer-certified raw ordinal layout: %w", err)
 	}

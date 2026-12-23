@@ -52,7 +52,7 @@ const (
 	// Keep a hard cap on retained multi-MiB append buffers. Unlike sync.Pool,
 	// this prevents a burst of short-lived writers from retaining unbounded
 	// defaultBufferSize slices between GC cycles.
-	writerAppendBufPoolEntries = 16
+	writerAppendBufPoolEntries = 4
 )
 
 var syncDirFn = syncDir
@@ -3183,7 +3183,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		}
 	}
 
-	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(w.blockCodec)}, dst[0], k)
+	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(frameCodec)}, dst[0], k)
 	return dst, FrameStats{
 		Records:            k,
 		RawPayloadBytes:    rawPayloadBytes,

@@ -6545,7 +6545,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				neededItems        []pendingOuterLeaf
 				childStacks        = make([][]uint64, 0, 8)
 			)
-			const maxPendingOuterLeaves = 4 << 20
+			const maxPendingOuterLeaves = 32 << 10
 
 			scanLeafNode := func(leafBytes []byte, itemPtr page.LeafLogPtr, verifyPageCRC bool, pageCRCVerified bool, recCRCVerified bool) error {
 				if len(leafBytes) != page.PageSize {

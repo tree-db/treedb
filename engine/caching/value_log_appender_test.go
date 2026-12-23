@@ -447,7 +447,7 @@ func TestCachingValueLogAppenderStripesLanesAndPreservesOrderAfterReopen(t *test
 
 	values := make([][]byte, 32)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, 1024+i)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, (32<<10)+i)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
@@ -626,7 +626,10 @@ func TestCachingValueLogAppenderLaneFailureReturnsNoPointers(t *testing.T) {
 	db.lanes[1].vlog.(*vlogDirtyOrderWriter).appendErr = injected
 	appender := &cachingValueLogAppender{db: db, lane: &db.lanes[0]}
 
-	ptrs, err := appender.AppendValues([][]byte{[]byte("lane-0"), []byte("lane-1")})
+	ptrs, err := appender.AppendValues([][]byte{
+		bytes.Repeat([]byte("0"), valueLogSmallAppendSingleLaneBytes/2),
+		bytes.Repeat([]byte("1"), valueLogSmallAppendSingleLaneBytes/2),
+	})
 	if !errors.Is(err, injected) {
 		t.Fatalf("AppendValues error=%v, want %v", err, injected)
 	}
@@ -1005,16 +1008,37 @@ func TestFlushPendingValueLogLanesParallelMultiLaneFlushAndSync(t *testing.T) {
 	}()
 
 	values := make([][]byte, 64)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte(fmt.Sprintf("parallel-flush-lane-%02d-", i)), 32)
+		prefix := []byte(fmt.Sprintf("parallel-flush-lane-%02d-", i))
+		reps := (perVal + len(prefix) - 1) / len(prefix)
+		values[i] = bytes.Repeat(prefix, reps)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
 		t.Fatalf("AppendValueLogValues: %v", err)
 	}
+	dirtyCount := 0
+	for i := range db.lanes {
+		if db.lanes[i].vlogDirty.Load() {
+			dirtyCount++
+		}
+	}
+	if dirtyCount < 2 {
+		t.Fatalf("expected multiple dirty lanes before parallel flush, got %d", dirtyCount)
+	}
 	// Exercise parallel flush (sync=false) followed by parallel sync (sync=true).
 	if err := db.flushPendingValueLogLanes(false, valueLogSyncPathPendingBarrier); err != nil {
 		t.Fatalf("flushPendingValueLogLanes(false): %v", err)
+	}
+	syncPendingCount := 0
+	for i := range db.lanes {
+		if db.lanes[i].vlogSyncPending.Load() {
+			syncPendingCount++
+		}
+	}
+	if syncPendingCount < 2 {
+		t.Fatalf("expected multiple syncPending lanes before parallel sync, got %d", syncPendingCount)
 	}
 	if err := db.flushPendingValueLogLanes(true, valueLogSyncPathCheckpoint); err != nil {
 		t.Fatalf("flushPendingValueLogLanes(true): %v", err)

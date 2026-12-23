@@ -33,6 +33,7 @@ type LeafGenerationPackFromPlanOptions struct {
 	consolidateSmallGenerationMaxBytes        int64
 	consolidateSmallGenerationMinCount        int
 	consolidateSmallGenerationStandaloneCount int
+	allowSingleOversize                       bool
 }
 
 func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOptions) LeafGenerationPlanOptions {
@@ -62,6 +63,7 @@ func leafGenerationPackFromPlanSelectOptions(opts LeafGenerationPackFromPlanOpti
 		MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
 		allowZeroDeadConsolidation: opts.consolidateSmallGenerationMaxBytes > 0,
 		allowCodecUpgradeRepack:    opts.RepackCodecUpgradeToZSTD,
+		allowSingleOversize:        opts.allowSingleOversize,
 	}
 }
 

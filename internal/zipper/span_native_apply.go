@@ -861,7 +861,11 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 		}
 		var leafPagePersister leafPagePersistSink = leafLogOutput
 		targetLeafLog := z.leafPageLog
-		if leafLogOutput != nil && scheduledWorkers > 1 {
+		// Only fan out across per-worker leaf-log lanes (value-l255-*.log) for
+		// substantial flushes; small parallel flushes otherwise mint 6 tiny
+		// sealed generations per burst (e.g. 3-7 MiB each on traces-db).
+		const minSpanCountForPerWorkerLeafLogLane = 32
+		if leafLogOutput != nil && scheduledWorkers > 1 && spanCount >= minSpanCountForPerWorkerLeafLogLane {
 			laneIndex := workerID + 1
 			if laneLog, ok := leafLogOutput.selectedLeafPageLogForWorker(z, laneIndex); ok {
 				localMetrics.ZipperLeafLogOutputLaneTaskTotal++

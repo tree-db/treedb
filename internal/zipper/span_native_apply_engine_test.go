@@ -596,15 +596,16 @@ func TestSpanNativeApplyLeafLogOutputRoutesWorkerRangesToSelectedLanes(t *testin
 	native.SetLeafPageLog(nativeStore)
 	native.SetLeafPageReader(nativeStore)
 
-	serialRoot := buildReadOnlyPrepareRootWithKeys(t, serial, 4096)
-	nativeRoot := buildReadOnlyPrepareRootWithKeys(t, native, 4096)
+	serialRoot := buildReadOnlyPrepareRootWithKeys(t, serial, 16384)
+	nativeRoot := buildReadOnlyPrepareRootWithKeys(t, native, 16384)
 	nativeStore.resetObservations()
 
 	delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
 	defer func() { _ = delta.Close() }()
 	value := bytes.Repeat([]byte("v"), 180)
-	for _, anchor := range []int{17, 1029, 2053, 3079} {
-		for j := 0; j < 48; j++ {
+	for a := 0; a < 40; a++ {
+		anchor := a*400 + 17
+		for j := 0; j < 16; j++ {
 			key := []byte(fmt.Sprintf("key-%06d-%03d", anchor, j))
 			if err := delta.Set(key, value); err != nil {
 				t.Fatalf("Set anchor=%d j=%d: %v", anchor, j, err)
@@ -713,14 +714,15 @@ func TestSpanNativeApplyLeafLogOutputSelectedLaneFailureReturnsBeforeReduce(t *t
 	native.SetLeafPageLog(store)
 	native.SetLeafPageReader(store)
 
-	nativeRoot := buildReadOnlyPrepareRootWithKeys(t, native, 4096)
+	nativeRoot := buildReadOnlyPrepareRootWithKeys(t, native, 16384)
 	store.resetObservations()
 
 	delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
 	defer func() { _ = delta.Close() }()
 	value := bytes.Repeat([]byte("v"), 180)
-	for _, anchor := range []int{17, 1029, 2053, 3079} {
-		for j := 0; j < 48; j++ {
+	for a := 0; a < 40; a++ {
+		anchor := a*400 + 17
+		for j := 0; j < 16; j++ {
 			key := []byte(fmt.Sprintf("key-%06d-%03d", anchor, j))
 			if err := delta.Set(key, value); err != nil {
 				t.Fatalf("Set anchor=%d j=%d: %v", anchor, j, err)

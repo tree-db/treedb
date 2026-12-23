@@ -287,15 +287,16 @@ func (r *NativeJSONRead) templateValue(key []byte, admit func(uint64) error) ([]
 	if !ok {
 		return nil, tree.ErrKeyNotFound
 	}
-	saved := r.domain
-	var err error
-	r.domain, err = newNativeDomainRead(domain, r.capture.Snapshot())
-	if err != nil {
-		return nil, err
+	if domain == nil || domain.refs.Load() <= 0 {
+		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	defer func() { r.domain = saved }()
-	entry, resolved, err := r.domain.memoryEntry(key)
+	td := nativeDomainRead{domain: domain, hasBase: domain.baseRoot != 0}
+	entry, resolved, err := td.memoryEntry(key)
 	if !resolved {
+		td, err = newNativeDomainRead(domain, r.capture.Snapshot())
+		if err != nil {
+			return nil, err
+		}
 		// The shared metadata-only point reader intentionally omits inline
 		// values. Borrow this scope's admitted page scratch instead, then admit
 		// and copy the actual value below before another read can reuse it.
@@ -303,7 +304,7 @@ func (r *NativeJSONRead) templateValue(key []byte, admit func(uint64) error) ([]
 		if scratchErr != nil {
 			return nil, scratchErr
 		}
-		entry, err = r.domain.baseEntry(key, scratch, r.readLeaf)
+		entry, err = td.baseEntry(key, scratch, r.readLeaf)
 	}
 	if err != nil {
 		return nil, err
@@ -531,15 +532,17 @@ func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) er
 // reusing the per-capture templateCache on repeated calls.
 func (r *NativeJSONRead) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.capture == nil || r.closing || r.failure != nil {
+		r.mu.Unlock()
 		return nil, backenddb.ErrClosed
 	}
 	if r.templateCache != nil {
 		if tpl, ok := r.templateCache[id]; ok {
+			r.mu.Unlock()
 			return tpl, nil
 		}
 	}
+	defer r.mu.Unlock()
 	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
 	if err != nil {
 		return nil, err

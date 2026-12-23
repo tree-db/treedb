@@ -1960,8 +1960,8 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		for _, column := range schema.Columns {
 			if column.Name == name {
 				setMemScalarType(&t.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
-				if column.Type == collections.RowColUint64 {
-					setMemScalarType(&t.dbTypes, slot, canonicalRowColumnSQLType(column))
+				if st := canonicalRowColumnSQLType(column); st != "" {
+					setMemScalarType(&t.dbTypes, slot, st)
 				}
 				break
 			}
@@ -2529,8 +2529,8 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			for _, column := range schema.Columns {
 				if slot, ok := tbl.colIndex[column.Name]; ok {
 					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
-					if column.Type == collections.RowColUint64 {
-						setMemScalarType(&tbl.dbTypes, slot, canonicalRowColumnSQLType(column))
+					if st := canonicalRowColumnSQLType(column); st != "" {
+						setMemScalarType(&tbl.dbTypes, slot, st)
 					}
 				}
 			}

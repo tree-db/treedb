@@ -261,6 +261,33 @@ func StreamColumnBatches(
 		ZeroCopyGranules:              true,
 	}
 
+	// Pre-validate uint64 columns across all parts before any emit callback runs
+	// so an out-of-range uint64 (> math.MaxInt64) in a later part fails closed
+	// with ErrColumnStreamUnsupported and zero partial emits.
+	var uint64Cols []string
+	for _, c := range req.Columns {
+		if c.Kind == ColumnBatchUint64 {
+			uint64Cols = append(uint64Cols, c.Name)
+		}
+	}
+	if len(uint64Cols) > 0 {
+		if _, preErr := req.Collection.ScanProjectedColumnsParallel(
+			ctx,
+			uint64Cols,
+			scanOpts,
+			func(_ int, _ *collections.ProjectedColumnBatch) error { return nil },
+		); preErr != nil {
+			if errors.Is(preErr, collections.ErrColumnQueryPlanUnsupported) ||
+				strings.Contains(preErr.Error(), "no typed_column_part") ||
+				strings.Contains(preErr.Error(), "requires active column manifest") ||
+				strings.Contains(preErr.Error(), "typed storage not enabled") ||
+				strings.Contains(preErr.Error(), "RLS is enforced") {
+				return fmt.Errorf("%w: %v", ErrColumnStreamUnsupported, preErr)
+			}
+			return preErr
+		}
+	}
+
 	workerBufs := make([]columnStreamWorkerBuf, workers)
 	for i := range workerBufs {
 		workerBufs[i].init(req.Columns)

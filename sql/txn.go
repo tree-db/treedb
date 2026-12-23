@@ -3316,7 +3316,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err != nil {
 		return nil, err
 	}
-	return newQueryRows(cs, res), nil
+	return newQueryRowsWithSelect(cs, sel, res), nil
 }
 
 // execExtendedSelectInTx executes extended SELECTs (JOINs, CTEs, subqueries,

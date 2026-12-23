@@ -180,6 +180,7 @@ func queryColumnBatchesOnConn(
 		Collection: col,
 		Columns:    reqCols,
 		Limit:      limit,
+		Workers:    qopts.Workers,
 	}, emit)
 }
 

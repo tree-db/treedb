@@ -123,6 +123,37 @@ func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
 	// Extended-query CTE must not mislabel UBIGINT as BIGINT via lossy scalarTypes="INT64".
 	assertColTypes(`WITH c AS (SELECT uval FROM typed_dx) SELECT uval FROM c`,
 		[]string{"UBIGINT"})
+	// Extended-query LIMIT 0 CTE must preserve exact signed BIGINT via dbTypes.
+	assertColTypes(`WITH c AS (SELECT id FROM typed_dx LIMIT 0) SELECT id FROM c`,
+		[]string{"BIGINT"})
+
+	// Transaction LIMIT 0 query path (sql/txn.go:3319) must not confuse output
+	// alias with source column name.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tx_alias_t WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE tx_alias_t: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	txRows, err := tx.QueryContext(ctx, `SELECT id AS sval FROM tx_alias_t LIMIT 0`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx QueryContext: %v", err)
+	}
+	txCTs, err := txRows.ColumnTypes()
+	_ = txRows.Close()
+	_ = tx.Rollback()
+	if err != nil {
+		t.Fatalf("tx ColumnTypes: %v", err)
+	}
+	if len(txCTs) != 1 || txCTs[0].DatabaseTypeName() != "" {
+		got := ""
+		if len(txCTs) == 1 {
+			got = txCTs[0].DatabaseTypeName()
+		}
+		t.Fatalf("tx alias LIMIT 0 DatabaseTypeName=%q want %q", got, "")
+	}
 }
 
 func isArrowBitSet(bitmap []byte, idx int) bool {
@@ -498,6 +529,35 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	}
 	if memEmits != 0 {
 		t.Fatalf("max_memory_bytes emits=%d want 0", memEmits)
+	}
+
+	// Verify 2-part collection (in-range part followed by overflowing uint64 part)
+	// fails closed with ErrColumnStreamUnsupported and ZERO emits.
+	twoPartName := "col_stream_u64_two_part"
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: twoPartName, Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", twoPartName, err)
+	}
+	twoPartCol, err := mgr.OpenCollection(twoPartName)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", twoPartName, err)
+	}
+	if _, err := twoPartCol.InsertBatch([][]byte{[]byte("tp-1")}, [][]byte{[]byte(`{"id":1,"uval":42,"fval":1.0,"bval":true,"sval":"ok"}`)}); err != nil {
+		t.Fatalf("InsertBatch part 1: %v", err)
+	}
+	overPartDoc := []byte(fmt.Sprintf(`{"id":2,"uval":%d,"fval":1.0,"bval":true,"sval":"over"}`, uint64(math.MaxInt64)+1))
+	if _, err := twoPartCol.InsertBatch([][]byte{[]byte("tp-2")}, [][]byte{overPartDoc}); err != nil {
+		t.Fatalf("InsertBatch part 2: %v", err)
+	}
+	twoPartEmits := 0
+	err = QueryColumnBatches(ctx, db, `SELECT id, uval FROM col_stream_u64_two_part`, nil, func(*ColumnBatch) error {
+		twoPartEmits++
+		return nil
+	})
+	if !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("two-part uint64 overflow err=%v want ErrColumnStreamUnsupported", err)
+	}
+	if twoPartEmits != 0 {
+		t.Fatalf("two-part uint64 overflow emits=%d want 0", twoPartEmits)
 	}
 
 	// Verify uint64 > math.MaxInt64 fails closed cleanly with zero partial emits

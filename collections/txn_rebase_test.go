@@ -1561,6 +1561,395 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 			t.Fatalf("unexpected event: id=%q full=%q prior=%q, want x/125/100", ev.DocumentID, ev.FullDocument, ev.PriorDocument)
 		}
 	})
+
+	t.Run("lock_key_refresh_vs_commit_rebase_deadlock", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		txLock, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		txRebase, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = txLock.Abort()
+			t.Fatal(err)
+		}
+		if ok, err := txLock.LockKey(ctx, "accounts", []byte("1"), RowLockModeShare, false, false); err != nil || !ok {
+			_ = txLock.Abort()
+			_ = txRebase.Abort()
+			t.Fatalf("txLock share: ok=%v err=%v", ok, err)
+		}
+		if ok, err := txRebase.LockKey(ctx, "accounts", []byte("1"), RowLockModeShare, false, false); err != nil || !ok {
+			_ = txLock.Abort()
+			_ = txRebase.Abort()
+			t.Fatalf("txRebase share: ok=%v err=%v", ok, err)
+		}
+		if _, _, err := txRebase.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = txLock.Abort()
+			_ = txRebase.Abort()
+			t.Fatal(err)
+		}
+
+		lockDone := make(chan error, 1)
+		rebaseDone := make(chan error, 1)
+		go func() {
+			acq, _, _, _, err := txLock.LockKeyForReadCommittedRefresh(context.Background(), "accounts", []byte("1"), RowLockModeUpdate, false, false)
+			if err != nil {
+				_ = txLock.Abort()
+				lockDone <- err
+				return
+			}
+			if !acq {
+				_ = txLock.Abort()
+				lockDone <- errors.New("expected LockKeyForReadCommittedRefresh to acquire")
+				return
+			}
+			if _, _, err := txLock.Update("accounts", []byte("1"), rebaseAddDelta(20, 0, errCheck)); err != nil {
+				_ = txLock.Abort()
+				lockDone <- err
+				return
+			}
+			lockDone <- txLock.Commit(context.Background())
+		}()
+		go func() {
+			rebaseDone <- txRebase.Commit(context.Background())
+		}()
+
+		var okCount, conflictCount int
+		for i := 0; i < 2; i++ {
+			var err error
+			select {
+			case err = <-lockDone:
+			case err = <-rebaseDone:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("deadlock between LockKeyForReadCommittedRefresh and commit-time rebase")
+			}
+			if err == nil {
+				okCount++
+			} else if errors.Is(err, ErrTxnConflict) {
+				conflictCount++
+			} else {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if okCount != 1 || conflictCount != 1 {
+			t.Fatalf("got ok=%d conflict=%d, want 1/1", okCount, conflictCount)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 110 && got != 120 {
+			t.Fatalf("unexpected final balance = %d, want 110 or 120", got)
+		}
+	})
+
+	t.Run("lock_key_refresh_opposite_order_deadlock", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+		elrMustSeedBalance(t, mgr, "accounts", "2", 100)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if acq, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false); err != nil || !acq {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatalf("tx1 lock 1: acq=%v err=%v", acq, err)
+		}
+		if acq, _, _, _, err := tx2.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte("2"), RowLockModeUpdate, false, false); err != nil || !acq {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatalf("tx2 lock 2: acq=%v err=%v", acq, err)
+		}
+
+		resCh := make(chan error, 2)
+		go func() {
+			_, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(context.Background(), "accounts", []byte("2"), RowLockModeUpdate, false, false)
+			if err != nil {
+				_ = tx1.Abort()
+				resCh <- err
+				return
+			}
+			resCh <- tx1.Commit(context.Background())
+		}()
+		go func() {
+			_, _, _, _, err := tx2.LockKeyForReadCommittedRefresh(context.Background(), "accounts", []byte("1"), RowLockModeUpdate, false, false)
+			if err != nil {
+				_ = tx2.Abort()
+				resCh <- err
+				return
+			}
+			resCh <- tx2.Commit(context.Background())
+		}()
+
+		var okCount, conflictCount int
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-resCh:
+				if err == nil {
+					okCount++
+				} else if errors.Is(err, ErrTxnConflict) {
+					conflictCount++
+				} else {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("deadlock in opposite-order LockKeyForReadCommittedRefresh")
+			}
+		}
+		if okCount != 1 || conflictCount != 1 {
+			t.Fatalf("got ok=%d conflict=%d, want 1/1", okCount, conflictCount)
+		}
+		if tbl := getRowLockTable(mgr); tbl.waiterCount.Load() != 0 {
+			t.Fatalf("leaked waiter entries: waiterCount=%d", tbl.waiterCount.Load())
+		}
+	})
+
+	t.Run("abort_wakes_rebase_wait_ch_in_flight_slot", func(t *testing.T) {
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		slot := &txnInFlightSlot{}
+		mgr.txnCommitMu.Lock()
+		if mgr.txnInFlightKeys == nil {
+			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
+		}
+		mgr.txnInFlightKeys[key] = slot
+		mgr.txnInFlightCount++
+		mgr.txnCommitInFlight.Store(true)
+		mgr.txnCommitMu.Unlock()
+		defer func() {
+			mgr.txnCommitMu.Lock()
+			delete(mgr.txnInFlightKeys, key)
+			if slot.ch != nil {
+				close(slot.ch)
+				slot.ch = nil
+			}
+			mgr.txnInFlightCount--
+			mgr.txnCommitInFlight.Store(false)
+			mgr.txnCommitMu.Unlock()
+		}()
+
+		done := make(chan error, 1)
+		go func() { done <- tx.Commit(context.Background()) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			mgr.txnCommitMu.Lock()
+			allocated := slot.ch != nil
+			mgr.txnCommitMu.Unlock()
+			if allocated {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for lazy slot.ch allocation")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("tx.Abort: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrTxnClosed) {
+				t.Fatalf("tx.Commit = %v, want ErrTxnClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("tx.Commit stayed blocked on rebaseWaitCh after Abort()")
+		}
+	})
+
+	t.Run("prune_waiter_edge_on_release_and_restore", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiter, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		tbl := getRowLockTable(mgr)
+		if acq, err := holder.LockKey(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false); err != nil || !acq {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("holder lock: acq=%v err=%v", acq, err)
+		}
+		if acq, _, deadlock := tbl.tryAcquireOrWait(key, waiter, RowLockModeUpdate); acq || deadlock {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("expected waiter to block: acq=%v deadlock=%v", acq, deadlock)
+		}
+		if tbl.waiterCount.Load() != 1 {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("waiterCount = %d, want 1", tbl.waiterCount.Load())
+		}
+		// Release holder directly; waiter edge referencing holder must be pruned immediately.
+		tbl.releaseOne(holder, key)
+		if tbl.waiterCount.Load() != 0 {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("expected waiter edge pruned on releaseOne, waiterCount=%d", tbl.waiterCount.Load())
+		}
+		// Test restoreMode to non-conflicting mode (Share) when waiter wants Share.
+		if acq, _ := tbl.tryAcquire(key, holder, RowLockModeUpdate); !acq {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("holder re-acquire failed")
+		}
+		if acq, _, deadlock := tbl.tryAcquireOrWait(key, waiter, RowLockModeShare); acq || deadlock {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("expected share waiter to block: acq=%v deadlock=%v", acq, deadlock)
+		}
+		tbl.restoreMode(holder, key, RowLockModeShare)
+		if tbl.waiterCount.Load() != 0 {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("expected waiter edge pruned on restoreMode to non-conflicting Share, waiterCount=%d", tbl.waiterCount.Load())
+		}
+		_ = holder.Abort()
+		_ = waiter.Abort()
+	})
+
+	t.Run("noop_rebase_does_not_stamp_mvcc_version", func(t *testing.T) {
+		for _, mode := range []string{"native", "legacy"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx := context.Background()
+				var mgr *CollectionManager
+				if mode == "native" {
+					_, mgr, _ = openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+				} else {
+					mgr, _ = openLegacyRebaseTestManager(t, "accounts")
+				}
+				elrMustSeedBalance(t, mgr, "accounts", "noop", 100)
+				elrMustSeedBalance(t, mgr, "accounts", "other", 100)
+
+				// Concurrent reader tracks "noop" while txWriter performs a noop rebase on "noop"
+				// alongside a real write to "other".
+				reader, err := mgr.BeginTransaction(TransactionOptions{
+					Isolation:    IsolationReadCommitted,
+					TrackReadSet: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := reader.Get("accounts", []byte("noop")); err != nil {
+					_ = reader.Abort()
+					t.Fatal(err)
+				}
+
+				writer, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if err != nil {
+					_ = reader.Abort()
+					t.Fatal(err)
+				}
+				if _, _, err := writer.StageReadCommittedRebase("accounts", []byte("noop"), rebaseAddDelta(0, 0, errCheck)); err != nil {
+					_ = reader.Abort()
+					_ = writer.Abort()
+					t.Fatal(err)
+				}
+				if _, err := writer.Replace("accounts", []byte("other"), []byte(`{"balance":200}`)); err != nil {
+					_ = reader.Abort()
+					_ = writer.Abort()
+					t.Fatal(err)
+				}
+				if err := writer.Commit(ctx); err != nil {
+					_ = reader.Abort()
+					t.Fatalf("writer commit failed: %v", err)
+				}
+
+				// Because "noop" was not physically modified, reader must commit without ErrTxnConflict!
+				if err := reader.Commit(ctx); err != nil {
+					t.Fatalf("reader got spurious conflict after noop rebase on sibling tx: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("manager_close_wakes_blocked_rebase_commit", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := holder.LockKey(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false); err != nil || !ok {
+			_ = holder.Abort()
+			t.Fatalf("holder lock: ok=%v err=%v", ok, err)
+		}
+
+		txWait, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := txWait.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = holder.Abort()
+			_ = txWait.Abort()
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- txWait.Commit(context.Background()) }()
+
+		tbl := getRowLockTable(mgr)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			tbl.waitMu.Lock()
+			_, waiting := tbl.waiting[txWait]
+			tbl.waitMu.Unlock()
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = holder.Abort()
+				t.Fatalf("timed out waiting for txWait to block")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if err := mgr.Close(); err != nil {
+			_ = holder.Abort()
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, backenddb.ErrClosed) && !errors.Is(err, ErrTxnClosed) {
+				_ = holder.Abort()
+				t.Fatalf("txWait.Commit = %v, want ErrClosed or ErrTxnClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = holder.Abort()
+			t.Fatalf("txWait.Commit stayed blocked after CollectionManager.Close()")
+		}
+		_ = holder.Abort()
+	})
 }
 
 func BenchmarkTxnReadCommittedHotKeyRebaseVsPessimisticLock(b *testing.B) {

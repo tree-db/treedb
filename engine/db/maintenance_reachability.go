@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"runtime"
@@ -68,6 +69,7 @@ type maintenanceReachabilityResult struct {
 	valueLogLiveCopyBytesBySegment   map[uint32]int64
 	leafGenerationLive               leafGenerationLiveScanStats
 	leafFileIDs                      map[uint32]struct{}
+	baseLeafFileIDs                  map[uint32]struct{}
 	counters                         CompactStorageAuditStats
 
 	// Internal evidence for collector-selection tests. These count actual
@@ -126,9 +128,19 @@ func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protected
 	for _, rootID := range protectedRootIDs {
 		addProtected(maintenanceRoot{kind: maintenanceRootUser, rootID: rootID})
 	}
+	var seenSystemRoots map[uint64]struct{}
+	if len(protectedSystemRootIDs) > 1 {
+		seenSystemRoots = make(map[uint64]struct{}, len(protectedSystemRootIDs))
+	}
 	for _, systemRootID := range protectedSystemRootIDs {
 		if systemRootID == 0 || systemRootID == snap.state.SystemRootPageID {
 			continue
+		}
+		if seenSystemRoots != nil {
+			if _, ok := seenSystemRoots[systemRootID]; ok {
+				continue
+			}
+			seenSystemRoots[systemRootID] = struct{}{}
 		}
 		protected, err := collectMaintenanceRootsForSystemRootWithContext(ctx, snap.idx.pager, &snap.reader, systemRootID)
 		if err != nil {
@@ -339,20 +351,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var protMultApplied map[uint64]struct{}
 	if streamDirect {
 		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, baseRootCount)
-		if sharedSubtrees {
+		if sharedSubtrees || (!collectValueLog && leafScan == nil && len(roots) > 1) {
 			visitedPages = make(map[uint64]struct{}, 64)
-			if leafScan != nil {
-				var multPages, multBytes uint64
-				var multErr error
-				protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
-				if multErr != nil {
-					return result, multErr
-				}
-				result.counters.PagesVisited += multPages
-				result.counters.PhysicalBytesRead += multBytes
-				if len(protLeafMult) > 0 {
-					protMultApplied = make(map[uint64]struct{})
-				}
+		}
+		if sharedSubtrees && leafScan != nil {
+			var multPages, multBytes uint64
+			var multErr error
+			protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
+			if multErr != nil {
+				return result, multErr
+			}
+			result.counters.PagesVisited += multPages
+			result.counters.PhysicalBytesRead += multBytes
+			if len(protLeafMult) > 0 {
+				protMultApplied = make(map[uint64]struct{})
 			}
 		}
 	}
@@ -1364,6 +1376,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 
 	for i, root := range roots {
+		if collectLeafFiles && hasExtraProtectedRoots && i == baseRootCount {
+			result.baseLeafFileIDs = maps.Clone(result.leafFileIDs)
+		}
 		isExtraProtectedRoot = i >= baseRootCount
 		valueLogProjection := i < valueLogRootCount
 		if valueLogProjection {
@@ -1394,6 +1409,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if streamDirect && (!sharedSubtrees || i < baseRootCount) && !activeRootSkippedShared {
 			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
+	}
+	if collectLeafFiles && !hasExtraProtectedRoots {
+		result.baseLeafFileIDs = result.leafFileIDs
 	}
 	for fileID, tally := range segmentTallies {
 

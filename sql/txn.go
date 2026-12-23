@@ -2559,7 +2559,10 @@ func execUpdateInTx(
 		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
 		}
-		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
+		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, ids [][]byte, b *memBudget) (*memTable, error) {
+			return loadCollectionRowsByIDs(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, ids, b)
+		}
+		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(ctx, pointLoader), mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return 0, err
 		}

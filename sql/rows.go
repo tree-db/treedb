@@ -153,6 +153,13 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 		}
 	}
 
+	primaryLower := strings.ToLower(sel.From.Name)
+	primaryShort := primaryLower
+	if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
+		primaryShort = primaryShort[dot+1:]
+	}
+	aliasLower := strings.ToLower(sel.From.Alias)
+
 	out := make([]string, len(outCols))
 	anySet := false
 	outIdx := 0
@@ -208,10 +215,20 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 			return nil
 		}
 		if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
-			srcName := id.Parts[len(id.Parts)-1]
-			if st := lookup[strings.ToLower(srcName)]; st != "" {
-				out[outIdx] = st
-				anySet = true
+			switch len(id.Parts) {
+			case 1:
+				if st := lookup[strings.ToLower(id.Parts[0])]; st != "" {
+					out[outIdx] = st
+					anySet = true
+				}
+			case 2:
+				qual := strings.ToLower(id.Parts[0])
+				if qual == primaryLower || qual == primaryShort || (aliasLower != "" && qual == aliasLower) {
+					if st := lookup[strings.ToLower(id.Parts[1])]; st != "" {
+						out[outIdx] = st
+						anySet = true
+					}
+				}
 			}
 		}
 		outIdx++
@@ -379,6 +396,26 @@ func (r *queryRows) ColumnTypeDatabaseTypeName(index int) string {
 	}
 	if index < len(r.colTypes) && r.colTypes[index] != "" {
 		return r.colTypes[index]
+	}
+	if len(r.joinExtracts) > 0 {
+		for _, je := range r.joinExtracts {
+			if je.OutColIdx != index {
+				continue
+			}
+			for i := range r.rows {
+				if je.SourceColIdx < 0 || je.SourceColIdx >= len(r.rows[i].Values) {
+					continue
+				}
+				v := r.rows[i].Values[je.SourceColIdx]
+				if je.Field != "" {
+					v = lookupObjectPath(v, je.Field)
+				}
+				if st := sqlTypeNameFromQueryValueKind(v.Kind); st != "" {
+					return st
+				}
+			}
+			return ""
+		}
 	}
 	for i := range r.rows {
 		if index < len(r.rows[i].Values) {

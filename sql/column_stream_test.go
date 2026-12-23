@@ -98,6 +98,24 @@ func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
 		[]string{"BIGINT"})
 	assertColTypes(`SELECT 'x' AS id FROM typed_dx LIMIT 0`,
 		[]string{""})
+
+	// Qualified join projection must not reuse primary table's column type for another table.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE join_a (id BIGINT PRIMARY KEY, payload BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE join_a: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE join_b (id BIGINT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE join_b: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO join_a (id, payload) VALUES (1, 123)`); err != nil {
+		t.Fatalf("INSERT join_a: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO join_b (id, payload) VALUES (1, 'hello')`); err != nil {
+		t.Fatalf("INSERT join_b: %v", err)
+	}
+	assertColTypes(`SELECT join_b.payload FROM join_a JOIN join_b ON join_a.id = join_b.id`,
+		[]string{"TEXT"})
+	assertColTypes(`SELECT a.payload, b.payload FROM join_a a JOIN join_b b ON a.id = b.id`,
+		[]string{"BIGINT", "TEXT"})
 }
 
 func isArrowBitSet(bitmap []byte, idx int) bool {

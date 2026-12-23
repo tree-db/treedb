@@ -911,4 +911,24 @@ func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
 	if err != nil || !bytes.Equal(got, wantVal) {
 		t.Fatalf("reopened.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
 	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close: %v", err)
+	}
+	// Verify snapshot StoreID rebind mirrors the converged duplicate sibling slot cleanly.
+	if err := RebindDurableRootSnapshotV1(dir); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotV1 on converged slots failed: %v", err)
+	}
+	rebound, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen after rebind: %v", err)
+	}
+	defer func() { _ = rebound.Close() }()
+	got, err = rebound.Get([]byte("k-00000"))
+	if err != nil || !bytes.Equal(got, wantVal) {
+		t.Fatalf("rebound.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
+	}
 }

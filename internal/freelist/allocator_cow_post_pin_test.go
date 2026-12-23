@@ -337,6 +337,12 @@ func TestPostPinTracker_PrePinAllocatedPagesRetainBirthAcrossLagCatchup(t *testi
 	if err := a.AbortCOWCandidateV1(prepUnpinned); err != nil {
 		t.Fatalf("abort unpinned: %v", err)
 	}
+	a.mu.Lock()
+	if a.cow.postPin.undo != nil {
+		a.mu.Unlock()
+		t.Fatal("expected postPin.undo detached (nil) after AbortCOWCandidateV1")
+	}
+	a.mu.Unlock()
 
 	// 3. Activate via lag >= threshold, then clear lag (lag == 0): pre-pin bornSeq MUST survive.
 	a.mu.Lock()
@@ -399,6 +405,12 @@ func TestPostPinTracker_PrePinAllocatedPagesRetainBirthAcrossLagCatchup(t *testi
 		if err := a.PublishActivatedCOWPrefixWithIntervalV1([]*PreparedCOWCandidateV1{prep}, capPin); err != nil {
 			t.Fatalf("step %d publish: %v", step, err)
 		}
+		a.mu.Lock()
+		if a.cow.postPin.undo != nil {
+			a.mu.Unlock()
+			t.Fatalf("step %d: expected postPin.undo detached (nil) after ActivateCOWCandidateV1", step)
+		}
+		a.mu.Unlock()
 		lastHW = prep.Candidate().Generation().HighWater()
 		totalPromoted = a.PostPinTrackerStats().Promoted
 	}

@@ -590,14 +590,18 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	}
 	rollbackTxn := a.cow.txn
 	rollbackStats := a.stats
-	var rollbackPostPinUndo postPinUndoLog
+	prepared := &PreparedCOWCandidateV1{
+		candidateID:   candidateID,
+		rollbackTxn:   rollbackTxn,
+		rollbackStats: rollbackStats,
+	}
 	if a.cow.postPin != nil && a.cow.postPin.Enabled() {
-		a.cow.postPin.beginUndo(&rollbackPostPinUndo)
+		a.cow.postPin.beginUndo(&prepared.rollbackPostPinUndo)
 	}
 	staged, err := rollbackTxn.cloneForPrivateAllocatorPrepare()
 	if err != nil {
 		if a.cow.postPin != nil {
-			a.cow.postPin.rollbackUndo(&rollbackPostPinUndo)
+			a.cow.postPin.rollbackUndo(&prepared.rollbackPostPinUndo)
 		}
 		return nil, err
 	}
@@ -606,7 +610,7 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 		a.cow.txn = rollbackTxn
 		a.stats = rollbackStats
 		if a.cow.postPin != nil {
-			a.cow.postPin.rollbackUndo(&rollbackPostPinUndo)
+			a.cow.postPin.rollbackUndo(&prepared.rollbackPostPinUndo)
 		}
 		if rollbackErr := a.cow.ledger.RollbackPreVisible(candidateID); rollbackErr != nil {
 			return nil, errors.Join(cause, fmt.Errorf("rollback COW reservation: %w", rollbackErr))
@@ -652,11 +656,8 @@ func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	if err != nil {
 		return rollback(err)
 	}
-	prepared := &PreparedCOWCandidateV1{
-		candidate: candidate, candidateID: candidateID, auxiliary: auxiliary,
-		rollbackTxn: rollbackTxn, rollbackStats: rollbackStats,
-		rollbackPostPinUndo: rollbackPostPinUndo,
-	}
+	prepared.candidate = candidate
+	prepared.auxiliary = auxiliary
 	a.cow.prepared = prepared
 	return prepared, nil
 }

@@ -6396,6 +6396,9 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		}
 		db.flushDeferredLeafGenerationRecordLengthIndexes()
 		db.persistCommandWALValueLogRIDWatermarkBestEffort()
+		if maintenanceAlreadyHeld {
+			return nil
+		}
 		return db.convergeDurableRootFallbackIfHighRetiredDebt(false, rawPublishHeld)
 	}
 	writeLocked := true
@@ -6476,6 +6479,9 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 	}
 	db.flushDeferredLeafGenerationRecordLengthIndexes()
 	db.persistCommandWALValueLogRIDWatermarkBestEffort()
+	if maintenanceAlreadyHeld {
+		return nil
+	}
 	return db.convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld)
 }
 

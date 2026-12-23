@@ -442,8 +442,12 @@ var errDurableRootFallbackDidNotConverge = errors.New("command WAL checkpoint fa
 
 // checkpointFallbackMinRetiredPages triggers same-CommitSeq two-slot fallback
 // convergence at the end of Checkpoint() when the lagging alternate slot pins
-// at least this many retired index pages (or >= 10% of highWater).
-const checkpointFallbackMinRetiredPages uint64 = 1024
+// at least this many retired index pages (4 MiB), or >= 10% of highWater once
+// at least checkpointFallbackMinRatioRetiredPages (256 KiB) are retired.
+const (
+	checkpointFallbackMinRetiredPages      uint64 = 1024
+	checkpointFallbackMinRatioRetiredPages uint64 = 64
+)
 
 // convergeDurableRootFallbackIfHighRetiredDebt writes the already-durable
 // selected DurableMetaV1 to the lagging alternate slot when retired index page
@@ -451,7 +455,7 @@ const checkpointFallbackMinRetiredPages uint64 = 1024
 // teardownMu.RLock. Obeys global lock order:
 // teardownMu.RLock -> commandWALRawPublishMu -> writeMu -> durablePublishMu -> runtime.mu.
 func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld bool) error {
-	if db == nil || db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() {
+	if db == nil || db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() || db.privateCOWOwner != nil || db.nativeSemanticActive.Load() {
 		return nil
 	}
 	if !rawPublishHeld && !writeLocked && db.commandWAL {
@@ -475,7 +479,8 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 		return nil
 	}
 	rf := idx.allocator.ReuseFloorStats()
-	if !rf.Valid || (rf.RetiredIDs < checkpointFallbackMinRetiredPages && (rf.HighWater == 0 || rf.RetiredIDs*10 < rf.HighWater)) {
+	if !rf.Valid || (rf.RetiredIDs < checkpointFallbackMinRetiredPages &&
+		(rf.RetiredIDs < checkpointFallbackMinRatioRetiredPages || rf.HighWater == 0 || rf.RetiredIDs*10 < rf.HighWater)) {
 		return nil
 	}
 	db.mu.RLock()

@@ -110,7 +110,7 @@ func (db *DB) runPeriodicNonCOWLeafGC(ctx context.Context) (stats backenddb.Leaf
 	if stats.ManifestRevisionBytesDeleted > 0 {
 		db.vlogGenerationLeafGCDeletedManifestBytes.Add(uint64(stats.ManifestRevisionBytesDeleted))
 	}
-	if err != nil && !(errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && stats.PartialProgress) {
+	if err != nil && !(errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && stats.PartialProgress && !errors.Is(err, context.Canceled)) {
 		db.vlogGenerationLeafGCErrors.Add(1)
 	}
 	return stats, false, err
@@ -493,7 +493,7 @@ func (db *DB) recordNonCOWLeafGCOutcomeWithProgress(st *nonCOWLeafMaintenanceSta
 		st.gcResumePending.Store(false)
 		return nil
 	}
-	if errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && partialProgress {
+	if errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && partialProgress && !errors.Is(err, context.Canceled) {
 		// Bounded slice made forward cursor progress into the pin-free resume
 		// session: clear error backoff and schedule a prompt follow-up slice
 		// without escalating timeout streaks or spamming notifyError.
@@ -820,7 +820,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			return nil
-		} else if errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) {
+		} else if errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) && !errors.Is(packErr, context.Canceled) {
 			// Bounded plan scan made partial progress into the pin-free resume
 			// session: schedule a prompt follow-up without escalating pack
 			// timeout backoff or chaining GC onto an incomplete plan slice.

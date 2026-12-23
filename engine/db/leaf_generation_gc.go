@@ -435,7 +435,7 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 			savedSubtrees += recSaved
 		}
 		if err != nil {
-			if savedSubtrees > 0 && (errors.Is(err, ErrLeafGenerationScanIncomplete) || ctx.Err() != nil) {
+			if savedSubtrees > 0 && (errors.Is(err, ErrLeafGenerationScanIncomplete) || (ctx.Err() != nil && !errors.Is(err, context.Canceled))) {
 				outcome.stats.PartialProgress = true
 				if !errors.Is(err, ErrLeafGenerationScanIncomplete) {
 					err = makeLeafGenerationScanBudgetError(savedSubtrees, 0, opts.scanPageBudget, err)

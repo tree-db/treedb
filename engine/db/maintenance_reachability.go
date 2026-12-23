@@ -571,6 +571,27 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	resumePlan := resumeActive && collectLeafTotals && !collectLeafFiles && !collectValueLog && !streamDirect
 	var resumeFileIDStacks [maxLeafGenerationResumeDepth + 1][]uint32
 	var resumeIncomplete [maxLeafGenerationResumeDepth + 1]bool
+	saveResumeGC := func(pageID uint64, depth int) {
+		if !resumeGC || depth > maxLeafGenerationResumeDepth {
+			return
+		}
+		if !resumeIncomplete[depth] {
+			ids := resumeFileIDStacks[depth]
+			if len(ids) > 1 {
+				slices.Sort(ids)
+				ids = slices.Compact(ids)
+			}
+			if opts.resumeSession.storeGC(snap.idx, pageID, depth, ids) {
+				result.resumeStored++
+			}
+			if depth > 0 {
+				resumeFileIDStacks[depth-1] = append(resumeFileIDStacks[depth-1], ids...)
+			}
+			resumeFileIDStacks[depth] = ids[:0]
+		} else if depth > 0 {
+			resumeIncomplete[depth-1] = true
+		}
+	}
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
 		if visitedPages != nil {
@@ -609,10 +630,19 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					if recordLeafFiles && !entry.leafFilesRecorded {
 						recordMemoLeafFiles(pageID)
 					}
+					if resumeGC && depth > 0 {
+						resumeIncomplete[min(depth-1, maxLeafGenerationResumeDepth)] = true
+					}
 					result.counters.MemoHits++
 					return entry.leafTotals, nil
 				}
 			} else if stats, ok := leafMemo[pageID]; ok {
+				if resumeGC && depth > 0 {
+					// leafMemo does not carry raw fileIDs; mark ancestors
+					// incomplete so GC never caches a truncated subtree list
+					// when an uncached shared child is skipped.
+					resumeIncomplete[min(depth-1, maxLeafGenerationResumeDepth)] = true
+				}
 				result.counters.MemoHits++
 				return stats, nil
 			}
@@ -814,24 +844,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return nil, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
 		}
 		if streamDirect {
-			if resumeGC && depth <= maxLeafGenerationResumeDepth {
-				if !resumeIncomplete[depth] {
-					ids := resumeFileIDStacks[depth]
-					if len(ids) > 1 {
-						slices.Sort(ids)
-						ids = slices.Compact(ids)
-					}
-					if opts.resumeSession.storeGC(snap.idx, pageID, depth, ids) {
-						result.resumeStored++
-					}
-					if depth > 0 {
-						resumeFileIDStacks[depth-1] = append(resumeFileIDStacks[depth-1], ids...)
-					}
-					resumeFileIDStacks[depth] = ids[:0]
-				} else if depth > 0 {
-					resumeIncomplete[depth-1] = true
-				}
-			}
+			saveResumeGC(pageID, depth)
 			return nil, nil
 		}
 		if useMemo {
@@ -839,6 +852,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		} else {
 			leafMemo[pageID] = entry.leafTotals
 		}
+		saveResumeGC(pageID, depth)
 		if resumePlan && depth <= maxLeafGenerationResumeDepth && !resumeIncomplete[depth] {
 			if opts.resumeSession.storePlan(snap.idx, pageID, depth, entry.leafTotals) {
 				result.resumeStored++

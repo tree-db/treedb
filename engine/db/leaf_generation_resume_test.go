@@ -504,3 +504,106 @@ func TestLeafGenerationPlan_ResumesAcrossTightBudgets(t *testing.T) {
 		t.Fatalf("warm resumed plan Generations mismatch:\n got=%+v\nwant=%+v", warmPlan.Generations, wantPlan.Generations)
 	}
 }
+
+func TestLeafGenerationGC_ResumesNonStreamingExplicitRoots(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationResumeTestDB(t, false)
+	ctx := context.Background()
+
+	const numRoots = 16
+	explicitRoots := make([]uint64, 0, numRoots)
+	for r := 0; r < numRoots; r++ {
+		if r%2 == 0 {
+			if err := leafLog.rotateLeaf(); err != nil {
+				t.Fatalf("rotateLeaf %d: %v", r, err)
+			}
+		}
+		kvs := make([]any, 0, 128*2)
+		for i := 0; i < 128; i++ {
+			kvs = append(kvs, fmt.Sprintf("ns%02d/k-%04d", r, i), bytes.Repeat([]byte{byte(r + 1), byte(i)}, 48))
+		}
+		rid, err := db.PublishOrderedRootIterator(0, mustFrozenRawMemtable(t, kvs...).NewIterator(nil, nil))
+		if err != nil {
+			t.Fatalf("PublishOrderedRootIterator %d: %v", r, err)
+		}
+		explicitRoots = append(explicitRoots, rid)
+	}
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	// Baseline unbudgeted non-streaming scan (multiple ExplicitRootIDs disables streamDirect).
+	wantScan, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:              maintenanceReachabilityLeafFileIDs,
+		ExplicitRootIDs:         explicitRoots,
+		DisableLeafSubtreeCache: true,
+		disableStreamDirect:     true,
+	})
+	if err != nil {
+		t.Fatalf("baseline explicit-root scan: %v", err)
+	}
+	if len(wantScan.leafFileIDs) == 0 {
+		t.Fatal("expected non-empty baseline leafFileIDs")
+	}
+
+	session := db.leafGenerationResumeSession()
+	session.detach()
+
+	const pageBudget = 5
+	var (
+		gotScan        maintenanceReachabilityResult
+		incompleteHits int
+		slicesRun      int
+	)
+	for slicesRun < 80 {
+		res, scanErr := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:              maintenanceReachabilityLeafFileIDs,
+			ExplicitRootIDs:         explicitRoots,
+			DisableLeafSubtreeCache: true,
+			disableStreamDirect:     true,
+			resumeSession:           session,
+			resumePageBudget:        pageBudget,
+		})
+		slicesRun++
+		if errors.Is(scanErr, ErrLeafGenerationScanIncomplete) {
+			if res.resumeStored == 0 {
+				t.Fatalf("slice %d: expected non-streaming GC scan to save forward progress (err=%v)", slicesRun, scanErr)
+			}
+			incompleteHits++
+			continue
+		}
+		if scanErr != nil {
+			t.Fatalf("budgeted non-streaming GC scan slice %d: %v", slicesRun, scanErr)
+		}
+		gotScan = res
+		break
+	}
+	if incompleteHits == 0 {
+		t.Fatalf("expected non-streaming GC scan with budget=%d to yield ErrLeafGenerationScanIncomplete", pageBudget)
+	}
+	if !reflect.DeepEqual(gotScan.leafFileIDs, wantScan.leafFileIDs) {
+		t.Fatalf("non-streaming resumed leafFileIDs mismatch:\n got=%v\nwant=%v", gotScan.leafFileIDs, wantScan.leafFileIDs)
+	}
+}
+
+func TestLeafGenerationResume_PreservesContextCanceled(t *testing.T) {
+	// Explicit context.Canceled must remain unchanged even when saved > 0.
+	canceledErr := makeLeafGenerationScanBudgetError(3, 1, 50, context.Canceled)
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Fatalf("expected errors.Is(err, context.Canceled), got %v", canceledErr)
+	}
+	if errors.Is(canceledErr, ErrLeafGenerationScanIncomplete) {
+		t.Fatalf("context.Canceled must not be classified as ErrLeafGenerationScanIncomplete: %v", canceledErr)
+	}
+
+	// DeadlineExceeded with forward progress wraps both sentinels.
+	dlErr := makeLeafGenerationScanBudgetError(3, 1, 50, context.DeadlineExceeded)
+	if !errors.Is(dlErr, ErrLeafGenerationScanIncomplete) {
+		t.Fatalf("expected ErrLeafGenerationScanIncomplete on DeadlineExceeded with progress, got %v", dlErr)
+	}
+	if !errors.Is(dlErr, context.DeadlineExceeded) {
+		t.Fatalf("expected wrapped context.DeadlineExceeded preserved, got %v", dlErr)
+	}
+}

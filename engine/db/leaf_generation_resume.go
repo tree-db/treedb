@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -399,9 +400,12 @@ func (s *leafGenerationResumeSession) stats() (entries int, bytes int64) {
 }
 
 func makeLeafGenerationScanBudgetError(saved int, hits uint64, pageBudget int, cause error) error {
+	if errors.Is(cause, context.Canceled) {
+		return cause
+	}
 	if saved > 0 {
 		if cause != nil {
-			return fmt.Errorf("%w: saved %d subtrees (%v)", ErrLeafGenerationScanIncomplete, saved, cause)
+			return fmt.Errorf("%w: saved %d subtrees (%w)", ErrLeafGenerationScanIncomplete, saved, cause)
 		}
 		return fmt.Errorf("%w: saved %d subtrees (page budget %d)", ErrLeafGenerationScanIncomplete, saved, pageBudget)
 	}

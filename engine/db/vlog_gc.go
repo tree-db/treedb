@@ -508,6 +508,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					}
 				}
 				if db.durablePublishMu.TryLock() {
+					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil &&
 						view.idx.id == scanBasis.incarnation.indexID &&
@@ -523,10 +524,14 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 									systemRootPageID: scanBasis.systemRootID,
 									incarnation:      scanBasis.incarnation,
 								}, ledgerTotals, false)
+								seededLedger = true
 							}
 						}
 					}
 					db.durablePublishMu.Unlock()
+					if seededLedger && !db.readOnly && !db.publicationPoisoned.Load() {
+						db.persistValueLogSegmentLedger()
+					}
 				}
 				visibleCounts.close()
 			}

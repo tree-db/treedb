@@ -265,3 +265,66 @@ func TestTxnReadCommittedRefreshFastPath_SavepointRollbackRestoresCurrentMeta(t 
 		t.Fatalf("expected idx_balance restored after rollback+refresh, got %+v", meta.Indexes)
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_RestoreLastRowLockForcesFullRefresh(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_rowlock_restore", true)
+	elrMustSeedBalance(t, mgr, "rc_rowlock_restore", "k1", 10)
+	elrMustSeedBalance(t, mgr, "rc_rowlock_restore", "k2", 20)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if _, err := rc.LockKey(context.Background(), "rc_rowlock_restore", []byte("k1"), RowLockModeUpdate, false, false); err != nil {
+		t.Fatalf("lock k1: %v", err)
+	}
+	if _, err := rc.LockKey(context.Background(), "rc_rowlock_restore", []byte("k2"), RowLockModeUpdate, false, false); err != nil {
+		t.Fatalf("lock k2: %v", err)
+	}
+
+	// Releasing one lock while another remains on the same collection does not force full refresh.
+	rc.RestoreRowLock("rc_rowlock_restore", []byte("k1"), RowLockModeNone, false)
+	if rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=false while k2 lock is still held")
+	}
+
+	// Releasing the last lock on the collection forces full refresh on next RefreshSnapshot.
+	rc.RestoreRowLock("rc_rowlock_restore", []byte("k2"), RowLockModeNone, false)
+	if !rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=true after releasing last lock on collection")
+	}
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after releasing last lock: %v", err)
+	}
+	if rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh cleared after full refresh")
+	}
+}
+
+func TestTxnReadCommittedRefreshFastPath_StageReplaceAllDocumentsForcesFullRefresh(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_replace_all", true)
+	elrMustSeedBalance(t, mgr, "rc_replace_all", "k1", 10)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if err := rc.StageReplaceAllDocuments("rc_replace_all", []DocumentRecord{
+		{ID: []byte("k2"), Document: []byte(`{"balance":99}`)},
+	}); err != nil {
+		t.Fatalf("StageReplaceAllDocuments: %v", err)
+	}
+	if !rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=true after StageReplaceAllDocuments")
+	}
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after StageReplaceAllDocuments: %v", err)
+	}
+	if rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh cleared after full refresh")
+	}
+}

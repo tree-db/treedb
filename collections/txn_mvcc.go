@@ -1445,9 +1445,13 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	key := txnKeyID{collection: collectionName, docID: string(id)}
 	tbl := getRowLockTable(tx.manager)
 	if !existed {
+		hadColLock := tx.hasRowLockOnCollectionLocked(collectionName)
 		tbl.releaseOne(tx, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
+		if hadColLock && !tx.hasRowLockOnCollectionLocked(collectionName) {
+			tx.forceFullRefresh = true
+		}
 		if !tx.shouldTrackReadsLocked() {
 			if st := tx.collections[collectionName]; st != nil {
 				_, hasStagedWrite := st.writes[key.docID]
@@ -3990,6 +3994,7 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 	}
 	st.writes = make(map[string]txnStagedWrite, len(docs)+len(snapIDs))
 	st.hasWrites = false
+	tx.forceFullRefresh = true
 	for _, id := range snapIDs {
 		if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 			return err

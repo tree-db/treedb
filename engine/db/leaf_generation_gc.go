@@ -148,10 +148,21 @@ func manifestHasDeletedLeafGenerationRecord(manifest *leafGenerationManifest) bo
 }
 
 func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions) (LeafGenerationGCStats, error) {
-	return db.leafGenerationGCWithOwner(ctx, opts, nil)
+	return db.leafGenerationGCWithOwnerAndTryLock(ctx, opts, nil, false)
+}
+
+// TryLeafGenerationGC attempts one leaf-generation GC pass without waiting for
+// the backend maintenance lock. If another operation already holds
+// maintenanceMu, it returns ErrMaintenanceBusy immediately.
+func (db *DB) TryLeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions) (LeafGenerationGCStats, error) {
+	return db.leafGenerationGCWithOwnerAndTryLock(ctx, opts, nil, true)
 }
 
 func (db *DB) leafGenerationGCWithOwner(ctx context.Context, opts LeafGenerationGCOptions, owner *transactionowner.Owner) (LeafGenerationGCStats, error) {
+	return db.leafGenerationGCWithOwnerAndTryLock(ctx, opts, owner, false)
+}
+
+func (db *DB) leafGenerationGCWithOwnerAndTryLock(ctx context.Context, opts LeafGenerationGCOptions, owner *transactionowner.Owner, tryLock bool) (LeafGenerationGCStats, error) {
 	if db == nil {
 		return LeafGenerationGCStats{}, fmt.Errorf("missing db")
 	}
@@ -165,8 +176,14 @@ func (db *DB) leafGenerationGCWithOwner(ctx context.Context, opts LeafGeneration
 		ctx = context.Background()
 	}
 
-	if err := db.lockMaintenanceContext(ctx); err != nil {
-		return LeafGenerationGCStats{}, err
+	if tryLock {
+		if !db.maintenanceMu.TryLock() {
+			return LeafGenerationGCStats{}, ErrMaintenanceBusy
+		}
+	} else {
+		if err := db.lockMaintenanceContext(ctx); err != nil {
+			return LeafGenerationGCStats{}, err
+		}
 	}
 	defer db.maintenanceMu.Unlock()
 
@@ -818,6 +835,21 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 // and never marks live or sealed generations deleted.
 func (db *DB) PruneDeletedLeafGenerations() (generationsDeleted int, filesDeleted int, err error) {
 	return db.pruneDeletedLeafGenerations(true)
+}
+
+// TryPruneDeletedLeafGenerations prunes already-Deleted leaf-generation
+// manifest records without waiting for the backend maintenance lock. If another
+// operation already holds maintenanceMu, it returns ErrMaintenanceBusy
+// immediately.
+func (db *DB) TryPruneDeletedLeafGenerations() (generationsDeleted int, filesDeleted int, err error) {
+	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
+		return 0, 0, nil
+	}
+	if !db.maintenanceMu.TryLock() {
+		return 0, 0, ErrMaintenanceBusy
+	}
+	defer db.maintenanceMu.Unlock()
+	return db.pruneDeletedLeafGenerations(false)
 }
 
 func (db *DB) pruneDeletedLeafGenerations(lockMaintenance bool) (generationsDeleted int, filesDeleted int, err error) {

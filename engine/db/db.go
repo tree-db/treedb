@@ -7447,10 +7447,11 @@ func (db *DB) outerLeafReuseDependenciesActive(candidateFileIDs []uint32) bool {
 }
 
 // ctxMutex is a zero-value-usable binary semaphore supporting Lock, Unlock,
-// TryLock, and event-driven context cancellation via LockContext.
+// TryLock, IsLocked, and event-driven context cancellation via LockContext.
 type ctxMutex struct {
 	once sync.Once
 	ch   chan struct{}
+	held atomic.Bool
 }
 
 func (m *ctxMutex) init() {
@@ -7462,10 +7463,12 @@ func (m *ctxMutex) init() {
 func (m *ctxMutex) Lock() {
 	m.init()
 	m.ch <- struct{}{}
+	m.held.Store(true)
 }
 
 func (m *ctxMutex) Unlock() {
 	m.init()
+	m.held.Store(false)
 	select {
 	case <-m.ch:
 	default:
@@ -7477,10 +7480,15 @@ func (m *ctxMutex) TryLock() bool {
 	m.init()
 	select {
 	case m.ch <- struct{}{}:
+		m.held.Store(true)
 		return true
 	default:
 		return false
 	}
+}
+
+func (m *ctxMutex) IsLocked() bool {
+	return m.held.Load()
 }
 
 func (m *ctxMutex) LockContext(ctx context.Context) error {
@@ -7498,6 +7506,7 @@ func (m *ctxMutex) LockContext(ctx context.Context) error {
 			<-m.ch
 			return err
 		}
+		m.held.Store(true)
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

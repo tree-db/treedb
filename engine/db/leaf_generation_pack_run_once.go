@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"treedb.dev/internal/transactionowner"
 )
@@ -25,6 +27,15 @@ type LeafGenerationPackRunOnceStats struct {
 // selection, and either runs one pack pass or reports why it skipped.
 func (db *DB) LeafGenerationPackRunOnce(ctx context.Context, opts LeafGenerationPackFromPlanOptions) (LeafGenerationPackRunOnceStats, error) {
 	return db.leafGenerationPackRunOnce(ctx, opts, true)
+}
+
+// TryLeafGenerationPackRunOnce computes the current plan, applies bounded
+// selection, and acquires the backend maintenance lock without waiting before
+// running the rewrite. If another operation already holds maintenanceMu when
+// packing is about to begin, it returns ErrMaintenanceBusy immediately with
+// SkipReason="maintenance_busy".
+func (db *DB) TryLeafGenerationPackRunOnce(ctx context.Context, opts LeafGenerationPackFromPlanOptions) (LeafGenerationPackRunOnceStats, error) {
+	return db.leafGenerationPackRunOnceWithOwnerAndTryLock(ctx, opts, true, nil, true)
 }
 
 // LeafGenerationPackRunOnceForPrivateCOW runs only this equivalent physical
@@ -56,6 +67,10 @@ func (db *DB) leafGenerationPackRunOnce(ctx context.Context, opts LeafGeneration
 }
 
 func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, owner *transactionowner.Owner) (LeafGenerationPackRunOnceStats, error) {
+	return db.leafGenerationPackRunOnceWithOwnerAndTryLock(ctx, opts, lockMaintenance, owner, false)
+}
+
+func (db *DB) leafGenerationPackRunOnceWithOwnerAndTryLock(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, owner *transactionowner.Owner, tryLock bool) (LeafGenerationPackRunOnceStats, error) {
 	var stats LeafGenerationPackRunOnceStats
 	plan, err := db.leafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts), owner)
 	if err != nil {
@@ -77,12 +92,64 @@ func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafG
 	stats.Selection = selection
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
+	if tryLock && lockMaintenance {
+		if !db.maintenanceMu.TryLock() {
+			stats.SkipReason = "maintenance_busy"
+			return stats, ErrMaintenanceBusy
+		}
+		defer db.maintenanceMu.Unlock()
+		lockMaintenance = false
+	}
 	packStats, err := db.leafGenerationPackSelected(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance)
 	stats.Transition = packStats.transition
 	if err != nil {
+		if isLeafGenerationPackCandidateGoneError(err, selection.GenerationIDs) {
+			stats.SkipReason = "candidate_generation_gone"
+			return stats, nil
+		}
 		return stats, err
 	}
 	stats.Pack = packStats
 	stats.Ran = true
 	return stats, nil
+}
+
+// isLeafGenerationPackCandidateGoneError reports whether err is the exact
+// disappeared or non-sealed candidate error emitted by
+// resolveLeafGenerationPackSourceFileIDs for one of the planned candidateIDs.
+func isLeafGenerationPackCandidateGoneError(err error, candidateIDs []uint64) bool {
+	if err == nil || len(candidateIDs) == 0 {
+		return false
+	}
+	msg := err.Error()
+	const prefix = "leaf generation pack: generation "
+	if !strings.HasPrefix(msg, prefix) {
+		return false
+	}
+	rest := msg[len(prefix):]
+	space := strings.IndexByte(rest, ' ')
+	if space <= 0 {
+		return false
+	}
+	genID, parseErr := strconv.ParseUint(rest[:space], 10, 64)
+	if parseErr != nil {
+		return false
+	}
+	found := false
+	for _, id := range candidateIDs {
+		if id == genID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	suffix := rest[space+1:]
+	if suffix == "not found" {
+		return true
+	}
+	const statePrefix = `state="`
+	wantSuffix := fmt.Sprintf(`", want %q`, leafGenerationStateSealed)
+	return strings.HasPrefix(suffix, statePrefix) && strings.HasSuffix(suffix, wantSuffix)
 }

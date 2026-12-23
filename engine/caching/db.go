@@ -9031,12 +9031,15 @@ func (db *DB) checkpointForBackendMaintenance() error {
 	return db.runWithBackendMaintenance(nil)
 }
 
+var errBackendMaintenanceSkippedBusy = errors.New("cachingdb: backend maintenance skipped (busy)")
+
 type backendMaintenanceOptions struct {
 	// completeAdmittedCOW belongs only to the named owner-qualified rewrite.
 	// Once admitted under flushMu, Close waits for reconciliation and refresh.
 	completeAdmittedCOW   bool
 	skipCheckpoint        bool
 	skipRetainedPruneWait bool
+	skipIfBusy            func() bool
 	afterCOWRefresh       func() error
 	cowCheckpointFallback bool
 }
@@ -9088,6 +9091,9 @@ func (db *DB) runWithBackendMaintenanceOptionsSplit(opts backendMaintenanceOptio
 			return backendMaintenanceError("checkpoint", err), nil
 		}
 	}
+	if opts.skipIfBusy != nil && opts.skipIfBusy() {
+		return errBackendMaintenanceSkippedBusy, nil
+	}
 	if db.cow != nil {
 		db.flushMu.Lock()
 		defer db.flushMu.Unlock()
@@ -9113,7 +9119,11 @@ func (db *DB) runWithBackendMaintenanceOptionsSplit(opts backendMaintenanceOptio
 		}
 	}
 	if fn != nil {
-		fnErr = backendMaintenanceError("callback", fn())
+		rawFnErr := fn()
+		if errors.Is(rawFnErr, errBackendMaintenanceSkippedBusy) {
+			return errBackendMaintenanceSkippedBusy, nil
+		}
+		fnErr = backendMaintenanceError("callback", rawFnErr)
 	}
 	if db.closing.Load() && !opts.completeAdmittedCOW {
 		return fnErr, nil
@@ -29300,6 +29310,10 @@ planned:
 			)
 		}
 		if errors.Is(err, context.Canceled) {
+			db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+			return
+		}
+		if backenddb.IsCompactStorageOnlyStaleRootError(err) {
 			db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 			return
 		}

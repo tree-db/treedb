@@ -97,3 +97,59 @@ func TestOpenBackendWithCachedLeafLog_AutomaticallySchedulesLeafMaintenance(t *t
 		}
 	}
 }
+
+func TestRunCachedBackendMaintenance_MarksNonCOWMaintenanceActive(t *testing.T) {
+	dir := t.TempDir()
+	opts := OptionsFor(ProfileCommandWALDurable, dir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.JournalLanes = 1
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = -1
+	opts.ValueLog.Generational.Policy = ValueLogGenerationHotWarmCold
+
+	database, err := openBackendWithCachedServices(opts)
+	if err != nil {
+		t.Fatalf("openBackendWithCachedServices: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if database.cached == nil || database.cached.COWMode() {
+		t.Fatalf("expected non-COW cached service, got cached=%v cow=%v", database.cached != nil, database.cached != nil && database.cached.COWMode())
+	}
+
+	if database.cached.NonCOWBackendMaintenanceActive() {
+		t.Fatal("expected NonCOWBackendMaintenanceActive()==false initially")
+	}
+
+	called := false
+	if err := database.runCachedBackendMaintenance(func() error {
+		called = true
+		if !database.cached.NonCOWBackendMaintenanceActive() {
+			t.Fatal("expected NonCOWBackendMaintenanceActive()==true inside runCachedBackendMaintenance")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("runCachedBackendMaintenance: %v", err)
+	}
+	if !called {
+		t.Fatal("expected maintenance callback to run")
+	}
+	if database.cached.NonCOWBackendMaintenanceActive() {
+		t.Fatal("expected NonCOWBackendMaintenanceActive()==false after runCachedBackendMaintenance returns")
+	}
+
+	// Panic inside fn must still clear the non-COW maintenance active counter.
+	func() {
+		defer func() { _ = recover() }()
+		_ = database.runCachedBackendMaintenance(func() error {
+			if !database.cached.NonCOWBackendMaintenanceActive() {
+				t.Error("expected NonCOWBackendMaintenanceActive()==true before panic")
+			}
+			panic("boom")
+		})
+	}()
+	if database.cached.NonCOWBackendMaintenanceActive() {
+		t.Fatal("expected NonCOWBackendMaintenanceActive()==false after panic in callback")
+	}
+}

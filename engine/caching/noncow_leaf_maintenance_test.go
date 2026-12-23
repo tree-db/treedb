@@ -11,6 +11,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 )
 
 type nonCOWLeafMaintStubBackend struct {
@@ -23,6 +24,9 @@ type nonCOWLeafMaintStubBackend struct {
 	hasCandCalls  int
 	debtGens      int
 	debtBytes     int64
+	maintActive   bool
+	pruneErr      error
+	pruneCalls    int
 	hasSegCand    bool
 	hasRevCand    bool
 	packResp      backenddb.LeafGenerationPackRunOnceStats
@@ -48,6 +52,34 @@ func (b *nonCOWLeafMaintStubBackend) LeafGenerationSealedCount() int {
 	defer b.mu.Unlock()
 	b.countCalls++
 	return b.debtGens
+}
+
+func (b *nonCOWLeafMaintStubBackend) MaintenanceActive() bool {
+	b.mu.Lock()
+	active := b.maintActive
+	b.mu.Unlock()
+	if active {
+		return true
+	}
+	if b.DB != nil {
+		return b.DB.MaintenanceActive()
+	}
+	return false
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryLeafGenerationGC(ctx context.Context, opts backenddb.LeafGenerationGCOptions) (backenddb.LeafGenerationGCStats, error) {
+	return b.LeafGenerationGC(ctx, opts)
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryLeafGenerationPackRunOnce(ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+	return b.LeafGenerationPackRunOnce(ctx, opts)
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryPruneDeletedLeafGenerations() (int, int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneCalls++
+	return 0, 0, b.pruneErr
 }
 
 func (b *nonCOWLeafMaintStubBackend) LeafGenerationHasGCCandidates() (bool, bool, uint64, uint64, uint64, uint64) {
@@ -1118,5 +1150,200 @@ func TestNonCOWLeafMaintenance_ProcessGateBoundsConcurrency(t *testing.T) {
 	stub.mu.Unlock()
 	if packCalls != 1 || gcCalls != 1 {
 		t.Fatalf("after gate release pack=%d gc=%d want 1/1", packCalls, gcCalls)
+	}
+}
+
+type leafGCStaleRootCandidateBackend struct {
+	*leafGCPeriodicBackend
+}
+
+func (b *leafGCStaleRootCandidateBackend) LeafGenerationHasGCCandidates() (bool, bool, uint64, uint64, uint64, uint64) {
+	return true, false, 1, 2, 3, 0
+}
+
+func TestVlogGenerationGCMaintenance_SuppressesStaleRecoverableRoot(t *testing.T) {
+	staleErr := errors.Join(backenddb.ErrRecoverableRootSetStale, rootpublication.ErrInvalidCandidate)
+	db, baseBackend := openLeafGCPeriodicTestDB(t, backenddb.LeafGenerationGCStats{}, staleErr)
+	backend := &leafGCStaleRootCandidateBackend{leafGCPeriodicBackend: baseBackend}
+	db.backend = backend
+	var notified atomic.Int32
+	db.notifyError = func(error) {
+		notified.Add(1)
+	}
+	db.vlogGenerationLeafGCLastCleanValid.Store(true)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		automatic:      true,
+		skipCheckpoint: true,
+	})
+	if _, calls := backend.recordedLeafGC(); calls != 1 {
+		t.Fatalf("leaf GC calls=%d want 1", calls)
+	}
+	if got := notified.Load(); got != 0 {
+		t.Fatalf("expected stale recoverable-root error suppressed on standard cached store, got notifyError=%d", got)
+	}
+	if got := db.vlogGenerationSchedulerState.Load(); got != vlogGenerationSchedulerIdle {
+		t.Fatalf("scheduler state=%d want idle (%d)", got, vlogGenerationSchedulerIdle)
+	}
+	if db.vlogGenerationLeafGCLastCleanValid.Load() {
+		t.Fatal("expected clean-scan memo invalidated after stale recoverable-root error")
+	}
+
+	// Mixed stale + hard failure must still be surfaced.
+	mixedErr := errors.Join(staleErr, errors.New("disk I/O failure"))
+	backend.mu.Lock()
+	backend.leafGCErr = mixedErr
+	backend.mu.Unlock()
+	db.vlogGenerationLastGCUnixNano.Store(0)
+	db.vlogGenerationLastGCNoopUnixNano.Store(0)
+	forceVlogMaintenanceIdle(db)
+	var lastErr atomic.Value
+	db.notifyError = func(err error) {
+		notified.Add(1)
+		lastErr.Store(err)
+	}
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		automatic:      true,
+		skipCheckpoint: true,
+	})
+	if got := notified.Load(); got != 1 {
+		t.Fatalf("expected mixed stale+hard error to notifyError once, got %d", got)
+	}
+	if err, _ := lastErr.Load().(error); err == nil || !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		t.Fatalf("expected notified mixed error wrapping ErrRecoverableRootSetStale, got %v", err)
+	}
+	if got := db.vlogGenerationSchedulerState.Load(); got != vlogGenerationSchedulerError {
+		t.Fatalf("scheduler state=%d want error (%d)", got, vlogGenerationSchedulerError)
+	}
+}
+
+func TestNonCOWLeafGC_SkipsCleanlyWhileBackendMaintenanceLockHeld(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	var notified atomic.Int32
+	db.notifyError = func(error) {
+		notified.Add(1)
+	}
+
+	assertSkippedCleanly := func(label string, now time.Time) {
+		t.Helper()
+		start := time.Now()
+		if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); ran {
+			t.Fatalf("%s: expected GC tick to skip while backend maintenance active", label)
+		}
+		if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); ran {
+			t.Fatalf("%s: expected pack tick to skip while backend maintenance active", label)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("%s: expected immediate skip without waiting on maintenance lock, took %s", label, elapsed)
+		}
+		if db.vlogGenerationMaintenanceActive.Load() {
+			t.Fatalf("%s: vlogGenerationMaintenanceActive must remain false on busy skip", label)
+		}
+		if st.gcTimeoutStreak.Load() != 0 || st.packTimeoutStreak.Load() != 0 {
+			t.Fatalf("%s: unexpected timeout streak escalation: gc=%d pack=%d", label, st.gcTimeoutStreak.Load(), st.packTimeoutStreak.Load())
+		}
+		if st.lastGCAttemptNS.Load() != 0 || st.lastPackAttemptNS.Load() != 0 {
+			t.Fatalf("%s: busy skip must not stamp attempt cooldowns: gc=%d pack=%d", label, st.lastGCAttemptNS.Load(), st.lastPackAttemptNS.Load())
+		}
+		if notified.Load() != 0 {
+			t.Fatalf("%s: busy skip must not notifyError, got %d", label, notified.Load())
+		}
+		stub.mu.Lock()
+		gcCalls, packCalls := stub.gcCalls, stub.packCalls
+		stub.mu.Unlock()
+		if gcCalls != 0 || packCalls != 0 {
+			t.Fatalf("%s: backend invoked while busy: gc=%d pack=%d", label, gcCalls, packCalls)
+		}
+	}
+
+	now := time.Now()
+
+	// Case 1: backend reports MaintenanceActive()==true (e.g. CompactStorage / VacuumIndexOnline holding maintenanceMu).
+	stub.mu.Lock()
+	stub.maintActive = true
+	stub.mu.Unlock()
+	assertSkippedCleanly("backend.MaintenanceActive", now)
+	stub.mu.Lock()
+	stub.maintActive = false
+	stub.mu.Unlock()
+
+	// Case 2: kv.DB.runCachedBackendMaintenance marked non-COW backend maintenance active.
+	endMaint := db.BeginNonCOWBackendMaintenance()
+	assertSkippedCleanly("BeginNonCOWBackendMaintenance", now)
+	endMaint()
+	endMaint() // idempotent release
+
+	// Once released, the very next GC tick proceeds immediately and reclaims.
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); !ran {
+		t.Fatal("expected GC tick to run immediately after backend maintenance release")
+	}
+	stub.mu.Lock()
+	gcCalls := stub.gcCalls
+	stub.mu.Unlock()
+	if gcCalls != 1 {
+		t.Fatalf("after release gcCalls=%d want 1", gcCalls)
+	}
+	if st.gcTimeoutStreak.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("unexpected error/streak after clean GC run: streak=%d notified=%d", st.gcTimeoutStreak.Load(), notified.Load())
+	}
+
+	// Case 3: late ErrMaintenanceBusy from TryLeafGenerationGC / TryLeafGenerationPackRunOnce
+	// must bypass reconciliation, cooldown stamping, attempt counters, and backoff.
+	st.lastGCAttemptNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	prevGCRuns := db.vlogGenerationLeafGCRuns.Load()
+	prevGCErrors := db.vlogGenerationLeafGCErrors.Load()
+	prevPackAttempts := db.vlogGenerationLeafPackAttempts.Load()
+	prevPackAdmitted := db.vlogGenerationLeafPackAdmitted.Load()
+	stub.mu.Lock()
+	stub.gcErr = backenddb.ErrMaintenanceBusy
+	stub.packErr = backenddb.ErrMaintenanceBusy
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); ran {
+		t.Fatal("expected GC tick returning ErrMaintenanceBusy to return false")
+	}
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); ran {
+		t.Fatal("expected pack tick returning ErrMaintenanceBusy to return false")
+	}
+	if st.gcTimeoutStreak.Load() != 0 || st.packTimeoutStreak.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("ErrMaintenanceBusy escalated state: gcStreak=%d packStreak=%d notified=%d",
+			st.gcTimeoutStreak.Load(), st.packTimeoutStreak.Load(), notified.Load())
+	}
+	if st.lastGCAttemptNS.Load() != 0 || st.lastPackAttemptNS.Load() != 0 {
+		t.Fatalf("ErrMaintenanceBusy stamped cooldowns: gc=%d pack=%d", st.lastGCAttemptNS.Load(), st.lastPackAttemptNS.Load())
+	}
+	if db.vlogGenerationLeafGCRuns.Load() != prevGCRuns || db.vlogGenerationLeafGCErrors.Load() != prevGCErrors {
+		t.Fatalf("ErrMaintenanceBusy mutated GC run/error counters")
+	}
+	if db.vlogGenerationLeafPackAttempts.Load() != prevPackAttempts || db.vlogGenerationLeafPackAdmitted.Load() != prevPackAdmitted {
+		t.Fatalf("ErrMaintenanceBusy inflated pack attempt/admission counters")
+	}
+
+	// Case 4: TryPruneDeletedLeafGenerations returning ErrMaintenanceBusy must be ignored cleanly.
+	stub.mu.Lock()
+	stub.gcErr = nil
+	stub.packErr = nil
+	stub.pruneErr = backenddb.ErrMaintenanceBusy
+	stub.pruneCalls = 0
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); !ran {
+		t.Fatal("expected GC pass with busy non-blocking prune to complete cleanly")
+	}
+	stub.mu.Lock()
+	pruneCalls := stub.pruneCalls
+	stub.mu.Unlock()
+	if pruneCalls != 1 {
+		t.Fatalf("expected TryPruneDeletedLeafGenerations called once, got %d", pruneCalls)
+	}
+	if st.gcTimeoutStreak.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("busy prune escalated state: streak=%d notified=%d", st.gcTimeoutStreak.Load(), notified.Load())
 	}
 }

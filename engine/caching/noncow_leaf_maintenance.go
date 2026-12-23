@@ -346,7 +346,7 @@ func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase st
 		st.gcSoftCooldownUntilNS.Store(0)
 		return nil
 	}
-	if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+	if backenddb.IsCompactStorageOnlyStaleRootError(err) {
 		// Concurrent root advances during capture/revalidation are benign; apply
 		// a soft completion-based cooldown to both standalone and follow-up GC
 		// without escalating timeout streak or spamming notifyError.
@@ -397,7 +397,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 	}
 	defer db.vlogGenerationMaintenanceActive.Store(false)
 	attempted, err := db.runNonCOWLeafPackSliceLocked(now, st)
-	if err != nil && db.notifyError != nil && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+	if err != nil && db.notifyError != nil && !backenddb.IsCompactStorageOnlyStaleRootError(err) {
 		notify := db.notifyError
 		wrapped := fmt.Errorf("cachingdb: non-COW leaf maintenance: %w", err)
 		go notify(wrapped)
@@ -480,7 +480,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		}
 		err = db.recordNonCOWLeafGCOutcome(st, phase, timeout, sealedGens, sealedBytes, time.Now(), err)
 	}
-	if err != nil && db.notifyError != nil && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+	if err != nil && db.notifyError != nil && !backenddb.IsCompactStorageOnlyStaleRootError(err) {
 		notify := db.notifyError
 		wrapped := fmt.Errorf("cachingdb: non-COW leaf GC: %w", err)
 		go notify(wrapped)
@@ -527,14 +527,18 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonLeafPack)
 	started := time.Now()
 	var (
-		packStats        backenddb.LeafGenerationPackRunOnceStats
-		packErr          error
-		packTimedOut     bool
-		packSoftCooldown bool
-		packBackoff      time.Duration
-		packSliceErr     error
-		packCallbackDone bool
-		gcReturnedErr    error
+		packStats         backenddb.LeafGenerationPackRunOnceStats
+		packErr           error
+		packTimedOut      bool
+		packSoftCooldown  bool
+		packSucceeded     bool
+		packBackoff       time.Duration
+		packSliceErr      error
+		packCallbackDone  bool
+		followUpGCRan     bool
+		followUpGCFailed  bool
+		followUpGCTimeout time.Duration
+		gcReturnedErr     error
 	)
 	defer func() {
 		end := time.Now()
@@ -583,7 +587,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(true)
 			st.lastPackFastRetry.Store(false)
 			packErr = nil
-		} else if errors.Is(packErr, backenddb.ErrRecoverableRootSetStale) {
+		} else if backenddb.IsCompactStorageOnlyStaleRootError(packErr) {
 			// Benign concurrent root advance; back off gently without calling
 			// notifyError or chaining GC onto the same churning window.
 			packSoftCooldown = true
@@ -621,9 +625,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 				remainingReclaim = 0
 			}
 			st.actionableReclaimBytes.Store(remainingReclaim)
-			st.timeoutShift.Store(0)
-			st.packTimeoutStreak.Store(0)
-			st.packBackoffUntilNS.Store(0)
+			packSucceeded = true
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			db.vlogGenerationLeafPackRuns.Add(1)
@@ -656,6 +658,8 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		}
 		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() {
 			gcTimeout := db.nonCOWLeafGCTimeoutDuration(st, sealedGens, debtOK)
+			followUpGCTimeout = gcTimeout
+			followUpGCRan = true
 			gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(gcTimeout)
 			defer gcCancel()
 			st.lastGCAttemptNS.Store(gcNow.UnixNano())
@@ -681,24 +685,26 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			leafProgress := gcStats.GenerationsDeleted > 0 || gcStats.ManifestRevisionsDeleted > 0 || gcStats.FilesDeleted > 0
 			db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 			if gcErr != nil {
+				followUpGCFailed = true
 				gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
 				return gcReturnedErr
 			}
 			if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && gcCtx.Err() == nil {
 				if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
+					followUpGCFailed = true
 					gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
 					return gcReturnedErr
 				}
 			}
-			return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), nil)
+			return nil
 		}
 		return nil
 	})
 	if err != nil && (!packCallbackDone || (packSliceErr == nil && gcReturnedErr == nil)) {
 		// Pre-callback RefreshValueLogSet or post-callback reconciliation failure:
-		// preserve pack error telemetry and completion-based cooldown without
-		// double-counting follow-up GC errors or benign stale-root outcomes.
-		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		// preserve pack and follow-up GC backoff/telemetry without double-counting
+		// callback errors or suppressing hard failures joined with stale-root errors.
+		if backenddb.IsCompactStorageOnlyStaleRootError(err) {
 			packSoftCooldown = true
 		} else {
 			packSliceErr = err
@@ -707,6 +713,18 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 				streak := st.packTimeoutStreak.Add(1)
 				packBackoff = nonCOWLeafBackoffDuration(streak)
 			}
+		}
+		if followUpGCRan && !followUpGCFailed {
+			err = db.recordNonCOWLeafGCOutcome(st, "GC reconcile", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), err)
+		}
+	} else {
+		if packSucceeded && err == nil {
+			st.timeoutShift.Store(0)
+			st.packTimeoutStreak.Store(0)
+			st.packBackoffUntilNS.Store(0)
+		}
+		if followUpGCRan && !followUpGCFailed && err == nil {
+			_ = db.recordNonCOWLeafGCOutcome(st, "GC", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), nil)
 		}
 	}
 	return true, err

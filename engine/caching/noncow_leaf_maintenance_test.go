@@ -744,4 +744,28 @@ func TestNonCOWLeafMaintenance_RecoverableRootSetStaleIsSoft(t *testing.T) {
 	if !errors.Is(wrappedStale, backenddb.ErrRecoverableRootSetStale) {
 		t.Fatalf("sanity check failed")
 	}
+
+	// A stale-root error joined with a hard failure must NOT be suppressed.
+	mixedErr := errors.Join(wrappedStale, errors.New("disk I/O failure"))
+	stub.mu.Lock()
+	stub.packErr = mixedErr
+	stub.gcErr = mixedErr
+	stub.mu.Unlock()
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.gcSoftCooldownUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicNonCOWLeafGC(time.Now(), st); !ran {
+		t.Fatalf("expected GC returning mixed stale+hard error to execute")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for notified.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := notified.Load(); got != 1 {
+		t.Fatalf("expected mixed stale+hard error to notifyError once, got %d", got)
+	}
+	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected mixed stale+hard error to record hard GC backoff: streak=%d", st.gcTimeoutStreak.Load())
+	}
 }

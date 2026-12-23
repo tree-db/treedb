@@ -2,7 +2,6 @@ package collections
 
 import (
 	"encoding/binary"
-	"errors"
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
@@ -16,7 +15,7 @@ func replayNativeVectorGraph(db *backenddb.DB, env commitlog.CommandEnvelope, in
 	if snap == nil {
 		return backenddb.ErrClosed
 	}
-	defer func() { resultErr = errors.Join(resultErr, snap.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, snap.Close()) }()
 	catalog, err := loadCollectionCatalog(snap, meta.Name)
 	if err != nil {
 		return err
@@ -52,10 +51,10 @@ func replayNativeVectorGraph(db *backenddb.DB, env commitlog.CommandEnvelope, in
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, group.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, group.Close()) }()
 	work, err := prepareNativeTypedReplayMaterialization(nativeTypedMaterializeInput{meta: meta, baseManifestRoot: root, deltas: []*nativeTypedDelta{d}, snapshot: snap, capture: capture, group: group})
 	if work != nil {
-		defer func() { done, e := work.release(); done.Complete(); resultErr = errors.Join(resultErr, e) }()
+		defer func() { done, e := work.release(); done.Complete(); resultErr = joinErrors(resultErr, e) }()
 	}
 	if err != nil {
 		return err
@@ -87,7 +86,7 @@ func replayNativeVectorGraph(db *backenddb.DB, env commitlog.CommandEnvelope, in
 		return err
 	}
 	physical := db.NewPhysicalBatch().(*backenddb.Batch)
-	defer func() { resultErr = errors.Join(resultErr, physical.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, physical.Close()) }()
 	if err = physical.AttachVectorGraphReplayGroup(intent, group); err != nil {
 		return err
 	}

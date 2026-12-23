@@ -33,7 +33,7 @@ func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, docum
 	if err != nil {
 		return false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	return read.scanDocuments(afterID, maxDocuments, documents, fn)
 }
 
@@ -49,7 +49,7 @@ func (r *NativeJSONRead) scanDocuments(afterID []byte, maxDocuments int, documen
 		closeRequested := r.closing && r.visits == 0
 		r.mu.Unlock()
 		if closeRequested {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	if r.domain.domain == nil {
@@ -73,7 +73,7 @@ func (r *NativeJSONRead) scanDocuments(afterID []byte, maxDocuments int, documen
 		}
 		physical := nativeDomainCursor{read: r.domain}
 		defer func() {
-			operationErr = errors.Join(operationErr, physical.close())
+			operationErr = joinErrors(operationErr, physical.close())
 			cursor, start = nil, nil
 		}()
 		admit := func(n uint64) error {
@@ -164,7 +164,7 @@ func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments in
 	if err != nil {
 		return false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	return read.scanBorrowedDocuments(afterID, maxDocuments, fn)
 }
 
@@ -264,7 +264,7 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 		}
 		physical := nativeDomainCursor{read: r.domain}
 		defer func() {
-			operationErr = errors.Join(operationErr, physical.close())
+			operationErr = joinErrors(operationErr, physical.close())
 			cursor, start, valueScratch = nil, nil, nil
 		}()
 		var groupedCursor lazyGroupedScanCursor
@@ -431,7 +431,7 @@ func (c *Collection) nativeScanDocumentIDsPhysical(maxEntries int, fn func([]byt
 	if err != nil {
 		return 0, false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	return read.scanDocumentIDsPhysical(maxEntries, fn)
 }
 
@@ -447,7 +447,7 @@ func (r *NativeJSONRead) scanDocumentIDsPhysical(maxEntries int, fn func([]byte)
 		closeRequested := r.closing && r.visits == 0
 		r.mu.Unlock()
 		if closeRequested {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	if r.domain.domain == nil {
@@ -531,7 +531,7 @@ func (c *Collection) nativeNoColumnLogicalState(ctx context.Context) (resultErr 
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	if columnStoreWriteEnabled(read.meta) {
 		return backenddb.ErrNativeSemanticUnsupported
 	}

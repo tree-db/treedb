@@ -335,7 +335,7 @@ func (c *Collection) scanNativeIndexRangeBorrowedCut(
 		if cut != nil {
 			relErr := releaseCut()
 			if handled {
-				resultErr = errors.Join(resultErr, relErr)
+				resultErr = joinErrors(resultErr, relErr)
 			}
 		}
 	}()
@@ -574,7 +574,7 @@ func (r *NativeJSONRead) scanIndexRangeWithBorrow(name string, opts IndexRangeOp
 		closeRequested := r.closing && r.visits == 0
 		r.mu.Unlock()
 		if closeRequested {
-			resultErr = errors.Join(resultErr, r.Close())
+			resultErr = joinErrors(resultErr, r.Close())
 		}
 	}()
 	index, found := findIndex(r.meta.Indexes, name)
@@ -1056,7 +1056,7 @@ func (r *NativeJSONRead) scanIndexRangeCursor(
 		fallbackRawKey = nil
 	}
 	defer func() {
-		operationErr = errors.Join(operationErr, csc.physical.close())
+		operationErr = joinErrors(operationErr, csc.physical.close())
 		cursor, curStart, start, end = nil, nil, nil, nil
 		if ownedScratch {
 			indexRangeCursorScratchPool.Put(csc)

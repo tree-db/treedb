@@ -1576,8 +1576,18 @@ func cloneColumnSortKeys(sortKeys []ColumnSortKey) []ColumnSortKey {
 
 func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 	out := cfg
-	out.Columns = append([]ColumnStoreColumn(nil), cfg.Columns...)
-	out.SortKey = append([]ColumnSortKey(nil), cfg.SortKey...)
+	if len(cfg.Columns) > 0 {
+		out.Columns = make([]ColumnStoreColumn, len(cfg.Columns))
+		copy(out.Columns, cfg.Columns)
+	} else {
+		out.Columns = nil
+	}
+	if len(cfg.SortKey) > 0 {
+		out.SortKey = make([]ColumnSortKey, len(cfg.SortKey))
+		copy(out.SortKey, cfg.SortKey)
+	} else {
+		out.SortKey = nil
+	}
 	out.AggregateMetadata = cloneColumnAggregateMetadata(cfg.AggregateMetadata)
 	if cfg.AssetManager != nil {
 		assetManager := *cfg.AssetManager
@@ -1611,6 +1621,9 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 }
 
 func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
+	if opts.RowSchema == nil && opts.DeclaredColumns == nil && opts.TypedColumnOrderBy == nil && opts.ColumnSidecars == nil && opts.ColumnStore == nil {
+		return opts
+	}
 	if opts.RowSchema != nil {
 		opts.RowSchema = copyRowSchema(opts.RowSchema)
 	}

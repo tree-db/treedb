@@ -384,7 +384,7 @@ func (c *Collection) nativeInsertTypedBatch(ids, retained [][]byte, columns []Ty
 	if err != nil {
 		return nil, stats, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	_, _, err = tx.stageNativeTypedBatch(&tx.bindings[0], ids, retained, columns, nil, commitlog.CommandKindCollectionInsertBatchByID, false)
 	if err != nil {
 		return nil, stats, err
@@ -418,7 +418,7 @@ func (c *Collection) nativeReplaceTypedBatch(ids, retained [][]byte, columns []T
 	if err != nil {
 		return nil, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	results, _, err = tx.stageNativeTypedBatch(&tx.bindings[0], ids, retained, columns, nil, commitlog.CommandKindCollectionUpdateBatchByID, false)
 	if err != nil {
 		return nil, err
@@ -446,7 +446,7 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 	if err != nil {
 		return 0, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.Close()) }()
 	results, matched, err := tx.stageNativeTypedBatch(&tx.bindings[0], ids, retained, columns, deleted, commitlog.CommandKindCollectionReplaceSourceByID, upsert)
 	if err != nil {
 		return 0, err

@@ -166,7 +166,7 @@ func importNativeJSONCatalog(capture backenddb.NativeSemanticCapture) (base *nat
 			if next != nil {
 				record := next.Release()
 				next = nil
-				err = errors.Join(err, finishPrivateNative(record))
+				err = joinErrors(err, finishPrivateNative(record))
 			}
 			return err
 		}

@@ -2,7 +2,6 @@ package collections
 
 import (
 	"bytes"
-	"errors"
 	"reflect"
 	"sort"
 	"strings"
@@ -172,7 +171,7 @@ func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollection
 		p = nil
 		work := scratch.Release()
 		scratch = nil
-		resultErr = errors.Join(resultErr, finishPrivateNative(work))
+		resultErr = joinErrors(resultErr, finishPrivateNative(work))
 	}()
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return base.allocator.AdmitNativeBytes(n) }
 	p.schema, err = newNativeSchemaState(&meta, admit)
@@ -277,7 +276,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 	if err != nil {
 		return nil, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	if read.meta.Options.ColumnStore != nil && (create != nil || !nativeTypedMeta(read.meta)) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -608,13 +607,13 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		publication := &backenddb.NativePreparedPublication{Basis: read.capture.State(), StartSequence: read.capture.LogicalSequence(), Reprepare: logical, Custody: custody, Effects: changed, Dependencies: dependencies}
 		intent, err := m.db.NewTrustedCommandWALIntent(commitlog.CommandKindCatalogIndexMutation, commitlog.CommandScopeCatalog, commitlog.PayloadFormatCatalogIndexMutationV1, payload)
 		if err != nil {
-			return nil, errors.Join(err, cancelPrivateNativePublication(publication))
+			return nil, joinErrors(err, cancelPrivateNativePublication(publication))
 		}
 		syncSeal := false
 		if pendingText != nil {
 			if intent != nil {
 				if err = intent.PrepareSealedReceiptWithAdmission(base.allocator); err != nil {
-					return nil, errors.Join(err, cancelPrivateNativePublication(publication))
+					return nil, joinErrors(err, cancelPrivateNativePublication(publication))
 				}
 				defer intent.ReleaseNativeSealedReceipt()
 			} else {
@@ -631,7 +630,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			pendingSealErr = err
 		}
 		if !result.Consumed {
-			err = errors.Join(err, cancelPrivateNativePublication(publication))
+			err = joinErrors(err, cancelPrivateNativePublication(publication))
 		}
 		if err != nil {
 			if result.LogicalInstalled {

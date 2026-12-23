@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -36,7 +35,7 @@ func (s *nativeColumnPhysicalQuery) observeClose(err error) {
 		return
 	}
 	s.read.mu.Lock()
-	s.cleanupErr = errors.Join(s.cleanupErr, err)
+	s.cleanupErr = joinErrors(s.cleanupErr, err)
 	s.read.mu.Unlock()
 }
 
@@ -53,7 +52,7 @@ func (s *nativeColumnPhysicalQuery) close() error {
 	s.prepareDiagnostics = ColumnPhysicalQueryDiagnostics{}
 	s = nil
 	lease.Close()
-	return errors.Join(closeErr, read.Close())
+	return joinErrors(closeErr, read.Close())
 }
 
 func newColumnPhysicalAssetReadCacheForView(view columnPhysicalScanSnapshotView, integrity ColumnAssetReadIntegrity) (columnPhysicalAssetReadCache, error) {
@@ -351,7 +350,7 @@ func (c *Collection) captureNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 			if lease != nil {
 				lease.Close()
 			}
-			resultErr = errors.Join(resultErr, read.Close())
+			resultErr = joinErrors(resultErr, read.Close())
 		}
 	}()
 	if !nativeTypedMeta(read.meta) || read.collection == nil {
@@ -464,7 +463,7 @@ func (c *Collection) runNativeColumnPhysicalQuery(req ColumnPhysicalQueryRequest
 		}
 		view = columnPhysicalScanSnapshotView{}
 		wrapper = nil
-		resultErr = errors.Join(resultErr, scope.close())
+		resultErr = joinErrors(resultErr, scope.close())
 		scope = nil
 	}()
 	codec, err := scope.admitCodec()
@@ -631,23 +630,23 @@ func (c *Collection) prepareNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 	}
 	codec, err := scope.admitCodec()
 	if err != nil {
-		return nil, errors.Join(err, scope.close())
+		return nil, joinErrors(err, scope.close())
 	}
 	defer codec.Close()
 	runner, err := scope.collection.prepareColumnPhysicalQueryInView(scope.view, nil, cloneNativeColumnPhysicalRequest(req))
 	if err != nil {
-		return nil, errors.Join(err, scope.close())
+		return nil, joinErrors(err, scope.close())
 	}
 	// Run the maintained reducer before exposing the runner. This immutable
 	// request/capture cannot change; retain its owned answer, not decoded parts.
 	result, err := runner.Run()
 	runner.nativePhysical = scope
 	if err != nil {
-		return nil, errors.Join(err, runner.Close())
+		return nil, joinErrors(err, runner.Close())
 	}
 	charge, err := nativeColumnPhysicalResultCharge(result)
 	if err != nil {
-		return nil, errors.Join(err, runner.Close())
+		return nil, joinErrors(err, runner.Close())
 	}
 	n, err := nativeTypedCheckedMul(uint64(len(result.Groups)), uint64(unsafe.Sizeof(ColumnPhysicalQueryGroup{})))
 	if err == nil {
@@ -664,7 +663,7 @@ func (c *Collection) prepareNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 		err = scope.lease.Resize(current)
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("native physical query compact result reserve %d bytes: %w", current, err), runner.Close())
+		return nil, joinErrors(fmt.Errorf("native physical query compact result reserve %d bytes: %w", current, err), runner.Close())
 	}
 	// Admission covers old+new coexistence. Group headers returned by Run are
 	// separate from canonical headers so caller mutation cannot poison Run again.
@@ -687,13 +686,13 @@ func (c *Collection) prepareNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 	runner.collection = nil
 	scope.view = columnPhysicalScanSnapshotView{}
 	scope.collection = nil
-	if closeErr = errors.Join(closeErr, scope.cleanupErr); closeErr != nil {
-		return nil, errors.Join(closeErr, runner.Close())
+	if closeErr = joinErrors(closeErr, scope.cleanupErr); closeErr != nil {
+		return nil, joinErrors(closeErr, runner.Close())
 	}
 	// All decoded assets, cache/scratch, summaries and reducer aliases ended.
 	// Original capture and lifecycle pin remain live until the caller's Close.
 	if err = scope.lease.Resize(retained); err != nil {
-		return nil, errors.Join(err, runner.Close())
+		return nil, joinErrors(err, runner.Close())
 	}
 	scope.retainedBytes, scope.currentBytes = retained, retained
 	scope.compact = true

@@ -4527,7 +4527,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		if current == nil {
 			return nil, backenddb.ErrClosed
 		}
-		defer func() { resultErr = errors.Join(resultErr, current.Close()) }()
+		defer func() { resultErr = joinErrors(resultErr, current.Close()) }()
 		updates, err := buildSystemUpdates(current, rootIDs)
 		if err != nil {
 			return nil, err
@@ -4600,7 +4600,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 			if current == nil {
 				return nil, backenddb.ErrClosed
 			}
-			defer func() { resultErr = errors.Join(resultErr, current.Close()) }()
+			defer func() { resultErr = joinErrors(resultErr, current.Close()) }()
 			existing, err := loadCollectionCatalog(current, normalized.Name)
 			if err != nil {
 				return nil, err
@@ -4626,7 +4626,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 			if current == nil {
 				return nil, backenddb.ErrClosed
 			}
-			defer func() { resultErr = errors.Join(resultErr, current.Close()) }()
+			defer func() { resultErr = joinErrors(resultErr, current.Close()) }()
 			updates, err := buildSystemUpdates(current, rootIDs)
 			if err != nil {
 				return nil, err
@@ -5131,13 +5131,34 @@ func (c *Collection) MetaView() CollectionMeta {
 // lend a schema slice whose owner has already retired. Their no-error API keeps
 // the opening owned-copy fallback when a new capture is unavailable.
 func (c *Collection) nativeMetaCopy() CollectionMeta {
-	read, err := c.nativeJSON.captureCatalog(c.collectionName())
-	if err != nil {
-		return *c.loadMetaPtr().copy()
+	name := c.collectionName()
+	if c.nativeJSON.db != nil {
+		var copied CollectionMeta
+		var ok bool
+		c.nativeJSON.db.WithNativeSemanticStateReadOnly(func(state backenddb.NativeSemanticState) bool {
+			engine, isEngine := state.(*nativeEngineVersion)
+			if !isEngine || engine == nil || engine.inventory != nil {
+				return false
+			}
+			colState, found := engine.names.Get(name)
+			if !found || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+				return false
+			}
+			copied = colState.schema.meta.copyValue()
+			ok = true
+			return true
+		})
+		if ok {
+			return copied
+		}
 	}
-	meta := read.collection.schema.meta.copy()
+	read, err := c.nativeJSON.captureCatalog(name)
+	if err != nil {
+		return c.loadMetaPtr().copyValue()
+	}
+	meta := read.collection.schema.meta.copyValue()
 	_ = read.Close()
-	return *meta
+	return meta
 }
 
 func (c *Collection) withBorrowedNativeMetaView(cut backenddb.NativeSemanticBorrowedCut, fn func(meta *CollectionMeta)) bool {
@@ -5185,8 +5206,8 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 			}
 		}
 		if read, err := c.nativeJSON.captureCatalog(name); err == nil {
+			defer func() { _ = read.Close() }()
 			fn(read.collection.schema.meta)
-			_ = read.Close()
 			return
 		}
 		meta := c.loadMetaPtr().copy()
@@ -11623,7 +11644,7 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 		// unpublished assets before this unit is requeued.
 		defer func() {
 			if cleanupErr := columnInput.preparedPlan.finishFailure(retErr); cleanupErr != nil && !errors.Is(cleanupErr, errColumnPublishPlanLeaseConsumed) {
-				retErr = errors.Join(retErr, cleanupErr)
+				retErr = joinErrors(retErr, cleanupErr)
 			}
 		}()
 	}
@@ -12271,7 +12292,7 @@ func (c *Collection) completePreparedIndexedFlush(work *indexedFlushPublishWork,
 		}
 		removed, owned := removeIndexedPublishingWorkUnitsLocked(domain, work.units)
 		if !owned {
-			err := errors.Join(errIndexedFlushLostOwnership, publishErr)
+			err := joinErrors(errIndexedFlushLostOwnership, publishErr)
 			domain.indexedFlushLostOwnership.Add(1)
 			domain.observeIndexedFlush(len(work.units), work.docCount, work.byteCount, work.rootRunCount, work.rootCount, observedElapsed(), materializeElapsed, publishElapsed, err)
 			return err
@@ -19587,7 +19608,7 @@ func (combiner *collectionUpdateCombiner) stagePreparedBatches(prepared []collec
 	}
 	if err == nil {
 		for _, p := range direct {
-			err = errors.Join(err, notifyUpdateCombineResults(p.batch, p.plan.results))
+			err = joinErrors(err, notifyUpdateCombineResults(p.batch, p.plan.results))
 		}
 	}
 	if err != nil {
@@ -28146,7 +28167,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 		view.orderedPointRowRefs = true
 		view.singleRowPointRead = true
 		reconstructed, err = view.materializeRetainedTypedDocument(documentID, value)
-		err = errors.Join(err, view.Close())
+		err = joinErrors(err, view.Close())
 	} else {
 		// Source-directory V2 already has point routing. Keep that route and the
 		// legacy no-locator visibility fallback rather than rebuilding either.
@@ -28864,7 +28885,7 @@ func (c *Collection) scanDocumentsByIndexRange(indexName string, opts IndexRange
 	var persistedIt iterator.UnsafeIterator
 	defer func() {
 		if materializer != nil {
-			err = errors.Join(err, materializer.Close())
+			err = joinErrors(err, materializer.Close())
 		}
 		if domainLocked {
 			domain.mu.RUnlock()
@@ -30427,7 +30448,7 @@ func scanMergedCollectionIndexIDsWithOptionsAndDirectionWorkCap(bufferedIt, pers
 		if contextErr != nil {
 			// Cancellation is an error, never a work-cap truncation certificate.
 			truncated = false
-			err = errors.Join(err, contextErr)
+			err = joinErrors(err, contextErr)
 		}
 	}()
 	inspect := func(count int) bool {
@@ -32855,8 +32876,8 @@ func findQuantizedVectorIndex(def VectorIndexDefinition, name string) (Quantized
 	return QuantizedVectorIndexDefinition{}, false
 }
 
-func (m CollectionMeta) copy() *CollectionMeta {
-	return &CollectionMeta{
+func (m CollectionMeta) copyValue() CollectionMeta {
+	return CollectionMeta{
 		Name:          m.Name,
 		Options:       copyCollectionOptions(m.Options),
 		Indexes:       copyIndexDefinitions(m.Indexes),
@@ -32865,10 +32886,25 @@ func (m CollectionMeta) copy() *CollectionMeta {
 	}
 }
 
+func (m CollectionMeta) copy() *CollectionMeta {
+	out := m.copyValue()
+	return &out
+}
+
 func copyIndexDefinitions(in []IndexDefinition) []IndexDefinition {
-	out := append([]IndexDefinition(nil), in...)
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]IndexDefinition, len(in))
+	copy(out, in)
 	for i := range out {
-		out[i].Components = append([]IndexComponent(nil), out[i].Components...)
+		if len(out[i].Components) > 0 {
+			comps := make([]IndexComponent, len(out[i].Components))
+			copy(comps, out[i].Components)
+			out[i].Components = comps
+		} else {
+			out[i].Components = nil
+		}
 		out[i].PartialFilter = cloneIndexPartialFilter(out[i].PartialFilter)
 		if out[i].ExpireAfterSeconds != nil {
 			v := *out[i].ExpireAfterSeconds
@@ -32879,7 +32915,11 @@ func copyIndexDefinitions(in []IndexDefinition) []IndexDefinition {
 }
 
 func copyVectorIndexDefinitions(in []VectorIndexDefinition) []VectorIndexDefinition {
-	out := append([]VectorIndexDefinition(nil), in...)
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]VectorIndexDefinition, len(in))
+	copy(out, in)
 	for i := range out {
 		out[i].QuantizedIndexes = copyQuantizedVectorIndexDefinitions(out[i].QuantizedIndexes)
 	}
@@ -32887,7 +32927,11 @@ func copyVectorIndexDefinitions(in []VectorIndexDefinition) []VectorIndexDefinit
 }
 
 func copyQuantizedVectorIndexDefinitions(in []QuantizedVectorIndexDefinition) []QuantizedVectorIndexDefinition {
-	out := append([]QuantizedVectorIndexDefinition(nil), in...)
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]QuantizedVectorIndexDefinition, len(in))
+	copy(out, in)
 	for i := range out {
 		out[i].ScalarU8Calibration = scalarU8CalibrationConfigClone(out[i].ScalarU8Calibration)
 	}

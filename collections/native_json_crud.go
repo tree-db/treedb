@@ -85,7 +85,7 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		if closeErr != nil && retry != nil {
 			retry.rowConflict = false
 		}
-		resultErr = errors.Join(resultErr, closeErr)
+		resultErr = joinErrors(resultErr, closeErr)
 		if resultErr != nil && journal != nil {
 			journal.completion = journal.completion.WithoutSuccess()
 		}
@@ -611,7 +611,7 @@ func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutatio
 		return false, false, true, err
 	}
 	defer func() {
-		resultErr = errors.Join(resultErr, tx.releasePooled())
+		resultErr = joinErrors(resultErr, tx.releasePooled())
 	}()
 	g := tx.binding(c.name)
 	if g == nil ||
@@ -740,7 +740,7 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		return c.finishPreparedNativeUpdateBatchWithJournalDst(tx, fallback, updateBatchModeNoSecondaryUniqueIndexChanges, nil, nil, nil, nil)
 	}
 	defer func() {
-		resultErr = errors.Join(resultErr, tx.releasePooled())
+		resultErr = joinErrors(resultErr, tx.releasePooled())
 	}()
 	results, err = tx.updatePrimaryOnlyJSONMutationBatchIntoDst(c.name, items, nil)
 	if err != nil {
@@ -885,7 +885,7 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 	if err != nil {
 		return 0, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
 	count, err = tx.DeleteBatch(ids)
 	if err != nil {
 		return 0, err
@@ -957,7 +957,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 	if err != nil {
 		return 0, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
 	capturePrior := c.RLSEnabled() && c.manager.changeStreamEnabled()
 	var priorDocs map[string][]byte
 	if capturePrior {
@@ -1678,7 +1678,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	if err != nil {
 		return false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	defer func() { resultErr = joinErrors(resultErr, tx.releasePooled()) }()
 	var priorDoc []byte
 	if predicate != nil {
 		current, err := tx.Get(id)
@@ -1778,7 +1778,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		}
 		results, err := tx.UpdateBatch([]UpdateBatchItem{{DocumentID: id, Update: update}})
 		if err != nil {
-			err = errors.Join(err, tx.releasePooled())
+			err = joinErrors(err, tx.releasePooled())
 			unlockVector()
 			if nativeSingleMutationRetryable(err) {
 				lastErr = err
@@ -1794,7 +1794,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		if len(results) != 1 {
 			closeErr := tx.releasePooled()
 			unlockVector()
-			return false, false, errors.Join(fmt.Errorf("collections: update result count %d for single update", len(results)), closeErr)
+			return false, false, joinErrors(fmt.Errorf("collections: update result count %d for single update", len(results)), closeErr)
 		}
 		if !results[0].Matched || !results[0].Modified || len(tx.members) == 0 {
 			closeErr := tx.releasePooled()
@@ -1839,7 +1839,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 				}
 				return err
 			}()
-			commitErr = errors.Join(commitErr, tx.releasePooled())
+			commitErr = joinErrors(commitErr, tx.releasePooled())
 			unlockVector()
 			if nativeSingleMutationRetryable(commitErr) {
 				lastErr = commitErr
@@ -1876,7 +1876,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 				}
 				return err
 			}()
-			commitErr = errors.Join(commitErr, tx.releasePooled())
+			commitErr = joinErrors(commitErr, tx.releasePooled())
 			// Drain queued follower commits while still holding unlockVector so
 			// coalesced commits never re-acquire vectorDDLMutationMu.RLock behind
 			// a waiting DDL writer.
@@ -1930,7 +1930,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		nativeUpdateCommitItemPool.Put(item)
 
 		if closeErr != nil {
-			return false, false, errors.Join(commitErr, closeErr)
+			return false, false, joinErrors(commitErr, closeErr)
 		}
 		if needRetry {
 			lastErr = commitErr

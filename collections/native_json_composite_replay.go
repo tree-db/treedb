@@ -43,7 +43,7 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 	if snapshot == nil {
 		return backenddb.ErrClosed
 	}
-	defer func() { resultErr = errors.Join(resultErr, snapshot.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, snapshot.Close()) }()
 	token, ok := snapshot.StateToken()
 	if !ok {
 		return backenddb.ErrClosed
@@ -480,7 +480,7 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 						return err
 					}
 					err = func() (resultErr error) {
-						defer func() { resultErr = errors.Join(resultErr, it.Close()) }()
+						defer func() { resultErr = joinErrors(resultErr, it.Close()) }()
 						for ; it.Valid(); it.Next() {
 							if it.IsDeleted() {
 								continue
@@ -551,7 +551,7 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 		}
 	}
 	physical := db.NewPhysicalBatch().(*backenddb.Batch)
-	defer func() { resultErr = errors.Join(resultErr, physical.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, physical.Close()) }()
 	if raw != nil {
 		if err = db.StageCompositeRawReplay(intent, physical, raw); err != nil {
 			return err
@@ -566,7 +566,7 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, group.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, group.Close()) }()
 	system := batch.New(nil, int(^uint(0)>>1))
 	defer system.Close()
 	for _, input := range ordered {
@@ -586,10 +586,10 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 	var typedRequirements rootpublication.StableLogicalObligationRequirements
 	defer func() {
 		if typedResources != nil {
-			resultErr = errors.Join(resultErr, typedResources.AbandonWithError())
+			resultErr = joinErrors(resultErr, typedResources.AbandonWithError())
 		}
 		if typedClosure != nil {
-			resultErr = errors.Join(resultErr, typedClosure.ReleaseWithError())
+			resultErr = joinErrors(resultErr, typedClosure.ReleaseWithError())
 		}
 	}()
 	for _, target := range collections {
@@ -604,7 +604,7 @@ func replayNativeJSONComposite(db *backenddb.DB, env commitlog.CommandEnvelope) 
 		// it never constructs a live COW budget or calls a child singleton handler.
 		work, err := prepareNativeTypedReplayMaterialization(nativeTypedMaterializeInput{meta: target.meta, baseManifestRoot: manifest, deltas: target.typed, snapshot: snapshot, capture: capture, group: group})
 		if work != nil {
-			defer func() { done, e := work.release(); done.Complete(); resultErr = errors.Join(resultErr, e) }()
+			defer func() { done, e := work.release(); done.Complete(); resultErr = joinErrors(resultErr, e) }()
 		}
 		if err != nil {
 			return err

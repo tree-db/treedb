@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"errors"
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
@@ -36,7 +35,7 @@ func (m *NativeJSONManager) captureNativeCatalog(name string, charge uint64) (ba
 	}
 	lease, err := capture.NativeAllocator().AdmitNativeBytes(charge)
 	if err != nil {
-		return nil, nil, errors.Join(err, capture.Close())
+		return nil, nil, joinErrors(err, capture.Close())
 	}
 	return capture, lease, nil
 }
@@ -49,7 +48,7 @@ func (m *NativeJSONManager) captureCatalog(name string) (result *nativeCatalogSc
 	scope := &nativeCatalogScope{capture: capture, lease: lease}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, scope.Close())
+			resultErr = joinErrors(resultErr, scope.Close())
 		}
 	}()
 	scope.engine, scope.collection, scope.privateEngine, err = resolveNativeCatalog(capture, name)
@@ -111,7 +110,7 @@ func closeNativeCatalog(capture backenddb.NativeSemanticCapture, privateEngine *
 	if privateEngine != nil {
 		err = finishPrivateNative(privateEngine.Release())
 	}
-	return errors.Join(err, capture.Close())
+	return joinErrors(err, capture.Close())
 }
 
 func (s *nativeCatalogScope) Close() error {

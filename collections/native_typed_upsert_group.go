@@ -77,7 +77,7 @@ func (c *Collection) nativeTryUpsertTypedBatchGroup(ids, retained [][]byte, colu
 	if err != nil {
 		return 0, true, stats, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
 	if !nativeTypedUpsertEligible(read.database, read.meta) {
 		return 0, false, stats, nil
 	}
@@ -187,7 +187,7 @@ func (group *typedUpsertGroup) executeNative(requests []*typedUpsertGroupRequest
 		if err := tx.Close(); err != nil {
 			for i := range results {
 				results[i].handled = true
-				results[i].err = errors.Join(results[i].err, err)
+				results[i].err = joinErrors(results[i].err, err)
 			}
 		}
 	}()

@@ -401,6 +401,27 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	return proj, nil
 }
 
+func (c *Collection) borrowProjectorDocumentFormat() (format DocumentFormat, found bool, err error) {
+	cut, borrowErr := c.nativeJSON.db.BorrowNativeSemanticCut()
+	if borrowErr != nil {
+		return "", false, nil
+	}
+	defer func() {
+		if relErr := cut.Release(); relErr != nil {
+			err = joinErrors(err, relErr)
+		}
+	}()
+	engine, isEngine := cut.State().(*nativeEngineVersion)
+	if !isEngine || engine == nil || engine.inventory != nil {
+		return "", false, nil
+	}
+	colState, ok := engine.names.Get(c.collectionName())
+	if !ok || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+		return "", false, nil
+	}
+	return normalizedDocumentFormat(colState.schema.meta.Options.DocumentFormat), true, nil
+}
+
 func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSONRead, externalSnap *backenddb.Snapshot, externalCatalog *collectionCatalog) (DocumentFormat, *sharedProjectorTemplateState, error) {
 	var format DocumentFormat
 	var nativeRead *NativeJSONRead
@@ -412,6 +433,15 @@ func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSO
 	if c.nativeJSON != nil {
 		read := externalNativeRead
 		ownsRead := read == nil
+		if ownsRead && c.nativeJSON.db != nil {
+			fastFormat, foundLive, relErr := c.borrowProjectorDocumentFormat()
+			if relErr != nil {
+				return "", nil, relErr
+			}
+			if foundLive && (fastFormat == DocumentFormatJSON || fastFormat == DocumentFormatBSON) {
+				return fastFormat, nil, nil
+			}
+		}
 		if ownsRead {
 			read, err = c.nativeJSON.Capture(c.name)
 			if err != nil {

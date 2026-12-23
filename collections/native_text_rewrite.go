@@ -2,7 +2,6 @@ package collections
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"unsafe"
@@ -105,9 +104,9 @@ func (c *Collection) nativeRewriteTextIndex(ctx context.Context, indexName strin
 	base := read.engine
 	lease, err := base.allocator.AdmitNativeBytes(0)
 	if err != nil {
-		return stats, before, "", errors.Join(err, read.Close())
+		return stats, before, "", joinErrors(err, read.Close())
 	}
-	defer func() { resultErr = errors.Join(resultErr, read.Close()); lease.Close() }()
+	defer func() { resultErr = joinErrors(resultErr, read.Close()); lease.Close() }()
 	var charge uint64
 	admit := func(n uint64) error {
 		n = memtable.COWAllocationCharge(n)
@@ -232,7 +231,7 @@ func (c *Collection) nativeRewriteTextIndex(ctx context.Context, indexName strin
 				payload,
 			)
 			if err != nil {
-				return stats, before, "", errors.Join(err, cancelPrivateNativePublication(pub))
+				return stats, before, "", joinErrors(err, cancelPrivateNativePublication(pub))
 			}
 		}
 		result, err := c.nativeJSON.db.WriteNativePublication(pub, intent, false)
@@ -240,7 +239,7 @@ func (c *Collection) nativeRewriteTextIndex(ctx context.Context, indexName strin
 			err = commitAmbiguousError("native text rewrite completion", err)
 		}
 		if !result.Consumed {
-			err = errors.Join(err, cancelPrivateNativePublication(pub))
+			err = joinErrors(err, cancelPrivateNativePublication(pub))
 		}
 		if err != nil {
 			return stats, before, "", err

@@ -119,7 +119,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
+	defer func() { resultErr = joinErrors(resultErr, capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
@@ -131,7 +131,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 			defer func() {
 				record := base.Release()
 				base = nil
-				resultErr = errors.Join(resultErr, finishPrivateNative(record))
+				resultErr = joinErrors(resultErr, finishPrivateNative(record))
 			}()
 		}
 		if err != nil {
@@ -164,7 +164,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 			plan.bootstrap, plan.opening = base, capture
 			// The original capture/import outlive this synchronous write. Clear
 			// borrowed aliases and finish any exact-cut import off publisher gates.
-			defer func() { resultErr = errors.Join(resultErr, plan.close()) }()
+			defer func() { resultErr = joinErrors(resultErr, plan.close()) }()
 		}
 	}
 	if err != nil {
@@ -174,19 +174,19 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	payload, err := EncodeCatalogCreateCollectionCommandWALPayload(normalized)
 	if err != nil {
 		cleanupErr := cancelPrivateNativePublication(native)
-		return nil, false, errors.Join(err, cleanupErr)
+		return nil, false, joinErrors(err, cleanupErr)
 	}
 	intent, err := m.db.NewTrustedCommandWALIntent(commitlog.CommandKindCatalogCreateCollection, commitlog.CommandScopeCatalog, commitlog.PayloadFormatCatalogCreateCollectionV1, payload)
 	if err != nil {
 		cleanupErr := cancelPrivateNativePublication(native)
-		return nil, false, errors.Join(err, cleanupErr)
+		return nil, false, joinErrors(err, cleanupErr)
 	}
 	sync := false
 	if apply != nil {
 		sync = apply.sync
 		native.ObserveAssigned = apply.observe
 		if err = intent.PrepareSealedReceiptWithAdmission(capture.NativeAllocator()); err != nil {
-			return nil, false, errors.Join(err, cancelPrivateNativePublication(native))
+			return nil, false, joinErrors(err, cancelPrivateNativePublication(native))
 		}
 		defer intent.ReleaseNativeSealedReceipt()
 	}
@@ -207,7 +207,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		apply.result = result
 	}
 	if !result.Consumed {
-		err = errors.Join(err, cancelPrivateNativePublication(native))
+		err = joinErrors(err, cancelPrivateNativePublication(native))
 	}
 	if err != nil {
 		if preCountCoord != nil {
@@ -325,10 +325,10 @@ func prepareNativeJSONCreate(base *nativeEngineVersion, meta CollectionMeta) (pu
 	}
 	plan := publication.Reprepare.(*nativeJSONCreatePlan)
 	publication.Reprepare = nil
-	defer func() { resultErr = errors.Join(resultErr, plan.close()) }()
+	defer func() { resultErr = joinErrors(resultErr, plan.close()) }()
 	publication.State, err = prepareNativeCatalogReplacement(base, nil, plan.collection, plan.mutations)
 	if err != nil {
-		return nil, errors.Join(err, cancelPrivateNativePublication(publication))
+		return nil, joinErrors(err, cancelPrivateNativePublication(publication))
 	}
 	return publication, nil
 }
@@ -351,7 +351,7 @@ func prepareNativeJSONCreatePlan(base *nativeEngineVersion, meta CollectionMeta)
 		collection = nil
 		record := scratch.Release()
 		scratch = nil
-		resultErr = errors.Join(resultErr, finishPrivateNative(record))
+		resultErr = joinErrors(resultErr, finishPrivateNative(record))
 		if resultErr != nil && publication != nil {
 			plan := publication.Reprepare.(*nativeJSONCreatePlan)
 			resultErr = errors.Join(resultErr, cancelPrivateNativePublication(publication), plan.close())
@@ -490,7 +490,7 @@ func cancelPrivateNativePublication(native *backenddb.NativePreparedPublication)
 	if custody != nil {
 		record = custody.ReleaseNativeCustody()
 		custody = nil
-		err = errors.Join(err, finishPrivateNative(record))
+		err = joinErrors(err, finishPrivateNative(record))
 	}
 	return err
 }

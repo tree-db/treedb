@@ -56,6 +56,13 @@ func (b *privateCOWPackHeldBackend) LeafGenerationSealedDebt() (int, int64) {
 	return b.DB.LeafGenerationSealedDebt()
 }
 
+func (b *privateCOWPackHeldBackend) LeafGenerationSealedCount() int {
+	if b.overrideDebt {
+		return b.debtGenerations
+	}
+	return b.DB.LeafGenerationSealedCount()
+}
+
 func (b *privateCOWPackHeldBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
 	b.calls++
 	b.lastOpts = opts

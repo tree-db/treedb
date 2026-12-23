@@ -83,6 +83,10 @@ type backendLeafGenerationSealedDebtReader interface {
 	LeafGenerationSealedDebt() (generations int, bytes int64)
 }
 
+type backendLeafGenerationSealedCountReader interface {
+	LeafGenerationSealedCount() int
+}
+
 type backendLeafGenerationDeletedPruner interface {
 	PruneDeletedLeafGenerations() (generationsDeleted int, filesDeleted int, err error)
 }
@@ -469,8 +473,19 @@ func (db *DB) privateCOWLeafPackEmergencyDebtActiveForProbe(now time.Time, rateL
 			}
 		}
 	}
-	if reader, ok := db.backend.(backendLeafGenerationSealedDebtReader); ok {
-		if sealedGens, _ := reader.LeafGenerationSealedDebt(); sealedGens >= privateCOWLeafPackEmergencyDebtGenerations {
+	var (
+		sealedGens int
+		haveCount  bool
+	)
+	if reader, ok := db.backend.(backendLeafGenerationSealedCountReader); ok {
+		sealedGens = reader.LeafGenerationSealedCount()
+		haveCount = true
+	} else if reader, ok := db.backend.(backendLeafGenerationSealedDebtReader); ok {
+		sealedGens, _ = reader.LeafGenerationSealedDebt()
+		haveCount = true
+	}
+	if haveCount {
+		if sealedGens >= privateCOWLeafPackEmergencyDebtGenerations {
 			db.clearPrivateCOWLeafPackEmergencyDebtNegProbe()
 			return true
 		}

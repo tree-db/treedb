@@ -181,6 +181,17 @@ func (db *DB) nonCOWLeafSealedDebt() (generations int, bytes int64, ok bool) {
 	return gens, b, true
 }
 
+func (db *DB) nonCOWLeafSealedCount() (generations int, ok bool) {
+	if db == nil {
+		return 0, false
+	}
+	if reader, ok := db.backend.(backendLeafGenerationSealedCountReader); ok {
+		return reader.LeafGenerationSealedCount(), true
+	}
+	gens, _, ok := db.nonCOWLeafSealedDebt()
+	return gens, ok
+}
+
 func (db *DB) nonCOWLeafEmergencyDebtForSealedGenerations(st *nonCOWLeafMaintenanceState, gens int, ok bool) bool {
 	if db == nil {
 		return false
@@ -211,7 +222,7 @@ func (db *DB) nonCOWLeafEmergencyDebtActive(now time.Time, st *nonCOWLeafMainten
 			return false
 		}
 	}
-	gens, _, ok := db.nonCOWLeafSealedDebt()
+	gens, ok := db.nonCOWLeafSealedCount()
 	if !ok {
 		return false
 	}
@@ -538,7 +549,6 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		followUpGCRan     bool
 		followUpGCFailed  bool
 		followUpGCTimeout time.Duration
-		gcReturnedErr     error
 	)
 	defer func() {
 		end := time.Now()
@@ -560,7 +570,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 	}()
 
 	minReclaimPPM := leafGenerationPackMaintenanceMinReclaimPerByteCopiedPPM()
-	err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
+	fnErr, reconcileErr := db.runWithBackendMaintenanceOptionsSplit(backendMaintenanceOptions{
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
 	}, func() error {
@@ -686,46 +696,70 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 			if gcErr != nil {
 				followUpGCFailed = true
-				gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
-				return gcReturnedErr
+				return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
 			}
 			if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && gcCtx.Err() == nil {
 				if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
 					followUpGCFailed = true
-					gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
-					return gcReturnedErr
+					return db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
 				}
 			}
 			return nil
 		}
 		return nil
 	})
-	if err != nil && (!packCallbackDone || (packSliceErr == nil && gcReturnedErr == nil)) {
-		// Pre-callback RefreshValueLogSet or post-callback reconciliation failure:
-		// preserve pack and follow-up GC backoff/telemetry without double-counting
-		// callback errors or suppressing hard failures joined with stale-root errors.
-		if backenddb.IsCompactStorageOnlyStaleRootError(err) {
-			packSoftCooldown = true
-		} else {
-			packSliceErr = err
-			if !packTimedOut {
-				packTimedOut = true
-				streak := st.packTimeoutStreak.Add(1)
-				packBackoff = nonCOWLeafBackoffDuration(streak)
+	if !packCallbackDone {
+		// Pre-callback RefreshValueLogSet failure.
+		if fnErr != nil {
+			if backenddb.IsCompactStorageOnlyStaleRootError(fnErr) {
+				packSoftCooldown = true
+			} else {
+				packSliceErr = fnErr
+				if !packTimedOut {
+					packTimedOut = true
+					streak := st.packTimeoutStreak.Add(1)
+					packBackoff = nonCOWLeafBackoffDuration(streak)
+				}
+			}
+		}
+	} else if reconcileErr != nil {
+		// Post-callback reconciliation failure: handle independently of any
+		// follow-up GC failure so simultaneous GC+reconcile failures record
+		// both subsystems accurately without double-counting either.
+		if packSliceErr == nil {
+			if backenddb.IsCompactStorageOnlyStaleRootError(reconcileErr) {
+				packSoftCooldown = true
+			} else {
+				packSliceErr = reconcileErr
+				if !packTimedOut {
+					packTimedOut = true
+					streak := st.packTimeoutStreak.Add(1)
+					packBackoff = nonCOWLeafBackoffDuration(streak)
+				}
 			}
 		}
 		if followUpGCRan && !followUpGCFailed {
-			err = db.recordNonCOWLeafGCOutcome(st, "GC reconcile", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), err)
+			reconcileErr = db.recordNonCOWLeafGCOutcome(st, "GC reconcile", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), reconcileErr)
 		}
 	} else {
-		if packSucceeded && err == nil {
+		if packSucceeded {
 			st.timeoutShift.Store(0)
 			st.packTimeoutStreak.Store(0)
 			st.packBackoffUntilNS.Store(0)
 		}
-		if followUpGCRan && !followUpGCFailed && err == nil {
+		if followUpGCRan && !followUpGCFailed {
 			_ = db.recordNonCOWLeafGCOutcome(st, "GC", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), nil)
 		}
+	}
+	var err error
+	if fnErr != nil {
+		if reconcileErr != nil {
+			err = errors.Join(fnErr, reconcileErr)
+		} else {
+			err = fnErr
+		}
+	} else {
+		err = reconcileErr
 	}
 	return true, err
 }

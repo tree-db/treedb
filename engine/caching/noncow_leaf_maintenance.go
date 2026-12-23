@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,6 +55,7 @@ type nonCOWLeafMaintenanceState struct {
 	gcBackoffUntilNS        atomic.Int64
 	gcSoftCooldownUntilNS   atomic.Int64
 	timeoutShift            atomic.Int32
+	timeoutShiftUpdatedNS   atomic.Int64
 }
 
 func nonCOWLeafBackoffDuration(streak uint64) time.Duration {
@@ -118,6 +120,25 @@ func isNonCOWLeafTimeoutError(err error) bool {
 }
 
 var nonCOWLeafMaintenanceStates sync.Map // map[weak.Pointer[DB]]*nonCOWLeafMaintenanceState
+
+// nonCOWLeafMaintenanceGate bounds concurrent process-wide non-COW leaf
+// maintenance passes (pack and GC) across all DBs in a multi-repo daemon so
+// dozens of repositories sharing one NVMe cannot stampede it with simultaneous
+// fsync storms.
+var nonCOWLeafMaintenanceGate = make(chan struct{}, 1)
+
+func tryAcquireNonCOWLeafMaintenanceGate() bool {
+	select {
+	case nonCOWLeafMaintenanceGate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseNonCOWLeafMaintenanceGate() {
+	<-nonCOWLeafMaintenanceGate
+}
 
 func (db *DB) ensureNonCOWLeafMaintenanceState() *nonCOWLeafMaintenanceState {
 	if db == nil {
@@ -374,6 +395,18 @@ func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase st
 	return err
 }
 
+func (db *DB) releaseVlogGenerationMaintenanceActive() {
+	if db == nil {
+		return
+	}
+	db.vlogGenerationMaintenanceActive.Store(false)
+	if db.checkpointCond != nil {
+		db.checkpointMu.Lock()
+		db.checkpointCond.Broadcast()
+		db.checkpointMu.Unlock()
+	}
+}
+
 // maybeRunPeriodicNonCOWLeafMaintenance runs bounded automatic periodic
 // LeafGenerationGC and (when enabled) LeafGenerationPackRunOnce on non-COW
 // caching.DB stores (such as OpenBackendWithCachedLeafLog / backendOnly=true).
@@ -406,7 +439,16 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
 		return false
 	}
-	defer db.vlogGenerationMaintenanceActive.Store(false)
+	defer db.releaseVlogGenerationMaintenanceActive()
+	if db.closing.Load() || db.maintenanceActive.Load() ||
+		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+		return false
+	}
+	if !tryAcquireNonCOWLeafMaintenanceGate() {
+		db.observeVlogGenerationLeafPackAdmissionSkip("process_concurrency_gate")
+		return false
+	}
+	defer releaseNonCOWLeafMaintenanceGate()
 	attempted, err := db.runNonCOWLeafPackSliceLocked(now, st)
 	if err != nil && db.notifyError != nil && !backenddb.IsCompactStorageOnlyStaleRootError(err) {
 		notify := db.notifyError
@@ -442,7 +484,15 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
 		return false
 	}
-	defer db.vlogGenerationMaintenanceActive.Store(false)
+	defer db.releaseVlogGenerationMaintenanceActive()
+	if db.closing.Load() || db.maintenanceActive.Load() ||
+		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.coalesceDeferredVectorBuildVlogMaintenance() {
+		return false
+	}
+	if !tryAcquireNonCOWLeafMaintenanceGate() {
+		return false
+	}
+	defer releaseNonCOWLeafMaintenanceGate()
 	st.lastGCAttemptNS.Store(now.UnixNano())
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerRunning)
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonPeriodicGC)
@@ -615,6 +665,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 				if prev < nonCOWLeafPackMaxTimeoutShift {
 					st.timeoutShift.Store(int32(prev + 1))
 				}
+				st.timeoutShiftUpdatedNS.Store(time.Now().UnixNano())
 			}
 			db.vlogGenerationLeafPackSkips.Add(1)
 			db.storeVlogGenerationLeafPackLastSkipReason(packErr.Error())
@@ -651,7 +702,19 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			db.vlogGenerationLeafPackSkips.Add(1)
 			db.storeVlogGenerationLeafPackLastSkipReason(packStats.SkipReason)
 			st.lastPackNoCandidates.Store(packStats.SkipReason == "plan_admission:no_candidates" || packStats.SkipReason == "plan_admission:too_few_generations")
-			st.lastPackFastRetry.Store(false)
+			fastRetry := false
+			if !st.lastPackNoCandidates.Load() && inDebt && strings.HasPrefix(packStats.SkipReason, "selection:") {
+				if shift := st.timeoutShift.Load(); shift > 0 {
+					nowNS := time.Now().UnixNano()
+					lastUpdated := st.timeoutShiftUpdatedNS.Load()
+					if lastUpdated == 0 || nowNS-lastUpdated >= int64(nonCOWLeafBackoffMax) {
+						st.timeoutShift.Store(shift - 1)
+						st.timeoutShiftUpdatedNS.Store(nowNS)
+						fastRetry = true
+					}
+				}
+			}
+			st.lastPackFastRetry.Store(fastRetry)
 		}
 
 		// Follow up with bounded LeafGenerationGC so newly-dead and previously-dead
@@ -744,6 +807,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 	} else {
 		if packSucceeded {
 			st.timeoutShift.Store(0)
+			st.timeoutShiftUpdatedNS.Store(0)
 			st.packTimeoutStreak.Store(0)
 			st.packBackoffUntilNS.Store(0)
 		}

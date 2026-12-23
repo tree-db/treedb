@@ -11287,6 +11287,7 @@ type DB struct {
 	vlogGenerationSchedulerState                                 atomic.Uint32
 	vlogGenerationMaintenanceActive                              atomic.Bool
 	vlogGenerationMaintenanceAutomatic                           atomic.Bool
+	vlogGenerationWALOnSteadyArmed                               atomic.Bool
 	vlogGenerationLeafGCLastCleanValid                           atomic.Bool
 	vlogGenerationLeafGCLastCleanCommitSeq                       atomic.Uint64
 	vlogGenerationLeafGCLastCleanStateVersion                    atomic.Uint64
@@ -22755,6 +22756,7 @@ func (db *DB) maybeArmWALOnVlogGenerationLoopForSteadyPhase() {
 	if db.suppressBackgroundVlogGenerationForMaintenancePhase() {
 		return
 	}
+	db.vlogGenerationWALOnSteadyArmed.Store(true)
 	db.vlogGenerationSchedulerState.CompareAndSwap(vlogGenerationSchedulerDisabled, vlogGenerationSchedulerIdle)
 }
 
@@ -22831,7 +22833,7 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 		if db.maybeRunPeriodicNonCOWLeafMaintenance(time.Now(), runGC) {
 			return true
 		}
-		if !db.disableJournal {
+		if !db.disableJournal && (runGC || !db.vlogGenerationWALOnSteadyArmed.Load()) {
 			return false
 		}
 	}
@@ -38034,7 +38036,8 @@ func (db *DB) HasPrefixes(prefixes [][]byte) ([]bool, error) {
 func (db *DB) maybeRunLeafGenerationPackMaintenance(runGC bool, quiet bool, admission leafGenerationPackMaintenanceAdmission, opts vlogGenerationMaintenanceOptions) (attempted bool, ran bool, err error) {
 	// Eligible WAL-on/private-COW stores use the named bounded path only.
 	// Periodic non-COW ticks similarly stay on nonCOWLeafMaintenance so backoff
-	// and attempt timestamps cannot be bypassed by the legacy pack path.
+	// and attempt timestamps cannot be bypassed by the legacy pack path (while
+	// direct non-periodic calls preserve legacy unit-test semantics).
 	if db.privateCOWLeafPackEnabled() || (opts.periodic && db.nonCOWLeafMaintenanceEnabled()) {
 		return false, false, nil
 	}

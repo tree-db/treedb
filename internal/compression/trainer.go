@@ -1540,7 +1540,7 @@ func rankDictCandidateProfiles(profiles []*ActiveProfile, ratioSlack float64) in
 		}
 		bestCut := bestNet * (1.0 + ratioSlack)
 		for i, p := range profiles {
-			if netRatios[i] > bestCut {
+			if p == nil || netRatios[i] > bestCut {
 				continue
 			}
 			if bestIdx < 0 {
@@ -1548,7 +1548,7 @@ func rankDictCandidateProfiles(profiles []*ActiveProfile, ratioSlack float64) in
 				continue
 			}
 			if cpuCosts[i] < cpuCosts[bestIdx] ||
-				(cpuCosts[i] == cpuCosts[bestIdx] && p.HistoryBytes < profiles[bestIdx].HistoryBytes) {
+				(cpuCosts[i] == cpuCosts[bestIdx] && profiles[bestIdx] != nil && p.HistoryBytes < profiles[bestIdx].HistoryBytes) {
 				bestIdx = i
 			}
 		}

@@ -1,6 +1,7 @@
 package compression
 
 import (
+	"encoding/binary"
 	"math"
 	"time"
 
@@ -338,6 +339,8 @@ func byteSplit4MSB(src, dst []byte) []byte {
 	return dst
 }
 
+const byteSplit4MinPlaneSave = 8
+
 func byteUnsplit4MSB(src, dst []byte) []byte {
 	n := len(src)
 	if cap(dst) < n {
@@ -358,6 +361,90 @@ func byteUnsplit4MSB(src, dst []byte) []byte {
 		dst[off] = p3[i]
 	}
 	return dst
+}
+
+// encodeByteSplit4Planes mirrors internal/valuelog/byte_split4.go's on-disk
+// per-plane wire format (1-byte flags + 4 MSB-first planes with per-plane ZSTD
+// compression, 4-byte LE compressed length, and raw fallback for unprofitable
+// planes) without importing internal/valuelog.
+func encodeByteSplit4Planes(enc *zstd.Encoder, raw, splitScratch, compScratch, out []byte) ([]byte, bool) {
+	n := len(raw)
+	if enc == nil || n < byteSplit4MinBytes || n&3 != 0 {
+		return out[:0], false
+	}
+	elems := n >> 2
+	splitScratch = byteSplit4MSB(raw, splitScratch)
+	if cap(out) < 1+n {
+		out = make([]byte, 0, 1+n)
+	} else {
+		out = out[:0]
+	}
+	out = append(out, 0) // flags placeholder
+	var flags byte
+	for p := 0; p < 4; p++ {
+		plane := splitScratch[p*elems : (p+1)*elems]
+		comp := enc.EncodeAll(plane, compScratch[:0])
+		compScratch = comp[:0]
+		if len(comp)+4+byteSplit4MinPlaneSave < elems {
+			flags |= 1 << uint(p)
+			var lenBuf [4]byte
+			binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(comp)))
+			out = append(out, lenBuf[:]...)
+			out = append(out, comp...)
+		} else {
+			out = append(out, plane...)
+		}
+	}
+	if flags&0x0F == 0 || len(out) >= n {
+		return out[:0], false
+	}
+	out[0] = flags
+	return out, true
+}
+
+func decodeByteSplit4Planes(dec *zstd.Decoder, payload []byte, rawLen int, splitScratch, unsplitScratch []byte) ([]byte, bool) {
+	if dec == nil || len(payload) < 1 || rawLen < byteSplit4MinBytes || rawLen&3 != 0 {
+		return nil, false
+	}
+	flags := payload[0]
+	if flags&0x0F == 0 || flags&0xE0 != 0 {
+		return nil, false
+	}
+	elems := rawLen >> 2
+	if cap(splitScratch) < rawLen {
+		splitScratch = make([]byte, rawLen)
+	} else {
+		splitScratch = splitScratch[:rawLen]
+	}
+	pos := 1
+	for p := 0; p < 4; p++ {
+		dstPlane := splitScratch[p*elems : (p+1)*elems]
+		if flags&(1<<uint(p)) != 0 {
+			if pos+4 > len(payload) {
+				return nil, false
+			}
+			compLen := int(binary.LittleEndian.Uint32(payload[pos : pos+4]))
+			pos += 4
+			if compLen < 0 || pos+compLen > len(payload) {
+				return nil, false
+			}
+			decOut, err := dec.DecodeAll(payload[pos:pos+compLen], dstPlane[:0])
+			if err != nil || len(decOut) != elems {
+				return nil, false
+			}
+			pos += compLen
+		} else {
+			if pos+elems > len(payload) {
+				return nil, false
+			}
+			copy(dstPlane, payload[pos:pos+elems])
+			pos += elems
+		}
+	}
+	if pos != len(payload) {
+		return nil, false
+	}
+	return byteUnsplit4MSB(splitScratch, unsplitScratch), true
 }
 
 // evaluateBestNoDictHoldout encodes the exact same held-out groups
@@ -411,6 +498,7 @@ func evaluateBestNoDictHoldout(
 	buf := *concatScratch
 	enc := *encodedScratch
 	var bs4Buf []byte
+	var bs4CompBuf []byte
 	for b := 0; b < batches; b++ {
 		start := b * k
 		end := start + k
@@ -496,15 +584,20 @@ func evaluateBestNoDictHoldout(
 			zstdTotal += int64(total) + metaPerBatch
 		}
 
-		// ZSTDByteSplit4 (when every batch is >=256 B and 4-byte aligned).
+		// ZSTDByteSplit4 matching valuelog's per-plane wire format (flags +
+		// per-plane lengths + raw fallback for unprofitable planes).
 		if bs4Eligible && zEnc != nil {
 			t0 := time.Now()
-			bs4Buf = byteSplit4MSB(buf, bs4Buf)
-			zOut := zEnc.EncodeAll(bs4Buf, enc[:0])
+			var ok bool
+			enc, ok = encodeByteSplit4Planes(zEnc, buf, bs4Buf, bs4CompBuf, enc)
 			if encodeNsPerRawByte <= 0 {
 				bs4EncNs += time.Since(t0).Nanoseconds()
 			}
-			bs4Total += int64(len(zOut)) + metaPerBatch
+			if ok {
+				bs4Total += int64(len(enc)) + metaPerBatch
+			} else {
+				bs4Total += int64(total) + metaPerBatch
+			}
 		}
 	}
 	*concatScratch = buf[:0]
@@ -660,9 +753,7 @@ func noDictDecodeCostEstimate(codec string, samples [][]byte, k int, concatScrat
 			ok = len(out) > 0
 		case "zstd_bytesplit4":
 			if total >= byteSplit4MinBytes && total&3 == 0 {
-				bs4Buf = byteSplit4MSB(buf, bs4Buf)
-				out = zEnc.EncodeAll(bs4Buf, enc[:0])
-				ok = len(out) > 0
+				out, ok = encodeByteSplit4Planes(zEnc, buf, bs4Buf, nil, enc)
 			}
 		}
 		if !ok {
@@ -711,8 +802,8 @@ func noDictDecodeCostEstimate(codec string, samples [][]byte, k int, concatScrat
 				decodedRaw += eb.rawLen
 			}
 		case "zstd_bytesplit4":
-			if dec, err := zDec.DecodeAll(eb.data, dst[:0]); err == nil && len(dec) == eb.rawLen {
-				unsplitBuf = byteUnsplit4MSB(dec, unsplitBuf)
+			if dec, ok := decodeByteSplit4Planes(zDec, eb.data, eb.rawLen, dst, unsplitBuf); ok {
+				unsplitBuf = dec
 				if len(unsplitBuf) > 0 {
 					_ = unsplitBuf[0]
 				}

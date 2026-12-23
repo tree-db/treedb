@@ -1283,7 +1283,37 @@ func (db *DB) ensureValueLogDictTrainer() {
 			db.applyValueLogDictProfileForClass(class)
 			db.valueLogDictKick()
 		})
-		tr.SetAutotuneCandidates(candidateK, db.valueLogAutotuneOptions.CandidateHistoryBytes, db.valueLogAutotuneOptions.CandidateDictBytes)
+		// Cap candidate K to the exact admission read-amplification ceiling so
+		// K selection never chooses K=16/32 that CompeteCandidates will reject.
+		maxAdmissionK := int(compresspolicy.DefaultMaxHotReadAmpFactor)
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize ||
+			normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionDict {
+			maxAdmissionK = int(compresspolicy.DefaultMaxColdReadAmpFactor)
+		}
+		if maxAdmissionK < 1 {
+			maxAdmissionK = 1
+		}
+		boundedK := make([]int, 0, len(candidateK)+4)
+		if len(candidateK) == 0 {
+			for _, k := range []int{1, 2, 4, 8} {
+				if k <= maxAdmissionK {
+					boundedK = append(boundedK, k)
+				}
+			}
+		} else {
+			for _, k := range candidateK {
+				if k > 0 && k <= maxAdmissionK {
+					boundedK = append(boundedK, k)
+				}
+			}
+		}
+		if len(boundedK) == 0 {
+			boundedK = []int{1}
+			if maxAdmissionK > 1 {
+				boundedK = append(boundedK, maxAdmissionK)
+			}
+		}
+		tr.SetAutotuneCandidates(boundedK, db.valueLogAutotuneOptions.CandidateHistoryBytes, db.valueLogAutotuneOptions.CandidateDictBytes)
 		return tr
 	}
 	tr := buildTrainer(vlogDictClassSingleValue)
@@ -2152,7 +2182,7 @@ func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int 
 	if db == nil || records <= 1 || rawPayloadBytes <= 0 {
 		return k
 	}
-	pointReadCap := db != nil && db.valueLogDictPointReadCapActive()
+	pointReadCap := db.valueLogDictPointReadCapActive()
 	// Preserve an authoritative K=1 downgrade (persisted or published on this DB)
 	// so geometry updates cannot raise it back up.
 	if k == 1 && pointReadCap {

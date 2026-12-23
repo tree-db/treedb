@@ -181,7 +181,11 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	finishValueLogFence := func() {}
 	if db.cached != nil && opts.UnsafeValueLogReclaimFencedUnreferenced {
 		var err error
-		if !callerExplicitFence && autoFencedInUseOnly {
+		// Quick avoids rotating tiny active value/leaf lanes by fencing writers
+		// in place while protecting ValueLogInUsePaths. Default/Full/Exhaustive
+		// retain the rotating maintenance fence so a fully dead current segment
+		// can leave ValueLogInUsePaths and be reclaimed.
+		if !callerExplicitFence && autoFencedInUseOnly && opts.Mode == CompactStorageQuick {
 			finishValueLogFence, err = db.cached.BeginValueLogWriterFence(ctx)
 		} else {
 			finishValueLogFence, err = db.cached.BeginValueLogMaintenanceFence(ctx)

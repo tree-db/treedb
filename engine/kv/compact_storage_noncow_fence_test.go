@@ -228,3 +228,142 @@ func TestCompactStorageNonCOW_ReclaimsRotatedDeadSegmentsWithoutRotatingTinyActi
 		}
 	}
 }
+
+func TestCompactStorageNonCOW_ReclaimsDeadCurrentValueLogSegmentWithoutUnsafe(t *testing.T) {
+	cases := []struct {
+		name              string
+		mode              CompactStorageMode
+		outerLeavesInVLog bool
+	}{
+		{name: "Default", mode: CompactStorageDefault, outerLeavesInVLog: true},
+		{name: "Full", mode: CompactStorageFull, outerLeavesInVLog: true},
+		{name: "Exhaustive", mode: CompactStorageExhaustive, outerLeavesInVLog: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := planDebtTestOptions(dir, -1)
+			opts.MemtableMode = "btree"
+			opts.IndexOuterLeavesInValueLog = tc.outerLeavesInVLog
+			opts.ValueLog.Generational.HotSegmentTargetBytes = 8 << 20
+			opts.ValueLog.Generational.WarmSegmentTargetBytes = 8 << 20
+			opts.ValueLog.Generational.ColdSegmentTargetBytes = 8 << 20
+			opts.ValueLog.Generational.LeafSegmentTargetBytes = 8 << 20
+
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			if db.cached == nil || db.cached.COWMode() {
+				t.Fatalf("expected non-COW cached DB")
+			}
+
+			const numKeys = 32
+			b := db.NewBatch()
+			for i := 0; i < numKeys; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), makePlanDebtPayload(i, 1)); err != nil {
+					_ = b.Close()
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				_ = b.Close()
+				t.Fatalf("Write: %v", err)
+			}
+			_ = b.Close()
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint after write: %v", err)
+			}
+
+			valueDir := treedbdb.ValueLogDirPath(dir)
+			cleanValueDir := filepath.Clean(valueDir)
+			deadCurrent := make(map[string]int64)
+			for _, p := range db.cached.ValueLogInUsePaths() {
+				if filepath.Clean(filepath.Dir(p)) != cleanValueDir {
+					continue
+				}
+				info, err := os.Stat(p)
+				if err != nil {
+					t.Fatalf("Stat(%s): %v", p, err)
+				}
+				if info.Size() > 0 {
+					deadCurrent[filepath.Base(p)] = info.Size()
+				}
+			}
+			if len(deadCurrent) == 0 {
+				t.Fatalf("expected active non-empty value_vlog segment in ValueLogInUsePaths")
+			}
+
+			del := db.NewBatch()
+			for i := 0; i < numKeys; i++ {
+				if err := del.Delete([]byte(fmt.Sprintf("k-%04d", i))); err != nil {
+					_ = del.Close()
+					t.Fatalf("Delete: %v", err)
+				}
+			}
+			if err := del.Write(); err != nil {
+				_ = del.Close()
+				t.Fatalf("Delete Write: %v", err)
+			}
+			_ = del.Close()
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint after delete: %v", err)
+			}
+
+			// Confirm the fully dead segment is still open and protected by ValueLogInUsePaths.
+			stillInUse := make(map[string]struct{})
+			for _, p := range db.cached.ValueLogInUsePaths() {
+				stillInUse[filepath.Base(p)] = struct{}{}
+			}
+			for name := range deadCurrent {
+				if _, ok := stillInUse[name]; !ok {
+					t.Fatalf("expected dead segment %s to remain active in ValueLogInUsePaths before compact", name)
+				}
+			}
+
+			ctx := context.Background()
+			// Quick uses the non-rotating writer fence, so the dead active segment stays in place.
+			if _, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageQuick}); err != nil {
+				t.Fatalf("CompactStorage(Quick): %v", err)
+			}
+			afterQuick := listSegmentNamesByPrefix(t, valueDir, "")
+			for name := range deadCurrent {
+				if _, ok := afterQuick[name]; !ok {
+					t.Fatalf("CompactStorage(Quick) unexpectedly rotated/reclaimed active segment %s", name)
+				}
+			}
+
+			// Default/Full/Exhaustive must rotate the active lane and reclaim the fully dead
+			// current segment without requiring UnsafeValueLogReclaimFencedUnreferenced.
+			if _, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: tc.mode}); err != nil {
+				t.Fatalf("CompactStorage(%s): %v", tc.name, err)
+			}
+			afterCompact := listSegmentNamesByPrefix(t, valueDir, "")
+			for name := range deadCurrent {
+				if _, stillExists := afterCompact[name]; stillExists {
+					t.Fatalf("CompactStorage(%s) failed to reclaim fully dead current value_vlog segment %s (before=%v after=%v)", tc.name, name, deadCurrent, afterCompact)
+				}
+			}
+
+			// Keep a sentinel value readable across close/reopen.
+			sentinel := []byte("still-ok")
+			if err := db.Set([]byte("sentinel"), sentinel); err != nil {
+				t.Fatalf("Set sentinel: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			reopened, err := Open(opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			got, err := reopened.Get([]byte("sentinel"))
+			if err != nil || !bytes.Equal(got, sentinel) {
+				t.Fatalf("reopen Get(sentinel) = %q, err=%v", got, err)
+			}
+		})
+	}
+}

@@ -180,13 +180,9 @@ func TestW16FrontCodedDictRoundTripAllModesAndAPIs(t *testing.T) {
 			name:      "auto_balanced",
 			autoCodec: true,
 			profile:   AutoCodecBalanced,
-			// Under AutoCodecBalanced, col_urls (64 entries) only saves ~8.7%
-			// compressed with ZSTD (< 12% same-tier bar), so it stays dense to
-			// avoid front-coded unpack CPU, while col_utf8 (-43.3% compressed)
-			// still selects front-coding.
-			flagOverrides: map[string]uint16{
-				"col_urls": dictionaryIndexedFlagDense,
-			},
+			// Under continuous SectionRoleFullDictionary utility, col_urls'
+			// byte savings exceed the front-coded unpack penalty (no hardcoded
+			// 12% cliff), so both col_urls and col_utf8 select front-coding.
 		},
 		{name: "auto_density", autoCodec: true, profile: AutoCodecDensity},
 	}

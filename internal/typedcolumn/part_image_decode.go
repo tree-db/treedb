@@ -4454,8 +4454,12 @@ func DecodeIndexedFSSTDictionaryColumnBlock(name string, blockBytes []byte, entr
 		}
 		entryStart := len(arena)
 		if encLenU64 > 0 {
+			entryBudget := totalStrBytes - entryStart
+			if entryBudget > maxColumnPartImageStringBytes {
+				entryBudget = maxColumnPartImageStringBytes
+			}
 			var decErr error
-			arena, decErr = tbl.DecodeInto(arena, blockBytes[off:off+int(encLenU64)])
+			arena, decErr = tbl.DecodeIntoBounded(arena, blockBytes[off:off+int(encLenU64)], entryBudget)
 			if decErr != nil {
 				return fmt.Errorf("typedcolumn: decode fsst dictionary %s entry %d: %w", name, j, decErr)
 			}
@@ -4465,6 +4469,9 @@ func DecodeIndexedFSSTDictionaryColumnBlock(name string, blockBytes []byte, entr
 			return fmt.Errorf("typedcolumn: fsst dictionary %s expanded bytes=%d exceeds header=%d", name, len(arena), totalStrBytes)
 		}
 		valBytes := arena[entryStart:]
+		if len(valBytes) > maxColumnPartImageStringBytes {
+			return fmt.Errorf("typedcolumn: fsst dictionary %s entry %d bytes=%d exceeds max=%d", name, j, len(valBytes), maxColumnPartImageStringBytes)
+		}
 		if !mode.SkipUTF8Validation && !utf8.Valid(valBytes) {
 			return fmt.Errorf("typedcolumn: fsst dictionary %s entry %d is invalid utf-8", name, j)
 		}

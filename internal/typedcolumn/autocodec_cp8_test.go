@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -340,12 +341,59 @@ func TestColumnPartBuilder_AutoSelectsPCOFSSTAndVectorByteSplit(t *testing.T) {
 			if parsed.PolicyStamp != img.PolicyStamp {
 				t.Fatalf("parsed PolicyStamp=%+v != built %+v", parsed.PolicyStamp, img.PolicyStamp)
 			}
-			_ = part.Columns["metric"]
-			_ = part.Columns["emb"]
+			// Verify metric (float64) encoding, compression accounting, and round-trip.
+			metricBlk := part.Columns["metric"].Blocks[0]
+			if metricBlk.Descriptor.Encoding != EncodingPCO && metricBlk.Descriptor.Encoding != EncodingRawFloat64 {
+				t.Fatalf("metric unexpected encoding=%s", metricBlk.Descriptor.Encoding)
+			}
+			if metricBlk.Descriptor.Compression == CompressionNone && metricBlk.Descriptor.StoredBytes != metricBlk.Descriptor.RawBytes {
+				t.Fatalf("metric uncompressed stored=%d != raw=%d", metricBlk.Descriptor.StoredBytes, metricBlk.Descriptor.RawBytes)
+			}
+			if metricBlk.Descriptor.Compression != CompressionNone && metricBlk.Descriptor.StoredBytes >= metricBlk.Descriptor.RawBytes {
+				t.Fatalf("metric compressed stored=%d >= raw=%d", metricBlk.Descriptor.StoredBytes, metricBlk.Descriptor.RawBytes)
+			}
+			var gr GranuleReader
+			gotMetric, err := gr.DecodeFloat64(metricBlk.Granule)
+			if err != nil {
+				t.Fatalf("DecodeFloat64(metric): %v", err)
+			}
+			if len(gotMetric) != len(floats) {
+				t.Fatalf("metric len=%d want %d", len(gotMetric), len(floats))
+			}
+			for i := range floats {
+				if math.Float64bits(gotMetric[i]) != math.Float64bits(floats[i]) {
+					t.Fatalf("metric[%d]=%v want %v", i, gotMetric[i], floats[i])
+				}
+			}
+
+			// Verify emb (float32 vector) encoding, compression accounting, and round-trip.
+			embBlk := part.Columns["emb"].Blocks[0]
+			if embBlk.Descriptor.Encoding != EncodingByteSplitFloat32Vector && embBlk.Descriptor.Encoding != EncodingRawFloat32Vector {
+				t.Fatalf("emb unexpected encoding=%s", embBlk.Descriptor.Encoding)
+			}
+			if embBlk.Descriptor.Compression == CompressionNone && embBlk.Descriptor.StoredBytes != embBlk.Descriptor.RawBytes {
+				t.Fatalf("emb uncompressed stored=%d != raw=%d", embBlk.Descriptor.StoredBytes, embBlk.Descriptor.RawBytes)
+			}
+			if embBlk.Descriptor.Compression != CompressionNone && embBlk.Descriptor.StoredBytes >= embBlk.Descriptor.RawBytes {
+				t.Fatalf("emb compressed stored=%d >= raw=%d", embBlk.Descriptor.StoredBytes, embBlk.Descriptor.RawBytes)
+			}
+			gotEmb, err := gr.DecodeFloat32VectorInto(nil, embBlk.Granule, vecDim)
+			if err != nil {
+				t.Fatalf("DecodeFloat32VectorInto(emb): %v", err)
+			}
+			if len(gotEmb) != len(vecs) {
+				t.Fatalf("emb len=%d want %d", len(gotEmb), len(vecs))
+			}
+			for i := range vecs {
+				if math.Float32bits(gotEmb[i]) != math.Float32bits(vecs[i]) {
+					t.Fatalf("emb[%d]=%v want %v", i, gotEmb[i], vecs[i])
+				}
+			}
 		})
 	}
 
-	// Verify FSST dictionary block round-trip, default-off gate, and fail-closed corruption handling.
+	// Verify FSST dictionary block round-trip, default-off gate, end-to-end
+	// BuildColumnPartImage/ParseColumnPartImage behavior, and fail-closed checks.
 	t.Run("fsst_dictionary_gated_and_fail_closed", func(t *testing.T) {
 		const dictEntries = 128
 		urls := make([]string, dictEntries)
@@ -382,6 +430,7 @@ func TestColumnPartBuilder_AutoSelectsPCOFSSTAndVectorByteSplit(t *testing.T) {
 				t.Fatalf("Reverse[%d]=%q want %q", i, out.Reverse["url"][int64(i)], want)
 			}
 		}
+
 		// Corrupt payload must fail closed.
 		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", block[:len(block)/2], dictEntries, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
 			t.Fatal("expected error for truncated FSST dictionary block")
@@ -390,6 +439,196 @@ func TestColumnPartBuilder_AutoSelectsPCOFSSTAndVectorByteSplit(t *testing.T) {
 		corrupt[9] = 0xff // invalid symbol count / varint
 		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", corrupt, dictEntries, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
 			t.Fatal("expected error for corrupt FSST symbol table")
+		}
+
+		// Expansion-ratio cap violation must fail closed.
+		overExpanded := append([]byte(nil), block...)
+		binary.LittleEndian.PutUint64(overExpanded[:8], FSSTDictExpandedBound(uint64(len(overExpanded)), uint64(maxDictionaryDecodedBytes))+1)
+		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", overExpanded, dictEntries, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
+			t.Fatal("expected error for FSST expansion-ratio cap violation")
+		}
+
+		// Duplicate dictionary values must fail closed when Forward map is requested.
+		dupURLs := append([]string(nil), urls...)
+		dupURLs[1] = dupURLs[0]
+		var dupTotal uint64
+		for _, s := range dupURLs {
+			dupTotal += uint64(len(s))
+		}
+		dupBlock, ok := encodeFSSTDictionaryBlock(nil, dupURLs, dupTotal, 0)
+		if !ok {
+			t.Fatal("encodeFSSTDictionaryBlock(dup) failed")
+		}
+		dupOut := DecodedDictionaries{Forward: make(map[string]map[string]int64, 1)}
+		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", dupBlock, dictEntries, DictionaryDecodeMode{Forward: true}, &dupOut); err == nil {
+			t.Fatal("expected error for duplicate values in FSST dictionary block")
+		}
+
+		// Trailing bytes must fail closed.
+		trailing := append(append([]byte(nil), block...), 0x42)
+		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", trailing, dictEntries, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
+			t.Fatal("expected error for trailing bytes in FSST dictionary block")
+		}
+
+		// Per-entry budget violation (single crafted entry expanding past
+		// totalStrBytes and past maxColumnPartImageStringBytes) must fail closed.
+		var bigSymTbl FSSTTable
+		bigSymTbl.Count = 1
+		bigSymTbl.Lens[0] = 8
+		copy(bigSymTbl.Symbols[0][:], "AAAAAAAA")
+		bigTblBytes := bigSymTbl.MarshalBinary()
+
+		// Case A: entry expands beyond totalStrBytes header (4 < 8).
+		smallHdr := binary.LittleEndian.AppendUint64(nil, 4)
+		smallHdr = binary.AppendUvarint(smallHdr, uint64(len(bigTblBytes)))
+		smallHdr = append(smallHdr, bigTblBytes...)
+		smallHdr = binary.AppendUvarint(smallHdr, 1)
+		smallHdr = append(smallHdr, 0) // expands to 8 bytes > totalStrBytes=4
+		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", smallHdr, 1, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
+			t.Fatal("expected error for FSST entry expanding beyond remaining totalStrBytes budget")
+		}
+
+		// Case B: single entry expands beyond maxColumnPartImageStringBytes.
+		numSyms := maxColumnPartImageStringBytes/8 + 1
+		wantBigBytes := uint64(numSyms * 8)
+		bigEntry := binary.LittleEndian.AppendUint64(nil, wantBigBytes)
+		bigEntry = binary.AppendUvarint(bigEntry, uint64(len(bigTblBytes)))
+		bigEntry = append(bigEntry, bigTblBytes...)
+		bigEntry = binary.AppendUvarint(bigEntry, uint64(numSyms))
+		bigEntry = append(bigEntry, make([]byte, numSyms)...) // all code 0 -> 8 bytes each
+		if err := DecodeIndexedFSSTDictionaryColumnBlock("url", bigEntry, 1, DictionaryDecodeMode{ValuesByCode: true}, &out); err == nil {
+			t.Fatal("expected error for FSST entry exceeding maxColumnPartImageStringBytes")
+		}
+
+		// End-to-end BuildColumnPartImage + ParseColumnPartImage with
+		// AllowFSSTDictionaries false (default) vs true.
+		const e2eDictEntries = 256
+		e2eDict := make(map[string]int64, e2eDictEntries)
+		e2eIDs := make([]int64, e2eDictEntries)
+		e2eCodes := make([]int64, e2eDictEntries)
+		// Mix varied prefixes with repeated substrings so FSST compresses
+		// substantially better than incremental front-coding.
+		prefixes := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+		for i := 0; i < e2eDictEntries; i++ {
+			v := fmt.Sprintf("%s://service-%02d.internal.example.org/v2/telemetry/region-us-west-2/shard-%03d/events/%05d/payload.json",
+				prefixes[i%len(prefixes)], i%17, i%29, i)
+			e2eDict[v] = int64(i)
+			e2eIDs[i] = int64(i)
+			e2eCodes[i] = int64(i)
+		}
+		part, err := BuildColumnPart(1, Options{
+			SchemaVersion: 1,
+			SchemaMode:    ColumnSchemaFixed,
+			Columns: []ColumnDefinition{
+				{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+				{Name: "url", Type: ColumnTypeLowCardinalityCode, Cardinality: e2eDictEntries},
+			},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+			PartPolicy:        ColumnPartPolicy{RowsPerGranule: e2eDictEntries},
+		}, Batch{
+			Rows:    e2eDictEntries,
+			Columns: map[string][]int64{"id": e2eIDs, "url": e2eCodes},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart(fsst e2e): %v", err)
+		}
+
+		dictFlags := func(t *testing.T, img ColumnPartImage) uint16 {
+			t.Helper()
+			sec, err := img.singleSection(ColumnPartImageSectionDictionaries)
+			if err != nil {
+				t.Fatalf("singleSection(dictionaries): %v", err)
+			}
+			rawSec, err := img.dictionarySectionBytes(sec)
+			if err != nil {
+				t.Fatalf("dictionarySectionBytes: %v", err)
+			}
+			dec := columnPartImageDecoder{data: rawSec}
+			magic, err := dec.u32()
+			if err != nil || magic != dictionaryDenseMagic {
+				t.Fatalf("unexpected dict magic=%#x err=%v", magic, err)
+			}
+			ver, err := dec.u16()
+			if err != nil || ver != dictionaryIndexedVersion {
+				t.Fatalf("unexpected dict version=%d err=%v", ver, err)
+			}
+			if _, err := dec.u16(); err != nil {
+				t.Fatal(err)
+			}
+			cnt, err := dec.u32()
+			if err != nil {
+				t.Fatal(err)
+			}
+			table, err := parseIndexedDictionaryTable(rawSec, &dec, cnt)
+			if err != nil {
+				t.Fatalf("parseIndexedDictionaryTable: %v", err)
+			}
+			for _, entry := range table {
+				if entry.name == "url" {
+					return entry.flags
+				}
+			}
+			t.Fatal("url dictionary entry not found")
+			return 0
+		}
+
+		// Default (AllowFSSTDictionaries: false) must never emit FSST flag.
+		imgDefault, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              map[string]map[string]int64{"url": e2eDict},
+			PerColumnDictionaryBlocks: true,
+			SectionAutoCodec:          true,
+			SectionAutoCodecOptions: AutoCodecOptions{
+				HasGoal: true,
+				Goal:    compresspolicy.GoalStorageDense,
+				Tier:    compresspolicy.TierColdCompact,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(default fsst off): %v", err)
+		}
+		parsedDefault, err := ParseColumnPartImage(imgDefault.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(default): %v", err)
+		}
+		if flags := dictFlags(t, parsedDefault); flags&DictionaryIndexedFlagFSST != 0 {
+			t.Fatalf("AllowFSSTDictionaries=false emitted DictionaryIndexedFlagFSST (flags=%#x)", flags)
+		}
+
+		// Opt-in (AllowFSSTDictionaries: true) emits DictionaryIndexedFlagFSST
+		// and round-trips losslessly through ParseColumnPartImage.
+		imgFSST, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              map[string]map[string]int64{"url": e2eDict},
+			PerColumnDictionaryBlocks: true,
+			AllowFSSTDictionaries:     true,
+			SectionCompression:        CompressionNone,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(fsst on): %v", err)
+		}
+		parsedFSST, err := ParseColumnPartImage(imgFSST.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(fsst on): %v", err)
+		}
+		if flags := dictFlags(t, parsedFSST); flags != DictionaryIndexedFlagFSST {
+			t.Fatalf("AllowFSSTDictionaries=true flags=%#x want DictionaryIndexedFlagFSST (%#x)", flags, DictionaryIndexedFlagFSST)
+		}
+		decodedFSST, err := parsedFSST.DictionariesForModes(map[string]DictionaryDecodeMode{
+			"url": {Forward: true, Reverse: true, ValuesByCode: true, FlatValuesByCode: true},
+		})
+		if err != nil {
+			t.Fatalf("DictionariesForModes(fsst on): %v", err)
+		}
+		if len(decodedFSST.Forward["url"]) != len(e2eDict) {
+			t.Fatalf("decoded url dict len=%d want %d", len(decodedFSST.Forward["url"]), len(e2eDict))
+		}
+		for s, code := range e2eDict {
+			if got := decodedFSST.Forward["url"][s]; got != code {
+				t.Fatalf("Forward[%q]=%d want %d", s, got, code)
+			}
+			if got := decodedFSST.ValuesByCode["url"][code]; got != s {
+				t.Fatalf("ValuesByCode[%d]=%q want %q", code, got, s)
+			}
 		}
 	})
 }

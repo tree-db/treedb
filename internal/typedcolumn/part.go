@@ -11,7 +11,6 @@ import (
 
 	"github.com/tree-db/minlz"
 	"treedb.dev/internal/compresspolicy"
-	"treedb.dev/internal/valuelog"
 )
 
 const columnPartDescriptorVersion = 3
@@ -2140,7 +2139,10 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 	if err != nil {
 		return EncodedGranule{}, 0, err
 	}
-	cal := compresspolicy.DefaultCalibrator()
+	cal := intent.Calibrator
+	if cal == nil || intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		cal = nil
+	}
 	dataClass := compresspolicy.ColumnarDataClassForBlock(colClass, (sampleEnd-start)*8)
 
 	var (
@@ -2258,8 +2260,9 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			refBytes = 1
 		}
 		ratio := float64(storedLen) / float64(refBytes)
-		encNsPerB := (encRate/1024.0 + float64(logicalEncCostNs)/float64(refBytes))
-		decNsPerB := (decRate/1024.0 + float64(logicalDecCostNs)/float64(refBytes))
+		physScale := float64(rawLen) / float64(refBytes)
+		encNsPerB := (encRate/1024.0)*physScale + float64(logicalEncCostNs)/float64(refBytes)
+		decNsPerB := (decRate/1024.0)*physScale + float64(logicalDecCostNs)/float64(refBytes)
 		const cpuRefNsPerByte = 100.0
 		cost := objSpec.SavedBytesWeight*ratio +
 			objSpec.EncodeTimeWeight*(encNsPerB/cpuRefNsPerByte) +
@@ -2415,7 +2418,6 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 		encoded = enc.EncodeAll(raw, b.autoCodecScratch[:0])
 		elapsed = time.Since(start).Nanoseconds()
 		putZstdEncoderForLevel(zstdLevel, enc)
-		observeColumnarEncodeBounded(compresspolicy.DefaultCalibrator(), compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: zstdLevel}, int64(len(raw)), elapsed)
 	case CompressionMinLZ:
 		need := minlz.MaxEncodedLen(len(raw))
 		if need < 0 {
@@ -2437,7 +2439,6 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 			return EncodedGranule{}, false, fmt.Errorf("typedcolumn: autocodec minlz encode: %w", err)
 		}
 		encoded = out
-		observeColumnarEncodeBounded(compresspolicy.DefaultCalibrator(), compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, int64(len(raw)), elapsed)
 	default:
 		return g, false, fmt.Errorf("typedcolumn: unsupported memoized autocodec compression %s", codec)
 	}
@@ -2472,6 +2473,16 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 	return g, true, nil
 }
 
+func isCompactLogicalEncoding(enc Encoding) bool {
+	switch enc {
+	case EncodingPCO, EncodingDeltaVarint, EncodingDoubleDeltaVarint,
+		EncodingDeltaBitpack, EncodingByteSplitFloat32Vector:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (ColumnPartColumn, ColumnPartColumnDescriptor, error) {
 	blockRows := def.CodecBlockRows
 	if blockRows == 0 {
@@ -2501,6 +2512,38 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 		}
 	}
 	var memo autoCodecRegimeMemo
+	autoLogicalEligible := b.isLogicalEncodingAutoEligible(def)
+	updateMemoFromProbe := func(g EncodedGranule, winLevel compresspolicy.ZSTDLevelHint) {
+		memo.hasMemo = true
+		memo.encoding = g.Encoding
+		memo.compression = g.Compression
+		memo.zstdLevel = winLevel
+		memo.rawBytes = g.RawBytes
+		memo.blocksSinceProbe = 0
+		if g.RawBytes > 0 {
+			memo.ratio = float64(g.StoredBytes) / float64(g.RawBytes)
+		} else {
+			memo.ratio = 1.0
+		}
+		if g.Compression == CompressionNone {
+			if isCompactLogicalEncoding(g.Encoding) && autoLogicalEligible {
+				// Compact logical encodings often skip outer compression while
+				// still achieving high density: memoize up to
+				// autoCodecRegimeProbeIntervalBlocks and monitor rawBytes for
+				// regime shifts instead of re-probing every block.
+				memo.incompressibleStreak = 0
+				memo.holdoffRemaining = 0
+			} else {
+				memo.incompressibleStreak++
+				if memo.incompressibleStreak >= 2 {
+					memo.holdoffRemaining = autoCodecIncompressibleHoldBlocks
+				}
+			}
+		} else {
+			memo.incompressibleStreak = 0
+			memo.holdoffRemaining = 0
+		}
+	}
 	column := ColumnPartColumn{Definition: def}
 	descriptor := ColumnPartColumnDescriptor{Name: def.Name, Type: def.Type, FixedWidthElements: def.FixedWidthElements, BitsPerElement: def.BitsPerElement}
 	totalRows := b.rowCount()
@@ -2509,8 +2552,11 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 		var g EncodedGranule
 		var err error
 		if autoCodec {
+			compactUncompressedMemo := memo.compression == CompressionNone &&
+				isCompactLogicalEncoding(memo.encoding) &&
+				autoLogicalEligible
 			shouldProbe := !memo.hasMemo ||
-				(memo.compression == CompressionNone && memo.holdoffRemaining == 0) ||
+				(memo.compression == CompressionNone && !compactUncompressedMemo && memo.holdoffRemaining == 0) ||
 				memo.blocksSinceProbe >= autoCodecRegimeProbeIntervalBlocks
 			if shouldProbe {
 				var winLevel compresspolicy.ZSTDLevelHint
@@ -2518,42 +2564,13 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				if err != nil {
 					return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 				}
-				memo.hasMemo = true
-				memo.encoding = g.Encoding
-				memo.compression = g.Compression
-				memo.zstdLevel = winLevel
-				memo.rawBytes = g.RawBytes
-				memo.blocksSinceProbe = 0
-				if g.RawBytes > 0 {
-					memo.ratio = float64(g.StoredBytes) / float64(g.RawBytes)
-				} else {
-					memo.ratio = 1.0
-				}
-				if g.Compression == CompressionNone {
-					// Only treat a block as incompressible (entering holdoff)
-					// when its logical encoding is already raw/uncompressed;
-					// compact logical encodings like PCO/double_delta often
-					// skip outer compression and must still monitor raw size
-					// for regime shifts.
-					if g.Encoding == EncodingRawInt64 || g.Encoding == EncodingRawInt32 ||
-						g.Encoding == EncodingRawUint32 || g.Encoding == EncodingRawUint64 ||
-						g.Encoding == EncodingRawFloat32 || g.Encoding == EncodingRawFloat64 ||
-						g.Encoding == EncodingRawFloat32Vector || !b.isLogicalEncodingAutoEligible(def) {
-						memo.incompressibleStreak++
-						if memo.incompressibleStreak >= 2 {
-							memo.holdoffRemaining = autoCodecIncompressibleHoldBlocks
-						}
-					} else {
-						memo.incompressibleStreak = 0
-						memo.holdoffRemaining = 0
-					}
-				} else {
-					memo.incompressibleStreak = 0
-					memo.holdoffRemaining = 0
-				}
+				updateMemoFromProbe(g, winLevel)
 			} else if memo.compression == CompressionNone {
-				// Incompressible streak holdoff: encode raw with memoized encoding.
-				memo.holdoffRemaining--
+				// Reuse memoized encoding either for compact logical encodings
+				// that won uncompressed or during raw incompressible holdoff.
+				if memo.holdoffRemaining > 0 {
+					memo.holdoffRemaining--
+				}
 				memo.blocksSinceProbe++
 				rawDef := def
 				rawDef.Encoding = memo.encoding
@@ -2570,18 +2587,7 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 					if err != nil {
 						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 					}
-					memo.encoding = g.Encoding
-					memo.compression = g.Compression
-					memo.zstdLevel = winLevel
-					memo.rawBytes = g.RawBytes
-					memo.blocksSinceProbe = 0
-					if g.RawBytes > 0 {
-						memo.ratio = float64(g.StoredBytes) / float64(g.RawBytes)
-					} else {
-						memo.ratio = 1.0
-					}
-					memo.incompressibleStreak = 0
-					memo.holdoffRemaining = 0
+					updateMemoFromProbe(g, winLevel)
 				}
 			} else {
 				// Fast path: reuse memoized (Encoding, Compression, ZSTDLevel),
@@ -2611,33 +2617,7 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 					if err != nil {
 						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 					}
-					memo.encoding = g.Encoding
-					memo.compression = g.Compression
-					memo.zstdLevel = winLevel
-					memo.rawBytes = g.RawBytes
-					memo.blocksSinceProbe = 0
-					if g.RawBytes > 0 {
-						memo.ratio = float64(g.StoredBytes) / float64(g.RawBytes)
-					} else {
-						memo.ratio = 1.0
-					}
-					if g.Compression == CompressionNone {
-						if g.Encoding == EncodingRawInt64 || g.Encoding == EncodingRawInt32 ||
-							g.Encoding == EncodingRawUint32 || g.Encoding == EncodingRawUint64 ||
-							g.Encoding == EncodingRawFloat32 || g.Encoding == EncodingRawFloat64 ||
-							g.Encoding == EncodingRawFloat32Vector || !b.isLogicalEncodingAutoEligible(def) {
-							memo.incompressibleStreak++
-							if memo.incompressibleStreak >= 2 {
-								memo.holdoffRemaining = autoCodecIncompressibleHoldBlocks
-							}
-						} else {
-							memo.incompressibleStreak = 0
-							memo.holdoffRemaining = 0
-						}
-					} else {
-						memo.incompressibleStreak = 0
-						memo.holdoffRemaining = 0
-					}
+					updateMemoFromProbe(g, winLevel)
 				}
 			}
 		} else {

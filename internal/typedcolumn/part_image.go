@@ -6,10 +6,12 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"sync"
 	"time"
 	"unsafe"
 
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
 )
 
 const columnPartImageVersion uint16 = 4
@@ -1859,12 +1861,14 @@ func encodeFSSTDictionaryBlock(dst []byte, denseValues []string, totalStrBytes u
 		return dst[:0], false
 	}
 	tblBytes := tbl.MarshalBinary()
-	if maxBytes > 0 && dictionaryFrontCodedHeaderBytes+len(tblBytes) >= maxBytes {
+	var tblLenBuf [binary.MaxVarintLen64]byte
+	tblLenN := binary.PutUvarint(tblLenBuf[:], uint64(len(tblBytes)))
+	if maxBytes > 0 && dictionaryFrontCodedHeaderBytes+tblLenN+len(tblBytes) >= maxBytes {
 		return dst[:0], false
 	}
 	ix := tbl.BuildIndex()
 	out := binary.LittleEndian.AppendUint64(dst[:0], totalStrBytes)
-	out = binary.AppendUvarint(out, uint64(len(tblBytes)))
+	out = append(out, tblLenBuf[:tblLenN]...)
 	out = append(out, tblBytes...)
 	var entryScratch []byte
 	for _, value := range denseValues {
@@ -1926,6 +1930,271 @@ func encodeFrontCodedDictionaryBlock(dst []byte, denseValues []string, totalStrB
 	return out, true
 }
 
+type dictRepKind uint8
+
+const (
+	dictRepDense dictRepKind = iota
+	dictRepFrontCoded
+	dictRepFSST
+)
+
+type dictCandidateSpec struct {
+	rep       dictRepKind
+	codec     Compression
+	zstdLevel compresspolicy.ZSTDLevelHint
+	storedLen int
+}
+
+const (
+	// Unpack CPU overheads (ns/KiB) for non-dense dictionary encodings,
+	// registered in dictionaryCodecRegistry so CalibrationDeterministicPriors
+	// models their decode and encode costs natively inside
+	// CompeteCandidatesWithProfile under SectionRoleFullDictionary.
+	frontCodedEncodeOverheadNsPerKiB = 300
+	frontCodedDecodeOverheadNsPerKiB = 260
+	fsstEncodeOverheadNsPerKiB       = 1200
+	fsstDecodeOverheadNsPerKiB       = 360
+)
+
+var dictCodecSlots struct {
+	once sync.Once
+	reg  *compresspolicy.CodecRegistry
+	ids  [3][5]compresspolicy.CandidateID
+}
+
+func dictCodecBaseID(codec Compression, zstdLevel compresspolicy.ZSTDLevelHint) (int, compresspolicy.CandidateID) {
+	switch codec {
+	case CompressionMinLZ:
+		return 1, compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	case CompressionZSTD:
+		switch zstdLevel {
+		case compresspolicy.ZSTDLevelFastest:
+			return 2, compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}
+		case compresspolicy.ZSTDLevelBetter:
+			return 4, compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelBetter}
+		default:
+			return 3, compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault}
+		}
+	default:
+		return 0, compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}
+	}
+}
+
+func dictionaryCodecRegistry() (*compresspolicy.CodecRegistry, *[3][5]compresspolicy.CandidateID) {
+	dictCodecSlots.once.Do(func() {
+		reg := compresspolicy.NewCodecRegistry()
+		defaults := compresspolicy.DefaultCodecRegistry()
+		repNames := [3]string{"dense", "front", "fsst"}
+		encAdders := [3]float64{0, frontCodedEncodeOverheadNsPerKiB, fsstEncodeOverheadNsPerKiB}
+		decAdders := [3]float64{0, frontCodedDecodeOverheadNsPerKiB, fsstDecodeOverheadNsPerKiB}
+		baseCodecs := [5]compresspolicy.CandidateID{
+			{Codec: valuelog.BlockCodecNone},
+			{Codec: valuelog.BlockCodecMinLZ},
+			{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest},
+			{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault},
+			{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelBetter},
+		}
+		for rep := 0; rep < 3; rep++ {
+			for ci, baseID := range baseCodecs {
+				baseDesc, _ := defaults.Lookup(baseID)
+				small := baseDesc.SmallBlock
+				large := baseDesc.LargeBlock
+				small.PriorEncodeNsPerKiB += encAdders[rep]
+				small.PriorDecodeNsPerKiB += decAdders[rep]
+				large.PriorEncodeNsPerKiB += encAdders[rep]
+				large.PriorDecodeNsPerKiB += decAdders[rep]
+				desc := compresspolicy.CodecDescriptor{
+					Name:              "dict_" + repNames[rep] + "_" + baseDesc.Name,
+					OrderRank:         uint16(100 + rep*10 + ci),
+					LegalStreams:      compresspolicy.StreamMaskColumn,
+					EncoderStateBytes: baseDesc.EncoderStateBytes,
+					DecoderStateBytes: baseDesc.DecoderStateBytes,
+					SmallBlock:        small,
+					LargeBlock:        large,
+				}
+				id, err := reg.Register(desc)
+				if err != nil {
+					panic("typedcolumn: register dict codec descriptor: " + err.Error())
+				}
+				dictCodecSlots.ids[rep][ci] = id
+			}
+		}
+		dictCodecSlots.reg = reg
+	})
+	return dictCodecSlots.reg, &dictCodecSlots.ids
+}
+
+func effectiveDictZSTDLevel(useAuto bool, compression Compression, rawLen int, opts ColumnPartImageOptions) compresspolicy.ZSTDLevelHint {
+	if compression != CompressionZSTD {
+		return 0
+	}
+	if !useAuto {
+		if opts.SectionZSTDLevelSet {
+			return opts.SectionZSTDLevel
+		}
+		return compresspolicy.ZSTDLevelDefault
+	}
+	norm, err := normalizeAutoCodecOptionsForBlockClass(opts.SectionAutoCodecOptions, rawLen, compresspolicy.ColumnarBlockDictionary)
+	if err != nil {
+		return compresspolicy.ZSTDLevelDefault
+	}
+	return norm.spec.ZSTDLevel
+}
+
+// competeDictCandidateSubset scores a subset of dictionary representation
+// candidates via CP1's CompeteCandidatesWithProfile under
+// SectionRoleFullDictionary using deterministic priors (unless an explicit
+// caller calibrator is set on intent).
+func competeDictCandidateSubset(
+	denseRawLen int,
+	cands []dictCandidateSpec,
+	indices []int,
+	intent compresspolicy.Intent,
+	lim compresspolicy.CompetitionLimits,
+) (int, bool) {
+	if len(indices) == 0 {
+		return -1, false
+	}
+	if len(indices) == 1 {
+		return indices[0], true
+	}
+	reg, ids := dictionaryCodecRegistry()
+	intent.Registry = reg
+	if intent.Calibrator == nil || intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		intent.Calibrator = nil
+		intent.CalibrationMode = compresspolicy.CalibrationDeterministicPriors
+	}
+	dataClass := compresspolicy.ColumnarDataClassForBlock(compresspolicy.ColumnarBlockDictionary, denseRawLen)
+	isLargeDict := dataClass == compresspolicy.ColumnarClassLargeDictionary &&
+		denseRawLen >= compresspolicy.DefaultColumnarBalancedLargeBlockBytes
+	var obsBuf [8]compresspolicy.CandidateObservation
+	obsList := obsBuf[:0]
+	var mapBuf [8]int
+	idxMap := mapBuf[:0]
+	for _, ci := range indices {
+		c := cands[ci]
+		if c.storedLen <= 0 {
+			continue
+		}
+		codecIdx, _ := dictCodecBaseID(c.codec, c.zstdLevel)
+		id := ids[c.rep][codecIdx]
+		if c.rep == dictRepDense && c.codec == CompressionNone && c.storedLen >= denseRawLen {
+			id = compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}
+		}
+		obs := compresspolicy.CandidateObservation{
+			ID:                 id,
+			RawBytes:           int64(denseRawLen),
+			StoredPayloadBytes: int64(c.storedLen),
+			SampleCount:        1,
+		}
+		if isLargeDict && c.codec == CompressionZSTD {
+			obs.ReadAmpFactor = compresspolicy.DefaultLargeDictReadAmpFactor
+		}
+		obsList = append(obsList, obs)
+		idxMap = append(idxMap, ci)
+	}
+	if len(obsList) == 0 {
+		return -1, false
+	}
+	if len(obsList) == 1 {
+		return idxMap[0], true
+	}
+	res, _, err := competeColumnarWithProfile(intent, compresspolicy.SectionRoleFullDictionary, denseRawLen, dataClass, lim, obsList)
+	if err != nil {
+		return -1, false
+	}
+	for i, obs := range obsList {
+		if obs.ID == res.Winner {
+			return idxMap[i], true
+		}
+	}
+	return idxMap[0], true
+}
+
+// selectDictionaryCandidate picks the winning dictionary representation among
+// {Dense, FrontCoded, FSST} x {None, MinLZ, ZSTD}. Explicit caller overrides
+// (!useAuto, GoalOff, ZSTDExtraSavingsRatio > 0) are honored directly; all
+// other AutoCodec decisions route through CompeteCandidatesWithProfile under
+// SectionRoleFullDictionary using deterministic priors and modeled unpack cost.
+func selectDictionaryCandidate(
+	denseRawLen int,
+	cands []dictCandidateSpec,
+	useAuto bool,
+	autoOpts AutoCodecOptions,
+) int {
+	if len(cands) == 0 {
+		return 0
+	}
+	var validBuf [8]int
+	valid := validBuf[:0]
+	for i, c := range cands {
+		if c.storedLen > 0 {
+			valid = append(valid, i)
+		}
+	}
+	if len(valid) == 0 {
+		return 0
+	}
+	if len(valid) == 1 {
+		return valid[0]
+	}
+
+	// Explicit non-auto compression (!useAuto) or GoalOff: honor explicit
+	// savings bar directly without invoking AutoCodec objective weights.
+	intent, _, _, err := resolveAutoCodecBalanceObjective(autoOpts, compresspolicy.ColumnarBlockDictionary)
+	if err != nil {
+		intent = compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}
+	}
+	norm, nErr := normalizeAutoCodecOptionsForBlockClass(autoOpts, denseRawLen, compresspolicy.ColumnarBlockDictionary)
+	if !useAuto || (nErr == nil && !norm.spec.Enabled) {
+		best := valid[0]
+		for _, i := range valid[1:] {
+			if autoCodecMeetsSavings(cands[i].storedLen, cands[best].storedLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio) {
+				best = i
+			}
+		}
+		return best
+	}
+
+	lim := compresspolicy.CompetitionLimits{
+		MinCompressibilitySave: 0,
+	}
+	// Explicit caller ZSTDExtraSavingsRatio override: honor the requested
+	// ZSTD-over-non-ZSTD savings margin directly across representations.
+	if autoOpts.ZSTDExtraSavingsRatio > 0 && nErr == nil {
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
+		var nonZBuf [8]int
+		var zBuf [8]int
+		nonZ := nonZBuf[:0]
+		zOnly := zBuf[:0]
+		for _, i := range valid {
+			if cands[i].codec == CompressionZSTD {
+				zOnly = append(zOnly, i)
+			} else {
+				nonZ = append(nonZ, i)
+			}
+		}
+		if len(nonZ) > 0 && len(zOnly) > 0 {
+			bestNonZ, okNonZ := competeDictCandidateSubset(denseRawLen, cands, nonZ, intent, lim)
+			bestZ, okZ := competeDictCandidateSubset(denseRawLen, cands, zOnly, intent, lim)
+			if okNonZ && okZ {
+				nonZRatio := float64(cands[bestNonZ].storedLen) / float64(denseRawLen)
+				zRatio := float64(cands[bestZ].storedLen) / float64(denseRawLen)
+				if cands[bestZ].storedLen < cands[bestNonZ].storedLen &&
+					!compresspolicy.ShouldPreferMinLZOverZSTD(norm.spec.ZSTDMinExtraSave, nonZRatio, zRatio) {
+					return bestZ
+				}
+				return bestNonZ
+			}
+		}
+	}
+
+	if win, ok := competeDictCandidateSubset(denseRawLen, cands, valid, intent, lim); ok {
+		return win
+	}
+	return valid[0]
+}
+
 func shouldUseFrontCodedDictionaryBlock(
 	denseRawLen int,
 	denseStoredLen int,
@@ -1938,68 +2207,29 @@ func shouldUseFrontCodedDictionaryBlock(
 	if denseStoredLen <= 0 || frontStoredLen <= 0 {
 		return false
 	}
-	if !useAuto {
-		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
+	denseLevel := compresspolicy.ZSTDLevelHint(0)
+	if denseCodec == CompressionZSTD {
+		denseLevel = compresspolicy.ZSTDLevelDefault
 	}
-	intent, _, _, err := resolveAutoCodecBalanceObjective(autoOpts, compresspolicy.ColumnarBlockDictionary)
-	if err != nil {
-		intent = compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}
+	frontLevel := compresspolicy.ZSTDLevelHint(0)
+	if frontCodec == CompressionZSTD {
+		frontLevel = compresspolicy.ZSTDLevelDefault
 	}
-	norm, nErr := normalizeAutoCodecOptionsForBlockClass(autoOpts, denseRawLen, compresspolicy.ColumnarBlockDictionary)
-	if nErr == nil && !norm.spec.Enabled {
-		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
-	}
-	// Honor speed profile and explicit caller ZSTDExtraSavingsRatio overrides directly.
-	if nErr == nil && (autoOpts.ZSTDExtraSavingsRatio > 0 || (norm.spec.AllowZSTD && norm.spec.SkipZSTDWhenMinLZRatioLE > 0)) {
-		if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
-			return !autoCodecMeetsSavings(denseStoredLen, frontStoredLen, norm.spec.ZSTDMinExtraSave)
-		}
-		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
-			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, norm.spec.ZSTDMinExtraSave)
+	if useAuto {
+		if norm, err := normalizeAutoCodecOptionsForBlockClass(autoOpts, denseRawLen, compresspolicy.ColumnarBlockDictionary); err == nil {
+			if denseCodec == CompressionZSTD {
+				denseLevel = norm.spec.ZSTDLevel
+			}
+			if frontCodec == CompressionZSTD {
+				frontLevel = norm.spec.ZSTDLevel
+			}
 		}
 	}
-	// Never allow Front+MinLZ to regress compressed disk size vs Dense+ZSTD.
-	if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
-		return frontStoredLen < denseStoredLen
+	cands := [2]dictCandidateSpec{
+		{rep: dictRepDense, codec: denseCodec, zstdLevel: denseLevel, storedLen: denseStoredLen},
+		{rep: dictRepFrontCoded, codec: frontCodec, zstdLevel: frontLevel, storedLen: frontStoredLen},
 	}
-	// Front+ZSTD vs Dense+MinLZ: require at least the balanced/resolved ZSTD-over-MinLZ savings bar.
-	if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
-		minSave := dictionaryFrontCodedBalancedMinCompressedSavingsRatio
-		if nErr == nil && norm.spec.ZSTDMinExtraSave > 0 {
-			minSave = norm.spec.ZSTDMinExtraSave
-		}
-		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, minSave)
-	}
-	cal := compresspolicy.DefaultCalibrator()
-	dataClass := compresspolicy.ColumnarDataClassForBlock(compresspolicy.ColumnarBlockDictionary, denseRawLen)
-	lim := compresspolicy.CompetitionLimits{
-		MinCompressibilitySave: 0,
-	}
-	if autoOpts.ZSTDExtraSavingsRatio > 0 {
-		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
-	}
-	// Model each representation's physical codec + unpack cost using CP1's
-	// CompeteColumnarCandidates under ReadHeavyFullSection (SectionRoleFullDictionary).
-	denseObs := makeCalibratedColumnarCandidateObservation(autoCodecCandidateID(denseCodec, compresspolicy.ZSTDLevelDefault), denseRawLen, denseStoredLen, false, cal)
-	frontObs := makeCalibratedColumnarCandidateObservation(autoCodecCandidateID(frontCodec, compresspolicy.ZSTDLevelDefault), denseRawLen, frontStoredLen, false, cal)
-	// Charge modest unpack overhead for front-coding (varint + prefix copy).
-	frontObs.DecodeNs += int64(denseRawLen/64) + 1
-	// Encode both as competing candidates by assigning dense to Slot 10 and front to Slot 11?
-	// Instead, compare each candidate's net utility score using CompeteColumnarCandidates
-	// directly on the actual Compression codec IDs when distinct, or compare penalized
-	// stored bytes via the calibrated objective when both share the same codec tier.
-	if denseObs.ID != frontObs.ID {
-		res, _, cErr := competeColumnarWithProfile(intent, compresspolicy.SectionRoleFullDictionary, denseRawLen, dataClass, lim, []compresspolicy.CandidateObservation{denseObs, frontObs})
-		if cErr == nil {
-			return res.Winner == frontObs.ID
-		}
-	}
-	// Same codec tier: compare front-coded against dense with objective savings floor.
-	minSave := dictionaryFrontCodedBalancedMinCompressedSavingsRatio
-	if nErr == nil && norm.spec.ZSTDMinExtraSave > 0 && norm.spec.ZSTDMinExtraSave < minSave {
-		minSave = norm.spec.ZSTDMinExtraSave
-	}
-	return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, minSave)
+	return selectDictionaryCandidate(denseRawLen, cands[:], useAuto, autoOpts) == 1
 }
 
 func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
@@ -2117,7 +2347,23 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					encScratch = nextEncScratch
 				}
 
-				chosen := denseSelected
+				var repCandBuf [3]dictCandidateSpec
+				var repSelBuf [3]columnPartImageSectionData
+				var repRawLenBuf [3]uint64
+				var repFlagsBuf [3]uint16
+				repCands := repCandBuf[:0]
+				repSels := repSelBuf[:0]
+				repRawLens := repRawLenBuf[:0]
+				repFlags := repFlagsBuf[:0]
+				repCands = append(repCands, dictCandidateSpec{
+					rep:       dictRepDense,
+					codec:     denseSelected.section.Compression,
+					zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseRawSize, b.opts),
+					storedLen: len(denseSelected.data),
+				})
+				repSels = append(repSels, denseSelected)
+				repRawLens = append(repRawLens, uint64(denseRawSize))
+				repFlags = append(repFlags, flags)
 				if hasFrontCandidate {
 					frontSelected, nextFrontEncScratch, err := b.selectSectionPayloadIntoWithLogicalSize(frontEncScratch[:0], blockSection, frontScratch, denseRawSize, compression, useAuto)
 					if err != nil {
@@ -2126,19 +2372,15 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					if cap(nextFrontEncScratch) <= autoCodecMaxPooledScratchBytes {
 						frontEncScratch = nextFrontEncScratch
 					}
-					if shouldUseFrontCodedDictionaryBlock(
-						denseRawSize,
-						len(denseSelected.data),
-						denseSelected.section.Compression,
-						len(frontSelected.data),
-						frontSelected.section.Compression,
-						useAuto,
-						b.opts.SectionAutoCodecOptions,
-					) {
-						flags = dictionaryIndexedFlagFrontCoded
-						storedRawLen = uint64(len(frontScratch))
-						chosen = frontSelected
-					}
+					repCands = append(repCands, dictCandidateSpec{
+						rep:       dictRepFrontCoded,
+						codec:     frontSelected.section.Compression,
+						zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, denseRawSize, b.opts),
+						storedLen: len(frontSelected.data),
+					})
+					repSels = append(repSels, frontSelected)
+					repRawLens = append(repRawLens, uint64(len(frontScratch)))
+					repFlags = append(repFlags, dictionaryIndexedFlagFrontCoded)
 				}
 				if hasFSSTCandidate {
 					fsstSelected, nextFSSTEncScratch, err := b.selectSectionPayloadIntoWithLogicalSize(fsstEncScratch[:0], blockSection, fsstScratch, denseRawSize, compression, useAuto)
@@ -2148,12 +2390,20 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					if cap(nextFSSTEncScratch) <= autoCodecMaxPooledScratchBytes {
 						fsstEncScratch = nextFSSTEncScratch
 					}
-					if len(fsstSelected.data) > 0 && autoCodecMeetsSavings(len(fsstSelected.data), len(chosen.data), dictionaryFrontCodedDensityMinCompressedSavingsRatio) {
-						flags = dictionaryIndexedFlagFSST
-						storedRawLen = uint64(len(fsstScratch))
-						chosen = fsstSelected
-					}
+					repCands = append(repCands, dictCandidateSpec{
+						rep:       dictRepFSST,
+						codec:     fsstSelected.section.Compression,
+						zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, denseRawSize, b.opts),
+						storedLen: len(fsstSelected.data),
+					})
+					repSels = append(repSels, fsstSelected)
+					repRawLens = append(repRawLens, uint64(len(fsstScratch)))
+					repFlags = append(repFlags, dictionaryIndexedFlagFSST)
 				}
+				winIdx := selectDictionaryCandidate(denseRawSize, repCands, useAuto, b.opts.SectionAutoCodecOptions)
+				flags = repFlags[winIdx]
+				storedRawLen = repRawLens[winIdx]
+				chosen := repSels[winIdx]
 				storedCodec = chosen.section.Compression
 				payloadBuf = append(payloadBuf, chosen.data...)
 			}

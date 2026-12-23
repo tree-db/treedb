@@ -93,8 +93,12 @@ func TestCachingValueLogAppenderIndependentHotWritersPreserveOrderAfterReopen(t 
 	}
 
 	values := make([][]byte, len(lanes)*8)
+	minPerVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
+	if minPerVal < 1024 {
+		minPerVal = 1024
+	}
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, (16<<10)+i)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, minPerVal+i)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
@@ -918,5 +922,41 @@ func TestNativeRootValueLogAppend_SmallBatchUsesSingleLane(t *testing.T) {
 	}
 	if openedAfterLarge != 4 {
 		t.Fatalf("openedAfterLarge = %d, want 4", openedAfterLarge)
+	}
+}
+
+func TestNativeRootValueLogAppend_LargeSingletonsDistributeByRID(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(4)
+	lanes := db.nativeRootValueLogAppendLanesSnapshot()
+	appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
+	payload := bytes.Repeat([]byte("L"), valueLogSmallAppendSingleLaneBytes)
+	files := make(map[uint32]struct{}, len(lanes))
+	for i := 0; i < len(lanes); i++ {
+		ptrs, err := appender.AppendValues([][]byte{payload})
+		if err != nil {
+			t.Fatalf("AppendValues(large singleton %d): %v", i, err)
+		}
+		files[ptrs[0].FileID] = struct{}{}
+	}
+	if len(files) != len(lanes) {
+		t.Fatalf("large singleton appends opened %d files, want %d: %v", len(files), len(lanes), files)
 	}
 }

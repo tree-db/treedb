@@ -424,10 +424,13 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 	// Route small batches onto a single canonical lane so low-rate workloads
 	// (e.g. trace ingestion) do not fan out 4-8 tiny value-l0-*.log segments
 	// per flush/rotation cycle. Large batches (>= 1 MiB) keep full striping.
-	if laneCount <= 1 || len(records) == 1 || !valueLogBatchMeetsBytes(records, valueLogSmallAppendSingleLaneBytes) {
+	smallBatch := !valueLogBatchMeetsBytes(records, valueLogSmallAppendSingleLaneBytes)
+	if laneCount <= 1 || len(records) == 1 || smallBatch {
 		l := a.lane
 		if laneCount > 1 {
-			if len(nativeLanes) > 0 {
+			if !smallBatch && len(records) == 1 {
+				l = resolveLane(resolveLaneIdx(records[0].RID))
+			} else if len(nativeLanes) > 0 {
 				l = nativeLanes[0]
 			} else if usesHotLaneMap {
 				l = &a.db.lanes[a.db.valueLogHotLanes[0]]

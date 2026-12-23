@@ -63,7 +63,7 @@ func TestW7BBoundedWorkerAppenderOrderBalanceAndConcurrencyCap(t *testing.T) {
 				values := make([][]byte, 32)
 				origCopies := make([][]byte, 32)
 				for i := range values {
-					v := bytes.Repeat([]byte{byte(batchIdx*37 + i + 1)}, 512+i)
+					v := bytes.Repeat([]byte{byte(batchIdx*37 + i + 1)}, (32<<10)+i)
 					values[i] = v
 					origCopies[i] = append([]byte(nil), v...)
 				}

@@ -1008,16 +1008,37 @@ func TestFlushPendingValueLogLanesParallelMultiLaneFlushAndSync(t *testing.T) {
 	}()
 
 	values := make([][]byte, 64)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte(fmt.Sprintf("parallel-flush-lane-%02d-", i)), 32)
+		prefix := []byte(fmt.Sprintf("parallel-flush-lane-%02d-", i))
+		reps := (perVal + len(prefix) - 1) / len(prefix)
+		values[i] = bytes.Repeat(prefix, reps)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
 		t.Fatalf("AppendValueLogValues: %v", err)
 	}
+	dirtyCount := 0
+	for i := range db.lanes {
+		if db.lanes[i].vlogDirty.Load() {
+			dirtyCount++
+		}
+	}
+	if dirtyCount < 2 {
+		t.Fatalf("expected multiple dirty lanes before parallel flush, got %d", dirtyCount)
+	}
 	// Exercise parallel flush (sync=false) followed by parallel sync (sync=true).
 	if err := db.flushPendingValueLogLanes(false, valueLogSyncPathPendingBarrier); err != nil {
 		t.Fatalf("flushPendingValueLogLanes(false): %v", err)
+	}
+	syncPendingCount := 0
+	for i := range db.lanes {
+		if db.lanes[i].vlogSyncPending.Load() {
+			syncPendingCount++
+		}
+	}
+	if syncPendingCount < 2 {
+		t.Fatalf("expected multiple syncPending lanes before parallel sync, got %d", syncPendingCount)
 	}
 	if err := db.flushPendingValueLogLanes(true, valueLogSyncPathCheckpoint); err != nil {
 		t.Fatalf("flushPendingValueLogLanes(true): %v", err)

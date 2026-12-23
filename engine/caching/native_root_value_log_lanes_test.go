@@ -237,8 +237,9 @@ func TestReconcileSplitValueLogWritersDoesNotSpuriouslyRotateSharedNativeRootLan
 
 	appender := newCachingValueLogAppender(db, &db.lanes[0])
 	values := make([][]byte, 16)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte('a' + i)}, 256)
+		values[i] = bytes.Repeat([]byte{byte('a' + i)}, perVal)
 	}
 	if _, err := appender.AppendValues(values); err != nil {
 		t.Fatalf("AppendValues: %v", err)
@@ -249,11 +250,18 @@ func TestReconcileSplitValueLogWritersDoesNotSpuriouslyRotateSharedNativeRootLan
 
 	beforeSeq := make([]int, len(lanes))
 	beforePath := make([]string, len(lanes))
+	distinctPaths := make(map[string]struct{}, len(lanes))
 	for i, l := range lanes {
 		l.vlogMu.Lock()
 		beforeSeq[i] = l.vlogSeq
 		beforePath[i] = l.vlogPath
 		l.vlogMu.Unlock()
+		if beforePath[i] != "" {
+			distinctPaths[beforePath[i]] = struct{}{}
+		}
+	}
+	if len(distinctPaths) != len(lanes) {
+		t.Fatalf("expected %d distinct nonempty shared writer paths before reconcile, got %d: %v", len(lanes), len(distinctPaths), beforePath)
 	}
 
 	beforeEntries, err := os.ReadDir(db.valueLogDir)

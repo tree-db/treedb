@@ -157,6 +157,30 @@ func TestEphemeralCOW_NetAllocatedDeduplicatesAndRemovesRefreed(t *testing.T) {
 		t.Fatalf("allocated entry for p1: count=%d kind=%d want count=1 kind=%d", count, gotKind, ReservationAppendedData)
 	}
 
+	// Verify Free / FreeMany use currentPostPinAllocSeqLocked (including ephemeralCommitSeq)
+	// so abandoned allocations after unsealed commits remain interval-reclaimable.
+	pAbandoned, err := a.AllocAppend()
+	if err != nil {
+		t.Fatalf("AllocAppend abandoned: %v", err)
+	}
+	if err := a.Free(pAbandoned); err != nil {
+		t.Fatalf("Free abandoned: %v", err)
+	}
+	cap105, err := NewIntervalCapability(100, []uint64{100}, 106, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eph105, _, err := a.PrepareEphemeralCOWCommitWithIntervalLimitsV1(105, cap105, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ApplyEphemeralCOWCommitV1(eph105); err != nil {
+		t.Fatal(err)
+	}
+	if !a.cow.txn.rootAllocatable(pAbandoned) {
+		t.Fatalf("expected abandoned page %d freed after ephemeral commit to be promoted via interval reuse", pAbandoned)
+	}
+
 	// Materialize one coalesced seal generation and validate!
 	sealCap, err := NewReuseCapability(100, 100, 0)
 	if err != nil {
@@ -244,11 +268,27 @@ func TestEphemeralCOW_DoesNotMutateBeforeApplyAndValidatesPhysicalTail(t *testin
 	if gotSlack != 13 || p.PageCount() != 16 {
 		t.Fatalf("AllocAppend within slack got id=%d pageCount=%d, want id=13 pageCount=16", gotSlack, p.PageCount())
 	}
+	// Alloc with preferAppend inside physical slack must be classified as append, not reuse.
+	a.SetPreferAppend(true)
+	beforeReuseStats := a.Counters()
+	var slackReuseCalls int
+	a.SetOnReusePage(func(uint64) { slackReuseCalls++ })
+	gotPreferSlack, err := a.Alloc(0)
+	a.SetPreferAppend(false)
+	if err != nil {
+		t.Fatalf("Alloc(preferAppend) within physical slack: %v", err)
+	}
+	afterReuseStats := a.Counters()
+	if gotPreferSlack != 14 || p.PageCount() != 16 {
+		t.Fatalf("Alloc(preferAppend) within slack got id=%d pageCount=%d, want id=14 pageCount=16", gotPreferSlack, p.PageCount())
+	}
+	if slackReuseCalls != 0 || afterReuseStats.ReuseAllocPages != beforeReuseStats.ReuseAllocPages || afterReuseStats.AppendAllocPages != beforeReuseStats.AppendAllocPages+1 {
+		t.Fatalf("append into physical slack misclassified as reuse: calls=%d reuse %d->%d append %d->%d",
+			slackReuseCalls, beforeReuseStats.ReuseAllocPages, afterReuseStats.ReuseAllocPages, beforeReuseStats.AppendAllocPages, afterReuseStats.AppendAllocPages)
+	}
 	// Advance logical highWater through and past physical PageCount to verify virtual-tail grow.
-	for i := uint64(14); i < 16; i++ {
-		if id, err := a.AllocAppend(); err != nil || id != i {
-			t.Fatalf("AllocAppend(%d): id=%d err=%v", i, id, err)
-		}
+	if id, err := a.AllocAppend(); err != nil || id != 15 {
+		t.Fatalf("AllocAppend(15): id=%d err=%v", id, err)
 	}
 	if id, err := a.AllocAppend(); err != nil || id != 16 || p.PageCount() != 17 {
 		t.Fatalf("AllocAppend past slack: id=%d pageCount=%d err=%v, want id=16 pageCount=17", id, p.PageCount(), err)

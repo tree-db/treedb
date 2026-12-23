@@ -420,6 +420,7 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 		id  uint64
 		err error
 	)
+	prevReuse := a.cow.txn.stats.ReuseAllocations
 	if a.preferAppend {
 		id, err = a.cow.txn.AllocateAppend()
 	} else {
@@ -428,6 +429,7 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	reused := a.cow.txn.stats.ReuseAllocations > prevReuse
 	if a.cow.postPin != nil && a.cow.postPin.Active() {
 		a.cow.postPin.RecordAlloc(id, a.currentPostPinAllocSeqLocked())
 	}
@@ -435,12 +437,14 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 		if err := a.pager.Truncate(id + 1); err != nil {
 			return 0, err
 		}
-		a.stats.AppendAllocPages++
-	} else {
+	}
+	if reused {
 		a.stats.ReuseAllocPages++
 		if a.onReusePage != nil {
 			a.onReusePage(id)
 		}
+	} else {
+		a.stats.AppendAllocPages++
 	}
 	a.stats.AllocPages++
 	a.lastAlloc = id

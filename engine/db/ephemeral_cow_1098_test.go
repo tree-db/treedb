@@ -13,16 +13,18 @@ import (
 
 func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		laggingSnap    bool
-		lagThreshold   uint64
-		numKeys        int
-		hotKeys        int
-		unsealedRounds int
-		maxRatio       float64
+		name            string
+		laggingSnap     bool
+		pinUnsealedRoot bool
+		lagThreshold    uint64
+		numKeys         int
+		hotKeys         int
+		unsealedRounds  int
+		maxRatio        float64
 	}{
 		{name: "no_lagging_snapshot", laggingSnap: false, lagThreshold: 8, numKeys: 2048, hotKeys: 256, unsealedRounds: 5000, maxRatio: 1.5},
 		{name: "with_lagging_snapshot", laggingSnap: true, lagThreshold: 8, numKeys: 2048, hotKeys: 256, unsealedRounds: 5000, maxRatio: 1.5},
+		{name: "with_unsealed_lagging_snapshot", laggingSnap: true, pinUnsealedRoot: true, lagThreshold: 8, numKeys: 2048, hotKeys: 256, unsealedRounds: 5000, maxRatio: 1.75},
 		{name: "full_overwrite_with_lagging_snapshot", laggingSnap: true, lagThreshold: 8, numKeys: 2048, hotKeys: 2048, unsealedRounds: 5000, maxRatio: 2.25},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,7 +79,8 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 			}
 
 			var snap *Snapshot
-			if tc.laggingSnap {
+			wantSnapByte := byte('a')
+			if tc.laggingSnap && !tc.pinUnsealedRoot {
 				snap = d.AcquireSnapshot()
 				if snap == nil {
 					t.Fatal("AcquireSnapshot returned nil")
@@ -98,6 +101,26 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 					hold.Release()
 				}
 			}()
+
+			if tc.pinUnsealedRoot {
+				wantSnapByte = 'Z'
+				for j := range payload {
+					payload[j] = wantSnapByte
+				}
+				b := d.NewBatch()
+				if err := b.Set([]byte("k-000000"), payload); err != nil {
+					t.Fatalf("unsealed pin Set: %v", err)
+				}
+				if err := b.Write(); err != nil {
+					t.Fatalf("unsealed pin Write: %v", err)
+				}
+				expectedFill[0] = wantSnapByte
+				_ = b.Close()
+				snap = d.AcquireSnapshot()
+				if snap == nil {
+					t.Fatal("AcquireSnapshot (unsealed root) returned nil")
+				}
+			}
 
 			const keysPerCommit = 4
 			for r := 0; r < tc.unsealedRounds; r++ {
@@ -166,14 +189,14 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 				t.Errorf("index PageCount=%d exceeds %.2fx livePages=%d (maxAllowed=%d)", pageCount, tc.maxRatio, livePages, maxAllowed)
 			}
 
-			// Verify lagging snapshot still observes original seeded values.
+			// Verify lagging snapshot still observes its exact pinned value.
 			if snap != nil {
 				gotSnap, err := snap.Get([]byte("k-000000"))
 				if err != nil {
 					t.Fatalf("snap.Get: %v", err)
 				}
-				if len(gotSnap) != len(payload) || gotSnap[0] != 'a' {
-					t.Fatalf("snap.Get corrupted: len=%d first=%q want 'a'", len(gotSnap), gotSnap[0])
+				if !bytes.Equal(gotSnap, bytes.Repeat([]byte{wantSnapByte}, len(payload))) {
+					t.Fatalf("snap.Get corrupted: len=%d first=%q want %q", len(gotSnap), gotSnap[:min(1, len(gotSnap))], wantSnapByte)
 				}
 				if err := snap.Close(); err != nil {
 					t.Fatalf("snap.Close: %v", err)

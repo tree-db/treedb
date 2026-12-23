@@ -805,7 +805,10 @@ func (a *Allocator) Free(id uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cow != nil {
-		return a.retireCOWLocked([]uint64{id}, a.cow.generation.CommitSeq()+1)
+		if err := a.waitCOWReadyLocked(); err != nil {
+			return err
+		}
+		return a.retireCOWLocked([]uint64{id}, a.currentPostPinAllocSeqLocked())
 	}
 
 	if id == 0 {
@@ -880,7 +883,10 @@ func (a *Allocator) FreeMany(ids []uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cow != nil {
-		return a.retireCOWLocked(ids, a.cow.generation.CommitSeq()+1)
+		if err := a.waitCOWReadyLocked(); err != nil {
+			return err
+		}
+		return a.retireCOWLocked(ids, a.currentPostPinAllocSeqLocked())
 	}
 	processed := 0
 

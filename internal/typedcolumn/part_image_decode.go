@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -4110,57 +4111,118 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 	return out, nil
 }
 
+var dictBlockScratchPool sync.Pool
+
+func getDictBlockScratch() (*[]byte, []byte) {
+	if p, ok := dictBlockScratchPool.Get().(*[]byte); ok && p != nil {
+		return p, (*p)[:0]
+	}
+	var b []byte
+	return &b, nil
+}
+
+func putDictBlockScratch(p *[]byte, b []byte) {
+	if p == nil || cap(b) == 0 || cap(b) > zstdDecoderRingMaxMemory {
+		return
+	}
+	*p = b[:0]
+	dictBlockScratchPool.Put(p)
+}
+
 func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
 	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
 	if err != nil {
 		return DecodedDictionaries{}, err
 	}
-	seenNames := make(map[string]struct{}, len(table))
-	for _, col := range table {
-		seenNames[col.name] = struct{}{}
-		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
-			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
+	if len(lowCardinality) > 0 {
+		seenNames := make(map[string]struct{}, len(table))
+		for _, col := range table {
+			seenNames[col.name] = struct{}{}
+			if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
+				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
+			}
+		}
+		for name := range lowCardinality {
+			if _, ok := seenNames[name]; !ok {
+				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
+			}
 		}
 	}
-	for name := range lowCardinality {
-		if _, ok := seenNames[name]; !ok {
-			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
-		}
-	}
-	out := DecodedDictionaries{
-		Forward:          make(map[string]map[string]int64),
-		Reverse:          make(map[string]map[int64]string),
-		ValuesByCode:     make(map[string][]string),
-		FlatValuesByCode: make(map[string]FlatDictionary),
-	}
-	var scratch []byte
+	var out DecodedDictionaries
+	scratchHolder, scratch := getDictBlockScratch()
+	defer func() {
+		putDictBlockScratch(scratchHolder, scratch)
+	}()
 	for _, col := range table {
 		mode := dictionaryDecodeModeFor(modes, col.name)
 		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && !mode.FlatValuesByCode {
 			continue
 		}
+		if mode.Forward && out.Forward == nil {
+			out.Forward = make(map[string]map[string]int64, len(table))
+		}
+		if mode.Reverse && out.Reverse == nil {
+			out.Reverse = make(map[string]map[int64]string, len(table))
+		}
+		if mode.ValuesByCode && out.ValuesByCode == nil {
+			out.ValuesByCode = make(map[string][]string, len(table))
+		}
+		if mode.FlatValuesByCode && out.FlatValuesByCode == nil {
+			out.FlatValuesByCode = make(map[string]FlatDictionary, len(table))
+		}
+		prevScratch := scratch
 		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
 		scratch = nextScratch
 		if err != nil {
 			return DecodedDictionaries{}, err
+		}
+		// decodeZstdPayload clips cap(blockBytes) to rawLen+zstdDecodeFastSlack;
+		// track the true backing capacity before clipping so dense ownership
+		// checks never pin an oversized pooled scratch array to a small dictionary.
+		reusedPrevZstd := false
+		trueCap := cap(blockBytes)
+		if col.codec == CompressionZSTD && cap(prevScratch) > trueCap {
+			needCap := col.rawLen
+			if col.rawLen <= math.MaxInt-zstdDecodeFastSlack {
+				needCap = col.rawLen + zstdDecodeFastSlack
+			}
+			if cap(prevScratch) >= needCap {
+				trueCap = cap(prevScratch)
+				reusedPrevZstd = true
+			}
 		}
 		cardinality, isLowCard := lowCardinality[col.name]
 		if col.flags == dictionaryIndexedFlagFrontCoded {
 			if err := decodeIndexedFrontCodedColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
 			}
+			if reusedPrevZstd {
+				scratch = prevScratch[:0]
+			}
 		} else if col.flags&dictionaryIndexedFlagDense != 0 {
 			ownedBlock := col.codec != CompressionNone
+			if ownedBlock && col.entryCount >= 0 && uint64(col.entryCount)*4 <= uint64(col.rawLen) {
+				totalStrBytes := col.rawLen - col.entryCount*4
+				if totalStrBytes > 0 {
+					ownedBlock = trueCap >= totalStrBytes &&
+						(trueCap-totalStrBytes <= 64<<10 || totalStrBytes*4 >= trueCap*3)
+				}
+			}
 			consumed, err := decodeIndexedDenseColumnBlockForModeOwned(col.name, blockBytes, col.entryCount, mode, ownedBlock, &out)
 			if err != nil {
 				return DecodedDictionaries{}, err
 			}
 			if consumed {
 				scratch = nil
+			} else if reusedPrevZstd {
+				scratch = prevScratch[:0]
 			}
 		} else {
 			if err := decodeIndexedRawColumnBlockForMode(col.name, blockBytes, col.entryCount, isLowCard, cardinality, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
+			}
+			if reusedPrevZstd {
+				scratch = prevScratch[:0]
 			}
 		}
 	}
@@ -4205,15 +4267,33 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 		return fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
 	}
 	totalStrBytes := int(totalStrBytesU64)
-	var arena []byte
-	if totalStrBytes > 0 {
-		arena = make([]byte, totalStrBytes)
-	}
 	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
+	var arena []byte
+	var offsets []uint32
+	if wantFlat && totalStrBytes > 0 {
+		arenaWords := (totalStrBytes + 3) / 4
+		offsetsLen := entries + 1
+		if uint64(offsetsLen)+uint64(arenaWords) <= uint64(math.MaxInt/4) {
+			// Allocate a single []uint32 backing slab so offsets has guaranteed
+			// 4-byte alignment, then view the tail as arena bytes.
+			slab := make([]uint32, offsetsLen+arenaWords)
+			offsets = slab[:offsetsLen]
+			arena = unsafe.Slice((*byte)(unsafe.Pointer(&slab[offsetsLen])), totalStrBytes)
+		} else {
+			arena = make([]byte, totalStrBytes)
+			offsets = make([]uint32, offsetsLen)
+		}
+	} else {
+		if totalStrBytes > 0 {
+			arena = make([]byte, totalStrBytes)
+		}
+		if wantFlat {
+			offsets = make([]uint32, entries+1)
+		}
+	}
 
 	// Ultra-fast single-pass flat path: zero []string, zero map, zero unsafe.String.
 	if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && wantFlat {
-		offsets := make([]uint32, entries+1)
 		_ = offsets[entries]
 		_ = blockBytes[nData-1]
 		if totalStrBytes > 0 {
@@ -4323,9 +4403,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 	if mode.Reverse {
 		reverse = make(map[int64]string, entries)
 	}
-	var offsets []uint32
 	if wantFlat {
-		offsets = make([]uint32, entries+1)
 		_ = offsets[entries]
 	}
 	var valuesByCode []string
@@ -4452,6 +4530,9 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 		out.Reverse[name] = reverse
 	}
 	if valuesByCode != nil {
+		if out.ValuesByCode == nil {
+			out.ValuesByCode = make(map[string][]string)
+		}
 		out.ValuesByCode[name] = valuesByCode
 	}
 	return nil
@@ -4676,6 +4757,9 @@ func decodeIndexedDenseColumnBlockForModeOwned(name string, blockBytes []byte, e
 		out.Reverse[name] = reverse
 	}
 	if valuesByCode != nil {
+		if out.ValuesByCode == nil {
+			out.ValuesByCode = make(map[string][]string)
+		}
 		out.ValuesByCode[name] = valuesByCode
 	}
 	return consumedBlock, nil
@@ -4767,6 +4851,9 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 			if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 				out.FlatValuesByCode[name] = flat
 			} else {
+				if out.ValuesByCode == nil {
+					out.ValuesByCode = make(map[string][]string)
+				}
 				out.ValuesByCode[name] = valuesByCode
 			}
 		}
@@ -4883,6 +4970,9 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 		if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 			out.FlatValuesByCode[name] = flat
 		} else {
+			if out.ValuesByCode == nil {
+				out.ValuesByCode = make(map[string][]string)
+			}
 			out.ValuesByCode[name] = valuesByCode
 		}
 	}

@@ -737,6 +737,32 @@ func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
 	return a.IntVal == b.IntVal
 }
 
+func (c *Collection) checkRLSMutatePreimageWithMaterializer(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	hiddenErr error,
+) error {
+	allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return hiddenErr
+	}
+	// Independently enforce mutation authorization on the existing document so
+	// read-only TenantIDs memberships can never authorize deleting or moving a
+	// row owned by another tenant into the caller's writable TenantID.
+	if err := c.checkRLSWriteWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch); err != nil {
+		return err
+	}
+	return nil
+}
+
 // CheckRLSWrite evaluates the RLS write policy against doc for principal p.
 func (c *Collection) CheckRLSWrite(ctx context.Context, p Principal, policy RLSPolicy, doc []byte) error {
 	return c.checkRLSWriteWithMaterializer(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil)
@@ -1111,12 +1137,8 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 	}
 	var jsonScratch []byte
 	matched, _, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return nil, false, err
-		}
-		if !allowed {
-			return nil, false, errRLSHiddenTarget
 		}
 		if bytes.Equal(current, document) {
 			return current, false, nil
@@ -1157,12 +1179,8 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 	}
 	var jsonScratch []byte
 	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return nil, false, err
-		}
-		if !allowed {
-			return nil, false, errRLSHiddenTarget
 		}
 		replacement, changed, err := update(current)
 		if err != nil || !changed {
@@ -1213,12 +1231,8 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 	}
 	var jsonScratch []byte
 	deleted, err := c.deleteDocumentIfUnchecked(documentID, func(current []byte) (bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return false, err
-		}
-		if !allowed {
-			return false, errRLSHiddenTarget
 		}
 		return true, nil
 	})
@@ -1256,12 +1270,8 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 	}
 	var jsonScratch []byte
 	return c.deleteBatchUncheckedWithPredicate(documentIDs, func(current []byte) (bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, ErrNotFound); err != nil {
 			return false, err
-		}
-		if !allowed {
-			return false, ErrNotFound
 		}
 		return true, nil
 	})

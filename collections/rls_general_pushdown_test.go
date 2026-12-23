@@ -180,3 +180,38 @@ func TestRLS_EnforceColumnarPushdown_PathShadowAndDuplicateIntSet(t *testing.T) 
 		t.Fatalf("shadowed path err=%v, want ErrColumnQueryPlanUnsupported", err)
 	}
 }
+
+func TestRLS_MultiOrgReadOnlyCannotMutate(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_multiorg_ro", "")
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","v":1}`),
+			[]byte(`{"tenant_id":"t2","v":2}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxRO := WithPrincipal(context.Background(), Principal{TenantID: "t1", TenantIDs: []string{"t2"}})
+
+	// Read is allowed for t2.
+	if _, err := col.GetContext(ctxRO, []byte("d2")); err != nil {
+		t.Fatalf("GetContext(t2 read-only): %v", err)
+	}
+	// Mutations on read-only t2 must be denied with ErrRLSDenied.
+	if _, err := col.DeleteDocumentContext(ctxRO, []byte("d2")); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("DeleteDocumentContext(t2 read-only) err=%v, want ErrRLSDenied", err)
+	}
+	if _, err := col.DeleteBatchContext(ctxRO, [][]byte{[]byte("d2")}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("DeleteBatchContext(t2 read-only) err=%v, want ErrRLSDenied", err)
+	}
+	if _, err := col.ReplaceContext(ctxRO, []byte("d2"), []byte(`{"tenant_id":"t1","v":99}`)); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("ReplaceContext(move t2->t1) err=%v, want ErrRLSDenied", err)
+	}
+	if _, _, err := col.UpdateContext(ctxRO, []byte("d2"), func(_ []byte) ([]byte, bool, error) {
+		return []byte(`{"tenant_id":"t1","v":99}`), true, nil
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("UpdateContext(move t2->t1) err=%v, want ErrRLSDenied", err)
+	}
+}

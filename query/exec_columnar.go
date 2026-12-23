@@ -175,8 +175,14 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 				}
 				zop = collections.ColumnZoneOpNeq
 			case OpLt:
+				if !sqlSemantics {
+					return
+				}
 				zop = collections.ColumnZoneOpLt
 			case OpLte:
+				if !sqlSemantics {
+					return
+				}
 				zop = collections.ColumnZoneOpLte
 			case OpGt:
 				zop = collections.ColumnZoneOpGt

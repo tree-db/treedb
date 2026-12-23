@@ -1207,11 +1207,12 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 			}
 			matched := true
 			for _, pred := range preds {
-				val, ok := projectedScalarAsString(out[pred.fieldIdx])
-				if !ok {
+				sc := out[pred.fieldIdx]
+				if sc.Kind != ProjectedScalarString {
 					matched = false
 					break
 				}
+				val := string(sc.Bytes)
 				if pred.kind == ColumnPhysicalQueryPredicateEqual {
 					if val != pred.eq {
 						matched = false

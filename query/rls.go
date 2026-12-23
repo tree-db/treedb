@@ -57,22 +57,9 @@ func rlsPredicateToQueryExpr(rp collections.RLSPredicate) *Expr {
 		return nil
 	}
 	if rp.IsInt64 {
-		switch rp.Op {
-		case collections.RLSPredicateEq:
-			return Eq(Field(rp.Field), Lit(Int64Value(rp.IntVal)))
-		case collections.RLSPredicateIn:
-			if len(rp.IntVals) == 0 {
-				return nil
-			}
-			if len(rp.IntVals) == 1 {
-				return Eq(Field(rp.Field), Lit(Int64Value(rp.IntVals[0])))
-			}
-			vals := make([]Value, len(rp.IntVals))
-			for i, v := range rp.IntVals {
-				vals[i] = Int64Value(v)
-			}
-			return &Expr{Kind: ExprInList, Child: Field(rp.Field), List: vals}
-		}
+		// Ordinary query CompareValues coerces int64/float64 numerically,
+		// whereas document RLS requires strict integer field types. Fall back
+		// to the canonical document RLS check for integer policy predicates.
 		return nil
 	}
 	switch rp.Op {

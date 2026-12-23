@@ -1977,8 +1977,12 @@ func tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(
 	}
 
 	// Fast path (Relaxed, NoFsync, WriteSpeed, ReadLatency, FastestPreferSpeed):
-	// never execute ZSTD trials.
+	// never execute ZSTD trials, and gate MinLZ scratch on rawTotal <= minlz.MaxBlockSize
+	// to match CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent.
 	if !allowZSTD {
+		if rawTotal > minlz.MaxBlockSize {
+			return nil, dec.Counters, false
+		}
 		out, ok := encodeBSONColumnarBodyMinLZWithLimitTo(dst, s, body, maxSavedLen)
 		if !ok {
 			return nil, dec.Counters, false
@@ -2009,7 +2013,7 @@ func tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(
 	nCands++
 
 	minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
-	if bodyLen <= minlz.MaxBlockSize {
+	if rawTotal <= minlz.MaxBlockSize && bodyLen <= minlz.MaxBlockSize {
 		if maxComp := minlz.MaxEncodedLen(bodyLen); maxComp > 0 {
 			minlzPtr = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
 			defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, minlzPtr)

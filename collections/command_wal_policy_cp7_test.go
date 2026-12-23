@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/compresspolicy"
@@ -114,34 +115,69 @@ func TestCollectionsCommandWAL_PropagatesDBGoalOffAndDenseToBulkAndPreparedInser
 				}
 			}
 
-			// 3. NativeBulkInsert preimage path (256 docs exercises async/sync WAL compression gating).
+			// 3. NativeBulkInsert preimage path on a dedicated native-semantic DB (never silently skipped).
+			nativeOpts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+			nativeOpts.MemtableMode = "cow_btree"
+			nativeOpts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+			nativeOpts.BackgroundCheckpointInterval = -1
+			nativeOpts.BackgroundCheckpointIdleDuration = -1
+			nativeOpts.ValueLog = tc.opts
+			nativeOwner, err := treedb.Open(nativeOpts)
+			if err != nil {
+				t.Fatalf("treedb.Open(nativeOpts): %v", err)
+			}
+			defer func() { _ = nativeOwner.Close() }()
+			nativeDB, err := nativeOwner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			nativeColMgr := NewCollectionManager(nativeDB)
+			defer func() { _ = nativeColMgr.Close() }()
+			if _, err := nativeColMgr.CreateCollection(meta); err != nil {
+				t.Fatalf("nativeColMgr.CreateCollection: %v", err)
+			}
+			nativeCol, err := nativeColMgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatalf("nativeColMgr.OpenCollection: %v", err)
+			}
+			if nativeCol.nativeJSON == nil {
+				t.Fatal("expected non-nil nativeJSON manager")
+			}
 			ids := make([][]byte, len(docs))
 			rawDocs := make([][]byte, len(docs))
 			for i := range docs {
 				ids[i] = docs[i].ID
 				rawDocs[i] = docs[i].Document
 			}
-			nativeMgr, nmErr := NewNativeJSONManager(d)
-			if nmErr == nil && nativeMgr != nil {
-				pre, preErr := prepareNativeBulkInsertPreimage(nativeMgr, meta.Name, ids, rawDocs, false, false)
-				if preErr != nil {
-					t.Fatalf("prepareNativeBulkInsertPreimage: %v", preErr)
+			pre, preErr := prepareNativeBulkInsertPreimage(nativeCol.nativeJSON, meta.Name, ids, rawDocs, false, false)
+			if preErr != nil {
+				t.Fatalf("prepareNativeBulkInsertPreimage: %v", preErr)
+			}
+			if pre == nil {
+				t.Fatal("expected non-nil nativeBulkInsertPreimage")
+			}
+			defer pre.Close()
+			if len(pre.payload) >= 2 {
+				bulkVer := binary.LittleEndian.Uint16(pre.payload[0:2])
+				if tc.wantGoalOff && bulkVer != 1 {
+					t.Fatalf("native bulk WAL version=%d want 1 (raw) under %s", bulkVer, tc.name)
 				}
-				if pre != nil {
-					defer pre.Close()
-					if len(pre.payload) >= 2 {
-						bulkVer := binary.LittleEndian.Uint16(pre.payload[0:2])
-						if tc.wantGoalOff && bulkVer != 1 {
-							t.Fatalf("native bulk WAL version=%d want 1 (raw) under %s", bulkVer, tc.name)
-						}
-						if tc.wantZSTDBinary && bulkVer != 4 && bulkVer != 6 {
-							t.Fatalf("native bulk WAL version=%d want ZSTD (4 or 6) under %s", bulkVer, tc.name)
-						}
-					}
+				if tc.wantZSTDBinary && bulkVer != 4 && bulkVer != 6 {
+					t.Fatalf("native bulk WAL version=%d want ZSTD (4 or 6) under %s", bulkVer, tc.name)
+				}
+			}
+			nativeSnap := nativeDB.CommandWALDecisionStats()
+			if tc.wantGoalOff {
+				if nativeSnap.SkipGoalOff == 0 || nativeSnap.WinnerRaw == 0 || nativeSnap.WinnerMinLZ != 0 || nativeSnap.WinnerZSTD != 0 || nativeSnap.WinnerBSONMinLZ != 0 || nativeSnap.WinnerBSONZSTD != 0 {
+					t.Fatalf("%s (nativeDB): expected only raw/goal_off decisions, got %+v", tc.name, nativeSnap)
+				}
+			} else if tc.wantZSTDBinary {
+				if nativeSnap.WinnerZSTD+nativeSnap.WinnerBSONZSTD == 0 {
+					t.Fatalf("%s (nativeDB): expected ZSTD decisions, got %+v", tc.name, nativeSnap)
 				}
 			}
 
-			// 4. Check DB CommandWAL decision counters across all invocations.
+			// 4. Check DB CommandWAL decision counters across InsertBatch + PreparedInsert invocations.
 			snap := d.CommandWALDecisionStats()
 			if tc.wantGoalOff {
 				if snap.SkipGoalOff == 0 || snap.WinnerRaw == 0 || snap.WinnerMinLZ != 0 || snap.WinnerZSTD != 0 || snap.WinnerBSONMinLZ != 0 || snap.WinnerBSONZSTD != 0 {
@@ -153,5 +189,68 @@ func TestCollectionsCommandWAL_PropagatesDBGoalOffAndDenseToBulkAndPreparedInser
 				}
 			}
 		})
+	}
+}
+
+func TestCollectionsCommandWAL_PrepareInsertBatchOwned_HonorsDBGoalOff(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+		ValueLog: backenddb.ValueLogOptions{
+			CompressionGoal: backenddb.CompressionGoalOff,
+		},
+	}
+	ConfigureRowGroupValueLog(&openOpts.ValueLog, 32<<10)
+	d, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	sidecarCfg := NewProjectedColumnSidecarConfig(
+		cols,
+		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
+		nil,
+	)
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "cp7_prep_owned_off",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    sidecarCfg,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 256
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	pad := bytes.Repeat([]byte("cp7-prepared-owned-goal-off-"), 32)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("p-%05d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"evt_%02d","time_us":%d,"pad":"%s"}`, i, i%8, 1000+i, pad))
+	}
+	prep, err := col.PrepareInsertBatchOwned(ids, docs, 4<<30)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned: %v", err)
+	}
+	defer prep.Abandon()
+
+	snap := d.CommandWALDecisionStats()
+	if snap.Total == 0 || snap.SkipGoalOff == 0 || snap.WinnerRaw == 0 || snap.WinnerMinLZ != 0 || snap.WinnerZSTD != 0 || snap.WinnerBSONMinLZ != 0 || snap.WinnerBSONZSTD != 0 {
+		t.Fatalf("PrepareInsertBatchOwned under GoalOff expected only raw/goal_off decisions, got %+v", snap)
 	}
 }

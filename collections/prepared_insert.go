@@ -572,7 +572,8 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	if c.db != nil && c.db.CommandWALEnabled() {
 		walDB := c.db
 		walDurability := walDB.DurabilityMode()
-		walReserveBytes := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, walDurability)
+		walIntent := walDB.CommandWALCompressionIntent()
+		walReserveBytes := preparedCollectionWALReserveBytesForIntent(meta.Name, entries, inputBytes, walIntent)
 		if walReserveBytes < maxOwnedBytes/2 {
 			semanticMaxOwned = maxOwnedBytes - walReserveBytes
 			walName := meta.Name
@@ -583,7 +584,13 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 				var payload []byte
 				var encodeErr error
 				if walDurability == backenddb.DurabilityDurable {
-					payload, encodeErr = encodeCollectionInsertBatchWALWithStats(lease.buf[:0], walDB, walName, docs, walDurability)
+					var counters compresspolicy.BoundedDecisionCounters
+					payload, counters, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+						lease.buf[:0], walName, docs, walIntent,
+					)
+					if encodeErr == nil {
+						walDB.RecordCommandWALDecision(counters)
+					}
 				} else {
 					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 				}

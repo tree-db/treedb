@@ -149,6 +149,22 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	}
 	defer func() { _ = enc.Close() }()
 	nestedZstd := enc.EncodeAll(tiedOut, nil)
+	var noFCSBuf bytes.Buffer
+	streamEnc, err := zstd.NewWriter(&noFCSBuf, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(collectionBatchZstdWindowSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := streamEnc.Write(compRaw); err != nil {
+		_ = streamEnc.Close()
+		t.Fatal(err)
+	}
+	if err := streamEnc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var noFCSHdr zstd.Header
+	if err := noFCSHdr.Decode(noFCSBuf.Bytes()); err != nil {
+		t.Fatalf("decode stream zstd header: %v", err)
+	}
 	badFrames := []struct {
 		name    string
 		payload []byte
@@ -162,6 +178,13 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 		{"v7_nested_zstd", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(tiedOut)), nestedZstd), ErrCorrupt},
 		{"unknown_outer_v8", rawKVWALCompressTestMakeWrapped(8, uint32(len(raw)), raw), ErrCommandWALUnsupportedVersion},
 		{"unknown_outer_v99", rawKVWALCompressTestMakeWrapped(99, uint32(len(raw)), raw), ErrCommandWALUnsupportedVersion},
+	}
+	if !noFCSHdr.HasFCS {
+		badFrames = append(badFrames, struct {
+			name    string
+			payload []byte
+			wantErr error
+		}{"v7_missing_fcs", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(compRaw)), noFCSBuf.Bytes()), ErrCorrupt})
 	}
 	for _, tc := range badFrames {
 		t.Run(tc.name, func(t *testing.T) {

@@ -2,11 +2,37 @@ package db
 
 import (
 	"math"
+	"reflect"
 	"sync"
 	"testing"
 
 	"treedb.dev/internal/pager"
 )
+
+func assertPhysicalRootRewriteIndexesConsistent(t *testing.T, d *DB) {
+	t.Helper()
+	seen := make(map[uint64]struct{}, len(d.physicalRootRewrites))
+	liveRefs := 0
+	for liveRoot, olds := range d.physicalRootRewritesByLive {
+		if len(olds) == 0 {
+			t.Fatalf("empty reverse-index slice retained for liveRoot=%d", liveRoot)
+		}
+		for _, oldRoot := range olds {
+			if _, dup := seen[oldRoot]; dup {
+				t.Fatalf("duplicate reverse-index entry for oldRoot=%d (liveRoot=%d)", oldRoot, liveRoot)
+			}
+			seen[oldRoot] = struct{}{}
+			entry, ok := d.physicalRootRewrites[oldRoot]
+			if !ok || entry.newRootID != liveRoot {
+				t.Fatalf("inconsistent reverse index: live=%d old=%d entry=%+v ok=%v", liveRoot, oldRoot, entry, ok)
+			}
+			liveRefs++
+		}
+	}
+	if liveRefs != len(d.physicalRootRewrites) {
+		t.Fatalf("reverse index ref count=%d, want %d", liveRefs, len(d.physicalRootRewrites))
+	}
+}
 
 func TestPhysicalRootRewriteCertificatesInvalidateOnRetirementAndIncarnation(t *testing.T) {
 	var d DB
@@ -244,19 +270,7 @@ func TestPhysicalRootRewriteTableOverflowRetainsNewestCertificates(t *testing.T)
 	}
 
 	// Verify reverse index stays consistent with surviving entries.
-	liveRefs := 0
-	for liveRoot, olds := range d.physicalRootRewritesByLive {
-		for _, oldRoot := range olds {
-			entry, ok := d.physicalRootRewrites[oldRoot]
-			if !ok || entry.newRootID != liveRoot {
-				t.Fatalf("inconsistent reverse index: live=%d old=%d entry=%+v ok=%v", liveRoot, oldRoot, entry, ok)
-			}
-			liveRefs++
-		}
-	}
-	if liveRefs != len(d.physicalRootRewrites) {
-		t.Fatalf("reverse index ref count=%d, want %d", liveRefs, len(d.physicalRootRewrites))
-	}
+	assertPhysicalRootRewriteIndexesConsistent(t, &d)
 
 	// Retiring one of the surviving targets invalidates its certificate cleanly.
 	d.applyPhysicalRootRewriteCommit(p, []uint64{300000}, nil, 201)
@@ -305,7 +319,160 @@ func TestPhysicalRootRewriteOverlappingRelocationsAreDeterministic(t *testing.T)
 		if !d.IsPhysicalRootRewrite(p, 20, 19, 10) {
 			t.Fatalf("swap iter %d: expected 20 -> 10 to be certified", iter)
 		}
+		assertPhysicalRootRewriteIndexesConsistent(t, &d)
 	}
+}
+
+func TestPhysicalRootRewriteOverlappingBatchPreservesNewCertOnSelfLoop(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		var d DB
+		p := &pager.Pager{}
+
+		// Existing certificate 5 -> 10 at seq=10.
+		d.applyPhysicalRootRewriteCommit(p, nil, map[uint64]uint64{5: 10}, 10)
+		// Overlapping batch {5: 30, 10: 5} at seq=20: sorted processing installs
+		// 5 -> 30 first, then replays the old chain into 5 (where chainedOld==5
+		// matches item.newRoot). The newly installed 5 -> 30 must remain live.
+		d.applyPhysicalRootRewriteCommit(p, []uint64{5, 10}, map[uint64]uint64{5: 30, 10: 5}, 20)
+
+		if !d.IsPhysicalRootRewrite(p, 5, 19, 30) {
+			t.Fatalf("iter %d: expected newly installed 5 -> 30 to remain queryable", iter)
+		}
+		if !d.IsPhysicalRootRewrite(p, 10, 19, 5) {
+			t.Fatalf("iter %d: expected 10 -> 5 to be certified", iter)
+		}
+		if d.IsPhysicalRootRewrite(p, 5, 9, 10) || d.IsPhysicalRootRewrite(p, 5, 9, 5) {
+			t.Fatalf("iter %d: expected old 5 -> 10 chain not to overwrite 5 -> 30 or self-loop", iter)
+		}
+		assertPhysicalRootRewriteIndexesConsistent(t, &d)
+	}
+}
+
+func TestPhysicalRootRewriteOverflowEvictionSingleHotChainAndMapRebuild(t *testing.T) {
+	var d DB
+	p := &pager.Pager{}
+
+	const (
+		rootA uint64 = 500000
+		rootB uint64 = 500001
+		rootC uint64 = 500002
+	)
+	half := maxPhysicalRootRewriteEntries / 2
+
+	// Commit 1 (seq=100, from=99): half old roots -> rootA.
+	batch1 := make(map[uint64]uint64, half)
+	for i := 0; i < half; i++ {
+		batch1[uint64(10+i)] = rootA
+	}
+	d.applyPhysicalRootRewriteCommit(p, nil, batch1, 100)
+
+	// Commit 2 (seq=200, from=199): half more old roots + rootA -> rootB,
+	// putting all entries on one reverse-index slice for rootB.
+	batch2 := make(map[uint64]uint64, half)
+	for i := 0; i < half-1; i++ {
+		batch2[uint64(100000+i)] = rootB
+	}
+	batch2[rootA] = rootB
+	d.applyPhysicalRootRewriteCommit(p, nil, batch2, 200)
+	if got := len(d.physicalRootRewrites); got != maxPhysicalRootRewriteEntries {
+		t.Fatalf("pre-overflow len=%d, want %d", got, maxPhysicalRootRewriteEntries)
+	}
+	if got := len(d.physicalRootRewritesByLive[rootB]); got != maxPhysicalRootRewriteEntries {
+		t.Fatalf("pre-overflow hot reverse slice len=%d, want %d", got, maxPhysicalRootRewriteEntries)
+	}
+
+	// Retain references to the pre-eviction maps so Go cannot reuse their
+	// addresses when verifying that overflow eviction rebuilds both indexes.
+	oldFwd := d.physicalRootRewrites
+	oldRev := d.physicalRootRewritesByLive
+	oldFwdPtr := reflect.ValueOf(oldFwd).Pointer()
+	oldRevPtr := reflect.ValueOf(oldRev).Pointer()
+
+	// Commit 3 (seq=300, from=299): chain rootB -> rootC plus 64 new roots.
+	// Overflow must evict the entire from=99 epoch (oldest-first) down to half
+	// the cap, keep from=199 and protected from=299 entries, and rebuild both
+	// maps and the single hot reverse-index slice.
+	const newCount = 64
+	batch3 := make(map[uint64]uint64, newCount+1)
+	batch3[rootB] = rootC
+	for i := 0; i < newCount; i++ {
+		batch3[uint64(200000+i)] = rootC
+	}
+	d.applyPhysicalRootRewriteCommit(p, nil, batch3, 300)
+
+	if reflect.ValueOf(d.physicalRootRewrites).Pointer() == oldFwdPtr {
+		t.Fatal("expected physicalRootRewrites map to be rebuilt after overflow eviction")
+	}
+	if reflect.ValueOf(d.physicalRootRewritesByLive).Pointer() == oldRevPtr {
+		t.Fatal("expected physicalRootRewritesByLive map to be rebuilt after overflow eviction")
+	}
+	if len(oldFwd) != maxPhysicalRootRewriteEntries+newCount+1 {
+		t.Fatalf("expected pre-eviction forward map to be replaced instead of deleted in place, got len=%d", len(oldFwd))
+	}
+	if len(oldRev[rootC]) != maxPhysicalRootRewriteEntries+newCount+1 {
+		t.Fatalf("expected pre-eviction reverse map to be replaced instead of mutated in place, got len=%d", len(oldRev[rootC]))
+	}
+	if got := len(d.physicalRootRewrites); got != half {
+		t.Fatalf("post-eviction len=%d, want %d", got, half)
+	}
+	if len(d.physicalRootRewritesByLive) != 1 {
+		t.Fatalf("expected 1 live root (%d), got %d", rootC, len(d.physicalRootRewritesByLive))
+	}
+	if got := len(d.physicalRootRewritesByLive[rootC]); got != half {
+		t.Fatalf("post-eviction rootC slice len=%d, want %d", got, half)
+	}
+	// Oldest epoch (from=99) must be fully evicted.
+	for i := 0; i < half; i++ {
+		if d.IsPhysicalRootRewrite(p, uint64(10+i), 99, rootC) {
+			t.Fatalf("expected oldest cert %d -> %d to be evicted", 10+i, rootC)
+		}
+	}
+	// Protected current-commit entries (from=299) must survive.
+	if !d.IsPhysicalRootRewrite(p, rootB, 299, rootC) {
+		t.Fatalf("expected %d -> %d to survive eviction", rootB, rootC)
+	}
+	for i := 0; i < newCount; i++ {
+		oldRoot := uint64(200000 + i)
+		if !d.IsPhysicalRootRewrite(p, oldRoot, 299, rootC) {
+			t.Fatalf("expected current-commit cert %d -> %d to survive eviction", oldRoot, rootC)
+		}
+	}
+	// Exact tie-breaking on the from=199 epoch: lowest oldRoots are evicted first.
+	evictedFromEpoch2 := newCount + 1
+	for i := 0; i < evictedFromEpoch2; i++ {
+		oldRoot := uint64(100000 + i)
+		if d.IsPhysicalRootRewrite(p, oldRoot, 199, rootC) {
+			t.Fatalf("expected lowest from=199 cert %d -> %d to be evicted", oldRoot, rootC)
+		}
+	}
+	if !d.IsPhysicalRootRewrite(p, uint64(100000+evictedFromEpoch2), 199, rootC) {
+		t.Fatalf("expected first surviving from=199 cert %d -> %d to remain live", 100000+evictedFromEpoch2, rootC)
+	}
+	if !d.IsPhysicalRootRewrite(p, rootA, 199, rootC) {
+		t.Fatalf("expected %d -> %d (highest oldRoot in from=199) to survive eviction", rootA, rootC)
+	}
+	assertPhysicalRootRewriteIndexesConsistent(t, &d)
+
+	// Single huge batch exceeding maxPhysicalRootRewriteEntries must keep the
+	// highest maxPhysicalRootRewriteEntries oldRoots (protectFromCommitSeq rule)
+	// and rebuild both maps sized to the survivors.
+	var dHuge DB
+	const hugeExtra = 500
+	huge := make(map[uint64]uint64, maxPhysicalRootRewriteEntries+hugeExtra)
+	for i := 1; i <= maxPhysicalRootRewriteEntries+hugeExtra; i++ {
+		huge[uint64(i)] = uint64(900000 + i)
+	}
+	dHuge.applyPhysicalRootRewriteCommit(p, nil, huge, 50)
+	if got := len(dHuge.physicalRootRewrites); got != maxPhysicalRootRewriteEntries {
+		t.Fatalf("huge batch surviving len=%d, want %d", got, maxPhysicalRootRewriteEntries)
+	}
+	if dHuge.IsPhysicalRootRewrite(p, hugeExtra, 49, uint64(900000+hugeExtra)) {
+		t.Fatalf("expected lowest evicted huge-batch cert %d to be dropped", hugeExtra)
+	}
+	if !dHuge.IsPhysicalRootRewrite(p, hugeExtra+1, 49, uint64(900000+hugeExtra+1)) {
+		t.Fatalf("expected first surviving huge-batch cert %d to remain live", hugeExtra+1)
+	}
+	assertPhysicalRootRewriteIndexesConsistent(t, &dHuge)
 }
 
 func TestPhysicalRootRewriteResetAndMaxUint64Floor(t *testing.T) {

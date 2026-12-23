@@ -182,17 +182,40 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 			}
 			return 0
 		})
+		remaining := len(candidates)
+		evictCount := 0
 		for _, c := range candidates {
-			if len(db.physicalRootRewrites) <= keep {
+			if remaining <= keep {
 				break
 			}
 			// Prefer retaining certificates written by the current commit as
 			// long as total entries remain within maxPhysicalRootRewriteEntries.
-			if c.fromCommitSeq >= protectFromCommitSeq && len(db.physicalRootRewrites) <= maxPhysicalRootRewriteEntries {
+			if c.fromCommitSeq >= protectFromCommitSeq && remaining <= maxPhysicalRootRewriteEntries {
 				break
 			}
-			removeOldKeyLocked(c.oldRoot)
+			evictCount++
+			remaining--
 		}
+		if evictCount == 0 {
+			return
+		}
+		if remaining == 0 {
+			db.physicalRootRewrites = nil
+			db.physicalRootRewritesByLive = nil
+			return
+		}
+		// Rebuild both indexes in one pass over survivors so evicting a long
+		// single-root chain avoids quadratic slice scans and releases oversized
+		// map/slice backing storage after large batches.
+		rebuilt := make(map[uint64]physicalRootRewriteEntry, remaining)
+		rebuiltByLive := make(map[uint64][]uint64, min(remaining, len(db.physicalRootRewritesByLive)))
+		for _, c := range candidates[evictCount:] {
+			entry := db.physicalRootRewrites[c.oldRoot]
+			rebuilt[c.oldRoot] = entry
+			rebuiltByLive[entry.newRootID] = append(rebuiltByLive[entry.newRootID], c.oldRoot)
+		}
+		db.physicalRootRewrites = rebuilt
+		db.physicalRootRewritesByLive = rebuiltByLive
 	}
 
 	recordRetiredLocked := func(pids []uint64) {
@@ -258,8 +281,9 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 
 	if len(relocations) > 0 {
 		if db.physicalRootRewrites == nil {
-			db.physicalRootRewrites = make(map[uint64]physicalRootRewriteEntry, max(64, len(relocations)))
-			db.physicalRootRewritesByLive = make(map[uint64][]uint64, max(64, len(relocations)))
+			initCap := min(maxPhysicalRootRewriteEntries, max(64, len(relocations)))
+			db.physicalRootRewrites = make(map[uint64]physicalRootRewriteEntry, initCap)
+			db.physicalRootRewritesByLive = make(map[uint64][]uint64, initCap)
 		}
 		var fromCommitSeq uint64
 		if commitSeq > 0 {
@@ -325,10 +349,6 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 		// Phase 2: install new certificates and re-attach preserved chains.
 		for _, item := range items {
 			for _, chainedOld := range item.chainedOlds {
-				if chainedOld == item.newRoot {
-					delete(db.physicalRootRewrites, chainedOld)
-					continue
-				}
 				if _, replaced := sourceKeys[chainedOld]; replaced {
 					continue
 				}

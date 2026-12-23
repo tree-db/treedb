@@ -298,6 +298,28 @@ func (b *COWBudget) updatePeakWithFastLocked() {
 	}
 }
 
+func (b *COWBudget) updatePeakWithFastUsageLocked() {
+	total := b.stats.TotalBytes
+	if total > b.stats.PeakBytes {
+		b.stats.PeakBytes = total
+	}
+	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
+		return
+	}
+	// sumPeak is bounded above by b.fastExt.carved; skip scanning shards when
+	// even full utilization of all carved shards cannot exceed PeakBytes.
+	if b.fastExt.carved <= b.stats.PeakBytes-total {
+		return
+	}
+	inUse, sumPeak, _ := b.fastUsageLocked()
+	if peakTotal := total + sumPeak; peakTotal > b.stats.PeakBytes {
+		b.stats.PeakBytes = peakTotal
+	}
+	if combined := total + inUse; combined > b.stats.PeakBytes {
+		b.stats.PeakBytes = combined
+	}
+}
+
 func (b *COWBudget) statsSnapshotLocked() COWStats {
 	out := b.stats
 	if b.fastExt == nil || b.fastExt.carved == 0 {

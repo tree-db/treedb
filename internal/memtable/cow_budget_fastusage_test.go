@@ -148,6 +148,60 @@ func TestCOWBudgetFastCarvedMaskAndPeakInvariants(t *testing.T) {
 	assertFastCarvedMaskInvariant(t, b)
 }
 
+func TestCOWBudgetFastResizeOverlapPeakPreservedOnOrdinaryClose(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	b.mu.Lock()
+	control := b.stats.ControlBytes
+	b.mu.Unlock()
+
+	fl, err := b.AcquireExternal(128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fl.Close()
+	if fl.fastSlot == 0 {
+		t.Fatalf("expected 128B lease to use fast path")
+	}
+
+	ol, err := b.AcquireExternal(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ol.fastSlot != 0 {
+		t.Fatalf("expected 1MiB lease to use ordinary path")
+	}
+	olCharge := ol.charge
+
+	if err := fl.Resize(2048); err != nil {
+		t.Fatal(err)
+	}
+	flPeakCharge := fl.charge
+	if fl.fastSlot == 0 {
+		t.Fatalf("expected 2048B resize to stay on fast path")
+	}
+
+	if err := fl.Resize(128); err != nil {
+		t.Fatal(err)
+	}
+	if fl.fastSlot == 0 {
+		t.Fatalf("expected shrink to 128B to stay on fast path")
+	}
+
+	// Close ordinary lease without any intermediate Stats() call.
+	ol.Close()
+
+	wantPeak := control + olCharge + flPeakCharge
+	gotPeak := b.Stats().PeakBytes
+	if gotPeak < wantPeak {
+		t.Fatalf("PeakBytes=%d, want >= %d (missing %d bytes of fast/ordinary overlap)", gotPeak, wantPeak, wantPeak-gotPeak)
+	}
+}
+
 func setupBudgetWithCarvedShards(b *testing.B, n int) *COWBudget {
 	b.Helper()
 	budget, err := NewCOWBudget(DefaultCOWLimits())

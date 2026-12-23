@@ -44890,29 +44890,6 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 		shardAdds[idx] += add
 	}
 
-	stableViewValueLeaseBytes := batchArenaChunksCapBytes(b.stableViewValueLeaseChunks)
-	prospectiveRetainBytes := stableViewValueLeaseBytes
-	if b.ordinaryBatchState != nil {
-		prospectiveRetainBytes += batchArenaChunksCapBytes(b.copyArenaChunks) + batchArenaChunksCapBytes(b.ptrCopyArenaChunks)
-	}
-	allowBatchArenaBorrow, preflightBlocked := shouldBorrowBatchArenaBytesForWriteWithHardCap(
-		prospectiveRetainBytes,
-		b.db.currentBatchArenaRetainedHardCapEffectiveBytes(),
-	)
-	if b.hasViewOps {
-		allowBatchArenaBorrow = false
-		batchArenaBorrowViewOpsBlockedTotal.Add(1)
-	}
-	if !allowBatchArenaBorrow {
-		batchArenaBorrowBlockedTotal.Add(1)
-		if preflightBlocked {
-			batchArenaBorrowPreflightBlockedTotal.Add(1)
-			if prospectiveRetainBytes > 0 {
-				batchArenaBorrowPreflightBlockedBytesTotal.Add(uint64(prospectiveRetainBytes))
-			}
-		}
-	}
-
 	durability = journalDurabilityNone
 	if syncWrite {
 		if b.db.relaxedSync {
@@ -44953,6 +44930,38 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 		b.eligibleIdxs = eligibleIdxs
 	}
 	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs
+}
+
+func (b *Batch) batchArenaBorrowAdmission() (stableViewValueLeaseBytes int64, allowBatchArenaBorrow, allowStableViewValueBorrow bool) {
+	stableViewValueLeaseBytes = batchArenaChunksCapBytes(b.stableViewValueLeaseChunks)
+	prospectiveRetainBytes := stableViewValueLeaseBytes
+	if b.ordinaryBatchState != nil {
+		prospectiveRetainBytes += batchArenaChunksCapBytes(b.copyArenaChunks) + batchArenaChunksCapBytes(b.ptrCopyArenaChunks)
+	}
+	var preflightBlocked bool
+	allowBatchArenaBorrow, preflightBlocked = shouldBorrowBatchArenaBytesForWriteWithHardCap(
+		prospectiveRetainBytes,
+		b.db.currentBatchArenaRetainedHardCapEffectiveBytes(),
+	)
+	// SetView/DeleteView callers provide externally-owned slices that are only
+	// guaranteed immutable until Write/Close returns. Do not retain or steal
+	// those slices into memtables unless the owner attaches an explicit stable
+	// value lease that can outlive this batch.
+	if b.hasViewOps {
+		allowStableViewValueBorrow = len(b.stableViewValueLeaseChunks) > 0 && allowBatchArenaBorrow
+		allowBatchArenaBorrow = false
+		batchArenaBorrowViewOpsBlockedTotal.Add(1)
+	}
+	if !allowBatchArenaBorrow {
+		batchArenaBorrowBlockedTotal.Add(1)
+		if preflightBlocked {
+			batchArenaBorrowPreflightBlockedTotal.Add(1)
+			if prospectiveRetainBytes > 0 {
+				batchArenaBorrowPreflightBlockedBytesTotal.Add(uint64(prospectiveRetainBytes))
+			}
+		}
+	}
+	return stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow
 }
 
 func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), releaseCallbackLeaseOnUnwind bool) error {
@@ -45077,9 +45086,13 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		unlockWriteMu = func() {
 			capture := b.cowState.producer
 			b.cowState.inPublication = false
+			var holdDur time.Duration
+			if valuelog.HotPathStatsCompiledIn {
+				holdDur = time.Since(b.cowState.holdBegan)
+			}
 			b.db.cow.writerMu.Unlock()
 			if valuelog.HotPathStatsCompiledIn {
-				b.db.cow.commitHoldNs.Add(uint64(time.Since(b.cowState.holdBegan)))
+				b.db.cow.commitHoldNs.Add(uint64(holdDur))
 			}
 			if b.cowState.guard != nil {
 				b.cowState.guard.Release()
@@ -45182,6 +45195,8 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		debugPtr = cowDebugPtr
 		valueLogEnabled = cowValueLogEnabled
 		eligibleIdxs = cowEligibleIdxs
+		// Recompute batch-arena admission under writerMu, as the non-COW path does.
+		stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow = b.batchArenaBorrowAdmission()
 		eligibleCountTotal = len(eligibleIdxs)
 		eligibleCount = eligibleCountTotal
 		if !allDeletes {
@@ -45379,35 +45394,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				return ErrMemtableFull
 			}
 		}
-		stableViewValueLeaseBytes = batchArenaChunksCapBytes(b.stableViewValueLeaseChunks)
-		prospectiveRetainBytes := stableViewValueLeaseBytes
-		if b.ordinaryBatchState != nil {
-			prospectiveRetainBytes += batchArenaChunksCapBytes(b.copyArenaChunks) + batchArenaChunksCapBytes(b.ptrCopyArenaChunks)
-		}
-		var preflightBlocked bool
-		allowBatchArenaBorrow, preflightBlocked = shouldBorrowBatchArenaBytesForWriteWithHardCap(
-			prospectiveRetainBytes,
-			b.db.currentBatchArenaRetainedHardCapEffectiveBytes(),
-		)
-		allowStableViewValueBorrow = false
-		// SetView/DeleteView callers provide externally-owned slices that are only
-		// guaranteed immutable until Write/Close returns. Do not retain or steal
-		// those slices into memtables unless the owner attaches an explicit stable
-		// value lease that can outlive this batch.
-		if b.hasViewOps {
-			allowStableViewValueBorrow = len(b.stableViewValueLeaseChunks) > 0 && allowBatchArenaBorrow
-			allowBatchArenaBorrow = false
-			batchArenaBorrowViewOpsBlockedTotal.Add(1)
-		}
-		if !allowBatchArenaBorrow {
-			batchArenaBorrowBlockedTotal.Add(1)
-			if preflightBlocked {
-				batchArenaBorrowPreflightBlockedTotal.Add(1)
-				if prospectiveRetainBytes > 0 {
-					batchArenaBorrowPreflightBlockedBytesTotal.Add(uint64(prospectiveRetainBytes))
-				}
-			}
-		}
+		stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow = b.batchArenaBorrowAdmission()
 
 		// 2. Optional value-log + journal append loop.
 		//

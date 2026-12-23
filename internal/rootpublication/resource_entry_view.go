@@ -1,6 +1,8 @@
 package rootpublication
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"hash/fnv"
 	"sort"
@@ -219,32 +221,35 @@ func insertStableLogicalMembership(root *stableLogicalObligationIndexNode, oblig
 	return next, true
 }
 
+func stableLogicalResourceKeyCompare(left, right stableLogicalResourceKey) int {
+	if c := cmp.Compare(left.kind, right.kind); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.lane, right.lane); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.resourceID, right.resourceID); c != 0 {
+		return c
+	}
+	return cmp.Compare(left.generation, right.generation)
+}
+
 func stableLogicalResourceKeyLess(left, right stableLogicalResourceKey) bool {
-	if left.kind != right.kind {
-		return left.kind < right.kind
+	return stableLogicalResourceKeyCompare(left, right) < 0
+}
+
+func stablePhysicalIdentityKeyCompare(left, right stablePhysicalIdentityKey) int {
+	if c := cmp.Compare(left.platform, right.platform); c != 0 {
+		return c
 	}
-	if left.lane != right.lane {
-		return left.lane < right.lane
+	if c := cmp.Compare(left.volumeID, right.volumeID); c != 0 {
+		return c
 	}
-	if left.resourceID != right.resourceID {
-		return left.resourceID < right.resourceID
-	}
-	return left.generation < right.generation
+	return bytes.Compare(left.objectID[:], right.objectID[:])
 }
 
 func stablePhysicalIdentityKeyLess(left, right stablePhysicalIdentityKey) bool {
-	if left.platform != right.platform {
-		return left.platform < right.platform
-	}
-	if left.volumeID != right.volumeID {
-		return left.volumeID < right.volumeID
-	}
-	for i := range left.objectID {
-		if left.objectID[i] != right.objectID[i] {
-			return left.objectID[i] < right.objectID[i]
-		}
-	}
-	return false
+	return stablePhysicalIdentityKeyCompare(left, right) < 0
 }
 
 func stableResourceLogicalPriority(key stableLogicalResourceKey) uint64 {
@@ -605,29 +610,24 @@ func stableResourceKindViewCount(views *resourceKindBacking) int {
 }
 
 func rangeStableResourceKindViews(views *resourceKindBacking, visit func(*stableResourceEntry) bool) bool {
+	return rangeStableResourceKindViewsUnique(views, nil, visit)
+}
+
+func rangeStableResourceKindViewsUnique(views *resourceKindBacking, seen map[*stableResourceLogicalIndexNode]struct{}, visit func(*stableResourceEntry) bool) bool {
 	if views == nil {
 		return true
 	}
-	if len(views.cells) <= 1 {
-		// Empty and singleton views are already in canonical kind order.
+	if len(views.cells) <= 1 || views.allocation != nil {
+		// Empty, singleton, and owned views are already in canonical kind order.
 		for _, cell := range views.cells {
-			if !rangeStableResourceLogicalIndex(cell.view.logical, visit) {
-				return false
-			}
-		}
-		return true
-	}
-	if views.allocation != nil {
-		// Selected cells are already canonical and independently retained.
-		for _, cell := range views.cells {
-			if !rangeStableResourceLogicalIndex(cell.view.logical, visit) {
+			if !rangeStableResourceLogicalIndexUnique(cell.view.logical, seen, visit) {
 				return false
 			}
 		}
 		return true
 	}
 	for _, kind := range stableResourceKindsSorted(views) {
-		if !rangeStableResourceLogicalIndex(views.get(kind).logical, visit) {
+		if !rangeStableResourceLogicalIndexUnique(views.get(kind).logical, seen, visit) {
 			return false
 		}
 	}
@@ -638,14 +638,28 @@ func rangeStableResourceKindViews(views *resourceKindBacking, visit func(*stable
 // Roots retain token ownership; path-copied logical entries may therefore
 // differ from the immutable rope entry after certified append-only coalescing.
 func rangeStableResourceLogicalIndex(root *stableResourceLogicalIndexNode, visit func(*stableResourceEntry) bool) bool {
+	return rangeStableResourceLogicalIndexUnique(root, nil, visit)
+}
+
+func rangeStableResourceLogicalIndexUnique(root *stableResourceLogicalIndexNode, seen map[*stableResourceLogicalIndexNode]struct{}, visit func(*stableResourceEntry) bool) bool {
 	if root != nil && root.allocation != nil {
-		return rangeOwnedResourceLogicalIndex(root, visit)
+		return rangeOwnedResourceLogicalIndexUnique(root, seen, visit)
 	}
 	stack := make([]*stableResourceLogicalIndexNode, 0, 16)
 	for root != nil || len(stack) != 0 {
 		for root != nil {
+			if seen != nil {
+				if _, ok := seen[root]; ok {
+					root = nil
+					break
+				}
+				seen[root] = struct{}{}
+			}
 			stack = append(stack, root)
 			root = root.left
+		}
+		if len(stack) == 0 {
+			break
 		}
 		last := len(stack) - 1
 		root = stack[last]

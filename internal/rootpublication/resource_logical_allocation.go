@@ -127,3 +127,27 @@ func rangeOwnedResourceLogicalIndex(root *stableResourceLogicalIndexNode, visit 
 	}
 	return rangeOwnedResourceLogicalIndex(root.right, visit)
 }
+
+// rangeOwnedResourceLogicalIndexUnique traverses an immutable owned logical
+// treap while skipping subtrees already present in seen. Because persistent
+// path-copying shares unchanged child pointers across pending commits, skipping
+// duplicate pointers turns repeated O(P * E) walks into O(E + unique nodes)
+// without changing any idempotent validation or deduplication result.
+func rangeOwnedResourceLogicalIndexUnique(root *stableResourceLogicalIndexNode, seen map[*stableResourceLogicalIndexNode]struct{}, visit func(*stableResourceEntry) bool) bool {
+	if root == nil {
+		return true
+	}
+	if seen != nil {
+		if _, ok := seen[root]; ok {
+			return true
+		}
+		seen[root] = struct{}{}
+	}
+	if !rangeOwnedResourceLogicalIndexUnique(root.left, seen, visit) {
+		return false
+	}
+	if !visit(root.entry) {
+		return false
+	}
+	return rangeOwnedResourceLogicalIndexUnique(root.right, seen, visit)
+}

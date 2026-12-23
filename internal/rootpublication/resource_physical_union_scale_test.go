@@ -314,3 +314,42 @@ func BenchmarkBuildOwnedPhysicalUnionSharedSegments(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCountOwnedPhysicalDurabilitySharedSegments(b *testing.B) {
+	dir := b.TempDir()
+	registry := NewIdentityPinRegistry()
+	const numFiles = 128
+	const numCandidates = 32
+	files := make([]*os.File, numFiles)
+	for i := range files {
+		files[i] = createTestSegmentFile(b, dir, registry, uint32(i+1))
+	}
+	var owner retainedalloc.Owner
+	sets := make([]*StableResourceSet, numCandidates)
+	for c := 0; c < numCandidates; c++ {
+		cIdx := c
+		sets[c] = makeSharedSegmentResourceSet(b, &owner, registry, files, func(fileIdx int, kind ResourceKind) uint64 {
+			base := uint64(1024 * (fileIdx + 1))
+			if fileIdx == numFiles-1 && kind == ResourceColumnAsset {
+				return base + uint64(cIdx+1)*64
+			}
+			return base
+		}, 0)
+	}
+	b.Cleanup(func() {
+		for _, s := range sets {
+			_ = s.ReleaseWithError()
+		}
+	})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		count, err := countOwnedPhysicalDurability(&owner, sets)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if count != numFiles*2 {
+			b.Fatalf("count=%d, want %d", count, numFiles*2)
+		}
+	}
+}

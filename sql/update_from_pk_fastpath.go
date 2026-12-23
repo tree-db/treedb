@@ -138,19 +138,30 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 	if len(ids) == 0 {
 		return nil, false, nil
 	}
-	var sortBuf [8][]byte
-	var sorted [][]byte
-	if len(ids) <= len(sortBuf) {
-		sorted = sortBuf[:len(ids)]
-	} else {
-		sorted = make([][]byte, len(ids))
+	if len(ids) == 1 {
+		id := ids[0]
+		if len(id) == 0 {
+			return nil, false, nil
+		}
+		prevMode, hadLock := t.tx.RowLockInfo(t.table, id)
+		already := t.hasLocked(id)
+		acquired, _, _, refreshed, lErr := t.tx.LockKeyForReadCommittedRefresh(ctx, t.table, id, collections.RowLockModeUpdate, false, false)
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		if !acquired {
+			return nil, refreshed, nil
+		}
+		if !already {
+			t.record(id, prevMode, hadLock)
+		}
+		return ids, refreshed, nil
 	}
+	sorted := make([][]byte, len(ids))
 	copy(sorted, ids)
-	if len(sorted) > 1 {
-		sort.Slice(sorted, func(i, j int) bool {
-			return bytes.Compare(sorted[i], sorted[j]) < 0
-		})
-	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(sorted[i], sorted[j]) < 0
+	})
 	live := sorted[:0]
 	var prev []byte
 	for _, id := range sorted {

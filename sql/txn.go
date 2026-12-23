@@ -1794,18 +1794,17 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if stmt.From != nil {
 		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
 			ctx = withoutPreflightedChildUpdate(ctx)
-			joinRes = pf.joinRes
-			perRowOps = pf.perRowOps
-			ids = pf.matchedIDs
-			if rcLock && len(ids) > 0 {
-				var keepIdx []int
-				ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, nil, params, qOpts, true, ids, &lockTracker)
-				if err != nil {
-					return nil, err
-				}
-				perRowOps = filterPerRowOpsByIndex(perRowOps, keepIdx)
+			if !rcLock {
+				joinRes = pf.joinRes
+				perRowOps = pf.perRowOps
+				ids = pf.matchedIDs
 			}
-		} else {
+		}
+		if joinRes == nil {
+			// Under READ COMMITTED, never reuse preflighted joinRes/perRowOps
+			// captured before row locks were acquired: re-run the locked join
+			// and recompute SET ops and RETURNING FROM-row alignment from the
+			// refreshed rows.
 			var err error
 			joinRes, budget, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 			if err != nil {
@@ -2581,13 +2580,13 @@ func execUpdateInTx(
 		singleOps []compiledUpdateOp
 		perRowOps [][]compiledUpdateOp
 	)
-	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil && (stmt.From == nil || !rcLock) {
 		ctx = withoutPreflightedChildUpdate(ctx)
 		perRowOps = pf.perRowOps
 		ids = pf.matchedIDs
 		if rcLock && len(ids) > 0 {
 			var keepIdx []int
-			ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, stmt.From != nil, ids, &lockTracker)
+			ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, &lockTracker)
 			if err != nil {
 				return 0, err
 			}
@@ -2599,6 +2598,9 @@ func execUpdateInTx(
 			}
 		}
 	} else if stmt.From != nil {
+		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
+		// captured before row locks were acquired and re-evaluate under lock.
+		ctx = withoutPreflightedChildUpdate(ctx)
 		joinRes, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
@@ -2626,6 +2628,9 @@ func execUpdateInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
+				if len(pointID) == 0 {
+					return 0, nil
+				}
 				if rcLock {
 					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 					acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
@@ -2979,6 +2984,9 @@ func execDeleteInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
+				if len(pointID) == 0 {
+					return 0, nil
+				}
 				if rcLock {
 					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 					acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
@@ -3131,6 +3139,9 @@ func resolveAndLockDMLIDsInTx(
 	if pointID, ok, pErr := extractPointIDPredicateForSchema(where, params, meta.Options.RowSchema, table, dmlTargetAlias(table, alias)); pErr != nil {
 		return nil, pErr
 	} else if ok {
+		if len(pointID) == 0 {
+			return nil, nil
+		}
 		ids = [][]byte{pointID}
 		isPointPK = true
 	} else {

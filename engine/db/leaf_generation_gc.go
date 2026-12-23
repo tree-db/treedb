@@ -339,6 +339,9 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 		return outcome, false, err
 	}
 	defer recoverableRoots.Release()
+	if err := ctx.Err(); err != nil {
+		return outcome, false, fmt.Errorf("leaf generation gc: capture recoverable roots: %w", err)
+	}
 
 	snap := db.AcquireSnapshot()
 	if snap == nil {
@@ -355,6 +358,10 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 		_ = snap.Close()
 		return outcome, false, err
 	}
+	if err := ctx.Err(); err != nil {
+		_ = snap.Close()
+		return outcome, false, fmt.Errorf("leaf generation gc: acquire snapshot: %w", err)
+	}
 
 	basis, ok, err := db.captureLeafGenerationGCScanBasis(snap, opts.MaintenanceLimits)
 	if err != nil {
@@ -369,18 +376,22 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 		_ = snap.Close()
 		return outcome, true, nil
 	}
+	if err := ctx.Err(); err != nil {
+		_ = snap.Close()
+		return outcome, false, fmt.Errorf("leaf generation gc: capture scan basis: %w", err)
+	}
 
-	liveGenerations, liveFileIDs, err := collectLiveLeafGenerationIDsAndFiles(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+	liveGenerations, _, baseFileIDs, err := collectLiveLeafGenerationIDsAndBaseFiles(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
 	if err != nil {
 		_ = snap.Close()
 		return outcome, false, err
 	}
 	var recoverableLive map[uint64]struct{}
 	if recoverableRoots != nil {
-		if len(opts.ProtectedRootIDs) == 0 && len(opts.ProtectedSystemRootIDs) == 0 && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state) {
-			recoverableLive, err = recoverableRoots.leafGenerationIDsForFiles(liveFileIDs, snap.state.LeafGenerations)
+		if recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state) {
+			recoverableLive, err = recoverableRoots.leafGenerationIDsForFiles(baseFileIDs, snap.state.LeafGenerations)
 		} else {
-			recoverableLive, err = db.collectRecoverableLeafGenerationIDs(ctx, recoverableRoots, snap.state.LeafGenerations, opts.MaintenanceLimits)
+			recoverableLive, err = db.collectRecoverableLeafGenerationIDsWithVisibleBasis(ctx, recoverableRoots, snap.state, baseFileIDs, opts.MaintenanceLimits)
 		}
 		if err != nil {
 			_ = snap.Close()
@@ -395,6 +406,9 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 	}
 	snap = nil
 	releaseTeardown()
+	if err := ctx.Err(); err != nil {
+		return outcome, false, err
+	}
 
 	if opts.DryRun {
 		dryStats, stale, err := db.leafGenerationGCDryRunFromScan(basis, liveGenerations, recoverableLive, recoverableRoots)
@@ -878,11 +892,53 @@ func (db *DB) pruneDeletedLeafGenerations(lockMaintenance bool) (generationsDele
 }
 
 func (db *DB) collectRecoverableLeafGenerationIDs(ctx context.Context, roots *RecoverableRootSet, current *leafGenerationView, limits LeafGenerationMaintenanceLimits) (map[uint64]struct{}, error) {
+	return db.collectRecoverableLeafGenerationIDsWithVisibleBasis(ctx, roots, nil, nil, limits, current)
+}
+
+func (db *DB) collectRecoverableLeafGenerationIDsWithVisibleBasis(ctx context.Context, roots *RecoverableRootSet, visibleState *DBState, visibleBaseFileIDs map[uint32]struct{}, limits LeafGenerationMaintenanceLimits, fallbackCurrent ...*leafGenerationView) (map[uint64]struct{}, error) {
 	captured := roots.Roots()
 	if len(captured) == 0 {
 		return nil, ErrRecoverableRootSetStale
 	}
-	snap := roots.AcquireSnapshotForRoot(captured[0])
+	current := (*leafGenerationView)(nil)
+	if visibleState != nil {
+		current = visibleState.LeafGenerations
+	} else if len(fallbackCurrent) > 0 {
+		current = fallbackCurrent[0]
+	}
+	if visibleState == nil {
+		return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, captured, current, nil, limits, false, 0, 0)
+	}
+	var uncovered []RecoverableRoot
+	for _, root := range captured {
+		if root.UserRootPageID == visibleState.RootPageID && root.SystemRootPageID == visibleState.SystemRootPageID {
+			continue
+		}
+		uncovered = append(uncovered, root)
+	}
+	if len(uncovered) == 0 {
+		return roots.leafGenerationIDsForFiles(visibleBaseFileIDs, current)
+	}
+	return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, uncovered, current, visibleBaseFileIDs, limits, true, visibleState.RootPageID, visibleState.SystemRootPageID)
+}
+
+func (db *DB) collectRecoverableLeafGenerationIDsFromRoots(ctx context.Context, roots *RecoverableRootSet, targetRoots []RecoverableRoot, current *leafGenerationView, seedFileIDs map[uint32]struct{}, limits LeafGenerationMaintenanceLimits, skipVisible bool, skipUserRootID, skipSystemRootID uint64) (map[uint64]struct{}, error) {
+	if len(targetRoots) == 0 {
+		return roots.leafGenerationIDsForFiles(seedFileIDs, current)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	primary := targetRoots[0]
+	if skipVisible && skipSystemRootID != 0 {
+		for _, root := range targetRoots {
+			if root.SystemRootPageID != skipSystemRootID {
+				primary = root
+				break
+			}
+		}
+	}
+	snap := roots.AcquireSnapshotForRoot(primary)
 	if snap == nil {
 		return nil, ErrRecoverableRootSetStale
 	}
@@ -890,17 +946,64 @@ func (db *DB) collectRecoverableLeafGenerationIDs(ctx context.Context, roots *Re
 		_ = snap.Close()
 		return nil, err
 	}
-	protectedRootIDs := make([]uint64, 0, len(captured))
-	protectedSystemRootIDs := make([]uint64, 0, len(captured))
-	for _, root := range captured {
-		protectedRootIDs = append(protectedRootIDs, root.UserRootPageID)
-		protectedSystemRootIDs = append(protectedSystemRootIDs, root.SystemRootPageID)
+	scanOpts := maintenanceReachabilityScanOptions{
+		Collectors: maintenanceReachabilityLeafFileIDs,
 	}
-	scan, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
-		Collectors:             maintenanceReachabilityLeafFileIDs,
-		ProtectedRootIDs:       protectedRootIDs,
-		ProtectedSystemRootIDs: protectedSystemRootIDs,
-	})
+	if skipVisible {
+		// Build the exact uncovered root frontier explicitly so default root
+		// discovery never re-walks an already-covered visible user or system
+		// root while still expanding collection descriptors under each changed
+		// system root.
+		seen := make(map[uint64]struct{}, len(targetRoots)*2)
+		seenSystemRoots := make(map[uint64]struct{}, len(targetRoots))
+		explicit := make([]uint64, 0, len(targetRoots)*2)
+		addRoot := func(id uint64) {
+			if id == 0 || id == skipUserRootID || id == skipSystemRootID {
+				return
+			}
+			if _, ok := seen[id]; ok {
+				return
+			}
+			seen[id] = struct{}{}
+			explicit = append(explicit, id)
+		}
+		for _, root := range targetRoots {
+			addRoot(root.UserRootPageID)
+			sysID := root.SystemRootPageID
+			if sysID == 0 || sysID == skipSystemRootID {
+				continue
+			}
+			if _, ok := seenSystemRoots[sysID]; ok {
+				continue
+			}
+			seenSystemRoots[sysID] = struct{}{}
+			expanded, err := collectMaintenanceRootsForSystemRootWithContext(ctx, snap.idx.pager, &snap.reader, sysID)
+			if err != nil {
+				_ = snap.Close()
+				return nil, err
+			}
+			for _, mroot := range expanded {
+				addRoot(mroot.rootID)
+			}
+		}
+		if len(explicit) == 0 {
+			if closeErr := snap.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			return roots.leafGenerationIDsForFiles(seedFileIDs, current)
+		}
+		scanOpts.ExplicitRootIDs = explicit
+	} else {
+		protectedRootIDs := make([]uint64, 0, len(targetRoots))
+		protectedSystemRootIDs := make([]uint64, 0, len(targetRoots))
+		for _, root := range targetRoots {
+			protectedRootIDs = append(protectedRootIDs, root.UserRootPageID)
+			protectedSystemRootIDs = append(protectedSystemRootIDs, root.SystemRootPageID)
+		}
+		scanOpts.ProtectedRootIDs = protectedRootIDs
+		scanOpts.ProtectedSystemRootIDs = protectedSystemRootIDs
+	}
+	scan, err := db.maintenanceReachabilityScan(ctx, snap, scanOpts)
 	closeErr := snap.Close()
 	if err != nil {
 		return nil, err
@@ -908,7 +1011,22 @@ func (db *DB) collectRecoverableLeafGenerationIDs(ctx context.Context, roots *Re
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	return roots.leafGenerationIDsForFiles(scan.leafFileIDs, current)
+	fileIDs := scan.leafFileIDs
+	if len(seedFileIDs) > 0 {
+		merged := make(map[uint32]struct{}, len(seedFileIDs)+len(scan.leafFileIDs))
+		for fileID := range seedFileIDs {
+			if fileID != 0 {
+				merged[fileID] = struct{}{}
+			}
+		}
+		for fileID := range scan.leafFileIDs {
+			if fileID != 0 {
+				merged[fileID] = struct{}{}
+			}
+		}
+		fileIDs = merged
+	}
+	return roots.leafGenerationIDsForFiles(fileIDs, current)
 }
 
 func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, filePaths map[uint32]string, currentLeafLogRawFileIDs map[uint32]struct{}, currentInventoryComplete bool, liveGenerations, recoverableGenerations map[uint64]struct{}, currentCommitSeq uint64, dryRun bool) leafGenerationGCDecision {
@@ -1193,9 +1311,14 @@ func collectLiveLeafGenerationIDs(ctx context.Context, snap *Snapshot, protected
 }
 
 func collectLiveLeafGenerationIDsAndFiles(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (map[uint64]struct{}, map[uint32]struct{}, error) {
+	live, files, _, err := collectLiveLeafGenerationIDsAndBaseFiles(ctx, snap, protectedRootIDs, protectedSystemRootIDs)
+	return live, files, err
+}
+
+func collectLiveLeafGenerationIDsAndBaseFiles(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (map[uint64]struct{}, map[uint32]struct{}, map[uint32]struct{}, error) {
 	live := make(map[uint64]struct{})
 	if snap == nil || snap.db == nil || snap.state == nil || snap.state.LeafGenerations == nil || snap.idx == nil || snap.idx.pager == nil {
-		return live, nil, nil
+		return live, nil, nil, nil
 	}
 	// GC deletion must not trust cached subtree/live reachability. Walk only
 	// internal index pages (zero leaf_vlog reads/decryptions) so the unlocked
@@ -1208,7 +1331,7 @@ func collectLiveLeafGenerationIDsAndFiles(ctx context.Context, snap *Snapshot, p
 		DisableLeafSubtreeCache: true,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	view := snap.state.LeafGenerations
 	unresolved := make(map[uint32]struct{}, len(scan.leafFileIDs))
@@ -1236,10 +1359,10 @@ func collectLiveLeafGenerationIDsAndFiles(ctx context.Context, snap *Snapshot, p
 	}
 	if len(unresolved) > 0 {
 		for fileID := range unresolved {
-			return nil, nil, fmt.Errorf("leaf generation gc: missing generation for live leaf file %d", fileID)
+			return nil, nil, nil, fmt.Errorf("leaf generation gc: missing generation for live leaf file %d", fileID)
 		}
 	}
-	return live, scan.leafFileIDs, nil
+	return live, scan.leafFileIDs, scan.baseLeafFileIDs, nil
 }
 
 func (db *DB) leafGenerationFilePaths(manifest *leafGenerationManifest) map[uint32]string {

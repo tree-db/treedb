@@ -1058,6 +1058,7 @@ func (it *Iterator) stepForward() {
 
 func (it *Iterator) stepBackward() {
 	levelsPopped := 0
+outer:
 	for len(it.stack) > 0 {
 		idx := len(it.stack) - 1
 		top := &it.stack[idx]
@@ -1145,7 +1146,7 @@ func (it *Iterator) stepBackward() {
 					return
 				}
 				if it.shouldSkipLeafRef(childRef) {
-					break
+					continue outer
 				}
 				currRef = childRef
 			}

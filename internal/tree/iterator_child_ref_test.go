@@ -216,3 +216,141 @@ func TestIteratorSkipKnownInlineOnlyOuterLeaves(t *testing.T) {
 		t.Fatalf("default pooled iterator gotKeys=%v want 5 keys", gotKeys)
 	}
 }
+
+func TestIteratorSkipKnownInlineOnlyOuterLeaves_MultiLevelSubtree(t *testing.T) {
+	p, err := pager.Open(t.TempDir()+"/index.db", 1<<16)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	buildLeaf := func(key, val []byte, ptr page.ValuePtr, isPtr bool) []byte {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{LeafColumnar: true, LeafPrefixCompression: true})
+		b.SetPageID(100)
+		flags := byte(node.FlagInline)
+		if isPtr {
+			flags = node.FlagPointer
+			val = nil
+		}
+		if err := b.AddLeafEntry(key, val, flags, ptr); err != nil {
+			t.Fatalf("AddLeafEntry: %v", err)
+		}
+		b.Finish()
+		return buf
+	}
+
+	writeInternal := func(entries []struct {
+		key string
+		ref page.ChildRef
+	}) uint64 {
+		id, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc: %v", err)
+		}
+		buf := make([]byte, page.PageSize)
+		ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{})
+		ib.SetPageID(id)
+		for _, e := range entries {
+			if err := ib.AddInternalChildRef([]byte(e.key), e.ref); err != nil {
+				t.Fatalf("AddInternalChildRef(%s): %v", e.key, err)
+			}
+		}
+		ib.Finish()
+		if err := p.Write(id, buf); err != nil {
+			t.Fatalf("p.Write: %v", err)
+		}
+		return id
+	}
+
+	ptrA := page.LeafLogPtr{FileID: 1, Offset: 100, RecordLengthHint: 128, SubIndex: 0} // pointer-bearing (a)
+	ptrB := page.LeafLogPtr{FileID: 1, Offset: 200, RecordLengthHint: 128, SubIndex: 1}.WithKnownNoValuePtrs(true)
+	ptrC := page.LeafLogPtr{FileID: 1, Offset: 300, RecordLengthHint: 128, SubIndex: 2}.WithKnownNoValuePtrs(true)
+	ptrD := page.LeafLogPtr{FileID: 1, Offset: 400, RecordLengthHint: 128, SubIndex: 3} // pointer-bearing (d)
+
+	vptrA := page.ValuePtr{FileID: page.ValueLogFileID(2), Offset: 64, Length: 64}
+	vptrD := page.ValuePtr{FileID: page.ValueLogFileID(2), Offset: 128, Length: 64}
+
+	reader := &stubSkipLeafLogReader{
+		pages: map[page.LeafLogPtr][]byte{
+			ptrA:                             buildLeaf([]byte("a"), nil, vptrA, true),
+			ptrB.WithKnownNoValuePtrs(false): buildLeaf([]byte("b"), []byte("inline-b"), page.ValuePtr{}, false),
+			ptrC.WithKnownNoValuePtrs(false): buildLeaf([]byte("c"), []byte("inline-c"), page.ValuePtr{}, false),
+			ptrD:                             buildLeaf([]byte("d"), nil, vptrD, true),
+		},
+		reads: make(map[page.LeafLogPtr]int),
+	}
+
+	// Left subtree has pointer leaf "a" followed by flagged rightmost leaf "b".
+	// Right subtree has flagged leftmost leaf "c" followed by pointer leaf "d".
+	leftID := writeInternal([]struct {
+		key string
+		ref page.ChildRef
+	}{
+		{"a", page.LeafLogChildRef(ptrA)},
+		{"b", page.LeafLogChildRef(ptrB)},
+	})
+	rightID := writeInternal([]struct {
+		key string
+		ref page.ChildRef
+	}{
+		{"c", page.LeafLogChildRef(ptrC)},
+		{"d", page.LeafLogChildRef(ptrD)},
+	})
+	rootID := writeInternal([]struct {
+		key string
+		ref page.ChildRef
+	}{
+		{"a", page.PageChildRef(leftID)},
+		{"c", page.PageChildRef(rightID)},
+	})
+
+	tr := New(p, reader, rootID)
+
+	// Reverse: descending into leftID hits flagged rightmost leaf "b" first;
+	// must keep leftID on stack and still visit pointer leaf "a".
+	rev := tr.ReverseIteratorWithOptions(nil, nil, IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	var revKeys []string
+	for ; rev.Valid(); rev.Next() {
+		revKeys = append(revKeys, string(rev.UnsafeKey()))
+	}
+	if err := rev.Error(); err != nil {
+		t.Fatalf("reverse error: %v", err)
+	}
+	_ = rev.Close()
+	if len(revKeys) != 2 || revKeys[0] != "d" || revKeys[1] != "a" {
+		t.Fatalf("reverse gotKeys=%v want [d a]", revKeys)
+	}
+	for _, skipped := range []page.LeafLogPtr{ptrB, ptrC} {
+		if n := reader.reads[skipped.WithKnownNoValuePtrs(false)]; n != 0 {
+			t.Fatalf("reverse read skipped inline leaf %+v %d times", skipped, n)
+		}
+	}
+
+	// Forward: descending into rightID hits flagged leftmost leaf "c" first;
+	// must keep rightID on stack and still visit pointer leaf "d".
+	clear(reader.reads)
+	fwd := tr.IteratorWithOptions(nil, nil, IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	var fwdKeys []string
+	for ; fwd.Valid(); fwd.Next() {
+		fwdKeys = append(fwdKeys, string(fwd.UnsafeKey()))
+	}
+	if err := fwd.Error(); err != nil {
+		t.Fatalf("forward error: %v", err)
+	}
+	_ = fwd.Close()
+	if len(fwdKeys) != 2 || fwdKeys[0] != "a" || fwdKeys[1] != "d" {
+		t.Fatalf("forward gotKeys=%v want [a d]", fwdKeys)
+	}
+	for _, skipped := range []page.LeafLogPtr{ptrB, ptrC} {
+		if n := reader.reads[skipped.WithKnownNoValuePtrs(false)]; n != 0 {
+			t.Fatalf("forward read skipped inline leaf %+v %d times", skipped, n)
+		}
+	}
+}

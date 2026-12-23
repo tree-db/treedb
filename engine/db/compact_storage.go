@@ -327,6 +327,8 @@ type CompactStorageDebt struct {
 	LeafPackBytes                  int64 `json:"leaf_pack_bytes"`
 	LeafGCGenerations              int   `json:"leaf_gc_generations"`
 	LeafGCBytes                    int64 `json:"leaf_gc_bytes"`
+	LeafGenerationStatsKnown       bool  `json:"leaf_generation_stats_known,omitempty"`
+	LeafSealedGenerations          int   `json:"leaf_sealed_generations,omitempty"`
 	ZeroByteValueLogFiles          int   `json:"zero_byte_value_log_files"`
 	RemoteImmutableSkippedSegments int   `json:"remote_immutable_skipped_segments,omitempty"`
 	RemoteImmutableSkippedBytes    int64 `json:"remote_immutable_skipped_bytes,omitempty"`

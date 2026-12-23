@@ -405,46 +405,106 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 		return outcome, false, fmt.Errorf("leaf generation gc: capture scan basis: %w", err)
 	}
 
-	session := db.leafGenerationResumeSession()
-	liveGenerations, _, baseFileIDs, visitedPages, savedSubtrees, err := collectLiveLeafGenerationIDsAndBaseFilesWithBudget(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, session, opts.scanPageBudget)
-	if err != nil {
-		if savedSubtrees > 0 && errors.Is(err, ErrLeafGenerationScanIncomplete) {
-			outcome.stats.PartialProgress = true
-		}
-		_ = snap.Close()
-		return outcome, false, err
+	ledger := db.leafGenerationLedger()
+	var (
+		ledgerBasis       leafGenerationLedgerBasis
+		haveLedgerBasis   bool
+		ledgerFastPath    bool
+		liveGenerations   map[uint64]struct{}
+		recoverableLive   map[uint64]struct{}
+		baseFileIDs       map[uint32]struct{}
+		visitedPages      uint64
+		savedSubtrees     int
+		hasProtectedRoots = len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0
+	)
+	if ledger != nil {
+		ledgerBasis, haveLedgerBasis = captureLeafGenerationLedgerBasis(snap, basis.manifest)
 	}
-	var recoverableLive map[uint64]struct{}
-	if recoverableRoots != nil {
-		if recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state) {
-			recoverableLive, err = recoverableRoots.leafGenerationIDsForFiles(baseFileIDs, snap.state.LeafGenerations)
-		} else {
-			remainingBudget := 0
-			if opts.scanPageBudget > 0 {
-				if visitedPages >= uint64(opts.scanPageBudget) {
-					if savedSubtrees > 0 {
-						outcome.stats.PartialProgress = true
-					}
-					_ = snap.Close()
-					return outcome, false, makeLeafGenerationScanBudgetError(savedSubtrees, 0, opts.scanPageBudget, nil)
+	if haveLedgerBasis && recoverableRoots != nil {
+		allMatchVisible := recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state)
+		var minRecSeq uint64
+		if !allMatchVisible {
+			for _, r := range recoverableRoots.Roots() {
+				if r.CommitSeq == 0 {
+					minRecSeq = 0
+					break
 				}
-				remainingBudget = opts.scanPageBudget - int(visitedPages)
+				if minRecSeq == 0 || r.CommitSeq < minRecSeq {
+					minRecSeq = r.CommitSeq
+				}
 			}
-			var recSaved int
-			recoverableLive, recSaved, err = db.collectRecoverableLeafGenerationIDsWithVisibleBasisBudget(ctx, recoverableRoots, snap.state, baseFileIDs, opts.MaintenanceLimits, session, remainingBudget)
-			savedSubtrees += recSaved
+		}
+		if lg, rec, ok := ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, snap.state.LeafGenerations, minRecSeq, allMatchVisible, opts.DryRun); ok {
+			liveGenerations = lg
+			recoverableLive = rec
+			ledgerFastPath = true
+			if hasProtectedRoots {
+				protLive, protErr := db.collectProtectedOnlyLeafGenerationIDs(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+				if protErr != nil {
+					_ = snap.Close()
+					return outcome, false, protErr
+				}
+				for genID := range protLive {
+					liveGenerations[genID] = struct{}{}
+					recoverableLive[genID] = struct{}{}
+				}
+			}
+		}
+	}
+	if !ledgerFastPath {
+		session := db.leafGenerationResumeSession()
+		if haveLedgerBasis && !hasProtectedRoots && opts.scanPageBudget == 0 {
+			// Single L5 scan seeds both live generation totals and the ledger so
+			// subsequent GC and Plan calls resolve on the O(generations) fast path.
+			var seededTotals map[uint64]leafGenerationLiveTotals
+			liveGenerations, baseFileIDs, seededTotals, visitedPages, savedSubtrees, err = collectLiveLeafGenerationIDsBaseFilesAndTotals(ctx, snap, session)
+			if err == nil && ledger != nil && seededTotals != nil {
+				ledger.seed(ledgerBasis, seededTotals)
+				if !db.readOnly {
+					db.persistLeafGenerationLedger()
+				}
+			}
+		} else {
+			liveGenerations, _, baseFileIDs, visitedPages, savedSubtrees, err = collectLiveLeafGenerationIDsAndBaseFilesWithBudget(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, session, opts.scanPageBudget)
 		}
 		if err != nil {
-			var partial bool
-			err, partial = classifyLeafGenerationGCScanError(savedSubtrees, opts.scanPageBudget, err)
-			if partial {
+			if savedSubtrees > 0 && errors.Is(err, ErrLeafGenerationScanIncomplete) {
 				outcome.stats.PartialProgress = true
 			}
 			_ = snap.Close()
-			if (opts.DryRun || opts.maxStaleRetries > 0) && compactStorageOnlyStaleRootError(err) {
-				return outcome, true, nil
-			}
 			return outcome, false, err
+		}
+		if recoverableRoots != nil {
+			if recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state) {
+				recoverableLive, err = recoverableRoots.leafGenerationIDsForFiles(baseFileIDs, snap.state.LeafGenerations)
+			} else {
+				remainingBudget := 0
+				if opts.scanPageBudget > 0 {
+					if visitedPages >= uint64(opts.scanPageBudget) {
+						if savedSubtrees > 0 {
+							outcome.stats.PartialProgress = true
+						}
+						_ = snap.Close()
+						return outcome, false, makeLeafGenerationScanBudgetError(savedSubtrees, 0, opts.scanPageBudget, nil)
+					}
+					remainingBudget = opts.scanPageBudget - int(visitedPages)
+				}
+				var recSaved int
+				recoverableLive, recSaved, err = db.collectRecoverableLeafGenerationIDsWithVisibleBasisBudget(ctx, recoverableRoots, snap.state, baseFileIDs, opts.MaintenanceLimits, session, remainingBudget)
+				savedSubtrees += recSaved
+			}
+			if err != nil {
+				var partial bool
+				err, partial = classifyLeafGenerationGCScanError(savedSubtrees, opts.scanPageBudget, err)
+				if partial {
+					outcome.stats.PartialProgress = true
+				}
+				_ = snap.Close()
+				if (opts.DryRun || opts.maxStaleRetries > 0) && compactStorageOnlyStaleRootError(err) {
+					return outcome, true, nil
+				}
+				return outcome, false, err
+			}
 		}
 	}
 	if err := snap.Close(); err != nil {
@@ -543,6 +603,7 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 		if err := db.flushDeferredLeafGenerationManifestLocked(); err != nil {
 			return stats, false, err
 		}
+		db.syncLeafGenerationLedgerManifestRevision()
 		if detachSealedCurrentWriters && db.leafPageLog != nil {
 			db.mu.RLock()
 			hasDetachDebt := manifestHasSealedOrRetiringLeafFiles(db.leafGenerationManifest)
@@ -1747,6 +1808,7 @@ func (db *DB) publishLeafGenerationState(refreshValueLogSet bool) error {
 	}
 	db.state.Store(newState)
 	db.publishSnapshotView(db.idx.Load(), newState, db.valueLogManager, nil)
+	db.advanceLeafGenerationLedgerManifestPublish(oldState, newState, db.leafGenerationManifest)
 	if oldState.ValueLogSet != nil && db.valueLogManager != nil {
 		return db.valueLogManager.Release(oldState.ValueLogSet)
 	}

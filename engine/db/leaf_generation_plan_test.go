@@ -675,6 +675,7 @@ func TestLeafGenerationPlan_UsesPhysicalFileSizeWhenCachedSizeIsStale(t *testing
 
 func TestLeafGenerationPlan_CachesLiveStatsPerPublishedState(t *testing.T) {
 	db, leafLog := openLeafGenerationGCTestDB(t)
+	disableLeafGenerationLedgerForTest(t, db)
 	counter := withLeafGenerationLiveScanCounter(t)
 
 	writeLeafGenerationKeys(t, db, "k", 64, 'a')
@@ -823,6 +824,7 @@ func TestLeafGenerationProtectedRootsHashCanonicalizesOrderAndKeepsRootKindsDist
 
 func TestLeafGenerationPlan_ReusesCachedSubtreesAcrossRootChanges(t *testing.T) {
 	db, _ := openLeafGenerationGCTestDB(t)
+	disableLeafGenerationLedgerForTest(t, db)
 	counter := withLeafGenerationSubtreeCacheMissCounter(t)
 
 	writeLeafGenerationKeys(t, db, "k", 4096, 'a')
@@ -863,6 +865,7 @@ func TestLeafGenerationPlan_ReusesCachedSubtreesAcrossRootChanges(t *testing.T) 
 
 func TestLeafGenerationPlan_InvalidatesLiveStatsCacheWhenLeafGenerationViewChanges(t *testing.T) {
 	db, _ := openLeafGenerationGCTestDB(t)
+	disableLeafGenerationLedgerForTest(t, db)
 	writeLeafGenerationKeys(t, db, "k", 64, 'a')
 
 	counter := withLeafGenerationLiveScanCounter(t)

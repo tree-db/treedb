@@ -301,6 +301,7 @@ func (b *serialLeafBatcher) flush(z *Zipper, metrics *adaptive.Metrics, rawLeave
 	for _, ref := range refs {
 		recordZipperLeafLogPageRecordHintWrite(metrics, ref)
 		if rawLeaves != nil && ref.Kind == page.ChildRefLeafLog {
+			rawLeaves.addedPtrs = append(rawLeaves.addedPtrs, ref.Log)
 			if err := checkedRawCount(&rawLeaves.next, ref.Log.ValueLogFileID(), 1); err != nil {
 				return nil, err
 			}
@@ -334,12 +335,14 @@ func recordRawLeafReplacement(raw *rawLeafEvidence, old, next page.ChildRef, spl
 		return err
 	}
 	if next.Kind == page.ChildRefLeafLog && !isSerialDeferredLeafRef(next) {
+		raw.addedPtrs = append(raw.addedPtrs, next.Log)
 		if err := checkedRawCount(&raw.next, next.Log.ValueLogFileID(), 1); err != nil {
 			return err
 		}
 	}
 	for _, s := range splits {
 		if s.Ref.Kind == page.ChildRefLeafLog && !isSerialDeferredLeafRef(s.Ref) {
+			raw.addedPtrs = append(raw.addedPtrs, s.Ref.Log)
 			if err := checkedRawCount(&raw.next, s.Ref.Log.ValueLogFileID(), 1); err != nil {
 				return err
 			}

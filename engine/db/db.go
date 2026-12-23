@@ -4548,6 +4548,10 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 			cleanupFailed(err)
 		}
 	}
+	if !db.readOnly && !db.publicationPoisoned.Load() {
+		db.persistLeafGenerationLedger()
+	}
+	db.detachLeafGenerationLedger()
 	if err := db.valueLogRefTracker.close(); err != nil {
 		db.retainOriginalCleanupError(err)
 		cleanupFailed(err)
@@ -5693,6 +5697,7 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 	if post.vlogRefDelta != nil {
 		defer releaseValueLogRefDelta(post.vlogRefDelta)
 	}
+	db.advanceLeafGenerationLedgerAfterCommit(post)
 	if db.valueLogRefTracker != nil && !post.vlogRefTrackerAdvanced {
 		if post.vlogRefDelta != nil {
 			if err := db.valueLogRefTracker.applyDelta(post.commitSeq, post.vlogRefIndexID, post.vlogRefDelta); err != nil {
@@ -5822,6 +5827,7 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 			db.reportError(pendingErr)
 		}
 	}
+	db.syncLeafGenerationLedgerManifestRevision()
 
 	if db.adaptive != nil {
 		db.adaptive.RecordCommit(post.metrics)

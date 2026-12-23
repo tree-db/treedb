@@ -105,17 +105,21 @@ func runLookupValueLogRefAtKeyHook() {
 }
 
 type valueLogRefDelta struct {
-	inline                          [16]valueLogRefDeltaEntry
-	inlineN                         int
-	changes                         map[uint32]int64
-	positives                       map[uint32]int64
-	requiresCandidateProjection     bool
-	allowEmptyDependencyReuse       bool
-	outerLeafDependencyReuse        bool
-	ordinaryRawProducer             bool
-	rawChanges                      *valueLogRefDelta
-	rawExact                        bool
-	rawIndexID, rawInput, rawOutput uint64
+	inline                                      [16]valueLogRefDeltaEntry
+	inlineN                                     int
+	changes                                     map[uint32]int64
+	positives                                   map[uint32]int64
+	requiresCandidateProjection                 bool
+	allowEmptyDependencyReuse                   bool
+	outerLeafDependencyReuse                    bool
+	ordinaryRawProducer                         bool
+	rawChanges                                  *valueLogRefDelta
+	rawExact                                    bool
+	rawIndexID, rawInput, rawOutput             uint64
+	leafPtrsExact                               bool
+	leafRawIndexID, leafRawInput, leafRawOutput uint64
+	leafAddedPtrs                               []page.LeafLogPtr
+	leafRetiredPtrs                             []page.LeafLogPtr
 }
 
 const valueLogRefDeltaPromotedMapInitCap = 128
@@ -162,6 +166,20 @@ func (d *valueLogRefDelta) resetForReuse() {
 	}
 	d.rawExact = false
 	d.rawIndexID, d.rawInput, d.rawOutput = 0, 0, 0
+	d.leafPtrsExact = false
+	d.leafRawIndexID, d.leafRawInput, d.leafRawOutput = 0, 0, 0
+	if cap(d.leafAddedPtrs) > valueLogRefDeltaPoolMaxRetainedEntries {
+		d.leafAddedPtrs = nil
+	} else {
+		clear(d.leafAddedPtrs)
+		d.leafAddedPtrs = d.leafAddedPtrs[:0]
+	}
+	if cap(d.leafRetiredPtrs) > valueLogRefDeltaPoolMaxRetainedEntries {
+		d.leafRetiredPtrs = nil
+	} else {
+		clear(d.leafRetiredPtrs)
+		d.leafRetiredPtrs = d.leafRetiredPtrs[:0]
+	}
 	d.requiresCandidateProjection = false
 	d.allowEmptyDependencyReuse = false
 	d.outerLeafDependencyReuse = false
@@ -1065,6 +1083,12 @@ func (db *DB) buildValueLogRefDeltaForApply(idx *indexGen, rootID, newRoot, base
 			delta.rawIndexID, delta.rawInput, delta.rawOutput = idx.id, rootID, newRoot
 		} else {
 			releaseValueLogRefDelta(raw)
+		}
+		if added, retired, ptrsExact := idx.zipper.RawLeafReferencePtrs(result, rootID, newRoot); ptrsExact {
+			delta.leafPtrsExact = true
+			delta.leafRawIndexID, delta.leafRawInput, delta.leafRawOutput = idx.id, rootID, newRoot
+			delta.leafAddedPtrs = append(delta.leafAddedPtrs[:0], added...)
+			delta.leafRetiredPtrs = append(delta.leafRetiredPtrs[:0], retired...)
 		}
 	}
 	return delta, err

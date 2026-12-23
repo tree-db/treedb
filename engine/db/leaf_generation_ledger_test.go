@@ -534,6 +534,48 @@ func TestLeafGenerationLedger_RejectsMismatchedHeaderOnLoad(t *testing.T) {
 	assertPlanMatchesFreshScan(t, db, "clean-reload", 0)
 }
 
+func TestLeafGenerationLedger_ClearsGroupedCacheOnInvalidateAndSeed(t *testing.T) {
+	l := newLeafGenerationLedger()
+	key := groupedRecordKey{fileID: 123, start: 4096}
+	info := leafGenerationGroupedFrameInfo{recordLen: 8192, expectedLen: 8188, k: 2, rawLen: 4096, offsets: []uint32{0, 2048, 4096}}
+
+	l.grouped.store(key, info)
+	if got := l.grouped.len(); got != 1 {
+		t.Fatalf("grouped cache len before invalidate=%d, want 1", got)
+	}
+	l.invalidate()
+	if got := l.grouped.len(); got != 0 {
+		t.Fatalf("grouped cache len after invalidate=%d, want 0", got)
+	}
+
+	l.grouped.store(key, info)
+	if got := l.grouped.len(); got != 1 {
+		t.Fatalf("grouped cache len before seed=%d, want 1", got)
+	}
+	basis := leafGenerationLedgerBasis{
+		commitSeq:   10,
+		incarnation: testLeafGenIncarnation(),
+	}
+	l.seed(basis, map[uint64]leafGenerationLiveTotals{1: {LivePages: 1, LiveBytes: 4096}})
+	if got := l.grouped.len(); got != 0 {
+		t.Fatalf("grouped cache len after seed=%d, want 0", got)
+	}
+
+	// Verify monotonic version advances on drainStagedBeforeLocked so a
+	// concurrent drain during persist cannot have l.dirty cleared.
+	l.mu.Lock()
+	l.dirty = false
+	vBefore := l.version
+	l.stageRetirementLocked(9, 1, 1, 4096)
+	l.drainStagedBeforeLocked(10)
+	vAfter := l.version
+	dirtyAfter := l.dirty
+	l.mu.Unlock()
+	if vAfter <= vBefore || !dirtyAfter {
+		t.Fatalf("expected drainStagedBeforeLocked to bump version (%d->%d) and set dirty=%t", vBefore, vAfter, dirtyAfter)
+	}
+}
+
 func BenchmarkLeafGenerationPlan_100KOuterLeaves_LedgerVsScan(b *testing.B) {
 	// Target outer leaves can be overridden for fast smoke runs via env.
 	targetLeaves := 100_000

@@ -1413,6 +1413,15 @@ func (cache *leafGenerationGroupedFrameScanCache) len() int {
 	return len(cache.frames)
 }
 
+func (cache *leafGenerationGroupedFrameScanCache) clear() {
+	if cache == nil {
+		return
+	}
+	clear(cache.frames)
+	cache.order = cache.order[:0]
+	cache.next = 0
+}
+
 func (info leafGenerationGroupedFrameInfo) liveByteContribution(subIndex uint16) (uint32, bool) {
 	if info.k <= 1 {
 		if info.recordLen == 0 {

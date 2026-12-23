@@ -119,6 +119,7 @@ type leafGenerationLedger struct {
 	mu                         sync.RWMutex
 	valid                      bool
 	dirty                      bool
+	version                    uint64
 	loadAttempted              bool
 	basis                      leafGenerationLedgerBasis
 	minTrackedHistoryCommitSeq uint64
@@ -277,8 +278,21 @@ func (l *leafGenerationLedger) ensureLoaded(db *DB, expected leafGenerationLedge
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.totals = totals
 	l.staged = staged
+	l.grouped.clear()
 	l.valid = true
 	l.dirty = false
+	l.version++
+}
+
+func (l *leafGenerationLedger) resetInvalidLocked() {
+	l.valid = false
+	l.dirty = false
+	l.basis = leafGenerationLedgerBasis{}
+	l.minTrackedHistoryCommitSeq = 0
+	clear(l.totals)
+	l.staged = l.staged[:0]
+	l.grouped.clear()
+	l.version++
 }
 
 func (l *leafGenerationLedger) invalidate() {
@@ -286,12 +300,7 @@ func (l *leafGenerationLedger) invalidate() {
 		return
 	}
 	l.mu.Lock()
-	l.valid = false
-	l.dirty = false
-	l.basis = leafGenerationLedgerBasis{}
-	l.minTrackedHistoryCommitSeq = 0
-	clear(l.totals)
-	l.staged = l.staged[:0]
+	l.resetInvalidLocked()
 	l.mu.Unlock()
 }
 
@@ -324,6 +333,8 @@ func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[
 	l.minTrackedHistoryCommitSeq = basis.commitSeq
 	l.totals = clean
 	l.staged = l.staged[:0]
+	l.grouped.clear()
+	l.version++
 	l.mu.Unlock()
 }
 
@@ -422,6 +433,7 @@ func (l *leafGenerationLedger) drainStagedBeforeLocked(oldestRecoverable uint64)
 	}
 	if changed {
 		l.dirty = true
+		l.version++
 	}
 }
 
@@ -609,7 +621,22 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	if !valid {
 		return
 	}
-	state := db.state.Load()
+	var (
+		state     *DBState
+		pinnedSet *valuelog.Set
+		vlogMgr   *valuelog.Manager
+	)
+	db.mu.RLock()
+	state = db.state.Load()
+	vlogMgr = db.valueLogManager
+	if state != nil && state.ValueLogSet != nil && vlogMgr != nil {
+		vlogMgr.Acquire(state.ValueLogSet)
+		pinnedSet = state.ValueLogSet
+	}
+	db.mu.RUnlock()
+	if pinnedSet != nil {
+		defer func() { _ = vlogMgr.Release(pinnedSet) }()
+	}
 	if state == nil || state.CommitSeq != post.commitSeq || post.oldState == nil {
 		l.invalidate()
 		return
@@ -631,10 +658,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 			l.basis = nextBasis
 			return
 		}
-		l.valid = false
-		l.dirty = false
-		clear(l.totals)
-		l.staged = l.staged[:0]
+		l.resetInvalidLocked()
 		return
 	}
 	if nextBasis.commitSeq != l.basis.commitSeq+1 ||
@@ -642,10 +666,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		post.oldState.CommitSeq != l.basis.commitSeq ||
 		post.oldState.RootPageID != l.basis.userRootPageID ||
 		post.oldState.SystemRootPageID != l.basis.systemRootPageID {
-		l.valid = false
-		l.dirty = false
-		clear(l.totals)
-		l.staged = l.staged[:0]
+		l.resetInvalidLocked()
 		return
 	}
 	// No-op root transition: preserve totals and advance basis.
@@ -653,6 +674,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		nextBasis.systemRootPageID == l.basis.systemRootPageID {
 		l.basis = nextBasis
 		l.dirty = true
+		l.version++
 		return
 	}
 	// Fail closed on unenumerated whole-root drops, cold root replacements,
@@ -664,10 +686,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		delta.leafRawInput != post.oldState.RootPageID ||
 		delta.leafRawOutput != nextBasis.userRootPageID ||
 		nextBasis.systemRootPageID != post.oldState.SystemRootPageID {
-		l.valid = false
-		l.dirty = false
-		clear(l.totals)
-		l.staged = l.staged[:0]
+		l.resetInvalidLocked()
 		return
 	}
 	netAdded, netRetired := cancelMatchingLeafLogPtrs(delta.leafAddedPtrs, delta.leafRetiredPtrs)
@@ -682,10 +701,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		for _, ptr := range netAdded {
 			genID, b, resolveOK := l.resolvePtrForDeltaLocked(db, state, ptr)
 			if !resolveOK {
-				l.valid = false
-				l.dirty = false
-				clear(l.totals)
-				l.staged = l.staged[:0]
+				l.resetInvalidLocked()
 				return
 			}
 			d := addByGen[genID]
@@ -705,10 +721,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 			}
 			genID, b, resolveOK := l.resolvePtrForDeltaLocked(db, resolveState, ptr)
 			if !resolveOK {
-				l.valid = false
-				l.dirty = false
-				clear(l.totals)
-				l.staged = l.staged[:0]
+				l.resetInvalidLocked()
 				return
 			}
 			d := retByGen[genID]
@@ -732,10 +745,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	for genID, d := range retByGen {
 		cur := l.totals[genID]
 		if int64(cur.LivePages) < d.pages || cur.LiveBytes < d.bytes {
-			l.valid = false
-			l.dirty = false
-			clear(l.totals)
-			l.staged = l.staged[:0]
+			l.resetInvalidLocked()
 			return
 		}
 		cur.LivePages -= int(d.pages)
@@ -749,6 +759,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	}
 	l.basis = nextBasis
 	l.dirty = true
+	l.version++
 }
 
 func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBState, manifest *leafGenerationManifest) {
@@ -773,12 +784,10 @@ func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBS
 		l.basis.leafGenerationStateVersion = newState.LeafGenerationStateVersion
 		l.basis.manifestRevision = manifestRev
 		l.dirty = true
+		l.version++
 		return
 	}
-	l.valid = false
-	l.dirty = false
-	clear(l.totals)
-	l.staged = l.staged[:0]
+	l.resetInvalidLocked()
 }
 
 func (db *DB) syncLeafGenerationLedgerManifestRevision() {
@@ -806,6 +815,7 @@ func (db *DB) syncLeafGenerationLedgerManifestRevision() {
 		if l.basis.manifestRevision != manifestRev {
 			l.basis.manifestRevision = manifestRev
 			l.dirty = true
+			l.version++
 		}
 	}
 }
@@ -832,6 +842,7 @@ func (db *DB) persistLeafGenerationLedger() {
 		return
 	}
 	basis := l.basis
+	snapVersion := l.version
 	minTracked := l.minTrackedHistoryCommitSeq
 	totals := cloneLeafGenerationLiveTotalsMap(l.totals)
 	staged := append([]leafGenerationLedgerStagedRetirement(nil), l.staged...)
@@ -846,7 +857,7 @@ func (db *DB) persistLeafGenerationLedger() {
 		return
 	}
 	l.mu.Lock()
-	if l.valid && l.basis.matchesPersisted(basis) {
+	if l.valid && l.version == snapVersion && l.basis.matchesPersisted(basis) {
 		l.dirty = false
 	}
 	l.mu.Unlock()

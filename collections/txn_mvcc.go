@@ -416,6 +416,7 @@ type Transaction struct {
 	closed             bool
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
+	testCommitWriteErr error
 	inFlightSlot       txnInFlightSlot
 }
 
@@ -1860,7 +1861,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	recorded := false
 	published := true
 	var err error
-	if m.nativeJSON != nil {
+	if tx.testCommitWriteErr != nil {
+		published, err = false, tx.testCommitWriteErr
+	} else if m.nativeJSON != nil {
 		if replayIntent != nil {
 			err = backenddb.ErrNativeSemanticUnsupported
 		} else {

@@ -1142,14 +1142,16 @@ func TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions(t *testing.T) {
 }
 
 // TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel verifies that
-// when a mutating transaction has a nonzero ELR dependency ticket and the wait
-// context is canceled while the ticket is still stalled, ErrCommitAmbiguous and
-// CommitPublicationAccepted errors are preserved instead of masked by
-// context.Canceled, and repeated canceled waits do not leak goroutines.
+// when a mutating Transaction.Commit has a nonzero ELR dependency ticket and
+// the wait context is canceled while the ticket is still stalled,
+// ErrCommitAmbiguous and CommitPublicationAccepted errors are preserved instead
+// of masked by context.Canceled, and repeated canceled waits do not leak
+// goroutines.
 func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) {
 	const colName = "elr_ambiguous_cancel"
 	pubDB, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
 	elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+	elrMustSeedBalance(t, mgr, colName, "acct-2", 200)
 
 	ctx := context.Background()
 	syncEntered := make(chan struct{})
@@ -1208,59 +1210,72 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 	ambiguousErr := fmt.Errorf("wal publish: %w: %w", ErrCommitAmbiguous, cause)
 	acceptedErr := &txnCommittedCleanupError{err: cause}
 	cases := []struct {
-		name      string
-		commitErr error
-		wantOrig  bool
+		name         string
+		commitErr    error
+		wantOrig     bool
+		wantAmbig    bool
+		wantAccepted bool
 	}{
-		{name: "err_commit_ambiguous", commitErr: ambiguousErr, wantOrig: true},
-		{name: "commit_publication_accepted", commitErr: acceptedErr, wantOrig: true},
+		{name: "err_commit_ambiguous", commitErr: ambiguousErr, wantOrig: true, wantAmbig: true},
+		{name: "commit_publication_accepted", commitErr: acceptedErr, wantOrig: true, wantAccepted: true},
 		{name: "err_txn_conflict", commitErr: ErrTxnConflict, wantOrig: false},
 	}
 
 	baseGoroutines := runtime.NumGoroutine()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("tx2 begin: %v", err)
+			}
+			if tx2.elrDepTicket < depTicket {
+				_ = tx2.Abort()
+				t.Fatalf("tx2.elrDepTicket = %d, want >= %d", tx2.elrDepTicket, depTicket)
+			}
+			if _, err := tx2.Replace(colName, []byte("acct-2"), []byte(`{"balance":210}`)); err != nil {
+				_ = tx2.Abort()
+				t.Fatalf("tx2 replace: %v", err)
+			}
+			tx2.testCommitWriteErr = tc.commitErr
+
 			cctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
-			type waitRes struct {
-				err      error
-				canceled bool
-			}
-			waitDone := make(chan waitRes, 1)
+			commitDone := make(chan error, 1)
 			go func() {
-				depErr, canceled := mgr.awaitELRTicketContext(cctx, depTicket)
-				waitDone <- waitRes{err: depErr, canceled: canceled}
+				commitDone <- tx2.Commit(cctx)
 			}()
 
 			select {
-			case r := <-waitDone:
-				t.Fatalf("awaitELRTicketContext returned before cancel: %+v", r)
+			case got := <-commitDone:
+				t.Fatalf("tx2.Commit returned before cancel: %v", got)
 			case <-time.After(15 * time.Millisecond):
 			}
 			cancel()
 
-			var res waitRes
+			var got error
 			select {
-			case res = <-waitDone:
+			case got = <-commitDone:
 			case <-time.After(2 * time.Second):
-				t.Fatalf("awaitELRTicketContext did not unblock on cancel")
-			}
-			if !res.canceled || !errors.Is(res.err, context.Canceled) {
-				t.Fatalf("wait result = (%v, %t), want (context.Canceled, true)", res.err, res.canceled)
+				t.Fatalf("tx2.Commit did not unblock on cancel")
 			}
 
-			got := resolveELRWaitError(tc.commitErr, res.err, res.canceled)
 			if tc.wantOrig {
-				if !errors.Is(got, tc.commitErr) {
-					t.Fatalf("resolveELRWaitError = %v, want %v", got, tc.commitErr)
+				if !errors.Is(got, cause) {
+					t.Fatalf("tx2.Commit = %v, want errors.Is(_, %v)", got, cause)
+				}
+				if tc.wantAmbig && !errors.Is(got, ErrCommitAmbiguous) {
+					t.Fatalf("tx2.Commit = %v, want ErrCommitAmbiguous", got)
+				}
+				if tc.wantAccepted && !backenddb.CommitPublicationAccepted(got) {
+					t.Fatalf("tx2.Commit = %v, want CommitPublicationAccepted == true", got)
 				}
 				if errors.Is(got, context.Canceled) {
-					t.Fatalf("resolveELRWaitError = %v, should preserve original commit error instead of context.Canceled", got)
+					t.Fatalf("tx2.Commit = %v, must preserve original commit error instead of context.Canceled", got)
 				}
 			} else {
 				if !errors.Is(got, context.Canceled) || errors.Is(got, tc.commitErr) {
-					t.Fatalf("resolveELRWaitError = %v, want context.Canceled without %v", got, tc.commitErr)
+					t.Fatalf("tx2.Commit = %v, want context.Canceled without %v", got, tc.commitErr)
 				}
 			}
 		})

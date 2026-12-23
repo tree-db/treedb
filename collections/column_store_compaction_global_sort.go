@@ -2273,6 +2273,62 @@ func (s *globalSortSpillDecodeScratch) ensureRemap(n int) []uint32 {
 // encodeGlobalSortSpillChunk encodes a subset of rows from one L0 part in a
 // compact columnar format (with local dictionary deduplication for strings)
 // ready for s2 compression.
+// inMemBucketsFitBudgetWithSortScratch returns true when the total retained
+// capacity across all in-memory buckets plus a conservative bound for Phase 3
+// sort scratch (order, sort-entry, and string dict-rank buffers across the
+// largest buckets that may sort concurrently) fits within totalBudget.
+func inMemBucketsFitBudgetWithSortScratch(
+	buckets []*compactSortBucket,
+	sortColIdxInAll []int,
+	bucketWorkers int,
+	totalBudget int64,
+) bool {
+	if totalBudget <= 0 {
+		return true
+	}
+	if bucketWorkers < 1 {
+		bucketWorkers = 1
+	}
+	var retained int64
+	var scratchSizes []int64
+	for _, b := range buckets {
+		if b == nil {
+			continue
+		}
+		capBytes := b.capacityBytes()
+		if capBytes > math.MaxInt64-retained {
+			return false
+		}
+		retained += capBytes
+		if b.rows <= 1 {
+			continue
+		}
+		// order ([]uint32) + conservative sort-entry/temp scratch per row.
+		estScratch := int64(b.rows) * 68
+		for _, cIdx := range sortColIdxInAll {
+			if cIdx >= 0 && cIdx < len(b.cols) && b.cols[cIdx].spec.ValueType == ColumnStoreValueString {
+				estScratch += int64(b.cols[cIdx].strDict.count()) * 8
+			}
+		}
+		scratchSizes = append(scratchSizes, estScratch)
+	}
+	if retained > totalBudget {
+		return false
+	}
+	if len(scratchSizes) > bucketWorkers {
+		sort.Slice(scratchSizes, func(i, j int) bool { return scratchSizes[i] > scratchSizes[j] })
+		scratchSizes = scratchSizes[:bucketWorkers]
+	}
+	var sortScratch int64
+	for _, s := range scratchSizes {
+		if s > math.MaxInt64-sortScratch {
+			return false
+		}
+		sortScratch += s
+	}
+	return retained <= totalBudget-sortScratch
+}
+
 func resolveGlobalSortInMemScatterTotalBudget(explicitMemBudget int64) int64 {
 	if explicitMemBudget > 0 {
 		return explicitMemBudget
@@ -6464,8 +6520,29 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				inMemTotalBudget,
 			)
 			if err == nil {
-				usedInMem = true
-				globalSortMergePhase1ScatterInMemCompactions.Add(1)
+				nonEmpty := 0
+				for _, b := range inMemBuckets {
+					if b != nil && b.rows > 0 {
+						nonEmpty++
+					}
+				}
+				bucketWorkers, _ := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(
+					opts.GlobalSortMergeMemoryBudgetBytes,
+					nonEmpty,
+					state.cfg.Columns,
+					targetRows,
+				)
+				if inMemBucketsFitBudgetWithSortScratch(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget) {
+					usedInMem = true
+					globalSortMergePhase1ScatterInMemCompactions.Add(1)
+				} else {
+					for _, b := range inMemBuckets {
+						if b != nil {
+							b.reset(0)
+						}
+					}
+					inMemBuckets = nil
+				}
 			} else if !errors.Is(err, errGlobalSortInMemBudgetExceeded) {
 				return stats, true, err
 			}

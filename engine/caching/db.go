@@ -45012,6 +45012,9 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 	debugPtr bool,
 	valueLogEnabled bool,
 	eligibleIdxs []int,
+	zeroInlineWALBatch bool,
+	zeroInlineValueLen int,
+	zeroInlineValueRef []byte,
 ) {
 	shardCount := len(b.db.mutableShards)
 	shardAdds := b.shardAdds
@@ -45052,11 +45055,33 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 	b.shardIdxs = shardIdxs
 
 	allDeletes = true
+	zeroInlineWALBatch = !b.db.disableJournal
+	zeroInlineValueLen = -1
 	maxPutValLen := -1
 	for i := range b.entries {
 		op := &b.entries[i]
 		if op.Type != batch.OpDelete {
 			allDeletes = false
+		}
+		if zeroInlineWALBatch {
+			if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
+				zeroInlineWALBatch = false
+			} else if zeroInlineValueLen < 0 {
+				zeroInlineValueLen = len(op.Value)
+				if allZeroBytes(op.Value) {
+					zeroInlineValueRef = op.Value
+				} else {
+					zeroInlineWALBatch = false
+				}
+			} else if zeroInlineValueLen != len(op.Value) {
+				zeroInlineWALBatch = false
+			} else if !sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
+				if allZeroBytes(op.Value) {
+					zeroInlineValueRef = op.Value
+				} else {
+					zeroInlineWALBatch = false
+				}
+			}
 		}
 		idx := shardIdxs[i]
 		add := int64(len(op.Key))
@@ -45109,7 +45134,7 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 		}
 		b.eligibleIdxs = eligibleIdxs
 	}
-	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs
+	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs, zeroInlineWALBatch, zeroInlineValueLen, zeroInlineValueRef
 }
 
 func (b *Batch) batchArenaBorrowAdmission() (stableViewValueLeaseBytes int64, allowBatchArenaBorrow, allowStableViewValueBorrow bool) {
@@ -45152,6 +45177,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		cowDebugPtr        bool
 		cowValueLogEnabled bool
 		cowEligibleIdxs    []int
+		cowZeroInlineWAL   bool
+		cowZeroInlineLen   int
+		cowZeroInlineRef   []byte
+		cowPreflight       cowGenerationPreflight
 	)
 	if b.db.cow != nil {
 		if len(b.entries) == 0 && b.cowState.native == nil {
@@ -45180,7 +45209,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			// Run batch-local pre-checks and value-log eligibility scanning
 			// before acquiring writerMu to shorten the publication lock hold.
 			cowPrechecked = true
-			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs = b.cowWriteRegularPrecheck(syncWrite)
+			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs, cowZeroInlineWAL, cowZeroInlineLen, cowZeroInlineRef = b.cowWriteRegularPrecheck(syncWrite)
+			cowPreflight = b.cowBuildGenerationPreflight(cowValueLogEnabled, cowEligibleIdxs, true)
+		} else {
+			cowPreflight = b.cowBuildGenerationPreflight(false, nil, false)
 		}
 		var leaseWaitStart time.Time
 		if valuelog.HotPathStatsCompiledIn {
@@ -45197,7 +45229,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		pressureRolloverUsed := false
 		for {
 			b.db.cow.writerMu.Lock()
-			rollover, pressure, pressureRollover, err := b.cowGenerationRollover(!pressureRolloverUsed)
+			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, &cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
 			}
@@ -45375,13 +45407,16 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		debugPtr = cowDebugPtr
 		valueLogEnabled = cowValueLogEnabled
 		eligibleIdxs = cowEligibleIdxs
+		zeroInlineWALBatch = cowZeroInlineWAL
+		zeroInlineValueLen = cowZeroInlineLen
+		zeroInlineValueRef = cowZeroInlineRef
 		// Recompute batch-arena admission under writerMu, as the non-COW path does.
 		stableViewValueLeaseBytes, allowBatchArenaBorrow, allowStableViewValueBorrow = b.batchArenaBorrowAdmission()
 		eligibleCountTotal = len(eligibleIdxs)
 		eligibleCount = eligibleCountTotal
 		if !allDeletes {
-			// Evaluate value-log hard-cap policy under writerMu so it stays
-			// consistent with rollover preflight and lane path state.
+			// Evaluate value-log hard-cap policy under writerMu only when at
+			// least one entry is eligible, matching rollover preflight.
 			allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
 			materializeCommandWALPointers = durability == journalDurabilitySync &&
 				allowPointers &&
@@ -45393,32 +45428,6 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				} else if !allowPointers {
 					b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
 				}
-			}
-		}
-		zeroInlineWALBatch = !b.db.disableJournal
-		zeroInlineValueLen = -1
-		if zeroInlineWALBatch {
-			for i := range b.entries {
-				op := &b.entries[i]
-				if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
-					zeroInlineWALBatch = false
-					break
-				}
-				if zeroInlineValueLen < 0 {
-					zeroInlineValueLen = len(op.Value)
-				} else if zeroInlineValueLen != len(op.Value) {
-					zeroInlineWALBatch = false
-					break
-				}
-				if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
-					continue
-				}
-				if allZeroBytes(op.Value) {
-					zeroInlineValueRef = op.Value
-					continue
-				}
-				zeroInlineWALBatch = false
-				break
 			}
 		}
 	} else {

@@ -6,6 +6,83 @@ import (
 	"treedb.dev/internal/node"
 )
 
+// cowGenerationPreflight holds batch-local prediction inputs computed before
+// acquiring writerMu so the publication lock hold only validates live COW state.
+type cowGenerationPreflight struct {
+	groups          [][]memtable.COWMutation
+	n               int
+	pointers        int
+	journalArena    uint64
+	journalArenaErr error
+	allowPointers   bool
+	valueLogEnabled bool
+	eligibleIdxs    []int
+	useEligibleIdxs bool
+	built           bool
+}
+
+func (b *Batch) cowPopulatePredictionGroups(allowPointers bool, eligibleIdxs []int, useEligibleIdxs bool) ([][]memtable.COWMutation, int, int) {
+	c := b.db.cow
+	groups := b.cowState.predictionGroups
+	storage := b.cowState.predictionStorage
+	start := 0
+	for i, count := range b.shardCnts {
+		groups[i] = storage[start : start : start+count]
+		start += count
+	}
+	pointers := 0
+	nextEligible := 0
+	for index, entry := range b.entries {
+		m := memtable.COWMutation{Key: entry.Key, Value: entry.Value, Flags: node.FlagInline}
+		if entry.Type == batch.OpDelete {
+			m.Flags, m.Value = node.FlagTombstone, nil
+		} else {
+			if entry.Type == batch.OpPut {
+				m.Timestamp, m.MVCC = entry.MVCCInput.LogicalTimestamp(entry.Key)
+			}
+			isEligible := false
+			if allowPointers {
+				if useEligibleIdxs {
+					if nextEligible < len(eligibleIdxs) && eligibleIdxs[nextEligible] == index {
+						isEligible = true
+						nextEligible++
+					}
+				} else {
+					isEligible = b.db.shouldWriteViaValueLogForKeyValue(entry.Key, entry.Value)
+				}
+			}
+			if isEligible {
+				m.Flags, m.Value = node.FlagPointer, nil
+				pointers++
+			}
+		}
+		i := b.shardIdxs[index]
+		groups[i] = append(groups[i], m)
+	}
+	c.orderQualifiedMutationGroups(groups)
+	return groups, len(b.entries), pointers
+}
+
+func (b *Batch) cowBuildGenerationPreflight(valueLogEnabled bool, eligibleIdxs []int, useEligibleIdxs bool) cowGenerationPreflight {
+	pf := cowGenerationPreflight{
+		valueLogEnabled: valueLogEnabled,
+		eligibleIdxs:    eligibleIdxs,
+		useEligibleIdxs: useEligibleIdxs,
+		built:           true,
+	}
+	if b.db.cow.txnOwner != nil {
+		pf.journalArena, pf.journalArenaErr = b.cowJournalArenaCharge()
+	}
+	if len(b.entries) != 0 || b.cowState.native == nil {
+		// Predict pointers from batch-local eligibility only. allowValueLogPointers()
+		// reads non-atomic lane paths when a hard cap is configured and is checked
+		// strictly inside writerMu in cowGenerationRolloverWithPreflight.
+		pf.allowPointers = valueLogEnabled && (!useEligibleIdxs || len(eligibleIdxs) > 0)
+		pf.groups, pf.n, pf.pointers = b.cowPopulatePredictionGroups(pf.allowPointers, eligibleIdxs, useEligibleIdxs)
+	}
+	return pf
+}
+
 // cowGenerationRollover predicts path-copy pressure before producer placement
 // or command append. The scalar is only a conservative rotation trigger: C1's
 // shared budget remains the final admission authority. Pointer placement is
@@ -16,35 +93,40 @@ import (
 // pressureRollover identifies one optional pre-producer rollover attempt. Its
 // caller must preserve that finite attempt across every unlocked loop re-entry.
 func (b *Batch) cowGenerationRollover(allowPressureRollover bool) (_ *cowRollover, pressure bool, pressureRollover bool, _ error) {
+	return b.cowGenerationRolloverWithPreflight(allowPressureRollover, nil)
+}
+
+func (b *Batch) cowGenerationRolloverWithPreflight(allowPressureRollover bool, pf *cowGenerationPreflight) (_ *cowRollover, pressure bool, pressureRollover bool, _ error) {
 	c := b.db.cow
-	var groups [][]memtable.COWMutation
-	if len(b.entries) != 0 || b.cowState.native == nil {
-		groups = b.cowState.predictionGroups
-		storage := b.cowState.predictionStorage
-		start := 0
-		for i, count := range b.shardCnts {
-			groups[i] = storage[start : start : start+count]
-			start += count
+	var (
+		groups          [][]memtable.COWMutation
+		n, pointers     int
+		journalArena    uint64
+		hasJournalArena bool
+	)
+	if pf != nil && pf.built {
+		if pf.journalArenaErr != nil {
+			return nil, false, false, pf.journalArenaErr
 		}
-		allowPointers := b.db.valueLogEnabled() && b.db.allowValueLogPointers()
-		for index, entry := range b.entries {
-			m := memtable.COWMutation{Key: entry.Key, Value: entry.Value, Flags: node.FlagInline}
-			if entry.Type == batch.OpDelete {
-				m.Flags, m.Value = node.FlagTombstone, nil
-			} else {
-				if entry.Type == batch.OpPut {
-					m.Timestamp, m.MVCC = entry.MVCCInput.LogicalTimestamp(entry.Key)
-				}
-				if allowPointers && b.db.shouldWriteViaValueLogForKeyValue(entry.Key, entry.Value) {
-					m.Flags, m.Value = node.FlagPointer, nil
+		journalArena = pf.journalArena
+		hasJournalArena = true
+		if len(b.entries) != 0 || b.cowState.native == nil {
+			// When value-log is disabled or no entry is eligible for pointers,
+			// allowValueLogPointers() cannot affect any FlagPointer mutation.
+			if pf.valueLogEnabled && (!pf.useEligibleIdxs || len(pf.eligibleIdxs) > 0) {
+				allowPointers := b.db.allowValueLogPointers()
+				if allowPointers != pf.allowPointers {
+					pf.allowPointers = allowPointers
+					pf.groups, pf.n, pf.pointers = b.cowPopulatePredictionGroups(allowPointers, pf.eligibleIdxs, pf.useEligibleIdxs)
 				}
 			}
-			i := b.shardIdxs[index]
-			groups[i] = append(groups[i], m)
+			groups, n, pointers = pf.groups, pf.n, pf.pointers
 		}
-		c.orderQualifiedMutationGroups(groups)
+	} else if len(b.entries) != 0 || b.cowState.native == nil {
+		allowPointers := b.db.valueLogEnabled() && b.db.allowValueLogPointers()
+		groups, n, pointers = b.cowPopulatePredictionGroups(allowPointers, nil, false)
 	}
-	control, err := b.cowKnownControlCharge(groups)
+	control, err := b.cowKnownControlChargeWithPreflight(groups, n, pointers, journalArena, hasJournalArena)
 	if err != nil {
 		return nil, false, false, err
 	}

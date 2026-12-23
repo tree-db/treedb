@@ -217,8 +217,8 @@ const autoCodecMinFastestZSTDBlockBytes = 64 << 10
 
 func autoCodecTrialZSTDLevel(intent compresspolicy.Intent, spec compresspolicy.ColumnarCodecSpec, class compresspolicy.ColumnarBlockClass, opts AutoCodecOptions, blockBytes int) compresspolicy.ZSTDLevelHint {
 	if spec.ZSTDLevel == compresspolicy.ZSTDLevelDefault &&
-		intent.Goal != compresspolicy.GoalStorageDense &&
-		intent.Tier != compresspolicy.TierColdCompact &&
+		(intent.Goal == compresspolicy.GoalAuto || intent.Goal == compresspolicy.GoalBalanced) &&
+		intent.Tier == compresspolicy.TierGen1ColumnL1 &&
 		class != compresspolicy.ColumnarBlockDictionary &&
 		opts.ZSTDExtraSavingsRatio <= 0 &&
 		blockBytes >= autoCodecMinFastestZSTDBlockBytes {

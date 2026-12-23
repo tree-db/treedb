@@ -225,6 +225,27 @@ func TestAutoCodecTrialZSTDLevelPolicy(t *testing.T) {
 			blockBytes: 64 << 10,
 			want:       compresspolicy.ZSTDLevelBetter,
 		},
+		{
+			name:       "write_speed_l1_preserves_default",
+			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalWriteSpeed, Tier: compresspolicy.TierGen1ColumnL1},
+			class:      compresspolicy.ColumnarBlockRegular,
+			blockBytes: 64 << 10,
+			want:       compresspolicy.ZSTDLevelDefault,
+		},
+		{
+			name:       "single_tier_default_preserves_default",
+			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced},
+			class:      compresspolicy.ColumnarBlockRegular,
+			blockBytes: 64 << 10,
+			want:       compresspolicy.ZSTDLevelDefault,
+		},
+		{
+			name:       "auto_single_tier_default_preserves_default",
+			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalAuto},
+			class:      compresspolicy.ColumnarBlockRegular,
+			blockBytes: 64 << 10,
+			want:       compresspolicy.ZSTDLevelDefault,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,6 +255,115 @@ func TestAutoCodecTrialZSTDLevelPolicy(t *testing.T) {
 				t.Fatalf("autoCodecTrialZSTDLevel(%s) = %s (spec=%s), want %s", tc.name, got, spec.ZSTDLevel, tc.want)
 			}
 		})
+	}
+}
+
+func TestAutoCodecLockedZSTDReevaluatesPerBlockSize(t *testing.T) {
+	// Block 0: 8192 raw int64 rows (64 KiB raw, >= 64 KiB cutoff -> ZSTDLevelFastest).
+	// Block 1: 2048 raw int64 rows (16 KiB raw, < 64 KiB cutoff -> ZSTDLevelDefault).
+	// The column locks wire codec = CompressionZSTD on block 0, but block 1 must
+	// re-evaluate its encoder level using block 1's own raw size.
+	const (
+		rowsPerBlock = 8192
+		tailRows     = 2048
+		totalRows    = rowsPerBlock + tailRows
+	)
+	rng := rand.New(rand.NewSource(42))
+	ids := make([]int64, totalRows)
+	vals := make([]int64, totalRows)
+	var ts int64 = 1700000000000
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i)
+		ts += int64(1 + rng.Intn(50))
+		if i >= rowsPerBlock {
+			// Give block 1 slightly richer byte transitions so ZSTDLevelFastest
+			// and ZSTDLevelDefault emit distinct compressed payloads.
+			vals[i] = int64(rng.Intn(16)) | (int64(rng.Intn(64)) << 8) | (int64(rng.Intn(4)) << 16)
+		} else {
+			vals[i] = ts
+		}
+	}
+
+	opts := Options{
+		SchemaVersion: 1,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+			{Name: "val", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: rowsPerBlock},
+		Compression: ColumnCompressionPolicy{
+			AutoCodec: true,
+			AutoCodecOptions: AutoCodecOptions{
+				HasGoal: true,
+				Goal:    compresspolicy.GoalBalanced,
+				Tier:    compresspolicy.TierGen1ColumnL1,
+			},
+		},
+	}
+
+	part, err := BuildColumnPart(1, opts, Batch{
+		Rows: totalRows,
+		Columns: map[string][]int64{
+			"id":  ids,
+			"val": vals,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+
+	col := part.Columns["val"]
+	if len(col.Blocks) != 2 {
+		t.Fatalf("expected 2 blocks, got %d", len(col.Blocks))
+	}
+	if col.Blocks[0].Descriptor.Compression != CompressionZSTD || col.Blocks[1].Descriptor.Compression != CompressionZSTD {
+		t.Fatalf("expected both blocks ZSTD, got %s and %s", col.Blocks[0].Descriptor.Compression, col.Blocks[1].Descriptor.Compression)
+	}
+	if col.Blocks[0].Descriptor.RawBytes < autoCodecMinFastestZSTDBlockBytes {
+		t.Fatalf("block 0 raw=%d want >= %d", col.Blocks[0].Descriptor.RawBytes, autoCodecMinFastestZSTDBlockBytes)
+	}
+	if col.Blocks[1].Descriptor.RawBytes >= autoCodecMinFastestZSTDBlockBytes {
+		t.Fatalf("block 1 raw=%d want < %d", col.Blocks[1].Descriptor.RawBytes, autoCodecMinFastestZSTDBlockBytes)
+	}
+
+	// Build raw payloads for each block and compare against ZSTDLevelFastest vs ZSTDLevelDefault.
+	gb := NewGranuleBuilder(Config{Encoding: EncodingRawInt64, Compression: CompressionNone})
+	g0, err := gb.BuildInt64(vals[:rowsPerBlock])
+	if err != nil {
+		t.Fatalf("BuildInt64 block 0: %v", err)
+	}
+	raw0 := append([]byte(nil), g0.Payload...)
+	g1, err := gb.BuildInt64(vals[rowsPerBlock:])
+	if err != nil {
+		t.Fatalf("BuildInt64 block 1: %v", err)
+	}
+	raw1 := append([]byte(nil), g1.Payload...)
+	encFast, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelFastest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer putZstdEncoderForLevel(compresspolicy.ZSTDLevelFastest, encFast)
+	encDef, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer putZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault, encDef)
+
+	b0Fast := encFast.EncodeAll(raw0, nil)
+	b0Def := encDef.EncodeAll(raw0, nil)
+	b1Fast := encFast.EncodeAll(raw1, nil)
+	b1Def := encDef.EncodeAll(raw1, nil)
+
+	if !bytes.Equal(col.Blocks[0].Granule.Payload, b0Fast) {
+		t.Fatalf("block 0 (>=64KiB) did not match ZSTDLevelFastest (got %dB, fastest=%dB, default=%dB)", len(col.Blocks[0].Granule.Payload), len(b0Fast), len(b0Def))
+	}
+	if bytes.Equal(b1Fast, b1Def) {
+		t.Fatalf("fixture error: block 1 fastest and default outputs are identical (%dB)", len(b1Fast))
+	}
+	if !bytes.Equal(col.Blocks[1].Granule.Payload, b1Def) {
+		t.Fatalf("block 1 (<64KiB) did not match ZSTDLevelDefault (got %dB, fastest=%dB, default=%dB)", len(col.Blocks[1].Granule.Payload), len(b1Fast), len(b1Def))
 	}
 }
 

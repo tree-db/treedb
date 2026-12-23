@@ -2170,7 +2170,7 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 	autoCodec := b.columnUsesAutoCodec(def)
 	autoLocked := false
 	autoLockedZSTD := false
-	var lockedZSTDLevel compresspolicy.ZSTDLevelHint
+	colClass := columnarBlockClassForColumnType(def.Type)
 	if autoCodec {
 		norm, err := normalizeAutoCodecOptions(b.opts.Compression.AutoCodecOptions)
 		if err != nil {
@@ -2207,16 +2207,6 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				column.Definition.Compression = g.Compression
 				autoLocked = true
 				if g.Compression == CompressionZSTD {
-					colClass := columnarBlockClassForColumnType(def.Type)
-					norm, normErr := normalizeAutoCodecOptionsForBlockClass(b.opts.Compression.AutoCodecOptions, g.RawBytes, colClass)
-					if normErr != nil {
-						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, normErr
-					}
-					intent, intentErr := resolveAutoCodecIntent(b.opts.Compression.AutoCodecOptions)
-					if intentErr != nil {
-						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, intentErr
-					}
-					lockedZSTDLevel = autoCodecTrialZSTDLevel(intent, norm.spec, colClass, b.opts.Compression.AutoCodecOptions, g.RawBytes)
 					autoLockedZSTD = true
 				}
 			}
@@ -2227,7 +2217,18 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}
-			g, err = b.applyLockedAutoCodecZSTDToGranule(g, lockedZSTDLevel)
+			// Re-evaluate the ZSTD encoder level per block so the 64 KiB
+			// cutoff follows each block's own raw size rather than block 0.
+			norm, normErr := normalizeAutoCodecOptionsForBlockClass(b.opts.Compression.AutoCodecOptions, g.RawBytes, colClass)
+			if normErr != nil {
+				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, normErr
+			}
+			intent, intentErr := resolveAutoCodecIntent(b.opts.Compression.AutoCodecOptions)
+			if intentErr != nil {
+				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, intentErr
+			}
+			blockZSTDLevel := autoCodecTrialZSTDLevel(intent, norm.spec, colClass, b.opts.Compression.AutoCodecOptions, g.RawBytes)
+			g, err = b.applyLockedAutoCodecZSTDToGranule(g, blockZSTDLevel)
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}

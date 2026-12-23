@@ -1703,7 +1703,7 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 		Owner:      TypedStorageOwnerColumnPart,
 	}
 	bkt := newCompactSortBucket([]ColumnStoreColumn{vecCol}, 0)
-	bkt.cols[0].fallback = append(bkt.cols[0].fallback, columnDeclaredValue{
+	bkt.cols[0].appendFallback(columnDeclaredValue{
 		Type:               ColumnStoreValueFloat32Vector,
 		Present:            true,
 		String:             strings.Repeat("s", 100),
@@ -1718,6 +1718,18 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 	wantPayload := int64(256 + 100 + 120 + 200 + 300 + 1024*4 + 50*4 + 25*4)
 	if est < wantPayload {
 		t.Fatalf("recomputeEstimatedBytes()=%d want >= %d (must include fallback backing slices)", est, wantPayload)
+	}
+	// Verify atomic pre-append reservation refuses over-budget requests without modifying total.
+	var total atomic.Int64
+	total.Store(80)
+	if reserveGlobalSortInMemBytes(&total, 100, 21) {
+		t.Fatalf("expected reservation over budget to fail")
+	}
+	if got := total.Load(); got != 80 {
+		t.Fatalf("failed reservation mutated total: got %d want 80", got)
+	}
+	if !reserveGlobalSortInMemBytes(&total, 100, 20) || total.Load() != 100 {
+		t.Fatalf("expected exact-fit reservation to succeed with total=100, got %d", total.Load())
 	}
 
 	// 2. Integration check: overlapping parts with highly compressible Float32Vector

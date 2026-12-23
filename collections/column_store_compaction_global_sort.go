@@ -842,24 +842,30 @@ func (d *compactStringDictArena) reset(dropLarge bool) {
 // dictionary-coded strings), eliminating per-row DeclaredValue / []string GC
 // overhead and minimizing memory bandwidth during sort-merge.
 type compactBucketColumn struct {
-	spec      ColumnStoreColumn
-	flags     []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
-	flagsBuf  []uint8 // reusable backing buffer for flags across bucket resets
-	i64       []int64
-	i32       []int32
-	i16       []int16
-	i8        []int8
-	u64       []uint64
-	u32       []uint32
-	u16       []uint16
-	u8        []uint8
-	f64       []float64
-	f32       []float32
-	bools     []bool
-	strDict   compactStringDictArena
-	dictDirty bool // true if a rolled-back row may have left unreferenced codes in strDict
-	codes     []uint32
-	fallback  []columnDeclaredValue
+	spec          ColumnStoreColumn
+	flags         []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
+	flagsBuf      []uint8 // reusable backing buffer for flags across bucket resets
+	i64           []int64
+	i32           []int32
+	i16           []int16
+	i8            []int8
+	u64           []uint64
+	u32           []uint32
+	u16           []uint16
+	u8            []uint8
+	f64           []float64
+	f32           []float32
+	bools         []bool
+	strDict       compactStringDictArena
+	dictDirty     bool // true if a rolled-back row may have left unreferenced codes in strDict
+	codes         []uint32
+	fallback      []columnDeclaredValue
+	fallbackBytes int64
+}
+
+func (col *compactBucketColumn) appendFallback(dv columnDeclaredValue) {
+	col.fallback = append(col.fallback, dv)
+	col.fallbackBytes += estimateColumnDeclaredValueBytes(dv)
 }
 
 func (col *compactBucketColumn) fixedRowBytes() int64 {
@@ -927,7 +933,11 @@ func (col *compactBucketColumn) capacityBytes() int64 {
 	total += int64(cap(col.bools))
 	total += int64(cap(col.codes)) * 4
 	total += int64(cap(col.strDict.arena)) + int64(cap(col.strDict.offsets))*4 + int64(cap(col.strDict.hashes))*8 + int64(cap(col.strDict.slots))*4
-	total += int64(cap(col.fallback)) * 256
+	if len(col.fallback) > 0 || col.fallbackBytes > 0 {
+		total += col.fallbackBytes + int64(cap(col.fallback)-len(col.fallback))*256
+	} else {
+		total += int64(cap(col.fallback)) * 256
+	}
 	return total
 }
 
@@ -953,6 +963,7 @@ func (col *compactBucketColumn) reset(dropLarge bool) {
 		col.strDict.reset(true)
 		col.dictDirty = false
 		col.fallback = nil
+		col.fallbackBytes = 0
 		return
 	}
 	col.flagsBuf = col.flagsBuf[:0]
@@ -974,6 +985,7 @@ func (col *compactBucketColumn) reset(dropLarge bool) {
 		clear(col.fallback)
 		col.fallback = col.fallback[:0]
 	}
+	col.fallbackBytes = 0
 }
 
 func (col *compactBucketColumn) valueAt(rowIdx int) columnDeclaredValue {
@@ -3194,7 +3206,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 				return err
 			}
 			if !col.isCompactScalar() {
-				col.fallback = append(col.fallback, dv)
+				col.appendFallback(dv)
 				continue
 			}
 			if !dv.Present || dv.Null {
@@ -3370,9 +3382,7 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		total += int64(len(c.bools))
 		total += int64(len(c.codes)) * 4
 		total += c.strDict.estimatedBytes()
-		for j := range c.fallback {
-			total += estimateColumnDeclaredValueBytes(c.fallback[j])
-		}
+		total += c.fallbackBytes
 	}
 	b.approxBytes = total
 	return total
@@ -3403,8 +3413,9 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) er
 		srcCol := &src.cols[ci]
 		vt := dstCol.spec.ValueType
 		if !dstCol.isCompactScalar() {
-			dstCol.fallback = append(dstCol.fallback, srcCol.fallback[rowIdx])
-			b.approxBytes += 256
+			dv := srcCol.fallback[rowIdx]
+			dstCol.appendFallback(dv)
+			b.approxBytes += estimateColumnDeclaredValueBytes(dv)
 			continue
 		}
 		if srcCol.flags != nil && srcCol.flags[rowIdx] != compactFlagPresent {
@@ -8503,7 +8514,7 @@ func appendGlobalSortRefsToCompactBucket(
 				dv = rowAssetVals[ref.physRow][route.srcIdx]
 			}
 			if !col.isCompactScalar() {
-				col.fallback = append(col.fallback, dv)
+				col.appendFallback(dv)
 				continue
 			}
 			if !dv.Present || dv.Null {
@@ -8773,11 +8784,26 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					continue
 				}
 
+				var livePartBytes int64
+				releasePartBytes := func() {
+					if livePartBytes != 0 {
+						totalInMemBytes.Add(-livePartBytes)
+						livePartBytes = 0
+					}
+				}
 				if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
 					setErr(err)
 					return
 				}
+				livePartBytes = estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
+				if cur := totalInMemBytes.Add(livePartBytes); inMemBudget > 0 && cur > inMemBudget {
+					releasePartBytes()
+					partBuf.resetRefs()
+					setErr(errGlobalSortInMemBudgetExceeded)
+					return
+				}
 				if rowCount > partBuf.rows {
+					releasePartBytes()
 					partBuf.resetRefs()
 					setErr(fmt.Errorf("collections: global sort-merge row_count=%d > typed_column_part rows=%d", rowCount, partBuf.rows))
 					return
@@ -8798,6 +8824,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 						for physRow := 0; physRow < rowCount; physRow++ {
 							partRow, err := partBuf.resolveRow(physRow)
 							if err != nil {
+								releasePartBytes()
 								partBuf.resetRefs()
 								setErr(err)
 								return
@@ -8822,6 +8849,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 							var err error
 							partRow, err = partBuf.resolveRow(physRow)
 							if err != nil {
+								releasePartBytes()
 								partBuf.resetRefs()
 								setErr(err)
 								return
@@ -8829,6 +8857,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 						}
 						b, bErr := splitterPlan.findBucketFastWithStrLookup(&partBuf, sortColIdxInTyped, partRow, keyBuf, strLookupPtr)
 						if bErr != nil {
+							releasePartBytes()
 							partBuf.resetRefs()
 							setErr(bErr)
 							return
@@ -8841,28 +8870,42 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					if len(refs) == 0 {
 						continue
 					}
+					reserveBytes := estimateGlobalSortRefsReserveBytes(state.cfg.Columns, &partIDs, rowAssetVals, colRoutes, &partBuf, refs)
+					if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, reserveBytes) {
+						releasePartBytes()
+						partBuf.resetRefs()
+						setErr(errGlobalSortInMemBudgetExceeded)
+						return
+					}
 					bucketMu[b].Lock()
 					if workCtx.Err() != nil {
 						bucketMu[b].Unlock()
+						totalInMemBytes.Add(-reserveBytes)
+						releasePartBytes()
 						partBuf.resetRefs()
 						return
 					}
 					bkt := buckets[b]
-					prevBytes := bkt.estimatedBytes()
+					prevBytes := bkt.capacityBytes()
 					appendErr := appendGlobalSortRefsToCompactBucket(bkt, &partIDs, rowAssetVals, colRoutes, &partBuf, refs, &encodeScratch)
-					newBytes := bkt.recomputeEstimatedBytes()
+					bkt.recomputeEstimatedBytes()
+					newBytes := bkt.capacityBytes()
 					bucketMu[b].Unlock()
+					cur := totalInMemBytes.Add((newBytes - prevBytes) - reserveBytes)
 					if appendErr != nil {
+						releasePartBytes()
 						partBuf.resetRefs()
 						setErr(appendErr)
 						return
 					}
-					if cur := totalInMemBytes.Add(newBytes - prevBytes); inMemBudget > 0 && cur > inMemBudget {
+					if inMemBudget > 0 && cur > inMemBudget {
+						releasePartBytes()
 						partBuf.resetRefs()
 						setErr(errGlobalSortInMemBudgetExceeded)
 						return
 					}
 				}
+				releasePartBytes()
 				partBuf.resetRefs()
 			}
 		}()
@@ -8885,4 +8928,124 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 		return nil, totalBytes.Load(), err
 	}
 	return buckets, totalBytes.Load(), nil
+}
+
+func reserveGlobalSortInMemBytes(total *atomic.Int64, budget int64, delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	if budget <= 0 {
+		total.Add(delta)
+		return true
+	}
+	for {
+		cur := total.Load()
+		if delta > budget || cur > budget-delta {
+			return false
+		}
+		if total.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
+
+func estimateGlobalSortTypedPartBufferBytes(partBuf *globalSortTypedPartBuffer) int64 {
+	if partBuf == nil {
+		return 0
+	}
+	total := int64(cap(partBuf.primaryIDs))*8 + int64(cap(partBuf.rowByPrimaryID))*8
+	for i := range partBuf.columns {
+		c := &partBuf.columns[i]
+		total += int64(cap(c.i64)) * 8
+		total += int64(cap(c.i32)) * 4
+		total += int64(cap(c.i16)) * 2
+		total += int64(cap(c.i8))
+		total += int64(cap(c.u64)) * 8
+		total += int64(cap(c.u32)) * 4
+		total += int64(cap(c.u16)) * 2
+		total += int64(cap(c.u8))
+		total += int64(cap(c.f64)) * 8
+		total += int64(cap(c.f32)) * 4
+		total += int64(cap(c.nulls))
+		total += int64(cap(c.defaults))
+		if len(c.dictByCode) > 0 {
+			total += int64(cap(c.dictByCode)) * 16
+			for _, s := range c.dictByCode {
+				total += int64(len(s))
+			}
+		}
+		if len(c.revDict) > 0 {
+			total += int64(len(c.revDict)) * 32
+			for _, s := range c.revDict {
+				total += int64(len(s))
+			}
+		}
+		for j := range c.fallbackVals {
+			total += estimateColumnDeclaredValueBytes(c.fallbackVals[j])
+		}
+	}
+	return total
+}
+
+func estimateGlobalSortRefsReserveBytes(
+	cols []ColumnStoreColumn,
+	partIDs *globalSortPartIDs,
+	rowAssetVals [][]columnDeclaredValue,
+	colRoutes []insertOnlyColumnRoute,
+	partBuf *globalSortTypedPartBuffer,
+	refs []spillRowRef,
+) int64 {
+	n := int64(len(refs))
+	if n == 0 {
+		return 0
+	}
+	var total int64
+	if partIDs.isDenseRange {
+		total += n * 12 // 8B ID + 4B offset
+	} else if partIDs.fixedWidth > 0 {
+		total += n * int64(partIDs.fixedWidth+4)
+	} else {
+		offsets := partIDs.offsets
+		for _, ref := range refs {
+			total += int64(offsets[ref.physRow+1]-offsets[ref.physRow]) + 4
+		}
+	}
+	for ci := range cols {
+		vt := cols[ci].ValueType
+		route := colRoutes[ci]
+		switch vt {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			total += n * 8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			total += n * 4
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			total += n * 2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			total += n
+		case ColumnStoreValueString:
+			total += n * 4 // codes slice; dict arena growth is reconciled after append
+		default:
+			if !route.isTyped && len(rowAssetVals) > 0 {
+				for _, ref := range refs {
+					total += estimateColumnDeclaredValueBytes(rowAssetVals[ref.physRow][route.srcIdx])
+				}
+			} else if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+				tc := &partBuf.columns[route.srcIdx]
+				if len(tc.fallbackVals) > 0 {
+					for _, ref := range refs {
+						if int(ref.partRow) < len(tc.fallbackVals) {
+							total += estimateColumnDeclaredValueBytes(tc.fallbackVals[ref.partRow])
+						} else {
+							total += 256
+						}
+					}
+				} else {
+					total += n * 256
+				}
+			} else {
+				total += n * 256
+			}
+		}
+	}
+	return total
 }

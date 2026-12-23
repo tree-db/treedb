@@ -190,6 +190,8 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		gcSucceeded := h.Sometimes("gc_succeeded")
+		gcCASConflict412 := h.Sometimes("gc_cas_conflict_412")
 		const prefix = "dst-tenant/p1"
 		const walKey = prefix + "/wal/e00000000000000000001/i00000000000000000001-00000000000000000001.wal"
 
@@ -294,7 +296,7 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 							World:               w,
 						})
 						if gcErr == nil {
-							h.Mark("gc_succeeded")
+							gcSucceeded()
 						} else if !errors.Is(gcErr, errObjStoreDST503) &&
 							!errors.Is(gcErr, objstore.ErrPreconditionFailed) &&
 							!strings.Contains(gcErr.Error(), "lease") &&
@@ -418,7 +420,7 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				h.Failf("post-race GC lease not cleared: id=%q exp=%q", postRaceManifest.GCLeaseID, postRaceManifest.GCLeaseExpiresAtUTC)
 				return
 			}
-			h.Mark("gc_cas_conflict_412")
+			gcCASConflict412()
 			gotWAL, err := store.inner.Get(ctx, walKey)
 			if err != nil || string(gotWAL) != string(walPayload) {
 				h.Failf("WAL object corrupted or deleted by GC: err=%v got=%q", err, string(gotWAL))
@@ -518,6 +520,7 @@ func TestObjStore_DST_MemoryBackendCASContention(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		casContentionObserved := h.Sometimes("cas_contention_observed")
 		store := objstore.NewMemoryBackend()
 		const key = "cas/counter"
 
@@ -601,7 +604,7 @@ func TestObjStore_DST_MemoryBackendCASContention(t *testing.T) {
 				h.Failf("expected real PutIfMatch CAS contention (ErrPreconditionFailed > 0)")
 				return
 			}
-			h.Mark("cas_contention_observed")
+			casContentionObserved()
 
 			raw, _, err := store.GetWithETag(ctx, key)
 			if err != nil {

@@ -144,6 +144,8 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		genesisRecovered := h.Sometimes("genesis recovered")
+		checkpointRecovered := h.Sometimes("checkpoint recovered and verified")
 		var (
 			mu          sync.Mutex
 			expected    = make(map[uint64]kvDSTExpectedGen)
@@ -209,7 +211,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 						h.Mark("genesis refused fail-closed")
 						return
 					}
-					h.Mark("genesis recovered")
+					genesisRecovered()
 				} else {
 					if cert.Generation < ackGen {
 						h.Failf("recovered stale gen=%d < durable ack gen=%d", cert.Generation, ackGen)
@@ -275,7 +277,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 						}
 					}
 					o.checkpoint = cert
-					h.Mark("checkpoint recovered and verified")
+					checkpointRecovered()
 					return
 				}
 			}
@@ -348,6 +350,7 @@ func TestExternalRecovery_DST_SilentCorruptionDetection(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		silentCorruptionDetected := h.Sometimes("silent corruption detected")
 		h.Host("kv", func(w *dst.World) {
 			o := makeDSTOwner(w, kvDSTDir)
 			if err := externalEnsureDirW(w, 0o700, filepath.Join(kvDSTDir, "checkpoints")); err != nil {
@@ -409,7 +412,7 @@ func TestExternalRecovery_DST_SilentCorruptionDetection(t *testing.T) {
 				h.Failf("silent corruption in %s at byte %d/%d was NOT detected!", target, idx, len(data))
 				return
 			}
-			h.Mark("silent corruption detected")
+			silentCorruptionDetected()
 		})
 	})
 }
@@ -421,6 +424,7 @@ func TestExternalRecovery_DST_DirLayoutAndOwnershipGuards(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		guardChecksCompleted := h.Sometimes("guard checks completed")
 		h.Host("kv", func(w *dst.World) {
 			rootDir := "root-guard"
 			childDir := filepath.Join(rootDir, "child")
@@ -467,7 +471,7 @@ func TestExternalRecovery_DST_DirLayoutAndOwnershipGuards(t *testing.T) {
 				return
 			}
 
-			h.Mark("guard checks completed")
+			guardChecksCompleted()
 		})
 	})
 }
@@ -542,6 +546,7 @@ func TestResolveOpenDir_PropagatesNonNotExistErrors(t *testing.T) {
 // internal/lockfile and engine/db (Phase C3) off host-OS filepath.Abs.
 func TestExternalRecovery_DST_OpenInitializesWorldFS(t *testing.T) {
 	dsttest.Run(t, dsttest.Options{Seeds: 100}, func(h *dsttest.Harness) {
+		openMetadataInitialized := h.Sometimes("open metadata initialized World.FS()")
 		h.Host("kv", func(w *dst.World) {
 			const dir = "kv-open-fresh"
 			o := makeDSTOwner(w, dir)
@@ -606,7 +611,7 @@ func TestExternalRecovery_DST_OpenInitializesWorldFS(t *testing.T) {
 				h.Failf("expected ErrExternalRecovery on nonempty unowned dir, got %v", err)
 				return
 			}
-			h.Mark("open metadata initialized World.FS()")
+			openMetadataInitialized()
 		})
 	})
 }

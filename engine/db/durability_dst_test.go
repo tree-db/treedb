@@ -57,6 +57,7 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 		FaultPhase:    3 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, func(h *dsttest.Harness) {
+		formatAcked := h.Sometimes("format acked")
 		const dir = "db"
 		var (
 			mu         sync.Mutex
@@ -102,7 +103,7 @@ func TestFormatConfig_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 					mu.Lock()
 					lastAckIdx = idx
 					mu.Unlock()
-					h.Mark("format acked")
+					formatAcked()
 					w.Sleep(10 * time.Millisecond)
 				}
 				return
@@ -143,6 +144,7 @@ func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 		FaultPhase:    2 * time.Second,
 		RecoveryPhase: 1 * time.Second,
 	}, func(h *dsttest.Harness) {
+		corruptRejectedOnRead := h.Sometimes("corruption rejected on read")
 		const dir = "db"
 		want := FormatConfig{
 			Version:                    formatConfigStoreIDVersion,
@@ -189,7 +191,7 @@ func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 				for i := 0; i < 5; i++ {
 					got, ok, err := loadFormatConfigForDST(w, dir)
 					if err != nil {
-						h.Mark("corruption rejected on read")
+						corruptRejectedOnRead()
 						continue
 					}
 					if ok && !reflect.DeepEqual(got, want) {
@@ -208,6 +210,8 @@ func TestFormatConfig_DST_DiskCorrupt(t *testing.T) {
 			}
 			got, ok, err := loadFormatConfigForDST(w, dir)
 			if err != nil {
+				// Leave as h.Mark: Faults only enables disk.corrupt (no host.power-loss),
+				// so the restart/recovery branch (runs > 1) is never reached in this sweep.
 				h.Mark("corruption rejected on recovery")
 				return
 			}
@@ -225,6 +229,7 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 		FaultPhase:    3 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, func(h *dsttest.Harness) {
+		manifestAcked := h.Sometimes("manifest acked")
 		const dir = "leaf_vlog"
 		var (
 			mu         sync.Mutex
@@ -267,7 +272,7 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 					mu.Lock()
 					lastAckIdx = idx
 					mu.Unlock()
-					h.Mark("manifest acked")
+					manifestAcked()
 					w.Sleep(10 * time.Millisecond)
 				}
 				return
@@ -314,6 +319,7 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 		FaultPhase:    2 * time.Second,
 		RecoveryPhase: 1 * time.Second,
 	}, func(h *dsttest.Harness) {
+		corruptRejectedOnRead := h.Sometimes("corruption rejected on read")
 		const dir = "leaf_vlog"
 		want := newLeafGenerationManifest(10)
 		want.ManifestRevision = 7
@@ -359,7 +365,7 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 					}
 					got, decErr := decodeLeafGenerationManifest(raw, leafGenerationManifestFileName)
 					if decErr != nil {
-						h.Mark("corruption rejected on read")
+						corruptRejectedOnRead()
 						continue
 					}
 					if !reflect.DeepEqual(got, want) {
@@ -382,6 +388,8 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 			}
 			got, decErr := decodeLeafGenerationManifest(raw, leafGenerationManifestFileName)
 			if decErr != nil {
+				// Leave as h.Mark: Faults only enables disk.corrupt (no host.power-loss),
+				// so the restart/recovery branch (runs > 1) is never reached in this sweep.
 				h.Mark("corruption rejected on recovery")
 				return
 			}

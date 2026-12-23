@@ -2234,8 +2234,9 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
+	reportsCurrent := leafPageLogReportsCurrentSegments(db.leafPageLog)
 	var detachSet map[uint32]struct{}
-	if !leafPageLogReportsCurrentSegments(db.leafPageLog) {
+	if !reportsCurrent {
 		if manifest != nil {
 			detachSet = collectAllSealedLeafRawFileIDs(manifest)
 		} else {
@@ -2265,6 +2266,11 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	}
 	if err := detachSealedLeafPageLogSegments(db.leafPageLog, detachSet); err != nil {
 		return false, err
+	}
+	if !reportsCurrent {
+		// Without a complete current-segment snapshot, do not demote writable
+		// flags or report segments detached based on a missing inventory.
+		return false, nil
 	}
 	stillCurrent, err := db.currentLeafPageLogRawFileIDSet()
 	if err != nil {

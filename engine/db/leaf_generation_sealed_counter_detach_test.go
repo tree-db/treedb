@@ -514,11 +514,33 @@ func TestLeafGenerationGC_DetachesFallbackWhenLogDoesNotReportSegments(t *testin
 	writeLeafGenerationKeys(t, database, "fb", 256, 'b')
 
 	// Wrap a nil-reporting stub so it implements ONLY LeafPageLogSealedSegmentDetacher.
+	if err := database.valueLogManager.PromoteCurrentWritable(fileID1); err != nil {
+		t.Fatalf("PromoteCurrentWritable(fileID1): %v", err)
+	}
+	isWritable := func(target uint32) bool {
+		for _, id := range database.valueLogManager.CurrentWritableFileIDs() {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
 	var emptyBase LeafPageLog
 	detacher := &detachOnlyLeafLog{LeafPageLog: emptyBase}
 	database.SetLeafPageLog(detacher)
 	t.Cleanup(func() { database.SetLeafPageLog(leafLog) })
 
+	if detached, err := database.detachCompactStorageSealedLeafWriters(); err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWriters: %v", err)
+	} else if detached {
+		t.Fatalf("expected detached=false when log cannot report current segments")
+	}
+	if !isWritable(fileID1) {
+		t.Fatalf("expected writable flag on fileID1=%d preserved without complete current-segment snapshot", fileID1)
+	}
+
+	detacher.detachCalls.Store(0)
+	detacher.lastIDs = nil
 	if _, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
 		DetachSealedCurrentWriters: true,
 	}); err != nil {
@@ -529,6 +551,9 @@ func TestLeafGenerationGC_DetachesFallbackWhenLogDoesNotReportSegments(t *testin
 	}
 	if _, ok := detacher.lastIDs[raw1]; !ok {
 		t.Fatalf("expected sealed raw1=%d passed to detach-only log, got %v", raw1, detacher.lastIDs)
+	}
+	if !isWritable(fileID1) {
+		t.Fatalf("expected GC not to demote fileID1=%d without complete current-segment snapshot", fileID1)
 	}
 }
 

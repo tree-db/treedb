@@ -277,6 +277,130 @@ func TestCommitSeqForSystemRootPostPublishTOCTOU(t *testing.T) {
 		}
 	})
 
+	t.Run("prepared_indexed_async_flush_queued_run_survives_min_base_commit_seq_rewrite", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "async_queued",
+			Options: CollectionOptions{
+				BufferedIndexedWrites: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "by_kind", Field: "kind", ValueType: IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("async_queued")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		if _, err := col.Insert([]byte("a1"), []byte(`{"kind":"x"}`)); err != nil {
+			t.Fatalf("insert a1: %v", err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("flush a1: %v", err)
+		}
+		if _, err := col.Insert([]byte("a2"), []byte(`{"kind":"y"}`)); err != nil {
+			t.Fatalf("insert a2: %v", err)
+		}
+
+		work, err := col.prepareIndexedAsyncPublish()
+		if err != nil || work == nil {
+			t.Fatalf("prepareIndexedAsyncPublish: work=%v err=%v", work, err)
+		}
+		if work.pin != nil {
+			defer func() { _ = work.pin.Close() }()
+		}
+
+		// Queue another indexed write while the async publish is still in flight
+		// so completion retargets the queued run onto the newly published roots.
+		if _, err := col.Insert([]byte("a3"), []byte(`{"kind":"z"}`)); err != nil {
+			t.Fatalf("insert queued a3: %v", err)
+		}
+
+		var hookFired atomic.Int32
+		var publishedSeq, publishedSysRoot uint64
+		var racingSeq, racingSysRoot uint64
+		primaryRootName := collectionPrimaryRootName("async_queued")
+		setAfterPublishBeforeCommitSeqTestHook(t, func() {
+			if !hookFired.CompareAndSwap(0, 1) {
+				return
+			}
+			publishedSeq, publishedSysRoot = dbCommitSeqAndSystemRoot(d)
+			_, _, _ = rewriteRootCopyWithIdenticalData(t, d, "async_queued", primaryRootName)
+			racingSeq, racingSysRoot = dbCommitSeqAndSystemRoot(d)
+		})
+
+		if err := col.publishPreparedIndexedFlush(work); err != nil {
+			t.Fatalf("publishPreparedIndexedFlush: %v", err)
+		}
+		if hookFired.Load() != 1 || racingSysRoot == publishedSysRoot || racingSeq <= publishedSeq {
+			t.Fatalf("hook/race did not advance state: fired=%d pub=(%d,%d) race=(%d,%d)", hookFired.Load(), publishedSeq, publishedSysRoot, racingSeq, racingSysRoot)
+		}
+
+		col.writeDomain.mu.RLock()
+		gotDomainSeq := col.writeDomain.baseCommitSeq
+		gotDomainSysRoot := col.writeDomain.baseSystemRoot
+		oldPrimary := col.writeDomain.primaryRoot
+		stillQueued := col.writeDomain.count > 0 && hasBufferedIndexedRootRuns(col.writeDomain)
+		col.writeDomain.mu.RUnlock()
+		if gotDomainSeq != publishedSeq || gotDomainSysRoot != publishedSysRoot {
+			t.Fatalf("async domain state=(seq=%d sys=%d), want exact published (seq=%d sys=%d)", gotDomainSeq, gotDomainSysRoot, publishedSeq, publishedSysRoot)
+		}
+		if !stillQueued {
+			t.Fatal("expected queued indexed run a3 to remain pending after async completion")
+		}
+		if got := col.writeDomain.catalogCache.Load(); got == nil || got.commitSeq != publishedSeq || got.systemRoot != publishedSysRoot {
+			t.Fatalf("async domain catalogCache=%+v, want exact published (seq=%d sys=%d)", got, publishedSeq, publishedSysRoot)
+		}
+
+		// Certify the racing physical rewrite only when baseCommitSeq is nonzero
+		// in [publishedSeq, racingSeq). A zero baseCommitSeq would fail closed.
+		setAfterPublishBeforeCommitSeqTestHook(t, nil)
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		cat, err := loadCollectionCatalog(snap, "async_queued")
+		_ = snap.Close()
+		if err != nil || cat == nil {
+			t.Fatalf("loadCollectionCatalog: cat=%v err=%v", cat, err)
+		}
+		newPrimary := cat.rootID(primaryRootName)
+		if newPrimary == oldPrimary {
+			t.Fatalf("expected rewritten primary root: old=%d new=%d", oldPrimary, newPrimary)
+		}
+		setPhysicalRootRewriteTestHook(t, func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
+			return p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq >= publishedSeq && baseCommitSeq < racingSeq
+		})
+
+		if err := col.Flush(); err != nil {
+			t.Fatalf("Flush queued a3 across minBaseCommitSeq>0 rewrite failed: %v", err)
+		}
+		for _, tc := range []struct {
+			id   string
+			want string
+		}{
+			{id: "a2", want: `"kind":"y"`},
+			{id: "a3", want: `"kind":"z"`},
+		} {
+			got, err := col.Get([]byte(tc.id))
+			if err != nil {
+				t.Fatalf("Get(%s): %v", tc.id, err)
+			}
+			if string(got) != "{"+tc.want+"}" {
+				t.Fatalf("Get(%s)=%q, want {%s}", tc.id, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("command_wal_txn_mvcc_commit_preserves_exact_commit_seq", func(t *testing.T) {
 		opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
 		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)

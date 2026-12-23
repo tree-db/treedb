@@ -40,6 +40,19 @@ func setFlushBufferedNoIndexBeforePublishTestHook(t *testing.T, fn func()) {
 	})
 }
 
+func setFlushBufferedIndexedBeforePublishTestHook(t *testing.T, fn func()) {
+	t.Helper()
+	prev := flushBufferedIndexedBeforePublishTestHook.Load()
+	if fn == nil {
+		flushBufferedIndexedBeforePublishTestHook.Store(nil)
+	} else {
+		flushBufferedIndexedBeforePublishTestHook.Store(&fn)
+	}
+	t.Cleanup(func() {
+		flushBufferedIndexedBeforePublishTestHook.Store(prev)
+	})
+}
+
 func encodeTemplateDocForTest(t *testing.T, enc *TemplateV1Encoder, fields []string, vals []any) []byte {
 	t.Helper()
 	doc, err := enc.EncodeDocument(fields, vals)
@@ -530,4 +543,308 @@ func TestCollectionBufferedNoIndexRealLeafGenerationPackRewrite(t *testing.T) {
 
 	assertTemplateDocStored(t, col, bufferedID, "mcp", "live", "yes")
 	assertTemplateDocStored(t, col, collectionMaintenanceTemplateID(42), "user-000000042")
+}
+
+func TestCollectionBufferedNoIndexRetryKeepsRootPagesPinned(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "trace_totals",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("trace_totals")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	var enc TemplateV1Encoder
+	if _, err := col.InsertBatch([][]byte{[]byte("p1")}, [][]byte{encodeTemplateDocForTest(t, &enc, []string{"service", "total"}, []any{"mcp", int64(1)})}); err != nil {
+		t.Fatalf("insert p1: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush p1: %v", err)
+	}
+	baseSeq, _ := dbCommitSeqAndSystemRoot(d)
+
+	bufferedID := []byte("b1")
+	if _, err := col.InsertBatch([][]byte{bufferedID}, [][]byte{encodeTemplateDocForTest(t, &enc, []string{"service", "bucket", "total"}, []any{"mcp", "h1", int64(2)})}); err != nil {
+		t.Fatalf("insert b1: %v", err)
+	}
+
+	primaryRootName := collectionPrimaryRootName("trace_totals")
+	var oldPrimary, newPrimary, rewriteSeq uint64
+	var beforePublishCalls atomic.Int32
+	var attempt0ActivePins, attempt1ActivePins uint64
+	var attempt0MinSeq, attempt1MinSeq uint64
+
+	setFlushBufferedNoIndexBeforePublishTestHook(t, func() {
+		call := beforePublishCalls.Add(1)
+		floor := d.PinAndFreelistFloorSnapshot()
+		if call == 1 {
+			attempt0ActivePins = floor.ActivePins
+			attempt0MinSeq = floor.MinPinnedSeq
+			oldPrimary, newPrimary, _ = rewriteRootCopyWithIdenticalData(t, d, "trace_totals", primaryRootName)
+			rewriteSeq, _ = dbCommitSeqAndSystemRoot(d)
+			return
+		}
+		if call == 2 {
+			attempt1ActivePins = floor.ActivePins
+			attempt1MinSeq = floor.MinPinnedSeq
+		}
+	})
+
+	var revalCalls atomic.Int32
+	var revalActivePins uint64
+	var revalMinSeq uint64
+	setPhysicalRootRewriteTestHook(t, func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
+		if p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq == baseSeq {
+			revalCalls.Add(1)
+			floor := d.PinAndFreelistFloorSnapshot()
+			revalActivePins = floor.ActivePins
+			revalMinSeq = floor.MinPinnedSeq
+			return true
+		}
+		return false
+	})
+
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush across retry physical rewrite failed: %v", err)
+	}
+	if got := beforePublishCalls.Load(); got != 2 {
+		t.Fatalf("beforePublishCalls=%d, want 2", got)
+	}
+	if attempt0ActivePins < 1 || attempt0MinSeq != baseSeq {
+		t.Fatalf("attempt 0 pin floor=(active=%d minSeq=%d), want active>=1 minSeq=%d", attempt0ActivePins, attempt0MinSeq, baseSeq)
+	}
+	if revalCalls.Load() != 1 {
+		t.Fatalf("revalCalls=%d, want 1", revalCalls.Load())
+	}
+	// Both the failed attempt's snapshot pin (baseSeq) and the replacement
+	// snapshot pin (rewriteSeq) must be live during retry revalidation.
+	if revalActivePins < 2 || revalMinSeq != baseSeq {
+		t.Fatalf("retry revalidation pin floor=(active=%d minSeq=%d), want active>=2 minSeq=%d (old pin must stay live until replacement validated)", revalActivePins, revalMinSeq, baseSeq)
+	}
+	// The retry publish must reuse the exact replacement snapshot without
+	// leaving the old pin held or re-acquiring a newer unvalidated snapshot.
+	if attempt1ActivePins != 1 || attempt1MinSeq != rewriteSeq {
+		t.Fatalf("attempt 1 pin floor=(active=%d minSeq=%d), want active=1 minSeq=%d", attempt1ActivePins, attempt1MinSeq, rewriteSeq)
+	}
+	assertTemplateDocStored(t, col, bufferedID, "mcp", "h1")
+}
+
+func TestCollectionBufferedIndexedFlushPinsBeforeRevalidation(t *testing.T) {
+	t.Run("direct_physical_rewrite_is_pinned_during_revalidation", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "items",
+			Options: CollectionOptions{
+				BufferedIndexedWrites: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "by_kind", Field: "kind", ValueType: IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		if _, err := col.Insert([]byte("k1"), []byte(`{"kind":"a"}`)); err != nil {
+			t.Fatalf("insert k1: %v", err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("flush k1: %v", err)
+		}
+		if _, err := col.Insert([]byte("k2"), []byte(`{"kind":"b"}`)); err != nil {
+			t.Fatalf("insert k2: %v", err)
+		}
+
+		primaryRootName := collectionPrimaryRootName("items")
+		oldPrimary, newPrimary, baseSeq := rewriteRootCopyWithIdenticalData(t, d, "items", primaryRootName)
+		rewriteSeq, _ := dbCommitSeqAndSystemRoot(d)
+
+		var revalCalls atomic.Int32
+		var revalActivePins uint64
+		var revalMinSeq uint64
+		setPhysicalRootRewriteTestHook(t, func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
+			if p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq == baseSeq {
+				revalCalls.Add(1)
+				floor := d.PinAndFreelistFloorSnapshot()
+				revalActivePins = floor.ActivePins
+				revalMinSeq = floor.MinPinnedSeq
+				return true
+			}
+			return false
+		})
+
+		if err := col.Flush(); err != nil {
+			t.Fatalf("Flush after physical rewrite failed: %v", err)
+		}
+		if revalCalls.Load() != 1 {
+			t.Fatalf("revalCalls=%d, want 1", revalCalls.Load())
+		}
+		if revalActivePins < 1 || revalMinSeq != rewriteSeq {
+			t.Fatalf("revalidation pin floor=(active=%d minSeq=%d), want active>=1 minSeq=%d", revalActivePins, revalMinSeq, rewriteSeq)
+		}
+		got, err := col.Get([]byte("k2"))
+		if err != nil || !strings.Contains(string(got), `"kind":"b"`) {
+			t.Fatalf("Get(k2)=(%q, %v), want kind=b", got, err)
+		}
+	})
+
+	t.Run("retry_physical_rewrite_keeps_old_pin_live_and_reuses_replacement_pin", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "items_retry",
+			Options: CollectionOptions{
+				BufferedIndexedWrites: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "by_kind", Field: "kind", ValueType: IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("items_retry")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		if _, err := col.Insert([]byte("k1"), []byte(`{"kind":"a"}`)); err != nil {
+			t.Fatalf("insert k1: %v", err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("flush k1: %v", err)
+		}
+		baseSeq, _ := dbCommitSeqAndSystemRoot(d)
+		if _, err := col.Insert([]byte("k2"), []byte(`{"kind":"b"}`)); err != nil {
+			t.Fatalf("insert k2: %v", err)
+		}
+
+		primaryRootName := collectionPrimaryRootName("items_retry")
+		var oldPrimary, newPrimary, rewriteSeq uint64
+		var beforePublishCalls atomic.Int32
+		var attempt0ActivePins, attempt1ActivePins uint64
+		var attempt0MinSeq, attempt1MinSeq uint64
+		setFlushBufferedIndexedBeforePublishTestHook(t, func() {
+			call := beforePublishCalls.Add(1)
+			floor := d.PinAndFreelistFloorSnapshot()
+			if call == 1 {
+				attempt0ActivePins = floor.ActivePins
+				attempt0MinSeq = floor.MinPinnedSeq
+				oldPrimary, newPrimary, _ = rewriteRootCopyWithIdenticalData(t, d, "items_retry", primaryRootName)
+				rewriteSeq, _ = dbCommitSeqAndSystemRoot(d)
+				return
+			}
+			if call == 2 {
+				attempt1ActivePins = floor.ActivePins
+				attempt1MinSeq = floor.MinPinnedSeq
+			}
+		})
+
+		var revalCalls atomic.Int32
+		var revalActivePins uint64
+		var revalMinSeq uint64
+		setPhysicalRootRewriteTestHook(t, func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
+			if p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq == baseSeq {
+				revalCalls.Add(1)
+				floor := d.PinAndFreelistFloorSnapshot()
+				revalActivePins = floor.ActivePins
+				revalMinSeq = floor.MinPinnedSeq
+				return true
+			}
+			return false
+		})
+
+		if err := col.Flush(); err != nil {
+			t.Fatalf("Flush across indexed retry physical rewrite failed: %v", err)
+		}
+		if got := beforePublishCalls.Load(); got != 2 {
+			t.Fatalf("beforePublishCalls=%d, want 2", got)
+		}
+		if attempt0ActivePins < 1 || attempt0MinSeq != baseSeq {
+			t.Fatalf("attempt 0 pin floor=(active=%d minSeq=%d), want active>=1 minSeq=%d", attempt0ActivePins, attempt0MinSeq, baseSeq)
+		}
+		if revalCalls.Load() != 1 {
+			t.Fatalf("revalCalls=%d, want 1", revalCalls.Load())
+		}
+		if revalActivePins < 2 || revalMinSeq != baseSeq {
+			t.Fatalf("indexed retry revalidation pin floor=(active=%d minSeq=%d), want active>=2 minSeq=%d", revalActivePins, revalMinSeq, baseSeq)
+		}
+		if attempt1ActivePins != 1 || attempt1MinSeq != rewriteSeq {
+			t.Fatalf("attempt 1 pin floor=(active=%d minSeq=%d), want active=1 minSeq=%d", attempt1ActivePins, attempt1MinSeq, rewriteSeq)
+		}
+		got, err := col.Get([]byte("k2"))
+		if err != nil || !strings.Contains(string(got), `"kind":"b"`) {
+			t.Fatalf("Get(k2)=(%q, %v), want kind=b", got, err)
+		}
+	})
+
+	t.Run("uncertified_update_flush_fails_closed", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "items_reject",
+			Options: CollectionOptions{
+				BufferedIndexedWrites: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "by_kind", Field: "kind", ValueType: IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("items_reject")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		if _, err := col.Insert([]byte("k1"), []byte(`{"kind":"a"}`)); err != nil {
+			t.Fatalf("insert k1: %v", err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("flush k1: %v", err)
+		}
+		if _, _, err := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+			return []byte(`{"kind":"b"}`), true, nil
+		}); err != nil {
+			t.Fatalf("update k1: %v", err)
+		}
+
+		primaryRootName := collectionPrimaryRootName("items_reject")
+		rewriteRootCopyWithIdenticalData(t, d, "items_reject", primaryRootName)
+		setPhysicalRootRewriteTestHook(t, func(*pager.Pager, uint64, uint64, uint64) bool { return false })
+
+		if err := col.Flush(); !errors.Is(err, ErrConcurrentMutation) {
+			t.Fatalf("Flush err=%v, want ErrConcurrentMutation", err)
+		}
+	})
 }

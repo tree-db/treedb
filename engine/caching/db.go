@@ -44832,9 +44832,6 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 	debugPtr bool,
 	valueLogEnabled bool,
 	eligibleIdxs []int,
-	allowPointers bool,
-	eligibleCount int,
-	materializeCommandWALPointers bool,
 ) {
 	shardCount := len(b.db.mutableShards)
 	shardAdds := b.shardAdds
@@ -44953,35 +44950,19 @@ func (b *Batch) cowWriteRegularPrecheck(syncWrite bool) (
 				}
 			}
 		}
-		eligibleCountTotal := len(eligibleIdxs)
-		allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
-		eligibleCount = eligibleCountTotal
-		materializeCommandWALPointers = durability == journalDurabilitySync &&
-			allowPointers &&
-			b.commandWALCanMaterializeValueLogPointers(eligibleIdxs)
-		if debugPtr && eligibleCountTotal > 0 {
-			b.db.debugPtrEligible.Add(int64(eligibleCountTotal))
-			if !valueLogEnabled {
-				b.db.debugPtrDisabled.Add(int64(eligibleCountTotal))
-			} else if !allowPointers {
-				b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
-			}
-		}
+		b.eligibleIdxs = eligibleIdxs
 	}
-	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs, allowPointers, eligibleCount, materializeCommandWALPointers
+	return allDeletes, durability, debugPtr, valueLogEnabled, eligibleIdxs
 }
 
 func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), releaseCallbackLeaseOnUnwind bool) error {
 	var (
-		cowPrechecked                    bool
-		cowAllDeletes                    bool
-		cowDurability                    journalDurability
-		cowDebugPtr                      bool
-		cowValueLogEnabled               bool
-		cowEligibleIdxs                  []int
-		cowAllowPointers                 bool
-		cowEligibleCount                 int
-		cowMaterializeCommandWALPointers bool
+		cowPrechecked      bool
+		cowAllDeletes      bool
+		cowDurability      journalDurability
+		cowDebugPtr        bool
+		cowValueLogEnabled bool
+		cowEligibleIdxs    []int
 	)
 	if b.db.cow != nil {
 		if len(b.entries) == 0 && b.cowState.native == nil {
@@ -45010,7 +44991,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			// Run batch-local pre-checks and value-log eligibility scanning
 			// before acquiring writerMu to shorten the publication lock hold.
 			cowPrechecked = true
-			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs, cowAllowPointers, cowEligibleCount, cowMaterializeCommandWALPointers = b.cowWriteRegularPrecheck(syncWrite)
+			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs = b.cowWriteRegularPrecheck(syncWrite)
 		}
 		var leaseWaitStart time.Time
 		if valuelog.HotPathStatsCompiledIn {
@@ -45202,9 +45183,23 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		valueLogEnabled = cowValueLogEnabled
 		eligibleIdxs = cowEligibleIdxs
 		eligibleCountTotal = len(eligibleIdxs)
-		allowPointers = cowAllowPointers
-		eligibleCount = cowEligibleCount
-		materializeCommandWALPointers = cowMaterializeCommandWALPointers
+		eligibleCount = eligibleCountTotal
+		if !allDeletes {
+			// Evaluate value-log hard-cap policy under writerMu so it stays
+			// consistent with rollover preflight and lane path state.
+			allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
+			materializeCommandWALPointers = durability == journalDurabilitySync &&
+				allowPointers &&
+				b.commandWALCanMaterializeValueLogPointers(eligibleIdxs)
+			if debugPtr && eligibleCountTotal > 0 {
+				b.db.debugPtrEligible.Add(int64(eligibleCountTotal))
+				if !valueLogEnabled {
+					b.db.debugPtrDisabled.Add(int64(eligibleCountTotal))
+				} else if !allowPointers {
+					b.db.debugPtrDenied.Add(int64(eligibleCountTotal))
+				}
+			}
+		}
 		zeroInlineWALBatch = !b.db.disableJournal
 		zeroInlineValueLen = -1
 		if zeroInlineWALBatch {

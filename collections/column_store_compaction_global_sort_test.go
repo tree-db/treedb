@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2094,5 +2095,62 @@ func TestGlobalSortMergePhase1InMemBetweenPerWorkerAndTotalBudget(t *testing.T) 
 	}
 	if spillChunks != 0 {
 		t.Fatalf("expected 0 Phase 1 spill chunks, got %d", spillChunks)
+	}
+}
+
+func TestGlobalSortSpillFramedDirectWriteRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "framed.spill")
+	fh, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create spill file: %v", err)
+	}
+	w := &globalSortSpillBucketWriter{
+		path: path,
+		file: fh,
+		bw:   bufio.NewWriterSize(fh, 4096),
+	}
+
+	makeFramed := func(payload []byte) []byte {
+		framed := make([]byte, 4+len(payload))
+		binary.LittleEndian.PutUint32(framed[:4], uint32(len(payload)))
+		copy(framed[4:], payload)
+		return framed
+	}
+
+	// 1. Small buffered frame (leaves Buffered() > 0).
+	p1 := bytes.Repeat([]byte("small-buffered-"), 16)
+	// 2. Large frame >= bw.Size() while Buffered() > 0 (must flush then direct-write).
+	p2 := bytes.Repeat([]byte("large-direct-"), 512)
+	// 3. Large frame >= bw.Size() while Buffered() == 0 (direct-write path).
+	p3 := bytes.Repeat([]byte("large-clean-"), 600)
+	// 4. Trailing small buffered frame.
+	p4 := bytes.Repeat([]byte("tail-"), 10)
+
+	for i, p := range [][]byte{p1, p2, p3, p4} {
+		if err := w.appendFramedChunk(makeFramed(p), i+1); err != nil {
+			t.Fatalf("appendFramedChunk(%d): %v", i, err)
+		}
+	}
+	if err := w.close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	if w.rows != 10 {
+		t.Fatalf("rows=%d want 10", w.rows)
+	}
+
+	stream, err := openGlobalSortSpillStream(path)
+	if err != nil {
+		t.Fatalf("openGlobalSortSpillStream: %v", err)
+	}
+	defer func() { _ = stream.close() }()
+
+	for i, want := range [][]byte{p1, p2, p3, p4} {
+		got, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got, want) {
+			t.Fatalf("frame %d mismatch: ok=%v err=%v len=%d want=%d", i, ok, err, len(got), len(want))
+		}
+	}
+	if _, ok, err := stream.nextChunk(); err != nil || ok {
+		t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
 	}
 }

@@ -30,8 +30,8 @@ import (
 const (
 	globalSortMaxSpillBuckets                        = 256
 	globalSortMaxSamplesTotal                        = 262144
-	globalSortSpillBufBytes                          = 128 << 10
-	globalSortSpillReadBufBytes                      = 256 << 10
+	globalSortSpillBufBytes                          = 512 << 10
+	globalSortSpillReadBufBytes                      = 1 << 20
 	globalSortSpillChunkCompressedFlag        uint32 = 1 << 31
 	globalSortMaxWorkers                             = 16
 	globalSortMergeMaxBucketWorkers                  = 16
@@ -2217,6 +2217,15 @@ type globalSortSpillEncodeScratch struct {
 	remapEpoch   uint32
 }
 
+func (s *globalSortSpillEncodeScratch) prepareCodes(n int) []uint32 {
+	if cap(s.codes) < n {
+		s.codes = make([]uint32, n)
+	} else {
+		s.codes = s.codes[:n]
+	}
+	return s.codes
+}
+
 func (s *globalSortSpillEncodeScratch) prepareBuffers(n int) ([]uint8, []uint32) {
 	if cap(s.flags) < n {
 		s.flags = make([]uint8, n)
@@ -2384,18 +2393,32 @@ func encodeGlobalSortSpillChunk(
 	refs []spillRowRef,
 	scratch *globalSortSpillEncodeScratch,
 ) ([]byte, error) {
+	return encodeGlobalSortSpillChunkAt(dst, 0, cols, colRoutes, partIDs, rowAssetVals, partBuf, refs, scratch)
+}
+
+func encodeGlobalSortSpillChunkAt(
+	dst []byte,
+	headReserve int,
+	cols []ColumnStoreColumn,
+	colRoutes []insertOnlyColumnRoute,
+	partIDs *globalSortPartIDs,
+	rowAssetVals [][]columnDeclaredValue,
+	partBuf *globalSortTypedPartBuffer,
+	refs []spillRowRef,
+	scratch *globalSortSpillEncodeScratch,
+) ([]byte, error) {
 	if scratch == nil {
 		scratch = &globalSortSpillEncodeScratch{}
 	}
 	n := len(refs)
-	if estCap := estimateGlobalSortSpillChunkBytes(cols, partIDs, n); cap(dst) < estCap {
+	if estCap := headReserve + estimateGlobalSortSpillChunkBytes(cols, partIDs, n); cap(dst) < estCap {
 		newCap := cap(dst) * 2
 		if newCap < estCap {
 			newCap = estCap
 		}
-		dst = make([]byte, 0, newCap)
+		dst = make([]byte, headReserve, newCap)
 	} else {
-		dst = dst[:0]
+		dst = dst[:headReserve]
 	}
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
 	if partIDs.isDenseRange {
@@ -2443,7 +2466,8 @@ func encodeGlobalSortSpillChunk(
 	for colIdx, colSpec := range cols {
 		route := colRoutes[colIdx]
 		if colSpec.ValueType == ColumnStoreValueString {
-			flags, codes := scratch.prepareBuffers(n)
+			var flags []uint8
+			var codes []uint32
 			allPresent := true
 			fastMapped := false
 
@@ -2453,6 +2477,7 @@ func encodeGlobalSortSpillChunk(
 					switch tc.kind {
 					case gsPartColString:
 						fastMapped = true
+						codes = scratch.prepareCodes(n)
 						dictLen := len(tc.dictByCode)
 						epoch := scratch.nextRemapEpoch(dictLen)
 						localIdx := scratch.localDictIdx[:0]
@@ -2475,21 +2500,56 @@ func encodeGlobalSortSpillChunk(
 							}
 						}
 						scratch.localDictIdx = localIdx
+						srcDict := tc.dictByCode
+						dictBytes := 0
+						for _, sc := range localIdx {
+							sLen := len(srcDict[sc])
+							if sLen < 0x80 {
+								dictBytes += 1 + sLen
+							} else {
+								dictBytes += binary.MaxVarintLen64 + sLen
+							}
+						}
+						dst = slices.Grow(dst, 5+dictBytes+n)
 						dst = append(dst, 0) // all present
 						dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localIdx)))
-						srcDict := tc.dictByCode
 						for _, sc := range localIdx {
 							s := srcDict[sc]
-							dst = appendUvarint(dst, uint64(len(s)))
+							if len(s) < 0x80 {
+								dst = append(dst, byte(len(s)))
+							} else {
+								dst = appendUvarint(dst, uint64(len(s)))
+							}
 							dst = append(dst, s...)
 						}
 						if len(localIdx) <= 0x80 {
 							base := len(dst)
-							dst = slices.Grow(dst, n)[:base+n]
+							dst = dst[:base+n]
 							out := dst[base:]
+							if n > 0 {
+								_ = out[n-1]
+								_ = codes[n-1]
+							}
 							for i := 0; i < n; i++ {
 								out[i] = byte(codes[i])
 							}
+						} else if len(localIdx) <= 0x4000 {
+							base := len(dst)
+							dst = slices.Grow(dst, n*2)[:base+n*2]
+							out := dst[base:]
+							pos := 0
+							for i := 0; i < n; i++ {
+								c := codes[i]
+								if c < 0x80 {
+									out[pos] = byte(c)
+									pos++
+								} else {
+									out[pos] = byte(c) | 0x80
+									out[pos+1] = byte(c >> 7)
+									pos += 2
+								}
+							}
+							dst = dst[:base+pos]
 						} else {
 							dst = slices.Grow(dst, n*2)
 							for i := 0; i < n; i++ {
@@ -2504,6 +2564,7 @@ func encodeGlobalSortSpillChunk(
 					case gsPartColNullableScalar:
 						if tc.scalarType == typedColumnCompactScalarString {
 							fastMapped = true
+							flags, codes = scratch.prepareBuffers(n)
 							dictLen := len(tc.dictByCode)
 							epoch := scratch.nextRemapEpoch(dictLen)
 							localIdx := scratch.localDictIdx[:0]
@@ -2540,6 +2601,21 @@ func encodeGlobalSortSpillChunk(
 								}
 							}
 							scratch.localDictIdx = localIdx
+							srcDict := tc.dictByCode
+							dictBytes := 0
+							for _, sc := range localIdx {
+								sLen := len(srcDict[sc])
+								if sLen < 0x80 {
+									dictBytes += 1 + sLen
+								} else {
+									dictBytes += binary.MaxVarintLen64 + sLen
+								}
+							}
+							flagBytes := 1
+							if !allPresent {
+								flagBytes += n
+							}
+							dst = slices.Grow(dst, flagBytes+4+dictBytes+n)
 							if allPresent {
 								dst = append(dst, 0)
 							} else {
@@ -2547,19 +2623,35 @@ func encodeGlobalSortSpillChunk(
 								dst = append(dst, flags...)
 							}
 							dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localIdx)))
-							srcDict := tc.dictByCode
 							for _, sc := range localIdx {
 								s := srcDict[sc]
-								dst = appendUvarint(dst, uint64(len(s)))
+								if len(s) < 0x80 {
+									dst = append(dst, byte(len(s)))
+								} else {
+									dst = appendUvarint(dst, uint64(len(s)))
+								}
 								dst = append(dst, s...)
 							}
-							for i := 0; i < n; i++ {
-								if allPresent || flags[i] == compactFlagPresent {
-									c := codes[i]
-									if c < 0x80 {
-										dst = append(dst, byte(c))
-									} else {
-										dst = appendUvarint(dst, uint64(c))
+							if allPresent && len(localIdx) <= 0x80 {
+								base := len(dst)
+								dst = dst[:base+n]
+								out := dst[base:]
+								if n > 0 {
+									_ = out[n-1]
+									_ = codes[n-1]
+								}
+								for i := 0; i < n; i++ {
+									out[i] = byte(codes[i])
+								}
+							} else {
+								for i := 0; i < n; i++ {
+									if allPresent || flags[i] == compactFlagPresent {
+										c := codes[i]
+										if c < 0x80 {
+											dst = append(dst, byte(c))
+										} else {
+											dst = appendUvarint(dst, uint64(c))
+										}
 									}
 								}
 							}
@@ -2569,6 +2661,7 @@ func encodeGlobalSortSpillChunk(
 			}
 
 			if !fastMapped {
+				flags, codes = scratch.prepareBuffers(n)
 				scratch.resetLocalDictMap()
 				localDict := scratch.localDict
 				localDictMap := scratch.localDictMap
@@ -2600,6 +2693,19 @@ func encodeGlobalSortSpillChunk(
 					codes[i] = code
 				}
 				scratch.localDict = localDict
+				dictBytes := 0
+				for _, s := range localDict {
+					if len(s) < 0x80 {
+						dictBytes += 1 + len(s)
+					} else {
+						dictBytes += binary.MaxVarintLen64 + len(s)
+					}
+				}
+				flagBytes := 1
+				if !allPresent {
+					flagBytes += n
+				}
+				dst = slices.Grow(dst, flagBytes+4+dictBytes+n)
 				if allPresent {
 					dst = append(dst, 0)
 				} else {
@@ -2608,7 +2714,11 @@ func encodeGlobalSortSpillChunk(
 				}
 				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localDict)))
 				for _, s := range localDict {
-					dst = appendUvarint(dst, uint64(len(s)))
+					if len(s) < 0x80 {
+						dst = append(dst, byte(len(s)))
+					} else {
+						dst = appendUvarint(dst, uint64(len(s)))
+					}
 					dst = append(dst, s...)
 				}
 				for i := 0; i < n; i++ {
@@ -2798,34 +2908,49 @@ func encodeGlobalSortSpillChunk(
 					srcVals := tc.i64
 					switch vt {
 					case "int64", "double":
-						dst = slices.Grow(dst, n*8)
+						base := len(dst)
+						dst = slices.Grow(dst, n*8)[:base+n*8]
+						out := dst[base:]
+						off := 0
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint64(dst, uint64(srcVals[ref.partRow]))
+								binary.LittleEndian.PutUint64(out[off:], uint64(srcVals[ref.partRow]))
+								off += 8
 							}
 						}
+						dst = dst[:base+off]
 					case "float32":
-						dst = slices.Grow(dst, n*4)
+						base := len(dst)
+						dst = slices.Grow(dst, n*4)[:base+n*4]
+						out := dst[base:]
+						off := 0
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
 								if uint64(raw) > uint64(^uint32(0)) {
 									return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", ref.partRow, tc.colName, raw)
 								}
-								dst = binary.LittleEndian.AppendUint32(dst, uint32(raw))
+								binary.LittleEndian.PutUint32(out[off:], uint32(raw))
+								off += 4
 							}
 						}
+						dst = dst[:base+off]
 					case "bool":
-						dst = slices.Grow(dst, n)
+						base := len(dst)
+						dst = slices.Grow(dst, n)[:base+n]
+						out := dst[base:]
+						off := 0
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
 								if uint64(raw) > 1 {
 									return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", ref.partRow, tc.colName, raw)
 								}
-								dst = append(dst, byte(raw))
+								out[off] = byte(raw)
+								off++
 							}
 						}
+						dst = dst[:base+off]
 					}
 					continue
 				}
@@ -2862,22 +2987,69 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 		return nil
 	}
 	baseRows := bucket.rows
-	bucket.idOffsets = slices.Grow(bucket.idOffsets, n)
-	for i := 0; i < n; i++ {
-		idLen, err := r.readUvarint()
-		if err != nil {
-			return err
+	baseOff := len(bucket.idOffsets)
+	bucket.idOffsets = slices.Grow(bucket.idOffsets, n)[:baseOff+n]
+	dstOff := bucket.idOffsets[baseOff : baseOff+n]
+	bucket.idArena = slices.Grow(bucket.idArena, n*8)
+	idArena := bucket.idArena
+	data := r.data
+	pos := r.pos
+	if uint64(len(idArena))+uint64(len(data)-pos) <= math.MaxUint32 {
+		for i := 0; i < n; i++ {
+			if pos >= len(data) {
+				return io.ErrUnexpectedEOF
+			}
+			var idLen uint64
+			if b := data[pos]; b < 0x80 {
+				idLen = uint64(b)
+				pos++
+			} else {
+				v, sz := binary.Uvarint(data[pos:])
+				if sz <= 0 {
+					return io.ErrUnexpectedEOF
+				}
+				idLen = v
+				pos += sz
+			}
+			end := pos + int(idLen)
+			if idLen > uint64(len(data)-pos) {
+				return io.ErrUnexpectedEOF
+			}
+			idArena = append(idArena, data[pos:end]...)
+			dstOff[i] = uint32(len(idArena))
+			pos = end
 		}
-		idBytes, err := r.readBytes(int(idLen))
-		if err != nil {
-			return err
+	} else {
+		for i := 0; i < n; i++ {
+			if pos >= len(data) {
+				return io.ErrUnexpectedEOF
+			}
+			var idLen uint64
+			if b := data[pos]; b < 0x80 {
+				idLen = uint64(b)
+				pos++
+			} else {
+				v, sz := binary.Uvarint(data[pos:])
+				if sz <= 0 {
+					return io.ErrUnexpectedEOF
+				}
+				idLen = v
+				pos += sz
+			}
+			if idLen > uint64(len(data)-pos) {
+				return io.ErrUnexpectedEOF
+			}
+			if uint64(len(idArena))+idLen > math.MaxUint32 {
+				return fmt.Errorf("collections: global sort-merge bucket id arena exceeds uint32 capacity")
+			}
+			end := pos + int(idLen)
+			idArena = append(idArena, data[pos:end]...)
+			dstOff[i] = uint32(len(idArena))
+			pos = end
 		}
-		if uint64(len(bucket.idArena))+uint64(len(idBytes)) > math.MaxUint32 {
-			return fmt.Errorf("collections: global sort-merge bucket id arena exceeds uint32 capacity")
-		}
-		bucket.idArena = append(bucket.idArena, idBytes...)
-		bucket.idOffsets = append(bucket.idOffsets, uint32(len(bucket.idArena)))
 	}
+	bucket.idArena = idArena
+	r.pos = pos
 
 	for colIdx := range bucket.cols {
 		col := &bucket.cols[colIdx]
@@ -2912,40 +3084,67 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			dictLen := int(dictLen32)
 			remap := scratch.ensureRemap(dictLen)
 			firstChunk := col.strDict.count() == 0 && dictLen > 0
+			dictData := r.data
+			dictPos := r.pos
 			if firstChunk {
 				col.strDict.reserve(dictLen, dictLen*16)
 				for j := 0; j < dictLen; j++ {
-					sLen, err := r.readUvarint()
+					if dictPos >= len(dictData) {
+						return io.ErrUnexpectedEOF
+					}
+					var sLen uint64
+					if b := dictData[dictPos]; b < 0x80 {
+						sLen = uint64(b)
+						dictPos++
+					} else {
+						v, sz := binary.Uvarint(dictData[dictPos:])
+						if sz <= 0 {
+							return io.ErrUnexpectedEOF
+						}
+						sLen = v
+						dictPos += sz
+					}
+					if sLen > uint64(len(dictData)-dictPos) {
+						return io.ErrUnexpectedEOF
+					}
+					end := dictPos + int(sLen)
+					code, err := col.strDict.appendUnique(dictData[dictPos:end])
 					if err != nil {
 						return err
 					}
-					sBytes, err := r.readBytes(int(sLen))
-					if err != nil {
-						return err
-					}
-					code, err := col.strDict.appendUnique(sBytes)
-					if err != nil {
-						return err
-					}
+					dictPos = end
 					remap[j] = code
 				}
 			} else {
 				for j := 0; j < dictLen; j++ {
-					sLen, err := r.readUvarint()
+					if dictPos >= len(dictData) {
+						return io.ErrUnexpectedEOF
+					}
+					var sLen uint64
+					if b := dictData[dictPos]; b < 0x80 {
+						sLen = uint64(b)
+						dictPos++
+					} else {
+						v, sz := binary.Uvarint(dictData[dictPos:])
+						if sz <= 0 {
+							return io.ErrUnexpectedEOF
+						}
+						sLen = v
+						dictPos += sz
+					}
+					if sLen > uint64(len(dictData)-dictPos) {
+						return io.ErrUnexpectedEOF
+					}
+					end := dictPos + int(sLen)
+					code, _, err := col.strDict.intern(dictData[dictPos:end])
 					if err != nil {
 						return err
 					}
-					sBytes, err := r.readBytes(int(sLen))
-					if err != nil {
-						return err
-					}
-					code, _, err := col.strDict.intern(sBytes)
-					if err != nil {
-						return err
-					}
+					dictPos = end
 					remap[j] = code
 				}
 			}
+			r.pos = dictPos
 			baseC := len(col.codes)
 			col.codes = slices.Grow(col.codes, n)[:baseC+n]
 			dstCodes := col.codes[baseC:]
@@ -3044,7 +3243,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					if err != nil {
 						return err
 					}
-					for i := range dst {
+					if n > 0 {
+						_ = dst[n-1]
+						_ = src[n*8-1]
+					}
+					for i := 0; i < n; i++ {
 						dst[i] = int64(binary.LittleEndian.Uint64(src[i*8:]))
 					}
 				} else {
@@ -3069,7 +3272,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					if err != nil {
 						return err
 					}
-					for i := range dst {
+					if n > 0 {
+						_ = dst[n-1]
+						_ = src[n*4-1]
+					}
+					for i := 0; i < n; i++ {
 						dst[i] = int32(binary.LittleEndian.Uint32(src[i*4:]))
 					}
 				} else {
@@ -3144,7 +3351,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					if err != nil {
 						return err
 					}
-					for i := range dst {
+					if n > 0 {
+						_ = dst[n-1]
+						_ = src[n*8-1]
+					}
+					for i := 0; i < n; i++ {
 						dst[i] = binary.LittleEndian.Uint64(src[i*8:])
 					}
 				} else {
@@ -3242,7 +3453,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					if err != nil {
 						return err
 					}
-					for i := range dst {
+					if n > 0 {
+						_ = dst[n-1]
+						_ = src[n*8-1]
+					}
+					for i := 0; i < n; i++ {
 						dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(src[i*8:]))
 					}
 				} else {
@@ -3423,6 +3638,28 @@ func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, compBuf *[]byte) er
 	}
 	_, err := bw.Write(raw)
 	return err
+}
+
+func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(framed) >= w.bw.Size() {
+		if w.bw.Buffered() > 0 {
+			if err := w.bw.Flush(); err != nil {
+				return err
+			}
+		}
+		if _, err := w.file.Write(framed); err != nil {
+			return err
+		}
+		w.rows += rowCount
+		return nil
+	}
+	if _, err := w.bw.Write(framed); err != nil {
+		return err
+	}
+	w.rows += rowCount
+	return nil
 }
 
 func (w *globalSortSpillBucketWriter) appendChunk(payload []byte, compressed bool, rowCount int) error {
@@ -8163,26 +8400,28 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					if len(refs) == 0 {
 						continue
 					}
-					chunkRaw, err = encodeGlobalSortSpillChunk(chunkRaw, state.cfg.Columns, colRoutes, &partIDs, rowAssetVals, &partBuf, refs, &encodeScratch)
+					chunkRaw, err = encodeGlobalSortSpillChunkAt(chunkRaw, 4, state.cfg.Columns, colRoutes, &partIDs, rowAssetVals, &partBuf, refs, &encodeScratch)
 					if err != nil {
 						partBuf.resetRefs()
 						setErr(err)
 						return
 					}
-					payload := chunkRaw
-					compressed := false
-					if globalSortCompressSpillChunks && len(chunkRaw) >= 256 {
-						maxComp := s2.MaxEncodedLen(len(chunkRaw))
-						if cap(chunkComp) < maxComp {
-							chunkComp = make([]byte, maxComp)
+					rawPayload := chunkRaw[4:]
+					framed := chunkRaw
+					hdrVal := uint32(len(rawPayload))
+					if globalSortCompressSpillChunks && len(rawPayload) >= 256 {
+						maxComp := s2.MaxEncodedLen(len(rawPayload))
+						if cap(chunkComp) < 4+maxComp {
+							chunkComp = make([]byte, 4+maxComp)
 						}
-						comp := s2.Encode(chunkComp[:maxComp], chunkRaw)
-						if len(comp) < len(chunkRaw)-(len(chunkRaw)>>4) {
-							payload = comp
-							compressed = true
+						comp := s2.Encode(chunkComp[4:4+maxComp], rawPayload)
+						if len(comp) < len(rawPayload)-(len(rawPayload)>>4) {
+							hdrVal = uint32(len(comp)) | globalSortSpillChunkCompressedFlag
+							framed = chunkComp[:4+len(comp)]
 						}
 					}
-					if err := writers[b].appendChunk(payload, compressed, len(refs)); err != nil {
+					binary.LittleEndian.PutUint32(framed[:4], hdrVal)
+					if err := writers[b].appendFramedChunk(framed, len(refs)); err != nil {
 						partBuf.resetRefs()
 						setErr(err)
 						return

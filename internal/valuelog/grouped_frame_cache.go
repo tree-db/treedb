@@ -515,6 +515,16 @@ func (c *groupedFrameCache) reserveDeficit(n int) int {
 	return int(deficit)
 }
 
+func groupedFrameRawChargeBytes(raw []byte, pooled bool) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	if pooled && cap(raw) > len(raw) {
+		return cap(raw)
+	}
+	return len(raw)
+}
+
 func slotReclaimableBytes(slot *groupedFrameCacheSlot) int {
 	if slot == nil || !slot.valid {
 		return 0
@@ -524,7 +534,7 @@ func slotReclaimableBytes(slot *groupedFrameCacheSlot) int {
 	if slot.buf != nil && slot.buf.refs.Load() > 1 {
 		return 0
 	}
-	return int(slot.rawLen)
+	return groupedFrameRawChargeBytes(slot.raw, slot.rawPooled)
 }
 
 func (c *groupedFrameCache) releaseRetained(n int) {
@@ -645,7 +655,7 @@ func (c *groupedFrameCache) releaseRawWithMode(raw []byte, pooled, nonBlocking b
 	if c == nil || (len(raw) == 0 && (!pooled || cap(raw) == 0)) {
 		return
 	}
-	c.releaseRetained(len(raw))
+	c.releaseRetained(groupedFrameRawChargeBytes(raw, pooled))
 	if !pooled {
 		return
 	}
@@ -1880,8 +1890,9 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 	var sk *groupedFrameTinyLFU
 	var candEst uint8
 
+	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
 	if !s.allocated.Load() {
-		if !c.reserveWithPeerEvict(len(raw)) {
+		if !c.reserveWithPeerEvict(chargeBytes) {
 			c.skippedBudget.Add(1)
 			return false
 		}
@@ -1958,9 +1969,9 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			}
 		}
 
-		for !c.reserve(len(raw)) {
+		for !c.reserve(chargeBytes) {
 			if s.cap > 1 && !replaced {
-				deficit := c.reserveDeficit(len(raw))
+				deficit := c.reserveDeficit(chargeBytes)
 				if deficit <= 0 {
 					continue
 				}
@@ -2014,7 +2025,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 					}
 				}
 				if len(plan) == 0 {
-					if c.reserveWithPeerEvict(len(raw)) {
+					if c.reserveWithPeerEvict(chargeBytes) {
 						break
 					}
 					c.skippedBudget.Add(1)
@@ -2022,7 +2033,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				}
 				reserved := false
 				for _, idx := range plan {
-					if c.reserve(len(raw)) {
+					if c.reserve(chargeBytes) {
 						reserved = true
 						break
 					}
@@ -2054,7 +2065,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				idx, _, _ = s.clockVictimLocked(sk)
 			}
 			if idx < 0 {
-				if c.reserveWithPeerEvict(len(raw)) {
+				if c.reserveWithPeerEvict(chargeBytes) {
 					break
 				}
 				c.skippedBudget.Add(1)
@@ -2078,7 +2089,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			idx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if idx >= 0 {
 				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
-					c.releaseRetained(len(raw))
+					c.releaseRetained(chargeBytes)
 					unlockShard()
 					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 						return true
@@ -2093,7 +2104,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 	if idx < 0 {
 		// Should only happen with a zero-capacity shard, guarded above. Release the
 		// reservation and let the caller keep ownership of raw.
-		c.releaseRetained(len(raw))
+		c.releaseRetained(chargeBytes)
 		c.skippedBudget.Add(1)
 		return false
 	}
@@ -2188,11 +2199,12 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 	if !c.shouldAdmitScanWindow(wantFP) {
 		return false
 	}
-	if c.maxBytes > 0 && int64(len(raw)) > c.maxBytes {
+	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
+	if c.maxBytes > 0 && int64(chargeBytes) > c.maxBytes {
 		return false
 	}
 	if c.budget != nil {
-		if limit := c.budget.limit.Load(); limit > 0 && int64(len(raw)) > limit {
+		if limit := c.budget.limit.Load(); limit > 0 && int64(chargeBytes) > limit {
 			return false
 		}
 	}
@@ -2234,13 +2246,13 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 	// bytes, evict additional FIFO window slots before touching main shards.
 	// On initial bootstrap (main cache holds 100% of budget), unlock windowMu
 	// and reclaim cold main/peer bytes.
-	for !c.reserve(len(raw)) {
+	for !c.reserve(chargeBytes) {
 		if alt := c.findOccupiedWindowSlotLocked(idx); alt >= 0 {
 			c.evictWindowSlotLocked(alt)
 			continue
 		}
 		unlockWin()
-		if !c.reserveForWindowUnlocked(len(raw)) {
+		if !c.reserveForWindowUnlocked(chargeBytes) {
 			return false
 		}
 		c.windowMu.Lock()
@@ -2251,7 +2263,7 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 				c.evictWindowSlotLocked(alt)
 				idx = alt
 			} else {
-				c.releaseRetained(len(raw))
+				c.releaseRetained(chargeBytes)
 				return false
 			}
 		}

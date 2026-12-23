@@ -739,8 +739,8 @@ func (t *dictEvalLocalTable) projectedBytesAfterInsert(addLen int) int64 {
 }
 
 // findOrInsert returns (groupIdx, isNew, fits, err).
-// Fast path (when slices already have capacity) performs zero atomic ops and
-// zero memory-projection overhead.
+// Fast path (hit or in-capacity insert) stays small enough to inline and
+// performs zero atomic ops and zero memory-projection overhead.
 func (t *dictEvalLocalTable) findOrInsert(
 	b []byte,
 	h uint64,
@@ -774,6 +774,43 @@ func (t *dictEvalLocalTable) findOrInsert(
 		pos = (pos + 1) & mask
 	}
 
+	idx := len(keys)
+	if idx < t.limit &&
+		idx < cap(keys) &&
+		len(keyArena)+len(b) <= cap(keyArena) &&
+		(t.scalarStride == 0 || len(t.scalars)+t.scalarStride <= cap(t.scalars)) &&
+		(t.numStrExt == 0 || (len(t.strCodes)+t.numStrExt <= cap(t.strCodes) && len(t.strPrefix)+t.numStrExt <= cap(t.strPrefix))) &&
+		idx < dictEvalMaxGroupsPerTbl &&
+		uint64(len(keyArena))+uint64(len(b)) <= math.MaxUint32 {
+		buckets[pos] = tagHi | uint32(idx)
+		off := uint32(len(keyArena))
+		t.keyArena = append(keyArena, b...)
+		t.keys = append(keys, sameDictKeyMeta{hash: h, off: off, length: blen})
+		if t.scalarStride > 0 {
+			t.scalars = t.scalars[:len(t.scalars)+t.scalarStride]
+		}
+		if t.numStrExt > 0 {
+			t.strCodes = t.strCodes[:len(t.strCodes)+t.numStrExt]
+			t.strPrefix = t.strPrefix[:len(t.strPrefix)+t.numStrExt]
+		}
+		return idx, true, true, nil
+	}
+
+	return t.insertSlow(b, h, tagHi, pos, maxMem, curMem, peakMem)
+}
+
+//go:noinline
+func (t *dictEvalLocalTable) insertSlow(
+	b []byte,
+	h uint64,
+	tagHi uint32,
+	pos uint64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (int, bool, bool, error) {
+	keys := t.keys
+	keyArena := t.keyArena
+	blen := uint32(len(b))
 	if len(keys) >= dictEvalMaxGroupsPerTbl || uint64(len(keyArena))+uint64(len(b)) > math.MaxUint32 {
 		return -1, false, false, nil
 	}
@@ -791,10 +828,11 @@ func (t *dictEvalLocalTable) findOrInsert(
 		}
 	}
 
+	buckets := t.buckets
 	if len(t.keys) >= t.limit {
 		t.grow()
 		buckets = t.buckets
-		mask = uint64(len(buckets) - 1)
+		mask := uint64(len(buckets) - 1)
 		pos = h & mask
 		for buckets[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -1576,6 +1614,48 @@ func (t *dictEvalPhase2Table) findOrInsertZeroCopy(
 		pos = (pos + 1) & mask
 	}
 
+	idx := len(keys)
+	if idx < t.limit &&
+		idx < cap(keys) &&
+		len(keyArena)+len(kb) <= cap(keyArena) &&
+		(t.scalarStride == 0 || len(t.scalars)+t.scalarStride <= cap(t.scalars)) &&
+		(t.numStrExt == 0 || (len(t.strMeta)+t.numStrExt <= cap(t.strMeta) && len(t.strChunk)+t.numStrExt <= cap(t.strChunk))) &&
+		idx < dictEvalMaxGroupsPerTbl &&
+		uint64(len(keyArena))+uint64(len(kb)) <= math.MaxUint32 {
+		buckets[pos] = tagHi | uint32(idx)
+		off := uint32(len(keyArena))
+		t.keyArena = append(keyArena, kb...)
+		t.keys = append(keys, sameDictKeyMeta{hash: h, off: off, length: blen})
+		if t.scalarStride > 0 {
+			t.scalars = t.scalars[:len(t.scalars)+t.scalarStride]
+		}
+		if t.numStrExt > 0 {
+			oldLen := len(t.strMeta)
+			need := oldLen + t.numStrExt
+			t.strMeta = t.strMeta[:need]
+			t.strChunk = t.strChunk[:need]
+			for i := oldLen; i < need; i++ {
+				t.strMeta[i].len = dictEvalStrUnset
+			}
+		}
+		return idx, true, nil
+	}
+
+	return t.insertZeroCopySlow(kb, h, tagHi, pos, maxMem, curMem, peakMem)
+}
+
+//go:noinline
+func (t *dictEvalPhase2Table) insertZeroCopySlow(
+	kb []byte,
+	h uint64,
+	tagHi uint32,
+	pos uint64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (int, bool, error) {
+	keys := t.keys
+	keyArena := t.keyArena
+	blen := uint32(len(kb))
 	if len(keys) >= dictEvalMaxGroupsPerTbl || uint64(len(keyArena))+uint64(len(kb)) > math.MaxUint32 {
 		return -1, false, ErrMemoryLimitExceeded
 	}
@@ -1592,10 +1672,11 @@ func (t *dictEvalPhase2Table) findOrInsertZeroCopy(
 		}
 	}
 
+	buckets := t.buckets
 	if len(t.keys) >= t.limit {
 		t.grow()
 		buckets = t.buckets
-		mask = uint64(len(buckets) - 1)
+		mask := uint64(len(buckets) - 1)
 		pos = h & mask
 		for buckets[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -1761,8 +1842,15 @@ func (t *dictEvalPhase2Table) consumeChunkZeroCopy(
 				dst[cntOff] += int64(binary.LittleEndian.Uint64(rec[cntByteOff : cntByteOff+8]))
 			}
 			if sl != dictEvalStrUnset {
-				sb := buf[sPos : sPos+int(sl)]
-				t.updateStrExtZeroCopy(gi, 0, isMax, chunkIdx, uint32(sPos), sb)
+				if isNew {
+					m := &t.strMeta[gi]
+					m.off = uint32(sPos)
+					m.len = sl
+					t.strChunk[gi] = chunkIdx
+				} else {
+					sb := buf[sPos : sPos+int(sl)]
+					t.updateStrExtZeroCopy(gi, 0, isMax, chunkIdx, uint32(sPos), sb)
+				}
 				sPos += int(sl)
 			}
 			pos = sPos
@@ -2276,7 +2364,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
-		PopulateDictHashes:            wantPopulateDictHashes(!isRegexp),
+		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter)),
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
@@ -2808,6 +2896,110 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
+		} else if isFastURLHost && hasFlat && dictNoNewline && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens) {
+			// Hoisted Q28 hot loop: eliminates per-code closure dispatch and
+			// invariant branch checks on hasFlat/dictBytes/dictNoNewline/fastKind.
+			sOff := layout.fastSumOff
+			cOff := layout.fastCntOff
+			isMax := layout.fastStrIsMax
+			hasLen := plan.hasLenAgg
+			hasLUT := keyFilterLUT != nil
+			for ci, cnt := range codeCounts {
+				if cnt == 0 || (hasLUT && keyFilterLUT[ci] == 0) {
+					continue
+				}
+				if ci&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				rawBytes := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+				keyBytes := rawBytes
+				if host, ok := extractURLHostBytesNoNewline(rawBytes); ok {
+					keyBytes = host
+				}
+				var runeLen int64
+				if hasLen {
+					runeLen = int64(dictRuneLens[ci])
+				}
+				kh := xxh3.Hash(keyBytes)
+				gi, isNew, fits, err := local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+				if err != nil {
+					return err
+				}
+				if !fits {
+					addDictEvalScalars(recScalars, &layout, cnt, runeLen, true)
+					if len(rawBytes) == 0 {
+						recStrs[0] = emptyNonNilBytes
+					} else {
+						recStrs[0] = rawBytes
+					}
+					if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
+						return err
+					}
+					continue
+				}
+				dstSc := local.scalars[gi*4 : gi*4+4]
+				_ = dstSc[3]
+				hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+				if isNew {
+					dstSc[sOff] = cnt
+					dstSc[sOff+1] = int64(lo)
+					dstSc[sOff+2] = int64(hi)
+					dstSc[cOff] = cnt
+					local.strCodes[gi] = int32(ci)
+				} else {
+					dstSc[sOff] += cnt
+					prev := uint64(dstSc[sOff+1])
+					sumLo := prev + lo
+					sumHi := dstSc[sOff+2] + int64(hi)
+					if sumLo < prev {
+						sumHi++
+					}
+					dstSc[sOff+1] = int64(sumLo)
+					dstSc[sOff+2] = sumHi
+					dstSc[cOff] += cnt
+
+					rawPfx := bePrefix8(rawBytes)
+					bestRaw := local.strCodes[gi]
+					best := bestRaw & dictEvalLocalCodeMask
+					var bestPfx uint64
+					var bestBytes []byte
+					if (bestRaw & dictEvalLocalPfxValid) == 0 {
+						bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+						bestPfx = bePrefix8(bestBytes)
+						local.strPrefix[gi] = bestPfx
+						local.strCodes[gi] = best | dictEvalLocalPfxValid
+					} else {
+						bestPfx = local.strPrefix[gi]
+					}
+					if !isMax {
+						if rawPfx < bestPfx {
+							local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+							local.strPrefix[gi] = rawPfx
+						} else if rawPfx == bestPfx {
+							if bestBytes == nil {
+								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+							}
+							if compareBytesAfterPrefix8(rawBytes, bestBytes) < 0 {
+								local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+							}
+						}
+					} else {
+						if rawPfx > bestPfx {
+							local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+							local.strPrefix[gi] = rawPfx
+						} else if rawPfx == bestPfx {
+							if bestBytes == nil {
+								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+							}
+							if compareBytesAfterPrefix8(rawBytes, bestBytes) > 0 {
+								local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+							}
+						}
+					}
+				}
+			}
 		} else {
 			for ci, cnt := range codeCounts {
 				if cnt == 0 {
@@ -3449,6 +3641,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 }
 
 var emptyNonNilBytes = []byte{}
+
+// dictEvalPartWantPopulateDictHashes reports whether scan-wide DictHashes
+// should be populated for tryExecColumnarDictEvalPartitioned.
+// ColumnarBatchScanOptions.PopulateDictHashes hashes every decoded dict column
+// (including non-key LIKE/NOT LIKE filter columns such as URL/Title), so we
+// disable it when keys are regexp-transformed, when any dict substring filter
+// (LIKE / NOT LIKE) is present, or when any dict predicate targets a non-key
+// column. Surviving key codes are hashed on demand via xxh3.Hash.
+func dictEvalPartWantPopulateDictHashes(isRegexp bool, keySlot int, fastFilter []columnarFastPred) bool {
+	if isRegexp {
+		return false
+	}
+	for i := range fastFilter {
+		k := fastFilter[i].kind
+		if k == colPredDictLike || k == colPredDictMultiLike || (isDictPredKind(k) && fastFilter[i].slotIdx != keySlot) {
+			return false
+		}
+	}
+	return true
+}
 
 func countDictKeyPartCodes[C ~int64 | ~uint32](
 	codes []C,

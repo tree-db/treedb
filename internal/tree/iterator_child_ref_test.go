@@ -215,6 +215,55 @@ func TestIteratorSkipKnownInlineOnlyOuterLeaves(t *testing.T) {
 	if len(gotKeys) != 5 {
 		t.Fatalf("default pooled iterator gotKeys=%v want 5 keys", gotKeys)
 	}
+
+	// Reverse seek/end bound into inline-only prefix must stay exhausted instead
+	// of restarting at seekRightMost() beyond the requested key/end bound.
+	clear(reader.reads)
+	revBounded := tr.ReverseIteratorWithOptions(nil, []byte("a"), IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	if revBounded.Valid() {
+		t.Fatalf("reverse bounded at \"a\" unexpectedly valid at %q", string(revBounded.UnsafeKey()))
+	}
+	if err := revBounded.Error(); err != nil {
+		t.Fatalf("reverse bounded at \"a\" error: %v", err)
+	}
+	_ = revBounded.Close()
+
+	revSeek := tr.ReverseIteratorWithOptions(nil, nil, IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	revSeek.Seek([]byte("a"))
+	if revSeek.Valid() {
+		t.Fatalf("reverse Seek(\"a\") unexpectedly valid at %q", string(revSeek.UnsafeKey()))
+	}
+	if err := revSeek.Error(); err != nil {
+		t.Fatalf("reverse Seek(\"a\") error: %v", err)
+	}
+	_ = revSeek.Close()
+
+	revMid := tr.ReverseIteratorWithOptions(nil, []byte("c"), IteratorOptions{
+		Mode:                           IteratorModePointerProjection,
+		SkipKnownInlineOnlyOuterLeaves: true,
+	})
+	gotKeys = nil
+	for ; revMid.Valid(); revMid.Next() {
+		gotKeys = append(gotKeys, string(revMid.UnsafeKey()))
+	}
+	if err := revMid.Error(); err != nil {
+		t.Fatalf("reverse bounded at \"c\" error: %v", err)
+	}
+	_ = revMid.Close()
+	if len(gotKeys) != 1 || gotKeys[0] != "b" {
+		t.Fatalf("reverse bounded at \"c\" gotKeys=%v want [b]", gotKeys)
+	}
+	for _, skipped := range []page.LeafLogPtr{ptr0, ptr2, ptr4} {
+		if n := reader.reads[skipped.WithKnownNoValuePtrs(false)]; n != 0 {
+			t.Fatalf("reverse bounded/seek read skipped inline leaf %+v %d times", skipped, n)
+		}
+	}
 }
 
 func TestIteratorSkipKnownInlineOnlyOuterLeaves_MultiLevelSubtree(t *testing.T) {

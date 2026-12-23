@@ -469,6 +469,7 @@ type Iterator struct {
 	mode                           IteratorMode
 	includeTombstones              bool
 	skipKnownInlineOnlyOuterLeaves bool
+	seekExhaustedLeft              bool
 	reverse                        bool
 	emptyDomain                    bool
 	verifyAlways                   bool
@@ -561,6 +562,7 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 	it.mode = mode
 	it.includeTombstones = includeTombstones
 	it.skipKnownInlineOnlyOuterLeaves = false
+	it.seekExhaustedLeft = false
 	it.reverse = reverse
 	it.emptyDomain = start != nil && end != nil && compareTreeKey(start, end) >= 0
 	it.verifyAlways = t.pager != nil && t.pager.VerifyOnRead()
@@ -684,6 +686,7 @@ func (it *Iterator) seekRightMost() {
 	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
+	it.seekExhaustedLeft = false
 	it.valid = false
 	it.err = nil
 	currRef := page.PageChildRef(it.tree.rootPageID)
@@ -743,6 +746,7 @@ func (it *Iterator) seek(key []byte) {
 	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
+	it.seekExhaustedLeft = false
 	it.valid = false
 	it.err = nil
 	it.currKey = nil
@@ -829,6 +833,9 @@ func (it *Iterator) seek(key []byte) {
 			if it.shouldSkipLeafRef(childRef) {
 				if it.reverse {
 					it.stepBackward()
+					if !it.valid && it.err == nil {
+						it.seekExhaustedLeft = true
+					}
 				} else {
 					it.stepForward()
 				}
@@ -1459,6 +1466,7 @@ func (it *Iterator) Close() error {
 	it.mode = 0
 	it.includeTombstones = false
 	it.skipKnownInlineOnlyOuterLeaves = false
+	it.seekExhaustedLeft = false
 	it.reverse = false
 	it.emptyDomain = false
 	it.verifyAlways = false
@@ -1548,7 +1556,7 @@ func (it *Iterator) seekReverse(key []byte) {
 				if compareTreeKey(it.currKey, it.end) >= 0 {
 					it.stepBackward()
 				}
-			} else if it.err == nil {
+			} else if it.err == nil && !it.seekExhaustedLeft {
 				it.seekRightMost()
 			}
 		}
@@ -1563,7 +1571,7 @@ func (it *Iterator) seekReverse(key []byte) {
 		if compareTreeKey(it.currKey, key) > 0 {
 			it.stepBackward()
 		}
-	} else if it.err == nil && (it.start == nil || compareTreeKey(key, it.start) >= 0) {
+	} else if it.err == nil && !it.seekExhaustedLeft && (it.start == nil || compareTreeKey(key, it.start) >= 0) {
 		it.seekRightMost()
 	}
 	if it.valid && it.start != nil && compareTreeKey(it.currKey, it.start) < 0 {

@@ -773,7 +773,6 @@ func betterLeafGenerationPackSelectionEntry(arena leafGenerationPackStateArena, 
 
 func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int, rejectedOversizeActionable bool, rejected leafGenerationPackSelectionThresholdRejections) (LeafGenerationPackSelection, error) {
 	var out LeafGenerationPackSelection
-	hasCodecUpgrade := false
 	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 {
 		for _, gen := range plan.Candidates {
 			if !gen.CodecUpgradeEligible {
@@ -787,7 +786,6 @@ func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafG
 				continue
 			}
 			appendLeafGenerationPackSelection(&out, gen)
-			hasCodecUpgrade = true
 		}
 		if len(out.GenerationIDs) > 0 {
 			finalizeOpts := opts
@@ -828,7 +826,6 @@ func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafG
 			return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 		}
 	}
-	_ = hasCodecUpgrade
 	return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
 }
 

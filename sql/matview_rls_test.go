@@ -344,3 +344,33 @@ func TestMatViewRLS_OverViewNestedMVAndSearchPath(t *testing.T) {
 		t.Fatalf("mv_sp_view t1 count = %d, want 0 (fail-closed)", got)
 	}
 }
+
+func TestMatViewRLS_SourceReadFilterFailsClosed(t *testing.T) {
+	mgr, db, cleanup := matViewRLSOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	bypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
+	t1Ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+
+	matViewRLSMustExec(t, db, bypassCtx, `CREATE TABLE rls_rf (id INT PRIMARY KEY, tenant_id TEXT, dept TEXT, amt INT)`)
+	matViewRLSMustExec(t, db, bypassCtx, `INSERT INTO rls_rf (id, tenant_id, dept, amt) VALUES (1, 't1', 'eng', 10), (2, 't1', 'hr', 20)`)
+	mgr.SetCollectionRLSPolicy("rls_rf", collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ collections.Principal) ([]collections.RLSPredicate, bool) {
+			return []collections.RLSPredicate{
+				{Field: "dept", Op: collections.RLSPredicateEq, StrVal: "eng"},
+			}, true
+		},
+	})
+
+	// Even a direct tenant_id projection over a ReadFilter-scoped source must
+	// inherit a fail-closed policy (never silently drop the extra ReadFilter conjunct).
+	matViewRLSMustExec(t, db, bypassCtx, `CREATE MATERIALIZED VIEW mv_rf AS SELECT tenant_id, amt FROM rls_rf`)
+	if got := matViewRLSQueryCount(t, db, t1Ctx, `SELECT COUNT(*) FROM mv_rf`); got != 0 {
+		t.Fatalf("mv_rf t1 count = %d, want 0 (fail-closed when source has ReadFilter)", got)
+	}
+	if got := matViewRLSQueryCount(t, db, bypassCtx, `SELECT COUNT(*) FROM mv_rf`); got != 2 {
+		t.Fatalf("mv_rf bypass count = %d, want 2", got)
+	}
+}

@@ -859,9 +859,8 @@ func matViewRLSPlanForQuery(
 	}
 	if len(rlsSources) == 1 {
 		for baseName, srcPolicy := range rlsSources {
-			// collections.RLSPolicy only has ReadPredicate (no ReadFilter field).
 			tf := srcPolicy.EffectiveTenantField()
-			if srcPolicy.ReadPredicate == nil && isSafeDirectTenantProjection(sel, mvAliases, baseName, tf) {
+			if srcPolicy.ReadPredicate == nil && srcPolicy.ReadFilter == nil && isSafeDirectTenantProjection(sel, mvAliases, baseName, tf) {
 				return matViewRLSPlan{
 					requiresBypass: true,
 					policy: collections.RLSPolicy{

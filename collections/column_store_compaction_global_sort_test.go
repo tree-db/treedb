@@ -1552,3 +1552,143 @@ func TestResolveGlobalSortMergeBucketWorkersForWideSchema(t *testing.T) {
 		t.Fatalf("hugeTarget=%d want 2GiB cap", hugeTarget)
 	}
 }
+
+func TestGlobalSortMergePhase1InMemFastPathAndSpillControl(t *testing.T) {
+	ctx := context.Background()
+	const (
+		numParts    = 8
+		rowsPerPart = 250
+		totalRows   = numParts * rowsPerPart
+		targetRows  = 400 // forces numBuckets > 1
+	)
+
+	type rowKey struct {
+		counterID int64
+		eventDate string
+		userID    int64
+		url       string
+		noteNull  bool
+		note      string
+	}
+
+	seedOverlapping := func(t *testing.T, col *Collection) {
+		t.Helper()
+		for p := 0; p < numParts; p++ {
+			ids := make([][]byte, rowsPerPart)
+			docs := make([][]byte, rowsPerPart)
+			for r := 0; r < rowsPerPart; r++ {
+				globalIdx := p*rowsPerPart + r
+				// Deliberately overlap CounterID across all 8 parts so the disjoint
+				// directGroups fast path is NOT eligible.
+				counterID := int64((r*numParts + p) % 500)
+				eventDate := fmt.Sprintf("2025-01-%02d", (globalIdx%28)+1)
+				userID := int64(globalIdx)
+				noteVal := "null"
+				if globalIdx%3 != 0 {
+					noteVal = fmt.Sprintf(`"n-%d"`, globalIdx%17)
+				}
+				payload := fmt.Sprintf(`{"CounterID":%d,"EventDate":%q,"UserID":%d,"URL":%q,"Note":%s}`,
+					counterID, eventDate, userID, fmt.Sprintf("https://example.com/%d", globalIdx%31), noteVal)
+				ids[r] = []byte(fmt.Sprintf("%08d", globalIdx))
+				docs[r] = []byte(payload)
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+	}
+
+	readAllRows := func(t *testing.T, col *Collection) []rowKey {
+		t.Helper()
+		var got []rowKey
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"CounterID", "EventDate", "UserID", "URL", "Note"}, ColumnarBatchScanOptions{
+			Workers: 1,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				dt := batch.Columns[1].Dict[batch.Columns[1].DictCodes[r]]
+				u := batch.Columns[3].Dict[batch.Columns[3].DictCodes[r]]
+				noteNull := batch.Columns[4].Valid != nil && !batch.Columns[4].Valid[r]
+				note := ""
+				if !noteNull {
+					note = batch.Columns[4].Dict[batch.Columns[4].DictCodes[r]]
+				}
+				got = append(got, rowKey{
+					counterID: batch.Columns[0].Int64s[r],
+					eventDate: dt,
+					userID:    batch.Columns[2].Int64s[r],
+					url:       u,
+					noteNull:  noteNull,
+					note:      note,
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		return got
+	}
+
+	runCase := func(t *testing.T, name string, memBudget int64) (rows []rowKey, partsAfter int, spillChunks, inMemCount int64) {
+		t.Helper()
+		dir := t.TempDir()
+		d := openGlobalSortCompactTestDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		col := createGlobalSortHitsSchemaCollection(t, mgr, name, false)
+		seedOverlapping(t, col)
+
+		spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+		inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+
+		compacted, partsBefore, pAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, memBudget)
+		if err != nil {
+			t.Fatalf("compact(budget=%d): %v", memBudget, err)
+		}
+		if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+			t.Fatalf("compact(budget=%d): compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+				memBudget, compacted, partsBefore, rowsCompacted, numParts, totalRows)
+		}
+		spillChunks = globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+		inMemCount = globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		verifyGlobalSortColumnAssetGC(t, ctx, col)
+		rows = readAllRows(t, col)
+		if len(rows) != totalRows {
+			t.Fatalf("compact(budget=%d): scanned %d rows want %d", memBudget, len(rows), totalRows)
+		}
+		return rows, pAfter, spillChunks, inMemCount
+	}
+
+	// Positive test: generous budget fits completely in RAM (0 Phase 1 spill chunks).
+	inMemRows, inMemParts, inMemSpillChunks, inMemCount := runCase(t, "a6_inmem", 64<<20)
+	if inMemSpillChunks != 0 {
+		t.Fatalf("expected 0 Phase 1 scatter spill chunks on in-mem fast path, got %d", inMemSpillChunks)
+	}
+	if inMemCount == 0 {
+		t.Fatalf("expected in-mem Phase 1 scatter fast path activation counter > 0, got 0")
+	}
+
+	// Negative control: tight budget MUST spill cleanly to disk.
+	spillRows, spillParts, forcedSpillChunks, forcedInMemCount := runCase(t, "a6_spill", 128<<10)
+	if forcedSpillChunks == 0 {
+		t.Fatalf("expected Phase 1 scatter spill chunks > 0 under tight budget, got 0")
+	}
+	if forcedInMemCount != 0 {
+		t.Fatalf("expected in-mem fast path counter == 0 under tight budget, got %d", forcedInMemCount)
+	}
+
+	if inMemParts != spillParts {
+		t.Fatalf("partsAfter mismatch: inMem=%d spill=%d", inMemParts, spillParts)
+	}
+	for i := range inMemRows {
+		if inMemRows[i] != spillRows[i] {
+			t.Fatalf("row %d mismatch between in-mem and spill paths:\n  inMem=%+v\n  spill=%+v", i, inMemRows[i], spillRows[i])
+		}
+	}
+}

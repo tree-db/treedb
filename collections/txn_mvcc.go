@@ -347,7 +347,6 @@ type txnCollectionState struct {
 	snapExisted       map[string]bool   // cached snapshot existence for written/read keys
 	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
 	snapBaseSeq       map[string]uint64 // per-key txn sequence when baseline was captured
-	rowLockCount      int
 	hasWrites         bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
@@ -405,6 +404,7 @@ type Transaction struct {
 	collections        map[string]*txnCollectionState
 	savepoints         []txnSavepoint
 	rowLocks           map[txnKeyID]RowLockMode
+	rowLockCounts      map[string]int
 	hasRowLocks        bool
 	elrDepTicket       uint64
 	forceFullRefresh   bool
@@ -576,10 +576,11 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		return backenddb.ErrClosed
 	}
 	newSeq := m.txnSeq.Load()
-	// Fast-path skip when the native snapshot cut is already current, no
+	// Fast-path skip when the retained native COW cut itself is still live, no
 	// transaction commit is in flight, and no newer ELR WAL ticket exists.
-	// This also catches direct non-transactional writes because they install
-	// a new semantic root set pointer.
+	// Comparing cut identity (not just semanticRootSet pointer) also catches
+	// successor cuts created by prepareInlinePointLocked that inherit the old
+	// semanticRootSet with a changed shard root.
 	if !tx.forceFullRefresh && m.nativeJSON != nil && tx.nativeCapture != nil &&
 		newSeq == tx.startSeq &&
 		m.txnInFlightCount == 0 && !m.txnCommitSerialized &&
@@ -588,10 +589,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
-		if txState := tx.nativeCapture.State(); txState != nil &&
-			m.nativeJSON.db.WithNativeSemanticStateReadOnly(func(cur backenddb.NativeSemanticState) bool {
-				return cur == txState
-			}) {
+		if checker, ok := tx.nativeCapture.(interface{ IsCurrentNativeCut() bool }); ok && checker.IsCurrentNativeCut() {
 			m.txnCommitMu.RUnlock()
 			return nil
 		}
@@ -777,11 +775,28 @@ func (tx *Transaction) recomputeActiveTxnSeqLocked() {
 	tx.manager.updateActiveTxnSeq(tx, minTrackedSeq)
 }
 
-func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
-	if st := tx.collections[colName]; st != nil {
-		return st.rowLockCount > 0
+func (tx *Transaction) incRowLockCountLocked(colName string) {
+	if tx.rowLockCounts == nil {
+		tx.rowLockCounts = make(map[string]int, 4)
 	}
+	tx.rowLockCounts[colName]++
+}
+
+func (tx *Transaction) decRowLockCountLocked(colName string) bool {
+	if tx.rowLockCounts == nil {
+		return false
+	}
+	n := tx.rowLockCounts[colName]
+	if n <= 1 {
+		delete(tx.rowLockCounts, colName)
+		return n == 1
+	}
+	tx.rowLockCounts[colName] = n - 1
 	return false
+}
+
+func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
+	return tx.rowLockCounts[colName] > 0
 }
 
 // Meta returns the captured CollectionMeta for collectionName within the
@@ -1227,7 +1242,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 				if !ok {
-					st.rowLockCount++
+					tx.incRowLockCountLocked(collectionName)
 				}
 				tx.rowLocks[key] = mode
 			}
@@ -1390,7 +1405,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				}
 				if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 					if !ok {
-						st.rowLockCount++
+						tx.incRowLockCountLocked(collectionName)
 					}
 					tx.rowLocks[key] = mode
 				}
@@ -1405,7 +1420,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 				if !ok {
-					st.rowLockCount++
+					tx.incRowLockCountLocked(collectionName)
 				}
 				tx.rowLocks[key] = mode
 			}
@@ -1461,29 +1476,25 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 		tbl.releaseOne(tx, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
-		st := tx.collections[collectionName]
-		if wasLocked && st != nil {
-			if st.rowLockCount > 0 {
-				st.rowLockCount--
-			}
-			if st.rowLockCount == 0 {
-				tx.forceFullRefresh = true
-			}
+		if wasLocked && tx.decRowLockCountLocked(collectionName) {
+			tx.forceFullRefresh = true
 		}
-		if !tx.shouldTrackReadsLocked() && st != nil {
-			_, hasStagedWrite := st.writes[key.docID]
-			if !hasStagedWrite {
-				deletedOldBaseline := false
-				if ks, ok := st.snapBaseSeq[key.docID]; ok && ks < tx.startSeq {
-					deletedOldBaseline = true
-				}
-				delete(st.reads, key.docID)
-				delete(st.snapExisted, key.docID)
-				delete(st.snapDocCache, key.docID)
-				delete(st.snapBaseSeq, key.docID)
-				if deletedOldBaseline {
-					tx.forceFullRefresh = true
-					tx.recomputeActiveTxnSeqLocked()
+		if !tx.shouldTrackReadsLocked() {
+			if st := tx.collections[collectionName]; st != nil {
+				_, hasStagedWrite := st.writes[key.docID]
+				if !hasStagedWrite {
+					deletedOldBaseline := false
+					if ks, ok := st.snapBaseSeq[key.docID]; ok && ks < tx.startSeq {
+						deletedOldBaseline = true
+					}
+					delete(st.reads, key.docID)
+					delete(st.snapExisted, key.docID)
+					delete(st.snapDocCache, key.docID)
+					delete(st.snapBaseSeq, key.docID)
+					if deletedOldBaseline {
+						tx.forceFullRefresh = true
+						tx.recomputeActiveTxnSeqLocked()
+					}
 				}
 			}
 		}
@@ -1494,9 +1505,7 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 		tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 	}
 	if _, alreadyLocked := tx.rowLocks[key]; !alreadyLocked {
-		if st := tx.collections[collectionName]; st != nil {
-			st.rowLockCount++
-		}
+		tx.incRowLockCountLocked(collectionName)
 	}
 	tx.rowLocks[key] = prevMode
 	tx.hasRowLocks = true
@@ -2040,6 +2049,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 func (tx *Transaction) releaseRowLocksLocked() {
 	if tx.manager == nil {
 		tx.rowLocks = nil
+		tx.rowLockCounts = nil
 		tx.hasRowLocks = false
 		return
 	}
@@ -2049,6 +2059,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		}
 		tx.rowLocks = nil
 	}
+	tx.rowLockCounts = nil
 	tx.hasRowLocks = false
 }
 

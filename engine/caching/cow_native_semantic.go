@@ -91,6 +91,16 @@ func (c *NativeSemanticCapture) NativeCatalogProjection(build func(backenddb.Nat
 func (c *NativeSemanticCapture) State() backenddb.NativeSemanticState { return c.cut.semanticRootSet }
 func (c *NativeSemanticCapture) Snapshot() *backenddb.Snapshot        { return c.cut.basis.snapshot }
 func (c *NativeSemanticCapture) LogicalSequence() uint64              { return c.cut.logicalSeq }
+
+// IsCurrentNativeCut reports whether c still retains the active live COW cut.
+// Because c holds a positive refcount on c.cut, c.cut cannot be recycled while
+// c is open, so pointer equality against cache.liveCut is exact and allocation-free.
+func (c *NativeSemanticCapture) IsCurrentNativeCut() bool {
+	if c == nil || c.cache == nil || c.cut == nil {
+		return false
+	}
+	return c.cache.liveCut.Load() == c.cut
+}
 func (c *NativeSemanticCapture) AdmitNativeBytes(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed

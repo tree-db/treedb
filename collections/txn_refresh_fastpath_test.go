@@ -377,3 +377,49 @@ func TestTxnReadCommittedRefreshFastPath_RestoreRowLockAdvancesWatermark(t *test
 		t.Fatalf("expected forceFullRefresh=true after releasing last lock / old baseline")
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_StagedCreateRollbackPreservesRowLockCount(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_lockcnt", true)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if err := rc.Savepoint("sp0"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if err := rc.StageCreateCollection(CollectionMeta{Name: "tmp_col"}); err != nil {
+		t.Fatalf("stage create: %v", err)
+	}
+	if _, err := rc.LockKey(context.Background(), "tmp_col", []byte("k1"), RowLockModeUpdate, false, false); err != nil {
+		t.Fatalf("lock tmp_col/k1: %v", err)
+	}
+	if !rc.hasRowLockOnCollectionLocked("tmp_col") {
+		t.Fatalf("expected row lock count > 0 for tmp_col")
+	}
+
+	// Roll back staged create, deleting txnCollectionState for tmp_col while the lock remains held.
+	if err := rc.RollbackToSavepoint("sp0"); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+	if _, exists := rc.collections["tmp_col"]; exists {
+		t.Fatalf("expected txnCollectionState for tmp_col removed by rollback")
+	}
+	if !rc.hasRowLockOnCollectionLocked("tmp_col") {
+		t.Fatalf("expected row lock count preserved after rollback removed txnCollectionState")
+	}
+
+	// Releasing the lock must drop the count to 0 cleanly and force a full refresh.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	rc.RestoreRowLock("tmp_col", []byte("k1"), RowLockModeNone, false)
+	if rc.hasRowLockOnCollectionLocked("tmp_col") {
+		t.Fatalf("expected row lock count == 0 after releasing tmp_col/k1")
+	}
+	if !rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=true after releasing last lock on tmp_col")
+	}
+}

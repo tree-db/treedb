@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -393,4 +394,248 @@ func BenchmarkTxnGroupCommitConcurrent(b *testing.B) {
 		b.ReportMetric(float64(p50.Microseconds())/1000.0, "p50_ms")
 		b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99_ms")
 	}
+}
+
+func TestTxnGroupCommit_ConcurrentDisjointDurable64(t *testing.T) {
+	const workers = 64
+	pubDB, mgr, _ := openTxnGroupCommitTestDB(t, "gc_conc64_rows")
+	ctx := context.Background()
+
+	preSnap, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("preSnap BeginTransaction: %v", err)
+	}
+	defer func() { _ = preSnap.Abort() }()
+
+	before := pubDB.Stats()
+	var (
+		inFlightNative atomic.Int64
+		maxOverlap     atomic.Int64
+		readyCount     atomic.Int64
+	)
+	ready := make(chan struct{})
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	expectedDocs := make([][]byte, workers)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := 0; g < workers; g++ {
+		g := g
+		id := []byte(fmt.Sprintf("k-%02d", g))
+		doc := []byte(fmt.Sprintf(`{"_id":%q,"g":%d}`, string(id), g))
+		expectedDocs[g] = doc
+		go func() {
+			defer wg.Done()
+			tx, err := mgr.BeginTransaction()
+			if err != nil {
+				errCh <- fmt.Errorf("begin g=%d: %w", g, err)
+				return
+			}
+			tx.beforeNativeBegin = func() {
+				cur := inFlightNative.Add(1)
+				for {
+					prev := maxOverlap.Load()
+					if cur <= prev || maxOverlap.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				// Brief yield so concurrent disjoint native commits overlap.
+				runtime.Gosched()
+			}
+			tx.beforeNativeCommit = func() {
+				inFlightNative.Add(-1)
+			}
+			if _, err := tx.Insert("gc_conc64_rows", id, doc); err != nil {
+				_ = tx.Abort()
+				errCh <- fmt.Errorf("insert g=%d: %w", g, err)
+				return
+			}
+			if readyCount.Add(1) == workers {
+				close(ready)
+			}
+			<-start
+			if err := tx.Commit(ctx); err != nil {
+				errCh <- fmt.Errorf("commit g=%d: %w", g, err)
+			}
+		}()
+	}
+	<-ready
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent durable commit error: %v", err)
+	}
+
+	// Verify MVCC visibility: preSnap must see none of the newly committed rows.
+	for g := 0; g < workers; g++ {
+		id := []byte(fmt.Sprintf("k-%02d", g))
+		got, err := preSnap.Get("gc_conc64_rows", id)
+		if err != nil {
+			t.Fatalf("preSnap Get(%s): %v", id, err)
+		}
+		if got != nil {
+			t.Fatalf("preSnap unexpectedly observed committed key %s: %q", id, got)
+		}
+	}
+
+	// Post-wave snapshot must see all 64 keys with exact documents.
+	postSnap, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("postSnap BeginTransaction: %v", err)
+	}
+	defer func() { _ = postSnap.Abort() }()
+	for g := 0; g < workers; g++ {
+		id := []byte(fmt.Sprintf("k-%02d", g))
+		got, err := postSnap.Get("gc_conc64_rows", id)
+		if err != nil {
+			t.Fatalf("postSnap Get(%s): %v", id, err)
+		}
+		if !bytes.Equal(got, expectedDocs[g]) {
+			t.Fatalf("postSnap Get(%s) = %q, want %q", id, got, expectedDocs[g])
+		}
+	}
+
+	after := pubDB.Stats()
+	syncsDelta := txnGroupCommitStatUint64(t, after, "treedb.command_wal.group_commit.syncs_total") -
+		txnGroupCommitStatUint64(t, before, "treedb.command_wal.group_commit.syncs_total")
+	groupsDelta := txnGroupCommitStatUint64(t, after, "treedb.command_wal.group_commit.groups_total") -
+		txnGroupCommitStatUint64(t, before, "treedb.command_wal.group_commit.groups_total")
+	t.Logf("c=%d maxOverlap=%d syncs_total=%d groups_total=%d ratio=%.3f",
+		workers, maxOverlap.Load(), syncsDelta, groupsDelta, float64(syncsDelta)/float64(workers))
+
+	if maxOverlap.Load() < 2 {
+		t.Fatalf("expected overlapping concurrent native commits (maxOverlap >= 2), got %d", maxOverlap.Load())
+	}
+	if syncsDelta == 0 || syncsDelta >= workers {
+		t.Fatalf("expected group commit (0 < syncs_total < %d), got syncs_total=%d groups_total=%d", workers, syncsDelta, groupsDelta)
+	}
+	if groupsDelta == 0 {
+		t.Fatalf("expected groups_total > 0, got 0")
+	}
+}
+
+func TestTxnGroupCommit_SerializedBeforeDurableWaitGuardAndTypedOnlyBinding(t *testing.T) {
+	t.Run("early_error_does_not_unlock_or_record", func(t *testing.T) {
+		_, mgr, _ := openTxnGroupCommitTestDB(t, "gc_early_err_rows")
+		ntx, err := mgr.nativeJSON.Begin("gc_early_err_rows")
+		if err != nil {
+			t.Fatalf("nativeJSON.Begin: %v", err)
+		}
+		defer func() { _ = ntx.Close() }()
+
+		injected := errors.New("pre-install failure")
+		ntx.failure = injected
+
+		var unlocked, recorded bool
+		ntx.beforeDurableWait = func() {
+			if !ntx.beforeDurableWaitInstalled {
+				return
+			}
+			recorded = true
+			unlocked = true
+		}
+		if err := ntx.Commit(); !errors.Is(err, injected) {
+			t.Fatalf("Commit() = %v, want %v", err, injected)
+		}
+		if ntx.beforeDurableWaitInstalled {
+			t.Fatalf("expected beforeDurableWaitInstalled=false on early error")
+		}
+		if recorded || unlocked {
+			t.Fatalf("early error fallback must not record or unlock: recorded=%t unlocked=%t", recorded, unlocked)
+		}
+	})
+
+	t.Run("typed_only_binding_unlocks_commit_mu_before_fsync", func(t *testing.T) {
+		clearNativeOrdinaryPendingGraphCodecEnv(t)
+		pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+		if err != nil {
+			t.Fatalf("open semantic db: %v", err)
+		}
+		closeDB := collectionMaintenanceCloseOnce(pubDB.Close)
+		t.Cleanup(func() {
+			if err := closeDB(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+				t.Errorf("close db: %v", err)
+			}
+		})
+		d, err := pubDB.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("native semantic backend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		t.Cleanup(func() {
+			if err := mgr.Close(); err != nil {
+				t.Errorf("close manager: %v", err)
+			}
+		})
+		meta := nativeOrdinaryPendingGraphMeta()
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			t.Fatalf("create columnar collection: %v", err)
+		}
+		if _, err := mgr.OpenCollection(meta.Name); err != nil {
+			t.Fatalf("open columnar collection: %v", err)
+		}
+
+		ctx := context.Background()
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var hookOnce sync.Once
+		undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+			if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+				hookOnce.Do(func() {
+					close(syncEntered)
+					<-releaseSync
+				})
+			}
+			return nil
+		})
+		defer undo()
+
+		commitDone := make(chan error, 1)
+		go func() {
+			// IsolationSerializable + Find triggers hasSerializableScan=true,
+			// which keeps the commit on the serialized durable path where
+			// beforeDurableWait must unlock mgr.txnCommitMu before fdatasync.
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				commitDone <- fmt.Errorf("begin: %w", err)
+				return
+			}
+			if _, err := tx.Scan(meta.Name, 10, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				_ = tx.Abort()
+				commitDone <- fmt.Errorf("scan: %w", err)
+				return
+			}
+			if _, err := tx.Insert(meta.Name, []byte("doc-1"), []byte(`{"content":"hello","embedding":[1,0]}`)); err != nil {
+				_ = tx.Abort()
+				commitDone <- fmt.Errorf("insert: %w", err)
+				return
+			}
+			commitDone <- tx.Commit(ctx)
+		}()
+
+		select {
+		case <-syncEntered:
+		case err := <-commitDone:
+			close(releaseSync)
+			t.Fatalf("commit returned before CommandWAL sync pause: %v", err)
+		case <-time.After(5 * time.Second):
+			close(releaseSync)
+			t.Fatalf("timed out waiting for CommandWAL sync pause")
+		}
+
+		locked := !mgr.txnCommitMu.TryLock()
+		if !locked {
+			mgr.txnCommitMu.Unlock()
+		}
+		close(releaseSync)
+
+		if err := <-commitDone; err != nil {
+			t.Fatalf("typed serialized durable commit failed: %v", err)
+		}
+		if locked {
+			t.Fatalf("expected mgr.txnCommitMu to be unlocked before fdatasync wait on serialized all-typed durable commit")
+		}
+	})
 }

@@ -66,37 +66,38 @@ type nativeJSONTxnBinding struct {
 	inlineScalarRefs        [4][]byte
 }
 type NativeJSONTxn struct {
-	mu                       sync.Mutex
-	db                       *backenddb.DB
-	core                     backenddb.NativeConditionalTxn
-	bindings                 []nativeJSONTxnBinding
-	singleBinding            [1]nativeJSONTxnBinding
-	members                  []commitlog.CompositeMutationMember
-	singleMember             [1]commitlog.CompositeMutationMember
-	count                    int
-	imported                 *nativeEngineVersion
-	dependencies             []txnhistory.Dependency
-	inlineDeps               [8]txnhistory.Dependency
-	inlinePrefetchIDs        [256]byte
-	inlinePrefetchIDsUsed    int
-	updatePayloadBuf         []byte
-	batchMutations           []memtable.COWMutation
-	batchEffects             []txnhistory.Effect
-	custody                  *nativeMutationCustody
-	rawStaged                bool
-	structuredBSONUpdate     bool
-	pooled                   bool
-	lease                    *memtable.COWExternalLease
-	stageLeases              []*memtable.COWExternalLease
-	singleStageLease         [1]*memtable.COWExternalLease
-	logicalGroup             nativeJSONLogicalGroup
-	preparedPub              backenddb.NativePreparedPublication
-	beforeDurableWait        func()
-	admitStage0              func(uint64) error
-	charge                   uint64
-	precomputedPayloadCRC    uint32
-	hasPrecomputedPayloadCRC bool
-	failure                  error
+	mu                         sync.Mutex
+	db                         *backenddb.DB
+	core                       backenddb.NativeConditionalTxn
+	bindings                   []nativeJSONTxnBinding
+	singleBinding              [1]nativeJSONTxnBinding
+	members                    []commitlog.CompositeMutationMember
+	singleMember               [1]commitlog.CompositeMutationMember
+	count                      int
+	imported                   *nativeEngineVersion
+	dependencies               []txnhistory.Dependency
+	inlineDeps                 [8]txnhistory.Dependency
+	inlinePrefetchIDs          [256]byte
+	inlinePrefetchIDsUsed      int
+	updatePayloadBuf           []byte
+	batchMutations             []memtable.COWMutation
+	batchEffects               []txnhistory.Effect
+	custody                    *nativeMutationCustody
+	rawStaged                  bool
+	structuredBSONUpdate       bool
+	pooled                     bool
+	lease                      *memtable.COWExternalLease
+	stageLeases                []*memtable.COWExternalLease
+	singleStageLease           [1]*memtable.COWExternalLease
+	logicalGroup               nativeJSONLogicalGroup
+	preparedPub                backenddb.NativePreparedPublication
+	beforeDurableWait          func()
+	beforeDurableWaitInstalled bool
+	admitStage0                func(uint64) error
+	charge                     uint64
+	precomputedPayloadCRC      uint32
+	hasPrecomputedPayloadCRC   bool
+	failure                    error
 }
 
 var nativeJSONTxnPool = sync.Pool{
@@ -728,6 +729,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}()
 	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
+	t.beforeDurableWaitInstalled = false
 	releaseAfterCommit := func() {
 		if afterCommit != nil {
 			fn := afterCommit
@@ -1061,11 +1063,13 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 				// that are already logically installed.
 				applyInstalledLiveDocCount()
 				t.releaseStageBuffersBeforeDurableWait()
+				t.beforeDurableWaitInstalled = true
 				releaseAfterCommit()
 			}
 		} else {
 			native.BeforeDurableWait = func() {
 				applyInstalledLiveDocCount()
+				t.beforeDurableWaitInstalled = true
 				releaseAfterCommit()
 			}
 		}
@@ -1337,6 +1341,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	clear(t.inlineDeps[:])
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
+	t.beforeDurableWaitInstalled = false
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
 	if cap(t.updatePayloadBuf) > 256<<10 {

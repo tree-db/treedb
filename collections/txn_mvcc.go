@@ -2500,8 +2500,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	concurrentNative := !validateOnly && stagedMutations && !hasSerializableScan && unlockCommitMu != nil && recorded != nil &&
-		!m.changeStreamEnabled() && m.nativeJSON != nil && m.nativeJSON.db != nil &&
-		!m.nativeJSON.db.NativeCommandWALGroupCommitActive()
+		!m.changeStreamEnabled() && m.nativeJSON != nil && m.nativeJSON.db != nil
 	var (
 		inFlightSlot     *txnInFlightSlot
 		reservedKeys     []txnKeyID
@@ -2772,29 +2771,21 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	defer exitCS()
-	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-		probeIdx := -1
-		for i := 0; i < ntx.count; i++ {
-			if ntx.bindings[i].typed == nil {
-				probeIdx = i
-				break
+	if !concurrentNative && !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
+		ntx.beforeDurableWait = func() {
+			// Only run after logical install inside native.BeforeDurableWait.
+			// Skip fallback invocations from early error exits (including
+			// all-typed/columnar bindings not zeroed by
+			// releaseStageBuffersBeforeDurableWait).
+			if !ntx.beforeDurableWaitInstalled {
+				return
 			}
-		}
-		if probeIdx >= 0 {
-			ntx.beforeDurableWait = func() {
-				// releaseStageBuffersBeforeDurableWait zeroes non-typed bindings
-				// only inside native.BeforeDurableWait (after logical install).
-				// Skip fallback invocations from early error exits.
-				if ntx.bindings[probeIdx].incarnation != 0 {
-					return
-				}
-				if !*recorded {
-					*recorded = true
-					newSeq := tx.manager.txnSeq.Add(1)
-					tx.recordCommittedKeysLocked(newSeq)
-				}
-				unlockCommitMu()
+			if !*recorded {
+				*recorded = true
+				newSeq := tx.manager.txnSeq.Add(1)
+				tx.recordCommittedKeysLocked(newSeq)
 			}
+			unlockCommitMu()
 		}
 	}
 	err = ntx.Commit()

@@ -102,7 +102,7 @@ func (c *PointerRefCounts) addPtr(ptr page.ValuePtr) {
 	if c == nil || ptr.FileID == 0 {
 		return
 	}
-	if page.ValuePtrIsGrouped(ptr) && page.ValuePtrSubIndex(ptr) > 0 {
+	if page.ValuePtrIsGrouped(ptr) {
 		c.addWithBytes(ptr.FileID, 1, 0, PointerRefFlagHasGrouped)
 		return
 	}

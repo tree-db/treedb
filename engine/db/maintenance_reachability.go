@@ -457,9 +457,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if collectLive {
 					if page.ValuePtrIsGrouped(ptr) {
-						if page.ValuePtrSubIndex(ptr) > 0 {
-							tally.hasGrouped = true
-						}
+						tally.hasGrouped = true
 						if ptr.Offset < 4 {
 							return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 						}
@@ -506,9 +504,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			if collectLive {
 				if page.ValuePtrIsGrouped(ptr) {
-					if page.ValuePtrSubIndex(ptr) > 0 {
-						tally.hasGrouped = true
-					}
+					tally.hasGrouped = true
 					if ptr.Offset < 4 {
 						return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 					}
@@ -1480,9 +1476,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						}
 						if collectLive {
 							if page.ValuePtrIsGrouped(ptr) {
-								if page.ValuePtrSubIndex(ptr) > 0 {
-									tally.hasGrouped = true
-								}
+								tally.hasGrouped = true
 								if ptr.Offset < 4 {
 									return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 								}
@@ -1526,9 +1520,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					if collectLive {
 						if page.ValuePtrIsGrouped(ptr) {
-							if page.ValuePtrSubIndex(ptr) > 0 {
-								tally.hasGrouped = true
-							}
+							tally.hasGrouped = true
 							if ptr.Offset < 4 {
 								return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 							}

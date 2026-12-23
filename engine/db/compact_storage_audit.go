@@ -796,14 +796,24 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					}
 				}
 				if raw.vlogSeed != nil {
-					if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
-						vlogLedger.seed(valueLogSegmentLedgerBasis{
-							commitSeq:        in.snap.state.CommitSeq,
-							userRootPageID:   in.snap.state.RootPageID,
-							systemRootPageID: in.snap.state.SystemRootPageID,
-							incarnation:      in.key.RefIncarnation,
-						}, raw.vlogSeed.totals, raw.vlogSeed.liveBytesValid)
-						if !db.readOnly && !db.publicationPoisoned.Load() {
+					if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil && db.durablePublishMu.TryLock() {
+						seeded := false
+						view := db.snapshotViewRO.Load()
+						if view != nil && view.state != nil && view.idx != nil &&
+							view.idx.id == in.key.RefIncarnation.indexID &&
+							view.state.CommitSeq == in.snap.state.CommitSeq &&
+							view.state.RootPageID == in.snap.state.RootPageID &&
+							view.state.SystemRootPageID == in.snap.state.SystemRootPageID {
+							vlogLedger.seed(valueLogSegmentLedgerBasis{
+								commitSeq:        in.snap.state.CommitSeq,
+								userRootPageID:   in.snap.state.RootPageID,
+								systemRootPageID: in.snap.state.SystemRootPageID,
+								incarnation:      in.key.RefIncarnation,
+							}, raw.vlogSeed.totals, raw.vlogSeed.liveBytesValid)
+							seeded = true
+						}
+						db.durablePublishMu.Unlock()
+						if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
 							db.persistValueLogSegmentLedger()
 						}
 					}

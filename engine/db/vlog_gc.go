@@ -342,38 +342,43 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 								}
 							}
 						}
-						_ = snap.Close()
+						var (
+							rec map[uint32]struct{}
+							ok  bool
+						)
 						if haveBasis {
-							if _, rec, ok := ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun); ok {
-								referenced = rec
-								scannedSeq = ledgerBasis.commitSeq
-								runValueLogGCPostScanHook()
-								if opts.DryRun {
+							_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun)
+						}
+						_ = snap.Close()
+						if ok {
+							referenced = rec
+							scannedSeq = ledgerBasis.commitSeq
+							runValueLogGCPostScanHook()
+							if opts.DryRun {
+								break
+							}
+							db.publishPrepareMu.Lock()
+							if db.currentCommitSeq() == scannedSeq {
+								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+								if revalErr == nil {
+									publishPrepareLocked = true
 									break
 								}
-								db.publishPrepareMu.Lock()
-								if db.currentCommitSeq() == scannedSeq {
-									revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
-									if revalErr == nil {
-										publishPrepareLocked = true
-										break
-									}
-									if !IsCompactStorageOnlyStaleRootError(revalErr) {
-										db.publishPrepareMu.Unlock()
-										recoverableRoots.Release()
-										recoverableRoots = nil
-										return stats, revalErr
-									}
+								if !IsCompactStorageOnlyStaleRootError(revalErr) {
+									db.publishPrepareMu.Unlock()
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									return stats, revalErr
 								}
-								db.publishPrepareMu.Unlock()
-								recoverableRoots.Release()
-								recoverableRoots = nil
-								if attempt == maxStaleScanRetries {
-									stats.AbortedStaleScan = true
-									return stats, nil
-								}
-								continue
 							}
+							db.publishPrepareMu.Unlock()
+							recoverableRoots.Release()
+							recoverableRoots = nil
+							if attempt == maxStaleScanRetries {
+								stats.AbortedStaleScan = true
+								return stats, nil
+							}
+							continue
 						}
 					}
 					recoverableRoots.Release()

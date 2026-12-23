@@ -481,7 +481,14 @@ func TestValueLogSegmentLedger_OuterLeafDBMatchesFullAuditAcrossChurnDropReopenA
 		t.Fatalf("WriteSync churn: %v", err)
 	}
 	closeNoErr(t, b)
-	assertMatchesFullScan(t, d, "after-overwrite-delete", true)
+	// Encrypted valuelog frames always carry recordFlagGrouped; mutating them
+	// keeps liveRefs exact (tracker hit) while failing closed on liveBytes so
+	// CompactStoragePlan re-seeds exact deduplicated frame bytes via one L4 scan.
+	assertMatchesFullScan(t, d, "after-overwrite-delete", false)
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("re-seed CompactStoragePlan after overwrite/delete: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-overwrite-delete-reseed", true)
 
 	// Steady-state CompactStoragePlan must execute with 0 B+Tree page reads and 0 outer-leaf reads.
 	var pagesVisited, outerReads atomic.Uint64
@@ -511,7 +518,11 @@ func TestValueLogSegmentLedger_OuterLeafDBMatchesFullAuditAcrossChurnDropReopenA
 		t.Fatalf("WriteSync delete range: %v", err)
 	}
 	closeNoErr(t, b)
-	assertMatchesFullScan(t, d, "after-delete-range", true)
+	assertMatchesFullScan(t, d, "after-delete-range", false)
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("re-seed CompactStoragePlan after delete-range: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-delete-range-reseed", true)
 
 	// Save a pre-rewrite snapshot root as a protected root to verify fail-closed retention.
 	protSnap := d.AcquireSnapshot()
@@ -688,6 +699,104 @@ func TestValueLogSegmentLedger_GroupedSegmentKeepsRefCountsValidAndFailsClosedOn
 	l.mu.RUnlock()
 	if gotRefs != 3 {
 		t.Fatalf("liveRefs=%d want 3", gotRefs)
+	}
+}
+
+func TestValueLogSegmentLedger_AliasedGroupedSubIndex0FailsClosedOnLiveBytes(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid, _ := valuelog.EncodeFileID(0, 1)
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+	idx := db.idx.Load()
+	basis.incarnation.indexID = idx.id
+
+	l := db.valueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid: {liveRefs: 1, liveBytes: 504, liveRecords: 1, hasGrouped: false},
+	}, true)
+
+	// Aliasing a grouped subIndex==0 pointer must fail closed on liveBytes so
+	// deduplicated frame bytes are never double-counted, while keeping liveRefs exact.
+	d := newValueLogRefDelta()
+	d.addPtr(page.ValuePtr{FileID: fid, Offset: 128, Length: page.ValuePtrMarkGrouped(500, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 10, 20, 11, 20, 2, d)
+	releaseValueLogRefDelta(d)
+
+	basis2 := basis
+	basis2.commitSeq = 2
+	basis2.userRootPageID = 11
+	if _, _, _, ok := l.lookupPlanTotals(db, basis2, nil); ok {
+		t.Fatal("expected lookupPlanTotals to fail closed on aliased grouped subIndex==0 pointer")
+	}
+	l.mu.RLock()
+	gotRefs := l.totals[fid].liveRefs
+	l.mu.RUnlock()
+	if gotRefs != 2 {
+		t.Fatalf("liveRefs=%d want 2", gotRefs)
+	}
+}
+
+func TestValueLogSegmentLedger_UngroupedOuterLeafTracksExactLiveBytesAcrossChurn(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, _ := valuelog.EncodeFileID(0, 1)
+	fid2, _ := valuelog.EncodeFileID(0, 2)
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+	idx := db.idx.Load()
+	basis.incarnation.indexID = idx.id
+
+	l := db.valueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 1008, liveRecords: 2, hasGrouped: false},
+	}, true)
+
+	// Ungrouped pointers (!ValuePtrIsGrouped) stay exact on liveRefs, liveBytes,
+	// and liveRecords across add, overwrite, and delete without any scan.
+	d := newValueLogRefDelta()
+	d.addPtr(page.ValuePtr{FileID: fid1, Offset: 128, Length: 500}, -1)
+	d.addPtr(page.ValuePtr{FileID: fid2, Offset: 256, Length: 300}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 10, 20, 11, 20, 2, d)
+	releaseValueLogRefDelta(d)
+
+	basis2 := basis
+	basis2.commitSeq = 2
+	basis2.userRootPageID = 11
+	refs, liveBytes, liveCopy, ok := l.lookupPlanTotals(db, basis2, nil)
+	if !ok {
+		t.Fatal("expected lookupPlanTotals hit on ungrouped mutation")
+	}
+	if len(refs) != 2 || liveBytes[fid1] != 504 || liveBytes[fid2] != 304 || liveCopy[fid1] != 500 || liveCopy[fid2] != 300 {
+		t.Fatalf("unexpected ungrouped totals: refs=%v live=%v copy=%v", refs, liveBytes, liveCopy)
 	}
 }
 

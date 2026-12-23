@@ -254,7 +254,7 @@ func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
 	if !page.IsValueLogFileID(ptr.FileID) || !isOrdinaryValueLogFileID(ptr.FileID) {
 		return
 	}
-	if page.ValuePtrIsGrouped(ptr) && page.ValuePtrSubIndex(ptr) > 0 {
+	if page.ValuePtrIsGrouped(ptr) {
 		d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true})
 		return
 	}

@@ -1,8 +1,6 @@
 package caching
 
 import (
-	"bytes"
-	"encoding/binary"
 	"math"
 	"strconv"
 	"sync"
@@ -57,12 +55,13 @@ const (
 	vlogAutoCandidateBlockSnappy
 	vlogAutoCandidateBlockLZ4
 	vlogAutoCandidateBlockZSTD
+	vlogAutoCandidateBlockZSTDByteSplit4
 	vlogAutoCandidateBlockMinLZ
 )
 
 const vlogAutoCandidateCount = int(vlogAutoCandidateBlockMinLZ) + 1
 
-const vlogBlockCodecCount = 4
+const vlogBlockCodecCount = 5
 
 const vlogBlockKBucketCount = 8
 
@@ -110,15 +109,10 @@ func shouldPreferMinLZOverZSTD(policy vlogAutoPolicy, minlzRatio, zstdRatio floa
 }
 
 var (
-	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ}
-	vlogAutoCandidatesWithDict      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
-	vlogAutoCandidatesWithDictNoLZ4 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDict}
-	vlogSelectorBlockCodecs         = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD, valuelog.BlockCodecMinLZ}
-)
-
-var (
-	valueLogRetainedSemanticStreamV1BlockMagic     = []byte("crss1blk\x00")
-	valueLogRetainedSemanticStreamV1BlockZSTDMagic = []byte("crss1zst\x00")
+	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockZSTDByteSplit4, vlogAutoCandidateBlockMinLZ}
+	vlogAutoCandidatesWithDict      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockZSTDByteSplit4, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDictNoLZ4 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockZSTDByteSplit4, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDict}
+	vlogSelectorBlockCodecs         = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD, valuelog.BlockCodecMinLZ, valuelog.BlockCodecZSTDByteSplit4}
 )
 
 const (
@@ -224,6 +218,8 @@ func normalizeSelectorBlockCodec(codec valuelog.BlockCodec) valuelog.BlockCodec 
 		return valuelog.BlockCodecLZ4
 	case valuelog.BlockCodecZSTD:
 		return valuelog.BlockCodecZSTD
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return valuelog.BlockCodecZSTDByteSplit4
 	case valuelog.BlockCodecMinLZ:
 		return valuelog.BlockCodecMinLZ
 	default:
@@ -239,6 +235,8 @@ func vlogBlockCodecIndex(codec valuelog.BlockCodec) int {
 		return 2
 	case valuelog.BlockCodecMinLZ:
 		return 3
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return 4
 	default:
 		return 0
 	}
@@ -252,6 +250,8 @@ func vlogBlockCodecSuffix(idx int) string {
 		return "zstd"
 	case 3:
 		return "minlz"
+	case 4:
+		return "zstd_bytesplit4"
 	default:
 		return "snappy"
 	}
@@ -264,17 +264,6 @@ func vlogBlockKBucketIndex(k int) int {
 		}
 	}
 	return vlogBlockKBucketCount - 1
-}
-
-func autoSwitchMargin(policy vlogAutoPolicy) float64 {
-	switch policy {
-	case vlogAutoThroughput:
-		return 0.08
-	case vlogAutoSize:
-		return 0.03
-	default:
-		return 0.05
-	}
 }
 
 func autoSelectionMargin(policy vlogAutoPolicy) float64 {
@@ -336,6 +325,7 @@ type vlogCompressionSelector struct {
 
 	metrics          [vlogAutoCandidateCount]vlogCandidateMetrics
 	seededCandidates [vlogAutoCandidateCount]bool
+	seededRatios     [vlogAutoCandidateCount]float64
 
 	bytesByCandidate  [vlogAutoCandidateCount]uint64
 	framesByCandidate [vlogAutoCandidateCount]uint64
@@ -362,6 +352,7 @@ type dictClassMetricsEntry struct {
 	id      uint64
 	metrics [2]vlogCandidateMetrics
 	seeded  [2]bool
+	seedRat [2]float64
 }
 
 func dictCandidateSlot(c vlogAutoCandidate) (int, bool) {
@@ -453,6 +444,8 @@ func (s *vlogCompressionSelector) saveActiveDictMetricsLocked() {
 		s.activeDictEntries[i].metrics[1] = s.metrics[vlogAutoCandidateDictLZ4]
 		s.activeDictEntries[i].seeded[0] = s.seededCandidates[vlogAutoCandidateDict]
 		s.activeDictEntries[i].seeded[1] = s.seededCandidates[vlogAutoCandidateDictLZ4]
+		s.activeDictEntries[i].seedRat[0] = s.seededRatios[vlogAutoCandidateDict]
+		s.activeDictEntries[i].seedRat[1] = s.seededRatios[vlogAutoCandidateDictLZ4]
 	}
 }
 
@@ -463,6 +456,8 @@ func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {
 	s.metrics[vlogAutoCandidateDictLZ4] = e.metrics[1]
 	s.seededCandidates[vlogAutoCandidateDict] = e.seeded[0]
 	s.seededCandidates[vlogAutoCandidateDictLZ4] = e.seeded[1]
+	s.seededRatios[vlogAutoCandidateDict] = e.seedRat[0]
+	s.seededRatios[vlogAutoCandidateDictLZ4] = e.seedRat[1]
 	s.dictGeneration = e.id
 	s.compCache = compresspolicy.CompetitionCache{}
 	if prevGen != 0 && prevGen != e.id && isDictCandidate(s.currentCandidate) {
@@ -477,6 +472,8 @@ func (s *vlogCompressionSelector) clearDictViewLocked() {
 	s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
 	s.seededCandidates[vlogAutoCandidateDict] = false
 	s.seededCandidates[vlogAutoCandidateDictLZ4] = false
+	s.seededRatios[vlogAutoCandidateDict] = 0
+	s.seededRatios[vlogAutoCandidateDictLZ4] = 0
 	s.compCache = compresspolicy.CompetitionCache{}
 }
 
@@ -761,6 +758,24 @@ func (s *vlogCompressionSelector) recordDecisionLocked(mode vlogCompressionWrite
 	}
 }
 
+func zstdLevelForIntent(intent compresspolicy.Intent) compresspolicy.ZSTDLevelHint {
+	switch intent.Tier {
+	case compresspolicy.TierColdCompact:
+		if intent.Goal == compresspolicy.GoalWriteSpeed {
+			return compresspolicy.ZSTDLevelDefault
+		}
+		return compresspolicy.ZSTDLevelBetter
+	case compresspolicy.TierGen1WarmRewrite, compresspolicy.TierGen1ColumnL1:
+		return compresspolicy.ZSTDLevelDefault
+	default:
+		return compresspolicy.ZSTDLevelFastest
+	}
+}
+
+func isAligned4(n int) bool {
+	return n >= 4 && n&3 == 0
+}
+
 // computeSelectorGeometry evaluates the #661 frame-grouping budget for the
 // current request's raw/unit payload size, codec, and observed ratio (0 allocs).
 func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unitPayloadBytes, targetBytes int, ratio float64, codec valuelog.BlockCodec) valuelog.FrameGeometryDecision {
@@ -770,9 +785,20 @@ func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unit
 	if unitPayloadBytes <= 0 {
 		unitPayloadBytes = 16 << 10
 	}
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	maxReadAmp := valuelog.DefaultPointReadMaxReadAmpFactor
+	if dec.Enabled && dec.TargetFrameBytes > 0 && (targetBytes <= 0 || dec.TargetFrameBytes < targetBytes) {
+		targetBytes = dec.TargetFrameBytes
+	}
+	if dec.Enabled && dec.MaxFrameK > 0 && float64(dec.MaxFrameK) < maxReadAmp {
+		maxReadAmp = float64(dec.MaxFrameK)
+	}
 	// Derive records/raw size so avgPayloadBytes equals unitPayloadBytes
 	// without overflowing int.
 	records := valuelog.MaxFrameK
+	if dec.Enabled && dec.MaxFrameK > 0 && dec.MaxFrameK < records {
+		records = dec.MaxFrameK
+	}
 	geomRaw := unitPayloadBytes * records
 	if unitPayloadBytes > (1<<30)/records {
 		records = 1
@@ -784,20 +810,20 @@ func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unit
 		TargetCompressedBytes: targetBytes,
 		ObservedRatio:         ratio,
 		Codec:                 codec,
-		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
-		MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue || intent.Tier == compresspolicy.TierGen0HotLeaf,
+		MaxReadAmpFactor:      maxReadAmp,
 	})
 }
 
 // competeGen0Locked evaluates measured non-seeded candidates through the shared
-// #658 CompeteCandidates engine and #661 ChooseFrameGeometry budget, binding
-// the bounded 8-slot CompetitionCache via BuildCompetitionCacheKeyWithEpoch +
-// CompetitionDecisionEpoch (capturing intent, stream, objective, dict
-// generation, target bytes, incompressible streak, dictionary availability, and
-// every candidate observation) and recomputing geometry per request (0 allocs).
+// CompeteCandidates engine and ChooseFrameGeometry budget, populating real
+// HeaderBytes, EncodeNs, calibrated DecodeNs, FrameK, ReadAmpFactor, and
+// tier-accurate ZSTDLevelHint. Uses stack buffers and the bounded 8-slot
+// CompetitionCache for 0 extra heap allocs on cached steady-state writes.
 func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (compresspolicy.CompetitionResult, valuelog.FrameGeometryDecision, bool) {
 	intent := s.effectiveIntent()
 	stream := selectorStreamClass(intent)
+	intent.Stream = stream
 	if intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeDict {
 		// Aggressive dictionary mode explicitly enables the selector to adapt
 		// between dictionary and block codecs; do not activate CompeteCandidates'
@@ -813,21 +839,23 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	}
 	targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
 
-	sel, _ := s.selectGen0Locked(dictAvailable, int(s.incompressibleStreak))
 	cands := s.availableCandidates(dictAvailable)
 	var obsBuf [vlogAutoCandidateCount]compresspolicy.CandidateObservation
 	n := 0
 	const refRaw int64 = 16 << 10
-	excludeDominatedZSTD := sel.ZSTDDominatedByMinLZ &&
-		compresspolicy.IsCandidateLegalForStream(
-			intent,
-			stream,
-			compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
-			refRaw,
-			dictAvailable,
-		) == compresspolicy.CandidateExcludeNone
+	byteSplitAligned := isAligned4(unitPayloadBytes) && (rawPayloadBytes <= 0 || isAligned4(rawPayloadBytes))
+	cal := compresspolicy.DefaultCalibrator()
+	lim := compresspolicy.CompetitionLimits{
+		MaxReadAmpFactor: valuelog.DefaultPointReadMaxReadAmpFactor,
+	}
+	if stream == compresspolicy.StreamLeafVLog && intent.Goal == compresspolicy.GoalAuto && !intent.Override.AllowOuterLeafZSTD {
+		lim.MaxReadAmpFactor = float64(compresspolicy.DefaultLeafVLogAutoMaxFrameK)
+	}
 	for _, c := range cands {
 		if !s.candidateAllowedLocked(c) || s.seededCandidates[c] {
+			continue
+		}
+		if c == vlogAutoCandidateBlockZSTDByteSplit4 && !byteSplitAligned {
 			continue
 		}
 		m := s.metrics[c]
@@ -840,15 +868,42 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 		if encodeNs < 1 {
 			encodeNs = 1
 		}
-		id := candidateIDFromVlogAuto(c)
+		id := candidateIDFromVlogAutoForIntent(c, intent)
+		var headerBytes int64 = int64(valuelog.HeaderSize)
+		var decodeNs int64
+		var frameK int = 1
+		var readAmp float64 = 1.0
+		if !id.IsRaw() {
+			headerBytes = int64(valuelog.HeaderSize + valuelog.FrameHeaderSize)
+			if _, decNsPerKiB := cal.EffectiveCosts(id, refRaw); decNsPerKiB > 0 {
+				decodeNs = int64(decNsPerKiB * float64(refRaw) / 1024.0)
+				if decodeNs < 1 {
+					decodeNs = 1
+				}
+			}
+			candGeom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, ratio, id.Codec)
+			if candGeom.K > 0 {
+				frameK = candGeom.K
+			}
+			if candGeom.ReadAmpFactor > 0 {
+				readAmp = candGeom.ReadAmpFactor
+			}
+		} else {
+			if _, decNsPerKiB := cal.EffectiveCosts(id, refRaw); decNsPerKiB > 0 {
+				decodeNs = int64(decNsPerKiB * float64(refRaw) / 1024.0)
+			}
+		}
 		obsBuf[n] = compresspolicy.CandidateObservation{
 			ID:                 id,
 			RawBytes:           refRaw,
+			HeaderBytes:        headerBytes,
 			StoredPayloadBytes: int64(float64(refRaw) * ratio),
 			EncodeNs:           encodeNs,
+			DecodeNs:           decodeNs,
+			FrameK:             frameK,
+			ReadAmpFactor:      readAmp,
 			SampleCount:        m.samples,
 			DictAvailable:      dictAvailable,
-			ProbeFailed:        excludeDominatedZSTD && c == vlogAutoCandidateBlockZSTD,
 			IsIncumbent:        c == s.currentCandidate,
 		}
 		n++
@@ -858,13 +913,13 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	}
 
 	epoch := compresspolicy.CompetitionDecisionEpoch(int(s.incompressibleStreak), obsBuf[:n])
-	key := compresspolicy.BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK, compresspolicy.CompetitionLimits{}, epoch)
+	key := compresspolicy.BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK, lim, epoch)
 	if cached, ok := s.compCache.Lookup(key); ok {
 		geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, cached.NetRatio, cached.Winner.Codec)
 		return cached, geom, true
 	}
 
-	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, int(s.incompressibleStreak), obsBuf[:n])
+	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, lim, int(s.incompressibleStreak), obsBuf[:n])
 	if err != nil {
 		return compresspolicy.CompetitionResult{}, valuelog.FrameGeometryDecision{}, false
 	}
@@ -886,7 +941,9 @@ func vlogAutoCandidateFromID(id compresspolicy.CandidateID) vlogAutoCandidate {
 	switch id.Codec {
 	case valuelog.BlockCodecLZ4:
 		return vlogAutoCandidateBlockLZ4
-	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return vlogAutoCandidateBlockZSTDByteSplit4
+	case valuelog.BlockCodecZSTD:
 		return vlogAutoCandidateBlockZSTD
 	case valuelog.BlockCodecMinLZ:
 		return vlogAutoCandidateBlockMinLZ
@@ -895,23 +952,29 @@ func vlogAutoCandidateFromID(id compresspolicy.CandidateID) vlogAutoCandidate {
 	}
 }
 
-func candidateIDFromVlogAuto(c vlogAutoCandidate) compresspolicy.CandidateID {
+func candidateIDFromVlogAutoForIntent(c vlogAutoCandidate, intent compresspolicy.Intent) compresspolicy.CandidateID {
 	switch c {
 	case vlogAutoCandidateOff:
 		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}
 	case vlogAutoCandidateDict:
-		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true, ZSTDLevel: zstdLevelForIntent(intent)}
 	case vlogAutoCandidateDictLZ4:
 		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}
 	case vlogAutoCandidateBlockLZ4:
 		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4}
 	case vlogAutoCandidateBlockZSTD:
-		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault}
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: zstdLevelForIntent(intent)}
+	case vlogAutoCandidateBlockZSTDByteSplit4:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4, ZSTDLevel: zstdLevelForIntent(intent)}
 	case vlogAutoCandidateBlockMinLZ:
 		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
 	default:
 		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecSnappy}
 	}
+}
+
+func candidateIDFromVlogAuto(c vlogAutoCandidate) compresspolicy.CandidateID {
+	return candidateIDFromVlogAutoForIntent(c, compresspolicy.Intent{Tier: compresspolicy.TierGen0HotValue})
 }
 
 func (s *vlogCompressionSelector) effectiveIntent() compresspolicy.Intent {
@@ -925,6 +988,7 @@ func (s *vlogCompressionSelector) effectiveIntent() compresspolicy.Intent {
 	return compresspolicy.Intent{
 		Goal:       compresspolicy.GoalAuto,
 		Tier:       compresspolicy.TierGen0HotValue,
+		Stream:     compresspolicy.StreamValueVLog,
 		Durability: compresspolicy.DurabilityRelaxed,
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:       true,
@@ -1003,6 +1067,13 @@ func candidateToGen0Stats(c vlogAutoCandidate, m vlogCandidateMetrics) compressp
 	case vlogAutoCandidateBlockZSTD:
 		return compresspolicy.Gen0CandidateStats{
 			Codec:                valuelog.BlockCodecZSTD,
+			Ratio:                m.ratio,
+			ThroughputBytesPerNs: m.throughput,
+			Samples:              m.samples,
+		}
+	case vlogAutoCandidateBlockZSTDByteSplit4:
+		return compresspolicy.Gen0CandidateStats{
+			Codec:                valuelog.BlockCodecZSTDByteSplit4,
 			Ratio:                m.ratio,
 			ThroughputBytesPerNs: m.throughput,
 			Samples:              m.samples,
@@ -1162,20 +1233,7 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPathForUnit(rawBytes uint64
 				s.lastCounters = res.Counters
 				return vlogWriteBlock, curCodec, true, false
 			}
-			sel, candBuf := s.selectGen0Locked(false, int(s.incompressibleStreak))
-			if sel.BypassToOff || sel.SelectedIndex < 0 || candBuf[sel.SelectedIndex] != cur {
-				return vlogWriteOff, s.seedCodec, false, false
-			}
-			if s.exploreBytes > 0 {
-				if s.exploreRemaining <= rawBytes {
-					return vlogWriteOff, s.seedCodec, false, false
-				}
-				s.exploreRemaining -= rawBytes
-			}
-			s.modeBytes += rawBytes
-			_, curCodec := candidateWriteMode(cur, s.seedCodec)
-			s.recordDecisionLocked(vlogWriteBlock, curCodec, "none", false)
-			return vlogWriteBlock, curCodec, true, false
+			return vlogWriteOff, s.seedCodec, false, false
 		}
 	}
 	// Preserve fast path only when the selector has zero samples yet and lane
@@ -1219,191 +1277,44 @@ func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio 
 		if s.dictGeneration != dictID {
 			e := &s.activeDictEntries[idx]
 			applySeed := func(slot int, r float64) {
-				m := e.metrics[slot]
-				if m.samples > 0 && !e.seeded[slot] {
+				if e.metrics[slot].samples > 0 && !e.seeded[slot] {
 					// Preserve real measurements; never re-mark a measured dict as seeded.
 					return
 				}
-				if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
-					m.ratio = r
+				if e.seedRat[slot] == 0 || r < normalizeMetricRatio(e.seedRat[slot]) {
+					e.seedRat[slot] = r
 				}
-				if m.throughput <= 0 {
-					m.throughput = 1.0
-				}
-				if m.samples == 0 {
-					m.samples = 1
-				}
-				e.metrics[slot] = m
 				e.seeded[slot] = true
 			}
 			applySeed(0, ratio)
 			if !s.disableDictLZ4 {
-				lz4Ratio := normalizeMetricRatio(ratio * 1.12)
-				if lz4Ratio > 0.97 {
-					lz4Ratio = 0.97
-				}
-				applySeed(1, lz4Ratio)
+				applySeed(1, ratio)
 			}
 			return
 		}
 	}
 
 	applyActiveSeed := func(cand vlogAutoCandidate, r float64) {
-		m := s.metrics[cand]
-		if m.samples > 0 && !s.seededCandidates[cand] {
+		if s.metrics[cand].samples > 0 && !s.seededCandidates[cand] {
 			// Preserve real measurements; never re-mark a measured dict as seeded.
 			return
 		}
-		if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
-			m.ratio = r
+		if s.seededRatios[cand] == 0 || r < normalizeMetricRatio(s.seededRatios[cand]) {
+			s.seededRatios[cand] = r
 		}
-		// Keep throughput neutral to avoid biasing policy decisions toward "size at
-		// all costs" in throughput mode.
-		if m.throughput <= 0 {
-			m.throughput = 1.0
-		}
-		if m.samples == 0 {
-			m.samples = 1
-		}
-		s.metrics[cand] = m
 		s.seededCandidates[cand] = true
 	}
 	applyActiveSeed(vlogAutoCandidateDict, ratio)
 	if !s.disableDictLZ4 {
-		// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
-		// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
-		lz4Ratio := normalizeMetricRatio(ratio * 1.12)
-		if lz4Ratio > 0.97 {
-			lz4Ratio = 0.97
-		}
-		applyActiveSeed(vlogAutoCandidateDictLZ4, lz4Ratio)
+		// Mark LZ4-dict as an unprobed seed hint as well (no fabricated ratio
+		// multiplier or fake sample count); exploration measures it honestly.
+		applyActiveSeed(vlogAutoCandidateDictLZ4, ratio)
 	}
 	s.saveActiveDictMetricsLocked()
 }
 
-func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandidate, unitPayloadBytes int) vlogAutoCandidate {
-	if s == nil {
-		return c
-	}
-	if s.policy == vlogAutoThroughput {
-		return c
-	}
-	if unitPayloadBytes >= 1024 && c == vlogAutoCandidateBlockSnappy {
-		best := c
-		bestRatio := 1.0
-		zstdMetrics := s.metric(vlogAutoCandidateBlockZSTD)
-		minlzMetrics := s.metric(vlogAutoCandidateBlockMinLZ)
-		skipZSTD := zstdMetrics.samples >= largePayloadBlockCodecMinSamples &&
-			minlzMetrics.samples >= largePayloadBlockCodecMinSamples &&
-			(minlzMetrics.ratio <= 0.02 || (unitPayloadBytes >= 512 && minlzMetrics.ratio <= 0.05)) &&
-			shouldPreferMinLZOverZSTD(s.policy, minlzMetrics.ratio, zstdMetrics.ratio)
-		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
-			if !s.candidateAllowedLocked(candidate) {
-				continue
-			}
-			if candidate == vlogAutoCandidateBlockZSTD && skipZSTD {
-				continue
-			}
-			m := s.metric(candidate)
-			if m.samples < 4 {
-				continue
-			}
-			if m.ratio < bestRatio {
-				best = candidate
-				bestRatio = m.ratio
-			}
-		}
-		// When a stronger block codec is already producing very small output, keep
-		// large-payload streams on it to avoid ratio regressions from exploratory
-		// snappy frames.
-		if best != c && (bestRatio <= 0.02 || (unitPayloadBytes >= 512 && bestRatio <= 0.05)) {
-			return best
-		}
-	}
-	return c
-}
-
 func isDictCandidate(c vlogAutoCandidate) bool {
 	return c == vlogAutoCandidateDict || c == vlogAutoCandidateDictLZ4
-}
-
-func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable bool, unitPayloadBytes int) (vlogAutoCandidate, bool) {
-	if s == nil || !dictAvailable || unitPayloadBytes < largePayloadDictPreferMinPayloadBytes {
-		return vlogAutoCandidateOff, false
-	}
-	bestDictCand := vlogAutoCandidateOff
-	bestDictScore := -1.0
-	var dict vlogCandidateMetrics
-	for _, cand := range []vlogAutoCandidate{vlogAutoCandidateDict, vlogAutoCandidateDictLZ4} {
-		if cand == vlogAutoCandidateDictLZ4 && s.disableDictLZ4 {
-			continue
-		}
-		if !s.candidateAllowedLocked(cand) {
-			continue
-		}
-		m := s.metric(cand)
-		if m.samples < largePayloadDictPreferMinSamples {
-			continue
-		}
-		sc := s.candidateScore(cand)
-		if bestDictCand == vlogAutoCandidateOff || sc > bestDictScore {
-			bestDictCand = cand
-			bestDictScore = sc
-			dict = m
-		}
-	}
-	if bestDictCand == vlogAutoCandidateOff {
-		return vlogAutoCandidateOff, false
-	}
-	// Above the 16 KiB adaptive dict cutoff, do not force dict mode when no-dict
-	// MinLZ is already within 5% ratio at higher throughput.
-	if unitPayloadBytes > vlogMinLZAdaptiveDictCutoffBytes {
-		minlz := s.metric(vlogAutoCandidateBlockMinLZ)
-		if minlz.samples >= largePayloadDictPreferMinSamples &&
-			minlz.ratio <= dict.ratio*1.05 &&
-			minlz.throughput > dict.throughput {
-			return vlogAutoCandidateOff, false
-		}
-	}
-	bestBlock := s.metric(vlogAutoCandidateBlockSnappy)
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
-		block := s.metric(candidate)
-		if block.samples > bestBlock.samples ||
-			(block.samples == bestBlock.samples && (block.ratio < bestBlock.ratio || (block.ratio == bestBlock.ratio && block.throughput > bestBlock.throughput))) {
-			bestBlock = block
-		}
-	}
-
-	strongAbsolute := dict.ratio <= largePayloadDictPreferAbsRatioMax
-	strongRelative := bestBlock.samples >= largePayloadDictPreferMinSamples &&
-		dict.ratio <= bestBlock.ratio*largePayloadDictPreferRelRatioMax
-	if !strongAbsolute && !strongRelative {
-		return vlogAutoCandidateOff, false
-	}
-	if bestBlock.samples < largePayloadDictPreferMinSamples {
-		if strongAbsolute && throughputRatioAboveGate(dict.throughput, s.offThroughput(), vlogAutoThroughputParityRatioGate) {
-			return bestDictCand, true
-		}
-		return vlogAutoCandidateOff, false
-	}
-	if !throughputRatioAboveGate(dict.throughput, bestBlock.throughput, vlogAutoThroughputParityRatioGate) {
-		return vlogAutoCandidateOff, false
-	}
-
-	switch s.policy {
-	case vlogAutoThroughput:
-		if dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03 {
-			return bestDictCand, true
-		}
-		return vlogAutoCandidateOff, false
-	case vlogAutoBalanced:
-		if dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03 {
-			return bestDictCand, true
-		}
-		return vlogAutoCandidateOff, false
-	default:
-		return bestDictCand, true
-	}
 }
 
 func (c vlogAutoCandidate) suffix() string {
@@ -1420,6 +1331,8 @@ func (c vlogAutoCandidate) suffix() string {
 		return "block_lz4"
 	case vlogAutoCandidateBlockZSTD:
 		return "block_zstd"
+	case vlogAutoCandidateBlockZSTDByteSplit4:
+		return "block_zstd_bytesplit4"
 	case vlogAutoCandidateBlockMinLZ:
 		return "block_minlz"
 	default:
@@ -1431,6 +1344,8 @@ func blockCandidateFromCodec(codec valuelog.BlockCodec) vlogAutoCandidate {
 	switch normalizeSelectorBlockCodec(codec) {
 	case valuelog.BlockCodecLZ4:
 		return vlogAutoCandidateBlockLZ4
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return vlogAutoCandidateBlockZSTDByteSplit4
 	case valuelog.BlockCodecZSTD:
 		return vlogAutoCandidateBlockZSTD
 	case valuelog.BlockCodecMinLZ:
@@ -1463,6 +1378,8 @@ func candidateWriteMode(c vlogAutoCandidate, seed valuelog.BlockCodec) (vlogComp
 		return vlogWriteBlock, valuelog.BlockCodecLZ4
 	case vlogAutoCandidateBlockZSTD:
 		return vlogWriteBlock, valuelog.BlockCodecZSTD
+	case vlogAutoCandidateBlockZSTDByteSplit4:
+		return vlogWriteBlock, valuelog.BlockCodecZSTDByteSplit4
 	case vlogAutoCandidateBlockMinLZ:
 		return vlogWriteBlock, valuelog.BlockCodecMinLZ
 	case vlogAutoCandidateBlockSnappy:
@@ -1779,20 +1696,6 @@ func normalizeMetricThroughput(v float64) float64 {
 	return v
 }
 
-func scoreForPolicy(policy vlogAutoPolicy, ratio, throughputRel float64) float64 {
-	ratio = normalizeMetricRatio(ratio)
-	throughputRel = normalizeMetricThroughput(throughputRel)
-	sizeScore := 1.0 / ratio
-	switch policy {
-	case vlogAutoThroughput:
-		return throughputRel + 0.05*sizeScore
-	case vlogAutoSize:
-		return sizeScore + 0.10*throughputRel
-	default:
-		return 0.65*throughputRel + 0.35*sizeScore
-	}
-}
-
 func (s *vlogCompressionSelector) fastestObservedThroughputOrOne() float64 {
 	fastest := 0.0
 	for c := vlogAutoCandidate(0); int(c) < vlogAutoCandidateCount; c++ {
@@ -1828,35 +1731,15 @@ func (s *vlogCompressionSelector) offStatsLocked() compresspolicy.Gen0CandidateS
 	}
 }
 
+// metric returns the honest observed metrics for c. Unprobed candidates
+// (samples == 0) remain explicitly unprobed with zeroed samples/ratio/throughput
+// instead of fabricated priors.
 func (s *vlogCompressionSelector) metric(c vlogAutoCandidate) vlogCandidateMetrics {
 	m := s.metrics[c]
-	m.ratio = normalizeMetricRatio(m.ratio)
 	if m.samples == 0 {
-		switch c {
-		case vlogAutoCandidateOff:
-			m.ratio = 1
-			m.throughput = s.fastestObservedThroughputOrOne()
-		case vlogAutoCandidateDict:
-			m.ratio = 0.92
-			m.throughput = 0.9
-		case vlogAutoCandidateDictLZ4:
-			m.ratio = 0.91
-			m.throughput = 0.94
-		case vlogAutoCandidateBlockLZ4:
-			m.ratio = 0.92
-			m.throughput = 0.95
-		case vlogAutoCandidateBlockZSTD:
-			m.ratio = 0.89
-			m.throughput = 0.88
-		case vlogAutoCandidateBlockMinLZ:
-			m.ratio = 0.90
-			m.throughput = 0.96
-		default:
-			m.ratio = 0.93
-			m.throughput = 0.97
-		}
-		return m
+		return vlogCandidateMetrics{}
 	}
+	m.ratio = normalizeMetricRatio(m.ratio)
 	m.throughput = normalizeMetricThroughput(m.throughput)
 	return m
 }
@@ -1870,7 +1753,12 @@ func (s *vlogCompressionSelector) offThroughput() float64 {
 }
 
 func (s *vlogCompressionSelector) candidateScore(c vlogAutoCandidate) float64 {
-	m := s.metric(c)
+	m := s.metrics[c]
+	if m.samples == 0 {
+		return s.unprobedPriorScore(c, 16<<10)
+	}
+	m.ratio = normalizeMetricRatio(m.ratio)
+	m.throughput = normalizeMetricThroughput(m.throughput)
 	offBase := s.offThroughput()
 	offEff := compresspolicy.Gen0CandidateStats{
 		Codec:                valuelog.BlockCodecNone,
@@ -1881,56 +1769,30 @@ func (s *vlogCompressionSelector) candidateScore(c vlogAutoCandidate) float64 {
 	return compresspolicy.ScoreGen0Candidate(s.effectiveIntent(), offEff, candidateToGen0Stats(c, m))
 }
 
+func (s *vlogCompressionSelector) unprobedPriorScore(c vlogAutoCandidate, refRaw int64) float64 {
+	intent := s.effectiveIntent()
+	id := candidateIDFromVlogAutoForIntent(c, intent)
+	encNsPerKiB, decNsPerKiB := compresspolicy.DefaultCalibrator().EffectiveCosts(id, refRaw)
+	_, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault)
+	ratio := 1.0
+	if s.seededCandidates[c] && s.seededRatios[c] > 0 {
+		ratio = normalizeMetricRatio(s.seededRatios[c])
+	}
+	const refNsPerByte = 100.0
+	encNsPerB := encNsPerKiB / 1024.0
+	decNsPerB := decNsPerKiB / 1024.0
+	decMult := spec.ExpectedDecodeMultiplier
+	if decMult <= 0 {
+		decMult = 1.0
+	}
+	cost := spec.SavedBytesWeight*ratio +
+		spec.EncodeTimeWeight*(encNsPerB/refNsPerByte) +
+		spec.DecodeTimeWeight*decMult*(decNsPerB/refNsPerByte)
+	return -cost
+}
+
 func throughputRatioAboveGate(candidate, baseline, minRatio float64) bool {
 	return baseline > 0 && candidate/baseline > minRatio
-}
-
-func (s *vlogCompressionSelector) candidatePassesThroughputGate(c vlogAutoCandidate) bool {
-	if c == vlogAutoCandidateOff {
-		return true
-	}
-	if !s.candidateAllowedLocked(c) {
-		return false
-	}
-	m := s.metric(c)
-	offStats := s.offStatsLocked()
-	if offStats.Samples == 0 {
-		// Unmeasured Off: never falsely reject real codecs slower than 1.01 GB/s.
-		return m.ratio < compresspolicy.Gen0IncompressibleRatioThreshold
-	}
-	intent := s.effectiveIntent()
-	if intent.Goal == compresspolicy.GoalWriteSpeed ||
-		intent.Goal == compresspolicy.GoalReadLatency ||
-		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasAutoPolicy && intent.Override.AutoPolicy == compresspolicy.AutoPolicyThroughput) {
-		return throughputRatioAboveGate(m.throughput, offStats.ThroughputBytesPerNs, vlogAutoThroughputParityRatioGate)
-	}
-	// Under DurabilityStrictFsync/DurabilityRelaxed/GoalBalanced/GoalStorageDense,
-	// allow codecs whose durability-weighted score beats Off or that save >=10%
-	// bytes; only enforce strict 1.01x throughput parity for unverified seeded dicts.
-	if s.seededCandidates[c] {
-		return throughputRatioAboveGate(m.throughput, offStats.ThroughputBytesPerNs, vlogAutoThroughputParityRatioGate)
-	}
-	return m.ratio <= 0.90 || s.candidateScore(c) > s.candidateScore(vlogAutoCandidateOff)
-}
-
-func (s *vlogCompressionSelector) candidateLikelyBeneficial(c vlogAutoCandidate) bool {
-	if c == vlogAutoCandidateOff {
-		return true
-	}
-	if !s.candidateAllowedLocked(c) {
-		return false
-	}
-	m := s.metric(c)
-	if m.ratio >= compresspolicy.Gen0IncompressibleRatioThreshold {
-		return false
-	}
-	if !s.candidatePassesThroughputGate(c) {
-		return false
-	}
-	if m.ratio <= 0.90 {
-		return true
-	}
-	return s.candidateScore(c) > s.candidateScore(vlogAutoCandidateOff)
 }
 
 func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlogAutoCandidate {
@@ -1943,68 +1805,12 @@ func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlog
 	return vlogAutoCandidatesNoDict[:]
 }
 
-func (s *vlogCompressionSelector) selectGen0Locked(dictAvailable bool, streak int) (compresspolicy.Gen0CandidateSelection, [vlogAutoCandidateCount]vlogAutoCandidate) {
-	cands := s.availableCandidates(dictAvailable)
-	var statsBuf [vlogAutoCandidateCount]compresspolicy.Gen0CandidateStats
-	var candBuf [vlogAutoCandidateCount]vlogAutoCandidate
-	n := 0
-	for _, c := range cands {
-		if c == vlogAutoCandidateOff || !s.candidateAllowedLocked(c) {
-			continue
-		}
-		if s.seededCandidates[c] {
-			// Unverified seeded hints trigger exploration probes rather than
-			// bypassing empirical scoring before a real write measurement.
-			continue
-		}
-		m := s.metrics[c]
-		if m.samples == 0 {
-			continue
-		}
-		statsBuf[n] = candidateToGen0Stats(c, m)
-		candBuf[n] = c
-		n++
-	}
-	sel := compresspolicy.SelectGen0CandidateWithStreak(s.effectiveIntent(), s.offStatsLocked(), statsBuf[:n], streak)
-	return sel, candBuf
-}
-
-// blockZSTDDominatedByMinLZ reports whether BlockCodecZSTD should be excluded
-// from auto selection because BlockCodecMinLZ is eligible and ZSTD does not
-// clear the durability-aware Gen 0 Pareto gate.
-func (s *vlogCompressionSelector) blockZSTDDominatedByMinLZ(forced bool) bool {
-	if s == nil {
-		return false
-	}
-	if !s.candidateAllowedLocked(vlogAutoCandidateBlockZSTD) {
-		return true
-	}
-	sel, _ := s.selectGen0Locked(false, 0)
-	if sel.ZSTDDominatedByMinLZ {
-		return true
-	}
-	zstd := s.metric(vlogAutoCandidateBlockZSTD)
-	minlz := s.metric(vlogAutoCandidateBlockMinLZ)
-	if zstd.samples < largePayloadBlockCodecMinSamples || minlz.samples < largePayloadBlockCodecMinSamples {
-		return false
-	}
-	if forced {
-		if minlz.ratio > 0.90 || !s.candidatePassesThroughputGate(vlogAutoCandidateBlockMinLZ) {
-			return false
-		}
-	} else if !s.candidateLikelyBeneficial(vlogAutoCandidateBlockMinLZ) {
-		return false
-	}
-	return shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, zstd.ratio)
-}
-
 func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAutoCandidate {
-	sel, candBuf := s.selectGen0Locked(dictAvailable, int(s.incompressibleStreak))
-	if sel.BypassToOff {
-		return vlogAutoCandidateOff
-	}
-	if sel.SelectedIndex >= 0 {
-		return candBuf[sel.SelectedIndex]
+	if res, _, ok := s.competeGen0Locked(dictAvailable, 16<<10, 16<<10); ok {
+		if res.BypassToOff {
+			return vlogAutoCandidateOff
+		}
+		return vlogAutoCandidateFromID(res.Winner)
 	}
 	// If no compressed candidate has been measured yet, keep the current allowed
 	// seed candidate until real observations arrive.
@@ -2030,12 +1836,16 @@ func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAut
 	return vlogAutoCandidateOff
 }
 
-func (s *vlogCompressionSelector) preferredProbeCandidate(dictAvailable bool) vlogAutoCandidate {
+func (s *vlogCompressionSelector) preferredProbeCandidate(dictAvailable bool, unitPayloadBytes int) vlogAutoCandidate {
 	cands := s.availableCandidates(dictAvailable)
+	aligned4 := unitPayloadBytes <= 0 || isAligned4(unitPayloadBytes)
 	best := vlogAutoCandidateOff
-	bestScore := -1.0
+	bestScore := math.Inf(-1)
 	for _, c := range cands {
 		if c == vlogAutoCandidateOff || !s.candidateAllowedLocked(c) {
+			continue
+		}
+		if c == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4 {
 			continue
 		}
 		score := s.candidateScore(c)
@@ -2054,41 +1864,43 @@ func (s *vlogCompressionSelector) preferredProbeCandidate(dictAvailable bool) vl
 	return best
 }
 
-func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bool) vlogAutoCandidate {
+func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bool, unitPayloadBytes int) vlogAutoCandidate {
 	cands := s.availableCandidates(dictAvailable)
+	aligned4 := unitPayloadBytes <= 0 || isAligned4(unitPayloadBytes)
 	current := s.currentCandidate
 	best := current
 	bestSamples := uint64(^uint64(0))
-	bestScore := -1.0
+	bestScore := math.Inf(-1)
+	bestSeeded := false
 	currentMetric := s.metric(current)
 	found := false
 	for _, c := range cands {
 		if c == current || c == vlogAutoCandidateOff || !s.candidateAllowedLocked(c) {
 			continue
 		}
+		if c == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4 {
+			continue
+		}
 		if s.skipExplorationCandidate(current, currentMetric, c) {
 			continue
 		}
-		m := s.metric(c)
+		m := s.metrics[c]
 		samples := m.samples
-		if isDictCandidate(c) && s.seededCandidates[c] {
-			samples = 0
-		}
+		seeded := isDictCandidate(c) && s.seededCandidates[c] && samples == 0
 		var score float64
 		if samples == 0 {
-			// Unmeasured candidates (including seeded dictionaries) carry
-			// throughput priors relative to a unit baseline. Dividing those
-			// priors by a slow observed codec's bytes/ns can make tiny prior
-			// differences outweigh even a strong dictionary ratio.
-			baseline := compresspolicy.Gen0CandidateStats{ThroughputBytesPerNs: 1}
-			score = compresspolicy.ScoreGen0Candidate(s.effectiveIntent(), baseline, candidateToGen0Stats(c, m))
+			score = s.unprobedPriorScore(c, int64(max(unitPayloadBytes, 16<<10)))
 		} else {
 			score = s.candidateScore(c)
 		}
-		if !found || samples < bestSamples || (samples == bestSamples && score > bestScore) {
+		if !found ||
+			samples < bestSamples ||
+			(samples == bestSamples && seeded && !bestSeeded) ||
+			(samples == bestSamples && seeded == bestSeeded && score > bestScore) {
 			best = c
 			bestSamples = samples
 			bestScore = score
+			bestSeeded = seeded
 			found = true
 		}
 	}
@@ -2099,7 +1911,11 @@ func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bo
 }
 
 func isBlockCandidate(c vlogAutoCandidate) bool {
-	return c == vlogAutoCandidateBlockSnappy || c == vlogAutoCandidateBlockLZ4 || c == vlogAutoCandidateBlockZSTD || c == vlogAutoCandidateBlockMinLZ
+	return c == vlogAutoCandidateBlockSnappy ||
+		c == vlogAutoCandidateBlockLZ4 ||
+		c == vlogAutoCandidateBlockZSTD ||
+		c == vlogAutoCandidateBlockZSTDByteSplit4 ||
+		c == vlogAutoCandidateBlockMinLZ
 }
 
 func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandidate, currentMetric vlogCandidateMetrics, candidate vlogAutoCandidate) bool {
@@ -2182,29 +1998,11 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 		return current
 	}
 	if trustCompetition {
-		// Honor the stream-legal winner returned by shared competition before
-		// applying the legacy MinLZ-vs-ZSTD Pareto checks.
+		// Honor the stream-legal winner returned by shared CompeteCandidates.
 		s.switches[current][target]++
 		s.currentCandidate = target
 		s.modeBytes = rawBytes
 		return target
-	}
-	// Honor the MinLZ-vs-ZSTD Pareto gate symmetrically in switch decisions:
-	// - When ZSTD is current and is now dominated by MinLZ under the Pareto gate,
-	//   switch away from ZSTD to the highest-ranked eligible target (MinLZ, LZ4,
-	//   Dict, etc.) once dwellBytes is satisfied.
-	// - When ZSTD is the target but is dominated by MinLZ, stay on current.
-	if current == vlogAutoCandidateBlockZSTD && target != vlogAutoCandidateBlockZSTD &&
-		(s.blockZSTDDominatedByMinLZ(false) || s.blockZSTDDominatedByMinLZ(true)) {
-		s.switches[current][target]++
-		s.currentCandidate = target
-		s.modeBytes = rawBytes
-		return target
-	}
-	if target == vlogAutoCandidateBlockZSTD && current != vlogAutoCandidateBlockZSTD &&
-		s.blockZSTDDominatedByMinLZ(false) {
-		s.modeBytes += rawBytes
-		return current
 	}
 	currentScore := s.candidateScore(current)
 	targetScore := s.candidateScore(target)
@@ -2212,7 +2010,12 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 		s.modeBytes += rawBytes
 		return current
 	}
-	if currentScore > 0 && targetScore < currentScore*(1+autoSwitchMargin(s.policy)) {
+	_, spec := compresspolicy.ResolveBalanceObjective(s.effectiveIntent(), compresspolicy.SectionRoleDefault)
+	margin := spec.HysteresisMargin
+	if margin <= 0 {
+		margin = autoSelectionMargin(s.policy)
+	}
+	if currentScore > 0 && targetScore < currentScore*(1+margin) {
 		s.modeBytes += rawBytes
 		return current
 	}
@@ -2266,15 +2069,6 @@ func newVlogCompressionSelectorWithSeed(policy vlogAutoPolicy, holdBytes, probeB
 		seedCodec:        seedCodec,
 		currentCandidate: blockCandidateFromCodec(seedCodec),
 		exploreRemaining: initialExplore,
-		metrics: [vlogAutoCandidateCount]vlogCandidateMetrics{
-			vlogAutoCandidateOff:         {ratio: 1.0, throughput: 0, samples: 0},
-			vlogAutoCandidateDict:        {ratio: 0.92, throughput: 0.90},
-			vlogAutoCandidateDictLZ4:     {ratio: 0.91, throughput: 0.94},
-			vlogAutoCandidateBlockSnappy: {ratio: 0.93, throughput: 0.97},
-			vlogAutoCandidateBlockLZ4:    {ratio: 0.92, throughput: 0.95},
-			vlogAutoCandidateBlockZSTD:   {ratio: 0.89, throughput: 0.88},
-			vlogAutoCandidateBlockMinLZ:  {ratio: 0.90, throughput: 0.96},
-		},
 	}
 }
 
@@ -2326,7 +2120,6 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 			return vlogWriteOff, s.seedCodec, false
 		}
 		target := s.preferredCandidate(false)
-		target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
 		if !s.candidateAllowedLocked(target) {
 			target = vlogAutoCandidateOff
 		}
@@ -2355,11 +2148,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 					nextProbe = s.holdRemaining
 				}
 				s.probeRemaining = nextProbe
-				candidate := s.preferredProbeCandidate(dictAvailable)
-				if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
-					candidate = dictCand
-				}
-				candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
+				candidate := s.preferredProbeCandidate(dictAvailable, unitPayloadBytes)
 				s.probeAttempts++
 				mode, codec := candidateWriteMode(candidate, s.seedCodec)
 				s.recordDecisionLocked(mode, codec, "incompressible_probe", true)
@@ -2377,11 +2166,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 		s.holdExits++
 		s.syncFastStateLocked()
 		if s.probeBytes > 0 {
-			candidate := s.preferredProbeCandidate(dictAvailable)
-			if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
-				candidate = dictCand
-			}
-			candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
+			candidate := s.preferredProbeCandidate(dictAvailable, unitPayloadBytes)
 			if candidate != vlogAutoCandidateOff {
 				s.probeAttempts++
 				mode, codec := candidateWriteMode(candidate, s.seedCodec)
@@ -2412,12 +2197,8 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 					nextInterval = s.exploreBytes
 				}
 				s.exploreRemaining = nextInterval
-				if !s.shouldSkipExploration(dictAvailable) {
-					candidate := s.preferredExplorationCandidate(dictAvailable)
-					if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
-						candidate = dictCand
-					}
-					candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
+				if !s.shouldSkipExploration(dictAvailable, unitPayloadBytes) {
+					candidate := s.preferredExplorationCandidate(dictAvailable, unitPayloadBytes)
 					if candidate != s.currentCandidate {
 						s.probeAttempts++
 						mode, codec := candidateWriteMode(candidate, s.seedCodec)
@@ -2431,19 +2212,6 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 		}
 	}
 
-	if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
-		if s.currentCandidate != dictCand {
-			s.switches[s.currentCandidate][dictCand]++
-			s.currentCandidate = dictCand
-			s.modeBytes = rawBytes
-		} else {
-			s.modeBytes += rawBytes
-		}
-		mode, codec := candidateWriteMode(dictCand, s.seedCodec)
-		s.recordDecisionLocked(mode, codec, "large_payload_dict", false)
-		return mode, codec, false
-	}
-
 	var target vlogAutoCandidate
 	compRes, compGeom, hasComp := s.competeGen0Locked(dictAvailable, rawPayloadBytes, unitPayloadBytes)
 	if hasComp {
@@ -2451,11 +2219,9 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	} else {
 		target = s.preferredCandidate(dictAvailable)
 	}
-	origTarget := target
-	target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
-	chosen := s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, hasComp && target == origTarget)
+	chosen := s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, hasComp)
 	mode, codec := candidateWriteMode(chosen, s.seedCodec)
-	if hasComp && chosen == origTarget {
+	if hasComp && chosen == target {
 		s.lastGeometry = compGeom
 		s.lastGeometryCodec = codec
 		s.lastGeometryUnitBytes = unitPayloadBytes
@@ -2478,15 +2244,13 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 			skipReason = "incompressible_holdoff"
 		} else if chosen == vlogAutoCandidateOff {
 			skipReason = "no_beneficial_candidate"
-		} else if hasComp && origTarget != target && chosen == target {
-			skipReason = "large_payload_normalized"
 		}
 		s.recordDecisionLocked(mode, codec, skipReason, holdoff)
 	}
 	return mode, codec, false
 }
 
-func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool {
+func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool, unitPayloadBytes int) bool {
 	current := s.currentCandidate
 	if current == vlogAutoCandidateOff {
 		return false
@@ -2495,13 +2259,17 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 	if currentMetric.samples < 4 || currentMetric.ratio > 0.25 {
 		return false
 	}
+	aligned4 := unitPayloadBytes <= 0 || isAligned4(unitPayloadBytes)
 	// Keep exploration on until every available allowed block codec has initial signal.
 	if isBlockCandidate(current) {
 		for _, candidate := range s.availableCandidates(false) {
 			if !isBlockCandidate(candidate) || !s.candidateAllowedLocked(candidate) {
 				continue
 			}
-			if s.metric(candidate).samples == 0 {
+			if candidate == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4 {
+				continue
+			}
+			if s.metrics[candidate].samples == 0 {
 				return false
 			}
 		}
@@ -2513,7 +2281,7 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 			if !s.candidateAllowedLocked(dc) {
 				continue
 			}
-			if s.metric(dc).samples == 0 || s.seededCandidates[dc] {
+			if s.metrics[dc].samples == 0 || s.seededCandidates[dc] {
 				return false
 			}
 		}
@@ -2521,6 +2289,9 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 	cands := s.availableCandidates(dictAvailable)
 	for _, c := range cands {
 		if c == current || !s.candidateAllowedLocked(c) {
+			continue
+		}
+		if c == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4 {
 			continue
 		}
 		if !s.skipExplorationCandidate(current, currentMetric, c) {
@@ -2609,6 +2380,12 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 	s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
 	s.framesByCandidate[candidate]++
 
+	// Feed CP1's EWMA Calibrator with real encode timings off-lock-free atomics.
+	if candidate != vlogAutoCandidateOff && wallNs > 0 && rawPayloadBytes >= int(compresspolicy.CalibratorMinSampleBytes) {
+		id := candidateIDFromVlogAutoForIntent(candidate, s.effectiveIntent())
+		compresspolicy.DefaultCalibrator().ObserveEncode(id, int64(rawPayloadBytes), wallNs)
+	}
+
 	if probe && candidate != vlogAutoCandidateOff {
 		if s.currentCandidate == vlogAutoCandidateOff && ratio < compresspolicy.Gen0IncompressibleRatioThreshold {
 			// Clear stale incompressible EWMA on a genuinely compressible
@@ -2620,7 +2397,7 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 			}
 		}
 		updated := s.metric(candidate)
-		if updated.ratio < compresspolicy.Gen0IncompressibleRatioThreshold && s.candidateLikelyBeneficial(candidate) {
+		if updated.ratio < compresspolicy.Gen0IncompressibleRatioThreshold && s.candidateAllowedLocked(candidate) {
 			s.probeSuccesses++
 			s.clearHold()
 			if candidate != s.currentCandidate {
@@ -2630,8 +2407,8 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 				// For dict-vs-dict transitions, require the policy score to
 				// improve so AutoSize stays on the smaller dict codec and
 				// AutoThroughput stays on the faster dict codec.
-				allowSwitch := s.currentCandidate == vlogAutoCandidateOff || updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05
-				if isDictCandidate(candidate) && isDictCandidate(s.currentCandidate) {
+				allowSwitch := s.currentCandidate == vlogAutoCandidateOff || currentMetric.samples == 0 || updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05
+				if isDictCandidate(candidate) && isDictCandidate(s.currentCandidate) && currentMetric.samples > 0 {
 					allowSwitch = allowSwitch && s.candidateScore(candidate) > s.candidateScore(s.currentCandidate)
 				}
 				if allowSwitch {
@@ -2652,33 +2429,31 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 			s.incompressibleStreak++
 		}
 		if s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak {
-			sel, _ := s.selectGen0Locked(false, int(s.incompressibleStreak))
-			if sel.BypassToOff {
-				holdBudget := s.holdBytes
-				probeBudget := s.probeBytes
-				if !s.holdExplicit && sel.HoldBytes > 0 {
-					holdBudget = sel.HoldBytes
-				}
-				if !s.probeExplicit && sel.ProbeBytes > 0 {
-					probeBudget = sel.ProbeBytes
-				}
-				if holdBudget > 0 {
-					if s.holdRemaining == 0 {
-						s.holdEnters++
-						s.holdRemaining = holdBudget
-						nextProbe := probeBudget
-						if s.incompressibleStreak >= 3 || nextProbe == 0 || nextProbe > s.holdRemaining {
-							nextProbe = s.holdRemaining
-						}
-						s.probeRemaining = nextProbe
-						s.currentCandidate = vlogAutoCandidateOff
-						s.modeBytes = 0
-					} else if s.incompressibleStreak >= 3 {
-						// Persist hold for long incompressible spans and probe sparsely.
-						s.holdRemaining = holdBudget
-						if probeBudget > 0 {
-							s.probeRemaining = s.holdRemaining
-						}
+			holdBudget := s.holdBytes
+			probeBudget := s.probeBytes
+			defHold, defProbe := compresspolicy.Gen0IncompressibleHoldCadence(s.effectiveIntent())
+			if !s.holdExplicit && defHold > 0 {
+				holdBudget = defHold
+			}
+			if !s.probeExplicit && defProbe > 0 {
+				probeBudget = defProbe
+			}
+			if holdBudget > 0 {
+				if s.holdRemaining == 0 {
+					s.holdEnters++
+					s.holdRemaining = holdBudget
+					nextProbe := probeBudget
+					if s.incompressibleStreak >= 3 || nextProbe == 0 || nextProbe > s.holdRemaining {
+						nextProbe = s.holdRemaining
+					}
+					s.probeRemaining = nextProbe
+					s.currentCandidate = vlogAutoCandidateOff
+					s.modeBytes = 0
+				} else if s.incompressibleStreak >= 3 {
+					// Persist hold for long incompressible spans and probe sparsely.
+					s.holdRemaining = holdBudget
+					if probeBudget > 0 {
+						s.probeRemaining = s.holdRemaining
 					}
 				}
 			}
@@ -2709,8 +2484,8 @@ func (s *vlogCompressionSelector) blockObservedRatioWithSamples(codec valuelog.B
 	// Fall back to whichever block codec has the strongest signal.
 	best := vlogCandidateMetrics{}
 	bestSet := false
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
-		block := s.metric(candidate)
+	for _, bc := range vlogSelectorBlockCodecs {
+		block := s.metric(blockCandidateFromCodec(bc))
 		if block.samples == 0 {
 			continue
 		}
@@ -2721,7 +2496,7 @@ func (s *vlogCompressionSelector) blockObservedRatioWithSamples(codec valuelog.B
 		}
 	}
 	if !bestSet {
-		return 0.92, 0
+		return 1.0, 0
 	}
 	return best.ratio, best.samples
 }
@@ -2758,15 +2533,15 @@ func (s *vlogCompressionSelector) allowDictSampling(writeMode vlogCompressionWri
 		return false
 	}
 	blockSamples := uint64(0)
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
-		blockSamples += s.metrics[candidate].samples
+	for _, bc := range vlogSelectorBlockCodecs {
+		blockSamples += s.metrics[blockCandidateFromCodec(bc)].samples
 	}
 	if blockSamples < 4 {
 		return false
 	}
 	bestRatio := 1.0
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
-		block := s.metrics[candidate]
+	for _, bc := range vlogSelectorBlockCodecs {
+		block := s.metrics[blockCandidateFromCodec(bc)]
 		if block.samples == 0 {
 			continue
 		}
@@ -2907,39 +2682,6 @@ func chooseLargePayloadNoDictBlockCodec(l *lane, configured valuelog.BlockCodec)
 	return chooseLargePayloadNoDictBlockCodecForPolicy(l, configured, laneVlogAutoPolicy(l))
 }
 
-func retainedStorageFirstObservedBlockCodecReady(l *lane) bool {
-	sampledCodecs := 0
-	for _, codec := range vlogSelectorBlockCodecs {
-		_, samples := laneVlogBlockObservedRatioWithSamples(l, codec)
-		if samples < largePayloadBlockCodecMinSamples {
-			continue
-		}
-		if codec == valuelog.BlockCodecZSTD {
-			return true
-		}
-		sampledCodecs++
-	}
-	return sampledCodecs >= 2
-}
-
-func chooseRetainedStorageFirstBlockCodecForPolicy(l *lane, configured valuelog.BlockCodec, mode vlogCompressionMode, policy vlogAutoPolicy) valuelog.BlockCodec {
-	configured = normalizeSelectorBlockCodec(configured)
-	if mode != vlogCompressionDefault && mode != vlogCompressionAuto {
-		return configured
-	}
-	if codec, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, configured, policy); ok && retainedStorageFirstObservedBlockCodecReady(l) {
-		return codec
-	}
-	if configured != valuelog.BlockCodecSnappy {
-		return configured
-	}
-	return valuelog.BlockCodecZSTD
-}
-
-func chooseRetainedStorageFirstBlockCodec(l *lane, configured valuelog.BlockCodec, mode vlogCompressionMode) valuelog.BlockCodec {
-	return chooseRetainedStorageFirstBlockCodecForPolicy(l, configured, mode, laneVlogAutoPolicy(l))
-}
-
 func (db *DB) storageFirstValueLogAuto(unitPayloadBytes int) bool {
 	if db == nil {
 		return false
@@ -2954,44 +2696,6 @@ func (db *DB) storageFirstValueLogAuto(unitPayloadBytes int) bool {
 		return true
 	}
 	return unitPayloadBytes > db.minValueLogInlineThreshold()
-}
-
-func (db *DB) retainedStorageFirstValueLogAuto(rawPayloadBytes, unitPayloadBytes int, records []valuelog.Record) bool {
-	if db == nil || len(records) == 0 {
-		return false
-	}
-	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
-		return false
-	}
-	if rawPayloadBytes <= 0 {
-		for i := range records {
-			rawPayloadBytes += len(records[i].Value)
-		}
-	}
-	if unitPayloadBytes <= 0 {
-		unitPayloadBytes = rawPayloadBytes / len(records)
-	}
-	if !valueLogRecordsLookRetainedJSONLike(records) {
-		return false
-	}
-	if db.storageFirstValueLogAuto(unitPayloadBytes) {
-		return true
-	}
-	if unitPayloadBytes >= forcePointerAutoBlockMinPayloadBytes {
-		return true
-	}
-	return unitPayloadBytes >= retainedStorageFirstMinUnitPayloadBytes &&
-		rawPayloadBytes >= retainedStorageFirstMinBatchPayloadBytes
-}
-
-func (db *DB) retainedStorageFirstValueLogAutoValue(value []byte) bool {
-	if db == nil || !valueLogPayloadLooksRetainedJSONLike(value) {
-		return false
-	}
-	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
-		return false
-	}
-	return db.storageFirstValueLogAuto(len(value)) || len(value) >= forcePointerAutoBlockMinPayloadBytes
 }
 
 func (db *DB) valueLogPayloadExceedsInlineThreshold(unitPayloadBytes int) bool {
@@ -3067,12 +2771,17 @@ func (db *DB) valueLogGenerationDisabled() bool {
 }
 
 func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec valuelog.BlockCodec) compresspolicy.Intent {
+	stream := compresspolicy.StreamValueVLog
+	if tier == compresspolicy.TierGen0HotLeaf {
+		stream = compresspolicy.StreamLeafVLog
+	}
 	if db == nil {
-		return compresspolicy.Intent{Tier: tier}
+		return compresspolicy.Intent{Tier: tier, Stream: stream}
 	}
 	return compresspolicy.Intent{
 		Goal:       db.valueLogCompressionGoal,
 		Tier:       tier,
+		Stream:     stream,
 		Durability: db.compressPolicyDurability(),
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:             true,
@@ -3257,9 +2966,6 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 				// vs block, but block writes should honor configured block codec.
 				return vlogWriteBlock, db.valueLogBlockCodec, probe
 			}
-			if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
-				return vlogWriteDict, db.valueLogBlockCodec, probe
-			}
 			return chosenMode, chosenCodec, probe
 		}
 		return vlogWriteDict, db.valueLogBlockCodec, false
@@ -3283,9 +2989,6 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			}
 		} else if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
 			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
-			if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
-				return vlogWriteDict, db.valueLogBlockCodec, probe
-			}
 			return chosenMode, chosenCodec, probe
 		}
 		if dictID == 0 && db.forceValueLogPointers && db.storageFirstValueLogAuto(unitPayloadBytes) {
@@ -3301,114 +3004,11 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
 		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
-		if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
-			return vlogWriteDict, db.valueLogBlockCodec, probe
-		}
 		if chosenMode == vlogWriteOff && db.storageFirstValueLogAuto(unitPayloadBytes) && !l.vlogCompressionSelector.inIncompressibleHold() {
 			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, autoPolicy), probe
 		}
 		return chosenMode, chosenCodec, probe
 	}
-}
-
-func (db *DB) shouldBypassAutoRawValueCompression(dictID uint64, records []valuelog.Record, unitPayloadBytes int, payloadKind vlogPayloadKind) bool {
-	if db == nil || normalizeVlogCompressionMode(db.valueLogCompressionMode) != vlogCompressionAuto {
-		return false
-	}
-	if dictID != 0 || payloadKind != vlogPayloadKindSingleValue {
-		return false
-	}
-	if !db.valueLogPayloadExceedsInlineThreshold(unitPayloadBytes) {
-		return false
-	}
-	if unitPayloadBytes < forcePointerAutoRawBypassMinPayloadBytes ||
-		unitPayloadBytes > forcePointerAutoRawBypassMaxPayloadBytes ||
-		len(records) == 0 {
-		return false
-	}
-	if db.storageFirstValueLogAuto(unitPayloadBytes) && valueLogRecordsLookRetainedJSONLike(records) {
-		return false
-	}
-	checks := [3]int{0, len(records) / 2, len(records) - 1}
-	checked := 0
-	prev := -1
-	for _, idx := range checks {
-		if idx < 0 || idx >= len(records) {
-			continue
-		}
-		if idx == prev {
-			continue
-		}
-		prev = idx
-		checked++
-		if likelyCompressibleSample(records[idx].Value) {
-			return false
-		}
-	}
-	return checked > 0
-}
-
-func valueLogRecordsLookRetainedJSONLike(records []valuelog.Record) bool {
-	if len(records) == 0 {
-		return false
-	}
-	checks := [3]int{0, len(records) / 2, len(records) - 1}
-	checked := 0
-	prev := -1
-	for _, idx := range checks {
-		if idx < 0 || idx >= len(records) || idx == prev {
-			continue
-		}
-		prev = idx
-		checked++
-		if !valueLogPayloadLooksRetainedJSONLike(records[idx].Value) {
-			return false
-		}
-	}
-	return checked > 0
-}
-
-func valueLogPayloadLooksBSONDocument(value []byte) bool {
-	n := len(value)
-	if n < 5 || value[n-1] != 0 {
-		return false
-	}
-	if int(binary.LittleEndian.Uint32(value[:4])) != n {
-		return false
-	}
-	if n == 5 {
-		return true
-	}
-	elemType := value[4]
-	if !((elemType >= 0x01 && elemType <= 0x13) || elemType == 0x7f || elemType == 0xff) {
-		return false
-	}
-	// Require a NUL-terminated element key before the trailing document NUL.
-	return bytes.IndexByte(value[5:n-1], 0) >= 0
-}
-
-func valueLogPayloadLooksRetainedJSONLike(value []byte) bool {
-	if valueLogPayloadLooksBSONDocument(value) {
-		return true
-	}
-	for i, b := range value {
-		switch b {
-		case ' ', '\n', '\r', '\t':
-			continue
-		case '{', '[':
-			return true
-		case 'T':
-			return len(value)-i >= 4 &&
-				(value[i+1] == 'D' && value[i+2] == '1') &&
-				(value[i+3] == 'D' || value[i+3] == 'I' || value[i+3] == 'H')
-		case 'c':
-			return bytes.HasPrefix(value[i:], valueLogRetainedSemanticStreamV1BlockMagic) ||
-				bytes.HasPrefix(value[i:], valueLogRetainedSemanticStreamV1BlockZSTDMagic)
-		default:
-			return false
-		}
-	}
-	return false
 }
 
 func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes int, probe bool, wallNs int64) {
@@ -3428,30 +3028,6 @@ func (db *DB) observeVlogWriteModeWithDictID(l *lane, mode vlogCompressionWriteM
 	}
 	compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if !db.vlogSelectorEnabled(compressionMode) {
-		return
-	}
-	if compressionMode == vlogCompressionAuto &&
-		db.forceValueLogPointers &&
-		mode == vlogWriteOff &&
-		unitPayloadBytes >= forcePointerAutoRawBypassMinPayloadBytes {
-		// Raw high-entropy forced-pointer batches do not teach the selector
-		// anything useful after the caller already bypassed compression.
-		return
-	}
-	if compressionMode == vlogCompressionAuto &&
-		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput &&
-		mode == vlogWriteBlock &&
-		unitPayloadBytes >= throughputAutoBlockMinPayloadBytes {
-		// Throughput policy forces block mode for medium+ payloads in resolve.
-		// Skip selector updates here to avoid unnecessary per-write churn.
-		return
-	}
-	if compressionMode == vlogCompressionAuto &&
-		db.forceValueLogPointers &&
-		mode == vlogWriteBlock &&
-		unitPayloadBytes >= forcePointerAutoBlockMinPayloadBytes {
-		// Force-pointer large-value writes run on a stable block path; skip
-		// selector updates to keep the hot path lean.
 		return
 	}
 	if l.vlogCompressionSelector == nil {
@@ -3554,11 +3130,15 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 }
 
 func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFrameK int) {
-	if db == nil || db.valueLogCompressionGoal != compresspolicy.GoalReadLatency {
+	if db == nil {
+		return 0, 0
+	}
+	isLeaf := db.isLeafLogAppendLane(l)
+	if db.valueLogCompressionGoal != compresspolicy.GoalReadLatency && !isLeaf {
 		return 0, 0
 	}
 	tier := compresspolicy.TierGen0HotValue
-	if db.isLeafLogAppendLane(l) {
+	if isLeaf {
 		tier = compresspolicy.TierGen0HotLeaf
 	}
 	dec := compresspolicy.Resolve(db.compressPolicyIntent(tier, db.valueLogBlockCodec), compresspolicy.StreamObservation{})
@@ -3568,18 +3148,18 @@ func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFram
 	return dec.TargetFrameBytes, dec.MaxFrameK
 }
 
-// Ordinary balanced compressed ingestion (both block and auto modes) bounds
-// cold point-read decode work to 32 KiB raw frames. Retained/template streams,
-// leaf pages, and size/throughput policies keep their uncapped storage policies.
-// CompressionGoalReadLatency explicitly bounds raw frame size across all lanes
-// (including retained streams) to cap point-read decode latency.
+// valueLogBlockRawLimit bounds cold point-read decode work uniformly across
+// codecs using compresspolicy frame limits and valuelog defaults (without an
+// arbitrary 8 KiB ZSTD cliff).
 func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
 	isDict := isVlogWriteDictMode(writeMode)
 	if db == nil || (writeMode != vlogWriteBlock && !isDict) {
 		return 0
 	}
-	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
-		return targetBytes
+	if db.valueLogCompressionGoal == compresspolicy.GoalReadLatency || db.isLeafLogAppendLane(l) {
+		if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
+			return targetBytes
+		}
 	}
 	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
 	if retained || db.valueLogTemplateEnabled ||
@@ -3598,9 +3178,6 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	}
 	if policy == vlogAutoThroughput {
 		return valuelog.DefaultPointReadMaxDecodedBytes
-	}
-	if codec == valuelog.BlockCodecZSTD {
-		return 8 << 10
 	}
 	return 32 << 10
 }
@@ -3666,7 +3243,11 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 	if ratio <= 0 || stableFastPath || !useSelectorRatio {
 		ratio, ratioSamples = laneVlogBlockObservedRatioWithSamples(l, codec)
 	}
-	if avgPayloadBytes >= largePayloadBlockTargetMinPayloadBytes && ratioSamples == 0 && ratio >= 0.98 {
+	if ratioSamples == 0 && ratio >= 0.98 &&
+		(avgPayloadBytes >= largePayloadBlockTargetMinPayloadBytes || compressionMode == vlogCompressionAuto) {
+		// Cold-start grouping bootstrap (local only; never stored in selector
+		// metrics or CompeteCandidates) so the first Auto/large batch forms a
+		// grouped frame and measures the real codec ratio.
 		ratio = largePayloadBlockBootstrapRatio
 	}
 	targetCompressedBytes := db.valueLogBlockTargetBytes

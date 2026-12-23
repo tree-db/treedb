@@ -456,16 +456,17 @@ func firstCodecUpgradeSegment(plan backenddb.ValueLogRewritePlan) (uint32, bool)
 	return 0, false
 }
 
-// findOneActiveMinLZValueLogLaneOffLock scans active and unopened reopened
+// findOneActiveSuboptimalValueLogLaneOffLock scans active and unopened reopened
 // ordinary value-log lanes off-lock (never holding l.vlogMu across disk reads)
 // and returns at most one candidate whose segment size >= minActiveBytes
-// contains BlockCodecMinLZ frames.
-func (db *DB) findOneActiveMinLZValueLogLaneOffLock(ctx context.Context, minActiveBytes int64) (minLZLaneCandidate, bool, error) {
+// contains frames encoded with a codec suboptimal for intent (MinLZ, LZ4,
+// Snappy when warm/cold ZSTD is preferred).
+func (db *DB) findOneActiveSuboptimalValueLogLaneOffLock(ctx context.Context, minActiveBytes int64, intent compresspolicy.Intent) (minLZLaneCandidate, bool, error) {
 	if db == nil || db.cow == nil {
 		return minLZLaneCandidate{}, false, nil
 	}
 	for i := range db.lanes {
-		cand, _, found, err := db.inspectMinLZLaneOffLock(ctx, &db.lanes[i], false, minActiveBytes)
+		cand, _, found, err := db.inspectSuboptimalLaneOffLock(ctx, &db.lanes[i], false, minActiveBytes, intent)
 		if err != nil {
 			return minLZLaneCandidate{}, false, err
 		}
@@ -474,7 +475,7 @@ func (db *DB) findOneActiveMinLZValueLogLaneOffLock(ctx context.Context, minActi
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		cand, _, found, err := db.inspectMinLZLaneOffLock(ctx, l, true, minActiveBytes)
+		cand, _, found, err := db.inspectSuboptimalLaneOffLock(ctx, l, true, minActiveBytes, intent)
 		if err != nil {
 			return minLZLaneCandidate{}, false, err
 		}
@@ -725,14 +726,15 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		targetFileID, foundTarget = firstCodecUpgradeSegment(plan)
 	}
 
-	// Phase A: if no sealed MinLZ segment exists yet, scan off-lock for at most
-	// one active or unopened reopened MinLZ lane and seal it under a brief
-	// writer-fenced COW-idle check.
+	// Phase A: if no sealed suboptimal segment exists yet, scan off-lock for at most
+	// one active or unopened reopened lane with suboptimal Gen0 frames (MinLZ, LZ4,
+	// Snappy) and seal it under a brief writer-fenced COW-idle check.
+	warmIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec)
 	sealSkippedUnflushed := false
 	sealSkippedLaneChanged := false
 	sealedLane := false
 	if planErr == nil && !foundTarget && ctx.Err() == nil {
-		cand, foundCand, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
+		cand, foundCand, scanErr := db.findOneActiveSuboptimalValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes(), warmIntent)
 		if scanErr != nil {
 			planErr = scanErr
 		} else if foundCand && ctx.Err() == nil {
@@ -824,7 +826,7 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 				// in MinLZ or incompressible) and no other active MinLZ lane
 				// remains, converge immediately rather than spinning another slice.
 				if plan.CodecUpgradeSkippedPareto > 0 || plan.CodecUpgradeSkippedIncompressible > 0 {
-					_, hasMoreActive, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
+					_, hasMoreActive, scanErr := db.findOneActiveSuboptimalValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes(), warmIntent)
 					if scanErr == nil && !hasMoreActive && ctx.Err() == nil {
 						db.latchVlogCodecUpgradeConverged(time.Now(), initialToken.CommitSeq)
 						return true, nil

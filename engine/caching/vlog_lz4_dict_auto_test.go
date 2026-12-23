@@ -323,8 +323,8 @@ func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
 		if s == nil {
 			continue
 		}
-		if !s.disableDictLZ4 {
-			t.Fatalf("expected cow_btree lane %d selector to disable dict_lz4", i)
+		if s.disableDictLZ4 {
+			t.Fatalf("expected cow_btree lane %d selector to allow dict_lz4 (CP2+CP5)", i)
 		}
 	}
 

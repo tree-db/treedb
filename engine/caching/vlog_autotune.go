@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -13,9 +14,11 @@ type vlogAutotuneProfile struct {
 	K                int
 	TotalRatio       float64
 	EncodeNsEstimate int64
+	DecodeNsEstimate int64
 	AvgSampleBytes   int
 	LowConfidence    bool
 	GeometryReason   string
+	Codec            valuelog.BlockCodec
 }
 
 func (db *DB) valueLogAutotuneSafetyMargin() float64 {
@@ -56,6 +59,12 @@ func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k in
 	chosenK := k
 	reason := ""
 	lowConf := profile.TotalRatio <= 0 || profile.AvgSampleBytes <= 0
+	codec := db.valueLogBlockCodec
+	if profile.DictCodec == "dict_lz4" {
+		codec = valuelog.BlockCodecLZ4
+	} else if profile.DictCodec == "dict_zstd" || codec == valuelog.BlockCodecNone {
+		codec = valuelog.BlockCodecZSTD
+	}
 	if chosenK > 1 && profile.AvgSampleBytes > 0 {
 		incumbentK := 0
 		if current, ok := db.valueLogAutotuneLastProfile.Load().(*vlogAutotuneProfile); ok && current != nil {
@@ -71,7 +80,7 @@ func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k in
 			RawPayloadBytes:       profile.AvgSampleBytes * maxRecords,
 			TargetCompressedBytes: db.valueLogBlockTargetBytes,
 			ObservedRatio:         profile.TotalRatio,
-			Codec:                 db.valueLogBlockCodec,
+			Codec:                 codec,
 			PointReadTrace:        pointRead,
 			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
 			IncumbentK:            incumbentK,
@@ -82,33 +91,76 @@ func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k in
 		}
 		reason = geom.Reason
 	}
+	var decodeNsEst int64
+	if profile.AvgSampleBytes > 0 {
+		id := compresspolicy.CandidateID{Codec: codec, IsDict: profile.DictHash != 0}
+		_, decNsPerKiB := compresspolicy.DefaultCalibrator().EffectiveCosts(id, int64(profile.AvgSampleBytes))
+		if decNsPerKiB > 0 {
+			decodeNsEst = int64(decNsPerKiB * float64(profile.AvgSampleBytes) / 1024.0)
+		}
+	}
 	return &vlogAutotuneProfile{
 		DictHash:         profile.DictHash,
 		HistoryBytes:     profile.HistoryBytes,
 		K:                chosenK,
 		TotalRatio:       profile.TotalRatio,
 		EncodeNsEstimate: profile.EncodeNsEstimate,
+		DecodeNsEstimate: decodeNsEst,
 		AvgSampleBytes:   profile.AvgSampleBytes,
 		LowConfidence:    lowConf,
 		GeometryReason:   reason,
+		Codec:            codec,
 	}
 }
 
+// valueLogAutotuneScore evaluates profile via CP1's BalanceObjectiveSpec
+// (including calibrated decode cost and expected decode multiplier) rather than
+// a duplicate decode-blind scorer.
 func (db *DB) valueLogAutotuneScore(profile *vlogAutotuneProfile, ioNsPerStoredByte float64) float64 {
 	if profile == nil || profile.TotalRatio <= 0 {
 		return 0
 	}
-	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
+	if policy == vlogAutoSize {
 		return 1.0 / profile.TotalRatio
 	}
 	if ioNsPerStoredByte <= 0 {
 		return 0
 	}
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0HotValue, db.valueLogBlockCodec)
+	_, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault)
 	encodeNsPerRaw := 0.0
-	if profile.EncodeNsEstimate > 0 && profile.AvgSampleBytes > 0 {
-		encodeNsPerRaw = float64(profile.EncodeNsEstimate) / float64(profile.AvgSampleBytes)
+	decodeNsPerRaw := 0.0
+	if profile.AvgSampleBytes > 0 {
+		if profile.EncodeNsEstimate > 0 {
+			encodeNsPerRaw = float64(profile.EncodeNsEstimate) / float64(profile.AvgSampleBytes)
+		}
+		if profile.DecodeNsEstimate > 0 {
+			decodeNsPerRaw = float64(profile.DecodeNsEstimate) / float64(profile.AvgSampleBytes)
+		} else {
+			codec := profile.Codec
+			if codec == valuelog.BlockCodecNone {
+				codec = valuelog.BlockCodecZSTD
+			}
+			id := compresspolicy.CandidateID{Codec: codec, IsDict: profile.DictHash != 0}
+			_, decNsPerKiB := compresspolicy.DefaultCalibrator().EffectiveCosts(id, int64(profile.AvgSampleBytes))
+			if decNsPerKiB > 0 {
+				decodeNsPerRaw = decNsPerKiB / 1024.0
+			}
+		}
 	}
-	cost := encodeNsPerRaw + ioNsPerStoredByte*profile.TotalRatio
+	decMult := spec.ExpectedDecodeMultiplier
+	if decMult <= 0 {
+		decMult = 1.0
+	}
+	if profile.K > 1 {
+		decMult *= float64(profile.K)
+	}
+	decCost := 0.0
+	if spec.DecodeTimeWeight > 0 && spec.SavedBytesWeight > 0 {
+		decCost = (spec.DecodeTimeWeight / spec.SavedBytesWeight) * decMult * decodeNsPerRaw
+	}
+	cost := encodeNsPerRaw + decCost + ioNsPerStoredByte*profile.TotalRatio
 	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
 		return 0
 	}

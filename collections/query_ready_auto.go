@@ -205,15 +205,15 @@ func (c *Collection) maybeAutoConsolidateColumnAggregateMetadata(ctx context.Con
 // valid across concurrent runners; the collection reclaims superseded assets
 // automatically and releases all leases on CollectionManager.Close.
 func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions) (QueryReadyColumnGenerationFiles, QueryReadyColumnPreparationStats, error) {
-	files, _, stats, _, err := c.ensureQueryReadyColumnGeneration(ctx, opts, false)
+	files, _, stats, _, err := c.ensureQueryReadyColumnGeneration(ctx, opts, false, false)
 	return files, stats, err
 }
 
-func (c *Collection) ensurePinnedQueryReadyFiles(ctx context.Context, opts QueryReadyColumnPreparationOptions) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
-	return c.ensureQueryReadyColumnGeneration(ctx, opts, true)
+func (c *Collection) ensurePinnedQueryReadyFiles(ctx context.Context, opts QueryReadyColumnPreparationOptions, skipFlush bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
+	return c.ensureQueryReadyColumnGeneration(ctx, opts, true, skipFlush)
 }
 
-func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions, pin bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
+func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions, pin bool, skipFlush bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
 	started := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
@@ -227,8 +227,10 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready generation file open requires read-only mmap support", ErrColumnQueryPlanUnsupported)
 	}
-	if err := c.flushBufferedWrites(); err != nil {
-		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
+	if !skipFlush {
+		if err := c.flushBufferedWrites(); err != nil {
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
+		}
 	}
 	c.maybeAutoConsolidateColumnAggregateMetadata(ctx)
 	autoWorkers := opts.MaxWorkers <= 0
@@ -964,7 +966,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// Pin the snapshot lifetime under state.mu so concurrent cache replacement
 	// cannot retire it before RunQueryReadyColumnPhysicalQuery acquires its runner lease.
 	for attempt := 0; attempt < 2; attempt++ {
-		files, pinnedIdentity, _, releasePin, prepErr := c.ensurePinnedQueryReadyFiles(ctx, QueryReadyColumnPreparationOptions{})
+		files, pinnedIdentity, _, releasePin, prepErr := c.ensurePinnedQueryReadyFiles(ctx, QueryReadyColumnPreparationOptions{}, attempt == 0)
 		if prepErr != nil {
 			if ctx.Err() != nil {
 				return ColumnPhysicalQueryResult{}, ctx.Err()

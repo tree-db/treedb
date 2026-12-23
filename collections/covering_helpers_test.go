@@ -318,6 +318,71 @@ func TestColumnManifestRowUpperBound_InsertDeleteCompactTruncate(t *testing.T) {
 	}
 }
 
+func TestColumnManifestRowUpperBound_RejectsStaleCommitIdentity(t *testing.T) {
+	dir := t.TempDir()
+	d, _, col := openColumnManifestCountTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	insertManifestCountRows(t, col, 0, 7)
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		t.Fatalf("StateToken ok=%v systemRoot=%d, want valid non-zero state token", ok, state.SystemRootPageID)
+	}
+	catalog, err := col.catalogForSnapshot(snap)
+	if err != nil {
+		t.Fatalf("catalogForSnapshot: %v", err)
+	}
+	rootName := collectionColumnManifestRootName(catalog.meta.Name)
+	baseRoot := catalog.rootID(rootName)
+	if baseRoot == 0 {
+		t.Fatal("expected non-zero manifest baseRoot")
+	}
+
+	// Simulate a recycled baseRoot page ID on the same pager with a stale commitSeq.
+	col.manifestRowBoundCache.Store(&cachedColumnManifestRowBound{
+		pager:            snap.Pager(),
+		systemRoot:       state.SystemRootPageID,
+		commitSeq:        state.CommitSeq + 1,
+		manifestRootName: rootName,
+		baseRoot:         baseRoot,
+		rows:             999999,
+	})
+	got, err := col.countColumnManifestRootRowsCached(snap, rootName, baseRoot)
+	if err != nil {
+		t.Fatalf("countColumnManifestRootRowsCached (stale commitSeq): %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("stale commitSeq hit cache: got=%d, want 7", got)
+	}
+	if cached := col.manifestRowBoundCache.Load(); cached == nil || cached.commitSeq != state.CommitSeq || cached.rows != 7 {
+		t.Fatalf("cache not refreshed for current commitSeq: %+v", cached)
+	}
+
+	// Same check for a stale systemRoot with matching commitSeq and baseRoot.
+	col.manifestRowBoundCache.Store(&cachedColumnManifestRowBound{
+		pager:            snap.Pager(),
+		systemRoot:       state.SystemRootPageID + 1,
+		commitSeq:        state.CommitSeq,
+		manifestRootName: rootName,
+		baseRoot:         baseRoot,
+		rows:             888888,
+	})
+	got, err = col.countColumnManifestRootRowsCached(snap, rootName, baseRoot)
+	if err != nil {
+		t.Fatalf("countColumnManifestRootRowsCached (stale systemRoot): %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("stale systemRoot hit cache: got=%d, want 7", got)
+	}
+}
+
 func BenchmarkColumnManifestRowUpperBound(b *testing.B) {
 	dir := b.TempDir()
 	d, _, col := openColumnManifestCountTestDB(b, dir)

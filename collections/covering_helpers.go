@@ -131,6 +131,8 @@ func countColumnManifestRootRows(snap *backenddb.Snapshot, baseRoot uint64) (int
 
 type cachedColumnManifestRowBound struct {
 	pager            *pager.Pager
+	systemRoot       uint64
+	commitSeq        uint64
 	manifestRootName string
 	baseRoot         uint64
 	rows             int64
@@ -141,9 +143,12 @@ func (c *Collection) countColumnManifestRootRowsCached(snap *backenddb.Snapshot,
 		return 0, nil
 	}
 	p := snap.Pager()
-	if c != nil {
+	state, hasState := snap.StateToken()
+	if c != nil && hasState && state.SystemRootPageID != 0 {
 		if cached := c.manifestRowBoundCache.Load(); cached != nil &&
 			cached.pager == p &&
+			cached.systemRoot == state.SystemRootPageID &&
+			cached.commitSeq == state.CommitSeq &&
 			cached.manifestRootName == rootName &&
 			cached.baseRoot == baseRoot {
 			return cached.rows, nil
@@ -153,9 +158,11 @@ func (c *Collection) countColumnManifestRootRowsCached(snap *backenddb.Snapshot,
 	if err != nil {
 		return 0, err
 	}
-	if c != nil && p != nil {
+	if c != nil && p != nil && hasState && state.SystemRootPageID != 0 {
 		c.manifestRowBoundCache.Store(&cachedColumnManifestRowBound{
 			pager:            p,
+			systemRoot:       state.SystemRootPageID,
+			commitSeq:        state.CommitSeq,
 			manifestRootName: rootName,
 			baseRoot:         baseRoot,
 			rows:             rows,

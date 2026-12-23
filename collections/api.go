@@ -6985,6 +6985,43 @@ func (c *Collection) flushBufferedWritesWithVectorMutationLocked() error {
 	return c.flushBufferedWritesWithRawPublishStateAndCoverage(false, false, true, true)
 }
 
+func (c *Collection) tryFastEmptyFlushBufferedWrites(domain *collectionWriteDomain) bool {
+	if domain == nil || !domain.bufferedEmpty.Load() {
+		return false
+	}
+	domain.mu.RLock()
+	if domain.count != 0 || domain.indexedPrepareFreezes != 0 {
+		domain.mu.RUnlock()
+		return false
+	}
+	if domain.catalog != nil {
+		c.catalogMu.RLock()
+		catalogMissing := c.catalog == nil
+		c.catalogMu.RUnlock()
+		if catalogMissing {
+			domain.mu.RUnlock()
+			return false
+		}
+	}
+	if hasBufferedIndexedRootRuns(domain) || hasBufferedPrimaryWritesLocked(domain, domain.meta.Name) {
+		domain.mu.RUnlock()
+		return false
+	}
+	if domain.commandWALCoordinator.Load() != nil && domain.commandWALCoordinatorOwned.Load() {
+		domain.mu.RUnlock()
+		return false
+	}
+	if c.collectionSchemaCoordinator().hasPartitionLiveCarrier() {
+		domain.mu.RUnlock()
+		return false
+	}
+	domain.indexedAsyncMu.Lock()
+	asyncBusyOrErr := domain.indexedAsyncRun || domain.indexedAsyncErr != nil
+	domain.indexedAsyncMu.Unlock()
+	domain.mu.RUnlock()
+	return !asyncBusyOrErr
+}
+
 func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublishLocked, coverageLocked, admissionLocked, vectorMutationLocked bool) error {
 	domain := c.writeDomain
 	if domain == nil {
@@ -6998,6 +7035,9 @@ func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublis
 	}()
 	for {
 		domain.waitIndexedAsyncFlush()
+		if !admissionLocked && c.tryFastEmptyFlushBufferedWrites(domain) {
+			return nil
+		}
 		domain.mu.Lock()
 		// Waiting for a table freeze releases domain.mu. The writer can
 		// schedule an async publisher before we reacquire it, so finish the

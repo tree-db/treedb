@@ -6,6 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 )
 
 func TestFreelistGenerationV1_TailContractionShrinksHighWaterAfterBurstReopen(t *testing.T) {
@@ -171,5 +175,53 @@ func TestFreelistGenerationV1_TailContractionShrinksHighWaterAfterBurstReopen(t 
 		if got != nil {
 			t.Fatalf("deleted key %s resurrected after reopen", key)
 		}
+	}
+}
+
+func TestWriteRebuiltDurableRootV1_HandlesContractedHighWater(t *testing.T) {
+	dir := t.TempDir()
+	indexPath := filepath.Join(dir, indexFileName)
+	p, err := pager.Open(indexPath, 64*1024)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	if _, err := p.Alloc(1024); err != nil {
+		t.Fatalf("pager.Alloc(1024): %v", err)
+	}
+	for _, rootID := range []uint64{2, 3} {
+		data, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatalf("GetForWrite(%d): %v", rootID, err)
+		}
+		n := node.NewNode(data)
+		n.SetPageID(rootID)
+		n.SetType(page.PageTypeLeaf)
+		n.UpdateChecksum()
+	}
+	initialFree := make([]uint64, 0, 1020)
+	for id := uint64(4); id < 1024; id++ {
+		initialFree = append(initialFree, id)
+	}
+	meta := page.MetaPageBody{
+		CommitSeq:        1,
+		UserRootPageID:   2,
+		SystemRootPageID: 3,
+	}
+	if err := writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath, p, meta, nil, initialFree, 0); err != nil {
+		t.Fatalf("writeRebuiltDurableRootV1WithFreeAndStoreID with trailing free pages: %v", err)
+	}
+	if p.PageCount() != 1024 {
+		t.Fatalf("physical pager size changed unexpectedly: got %d want 1024", p.PageCount())
+	}
+	selected, err := selectDurableRootV1(p, p.PageCount(), nil)
+	if err != nil {
+		t.Fatalf("selectDurableRootV1: %v", err)
+	}
+	if selected.Record.TotalPages >= 1024 {
+		t.Fatalf("expected contracted logical TotalPages < 1024, got %d", selected.Record.TotalPages)
+	}
+	if selected.Freelist.HighWater() != selected.Record.TotalPages {
+		t.Fatalf("freelist highWater=%d != record TotalPages=%d", selected.Freelist.HighWater(), selected.Record.TotalPages)
 	}
 }

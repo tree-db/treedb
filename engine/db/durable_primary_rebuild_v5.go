@@ -185,7 +185,7 @@ func (db *DB) writeRebuiltPrimaryRootsWithProducerV5(ctx context.Context, idx *i
 		return selected, nil, e
 	}
 	generation := cow.Candidate().Generation()
-	if e = p.Truncate(generation.HighWater()); e != nil {
+	if e = extendPagerForGenerationV1(p, generation.HighWater()); e != nil {
 		return selected, nil, e
 	}
 	if e = cow.Candidate().WritePagesToV1(durablePagerSinkV1{p}); e != nil {

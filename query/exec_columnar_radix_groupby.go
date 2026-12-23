@@ -1338,6 +1338,174 @@ func evalRadixDateTruncBytes(unit dateTruncUnit, b []byte) (sec int64, isNull bo
 	return 0, false, false
 }
 
+// parseRadix2Digits parses two ASCII decimal digits using unsigned subtraction.
+func parseRadix2Digits(a, b byte) (int, bool) {
+	d0 := a - '0'
+	d1 := b - '0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+// parseRadix4Digits parses four ASCII decimal digits using unsigned subtraction.
+func parseRadix4Digits(a, b, c, d byte) (int, bool) {
+	d0 := a - '0'
+	d1 := b - '0'
+	d2 := c - '0'
+	d3 := d - '0'
+	if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+		return 0, false
+	}
+	return int(d0)*1000 + int(d1)*100 + int(d2)*10 + int(d3), true
+}
+
+// radixDatePrefixCache caches the last parsed 10-byte "YYYY-MM-DD" prefix and
+// its precomputed civil date/epoch base across consecutive dict entries.
+type radixDatePrefixCache struct {
+	keyLo   uint64
+	keyHi   uint16
+	valid   bool
+	y       int
+	mo      int
+	d       int
+	baseSec int64 // unit-truncated UTC epoch base for evalRadixDateTruncBytesCached
+}
+
+func evalRadixDateTruncBytesCached(unit dateTruncUnit, b []byte, cache *radixDatePrefixCache) (sec int64, isNull bool, ok bool) {
+	if len(b) == 0 {
+		return 0, true, true
+	}
+	if len(b) >= 19 {
+		if b[10] != ' ' || b[13] != ':' || b[16] != ':' {
+			return 0, false, false
+		}
+		kLo := binary.LittleEndian.Uint64(b[0:8])
+		kHi := binary.LittleEndian.Uint16(b[8:10])
+		var baseSec int64
+		if cache.valid && kLo == cache.keyLo && kHi == cache.keyHi {
+			baseSec = cache.baseSec
+		} else {
+			if b[4] != '-' || b[7] != '-' {
+				return 0, false, false
+			}
+			y, yok := parseRadix4Digits(b[0], b[1], b[2], b[3])
+			if !yok {
+				return 0, false, false
+			}
+			mo, mook := parseRadix2Digits(b[5], b[6])
+			if !mook || mo < 1 || mo > 12 {
+				return 0, false, false
+			}
+			d, dok := parseRadix2Digits(b[8], b[9])
+			if !dok || d < 1 || d > daysInMonth(y, mo) {
+				return 0, false, false
+			}
+			switch unit {
+			case dateUnitSecond, dateUnitMinute, dateUnitHour, dateUnitDay:
+				baseSec = civilDaysFromYMD(y, mo, d) * 86400
+			case dateUnitMonth:
+				baseSec = civilDaysFromYMD(y, mo, 1) * 86400
+			case dateUnitYear:
+				baseSec = civilDaysFromYMD(y, 1, 1) * 86400
+			default:
+				return 0, false, false
+			}
+			cache.keyLo = kLo
+			cache.keyHi = kHi
+			cache.y = y
+			cache.mo = mo
+			cache.d = d
+			cache.baseSec = baseSec
+			cache.valid = true
+		}
+		h0, h1 := b[11]-'0', b[12]-'0'
+		m0, m1 := b[14]-'0', b[15]-'0'
+		s0, s1 := b[17]-'0', b[18]-'0'
+		if h0 > 9 || h1 > 9 || m0 > 9 || m1 > 9 || s0 > 9 || s1 > 9 {
+			return 0, false, false
+		}
+		h := int(h0)*10 + int(h1)
+		mi := int(m0)*10 + int(m1)
+		s := int(s0)*10 + int(s1)
+		if h > 23 || mi > 59 || s > 59 {
+			return 0, false, false
+		}
+		if len(b) > 19 && !validASCIIDateTimeSuffix(b[19:]) {
+			return 0, false, false
+		}
+		switch unit {
+		case dateUnitSecond:
+			return baseSec + int64(h*3600+mi*60+s), false, true
+		case dateUnitMinute:
+			return baseSec + int64(h*3600+mi*60), false, true
+		case dateUnitHour:
+			return baseSec + int64(h*3600), false, true
+		default:
+			return baseSec, false, true
+		}
+	}
+	return evalRadixDateTruncBytes(unit, b)
+}
+
+func evalRadixExtractBytesCached(field extractFieldKind, b []byte, cache *radixDatePrefixCache) (int64, bool) {
+	if len(b) >= 19 && field <= extractFieldSecond {
+		if (b[10] == ' ' || b[10] == 'T') && b[13] == ':' && b[16] == ':' {
+			kLo := binary.LittleEndian.Uint64(b[0:8])
+			kHi := binary.LittleEndian.Uint16(b[8:10])
+			var y, mo, d int
+			if cache.valid && kLo == cache.keyLo && kHi == cache.keyHi {
+				y, mo, d = cache.y, cache.mo, cache.d
+			} else {
+				if b[4] != '-' || b[7] != '-' {
+					return evalRadixExtractBytes(field, b)
+				}
+				var ok bool
+				if y, ok = parseRadix4Digits(b[0], b[1], b[2], b[3]); !ok {
+					return evalRadixExtractBytes(field, b)
+				}
+				if mo, ok = parseRadix2Digits(b[5], b[6]); !ok || mo < 1 || mo > 12 {
+					return evalRadixExtractBytes(field, b)
+				}
+				if d, ok = parseRadix2Digits(b[8], b[9]); !ok || d < 1 || d > daysInMonth(y, mo) {
+					return evalRadixExtractBytes(field, b)
+				}
+				cache.keyLo = kLo
+				cache.keyHi = kHi
+				cache.y = y
+				cache.mo = mo
+				cache.d = d
+				cache.valid = true
+			}
+			h0, h1 := b[11]-'0', b[12]-'0'
+			m0, m1 := b[14]-'0', b[15]-'0'
+			s0, s1 := b[17]-'0', b[18]-'0'
+			if h0 <= 9 && h1 <= 9 && m0 <= 9 && m1 <= 9 && s0 <= 9 && s1 <= 9 {
+				h := int(h0)*10 + int(h1)
+				mi := int(m0)*10 + int(m1)
+				s := int(s0)*10 + int(s1)
+				if h <= 23 && mi <= 59 && s <= 59 && (len(b) == 19 || validASCIIDateTimeSuffix(b[19:])) {
+					switch field {
+					case extractFieldYear:
+						return int64(y), false
+					case extractFieldMonth:
+						return int64(mo), false
+					case extractFieldDay:
+						return int64(d), false
+					case extractFieldHour:
+						return int64(h), false
+					case extractFieldMinute:
+						return int64(mi), false
+					case extractFieldSecond:
+						return int64(s), false
+					}
+				}
+			}
+		}
+	}
+	return evalRadixExtractBytes(field, b)
+}
+
 // evalRadixDateTruncInt64 mirrors CompiledExpr.evalDateTrunc for UTC Unix-second
 // int64 inputs in [0000-01-01 00:00:00, 9999-12-31 23:59:59]. Returns ok=false
 // for out-of-range years where lexicographical order diverges from chronological order.
@@ -1511,15 +1679,38 @@ func radixCombineInt64StrHash(k0 int64, strHash uint64, keyNullMask uint8, seed 
 	return fmix64(sSeed ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
 }
 
+// radixMixI64I64Str0 computes an order-sensitive full-avalanche 64-bit hash
+// for non-null (k0, k1, strHash) using a single Mul64 + SplitMix64 finalizer
+// instead of chaining four fmix64 calls.
+func radixMixI64I64Str0(k0, k1 int64, strHash uint64) uint64 {
+	hi, lo := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
+	x := hi ^ lo ^ uint64(k0) ^ (uint64(k1) * 0x9e3779b97f4a7c15) ^ (strHash*0xd6e8feb86659fd93 + 0x517cc1b727220a95)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
 func radixCombineInt64Int64StrHash(k0, k1 int64, strHash uint64, keyNullMask uint8, seed uint64) uint64 {
-	base := pairHash(k0, k1) ^ uint64(keyNullMask)*0x9e3779b97f4a7c15
+	if keyNullMask == 0 && seed == 0 {
+		return radixMixI64I64Str0(k0, k1, strHash)
+	}
+	hi, lo := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
+	x := hi ^ lo ^ uint64(k0) ^ (uint64(k1) * 0x9e3779b97f4a7c15) ^ uint64(keyNullMask)*0x9e3779b97f4a7c15
 	if seed != 0 {
-		base = fmix64(base ^ seed)
+		x ^= fmix64(seed)
 	}
 	if keyNullMask&4 != 0 {
-		return fmix64(base ^ 0xbf58476d1ce4e5b9)
+		x ^= 0xbf58476d1ce4e5b9
+	} else {
+		x ^= strHash*0xd6e8feb86659fd93 + 0x517cc1b727220a95
 	}
-	return fmix64(base ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
 }
 
 func radixHashInt64String(k0 int64, s []byte, keyNullMask uint8, seed uint64) uint64 {
@@ -2952,7 +3143,7 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 					}
 				}
 				h := radixHashInt64Pair0(prevK0, prevK1)
-				partIdx := int((h >> shift) & partMask)
+				partIdx := int(h >> shift)
 				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
 				off := c.off
 				if runCount == 1 {
@@ -7219,21 +7410,13 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				base := found * 3
 				dst := aggs[base : base+3]
 				dst[0].count++
-				p1 := uint64(dst[1].i64)
-				n1 := p1 + uint64(v1)
+				n1, c1 := bits.Add64(uint64(dst[1].i64), uint64(v1), 0)
 				dst[1].i64 = int64(n1)
-				if n1 < p1 {
-					dst[1].hi++
-				}
-				dst[1].hi += v1 >> 63
+				dst[1].hi += int64(c1) + (v1 >> 63)
 				dst[1].count++
-				p2 := uint64(dst[2].i64)
-				n2 := p2 + uint64(v2)
+				n2, c2 := bits.Add64(uint64(dst[2].i64), uint64(v2), 0)
 				dst[2].i64 = int64(n2)
-				if n2 < p2 {
-					dst[2].hi++
-				}
-				dst[2].hi += v2 >> 63
+				dst[2].hi += int64(c2) + (v2 >> 63)
 				dst[2].count++
 				continue
 			}
@@ -8337,6 +8520,7 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 			}
 			t.maxCountStar = maxCountStar
 		}
+		fastLimit := min(growAt, min(cap(entI64I64Str), cap(counts)))
 		for pos < n {
 			if rowIter&4095 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -8345,6 +8529,113 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 				}
 			}
 			rowIter++
+			// Fast path for packed non-null non-preAgg dict-ref records (Q18).
+			if packHdr && allowDictRef {
+				hdr := binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(chunkBase, uintptr(pos)))[:])
+				if hdr>>56 == uint64(radixDictRefFlag) {
+					_ = chunk[pos+31]
+					rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+					k0 := int64(binary.LittleEndian.Uint64(rec[8:16]))
+					k1 := int64(binary.LittleEndian.Uint64(rec[16:24]))
+					refCode := binary.LittleEndian.Uint64(rec[24:32])
+					pos += 32
+
+					wantMeta := curGenHi | uint16(radixH2(hdr))
+					slot := hdr & mask
+					found := -1
+					var resolved []byte
+					resolvedReady := false
+					for {
+						m := meta[slot]
+						if m&0xFF00 != curGenHi {
+							break
+						}
+						if m == wantMeta {
+							idx := slots[slot]
+							e := &entI64I64Str[idx]
+							if e.k0 == k0 && e.k1 == k1 && e.nullMask == 0 {
+								if e.isDictRef != 0 && e.off == refCode {
+									found = int(idx)
+									break
+								}
+								if !resolvedReady {
+									resolved = resolveRadixDictRef(dictRefs, refCode)
+									resolvedReady = true
+								}
+								var existing []byte
+								if e.isDictRef != 0 {
+									existing = resolveRadixDictRef(dictRefs, e.off)
+								} else if e.length > 0 {
+									if useZC {
+										so := e.off & 0xFFFFFFFF
+										existing = chunkRefs[e.off>>32][so : so+uint64(e.length)]
+									} else {
+										existing = strArena[e.off : e.off+uint64(e.length)]
+									}
+								}
+								if len(existing) == len(resolved) && (len(resolved) == 0 || bytes.Equal(existing, resolved)) {
+									found = int(idx)
+									break
+								}
+							}
+						}
+						slot = (slot + 1) & mask
+					}
+					if found >= 0 {
+						allSingleRow = false
+						c := counts[found] + 1
+						counts[found] = c
+						if c > maxCountStar {
+							maxCountStar = c
+						}
+						continue
+					}
+					if count < fastLimit {
+						idx := count
+						count++
+						entI64I64Str = entI64I64Str[:idx+1]
+						entI64I64Str[idx] = radixEntryI64I64Str{k0: k0, k1: k1, off: refCode, isDictRef: 1}
+						counts = counts[:idx+1]
+						counts[idx] = 1
+						meta[slot] = wantMeta
+						slots[slot] = uint32(idx)
+						continue
+					}
+					if count >= growAt || (budgetBytes > 0 && (count >= cap(entI64I64Str) || count >= cap(counts))) {
+						t.count = count
+						t.entI64I64Str = entI64I64Str
+						t.counts = counts
+						t.strArena = strArena
+						if err := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta); err != nil {
+							syncOut()
+							return err
+						}
+						curGenHi = uint16(t.gen) << 8
+						meta = t.slotMeta
+						slots = t.slots
+						mask = uint64(len(meta) - 1)
+						growAt = t.growAt
+					}
+					idx := count
+					count++
+					if idx < cap(entI64I64Str) {
+						entI64I64Str = entI64I64Str[:idx+1]
+						entI64I64Str[idx] = radixEntryI64I64Str{k0: k0, k1: k1, off: refCode, isDictRef: 1}
+					} else {
+						entI64I64Str = append(entI64I64Str, radixEntryI64I64Str{k0: k0, k1: k1, off: refCode, isDictRef: 1})
+					}
+					if idx < cap(counts) {
+						counts = counts[:idx+1]
+						counts[idx] = 1
+					} else {
+						counts = append(counts, 1)
+					}
+					fastLimit = min(growAt, min(cap(entI64I64Str), cap(counts)))
+					meta[slot] = wantMeta
+					slots[slot] = uint32(idx)
+					continue
+				}
+			}
 			recMask, h := readRadixRecordHeader(chunk[pos:], packHdr)
 			keyMask := uint8(recMask & 7)
 			isPre := preFlag != 0 && byte(recMask)&preFlag != 0
@@ -11621,9 +11912,10 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 	}
 	vs := *vals
 	ns := *nulls
+	var cache radixDatePrefixCache
 	if c.DictBytes != nil {
 		for ci, b := range c.DictBytes {
-			v, isNull := evalRadixExtractBytes(field, b)
+			v, isNull := evalRadixExtractBytesCached(field, b, &cache)
 			vs[ci] = v
 			if isNull {
 				ns[ci] = 1
@@ -11635,7 +11927,7 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 		arena := c.DictArena
 		offs := c.DictOffsets
 		for ci := 0; ci < dictLen; ci++ {
-			v, isNull := evalRadixExtractBytes(field, arena[offs[ci]:offs[ci+1]])
+			v, isNull := evalRadixExtractBytesCached(field, arena[offs[ci]:offs[ci+1]], &cache)
 			vs[ci] = v
 			if isNull {
 				ns[ci] = 1
@@ -11645,7 +11937,7 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 		}
 	} else {
 		for ci, s := range c.Dict {
-			v, isNull := evalRadixExtractBytes(field, []byte(s))
+			v, isNull := evalRadixExtractBytesCached(field, []byte(s), &cache)
 			vs[ci] = v
 			if isNull {
 				ns[ci] = 1
@@ -11679,9 +11971,10 @@ func prepareDateTruncLUT(c *collections.ProjectedColumnSlice, unit dateTruncUnit
 	}
 	vs := *vals
 	ns := *nulls
+	var cache radixDatePrefixCache
 	if c.DictBytes != nil {
 		for ci, b := range c.DictBytes {
-			v, isNull, valid := evalRadixDateTruncBytes(unit, b)
+			v, isNull, valid := evalRadixDateTruncBytesCached(unit, b, &cache)
 			if !valid {
 				return false, false
 			}
@@ -11696,7 +11989,7 @@ func prepareDateTruncLUT(c *collections.ProjectedColumnSlice, unit dateTruncUnit
 		arena := c.DictArena
 		offs := c.DictOffsets
 		for ci := 0; ci < dictLen; ci++ {
-			v, isNull, valid := evalRadixDateTruncBytes(unit, arena[offs[ci]:offs[ci+1]])
+			v, isNull, valid := evalRadixDateTruncBytesCached(unit, arena[offs[ci]:offs[ci+1]], &cache)
 			if !valid {
 				return false, false
 			}
@@ -11709,7 +12002,7 @@ func prepareDateTruncLUT(c *collections.ProjectedColumnSlice, unit dateTruncUnit
 		}
 	} else {
 		for ci, s := range c.Dict {
-			v, isNull, valid := evalRadixDateTruncBytes(unit, []byte(s))
+			v, isNull, valid := evalRadixDateTruncBytesCached(unit, []byte(s), &cache)
 			if !valid {
 				return false, false
 			}
@@ -15485,7 +15778,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 						if c1Code < uLut && uc < uFlat {
 							k1 := lutVals[c1Code]
 							strHash := refHashes[uc]
-							h := fmix64(pairHash(k0, k1) ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+							h := radixMixI64I64Str0(k0, k1, strHash)
 							partIdx := int(h >> shift)
 							if checkLimit && partIdx >= partLimit {
 								continue
@@ -15668,7 +15961,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					uc := uint32(strCodes[r])
 					if uc < uFlat {
 						strHash := refHashes[uc]
-						h := fmix64(pairHash(k0, k1) ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+						h := radixMixI64I64Str0(k0, k1, strHash)
 						partIdx := int(h >> shift)
 						if checkLimit && partIdx >= partLimit {
 							continue
@@ -15760,7 +16053,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					} else {
 						strHash = xxh3.Hash(dictArena[sStart:sEnd])
 					}
-					h := fmix64(pairHash(k0, k1) ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+					h := radixMixI64I64Str0(k0, k1, strHash)
 					partIdx := int(h >> shift)
 					if checkLimit && partIdx >= partLimit {
 						continue
@@ -15968,7 +16261,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					} else {
 						strHash = xxh3.Hash(dictArena[sStart:sEnd])
 					}
-					h = fmix64(pairHash(k0, k1) ^ (strHash*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+					h = radixMixI64I64Str0(k0, k1, strHash)
 				} else {
 					keyMask = 4
 					h = radixCombineInt64Int64StrHash(k0, k1, 0, 4, 0)

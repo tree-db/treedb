@@ -459,14 +459,19 @@ func firstCodecUpgradeSegment(plan backenddb.ValueLogRewritePlan) (uint32, bool)
 // findOneActiveSuboptimalValueLogLaneOffLock scans active and unopened reopened
 // ordinary value-log lanes off-lock (never holding l.vlogMu across disk reads)
 // and returns at most one candidate whose segment size >= minActiveBytes
-// contains frames encoded with a codec suboptimal for intent (MinLZ, LZ4,
-// Snappy when warm/cold ZSTD is preferred).
+// contains non-dict frames encoded with a codec suboptimal for intent AND
+// currently rewritable by engine/db's ValueLogRewritePlan (currently MinLZ;
+// #1187 CP9a tracks wiring LZ4/Snappy into ValueLogRewritePlan).
 func (db *DB) findOneActiveSuboptimalValueLogLaneOffLock(ctx context.Context, minActiveBytes int64, intent compresspolicy.Intent) (minLZLaneCandidate, bool, error) {
 	if db == nil || db.cow == nil {
 		return minLZLaneCandidate{}, false, nil
 	}
+	targets := rewritableCodecUpgradeCodecs(suboptimalGen0CodecsForIntent(intent))
+	if len(targets) == 0 {
+		return minLZLaneCandidate{}, false, nil
+	}
 	for i := range db.lanes {
-		cand, _, found, err := db.inspectSuboptimalLaneOffLock(ctx, &db.lanes[i], false, minActiveBytes, intent)
+		cand, _, found, err := db.inspectLaneForBlockCodecsOffLock(ctx, &db.lanes[i], false, minActiveBytes, targets)
 		if err != nil {
 			return minLZLaneCandidate{}, false, err
 		}
@@ -475,7 +480,7 @@ func (db *DB) findOneActiveSuboptimalValueLogLaneOffLock(ctx context.Context, mi
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		cand, _, found, err := db.inspectSuboptimalLaneOffLock(ctx, l, true, minActiveBytes, intent)
+		cand, _, found, err := db.inspectLaneForBlockCodecsOffLock(ctx, l, true, minActiveBytes, targets)
 		if err != nil {
 			return minLZLaneCandidate{}, false, err
 		}

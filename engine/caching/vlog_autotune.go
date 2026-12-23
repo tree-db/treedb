@@ -156,11 +156,11 @@ func (db *DB) valueLogAutotuneScore(profile *vlogAutotuneProfile, ioNsPerStoredB
 	if profile.K > 1 {
 		decMult *= float64(profile.K)
 	}
-	decCost := 0.0
-	if spec.DecodeTimeWeight > 0 && spec.SavedBytesWeight > 0 {
-		decCost = (spec.DecodeTimeWeight / spec.SavedBytesWeight) * decMult * decodeNsPerRaw
-	}
-	cost := encodeNsPerRaw + decCost + ioNsPerStoredByte*profile.TotalRatio
+	// Weight all three terms consistently in ns per raw byte using the
+	// BalanceObjectiveSpec weights so encode, decode, and I/O share one scale.
+	cost := spec.EncodeTimeWeight*encodeNsPerRaw +
+		spec.DecodeTimeWeight*decMult*decodeNsPerRaw +
+		spec.SavedBytesWeight*ioNsPerStoredByte*profile.TotalRatio
 	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
 		return 0
 	}

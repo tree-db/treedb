@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
@@ -284,5 +286,302 @@ func TestCP5_CachedDecisionZeroAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("cached steady-state selector choose() allocated %.2f allocs/run, want 0", allocs)
+	}
+}
+
+// TestCP5_NonDictCodecScanIgnoresDictLZ4AndHonorsDisableGenerational verifies
+// P1-1: dict_lz4 frames (Reserved == BlockCodecLZ4, DictID != 0) are never
+// misclassified as plain LZ4 block frames, and DisableGenerational returns nil.
+func TestCP5_NonDictCodecScanIgnoresDictLZ4AndHonorsDisableGenerational(t *testing.T) {
+	ctx := context.Background()
+	disabledIntent := compresspolicy.Intent{
+		Goal:     compresspolicy.GoalBalanced,
+		Tier:     compresspolicy.TierGen1WarmRewrite,
+		Override: compresspolicy.ExplicitOverride{DisableGenerational: true},
+	}
+	if got := suboptimalGen0CodecsForIntent(disabledIntent); len(got) != 0 {
+		t.Fatalf("suboptimalGen0CodecsForIntent(DisableGenerational=true) = %v, want empty", got)
+	}
+
+	dir := t.TempDir()
+	values := make([][]byte, 32)
+	var history bytes.Buffer
+	for i := range values {
+		v := []byte(fmt.Sprintf(`{"$type":"app.bsky.feed.post","createdAt":"2026-04-01T12:00:%02d.000Z","did":"did:plc:%08x","text":"dict_lz4 header scan regression record %06d repeated json payload"}`, i%60, i*2654435761, i))
+		values[i] = v
+		history.Write(v)
+	}
+	dict, err := zstd.BuildDict(zstd.BuildDictOptions{
+		ID:       1,
+		Contents: values,
+		History:  history.Bytes(),
+		Offsets:  [3]int{1, 4, 8},
+		Level:    zstd.SpeedFastest,
+	})
+	if err != nil || len(dict) == 0 {
+		t.Fatalf("BuildDict: %v", err)
+	}
+	segPath := filepath.Join(dir, "value-l0-000001.log")
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetDictCodec(valuelog.BlockCodecLZ4)
+	recs := make([]valuelog.Record, len(values))
+	for i, v := range values {
+		recs[i] = valuelog.Record{RID: uint64(i + 1), Value: v}
+	}
+	if _, err := w.AppendFrame(77, dict, recs); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendFrame(dict_lz4): %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Confirm the raw valuelog helper still sees the frame tag (explaining the bug).
+	hasDictLZ4, err := fileHasAnyBlockCodecFrames(ctx, segPath, valuelog.BlockCodecLZ4)
+	if err != nil {
+		t.Fatalf("fileHasAnyBlockCodecFrames(dict_lz4): %v", err)
+	}
+	if hasDictLZ4 {
+		t.Fatalf("expected dict_lz4 segment NOT to match plain non-dict BlockCodecLZ4")
+	}
+	warmIntent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalBalanced,
+		Tier: compresspolicy.TierGen1WarmRewrite,
+	}
+	sub, err := segmentEncodingSuboptimalForTier(ctx, segPath, warmIntent)
+	if err != nil {
+		t.Fatalf("segmentEncodingSuboptimalForTier(dict_lz4): %v", err)
+	}
+	if sub {
+		t.Fatalf("expected dict_lz4-only segment NOT to be flagged suboptimal")
+	}
+}
+
+// TestCP5_COWCodecUpgradeDoesNotSealLZ4OrSnappyOrDictLZ4 verifies P1-1:
+// active-lane sealing for COW codec upgrade only targets rewritable non-dict
+// MinLZ segments until #1187 (CP9a) wires LZ4/Snappy into ValueLogRewritePlan.
+func TestCP5_COWCodecUpgradeDoesNotSealLZ4OrSnappyOrDictLZ4(t *testing.T) {
+	ctx := context.Background()
+	writeBlockSeg := func(t *testing.T, dir string, seq int, codec valuelog.BlockCodec) string {
+		t.Helper()
+		segPath := filepath.Join(dir, valueLogName(0, seq))
+		fileID, err := valuelog.EncodeFileID(0, uint32(seq))
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetBlockCompression(codec, true)
+		payload := bytes.Repeat([]byte("compressible-payload-data-"), 128)
+		recs := []valuelog.Record{
+			{RID: 1, Value: payload},
+			{RID: 2, Value: payload},
+		}
+		if _, err := w.AppendFrame(0, nil, recs); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%v): %v", codec, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		return segPath
+	}
+
+	warmIntent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalBalanced,
+		Tier: compresspolicy.TierGen1WarmRewrite,
+	}
+	for _, tc := range []struct {
+		name      string
+		codec     valuelog.BlockCodec
+		wantFound bool
+	}{
+		{name: "lz4_not_sealed", codec: valuelog.BlockCodecLZ4, wantFound: false},
+		{name: "snappy_not_sealed", codec: valuelog.BlockCodecSnappy, wantFound: false},
+		{name: "minlz_sealed", codec: valuelog.BlockCodecMinLZ, wantFound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maindbDir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: maindbDir})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			cached, err := Open(maindbDir, backend, Options{
+				MemtableMode: "cow_btree",
+				DisableWAL:   true,
+				AllowUnsafe:  true,
+			})
+			if err != nil {
+				_ = backend.Close()
+				t.Fatalf("open cached: %v", err)
+			}
+			defer func() { _ = cached.Close() }()
+
+			vlogDir := cached.valueLogDirForLane(&cached.lanes[0])
+			segPath := writeBlockSeg(t, vlogDir, 1, tc.codec)
+			cached.lanes[0].vlogMu.Lock()
+			cached.lanes[0].vlogPath = segPath
+			cached.lanes[0].vlogSeq = 1
+			cached.lanes[0].vlogMu.Unlock()
+
+			_, found, err := cached.findOneActiveSuboptimalValueLogLaneOffLock(ctx, 1, warmIntent)
+			if err != nil {
+				t.Fatalf("findOneActiveSuboptimalValueLogLaneOffLock: %v", err)
+			}
+			if found != tc.wantFound {
+				t.Fatalf("findOneActiveSuboptimalValueLogLaneOffLock(%v) found=%t, want %t", tc.codec, found, tc.wantFound)
+			}
+		})
+	}
+}
+
+// TestCP5_ObserveWithDictIDDoesNotMutateDefaultCalibrator verifies P1-2:
+// end-to-end append wallNs passed to observeWithDictID must never poison the
+// process-wide compresspolicy.DefaultCalibrator().
+func TestCP5_ObserveWithDictIDDoesNotMutateDefaultCalibrator(t *testing.T) {
+	s := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecMinLZ)
+	id := candidateIDFromVlogAutoForIntent(vlogAutoCandidateBlockLZ4, s.effectiveIntent())
+	cal := compresspolicy.DefaultCalibrator()
+	beforeEnc, beforeDec := cal.EffectiveCosts(id, 16<<10)
+
+	// Feed extreme end-to-end wall times (e.g., 50ms fsync stall) across many samples.
+	for i := 0; i < 16; i++ {
+		s.observeWithDictID(vlogWriteBlock, valuelog.BlockCodecLZ4, 0, 16<<10, 4<<10, 50_000_000, false)
+	}
+
+	afterEnc, afterDec := cal.EffectiveCosts(id, 16<<10)
+	if afterEnc != beforeEnc || afterDec != beforeDec {
+		t.Fatalf("DefaultCalibrator mutated by observeWithDictID wallNs: before=(enc=%v,dec=%v) after=(enc=%v,dec=%v)",
+			beforeEnc, beforeDec, afterEnc, afterDec)
+	}
+}
+
+// TestCP5_ByteSplit4AlignmentGuardAcrossSelectorPaths verifies P2-3:
+// unaligned payloads (e.g. 4095 bytes or unaligned mixed batch) never select or
+// probe BlockCodecZSTDByteSplit4 on any selector path.
+func TestCP5_ByteSplit4AlignmentGuardAcrossSelectorPaths(t *testing.T) {
+	s := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecMinLZ)
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.60, throughput: 1.0, samples: 8}
+	s.metrics[vlogAutoCandidateBlockZSTDByteSplit4] = vlogCandidateMetrics{ratio: 0.15, throughput: 1.5, samples: 8}
+
+	if got := s.preferredCandidateForPayload(false, 4095, 4095); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredCandidateForPayload selected ByteSplit4 for unaligned 4095B payload")
+	}
+	if got := s.preferredCandidateForPayload(false, 4095*4+2, 4096); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredCandidateForPayload selected ByteSplit4 for unaligned batch rawPayloadBytes")
+	}
+
+	// Probe & exploration paths with unaligned unitPayloadBytes (and ByteSplit4 unprobed).
+	s2 := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecMinLZ)
+	s2.currentCandidate = vlogAutoCandidateOff
+	s2.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s2.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s2.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s2.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	if got := s2.preferredProbeCandidate(false, 4095); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredProbeCandidate selected ByteSplit4 for unaligned 4095B payload")
+	}
+	if got := s2.preferredProbeCandidateForPayload(false, 8191, 4096); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredProbeCandidateForPayload selected ByteSplit4 for unaligned rawPayloadBytes=8191")
+	}
+	if got := s2.preferredProbeCandidate(false, 0); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredProbeCandidate selected ByteSplit4 for unknown unitPayloadBytes=0")
+	}
+	if got := s2.preferredExplorationCandidate(false, 4095); got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("preferredExplorationCandidate selected ByteSplit4 for unaligned 4095B payload")
+	}
+	s2.currentCandidate = vlogAutoCandidateBlockMinLZ
+	s2.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.20, throughput: 1.0, samples: 8}
+	if !s2.shouldSkipExploration(false, 4095) {
+		t.Fatalf("shouldSkipExploration should not keep exploring solely for unaligned ByteSplit4")
+	}
+
+	// Fast-path lane ratio history must also exclude ByteSplit4 when unaligned.
+	l := &lane{vlogCompressionSelector: newVlogCompressionSelector(vlogAutoBalanced, 0, 0)}
+	for i := 0; i < largePayloadBlockCodecMinSamples; i++ {
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecMinLZ, 4096, 2048)
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecZSTDByteSplit4, 4096, 512)
+	}
+	if got, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicyPayload(l, valuelog.BlockCodecMinLZ, vlogAutoBalanced, 4095, 4095); ok && got == valuelog.BlockCodecZSTDByteSplit4 {
+		t.Fatalf("chooseLargePayloadNoDictBlockCodecObservedForPolicyPayload selected ByteSplit4 for unaligned 4095B")
+	}
+	if got, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, valuelog.BlockCodecMinLZ, vlogAutoBalanced); ok && got == valuelog.BlockCodecZSTDByteSplit4 {
+		t.Fatalf("chooseLargePayloadNoDictBlockCodecObservedForPolicy selected ByteSplit4 with unknown alignment")
+	}
+	if got, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicyPayload(l, valuelog.BlockCodecMinLZ, vlogAutoBalanced, 4096, 4096); !ok || got != valuelog.BlockCodecZSTDByteSplit4 {
+		t.Fatalf("expected aligned 4096B payload to still allow ByteSplit4, got (%v, %t)", got, ok)
+	}
+}
+
+// TestCP5_ValueLogAutotuneScoreUsesConsistentWeights verifies P2-4:
+// encode, decode, and I/O terms are all scaled by their exact BalanceObjectiveSpec weights.
+func TestCP5_ValueLogAutotuneScoreUsesConsistentWeights(t *testing.T) {
+	db := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalWriteSpeed,
+		valueLogAutoPolicy:      uint8(vlogAutoBalanced),
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0HotValue, db.valueLogBlockCodec)
+	_, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault)
+
+	prof := &vlogAutotuneProfile{
+		TotalRatio:       0.5,
+		EncodeNsEstimate: 2000,
+		DecodeNsEstimate: 4000,
+		AvgSampleBytes:   1000,
+		K:                1,
+		Codec:            valuelog.BlockCodecMinLZ,
+	}
+	const ioNsPerStored = 10.0
+	decMult := spec.ExpectedDecodeMultiplier
+	if decMult <= 0 {
+		decMult = 1.0
+	}
+	wantCost := spec.EncodeTimeWeight*2.0 +
+		spec.DecodeTimeWeight*decMult*4.0 +
+		spec.SavedBytesWeight*ioNsPerStored*0.5
+	wantScore := 1.0 / wantCost
+	gotScore := db.valueLogAutotuneScore(prof, ioNsPerStored)
+	if math.Abs(gotScore-wantScore) > 1e-12 {
+		t.Fatalf("valueLogAutotuneScore = %.12f, want %.12f (spec=%+v)", gotScore, wantScore, spec)
+	}
+}
+
+// TestCP5_RecoveryProbeTriesUnprobedBeforeFailedCodec verifies P2-5:
+// negative unprobedPriorScore must never lose to positive ScoreGen0Candidate
+// during recovery probing, so unprobed eligible codecs are actually probed.
+func TestCP5_RecoveryProbeTriesUnprobedBeforeFailedCodec(t *testing.T) {
+	s := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecMinLZ)
+	// Mark MinLZ as measured and incompressible (ratio = 1.0, positive ScoreGen0Candidate).
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s.incompressibleStreak = compresspolicy.Gen0IncompressibleBypassStreak
+
+	got := s.preferredProbeCandidate(false, 4096)
+	if got == vlogAutoCandidateBlockMinLZ || got == vlogAutoCandidateOff {
+		t.Fatalf("preferredProbeCandidate = %v, want an unprobed eligible codec instead of retrying failed MinLZ", got)
+	}
+	if s.metrics[got].samples != 0 {
+		t.Fatalf("expected unprobed codec (samples=0), got %v with samples=%d", got, s.metrics[got].samples)
+	}
+
+	// Verify maybeSwitchWithPolicy never switches away from a measured incumbent
+	// to an unprobed candidate due to incompatible score scales.
+	s.currentCandidate = vlogAutoCandidateBlockMinLZ
+	s.modeBytes = s.dwellBytes
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.5, throughput: 1.0, samples: 8}
+	s.incompressibleStreak = 0
+	if next := s.maybeSwitchWithPolicy(vlogAutoCandidateBlockLZ4, 1024, false, false); next != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("maybeSwitchWithPolicy switched from measured MinLZ to unprobed LZ4: got %v", next)
 	}
 }

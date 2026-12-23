@@ -24,6 +24,7 @@ import (
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 )
@@ -523,10 +524,17 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 		}
 		db.durablePublishMu.Unlock()
 	}
+	displacedMeta := db.durableRoot.slotMeta[fallback]
+	displacedRecord := db.durableRoot.slotRecord[fallback]
+	var retirementStorage [2]freelist.COWRetirementV1
+	displacedRetirements, err := appendDurableRootSlotRetirementsV1(retirementStorage[:0], displacedMeta, displacedRecord, selectedRecord)
+	if err != nil {
+		unlockAll()
+		return err
+	}
 	selectedResources := db.durableRoot.slotResources[slot]
 	var clonedResources *rootpublication.StableResourceSet
 	if selectedResources != nil {
-		var err error
 		clonedResources, err = rootpublication.CloneStableResourceSetExcludingKinds(selectedResources)
 		if err != nil {
 			unlockAll()
@@ -552,20 +560,35 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 	db.durableRoot.slotMeta[fallback] = selectedMeta
 	db.durableRoot.slotRecord[fallback] = selectedRecord
 	db.durableRoot.slotResources[fallback] = clonedResources
-	if plan, err := db.durableRootReusePlanForPublishV1(db.durableRoot); err == nil {
-		if plan.useInterval {
-			idx.allocator.PruneCOWWithIntervalV1(plan.interval)
-		} else {
-			idx.allocator.PruneCOWV1(plan.single)
+	// Retire displaced fallback manifest pages (at displacedMeta.CommitSeq) and
+	// root record (at selectedRecord.CommitSeq when selectedRecord links it as
+	// ParentRecordPageID) so lineage stays intact while preventing metadata leaks.
+	var retireErr error
+	for _, r := range displacedRetirements {
+		if len(r.PageIDs) == 0 {
+			continue
+		}
+		if err := idx.allocator.RetireCOWV1(r.PageIDs, r.LastReachableCommitSeq); err != nil {
+			retireErr = err
+			break
+		}
+	}
+	if retireErr == nil {
+		if plan, err := db.durableRootReusePlanForPublishV1(db.durableRoot); err == nil {
+			if plan.useInterval {
+				idx.allocator.PruneCOWWithIntervalV1(plan.interval)
+			} else {
+				idx.allocator.PruneCOWV1(plan.single)
+			}
 		}
 	}
 	unlockAll()
 	if previousResources != nil {
 		if err := db.retainResourceCleanupError(previousResources.ReleaseWithError()); err != nil {
-			return err
+			return errors.Join(retireErr, err)
 		}
 	}
-	return nil
+	return retireErr
 }
 
 // Maintenance may also converge an unjournaled fallback after rebuilding the

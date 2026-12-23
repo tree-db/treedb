@@ -892,6 +892,74 @@ func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
 			afterSeq, commits, oldest, d.PinAndFreelistFloorSnapshot())
 	}
 
+	d.durablePublishMu.Lock()
+	rec1 := d.durableRoot.record
+	meta1 := d.durableRoot.meta
+	d.durablePublishMu.Unlock()
+	if rec1.ParentRecordPageID != 0 {
+		if err := validateDurableRootLineageV1(d.idx.Load().pager, rec1); err != nil {
+			t.Fatalf("cycle 1 validateDurableRootLineageV1 failed: %v", err)
+		}
+		if gen := d.idx.Load().allocator.COWGenerationV1(); gen != nil && gen.Allocatable(rec1.ParentRecordPageID) {
+			t.Fatalf("cycle 1 ParentRecordPageID %d became allocatable while referenced by commit %d", rec1.ParentRecordPageID, rec1.CommitSeq)
+		}
+	}
+
+	// Run a second high-debt overwrite + checkpoint cycle and verify the
+	// previous converged root record (meta1.RootRecordPageID) stays protected
+	// as rec2.ParentRecordPageID and lineage remains valid after extra churn.
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('d' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("cycle2 overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("cycle2 overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+	beforeSeq2 := d.State().CommitSeq
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("cycle2 Checkpoint: %v", err)
+	}
+	if got := d.State().CommitSeq; got != beforeSeq2 {
+		t.Fatalf("cycle2 Checkpoint advanced CommitSeq: got=%d want=%d", got, beforeSeq2)
+	}
+	d.durablePublishMu.Lock()
+	commits2 := d.durableRoot.slotCommit
+	rec2 := d.durableRoot.record
+	d.durablePublishMu.Unlock()
+	if commits2[0] != beforeSeq2 || commits2[1] != beforeSeq2 {
+		t.Fatalf("cycle2 expected both slots converged to %d, got %v", beforeSeq2, commits2)
+	}
+	if rec2.ParentRecordPageID != meta1.RootRecordPageID {
+		t.Fatalf("cycle2 ParentRecordPageID=%d, want cycle1 RootRecordPageID=%d", rec2.ParentRecordPageID, meta1.RootRecordPageID)
+	}
+	if err := validateDurableRootLineageV1(d.idx.Load().pager, rec2); err != nil {
+		t.Fatalf("cycle2 validateDurableRootLineageV1 failed: %v", err)
+	}
+	if gen := d.idx.Load().allocator.COWGenerationV1(); gen != nil && gen.Allocatable(rec2.ParentRecordPageID) {
+		t.Fatalf("cycle2 ParentRecordPageID %d became allocatable while referenced by commit %d", rec2.ParentRecordPageID, rec2.CommitSeq)
+	}
+	// Allocate extra churn so any mistakenly freed parent page would be overwritten.
+	b = d.NewBatch()
+	extraVal := bytes.Repeat([]byte("z"), 256)
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("x-%05d", i)), extraVal); err != nil {
+			t.Fatalf("extra Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("extra WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("extra Checkpoint: %v", err)
+	}
+
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -906,7 +974,7 @@ func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
-	wantVal := bytes.Repeat([]byte{'c'}, 256)
+	wantVal := bytes.Repeat([]byte{'e'}, 256)
 	got, err := reopened.Get([]byte("k-00000"))
 	if err != nil || !bytes.Equal(got, wantVal) {
 		t.Fatalf("reopened.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))

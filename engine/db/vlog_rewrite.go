@@ -2096,15 +2096,20 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 			f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionNoSamples)
 		} else {
 			v := sealedPromotionVerdictFromAction(rwDec.Promotion.Action)
-			if rwDec.Promotion.Action == compresspolicy.PromotionUpgrade && rwDec.Promotion.TargetCodec != targetCodec {
+			if rwDec.Promotion.Action == compresspolicy.PromotionUpgrade &&
+				(rwDec.Promotion.TargetCodec != targetCodec || (compresspolicy.IsZSTDCodec(targetCodec) && rwDec.Promotion.TargetZSTDLevel != targetLevel)) {
 				// SealedPromotionUpgrade only stores the action bit and reconstructs
-				// targetCodec on cache hit; avoid caching upgrades targeting a
-				// different codec (e.g. LZ4/Snappy/ZSTDByteSplit4) to prevent
-				// mis-rewriting to targetCodec on subsequent passes.
+				// (targetCodec, targetLevel) on cache hit; avoid caching upgrades
+				// targeting a different codec or ZSTD level to prevent mis-rewriting
+				// on subsequent passes.
 				v = valuelog.SealedPromotionUnknown
 			}
 			if rwDec.Promotion.Action == compresspolicy.PromotionKeepCurrent && rwDec.Promotion.TargetCodec == valuelog.BlockCodecMinLZ {
 				v = valuelog.SealedPromotionKeepMinLZ
+			} else if rwDec.Promotion.Action == compresspolicy.PromotionKeepCurrent && rwDec.Promotion.TargetCodec != targetCodec {
+				// Preserve non-targetCodec fast incumbents (e.g. LZ4/Snappy) uncached
+				// rather than collapsing them into targetCodec on cache hit.
+				v = valuelog.SealedPromotionUnknown
 			}
 			if v != valuelog.SealedPromotionUnknown {
 				f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, v)
@@ -6122,7 +6127,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				if len(valueDictHoldout) > 0 {
 					_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(rewriteIntent)
 					dictLevel := targetLevel
-					if sourcePromoProbed && sourcePromo.TargetZSTDLevel != 0 {
+					if sourcePromoProbed && compresspolicy.IsZSTDCodec(sourcePromo.TargetCodec) {
 						dictLevel = sourcePromo.TargetZSTDLevel
 					}
 					cohortBytes := int64(0)
@@ -12602,7 +12607,7 @@ func (it *rewriteIterator) dictAdmittedForFile(fileID uint32, dictID uint64, dic
 	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(it.intent)
 	dictLevel := targetLevel
-	if entry := it.segmentPromotionEntry(fileID); entry.probed && entry.decision.TargetZSTDLevel != 0 {
+	if entry := it.segmentPromotionEntry(fileID); entry.probed && compresspolicy.IsZSTDCodec(entry.decision.TargetCodec) {
 		dictLevel = entry.decision.TargetZSTDLevel
 	}
 	adm := verifyDictAdmissionOnSamplesForCohort(it.intent, dict, samples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteDictEncoderLevelFromCandidate(dictLevel), size, false)

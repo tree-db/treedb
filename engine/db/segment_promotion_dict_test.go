@@ -274,7 +274,7 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 		// such as Snappy/LZ4 intentionally stay uncached so cache hits never
 		// mis-rewrite them to targetCodec).
 		if known && verdict != valuelog.SealedPromotionKeepMinLZ && verdict != valuelog.SealedPromotionKeepCurrent && verdict != valuelog.SealedPromotionUpgrade {
-			t.Fatalf("CachedSealedPromotion = (%v, %v), want cached non-unknown verdict", verdict, known)
+			t.Fatalf("CachedSealedPromotion = (%v, %v), unexpected cached verdict", verdict, known)
 		}
 
 		// Rewriting seq 1 for dead-byte GC must keep MinLZ instead of blindly

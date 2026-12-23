@@ -2320,6 +2320,9 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			cleanupNewPager()
 			return selectionErr
 		}
+		if selected.Freelist != nil && selected.Freelist.HighWater() < newPager.PageCount() {
+			newPager.SetPageCount(selected.Freelist.HighWater())
+		}
 		if err := newAlloc.EnableCOWV1(selected.Freelist, freelist.NewReservationLedger()); err != nil {
 			var cleanupErr error
 			for _, resources := range selected.SlotResources {

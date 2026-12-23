@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 )
@@ -211,17 +212,57 @@ func TestWriteRebuiltDurableRootV1_HandlesContractedHighWater(t *testing.T) {
 	if err := writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath, p, meta, nil, initialFree, 0); err != nil {
 		t.Fatalf("writeRebuiltDurableRootV1WithFreeAndStoreID with trailing free pages: %v", err)
 	}
-	if p.PageCount() != 1024 {
-		t.Fatalf("physical pager size changed unexpectedly: got %d want 1024", p.PageCount())
+	info, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat index.db: %v", err)
 	}
-	selected, err := selectDurableRootV1(p, p.PageCount(), nil)
+	if info.Size() != 1024*int64(page.PageSize) {
+		t.Fatalf("physical index.db size changed unexpectedly: got %d want %d", info.Size(), 1024*int64(page.PageSize))
+	}
+	selected, err := selectDurableRootV1(p, uint64(info.Size()/int64(page.PageSize)), nil)
 	if err != nil {
 		t.Fatalf("selectDurableRootV1: %v", err)
 	}
 	if selected.Record.TotalPages >= 1024 {
 		t.Fatalf("expected contracted logical TotalPages < 1024, got %d", selected.Record.TotalPages)
 	}
+	if p.PageCount() != selected.Record.TotalPages {
+		t.Fatalf("logical pager count=%d != contracted TotalPages=%d", p.PageCount(), selected.Record.TotalPages)
+	}
 	if selected.Freelist.HighWater() != selected.Record.TotalPages {
 		t.Fatalf("freelist highWater=%d != record TotalPages=%d", selected.Freelist.HighWater(), selected.Record.TotalPages)
+	}
+	// Verify adoption & subsequent candidate publication succeed on the contracted
+	// generation while leaving the physical file at 1024 pages (no in-place shrink).
+	if err := extendPagerForGenerationV1(p, selected.Freelist.HighWater()); err != nil {
+		t.Fatalf("extendPagerForGenerationV1: %v", err)
+	}
+	adopted := freelist.New(p, 0)
+	if err := adopted.EnableCOWV1(selected.Freelist, freelist.NewReservationLedger()); err != nil {
+		t.Fatalf("EnableCOWV1 on contracted generation: %v", err)
+	}
+	cap, err := freelist.NewReuseCapability(2, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := adopted.PrepareCOWCandidateV1(selected.Freelist.GenerationID()+1, 2, freelist.CandidateIDV1{9}, cap, 0, freelist.NewCandidatePageSinkV1())
+	if err != nil {
+		t.Fatalf("PrepareCOWCandidateV1: %v", err)
+	}
+	if err := extendPagerForGenerationV1(p, prepared.Candidate().Generation().HighWater()); err != nil {
+		t.Fatalf("extendPagerForGenerationV1 (candidate): %v", err)
+	}
+	if err := prepared.Candidate().WritePagesToV1(durablePagerSinkV1{pager: p}); err != nil {
+		t.Fatalf("WritePagesToV1: %v", err)
+	}
+	if err := adopted.PublishCOWCandidateV1(prepared, cap); err != nil {
+		t.Fatalf("PublishCOWCandidateV1 on contracted generation: %v", err)
+	}
+	info, err = os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat index.db: %v", err)
+	}
+	if info.Size() != 1024*int64(page.PageSize) {
+		t.Fatalf("physical index.db size changed: got %d want %d", info.Size(), 1024*int64(page.PageSize))
 	}
 }

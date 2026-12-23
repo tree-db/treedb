@@ -2006,6 +2006,22 @@ func (t *dictDistinctPhase2Table) fillTupleBorrowed(
 // Main 2-Phase L2-Partitioned Dict-Key COUNT(DISTINCT) Executor
 // ============================================================================
 
+// dictDistinctPartWantPopulateDictHashes reports whether scan-wide DictHashes
+// should be populated for execColumnarDictKeyPartitionedCountDistinct.
+// When hasFastFilter is true, delegate to dictEvalPartWantPopulateDictHashes so
+// any dict LIKE/NOT LIKE or non-key dict predicate disables scan-wide hashing
+// of non-key dicts (such as Title/URL in Q22).
+func dictDistinctPartWantPopulateDictHashes(hasFastFilter bool, keySlots []int, fastFilter []columnarFastPred) bool {
+	if !hasFastFilter {
+		return true
+	}
+	keySlot := -1
+	if len(keySlots) == 1 {
+		keySlot = keySlots[0]
+	}
+	return dictEvalPartWantPopulateDictHashes(false, keySlot, fastFilter)
+}
+
 func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	ctx context.Context,
 	p pairHashPlan,
@@ -2301,13 +2317,18 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// granules), ZeroCopyGranules when unfiltered or all columns are filter cols.
 	usePreFilterGranule := preFilter != nil
 	useZeroCopyGranules := preFilter == nil
+	// Avoid scan-wide PopulateDictHashes when any dict LIKE/NOT LIKE or non-key
+	// dict predicate is active, since it hashes every decoded dict column
+	// (including non-key filter columns such as Title/URL in Q22). Surviving key
+	// codes are hashed on demand via sc.ensureCodeHash / xxh3.Hash.
+	populateDictHashes := wantPopulateDictHashes(dictDistinctPartWantPopulateDictHashes(hasFastFilter, p.keySlots, fastFilter))
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PopulateDictHashes:            wantPopulateDictHashes(true),
+		PopulateDictHashes:            populateDictHashes,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

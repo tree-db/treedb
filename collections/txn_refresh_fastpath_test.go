@@ -468,3 +468,58 @@ func TestTxnReadCommittedRefreshFastPath_SavepointDropPreservesBaseline(t *testi
 		t.Fatalf("expected commit to succeed with preserved savepoint baseline, got: %v", err)
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_ReleaseSavepointAdvancesWatermark(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_rel_wm", true)
+	elrMustSeedBalance(t, mgr, "rc_sp_rel_wm", "k1", 10)
+	elrMustSeedBalance(t, mgr, "rc_sp_rel_wm", "k2", 20)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	seq0 := rc.startSeq
+	if _, err := rc.Replace("rc_sp_rel_wm", []byte("k1"), []byte(`{"balance":15}`)); err != nil {
+		t.Fatalf("replace k1: %v", err)
+	}
+	if err := rc.Savepoint("sp1"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if err := rc.StageDropCollection("rc_sp_rel_wm"); err != nil {
+		t.Fatalf("stage drop: %v", err)
+	}
+
+	// Unrelated commit advances txnSeq past seq0.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_sp_rel_wm", []byte("k2"), []byte(`{"balance":25}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	// Refresh prunes k1 from active state, while sp1 still pins seq0.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh rc: %v", err)
+	}
+	if rc.startSeq <= seq0 {
+		t.Fatalf("expected startSeq to advance past %d, got %d", seq0, rc.startSeq)
+	}
+	if got := mgr.minActiveTxnSeq(nil); got != seq0 {
+		t.Fatalf("expected minActiveTxnSeq pinned at %d by sp1, got %d", seq0, got)
+	}
+
+	// Releasing sp1 immediately advances the pruning watermark without another refresh/commit.
+	if err := rc.ReleaseSavepoint("sp1"); err != nil {
+		t.Fatalf("release savepoint: %v", err)
+	}
+	if got := mgr.minActiveTxnSeq(nil); got != rc.startSeq {
+		t.Fatalf("expected minActiveTxnSeq to advance to %d after ReleaseSavepoint, got %d", rc.startSeq, got)
+	}
+}

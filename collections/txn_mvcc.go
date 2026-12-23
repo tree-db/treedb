@@ -1879,6 +1879,7 @@ func (tx *Transaction) ReleaseSavepoint(name string) error {
 	}
 
 	tx.savepoints = tx.savepoints[:idx]
+	tx.recomputeActiveTxnSeqLocked()
 	return nil
 }
 

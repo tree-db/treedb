@@ -3388,7 +3388,6 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 		return StableLogicalObligationRequirements{}, nil
 	}
 	scoped := make(map[ReachabilityField]struct{}, len(uniqueFields))
-	byField := make(map[ReachabilityField][]StableLogicalObligation, len(uniqueFields))
 	for _, field := range uniqueFields {
 		scoped[field] = struct{}{}
 	}
@@ -3407,30 +3406,59 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 		}
 	}
 	sort.Slice(allFields, func(i, j int) bool { return allFields[i] < allFields[j] })
-	for _, obligation := range requirements.Obligations {
-		_, global := scoped[obligation.Reachability]
-		_, local := namespaceScopes[StableLogicalObligationNamespaceScope{Field: obligation.Reachability, Namespace: obligation.Namespace}]
-		if !global && !local {
-			return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation field %q is not scoped", ErrResourceConflict, obligation.Reachability)
+	var normalized []StableLogicalObligation
+	if len(allFields) == 1 {
+		onlyField := allFields[0]
+		for _, obligation := range requirements.Obligations {
+			_, global := scoped[obligation.Reachability]
+			_, local := namespaceScopes[StableLogicalObligationNamespaceScope{Field: obligation.Reachability, Namespace: obligation.Namespace}]
+			if !global && !local {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation field %q is not scoped", ErrResourceConflict, obligation.Reachability)
+			}
 		}
-		byField[obligation.Reachability] = append(byField[obligation.Reachability], obligation)
-	}
-	normalized := make([]StableLogicalObligation, 0, len(requirements.Obligations))
-	for _, field := range allFields {
-		obligations, err := normalizeStableLogicalObligations(byField[field], field)
+		var err error
+		normalized, err = normalizeStableLogicalObligations(requirements.Obligations, onlyField)
 		if err != nil {
 			return StableLogicalObligationRequirements{}, err
 		}
-		normalized = append(normalized, obligations...)
+	} else {
+		counts := make(map[ReachabilityField]int, len(allFields))
+		for _, obligation := range requirements.Obligations {
+			_, global := scoped[obligation.Reachability]
+			_, local := namespaceScopes[StableLogicalObligationNamespaceScope{Field: obligation.Reachability, Namespace: obligation.Namespace}]
+			if !global && !local {
+				return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation field %q is not scoped", ErrResourceConflict, obligation.Reachability)
+			}
+			counts[obligation.Reachability]++
+		}
+		byField := make(map[ReachabilityField][]StableLogicalObligation, len(counts))
+		for field, n := range counts {
+			byField[field] = make([]StableLogicalObligation, 0, n)
+		}
+		for _, obligation := range requirements.Obligations {
+			byField[obligation.Reachability] = append(byField[obligation.Reachability], obligation)
+		}
+		normalized = make([]StableLogicalObligation, 0, len(requirements.Obligations))
+		for _, field := range allFields {
+			obligations, err := normalizeStableLogicalObligations(byField[field], field)
+			if err != nil {
+				return StableLogicalObligationRequirements{}, err
+			}
+			normalized = append(normalized, obligations...)
+		}
 	}
+	normalized = normalized[:len(normalized):len(normalized)]
 	var commitments map[ReachabilityField]stableLogicalObligationCommitment
 	if len(uniqueNamespaces) == 0 && len(requirements.Streams) == 0 {
 		commitments = stableLogicalObligationRequirementCommitments(uniqueFields, normalized)
 	}
+	if len(uniqueFields) > 0 {
+		uniqueFields = uniqueFields[:len(uniqueFields):len(uniqueFields)]
+	}
 	return StableLogicalObligationRequirements{
-		ScopedFields:     append([]ReachabilityField(nil), uniqueFields...),
+		ScopedFields:     uniqueFields,
 		ScopedNamespaces: uniqueNamespaces,
-		Obligations:      append([]StableLogicalObligation(nil), normalized...),
+		Obligations:      normalized,
 		Streams:          requirements.Streams,
 		commitments:      commitments,
 	}, nil

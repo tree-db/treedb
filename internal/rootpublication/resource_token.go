@@ -258,24 +258,39 @@ func normalizeStableLogicalObligations(obligations []StableLogicalObligation, re
 		return []StableLogicalObligation{obligations[0]}, nil
 	}
 	if len(obligations) > stableLogicalObligationLinearLimit {
-		byKey := make(map[stableLogicalObligationIndex]StableLogicalObligation, len(obligations))
-		for _, obligation := range obligations {
+		strictlySorted := true
+		for i, obligation := range obligations {
 			if err := validateStableLogicalObligation(obligation, reachability); err != nil {
 				return nil, err
 			}
-			key := stableLogicalObligationKey(obligation)
-			if existing, ok := byKey[key]; ok && existing != obligation {
-				return nil, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
+			if i > 0 && !stableLogicalObligationLess(obligations[i-1], obligation) {
+				strictlySorted = false
 			}
-			byKey[key] = obligation
 		}
-		normalized := make([]StableLogicalObligation, 0, len(byKey))
-		for _, obligation := range byKey {
-			normalized = append(normalized, obligation)
+		normalized := make([]StableLogicalObligation, len(obligations))
+		copy(normalized, obligations)
+		if strictlySorted {
+			return normalized[:len(normalized):len(normalized)], nil
 		}
 		sort.Slice(normalized, func(i, j int) bool {
 			return stableLogicalObligationLess(normalized[i], normalized[j])
 		})
+		write := 0
+		for _, obligation := range normalized {
+			if write > 0 {
+				prev := normalized[write-1]
+				if stableLogicalObligationKey(prev) == stableLogicalObligationKey(obligation) {
+					if prev != obligation {
+						key := stableLogicalObligationKey(obligation)
+						return nil, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
+					}
+					continue
+				}
+			}
+			normalized[write] = obligation
+			write++
+		}
+		normalized = normalized[:write]
 		return normalized[:len(normalized):len(normalized)], nil
 	}
 	normalized := make([]StableLogicalObligation, 0, len(obligations))

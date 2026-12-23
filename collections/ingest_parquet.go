@@ -3907,27 +3907,89 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 	if wasEmpty {
 		w.batchCompactPresorted = true
 	}
+	prevRows := b.rows
+	prevIDArenaLen := len(b.idArena)
+	prevApproxBytes := b.approxBytes
+	prevPresorted := w.batchCompactPresorted
 	prevSeq := w.seq
 	delta, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, rowNum, b, w.batchCompactBucketGen, idScratch, convertScratch, pendingStrs)
 	if err != nil {
 		w.seq = prevSeq
 		return err, nil
 	}
-	needFlush := false
 	if w.budget != nil && delta > 0 {
 		if wasEmpty {
 			if acqErr := w.budget.acquire(ctx, delta); acqErr != nil {
+				compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+				b.approxBytes = prevApproxBytes
+				w.batchCompactPresorted = prevPresorted
+				w.seq = prevSeq
 				return nil, acqErr
 			}
 			w.heldBudgetBytes += delta
 		} else if w.budget.tryAcquire(delta) {
 			w.heldBudgetBytes += delta
 		} else {
-			needFlush = true
+			// Snapshot the decoded row, roll it back so only charged rows are
+			// flushed, then acquire budget for the staged row in a fresh bucket
+			// without rereading the advanced Parquet cursors.
+			stagedID := bytes.Clone(b.idAt(prevRows))
+			stagedVals := make([]columnDeclaredValue, len(b.cols))
+			for ci := range b.cols {
+				v := b.cols[ci].valueAt(prevRows)
+				if v.Type == ColumnStoreValueString && v.Present && !v.Null {
+					v.String = strings.Clone(v.String)
+				}
+				stagedVals[ci] = v
+			}
+			compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+			b.approxBytes = prevApproxBytes
+			w.batchCompactPresorted = prevPresorted
+			if flushErr := w.flush(ctx); flushErr != nil {
+				return nil, flushErr
+			}
+			rowHint := w.opts.BatchSize
+			if rowHint <= 0 || rowHint > 4096 {
+				rowHint = 4096
+			}
+			w.batchTrustedJSON = true
+			w.batchHasDeclared = true
+			w.batchAllDeclared = true
+			w.batchOmittedDocs = true
+			w.batchUseCompactBucket = true
+			w.batchDeclaredSchema = plan.declaredSchemaHash
+			w.batchDeclaredCfg = plan.declaredCfg
+			b = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+			w.batchCompactBucket = b
+			w.batchCompactBucketSchema = plan.declaredSchemaHash
+			w.batchCompactBucketGen++
+			w.batchCompactPresorted = true
+			var extraBytes int64
+			for ci := range stagedVals {
+				extra, appErr := appendCompactBucketDeclaredValue(&b.cols[ci], 0, stagedVals[ci], &w.tsvUTF8Buf)
+				if appErr != nil {
+					compactBucketRollbackRow(b, 0, 0)
+					b.approxBytes = 0
+					return appErr, nil
+				}
+				extraBytes += extra
+			}
+			b.idArena = append(b.idArena, stagedID...)
+			b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+			b.rows = 1
+			newDelta := plan.compactFixedRowBytes + int64(len(stagedID)) + 4 + extraBytes
+			b.approxBytes = newDelta
+			if acqErr := w.budget.acquire(ctx, newDelta); acqErr != nil {
+				compactBucketRollbackRow(b, 0, 0)
+				b.approxBytes = 0
+				return nil, acqErr
+			}
+			w.heldBudgetBytes += newDelta
+			delta = newDelta
 		}
 	}
 	w.batchBytes += delta
-	if needFlush || b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	if b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return nil, w.flush(ctx)
 	}
 	return nil, nil

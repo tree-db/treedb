@@ -836,10 +836,17 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 	}
 	switch col.Type {
 	case collections.RowColInt64:
-		if op.Val.Kind != query.KindInt64 {
+		switch op.Val.Kind {
+		case query.KindInt64:
+			return collections.PatchSetInt64(op.Path, op.Val.I64), nil
+		case query.KindUint64:
+			if op.Val.U64 > math.MaxInt64 {
+				return collections.TemplateV1FieldPatch{}, schemaErr("22003", "treedb/sql: column %q int64 overflow", col.Name)
+			}
+			return collections.PatchSetInt64(op.Path, int64(op.Val.U64)), nil
+		default:
 			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires int64", col.Name)
 		}
-		return collections.PatchSetInt64(op.Path, op.Val.I64), nil
 	case collections.RowColUint64:
 		switch op.Val.Kind {
 		case query.KindUint64:
@@ -5020,6 +5027,29 @@ func isPureTargetPKJoinWhere(
 	})
 }
 
+func isPureValuesFromRef(from *TableRef) bool {
+	if from == nil || from.Lateral || from.Name != "" || from.TableFunc != nil || from.Subquery == nil {
+		return false
+	}
+	sub := from.Subquery
+	if len(sub.Values) == 0 || sub.setOp != nil || len(sub.With) > 0 ||
+		sub.From.Name != "" || sub.From.Subquery != nil || sub.From.TableFunc != nil ||
+		sub.Unnest != nil || sub.Join != nil || len(sub.ExtraJoins) > 0 ||
+		sub.Where != nil || len(sub.GroupBy) > 0 || sub.Having != nil ||
+		len(sub.OrderBy) > 0 || sub.Limit != nil || sub.Offset != nil || sub.Locking != nil {
+		return false
+	}
+	noIdent := func(*IdentExpr) bool { return false }
+	for _, row := range sub.Values {
+		for _, expr := range row {
+			if expr == nil || !exprHasOnlyPureNodes(expr, noIdent) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isMultiUpdateIntDeltaASTEligible(
 	assignments []Assignment,
 	targetTable string,
@@ -5176,7 +5206,10 @@ func tryCompileMultiUpdateIntDeltaOps(
 				return nil, false, nil
 			}
 			if isSub[i] && dv.I64 == math.MinInt64 {
-				return nil, false, fmt.Errorf("integer overflow negating subtraction delta for field %q", a.Column)
+				// Fall back to the normal UPDATE ... FROM evaluator so exact
+				// subtraction handles e.g. -1 - MinInt64 == MaxInt64 and only
+				// errors when the final result truly overflows.
+				return nil, false, nil
 			}
 			delta := dv.I64
 			if isSub[i] {

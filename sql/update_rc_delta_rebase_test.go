@@ -61,6 +61,9 @@ func TestSQLReadCommittedDeltaRebaseEligibilityMatrix(t *testing.T) {
 		`CREATE UNIQUE INDEX acc_email_uidx ON acc (email)`,
 		`INSERT INTO acc (id, balance, email) VALUES (1, 1000, 'a@example.com'), (2, 1000, 'b@example.com')`,
 
+		`CREATE TABLE acc_deltas (id INT PRIMARY KEY, delta BIGINT) ENGINE = row`,
+		`INSERT INTO acc_deltas (id, delta) VALUES (1, 10), (2, 20)`,
+
 		`CREATE TABLE acc_chk (id INT PRIMARY KEY, balance BIGINT CHECK (balance >= 0)) ENGINE = row`,
 		`INSERT INTO acc_chk (id, balance) VALUES (1, 1000), (2, 1000)`,
 
@@ -182,6 +185,11 @@ func TestSQLReadCommittedDeltaRebaseEligibilityMatrix(t *testing.T) {
 		{"from_volatile_expr", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (v.delta + CASE WHEN random() >= 0 THEN 1 ELSE 0 END) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"from_pg_catalog_volatile_expr", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (v.delta + CASE WHEN pg_catalog.random() >= 0 THEN 1 ELSE 0 END) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"from_target_rhs_ref", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (acc.balance - acc.balance + v.delta) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
+		{"update_from_self_join", stdsql.LevelReadCommitted, `UPDATE acc AS a SET balance = a.balance + b.balance FROM acc AS b WHERE a.id = b.id`, false},
+		{"update_from_table_join", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + d.delta FROM acc_deltas AS d WHERE acc.id = d.id`, false},
+		{"update_from_subquery", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (SELECT id, delta FROM acc_deltas) AS v WHERE acc.id = v.id`, false},
+		{"update_from_values_volatile", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, CASE WHEN random() >= 0 THEN 1 ELSE 0 END)) AS v(id, delta) WHERE acc.id = v.id`, false},
+		{"update_from_values_subquery", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, (SELECT delta FROM acc_deltas WHERE id = 1))) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"repeatable_read_point", stdsql.LevelRepeatableRead, `UPDATE acc SET balance = balance + 1 WHERE id = 1`, false},
 		{"repeatable_read_from", stdsql.LevelRepeatableRead, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"serializable_point", stdsql.LevelSerializable, `UPDATE acc SET balance = balance + 1 WHERE id = 1`, false},
@@ -560,7 +568,18 @@ func TestSQLReadCommittedDeltaRebaseCheckAndOverflow(t *testing.T) {
 			t.Fatalf("expected 22003 for commit-time INT4 overflow, got: %v", err)
 		}
 
-		// Commit-time INT8 overflow: (MaxInt64-60) + 40 + 40 -> overflow.
+		// Statement-time INT8 overflow: (MaxInt64-60) + 100 -> 22003.
+		txStmt8, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("Begin INT8 stmt: %v", err)
+		}
+		_, err = txStmt8.ExecContext(ctx, `UPDATE nums SET s8 = s8 + 100 WHERE id = 1`)
+		_ = txStmt8.Rollback()
+		if !isNumericRangeErr(err) {
+			t.Fatalf("expected 22003 for stmt-time INT8 overflow, got: %v", err)
+		}
+
+		// Commit-time INT8 overflow: (MaxInt64-60) + 40 + 40 -> 22003.
 		tx1, _ = db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 		tx2, _ = db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 		if _, err := tx1.ExecContext(ctx, `UPDATE nums SET s8 = s8 + 40 WHERE id = 1`); err != nil {
@@ -572,16 +591,45 @@ func TestSQLReadCommittedDeltaRebaseCheckAndOverflow(t *testing.T) {
 		if err := tx1.Commit(); err != nil {
 			t.Fatalf("tx1 Commit s8: %v", err)
 		}
-		if err := tx2.Commit(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "overflow") {
-			t.Fatalf("expected INT8 overflow error at commit, got: %v", err)
+		if err := tx2.Commit(); !isNumericRangeErr(err) || !strings.Contains(strings.ToLower(err.Error()), "overflow") {
+			t.Fatalf("expected SQLSTATE 22003 INT8 overflow error at commit, got: %v", err)
 		}
 
-		// MinInt64 negation overflow in UPDATE ... FROM subtraction.
-		txNeg, _ := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
-		_, err = txNeg.ExecContext(ctx, `UPDATE nums SET s8 = s8 - v.d FROM (VALUES (1, -9223372036854775808)) AS v(id, d) WHERE nums.id = v.id`)
-		_ = txNeg.Rollback()
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "overflow") {
-			t.Fatalf("expected overflow error negating MinInt64 delta, got: %v", err)
+		// MinInt64 subtraction in UPDATE ... FROM falls back to exact evaluation:
+		// 0 - (-9223372036854775808) overflows; -1 - (-9223372036854775808) == MaxInt64.
+		if _, err := db.ExecContext(ctx, `INSERT INTO nums (id, s2, s4, s8) VALUES (2, 0, 0, 0), (3, 0, 0, -1)`); err != nil {
+			t.Fatalf("INSERT minint rows: %v", err)
+		}
+		beforeMinIntHits := sqlReadCommittedDeltaRebaseHits.Load()
+		txNegOvf, _ := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		_, err = txNegOvf.ExecContext(ctx, `UPDATE nums SET s8 = s8 - v.d FROM (VALUES (2, -9223372036854775808)) AS v(id, d) WHERE nums.id = v.id`)
+		_ = txNegOvf.Rollback()
+		if !isNumericRangeErr(err) || !strings.Contains(strings.ToLower(err.Error()), "overflow") {
+			t.Fatalf("expected SQLSTATE 22003 overflow error for 0 - MinInt64, got: %v", err)
+		}
+		txNegOK, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("Begin -1 - MinInt64: %v", err)
+		}
+		if _, err := txNegOK.ExecContext(ctx, `UPDATE nums SET s8 = s8 - v.d FROM (VALUES (3, -9223372036854775808)) AS v(id, d) WHERE nums.id = v.id`); err != nil {
+			_ = txNegOK.Rollback()
+			t.Fatalf("expected -1 - MinInt64 to succeed with MaxInt64, got: %v", err)
+		}
+		if err := txNegOK.Commit(); err != nil {
+			t.Fatalf("Commit -1 - MinInt64: %v", err)
+		}
+		if d := sqlReadCommittedDeltaRebaseHits.Load() - beforeMinIntHits; d != 0 {
+			t.Fatalf("MinInt64 subtraction should fall back (hits delta=%d, want 0)", d)
+		}
+		var s8Zero, s8Max int64
+		if err := db.QueryRowContext(ctx, `SELECT s8 FROM nums WHERE id = 2`).Scan(&s8Zero); err != nil {
+			t.Fatalf("select id=2: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT s8 FROM nums WHERE id = 3`).Scan(&s8Max); err != nil {
+			t.Fatalf("select id=3: %v", err)
+		}
+		if s8Zero != 0 || s8Max != math.MaxInt64 {
+			t.Fatalf("minint rows = (%d, %d), want (0, %d)", s8Zero, s8Max, int64(math.MaxInt64))
 		}
 
 		var s2, s4, s8 int64
@@ -774,6 +822,130 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 		}
 		if b2.Valid || note2 != "updated" {
 			t.Fatalf("id=2 = (balance=%+v, note=%q), want (NULL, %q)", b2, note2, "updated")
+		}
+	})
+
+	t.Run("self_join_and_table_join_exact_and_no_rebase", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		stmts := []string{
+			`CREATE TABLE t (id INT PRIMARY KEY, n BIGINT) ENGINE = row`,
+			`INSERT INTO t (id, n) VALUES (1, 10), (2, 25)`,
+			`CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT) ENGINE = row`,
+			`INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 200)`,
+			`CREATE TABLE deltas (id INT PRIMARY KEY, delta BIGINT) ENGINE = row`,
+			`INSERT INTO deltas (id, delta) VALUES (1, 15), (2, -30)`,
+		}
+		for _, s := range stmts {
+			if _, err := db.ExecContext(ctx, s); err != nil {
+				t.Fatalf("setup %q: %v", s, err)
+			}
+		}
+
+		before := sqlReadCommittedDeltaRebaseHits.Load()
+		tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("Begin self-join: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE t AS a SET n = a.n + b.n FROM t AS b WHERE a.id = b.id`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("self-join UPDATE: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit self-join: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE accounts SET balance = balance + d.delta FROM deltas AS d WHERE accounts.id = d.id`); err != nil {
+			t.Fatalf("table-join UPDATE: %v", err)
+		}
+		if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+			t.Fatalf("expected delta rebase hits = 0 for self-join and table-join, got %d", delta)
+		}
+
+		var n1, n2, b1, b2 int64
+		if err := db.QueryRowContext(ctx, `SELECT n FROM t WHERE id = 1`).Scan(&n1); err != nil {
+			t.Fatalf("select t id=1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT n FROM t WHERE id = 2`).Scan(&n2); err != nil {
+			t.Fatalf("select t id=2: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&b1); err != nil {
+			t.Fatalf("select accounts id=1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&b2); err != nil {
+			t.Fatalf("select accounts id=2: %v", err)
+		}
+		if n1 != 20 || n2 != 50 || b1 != 115 || b2 != 170 {
+			t.Fatalf("got t=(%d,%d) accounts=(%d,%d), want t=(20,50) accounts=(115,170)", n1, n2, b1, b2)
+		}
+	})
+
+	t.Run("speculative_check_retries_under_row_lock", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"point_pk", `UPDATE accounts SET balance = balance - 1 WHERE id = 1`},
+			{"from_values", `UPDATE accounts SET balance = balance - v.d FROM (VALUES (1, 1)) AS v(id, d) WHERE accounts.id = v.id`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, cleanup := openRCLockingTestDB(t)
+				defer cleanup()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT CHECK (balance >= 0)) ENGINE = row`); err != nil {
+					t.Fatalf("CREATE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 0)`); err != nil {
+					t.Fatalf("INSERT: %v", err)
+				}
+
+				tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+				if err != nil {
+					t.Fatalf("tx1 Begin: %v", err)
+				}
+				// Non-delta SET holds the #1150 row lock on id=1 with uncommitted 0 -> 1.
+				if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = 1 WHERE id = 1`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 UPDATE: %v", err)
+				}
+
+				tx2Started := make(chan struct{})
+				tx2Done := make(chan error, 1)
+				go func() {
+					tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						tx2Done <- err
+						return
+					}
+					close(tx2Started)
+					if _, err := tx2.ExecContext(ctx, tc.sql); err != nil {
+						_ = tx2.Rollback()
+						tx2Done <- err
+						return
+					}
+					tx2Done <- tx2.Commit()
+				}()
+				<-tx2Started
+				select {
+				case err := <-tx2Done:
+					_ = tx1.Rollback()
+					t.Fatalf("expected tx2 to block on tx1 after speculative CHECK failure, finished early: %v", err)
+				case <-time.After(150 * time.Millisecond):
+				}
+				if err := tx1.Commit(); err != nil {
+					t.Fatalf("tx1 Commit: %v", err)
+				}
+				if err := <-tx2Done; err != nil {
+					t.Fatalf("tx2 after tx1 commit: %v", err)
+				}
+				var bal int64
+				if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
+					t.Fatalf("select balance: %v", err)
+				}
+				if bal != 0 {
+					t.Fatalf("balance = %d, want 0", bal)
+				}
+			})
 		}
 	})
 }

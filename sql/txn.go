@@ -2664,6 +2664,10 @@ func execUpdateInTx(
 				rebaseFn := func(docBytes []byte) ([]byte, bool, error) {
 					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps)
 					if pErr != nil {
+						var se *SQLStateError
+						if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
+							return nil, false, schemaErr("22003", "%s", pErr.Error())
+						}
 						return nil, false, pErr
 					}
 					if !chg {
@@ -2716,6 +2720,17 @@ func execUpdateInTx(
 		return affected, nil
 	}
 
+	isCheckViolation := func(e error) bool {
+		if e == nil {
+			return false
+		}
+		if errors.Is(e, ErrCheckViolation) {
+			return true
+		}
+		var se *SQLStateError
+		return errors.As(e, &se) && se.Code == "23514"
+	}
+
 	var (
 		ids       [][]byte
 		singleOps []compiledUpdateOp
@@ -2742,7 +2757,7 @@ func execUpdateInTx(
 		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
-		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 {
+		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 && isPureValuesFromRef(stmt.From) {
 			if pkCol, hasPK := rowSchemaPKCol(meta.Options.RowSchema); hasPK {
 				schemaColNames := collectionDeclaredColumnNames(meta)
 				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
@@ -2783,11 +2798,16 @@ func execUpdateInTx(
 										}
 									}
 									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
-									if err != nil {
+									if err == nil {
+										commitLocks = true
+										return affected, nil
+									}
+									if !isCheckViolation(err) {
 										return 0, err
 									}
-									commitLocks = true
-									return affected, nil
+									// Speculative CHECK failed without holding row locks;
+									// retry under the #1150 lock-and-refresh path before
+									// reporting SQLSTATE 23514.
 								}
 							}
 						}
@@ -2828,11 +2848,16 @@ func execUpdateInTx(
 				prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
 					affected, err := stageDeltaRebases([][]byte{pointID}, singleOps, nil)
-					if err != nil {
+					if err == nil {
+						commitLocks = true
+						return affected, nil
+					}
+					if !isCheckViolation(err) {
 						return 0, err
 					}
-					commitLocks = true
-					return affected, nil
+					// Speculative CHECK failed without holding the row lock;
+					// retry under the #1150 lock-and-refresh path before
+					// reporting SQLSTATE 23514.
 				}
 				if !hasConstraints {
 					if rcLock {

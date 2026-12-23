@@ -28896,7 +28896,7 @@ planned:
 			}
 		}
 	}
-	runLeafGC := db.indexOuterLeavesInValueLog
+	runLeafGC := db.indexOuterLeavesInValueLog && !forceObservedSourceGC
 	runValueGC := true
 	if isAutomaticPeriodic && !forceObservedSourceGC {
 		if runLeafGC {

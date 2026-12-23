@@ -299,7 +299,7 @@ func TestNonCOWLeafMaintenance_HealthyMultiGiBDBNotPermanentEmergency(t *testing
 	if db.nonCOWLeafEmergencyDebtActive(now, st, false) {
 		t.Fatalf("healthy 50-file / 7.66 GiB DB must not be treated as emergency debt")
 	}
-	if got := db.nonCOWLeafGCTimeoutDuration(50, true); got != nonCOWLeafGCTimeout {
+	if got := db.nonCOWLeafGCTimeoutDuration(st, 50, true); got != nonCOWLeafGCTimeout {
 		t.Fatalf("healthy 50-file / 7.66 GiB DB GC timeout=%v want %v", got, nonCOWLeafGCTimeout)
 	}
 	forceVlogMaintenanceIdle(db)
@@ -321,16 +321,60 @@ func TestNonCOWLeafMaintenance_HealthyMultiGiBDBNotPermanentEmergency(t *testing
 		t.Fatalf("healthy 50-file / 7.66 GiB DB GC deadline=%v (has=%v), want <= %v", gcDeadline, hasDeadline, nonCOWLeafGCTimeout)
 	}
 
-	// Real emergency via >= 64 sealed gens OR >= 256 MiB reclaimable plan bytes still activates 60s timeout.
-	if got := db.nonCOWLeafGCTimeoutDuration(nonCOWLeafPackEmergencyDebtGenerations, true); got != nonCOWLeafGCEmergencyTimeout {
+	// Real emergency via >= 64 sealed gens OR >= 256 MiB actionable reclaim bytes still activates 60s timeout.
+	if got := db.nonCOWLeafGCTimeoutDuration(st, nonCOWLeafPackEmergencyDebtGenerations, true); got != nonCOWLeafGCEmergencyTimeout {
 		t.Fatalf("64+ sealed-gen DB GC timeout=%v want %v", got, nonCOWLeafGCEmergencyTimeout)
 	}
+	// Raw rejected plan telemetry above 256 MiB must NOT trigger emergency debt or 60s GC budget.
 	db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(nonCOWLeafPackEmergencyDebtBytes)
-	if !db.nonCOWLeafEmergencyDebtActive(now, st, false) {
-		t.Fatalf("expected >= 256 MiB reclaimable plan bytes to activate emergency debt")
+	st.actionableReclaimBytes.Store(0)
+	if db.nonCOWLeafEmergencyDebtActive(now, st, false) {
+		t.Fatalf("rejected raw plan telemetry must not activate emergency debt")
 	}
-	if got := db.nonCOWLeafGCTimeoutDuration(50, true); got != nonCOWLeafGCEmergencyTimeout {
-		t.Fatalf("reclaimable-bytes emergency GC timeout=%v want %v", got, nonCOWLeafGCEmergencyTimeout)
+	if got := db.nonCOWLeafGCTimeoutDuration(st, 50, true); got != nonCOWLeafGCTimeout {
+		t.Fatalf("rejected raw plan telemetry GC timeout=%v want %v", got, nonCOWLeafGCTimeout)
+	}
+	// A rejected pack plan clears actionableReclaimBytes even when Plan.ExpectedReclaimBytes >= 256 MiB.
+	st.actionableReclaimBytes.Store(nonCOWLeafPackEmergencyDebtBytes)
+	if !db.nonCOWLeafEmergencyDebtActive(now, st, false) {
+		t.Fatalf("expected >= 256 MiB actionable reclaim bytes to activate emergency debt")
+	}
+	if got := db.nonCOWLeafGCTimeoutDuration(st, 50, true); got != nonCOWLeafGCEmergencyTimeout {
+		t.Fatalf("actionable-bytes emergency GC timeout=%v want %v", got, nonCOWLeafGCEmergencyTimeout)
+	}
+	stub.mu.Lock()
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{
+		Ran:        false,
+		SkipReason: "selection:no_candidate_fits_budget",
+		Plan:       backenddb.LeafGenerationPlan{ExpectedReclaimBytes: 512 << 20},
+	}
+	stub.mu.Unlock()
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.gcSoftCooldownUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected rejected plan pack pass to execute")
+	}
+	if st.actionableReclaimBytes.Load() != 0 {
+		t.Fatalf("expected rejected pack plan to clear actionableReclaimBytes, got %d", st.actionableReclaimBytes.Load())
+	}
+	// A successful pack subtracts selected reclaim bytes from the plan estimate.
+	stub.mu.Lock()
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{
+		Ran:       true,
+		Plan:      backenddb.LeafGenerationPlan{ExpectedReclaimBytes: 400 << 20},
+		Selection: backenddb.LeafGenerationPackSelection{ExpectedReclaimBytes: 200 << 20},
+	}
+	stub.mu.Unlock()
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected successful pack pass to execute")
+	}
+	if got, want := st.actionableReclaimBytes.Load(), int64(200<<20); got != want {
+		t.Fatalf("remaining actionableReclaimBytes=%d want %d", got, want)
 	}
 }
 
@@ -590,6 +634,32 @@ func TestNonCOWLeafMaintenance_WrapperFailurePreservesPackCooldownAndTelemetry(t
 	}
 	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
 		t.Fatalf("expected GC error to record GC backoff: streak=%d", st.gcTimeoutStreak.Load())
+	}
+
+	// Standalone GC pre-callback RefreshValueLogSet failure must also record GC backoff.
+	stub.refreshErr = refreshErr
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.gcSoftCooldownUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicNonCOWLeafGC(time.Now(), st); !ran {
+		t.Fatalf("expected standalone GC hitting wrapper refresh error to execute")
+	}
+	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected GC wrapper refresh failure to record GC backoff: streak=%d", st.gcTimeoutStreak.Load())
+	}
+	// Stale-root wrapper refresh failure must apply soft cooldown without escalating streak.
+	stub.refreshErr = backenddb.ErrRecoverableRootSetStale
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.gcSoftCooldownUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicNonCOWLeafGC(time.Now(), st); !ran {
+		t.Fatalf("expected standalone GC hitting stale refresh error to execute")
+	}
+	if st.gcTimeoutStreak.Load() != 0 || st.gcBackoffUntilNS.Load() != 0 || !st.gcCooldownActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected soft cooldown for stale GC refresh failure: streak=%d backoff=%d soft=%d",
+			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load(), st.gcSoftCooldownUntilNS.Load())
 	}
 }
 

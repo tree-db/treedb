@@ -47,6 +47,7 @@ type nonCOWLeafMaintenanceState struct {
 	lastEmergencyNegProbeNS atomic.Int64
 	lastGCAttemptNS         atomic.Int64
 	lastGCTimeoutLogNS      atomic.Int64
+	actionableReclaimBytes  atomic.Int64
 	packTimeoutStreak       atomic.Uint64
 	packBackoffUntilNS      atomic.Int64
 	gcTimeoutStreak         atomic.Uint64
@@ -180,18 +181,18 @@ func (db *DB) nonCOWLeafSealedDebt() (generations int, bytes int64, ok bool) {
 	return gens, b, true
 }
 
-func (db *DB) nonCOWLeafEmergencyDebtForSealedGenerations(gens int, ok bool) bool {
+func (db *DB) nonCOWLeafEmergencyDebtForSealedGenerations(st *nonCOWLeafMaintenanceState, gens int, ok bool) bool {
 	if db == nil {
 		return false
 	}
-	if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= nonCOWLeafPackEmergencyDebtBytes {
+	if st != nil && st.actionableReclaimBytes.Load() >= nonCOWLeafPackEmergencyDebtBytes {
 		return true
 	}
 	return ok && gens >= nonCOWLeafPackEmergencyDebtGenerations
 }
 
-func (db *DB) nonCOWLeafGCTimeoutDuration(sealedGens int, debtOK bool) time.Duration {
-	if db.nonCOWLeafEmergencyDebtForSealedGenerations(sealedGens, debtOK) {
+func (db *DB) nonCOWLeafGCTimeoutDuration(st *nonCOWLeafMaintenanceState, sealedGens int, debtOK bool) time.Duration {
+	if db.nonCOWLeafEmergencyDebtForSealedGenerations(st, sealedGens, debtOK) {
 		return nonCOWLeafGCEmergencyTimeout
 	}
 	return nonCOWLeafGCTimeout
@@ -201,10 +202,8 @@ func (db *DB) nonCOWLeafEmergencyDebtActive(now time.Time, st *nonCOWLeafMainten
 	if db == nil {
 		return false
 	}
-	if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= nonCOWLeafPackEmergencyDebtBytes {
-		if st != nil {
-			st.lastEmergencyNegProbeNS.Store(0)
-		}
+	if st != nil && st.actionableReclaimBytes.Load() >= nonCOWLeafPackEmergencyDebtBytes {
+		st.lastEmergencyNegProbeNS.Store(0)
 		return true
 	}
 	if rateLimitNegative && st != nil {
@@ -439,12 +438,17 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 	defer db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 
 	sealedGens, sealedBytes, debtOK := db.nonCOWLeafSealedDebt()
-	timeout := db.nonCOWLeafGCTimeoutDuration(sealedGens, debtOK)
-	var reportedGC bool
+	timeout := db.nonCOWLeafGCTimeoutDuration(st, sealedGens, debtOK)
+	var (
+		gcCallbackDone bool
+		gcCallbackErr  error
+		gcCallbackHit  bool
+	)
 	err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
 	}, func() error {
+		defer func() { gcCallbackDone = true }()
 		ctx, cancel := db.leafGenerationPackMaintenanceContext(timeout)
 		defer cancel()
 		preStateVersion, prePinnedCount := db.leafGenerationGCPrePassState()
@@ -452,20 +456,29 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		leafProgress := leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
 		db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 		if gcErr != nil {
-			reportedGC = true
-			return db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), gcErr)
+			gcCallbackHit = true
+			gcCallbackErr = db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), gcErr)
+			return gcCallbackErr
 		}
 		if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && ctx.Err() == nil {
 			if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
-				reportedGC = true
-				return db.recordNonCOWLeafGCOutcome(st, "GC prune", timeout, sealedGens, sealedBytes, time.Now(), pruneErr)
+				gcCallbackHit = true
+				gcCallbackErr = db.recordNonCOWLeafGCOutcome(st, "GC prune", timeout, sealedGens, sealedBytes, time.Now(), pruneErr)
+				return gcCallbackErr
 			}
 		}
-		reportedGC = true
-		return db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), nil)
+		return nil
 	})
-	if !reportedGC {
-		st.lastGCAttemptNS.Store(time.Now().UnixNano())
+	if !gcCallbackDone {
+		// Pre-callback RefreshValueLogSet failure.
+		err = db.recordNonCOWLeafGCOutcome(st, "GC refresh", timeout, sealedGens, sealedBytes, time.Now(), err)
+	} else if !gcCallbackHit {
+		// Finalize GC streak/backoff after post-callback reconciliation completes.
+		phase := "GC"
+		if err != nil {
+			phase = "GC reconcile"
+		}
+		err = db.recordNonCOWLeafGCOutcome(st, phase, timeout, sealedGens, sealedBytes, time.Now(), err)
 	}
 	if err != nil && db.notifyError != nil && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		notify := db.notifyError
@@ -564,6 +577,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(packStats.Plan.ExpectedReclaimBytes)
 		if errors.Is(packErr, rootpublication.ErrNamespacePersistenceUnsupported) {
 			// Still run whole-generation LeafGenerationGC below to reclaim dead gens.
+			st.actionableReclaimBytes.Store(0)
 			db.vlogGenerationLeafPackSkips.Add(1)
 			db.storeVlogGenerationLeafPackLastSkipReason(packErr.Error())
 			st.lastPackNoCandidates.Store(true)
@@ -602,6 +616,11 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackFastRetry.Store(false)
 			return packErr
 		} else if packStats.Ran {
+			remainingReclaim := packStats.Plan.ExpectedReclaimBytes - packStats.Selection.ExpectedReclaimBytes
+			if remainingReclaim < 0 {
+				remainingReclaim = 0
+			}
+			st.actionableReclaimBytes.Store(remainingReclaim)
 			st.timeoutShift.Store(0)
 			st.packTimeoutStreak.Store(0)
 			st.packBackoffUntilNS.Store(0)
@@ -614,6 +633,9 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			db.vlogGenerationLeafPackLastUnixNano.Store(time.Now().UnixNano())
 			db.storeVlogGenerationLeafPackLastSkipReason("")
 		} else {
+			// Admission/selection rejected this plan; do not keep raw rejected
+			// ExpectedReclaimBytes active as emergency debt or 60s GC budget.
+			st.actionableReclaimBytes.Store(0)
 			db.vlogGenerationLeafPackSkips.Add(1)
 			db.storeVlogGenerationLeafPackLastSkipReason(packStats.SkipReason)
 			st.lastPackNoCandidates.Store(packStats.SkipReason == "plan_admission:no_candidates" || packStats.SkipReason == "plan_admission:too_few_generations")
@@ -633,7 +655,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			}
 		}
 		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() {
-			gcTimeout := db.nonCOWLeafGCTimeoutDuration(sealedGens, debtOK)
+			gcTimeout := db.nonCOWLeafGCTimeoutDuration(st, sealedGens, debtOK)
 			gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(gcTimeout)
 			defer gcCancel()
 			st.lastGCAttemptNS.Store(gcNow.UnixNano())

@@ -96,7 +96,7 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			return
 		}
 		if e.Kind == ExprInList && e.Child != nil && e.Child.Kind == ExprFieldRef && len(e.List) > 0 {
-			if e.Negated && !sqlSemantics {
+			if (e.Negated || e.MatchArrayElem || e.MongoTypeBracket) && !sqlSemantics {
 				return
 			}
 			col, ok := colByPath[e.Child.Path]
@@ -144,6 +144,9 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			return
 		}
 		if e.Kind == ExprBinary && e.Left != nil && e.Right != nil {
+			if (e.MatchArrayElem || e.MongoTypeBracket) && !sqlSemantics {
+				return
+			}
 			var fieldPath string
 			var lit Value
 			var op BinaryOp

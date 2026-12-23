@@ -145,3 +145,38 @@ func TestRLS_EnforceColumnarPushdown_SingleMultiOrgAndABAC(t *testing.T) {
 		t.Fatalf("opaque ReadPredicate: err=%v, want ErrColumnQueryPlanUnsupported", err)
 	}
 }
+
+func TestRLS_EnforceColumnarPushdown_PathShadowAndDuplicateIntSet(t *testing.T) {
+	// Duplicate IntSet must not match a distinct set of equal length.
+	a := ColumnZonePredicate{Column: "org", Op: ColumnZoneOpIn, IntSet: []int64{1, 1}}
+	b := ColumnZonePredicate{Column: "org", Op: ColumnZoneOpIn, IntSet: []int64{1, 2}}
+	if columnZonePredicatesEqual(a, b) || columnZonePredicatesEqual(b, a) {
+		t.Fatalf("columnZonePredicatesEqual falsely equated {1,1} and {1,2}")
+	}
+
+	// Storage Name == "tenant_id" with Path == "public_tag" must fail closed (never shadow Path).
+	_, col := openGeneralRLSTestCol(t, "rls_push_shadow", `, "options": {
+		"column_sidecars": {
+			"columns": [
+				{"name": "tenant_id", "path": "public_tag", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("1")},
+		[][]byte{[]byte(`{"public_tag":"t1","tenant_id":"t2","amount":999}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	if _, err := col.ScanProjectedColumnsParallel(ctxT1, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, _ *ProjectedColumnBatch) error {
+		return nil
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("shadowed path err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}

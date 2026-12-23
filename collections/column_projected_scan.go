@@ -417,11 +417,32 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	var rlsBindings []projectedRLSBinding
 	if rlsEnforcePushdown {
+		// Resolve strictly by document Path (falling back to Name only when Path is empty)
+		// so a storage Name can never shadow an authoritative RLS document path.
+		fieldByPath := make(map[string]TypedStorageField, len(fields))
+		ambiguousPath := make(map[string]bool)
+		for _, f := range fields {
+			key := f.Path
+			if key == "" {
+				key = f.Name
+			}
+			if key == "" {
+				continue
+			}
+			if _, exists := fieldByPath[key]; exists {
+				ambiguousPath[key] = true
+				continue
+			}
+			fieldByPath[key] = f
+		}
 		rlsBindings = make([]projectedRLSBinding, 0, len(rlsResolved.Predicates))
 		zoneCloned := false
 		filterOnlyCloned := false
 		for _, pred := range rlsResolved.Predicates {
-			f, ok := fieldByName[pred.Field]
+			if ambiguousPath[pred.Field] {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ambiguous RLS field path %q in typed storage", ErrColumnQueryPlanUnsupported, pred.Field)
+			}
+			f, ok := fieldByPath[pred.Field]
 			if !ok {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS field %q not declared in typed storage", ErrColumnQueryPlanUnsupported, pred.Field)
 			}

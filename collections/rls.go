@@ -640,7 +640,13 @@ func matchRLSPredicateSliceValue(col *ProjectedColumnSlice, rowIdx int, pred RLS
 		}
 	} else if len(col.DictOffsets) > 1 {
 		if code, ok := projectedColumnDictCodeAt(col, rowIdx); ok && code >= 0 && code+1 < len(col.DictOffsets) {
-			sv = string(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
+			start := int(col.DictOffsets[code])
+			end := int(col.DictOffsets[code+1])
+			if start >= 0 && start <= end && end <= len(col.DictArena) {
+				sv = string(col.DictArena[start:end])
+			} else {
+				return false
+			}
 		} else {
 			return false
 		}
@@ -699,6 +705,22 @@ func rlsStringSliceSubset(sub, sup []string) bool {
 	return true
 }
 
+func rlsInt64SliceSubset(sub, sup []int64) bool {
+	for _, v := range sub {
+		found := false
+		for _, w := range sup {
+			if v == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
 	if a.Column != b.Column || a.Op != b.Op || a.IsString != b.IsString || a.Negated != b.Negated || a.CaseInsensitive != b.CaseInsensitive {
 		return false
@@ -710,22 +732,7 @@ func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
 		return a.StrVal == b.StrVal
 	}
 	if a.Op == ColumnZoneOpIn {
-		if len(a.IntSet) != len(b.IntSet) {
-			return false
-		}
-		for _, v := range a.IntSet {
-			found := false
-			for _, w := range b.IntSet {
-				if v == w {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
-		}
-		return true
+		return len(a.IntSet) == len(b.IntSet) && rlsInt64SliceSubset(a.IntSet, b.IntSet) && rlsInt64SliceSubset(b.IntSet, a.IntSet)
 	}
 	return a.IntVal == b.IntVal
 }

@@ -435,11 +435,10 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 			savedSubtrees += recSaved
 		}
 		if err != nil {
-			if savedSubtrees > 0 && (errors.Is(err, ErrLeafGenerationScanIncomplete) || (ctx.Err() != nil && !errors.Is(err, context.Canceled))) {
+			var partial bool
+			err, partial = classifyLeafGenerationGCScanError(savedSubtrees, opts.scanPageBudget, err)
+			if partial {
 				outcome.stats.PartialProgress = true
-				if !errors.Is(err, ErrLeafGenerationScanIncomplete) {
-					err = makeLeafGenerationScanBudgetError(savedSubtrees, 0, opts.scanPageBudget, ctx.Err())
-				}
 			}
 			_ = snap.Close()
 			if (opts.DryRun || opts.maxStaleRetries > 0) && compactStorageOnlyStaleRootError(err) {

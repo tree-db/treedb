@@ -607,3 +607,88 @@ func TestLeafGenerationResume_PreservesContextCanceled(t *testing.T) {
 		t.Fatalf("expected wrapped context.DeadlineExceeded preserved, got %v", dlErr)
 	}
 }
+
+func TestLeafGenerationGC_DoesNotClobberNonDeadlineErrorWhenCtxExpired(t *testing.T) {
+	// Non-deadline errors must survive verbatim even when savedSubtrees > 0.
+	for _, sentinel := range []error{ErrRecoverableRootSetStale, errors.New("corrupt leaf"), context.Canceled} {
+		got, partial := classifyLeafGenerationGCScanError(5, 50, sentinel)
+		if partial {
+			t.Fatalf("error %v must not set partial=true", sentinel)
+		}
+		if !errors.Is(got, sentinel) {
+			t.Fatalf("error %v was clobbered into %v", sentinel, got)
+		}
+		if errors.Is(got, ErrLeafGenerationScanIncomplete) {
+			t.Fatalf("error %v was rewritten to ErrLeafGenerationScanIncomplete: %v", sentinel, got)
+		}
+	}
+
+	// DeadlineExceeded with saved progress wraps both sentinels and sets partial=true.
+	got, partial := classifyLeafGenerationGCScanError(5, 50, context.DeadlineExceeded)
+	if !partial || !errors.Is(got, ErrLeafGenerationScanIncomplete) || !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("DeadlineExceeded with saved progress: got=%v partial=%v", got, partial)
+	}
+
+	// LeafGenerationScanIncomplete with saved progress preserves partial=true.
+	inc := makeLeafGenerationScanBudgetError(4, 1, 50, nil)
+	got, partial = classifyLeafGenerationGCScanError(4, 50, inc)
+	if !partial || !errors.Is(got, ErrLeafGenerationScanIncomplete) {
+		t.Fatalf("ErrLeafGenerationScanIncomplete with saved progress: got=%v partial=%v", got, partial)
+	}
+}
+
+func TestLeafGenerationResumeSession_PlanCompactSliceAndByteCap(t *testing.T) {
+	p, err := pager.Open(filepath.Join(t.TempDir(), "idx-plan.db"), 4096)
+	if err != nil {
+		t.Fatalf("pager open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	if err := p.Truncate(2); err != nil {
+		t.Fatalf("p.Truncate: %v", err)
+	}
+	a := freelist.New(p, 0)
+	if err := a.EnableCOWV1(freelist.MustNewFreelistGenerationV1(1, 2, nil, nil), freelist.NewReservationLedger()); err != nil {
+		t.Fatalf("EnableCOWV1: %v", err)
+	}
+	idx := newIndexGen(1, p, a, nil)
+	db := &DB{}
+	db.idx.Store(idx)
+	s := db.leafGenerationResumeSession()
+	if !s.prepareForIndexGen(db, idx, false) {
+		t.Fatal("prepareForIndexGen failed")
+	}
+
+	// Store unsorted multi-generation totals and verify defensive copy on both store and load.
+	src := leafGenerationSubtreeStats{
+		9: {LivePages: 4, LiveBytes: 400},
+		2: {LivePages: 1, LiveBytes: 100},
+		5: {LivePages: 3, LiveBytes: 300},
+	}
+	if !s.storePlan(idx, 10, 1, src) {
+		t.Fatal("storePlan failed")
+	}
+	src[2] = leafGenerationLiveTotals{LivePages: 999, LiveBytes: 999}
+	got, ok := s.loadPlan(idx, 10)
+	if !ok {
+		t.Fatal("loadPlan miss for page 10")
+	}
+	if got[2].LivePages != 1 || got[5].LiveBytes != 300 || got[9].LivePages != 4 {
+		t.Fatalf("unexpected plan totals: %+v", got)
+	}
+	got[5] = leafGenerationLiveTotals{LivePages: 888, LiveBytes: 888}
+	gotAgain, ok := s.loadPlan(idx, 10)
+	if !ok || gotAgain[5].LivePages != 3 {
+		t.Fatalf("loadPlan returned alias instead of fresh map: %+v", gotAgain)
+	}
+
+	// Compact slice representation keeps byte accounting strictly bounded under 2 MiB / 16,384 entries.
+	for i := uint64(0); i < maxLeafGenerationResumeEntries+500; i++ {
+		_ = s.storePlan(idx, 1000+i, 2, leafGenerationSubtreeStats{
+			i%16 + 1: {LivePages: 1, LiveBytes: 128},
+		})
+	}
+	entries, totalBytes := s.stats()
+	if entries > maxLeafGenerationResumeEntries || totalBytes > maxLeafGenerationResumeBytes {
+		t.Fatalf("plan bounds violated: entries=%d bytes=%d", entries, totalBytes)
+	}
+}

@@ -820,8 +820,8 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			return nil
-		} else if errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) && !errors.Is(packErr, context.Canceled) {
-			// Bounded plan scan made partial progress into the pin-free resume
+		} else if errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) && packStats.PartialProgress && !errors.Is(packErr, context.Canceled) {
+			// Bounded plan scan made forward progress into the pin-free resume
 			// session: schedule a prompt follow-up without escalating pack
 			// timeout backoff or chaining GC onto an incomplete plan slice.
 			db.vlogGenerationLeafPackSkips.Add(1)
@@ -829,7 +829,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(true)
 			return nil
-		} else if isNonCOWLeafTimeoutError(packErr) {
+		} else if isNonCOWLeafTimeoutError(packErr) || errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) {
 			packTimedOut = true
 			streak := st.packTimeoutStreak.Add(1)
 			packBackoff = nonCOWLeafBackoffDuration(streak)

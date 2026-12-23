@@ -20,7 +20,10 @@ type LeafGenerationPackRunOnceStats struct {
 	// survives an accepted finalizer error; Ran retains its successful-run meaning.
 	Transition LeafGenerationPackTransition
 	Ran        bool
-	SkipReason string
+	// PartialProgress reports that a bounded planning slice saved forward
+	// subtree cursor progress before returning ErrLeafGenerationScanIncomplete.
+	PartialProgress bool
+	SkipReason      string
 }
 
 // LeafGenerationPackRunOnce computes the current plan, applies bounded
@@ -74,6 +77,10 @@ func (db *DB) leafGenerationPackRunOnceWithOwnerAndTryLock(ctx context.Context, 
 	var stats LeafGenerationPackRunOnceStats
 	plan, err := db.leafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts), owner)
 	if err != nil {
+		var incErr leafGenerationScanIncompleteError
+		if errors.As(err, &incErr) && incErr.saved > 0 {
+			stats.PartialProgress = true
+		}
 		return stats, err
 	}
 	stats.Plan = plan

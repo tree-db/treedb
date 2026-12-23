@@ -1424,25 +1424,44 @@ func TestNonCOWLeafMaintenance_PartialSliceContinuesWithoutBackoff(t *testing.T)
 			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load(), st.gcResumePending.Load())
 	}
 
-	// Case 3: Pack returning ErrLeafGenerationScanIncomplete must NOT escalate
-	// packTimeoutStreak or packBackoffUntilNS.
+	// Case 3a: Pack returning ErrLeafGenerationScanIncomplete with PartialProgress=true
+	// must NOT escalate packTimeoutStreak or packBackoffUntilNS.
 	st.gcTimeoutStreak.Store(0)
 	st.gcBackoffUntilNS.Store(0)
 	st.lastGCAttemptNS.Store(later.UnixNano())
 	stub.mu.Lock()
 	stub.gcErr = nil
 	stub.gcResp = backenddb.LeafGenerationGCStats{}
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{PartialProgress: true}
 	stub.packErr = fmt.Errorf("plan slice yielded: %w", backenddb.ErrLeafGenerationScanIncomplete)
 	stub.mu.Unlock()
 	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(later, false); !ran {
-		t.Fatal("expected pack slice to run")
+		t.Fatal("expected partial pack slice to run")
 	}
 	if st.packTimeoutStreak.Load() != 0 || st.packBackoffUntilNS.Load() != 0 {
-		t.Fatalf("incomplete pack escalated backoff: streak=%d backoff=%d",
+		t.Fatalf("partial incomplete pack escalated backoff: streak=%d backoff=%d",
 			st.packTimeoutStreak.Load(), st.packBackoffUntilNS.Load())
 	}
 	if !st.lastPackFastRetry.Load() || st.lastPackErrored.Load() {
-		t.Fatalf("expected incomplete pack to mark fastRetry=true errored=false, got fastRetry=%v errored=%v",
+		t.Fatalf("expected partial incomplete pack to mark fastRetry=true errored=false, got fastRetry=%v errored=%v",
 			st.lastPackFastRetry.Load(), st.lastPackErrored.Load())
+	}
+
+	// Case 3b: Pack returning ErrLeafGenerationScanIncomplete with PartialProgress=false
+	// MUST escalate pack backoff so a stuck budget cannot retry every 3s forever.
+	evenLater := later.Add(nonCOWLeafPackInterval + time.Second)
+	stub.mu.Lock()
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{PartialProgress: false}
+	stub.packErr = backenddb.ErrLeafGenerationScanIncomplete
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(evenLater, false); !ran {
+		t.Fatal("expected zero-progress incomplete pack slice attempt to run")
+	}
+	if st.packTimeoutStreak.Load() == 0 || st.packBackoffUntilNS.Load() == 0 {
+		t.Fatalf("expected backoff on zero-progress incomplete pack: streak=%d backoff=%d",
+			st.packTimeoutStreak.Load(), st.packBackoffUntilNS.Load())
+	}
+	if st.lastPackFastRetry.Load() {
+		t.Fatal("zero-progress incomplete pack must not set lastPackFastRetry=true")
 	}
 }

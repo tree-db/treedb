@@ -1,10 +1,10 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -21,7 +21,7 @@ const (
 
 	leafGenerationResumeGCOverheadBytes   = 80
 	leafGenerationResumePlanOverheadBytes = 96
-	leafGenerationResumePlanItemBytes     = 48
+	leafGenerationResumePlanItemBytes     = 24 // unsafe.Sizeof(leafGenerationResumePlanItem{})
 )
 
 // ErrLeafGenerationScanIncomplete indicates a bounded LeafGenerationGC or
@@ -37,10 +37,16 @@ type leafGenerationResumeGCEntry struct {
 	depth   uint8
 }
 
+type leafGenerationResumePlanItem struct {
+	genID     uint64
+	livePages int
+	liveBytes int64
+}
+
 type leafGenerationResumePlanEntry struct {
-	totals leafGenerationSubtreeStats
-	bytes  int64
-	depth  uint8
+	items []leafGenerationResumePlanItem
+	bytes int64
+	depth uint8
 }
 
 // leafGenerationResumeSession holds bounded, pin-free, reallocation-safe
@@ -311,15 +317,45 @@ func (s *leafGenerationResumeSession) loadPlan(idx *indexGen, pageID uint64) (le
 	if !ok {
 		return nil, false
 	}
-	return entry.totals, true
+	if len(entry.items) == 0 {
+		return nil, true
+	}
+	totals := make(leafGenerationSubtreeStats, len(entry.items))
+	for _, item := range entry.items {
+		totals[item.genID] = leafGenerationLiveTotals{
+			LivePages: item.livePages,
+			LiveBytes: item.liveBytes,
+		}
+	}
+	return totals, true
+}
+
+func canonicalizeResumePlanItems(totals leafGenerationSubtreeStats) []leafGenerationResumePlanItem {
+	if len(totals) == 0 {
+		return nil
+	}
+	items := make([]leafGenerationResumePlanItem, 0, len(totals))
+	for genID, t := range totals {
+		items = append(items, leafGenerationResumePlanItem{
+			genID:     genID,
+			livePages: t.LivePages,
+			liveBytes: t.LiveBytes,
+		})
+	}
+	if len(items) > 1 {
+		slices.SortFunc(items, func(a, b leafGenerationResumePlanItem) int {
+			return cmp.Compare(a.genID, b.genID)
+		})
+	}
+	return slices.Clip(items)
 }
 
 func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
-	cloned := maps.Clone(totals)
-	entryBytes := int64(leafGenerationResumePlanOverheadBytes) + int64(len(cloned))*leafGenerationResumePlanItemBytes
+	items := canonicalizeResumePlanItems(totals)
+	entryBytes := int64(leafGenerationResumePlanOverheadBytes) + int64(len(items))*leafGenerationResumePlanItemBytes
 	if entryBytes > maxLeafGenerationResumeBytes/4 {
 		return false
 	}
@@ -341,7 +377,7 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 		s.countByDepth[prev.depth]--
 		s.countByDepth[d]++
 		s.totalBytes = newTotalBytes
-		s.plan[pageID] = leafGenerationResumePlanEntry{totals: cloned, bytes: entryBytes, depth: d}
+		s.plan[pageID] = leafGenerationResumePlanEntry{items: items, bytes: entryBytes, depth: d}
 		return false
 	}
 	for s.totalEntries >= maxLeafGenerationResumeEntries || s.totalBytes+entryBytes > maxLeafGenerationResumeBytes {
@@ -349,7 +385,7 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 			return false
 		}
 	}
-	s.plan[pageID] = leafGenerationResumePlanEntry{totals: cloned, bytes: entryBytes, depth: d}
+	s.plan[pageID] = leafGenerationResumePlanEntry{items: items, bytes: entryBytes, depth: d}
 	s.totalEntries++
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
@@ -425,6 +461,16 @@ func (e leafGenerationScanIncompleteError) Unwrap() error {
 
 func (e leafGenerationScanIncompleteError) Is(target error) bool {
 	return target == ErrLeafGenerationScanIncomplete
+}
+
+func classifyLeafGenerationGCScanError(savedSubtrees int, pageBudget int, err error) (error, bool) {
+	if savedSubtrees > 0 && (errors.Is(err, ErrLeafGenerationScanIncomplete) || (errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled))) {
+		if !errors.Is(err, ErrLeafGenerationScanIncomplete) {
+			return makeLeafGenerationScanBudgetError(savedSubtrees, 0, pageBudget, context.DeadlineExceeded), true
+		}
+		return err, true
+	}
+	return err, false
 }
 
 func makeLeafGenerationScanBudgetError(saved int, hits uint64, pageBudget int, cause error) error {

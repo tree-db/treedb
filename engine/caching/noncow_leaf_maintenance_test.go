@@ -1347,3 +1347,102 @@ func TestNonCOWLeafGC_SkipsCleanlyWhileBackendMaintenanceLockHeld(t *testing.T) 
 		t.Fatalf("busy prune escalated state: streak=%d notified=%d", st.gcTimeoutStreak.Load(), notified.Load())
 	}
 }
+
+func TestNonCOWLeafMaintenance_PartialSliceContinuesWithoutBackoff(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envDisableVlogGenerationGC); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	var notified atomic.Int32
+	db.notifyError = func(error) { notified.Add(1) }
+	st := db.ensureNonCOWLeafMaintenanceState()
+	now := time.Now()
+	forceVlogMaintenanceIdle(db)
+
+	// Case 1: ErrLeafGenerationScanIncomplete with PartialProgress=true must
+	// clear timeout streak/backoff/errors and allow prompt follow-up without
+	// waiting nonCOWLeafGCMinInterval (30s).
+	stub.mu.Lock()
+	stub.gcResp = backenddb.LeafGenerationGCStats{PartialProgress: true}
+	stub.gcErr = fmt.Errorf("slice yielded: %w", backenddb.ErrLeafGenerationScanIncomplete)
+	stub.gcCalls = 0
+	stub.mu.Unlock()
+	prevGCErrors := db.vlogGenerationLeafGCErrors.Load()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); !ran {
+		t.Fatal("expected partial GC slice to run")
+	}
+	if st.gcTimeoutStreak.Load() != 0 || st.gcBackoffUntilNS.Load() != 0 || st.gcSoftCooldownUntilNS.Load() != 0 {
+		t.Fatalf("partial slice escalated backoff: streak=%d backoff=%d soft=%d",
+			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load(), st.gcSoftCooldownUntilNS.Load())
+	}
+	if !st.gcResumePending.Load() {
+		t.Fatal("expected gcResumePending=true after partial forward progress")
+	}
+	if notified.Load() != 0 || db.vlogGenerationLeafGCErrors.Load() != prevGCErrors {
+		t.Fatalf("partial slice incremented error counters: notified=%d gcErrors=%d->%d",
+			notified.Load(), prevGCErrors, db.vlogGenerationLeafGCErrors.Load())
+	}
+
+	// Same timestamp `now`: follow-up slice must NOT be blocked by the 30s min interval.
+	stub.mu.Lock()
+	stub.gcResp = backenddb.LeafGenerationGCStats{GenerationsDeleted: 1, FilesDeleted: 1}
+	stub.gcErr = nil
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); !ran {
+		t.Fatal("expected prompt follow-up GC slice to bypass 30s min interval")
+	}
+	stub.mu.Lock()
+	calls := stub.gcCalls
+	stub.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("gcCalls=%d want 2 after prompt follow-up", calls)
+	}
+	if st.gcResumePending.Load() {
+		t.Fatal("expected gcResumePending cleared after completed GC slice")
+	}
+	// Now that the scan completed, the normal 30s min interval applies again.
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); ran {
+		t.Fatal("expected completed GC slice to restore 30s min interval")
+	}
+
+	// Case 2: ErrLeafGenerationScanIncomplete with PartialProgress=false must
+	// escalate backoff so a stuck budget cannot spin hot.
+	stub.mu.Lock()
+	stub.gcResp = backenddb.LeafGenerationGCStats{PartialProgress: false}
+	stub.gcErr = backenddb.ErrLeafGenerationScanIncomplete
+	stub.mu.Unlock()
+	later := now.Add(nonCOWLeafGCMinInterval + time.Second)
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(later, true); !ran {
+		t.Fatal("expected stuck incomplete GC slice attempt to run")
+	}
+	if st.gcTimeoutStreak.Load() == 0 || st.gcBackoffUntilNS.Load() == 0 || st.gcResumePending.Load() {
+		t.Fatalf("expected backoff on zero-progress incomplete GC: streak=%d backoff=%d pending=%v",
+			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load(), st.gcResumePending.Load())
+	}
+
+	// Case 3: Pack returning ErrLeafGenerationScanIncomplete must NOT escalate
+	// packTimeoutStreak or packBackoffUntilNS.
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(later.UnixNano())
+	stub.mu.Lock()
+	stub.gcErr = nil
+	stub.gcResp = backenddb.LeafGenerationGCStats{}
+	stub.packErr = fmt.Errorf("plan slice yielded: %w", backenddb.ErrLeafGenerationScanIncomplete)
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(later, false); !ran {
+		t.Fatal("expected pack slice to run")
+	}
+	if st.packTimeoutStreak.Load() != 0 || st.packBackoffUntilNS.Load() != 0 {
+		t.Fatalf("incomplete pack escalated backoff: streak=%d backoff=%d",
+			st.packTimeoutStreak.Load(), st.packBackoffUntilNS.Load())
+	}
+	if !st.lastPackFastRetry.Load() || st.lastPackErrored.Load() {
+		t.Fatalf("expected incomplete pack to mark fastRetry=true errored=false, got fastRetry=%v errored=%v",
+			st.lastPackFastRetry.Load(), st.lastPackErrored.Load())
+	}
+}

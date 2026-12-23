@@ -706,6 +706,26 @@ func TestLeafGenerationGC_FallbackWhenCreatedSnapshotFails(t *testing.T) {
 	}
 }
 
+type singleSegmentLegacyLeafLog struct {
+	LeafPageLog
+	path   string
+	fileID uint32
+}
+
+func (l *singleSegmentLegacyLeafLog) CurrentValueLogSegment() (string, uint32, bool) {
+	return l.path, l.fileID, l.fileID != 0
+}
+
+func TestLeafPageLogReportsCurrentSegments_RejectsLegacySingleSegment(t *testing.T) {
+	legacy := &singleSegmentLegacyLeafLog{path: "legacy.log", fileID: 42}
+	if leafPageLogReportsCurrentSegments(legacy) {
+		t.Fatalf("expected legacy single-segment reporter not to qualify as complete current inventory")
+	}
+	if _, canFilter := leafPageLogCanFilterSealedDetach(legacy); canFilter {
+		t.Fatalf("expected legacy single-segment reporter not to allow filtered detach")
+	}
+}
+
 func mustCountSealedFromManifest(database *DB) int {
 	database.mu.RLock()
 	defer database.mu.RUnlock()

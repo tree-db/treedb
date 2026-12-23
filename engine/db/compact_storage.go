@@ -2192,10 +2192,7 @@ func leafPageLogReportsCurrentSegments(log LeafPageLog) bool {
 		}
 		return sawLane
 	}
-	if _, ok := log.(LeafPageLogCurrentSegmentProvider); ok {
-		return true
-	}
-	_, ok := log.(leafPageLogCurrentSegmentProvider)
+	_, ok := log.(LeafPageLogCurrentSegmentProvider)
 	return ok
 }
 

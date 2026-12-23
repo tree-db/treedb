@@ -895,6 +895,14 @@ func TestNativeRootValueLogAppend_SmallBatchUsesSingleLane(t *testing.T) {
 	if _, err := appender.AppendValuesWithMaxWorkers(smallVals, 4); err != nil {
 		t.Fatalf("AppendValuesWithMaxWorkers(small): %v", err)
 	}
+	// Legacy selectors that would otherwise pick a non-zero lane must still stay on lane 0.
+	if _, err := appender.appendRecords([]valuelog.Record{{RID: 2, Value: bytes.Repeat([]byte("s"), 1024)}}); err != nil {
+		t.Fatalf("appendRecords(small RID=2): %v", err)
+	}
+	appender.nextLaneRR.Store(1)
+	if _, err := appender.AppendValuesWithMaxWorkers(smallVals, 1); err != nil {
+		t.Fatalf("AppendValuesWithMaxWorkers(small maxWorkers=1 nextLaneRR=1): %v", err)
+	}
 	openedAfterSmall := 0
 	for i, l := range lanes {
 		l.vlogMu.Lock()

@@ -158,8 +158,9 @@ func BenchmarkW7BBoundedWorkerAppender(b *testing.B) {
 
 	appender := &cachingValueLogAppender{db: db, lane: &db.lanes[0]}
 	values := make([][]byte, 64)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, 1024)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, perVal)
 	}
 
 	for _, maxWorkers := range []int{1, 2, 4} {

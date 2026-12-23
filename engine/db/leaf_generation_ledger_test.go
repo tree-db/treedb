@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -621,6 +622,131 @@ func TestLeafGenerationLedger_SeedDoesNotOverwriteNewerValidState(t *testing.T) 
 		t.Fatalf("equal seed overwrote valid ledger: totals=%+v staged=%+v", l.totals, l.staged)
 	}
 	l.mu.RUnlock()
+}
+
+func TestLeafGenerationLedger_SharedFileIDFailsClosed(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := leafGenerationLedgerBasis{
+		commitSeq:                  10,
+		userRootPageID:             1,
+		systemRootPageID:           2,
+		leafGenerationStateVersion: 1,
+		manifestRevision:           1,
+		incarnation:                inc,
+	}
+	// Two sealed generations share raw fileID 77 (scalar FileToGeneration would
+	// drop the secondary membership). lookupGCLiveAndRecoverable must fail closed.
+	sharedManifest := &leafGenerationManifest{
+		Version:             leafGenerationManifestVersion,
+		CurrentGenerationID: 3,
+		NextGenerationID:    4,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateSealed, FileIDs: []uint32{77}},
+			{GenerationID: 2, State: leafGenerationStateSealed, FileIDs: []uint32{77}},
+			{GenerationID: 3, State: leafGenerationStateWritable, FileIDs: []uint32{88}},
+		},
+	}
+	sharedView := newLeafGenerationView(sharedManifest)
+	l := newLeafGenerationLedger()
+	l.seed(basis, map[uint64]leafGenerationLiveTotals{
+		2: {LivePages: 1, LiveBytes: 4096},
+	})
+	if _, _, ok := l.lookupGCLiveAndRecoverable(nil, basis, sharedView, 10, true, true); ok {
+		t.Fatal("expected lookupGCLiveAndRecoverable to fail closed when two sealed generations share a fileID")
+	}
+
+	// End-to-end DB GC must retain BOTH sealed generations sharing the live fileID.
+	dir := t.TempDir()
+	db, leafLog := openLeafLedgerTestDB(t, dir)
+	defer closeNoErr(t, leafLog)
+	defer closeNoErr(t, db)
+	writeLeafGenerationKeys(t, db, "shared", 128, 's')
+	sharedPath, sharedFileID := currentLeafSegmentOrFatal(t, leafLog)
+	sharedRawID := page.ValueLogSegmentID(sharedFileID)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "other", 32, 'o')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := db.refreshDurableRootFallback(); err != nil {
+		t.Fatalf("refreshDurableRootFallback: %v", err)
+	}
+	db.mu.Lock()
+	cloned := db.leafGenerationManifest.clone()
+	// Add a duplicate sealed generation sharing sharedRawID.
+	dupID := cloned.NextGenerationID
+	cloned.NextGenerationID++
+	cloned.Generations = append(cloned.Generations, leafGenerationRecord{
+		GenerationID: dupID,
+		State:        leafGenerationStateSealed,
+		FileIDs:      []uint32{sharedRawID},
+	})
+	db.setLeafGenerationManifestLocked(cloned)
+	db.mu.Unlock()
+	if err := db.publishLeafGenerationState(false); err != nil {
+		t.Fatalf("publishLeafGenerationState: %v", err)
+	}
+	// Seed ledger so GC would take the warm path unless shared-fileID guard triggers.
+	assertPlanMatchesFreshScan(t, db, "shared-file-plan", 1)
+	stats, err := db.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationGC with shared fileID: %v", err)
+	}
+	if stats.GenerationsEligible != 0 {
+		t.Fatalf("expected 0 eligible generations when sealed generations share live fileID %d, got %+v", sharedRawID, stats)
+	}
+	if _, err := os.Stat(sharedPath); err != nil {
+		t.Fatalf("shared file %s missing: %v", sharedPath, err)
+	}
+}
+
+func TestLeafGenerationGC_WarmLedgerProtectedRootsHonorsScanBudget(t *testing.T) {
+	dir := t.TempDir()
+	db, leafLog := openLeafLedgerTestDB(t, dir)
+	defer closeNoErr(t, leafLog)
+	defer closeNoErr(t, db)
+
+	writeLeafGenerationKeys(t, db, "base", 64, 'b')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf protected: %v", err)
+	}
+	// Create two distinct detached protected roots (plus a multi-page tree) so
+	// scanning them requires >1 internal page read against scanPageBudget=1.
+	kvs1 := make([]any, 0, 512*2)
+	kvs2 := make([]any, 0, 512*2)
+	for i := 0; i < 512; i++ {
+		kvs1 = append(kvs1, fmt.Sprintf("prot1-%04d", i), fmt.Sprintf("val-%04d-%0128d", i, i))
+		kvs2 = append(kvs2, fmt.Sprintf("prot2-%04d", i), fmt.Sprintf("val-%04d-%0128d", i, i))
+	}
+	protRoot1, err := db.PublishOrderedRootIterator(0, mustFrozenRawMemtable(t, kvs1...).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator 1: %v", err)
+	}
+	protRoot2, err := db.PublishOrderedRootIterator(0, mustFrozenRawMemtable(t, kvs2...).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator 2: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := db.refreshDurableRootFallback(); err != nil {
+		t.Fatalf("refreshDurableRootFallback: %v", err)
+	}
+	// Warm the ledger for the committed root.
+	assertPlanMatchesFreshScan(t, db, "warm-before-budgeted-protected-gc", 1)
+
+	// Budget of 1 page must interrupt the protected-root scan even though the
+	// committed tree resolves from the warm ledger.
+	_, err = db.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
+		DryRun:           true,
+		ProtectedRootIDs: []uint64{protRoot1, protRoot2},
+		scanPageBudget:   1,
+	})
+	if !errors.Is(err, ErrLeafGenerationScanIncomplete) {
+		t.Fatalf("expected ErrLeafGenerationScanIncomplete for budgeted protected-root scan on warm ledger, got %v", err)
+	}
 }
 
 func TestLeafGenerationLedger_ClearsGroupedCacheOnInvalidateAndSeed(t *testing.T) {

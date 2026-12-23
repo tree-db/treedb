@@ -365,6 +365,41 @@ func (l *leafGenerationLedger) lookupPlanTotals(db *DB, basis leafGenerationLedg
 	}, true
 }
 
+func leafGenerationViewHasSharedFileID(view *leafGenerationView) bool {
+	if view == nil {
+		return false
+	}
+	seen := make(map[uint32]uint64, len(view.FileToGeneration))
+	for genID, gen := range view.Generations {
+		for _, fid := range gen.FileIDs {
+			if fid == 0 {
+				continue
+			}
+			if prev, exists := seen[fid]; exists && prev != genID {
+				return true
+			}
+			seen[fid] = genID
+		}
+	}
+	if view.sourceManifest != nil {
+		for _, gen := range view.sourceManifest.Generations {
+			if gen.State == leafGenerationStateDeleted {
+				continue
+			}
+			for _, fid := range gen.FileIDs {
+				if fid == 0 {
+					continue
+				}
+				if prev, exists := seen[fid]; exists && prev != gen.GenerationID {
+					return true
+				}
+				seen[fid] = gen.GenerationID
+			}
+		}
+	}
+	return false
+}
+
 func (l *leafGenerationLedger) lookupGCLiveAndRecoverable(
 	db *DB,
 	basis leafGenerationLedgerBasis,
@@ -373,7 +408,7 @@ func (l *leafGenerationLedger) lookupGCLiveAndRecoverable(
 	allMatchVisible bool,
 	dryRun bool,
 ) (live map[uint64]struct{}, recoverable map[uint64]struct{}, ok bool) {
-	if l == nil || l.disabled.Load() || view == nil {
+	if l == nil || l.disabled.Load() || view == nil || leafGenerationViewHasSharedFileID(view) {
 		return nil, nil, false
 	}
 	l.ensureLoaded(db, basis)
@@ -687,6 +722,12 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		l.basis = nextBasis
 		l.dirty = true
 		l.version++
+		return
+	}
+	// Fail closed if any active fileID is shared across multiple generations:
+	// scalar FileToGeneration cannot represent secondary memberships safely.
+	if leafGenerationViewHasSharedFileID(state.LeafGenerations) || leafGenerationViewHasSharedFileID(post.oldState.LeafGenerations) {
+		l.resetInvalidLocked()
 		return
 	}
 	// Fail closed on unenumerated whole-root drops, cold root replacements,
@@ -1091,9 +1132,11 @@ func (db *DB) collectProtectedOnlyLeafGenerationIDs(
 	ctx context.Context,
 	snap *Snapshot,
 	protectedRootIDs, protectedSystemRootIDs []uint64,
-) (map[uint64]struct{}, error) {
+	session *leafGenerationResumeSession,
+	pageBudget int,
+) (map[uint64]struct{}, int, error) {
 	if snap == nil || snap.state == nil || snap.state.LeafGenerations == nil || snap.idx == nil || snap.idx.pager == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 	seen := make(map[uint64]struct{}, len(protectedRootIDs)+len(protectedSystemRootIDs))
 	seenSys := make(map[uint64]struct{}, len(protectedSystemRootIDs))
@@ -1122,24 +1165,27 @@ func (db *DB) collectProtectedOnlyLeafGenerationIDs(
 		addRoot(sysID)
 		expanded, err := collectMaintenanceRootsForSystemRootWithContext(ctx, snap.idx.pager, &snap.reader, sysID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, mroot := range expanded {
 			addRoot(mroot.rootID)
 		}
 	}
 	if len(explicit) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	scan, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
 		Collectors:              maintenanceReachabilityLeafFileIDs,
 		ExplicitRootIDs:         explicit,
 		DisableLeafSubtreeCache: true,
+		resumeSession:           session,
+		resumePageBudget:        pageBudget,
 	})
 	if err != nil {
-		return nil, err
+		return nil, scan.resumeStored, err
 	}
-	return mapLeafFileIDsToGenerations(snap.state.LeafGenerations, scan.leafFileIDs)
+	live, err := mapLeafFileIDsToGenerations(snap.state.LeafGenerations, scan.leafFileIDs)
+	return live, scan.resumeStored, err
 }
 
 func mapLeafFileIDsToGenerations(view *leafGenerationView, leafFileIDs map[uint32]struct{}) (map[uint64]struct{}, error) {

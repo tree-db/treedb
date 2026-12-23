@@ -439,8 +439,14 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 			recoverableLive = rec
 			ledgerFastPath = true
 			if hasProtectedRoots {
-				protLive, protErr := db.collectProtectedOnlyLeafGenerationIDs(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+				session := db.leafGenerationResumeSession()
+				protLive, protSaved, protErr := db.collectProtectedOnlyLeafGenerationIDs(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, session, opts.scanPageBudget)
 				if protErr != nil {
+					var partial bool
+					protErr, partial = classifyLeafGenerationGCScanError(protSaved, opts.scanPageBudget, protErr)
+					if partial {
+						outcome.stats.PartialProgress = true
+					}
 					_ = snap.Close()
 					return outcome, false, protErr
 				}

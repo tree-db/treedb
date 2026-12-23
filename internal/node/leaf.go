@@ -898,6 +898,104 @@ func (n *Node) GetLeafValueViewWithRevision(index uint16) (val []byte, valPtr pa
 	return val, valPtr, flags, revision, err
 }
 
+// ForEachLeafValuePtr visits every non-tombstone FlagPointer value pointer in a
+// leaf node without slicing inline values or re-validating columnar metadata
+// per entry. On non-columnar layouts it falls back to GetLeafValueView.
+func (n *Node) ForEachLeafValuePtr(fn func(page.ValuePtr) error) error {
+	if n.Type() != page.PageTypeLeaf {
+		return ErrInvalidType
+	}
+	count := n.Count()
+	if count == 0 {
+		return nil
+	}
+	if n.leafColumnar() {
+		var (
+			data        = n.data
+			flagsCol    []byte
+			valDirStart int
+			headerEnd   int
+			keysStart   int
+			isColumnar  bool
+		)
+		if n.leafPrefixCompressed() && n.leafPrefixV2() {
+			if err := n.leafColumnarPrefixV2EnsureMeta(); err != nil {
+				return err
+			}
+			flagsCol = data[n.leafColPrefixFlagsStart : n.leafColPrefixFlagsStart+int(count)]
+			valDirStart = n.leafColPrefixValDirStart
+			headerEnd = n.leafColPrefixHeaderEnd
+			keysStart = n.leafColPrefixKeysBlobBase
+			isColumnar = true
+		} else if n.leafColumnarV2() && !n.leafPrefixCompressed() {
+			keyDirStart, vDirStart, flagsStart, _, hdrEnd := n.leafColumnarV2MetaOffsets(count)
+			if hdrEnd > len(data) || keyDirStart+2 > len(data) {
+				return ErrCorruptedNode
+			}
+			kStart := int(getUint16At(data, keyDirStart))
+			if kStart < hdrEnd || kStart > len(data) {
+				return ErrCorruptedNode
+			}
+			flagsCol = data[flagsStart : flagsStart+int(count)]
+			valDirStart = vDirStart
+			headerEnd = hdrEnd
+			keysStart = kStart
+			isColumnar = true
+		}
+		if isColumnar {
+			packed := n.leafPackedValuePtr()
+			valPtrSize := page.ValuePtrSize
+			if packed {
+				valPtrSize = page.PackedValuePtrSize
+			}
+			lastIdx := int(count) - 1
+			for i, flags := range flagsCol {
+				if flags&(FlagPointer|FlagTombstone) != FlagPointer {
+					continue
+				}
+				valOff := valDirStart + i*2
+				if valOff+2 > len(data) {
+					return ErrCorruptedNode
+				}
+				valStart := int(getUint16At(data, valOff))
+				valEnd := keysStart
+				if i < lastIdx {
+					if valOff+4 > len(data) {
+						return ErrCorruptedNode
+					}
+					valEnd = int(getUint16At(data, valOff+2))
+				}
+				if valStart < headerEnd || valEnd < valStart || valEnd > keysStart || valEnd-valStart != valPtrSize || valStart+valPtrSize > len(data) {
+					return ErrCorruptedNode
+				}
+				var ptr page.ValuePtr
+				if packed {
+					ptr = page.DecodePackedValuePtr(data[valStart : valStart+valPtrSize])
+				} else {
+					ptr = page.DecodeValuePtr(data[valStart : valStart+valPtrSize])
+				}
+				if err := fn(ptr); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	for i := uint16(0); i < count; i++ {
+		_, ptr, flags, err := n.GetLeafValueView(i)
+		if err != nil {
+			return err
+		}
+		if flags&(FlagPointer|FlagTombstone) != FlagPointer {
+			continue
+		}
+		if err := fn(ptr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // UpdateLeafValuePtr updates the ValuePtr bytes for the entry at index if the
 // entry is a pointer and currently matches oldPtr. It updates the page checksum
 // on success.

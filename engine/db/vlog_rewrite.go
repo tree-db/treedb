@@ -1713,7 +1713,12 @@ func evaluateReaderAtRewriteCompetitionWithOptions(
 	}
 	for _, extra := range extraCodecs {
 		id := compresspolicy.CandidateID{Codec: extra, ZSTDLevel: targetLevel}
-		if compresspolicy.IsCandidateLegalForStream(intent, stream, id, 0, false) != compresspolicy.CandidateExcludeNone {
+		// Defer ByteSplit4 alignment filtering until probe.AvgRecordBytes is known.
+		probeCheckBytes := int64(0)
+		if extra == valuelog.BlockCodecZSTDByteSplit4 {
+			probeCheckBytes = 4
+		}
+		if compresspolicy.IsCandidateLegalForStream(intent, stream, id, probeCheckBytes, false) != compresspolicy.CandidateExcludeNone {
 			continue
 		}
 		level := compresspolicy.ZSTDLevelFastest
@@ -1832,18 +1837,32 @@ func evaluateReaderAtRewriteCompetitionWithOptions(
 		if meta.hasDict && amortized <= 0 {
 			amortized = amortizedDictBytesForSample(len(probeCands[i].Dict), probe.RawBytes, cohortBytes)
 		}
+		encNs := cr.EncodeNs
+		decNs := cr.DecodeNs
+		// When ProbeSegmentWithOptionsContext reuses on-disk sizes (e.g. all-MinLZ
+		// source frames) without timing, fill calibrated priors so the baseline and
+		// incumbent are not dropped by validateCandidateObservationIntrinsic.
+		if !meta.id.IsRaw() && cr.StoredBytes > 0 && probe.RawBytes > 0 && (encNs <= 0 || decNs <= 0) {
+			priorEncKiB, priorDecKiB := cal.EffectiveCosts(meta.id, probe.RawBytes)
+			if encNs <= 0 && priorEncKiB > 0 {
+				encNs = int64(math.Ceil(float64(probe.RawBytes) * priorEncKiB / 1024.0))
+			}
+			if decNs <= 0 && priorDecKiB > 0 {
+				decNs = int64(math.Ceil(float64(probe.RawBytes) * priorDecKiB / 1024.0))
+			}
+		}
 		isInc := meta.id.IsRaw() && probe.CurrentCodec == valuelog.BlockCodecNone && !mixedRawIncumbent
 		if !meta.id.IsDict && meta.id.Codec == probe.CurrentCodec {
-			incEncNs = cr.EncodeNs
-			incDecNs = cr.DecodeNs
+			incEncNs = encNs
+			incDecNs = decNs
 		}
 		obs := compresspolicy.CandidateObservation{
 			ID:                 meta.id,
 			RawBytes:           probe.RawBytes,
 			StoredPayloadBytes: cr.StoredBytes,
 			AmortizedDictBytes: amortized,
-			EncodeNs:           cr.EncodeNs,
-			DecodeNs:           cr.DecodeNs,
+			EncodeNs:           encNs,
+			DecodeNs:           decNs,
 			SampleCount:        uint64(probe.SampledFrames),
 			DictAvailable:      meta.hasDict,
 			IsIncumbent:        isInc,

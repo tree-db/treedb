@@ -1786,6 +1786,20 @@ func TestCompactStorageFull_CommandWALDurable_SealsAndRepacksFastLeafToZSTD(t *t
 				}
 			}
 
+			// Reopen with explicit CompressionGoalStorageDense (#1103) so
+			// CompactStorageFull promotes fast-decode leaf_vlog frames to ZSTD.
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close before dense CompactStorageFull: %v", err)
+			}
+			closed = true
+			denseOpts := opts
+			denseOpts.ValueLog.CompressionGoal = treedb.CompressionGoalStorageDense
+			db, err = treedb.Open(denseOpts)
+			if err != nil {
+				t.Fatalf("Reopen(storage_dense): %v", err)
+			}
+			closed = false
+
 			stats, err := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
 				Mode: treedb.CompactStorageFull,
 			})

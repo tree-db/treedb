@@ -108,14 +108,18 @@ func TestCompressPolicyParity_DBTargetCodecIsZSTD(t *testing.T) {
 							valueLogAutoPolicy:         ap,
 							valueLogGenerationPolicy:   gp,
 						}
-						want := compresspolicy.TargetCodecIsZSTD(d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
-						if got := d.leafGenerationPackTargetCodecIsZSTD(); got != want {
+						valIntent := d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+						leafIntent := valIntent
+						leafIntent.Stream = compresspolicy.StreamLeafVLog
+						wantVal := compresspolicy.TargetCodecIsZSTD(valIntent)
+						wantLeaf := compresspolicy.TargetCodecIsZSTD(leafIntent)
+						if got := d.leafGenerationPackTargetCodecIsZSTD(); got != wantLeaf {
 							t.Fatalf("goal=%s mode=%d codec=%d ap=%d gp=%d: leafGenerationPackTargetCodecIsZSTD=%t want %t",
-								goal, mode, codec, ap, gp, got, want)
+								goal, mode, codec, ap, gp, got, wantLeaf)
 						}
-						if got := d.valueLogRewriteTargetCodecIsZSTD(); got != want {
+						if got := d.valueLogRewriteTargetCodecIsZSTD(); got != wantVal {
 							t.Fatalf("goal=%s mode=%d codec=%d ap=%d gp=%d: valueLogRewriteTargetCodecIsZSTD=%t want %t",
-								goal, mode, codec, ap, gp, got, want)
+								goal, mode, codec, ap, gp, got, wantVal)
 						}
 					}
 				}

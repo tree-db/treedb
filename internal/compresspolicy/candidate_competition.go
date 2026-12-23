@@ -560,6 +560,15 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	if !dec.Enabled {
 		return CandidateExcludePolicyDisallows
 	}
+	if stream == StreamLeafVLog && isLeafVLogFastAuto(intent) {
+		if id.IsDict || IsZSTDCodec(id.Codec) {
+			return CandidateExcludePolicyDisallows
+		}
+		if id.Codec != dec.Codec {
+			return CandidateExcludePolicyDisallows
+		}
+		return CandidateExcludeNone
+	}
 	// Explicit GoalAuto + ModeDefault/ModeAuto + concrete BlockCodec pin:
 	// restrict both dictionary and non-dictionary candidates to the configured
 	// codec family while preserving hot-tier downgrades.

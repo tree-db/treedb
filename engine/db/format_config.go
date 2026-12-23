@@ -60,10 +60,11 @@ type FormatConfig struct {
 	IndexInternalBaseDelta    bool `json:"index_internal_base_delta"`
 	IndexAdaptiveLeafEncoding bool `json:"index_adaptive_leaf_encoding"`
 
-	ValueLogCompression string `json:"vlog_compression"`
-	ValueLogBlockCodec  string `json:"vlog_block_codec"`
-	ValueLogAutoPolicy  string `json:"vlog_auto_policy"`
-	AllowOuterLeafZSTD  bool   `json:"allow_outer_leaf_zstd,omitempty"`
+	ValueLogCompression        string `json:"vlog_compression"`
+	ValueLogBlockCodec         string `json:"vlog_block_codec"`
+	ValueLogAutoPolicy         string `json:"vlog_auto_policy"`
+	AllowOuterLeafZSTD         bool   `json:"allow_outer_leaf_zstd,omitempty"`
+	ValueLogBlockCodecExplicit bool   `json:"vlog_block_codec_explicit,omitempty"`
 
 	// IntegritySHA256 holds an optional SHA-256 hex digest of the canonical
 	// JSON encoding of this struct with IntegritySHA256 cleared. It is always
@@ -126,11 +127,14 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 	vlogCodec := formatOptionBlockCodec(opts)
 	vlogPolicy := formatOptionAutoPolicy(opts)
 	allowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	_, codecInherited, _ := valueLogIntentInheritance(opts)
+	vlogCodecExplicit := vlogCodec != ValueLogBlockAuto && !codecInherited
 	if opts.ValueLogIntent.HasNonEnvFormat {
 		vlogMode = opts.ValueLogIntent.NonEnvCompression
 		vlogCodec = opts.ValueLogIntent.NonEnvBlockCodec
 		vlogPolicy = opts.ValueLogIntent.NonEnvAutoPolicy
 		allowOuterLeafZSTD = opts.ValueLogIntent.NonEnvAllowLeafZSTD
+		vlogCodecExplicit = opts.ValueLogIntent.NonEnvBlockCodec != ValueLogBlockAuto
 	}
 	cfg := FormatConfig{
 		Version:           formatConfigVersion,
@@ -148,6 +152,10 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(vlogCodec)),
 		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(vlogPolicy)),
 		AllowOuterLeafZSTD:  allowOuterLeafZSTD,
+		ValueLogBlockCodecExplicit: (vlogMode == 0 || vlogMode == ValueLogCompressionAuto) &&
+			vlogCodec == ValueLogBlockZSTD &&
+			!allowOuterLeafZSTD &&
+			vlogCodecExplicit,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
 	// child IDs, so keep base-delta disabled for outer-leaf-in-vlog roots until
@@ -183,6 +191,7 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 			cfg.ValueLogBlockCodec = existing.ValueLogBlockCodec
 			cfg.ValueLogAutoPolicy = existing.ValueLogAutoPolicy
 			cfg.AllowOuterLeafZSTD = existing.AllowOuterLeafZSTD
+			cfg.ValueLogBlockCodecExplicit = existing.ValueLogBlockCodecExplicit
 		}
 		if cfg.StoreID == 0 && existing.StoreID != 0 {
 			cfg.StoreID = existing.StoreID
@@ -256,8 +265,17 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 	}
 	if !hasCallerCodec {
 		if c, ok := parseValueLogBlockCodec(cfg.ValueLogBlockCodec); ok && c != ValueLogBlockAuto {
-			opts.ValueLog.BlockCodec = c
-			opts.ValueLogIntent.PersistedCodec = true
+			// Legacy format.json stores may record "vlog_compression": "auto"
+			// and allow_outer_leaf_zstd: false alongside a historical
+			// "vlog_block_codec": "zstd" seed. Preserve explicit Auto+ZSTD
+			// pins (flagged via vlog_block_codec_explicit), and avoid
+			// promoting unflagged legacy seeds into PersistedCodec.
+			m, modeOK := parseValueLogCompressionMode(cfg.ValueLogCompression)
+			isAutoMode := !modeOK || m == 0 || m == ValueLogCompressionAuto
+			if !(isAutoMode && !cfg.AllowOuterLeafZSTD && c == ValueLogBlockZSTD && !cfg.ValueLogBlockCodecExplicit) {
+				opts.ValueLog.BlockCodec = c
+				opts.ValueLogIntent.PersistedCodec = true
+			}
 		}
 	}
 	if !hasCallerPolicy {

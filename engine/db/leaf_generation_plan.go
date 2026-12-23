@@ -530,6 +530,7 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 
 	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTDForTier(opts.compressionTier) {
 		promoIntent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
+		promoIntent.Stream = compresspolicy.StreamLeafVLog
 		probeIdxs := make([]int, 0, len(plan.Generations))
 		for i := range plan.Generations {
 			g := &plan.Generations[i]
@@ -698,7 +699,9 @@ func (db *DB) leafGenerationPackTargetCodecIsZSTDForTier(tier compresspolicy.Lif
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
 	}
-	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(effectiveRewriteTier(tier)))
+	intent := db.compressPolicyIntent(effectiveRewriteTier(tier))
+	intent.Stream = compresspolicy.StreamLeafVLog
+	return compresspolicy.TargetCodecIsZSTD(intent)
 }
 
 func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelog.Set, fileIDs []uint32) (bool, error) {

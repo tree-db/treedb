@@ -44,9 +44,11 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 			}()
 
 			payload := make([]byte, 256)
+			expectedFill := make([]byte, tc.numKeys)
 			seed := d.NewBatch()
 			for i := 0; i < tc.numKeys; i++ {
 				fill := byte('a' + (i % 26))
+				expectedFill[i] = fill
 				for j := range payload {
 					payload[j] = fill
 				}
@@ -113,6 +115,9 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 				}
 				if err := b.Write(); err != nil {
 					t.Fatalf("round %d Write: %v", r, err)
+				}
+				for k := 0; k < keysPerCommit; k++ {
+					expectedFill[(base+k)%tc.hotKeys] = fill
 				}
 				_ = b.Close()
 			}
@@ -235,9 +240,10 @@ func TestNoWALFast_UnsealedChurnReusesTransientPagesWithoutMetadataGrowth(t *tes
 					_ = reopened.Close()
 					t.Fatalf("reopened.Get(%d): %v", i, err)
 				}
-				if len(got) != len(payload) {
+				want := bytes.Repeat([]byte{expectedFill[i]}, len(payload))
+				if !bytes.Equal(got, want) {
 					_ = reopened.Close()
-					t.Fatalf("reopened.Get(%d) len=%d want %d", i, len(got), len(payload))
+					t.Fatalf("reopened.Get(%d) mismatch: len=%d first=%q want first=%q", i, len(got), got[:min(1, len(got))], expectedFill[i])
 				}
 			}
 			_ = reopened.Close()

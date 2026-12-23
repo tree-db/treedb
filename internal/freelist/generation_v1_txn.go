@@ -496,7 +496,10 @@ func (t *FreelistTxn) allocateAppend() (uint64, error) {
 	if id > start {
 		t.abandonedAppends = appendReservationRange(t.abandonedAppends, start, id-start, ReservationAbandonedAppend, 0)
 	}
-	t.installAppend(id)
+	t.requiresGeneration = true
+	t.highWater = id + 1
+	t.recordAllocated(id, ReservationAppendedData)
+	t.stats.AppendAllocations++
 	return id, nil
 }
 

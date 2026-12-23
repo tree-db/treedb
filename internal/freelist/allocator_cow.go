@@ -471,14 +471,9 @@ func (a *Allocator) AllocAppend() (uint64, error) {
 	if a.cow == nil || a.cow.txn == nil {
 		return 0, ErrGenerationFormat
 	}
-	// Activated build-ahead generations may reserve a virtual tail in an
-	// immutable memory-backed candidate before the publisher materializes that
-	// tail in the pager. Append after the transaction's logical high-water so it
-	// cannot overlap those reservations. A physical tail beyond the transaction
-	// remains invalid because the allocator has no authority for those pages.
-	if a.cow.txn.highWater < a.pager.PageCount() {
-		return 0, fmt.Errorf("%w: append high-water %d is behind pager pages %d", ErrGenerationFormat, a.cow.txn.highWater, a.pager.PageCount())
-	}
+	// Select the next unreserved page at or above logical high-water; trailing
+	// physical pages beyond high-water are accepted unallocated slack, and we
+	// grow the pager only when the chosen page lies outside it.
 	id, err := a.cow.txn.AllocateAppend()
 	if err != nil {
 		return 0, err
@@ -867,6 +862,11 @@ func (a *Allocator) ApplyEphemeralCOWCommitV1(commit *EphemeralCOWCommitV1) erro
 		a.stats.FreeIDs = a.cow.txn.root.freeCount
 		a.stats.RetiredIDs = a.cow.txn.root.retiredCount
 	}
+	// Release prepare-only buffers now that the commit is applied; keep the
+	// handle itself because seal preparation checks member.ephemeral != nil.
+	commit.retirements = nil
+	commit.intervalCap = IntervalCapability{}
+	commit.capability = ReuseCapability{}
 	commit.applied = true
 	a.cow.ready.Broadcast()
 	return nil

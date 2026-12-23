@@ -121,6 +121,16 @@ func TestEphemeralCOW_NetAllocatedDeduplicatesAndRemovesRefreed(t *testing.T) {
 		t.Fatalf("expected transient page %d to be Free in t.root", p1)
 	}
 
+	// Verify alternating AllocAppend + Alloc + Prune kept allocatedIndex clean (O(1), no dirty rebuilds).
+	if a.cow.txn.allocatedIndexDirty {
+		t.Fatalf("expected allocatedIndexDirty=false after alternating append/reuse/prune")
+	}
+
+	// Verify Prepare-only buffers are released after ApplyEphemeralCOWCommitV1.
+	if eph104.retirements != nil || len(eph104.intervalCap.pointPins) != 0 {
+		t.Fatalf("expected ephemeral buffers released after apply")
+	}
+
 	// Commit 105: reallocate p1 immediately without touching ReservationLedger!
 	var reused []uint64
 	a.SetOnReusePage(func(id uint64) { reused = append(reused, id) })
@@ -223,5 +233,24 @@ func TestEphemeralCOW_DoesNotMutateBeforeApplyAndValidatesPhysicalTail(t *testin
 		{PageIDs: []uint64{1}, LastReachableCommitSeq: 10},
 	}, nil); err == nil {
 		t.Fatal("expected error for retiring page ID 1")
+	}
+
+	// AllocAppend must honor accepted physical slack (pager=16, highWater=13 -> returns 13)
+	// and still grow the pager once past physical PageCount.
+	gotSlack, err := a.AllocAppend()
+	if err != nil {
+		t.Fatalf("AllocAppend within physical slack: %v", err)
+	}
+	if gotSlack != 13 || p.PageCount() != 16 {
+		t.Fatalf("AllocAppend within slack got id=%d pageCount=%d, want id=13 pageCount=16", gotSlack, p.PageCount())
+	}
+	// Advance logical highWater through and past physical PageCount to verify virtual-tail grow.
+	for i := uint64(14); i < 16; i++ {
+		if id, err := a.AllocAppend(); err != nil || id != i {
+			t.Fatalf("AllocAppend(%d): id=%d err=%v", i, id, err)
+		}
+	}
+	if id, err := a.AllocAppend(); err != nil || id != 16 || p.PageCount() != 17 {
+		t.Fatalf("AllocAppend past slack: id=%d pageCount=%d err=%v, want id=16 pageCount=17", id, p.PageCount(), err)
 	}
 }

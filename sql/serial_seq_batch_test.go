@@ -274,7 +274,7 @@ func TestSerialSeq_ObserveAdvancesPastPersistedHighWater(t *testing.T) {
 		return origPersist(m, table, colName, val)
 	}
 
-	// Reserves [1..64] with 1 persist call.
+	// Reserves [1..serialReserveBlockSize] with 1 persist call.
 	id, err := nextSerialValue(ctx, mgr, col, tbl, "id")
 	if err != nil || id != 1 {
 		t.Fatalf("first nextSerialValue = (%d, %v), want (1, nil)", id, err)
@@ -295,23 +295,24 @@ func TestSerialSeq_ObserveAdvancesPastPersistedHighWater(t *testing.T) {
 		t.Fatalf("nextSerialValue after observe(10) = (%d, %v), want (11, nil)", id, err)
 	}
 
-	// Observing past persistedHighWater (64) MUST persist immediately.
-	if err := observeSerialValue(ctx, mgr, col, tbl, "id", 100); err != nil {
-		t.Fatalf("observeSerialValue(100): %v", err)
+	// Observing past persistedHighWater (serialReserveBlockSize) MUST persist immediately.
+	pastHW := serialReserveBlockSize + 36
+	if err := observeSerialValue(ctx, mgr, col, tbl, "id", pastHW); err != nil {
+		t.Fatalf("observeSerialValue(%d): %v", pastHW, err)
 	}
 	if got := persistCalls.Load(); got != 2 {
-		t.Fatalf("persistCalls after observe(100) = %d, want 2", got)
+		t.Fatalf("persistCalls after observe(%d) = %d, want 2", pastHW, got)
 	}
 	persistedVal, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id")
-	if err != nil || !hasPersisted || persistedVal != 100 {
-		t.Fatalf("persisted after observe(100) = (%d, %v, %v), want (100, true, nil)", persistedVal, hasPersisted, err)
+	if err != nil || !hasPersisted || persistedVal != pastHW {
+		t.Fatalf("persisted after observe(%d) = (%d, %v, %v), want (%d, true, nil)", pastHW, persistedVal, hasPersisted, err, pastHW)
 	}
 
-	// Evict in-memory cache and confirm reopen allocates strictly > 100.
+	// Evict in-memory cache and confirm reopen allocates strictly > pastHW.
 	evictSerialSeqEntry(serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"})
 	id, err = nextSerialValue(ctx, mgr, col, tbl, "id")
-	if err != nil || id != 101 {
-		t.Fatalf("nextSerialValue after reopen = (%d, %v), want (101, nil)", id, err)
+	if err != nil || id != pastHW+1 {
+		t.Fatalf("nextSerialValue after reopen = (%d, %v), want (%d, nil)", id, err, pastHW+1)
 	}
 }
 
@@ -396,7 +397,7 @@ func TestSerialSeq_ConcurrentSameTableMonotonic(t *testing.T) {
 	}
 
 	const workers = 8
-	const perWorker = 50
+	const perWorker = 600
 	const total = workers * perWorker
 
 	seen := make([]atomic.Bool, total+1)

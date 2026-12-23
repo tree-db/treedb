@@ -70,6 +70,9 @@ type CompiledPlan struct {
 	vectorIndex               string
 	textIndex                 string
 	rlsReadCheck              func(doc []byte) (bool, error)
+	rlsOnlyFilter             bool
+	rlsOnlyTenantField        string
+	rlsOnlyTenantVal          string
 }
 
 type compiledNamedExpr struct {

@@ -3689,6 +3689,27 @@ func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
 	return appendCompactBucketDeclaredValue(col, prevRows, val, utf8Buf)
 }
 
+func snapshotCompactBucketNilFlags(b *compactSortBucket, buf *[128]bool) []bool {
+	var flags []bool
+	if len(b.cols) <= len(buf) {
+		flags = buf[:len(b.cols)]
+	} else {
+		flags = make([]bool, len(b.cols))
+	}
+	for i := range b.cols {
+		flags[i] = b.cols[i].flags == nil
+	}
+	return flags
+}
+
+func restoreCompactBucketNilFlags(b *compactSortBucket, nilFlags []bool) {
+	for i, wasNil := range nilFlags {
+		if wasNil && b.cols[i].flags != nil {
+			b.cols[i].flags = nil
+		}
+	}
+}
+
 func (w *ingestWorkerState) decodeParquetFlatAllDeclaredIntoCompactBucket(
 	plan *ingestParquetPlan,
 	cursors []parquetFlatColumnCursor,
@@ -3701,11 +3722,14 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredIntoCompactBucket(
 ) (int64, error) {
 	prevRows := b.rows
 	prevIDArenaLen := len(b.idArena)
+	var nilFlagsBuf [128]bool
+	prevNilFlags := snapshotCompactBucketNilFlags(b, &nilFlagsBuf)
 	rolledBack := false
 	rollback := func() {
 		if !rolledBack {
 			rolledBack = true
 			compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+			restoreCompactBucketNilFlags(b, prevNilFlags)
 		}
 	}
 
@@ -3906,6 +3930,8 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 	prevApproxBytes := b.approxBytes
 	prevPresorted := w.batchCompactPresorted
 	prevSeq := w.seq
+	var nilFlagsBuf [128]bool
+	prevNilFlags := snapshotCompactBucketNilFlags(b, &nilFlagsBuf)
 	delta, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, rowNum, b, w.batchCompactBucketGen, idScratch, convertScratch, pendingStrs)
 	if err != nil {
 		w.seq = prevSeq
@@ -3915,6 +3941,7 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 		if wasEmpty {
 			if acqErr := w.budget.acquire(ctx, delta); acqErr != nil {
 				compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+				restoreCompactBucketNilFlags(b, prevNilFlags)
 				b.approxBytes = prevApproxBytes
 				w.batchCompactPresorted = prevPresorted
 				w.seq = prevSeq
@@ -3937,6 +3964,7 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 				stagedVals[ci] = v
 			}
 			compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+			restoreCompactBucketNilFlags(b, prevNilFlags)
 			b.approxBytes = prevApproxBytes
 			w.batchCompactPresorted = prevPresorted
 			if flushErr := w.flush(ctx); flushErr != nil {

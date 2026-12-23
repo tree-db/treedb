@@ -4755,3 +4755,98 @@ func TestIngestFiles_ParquetCompactSkippedRowsDoNotLeakDict(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestFiles_ParquetCompactRollbackRestoresNilFlags(t *testing.T) {
+	type flagRow struct {
+		ID     string `parquet:"_id"`
+		OptI64 *int64 `parquet:"opt_i64,optional"`
+		ReqI64 *int64 `parquet:"req_i64,optional"`
+	}
+	v1, v2, v3 := int64(10), int64(20), int64(30)
+	rows := []flagRow{
+		{ID: "ok-1", OptI64: &v1, ReqI64: &v2},
+		{ID: "ok-2", OptI64: &v3, ReqI64: &v1},
+		{ID: "fail-3", OptI64: nil, ReqI64: nil}, // introduces first null on opt_i64, then fails NOT NULL on req_i64
+	}
+	pqPath := filepath.Join(t.TempDir(), "rollback_nil_flags.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+	f, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+	meta := CollectionMeta{
+		Name: "nil_flags_check",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString},
+					{Name: "opt_i64", Path: "opt_i64", ValueType: ColumnStoreValueInt64, Nullable: true},
+					{Name: "req_i64", Path: "req_i64", ValueType: ColumnStoreValueInt64, Nullable: false},
+				},
+			},
+		},
+	}
+	declared := buildIngestParquetDeclaredSchema(meta)
+	plan, _, err := buildIngestParquetPlan(pqPath, pf, nil, nil, declared, IngestFilesOptions{})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	rg := pf.RowGroups()[0]
+	chunks := rg.ColumnChunks()
+	cursors := make([]parquetFlatColumnCursor, len(plan.projectedLeafIndices))
+	for s, origIdx := range plan.projectedLeafIndices {
+		cursors[s] = parquetFlatColumnCursor{node: plan.leafNodes[s], pages: chunks[origIdx].Pages()}
+	}
+	defer func() {
+		for s := range cursors {
+			cursors[s].close()
+		}
+	}()
+	w := &ingestWorkerState{}
+	b := newCompactSortBucket(plan.declaredCfg.Columns, 8)
+	var idScratch, convertScratch []byte
+	var pending []parquetPendingCompactString
+	for r := int64(1); r <= 2; r++ {
+		for s := range cursors {
+			if ok, err := cursors[s].ensurePage(); err != nil || !ok {
+				t.Fatalf("row %d cursor %d ensurePage: ok=%v err=%v", r, s, ok, err)
+			}
+		}
+		if _, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, r, b, 1, &idScratch, &convertScratch, &pending); err != nil {
+			t.Fatalf("row %d unexpected error: %v", r, err)
+		}
+	}
+	if b.rows != 2 {
+		t.Fatalf("b.rows=%d want 2", b.rows)
+	}
+	optIdx := b.colByName["opt_i64"]
+	if b.cols[optIdx].flags != nil {
+		t.Fatalf("expected opt_i64.flags == nil before failing row")
+	}
+	for s := range cursors {
+		if ok, err := cursors[s].ensurePage(); err != nil || !ok {
+			t.Fatalf("row 3 cursor %d ensurePage: ok=%v err=%v", s, ok, err)
+		}
+	}
+	if _, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, 3, b, 1, &idScratch, &convertScratch, &pending); err == nil {
+		t.Fatal("row 3 expected NOT NULL error")
+	}
+	if b.rows != 2 {
+		t.Fatalf("b.rows=%d want 2 after rollback", b.rows)
+	}
+	if b.cols[optIdx].flags != nil {
+		t.Fatalf("expected opt_i64.flags restored to nil after rollback, got len=%d", len(b.cols[optIdx].flags))
+	}
+}

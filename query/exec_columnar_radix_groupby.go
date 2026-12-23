@@ -16608,8 +16608,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 ) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
 	zonePreds := cp.extractColumnarZonePredicates()
-	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
-	if hasFastFilter {
+	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	hasPushedFilter := len(fastFilter) > 0
+	hasResidualFilter := len(residualFilter) > 0
+	hasFastFilter := hasPushedFilter && !hasResidualFilter
+	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	// Leading-key hash sampling + PreFilterGranule for unordered GROUP BY
@@ -16750,8 +16753,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	var filterOnlyCols []bool
-	if hasFastFilter && len(zonePreds) > 0 {
+	if hasPushedFilter && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
+		for _, re := range residualFilter {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, pp := range cp.preProject {
 			collectCompiledExprSlots(pp.expr, nonFilterSlots)
 		}
@@ -16773,7 +16779,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
-	if hasFastFilter {
+	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	sameColDictFilter := false
@@ -16831,7 +16837,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		preFilterCountsScan = preFilter != nil
 		preCols = preFilter.preFilterColumns()
 	}
-	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasFastFilter && fastFilterHasDictPred(fastFilter))
+	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasPushedFilter && fastFilterHasDictPred(fastFilter))
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS: true,
@@ -16975,7 +16981,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			if !pushedDictFilter {
 				filtered = true
 				fastMatched := false
-				if hasFastFilter {
+				if hasPushedFilter {
 					if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
@@ -16985,6 +16991,32 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						ws.selRows = m[:0]
 						fastMatched = true
 					}
+				}
+				if fastMatched && hasResidualFilter && len(matched) > 0 {
+					if ws.scratch == nil {
+						ws.scratch = AcquireExecutorScratch(maxMem)
+						ws.scratch.EnsureTuple(cp.totalRowSlots)
+					}
+					w := 0
+					for i, r := range matched {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						fillTupleFromColumnBatch(ws.scratch.Tuple, batch.Columns, r)
+						pass, evalErr := evalResidualExprs(residualFilter, ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
+						ws.scratch.RowArena.Reset()
+						if evalErr != nil {
+							return evalErr
+						}
+						if pass {
+							matched[w] = r
+							w++
+						}
+					}
+					matched = matched[:w]
+					ws.selRows = matched[:0]
 				}
 				if !fastMatched {
 					if ws.scratch == nil {

@@ -2306,7 +2306,10 @@ func (m *CollectionManager) closeManagerOwned() error {
 	m.bgCompactionMu.Unlock()
 	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
-	txnManagerRowLocks.Delete(m)
+	if v, ok := txnManagerRowLocks.LoadAndDelete(m); ok {
+		v.(*txnRowLockTable).wakeAllAndClear()
+	}
+	txnManagerRebaseCounters.Delete(m)
 	m.closeChangeStreams()
 	m.StopTTLSweeper()
 	defer func() {

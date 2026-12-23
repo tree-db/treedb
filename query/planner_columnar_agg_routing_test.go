@@ -1,0 +1,332 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func w2GroupByRoutingOpenCollection(t *testing.T, metaJSON string, docs [][]byte) (*collections.Collection, *collections.CollectionManager) {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open durable backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
+	var meta collections.CollectionMeta
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	return col, mgr
+}
+
+func w2GroupByRoutingAssertRowsEqual(t *testing.T, label string, got, want []Row) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: len(got)=%d want=%d\ngot=%+v\nwant=%+v", label, len(got), len(want), got, want)
+	}
+	for i := range want {
+		if len(got[i].Values) != len(want[i].Values) {
+			t.Fatalf("%s row[%d]: len(values)=%d want=%d", label, i, len(got[i].Values), len(want[i].Values))
+		}
+		for j, wv := range want[i].Values {
+			gv := got[i].Values[j]
+			if !reflect.DeepEqual(gv, wv) {
+				t.Fatalf("%s row[%d][%d]: got=%+v want=%+v", label, i, j, gv, wv)
+			}
+		}
+	}
+}
+
+func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T) {
+	metaJSON := `{
+		"name": "w2_gb_idx_hybrid",
+		"indexes": [
+			{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"},
+			{"name": "idx_uniq_code", "field": "code", "value_type": "string", "unique": true},
+			{"name": "idx_uniq_compound", "components": [{"field": "tenant_id", "direction": 1}, {"field": "seq", "direction": 1}], "value_type": "bson-ordered-v2", "unique": true}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "code", "path": "code", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	docs := [][]byte{
+		[]byte(`{"tenant_id":"t1","code":"c1","seq":1,"category":"books","amount":10,"extra":"x1"}`),
+		[]byte(`{"tenant_id":"t1","code":"c2","seq":2,"category":"books","amount":20,"extra":"x2"}`),
+		[]byte(`{"tenant_id":"t1","code":"c3","seq":3,"category":"games","amount":35,"extra":"x3"}`),
+		[]byte(`{"tenant_id":"t2","code":"c4","seq":1,"category":"books","amount":100,"extra":"x4"}`),
+		[]byte(`{"tenant_id":"t2","code":"c5","seq":2,"category":"music","amount":250,"extra":"x5"}`),
+		[]byte(`{"tenant_id":"t3","code":"c6","seq":1,"category":"games","amount":500,"extra":"x6"}`),
+	}
+	col, mgr := w2GroupByRoutingOpenCollection(t, metaJSON, docs)
+
+	metaNoIdxJSON := `{
+		"name": "w2_gb_noidx_hybrid",
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "code", "path": "code", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	refCol, refMgr := w2GroupByRoutingOpenCollection(t, metaNoIdxJSON, docs)
+
+	baseGroupBy := &GroupBySpec{
+		Keys: []NamedExpr{{Name: "category", Expr: Field("category")}},
+		Aggs: []AggSpec{
+			{Name: "cnt", Op: AggCountStar},
+			{Name: "sum_amt", Op: AggSum, Expr: Field("amount")},
+		},
+	}
+
+	// 1. Explicit WHERE tenant_id = 't1' + GROUP BY category -> RouteColumnarScan, PrimaryDocsRead == 0, SelectedIndexes empty.
+	planExplicit, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(explicit): %v", err)
+	}
+	if got := planExplicit.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("explicit GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	if len(planExplicit.Explain().SelectedIndexes) != 0 {
+		t.Fatalf("explicit GROUP BY stale SelectedIndexes=%v, want empty", planExplicit.Explain().SelectedIndexes)
+	}
+	if len(planExplicit.Explain().PushedPredicates) != 0 {
+		t.Fatalf("explicit GROUP BY stale PushedPredicates=%v, want empty", planExplicit.Explain().PushedPredicates)
+	}
+	resExplicit, err := planExplicit.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(explicit): %v", err)
+	}
+	if resExplicit.Stats.Route != RouteColumnarScan || resExplicit.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("explicit stats=%+v, want RouteColumnarScan & PrimaryDocsRead=0", resExplicit.Stats)
+	}
+	refExplicit, err := Compile(refCol, refMgr, QueryPlan{
+		CollectionName: "w2_gb_noidx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(ref explicit): %v", err)
+	}
+	wantExplicit, err := refExplicit.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(ref explicit): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "explicit GROUP BY", resExplicit.Rows, wantExplicit.Rows)
+
+	// 2. Full-key unique equality on single-field unique index -> MUST stay on RouteIndexedRowScan.
+	planUniqSingle, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("code"), Lit(StringValue("c1"))),
+		GroupBy:        baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(uniq single): %v", err)
+	}
+	if got := planUniqSingle.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("full-key unique single GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 3. Full-key unique equality on compound unique index (tenant_id + seq) -> MUST stay on RouteIndexedRowScan.
+	planUniqCompoundFull, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter: And(
+			Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+			Eq(Field("seq"), Lit(Int64Value(2))),
+		),
+		GroupBy: baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(uniq compound full): %v", err)
+	}
+	if got := planUniqCompoundFull.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("full-key compound unique GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 4. Partial prefix of compound unique index (only tenant_id) -> routes to RouteColumnarScan!
+	metaCompoundOnlyJSON := `{
+		"name": "w2_gb_compound_uniq_only",
+		"indexes": [
+			{"name": "idx_uniq_compound", "components": [{"field": "tenant_id", "direction": 1}, {"field": "seq", "direction": 1}], "value_type": "bson-ordered-v2", "unique": true}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	colComp, mgrComp := w2GroupByRoutingOpenCollection(t, metaCompoundOnlyJSON, docs)
+	planPartialPrefix, err := Compile(colComp, mgrComp, QueryPlan{
+		CollectionName: "w2_gb_compound_uniq_only",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy:        baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(partial compound unique): %v", err)
+	}
+	if got := planPartialPrefix.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("partial-prefix compound unique GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	if len(planPartialPrefix.Explain().SelectedIndexes) != 0 {
+		t.Fatalf("partial-prefix compound unique stale SelectedIndexes=%v, want empty", planPartialPrefix.Explain().SelectedIndexes)
+	}
+
+	// 5. OR combinator on unique index (code = 'c1' OR code = 'c4') -> NOT <= 1 row, routes to RouteColumnarScan.
+	planOrUniq, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter: Or(
+			Eq(Field("code"), Lit(StringValue("c1"))),
+			Eq(Field("code"), Lit(StringValue("c4"))),
+		),
+		GroupBy: baseGroupBy,
+		OrderBy: []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(OR unique): %v", err)
+	}
+	if got := planOrUniq.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("OR unique GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	resOrUniq, err := planOrUniq.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(OR unique): %v", err)
+	}
+	if resOrUniq.Stats.PrimaryDocsRead != 0 || len(resOrUniq.Rows) != 1 || resOrUniq.Rows[0].Values[1].I64 != 2 || resOrUniq.Rows[0].Values[2].I64 != 110 {
+		t.Fatalf("OR unique result mismatch: stats=%+v rows=%+v", resOrUniq.Stats, resOrUniq.Rows)
+	}
+
+	// 6. Non-GroupBy OLTP lookup (WHERE tenant_id = 't1' LIMIT 10) -> MUST stay on RouteIndexedRowScan.
+	planOLTP, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		PostProject: []NamedExpr{
+			{Name: "category", Expr: Field("category")},
+			{Name: "amount", Expr: Field("amount")},
+		},
+		Limit: 10,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(OLTP): %v", err)
+	}
+	if got := planOLTP.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("non-GroupBy OLTP lookup route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 7. GROUP BY referencing a non-columnarized field ("extra") -> falls back cleanly to RouteIndexedRowScan.
+	planNonCol, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "extra", Expr: Field("extra")}},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(non-columnarized GROUP BY): %v", err)
+	}
+	if got := planNonCol.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("non-columnarized GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 8. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
+	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	refCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	planRLS, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(RLS): %v", err)
+	}
+	refPlanRLS, err := Compile(refCol, refMgr, QueryPlan{
+		CollectionName: "w2_gb_noidx_hybrid",
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(ref RLS): %v", err)
+	}
+
+	ctxSingle := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+	resRLSSingle, err := planRLS.Execute(ctxSingle)
+	if err != nil {
+		t.Fatalf("Execute(RLS single): %v", err)
+	}
+	if resRLSSingle.Stats.Route != RouteColumnarScan || resRLSSingle.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("RLS single stats=%+v, want RouteColumnarScan & PrimaryDocsRead=0", resRLSSingle.Stats)
+	}
+	wantRLSSingle, err := refPlanRLS.Execute(ctxSingle)
+	if err != nil {
+		t.Fatalf("Execute(ref RLS single): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "RLS single GROUP BY", resRLSSingle.Rows, wantRLSSingle.Rows)
+
+	ctxMulti := collections.WithPrincipal(context.Background(), collections.Principal{TenantIDs: []string{"t1", "t2"}})
+	resRLSMulti, err := planRLS.Execute(ctxMulti)
+	if err != nil {
+		t.Fatalf("Execute(RLS multi): %v", err)
+	}
+	if resRLSMulti.Stats.Route != RouteColumnarScan || resRLSMulti.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("RLS multi stats=%+v, want RouteColumnarScan & PrimaryDocsRead=0", resRLSMulti.Stats)
+	}
+	wantRLSMulti, err := refPlanRLS.Execute(ctxMulti)
+	if err != nil {
+		t.Fatalf("Execute(ref RLS multi): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "RLS multi GROUP BY", resRLSMulti.Rows, wantRLSMulti.Rows)
+}

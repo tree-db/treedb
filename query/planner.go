@@ -773,8 +773,17 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.extractIndexPredicates(meta)
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
-	// Preserve selective indexed scans (Route 7) when index predicates are present.
-	if cp.rlsReadCheck == nil && len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
+	// Preserve selective indexed scans (Route 7) for non-analytical lookups and full-key
+	// unique equality predicates, while routing analytical GROUP BY queries with
+	// typedcolumn coverage to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && !cp.hasUniqueEqualityIndexPred(meta))) && cp.tryPlanColumnarScan(meta) {
+		if len(cp.indexPreds) > 0 {
+			cp.indexPreds = nil
+			cp.indexCombinator = collections.IndexedPredicateAnd
+			cp.indexResidual = false
+			cp.explain.SelectedIndexes = nil
+			cp.explain.PushedPredicates = nil
+		}
 		return nil
 	}
 
@@ -805,6 +814,28 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.explain.Route = RouteParallelProjectedScan
 	cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector")
 	return nil
+}
+
+// hasUniqueEqualityIndexPred reports whether cp.indexPreds contains an AND-conjunctive
+// full-key equality predicate against a unique secondary index, bounding matches to <= 1 row.
+func (cp *CompiledPlan) hasUniqueEqualityIndexPred(meta collections.CollectionMeta) bool {
+	if cp.indexCombinator != collections.IndexedPredicateAnd {
+		return false
+	}
+	for _, pred := range cp.indexPreds {
+		if pred.Op != collections.IndexedPredicateEq {
+			continue
+		}
+		for _, idx := range meta.Indexes {
+			if idx.Name == pred.IndexName {
+				if idx.Unique && len(pred.Prefix)+1 == len(indexComponentFields(idx)) {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
 }
 
 func resolveTextIndexName(meta collections.CollectionMeta, requested string) (string, error) {

@@ -1772,6 +1772,18 @@ func (c *sqlConn) execUpdateReturningInTx(
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
 
+	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
+	var lockTracker stmtRowLockTracker
+	commitLocks := false
+	if rcLock {
+		lockTracker.init(c.activeTx, stmt.Table)
+		defer func() {
+			if !commitLocks {
+				lockTracker.restoreAll()
+			}
+		}()
+	}
+
 	var (
 		ids        [][]byte
 		singleOps  []compiledUpdateOp
@@ -1785,12 +1797,17 @@ func (c *sqlConn) execUpdateReturningInTx(
 			joinRes = pf.joinRes
 			perRowOps = pf.perRowOps
 			ids = pf.matchedIDs
-		} else {
-			txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-				return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
+			if rcLock && len(ids) > 0 {
+				var keepIdx []int
+				ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, nil, params, qOpts, true, ids, &lockTracker)
+				if err != nil {
+					return nil, err
+				}
+				perRowOps = filterPerRowOpsByIndex(perRowOps, keepIdx)
 			}
+		} else {
 			var err error
-			joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
+			joinRes, budget, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 			if err != nil {
 				return nil, err
 			}
@@ -1813,6 +1830,14 @@ func (c *sqlConn) execUpdateReturningInTx(
 			ctx = withoutPreflightedChildUpdate(ctx)
 			perRowOps = pf.perRowOps
 			ids = pf.matchedIDs
+			if rcLock && len(ids) > 0 {
+				var keepIdx []int
+				ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, &lockTracker)
+				if err != nil {
+					return nil, err
+				}
+				perRowOps = filterPerRowOpsByIndex(perRowOps, keepIdx)
+			}
 		} else {
 			ctx = ensureColumnDefaultStatementCtx(ctx)
 			var err error
@@ -1820,15 +1845,9 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+			if err != nil {
 				return nil, err
-			} else if ok {
-				ids = [][]byte{pointID}
-			} else {
-				ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
-				if err != nil {
-					return nil, err
-				}
 			}
 		}
 	}
@@ -2061,6 +2080,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	} else if err := runUpdate(); err != nil {
 		return nil, err
 	}
+	commitLocks = true
 	return rows, nil
 }
 
@@ -2098,17 +2118,26 @@ func (c *sqlConn) execDeleteReturningInTx(
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
 
+	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
+	var lockTracker stmtRowLockTracker
+	commitLocks := false
+	if rcLock {
+		lockTracker.init(c.activeTx, stmt.Table)
+		defer func() {
+			if !commitLocks {
+				lockTracker.restoreAll()
+			}
+		}()
+	}
+
 	var (
 		ids        [][]byte
 		joinRes    *multiDMLJoinResult
 		rowIndices []int
 	)
 	if stmt.Using != nil {
-		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-			return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
-		}
 		var err error
-		joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, txLoader)
+		joinRes, budget, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return nil, err
 		}
@@ -2117,15 +2146,9 @@ func (c *sqlConn) execDeleteReturningInTx(
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		if err != nil {
 			return nil, err
-		} else if ok {
-			ids = [][]byte{pointID}
-		} else {
-			ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -2242,6 +2265,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	} else if err := runDelete(); err != nil {
 		return nil, err
 	}
+	commitLocks = true
 	return rows, nil
 }
 
@@ -2540,6 +2564,18 @@ func execUpdateInTx(
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
 
+	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
+	var lockTracker stmtRowLockTracker
+	commitLocks := false
+	if rcLock {
+		lockTracker.init(tx, stmt.Table)
+		defer func() {
+			if !commitLocks {
+				lockTracker.restoreAll()
+			}
+		}()
+	}
+
 	var (
 		ids       [][]byte
 		singleOps []compiledUpdateOp
@@ -2549,20 +2585,21 @@ func execUpdateInTx(
 		ctx = withoutPreflightedChildUpdate(ctx)
 		perRowOps = pf.perRowOps
 		ids = pf.matchedIDs
+		if rcLock && len(ids) > 0 {
+			var keepIdx []int
+			ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, stmt.From != nil, ids, &lockTracker)
+			if err != nil {
+				return 0, err
+			}
+			perRowOps = filterPerRowOpsByIndex(perRowOps, keepIdx)
+		}
 		for _, rowOps := range perRowOps {
 			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
 				return 0, err
 			}
 		}
 	} else if stmt.From != nil {
-		budget := newMemBudget(qOpts)
-		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
-		}
-		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, ids [][]byte, b *memBudget) (*memTable, error) {
-			return loadCollectionRowsByIDs(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, ids, b)
-		}
-		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(ctx, pointLoader), mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
+		joinRes, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -2589,6 +2626,17 @@ func execUpdateInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
+				if rcLock {
+					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+					acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
+					if lErr != nil {
+						return 0, lErr
+					}
+					if !acquired {
+						return 0, nil
+					}
+					lockTracker.record(pointID, prevMode, hadLock)
+				}
 				var newRawJSON []byte
 				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
@@ -2615,6 +2663,7 @@ func execUpdateInTx(
 					}
 				}
 				if matched {
+					commitLocks = true
 					return 1, nil
 				}
 				return 0, nil
@@ -2622,7 +2671,7 @@ func execUpdateInTx(
 		}
 
 		// General WHERE: resolve matching _ids from the transaction's RYOW view.
-		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -2819,6 +2868,7 @@ func execUpdateInTx(
 	} else if err := runUpdate(); err != nil {
 		return 0, err
 	}
+	commitLocks = true
 	return affected, nil
 }
 
@@ -2904,13 +2954,21 @@ func execDeleteInTx(
 	format := docFormatForTx(col, meta)
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
+	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
+	var lockTracker stmtRowLockTracker
+	commitLocks := false
+	if rcLock {
+		lockTracker.init(tx, stmt.Table)
+		defer func() {
+			if !commitLocks {
+				lockTracker.restoreAll()
+			}
+		}()
+	}
+
 	var ids [][]byte
 	if stmt.Using != nil {
-		budget := newMemBudget(qOpts)
-		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
-		}
-		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, txLoader)
+		joinRes, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -2921,19 +2979,31 @@ func execDeleteInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
+				if rcLock {
+					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+					acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
+					if lErr != nil {
+						return 0, lErr
+					}
+					if !acquired {
+						return 0, nil
+					}
+					lockTracker.record(pointID, prevMode, hadLock)
+				}
 				deleted, err := tx.Delete(stmt.Table, pointID)
 				if err != nil {
 					return 0, err
 				}
 				if deleted {
 					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					commitLocks = true
 					return 1, nil
 				}
 				return 0, nil
 			}
 		}
 
-		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -3024,7 +3094,515 @@ func execDeleteInTx(
 	} else if err := runDelete(); err != nil {
 		return 0, err
 	}
+	commitLocks = true
 	return deletedCount, nil
+}
+
+func filterPerRowOpsByIndex(perRowOps [][]compiledUpdateOp, keepIdx []int) [][]compiledUpdateOp {
+	if keepIdx == nil {
+		return perRowOps
+	}
+	filtered := make([][]compiledUpdateOp, len(keepIdx))
+	for k, idx := range keepIdx {
+		filtered[k] = perRowOps[idx]
+	}
+	return filtered
+}
+
+func resolveAndLockDMLIDsInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	meta collections.CollectionMeta,
+	stagedTemplateJSON map[string]map[string][]byte,
+	table, alias string,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	rcLock bool,
+	lockTracker *stmtRowLockTracker,
+) ([][]byte, error) {
+	isPointPK := false
+	var (
+		ids [][]byte
+		err error
+	)
+	if pointID, ok, pErr := extractPointIDPredicateForSchema(where, params, meta.Options.RowSchema, table, dmlTargetAlias(table, alias)); pErr != nil {
+		return nil, pErr
+	} else if ok {
+		ids = [][]byte{pointID}
+		isPointPK = true
+	} else {
+		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, stagedTemplateJSON, table, alias, where, params, qOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if rcLock && len(ids) > 0 {
+		ids, _, err = lockAndReevalIDsInTx(ctx, col, tx, meta, stagedTemplateJSON, table, alias, where, params, qOpts, isPointPK, ids, lockTracker)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+func evalMultiDMLJoinWithRCLock(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	targetTable string,
+	targetAlias string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	rcLock bool,
+	lockTracker *stmtRowLockTracker,
+) (*multiDMLJoinResult, *memBudget, error) {
+	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		usedPKFastPath := false
+		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
+			usedPKFastPath = true
+			loadIDs := candIDs
+			if rcLock && len(candIDs) > 0 && !multiDMLSkipRCLockFromCtx(loadCtx) {
+				var lErr error
+				loadIDs, _, lErr = lockTracker.lockIDsSorted(loadCtx, candIDs)
+				if lErr != nil {
+					return nil, lErr
+				}
+			}
+			return loadCollectionRowsByIDs(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, loadIDs, b)
+		}
+		budget := newMemBudget(qOpts)
+		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(ctx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !rcLock || usedPKFastPath {
+			if rcLock && usedPKFastPath {
+				lockTracker.restoreUnmatched(joinRes.matchedIDs)
+			}
+			return joinRes, budget, nil
+		}
+		allLocked := true
+		for _, id := range joinRes.matchedIDs {
+			if !lockTracker.hasLocked(id) {
+				allLocked = false
+				break
+			}
+		}
+		if allLocked {
+			lockTracker.restoreUnmatched(joinRes.matchedIDs)
+			return joinRes, budget, nil
+		}
+		// Deadlock-freedom rule: if a refreshed pass produces any newly matched
+		// target PK not already locked by this statement, never block waiting on
+		// an out-of-order lock. Restore all locks newly acquired by this
+		// statement and restart sorted bytes.Compare lock acquisition.
+		if lockTracker.len() > 0 {
+			lockTracker.restoreAll()
+		}
+		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !anyRefreshed {
+			return joinRes, budget, nil
+		}
+	}
+}
+
+type txWhereEvaluator struct {
+	col                *collections.Collection
+	txMeta             collections.CollectionMeta
+	stagedTemplateJSON map[string]map[string][]byte
+	table              string
+	docFmt             collections.DocumentFormat
+	paths              []string
+	compiledFilter     *query.CompiledExpr
+	proj               *collections.RowFieldProjector
+	mat                *collections.StoredDocumentJSONMaterializer
+	arena              *query.ByteArena
+	scalars            []collections.ProjectedScalar
+	tuple              []query.Value
+}
+
+func newTxWhereEvaluator(
+	ctx context.Context,
+	col *collections.Collection,
+	txMeta collections.CollectionMeta,
+	stagedTemplateJSON map[string]map[string][]byte,
+	table string,
+	alias string,
+	where Expr,
+	params []ParamValue,
+	opts query.QueryOptions,
+) (*txWhereEvaluator, error) {
+	if where == nil {
+		return nil, nil
+	}
+	sel := &SelectStmt{
+		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
+		From:   TableRef{Name: table, Alias: dmlTargetAlias(table, alias)},
+		Where:  where,
+	}
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+	sc := &selectCompiler{
+		col:           col,
+		databaseName:  DatabaseNameFromContext(ctx),
+		sessionLookup: SessionParamLookupFromContext(ctx),
+		meta:          txMeta,
+		stmt:          sel,
+		params:        params,
+		primaryTable:  sel.From.Name,
+		primaryAlias:  sel.From.Alias,
+		aggIndex:      make(map[string]string),
+		docColIdx:     -1,
+	}
+	if selectNeedsSession(sel) || selectHasSessionDomainCast(sc.sessionLookup, sel) {
+		sc.catalogCtx = ctx
+	}
+	plan, err := sc.buildPlan()
+	if err != nil {
+		return nil, err
+	}
+	if plan.Filter == nil {
+		return nil, nil
+	}
+	pathToSlot := make(map[string]int)
+	var paths []string
+	needsDoc := false
+	resolveDocSlot := func(path string) int {
+		if path == "_id" {
+			return -1
+		}
+		if path == "_doc" {
+			needsDoc = true
+			return -1
+		}
+		if idx, ok := pathToSlot[path]; ok {
+			return idx
+		}
+		idx := len(paths)
+		pathToSlot[path] = idx
+		paths = append(paths, path)
+		return idx
+	}
+	compiledFilter, err := query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
+	if err != nil {
+		return nil, err
+	}
+	docFmt := docFormatForTx(col, txMeta)
+	var proj *collections.RowFieldProjector
+	if len(paths) > 0 && col != nil {
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 && needsDoc && col != nil {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			if proj != nil {
+				_ = proj.Close()
+			}
+			return nil, err
+		}
+	}
+	maxMem := opts.MaxMemoryBytes
+	if maxMem <= 0 {
+		maxMem = query.DefaultMaxMemoryBytes
+	}
+	return &txWhereEvaluator{
+		col:                col,
+		txMeta:             txMeta,
+		stagedTemplateJSON: stagedTemplateJSON,
+		table:              table,
+		docFmt:             docFmt,
+		paths:              paths,
+		compiledFilter:     compiledFilter,
+		proj:               proj,
+		mat:                mat,
+		arena:              query.NewByteArena(maxMem),
+		scalars:            make([]collections.ProjectedScalar, len(paths)),
+		tuple:              make([]query.Value, len(paths)),
+	}, nil
+}
+
+func (e *txWhereEvaluator) close() {
+	if e == nil {
+		return
+	}
+	if e.mat != nil {
+		_ = e.mat.Close()
+	}
+	if e.proj != nil {
+		_ = e.proj.Close()
+	}
+	if e.arena != nil {
+		e.arena.Release()
+	}
+}
+
+func (e *txWhereEvaluator) evalBool(id, doc []byte) (bool, error) {
+	if e == nil || e.compiledFilter == nil {
+		return true, nil
+	}
+	e.arena.Reset()
+	rowDoc := doc
+	rowFmt := e.docFmt
+	rowMat := e.mat
+	if e.docFmt == collections.DocumentFormatTemplateV1 {
+		if stagedRaw, ok := lookupStagedTemplateJSON(e.stagedTemplateJSON, e.table, id); ok {
+			rowDoc = stagedRaw
+			rowFmt = collections.DocumentFormatJSON
+			rowMat = nil
+			if len(e.paths) > 0 {
+				if err := extractJSONFieldsForTx(stagedRaw, e.paths, e.txMeta.Options.RowSchema, e.tuple); err != nil {
+					return false, err
+				}
+			}
+		} else if e.proj != nil {
+			if _, err := e.proj.Extract(doc, e.scalars); err != nil {
+				return false, err
+			}
+			if err := fillTupleFromScalarsForTx(e.col, e.docFmt, doc, e.paths, e.scalars, e.tuple); err != nil {
+				return false, err
+			}
+		} else if len(e.paths) > 0 {
+			if err := extractDocFieldsWithoutColForTx(e.docFmt, doc, e.paths, e.txMeta.Options.RowSchema, e.tuple); err != nil {
+				return false, err
+			}
+		}
+	} else if e.proj != nil {
+		if _, err := e.proj.Extract(doc, e.scalars); err != nil {
+			return false, err
+		}
+		if err := fillTupleFromScalarsForTx(e.col, e.docFmt, doc, e.paths, e.scalars, e.tuple); err != nil {
+			return false, err
+		}
+	} else if len(e.paths) > 0 {
+		if err := extractDocFieldsWithoutColForTx(e.docFmt, doc, e.paths, e.txMeta.Options.RowSchema, e.tuple); err != nil {
+			return false, err
+		}
+	}
+	meta := query.RowMeta{
+		ID:        id,
+		Document:  rowDoc,
+		DocFormat: rowFmt,
+		Mat:       rowMat,
+	}
+	return e.compiledFilter.EvalBool(e.tuple, meta, e.arena, query.NullSemanticsSQL)
+}
+
+func lockAndReevalIDsInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	meta collections.CollectionMeta,
+	stagedTemplateJSON map[string]map[string][]byte,
+	table string,
+	alias string,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	isPointPK bool,
+	ids [][]byte,
+	lockTracker *stmtRowLockTracker,
+) ([][]byte, []int, error) {
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	var whereEval *txWhereEvaluator
+	defer func() {
+		if whereEval != nil {
+			whereEval.close()
+		}
+	}()
+	evalDoc := func(id, doc []byte) (bool, error) {
+		if isPointPK || where == nil {
+			return true, nil
+		}
+		if whereEval == nil {
+			var wErr error
+			whereEval, wErr = newTxWhereEvaluator(ctx, col, meta, stagedTemplateJSON, table, alias, where, params, qOpts)
+			if wErr != nil {
+				return false, wErr
+			}
+			if whereEval == nil {
+				return true, nil
+			}
+		}
+		return whereEval.evalBool(id, doc)
+	}
+
+	var orderBuf [8]int
+	var order []int
+	if len(ids) <= len(orderBuf) {
+		order = orderBuf[:len(ids)]
+	} else {
+		order = make([]int, len(ids))
+	}
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 {
+		sort.Slice(order, func(i, j int) bool {
+			return bytes.Compare(ids[order[i]], ids[order[j]]) < 0
+		})
+	}
+	var survBuf [8]bool
+	var survived []bool
+	if len(ids) <= len(survBuf) {
+		survived = survBuf[:len(ids)]
+	} else {
+		survived = make([]bool, len(ids))
+	}
+	allSurvived := true
+	anyRefreshed := false
+	firstRefreshPos := -1
+	var prevID []byte
+	var prevSurvived bool
+	for pos, origIdx := range order {
+		id := ids[origIdx]
+		if len(id) == 0 {
+			allSurvived = false
+			continue
+		}
+		if prevID != nil && bytes.Equal(prevID, id) {
+			survived[origIdx] = prevSurvived
+			if !prevSurvived {
+				allSurvived = false
+			}
+			continue
+		}
+		prevID = id
+		prevMode, hadLock := tx.RowLockInfo(table, id)
+		already := lockTracker.hasLocked(id)
+		acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, table, id, collections.RowLockModeUpdate, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if refreshed && !anyRefreshed {
+			anyRefreshed = true
+			firstRefreshPos = pos
+		}
+		if !acquired {
+			prevSurvived = false
+			allSurvived = false
+			continue
+		}
+		if !already {
+			lockTracker.record(id, prevMode, hadLock)
+		}
+		if anyRefreshed {
+			docBytes, exists := refreshedDoc, refreshedExists
+			if !refreshed {
+				var rErr error
+				docBytes, exists, rErr = tx.GetInto(table, id, nil)
+				if rErr != nil {
+					return nil, nil, rErr
+				}
+			}
+			if !exists {
+				if !already {
+					lockTracker.restoreOne(id)
+				}
+				prevSurvived = false
+				allSurvived = false
+				continue
+			}
+			if !isPointPK && where != nil {
+				stillMatched, wErr := evalDoc(id, docBytes)
+				if wErr != nil {
+					return nil, nil, wErr
+				}
+				if !stillMatched {
+					if !already {
+						lockTracker.restoreOne(id)
+					}
+					prevSurvived = false
+					allSurvived = false
+					continue
+				}
+			}
+		}
+		survived[origIdx] = true
+		prevSurvived = true
+	}
+
+	if anyRefreshed && firstRefreshPos > 0 && !isPointPK && where != nil {
+		prevID = nil
+		for pos := 0; pos < firstRefreshPos; pos++ {
+			origIdx := order[pos]
+			if !survived[origIdx] {
+				continue
+			}
+			id := ids[origIdx]
+			if prevID != nil && bytes.Equal(prevID, id) {
+				survived[origIdx] = prevSurvived
+				if !prevSurvived {
+					allSurvived = false
+				}
+				continue
+			}
+			prevID = id
+			docBytes, exists, rErr := tx.GetInto(table, id, nil)
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			if !exists {
+				lockTracker.restoreOne(id)
+				survived[origIdx] = false
+				prevSurvived = false
+				allSurvived = false
+				continue
+			}
+			stillMatched, wErr := evalDoc(id, docBytes)
+			if wErr != nil {
+				return nil, nil, wErr
+			}
+			if !stillMatched {
+				lockTracker.restoreOne(id)
+				survived[origIdx] = false
+				prevSurvived = false
+				allSurvived = false
+				continue
+			}
+			prevSurvived = true
+		}
+	}
+
+	if allSurvived {
+		return ids, nil, nil
+	}
+	outIDs := make([][]byte, 0, len(ids))
+	outIdx := make([]int, 0, len(ids))
+	for i, ok := range survived {
+		if ok {
+			outIDs = append(outIDs, ids[i])
+			outIdx = append(outIdx, i)
+		}
+	}
+	return outIDs, outIdx, nil
 }
 
 func resolveMatchingIDsInTx(

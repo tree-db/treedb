@@ -1,8 +1,10 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"sort"
 	"sync/atomic"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -38,6 +40,217 @@ func multiDMLPointLoaderFromCtx(ctx context.Context) multiDMLPointLoader {
 	}
 	loader, _ := ctx.Value(multiDMLPointLoaderCtxKey{}).(multiDMLPointLoader)
 	return loader
+}
+
+type multiDMLSkipRCLockCtxKey struct{}
+
+// withMultiDMLSkipRCLock opts out of READ COMMITTED pessimistic row locking
+// inside the multi-DML point loader (for example, when commutative delta rebase
+// handles conflicts at commit time).
+func withMultiDMLSkipRCLock(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLSkipRCLockCtxKey{}, true)
+}
+
+func multiDMLSkipRCLockFromCtx(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(multiDMLSkipRCLockCtxKey{}).(bool)
+	return skip
+}
+
+func shouldRCLockDML(ctx context.Context, tx *collections.Transaction, table string) bool {
+	return tx != nil &&
+		tx.Isolation() == collections.IsolationReadCommitted &&
+		!tx.IsStagedCreated(table) &&
+		!multiDMLSkipRCLockFromCtx(ctx)
+}
+
+type lockedRowRecord struct {
+	id       []byte
+	prevMode collections.RowLockMode
+	hadLock  bool
+}
+
+// stmtRowLockTracker records row locks newly touched by a single SQL DML
+// statement under READ COMMITTED so mid-statement errors, predicate re-checks,
+// and deadlock-free join restarts restore only locks acquired by this statement
+// while preserving locks held from earlier statements in the same transaction.
+type stmtRowLockTracker struct {
+	tx      *collections.Transaction
+	table   string
+	records []lockedRowRecord
+	buf     [8]lockedRowRecord
+	seen    map[string]int
+}
+
+func (t *stmtRowLockTracker) init(tx *collections.Transaction, table string) {
+	t.tx = tx
+	t.table = table
+	t.records = t.buf[:0]
+	t.seen = nil
+}
+
+func (t *stmtRowLockTracker) len() int {
+	return len(t.records)
+}
+
+func (t *stmtRowLockTracker) indexOf(id []byte) int {
+	if t.seen != nil {
+		if idx, ok := t.seen[string(id)]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range t.records {
+		if bytes.Equal(t.records[i].id, id) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *stmtRowLockTracker) hasLocked(id []byte) bool {
+	return t.indexOf(id) >= 0
+}
+
+func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode, hadLock bool) {
+	if t.indexOf(id) >= 0 {
+		return
+	}
+	idx := len(t.records)
+	t.records = append(t.records, lockedRowRecord{
+		id:       id,
+		prevMode: prevMode,
+		hadLock:  hadLock,
+	})
+	if t.seen != nil {
+		t.seen[string(id)] = idx
+	} else if len(t.records) > len(t.buf) {
+		t.seen = make(map[string]int, len(t.records)*2)
+		for i := range t.records {
+			t.seen[string(t.records[i].id)] = i
+		}
+	}
+}
+
+func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (sortedLive [][]byte, anyRefreshed bool, err error) {
+	if len(ids) == 0 {
+		return nil, false, nil
+	}
+	var sortBuf [8][]byte
+	var sorted [][]byte
+	if len(ids) <= len(sortBuf) {
+		sorted = sortBuf[:len(ids)]
+	} else {
+		sorted = make([][]byte, len(ids))
+	}
+	copy(sorted, ids)
+	if len(sorted) > 1 {
+		sort.Slice(sorted, func(i, j int) bool {
+			return bytes.Compare(sorted[i], sorted[j]) < 0
+		})
+	}
+	live := sorted[:0]
+	var prev []byte
+	for _, id := range sorted {
+		if len(id) == 0 || (prev != nil && bytes.Equal(prev, id)) {
+			continue
+		}
+		prev = id
+		prevMode, hadLock := t.tx.RowLockInfo(t.table, id)
+		already := t.hasLocked(id)
+		acquired, _, _, refreshed, lErr := t.tx.LockKeyForReadCommittedRefresh(ctx, t.table, id, collections.RowLockModeUpdate, false, false)
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		if refreshed {
+			anyRefreshed = true
+		}
+		if !acquired {
+			continue
+		}
+		if !already {
+			t.record(id, prevMode, hadLock)
+		}
+		live = append(live, id)
+	}
+	return live, anyRefreshed, nil
+}
+
+func (t *stmtRowLockTracker) restoreOne(id []byte) {
+	idx := t.indexOf(id)
+	if idx < 0 {
+		return
+	}
+	rec := t.records[idx]
+	t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
+	last := len(t.records) - 1
+	if idx != last {
+		t.records[idx] = t.records[last]
+		if t.seen != nil {
+			t.seen[string(t.records[idx].id)] = idx
+		}
+	}
+	t.records = t.records[:last]
+	if t.seen != nil {
+		delete(t.seen, string(id))
+	}
+}
+
+func (t *stmtRowLockTracker) restoreAll() {
+	for i := len(t.records) - 1; i >= 0; i-- {
+		rec := t.records[i]
+		t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
+	}
+	t.records = t.buf[:0]
+	t.seen = nil
+}
+
+func (t *stmtRowLockTracker) restoreUnmatched(keepIDs [][]byte) {
+	if len(t.records) == 0 {
+		return
+	}
+	if len(keepIDs) == 0 {
+		t.restoreAll()
+		return
+	}
+	var keepSet map[string]struct{}
+	if len(t.records) > 8 || len(keepIDs) > 8 {
+		keepSet = make(map[string]struct{}, len(keepIDs))
+		for _, kid := range keepIDs {
+			keepSet[string(kid)] = struct{}{}
+		}
+	}
+	for i := len(t.records) - 1; i >= 0; i-- {
+		keep := false
+		if keepSet != nil {
+			_, keep = keepSet[string(t.records[i].id)]
+		} else {
+			for _, kid := range keepIDs {
+				if bytes.Equal(t.records[i].id, kid) {
+					keep = true
+					break
+				}
+			}
+		}
+		if keep {
+			continue
+		}
+		rec := t.records[i]
+		t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
+		last := len(t.records) - 1
+		if i != last {
+			t.records[i] = t.records[last]
+			if t.seen != nil {
+				t.seen[string(t.records[i].id)] = i
+			}
+		}
+		if t.seen != nil {
+			delete(t.seen, string(rec.id))
+		}
+		t.records = t.records[:last]
+	}
 }
 
 // multiDMLPointFastPathHits counts invocations of the evalMultiDMLJoin

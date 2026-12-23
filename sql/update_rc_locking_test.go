@@ -1,0 +1,1126 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"treedb.dev/collections"
+)
+
+func openRCLockingTestDB(t testing.TB) (*stdsql.DB, func()) {
+	t.Helper()
+	db, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("sql.Open(treedb): %v", err)
+	}
+	db.SetMaxOpenConns(64)
+	db.SetMaxIdleConns(64)
+	return db, func() { _ = db.Close() }
+}
+
+func isTxnConflictErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, collections.ErrTxnConflict) || strings.Contains(err.Error(), "transaction write conflict")
+}
+
+func isLockNotAvailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, collections.ErrLockNotAvailable) || strings.Contains(err.Error(), "could not obtain lock")
+}
+
+func TestUpdateReadCommittedConcurrentContendedNoConflict(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("point_update_c16", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 0), (2, 10000)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		const workers = 16
+		const iters = 200
+		errCh := make(chan error, workers)
+		var conflicts atomic.Int64
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						errCh <- fmt.Errorf("w=%d i=%d BeginTx: %w", workerID, i, err)
+						return
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE accounts SET balance = balance + 1 WHERE id = 1`); err != nil {
+						_ = tx.Rollback()
+						if isTxnConflictErr(err) {
+							conflicts.Add(1)
+						}
+						errCh <- fmt.Errorf("w=%d i=%d UPDATE: %w", workerID, i, err)
+						return
+					}
+					if err := tx.Commit(); err != nil {
+						if isTxnConflictErr(err) {
+							conflicts.Add(1)
+						}
+						errCh <- fmt.Errorf("w=%d i=%d Commit: %w", workerID, i, err)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+
+		var errs []error
+		for err := range errCh {
+			errs = append(errs, err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected 0 errors (0 40001), got %d errors (%d conflicts); first: %v", len(errs), conflicts.Load(), errs[0])
+		}
+
+		var bal int64
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
+			t.Fatalf("SELECT balance: %v", err)
+		}
+		want := int64(workers * iters)
+		if bal != want {
+			t.Fatalf("account 1 balance = %d, want %d", bal, want)
+		}
+	})
+
+	t.Run("from_values_randomized_order_c16", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 10000), (2, 10000)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		const workers = 16
+		const iters = 200
+		errCh := make(chan error, workers)
+		var conflicts atomic.Int64
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				rng := rand.New(rand.NewSource(int64(workerID + 100)))
+				for i := 0; i < iters; i++ {
+					var q string
+					if rng.Intn(2) == 0 {
+						q = `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (2, -1), (1, 1)) AS v(id, delta) WHERE accounts.id = v.id`
+					} else {
+						q = `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 1), (2, -1)) AS v(id, delta) WHERE accounts.id = v.id`
+					}
+					tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						errCh <- fmt.Errorf("w=%d i=%d BeginTx: %w", workerID, i, err)
+						return
+					}
+					res, err := tx.ExecContext(ctx, q)
+					if err != nil {
+						_ = tx.Rollback()
+						if isTxnConflictErr(err) {
+							conflicts.Add(1)
+						}
+						errCh <- fmt.Errorf("w=%d i=%d UPDATE FROM: %w", workerID, i, err)
+						return
+					}
+					if n, _ := res.RowsAffected(); n != 2 {
+						_ = tx.Rollback()
+						errCh <- fmt.Errorf("w=%d i=%d RowsAffected=%d, want 2", workerID, i, n)
+						return
+					}
+					if err := tx.Commit(); err != nil {
+						if isTxnConflictErr(err) {
+							conflicts.Add(1)
+						}
+						errCh <- fmt.Errorf("w=%d i=%d Commit: %w", workerID, i, err)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+
+		var errs []error
+		for err := range errCh {
+			errs = append(errs, err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected 0 errors (0 40001), got %d errors (%d conflicts); first: %v", len(errs), conflicts.Load(), errs[0])
+		}
+
+		var b1, b2 int64
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&b1); err != nil {
+			t.Fatalf("SELECT 1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&b2); err != nil {
+			t.Fatalf("SELECT 2: %v", err)
+		}
+		delta := int64(workers * iters)
+		if b1 != 10000+delta || b2 != 10000-delta || b1+b2 != 20000 {
+			t.Fatalf("balances conservation failed: b1=%d b2=%d sum=%d (want %d, %d, 20000)", b1, b2, b1+b2, 10000+delta, 10000-delta)
+		}
+	})
+}
+
+func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
+	t.Run("predicate_invalidated_returns_0_and_releases_lock", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE items (id INT PRIMARY KEY, status TEXT, qty INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (id, status, qty) VALUES (10, 'open', 5)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+
+		res1, err := tx1.ExecContext(ctx, `UPDATE items SET status = 'claimed', qty = qty - 1 WHERE id = 10 AND status = 'open'`)
+		if err != nil {
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+		if n, _ := res1.RowsAffected(); n != 1 {
+			t.Fatalf("tx1 RowsAffected = %d, want 1", n)
+		}
+
+		// Tx2 must block on Tx1's row lock, NOT fail fast or update optimistically.
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		type updRes struct {
+			n   int64
+			err error
+		}
+		tx2Started := make(chan struct{})
+		tx2Done := make(chan updRes, 1)
+		go func() {
+			close(tx2Started)
+			r, uErr := tx2.ExecContext(ctx, `UPDATE items SET status = 'claimed', qty = qty - 1 WHERE id = 10 AND status = 'open'`)
+			if uErr != nil {
+				tx2Done <- updRes{err: uErr}
+				return
+			}
+			n, _ := r.RowsAffected()
+			tx2Done <- updRes{n: n}
+		}()
+
+		<-tx2Started
+		select {
+		case r := <-tx2Done:
+			t.Fatalf("tx2 did not block on tx1 row lock: got n=%d err=%v", r.n, r.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		var got updRes
+		select {
+		case got = <-tx2Done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2 after tx1 commit")
+		}
+		if got.err != nil {
+			t.Fatalf("tx2 UPDATE error: %v", got.err)
+		}
+		if got.n != 0 {
+			t.Fatalf("tx2 RowsAffected = %d, want 0 after EvalPlanQual re-eval", got.n)
+		}
+
+		// Tx2 must have released row 10's lock since WHERE no longer matched.
+		tx3, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx3 BeginTx: %v", err)
+		}
+		defer func() { _ = tx3.Rollback() }()
+		var id int64
+		if err := tx3.QueryRowContext(ctx, `SELECT id FROM items WHERE id = 10 FOR UPDATE NOWAIT`).Scan(&id); err != nil {
+			t.Fatalf("tx3 SELECT FOR UPDATE NOWAIT failed (tx2 leaked lock!): %v", err)
+		}
+
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		var status string
+		var qty int64
+		if err := db.QueryRowContext(ctx, `SELECT status, qty FROM items WHERE id = 10`).Scan(&status, &qty); err != nil {
+			t.Fatalf("SELECT verify: %v", err)
+		}
+		if status != "claimed" || qty != 4 {
+			t.Fatalf("final row 10: status=%q qty=%d, want 'claimed', 4", status, qty)
+		}
+	})
+
+	t.Run("check_constraint_failure_restores_only_new_locks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE wallets (id INT PRIMARY KEY, balance INT CHECK (balance >= 0)) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO wallets (id, balance) VALUES (1, 100), (2, 10)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+
+		// Pre-existing lock held by tx1 on row 1.
+		var lockedID int64
+		if err := tx1.QueryRowContext(ctx, `SELECT id FROM wallets WHERE id = 1 FOR UPDATE`).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock row 1: %v", err)
+		}
+
+		// Multi-row UPDATE touching row 1 (already locked) and row 2 (new lock); row 2 violates CHECK.
+		if _, err := tx1.ExecContext(ctx, `
+			UPDATE wallets
+			SET balance = balance + v.delta
+			FROM (VALUES (1, 5), (2, -50)) AS v(id, delta)
+			WHERE wallets.id = v.id`); err == nil {
+			t.Fatalf("expected CHECK constraint failure")
+		}
+
+		// Row 2 lock MUST have been restored/released by failed statement.
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+		if err := tx2.QueryRowContext(ctx, `SELECT id FROM wallets WHERE id = 2 FOR UPDATE NOWAIT`).Scan(&lockedID); err != nil {
+			t.Fatalf("tx2 NOWAIT on row 2 failed (failed statement leaked lock!): %v", err)
+		}
+
+		// Row 1 pre-existing lock MUST still be held by tx1.
+		if err := tx2.QueryRowContext(ctx, `SELECT id FROM wallets WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&lockedID); !isLockNotAvailableErr(err) {
+			t.Fatalf("tx2 NOWAIT on row 1 err = %v, want ErrLockNotAvailable", err)
+		}
+
+		// Zero partial writes in tx1.
+		var b1, b2 int64
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM wallets WHERE id = 1`).Scan(&b1); err != nil {
+			t.Fatalf("tx1 read 1: %v", err)
+		}
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM wallets WHERE id = 2`).Scan(&b2); err != nil {
+			t.Fatalf("tx1 read 2: %v", err)
+		}
+		if b1 != 100 || b2 != 10 {
+			t.Fatalf("partial write detected in tx1: b1=%d b2=%d, want 100, 10", b1, b2)
+		}
+	})
+
+	t.Run("non_pk_join_fallback_opposite_perturbations_no_deadlock", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE ledger (id INT PRIMARY KEY, grp INT, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO ledger (id, grp, balance) VALUES (1, 1, 10000), (2, 1, 10000), (3, 1, 10000)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		const workers = 8
+		const iters = 80
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				rng := rand.New(rand.NewSource(int64(workerID + 500)))
+				for i := 0; i < iters; i++ {
+					var q string
+					if workerID%2 == 0 {
+						// Fallback join via OR clause (disables PK fast path).
+						if rng.Intn(2) == 0 {
+							q = `UPDATE ledger SET balance = balance + v.delta FROM (VALUES (3, -1), (1, 1)) AS v(id, delta) WHERE (ledger.id = v.id OR ledger.id = -1)`
+						} else {
+							q = `UPDATE ledger SET balance = balance + v.delta FROM (VALUES (1, 1), (3, -1)) AS v(id, delta) WHERE (ledger.id = v.id OR ledger.id = -1)`
+						}
+					} else {
+						// Concurrently update overlapping rows in opposite order to force pass-2 re-evaluation.
+						if i%2 == 0 {
+							q = `UPDATE ledger SET balance = balance + 1 WHERE grp = 1 AND (id = 1 OR id = 2 OR id = 3)`
+						} else {
+							q = `UPDATE ledger SET balance = balance - 1 WHERE grp = 1 AND (id = 3 OR id = 2 OR id = 1)`
+						}
+					}
+					tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						errCh <- fmt.Errorf("w=%d i=%d BeginTx: %w", workerID, i, err)
+						return
+					}
+					if _, err := tx.ExecContext(ctx, q); err != nil {
+						_ = tx.Rollback()
+						errCh <- fmt.Errorf("w=%d i=%d Exec: %w", workerID, i, err)
+						return
+					}
+					if err := tx.Commit(); err != nil {
+						errCh <- fmt.Errorf("w=%d i=%d Commit: %w", workerID, i, err)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatalf("fallback concurrent error: %v", err)
+		}
+
+		var b1, b2, b3 int64
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM ledger WHERE id = 1`).Scan(&b1); err != nil {
+			t.Fatalf("SELECT 1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM ledger WHERE id = 2`).Scan(&b2); err != nil {
+			t.Fatalf("SELECT 2: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM ledger WHERE id = 3`).Scan(&b3); err != nil {
+			t.Fatalf("SELECT 3: %v", err)
+		}
+		delta := int64((workers / 2) * iters)
+		if b1 != 10000+delta || b2 != 10000 || b3 != 10000-delta || b1+b2+b3 != 30000 {
+			t.Fatalf("ledger conservation failed: b1=%d b2=%d b3=%d sum=%d (want %d, 10000, %d, 30000)", b1, b2, b3, b1+b2+b3, 10000+delta, 10000-delta)
+		}
+	})
+
+	t.Run("non_pk_join_newly_matched_row_restarts_sorted", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE items2 (id INT PRIMARY KEY, grp INT, v INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO items2 (id, grp, v) VALUES (1, 0, 10), (2, 1, 20), (3, 1, 30)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		// Tx1 updates row 2 (holding lock on 2) AND flips row 1 (1 < 2) into grp=1,
+		// forcing Tx2's pass 2 to discover newly matched out-of-order row 1 and
+		// perform a full restore + sorted restart.
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `UPDATE items2 SET v = 25 WHERE id = 2`); err != nil {
+			t.Fatalf("tx1 UPDATE 2: %v", err)
+		}
+		if _, err := tx1.ExecContext(ctx, `UPDATE items2 SET grp = 1 WHERE id = 1`); err != nil {
+			t.Fatalf("tx1 UPDATE 1: %v", err)
+		}
+
+		// Tx2 runs a non-PK-fastpath join matching rows 2 and 3 (blocks on 2).
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		tx2Done := make(chan error, 1)
+		go func() {
+			_, uErr := tx2.ExecContext(ctx, `
+				UPDATE items2
+				SET v = v + src.d
+				FROM (VALUES (1, 100)) AS src(g, d)
+				WHERE items2.grp = src.g`)
+			tx2Done <- uErr
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		select {
+		case err := <-tx2Done:
+			if err != nil {
+				t.Fatalf("tx2 UPDATE error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2")
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		var v1, v2, v3 int64
+		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 1`).Scan(&v1)
+		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 2`).Scan(&v2)
+		_ = db.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 3`).Scan(&v3)
+		if v1 != 110 || v2 != 125 || v3 != 130 {
+			t.Fatalf("items2 after refresh restart: v1=%d v2=%d v3=%d, want 110, 125, 130", v1, v2, v3)
+		}
+	})
+
+	t.Run("concurrent_delete_before_lock_returns_0", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE items (id INT PRIMARY KEY, status TEXT, qty INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (id, status, qty) VALUES (10, 'open', 5)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `DELETE FROM items WHERE id = 10`); err != nil {
+			t.Fatalf("tx1 DELETE: %v", err)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		type updRes struct {
+			n   int64
+			err error
+		}
+		done := make(chan updRes, 1)
+		go func() {
+			r, uErr := tx2.ExecContext(ctx, `UPDATE items SET qty = 99 WHERE id = 10`)
+			if uErr != nil {
+				done <- updRes{err: uErr}
+				return
+			}
+			n, _ := r.RowsAffected()
+			done <- updRes{n: n}
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("tx2 UPDATE error: %v", r.err)
+			}
+			if r.n != 0 {
+				t.Fatalf("tx2 RowsAffected = %d, want 0 after concurrent DELETE", r.n)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2")
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+	})
+
+	t.Run("repeatable_read_negative_control", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance + 1 WHERE id = 1`); err != nil {
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = balance + 2 WHERE id = 1`); err != nil {
+			t.Fatalf("tx2 UPDATE: %v", err)
+		}
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+		if err := tx2.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+			t.Fatalf("tx2 Commit err = %v, want ErrTxnConflict", err)
+		}
+	})
+
+	t.Run("staged_write_ryow_conflict_propagates_40001_and_restores_new_locks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		drvConnector, err := (&treedbDriver{}).OpenConnector(t.TempDir())
+		if err != nil {
+			t.Fatalf("OpenConnector: %v", err)
+		}
+		conn := drvConnector.(*Connector)
+		db := stdsql.OpenDB(conn)
+		defer func() {
+			_ = db.Close()
+			_ = conn.Close()
+		}()
+		db.SetMaxOpenConns(64)
+		db.SetMaxIdleConns(64)
+		mgr := conn.mgr
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE wallets2 (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO wallets2 (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		// tx1 stages a write on row 1 (holding lock + snapBaseSeq on row 1).
+		// Commit an out-of-band MVCC Transaction modifying row 1 so txnKeyVer
+		// records the concurrent modification, then verify tx1's second UPDATE
+		// touching row 2 (new lock) and row 1 (staged write + conflict) returns
+		// ErrTxnConflict (40001) and releases row 2's newly acquired lock.
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `UPDATE wallets2 SET balance = 110 WHERE id = 1`); err != nil {
+			t.Fatalf("tx1 seed UPDATE 1: %v", err)
+		}
+		col, err := mgr.OpenCollection("wallets2")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		pkID, ok := encodePKQueryValueForSeek(col.Meta().Options.RowSchema.Columns[0], mustIntValForTest(1))
+		if !ok {
+			t.Fatalf("failed to encode pk 1")
+		}
+		var enc collections.TemplateV1Encoder
+		replDoc, err := enc.EncodeDocumentJSON([]byte(`{"id":1,"balance":120}`))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON: %v", err)
+		}
+		rawTx, err := mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		if _, err := rawTx.Replace("wallets2", pkID, replDoc); err != nil {
+			_ = rawTx.Abort()
+			t.Fatalf("rawTx.Replace: %v", err)
+		}
+		if err := rawTx.Commit(ctx); err != nil {
+			t.Fatalf("rawTx.Commit: %v", err)
+		}
+		if _, err := tx1.ExecContext(ctx, `
+			UPDATE wallets2
+			SET balance = balance + v.delta
+			FROM (VALUES (2, 5), (1, 5)) AS v(id, delta)
+			WHERE wallets2.id = v.id`); !isTxnConflictErr(err) {
+			t.Fatalf("expected ErrTxnConflict on staged write conflict, got %v", err)
+		}
+
+		// Zero partial write on row 2 inside tx1.
+		var b2 int64
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM wallets2 WHERE id = 2`).Scan(&b2); err != nil {
+			t.Fatalf("tx1 SELECT 2: %v", err)
+		}
+		if b2 != 200 {
+			t.Fatalf("tx1 row 2 balance = %d, want 200 (partial write!)", b2)
+		}
+
+		// Row 2 lock newly acquired during the failed statement MUST be released.
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+		var id int64
+		if err := tx2.QueryRowContext(ctx, `SELECT id FROM wallets2 WHERE id = 2 FOR UPDATE NOWAIT`).Scan(&id); err != nil {
+			t.Fatalf("tx2 NOWAIT on row 2 failed (conflict statement leaked lock!): %v", err)
+		}
+	})
+}
+
+func TestDeleteReadCommitted(t *testing.T) {
+	t.Run("eval_plan_qual_recheck_0_rows_and_lock_release", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE jobs (id INT PRIMARY KEY, status TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO jobs (id, status) VALUES (10, 'pending')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `UPDATE jobs SET status = 'running' WHERE id = 10`); err != nil {
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		type delRes struct {
+			n   int64
+			err error
+		}
+		done := make(chan delRes, 1)
+		go func() {
+			r, dErr := tx2.ExecContext(ctx, `DELETE FROM jobs WHERE id = 10 AND status = 'pending'`)
+			if dErr != nil {
+				done <- delRes{err: dErr}
+				return
+			}
+			n, _ := r.RowsAffected()
+			done <- delRes{n: n}
+		}()
+
+		select {
+		case r := <-done:
+			t.Fatalf("tx2 DELETE did not block on tx1 lock: n=%d err=%v", r.n, r.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		var got delRes
+		select {
+		case got = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2 DELETE")
+		}
+		if got.err != nil {
+			t.Fatalf("tx2 DELETE error: %v", got.err)
+		}
+		if got.n != 0 {
+			t.Fatalf("tx2 DELETE RowsAffected = %d, want 0", got.n)
+		}
+
+		// Row 10 lock must be released.
+		tx3, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx3 BeginTx: %v", err)
+		}
+		defer func() { _ = tx3.Rollback() }()
+		var id int64
+		if err := tx3.QueryRowContext(ctx, `SELECT id FROM jobs WHERE id = 10 FOR UPDATE NOWAIT`).Scan(&id); err != nil {
+			t.Fatalf("tx3 NOWAIT failed (DELETE leaked lock!): %v", err)
+		}
+	})
+
+	t.Run("update_and_delete_returning_point_loader_and_order", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accts (id, balance) VALUES (1, 100), (2, 200), (3, 300)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		before := multiDMLPointFastPathHits.Load()
+		rows, err := tx.QueryContext(ctx, `
+			UPDATE accts
+			SET balance = balance + v.delta
+			FROM (VALUES (3, 30), (1, 10), (2, 20)) AS v(id, delta)
+			WHERE accts.id = v.id
+			RETURNING accts.id, accts.balance`)
+		if err != nil {
+			t.Fatalf("UPDATE RETURNING: %v", err)
+		}
+		if delta := multiDMLPointFastPathHits.Load() - before; delta != 1 {
+			_ = rows.Close()
+			t.Fatalf("UPDATE RETURNING fast path delta = %d, want 1", delta)
+		}
+		var updIDs, updBals []int64
+		for rows.Next() {
+			var id, bal int64
+			if err := rows.Scan(&id, &bal); err != nil {
+				_ = rows.Close()
+				t.Fatalf("Scan: %v", err)
+			}
+			updIDs = append(updIDs, id)
+			updBals = append(updBals, bal)
+		}
+		_ = rows.Close()
+		if len(updIDs) != 3 || updIDs[0] != 3 || updIDs[1] != 1 || updIDs[2] != 2 ||
+			updBals[0] != 330 || updBals[1] != 110 || updBals[2] != 220 {
+			t.Fatalf("UPDATE RETURNING order/values = ids:%v bals:%v, want [3 1 2] [330 110 220]", updIDs, updBals)
+		}
+
+		before = multiDMLPointFastPathHits.Load()
+		drows, err := tx.QueryContext(ctx, `
+			DELETE FROM accts
+			USING (VALUES (2), (3)) AS v(id)
+			WHERE accts.id = v.id
+			RETURNING accts.id`)
+		if err != nil {
+			t.Fatalf("DELETE USING RETURNING: %v", err)
+		}
+		if delta := multiDMLPointFastPathHits.Load() - before; delta != 1 {
+			_ = drows.Close()
+			t.Fatalf("DELETE USING RETURNING fast path delta = %d, want 1", delta)
+		}
+		var delIDs []int64
+		for drows.Next() {
+			var id int64
+			if err := drows.Scan(&id); err != nil {
+				_ = drows.Close()
+				t.Fatalf("Scan: %v", err)
+			}
+			delIDs = append(delIDs, id)
+		}
+		_ = drows.Close()
+		if len(delIDs) != 2 || delIDs[0] != 2 || delIDs[1] != 3 {
+			t.Fatalf("DELETE USING RETURNING order = %v, want [2 3]", delIDs)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	})
+
+	t.Run("delete_using_point_loader", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE del_items (id INT PRIMARY KEY, v INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO del_items (id, v) VALUES (1, 10), (2, 20), (3, 30)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		before := multiDMLPointFastPathHits.Load()
+		res, err := tx.ExecContext(ctx, `DELETE FROM del_items USING (VALUES (3), (1)) AS v(id) WHERE del_items.id = v.id`)
+		if err != nil {
+			t.Fatalf("DELETE USING: %v", err)
+		}
+		if delta := multiDMLPointFastPathHits.Load() - before; delta != 1 {
+			t.Fatalf("DELETE USING fast path delta = %d, want 1", delta)
+		}
+		if n, _ := res.RowsAffected(); n != 2 {
+			t.Fatalf("RowsAffected = %d, want 2", n)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	})
+
+	t.Run("update_returning_eval_plan_qual_recheck", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE tickets (id INT PRIMARY KEY, status TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO tickets (id, status) VALUES (1, 'open')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+		if _, err := tx1.ExecContext(ctx, `UPDATE tickets SET status = 'closed' WHERE id = 1`); err != nil {
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		type retRes struct {
+			count int
+			err   error
+		}
+		done := make(chan retRes, 1)
+		go func() {
+			rows, qErr := tx2.QueryContext(ctx, `UPDATE tickets SET status = 'claimed' WHERE id = 1 AND status = 'open' RETURNING id`)
+			if qErr != nil {
+				done <- retRes{err: qErr}
+				return
+			}
+			cnt := 0
+			for rows.Next() {
+				cnt++
+			}
+			rErr := rows.Err()
+			_ = rows.Close()
+			done <- retRes{count: cnt, err: rErr}
+		}()
+
+		select {
+		case r := <-done:
+			t.Fatalf("tx2 UPDATE RETURNING did not block: count=%d err=%v", r.count, r.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("tx2 UPDATE RETURNING error: %v", r.err)
+			}
+			if r.count != 0 {
+				t.Fatalf("tx2 UPDATE RETURNING count = %d, want 0", r.count)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tx2 UPDATE RETURNING")
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+	})
+}
+
+func BenchmarkSQLReadCommittedContendedUpdateFromValues(b *testing.B) {
+	ctx := context.Background()
+	db, cleanup := openRCLockingTestDB(b)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+		b.Fatalf("CREATE TABLE: %v", err)
+	}
+	const numAccounts = 8
+	var vals []string
+	for i := 1; i <= numAccounts; i++ {
+		vals = append(vals, fmt.Sprintf("(%d, 1000000)", i))
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES `+strings.Join(vals, ", ")); err != nil {
+		b.Fatalf("INSERT: %v", err)
+	}
+
+	const c = 16
+	qAsc := `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, -1), (2, 1)) AS v(id, delta) WHERE accounts.id = v.id`
+	qDesc := `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (2, 1), (1, -1)) AS v(id, delta) WHERE accounts.id = v.id`
+
+	b.ReportAllocs()
+	var conflicts atomic.Int64
+	var committed atomic.Int64
+	var counter atomic.Int64
+
+	b.SetParallelism(c)
+	b.ResetTimer()
+	start := time.Now()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			n := counter.Add(1)
+			q := qAsc
+			if n&1 == 1 {
+				q = qDesc
+			}
+			tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				b.Errorf("BeginTx: %v", err)
+				return
+			}
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				_ = tx.Rollback()
+				if isTxnConflictErr(err) {
+					conflicts.Add(1)
+					continue
+				}
+				b.Errorf("Exec: %v", err)
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				if isTxnConflictErr(err) {
+					conflicts.Add(1)
+					continue
+				}
+				b.Errorf("Commit: %v", err)
+				return
+			}
+			committed.Add(1)
+		}
+	})
+	elapsed := time.Since(start).Seconds()
+	b.ReportMetric(float64(conflicts.Load()), "40001")
+	if elapsed > 0 {
+		b.ReportMetric(float64(committed.Load())/elapsed, "tx/s")
+	}
+}
+
+func TestMultiDMLSkipRCLockContextFlag(t *testing.T) {
+	ctx := context.Background()
+	if multiDMLSkipRCLockFromCtx(ctx) {
+		t.Fatalf("expected default ctx to not skip RC lock")
+	}
+	skipCtx := withMultiDMLSkipRCLock(ctx)
+	if !multiDMLSkipRCLockFromCtx(skipCtx) {
+		t.Fatalf("expected withMultiDMLSkipRCLock ctx to skip RC lock")
+	}
+	db, conn, cleanup := openStreamTestDB(t)
+	defer cleanup()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE skip_tbl (id INT PRIMARY KEY, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+	if !shouldRCLockDML(ctx, tx, "skip_tbl") {
+		t.Fatalf("expected shouldRCLockDML true for RC tx without skip flag")
+	}
+	if shouldRCLockDML(skipCtx, tx, "skip_tbl") {
+		t.Fatalf("expected shouldRCLockDML false when withMultiDMLSkipRCLock is set")
+	}
+}
+
+func TestUpdateAndDeleteReadCommittedMoreThan8Rows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	db, cleanup := openRCLockingTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE big_rc (id INT PRIMARY KEY, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	var ins []string
+	var vals []string
+	for i := 1; i <= 20; i++ {
+		ins = append(ins, fmt.Sprintf("(%d, %d)", i, i*10))
+		vals = append(vals, fmt.Sprintf("(%d, 1)", 21-i))
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO big_rc (id, v) VALUES `+strings.Join(ins, ", ")); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// General WHERE touching >8 rows exercises heap-backed order/survived/seen paths.
+	res, err := tx.ExecContext(ctx, `UPDATE big_rc SET v = v + 5 WHERE id >= 1`)
+	if err != nil {
+		t.Fatalf("general UPDATE >8 rows: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 20 {
+		t.Fatalf("general UPDATE RowsAffected = %d, want 20", n)
+	}
+
+	// PK fast-path UPDATE FROM VALUES touching >8 rows in descending order.
+	res, err = tx.ExecContext(ctx, `UPDATE big_rc SET v = v + src.d FROM (VALUES `+strings.Join(vals, ", ")+`) AS src(id, d) WHERE big_rc.id = src.id`)
+	if err != nil {
+		t.Fatalf("UPDATE FROM >8 rows: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 20 {
+		t.Fatalf("UPDATE FROM RowsAffected = %d, want 20", n)
+	}
+
+	// General DELETE touching >8 rows.
+	res, err = tx.ExecContext(ctx, `DELETE FROM big_rc WHERE id > 5`)
+	if err != nil {
+		t.Fatalf("DELETE >8 rows: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 15 {
+		t.Fatalf("DELETE RowsAffected = %d, want 15", n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	var sum int64
+	if err := db.QueryRowContext(ctx, `SELECT SUM(v) FROM big_rc`).Scan(&sum); err != nil {
+		t.Fatalf("SELECT SUM: %v", err)
+	}
+	// Remaining ids 1..5: sum(i*10 + 5 + 1) = 150 + 30 = 180.
+	if sum != 180 {
+		t.Fatalf("SUM(v) = %d, want 180", sum)
+	}
+}

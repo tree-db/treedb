@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -552,27 +553,44 @@ func TestPGWire_HermitageReadCommitted(t *testing.T) {
 				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 11 WHERE id = '1'`); err != nil {
 					t.Fatalf("c1 UPDATE 1: %v", err)
 				}
-				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 21 WHERE id = '1'`); err != nil && !isSerializationConflict(err) {
-					t.Fatalf("c2 UPDATE 1 unexpected err: %v", err)
+				// Under READ COMMITTED pessimistic row locking (matching PostgreSQL),
+				// c2's conflicting UPDATE on row 1 blocks until c1 commits or rolls back.
+				c2Done := make(chan *PGError, 1)
+				go func() {
+					c2Done <- hermitageExec(c2, `UPDATE hermitage_rc SET v = 21 WHERE id = '1'`)
+				}()
+				select {
+				case err := <-c2Done:
+					t.Fatalf("c2 UPDATE 1 did not block on c1 row lock: err=%v", err)
+				case <-time.After(100 * time.Millisecond):
 				}
-				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 22 WHERE id = '2'`); err != nil && !isSerializationConflict(err) {
-					t.Fatalf("c2 UPDATE 2 unexpected err: %v", err)
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 12 WHERE id = '2'`); err != nil {
+					t.Fatalf("c1 UPDATE 2: %v", err)
 				}
-				ec2 := hermitageExec(c2, `COMMIT`)
-				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 12 WHERE id = '2'`); err != nil && !isSerializationConflict(err) {
-					t.Fatalf("c1 UPDATE 2 unexpected err: %v", err)
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("c1 COMMIT: %v", err)
 				}
-				ec1 := hermitageExec(c1, `COMMIT`)
-				if ec1 == nil && ec2 == nil {
-					t.Fatalf("G0 Dirty Write: both conflicting writers committed without conflict")
+				select {
+				case err := <-c2Done:
+					if err != nil {
+						t.Fatalf("c2 UPDATE 1 after c1 commit: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for c2 UPDATE 1 after c1 commit")
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 22 WHERE id = '2'`); err != nil {
+					t.Fatalf("c2 UPDATE 2: %v", err)
+				}
+				if err := hermitageExec(c2, `COMMIT`); err != nil {
+					t.Fatalf("c2 COMMIT: %v", err)
 				}
 				v1, err1 := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
 				v2, err2 := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '2'`)
 				if err1 != nil || err2 != nil {
 					t.Fatalf("verify SELECT: err1=%v err2=%v", err1, err2)
 				}
-				if (v1 == "11" && v2 == "22") || (v1 == "21" && v2 == "12") {
-					t.Fatalf("G0 Dirty Write interleaved state observed: (%s, %s)", v1, v2)
+				if v1 != "21" || v2 != "22" {
+					t.Fatalf("G0 Dirty Write unexpected state: (%s, %s), want (21, 22)", v1, v2)
 				}
 			})
 

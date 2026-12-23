@@ -140,7 +140,7 @@ func (s *leafGenerationResumeSession) syncPlanManifestRevision(rev uint64) {
 		return
 	}
 	s.mu.Lock()
-	if s.planManifestRev != rev {
+	if rev > s.planManifestRev {
 		for pageID, entry := range s.plan {
 			delete(s.plan, pageID)
 			s.totalEntries--
@@ -333,6 +333,19 @@ func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint6
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
+	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+		// Close the false->true hasEntries transition race with onReusePage.
+		delete(s.gc, pageID)
+		s.totalEntries--
+		s.totalBytes -= entryBytes
+		s.countByDepth[d]--
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		return false
+	}
 	return true
 }
 
@@ -431,6 +444,19 @@ func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, page
 	s.totalBytes += entryBytes
 	s.countByDepth[d]++
 	s.hasEntries.Store(true)
+	if checkEpoch && s.reuseEpoch.Load() != wantEpoch {
+		// Close the false->true hasEntries transition race with onReusePage.
+		delete(s.plan, pageID)
+		s.totalEntries--
+		s.totalBytes -= entryBytes
+		s.countByDepth[d]--
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		return false
+	}
 	return true
 }
 

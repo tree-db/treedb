@@ -23,7 +23,7 @@ import (
 
 const (
 	leafGenerationLedgerFileName = "leaf_gen_ledger.meta"
-	leafGenerationLedgerVersion  = uint32(1)
+	leafGenerationLedgerVersion  = uint32(2)
 
 	leafGenerationLedgerHeaderSize = 8 + // magic
 		4 + // version

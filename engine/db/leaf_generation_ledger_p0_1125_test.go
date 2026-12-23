@@ -3,9 +3,12 @@ package db
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"weak"
+
+	"treedb.dev/internal/crc"
 )
 
 func TestLeafGenerationLedger_P0_1125_SubtreeCacheCannotPoisonLedgerOrDeleteLiveGen(t *testing.T) {
@@ -241,8 +244,38 @@ func TestLeafGenerationResumeSession_P0_1125_ReuseEpochAndManifestRevision(t *te
 	if _, ok := s.loadPlanForRev(idx, 100, true, 11); ok {
 		t.Fatal("expected loadPlanForRev to reject mismatched manifest revision")
 	}
+	// An older snapshot (rev=9) must NOT evict rev=10 resume entries.
+	s.syncPlanManifestRevision(9)
+	if _, ok := s.loadPlanForRev(idx, 100, true, 10); !ok {
+		t.Fatal("expected older syncPlanManifestRevision(9) to preserve rev=10 entries")
+	}
 	s.syncPlanManifestRevision(11)
 	if _, ok := s.loadPlanForRev(idx, 100, true, 11); ok {
 		t.Fatal("expected plan entry cleared after manifest revision change")
+	}
+}
+
+func TestLeafGenerationLedger_P0_1125_RejectsLegacyVersion1Sidecar(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := leafGenerationLedgerBasis{
+		commitSeq:                  10,
+		userRootPageID:             100,
+		systemRootPageID:           200,
+		leafGenerationStateVersion: 1,
+		manifestRevision:           1,
+		incarnation:                inc,
+	}
+	blob, ok := encodeLeafGenerationLedger(basis, 10, map[uint64]leafGenerationLiveTotals{
+		1: {LivePages: 5, LiveBytes: 500},
+	}, nil)
+	if !ok {
+		t.Fatal("encodeLeafGenerationLedger failed")
+	}
+	// Downgrade version header from 2 -> 1 and recompute CRC.
+	legacy := append([]byte(nil), blob...)
+	binary.LittleEndian.PutUint32(legacy[8:12], 1)
+	binary.LittleEndian.PutUint32(legacy[len(legacy)-4:], crc.Checksum(legacy[:len(legacy)-4]))
+	if _, _, _, _, err := decodeLeafGenerationLedger(legacy); err == nil {
+		t.Fatal("expected decodeLeafGenerationLedger to reject legacy version 1 sidecar")
 	}
 }

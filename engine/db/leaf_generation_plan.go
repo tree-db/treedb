@@ -1725,7 +1725,8 @@ func (db *DB) scanLeafGenerationLiveStatsWithOptions(ctx context.Context, snap *
 				manifestRev = snap.state.LeafGenerations.sourceManifest.ManifestRevision
 			}
 			session.syncPlanManifestRevision(manifestRev)
-			if opts.scanPageBudget > 0 {
+			_, hasDeadline := ctx.Deadline()
+			if opts.scanPageBudget > 0 || (hasDeadline && session.hasPlanResume(snap.idx)) {
 				disableStreamDirect = true
 			}
 		} else {

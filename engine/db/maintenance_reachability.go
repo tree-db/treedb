@@ -572,7 +572,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 
-	resumeActive := opts.resumeSession != nil && opts.resumePageBudget > 0 && opts.resumeSession.prepareForIndexGen(db, snap.idx, verifyAlways)
+	_, hasDeadline := ctx.Deadline()
+	resumeActive := opts.resumeSession != nil && (opts.resumePageBudget > 0 || hasDeadline) && opts.resumeSession.prepareForIndexGen(db, snap.idx, verifyAlways)
 	var (
 		scanReuseEpoch  uint64
 		scanManifestRev uint64
@@ -670,7 +671,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					return stats, nil
 				}
 			}
-			if leafCacheOnly {
+			if leafCacheOnly && !resumePlan {
 				if stats, ok := db.loadLeafGenerationSubtreeStats(pageID); ok {
 					result.leafGenerationLive.usedSubtreeCache = true
 					result.counters.MemoHits++
@@ -875,7 +876,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.resumeStored++
 			}
 		}
-		if collectLeafTotals && leafCacheEffective && !verifyAlways {
+		if collectLeafTotals && leafCacheEffective && !verifyAlways && !resumePlan {
 			db.storeLeafGenerationSubtreeStats(pageID, entry.leafTotals)
 		}
 		return entry.leafTotals, nil

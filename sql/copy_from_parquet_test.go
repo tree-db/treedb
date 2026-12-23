@@ -797,3 +797,82 @@ func TestCopyFromParquet_NoDoubleMappingDeclaredColumnPaths(t *testing.T) {
 		t.Fatalf("doc[r2].b = %v, want 42 (doc=%s)", doc["b"], string(raw))
 	}
 }
+
+func TestCopyFromParquet_ColumnEngineTemporalEpochIntegers(t *testing.T) {
+	type hitRow struct {
+		RowKey       string `parquet:"row_key"`
+		EventTime    int64  `parquet:"EventTime"`
+		EventDate    int32  `parquet:"EventDate"`
+		EventDateU16 uint16 `parquet:"EventDateU16"`
+	}
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "hits_temporal.parquet")
+	input := []hitRow{
+		{RowKey: "r1", EventTime: 0, EventDate: 0, EventDateU16: 0},
+		{RowKey: "r2", EventTime: 1372636800, EventDate: 15918, EventDateU16: 15918},
+	}
+	if err := parquet.WriteFile(pqPath, input); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	dbDir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	conn := NewConnector(mgr, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	db := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+
+	if _, err := db.Exec(`CREATE TABLE hits_temporal (row_key TEXT, EventTime TIMESTAMP, EventDate DATE, EventDateU16 DATE) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE hits_temporal: %v", err)
+	}
+	res, err := db.Exec(fmt.Sprintf(`COPY hits_temporal FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath)))
+	if err != nil {
+		t.Fatalf("COPY hits_temporal FROM parquet: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != int64(len(input)) {
+		t.Fatalf("RowsAffected = %d, want %d", n, len(input))
+	}
+
+	rows, err := db.Query(`SELECT row_key, EventTime, EventDate, EventDateU16 FROM hits_temporal ORDER BY row_key`)
+	if err != nil {
+		t.Fatalf("SELECT hits_temporal: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	want := [][4]string{
+		{"r1", "1970-01-01 00:00:00", "1970-01-01", "1970-01-01"},
+		{"r2", "2013-07-01 00:00:00", "2013-08-01", "2013-08-01"},
+	}
+	var got [][4]string
+	for rows.Next() {
+		var r [4]string
+		if err := rows.Scan(&r[0], &r[1], &r[2], &r[3]); err != nil {
+			t.Fatalf("rows.Scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+}

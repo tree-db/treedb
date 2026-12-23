@@ -2017,6 +2017,10 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 }
 
 func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate, rawBytes uint64, dictAvailable, trustCompetition bool) vlogAutoCandidate {
+	return s.maybeSwitchWithPolicyForPayload(target, rawBytes, dictAvailable, trustCompetition, int(rawBytes), int(rawBytes))
+}
+
+func (s *vlogCompressionSelector) maybeSwitchWithPolicyForPayload(target vlogAutoCandidate, rawBytes uint64, dictAvailable, trustCompetition bool, rawPayloadBytes, unitPayloadBytes int) vlogAutoCandidate {
 	current := s.currentCandidate
 	if s.disableDictLZ4 && current == vlogAutoCandidateDictLZ4 {
 		if dictAvailable {
@@ -2042,7 +2046,21 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 	if isDictCandidate(target) && !dictAvailable {
 		target = blockCandidateFromCodec(s.seedCodec)
 	}
-	if !s.candidateAllowedLocked(target) {
+	byteSplitAligned := unitPayloadBytes > 0 && isAligned4(unitPayloadBytes) && (rawPayloadBytes <= 0 || isAligned4(rawPayloadBytes))
+	if !byteSplitAligned {
+		if target == vlogAutoCandidateBlockZSTDByteSplit4 {
+			target = blockCandidateFromCodec(s.seedCodec)
+		}
+		if !s.candidateAllowedLocked(target) {
+			target = vlogAutoCandidateOff
+		}
+		if current == vlogAutoCandidateBlockZSTDByteSplit4 {
+			s.switches[current][target]++
+			s.currentCandidate = target
+			s.modeBytes = rawBytes
+			return target
+		}
+	} else if !s.candidateAllowedLocked(target) {
 		target = vlogAutoCandidateOff
 	}
 	if current == target {
@@ -2297,7 +2315,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	} else {
 		target = s.preferredCandidateForPayload(dictAvailable, rawPayloadBytes, unitPayloadBytes)
 	}
-	chosen := s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, hasComp)
+	chosen := s.maybeSwitchWithPolicyForPayload(target, rawBytes, dictAvailable, hasComp, rawPayloadBytes, unitPayloadBytes)
 	mode, codec := candidateWriteMode(chosen, s.seedCodec)
 	if hasComp && chosen == target {
 		s.lastGeometry = compGeom

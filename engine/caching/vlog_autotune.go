@@ -91,8 +91,8 @@ func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k in
 		}
 		reason = geom.Reason
 	}
-	var decodeNsEst int64
-	if profile.AvgSampleBytes > 0 {
+	decodeNsEst := profile.DecodeNsEstimate
+	if decodeNsEst <= 0 && profile.AvgSampleBytes > 0 {
 		id := compresspolicy.CandidateID{Codec: codec, IsDict: profile.DictHash != 0}
 		_, decNsPerKiB := compresspolicy.DefaultCalibrator().EffectiveCosts(id, int64(profile.AvgSampleBytes))
 		if decNsPerKiB > 0 {

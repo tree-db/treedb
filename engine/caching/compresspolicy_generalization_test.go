@@ -11,6 +11,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compression"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
@@ -583,5 +584,36 @@ func TestCP5_RecoveryProbeTriesUnprobedBeforeFailedCodec(t *testing.T) {
 	s.incompressibleStreak = 0
 	if next := s.maybeSwitchWithPolicy(vlogAutoCandidateBlockLZ4, 1024, false, false); next != vlogAutoCandidateBlockMinLZ {
 		t.Fatalf("maybeSwitchWithPolicy switched from measured MinLZ to unprobed LZ4: got %v", next)
+	}
+}
+
+func TestCP5_ByteSplit4DwellRejectedOnUnaligned(t *testing.T) {
+	s := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecMinLZ)
+	s.currentCandidate = vlogAutoCandidateBlockZSTDByteSplit4
+	s.modeBytes = 0
+	s.dwellBytes = 1 << 20
+	got := s.maybeSwitchWithPolicyForPayload(vlogAutoCandidateBlockMinLZ, 4095, false, true, 4095, 4095)
+	if got == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("dwell retained ByteSplit4 on unaligned 4095B payload")
+	}
+	// Aligned payload within dwell window still keeps ByteSplit4.
+	s.currentCandidate = vlogAutoCandidateBlockZSTDByteSplit4
+	s.modeBytes = 0
+	gotAligned := s.maybeSwitchWithPolicyForPayload(vlogAutoCandidateBlockMinLZ, 4096, false, true, 4096, 4096)
+	if gotAligned != vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("expected dwell to retain ByteSplit4 on aligned 4096B payload, got %v", gotAligned)
+	}
+}
+
+func TestCP5_AutotuneCandidatePreservesMeasuredDecodeCost(t *testing.T) {
+	db := &DB{}
+	const measured = int64(123456)
+	got := db.valueLogAutotuneCandidate(&compression.ActiveProfile{
+		AvgSampleBytes:   4096,
+		DecodeNsEstimate: measured,
+		TotalRatio:       0.5,
+	}, 4)
+	if got.DecodeNsEstimate != measured {
+		t.Fatalf("DecodeNsEstimate = %d, want measured %d", got.DecodeNsEstimate, measured)
 	}
 }

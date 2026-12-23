@@ -46,7 +46,14 @@ const (
 // globalSortCompressSpillChunks controls whether temporary local spill chunks
 // use adaptive s2 compression (storing compressed bytes only when s2 achieves
 // meaningful shrinkage, otherwise storing raw bytes without decode overhead).
-var globalSortCompressSpillChunks = true
+// Disabled by default because ephemeral Phase 1/3 spill chunks already use
+// columnar + local-dictionary encoding on local storage; avoiding s2 saves
+// substantial CPU and decode allocations during large compactions.
+var globalSortCompressSpillChunks = false
+
+// maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
+// scatter total budget when callers do not specify GlobalSortMergeMemoryBudgetBytes.
+const maxGlobalSortInMemAutoTotalBudgetBytes int64 = 4 << 30
 
 // globalSortMergeDirectDisjointCompactions counts compactions that used the
 // zero-spill disjoint-range direct fast path (observed in unit tests).
@@ -2266,6 +2273,51 @@ func (s *globalSortSpillDecodeScratch) ensureRemap(n int) []uint32 {
 // encodeGlobalSortSpillChunk encodes a subset of rows from one L0 part in a
 // compact columnar format (with local dictionary deduplication for strings)
 // ready for s2 compression.
+func resolveGlobalSortInMemScatterTotalBudget(explicitMemBudget int64) int64 {
+	if explicitMemBudget > 0 {
+		return explicitMemBudget
+	}
+	budget := resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+	if budget > maxGlobalSortInMemAutoTotalBudgetBytes {
+		budget = maxGlobalSortInMemAutoTotalBudgetBytes
+	}
+	return budget
+}
+
+func estimateGlobalSortSpillChunkBytes(cols []ColumnStoreColumn, partIDs *globalSortPartIDs, n int) int {
+	if n <= 0 {
+		return 4
+	}
+	est := 4
+	if partIDs != nil {
+		if partIDs.isDenseRange {
+			est += n * 9
+		} else if partIDs.fixedWidth > 0 {
+			est += n * (partIDs.fixedWidth + 1)
+		} else {
+			est += n * 16
+		}
+	}
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			est += 1 + n*8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			est += 1 + n*4
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			est += 1 + n*2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			est += 1 + n
+		case ColumnStoreValueString:
+			// Flag byte + dict count header + 1-byte code baseline per row.
+			est += 5 + n
+		default:
+			est += 1 + n*4
+		}
+	}
+	return est
+}
+
 func encodeGlobalSortSpillChunk(
 	dst []byte,
 	cols []ColumnStoreColumn,
@@ -2279,8 +2331,16 @@ func encodeGlobalSortSpillChunk(
 	if scratch == nil {
 		scratch = &globalSortSpillEncodeScratch{}
 	}
-	dst = dst[:0]
 	n := len(refs)
+	if estCap := estimateGlobalSortSpillChunkBytes(cols, partIDs, n); cap(dst) < estCap {
+		newCap := cap(dst) * 2
+		if newCap < estCap {
+			newCap = estCap
+		}
+		dst = make([]byte, 0, newCap)
+	} else {
+		dst = dst[:0]
+	}
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
 	if partIDs.isDenseRange {
 		dst = slices.Grow(dst, n*9)
@@ -4273,6 +4333,17 @@ func (s *globalSortSpillStream) open(path string) error {
 	return nil
 }
 
+func growGlobalSortByteBuf(buf []byte, need int) []byte {
+	if cap(buf) >= need {
+		return buf[:need]
+	}
+	newCap := cap(buf) * 2
+	if newCap < need {
+		newCap = need
+	}
+	return make([]byte, need, newCap)
+}
+
 func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	_, err := io.ReadFull(s.br, s.hdr[:])
 	if errors.Is(err, io.EOF) {
@@ -4285,23 +4356,18 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	compressed := (rawHdr & globalSortSpillChunkCompressedFlag) != 0
 	payloadLen := int(rawHdr &^ globalSortSpillChunkCompressedFlag)
 	if !compressed {
-		if cap(s.rawBuf) < payloadLen {
-			s.rawBuf = make([]byte, payloadLen)
-		} else {
-			s.rawBuf = s.rawBuf[:payloadLen]
-		}
+		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, payloadLen)
 		if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
 			return nil, false, err
 		}
 		return s.rawBuf, true, nil
 	}
-	if cap(s.compBuf) < payloadLen {
-		s.compBuf = make([]byte, payloadLen)
-	} else {
-		s.compBuf = s.compBuf[:payloadLen]
-	}
+	s.compBuf = growGlobalSortByteBuf(s.compBuf, payloadLen)
 	if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
 		return nil, false, err
+	}
+	if decLen, decErr := s2.DecodedLen(s.compBuf); decErr == nil && decLen > cap(s.rawBuf) {
+		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, decLen)
 	}
 	decoded, err := s2.Decode(s.rawBuf[:cap(s.rawBuf)], s.compBuf)
 	if err != nil {
@@ -6377,10 +6443,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		globalSortMergeDirectDisjointCompactions.Add(1)
 	} else {
 		bucketCount = len(splitters) + 1
-		_, inMemPerWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, bucketCount, state.cfg.Columns, targetRows)
+		inMemTotalBudget := resolveGlobalSortInMemScatterTotalBudget(opts.GlobalSortMergeMemoryBudgetBytes)
 		totalEstBytes := estimateGlobalSortTotalInputBytes(view.AssetRefs, typedRefsByGen, state.cfg.Columns)
 		usedInMem := false
-		if totalEstBytes > 0 && totalEstBytes <= inMemPerWorkerBudget {
+		if totalEstBytes > 0 && totalEstBytes <= inMemTotalBudget {
 			inMemBuckets, physBytesRead, err = c.partitionInsertOnlyPartsInMemory(
 				ctx,
 				state,
@@ -6395,7 +6461,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				bucketCount,
 				opts.ReadIntegrity,
 				opts.GlobalSortMergeMemoryBudgetBytes,
-				inMemPerWorkerBudget,
+				inMemTotalBudget,
 			)
 			if err == nil {
 				usedInMem = true

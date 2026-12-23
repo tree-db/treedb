@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1917,5 +1919,82 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 	}
 	if spillChunks == 0 {
 		t.Fatalf("expected Phase 1 scatter spill chunks > 0 after fallback payload exceeded budget, got 0")
+	}
+}
+
+func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) {
+	// Explicit budget is honored verbatim as the total Phase 1 scatter budget
+	// (not divided by worker count).
+	if got := resolveGlobalSortInMemScatterTotalBudget(512 << 20); got != 512<<20 {
+		t.Fatalf("explicit budget: got %d want %d", got, 512<<20)
+	}
+	// Auto budget is positive and capped safely at maxGlobalSortInMemAutoTotalBudgetBytes.
+	auto := resolveGlobalSortInMemScatterTotalBudget(0)
+	if auto <= 0 || auto > maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("auto budget out of bounds: got %d (max %d)", auto, maxGlobalSortInMemAutoTotalBudgetBytes)
+	}
+
+	// Spill chunk estimate covers header, dense row IDs, and fixed scalar columns.
+	cols := []ColumnStoreColumn{
+		{Name: "a", ValueType: ColumnStoreValueInt64},
+		{Name: "b", ValueType: ColumnStoreValueInt32},
+		{Name: "c", ValueType: ColumnStoreValueBool},
+		{Name: "d", ValueType: ColumnStoreValueString},
+	}
+	partIDs := &globalSortPartIDs{isDenseRange: true}
+	const n = 100
+	wantMin := 4 + n*9 + (1 + n*8) + (1 + n*4) + (1 + n) + (5 + n)
+	if got := estimateGlobalSortSpillChunkBytes(cols, partIDs, n); got < wantMin {
+		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
+	}
+
+	// Verify uncompressed (default) and compressed spill frame round-trips
+	// through globalSortSpillStream with pre-sized buffers.
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
+			prev := globalSortCompressSpillChunks
+			globalSortCompressSpillChunks = compress
+			defer func() { globalSortCompressSpillChunks = prev }()
+
+			path := filepath.Join(t.TempDir(), "chunk.spill")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("create spill file: %v", err)
+			}
+			bw := bufio.NewWriterSize(f, 4096)
+			var compBuf []byte
+			p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
+			p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+			if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
+				t.Fatalf("write frame 1: %v", err)
+			}
+			if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
+				t.Fatalf("write frame 2: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close writer: %v", err)
+			}
+
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+
+			got1, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got1, p1) {
+				t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
+			}
+			got2, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got2, p2) {
+				t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+			}
+			if _, ok, err := stream.nextChunk(); err != nil || ok {
+				t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
+			}
+		})
 	}
 }

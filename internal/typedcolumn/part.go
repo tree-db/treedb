@@ -2207,11 +2207,16 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				column.Definition.Compression = g.Compression
 				autoLocked = true
 				if g.Compression == CompressionZSTD {
-					norm, normErr := normalizeAutoCodecOptionsForBlock(b.opts.Compression.AutoCodecOptions, g.RawBytes)
+					colClass := columnarBlockClassForColumnType(def.Type)
+					norm, normErr := normalizeAutoCodecOptionsForBlockClass(b.opts.Compression.AutoCodecOptions, g.RawBytes, colClass)
 					if normErr != nil {
 						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, normErr
 					}
-					lockedZSTDLevel = norm.spec.ZSTDLevel
+					intent, intentErr := resolveAutoCodecIntent(b.opts.Compression.AutoCodecOptions)
+					if intentErr != nil {
+						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, intentErr
+					}
+					lockedZSTDLevel = autoCodecTrialZSTDLevel(intent, norm.spec, colClass, b.opts.Compression.AutoCodecOptions, g.RawBytes)
 					autoLockedZSTD = true
 				}
 			}

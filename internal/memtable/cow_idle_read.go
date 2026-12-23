@@ -172,12 +172,7 @@ func (l *COWExternalLease) closeLocked() {
 	}
 	l.closed = true
 	b := l.budget
-	if b.fastExt != nil && b.fastExt.carved != 0 {
-		inUse, _, _ := b.fastUsageLocked()
-		if combined := b.stats.TotalBytes + inUse; combined > b.stats.PeakBytes {
-			b.stats.PeakBytes = combined
-		}
-	}
+	b.updatePeakWithFastLocked()
 	b.stats.TotalBytes -= l.charge
 	b.stats.ReservedBytes -= l.charge
 	b.stats.ExternalBytes -= l.charge

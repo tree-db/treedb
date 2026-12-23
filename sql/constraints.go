@@ -1629,13 +1629,16 @@ func (c *sqlConn) tableHasForeignKeysInTx(tx *collections.Transaction, tableName
 	if c == nil || tx == nil || tableName == "" {
 		return false
 	}
-	if meta, err := tx.Meta(tableName); err == nil && meta.Options.RowSchema != nil {
-		if len(meta.Options.RowSchema.ForeignKeys) > 0 {
-			return true
-		}
+	meta, err := tx.Meta(tableName)
+	if err != nil {
+		return true
+	}
+	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
+		return true
 	}
 	if c.connector != nil && c.connector.mgr != nil {
-		if refs, err := listReferencingFKsInTx(c.connector.mgr, tx, tableName); err == nil && len(refs) > 0 {
+		refs, err := listReferencingFKsInTx(c.connector.mgr, tx, tableName)
+		if err != nil || len(refs) > 0 {
 			return true
 		}
 	}

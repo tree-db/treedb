@@ -4884,7 +4884,8 @@ func exprHasOnlyPureNodes(e Expr, checkIdent func(*IdentExpr) bool) bool {
 		return exprHasOnlyPureNodes(n.Expr, checkIdent)
 	case *FuncExpr:
 		upper := strings.ToUpper(n.Name)
-		if isVolatileGeneratedFuncName(upper) || isAggregateFuncName(upper) {
+		bare := strings.TrimPrefix(upper, "PG_CATALOG.")
+		if isVolatileGeneratedFuncName(upper) || isVolatileGeneratedFuncName(bare) || isAggregateFuncName(bare) {
 			return false
 		}
 		for _, arg := range n.Args {

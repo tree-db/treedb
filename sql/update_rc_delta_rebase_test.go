@@ -180,6 +180,7 @@ func TestSQLReadCommittedDeltaRebaseEligibilityMatrix(t *testing.T) {
 		{"non_delta_set_point", stdsql.LevelReadCommitted, `UPDATE acc SET balance = 500 WHERE id = 1`, false},
 		{"non_delta_set_from", stdsql.LevelReadCommitted, `UPDATE acc SET balance = v.delta FROM (VALUES (1, 500)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"from_volatile_expr", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (v.delta + CASE WHEN random() >= 0 THEN 1 ELSE 0 END) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
+		{"from_pg_catalog_volatile_expr", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (v.delta + CASE WHEN pg_catalog.random() >= 0 THEN 1 ELSE 0 END) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"from_target_rhs_ref", stdsql.LevelReadCommitted, `UPDATE acc SET balance = balance + (acc.balance - acc.balance + v.delta) FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
 		{"repeatable_read_point", stdsql.LevelRepeatableRead, `UPDATE acc SET balance = balance + 1 WHERE id = 1`, false},
 		{"repeatable_read_from", stdsql.LevelRepeatableRead, `UPDATE acc SET balance = balance + v.delta FROM (VALUES (1, 1)) AS v(id, delta) WHERE acc.id = v.id`, false},
@@ -706,6 +707,73 @@ func TestSQLReadCommittedDeltaRebaseFallbackAndSavepoint(t *testing.T) {
 		}
 		if b1 != 100 || b2 != 100 || b3 != 107 || s1 != 32700 || s2 != 10 {
 			t.Fatalf("unexpected final state: b=(%d,%d,%d) s2=(%d,%d), want b=(100,100,107) s2=(32700,10)", b1, b2, b3, s1, s2)
+		}
+	})
+
+	t.Run("null_balance_plus_delta_concurrent_with_non_null_commit", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance BIGINT, note TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance, note) VALUES (1, NULL, 'a'), (2, NULL, 'b')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		// Case 1: tx1 adds +10 while balance is NULL; tx2 concurrently sets id=1 to 50 and commits.
+		// At commit rebase, tx1 must apply +10 to live balance 50 -> 60.
+		// On id=2, tx2 only touches note (balance stays NULL), so tx1 must keep balance NULL.
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 Begin: %v", err)
+		}
+		before := sqlReadCommittedDeltaRebaseHits.Load()
+		if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 10), (2, 10)) AS v(id, delta) WHERE accounts.id = v.id`); err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("tx1 UPDATE: %v", err)
+		}
+		if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 1 {
+			_ = tx1.Rollback()
+			t.Fatalf("tx1 delta rebase hits = %d, want 1", delta)
+		}
+
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("tx2 Begin: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = 50 WHERE id = 1`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 UPDATE id=1: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET note = 'updated' WHERE id = 2`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 UPDATE id=2: %v", err)
+		}
+		if err := tx2.Commit(); err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+		if err := tx1.Commit(); err != nil {
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		var b1, b2 stdsql.NullInt64
+		var note2 string
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&b1); err != nil {
+			t.Fatalf("select id=1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance, note FROM accounts WHERE id = 2`).Scan(&b2, &note2); err != nil {
+			t.Fatalf("select id=2: %v", err)
+		}
+		if !b1.Valid || b1.Int64 != 60 {
+			t.Fatalf("id=1 balance = %+v, want 60", b1)
+		}
+		if b2.Valid || note2 != "updated" {
+			t.Fatalf("id=2 = (balance=%+v, note=%q), want (NULL, %q)", b2, note2, "updated")
 		}
 	})
 }

@@ -2566,13 +2566,23 @@ func execUpdateInTx(
 	}
 	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
-	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
+	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0
 	hasFKs := conn != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table)
+	hasConstraints := conn != nil && (hasChecks || hasFKs)
 	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
 	partGuard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table)
+	hasStagedTableDDL := false
+	if tx != nil && tx.HasStagedDDL() {
+		for _, ddl := range tx.StagedDDLCollections() {
+			if ddl.Name == stmt.Table && (ddl.StagedCreated || ddl.StagedDropped || ddl.SchemaAltered) {
+				hasStagedTableDDL = true
+				break
+			}
+		}
+	}
 	deltaRebaseBaseEligible := tx != nil &&
 		tx.Isolation() == collections.IsolationReadCommitted &&
-		!tx.IsStagedCreated(stmt.Table) &&
+		!hasStagedTableDDL &&
 		col != nil &&
 		meta.Options.RowSchema != nil &&
 		len(stmt.Returning) == 0 &&
@@ -2659,8 +2669,10 @@ func execUpdateInTx(
 					if !chg {
 						return nil, false, nil
 					}
-					if dErr := validateDomainIncOpsOnTxDoc(rebaseCtx, mgr, col, schema, stmt.Table, id, format, repl, patchedJSON, rowOps); dErr != nil {
-						return nil, false, dErr
+					if hasDomainInc {
+						if dErr := validateDomainIncOpsOnTxDoc(rebaseCtx, mgr, col, schema, stmt.Table, id, format, repl, patchedJSON, rowOps); dErr != nil {
+							return nil, false, dErr
+						}
 					}
 					if rowNarrow || hasChecks {
 						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)

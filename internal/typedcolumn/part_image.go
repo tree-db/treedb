@@ -187,7 +187,12 @@ type ColumnPartImageOptions struct {
 	// SectionCompression compresses eligible whole-image sections. It is
 	// intentionally limited to sections whose raw length can be recovered from
 	// existing manifest fields without a TCIM/TCS1 format change.
-	SectionCompression              Compression
+	SectionCompression Compression
+	// SectionZSTDLevel selects the ZSTD encoder level for explicit non-auto
+	// CompressionZSTD whole-image sections. Zero defaults to ZSTDLevelDefault;
+	// L0 bulk ingest sets ZSTDLevelFastest to avoid zstd.doubleFastEncoder
+	// CPU and ~16 MiB/worker live encoder state while keeping wire format "zstd".
+	SectionZSTDLevel                compresspolicy.ZSTDLevelHint
 	SectionAutoCodec                bool
 	SectionAutoCodecOptions         AutoCodecOptions
 	RowLocatorSectionCompression    Compression
@@ -1661,12 +1666,13 @@ func encodePreparedDictionaryCompact(prepared preparedDictionarySection, minCapa
 }
 
 type encodedIndexedDictionaryColumn struct {
-	name       string
-	entryCount uint32
-	flags      uint16
-	codec      Compression
-	rawLen     uint64
-	payload    []byte
+	name          string
+	entryCount    uint32
+	flags         uint16
+	codec         Compression
+	rawLen        uint64
+	payloadOffset int
+	payloadLen    int
 }
 
 func frontCodedDictExpandedBound(rawLen, maxBytes uint64) uint64 {
@@ -1794,7 +1800,11 @@ func shouldUseFrontCodedDictionaryBlock(
 func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
 	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
 	indexBytes := dictionaryIndexedHeaderBytes
-	payloadBytes := 0
+	payloadCapHint := min(prepared.compactSize, prepared.rawSize) / 16
+	if payloadCapHint > 64<<10 {
+		payloadCapHint = 64 << 10
+	}
+	payloadBuf := make([]byte, 0, payloadCapHint)
 	var rawScratch []byte
 	var frontScratch []byte
 	var encScratch []byte
@@ -1823,7 +1833,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		if uint64(entryCount) > uint64(^uint32(0)) {
 			return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: dictionary %s entry count=%d exceeds uint32", col.name, entryCount)
 		}
-		var storedPayload []byte
+		payloadOffset := len(payloadBuf)
 		storedCodec := CompressionNone
 		storedRawLen := uint64(denseRawSize)
 		if denseRawSize > 0 {
@@ -1856,7 +1866,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				flags = dictionaryIndexedFlagFrontCoded
 				storedCodec = CompressionNone
 				storedRawLen = uint64(len(frontScratch))
-				storedPayload = append([]byte(nil), frontScratch...)
+				payloadBuf = append(payloadBuf, frontScratch...)
 			} else {
 				if cap(rawScratch) < denseRawSize {
 					rawScratch = make([]byte, 0, denseRawSize)
@@ -1909,7 +1919,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					}
 				}
 				storedCodec = chosen.section.Compression
-				storedPayload = append([]byte(nil), chosen.data...)
+				payloadBuf = append(payloadBuf, chosen.data...)
 			}
 		}
 		if cap(rawScratch) > autoCodecMaxPooledScratchBytes {
@@ -1919,36 +1929,32 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 			frontScratch = nil
 		}
 		blocks[i] = encodedIndexedDictionaryColumn{
-			name:       col.name,
-			entryCount: uint32(entryCount),
-			flags:      flags,
-			codec:      storedCodec,
-			rawLen:     storedRawLen,
-			payload:    storedPayload,
+			name:          col.name,
+			entryCount:    uint32(entryCount),
+			flags:         flags,
+			codec:         storedCodec,
+			rawLen:        storedRawLen,
+			payloadOffset: payloadOffset,
+			payloadLen:    len(payloadBuf) - payloadOffset,
 		}
-		payloadBytes += len(storedPayload)
 	}
 
-	totalBytes := indexBytes + payloadBytes
+	totalBytes := indexBytes + len(payloadBuf)
 	enc := columnPartImageEncoder{buf: make([]byte, 0, max(totalBytes, b.encoderCapacity))}
 	enc.u32(dictionaryDenseMagic)
 	enc.u16(dictionaryIndexedVersion)
 	enc.u16(0)
 	enc.u32(uint32(len(blocks)))
-	offset := uint64(indexBytes)
 	for _, block := range blocks {
 		enc.str(block.name)
 		enc.u32(block.entryCount)
 		enc.u16(block.flags)
 		enc.u16(uint16(block.codec))
-		enc.u64(offset)
-		enc.u64(uint64(len(block.payload)))
+		enc.u64(uint64(indexBytes + block.payloadOffset))
+		enc.u64(uint64(block.payloadLen))
 		enc.u64(block.rawLen)
-		offset += uint64(len(block.payload))
 	}
-	for _, block := range blocks {
-		enc.buf = append(enc.buf, block.payload...)
-	}
+	enc.buf = append(enc.buf, payloadBuf...)
 	data := enc.bytes()
 	section.Encoding = EncodingDictionaryDense
 	section.Compression = CompressionNone
@@ -2241,7 +2247,8 @@ func (b *columnPartImageBuilder) sectionUsesAutoCodec(kind ColumnPartImageSectio
 }
 
 func (b *columnPartImageBuilder) selectSectionPayload(section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
-	return selectImageSectionPayloadWithAutoCodecForColumns(section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
+	selected, _, err := b.selectSectionPayloadIntoWithLogicalSize(nil, section, data, 0, compression, useAuto)
+	return selected, err
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
@@ -2249,6 +2256,23 @@ func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section Co
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
+	if !useAuto && b.opts.BuildCodec == nil && compression == CompressionZSTD && b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault {
+		if !canCompressImageSection(section, len(data), compression) {
+			section.Length = len(data)
+			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
+				section.RawBytes = len(data)
+			}
+			return columnPartImageSectionData{section: section, data: data}, dst, nil
+		}
+		selection, err := admitCompressionIntoWithZSTDLevel(dst[:0], data, 0, compression, b.opts.SectionZSTDLevel)
+		if err != nil {
+			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
+		}
+		section.Compression = selection.Actual
+		section.RawBytes = len(data)
+		section.Length = len(selection.Payload)
+		return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, nil
+	}
 	return selectImageSectionPayloadWithAutoCodecIntoForColumnsAndLogicalSize(dst, section, data, logicalSize, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
 }
 

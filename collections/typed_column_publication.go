@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -677,7 +678,13 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 		PartBuild:          part.Metrics.PartBuild,
 	}
 	imageStart := time.Now()
-	img, err := typedcolumn.PrepareColumnPartImage(part.Part, typedColumnPublicationImageOptions(part))
+	imageOpts := typedColumnPublicationImageOptions(part)
+	if !imageOpts.SectionAutoCodec && imageOpts.SectionCompression == typedcolumn.CompressionZSTD {
+		// L0 ingest uses SpeedFastest for explicit ZSTD sections to avoid
+		// zstd.doubleFastEncoder CPU and ~16 MiB/worker live encoder state.
+		imageOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
+	}
+	img, err := typedcolumn.PrepareColumnPartImage(part.Part, imageOpts)
 	if err != nil {
 		return nil, err
 	}

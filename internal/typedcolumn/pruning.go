@@ -1,7 +1,9 @@
 package typedcolumn
 
 import (
+	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 
 	"treedb.dev/internal/crc"
@@ -527,11 +529,20 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 			index.Entries = append(index.Entries, Int64PruningEntry{Value: value, Row: block.Descriptor.FirstRow + row})
 		}
 	}
-	sort.Slice(index.Entries, func(i, j int) bool {
-		if index.Entries[i].Value != index.Entries[j].Value {
-			return index.Entries[i].Value < index.Entries[j].Value
+	slices.SortFunc(index.Entries, func(a, b Int64PruningEntry) int {
+		if a.Value != b.Value {
+			if a.Value < b.Value {
+				return -1
+			}
+			return 1
 		}
-		return index.Entries[i].Row < index.Entries[j].Row
+		if a.Row < b.Row {
+			return -1
+		}
+		if a.Row > b.Row {
+			return 1
+		}
+		return 0
 	})
 	if err := ValidateInt64ValueRowIndex(index, desc, columnDesc, column); err != nil {
 		return Int64ValueRowIndex{}, false, err
@@ -552,34 +563,58 @@ func encodeColumnPartPruningSectionWithPartIDOffsets(pruning ColumnPartPruning, 
 	if pruning.Empty() {
 		return nil, nil, nil
 	}
-	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
-	enc.u32(columnPartPruningSectionMagic)
-	enc.u16(columnPartPruningSectionVersion)
-	enc.u16(0)
-	offsets := make([]int, 0, 1+len(pruning.Int64))
-	offsets = append(offsets, len(enc.buf))
-	enc.u64(pruning.PartID)
-	enc.i64(int64(pruning.Rows))
 	names := make([]string, 0, len(pruning.Int64))
 	for name := range pruning.Int64 {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// Exact section size: header (28) + sum(envelope + payload) per column.
+	totalBytes := 28
+	for _, name := range names {
+		index := pruning.Int64[name]
+		payloadBytes, err := int64PruningPayloadEncodedBytes(index)
+		if err != nil {
+			return nil, nil, err
+		}
+		envBytes := columnPruningEnvelopeEncodedBytes(index.Envelope)
+		next, err := checkedAddInt(totalBytes, envBytes, "column pruning section bytes")
+		if err != nil {
+			return nil, nil, err
+		}
+		totalBytes, err = checkedAddInt(next, payloadBytes, "column pruning section bytes")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	enc := columnPartImageEncoder{buf: make([]byte, 0, max(totalBytes, capacity))}
+	enc.u32(columnPartPruningSectionMagic)
+	enc.u16(columnPartPruningSectionVersion)
+	enc.u16(0)
+	offsets := make([]int, 0, 1+len(names))
+	offsets = append(offsets, len(enc.buf))
+	enc.u64(pruning.PartID)
+	enc.i64(int64(pruning.Rows))
 	enc.u32(uint32(len(names)))
 	for _, name := range names {
 		index := pruning.Int64[name]
-		payload, err := encodeInt64PruningPayload(index)
+		payloadBytes, err := int64PruningPayloadEncodedBytes(index)
 		if err != nil {
 			return nil, nil, err
 		}
 		envelope := index.Envelope
-		envelope.PayloadLength = len(payload)
-		envelope.PayloadChecksum = crc.Checksum(payload)
+		envelope.PayloadLength = payloadBytes
+		envelope.PayloadChecksum = 0
 		offsets = append(offsets, len(enc.buf)+4)
 		if err := encodeColumnPruningEnvelope(&enc, envelope); err != nil {
 			return nil, nil, err
 		}
-		enc.buf = append(enc.buf, payload...)
+		// Envelope ends with [u32 PayloadChecksum][u32 0]; patch checksum after
+		// appending the payload directly into enc.buf (zero intermediate copy).
+		checksumOffset := len(enc.buf) - 8
+		payloadStart := len(enc.buf)
+		appendInt64PruningPayload(&enc, index)
+		checksum := crc.Checksum(enc.buf[payloadStart:])
+		binary.LittleEndian.PutUint32(enc.buf[checksumOffset:checksumOffset+4], checksum)
 	}
 	return enc.bytes(), offsets, nil
 }
@@ -729,11 +764,10 @@ func encodeColumnPruningEnvelope(enc *columnPartImageEncoder, envelope ColumnPru
 	enc.i64(int64(envelope.NullCount))
 	enc.i64(int64(envelope.DefaultCount))
 	enc.str(string(envelope.PayloadKind))
-	operations := make([]string, len(envelope.Operations))
-	for i, op := range envelope.Operations {
-		operations[i] = string(op)
+	enc.u32(uint32(len(envelope.Operations)))
+	for _, op := range envelope.Operations {
+		enc.str(string(op))
 	}
-	enc.stringSlice(operations)
 	enc.i64(int64(envelope.PayloadLength))
 	enc.u32(envelope.PayloadChecksum)
 	enc.u32(0)
@@ -840,24 +874,33 @@ func decodeColumnPruningEnvelope(dec *columnPartImageDecoder) (ColumnPruningEnve
 	return ColumnPruningEnvelope{Version: version, PartID: partID, ColumnName: columnName, ColumnType: columnType, Encoding: encoding, Compression: compression, Rows: rows, Blocks: blocks, NullCount: nullCount, DefaultCount: defaultCount, PayloadKind: ColumnPruningPayloadKind(payloadKind), Operations: operations, PayloadLength: payloadLength, PayloadChecksum: payloadChecksum}, nil
 }
 
-func encodeInt64PruningPayload(index Int64ValueRowIndex) ([]byte, error) {
+func int64PruningPayloadEncodedBytes(index Int64ValueRowIndex) (int, error) {
 	blocksBytes, err := checkedMulInt(len(index.Blocks), int64PruningBlockEncodedBytes, "int64 pruning payload block bytes")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	entriesBytes, err := checkedMulInt(len(index.Entries), 16, "int64 pruning payload entry bytes")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	payloadBytes, err := checkedAddInt(36, blocksBytes, "int64 pruning payload bytes")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	payloadBytes, err = checkedAddInt(payloadBytes, entriesBytes, "int64 pruning payload bytes")
-	if err != nil {
-		return nil, err
+	return checkedAddInt(payloadBytes, entriesBytes, "int64 pruning payload bytes")
+}
+
+func columnPruningEnvelopeEncodedBytes(envelope ColumnPruningEnvelope) int {
+	// Fixed fields: 2+2+8 + 4 + 2+2+2+2 + 8+8+8+8 + 4 + 4 + 8+4+4 = 80 bytes
+	// plus variable string bytes for ColumnName, PayloadKind, and Operations.
+	size := 80 + len(envelope.ColumnName) + len(envelope.PayloadKind)
+	for _, op := range envelope.Operations {
+		size += 4 + len(op)
 	}
-	enc := columnPartImageEncoder{buf: make([]byte, 0, payloadBytes)}
+	return size
+}
+
+func appendInt64PruningPayload(enc *columnPartImageEncoder, index Int64ValueRowIndex) {
 	enc.u16(Int64PruningPayloadVersion)
 	enc.u16(0)
 	enc.i64(int64(index.Rows))
@@ -877,6 +920,15 @@ func encodeInt64PruningPayload(index Int64ValueRowIndex) ([]byte, error) {
 		enc.i64(entry.Value)
 		enc.i64(int64(entry.Row))
 	}
+}
+
+func encodeInt64PruningPayload(index Int64ValueRowIndex) ([]byte, error) {
+	payloadBytes, err := int64PruningPayloadEncodedBytes(index)
+	if err != nil {
+		return nil, err
+	}
+	enc := columnPartImageEncoder{buf: make([]byte, 0, payloadBytes)}
+	appendInt64PruningPayload(&enc, index)
 	return enc.bytes(), nil
 }
 

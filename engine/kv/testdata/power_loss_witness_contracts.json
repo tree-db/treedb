@@ -457,7 +457,7 @@
       "state": {
         "root_meta_generation": "selected_commit_seq=17 fallback_commit_seq=16",
         "freelist_generation": "generation=persisted",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=13",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=11",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=19",
         "durable_lsn": "durable_wal_lsn=0 durable_root_commit_seq=17",

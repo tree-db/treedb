@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"time"
 
 	"treedb.dev/internal/commitlog"
@@ -35,6 +36,13 @@ type NativeCommandWALTicketProvider interface {
 type NativeCommandWALTicketTracker interface {
 	CurrentCommandWALTicket() uint64
 	AwaitCommandWALTicketDurable(ticket uint64) error
+}
+
+// NativeCommandWALTicketContextTracker optionally extends
+// NativeCommandWALTicketTracker with a context-cancellable durability wait so
+// cancellation releases the waiter without leaking goroutines.
+type NativeCommandWALTicketContextTracker interface {
+	AwaitCommandWALTicketDurableContext(ctx context.Context, ticket uint64) error
 }
 
 // NativeCommandWALCompletionResult reports the assignment and wait of this
@@ -107,6 +115,19 @@ func (db *DB) AwaitCommandWALTicketDurable(ticket uint64) error {
 		return tracker.AwaitCommandWALTicketDurable(ticket)
 	}
 	return nil
+}
+
+// AwaitCommandWALTicketDurableContext blocks outside caller locks until ticket
+// has completed durable WAL sync, the group enters a terminal error state, or
+// ctx is canceled. It never forces a sync or mutates publication ordering.
+func (db *DB) AwaitCommandWALTicketDurableContext(ctx context.Context, ticket uint64) error {
+	if ticket == 0 || db == nil || !db.commandWAL || db.resolvedProfile != ProfileCommandWALDurable {
+		return nil
+	}
+	if tracker, ok := db.nativeCommandWALCompletion.(NativeCommandWALTicketContextTracker); ok {
+		return tracker.AwaitCommandWALTicketDurableContext(ctx, ticket)
+	}
+	return db.AwaitCommandWALTicketDurable(ticket)
 }
 
 // AnnounceNativeDurableWaiter announces a durable native producer queued on a

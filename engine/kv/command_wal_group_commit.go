@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -30,6 +31,11 @@ const (
 	defaultPublicCommandWALGroupMaxBytes                 = 32 << 20
 )
 
+type publicCommandWALTicketWaiter struct {
+	ticket uint64
+	done   chan struct{}
+}
+
 type publicCommandWALGroupCommit struct {
 	mu                        sync.Mutex
 	cond                      sync.Cond
@@ -56,6 +62,7 @@ type publicCommandWALGroupCommit struct {
 	pendingForceTickets       []uint64
 	pendingTriggered          bool
 	retryableErrors           map[uint64]error
+	ticketWaiters             map[*publicCommandWALTicketWaiter]struct{}
 	delay                     time.Duration
 	peerDelay                 time.Duration
 	peerMaxDelay              time.Duration
@@ -658,9 +665,22 @@ func (group *publicCommandWALGroupCommit) allocateTicketLocked() (uint64, error)
 	return group.nextTicket, nil
 }
 
+func (group *publicCommandWALGroupCommit) wakeTicketWaitersLocked() {
+	if len(group.ticketWaiters) == 0 {
+		return
+	}
+	for w := range group.ticketWaiters {
+		if group.terminalErr != nil || group.completedTicket >= w.ticket {
+			delete(group.ticketWaiters, w)
+			close(w.done)
+		}
+	}
+}
+
 func (group *publicCommandWALGroupCommit) setCompletedTicketLocked(v uint64) {
 	group.completedTicket = v
 	group.completedTicketAtomic.Store(v)
+	group.wakeTicketWaitersLocked()
 }
 
 func (group *publicCommandWALGroupCommit) currentTicket() uint64 {
@@ -674,23 +694,76 @@ func (group *publicCommandWALGroupCommit) currentTicket() uint64 {
 // durable WAL sync or the group enters a terminal error state. It never forces
 // a sync or mutates publishTicket.
 func (group *publicCommandWALGroupCommit) awaitTicketDurable(ticket uint64) error {
+	return group.awaitTicketDurableContext(context.Background(), ticket)
+}
+
+// awaitTicketDurableContext blocks outside caller locks until ticket has
+// completed durable WAL sync, the group enters a terminal error state, or ctx
+// is canceled. It never forces a sync or mutates publishTicket. Cancellable
+// waiters register a private channel so cancellation wakes only the canceled
+// waiter without broadcasting on the shared group condition variable.
+func (group *publicCommandWALGroupCommit) awaitTicketDurableContext(ctx context.Context, ticket uint64) error {
 	if group == nil || ticket == 0 {
 		return nil
 	}
 	if group.completedTicketAtomic.Load() >= ticket && !group.hasTerminalErr.Load() {
 		return nil
 	}
-	group.mu.Lock()
-	for group.completedTicket < ticket && group.terminalErr == nil {
-		if group.cond.L == nil {
-			group.mu.Unlock()
-			return nil
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		group.cond.Wait()
 	}
-	err := group.terminalErr
+	group.mu.Lock()
+	if group.completedTicket >= ticket || group.terminalErr != nil {
+		err := group.terminalErr
+		group.mu.Unlock()
+		return err
+	}
+	if group.cond.L == nil {
+		group.mu.Unlock()
+		return nil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		for group.completedTicket < ticket && group.terminalErr == nil {
+			if group.cond.L == nil {
+				group.mu.Unlock()
+				return nil
+			}
+			group.cond.Wait()
+		}
+		err := group.terminalErr
+		group.mu.Unlock()
+		return err
+	}
+	waiter := &publicCommandWALTicketWaiter{
+		ticket: ticket,
+		done:   make(chan struct{}),
+	}
+	if group.ticketWaiters == nil {
+		group.ticketWaiters = make(map[*publicCommandWALTicketWaiter]struct{})
+	}
+	group.ticketWaiters[waiter] = struct{}{}
 	group.mu.Unlock()
-	return err
+
+	select {
+	case <-waiter.done:
+		group.mu.Lock()
+		err := group.terminalErr
+		group.mu.Unlock()
+		return err
+	case <-ctx.Done():
+		group.mu.Lock()
+		if _, pending := group.ticketWaiters[waiter]; pending {
+			delete(group.ticketWaiters, waiter)
+			group.mu.Unlock()
+			return ctx.Err()
+		}
+		// Already woken by durability completion or terminal error.
+		err := group.terminalErr
+		group.mu.Unlock()
+		return err
+	}
 }
 
 func (group *publicCommandWALGroupCommit) awaitRegistered(tdb *DB, ticket uint64, leader, force, observeWait bool) (uint64, error) {
@@ -835,6 +908,7 @@ func (group *publicCommandWALGroupCommit) setTerminalErrLocked(err error) {
 		// fast-path readers checking completedTicketAtomic then hasTerminalErr
 		// cannot miss a terminal sync error.
 		group.hasTerminalErr.Store(true)
+		group.wakeTicketWaitersLocked()
 	}
 }
 

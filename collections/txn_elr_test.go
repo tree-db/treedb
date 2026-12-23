@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1137,6 +1138,175 @@ func TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions(t *testing.T) {
 	}
 	if got := elrDecodeBalance(t, raw); got != 2 {
 		t.Fatalf("absent-temp balance = %d, want 2", got)
+	}
+}
+
+// TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel verifies that
+// when a mutating Transaction.Commit has a nonzero ELR dependency ticket and
+// the wait context is canceled while the ticket is still stalled,
+// ErrCommitAmbiguous and CommitPublicationAccepted errors are preserved instead
+// of masked by context.Canceled, and repeated canceled waits do not leak
+// goroutines.
+func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) {
+	const colName = "elr_ambiguous_cancel"
+	pubDB, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+	elrMustSeedBalance(t, mgr, colName, "acct-2", 200)
+
+	ctx := context.Background()
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var pauseOnce sync.Once
+	undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+			pauseOnce.Do(func() {
+				close(syncEntered)
+				<-releaseSync
+			})
+		}
+		return nil
+	})
+	defer undo()
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx1 begin: %v", err)
+	}
+	if ok, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, colName, []byte("acct-1"), RowLockModeUpdate, false, false); err != nil || !ok {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 lock: ok=%t err=%v", ok, err)
+	}
+	if _, err := tx1.Replace(colName, []byte("acct-1"), []byte(`{"balance":90}`)); err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 put: %v", err)
+	}
+	tx1Done := make(chan error, 1)
+	go func() {
+		tx1Done <- tx1.Commit(ctx)
+	}()
+
+	select {
+	case <-syncEntered:
+	case err := <-tx1Done:
+		close(releaseSync)
+		t.Fatalf("tx1 exited before fdatasync pause: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		t.Fatalf("timed out waiting for tx1 fdatasync pause")
+	}
+
+	backend, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		close(releaseSync)
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	depTicket := backend.CurrentCommandWALTicket()
+	if depTicket == 0 {
+		close(releaseSync)
+		t.Fatalf("expected nonzero depTicket while tx1 is paused in fdatasync")
+	}
+
+	cause := errors.New("post-publication failure")
+	ambiguousErr := fmt.Errorf("wal publish: %w: %w", ErrCommitAmbiguous, cause)
+	acceptedErr := &txnCommittedCleanupError{err: cause}
+	cases := []struct {
+		name         string
+		commitErr    error
+		wantOrig     bool
+		wantAmbig    bool
+		wantAccepted bool
+	}{
+		{name: "err_commit_ambiguous", commitErr: ambiguousErr, wantOrig: true, wantAmbig: true},
+		{name: "commit_publication_accepted", commitErr: acceptedErr, wantOrig: true, wantAccepted: true},
+		{name: "err_txn_conflict", commitErr: ErrTxnConflict, wantOrig: false},
+	}
+
+	baseGoroutines := runtime.NumGoroutine()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSync) }) }
+	t.Cleanup(release)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("tx2 begin: %v", err)
+			}
+			if tx2.elrDepTicket < depTicket {
+				_ = tx2.closeWithoutELRWait()
+				t.Fatalf("tx2.elrDepTicket = %d, want >= %d", tx2.elrDepTicket, depTicket)
+			}
+			if _, err := tx2.Replace(colName, []byte("acct-2"), []byte(`{"balance":210}`)); err != nil {
+				_ = tx2.closeWithoutELRWait()
+				t.Fatalf("tx2 replace: %v", err)
+			}
+			tx2.testCommitWriteErr = tc.commitErr
+			waitEntered := make(chan struct{})
+			tx2.testBeforeELRWait = func() {
+				close(waitEntered)
+			}
+
+			cctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			commitDone := make(chan error, 1)
+			go func() {
+				commitDone <- tx2.Commit(cctx)
+			}()
+
+			select {
+			case <-waitEntered:
+			case got := <-commitDone:
+				t.Fatalf("tx2.Commit returned before entering ELR dependency wait: %v", got)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for tx2.Commit to enter ELR dependency wait")
+			}
+			select {
+			case got := <-commitDone:
+				t.Fatalf("tx2.Commit returned before cancel: %v", got)
+			case <-time.After(2 * time.Millisecond):
+			}
+			cancel()
+
+			var got error
+			select {
+			case got = <-commitDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("tx2.Commit did not unblock on cancel")
+			}
+
+			if tc.wantOrig {
+				if !errors.Is(got, cause) {
+					t.Fatalf("tx2.Commit = %v, want errors.Is(_, %v)", got, cause)
+				}
+				if tc.wantAmbig && !errors.Is(got, ErrCommitAmbiguous) {
+					t.Fatalf("tx2.Commit = %v, want ErrCommitAmbiguous", got)
+				}
+				if tc.wantAccepted && !backenddb.CommitPublicationAccepted(got) {
+					t.Fatalf("tx2.Commit = %v, want CommitPublicationAccepted == true", got)
+				}
+				if errors.Is(got, context.Canceled) {
+					t.Fatalf("tx2.Commit = %v, must preserve original commit error instead of context.Canceled", got)
+				}
+			} else {
+				if !errors.Is(got, context.Canceled) || errors.Is(got, tc.commitErr) {
+					t.Fatalf("tx2.Commit = %v, want context.Canceled without %v", got, tc.commitErr)
+				}
+			}
+		})
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > baseGoroutines+4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines+4 {
+		release()
+		t.Fatalf("goroutine leak after canceled ELR waits: before=%d after=%d", baseGoroutines, got)
+	}
+
+	release()
+	if err := <-tx1Done; err != nil {
+		t.Fatalf("tx1 commit failed: %v", err)
 	}
 }
 

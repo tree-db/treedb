@@ -1,11 +1,15 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"treedb.dev/engine/page"
@@ -162,9 +166,12 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 
 		snap := db.AcquireSnapshot()
-		if snap == nil || snap.state == nil || snap.idx == nil {
+		if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
 			closeRewriteSnapshot(&err, snap)
 			return nil, nil, fmt.Errorf("missing snapshot state")
 		}
@@ -174,21 +181,18 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 		copyByFile := make(map[uint32]int64)
 		var seenGroupedRecords map[groupedRecordKey]struct{}
 
-		roots, err := maintenanceRootsForSnapshot(snap)
+		roots, err := maintenanceRootsForSnapshotWithContext(ctx, snap)
 		if err != nil {
 			return nil, nil, err
 		}
 		roots = dedupeMaintenanceRootsByRootID(roots)
-		for _, root := range roots {
-			iter := tree.New(snap.idx.pager, &snap.reader, root.rootID).
-				IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
-			if err := db.collectValueLogLiveBytesByChunkWithCopy(ctx, iter, liveByChunk, copyByFile, &seenGroupedRecords, snap.state.ValueLogSet, chunkBytes); err != nil {
-				_ = iter.Close()
-				return nil, nil, err
-			}
-			_ = iter.Close()
+		if len(roots) == 0 {
+			return liveByChunk, copyByFile, nil
 		}
 
+		if err := db.collectValueLogLiveBytesByChunkDirect(ctx, snap, roots, liveByChunk, copyByFile, &seenGroupedRecords, chunkBytes); err != nil {
+			return nil, nil, err
+		}
 		return liveByChunk, copyByFile, nil
 	}
 
@@ -200,6 +204,471 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 		return estimate()
 	}
 	return liveByChunk, copyByFile, err
+}
+
+// collectValueLogLiveBytesByChunkDirect walks internal nodes and leaf pages
+// directly using (*node.Node).ForEachLeafValuePtr, avoiding tree.Iterator key
+// reconstruction and inline-value loading. Outer-leaf pointers are sorted in
+// physical (FileID, Offset, SubIndex) order and processed in bounded waves with
+// leaf-cache fast paths, SequentialReader grouped-frame reuse, and the shared
+// bounded reachability extra-worker pool.
+func (db *DB) collectValueLogLiveBytesByChunkDirect(
+	ctx context.Context,
+	snap *Snapshot,
+	roots []maintenanceRoot,
+	liveByChunk map[valueLogChunkKey]int64,
+	copyByFile map[uint32]int64,
+	seenGroupedRecords *map[groupedRecordKey]struct{},
+	chunkBytes int64,
+) error {
+	set := snap.state.ValueLogSet
+	observePtr := func(ptr page.ValuePtr) error {
+		return db.collectValueLogPtrLiveBytes(ptr, seenGroupedRecords, set, func(ptr page.ValuePtr, recordLen uint32) error {
+			chunkOffset, err := valueLogChunkOffsetForPtr(ptr, chunkBytes)
+			if err != nil {
+				return err
+			}
+			// Chunk/file byte budgets include the CRC preceding ptr.Offset;
+			// copyByFile excludes it to match execution MaxCopiedBytes accounting.
+			liveByChunk[valueLogChunkKey{fileID: ptr.FileID, chunkOffset: chunkOffset}] += int64(recordLen) + 4
+			if copyByFile != nil {
+				copyByFile[ptr.FileID] += int64(recordLen)
+			}
+			return nil
+		})
+	}
+
+	verifyAlways := snap.idx.pager.VerifyOnRead()
+	readChecksum := snap.reader.ReadChecksumEnabled()
+	const maxPendingOuterLeaves = 4 << 20
+	const maxWaveLeaves = 65536
+	childStacks := make([][]uint64, 0, 8)
+	var pendingOuterLeaves []pendingOuterLeaf
+
+	flushPendingOuterLeaves := func() error {
+		if len(pendingOuterLeaves) == 0 {
+			return nil
+		}
+		defer func() { pendingOuterLeaves = pendingOuterLeaves[:0] }()
+		if len(pendingOuterLeaves) > 1 {
+			slices.SortFunc(pendingOuterLeaves, func(a, b pendingOuterLeaf) int {
+				if a.fileID != b.fileID {
+					return cmp.Compare(a.fileID, b.fileID)
+				}
+				if a.offset != b.offset {
+					return cmp.Compare(a.offset, b.offset)
+				}
+				if a.subIndex != b.subIndex {
+					return cmp.Compare(a.subIndex, b.subIndex)
+				}
+				return cmp.Compare(a.pageID, b.pageID)
+			})
+		}
+
+		type chunkRange struct{ start, end int }
+		type workerResult struct {
+			err  error
+			ptrs []page.ValuePtr
+		}
+		maxWorkers := runtime.GOMAXPROCS(0)
+		if maxCap := cap(reachabilityExtraWorkerTokens) + 1; maxWorkers > maxCap {
+			maxWorkers = maxCap
+		}
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
+
+		processRange := func(r chunkRange) workerResult {
+			var wr workerResult
+			var win valuelog.ReadAheadWindow
+			var seqReader *valuelog.SequentialReader
+			var seqReaderTried bool
+			var scratch []byte
+			ensureSeqReader := func() *valuelog.SequentialReader {
+				if !seqReaderTried {
+					seqReaderTried = true
+					if vset, ok := snap.reader.vlogs.(*valuelog.Set); ok && vset != nil {
+						seqReader = vset.NewSequentialReader()
+					}
+				}
+				return seqReader
+			}
+			ensureScratch := func() []byte {
+				if cap(scratch) < page.PageSize {
+					scratch = make([]byte, 0, page.PageSize)
+				}
+				return scratch[:0]
+			}
+			defer func() {
+				if seqReader != nil {
+					seqReader.Close()
+				}
+			}()
+			var (
+				missItems []pendingOuterLeaf
+				missVPtrs []page.ValuePtr
+				missDst   [][]byte
+				missArena []byte
+			)
+			scanLeafBytes := func(itemPtr page.LeafLogPtr, data []byte, state tree.LeafLogPageReadState, lease tree.LeafLogPageViewLease) error {
+				if len(data) != page.PageSize {
+					return fmt.Errorf("vlog-rewrite: invalid outer leaf size %d for file=%d offset=%d", len(data), itemPtr.FileID, itemPtr.Offset)
+				}
+				n := node.NewNodeView(data)
+				if readChecksum && !(state.PageChecksumVerified && state.RecordChecksumVerified) {
+					if !n.VerifyChecksum() {
+						return fmt.Errorf("vlog-rewrite: checksum mismatch on outer leaf file=%d offset=%d", itemPtr.FileID, itemPtr.Offset)
+					}
+					if state.RecordChecksumVerified && state.CacheEntryPresent {
+						if marker, ok := lease.(tree.LeafLogPageViewChecksumMarker); ok {
+							marker.MarkLeafLogPageViewChecksumVerified()
+						} else {
+							snap.reader.MarkLeafLogPageChecksumVerified(itemPtr)
+						}
+					}
+				}
+				if n.Type() != page.PageTypeLeaf {
+					return fmt.Errorf("vlog-rewrite: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), itemPtr.FileID, itemPtr.Offset)
+				}
+				return n.ForEachLeafValuePtr(func(ptr page.ValuePtr) error {
+					if !page.IsValueLogFileID(ptr.FileID) {
+						return nil
+					}
+					wr.ptrs = append(wr.ptrs, ptr)
+					return nil
+				})
+			}
+
+			nextCtxCheck := r.start
+			for j := r.start; j < r.end; {
+				if j >= nextCtxCheck {
+					if err := ctx.Err(); err != nil {
+						wr.err = err
+						return wr
+					}
+					nextCtxCheck = j + 64
+				}
+				first := pendingOuterLeaves[j]
+				firstPtr := first.ptr()
+				runEnd := j + 1
+				if firstPtr.IsGrouped() {
+					for runEnd < r.end &&
+						pendingOuterLeaves[runEnd].fileID == first.fileID &&
+						pendingOuterLeaves[runEnd].offset == first.offset {
+						runEnd++
+					}
+				}
+
+				if runEnd-j == 1 {
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(firstPtr)
+					if err != nil {
+						wr.err = err
+						return wr
+					}
+					if !ok {
+						if sr := ensureSeqReader(); sr != nil {
+							data, err = sr.ReadAppend(firstPtr.ValuePtr(), ensureScratch())
+							if err != nil {
+								wr.err = err
+								return wr
+							}
+							scratch = data[:0]
+							state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						} else {
+							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, ensureScratch(), &win)
+							if err != nil {
+								wr.err = err
+								return wr
+							}
+						}
+					}
+					scanErr := scanLeafBytes(firstPtr, data, state, lease)
+					if lease != nil {
+						lease.ReleaseLeafLogPageView()
+					}
+					if scanErr != nil {
+						wr.err = scanErr
+						return wr
+					}
+					scratch = scratch[:0]
+					j = runEnd
+					continue
+				}
+
+				missItems = missItems[:0]
+				missVPtrs = missVPtrs[:0]
+				for idx := j; idx < runEnd; idx++ {
+					item := pendingOuterLeaves[idx]
+					itemPtr := item.ptr()
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(itemPtr)
+					if err != nil {
+						wr.err = err
+						return wr
+					}
+					if ok {
+						scanErr := scanLeafBytes(itemPtr, data, state, lease)
+						if lease != nil {
+							lease.ReleaseLeafLogPageView()
+						}
+						if scanErr != nil {
+							wr.err = scanErr
+							return wr
+						}
+						continue
+					}
+					missItems = append(missItems, item)
+					missVPtrs = append(missVPtrs, itemPtr.ValuePtr())
+				}
+
+				if len(missItems) > 0 {
+					if sr := ensureSeqReader(); sr != nil {
+						seqState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						for _, item := range missItems {
+							itemPtr := item.ptr()
+							data, err := sr.ReadAppend(itemPtr.ValuePtr(), ensureScratch())
+							if err != nil {
+								wr.err = err
+								return wr
+							}
+							scratch = data[:0]
+							if scanErr := scanLeafBytes(itemPtr, data, seqState, nil); scanErr != nil {
+								wr.err = scanErr
+								return wr
+							}
+						}
+					} else if len(missItems) == 1 {
+						itemPtr := missItems[0].ptr()
+						data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(itemPtr, ensureScratch(), &win)
+						if err != nil {
+							wr.err = err
+							return wr
+						}
+						if scanErr := scanLeafBytes(itemPtr, data, state, nil); scanErr != nil {
+							wr.err = scanErr
+							return wr
+						}
+						scratch = scratch[:0]
+					} else {
+						needBytes := len(missItems) * page.PageSize
+						if cap(missArena) < needBytes {
+							missArena = make([]byte, needBytes)
+						} else {
+							missArena = missArena[:needBytes]
+						}
+						if cap(missDst) < len(missItems) {
+							missDst = make([][]byte, len(missItems))
+						} else {
+							missDst = missDst[:len(missItems)]
+						}
+						for mi := range missItems {
+							off := mi * page.PageSize
+							missDst[mi] = missArena[off : off : off+page.PageSize]
+						}
+						vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(missVPtrs, missDst, &win)
+						if err != nil {
+							wr.err = err
+							return wr
+						}
+						batchState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						for mi, item := range missItems {
+							if scanErr := scanLeafBytes(item.ptr(), vals[mi], batchState, nil); scanErr != nil {
+								wr.err = scanErr
+								return wr
+							}
+						}
+					}
+				}
+				j = runEnd
+			}
+			return wr
+		}
+
+		nTotal := len(pendingOuterLeaves)
+		chunks := make([]chunkRange, 0, maxWorkers)
+		for waveStart := 0; waveStart < nTotal; {
+			waveEnd := waveStart + maxWaveLeaves
+			if waveEnd >= nTotal {
+				waveEnd = nTotal
+			} else {
+				for waveEnd < nTotal &&
+					pendingOuterLeaves[waveEnd].fileID == pendingOuterLeaves[waveEnd-1].fileID &&
+					pendingOuterLeaves[waveEnd].offset == pendingOuterLeaves[waveEnd-1].offset {
+					waveEnd++
+				}
+			}
+			waveLen := waveEnd - waveStart
+			results := func() []workerResult {
+				extraWorkers := 0
+				if maxWorkers > 1 && waveLen >= 32 {
+					extraWorkers = acquireReachabilityExtraWorkers(maxWorkers - 1)
+				}
+				defer releaseReachabilityExtraWorkers(extraWorkers)
+
+				workers := 1 + extraWorkers
+				chunks = chunks[:0]
+				if workers <= 1 {
+					chunks = append(chunks, chunkRange{start: waveStart, end: waveEnd})
+				} else {
+					pos := waveStart
+					for w := 0; w < workers && pos < waveEnd; w++ {
+						end := waveStart + waveLen*(w+1)/workers
+						if end <= pos {
+							end = pos + 1
+						}
+						for end < waveEnd &&
+							pendingOuterLeaves[end].fileID == pendingOuterLeaves[end-1].fileID &&
+							pendingOuterLeaves[end].offset == pendingOuterLeaves[end-1].offset {
+							end++
+						}
+						if end > waveEnd {
+							end = waveEnd
+						}
+						chunks = append(chunks, chunkRange{start: pos, end: end})
+						pos = end
+					}
+				}
+
+				res := make([]workerResult, len(chunks))
+				if len(chunks) == 1 {
+					res[0] = processRange(chunks[0])
+					return res
+				}
+				var wg sync.WaitGroup
+				for ci := 1; ci < len(chunks); ci++ {
+					wg.Add(1)
+					go func(idx int, r chunkRange) {
+						defer wg.Done()
+						res[idx] = processRange(r)
+					}(ci, chunks[ci])
+				}
+				res[0] = processRange(chunks[0])
+				wg.Wait()
+				return res
+			}()
+			for i := range results {
+				if results[i].err != nil {
+					return results[i].err
+				}
+			}
+			for i := range results {
+				ptrs := results[i].ptrs
+				for pi, ptr := range ptrs {
+					if pi&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := observePtr(ptr); err != nil {
+						return err
+					}
+				}
+			}
+			waveStart = waveEnd
+		}
+		return nil
+	}
+
+	var walk func(uint64, int) error
+	walk = func(pageID uint64, depth int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := snap.idx.pager.Get(pageID)
+		if err != nil {
+			return err
+		}
+		n := node.NewNodeView(data)
+		if verifyAlways || !snap.idx.pager.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return fmt.Errorf("vlog-rewrite: checksum mismatch on page %d", pageID)
+			}
+			if !verifyAlways {
+				snap.idx.pager.MarkVerified(pageID)
+			}
+		}
+
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			directory, err := node.DecodePrimaryDirectory(data)
+			if err != nil {
+				return err
+			}
+			base, _ := directory.Base()
+			baseImage, err := snap.idx.pager.Get(base.Ref.Page)
+			if err != nil {
+				return err
+			}
+			if !node.VerifyPrimaryOperand(base, baseImage) {
+				return fmt.Errorf("vlog-rewrite primary %d base %d: %w", pageID, base.Ref.Page, node.ErrPrimaryDirectory)
+			}
+			children := []uint64{base.Ref.Page}
+			for i := 0; i < directory.Count(); i++ {
+				component, _ := directory.Entry(i)
+				if component.InlineAbsence() {
+					continue
+				}
+				if component.Operand.Ref.Kind != page.ChildRefPage {
+					return node.ErrPrimaryDirectory
+				}
+				image, err := snap.idx.pager.Get(component.Operand.Ref.Page)
+				if err != nil {
+					return err
+				}
+				if err = node.ValidatePrimaryComponent(component, image); err != nil {
+					return fmt.Errorf("vlog-rewrite primary %d component %d key %q: %w", pageID, component.Operand.Ref.Page, component.Key, err)
+				}
+				children = append(children, component.Operand.Ref.Page)
+			}
+			for _, childID := range children {
+				if err := walk(childID, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		case page.PageTypeLeaf:
+			return n.ForEachLeafValuePtr(observePtr)
+		case page.PageTypeInternal:
+			for len(childStacks) <= depth {
+				childStacks = append(childStacks, nil)
+			}
+			children := childStacks[depth][:0]
+			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
+				pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
+				if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
+					return flushPendingOuterLeaves()
+				}
+				return nil
+			})
+			if err != nil {
+				childStacks[depth] = children[:0]
+				return err
+			}
+			if len(children) > 1 {
+				slices.Sort(children)
+			}
+			childStacks[depth] = children
+			for i := 0; i < len(children); i++ {
+				if err := walk(children[i], depth+1); err != nil {
+					childStacks[depth] = children[:0]
+					return err
+				}
+			}
+			childStacks[depth] = children[:0]
+			return nil
+		default:
+			return fmt.Errorf("vlog-rewrite: invalid page type %d on page %d", n.Type(), pageID)
+		}
+	}
+
+	for _, root := range roots {
+		if root.rootID == 0 {
+			continue
+		}
+		if err := walk(root.rootID, 0); err != nil {
+			return err
+		}
+	}
+	return flushPendingOuterLeaves()
 }
 
 func (db *DB) collectValueLogLiveBytesByChunk(ctx context.Context, it iterator.UnsafeIterator, liveByChunk map[valueLogChunkKey]int64, seenGroupedRecords *map[groupedRecordKey]struct{}, set *valuelog.Set, chunkBytes int64) error {
@@ -246,6 +715,9 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return plan, err
 	}
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
 	plan.ChunkBytes = chunkBytes
@@ -321,6 +793,9 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return plan, err
+	}
 	active := currentValueLogIDs(&valuelog.Set{Files: files})
 	selectedChunks, selectionStats := selectRewriteSourceChunksWithStats(opts, files, active, liveByChunk, chunkBytes)
 	plan.AgeBlockedChunks = selectionStats.ageBlockedSegments

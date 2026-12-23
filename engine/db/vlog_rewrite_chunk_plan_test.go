@@ -3,12 +3,15 @@ package db
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -287,5 +290,177 @@ func TestValueLogRewriteOnline_SourceChunks_RestrictsPointerRewriteSet(t *testin
 	}
 	if ptrK2.FileID != ptrs[1].FileID {
 		t.Fatalf("expected k2 pointer to remain on non-selected chunk in source segment %d, got %d", ptrs[1].FileID, ptrK2.FileID)
+	}
+}
+
+func openInlineHeavyChunkPlanFixture(tb testing.TB, inlineKeys, pointerKeys int) (*DB, []page.ValuePtr) {
+	tb.Helper()
+	dir := tb.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+	})
+	if err != nil {
+		tb.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	tb.Cleanup(func() {
+		if err := leafLog.Close(); err != nil {
+			tb.Errorf("close leafLog: %v", err)
+		}
+	})
+	tb.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			tb.Errorf("close db: %v", err)
+		}
+	})
+
+	ptrs := appendPointersInNewSegment(tb, dir, 0, 1, 261_000, 4, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('p' + i)}, 1024)
+	})
+	inlineVal := bytes.Repeat([]byte("inline-payload-"), 8) // 120 B inline value
+	batch := db.NewBatch().(*Batch)
+	for i := 0; i < inlineKeys; i++ {
+		k := []byte(fmt.Sprintf("trace/%08d/span", i))
+		if err := batch.Set(k, inlineVal); err != nil {
+			tb.Fatalf("set inline %d: %v", i, err)
+		}
+		if (i+1)%4096 == 0 {
+			if err := batch.Write(); err != nil {
+				tb.Fatalf("write batch: %v", err)
+			}
+			if err := batch.Close(); err != nil {
+				tb.Fatalf("close batch: %v", err)
+			}
+			if i+1 == inlineKeys/2 {
+				if err := leafLog.rotateLeaf(); err != nil {
+					tb.Fatalf("rotateLeaf: %v", err)
+				}
+			}
+			batch = db.NewBatch().(*Batch)
+		}
+	}
+	for i := 0; i < pointerKeys; i++ {
+		k := []byte(fmt.Sprintf("ptr/%06d", i))
+		ptr := ptrs[i%len(ptrs)]
+		if i < 3 {
+			ptr.Length = page.ValuePtrMarkGrouped(page.ValuePtrRecordLength(ptrs[0]), uint8(i))
+			ptr.Offset = ptrs[0].Offset
+			ptr.FileID = ptrs[0].FileID
+		}
+		if err := batch.SetPointer(k, ptr); err != nil {
+			tb.Fatalf("set pointer %d: %v", i, err)
+		}
+	}
+	if err := batch.Write(); err != nil {
+		tb.Fatalf("write final batch: %v", err)
+	}
+	if err := batch.Close(); err != nil {
+		tb.Fatalf("close final batch: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		tb.Fatalf("flush leafLog: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		tb.Fatalf("refresh value log set: %v", err)
+	}
+	return db, ptrs
+}
+
+func TestEstimateValueLogLiveAndCopyBytesByChunk_DirectWalkMatchesIterator(t *testing.T) {
+	db, _ := openInlineHeavyChunkPlanFixture(t, 4096, 16)
+	ctx := context.Background()
+	chunkBytes := int64(1024)
+
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.state == nil || snap.idx == nil {
+		t.Fatal("missing snapshot")
+	}
+	wantLive := make(map[valueLogChunkKey]int64)
+	wantCopy := make(map[uint32]int64)
+	var seen map[groupedRecordKey]struct{}
+	roots, err := maintenanceRootsForSnapshotWithContext(ctx, snap)
+	if err != nil {
+		snap.Close()
+		t.Fatalf("roots: %v", err)
+	}
+	for _, root := range dedupeMaintenanceRootsByRootID(roots) {
+		it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
+			IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
+		if err := db.collectValueLogLiveBytesByChunkWithCopy(ctx, it, wantLive, wantCopy, &seen, snap.state.ValueLogSet, chunkBytes); err != nil {
+			_ = it.Close()
+			snap.Close()
+			t.Fatalf("iterator reference: %v", err)
+		}
+		_ = it.Close()
+	}
+	snap.Close()
+
+	gotLive, gotCopy, err := db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+	if err != nil {
+		t.Fatalf("estimateValueLogLiveAndCopyBytesByChunk: %v", err)
+	}
+	if !reflect.DeepEqual(gotLive, wantLive) {
+		t.Fatalf("liveByChunk mismatch: got=%v want=%v", gotLive, wantLive)
+	}
+	if !reflect.DeepEqual(gotCopy, wantCopy) {
+		t.Fatalf("copyByFile mismatch: got=%v want=%v", gotCopy, wantCopy)
+	}
+}
+
+func TestEstimateValueLogLiveAndCopyBytesByChunk_SaturatedWorkerPoolNoDeadlock(t *testing.T) {
+	db, _ := openInlineHeavyChunkPlanFixture(t, 2048, 8)
+	ctx := context.Background()
+	chunkBytes := int64(1024)
+
+	wantLive, wantCopy, err := db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+	if err != nil {
+		t.Fatalf("uncontended: %v", err)
+	}
+
+	held := acquireReachabilityExtraWorkers(cap(reachabilityExtraWorkerTokens))
+	defer releaseReachabilityExtraWorkers(held)
+
+	gotLive, gotCopy, err := db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+	if err != nil {
+		t.Fatalf("saturated: %v", err)
+	}
+	if !reflect.DeepEqual(gotLive, wantLive) || !reflect.DeepEqual(gotCopy, wantCopy) {
+		t.Fatalf("mismatch under saturation: got=(%v,%v) want=(%v,%v)", gotLive, gotCopy, wantLive, wantCopy)
+	}
+}
+
+func TestValueLogRewriteChunkPlan_RespectsCanceledContext(t *testing.T) {
+	db, _ := openInlineHeavyChunkPlanFixture(t, 256, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.1,
+		MinSegmentStaleBytes: 1,
+	}, 1<<20); err != context.Canceled {
+		t.Fatalf("err=%v want context.Canceled", err)
+	}
+}
+
+func BenchmarkValueLogRewriteChunkPlan_InlineHeavy(b *testing.B) {
+	db, _ := openInlineHeavyChunkPlanFixture(b, 40000, 64)
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.2,
+		MinSegmentStaleBytes: 1,
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := db.ValueLogRewriteChunkPlan(ctx, opts, 1<<20); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -1,0 +1,511 @@
+package sql
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+// multiDMLPointLoader loads only the target rows matching the given document IDs,
+// preserving RYOW/MVCC visibility when called inside a transaction.
+type multiDMLPointLoader func(
+	ctx context.Context,
+	col *collections.Collection,
+	name, alias string,
+	ids [][]byte,
+	budget *memBudget,
+) (*memTable, error)
+
+type multiDMLPointLoaderCtxKey struct{}
+
+// withMultiDMLPointLoader attaches an optional point-lookup target loader to ctx
+// for evalMultiDMLJoin.
+func withMultiDMLPointLoader(ctx context.Context, loader multiDMLPointLoader) context.Context {
+	if loader == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, multiDMLPointLoaderCtxKey{}, loader)
+}
+
+func multiDMLPointLoaderFromCtx(ctx context.Context) multiDMLPointLoader {
+	if ctx == nil {
+		return nil
+	}
+	loader, _ := ctx.Value(multiDMLPointLoaderCtxKey{}).(multiDMLPointLoader)
+	return loader
+}
+
+// multiDMLPointFastPathHits counts invocations of the evalMultiDMLJoin
+// PK-point-lookup fast path (used by tests to assert no full table scan).
+var multiDMLPointFastPathHits atomic.Int64
+
+// extractMultiDMLPKJoinCol searches top-level conjunctive AND terms of where
+// for an equality predicate linking targetTable.pkColName to a column in fromTbl.
+// It resolves both operands using the exact same alias/column precedence as
+// evalMultiDMLJoin (when targetAlias != "", the target base table name is
+// hidden so FROM can bind to it) and returns ok=true only when one operand is
+// the target PK and the other is a FROM column (no top-level OR).
+func extractMultiDMLPKJoinCol(
+	where Expr,
+	targetTable string,
+	targetAlias string,
+	pkColName string,
+	targetCols []string,
+	fromTbl *memTable,
+) (int, bool) {
+	if where == nil || pkColName == "" || fromTbl == nil {
+		return -1, false
+	}
+	targetQuals := make(map[string]struct{}, 2)
+	if targetAlias != "" {
+		targetQuals[targetAlias] = struct{}{}
+	} else {
+		targetQuals[targetTable] = struct{}{}
+		if bare := bareTableQualifier(targetTable); bare != "" {
+			targetQuals[bare] = struct{}{}
+		}
+	}
+	targetColSet := make(map[string]struct{}, len(targetCols))
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+
+	resolveOperand := func(id *IdentExpr) (isTargetPK bool, fromIdx int, ok bool) {
+		if id == nil {
+			return false, -1, false
+		}
+		switch len(id.Parts) {
+		case 2:
+			qual, col := id.Parts[0], id.Parts[1]
+			if _, isTarget := targetQuals[qual]; isTarget {
+				if col == pkColName {
+					return true, -1, true
+				}
+				return false, -1, false
+			}
+			idx, found := fromTbl.colIndex[qual+"."+col]
+			if found {
+				return false, idx, true
+			}
+			return false, -1, false
+		case 1:
+			col := id.Parts[0]
+			if _, isTargetCol := targetColSet[col]; isTargetCol {
+				if col == pkColName {
+					return true, -1, true
+				}
+				return false, -1, false
+			}
+			idx, found := fromTbl.colIndex[col]
+			if found {
+				return false, idx, true
+			}
+			return false, -1, false
+		default:
+			return false, -1, false
+		}
+	}
+
+	var walk func(e Expr) (int, bool)
+	walk = func(e Expr) (int, bool) {
+		bin, ok := e.(*BinaryExpr)
+		if !ok || bin == nil {
+			return -1, false
+		}
+		if bin.Op == query.OpAnd {
+			if idx, ok := walk(bin.Left); ok {
+				return idx, true
+			}
+			return walk(bin.Right)
+		}
+		if bin.Op != query.OpEq {
+			return -1, false
+		}
+		leftID, lok := bin.Left.(*IdentExpr)
+		rightID, rok := bin.Right.(*IdentExpr)
+		if !lok || !rok {
+			return -1, false
+		}
+		lPK, lFrom, lOK := resolveOperand(leftID)
+		rPK, rFrom, rOK := resolveOperand(rightID)
+		if !lOK || !rOK {
+			return -1, false
+		}
+		if lPK && rFrom >= 0 {
+			return rFrom, true
+		}
+		if rPK && lFrom >= 0 {
+			return lFrom, true
+		}
+		return -1, false
+	}
+	return walk(where)
+}
+
+type multiDMLPointLookupPlan struct {
+	targetTbl   *memTable
+	fromColIdx  int
+	pkCol       collections.RowColumnDef
+	idByFromRow [][]byte // encoded PK bytes for each fromTbl row, or nil if NULL/unencodable
+}
+
+// tryLoadMultiDMLTargetByPK attempts to load only the target rows referenced by
+// a top-level conjunctive PK equality predicate (target.pk = from.col).
+// Returns ok=false when the query is outside the fast path and should fall back
+// to the full target table scan + nested-loop join.
+func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
+	targetTable string,
+	targetAlias string,
+	effTargetAlias string,
+	fromTbl *memTable,
+	where Expr,
+) (*multiDMLPointLookupPlan, bool, error) {
+	if where == nil || fromTbl == nil || ec.mgr == nil {
+		return nil, false, nil
+	}
+	// Active CTEs or virtual catalog views never hit the collection fast path.
+	if _, isCTE := ec.ctes[targetTable]; isCTE {
+		return nil, false, nil
+	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, targetTable); pErr != nil || isPart || partMeta != nil {
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		return nil, false, nil
+	}
+
+	pointLoader := multiDMLPointLoaderFromCtx(ec.ctx)
+	col, err := ec.mgr.OpenCollection(targetTable)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) && pointLoader != nil {
+			// Collection may be staged-created inside an uncommitted tx.
+			col = nil
+		} else {
+			return nil, false, nil
+		}
+	}
+	if col == nil && pointLoader == nil {
+		return nil, false, nil
+	}
+	// If inside a transaction without a point loader, keep the full txLoader scan
+	// so RYOW/MVCC visibility is always preserved.
+	if ec.loadTable != nil && pointLoader == nil {
+		return nil, false, nil
+	}
+
+	var meta collections.CollectionMeta
+	if col != nil {
+		meta = col.Meta()
+	} else {
+		// Staged-created collection in tx: fall back unless meta is available via loader.
+		return nil, false, nil
+	}
+	if isExplicitZeroColumnTable(meta) {
+		return nil, false, nil
+	}
+	schema := meta.Options.RowSchema
+	if schema == nil {
+		return nil, false, nil
+	}
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	if !hasPK {
+		return nil, false, nil
+	}
+	schemaColNames := collectionDeclaredColumnNames(meta)
+	if len(schemaColNames) == 0 {
+		return nil, false, nil
+	}
+
+	fromColIdx, ok := extractMultiDMLPKJoinCol(where, targetTable, targetAlias, pkCol.Name, schemaColNames, fromTbl)
+	if !ok {
+		return nil, false, nil
+	}
+
+	idByFromRow := make([][]byte, len(fromTbl.rows))
+	candIDs := make([][]byte, 0, len(fromTbl.rows))
+	seenCand := make(map[string]struct{}, len(fromTbl.rows))
+	for i, fRow := range fromTbl.rows {
+		if fromColIdx >= len(fRow) {
+			continue
+		}
+		v := fRow[fromColIdx]
+		if v.Kind == query.KindNull || v.Kind == query.KindMissing {
+			continue
+		}
+		encoded, encOK := encodePKQueryValueForSeek(pkCol, v)
+		if !encOK {
+			// Unencodable / mixed-type join key: fall back to general evaluator.
+			return nil, false, nil
+		}
+		if len(encoded) == 0 {
+			// Empty string/byte keys cannot match a stored document ID.
+			continue
+		}
+		idByFromRow[i] = encoded
+		k := string(encoded)
+		if _, dup := seenCand[k]; !dup {
+			seenCand[k] = struct{}{}
+			candIDs = append(candIDs, encoded)
+		}
+	}
+
+	var targetTbl *memTable
+	if pointLoader != nil {
+		targetTbl, err = pointLoader(ec.ctx, col, targetTable, effTargetAlias, candIDs, ec.budget)
+	} else {
+		targetTbl, err = loadCollectionRowsByIDs(ec.ctx, col, nil, nil, targetTable, effTargetAlias, candIDs, ec.budget)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	multiDMLPointFastPathHits.Add(1)
+	return &multiDMLPointLookupPlan{
+		targetTbl:   targetTbl,
+		fromColIdx:  fromColIdx,
+		pkCol:       pkCol,
+		idByFromRow: idByFromRow,
+	}, true, nil
+}
+
+// loadCollectionRowsByIDs builds the exact same memTable layout as
+// loadCollectionToMemTable / loadCollectionToMemTableInTx for only the given
+// document IDs. When tx is non-nil, reads go through tx.Get for RYOW/MVCC
+// visibility (including staged TemplateV1 JSON overlays).
+func loadCollectionRowsByIDs(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	name, alias string,
+	ids [][]byte,
+	budget *memBudget,
+) (*memTable, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		meta collections.CollectionMeta
+		err  error
+	)
+	if tx != nil {
+		meta, err = tx.Meta(name)
+		if err != nil {
+			return nil, err
+		}
+		if tx.IsStagedCreated(name) {
+			col = nil
+		}
+	} else {
+		meta = col.Meta()
+	}
+
+	docFmt := docFormatForTx(col, meta)
+	schemaColNames := collectionDeclaredColumnNames(meta)
+	hasID := false
+	hasDoc := false
+	for _, cn := range schemaColNames {
+		if cn == "_id" {
+			hasID = true
+		} else if cn == "_doc" {
+			hasDoc = true
+		}
+	}
+	cols := make([]string, 0, len(schemaColNames)+2)
+	if !hasID {
+		cols = append(cols, "_id")
+	}
+	cols = append(cols, schemaColNames...)
+	docColIdx := -1
+	if !hasDoc {
+		docColIdx = len(cols)
+		cols = append(cols, "_doc")
+	}
+
+	tbl := newMemTable(cols)
+	if docColIdx >= 0 {
+		tbl.hidden = make([]bool, len(cols))
+		tbl.hidden[docColIdx] = true
+	}
+	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
+	markMemTableJSONBCols(tbl, meta.Options.RowSchema)
+	if schema := meta.Options.RowSchema; schema != nil {
+		for _, column := range schema.Columns {
+			if slot, ok := tbl.colIndex[column.Name]; ok {
+				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return tbl.cloneWithAlias(alias, name), nil
+	}
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var matBuf []byte
+
+	projPaths := make([]string, 0, len(cols))
+	colToProj := make([]int, len(cols))
+	for i, cn := range cols {
+		if cn == "_id" || cn == "_doc" {
+			colToProj[i] = -1
+			continue
+		}
+		colToProj[i] = len(projPaths)
+		projPaths = append(projPaths, cn)
+	}
+
+	var proj *collections.RowFieldProjector
+	if len(projPaths) > 0 && col != nil {
+		proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = proj.Close() }()
+	}
+	scalars := make([]collections.ProjectedScalar, len(projPaths))
+	tuple := make([]query.Value, len(projPaths))
+
+	var readView *collections.CollectionReadView
+	if tx == nil && col != nil {
+		// Read all autocommit candidate keys from a single snapshot read view
+		// with context-aware RLS enforcement.
+		readView, err = col.OpenCollectionReadViewContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = readView.Close() }()
+	}
+	var rawBuf []byte
+
+	tbl.rows = make([][]query.Value, 0, len(ids))
+	for i, id := range ids {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		var (
+			raw   []byte
+			found bool
+		)
+		if tx != nil {
+			raw, err = tx.Get(name, id)
+			found = raw != nil
+		} else {
+			rawBuf, _, found, err = readView.GetIntoWithFormat(id, rawBuf[:0])
+			raw = rawBuf
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !found || raw == nil {
+			continue
+		}
+
+		var (
+			rawJSON  []byte
+			docVal   query.Value
+			isStaged bool
+		)
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
+				rawJSON = stagedRaw
+				isStaged = true
+				if len(stagedRaw) > 0 {
+					docVal = query.BytesValue(append([]byte(nil), stagedRaw...))
+				} else {
+					docVal = query.NullValue()
+				}
+			} else {
+				if len(raw) > 0 && raw[0] != '{' && mat != nil {
+					matBuf, err = mat.MaterializeJSONInto(matBuf[:0], raw)
+					if err != nil {
+						return nil, err
+					}
+					rawJSON = matBuf
+				} else {
+					rawJSON = raw
+				}
+				if len(rawJSON) > 0 {
+					docVal = query.BytesValue(append([]byte(nil), rawJSON...))
+				} else {
+					docVal = query.NullValue()
+				}
+			}
+		} else if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
+					docVal = query.BytesValue(extJSON)
+				} else {
+					docVal = query.NullValue()
+				}
+			} else {
+				docVal = query.NullValue()
+			}
+		} else {
+			if len(raw) > 0 {
+				docVal = query.BytesValue(append([]byte(nil), raw...))
+			} else {
+				docVal = query.NullValue()
+			}
+		}
+
+		if len(projPaths) > 0 {
+			if isStaged {
+				if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					return nil, err
+				}
+			} else if proj != nil {
+				if _, err := proj.Extract(raw, scalars); err != nil {
+					return nil, err
+				}
+				if err := fillTupleFromScalarsForTx(col, docFmt, raw, projPaths, scalars, tuple); err != nil {
+					return nil, err
+				}
+				if meta.Options.RowSchema != nil {
+					for pi, path := range projPaths {
+						tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
+					}
+				}
+			} else {
+				if err := extractDocFieldsWithoutColForTx(docFmt, raw, projPaths, meta.Options.RowSchema, tuple); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		row := make([]query.Value, len(cols))
+		for ci, cn := range cols {
+			if cn == "_id" {
+				row[ci] = query.StringValue(string(id))
+			} else if cn == "_doc" {
+				row[ci] = docVal
+			} else {
+				v := tuple[colToProj[ci]]
+				if v.Kind == query.KindMissing {
+					row[ci] = query.NullValue()
+				} else {
+					row[ci] = query.CloneValueOwned(v)
+				}
+			}
+		}
+		if budget != nil {
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
+		}
+		tbl.rows = append(tbl.rows, row)
+	}
+	return tbl.cloneWithAlias(alias, name), nil
+}

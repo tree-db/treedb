@@ -4146,22 +4146,10 @@ func evalMultiDMLJoin(
 	if effTargetAlias == "" {
 		effTargetAlias = bareTableQualifier(targetTable)
 	}
-	targetTbl, err := ec.loadTableSource(targetTable, effTargetAlias)
-	if err != nil {
-		return nil, err
-	}
-	targetIDSlot := -1
-	for i, c := range targetTbl.columns {
-		if c == "_id" {
-			targetIDSlot = i
-			break
-		}
-	}
-	if targetIDSlot < 0 {
-		return nil, fmt.Errorf("treedb/sql: target table %q is missing internal _id column", targetTable)
-	}
 
-	// Evaluate the FROM / USING table source list into fromTbl.
+	// Evaluate the FROM / USING table source list into fromTbl first so we can
+	// use a PK-point-lookup fast path for targetTable when WHERE has a top-level
+	// conjunctive target.pk = from.col predicate.
 	fromAlias := fromRef.Alias
 	if fromAlias == "" {
 		if fromRef.TableFunc != nil {
@@ -4173,7 +4161,10 @@ func evalMultiDMLJoin(
 	if fromRef.Lateral {
 		return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
 	}
-	var fromTbl *memTable
+	var (
+		fromTbl *memTable
+		err     error
+	)
 	if fromRef.TableFunc != nil {
 		fromTbl, err = ec.evalTableFunc(fromRef.TableFunc, fromRef.Alias, fromRef.ColumnAliases, nil)
 		if err != nil {
@@ -4246,6 +4237,30 @@ func evalMultiDMLJoin(
 		if jErr != nil {
 			return nil, jErr
 		}
+	}
+
+	pkPlan, usePKFast, pkErr := ec.tryLoadMultiDMLTargetByPK(targetTable, targetAlias, effTargetAlias, fromTbl, where)
+	if pkErr != nil {
+		return nil, pkErr
+	}
+	var targetTbl *memTable
+	if usePKFast {
+		targetTbl = pkPlan.targetTbl
+	} else {
+		targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		if err != nil {
+			return nil, err
+		}
+	}
+	targetIDSlot := -1
+	for i, c := range targetTbl.columns {
+		if c == "_id" {
+			targetIDSlot = i
+			break
+		}
+	}
+	if targetIDSlot < 0 {
+		return nil, fmt.Errorf("treedb/sql: target table %q is missing internal _id column", targetTable)
 	}
 
 	// Build combined schema for targetTbl CROSS JOIN fromTbl.
@@ -4346,7 +4361,64 @@ func evalMultiDMLJoin(
 	}
 
 	matchedIDs := make([][]byte, 0, len(targetTbl.rows))
-	if len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
+	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
+		targetByID := make(map[string]int, len(targetTbl.rows))
+		for ti, tRow := range targetTbl.rows {
+			v := tRow[targetIDSlot]
+			var k string
+			switch v.Kind {
+			case query.KindBytes:
+				k = string(v.Bytes)
+			default:
+				k = v.AsString()
+			}
+			targetByID[k] = ti
+		}
+		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
+		scratch := make([]query.Value, nTarget+nFrom)
+		for fi, fRow := range fromTbl.rows {
+			if fi&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			idBytes := pkPlan.idByFromRow[fi]
+			if len(idBytes) == 0 {
+				continue
+			}
+			idKey := string(idBytes)
+			if _, dup := seenIDs[idKey]; dup {
+				continue
+			}
+			ti, found := targetByID[idKey]
+			if !found {
+				continue
+			}
+			copy(scratch[:nTarget], targetTbl.rows[ti])
+			copy(scratch[nTarget:], fRow)
+			matched := true
+			if whereCE != nil {
+				var bErr error
+				matched, bErr = whereCE.evalBool(scratch)
+				if bErr != nil {
+					return nil, bErr
+				}
+			}
+			if matched {
+				seenIDs[idKey] = struct{}{}
+				rowCopy := make([]query.Value, nTarget+nFrom)
+				copy(rowCopy, scratch)
+				if err := budget.addValues(rowCopy); err != nil {
+					return nil, err
+				}
+				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
+					return nil, err
+				}
+				joinedTbl.rows = append(joinedTbl.rows, rowCopy)
+				matchedIDs = append(matchedIDs, append([]byte(nil), idBytes...))
+			}
+		}
+	} else if len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
 		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
 		scratch := make([]query.Value, nTarget+nFrom)
 		var evalCount int

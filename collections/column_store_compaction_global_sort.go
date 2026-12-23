@@ -8836,7 +8836,8 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					setErr(err)
 					return
 				}
-				actualPartBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
+				rowAssetBytes := estimateGlobalSortRowAssetValsBytes(rowAssetVals)
+				actualPartBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4 + rowAssetBytes + estimateGlobalSortPerBucketRefsBytes(perBucketRefs)
 				if !reconcilePartBytes(actualPartBytes) {
 					partBuf.resetRefs()
 					setErr(errGlobalSortInMemBudgetExceeded)
@@ -8905,11 +8906,25 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					}
 				}
 
+				// Reconcile retained spillRowRef slice capacities after partitioning.
+				actualPartBytes = estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4 + rowAssetBytes + estimateGlobalSortPerBucketRefsBytes(perBucketRefs)
+				if !reconcilePartBytes(actualPartBytes) {
+					partBuf.resetRefs()
+					setErr(errGlobalSortInMemBudgetExceeded)
+					return
+				}
+
 				for b, refs := range perBucketRefs {
 					if len(refs) == 0 {
 						continue
 					}
 					reserveBytes := estimateGlobalSortRefsReserveBytes(state.cfg.Columns, &partIDs, rowAssetVals, colRoutes, &partBuf, refs)
+					// Account for Go's slices.Grow doubling slack during append.
+					if reserveBytes > math.MaxInt64/2 {
+						reserveBytes = math.MaxInt64
+					} else {
+						reserveBytes *= 2
+					}
 					bucketMu[b].Lock()
 					if workCtx.Err() != nil {
 						bucketMu[b].Unlock()
@@ -8927,8 +8942,8 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					appendErr := appendGlobalSortRefsToCompactBucket(bkt, &partIDs, rowAssetVals, colRoutes, &partBuf, refs, &encodeScratch)
 					bkt.recomputeEstimatedBytes()
 					newBytes := bkt.capacityBytes()
-					bucketMu[b].Unlock()
 					cur := totalInMemBytes.Add((newBytes - prevBytes) - reserveBytes)
+					bucketMu[b].Unlock()
 					if appendErr != nil {
 						partBuf.resetRefs()
 						setErr(appendErr)
@@ -8981,6 +8996,29 @@ func reserveGlobalSortInMemBytes(total *atomic.Int64, budget int64, delta int64)
 			return true
 		}
 	}
+}
+
+func estimateGlobalSortRowAssetValsBytes(rowAssetVals [][]columnDeclaredValue) int64 {
+	if len(rowAssetVals) == 0 {
+		return 0
+	}
+	total := int64(cap(rowAssetVals)) * 24
+	for i := range rowAssetVals {
+		row := rowAssetVals[i]
+		total += int64(cap(row)-len(row)) * 256
+		for j := range row {
+			total += estimateColumnDeclaredValueBytes(row[j])
+		}
+	}
+	return total
+}
+
+func estimateGlobalSortPerBucketRefsBytes(perBucketRefs [][]spillRowRef) int64 {
+	var total int64
+	for i := range perBucketRefs {
+		total += int64(cap(perBucketRefs[i])) * 8 // sizeof(spillRowRef) == 8
+	}
+	return total
 }
 
 func estimateGlobalSortTypedPartBufferBytes(partBuf *globalSortTypedPartBuffer) int64 {

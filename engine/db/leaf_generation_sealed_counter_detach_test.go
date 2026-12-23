@@ -726,6 +726,82 @@ func TestLeafPageLogReportsCurrentSegments_RejectsLegacySingleSegment(t *testing
 	}
 }
 
+type failOnceCurrentDetachingLeafLog struct {
+	LeafPageLog
+	current     []LeafPageLogSegment
+	calls       atomic.Int64
+	detachCalls atomic.Int64
+	lastIDs     map[uint32]struct{}
+}
+
+func (l *failOnceCurrentDetachingLeafLog) CurrentLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	if l.calls.Add(1) == 1 {
+		return nil, errors.New("transient current inventory error")
+	}
+	return append([]LeafPageLogSegment(nil), l.current...), nil
+}
+
+func (l *failOnceCurrentDetachingLeafLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	return nil, nil
+}
+
+func (l *failOnceCurrentDetachingLeafLog) DetachSealedLeafPageLogSegments(sealedRawFileIDs map[uint32]struct{}) error {
+	l.detachCalls.Add(1)
+	l.lastIDs = make(map[uint32]struct{}, len(sealedRawFileIDs))
+	for id := range sealedRawFileIDs {
+		l.lastIDs[id] = struct{}{}
+	}
+	return nil
+}
+
+func TestLeafGenerationGC_FallbackWhenPreDetachCurrentSnapshotFails(t *testing.T) {
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "failcur", 256, 'a')
+	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	raw1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "failcur", 256, 'b')
+	path2, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+
+	if err := database.valueLogManager.PromoteCurrentWritable(fileID1); err != nil {
+		t.Fatalf("PromoteCurrentWritable(fileID1): %v", err)
+	}
+	isWritable := func(target uint32) bool {
+		for _, id := range database.valueLogManager.CurrentWritableFileIDs() {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
+	detacher := &failOnceCurrentDetachingLeafLog{
+		current: []LeafPageLogSegment{{Path: path2, FileID: fileID2}},
+	}
+	database.SetLeafPageLog(detacher)
+	t.Cleanup(func() { database.SetLeafPageLog(leafLog) })
+
+	if _, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{
+		DetachSealedCurrentWriters: true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	if got := detacher.detachCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 fallback detach call when pre-detach current snapshot fails, got %d", got)
+	}
+	if _, ok := detacher.lastIDs[raw1]; !ok {
+		t.Fatalf("expected sealed raw1=%d passed to detacher on transient snapshot error, got %v", raw1, detacher.lastIDs)
+	}
+	if isWritable(fileID1) {
+		t.Fatalf("expected stale writable flag on raw1=%d demoted after fresh post-detach snapshot", raw1)
+	}
+	if !isWritable(fileID2) {
+		t.Fatalf("expected active raw2=%d to remain writable", fileID2)
+	}
+}
+
 func mustCountSealedFromManifest(database *DB) int {
 	database.mu.RLock()
 	defer database.mu.RUnlock()

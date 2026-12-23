@@ -2282,12 +2282,6 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	} else {
 		beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
 		if err != nil {
-			return false, err
-		}
-		detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
-		if err != nil {
-			// Fall back to all sealed/retiring IDs when the created-segment
-			// inventory fails rather than aborting detachment.
 			if manifest != nil {
 				detachSet = collectAllSealedLeafRawFileIDs(manifest)
 			} else {
@@ -2295,14 +2289,27 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 				detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 				db.mu.RUnlock()
 			}
-		} else if len(detachCandidates) == 0 {
-			return false, nil
-		} else if manifest != nil {
-			detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
 		} else {
-			db.mu.RLock()
-			detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
-			db.mu.RUnlock()
+			detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
+			if err != nil {
+				// Fall back to all sealed/retiring IDs when the created-segment
+				// inventory fails rather than aborting detachment.
+				if manifest != nil {
+					detachSet = collectAllSealedLeafRawFileIDs(manifest)
+				} else {
+					db.mu.RLock()
+					detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+					db.mu.RUnlock()
+				}
+			} else if len(detachCandidates) == 0 {
+				return false, nil
+			} else if manifest != nil {
+				detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
+			} else {
+				db.mu.RLock()
+				detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+				db.mu.RUnlock()
+			}
 		}
 	}
 	if len(detachSet) == 0 {

@@ -490,20 +490,26 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 				var err error
 				currentFileIDs, err = db.currentLeafPageLogRawFileIDSet()
 				if err != nil {
-					return stats, false, err
-				}
-				haveCurrentFileIDs = true
-				detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
-				if err != nil {
-					// Fall back to all sealed/retiring IDs when the created-segment
-					// inventory fails rather than aborting GC detachment.
+					// Pre-detach snapshot only narrows the candidate set; fall
+					// back to all sealed/retiring IDs and require a fresh
+					// post-detach snapshot below before demoting or continuing.
 					db.mu.RLock()
 					detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 					db.mu.RUnlock()
-				} else if len(detachCandidates) > 0 {
-					db.mu.RLock()
-					detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
-					db.mu.RUnlock()
+				} else {
+					haveCurrentFileIDs = true
+					detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
+					if err != nil {
+						// Fall back to all sealed/retiring IDs when the created-segment
+						// inventory fails rather than aborting GC detachment.
+						db.mu.RLock()
+						detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+						db.mu.RUnlock()
+					} else if len(detachCandidates) > 0 {
+						db.mu.RLock()
+						detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+						db.mu.RUnlock()
+					}
 				}
 			}
 			if len(detachedSealedRawFileIDs) > 0 {

@@ -267,6 +267,23 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if ex := IsCandidateLegalForStream(pinIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, false); ex != CandidateExcludeNone {
 		t.Fatalf("expected pinned LZ4 to remain legal under ReadHeavy+ModeBlock, got %v", ex)
 	}
+	snappyPin := pinIntent
+	snappyPin.Override.BlockCodec = valuelog.BlockCodecSnappy
+	if dec := Resolve(snappyPin, StreamObservation{}); !dec.Enabled || dec.Codec != valuelog.BlockCodecSnappy {
+		t.Fatalf("Resolve(ReadHeavy + ModeBlock + Snappy) = %+v, want enabled Snappy", dec)
+	}
+	if ex := IsCandidateLegalForStream(snappyPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecSnappy}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected pinned Snappy to remain legal under ReadHeavy+ModeBlock, got %v", ex)
+	}
+	// BalanceBestCompressionBoundedSlow maps to GoalStorageDense, so dict on hot leaf must be legal.
+	bestLeafDict := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotLeaf,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+	}
+	if ex := IsCandidateLegalForStream(bestLeafDict, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 16<<10, true); ex != CandidateExcludeNone {
+		t.Fatalf("expected dict_zstd legal on hot leaf under BalanceBestCompressionBoundedSlow, got %v", ex)
+	}
 
 	// AllowsDict and IsCandidateLegalForStream must use effective goal for BalanceReadLatency.
 	readLatIntent := Intent{

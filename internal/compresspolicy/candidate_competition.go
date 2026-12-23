@@ -631,6 +631,10 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			return CandidateExcludePolicyDisallows
 		}
 	}
+	effGoal := intent.Goal
+	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
+	}
 	if id.IsDict {
 		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
 			return CandidateExcludePolicyDisallows
@@ -644,7 +648,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 		if !AllowsDict(intent) {
 			return CandidateExcludePolicyDisallows
 		}
-		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && effGoal != GoalStorageDense {
 			return CandidateExcludePolicyDisallows
 		}
 		if !dictAvailable {
@@ -696,10 +700,6 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	}
 
 	// Explicit goal restrictions (matching resolveSemanticGoal and Gen0CandidateAllowed).
-	effGoal := intent.Goal
-	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
-		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
-	}
 	switch effGoal {
 	case GoalReadLatency:
 		if IsZSTDCodec(id.Codec) {

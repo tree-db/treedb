@@ -536,7 +536,8 @@ func Resolve(intent Intent, obs StreamObservation) Decision {
 		}
 	}
 	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
-		intent.Override.HasBlockCodec && isExplicitAutoBlockCodec(intent.Override.BlockCodec) {
+		intent.Override.HasBlockCodec &&
+		(isExplicitAutoBlockCodec(intent.Override.BlockCodec) || intent.Override.BlockCodec == valuelog.BlockCodecSnappy) {
 		return resolveLegacyOverride(intent, obs)
 	}
 	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {

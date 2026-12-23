@@ -4239,7 +4239,7 @@ func evalMultiDMLJoin(
 		}
 	}
 
-	pkPlan, usePKFast, pkErr := ec.tryLoadMultiDMLTargetByPK(targetTable, effTargetAlias, fromTbl, where)
+	pkPlan, usePKFast, pkErr := ec.tryLoadMultiDMLTargetByPK(targetTable, targetAlias, effTargetAlias, fromTbl, where)
 	if pkErr != nil {
 		return nil, pkErr
 	}

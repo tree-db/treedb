@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
 )
 
 func TestUpdateFromValuesPKFastPath(t *testing.T) {
@@ -262,7 +265,130 @@ func TestUpdateFromValuesPKFastPath(t *testing.T) {
 			t.Fatalf("unexpected balances after MaxScanDocs=1 UPDATE: 40=%d 41=%d", readBal(40), readBal(41))
 		}
 	})
+
+	t.Run("explicit_alias_hides_target_base_name", func(t *testing.T) {
+		// FROM reuses target's base name "accounts" while target is aliased to "dst".
+		// "accounts.id = accounts.k" compares two FROM columns, NOT target.pk = from.col.
+		before := multiDMLPointFastPathHits.Load()
+		res, err := db.ExecContext(ctx, `
+			UPDATE accounts AS dst
+			SET balance = dst.balance + 1
+			FROM (VALUES (1, 1), (2, 99)) AS accounts(id, k)
+			WHERE dst.id = 45 AND accounts.id = accounts.k`)
+		if err != nil {
+			t.Fatalf("UPDATE aliased self-named FROM: %v", err)
+		}
+		if got := multiDMLPointFastPathHits.Load() - before; got != 0 {
+			t.Fatalf("expected fast path NOT to match hidden base name (delta 0), got %d", got)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			t.Fatalf("RowsAffected: %v", err)
+		}
+		if n != 1 {
+			t.Fatalf("expected 1 row affected, got %d", n)
+		}
+		if got := readBal(45); got != 1001 {
+			t.Fatalf("account 45 balance: got %d, want 1001", got)
+		}
+	})
+
+	t.Run("empty_text_key_skipped_and_valid_key_updated", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE text_accounts (id TEXT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE text_accounts: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO text_accounts (id, balance) VALUES ('a1', 100), ('a2', 200)`); err != nil {
+			t.Fatalf("INSERT text_accounts: %v", err)
+		}
+		before := multiDMLPointFastPathHits.Load()
+		res, err := db.ExecContext(ctx, `
+			UPDATE text_accounts
+			SET balance = balance + v.delta
+			FROM (VALUES ('', 99), ('a1', 25)) AS v(id, delta)
+			WHERE text_accounts.id = v.id`)
+		if err != nil {
+			t.Fatalf("UPDATE text_accounts with empty key: %v", err)
+		}
+		if got := multiDMLPointFastPathHits.Load() - before; got != 1 {
+			t.Fatalf("expected fast path hit count delta 1, got %d", got)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			t.Fatalf("RowsAffected: %v", err)
+		}
+		if n != 1 {
+			t.Fatalf("expected 1 row affected, got %d", n)
+		}
+		var b1, b2 int64
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM text_accounts WHERE id = 'a1'`).Scan(&b1); err != nil {
+			t.Fatalf("SELECT a1: %v", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM text_accounts WHERE id = 'a2'`).Scan(&b2); err != nil {
+			t.Fatalf("SELECT a2: %v", err)
+		}
+		if b1 != 125 || b2 != 200 {
+			t.Fatalf("text_accounts balances: got a1=%d a2=%d, want 125, 200", b1, b2)
+		}
+	})
+
+	t.Run("autocommit_rls_enforced_in_read_view", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE rls_accounts (id INT PRIMARY KEY, tenant_id TEXT, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE rls_accounts: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO rls_accounts (id, tenant_id, balance) VALUES (1, 't1', 100), (2, 't2', 200)`); err != nil {
+			t.Fatalf("INSERT rls_accounts: %v", err)
+		}
+		col, err := conn.mgr.OpenCollection("rls_accounts")
+		if err != nil {
+			t.Fatalf("OpenCollection rls_accounts: %v", err)
+		}
+		col.SetRLSPolicy(collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+		})
+		ids := [][]byte{
+			func() []byte {
+				b, _ := encodePKQueryValueForSeek(col.Meta().Options.RowSchema.Columns[0], mustIntValForTest(1))
+				return b
+			}(),
+			func() []byte {
+				b, _ := encodePKQueryValueForSeek(col.Meta().Options.RowSchema.Columns[0], mustIntValForTest(2))
+				return b
+			}(),
+		}
+
+		// Missing principal fails closed.
+		if _, err := loadCollectionRowsByIDs(context.Background(), col, nil, nil, "rls_accounts", "rls_accounts", ids, newMemBudget(queryOptionsForTest())); err == nil {
+			t.Fatalf("expected ErrRLSMissingPrincipal without principal")
+		}
+
+		// Tenant principal sees only its own row inside the snapshot read view.
+		tenantCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+		tbl, err := loadCollectionRowsByIDs(tenantCtx, col, nil, nil, "rls_accounts", "rls_accounts", ids, newMemBudget(queryOptionsForTest()))
+		if err != nil {
+			t.Fatalf("loadCollectionRowsByIDs(t1): %v", err)
+		}
+		if len(tbl.rows) != 1 {
+			t.Fatalf("expected 1 RLS-visible row for t1, got %d", len(tbl.rows))
+		}
+		if got := tbl.rows[0][tbl.colIndex["id"]].I64; got != 1 {
+			t.Fatalf("expected visible row id=1, got %d", got)
+		}
+
+		// Bypass principal sees both rows.
+		bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+		allTbl, err := loadCollectionRowsByIDs(bypassCtx, col, nil, nil, "rls_accounts", "rls_accounts", ids, newMemBudget(queryOptionsForTest()))
+		if err != nil {
+			t.Fatalf("loadCollectionRowsByIDs(bypass): %v", err)
+		}
+		if len(allTbl.rows) != 2 {
+			t.Fatalf("expected 2 rows for AllowBypass principal, got %d", len(allTbl.rows))
+		}
+	})
 }
+
+func mustIntValForTest(v int64) query.Value { return query.Int64Value(v) }
+func queryOptionsForTest() query.QueryOptions { return query.QueryOptions{} }
 
 func BenchmarkUpdateFromValuesPKFastPath(b *testing.B) {
 	db, err := stdsql.Open("treedb", b.TempDir())

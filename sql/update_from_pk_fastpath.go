@@ -46,8 +46,10 @@ var multiDMLPointFastPathHits atomic.Int64
 
 // extractMultiDMLPKJoinCol searches top-level conjunctive AND terms of where
 // for an equality predicate linking targetTable.pkColName to a column in fromTbl.
-// It returns the column index in fromTbl and ok=true only when the match is
-// unambiguous and safe to drive a point-lookup join (no top-level OR).
+// It resolves both operands using the exact same alias/column precedence as
+// evalMultiDMLJoin (when targetAlias != "", the target base table name is
+// hidden so FROM can bind to it) and returns ok=true only when one operand is
+// the target PK and the other is a FROM column (no top-level OR).
 func extractMultiDMLPKJoinCol(
 	where Expr,
 	targetTable string,
@@ -59,28 +61,53 @@ func extractMultiDMLPKJoinCol(
 	if where == nil || pkColName == "" || fromTbl == nil {
 		return -1, false
 	}
+	targetQuals := make(map[string]struct{}, 2)
+	if targetAlias != "" {
+		targetQuals[targetAlias] = struct{}{}
+	} else {
+		targetQuals[targetTable] = struct{}{}
+		if bare := bareTableQualifier(targetTable); bare != "" {
+			targetQuals[bare] = struct{}{}
+		}
+	}
 	targetColSet := make(map[string]struct{}, len(targetCols))
 	for _, c := range targetCols {
 		targetColSet[c] = struct{}{}
 	}
-	resolveFromCol := func(id *IdentExpr) (int, bool) {
+
+	resolveOperand := func(id *IdentExpr) (isTargetPK bool, fromIdx int, ok bool) {
 		if id == nil {
-			return -1, false
+			return false, -1, false
 		}
 		switch len(id.Parts) {
 		case 2:
-			key := id.Parts[0] + "." + id.Parts[1]
-			idx, ok := fromTbl.colIndex[key]
-			return idx, ok
+			qual, col := id.Parts[0], id.Parts[1]
+			if _, isTarget := targetQuals[qual]; isTarget {
+				if col == pkColName {
+					return true, -1, true
+				}
+				return false, -1, false
+			}
+			idx, found := fromTbl.colIndex[qual+"."+col]
+			if found {
+				return false, idx, true
+			}
+			return false, -1, false
 		case 1:
 			col := id.Parts[0]
-			if _, collidesTarget := targetColSet[col]; collidesTarget {
-				return -1, false
+			if _, isTargetCol := targetColSet[col]; isTargetCol {
+				if col == pkColName {
+					return true, -1, true
+				}
+				return false, -1, false
 			}
-			idx, ok := fromTbl.colIndex[col]
-			return idx, ok
+			idx, found := fromTbl.colIndex[col]
+			if found {
+				return false, idx, true
+			}
+			return false, -1, false
 		default:
-			return -1, false
+			return false, -1, false
 		}
 	}
 
@@ -104,15 +131,16 @@ func extractMultiDMLPKJoinCol(
 		if !lok || !rok {
 			return -1, false
 		}
-		if identMatchesColumn(leftID, pkColName, targetTable, targetAlias) {
-			if idx, ok := resolveFromCol(rightID); ok {
-				return idx, true
-			}
+		lPK, lFrom, lOK := resolveOperand(leftID)
+		rPK, rFrom, rOK := resolveOperand(rightID)
+		if !lOK || !rOK {
+			return -1, false
 		}
-		if identMatchesColumn(rightID, pkColName, targetTable, targetAlias) {
-			if idx, ok := resolveFromCol(leftID); ok {
-				return idx, true
-			}
+		if lPK && rFrom >= 0 {
+			return rFrom, true
+		}
+		if rPK && lFrom >= 0 {
+			return lFrom, true
 		}
 		return -1, false
 	}
@@ -132,6 +160,7 @@ type multiDMLPointLookupPlan struct {
 // to the full target table scan + nested-loop join.
 func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	targetTable string,
+	targetAlias string,
 	effTargetAlias string,
 	fromTbl *memTable,
 	where Expr,
@@ -192,7 +221,7 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		return nil, false, nil
 	}
 
-	fromColIdx, ok := extractMultiDMLPKJoinCol(where, targetTable, effTargetAlias, pkCol.Name, schemaColNames, fromTbl)
+	fromColIdx, ok := extractMultiDMLPKJoinCol(where, targetTable, targetAlias, pkCol.Name, schemaColNames, fromTbl)
 	if !ok {
 		return nil, false, nil
 	}
@@ -212,6 +241,10 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		if !encOK {
 			// Unencodable / mixed-type join key: fall back to general evaluator.
 			return nil, false, nil
+		}
+		if len(encoded) == 0 {
+			// Empty string/byte keys cannot match a stored document ID.
+			continue
 		}
 		idByFromRow[i] = encoded
 		k := string(encoded)
@@ -343,6 +376,18 @@ func loadCollectionRowsByIDs(
 	scalars := make([]collections.ProjectedScalar, len(projPaths))
 	tuple := make([]query.Value, len(projPaths))
 
+	var readView *collections.CollectionReadView
+	if tx == nil && col != nil {
+		// Read all autocommit candidate keys from a single snapshot read view
+		// with context-aware RLS enforcement.
+		readView, err = col.OpenCollectionReadViewContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = readView.Close() }()
+	}
+	var rawBuf []byte
+
 	tbl.rows = make([][]query.Value, 0, len(ids))
 	for i, id := range ids {
 		if i&255 == 0 {
@@ -350,16 +395,21 @@ func loadCollectionRowsByIDs(
 				return nil, err
 			}
 		}
-		var raw []byte
+		var (
+			raw   []byte
+			found bool
+		)
 		if tx != nil {
 			raw, err = tx.Get(name, id)
+			found = raw != nil
 		} else {
-			raw, err = col.Get(id)
+			rawBuf, _, found, err = readView.GetIntoWithFormat(id, rawBuf[:0])
+			raw = rawBuf
 		}
 		if err != nil {
 			return nil, err
 		}
-		if raw == nil {
+		if !found || raw == nil {
 			continue
 		}
 

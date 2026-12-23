@@ -2,6 +2,8 @@ package caching
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -27,6 +29,8 @@ type nonCOWLeafMaintStubBackend struct {
 	gcResp        backenddb.LeafGenerationGCStats
 	gcErr         error
 	lastPackOpts  backenddb.LeafGenerationPackFromPlanOptions
+	lastGCDead    time.Duration
+	lastHasGCDead bool
 	packCalledSeq atomic.Int32
 }
 
@@ -53,10 +57,16 @@ func (b *nonCOWLeafMaintStubBackend) LeafGenerationPackRunOnce(_ context.Context
 	return b.packResp, b.packErr
 }
 
-func (b *nonCOWLeafMaintStubBackend) LeafGenerationGC(_ context.Context, _ backenddb.LeafGenerationGCOptions) (backenddb.LeafGenerationGCStats, error) {
+func (b *nonCOWLeafMaintStubBackend) LeafGenerationGC(ctx context.Context, _ backenddb.LeafGenerationGCOptions) (backenddb.LeafGenerationGCStats, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.gcCalls++
+	if dl, ok := ctx.Deadline(); ok {
+		b.lastGCDead = time.Until(dl)
+		b.lastHasGCDead = true
+	} else {
+		b.lastHasGCDead = false
+	}
 	return b.gcResp, b.gcErr
 }
 
@@ -265,5 +275,297 @@ func TestNonCOWLeafMaintenance_NoCandidatesAndErrorBackoffUseStateNotSkipText(t 
 	forceVlogMaintenanceIdle(db)
 	if ok, _ := db.shouldRunPeriodicNonCOWLeafPack(time.Now(), st); !ok {
 		t.Fatalf("expected no-candidate backoff to clear after 30s once idle")
+	}
+}
+
+func TestNonCOWLeafMaintenance_HealthyMultiGiBDBNotPermanentEmergency(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate live host185 traces-db healthy post-#1011 state: 50 files / 7.66 GiB
+	// live sealed bytes, 0 reclaimable plan bytes.
+	stub.mu.Lock()
+	stub.debtGens = 50
+	stub.debtBytes = 7843 << 20
+	stub.hasSegCand = false
+	stub.mu.Unlock()
+	db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(0)
+	db.SetIndexVacuumPriorityCheck(func() bool { return true })
+
+	st := db.ensureNonCOWLeafMaintenanceState()
+	now := time.Now()
+	if db.nonCOWLeafEmergencyDebtActive(now, st, false) {
+		t.Fatalf("healthy 50-file / 7.66 GiB DB must not be treated as emergency debt")
+	}
+	if got := db.nonCOWLeafGCTimeoutDuration(50, true); got != nonCOWLeafGCTimeout {
+		t.Fatalf("healthy 50-file / 7.66 GiB DB GC timeout=%v want %v", got, nonCOWLeafGCTimeout)
+	}
+	forceVlogMaintenanceIdle(db)
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); ran {
+		t.Fatalf("expected healthy 50-file / 7.66 GiB DB to yield under index_vacuum_priority")
+	}
+	// Running GC on a healthy 50-file / 7.66 GiB DB must use the normal 15s timeout, not 60s.
+	stub.mu.Lock()
+	stub.hasSegCand = true
+	stub.mu.Unlock()
+	db.SetIndexVacuumPriorityCheck(func() bool { return false })
+	if ran := db.maybeRunPeriodicNonCOWLeafGC(now, st); !ran {
+		t.Fatalf("expected GC to run when idle with candidates")
+	}
+	stub.mu.Lock()
+	gcDeadline, hasDeadline := stub.lastGCDead, stub.lastHasGCDead
+	stub.mu.Unlock()
+	if !hasDeadline || gcDeadline > nonCOWLeafGCTimeout+time.Second {
+		t.Fatalf("healthy 50-file / 7.66 GiB DB GC deadline=%v (has=%v), want <= %v", gcDeadline, hasDeadline, nonCOWLeafGCTimeout)
+	}
+
+	// Real emergency via >= 64 sealed gens OR >= 256 MiB reclaimable plan bytes still activates 60s timeout.
+	if got := db.nonCOWLeafGCTimeoutDuration(nonCOWLeafPackEmergencyDebtGenerations, true); got != nonCOWLeafGCEmergencyTimeout {
+		t.Fatalf("64+ sealed-gen DB GC timeout=%v want %v", got, nonCOWLeafGCEmergencyTimeout)
+	}
+	db.vlogGenerationLeafPackLastPlanReclaimBytes.Store(nonCOWLeafPackEmergencyDebtBytes)
+	if !db.nonCOWLeafEmergencyDebtActive(now, st, false) {
+		t.Fatalf("expected >= 256 MiB reclaimable plan bytes to activate emergency debt")
+	}
+	if got := db.nonCOWLeafGCTimeoutDuration(50, true); got != nonCOWLeafGCEmergencyTimeout {
+		t.Fatalf("reclaimable-bytes emergency GC timeout=%v want %v", got, nonCOWLeafGCEmergencyTimeout)
+	}
+}
+
+func TestNonCOWLeafMaintenance_TimeoutExponentialBackoffAndNoRetryStorm(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	var errMu sync.Mutex
+	var notified []error
+	db.notifyError = func(err error) {
+		errMu.Lock()
+		notified = append(notified, err)
+		errMu.Unlock()
+	}
+	stub.mu.Lock()
+	stub.debtGens = 50
+	stub.debtBytes = 7843 << 20
+	stub.packErr = context.DeadlineExceeded
+	stub.gcErr = context.DeadlineExceeded
+	stub.mu.Unlock()
+
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	// Verify exact backoff schedule: 30s -> 60s -> 2m -> 4m -> 5m cap.
+	wantBackoffs := []time.Duration{
+		30 * time.Second,
+		60 * time.Second,
+		2 * time.Minute,
+		4 * time.Minute,
+		5 * time.Minute,
+		5 * time.Minute,
+	}
+	for i, want := range wantBackoffs {
+		if got := nonCOWLeafBackoffDuration(uint64(i + 1)); got != want {
+			t.Fatalf("backoff(%d)=%v want %v", i+1, got, want)
+		}
+	}
+
+	// First pack+GC timeout: both pack and GC back off 30s from completion (no immediate retry!).
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected initial pack+GC attempt to run")
+	}
+	stub.mu.Lock()
+	if stub.packCalls != 1 || stub.gcCalls != 1 {
+		stub.mu.Unlock()
+		t.Fatalf("after first timeout packCalls=%d gcCalls=%d want 1/1", stub.packCalls, stub.gcCalls)
+	}
+	stub.mu.Unlock()
+	if st.packTimeoutStreak.Load() != 1 || st.gcTimeoutStreak.Load() != 1 {
+		t.Fatalf("streaks pack=%d gc=%d want 1/1", st.packTimeoutStreak.Load(), st.gcTimeoutStreak.Load())
+	}
+	if st.lastPackErrored.Load() {
+		t.Fatalf("timeout must not mark lastPackErrored=true")
+	}
+
+	// Even 5s later (the live host185 retry-storm interval!), neither pack nor GC may run.
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(time.Now().Add(5*time.Second), false); ran {
+		t.Fatalf("expected pack and GC to yield during 30s timeout backoff (no 5s retry storm)")
+	}
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(time.Now().Add(5*time.Second), true); ran {
+		t.Fatalf("expected standalone GC tick to yield during 30s timeout backoff")
+	}
+	stub.mu.Lock()
+	if stub.packCalls != 1 || stub.gcCalls != 1 {
+		stub.mu.Unlock()
+		t.Fatalf("retry storm occurred during backoff: packCalls=%d gcCalls=%d want 1/1", stub.packCalls, stub.gcCalls)
+	}
+	stub.mu.Unlock()
+
+	// Expire both backoffs -> second timeout escalates both streaks to 2 (60s backoff).
+	st.packBackoffUntilNS.Store(time.Now().Add(-time.Second).UnixNano())
+	st.lastPackAttemptNS.Store(time.Now().Add(-(nonCOWLeafPackInterval + time.Second)).UnixNano())
+	st.gcBackoffUntilNS.Store(time.Now().Add(-time.Second).UnixNano())
+	st.lastGCAttemptNS.Store(time.Now().Add(-(nonCOWLeafGCMinInterval + time.Second)).UnixNano())
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected second attempt after backoff expiry to run")
+	}
+	if st.packTimeoutStreak.Load() != 2 || st.gcTimeoutStreak.Load() != 2 {
+		t.Fatalf("after second timeout streaks pack=%d gc=%d want 2/2", st.packTimeoutStreak.Load(), st.gcTimeoutStreak.Load())
+	}
+	if rem := time.Until(time.Unix(0, st.gcBackoffUntilNS.Load())); rem < 55*time.Second {
+		t.Fatalf("expected ~60s GC backoff on streak=2, got remaining=%v", rem)
+	}
+	if rem := time.Until(time.Unix(0, st.packBackoffUntilNS.Load())); rem < 55*time.Second {
+		t.Fatalf("expected ~60s pack backoff on streak=2, got remaining=%v", rem)
+	}
+
+	// Rate-limited notifyError: at most 1 GC timeout log within 1 minute.
+	time.Sleep(25 * time.Millisecond)
+	errMu.Lock()
+	gotNotified := len(notified)
+	errMu.Unlock()
+	if gotNotified > 1 {
+		t.Fatalf("expected rate-limited timeout notifyError (<=1 per minute), got %d", gotNotified)
+	}
+
+	// When pack times out while GC ran recently, redundant follow-up GC is skipped.
+	st.packBackoffUntilNS.Store(time.Now().Add(-time.Second).UnixNano())
+	st.lastPackAttemptNS.Store(time.Now().Add(-(nonCOWLeafPackInterval + time.Second)).UnixNano())
+	st.gcBackoffUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected pack attempt with recent GC to run")
+	}
+	stub.mu.Lock()
+	if stub.packCalls != 3 || stub.gcCalls != 2 {
+		stub.mu.Unlock()
+		t.Fatalf("expected redundant follow-up GC skipped after pack timeout: packCalls=%d gcCalls=%d want 3/2", stub.packCalls, stub.gcCalls)
+	}
+	stub.mu.Unlock()
+
+	// Successful pack + GC resets both streaks and backoff timestamps.
+	stub.mu.Lock()
+	stub.packErr = nil
+	stub.gcErr = nil
+	stub.mu.Unlock()
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected recovery pass to run")
+	}
+	if st.packTimeoutStreak.Load() != 0 || st.gcTimeoutStreak.Load() != 0 || st.packBackoffUntilNS.Load() != 0 || st.gcBackoffUntilNS.Load() != 0 {
+		t.Fatalf("expected successful pass to reset streaks/backoffs: pack=%d/%d gc=%d/%d",
+			st.packTimeoutStreak.Load(), st.packBackoffUntilNS.Load(),
+			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load())
+	}
+}
+
+func TestNonCOWLeafMaintenance_YieldsDuringBackoffWithoutBlockingValueLogMaintenance(t *testing.T) {
+	// disableJournal=true allows verifying that when non-COW leaf maintenance is
+	// in backoff, maybeRunPeriodicVlogGenerationMaintenance yields immediately
+	// without holding vlogGenerationMaintenanceActive so value-log maintenance proceeds.
+	db, stub := openNonCOWLeafMaintTestDB(t, true)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	stub.mu.Lock()
+	stub.packErr = context.DeadlineExceeded
+	stub.gcErr = context.DeadlineExceeded
+	stub.mu.Unlock()
+
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+	now := time.Now()
+	st.packBackoffUntilNS.Store(now.Add(2 * time.Minute).UnixNano())
+	st.gcBackoffUntilNS.Store(now.Add(2 * time.Minute).UnixNano())
+
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); ran {
+		t.Fatalf("expected non-COW leaf maintenance to yield immediately during backoff")
+	}
+	if db.vlogGenerationMaintenanceActive.Load() {
+		t.Fatalf("vlogGenerationMaintenanceActive must remain free during non-COW backoff")
+	}
+	if db.maintenanceActive.Load() {
+		t.Fatalf("maintenanceActive must remain free during non-COW backoff")
+	}
+	stub.mu.Lock()
+	if stub.packCalls != 0 || stub.gcCalls != 0 {
+		stub.mu.Unlock()
+		t.Fatalf("backed-off non-COW maintenance invoked backend: pack=%d gc=%d", stub.packCalls, stub.gcCalls)
+	}
+	stub.mu.Unlock()
+
+	// Ensure value-log maintenance slot is immediately acquirable.
+	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
+		t.Fatalf("value-log maintenance starved: could not acquire vlogGenerationMaintenanceActive")
+	}
+	db.vlogGenerationMaintenanceActive.Store(false)
+}
+
+func TestNonCOWLeafMaintenance_RecoverableRootSetStaleIsSoft(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	var notified atomic.Int32
+	db.notifyError = func(error) {
+		notified.Add(1)
+	}
+	wrappedStale := fmt.Errorf("backend maintenance callback: %w", backenddb.ErrRecoverableRootSetStale)
+	stub.mu.Lock()
+	stub.packErr = wrappedStale
+	stub.gcErr = wrappedStale
+	stub.mu.Unlock()
+
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	// Pack hits ErrRecoverableRootSetStale -> soft cooldown, no GC chained onto churning roots, no notifyError.
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatalf("expected pack attempt returning ErrRecoverableRootSetStale to execute")
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := notified.Load(); got != 0 {
+		t.Fatalf("expected ErrRecoverableRootSetStale pack to suppress notifyError, got %d", got)
+	}
+	if st.packTimeoutStreak.Load() != 0 || st.lastPackErrored.Load() {
+		t.Fatalf("expected soft pack stale outcome: streak=%d errored=%v", st.packTimeoutStreak.Load(), st.lastPackErrored.Load())
+	}
+	if !st.packBackoffActive(time.Now().Add(5 * time.Second)) {
+		t.Fatalf("expected soft 30s pack cooldown after ErrRecoverableRootSetStale")
+	}
+	stub.mu.Lock()
+	if stub.gcCalls != 0 {
+		stub.mu.Unlock()
+		t.Fatalf("expected follow-up GC skipped after stale pack root set, got gcCalls=%d", stub.gcCalls)
+	}
+	stub.mu.Unlock()
+
+	// Standalone GC hits ErrRecoverableRootSetStale -> soft cooldown, no streak escalation, no notifyError.
+	if ran := db.maybeRunPeriodicNonCOWLeafGC(time.Now(), st); !ran {
+		t.Fatalf("expected standalone GC attempt returning ErrRecoverableRootSetStale to execute")
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := notified.Load(); got != 0 {
+		t.Fatalf("expected ErrRecoverableRootSetStale GC to suppress notifyError, got %d", got)
+	}
+	if st.gcTimeoutStreak.Load() != 0 || st.gcBackoffUntilNS.Load() != 0 {
+		t.Fatalf("expected soft GC stale outcome without timeout streak escalation: streak=%d backoff=%d",
+			st.gcTimeoutStreak.Load(), st.gcBackoffUntilNS.Load())
+	}
+	if st.lastGCAttemptNS.Load() == 0 {
+		t.Fatalf("expected lastGCAttemptNS stamped after stale GC completion")
+	}
+	if db.maybeRunPeriodicNonCOWLeafGC(time.Now().Add(5*time.Second), st) {
+		t.Fatalf("expected 30s GC cooldown after ErrRecoverableRootSetStale")
+	}
+	if !errors.Is(wrappedStale, backenddb.ErrRecoverableRootSetStale) {
+		t.Fatalf("sanity check failed")
 	}
 }

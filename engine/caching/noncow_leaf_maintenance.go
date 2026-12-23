@@ -33,6 +33,9 @@ const (
 	nonCOWLeafGCTimeout                    = 15 * time.Second
 	nonCOWLeafGCEmergencyTimeout           = 60 * time.Second
 	nonCOWLeafGCMinInterval                = 30 * time.Second
+	nonCOWLeafGCTimeoutLogMinInterval      = time.Minute
+	nonCOWLeafBackoffBase                  = 30 * time.Second
+	nonCOWLeafBackoffMax                   = 5 * time.Minute
 	nonCOWLeafPackWriteBurstGrace          = 2 * time.Second
 )
 
@@ -43,7 +46,62 @@ type nonCOWLeafMaintenanceState struct {
 	lastPackFastRetry       atomic.Bool
 	lastEmergencyNegProbeNS atomic.Int64
 	lastGCAttemptNS         atomic.Int64
+	lastGCTimeoutLogNS      atomic.Int64
+	packTimeoutStreak       atomic.Uint64
+	packBackoffUntilNS      atomic.Int64
+	gcTimeoutStreak         atomic.Uint64
+	gcBackoffUntilNS        atomic.Int64
 	timeoutShift            atomic.Int32
+}
+
+func nonCOWLeafBackoffDuration(streak uint64) time.Duration {
+	if streak <= 1 {
+		return nonCOWLeafBackoffBase
+	}
+	shift := streak - 1
+	if shift > 4 {
+		shift = 4
+	}
+	d := nonCOWLeafBackoffBase << shift
+	if d > nonCOWLeafBackoffMax {
+		return nonCOWLeafBackoffMax
+	}
+	return d
+}
+
+func advanceAtomicInt64Max(target *atomic.Int64, val int64) {
+	if target == nil {
+		return
+	}
+	for {
+		cur := target.Load()
+		if val <= cur {
+			return
+		}
+		if target.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+func (st *nonCOWLeafMaintenanceState) packBackoffActive(now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	until := st.packBackoffUntilNS.Load()
+	return until != 0 && now.UnixNano() < until
+}
+
+func (st *nonCOWLeafMaintenanceState) gcBackoffActive(now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	until := st.gcBackoffUntilNS.Load()
+	return until != 0 && now.UnixNano() < until
+}
+
+func isNonCOWLeafTimeoutError(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrLeafGenerationMaintenanceLimit)
 }
 
 var nonCOWLeafMaintenanceStates sync.Map // map[weak.Pointer[DB]]*nonCOWLeafMaintenanceState
@@ -110,6 +168,23 @@ func (db *DB) nonCOWLeafSealedDebt() (generations int, bytes int64, ok bool) {
 	return gens, b, true
 }
 
+func (db *DB) nonCOWLeafEmergencyDebtForSealedGenerations(gens int, ok bool) bool {
+	if db == nil {
+		return false
+	}
+	if db.vlogGenerationLeafPackLastPlanReclaimBytes.Load() >= nonCOWLeafPackEmergencyDebtBytes {
+		return true
+	}
+	return ok && gens >= nonCOWLeafPackEmergencyDebtGenerations
+}
+
+func (db *DB) nonCOWLeafGCTimeoutDuration(sealedGens int, debtOK bool) time.Duration {
+	if db.nonCOWLeafEmergencyDebtForSealedGenerations(sealedGens, debtOK) {
+		return nonCOWLeafGCEmergencyTimeout
+	}
+	return nonCOWLeafGCTimeout
+}
+
 func (db *DB) nonCOWLeafEmergencyDebtActive(now time.Time, st *nonCOWLeafMaintenanceState, rateLimitNegative bool) bool {
 	if db == nil {
 		return false
@@ -125,11 +200,11 @@ func (db *DB) nonCOWLeafEmergencyDebtActive(now time.Time, st *nonCOWLeafMainten
 			return false
 		}
 	}
-	gens, bytes, ok := db.nonCOWLeafSealedDebt()
+	gens, _, ok := db.nonCOWLeafSealedDebt()
 	if !ok {
 		return false
 	}
-	if gens >= nonCOWLeafPackEmergencyDebtGenerations || bytes >= nonCOWLeafPackEmergencyDebtBytes {
+	if gens >= nonCOWLeafPackEmergencyDebtGenerations {
 		if st != nil {
 			st.lastEmergencyNegProbeNS.Store(0)
 		}
@@ -196,6 +271,9 @@ func (db *DB) nonCOWLeafPackPolicy(now time.Time, st *nonCOWLeafMaintenanceState
 }
 
 func (db *DB) shouldRunPeriodicNonCOWLeafPack(now time.Time, st *nonCOWLeafMaintenanceState) (bool, string) {
+	if st != nil && st.packBackoffActive(now) {
+		return false, "timeout_backoff"
+	}
 	var admission leafGenerationPackMaintenanceAdmission
 	indexVacuumPriority := db != nil && db.indexVacuumPriorityActive()
 	if indexVacuumPriority {
@@ -227,6 +305,51 @@ func (db *DB) shouldRunPeriodicNonCOWLeafPack(now time.Time, st *nonCOWLeafMaint
 	return false, admission.reason
 }
 
+func (db *DB) reportNonCOWLeafGCTimeout(st *nonCOWLeafMaintenanceState, phase string, timeout time.Duration, streak uint64, backoff time.Duration, sealedGens int, sealedBytes int64, err error) {
+	if db == nil || db.notifyError == nil || err == nil || st == nil {
+		return
+	}
+	nowNS := time.Now().UnixNano()
+	for {
+		prev := st.lastGCTimeoutLogNS.Load()
+		if prev != 0 && nowNS-prev < int64(nonCOWLeafGCTimeoutLogMinInterval) {
+			return
+		}
+		if st.lastGCTimeoutLogNS.CompareAndSwap(prev, nowNS) {
+			break
+		}
+	}
+	notify := db.notifyError
+	wrapped := fmt.Errorf("cachingdb: non-COW leaf %s timed out/limited after %s (streak=%d backoff=%s sealed_gens=%d sealed_bytes=%d): %w", phase, timeout, streak, backoff, sealedGens, sealedBytes, err)
+	go notify(wrapped)
+}
+
+func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase string, timeout time.Duration, sealedGens int, sealedBytes int64, end time.Time, err error) error {
+	if st == nil {
+		return err
+	}
+	st.lastGCAttemptNS.Store(end.UnixNano())
+	if err == nil {
+		st.gcTimeoutStreak.Store(0)
+		st.gcBackoffUntilNS.Store(0)
+		return nil
+	}
+	if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		// Concurrent root advances during capture/revalidation are benign; keep
+		// the normal completion-based GC cooldown without escalating backoff or
+		// spamming notifyError.
+		return nil
+	}
+	streak := st.gcTimeoutStreak.Add(1)
+	backoff := nonCOWLeafBackoffDuration(streak)
+	advanceAtomicInt64Max(&st.gcBackoffUntilNS, end.Add(backoff).UnixNano())
+	if isNonCOWLeafTimeoutError(err) {
+		db.reportNonCOWLeafGCTimeout(st, phase, timeout, streak, backoff, sealedGens, sealedBytes, err)
+		return nil
+	}
+	return err
+}
+
 // maybeRunPeriodicNonCOWLeafMaintenance runs bounded automatic periodic
 // LeafGenerationGC and (when enabled) LeafGenerationPackRunOnce on non-COW
 // caching.DB stores (such as OpenBackendWithCachedLeafLog / backendOnly=true).
@@ -245,6 +368,10 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 	if runGC || !db.nonCOWLeafPackEnabled() {
 		return db.maybeRunPeriodicNonCOWLeafGC(now, st)
 	}
+	if st != nil && st.packBackoffActive(now) {
+		db.observeVlogGenerationLeafPackAdmissionSkip("timeout_backoff")
+		return db.maybeRunPeriodicNonCOWLeafGC(now, st)
+	}
 	ok, reason := db.shouldRunPeriodicNonCOWLeafPack(now, st)
 	if !ok {
 		db.observeVlogGenerationLeafPackAdmissionSkip(reason)
@@ -257,7 +384,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 	}
 	defer db.vlogGenerationMaintenanceActive.Store(false)
 	attempted, err := db.runNonCOWLeafPackSliceLocked(now, st)
-	if err != nil && db.notifyError != nil {
+	if err != nil && db.notifyError != nil && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		notify := db.notifyError
 		wrapped := fmt.Errorf("cachingdb: non-COW leaf maintenance: %w", err)
 		go notify(wrapped)
@@ -267,6 +394,9 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 
 func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintenanceState) bool {
 	if !db.nonCOWLeafGCEnabled() || st == nil {
+		return false
+	}
+	if st.gcBackoffActive(now) {
 		return false
 	}
 	if last := st.lastGCAttemptNS.Load(); last != 0 && now.Sub(time.Unix(0, last)) < nonCOWLeafGCMinInterval {
@@ -294,10 +424,9 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonPeriodicGC)
 	defer db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 
-	timeout := nonCOWLeafGCTimeout
-	if _, sealedBytes, ok := db.nonCOWLeafSealedDebt(); ok && sealedBytes >= nonCOWLeafPackEmergencyDebtBytes {
-		timeout = nonCOWLeafGCEmergencyTimeout
-	}
+	sealedGens, sealedBytes, debtOK := db.nonCOWLeafSealedDebt()
+	timeout := db.nonCOWLeafGCTimeoutDuration(sealedGens, debtOK)
+	var reportedGC bool
 	err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
@@ -309,16 +438,22 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		leafProgress := leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
 		db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 		if gcErr != nil {
-			return gcErr
+			reportedGC = true
+			return db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), gcErr)
 		}
 		if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && ctx.Err() == nil {
 			if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
-				return pruneErr
+				reportedGC = true
+				return db.recordNonCOWLeafGCOutcome(st, "GC prune", timeout, sealedGens, sealedBytes, time.Now(), pruneErr)
 			}
 		}
-		return nil
+		reportedGC = true
+		return db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), nil)
 	})
-	if err != nil && db.notifyError != nil {
+	if !reportedGC {
+		st.lastGCAttemptNS.Store(time.Now().UnixNano())
+	}
+	if err != nil && db.notifyError != nil && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		notify := db.notifyError
 		wrapped := fmt.Errorf("cachingdb: non-COW leaf GC: %w", err)
 		go notify(wrapped)
@@ -328,6 +463,10 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 
 func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintenanceState) (attempted bool, retErr error) {
 	if db.closing.Load() || db.maintenanceActive.Load() {
+		return false, nil
+	}
+	if st != nil && st.packBackoffActive(now) {
+		db.vlogGenerationLeafPackSkipMinInterval.Add(1)
 		return false, nil
 	}
 	indexVacuumPriority := db.indexVacuumPriorityActive()
@@ -360,26 +499,34 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerRunning)
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonLeafPack)
 	started := time.Now()
+	var (
+		packStats        backenddb.LeafGenerationPackRunOnceStats
+		packErr          error
+		packTimedOut     bool
+		packSoftCooldown bool
+		packBackoff      time.Duration
+		packSliceErr     error
+	)
 	defer func() {
-		db.vlogGenerationLeafPackLastWallNanos.Store(uint64(time.Since(started)))
+		end := time.Now()
+		db.vlogGenerationLeafPackLastWallNanos.Store(uint64(end.Sub(started)))
 		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
-		st.lastPackAttemptNS.Store(time.Now().UnixNano())
-		if retErr != nil {
+		st.lastPackAttemptNS.Store(end.UnixNano())
+		if packTimedOut {
+			advanceAtomicInt64Max(&st.packBackoffUntilNS, end.Add(packBackoff).UnixNano())
+		} else if packSoftCooldown {
+			advanceAtomicInt64Max(&st.packBackoffUntilNS, end.Add(nonCOWLeafPackInterval).UnixNano())
+		}
+		if packSliceErr != nil {
 			st.lastPackErrored.Store(true)
 			db.vlogGenerationLeafPackErrors.Add(1)
-			db.storeVlogGenerationLeafPackLastSkipReason(retErr.Error())
+			db.storeVlogGenerationLeafPackLastSkipReason(packSliceErr.Error())
 		} else {
 			st.lastPackErrored.Store(false)
 		}
 	}()
 
 	minReclaimPPM := leafGenerationPackMaintenanceMinReclaimPerByteCopiedPPM()
-	var (
-		packStats backenddb.LeafGenerationPackRunOnceStats
-		packErr   error
-		timedOut  bool
-		fastRetry bool
-	)
 	err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
@@ -405,26 +552,42 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(true)
 			st.lastPackFastRetry.Store(false)
 			packErr = nil
-		} else if errors.Is(packErr, context.DeadlineExceeded) || errors.Is(packErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
-			timedOut = true
+		} else if errors.Is(packErr, backenddb.ErrRecoverableRootSetStale) {
+			// Benign concurrent root advance; back off gently without calling
+			// notifyError or chaining GC onto the same churning window.
+			packSoftCooldown = true
+			db.vlogGenerationLeafPackSkips.Add(1)
+			db.storeVlogGenerationLeafPackLastSkipReason(packErr.Error())
+			st.lastPackNoCandidates.Store(false)
+			st.lastPackFastRetry.Store(false)
+			return nil
+		} else if isNonCOWLeafTimeoutError(packErr) {
+			packTimedOut = true
+			streak := st.packTimeoutStreak.Add(1)
+			packBackoff = nonCOWLeafBackoffDuration(streak)
 			if inDebt {
 				prev := int(st.timeoutShift.Load())
 				if prev < nonCOWLeafPackMaxTimeoutShift {
 					st.timeoutShift.Store(int32(prev + 1))
-					fastRetry = true
 				}
 			}
 			db.vlogGenerationLeafPackSkips.Add(1)
 			db.storeVlogGenerationLeafPackLastSkipReason(packErr.Error())
 			st.lastPackNoCandidates.Store(false)
-			st.lastPackFastRetry.Store(fastRetry)
+			st.lastPackFastRetry.Store(false)
 			packErr = nil
 		} else if packErr != nil {
+			packTimedOut = true
+			streak := st.packTimeoutStreak.Add(1)
+			packBackoff = nonCOWLeafBackoffDuration(streak)
+			packSliceErr = packErr
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			return packErr
 		} else if packStats.Ran {
 			st.timeoutShift.Store(0)
+			st.packTimeoutStreak.Store(0)
+			st.packBackoffUntilNS.Store(0)
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			db.vlogGenerationLeafPackRuns.Add(1)
@@ -440,16 +603,23 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackFastRetry.Store(false)
 		}
 
-		// Always follow up with bounded LeafGenerationGC so both newly-dead and
-		// previously-dead sealed generations and obsolete manifests are reclaimed.
-		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() {
-			gcTimeout := nonCOWLeafGCTimeout
-			if sealedBytes >= nonCOWLeafPackEmergencyDebtBytes {
-				gcTimeout = nonCOWLeafGCEmergencyTimeout
+		// Follow up with bounded LeafGenerationGC so newly-dead and previously-dead
+		// sealed generations and obsolete manifests are reclaimed, while respecting
+		// GC backoff and skipping redundant GC immediately after a timed-out pack.
+		gcNow := time.Now()
+		if st.gcBackoffActive(gcNow) {
+			return nil
+		}
+		if packTimedOut {
+			if lastGC := st.lastGCAttemptNS.Load(); lastGC != 0 && gcNow.Sub(time.Unix(0, lastGC)) < nonCOWLeafGCMinInterval {
+				return nil
 			}
+		}
+		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() {
+			gcTimeout := db.nonCOWLeafGCTimeoutDuration(sealedGens, debtOK)
 			gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(gcTimeout)
 			defer gcCancel()
-			st.lastGCAttemptNS.Store(time.Now().UnixNano())
+			st.lastGCAttemptNS.Store(gcNow.UnixNano())
 			preStateVersion, prePinnedCount := db.leafGenerationGCPrePassState()
 			gcStats, gcErr := gc.LeafGenerationGC(gcCtx, db.leafGenerationGCOptions())
 			db.vlogGenerationLeafPackGCRuns.Add(1)
@@ -472,15 +642,15 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			leafProgress := gcStats.GenerationsDeleted > 0 || gcStats.ManifestRevisionsDeleted > 0 || gcStats.FilesDeleted > 0
 			db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 			if gcErr != nil {
-				return gcErr
+				return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
 			}
 			if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && gcCtx.Err() == nil {
 				if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
-					return pruneErr
+					return db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
 				}
 			}
+			return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), nil)
 		}
-		_ = timedOut
 		return nil
 	})
 	return true, err

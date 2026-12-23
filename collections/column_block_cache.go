@@ -755,6 +755,17 @@ func validateAndCountUTF8RunesSlow(b []byte, i int) (int, bool) {
 	for i < n {
 		c := b[i]
 		if c < utf8.RuneSelf {
+			if i+32 <= n {
+				w := binary.LittleEndian.Uint64(b[i:i+8]) |
+					binary.LittleEndian.Uint64(b[i+8:i+16]) |
+					binary.LittleEndian.Uint64(b[i+16:i+24]) |
+					binary.LittleEndian.Uint64(b[i+24:i+32])
+				if w&hiBit == 0 {
+					i += 32
+					runes += 32
+					continue
+				}
+			}
 			if i+8 <= n && binary.LittleEndian.Uint64(b[i:i+8])&hiBit == 0 {
 				i += 8
 				runes += 8
@@ -764,12 +775,58 @@ func validateAndCountUTF8RunesSlow(b []byte, i int) (int, bool) {
 			runes++
 			continue
 		}
-		r, size := utf8.DecodeRune(b[i:])
-		if r == utf8.RuneError && size == 1 {
+		if c < 0xC2 {
+			// Continuation byte (0x80..0xBF) or overlong 2-byte lead (0xC0..0xC1).
 			return 0, false
 		}
-		i += size
-		runes++
+		if c <= 0xDF {
+			// 2-byte sequence: [C2..DF][80..BF]
+			if i+1 >= n || b[i+1]&0xC0 != 0x80 {
+				return 0, false
+			}
+			i += 2
+			runes++
+			continue
+		}
+		if c <= 0xEF {
+			// 3-byte sequence: [E0..EF][lo..hi][80..BF]
+			if i+2 >= n {
+				return 0, false
+			}
+			c1, c2 := b[i+1], b[i+2]
+			if c1&0xC0 != 0x80 || c2&0xC0 != 0x80 {
+				return 0, false
+			}
+			if c == 0xE0 && c1 < 0xA0 {
+				return 0, false
+			}
+			if c == 0xED && c1 >= 0xA0 {
+				return 0, false
+			}
+			i += 3
+			runes++
+			continue
+		}
+		if c <= 0xF4 {
+			// 4-byte sequence: [F0..F4][lo..hi][80..BF][80..BF]
+			if i+3 >= n {
+				return 0, false
+			}
+			c1, c2, c3 := b[i+1], b[i+2], b[i+3]
+			if c1&0xC0 != 0x80 || c2&0xC0 != 0x80 || c3&0xC0 != 0x80 {
+				return 0, false
+			}
+			if c == 0xF0 && c1 < 0x90 {
+				return 0, false
+			}
+			if c == 0xF4 && c1 >= 0x90 {
+				return 0, false
+			}
+			i += 4
+			runes++
+			continue
+		}
+		return 0, false
 	}
 	return runes, true
 }
@@ -1361,6 +1418,40 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 	)
 }
 
+// shrinkBytesIfSlack copies b into a tight backing array when cap(b) carries
+// material unused slack so cached immutable dictionary arenas never pin
+// oversized backing arrays past approxBytes.
+func shrinkBytesIfSlack(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return nil
+	}
+	slack := cap(b) - n
+	if slack > 4096 || (slack > 0 && cap(b) > n+(n>>2)) {
+		tight := make([]byte, n)
+		copy(tight, b)
+		return tight
+	}
+	return b[:n:n]
+}
+
+// shrinkUint32sIfSlack copies u into a tight backing array when cap(u) carries
+// material unused slack so cached immutable dictionary offsets never pin
+// oversized backing arrays past approxBytes.
+func shrinkUint32sIfSlack(u []uint32) []uint32 {
+	n := len(u)
+	if n == 0 {
+		return nil
+	}
+	slack := cap(u) - n
+	if slack > 1024 || (slack > 0 && cap(u) > n+(n>>2)) {
+		tight := make([]uint32, n)
+		copy(tight, u)
+		return tight
+	}
+	return u[:n:n]
+}
+
 func newColumnBlockCachedDictFromFlatWithState(
 	arena []byte,
 	offsets []uint32,
@@ -1381,9 +1472,9 @@ func newColumnBlockCachedDictFromFlatWithState(
 	if len(offsets) > 1 {
 		hasByCode = true
 		if len(arena) > 0 {
-			d.dictArena = arena[:len(arena):len(arena)]
+			d.dictArena = shrinkBytesIfSlack(arena)
 		}
-		d.dictOffsets = offsets[:len(offsets):len(offsets)]
+		d.dictOffsets = shrinkUint32sIfSlack(offsets)
 		d.allASCII = allASCII
 		if knownSorted {
 			d.sorted = true
@@ -1395,7 +1486,7 @@ func newColumnBlockCachedDictFromFlatWithState(
 		} else {
 			d.validUTF8.Store(validUTF8State)
 		}
-		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
+		approx += int64(cap(d.dictArena)) + int64(cap(d.dictOffsets))*4
 	} else if len(fallbackValuesByCode) > 0 {
 		hasByCode = true
 		n := len(fallbackValuesByCode)

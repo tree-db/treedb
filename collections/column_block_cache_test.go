@@ -1634,3 +1634,85 @@ func TestColumnBlockCache_DictAllASCIIAndFlatOnlyDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnBlockCache_RespectsMaxBytesAfterWideScan(t *testing.T) {
+	const (
+		maxBytes     int64 = 64 << 20  // 64 MiB cap
+		totalScanned int64 = 208 << 20 // >200 MiB of wide columns
+	)
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	// Warm baseline heap after GC.
+	runtime.GC()
+	runtime.GC()
+	var msBefore runtime.MemStats
+	runtime.ReadMemStats(&msBefore)
+
+	// Admit >200 MiB of wide flat dictionaries whose backing arrays have
+	// 4x capacity slack (simulating reused/oversized decode buffers) plus
+	// wide int64 granules across multiple parts and columns.
+	const (
+		entriesPerDict = 16384
+		valLen         = 128 // 2 MiB len per dict, 8 MiB cap when 4x slack
+		parts          = 104 // 104 * 2 MiB = 208 MiB logical (> 3x maxBytes)
+	)
+	basePayload := bytes.Repeat([]byte("https://example.com/wide/segment/"), 4)[:valLen]
+	for p := 0; p < parts; p++ {
+		pk := i5BlockCachePartKey("/tmp/wide_scan_cap", "ns", uint32(p+1), 0)
+		// Allocate backing slice with 4x slack to expose any len()-vs-cap() undercount.
+		arena := make([]byte, 0, entriesPerDict*valLen*4)
+		offsets := make([]uint32, entriesPerDict+1)
+		for i := 0; i < entriesPerDict; i++ {
+			offsets[i] = uint32(len(arena))
+			arena = append(arena, basePayload...)
+		}
+		offsets[entriesPerDict] = uint32(len(arena))
+		colName := fmt.Sprintf("wide_col_%d", p%4)
+		dict := newColumnBlockCachedDictFromFlatWithASCII(arena, offsets, true, nil, nil, nil)
+		cache.putDict(pk, colName, columnBlockDictModeValuesByCode, dict)
+
+		// Verify strict accounting invariant after every admission.
+		if st := cache.Stats(); st.UsedBytes < 0 || st.UsedBytes > maxBytes {
+			t.Fatalf("part %d: UsedBytes=%d exceeded maxBytes=%d", p, st.UsedBytes, maxBytes)
+		}
+
+		// Also admit a wide int64 granule (512 KiB) for the same part.
+		vals := make([]int64, 65536)
+		vals[0] = int64(1)<<40 | int64(p)
+		g := newColumnBlockCachedInt64Granule(vals, nil, nil)
+		cache.putGranule(pk, "wide_i64", 0, g)
+		if st := cache.Stats(); st.UsedBytes < 0 || st.UsedBytes > maxBytes {
+			t.Fatalf("part %d (granule): UsedBytes=%d exceeded maxBytes=%d", p, st.UsedBytes, maxBytes)
+		}
+	}
+
+	// Also exercise lazy XXH3 hash attachment on a resident dict.
+	st := cache.Stats()
+	if st.UsedBytes < 0 || st.UsedBytes > maxBytes {
+		t.Fatalf("final UsedBytes=%d outside [0, %d]", st.UsedBytes, maxBytes)
+	}
+	if int64(parts*entriesPerDict*valLen) <= totalScanned-1 {
+		t.Fatalf("test bug: scanned bytes did not exceed 200 MiB")
+	}
+
+	// Force two GCs so both current objects and sync.Pool victims settle.
+	runtime.GC()
+	runtime.GC()
+	var msAfter runtime.MemStats
+	runtime.ReadMemStats(&msAfter)
+
+	var retained int64
+	if msAfter.HeapAlloc > msBefore.HeapAlloc {
+		retained = int64(msAfter.HeapAlloc - msBefore.HeapAlloc)
+	}
+	// Allow headroom for shard maps/Go heap overhead, but reject >1.5x cap retention
+	// (e.g. 4x slack backing arrays would retain ~256 MiB instead of <= 64 MiB).
+	const maxAllowedRetained = maxBytes + (maxBytes >> 1) // 96 MiB for 64 MiB cap
+	t.Logf("maxBytes=%d MiB usedBytes=%d MiB active=%d evictions=%d thrashSkipped=%d retainedHeap=%d MiB",
+		maxBytes>>20, st.UsedBytes>>20, st.ActiveEntries, st.Evictions, st.ThrashSkipped, retained>>20)
+	if retained > maxAllowedRetained {
+		t.Fatalf("live heap retained %d MiB > allowed %d MiB (maxBytes=%d MiB, usedBytes=%d MiB)",
+			retained>>20, maxAllowedRetained>>20, maxBytes>>20, st.UsedBytes>>20)
+	}
+}

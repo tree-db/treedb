@@ -12,26 +12,36 @@ import (
 // same *CompiledPlan with different Principals never share or leak tenant
 // predicates or results.
 func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error) {
-	p, policy, bypass, err := cp.col.ResolveRLSPrincipal(ctx)
+	rlsRes, err := cp.col.ResolveRLSRead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if bypass {
+	if rlsRes.Bypass {
 		return cp.executeUnchecked(ctx)
 	}
 
 	boundPlan := cp.plan
 	var readCheck func(doc []byte) (bool, error)
-	if policy.ReadPredicate != nil {
+	if rlsRes.RowCheckRequired {
 		readCheck = func(doc []byte) (bool, error) {
-			return policy.ReadPredicate(ctx, p, doc)
+			return rlsRes.Policy.ReadPredicate(ctx, rlsRes.Principal, doc)
 		}
 	} else {
-		tenantPred := Eq(Field(policy.EffectiveTenantField()), Lit(StringValue(p.TenantID)))
-		if boundPlan.Filter == nil {
-			boundPlan.Filter = tenantPred
-		} else {
-			boundPlan.Filter = And(boundPlan.Filter, tenantPred)
+		for _, rp := range rlsRes.Predicates {
+			rlsExpr := rlsPredicateToQueryExpr(rp)
+			if rlsExpr == nil {
+				// Defensive fail-closed fallback if a declarative op cannot be
+				// represented in the query AST.
+				readCheck = func(doc []byte) (bool, error) {
+					return cp.col.CheckRLSRead(ctx, rlsRes.Principal, rlsRes.Policy, doc)
+				}
+				break
+			}
+			if boundPlan.Filter == nil {
+				boundPlan.Filter = rlsExpr
+			} else {
+				boundPlan.Filter = And(boundPlan.Filter, rlsExpr)
+			}
 		}
 	}
 
@@ -40,6 +50,48 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 		return nil, err
 	}
 	return boundCP.executeUnchecked(ctx)
+}
+
+func rlsPredicateToQueryExpr(rp collections.RLSPredicate) *Expr {
+	if rp.Field == "" {
+		return nil
+	}
+	if rp.IsInt64 {
+		switch rp.Op {
+		case collections.RLSPredicateEq:
+			return Eq(Field(rp.Field), Lit(Int64Value(rp.IntVal)))
+		case collections.RLSPredicateIn:
+			if len(rp.IntVals) == 0 {
+				return nil
+			}
+			if len(rp.IntVals) == 1 {
+				return Eq(Field(rp.Field), Lit(Int64Value(rp.IntVals[0])))
+			}
+			vals := make([]Value, len(rp.IntVals))
+			for i, v := range rp.IntVals {
+				vals[i] = Int64Value(v)
+			}
+			return &Expr{Kind: ExprInList, Child: Field(rp.Field), List: vals}
+		}
+		return nil
+	}
+	switch rp.Op {
+	case collections.RLSPredicateEq:
+		return Eq(Field(rp.Field), Lit(StringValue(rp.StrVal)))
+	case collections.RLSPredicateIn:
+		if len(rp.StrVals) == 0 {
+			return nil
+		}
+		if len(rp.StrVals) == 1 {
+			return Eq(Field(rp.Field), Lit(StringValue(rp.StrVals[0])))
+		}
+		vals := make([]Value, len(rp.StrVals))
+		for i, v := range rp.StrVals {
+			vals[i] = StringValue(v)
+		}
+		return &Expr{Kind: ExprInList, Child: Field(rp.Field), List: vals}
+	}
+	return nil
 }
 
 func (cp *CompiledPlan) checkRLSRow(doc []byte, docFmt collections.DocumentFormat, mat *collections.StoredDocumentJSONMaterializer) (bool, error) {

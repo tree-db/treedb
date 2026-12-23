@@ -2358,6 +2358,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 	}
 	scanOpts := collections.ColumnarBatchScanOptions{
+		EnforceRLS: true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

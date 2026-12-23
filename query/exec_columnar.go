@@ -55,9 +55,10 @@ func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZone
 }
 
 func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) []collections.ColumnZonePredicate {
-	if cp.plan.Filter == nil || cp.opts.NullSemantics != NullSemanticsSQL {
+	if cp.plan.Filter == nil {
 		return nil
 	}
+	sqlSemantics := cp.opts.NullSemantics == NullSemanticsSQL
 	colByPath := make(map[string]string, len(fields))
 	for i, p := range fields {
 		if i < len(cols) {
@@ -76,6 +77,12 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			return
 		}
 		if e.Kind == ExprLike && e.Child != nil && e.Child.Kind == ExprFieldRef {
+			if e.Negated && !sqlSemantics {
+				return
+			}
+			if e.CaseInsensitive && !sqlSemantics {
+				return
+			}
 			if col, ok := colByPath[e.Child.Path]; ok {
 				out = append(out, collections.ColumnZonePredicate{
 					Column:          col,
@@ -89,6 +96,9 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			return
 		}
 		if e.Kind == ExprInList && e.Child != nil && e.Child.Kind == ExprFieldRef && len(e.List) > 0 {
+			if e.Negated && !sqlSemantics {
+				return
+			}
 			col, ok := colByPath[e.Child.Path]
 			if !ok {
 				return
@@ -157,6 +167,9 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 			case OpEq:
 				zop = collections.ColumnZoneOpEq
 			case OpNeq:
+				if !sqlSemantics {
+					return
+				}
 				zop = collections.ColumnZoneOpNeq
 			case OpLt:
 				zop = collections.ColumnZoneOpLt
@@ -1298,6 +1311,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	usePreFilterGranule := preFilter != nil && !partDictBeneficial
 	useZeroCopyGranules := preFilter == nil && !partDictBeneficial
 	scanOpts := collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
@@ -1695,6 +1709,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	usePreFilterGranule := preFilter != nil && !includeDocIDs
 	useZeroCopyGranules := preFilter == nil && !includeDocIDs
 	rowScanOpts := collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		IncludeDocIDs:                 includeDocIDs,
 		ZonePredicates:                zonePreds,
@@ -2200,6 +2215,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 true,
@@ -2610,6 +2626,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 	shardMask := uint64(numShards - 1)
 	coalesce := !globalIntDistinctDisableCoalesce.Load()
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
@@ -2956,6 +2973,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	// per-worker L1/TLB-resident staging buffers and pooled []int64 chunks.
 	coalesce := !globalIntDistinctDisableCoalesce.Load()
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,

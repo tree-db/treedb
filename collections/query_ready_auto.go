@@ -889,31 +889,52 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		return ColumnPhysicalQueryResult{}, errCollectionNil
 	}
 	if c.RLSEnabled() {
-		p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+		rlsRes, err := c.ResolveRLSRead(ctx)
 		if err != nil {
 			return ColumnPhysicalQueryResult{}, err
 		}
-		if !bypass {
+		if !rlsRes.Bypass {
 			if req.AggregateMetadataName != "" {
 				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
 			}
-			if policy.ReadPredicate != nil {
+			if rlsRes.RowCheckRequired {
 				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: custom RLS ReadPredicate requires row-level evaluation", ErrColumnQueryPlanUnsupported)
 			}
-			tenantField := policy.EffectiveTenantField()
-			hasTenantEq := false
-			for _, pred := range req.Predicates {
-				colPath := pred.Column
-				if _, col, ok, colErr := c.typedColumnBoolPredicateCatalogColumn(pred.Column); colErr == nil && ok && col.Path != "" {
-					colPath = col.Path
+			for _, required := range rlsRes.Predicates {
+				if required.IsInt64 {
+					return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: int64 RLS predicate on %q unsupported in physical column query", ErrColumnQueryPlanUnsupported, required.Field)
 				}
-				if colPath == tenantField && (pred.Kind == "" || pred.Kind == ColumnPhysicalQueryPredicateEqual) && pred.Value == p.TenantID {
-					hasTenantEq = true
-					break
+				matched := false
+				for _, pred := range req.Predicates {
+					colPath := pred.Column
+					if _, col, ok, colErr := c.typedColumnBoolPredicateCatalogColumn(pred.Column); colErr == nil && ok && col.Path != "" {
+						colPath = col.Path
+					}
+					if colPath != required.Field {
+						continue
+					}
+					kind := pred.Kind
+					if kind == "" {
+						kind = ColumnPhysicalQueryPredicateEqual
+					}
+					if required.Op == RLSPredicateEq && kind == ColumnPhysicalQueryPredicateEqual && pred.Value == required.StrVal {
+						matched = true
+						break
+					}
+					if required.Op == RLSPredicateIn {
+						if kind == ColumnPhysicalQueryPredicateEqual && rlsStringSliceContains(required.StrVals, pred.Value) {
+							matched = true
+							break
+						}
+						if kind == ColumnPhysicalQueryPredicateInList && len(pred.Values) > 0 && rlsStringSliceSubset(pred.Values, required.StrVals) {
+							matched = true
+							break
+						}
+					}
 				}
-			}
-			if !hasTenantEq {
-				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: analytical column query missing RLS tenant predicate", ErrColumnQueryPlanUnsupported)
+				if !matched {
+					return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: analytical column query missing RLS predicate on %q", ErrColumnQueryPlanUnsupported, required.Field)
+				}
 			}
 		}
 	}

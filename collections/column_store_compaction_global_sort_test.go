@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1917,5 +1919,180 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 	}
 	if spillChunks == 0 {
 		t.Fatalf("expected Phase 1 scatter spill chunks > 0 after fallback payload exceeded budget, got 0")
+	}
+}
+
+func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) {
+	// Explicit budget is honored verbatim as the total Phase 1 scatter budget
+	// (not divided by worker count).
+	if got := resolveGlobalSortInMemScatterTotalBudget(512 << 20); got != 512<<20 {
+		t.Fatalf("explicit budget: got %d want %d", got, 512<<20)
+	}
+	// Auto budget is positive and capped safely at maxGlobalSortInMemAutoTotalBudgetBytes.
+	auto := resolveGlobalSortInMemScatterTotalBudget(0)
+	if auto <= 0 || auto > maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("auto budget out of bounds: got %d (max %d)", auto, maxGlobalSortInMemAutoTotalBudgetBytes)
+	}
+
+	// Spill chunk estimate covers header, dense row IDs, and fixed scalar columns.
+	cols := []ColumnStoreColumn{
+		{Name: "a", ValueType: ColumnStoreValueInt64},
+		{Name: "b", ValueType: ColumnStoreValueInt32},
+		{Name: "c", ValueType: ColumnStoreValueBool},
+		{Name: "d", ValueType: ColumnStoreValueString},
+	}
+	partIDs := &globalSortPartIDs{isDenseRange: true}
+	const n = 100
+	wantMin := 4 + n*9 + (1 + n*8) + (1 + n*4) + (1 + n) + (5 + n)
+	if got := estimateGlobalSortSpillChunkBytes(cols, partIDs, n); got < wantMin {
+		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
+	}
+
+	// Verify uncompressed (default) and compressed spill frame round-trips
+	// through globalSortSpillStream with pre-sized buffers.
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
+			prev := globalSortCompressSpillChunks
+			globalSortCompressSpillChunks = compress
+			defer func() { globalSortCompressSpillChunks = prev }()
+
+			path := filepath.Join(t.TempDir(), "chunk.spill")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("create spill file: %v", err)
+			}
+			bw := bufio.NewWriterSize(f, 4096)
+			var compBuf []byte
+			p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
+			p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+			if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
+				t.Fatalf("write frame 1: %v", err)
+			}
+			if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
+				t.Fatalf("write frame 2: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close writer: %v", err)
+			}
+
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+
+			got1, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got1, p1) {
+				t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
+			}
+			got2, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got2, p2) {
+				t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+			}
+			if _, ok, err := stream.nextChunk(); err != nil || ok {
+				t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
+			}
+		})
+	}
+}
+
+func TestGlobalSortMergePhase1InMemBetweenPerWorkerAndTotalBudget(t *testing.T) {
+	ctx := context.Background()
+	prevWorkers := globalSortMergeBucketWorkersOverride
+	globalSortMergeBucketWorkersOverride = 4
+	defer func() { globalSortMergeBucketWorkersOverride = prevWorkers }()
+
+	const (
+		numParts    = 8
+		rowsPerPart = 250
+		totalRows   = numParts * rowsPerPart
+		targetRows  = 400
+	)
+
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	col := createGlobalSortHitsSchemaCollection(t, mgr, "a6_between_budgets", false)
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for r := 0; r < rowsPerPart; r++ {
+			globalIdx := p*rowsPerPart + r
+			counterID := int64((r*numParts + p) % 500)
+			eventDate := fmt.Sprintf("2025-01-%02d", (globalIdx%28)+1)
+			payload := fmt.Sprintf(`{"CounterID":%d,"EventDate":%q,"UserID":%d,"URL":%q,"Note":"n-%d"}`,
+				counterID, eventDate, globalIdx, fmt.Sprintf("https://example.com/%d", globalIdx%31), globalIdx%17)
+			ids[r] = []byte(fmt.Sprintf("%08d", globalIdx))
+			docs[r] = []byte(payload)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	view, err := col.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
+		state.snap,
+		state.catalog,
+		state.meta.Name,
+		state.baseRoot,
+		state.cfg,
+		true,
+		columnManifestScanNoSidecars(),
+	)
+	if err != nil {
+		closeState()
+		t.Fatalf("prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars: %v", err)
+	}
+	typedRefsByGen, err := typedColumnPhysicalQueryRefsByGeneration(view)
+	if err != nil {
+		closeState()
+		t.Fatalf("typedColumnPhysicalQueryRefsByGeneration: %v", err)
+	}
+	totalEstBytes := estimateGlobalSortTotalInputBytes(view.AssetRefs, typedRefsByGen, state.cfg.Columns)
+	cols := state.cfg.Columns
+	closeState()
+
+	if totalEstBytes <= 0 {
+		t.Fatalf("expected positive totalEstBytes, got %d", totalEstBytes)
+	}
+	// Choose a total budget strictly above totalEstBytes whose per-worker share
+	// (totalBudget / 4) is strictly below totalEstBytes.
+	memBudget := totalEstBytes * 2
+	workers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(memBudget, 4, cols, targetRows)
+	if workers < 2 {
+		t.Fatalf("expected multiple bucket workers, got %d", workers)
+	}
+	if !(totalEstBytes > perWorkerBudget && totalEstBytes <= memBudget) {
+		t.Fatalf("expected perWorkerBudget(%d) < totalEstBytes(%d) <= memBudget(%d)", perWorkerBudget, totalEstBytes, memBudget)
+	}
+
+	spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+	inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+
+	compacted, partsBefore, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, memBudget)
+	if err != nil {
+		t.Fatalf("compact(budget=%d): %v", memBudget, err)
+	}
+	if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+		t.Fatalf("compact(budget=%d): compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+			memBudget, compacted, partsBefore, rowsCompacted, numParts, totalRows)
+	}
+	spillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+	inMemCount := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+	if inMemCount == 0 {
+		t.Fatalf("expected in-mem fast path when totalEstBytes(%d) is between perWorker(%d) and total(%d)", totalEstBytes, perWorkerBudget, memBudget)
+	}
+	if spillChunks != 0 {
+		t.Fatalf("expected 0 Phase 1 spill chunks, got %d", spillChunks)
 	}
 }

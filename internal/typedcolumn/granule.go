@@ -1234,6 +1234,10 @@ func decodeMinLZPayload(label string, payload []byte, rawBytes int, dst []byte) 
 }
 
 func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression Compression) (CompressionSelection, error) {
+	return admitCompressionIntoWithZSTDLevel(dst, raw, encoding, compression, compresspolicy.ZSTDLevelDefault)
+}
+
+func admitCompressionIntoWithZSTDLevel(dst []byte, raw []byte, encoding Encoding, compression Compression, zstdLevel compresspolicy.ZSTDLevelHint) (CompressionSelection, error) {
 	report := CodecReport{
 		Encoding:             encoding,
 		RequestedCompression: compression,
@@ -1293,11 +1297,11 @@ func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression
 		report.StoredBytes = len(out)
 		return CompressionSelection{Payload: out, Actual: CompressionLZ4, Scratch: out, Report: report}, nil
 	case CompressionZSTD:
-		enc, err := getZstdEncoder()
+		enc, err := getZstdEncoderForLevel(zstdLevel)
 		if err != nil {
 			return CompressionSelection{}, err
 		}
-		defer putZstdEncoder(enc)
+		defer putZstdEncoderForLevel(zstdLevel, enc)
 		start := time.Now()
 		out := enc.EncodeAll(raw, dst[:0])
 		report.CompressionNanos = time.Since(start).Nanoseconds()

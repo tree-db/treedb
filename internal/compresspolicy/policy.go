@@ -224,6 +224,7 @@ type ExplicitOverride struct {
 	DisableLeafHotMinLZ bool
 	HotValueLogMinLZ    bool
 	DisableGenerational bool
+	DisableCOWDictLZ4   bool
 }
 
 // StreamObservation carries optional runtime stream observations used to refine
@@ -241,12 +242,16 @@ type StreamObservation struct {
 
 // Intent is the full semantic input to the compression policy compiler.
 type Intent struct {
-	Goal       CompressionGoal
-	Tier       LifecycleTier
-	Stream     StreamClass
-	Access     AccessHint
-	Durability DurabilitySensitivity
-	Override   ExplicitOverride
+	Goal            CompressionGoal
+	Tier            LifecycleTier
+	Stream          StreamClass
+	Access          AccessHint
+	Durability      DurabilitySensitivity
+	Override        ExplicitOverride
+	BalanceProfile  BalanceProfile
+	CalibrationMode CalibrationMode
+	Calibrator      *Calibrator
+	Registry        *CodecRegistry
 }
 
 // Decision is the compiled compression plan for a given Intent and observation.
@@ -298,11 +303,21 @@ func isLeafVLogFastAuto(intent Intent) bool {
 	if ov.HasBlockCodec && IsZSTDCodec(ov.BlockCodec) {
 		return false
 	}
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile != BalanceReadLatency {
+		return false
+	}
 	// Preserve explicit dictionary mode and explicit legacy ModeBlock pins on
 	// settled (non-Gen0) tiers for callers that explicitly configure
 	// ValueLogCompressionDict or ValueLogCompressionBlock.
 	if ov.HasMode && (ov.Mode == ModeDict || ov.Mode == ModeBlock) && !isGen0Tier(intent.Tier) {
 		return false
+	}
+	// Route through ResolveBalanceObjective: on TierGen0HotLeaf without
+	// AllowOuterLeafZSTD, BalanceReadLatency enforces tight decode latency
+	// under which LZ4 naturally outscores MinLZ and ZSTD.
+	if isGen0Tier(intent.Tier) {
+		prof, _ := ResolveBalanceObjective(intent, SectionRoleDefault)
+		return prof == BalanceReadLatency
 	}
 	return true
 }

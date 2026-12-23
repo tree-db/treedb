@@ -622,7 +622,13 @@ type sessionShowRows struct {
 }
 
 func (r *sessionShowRows) Columns() []string { return []string{r.col} }
-func (r *sessionShowRows) Close() error      { r.done = true; return nil }
+func (r *sessionShowRows) ColumnTypeDatabaseTypeName(index int) string {
+	if index != 0 {
+		return ""
+	}
+	return "TEXT"
+}
+func (r *sessionShowRows) Close() error { r.done = true; return nil }
 func (r *sessionShowRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF

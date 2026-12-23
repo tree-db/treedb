@@ -440,6 +440,129 @@ func (db *DB) RefreshCommandWALCheckpointFallback() error {
 
 var errDurableRootFallbackDidNotConverge = errors.New("command WAL checkpoint fallback refresh did not converge")
 
+// checkpointFallbackMinRetiredPages triggers same-CommitSeq two-slot fallback
+// convergence at the end of Checkpoint() when the lagging alternate slot pins
+// at least this many retired index pages (or >= 10% of highWater).
+const checkpointFallbackMinRetiredPages uint64 = 1024
+
+// convergeDurableRootFallbackIfHighRetiredDebt writes the already-durable
+// selected DurableMetaV1 to the lagging alternate slot when retired index page
+// debt is material, without advancing CommitSeq or DurableSeq. Caller must hold
+// teardownMu.RLock. Obeys global lock order:
+// teardownMu.RLock -> commandWALRawPublishMu -> writeMu -> durablePublishMu -> runtime.mu.
+func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld bool) error {
+	if db == nil || db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() {
+		return nil
+	}
+	if !rawPublishHeld && !writeLocked && db.commandWAL {
+		if !db.commandWALRawPublishMu.TryLock() {
+			return nil
+		}
+		defer db.commandWALRawPublishMu.Unlock()
+	}
+	if !writeLocked {
+		db.writeMu.Lock()
+		defer db.writeMu.Unlock()
+	}
+	if db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() {
+		return nil
+	}
+	idx := db.idx.Load()
+	if idx == nil || idx.pager == nil || idx.allocator == nil || idx.primary != nil {
+		return nil
+	}
+	if idx.allocator.COWGenerationV1() == nil {
+		return nil
+	}
+	rf := idx.allocator.ReuseFloorStats()
+	if !rf.Valid || (rf.RetiredIDs < checkpointFallbackMinRetiredPages && (rf.HighWater == 0 || rf.RetiredIDs*10 < rf.HighWater)) {
+		return nil
+	}
+	db.mu.RLock()
+	runtime := db.rootPublication
+	db.mu.RUnlock()
+
+	db.durablePublishMu.Lock()
+	if db.durableRoot.pending != nil || len(db.durableRoot.ambiguous) != 0 || db.durableRoot.primary != nil || db.durableRoot.slot > 1 || db.activeSealPin.Load() != nil {
+		db.durablePublishMu.Unlock()
+		return nil
+	}
+	slot := db.durableRoot.slot
+	fallback := slot ^ 1
+	selectedCommit := db.durableRoot.slotCommit[slot]
+	fallbackCommit := db.durableRoot.slotCommit[fallback]
+	if selectedCommit == 0 || fallbackCommit == 0 || fallbackCommit >= selectedCommit {
+		db.durablePublishMu.Unlock()
+		return nil
+	}
+	selectedMeta := db.durableRoot.slotMeta[slot]
+	selectedRecord := db.durableRoot.slotRecord[slot]
+	if selectedMeta.CommitSeq != selectedCommit || selectedRecord.CommitSeq != selectedCommit {
+		db.durablePublishMu.Unlock()
+		return nil
+	}
+	var runtimeLocked bool
+	if runtime != nil {
+		runtime.mu.Lock()
+		runtimeLocked = true
+		if runtime.activeSeal != nil || runtime.poison != nil || len(runtime.seals) != 0 || len(runtime.debt) != 0 || len(runtime.visibleMembers) != 0 {
+			runtime.mu.Unlock()
+			db.durablePublishMu.Unlock()
+			return nil
+		}
+	}
+	unlockAll := func() {
+		if runtimeLocked {
+			runtime.mu.Unlock()
+			runtimeLocked = false
+		}
+		db.durablePublishMu.Unlock()
+	}
+	selectedResources := db.durableRoot.slotResources[slot]
+	var clonedResources *rootpublication.StableResourceSet
+	if selectedResources != nil {
+		var err error
+		clonedResources, err = rootpublication.CloneStableResourceSetExcludingKinds(selectedResources)
+		if err != nil {
+			unlockAll()
+			return err
+		}
+	}
+	if err := writeDurableMetaSlotV1(durablePagerSinkV1{pager: idx.pager}, fallback, selectedMeta); err != nil {
+		if clonedResources != nil {
+			_ = db.releaseCapturedRootResources(clonedResources)
+		}
+		unlockAll()
+		return err
+	}
+	if err := idx.pager.Sync(); err != nil {
+		if clonedResources != nil {
+			_ = db.releaseCapturedRootResources(clonedResources)
+		}
+		unlockAll()
+		return err
+	}
+	previousResources := db.durableRoot.slotResources[fallback]
+	db.durableRoot.slotCommit[fallback] = selectedCommit
+	db.durableRoot.slotMeta[fallback] = selectedMeta
+	db.durableRoot.slotRecord[fallback] = selectedRecord
+	db.durableRoot.slotResources[fallback] = clonedResources
+	if plan, err := db.durableRootReusePlanForPublishV1(db.durableRoot); err == nil {
+		if plan.useInterval {
+			idx.allocator.PruneCOWWithIntervalV1(plan.interval)
+		} else {
+			idx.allocator.PruneCOWV1(plan.single)
+		}
+	}
+	unlockAll()
+	if previousResources != nil {
+		if err := db.retainResourceCleanupError(previousResources.ReleaseWithError()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Maintenance may also converge an unjournaled fallback after rebuilding the
 // index. Both slots then retain the already-durable current closure; independent
 // readers and prepared members keep their own old resources pinned through GC.

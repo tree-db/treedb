@@ -821,3 +821,94 @@ func BenchmarkPostPinReuse_NoLaggingReaderReusePlan(b *testing.B) {
 		})
 	}
 }
+
+func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
+
+	// Seed enough keys to produce substantial retired page debt (>= 10% of highWater).
+	const numKeys = 4096
+	val1 := bytes.Repeat([]byte("a"), 256)
+	b := d.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val1); err != nil {
+			t.Fatalf("seed Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("seed Checkpoint: %v", err)
+	}
+
+	// Overwrite every key twice so the sealed slot leaves high retired page debt against the prior slot.
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('b' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+
+	beforeSeq := d.State().CommitSeq
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	afterSeq := d.State().CommitSeq
+	if afterSeq != beforeSeq {
+		t.Fatalf("Checkpoint advanced CommitSeq: got=%d want=%d", afterSeq, beforeSeq)
+	}
+
+	d.durablePublishMu.Lock()
+	commits := d.durableRoot.slotCommit
+	d.durablePublishMu.Unlock()
+	oldest, err := oldestRecoverableSlotCommitV1(commits)
+	if err != nil {
+		t.Fatalf("oldestRecoverableSlotCommitV1(%v): %v", commits, err)
+	}
+	if commits[0] != afterSeq || commits[1] != afterSeq || oldest != afterSeq {
+		t.Fatalf("expected Checkpoint to converge both slots and oldestRecoverableCommitSeq to %d, got slots=%v oldest=%d (floor=%+v)",
+			afterSeq, commits, oldest, d.PinAndFreelistFloorSnapshot())
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+
+	reopened, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	wantVal := bytes.Repeat([]byte{'c'}, 256)
+	got, err := reopened.Get([]byte("k-00000"))
+	if err != nil || !bytes.Equal(got, wantVal) {
+		t.Fatalf("reopened.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
+	}
+}

@@ -6377,12 +6377,14 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		if err != nil {
 			return err
 		}
+		rawPublishHeld := true
 		if cleanupCommandWAL && (rotatedCommandWAL || commandWALPrefixAdvanced) {
 			// Cleanup captures and revalidates its own exact journal namespace
 			// snapshot. Release publish admission before maintenance cleanup so a
 			// concurrent storage maintenance pass cannot invert those locks.
 			unlockCommandWALPublish()
 			unlockCommandWALPublish = func() {}
+			rawPublishHeld = false
 			unlockCommandWALAdmission()
 			unlockCommandWALAdmission = func() {}
 			if err := db.cleanupCommandWALCoveredSegmentsAtCheckpointV1(maintenanceAlreadyHeld); err != nil {
@@ -6394,7 +6396,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		}
 		db.flushDeferredLeafGenerationRecordLengthIndexes()
 		db.persistCommandWALValueLogRIDWatermarkBestEffort()
-		return nil
+		return db.convergeDurableRootFallbackIfHighRetiredDebt(false, rawPublishHeld)
 	}
 	writeLocked := true
 	defer func() {
@@ -6453,6 +6455,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 	syncedSeq := db.meta.CommitSeq
 	db.mu.RUnlock()
 	db.notifySystemOpsSyncedThrough(syncedSeq)
+	rawPublishHeld := true
 	if cleanupCommandWAL && (rotatedCommandWAL || commandWALPrefixAdvanced) {
 		// The cleanup proof independently rejects new appends and namespace
 		// changes. Drop write/publish admission before maintenance cleanup to
@@ -6461,6 +6464,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		writeLocked = false
 		unlockCommandWALPublish()
 		unlockCommandWALPublish = func() {}
+		rawPublishHeld = false
 		unlockCommandWALAdmission()
 		unlockCommandWALAdmission = func() {}
 		if err := db.cleanupCommandWALCoveredSegmentsAtCheckpointV1(maintenanceAlreadyHeld); err != nil {
@@ -6472,7 +6476,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 	}
 	db.flushDeferredLeafGenerationRecordLengthIndexes()
 	db.persistCommandWALValueLogRIDWatermarkBestEffort()
-	return nil
+	return db.convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld)
 }
 
 // closeCommandWALCheckpointPrefix establishes the dependency-closed physical

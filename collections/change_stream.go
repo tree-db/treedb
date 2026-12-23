@@ -892,7 +892,7 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 
 	rlsPrincipal, rlsHasPrinc := PrincipalFromContext(ctx)
 	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) {
-		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && rlsPrincipal.TenantID == "") {
+		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && len(rlsPrincipal.EffectiveTenantIDs()) == 0) {
 			return nil, ErrRLSMissingPrincipal
 		}
 	}
@@ -988,7 +988,7 @@ func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
 	if cs.rlsPrincipal.AllowBypass {
 		return ev, true
 	}
-	if cs.rlsPrincipal.TenantID == "" {
+	if len(cs.rlsPrincipal.EffectiveTenantIDs()) == 0 {
 		return ChangeEvent{}, false
 	}
 	var doc []byte

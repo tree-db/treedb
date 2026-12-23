@@ -35,13 +35,120 @@ var (
 	errRLSHiddenTarget = errors.New("collections: rls hidden target")
 )
 
+// RLSPredicateOp identifies a declarative, engine-pushable RLS predicate operator.
+type RLSPredicateOp uint8
+
+const (
+	// RLSPredicateEq requires a document/column field to equal a single literal value.
+	RLSPredicateEq RLSPredicateOp = iota + 1
+	// RLSPredicateIn requires a document/column field to match one of a non-empty literal set.
+	RLSPredicateIn
+)
+
+// RLSPredicate describes a single declarative, pushable Row-Level Security
+// conjunct. Unlike an opaque Go ReadPredicate closure, declarative predicates
+// can be pushed down into columnar zone-map pruning, dictionary filtering,
+// secondary indexes, and query-ready sidecar operators without materializing
+// full row documents.
+type RLSPredicate struct {
+	Field   string
+	Op      RLSPredicateOp
+	IsInt64 bool
+	StrVal  string
+	StrVals []string
+	IntVal  int64
+	IntVals []int64
+}
+
+// ToZonePredicate converts a declarative RLSPredicate into a ColumnZonePredicate
+// suitable for part-level and granule-level pruning in ScanProjectedColumnsParallel.
+func (p RLSPredicate) ToZonePredicate(colName string) (ColumnZonePredicate, bool) {
+	if colName == "" {
+		colName = p.Field
+	}
+	if colName == "" {
+		return ColumnZonePredicate{}, false
+	}
+	if p.IsInt64 {
+		switch p.Op {
+		case RLSPredicateEq:
+			return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpEq, IntVal: p.IntVal}, true
+		case RLSPredicateIn:
+			if len(p.IntVals) == 0 {
+				return ColumnZonePredicate{}, false
+			}
+			return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpIn, IntSet: p.IntVals}, true
+		}
+		return ColumnZonePredicate{}, false
+	}
+	switch p.Op {
+	case RLSPredicateEq:
+		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpEq, IsString: true, StrVal: p.StrVal}, true
+	case RLSPredicateIn:
+		if len(p.StrVals) == 0 {
+			return ColumnZonePredicate{}, false
+		}
+		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpIn, IsString: true, StrSet: p.StrVals}, true
+	}
+	return ColumnZonePredicate{}, false
+}
+
 // Principal identifies the authenticated caller bound to a request context for
 // engine-level Row-Level Security enforcement.
 type Principal struct {
-	TenantID    string
+	TenantID string
+	// TenantIDs optionally lists multiple authorized tenant/organization IDs for
+	// read access (multi-org / workspace-switching callers). Duplicate or empty
+	// entries are ignored; write checks continue to bind against TenantID unless
+	// a custom WriteCheck is configured.
+	TenantIDs   []string
 	SubjectID   string
 	Roles       []string
 	AllowBypass bool
+}
+
+// EffectiveTenantIDs returns the deduplicated non-empty tenant IDs authorized
+// for reads by p, preserving TenantID first when set.
+func (p Principal) EffectiveTenantIDs() []string {
+	if len(p.TenantIDs) == 0 {
+		if p.TenantID == "" {
+			return nil
+		}
+		return []string{p.TenantID}
+	}
+	seen := make(map[string]struct{}, len(p.TenantIDs)+1)
+	out := make([]string, 0, len(p.TenantIDs)+1)
+	if p.TenantID != "" {
+		seen[p.TenantID] = struct{}{}
+		out = append(out, p.TenantID)
+	}
+	for _, id := range p.TenantIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// HasTenant reports whether p grants read access to tenantID (single or multi-tenant).
+func (p Principal) HasTenant(tenantID string) bool {
+	if tenantID == "" {
+		return false
+	}
+	if p.TenantID == tenantID {
+		return true
+	}
+	for _, id := range p.TenantIDs {
+		if id == tenantID {
+			return true
+		}
+	}
+	return false
 }
 
 type rlsPrincipalContextKey struct{}
@@ -65,11 +172,32 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 
 // RLSPolicy configures engine-level Row-Level Security on a Collection.
 type RLSPolicy struct {
-	Enabled       bool
-	TenantField   string
+	Enabled     bool
+	TenantField string
+	// ReadFilter optionally returns additional declarative, pushable conjuncts
+	// (e.g., project_id IN (...), region = 'us', dept IN (...)) combined with
+	// AND on top of the tenant isolation predicate. Returning ok=false denies
+	// the read fail-closed with ErrRLSDenied. Ignored when ReadPredicate != nil.
+	ReadFilter    func(p Principal) ([]RLSPredicate, bool)
 	ReadPredicate func(ctx context.Context, p Principal, doc []byte) (bool, error)
-	WriteCheck    func(ctx context.Context, p Principal, doc []byte) error
-	FailClosed    bool
+	// WriteCheck validates new or replacement documents before insert, update,
+	// or replace commits. It is not invoked on existing preimage documents.
+	WriteCheck func(ctx context.Context, p Principal, doc []byte) error
+	// WritePreimageCheck optionally authorizes mutation of an existing stored
+	// document (Replace, Update, Delete, DeleteBatch) after ReadPredicate has
+	// succeeded. When nil and WriteCheck is nil, the default ownership check
+	// requires the existing document's tenant field to match p.TenantID.
+	WritePreimageCheck func(ctx context.Context, p Principal, doc []byte) error
+	FailClosed         bool
+}
+
+// RLSResolvedRead holds the canonical fail-closed RLS read decision for one call.
+type RLSResolvedRead struct {
+	Principal        Principal
+	Policy           RLSPolicy
+	Bypass           bool
+	Predicates       []RLSPredicate
+	RowCheckRequired bool
 }
 
 // EffectiveTenantField returns TenantField or DefaultRLSTenantField when unset.
@@ -230,8 +358,8 @@ func (c *Collection) RLSEnabled() bool {
 
 // ResolveRLSPrincipal validates the caller's RLS Principal from ctx.
 // When RLS is disabled or p.AllowBypass is true, bypass is true and err is nil.
-// When RLS is enabled and the principal is missing or has an empty TenantID
-// without AllowBypass, ErrRLSMissingPrincipal is returned fail-closed.
+// When RLS is enabled and the principal is missing or has no valid TenantID /
+// TenantIDs without AllowBypass, ErrRLSMissingPrincipal is returned fail-closed.
 func (c *Collection) ResolveRLSPrincipal(ctx context.Context) (p Principal, policy RLSPolicy, bypass bool, err error) {
 	if !c.RLSEnabled() {
 		return Principal{}, RLSPolicy{}, true, nil
@@ -247,10 +375,72 @@ func (c *Collection) ResolveRLSPrincipal(ctx context.Context) (p Principal, poli
 	if p.AllowBypass {
 		return p, policy, true, nil
 	}
-	if p.TenantID == "" {
+	if len(p.EffectiveTenantIDs()) == 0 {
 		return Principal{}, policy, false, ErrRLSMissingPrincipal
 	}
 	return p, policy, false, nil
+}
+
+// ResolveRLSRead resolves the caller's Principal and compiles declarative,
+// pushable read predicates when policy.ReadPredicate is nil. It is the single
+// canonical seam shared by collections, query, and sql.
+func (c *Collection) ResolveRLSRead(ctx context.Context) (RLSResolvedRead, error) {
+	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return RLSResolvedRead{}, err
+	}
+	if bypass {
+		return RLSResolvedRead{Principal: p, Policy: policy, Bypass: true}, nil
+	}
+	if policy.ReadPredicate != nil {
+		return RLSResolvedRead{
+			Principal:        p,
+			Policy:           policy,
+			RowCheckRequired: true,
+		}, nil
+	}
+	tenantIDs := p.EffectiveTenantIDs()
+	tenantField := policy.EffectiveTenantField()
+	preds := make([]RLSPredicate, 0, 1)
+	if len(tenantIDs) == 1 {
+		preds = append(preds, RLSPredicate{
+			Field:  tenantField,
+			Op:     RLSPredicateEq,
+			StrVal: tenantIDs[0],
+		})
+	} else {
+		preds = append(preds, RLSPredicate{
+			Field:   tenantField,
+			Op:      RLSPredicateIn,
+			StrVals: tenantIDs,
+		})
+	}
+	if policy.ReadFilter != nil {
+		extra, ok := policy.ReadFilter(p)
+		if !ok {
+			return RLSResolvedRead{}, ErrRLSDenied
+		}
+		for _, ep := range extra {
+			if ep.Field == "" {
+				return RLSResolvedRead{}, ErrRLSDenied
+			}
+			switch ep.Op {
+			case RLSPredicateEq:
+			case RLSPredicateIn:
+				if (ep.IsInt64 && len(ep.IntVals) == 0) || (!ep.IsInt64 && len(ep.StrVals) == 0) {
+					return RLSResolvedRead{}, ErrRLSDenied
+				}
+			default:
+				return RLSResolvedRead{}, ErrRLSDenied
+			}
+			preds = append(preds, ep)
+		}
+	}
+	return RLSResolvedRead{
+		Principal:  p,
+		Policy:     policy,
+		Predicates: preds,
+	}, nil
 }
 
 func (c *Collection) rlsDocFormat() DocumentFormat {
@@ -303,7 +493,299 @@ func checkRLSDocRead(ctx context.Context, p Principal, policy RLSPolicy, format 
 		return policy.ReadPredicate(ctx, p, doc)
 	}
 	tenantVal, ok := extractRLSTenantValue(doc, format, policy.EffectiveTenantField())
-	return ok && tenantVal == p.TenantID, nil
+	if !ok || !p.HasTenant(tenantVal) {
+		return false, nil
+	}
+	if policy.ReadFilter != nil {
+		extra, ok := policy.ReadFilter(p)
+		if !ok {
+			return false, ErrRLSDenied
+		}
+		if !matchRLSDocPredicates(doc, format, extra) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func matchRLSDocPredicates(doc []byte, format DocumentFormat, preds []RLSPredicate) bool {
+	for _, pred := range preds {
+		if pred.Field == "" {
+			return false
+		}
+		if pred.IsInt64 {
+			iv, ok := extractRLSInt64Value(doc, format, pred.Field)
+			if !ok {
+				return false
+			}
+			switch pred.Op {
+			case RLSPredicateEq:
+				if iv != pred.IntVal {
+					return false
+				}
+			case RLSPredicateIn:
+				matched := false
+				for _, want := range pred.IntVals {
+					if iv == want {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		sv, ok := extractRLSTenantValue(doc, format, pred.Field)
+		if !ok {
+			return false
+		}
+		switch pred.Op {
+		case RLSPredicateEq:
+			if sv != pred.StrVal {
+				return false
+			}
+		case RLSPredicateIn:
+			matched := false
+			for _, want := range pred.StrVals {
+				if sv == want {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func extractRLSInt64Value(doc []byte, format DocumentFormat, field string) (int64, bool) {
+	if len(doc) == 0 || field == "" {
+		return 0, false
+	}
+	isBSON := format == DocumentFormatBSON || (format == "" && looksLikeBSONDoc(doc))
+	if isBSON {
+		var (
+			rv  bson.RawValue
+			err error
+		)
+		if strings.IndexByte(field, '.') < 0 {
+			rv, err = bson.Raw(doc).LookupErr(field)
+		} else {
+			rv, err = bson.Raw(doc).LookupErr(strings.Split(field, ".")...)
+		}
+		if err != nil {
+			return 0, false
+		}
+		switch rv.Type {
+		case bson.TypeInt32:
+			return int64(rv.Int32()), true
+		case bson.TypeInt64:
+			return rv.Int64(), true
+		default:
+			return 0, false
+		}
+	}
+	var (
+		val int64
+		err error
+	)
+	if strings.IndexByte(field, '.') < 0 {
+		val, err = jsonparser.GetInt(doc, field)
+	} else {
+		val, err = jsonparser.GetInt(doc, strings.Split(field, ".")...)
+	}
+	if err != nil {
+		return 0, false
+	}
+	return val, true
+}
+
+func matchRLSPredicateSliceValue(col *ProjectedColumnSlice, rowIdx int, pred RLSPredicate) bool {
+	if col == nil || rowIdx < 0 {
+		return false
+	}
+	if col.Missing != nil && rowIdx < len(col.Missing) && col.Missing[rowIdx] {
+		return false
+	}
+	if col.Valid != nil && rowIdx < len(col.Valid) && !col.Valid[rowIdx] {
+		return false
+	}
+	if pred.IsInt64 {
+		if col.Kind != ProjectedColumnInt64 || rowIdx >= len(col.Int64s) {
+			return false
+		}
+		v := col.Int64s[rowIdx]
+		if pred.Op == RLSPredicateEq {
+			return v == pred.IntVal
+		}
+		if pred.Op == RLSPredicateIn {
+			for _, want := range pred.IntVals {
+				if v == want {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if col.Kind != ProjectedColumnString {
+		return false
+	}
+	var sv string
+	if col.DictBytes != nil {
+		if code, ok := projectedColumnDictCodeAt(col, rowIdx); ok && code >= 0 && code < len(col.DictBytes) {
+			sv = string(col.DictBytes[code])
+		} else {
+			return false
+		}
+	} else if len(col.DictOffsets) > 1 {
+		if code, ok := projectedColumnDictCodeAt(col, rowIdx); ok && code >= 0 && code+1 < len(col.DictOffsets) {
+			start := int(col.DictOffsets[code])
+			end := int(col.DictOffsets[code+1])
+			if start >= 0 && start <= end && end <= len(col.DictArena) {
+				sv = string(col.DictArena[start:end])
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
+	} else if col.Dict != nil {
+		if code, ok := projectedColumnDictCodeAt(col, rowIdx); ok && code >= 0 && code < len(col.Dict) {
+			sv = col.Dict[code]
+		} else {
+			return false
+		}
+	} else if rowIdx < len(col.Strings) {
+		sv = col.Strings[rowIdx]
+	} else {
+		return false
+	}
+	if pred.Op == RLSPredicateEq {
+		return sv == pred.StrVal
+	}
+	if pred.Op == RLSPredicateIn {
+		for _, want := range pred.StrVals {
+			if sv == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func projectedColumnDictCodeAt(col *ProjectedColumnSlice, rowIdx int) (int, bool) {
+	if col.DictCodesU32 != nil {
+		if rowIdx >= len(col.DictCodesU32) {
+			return 0, false
+		}
+		return int(col.DictCodesU32[rowIdx]), true
+	}
+	if rowIdx >= len(col.DictCodes) {
+		return 0, false
+	}
+	return int(col.DictCodes[rowIdx]), true
+}
+
+func rlsStringSliceContains(haystack []string, needle string) bool {
+	for _, v := range haystack {
+		if v == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func rlsStringSliceSubset(sub, sup []string) bool {
+	for _, v := range sub {
+		if !rlsStringSliceContains(sup, v) {
+			return false
+		}
+	}
+	return true
+}
+
+func rlsInt64SliceSubset(sub, sup []int64) bool {
+	for _, v := range sub {
+		found := false
+		for _, w := range sup {
+			if v == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
+	if a.Column != b.Column || a.Op != b.Op || a.IsString != b.IsString || a.Negated != b.Negated || a.CaseInsensitive != b.CaseInsensitive {
+		return false
+	}
+	if a.IsString {
+		if a.Op == ColumnZoneOpIn {
+			return len(a.StrSet) == len(b.StrSet) && rlsStringSliceSubset(a.StrSet, b.StrSet) && rlsStringSliceSubset(b.StrSet, a.StrSet)
+		}
+		return a.StrVal == b.StrVal
+	}
+	if a.Op == ColumnZoneOpIn {
+		return len(a.IntSet) == len(b.IntSet) && rlsInt64SliceSubset(a.IntSet, b.IntSet) && rlsInt64SliceSubset(b.IntSet, a.IntSet)
+	}
+	return a.IntVal == b.IntVal
+}
+
+func (c *Collection) checkRLSMutatePreimageWithMaterializer(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	hiddenErr error,
+) error {
+	allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return hiddenErr
+	}
+	// Independently enforce mutation authorization on the existing document so
+	// read-only TenantIDs memberships can never authorize deleting or moving a
+	// row owned by another tenant into the caller's writable TenantID.
+	// Preserve replacement-only semantics for existing custom WriteCheck hooks:
+	// never invoke WriteCheck on preimages; use WritePreimageCheck when
+	// configured, otherwise enforce default tenant ownership.
+	if policy.WritePreimageCheck != nil {
+		evalDoc, _, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+		if err != nil {
+			return err
+		}
+		return policy.WritePreimageCheck(ctx, p, evalDoc)
+	}
+	if p.TenantID == "" {
+		return ErrRLSDenied
+	}
+	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	if err != nil {
+		return err
+	}
+	tenantVal, ok := extractRLSTenantValue(evalDoc, evalFormat, policy.EffectiveTenantField())
+	if !ok || tenantVal != p.TenantID {
+		return ErrRLSDenied
+	}
+	return nil
 }
 
 // CheckRLSWrite evaluates the RLS write policy against doc for principal p.
@@ -329,6 +811,9 @@ func (c *Collection) checkRLSWriteWithMaterializer(
 	}
 	if policy.WriteCheck != nil {
 		return policy.WriteCheck(ctx, p, evalDoc)
+	}
+	if p.TenantID == "" {
+		return ErrRLSDenied
 	}
 	tenantVal, ok := extractRLSTenantValue(evalDoc, evalFormat, policy.EffectiveTenantField())
 	if !ok || tenantVal != p.TenantID {
@@ -677,12 +1162,8 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 	}
 	var jsonScratch []byte
 	matched, _, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return nil, false, err
-		}
-		if !allowed {
-			return nil, false, errRLSHiddenTarget
 		}
 		if bytes.Equal(current, document) {
 			return current, false, nil
@@ -723,12 +1204,8 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 	}
 	var jsonScratch []byte
 	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return nil, false, err
-		}
-		if !allowed {
-			return nil, false, errRLSHiddenTarget
 		}
 		replacement, changed, err := update(current)
 		if err != nil || !changed {
@@ -779,12 +1256,8 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 	}
 	var jsonScratch []byte
 	deleted, err := c.deleteDocumentIfUnchecked(documentID, func(current []byte) (bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget); err != nil {
 			return false, err
-		}
-		if !allowed {
-			return false, errRLSHiddenTarget
 		}
 		return true, nil
 	})
@@ -822,12 +1295,8 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 	}
 	var jsonScratch []byte
 	return c.deleteBatchUncheckedWithPredicate(documentIDs, func(current []byte) (bool, error) {
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-		if err != nil {
+		if err := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, ErrNotFound); err != nil {
 			return false, err
-		}
-		if !allowed {
-			return false, ErrNotFound
 		}
 		return true, nil
 	})
@@ -965,11 +1434,12 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 		return NewSortedDocIDSet(allowedIDs), nil
 	}
 
-	// Fast path: when using default equality on TenantField and a complete
-	// single-field string secondary index covers TenantField, use
-	// EvaluateIndexPredicate directly.
-	if policy.ReadPredicate == nil {
+	// Fast path: when using default equality/IN on TenantField (no ReadPredicate/ReadFilter)
+	// and a complete single-field string secondary index covers TenantField, use
+	// EvaluateIndexPredicate directly and union results for multi-org principals.
+	if policy.ReadPredicate == nil && policy.ReadFilter == nil {
 		tenantField := policy.EffectiveTenantField()
+		tenantIDs := p.EffectiveTenantIDs()
 		meta := c.MetaView()
 		for _, idx := range meta.Indexes {
 			if idx.PartialFilter != nil || idx.Sparse || shouldDedupeIndexDocumentIDs(idx, meta.Options) || len(idx.Components) > 1 {
@@ -979,14 +1449,23 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 			if len(idx.Components) == 1 {
 				firstField = idx.Components[0].Field
 			}
-			if firstField == tenantField && idx.ValueType == IndexValueString {
-				set, err := c.evaluateIndexPredicateUnchecked(ctx, IndexedScalarPredicate{
-					IndexName: idx.Name,
-					Op:        IndexedPredicateEq,
-					Value:     p.TenantID,
-				})
-				if err == nil {
-					return set, nil
+			if firstField == tenantField && idx.ValueType == IndexValueString && len(tenantIDs) > 0 {
+				var merged [][]byte
+				allOK := true
+				for _, tid := range tenantIDs {
+					set, err := c.evaluateIndexPredicateUnchecked(ctx, IndexedScalarPredicate{
+						IndexName: idx.Name,
+						Op:        IndexedPredicateEq,
+						Value:     tid,
+					})
+					if err != nil {
+						allOK = false
+						break
+					}
+					merged = append(merged, set.IDs...)
+				}
+				if allOK {
+					return NewSortedDocIDSet(merged), nil
 				}
 			}
 		}

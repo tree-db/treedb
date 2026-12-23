@@ -12,26 +12,39 @@ import (
 // same *CompiledPlan with different Principals never share or leak tenant
 // predicates or results.
 func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error) {
-	p, policy, bypass, err := cp.col.ResolveRLSPrincipal(ctx)
+	rlsRes, err := cp.col.ResolveRLSRead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if bypass {
+	if rlsRes.Bypass {
 		return cp.executeUnchecked(ctx)
 	}
 
 	boundPlan := cp.plan
 	var readCheck func(doc []byte) (bool, error)
-	if policy.ReadPredicate != nil {
+	if rlsRes.RowCheckRequired {
 		readCheck = func(doc []byte) (bool, error) {
-			return policy.ReadPredicate(ctx, p, doc)
+			return rlsRes.Policy.ReadPredicate(ctx, rlsRes.Principal, doc)
 		}
 	} else {
-		tenantPred := Eq(Field(policy.EffectiveTenantField()), Lit(StringValue(p.TenantID)))
-		if boundPlan.Filter == nil {
-			boundPlan.Filter = tenantPred
-		} else {
-			boundPlan.Filter = And(boundPlan.Filter, tenantPred)
+		for _, rp := range rlsRes.Predicates {
+			rlsExpr := rlsPredicateToQueryExpr(rp)
+			if rlsExpr == nil {
+				// Defensive fail-closed fallback if any declarative predicate
+				// cannot be lowered with identical document semantics: discard
+				// any partially lowered policy filter and evaluate the full
+				// canonical document RLS check on every row.
+				boundPlan.Filter = cp.plan.Filter
+				readCheck = func(doc []byte) (bool, error) {
+					return cp.col.CheckRLSRead(ctx, rlsRes.Principal, rlsRes.Policy, doc)
+				}
+				break
+			}
+			if boundPlan.Filter == nil {
+				boundPlan.Filter = rlsExpr
+			} else {
+				boundPlan.Filter = And(boundPlan.Filter, rlsExpr)
+			}
 		}
 	}
 
@@ -40,6 +53,39 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 		return nil, err
 	}
 	return boundCP.executeUnchecked(ctx)
+}
+
+func rlsPredicateToQueryExpr(rp collections.RLSPredicate) *Expr {
+	if rp.Field == "" || isMetadataField(rp.Field) {
+		// Document RLS always reads policy fields from the stored document
+		// body, whereas query metadata fields (e.g., _id, _score, _doc) can
+		// resolve to storage keys or synthetic metadata. Fall back to the
+		// canonical document RLS check when a policy targets one.
+		return nil
+	}
+	if rp.IsInt64 {
+		// Ordinary query CompareValues coerces int64/float64 numerically,
+		// whereas document RLS requires strict integer field types. Fall back
+		// to the canonical document RLS check for integer policy predicates.
+		return nil
+	}
+	switch rp.Op {
+	case collections.RLSPredicateEq:
+		return Eq(Field(rp.Field), Lit(StringValue(rp.StrVal)))
+	case collections.RLSPredicateIn:
+		if len(rp.StrVals) == 0 {
+			return nil
+		}
+		if len(rp.StrVals) == 1 {
+			return Eq(Field(rp.Field), Lit(StringValue(rp.StrVals[0])))
+		}
+		vals := make([]Value, len(rp.StrVals))
+		for i, v := range rp.StrVals {
+			vals[i] = StringValue(v)
+		}
+		return &Expr{Kind: ExprInList, Child: Field(rp.Field), List: vals}
+	}
+	return nil
 }
 
 func (cp *CompiledPlan) checkRLSRow(doc []byte, docFmt collections.DocumentFormat, mat *collections.StoredDocumentJSONMaterializer) (bool, error) {

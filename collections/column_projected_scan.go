@@ -253,6 +253,17 @@ type ColumnarBatchScanOptions struct {
 	// fit in uint32. Callbacks must treat DictCodesU32 as strictly read-only
 	// and fall back to DictCodes when DictCodesU32 is nil.
 	AcceptDictCodesU32 bool
+	// EnforceRLS opts in to engine-enforced declarative Row-Level Security
+	// pushdown on RLS-enabled collections. Callers setting EnforceRLS MUST honor
+	// ProjectedColumnBatch.Visible (returning rows only where Visible is nil or
+	// Visible[i] is true). When EnforceRLS is true and the collection's RLS
+	// policy is declarative (ReadPredicate == nil) with all policy fields backed
+	// by declared typed_column_part columns, ScanProjectedColumnsParallel injects
+	// the required RLS ZonePredicates and masks batch.Visible before invoking
+	// fn. Opaque ReadPredicate closures and unbacked fields fail closed with
+	// ErrColumnQueryPlanUnsupported. When EnforceRLS is false, non-bypass RLS
+	// callers continue to fail closed with ErrColumnQueryPlanUnsupported.
+	EnforceRLS bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -324,13 +335,24 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if err := ctx.Err(); err != nil {
 		return ColumnarBatchScanStats{}, err
 	}
+	var (
+		rlsEnforcePushdown bool
+		rlsResolved        RLSResolvedRead
+	)
 	if c.RLSEnabled() {
-		_, _, bypass, err := c.ResolveRLSPrincipal(ctx)
-		if err != nil {
-			return ColumnarBatchScanStats{}, err
+		var rlsErr error
+		rlsResolved, rlsErr = c.ResolveRLSRead(ctx)
+		if rlsErr != nil {
+			return ColumnarBatchScanStats{}, rlsErr
 		}
-		if !bypass {
-			return ColumnarBatchScanStats{}, fmt.Errorf("%w: projected column scan is disabled when RLS is enforced", ErrColumnQueryPlanUnsupported)
+		if !rlsResolved.Bypass {
+			if !opts.EnforceRLS {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: projected column scan is disabled when RLS is enforced", ErrColumnQueryPlanUnsupported)
+			}
+			if rlsResolved.RowCheckRequired {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: custom RLS ReadPredicate requires row-level evaluation", ErrColumnQueryPlanUnsupported)
+			}
+			rlsEnforcePushdown = true
 		}
 	}
 
@@ -387,6 +409,116 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		resolvedFields[i] = f
 	}
 
+	origColCount := len(resolvedNames)
+	type projectedRLSBinding struct {
+		pred    RLSPredicate
+		colIdx  int
+		zoneIdx int
+	}
+	var rlsBindings []projectedRLSBinding
+	if rlsEnforcePushdown {
+		// Resolve strictly by document Path (falling back to Name only when Path is empty)
+		// so a storage Name can never shadow an authoritative RLS document path.
+		fieldByPath := make(map[string]TypedStorageField, len(fields))
+		ambiguousPath := make(map[string]bool)
+		for _, f := range fields {
+			key := f.Path
+			if key == "" {
+				key = f.Name
+			}
+			if key == "" {
+				continue
+			}
+			if _, exists := fieldByPath[key]; exists {
+				ambiguousPath[key] = true
+				continue
+			}
+			fieldByPath[key] = f
+		}
+		rlsBindings = make([]projectedRLSBinding, 0, len(rlsResolved.Predicates))
+		zoneCloned := false
+		filterOnlyCloned := false
+		for _, pred := range rlsResolved.Predicates {
+			if ambiguousPath[pred.Field] {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ambiguous RLS field path %q in typed storage", ErrColumnQueryPlanUnsupported, pred.Field)
+			}
+			f, ok := fieldByPath[pred.Field]
+			if !ok {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS field %q not declared in typed storage", ErrColumnQueryPlanUnsupported, pred.Field)
+			}
+			if !ColumnarProjectedScanSupportsType(f.ValueType) {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS field %q value_type %q unsupported for columnar projection", ErrColumnQueryPlanUnsupported, pred.Field, f.ValueType)
+			}
+			colName := f.Name
+			if colName == "" {
+				colName = f.Path
+			}
+			// Fail closed if the resolved storage column name collides with
+			// any other field's Name or Path, since downstream zone-map and
+			// cache lookups share the Name/Path namespace.
+			for fi := range fields {
+				other := &fields[fi]
+				otherPath := other.Path
+				if otherPath == "" {
+					otherPath = other.Name
+				}
+				if otherPath == pred.Field {
+					continue
+				}
+				if other.Name == colName || other.Path == colName {
+					return ColumnarBatchScanStats{}, fmt.Errorf("%w: ambiguous RLS storage column %q for path %q", ErrColumnQueryPlanUnsupported, colName, pred.Field)
+				}
+			}
+			colIdx := -1
+			for i, existing := range resolvedNames {
+				if existing == colName {
+					colIdx = i
+					break
+				}
+			}
+			if colIdx < 0 {
+				colIdx = len(resolvedNames)
+				resolvedNames = append(resolvedNames, colName)
+				resolvedFields = append(resolvedFields, f)
+				if len(opts.FilterOnlyColumns) == origColCount && !filterOnlyCloned {
+					fo := make([]bool, len(opts.FilterOnlyColumns), len(opts.FilterOnlyColumns)+len(rlsResolved.Predicates))
+					copy(fo, opts.FilterOnlyColumns)
+					opts.FilterOnlyColumns = fo
+					filterOnlyCloned = true
+				}
+				if filterOnlyCloned {
+					opts.FilterOnlyColumns = append(opts.FilterOnlyColumns, true)
+				}
+			}
+			zp, ok := pred.ToZonePredicate(colName)
+			if !ok {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS predicate on %q cannot be pushed to columnar scan", ErrColumnQueryPlanUnsupported, pred.Field)
+			}
+			zoneIdx := -1
+			for zi := range opts.ZonePredicates {
+				if columnZonePredicatesEqual(opts.ZonePredicates[zi], zp) {
+					zoneIdx = zi
+					break
+				}
+			}
+			if zoneIdx < 0 {
+				if !zoneCloned {
+					zps := make([]ColumnZonePredicate, len(opts.ZonePredicates), len(opts.ZonePredicates)+len(rlsResolved.Predicates))
+					copy(zps, opts.ZonePredicates)
+					opts.ZonePredicates = zps
+					zoneCloned = true
+				}
+				zoneIdx = len(opts.ZonePredicates)
+				opts.ZonePredicates = append(opts.ZonePredicates, zp)
+			}
+			rlsBindings = append(rlsBindings, projectedRLSBinding{
+				pred:    pred,
+				colIdx:  colIdx,
+				zoneIdx: zoneIdx,
+			})
+		}
+	}
+
 	if opts.PreFilter != nil && opts.PreFilterGranule != nil {
 		return ColumnarBatchScanStats{}, errors.New("collections: cannot specify both PreFilter and PreFilterGranule")
 	}
@@ -402,11 +534,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		unionFields      []TypedStorageField
 		finalFromPre     []int
 		finalFromPayload []int
+		origPreColCount  int
+		rlsPreBindings   []projectedRLSBinding
 	)
 	if hasAnyPreFilter {
 		preNames = make([]string, len(opts.PreFilterColumns))
 		preFields = make([]TypedStorageField, len(opts.PreFilterColumns))
-		preIdxByName := make(map[string]int, len(opts.PreFilterColumns))
+		preIdxByName := make(map[string]int, len(opts.PreFilterColumns)+len(rlsBindings))
 		unionSeen := make(map[string]struct{}, len(opts.PreFilterColumns)+len(resolvedNames))
 		for i, name := range opts.PreFilterColumns {
 			f, ok := fieldByName[name]
@@ -429,6 +563,30 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				unionSeen[colName] = struct{}{}
 				unionNames = append(unionNames, colName)
 				unionFields = append(unionFields, f)
+			}
+		}
+		origPreColCount = len(preNames)
+		if rlsEnforcePushdown && len(rlsBindings) > 0 {
+			rlsPreBindings = make([]projectedRLSBinding, len(rlsBindings))
+			for i, b := range rlsBindings {
+				colName := resolvedNames[b.colIdx]
+				pi, ok := preIdxByName[colName]
+				if !ok {
+					pi = len(preNames)
+					preNames = append(preNames, colName)
+					preFields = append(preFields, resolvedFields[b.colIdx])
+					preIdxByName[colName] = pi
+					if _, exists := unionSeen[colName]; !exists {
+						unionSeen[colName] = struct{}{}
+						unionNames = append(unionNames, colName)
+						unionFields = append(unionFields, resolvedFields[b.colIdx])
+					}
+				}
+				rlsPreBindings[i] = projectedRLSBinding{
+					pred:    b.pred,
+					colIdx:  pi,
+					zoneIdx: b.zoneIdx,
+				}
 			}
 		}
 		finalFromPre = make([]int, len(resolvedNames))
@@ -526,6 +684,147 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	if workers > len(tasks) {
 		workers = len(tasks)
+	}
+
+	if rlsEnforcePushdown && len(rlsBindings) > 0 {
+		applyRLSMask := func(workerID int, batch *ProjectedColumnBatch, bindings []projectedRLSBinding, visBufs [][]bool) (origCols []ProjectedColumnSlice, origVis []bool, restoreVis bool, kept int, err error) {
+			origCols = batch.Columns
+			origVis = batch.Visible
+			allAlwaysTrue := true
+			for i := range bindings {
+				if !batch.IsZonePredicateAlwaysTrue(bindings[i].zoneIdx) {
+					allAlwaysTrue = false
+					break
+				}
+			}
+			if allAlwaysTrue {
+				return origCols, origVis, false, batch.Rows, nil
+			}
+			if workerID < 0 || workerID >= len(visBufs) {
+				return origCols, origVis, false, 0, fmt.Errorf("%w: invalid RLS workerID=%d", ErrColumnQueryPlanUnsupported, workerID)
+			}
+			vis := visBufs[workerID]
+			if cap(vis) < batch.Rows {
+				vis = make([]bool, batch.Rows)
+				visBufs[workerID] = vis
+			} else {
+				vis = vis[:batch.Rows]
+			}
+			anyFiltered := false
+			for r := 0; r < batch.Rows; r++ {
+				if origVis != nil && !origVis[r] {
+					vis[r] = false
+					continue
+				}
+				allowed := true
+				for i := range bindings {
+					b := &bindings[i]
+					if batch.IsZonePredicateAlwaysTrue(b.zoneIdx) {
+						continue
+					}
+					if b.colIdx >= len(origCols) || !matchRLSPredicateSliceValue(&origCols[b.colIdx], r, b.pred) {
+						allowed = false
+						break
+					}
+				}
+				vis[r] = allowed
+				if allowed {
+					kept++
+				} else {
+					anyFiltered = true
+				}
+			}
+			if kept > 0 && anyFiltered {
+				batch.Visible = vis
+				restoreVis = true
+			}
+			return origCols, origVis, restoreVis, kept, nil
+		}
+
+		origFn := fn
+		workerRLSVis := make([][]bool, workers)
+		fn = func(workerID int, batch *ProjectedColumnBatch) error {
+			if batch == nil || batch.Rows == 0 {
+				return nil
+			}
+			origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsBindings, workerRLSVis)
+			if err != nil {
+				return err
+			}
+			if kept == 0 {
+				return nil
+			}
+			trimCols := origColCount < len(origCols)
+			if trimCols {
+				batch.Columns = origCols[:origColCount]
+			}
+			err = origFn(workerID, batch)
+			if restoreVis {
+				batch.Visible = origVis
+			}
+			if trimCols {
+				batch.Columns = origCols
+			}
+			return err
+		}
+
+		if hasPreFilter && len(rlsPreBindings) > 0 {
+			origPreFilter := opts.PreFilter
+			workerRLSPreVis := make([][]bool, workers)
+			opts.PreFilter = func(workerID int, batch *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+				if batch == nil || batch.Rows == 0 {
+					return false, nil
+				}
+				origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsPreBindings, workerRLSPreVis)
+				if err != nil {
+					return false, err
+				}
+				if kept == 0 {
+					return false, nil
+				}
+				trimCols := origPreColCount < len(origCols)
+				if trimCols {
+					batch.Columns = origCols[:origPreColCount]
+				}
+				keep, err := origPreFilter(workerID, batch, keepGranules)
+				if restoreVis {
+					batch.Visible = origVis
+				}
+				if trimCols {
+					batch.Columns = origCols
+				}
+				return keep, err
+			}
+		}
+
+		if hasPreFilterGranule && len(rlsPreBindings) > 0 {
+			origPreFilterGranule := opts.PreFilterGranule
+			workerRLSPreVis := make([][]bool, workers)
+			opts.PreFilterGranule = func(workerID int, batch *ProjectedColumnBatch) (bool, error) {
+				if batch == nil || batch.Rows == 0 {
+					return false, nil
+				}
+				origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsPreBindings, workerRLSPreVis)
+				if err != nil {
+					return false, err
+				}
+				if kept == 0 {
+					return false, nil
+				}
+				trimCols := origPreColCount < len(origCols)
+				if trimCols {
+					batch.Columns = origCols[:origPreColCount]
+				}
+				keep, err := origPreFilterGranule(workerID, batch)
+				if restoreVis {
+					batch.Visible = origVis
+				}
+				if trimCols {
+					batch.Columns = origCols
+				}
+				return keep, err
+			}
+		}
 	}
 
 	var (

@@ -259,6 +259,7 @@ func StreamColumnBatches(
 		SkipDictBytesMaterialization:  true,
 		AcceptDictCodesU32:            true,
 		ZeroCopyGranules:              true,
+		EnforceRLS:                    true,
 	}
 
 	// Pre-validate uint64 columns across all parts before any emit callback runs

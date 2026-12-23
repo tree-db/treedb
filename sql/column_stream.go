@@ -158,12 +158,12 @@ func queryColumnBatchesOnConn(
 	defer sc.connector.releaseCollectionHandle(colHandle)
 
 	if col.RLSEnabled() {
-		_, _, bypass, rlsErr := col.ResolveRLSPrincipal(execCtx)
+		rlsRes, rlsErr := col.ResolveRLSRead(execCtx)
 		if rlsErr != nil {
 			return rlsErr
 		}
-		if !bypass {
-			return fmt.Errorf("%w: direct column streaming is disabled when RLS is enforced", ErrColumnStreamUnsupported)
+		if !rlsRes.Bypass && rlsRes.RowCheckRequired {
+			return fmt.Errorf("%w: direct column streaming is disabled for opaque RLS ReadPredicate", ErrColumnStreamUnsupported)
 		}
 	}
 

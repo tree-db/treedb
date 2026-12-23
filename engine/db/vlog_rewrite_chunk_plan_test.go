@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -446,6 +447,196 @@ func TestValueLogRewriteChunkPlan_RespectsCanceledContext(t *testing.T) {
 		MinSegmentStaleBytes: 1,
 	}, 1<<20); err != context.Canceled {
 		t.Fatalf("err=%v want context.Canceled", err)
+	}
+}
+
+func TestValueLogRewriteChunkPlan_LedgerFastPathSkipsDirectWalk(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	t.Cleanup(func() {
+		if err := leafLog.Close(); err != nil {
+			t.Errorf("close leafLog: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+
+	ptrs1 := appendPointersInNewSegment(t, dir, 0, 1, 262_000, 1, func(i int) []byte {
+		return bytes.Repeat([]byte("a"), 256)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, 0, 2, 262_001, 1, func(i int) []byte {
+		return bytes.Repeat([]byte("b"), 256)
+	})
+	seg1ID := ptrs1[0].FileID
+	seg2ID := ptrs2[0].FileID
+
+	b := db.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k1"), ptrs1[0]); err != nil {
+		t.Fatalf("set k1: %v", err)
+	}
+	if err := b.SetPointer([]byte("k2"), ptrs2[0]); err != nil {
+		t.Fatalf("set k2: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("flush leafLog: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("refresh value log set: %v", err)
+	}
+
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		t.Fatal("missing value log set")
+	}
+	size1 := fileSize(set.Files[seg1ID])
+	size2 := fileSize(set.Files[seg2ID])
+	_ = db.valueLogManager.Release(set)
+	if size1 <= 100 || size2 <= 0 {
+		t.Fatalf("unexpected segment sizes: seg1=%d seg2=%d", size1, size2)
+	}
+
+	snap := db.AcquireSnapshot()
+	basis, ok := captureValueLogSegmentLedgerBasis(snap)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis failed")
+	}
+	ledger := db.valueLogSegmentLedger()
+	if ledger == nil {
+		t.Fatal("expected non-nil valueLogSegmentLedger")
+	}
+
+	var directCalls atomic.Int64
+	hook := func(got *DB) {
+		if got == db {
+			directCalls.Add(1)
+		}
+	}
+	testCollectValueLogLiveBytesByChunkDirectHook.Store(&hook)
+	t.Cleanup(func() { testCollectValueLogLiveBytesByChunkDirectHook.Store(nil) })
+
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleBytes: 64,
+	}
+	ctx := context.Background()
+	chunkBytes := int64(1 << 20)
+
+	// Refs-only ledger (liveBytesValid=false) must fall through to direct walk.
+	ledger.seed(basis, map[uint32]valueLogSegmentTotals{
+		seg1ID: {liveRefs: 1, liveBytes: size1 - 10, liveRecords: 1},
+		seg2ID: {liveRefs: 1, liveBytes: size2, liveRecords: 1},
+	}, false)
+	directCalls.Store(0)
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes); err != nil {
+		t.Fatalf("refs-only ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("refs-only ledger direct walk calls=%d want 1", got)
+	}
+
+	// Valid ledger where no non-active file can meet the chunk threshold skips
+	// the direct outer-leaf walk and populates file-level totals directly.
+	ledger.seed(basis, map[uint32]valueLogSegmentTotals{
+		seg1ID: {liveRefs: 1, liveBytes: size1 - 10, liveRecords: 1},
+		seg2ID: {liveRefs: 1, liveBytes: size2, liveRecords: 1},
+	}, true)
+	directCalls.Store(0)
+	plan, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("ledger fast-path ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("ledger fast-path direct walk calls=%d want 0", got)
+	}
+	if plan.ChunksSelected != 0 {
+		t.Fatalf("ledger fast-path ChunksSelected=%d want 0", plan.ChunksSelected)
+	}
+	if plan.BytesTotal != size1+size2 || plan.BytesLive != (size1-10)+size2 || plan.BytesStale != 10 {
+		t.Fatalf("ledger fast-path totals=(total=%d live=%d stale=%d) want (%d %d %d)",
+			plan.BytesTotal, plan.BytesLive, plan.BytesStale, size1+size2, (size1-10)+size2, 10)
+	}
+
+	// Explicit SourceFileIDs must bypass the ledger fast path.
+	directCalls.Store(0)
+	explicitFileOpts := opts
+	explicitFileOpts.SourceFileIDs = []uint32{seg1ID}
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, explicitFileOpts, chunkBytes); err != nil {
+		t.Fatalf("explicit SourceFileIDs ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("explicit SourceFileIDs direct walk calls=%d want 1", got)
+	}
+
+	// Explicit SourceChunks must bypass the ledger fast path.
+	directCalls.Store(0)
+	explicitChunkOpts := opts
+	explicitChunkOpts.SourceChunks = []ValueLogRewritePlanChunk{{FileID: seg1ID, ChunkOffset: 0}}
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, explicitChunkOpts, chunkBytes); err != nil {
+		t.Fatalf("explicit SourceChunks ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("explicit SourceChunks direct walk calls=%d want 1", got)
+	}
+
+	// Valid ledger where a non-active file could meet the threshold must fall
+	// through to the direct walk.
+	ledger.seed(basis, map[uint32]valueLogSegmentTotals{
+		seg1ID: {liveRefs: 1, liveBytes: size1 - 100, liveRecords: 1},
+		seg2ID: {liveRefs: 1, liveBytes: size2, liveRecords: 1},
+	}, true)
+	directCalls.Store(0)
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes); err != nil {
+		t.Fatalf("eligible-file ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("eligible-file direct walk calls=%d want 1", got)
+	}
+}
+
+func TestValueLogChunkSizeCanMeetThreshold(t *testing.T) {
+	tests := []struct {
+		name      string
+		chunkSize int64
+		fileStale int64
+		minRatio  float64
+		minBytes  int64
+		capRatio  float64
+		want      bool
+	}{
+		{name: "below_min_bytes", chunkSize: 16 << 20, fileStale: (8 << 20) - 1, minRatio: 0.30, minBytes: 8 << 20, want: false},
+		{name: "meets_min_bytes_and_ratio", chunkSize: 16 << 20, fileStale: 8 << 20, minRatio: 0.30, minBytes: 8 << 20, want: true},
+		{name: "below_ratio", chunkSize: 16 << 20, fileStale: 4 << 20, minRatio: 0.30, minBytes: 1, want: false},
+		{name: "cap_ratio_admits_tail_chunk", chunkSize: 4 << 20, fileStale: 2 << 20, minRatio: 0.30, minBytes: 8 << 20, capRatio: 0.30, want: true},
+		{name: "tail_chunk_no_cap_rejects", chunkSize: 4 << 20, fileStale: 2 << 20, minRatio: 0.30, minBytes: 8 << 20, capRatio: 0, want: false},
+		{name: "all_stale_caps_to_chunk_minus_one", chunkSize: 100, fileStale: 100, minRatio: 0, minBytes: 100, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := valueLogChunkSizeCanMeetThreshold(tc.chunkSize, tc.fileStale, tc.minRatio, tc.minBytes, tc.capRatio); got != tc.want {
+				t.Fatalf("got=%v want=%v", got, tc.want)
+			}
+		})
 	}
 }
 

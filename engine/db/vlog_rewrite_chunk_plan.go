@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/engine/page"
@@ -212,6 +214,8 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 // physical (FileID, Offset, SubIndex) order and processed in bounded waves with
 // leaf-cache fast paths, SequentialReader grouped-frame reuse, and the shared
 // bounded reachability extra-worker pool.
+var testCollectValueLogLiveBytesByChunkDirectHook atomic.Pointer[func(*DB)]
+
 func (db *DB) collectValueLogLiveBytesByChunkDirect(
 	ctx context.Context,
 	snap *Snapshot,
@@ -221,6 +225,9 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 	seenGroupedRecords *map[groupedRecordKey]struct{},
 	chunkBytes int64,
 ) error {
+	if hook := testCollectValueLogLiveBytesByChunkDirectHook.Load(); hook != nil && *hook != nil {
+		(*hook)(db)
+	}
 	set := snap.state.ValueLogSet
 	observePtr := func(ptr page.ValuePtr) error {
 		return db.collectValueLogPtrLiveBytes(ptr, seenGroupedRecords, set, func(ptr page.ValuePtr, recordLen uint32) error {
@@ -807,33 +814,66 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		}
 	}
 
+	active := currentValueLogIDs(&valuelog.Set{Files: files})
 	var liveByChunk map[valueLogChunkKey]int64
+	var liveByFile map[uint32]int64
 	var copyByFile map[uint32]int64
+	var ledgerSkippedChunkScan bool
 	var err error
 	if rewritePlanNeedsLiveEstimate(opts) {
-		liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
-		if err != nil {
-			return plan, err
-		}
-		for _, id := range fileIDs {
-			size := fileSize(files[id])
-			if size <= 0 {
-				continue
+		if db.indexOuterLeavesInValueLog &&
+			len(opts.SourceFileIDs) == 0 &&
+			!hasExplicitRewriteChunks(opts) &&
+			(!opts.CodecUpgradeToZSTD || !db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier)) {
+			if ledgerLive, ledgerCopy, ok := db.lookupValueLogChunkPlanLedgerTotals(); ok {
+				if !valueLogFilesCanMeetChunkThreshold(opts, files, fileIDs, active, ledgerLive, chunkBytes) {
+					ledgerSkippedChunkScan = true
+					copyByFile = ledgerCopy
+					liveByFile = make(map[uint32]int64, len(fileIDs))
+					for _, id := range fileIDs {
+						size := fileSize(files[id])
+						if size <= 0 {
+							continue
+						}
+						live := ledgerLive[id]
+						if live < 0 {
+							live = 0
+						}
+						if live > size {
+							live = size
+						}
+						liveByFile[id] = live
+						plan.BytesLive += live
+						plan.BytesStale += size - live
+					}
+				}
 			}
-			for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
-				chunkTotal := chunkBytes
-				if remaining := size - chunkOffset; remaining < chunkTotal {
-					chunkTotal = remaining
+		}
+		if !ledgerSkippedChunkScan {
+			liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+			if err != nil {
+				return plan, err
+			}
+			for _, id := range fileIDs {
+				size := fileSize(files[id])
+				if size <= 0 {
+					continue
 				}
-				live := liveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
-				if live < 0 {
-					live = 0
+				for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
+					chunkTotal := chunkBytes
+					if remaining := size - chunkOffset; remaining < chunkTotal {
+						chunkTotal = remaining
+					}
+					live := liveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
+					if live < 0 {
+						live = 0
+					}
+					if live > chunkTotal {
+						live = chunkTotal
+					}
+					plan.BytesLive += live
+					plan.BytesStale += chunkTotal - live
 				}
-				if live > chunkTotal {
-					live = chunkTotal
-				}
-				plan.BytesLive += live
-				plan.BytesStale += chunkTotal - live
 			}
 		}
 	}
@@ -841,8 +881,11 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 	if err := ctx.Err(); err != nil {
 		return plan, err
 	}
-	active := currentValueLogIDs(&valuelog.Set{Files: files})
-	selectedChunks, selectionStats := selectRewriteSourceChunksWithStats(opts, files, active, liveByChunk, chunkBytes)
+	var selectedChunks []ValueLogRewritePlanChunk
+	var selectionStats rewriteSourceSelectionStats
+	if !ledgerSkippedChunkScan {
+		selectedChunks, selectionStats = selectRewriteSourceChunksWithStats(opts, files, active, liveByChunk, chunkBytes)
+	}
 	plan.AgeBlockedChunks = selectionStats.ageBlockedSegments
 	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
 	plan.AgeBlockedBytesLive = selectionStats.ageBlockedBytesLive
@@ -859,23 +902,25 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		// Codec promotion is evaluated only at segment granularity; signal
 		// fallback conservatively so callers never skip eligible upgrades.
 		plan.SegmentFallbackPossible = true
-	} else if len(selectedChunks) == 0 && liveByChunk != nil {
-		// Sum raw per-chunk live counts (a single record crossing a chunk
-		// boundary is attributed to its starting chunk) and clamp only the
-		// final per-file total to physical file size.
-		liveByFile := make(map[uint32]int64, len(fileIDs))
-		for key, live := range liveByChunk {
-			if live > 0 {
-				liveByFile[key.fileID] += live
+	} else if len(selectedChunks) == 0 && (liveByChunk != nil || liveByFile != nil) {
+		if liveByFile == nil {
+			// Sum raw per-chunk live counts (a single record crossing a chunk
+			// boundary is attributed to its starting chunk) and clamp only the
+			// final per-file total to physical file size.
+			liveByFile = make(map[uint32]int64, len(fileIDs))
+			for key, live := range liveByChunk {
+				if live > 0 {
+					liveByFile[key.fileID] += live
+				}
 			}
-		}
-		for _, id := range fileIDs {
-			size := fileSize(files[id])
-			if size <= 0 {
-				continue
-			}
-			if liveByFile[id] > size {
-				liveByFile[id] = size
+			for _, id := range fileIDs {
+				size := fileSize(files[id])
+				if size <= 0 {
+					continue
+				}
+				if liveByFile[id] > size {
+					liveByFile[id] = size
+				}
 			}
 		}
 		segFiles := files
@@ -1004,6 +1049,170 @@ func buildValueLogRewritePlanFromSelection(
 	return plan
 }
 
+func (db *DB) lookupValueLogChunkPlanLedgerTotals() (liveByFile map[uint32]int64, copyByFile map[uint32]int64, ok bool) {
+	ledger := db.valueLogSegmentLedger()
+	if ledger == nil {
+		return nil, nil, false
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.state == nil || snap.idx == nil {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		return nil, nil, false
+	}
+	defer func() { _ = snap.Close() }()
+	basis, basisOK := captureValueLogSegmentLedgerBasis(snap)
+	if !basisOK {
+		return nil, nil, false
+	}
+	_, liveByFile, copyByFile, ok = ledger.lookupPlanTotals(db, basis, snap.state.ValueLogSet)
+	return liveByFile, copyByFile, ok
+}
+
+func rewriteProtectedFileIDs(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File) map[uint32]struct{} {
+	protectedIDs := make(map[uint32]struct{})
+	if len(opts.ProtectedPaths) == 0 || len(files) == 0 {
+		return protectedIDs
+	}
+	protectedPaths := make(map[string]struct{}, len(opts.ProtectedPaths))
+	for _, path := range opts.ProtectedPaths {
+		if path == "" {
+			continue
+		}
+		protectedPaths[path] = struct{}{}
+	}
+	for id, f := range files {
+		if f == nil || f.Path == "" {
+			continue
+		}
+		if _, ok := protectedPaths[f.Path]; ok {
+			protectedIDs[id] = struct{}{}
+		}
+	}
+	if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
+		for id := range recent {
+			protectedIDs[id] = struct{}{}
+		}
+	}
+	return protectedIDs
+}
+
+// valueLogChunkSizeCanMeetThreshold reports whether a chunk of size chunkTotal
+// belonging to a file with total stale bytes fileStale (and positive file live
+// bytes) could satisfy selectRewriteSourceChunksWithStats's stale thresholds.
+//
+// Because selectRewriteSourceChunksWithStats requires live > 0 and stale > 0
+// within the chunk, a single chunk can hold at most min(fileStale, chunkTotal-1)
+// stale bytes. When MinSegmentStaleBytesCapRatio is set, minStaleBytes is
+// conservatively capped using the same formula as segment selection so there
+// are no false negatives even if chunk selection later applies the cap.
+func valueLogChunkSizeCanMeetThreshold(chunkTotal, fileStale int64, minStaleRatio float64, minStaleBytes int64, minStaleBytesCapRatio float64) bool {
+	if chunkTotal <= 1 || fileStale <= 0 {
+		return false
+	}
+	maxChunkStale := fileStale
+	if limit := chunkTotal - 1; maxChunkStale > limit {
+		maxChunkStale = limit
+	}
+	if maxChunkStale <= 0 {
+		return false
+	}
+	if minStaleRatio > 0 && float64(maxChunkStale)/float64(chunkTotal) < minStaleRatio {
+		return false
+	}
+	effectiveMinStaleBytes := minStaleBytes
+	if effectiveMinStaleBytes > 0 && minStaleBytesCapRatio > 0 {
+		capBytes := int64(math.Ceil(float64(chunkTotal) * minStaleBytesCapRatio))
+		if capBytes < 1 {
+			capBytes = 1
+		}
+		if effectiveMinStaleBytes > capBytes {
+			effectiveMinStaleBytes = capBytes
+		}
+	}
+	if effectiveMinStaleBytes > 0 && maxChunkStale < effectiveMinStaleBytes {
+		return false
+	}
+	return true
+}
+
+// valueLogFilesCanMeetChunkThreshold reports whether any non-active,
+// non-protected file in files could contain a chunk selectable by
+// selectRewriteSourceChunksWithStats given per-file live byte totals.
+//
+// It returns true (requiring the direct outer-leaf walk) whenever an eligible
+// file could satisfy a chunk threshold or opts.MinSegmentAge > 0 excludes an
+// eligible file (preserving exact per-chunk AgeBlocked* accounting).
+func valueLogFilesCanMeetChunkThreshold(
+	opts ValueLogRewriteOnlineOptions,
+	files map[uint32]*valuelog.File,
+	fileIDs []uint32,
+	active map[uint32]struct{},
+	liveByFile map[uint32]int64,
+	chunkBytes int64,
+) bool {
+	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+	minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
+	minStaleBytes := opts.MinSegmentStaleBytes
+	minStaleBytesCapRatio := normalizeStaleRatio(opts.MinSegmentStaleBytesCapRatio)
+	minSegmentAge := opts.MinSegmentAge
+	now := time.Now()
+	protectedIDs := rewriteProtectedFileIDs(opts, files)
+
+	for _, id := range fileIDs {
+		f := files[id]
+		if f == nil {
+			continue
+		}
+		if _, ok := active[id]; ok {
+			continue
+		}
+		if _, ok := protectedIDs[id]; ok {
+			continue
+		}
+		size := fileSize(f)
+		if size <= 0 {
+			continue
+		}
+		if minSegmentAge > 0 && f.Path != "" {
+			if info, err := os.Stat(f.Path); err == nil {
+				if age := now.Sub(info.ModTime()); age < minSegmentAge {
+					// Preserve exact per-chunk AgeBlocked* accounting.
+					return true
+				}
+			}
+		}
+		live := liveByFile[id]
+		if live < 0 {
+			live = 0
+		}
+		if live > size {
+			live = size
+		}
+		if live == 0 {
+			// selectRewriteSourceChunksWithStats skips chunks with live == 0;
+			// if the entire file has zero live bytes, no chunk can have live > 0.
+			continue
+		}
+		stale := size - live
+		if stale <= 0 {
+			continue
+		}
+		if size >= chunkBytes {
+			if valueLogChunkSizeCanMeetThreshold(chunkBytes, stale, minStaleRatio, minStaleBytes, minStaleBytesCapRatio) {
+				return true
+			}
+		}
+		if tail := size % chunkBytes; tail > 0 {
+			if valueLogChunkSizeCanMeetThreshold(tail, stale, minStaleRatio, minStaleBytes, minStaleBytesCapRatio) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByChunk map[valueLogChunkKey]int64, chunkBytes int64) ([]ValueLogRewritePlanChunk, rewriteSourceSelectionStats) {
 	var stats rewriteSourceSelectionStats
 
@@ -1014,29 +1223,7 @@ func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files
 	maxSourceBytes := opts.MaxSourceBytes
 	minSegmentAge := opts.MinSegmentAge
 	now := time.Now()
-	protectedIDs := make(map[uint32]struct{})
-	if len(opts.ProtectedPaths) > 0 && len(files) > 0 {
-		protectedPaths := make(map[string]struct{}, len(opts.ProtectedPaths))
-		for _, path := range opts.ProtectedPaths {
-			if path == "" {
-				continue
-			}
-			protectedPaths[path] = struct{}{}
-		}
-		for id, f := range files {
-			if f == nil || f.Path == "" {
-				continue
-			}
-			if _, ok := protectedPaths[f.Path]; ok {
-				protectedIDs[id] = struct{}{}
-			}
-		}
-		if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
-			for id := range recent {
-				protectedIDs[id] = struct{}{}
-			}
-		}
-	}
+	protectedIDs := rewriteProtectedFileIDs(opts, files)
 
 	candidateFileIDs := make([]uint32, 0, len(files))
 	if len(opts.SourceFileIDs) > 0 {

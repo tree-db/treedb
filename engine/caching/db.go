@@ -23666,10 +23666,16 @@ func (db *DB) checkVlogGenerationCoalesceBudgetDeferred(
 	if !vlogGenerationIDsAreCoalesceOnly(unboundedPlan.SelectedSegments, unboundedPlan.SourceFileIDs) {
 		return vlogGenerationFollowUpCoalesceNone, 0
 	}
+	effectiveMaxSegments := maxFollowUpCoalesceSegments
+	if effectiveMaxSegments > 2 && unboundedPlan.SegmentsTotal > 0 {
+		if adaptive := adaptiveFollowUpCoalesceMaxSegments(unboundedPlan.SegmentsTotal, false); adaptive > effectiveMaxSegments {
+			effectiveMaxSegments = adaptive
+		}
+	}
 	if neededBytes, deferred := db.vlogGenerationCoalesceDeferredPairBytes(
 		unboundedPlan.SelectedSegments,
 		rewritePenalties,
-		maxFollowUpCoalesceSegments,
+		effectiveMaxSegments,
 		db.snapshotVlogGenerationCoalesceRejected(),
 	); deferred {
 		return vlogGenerationFollowUpCoalesceBudgetDeferred, neededBytes
@@ -23843,10 +23849,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
 	}
 	protectedPaths := db.valueLogProtectedPaths()
 	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
-	maxFollowUpCoalesceSegments := 4
-	if db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load() {
-		maxFollowUpCoalesceSegments = 2
-	}
+	maxFollowUpCoalesceSegments := adaptiveFollowUpCoalesceMaxSegments(0, db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load())
 	baseFollowPlanOpts := backenddb.ValueLogRewriteOnlineOptions{
 		BatchSize:                             db.valueLogRewriteBatchSize(),
 		MaxSegmentBytes:                       db.valueLogGenerationWarmTarget,
@@ -23942,10 +23945,11 @@ func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
 			if !vlogGenerationIDsAreCoalesceOnly(filteredUnbounded.SelectedSegments, filteredUnbounded.SourceFileIDs) {
 				return nil
 			}
+			unboundedMaxFollowUpCoalesceSegments := adaptiveFollowUpCoalesceMaxSegments(unboundedPlan.SegmentsTotal, db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Load())
 			if neededBytes, deferred := db.vlogGenerationCoalesceDeferredPairBytes(
 				filteredUnbounded.SelectedSegments,
 				rewritePenalties,
-				maxFollowUpCoalesceSegments,
+				unboundedMaxFollowUpCoalesceSegments,
 				db.snapshotVlogGenerationCoalesceRejected(),
 			); deferred {
 				setVlogGenerationCoalesceOutcome(opts, vlogGenerationFollowUpCoalesceBudgetDeferred, neededBytes)

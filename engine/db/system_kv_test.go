@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1288,16 +1289,34 @@ func TestCompactStorage_OfflineOuterLeafSystemRootTrainsLeafDict(t *testing.T) {
 	seedWriter.ridAlloc = newRewriteRIDAllocator(1, nil)
 	d.SetLeafPageLog(seedWriter)
 
-	// Seed enough compressible inline keys to exceed DefaultTrainMinRecords (64)
-	// and DefaultTrainBytes (1 MiB) of outer leaf pages so offline CompactStorage
-	// dictionary training produces and publishes a real outer_leaf dictionary.
+	// Seed records composed from 200 distinct pseudo-random 24-byte phrases
+	// (~4.8 KiB shared vocabulary) so a single 4 KiB leaf page sees only a small
+	// fraction of the vocabulary, giving a cross-page outer_leaf dictionary
+	// decisive real net savings over no-dict ZSTD even with amortized DictStorageBytes.
 	b := d.NewBatch()
-	baseVal := bytes.Repeat([]byte("offline-compact-leaf-dict-training-value|"), 6)
+	rng := rand.New(rand.NewSource(1358))
+	const numPhrases = 200
+	phrases := make([]string, numPhrases)
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+	for pi := 0; pi < numPhrases; pi++ {
+		var p [24]byte
+		for k := range p {
+			p[k] = alphabet[rng.Intn(len(alphabet))]
+		}
+		phrases[pi] = string(p[:])
+	}
 	const seedKeys = 5000
+	var wantVal []byte
 	for i := 0; i < seedKeys; i++ {
 		key := []byte(fmt.Sprintf("offline-compact/key/%06d", i))
-		v := append([]byte(nil), baseVal...)
+		var v []byte
+		for j := 0; j < 10; j++ {
+			v = append(v, phrases[rng.Intn(numPhrases)]...)
+		}
 		binary.LittleEndian.PutUint32(v[len(v)-4:], uint32(i))
+		if i == 300 {
+			wantVal = append([]byte(nil), v...)
+		}
 		if err := b.Set(key, v); err != nil {
 			t.Fatalf("seed Set(%d): %v", i, err)
 		}
@@ -1378,8 +1397,6 @@ func TestCompactStorage_OfflineOuterLeafSystemRootTrainsLeafDict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get(user key): %v", err)
 	}
-	wantVal := append([]byte(nil), baseVal...)
-	binary.LittleEndian.PutUint32(wantVal[len(wantVal)-4:], 300)
 	if !bytes.Equal(got, wantVal) {
 		t.Fatalf("user value mismatch after offline CompactStorage")
 	}
@@ -1407,12 +1424,29 @@ func TestCompactStorage_ExhaustiveReplaceableOwnerOuterLeafSystemRootTrainsLeafD
 	}
 
 	b := d.NewBatch()
-	baseVal := bytes.Repeat([]byte("exhaustive-replaceable-owner-leaf-dict|"), 6)
+	rng := rand.New(rand.NewSource(1491))
+	const numPhrases = 200
+	phrases := make([]string, numPhrases)
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+	for pi := 0; pi < numPhrases; pi++ {
+		var p [24]byte
+		for k := range p {
+			p[k] = alphabet[rng.Intn(len(alphabet))]
+		}
+		phrases[pi] = string(p[:])
+	}
 	const seedKeys = 5000
+	var wantVal []byte
 	for i := 0; i < seedKeys; i++ {
 		key := []byte(fmt.Sprintf("exhaustive-compact/key/%06d", i))
-		v := append([]byte(nil), baseVal...)
+		var v []byte
+		for j := 0; j < 10; j++ {
+			v = append(v, phrases[rng.Intn(numPhrases)]...)
+		}
 		binary.LittleEndian.PutUint32(v[len(v)-4:], uint32(i))
+		if i == 300 {
+			wantVal = append([]byte(nil), v...)
+		}
 		if err := b.Set(key, v); err != nil {
 			t.Fatalf("seed Set(%d): %v", i, err)
 		}
@@ -1567,8 +1601,6 @@ func TestCompactStorage_ExhaustiveReplaceableOwnerOuterLeafSystemRootTrainsLeafD
 	if err != nil {
 		t.Fatalf("Get(seeded key after reopen): %v", err)
 	}
-	wantVal := append([]byte(nil), baseVal...)
-	binary.LittleEndian.PutUint32(wantVal[len(wantVal)-4:], 300)
 	if !bytes.Equal(got, wantVal) {
 		t.Fatalf("seeded value mismatch after exhaustive CompactStorage reopen")
 	}

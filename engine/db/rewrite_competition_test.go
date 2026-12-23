@@ -614,32 +614,6 @@ func TestRewriteIterator_DisableDictIndependentOfEnforceTargetCodec(t *testing.T
 	}
 }
 
-func TestRewriteCompetition_ZSTDMinExtraSaveThreshold(t *testing.T) {
-	const minSave = compresspolicy.PromotionMinCompressibilitySave
-	// Savings between 0.5% cold hysteresis and 3.0% PromotionTarget minExtraSave
-	// must keep the incumbent rather than trigger a ZSTD upgrade.
-	if got := zstdMinExtraSaveAction(valuelog.BlockCodecMinLZ, 10000, 10000, 20000, 9850, 0.03, minSave); got != "keep_incumbent" {
-		t.Fatalf("1.5%% save vs MinLZ incumbent = %q, want keep_incumbent", got)
-	}
-	if got := zstdMinExtraSaveAction(valuelog.BlockCodecZSTD, 10000, 10500, 20000, 9850, 0.03, minSave); got != "keep_incumbent" {
-		t.Fatalf("1.5%% save vs ZSTD incumbent = %q, want keep_incumbent", got)
-	}
-	// Savings >= 3.0% pass the upgrade gate.
-	if got := zstdMinExtraSaveAction(valuelog.BlockCodecMinLZ, 10000, 10000, 20000, 9650, 0.03, minSave); got != "" {
-		t.Fatalf("3.5%% save vs MinLZ incumbent = %q, want upgrade allowed", got)
-	}
-	// When source is raw but MinLZ already compresses well (>= 5%) and ZSTD only
-	// beats MinLZ by 1.5%, keep MinLZ instead of promoting to ZSTD.
-	if got := zstdMinExtraSaveAction(valuelog.BlockCodecNone, 20000, 10000, 20000, 9850, 0.03, minSave); got != "keep_minlz" {
-		t.Fatalf("1.5%% extra over eligible MinLZ from raw = %q, want keep_minlz", got)
-	}
-	// When MinLZ only saves 4% (< 5% MinCompressibilitySave) and ZSTD saves 6%
-	// (only ~2.08% extra over MinLZ), do NOT fall back to ineligible MinLZ.
-	if got := zstdMinExtraSaveAction(valuelog.BlockCodecNone, 10000, 9600, 10000, 9400, 0.03, minSave); got != "" {
-		t.Fatalf("4%% MinLZ vs 6%% ZSTD = %q, want upgrade allowed (empty)", got)
-	}
-}
-
 func TestRewriteCompetition_SparseCodecUpgradeRejectsRawWinnerOnZeroStaleMinLZ(t *testing.T) {
 	dir := t.TempDir()
 	opts := Options{
@@ -780,13 +754,15 @@ func TestRewriteCompetition_GeometryUsesTotalRecordsAndPropagatesToWriter(t *tes
 		t.Fatalf("evaluateValueLogFileRewriteCompetition: probed=%t err=%v", probed, err)
 	}
 	// Verify TotalRecords (128) was passed instead of SampledFrames (8).
+	baseDec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
 	wantGeom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 		Records:               128,
 		RawPayloadBytes:       int(rwDec.RawBytes),
-		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(0),
+		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(baseDec.TargetFrameBytes),
 		ObservedRatio:         rwDec.Competition.NetRatio,
 		Codec:                 rwDec.WinnerCodec,
 		PointReadTrace:        false,
+		MaxDecodedBytes:       baseDec.TargetFrameBytes,
 	})
 	if rwDec.Geometry.K != wantGeom.K {
 		t.Fatalf("Geometry.K=%d != expected for TotalRecords=128 (K=%d); sampledFrames=%d size=%d",

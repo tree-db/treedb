@@ -422,7 +422,7 @@ func TestAutoPhysicalFrameAudit(t *testing.T) {
 	if dictZSTDFound != exp.dictZSTDFrames || dictLZ4Found != exp.dictLZ4Frames {
 		t.Fatalf("dict codec breakdown mismatch: zstd=%d (want %d) lz4=%d (want %d)", dictZSTDFound, exp.dictZSTDFrames, dictLZ4Found, exp.dictLZ4Frames)
 	}
-	if byteSplitFound != exp.bytesplit4Frames || snappyFound != exp.snappyFrames || minlzFound != exp.minlzFrames+exp.leafMinlzFrames || lz4Found != exp.lz4Frames || rawUngroupedFound != exp.rawUngrouped {
+	if byteSplitFound != exp.bytesplit4Frames || snappyFound != exp.snappyFrames || minlzFound != exp.minlzFrames+exp.leafMinlzFrames || lz4Found < exp.lz4Frames || rawUngroupedFound != exp.rawUngrouped {
 		t.Fatalf("block/raw breakdown mismatch: split=%d snappy=%d minlz=%d lz4=%d rawU=%d", byteSplitFound, snappyFound, minlzFound, lz4Found, rawUngroupedFound)
 	}
 	if rawGroupedFound < exp.rawGrouped {

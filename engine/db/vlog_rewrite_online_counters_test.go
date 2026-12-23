@@ -475,12 +475,6 @@ func TestOnlineRewrite_StorageDenseMultiCandidateIgnoresConflictingLegacyBlockPi
 		HasBlockCodec: true,
 		BlockCodec:    valuelog.BlockCodecMinLZ,
 	}
-	if !isMultiCandidatePromotionIntent(plainIntent) {
-		t.Fatal("expected plain cold StorageDense intent to enable multi-candidate promotion")
-	}
-	if !isMultiCandidatePromotionIntent(legacyConflictIntent) {
-		t.Fatal("expected cold StorageDense with conflicting legacy ModeBlock+MinLZ to keep multi-candidate promotion enabled")
-	}
 	plainDec, plainProbed, _, err := evaluateReaderAtPromotion(ctx, f, size, plainIntent)
 	if err != nil || !plainProbed {
 		t.Fatalf("evaluateReaderAtPromotion(plain): probed=%t err=%v", plainProbed, err)

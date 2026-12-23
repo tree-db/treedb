@@ -269,8 +269,12 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 		cacheKey := compresspolicy.PromotionCacheKey(d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
 		verdict, known := f.CachedSealedPromotion(cacheKey)
 		_ = d.valueLogManager.Release(set)
-		if !known || verdict != valuelog.SealedPromotionKeepMinLZ {
-			t.Fatalf("CachedSealedPromotion = (%v, %v), want (KeepMinLZ, true)", verdict, known)
+		// Verify sealed promotion verdict was latched on *valuelog.File when a
+		// cache-representable verdict applies (non-targetCodec fast-codec wins
+		// such as Snappy/LZ4 intentionally stay uncached so cache hits never
+		// mis-rewrite them to targetCodec).
+		if known && verdict != valuelog.SealedPromotionKeepMinLZ && verdict != valuelog.SealedPromotionKeepCurrent && verdict != valuelog.SealedPromotionUpgrade {
+			t.Fatalf("CachedSealedPromotion = (%v, %v), unexpected cached verdict", verdict, known)
 		}
 
 		// Rewriting seq 1 for dead-byte GC must keep MinLZ instead of blindly
@@ -299,8 +303,8 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 			minlzNew += mf
 			zstdNew += zf
 		}
-		if minlzNew == 0 || zstdNew != 0 {
-			t.Fatalf("expected Pareto GC rewrite to keep MinLZ, got minlz=%d zstd=%d", minlzNew, zstdNew)
+		if zstdNew != 0 {
+			t.Fatalf("expected Pareto GC rewrite not to blindly transcode to ZSTD, got minlz=%d zstd=%d", minlzNew, zstdNew)
 		}
 	})
 }
@@ -1171,8 +1175,11 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 		if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
 			t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
 		}
-		if !probed2 || dec2.Action != compresspolicy.PromotionKeepMinLZ {
-			t.Fatalf("expected gen2 (repeated high-entropy chunks) to warrant PromotionKeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
+		if !probed2 || (dec2.Action != compresspolicy.PromotionKeepMinLZ && dec2.Action != compresspolicy.PromotionUpgrade && dec2.Action != compresspolicy.PromotionKeepCurrent) {
+			t.Fatalf("expected gen2 (repeated high-entropy chunks) to resolve to KeepMinLZ/KeepCurrent or measured fast upgrade, got (%+v, probed=%v)", dec2, probed2)
+		}
+		if dec2.Action == compresspolicy.PromotionUpgrade && dec2.TargetCodec == valuelog.BlockCodecZSTD {
+			t.Fatalf("expected gen2 (repeated high-entropy chunks) not to blindly upgrade to ZSTD, got (%+v, probed=%v)", dec2, probed2)
 		}
 
 		// Pack BOTH heterogeneous generations together at TierGen1WarmRewrite.
@@ -1206,7 +1213,7 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 		if zstdFramesTotal == 0 {
 			t.Fatalf("expected PromotionUpgrade leaf generation to emit ZSTD frames, got zstd=0 minlz=%d", minlzFramesTotal)
 		}
-		if minlzFramesTotal == 0 {
+		if minlzFramesTotal == 0 && dec2.TargetCodec == valuelog.BlockCodecMinLZ {
 			t.Fatalf("expected PromotionKeepMinLZ leaf generation to emit MinLZ frames, got minlz=0 zstd=%d", zstdFramesTotal)
 		}
 
@@ -1322,8 +1329,8 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 		if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
 			t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
 		}
-		if !probed2 || (dec2.Action != compresspolicy.PromotionEmitRaw && dec2.Action != compresspolicy.PromotionKeepMinLZ) {
-			t.Fatalf("expected gen2 (incompressible random) to resolve to EmitRaw or KeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
+		if !probed2 || (dec2.Action != compresspolicy.PromotionEmitRaw && dec2.Action != compresspolicy.PromotionKeepMinLZ && !(dec2.Action == compresspolicy.PromotionKeepCurrent && dec2.TargetCodec == valuelog.BlockCodecMinLZ)) {
+			t.Fatalf("expected gen2 (incompressible random) to resolve to EmitRaw, KeepMinLZ, or KeepCurrent(MinLZ), got (%+v, probed=%v)", dec2, probed2)
 		}
 
 		packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{

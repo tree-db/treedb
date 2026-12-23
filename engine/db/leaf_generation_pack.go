@@ -204,13 +204,20 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 		}
 	case compresspolicy.PromotionKeepCurrent:
 		out := base
-		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal &&
-			compresspolicy.IsZSTDCodec(promo.TargetCodec) &&
-			!base.forbidZSTD {
-			out.blockCompression = true
-			out.codec = promo.TargetCodec
-			if promo.TargetZSTDLevel > out.zstdLevel {
-				out.zstdLevel = promo.TargetZSTDLevel
+		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal ||
+			promo.SkipReason == compresspolicy.PromotionSkipParetoOptimal {
+			if compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+				if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && !base.forbidZSTD {
+					out.blockCompression = true
+					out.codec = promo.TargetCodec
+					if promo.TargetZSTDLevel > out.zstdLevel {
+						out.zstdLevel = promo.TargetZSTDLevel
+					}
+				}
+			} else if promo.TargetCodec != valuelog.BlockCodecNone {
+				out.blockCompression = true
+				out.codec = promo.TargetCodec
+				out.zstdLevel = compresspolicy.ZSTDLevelFastest
 			}
 		}
 		return out
@@ -399,7 +406,7 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	enforceLeafCap := isLeafPackFastAutoIntent(packIntent)
 	if requestedK > 0 {
 		k := normalizeLeafGenerationPackLeafFrameK(requestedK)
-		if packIntent.Goal == compresspolicy.GoalReadLatency && packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
+		if packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
 			k = packDec.MaxFrameK
 		}
 		return k
@@ -412,28 +419,21 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 		records = int(sourceBytesLive / int64(page.PageSize))
 	}
 	if records <= 0 {
-		if enforceLeafCap && packDec.MaxFrameK > 0 {
+		if packDec.MaxFrameK > 0 {
 			return packDec.MaxFrameK
 		}
 		return normalizeLeafGenerationPackLeafFrameK(0)
 	}
 	rawBytes := records * page.PageSize
-	ratio := 0.65
-	switch defaultProf.codec {
-	case valuelog.BlockCodecMinLZ:
-		ratio = 0.72
-	case valuelog.BlockCodecLZ4:
-		ratio = 0.74
-	}
-	maxDecodedBytes := 0
-	if enforceLeafCap && packDec.TargetFrameBytes > 0 {
-		maxDecodedBytes = packDec.TargetFrameBytes
-	}
+	maxDecodedBytes := packDec.TargetFrameBytes
+	// ObservedRatio uses a neutral unprobed fallback default (0.70) until the
+	// caller passes a measured segment ratio so ChooseFrameGeometry does not
+	// treat unknown (0 -> 1.0) as incompressible K=1.
 	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 		Records:               records,
 		RawPayloadBytes:       rawBytes,
 		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(packDec.TargetFrameBytes),
-		ObservedRatio:         ratio,
+		ObservedRatio:         0.70,
 		Codec:                 defaultProf.codec,
 		PointReadTrace:        packIntent.Goal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead || enforceLeafCap,
 		MaxDecodedBytes:       maxDecodedBytes,
@@ -446,16 +446,12 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
 	}
-	if enforceLeafCap {
-		if packDec.TargetFrameBytes > 0 {
-			if rawCap := packDec.TargetFrameBytes / page.PageSize; rawCap >= 1 && k > rawCap {
-				k = rawCap
-			}
+	if packDec.TargetFrameBytes > 0 && (enforceLeafCap || packIntent.Goal == compresspolicy.GoalReadLatency) {
+		if rawCap := packDec.TargetFrameBytes / page.PageSize; rawCap >= 1 && k > rawCap {
+			k = rawCap
 		}
-		if packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
-			k = packDec.MaxFrameK
-		}
-	} else if packDec.MaxFrameK > 0 && (packIntent.Goal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead) && k > packDec.MaxFrameK {
+	}
+	if packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
 		k = packDec.MaxFrameK
 	}
 	return k
@@ -1004,10 +1000,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
 		writer.leafBlockZSTDLevel = blockZSTDLevel
-		if db.valueLogCompressionGoal == CompressionGoalReadLatency || (opts.LeafFrameK <= 0 && isLeafPackFastAutoIntent(packIntent)) {
-			writer.blockBatchMaxKLimit = packDec.MaxFrameK
-			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
-		}
+		writer.blockBatchMaxKLimit = packDec.MaxFrameK
+		writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
 		if leafDictID != 0 && len(leafDictBytes) > 0 {
 			writer.SetLeafDictMode(leafDictID, leafDictBytes, leafDictUseRawPages)
 		}

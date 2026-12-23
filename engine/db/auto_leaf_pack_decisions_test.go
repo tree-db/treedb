@@ -775,4 +775,50 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 			t.Fatalf("expected dict_zstd, got %q", got)
 		}
 	})
+
+	t.Run("keep_current_preserves_fast_incumbent_codecs", func(t *testing.T) {
+		base := leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecZSTD,
+			zstdLevel:        compresspolicy.ZSTDLevelDefault,
+			allowDict:        true,
+		}
+		for _, codec := range []valuelog.BlockCodec{
+			valuelog.BlockCodecMinLZ,
+			valuelog.BlockCodecLZ4,
+			valuelog.BlockCodecSnappy,
+		} {
+			for _, reason := range []compresspolicy.PromotionSkipReason{
+				compresspolicy.PromotionSkipAlreadyOptimal,
+				compresspolicy.PromotionSkipParetoOptimal,
+			} {
+				got := resolveLeafPackEncodingProfile(base, compresspolicy.PromotionDecision{
+					Action:      compresspolicy.PromotionKeepCurrent,
+					SkipReason:  reason,
+					TargetCodec: codec,
+				}, true)
+				if !got.blockCompression || got.codec != codec || got.zstdLevel != compresspolicy.ZSTDLevelFastest {
+					t.Fatalf("codec=%v reason=%v: expected fast incumbent preserved, got %+v", codec, reason, got)
+				}
+				w := &rewriteWriter{}
+				applyPromotionDecisionToRewriteWriter(w, compresspolicy.Decision{}, compresspolicy.PromotionDecision{
+					Action:      compresspolicy.PromotionKeepCurrent,
+					SkipReason:  reason,
+					TargetCodec: codec,
+				}, true, true)
+				if !w.leafBlockCompression || w.leafBlockCodec != codec {
+					t.Fatalf("codec=%v reason=%v: writer expected fast incumbent preserved, got comp=%v codec=%v", codec, reason, w.leafBlockCompression, w.leafBlockCodec)
+				}
+			}
+		}
+		// Mixed-raw (BlockCodecNone) KeepCurrent stays on base profile.
+		keptBase := resolveLeafPackEncodingProfile(base, compresspolicy.PromotionDecision{
+			Action:      compresspolicy.PromotionKeepCurrent,
+			SkipReason:  compresspolicy.PromotionSkipAlreadyOptimal,
+			TargetCodec: valuelog.BlockCodecNone,
+		}, true)
+		if keptBase != base {
+			t.Fatalf("expected BlockCodecNone KeepCurrent to keep base %+v, got %+v", base, keptBase)
+		}
+	})
 }

@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -82,6 +83,12 @@ func TestLeafManifestRevisionGC_DoesNotBlockReadersOrWriteMuDuringSync(t *testin
 
 	enteredSync := make(chan struct{})
 	releaseSync := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHook := func() {
+		releaseOnce.Do(func() {
+			close(releaseSync)
+		})
+	}
 	var blockedOnce atomic.Bool
 	restore := durabilitycut.Install(func(e durabilitycut.Event) error {
 		if e.Point == durabilitycut.BeforeDeletionDirectorySync && blockedOnce.CompareAndSwap(false, true) {
@@ -91,6 +98,7 @@ func TestLeafManifestRevisionGC_DoesNotBlockReadersOrWriteMuDuringSync(t *testin
 		return nil
 	})
 	defer restore()
+	defer releaseHook()
 
 	gcErrCh := make(chan error, 1)
 	go func() {
@@ -124,8 +132,12 @@ func TestLeafManifestRevisionGC_DoesNotBlockReadersOrWriteMuDuringSync(t *testin
 					}
 					got, err := snap.Get(key)
 					_ = snap.Close()
-					if err != nil || string(got) != string(val) {
+					if err != nil {
 						errCh <- err
+						return
+					}
+					if string(got) != string(val) {
+						errCh <- fmt.Errorf("snap.Get(%q)=%q, want %q", key, got, val)
 						return
 					}
 				}
@@ -145,27 +157,27 @@ func TestLeafManifestRevisionGC_DoesNotBlockReadersOrWriteMuDuringSync(t *testin
 	select {
 	case err := <-readersDone:
 		if err != nil {
-			close(releaseSync)
+			releaseHook()
 			t.Fatalf("concurrent AcquireSnapshot reader failed during SyncDirectory: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		close(releaseSync)
+		releaseHook()
 		t.Fatal("concurrent AcquireSnapshot readers were blocked during BeforeDeletionDirectorySync")
 	}
 
 	if !database.rootReuseMu.TryRLock() {
-		close(releaseSync)
+		releaseHook()
 		t.Fatal("rootReuseMu remained write-locked during BeforeDeletionDirectorySync")
 	}
 	database.rootReuseMu.RUnlock()
 
 	if !database.writeMu.TryLock() {
-		close(releaseSync)
+		releaseHook()
 		t.Fatal("writeMu remained locked during BeforeDeletionDirectorySync")
 	}
 	database.writeMu.Unlock()
 
-	close(releaseSync)
+	releaseHook()
 
 	if err := <-gcErrCh; err != nil {
 		t.Fatalf("gcLeafManifestRevisions: %v", err)

@@ -1308,6 +1308,10 @@ func reconcileLeafGenerationManifestWithDir(leafDir string, manifest *leafGenera
 }
 
 func reconcileLeafGenerationManifestWithFiles(manifest *leafGenerationManifest, files []leafGenerationBootstrapFile, commitSeq uint64) (*leafGenerationManifest, bool, error) {
+	return reconcileLeafGenerationManifestWithFilesOptions(manifest, files, commitSeq, false)
+}
+
+func reconcileLeafGenerationManifestWithFilesOptions(manifest *leafGenerationManifest, files []leafGenerationBootstrapFile, commitSeq uint64, cogroupSameCommit bool) (*leafGenerationManifest, bool, error) {
 	if manifest == nil {
 		return nil, false, nil
 	}
@@ -1351,10 +1355,12 @@ func reconcileLeafGenerationManifestWithFiles(manifest *leafGenerationManifest, 
 		changed := false
 		var err error
 		if file.seq > currentSeq {
-			// Recovery walks unknown on-disk tail files with a single reopen
-			// commitSeq, which is not a shared live flush epoch; keep one
-			// generation per recovered file matching bootstrapLeafGenerationManifestFromFiles.
-			changed, err = reconciled.registerCurrentGenerationFileIDWithOptions(file.rawFileID, commitSeq, false)
+			// Reopen recovery walks unknown on-disk tail files with a single
+			// commitSeq that is not a shared live flush epoch, so keep one
+			// generation per recovered file matching
+			// bootstrapLeafGenerationManifestFromFiles. Live handoff passes
+			// cogroupSameCommit=true to keep same-epoch successors grouped.
+			changed, err = reconciled.registerCurrentGenerationFileIDWithOptions(file.rawFileID, commitSeq, cogroupSameCommit)
 			if err == nil && file.seq > currentSeq {
 				currentSeq = file.seq
 			}
@@ -1544,6 +1550,11 @@ func (db *DB) reconcileLeafGenerationManifestWithDirInPlace(commitSeq uint64) (b
 
 // The caller holds writeMu and durablePublishMu through the operational update.
 func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bool, error) {
+	return db.reconcileLeafGenerationManifestWithDirLockedOptions(commitSeq, false)
+}
+
+// The caller holds writeMu and durablePublishMu through the operational update.
+func (db *DB) reconcileLeafGenerationManifestWithDirLockedOptions(commitSeq uint64, cogroupSameCommit bool) (bool, error) {
 	if db == nil || db.readOnly {
 		return false, nil
 	}
@@ -1565,7 +1576,7 @@ func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bo
 		return false, err
 	}
 	files = filterUnpublishedLeafGenerationBootstrapFiles(appendRemoteLeafGenerationBootstrapFiles(files, db.valueLogManager), db.valueLogManager)
-	reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(baseManifest, files, commitSeq)
+	reconciled, changed, err := reconcileLeafGenerationManifestWithFilesOptions(baseManifest, files, commitSeq, cogroupSameCommit)
 	if err != nil || !changed {
 		return false, err
 	}

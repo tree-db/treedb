@@ -518,11 +518,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		unionFields      []TypedStorageField
 		finalFromPre     []int
 		finalFromPayload []int
+		origPreColCount  int
+		rlsPreBindings   []projectedRLSBinding
 	)
 	if hasAnyPreFilter {
 		preNames = make([]string, len(opts.PreFilterColumns))
 		preFields = make([]TypedStorageField, len(opts.PreFilterColumns))
-		preIdxByName := make(map[string]int, len(opts.PreFilterColumns))
+		preIdxByName := make(map[string]int, len(opts.PreFilterColumns)+len(rlsBindings))
 		unionSeen := make(map[string]struct{}, len(opts.PreFilterColumns)+len(resolvedNames))
 		for i, name := range opts.PreFilterColumns {
 			f, ok := fieldByName[name]
@@ -545,6 +547,30 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				unionSeen[colName] = struct{}{}
 				unionNames = append(unionNames, colName)
 				unionFields = append(unionFields, f)
+			}
+		}
+		origPreColCount = len(preNames)
+		if rlsEnforcePushdown && len(rlsBindings) > 0 {
+			rlsPreBindings = make([]projectedRLSBinding, len(rlsBindings))
+			for i, b := range rlsBindings {
+				colName := resolvedNames[b.colIdx]
+				pi, ok := preIdxByName[colName]
+				if !ok {
+					pi = len(preNames)
+					preNames = append(preNames, colName)
+					preFields = append(preFields, resolvedFields[b.colIdx])
+					preIdxByName[colName] = pi
+					if _, exists := unionSeen[colName]; !exists {
+						unionSeen[colName] = struct{}{}
+						unionNames = append(unionNames, colName)
+						unionFields = append(unionFields, resolvedFields[b.colIdx])
+					}
+				}
+				rlsPreBindings[i] = projectedRLSBinding{
+					pred:    b.pred,
+					colIdx:  pi,
+					zoneIdx: b.zoneIdx,
+				}
 			}
 		}
 		finalFromPre = make([]int, len(resolvedNames))
@@ -645,46 +671,29 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	if rlsEnforcePushdown && len(rlsBindings) > 0 {
-		origFn := fn
-		workerRLSVis := make([][]bool, workers)
-		fn = func(workerID int, batch *ProjectedColumnBatch) error {
-			if batch == nil || batch.Rows == 0 {
-				return nil
-			}
+		applyRLSMask := func(workerID int, batch *ProjectedColumnBatch, bindings []projectedRLSBinding, visBufs [][]bool) (origCols []ProjectedColumnSlice, origVis []bool, restoreVis bool, kept int, err error) {
+			origCols = batch.Columns
+			origVis = batch.Visible
 			allAlwaysTrue := true
-			for i := range rlsBindings {
-				if !batch.IsZonePredicateAlwaysTrue(rlsBindings[i].zoneIdx) {
+			for i := range bindings {
+				if !batch.IsZonePredicateAlwaysTrue(bindings[i].zoneIdx) {
 					allAlwaysTrue = false
 					break
 				}
 			}
-			origCols := batch.Columns
-			origVis := batch.Visible
-			trimCols := origColCount < len(origCols)
-			if trimCols {
-				batch.Columns = origCols[:origColCount]
-			}
 			if allAlwaysTrue {
-				err := origFn(workerID, batch)
-				if trimCols {
-					batch.Columns = origCols
-				}
-				return err
+				return origCols, origVis, false, batch.Rows, nil
 			}
-			if workerID < 0 || workerID >= len(workerRLSVis) {
-				if trimCols {
-					batch.Columns = origCols
-				}
-				return fmt.Errorf("%w: invalid RLS workerID=%d", ErrColumnQueryPlanUnsupported, workerID)
+			if workerID < 0 || workerID >= len(visBufs) {
+				return origCols, origVis, false, 0, fmt.Errorf("%w: invalid RLS workerID=%d", ErrColumnQueryPlanUnsupported, workerID)
 			}
-			vis := workerRLSVis[workerID]
+			vis := visBufs[workerID]
 			if cap(vis) < batch.Rows {
 				vis = make([]bool, batch.Rows)
-				workerRLSVis[workerID] = vis
+				visBufs[workerID] = vis
 			} else {
 				vis = vis[:batch.Rows]
 			}
-			kept := 0
 			anyFiltered := false
 			for r := 0; r < batch.Rows; r++ {
 				if origVis != nil && !origVis[r] {
@@ -692,8 +701,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					continue
 				}
 				allowed := true
-				for i := range rlsBindings {
-					b := &rlsBindings[i]
+				for i := range bindings {
+					b := &bindings[i]
 					if batch.IsZonePredicateAlwaysTrue(b.zoneIdx) {
 						continue
 					}
@@ -709,21 +718,96 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					anyFiltered = true
 				}
 			}
-			if kept == 0 {
-				if trimCols {
-					batch.Columns = origCols
-				}
+			if kept > 0 && anyFiltered {
+				batch.Visible = vis
+				restoreVis = true
+			}
+			return origCols, origVis, restoreVis, kept, nil
+		}
+
+		origFn := fn
+		workerRLSVis := make([][]bool, workers)
+		fn = func(workerID int, batch *ProjectedColumnBatch) error {
+			if batch == nil || batch.Rows == 0 {
 				return nil
 			}
-			if anyFiltered {
-				batch.Visible = vis
+			origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsBindings, workerRLSVis)
+			if err != nil {
+				return err
 			}
-			err := origFn(workerID, batch)
-			batch.Visible = origVis
+			if kept == 0 {
+				return nil
+			}
+			trimCols := origColCount < len(origCols)
+			if trimCols {
+				batch.Columns = origCols[:origColCount]
+			}
+			err = origFn(workerID, batch)
+			if restoreVis {
+				batch.Visible = origVis
+			}
 			if trimCols {
 				batch.Columns = origCols
 			}
 			return err
+		}
+
+		if hasPreFilter && len(rlsPreBindings) > 0 {
+			origPreFilter := opts.PreFilter
+			workerRLSPreVis := make([][]bool, workers)
+			opts.PreFilter = func(workerID int, batch *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+				if batch == nil || batch.Rows == 0 {
+					return false, nil
+				}
+				origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsPreBindings, workerRLSPreVis)
+				if err != nil {
+					return false, err
+				}
+				if kept == 0 {
+					return false, nil
+				}
+				trimCols := origPreColCount < len(origCols)
+				if trimCols {
+					batch.Columns = origCols[:origPreColCount]
+				}
+				keep, err := origPreFilter(workerID, batch, keepGranules)
+				if restoreVis {
+					batch.Visible = origVis
+				}
+				if trimCols {
+					batch.Columns = origCols
+				}
+				return keep, err
+			}
+		}
+
+		if hasPreFilterGranule && len(rlsPreBindings) > 0 {
+			origPreFilterGranule := opts.PreFilterGranule
+			workerRLSPreVis := make([][]bool, workers)
+			opts.PreFilterGranule = func(workerID int, batch *ProjectedColumnBatch) (bool, error) {
+				if batch == nil || batch.Rows == 0 {
+					return false, nil
+				}
+				origCols, origVis, restoreVis, kept, err := applyRLSMask(workerID, batch, rlsPreBindings, workerRLSPreVis)
+				if err != nil {
+					return false, err
+				}
+				if kept == 0 {
+					return false, nil
+				}
+				trimCols := origPreColCount < len(origCols)
+				if trimCols {
+					batch.Columns = origCols[:origPreColCount]
+				}
+				keep, err := origPreFilterGranule(workerID, batch)
+				if restoreVis {
+					batch.Visible = origVis
+				}
+				if trimCols {
+					batch.Columns = origCols
+				}
+				return keep, err
+			}
 		}
 	}
 

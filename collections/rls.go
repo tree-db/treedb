@@ -180,8 +180,15 @@ type RLSPolicy struct {
 	// the read fail-closed with ErrRLSDenied. Ignored when ReadPredicate != nil.
 	ReadFilter    func(p Principal) ([]RLSPredicate, bool)
 	ReadPredicate func(ctx context.Context, p Principal, doc []byte) (bool, error)
-	WriteCheck    func(ctx context.Context, p Principal, doc []byte) error
-	FailClosed    bool
+	// WriteCheck validates new or replacement documents before insert, update,
+	// or replace commits. It is not invoked on existing preimage documents.
+	WriteCheck func(ctx context.Context, p Principal, doc []byte) error
+	// WritePreimageCheck optionally authorizes mutation of an existing stored
+	// document (Replace, Update, Delete, DeleteBatch) after ReadPredicate has
+	// succeeded. When nil and WriteCheck is nil, the default ownership check
+	// requires the existing document's tenant field to match p.TenantID.
+	WritePreimageCheck func(ctx context.Context, p Principal, doc []byte) error
+	FailClosed         bool
 }
 
 // RLSResolvedRead holds the canonical fail-closed RLS read decision for one call.
@@ -757,10 +764,19 @@ func (c *Collection) checkRLSMutatePreimageWithMaterializer(
 	// Independently enforce mutation authorization on the existing document so
 	// read-only TenantIDs memberships can never authorize deleting or moving a
 	// row owned by another tenant into the caller's writable TenantID.
-	if err := c.checkRLSWriteWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch); err != nil {
-		return err
+	// Preserve replacement-only semantics for existing custom WriteCheck hooks;
+	// custom policies that want preimage checks opt in via WritePreimageCheck.
+	if policy.WritePreimageCheck != nil {
+		evalDoc, _, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+		if err != nil {
+			return err
+		}
+		return policy.WritePreimageCheck(ctx, p, evalDoc)
 	}
-	return nil
+	if policy.WriteCheck != nil {
+		return nil
+	}
+	return c.checkRLSWriteWithMaterializer(ctx, p, policy, format, doc, mat, jsonScratch)
 }
 
 // CheckRLSWrite evaluates the RLS write policy against doc for principal p.

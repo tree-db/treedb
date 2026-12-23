@@ -586,3 +586,74 @@ func TestQueryRLS_CustomReadPredicateSharedDocument(t *testing.T) {
 		t.Fatalf("Execute(A) got IDs=%v, want {a1, b_shared}", gotIDs)
 	}
 }
+
+func TestQueryRLS_MetadataFieldPolicyUsesCanonicalDocumentCheck(t *testing.T) {
+	_, mgr := openQueryRLSTestDB(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "q_rls_meta_id",
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("q_rls_meta_id")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Storage key "tenant-a" holds a document whose body "_id" is "tenant-b",
+	// and storage key "other" holds a document whose body "_id" is "tenant-a".
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("tenant-a"), []byte("other")},
+		[][]byte{
+			[]byte(`{"_id":"tenant-b","title":"spoofed-key"}`),
+			[]byte(`{"_id":"tenant-a","title":"real-owner"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	col.SetRLSPolicy(collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "_id",
+	})
+	ctxA := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"})
+	plan, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "q_rls_meta_id",
+		PostProject:    []NamedExpr{{Name: "title", Expr: Field("title")}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	res, err := plan.Execute(ctxA)
+	if err != nil {
+		t.Fatalf("Execute(A): %v", err)
+	}
+	if len(res.Rows) != 1 || string(res.Rows[0].ID) != "other" {
+		t.Fatalf("Execute(A) got=%+v, want only storage key 'other' (body _id='tenant-a')", res.Rows)
+	}
+
+	// Mixed policy where predicate #1 is lowerable (tenant_id='tenant-a') and
+	// predicate #2 is non-lowerable (_id='other') must discard the partial
+	// filter and enforce the canonical document check cleanly.
+	col.SetRLSPolicy(collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ collections.Principal) ([]collections.RLSPredicate, bool) {
+			return []collections.RLSPredicate{
+				{Field: "_id", Op: collections.RLSPredicateEq, StrVal: "tenant-a"},
+			}, true
+		},
+	})
+	plan2, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "q_rls_meta_id",
+		PostProject:    []NamedExpr{{Name: "title", Expr: Field("title")}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile plan2: %v", err)
+	}
+	res2, err := plan2.Execute(ctxA)
+	if err != nil {
+		t.Fatalf("Execute(A) plan2: %v", err)
+	}
+	if len(res2.Rows) != 0 {
+		t.Fatalf("Execute(A) plan2 got=%+v, want 0 rows (no doc has tenant_id='tenant-a' AND body _id='tenant-a')", res2.Rows)
+	}
+}

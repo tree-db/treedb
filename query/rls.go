@@ -30,8 +30,11 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 		for _, rp := range rlsRes.Predicates {
 			rlsExpr := rlsPredicateToQueryExpr(rp)
 			if rlsExpr == nil {
-				// Defensive fail-closed fallback if a declarative op cannot be
-				// represented in the query AST.
+				// Defensive fail-closed fallback if any declarative predicate
+				// cannot be lowered with identical document semantics: discard
+				// any partially lowered policy filter and evaluate the full
+				// canonical document RLS check on every row.
+				boundPlan.Filter = cp.plan.Filter
 				readCheck = func(doc []byte) (bool, error) {
 					return cp.col.CheckRLSRead(ctx, rlsRes.Principal, rlsRes.Policy, doc)
 				}
@@ -53,7 +56,11 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 }
 
 func rlsPredicateToQueryExpr(rp collections.RLSPredicate) *Expr {
-	if rp.Field == "" {
+	if rp.Field == "" || isMetadataField(rp.Field) {
+		// Document RLS always reads policy fields from the stored document
+		// body, whereas query metadata fields (e.g., _id, _score, _doc) can
+		// resolve to storage keys or synthetic metadata. Fall back to the
+		// canonical document RLS check when a policy targets one.
 		return nil
 	}
 	if rp.IsInt64 {

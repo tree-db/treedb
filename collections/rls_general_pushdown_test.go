@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
@@ -213,5 +214,158 @@ func TestRLS_MultiOrgReadOnlyCannotMutate(t *testing.T) {
 		return []byte(`{"tenant_id":"t1","v":99}`), true, nil
 	}); !errors.Is(err, ErrRLSDenied) {
 		t.Fatalf("UpdateContext(move t2->t1) err=%v, want ErrRLSDenied", err)
+	}
+}
+
+func TestRLS_PreFilterCallbacksReceiveMaskedVisibilityAndTrimmedColumns(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_prefilter_mask", `, "options": {
+		"column_sidecars": {
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "region", "path": "region", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("b1"), []byte("a2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","region":"us","amount":10}`),
+			[]byte(`{"tenant_id":"t2","region":"us","amount":999}`),
+			[]byte(`{"tenant_id":"t1","region":"eu","amount":20}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+
+	checkVisibleAmounts := func(label string, b *ProjectedColumnBatch) {
+		t.Helper()
+		if len(b.Columns) != 1 {
+			t.Fatalf("%s: got %d columns, want 1 (policy column must not leak)", label, len(b.Columns))
+		}
+		for r := 0; r < b.Rows; r++ {
+			if b.Visible != nil && !b.Visible[r] {
+				continue
+			}
+			if b.Columns[0].Int64s[r] == 999 {
+				t.Fatalf("%s: leaked unauthorized tenant row amount=999 at row=%d", label, r)
+			}
+		}
+	}
+
+	var preFilterSum int64
+	if _, err := col.ScanProjectedColumnsParallel(ctxT1, []string{"amount"}, ColumnarBatchScanOptions{
+		EnforceRLS:       true,
+		PreFilterColumns: []string{"amount"},
+		PreFilter: func(_ int, b *ProjectedColumnBatch, _ []bool) (bool, error) {
+			checkVisibleAmounts("PreFilter", b)
+			return true, nil
+		},
+	}, func(_ int, b *ProjectedColumnBatch) error {
+		for r := 0; r < b.Rows; r++ {
+			if b.Visible != nil && !b.Visible[r] {
+				continue
+			}
+			preFilterSum += b.Columns[0].Int64s[r]
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("PreFilter scan: %v", err)
+	}
+	if preFilterSum != 30 {
+		t.Fatalf("PreFilter sum=%d, want 30", preFilterSum)
+	}
+
+	var granuleSum int64
+	if _, err := col.ScanProjectedColumnsParallel(ctxT1, []string{"amount"}, ColumnarBatchScanOptions{
+		EnforceRLS:       true,
+		PreFilterColumns: []string{"amount"},
+		PreFilterGranule: func(_ int, b *ProjectedColumnBatch) (bool, error) {
+			checkVisibleAmounts("PreFilterGranule", b)
+			return true, nil
+		},
+	}, func(_ int, b *ProjectedColumnBatch) error {
+		for r := 0; r < b.Rows; r++ {
+			if b.Visible != nil && !b.Visible[r] {
+				continue
+			}
+			granuleSum += b.Columns[0].Int64s[r]
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("PreFilterGranule scan: %v", err)
+	}
+	if granuleSum != 30 {
+		t.Fatalf("PreFilterGranule sum=%d, want 30", granuleSum)
+	}
+}
+
+func TestRLS_CustomWriteCheckReplacementOnlyAndWritePreimageCheck(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_write_preimage_hook", "")
+	if _, err := col.Insert([]byte("legacy"), []byte(`{"tenant_id":"t1","status":"invalid_legacy"}`)); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	writeCheckCalls := 0
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		WriteCheck: func(_ context.Context, p Principal, doc []byte) error {
+			writeCheckCalls++
+			if !strings.Contains(string(doc), `"status":"valid"`) {
+				return ErrRLSDenied
+			}
+			tenant, ok := extractRLSTenantValue(doc, DocumentFormatJSON, "tenant_id")
+			if !ok || tenant != p.TenantID {
+				return ErrRLSDenied
+			}
+			return nil
+		},
+	})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+
+	// Repairing a legacy row that fails WriteCheck must succeed because
+	// WriteCheck validates replacements only (not preimages).
+	if matched, err := col.ReplaceContext(ctxT1, []byte("legacy"), []byte(`{"tenant_id":"t1","status":"valid"}`)); err != nil || !matched {
+		t.Fatalf("ReplaceContext repair legacy: matched=%v err=%v", matched, err)
+	}
+	if writeCheckCalls != 1 {
+		t.Fatalf("WriteCheck called %d times on ReplaceContext, want 1 (replacement only)", writeCheckCalls)
+	}
+
+	// No-op update and delete must NOT invoke custom WriteCheck.
+	if _, _, err := col.UpdateContext(ctxT1, []byte("legacy"), func(cur []byte) ([]byte, bool, error) {
+		return cur, false, nil
+	}); err != nil {
+		t.Fatalf("UpdateContext no-op: %v", err)
+	}
+	if err := col.DeleteContext(ctxT1, []byte("legacy")); err != nil {
+		t.Fatalf("DeleteContext: %v", err)
+	}
+	if writeCheckCalls != 1 {
+		t.Fatalf("WriteCheck called %d times after no-op update + delete, want 1", writeCheckCalls)
+	}
+
+	// Opt-in WritePreimageCheck IS enforced on Delete/Update/Replace preimages.
+	if _, err := col.InsertContext(ctxT1, []byte("locked"), []byte(`{"tenant_id":"t1","status":"valid","locked":true}`)); err != nil {
+		t.Fatalf("insert locked: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		WritePreimageCheck: func(_ context.Context, _ Principal, doc []byte) error {
+			if strings.Contains(string(doc), `"locked":true`) {
+				return ErrRLSDenied
+			}
+			return nil
+		},
+	})
+	if _, err := col.DeleteDocumentContext(ctxT1, []byte("locked")); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("DeleteDocumentContext(locked) err=%v, want ErrRLSDenied", err)
 	}
 }

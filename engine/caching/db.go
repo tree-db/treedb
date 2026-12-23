@@ -26751,16 +26751,17 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 				db.vlogGenerationMaintenanceSkipStageNotDue.Add(1)
 				return
 			}
-		} else if !vlogGenerationIsStageConfirmSource(opts) {
+		} else if !(runGC && db.hasClosedOrdinaryValueLogCandidate()) && !vlogGenerationIsStageConfirmSource(opts) {
 			// When confirmation becomes due, reserve the maintenance slot for the
 			// explicit stage-confirm wake instead of letting generic retries or
-			// periodic passes reacquire it first.
+			// periodic passes reacquire it first. Never block unreferenced-segment GC
+			// when closed ordinary value-log candidates actually exist.
 			db.vlogGenerationMaintenanceSkipStageGate.Add(1)
 			db.vlogGenerationMaintenanceSkipStageDue.Add(1)
 			return
 		}
 	}
-	if !stagePending && ageBlockedDue && !vlogGenerationIsAgeBlockedSource(opts) {
+	if !stagePending && ageBlockedDue && !(runGC && db.hasClosedOrdinaryValueLogCandidate()) && !vlogGenerationIsAgeBlockedSource(opts) {
 		db.vlogGenerationMaintenanceSkipAgeBlocked.Add(1)
 		return
 	}
@@ -28257,6 +28258,7 @@ planned:
 				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 				return nil
 			}
+			partialDeadline := false
 			if err != nil {
 				if err == backenddb.ErrDeferredRewriteSwapCapExceeded {
 					if rewriteOpts.RequireSegmentCountReduction {
@@ -28278,6 +28280,14 @@ planned:
 					// arming a shutdown-aware wake for any persisted rewrite queue or
 					// pending stage (including freshly persisted plans).
 					db.recordVlogGenerationRewriteDeadlineAndWake(queuedDebt, opts.automatic)
+					if stats.RecordsCopied > 0 {
+						// Partial batches were already committed and post-pass cleanup
+						// ran inside ValueLogRewriteOnline; keep credit for the copied
+						// work and allow runGC("initial") below to reclaim freed segments.
+						db.debugVlogMaintf("rewrite_partial_deadline reason=%s copied=%d dur_ms=%.3f", vlogGenerationReasonString(reason), stats.RecordsCopied, float64(rewriteDur.Microseconds())/1000)
+						partialDeadline = true
+						err = nil
+					}
 				} else {
 					if queuedDebt {
 						db.queueVlogGenerationRewriteQueue(opts.automatic)
@@ -28292,8 +28302,10 @@ planned:
 						}
 					}
 				}
-				chargeAttemptedCopyWork()
-				return fmt.Errorf("generational rewrite: %w", err)
+				if err != nil {
+					chargeAttemptedCopyWork()
+					return fmt.Errorf("generational rewrite: %w", err)
+				}
 			}
 			if stats.SegmentCountReductionAborted {
 				if rewriteOpts.RequireSegmentCountReduction {
@@ -28303,7 +28315,9 @@ planned:
 					return handleMixedCoalesceAbort("mixed_coalesce_aborted")
 				}
 			}
-			db.resetVlogGenerationRewriteDeadlineBackoff()
+			if !partialDeadline {
+				db.resetVlogGenerationRewriteDeadlineBackoff()
+			}
 			db.observeVlogGenerationRewriteExecDuration(rewriteDur)
 			db.debugVlogMaintf(
 				"rewrite_done reason=%s segments_before=%d segments_after=%d bytes_before=%d bytes_after=%d records=%d dur_ms=%.3f",

@@ -70,6 +70,10 @@ jobs:
                 ;;
             esac
           done
+          SEEDS="${SEEDS#"${SEEDS%%[!0]*}"}"
+          [ -n "${SEEDS}" ] || SEEDS="0"
+          DETECTOR_SEEDS="${DETECTOR_SEEDS#"${DETECTOR_SEEDS%%[!0]*}"}"
+          [ -n "${DETECTOR_SEEDS}" ] || DETECTOR_SEEDS="0"
           {
             echo "first=${FIRST}"
             echo "seeds=${SEEDS}"
@@ -85,7 +89,7 @@ jobs:
             -run 'PlantedBug'
 
       - name: Run high-seed DST sweeps (rotating base seed)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
         timeout-minutes: 25
         env:
           DST_FIRST: ${{ steps.seed.outputs.first }}
@@ -105,7 +109,7 @@ jobs:
             "${ARGS[@]}"
 
       - name: Run v0.4.0 DST detectors (race, lockdep, leaks, useafterclose)
-        if: ${{ !cancelled() && steps.seed.outputs.detector_seeds != '0' }}
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' && steps.seed.outputs.detector_seeds != '0' }}
         timeout-minutes: 20
         env:
           DST_FIRST: ${{ steps.seed.outputs.first }}

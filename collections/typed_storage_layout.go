@@ -208,21 +208,23 @@ func NormalizeTypedStorageLayout(in TypedStorageLayout) (TypedStorageLayout, err
 				return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q value_type: %w", name, err)
 			}
 			field.ValueType = valueType
-			adjacencyLayout, err := normalizeColumnAdjacencyListLayout(field.AdjacencyLayout)
-			if err != nil {
-				name := field.Name
-				if name == "" {
-					name = field.Path
+			if field.AdjacencyLayout != ColumnAdjacencyListLayoutFixedDense {
+				adjacencyLayout, err := normalizeColumnAdjacencyListLayout(field.AdjacencyLayout)
+				if err != nil {
+					name := field.Name
+					if name == "" {
+						name = field.Path
+					}
+					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_layout: %w", name, err)
 				}
-				return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_layout: %w", name, err)
-			}
-			field.AdjacencyLayout = adjacencyLayout
-			if adjacencyLayout != ColumnAdjacencyListLayoutFixedDense && valueType != ColumnStoreValueAdjacencyList {
-				name := field.Name
-				if name == "" {
-					name = field.Path
+				field.AdjacencyLayout = adjacencyLayout
+				if valueType != ColumnStoreValueAdjacencyList {
+					name := field.Name
+					if name == "" {
+						name = field.Path
+					}
+					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_layout: only adjacency_list fields may set adjacency_layout", name)
 				}
-				return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_layout: only adjacency_list fields may set adjacency_layout", name)
 			}
 			if valueType == ColumnStoreValueFloat32Vector {
 				if field.VectorDims < 0 {

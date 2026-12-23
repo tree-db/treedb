@@ -20,6 +20,7 @@ import (
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )
 
@@ -128,6 +129,48 @@ func countColumnManifestRootRows(snap *backenddb.Snapshot, baseRoot uint64) (int
 	return total, nil
 }
 
+type cachedColumnManifestRowBound struct {
+	pager            *pager.Pager
+	systemRoot       uint64
+	commitSeq        uint64
+	manifestRootName string
+	baseRoot         uint64
+	rows             int64
+}
+
+func (c *Collection) countColumnManifestRootRowsCached(snap *backenddb.Snapshot, rootName string, baseRoot uint64) (int64, error) {
+	if snap == nil || baseRoot == 0 {
+		return 0, nil
+	}
+	p := snap.Pager()
+	state, hasState := snap.StateToken()
+	if c != nil && hasState && state.SystemRootPageID != 0 {
+		if cached := c.manifestRowBoundCache.Load(); cached != nil &&
+			cached.pager == p &&
+			cached.systemRoot == state.SystemRootPageID &&
+			cached.commitSeq == state.CommitSeq &&
+			cached.manifestRootName == rootName &&
+			cached.baseRoot == baseRoot {
+			return cached.rows, nil
+		}
+	}
+	rows, err := countColumnManifestRootRows(snap, baseRoot)
+	if err != nil {
+		return 0, err
+	}
+	if c != nil && p != nil && hasState && state.SystemRootPageID != 0 {
+		c.manifestRowBoundCache.Store(&cachedColumnManifestRowBound{
+			pager:            p,
+			systemRoot:       state.SystemRootPageID,
+			commitSeq:        state.CommitSeq,
+			manifestRootName: rootName,
+			baseRoot:         baseRoot,
+			rows:             rows,
+		})
+	}
+	return rows, nil
+}
+
 func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultErr error) {
 	if c.nativeJSON == nil || c.nativeJSON.db == nil {
 		return 0, backenddb.ErrClosed
@@ -145,7 +188,7 @@ func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultEr
 		return 0, err
 	}
 	if manifest, ok := state.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
-		persisted, err := countColumnManifestRootRows(capture.Snapshot(), manifest.baseRoot)
+		persisted, err := c.countColumnManifestRootRowsCached(capture.Snapshot(), "column/manifest", manifest.baseRoot)
 		if err != nil {
 			return 0, err
 		}
@@ -177,9 +220,16 @@ func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, e
 	}
 	defer func() { _ = snap.Close() }()
 
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
-	if err != nil {
-		return 0, err
+	var catalog *collectionCatalog
+	if state, ok := snap.StateToken(); ok {
+		catalog = c.cachedCatalogForOneShotRead(snap.Pager(), state.SystemRootPageID, state.CommitSeq)
+	}
+	if catalog == nil {
+		var err error
+		catalog, err = c.catalogForSnapshot(snap)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if catalog == nil {
 		return 0, errCollectionNotFound
@@ -192,7 +242,7 @@ func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, e
 	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
 		rootName = cfg.ManifestRoot.Name
 	}
-	return countColumnManifestRootRows(snap, catalog.rootID(rootName))
+	return c.countColumnManifestRootRowsCached(snap, rootName, catalog.rootID(rootName))
 }
 
 func (c *Collection) checkOpenForCount() error {

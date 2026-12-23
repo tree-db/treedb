@@ -550,6 +550,7 @@ type Collection struct {
 	catalogSystemRoot                    uint64
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
+	manifestRowBoundCache                atomic.Pointer[cachedColumnManifestRowBound]
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats

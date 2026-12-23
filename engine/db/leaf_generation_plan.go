@@ -561,7 +561,7 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		}
 	}
 
-	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTDForTier(opts.compressionTier) {
+	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackCompressionEnabledForTier(opts.compressionTier) {
 		promoIntent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 		promoIntent.Stream = compresspolicy.StreamLeafVLog
 		probeIdxs := make([]int, 0, len(plan.Generations))
@@ -724,6 +724,16 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 	return plan, nil
 }
 
+func (db *DB) leafGenerationPackCompressionEnabledForTier(tier compresspolicy.LifecycleTier) bool {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false
+	}
+	intent := db.compressPolicyIntent(effectiveRewriteTier(tier))
+	intent.Stream = compresspolicy.StreamLeafVLog
+	enabled, targetCodec, _, _ := compresspolicy.PromotionTarget(intent)
+	return enabled && targetCodec != valuelog.BlockCodecNone
+}
+
 func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
 	return db.leafGenerationPackTargetCodecIsZSTDForTier(compresspolicy.TierGen1WarmRewrite)
 }
@@ -757,9 +767,7 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 				}
 				epoch, cacheable := f.SealedCodecEpoch()
 				if info, err := f.File.Stat(); err == nil {
-					has, complete, scanErr := valuelog.ReaderAtHasAnyBlockCodecFramesContext(
-						ctx, f.File, info.Size(), valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ,
-					)
+					has, complete, scanErr := valuelogReaderAtHasFastBlockCodecFramesContext(ctx, f.File, info.Size())
 					if scanErr != nil {
 						if ctx != nil && ctx.Err() != nil {
 							return false, ctx.Err()
@@ -804,10 +812,93 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 }
 
 func valuelogReaderAtHasFastBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, size int64) (bool, bool, error) {
-	return valuelog.ReaderAtHasAnyBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
+	hasFast, complete, err := valuelog.ReaderAtHasAnyBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
+	if err != nil || hasFast {
+		return hasFast, complete, err
+	}
+	hasRaw, rawComplete, rawErr := valuelogReaderAtHasUncompressedGroupedFrameContext(ctx, r, size)
+	if rawErr != nil {
+		return false, false, rawErr
+	}
+	return hasRaw, complete && rawComplete, nil
+}
+
+func valuelogReaderAtHasUncompressedGroupedFrameContext(ctx context.Context, r io.ReaderAt, size int64) (bool, bool, error) {
+	const (
+		recordFlagGrouped  byte = 1 << 0
+		headerAndFrameSize      = valuelog.HeaderSize + valuelog.FrameHeaderSize
+		maxScanBufBytes         = 256 << 10
+	)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
+	}
+	if r == nil || size < int64(headerAndFrameSize) {
+		return false, true, nil
+	}
+	bufSize := size
+	if bufSize > maxScanBufBytes {
+		bufSize = maxScanBufBytes
+	}
+	if bufSize < headerAndFrameSize {
+		bufSize = headerAndFrameSize
+	}
+	buf := make([]byte, int(bufSize))
+	var (
+		bufStart int64
+		bufEnd   int64
+		off      int64
+		steps    int
+		prevSpan int64
+	)
+	for size-off >= int64(headerAndFrameSize) {
+		if ctx != nil && steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, false, err
+			}
+		}
+		steps++
+		if off < bufStart || off+int64(headerAndFrameSize) > bufEnd {
+			want := int64(len(buf))
+			if prevSpan >= maxScanBufBytes {
+				want = headerAndFrameSize
+			}
+			if rem := size - off; rem < want {
+				want = rem
+			}
+			n, err := r.ReadAt(buf[:want], off)
+			if n < headerAndFrameSize {
+				if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return false, true, nil
+				}
+				return false, false, err
+			}
+			bufStart = off
+			bufEnd = off + int64(n)
+		}
+		hdr := buf[off-bufStart : off-bufStart+int64(headerAndFrameSize)]
+		if hdr[4] != valuelog.Version {
+			return false, true, nil
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(hdr[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
+			return false, true, nil
+		}
+		if hdr[5]&recordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
+			frameHeader := hdr[valuelog.HeaderSize:]
+			if frameHeader[0] == valuelog.FrameVersion && frameHeader[1]&valuelog.FrameFlagCompressed == 0 {
+				return true, true, nil
+			}
+		}
+		prevSpan = int64(valuelog.HeaderSize) + bodyLen
+		off += prevSpan
+	}
+	return false, true, nil
 }
 
 func (db *DB) evaluateLeafGenerationPromotionPerFile(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (map[uint32]compresspolicy.PromotionDecision, compresspolicy.PromotionDecision, bool, error) {
+	intent.Stream = compresspolicy.StreamLeafVLog
 	if len(fileIDs) == 0 {
 		return nil, compresspolicy.PromotionDecision{}, false, nil
 	}
@@ -870,6 +961,7 @@ func (db *DB) evaluateLeafGenerationPromotionPerFile(ctx context.Context, set *v
 }
 
 func (db *DB) evaluateLeafGenerationPromotion(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
+	intent.Stream = compresspolicy.StreamLeafVLog
 	if len(fileIDs) == 0 {
 		return compresspolicy.PromotionDecision{}, false, nil
 	}

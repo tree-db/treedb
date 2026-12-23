@@ -4218,6 +4218,7 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
 	compactIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	compactIntent.Stream = compresspolicy.StreamLeafVLog
 	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
 	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	var (
@@ -4258,10 +4259,8 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 		w.blockZSTDLevel = compactZSTDLevel
 		w.leafBlockZSTDLevel = compactZSTDLevel
 		applyPromotionDecisionToRewriteWriter(w, compactDec, compactLeafPromo, compactLeafPromoProbed, true)
-		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
-			w.blockBatchMaxKLimit = compactDec.MaxFrameK
-			w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
-		}
+		w.blockBatchMaxKLimit = compactDec.MaxFrameK
+		w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
 		return w
 	}
 	var (

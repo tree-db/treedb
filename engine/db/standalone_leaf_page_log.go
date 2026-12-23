@@ -91,6 +91,7 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 		opts.AllowOuterLeafZSTD,
 		false,
 	)
+	leafIntent.Stream = compresspolicy.StreamLeafVLog
 	leafDec := compresspolicy.Resolve(leafIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = leafDec.Enabled
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
@@ -101,9 +102,7 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 	}
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
-	if opts.CompressionGoal == CompressionGoalReadLatency {
-		writer.blockBatchMaxKLimit = leafDec.MaxFrameK
-		writer.blockBatchMaxRawCap = leafDec.TargetFrameBytes
-	}
+	writer.blockBatchMaxKLimit = leafDec.MaxFrameK
+	writer.blockBatchMaxRawCap = leafDec.TargetFrameBytes
 	return writer, nil
 }

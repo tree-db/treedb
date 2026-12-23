@@ -2149,7 +2149,7 @@ func (db *DB) observedValueLogDictRatio() float64 {
 
 func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int {
 	k := db.clampValueLogDictK(baseK)
-	if records <= 1 || rawPayloadBytes <= 0 {
+	if db == nil || records <= 1 || rawPayloadBytes <= 0 {
 		return k
 	}
 	pointReadCap := db != nil && db.valueLogDictPointReadCapActive()

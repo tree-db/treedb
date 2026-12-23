@@ -15,8 +15,6 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/compresspolicy"
-	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -1267,144 +1265,17 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		p.HoldoutNetMarginBytes = p.HoldoutBestNoDictBytes - netBytes
 	}
 
-	// Select best dict bytes using CP1 CompeteCandidates scoring (including
-	// net stored bytes with amortized dict overhead, 1x encode & decode CPU,
-	// and grouped ReadAmpFactor) so history ranking cannot pick a decode-heavy
-	// dictionary blindly.
-	bestIdx := -1
-	bestProfile := candProfiles[0].profile
-	bestFromCache := candProfiles[0].fromCache
-	bestScore := -1.0
-	bestEncCost := math.Inf(1)
-	profileNetRatio := func(p *ActiveProfile) float64 {
-		if p == nil {
-			return 1.0
-		}
-		if p.HoldoutRawBytes > 0 {
-			return float64(p.HoldoutDictStoredBytes+p.HoldoutAmortizedDictBytes) / float64(p.HoldoutRawBytes)
-		}
-		return p.TotalRatio
-	}
-	intent := compresspolicy.Intent{
-		Goal:   compresspolicy.GoalAuto,
-		Stream: compresspolicy.StreamValueVLog,
-	}
-	scores := make([]float64, len(candProfiles))
-	encCosts := make([]float64, len(candProfiles))
+	// Select best dict bytes using a shared throughput baseline across all
+	// candidate profiles (avoiding per-candidate CompeteCandidates relTP=1.0
+	// normalization bias), including net stored bytes with amortized dict
+	// overhead, 1x encode & decode CPU, and grouped ReadAmpFactor.
+	profilesOnly := make([]*ActiveProfile, len(candProfiles))
 	for i := range candProfiles {
-		p := candProfiles[i].profile
-		if p == nil || p.HoldoutRawBytes <= 0 {
-			continue
-		}
-		samples := uint64(p.Samples)
-		if samples == 0 {
-			samples = 1
-		}
-		k := p.K
-		if k <= 0 {
-			k = 1
-		}
-		dictCodec := valuelog.BlockCodecZSTD
-		if p.DictCodec == "dict_lz4" {
-			dictCodec = valuelog.BlockCodecLZ4
-		}
-		obs := []compresspolicy.CandidateObservation{
-			{
-				ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
-				RawBytes:           p.HoldoutRawBytes,
-				StoredPayloadBytes: p.HoldoutRawBytes,
-				SampleCount:        samples,
-				FrameK:             1,
-				ReadAmpFactor:      1.0,
-			},
-			{
-				ID:                 compresspolicy.CandidateID{Codec: dictCodec, IsDict: true},
-				RawBytes:           p.HoldoutRawBytes,
-				StoredPayloadBytes: p.HoldoutDictStoredBytes,
-				AmortizedDictBytes: p.HoldoutAmortizedDictBytes,
-				EncodeNs:           p.EncodeNsEstimate * int64(samples),
-				TrainProbeNs:       p.HoldoutBuildNs,
-				DecodeNs:           p.DecodeNsEstimate * int64(samples),
-				SampleCount:        samples,
-				FrameK:             k,
-				ReadAmpFactor:      float64(k),
-				DictAvailable:      true,
-			},
-		}
-		if res, err := compresspolicy.CompeteCandidates(intent, compresspolicy.StreamValueVLog, compresspolicy.ObjectiveBalanced, compresspolicy.CompetitionLimits{}, 0, obs); err == nil {
-			if res.Winner.IsDict && res.Score > 0 {
-				scores[i] = res.Score
-			}
-		}
-		if p.EncodeNsEstimate > 0 && p.AvgSampleBytes > 0 {
-			encCosts[i] = float64(p.EncodeNsEstimate) / float64(p.AvgSampleBytes)
-		}
-		if scores[i] > bestScore {
-			bestScore = scores[i]
-		}
+		profilesOnly[i] = candProfiles[i].profile
 	}
-	if bestScore > 0 {
-		cut := bestScore * (1.0 - ratioSlack)
-		for i := range candProfiles {
-			if scores[i] <= 0 || scores[i] < cut {
-				continue
-			}
-			if bestIdx < 0 {
-				bestIdx = i
-				bestEncCost = encCosts[i]
-				continue
-			}
-			if scores[i] > bestScore {
-				bestIdx = i
-				bestScore = scores[i]
-				bestEncCost = encCosts[i]
-				continue
-			}
-			if encCosts[i] < bestEncCost {
-				bestIdx = i
-				bestEncCost = encCosts[i]
-				continue
-			}
-			if encCosts[i] == bestEncCost && candProfiles[i].profile.HistoryBytes < candProfiles[bestIdx].profile.HistoryBytes {
-				bestIdx = i
-				bestEncCost = encCosts[i]
-				continue
-			}
-		}
-	}
-	if bestIdx < 0 {
-		bestNet := profileNetRatio(candProfiles[0].profile)
-		for i := 1; i < len(candProfiles); i++ {
-			if nr := profileNetRatio(candProfiles[i].profile); nr < bestNet {
-				bestNet = nr
-			}
-		}
-		bestCut := bestNet * (1.0 + ratioSlack)
-		for i := range candProfiles {
-			p := candProfiles[i].profile
-			if profileNetRatio(p) > bestCut {
-				continue
-			}
-			if bestIdx < 0 {
-				bestIdx = i
-				continue
-			}
-			best := candProfiles[bestIdx].profile
-			if p.EncodeNsEstimate > 0 && (best.EncodeNsEstimate == 0 || p.EncodeNsEstimate < best.EncodeNsEstimate) {
-				bestIdx = i
-				continue
-			}
-			if p.EncodeNsEstimate == best.EncodeNsEstimate && p.HistoryBytes < best.HistoryBytes {
-				bestIdx = i
-				continue
-			}
-		}
-		if bestIdx < 0 {
-			bestIdx = 0
-		}
-	}
-	bestProfile = candProfiles[bestIdx].profile
-	bestFromCache = candProfiles[bestIdx].fromCache
+	bestIdx := rankDictCandidateProfiles(profilesOnly, ratioSlack)
+	bestProfile := candProfiles[bestIdx].profile
+	bestFromCache := candProfiles[bestIdx].fromCache
 
 	t.lastHoldoutNetMargin.Store(bestProfile.HoldoutNetMarginBytes)
 	t.lastHoldoutLegacyRatio.Store(math.Float64bits(bestProfile.HoldoutLegacyRatio))
@@ -1570,6 +1441,122 @@ type probedDictCandidate struct {
 	totalRatio     float64
 	encodeNsPerRaw float64
 	score          float64
+}
+
+func rankDictCandidateProfiles(profiles []*ActiveProfile, ratioSlack float64) int {
+	if len(profiles) <= 1 {
+		return 0
+	}
+	profileNetRatio := func(p *ActiveProfile) float64 {
+		if p == nil {
+			return 1.0
+		}
+		if p.HoldoutRawBytes > 0 {
+			return float64(p.HoldoutDictStoredBytes+p.HoldoutAmortizedDictBytes) / float64(p.HoldoutRawBytes)
+		}
+		return p.TotalRatio
+	}
+
+	// Default balanced weights matching compresspolicy.ObjectiveBalanced
+	// without importing compresspolicy/valuelog into internal/compression.
+	const (
+		wS      = 0.65
+		wT      = 0.35
+		decMult = 1.0
+	)
+
+	tps := make([]float64, len(profiles))
+	cpuCosts := make([]float64, len(profiles))
+	netRatios := make([]float64, len(profiles))
+	fastestTP := 0.0
+	for i, p := range profiles {
+		if p == nil || p.HoldoutRawBytes <= 0 {
+			netRatios[i] = 1.0
+			continue
+		}
+		nr := profileNetRatio(p)
+		if nr <= 0 {
+			nr = 1.0
+		}
+		netRatios[i] = nr
+		samples := int64(p.Samples)
+		if samples <= 0 {
+			samples = 1
+		}
+		encNs := p.EncodeNsEstimate * samples
+		decNs := p.DecodeNsEstimate * samples
+		weightedCPU := float64(encNs) + float64(p.HoldoutBuildNs) + decMult*float64(decNs)
+		if p.AvgSampleBytes > 0 {
+			cpuCosts[i] = (float64(p.EncodeNsEstimate) + decMult*float64(p.DecodeNsEstimate)) / float64(p.AvgSampleBytes)
+		} else {
+			cpuCosts[i] = weightedCPU / float64(p.HoldoutRawBytes)
+		}
+		if weightedCPU > 0 {
+			tp := float64(p.HoldoutRawBytes) / weightedCPU
+			tps[i] = tp
+			if tp > fastestTP {
+				fastestTP = tp
+			}
+		}
+	}
+
+	bestIdx := -1
+	bestScore := -1.0
+	scores := make([]float64, len(profiles))
+	if fastestTP > 0 {
+		for i, p := range profiles {
+			if p == nil || p.HoldoutRawBytes <= 0 || netRatios[i] <= 0 || tps[i] <= 0 {
+				continue
+			}
+			relTP := tps[i] / fastestTP
+			s := wT*relTP + wS*(1.0/netRatios[i])
+			scores[i] = s
+			if s > bestScore {
+				bestScore = s
+			}
+		}
+	}
+	if bestScore > 0 {
+		cut := bestScore * (1.0 - ratioSlack)
+		bestCPU := math.Inf(1)
+		for i, p := range profiles {
+			if scores[i] <= 0 || scores[i] < cut {
+				continue
+			}
+			if bestIdx < 0 ||
+				cpuCosts[i] < bestCPU ||
+				(cpuCosts[i] == bestCPU && p.HistoryBytes < profiles[bestIdx].HistoryBytes) {
+				bestIdx = i
+				bestCPU = cpuCosts[i]
+			}
+		}
+	}
+	if bestIdx < 0 {
+		bestNet := netRatios[0]
+		for i := 1; i < len(profiles); i++ {
+			if netRatios[i] < bestNet {
+				bestNet = netRatios[i]
+			}
+		}
+		bestCut := bestNet * (1.0 + ratioSlack)
+		for i, p := range profiles {
+			if netRatios[i] > bestCut {
+				continue
+			}
+			if bestIdx < 0 {
+				bestIdx = i
+				continue
+			}
+			if cpuCosts[i] < cpuCosts[bestIdx] ||
+				(cpuCosts[i] == cpuCosts[bestIdx] && p.HistoryBytes < profiles[bestIdx].HistoryBytes) {
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			bestIdx = 0
+		}
+	}
+	return bestIdx
 }
 
 func selectProbeK(ks []int, evalLen int) int {

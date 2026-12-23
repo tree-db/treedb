@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/valuelog"
 )
 
 func TestBuildActiveProfile_NoKxDecodeInflation(t *testing.T) {
@@ -51,14 +50,14 @@ func TestChooseKForDictOptions_DictLZ4AndCOWDisable(t *testing.T) {
 	hist := buildStridedHistory(samples[:64], 8<<10)
 	if p := ChooseKForDictOptions(hist, samples[64:], ChooseKOptions{
 		CandidateK:        []int{1, 4},
-		DictCodec:         valuelog.BlockCodecLZ4,
+		DictCodec:         "dict_lz4",
 		DisableCOWDictLZ4: true,
 	}); p != nil {
 		t.Fatalf("expected nil profile when DisableCOWDictLZ4=true, got %+v", p)
 	}
 	p := ChooseKForDictOptions(hist, samples[64:], ChooseKOptions{
 		CandidateK:         []int{1, 4},
-		DictCodec:          valuelog.BlockCodecLZ4,
+		DictCodec:          "dict_lz4",
 		EncodeNsPerRawByte: 1.0,
 		DecodeNsPerRawByte: 1.0,
 	})
@@ -143,5 +142,37 @@ func TestSelectProbeK_UsesMedianNotHardcodedEight(t *testing.T) {
 	got := selectProbeK([]int{1, 4, 8, 16, 32, 64}, 128)
 	if got != 16 {
 		t.Fatalf("expected median probe K=16 (not hardcoded 8), got %d", got)
+	}
+}
+
+func TestRankDictCandidateProfiles_PrefersFasterDecodeAtEqualRatio(t *testing.T) {
+	slow := &ActiveProfile{
+		HistoryBytes:              16 << 10,
+		K:                         8,
+		AvgSampleBytes:            256,
+		Samples:                   100,
+		HoldoutRawBytes:           25_600,
+		HoldoutDictStoredBytes:    10_000,
+		HoldoutAmortizedDictBytes: 1_000,
+		EncodeNsEstimate:          1_000,
+		DecodeNsEstimate:          8_000, // 8x slower decode
+	}
+	fast := &ActiveProfile{
+		HistoryBytes:              32 << 10,
+		K:                         8,
+		AvgSampleBytes:            256,
+		Samples:                   100,
+		HoldoutRawBytes:           25_600,
+		HoldoutDictStoredBytes:    10_000,
+		HoldoutAmortizedDictBytes: 1_000,
+		EncodeNsEstimate:          1_000,
+		DecodeNsEstimate:          1_000, // equal ratio, much faster decode
+	}
+	if got := rankDictCandidateProfiles([]*ActiveProfile{slow, fast}, 0.01); got != 1 {
+		t.Fatalf("expected faster-decode candidate (idx 1) to beat slower candidate at equal ratio, got idx %d", got)
+	}
+	// Order independence: reverse slice should pick idx 0.
+	if got := rankDictCandidateProfiles([]*ActiveProfile{fast, slow}, 0.01); got != 0 {
+		t.Fatalf("expected faster-decode candidate (idx 0) to beat slower candidate when reversed, got idx %d", got)
 	}
 }

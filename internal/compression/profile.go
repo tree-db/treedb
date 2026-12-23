@@ -9,8 +9,6 @@ import (
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
-	"treedb.dev/internal/compresspolicy"
-	"treedb.dev/internal/valuelog"
 )
 
 type ActiveProfile struct {
@@ -65,17 +63,12 @@ type ChooseKOptions struct {
 	// PreboundedEval indicates samples were already bounded by
 	// chooseKEvalSamples so repeated calls share the exact same record slice.
 	PreboundedEval bool
-	// DictCodec selects dict_zstd (zero / BlockCodecNone / BlockCodecZSTD) or
-	// dict_lz4 (BlockCodecLZ4).
-	DictCodec valuelog.BlockCodec
+	// DictCodec selects "dict_zstd" (default / empty) or "dict_lz4".
+	DictCodec string
 	// DisableCOWDictLZ4 excludes dict_lz4 when COW readers cannot decode it.
 	DisableCOWDictLZ4 bool
-	// Optional policy controls for unified geometry and baseline competition.
-	Stream           compresspolicy.StreamClass
-	Objective        compresspolicy.CompetitionObjective
-	PointReadTrace   bool
-	MaxReadAmpFactor float64
-	MaxScratchBytes  int
+	// MaxK optionally caps grouped frame size K (e.g. from valuelog.ChooseFrameGeometry).
+	MaxK int
 }
 
 type kScore struct {
@@ -131,7 +124,7 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 		return nil
 	}
 
-	isLZ4Dict := opts.DictCodec == valuelog.BlockCodecLZ4
+	isLZ4Dict := opts.DictCodec == "dict_lz4"
 	if isLZ4Dict && opts.DisableCOWDictLZ4 {
 		return nil
 	}
@@ -208,25 +201,7 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 		return nil
 	}
 	avgRaw := float64(baseline.raw) / float64(len(eval))
-	maxGeomK := 0
-	if opts.PointReadTrace || opts.MaxReadAmpFactor > 0 || opts.MaxScratchBytes > 0 {
-		geomCodec := valuelog.BlockCodecZSTD
-		if isLZ4Dict {
-			geomCodec = valuelog.BlockCodecLZ4
-		}
-		geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-			Records:          len(eval),
-			RawPayloadBytes:  baseline.raw,
-			ObservedRatio:    baseline.totalRatio,
-			Codec:            geomCodec,
-			PointReadTrace:   opts.PointReadTrace,
-			MaxReadAmpFactor: opts.MaxReadAmpFactor,
-			MaxScratchBytes:  opts.MaxScratchBytes,
-		})
-		if geom.K > 0 {
-			maxGeomK = geom.K
-		}
-	}
+	maxGeomK := opts.MaxK
 	best := kScore{score: -math.MaxFloat64, K: 1}
 	for _, kr := range scores {
 		if kr.K == 1 {
@@ -274,13 +249,11 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 	}
 	var holdoutBase NoDictHoldoutBaseline
 	if best.K > 0 && best.records > 0 && best.records <= len(eval) {
-		holdoutBase = evaluateBestNoDictHoldoutOptions(
+		holdoutBase = evaluateBestNoDictHoldout(
 			eval[:best.records],
 			best.K,
 			opts.EncodeNsPerRawByte,
 			opts.DecodeNsPerRawByte,
-			opts.Stream,
-			opts.Objective,
 			&concatScratch,
 			&encodedScratch,
 		)
@@ -317,8 +290,28 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 	}
 }
 
+const (
+	// Keep in sync with `internal/valuelog/valuelog.go` (HeaderSize / FrameHeaderSize).
+	// internal/compression cannot import internal/valuelog because
+	// internal/valuelog/dict_autotune_bench_test.go imports internal/compression.
+	valueLogRecordHeaderBytes = 20
+	valueLogFrameHeaderBytes  = 12
+	// Keep in sync with `valuelog.MinLZSIMDMinBytes`.
+	minLZSIMDMinBytes = 64 << 10
+)
+
 func valueLogFrameMetaBytes(k int) int64 {
-	return int64(valuelog.HeaderSize + valuelog.BlockGroupMetadataBytes(k))
+	if k < 0 {
+		k = 0
+	}
+	return int64(valueLogRecordHeaderBytes + valueLogFrameHeaderBytes + (k * 8) + ((k + 1) * 4))
+}
+
+func minLZEncodeLevel(rawLen int) int {
+	if rawLen < minLZSIMDMinBytes {
+		return minlz.LevelFastest
+	}
+	return minlz.LevelFastestSIMD
 }
 
 const byteSplit4MinBytes = 256
@@ -367,32 +360,16 @@ func byteUnsplit4MSB(src, dst []byte) []byte {
 	return dst
 }
 
-func evaluateBestNoDictHoldout(samples [][]byte, k int, encodeNsPerRawByte, decodeNsPerRawByte float64, concatScratch, encodedScratch *[]byte) NoDictHoldoutBaseline {
-	return evaluateBestNoDictHoldoutOptions(
-		samples,
-		k,
-		encodeNsPerRawByte,
-		decodeNsPerRawByte,
-		compresspolicy.StreamValueVLog,
-		compresspolicy.ObjectiveBalanced,
-		concatScratch,
-		encodedScratch,
-	)
-}
-
-// evaluateBestNoDictHoldoutOptions encodes the exact same held-out groups
-// (samples[:used], k) with every registered stream-legal non-dictionary block
-// codec (Raw, Snappy, LZ4, MinLZ, ZSTD, and ZSTDByteSplit4 when 4B-aligned),
-// charging the exact same per-frame framing metadata used by batchTotals* and
-// selecting the winner with compresspolicy.CompeteCandidates using 1x corpus
-// EncodeNs and DecodeNs.
-func evaluateBestNoDictHoldoutOptions(
+// evaluateBestNoDictHoldout encodes the exact same held-out groups
+// (samples[:used], k) with every non-dictionary block codec available in this
+// package (Snappy, LZ4, MinLZ, ZSTD, and ZSTDByteSplit4 when 4B-aligned) plus
+// raw uncompressed bytes, charging the exact same per-frame framing metadata
+// used by batchTotals* and measuring 1x corpus EncodeNs and DecodeNs.
+func evaluateBestNoDictHoldout(
 	samples [][]byte,
 	k int,
 	encodeNsPerRawByte float64,
 	decodeNsPerRawByte float64,
-	stream compresspolicy.StreamClass,
-	obj compresspolicy.CompetitionObjective,
 	concatScratch *[]byte,
 	encodedScratch *[]byte,
 ) NoDictHoldoutBaseline {
@@ -471,8 +448,8 @@ func evaluateBestNoDictHoldoutOptions(
 			snappyTotal += int64(total) + metaPerBatch
 		}
 
-		// MinLZ using valuelog's calibrated 64 KiB SIMD crossover.
-		level := valuelog.MinLZEncodeLevel(total)
+		// MinLZ using calibrated 64 KiB SIMD crossover (matching valuelog.MinLZEncodeLevel).
+		level := minLZEncodeLevel(total)
 		if need := minlz.MaxEncodedLen(total); need >= 0 {
 			if cap(enc) < need {
 				enc = make([]byte, need)
@@ -538,102 +515,46 @@ func evaluateBestNoDictHoldoutOptions(
 		snappyEncNs, minlzEncNs, lz4EncNs, zstdEncNs, bs4EncNs = est, est, est, est, est
 	}
 
-	type baseCandidate struct {
-		codec  valuelog.BlockCodec
-		name   string
-		stored int64
-		encNs  int64
-	}
-	possible := []baseCandidate{
-		{codec: valuelog.BlockCodecSnappy, name: "snappy", stored: snappyTotal, encNs: snappyEncNs},
-		{codec: valuelog.BlockCodecMinLZ, name: "minlz", stored: minlzTotal, encNs: minlzEncNs},
-		{codec: valuelog.BlockCodecLZ4, name: "lz4", stored: lz4Total, encNs: lz4EncNs},
-		{codec: valuelog.BlockCodecZSTD, name: "zstd", stored: zstdTotal, encNs: zstdEncNs},
-	}
-	if bs4Eligible && bs4Total > 0 {
-		possible = append(possible, baseCandidate{
-			codec:  valuelog.BlockCodecZSTDByteSplit4,
-			name:   "zstd_bytesplit4",
-			stored: bs4Total,
-			encNs:  bs4EncNs,
-		})
-	}
-
-	byCodec := make(map[valuelog.BlockCodec]NoDictHoldoutBaseline, len(possible)+1)
-	byCodec[valuelog.BlockCodecNone] = NoDictHoldoutBaseline{
+	best := NoDictHoldoutBaseline{
 		Codec:       "raw",
 		StoredBytes: rawTotal,
 		RawBytes:    rawTotal,
 	}
-	obs := make([]compresspolicy.CandidateObservation, 0, len(possible)+1)
-	obs = append(obs, compresspolicy.CandidateObservation{
-		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
-		RawBytes:           rawTotal,
-		StoredPayloadBytes: rawTotal,
-		SampleCount:        uint64(n),
-		FrameK:             1,
-		ReadAmpFactor:      1.0,
-	})
-	for _, cand := range possible {
-		if cand.stored >= rawTotal {
-			continue
-		}
-		nsPerByte := decodeNsPerRawByte
-		if nsPerByte <= 0 {
-			nsPerByte = noDictDecodeCostEstimate(cand.name, samples, k, concatScratch, encodedScratch)
-		}
-		var decNs int64
-		if nsPerByte > 0 {
-			// 1x corpus decode cost; point-read amplification is carried by ReadAmpFactor.
-			decNs = projectDecodeNs(nsPerByte, float64(rawTotal), decodeNsPerRawByte <= 0)
-		}
-		byCodec[cand.codec] = NoDictHoldoutBaseline{
-			Codec:       cand.name,
-			StoredBytes: cand.stored,
-			RawBytes:    rawTotal,
-			EncodeNs:    cand.encNs,
-			DecodeNs:    decNs,
-		}
-		obs = append(obs, compresspolicy.CandidateObservation{
-			ID:                 compresspolicy.CandidateID{Codec: cand.codec},
-			RawBytes:           rawTotal,
-			StoredPayloadBytes: cand.stored,
-			EncodeNs:           cand.encNs,
-			DecodeNs:           decNs,
-			SampleCount:        uint64(n),
-			FrameK:             k,
-			ReadAmpFactor:      float64(k),
-		})
+	candidates := []struct {
+		name   string
+		stored int64
+		encNs  int64
+	}{
+		{name: "snappy", stored: snappyTotal, encNs: snappyEncNs},
+		{name: "minlz", stored: minlzTotal, encNs: minlzEncNs},
+		{name: "lz4", stored: lz4Total, encNs: lz4EncNs},
+		{name: "zstd", stored: zstdTotal, encNs: zstdEncNs},
 	}
-
-	// Compare all eligible non-dict codecs using CompeteCandidates. When no
-	// explicit objective is provided (default ObjectiveBalanced), evaluate
-	// against the strongest net-bytes no-dict baseline so a dictionary cannot
-	// claim byte savings that a plain no-dict codec already achieves, while
-	// preserving exact 1x EncodeNs and DecodeNs for admission competition.
-	baseObj := obj
-	intent := compresspolicy.Intent{
-		Goal:   compresspolicy.GoalAuto,
-		Stream: stream,
+	if bs4Eligible && bs4Total > 0 {
+		candidates = append(candidates, struct {
+			name   string
+			stored int64
+			encNs  int64
+		}{name: "zstd_bytesplit4", stored: bs4Total, encNs: bs4EncNs})
 	}
-	if baseObj == compresspolicy.ObjectiveBalanced {
-		baseObj = compresspolicy.ObjectiveNetBytesCold
-		intent.Goal = compresspolicy.GoalStorageDense
-	}
-	if len(obs) > 1 {
-		if res, err := compresspolicy.CompeteCandidates(intent, stream, baseObj, compresspolicy.CompetitionLimits{}, 0, obs); err == nil {
-			if winner, ok := byCodec[res.Winner.Codec]; ok && res.Winner.Codec != valuelog.BlockCodecNone {
-				return winner
+	for _, cand := range candidates {
+		if cand.stored < best.StoredBytes {
+			best = NoDictHoldoutBaseline{
+				Codec:       cand.name,
+				StoredBytes: cand.stored,
+				RawBytes:    rawTotal,
+				EncodeNs:    cand.encNs,
 			}
 		}
 	}
-	best := byCodec[valuelog.BlockCodecNone]
-	for _, cand := range obs {
-		if cand.ID.Codec == valuelog.BlockCodecNone {
-			continue
+	if best.Codec != "raw" {
+		nsPerByte := decodeNsPerRawByte
+		if nsPerByte <= 0 {
+			nsPerByte = noDictDecodeCostEstimate(best.Codec, samples, k, concatScratch, encodedScratch)
 		}
-		if b, ok := byCodec[cand.ID.Codec]; ok && b.StoredBytes < best.StoredBytes {
-			best = b
+		if nsPerByte > 0 {
+			// 1x corpus decode cost; point-read amplification is carried by ReadAmpFactor.
+			best.DecodeNs = projectDecodeNs(nsPerByte, float64(rawTotal), decodeNsPerRawByte <= 0)
 		}
 	}
 	return best
@@ -715,7 +636,7 @@ func noDictDecodeCostEstimate(codec string, samples [][]byte, k int, concatScrat
 				ok = len(out) > 0
 			}
 		case "minlz":
-			level := valuelog.MinLZEncodeLevel(total)
+			level := minLZEncodeLevel(total)
 			if need := minlz.MaxEncodedLen(total); need >= 0 {
 				if cap(enc) < need {
 					enc = make([]byte, need)

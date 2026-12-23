@@ -1898,13 +1898,12 @@ type parquetFlatColumnCursor struct {
 	flbaData  []byte
 	flbaSize  int
 
-	dict             parquet.Dictionary
-	dictIdxs         []int32
-	dictStrs         []string
-	dictReady        []bool
-	compactDictGen   uint64
-	compactDictCodes []uint32
-	compactDictReady []bool
+	dict                parquet.Dictionary
+	dictIdxs            []int32
+	dictStrs            []string
+	dictReady           []bool
+	compactDictCodes    []uint32
+	compactDictReadyGen []uint64
 
 	boolRdr parquet.BooleanReader
 	boolBuf [256]bool
@@ -1981,9 +1980,8 @@ func (c *parquetFlatColumnCursor) ensurePage() (bool, error) {
 					c.dict = dict
 					c.dictStrs = nil
 					c.dictReady = nil
-					c.compactDictGen = 0
 					c.compactDictCodes = nil
-					c.compactDictReady = nil
+					c.compactDictReadyGen = nil
 				} else if len(c.dictStrs) < dict.Len() {
 					c.dictStrs = nil
 					c.dictReady = nil
@@ -3357,15 +3355,11 @@ func (c *parquetFlatColumnCursor) resolveCompactDictCode(idx int32, col *compact
 	if idx < 0 || int(idx) >= dictLen {
 		return 0, 0, errParquetShortColumnPage
 	}
-	if len(c.compactDictReady) < dictLen {
+	if len(c.compactDictReadyGen) < dictLen {
 		c.compactDictCodes = make([]uint32, dictLen)
-		c.compactDictReady = make([]bool, dictLen)
-		c.compactDictGen = bucketGen
-	} else if c.compactDictGen != bucketGen {
-		clear(c.compactDictReady)
-		c.compactDictGen = bucketGen
+		c.compactDictReadyGen = make([]uint64, dictLen)
 	}
-	if c.compactDictReady[idx] {
+	if c.compactDictReadyGen[idx] == bucketGen {
 		return c.compactDictCodes[idx], 0, nil
 	}
 	raw := c.dict.Index(idx).ByteArray()
@@ -3382,7 +3376,7 @@ func (c *parquetFlatColumnCursor) resolveCompactDictCode(idx int32, col *compact
 		extra = int64(len(norm)) + 20
 	}
 	c.compactDictCodes[idx] = code
-	c.compactDictReady[idx] = true
+	c.compactDictReadyGen[idx] = bucketGen
 	return code, extra, nil
 }
 

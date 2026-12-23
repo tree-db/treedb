@@ -841,6 +841,7 @@ func TestValueLog_DST_RootDirCreateStrictPOSIX(t *testing.T) {
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		const segPath = "seg-000001.log"
+		h.Sometimes("root_seg_acked")
 		var (
 			mu    sync.Mutex
 			acked *dstAckedRecord

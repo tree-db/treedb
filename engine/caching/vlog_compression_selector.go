@@ -2051,7 +2051,7 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicyForPayload(target vlogAut
 		if target == vlogAutoCandidateBlockZSTDByteSplit4 {
 			target = blockCandidateFromCodec(s.seedCodec)
 		}
-		if !s.candidateAllowedLocked(target) {
+		if target == vlogAutoCandidateBlockZSTDByteSplit4 || !s.candidateAllowedLocked(target) {
 			target = vlogAutoCandidateOff
 		}
 		if current == vlogAutoCandidateBlockZSTDByteSplit4 {

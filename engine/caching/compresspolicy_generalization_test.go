@@ -603,6 +603,14 @@ func TestCP5_ByteSplit4DwellRejectedOnUnaligned(t *testing.T) {
 	if gotAligned != vlogAutoCandidateBlockZSTDByteSplit4 {
 		t.Fatalf("expected dwell to retain ByteSplit4 on aligned 4096B payload, got %v", gotAligned)
 	}
+	// ByteSplit4 seedCodec must fall back to Off rather than ByteSplit4 on unaligned payload.
+	sBS := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecZSTDByteSplit4)
+	sBS.currentCandidate = vlogAutoCandidateBlockZSTDByteSplit4
+	sBS.modeBytes = 0
+	sBS.dwellBytes = 1 << 20
+	if gotBS := sBS.maybeSwitchWithPolicyForPayload(vlogAutoCandidateBlockZSTDByteSplit4, 4095, false, true, 4095, 4095); gotBS == vlogAutoCandidateBlockZSTDByteSplit4 {
+		t.Fatalf("unaligned payload retained/selected ByteSplit4 when seedCodec=ByteSplit4")
+	}
 }
 
 func TestCP5_AutotuneCandidatePreservesMeasuredDecodeCost(t *testing.T) {

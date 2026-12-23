@@ -741,6 +741,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					continue
 				}
 			}
+			if tx.hasSavepointWriteLocked(name, docKey) {
+				continue
+			}
 			delete(st.snapExisted, docKey)
 			delete(st.snapDocCache, docKey)
 			delete(st.snapBaseSeq, docKey)
@@ -797,6 +800,17 @@ func (tx *Transaction) decRowLockCountLocked(colName string) bool {
 
 func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
 	return tx.rowLockCounts[colName] > 0
+}
+
+func (tx *Transaction) hasSavepointWriteLocked(colName, docKey string) bool {
+	for i := range tx.savepoints {
+		if sc, ok := tx.savepoints[i].collections[colName]; ok && sc.writes != nil {
+			if _, written := sc.writes[docKey]; written {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Meta returns the captured CollectionMeta for collectionName within the

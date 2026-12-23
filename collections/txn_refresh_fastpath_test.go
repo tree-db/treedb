@@ -423,3 +423,48 @@ func TestTxnReadCommittedRefreshFastPath_StagedCreateRollbackPreservesRowLockCou
 		t.Fatalf("expected forceFullRefresh=true after releasing last lock on tmp_col")
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_SavepointDropPreservesBaseline(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_drop", true)
+	elrMustSeedBalance(t, mgr, "rc_sp_drop", "k1", 10)
+	elrMustSeedBalance(t, mgr, "rc_sp_drop", "k2", 20)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if _, err := rc.Replace("rc_sp_drop", []byte("k1"), []byte(`{"balance":15}`)); err != nil {
+		t.Fatalf("replace k1: %v", err)
+	}
+	if err := rc.Savepoint("sp1"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if err := rc.StageDropCollection("rc_sp_drop"); err != nil {
+		t.Fatalf("stage drop: %v", err)
+	}
+
+	// Unrelated commit forces a full refresh while k1's write lives only in sp1.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_sp_drop", []byte("k2"), []byte(`{"balance":25}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after drop+commit: %v", err)
+	}
+	if err := rc.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+	if err := rc.Commit(context.Background()); err != nil {
+		t.Fatalf("expected commit to succeed with preserved savepoint baseline, got: %v", err)
+	}
+}

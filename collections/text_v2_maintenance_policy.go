@@ -393,12 +393,16 @@ func textIndexDefinitionIsTextV2MaintenanceCandidate(def TextIndexDefinition) bo
 }
 
 func (c *Collection) maintainTextIndexWithRetry(ctx context.Context, indexName string, opts TextIndexMaintenanceOptions) (TextIndexMaintenanceIndexStats, error) {
+	return c.maintainTextIndexWithRetryOptions(ctx, indexName, opts, false)
+}
+
+func (c *Collection) maintainTextIndexWithRetryOptions(ctx context.Context, indexName string, opts TextIndexMaintenanceOptions, skipStorageInspection bool) (TextIndexMaintenanceIndexStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		stats, err := c.maintainTextIndex(ctx, indexName, opts)
+		stats, err := c.maintainTextIndexWithOptions(ctx, indexName, opts, skipStorageInspection)
 		if !isRetriableCollectionMutationError(err) {
 			return stats, err
 		}

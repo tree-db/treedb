@@ -1685,7 +1685,7 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			}
 			indexCtx, indexCancel = context.WithTimeout(indexCtx, maxDur)
 		}
-		mStats, mErr := target.collection.maintainTextIndexWithOptions(indexCtx, target.indexName, TextIndexMaintenanceOptions{
+		mStats, mErr := target.collection.maintainTextIndexWithRetryOptions(indexCtx, target.indexName, TextIndexMaintenanceOptions{
 			Policy:                            policy,
 			MaxDuration:                       maxDur,
 			RunStorageCompaction:              false,

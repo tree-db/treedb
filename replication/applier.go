@@ -43,6 +43,17 @@ type Applier interface {
 	LookupIdempotency(partitionID, key string) (found bool, resp []byte, err error)
 }
 
+// BatchApplier is an optional extension to Applier that atomically applies a
+// strictly ordered run of blind-write CommandEnvelopes for a single partition
+// in one treedb.Batch commit.
+//
+// Callers must only pass blind-write envelopes whose ApplyFunc does not read
+// mutations written by earlier envelopes in the same batch; no read-your-writes
+// overlay is provided for read-modify-write callbacks (such as CAS or TxnAppend).
+type BatchApplier interface {
+	ApplyBatch(ctx context.Context, envs []CommandEnvelope, fn ApplyFunc) ([]ApplyResult, error)
+}
+
 // Options configures the TreeDB-backed StateApplier.
 type Options struct {
 	// KeyPrefix isolates replication metadata keys (watermarks + idempotency ring)
@@ -67,7 +78,10 @@ type StateApplier struct {
 	sync      bool
 }
 
-var _ Applier = (*StateApplier)(nil)
+var (
+	_ Applier      = (*StateApplier)(nil)
+	_ BatchApplier = (*StateApplier)(nil)
+)
 
 type partitionLockKey struct {
 	db          *treedb.DB
@@ -539,6 +553,261 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 		Watermark: env.Watermark,
 		Response:  cloneResp(resp),
 	}, nil
+}
+
+type inBatchIdemEntry struct {
+	present bool
+	seq     uint64
+	resp    []byte
+}
+
+// ApplyBatch atomically applies envs for a single partition inside one
+// treedb.Batch commit, serialized per partition via the same partition lock as
+// Apply.
+//
+// Callers must only pass blind-write envelopes whose ApplyFunc does not read
+// mutations written by earlier envelopes in the same batch; for read-modify-write
+// commands (such as CAS or TxnAppend), use Apply instead.
+func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, fn ApplyFunc) ([]ApplyResult, error) {
+	if a == nil || a.db == nil {
+		return nil, errors.New("replication: StateApplier is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fn == nil {
+		return nil, errors.New("replication: apply func is nil")
+	}
+	if len(envs) == 0 {
+		return nil, nil
+	}
+
+	// Validate every envelope upfront on local copies without mutating envs.
+	partID := ""
+	for i := range envs {
+		env := envs[i]
+		if env.Version == 0 {
+			env.Version = EnvelopeVersionV1
+		} else if env.Version != EnvelopeVersionV1 {
+			return nil, fmt.Errorf("%w: unsupported envelope version %d", ErrCorruptEnvelope, env.Version)
+		}
+		if err := validateWatermark(env.Watermark); err != nil {
+			return nil, err
+		}
+		if err := validateIdempotencyKey(env.IdempotencyKey, false); err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			partID = env.Watermark.PartitionID
+		} else if env.Watermark.PartitionID != partID {
+			return nil, fmt.Errorf("%w: mixed partition IDs in ApplyBatch (%q != %q)", ErrInvalidWatermark, env.Watermark.PartitionID, partID)
+		}
+	}
+
+	unlock, err := acquirePartitionLock(ctx, a.db, a.keyPrefix, partID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	curMeta, hasCur, err := readPersistedWatermark(a.db, a.keyPrefix, partID)
+	if err != nil {
+		return nil, err
+	}
+
+	batch := a.db.NewBatch()
+	if batch == nil {
+		return nil, treedb.ErrClosed
+	}
+	defer func() { _ = batch.Close() }()
+	guarded := &guardedApplyBatch{innerApplyBatch: batch}
+
+	// Single unified in-batch idempotency overlay consulted by both
+	// Index <= cur.Index replays, higher-index/epoch duplicate checks, and FIFO
+	// eviction so mutations/evictions/re-insertions within the batch match
+	// sequential Apply exactly.
+	var inBatchIdem map[string]inBatchIdemEntry
+	var inBatchRing map[uint64]string
+
+	lookupIdem := func(key string) (found bool, seq uint64, resp []byte, err error) {
+		if entry, ok := inBatchIdem[key]; ok {
+			if !entry.present {
+				return false, 0, nil, nil
+			}
+			return true, entry.seq, entry.resp, nil
+		}
+		return readPersistedIdempotency(a.db, a.keyPrefix, partID, key)
+	}
+
+	lookupRing := func(seq uint64, ringKey []byte) (string, error) {
+		if key, ok := inBatchRing[seq]; ok {
+			return key, nil
+		}
+		raw, getErr := a.db.Get(ringKey)
+		if getErr != nil {
+			if errors.Is(getErr, treedb.ErrKeyNotFound) {
+				return "", nil
+			}
+			return "", getErr
+		}
+		return string(raw), nil
+	}
+
+	results := make([]ApplyResult, 0, len(envs))
+	dirty := false
+
+	for i := range envs {
+		env := envs[i]
+		if env.Version == 0 {
+			env.Version = EnvelopeVersionV1
+		}
+
+		if hasCur {
+			curWM := Watermark{
+				PartitionID: partID,
+				Epoch:       curMeta.epoch,
+				Term:        curMeta.term,
+				Index:       curMeta.index,
+			}
+			if env.Watermark.Epoch < curWM.Epoch {
+				return nil, fmt.Errorf("%w: partition %q epoch %d < applied epoch %d", ErrEpochMismatch, partID, env.Watermark.Epoch, curWM.Epoch)
+			}
+			if env.Watermark.Epoch == curWM.Epoch {
+				if env.Watermark.Term < curWM.Term {
+					return nil, fmt.Errorf("%w: partition %q term %d < applied term %d (epoch %d)", ErrWatermarkRegression, partID, env.Watermark.Term, curWM.Term, curWM.Epoch)
+				}
+				if env.Watermark.Index <= curWM.Index {
+					var cachedResp []byte
+					if env.IdempotencyKey != "" {
+						found, _, resp, lookupErr := lookupIdem(env.IdempotencyKey)
+						if lookupErr != nil {
+							return nil, lookupErr
+						}
+						if found {
+							cachedResp = resp
+						}
+					}
+					results = append(results, ApplyResult{
+						Applied:   false,
+						Duplicate: true,
+						Watermark: curWM,
+						Response:  cloneResp(cachedResp),
+					})
+					continue
+				}
+			}
+		}
+
+		// Check for duplicate IdempotencyKey at a new Index > cur.Index (or higher Epoch).
+		if env.IdempotencyKey != "" {
+			found, _, cachedResp, lookupErr := lookupIdem(env.IdempotencyKey)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if found {
+				curMeta.epoch = env.Watermark.Epoch
+				curMeta.term = env.Watermark.Term
+				curMeta.index = env.Watermark.Index
+				hasCur = true
+				dirty = true
+				results = append(results, ApplyResult{
+					Applied:   false,
+					Duplicate: true,
+					Watermark: env.Watermark,
+					Response:  cloneResp(cachedResp),
+				})
+				continue
+			}
+		}
+
+		resp, err := fn(guarded, env)
+		if err != nil {
+			return nil, err
+		}
+		if guarded.forbade.Load() {
+			return nil, ErrBatchCommitForbidden
+		}
+
+		nextMeta := curMeta
+		nextMeta.epoch = env.Watermark.Epoch
+		nextMeta.term = env.Watermark.Term
+		nextMeta.index = env.Watermark.Index
+
+		if env.IdempotencyKey != "" {
+			if inBatchIdem == nil {
+				inBatchIdem = make(map[string]inBatchIdemEntry)
+				inBatchRing = make(map[uint64]string)
+			}
+			seq := nextMeta.idemTail
+			nextMeta.idemTail++
+
+			if err := batch.Set(idempotencyKey(a.keyPrefix, partID, env.IdempotencyKey), encodeIdempotencyValue(seq, resp)); err != nil {
+				return nil, err
+			}
+			if err := batch.Set(idempotencyRingKey(a.keyPrefix, partID, seq), []byte(env.IdempotencyKey)); err != nil {
+				return nil, err
+			}
+			inBatchIdem[env.IdempotencyKey] = inBatchIdemEntry{
+				present: true,
+				seq:     seq,
+				resp:    cloneResp(resp),
+			}
+			inBatchRing[seq] = env.IdempotencyKey
+
+			for nextMeta.idemTail-nextMeta.idemHead > uint64(a.maxIdem) {
+				evictSeq := nextMeta.idemHead
+				evictRingKey := idempotencyRingKey(a.keyPrefix, partID, evictSeq)
+				evictKey, ringErr := lookupRing(evictSeq, evictRingKey)
+				if ringErr != nil {
+					return nil, ringErr
+				}
+				if err := batch.Delete(evictRingKey); err != nil {
+					return nil, err
+				}
+				delete(inBatchRing, evictSeq)
+				if evictKey != "" && evictKey != env.IdempotencyKey {
+					found, storedSeq, _, lookupErr := lookupIdem(evictKey)
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					if found && storedSeq == evictSeq {
+						if err := batch.Delete(idempotencyKey(a.keyPrefix, partID, evictKey)); err != nil {
+							return nil, err
+						}
+						inBatchIdem[evictKey] = inBatchIdemEntry{present: false}
+					}
+				}
+				nextMeta.idemHead++
+			}
+		}
+
+		curMeta = nextMeta
+		hasCur = true
+		dirty = true
+		results = append(results, ApplyResult{
+			Applied:   true,
+			Duplicate: false,
+			Watermark: env.Watermark,
+			Response:  cloneResp(resp),
+		})
+	}
+
+	if dirty {
+		if err := batch.Set(watermarkKey(a.keyPrefix, partID), encodeWatermarkMeta(curMeta)); err != nil {
+			return nil, err
+		}
+		if err := a.commitBatch(batch); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
 }
 
 // AppliedWatermark returns the last applied Watermark for partitionID, or the

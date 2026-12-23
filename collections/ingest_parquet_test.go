@@ -3836,3 +3836,412 @@ func BenchmarkIngestFiles_Parquet_FlatAllDeclared(b *testing.B) {
 	b.ReportMetric(float64(lastDiskBytes), "disk_bytes_no_wal")
 	b.ReportMetric(float64(fileSize), "parquet_bytes")
 }
+
+func TestIngestFiles_ParquetEpochIntCoercionForTemporalColumns(t *testing.T) {
+	type epochRow struct {
+		EventTime     int64  `parquet:"EventTime"`
+		EventDate     int32  `parquet:"EventDate"`
+		EventDateU16  uint16 `parquet:"EventDateU16"`
+		NullableTime  *int64 `parquet:"NullableTime,optional"`
+		PlainText     int64  `parquet:"PlainText"`
+		AnnotatedTS   int64  `parquet:"AnnotatedTS,timestamp(millisecond)"`
+		AnnotatedDate int32  `parquet:"AnnotatedDate,date"`
+		OutOfRangeD   int32  `parquet:"OutOfRangeD"`
+		OutOfRangeTS  int64  `parquet:"OutOfRangeTS"`
+	}
+
+	ts1 := int64(1374019200)     // 2013-07-17 00:00:00 UTC
+	ts2 := int64(1374067845)     // 2013-07-17 13:30:45 UTC
+	tsMin := int64(-62167219200) // 0000-01-01 00:00:00 UTC
+	tsMax := int64(253402300799) // 9999-12-31 23:59:59 UTC
+	tsNeg := int64(-1)           // 1969-12-31 23:59:59 UTC
+	nullable := ts2
+
+	rows := []epochRow{
+		{
+			EventTime:     ts1,
+			EventDate:     15903, // 2013-07-17
+			EventDateU16:  32768, // 2059-09-19 (>= 32768 unsigned check)
+			NullableTime:  &nullable,
+			PlainText:     42,
+			AnnotatedTS:   1374019200123, // 2013-07-17T00:00:00.123Z
+			AnnotatedDate: 15903,         // 2013-07-17
+			OutOfRangeD:   2932897,       // 9999-12-31 + 1 day
+			OutOfRangeTS:  253402300800,  // 9999-12-31 23:59:59 + 1 sec
+		},
+		{
+			EventTime:     tsMin,
+			EventDate:     -719528, // 0000-01-01
+			EventDateU16:  40000,   // 2079-07-08
+			NullableTime:  nil,
+			PlainText:     99,
+			AnnotatedTS:   0,
+			AnnotatedDate: 0,
+			OutOfRangeD:   -719529, // 0000-01-01 - 1 day
+			OutOfRangeTS:  -62167219201,
+		},
+		{
+			EventTime:     tsMax,
+			EventDate:     2932896, // 9999-12-31
+			EventDateU16:  65535,   // 2149-06-06
+			NullableTime:  &tsNeg,
+			PlainText:     7,
+			AnnotatedTS:   1000,
+			AnnotatedDate: 1,
+			OutOfRangeD:   math.MaxInt32,
+			OutOfRangeTS:  math.MaxInt64,
+		},
+	}
+
+	pqPath := filepath.Join(t.TempDir(), "epoch_temporal.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	f, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+
+	rowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "EventTime", Type: RowColString, DeclaredType: "TIMESTAMP"},
+			{Name: "EventDate", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "EventDateU16", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "NullableTime", Type: RowColString, DeclaredType: "TIMESTAMPTZ", Nullable: true},
+			{Name: "PlainText", Type: RowColString, DeclaredType: "TEXT"},
+			{Name: "AnnotatedTS", Type: RowColString, DeclaredType: "TIMESTAMP"},
+			{Name: "AnnotatedDate", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "OutOfRangeD", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "OutOfRangeTS", Type: RowColString, DeclaredType: "TIMESTAMP"},
+		},
+	}
+	rowMapping, err := buildIngestRowSchemaMapping(rowSchema, nil)
+	if err != nil {
+		t.Fatalf("buildIngestRowSchemaMapping: %v", err)
+	}
+	declaredMeta := CollectionMeta{
+		Name: "hits_epoch",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "EventTime", Path: "EventTime", ValueType: ColumnStoreValueString},
+					{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString},
+					{Name: "EventDateU16", Path: "EventDateU16", ValueType: ColumnStoreValueString},
+					{Name: "NullableTime", Path: "NullableTime", ValueType: ColumnStoreValueString, Nullable: true},
+					{Name: "PlainText", Path: "PlainText", ValueType: ColumnStoreValueString},
+					{Name: "AnnotatedTS", Path: "AnnotatedTS", ValueType: ColumnStoreValueString},
+					{Name: "AnnotatedDate", Path: "AnnotatedDate", ValueType: ColumnStoreValueString},
+					{Name: "OutOfRangeD", Path: "OutOfRangeD", ValueType: ColumnStoreValueString},
+					{Name: "OutOfRangeTS", Path: "OutOfRangeTS", ValueType: ColumnStoreValueString},
+				},
+			},
+		},
+	}
+	declared := buildIngestParquetDeclaredSchema(declaredMeta)
+	if declared == nil {
+		t.Fatal("expected non-nil declared schema")
+	}
+
+	plan, skipAll, err := buildIngestParquetPlan(pqPath, pf, rowSchema, rowMapping, declared, IngestFilesOptions{
+		Format: IngestFilesFormatParquet,
+	})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	if skipAll {
+		t.Fatal("unexpected skipAll")
+	}
+
+	nodeByName := make(map[string]*parquetNode, len(plan.leafNodes))
+	colByName := make(map[string]ColumnStoreColumn, len(declaredMeta.Options.ColumnStore.Columns))
+	for _, n := range plan.leafNodes {
+		nodeByName[n.fullPath] = n
+	}
+	for _, c := range declaredMeta.Options.ColumnStore.Columns {
+		colByName[c.Name] = c
+	}
+
+	rg := pf.RowGroups()[0]
+	chunks := rg.ColumnChunks()
+	readCol := func(name string) []parquet.Value {
+		n := nodeByName[name]
+		if n == nil {
+			t.Fatalf("missing node %q", name)
+		}
+		pr := chunks[n.leafIdx].Pages()
+		defer func() { _ = pr.Close() }()
+		var out []parquet.Value
+		buf := make([]parquet.Value, 16)
+		for {
+			pg, err := pr.ReadPage()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("ReadPage(%s): %v", name, err)
+			}
+			vr := pg.Values()
+			for {
+				k, err := vr.ReadValues(buf)
+				if k > 0 {
+					out = append(out, buf[:k]...)
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("ReadValues(%s): %v", name, err)
+				}
+			}
+		}
+		return out
+	}
+
+	checkParity := func(name string, vals []parquet.Value, wants []string) {
+		t.Helper()
+		n := nodeByName[name]
+		col := colByName[name]
+		var scratch []byte
+		if len(vals) != len(wants) {
+			t.Fatalf("%s: got %d values, want %d", name, len(vals), len(wants))
+		}
+		for i, v := range vals {
+			want := wants[i]
+			if v.IsNull() {
+				if !col.Nullable {
+					t.Fatalf("%s[%d]: unexpected NULL", name, i)
+				}
+				if want != "<NULL>" {
+					t.Fatalf("%s[%d]: got NULL, want %q", name, i, want)
+				}
+				continue
+			}
+			gotDecl, err := decodeParquetLeafToDeclaredValue(n, v, col, nil, &scratch)
+			if err != nil {
+				t.Fatalf("%s[%d] decodeParquetLeafToDeclaredValue: %v", name, i, err)
+			}
+			if gotDecl.Type != ColumnStoreValueString || gotDecl.String != want {
+				t.Fatalf("%s[%d] declared = %q (type %s), want %q", name, i, gotDecl.String, gotDecl.Type, want)
+			}
+			jsonBuf, err := appendParquetDeclaredLeafJSON(nil, n, v)
+			if err != nil {
+				t.Fatalf("%s[%d] appendParquetDeclaredLeafJSON: %v", name, i, err)
+			}
+			wantJSON := `"` + want + `"`
+			if string(jsonBuf) != wantJSON {
+				t.Fatalf("%s[%d] json = %s, want %s", name, i, jsonBuf, wantJSON)
+			}
+		}
+	}
+
+	// Unannotated INT64 -> TIMESTAMP uses space ' ' separator (NOT 'T').
+	checkParity("EventTime", readCol("EventTime"), []string{
+		"2013-07-17 00:00:00",
+		"0000-01-01 00:00:00",
+		"9999-12-31 23:59:59",
+	})
+	checkParity("EventDate", readCol("EventDate"), []string{
+		"2013-07-17",
+		"0000-01-01",
+		"9999-12-31",
+	})
+	checkParity("EventDateU16", readCol("EventDateU16"), []string{
+		"2059-09-19",
+		"2079-07-08",
+		"2149-06-06",
+	})
+	checkParity("NullableTime", readCol("NullableTime"), []string{
+		"2013-07-17 13:30:45",
+		"<NULL>",
+		"1969-12-31 23:59:59",
+	})
+	// Annotated Parquet logical types retain existing behavior unchanged.
+	checkParity("AnnotatedTS", readCol("AnnotatedTS"), []string{
+		"2013-07-17T00:00:00.123Z",
+		"1970-01-01T00:00:00Z",
+		"1970-01-01T00:00:01Z",
+	})
+	checkParity("AnnotatedDate", readCol("AnnotatedDate"), []string{
+		"2013-07-17",
+		"1970-01-01",
+		"1970-01-02",
+	})
+
+	// Plain TEXT column must still fail closed on unannotated INT64.
+	for i, v := range readCol("PlainText") {
+		var scratch []byte
+		if _, err := decodeParquetLeafToDeclaredValue(nodeByName["PlainText"], v, colByName["PlainText"], nil, &scratch); err == nil || !strings.Contains(err.Error(), "expects string, got parquet INT64") {
+			t.Fatalf("PlainText[%d] declared err = %v, want 'expects string, got parquet INT64'", i, err)
+		}
+		if _, err := appendParquetDeclaredLeafJSON(nil, nodeByName["PlainText"], v); err == nil || !strings.Contains(err.Error(), "expects string, got parquet INT64") {
+			t.Fatalf("PlainText[%d] json err = %v, want 'expects string, got parquet INT64'", i, err)
+		}
+	}
+
+	// Out-of-range dates and timestamps must fail closed on both paths.
+	for _, colName := range []string{"OutOfRangeD", "OutOfRangeTS"} {
+		for i, v := range readCol(colName) {
+			var scratch []byte
+			if _, err := decodeParquetLeafToDeclaredValue(nodeByName[colName], v, colByName[colName], nil, &scratch); err == nil || !strings.Contains(err.Error(), "out of range") {
+				t.Fatalf("%s[%d] declared err = %v, want out of range", colName, i, err)
+			}
+			if _, err := appendParquetDeclaredLeafJSON(nil, nodeByName[colName], v); err == nil || !strings.Contains(err.Error(), "out of range") {
+				t.Fatalf("%s[%d] json err = %v, want out of range", colName, i, err)
+			}
+		}
+	}
+
+	// DeclaredType parsing handles case, precision modifiers, and rejects plain strings.
+	for _, tc := range []struct {
+		decl string
+		want parquetTemporalTarget
+	}{
+		{"DATE", pqTemporalDate},
+		{"date", pqTemporalDate},
+		{"TIMESTAMP", pqTemporalTimestamp},
+		{"TIMESTAMP(6)", pqTemporalTimestamp},
+		{"TIMESTAMPTZ", pqTemporalTimestamp},
+		{"TIMESTAMPTZ(3)", pqTemporalTimestamp},
+		{"TIMESTAMP WITHOUT TIME ZONE", pqTemporalTimestamp},
+		{"TIMESTAMP WITH TIME ZONE", pqTemporalTimestamp},
+		{"TIMESTAMP(6) WITH TIME ZONE", pqTemporalTimestamp},
+		{"TEXT", pqTemporalNone},
+		{"VARCHAR(255)", pqTemporalNone},
+		{"", pqTemporalNone},
+	} {
+		if got := parquetTemporalTargetFromDeclaredType(tc.decl); got != tc.want {
+			t.Fatalf("parquetTemporalTargetFromDeclaredType(%q) = %v, want %v", tc.decl, got, tc.want)
+		}
+	}
+}
+
+func TestIngestFiles_ParquetRowSchemaEpochIntCoercion(t *testing.T) {
+	type epochRowWithID struct {
+		ID           string `parquet:"_id"`
+		EventTime    int64  `parquet:"EventTime"`
+		EventDate    int32  `parquet:"EventDate"`
+		EventDateU16 uint16 `parquet:"EventDateU16"`
+		NullableTime *int64 `parquet:"NullableTime,optional"`
+		PlainText    int64  `parquet:"PlainText"`
+	}
+
+	ts1 := int64(1374019200) // 2013-07-17 00:00:00 UTC
+	ts2 := int64(1374067845) // 2013-07-17 13:30:45 UTC
+	rows := []epochRowWithID{
+		{
+			ID:           "r0",
+			EventTime:    ts1,
+			EventDate:    15903, // 2013-07-17
+			EventDateU16: 32768, // 2059-09-19
+			NullableTime: &ts2,
+			PlainText:    42,
+		},
+		{
+			ID:           "r1",
+			EventTime:    -62167219200, // 0000-01-01 00:00:00 UTC
+			EventDate:    2932896,      // 9999-12-31
+			EventDateU16: 40000,        // 2079-07-08
+			NullableTime: nil,
+			PlainText:    99,
+		},
+	}
+
+	pqPath := filepath.Join(t.TempDir(), "row_schema_epoch.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	rowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "EventTime", Type: RowColString, DeclaredType: "TIMESTAMP"},
+			{Name: "EventDate", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "EventDateU16", Type: RowColString, DeclaredType: "DATE"},
+			{Name: "NullableTime", Type: RowColString, DeclaredType: "TIMESTAMPTZ", Nullable: true},
+			{Name: "PlainText", Type: RowColString, DeclaredType: "TEXT"},
+		},
+	}
+
+	mgr := ingestFilesOpenTestManager(t)
+	colOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: rowSchema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "hits_row_epoch", colOpts)
+
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted = %d, want 2", res.RowsInserted)
+	}
+
+	r0, found, err := col.GetRow([]byte("r0"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r0): found=%v err=%v", found, err)
+	}
+	if r0[0].String != "2013-07-17 00:00:00" {
+		t.Fatalf("r0.EventTime = %q, want %q", r0[0].String, "2013-07-17 00:00:00")
+	}
+	if r0[1].String != "2013-07-17" {
+		t.Fatalf("r0.EventDate = %q, want %q", r0[1].String, "2013-07-17")
+	}
+	if r0[2].String != "2059-09-19" {
+		t.Fatalf("r0.EventDateU16 = %q, want %q", r0[2].String, "2059-09-19")
+	}
+	if r0[3].IsNull || r0[3].String != "2013-07-17 13:30:45" {
+		t.Fatalf("r0.NullableTime = %+v, want %q", r0[3], "2013-07-17 13:30:45")
+	}
+	if r0[4].String != "42" {
+		t.Fatalf("r0.PlainText = %q, want %q (must not coerce plain TEXT)", r0[4].String, "42")
+	}
+
+	r1, found, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r1): found=%v err=%v", found, err)
+	}
+	if r1[0].String != "0000-01-01 00:00:00" {
+		t.Fatalf("r1.EventTime = %q, want %q", r1[0].String, "0000-01-01 00:00:00")
+	}
+	if r1[1].String != "9999-12-31" {
+		t.Fatalf("r1.EventDate = %q, want %q", r1[1].String, "9999-12-31")
+	}
+	if r1[2].String != "2079-07-08" {
+		t.Fatalf("r1.EventDateU16 = %q, want %q", r1[2].String, "2079-07-08")
+	}
+	if !r1[3].IsNull {
+		t.Fatalf("r1.NullableTime = %+v, want NULL", r1[3])
+	}
+	if r1[4].String != "99" {
+		t.Fatalf("r1.PlainText = %q, want %q", r1[4].String, "99")
+	}
+
+	// Out-of-range epoch seconds must fail closed through IngestFiles.
+	badRows := []epochRowWithID{
+		{ID: "bad", EventTime: 253402300800, EventDate: 0, EventDateU16: 0, PlainText: 1},
+	}
+	badPath := filepath.Join(t.TempDir(), "row_schema_epoch_bad.parquet")
+	if err := parquet.WriteFile(badPath, badRows); err != nil {
+		t.Fatalf("write bad parquet: %v", err)
+	}
+	if _, err := col.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	}); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("out-of-range IngestFiles err = %v, want out of range", err)
+	}
+}

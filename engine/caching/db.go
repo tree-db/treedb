@@ -28900,7 +28900,13 @@ planned:
 	runValueGC := true
 	if isAutomaticPeriodic && !forceObservedSourceGC {
 		if runLeafGC {
-			runLeafGC = db.shouldRunAutomaticPeriodicLeafGC()
+			if opts.periodic && db.nonCOWLeafMaintenanceEnabled() {
+				// Bounded non-COW leaf maintenance owns periodic leaf scheduling
+				// and backoff; keep the WAL-off fallback strictly value-log-only.
+				runLeafGC = false
+			} else {
+				runLeafGC = db.shouldRunAutomaticPeriodicLeafGC()
+			}
 		}
 		if !db.hasClosedOrdinaryValueLogCandidate() {
 			runValueGC = false
@@ -37883,8 +37889,9 @@ func (db *DB) HasPrefixes(prefixes [][]byte) ([]bool, error) {
 
 func (db *DB) maybeRunLeafGenerationPackMaintenance(runGC bool, quiet bool, admission leafGenerationPackMaintenanceAdmission, opts vlogGenerationMaintenanceOptions) (attempted bool, ran bool, err error) {
 	// Eligible WAL-on/private-COW stores use the named bounded path only.
-	// Never fall through to the older full-cache copy fence for these stores.
-	if db.privateCOWLeafPackEnabled() {
+	// Periodic non-COW ticks similarly stay on nonCOWLeafMaintenance so backoff
+	// and attempt timestamps cannot be bypassed by the legacy pack path.
+	if db.privateCOWLeafPackEnabled() || (opts.periodic && db.nonCOWLeafMaintenanceEnabled()) {
 		return false, false, nil
 	}
 

@@ -51,6 +51,7 @@ type nonCOWLeafMaintenanceState struct {
 	packBackoffUntilNS      atomic.Int64
 	gcTimeoutStreak         atomic.Uint64
 	gcBackoffUntilNS        atomic.Int64
+	gcSoftCooldownUntilNS   atomic.Int64
 	timeoutShift            atomic.Int32
 }
 
@@ -98,6 +99,17 @@ func (st *nonCOWLeafMaintenanceState) gcBackoffActive(now time.Time) bool {
 	}
 	until := st.gcBackoffUntilNS.Load()
 	return until != 0 && now.UnixNano() < until
+}
+
+func (st *nonCOWLeafMaintenanceState) gcCooldownActive(now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	if st.gcBackoffActive(now) {
+		return true
+	}
+	softUntil := st.gcSoftCooldownUntilNS.Load()
+	return softUntil != 0 && now.UnixNano() < softUntil
 }
 
 func isNonCOWLeafTimeoutError(err error) bool {
@@ -332,12 +344,14 @@ func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase st
 	if err == nil {
 		st.gcTimeoutStreak.Store(0)
 		st.gcBackoffUntilNS.Store(0)
+		st.gcSoftCooldownUntilNS.Store(0)
 		return nil
 	}
 	if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
-		// Concurrent root advances during capture/revalidation are benign; keep
-		// the normal completion-based GC cooldown without escalating backoff or
-		// spamming notifyError.
+		// Concurrent root advances during capture/revalidation are benign; apply
+		// a soft completion-based cooldown to both standalone and follow-up GC
+		// without escalating timeout streak or spamming notifyError.
+		advanceAtomicInt64Max(&st.gcSoftCooldownUntilNS, end.Add(nonCOWLeafGCMinInterval).UnixNano())
 		return nil
 	}
 	streak := st.gcTimeoutStreak.Add(1)
@@ -396,7 +410,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 	if !db.nonCOWLeafGCEnabled() || st == nil {
 		return false
 	}
-	if st.gcBackoffActive(now) {
+	if st.gcCooldownActive(now) {
 		return false
 	}
 	if last := st.lastGCAttemptNS.Load(); last != 0 && now.Sub(time.Unix(0, last)) < nonCOWLeafGCMinInterval {
@@ -506,6 +520,8 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		packSoftCooldown bool
 		packBackoff      time.Duration
 		packSliceErr     error
+		packCallbackDone bool
+		gcReturnedErr    error
 	)
 	defer func() {
 		end := time.Now()
@@ -531,6 +547,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
 	}, func() error {
+		defer func() { packCallbackDone = true }()
 		ctx, cancel := db.leafGenerationPackMaintenanceContext(nonCOWLeafPackTimeout)
 		protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 		packStats, packErr = runner.LeafGenerationPackRunOnce(ctx, backenddb.LeafGenerationPackFromPlanOptions{
@@ -605,9 +622,9 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 
 		// Follow up with bounded LeafGenerationGC so newly-dead and previously-dead
 		// sealed generations and obsolete manifests are reclaimed, while respecting
-		// GC backoff and skipping redundant GC immediately after a timed-out pack.
+		// GC backoff/stale cooldown and skipping redundant GC immediately after a timed-out pack.
 		gcNow := time.Now()
-		if st.gcBackoffActive(gcNow) {
+		if st.gcCooldownActive(gcNow) {
 			return nil
 		}
 		if packTimedOut {
@@ -642,16 +659,33 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			leafProgress := gcStats.GenerationsDeleted > 0 || gcStats.ManifestRevisionsDeleted > 0 || gcStats.FilesDeleted > 0
 			db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 			if gcErr != nil {
-				return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
+				gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
+				return gcReturnedErr
 			}
 			if pruner, ok := db.backend.(backendLeafGenerationDeletedPruner); ok && gcCtx.Err() == nil {
 				if _, _, pruneErr := pruner.PruneDeletedLeafGenerations(); pruneErr != nil {
-					return db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
+					gcReturnedErr = db.recordNonCOWLeafGCOutcome(st, "GC prune", gcTimeout, sealedGens, sealedBytes, time.Now(), pruneErr)
+					return gcReturnedErr
 				}
 			}
 			return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), nil)
 		}
 		return nil
 	})
+	if err != nil && (!packCallbackDone || (packSliceErr == nil && gcReturnedErr == nil)) {
+		// Pre-callback RefreshValueLogSet or post-callback reconciliation failure:
+		// preserve pack error telemetry and completion-based cooldown without
+		// double-counting follow-up GC errors or benign stale-root outcomes.
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			packSoftCooldown = true
+		} else {
+			packSliceErr = err
+			if !packTimedOut {
+				packTimedOut = true
+				streak := st.packTimeoutStreak.Add(1)
+				packBackoff = nonCOWLeafBackoffDuration(streak)
+			}
+		}
+	}
 	return true, err
 }

@@ -160,6 +160,32 @@ func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protected
 	return roots, valueLogRootCount, baseRootCount, nil
 }
 
+// reachabilityExtraWorkerTokens bounds extra concurrent outer-leaf decode
+// workers across all open DBs in the process so concurrent reachability scans
+// cannot fan out to 8*N parallel zstd+AES-GCM decoders. Chunk 0 always runs on
+// the caller goroutine without waiting for a token, preventing starvation and
+// deadlock.
+var reachabilityExtraWorkerTokens = make(chan struct{}, 1)
+
+func acquireReachabilityExtraWorkers(want int) int {
+	acquired := 0
+	for acquired < want {
+		select {
+		case reachabilityExtraWorkerTokens <- struct{}{}:
+			acquired++
+		default:
+			return acquired
+		}
+	}
+	return acquired
+}
+
+func releaseReachabilityExtraWorkers(n int) {
+	for i := 0; i < n; i++ {
+		<-reachabilityExtraWorkerTokens
+	}
+}
+
 func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, opts maintenanceReachabilityScanOptions) (result maintenanceReachabilityResult, scanErr error) {
 	defer func() {
 		if scanErr != nil {
@@ -400,13 +426,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
 		count := n.Count()
 		result.recordsScanned += int64(count)
-		for i := uint16(0); i < count; i++ {
-			_, ptr, flags, err := n.GetLeafValueView(i)
-			if err != nil {
-				return err
-			}
-			if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
-				continue
+		return n.ForEachLeafValuePtr(func(ptr page.ValuePtr) error {
+			if !page.IsValueLogFileID(ptr.FileID) {
+				return nil
 			}
 			result.valuePointerRecords++
 			if isOuterLeaf {
@@ -433,7 +455,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						if _, ok := starts[start]; ok {
 							result.counters.GroupedRecordDedupeHits++
 							segmentTallies[ptr.FileID] = tally
-							continue
+							return nil
 						}
 						starts[start] = struct{}{}
 					}
@@ -453,7 +475,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if collectLive {
 					segmentTallies[ptr.FileID] = tally
 				}
-				continue
+				return nil
 			}
 
 			if entry.valueLogTallies == nil {
@@ -498,7 +520,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					entry.groupedRecords[ptr.FileID] = append(entry.groupedRecords[ptr.FileID], start)
 					entry.valueLogTallies[ptr.FileID] = tally
-					continue
+					return nil
 				}
 				result.recordLengthLookups++
 				hint := page.ValuePtrRecordLength(ptr)
@@ -513,8 +535,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				tally.liveRecords++
 			}
 			entry.valueLogTallies[ptr.FileID] = tally
-		}
-		return nil
+			return nil
+		})
 	}
 
 	var recordMemoLeafFiles func(uint64)
@@ -848,8 +870,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		readChecksum := snap.reader.ReadChecksumEnabled()
 		maxWorkers := runtime.GOMAXPROCS(0)
-		if maxWorkers > 8 {
-			maxWorkers = 8
+		maxCap := cap(reachabilityExtraWorkerTokens) + 1
+		if maxWorkers > maxCap {
+			maxWorkers = maxCap
 		}
 		if maxWorkers < 1 {
 			maxWorkers = 1
@@ -1025,17 +1048,22 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				wr.outerLeafBytes += int64(len(data))
 				count := n.Count()
 				wr.recordsScanned += int64(count)
-				for k := uint16(0); k < count; k++ {
-					_, ptr, flags, err := n.GetLeafValueView(k)
-					if err != nil {
-						return err
+				return n.ForEachLeafValuePtr(func(ptr page.ValuePtr) error {
+					if !page.IsValueLogFileID(ptr.FileID) {
+						return nil
 					}
-					if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
-						continue
+					if wr.ptrs == nil {
+						initCap := r.end - r.start
+						if initCap < 64 {
+							initCap = 64
+						} else if initCap > 4096 {
+							initCap = 4096
+						}
+						wr.ptrs = make([]scannedPtr, 0, initCap)
 					}
 					wr.ptrs = append(wr.ptrs, scannedPtr{pageID: item.pageID, ptr: ptr})
-				}
-				return nil
+					return nil
+				})
 			}
 
 			nextCtxCheck := r.start
@@ -1210,47 +1238,54 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 			}
 			waveLen := waveEnd - waveStart
-			workers := maxWorkers
-			if waveLen < 32 {
-				workers = 1
-			}
-			chunks = chunks[:0]
-			if workers <= 1 {
-				chunks = append(chunks, chunkRange{start: waveStart, end: waveEnd})
-			} else {
-				pos := waveStart
-				for w := 0; w < workers && pos < waveEnd; w++ {
-					end := waveStart + waveLen*(w+1)/workers
-					if end <= pos {
-						end = pos + 1
-					}
-					for end < waveEnd &&
-						pendingOuterLeaves[end].fileID == pendingOuterLeaves[end-1].fileID &&
-						pendingOuterLeaves[end].offset == pendingOuterLeaves[end-1].offset {
-						end++
-					}
-					if end > waveEnd {
-						end = waveEnd
-					}
-					chunks = append(chunks, chunkRange{start: pos, end: end})
-					pos = end
+			results := func() []workerResult {
+				extraWorkers := 0
+				if maxWorkers > 1 && waveLen >= 32 {
+					extraWorkers = acquireReachabilityExtraWorkers(maxWorkers - 1)
 				}
-			}
+				defer releaseReachabilityExtraWorkers(extraWorkers)
 
-			results := make([]workerResult, len(chunks))
-			if len(chunks) == 1 {
-				results[0] = processRange(chunks[0])
-			} else {
+				workers := 1 + extraWorkers
+				chunks = chunks[:0]
+				if workers <= 1 {
+					chunks = append(chunks, chunkRange{start: waveStart, end: waveEnd})
+				} else {
+					pos := waveStart
+					for w := 0; w < workers && pos < waveEnd; w++ {
+						end := waveStart + waveLen*(w+1)/workers
+						if end <= pos {
+							end = pos + 1
+						}
+						for end < waveEnd &&
+							pendingOuterLeaves[end].fileID == pendingOuterLeaves[end-1].fileID &&
+							pendingOuterLeaves[end].offset == pendingOuterLeaves[end-1].offset {
+							end++
+						}
+						if end > waveEnd {
+							end = waveEnd
+						}
+						chunks = append(chunks, chunkRange{start: pos, end: end})
+						pos = end
+					}
+				}
+
+				res := make([]workerResult, len(chunks))
+				if len(chunks) == 1 {
+					res[0] = processRange(chunks[0])
+					return res
+				}
 				var wg sync.WaitGroup
-				for ci, ch := range chunks {
+				for ci := 1; ci < len(chunks); ci++ {
 					wg.Add(1)
 					go func(idx int, r chunkRange) {
 						defer wg.Done()
-						results[idx] = processRange(r)
-					}(ci, ch)
+						res[idx] = processRange(r)
+					}(ci, chunks[ci])
 				}
+				res[0] = processRange(chunks[0])
 				wg.Wait()
-			}
+				return res
+			}()
 			for i := range results {
 				if results[i].err != nil {
 					return results[i].err

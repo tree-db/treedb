@@ -176,8 +176,8 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 	if err != nil {
 		t.Fatalf("prepare single: %v", err)
 	}
-	if !prepSingle.rollbackPostPinRingOnly || prepSingle.rollbackPostPin != nil {
-		t.Fatalf("expected ring-only rollback on single-watermark prepare, got ringOnly=%v snap=%v", prepSingle.rollbackPostPinRingOnly, prepSingle.rollbackPostPin)
+	if !prepSingle.rollbackPostPinUndo.active || prepSingle.rollbackPostPin != nil {
+		t.Fatalf("expected O(delta) undo rollback on single-watermark prepare, got undoActive=%v snap=%v", prepSingle.rollbackPostPinUndo.active, prepSingle.rollbackPostPin)
 	}
 	if st := a.PostPinTrackerStats(); st.RingLen != 2 {
 		t.Fatalf("RingLen after single prepare=%d, want 2", st.RingLen)
@@ -186,12 +186,12 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 		t.Fatalf("abort single: %v", err)
 	}
 	if st := a.PostPinTrackerStats(); !st.Active || st.RingLen != 1 {
-		t.Fatalf("expected active tracker with RingLen=1 after ring-only rollback, got %+v", st)
+		t.Fatalf("expected active tracker with RingLen=1 after O(delta) rollback, got %+v", st)
 	}
 
-	// Exceeding the snapshot budget must NOT deep-copy under a.mu even when
-	// limits is nil (ordinary durable-root prepares); aborting degrades safely
-	// via Reset().
+	// Exceeding the old snapshot budget must NOT deep-copy or call Reset() on
+	// abort even when limits is nil (ordinary durable-root prepares); O(delta)
+	// undo preserves Active and all retained birth chunks across aborts.
 	for _, tc := range []struct {
 		name   string
 		limits *COWPrepareLimitsV1
@@ -223,6 +223,7 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 				pageID := uint64(i)*freelistChunkSize + 2
 				a.cow.postPin.RecordAlloc(pageID, 150)
 			}
+			beforeChunks := a.cow.postPin.Stats().BornChunks
 			a.mu.Unlock()
 			intervalCap, err := NewIntervalCapability(180, []uint64{100, 180}, 0, false, false)
 			if err != nil {
@@ -232,14 +233,14 @@ func TestAllocatorCOWPostPinTracker_BoundedRollbackAndSingleWatermarkRingOnly(t 
 			if err != nil {
 				t.Fatalf("prepare %s: %v", tc.name, err)
 			}
-			if !prepLim.rollbackPostPinReset || prepLim.rollbackPostPin != nil {
-				t.Fatalf("expected O(1) reset rollback for %s, got reset=%v snap=%v", tc.name, prepLim.rollbackPostPinReset, prepLim.rollbackPostPin)
+			if !prepLim.rollbackPostPinUndo.active || prepLim.rollbackPostPin != nil {
+				t.Fatalf("expected O(delta) undo rollback for %s, got undoActive=%v snap=%v", tc.name, prepLim.rollbackPostPinUndo.active, prepLim.rollbackPostPin)
 			}
 			if err := a.AbortCOWCandidateV1(prepLim); err != nil {
 				t.Fatalf("abort %s: %v", tc.name, err)
 			}
-			if st := a.PostPinTrackerStats(); st.Active || st.BornChunks != 0 || st.RingLen != 0 {
-				t.Fatalf("expected Reset() rollback after %s abort, got %+v", tc.name, st)
+			if st := a.PostPinTrackerStats(); !st.Active || st.BornChunks != beforeChunks || st.RingLen != 1 {
+				t.Fatalf("expected O(delta) rollback preserving %d born chunks and RingLen=1 after %s abort, got %+v", beforeChunks, tc.name, st)
 			}
 		})
 	}
@@ -293,5 +294,130 @@ func TestPostPinTracker_BoundedScanAndRotatingCursor(t *testing.T) {
 	}
 	if st := p.Stats(); st.Promoted != 2 || st.RingLen != 2 {
 		t.Fatalf("unexpected stats after bounded rotating sweeps: %+v", st)
+	}
+}
+
+func TestPostPinTracker_PrePinAllocatedPagesRetainBirthAcrossLagCatchup(t *testing.T) {
+	a, p := openTestCOWAllocator(t, 16)
+	a.ConfigurePostPinTracker(PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   16,
+		RetiredRingCap: 4096,
+	})
+
+	// 1. Allocate pages while unpinned (lag == 0); births must be retained continuously.
+	preID1, err := a.Alloc(0)
+	if err != nil {
+		t.Fatalf("pre Alloc 1: %v", err)
+	}
+	preID2, err := a.AllocAppend()
+	if err != nil {
+		t.Fatalf("pre AllocAppend 2: %v", err)
+	}
+	a.mu.Lock()
+	preBorn1 := a.cow.postPin.BornSeq(preID1)
+	preBorn2 := a.cow.postPin.BornSeq(preID2)
+	a.mu.Unlock()
+	if preBorn1 == 0 || preBorn2 == 0 {
+		t.Fatalf("expected non-zero bornSeq for pages allocated while unpinned (lag==0), got (%d,%d)", preBorn1, preBorn2)
+	}
+
+	// 2. Verify unpinned prepare does NOT deep-copy bornChunks via Snapshot().
+	capNoLag, err := NewIntervalCapability(100, []uint64{100}, 0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepUnpinned, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(2, 105, CandidateIDV1{20}, capNoLag, nil, 0, NewCandidatePageSinkV1(), nil)
+	if err != nil {
+		t.Fatalf("prepare unpinned: %v", err)
+	}
+	if prepUnpinned.rollbackPostPin != nil {
+		t.Fatalf("expected zero full-map postPin Snapshot() on unpinned prepare, got %+v", prepUnpinned.rollbackPostPin)
+	}
+	if err := a.AbortCOWCandidateV1(prepUnpinned); err != nil {
+		t.Fatalf("abort unpinned: %v", err)
+	}
+	a.mu.Lock()
+	if a.cow.postPin.undo != nil {
+		a.mu.Unlock()
+		t.Fatal("expected postPin.undo detached (nil) after AbortCOWCandidateV1")
+	}
+	a.mu.Unlock()
+
+	// 3. Activate via lag >= threshold, then clear lag (lag == 0): pre-pin bornSeq MUST survive.
+	a.mu.Lock()
+	if !a.cow.postPin.UpdateActivation(200, 100) {
+		a.mu.Unlock()
+		t.Fatal("expected activation at lag=100")
+	}
+	if a.cow.postPin.UpdateActivation(200, 199) {
+		a.mu.Unlock()
+		t.Fatal("expected deactivation at lag=1")
+	}
+	afterCatchup1 := a.cow.postPin.BornSeq(preID1)
+	afterCatchup2 := a.cow.postPin.BornSeq(preID2)
+	a.mu.Unlock()
+	if afterCatchup1 != preBorn1 || afterCatchup2 != preBorn2 {
+		t.Fatalf("bornSeq wiped on lag catch-up: before=(%d,%d) after=(%d,%d)", preBorn1, preBorn2, afterCatchup1, afterCatchup2)
+	}
+
+	// 4. Acquire a long-lived snapshot pin at commit 200 and overwrite pages across 500 commits;
+	// verify post-pin allocated pages are reclaimed while pre-pin pages remain protected.
+	const pinnedCommit = uint64(200)
+	const numCommits = 500
+	genID := uint64(2)
+	live := []uint64{preID1, preID2}
+	var lastHW uint64
+	var totalPromoted uint64
+	for step := uint64(1); step <= numCommits; step++ {
+		seq := pinnedCommit + step
+		capPin, err := NewIntervalCapability(pinnedCommit, []uint64{pinnedCommit, seq}, 0, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var newIDs []uint64
+		for i := 0; i < 4; i++ {
+			id, err := a.Alloc(0)
+			if err != nil {
+				t.Fatalf("step %d Alloc %d: %v", step, i, err)
+			}
+			newIDs = append(newIDs, id)
+		}
+		var retires []COWRetirementV1
+		if step > 1 {
+			retires = []COWRetirementV1{{PageIDs: live, LastReachableCommitSeq: seq - 1}}
+		} else {
+			retires = []COWRetirementV1{{PageIDs: []uint64{preID1, preID2}, LastReachableCommitSeq: seq - 1}}
+		}
+		live = newIDs
+		genID++
+		prep, err := a.PrepareCOWCandidateRetiringWithIntervalLimitsV1(genID, seq, CandidateIDV1{byte(step), byte(step >> 8)}, capPin, retires, 0, NewCandidatePageSinkV1(), nil)
+		if err != nil {
+			t.Fatalf("step %d prepare: %v", step, err)
+		}
+		if prep.rollbackPostPin != nil {
+			t.Fatalf("step %d unexpectedly took full-map postPin Snapshot()", step)
+		}
+		materializeAllocatorCOWCandidateForTest(t, p, prep)
+		if err := a.ActivateCOWCandidateV1(prep); err != nil {
+			t.Fatalf("step %d activate: %v", step, err)
+		}
+		if err := a.PublishActivatedCOWPrefixWithIntervalV1([]*PreparedCOWCandidateV1{prep}, capPin); err != nil {
+			t.Fatalf("step %d publish: %v", step, err)
+		}
+		a.mu.Lock()
+		if a.cow.postPin.undo != nil {
+			a.mu.Unlock()
+			t.Fatalf("step %d: expected postPin.undo detached (nil) after ActivateCOWCandidateV1", step)
+		}
+		a.mu.Unlock()
+		lastHW = prep.Candidate().Generation().HighWater()
+		totalPromoted = a.PostPinTrackerStats().Promoted
+	}
+	if totalPromoted == 0 {
+		t.Fatalf("expected post-pin pages reclaimed across 500 commits, got promoted=0 highWater=%d", lastHW)
+	}
+	if lastHW >= 500 {
+		t.Fatalf("expected bounded highWater with post-pin reuse across 500x4 overwrites, got %d", lastHW)
 	}
 }

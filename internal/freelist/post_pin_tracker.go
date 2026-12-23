@@ -189,23 +189,91 @@ type postPinSnapshot struct {
 	dropped    uint64
 }
 
+type bornUndoEntry struct {
+	pageID      uint64
+	prevBornSeq uint64
+}
+
+type ringUndoOp uint8
+
+const (
+	ringUndoAppend ringUndoOp = iota
+	ringUndoSwapRemove
+)
+
+type ringUndoEntry struct {
+	op    ringUndoOp
+	idx   int
+	entry postPinRetiredEntry
+}
+
+type dirtyUndoOp uint8
+
+const (
+	dirtyUndoAdd dirtyUndoOp = iota
+	dirtyUndoRemove
+)
+
+type dirtyUndoEntry struct {
+	op      dirtyUndoOp
+	idx     int
+	chunkNo uint64
+}
+
+type postPinDeactivateUndo struct {
+	ring             []postPinRetiredEntry
+	ringCursor       int
+	dirtyChunks      map[uint64]struct{}
+	dirtyChunkQueue  []uint64
+	dirtyChunkCursor int
+}
+
+// postPinUndoLog records only the per-prepare deltas made to PostPinTracker
+// so prepare/abort stays O(delta) with zero deep-copy of bornChunks under a.mu.
+// Allocated inline as a value field on PreparedCOWCandidateV1 when unused.
+type postPinUndoLog struct {
+	active            bool
+	prevActive        bool
+	prevRingCursor    int
+	prevRingDropped   uint64
+	prevDirtyCursor   int
+	prevPromoted      uint64
+	prevStaleDropped  uint64
+	prevActivations   uint64
+	prevDeactivations uint64
+	prevMaxBornChunk  uint64
+	createdChunks     []uint64
+	born              []bornUndoEntry
+	ring              []ringUndoEntry
+	dirty             []dirtyUndoEntry
+	deactivated       *postPinDeactivateUndo
+	trimmedChunks     map[uint64]*[freelistChunkSize]uint64
+}
+
 // PostPinTracker is an ephemeral, zero-disk-format-change tracker for pages
-// allocated and retired strictly after lagging point pins. It activates lazily
-// when currentCommitSeq - minPinned >= lagThreshold, tracks chunked birth
-// commits reset on re-allocation, and maintains a bounded ring of post-pin
-// retired pages. Discarding it on crash/reopen safely degrades all pre-existing
-// pages to bornSeq == 0 (standard single-watermark reuse).
+// allocated and retired strictly after lagging point pins. When enabled, it
+// retains sparse chunked birth commits continuously (trimming only chunks above
+// highWater), activates interval retirement tracking lazily when
+// currentCommitSeq - minPinned >= lagThreshold, and backs up the bounded
+// retired ring with a dirty-chunk queue so burst prunes (>RetiredRingCap) never
+// lose interval reuse eligibility. Discarding it on crash/reopen safely degrades
+// all pre-existing pages to bornSeq == 0 (standard single-watermark reuse).
 type PostPinTracker struct {
-	opts          PostPinTrackerOptions
-	active        bool
-	bornChunks    map[uint64]*[freelistChunkSize]uint64
-	ring          []postPinRetiredEntry
-	ringCursor    int
-	ringDropped   uint64
-	promoted      uint64
-	staleDropped  uint64
-	activations   uint64
-	deactivations uint64
+	opts             PostPinTrackerOptions
+	active           bool
+	bornChunks       map[uint64]*[freelistChunkSize]uint64
+	maxBornChunk     uint64
+	ring             []postPinRetiredEntry
+	ringCursor       int
+	ringDropped      uint64
+	dirtyChunks      map[uint64]struct{}
+	dirtyChunkQueue  []uint64
+	dirtyChunkCursor int
+	promoted         uint64
+	staleDropped     uint64
+	activations      uint64
+	deactivations    uint64
+	undo             *postPinUndoLog
 }
 
 // NewPostPinTracker constructs a PostPinTracker with safe defaults.
@@ -257,12 +325,229 @@ func (p *PostPinTracker) Reset() {
 	}
 	p.active = false
 	p.bornChunks = nil
+	p.maxBornChunk = 0
 	p.ring = nil
 	p.ringCursor = 0
+	p.dirtyChunks = nil
+	p.dirtyChunkQueue = nil
+	p.dirtyChunkCursor = 0
+	p.undo = nil
 }
 
-// UpdateActivation lazily activates the tracker once commit lag meets or
-// exceeds LagThreshold and deactivates it (reclaiming memory) once lag clears.
+func (p *PostPinTracker) beginUndo(log *postPinUndoLog) {
+	if p == nil || !p.opts.Enabled || log == nil {
+		return
+	}
+	*log = postPinUndoLog{
+		active:            true,
+		prevActive:        p.active,
+		prevRingCursor:    p.ringCursor,
+		prevRingDropped:   p.ringDropped,
+		prevDirtyCursor:   p.dirtyChunkCursor,
+		prevPromoted:      p.promoted,
+		prevStaleDropped:  p.staleDropped,
+		prevActivations:   p.activations,
+		prevDeactivations: p.deactivations,
+		prevMaxBornChunk:  p.maxBornChunk,
+	}
+	p.undo = log
+}
+
+func (p *PostPinTracker) commitUndo(log *postPinUndoLog) {
+	if p == nil {
+		return
+	}
+	if p.undo == log {
+		p.undo = nil
+	}
+	if log != nil {
+		*log = postPinUndoLog{}
+	}
+}
+
+func (p *PostPinTracker) rollbackUndo(log *postPinUndoLog) {
+	if p == nil || log == nil || !log.active {
+		return
+	}
+	if p.undo == log {
+		p.undo = nil
+	}
+	if log.deactivated != nil {
+		p.ring = log.deactivated.ring
+		p.ringCursor = log.deactivated.ringCursor
+		p.dirtyChunks = log.deactivated.dirtyChunks
+		p.dirtyChunkQueue = log.deactivated.dirtyChunkQueue
+		p.dirtyChunkCursor = log.deactivated.dirtyChunkCursor
+	}
+	for i := len(log.dirty) - 1; i >= 0; i-- {
+		u := log.dirty[i]
+		switch u.op {
+		case dirtyUndoAdd:
+			if n := len(p.dirtyChunkQueue); n > 0 {
+				p.dirtyChunkQueue = p.dirtyChunkQueue[:n-1]
+			}
+			delete(p.dirtyChunks, u.chunkNo)
+		case dirtyUndoRemove:
+			if p.dirtyChunks == nil {
+				p.dirtyChunks = make(map[uint64]struct{})
+			}
+			p.dirtyChunks[u.chunkNo] = struct{}{}
+			if u.idx >= len(p.dirtyChunkQueue) {
+				p.dirtyChunkQueue = append(p.dirtyChunkQueue, u.chunkNo)
+			} else {
+				p.dirtyChunkQueue = append(p.dirtyChunkQueue, p.dirtyChunkQueue[u.idx])
+				p.dirtyChunkQueue[u.idx] = u.chunkNo
+			}
+		}
+	}
+	for i := len(log.ring) - 1; i >= 0; i-- {
+		u := log.ring[i]
+		switch u.op {
+		case ringUndoAppend:
+			if n := len(p.ring); n > 0 {
+				p.ring[n-1] = postPinRetiredEntry{}
+				p.ring = p.ring[:n-1]
+			}
+		case ringUndoSwapRemove:
+			if u.idx >= len(p.ring) {
+				p.ring = append(p.ring, u.entry)
+			} else {
+				p.ring = append(p.ring, p.ring[u.idx])
+				p.ring[u.idx] = u.entry
+			}
+		}
+	}
+	if len(log.trimmedChunks) > 0 {
+		if p.bornChunks == nil {
+			p.bornChunks = make(map[uint64]*[freelistChunkSize]uint64, len(log.trimmedChunks))
+		}
+		for chunkNo, chunk := range log.trimmedChunks {
+			p.bornChunks[chunkNo] = chunk
+			if chunkNo > p.maxBornChunk {
+				p.maxBornChunk = chunkNo
+			}
+		}
+	}
+	for i := len(log.born) - 1; i >= 0; i-- {
+		u := log.born[i]
+		chunkNo := u.pageID >> freelistChunkShift
+		offset := u.pageID & (freelistChunkSize - 1)
+		if u.prevBornSeq == 0 {
+			if chunk := p.bornChunks[chunkNo]; chunk != nil {
+				chunk[offset] = 0
+			}
+			continue
+		}
+		if p.bornChunks == nil {
+			p.bornChunks = make(map[uint64]*[freelistChunkSize]uint64)
+		}
+		chunk := p.bornChunks[chunkNo]
+		if chunk == nil {
+			chunk = new([freelistChunkSize]uint64)
+			p.bornChunks[chunkNo] = chunk
+		}
+		chunk[offset] = u.prevBornSeq
+		if chunkNo > p.maxBornChunk {
+			p.maxBornChunk = chunkNo
+		}
+	}
+	for i := len(log.createdChunks) - 1; i >= 0; i-- {
+		delete(p.bornChunks, log.createdChunks[i])
+	}
+	p.active = log.prevActive
+	p.ringCursor = log.prevRingCursor
+	p.ringDropped = log.prevRingDropped
+	p.dirtyChunkCursor = log.prevDirtyCursor
+	p.promoted = log.prevPromoted
+	p.staleDropped = log.prevStaleDropped
+	p.activations = log.prevActivations
+	p.deactivations = log.prevDeactivations
+	p.maxBornChunk = log.prevMaxBornChunk
+	*log = postPinUndoLog{}
+}
+
+func (p *PostPinTracker) markDirtyChunk(chunkNo uint64) {
+	if p.dirtyChunks == nil {
+		p.dirtyChunks = make(map[uint64]struct{})
+	}
+	if _, exists := p.dirtyChunks[chunkNo]; exists {
+		return
+	}
+	p.dirtyChunks[chunkNo] = struct{}{}
+	p.dirtyChunkQueue = append(p.dirtyChunkQueue, chunkNo)
+	if p.undo != nil {
+		p.undo.dirty = append(p.undo.dirty, dirtyUndoEntry{op: dirtyUndoAdd, chunkNo: chunkNo})
+	}
+}
+
+func (p *PostPinTracker) removeDirtyChunkAt(idx int) {
+	chunkNo := p.dirtyChunkQueue[idx]
+	last := len(p.dirtyChunkQueue) - 1
+	p.dirtyChunkQueue[idx] = p.dirtyChunkQueue[last]
+	p.dirtyChunkQueue = p.dirtyChunkQueue[:last]
+	delete(p.dirtyChunks, chunkNo)
+	if p.undo != nil {
+		p.undo.dirty = append(p.undo.dirty, dirtyUndoEntry{op: dirtyUndoRemove, idx: idx, chunkNo: chunkNo})
+	}
+}
+
+func (p *PostPinTracker) removeRingEntryAt(idx int) {
+	removed := p.ring[idx]
+	last := len(p.ring) - 1
+	p.ring[idx] = p.ring[last]
+	p.ring[last] = postPinRetiredEntry{}
+	p.ring = p.ring[:last]
+	if p.undo != nil {
+		p.undo.ring = append(p.undo.ring, ringUndoEntry{op: ringUndoSwapRemove, idx: idx, entry: removed})
+	}
+}
+
+// TrimAboveHighWater drops sparse birth chunks strictly at or above highWater.
+// Chunks containing any page ID < highWater are retained.
+func (p *PostPinTracker) TrimAboveHighWater(highWater uint64) {
+	if p == nil || !p.opts.Enabled {
+		return
+	}
+	if len(p.bornChunks) == 0 && len(p.dirtyChunkQueue) == 0 {
+		return
+	}
+	trimAll := highWater == 0
+	var maxChunk uint64
+	if !trimAll {
+		maxChunk = (highWater - 1) >> freelistChunkShift
+		if p.maxBornChunk <= maxChunk && len(p.dirtyChunkQueue) == 0 {
+			return
+		}
+	}
+	var nextMax uint64
+	for chunkNo, chunk := range p.bornChunks {
+		if trimAll || chunkNo > maxChunk {
+			if p.undo != nil {
+				if p.undo.trimmedChunks == nil {
+					p.undo.trimmedChunks = make(map[uint64]*[freelistChunkSize]uint64)
+				}
+				p.undo.trimmedChunks[chunkNo] = chunk
+			}
+			delete(p.bornChunks, chunkNo)
+			continue
+		}
+		if chunkNo > nextMax {
+			nextMax = chunkNo
+		}
+	}
+	p.maxBornChunk = nextMax
+	for i := len(p.dirtyChunkQueue) - 1; i >= 0; i-- {
+		if trimAll || p.dirtyChunkQueue[i] > maxChunk {
+			p.removeDirtyChunkAt(i)
+		}
+	}
+}
+
+// UpdateActivation lazily activates interval retirement tracking once commit
+// lag meets or exceeds LagThreshold and deactivates it once lag clears while
+// retaining sparse bornChunks continuously so pre-pin pages keep their birth
+// commits across lag catch-up. Call TrimAboveHighWater after deactivation to
+// drop chunks past logical highWater.
 func (p *PostPinTracker) UpdateActivation(currentCommitSeq, minPinnedCommitSeq uint64) bool {
 	if p == nil || !p.opts.Enabled {
 		return false
@@ -277,28 +562,56 @@ func (p *PostPinTracker) UpdateActivation(currentCommitSeq, minPinnedCommitSeq u
 			p.activations++
 			if p.bornChunks == nil {
 				p.bornChunks = make(map[uint64]*[freelistChunkSize]uint64)
+			} else if len(p.bornChunks) > 0 {
+				// Seed dirty chunks from retained birth chunks so pages born
+				// and retired before lag crossed LagThreshold remain eligible
+				// for interval reuse once active.
+				for chunkNo := range p.bornChunks {
+					p.markDirtyChunk(chunkNo)
+				}
 			}
 		}
 		return true
 	}
 	if p.active {
-		p.Reset()
+		p.deactivations++
+		if p.undo != nil && p.undo.deactivated == nil {
+			p.undo.deactivated = &postPinDeactivateUndo{
+				ring:             p.ring,
+				ringCursor:       p.ringCursor,
+				dirtyChunks:      p.dirtyChunks,
+				dirtyChunkQueue:  p.dirtyChunkQueue,
+				dirtyChunkCursor: p.dirtyChunkCursor,
+			}
+		}
+		p.active = false
+		p.ring = nil
+		p.ringCursor = 0
+		p.dirtyChunks = nil
+		p.dirtyChunkQueue = nil
+		p.dirtyChunkCursor = 0
 	}
 	return false
 }
 
-// RecordAlloc records (or resets) the birth commit sequence of pageID.
-// Calling RecordAlloc when re-allocating a recycled page overwrites any prior
-// bornSeq so the recycled page never inherits a stale birth commit.
+// RecordAlloc records (or resets) the birth commit sequence of pageID while
+// the tracker is enabled. Calling RecordAlloc when re-allocating a recycled
+// page overwrites any prior bornSeq so it never inherits a stale birth commit.
 func (p *PostPinTracker) RecordAlloc(pageID, allocCommitSeq uint64) {
-	if p == nil || !p.active || pageID < 2 {
+	if p == nil || !p.opts.Enabled || pageID < 2 {
 		return
 	}
 	chunkNo := pageID >> freelistChunkShift
 	offset := pageID & (freelistChunkSize - 1)
 	if allocCommitSeq == 0 {
 		if chunk := p.bornChunks[chunkNo]; chunk != nil {
-			chunk[offset] = 0
+			prev := chunk[offset]
+			if prev != 0 {
+				if p.undo != nil {
+					p.undo.born = append(p.undo.born, bornUndoEntry{pageID: pageID, prevBornSeq: prev})
+				}
+				chunk[offset] = 0
+			}
 		}
 		return
 	}
@@ -309,23 +622,43 @@ func (p *PostPinTracker) RecordAlloc(pageID, allocCommitSeq uint64) {
 	if chunk == nil {
 		chunk = new([freelistChunkSize]uint64)
 		p.bornChunks[chunkNo] = chunk
+		if p.undo != nil {
+			p.undo.createdChunks = append(p.undo.createdChunks, chunkNo)
+		}
+	}
+	prev := chunk[offset]
+	if prev == allocCommitSeq {
+		return
+	}
+	if p.undo != nil {
+		p.undo.born = append(p.undo.born, bornUndoEntry{pageID: pageID, prevBornSeq: prev})
 	}
 	chunk[offset] = allocCommitSeq
+	if chunkNo > p.maxBornChunk {
+		p.maxBornChunk = chunkNo
+	}
 }
 
 // ResetBorn clears the tracked birth commit for pageID.
 func (p *PostPinTracker) ResetBorn(pageID uint64) {
-	if p == nil || !p.active || p.bornChunks == nil {
+	if p == nil || !p.opts.Enabled || p.bornChunks == nil {
 		return
 	}
 	if chunk := p.bornChunks[pageID>>freelistChunkShift]; chunk != nil {
-		chunk[pageID&(freelistChunkSize-1)] = 0
+		offset := pageID & (freelistChunkSize - 1)
+		prev := chunk[offset]
+		if prev != 0 {
+			if p.undo != nil {
+				p.undo.born = append(p.undo.born, bornUndoEntry{pageID: pageID, prevBornSeq: prev})
+			}
+			chunk[offset] = 0
+		}
 	}
 }
 
 // BornSeq returns the ephemeral birth commit of pageID, or 0 if unknown.
 func (p *PostPinTracker) BornSeq(pageID uint64) uint64 {
-	if p == nil || !p.active || p.bornChunks == nil {
+	if p == nil || !p.opts.Enabled || p.bornChunks == nil {
 		return 0
 	}
 	if chunk := p.bornChunks[pageID>>freelistChunkShift]; chunk != nil {
@@ -336,8 +669,9 @@ func (p *PostPinTracker) BornSeq(pageID uint64) uint64 {
 
 // RecordRetire appends a retired page to the bounded postPinRetired ring when
 // its birth commit is known and valid (0 < bornSeq <= lastReachableCommitSeq).
-// When the ring is full, the entry is dropped conservatively; the persistent
-// freelist trie still retains the page for normal single-watermark pruning.
+// When the ring is full, the page's chunk is queued in the bounded dirty-chunk
+// fallback queue so burst prunes (>RetiredRingCap) retain interval reuse
+// eligibility instead of permanently falling back to single-watermark pruning.
 func (p *PostPinTracker) RecordRetire(pageID, lastReachableCommitSeq uint64) {
 	if p == nil || !p.active || pageID < 2 || lastReachableCommitSeq == 0 {
 		return
@@ -348,6 +682,7 @@ func (p *PostPinTracker) RecordRetire(pageID, lastReachableCommitSeq uint64) {
 	}
 	if len(p.ring) >= p.opts.RetiredRingCap {
 		p.ringDropped++
+		p.markDirtyChunk(pageID >> freelistChunkShift)
 		return
 	}
 	p.ring = append(p.ring, postPinRetiredEntry{
@@ -355,6 +690,9 @@ func (p *PostPinTracker) RecordRetire(pageID, lastReachableCommitSeq uint64) {
 		bornSeq:                born,
 		lastReachableCommitSeq: lastReachableCommitSeq,
 	})
+	if p.undo != nil {
+		p.undo.ring = append(p.undo.ring, ringUndoEntry{op: ringUndoAppend})
+	}
 }
 
 // Snapshot captures the ephemeral tracker state for candidate rollback
@@ -435,15 +773,17 @@ func (p *PostPinTracker) Restore(snap *postPinSnapshot) {
 }
 
 // PruneTxnWithIntervalCapability runs standard watermark pruning for b == 0 and
-// r < minPinned pages, then promotes any tracked post-pin retired pages that
-// satisfy cap.PermitsInterval(b, r) without violating the active pin set or
-// ray bounds. Returns the number of pages promoted via the post-pin ring.
+// r < minPinned pages, then promotes any tracked post-pin retired pages from
+// the bounded ring and (when ring overflow or pre-activation births occurred)
+// the bounded dirty-chunk queue that satisfy cap.PermitsInterval(b, r) without
+// violating the active pin set or ray bounds. Returns the number of pages
+// promoted via the post-pin tracker.
 func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap IntervalCapability) uint64 {
 	if txn == nil || txn.consumed || cap.oldestRecoverableCommitSeq == 0 {
 		return 0
 	}
 	txn.PruneWithCapability(cap.ToReuseCapability())
-	if p == nil || !p.active || len(p.ring) == 0 || cap.blockAll || cap.fallbackWatermark || len(cap.pointPins) == 0 {
+	if p == nil || !p.active || (len(p.ring) == 0 && len(p.dirtyChunkQueue) == 0) || cap.blockAll || cap.fallbackWatermark || len(cap.pointPins) == 0 {
 		return 0
 	}
 
@@ -457,20 +797,35 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 	}
 
 	var promote []retiredPage
+	scannedTotal := 0
+
+	// Reserve part of the scan and promotion budgets for the dirty-chunk
+	// fallback queue when both queues are non-empty so continuous ring
+	// replenishment cannot starve overflow pages.
+	ringBudget := maxScan
+	ringPromoteBudget := maxPromote
+	if len(p.dirtyChunkQueue) > 0 && len(p.ring) > 0 {
+		if maxScan > 1 {
+			ringBudget = maxScan / 2
+		}
+		if maxPromote > 1 {
+			ringPromoteBudget = maxPromote / 2
+		}
+	}
+	if ringBudget > len(p.ring) {
+		ringBudget = len(p.ring)
+	}
 	idx := p.ringCursor
 	if idx >= len(p.ring) {
 		idx = 0
 	}
-	scanLimit := len(p.ring)
-	if scanLimit > maxScan {
-		scanLimit = maxScan
-	}
-	for scanned := 0; scanned < scanLimit && len(promote) < maxPromote && len(p.ring) > 0; {
+	for scanned := 0; scanned < ringBudget && len(promote) < ringPromoteBudget && len(p.ring) > 0; {
 		if idx >= len(p.ring) {
 			idx = 0
 		}
 		entry := p.ring[idx]
 		scanned++
+		scannedTotal++
 		remove := false
 		chunk := lookupChunk(txn.root, entry.pageID>>freelistChunkShift)
 		offset := entry.pageID & (freelistChunkSize - 1)
@@ -495,10 +850,7 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 			remove = true
 		}
 		if remove {
-			last := len(p.ring) - 1
-			p.ring[idx] = p.ring[last]
-			p.ring[last] = postPinRetiredEntry{}
-			p.ring = p.ring[:last]
+			p.removeRingEntryAt(idx)
 			continue
 		}
 		idx++
@@ -507,6 +859,74 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 		p.ringCursor = 0
 	} else {
 		p.ringCursor = idx % len(p.ring)
+	}
+
+	// Scan dirty-chunk fallback queue with remaining scan/promote budget.
+	if len(p.dirtyChunkQueue) > 0 && len(promote) < maxPromote && scannedTotal < maxScan {
+		remainingScan := maxScan - scannedTotal
+		maxChunks := (remainingScan + freelistChunkSize - 1) / freelistChunkSize
+		if maxChunks < 1 {
+			maxChunks = 1
+		}
+		if maxChunks > len(p.dirtyChunkQueue) {
+			maxChunks = len(p.dirtyChunkQueue)
+		}
+		didx := p.dirtyChunkCursor
+		if didx >= len(p.dirtyChunkQueue) {
+			didx = 0
+		}
+		for c := 0; c < maxChunks && len(promote) < maxPromote && len(p.dirtyChunkQueue) > 0; c++ {
+			if didx >= len(p.dirtyChunkQueue) {
+				didx = 0
+			}
+			chunkNo := p.dirtyChunkQueue[didx]
+			bornChunk := p.bornChunks[chunkNo]
+			stateCh := lookupChunk(txn.root, chunkNo)
+			if bornChunk == nil || stateCh == nil {
+				p.removeDirtyChunkAt(didx)
+				continue
+			}
+			basePageID := chunkNo << freelistChunkShift
+			stillBlocked := false
+			hitPromoteCap := false
+			for offset := uint64(0); offset < freelistChunkSize; offset++ {
+				curBorn := bornChunk[offset]
+				if curBorn == 0 {
+					continue
+				}
+				pageID := basePageID | offset
+				curSeq := stateCh.retired[offset]
+				if curSeq == 0 {
+					if stateCh.isFree(offset) {
+						p.ResetBorn(pageID)
+					}
+					continue
+				}
+				if curBorn > curSeq {
+					continue
+				}
+				if cap.PermitsInterval(curBorn, curSeq) {
+					if len(promote) >= maxPromote {
+						hitPromoteCap = true
+						break
+					}
+					promote = append(promote, retiredPage{id: pageID, lastReachableCommitSeq: curSeq})
+					p.ResetBorn(pageID)
+					continue
+				}
+				stillBlocked = true
+			}
+			if !stillBlocked && !hitPromoteCap {
+				p.removeDirtyChunkAt(didx)
+				continue
+			}
+			didx++
+		}
+		if len(p.dirtyChunkQueue) == 0 {
+			p.dirtyChunkCursor = 0
+		} else {
+			p.dirtyChunkCursor = didx % len(p.dirtyChunkQueue)
+		}
 	}
 
 	if len(promote) == 0 {

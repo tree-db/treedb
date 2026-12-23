@@ -721,7 +721,13 @@ func durableRootSlotAuxiliaryPagesV1(meta page.DurableMetaV1, record rootpublica
 // root record. Recovery validates the immediate parent of each selectable slot,
 // so the record remains reachable through its surviving successor's actual
 // commit sequence, which may skip logical commits between durable seals.
+// When the target slot mirrors the surviving slot verbatim (same CommitSeq,
+// DurableSeq, and MetaProjectionDigest), overwriting it must not retire the
+// surviving slot's manifest or root record.
 func appendDurableRootSlotRetirementsV1(retirements []freelist.COWRetirementV1, meta page.DurableMetaV1, record, successor rootpublication.DurableRootRecordV1) ([]freelist.COWRetirementV1, error) {
+	if meta.CommitSeq != 0 && meta.CommitSeq == successor.CommitSeq && meta.MetaProjectionDigest == successor.MetaProjectionDigest && record.DurableSeq == successor.DurableSeq {
+		return retirements, nil
+	}
 	pages, err := durableRootSlotAuxiliaryPagesV1(meta, record)
 	if err != nil || len(pages) == 0 {
 		return retirements, err

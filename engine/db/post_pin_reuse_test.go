@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -819,5 +820,251 @@ func BenchmarkPostPinReuse_NoLaggingReaderReusePlan(b *testing.B) {
 				b.Fatalf("Close: %v", err)
 			}
 		})
+	}
+}
+
+func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
+
+	// Seed enough keys to produce substantial retired page debt (>= 10% of highWater).
+	const numKeys = 4096
+	val1 := bytes.Repeat([]byte("a"), 256)
+	b := d.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val1); err != nil {
+			t.Fatalf("seed Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("seed Checkpoint: %v", err)
+	}
+
+	// Overwrite every key twice so the sealed slot leaves high retired page debt against the prior slot.
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('b' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+
+	beforeSeq := d.State().CommitSeq
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	afterSeq := d.State().CommitSeq
+	if afterSeq != beforeSeq {
+		t.Fatalf("Checkpoint advanced CommitSeq: got=%d want=%d", afterSeq, beforeSeq)
+	}
+
+	d.durablePublishMu.Lock()
+	commits := d.durableRoot.slotCommit
+	d.durablePublishMu.Unlock()
+	oldest, err := oldestRecoverableSlotCommitV1(commits)
+	if err != nil {
+		t.Fatalf("oldestRecoverableSlotCommitV1(%v): %v", commits, err)
+	}
+	if commits[0] != afterSeq || commits[1] != afterSeq || oldest != afterSeq {
+		t.Fatalf("expected Checkpoint to converge both slots and oldestRecoverableCommitSeq to %d, got slots=%v oldest=%d (floor=%+v)",
+			afterSeq, commits, oldest, d.PinAndFreelistFloorSnapshot())
+	}
+
+	d.durablePublishMu.Lock()
+	rec1 := d.durableRoot.record
+	meta1 := d.durableRoot.meta
+	d.durablePublishMu.Unlock()
+	if rec1.ParentRecordPageID != 0 {
+		if err := validateDurableRootLineageV1(d.idx.Load().pager, rec1); err != nil {
+			t.Fatalf("cycle 1 validateDurableRootLineageV1 failed: %v", err)
+		}
+		if gen := d.idx.Load().allocator.COWGenerationV1(); gen != nil && gen.Allocatable(rec1.ParentRecordPageID) {
+			t.Fatalf("cycle 1 ParentRecordPageID %d became allocatable while referenced by commit %d", rec1.ParentRecordPageID, rec1.CommitSeq)
+		}
+	}
+
+	// Run a second high-debt overwrite + checkpoint cycle and verify the
+	// previous converged root record (meta1.RootRecordPageID) stays protected
+	// as rec2.ParentRecordPageID and lineage remains valid after extra churn.
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('d' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("cycle2 overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("cycle2 overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+	beforeSeq2 := d.State().CommitSeq
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("cycle2 Checkpoint: %v", err)
+	}
+	if got := d.State().CommitSeq; got != beforeSeq2 {
+		t.Fatalf("cycle2 Checkpoint advanced CommitSeq: got=%d want=%d", got, beforeSeq2)
+	}
+	d.durablePublishMu.Lock()
+	commits2 := d.durableRoot.slotCommit
+	rec2 := d.durableRoot.record
+	d.durablePublishMu.Unlock()
+	if commits2[0] != beforeSeq2 || commits2[1] != beforeSeq2 {
+		t.Fatalf("cycle2 expected both slots converged to %d, got %v", beforeSeq2, commits2)
+	}
+	if rec2.ParentRecordPageID != meta1.RootRecordPageID {
+		t.Fatalf("cycle2 ParentRecordPageID=%d, want cycle1 RootRecordPageID=%d", rec2.ParentRecordPageID, meta1.RootRecordPageID)
+	}
+	if err := validateDurableRootLineageV1(d.idx.Load().pager, rec2); err != nil {
+		t.Fatalf("cycle2 validateDurableRootLineageV1 failed: %v", err)
+	}
+	if gen := d.idx.Load().allocator.COWGenerationV1(); gen != nil && gen.Allocatable(rec2.ParentRecordPageID) {
+		t.Fatalf("cycle2 ParentRecordPageID %d became allocatable while referenced by commit %d", rec2.ParentRecordPageID, rec2.CommitSeq)
+	}
+	// Allocate extra churn so any mistakenly freed parent page would be overwritten.
+	b = d.NewBatch()
+	extraVal := bytes.Repeat([]byte("z"), 256)
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("x-%05d", i)), extraVal); err != nil {
+			t.Fatalf("extra Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("extra WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("extra Checkpoint: %v", err)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+
+	reopened, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	wantVal := bytes.Repeat([]byte{'e'}, 256)
+	got, err := reopened.Get([]byte("k-00000"))
+	if err != nil || !bytes.Equal(got, wantVal) {
+		t.Fatalf("reopened.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close: %v", err)
+	}
+	// Verify snapshot StoreID rebind mirrors the converged duplicate sibling slot cleanly.
+	if err := RebindDurableRootSnapshotV1(dir); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotV1 on converged slots failed: %v", err)
+	}
+	rebound, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen after rebind: %v", err)
+	}
+	defer func() { _ = rebound.Close() }()
+	got, err = rebound.Get([]byte("k-00000"))
+	if err != nil || !bytes.Equal(got, wantVal) {
+		t.Fatalf("rebound.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
+	}
+}
+
+func TestCheckpoint_FallbackConvergencePoisonsOnMetaWriteError(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const numKeys = 4096
+	val1 := bytes.Repeat([]byte("a"), 256)
+	b := d.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val1); err != nil {
+			t.Fatalf("seed Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("seed Checkpoint: %v", err)
+	}
+
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('b' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+
+	injected := fmt.Errorf("injected fallback meta write error")
+	prevHook := testConvergeFallbackWriteHook
+	testConvergeFallbackWriteHook = func(uint64) error { return injected }
+	defer func() { testConvergeFallbackWriteHook = prevHook }()
+
+	err = d.Checkpoint()
+	if err == nil || !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, injected) {
+		t.Fatalf("expected error wrapping injected and ErrRecoveryRequired, got %v", err)
+	}
+	if !d.publicationPoisoned.Load() {
+		t.Fatal("expected db.publicationPoisoned=true after fallback meta write error")
+	}
+	d.mu.RLock()
+	rt := d.rootPublication
+	d.mu.RUnlock()
+	if rt != nil {
+		rt.mu.Lock()
+		poison := rt.poison
+		rt.mu.Unlock()
+		if poison == nil || !errors.Is(poison, ErrRecoveryRequired) {
+			t.Fatalf("expected runtime.poison wrapping ErrRecoveryRequired, got %v", poison)
+		}
 	}
 }

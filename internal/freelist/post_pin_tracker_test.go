@@ -206,12 +206,20 @@ func TestPostPinTracker_LazyActivationReallocResetAndDeactivation(t *testing.T) 
 	if got := tr.BornSeq(100); got != 0 {
 		t.Fatalf("after reset BornSeq(100)=%d, want 0", got)
 	}
-	// Underflow/no-pin deactivates and clears ephemeral chunks.
+	// Underflow/no-pin deactivates the active ring while retaining bornChunks continuously.
+	tr.RecordAlloc(100, 130)
 	if tr.UpdateActivation(100, math.MaxUint64) || tr.Active() {
 		t.Fatalf("expected deactivation when no pins remain")
 	}
+	if tr.Stats().RingLen != 0 {
+		t.Fatalf("expected cleared ring after deactivation, got %+v", tr.Stats())
+	}
+	if tr.BornSeq(100) != 130 || tr.Stats().BornChunks == 0 {
+		t.Fatalf("expected bornChunks retained across deactivation, got born=%d stats=%+v", tr.BornSeq(100), tr.Stats())
+	}
+	tr.Reset()
 	if tr.Stats().BornChunks != 0 || tr.Stats().RingLen != 0 {
-		t.Fatalf("expected cleared state after deactivation, got %+v", tr.Stats())
+		t.Fatalf("expected cleared state after Reset(), got %+v", tr.Stats())
 	}
 }
 
@@ -456,5 +464,53 @@ func BenchmarkPostPinTracker_Bloat(b *testing.B) {
 			b.ReportMetric(float64(lastHW), "high-water")
 			b.ReportMetric(float64(lastReused), "reuse-alloc-pages")
 		})
+	}
+}
+
+func TestPostPinTracker_RingOverflowFallsBackToDirtyChunkQueue(t *testing.T) {
+	const (
+		pinnedCommit = uint64(10)
+		numPages     = 70000 // > DefaultPostPinRetiredRingCap (65,536)
+	)
+	retired := make(map[uint64]uint64, numPages)
+	for i := uint64(0); i < numPages; i++ {
+		retired[2+i] = pinnedCommit + 10
+	}
+	g := MustNewFreelistGenerationV1(pinnedCommit+20, numPages+16, nil, retired)
+	tr := NewPostPinTracker(PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   1,
+		RetiredRingCap: DefaultPostPinRetiredRingCap,
+		MaxScan:        4096,
+		MaxPromote:     1024,
+	})
+	tr.UpdateActivation(pinnedCommit+20, pinnedCommit)
+	for i := uint64(0); i < numPages; i++ {
+		id := 2 + i
+		tr.RecordAlloc(id, pinnedCommit+5)
+		tr.RecordRetire(id, pinnedCommit+10)
+	}
+	if st := tr.Stats(); st.RingDropped == 0 {
+		t.Fatalf("expected RingDropped > 0 for %d-page burst with cap %d, got %+v", numPages, DefaultPostPinRetiredRingCap, st)
+	}
+
+	cap, err := NewIntervalCapability(pinnedCommit, []uint64{pinnedCommit, pinnedCommit + 20}, 0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn := NewFreelistTxn(g, NewReservationLedger())
+	var totalPromoted uint64
+	for iter := 0; iter < 512; iter++ {
+		promoted := tr.PruneTxnWithIntervalCapability(txn, cap)
+		totalPromoted += promoted
+		if totalPromoted == numPages {
+			break
+		}
+		if promoted == 0 {
+			break
+		}
+	}
+	if totalPromoted != numPages {
+		t.Fatalf("expected all %d post-pin retired pages promoted despite ring overflow, got %d (stats=%+v)", numPages, totalPromoted, tr.Stats())
 	}
 }

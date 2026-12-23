@@ -402,6 +402,21 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 		record   rootpublication.DurableRootRecordV1
 		manifest *rootpublication.DependencyManifestV1
 	}
+	// Detect a sibling slot that carries the exact same DurableMetaV1 as the
+	// selected slot (e.g., after same-CommitSeq checkpoint fallback convergence
+	// or retained-root mirroring). selectDurableRootV1 skips the duplicate slot
+	// when populating SlotCommits, so mirror the rebound meta onto it too;
+	// otherwise the untouched sibling keeps the old StoreID/RootRecordDigest
+	// at the same CommitSeq and fails verification as a conflicting generation.
+	duplicateSiblingSlot := -1
+	if selected.Slot <= 1 {
+		other := selected.Slot ^ 1
+		if selected.SlotCommits[other] == 0 {
+			if otherMeta, otherErr := readDurableMetaSlotV1(store, other); otherErr == nil && otherMeta == selected.SlotMetas[selected.Slot] {
+				duplicateSiblingSlot = int(other)
+			}
+		}
+	}
 	plans := make([]slotRebindV1, 0, 2)
 	for slot := uint64(0); slot < 2; slot++ {
 		if selected.SlotCommits[slot] == 0 {
@@ -487,6 +502,26 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 		})
 		if err != nil {
 			return closeWith(fmt.Errorf("treedb: publish rebound snapshot meta slot %d: %w", plans[index].slot, err))
+		}
+	}
+	if duplicateSiblingSlot >= 0 {
+		for index := range plans {
+			if plans[index].slot != selected.Slot {
+				continue
+			}
+			_, err := executeDurableRootStorageTransactionV1(durableRootStorageTransactionV1{
+				syncIndex: func() error { return rootpublication.SyncStableFile(file) },
+				sink:      store,
+				target:    uint64(duplicateSiblingSlot),
+				meta:      plans[index].meta,
+				syncMeta:  func() error { return rootpublication.SyncStableFile(file) },
+				dir:       dir,
+				indexPath: indexPath,
+			})
+			if err != nil {
+				return closeWith(fmt.Errorf("treedb: publish rebound duplicate snapshot meta slot %d: %w", duplicateSiblingSlot, err))
+			}
+			break
 		}
 	}
 	rebound, err := selectDurableRootV1(store, store.pageCount, nil, dependencyDirectoryStructureValidatorWithContextV2(ctx, indexPager))

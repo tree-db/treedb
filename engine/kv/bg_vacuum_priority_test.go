@@ -3,6 +3,7 @@ package kv
 import (
 	"context"
 	"testing"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -107,5 +108,135 @@ func TestBackgroundIndexVacuumPriorityDebtPending(t *testing.T) {
 	w.enabled.Store(false)
 	if w.priorityDebtPending(db) {
 		t.Fatal("expected priorityDebtPending=false when background vacuum is disabled")
+	}
+}
+
+func TestBgIndexVacuum_HighDebtBypassesForegroundSkipAndPrioritizesGate(t *testing.T) {
+	highBackend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open high backend: %v", err)
+	}
+	defer func() { _ = highBackend.Close() }()
+	lowBackend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open low backend: %v", err)
+	}
+	defer func() { _ = lowBackend.Close() }()
+
+	highDB := &DB{backend: highBackend}
+	lowDB := &DB{backend: lowBackend}
+	highW := &bgIndexVacuumWorker{
+		freelistReclaimablePages:    64,
+		freelistReclaimableRatioPPM: 250_000,
+		maxBacklogSkips:             3,
+	}
+	highW.enabled.Store(true)
+	defer clearBgIndexVacuumHighDebtReservation(highW)
+	lowW := &bgIndexVacuumWorker{
+		freelistReclaimablePages:    64,
+		freelistReclaimableRatioPPM: 250_000,
+		maxBacklogSkips:             3,
+	}
+	lowW.enabled.Store(true)
+
+	restoreQuiet := setBackgroundIndexVacuumForegroundWriteQuietHookForTest(func(db *DB) bool { return db != highDB })
+	defer restoreQuiet()
+	restoreSnap := setBackgroundIndexVacuumFreelistDebtSnapshotHookForTest(func(db *DB) (backenddb.IndexVacuumFreelistDebtSnapshot, bool) {
+		if db == highDB {
+			return backenddb.IndexVacuumFreelistDebtSnapshot{
+				TotalPages:               32768,
+				FreelistReclaimable:      16384, // 64 MiB
+				FreelistReclaimablePPM:   500_000,
+				FreelistReclaimableValid: true,
+			}, true
+		}
+		return backenddb.IndexVacuumFreelistDebtSnapshot{
+			TotalPages:               1024,
+			FreelistReclaimable:      128,
+			FreelistReclaimablePPM:   125_000,
+			FreelistReclaimableValid: true,
+		}, true
+	})
+	defer restoreSnap()
+
+	var highProbes, lowProbes, highVacuums int
+	restoreProbe := setBackgroundIndexVacuumTriggerReportHookForTest(func(db *DB, _ context.Context) (backenddb.IndexVacuumTriggerReport, error) {
+		if db == highDB {
+			highProbes++
+			return backenddb.IndexVacuumTriggerReport{
+				CommitSeq:                   1,
+				FreelistReclaimablePages:    16384,
+				FreelistReclaimableRatioPPM: 500_000,
+				FreelistReclaimableValid:    true,
+			}, nil
+		}
+		lowProbes++
+		return backenddb.IndexVacuumTriggerReport{CommitSeq: 1}, nil
+	})
+	defer restoreProbe()
+	restoreRun := setBackgroundIndexVacuumRunHookForTest(func(db *DB, _ context.Context) (backenddb.VacuumOnlineStats, error) {
+		if db == highDB {
+			highVacuums++
+		}
+		return backenddb.VacuumOnlineStats{AttemptID: 1, WorkCompleted: true}, nil
+	})
+	defer restoreRun()
+
+	// 1. High-debt DB must bypass foreground-quiet skip immediately on first attempt.
+	highW.runOnceContext(context.Background(), highDB)
+	if highProbes != 1 || highVacuums != 1 {
+		t.Fatalf("expected high-debt DB to bypass foreground-quiet skip on attempt 1, got probes=%d vacuums=%d outcome=%s",
+			highProbes, highVacuums, highW.lastOutcome.Load())
+	}
+
+	// 2. While gate is busy, high-debt DB records priority so a low-debt DB yields on release.
+	if !tryAcquireBgIndexVacuumGate() {
+		t.Fatal("expected gate available")
+	}
+	highW.lastProbeValid = false
+	highW.runOnceContext(context.Background(), highDB)
+	if got := highW.lastOutcome.Load(); got != backgroundIndexVacuumOutcomeGateSkip {
+		releaseBgIndexVacuumGate()
+		t.Fatalf("expected high-debt outcome=%q while gate busy, got %q", backgroundIndexVacuumOutcomeGateSkip, got)
+	}
+	releaseBgIndexVacuumGate()
+
+	lowW.runOnceContext(context.Background(), lowDB)
+	if lowProbes != 0 || lowW.lastOutcome.Load() != backgroundIndexVacuumOutcomeGateSkip {
+		t.Fatalf("expected low-debt DB to yield gate to waiting high-debt DB, got lowProbes=%d outcome=%s",
+			lowProbes, lowW.lastOutcome.Load())
+	}
+
+	highW.runOnceContext(context.Background(), highDB)
+	if highProbes != 2 || highVacuums != 2 {
+		t.Fatalf("expected high-debt DB to claim prioritized gate, got probes=%d vacuums=%d outcome=%s",
+			highProbes, highVacuums, highW.lastOutcome.Load())
+	}
+
+	// 3. >=64 MiB free but below freelistReclaimableRatioThreshold() must NOT be
+	// treated as high-debt (no foreground bypass and no gate reservation).
+	belowRatioSnap := backenddb.IndexVacuumFreelistDebtSnapshot{
+		TotalPages:               100_000,
+		FreelistReclaimable:      16384,   // 64 MiB
+		FreelistReclaimablePPM:   163_840, // < 250_000 threshold
+		FreelistReclaimableValid: true,
+	}
+	if highW.highFreelistDebtFromSnapshot(belowRatioSnap, true) {
+		t.Fatal("expected highFreelistDebtFromSnapshot=false when ratio PPM is below threshold")
+	}
+
+	// 4. Early skip exits must clear any stale reservation held by the worker.
+	bgIndexVacuumHighDebtMu.Lock()
+	bgIndexVacuumHighDebtOwner = highW
+	bgIndexVacuumHighDebtUntil = time.Now().Add(time.Minute).UnixNano()
+	bgIndexVacuumHighDebtMu.Unlock()
+	highW.unsupported.Store(true)
+	highW.runOnceContext(context.Background(), highDB)
+	highW.unsupported.Store(false)
+	bgIndexVacuumHighDebtMu.Lock()
+	ownerAfterSkip := bgIndexVacuumHighDebtOwner
+	bgIndexVacuumHighDebtMu.Unlock()
+	if ownerAfterSkip == highW {
+		t.Fatal("expected early skip exit to clear high-debt reservation")
 	}
 }

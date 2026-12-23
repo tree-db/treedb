@@ -165,13 +165,14 @@ func Gen0CandidateAllowed(intent Intent, cand Gen0CandidateStats) bool {
 	if cand.IsOff() {
 		return true
 	}
-	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+	effGoal := effectiveGoal(intent)
+	if effGoal == GoalOff {
 		return false
 	}
 	if cand.IsDict && !AllowsDict(intent) {
 		return false
 	}
-	switch intent.Goal {
+	switch effGoal {
 	case GoalReadLatency:
 		if IsZSTDCodec(cand.Codec) || cand.IsDict {
 			return false
@@ -194,7 +195,7 @@ func Gen0CandidateAllowed(intent Intent, cand Gen0CandidateStats) bool {
 	}
 	if intent.Tier == TierGen0HotLeaf {
 		fastLeaf := hotLeafFastCodec(intent.Override)
-		if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+		if !intent.Override.AllowOuterLeafZSTD && effGoal != GoalStorageDense {
 			return !cand.IsDict && cand.Codec == fastLeaf
 		}
 		if cand.IsDict {

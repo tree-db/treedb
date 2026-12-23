@@ -631,10 +631,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			return CandidateExcludePolicyDisallows
 		}
 	}
-	effGoal := intent.Goal
-	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
-		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
-	}
+	effGoal := effectiveGoal(intent)
 	if id.IsDict {
 		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
 			return CandidateExcludePolicyDisallows
@@ -956,7 +953,8 @@ func CompeteCandidates(
 	cands []CandidateObservation,
 ) (CompetitionResult, error) {
 	if (intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid()) ||
-		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) {
+		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) ||
+		intent.CalibrationMode == CalibrationDeterministicPriors {
 		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
 	}
 	effObj := resolveCompetitionObjective(intent, obj)

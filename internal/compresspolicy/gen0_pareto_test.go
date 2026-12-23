@@ -297,6 +297,55 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if ex := IsCandidateLegalForStream(readLatIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludePolicyDisallows {
 		t.Fatalf("expected ZSTD disallowed under GoalAuto+BalanceReadLatency, got %v", ex)
 	}
+	if !Gen0CandidateAllowed(bestLeafDict, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
+		t.Fatalf("expected Gen0CandidateAllowed to allow ZSTD on hot leaf under BalanceBestCompressionBoundedSlow")
+	}
+
+	// Valid non-Auto BalanceProfile overrides non-Off legacy Goal across Resolve,
+	// IsCandidateLegalForStream, AllowsDict, and Gen0CandidateAllowed.
+	overrideRL := Intent{
+		Goal:           GoalReadLatency,
+		Tier:           TierGen1WarmRewrite,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+	}
+	if ex := IsCandidateLegalForStream(overrideRL, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected BalanceBestCompressionBoundedSlow to override GoalReadLatency for ZSTD, got %v", ex)
+	}
+	overrideDense := Intent{
+		Goal:           GoalStorageDense,
+		Tier:           TierGen1WarmRewrite,
+		BalanceProfile: BalanceReadLatency,
+	}
+	if AllowsDict(overrideDense) {
+		t.Fatalf("expected BalanceReadLatency to override GoalStorageDense in AllowsDict")
+	}
+	if ex := IsCandidateLegalForStream(overrideDense, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludePolicyDisallows {
+		t.Fatalf("expected BalanceReadLatency to override GoalStorageDense for ZSTD, got %v", ex)
+	}
+
+	// Deterministic priors alone (BalanceAuto + zero overrides) must ignore measured timing swings.
+	detIntent := Intent{Goal: GoalAuto, Tier: TierGen1WarmRewrite, CalibrationMode: CalibrationDeterministicPriors}
+	cFast := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+	}
+	cSlow := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 500_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 500_000, DecodeNs: 500_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 50_000_000, DecodeNs: 50_000_000, SampleCount: 8},
+	}
+	rFast, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cFast)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, fast): %v", err)
+	}
+	rSlow, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, slow): %v", err)
+	}
+	if rFast.Winner != rSlow.Winner {
+		t.Fatalf("deterministic priors changed winner with measured timings: fast=%+v slow=%+v", rFast.Winner, rSlow.Winner)
+	}
 }
 
 func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {

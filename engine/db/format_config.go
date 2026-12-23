@@ -912,9 +912,9 @@ func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConf
 		return FormatConfig{}, readErr
 	}
 	var gate struct {
-		RequiredFeatures           []string `json:"required_features"`
-		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_ext4_wal_stream"`
-		CompressionProfile         string   `json:"compression_profile,omitempty"`
+		RequiredFeatures           []string        `json:"required_features"`
+		RelaxedStandaloneWALStream *bool           `json:"relaxed_standalone_ext4_wal_stream"`
+		CompressionProfile         json.RawMessage `json:"compression_profile,omitempty"`
 	}
 	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil &&
 		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_ext4_wal_stream"))) {
@@ -930,10 +930,13 @@ func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConf
 	if gate.RelaxedStandaloneWALStream != nil && *gate.RelaxedStandaloneWALStream {
 		cfg.RelaxedStandaloneWALStream = true
 	}
-	if cfg.CompressionProfile == "" {
-		if cp := normalizeFormatConfigMode(gate.CompressionProfile); cp != "" {
-			if bp, cpErr := ParseCompressionBalanceProfile(cp); cpErr == nil && bp != CompressionBalanceAuto {
-				cfg.CompressionProfile = bp.String()
+	if cfg.CompressionProfile == "" && len(gate.CompressionProfile) > 0 {
+		var rawProfile string
+		if json.Unmarshal(gate.CompressionProfile, &rawProfile) == nil {
+			if cp := normalizeFormatConfigMode(rawProfile); cp != "" {
+				if bp, cpErr := ParseCompressionBalanceProfile(cp); cpErr == nil && bp != CompressionBalanceAuto {
+					cfg.CompressionProfile = bp.String()
+				}
 			}
 		}
 	}

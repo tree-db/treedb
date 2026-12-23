@@ -923,15 +923,26 @@ func AllowsGen1CodecUpgrade(intent Intent) bool {
 // GoalWriteSpeed) and tiers that never use dictionaries (TierGen0CommandWAL,
 // TierGen0ColumnL0) return false, while GoalBalanced, GoalStorageDense, and
 // compatible GoalAuto intents return true.
+// effectiveGoal returns the semantic Goal governing intent after applying
+// explicit Off/ModeOff checks and valid non-Auto BalanceProfile precedence
+// (matching Resolve).
+func effectiveGoal(intent Intent) CompressionGoal {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		return GoalOff
+	}
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		return GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	return intent.Goal
+}
+
 func AllowsDict(intent Intent) bool {
 	dec := Resolve(intent, StreamObservation{})
 	if !dec.Enabled {
 		return false
 	}
-	effGoal := intent.Goal
-	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
-		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
-	}
+	effGoal := effectiveGoal(intent)
 	if effGoal == GoalOff || effGoal == GoalReadLatency || effGoal == GoalWriteSpeed {
 		return false
 	}

@@ -31,6 +31,7 @@ const (
 	defaultBgCompactMaxBacklogDeferrals                     = 3
 	defaultBgCompactMaxBacklogDeferAge                      = 2 * time.Minute
 	defaultBgCompactBacklogRetryInterval                    = 30 * time.Second
+	defaultBgCompactGateRetryInterval                       = 5 * time.Second
 	defaultBgCompactWriteKickBytes                          = 32 << 20
 	defaultBgCompactWriteQuietWindow                        = 5 * time.Second
 	defaultBgCompactWriteKickMaxWait                        = 30 * time.Second
@@ -104,6 +105,25 @@ type bgStorageDebtAssessment struct {
 	collectionActionable  bool
 }
 
+// bgStorageMaintainGate bounds concurrent process-wide automatic background
+// storage maintenance passes (coordinator hooks, planning, CompactStorage, and
+// inline vacuum) across all DBs in a multi-repo daemon so dozens of
+// repositories sharing CPU/NVMe cannot stampede in parallel.
+var bgStorageMaintainGate = make(chan struct{}, 1)
+
+func tryAcquireBgStorageMaintainGate() bool {
+	select {
+	case bgStorageMaintainGate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseBgStorageMaintainGate() {
+	<-bgStorageMaintainGate
+}
+
 type bgStorageMaintainWorker struct {
 	enabled  atomic.Bool
 	closed   atomic.Bool
@@ -129,6 +149,7 @@ type bgStorageMaintainWorker struct {
 	debounceTimer        *time.Timer
 	debounceFirstArmedAt time.Time
 	backlogRetryTimer    *time.Timer
+	gateRetryTimer       *time.Timer
 	lastWriteKickFgBytes uint64
 	hasCleanLatch        bool
 	lastCleanCommitSeq   uint64
@@ -157,6 +178,7 @@ type bgStorageMaintainWorker struct {
 	writeQuietWindow        time.Duration
 	writeKickMaxWait        time.Duration
 	backlogRetryInterval    time.Duration
+	gateRetryInterval       time.Duration
 	maxBacklogDeferrals     int
 	maxBacklogDeferAge      time.Duration
 	planCoreFn              func(ctx context.Context, db *DB, opts CompactStorageOptions) (CompactStorageStats, error)
@@ -166,6 +188,7 @@ type bgStorageMaintainWorker struct {
 	runs                   atomic.Uint64
 	compactions            atomic.Uint64
 	bulkIngestSkips        atomic.Uint64
+	gateSkips              atomic.Uint64
 	lastRunUnix            atomic.Int64
 	lastCompactUnix        atomic.Int64
 	lastErr                atomic.Value // string
@@ -489,6 +512,32 @@ func (w *bgStorageMaintainWorker) clearBacklogRetryLocked() {
 	}
 }
 
+func (w *bgStorageMaintainWorker) armGateRetryLocked() {
+	if w.stopped || !w.Enabled() || w.kickCh == nil || w.gateRetryTimer != nil {
+		return
+	}
+	retry := w.gateRetryInterval
+	if retry <= 0 {
+		retry = defaultBgCompactGateRetryInterval
+	}
+	w.gateRetryTimer = time.AfterFunc(retry, func() {
+		w.stateMu.Lock()
+		w.gateRetryTimer = nil
+		stopped := w.stopped
+		w.stateMu.Unlock()
+		if !stopped {
+			w.Kick()
+		}
+	})
+}
+
+func (w *bgStorageMaintainWorker) clearGateRetryLocked() {
+	if w.gateRetryTimer != nil {
+		w.gateRetryTimer.Stop()
+		w.gateRetryTimer = nil
+	}
+}
+
 // A stalled leaf pass can be overtaken by many small publications without
 // reaching the byte threshold for resetting backoff. Observe a newer stable
 // root on ordinary worker ticks before allowing one fresh assessment. There
@@ -578,6 +627,7 @@ func (w *bgStorageMaintainWorker) Stop() {
 			w.debounceTimer = nil
 		}
 		w.clearBacklogRetryLocked()
+		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
 
 		if w.cancel != nil {
@@ -812,13 +862,35 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			return false, nil
 		}
 		w.clearBacklogRetryLocked()
+		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
 	} else {
 		w.stateMu.Lock()
 		w.backlogDeferCount = 0
 		w.backlogDeferSince = time.Time{}
 		w.clearBacklogRetryLocked()
+		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
+	}
+
+	// Bound automatic background maintenance to one active DB per process.
+	// Explicit/manual calls (autonomous == false and direct CompactStorage)
+	// bypass this gate. When busy, yield cleanly without failing, recording
+	// backoff, or losing a pending kick.
+	if autonomous {
+		if !tryAcquireBgStorageMaintainGate() {
+			w.stateMu.Lock()
+			w.armGateRetryLocked()
+			w.stateMu.Unlock()
+			w.gateSkips.Add(1)
+			w.runs.Add(1)
+			w.lastRunUnix.Store(now.Unix())
+			return false, nil
+		}
+		w.stateMu.Lock()
+		w.clearGateRetryLocked()
+		w.stateMu.Unlock()
+		defer releaseBgStorageMaintainGate()
 	}
 
 	// Legacy opaque hooks (kept for backwards compatibility with callers/tests).
@@ -1654,6 +1726,7 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	out["treedb.bg_storage_compact.runs"] = fmt.Sprintf("%d", w.runs.Load())
 	out["treedb.bg_storage_compact.compactions"] = fmt.Sprintf("%d", w.compactions.Load())
 	out["treedb.bg_storage_compact.bulk_ingest_skips_total"] = fmt.Sprintf("%d", w.bulkIngestSkips.Load())
+	out["treedb.bg_storage_compact.gate_skips_total"] = fmt.Sprintf("%d", w.gateSkips.Load())
 	out["treedb.bg_storage_compact.last_run_unix"] = fmt.Sprintf("%d", w.lastRunUnix.Load())
 	out["treedb.bg_storage_compact.last_compact_unix"] = fmt.Sprintf("%d", w.lastCompactUnix.Load())
 	out["treedb.bg_storage_compact.band"] = fmt.Sprintf("%d", w.lastBand.Load())

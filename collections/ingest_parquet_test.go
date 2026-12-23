@@ -4494,3 +4494,264 @@ func TestIngestFiles_ParquetFlatColumnarDirectSkipsDeclaredSlabs(t *testing.T) {
 		t.Fatalf("missing distinct explicit _id rows: seen=%v", seenDocIDs)
 	}
 }
+
+func TestIngestFiles_ParquetCompactInvalidUTF8Parity(t *testing.T) {
+	// Direct unit check on normalizeParquetUTF8Bytes matching strings.ToValidUTF8
+	// (consecutive invalid bytes collapse into a single U+FFFD).
+	cases := []struct {
+		in   []byte
+		want string
+	}{
+		{[]byte{0xff, 0xff}, "\ufffd"},
+		{[]byte{'a', 0xfe, 0xff, 'b'}, "a\ufffdb"},
+		{[]byte("valid-ascii"), "valid-ascii"},
+		{[]byte("caf\xc3\xa9"), "caf\xc3\xa9"},
+		{nil, ""},
+	}
+	var dst []byte
+	for _, tc := range cases {
+		var got []byte
+		got, dst = normalizeParquetUTF8Bytes(dst, tc.in)
+		want := strings.ToValidUTF8(string(tc.in), "\ufffd")
+		if string(got) != tc.want || string(got) != want {
+			t.Fatalf("normalizeParquetUTF8Bytes(%x) = %q, want %q (ToValidUTF8=%q)", tc.in, string(got), tc.want, want)
+		}
+	}
+
+	// End-to-end parity across both plain and dict-encoded Parquet string columns.
+	type badUTF8Row struct {
+		ID       string `parquet:"_id"`
+		PlainStr string `parquet:"plain_str"`
+		DictStr  string `parquet:"dict_str,dict"`
+	}
+	rows := []badUTF8Row{
+		{ID: "r0", PlainStr: "\xff\xff", DictStr: "\xff\xff"},
+		{ID: "r1", PlainStr: "a\xfe\xffb", DictStr: "a\xfe\xffb"},
+		{ID: "r2", PlainStr: "a\xfe\xffb", DictStr: "\xff\xff"},
+	}
+	pqPath := filepath.Join(t.TempDir(), "bad_utf8.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	openCol := func(name string, omitPK bool) (*Collection, func()) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat: DocumentFormatJSON,
+			Columns: []ColumnStoreColumn{
+				{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				{Name: "plain_str", Path: "plain_str", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				{Name: "dict_str", Path: "dict_str", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: omitPK,
+		})
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
+			_ = cleanupDB()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		return col, func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupDB()
+		}
+	}
+
+	readMap := func(col *Collection) map[string][2]string {
+		out := make(map[string][2]string)
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"_id", "plain_str", "dict_str"}, ColumnarBatchScanOptions{
+			Workers: 1,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			getStr := func(cs *ProjectedColumnSlice, r int) string {
+				switch {
+				case cs.Strings != nil:
+					return cs.Strings[r]
+				case cs.Dict != nil && cs.DictCodes != nil:
+					return cs.Dict[cs.DictCodes[r]]
+				case cs.DictBytes != nil && cs.DictCodes != nil:
+					return string(cs.DictBytes[cs.DictCodes[r]])
+				default:
+					return ""
+				}
+			}
+			for r := 0; r < batch.Rows; r++ {
+				var id, plain, dict string
+				for ci := range batch.Columns {
+					switch batch.Columns[ci].Name {
+					case "_id":
+						id = getStr(&batch.Columns[ci], r)
+					case "plain_str":
+						plain = getStr(&batch.Columns[ci], r)
+					case "dict_str":
+						dict = getStr(&batch.Columns[ci], r)
+					}
+				}
+				out[id] = [2]string{plain, dict}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		return out
+	}
+
+	directCol, cleanupDirect := openCol("utf8_direct", true)
+	defer cleanupDirect()
+	fallbackCol, cleanupFallback := openCol("utf8_fallback", false)
+	defer cleanupFallback()
+
+	ingestTestDeclaredSlabAcquires.Store(0)
+	if _, err := directCol.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	}); err != nil {
+		t.Fatalf("direct IngestFiles: %v", err)
+	}
+	if got := ingestTestDeclaredSlabAcquires.Load(); got != 0 {
+		t.Fatalf("direct path acquired %d declared value slabs, want 0", got)
+	}
+	if _, err := fallbackCol.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 1,
+	}); err != nil {
+		t.Fatalf("fallback IngestFiles: %v", err)
+	}
+
+	gotDirect := readMap(directCol)
+	gotFallback := readMap(fallbackCol)
+	if !reflect.DeepEqual(gotDirect, gotFallback) {
+		t.Fatalf("invalid UTF-8 mismatch:\ndirect:   %#v\nfallback: %#v", gotDirect, gotFallback)
+	}
+	if gotDirect["r0"] != [2]string{"\ufffd", "\ufffd"} {
+		t.Fatalf("r0=%#v want %#v", gotDirect["r0"], [2]string{"\ufffd", "\ufffd"})
+	}
+	if gotDirect["r1"] != [2]string{"a\ufffdb", "a\ufffdb"} {
+		t.Fatalf("r1=%#v want %#v", gotDirect["r1"], [2]string{"a\ufffdb", "a\ufffdb"})
+	}
+}
+
+func TestIngestFiles_ParquetCompactSkippedRowsDoNotLeakDict(t *testing.T) {
+	type leakRow struct {
+		ID     string `parquet:"_id"`
+		PlainS string `parquet:"plain_s"`
+		DictS  string `parquet:"dict_s,dict"`
+		ReqI64 *int64 `parquet:"req_i64,optional"`
+	}
+	rows := make([]leakRow, 0, 128)
+	for i := 0; i < 128; i++ {
+		rows = append(rows, leakRow{
+			ID:     fmt.Sprintf("skip-%d", i),
+			PlainS: fmt.Sprintf("unique-plain-payload-%04d", i),
+			DictS:  fmt.Sprintf("unique-dict-payload-%04d", i),
+			ReqI64: nil, // fails NOT NULL declared column req_i64
+		})
+	}
+	pqPath := filepath.Join(t.TempDir(), "skipped_dict_leak.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	f, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+
+	meta := CollectionMeta{
+		Name: "leak_check",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString},
+					{Name: "plain_s", Path: "plain_s", ValueType: ColumnStoreValueString},
+					{Name: "dict_s", Path: "dict_s", ValueType: ColumnStoreValueString, Dictionary: true},
+					{Name: "req_i64", Path: "req_i64", ValueType: ColumnStoreValueInt64, Nullable: false},
+				},
+			},
+		},
+	}
+	declared := buildIngestParquetDeclaredSchema(meta)
+	plan, _, err := buildIngestParquetPlan(pqPath, pf, nil, nil, declared, IngestFilesOptions{})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	if !plan.canUseCompactBucket {
+		t.Fatal("expected plan.canUseCompactBucket=true")
+	}
+
+	rg := pf.RowGroups()[0]
+	chunks := rg.ColumnChunks()
+	cursors := make([]parquetFlatColumnCursor, len(plan.projectedLeafIndices))
+	for s, origIdx := range plan.projectedLeafIndices {
+		cursors[s] = parquetFlatColumnCursor{
+			node:  plan.leafNodes[s],
+			pages: chunks[origIdx].Pages(),
+		}
+	}
+	defer func() {
+		for s := range cursors {
+			cursors[s].close()
+		}
+	}()
+
+	w := &ingestWorkerState{}
+	b := newCompactSortBucket(plan.declaredCfg.Columns, 16)
+	var idScratch, convertScratch []byte
+	var pending []parquetPendingCompactString
+	for r := int64(1); r <= int64(len(rows)); r++ {
+		for s := range cursors {
+			if ok, err := cursors[s].ensurePage(); err != nil || !ok {
+				t.Fatalf("row %d cursor %d ensurePage: ok=%v err=%v", r, s, ok, err)
+			}
+		}
+		_, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, r, b, 1, &idScratch, &convertScratch, &pending)
+		if err == nil {
+			t.Fatalf("row %d expected NOT NULL error", r)
+		}
+		for s := range cursors {
+			if cursors[s].consumedRow < r {
+				if skipErr := cursors[s].skipRow(r); skipErr != nil {
+					t.Fatalf("row %d skipRow: %v", r, skipErr)
+				}
+			}
+		}
+	}
+	if b.rows != 0 {
+		t.Fatalf("b.rows=%d want 0", b.rows)
+	}
+	for i := range b.cols {
+		col := &b.cols[i]
+		if col.spec.ValueType == ColumnStoreValueString {
+			if col.strDict.count() != 0 || len(col.strDict.arena) != 0 {
+				t.Fatalf("col %q leaked %d dict entries (%d arena bytes) from skipped rows", col.spec.Name, col.strDict.count(), len(col.strDict.arena))
+			}
+		}
+	}
+}

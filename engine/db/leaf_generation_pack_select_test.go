@@ -498,3 +498,76 @@ func TestLeafGenerationPlan_SmallGenWithMinorDeadBytesConsolidates(t *testing.T)
 		t.Fatalf("selected %d generations (%v), want 4", len(sel.GenerationIDs), sel.GenerationIDs)
 	}
 }
+
+func TestLeafGenerationPackSelect_PositiveDeadConsolidationCandidatesMeetAggregateReclaim(t *testing.T) {
+	// One non-small candidate (128 KiB dead) + two small consolidation-tagged
+	// candidates (80 KiB dead each) meet a 256 KiB aggregate reclaim floor
+	// together (288 KiB) even though only 2 consolidation candidates exist
+	// (below standalone minimum 4) and the single large candidate alone is 128 KiB.
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (128 + 80 + 80) << 10,
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   16 << 20,
+				BytesLive:    (16 << 20) - (128 << 10),
+				BytesDead:    128 << 10,
+				BytesToCopy:  (16 << 20) - (128 << 10),
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            8 << 20,
+				BytesLive:             (8 << 20) - (80 << 10),
+				BytesDead:             80 << 10,
+				BytesToCopy:           (8 << 20) - (80 << 10),
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            8 << 20,
+				BytesLive:             (8 << 20) - (80 << 10),
+				BytesDead:             80 << 10,
+				BytesToCopy:           (8 << 20) - (80 << 10),
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinExpectedReclaimBytes:    256 << 10,
+		MaxBytesToCopy:             64 << 20,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 3 {
+		t.Fatalf("selected %v, want all 3 generations meeting aggregate reclaim", sel.GenerationIDs)
+	}
+}
+
+func TestCompactStorageFullPlanOptions_ForwardsReclaimPerCopyToSmallGenClassification(t *testing.T) {
+	// Verify the production CompactStorageFull -> leafGenerationPackFromPlanPlanOptions
+	// conversion forwards default MinReclaimPerByteCopiedPPM (10,000 PPM) into
+	// small-generation classification without applying it to whole-plan admission.
+	fromPlan := compactStorageLeafPackFromPlanOptions(CompactStorageOptions{
+		Mode: CompactStorageFull,
+	}, nil, nil)
+	planOpts := leafGenerationPackFromPlanPlanOptions(fromPlan)
+	if planOpts.MinReclaimPerByteCopiedPPM != 0 {
+		t.Fatalf("whole-plan MinReclaimPerByteCopiedPPM=%d, want 0", planOpts.MinReclaimPerByteCopiedPPM)
+	}
+	if planOpts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM != leafGenerationPackDefaultMinReclaimPerByteCopiedPPM {
+		t.Fatalf("consolidateSmallGenerationMinReclaimPerByteCopiedPPM=%d, want %d",
+			planOpts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM,
+			leafGenerationPackDefaultMinReclaimPerByteCopiedPPM)
+	}
+}

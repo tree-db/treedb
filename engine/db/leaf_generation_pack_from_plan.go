@@ -38,18 +38,20 @@ type LeafGenerationPackFromPlanOptions struct {
 
 func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOptions) LeafGenerationPlanOptions {
 	return LeafGenerationPlanOptions{
-		MinPublishedAgeCommits:                    opts.MinPublishedAgeCommits,
-		MinCandidateGenerations:                   opts.MinCandidateGenerations,
-		MinExpectedReclaimBytes:                   opts.MinExpectedReclaimBytes,
-		Force:                                     opts.Force,
-		ProtectedRootIDs:                          opts.ProtectedRootIDs,
-		ProtectedSystemRootIDs:                    opts.ProtectedSystemRootIDs,
-		MaintenanceLimits:                         opts.MaintenanceLimits,
-		consolidateSmallGenerationMinBytes:        opts.consolidateSmallGenerationMinBytes,
-		consolidateSmallGenerationMaxBytes:        opts.consolidateSmallGenerationMaxBytes,
-		consolidateSmallGenerationMinCount:        opts.consolidateSmallGenerationMinCount,
-		consolidateSmallGenerationStandaloneCount: opts.consolidateSmallGenerationStandaloneCount,
-		repackCodecUpgradeToZSTD:                  opts.RepackCodecUpgradeToZSTD,
+		MinPublishedAgeCommits:                               opts.MinPublishedAgeCommits,
+		MinCandidateGenerations:                              opts.MinCandidateGenerations,
+		MinExpectedReclaimBytes:                              opts.MinExpectedReclaimBytes,
+		Force:                                                opts.Force,
+		ProtectedRootIDs:                                     opts.ProtectedRootIDs,
+		ProtectedSystemRootIDs:                               opts.ProtectedSystemRootIDs,
+		MaintenanceLimits:                                    opts.MaintenanceLimits,
+		consolidateSmallGenerationMinBytes:                   opts.consolidateSmallGenerationMinBytes,
+		consolidateSmallGenerationMaxBytes:                   opts.consolidateSmallGenerationMaxBytes,
+		consolidateSmallGenerationMinCount:                   opts.consolidateSmallGenerationMinCount,
+		consolidateSmallGenerationStandaloneCount:            opts.consolidateSmallGenerationStandaloneCount,
+		consolidateSmallGenerationMinExpectedReclaimRatioPPM: opts.MinExpectedReclaimRatioPPM,
+		consolidateSmallGenerationMinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
+		repackCodecUpgradeToZSTD:                             opts.RepackCodecUpgradeToZSTD,
 	}
 }
 

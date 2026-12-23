@@ -82,26 +82,39 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		}
 		return sel, nil
 	}
+	selectReclaim := func(candidatePlan LeafGenerationPlan) (LeafGenerationPackSelection, error) {
+		if opts.MaxGenerations <= 0 {
+			return selectLeafGenerationPackCandidatesGreedy(ctx, candidatePlan, opts)
+		}
+		return selectLeafGenerationPackCandidatesBounded(ctx, candidatePlan, opts)
+	}
 	// Select an independently profitable reclaim batch before considering
 	// optional small-generation consolidation add-ons so add-ons can never
 	// dilute a profitable batch below thresholds or stop greedy selection.
+	// If the non-consolidation subset fails reclaim thresholds, retry ordinary
+	// threshold-checked selection with positive-dead consolidation candidates
+	// included so batches that meet aggregate reclaim thresholds together are
+	// never dropped before checking standalone consolidation.
 	evalPlan := plan
+	var positiveDeadConsolidationCands []LeafGenerationPlanGeneration
 	if opts.allowZeroDeadConsolidation && !opts.Force && plan.ConsolidationCandidates > 0 {
 		hasExplicit := planHasExplicitConsolidationFlag(plan)
 		reclaimCands := make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+		positiveDeadConsolidationCands = make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+		hasPositiveDeadExcluded := false
 		for _, gen := range plan.Candidates {
 			if leafGenerationIsConsolidationCandidate(gen, hasExplicit) && !(opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible) {
+				if gen.BytesDead > 0 {
+					hasPositiveDeadExcluded = true
+					positiveDeadConsolidationCands = append(positiveDeadConsolidationCands, gen)
+				}
 				continue
 			}
 			reclaimCands = append(reclaimCands, gen)
+			positiveDeadConsolidationCands = append(positiveDeadConsolidationCands, gen)
 		}
-		if len(reclaimCands) == 0 {
-			if plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
-				return selectLeafGenerationPackStandaloneConsolidation(ctx, plan, opts)
-			}
-			return LeafGenerationPackSelection{}, leafGenerationPackSelectionThresholdErr{
-				err: fmt.Errorf("leaf generation pack selection: standalone consolidation requires at least %d generations within limits", compactStorageFullConsolidateSmallGenStandaloneCount),
-			}
+		if !hasPositiveDeadExcluded {
+			positiveDeadConsolidationCands = nil
 		}
 		evalPlan.Candidates = reclaimCands
 	}
@@ -109,10 +122,17 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		sel LeafGenerationPackSelection
 		err error
 	)
-	if opts.MaxGenerations <= 0 {
-		sel, err = selectLeafGenerationPackCandidatesGreedy(ctx, evalPlan, opts)
+	if len(evalPlan.Candidates) > 0 {
+		sel, err = selectReclaim(evalPlan)
 	} else {
-		sel, err = selectLeafGenerationPackCandidatesBounded(ctx, evalPlan, opts)
+		err = leafGenerationPackSelectionThresholdErr{
+			err: fmt.Errorf("leaf generation pack selection: no non-consolidation reclaim candidates"),
+		}
+	}
+	if err != nil && errors.Is(err, errLeafGenerationPackSelectionThreshold) && len(positiveDeadConsolidationCands) > 0 {
+		retryPlan := plan
+		retryPlan.Candidates = positiveDeadConsolidationCands
+		sel, err = selectReclaim(retryPlan)
 	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
 		if err != nil {

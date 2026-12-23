@@ -62,10 +62,12 @@ type LeafGenerationPlanOptions struct {
 	// CompactStorageFull so fragmented sealed generations (e.g., sequential
 	// LZ4 segments with 0 dead bytes) are consolidated into the packed ZSTD
 	// output without affecting CompactStorageQuick or direct LeafGenerationPlan.
-	consolidateSmallGenerationMinBytes        int64
-	consolidateSmallGenerationMaxBytes        int64
-	consolidateSmallGenerationMinCount        int
-	consolidateSmallGenerationStandaloneCount int
+	consolidateSmallGenerationMinBytes                   int64
+	consolidateSmallGenerationMaxBytes                   int64
+	consolidateSmallGenerationMinCount                   int
+	consolidateSmallGenerationStandaloneCount            int
+	consolidateSmallGenerationMinExpectedReclaimRatioPPM int
+	consolidateSmallGenerationMinReclaimPerByteCopiedPPM int
 
 	// Internal codec-upgrade knob enabled by CompactStorageFull and quiet
 	// background private-COW leaf-pack so sealed generations containing fast
@@ -531,6 +533,14 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		if standaloneCount < minCount {
 			standaloneCount = minCount
 		}
+		minRatioPPM := opts.MinExpectedReclaimRatioPPM
+		if opts.consolidateSmallGenerationMinExpectedReclaimRatioPPM > minRatioPPM {
+			minRatioPPM = opts.consolidateSmallGenerationMinExpectedReclaimRatioPPM
+		}
+		minPerCopyPPM := opts.MinReclaimPerByteCopiedPPM
+		if opts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM > minPerCopyPPM {
+			minPerCopyPPM = opts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM
+		}
 		isProfitableReclaim := func(g LeafGenerationPlanGeneration) bool {
 			if g.BytesDead <= 0 {
 				return false
@@ -538,10 +548,10 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 			if opts.MinExpectedReclaimBytes > 0 && g.BytesDead < opts.MinExpectedReclaimBytes {
 				return false
 			}
-			if opts.MinExpectedReclaimRatioPPM > 0 && ratioPPM(g.BytesDead, g.BytesTotal) < opts.MinExpectedReclaimRatioPPM {
+			if minRatioPPM > 0 && ratioPPM(g.BytesDead, g.BytesTotal) < minRatioPPM {
 				return false
 			}
-			if opts.MinReclaimPerByteCopiedPPM > 0 && ratioPPM(g.BytesDead, g.BytesToCopy) < opts.MinReclaimPerByteCopiedPPM {
+			if minPerCopyPPM > 0 && ratioPPM(g.BytesDead, g.BytesToCopy) < minPerCopyPPM {
 				return false
 			}
 			return true

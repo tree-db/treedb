@@ -27010,8 +27010,29 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		chunkPlanAgeBlocked := false
 		var ageBlockedChunkPlan backenddb.ValueLogRewriteChunkPlan
 		var precomputedSegmentPlan *backenddb.ValueLogRewritePlan
+		runWithAutomaticPlanGate := func(fn func()) bool {
+			if !isAutomaticPeriodic {
+				fn()
+				return true
+			}
+			if !tryAcquireNonCOWLeafMaintenanceGate() {
+				return false
+			}
+			defer releaseNonCOWLeafMaintenanceGate()
+			fn()
+			return true
+		}
 		if hasChunkPlanner {
-			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
+			var (
+				chunkPlan backenddb.ValueLogRewriteChunkPlan
+				err       error
+			)
+			if !runWithAutomaticPlanGate(func() {
+				chunkPlan, err = chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
+			}) {
+				cancel()
+				goto planned
+			}
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(
 				"rewrite_chunk_plan stale_ratio_trigger min_ratio=%.6f max_source_bytes=%d chunk_bytes=%d selected=%d/%d selected_bytes_total=%d selected_bytes_live=%d selected_bytes_stale=%d total_bytes=%d live_bytes=%d stale_bytes=%d dur_ms=%.3f err=%v",
@@ -27225,8 +27246,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 				cancel()
 				plan = *precomputedSegmentPlan
 			} else {
-				plan, err = planner.ValueLogRewritePlan(ctx, planOpts)
+				ranPlan := runWithAutomaticPlanGate(func() {
+					plan, err = planner.ValueLogRewritePlan(ctx, planOpts)
+				})
 				cancel()
+				if !ranPlan {
+					goto planned
+				}
 			}
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(

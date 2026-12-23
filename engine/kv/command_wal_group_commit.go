@@ -1324,9 +1324,6 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 		batch.err = errors.Join(batch.err, cancelErr)
 	}
 	batch.barrierTicket = rootpublication.AcceptedTicket{}
-	if batch.barrier.LSN != 0 {
-		tdb.recordPublicCommandWALPendingLSN(batch.barrier.LSN)
-	}
 	group.syncAndCompleteGroup(tdb, &batch, 0)
 	returned = true
 }
@@ -1374,6 +1371,10 @@ func (group *publicCommandWALGroupCommit) captureGroup(tdb *DB, batch *publicCom
 		}
 	} else {
 		batch.target, batch.barrier, batch.err = tdb.backend.CaptureCommandWALPrefixInto(&group.capturedPrefix, nil)
+	}
+
+	if batch.barrier.LSN != 0 {
+		tdb.recordPublicCommandWALPendingLSN(batch.barrier.LSN)
 	}
 }
 

@@ -1552,3 +1552,370 @@ func TestResolveGlobalSortMergeBucketWorkersForWideSchema(t *testing.T) {
 		t.Fatalf("hugeTarget=%d want 2GiB cap", hugeTarget)
 	}
 }
+
+func TestGlobalSortMergePhase1InMemFastPathAndSpillControl(t *testing.T) {
+	ctx := context.Background()
+	const (
+		numParts    = 8
+		rowsPerPart = 250
+		totalRows   = numParts * rowsPerPart
+		targetRows  = 400 // forces numBuckets > 1
+	)
+
+	type rowKey struct {
+		counterID int64
+		eventDate string
+		userID    int64
+		url       string
+		noteNull  bool
+		note      string
+	}
+
+	seedOverlapping := func(t *testing.T, col *Collection) {
+		t.Helper()
+		for p := 0; p < numParts; p++ {
+			ids := make([][]byte, rowsPerPart)
+			docs := make([][]byte, rowsPerPart)
+			for r := 0; r < rowsPerPart; r++ {
+				globalIdx := p*rowsPerPart + r
+				// Deliberately overlap CounterID across all 8 parts so the disjoint
+				// directGroups fast path is NOT eligible.
+				counterID := int64((r*numParts + p) % 500)
+				eventDate := fmt.Sprintf("2025-01-%02d", (globalIdx%28)+1)
+				userID := int64(globalIdx)
+				noteVal := "null"
+				if globalIdx%3 != 0 {
+					noteVal = fmt.Sprintf(`"n-%d"`, globalIdx%17)
+				}
+				payload := fmt.Sprintf(`{"CounterID":%d,"EventDate":%q,"UserID":%d,"URL":%q,"Note":%s}`,
+					counterID, eventDate, userID, fmt.Sprintf("https://example.com/%d", globalIdx%31), noteVal)
+				ids[r] = []byte(fmt.Sprintf("%08d", globalIdx))
+				docs[r] = []byte(payload)
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+	}
+
+	readAllRows := func(t *testing.T, col *Collection) []rowKey {
+		t.Helper()
+		var got []rowKey
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"CounterID", "EventDate", "UserID", "URL", "Note"}, ColumnarBatchScanOptions{
+			Workers: 1,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				dt := batch.Columns[1].Dict[batch.Columns[1].DictCodes[r]]
+				u := batch.Columns[3].Dict[batch.Columns[3].DictCodes[r]]
+				noteNull := batch.Columns[4].Valid != nil && !batch.Columns[4].Valid[r]
+				note := ""
+				if !noteNull {
+					note = batch.Columns[4].Dict[batch.Columns[4].DictCodes[r]]
+				}
+				got = append(got, rowKey{
+					counterID: batch.Columns[0].Int64s[r],
+					eventDate: dt,
+					userID:    batch.Columns[2].Int64s[r],
+					url:       u,
+					noteNull:  noteNull,
+					note:      note,
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		return got
+	}
+
+	runCase := func(t *testing.T, name string, memBudget int64) (rows []rowKey, partsAfter int, spillChunks, inMemCount int64) {
+		t.Helper()
+		dir := t.TempDir()
+		d := openGlobalSortCompactTestDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		col := createGlobalSortHitsSchemaCollection(t, mgr, name, false)
+		seedOverlapping(t, col)
+
+		spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+		inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+
+		compacted, partsBefore, pAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, memBudget)
+		if err != nil {
+			t.Fatalf("compact(budget=%d): %v", memBudget, err)
+		}
+		if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+			t.Fatalf("compact(budget=%d): compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+				memBudget, compacted, partsBefore, rowsCompacted, numParts, totalRows)
+		}
+		spillChunks = globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+		inMemCount = globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		verifyGlobalSortColumnAssetGC(t, ctx, col)
+		rows = readAllRows(t, col)
+		if len(rows) != totalRows {
+			t.Fatalf("compact(budget=%d): scanned %d rows want %d", memBudget, len(rows), totalRows)
+		}
+		return rows, pAfter, spillChunks, inMemCount
+	}
+
+	// Positive test: generous budget fits completely in RAM (0 Phase 1 spill chunks).
+	inMemRows, inMemParts, inMemSpillChunks, inMemCount := runCase(t, "a6_inmem", 64<<20)
+	if inMemSpillChunks != 0 {
+		t.Fatalf("expected 0 Phase 1 scatter spill chunks on in-mem fast path, got %d", inMemSpillChunks)
+	}
+	if inMemCount == 0 {
+		t.Fatalf("expected in-mem Phase 1 scatter fast path activation counter > 0, got 0")
+	}
+
+	// Negative control: tight budget MUST spill cleanly to disk.
+	spillRows, spillParts, forcedSpillChunks, forcedInMemCount := runCase(t, "a6_spill", 128<<10)
+	if forcedSpillChunks == 0 {
+		t.Fatalf("expected Phase 1 scatter spill chunks > 0 under tight budget, got 0")
+	}
+	if forcedInMemCount != 0 {
+		t.Fatalf("expected in-mem fast path counter == 0 under tight budget, got %d", forcedInMemCount)
+	}
+
+	if inMemParts != spillParts {
+		t.Fatalf("partsAfter mismatch: inMem=%d spill=%d", inMemParts, spillParts)
+	}
+	for i := range inMemRows {
+		if inMemRows[i] != spillRows[i] {
+			t.Fatalf("row %d mismatch between in-mem and spill paths:\n  inMem=%+v\n  spill=%+v", i, inMemRows[i], spillRows[i])
+		}
+	}
+}
+
+func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
+	// 1. Unit check: recomputeEstimatedBytes counts all backing slices on fallback values.
+	vecCol := ColumnStoreColumn{
+		Name:       "Vec",
+		Path:       "Vec",
+		ValueType:  ColumnStoreValueFloat32Vector,
+		VectorDims: 1024,
+		Owner:      TypedStorageOwnerColumnPart,
+	}
+	bkt := newCompactSortBucket([]ColumnStoreColumn{vecCol}, 0)
+	bkt.cols[0].appendFallback(columnDeclaredValue{
+		Type:               ColumnStoreValueFloat32Vector,
+		Present:            true,
+		String:             strings.Repeat("s", 100),
+		StringBytes:        make([]byte, 120),
+		Bytes:              make([]byte, 200),
+		DenseNumericVector: make([]byte, 300),
+		Float32Vector:      make([]float32, 1024), // 4096 bytes
+		Uint32List:         make([]uint32, 50),    // 200 bytes
+		AdjacencyList:      make([]uint32, 25),    // 100 bytes
+	})
+	est := bkt.recomputeEstimatedBytes()
+	wantPayload := int64(256 + 100 + 120 + 200 + 300 + 1024*4 + 50*4 + 25*4)
+	if est < wantPayload {
+		t.Fatalf("recomputeEstimatedBytes()=%d want >= %d (must include fallback backing slices)", est, wantPayload)
+	}
+	// Verify atomic pre-append reservation refuses over-budget requests without modifying total.
+	var total atomic.Int64
+	total.Store(80)
+	if reserveGlobalSortInMemBytes(&total, 100, 21) {
+		t.Fatalf("expected reservation over budget to fail")
+	}
+	if got := total.Load(); got != 80 {
+		t.Fatalf("failed reservation mutated total: got %d want 80", got)
+	}
+	if !reserveGlobalSortInMemBytes(&total, 100, 20) || total.Load() != 100 {
+		t.Fatalf("expected exact-fit reservation to succeed with total=100, got %d", total.Load())
+	}
+
+	// Verify appendPointerFreePartToCompactBucket tracks fallbackBytes on the direct path.
+	directBkt := newCompactSortBucket([]ColumnStoreColumn{vecCol}, 0)
+	var directIDs globalSortPartIDs
+	directIDs.isDenseRange = true
+	directIDs.baseID = 1
+	directPartBuf := globalSortTypedPartBuffer{
+		rows: 1,
+		columns: []globalSortTypedPartCol{
+			{
+				kind:      gsPartColFallback,
+				valueType: ColumnStoreValueFloat32Vector,
+				colName:   "Vec",
+				fallbackVals: []columnDeclaredValue{
+					{
+						Type:          ColumnStoreValueFloat32Vector,
+						Present:       true,
+						Float32Vector: make([]float32, 1024), // 4096 bytes
+					},
+				},
+			},
+		},
+	}
+	directRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}}
+	if err := appendPointerFreePartToCompactBucket(directBkt, &directIDs, 1, directRoutes, &directPartBuf, nil); err != nil {
+		t.Fatalf("appendPointerFreePartToCompactBucket: %v", err)
+	}
+	if directEst := directBkt.recomputeEstimatedBytes(); directEst < 4096+256 {
+		t.Fatalf("direct path recomputeEstimatedBytes()=%d want >= %d", directEst, 4096+256)
+	}
+
+	// 2. Integration check: overlapping parts with highly compressible Float32Vector
+	// payloads whose pre-flight estimate fits inside memBudget, while retained decoded
+	// fallback payload bytes exceed memBudget, MUST fall back cleanly to Phase 2 spill.
+	ctx := context.Background()
+	const (
+		numParts    = 4
+		rowsPerPart = 64
+		totalRows   = numParts * rowsPerPart
+		vecDims     = 512 // 2048 bytes/row decoded (~512 KiB total decoded across 256 rows)
+		targetRows  = 128
+	)
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "a6_vec_spill",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "Vec", Path: "Vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: vecDims, Owner: TypedStorageOwnerColumnPart},
+				},
+				SortKey:                 []ColumnSortKey{{Column: "CounterID"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("a6_vec_spill")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Identical zero/constant vector compresses tightly on disk while expanding to
+	// 2048 bytes/row (> 512 KiB total) when decoded into fallback slices.
+	var vecBuilder strings.Builder
+	vecBuilder.WriteByte('[')
+	for i := 0; i < vecDims; i++ {
+		if i > 0 {
+			vecBuilder.WriteByte(',')
+		}
+		vecBuilder.WriteByte('0')
+	}
+	vecBuilder.WriteByte(']')
+	vecJSON := vecBuilder.String()
+
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for r := 0; r < rowsPerPart; r++ {
+			globalIdx := p*rowsPerPart + r
+			counterID := int64((r*numParts + p) % 100)
+			ids[r] = []byte(fmt.Sprintf("%08d", globalIdx))
+			docs[r] = []byte(fmt.Sprintf(`{"CounterID":%d,"Vec":%s}`, counterID, vecJSON))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	// Budget comfortably exceeds the old flat estimate (~256*256B = ~64 KiB plus small
+	// compressed disk bytes) yet is well below the true ~512 KiB decoded vector payload.
+	// Directly assert partitionInsertOnlyPartsInMemory returns
+	// errGlobalSortInMemBudgetExceeded for this fixture under memBudget
+	// (independent of whether preflight estimates would skip it).
+	const memBudget = 256 << 10
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	view, err := col.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
+		state.snap,
+		state.catalog,
+		state.meta.Name,
+		state.baseRoot,
+		state.cfg,
+		true,
+		columnManifestScanNoSidecars(),
+	)
+	if err != nil {
+		closeState()
+		t.Fatalf("prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars: %v", err)
+	}
+	typedRefsByGen, err := typedColumnPhysicalQueryRefsByGeneration(view)
+	if err != nil {
+		closeState()
+		t.Fatalf("typedColumnPhysicalQueryRefsByGeneration: %v", err)
+	}
+	colRoutes, expectedRowCols, _, err := state.buildInsertOnlyColumnRoutes()
+	if err != nil {
+		closeState()
+		t.Fatalf("buildInsertOnlyColumnRoutes: %v", err)
+	}
+	typedFields := columnStoreTypedColumnPartFields(state.cfg)
+	sortColIdxInTyped := []int{0}
+	for i, f := range typedFields {
+		if f.Name == "CounterID" {
+			sortColIdxInTyped[0] = i
+			break
+		}
+	}
+	sortDirs := []ColumnSortDirection{ColumnSortAscending}
+	buckets, _, inMemErr := col.partitionInsertOnlyPartsInMemory(
+		ctx,
+		state,
+		view,
+		typedRefsByGen,
+		colRoutes,
+		expectedRowCols,
+		typedFields,
+		sortColIdxInTyped,
+		sortDirs,
+		nil,
+		1,
+		ColumnAssetReadIntegrityVerify,
+		memBudget,
+		memBudget,
+	)
+	for _, b := range buckets {
+		if b != nil {
+			b.reset(0)
+		}
+	}
+	closeState()
+	if !errors.Is(inMemErr, errGlobalSortInMemBudgetExceeded) {
+		t.Fatalf("partitionInsertOnlyPartsInMemory(budget=%d): err=%v want %v", memBudget, inMemErr, errGlobalSortInMemBudgetExceeded)
+	}
+
+	spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+	inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+
+	compacted, partsBefore, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, memBudget)
+	if err != nil {
+		t.Fatalf("compact(budget=%d): %v", memBudget, err)
+	}
+	if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+		t.Fatalf("compact: compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+			compacted, partsBefore, rowsCompacted, numParts, totalRows)
+	}
+	spillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+	inMemCount := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+	if inMemCount != 0 {
+		t.Fatalf("expected in-mem fast path to fall back to spill when decoded fallback payload exceeds budget, got inMemCount=%d", inMemCount)
+	}
+	if spillChunks == 0 {
+		t.Fatalf("expected Phase 1 scatter spill chunks > 0 after fallback payload exceeded budget, got 0")
+	}
+}

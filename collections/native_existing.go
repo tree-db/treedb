@@ -60,6 +60,43 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if m.nativeJSON == nil || m.nativeJSON.db == nil {
 		return nil, backenddb.ErrClosed
 	}
+	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
+		entry := cached.(*nativeOpenCacheEntry)
+		if entry.coord != nil {
+			cut, err := m.nativeJSON.db.BorrowNativeSemanticCut()
+			if errors.Is(err, backenddb.ErrClosed) {
+				return nil, err
+			}
+			if err == nil {
+				engine, engineOK := cut.State().(*nativeEngineVersion)
+				if engineOK && engine != nil {
+					if state, found := engine.names.Get(name); found && state != nil &&
+						state.incarnation == entry.incarnation &&
+						state.schema == entry.schema.Value() {
+						domainOK := true
+						if domain, hasDomain := state.domains.Get("primary"); hasDomain {
+							domainOK = domain != nil && domain.refs.Load() > 0
+						}
+						if domainOK {
+							if relErr := cut.Release(); relErr != nil {
+								return nil, relErr
+							}
+							col := &Collection{
+								manager:                 m,
+								nativeJSON:              m.nativeJSON,
+								nativeIncarnation:       entry.incarnation,
+								nativeSchemaCoordinator: entry.coord,
+								name:                    name,
+							}
+							col.setMetaPtr(&entry.meta)
+							return col, nil
+						}
+					}
+				}
+				_ = cut.Release()
+			}
+		}
+	}
 	capture, err := m.nativeJSON.db.CaptureNativeSemanticState()
 	if err != nil {
 		return nil, err

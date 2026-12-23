@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 
@@ -210,13 +211,15 @@ type allocatedPage struct {
 }
 
 type FreelistTxn struct {
-	base             *FreelistGenerationV1
-	ledger           *ReservationLedger
-	root             *stateNode
-	highWater        uint64
-	allocated        []allocatedPage
-	abandonedAppends []ReservationExtentV1
-	consumed         bool
+	base                *FreelistGenerationV1
+	ledger              *ReservationLedger
+	root                *stateNode
+	highWater           uint64
+	allocated           []allocatedPage
+	allocatedIndex      map[uint64]int
+	allocatedIndexDirty bool
+	abandonedAppends    []ReservationExtentV1
+	consumed            bool
 	// requiresGeneration records actual edits after BeginCandidate's inherited
 	// pending-metadata retirement. Those inherited edits can remain deferred while
 	// a PRIMARY-only publication retains the exact immutable DATA generation.
@@ -244,6 +247,12 @@ func (t *FreelistTxn) cloneForAllocatorPrepare() (*FreelistTxn, error) {
 	t.privatePreparation = false
 	clone := *t
 	clone.allocated = append([]allocatedPage(nil), t.allocated...)
+	if t.allocatedIndex != nil && !t.allocatedIndexDirty {
+		clone.allocatedIndex = maps.Clone(t.allocatedIndex)
+	} else {
+		clone.allocatedIndex = nil
+		clone.allocatedIndexDirty = false
+	}
 	clone.abandonedAppends = append([]ReservationExtentV1(nil), t.abandonedAppends...)
 	clone.changedChunks = make(map[uint64]struct{}, len(t.changedChunks))
 	for chunk := range t.changedChunks {
@@ -360,6 +369,96 @@ func (t *FreelistTxn) mutate(chunkNo uint64, f func(*stateChunk)) {
 	t.mutateMany(chunkNo, 1, f)
 }
 
+func (t *FreelistTxn) rebuildAllocatedIndex() {
+	if t.allocatedIndex == nil {
+		t.allocatedIndex = make(map[uint64]int, len(t.allocated))
+	} else {
+		clear(t.allocatedIndex)
+	}
+	write := 0
+	for i := 0; i < len(t.allocated); i++ {
+		entry := t.allocated[i]
+		if prevIdx, dup := t.allocatedIndex[entry.id]; dup {
+			t.allocated[prevIdx].kind = entry.kind
+			continue
+		}
+		t.allocatedIndex[entry.id] = write
+		t.allocated[write] = entry
+		write++
+	}
+	for i := write; i < len(t.allocated); i++ {
+		t.allocated[i] = allocatedPage{}
+	}
+	t.allocated = t.allocated[:write]
+	t.allocatedIndexDirty = false
+}
+
+func (t *FreelistTxn) allocatedKindForPage(id uint64) ReservationKindV1 {
+	if t.base != nil && id >= t.base.highWater {
+		return ReservationAppendedData
+	}
+	return ReservationReusedData
+}
+
+func (t *FreelistTxn) recordAllocated(id uint64, kind ReservationKindV1) {
+	if t.allocatedIndex == nil || t.allocatedIndexDirty {
+		t.rebuildAllocatedIndex()
+	}
+	if idx, exists := t.allocatedIndex[id]; exists {
+		t.allocated[idx].kind = kind
+		return
+	}
+	t.allocatedIndex[id] = len(t.allocated)
+	t.allocated = append(t.allocated, allocatedPage{id, kind})
+}
+
+func (t *FreelistTxn) removeAllocated(id uint64) {
+	if len(t.allocated) == 0 {
+		return
+	}
+	if t.allocatedIndex == nil || t.allocatedIndexDirty {
+		t.rebuildAllocatedIndex()
+	}
+	idx, exists := t.allocatedIndex[id]
+	if !exists {
+		return
+	}
+	delete(t.allocatedIndex, id)
+	last := len(t.allocated) - 1
+	if idx != last {
+		moved := t.allocated[last]
+		t.allocated[idx] = moved
+		t.allocatedIndex[moved.id] = idx
+	}
+	t.allocated[last] = allocatedPage{}
+	t.allocated = t.allocated[:last]
+}
+
+func (t *FreelistTxn) removeAllocatedMany(items []retiredPage) {
+	if len(t.allocated) == 0 || len(items) == 0 {
+		return
+	}
+	for _, item := range items {
+		t.removeAllocated(item.id)
+	}
+}
+
+func (t *FreelistTxn) hasAllocated(id uint64) bool {
+	if len(t.allocated) == 0 {
+		return false
+	}
+	if t.allocatedIndex != nil && !t.allocatedIndexDirty {
+		_, exists := t.allocatedIndex[id]
+		return exists
+	}
+	for _, allocation := range t.allocated {
+		if allocation.id == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *FreelistTxn) Allocate(regionHint uint64) (uint64, error) {
 	if err := t.valid(); err != nil {
 		return 0, err
@@ -367,7 +466,7 @@ func (t *FreelistTxn) Allocate(regionHint uint64) (uint64, error) {
 	if id, ok := chooseUnreservedFreePage(t.root, regionHint, t.ledger, &t.stats.PageVisits); ok {
 		offset := id & (freelistChunkSize - 1)
 		t.mutate(id>>freelistChunkShift, func(c *stateChunk) { c.setFree(offset, false) })
-		t.allocated = append(t.allocated, allocatedPage{id, ReservationReusedData})
+		t.recordAllocated(id, t.allocatedKindForPage(id))
 		t.stats.ReuseAllocations++
 		return id, nil
 	}
@@ -407,6 +506,9 @@ func (t *FreelistTxn) installAppend(id uint64) {
 	t.requiresGeneration = true
 	t.highWater = id + 1
 	t.allocated = append(t.allocated, allocatedPage{id, ReservationAppendedData})
+	if t.allocatedIndex != nil {
+		t.allocatedIndexDirty = true
+	}
 	t.stats.AppendAllocations++
 }
 
@@ -452,7 +554,7 @@ func (t *FreelistTxn) allocateContiguousRange(count int) ([]uint64, error) {
 		ids := make([]uint64, count)
 		for i := range ids {
 			ids[i] = candidate + uint64(i)
-			t.allocated = append(t.allocated, allocatedPage{ids[i], ReservationAppendedData})
+			t.recordAllocated(ids[i], ReservationAppendedData)
 		}
 		t.requiresGeneration = true
 		t.highWater = candidate + width
@@ -468,14 +570,12 @@ func (t *FreelistTxn) ReservePage(id uint64) error {
 	if !t.base.Allocatable(id) || !t.rootAllocatable(id) || t.ledger.Reserved(id) {
 		return ErrPageReserved
 	}
-	for _, allocation := range t.allocated {
-		if allocation.id == id {
-			return ErrPageReserved
-		}
+	if t.hasAllocated(id) {
+		return ErrPageReserved
 	}
 	offset := id & (freelistChunkSize - 1)
 	t.mutate(id>>freelistChunkShift, func(c *stateChunk) { c.setFree(offset, false) })
-	t.allocated = append(t.allocated, allocatedPage{id, ReservationReusedData})
+	t.recordAllocated(id, t.allocatedKindForPage(id))
 	return nil
 }
 
@@ -595,6 +695,7 @@ func (t *FreelistTxn) PruneWithCapability(cap ReuseCapability) {
 			c.retired[offset] = 0
 			c.setFree(offset, true)
 		})
+		t.removeAllocated(item.id)
 		return
 	}
 	sort.SliceStable(promote, func(i, j int) bool {
@@ -616,6 +717,7 @@ func (t *FreelistTxn) PruneWithCapability(cap ReuseCapability) {
 		})
 		start = end
 	}
+	t.removeAllocatedMany(promote)
 }
 
 func (t *FreelistTxn) Prune(h RecoveryHorizon) { t.PruneWithCapability(h.capability()) }

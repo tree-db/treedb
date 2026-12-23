@@ -24,17 +24,18 @@ var TestHookCOWWaitBeforeSleep func()
 var TestHookAbortCOWCandidateFailure func() error
 
 type allocatorCOWStateV1 struct {
-	generation      *FreelistGenerationV1
-	txn             *FreelistTxn
-	ledger          *ReservationLedger
-	prepared        *PreparedCOWCandidateV1
-	activated       []*PreparedCOWCandidateV1
-	waitErr         error
-	ready           *sync.Cond
-	hasLastReuseCap bool
-	lastReuseCap    ReuseCapability
-	lastReuseLag    uint64
-	postPin         *PostPinTracker
+	generation         *FreelistGenerationV1
+	txn                *FreelistTxn
+	ledger             *ReservationLedger
+	prepared           *PreparedCOWCandidateV1
+	activated          []*PreparedCOWCandidateV1
+	waitErr            error
+	ready              *sync.Cond
+	hasLastReuseCap    bool
+	lastReuseCap       ReuseCapability
+	lastReuseLag       uint64
+	ephemeralCommitSeq uint64
+	postPin            *PostPinTracker
 }
 
 // ConfigurePostPinTracker attaches or disables the ephemeral Option C post-pin
@@ -86,11 +87,29 @@ func (a *Allocator) PostPinTrackerStats() PostPinTrackerStats {
 	return a.cow.postPin.Stats()
 }
 
+// SetOnReusePage installs an optional callback invoked synchronously (under
+// the allocator lock) whenever a free page is reallocated instead of appended.
+// Passing nil clears the callback.
+func (a *Allocator) SetOnReusePage(fn func(uint64)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onReusePage = fn
+	a.mu.Unlock()
+}
+
 func (a *Allocator) currentPostPinAllocSeqLocked() uint64 {
-	if a.cow == nil || a.cow.generation == nil {
+	if a.cow == nil {
 		return 0
 	}
-	seq := a.cow.generation.CommitSeq()
+	var seq uint64
+	if a.cow.generation != nil {
+		seq = a.cow.generation.CommitSeq()
+	}
+	if a.cow.ephemeralCommitSeq > seq {
+		seq = a.cow.ephemeralCommitSeq
+	}
 	if seq == math.MaxUint64 {
 		return 0
 	}
@@ -419,6 +438,9 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 		a.stats.AppendAllocPages++
 	} else {
 		a.stats.ReuseAllocPages++
+		if a.onReusePage != nil {
+			a.onReusePage(id)
+		}
 	}
 	a.stats.AllocPages++
 	a.lastAlloc = id
@@ -708,6 +730,148 @@ func (a *Allocator) AbortCOWCandidateV1(prepared *PreparedCOWCandidateV1) error 
 	return nil
 }
 
+// EphemeralCOWCommitV1 represents an unmaterialized visible COW commit that
+// advances the live FreelistTxn in memory (retire, prune, and commitSeq
+// horizon) without calling MaterializeCandidate or emitting on-disk freelist
+// metadata pages. It is scoped to default DATA-authority stores
+// (runtime.idx.primary == nil) where durable seals materialize one coalesced
+// FreelistCandidateV1 at the seal boundary.
+type EphemeralCOWCommitV1 struct {
+	commitSeq   uint64
+	retirements []COWRetirementV1
+	useInterval bool
+	intervalCap IntervalCapability
+	capability  ReuseCapability
+	applied     bool
+}
+
+// COWHighWaterV1 returns the live COW transaction's logical high-water mark,
+// falling back to the latest materialized generation when no transaction is
+// active.
+func (a *Allocator) COWHighWaterV1() uint64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow == nil {
+		return 0
+	}
+	if a.cow.txn != nil {
+		return a.cow.txn.highWater
+	}
+	if a.cow.generation != nil {
+		return a.cow.generation.HighWater()
+	}
+	return 0
+}
+
+// PrepareEphemeralCOWCommitWithLimitsV1 validates an unmaterialized visible
+// COW commit against allocator state and limits without mutating the live
+// FreelistTxn or writing freelist metadata pages. ApplyEphemeralCOWCommitV1
+// commits the staged retirements and prune atomically at activation time.
+func (a *Allocator) PrepareEphemeralCOWCommitWithLimitsV1(commitSeq uint64, capability ReuseCapability, retirements []COWRetirementV1, limits *COWPrepareLimitsV1) (*EphemeralCOWCommitV1, uint64, error) {
+	return a.prepareEphemeralCOWCommitWithLimitsV1(commitSeq, false, IntervalCapability{}, capability, retirements, limits)
+}
+
+// PrepareEphemeralCOWCommitWithIntervalLimitsV1 is the Option C variant of
+// PrepareEphemeralCOWCommitWithLimitsV1.
+func (a *Allocator) PrepareEphemeralCOWCommitWithIntervalLimitsV1(commitSeq uint64, capability IntervalCapability, retirements []COWRetirementV1, limits *COWPrepareLimitsV1) (*EphemeralCOWCommitV1, uint64, error) {
+	return a.prepareEphemeralCOWCommitWithLimitsV1(commitSeq, true, capability, capability.ToReuseCapability(), retirements, limits)
+}
+
+func (a *Allocator) prepareEphemeralCOWCommitWithLimitsV1(commitSeq uint64, useInterval bool, intervalCap IntervalCapability, capability ReuseCapability, retirements []COWRetirementV1, limits *COWPrepareLimitsV1) (*EphemeralCOWCommitV1, uint64, error) {
+	if a == nil || commitSeq == 0 {
+		return nil, 0, ErrGenerationFormat
+	}
+	for _, r := range retirements {
+		if len(r.PageIDs) == 0 {
+			continue
+		}
+		if r.LastReachableCommitSeq == 0 {
+			return nil, 0, ErrGenerationFormat
+		}
+		for _, id := range r.PageIDs {
+			if id < 2 {
+				return nil, 0, errCannotFreePageZero
+			}
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow == nil || a.cow.txn == nil {
+		return nil, 0, ErrGenerationFormat
+	}
+	if a.cow.waitErr != nil {
+		return nil, 0, a.cow.waitErr
+	}
+	if a.cow.prepared != nil {
+		return nil, 0, ErrCOWCandidatePrepared
+	}
+	if err := checkCOWPrepareLimitsV1(a.cowPrepareProfileLockedV1(), retirements, 0, limits); err != nil {
+		return nil, 0, err
+	}
+	return &EphemeralCOWCommitV1{
+		commitSeq:   commitSeq,
+		retirements: retirements,
+		useInterval: useInterval,
+		intervalCap: intervalCap,
+		capability:  capability,
+	}, a.cow.txn.highWater, nil
+}
+
+// ApplyEphemeralCOWCommitV1 advances the live FreelistTxn in place with the
+// staged retirements, reader-pin-safe prune, and ephemeral commitSeq horizon.
+// No MaterializeCandidate or ReservationLedger entry is emitted.
+func (a *Allocator) ApplyEphemeralCOWCommitV1(commit *EphemeralCOWCommitV1) error {
+	if a == nil || commit == nil || commit.commitSeq == 0 {
+		return ErrGenerationFormat
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if commit.applied {
+		return ErrCandidateConsumed
+	}
+	if a.cow == nil || a.cow.txn == nil {
+		return ErrGenerationFormat
+	}
+	if a.cow.waitErr != nil {
+		return a.cow.waitErr
+	}
+	if a.cow.prepared != nil {
+		return ErrCOWCandidatePrepared
+	}
+	for _, retirement := range commit.retirements {
+		if len(retirement.PageIDs) == 0 {
+			continue
+		}
+		if err := a.retireCOWLocked(retirement.PageIDs, retirement.LastReachableCommitSeq); err != nil {
+			return err
+		}
+	}
+	if commit.useInterval {
+		if a.cow.postPin != nil && !commit.intervalCap.blockAll && !commit.intervalCap.fallbackWatermark {
+			a.cow.postPin.UpdateActivation(commit.commitSeq, commit.intervalCap.minPointPin)
+		}
+		a.cow.postPin.PruneTxnWithIntervalCapability(a.cow.txn, commit.intervalCap)
+	} else {
+		a.cow.txn.PruneWithCapability(commit.capability)
+	}
+	if commit.commitSeq > a.cow.ephemeralCommitSeq {
+		a.cow.ephemeralCommitSeq = commit.commitSeq
+	}
+	a.cow.hasLastReuseCap = true
+	a.cow.lastReuseCap = commit.capability
+	a.cow.lastReuseLag = a.cow.txn.stats.ReuseLag
+	if a.cow.txn.root != nil {
+		a.stats.FreeIDs = a.cow.txn.root.freeCount
+		a.stats.RetiredIDs = a.cow.txn.root.retiredCount
+	}
+	commit.applied = true
+	a.cow.ready.Broadcast()
+	return nil
+}
+
 // ActivateCOWCandidateV1 makes a prepared allocator generation visible to
 // subsequent builders without claiming that its durable root has published.
 // The exact candidate remains ledger-owned until PublishActivatedCOWThroughV1
@@ -736,6 +900,9 @@ func (a *Allocator) ActivateCOWCandidateV1(prepared *PreparedCOWCandidateV1) err
 	a.cow.generation = generation
 	a.cow.txn = next
 	a.cow.prepared = nil
+	if generation.CommitSeq() > a.cow.ephemeralCommitSeq {
+		a.cow.ephemeralCommitSeq = generation.CommitSeq()
+	}
 	a.cow.activated = append(a.cow.activated, prepared)
 	prepared.rollbackTxn = nil
 	prepared.rollbackPostPin = nil
@@ -836,6 +1003,9 @@ func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandi
 			if a.cow.generation != nil && a.cow.generation.CommitSeq() > curSeq {
 				curSeq = a.cow.generation.CommitSeq()
 			}
+			if a.cow.ephemeralCommitSeq > curSeq {
+				curSeq = a.cow.ephemeralCommitSeq
+			}
 			a.cow.postPin.UpdateActivation(curSeq, intervalCap.minPointPin)
 		}
 		a.cow.postPin.PruneTxnWithIntervalCapability(a.cow.txn, intervalCap)
@@ -850,9 +1020,9 @@ func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandi
 }
 
 // ValidateCOWPhysicalTailV1 proves that the physical pager covers required
-// publication state without extending beyond the live allocator transaction's
-// logical authority. A physical tail above the published prefix is valid when
-// it belongs to a newer activated or in-progress generation.
+// publication state. Trailing physical pages beyond requiredHighWater are
+// valid unallocated slack (allowing logical highWater contraction and
+// in-progress generations).
 func (a *Allocator) ValidateCOWPhysicalTailV1(requiredHighWater uint64) error {
 	if a == nil || a.pager == nil {
 		return ErrGenerationFormat
@@ -869,9 +1039,6 @@ func (a *Allocator) validateCOWPhysicalTailLockedV1(requiredHighWater uint64) er
 	pageCount := a.pager.PageCount()
 	if pageCount < requiredHighWater {
 		return fmt.Errorf("%w: pager pages %d do not cover activated generation high-water %d", ErrGenerationFormat, pageCount, requiredHighWater)
-	}
-	if pageCount > a.cow.txn.highWater {
-		return fmt.Errorf("%w: pager pages %d exceed live logical high-water %d", ErrGenerationFormat, pageCount, a.cow.txn.highWater)
 	}
 	return nil
 }
@@ -983,6 +1150,9 @@ func (a *Allocator) publishCOWCandidateV1(prepared *PreparedCOWCandidateV1, useI
 	a.cow.generation = generation
 	a.cow.txn = next
 	a.cow.prepared = nil
+	if generation.CommitSeq() > a.cow.ephemeralCommitSeq {
+		a.cow.ephemeralCommitSeq = generation.CommitSeq()
+	}
 	prepared.rollbackTxn = nil
 	prepared.rollbackPostPin = nil
 	prepared.rollbackPostPinReset = false

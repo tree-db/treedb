@@ -445,7 +445,7 @@ func (t *FreelistTxn) allocateReusedRange(count int) ([]uint64, bool) {
 		pos += take
 	}
 	for _, id := range ids {
-		t.allocated = append(t.allocated, allocatedPage{id, ReservationReusedData})
+		t.recordAllocated(id, t.allocatedKindForPage(id))
 	}
 	t.stats.ReuseAllocations += want
 	return ids, true

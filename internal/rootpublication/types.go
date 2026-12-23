@@ -215,6 +215,12 @@ func validateCandidateDurableRoot(spec CandidateSpec, transaction *DurableRootTr
 		}
 		return nil
 	}
+	if transaction.EphemeralDATA() {
+		if spec.FreelistHeadID != 0 || spec.TotalPages < 2 {
+			return errors.New("ephemeral DATA candidate has invalid frontier page count")
+		}
+		return nil
+	}
 	prepared := transaction.PreparedCOW()
 	if prepared == nil || prepared.Candidate() == nil || prepared.Candidate().Generation() == nil {
 		return errors.New("candidate has no exact COW generation")

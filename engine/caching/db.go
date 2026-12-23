@@ -5484,6 +5484,7 @@ func (db *DB) dictBytesForLane(ctx context.Context, l *lane, dictID uint64) ([]b
 func (db *DB) templateCompressionEnabled() bool {
 	return db != nil &&
 		db.valueLogCompressionGoal != compresspolicy.GoalOff &&
+		db.valueLogBalanceProfile != compresspolicy.BalanceOff &&
 		db.valueLogTemplateEnabled &&
 		db.valueLogTemplateEngine != nil &&
 		db.templateStore != nil
@@ -15223,7 +15224,9 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	// Suppress template encoding (TemplateOnly/TemplatePrepass) on new writes
 	// under CompressionGoalOff while keeping template lookup/decoding intact for
 	// reading existing template-encoded records.
-	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff && valueLogCompressionGoal != compresspolicy.GoalOff
+	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff &&
+		valueLogCompressionGoal != compresspolicy.GoalOff &&
+		valueLogBalanceProfile != compresspolicy.BalanceOff
 	valueLogTemplateCfg := template.NormalizeConfig(opts.ValueLogTemplateConfig)
 	valueLogTemplateDecodeOpts := opts.ValueLogTemplateDecodeOptions
 	if valueLogTemplateDecodeOpts == (template.DecodeOptions{}) {

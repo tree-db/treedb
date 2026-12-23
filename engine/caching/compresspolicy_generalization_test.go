@@ -687,3 +687,27 @@ func TestCompressPolicy_BalanceProfilePreservesExplicitBlockAndDictModes(t *test
 		})
 	}
 }
+
+func TestCompressPolicy_BalanceOffTemplateAndReadLatencyFrameLimits(t *testing.T) {
+	dbOff := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalAuto,
+		valueLogBalanceProfile:  compresspolicy.BalanceOff,
+		valueLogTemplateEnabled: true,
+	}
+	if dbOff.templateCompressionEnabled() {
+		t.Fatalf("expected BalanceOff to suppress templateCompressionEnabled()")
+	}
+
+	dbRL := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalAuto,
+		valueLogBalanceProfile:  compresspolicy.BalanceReadLatency,
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	targetBytes, maxK := dbRL.compressionGoalFrameLimits(nil)
+	if targetBytes != 16<<10 || maxK != 8 {
+		t.Fatalf("compressionGoalFrameLimits(BalanceReadLatency) = (%d, %d), want (16384, 8)", targetBytes, maxK)
+	}
+	if got := dbRL.valueLogBlockRawLimit(nil, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got != 16<<10 {
+		t.Fatalf("valueLogBlockRawLimit(BalanceReadLatency) = %d, want 16384", got)
+	}
+}

@@ -1716,3 +1716,100 @@ func TestColumnBlockCache_RespectsMaxBytesAfterWideScan(t *testing.T) {
 			retained>>20, maxAllowedRetained>>20, maxBytes>>20, st.UsedBytes>>20)
 	}
 }
+
+func TestColumnBlockCache_SkipsXXH3HashesForNonResidentOrRejectedDict(t *testing.T) {
+	vals := make([]string, 4096)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("https://example.org/nonresident/item-%06d/path", i)
+	}
+
+	cache := newColumnBlockCache(4 << 20)
+	defer cache.Close()
+
+	// Seed a hot resident dict that must NOT be evicted by a non-resident hash call.
+	hotPK := i5BlockCachePartKey("/tmp/skip_xxh3", "ns", 1, 0)
+	hotDict := newColumnBlockCachedDictFromFlat(nil, nil, vals[:512], nil, nil)
+	if !cache.putDict(hotPK, "hot_col", columnBlockDictModeValuesByCode, hotDict) {
+		t.Fatalf("expected hot dict to be admitted")
+	}
+	evictsBefore := cache.Stats().Evictions
+
+	// Case 1: Dict never admitted (non-resident in enabled cache).
+	missPK := i5BlockCachePartKey("/tmp/skip_xxh3", "ns", 2, 0)
+	missDict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
+	cpMiss := cache.internPartKey(missPK)
+	cidMiss := cache.internCol("title")
+	if got := cache.getOrBuildDictXXH3HashesCompact(cpMiss, cidMiss, missDict); got != nil {
+		t.Fatalf("expected nil DictHashes for non-resident dict, got len=%d", len(got))
+	}
+	if missDict.xxh3Hashes.Load() != nil {
+		t.Fatalf("non-resident dict unexpectedly attached xxh3Hashes")
+	}
+
+	// Case 2: Dict explicitly marked cacheRejected (e.g. thrashSkipped/oversize).
+	rejectedDict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
+	rejectedDict.cacheRejected.Store(true)
+	if got := cache.getOrBuildDictXXH3HashesCompact(cpMiss, cidMiss, rejectedDict); got != nil {
+		t.Fatalf("expected nil DictHashes for cacheRejected dict, got len=%d", len(got))
+	}
+	if rejectedDict.xxh3Hashes.Load() != nil {
+		t.Fatalf("cacheRejected dict unexpectedly attached xxh3Hashes")
+	}
+
+	// Case 3: populateProjectedDictSlicesWithOptions skips uncached hash build
+	// when cachedProjectedDict.cacheRejected is true.
+	_, _, _, _, _, _, _, _, _, gotHashes, ok := populateProjectedDictSlicesWithOptions(
+		typedColumnAdapterColumn{cachedProjectedDict: rejectedDict},
+		ProjectedColumnSlice{},
+		true, true, false, true,
+	)
+	if !ok || gotHashes != nil {
+		t.Fatalf("populateProjectedDictSlicesWithOptions: ok=%v gotHashesLen=%d want ok=true,nil", ok, len(gotHashes))
+	}
+
+	// Case 4: Dict hash table exceeds cache.maxBytes -> nil without allocation.
+	tinyCache := newColumnBlockCache(4096)
+	defer tinyCache.Close()
+	if got := tinyCache.getOrBuildDictXXH3HashesCompact(cpMiss, cidMiss, missDict); got != nil {
+		t.Fatalf("expected nil DictHashes when hash table exceeds maxBytes, got len=%d", len(got))
+	}
+
+	if got := cache.Stats().Evictions; got != evictsBefore {
+		t.Fatalf("non-resident dict hash lookup triggered spurious evictions: before=%d after=%d", evictsBefore, got)
+	}
+	if _, ok := cache.getDict(hotPK, "hot_col", columnBlockDictModeValuesByCode); !ok {
+		t.Fatalf("hot resident dict disappeared after non-resident hash lookups")
+	}
+
+	// Verify resident dict still computes, caches, and reuses XXH3 hashes.
+	cpHot := cache.internPartKey(hotPK)
+	cidHot := cache.internCol("hot_col")
+	hotHashes := cache.getOrBuildDictXXH3HashesCompact(cpHot, cidHot, hotDict)
+	if len(hotHashes) != 512 {
+		t.Fatalf("hot resident dict hashes len=%d want 512", len(hotHashes))
+	}
+	if hotDict.xxh3Hashes.Load() == nil {
+		t.Fatalf("hot resident dict failed to attach xxh3Hashes")
+	}
+}
+
+func BenchmarkColumnBlockCache_NonResidentDictXXH3Hashes(b *testing.B) {
+	vals := make([]string, 32768)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("https://news.example.org/article/%06d/title-google-search-phrase", i)
+	}
+	cache := newColumnBlockCache(64 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/bench_nonresident_xxh3", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+	cid := cache.internCol("url")
+	dict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := cache.getOrBuildDictXXH3HashesCompact(cp, cid, dict); got != nil {
+			b.Fatalf("expected nil for non-resident dict, got len=%d", len(got))
+		}
+	}
+}

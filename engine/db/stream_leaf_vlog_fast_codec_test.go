@@ -302,4 +302,61 @@ func TestStreamLeafVLog_AutoKeepsFastCodecAcrossLeafGenerationPackAndLegacyAutoF
 			t.Fatalf("explicit caller ZSTD pin lost: %+v", callerPinned.ValueLog)
 		}
 	})
+
+	t.Run("explicit_persisted_auto_zstd_pin_survives_bare_reopen", func(t *testing.T) {
+		dir := t.TempDir()
+		pinCfg := formatConfigFromOptions(Options{
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			ValueLog: ValueLogOptions{
+				CompressionGoal:    CompressionGoalAuto,
+				Compression:        ValueLogCompressionAuto,
+				BlockCodec:         ValueLogBlockZSTD,
+				AutoPolicy:         ValueLogAutoBalanced,
+				AllowOuterLeafZSTD: false,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:         true,
+				SeededCompression: ValueLogCompressionAuto,
+				SeededBlockCodec:  ValueLogBlockLZ4,
+				SeededAutoPolicy:  ValueLogAutoBalanced,
+				CallerCodec:       true,
+			},
+		})
+		if !pinCfg.ValueLogBlockCodecExplicit {
+			t.Fatalf("expected ValueLogBlockCodecExplicit=true for explicit Auto+ZSTD pin: %+v", pinCfg)
+		}
+		if err := SaveFormatConfig(dir, pinCfg); err != nil {
+			t.Fatalf("SaveFormatConfig: %v", err)
+		}
+		loaded, ok, err := LoadFormatConfig(dir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig: ok=%v err=%v", ok, err)
+		}
+		reopenOpts := Options{
+			ValueLog: ValueLogOptions{
+				CompressionGoal: CompressionGoalAuto,
+				Compression:     ValueLogCompressionAuto,
+				BlockCodec:      ValueLogBlockAuto,
+				AutoPolicy:      ValueLogAutoBalanced,
+			},
+		}
+		loaded.ApplyCompressionFormatToOptions(&reopenOpts, false, false, false, false)
+		if !reopenOpts.ValueLogIntent.PersistedCodec || reopenOpts.ValueLog.BlockCodec != ValueLogBlockZSTD {
+			t.Fatalf("explicit persisted Auto+ZSTD pin lost on bare reopen: codec=%v persisted=%v",
+				reopenOpts.ValueLog.BlockCodec, reopenOpts.ValueLogIntent.PersistedCodec)
+		}
+		_, headers := runLeafPackWithOptions(t, dir, reopenOpts)
+		sawZSTD := false
+		for _, hdr := range headers {
+			if hdr.Flags&valuelog.FrameFlagCompressed != 0 && valuelog.BlockCodec(hdr.Reserved) == valuelog.BlockCodecZSTD {
+				sawZSTD = true
+			}
+		}
+		if !sawZSTD {
+			t.Fatalf("expected ZSTD frames after bare reopen of explicit Auto+ZSTD pin, got headers=%+v", headers)
+		}
+	})
 }

@@ -5421,3 +5421,133 @@ func TestCompactParquetWideMultiFlushAllocs(t *testing.T) {
 	t.Logf("wide multi-flush ingest: rows=%d allocs=%d totalAllocMiB=%.2f",
 		res.RowsInserted, after.Mallocs-before.Mallocs, float64(after.TotalAlloc-before.TotalAlloc)/(1<<20))
 }
+
+func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
+	defaultOpts := IngestFilesOptions{
+		Workers:          8,
+		BatchSize:        defaultIngestFilesBatchSize,
+		TargetBatchBytes: defaultIngestFilesTargetBatchBytes,
+	}
+
+	// Single-worker keeps full TargetBatchBytes untouched.
+	singleOpts := defaultOpts
+	singleOpts.Workers = 1
+	singleBudget := computeIngestBudgetLimit(singleOpts, 105, true)
+	singlePol := computeIngestCompactMemoryPolicy(singleOpts, 1, 105, singleBudget)
+	if singlePol.workerBatchBytes != defaultIngestFilesTargetBatchBytes {
+		t.Fatalf("single-worker workerBatchBytes=%d, want %d", singlePol.workerBatchBytes, int64(defaultIngestFilesTargetBatchBytes))
+	}
+	if singlePol.poolMaxTotalRetainBytes != singlePol.poolMaxRetainBytes {
+		t.Fatalf("single-worker poolMaxTotalRetainBytes=%d, want %d", singlePol.poolMaxTotalRetainBytes, singlePol.poolMaxRetainBytes)
+	}
+	// Single-worker with very large TargetBatchBytes still caps pool total retention
+	// at min(poolMaxRetainBytes, ingestCompactMaxPoolRetainBytes, budgetLimit).
+	hugeSingleOpts := singleOpts
+	hugeSingleOpts.TargetBatchBytes = 512 << 20
+	hugeSingleBudget := int64(192 << 20)
+	hugeSinglePol := computeIngestCompactMemoryPolicy(hugeSingleOpts, 1, 105, hugeSingleBudget)
+	if hugeSinglePol.workerBatchBytes != hugeSingleOpts.TargetBatchBytes {
+		t.Fatalf("huge single-worker workerBatchBytes=%d, want %d", hugeSinglePol.workerBatchBytes, hugeSingleOpts.TargetBatchBytes)
+	}
+	if hugeSinglePol.poolMaxTotalRetainBytes != hugeSingleBudget {
+		t.Fatalf("huge single-worker poolMaxTotalRetainBytes=%d, want %d", hugeSinglePol.poolMaxTotalRetainBytes, hugeSingleBudget)
+	}
+
+	// Non-bulk wide-schema ingest is not clamped to ingestCompactMaxBulkAutoBudget.
+	nonBulkOpts := defaultOpts
+	nonBulkOpts.TargetBatchBytes = 128 << 20
+	nonBulkBudget := computeIngestBudgetLimit(nonBulkOpts, 105, false)
+	if nonBulkBudget != nonBulkOpts.TargetBatchBytes*4 {
+		t.Fatalf("non-bulk wide budgetLimit=%d, want %d", nonBulkBudget, nonBulkOpts.TargetBatchBytes*4)
+	}
+
+	// 64-worker wide schema bounds rowHint batch bytes by actual per-worker share
+	// (384 MiB / 64 = 6 MiB) without the 16 MiB flush floor.
+	w64Opts := defaultOpts
+	w64Opts.Workers = 64
+	w64Budget := computeIngestBudgetLimit(w64Opts, 105, true)
+	w64Pol := computeIngestCompactMemoryPolicy(w64Opts, 64, 105, w64Budget)
+	if w64Pol.workerRowHintBatchBytes != 6<<20 {
+		t.Fatalf("64-worker workerRowHintBatchBytes=%d, want %d", w64Pol.workerRowHintBatchBytes, int64(6<<20))
+	}
+	if w64Pol.workerBatchBytes != ingestCompactMinWorkerBatchBytes {
+		t.Fatalf("64-worker workerBatchBytes=%d, want floor %d", w64Pol.workerBatchBytes, int64(ingestCompactMinWorkerBatchBytes))
+	}
+
+	// Narrow schema with 8 workers keeps full TargetBatchBytes.
+	narrowBudget := computeIngestBudgetLimit(defaultOpts, 8, true)
+	narrowPol := computeIngestCompactMemoryPolicy(defaultOpts, 8, 8, narrowBudget)
+	if narrowPol.workerBatchBytes != defaultIngestFilesTargetBatchBytes {
+		t.Fatalf("narrow workerBatchBytes=%d, want %d", narrowPol.workerBatchBytes, int64(defaultIngestFilesTargetBatchBytes))
+	}
+
+	// Wide schema with 2-3 workers also respects the 384 MiB aggregate budget cap
+	// even when a larger TargetBatchBytes is requested.
+	twoWorkerOpts := defaultOpts
+	twoWorkerOpts.Workers = 2
+	twoWorkerOpts.TargetBatchBytes = 128 << 20
+	twoWorkerBudget := computeIngestBudgetLimit(twoWorkerOpts, 105, true)
+	if twoWorkerBudget > ingestCompactMaxBulkAutoBudget {
+		t.Fatalf("2-worker wide budgetLimit=%d exceeds cap %d", twoWorkerBudget, int64(ingestCompactMaxBulkAutoBudget))
+	}
+
+	// Wide schema (105 cols) with 8 workers bounds aggregate live budget,
+	// per-worker batch target, commit/release queue depth, and pool retention.
+	wideBudget := computeIngestBudgetLimit(defaultOpts, 105, true)
+	if wideBudget > ingestCompactMaxBulkAutoBudget {
+		t.Fatalf("wide budgetLimit=%d exceeds cap %d", wideBudget, int64(ingestCompactMaxBulkAutoBudget))
+	}
+	widePol := computeIngestCompactMemoryPolicy(defaultOpts, 8, 105, wideBudget)
+	if widePol.workerBatchBytes != 48<<20 {
+		t.Fatalf("wide workerBatchBytes=%d, want %d", widePol.workerBatchBytes, int64(48<<20))
+	}
+	if widePol.poolMaxRetainBytes != 60<<20 {
+		t.Fatalf("wide poolMaxRetainBytes=%d, want %d", widePol.poolMaxRetainBytes, int64(60<<20))
+	}
+	if widePol.poolMaxTotalRetainBytes > ingestCompactMaxPoolRetainBytes {
+		t.Fatalf("wide poolMaxTotalRetainBytes=%d exceeds %d", widePol.poolMaxTotalRetainBytes, int64(ingestCompactMaxPoolRetainBytes))
+	}
+	if widePol.commitChCap != 2 || widePol.releaseChCap != 2 {
+		t.Fatalf("wide queue caps commit=%d release=%d, want 2/2", widePol.commitChCap, widePol.releaseChCap)
+	}
+
+	// compactParquetRowHint must stay well above 4096 (no Wave C doubling regression)
+	// while scaling down proportionally for the bounded workerBatchBytes.
+	fullHint := compactParquetRowHint(defaultOpts.BatchSize, defaultOpts.TargetBatchBytes, 600, 200_000)
+	wideHint := compactParquetRowHint(defaultOpts.BatchSize, widePol.workerBatchBytes, 600, 200_000)
+	if wideHint <= 4096 || wideHint >= fullHint {
+		t.Fatalf("wide compactParquetRowHint=%d (full=%d), want 4096 < wide < full", wideHint, fullHint)
+	}
+
+	// Pool enforces maxTotalRetainBytes and tracks retainedBytes across acquire/release.
+	specs := []ColumnStoreColumn{
+		{Name: "a", Path: "a", ValueType: ColumnStoreValueInt64},
+		{Name: "b", Path: "b", ValueType: ColumnStoreValueInt64},
+	}
+	b1 := newCompactSortBucket(specs, 2048)
+	b2 := newCompactSortBucket(specs, 2048)
+	b3 := newCompactSortBucket(specs, 2048)
+	cap1 := b1.capacityBytes()
+	pool := newCompactSortBucketPoolWithTotalLimit(8, cap1*2, cap1*2+cap1/2)
+	pool.release(b1)
+	pool.release(b2)
+	pool.release(b3)
+	pool.mu.Lock()
+	gotLen := len(pool.buckets)
+	gotRetained := pool.retainedBytes
+	pool.mu.Unlock()
+	if gotLen != 2 {
+		t.Fatalf("pool retained %d buckets, want 2 under total byte cap", gotLen)
+	}
+	if gotRetained > pool.maxTotalRetainBytes {
+		t.Fatalf("pool retainedBytes=%d exceeds cap=%d", gotRetained, pool.maxTotalRetainBytes)
+	}
+	_ = pool.acquire(specs, 128)
+	_ = pool.acquire(specs, 128)
+	pool.mu.Lock()
+	afterRetained := pool.retainedBytes
+	pool.mu.Unlock()
+	if afterRetained != 0 {
+		t.Fatalf("pool retainedBytes=%d after draining all buckets, want 0", afterRetained)
+	}
+}

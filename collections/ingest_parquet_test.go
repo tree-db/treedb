@@ -5034,3 +5034,97 @@ func TestIngestFiles_ParquetDeclaredTemporalTargets(t *testing.T) {
 		t.Fatalf("plain EventTime err = %v, want 'expects string, got parquet INT64'", err)
 	}
 }
+
+func TestIngestFiles_ParquetDeclaredTemporalPathOnlyAndIDKey(t *testing.T) {
+	// 1. Temporal targets must key ONLY by source Path, never by destination Name.
+	type aliasRow struct {
+		SrcDate  int32 `parquet:"src_date"`
+		RawLabel int32 `parquet:"raw_label"`
+	}
+	pqPath := filepath.Join(t.TempDir(), "temporal_alias.parquet")
+	if err := parquet.WriteFile(pqPath, []aliasRow{{SrcDate: 15918, RawLabel: 42}}); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+	f, err := os.Open(pqPath)
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat parquet: %v", err)
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		t.Fatalf("parquet.OpenFile: %v", err)
+	}
+
+	meta := CollectionMeta{
+		Name: "temporal_alias",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					// Destination Name "raw_label" collides with plain TEXT column's source Path.
+					{Name: "raw_label", Path: "src_date", ValueType: ColumnStoreValueString, DeclaredType: "DATE"},
+					{Name: "other", Path: "raw_label", ValueType: ColumnStoreValueString, DeclaredType: "TEXT"},
+				},
+			},
+		},
+	}
+	declared := buildIngestParquetDeclaredSchema(meta)
+	plan, _, err := buildIngestParquetPlan(pqPath, pf, nil, nil, declared, IngestFilesOptions{})
+	if err != nil {
+		t.Fatalf("buildIngestParquetPlan: %v", err)
+	}
+	nodeByName := make(map[string]*parquetNode, len(plan.leafNodes))
+	for _, n := range plan.leafNodes {
+		nodeByName[n.name] = n
+	}
+	if nodeByName["src_date"].temporalTarget != pqTemporalDate {
+		t.Fatalf("src_date.temporalTarget = %v, want %v", nodeByName["src_date"].temporalTarget, pqTemporalDate)
+	}
+	if nodeByName["raw_label"].temporalTarget != pqTemporalNone {
+		t.Fatalf("raw_label.temporalTarget = %v, want %v", nodeByName["raw_label"].temporalTarget, pqTemporalNone)
+	}
+	var scratch []byte
+	plainSpec := ColumnStoreColumn{Name: "other", Path: "raw_label", ValueType: ColumnStoreValueString, DeclaredType: "TEXT"}
+	if _, err := decodeParquetLeafToDeclaredValue(nodeByName["raw_label"], parquet.Int32Value(42), plainSpec, nil, &scratch); err == nil || !strings.Contains(err.Error(), "expects string, got parquet INT32") {
+		t.Fatalf("aliased TEXT column err = %v, want 'expects string, got parquet INT32'", err)
+	}
+
+	// 2. Storage _id derivation must not apply temporal target coercion.
+	tsIDNode := &parquetNode{
+		name:           "_id",
+		fullPath:       "_id",
+		kind:           pqNodeLeaf,
+		physKind:       parquet.Int64,
+		logical:        pqLogNone,
+		temporalTarget: pqTemporalTimestamp,
+	}
+	strIDNode := &parquetNode{
+		name:           "_id",
+		fullPath:       "_id",
+		kind:           pqNodeLeaf,
+		physKind:       parquet.ByteArray,
+		logical:        pqLogString,
+		temporalTarget: pqTemporalNone,
+	}
+	intKey := string(appendParquetLeafAsPlainString(nil, tsIDNode, parquet.Int64Value(0)))
+	strKey := string(appendParquetLeafAsPlainString(nil, strIDNode, parquet.ByteArrayValue([]byte("1970-01-01 00:00:00"))))
+	if intKey == strKey {
+		t.Fatalf("distinct _id inputs collided: intKey=%q strKey=%q", intKey, strKey)
+	}
+	if intKey != "0" || strKey != "1970-01-01 00:00:00" {
+		t.Fatalf("unexpected _id keys: intKey=%q strKey=%q", intKey, strKey)
+	}
+	// Declared payload decode still coerces INT64 0 to UTC timestamp string.
+	idSpec := ColumnStoreColumn{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString, DeclaredType: "TIMESTAMP"}
+	gotPayload, err := decodeParquetLeafToDeclaredValue(tsIDNode, parquet.Int64Value(0), idSpec, nil, &scratch)
+	if err != nil {
+		t.Fatalf("decodeParquetLeafToDeclaredValue(_id): %v", err)
+	}
+	if gotPayload.String != "1970-01-01 00:00:00" {
+		t.Fatalf("gotPayload.String = %q, want %q", gotPayload.String, "1970-01-01 00:00:00")
+	}
+}

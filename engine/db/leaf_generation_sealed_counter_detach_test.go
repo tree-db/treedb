@@ -722,12 +722,27 @@ func TestLeafGenerationGC_FallbackWhenCreatedSnapshotFails(t *testing.T) {
 
 type singleSegmentLegacyLeafLog struct {
 	LeafPageLog
-	path   string
-	fileID uint32
+	path        string
+	fileID      uint32
+	detached    bool
+	detachCalls atomic.Int64
 }
 
 func (l *singleSegmentLegacyLeafLog) CurrentValueLogSegment() (string, uint32, bool) {
-	return l.path, l.fileID, l.fileID != 0
+	if l.detached || l.fileID == 0 {
+		return "", 0, false
+	}
+	return l.path, l.fileID, true
+}
+
+func (l *singleSegmentLegacyLeafLog) DetachSealedLeafPageLogSegments(sealedRawFileIDs map[uint32]struct{}) error {
+	l.detachCalls.Add(1)
+	if rawID, ok := rawLeafGenerationFileID(l.fileID); ok {
+		if _, targeted := sealedRawFileIDs[rawID]; targeted {
+			l.detached = true
+		}
+	}
+	return nil
 }
 
 func TestLeafPageLogReportsCurrentSegments_RejectsLegacySingleSegment(t *testing.T) {
@@ -737,6 +752,54 @@ func TestLeafPageLogReportsCurrentSegments_RejectsLegacySingleSegment(t *testing
 	}
 	if _, canFilter := leafPageLogCanFilterSealedDetach(legacy); canFilter {
 		t.Fatalf("expected legacy single-segment reporter not to allow filtered detach")
+	}
+
+	// Verify that when a legacy single-segment reporter explicitly drops its
+	// previously-observed sealed writer on detach, that observed writer is
+	// demoted while an unreported sealed writer remains marked writable.
+	database, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, database, "leg", 256, 'a')
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 1->2: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "leg", 256, 'b')
+	_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 2->3: %v", err)
+	}
+	writeLeafGenerationKeys(t, database, "leg", 256, 'c')
+
+	if err := database.valueLogManager.PromoteCurrentWritable(fileID1); err != nil {
+		t.Fatalf("PromoteCurrentWritable(fileID1): %v", err)
+	}
+	if err := database.valueLogManager.PromoteCurrentWritable(fileID2); err != nil {
+		t.Fatalf("PromoteCurrentWritable(fileID2): %v", err)
+	}
+	isWritable := func(target uint32) bool {
+		for _, id := range database.valueLogManager.CurrentWritableFileIDs() {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
+	obsLegacy := &singleSegmentLegacyLeafLog{path: path1, fileID: fileID1}
+	database.SetLeafPageLog(obsLegacy)
+	t.Cleanup(func() { database.SetLeafPageLog(leafLog) })
+
+	detached, err := database.detachCompactStorageSealedLeafWriters()
+	if err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWriters: %v", err)
+	}
+	if !detached {
+		t.Fatalf("expected detached=true when observed legacy writer disappeared")
+	}
+	if isWritable(fileID1) {
+		t.Fatalf("expected observed disappeared legacy writer fileID1=%d demoted", fileID1)
+	}
+	if !isWritable(fileID2) {
+		t.Fatalf("expected unreported sealed fileID2=%d NOT to be demoted by legacy reporter", fileID2)
 	}
 }
 

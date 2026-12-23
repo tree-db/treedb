@@ -477,6 +477,8 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	haveCurrentFileIDs := false
 	var detachedSealedRawFileIDs map[uint32]struct{}
 	reportsCurrent, canFilterDetach := leafPageLogCanFilterSealedDetach(db.leafPageLog)
+	var legacyBefore map[uint32]struct{}
+	var legacyBeforeOK bool
 	if !dryRun {
 		if err := db.flushDeferredLeafGenerationManifestLocked(); err != nil {
 			return stats, false, err
@@ -489,6 +491,12 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 				// No sealed or retiring generations have files to detach; skip
 				// created-segment inventory while still sampling current writers below.
 			} else if !canFilterDetach {
+				if !reportsCurrent && leafPageLogReportsLegacyCurrentSegment(db.leafPageLog) {
+					if observed, err := db.currentLeafPageLogRawFileIDSet(); err == nil && len(observed) > 0 {
+						legacyBefore = observed
+						legacyBeforeOK = true
+					}
+				}
 				db.mu.RLock()
 				detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 				db.mu.RUnlock()
@@ -536,8 +544,12 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 			return stats, false, err
 		}
 	}
-	if len(detachedSealedRawFileIDs) > 0 && reportsCurrent {
-		db.demoteSealedLeafLogCurrentWritable(detachedSealedRawFileIDs, currentFileIDs)
+	if len(detachedSealedRawFileIDs) > 0 {
+		if reportsCurrent {
+			db.demoteSealedLeafLogCurrentWritable(detachedSealedRawFileIDs, currentFileIDs)
+		} else if legacyBeforeOK {
+			db.demoteDisappearedObservedLeafWriters(legacyBefore, currentFileIDs, detachedSealedRawFileIDs)
+		}
 	}
 	if !dryRun && detachSealedCurrentWriters && reportsCurrent {
 		db.reconcileSealedLeafLogCurrentWritable(currentFileIDs)

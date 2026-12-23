@@ -2277,6 +2277,50 @@ func manifestHasSealedOrRetiringLeafFiles(manifest *leafGenerationManifest) bool
 	return false
 }
 
+func leafPageLogReportsLegacyCurrentSegment(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsLegacyCurrentSegment(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		for _, lane := range lanes {
+			if leafPageLogReportsLegacyCurrentSegment(lane) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := log.(leafPageLogCurrentSegmentProvider)
+	return ok
+}
+
+func (db *DB) demoteDisappearedObservedLeafWriters(before, after, detachSet map[uint32]struct{}) bool {
+	if db == nil || len(before) == 0 || len(detachSet) == 0 {
+		return false
+	}
+	var disappeared map[uint32]struct{}
+	for rawID := range before {
+		if _, targeted := detachSet[rawID]; !targeted {
+			continue
+		}
+		if _, stillActive := after[rawID]; stillActive {
+			continue
+		}
+		if disappeared == nil {
+			disappeared = make(map[uint32]struct{}, len(before))
+		}
+		disappeared[rawID] = struct{}{}
+	}
+	if len(disappeared) == 0 {
+		return false
+	}
+	db.demoteSealedLeafLogCurrentWritable(disappeared, after)
+	return true
+}
+
 func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
 	if db == nil || db.leafPageLog == nil {
 		return false, nil
@@ -2293,8 +2337,16 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 		return false, nil
 	}
 	reportsCurrent, canFilter := leafPageLogCanFilterSealedDetach(db.leafPageLog)
+	var legacyBefore map[uint32]struct{}
+	var legacyBeforeOK bool
 	var detachSet map[uint32]struct{}
 	if !canFilter {
+		if !reportsCurrent && leafPageLogReportsLegacyCurrentSegment(db.leafPageLog) {
+			if observed, err := db.currentLeafPageLogRawFileIDSet(); err == nil && len(observed) > 0 {
+				legacyBefore = observed
+				legacyBeforeOK = true
+			}
+		}
 		if manifest != nil {
 			detachSet = collectAllSealedLeafRawFileIDs(manifest)
 		} else {
@@ -2342,6 +2394,11 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 		return false, err
 	}
 	if !reportsCurrent {
+		if legacyBeforeOK {
+			if legacyAfter, err := db.currentLeafPageLogRawFileIDSet(); err == nil {
+				return db.demoteDisappearedObservedLeafWriters(legacyBefore, legacyAfter, detachSet), nil
+			}
+		}
 		// Without a complete current-segment snapshot, do not demote writable
 		// flags or report segments detached based on a missing inventory.
 		return false, nil

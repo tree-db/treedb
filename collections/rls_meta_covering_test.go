@@ -9,6 +9,7 @@ import (
 func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
 	_, col := openGeneralRLSTestCol(t, "rls_pure_meta", `, "options": {
 		"column_sidecars": {
+			"retained_payload": "none",
 			"columns": [
 				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
 				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
@@ -177,5 +178,34 @@ func TestRLS_PureTenantPartMetadata_StorageNameCannotShadowPath(t *testing.T) {
 		{Op: ColumnMetadataAggSum, Column: "amount"},
 	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
 		t.Fatalf("shadowed storage Name err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}
+
+func TestRLS_PureTenantPartMetadata_RejectsFullJSONDuplicateKeyRisk(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_meta_dup_json", `, "options": {
+		"column_sidecars": {
+			"retained_payload": "full",
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1")},
+		[][]byte{[]byte(`{"tenant_id":"t2","tenant_id":"t1","amount":999}`)},
+	); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("full-JSON duplicate-key risk err=%v, want ErrColumnQueryPlanUnsupported", err)
 	}
 }

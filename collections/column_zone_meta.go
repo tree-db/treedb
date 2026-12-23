@@ -363,6 +363,17 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	if !view.ColumnStoreEnabled {
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
 	}
+	if rlsTenantFilter {
+		// Fail closed unless the stored tenant column is guaranteed free of
+		// JSON duplicate-key disagreement (column-only RetainedPayloadNone or
+		// strict typed RowSchema). For full JSON payloads, the column extractor
+		// keeps the last duplicate key while document-level RLS uses
+		// jsonparser.Get (first key).
+		meta := c.currentMeta()
+		if view.FullConfig.RetainedPayload != ColumnRetainedPayloadNone && meta.Options.RowSchema == nil {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require RetainedPayload=none or strict RowSchema to guarantee agreement with document-level RLS", ErrColumnQueryPlanUnsupported)
+		}
+	}
 	if view.MutationParts != 0 {
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata aggregates require insert-only manifest", ErrColumnQueryPlanUnsupported)
 	}

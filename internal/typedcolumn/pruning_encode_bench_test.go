@@ -119,6 +119,7 @@ func BenchmarkPrepareColumnPartImage(b *testing.B) {
 	b.Run("zstd_fastest", func(b *testing.B) {
 		fastOpts := imgOpts
 		fastOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
+		fastOpts.SectionZSTDLevelSet = true
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -157,6 +158,7 @@ func TestPruningSectionEncodeExactCapacity(t *testing.T) {
 func TestSectionZSTDLevelFastestRoundTrip(t *testing.T) {
 	part, imgOpts := makeWidePruningBenchPart(t, 4096, 4, 4)
 	imgOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
+	imgOpts.SectionZSTDLevelSet = true
 	prep, err := PrepareColumnPartImage(part, imgOpts)
 	if err != nil {
 		t.Fatalf("PrepareColumnPartImage: %v", err)
@@ -189,5 +191,39 @@ func TestSectionZSTDLevelFastestRoundTrip(t *testing.T) {
 	}
 	if len(dicts) != len(imgOpts.Dictionaries) {
 		t.Fatalf("dicts len=%d want %d", len(dicts), len(imgOpts.Dictionaries))
+	}
+}
+
+func TestSectionZSTDLevelUnsetPreservesDefault(t *testing.T) {
+	part, unsetOpts := makeWidePruningBenchPart(t, 4096, 4, 4)
+	defaultOpts := unsetOpts
+	defaultOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelDefault
+	defaultOpts.SectionZSTDLevelSet = true
+	fastestOpts := unsetOpts
+	fastestOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
+	fastestOpts.SectionZSTDLevelSet = true
+
+	buildBytes := func(opts ColumnPartImageOptions) []byte {
+		t.Helper()
+		prep, err := PrepareColumnPartImage(part, opts)
+		if err != nil {
+			t.Fatalf("PrepareColumnPartImage: %v", err)
+		}
+		img, err := prep.Finalize(1)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		return img.Bytes
+	}
+
+	unsetBytes := buildBytes(unsetOpts)
+	defaultBytes := buildBytes(defaultOpts)
+	fastestBytes := buildBytes(fastestOpts)
+
+	if string(unsetBytes) != string(defaultBytes) {
+		t.Fatalf("omitted SectionZSTDLevel produced different bytes (%dB) than explicit ZSTDLevelDefault (%dB)", len(unsetBytes), len(defaultBytes))
+	}
+	if string(unsetBytes) == string(fastestBytes) {
+		t.Fatalf("omitted SectionZSTDLevel unexpectedly matched explicit ZSTDLevelFastest (%dB)", len(fastestBytes))
 	}
 }

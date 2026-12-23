@@ -683,6 +683,7 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 		// L0 ingest uses SpeedFastest for explicit ZSTD sections to avoid
 		// zstd.doubleFastEncoder CPU and ~16 MiB/worker live encoder state.
 		imageOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
+		imageOpts.SectionZSTDLevelSet = true
 	}
 	img, err := typedcolumn.PrepareColumnPartImage(part.Part, imageOpts)
 	if err != nil {

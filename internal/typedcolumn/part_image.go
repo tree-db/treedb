@@ -189,10 +189,13 @@ type ColumnPartImageOptions struct {
 	// existing manifest fields without a TCIM/TCS1 format change.
 	SectionCompression Compression
 	// SectionZSTDLevel selects the ZSTD encoder level for explicit non-auto
-	// CompressionZSTD whole-image sections. Zero defaults to ZSTDLevelDefault;
-	// L0 bulk ingest sets ZSTDLevelFastest to avoid zstd.doubleFastEncoder
-	// CPU and ~16 MiB/worker live encoder state while keeping wire format "zstd".
+	// CompressionZSTD whole-image sections when SectionZSTDLevelSet is true.
+	// When SectionZSTDLevelSet is false, existing callers retain ZSTDLevelDefault;
+	// L0 bulk ingest sets SectionZSTDLevelSet = true and SectionZSTDLevel =
+	// ZSTDLevelFastest to avoid zstd.doubleFastEncoder CPU and ~16 MiB/worker
+	// live encoder state while keeping wire format "zstd".
 	SectionZSTDLevel                compresspolicy.ZSTDLevelHint
+	SectionZSTDLevelSet             bool
 	SectionAutoCodec                bool
 	SectionAutoCodecOptions         AutoCodecOptions
 	RowLocatorSectionCompression    Compression
@@ -2256,7 +2259,7 @@ func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section Co
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
-	if !useAuto && b.opts.BuildCodec == nil && compression == CompressionZSTD && b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault {
+	if !useAuto && b.opts.BuildCodec == nil && compression == CompressionZSTD && b.opts.SectionZSTDLevelSet && b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault {
 		if !canCompressImageSection(section, len(data), compression) {
 			section.Length = len(data)
 			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {

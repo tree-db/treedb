@@ -59,6 +59,10 @@ type TxnReadCommittedRebaseFunc func(liveDoc []byte) (newDoc []byte, changed boo
 
 // TxnReadCommittedRebaseStats reports diagnostic counters for commit-time
 // READ COMMITTED row rebasing on a CollectionManager.
+//
+// Staged increments once per StageReadCommittedRebase call (so chained rebases
+// on the same key count multiple times), whereas FastPathUnchanged and
+// RebasedAtCommit count once per resolved rebase key at commit time.
 type TxnReadCommittedRebaseStats struct {
 	Staged            uint64
 	FastPathUnchanged uint64
@@ -1327,6 +1331,9 @@ func (tx *Transaction) StageReadCommittedRebase(
 			if !chg1 && !chg2 {
 				return nil, false, nil
 			}
+			if !chg2 {
+				final = base
+			}
 			return final, !bytes.Equal(final, live), nil
 		}
 	} else {
@@ -1944,9 +1951,11 @@ type txnRebaseOutcome struct {
 	changed bool
 }
 
-func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKey string, liveDoc []byte, liveFound bool, rebaseFn TxnReadCommittedRebaseFunc, keepOldDoc bool) (out txnRebaseOutcome, fastPath bool, err error) {
+func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKey string, liveDoc []byte, liveFound bool, rebaseFn TxnReadCommittedRebaseFunc, keepOldDoc, validateOnly bool) (out txnRebaseOutcome, fastPath bool, err error) {
 	if !liveFound || liveDoc == nil {
-		tx.addRebaseRejected()
+		if !validateOnly {
+			tx.addRebaseRejected()
+		}
 		return out, false, ErrTxnConflict
 	}
 	if keepOldDoc {
@@ -1960,7 +1969,9 @@ func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKe
 	}
 	newDoc, chg, cbErr := rebaseFn(cloneTxnDocumentBytes(liveDoc))
 	if cbErr != nil {
-		tx.addRebaseRejected()
+		if !validateOnly {
+			tx.addRebaseRejected()
+		}
 		return out, false, cbErr
 	}
 	out.changed = chg
@@ -3495,7 +3506,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			snapDoc := st.snapDocCache[docKey]
 			if allowRebase {
 				if rebaseFn, isRebase := st.rebases[docKey]; isRebase {
-					out, fast, rbErr := tx.resolveRebaseAtCommitLocked(st, docKey, liveDoc, liveDoc != nil, rebaseFn, false)
+					out, fast, rbErr := tx.resolveRebaseAtCommitLocked(st, docKey, liveDoc, liveDoc != nil, rebaseFn, m.changeStreamEnabled(), validateOnly)
 					if rbErr != nil {
 						return rbErr
 					}
@@ -3674,7 +3685,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
-			tx.emitChangeStreamEventsLocked()
+			tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
 		}
 	}
 	exitCS()
@@ -3880,7 +3891,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 					if err != nil {
 						return err
 					}
-					out, fast, rbErr := tx.resolveRebaseAtCommitLocked(st, docKey, liveDoc, liveFound, rebaseFn, true)
+					out, fast, rbErr := tx.resolveRebaseAtCommitLocked(st, docKey, liveDoc, liveFound, rebaseFn, true, validateOnly)
 					if rbErr != nil {
 						return rbErr
 					}
@@ -4267,7 +4278,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			})
 		}
 		if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
-			tx.emitChangeStreamEventsLocked()
+			tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
 		}
 	}()
 	if publishErr != nil {
@@ -4427,7 +4438,7 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 	return err
 }
 
-func (tx *Transaction) emitChangeStreamEventsLocked() {
+func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
 	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || len(tx.collections) == 0 {
 		return
 	}
@@ -4455,7 +4466,15 @@ func (tx *Transaction) emitChangeStreamEventsLocked() {
 		}
 		for _, k := range keys {
 			w := st.writes[k]
-			if w.noopRebase {
+			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
+				if !out.changed {
+					continue
+				}
+				w.document = out.doc
+				if len(out.oldDoc) > 0 {
+					w.priorDocument = out.oldDoc
+				}
+			} else if w.noopRebase {
 				continue
 			}
 			existed := st.snapExisted[k]

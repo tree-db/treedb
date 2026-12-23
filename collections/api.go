@@ -2278,6 +2278,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
 	txnManagerRowLocks.Delete(m)
+	txnManagerRebaseCounters.Delete(m)
 	m.closeChangeStreams()
 	m.StopTTLSweeper()
 	defer func() {

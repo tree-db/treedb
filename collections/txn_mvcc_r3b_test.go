@@ -341,6 +341,101 @@ func TestTxnMVCCReadCommittedRefreshWaitsForInFlightAfterPriorConflict(t *testin
 	}
 }
 
+func TestTxnMVCCReadSetABABetweenUnlockAndNativeBegin(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr := openTxnR3BTestDB(t, tc.profile, "r3b_aba")
+			ctx := context.Background()
+
+			seed, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seed.Insert("r3b_aba", []byte("x"), []byte(`{"_id":"x","v":0}`)); err != nil {
+				t.Fatalf("seed insert x: %v", err)
+			}
+			if _, err := seed.Insert("r3b_aba", []byte("y"), []byte(`{"_id":"y","v":0}`)); err != nil {
+				t.Fatalf("seed insert y: %v", err)
+			}
+			if err := seed.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			// txA reads X and writes Y with TrackReadSet enabled.
+			txA, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("txA begin: %v", err)
+			}
+			defer func() { _ = txA.Abort() }()
+			if _, err := txA.Get("r3b_aba", []byte("x")); err != nil {
+				t.Fatalf("txA get x: %v", err)
+			}
+			if _, err := txA.Replace("r3b_aba", []byte("y"), []byte(`{"_id":"y","v":1}`)); err != nil {
+				t.Fatalf("txA replace y: %v", err)
+			}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			txA.beforeNativeBegin = func() {
+				close(entered)
+				<-release
+			}
+			aDone := make(chan error, 1)
+			go func() {
+				aDone <- txA.Commit(ctx)
+			}()
+			<-entered
+
+			// While txA has released txnCommitMu but has not yet called nativeJSON.Begin,
+			// perform an ABA update on X: v:0 -> v:1 -> v:0.
+			txB, err := mgr.BeginTransaction()
+			if err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txB begin: %v", err)
+			}
+			if _, err := txB.Replace("r3b_aba", []byte("x"), []byte(`{"_id":"x","v":1}`)); err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txB replace x: %v", err)
+			}
+			if err := txB.Commit(ctx); err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txB commit: %v", err)
+			}
+
+			txC, err := mgr.BeginTransaction()
+			if err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txC begin: %v", err)
+			}
+			if _, err := txC.Replace("r3b_aba", []byte("x"), []byte(`{"_id":"x","v":0}`)); err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txC replace x: %v", err)
+			}
+			if err := txC.Commit(ctx); err != nil {
+				close(release)
+				<-aDone
+				t.Fatalf("txC commit: %v", err)
+			}
+
+			close(release)
+			if err := <-aDone; !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("txA expected ErrTxnConflict on read-set ABA before native Begin, got %v", err)
+			}
+		})
+	}
+}
+
 func BenchmarkTxnMVCCConcurrentDisjointCommit(b *testing.B) {
 	for _, tc := range []struct {
 		name    string

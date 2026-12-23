@@ -343,6 +343,7 @@ type Transaction struct {
 	rowLocks           map[txnKeyID]RowLockMode
 	hasRowLocks        bool
 	closed             bool
+	beforeNativeBegin  func()
 	beforeNativeCommit func()
 	inFlightSlot       txnInFlightSlot
 }
@@ -2478,7 +2479,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// transactions commit concurrently.
 	stagedMutations := len(prep.batches) > 0
 	concurrentNative := !validateOnly && stagedMutations && unlockCommitMu != nil && recorded != nil &&
-		!m.changeStreamActive.Load() && m.nativeJSON != nil && m.nativeJSON.db != nil &&
+		!m.changeStreamEnabled() && m.nativeJSON != nil && m.nativeJSON.db != nil &&
 		!m.nativeJSON.db.NativeCommandWALGroupCommitActive()
 	var (
 		inFlightSlot     *txnInFlightSlot
@@ -2551,6 +2552,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
 	// and verify every bound collection still has the exact same incarnation
 	// (and documentGeneration for serializable scanned collections).
+	if tx.beforeNativeBegin != nil {
+		tx.beforeNativeBegin()
+	}
 	ntx, err := tx.manager.nativeJSON.Begin(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
 		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
@@ -2559,6 +2563,74 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		return err
 	}
 	defer func() { _ = ntx.Close() }()
+
+	// Close the ABA window between releasing txnCommitMu and nativeJSON.Begin:
+	// write keys are reserved in txnInFlightKeys, so only unreserved read-only
+	// tracked keys and serializable scanned collections need revalidation once
+	// the native dependency basis has been captured.
+	if concurrentNative {
+		validateReads := tx.shouldValidateReadsLocked()
+		needsRecheck := false
+		for _, st := range tx.collections {
+			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+				continue
+			}
+			if tx.opts.Isolation == IsolationSerializable && st.scanned {
+				needsRecheck = true
+				break
+			}
+			if validateReads {
+				for docKey := range st.reads {
+					if _, alsoWritten := st.writes[docKey]; !alsoWritten {
+						needsRecheck = true
+						break
+					}
+				}
+				if needsRecheck {
+					break
+				}
+			}
+		}
+		if needsRecheck {
+			m.txnCommitMu.Lock()
+			var recheckErr error
+			for colName, st := range tx.collections {
+				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+					continue
+				}
+				if tx.opts.Isolation == IsolationSerializable && st.scanned {
+					if tx.checkCollectionVersionConflictLocked(colName) || (m.txnInFlightCols != nil && m.txnInFlightCols[colName] > 0) {
+						recheckErr = ErrTxnConflict
+						break
+					}
+				}
+				if validateReads {
+					for docKey := range st.reads {
+						if _, alsoWritten := st.writes[docKey]; alsoWritten {
+							continue
+						}
+						if tx.checkKeyVersionConflictLocked(colName, docKey) {
+							recheckErr = ErrTxnConflict
+							break
+						}
+						if m.txnInFlightKeys != nil {
+							if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
+								recheckErr = ErrTxnConflict
+								break
+							}
+						}
+					}
+					if recheckErr != nil {
+						break
+					}
+				}
+			}
+			m.txnCommitMu.Unlock()
+			if recheckErr != nil {
+				return recheckErr
+			}
+		}
+	}
 
 	for i := range ntx.bindings {
 		b := &ntx.bindings[i]
@@ -2728,19 +2800,21 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if concurrentNative {
 		finishInFlight(mustRecord)
 	}
+	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
+		if mustRecord && !*recorded {
+			*recorded = true
+			newSeq := tx.manager.txnSeq.Add(1)
+			tx.recordCommittedKeysLocked(newSeq)
+		}
+		if err == nil {
+			unlockCommitMu()
+		}
+	}
 	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return ErrTxnConflict
 		}
 		return err
-	}
-	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
-		if !*recorded {
-			*recorded = true
-			newSeq := tx.manager.txnSeq.Add(1)
-			tx.recordCommittedKeysLocked(newSeq)
-		}
-		unlockCommitMu()
 	}
 	return nil
 }

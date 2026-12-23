@@ -369,14 +369,19 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 }
 
 type txnSavepointCollection struct {
-	writes        map[string]txnStagedWrite
-	hasWrites     bool
-	meta          CollectionMeta
-	stagedCreated bool
-	stagedDropped bool
-	schemaAltered bool
-	indexAltered  bool
-	existedInSnap bool
+	writes            map[string]txnStagedWrite
+	snapExisted       map[string]bool
+	snapDocCache      map[string][]byte
+	snapBaseSeq       map[string]uint64
+	hasWrites         bool
+	meta              CollectionMeta
+	nativeIncarnation uint64
+	nativeDocGen      uint64
+	stagedCreated     bool
+	stagedDropped     bool
+	schemaAltered     bool
+	indexAltered      bool
+	existedInSnap     bool
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -411,8 +416,10 @@ type Transaction struct {
 	collections        map[string]*txnCollectionState
 	savepoints         []txnSavepoint
 	rowLocks           map[txnKeyID]RowLockMode
+	rowLockCounts      map[string]int
 	hasRowLocks        bool
 	elrDepTicket       uint64
+	forceFullRefresh   bool
 	closed             bool
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
@@ -485,9 +492,9 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		}
 	}
 
-	m.txnCommitMu.Lock()
+	m.txnCommitMu.RLock()
 	if m.isClosing() {
-		m.txnCommitMu.Unlock()
+		m.txnCommitMu.RUnlock()
 		return nil, backenddb.ErrClosed
 	}
 	startSeq := m.txnSeq.Load()
@@ -497,19 +504,19 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, backenddb.ErrClosed
 		}
 		var err error
 		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
 		if err != nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, err
 		}
 	} else if m.db != nil {
 		snap = m.db.AcquireSnapshot()
 		if snap == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, backenddb.ErrClosed
 		}
 		snap.DetachForegroundRead()
@@ -524,7 +531,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	}
 	m.activeTxnCount.Add(1)
 	m.registerActiveTxn(tx, startSeq)
-	m.txnCommitMu.Unlock()
+	m.txnCommitMu.RUnlock()
 
 	return tx, nil
 }
@@ -571,53 +578,80 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		}
 	}
 
-	// Hold txnCommitMu across txnSeq.Load() and snapshot capture so the
+	// Hold txnCommitMu.RLock across txnSeq.Load() and snapshot capture so the
 	// sequence number matches the captured state atomically against concurrent
-	// writers recording committed keys. On the native durable path without an
-	// active change stream, txnCommitMu is released before the durable WAL wait
-	// so RefreshSnapshot does not block on fsync.
-	m.txnCommitMu.Lock()
+	// writers recording committed keys while allowing concurrent refreshes and
+	// BeginTransaction calls to run in parallel. On the native durable path
+	// without an active change stream, txnCommitMu is released before the
+	// durable WAL wait so RefreshSnapshot does not block on fsync.
+	m.txnCommitMu.RLock()
 	if m.isClosing() {
-		m.txnCommitMu.Unlock()
+		m.txnCommitMu.RUnlock()
 		return backenddb.ErrClosed
 	}
 	newSeq := m.txnSeq.Load()
+	// Fast-path skip when the retained native COW cut itself is still live, no
+	// transaction commit is in flight, and no newer ELR WAL ticket exists.
+	// Comparing cut identity (not just semanticRootSet pointer) also catches
+	// successor cuts created by prepareInlinePointLocked that inherit the old
+	// semanticRootSet with a changed shard root.
+	if !tx.forceFullRefresh && m.nativeJSON != nil && tx.nativeCapture != nil &&
+		newSeq == tx.startSeq &&
+		m.txnInFlightCount == 0 && !m.txnCommitSerialized &&
+		tx.elrDepTicket == m.currentELRTicket() {
+		if m.nativeJSON.db == nil {
+			m.txnCommitMu.RUnlock()
+			return backenddb.ErrClosed
+		}
+		if checker, ok := tx.nativeCapture.(interface{ IsCurrentNativeCut() bool }); ok && checker.IsCurrentNativeCut() {
+			m.txnCommitMu.RUnlock()
+			return nil
+		}
+	}
 	var (
 		newSnap          *backenddb.Snapshot
 		newNativeCapture backenddb.NativeSemanticCapture
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		var err error
 		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
 		if err != nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return err
 		}
 	} else if m.db != nil {
 		newSnap = m.db.AcquireSnapshot()
 		if newSnap == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		newSnap.DetachForegroundRead()
 	}
-	m.txnCommitMu.Unlock()
+	m.txnCommitMu.RUnlock()
 
 	type refreshedView struct {
+		name        string
+		st          *txnCollectionState
 		view        *CollectionReadView
 		meta        CollectionMeta
 		incarnation uint64
 		docGen      uint64
 	}
-	rebuilt := make(map[string]refreshedView, len(tx.collections))
+	var rebuiltBuf [4]refreshedView
+	var rebuilt []refreshedView
+	if n := len(tx.collections); n <= len(rebuiltBuf) {
+		rebuilt = rebuiltBuf[:0]
+	} else {
+		rebuilt = make([]refreshedView, 0, n)
+	}
 	cleanupRebuilt := func() {
-		for _, rv := range rebuilt {
-			if rv.view != nil {
-				_ = rv.view.Close()
+		for i := range rebuilt {
+			if rebuilt[i].view != nil {
+				_ = rebuilt[i].view.Close()
 			}
 		}
 		if newNativeCapture != nil {
@@ -677,20 +711,21 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		} else {
 			meta = st.col.Meta()
 		}
-		rebuilt[name] = refreshedView{
+		rebuilt = append(rebuilt, refreshedView{
+			name:        name,
+			st:          st,
 			view:        view,
 			meta:        meta,
 			incarnation: incarnation,
 			docGen:      docGen,
-		}
+		})
 	}
 
 	var closeErr error
-	for name, st := range tx.collections {
-		rv, ok := rebuilt[name]
-		if !ok {
-			continue
-		}
+	for i := range rebuilt {
+		rv := &rebuilt[i]
+		name := rv.name
+		st := rv.st
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
@@ -734,10 +769,16 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	tx.nativeCapture = newNativeCapture
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	tx.forceFullRefresh = false
 	if ticket := m.currentELRTicket(); ticket > tx.elrDepTicket {
 		tx.elrDepTicket = ticket
 	}
-	minTrackedSeq := newSeq
+	tx.recomputeActiveTxnSeqLocked()
+	return closeErr
+}
+
+func (tx *Transaction) recomputeActiveTxnSeqLocked() {
+	minTrackedSeq := tx.startSeq
 	for _, st := range tx.collections {
 		for _, ks := range st.snapBaseSeq {
 			if ks < minTrackedSeq {
@@ -745,17 +786,40 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 		}
 	}
-	m.updateActiveTxnSeq(tx, minTrackedSeq)
-	return closeErr
+	for i := range tx.savepoints {
+		for _, sc := range tx.savepoints[i].collections {
+			for _, ks := range sc.snapBaseSeq {
+				if ks < minTrackedSeq {
+					minTrackedSeq = ks
+				}
+			}
+		}
+	}
+	tx.manager.updateActiveTxnSeq(tx, minTrackedSeq)
+}
+
+func (tx *Transaction) incRowLockCountLocked(colName string) {
+	if tx.rowLockCounts == nil {
+		tx.rowLockCounts = make(map[string]int, 4)
+	}
+	tx.rowLockCounts[colName]++
+}
+
+func (tx *Transaction) decRowLockCountLocked(colName string) bool {
+	if tx.rowLockCounts == nil {
+		return false
+	}
+	n := tx.rowLockCounts[colName]
+	if n <= 1 {
+		delete(tx.rowLockCounts, colName)
+		return n == 1
+	}
+	tx.rowLockCounts[colName] = n - 1
+	return false
 }
 
 func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
-	for k := range tx.rowLocks {
-		if k.collection == colName {
-			return true
-		}
-	}
-	return false
+	return tx.rowLockCounts[colName] > 0
 }
 
 // Meta returns the captured CollectionMeta for collectionName within the
@@ -1200,6 +1264,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				if !ok {
+					tx.incRowLockCountLocked(collectionName)
+				}
 				tx.rowLocks[key] = mode
 			}
 			tx.hasRowLocks = true
@@ -1360,6 +1427,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 				}
 				if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+					if !ok {
+						tx.incRowLockCountLocked(collectionName)
+					}
 					tx.rowLocks[key] = mode
 				}
 				tx.hasRowLocks = true
@@ -1372,6 +1442,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				if !ok {
+					tx.incRowLockCountLocked(collectionName)
+				}
 				tx.rowLocks[key] = mode
 			}
 			tx.hasRowLocks = true
@@ -1422,17 +1495,29 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	key := txnKeyID{collection: collectionName, docID: string(id)}
 	tbl := getRowLockTable(tx.manager)
 	if !existed {
+		_, wasLocked := tx.rowLocks[key]
 		tbl.releaseOne(tx, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
+		if wasLocked && tx.decRowLockCountLocked(collectionName) {
+			tx.forceFullRefresh = true
+		}
 		if !tx.shouldTrackReadsLocked() {
 			if st := tx.collections[collectionName]; st != nil {
 				_, hasStagedWrite := st.writes[key.docID]
 				if !hasStagedWrite {
+					deletedOldBaseline := false
+					if ks, ok := st.snapBaseSeq[key.docID]; ok && ks < tx.startSeq {
+						deletedOldBaseline = true
+					}
 					delete(st.reads, key.docID)
 					delete(st.snapExisted, key.docID)
 					delete(st.snapDocCache, key.docID)
 					delete(st.snapBaseSeq, key.docID)
+					if deletedOldBaseline {
+						tx.forceFullRefresh = true
+						tx.recomputeActiveTxnSeqLocked()
+					}
 				}
 			}
 		}
@@ -1441,6 +1526,9 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	tbl.restoreMode(tx, key, prevMode)
 	if tx.rowLocks == nil {
 		tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+	}
+	if _, alreadyLocked := tx.rowLocks[key]; !alreadyLocked {
+		tx.incRowLockCountLocked(collectionName)
 	}
 	tx.rowLocks[key] = prevMode
 	tx.hasRowLocks = true
@@ -1629,15 +1717,53 @@ func (tx *Transaction) Savepoint(name string) error {
 		if spCols == nil {
 			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
 		}
+		var (
+			spSnapExisted  map[string]bool
+			spSnapDocCache map[string][]byte
+			spSnapBaseSeq  map[string]uint64
+		)
+		if len(st.writes) > 0 {
+			for k := range st.writes {
+				if st.snapExisted != nil {
+					if ex, ok := st.snapExisted[k]; ok {
+						if spSnapExisted == nil {
+							spSnapExisted = make(map[string]bool, len(st.writes))
+						}
+						spSnapExisted[k] = ex
+					}
+				}
+				if st.snapDocCache != nil {
+					if doc, ok := st.snapDocCache[k]; ok {
+						if spSnapDocCache == nil {
+							spSnapDocCache = make(map[string][]byte, len(st.writes))
+						}
+						spSnapDocCache[k] = doc
+					}
+				}
+				if st.snapBaseSeq != nil {
+					if ks, ok := st.snapBaseSeq[k]; ok {
+						if spSnapBaseSeq == nil {
+							spSnapBaseSeq = make(map[string]uint64, len(st.writes))
+						}
+						spSnapBaseSeq[k] = ks
+					}
+				}
+			}
+		}
 		spCols[colName] = txnSavepointCollection{
-			writes:        cloneTxnWritesMap(st.writes),
-			hasWrites:     st.hasWrites,
-			meta:          *st.meta.copy(),
-			stagedCreated: st.stagedCreated,
-			stagedDropped: st.stagedDropped,
-			schemaAltered: st.schemaAltered,
-			indexAltered:  st.indexAltered,
-			existedInSnap: st.existedInSnap,
+			writes:            cloneTxnWritesMap(st.writes),
+			snapExisted:       spSnapExisted,
+			snapDocCache:      spSnapDocCache,
+			snapBaseSeq:       spSnapBaseSeq,
+			hasWrites:         st.hasWrites,
+			meta:              *st.meta.copy(),
+			nativeIncarnation: st.nativeIncarnation,
+			nativeDocGen:      st.nativeDocGen,
+			stagedCreated:     st.stagedCreated,
+			stagedDropped:     st.stagedDropped,
+			schemaAltered:     st.schemaAltered,
+			indexAltered:      st.indexAltered,
+			existedInSnap:     st.existedInSnap,
 		}
 	}
 	tx.savepoints = append(tx.savepoints, txnSavepoint{
@@ -1680,7 +1806,35 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		if saved, ok := sp.collections[colName]; ok {
 			st.writes = cloneTxnWritesMap(saved.writes)
 			st.hasWrites = saved.hasWrites
+			if len(saved.snapExisted) > 0 {
+				if st.snapExisted == nil {
+					st.snapExisted = make(map[string]bool, len(saved.snapExisted))
+				}
+				for k, ex := range saved.snapExisted {
+					st.snapExisted[k] = ex
+				}
+			}
+			if len(saved.snapDocCache) > 0 {
+				if st.snapDocCache == nil {
+					st.snapDocCache = make(map[string][]byte, len(saved.snapDocCache))
+				}
+				for k, doc := range saved.snapDocCache {
+					st.snapDocCache[k] = doc
+				}
+			}
+			if len(saved.snapBaseSeq) > 0 {
+				if st.snapBaseSeq == nil {
+					st.snapBaseSeq = make(map[string]uint64, len(saved.snapBaseSeq))
+				}
+				for k, ks := range saved.snapBaseSeq {
+					st.snapBaseSeq[k] = ks
+				}
+			}
 			st.meta = *saved.meta.copy()
+			if saved.existedInSnap && saved.nativeIncarnation != 0 {
+				st.nativeIncarnation = saved.nativeIncarnation
+				st.nativeDocGen = saved.nativeDocGen
+			}
 			st.stagedCreated = saved.stagedCreated
 			st.stagedDropped = saved.stagedDropped
 			st.schemaAltered = saved.schemaAltered
@@ -1708,6 +1862,10 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	}
 	// Discard nested savepoints created after the target, keeping target active.
 	tx.savepoints = tx.savepoints[:idx+1]
+	// Force the next READ COMMITTED RefreshSnapshot to run a full refresh so
+	// stale write baselines are pruned and st.meta is reconciled with the view.
+	tx.forceFullRefresh = true
+	tx.recomputeActiveTxnSeqLocked()
 	return nil
 }
 
@@ -1739,6 +1897,7 @@ func (tx *Transaction) ReleaseSavepoint(name string) error {
 	}
 
 	tx.savepoints = tx.savepoints[:idx]
+	tx.recomputeActiveTxnSeqLocked()
 	return nil
 }
 
@@ -1983,6 +2142,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 func (tx *Transaction) releaseRowLocksLocked() {
 	if tx.manager == nil {
 		tx.rowLocks = nil
+		tx.rowLockCounts = nil
 		tx.hasRowLocks = false
 		return
 	}
@@ -1992,6 +2152,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		}
 		tx.rowLocks = nil
 	}
+	tx.rowLockCounts = nil
 	tx.hasRowLocks = false
 }
 
@@ -2281,6 +2442,23 @@ func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string,
 	if !tx.manager.txnCommitInFlight.Load() && tx.manager.txnSeq.Load() == baseSeq {
 		return false, nil
 	}
+	tx.manager.txnCommitMu.RLock()
+	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
+	var needsAlloc bool
+	if tx.manager.txnInFlightKeys != nil {
+		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
+			if slot.ch != nil {
+				waitCh = slot.ch
+			} else {
+				needsAlloc = true
+			}
+		}
+	}
+	tx.manager.txnCommitMu.RUnlock()
+	if !needsAlloc {
+		return conflict, waitCh
+	}
+	// Slow path: lazily allocate the in-flight notification channel under exclusive lock.
 	tx.manager.txnCommitMu.Lock()
 	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
 	if tx.manager.txnInFlightKeys != nil {
@@ -3949,6 +4127,7 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 	}
 	st.writes = make(map[string]txnStagedWrite, len(docs)+len(snapIDs))
 	st.hasWrites = false
+	tx.forceFullRefresh = true
 	for _, id := range snapIDs {
 		if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 			return err

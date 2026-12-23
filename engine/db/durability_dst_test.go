@@ -5,6 +5,7 @@ package db
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -27,11 +28,11 @@ func saveFormatConfigForDST(w *dstWorld, dir string, cfg FormatConfig) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicWithWorld(w, worldJoinPath(w, dir, formatConfigFileName), data, 0o600)
+	return writeFileAtomicWithWorld(w, filepath.Join(dir, formatConfigFileName), data, 0o600)
 }
 
 func loadFormatConfigForDST(w *dstWorld, dir string) (FormatConfig, bool, error) {
-	filePath := worldJoinPath(w, dir, formatConfigFileName)
+	filePath := filepath.Join(dir, formatConfigFileName)
 	data, err := readFileWithWorld(w, filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -260,7 +261,7 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 					idx := len(states)
 					states = append(states, m.clone())
 					mu.Unlock()
-					if err := writeFileAtomicWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName), data, 0o600); err != nil {
+					if err := writeFileAtomicWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName), data, 0o600); err != nil {
 						return
 					}
 					mu.Lock()
@@ -272,7 +273,7 @@ func TestLeafGenerationManifest_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 				return
 			}
 
-			data, err := readFileWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName))
+			data, err := readFileWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName))
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					mu.Lock()
@@ -344,14 +345,14 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 				if err != nil {
 					return
 				}
-				if err := writeFileAtomicWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName), data, 0o600); err != nil {
+				if err := writeFileAtomicWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName), data, 0o600); err != nil {
 					return
 				}
 				mu.Lock()
 				saved = true
 				mu.Unlock()
 				for i := 0; i < 5; i++ {
-					raw, readErr := readFileWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName))
+					raw, readErr := readFileWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName))
 					if readErr != nil {
 						w.Sleep(10 * time.Millisecond)
 						continue
@@ -375,7 +376,7 @@ func TestLeafGenerationManifest_DST_DiskCorrupt(t *testing.T) {
 			if !wasSaved {
 				return
 			}
-			raw, readErr := readFileWithWorld(w, worldJoinPath(w, dir, leafGenerationManifestFileName))
+			raw, readErr := readFileWithWorld(w, filepath.Join(dir, leafGenerationManifestFileName))
 			if readErr != nil {
 				return
 			}

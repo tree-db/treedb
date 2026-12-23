@@ -1,5 +1,3 @@
-//go:build !wasm
-
 package valuelog
 
 import (
@@ -32,17 +30,9 @@ func (w *Writer) hasFile() bool {
 	return w.f != nil || w.simFile != nil
 }
 
-func (w *Writer) dstWorld() *dst.World {
-	if w == nil || w.world == nil {
-		return nil
-	}
-	dw, _ := w.world.(*dst.World)
-	return dw
-}
-
 func (w *Writer) now() time.Time {
-	if dw := w.dstWorld(); dw != nil {
-		return dw.Now()
+	if w != nil && w.world != nil {
+		return w.world.Now()
 	}
 	return time.Now()
 }
@@ -74,39 +64,24 @@ func openLogFileWithWorld(world *dst.World, path string) (dst.File, bool, error)
 	return f, false, err
 }
 
-func syncDirWithWorldAny(world any, path string) error {
-	dw, _ := world.(*dst.World)
-	return syncDirWithWorld(dw, path)
-}
-
-func syncDirWithWorld(world *dst.World, path string) (err error) {
+func syncDirWithWorld(world *dst.World, path string) error {
 	if world == nil {
 		return syncDirFn(path)
 	}
-	if runtime.GOOS == "windows" || path == "" {
+	if path == "" {
 		return nil
 	}
-	dir := filepath.Dir(path)
-	if dir == "" || dir == "." {
+	if !dst.Simulated(world) && runtime.GOOS == "windows" {
 		return nil
 	}
-	f, err := world.FS().OpenFile(dir, os.O_RDONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-	}()
-	return f.Sync()
+	return dst.SyncDir(world.FS(), filepath.Dir(path))
 }
 
 func (w *Writer) rotateWithWorld(path string, fileID uint32, syncCurrent bool) error {
-	dw := w.dstWorld()
-	if dw == nil {
+	if w == nil || w.world == nil {
 		return errors.New("valuelog: world-backed writer missing world")
 	}
+	dw := w.world
 	if syncCurrent {
 		if err := w.syncFile(); err != nil {
 			return err

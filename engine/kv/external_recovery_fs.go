@@ -1,5 +1,3 @@
-//go:build !wasm
-
 package kv
 
 import (
@@ -14,9 +12,8 @@ import (
 	backenddb "treedb.dev/engine/db"
 )
 
-// dstWorld aliases dst.World on non-wasm targets. On wasm (js/wasm and
-// wasip1/wasm), go-dst-kit/dst does not compile because syscall.EWOULDBLOCK
-// is undefined; see external_recovery_fs_wasm.go.
+// dstWorld aliases dst.World across all targets including js/wasm and
+// wasip1/wasm (go-dst-kit v0.4.0 compiles on wasm).
 type dstWorld = dst.World
 
 func statWithWorld(w *dstWorld, target string) (os.FileInfo, error) {

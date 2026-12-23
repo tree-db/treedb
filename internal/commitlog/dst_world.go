@@ -1,31 +1,18 @@
-//go:build !wasm
-
 package commitlog
 
 import (
 	"errors"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
 )
 
-// dstWorld aliases dst.World on non-wasm targets. On wasm (js/wasm and
-// wasip1/wasm), go-dst-kit/dst does not compile because syscall.EWOULDBLOCK
-// is undefined; see dst_world_wasm.go.
 type dstWorld = dst.World
 
 type dstFile = dst.File
-
-func worldDir(w *dstWorld, p string) string {
-	if w != nil && dst.Simulated(w) {
-		return path.Dir(path.Clean(p))
-	}
-	return filepath.Dir(p)
-}
 
 func openWorldLogFile(w *dstWorld, p string, flags int) (dstFile, bool, error) {
 	fsys := w.FS()
@@ -56,7 +43,7 @@ func openWriterWithWorld(path string, opts Options) (*Writer, error) {
 	w.fileSink = writerFileSink{owner: w, dstFile: f}
 	// Always sync the parent directory on initial open, even when reopening an
 	// existing entry, so a retry after a failed dir-sync never drops durability.
-	if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
+	if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -180,7 +167,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 		return writerRotationOutcome{}, err
 	}
 	if w.dirSyncPending && w.ActiveBytes() > 0 {
-		if err := syncWorldDir(w, worldDir(w.world, w.dstFile.Name())); err != nil {
+		if err := syncWorldDir(w, filepath.Dir(w.dstFile.Name())); err != nil {
 			return writerRotationOutcome{}, err
 		}
 		w.dirSyncPending = false
@@ -213,7 +200,7 @@ func rotateWorldWriter(w *Writer, path string, syncCurrent bool) (writerRotation
 	// Sync/durable rotation via dirSyncPending.
 	dirSyncPending := !syncCurrent
 	if syncCurrent {
-		if err := syncWorldDir(w, worldDir(w.world, path)); err != nil {
+		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
 			_ = successor.Close()
 			return writerRotationOutcome{SuccessorMayBeVisible: true}, err
 		}

@@ -4,6 +4,7 @@ package caching
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -113,7 +114,7 @@ func TestValueLogGenState_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 
 func TestValueLogGenState_DeterministicValidAndMalformedJSON(t *testing.T) {
 	dir := t.TempDir()
-	p := cachingWorldJoin(nil, dir, "vlog_gen_state.json")
+	p := filepath.Join(dir, "vlog_gen_state.json")
 	want := valueLogGenerationStateFile{RewriteSourceFileIDs: []string{"77", "88"}}
 	if err := saveValueLogGenerationState(p, want); err != nil {
 		t.Fatalf("save valid genstate: %v", err)

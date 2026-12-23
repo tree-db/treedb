@@ -1806,7 +1806,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			// and recompute SET ops and RETURNING FROM-row alignment from the
 			// refreshed rows.
 			var err error
-			joinRes, budget, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 			if err != nil {
 				return nil, err
 			}
@@ -2142,7 +2142,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	)
 	if stmt.Using != nil {
 		var err error
-		joinRes, budget, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return nil, err
 		}
@@ -2566,9 +2566,30 @@ func execUpdateInTx(
 	}
 	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
-	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
+	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0
+	hasFKs := conn != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table)
+	hasConstraints := conn != nil && (hasChecks || hasFKs)
 	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
 	partGuard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table)
+	hasStagedTableDDL := false
+	if tx != nil && tx.HasStagedDDL() {
+		for _, ddl := range tx.StagedDDLCollections() {
+			if ddl.Name == stmt.Table && (ddl.StagedCreated || ddl.StagedDropped || ddl.SchemaAltered) {
+				hasStagedTableDDL = true
+				break
+			}
+		}
+	}
+	deltaRebaseBaseEligible := tx != nil &&
+		tx.Isolation() == collections.IsolationReadCommitted &&
+		!hasStagedTableDDL &&
+		col != nil &&
+		meta.Options.RowSchema != nil &&
+		len(stmt.Returning) == 0 &&
+		!touchesPK &&
+		partGuard == nil &&
+		!tableHasTriggers(mgr, stmt.Table) &&
+		!hasFKs
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
 	var lockTracker stmtRowLockTracker
@@ -2580,6 +2601,134 @@ func execUpdateInTx(
 				lockTracker.restoreAll()
 			}
 		}()
+	}
+
+	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp) (int64, error) {
+		schema := meta.Options.RowSchema
+		hasChecks := len(schema.CheckConstraints) > 0
+		rebaseCtx := context.WithoutCancel(ctx)
+		hasNarrowIntInc := false
+		if single != nil {
+			hasNarrowIntInc = opsHaveNarrowSignedIntInc(single)
+		} else {
+			for _, rOps := range perRow {
+				if opsHaveNarrowSignedIntInc(rOps) {
+					hasNarrowIntInc = true
+					break
+				}
+			}
+		}
+		hasDomainInc := false
+		if mgr != nil {
+			enumCols, eErr := loadTableEnumColumnsCtx(rebaseCtx, mgr, stmt.Table)
+			if eErr != nil {
+				return 0, eErr
+			}
+			if len(enumCols) > 0 {
+				opsHaveDomain := func(rOps []compiledUpdateOp) bool {
+					for _, op := range rOps {
+						if op.Kind == updateOpInc {
+							if ut, ok := enumCols[op.Path]; ok && ut.Kind == UserTypeDomain {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				if single != nil {
+					hasDomainInc = opsHaveDomain(single)
+				} else {
+					for _, rOps := range perRow {
+						if opsHaveDomain(rOps) {
+							hasDomainInc = true
+							break
+						}
+					}
+				}
+			}
+		}
+		var affected int64
+		run := func() error {
+			for i, rawID := range targetIDs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				id := rawID
+				rowOps := single
+				if perRow != nil {
+					rowOps = perRow[i]
+				}
+				rowNarrow := opsHaveNarrowSignedIntInc(rowOps)
+				// Pure commit-time rebase closure: never capture statement-time
+				// stagedRaw/hasStagedRaw or statement-scoped materializers.
+				rebaseFn := func(docBytes []byte) ([]byte, bool, error) {
+					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps)
+					if pErr != nil {
+						var se *SQLStateError
+						if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
+							return nil, false, schemaErr("22003", "%s", pErr.Error())
+						}
+						return nil, false, pErr
+					}
+					if !chg {
+						return nil, false, nil
+					}
+					if hasDomainInc {
+						if dErr := validateDomainIncOpsOnTxDoc(rebaseCtx, mgr, col, schema, stmt.Table, id, format, repl, patchedJSON, rowOps); dErr != nil {
+							return nil, false, dErr
+						}
+					}
+					if rowNarrow || hasChecks {
+						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+						if tErr != nil {
+							return nil, false, tErr
+						}
+						if rowNarrow {
+							if wErr := checkSignedIntWidthBounds(rowOps, schema, nt); wErr != nil {
+								return nil, false, wErr
+							}
+						}
+						if hasChecks {
+							if cErr := validateCheckConstraintsOnTupleContext(rebaseCtx, stmt.Table, schema, nt); cErr != nil {
+								return nil, false, cErr
+							}
+						}
+					}
+					return repl, true, nil
+				}
+				matched, changed, sErr := tx.StageReadCommittedRebase(stmt.Table, id, rebaseFn)
+				if sErr != nil {
+					return sErr
+				}
+				if matched {
+					if changed && format == collections.DocumentFormatTemplateV1 {
+						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
+					}
+					affected++
+				}
+			}
+			return nil
+		}
+		if conn != nil && (len(targetIDs) > 1 || hasChecks || hasNarrowIntInc || hasDomainInc) {
+			if err := conn.withStmtSavepoint(run); err != nil {
+				return 0, err
+			}
+		} else if err := run(); err != nil {
+			return 0, err
+		}
+		sqlReadCommittedDeltaRebaseHits.Add(1)
+		return affected, nil
+	}
+
+	isCheckViolation := func(e error) bool {
+		if e == nil {
+			return false
+		}
+		if errors.Is(e, ErrCheckViolation) {
+			return true
+		}
+		var se *SQLStateError
+		return errors.As(e, &se) && se.Code == "23514"
 	}
 
 	var (
@@ -2608,7 +2757,65 @@ func execUpdateInTx(
 		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
-		joinRes, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 && isPureValuesFromRef(stmt.From) {
+			if pkCol, hasPK := rowSchemaPKCol(meta.Options.RowSchema); hasPK {
+				schemaColNames := collectionDeclaredColumnNames(meta)
+				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
+					isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil) {
+					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(ctx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, &lockTracker)
+					if jErr != nil {
+						return 0, jErr
+					}
+					if usedPKFast && joinRes.fromTbl != nil {
+						fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
+						for k := range joinRes.fromTbl.colIndex {
+							fromCols[k] = struct{}{}
+						}
+						if isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols) {
+							deltaOps, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+							if dErr != nil {
+								return 0, dErr
+							}
+							if deltaOK {
+								allCommutative := true
+								for _, rOps := range deltaOps {
+									if !isCommutativeSignedIntDeltaOps(rOps, len(stmt.Assignments), meta) {
+										allCommutative = false
+										break
+									}
+								}
+								anyExclLocked := false
+								for _, mid := range joinRes.matchedIDs {
+									if prevMode, hadLock := tx.RowLockInfo(stmt.Table, mid); hadLock && (prevMode == collections.RowLockModeUpdate || prevMode == collections.RowLockModeNoKeyUpdate) {
+										anyExclLocked = true
+										break
+									}
+								}
+								if allCommutative && !anyExclLocked {
+									for _, rowOps := range deltaOps {
+										if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+											return 0, err
+										}
+									}
+									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
+									if err == nil {
+										commitLocks = true
+										return affected, nil
+									}
+									if !isCheckViolation(err) {
+										return 0, err
+									}
+									// Speculative CHECK failed without holding row locks;
+									// retry under the #1150 lock-and-refresh path before
+									// reporting SQLSTATE 23514.
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -2631,59 +2838,75 @@ func execUpdateInTx(
 		}
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-		if !hasConstraints && !touchesPK {
+		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
 					return 0, nil
 				}
-				if rcLock {
-					prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
-					acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
-					if lErr != nil {
-						return 0, lErr
+				prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
+					affected, err := stageDeltaRebases([][]byte{pointID}, singleOps, nil)
+					if err == nil {
+						commitLocks = true
+						return affected, nil
 					}
-					if !acquired {
-						return 0, nil
+					if !isCheckViolation(err) {
+						return 0, err
 					}
-					lockTracker.record(pointID, prevMode, hadLock)
+					// Speculative CHECK failed without holding the row lock;
+					// retry under the #1150 lock-and-refresh path before
+					// reporting SQLSTATE 23514.
 				}
-				var newRawJSON []byte
-				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
-					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
-					if pErr != nil {
-						return nil, false, pErr
-					}
-					if chg {
-						if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
-							return nil, false, dErr
+				if !hasConstraints {
+					if rcLock {
+						prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
+						acquired, _, _, _, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
+						if lErr != nil {
+							return 0, lErr
 						}
-						if partGuard != nil {
-							if bErr := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, [][]byte{pointID}, [][]byte{repl}, qOpts); bErr != nil {
-								return nil, false, bErr
+						if !acquired {
+							return 0, nil
+						}
+						lockTracker.record(pointID, prevMode, hadLock)
+					}
+					var newRawJSON []byte
+					stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+						repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
+						if pErr != nil {
+							return nil, false, pErr
+						}
+						if chg {
+							if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+								return nil, false, dErr
 							}
+							if partGuard != nil {
+								if bErr := validateChildPartitionDocsBounds(ctx, col, meta, partGuard, format, [][]byte{pointID}, [][]byte{repl}, qOpts); bErr != nil {
+									return nil, false, bErr
+								}
+							}
+							newRawJSON = patchedJSON
 						}
-						newRawJSON = patchedJSON
+						return repl, chg, nil
+					})
+					if err != nil {
+						return 0, err
 					}
-					return repl, chg, nil
-				})
-				if err != nil {
-					return 0, err
-				}
-				if matched && changed && format == collections.DocumentFormatTemplateV1 {
-					if len(newRawJSON) > 0 {
-						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
-					} else {
-						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					if matched && changed && format == collections.DocumentFormatTemplateV1 {
+						if len(newRawJSON) > 0 {
+							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+						} else {
+							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+						}
 					}
+					if matched {
+						commitLocks = true
+						return 1, nil
+					}
+					return 0, nil
 				}
-				if matched {
-					commitLocks = true
-					return 1, nil
-				}
-				return 0, nil
 			}
 		}
 
@@ -2999,7 +3222,7 @@ func execDeleteInTx(
 
 	var ids [][]byte
 	if stmt.Using != nil {
-		joinRes, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -3220,14 +3443,14 @@ func evalMultiDMLJoinWithRCLock(
 	qOpts query.QueryOptions,
 	rcLock bool,
 	lockTracker *stmtRowLockTracker,
-) (*multiDMLJoinResult, *memBudget, error) {
+) (*multiDMLJoinResult, *memBudget, bool, error) {
 	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
 	}
 	var origCandSet map[string]struct{}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
 			loadIDs := candIDs
@@ -3252,14 +3475,14 @@ func evalMultiDMLJoinWithRCLock(
 		budget := newMemBudget(qOpts)
 		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		if !rcLock {
-			return joinRes, budget, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 		if origCandSet == nil {
 			if len(joinRes.matchedIDs) == 0 {
-				return joinRes, budget, nil
+				return joinRes, budget, joinRes.usedPKFastPath, nil
 			}
 			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
 			for _, id := range joinRes.matchedIDs {
@@ -3280,7 +3503,7 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		if allLocked {
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
-			return joinRes, budget, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 		// Deadlock-freedom rule: if any target ID in the original candidate set
 		// is not yet locked by this statement (e.g. initial pass or reappeared
@@ -3291,7 +3514,7 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		if !anyRefreshed {
 			missingAny := false
@@ -3311,7 +3534,7 @@ func evalMultiDMLJoinWithRCLock(
 				filterMultiDMLJoinResult(joinRes, keepSet)
 			}
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
-			return joinRes, budget, nil
+			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 	}
 }

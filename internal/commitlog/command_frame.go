@@ -4400,6 +4400,53 @@ func encodeCollectionInsertBatchRawTo(dst []byte, collection string, ordered []C
 	return payload
 }
 
+// CollectionBatchDecodedPayloadLen returns the decoded payload byte length of a
+// CollectionInsertBatchByIDV1 or CollectionUpdateBatchByIDV1 payload without
+// allocating or decompressing it. Raw version-1 payloads return len(payload);
+// compressed versions 3..7 validate the 6-byte header and return the declared
+// uncompressed byte length, rejecting lengths above
+// collectionBatchS2MaxDecodedBytes with ErrRecordTooLarge. Unknown versions
+// (including colocated vector version 2) return ErrCommandWALUnsupportedVersion.
+func CollectionBatchDecodedPayloadLen(payload []byte) (int, error) {
+	if len(payload) < 2 {
+		return 0, ErrCorrupt
+	}
+	ver := binary.LittleEndian.Uint16(payload[0:2])
+	switch ver {
+	case collectionBatchPayloadVersionRaw:
+		return len(payload), nil
+	case collectionBatchPayloadVersionS2,
+		collectionBatchPayloadVersionZstd,
+		collectionBatchPayloadVersionMinLZ:
+		if len(payload) < collectionBatchS2HeaderSize {
+			return 0, ErrCorrupt
+		}
+		rawLen := binary.LittleEndian.Uint32(payload[2:6])
+		if rawLen < 10 {
+			return 0, ErrCorrupt
+		}
+		if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
+			return 0, ErrRecordTooLarge
+		}
+		return int(rawLen), nil
+	case collectionBatchPayloadVersionBSONColumnarZstd,
+		collectionBatchPayloadVersionBSONColumnarMinLZ:
+		if len(payload) < collectionBatchS2HeaderSize {
+			return 0, ErrCorrupt
+		}
+		rawLen := binary.LittleEndian.Uint32(payload[2:6])
+		if rawLen < 12 {
+			return 0, ErrCorrupt
+		}
+		if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
+			return 0, ErrRecordTooLarge
+		}
+		return int(rawLen), nil
+	default:
+		return 0, ErrCommandWALUnsupportedVersion
+	}
+}
+
 // decompressCollectionBatchPayloadIfS2Borrowed unpacks a version-3 (S2),
 // version-4 (Zstd), or version-5 (MinLZ) compressed CollectionInsertBatchByIDV1
 // payload into a pooled scratch buffer. When buf is non-nil, the caller must
@@ -4564,18 +4611,23 @@ func DecodeCollectionInsertBatchByIDPayload(payload []byte) (CollectionInsertBat
 }
 
 func validateCollectionInsertBatchByIDPayload(payload []byte) error {
+	_, err := validateCollectionInsertBatchByIDPayloadMax(payload, collectionBatchS2MaxDecodedBytes)
+	return err
+}
+
+func validateCollectionInsertBatchByIDPayloadMax(payload []byte, maxDecodedBytes uint64) (int, error) {
 	if len(payload) >= 2 {
 		ver := binary.LittleEndian.Uint16(payload[0:2])
 		if ver == collectionBatchPayloadVersionBSONColumnarZstd || ver == collectionBatchPayloadVersionBSONColumnarMinLZ {
 			if len(payload) < collectionBatchS2HeaderSize {
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			rawLen := binary.LittleEndian.Uint32(payload[2:6])
 			if rawLen < 12 {
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
-			if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
-				return ErrRecordTooLarge
+			if uint64(rawLen) > collectionBatchS2MaxDecodedBytes || uint64(rawLen) > maxDecodedBytes {
+				return 0, ErrRecordTooLarge
 			}
 			body := payload[collectionBatchS2HeaderSize:]
 			var (
@@ -4585,22 +4637,22 @@ func validateCollectionInsertBatchByIDPayload(payload []byte) error {
 			)
 			if ver == collectionBatchPayloadVersionBSONColumnarMinLZ {
 				if rawLen > minlz.MaxBlockSize {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				isMLZ, decodedLen, mlzErr := minlz.IsMinLZ(body)
 				if mlzErr != nil || !isMLZ || decodedLen != int(rawLen) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				compScratch = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, int(rawLen))
 				colBody, decErr = minlz.Decode((*compScratch)[:int(rawLen)], body)
 			} else {
 				var hdr zstd.Header
 				if hdrErr := hdr.Decode(body); hdrErr != nil || (hdr.HasFCS && hdr.FrameContentSize != uint64(rawLen)) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				dec, _ := collectionBatchZstdDecPool.Get().(*zstd.Decoder)
 				if dec == nil {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				compScratch = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, int(rawLen))
 				colBody, decErr = dec.DecodeAll(body, (*compScratch)[:0])
@@ -4608,21 +4660,35 @@ func validateCollectionInsertBatchByIDPayload(payload []byte) error {
 			}
 			if decErr != nil || len(colBody) != int(rawLen) {
 				releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compScratch)
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			*compScratch = colBody
 			defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compScratch)
-			return validateCollectionInsertBatchBSONColumnar(colBody)
+			return validateCollectionInsertBatchBSONColumnarMax(colBody, maxDecodedBytes)
+		}
+		if ver == collectionBatchPayloadVersionS2 || ver == collectionBatchPayloadVersionZstd || ver == collectionBatchPayloadVersionMinLZ {
+			decodedLen, err := CollectionBatchDecodedPayloadLen(payload)
+			if err != nil {
+				return 0, err
+			}
+			if uint64(decodedLen) > maxDecodedBytes {
+				return 0, ErrRecordTooLarge
+			}
+		} else if ver == collectionBatchPayloadVersionRaw && uint64(len(payload)) > maxDecodedBytes {
+			return 0, ErrRecordTooLarge
 		}
 	}
 	raw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if scratch != nil {
 		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
 	}
-	return validateCollectionInsertBatchByIDRawPayload(raw)
+	if err := validateCollectionInsertBatchByIDRawPayload(raw); err != nil {
+		return 0, err
+	}
+	return len(raw), nil
 }
 
 func validateCollectionInsertBatchByIDRawPayload(payload []byte) error {
@@ -4669,6 +4735,19 @@ func EncodeCollectionUpdateBatchByIDPayload(collection string, docs []Collection
 // when capacity permits.
 func EncodeCollectionUpdateBatchByIDPayloadTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
 	return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
+}
+
+// EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo matches
+// EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo for canonical
+// CollectionUpdateBatchByIDV1 payloads.
+func EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
+	dst []byte,
+	collection string,
+	docs []CollectionDocument,
+	goal compresspolicy.CompressionGoal,
+	durability compresspolicy.DurabilitySensitivity,
+) ([]byte, compresspolicy.BoundedDecisionCounters, error) {
+	return EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(dst, collection, docs, goal, durability)
 }
 
 func DecodeCollectionUpdateBatchByIDPayload(payload []byte) (CollectionUpdateBatchByIDPayload, error) {

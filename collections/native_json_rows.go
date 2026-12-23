@@ -20,6 +20,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -764,6 +765,29 @@ func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commi
 		return memtable.ErrCOWCapacity
 	}
 	return t.admitStage(g, charge+docHeaders+idHeaders)
+}
+
+func (t *NativeJSONTxn) admitMemberCompressionWorkspace(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument) (func(), error) {
+	if len(docs) < 2 {
+		return nil, nil
+	}
+	n := uint64(10 + len(g.name))
+	for _, doc := range docs {
+		extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
+		if extra > ^uint64(0)-n {
+			return nil, memtable.ErrCOWCapacity
+		}
+		n += extra
+	}
+	ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), n, compresspolicy.DurabilityStrictFsync)
+	if ws == 0 {
+		return nil, nil
+	}
+	lease, err := t.core.NativeAllocator().AdmitNativeBytes(ws)
+	if err != nil {
+		return nil, err
+	}
+	return lease.Close, nil
 }
 
 // Admit aggregate staging headers before the maintained planner/callback adapter.
@@ -1798,7 +1822,35 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if err = t.admitMemberPayload(g, docs, nil); err != nil {
 		return err
 	}
-	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	var payload []byte
+	var releaseWorkspace func()
+	if compressWAL {
+		var wsErr error
+		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
+		if wsErr != nil {
+			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
+				return wsErr
+			}
+			// Optional compression workspace failed admission after the raw
+			// member was already admitted; fall back to uncompressed raw v1.
+			compressWAL = false
+		}
+	}
+	if compressWAL {
+		var counters compresspolicy.BoundedDecisionCounters
+		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		)
+		if releaseWorkspace != nil {
+			releaseWorkspace()
+		}
+		if err == nil {
+			t.db.RecordCommandWALDecision(counters)
+		}
+	} else {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
+	}
 	if err != nil {
 		return err
 	}
@@ -2041,7 +2093,35 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 	if err = t.admitMemberPayload(g, docs, nil); err != nil {
 		return nil, err
 	}
-	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	var payload []byte
+	var releaseWorkspace func()
+	if compressWAL {
+		var wsErr error
+		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
+		if wsErr != nil {
+			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
+				return nil, wsErr
+			}
+			// Optional compression workspace failed admission after the raw
+			// member was already admitted; fall back to uncompressed raw v1.
+			compressWAL = false
+		}
+	}
+	if compressWAL {
+		var counters compresspolicy.BoundedDecisionCounters
+		payload, counters, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
+			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		)
+		if releaseWorkspace != nil {
+			releaseWorkspace()
+		}
+		if err == nil {
+			t.db.RecordCommandWALDecision(counters)
+		}
+	} else {
+		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -82,14 +82,37 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		}
 		return sel, nil
 	}
+	// Select an independently profitable reclaim batch before considering
+	// optional small-generation consolidation add-ons so add-ons can never
+	// dilute a profitable batch below thresholds or stop greedy selection.
+	evalPlan := plan
+	if opts.allowZeroDeadConsolidation && !opts.Force && plan.ConsolidationCandidates > 0 {
+		hasExplicit := planHasExplicitConsolidationFlag(plan)
+		reclaimCands := make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+		for _, gen := range plan.Candidates {
+			if leafGenerationIsConsolidationCandidate(gen, hasExplicit) && !(opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible) {
+				continue
+			}
+			reclaimCands = append(reclaimCands, gen)
+		}
+		if len(reclaimCands) == 0 {
+			if plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
+				return selectLeafGenerationPackStandaloneConsolidation(ctx, plan, opts)
+			}
+			return LeafGenerationPackSelection{}, leafGenerationPackSelectionThresholdErr{
+				err: fmt.Errorf("leaf generation pack selection: standalone consolidation requires at least %d generations within limits", compactStorageFullConsolidateSmallGenStandaloneCount),
+			}
+		}
+		evalPlan.Candidates = reclaimCands
+	}
 	var (
 		sel LeafGenerationPackSelection
 		err error
 	)
 	if opts.MaxGenerations <= 0 {
-		sel, err = selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+		sel, err = selectLeafGenerationPackCandidatesGreedy(ctx, evalPlan, opts)
 	} else {
-		sel, err = selectLeafGenerationPackCandidatesBounded(ctx, plan, opts)
+		sel, err = selectLeafGenerationPackCandidatesBounded(ctx, evalPlan, opts)
 	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
 		if err != nil {
@@ -98,6 +121,9 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 			}
 			return LeafGenerationPackSelection{}, err
 		}
+		return appendStandaloneConsolidationCandidates(sel, plan, opts), nil
+	}
+	if opts.allowZeroDeadConsolidation && err == nil && plan.ConsolidationCandidates > 0 && len(sel.GenerationIDs) > 0 {
 		return appendStandaloneConsolidationCandidates(sel, plan, opts), nil
 	}
 	return sel, err
@@ -167,6 +193,11 @@ func appendStandaloneConsolidationCandidates(sel LeafGenerationPackSelection, pl
 		}
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && sel.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
 			continue
+		}
+		if !opts.Force {
+			if ok, _ := leafGenerationPackSelectionThresholdsOK(sel.BytesDead+gen.BytesDead, sel.BytesToCopy+gen.BytesToCopy, opts); !ok {
+				continue
+			}
 		}
 		appendLeafGenerationPackSelection(&sel, gen)
 		chosen[gen.GenerationID] = struct{}{}

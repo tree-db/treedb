@@ -531,11 +531,29 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		if standaloneCount < minCount {
 			standaloneCount = minCount
 		}
+		isProfitableReclaim := func(g LeafGenerationPlanGeneration) bool {
+			if g.BytesDead <= 0 {
+				return false
+			}
+			if opts.MinExpectedReclaimBytes > 0 && g.BytesDead < opts.MinExpectedReclaimBytes {
+				return false
+			}
+			if opts.MinExpectedReclaimRatioPPM > 0 && ratioPPM(g.BytesDead, g.BytesTotal) < opts.MinExpectedReclaimRatioPPM {
+				return false
+			}
+			if opts.MinReclaimPerByteCopiedPPM > 0 && ratioPPM(g.BytesDead, g.BytesToCopy) < opts.MinReclaimPerByteCopiedPPM {
+				return false
+			}
+			return true
+		}
 		var smallIdxs []int
 		for i := range plan.Generations {
 			g := plan.Generations[i]
 			if g.Eligible {
-				if g.WholeGenerationGCEligible || g.ConsolidationEligible {
+				// Keep already-profitable small generations as normal reclaim
+				// candidates (and piggyback triggers) instead of reclassifying
+				// them as consolidation candidates.
+				if g.WholeGenerationGCEligible || g.ConsolidationEligible || isProfitableReclaim(g) {
 					continue
 				}
 			} else if g.SkipReason != leafGenerationPlanSkipNoDeadBytes {
@@ -556,14 +574,14 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		for _, idx := range smallIdxs {
 			smallIDSet[plan.Generations[idx].GenerationID] = struct{}{}
 		}
-		nonSmallCandidates := 0
+		triggerCandidates := 0
 		for _, c := range plan.Candidates {
 			if _, isSmall := smallIDSet[c.GenerationID]; !isSmall {
-				nonSmallCandidates++
+				triggerCandidates++
 			}
 		}
-		shouldConsolidate := (nonSmallCandidates > 0 && len(smallIdxs) >= minCount) ||
-			(nonSmallCandidates == 0 && len(smallIdxs) >= standaloneCount)
+		shouldConsolidate := (triggerCandidates > 0 && len(smallIdxs) >= minCount) ||
+			(triggerCandidates == 0 && len(smallIdxs) >= standaloneCount)
 		if shouldConsolidate {
 			existingByID := make(map[uint64]int, len(plan.Candidates))
 			for ci := range plan.Candidates {

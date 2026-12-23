@@ -51,22 +51,26 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 	// (persisted "auto" stays ValueLogBlockAuto; explicit caller overrides win over
 	// persisted pins without mutating format.json).
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	callerBalanceProfile := opts.ValueLog.BalanceProfile != CompressionBalanceAuto
 	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
+	envBalanceProfile := applyEnvCompressionProfileOverride(&opts)
 	explicitMode := envMode || callerMode
 	explicitCodec := envCodec || callerCodec
 	explicitPolicy := envPolicy || callerPolicy
 	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	explicitBalanceProfile := envBalanceProfile || callerBalanceProfile
 	opts.ValueLogIntent.CallerMode = explicitMode
 	opts.ValueLogIntent.CallerCodec = explicitCodec
 	opts.ValueLogIntent.CallerPolicy = explicitPolicy
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	opts.ValueLogIntent.CallerBalanceProfile = explicitBalanceProfile
 	if (envMode || envCodec || envPolicy) && !envGoal {
 		opts.ValueLog.CompressionGoal = CompressionGoalAuto
 		if envMode && opts.ValueLog.Compression == ValueLogCompressionOff {
 			opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 		}
 	}
-	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || explicitBalanceProfile || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
 	}
 	if opts.ValueLog.TemplateMode != template.TemplateOff {

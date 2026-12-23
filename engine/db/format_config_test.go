@@ -328,6 +328,61 @@ func TestFormatConfig_AllowOuterLeafZSTD_RoundTripAndOmitEmpty(t *testing.T) {
 	}
 }
 
+func TestFormatConfig_CompressionProfile_RoundTripAndRejectInvalid(t *testing.T) {
+	// Default Auto omits compression_profile.
+	autoDir := t.TempDir()
+	autoCfg := formatConfigFromOptions(Options{})
+	if err := SaveFormatConfig(autoDir, autoCfg); err != nil {
+		t.Fatalf("SaveFormatConfig(auto): %v", err)
+	}
+	rawAuto, err := os.ReadFile(filepath.Join(autoDir, formatConfigFileName))
+	if err != nil {
+		t.Fatalf("ReadFile(auto): %v", err)
+	}
+	if strings.Contains(string(rawAuto), "compression_profile") {
+		t.Fatalf("expected auto format.json to omit compression_profile, got %s", rawAuto)
+	}
+
+	// Non-auto persists within SHA-256 envelope and reloads into bare Options.
+	dir := t.TempDir()
+	cfg := formatConfigFromOptions(Options{
+		ValueLog: ValueLogOptions{
+			BalanceProfile: CompressionBalanceReadHeavyFullSection,
+		},
+	})
+	if err := SaveFormatConfig(dir, cfg); err != nil {
+		t.Fatalf("SaveFormatConfig(read_heavy): %v", err)
+	}
+	loaded, ok, err := LoadFormatConfig(dir)
+	if err != nil || !ok {
+		t.Fatalf("LoadFormatConfig: ok=%t err=%v", ok, err)
+	}
+	if loaded.CompressionProfile != "read_heavy_full_section" {
+		t.Fatalf("loaded.CompressionProfile=%q, want read_heavy_full_section", loaded.CompressionProfile)
+	}
+	var bare Options
+	loaded.ApplyCompressionFormatToOptions(&bare, false, false, false, false)
+	if bare.ValueLog.BalanceProfile != CompressionBalanceReadHeavyFullSection || !bare.ValueLogIntent.PersistedBalanceProfile {
+		t.Fatalf("bare ApplyCompressionFormatToOptions=(%v, persisted=%t), want read_heavy_full_section", bare.ValueLog.BalanceProfile, bare.ValueLogIntent.PersistedBalanceProfile)
+	}
+
+	// Explicit caller BalanceProfile overrides persisted profile.
+	explicit := Options{ValueLog: ValueLogOptions{BalanceProfile: CompressionBalanceFastestPreferSpeed}}
+	loaded.ApplyCompressionFormatToOptions(&explicit, false, false, false, false)
+	if explicit.ValueLog.BalanceProfile != CompressionBalanceFastestPreferSpeed {
+		t.Fatalf("explicit BalanceProfile overridden: got %v", explicit.ValueLog.BalanceProfile)
+	}
+
+	// Invalid compression_profile in format.json is rejected on strict load.
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, formatConfigFileName), []byte(`{"version":2,"compression_profile":"bogus"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(bad): %v", err)
+	}
+	if _, _, err := LoadFormatConfig(badDir); err == nil {
+		t.Fatalf("expected LoadFormatConfig to reject bogus compression_profile")
+	}
+}
+
 func TestLeafPageBlockCodecFromOptionsWithZSTD(t *testing.T) {
 	// ZSTD is honored for block, dict, and auto modes regardless of allowOuterLeafZSTD.
 	for _, allow := range []bool{false, true} {

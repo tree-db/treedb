@@ -49,6 +49,34 @@ const (
 	CompressionGoalOff          = db.CompressionGoalOff
 )
 
+type CompressionBalanceProfile = db.CompressionBalanceProfile
+
+const (
+	CompressionBalanceAuto                       = db.CompressionBalanceAuto
+	CompressionBalanceFastestPreferSpeed         = db.CompressionBalanceFastestPreferSpeed
+	CompressionBalanceReadLatency                = db.CompressionBalanceReadLatency
+	CompressionBalanceBalancedPreferFast         = db.CompressionBalanceBalancedPreferFast
+	CompressionBalanceBalanced                   = db.CompressionBalanceBalanced
+	CompressionBalanceReadHeavyFullSection       = db.CompressionBalanceReadHeavyFullSection
+	CompressionBalanceBestCompressionBoundedSlow = db.CompressionBalanceBestCompressionBoundedSlow
+	CompressionBalanceOff                        = db.CompressionBalanceOff
+)
+
+type CompressionCalibrationMode = db.CompressionCalibrationMode
+
+const (
+	CompressionCalibrationLiveEWMA            = db.CompressionCalibrationLiveEWMA
+	CompressionCalibrationDeterministicPriors = db.CompressionCalibrationDeterministicPriors
+)
+
+type CompressionPolicyConfig = db.CompressionPolicyConfig
+
+// ParseCompressionBalanceProfile parses a canonical CompressionBalanceProfile
+// name or documented alias (case-insensitive, allowing "_" or "-" separators).
+func ParseCompressionBalanceProfile(raw string) (CompressionBalanceProfile, error) {
+	return db.ParseCompressionBalanceProfile(raw)
+}
+
 type ValueLogBlockCodec = db.ValueLogBlockCodec
 
 const (

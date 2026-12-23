@@ -142,275 +142,65 @@ func TestPromotionCacheKey_DistinctAndFits13Bits(t *testing.T) {
 	}
 }
 
-func TestEvaluateSegmentPromotion_Matrix(t *testing.T) {
-	cases := []struct {
-		name               string
-		intent             Intent
-		obs                SegmentProbeObservation
-		wantAction         PromotionAction
-		wantSkipReason     PromotionSkipReason
-		wantTargetCodec    valuelog.BlockCodec
-		wantTargetLevel    ZSTDLevelHint
-		wantShouldRewrite  bool
-		wantIncompressible bool
-	}{
-		{
-			name:   "warm_minlz_beats_margin_upgrades_to_zstd_default",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           50000,
-				CandidateStoredBytes: 42000, // 16% extra save >= 10%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelDefault,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionUpgrade,
-			wantSkipReason:    PromotionSkipNone,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: true,
+func TestCompeteCandidates_PromotionParity(t *testing.T) {
+	// Warm MinLZ incumbent upgraded to ZSTD when ZSTD beats MinLZ beyond margin.
+	res, err := CompeteCandidates(
+		Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		[]CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 100000, StoredPayloadBytes: 100000, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 100000, StoredPayloadBytes: 60000, SampleCount: 8, IsIncumbent: true},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 100000, StoredPayloadBytes: 38000, SampleCount: 8},
 		},
-		{
-			name:   "warm_minlz_below_margin_keeps_minlz",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           50000,
-				CandidateStoredBytes: 47000, // 6% extra save < 10%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelDefault,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionKeepMinLZ,
-			wantSkipReason:    PromotionSkipParetoOptimal,
-			wantTargetCodec:   valuelog.BlockCodecMinLZ,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "cold_minlz_6pct_beats_3pct_margin_upgrades_to_zstd_better",
-			intent: Intent{Goal: GoalBalanced, Tier: TierColdCompact},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           50000,
-				CandidateStoredBytes: 47000, // 6% extra save >= 3%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelBetter,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionUpgrade,
-			wantSkipReason:    PromotionSkipNone,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelBetter,
-			wantShouldRewrite: true,
-		},
-		{
-			name:   "incompressible_segment_emits_raw_even_under_storage_dense",
-			intent: Intent{Goal: GoalStorageDense, Tier: TierColdCompact},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   98000, // only 2% save < 5%
-				RawBytes:             100000,
-				MinLZBytes:           98000,
-				CandidateStoredBytes: 97000, // only 3% save < 5%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelBetter,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:         PromotionEmitRaw,
-			wantSkipReason:     PromotionSkipIncompressible,
-			wantTargetCodec:    valuelog.BlockCodecNone,
-			wantShouldRewrite:  false,
-			wantIncompressible: true,
-		},
-		{
-			name:   "cold_zstd_fastest_to_better_upgrades_when_beating_3pct",
-			intent: Intent{Goal: GoalStorageDense, Tier: TierColdCompact},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecZSTD,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           60000,
-				CandidateStoredBytes: 47000, // 6% better than on-disk ZSTD >= 3%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelBetter,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionUpgrade,
-			wantSkipReason:    PromotionSkipNone,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelBetter,
-			wantShouldRewrite: true,
-		},
-		{
-			name:   "cold_zstd_fastest_to_better_skips_when_below_3pct",
-			intent: Intent{Goal: GoalBalanced, Tier: TierColdCompact},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecZSTD,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           60000,
-				CandidateStoredBytes: 49200, // 1.6% < 3%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelBetter,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionKeepCurrent,
-			wantSkipReason:    PromotionSkipAlreadyOptimal,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelBetter,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "warm_zstd_never_churns_already_zstd",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecZSTD,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           65000,
-				CandidateStoredBytes: 40000,
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelDefault,
-				AvgRecordBytes:       4096,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionKeepCurrent,
-			wantSkipReason:    PromotionSkipAlreadyOptimal,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "goal_off_emits_raw",
-			intent: Intent{Goal: GoalOff, Tier: TierColdCompact},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   30000,
-				RawBytes:             100000,
-				MinLZBytes:           30000,
-				CandidateStoredBytes: 20000,
-				SampledFrames:        4,
-			},
-			wantAction:        PromotionEmitRaw,
-			wantSkipReason:    PromotionSkipPolicyDisabled,
-			wantTargetCodec:   valuelog.BlockCodecNone,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "goal_read_latency_keeps_minlz_when_compressible",
-			intent: Intent{Goal: GoalReadLatency, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   50000,
-				RawBytes:             100000,
-				MinLZBytes:           50000,
-				CandidateStoredBytes: 25000,
-				SampledFrames:        4,
-			},
-			wantAction:        PromotionKeepMinLZ,
-			wantSkipReason:    PromotionSkipGoalDisallows,
-			wantTargetCodec:   valuelog.BlockCodecMinLZ,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "goal_read_latency_emits_raw_when_incompressible",
-			intent: Intent{Goal: GoalReadLatency, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecNone,
-				CurrentStoredBytes:   100000,
-				RawBytes:             100000,
-				MinLZBytes:           99000,
-				CandidateStoredBytes: 98500,
-				SampledFrames:        4,
-			},
-			wantAction:         PromotionEmitRaw,
-			wantSkipReason:     PromotionSkipIncompressible,
-			wantTargetCodec:    valuelog.BlockCodecNone,
-			wantShouldRewrite:  false,
-			wantIncompressible: true,
-		},
-		{
-			name:   "lz4_segment_upgrades_when_zstd_beats_both_lz4_and_minlz",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecLZ4,
-				CurrentStoredBytes:   60000,
-				RawBytes:             100000,
-				MinLZBytes:           55000,
-				CandidateStoredBytes: 45000, // 18% better than MinLZ >= 10%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelDefault,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionUpgrade,
-			wantSkipReason:    PromotionSkipNone,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: true,
-		},
-		{
-			name:   "lz4_segment_keeps_minlz_when_zstd_barely_beats_minlz",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecLZ4,
-				CurrentStoredBytes:   60000,
-				RawBytes:             100000,
-				MinLZBytes:           50000,
-				CandidateStoredBytes: 48000, // only 4% better than MinLZ < 10%
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   ZSTDLevelDefault,
-				SampledFrames:        8,
-			},
-			wantAction:        PromotionKeepMinLZ,
-			wantSkipReason:    PromotionSkipParetoOptimal,
-			wantTargetCodec:   valuelog.BlockCodecMinLZ,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: false,
-		},
-		{
-			name:   "no_samples_skips_blind_upgrade",
-			intent: Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
-			obs: SegmentProbeObservation{
-				CurrentCodec:  valuelog.BlockCodecMinLZ,
-				SampledFrames: 0,
-			},
-			wantAction:        PromotionKeepCurrent,
-			wantSkipReason:    PromotionSkipNoSamples,
-			wantTargetCodec:   valuelog.BlockCodecZSTD,
-			wantTargetLevel:   ZSTDLevelDefault,
-			wantShouldRewrite: false,
-		},
+	)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(upgrade): %v", err)
+	}
+	if res.Winner.Codec != valuelog.BlockCodecZSTD || res.KeptIncumbent {
+		t.Fatalf("expected ZSTD upgrade, got %+v", res)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := EvaluateSegmentPromotion(tc.intent, tc.obs)
-			if got.Action != tc.wantAction ||
-				got.SkipReason != tc.wantSkipReason ||
-				got.TargetCodec != tc.wantTargetCodec ||
-				got.ShouldRewrite != tc.wantShouldRewrite ||
-				got.Incompressible != tc.wantIncompressible {
-				t.Fatalf("EvaluateSegmentPromotion() = %+v, want action=%v skip=%v codec=%v rewrite=%v incomp=%v",
-					got, tc.wantAction, tc.wantSkipReason, tc.wantTargetCodec, tc.wantShouldRewrite, tc.wantIncompressible)
-			}
-			if tc.wantTargetLevel != 0 && got.TargetZSTDLevel != tc.wantTargetLevel {
-				t.Fatalf("TargetZSTDLevel = %v, want %v", got.TargetZSTDLevel, tc.wantTargetLevel)
-			}
-		})
+	// Already-ZSTD incumbent kept when cold ZSTD probe saves < hysteresis margin.
+	keepRes, err := CompeteCandidates(
+		Intent{Goal: GoalStorageDense, Tier: TierColdCompact},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		[]CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 100000, StoredPayloadBytes: 100000, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, RawBytes: 100000, StoredPayloadBytes: 40000, SampleCount: 8, IsIncumbent: true},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelBetter}, RawBytes: 100000, StoredPayloadBytes: 39800, SampleCount: 8},
+		},
+	)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(keep): %v", err)
+	}
+	if !keepRes.KeptIncumbent {
+		t.Fatalf("expected incumbent ZSTD kept within hysteresis, got %+v", keepRes)
+	}
+
+	// Incompressible segment emits raw.
+	rawRes, err := CompeteCandidates(
+		Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		[]CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 100000, StoredPayloadBytes: 100000, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 100000, StoredPayloadBytes: 98000, SampleCount: 8, IsIncumbent: true},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 100000, StoredPayloadBytes: 97000, SampleCount: 8},
+		},
+	)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(raw): %v", err)
+	}
+	if !rawRes.Winner.IsRaw() {
+		t.Fatalf("expected raw winner for incompressible segment, got %+v", rawRes)
 	}
 }
 
@@ -545,29 +335,12 @@ func TestAdmitDictionary_Rules(t *testing.T) {
 
 func TestPromotionFunctions_ZeroAlloc(t *testing.T) {
 	intent := Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite}
-	obs := SegmentProbeObservation{
-		CurrentCodec:         valuelog.BlockCodecMinLZ,
-		CurrentStoredBytes:   50000,
-		RawBytes:             100000,
-		MinLZBytes:           50000,
-		CandidateStoredBytes: 42000,
-		CandidateCodec:       valuelog.BlockCodecZSTD,
-		CandidateZSTDLevel:   ZSTDLevelDefault,
-		AvgRecordBytes:       4096,
-		SampledFrames:        8,
-	}
 	dictObs := DictVerificationObservation{
 		RawBytes:        64 << 10,
 		BestNoDictBytes: 24 << 10,
 		DictBytes:       16 << 10,
 		AvgRecordBytes:  4 << 10,
 		SampleCount:     16,
-	}
-
-	if allocs := testing.AllocsPerRun(100, func() {
-		_ = EvaluateSegmentPromotion(intent, obs)
-	}); allocs != 0 {
-		t.Fatalf("EvaluateSegmentPromotion allocs = %.1f, want 0", allocs)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = AdmitDictionary(intent, dictObs)

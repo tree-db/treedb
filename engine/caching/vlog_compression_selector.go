@@ -2886,11 +2886,17 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec
 	if db == nil {
 		return compresspolicy.Intent{Tier: tier, Stream: stream}
 	}
+	var calibMode compresspolicy.CalibrationMode
+	if db.valueLogPolicyConfig != nil {
+		calibMode = compresspolicy.CalibrationMode(db.valueLogPolicyConfig.CalibrationMode)
+	}
 	return compresspolicy.Intent{
-		Goal:       db.valueLogCompressionGoal,
-		Tier:       tier,
-		Stream:     stream,
-		Durability: db.compressPolicyDurability(),
+		Goal:            db.valueLogCompressionGoal,
+		BalanceProfile:  db.valueLogBalanceProfile,
+		CalibrationMode: calibMode,
+		Tier:            tier,
+		Stream:          stream,
+		Durability:      db.compressPolicyDurability(),
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:             true,
 			Mode:                vlogCompressionModeToPolicy(db.valueLogCompressionMode),

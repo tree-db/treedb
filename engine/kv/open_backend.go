@@ -55,13 +55,16 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 	}
 
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	callerBalanceProfile := opts.ValueLog.BalanceProfile != CompressionBalanceAuto
 	preEnvOpts := opts
 	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
+	envBalanceProfile := applyEnvCompressionProfileOverride(&opts)
 	explicitMode := envMode || callerMode
 	explicitCodec := envCodec || callerCodec
 	explicitPolicy := envPolicy || callerPolicy
 	explicitAllowLeafZSTD := callerAllowLeafZSTD
-	if envMode || envCodec || envPolicy || envGoal {
+	explicitBalanceProfile := envBalanceProfile || callerBalanceProfile
+	if envMode || envCodec || envPolicy || envGoal || envBalanceProfile {
 		// Keep environment overrides transient on fresh DB creation: record
 		// pre-env values for format.json while letting explicit* govern runtime.
 		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
@@ -70,7 +73,8 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 	opts.ValueLogIntent.CallerCodec = explicitCodec
 	opts.ValueLogIntent.CallerPolicy = explicitPolicy
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
-	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+	opts.ValueLogIntent.CallerBalanceProfile = explicitBalanceProfile
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || explicitBalanceProfile || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
 	}
 

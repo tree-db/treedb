@@ -10047,6 +10047,13 @@ type Options struct {
 	// ValueLogCompressionGoal selects a high-level semantic compression intent:
 	// 0=auto, 1=balanced, 2=write_speed, 3=read_latency, 4=storage_dense, 5=off.
 	ValueLogCompressionGoal uint8
+	// ValueLogBalanceProfile selects a generalized semantic compression balance
+	// profile (0=auto .. 7=off). When non-auto, it takes precedence over
+	// ValueLogCompressionGoal (except explicit GoalOff / ModeOff overrides).
+	ValueLogBalanceProfile uint8
+	// ValueLogPolicyConfig optionally supplies custom policy weights,
+	// feasibility bounds, and calibration mode.
+	ValueLogPolicyConfig *backenddb.CompressionPolicyConfig
 	// ValueLogCompression selects value-log compression behavior:
 	// 0=default(unset; normalized to auto by TreeDB Open), 1=off, 2=block,
 	// 3=dict, 4=auto.
@@ -10638,6 +10645,8 @@ type DB struct {
 	valueLogRawWritevMinAvgBytes         int
 	valueLogRawWritevMinRecords          int
 	valueLogCompressionGoal              compresspolicy.CompressionGoal
+	valueLogBalanceProfile               compresspolicy.BalanceProfile
+	valueLogPolicyConfig                 *backenddb.CompressionPolicyConfig
 	valueLogCompressionMode              uint8
 	valueLogBlockCodec                   valuelog.BlockCodec
 	valueLogBlockTargetBytes             int
@@ -15008,12 +15017,34 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	if !valueLogCompressionGoal.Valid() {
 		return nil, fmt.Errorf("cachingdb: invalid value-log compression goal %d", opts.ValueLogCompressionGoal)
 	}
-	valueLogCompressionMode := normalizeVlogCompressionMode(opts.ValueLogCompression)
+	valueLogBalanceProfile := compresspolicy.BalanceProfile(opts.ValueLogBalanceProfile)
+	if !valueLogBalanceProfile.Valid() {
+		return nil, fmt.Errorf("cachingdb: invalid value-log compression balance profile %d", opts.ValueLogBalanceProfile)
+	}
+	if err := opts.ValueLogPolicyConfig.Validate(); err != nil {
+		return nil, err
+	}
+	var valueLogPolicyConfig *backenddb.CompressionPolicyConfig
+	if opts.ValueLogPolicyConfig != nil {
+		cp := *opts.ValueLogPolicyConfig
+		valueLogPolicyConfig = &cp
+	}
+	rawValueLogCompressionMode := normalizeVlogCompressionMode(opts.ValueLogCompression)
+	valueLogCompressionMode := rawValueLogCompressionMode
 	if valueLogCompressionMode == vlogCompressionDefault {
 		// ValueLogCompression=0 is "unset/default" and resolves to auto mode.
 		valueLogCompressionMode = vlogCompressionAuto
 	}
-	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
+	rawBlockCodecAuto := opts.ValueLogBlockCodec == uint8(backenddb.ValueLogBlockAuto)
+	var valueLogBlockCodec valuelog.BlockCodec
+	if rawBlockCodecAuto && valueLogCompressionMode == vlogCompressionAuto {
+		// Preserve ValueLogBlockAuto (0) across the public/kv boundary while
+		// resolving auto mode's settled Gen-1 target to ZSTD instead of the
+		// legacy Snappy fallback for explicit block mode.
+		valueLogBlockCodec = valuelog.BlockCodecZSTD
+	} else {
+		valueLogBlockCodec = normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
+	}
 	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
 	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
 	valueLogHotLeafBlockCodecMinLZ := opts.ValueLogGenerationHotLeafBlockCodecMinLZ
@@ -15024,27 +15055,38 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		policyDurability = compresspolicy.DurabilityRelaxed
 	}
 	policyDisableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
-	if valueLogCompressionGoal != compresspolicy.GoalAuto {
+	explicitOffMode := rawValueLogCompressionMode == vlogCompressionOff
+	if valueLogCompressionGoal != compresspolicy.GoalAuto || (valueLogBalanceProfile != compresspolicy.BalanceAuto && !explicitOffMode) {
+		var calibMode compresspolicy.CalibrationMode
+		if valueLogPolicyConfig != nil {
+			calibMode = compresspolicy.CalibrationMode(valueLogPolicyConfig.CalibrationMode)
+		}
 		gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:       valueLogCompressionGoal,
-			Tier:       compresspolicy.TierGen0HotValue,
-			Durability: policyDurability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
+			Goal:            valueLogCompressionGoal,
+			BalanceProfile:  valueLogBalanceProfile,
+			CalibrationMode: calibMode,
+			Tier:            compresspolicy.TierGen0HotValue,
+			Durability:      policyDurability,
+			Override:        compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:       valueLogCompressionGoal,
-			Tier:       compresspolicy.TierGen0HotLeaf,
-			Durability: policyDurability,
+			Goal:            valueLogCompressionGoal,
+			BalanceProfile:  valueLogBalanceProfile,
+			CalibrationMode: calibMode,
+			Tier:            compresspolicy.TierGen0HotLeaf,
+			Durability:      policyDurability,
 			Override: compresspolicy.ExplicitOverride{
 				AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
 				DisableGenerational: policyDisableGen,
 			},
 		}, compresspolicy.StreamObservation{})
 		gen1 := compresspolicy.Resolve(compresspolicy.Intent{
-			Goal:       valueLogCompressionGoal,
-			Tier:       compresspolicy.TierGen1WarmRewrite,
-			Durability: policyDurability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
+			Goal:            valueLogCompressionGoal,
+			BalanceProfile:  valueLogBalanceProfile,
+			CalibrationMode: calibMode,
+			Tier:            compresspolicy.TierGen1WarmRewrite,
+			Durability:      policyDurability,
+			Override:        compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
@@ -15052,10 +15094,14 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			valueLogHotLeafBlockCodecMinLZ = false
 		} else {
 			valueLogCompressionMode = vlogCompressionAuto
-			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
-				valueLogBlockCodec = gen1.Codec
-			} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
-				valueLogBlockCodec = gen0Val.Codec
+			// Keep an explicit caller BlockCodec override when configured via
+			// BalanceProfile (e.g. BlockCodec != ValueLogBlockAuto).
+			if valueLogCompressionGoal != compresspolicy.GoalAuto || rawBlockCodecAuto {
+				if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
+					valueLogBlockCodec = gen1.Codec
+				} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
+					valueLogBlockCodec = gen0Val.Codec
+				}
 			}
 			valueLogHotBlockCodecMinLZ = gen0Val.ShouldUpgradeAtGen1 &&
 				gen0Val.Codec == valuelog.BlockCodecMinLZ &&
@@ -15066,9 +15112,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	valueLogBlockTargetBytes := valuelog.NormalizeBlockTargetCompressedBytes(opts.ValueLogBlockTargetCompressedBytes)
 	valueLogAutoPolicy := normalizeVlogAutoPolicy(opts.ValueLogAutoPolicy)
 	gen0ValIntent := compresspolicy.Intent{
-		Goal:       valueLogCompressionGoal,
-		Tier:       compresspolicy.TierGen0HotValue,
-		Durability: policyDurability,
+		Goal:           valueLogCompressionGoal,
+		BalanceProfile: valueLogBalanceProfile,
+		Tier:           compresspolicy.TierGen0HotValue,
+		Durability:     policyDurability,
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:             true,
 			Mode:                vlogCompressionModeToPolicy(uint8(valueLogCompressionMode)),
@@ -15367,6 +15414,8 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRawWritevMinAvgBytes:               valueLogRawWritevMinAvgBytes,
 		valueLogRawWritevMinRecords:                valueLogRawWritevMinRecords,
 		valueLogCompressionGoal:                    valueLogCompressionGoal,
+		valueLogBalanceProfile:                     valueLogBalanceProfile,
+		valueLogPolicyConfig:                       valueLogPolicyConfig,
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
 		valueLogAllowOuterLeafZSTD:                 valueLogAllowOuterLeafZSTD,

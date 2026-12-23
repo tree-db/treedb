@@ -297,6 +297,12 @@ func validateProfileOwnedOptionEnums(opts Options) error {
 	if !compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal).Valid() {
 		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
 	}
+	if !opts.ValueLog.BalanceProfile.Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression balance profile %d", opts.ValueLog.BalanceProfile)
+	}
+	if err := opts.ValueLog.PolicyConfig.Validate(); err != nil {
+		return err
+	}
 	if _, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockSnappy); err != nil {
 		return err
 	}
@@ -585,6 +591,7 @@ func recordNonEnvValueLogFormat(preEnv Options, callerMode, callerCodec, callerP
 		}
 	}
 	intent.NonEnvAllowLeafZSTD = preEnv.ValueLog.AllowOuterLeafZSTD
+	intent.NonEnvBalanceProfile = preEnv.ValueLog.BalanceProfile
 	intent.HasNonEnvFormat = true
 	return intent
 }

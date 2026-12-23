@@ -527,11 +527,14 @@ func defaultZSTDLevelForTier(tier LifecycleTier, goal CompressionGoal) ZSTDLevel
 //     winner_codec, skip_reason, holdoff_active) with zero per-key or per-dict
 //     cardinality.
 func Resolve(intent Intent, obs StreamObservation) Decision {
-	if intent.Goal == GoalOff {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff {
 		return Decision{
 			Enabled: false,
 			Codec:   valuelog.BlockCodecNone,
 		}
+	}
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		intent.Goal = GoalForBalanceProfile(intent.BalanceProfile)
 	}
 
 	if intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) {

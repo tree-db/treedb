@@ -26,6 +26,25 @@ func (p BalanceProfile) Valid() bool {
 	return p <= BalanceOff
 }
 
+// GoalForBalanceProfile maps a semantic BalanceProfile to its corresponding
+// coarse CompressionGoal for callers that consult Resolve().
+func GoalForBalanceProfile(p BalanceProfile) CompressionGoal {
+	switch p {
+	case BalanceOff:
+		return GoalOff
+	case BalanceFastestPreferSpeed:
+		return GoalWriteSpeed
+	case BalanceReadLatency:
+		return GoalReadLatency
+	case BalanceBalancedPreferFast, BalanceBalanced, BalanceReadHeavyFullSection:
+		return GoalBalanced
+	case BalanceBestCompressionBoundedSlow:
+		return GoalStorageDense
+	default:
+		return GoalAuto
+	}
+}
+
 // Code5Bit returns the 5-bit compact wire representation of p.
 func (p BalanceProfile) Code5Bit() uint8 {
 	return uint8(p) & 0x1f

@@ -1278,7 +1278,7 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 	if db == nil {
 		return compresspolicy.Intent{Tier: tier}
 	}
-	return compresspolicyIntentFromOptions(
+	intent := compresspolicyIntentFromOptions(
 		tier,
 		db.valueLogCompressionGoal,
 		db.durability,
@@ -1288,6 +1288,11 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 		db.allowOuterLeafZSTD,
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
 	)
+	intent.BalanceProfile = compresspolicy.BalanceProfile(db.valueLogBalanceProfile)
+	if db.valueLogPolicyConfig != nil {
+		intent.CalibrationMode = compresspolicy.CalibrationMode(db.valueLogPolicyConfig.CalibrationMode)
+	}
+	return intent
 }
 
 func valueLogBlockCodecForOptionsAndTier(

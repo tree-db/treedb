@@ -403,6 +403,8 @@ type ingestParquetPlan struct {
 	declaredSchemaHash      uint64
 	canDirectDecodeDeclared bool
 	allProjectedDeclared    bool
+	canUseCompactBucket     bool
+	compactFixedRowBytes    int64
 	declaredColBound        []bool
 	hasUnboundDeclared      bool
 	unboundRequiredCol      string
@@ -872,6 +874,12 @@ func buildIngestParquetPlan(
 			}
 		}
 		plan.allProjectedDeclared = allDecl
+		if allDecl {
+			plan.canUseCompactBucket = canUseCompactIngestColumnBucket(plan.declaredCfg)
+			if plan.canUseCompactBucket {
+				plan.compactFixedRowBytes = compactBucketColumnFixedRowBytesSum(plan.declaredCfg)
+			}
+		}
 	}
 	return plan, false, nil
 }
@@ -1890,10 +1898,13 @@ type parquetFlatColumnCursor struct {
 	flbaData  []byte
 	flbaSize  int
 
-	dict      parquet.Dictionary
-	dictIdxs  []int32
-	dictStrs  []string
-	dictReady []bool
+	dict             parquet.Dictionary
+	dictIdxs         []int32
+	dictStrs         []string
+	dictReady        []bool
+	compactDictGen   uint64
+	compactDictCodes []uint32
+	compactDictReady []bool
 
 	boolRdr parquet.BooleanReader
 	boolBuf [256]bool
@@ -1966,8 +1977,14 @@ func (c *parquetFlatColumnCursor) ensurePage() (bool, error) {
 			data := p.Data()
 			if data.Kind() == encoding.Int32 {
 				c.mode = pqFlatModeDictInt32
-				if c.dict != dict || len(c.dictStrs) < dict.Len() {
+				if c.dict != dict {
 					c.dict = dict
+					c.dictStrs = nil
+					c.dictReady = nil
+					c.compactDictGen = 0
+					c.compactDictCodes = nil
+					c.compactDictReady = nil
+				} else if len(c.dictStrs) < dict.Len() {
 					c.dictStrs = nil
 					c.dictReady = nil
 				}
@@ -2624,6 +2641,29 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 					idArena = nil
 				}
 			}
+		} else if useDirectDeclared && omitJSON && w.canBulkAtomicCommit && plan.canUseCompactBucket {
+			if w.pendingDocCount() == 0 || !w.batchUseCompactBucket {
+				if err := w.ensureDocBatchModeWithCompact(ctx, true, true, true, true, true, plan.declaredSchemaHash, plan.declaredCfg); err != nil {
+					return err
+				}
+			}
+			decErr, flushErr := w.appendCompactParquetRow(ctx, plan, cursors, rowsRead, &idScratch, &convertScratch)
+			if flushErr != nil {
+				return flushErr
+			}
+			if decErr != nil {
+				if errors.Is(decErr, errParquetShortColumnPage) {
+					return handleReadErr(decErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, decErr)
+			}
 		} else if useDirectDeclared && omitJSON {
 			if w.pendingDocCount() == 0 {
 				if err := w.ensureParquetDocBatchMode(ctx, plan, true, true, true, true); err != nil {
@@ -3213,6 +3253,478 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredOnly(
 		id = w.nextGeneratedIDFromArena(idArena)
 	}
 	return id, approxBytes + int64(len(id)), nil
+}
+
+func appendCompactBucketDeclaredValue(col *compactBucketColumn, prevRows int, val columnDeclaredValue, utf8Buf *[]byte) (int64, error) {
+	if !val.Present {
+		extra := appendCompactBucketColFlag(col, prevRows, compactFlagMissing)
+		appendCompactBucketColZero(col)
+		return extra, nil
+	}
+	if val.Null {
+		extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+		appendCompactBucketColZero(col)
+		return extra, nil
+	}
+	var extra int64
+	switch col.spec.ValueType {
+	case ColumnStoreValueInt64:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.i64 = append(col.i64, val.Int64)
+	case ColumnStoreValueInt32:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.i32 = append(col.i32, val.Int32)
+	case ColumnStoreValueInt16:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.i16 = append(col.i16, val.Int16)
+	case ColumnStoreValueInt8:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.i8 = append(col.i8, val.Int8)
+	case ColumnStoreValueUint64:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.u64 = append(col.u64, val.Uint64)
+	case ColumnStoreValueUint32:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.u32 = append(col.u32, val.Uint32)
+	case ColumnStoreValueUint16:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.u16 = append(col.u16, val.Uint16)
+	case ColumnStoreValueUint8:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.u8 = append(col.u8, val.Uint8)
+	case ColumnStoreValueDouble:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.f64 = append(col.f64, val.Double)
+	case ColumnStoreValueFloat32:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.f32 = append(col.f32, val.Float32)
+	case ColumnStoreValueBool:
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.bools = append(col.bools, val.Bool)
+	case ColumnStoreValueString:
+		raw := []byte(val.String)
+		if !utf8.Valid(raw) {
+			raw, *utf8Buf = normalizeIngestTSVUTF8Bytes(*utf8Buf, raw)
+		}
+		code, isNew, err := col.strDict.intern(raw)
+		if err != nil {
+			return 0, err
+		}
+		if isNew {
+			extra += int64(len(raw)) + 20
+		}
+		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+		col.codes = append(col.codes, code)
+	default:
+		return 0, fmt.Errorf("collections: unsupported compact parquet column type %s", col.spec.ValueType)
+	}
+	return extra, nil
+}
+
+func (c *parquetFlatColumnCursor) resolveCompactDictCode(idx int32, col *compactBucketColumn, bucketGen uint64, utf8Buf *[]byte) (uint32, int64, error) {
+	dictLen := c.dict.Len()
+	if idx < 0 || int(idx) >= dictLen {
+		return 0, 0, errParquetShortColumnPage
+	}
+	if len(c.compactDictReady) < dictLen {
+		c.compactDictCodes = make([]uint32, dictLen)
+		c.compactDictReady = make([]bool, dictLen)
+		c.compactDictGen = bucketGen
+	} else if c.compactDictGen != bucketGen {
+		clear(c.compactDictReady)
+		c.compactDictGen = bucketGen
+	}
+	if c.compactDictReady[idx] {
+		return c.compactDictCodes[idx], 0, nil
+	}
+	raw := c.dict.Index(idx).ByteArray()
+	norm := raw
+	if len(raw) > 0 && !utf8.Valid(raw) {
+		norm, *utf8Buf = normalizeIngestTSVUTF8Bytes(*utf8Buf, raw)
+	}
+	code, isNew, err := col.strDict.intern(norm)
+	if err != nil {
+		return 0, 0, err
+	}
+	var extra int64
+	if isNew {
+		extra = int64(len(norm)) + 20
+	}
+	c.compactDictCodes[idx] = code
+	c.compactDictReady[idx] = true
+	return code, extra, nil
+}
+
+// decodeIntoCompactBucketCol decodes the current row from c directly into a
+// pointer-free column-major slice inside compactBucketColumn without allocating
+// row-major columnDeclaredValue slabs or boxing parquet.Value on common types.
+func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
+	rowNum int64,
+	col *compactBucketColumn,
+	bucketGen uint64,
+	prevRows int,
+	scratch *[]byte,
+	utf8Buf *[]byte,
+) (int64, error) {
+	n := c.node
+	spec := col.spec
+	if c.mode != pqFlatModeValues {
+		if c.defLevels != nil && c.defLevels[c.pagePos] < c.maxDef {
+			c.consumedRow = rowNum
+			c.pagePos++
+			if !spec.Nullable {
+				return 0, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+			appendCompactBucketColZero(col)
+			return extra, nil
+		}
+		if n.logical == pqLogNull {
+			if err := c.skipRow(rowNum); err != nil {
+				return 0, err
+			}
+			if !spec.Nullable {
+				return 0, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+			appendCompactBucketColZero(col)
+			return extra, nil
+		}
+		switch spec.ValueType {
+		case ColumnStoreValueInt64:
+			if c.mode == pqFlatModeInt64 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int64s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int64s[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.i64 = append(col.i64, v)
+				return extra, nil
+			}
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := int64(c.int32s[c.nonNullIx])
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.i64 = append(col.i64, v)
+				return extra, nil
+			}
+		case ColumnStoreValueInt32:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.i32 = append(col.i32, v)
+				return extra, nil
+			}
+		case ColumnStoreValueUint64:
+			if c.mode == pqFlatModeInt64 && n.logical == pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int64s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := uint64(c.int64s[c.nonNullIx])
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.u64 = append(col.u64, v)
+				return extra, nil
+			}
+		case ColumnStoreValueDouble:
+			if c.mode == pqFlatModeDouble && n.logical == pqLogNone {
+				if c.nonNullIx >= len(c.doubles) {
+					return 0, errParquetShortColumnPage
+				}
+				f := c.doubles[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					if spec.Nullable {
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+						appendCompactBucketColZero(col)
+						return extra, nil
+					}
+					return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
+				}
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.f64 = append(col.f64, f)
+				return extra, nil
+			}
+		case ColumnStoreValueFloat32:
+			if c.mode == pqFlatModeFloat && n.logical == pqLogNone {
+				if c.nonNullIx >= len(c.floats) {
+					return 0, errParquetShortColumnPage
+				}
+				f := c.floats[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					if spec.Nullable {
+						extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+						appendCompactBucketColZero(col)
+						return extra, nil
+					}
+					return 0, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, spec.ValueType)
+				}
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.f32 = append(col.f32, f)
+				return extra, nil
+			}
+		case ColumnStoreValueBool:
+			if c.mode == pqFlatModeBool {
+				if err := c.ensureBoolBuf(); err != nil {
+					return 0, err
+				}
+				b := c.boolBuf[c.boolOff]
+				c.boolOff++
+				c.pagePos++
+				c.consumedRow = rowNum
+				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+				col.bools = append(col.bools, b)
+				return extra, nil
+			}
+		case ColumnStoreValueString:
+			if n.logical == pqLogString || n.logical == pqLogJSON {
+				if c.mode == pqFlatModeDictInt32 {
+					if c.nonNullIx >= len(c.dictIdxs) {
+						return 0, errParquetShortColumnPage
+					}
+					idx := c.dictIdxs[c.nonNullIx]
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					code, dictExtra, err := c.resolveCompactDictCode(idx, col, bucketGen, utf8Buf)
+					if err != nil {
+						return 0, err
+					}
+					extra := dictExtra + appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.codes = append(col.codes, code)
+					return extra, nil
+				}
+				if c.mode == pqFlatModeByteArray {
+					if c.nonNullIx+1 >= len(c.baOffsets) {
+						return 0, errParquetShortColumnPage
+					}
+					start := c.baOffsets[c.nonNullIx]
+					end := c.baOffsets[c.nonNullIx+1]
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					if start > end || int(end) > len(c.baData) {
+						return 0, errParquetShortColumnPage
+					}
+					raw := c.baData[start:end]
+					norm := raw
+					if len(raw) > 0 && !utf8.Valid(raw) {
+						norm, *utf8Buf = normalizeIngestTSVUTF8Bytes(*utf8Buf, raw)
+					}
+					code, isNew, err := col.strDict.intern(norm)
+					if err != nil {
+						return 0, err
+					}
+					var extra int64
+					if isNew {
+						extra += int64(len(norm)) + 20
+					}
+					extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.codes = append(col.codes, code)
+					return extra, nil
+				}
+			}
+		}
+	}
+
+	v, isNull, err := c.readParquetValue(rowNum)
+	if err != nil {
+		return 0, err
+	}
+	if isNull {
+		if !spec.Nullable {
+			return 0, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		extra := appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+		appendCompactBucketColZero(col)
+		return extra, nil
+	}
+	val, err := decodeParquetLeafToDeclaredValue(n, v, spec, nil, scratch)
+	if err != nil {
+		return 0, err
+	}
+	return appendCompactBucketDeclaredValue(col, prevRows, val, utf8Buf)
+}
+
+func (w *ingestWorkerState) decodeParquetFlatAllDeclaredIntoCompactBucket(
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	b *compactSortBucket,
+	bucketGen uint64,
+	idScratch *[]byte,
+	convertScratch *[]byte,
+) (int64, error) {
+	prevRows := b.rows
+	prevIDArenaLen := len(b.idArena)
+	rolledBack := false
+	rollback := func() {
+		if !rolledBack {
+			rolledBack = true
+			compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+		}
+	}
+
+	var extraBytes int64
+	if plan.hasUnboundDeclared {
+		if plan.unboundRequiredCol != "" {
+			rollback()
+			return 0, fmt.Errorf("column %q is NOT NULL", plan.unboundRequiredCol)
+		}
+		for colIdx := range plan.declaredCfg.Columns {
+			if !plan.declaredColBound[colIdx] {
+				col := &b.cols[colIdx]
+				extraBytes += appendCompactBucketColFlag(col, prevRows, compactFlagMissing)
+				appendCompactBucketColZero(col)
+			}
+		}
+	}
+
+	var explicitID []byte
+	for ti, node := range plan.topNodes {
+		colIdx := node.declaredColIdx
+		col := &b.cols[colIdx]
+		if ti == plan.idTopIdx {
+			// Always derive storage _id from the source Parquet value before
+			// declared-column type coercion so distinct source IDs (e.g. string
+			// "001" vs "1" with declared int64 _id) never collide.
+			v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+			if err != nil {
+				rollback()
+				return 0, err
+			}
+			if isNull {
+				if !col.spec.Nullable {
+					rollback()
+					return 0, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+				}
+				extraBytes += appendCompactBucketColFlag(col, prevRows, compactFlagNull)
+				appendCompactBucketColZero(col)
+				continue
+			}
+			idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+			if len(idBytes) > 0 {
+				*idScratch = idBytes
+				explicitID = idBytes
+			}
+			val, err := decodeParquetLeafToDeclaredValue(node, v, col.spec, nil, convertScratch)
+			if err != nil {
+				rollback()
+				return 0, err
+			}
+			extra, err := appendCompactBucketDeclaredValue(col, prevRows, val, &w.tsvUTF8Buf)
+			if err != nil {
+				rollback()
+				return 0, err
+			}
+			extraBytes += extra
+			continue
+		}
+		extra, err := cursors[node.slotIdx].decodeIntoCompactBucketCol(rowNum, col, bucketGen, prevRows, convertScratch, &w.tsvUTF8Buf)
+		if err != nil {
+			rollback()
+			return 0, err
+		}
+		extraBytes += extra
+	}
+
+	var genIDBuf [40]byte
+	idSlice := explicitID
+	if len(idSlice) == 0 {
+		w.seq++
+		var raw [20]byte
+		copy(raw[0:8], w.runPrefix[:])
+		binary.BigEndian.PutUint32(raw[8:12], w.workerID)
+		binary.BigEndian.PutUint64(raw[12:20], w.seq)
+		hex.Encode(genIDBuf[:], raw[:])
+		idSlice = genIDBuf[:]
+	}
+	if uint64(len(b.idArena))+uint64(len(idSlice)) > math.MaxUint32 {
+		rollback()
+		return 0, errors.New("collections: compact ingest ID arena exceeds uint32 offset capacity")
+	}
+	if prevRows > 0 && w.batchCompactPresorted {
+		if bytes.Compare(b.idAt(prevRows-1), idSlice) > 0 {
+			w.batchCompactPresorted = false
+		}
+	}
+	b.idArena = append(b.idArena, idSlice...)
+	b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+	b.rows = prevRows + 1
+
+	delta := plan.compactFixedRowBytes + int64(len(idSlice)) + 4 + extraBytes
+	b.approxBytes += delta
+	return delta, nil
+}
+
+func (w *ingestWorkerState) appendCompactParquetRow(
+	ctx context.Context,
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	idScratch *[]byte,
+	convertScratch *[]byte,
+) (decErr error, flushErr error) {
+	if w.batchCompactBucket == nil || w.batchCompactBucketSchema != plan.declaredSchemaHash {
+		rowHint := w.opts.BatchSize
+		if rowHint <= 0 || rowHint > 4096 {
+			rowHint = 4096
+		}
+		w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+		w.batchCompactBucketSchema = plan.declaredSchemaHash
+		w.batchCompactBucketGen++
+		w.batchCompactPresorted = true
+	}
+	b := w.batchCompactBucket
+	wasEmpty := b.rows == 0
+	if wasEmpty {
+		w.batchCompactPresorted = true
+	}
+	prevSeq := w.seq
+	delta, err := w.decodeParquetFlatAllDeclaredIntoCompactBucket(plan, cursors, rowNum, b, w.batchCompactBucketGen, idScratch, convertScratch)
+	if err != nil {
+		w.seq = prevSeq
+		return err, nil
+	}
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if wasEmpty {
+			if acqErr := w.budget.acquire(ctx, delta); acqErr != nil {
+				return nil, acqErr
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
+	w.batchBytes += delta
+	if needFlush || b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+		return nil, w.flush(ctx)
+	}
+	return nil, nil
 }
 
 func markNullGroupDeclaredLeaves(n *parquetNode, declaredVals []columnDeclaredValue, cols []ColumnStoreColumn) error {

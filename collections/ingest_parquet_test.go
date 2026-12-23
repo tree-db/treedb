@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 )
 
@@ -4243,5 +4245,252 @@ func TestIngestFiles_ParquetRowSchemaEpochIntCoercion(t *testing.T) {
 		Workers: 1,
 	}); err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Fatalf("out-of-range IngestFiles err = %v, want out of range", err)
+	}
+}
+
+func TestIngestFiles_ParquetFlatColumnarDirectSkipsDeclaredSlabs(t *testing.T) {
+	type flatRow struct {
+		ID        string  `parquet:"_id"`
+		I64       int64   `parquet:"i64"`
+		I32       int32   `parquet:"i32"`
+		U64       uint64  `parquet:"u64"`
+		F64       float64 `parquet:"f64"`
+		F32       float32 `parquet:"f32"`
+		Flag      bool    `parquet:"flag"`
+		Name      string  `parquet:"name"`
+		Cat       string  `parquet:"cat,dict"`
+		OptI64    *int64  `parquet:"opt_i64,optional"`
+		OptStr    *string `parquet:"opt_str,optional"`
+		EventTime int64   `parquet:"event_time,timestamp(millisecond)"`
+	}
+
+	optNum := func(v int64) *int64 { return &v }
+	optStr := func(v string) *string { return &v }
+	cats := []string{"alpha", "beta", "gamma"}
+
+	rows := make([]flatRow, 0, 16)
+	// First two rows exercise explicit _id derivation BEFORE int64 coercion:
+	// "001" and "1" must remain distinct storage IDs.
+	rows = append(rows,
+		flatRow{ID: "001", I64: 10, I32: -1, U64: 100, F64: 1.5, F32: 0.5, Flag: true, Name: "zero-zero-one", Cat: "alpha", OptI64: optNum(7), OptStr: optStr("present"), EventTime: 1374019200000},
+		flatRow{ID: "1", I64: 11, I32: 1, U64: 101, F64: 2.5, F32: 1.5, Flag: false, Name: "one", Cat: "beta", OptI64: nil, OptStr: nil, EventTime: 1374067845000},
+	)
+	for i := 2; i < 16; i++ {
+		var oi *int64
+		var os *string
+		if i%2 == 0 {
+			oi = optNum(int64(i * 100))
+			os = optStr(fmt.Sprintf("opt-%d", i))
+		}
+		rows = append(rows, flatRow{
+			ID:        fmt.Sprintf("%d", i),
+			I64:       int64(1000 + i),
+			I32:       int32(i - 5),
+			U64:       uint64(2000 + i),
+			F64:       float64(i) + 0.25,
+			F32:       float32(i) + 0.5,
+			Flag:      i%3 == 0,
+			Name:      fmt.Sprintf("row-%d", i),
+			Cat:       cats[i%len(cats)],
+			OptI64:    oi,
+			OptStr:    os,
+			EventTime: 1374019200000 + int64(i)*3600000,
+		})
+	}
+
+	pqPath := filepath.Join(t.TempDir(), "flat_direct.parquet")
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("write parquet: %v", err)
+	}
+
+	makeCols := func() []ColumnStoreColumn {
+		return []ColumnStoreColumn{
+			{Name: "_id", Path: "_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i64", Path: "i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "i32", Path: "i32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f64", Path: "f64", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+			{Name: "f32", Path: "f32", ValueType: ColumnStoreValueFloat32, Owner: TypedStorageOwnerColumnPart},
+			{Name: "flag", Path: "flag", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
+			{Name: "name", Path: "name", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+			{Name: "cat", Path: "cat", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_i64", Path: "opt_i64", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "opt_str", Path: "opt_str", ValueType: ColumnStoreValueString, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "event_time", Path: "event_time", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+		}
+	}
+
+	openDurableCol := func(name string, omitPK bool) (*Collection, func()) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog(%s): %v", name, err)
+		}
+		if !d.CommandWALEnabled() || d.DurabilityMode() != backenddb.DurabilityDurable {
+			_ = cleanupDB()
+			t.Fatalf("expected durable CommandWAL backend for %s", name)
+		}
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat:      DocumentFormatJSON,
+			Columns:             makeCols(),
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: omitPK,
+		})
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("NewColumnCollectionOptions(%s): %v", name, err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
+			_ = cleanupDB()
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			_ = cleanupDB()
+			t.Fatalf("OpenCollection(%s): %v", name, err)
+		}
+		return col, func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupDB()
+		}
+	}
+
+	colNames := []string{"_id", "i64", "i32", "u64", "f64", "f32", "flag", "name", "cat", "opt_i64", "opt_str", "event_time"}
+	readAllRows := func(col *Collection) []map[string]any {
+		var out []map[string]any
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), colNames, ColumnarBatchScanOptions{
+			Workers:       1,
+			IncludeDocIDs: true,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				if batch.Visible != nil && !batch.Visible[r] {
+					continue
+				}
+				m := make(map[string]any, len(colNames)+1)
+				if r < len(batch.DocIDs) {
+					m["_doc_id"] = string(batch.DocIDs[r])
+				}
+				for ci := range batch.Columns {
+					cs := &batch.Columns[ci]
+					if cs.Missing != nil && cs.Missing[r] {
+						m[cs.Name] = "<missing>"
+						continue
+					}
+					if cs.Valid != nil && !cs.Valid[r] {
+						m[cs.Name] = nil
+						continue
+					}
+					switch cs.Kind {
+					case ProjectedColumnInt64:
+						m[cs.Name] = cs.Int64s[r]
+					case ProjectedColumnFloat64:
+						m[cs.Name] = cs.Float64s[r]
+					case ProjectedColumnBool:
+						m[cs.Name] = cs.Bools[r]
+					case ProjectedColumnString:
+						switch {
+						case cs.Strings != nil:
+							m[cs.Name] = cs.Strings[r]
+						case cs.Dict != nil && cs.DictCodes != nil:
+							m[cs.Name] = cs.Dict[cs.DictCodes[r]]
+						case cs.DictBytes != nil && cs.DictCodes != nil:
+							m[cs.Name] = string(cs.DictBytes[cs.DictCodes[r]])
+						default:
+							m[cs.Name] = ""
+						}
+					}
+				}
+				out = append(out, m)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i]["name"].(string) < out[j]["name"].(string)
+		})
+		return out
+	}
+
+	directCol, cleanupDirect := openDurableCol("flat_direct", true)
+	defer cleanupDirect()
+	if !directCol.canBulkAtomicCommitIngestColumnBatch(directCol.currentMeta()) {
+		t.Fatal("expected directCol to be eligible for bulk atomic commit")
+	}
+
+	ingestTestDeclaredSlabAcquires.Store(0)
+	// BatchSize=5 forces multiple flushes and exercises compactDictGen rotation
+	// across batches while decoding the same dictionary-encoded Parquet page.
+	directRes, err := directCol.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		Workers:   1,
+		BatchSize: 5,
+	})
+	if err != nil {
+		t.Fatalf("direct IngestFiles: %v", err)
+	}
+	if directRes.RowsInserted != int64(len(rows)) {
+		t.Fatalf("direct RowsInserted=%d want %d", directRes.RowsInserted, len(rows))
+	}
+	if got := ingestTestDeclaredSlabAcquires.Load(); got != 0 {
+		t.Fatalf("direct columnar Parquet ingest called acquireColumnDeclaredValueSlab %d times, want 0", got)
+	}
+
+	fallbackCol, cleanupFallback := openDurableCol("flat_fallback", false)
+	defer cleanupFallback()
+	ingestTestDeclaredSlabAcquires.Store(0)
+	fallbackRes, err := fallbackCol.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		Workers:   1,
+		BatchSize: 5,
+	})
+	if err != nil {
+		t.Fatalf("fallback IngestFiles: %v", err)
+	}
+	if fallbackRes.RowsInserted != int64(len(rows)) {
+		t.Fatalf("fallback RowsInserted=%d want %d", fallbackRes.RowsInserted, len(rows))
+	}
+	if got := ingestTestDeclaredSlabAcquires.Load(); got == 0 {
+		t.Fatalf("expected fallback row-major Parquet ingest to acquire declared value slabs, got 0")
+	}
+
+	gotDirect := readAllRows(directCol)
+	gotFallback := readAllRows(fallbackCol)
+	if len(gotDirect) != len(rows) || len(gotFallback) != len(rows) {
+		t.Fatalf("row counts direct=%d fallback=%d want=%d", len(gotDirect), len(gotFallback), len(rows))
+	}
+	directJSON, _ := json.Marshal(gotDirect)
+	fallbackJSON, _ := json.Marshal(gotFallback)
+	if string(directJSON) != string(fallbackJSON) {
+		t.Fatalf("direct vs fallback row mismatch:\ndirect:   %s\nfallback: %s", directJSON, fallbackJSON)
+	}
+	// Spot-check timestamp decoding and explicit _id preservation ("001" vs "1").
+	seenDocIDs := make(map[string]bool, 2)
+	for _, m := range gotDirect {
+		if m["name"] == "zero-zero-one" {
+			seenDocIDs["001"] = true
+			if got := m["event_time"]; got != "2013-07-17T00:00:00Z" {
+				t.Fatalf("event_time=%v want %q", got, "2013-07-17T00:00:00Z")
+			}
+			if got := m["_doc_id"]; got != "001" {
+				t.Fatalf("zero-zero-one _doc_id=%v want %q", got, "001")
+			}
+		}
+		if m["name"] == "one" {
+			seenDocIDs["1"] = true
+			if got := m["_doc_id"]; got != "1" {
+				t.Fatalf("one _doc_id=%v want %q", got, "1")
+			}
+		}
+	}
+	if !seenDocIDs["001"] || !seenDocIDs["1"] {
+		t.Fatalf("missing distinct explicit _id rows: seen=%v", seenDocIDs)
 	}
 }

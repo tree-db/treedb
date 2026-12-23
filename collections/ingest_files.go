@@ -1550,6 +1550,7 @@ type ingestWorkerState struct {
 	batchDeclaredSlabOff     int
 	batchCompactBucket       *compactSortBucket
 	batchCompactBucketSchema uint64
+	batchCompactBucketGen    uint64
 	batchCompactPresorted    bool
 	compactBatchScratch      compactBucketBatchScratch
 	declaredInterner         *columnDeclaredStringInterner
@@ -1628,6 +1629,10 @@ func (w *ingestWorkerState) getDeclaredStringInterner() *columnDeclaredStringInt
 	return w.declaredInterner
 }
 
+// ingestTestDeclaredSlabAcquires counts acquireColumnDeclaredValueSlab calls
+// made through ingestWorkerState.allocDeclaredValues for regression tests.
+var ingestTestDeclaredSlabAcquires atomic.Int64
+
 func (w *ingestWorkerState) allocDeclaredValues(numCols int) []columnDeclaredValue {
 	if numCols <= 0 {
 		return nil
@@ -1649,6 +1654,7 @@ func (w *ingestWorkerState) allocDeclaredValues(numCols int) []columnDeclaredVal
 		if slabElems < numCols {
 			slabElems = numCols
 		}
+		ingestTestDeclaredSlabAcquires.Add(1)
 		slab := acquireColumnDeclaredValueSlab(slabElems)
 		w.batchDeclaredSlabs = append(w.batchDeclaredSlabs, slab)
 		w.batchDeclaredSlabCur = slab

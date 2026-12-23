@@ -306,6 +306,7 @@ type columnBlockCachedDict struct {
 	allASCII      bool
 	sorted        bool
 	validUTF8     atomic.Int32             // 0=unknown, 1=valid, 2=invalid
+	cacheRejected atomic.Bool              // true when an enabled cache rejected/skipped admission
 	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
 	xxh3Hashes    atomic.Pointer[[]uint64] // lazy, immutable once stored; len == count(), xxh3.Hash per entry
 }
@@ -3240,14 +3241,46 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 	return lens
 }
 
+// isDictResidentCompact reports whether d is currently resident in c under any
+// dictionary mode for (compactPart, colID) without modifying LRU state or
+// triggering evictions.
+func (c *columnBlockCache) isDictResidentCompact(
+	compactPart columnBlockCompactPartKey,
+	colID uint32,
+	d *columnBlockCachedDict,
+) bool {
+	if !c.enabled() || d == nil {
+		return false
+	}
+	baseKey := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindDict,
+	}
+	for _, mode := range columnBlockDictRuneLensSearchModes {
+		k := baseKey
+		k.dictMode = mode
+		shard := &c.shards[c.shardIndexCompact(k)]
+		shard.mu.Lock()
+		idx, exists := shard.entries[k]
+		hit := exists && shard.payloads[idx].dict == d
+		shard.mu.Unlock()
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
 // getOrBuildDictXXH3HashesCompact returns the cached pointer-free []uint64
 // per-code XXH3-64 hash table for a flat dictionary (empty string hashes to
 // xxh3.Hash(nil) = 0x2d06800538d394c2). Repeated hot calls take a single
 // lock-free atomic pointer load (0 allocs). On first build, the exact byte
 // weight (8 * len(hashes)) is reserved from the cache budget and added to the
-// dictionary's cache slot before publication; if the budget cannot accommodate
-// the table (or the dict was concurrently evicted), the computed slice is
-// returned without attaching unaccounted bytes to the cache.
+// dictionary's cache slot before publication. When the cache is enabled and d
+// is rejected or no longer resident (or the hash table exceeds maxBytes), nil
+// is returned immediately without allocating, hashing the full dictionary, or
+// evicting hot cache entries so callers hash only surviving codes on demand.
 func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 	compactPart columnBlockCompactPartKey,
 	colID uint32,
@@ -3259,11 +3292,18 @@ func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 	if p := d.xxh3Hashes.Load(); p != nil {
 		return *p
 	}
-	hashes := d.computeXXH3Hashes()
-	if len(hashes) == 0 {
+	if d.cacheRejected.Load() {
+		return nil
+	}
+	n := d.count()
+	if n <= 0 {
 		return nil
 	}
 	if !c.enabled() {
+		hashes := d.computeXXH3Hashes()
+		if len(hashes) == 0 {
+			return nil
+		}
 		if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
 			return hashes
 		}
@@ -3272,9 +3312,16 @@ func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 		}
 		return hashes
 	}
-	extraBytes := int64(len(hashes)) * 8
+	extraBytes := int64(n) * 8
 	if extraBytes <= 0 || extraBytes > c.maxBytes {
-		return hashes
+		return nil
+	}
+	if !c.isDictResidentCompact(compactPart, colID, d) {
+		return nil
+	}
+	hashes := d.computeXXH3Hashes()
+	if len(hashes) == 0 {
+		return nil
 	}
 	baseKey := columnBlockCompactKey{
 		part:     compactPart,

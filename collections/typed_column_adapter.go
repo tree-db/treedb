@@ -11097,6 +11097,8 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 					// dictArena/dictOffsets bytes are not double-counted in
 					// UsedBytes or colDictState.
 					cache.deleteDictModeCompact(compactPart, colID, columnBlockDictModeValuesByCode)
+				} else {
+					upgraded.cacheRejected.Store(true)
 				}
 				colMut := parsed.part.columnMutPtrByIndex(i)
 				colMut.Definition.Cardinality = partColumn.Definition.Cardinality
@@ -11245,7 +11247,9 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		}
 		cached := newColumnBlockCachedDictFromFlatWithState(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, knownSorted, valuesByCode, fwd, rev)
-		cache.putDictCompact(compactPart, colID, mask, cached)
+		if !cache.putDictCompact(compactPart, colID, mask, cached) {
+			cached.cacheRejected.Store(true)
+		}
 		colMut := parsed.part.columnMutPtrByIndex(i)
 		colMut.Definition.Cardinality = partColumn.Definition.Cardinality
 		colMut.cachedProjectedDict = cached
@@ -11864,7 +11868,7 @@ func populateProjectedDictSlicesWithOptions(
 		} else {
 			validUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
-		if populateDictHashes {
+		if populateDictHashes && !col.cachedProjectedDict.cacheRejected.Load() {
 			dictHashes = col.cachedProjectedDict.getOrBuildXXH3HashesUncached()
 		}
 		if skipStringDict && skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
@@ -14073,7 +14077,7 @@ func attachProjectedColumnDictForZeroCopy(
 		} else {
 			dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
-		if scratch.populateDictHashes {
+		if scratch.populateDictHashes && !col.cachedProjectedDict.cacheRejected.Load() {
 			dst.DictHashes = cache.getOrBuildDictXXH3HashesCompact(compactPart, cachedColID, col.cachedProjectedDict)
 		}
 		if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
@@ -14786,7 +14790,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					} else {
 						dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 					}
-					if scratch.populateDictHashes {
+					if scratch.populateDictHashes && !col.cachedProjectedDict.cacheRejected.Load() {
 						dst.DictHashes = cache.getOrBuildDictXXH3HashesCompact(compactPart, cachedColID, col.cachedProjectedDict)
 					}
 					if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {

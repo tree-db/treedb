@@ -6579,6 +6579,7 @@ func (c *Collection) ensureWriteDomainLocked(domain *collectionWriteDomain) (*co
 var (
 	physicalRootRewriteTestHook               atomic.Pointer[func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool]
 	flushBufferedNoIndexBeforePublishTestHook atomic.Pointer[func()]
+	flushBufferedIndexedBeforePublishTestHook atomic.Pointer[func()]
 	afterPublishBeforeCommitSeqTestHook       atomic.Pointer[func()]
 )
 
@@ -6872,8 +6873,29 @@ func (c *Collection) flushBufferedWritesLockedWithRawPublishState(domain *collec
 }
 
 func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, rawPublishLocked bool) error {
+	if domain == nil || domain.count == 0 || domain.table == nil {
+		return nil
+	}
+	if domain.catalog == nil {
+		return errCollectionNotFound
+	}
+	if c == nil || c.db == nil {
+		return errCollectionDBNil
+	}
+	var heldPin *backenddb.Snapshot
+	defer func() {
+		if heldPin != nil {
+			_ = heldPin.Close()
+		}
+	}()
 	for attempt := 0; ; attempt++ {
-		retryable, err := c.flushBufferedNoIndexOnceLocked(domain, rawPublishLocked)
+		if heldPin == nil {
+			heldPin = c.db.AcquireSnapshot()
+			if heldPin == nil {
+				return backenddb.ErrClosed
+			}
+		}
+		retryable, err := c.flushBufferedNoIndexOnceLocked(domain, rawPublishLocked, heldPin)
 		if err == nil {
 			return nil
 		}
@@ -6892,7 +6914,15 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 		prevCommitSeq := domain.baseCommitSeq
 		prevPrimaryRoot := domain.primaryRoot
 		prevTemplateRoot := domain.templateRoot
-		if _, revalErr := c.revalidateBufferedWriteDomainLocked(domain); revalErr != nil {
+		// Keep heldPin live while acquiring and validating the replacement
+		// snapshot so a retired root page ID cannot be reused before rewrite
+		// certification runs, then hold the replacement pin through publish.
+		nextPin := c.db.AcquireSnapshot()
+		if nextPin == nil {
+			return err
+		}
+		if _, revalErr := c.revalidateBufferedWriteDomainAtSnapshotLocked(domain, nextPin); revalErr != nil {
+			_ = nextPin.Close()
 			return err
 		}
 		var curPager *pager.Pager
@@ -6904,12 +6934,15 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 			domain.baseCommitSeq == prevCommitSeq &&
 			domain.primaryRoot == prevPrimaryRoot &&
 			domain.templateRoot == prevTemplateRoot {
+			_ = nextPin.Close()
 			return err
 		}
+		_ = heldPin.Close()
+		heldPin = nextPin
 	}
 }
 
-func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomain, rawPublishLocked bool) (bool, error) {
+func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomain, rawPublishLocked bool, pin *backenddb.Snapshot) (bool, error) {
 	if domain == nil || domain.count == 0 || domain.table == nil {
 		return false, nil
 	}
@@ -6919,13 +6952,12 @@ func (c *Collection) flushBufferedNoIndexOnceLocked(domain *collectionWriteDomai
 	if c == nil || c.db == nil {
 		return false, errCollectionDBNil
 	}
-	pin := c.db.AcquireSnapshot()
 	if pin == nil {
 		return false, backenddb.ErrClosed
 	}
-	// Keep the base snapshot pinned through publish so page reuse cannot invalidate
-	// base roots before stale-root validation rejects concurrent modifications.
-	defer func() { _ = pin.Close() }()
+	// Caller keeps pin open through publish (and across retry revalidation if
+	// publish fails) so page reuse cannot invalidate base roots before
+	// stale-root validation or physical-rewrite certification runs.
 	// Revalidate directly on the pinned snapshot so a certified physical-only
 	// root rewrite (or pager swap) cannot open a TOCTOU window between
 	// revalidation and snapshot pinning.
@@ -12433,29 +12465,53 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 	if domain == nil {
 		return nil
 	}
-	var heldRebasePin *backenddb.Snapshot
-	releaseRebasePin := func() {
-		if heldRebasePin != nil {
-			_ = heldRebasePin.Close()
-			heldRebasePin = nil
+	var heldPin *backenddb.Snapshot
+	releasePin := func() {
+		if heldPin != nil {
+			_ = heldPin.Close()
+			heldPin = nil
 		}
 	}
-	defer releaseRebasePin()
-	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		err := c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked)
-		releaseRebasePin()
+	defer releasePin()
+	for attempt := 0; ; attempt++ {
+		var err error
+		heldPin, err = c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked, heldPin)
 		if err == nil {
 			return nil
 		}
-		if !isBufferedRootBaseMismatch(err) && !isBufferedColumnManifestRootMismatch(err) {
+		if attempt >= maxCollectionMutationRetries || (!isBufferedRootBaseMismatch(err) && !isBufferedColumnManifestRootMismatch(err)) {
 			return err
 		}
-		// Retry physical revalidation first in case a certified physical rewrite
-		// landed between revalidation and acquiring the publish pin.
-		if _, revalErr := c.revalidateBufferedWriteDomainLocked(domain); revalErr == nil {
-			continue
+		// Keep heldPin live while validating a replacement snapshot so retired
+		// root pages cannot be reused before physical revalidation checks them.
+		var prevPager *pager.Pager
+		if domain.catalog != nil {
+			prevPager = domain.catalog.pager
+		}
+		prevSystemRoot := domain.baseSystemRoot
+		prevCommitSeq := domain.baseCommitSeq
+		prevPrimaryRoot := domain.primaryRoot
+		prevTemplateRoot := domain.templateRoot
+		if nextPin := c.db.AcquireSnapshot(); nextPin != nil {
+			if _, revalErr := c.revalidateBufferedWriteDomainAtSnapshotLocked(domain, nextPin); revalErr == nil {
+				var curPager *pager.Pager
+				if domain.catalog != nil {
+					curPager = domain.catalog.pager
+				}
+				if curPager != prevPager ||
+					domain.baseSystemRoot != prevSystemRoot ||
+					domain.baseCommitSeq != prevCommitSeq ||
+					domain.primaryRoot != prevPrimaryRoot ||
+					domain.templateRoot != prevTemplateRoot {
+					releasePin()
+					heldPin = nextPin
+					continue
+				}
+			}
+			_ = nextPin.Close()
 		}
 		rebased, rebasePin, rebaseErr := c.tryRebaseBufferedIndexedInsertsLocked(domain)
+		releasePin()
 		if rebaseErr != nil {
 			if rebasePin != nil {
 				_ = rebasePin.Close()
@@ -12468,11 +12524,8 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 			}
 			return err
 		}
-		heldRebasePin = rebasePin
+		heldPin = rebasePin
 	}
-	err := c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked)
-	releaseRebasePin()
-	return err
 }
 
 // tryRebaseBufferedIndexedInsertsLocked attempts to rebase a purely insert-only
@@ -12656,52 +12709,42 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 	return true, snap, nil
 }
 
-func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *collectionWriteDomain, rawPublishLocked bool) (err error) {
+func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *collectionWriteDomain, rawPublishLocked bool, pin *backenddb.Snapshot) (usedPin *backenddb.Snapshot, err error) {
 	if domain == nil {
-		return nil
+		return pin, nil
 	}
 	domain.waitIndexedPrepareFreezeLocked()
 	materializePrimaryOverlayLocked(domain)
 	if domain.count == 0 || !hasBufferedIndexedRootRuns(domain) {
-		return nil
+		return pin, nil
 	}
 	if len(domain.indexedPublishingUnits) > 0 {
-		return errors.New("collections: indexed async publish still in flight")
+		return pin, errors.New("collections: indexed async publish still in flight")
 	}
 	if domain.catalog == nil {
-		return errCollectionNotFound
+		return pin, errCollectionNotFound
 	}
-	catalog, err := c.revalidateBufferedWriteDomainLocked(domain)
+	if c == nil || c.db == nil {
+		return pin, errCollectionDBNil
+	}
+	if pin == nil {
+		pin = c.db.AcquireSnapshot()
+		if pin == nil {
+			return nil, backenddb.ErrClosed
+		}
+	}
+	usedPin = pin
+	// Revalidate directly on the pinned publish snapshot so a retired root page
+	// cannot be reused on the same pager between revalidation and publish pin.
+	catalog, err := c.revalidateBufferedWriteDomainAtSnapshotLocked(domain, pin)
 	if err != nil {
-		return err
+		return usedPin, err
 	}
 	meta := catalog.meta
 	c.setMeta(meta)
-	pin := c.db.AcquireSnapshot()
-	if pin == nil {
-		return backenddb.ErrClosed
-	}
-	// Keep the base snapshot pinned through publish so page reuse cannot invalidate
-	// base roots before stale-root validation rejects concurrent modifications.
-	defer func() { _ = pin.Close() }()
-	pinnedCatalog, err := loadCollectionCatalog(pin, meta.Name)
-	if err != nil {
-		return err
-	}
-	if pinnedCatalog == nil {
-		return errCollectionNotFound
-	}
-	manifestProgressed := false
-	if !sameCollectionMeta(pinnedCatalog.meta, meta) {
-		if !sameCollectionMetaIgnoringColumnManifestProgress(pinnedCatalog.meta, meta) {
-			return concurrentSchemaModificationError("buffered_sync_flush_pin", meta, pinnedCatalog.meta)
-		}
-		manifestProgressed = true
-		catalog = pinnedCatalog
-		meta = pinnedCatalog.meta
-	}
+	pinnedCatalog := catalog
 	if domain.catalog != nil && pinnedCatalog.pager != domain.catalog.pager {
-		return errBufferedRootBaseMismatch(meta.Name, collectionPrimaryRootName(meta.Name))
+		return usedPin, errBufferedRootBaseMismatch(meta.Name, collectionPrimaryRootName(meta.Name))
 	}
 	if err := forEachPendingIndexedRootBaseIDLocked(domain, func(rootName string, baseRoot uint64) error {
 		if got := pinnedCatalog.rootID(rootName); got != baseRoot {
@@ -12709,25 +12752,16 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		}
 		return nil
 	}); err != nil {
-		return err
-	}
-	if manifestProgressed {
-		c.setMeta(meta)
-		domain.meta = meta
-		domain.catalog = pinnedCatalog
-		domain.baseCommitSeq = snapshotCommitSeq(pin)
-		domain.baseSystemRoot = snapshotSystemRoot(pin)
-		domain.publishCatalogCacheLocked()
-		c.rememberCatalogAtSystemRoot(domain.baseSystemRoot, pinnedCatalog)
+		return usedPin, err
 	}
 
 	rotateIndexedMutableToFlushUnitLocked(domain)
 	if err := domain.validateIndexedFlushUnitCommandWALOwnershipLocked(); err != nil {
-		return err
+		return usedPin, err
 	}
 	flushUnit, materializedPrimaryRuns, err := mergedIndexedFlushUnitForSyncLocked(meta, domain)
 	if err != nil {
-		return err
+		return usedPin, err
 	}
 	if len(materializedPrimaryRuns) > 0 {
 		defer resetCollectionTables(materializedPrimaryRuns)
@@ -12742,7 +12776,7 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	}
 	cleanupTextRuns, err := c.appendBufferedTextIndexFlushDeltas(pin, pinnedCatalog, meta, &flushUnit)
 	if err != nil {
-		return err
+		return usedPin, err
 	}
 	defer cleanupTextRuns()
 	rootNames := orderedBufferedRootNames(meta, flushUnit.rootRuns)
@@ -12765,12 +12799,12 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		domain.bufferedBytes = 0
 		domain.mutableCount = 0
 		domain.mutableBytes = 0
-		return nil
+		return usedPin, nil
 	}
 	// An indexed publication covers only the interval carried by these units;
 	// never substitute an unrelated domain-wide prefix for unowned roots.
 	if c.db.CommandWALEnabled() && (flushUnit.commandWALFirst == 0 || flushUnit.commandWALLast < flushUnit.commandWALFirst) {
-		return fmt.Errorf("%w: indexed flush roots have no command WAL interval", backenddb.ErrCommandWALAppliedLSNNonContig)
+		return usedPin, fmt.Errorf("%w: indexed flush roots have no command WAL interval", backenddb.ErrCommandWALAppliedLSNNonContig)
 	}
 	flushDocs := domain.count
 	flushBytes := domain.bufferedBytes
@@ -12790,10 +12824,13 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	for _, rootName := range rootNames {
 		baseRoot, ok := flushUnit.rootBaseIDs[rootName]
 		if !ok {
-			return fmt.Errorf("collections: buffered indexed flush missing base root for %q", rootName)
+			return usedPin, fmt.Errorf("collections: buffered indexed flush missing base root for %q", rootName)
 		}
 		baseRootIDs[rootName] = baseRoot
 		rootOverlays[rootName] = append([]uint64(nil), catalog.overlayRootIDs(rootName)...)
+	}
+	if hook := flushBufferedIndexedBeforePublishTestHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
 	var preCommitSeq uint64
 	preflight := c.capturePublishedCommitSeqPreflight(
@@ -12804,13 +12841,13 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		meta: meta, catalog: pinnedCatalog, operation: ColumnPublishOperationInsert,
 		documents: flushUnit.columnDocuments, typedReceipts: flushUnit.typedReceipts,
 	}, flushUnit.rootRuns); err != nil {
-		return err
+		return usedPin, err
 	}
 	pointerizeStart := time.Now()
 	publishRootRuns, cleanupPointerizedRuns, err := pointerizeCollectionRootRunMapValues(c.db, meta, flushUnit.rootRuns)
 	domain.indexedFlushPointerizeTotalNs.Add(durationToAtomicNs(collectionObservedElapsedSince(pointerizeStart)))
 	if err != nil {
-		return err
+		return usedPin, err
 	}
 	defer cleanupPointerizedRuns()
 	var newSystemRoot uint64
@@ -12843,14 +12880,14 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		rootOverlayFilters, err = buildCollectionRootOverlayFilters(rootNames, flushUnit.rootRuns, rootOverlays, catalog.rootOverlayFilters)
 		if err != nil {
 			materializeElapsed = collectionObservedElapsedSince(materializeStart)
-			return err
+			return usedPin, err
 		}
 		var ordered []backenddb.OrderedRootDeltaBatchPublishInput
 		var cleanupDeltas func()
 		ordered, cleanupDeltas, err = buildBufferedRootOverlayDeltaBatchPublishInputs(rootNames, publishRootRuns, flushUnit.rootPolicies, rootOverlays)
 		if err != nil {
 			materializeElapsed = collectionObservedElapsedSince(materializeStart)
-			return err
+			return usedPin, err
 		}
 		rootDeltaStats := collectionRootDeltaPlanStatsFromOrdered(meta.Name, rootNames, ordered)
 		materializeElapsed = collectionObservedElapsedSince(materializeStart)
@@ -12879,7 +12916,7 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		ordered, cleanupDeltas, err = buildBufferedRootDeltaBatchPublishInputs(rootNames, publishRootRuns, flushUnit.rootBaseIDs, flushUnit.rootPolicies)
 		if err != nil {
 			materializeElapsed = collectionObservedElapsedSince(materializeStart)
-			return err
+			return usedPin, err
 		}
 		rootDeltaStats := collectionRootDeltaPlanStatsFromOrdered(meta.Name, rootNames, ordered)
 		materializeElapsed = collectionObservedElapsedSince(materializeStart)
@@ -12922,10 +12959,10 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		}
 	}
 	if err != nil {
-		return err
+		return usedPin, err
 	}
 	if len(rootIDs) != len(publishRootNames) {
-		return unexpectedOrderedRootCountError(meta.Name, len(publishRootNames), len(rootIDs))
+		return usedPin, unexpectedOrderedRootCountError(meta.Name, len(publishRootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(domain.catalog, publishMeta, publishRootNames, rootIDs)
 	if collectionMetaUsesIndexedOverlayRoots(meta) {
@@ -12988,7 +13025,7 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	for _, runs := range oldUniqueValueRuns {
 		resetCollectionTables(runs)
 	}
-	return nil
+	return usedPin, nil
 }
 
 func (c *Collection) bufferedIndexedRootPublishPreflight(expectedPager *pager.Pager, expectedSystemRoot, expectedCommitSeq uint64, meta CollectionMeta, rootNames []string, baseRootIDs map[string]uint64) backenddb.OrderedRootGroupPreflight {

@@ -1596,6 +1596,20 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 			return nil, false, err, true
 		}
 	}
+	var splitErr error
+	framePayload, _, splitErr = stripFrameSummaryTrailerBytes(framePayload, frameHeader[1])
+	if splitErr != nil {
+		if payloadScratch != nil {
+			putDecodeScratch(payloadScratch)
+		}
+		return nil, false, splitErr, true
+	}
+	if !encoded && uint32(len(framePayload)) != rawLen {
+		if payloadScratch != nil {
+			putDecodeScratch(payloadScratch)
+		}
+		return nil, false, ErrCorrupt, true
+	}
 
 	raw := framePayload
 	var decodeScratch []byte
@@ -1737,7 +1751,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		// Cache hit?
 		if f.cacheStart.Load() == start {
 			f.cacheMu.RLock()
-			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&frameFlagEncoded == 0
+			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&(frameFlagEncoded|FrameFlagHasValuePtrSummary) == 0
 			if hit {
 				prefixLen := f.cacheLen
 				valStart := f.cacheOffs[subIndex]
@@ -1824,6 +1838,10 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			return nil, ErrRecordTooLarge
 		}
 		if prefixLen+int(rawLen) != int(valueLen) {
+			if fFlags&FrameFlagHasValuePtrSummary != 0 {
+				f.mmapReadFallbackReadAt.Add(1)
+				return f.appendDecodedRecordTo(ptr, verifyCRC, dst)
+			}
 			return nil, ErrCorrupt
 		}
 		valStart := offsets[subIndex]

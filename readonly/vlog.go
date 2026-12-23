@@ -30,10 +30,12 @@ const (
 	vlogHeaderWithoutCRC = vlogHeaderSize - 4
 	recordFlagGrouped    = byte(1 << 0)
 
-	frameVersion        = 1
-	frameHeaderSize     = 12
-	maxFrameK           = 255
-	frameFlagCompressed = byte(1 << 0)
+	frameVersion                = 1
+	frameHeaderSize             = 12
+	maxFrameK                   = 255
+	frameFlagCompressed         = byte(1 << 0)
+	frameFlagHasValuePtrSummary = byte(1 << 2)
+	frameSummaryLenSize         = 4
 
 	blockCodecNone           = uint8(0)
 	blockCodecSnappy         = uint8(1)
@@ -544,10 +546,20 @@ func (s *vlogStore) decodeGroupedBody(body []byte) ([]byte, [maxFrameK + 1]uint3
 		return nil, offsets, 0, ErrRecordTooLarge
 	}
 
-	if frameFlags&^frameFlagCompressed != 0 {
+	if frameFlags&^(frameFlagCompressed|frameFlagHasValuePtrSummary) != 0 {
 		return nil, offsets, 0, ErrCorrupt
 	}
 	framePayload := body[headerEnd:]
+	if frameFlags&frameFlagHasValuePtrSummary != 0 {
+		if len(framePayload) < frameSummaryLenSize {
+			return nil, offsets, 0, ErrCorrupt
+		}
+		trailerLen := binary.LittleEndian.Uint32(framePayload[len(framePayload)-frameSummaryLenSize:])
+		if trailerLen == 0 || uint64(trailerLen)+frameSummaryLenSize > uint64(len(framePayload)) {
+			return nil, offsets, 0, ErrCorrupt
+		}
+		framePayload = framePayload[:len(framePayload)-frameSummaryLenSize-int(trailerLen)]
+	}
 	if len(framePayload) == 0 && rawLen != 0 {
 		return nil, offsets, 0, ErrCorrupt
 	}

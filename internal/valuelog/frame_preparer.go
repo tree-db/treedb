@@ -41,9 +41,11 @@ type FramePreparer struct {
 	encodeSampleStride uint64
 	encodeSampleCount  uint64
 
-	keepIoNsPerStoredByte  float64
-	keepEncodeNsPerRawByte float64
-	keepSafetyMargin       float64
+	keepIoNsPerStoredByte   float64
+	keepEncodeNsPerRawByte  float64
+	keepSafetyMargin        float64
+	emitLeafValuePtrSummary bool
+	summaryScratch          []byte
 }
 
 func NewFramePreparer() *FramePreparer {
@@ -81,6 +83,40 @@ func (p *FramePreparer) ResetForReuse() {
 	p.keepIoNsPerStoredByte = 0
 	p.keepEncodeNsPerRawByte = 0
 	p.keepSafetyMargin = DefaultKeepSafetyMargin
+	p.emitLeafValuePtrSummary = false
+}
+
+// SetEmitLeafValuePtrSummary enables emitting the uncompressed ValuePtr
+// summary trailer on prepared outer-leaf frames that contain >= 1 live
+// value-log ValuePtr.
+func (p *FramePreparer) SetEmitLeafValuePtrSummary(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.emitLeafValuePtrSummary = enabled
+}
+
+func (p *FramePreparer) prepareSummaryTrailer(records []Record, baseBodyLen int) (trailer []byte, ok bool) {
+	if p == nil || !p.emitLeafValuePtrSummary {
+		return nil, false
+	}
+	raw, hasSummary := encodeLeafValuePtrSummaryTo(p.summaryScratch[:0], records)
+	if !hasSummary {
+		return nil, false
+	}
+	p.summaryScratch = raw[:0]
+	extra := len(raw) + valuePtrSummaryLenSize
+	if baseBodyLen < 0 || extra < 0 || baseBodyLen > int(^uint32(0))-extra {
+		return nil, false
+	}
+	bodyLen := baseBodyLen + extra
+	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
+		return nil, false
+	}
+	if recordSizeExceedsMax(uint32(bodyLen)) {
+		return nil, false
+	}
+	return raw, true
 }
 
 // TrimScratchForReuse drops oversized temporary buffers while preserving codec,
@@ -615,6 +651,12 @@ func (p *FramePreparer) buildRawFrameBody(dst []byte, dictID uint64, records []R
 		return nil, FrameStats{}, ErrRecordTooLarge
 	}
 	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + rawPayloadBytes
+	trailer, hasSummary := p.prepareSummaryTrailer(records, bodyLen)
+	flags := byte(0)
+	if hasSummary {
+		flags |= FrameFlagHasValuePtrSummary
+		bodyLen += len(trailer) + valuePtrSummaryLenSize
+	}
 	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
 		return nil, FrameStats{}, ErrRecordTooLarge
 	}
@@ -627,7 +669,7 @@ func (p *FramePreparer) buildRawFrameBody(dst []byte, dictID uint64, records []R
 
 	body := ensureFrameBody(dst, bodyLen)
 	body[0] = FrameVersion
-	body[1] = 0
+	body[1] = flags
 	body[2] = byte(k)
 	body[3] = 0
 	binary.LittleEndian.PutUint64(body[4:12], dictID)
@@ -643,6 +685,10 @@ func (p *FramePreparer) buildRawFrameBody(dst []byte, dictID uint64, records []R
 	for i := 0; i < k; i++ {
 		copy(body[off:], records[i].Value)
 		off += len(records[i].Value)
+	}
+	if hasSummary {
+		off += copy(body[off:], trailer)
+		binary.LittleEndian.PutUint32(body[off:off+valuePtrSummaryLenSize], uint32(len(trailer)))
 	}
 	return body, FrameStats{
 		Records:            k,
@@ -712,6 +758,12 @@ func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, rese
 		return nil, ErrRecordTooLarge
 	}
 	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
+	trailer, hasSummary := p.prepareSummaryTrailer(records, bodyLen)
+	flags := FrameFlagCompressed
+	if hasSummary {
+		flags |= FrameFlagHasValuePtrSummary
+		bodyLen += len(trailer) + valuePtrSummaryLenSize
+	}
 	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
 		return nil, ErrRecordTooLarge
 	}
@@ -724,7 +776,7 @@ func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, rese
 
 	body := ensureFrameBody(dst, bodyLen)
 	body[0] = FrameVersion
-	body[1] = FrameFlagCompressed
+	body[1] = flags
 	body[2] = byte(k)
 	body[3] = reserved
 	binary.LittleEndian.PutUint64(body[4:12], dictID)
@@ -737,7 +789,11 @@ func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, rese
 		binary.LittleEndian.PutUint32(body[off:off+4], offsets[i])
 		off += 4
 	}
-	copy(body[off:], encoded)
+	off += copy(body[off:], encoded)
+	if hasSummary {
+		off += copy(body[off:], trailer)
+		binary.LittleEndian.PutUint32(body[off:off+valuePtrSummaryLenSize], uint32(len(trailer)))
+	}
 	return body, nil
 }
 
@@ -747,6 +803,12 @@ func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Reco
 		return nil, ErrRecordTooLarge
 	}
 	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
+	trailer, hasSummary := p.prepareSummaryTrailer(records, bodyLen)
+	flags := FrameFlagCompressed
+	if hasSummary {
+		flags |= FrameFlagHasValuePtrSummary
+		bodyLen += len(trailer) + valuePtrSummaryLenSize
+	}
 	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
 		return nil, ErrRecordTooLarge
 	}
@@ -759,7 +821,7 @@ func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Reco
 
 	body := ensureFrameBody(dst, bodyLen)
 	body[0] = FrameVersion
-	body[1] = FrameFlagCompressed
+	body[1] = flags
 	body[2] = byte(k)
 	body[3] = byte(codec)
 	binary.LittleEndian.PutUint64(body[4:12], 0)
@@ -772,6 +834,10 @@ func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Reco
 		binary.LittleEndian.PutUint32(body[off:off+4], offsets[i])
 		off += 4
 	}
-	copy(body[off:], encoded)
+	off += copy(body[off:], encoded)
+	if hasSummary {
+		off += copy(body[off:], trailer)
+		binary.LittleEndian.PutUint32(body[off:off+valuePtrSummaryLenSize], uint32(len(trailer)))
+	}
 	return body, nil
 }

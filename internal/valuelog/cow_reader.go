@@ -200,7 +200,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		s.RawBytes, s.ValueBytes = uint64(n), uint64(n)
 	} else {
 		if binary.LittleEndian.Uint64(header[8:16]) != 0 || len(prefix) < FrameHeaderSize || prefix[0] != FrameVersion ||
-			prefix[1]&^frameFlagEncoded != 0 || prefix[2] == 0 {
+			prefix[1]&^frameFlagKnown != 0 || prefix[2] == 0 {
 			return COWRecordShape{}, ErrCorrupt
 		}
 		k := int(prefix[2])
@@ -238,7 +238,12 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		}
 		s.RawBytes, s.ValueBytes = uint64(prev), uint64(end-start)
 		s.prefix, s.valueStart = uint32(p), start
-		if (!s.Compressed && !s.Encrypted && uint64(p)+s.RawBytes != uint64(n)) || ((s.Compressed || s.Encrypted) && uint32(p) == n) {
+		hasSummary := s.frame.Flags&FrameFlagHasValuePtrSummary != 0
+		if hasSummary {
+			if uint64(p)+valuePtrSummaryLenSize > uint64(n) || (!s.Compressed && !s.Encrypted && uint64(p)+s.RawBytes+valuePtrSummaryLenSize >= uint64(n)) {
+				return COWRecordShape{}, ErrCorrupt
+			}
+		} else if (!s.Compressed && !s.Encrypted && uint64(p)+s.RawBytes != uint64(n)) || ((s.Compressed || s.Encrypted) && uint32(p) == n) {
 			return COWRecordShape{}, ErrCorrupt
 		}
 	}
@@ -1436,7 +1441,13 @@ func decodeCOWRecordInput(ptr page.ValuePtr, shape COWRecordShape, verifyCRC, le
 	if verifyCRC && crc.Checksum(input[4:]) != binary.LittleEndian.Uint32(header[:4]) {
 		return nil, ErrCorrupt
 	}
-	raw := payload[p:]
+	raw, _, err := splitFrameSummaryTrailer(payload, p, shape.frame.Flags)
+	if err != nil {
+		return nil, err
+	}
+	if !shape.Compressed && !shape.Encrypted && uint64(len(raw)) != shape.RawBytes {
+		return nil, ErrCorrupt
+	}
 	var decScratch []byte
 	if shape.Encrypted {
 		if fc == nil {
@@ -1649,7 +1660,7 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 	if uint64(len(payload)) > d.inputCap {
 		return nil, ErrCOWReadCapacity
 	}
-	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagEncoded != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap {
+	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagKnown != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap {
 		return nil, ErrCorrupt
 	}
 	if frame.DictID != 0 && frame.Reserved != 0 {

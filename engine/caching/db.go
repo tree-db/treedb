@@ -17055,21 +17055,22 @@ const (
 )
 
 type vlogDictPrepareTask struct {
-	fi               int
-	dictID           uint64
-	dict             []byte
-	dictCodec        valuelog.BlockCodec
-	records          []valuelog.Record
-	blockCodec       valuelog.BlockCodec
-	blockCompression bool
-	resetHints       bool
-	level            zstd.EncoderLevel
-	enableEntropy    bool
-	ioNsPerStored    float64
-	encodeNsPerRaw   float64
-	safetyMargin     float64
-	measureEncode    bool
-	out              chan<- vlogDictPrepareResult
+	fi                      int
+	dictID                  uint64
+	dict                    []byte
+	dictCodec               valuelog.BlockCodec
+	records                 []valuelog.Record
+	blockCodec              valuelog.BlockCodec
+	blockCompression        bool
+	resetHints              bool
+	level                   zstd.EncoderLevel
+	enableEntropy           bool
+	ioNsPerStored           float64
+	encodeNsPerRaw          float64
+	safetyMargin            float64
+	measureEncode           bool
+	emitLeafValuePtrSummary bool
+	out                     chan<- vlogDictPrepareResult
 }
 
 type vlogDictPrepareResult struct {
@@ -18205,6 +18206,7 @@ func (db *DB) vlogDictPrepareLoop(l *lane) {
 			preparer.SetDictCodec(valuelog.BlockCodecNone)
 		}
 		preparer.SetBlockCompression(task.blockCodec, task.blockCompression)
+		preparer.SetEmitLeafValuePtrSummary(task.emitLeafValuePtrSummary)
 		preparer.SetKeepPolicy(task.ioNsPerStored, task.encodeNsPerRaw, task.safetyMargin)
 		if task.measureEncode {
 			preparer.SetEncodeSampleStride(1)
@@ -19754,6 +19756,7 @@ func (db *DB) prepareAppendFrameOne(
 	preparer := getVlogFramePreparer()
 	preparer.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
 	preparer.SetBlockCompression(blockCodec, true)
+	preparer.SetEmitLeafValuePtrSummary(true)
 	preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 	preparer.SetEncodeSampleStride(0)
 	bodyBuf := getVlogPreparedFrameBody()
@@ -19991,6 +19994,7 @@ func (db *DB) prepareAppendFramesWithOptions(
 			preparer.SetDictCodec(valuelog.BlockCodecNone)
 		}
 		preparer.SetBlockCompression(blockCodec, blockCompression)
+		preparer.SetEmitLeafValuePtrSummary(leafLogAppend)
 		preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 		preparer.SetEncodeSampleStride(0)
 		if resetBlockCompressionHints || (offLockBlockPrep && blockCompression) {
@@ -20060,21 +20064,22 @@ func (db *DB) prepareAppendFramesWithOptions(
 		// Forced probes must therefore reset every task so no participating worker
 		// can skip its compression attempt with stale hints.
 		task := vlogDictPrepareTask{
-			fi:               fi,
-			dictID:           dictID,
-			dict:             dict,
-			dictCodec:        dictCodec,
-			records:          records[start:end],
-			blockCodec:       blockCodec,
-			blockCompression: blockCompression,
-			resetHints:       resetBlockCompressionHints,
-			level:            db.valueLogDictFrameEncodeLevel,
-			enableEntropy:    db.valueLogDictFrameEnableEntropy,
-			ioNsPerStored:    ioNsPerStoredByte,
-			encodeNsPerRaw:   encodeNsPerRawByte,
-			safetyMargin:     safetyMargin,
-			measureEncode:    measureEncode,
-			out:              results,
+			fi:                      fi,
+			dictID:                  dictID,
+			dict:                    dict,
+			dictCodec:               dictCodec,
+			records:                 records[start:end],
+			blockCodec:              blockCodec,
+			blockCompression:        blockCompression,
+			resetHints:              resetBlockCompressionHints,
+			level:                   db.valueLogDictFrameEncodeLevel,
+			enableEntropy:           db.valueLogDictFrameEnableEntropy,
+			ioNsPerStored:           ioNsPerStoredByte,
+			encodeNsPerRaw:          encodeNsPerRawByte,
+			safetyMargin:            safetyMargin,
+			measureEncode:           measureEncode,
+			emitLeafValuePtrSummary: leafLogAppend,
+			out:                     results,
 		}
 		select {
 		case prepCh <- task:

@@ -339,6 +339,9 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 				})
 			}
 
+			var frameSummary valuelog.LeafFrameValuePtrSummary
+			summaryVSet, _ := snap.reader.vlogs.(*valuelog.Set)
+
 			nextCtxCheck := r.start
 			for j := r.start; j < r.end; {
 				if j >= nextCtxCheck {
@@ -356,6 +359,41 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 						pendingOuterLeaves[runEnd].fileID == first.fileID &&
 						pendingOuterLeaves[runEnd].offset == first.offset {
 						runEnd++
+					}
+				}
+
+				if summaryVSet != nil && firstPtr.IsGrouped() {
+					firstNeed := -1
+					for idx := j; idx < runEnd; idx++ {
+						if !pendingOuterLeaves[idx].ptr().HasKnownNoValuePtrs() {
+							firstNeed = idx
+							break
+						}
+					}
+					if firstNeed < 0 {
+						j = runEnd
+						continue
+					}
+					hasSummary, sumErr := summaryVSet.ReadLeafFrameValuePtrSummary(pendingOuterLeaves[firstNeed].ptr().ValuePtr(), readChecksum, &frameSummary)
+					if sumErr != nil {
+						wr.err = sumErr
+						return wr
+					}
+					if hasSummary {
+						for idx := j; idx < runEnd; idx++ {
+							itemPtr := pendingOuterLeaves[idx].ptr()
+							if itemPtr.HasKnownNoValuePtrs() {
+								continue
+							}
+							for _, ptr := range frameSummary.SubIndexPtrs(itemPtr.GroupedSubIndex()) {
+								if !page.IsValueLogFileID(ptr.FileID) {
+									continue
+								}
+								wr.ptrs = append(wr.ptrs, ptr)
+							}
+						}
+						j = runEnd
+						continue
 					}
 				}
 

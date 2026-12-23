@@ -25,9 +25,11 @@ const (
 )
 
 const (
-	FrameFlagCompressed byte = 1 << 0
-	FrameFlagEncrypted  byte = 1 << 1
-	frameFlagEncoded    byte = FrameFlagCompressed | FrameFlagEncrypted
+	FrameFlagCompressed         byte = 1 << 0
+	FrameFlagEncrypted          byte = 1 << 1
+	FrameFlagHasValuePtrSummary byte = 1 << 2
+	frameFlagEncoded            byte = FrameFlagCompressed | FrameFlagEncrypted
+	frameFlagKnown              byte = FrameFlagCompressed | FrameFlagEncrypted | FrameFlagHasValuePtrSummary
 )
 
 var (
@@ -308,7 +310,10 @@ func DecodeFrame(body []byte) (FrameHeader, []uint64, []uint32, []byte, error) {
 		off += 4
 	}
 
-	payload := body[headerEnd:]
+	payload, _, err := splitFrameSummaryTrailer(body, headerEnd, header.Flags)
+	if err != nil {
+		return FrameHeader{}, nil, nil, nil, err
+	}
 	if len(payload) == 0 && offsets[len(offsets)-1] != 0 {
 		return FrameHeader{}, nil, nil, nil, ErrCorrupt
 	}
@@ -376,7 +381,10 @@ func decodeFrameValueBounds(body []byte, subIndex int) (FrameHeader, uint32, uin
 		off += 4
 	}
 
-	payload := body[headerEnd:]
+	payload, _, err := splitFrameSummaryTrailer(body, headerEnd, header.Flags)
+	if err != nil {
+		return FrameHeader{}, 0, 0, 0, nil, err
+	}
 	if len(payload) == 0 && rawLen != 0 {
 		return FrameHeader{}, 0, 0, 0, nil, ErrCorrupt
 	}

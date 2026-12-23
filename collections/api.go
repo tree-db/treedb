@@ -5206,8 +5206,8 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 			}
 		}
 		if read, err := c.nativeJSON.captureCatalog(name); err == nil {
+			defer func() { _ = read.Close() }()
 			fn(read.collection.schema.meta)
-			_ = read.Close()
 			return
 		}
 		meta := c.loadMetaPtr().copy()

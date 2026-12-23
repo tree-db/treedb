@@ -187,6 +187,133 @@ const (
 	pqTSNanos
 )
 
+type parquetTemporalTarget uint8
+
+const (
+	pqTemporalNone parquetTemporalTarget = iota
+	pqTemporalDate
+	pqTemporalTimestamp
+)
+
+const (
+	minParquetTemporalEpochDays int64 = -719528      // 0000-01-01
+	maxParquetTemporalEpochDays int64 = 2932896      // 9999-12-31
+	minParquetTemporalEpochSec  int64 = -62167219200 // 0000-01-01 00:00:00 UTC
+	maxParquetTemporalEpochSec  int64 = 253402300799 // 9999-12-31 23:59:59 UTC
+)
+
+func parquetTemporalTargetFromDeclaredType(declared string) parquetTemporalTarget {
+	s := strings.ToUpper(strings.TrimSpace(declared))
+	if s == "" {
+		return pqTemporalNone
+	}
+	if open := strings.IndexByte(s, '('); open >= 0 {
+		if closeIdx := strings.IndexByte(s[open:], ')'); closeIdx > 0 {
+			s = strings.TrimSpace(s[:open]) + " " + strings.TrimSpace(s[open+closeIdx+1:])
+			s = strings.TrimSpace(s)
+		}
+	}
+	switch s {
+	case "DATE":
+		return pqTemporalDate
+	case "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE":
+		return pqTemporalTimestamp
+	default:
+		return pqTemporalNone
+	}
+}
+
+func buildParquetTemporalTargets(schema *RowSchema) map[string]parquetTemporalTarget {
+	if schema == nil || len(schema.Columns) == 0 {
+		return nil
+	}
+	var out map[string]parquetTemporalTarget
+	for _, sc := range schema.Columns {
+		t := parquetTemporalTargetFromDeclaredType(sc.DeclaredType)
+		if t == pqTemporalNone {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]parquetTemporalTarget, 4)
+		}
+		out[sc.Name] = t
+	}
+	return out
+}
+
+func parquetEpochDaysFromInt32(n *parquetNode, i32 int32) (int64, bool) {
+	if n.logical == pqLogUnsignedInt && n.intBitWidth == 16 {
+		return int64(uint16(i32)), true
+	}
+	if n.logical == pqLogNone || n.logical == pqLogSignedInt {
+		return int64(i32), true
+	}
+	return 0, false
+}
+
+func appendParquetEpochDaysYYYYMMDD(dst []byte, days int64) ([]byte, bool) {
+	if days < minParquetTemporalEpochDays || days > maxParquetTemporalEpochDays {
+		return nil, false
+	}
+	// Howard Hinnant civil_from_days algorithm (proleptic Gregorian calendar).
+	z := days + 719468
+	var era int64
+	if z >= 0 {
+		era = z / 146097
+	} else {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d := doy - (153*mp+2)/5 + 1
+	m := mp + 3
+	if mp >= 10 {
+		m = mp - 9
+	}
+	if m <= 2 {
+		y++
+	}
+	return append(dst,
+		byte('0'+y/1000), byte('0'+(y/100)%10), byte('0'+(y/10)%10), byte('0'+y%10),
+		'-',
+		byte('0'+m/10), byte('0'+m%10),
+		'-',
+		byte('0'+d/10), byte('0'+d%10),
+	), true
+}
+
+func appendParquetEpochSecTimestampUTC(dst []byte, sec int64) ([]byte, bool) {
+	if sec < minParquetTemporalEpochSec || sec > maxParquetTemporalEpochSec {
+		return nil, false
+	}
+	days := sec / 86400
+	rem := sec % 86400
+	if rem < 0 {
+		rem += 86400
+		days--
+	}
+	var ok bool
+	dst, ok = appendParquetEpochDaysYYYYMMDD(dst, days)
+	if !ok {
+		return nil, false
+	}
+	h := rem / 3600
+	rem %= 3600
+	mi := rem / 60
+	s := rem % 60
+	return append(dst,
+		' ',
+		byte('0'+h/10), byte('0'+h%10),
+		':',
+		byte('0'+mi/10), byte('0'+mi%10),
+		':',
+		byte('0'+s/10), byte('0'+s%10),
+	), true
+}
+
 type parquetNode struct {
 	name      string
 	quotedKey []byte
@@ -207,6 +334,7 @@ type parquetNode struct {
 	slotIdx          int
 	physKind         parquet.Kind
 	logical          parquetLeafLogical
+	temporalTarget   parquetTemporalTarget
 	tsUnit           parquetTSUnit
 	decScale         int32
 	decPrecision     int32
@@ -661,12 +789,13 @@ func buildIngestParquetPlan(
 		plan.declaredColBound = make([]bool, len(declared.cfg.Columns))
 	}
 
+	temporalTargets := buildParquetTemporalTargets(schema)
 	for _, tc := range selected {
 		var childProj *parquetProjectionNode
 		if projRoot != nil {
 			childProj = projRoot.children[tc.Name()]
 		}
-		node, compErr := compileParquetNode(tc, true, "", 0, declared, childProj, plan)
+		node, compErr := compileParquetNode(tc, true, "", 0, declared, temporalTargets, childProj, plan)
 		if compErr != nil {
 			if opts.OnError == IngestFilesOnErrorIgnore {
 				return nil, true, nil
@@ -755,6 +884,7 @@ func compileParquetNode(
 	pathPrefix string,
 	parentDefLevel int,
 	declared *ingestParquetDeclaredSchema,
+	temporalTargets map[string]parquetTemporalTarget,
 	proj *parquetProjectionNode,
 	plan *ingestParquetPlan,
 ) (*parquetNode, error) {
@@ -770,7 +900,7 @@ func compileParquetNode(
 				plan.canDirectDecodeDeclared = false
 			}
 		}
-		elem, err := compileParquetNode(col, false, pathPrefix, col.MaxDefinitionLevel(), nil, proj, plan)
+		elem, err := compileParquetNode(col, false, pathPrefix, col.MaxDefinitionLevel(), nil, nil, proj, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -812,12 +942,19 @@ func compileParquetNode(
 			reqNonNull     bool
 			declaredColIdx = -1
 			declaredDict   bool
+			temporalTarget parquetTemporalTarget
 		)
+		if temporalTargets != nil {
+			temporalTarget = temporalTargets[fullPath]
+		}
 		if declared != nil {
 			if dc, ok := declared.byPath[fullPath]; ok {
 				declaredType = dc.valueType
 				nullable = dc.nullable
 				reqNonNull = !dc.nullable
+				if temporalTarget == pqTemporalNone && temporalTargets != nil && dc.name != "" {
+					temporalTarget = temporalTargets[dc.name]
+				}
 				if plan.canDirectDecodeDeclared {
 					if strings.Contains(col.Name(), ".") || col.MaxRepetitionLevel() != 0 {
 						plan.canDirectDecodeDeclared = false
@@ -841,6 +978,7 @@ func compileParquetNode(
 			leafIdx:          leafIdx,
 			slotIdx:          slot,
 			physKind:         col.Type().Kind(),
+			temporalTarget:   temporalTarget,
 			colStoreType:     declaredType,
 			colStoreNullable: nullable,
 			requiresNonNull:  reqNonNull,
@@ -899,13 +1037,13 @@ func compileParquetNode(
 						}
 					}
 				}
-				keyNode, err := compileParquetNode(kvChildren[0], true, "", kv.MaxDefinitionLevel(), nil, nil, plan)
+				keyNode, err := compileParquetNode(kvChildren[0], true, "", kv.MaxDefinitionLevel(), nil, nil, nil, plan)
 				if err != nil {
 					return nil, err
 				}
 				var valNode *parquetNode
 				if len(kvChildren) >= 2 {
-					valNode, err = compileParquetNode(kvChildren[1], true, "", kv.MaxDefinitionLevel(), nil, valProj, plan)
+					valNode, err = compileParquetNode(kvChildren[1], true, "", kv.MaxDefinitionLevel(), nil, nil, valProj, plan)
 					if err != nil {
 						return nil, err
 					}
@@ -973,7 +1111,7 @@ func compileParquetNode(
 					}
 				}
 			}
-			elemNode, err := compileParquetNode(elemCol, elemCol != rep, "", rep.MaxDefinitionLevel(), nil, elemProj, plan)
+			elemNode, err := compileParquetNode(elemCol, elemCol != rep, "", rep.MaxDefinitionLevel(), nil, nil, elemProj, plan)
 			if err != nil {
 				return nil, err
 			}
@@ -1014,7 +1152,7 @@ func compileParquetNode(
 				continue
 			}
 		}
-		cn, err := compileParquetNode(ch, true, fullPath, groupDefLevel, declared, childProj, plan)
+		cn, err := compileParquetNode(ch, true, fullPath, groupDefLevel, declared, temporalTargets, childProj, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -4491,6 +4629,16 @@ func decodeParquetLeafToDeclaredValue(
 			case pqLogDecimal:
 				buf = appendParquetDecimalInt64((*scratch)[:0], int64(i32), n.decScale)
 			default:
+				if n.temporalTarget == pqTemporalDate {
+					if days, ok := parquetEpochDaysFromInt32(n, i32); ok {
+						var okFmt bool
+						buf, okFmt = appendParquetEpochDaysYYYYMMDD((*scratch)[:0], days)
+						if !okFmt {
+							return columnDeclaredValue{}, fmt.Errorf("column %q epoch day %d out of range [0000-01-01, 9999-12-31]", n.fullPath, days)
+						}
+						break
+					}
+				}
 				return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
 			*scratch = buf
@@ -4507,6 +4655,14 @@ func decodeParquetLeafToDeclaredValue(
 			case pqLogDecimal:
 				buf = appendParquetDecimalInt64((*scratch)[:0], i64, n.decScale)
 			default:
+				if n.temporalTarget == pqTemporalTimestamp && (n.logical == pqLogNone || n.logical == pqLogSignedInt) {
+					var okFmt bool
+					buf, okFmt = appendParquetEpochSecTimestampUTC((*scratch)[:0], i64)
+					if !okFmt {
+						return columnDeclaredValue{}, fmt.Errorf("column %q epoch second %d out of range [0000-01-01 00:00:00, 9999-12-31 23:59:59]", n.fullPath, i64)
+					}
+					break
+				}
 				return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
 			*scratch = buf
@@ -4654,6 +4810,16 @@ func appendParquetDeclaredLeafJSON(dst []byte, n *parquetNode, v parquet.Value) 
 				dst = appendParquetDecimalInt64(dst, int64(i32), n.decScale)
 				return append(dst, '"'), nil
 			default:
+				if n.temporalTarget == pqTemporalDate {
+					if days, ok := parquetEpochDaysFromInt32(n, i32); ok {
+						dst = append(dst, '"')
+						out, okFmt := appendParquetEpochDaysYYYYMMDD(dst, days)
+						if !okFmt {
+							return nil, fmt.Errorf("column %q epoch day %d out of range [0000-01-01, 9999-12-31]", n.fullPath, days)
+						}
+						return append(out, '"'), nil
+					}
+				}
 				return nil, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
 		case parquet.Int64:
@@ -4673,6 +4839,14 @@ func appendParquetDeclaredLeafJSON(dst []byte, n *parquetNode, v parquet.Value) 
 				dst = appendParquetDecimalInt64(dst, i64, n.decScale)
 				return append(dst, '"'), nil
 			default:
+				if n.temporalTarget == pqTemporalTimestamp && (n.logical == pqLogNone || n.logical == pqLogSignedInt) {
+					dst = append(dst, '"')
+					out, okFmt := appendParquetEpochSecTimestampUTC(dst, i64)
+					if !okFmt {
+						return nil, fmt.Errorf("column %q epoch second %d out of range [0000-01-01 00:00:00, 9999-12-31 23:59:59]", n.fullPath, i64)
+					}
+					return append(out, '"'), nil
+				}
 				return nil, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
 			}
 		case parquet.Int96:

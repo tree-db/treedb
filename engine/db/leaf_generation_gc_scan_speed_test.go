@@ -237,6 +237,152 @@ func TestMaintenanceReachabilityRoots_DeduplicatesProtectedSystemRootIDs(t *test
 	}
 }
 
+func TestLeafGenerationGC_SystemOnlyFallbackSkipsVisibleUserTree(t *testing.T) {
+	db, leafLog := openLeafGenerationGCTestDB(t)
+
+	// Populate a multi-page visible user tree in gen 1.
+	writeLeafGenerationKeys(t, db, "user", 512, 'u')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen1: %v", err)
+	}
+	if err := db.refreshDurableRootFallback(); err != nil {
+		t.Fatalf("refreshDurableRootFallback gen1: %v", err)
+	}
+	userRootID := db.State().RootPageID
+
+	// Create a fallback-only collection root in gen 2 referenced by a fallback
+	// system root, while keeping the visible user tree unchanged.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf gen2: %v", err)
+	}
+	fallbackColRootID, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(256, nil)...).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator fallback collection: %v", err)
+	}
+	fallbackColPath, fallbackColFileID := currentLeafSegmentOrFatal(t, leafLog)
+	fallbackColRawID := page.ValueLogSegmentID(fallbackColFileID)
+	refs := collectLeafRefIDsFromRoot(t, db, fallbackColRootID)
+	refsColFile := false
+	for ptr := range refs {
+		if ptr.FileID == fallbackColRawID {
+			refsColFile = true
+			break
+		}
+	}
+	if !refsColFile {
+		t.Fatalf("fallback collection root refs do not include raw file id %d", fallbackColRawID)
+	}
+	fallbackSysRootID, err := db.PublishOrderedRootIterator(0, mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(fallbackColRootID)).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator fallback system: %v", err)
+	}
+
+	// Build a RecoverableRootSet whose fallback slot differs ONLY in its
+	// system root (same UserRootPageID as visibleState).
+	db.maintenanceMu.Lock()
+	recoverableRoots, err := db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(context.Background())
+	db.maintenanceMu.Unlock()
+	if err != nil {
+		t.Fatalf("captureRecoverableRootSetForInspection: %v", err)
+	}
+	defer recoverableRoots.Release()
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if snap.state.RootPageID != userRootID {
+		t.Fatalf("userRoot changed: got %d want %d", snap.state.RootPageID, userRootID)
+	}
+
+	// Override recoverableRoots with visible + system-only fallback root.
+	base := RecoverableRoot{
+		CommitSeq:        snap.state.CommitSeq,
+		UserRootPageID:   snap.state.RootPageID,
+		SystemRootPageID: snap.state.SystemRootPageID,
+		Durable:          true,
+		Visible:          true,
+	}
+	fallback := RecoverableRoot{
+		CommitSeq:        snap.state.CommitSeq - 1,
+		UserRootPageID:   snap.state.RootPageID,
+		SystemRootPageID: fallbackSysRootID,
+		Durable:          true,
+	}
+	savedRoots := recoverableRoots.roots
+	recoverableRoots.roots = []RecoverableRoot{base, fallback}
+	defer func() { recoverableRoots.roots = savedRoots }()
+
+	// Capture visible base scan once.
+	_, _, baseFileIDs, err := collectLiveLeafGenerationIDsAndBaseFiles(context.Background(), snap, nil, nil)
+	if err != nil {
+		t.Fatalf("collectLiveLeafGenerationIDsAndBaseFiles: %v", err)
+	}
+	var fallbackScans []maintenanceReachabilityResult
+	restore := setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+		fallbackScans = append(fallbackScans, res)
+	})
+	defer restore()
+
+	recoverableLive, err := db.collectRecoverableLeafGenerationIDsWithVisibleBasis(context.Background(), recoverableRoots, snap.state, baseFileIDs, LeafGenerationMaintenanceLimits{})
+	if err != nil {
+		t.Fatalf("collectRecoverableLeafGenerationIDsWithVisibleBasis: %v", err)
+	}
+	if len(fallbackScans) != 1 {
+		t.Fatalf("expected 1 fallback scan, got %d", len(fallbackScans))
+	}
+	// Fallback scan must walk only the changed system root + its collection root
+	// (RootSets == 2), NOT the unchanged visible user tree (which has >2 pages).
+	if got := fallbackScans[0].counters.RootSets; got != 2 {
+		t.Fatalf("fallback scan RootSets=%d want 2 (changed system root + collection root, skipping visible user root)", got)
+	}
+	if got := fallbackScans[0].counters.PagesVisited; got == 0 {
+		t.Fatal("expected fallback scan to visit changed system and collection root pages")
+	}
+	// Compare exact page count against scanning only the changed system root
+	// and its collection root; if the unchanged user root were revisited,
+	// PagesVisited would include userScan.counters.PagesVisited as well.
+	expectedFallbackScan, err := db.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors:      maintenanceReachabilityLeafFileIDs,
+		ExplicitRootIDs: []uint64{fallbackSysRootID, fallbackColRootID},
+	})
+	if err != nil {
+		t.Fatalf("expected fallback scan: %v", err)
+	}
+	if fallbackScans[0].counters.PagesVisited != expectedFallbackScan.counters.PagesVisited {
+		t.Fatalf("fallback scan PagesVisited=%d want %d (changed system + collection roots only)", fallbackScans[0].counters.PagesVisited, expectedFallbackScan.counters.PagesVisited)
+	}
+	// Ensure fallback-only collection generation is protected.
+	colGenID, ok := snap.state.LeafGenerations.FileToGeneration[fallbackColRawID]
+	if !ok || colGenID == 0 {
+		t.Fatalf("missing generation for fallback collection raw file id %d", fallbackColRawID)
+	}
+	if _, live := recoverableLive[colGenID]; !live {
+		t.Fatalf("fallback-only collection generation %d (%s) not retained in recoverableLive=%v", colGenID, fallbackColPath, recoverableLive)
+	}
+}
+
+func BenchmarkMaintenanceReachability_LeafFilesDisjointUserAndSystem(b *testing.B) {
+	db, _ := openLeafGenerationGCContentionBenchDB(b)
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	opts := maintenanceReachabilityScanOptions{
+		Collectors:              maintenanceReachabilityLeafFileIDs,
+		DisableLeafSubtreeCache: true,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := db.maintenanceReachabilityScan(context.Background(), snap, opts); err != nil {
+			b.Fatalf("maintenanceReachabilityScan: %v", err)
+		}
+	}
+}
+
 func BenchmarkLeafGenerationGC_ProtectedRootsScan(b *testing.B) {
 	db, leafLog := openLeafGenerationGCContentionBenchDB(b)
 	protectedUserRootID, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(b, systemRangeKVs(128, nil)...).NewIterator(nil, nil))

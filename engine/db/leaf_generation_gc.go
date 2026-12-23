@@ -907,38 +907,22 @@ func (db *DB) collectRecoverableLeafGenerationIDsWithVisibleBasis(ctx context.Co
 		current = fallbackCurrent[0]
 	}
 	if visibleState == nil {
-		return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, captured, current, nil, limits, 0, nil)
+		return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, captured, current, nil, limits, false, 0, 0)
 	}
 	var uncovered []RecoverableRoot
-	allMatchVisibleSystem := true
 	for _, root := range captured {
 		if root.UserRootPageID == visibleState.RootPageID && root.SystemRootPageID == visibleState.SystemRootPageID {
 			continue
 		}
 		uncovered = append(uncovered, root)
-		if root.SystemRootPageID != visibleState.SystemRootPageID {
-			allMatchVisibleSystem = false
-		}
 	}
 	if len(uncovered) == 0 {
 		return roots.leafGenerationIDsForFiles(visibleBaseFileIDs, current)
 	}
-	var explicitUserOnly []uint64
-	if allMatchVisibleSystem {
-		explicitUserOnly = make([]uint64, 0, len(uncovered))
-		for _, root := range uncovered {
-			if root.UserRootPageID != 0 && root.UserRootPageID != visibleState.RootPageID {
-				explicitUserOnly = append(explicitUserOnly, root.UserRootPageID)
-			}
-		}
-		if len(explicitUserOnly) == 0 {
-			return roots.leafGenerationIDsForFiles(visibleBaseFileIDs, current)
-		}
-	}
-	return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, uncovered, current, visibleBaseFileIDs, limits, visibleState.SystemRootPageID, explicitUserOnly)
+	return db.collectRecoverableLeafGenerationIDsFromRoots(ctx, roots, uncovered, current, visibleBaseFileIDs, limits, true, visibleState.RootPageID, visibleState.SystemRootPageID)
 }
 
-func (db *DB) collectRecoverableLeafGenerationIDsFromRoots(ctx context.Context, roots *RecoverableRootSet, targetRoots []RecoverableRoot, current *leafGenerationView, seedFileIDs map[uint32]struct{}, limits LeafGenerationMaintenanceLimits, skipSystemRootID uint64, explicitRootIDs []uint64) (map[uint64]struct{}, error) {
+func (db *DB) collectRecoverableLeafGenerationIDsFromRoots(ctx context.Context, roots *RecoverableRootSet, targetRoots []RecoverableRoot, current *leafGenerationView, seedFileIDs map[uint32]struct{}, limits LeafGenerationMaintenanceLimits, skipVisible bool, skipUserRootID, skipSystemRootID uint64) (map[uint64]struct{}, error) {
 	if len(targetRoots) == 0 {
 		return roots.leafGenerationIDsForFiles(seedFileIDs, current)
 	}
@@ -946,7 +930,7 @@ func (db *DB) collectRecoverableLeafGenerationIDsFromRoots(ctx context.Context, 
 		return nil, err
 	}
 	primary := targetRoots[0]
-	if explicitRootIDs == nil && skipSystemRootID != 0 {
+	if skipVisible && skipSystemRootID != 0 {
 		for _, root := range targetRoots {
 			if root.SystemRootPageID != skipSystemRootID {
 				primary = root
@@ -965,16 +949,55 @@ func (db *DB) collectRecoverableLeafGenerationIDsFromRoots(ctx context.Context, 
 	scanOpts := maintenanceReachabilityScanOptions{
 		Collectors: maintenanceReachabilityLeafFileIDs,
 	}
-	if explicitRootIDs != nil {
-		scanOpts.ExplicitRootIDs = explicitRootIDs
+	if skipVisible {
+		// Build the exact uncovered root frontier explicitly so default root
+		// discovery never re-walks an already-covered visible user or system
+		// root while still expanding collection descriptors under each changed
+		// system root.
+		seen := make(map[uint64]struct{}, len(targetRoots)*2)
+		seenSystemRoots := make(map[uint64]struct{}, len(targetRoots))
+		explicit := make([]uint64, 0, len(targetRoots)*2)
+		addRoot := func(id uint64) {
+			if id == 0 || id == skipUserRootID || id == skipSystemRootID {
+				return
+			}
+			if _, ok := seen[id]; ok {
+				return
+			}
+			seen[id] = struct{}{}
+			explicit = append(explicit, id)
+		}
+		for _, root := range targetRoots {
+			addRoot(root.UserRootPageID)
+			sysID := root.SystemRootPageID
+			if sysID == 0 || sysID == skipSystemRootID {
+				continue
+			}
+			if _, ok := seenSystemRoots[sysID]; ok {
+				continue
+			}
+			seenSystemRoots[sysID] = struct{}{}
+			expanded, err := collectMaintenanceRootsForSystemRootWithContext(ctx, snap.idx.pager, &snap.reader, sysID)
+			if err != nil {
+				_ = snap.Close()
+				return nil, err
+			}
+			for _, mroot := range expanded {
+				addRoot(mroot.rootID)
+			}
+		}
+		if len(explicit) == 0 {
+			if closeErr := snap.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			return roots.leafGenerationIDsForFiles(seedFileIDs, current)
+		}
+		scanOpts.ExplicitRootIDs = explicit
 	} else {
 		protectedRootIDs := make([]uint64, 0, len(targetRoots))
 		protectedSystemRootIDs := make([]uint64, 0, len(targetRoots))
 		for _, root := range targetRoots {
 			protectedRootIDs = append(protectedRootIDs, root.UserRootPageID)
-			if skipSystemRootID != 0 && root.SystemRootPageID == skipSystemRootID {
-				continue
-			}
 			protectedSystemRootIDs = append(protectedSystemRootIDs, root.SystemRootPageID)
 		}
 		scanOpts.ProtectedRootIDs = protectedRootIDs

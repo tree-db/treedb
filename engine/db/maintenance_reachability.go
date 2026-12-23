@@ -351,20 +351,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var protMultApplied map[uint64]struct{}
 	if streamDirect {
 		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, baseRootCount)
-		if sharedSubtrees || (!collectValueLog && leafScan == nil && len(roots) > 1) {
+		if sharedSubtrees {
 			visitedPages = make(map[uint64]struct{}, 64)
-		}
-		if sharedSubtrees && leafScan != nil {
-			var multPages, multBytes uint64
-			var multErr error
-			protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
-			if multErr != nil {
-				return result, multErr
-			}
-			result.counters.PagesVisited += multPages
-			result.counters.PhysicalBytesRead += multBytes
-			if len(protLeafMult) > 0 {
-				protMultApplied = make(map[uint64]struct{})
+			if leafScan != nil {
+				var multPages, multBytes uint64
+				var multErr error
+				protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
+				if multErr != nil {
+					return result, multErr
+				}
+				result.counters.PagesVisited += multPages
+				result.counters.PhysicalBytesRead += multBytes
+				if len(protLeafMult) > 0 {
+					protMultApplied = make(map[uint64]struct{})
+				}
 			}
 		}
 	}

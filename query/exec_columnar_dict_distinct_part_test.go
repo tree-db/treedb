@@ -1065,3 +1065,70 @@ func BenchmarkDictDistinctPart_AB(b *testing.B) {
 		}
 	}
 }
+
+func TestDictDistinctPart_PopulateDictHashesPolicy(t *testing.T) {
+	cases := []struct {
+		name          string
+		hasFastFilter bool
+		keySlots      []int
+		fastFilter    []columnarFastPred
+		want          bool
+	}{
+		{
+			name:          "no_fast_filter_enabled",
+			hasFastFilter: false,
+			keySlots:      []int{0},
+			fastFilter:    []columnarFastPred{{kind: colPredDictLike, slotIdx: 1}},
+			want:          true,
+		},
+		{
+			name:          "same_col_neq_enabled",
+			hasFastFilter: true,
+			keySlots:      []int{0},
+			fastFilter:    []columnarFastPred{{kind: colPredDictNeq, slotIdx: 0}},
+			want:          true,
+		},
+		{
+			name:          "q22_like_and_not_like_disabled",
+			hasFastFilter: true,
+			keySlots:      []int{0},
+			fastFilter: []columnarFastPred{
+				{kind: colPredDictLike, slotIdx: 1},
+				{kind: colPredDictLike, slotIdx: 2, negated: true},
+				{kind: colPredDictNeq, slotIdx: 0},
+			},
+			want: false,
+		},
+		{
+			name:          "multi_like_disabled",
+			hasFastFilter: true,
+			keySlots:      []int{0},
+			fastFilter:    []columnarFastPred{{kind: colPredDictMultiLike, slotIdx: 1}},
+			want:          false,
+		},
+		{
+			name:          "non_key_dict_eq_disabled",
+			hasFastFilter: true,
+			keySlots:      []int{0},
+			fastFilter:    []columnarFastPred{{kind: colPredDictEq, slotIdx: 1}},
+			want:          false,
+		},
+		{
+			name:          "unknown_key_slots_with_key_dict_pred_disabled",
+			hasFastFilter: true,
+			keySlots:      nil,
+			fastFilter:    []columnarFastPred{{kind: colPredDictNeq, slotIdx: 0}},
+			want:          false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dictDistinctPartWantPopulateDictHashes(tc.hasFastFilter, tc.keySlots, tc.fastFilter)
+			if got != tc.want {
+				t.Fatalf("dictDistinctPartWantPopulateDictHashes(%v, %v, %v) = %v, want %v",
+					tc.hasFastFilter, tc.keySlots, tc.fastFilter, got, tc.want)
+			}
+		})
+	}
+}

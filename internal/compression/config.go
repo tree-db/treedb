@@ -10,7 +10,9 @@ import (
 const (
 	DefaultMinBytes   = 256
 	DefaultMinSavings = 16
-	HeaderSize        = 4
+	// HeaderSize is the legacy per-value compression header size (bytes).
+	// Value-log frame accounting uses valuelog.HeaderSize and valuelog.FrameHeaderSize.
+	HeaderSize = 4
 )
 
 var ErrCorrupt = errors.New("compression: invalid compressed value")

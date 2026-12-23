@@ -9,9 +9,9 @@ import (
 
 func TestChooseValueLogDictWriteK_SmallValuesBoostK(t *testing.T) {
 	db := &DB{}
-	got := db.chooseValueLogDictWriteK(8, 100, 12800) // avg=128
-	if got != 96 {
-		t.Fatalf("chooseValueLogDictWriteK small values: got=%d want=96", got)
+	got := db.chooseValueLogDictWriteK(8, 100, 12800) // avg=128 -> ChooseFrameGeometry groups all 100
+	if got != 100 {
+		t.Fatalf("chooseValueLogDictWriteK small values: got=%d want=100", got)
 	}
 }
 
@@ -25,9 +25,9 @@ func TestChooseValueLogDictWriteK_RespectsConfiguredMax(t *testing.T) {
 
 func TestChooseValueLogDictWriteK_LeavesLargeValuesAlone(t *testing.T) {
 	db := &DB{}
-	got := db.chooseValueLogDictWriteK(16, 10, 64<<10) // avg ~6.4KiB
-	if got != 16 {
-		t.Fatalf("chooseValueLogDictWriteK large values: got=%d want=16", got)
+	got := db.chooseValueLogDictWriteK(16, 10, 64<<10) // avg ~6.4KiB -> ChooseFrameGeometry targets 16KiB (~K=8)
+	if got != 8 {
+		t.Fatalf("chooseValueLogDictWriteK large values: got=%d want=8", got)
 	}
 }
 
@@ -77,9 +77,9 @@ func TestChooseValueLogDictWriteK_DefaultOpenForcePointersWalOffUsesForcePointer
 	if got, want := cached.valueLogDictMaxK, 128; got != want {
 		t.Fatalf("force-pointer wal-off default valueLogDictMaxK: got=%d want=%d", got, want)
 	}
-	got := cached.chooseValueLogDictWriteK(8, 100, 12800) // avg=128 -> boost to higher default max K
-	if got != 128 {
-		t.Fatalf("chooseValueLogDictWriteK force-pointer wal-off default clamp: got=%d want=128", got)
+	got := cached.chooseValueLogDictWriteK(8, 100, 12800) // avg=128 -> ChooseFrameGeometry capped by records=100
+	if got != 100 {
+		t.Fatalf("chooseValueLogDictWriteK force-pointer wal-off default clamp: got=%d want=100", got)
 	}
 }
 
@@ -89,9 +89,9 @@ func TestChooseValueLogDictWriteK_ForcePointersWalOffBoostsHigher(t *testing.T) 
 		disableJournal:        true,
 		valueLogDictMaxK:      valuelog.MaxFrameK,
 	}
-	got := db.chooseValueLogDictWriteK(8, 100, 12800) // avg=128
-	if got != 128 {
-		t.Fatalf("chooseValueLogDictWriteK force-pointer wal-off boost: got=%d want=128", got)
+	got := db.chooseValueLogDictWriteK(8, 100, 12800) // avg=128 -> ChooseFrameGeometry capped by records=100
+	if got != 100 {
+		t.Fatalf("chooseValueLogDictWriteK force-pointer wal-off boost: got=%d want=100", got)
 	}
 }
 

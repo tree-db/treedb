@@ -914,7 +914,7 @@ func TestAutoDictionaryHoldout_ComparableNoDictDecodeCost(t *testing.T) {
 		})
 	})
 
-	t.Run("explicit_override_applies_k_amplification", func(t *testing.T) {
+	t.Run("explicit_override_is_1x_not_k_amplified", func(t *testing.T) {
 		const decNsPerByte = 2.0
 		p := ChooseKForDictOptions(dict, samples[64:], ChooseKOptions{
 			CandidateK:         []int{4},
@@ -927,9 +927,9 @@ func TestAutoDictionaryHoldout_ComparableNoDictDecodeCost(t *testing.T) {
 		if p.HoldoutBestNoDictCodec == "raw" {
 			t.Fatalf("expected compressed no-dict baseline, got raw")
 		}
-		want := int64(decNsPerByte * float64(p.K) * float64(p.HoldoutRawBytes))
+		want := int64(decNsPerByte * float64(p.HoldoutRawBytes))
 		if p.HoldoutBestNoDictDecodeNs != want {
-			t.Fatalf("HoldoutBestNoDictDecodeNs=%d != K-amplified %d (k=%d raw=%d)",
+			t.Fatalf("HoldoutBestNoDictDecodeNs=%d != 1x corpus decode %d (k=%d raw=%d)",
 				p.HoldoutBestNoDictDecodeNs, want, p.K, p.HoldoutRawBytes)
 		}
 	})
@@ -972,7 +972,7 @@ func TestAutoDictionaryHoldout_NonDivisibleHoldoutUsesEvaluatedRecords(t *testin
 	if p.AvgSampleBytes != wantAvg {
 		t.Fatalf("AvgSampleBytes=%d want %d", p.AvgSampleBytes, wantAvg)
 	}
-	wantDictDec := int64(decNsPerByte*16.0*(float64(wantRaw)/16.0)) * 16
+	wantDictDec := int64(decNsPerByte*(float64(wantRaw)/16.0)) * 16
 	if gotDictDec := p.DecodeNsEstimate * int64(p.Samples); gotDictDec != wantDictDec {
 		t.Fatalf("dict decode total=%d want %d (baseline=%d)", gotDictDec, wantDictDec, p.HoldoutBestNoDictDecodeNs)
 	}

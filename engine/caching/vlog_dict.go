@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/compresspolicy"
@@ -184,6 +185,69 @@ func (db *DB) valueLogDictTrainingEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// empiricalCompressibleSample runs a fast bounded MinLZ micro-probe (and, on
+// 4-byte-aligned payloads such as float32 embeddings or int32 arrays, a
+// ByteSplit4+MinLZ probe) instead of relying on a byte-alphabet heuristic.
+func empiricalCompressibleSample(value []byte) bool {
+	if len(value) == 0 {
+		return false
+	}
+	const maxProbeBytes = 4096
+	n := len(value)
+	if n > maxProbeBytes {
+		n = maxProbeBytes
+	}
+	// Keep 4-byte alignment when truncating aligned payloads.
+	if len(value)&3 == 0 {
+		n &^= 3
+	}
+	if n <= 0 {
+		return false
+	}
+	sample := value[:n]
+	need := minlz.MaxEncodedLen(n)
+	if need < 0 {
+		return false
+	}
+	dst := make([]byte, need)
+	level := valuelog.MinLZEncodeLevel(n)
+	if out, err := minlz.Encode(dst, sample, level); err == nil && len(out) < n {
+		return true
+	}
+	if n >= 256 && n&3 == 0 {
+		elems := n >> 2
+		var split [maxProbeBytes]byte
+		p0 := split[0:elems]
+		p1 := split[elems : elems*2]
+		p2 := split[elems*2 : elems*3]
+		p3 := split[elems*3 : elems*4]
+		for i := 0; i < elems; i++ {
+			off := i << 2
+			p0[i] = sample[off+3]
+			p1[i] = sample[off+2]
+			p2[i] = sample[off+1]
+			p3[i] = sample[off]
+		}
+		if out, err := minlz.Encode(dst, split[:n], level); err == nil && len(out) < n {
+			return true
+		}
+		// Rotated-left-by-1 float32 exponent alignment (all 8 exponent bits in plane 0).
+		for i := 0; i < elems; i++ {
+			off := i << 2
+			u := uint32(sample[off]) | uint32(sample[off+1])<<8 | uint32(sample[off+2])<<16 | uint32(sample[off+3])<<24
+			r := bits.RotateLeft32(u, 1)
+			p0[i] = byte(r >> 24)
+			p1[i] = byte(r >> 16)
+			p2[i] = byte(r >> 8)
+			p3[i] = byte(r)
+		}
+		if out, err := minlz.Encode(dst, split[:n], level); err == nil && len(out) < n {
+			return true
+		}
+	}
+	return false
 }
 
 func likelyCompressibleSample(value []byte) bool {
@@ -720,13 +784,13 @@ func (db *DB) valueLogDictClassifierBypass(value []byte, probeCompression bool) 
 		return false
 	}
 	db.valueLogDictClassifySampled.Add(1)
-	if likelyCompressibleSample(value) {
+	if empiricalCompressibleSample(value) {
 		db.valueLogDictIncompressibleHitStreak.Store(0)
 		return false
 	}
 	hits := db.valueLogDictIncompressibleHitStreak.Add(1)
 	db.valueLogDictIncompressibleHits.Add(1)
-	if hits >= 1 {
+	if int(hits) >= compresspolicy.IncompressibleBypassStreak {
 		db.armValueLogDictIncompressibleHoldBytes(0)
 	}
 	db.armValueLogDictPauseBytes(0)
@@ -769,7 +833,7 @@ func (db *DB) shouldBypassValueLogDictForRecords(records []valuelog.Record, prob
 			continue
 		}
 		samples++
-		if !likelyCompressibleSample(v) {
+		if !empiricalCompressibleSample(v) {
 			incompressible++
 		}
 	}
@@ -783,11 +847,11 @@ func (db *DB) shouldBypassValueLogDictForRecords(records []valuelog.Record, prob
 	}
 	// Count classification decisions (not payload samples) so sampled/skipped share units.
 	db.valueLogDictClassifySampled.Add(1)
-	// Bypass dict work when sampled payloads are predominantly high-entropy.
+	// Bypass dict work when sampled payloads are predominantly incompressible.
 	if incompressible*4 >= samples*3 {
 		db.valueLogDictIncompressibleHits.Add(1)
 		hits := db.valueLogDictIncompressibleHitStreak.Add(1)
-		if hits >= 1 {
+		if int(hits) >= compresspolicy.IncompressibleBypassStreak {
 			db.armValueLogDictIncompressibleHoldBytes(0)
 		}
 		db.armValueLogDictPauseBytes(0)
@@ -1219,7 +1283,37 @@ func (db *DB) ensureValueLogDictTrainer() {
 			db.applyValueLogDictProfileForClass(class)
 			db.valueLogDictKick()
 		})
-		tr.SetAutotuneCandidates(candidateK, db.valueLogAutotuneOptions.CandidateHistoryBytes, db.valueLogAutotuneOptions.CandidateDictBytes)
+		// Cap candidate K to the exact admission read-amplification ceiling so
+		// K selection never chooses K=16/32 that CompeteCandidates will reject.
+		maxAdmissionK := int(compresspolicy.DefaultMaxHotReadAmpFactor)
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize ||
+			normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionDict {
+			maxAdmissionK = int(compresspolicy.DefaultMaxColdReadAmpFactor)
+		}
+		if maxAdmissionK < 1 {
+			maxAdmissionK = 1
+		}
+		boundedK := make([]int, 0, len(candidateK)+4)
+		if len(candidateK) == 0 {
+			for _, k := range []int{1, 2, 4, 8} {
+				if k <= maxAdmissionK {
+					boundedK = append(boundedK, k)
+				}
+			}
+		} else {
+			for _, k := range candidateK {
+				if k > 0 && k <= maxAdmissionK {
+					boundedK = append(boundedK, k)
+				}
+			}
+		}
+		if len(boundedK) == 0 {
+			boundedK = []int{1}
+			if maxAdmissionK > 1 {
+				boundedK = append(boundedK, maxAdmissionK)
+			}
+		}
+		tr.SetAutotuneCandidates(boundedK, db.valueLogAutotuneOptions.CandidateHistoryBytes, db.valueLogAutotuneOptions.CandidateDictBytes)
 		return tr
 	}
 	tr := buildTrainer(vlogDictClassSingleValue)
@@ -1748,12 +1842,16 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 
 func blockCodecFromHoldoutName(name string) (valuelog.BlockCodec, bool) {
 	switch name {
+	case "snappy":
+		return valuelog.BlockCodecSnappy, true
 	case "minlz":
 		return valuelog.BlockCodecMinLZ, true
 	case "lz4":
 		return valuelog.BlockCodecLZ4, true
 	case "zstd":
 		return valuelog.BlockCodecZSTD, true
+	case "zstd_bytesplit4":
+		return valuelog.BlockCodecZSTDByteSplit4, true
 	case "raw":
 		return valuelog.BlockCodecNone, true
 	default:
@@ -1775,6 +1873,7 @@ func (db *DB) admitTrainedValueLogDictProfile(class vlogDictClass, profile *comp
 		stream = compresspolicy.StreamLeafVLog
 	}
 	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	intent.Stream = stream
 	if intent.Goal == compresspolicy.GoalAuto &&
 		(intent.Override.Mode == compresspolicy.ModeDefault || intent.Override.Mode == compresspolicy.ModeAuto) {
 		// Holdout admission compares the trained dictionary against raw and the
@@ -1805,12 +1904,22 @@ func (db *DB) admitTrainedValueLogDictProfile(class vlogDictClass, profile *comp
 	if samples == 0 {
 		samples = 1
 	}
+	frameK := profile.K
+	if frameK <= 0 {
+		frameK = 1
+	}
+	dictCodec := valuelog.BlockCodecZSTD
+	if profile.DictCodec == "dict_lz4" {
+		dictCodec = valuelog.BlockCodecLZ4
+	}
 	cands := make([]compresspolicy.CandidateObservation, 0, 3)
 	cands = append(cands, compresspolicy.CandidateObservation{
 		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
 		RawBytes:           profile.HoldoutRawBytes,
 		StoredPayloadBytes: profile.HoldoutRawBytes,
 		SampleCount:        samples,
+		FrameK:             1,
+		ReadAmpFactor:      1.0,
 	})
 	if baseCodec, ok := blockCodecFromHoldoutName(profile.HoldoutBestNoDictCodec); ok && baseCodec != valuelog.BlockCodecNone {
 		cands = append(cands, compresspolicy.CandidateObservation{
@@ -1820,19 +1929,25 @@ func (db *DB) admitTrainedValueLogDictProfile(class vlogDictClass, profile *comp
 			EncodeNs:           profile.HoldoutBestNoDictEncodeNs,
 			DecodeNs:           profile.HoldoutBestNoDictDecodeNs,
 			SampleCount:        samples,
+			FrameK:             frameK,
+			ReadAmpFactor:      float64(frameK),
 		})
 	}
 	cands = append(cands, compresspolicy.CandidateObservation{
-		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true},
+		ID:                 compresspolicy.CandidateID{Codec: dictCodec, IsDict: true},
 		RawBytes:           profile.HoldoutRawBytes,
 		StoredPayloadBytes: profile.HoldoutDictStoredBytes,
 		AmortizedDictBytes: profile.HoldoutAmortizedDictBytes,
 		EncodeNs:           profile.EncodeNsEstimate * int64(samples),
 		TrainProbeNs:       profile.HoldoutBuildNs,
-		DecodeNs:           profile.DecodeNsEstimate * int64(samples),
-		SampleCount:        samples,
-		FrameK:             profile.K,
-		DictAvailable:      true,
+		// DecodeNsEstimate is 1x per-record decode ns; multiplying by samples
+		// produces 1x corpus decode ns matching EncodeNs. Point-read
+		// amplification is carried separately via FrameK and ReadAmpFactor.
+		DecodeNs:      profile.DecodeNsEstimate * int64(samples),
+		SampleCount:   samples,
+		FrameK:        frameK,
+		ReadAmpFactor: float64(frameK),
+		DictAvailable: true,
 	})
 	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, 0, cands)
 	if err != nil {
@@ -2050,49 +2165,49 @@ func (db *DB) valueLogDictPointReadCapActive() bool {
 	return hasCached
 }
 
+func (db *DB) observedValueLogDictRatio() float64 {
+	if db == nil {
+		return 0.50
+	}
+	if tr := db.valueLogDictTrainerForClass(vlogDictClassSingleValue); tr != nil {
+		if p := tr.LastProfile(); p != nil && p.TotalRatio > 0 && p.TotalRatio < 1.0 {
+			return p.TotalRatio
+		}
+	}
+	return 0.50
+}
+
 func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int {
 	k := db.clampValueLogDictK(baseK)
-	if records <= 1 || rawPayloadBytes <= 0 {
+	if db == nil || records <= 1 || rawPayloadBytes <= 0 {
 		return k
 	}
-	pointReadCap := db != nil && db.valueLogDictPointReadCapActive()
+	pointReadCap := db.valueLogDictPointReadCapActive()
 	// Preserve an authoritative K=1 downgrade (persisted or published on this DB)
-	// so tiny-value boosts cannot raise it back to 4/32/96/128.
+	// so geometry updates cannot raise it back up.
 	if k == 1 && pointReadCap {
 		return 1
 	}
-	avg := rawPayloadBytes / records
-	tinyTarget := 96
-	smallTarget := 64
-	if db != nil && db.forceValueLogPointers {
-		tinyTarget = 128
-		smallTarget = 96
-	}
-	// For tiny values, larger grouped frames materially reduce per-frame metadata
-	// and lock/write overhead in dict mode.
-	switch {
-	case avg <= 160 && k < tinyTarget:
-		k = tinyTarget
-	case avg <= 192 && k < smallTarget:
-		k = smallTarget
-	case avg <= 256 && k < 32:
-		k = 32
-	}
-	// Enforce the point-read frame geometry cap after write-time tiny-value
-	// adjustments based on durable policy or restored/published dictionary K
-	// state (never relying solely on process-local autotune profile memory).
+	var maxReadAmp float64
 	if pointReadCap {
-		geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-			Records:               records,
-			RawPayloadBytes:       rawPayloadBytes,
-			TargetCompressedBytes: db.valueLogBlockTargetBytes,
-			ObservedRatio:         0.50,
-			Codec:                 db.valueLogBlockCodec,
-			PointReadTrace:        true,
-			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
-			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
-		})
-		if geom.K > 0 && geom.K < k {
+		maxReadAmp = valuelog.DefaultPointReadMaxReadAmpFactor
+	}
+	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               records,
+		RawPayloadBytes:       rawPayloadBytes,
+		TargetCompressedBytes: db.valueLogBlockTargetBytes,
+		ObservedRatio:         db.observedValueLogDictRatio(),
+		Codec:                 db.valueLogBlockCodec,
+		PointReadTrace:        pointReadCap,
+		MaxReadAmpFactor:      maxReadAmp,
+		MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
+	})
+	if geom.K > 0 {
+		if pointReadCap {
+			if geom.K < k {
+				k = geom.K
+			}
+		} else {
 			k = geom.K
 		}
 	}

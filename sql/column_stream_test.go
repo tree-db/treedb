@@ -120,6 +120,9 @@ func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
 	// Extended-query CTE must preserve declared array types (not fall back to JSONB).
 	assertColTypes(`WITH c AS (SELECT ARRAY[1, 2, 3]::INTEGER[] AS nums) SELECT nums FROM c`,
 		[]string{"INTEGER[]"})
+	// Extended-query CTE must not mislabel UBIGINT as BIGINT via lossy scalarTypes="INT64".
+	assertColTypes(`WITH c AS (SELECT uval FROM typed_dx) SELECT uval FROM c`,
+		[]string{"UBIGINT"})
 }
 
 func isArrowBitSet(bitmap []byte, idx int) bool {

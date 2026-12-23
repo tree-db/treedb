@@ -109,6 +109,7 @@ type memTable struct {
 	rootAliases   map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
+	dbTypes           []string // Exact canonical SQL type names (e.g. "UBIGINT") where scalarTypes is lossy.
 	quantifiedTargets map[int]string
 	databaseName      string
 	catalogCtx        context.Context
@@ -216,6 +217,7 @@ func (t *memTable) defaultProjectionName(expr Expr, fallback string) string {
 func (t *memTable) inheritColumnMetadata(src *memTable) {
 	t.populateCols = src.populateCols
 	t.scalarTypes = src.scalarTypes
+	t.dbTypes = src.dbTypes
 	t.asPGArrayCols = src.asPGArrayCols
 	t.asJSONBCols = src.asJSONBCols
 }
@@ -405,6 +407,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		asPGArrayCols: t.asPGArrayCols,
 		asJSONBCols:   t.asJSONBCols,
 		scalarTypes:   t.scalarTypes,
+		dbTypes:       t.dbTypes,
 		colIndex:      idx,
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
@@ -640,16 +643,22 @@ func normalizeMemTableScalarSQLType(raw string) string {
 		if base != "" {
 			return base + "[]"
 		}
+		if strings.TrimSuffix(upper, "[]") == "INT64" {
+			return "BIGINT[]"
+		}
 		return "ARRAY"
 	}
 	switch upper {
-	case "":
+	case "", "INT64":
+		// sqlTypeToMemScalarString collapses SQLTypeInt8, SQLTypeUint64, and
+		// SQLTypeOID into "INT64"; leave scalar "INT64" unset so
+		// ColumnTypeDatabaseTypeName falls back to the actual row value kind.
 		return ""
 	case "INT2":
 		return "SMALLINT"
 	case "INT4":
 		return "INTEGER"
-	case "INT8", "INT64":
+	case "INT8":
 		return "BIGINT"
 	case "UINT64":
 		return "UBIGINT"
@@ -675,7 +684,9 @@ func memTableColumnTypes(tbl *memTable) []string {
 	var out []string
 	for i := range tbl.columns {
 		var t string
-		if i < len(tbl.scalarTypes) && tbl.scalarTypes[i] != "" {
+		if i < len(tbl.dbTypes) && tbl.dbTypes[i] != "" {
+			t = tbl.dbTypes[i]
+		} else if i < len(tbl.scalarTypes) && tbl.scalarTypes[i] != "" {
 			t = normalizeMemTableScalarSQLType(tbl.scalarTypes[i])
 		} else if tbl.isPGArray(i) {
 			t = "ARRAY"
@@ -1437,6 +1448,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var outAsPGArrayCols []bool
 	var outAsJSONBCols, outPopulateCols []bool
 	var outScalarTypes []string
+	var outDBTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
 	if src != nil {
 		qt, err := collectSelectQuantifiedParamTargets(stmt, src.exprTypeScope())
@@ -1472,6 +1484,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				if cIdx < len(src.scalarTypes) {
 					setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[cIdx])
 				}
+				if cIdx < len(src.dbTypes) && src.dbTypes[cIdx] != "" {
+					setMemScalarType(&outDBTypes, outIdx, src.dbTypes[cIdx])
+				}
 			}
 			continue
 		}
@@ -1501,6 +1516,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
 			setMemScalarType(&outScalarTypes, outIdx, sqlTypeToMemScalarString(projectedScalarTypeForMem(item.Expr, src.exprTypeScope(), src.lookupColumnType)))
+		}
+		if ce.slotOnly && ce.slotIdx < len(src.dbTypes) && src.dbTypes[ce.slotIdx] != "" {
+			setMemScalarType(&outDBTypes, outIdx, src.dbTypes[ce.slotIdx])
 		}
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
@@ -1534,6 +1552,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		res.asJSONBCols = outAsJSONBCols
 		res.populateCols = outPopulateCols
 		res.scalarTypes = outScalarTypes
+		res.dbTypes = outDBTypes
 		return res, nil
 	}
 
@@ -1830,6 +1849,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	out.asPGArrayCols = outAsPGArrayCols
 	out.asJSONBCols = outAsJSONBCols
 	out.scalarTypes = outScalarTypes
+	out.dbTypes = outDBTypes
 	out.rows = projRows
 	return out, nil
 }
@@ -1940,6 +1960,9 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		for _, column := range schema.Columns {
 			if column.Name == name {
 				setMemScalarType(&t.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+				if column.Type == collections.RowColUint64 {
+					setMemScalarType(&t.dbTypes, slot, canonicalRowColumnSQLType(column))
+				}
 				break
 			}
 		}
@@ -2399,6 +2422,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		asPGArrayCols: outAsPGArrayCols,
 		asJSONBCols:   outAsJSONBCols,
 		scalarTypes:   src.scalarTypes,
+		dbTypes:       src.dbTypes,
 		colIndex:      outIdx,
 		rootAliases:   outRoots,
 		rows:          outRows,
@@ -2505,6 +2529,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			for _, column := range schema.Columns {
 				if slot, ok := tbl.colIndex[column.Name]; ok {
 					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+					if column.Type == collections.RowColUint64 {
+						setMemScalarType(&tbl.dbTypes, slot, canonicalRowColumnSQLType(column))
+					}
 				}
 			}
 		}
@@ -2758,6 +2785,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 			asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 			scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+			dbTypes:       joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
 			colIndex:      colIdx,
 			rootAliases:   outRoots,
 			rows:          outRows,

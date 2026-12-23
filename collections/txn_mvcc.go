@@ -1097,6 +1097,12 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 					tbl.restoreMode(tx, key, prev)
 				}
 				tx.mu.Unlock()
+				if noWait {
+					return false, ErrLockNotAvailable
+				}
+				if skipLocked {
+					return false, nil
+				}
 				select {
 				case <-waitCh:
 					continue
@@ -1204,6 +1210,12 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					tbl.restoreMode(tx, key, prev)
 				}
 				tx.mu.Unlock()
+				if noWait {
+					return false, nil, false, false, ErrLockNotAvailable
+				}
+				if skipLocked {
+					return false, nil, false, false, nil
+				}
 				select {
 				case <-waitCh:
 					continue
@@ -2478,7 +2490,16 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// live-vs-snapshot validation, batch replay, and ntx.Commit() so disjoint
 	// transactions commit concurrently.
 	stagedMutations := len(prep.batches) > 0
-	concurrentNative := !validateOnly && stagedMutations && unlockCommitMu != nil && recorded != nil &&
+	hasSerializableScan := false
+	if tx.opts.Isolation == IsolationSerializable {
+		for _, st := range tx.collections {
+			if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.scanned {
+				hasSerializableScan = true
+				break
+			}
+		}
+	}
+	concurrentNative := !validateOnly && stagedMutations && !hasSerializableScan && unlockCommitMu != nil && recorded != nil &&
 		!m.changeStreamEnabled() && m.nativeJSON != nil && m.nativeJSON.db != nil &&
 		!m.nativeJSON.db.NativeCommandWALGroupCommitActive()
 	var (
@@ -2565,30 +2586,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	defer func() { _ = ntx.Close() }()
 
 	// Close the ABA window between releasing txnCommitMu and nativeJSON.Begin:
-	// write keys are reserved in txnInFlightKeys, so only unreserved read-only
-	// tracked keys and serializable scanned collections need revalidation once
-	// the native dependency basis has been captured.
-	if concurrentNative {
-		validateReads := tx.shouldValidateReadsLocked()
+	// write keys are reserved in txnInFlightKeys and serializable scans stay
+	// serialized above, so only unreserved read-only tracked keys need
+	// revalidation once the native dependency basis has been captured.
+	if concurrentNative && tx.shouldValidateReadsLocked() {
 		needsRecheck := false
 		for _, st := range tx.collections {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 				continue
 			}
-			if tx.opts.Isolation == IsolationSerializable && st.scanned {
-				needsRecheck = true
-				break
-			}
-			if validateReads {
-				for docKey := range st.reads {
-					if _, alsoWritten := st.writes[docKey]; !alsoWritten {
-						needsRecheck = true
-						break
-					}
-				}
-				if needsRecheck {
+			for docKey := range st.reads {
+				if _, alsoWritten := st.writes[docKey]; !alsoWritten {
+					needsRecheck = true
 					break
 				}
+			}
+			if needsRecheck {
+				break
 			}
 		}
 		if needsRecheck {
@@ -2598,31 +2612,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 					continue
 				}
-				if tx.opts.Isolation == IsolationSerializable && st.scanned {
-					if tx.checkCollectionVersionConflictLocked(colName) || (m.txnInFlightCols != nil && m.txnInFlightCols[colName] > 0) {
+				for docKey := range st.reads {
+					if _, alsoWritten := st.writes[docKey]; alsoWritten {
+						continue
+					}
+					if tx.checkKeyVersionConflictLocked(colName, docKey) {
 						recheckErr = ErrTxnConflict
 						break
 					}
-				}
-				if validateReads {
-					for docKey := range st.reads {
-						if _, alsoWritten := st.writes[docKey]; alsoWritten {
-							continue
-						}
-						if tx.checkKeyVersionConflictLocked(colName, docKey) {
+					if m.txnInFlightKeys != nil {
+						if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
 							recheckErr = ErrTxnConflict
 							break
 						}
-						if m.txnInFlightKeys != nil {
-							if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
-								recheckErr = ErrTxnConflict
-								break
-							}
-						}
 					}
-					if recheckErr != nil {
-						break
-					}
+				}
+				if recheckErr != nil {
+					break
 				}
 			}
 			m.txnCommitMu.Unlock()

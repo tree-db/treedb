@@ -436,6 +436,128 @@ func TestTxnMVCCReadSetABABetweenUnlockAndNativeBegin(t *testing.T) {
 	}
 }
 
+func TestTxnMVCCSerializableScanAndWriteSameCollection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr := openTxnR3BTestDB(t, tc.profile, "r3b_ser")
+			ctx := context.Background()
+
+			seed, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seed.Insert("r3b_ser", []byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			if err := seed.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer func() { _ = tx.Abort() }()
+			if _, err := tx.Scan("r3b_ser", 10, func(DocumentRecord) (bool, error) {
+				return true, nil
+			}); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if _, err := tx.Insert("r3b_ser", []byte("k2"), []byte(`{"_id":"k2","v":2}`)); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatalf("serializable scan+write commit failed with no competing writer: %v", err)
+			}
+		})
+	}
+}
+
+func TestTxnMVCCLockKeyNoWaitAndSkipLockedOnInFlightWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr := openTxnR3BTestDB(t, tc.profile, "r3b_nowait")
+			ctx := context.Background()
+
+			seed, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seed.Insert("r3b_nowait", []byte("r1"), []byte(`{"_id":"r1","v":0}`)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			if err := seed.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			writer, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("writer begin: %v", err)
+			}
+			if _, err := writer.Replace("r3b_nowait", []byte("r1"), []byte(`{"_id":"r1","v":1}`)); err != nil {
+				t.Fatalf("writer replace: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			writer.beforeNativeCommit = func() {
+				close(entered)
+				<-release
+			}
+			wDone := make(chan error, 1)
+			go func() {
+				wDone <- writer.Commit(ctx)
+			}()
+			<-entered
+
+			reader, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				close(release)
+				<-wDone
+				t.Fatalf("reader begin: %v", err)
+			}
+			defer func() { _ = reader.Abort() }()
+
+			if acq, err := reader.LockKey(ctx, "r3b_nowait", []byte("r1"), RowLockModeUpdate, true, false); acq || !errors.Is(err, ErrLockNotAvailable) {
+				close(release)
+				<-wDone
+				t.Fatalf("LockKey NOWAIT = (%v, %v), want (false, ErrLockNotAvailable)", acq, err)
+			}
+			if acq, err := reader.LockKey(ctx, "r3b_nowait", []byte("r1"), RowLockModeUpdate, false, true); acq || err != nil {
+				close(release)
+				<-wDone
+				t.Fatalf("LockKey SKIP LOCKED = (%v, %v), want (false, nil)", acq, err)
+			}
+			if acq, _, _, _, err := reader.LockKeyForReadCommittedRefresh(ctx, "r3b_nowait", []byte("r1"), RowLockModeUpdate, true, false); acq || !errors.Is(err, ErrLockNotAvailable) {
+				close(release)
+				<-wDone
+				t.Fatalf("LockKeyForReadCommittedRefresh NOWAIT = (%v, %v), want (false, ErrLockNotAvailable)", acq, err)
+			}
+			if acq, _, _, _, err := reader.LockKeyForReadCommittedRefresh(ctx, "r3b_nowait", []byte("r1"), RowLockModeUpdate, false, true); acq || err != nil {
+				close(release)
+				<-wDone
+				t.Fatalf("LockKeyForReadCommittedRefresh SKIP LOCKED = (%v, %v), want (false, nil)", acq, err)
+			}
+
+			close(release)
+			if err := <-wDone; err != nil {
+				t.Fatalf("writer commit: %v", err)
+			}
+		})
+	}
+}
+
 func BenchmarkTxnMVCCConcurrentDisjointCommit(b *testing.B) {
 	for _, tc := range []struct {
 		name    string

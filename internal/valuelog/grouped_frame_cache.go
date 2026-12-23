@@ -1818,7 +1818,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	return c.storeEntryWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, nil, nil)
 }
 
-func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) bool {
+func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) (stored bool) {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		if c != nil {
 			c.skippedDisabled.Add(1)
@@ -1890,6 +1890,18 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 	var sk *groupedFrameTinyLFU
 	var candEst uint8
 
+	origRaw, origPooled := raw, pooled
+	var releaseOversizedPooled []byte
+	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
+		releaseOversizedPooled = raw
+		raw = append([]byte(nil), raw...)
+		pooled = false
+		defer func() {
+			if stored {
+				putDecodeScratch(releaseOversizedPooled)
+			}
+		}()
+	}
 	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
 	if !s.allocated.Load() {
 		if !c.reserveWithPeerEvict(chargeBytes) {
@@ -1961,7 +1973,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, origRaw, origPooled, cowVerified, shape, pinOut, limitsOut) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2091,7 +2103,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
 					c.releaseRetained(chargeBytes)
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, origRaw, origPooled, cowVerified, shape, pinOut, limitsOut) {
 						return true
 					}
 					c.skippedAdmission.Add(1)
@@ -2191,13 +2203,24 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 	return c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, nil, nil)
 }
 
-func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) bool {
+func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) (stored bool) {
 	if c == nil || c.windowCap <= 0 || k <= 1 {
 		return false
 	}
 	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
 	if !c.shouldAdmitScanWindow(wantFP) {
 		return false
+	}
+	var releaseOversizedPooled []byte
+	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
+		releaseOversizedPooled = raw
+		raw = append([]byte(nil), raw...)
+		pooled = false
+		defer func() {
+			if stored {
+				putDecodeScratch(releaseOversizedPooled)
+			}
+		}()
 	}
 	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
 	if c.maxBytes > 0 && int64(chargeBytes) > c.maxBytes {

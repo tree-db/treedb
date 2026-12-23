@@ -1856,6 +1856,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	// Force the next READ COMMITTED RefreshSnapshot to run a full refresh so
 	// stale write baselines are pruned and st.meta is reconciled with the view.
 	tx.forceFullRefresh = true
+	tx.recomputeActiveTxnSeqLocked()
 	return nil
 }
 

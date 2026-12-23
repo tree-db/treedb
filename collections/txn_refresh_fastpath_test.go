@@ -572,3 +572,65 @@ func TestTxnReadCommittedRefreshFastPath_SavepointRestoresNativeIdentityOnRecrea
 		t.Fatalf("expected recreated collection to remain empty, got %q", string(doc))
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_RollbackOuterDiscardsInnerSavepointWatermark(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_outer_wm", true)
+	elrMustSeedBalance(t, mgr, "rc_sp_outer_wm", "k1", 10)
+	elrMustSeedBalance(t, mgr, "rc_sp_outer_wm", "k2", 20)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if err := rc.Savepoint("outer"); err != nil {
+		t.Fatalf("outer savepoint: %v", err)
+	}
+
+	seq0 := rc.startSeq
+	if _, err := rc.Replace("rc_sp_outer_wm", []byte("k1"), []byte(`{"balance":15}`)); err != nil {
+		t.Fatalf("replace k1: %v", err)
+	}
+	if err := rc.Savepoint("inner"); err != nil {
+		t.Fatalf("inner savepoint: %v", err)
+	}
+	if err := rc.StageDropCollection("rc_sp_outer_wm"); err != nil {
+		t.Fatalf("stage drop: %v", err)
+	}
+
+	// Unrelated commit advances txnSeq past seq0.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_sp_outer_wm", []byte("k2"), []byte(`{"balance":25}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh rc: %v", err)
+	}
+	if rc.startSeq <= seq0 {
+		t.Fatalf("expected startSeq to advance past %d, got %d", seq0, rc.startSeq)
+	}
+	if got := mgr.minActiveTxnSeq(nil); got != seq0 {
+		t.Fatalf("expected minActiveTxnSeq pinned at %d by inner savepoint, got %d", seq0, got)
+	}
+
+	// Rolling back to outer discards inner (the sole holder of seq0) and must
+	// immediately advance the pruning watermark without waiting for RefreshSnapshot.
+	if err := rc.RollbackToSavepoint("outer"); err != nil {
+		t.Fatalf("rollback to outer: %v", err)
+	}
+	if got := mgr.minActiveTxnSeq(nil); got != rc.startSeq {
+		t.Fatalf("expected minActiveTxnSeq to advance to %d after rolling back to outer, got %d", rc.startSeq, got)
+	}
+	if !rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=true after RollbackToSavepoint")
+	}
+}

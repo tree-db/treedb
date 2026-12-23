@@ -102,21 +102,25 @@ func cowFastShardIndex() uint8 {
 // C2 charges caller-owned cut/vector/backend-lease allocations through an
 // external lease before allocation, or ExtraBytes before private preparation.
 type COWBudget struct {
+	// Immutable pointer isolated from mutable fields by immutable limits and
+	// cold idle scratch arrays (zero extra struct size).
+	// Always nil when maintenanceChild is true (ReserveMaintenance passes allowFast=false).
+	fastExt   *cowFastExtPool
+	limits    COWLimits // immutable after NewCOWBudget
+	idleRead  [cowIdleReadMaxSlots]cowIdleReadScratch
+	idleBatch [cowIdleBatchMaxSlots]cowIdleBatchScratch
+
 	mu               sync.Mutex
-	limits           COWLimits
 	stats            COWStats
 	closed           bool
 	idleBatchCount   uint8
 	maintenanceChild bool // immutable before publication; ordinary hot path skips partition cleanup
 	idleReadCount    uint8
-	idleRead         [cowIdleReadMaxSlots]cowIdleReadScratch
-	idleBatch        [cowIdleBatchMaxSlots]cowIdleBatchScratch
 	// Exactly one coarse physical-maintenance partition. Its original parent
 	// lease is retained through Close and the last child finalizer.
 	maintenance        *COWBudget
 	reservation        *COWExternalLease
 	maintenanceRefunds uint64
-	fastExt            *cowFastExtPool // immutable after NewCOWBudget; nil for small or maintenance budgets
 	fastHeadroom       atomic.Uint64
 }
 
@@ -143,9 +147,9 @@ func newCOWBudget(limits COWLimits, allowFast bool) (*COWBudget, error) {
 		return nil, ErrCOWCapacity
 	}
 	b := &COWBudget{
+		fastExt: fastExt,
 		limits:  limits,
 		stats:   COWStats{TotalBytes: control, PeakBytes: control, ControlBytes: control},
-		fastExt: fastExt,
 	}
 	b.updateFastHeadroomLocked()
 	return b, nil
@@ -314,6 +318,16 @@ func (b *COWBudget) statsSnapshotLocked() COWStats {
 	return out
 }
 
+//go:noinline
+func (s *cowFastExtShard) recordMinAvail(newAvail uint64) {
+	for {
+		prevMin := s.minAvail.Load()
+		if newAvail >= prevMin || s.minAvail.CompareAndSwap(prevMin, newAvail) {
+			return
+		}
+	}
+}
+
 func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
 	s := &b.fastExt.shards[idx]
 	for {
@@ -329,11 +343,8 @@ func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
 		newAvail := avail - charge
 		next := ((leases + 1) << cowFastLeasesShift) | newAvail
 		if s.state.CompareAndSwap(cur, next) {
-			for {
-				prevMin := s.minAvail.Load()
-				if newAvail >= prevMin || s.minAvail.CompareAndSwap(prevMin, newAvail) {
-					break
-				}
+			if newAvail < s.minAvail.Load() {
+				s.recordMinAvail(newAvail)
 			}
 			return true
 		}
@@ -651,13 +662,18 @@ func (b *COWBudget) AcquireExternal(bytes uint64) (*COWExternalLease, error) {
 // resized, split, shrunk, or transferred into idle read scratch.
 func (b *COWBudget) AcquireExternalValue(bytes uint64) (COWExternalLease, error) {
 	var idx uint8
-	fastEligible := !b.maintenanceChild && b.fastExt != nil && bytes <= cowFastExtMaxLease
+	// b.fastExt is always nil when b.maintenanceChild is true.
+	fastEligible := b.fastExt != nil && bytes <= cowFastExtMaxLease
 	if fastEligible {
 		idx = cowFastShardIndex()
 		if b.tryFastAcquire(idx, bytes) {
 			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx + 1, embedded: true}, nil
 		}
 	}
+	return b.acquireExternalValueSlow(idx, bytes, fastEligible)
+}
+
+func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligible bool) (COWExternalLease, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {

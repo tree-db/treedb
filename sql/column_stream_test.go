@@ -116,6 +116,10 @@ func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
 		[]string{"TEXT"})
 	assertColTypes(`SELECT a.payload, b.payload FROM join_a a JOIN join_b b ON a.id = b.id`,
 		[]string{"BIGINT", "TEXT"})
+
+	// Extended-query CTE must preserve declared array types (not fall back to JSONB).
+	assertColTypes(`WITH c AS (SELECT ARRAY[1, 2, 3]::INTEGER[] AS nums) SELECT nums FROM c`,
+		[]string{"INTEGER[]"})
 }
 
 func isArrowBitSet(bitmap []byte, idx int) bool {
@@ -399,6 +403,7 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 		{"star_non_columnar", `SELECT * FROM row_only_t`, nil},
 		{"limit_uint64_overflow_literal", `SELECT id FROM col_stream_t LIMIT 9223372036854775808`, nil},
 		{"limit_uint64_overflow_param", `SELECT id FROM col_stream_t LIMIT $1`, []any{uint64(math.MaxInt64) + 1}},
+		{"limit_string_param", `SELECT id FROM col_stream_t LIMIT $1`, []any{"5"}},
 	}
 	for _, tc := range unsupportedQueries {
 		emits := 0
@@ -412,6 +417,22 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 		if emits != 0 {
 			t.Fatalf("%s: emits=%d want 0 (no partial emits)", tc.name, emits)
 		}
+	}
+
+	// Verify LIMIT $1 accepts int16 and qualified projection preserves output name.
+	var qualName string
+	qualRows := 0
+	if err := QueryColumnBatches(ctx, db, `SELECT t.id FROM col_stream_t t LIMIT $1`, []any{int16(2)}, func(b *ColumnBatch) error {
+		qualRows += b.Rows
+		if len(b.Columns) > 0 {
+			qualName = b.Columns[0].Name
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("qualified int16 LIMIT QueryColumnBatches: %v", err)
+	}
+	if qualRows != 2 || qualName != "t.id" {
+		t.Fatalf("qualified LIMIT got rows=%d name=%q want rows=2 name=%q", qualRows, qualName, "t.id")
 	}
 
 	// Verify session search_path resolution before lookup / eligibility checks.
@@ -456,6 +477,24 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	}
 	if spRows != 1 || spID != 99 {
 		t.Fatalf("search_path got rows=%d id=%d want rows=1 id=99", spRows, spID)
+	}
+
+	// Verify configured max_memory_bytes fails closed with ErrColumnStreamUnsupported and zero emits.
+	if _, err := conn.ExecContext(ctx, `SET max_memory_bytes = 1024`); err != nil {
+		t.Fatalf("SET max_memory_bytes: %v", err)
+	}
+	memEmits := 0
+	err = conn.Raw(func(dc any) error {
+		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, func(*ColumnBatch) error {
+			memEmits++
+			return nil
+		})
+	})
+	if !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("max_memory_bytes err=%v want ErrColumnStreamUnsupported", err)
+	}
+	if memEmits != 0 {
+		t.Fatalf("max_memory_bytes emits=%d want 0", memEmits)
 	}
 
 	// Verify uint64 > math.MaxInt64 fails closed cleanly with zero partial emits

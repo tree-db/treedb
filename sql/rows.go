@@ -163,11 +163,15 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	out := make([]string, len(outCols))
 	anySet := false
 	outIdx := 0
+	hasTypedStar := hasCol && (meta.Options.Engine == collections.EngineColumn || meta.Options.ColumnStore.OmitPrimaryKeyIndex)
 	for _, item := range sel.Select {
 		if outIdx >= len(outCols) {
 			break
 		}
 		if item.Star {
+			if isExplicitZeroColumnTable(meta) {
+				continue
+			}
 			if hasRow {
 				for _, rc := range meta.Options.RowSchema.Columns {
 					if outIdx >= len(outCols) {
@@ -181,7 +185,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				}
 				continue
 			}
-			if hasCol {
+			if hasTypedStar {
 				if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
 					for _, colName := range *meta.Options.DeclaredColumns {
 						if outIdx >= len(outCols) {
@@ -211,8 +215,14 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				}
 				continue
 			}
-			// Unknown star expansion: avoid guessing types from output aliases.
-			return nil
+			// Document/hybrid table without RowSchema: compiler expands SELECT * to (_id, _doc).
+			outIdx++ // _id: leave unset so value-kind fallback infers actual type
+			if outIdx < len(outCols) {
+				out[outIdx] = "TEXT" // _doc
+				anySet = true
+				outIdx++
+			}
+			continue
 		}
 		if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
 			switch len(id.Parts) {

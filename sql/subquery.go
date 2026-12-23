@@ -633,6 +633,64 @@ func execExtendedSelect(
 	return execExtendedSelectWithLoader(ctx, mgr, stmt, params, opts, nil)
 }
 
+func normalizeMemTableScalarSQLType(raw string) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if strings.HasSuffix(upper, "[]") {
+		base := normalizeMemTableScalarSQLType(strings.TrimSuffix(upper, "[]"))
+		if base != "" {
+			return base + "[]"
+		}
+		return "ARRAY"
+	}
+	switch upper {
+	case "":
+		return ""
+	case "INT2":
+		return "SMALLINT"
+	case "INT4":
+		return "INTEGER"
+	case "INT8", "INT64":
+		return "BIGINT"
+	case "UINT64":
+		return "UBIGINT"
+	case "FLOAT4":
+		return "REAL"
+	case "FLOAT8", "FLOAT64", "DOUBLE":
+		return "DOUBLE PRECISION"
+	case "BOOL":
+		return "BOOLEAN"
+	case "STRING":
+		return "TEXT"
+	case "BYTES":
+		return "BYTEA"
+	default:
+		return upper
+	}
+}
+
+func memTableColumnTypes(tbl *memTable) []string {
+	if tbl == nil || len(tbl.columns) == 0 {
+		return nil
+	}
+	var out []string
+	for i := range tbl.columns {
+		var t string
+		if i < len(tbl.scalarTypes) && tbl.scalarTypes[i] != "" {
+			t = normalizeMemTableScalarSQLType(tbl.scalarTypes[i])
+		} else if tbl.isPGArray(i) {
+			t = "ARRAY"
+		}
+		if t == "" {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(tbl.columns))
+		}
+		out[i] = t
+	}
+	return out
+}
+
 func execExtendedSelectWithLoader(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -687,7 +745,7 @@ func execExtendedSelectWithLoader(
 		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
 		return &explainRows{plan: plan}, nil
 	}
-	return &memTableRows{cols: tbl.columns, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
+	return &memTableRows{cols: tbl.columns, colTypes: memTableColumnTypes(tbl), rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {

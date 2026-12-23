@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"treedb.dev/collections"
@@ -168,6 +167,10 @@ func queryColumnBatchesOnConn(
 		}
 	}
 
+	qopts := sc.effectiveQueryOptsWithCtx(ctx)
+	if qopts.MaxScanDocs > 0 || qopts.MaxMemoryBytes > 0 {
+		return fmt.Errorf("%w: query scan/memory limits are not enforced on direct column batch streaming", ErrColumnStreamUnsupported)
+	}
 	reqCols, err := resolveColumnStreamSpecs(col, resolvedSel)
 	if err != nil {
 		return err
@@ -211,14 +214,14 @@ func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
 				return -1, fmt.Errorf("%w: negative LIMIT", ErrColumnStreamUnsupported)
 			}
 			return int64(v), nil
-		case int64:
+		case int8:
 			if v < 0 {
 				return -1, fmt.Errorf("%w: negative LIMIT", ErrColumnStreamUnsupported)
 			}
-			return v, nil
-		case uint64:
-			if v > math.MaxInt64 {
-				return -1, fmt.Errorf("%w: LIMIT exceeds int64 range", ErrColumnStreamUnsupported)
+			return int64(v), nil
+		case int16:
+			if v < 0 {
+				return -1, fmt.Errorf("%w: negative LIMIT", ErrColumnStreamUnsupported)
 			}
 			return int64(v), nil
 		case int32:
@@ -226,12 +229,27 @@ func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
 				return -1, fmt.Errorf("%w: negative LIMIT", ErrColumnStreamUnsupported)
 			}
 			return int64(v), nil
-		case string:
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || n < 0 {
-				return -1, fmt.Errorf("%w: invalid LIMIT parameter", ErrColumnStreamUnsupported)
+		case int64:
+			if v < 0 {
+				return -1, fmt.Errorf("%w: negative LIMIT", ErrColumnStreamUnsupported)
 			}
-			return n, nil
+			return v, nil
+		case uint:
+			if uint64(v) > math.MaxInt64 {
+				return -1, fmt.Errorf("%w: LIMIT exceeds int64 range", ErrColumnStreamUnsupported)
+			}
+			return int64(v), nil
+		case uint8:
+			return int64(v), nil
+		case uint16:
+			return int64(v), nil
+		case uint32:
+			return int64(v), nil
+		case uint64:
+			if v > math.MaxInt64 {
+				return -1, fmt.Errorf("%w: LIMIT exceeds int64 range", ErrColumnStreamUnsupported)
+			}
+			return int64(v), nil
 		default:
 			return -1, fmt.Errorf("%w: unsupported LIMIT parameter type %T", ErrColumnStreamUnsupported, args[idx])
 		}
@@ -425,7 +443,7 @@ func resolveColumnStreamSpecs(col *collections.Collection, sel *SelectStmt) ([]q
 		if !ok {
 			return nil, fmt.Errorf("%w: column %q is not a streamable typed column", ErrColumnStreamUnsupported, colName)
 		}
-		outName := info.outputName
+		outName := defaultExprName(id, info.outputName)
 		if item.Alias != "" {
 			outName = item.Alias
 		}

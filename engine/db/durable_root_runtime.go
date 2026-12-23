@@ -2526,8 +2526,10 @@ func (db *DB) materializeDurableRootCandidateV1(candidate *durableRootPublishCan
 	if generation == nil {
 		return errors.New("missing durable-root COW generation")
 	}
-	if err := candidate.idx.pager.Truncate(generation.HighWater()); err != nil {
-		return fmt.Errorf("extend durable index: %w", err)
+	if hw := generation.HighWater(); hw > candidate.idx.pager.PageCount() {
+		if err := candidate.idx.pager.Truncate(hw); err != nil {
+			return fmt.Errorf("extend durable index: %w", err)
+		}
 	}
 	if err := candidate.prepared.Candidate().WritePagesToV1(durablePagerSinkV1{pager: candidate.idx.pager}); err != nil {
 		return fmt.Errorf("write durable-root COW pages: %w", err)

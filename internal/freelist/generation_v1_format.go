@@ -384,18 +384,21 @@ func LoadGenerationV1(src PageSource, ref GenerationRefV1) (*FreelistGenerationV
 	if record.GenerationID != g.generationID || record.BaseID != g.parentGenerationID || uint32(len(record.metadataPages())) != binary.LittleEndian.Uint32(b[104:108]) || uint32(len(record.pendingMetadata())) != binary.LittleEndian.Uint32(b[108:112]) {
 		return nil, ErrGenerationFormat
 	}
-	var target ReservationExtentV1
-	targets := 0
+	var targets []ReservationExtentV1
+	var targetTotal uint64
 	for _, extent := range record.Extents {
 		if extent.Kind == ReservationTargetMetadata {
-			target = extent
-			targets++
+			if extent.Count == 0 {
+				return nil, ErrGenerationFormat
+			}
+			targets = append(targets, extent)
+			targetTotal += uint64(extent.Count)
 		}
 	}
-	if targets != 1 || target.Count == 0 {
+	if len(targets) == 0 || targetTotal == 0 {
 		return nil, ErrGenerationFormat
 	}
-	ownership := &metadataOwnershipV2{generation: g.generationID, start: target.StartPageID, end: target.StartPageID + uint64(target.Count)}
+	ownership := &metadataOwnershipV2{generation: g.generationID, extents: targets, total: targetTotal}
 	if !ownership.contains(ref.HeaderPageID) {
 		return nil, ErrGenerationFormat
 	}
@@ -414,7 +417,7 @@ func LoadGenerationV1(src PageSource, ref GenerationRefV1) (*FreelistGenerationV
 	if err != nil {
 		return nil, err
 	}
-	if ownership.pages != uint64(target.Count) {
+	if ownership.pages != ownership.total {
 		return nil, ErrGenerationFormat
 	}
 	rootPage, err := src.ReadPage(rootID)
@@ -439,11 +442,28 @@ func stateNodeKindV2(n *stateNode) byte {
 	return 0
 }
 
-// metadataOwnershipV2 accounts for the pre-reserved current-generation interval
-// without a second inventory. Shared ancestors belong to older generations.
-type metadataOwnershipV2 struct{ generation, start, end, pages uint64 }
+// metadataOwnershipV2 accounts for the pre-reserved current-generation metadata
+// extents without a second inventory. Shared ancestors belong to older generations.
+type metadataOwnershipV2 struct {
+	generation uint64
+	extents    []ReservationExtentV1 // sorted, disjoint, normalized ReservationTargetMetadata
+	pages      uint64
+	total      uint64
+}
 
-func (m *metadataOwnershipV2) contains(id uint64) bool { return id >= m.start && id < m.end }
+func (m *metadataOwnershipV2) contains(id uint64) bool {
+	n := len(m.extents)
+	if n == 1 {
+		e := m.extents[0]
+		return id >= e.StartPageID && id-e.StartPageID < uint64(e.Count)
+	}
+	idx := sort.Search(n, func(i int) bool { return m.extents[i].StartPageID > id })
+	if idx == 0 {
+		return false
+	}
+	e := m.extents[idx-1]
+	return id >= e.StartPageID && id-e.StartPageID < uint64(e.Count)
+}
 
 func loadStateRefV2(src PageSource, id uint64, kind byte, maxGeneration uint64, exactGeneration, root bool, highWater uint64, seen map[uint64]struct{}, parentDepth int, ownershipArgs ...*metadataOwnershipV2) (*stateNode, error) {
 	fail := func() (*stateNode, error) { return nil, ErrGenerationFormat }

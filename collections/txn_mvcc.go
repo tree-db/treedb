@@ -347,6 +347,7 @@ type txnCollectionState struct {
 	snapExisted       map[string]bool   // cached snapshot existence for written/read keys
 	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
 	snapBaseSeq       map[string]uint64 // per-key txn sequence when baseline was captured
+	rowLockCount      int
 	hasWrites         bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
@@ -760,7 +761,12 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	if ticket := m.currentELRTicket(); ticket > tx.elrDepTicket {
 		tx.elrDepTicket = ticket
 	}
-	minTrackedSeq := newSeq
+	tx.recomputeActiveTxnSeqLocked()
+	return closeErr
+}
+
+func (tx *Transaction) recomputeActiveTxnSeqLocked() {
+	minTrackedSeq := tx.startSeq
 	for _, st := range tx.collections {
 		for _, ks := range st.snapBaseSeq {
 			if ks < minTrackedSeq {
@@ -768,15 +774,12 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 		}
 	}
-	m.updateActiveTxnSeq(tx, minTrackedSeq)
-	return closeErr
+	tx.manager.updateActiveTxnSeq(tx, minTrackedSeq)
 }
 
 func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
-	for k := range tx.rowLocks {
-		if k.collection == colName {
-			return true
-		}
+	if st := tx.collections[colName]; st != nil {
+		return st.rowLockCount > 0
 	}
 	return false
 }
@@ -1223,6 +1226,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				if !ok {
+					st.rowLockCount++
+				}
 				tx.rowLocks[key] = mode
 			}
 			tx.hasRowLocks = true
@@ -1383,6 +1389,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 				}
 				if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+					if !ok {
+						st.rowLockCount++
+					}
 					tx.rowLocks[key] = mode
 				}
 				tx.hasRowLocks = true
@@ -1395,6 +1404,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
 			}
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				if !ok {
+					st.rowLockCount++
+				}
 				tx.rowLocks[key] = mode
 			}
 			tx.hasRowLocks = true
@@ -1445,21 +1457,33 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	key := txnKeyID{collection: collectionName, docID: string(id)}
 	tbl := getRowLockTable(tx.manager)
 	if !existed {
-		hadColLock := tx.hasRowLockOnCollectionLocked(collectionName)
+		_, wasLocked := tx.rowLocks[key]
 		tbl.releaseOne(tx, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
-		if hadColLock && !tx.hasRowLockOnCollectionLocked(collectionName) {
-			tx.forceFullRefresh = true
+		st := tx.collections[collectionName]
+		if wasLocked && st != nil {
+			if st.rowLockCount > 0 {
+				st.rowLockCount--
+			}
+			if st.rowLockCount == 0 {
+				tx.forceFullRefresh = true
+			}
 		}
-		if !tx.shouldTrackReadsLocked() {
-			if st := tx.collections[collectionName]; st != nil {
-				_, hasStagedWrite := st.writes[key.docID]
-				if !hasStagedWrite {
-					delete(st.reads, key.docID)
-					delete(st.snapExisted, key.docID)
-					delete(st.snapDocCache, key.docID)
-					delete(st.snapBaseSeq, key.docID)
+		if !tx.shouldTrackReadsLocked() && st != nil {
+			_, hasStagedWrite := st.writes[key.docID]
+			if !hasStagedWrite {
+				deletedOldBaseline := false
+				if ks, ok := st.snapBaseSeq[key.docID]; ok && ks < tx.startSeq {
+					deletedOldBaseline = true
+				}
+				delete(st.reads, key.docID)
+				delete(st.snapExisted, key.docID)
+				delete(st.snapDocCache, key.docID)
+				delete(st.snapBaseSeq, key.docID)
+				if deletedOldBaseline {
+					tx.forceFullRefresh = true
+					tx.recomputeActiveTxnSeqLocked()
 				}
 			}
 		}
@@ -1468,6 +1492,11 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	tbl.restoreMode(tx, key, prevMode)
 	if tx.rowLocks == nil {
 		tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+	}
+	if _, alreadyLocked := tx.rowLocks[key]; !alreadyLocked {
+		if st := tx.collections[collectionName]; st != nil {
+			st.rowLockCount++
+		}
 	}
 	tx.rowLocks[key] = prevMode
 	tx.hasRowLocks = true

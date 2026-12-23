@@ -328,3 +328,52 @@ func TestTxnReadCommittedRefreshFastPath_StageReplaceAllDocumentsForcesFullRefre
 		t.Fatalf("expected forceFullRefresh cleared after full refresh")
 	}
 }
+
+func TestTxnReadCommittedRefreshFastPath_RestoreRowLockAdvancesWatermark(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_rowlock_wm", true)
+	elrMustSeedBalance(t, mgr, "rc_rowlock_wm", "k1", 10)
+	elrMustSeedBalance(t, mgr, "rc_rowlock_wm", "k2", 20)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	seq0 := rc.startSeq
+	if _, err := rc.LockKey(context.Background(), "rc_rowlock_wm", []byte("k1"), RowLockModeUpdate, false, false); err != nil {
+		t.Fatalf("lock k1: %v", err)
+	}
+
+	// Concurrent commit on k2 advances txnSeq past seq0.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_rowlock_wm", []byte("k2"), []byte(`{"balance":25}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh rc: %v", err)
+	}
+	if rc.startSeq <= seq0 {
+		t.Fatalf("expected startSeq to advance past %d, got %d", seq0, rc.startSeq)
+	}
+	if got := mgr.minActiveTxnSeq(nil); got != seq0 {
+		t.Fatalf("expected minActiveTxnSeq pinned at %d while k1 lock held, got %d", seq0, got)
+	}
+
+	// Releasing k1 deletes its old lock-only baseline and must immediately advance the watermark.
+	rc.RestoreRowLock("rc_rowlock_wm", []byte("k1"), RowLockModeNone, false)
+	if got := mgr.minActiveTxnSeq(nil); got != rc.startSeq {
+		t.Fatalf("expected minActiveTxnSeq to advance to %d after releasing k1 lock, got %d", rc.startSeq, got)
+	}
+	if !rc.forceFullRefresh {
+		t.Fatalf("expected forceFullRefresh=true after releasing last lock / old baseline")
+	}
+}

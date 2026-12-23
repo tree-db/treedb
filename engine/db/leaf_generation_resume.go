@@ -77,6 +77,8 @@ type leafGenerationResumeSession struct {
 	totalBytes       int64
 	hasEntries       atomic.Bool
 	planResumeActive atomic.Bool
+	reuseEpoch       atomic.Uint64
+	planManifestRev  uint64
 }
 
 var leafGenerationResumeSessions sync.Map // map[weak.Pointer[DB]]*leafGenerationResumeSession
@@ -129,7 +131,30 @@ func (s *leafGenerationResumeSession) clearLocked() {
 	s.countByDepth = [maxLeafGenerationResumeDepth + 1]int{}
 	s.totalEntries = 0
 	s.totalBytes = 0
+	s.planManifestRev = 0
 	s.hasEntries.Store(false)
+}
+
+func (s *leafGenerationResumeSession) syncPlanManifestRevision(rev uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.planManifestRev != rev {
+		for pageID, entry := range s.plan {
+			delete(s.plan, pageID)
+			s.totalEntries--
+			s.totalBytes -= entry.bytes
+			s.countByDepth[entry.depth]--
+		}
+		if s.totalEntries <= 0 {
+			s.totalEntries = 0
+			s.totalBytes = 0
+			s.hasEntries.Store(false)
+		}
+		s.planManifestRev = rev
+	}
+	s.mu.Unlock()
 }
 
 func (s *leafGenerationResumeSession) prepareForIndexGen(db *DB, idx *indexGen, verifyAlways bool) bool {
@@ -169,7 +194,11 @@ func (s *leafGenerationResumeSession) prepareForIndexGen(db *DB, idx *indexGen, 
 }
 
 func (s *leafGenerationResumeSession) onReusePage(pageID uint64) {
-	if s == nil || !s.hasEntries.Load() {
+	if s == nil {
+		return
+	}
+	s.reuseEpoch.Add(1)
+	if !s.hasEntries.Load() {
 		return
 	}
 	s.mu.Lock()

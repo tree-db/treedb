@@ -572,7 +572,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 
-	resumeActive := opts.resumeSession != nil && opts.resumeSession.prepareForIndexGen(db, snap.idx, verifyAlways)
+	resumeActive := opts.resumeSession != nil && opts.resumePageBudget > 0 && opts.resumeSession.prepareForIndexGen(db, snap.idx, verifyAlways)
+	var scanReuseEpoch uint64
+	if resumeActive {
+		scanReuseEpoch = opts.resumeSession.reuseEpoch.Load()
+	}
 	resumeGC := resumeActive && collectLeafFiles && !collectValueLog && !collectLeafTotals && !opts.ExcludePrimaryLeafFileIDs
 	resumePlan := resumeActive && collectLeafTotals && !collectLeafFiles && !collectValueLog && !streamDirect
 	var resumeFileIDStacks [maxLeafGenerationResumeDepth + 1][]uint32
@@ -587,7 +591,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				slices.Sort(ids)
 				ids = slices.Compact(ids)
 			}
-			if opts.resumeSession.storeGC(snap.idx, pageID, depth, ids) {
+			if opts.resumeSession.reuseEpoch.Load() == scanReuseEpoch && opts.resumeSession.storeGC(snap.idx, pageID, depth, ids) {
 				result.resumeStored++
 			}
 			if depth > 0 {
@@ -662,6 +666,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			if leafCacheOnly {
 				if stats, ok := db.loadLeafGenerationSubtreeStats(pageID); ok {
+					result.leafGenerationLive.usedSubtreeCache = true
 					result.counters.MemoHits++
 					leafMemo[pageID] = stats
 					return stats, nil
@@ -860,7 +865,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		saveResumeGC(pageID, depth)
 		if resumePlan && depth <= maxLeafGenerationResumeDepth && !resumeIncomplete[depth] {
-			if opts.resumeSession.storePlan(snap.idx, pageID, depth, entry.leafTotals) {
+			if opts.resumeSession.reuseEpoch.Load() == scanReuseEpoch && opts.resumeSession.storePlan(snap.idx, pageID, depth, entry.leafTotals) {
 				result.resumeStored++
 			}
 		}

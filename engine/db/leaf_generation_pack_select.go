@@ -194,7 +194,7 @@ func appendStandaloneConsolidationCandidates(sel LeafGenerationPackSelection, pl
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && sel.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
 			continue
 		}
-		if !opts.Force {
+		if !opts.Force && plan.ConsolidationCandidates < compactStorageFullConsolidateSmallGenStandaloneCount {
 			if ok, _ := leafGenerationPackSelectionThresholdsOK(sel.BytesDead+gen.BytesDead, sel.BytesToCopy+gen.BytesToCopy, opts); !ok {
 				continue
 			}

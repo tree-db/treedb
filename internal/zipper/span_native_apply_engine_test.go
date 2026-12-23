@@ -584,6 +584,10 @@ func TestSpanNativeApplyLeafLogOutputPreparedWorkerAppends(t *testing.T) {
 }
 
 func TestSpanNativeApplyLeafLogOutputRoutesWorkerRangesToSelectedLanes(t *testing.T) {
+	prevMinOpBytes := spanNativeMinOpBytesForPerWorkerLeafLogLane
+	spanNativeMinOpBytesForPerWorkerLeafLogLane = 0
+	t.Cleanup(func() { spanNativeMinOpBytesForPerWorkerLeafLogLane = prevMinOpBytes })
+
 	_, serial := newReadOnlyPrepareZipper(t)
 	serial.SetOuterLeavesInValueLog(true)
 	serialStore := newBatchMemoryLeafPageStore()
@@ -646,7 +650,52 @@ func TestSpanNativeApplyLeafLogOutputRoutesWorkerRangesToSelectedLanes(t *testin
 	}
 }
 
+func TestSpanNativeApplyLeafLogOutputSmallFlushStaysOnDefaultLane(t *testing.T) {
+	_, native := newReadOnlyPrepareZipper(t)
+	native.SetOuterLeavesInValueLog(true)
+	nativeStore := newLaneRecordingLeafPageLog()
+	native.SetLeafPageLog(nativeStore)
+	native.SetLeafPageReader(nativeStore)
+
+	nativeRoot := buildReadOnlyPrepareRootWithKeys(t, native, 16384)
+	nativeStore.resetObservations()
+
+	delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
+	defer func() { _ = delta.Close() }()
+	value := bytes.Repeat([]byte("v"), 180)
+	for a := 0; a < 40; a++ {
+		anchor := a*400 + 17
+		for j := 0; j < 16; j++ {
+			key := []byte(fmt.Sprintf("key-%06d-%03d", anchor, j))
+			if err := delta.Set(key, value); err != nil {
+				t.Fatalf("Set anchor=%d j=%d: %v", anchor, j, err)
+			}
+		}
+	}
+
+	result, err := native.ApplyWithOptions(nativeRoot, delta, ApplyOptions{SpanNativeApply: true, ParallelApplyConcurrency: 4})
+	if err != nil {
+		t.Fatalf("span-native ApplyWithOptions: %v", err)
+	}
+	if !result.SpanNativeUsed || result.SpanNativeWorkers < 2 {
+		t.Fatalf("span-native used/workers=%v/%d", result.SpanNativeUsed, result.SpanNativeWorkers)
+	}
+	counts := nativeStore.observedAppendCounts()
+	if counts[0] == 0 {
+		t.Fatalf("default lane appends=0 want >0 for small flush; counts=%v", counts)
+	}
+	for lane, count := range counts {
+		if lane > 0 && count > 0 {
+			t.Fatalf("unexpected per-worker lane %d appends=%d on small flush; counts=%v", lane, count, counts)
+		}
+	}
+}
+
 func TestSpanNativeApplyLeafLogOutputLanesFollowWorkerID(t *testing.T) {
+	prevMinOpBytes := spanNativeMinOpBytesForPerWorkerLeafLogLane
+	spanNativeMinOpBytesForPerWorkerLeafLogLane = 0
+	t.Cleanup(func() { spanNativeMinOpBytesForPerWorkerLeafLogLane = prevMinOpBytes })
+
 	_, native := newReadOnlyPrepareZipper(t)
 	native.SetOuterLeavesInValueLog(true)
 	store := newLaneRecordingLeafPageLog()
@@ -706,6 +755,10 @@ func TestSpanNativeApplyLeafLogOutputLanesFollowWorkerID(t *testing.T) {
 }
 
 func TestSpanNativeApplyLeafLogOutputSelectedLaneFailureReturnsBeforeReduce(t *testing.T) {
+	prevMinOpBytes := spanNativeMinOpBytesForPerWorkerLeafLogLane
+	spanNativeMinOpBytesForPerWorkerLeafLogLane = 0
+	t.Cleanup(func() { spanNativeMinOpBytesForPerWorkerLeafLogLane = prevMinOpBytes })
+
 	_, native := newReadOnlyPrepareZipper(t)
 	native.SetOuterLeavesInValueLog(true)
 	store := newLaneRecordingLeafPageLog()

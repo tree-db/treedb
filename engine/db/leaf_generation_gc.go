@@ -453,20 +453,7 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 	}
 	if !ledgerFastPath {
 		session := db.leafGenerationResumeSession()
-		if haveLedgerBasis && !hasProtectedRoots && opts.scanPageBudget == 0 {
-			// Single L5 scan seeds both live generation totals and the ledger so
-			// subsequent GC and Plan calls resolve on the O(generations) fast path.
-			var seededTotals map[uint64]leafGenerationLiveTotals
-			liveGenerations, baseFileIDs, seededTotals, visitedPages, savedSubtrees, err = collectLiveLeafGenerationIDsBaseFilesAndTotals(ctx, snap, session)
-			if err == nil && ledger != nil && seededTotals != nil {
-				ledger.seed(ledgerBasis, seededTotals)
-				if !db.readOnly {
-					db.persistLeafGenerationLedger()
-				}
-			}
-		} else {
-			liveGenerations, _, baseFileIDs, visitedPages, savedSubtrees, err = collectLiveLeafGenerationIDsAndBaseFilesWithBudget(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, session, opts.scanPageBudget)
-		}
+		liveGenerations, _, baseFileIDs, visitedPages, savedSubtrees, err = collectLiveLeafGenerationIDsAndBaseFilesWithBudget(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, session, opts.scanPageBudget)
 		if err != nil {
 			if savedSubtrees > 0 && errors.Is(err, ErrLeafGenerationScanIncomplete) {
 				outcome.stats.PartialProgress = true

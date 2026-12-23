@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -246,11 +247,22 @@ func assertPlanMatchesFreshScan(t *testing.T, db *DB, label string, wantScans in
 	if err != nil {
 		t.Fatalf("%s: fresh scan: %v", label, err)
 	}
+	planByGen := make(map[uint64]LeafGenerationPlanGeneration, len(plan.Generations))
 	for _, g := range plan.Generations {
+		planByGen[g.GenerationID] = g
 		want := fresh.Generations[g.GenerationID]
 		if g.LivePages != want.LivePages || g.BytesLive != want.LiveBytes {
 			t.Fatalf("%s: gen %d mismatch: plan={pages:%d bytes:%d} fresh={pages:%d bytes:%d}",
 				label, g.GenerationID, g.LivePages, g.BytesLive, want.LivePages, want.LiveBytes)
+		}
+	}
+	for genID, want := range fresh.Generations {
+		if want.LivePages == 0 && want.LiveBytes == 0 {
+			continue
+		}
+		if _, ok := planByGen[genID]; !ok {
+			t.Fatalf("%s: fresh scan found live gen %d ({pages:%d bytes:%d}) omitted from plan.Generations",
+				label, genID, want.LivePages, want.LiveBytes)
 		}
 	}
 	return plan
@@ -523,15 +535,92 @@ func TestLeafGenerationLedger_RejectsMismatchedHeaderOnLoad(t *testing.T) {
 	if len(data) < leafGenerationLedgerHeaderSize+leafGenerationLedgerTrailerSize {
 		t.Fatalf("unexpected ledger length %d", len(data))
 	}
-	origRev := binary.LittleEndian.Uint64(data[56:64])
-	if origRev == 0 {
-		t.Log("manifestRevision is 0 in WALOffRelaxed unpersisted manifest test; skipping rev bump assertion")
-	}
+	// Baseline clean reload must hit the warm ledger with 0 scans.
+	db, leafLog = openLeafLedgerTestDB(t, dir)
+	assertPlanMatchesFreshScan(t, db, "clean-reload", 0)
+	closeNoErr(t, leafLog)
+	closeNoErr(t, db)
 
+	// Re-read persisted ledger, alter manifestRevision in the header, recompute
+	// CRC so only the header/basis check rejects it, and verify fail-closed re-seed.
+	tampered, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadLen := len(tampered) - leafGenerationLedgerTrailerSize
+	origRev := binary.LittleEndian.Uint64(tampered[56:64])
+	binary.LittleEndian.PutUint64(tampered[56:64], origRev+1)
+	binary.LittleEndian.PutUint32(tampered[payloadLen:], crc.Checksum(tampered[:payloadLen]))
+	if err := os.WriteFile(ledgerPath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, leafLog = openLeafLedgerTestDB(t, dir)
+	assertPlanMatchesFreshScan(t, db, "mismatched-manifest-revision", 1)
+	assertPlanMatchesFreshScan(t, db, "warm-after-mismatch-reseed", 0)
+	closeNoErr(t, leafLog)
+	closeNoErr(t, db)
+
+	// Also verify mismatched commitSeq with valid CRC is rejected fail-closed.
+	tamperedSeq, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqPayloadLen := len(tamperedSeq) - leafGenerationLedgerTrailerSize
+	origSeq := binary.LittleEndian.Uint64(tamperedSeq[16:24])
+	binary.LittleEndian.PutUint64(tamperedSeq[16:24], origSeq+1)
+	binary.LittleEndian.PutUint32(tamperedSeq[seqPayloadLen:], crc.Checksum(tamperedSeq[:seqPayloadLen]))
+	if err := os.WriteFile(ledgerPath, tamperedSeq, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	db, leafLog = openLeafLedgerTestDB(t, dir)
 	defer closeNoErr(t, leafLog)
 	defer closeNoErr(t, db)
-	assertPlanMatchesFreshScan(t, db, "clean-reload", 0)
+	assertPlanMatchesFreshScan(t, db, "mismatched-commit-seq", 1)
+	assertPlanMatchesFreshScan(t, db, "warm-after-seq-mismatch-reseed", 0)
+}
+
+func TestLeafGenerationLedger_SeedDoesNotOverwriteNewerValidState(t *testing.T) {
+	l := newLeafGenerationLedger()
+	inc := testLeafGenIncarnation()
+	newer := leafGenerationLedgerBasis{
+		commitSeq:                  20,
+		userRootPageID:             2,
+		systemRootPageID:           3,
+		leafGenerationStateVersion: 5,
+		manifestRevision:           7,
+		incarnation:                inc,
+	}
+	older := leafGenerationLedgerBasis{
+		commitSeq:                  19,
+		userRootPageID:             1,
+		systemRootPageID:           3,
+		leafGenerationStateVersion: 4,
+		manifestRevision:           6,
+		incarnation:                inc,
+	}
+	wantTotals := map[uint64]leafGenerationLiveTotals{2: {LivePages: 4, LiveBytes: 16384}}
+	l.seed(newer, wantTotals)
+	l.mu.Lock()
+	l.stageRetirementLocked(19, 1, 1, 4096)
+	l.mu.Unlock()
+
+	// Older scan must not replace newer valid state or wipe staged history.
+	l.seed(older, map[uint64]leafGenerationLiveTotals{1: {LivePages: 9, LiveBytes: 36864}})
+	l.mu.RLock()
+	if l.basis.commitSeq != newer.commitSeq || !reflect.DeepEqual(l.totals, wantTotals) || len(l.staged) != 1 {
+		l.mu.RUnlock()
+		t.Fatalf("older seed overwrote newer ledger: basis=%+v totals=%+v staged=%+v", l.basis, l.totals, l.staged)
+	}
+	l.mu.RUnlock()
+
+	// Equal basis must also preserve staged retirement history.
+	l.seed(newer, map[uint64]leafGenerationLiveTotals{2: {LivePages: 99, LiveBytes: 99}})
+	l.mu.RLock()
+	if !reflect.DeepEqual(l.totals, wantTotals) || len(l.staged) != 1 {
+		l.mu.RUnlock()
+		t.Fatalf("equal seed overwrote valid ledger: totals=%+v staged=%+v", l.totals, l.staged)
+	}
+	l.mu.RUnlock()
 }
 
 func TestLeafGenerationLedger_ClearsGroupedCacheOnInvalidateAndSeed(t *testing.T) {

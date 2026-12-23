@@ -116,6 +116,7 @@ type leafGenerationLedgerStagedRetirement struct {
 //     adding 0 leaf_vlog records and 0 value_vlog pointers.
 type leafGenerationLedger struct {
 	disabled                   atomic.Bool
+	persistMu                  sync.Mutex // lock order: persistMu -> mu
 	mu                         sync.RWMutex
 	valid                      bool
 	dirty                      bool
@@ -326,6 +327,17 @@ func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[
 		clean[genID] = t
 	}
 	l.mu.Lock()
+	// Never overwrite a valid ledger that matches or has already advanced past
+	// this scan's basis on the same physical index incarnation (preserving staged
+	// retirement history and avoiding sequence-gap invalidation).
+	if l.valid && l.basis.incarnation.samePhysical(basis.incarnation) {
+		if l.basis.commitSeq > basis.commitSeq ||
+			(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion > basis.leafGenerationStateVersion) ||
+			(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion == basis.leafGenerationStateVersion && l.basis.manifestRevision >= basis.manifestRevision) {
+			l.mu.Unlock()
+			return
+		}
+	}
 	l.loadAttempted = true
 	l.valid = true
 	l.dirty = true
@@ -830,6 +842,11 @@ func (db *DB) persistLeafGenerationLedger() {
 		return
 	}
 	path := db.leafGenerationLedgerPath()
+	// Serialize snapshot, atomic write, and dirty-clear so concurrent callers
+	// can never write an older snapshot over a newer persisted file or skip
+	// flushing stale state on Close.
+	l.persistMu.Lock()
+	defer l.persistMu.Unlock()
 	l.mu.Lock()
 	if !l.valid {
 		l.mu.Unlock()
@@ -1123,32 +1140,6 @@ func (db *DB) collectProtectedOnlyLeafGenerationIDs(
 		return nil, err
 	}
 	return mapLeafFileIDsToGenerations(snap.state.LeafGenerations, scan.leafFileIDs)
-}
-
-func collectLiveLeafGenerationIDsBaseFilesAndTotals(
-	ctx context.Context,
-	snap *Snapshot,
-	session *leafGenerationResumeSession,
-) (map[uint64]struct{}, map[uint32]struct{}, map[uint64]leafGenerationLiveTotals, uint64, int, error) {
-	live := make(map[uint64]struct{})
-	if snap == nil || snap.db == nil || snap.state == nil || snap.state.LeafGenerations == nil || snap.idx == nil || snap.idx.pager == nil {
-		return live, nil, nil, 0, 0, nil
-	}
-	runLeafGenerationLiveScanHook()
-	scan, err := snap.db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
-		Collectors:              maintenanceReachabilityLeafFileIDs | maintenanceReachabilityLeafGenerationTotals,
-		DisableLeafSubtreeCache: true,
-		disableStreamDirect:     true,
-		resumeSession:           session,
-	})
-	if err != nil {
-		return nil, nil, nil, scan.counters.PagesVisited, scan.resumeStored, err
-	}
-	live, err = mapLeafFileIDsToGenerations(snap.state.LeafGenerations, scan.leafFileIDs)
-	if err != nil {
-		return nil, nil, nil, scan.counters.PagesVisited, scan.resumeStored, err
-	}
-	return live, scan.baseLeafFileIDs, scan.leafGenerationLive.Generations, scan.counters.PagesVisited, scan.resumeStored, nil
 }
 
 func mapLeafFileIDsToGenerations(view *leafGenerationView, leafFileIDs map[uint32]struct{}) (map[uint64]struct{}, error) {

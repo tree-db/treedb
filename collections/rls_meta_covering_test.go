@@ -4,18 +4,49 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	treedb "treedb.dev"
 )
 
+func openColumnOnlyRLSTestCol(t *testing.T, name string, indexes []IndexDefinition, cols []ColumnStoreColumn) *Collection {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open durable backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    name,
+		Indexes: indexes,
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNone,
+				Columns:         cols,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return col
+}
+
 func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
-	_, col := openGeneralRLSTestCol(t, "rls_pure_meta", `, "options": {
-		"column_sidecars": {
-			"retained_payload": "none",
-			"columns": [
-				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
-				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
-			]
-		}
-	}`)
+	col := openColumnOnlyRLSTestCol(t, "rls_pure_meta", nil, []ColumnStoreColumn{
+		{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	})
 
 	// Flush separate pure-tenant parts for t1 and t2.
 	if _, err := col.InsertBatch(
@@ -110,16 +141,39 @@ func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
 }
 
 func TestRLS_CoveringIndexCountDocuments(t *testing.T) {
-	_, col := openGeneralRLSTestCol(t, "rls_cov_cnt", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}], "options": {"column_sidecars": {"retained_payload": "none", "columns": [{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true}, {"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"}]}}`)
-	if _, err := col.InsertBatch(
+	_, mgr := openRowSchemaTestDB(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "rls_cov_cnt",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, Nullable: false, PrimaryKey: true},
+					{Name: "tenant_id", Type: RowColString, Nullable: false},
+					{Name: "val", Type: RowColInt64, Nullable: false},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_cov_cnt")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
 		[][]byte{[]byte("1"), []byte("2"), []byte("3")},
-		[][]byte{
-			[]byte(`{"tenant_id":"t1","val":1}`),
-			[]byte(`{"tenant_id":"t1","val":2}`),
-			[]byte(`{"tenant_id":"t2","val":3}`),
+		[][]RowValue{
+			{RowInt64(1), RowString("t1"), RowInt64(1)},
+			{RowInt64(2), RowString("t1"), RowInt64(2)},
+			{RowInt64(3), RowString("t2"), RowInt64(3)},
 		},
 	); err != nil {
-		t.Fatalf("InsertBatch: %v", err)
+		t.Fatalf("InsertRowBatch: %v", err)
 	}
 	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 

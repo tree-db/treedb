@@ -456,6 +456,9 @@ func TestLeafGenerationPlan_ResumesAcrossTightBudgets(t *testing.T) {
 	// batch commits) so the budgeted plan starts completely cold and must
 	// resume solely via leafGenerationResumeSession across multiple slices.
 	db.clearLeafGenerationReachabilityCaches()
+	if l := db.existingLeafGenerationLedger(); l != nil {
+		l.invalidate()
+	}
 	db.leafGenerationResumeSession().detach()
 	prevLimit := leafSubtreeCacheMaxPagerPagesOverride.Swap(1)
 	defer leafSubtreeCacheMaxPagerPagesOverride.Store(prevLimit)
@@ -493,6 +496,9 @@ func TestLeafGenerationPlan_ResumesAcrossTightBudgets(t *testing.T) {
 	}
 	// Warm resume session must now complete the same budgeted plan in a single slice.
 	db.clearLeafGenerationReachabilityCaches()
+	if l := db.existingLeafGenerationLedger(); l != nil {
+		l.invalidate()
+	}
 	warmPlan, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{
 		Force:          true,
 		scanPageBudget: pageBudget,

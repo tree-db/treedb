@@ -12,6 +12,7 @@ import (
 // only a successful point-put/point-delete DATA apply publishes the bound receipt.
 type rawLeafEvidence struct {
 	old, next     PointerRefCounts
+	addedPtrs     []page.LeafLogPtr
 	retiredPtrs   []page.LeafLogPtr
 	pager         *pager.Pager
 	input, output uint64
@@ -32,22 +33,29 @@ func (e *rawLeafEvidence) merge(src *rawLeafEvidence) error {
 			return err
 		}
 	}
+	if len(src.addedPtrs) > 0 {
+		e.addedPtrs = append(e.addedPtrs, src.addedPtrs...)
+	}
 	if len(src.retiredPtrs) > 0 {
 		e.retiredPtrs = append(e.retiredPtrs, src.retiredPtrs...)
 	}
 	return nil
 }
 func (e *rawLeafEvidence) replacement(old, next page.ChildRef, splits []Split) error {
+	unchanged := len(splits) == 0 && old.Kind == page.ChildRefLeafLog && next.Kind == page.ChildRefLeafLog && next.Log == old.Log
 	if old.Kind == page.ChildRefLeafLog {
 		if err := checkedRawCount(&e.old, old.Log.ValueLogFileID(), 1); err != nil {
 			return err
 		}
-		if !(len(splits) == 0 && next.Kind == page.ChildRefLeafLog && next.Log == old.Log) {
+		if !unchanged {
 			e.retiredPtrs = append(e.retiredPtrs, old.Log)
 		}
 	}
 	add := func(ref page.ChildRef) error {
 		if ref.Kind == page.ChildRefLeafLog {
+			if !unchanged {
+				e.addedPtrs = append(e.addedPtrs, ref.Log)
+			}
 			return checkedRawCount(&e.next, ref.Log.ValueLogFileID(), 1)
 		}
 		return nil
@@ -81,6 +89,7 @@ func (e *rawLeafEvidence) mergeReplace(left, right, merged page.ChildRef) error 
 		return err
 	}
 	if merged.Kind == page.ChildRefLeafLog {
+		e.addedPtrs = append(e.addedPtrs, merged.Log)
 		return checkedRawCount(&e.next, merged.Log.ValueLogFileID(), 1)
 	}
 	return nil
@@ -94,11 +103,13 @@ func (e *rawLeafEvidence) rebalanceReplace(oldLeft, oldRight, newLeft, newRight 
 		return err
 	}
 	if newLeft.Kind == page.ChildRefLeafLog {
+		e.addedPtrs = append(e.addedPtrs, newLeft.Log)
 		if err := checkedRawCount(&e.next, newLeft.Log.ValueLogFileID(), 1); err != nil {
 			return err
 		}
 	}
 	if newRight.Kind == page.ChildRefLeafLog {
+		e.addedPtrs = append(e.addedPtrs, newRight.Log)
 		if err := checkedRawCount(&e.next, newRight.Log.ValueLogFileID(), 1); err != nil {
 			return err
 		}
@@ -123,6 +134,20 @@ func (z *Zipper) RawLeafReferenceDelta(result *ApplyResult, input, output uint64
 	}
 	e.next.ForEach(func(id uint32, n uint64) bool { err = visit(id, int64(n)); return err == nil })
 	return err == nil, err
+}
+
+// RawLeafReferencePtrs returns the exact added and retired outer-leaf pointers
+// recorded for the given (input, output) root transition on z.pager.
+// Unchanged self-replacements are omitted from both slices.
+func (z *Zipper) RawLeafReferencePtrs(result *ApplyResult, input, output uint64) (added, retired []page.LeafLogPtr, exact bool) {
+	if z == nil || result == nil || result.RootID != output {
+		return nil, nil, false
+	}
+	e := &result.rawLeaves
+	if e.pager == nil || e.pager != z.pager || e.input != input || e.output != output {
+		return nil, nil, false
+	}
+	return e.addedPtrs, e.retiredPtrs, true
 }
 
 // RetiredOuterLeafPtrs returns the outer-leaf pointers superseded or removed

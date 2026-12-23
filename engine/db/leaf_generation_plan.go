@@ -395,9 +395,35 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	plan.CurrentCommitSeq = snap.state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
 
-	liveScan, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, opts.scanPageBudget)
-	if err != nil {
-		return plan, err
+	hasProtectedRoots := len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0
+	var (
+		liveScan     leafGenerationLiveScanStats
+		ledgerHit    bool
+		ledgerBasis  leafGenerationLedgerBasis
+		haveLedBasis bool
+	)
+	if !hasProtectedRoots {
+		if ledger := db.leafGenerationLedger(); ledger != nil {
+			if b, ok := captureLeafGenerationLedgerBasis(snap, manifest); ok {
+				ledgerBasis = b
+				haveLedBasis = true
+				liveScan, ledgerHit = ledger.lookupPlanTotals(db, ledgerBasis)
+			}
+		}
+	}
+	if !ledgerHit {
+		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, opts.scanPageBudget)
+		if err != nil {
+			return plan, err
+		}
+		if haveLedBasis && !hasProtectedRoots {
+			if ledger := db.leafGenerationLedger(); ledger != nil {
+				ledger.seed(ledgerBasis, liveScan.Generations)
+				if !db.readOnly {
+					db.persistLeafGenerationLedger()
+				}
+			}
+		}
 	}
 	plan, err = db.leafGenerationPlanFromLiveStatsWithActiveFiles(ctx, opts, snap.state, manifest, liveScan, currentLeafLogRawFileIDs)
 	if err != nil {
@@ -1385,6 +1411,15 @@ func (cache *leafGenerationGroupedFrameScanCache) len() int {
 		return 0
 	}
 	return len(cache.frames)
+}
+
+func (cache *leafGenerationGroupedFrameScanCache) clear() {
+	if cache == nil {
+		return
+	}
+	clear(cache.frames)
+	cache.order = cache.order[:0]
+	cache.next = 0
 }
 
 func (info leafGenerationGroupedFrameInfo) liveByteContribution(subIndex uint16) (uint32, bool) {

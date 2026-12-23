@@ -1306,6 +1306,23 @@ func mergeValueLogRefDeltaInto(dst **valueLogRefDelta, src *valueLogRefDelta) {
 			(*dst).rawExact = false
 		}
 	}
+	if first {
+		(*dst).leafPtrsExact = src.leafPtrsExact
+		(*dst).leafRawIndexID, (*dst).leafRawInput = src.leafRawIndexID, src.leafRawInput
+		(*dst).leafRawOutput = src.leafRawOutput
+		if src.leafPtrsExact {
+			(*dst).leafAddedPtrs = append((*dst).leafAddedPtrs[:0], src.leafAddedPtrs...)
+			(*dst).leafRetiredPtrs = append((*dst).leafRetiredPtrs[:0], src.leafRetiredPtrs...)
+		}
+	} else if !src.leafPtrsExact || !(*dst).leafPtrsExact || (*dst).leafRawIndexID != src.leafRawIndexID || (*dst).leafRawOutput != src.leafRawInput {
+		(*dst).leafPtrsExact = false
+		(*dst).leafAddedPtrs = (*dst).leafAddedPtrs[:0]
+		(*dst).leafRetiredPtrs = (*dst).leafRetiredPtrs[:0]
+	} else {
+		(*dst).leafRawOutput = src.leafRawOutput
+		(*dst).leafAddedPtrs = append((*dst).leafAddedPtrs, src.leafAddedPtrs...)
+		(*dst).leafRetiredPtrs = append((*dst).leafRetiredPtrs, src.leafRetiredPtrs...)
+	}
 	(*dst).requiresCandidateProjection = (*dst).requiresCandidateProjection || src.requiresCandidateProjection
 	(*dst).allowEmptyDependencyReuse = (*dst).allowEmptyDependencyReuse || src.allowEmptyDependencyReuse
 	(*dst).outerLeafDependencyReuse = (*dst).outerLeafDependencyReuse || src.outerLeafDependencyReuse

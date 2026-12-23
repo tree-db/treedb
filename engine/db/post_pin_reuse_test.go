@@ -706,3 +706,118 @@ func BenchmarkPostPinReuse_OnePinOverwriteBloat(b *testing.B) {
 		})
 	}
 }
+
+func openSeededPostPinBenchDB(b *testing.B, disablePostPinReuse bool, numKeys int) (*DB, [][]byte, [][]byte) {
+	b.Helper()
+	d, err := Open(Options{
+		Dir:                    b.TempDir(),
+		DisableBackgroundPrune: true,
+		DisablePostPinReuse:    disablePostPinReuse,
+	})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	keys := make([][]byte, numKeys)
+	payloads := make([][]byte, 26)
+	for p := range payloads {
+		payloads[p] = bytes.Repeat([]byte{byte('A' + p)}, 512)
+	}
+	batch := d.NewBatch()
+	for k := 0; k < numKeys; k++ {
+		key := []byte(fmt.Sprintf("k-%04d", k))
+		keys[k] = key
+		if err := batch.Set(key, payloads[k%len(payloads)]); err != nil {
+			_ = batch.Close()
+			_ = d.Close()
+			b.Fatalf("seed Set %d: %v", k, err)
+		}
+	}
+	if err := batch.WriteSync(); err != nil {
+		_ = batch.Close()
+		_ = d.Close()
+		b.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = batch.Close()
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		b.Fatalf("Checkpoint: %v", err)
+	}
+	return d, keys, payloads
+}
+
+func BenchmarkPostPinReuse_NoLaggingReaderCommit(b *testing.B) {
+	const numKeys = 256
+	for _, tc := range []struct {
+		name    string
+		disable bool
+	}{
+		{name: "disabled", disable: true},
+		{name: "default_on", disable: false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			d, keys, payloads := openSeededPostPinBenchDB(b, tc.disable, numKeys)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := d.SetSync(keys[i%numKeys], payloads[i%len(payloads)]); err != nil {
+					b.Fatalf("SetSync %d: %v", i, err)
+				}
+			}
+			b.StopTimer()
+			floor := d.PinAndFreelistFloorSnapshot()
+			if floor.PostPin.Enabled != !tc.disable {
+				b.Fatalf("PostPin.Enabled=%v want %v", floor.PostPin.Enabled, !tc.disable)
+			}
+			if floor.PostPin.Active || floor.PostPin.Activations != 0 {
+				b.Fatalf("expected inactive PostPin tracker without lagging readers, got %+v", floor.PostPin)
+			}
+			if err := d.Close(); err != nil {
+				b.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkPostPinReuse_NoLaggingReaderReusePlan(b *testing.B) {
+	const numKeys = 256
+	for _, tc := range []struct {
+		name    string
+		disable bool
+	}{
+		{name: "disabled", disable: true},
+		{name: "default_on", disable: false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			d, _, _ := openSeededPostPinBenchDB(b, tc.disable, numKeys)
+			d.durablePublishMu.Lock()
+			current := d.durableRoot
+			var sink durableRootReusePlanV1
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				plan, err := d.durableRootReusePlanForPublishV1(current)
+				if err != nil {
+					d.durablePublishMu.Unlock()
+					_ = d.Close()
+					b.Fatalf("durableRootReusePlanForPublishV1: %v", err)
+				}
+				sink = plan
+			}
+			b.StopTimer()
+			d.durablePublishMu.Unlock()
+			if sink.useInterval != !tc.disable {
+				b.Fatalf("useInterval=%v want %v", sink.useInterval, !tc.disable)
+			}
+			floor := d.PinAndFreelistFloorSnapshot()
+			if floor.PostPin.Enabled != !tc.disable {
+				b.Fatalf("PostPin.Enabled=%v want %v", floor.PostPin.Enabled, !tc.disable)
+			}
+			if floor.PostPin.Active || floor.PostPin.Activations != 0 {
+				b.Fatalf("expected inactive PostPin tracker without lagging readers, got %+v", floor.PostPin)
+			}
+			if err := d.Close(); err != nil {
+				b.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}

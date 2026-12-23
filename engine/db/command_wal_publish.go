@@ -450,6 +450,10 @@ const (
 	checkpointFallbackMinRatioRetiredPages uint64 = 64
 )
 
+// testConvergeFallbackWriteHook is a test-only fault-injection hook invoked
+// immediately before writing the converged durable fallback meta slot.
+var testConvergeFallbackWriteHook func(fallback uint64) error
+
 // convergeDurableRootFallbackIfHighRetiredDebt writes the already-durable
 // selected DurableMetaV1 to the lagging alternate slot when retired index page
 // debt is material, without advancing CommitSeq or DurableSeq. Caller must hold
@@ -541,19 +545,31 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 			return err
 		}
 	}
-	if err := writeDurableMetaSlotV1(durablePagerSinkV1{pager: idx.pager}, fallback, selectedMeta); err != nil {
-		if clonedResources != nil {
-			_ = db.releaseCapturedRootResources(clonedResources)
+	writeFallback := func() error {
+		if testConvergeFallbackWriteHook != nil {
+			if err := testConvergeFallbackWriteHook(fallback); err != nil {
+				return err
+			}
+		}
+		return writeDurableMetaSlotV1(durablePagerSinkV1{pager: idx.pager}, fallback, selectedMeta)
+	}
+	if err := writeFallback(); err != nil {
+		poisonErr := errors.Join(err, ErrRecoveryRequired)
+		db.publicationPoisoned.Store(true)
+		if runtime != nil && runtime.poison == nil {
+			runtime.poison = poisonErr
 		}
 		unlockAll()
-		return err
+		return poisonErr
 	}
 	if err := idx.pager.Sync(); err != nil {
-		if clonedResources != nil {
-			_ = db.releaseCapturedRootResources(clonedResources)
+		poisonErr := errors.Join(err, ErrRecoveryRequired)
+		db.publicationPoisoned.Store(true)
+		if runtime != nil && runtime.poison == nil {
+			runtime.poison = poisonErr
 		}
 		unlockAll()
-		return err
+		return poisonErr
 	}
 	previousResources := db.durableRoot.slotResources[fallback]
 	db.durableRoot.slotCommit[fallback] = selectedCommit

@@ -153,7 +153,7 @@ func tryAcquireBgIndexVacuumGateWithPriority(w *bgIndexVacuumWorker, isHighDebt 
 			}
 			if bgIndexVacuumHighDebtOwner == nil || bgIndexVacuumHighDebtOwner == w {
 				bgIndexVacuumHighDebtOwner = w
-				bgIndexVacuumHighDebtUntil = now.Add(backgroundIndexVacuumHighDebtGateReserveWindow).UnixNano()
+				bgIndexVacuumHighDebtUntil = time.Now().Add(backgroundIndexVacuumHighDebtGateReserveWindow).UnixNano()
 			}
 			bgIndexVacuumHighDebtMu.Unlock()
 		}
@@ -946,7 +946,8 @@ func (w *bgIndexVacuumWorker) highFreelistDebtFromSnapshot(snap backenddb.IndexV
 	if w.consecutiveRetryFailures.Load() >= backgroundIndexVacuumMaxPriorityRetries {
 		return false
 	}
-	return snap.FreelistReclaimable >= backgroundIndexVacuumHighDebtReclaimablePages
+	return snap.FreelistReclaimable >= backgroundIndexVacuumHighDebtReclaimablePages &&
+		snap.FreelistReclaimablePPM >= uint64(w.freelistReclaimableRatioThreshold())
 }
 
 // Stop terminates the background vacuum loop and waits for it to exit.
@@ -984,6 +985,7 @@ func (w *bgIndexVacuumWorker) runOnceContext(ctx context.Context, db *DB) {
 
 func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, force bool) error {
 	if w.unsupported.Load() {
+		clearBgIndexVacuumHighDebtReservation(w)
 		if force {
 			return errVacuumUnsupported
 		}
@@ -993,6 +995,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	now := time.Now()
 	state, ok := db.backend.StateToken()
 	if !ok || db.backend.IsClosing() {
+		clearBgIndexVacuumHighDebtReservation(w)
 		if force {
 			return ErrClosed
 		}
@@ -1000,6 +1003,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	}
 	deferredActive := !force && w.deferredVectorBuildActive(now, db)
 	if !force && db.backend.BulkIngestActive() {
+		clearBgIndexVacuumHighDebtReservation(w)
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
 		w.bulkIngestSkips.Add(1)
@@ -1008,6 +1012,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		return nil
 	}
 	if deferredActive {
+		clearBgIndexVacuumHighDebtReservation(w)
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
 		w.deferredVectorBuildSkips.Add(1)
@@ -1024,6 +1029,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	if !force && backlogBytes > 0 {
 		consecutive := w.backlogConsecutiveSkips.Load()
 		if consecutive < uint64(w.maxBacklogSkipThreshold()) {
+			clearBgIndexVacuumHighDebtReservation(w)
 			consecutive++
 			w.backlogConsecutiveSkips.Store(consecutive)
 			w.backlogSkips.Add(1)
@@ -1069,6 +1075,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		} else {
 			consecutive := w.foregroundConsecutiveSkips.Load()
 			if consecutive < uint64(w.maxBacklogSkipThreshold()) {
+				clearBgIndexVacuumHighDebtReservation(w)
 				w.foregroundConsecutiveSkips.Store(consecutive + 1)
 				w.foregroundSkips.Add(1)
 				w.lastOutcome.Store(backgroundIndexVacuumOutcomeForegroundSkip)
@@ -1084,6 +1091,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	}
 
 	if !force && !forcedAfterBacklog && !forcedAfterForeground && w.lastProbeValid && !w.retryProbe && state.CommitSeq == w.lastProbeCommitSeq && !w.freelistDebtChangedSinceLastProbeUsing(loadFreelistSnap) {
+		clearBgIndexVacuumHighDebtReservation(w)
 		w.lastOutcome.Store(backgroundIndexVacuumOutcomeUnchanged)
 		w.finishRun(now, "")
 		return nil

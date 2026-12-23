@@ -3,6 +3,7 @@ package kv
 import (
 	"context"
 	"testing"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -210,5 +211,32 @@ func TestBgIndexVacuum_HighDebtBypassesForegroundSkipAndPrioritizesGate(t *testi
 	if highProbes != 2 || highVacuums != 2 {
 		t.Fatalf("expected high-debt DB to claim prioritized gate, got probes=%d vacuums=%d outcome=%s",
 			highProbes, highVacuums, highW.lastOutcome.Load())
+	}
+
+	// 3. >=64 MiB free but below freelistReclaimableRatioThreshold() must NOT be
+	// treated as high-debt (no foreground bypass and no gate reservation).
+	belowRatioSnap := backenddb.IndexVacuumFreelistDebtSnapshot{
+		TotalPages:               100_000,
+		FreelistReclaimable:      16384,   // 64 MiB
+		FreelistReclaimablePPM:   163_840, // < 250_000 threshold
+		FreelistReclaimableValid: true,
+	}
+	if highW.highFreelistDebtFromSnapshot(belowRatioSnap, true) {
+		t.Fatal("expected highFreelistDebtFromSnapshot=false when ratio PPM is below threshold")
+	}
+
+	// 4. Early skip exits must clear any stale reservation held by the worker.
+	bgIndexVacuumHighDebtMu.Lock()
+	bgIndexVacuumHighDebtOwner = highW
+	bgIndexVacuumHighDebtUntil = time.Now().Add(time.Minute).UnixNano()
+	bgIndexVacuumHighDebtMu.Unlock()
+	highW.unsupported.Store(true)
+	highW.runOnceContext(context.Background(), highDB)
+	highW.unsupported.Store(false)
+	bgIndexVacuumHighDebtMu.Lock()
+	ownerAfterSkip := bgIndexVacuumHighDebtOwner
+	bgIndexVacuumHighDebtMu.Unlock()
+	if ownerAfterSkip == highW {
+		t.Fatal("expected early skip exit to clear high-debt reservation")
 	}
 }

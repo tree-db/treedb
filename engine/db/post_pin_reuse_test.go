@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -998,5 +999,72 @@ func TestCheckpoint_ConvergesLaggingSlotUnderHighRetiredPageDebt(t *testing.T) {
 	got, err = rebound.Get([]byte("k-00000"))
 	if err != nil || !bytes.Equal(got, wantVal) {
 		t.Fatalf("rebound.Get mismatch: err=%v len=%d want=%d", err, len(got), len(wantVal))
+	}
+}
+
+func TestCheckpoint_FallbackConvergencePoisonsOnMetaWriteError(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const numKeys = 4096
+	val1 := bytes.Repeat([]byte("a"), 256)
+	b := d.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val1); err != nil {
+			t.Fatalf("seed Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("seed Checkpoint: %v", err)
+	}
+
+	for round := 0; round < 2; round++ {
+		val := bytes.Repeat([]byte{byte('b' + round)}, 256)
+		b = d.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%05d", i)), val); err != nil {
+				t.Fatalf("overwrite %d Set %d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("overwrite %d Write: %v", round, err)
+		}
+		_ = b.Close()
+	}
+
+	injected := fmt.Errorf("injected fallback meta write error")
+	prevHook := testConvergeFallbackWriteHook
+	testConvergeFallbackWriteHook = func(uint64) error { return injected }
+	defer func() { testConvergeFallbackWriteHook = prevHook }()
+
+	err = d.Checkpoint()
+	if err == nil || !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, injected) {
+		t.Fatalf("expected error wrapping injected and ErrRecoveryRequired, got %v", err)
+	}
+	if !d.publicationPoisoned.Load() {
+		t.Fatal("expected db.publicationPoisoned=true after fallback meta write error")
+	}
+	d.mu.RLock()
+	rt := d.rootPublication
+	d.mu.RUnlock()
+	if rt != nil {
+		rt.mu.Lock()
+		poison := rt.poison
+		rt.mu.Unlock()
+		if poison == nil || !errors.Is(poison, ErrRecoveryRequired) {
+			t.Fatalf("expected runtime.poison wrapping ErrRecoveryRequired, got %v", poison)
+		}
 	}
 }

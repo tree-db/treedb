@@ -250,8 +250,12 @@ func TestFreelistGenerationV1_MetadataReusesRetiredCapacity4627(t *testing.T) {
 			t.Fatal(err)
 		}
 		txn.PruneWithCapability(capability)
-		if txn.root.freeCount < 256 {
+		if cycle == 0 && txn.root.freeCount < 256 {
 			t.Fatalf("insufficient safe capacity: %d", txn.root.freeCount)
+		}
+		if base.HighWater() < start {
+			t.Logf("cycle=%d high-water contracted %d -> %d after trailing pages became free", cycle, start, base.HighWater())
+			break
 		}
 		candidateID := candidateIDFromString(benchmarkSizeName(int(cycle + 100)))
 		// Capture the immutable post-capability free state before materialization

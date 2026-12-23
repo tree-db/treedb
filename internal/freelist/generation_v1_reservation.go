@@ -103,15 +103,44 @@ func encodeNormalizedReservationPages(id uint64, record ReservationRecordV1) ([]
 	if pageCount == 0 {
 		pageCount = 1
 	}
-	if pageCount > int(^uint16(0)) || id > ^uint64(0)-uint64(pageCount) {
+	if pageCount > int(^uint16(0)) || id < 2 || id > ^uint64(0)-uint64(pageCount) {
 		return nil, ReservationRecordV1{}, fmt.Errorf("%w: reservation record page count %d", ErrGenerationFormat, pageCount)
 	}
-	record.pageID = id
-	record.pageIDs = make([]uint64, pageCount)
+	pageIDs := make([]uint64, pageCount)
+	for i := range pageIDs {
+		pageIDs[i] = id + uint64(i)
+	}
+	return encodeNormalizedReservationPagesAt(pageIDs, record)
+}
+
+func encodeNormalizedReservationPagesAt(pageIDs []uint64, record ReservationRecordV1) ([][]byte, ReservationRecordV1, error) {
+	extents := record.Extents
+	pageCount := (len(extents) + reservationEntriesPerPage - 1) / reservationEntriesPerPage
+	if pageCount == 0 {
+		pageCount = 1
+	}
+	if pageCount > int(^uint16(0)) || len(pageIDs) != pageCount {
+		return nil, ReservationRecordV1{}, fmt.Errorf("%w: reservation record page count %d", ErrGenerationFormat, pageCount)
+	}
+	if pageCount > 1 {
+		seen := make(map[uint64]struct{}, pageCount)
+		for _, pageID := range pageIDs {
+			if pageID < 2 {
+				return nil, ReservationRecordV1{}, fmt.Errorf("%w: invalid reservation page %d", ErrGenerationFormat, pageID)
+			}
+			if _, dup := seen[pageID]; dup {
+				return nil, ReservationRecordV1{}, fmt.Errorf("%w: duplicate reservation page %d", ErrGenerationFormat, pageID)
+			}
+			seen[pageID] = struct{}{}
+		}
+	} else if pageIDs[0] < 2 {
+		return nil, ReservationRecordV1{}, fmt.Errorf("%w: invalid reservation page %d", ErrGenerationFormat, pageIDs[0])
+	}
+	record.pageID = pageIDs[0]
+	record.pageIDs = append([]uint64(nil), pageIDs...)
 	pages := make([][]byte, pageCount)
 	for pageIndex := range pages {
-		pageID := id + uint64(pageIndex)
-		record.pageIDs[pageIndex] = pageID
+		pageID := pageIDs[pageIndex]
 		start := pageIndex * reservationEntriesPerPage
 		end := min(start+reservationEntriesPerPage, len(extents))
 		entries := extents[start:end]
@@ -125,7 +154,7 @@ func encodeNormalizedReservationPages(id uint64, record ReservationRecordV1) ([]
 		binary.LittleEndian.PutUint64(b[48:56], record.GenerationID)
 		binary.LittleEndian.PutUint64(b[56:64], record.BaseID)
 		if pageIndex+1 < pageCount {
-			binary.LittleEndian.PutUint64(b[64:72], pageID+1)
+			binary.LittleEndian.PutUint64(b[64:72], pageIDs[pageIndex+1])
 		}
 		binary.LittleEndian.PutUint32(b[72:76], uint32(len(entries)))
 		binary.LittleEndian.PutUint16(b[76:78], 1)
@@ -171,6 +200,7 @@ func loadReservationRecord(src PageSource, id, highWater uint64) (ReservationRec
 	var record ReservationRecordV1
 	nextID := id
 	var pageCount uint16
+	var visited map[uint64]struct{}
 	for pageIndex := 0; ; pageIndex++ {
 		b, err := readTypedPage(src, nextID, page.PageTypeFreelistReservation, highWater)
 		if err != nil {
@@ -212,7 +242,14 @@ func loadReservationRecord(src PageSource, id, highWater uint64) (ReservationRec
 			}
 			break
 		}
-		if next != nextID+1 {
+		if err := validateManagedPageID(next, highWater); err != nil {
+			return ReservationRecordV1{}, ErrGenerationFormat
+		}
+		if visited == nil {
+			visited = make(map[uint64]struct{}, pageCount)
+		}
+		visited[nextID] = struct{}{}
+		if _, dup := visited[next]; dup {
 			return ReservationRecordV1{}, ErrGenerationFormat
 		}
 		nextID = next
@@ -634,7 +671,7 @@ func (l *ReservationLedger) markTailWriteAttempted(candidate CandidateIDV1) erro
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	r := l.candidates[candidate]
-	if r == nil || r.state != CandidatePreVisible || !r.tailReserved {
+	if r == nil || r.state != CandidatePreVisible || (!r.tailReserved && !r.reusedMetadata) {
 		return fmt.Errorf("candidate %x has no pre-visible metadata tail", candidate)
 	}
 	r.tailWriteAttempted = true

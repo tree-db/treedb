@@ -809,31 +809,99 @@ func (s *recordingSink) write(id uint64, data []byte) error {
 	return nil
 }
 
-func emitStatePages(n *stateNode, _ int, generationID uint64, next *uint64, sink *recordingSink) error {
+func emitStatePages(n *stateNode, _ int, generationID uint64, allocPage func() uint64, sink *recordingSink) error {
 	if n == nil || n.freeCount+n.retiredCount == 0 || n.pageID != 0 {
 		return nil
 	}
 	if n.chunk != nil {
-		n.chunk.pageID = *next
-		*next++
+		n.chunk.pageID = allocPage()
 		b := encodeChunkPage(n.chunk.pageID, generationID, n.chunk)
 		n.chunk.checksum = binary.LittleEndian.Uint32(b[8:12])
 		n.pageID, n.checksum = n.chunk.pageID, n.chunk.checksum
 		return sink.write(n.pageID, b)
 	}
 	for _, child := range n.child {
-		if err := emitStatePages(child, 0, generationID, next, sink); err != nil {
+		if err := emitStatePages(child, 0, generationID, allocPage, sink); err != nil {
 			return err
 		}
 	}
-	n.pageID = *next
-	*next++
+	n.pageID = allocPage()
 	b, err := encodeIndexPage(n.pageID, generationID, n, int(n.depth))
 	if err != nil {
 		return err
 	}
 	n.checksum = binary.LittleEndian.Uint32(b[8:12])
 	return sink.write(n.pageID, b)
+}
+
+func extentEndSaturated(extent ReservationExtentV1) uint64 {
+	if uint64(extent.Count) > math.MaxUint64-extent.StartPageID {
+		return math.MaxUint64
+	}
+	return extent.StartPageID + uint64(extent.Count)
+}
+
+func (t *FreelistTxn) clearFreeTailRange(start, end uint64) {
+	for id := start; id < end; {
+		chunkNo := id >> freelistChunkShift
+		offset := id & (freelistChunkSize - 1)
+		take := min(end-id, freelistChunkSize-offset)
+		if lookupChunk(t.root, chunkNo) != nil {
+			t.mutateMany(chunkNo, take, func(c *stateChunk) {
+				for bit := offset; bit < offset+take; bit++ {
+					c.setFree(bit, false)
+				}
+			})
+		}
+		id += take
+	}
+}
+
+// contractTrailingFreeTail shrinks t.highWater when all trailing pages above
+// max(2, maxOccupiedEnd(t.root, t.highWater), reservedEnd, txnExtentEnd, minHighWater)
+// are explicitly free in t.root, clearing those trailing free bits/chunks.
+func (t *FreelistTxn) contractTrailingFreeTail(minHighWater uint64) uint64 {
+	return t.contractTrailingFreeTailMinDelta(minHighWater, 1)
+}
+
+func (t *FreelistTxn) contractTrailingFreeTailMinDelta(minHighWater, minDelta uint64) uint64 {
+	if t == nil || t.consumed || t.root == nil || t.highWater <= 2 {
+		return t.highWater
+	}
+	floor := max(uint64(2), minHighWater)
+	if t.ledger != nil {
+		t.ledger.mu.Lock()
+		reservedEnd := t.ledger.highestReservedEndLocked()
+		t.ledger.mu.Unlock()
+		floor = max(floor, reservedEnd)
+	}
+	for _, allocation := range t.allocated {
+		if allocation.id == math.MaxUint64 {
+			return t.highWater
+		}
+		floor = max(floor, allocation.id+1)
+	}
+	for _, extent := range t.abandonedAppends {
+		floor = max(floor, extentEndSaturated(extent))
+	}
+	for id := range t.replacedMetadata {
+		if id == math.MaxUint64 {
+			return t.highWater
+		}
+		floor = max(floor, id+1)
+	}
+	if floor >= t.highWater || t.highWater-floor < minDelta {
+		return t.highWater
+	}
+	occupiedEnd := maxOccupiedEnd(t.root, t.highWater)
+	newHighWater := max(floor, occupiedEnd)
+	if newHighWater >= t.highWater || t.highWater-newHighWater < minDelta {
+		return t.highWater
+	}
+	oldHighWater := t.highWater
+	t.clearFreeTailRange(newHighWater, oldHighWater)
+	t.highWater = newHighWater
+	return newHighWater
 }
 
 func appendIDExtents(extents []ReservationExtentV1, ids []uint64, kind ReservationKindV1, seq uint64) []ReservationExtentV1 {
@@ -905,14 +973,15 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 	if t.base.ref.HeaderPageID != 0 && generationID <= t.base.generationID {
 		return nil, ErrGenerationParent
 	}
-	metadataStart, reservedMetadataCount, extents, reusedMetadata := t.tryReusedMetadata(candidateID)
+	t.contractTrailingFreeTailMinDelta(0, freelistChunkSize)
+	metaPages, extents, reusedMetadata := t.tryReusedMetadata(candidateID)
 	// Page IDs are assigned while writing. Once materialization starts, success
 	// or failure consumes this transaction; retry must begin from the immutable
 	// base so a partial sink failure cannot retain unwritten page identities.
 	t.consumed = true
 	if !t.privatePreparation {
-		if reusedMetadata {
-			t.root = detachMetadataSiblings(t.root, 0, metadataStart>>freelistChunkShift)
+		if reusedMetadata && len(metaPages) > 0 && metaPages[0]>>freelistChunkShift == metaPages[len(metaPages)-1]>>freelistChunkShift {
+			t.root = detachMetadataSiblings(t.root, 0, metaPages[0]>>freelistChunkShift)
 		} else {
 			t.root = detachUnmaterialized(t.root, 0)
 		}
@@ -929,9 +998,8 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 		}
 	}
 
-	// The target metadata extent includes the COW pages, the reservation chain,
-	// and the generation header. Its count does not change the number of
-	// normalized reservation extents, so compute the chain length first.
+	// The target metadata extents cover the COW pages, the reservation chain,
+	// and the generation header.
 	minimumMetadataStart := t.highWater
 	if minimumMetadataStart == math.MaxUint64 && !reusedMetadata {
 		return nil, ErrNoAllocatablePage
@@ -941,7 +1009,18 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 	if t.root.freeCount+t.root.retiredCount == 0 {
 		statePageCount = 1
 	}
-	if !reusedMetadata {
+	var (
+		metadataStart         uint64
+		reservedMetadataCount uint64
+	)
+	if reusedMetadata {
+		reservedMetadataCount = uint64(len(metaPages))
+		extents = appendIDExtents(extents, metaPages, ReservationTargetMetadata, 0)
+		extents, err = normalizeExtents(extents)
+		if err != nil {
+			return nil, err
+		}
+	} else {
 		dataIDs := make([]uint64, 0, len(t.allocated))
 		for _, allocation := range t.allocated {
 			dataIDs = append(dataIDs, allocation.id)
@@ -954,16 +1033,27 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 		if err != nil {
 			return nil, err
 		}
+		if metadataStart > minimumMetadataStart {
+			extents = appendReservationRange(extents, minimumMetadataStart, metadataStart-minimumMetadataStart, ReservationAbandonedAppend, 0)
+		}
+		extents = append(extents, ReservationExtentV1{StartPageID: metadataStart, Count: 1, Kind: ReservationTargetMetadata})
 	}
-	if metadataStart > minimumMetadataStart {
-		extents = appendReservationRange(extents, minimumMetadataStart, metadataStart-minimumMetadataStart, ReservationAbandonedAppend, 0)
-	}
-	extents = append(extents, ReservationExtentV1{StartPageID: metadataStart, Count: 1, Kind: ReservationTargetMetadata})
 	pageCount := reservationPagesForEntries(uint64(len(extents)))
 	if pageCount > uint64(^uint16(0)) || statePageCount+pageCount+1 != reservedMetadataCount {
-		return nil, ErrGenerationFormat
+		return nil, fmt.Errorf("%w: metadata count mismatch (state=%d record=%d header=1 reserved=%d reused=%t)", ErrGenerationFormat, statePageCount, pageCount, reservedMetadataCount, reusedMetadata)
 	}
-	next := metadataStart
+	metaCursor := 0
+	nextTail := metadataStart
+	allocPage := func() uint64 {
+		if reusedMetadata {
+			id := metaPages[metaCursor]
+			metaCursor++
+			return id
+		}
+		id := nextTail
+		nextTail++
+		return id
+	}
 	recorded := &recordingSink{
 		sink: sink,
 		beforeFirstWrite: func() error {
@@ -972,8 +1062,7 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 	}
 	if t.root.freeCount+t.root.retiredCount == 0 {
 		// An empty tree still has one immutable exact-generation root page.
-		t.root.pageID = next
-		next++
+		t.root.pageID = allocPage()
 		b, err := encodeIndexPage(t.root.pageID, generationID, t.root, 0)
 		if err != nil {
 			return nil, err
@@ -982,41 +1071,66 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 		if err := recorded.write(t.root.pageID, b); err != nil {
 			return nil, err
 		}
-	} else if err := emitStatePages(t.root, 0, generationID, &next, recorded); err != nil {
+	} else if err := emitStatePages(t.root, 0, generationID, allocPage, recorded); err != nil {
 		return nil, err
 	}
-	reservationID := next
-	headerID := reservationID + pageCount
-	next = headerID + 1
-	for i := range extents {
-		if extents[i].Kind == ReservationTargetMetadata {
-			metadataCount := next - metadataStart
-			if metadataCount > uint64(^uint32(0)) {
-				return nil, ErrGenerationFormat
+	var (
+		recordPages [][]byte
+		record      ReservationRecordV1
+		headerID    uint64
+		newHW       uint64
+		ownedMeta   []uint64
+	)
+	if reusedMetadata {
+		reservationIDs := metaPages[metaCursor : metaCursor+int(pageCount)]
+		metaCursor += int(pageCount)
+		headerID = metaPages[metaCursor]
+		metaCursor++
+		if metaCursor != len(metaPages) {
+			return nil, ErrGenerationFormat
+		}
+		record = ReservationRecordV1{CandidateID: candidateID, GenerationID: generationID, BaseID: t.base.generationID, BaseDigest: t.base.ref.Digest, Extents: extents}
+		recordPages, record, err = encodeNormalizedReservationPagesAt(reservationIDs, record)
+		if err != nil {
+			return nil, err
+		}
+		newHW = max(t.highWater, metaPages[len(metaPages)-1]+1)
+		ownedMeta = append([]uint64(nil), metaPages...)
+	} else {
+		reservationID := nextTail
+		headerID = reservationID + pageCount
+		next := headerID + 1
+		for i := range extents {
+			if extents[i].Kind == ReservationTargetMetadata {
+				metadataCount := next - metadataStart
+				if metadataCount > uint64(^uint32(0)) {
+					return nil, ErrGenerationFormat
+				}
+				extents[i].Count = uint32(metadataCount)
+				break
 			}
-			extents[i].Count = uint32(metadataCount)
-			break
+		}
+		extents, err = normalizeExtents(extents)
+		if err != nil {
+			return nil, err
+		}
+		record = ReservationRecordV1{CandidateID: candidateID, GenerationID: generationID, BaseID: t.base.generationID, BaseDigest: t.base.ref.Digest, Extents: extents}
+		recordPages, record, err = encodeNormalizedReservationPages(reservationID, record)
+		if err != nil {
+			return nil, err
+		}
+		newHW = max(t.highWater, next)
+		ownedMeta = make([]uint64, 0, next-metadataStart)
+		for id := metadataStart; id < next; id++ {
+			ownedMeta = append(ownedMeta, id)
 		}
 	}
-	extents, err = normalizeExtents(extents)
-	if err != nil {
-		return nil, err
-	}
-	record := ReservationRecordV1{CandidateID: candidateID, GenerationID: generationID, BaseID: t.base.generationID, BaseDigest: t.base.ref.Digest, Extents: extents}
-	recordPages, record, err := encodeNormalizedReservationPages(reservationID, record)
-	if err != nil {
-		return nil, err
-	}
 	for i, recordPage := range recordPages {
-		if err := recorded.write(reservationID+uint64(i), recordPage); err != nil {
+		if err := recorded.write(record.pageIDs[i], recordPage); err != nil {
 			return nil, err
 		}
 	}
-	g := &FreelistGenerationV1{generationID: generationID, commitSeq: commitSeq, parentGenerationID: t.base.generationID, parentCommitSeq: t.base.commitSeq, highWater: max(t.highWater, next), root: t.root, record: record}
-	g.metadataPages = make([]uint64, 0, next-metadataStart)
-	for id := metadataStart; id < next; id++ {
-		g.metadataPages = append(g.metadataPages, id)
-	}
+	g := &FreelistGenerationV1{generationID: generationID, commitSeq: commitSeq, parentGenerationID: t.base.generationID, parentCommitSeq: t.base.commitSeq, highWater: newHW, root: t.root, record: record, metadataPages: ownedMeta}
 	header := encodeGenerationPage(headerID, g, g.root.checksum)
 	if err := recorded.write(headerID, header); err != nil {
 		return nil, err
@@ -1034,7 +1148,7 @@ func (t *FreelistTxn) MaterializeCandidate(generationID, commitSeq uint64, candi
 	t.stats.FreeIDs, t.stats.RetiredIDs = g.root.freeCount, g.root.retiredCount
 	t.stats.GenerationID = generationID
 	t.stats.ReservationRecords = uint64(len(record.pageIDs))
-	t.stats.Reservations = uint64(len(t.allocated)) + (next - metadataStart)
+	t.stats.Reservations = uint64(len(t.allocated)) + uint64(len(ownedMeta))
 	t.stats.PendingMetadataRetirements = uint64(len(record.pendingMetadata()))
 	dirty := make([]uint64, len(recorded.pages))
 	for i := range recorded.pages {

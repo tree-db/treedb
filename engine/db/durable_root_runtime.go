@@ -2515,6 +2515,20 @@ func (db *DB) acquireDurableCandidateStableIndexSnapshotV1(idx *indexGen, closeT
 	return snapshot
 }
 
+// extendPagerForGenerationV1 grows the pager only when target exceeds the
+// current logical page count; otherwise it reconciles the logical page count
+// downward via SetPageCount to match a contracted generation without shrinking
+// mmap-backed storage or modifying the physical file size.
+func extendPagerForGenerationV1(p *pager.Pager, target uint64) error {
+	if target > p.PageCount() {
+		return p.Truncate(target)
+	}
+	if target < p.PageCount() {
+		p.SetPageCount(target)
+	}
+	return nil
+}
+
 func (db *DB) materializeDurableRootCandidateV1(candidate *durableRootPublishCandidateV1) error {
 	if candidate == nil || candidate.idx == nil || candidate.prepared == nil {
 		return errors.New("missing durable-root candidate")
@@ -2526,7 +2540,7 @@ func (db *DB) materializeDurableRootCandidateV1(candidate *durableRootPublishCan
 	if generation == nil {
 		return errors.New("missing durable-root COW generation")
 	}
-	if err := candidate.idx.pager.Truncate(generation.HighWater()); err != nil {
+	if err := extendPagerForGenerationV1(candidate.idx.pager, generation.HighWater()); err != nil {
 		return fmt.Errorf("extend durable index: %w", err)
 	}
 	if err := candidate.prepared.Candidate().WritePagesToV1(durablePagerSinkV1{pager: candidate.idx.pager}); err != nil {
@@ -3172,7 +3186,7 @@ func (db *DB) initializeDurableRootV1(idx *indexGen) error {
 		return errors.New("durable-root initializer did not reserve manifest and record pages")
 	}
 	generation := prepared.Candidate().Generation()
-	if err := p.Truncate(generation.HighWater()); err != nil {
+	if err := extendPagerForGenerationV1(p, generation.HighWater()); err != nil {
 		return err
 	}
 	if err := prepared.Candidate().WritePagesToV1(durablePagerSinkV1{pager: p}); err != nil {
@@ -3327,7 +3341,7 @@ func writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath string, p *pager
 	if generation == nil || len(auxiliary) != auxiliaryCount {
 		return errors.New("incomplete rebuilt durable-root COW generation")
 	}
-	if err := p.Truncate(generation.HighWater()); err != nil {
+	if err := extendPagerForGenerationV1(p, generation.HighWater()); err != nil {
 		return err
 	}
 	if err := prepared.Candidate().WritePagesToV1(durablePagerSinkV1{pager: p}); err != nil {
@@ -3487,6 +3501,11 @@ func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tr
 		meta.UserRootPageID >= p.PageCount() || meta.SystemRootPageID >= p.PageCount() {
 		return errors.New("invalid rebuilt durable-root successor")
 	}
+	if current.Freelist != nil {
+		if err := extendPagerForGenerationV1(p, current.Freelist.HighWater()); err != nil {
+			return err
+		}
+	}
 	allocator := freelist.New(p, 0)
 	if err := allocator.EnableCOWV1(current.Freelist, freelist.NewReservationLedger()); err != nil {
 		return err
@@ -3596,7 +3615,7 @@ func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tr
 	if generation == nil || len(auxiliary) != auxiliaryCount {
 		return errors.New("incomplete rebuilt durable-root successor COW generation")
 	}
-	if err := p.Truncate(generation.HighWater()); err != nil {
+	if err := extendPagerForGenerationV1(p, generation.HighWater()); err != nil {
 		return err
 	}
 	for _, image := range prepared.Candidate().Pages() {

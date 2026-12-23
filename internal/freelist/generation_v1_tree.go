@@ -496,6 +496,72 @@ func safeIncrement(v uint64) (uint64, error) {
 	return v + 1, nil
 }
 
+var allFreeChunkBitmap = [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+
+func highestNonFreeInChunk(c *stateChunk, minOff, maxOff uint64) (uint64, bool) {
+	for word := int(maxOff / 64); word >= int(minOff/64); word-- {
+		occ := ^c.free[word]
+		wordBase := uint64(word) * 64
+		if hi := maxOff - wordBase; hi < 63 {
+			occ &= (uint64(1) << (hi + 1)) - 1
+		}
+		if minOff > wordBase {
+			occ &^= (uint64(1) << (minOff - wordBase)) - 1
+		}
+		if occ != 0 {
+			offset := wordBase + uint64(63-bits.LeadingZeros64(occ))
+			return offset + 1, true
+		}
+	}
+	return 0, false
+}
+
+// maxOccupiedEnd returns the smallest end >= 2 such that every page ID in
+// [end, highWater) is explicitly marked free (neither live nor retired) in root.
+func maxOccupiedEnd(root *stateNode, highWater uint64) uint64 {
+	if highWater <= 2 {
+		return 2
+	}
+	topChunk := (highWater - 1) >> freelistChunkShift
+	topOffset := (highWater - 1) & (freelistChunkSize - 1)
+	c := lookupChunk(root, topChunk)
+	if c == nil {
+		// Absent chunk => all its pages are occupied.
+		return highWater
+	}
+	if topChunk == 0 {
+		if end, ok := highestNonFreeInChunk(c, 2, topOffset); ok {
+			return end
+		}
+		return 2
+	}
+	if end, ok := highestNonFreeInChunk(c, 0, topOffset); ok {
+		return (topChunk << freelistChunkShift) + end
+	}
+	prevChunk := topChunk
+	for prevChunk > 0 {
+		want := prevChunk - 1
+		c = lookupChunk(root, want)
+		if c == nil {
+			// Absent chunk => all its pages are occupied.
+			return prevChunk << freelistChunkShift
+		}
+		if want == 0 {
+			if end, ok := highestNonFreeInChunk(c, 2, freelistChunkSize-1); ok {
+				return end
+			}
+			return 2
+		}
+		if c.free != allFreeChunkBitmap {
+			if end, ok := highestNonFreeInChunk(c, 0, freelistChunkSize-1); ok {
+				return (want << freelistChunkShift) + end
+			}
+		}
+		prevChunk = want
+	}
+	return 2
+}
+
 func validateManagedPageID(id, highWater uint64) error {
 	if id < 2 || id >= highWater {
 		return fmt.Errorf("%w: page %d outside [2,%d)", ErrGenerationFormat, id, highWater)

@@ -200,7 +200,7 @@ func (l *ReservationLedger) claimReusedMetadata(candidate CandidateIDV1, start, 
 		}
 	}
 	r := l.candidates[candidate]
-	if count == 0 || start < 2 || start+count < start || (r != nil && (r.state != CandidatePreVisible || r.tailReserved)) {
+	if count == 0 || start < 2 || start+count < start || (r != nil && (r.state != CandidatePreVisible || r.tailReserved || r.reusedMetadata)) {
 		return false
 	}
 	for _, allocation := range data {
@@ -233,10 +233,97 @@ func (l *ReservationLedger) claimReusedMetadata(candidate CandidateIDV1, start, 
 	return true
 }
 
-func (t *FreelistTxn) tryReusedMetadata(candidate CandidateIDV1) (uint64, uint64, []ReservationExtentV1, bool) {
+// claimReusedMetadataPages atomically owns data plus a non-contiguous set of
+// recovery-safe reused metadata page IDs. Even this candidate's own data
+// reservations cannot overlap its metadata pages.
+func (l *ReservationLedger) claimReusedMetadataPages(candidate CandidateIDV1, metaPages []uint64, highWater uint64, data []allocatedPage, abandoned []ReservationExtentV1) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, burned := range l.burnedTails {
+		if burned.start >= highWater || burned.count > highWater-burned.start {
+			return false
+		}
+	}
+	r := l.candidates[candidate]
+	if len(metaPages) == 0 || (r != nil && (r.state != CandidatePreVisible || r.tailReserved || r.reusedMetadata)) {
+		return false
+	}
+	metaSet := make(map[uint64]struct{}, len(metaPages))
+	for _, id := range metaPages {
+		if id < 2 || id >= highWater || l.reservedLocked(id) {
+			return false
+		}
+		if _, dup := metaSet[id]; dup {
+			return false
+		}
+		metaSet[id] = struct{}{}
+	}
+	for _, allocation := range data {
+		if _, overlap := metaSet[allocation.id]; overlap || l.reservedByOtherLocked(candidate, allocation.id) {
+			return false
+		}
+	}
+	if r == nil {
+		r = &reservation{state: CandidatePreVisible}
+		l.candidates[candidate] = r
+	}
+	for _, allocation := range data {
+		if _, exists := l.owners[allocation.id]; !exists {
+			l.setOwnerLocked(allocation.id, candidate)
+			r.ids = append(r.ids, allocation.id)
+		}
+	}
+	for _, id := range metaPages {
+		l.setOwnerLocked(id, candidate)
+		r.ids = append(r.ids, id)
+	}
+	r.reusedMetadata = true
+	for _, extent := range abandoned {
+		if extent.Kind == ReservationAbandonedAppend {
+			r.abandonedCoverage = append(r.abandonedCoverage, reservationInterval{start: extent.StartPageID, count: uint64(extent.Count)})
+		}
+	}
+	return true
+}
+
+func (c *stateChunk) hasRetired() bool {
+	if c == nil {
+		return false
+	}
+	for _, seq := range c.retired {
+		if seq != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func bitmapOnesCount(bm [4]uint64) uint64 {
+	return uint64(bits.OnesCount64(bm[0]) + bits.OnesCount64(bm[1]) + bits.OnesCount64(bm[2]) + bits.OnesCount64(bm[3]))
+}
+
+const maxReusedMetadataScatterChunkAttempts = 2048
+
+func (t *FreelistTxn) hasBurnedTailAtOrAboveHighWater() bool {
+	t.ledger.mu.Lock()
+	defer t.ledger.mu.Unlock()
+	for _, burned := range t.ledger.burnedTails {
+		if burned.start >= t.highWater || burned.count > t.highWater-burned.start {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *FreelistTxn) tryReusedMetadata(candidate CandidateIDV1) ([]uint64, []ReservationExtentV1, bool) {
 	search := t.metadataChunkSearch()
 	success := false
-	defer func() { search.finish(t, success) }()
+	finishContiguous := true
+	defer func() {
+		if finishContiguous {
+			search.finish(t, success)
+		}
+	}()
 	for chunk := search.next(t); chunk != nil; chunk = search.next(t) {
 		start, run := t.reusableChunkRun(chunk)
 		// Keep the chunk alive throughout sizing and final mutation.
@@ -268,7 +355,7 @@ func (t *FreelistTxn) tryReusedMetadata(candidate CandidateIDV1) (uint64, uint64
 		planned.markReplacedPath(chunk.chunkNo)
 		extents, err := planned.reservationExtents()
 		if err != nil {
-			return 0, 0, nil, false
+			return nil, nil, false
 		}
 		count := statePages + reservationPagesForEntries(uint64(len(extents))+1) + 1
 		if count > run || count >= chunk.freeCount() {
@@ -282,10 +369,188 @@ func (t *FreelistTxn) tryReusedMetadata(candidate CandidateIDV1) (uint64, uint64
 				c.setFree(id&(freelistChunkSize-1), false)
 			}
 		})
+		metaPages := make([]uint64, count)
+		for i := range metaPages {
+			metaPages[i] = start + uint64(i)
+		}
 		success = true
-		return start, count, extents, true
+		return metaPages, extents, true
 	}
-	return 0, 0, nil, false
+	if metaPages, extents, ok := t.tryScatteredReusedMetadata(candidate); ok {
+		finishContiguous = false
+		return metaPages, extents, true
+	}
+	return nil, nil, false
+}
+
+// tryScatteredReusedMetadata collects individual unreserved free pages across
+// 256-page chunks when no single contiguous chunk run fits.
+// Each touched chunk stays non-empty so trie topology and statePages are exact.
+// Consecutive unprofitable/empty chunks are bounded by metadataReuseChunkAttempts
+// so large sparse indexes never degrade into full-trie scans.
+func (t *FreelistTxn) tryScatteredReusedMetadata(candidate CandidateIDV1) ([]uint64, []ReservationExtentV1, bool) {
+	if t.root == nil || t.root.freeCount+t.root.retiredCount == 0 {
+		return nil, nil, false
+	}
+	baseStatePages := countUnmaterializedStatePages(t.root, 0)
+	minMeta := baseStatePages + 2
+	// Keep at least one extra free page in the tree so scatter-gather never
+	// collapses an impossible tiny request (also preserves zero-alloc rejection).
+	if t.root.freeCount <= minMeta {
+		return nil, nil, false
+	}
+	if t.hasBurnedTailAtOrAboveHighWater() {
+		return nil, nil, false
+	}
+
+	t.ledger.mu.Lock()
+	initialHint := t.ledger.nextReuseChunk
+	t.ledger.mu.Unlock()
+
+	type scatterAttempt struct {
+		start uint64
+		end   uint64 // exclusive; 0 means unbounded
+	}
+	passes := [2]scatterAttempt{{start: initialHint}}
+	passCount := 1
+	if initialHint > 0 {
+		passes[1] = scatterAttempt{start: 0}
+		passCount = 2
+	}
+
+	var (
+		selected    []uint64
+		baseExtents []ReservationExtentV1
+		found       bool
+	)
+	for passIdx := 0; passIdx < passCount && !found; passIdx++ {
+		pass := passes[passIdx]
+		planned := *t
+		planned.replacedMetadata = maps.Clone(t.replacedMetadata)
+		plannedNodes := make(map[uint64]struct{}, 16)
+		plannedStatePages := baseStatePages
+		selected = selected[:0]
+		baseExtents = nil
+		metaExtents := uint64(0)
+		lower := pass.start
+		attempts := 0
+		skipped := 0
+
+		for attempts < maxReusedMetadataScatterChunkAttempts && skipped < metadataReuseChunkAttempts && !found {
+			chunk := findFreeGE(t.root, lower, 0, &t.stats.PageVisits)
+			if chunk == nil || (pass.end != 0 && chunk.chunkNo >= pass.end) {
+				break
+			}
+			if chunk.chunkNo == ^uint64(0) {
+				break
+			}
+			lower = chunk.chunkNo + 1
+			attempts++
+
+			free := t.unreservedChunkFreeBitmap(chunk)
+			avail := bitmapOnesCount(free)
+			if avail == 0 {
+				skipped++
+				continue
+			}
+			if !chunk.hasRetired() && avail == chunk.freeCount() {
+				avail--
+			}
+			if avail == 0 {
+				skipped++
+				continue
+			}
+
+			var pathIDs [chunkTrieDepth + 1]uint64
+			pathLen := 0
+			for n := t.root; n != nil; {
+				if n.pageID != 0 {
+					if _, seen := plannedNodes[n.pageID]; !seen {
+						pathIDs[pathLen] = n.pageID
+						pathLen++
+					}
+				}
+				if n.chunk != nil {
+					break
+				}
+				n = n.child[chunkNibble(chunk.chunkNo, int(n.depth))]
+			}
+			extraStatePages := uint64(pathLen)
+			if extraStatePages > 0 && avail <= extraStatePages {
+				skipped++
+				continue
+			}
+			skipped = 0
+
+			for i := 0; i < pathLen; i++ {
+				id := pathIDs[i]
+				plannedNodes[id] = struct{}{}
+				planned.replacedMetadata[id] = struct{}{}
+			}
+			plannedStatePages += extraStatePages
+			var err error
+			baseExtents, err = planned.reservationExtents()
+			if err != nil {
+				return nil, nil, false
+			}
+
+			chunkBase := chunk.chunkNo << freelistChunkShift
+			taken := uint64(0)
+			for wordIdx := uint64(0); wordIdx < 4 && taken < avail && !found; wordIdx++ {
+				w := free[wordIdx]
+				wordBase := chunkBase | (wordIdx * 64)
+				for w != 0 && taken < avail {
+					bit := uint64(bits.TrailingZeros64(w))
+					id := wordBase | bit
+					w &= w - 1
+					if id < 2 || id >= t.highWater {
+						continue
+					}
+					if len(selected) == 0 || id != selected[len(selected)-1]+1 {
+						metaExtents++
+					}
+					selected = append(selected, id)
+					taken++
+					if uint64(len(selected)) >= plannedStatePages+2 {
+						needed := plannedStatePages + reservationPagesForEntries(uint64(len(baseExtents))+metaExtents) + 1
+						if uint64(len(selected)) == needed {
+							found = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !found && skipped >= metadataReuseChunkAttempts {
+			break
+		}
+	}
+	if !found || len(selected) == 0 {
+		return nil, nil, false
+	}
+	if !t.ledger.claimReusedMetadataPages(candidate, selected, t.highWater, t.allocated, t.abandonedAppends) {
+		return nil, nil, false
+	}
+	for start := 0; start < len(selected); {
+		chunkNo := selected[start] >> freelistChunkShift
+		end := start + 1
+		for end < len(selected) && selected[end]>>freelistChunkShift == chunkNo {
+			end++
+		}
+		ids := selected[start:end]
+		t.mutateMany(chunkNo, uint64(len(ids)), func(c *stateChunk) {
+			for _, id := range ids {
+				c.setFree(id&(freelistChunkSize-1), false)
+			}
+		})
+		start = end
+	}
+	t.ledger.mu.Lock()
+	if t.ledger.nextReuseChunk == initialHint {
+		t.ledger.nextReuseChunk = selected[len(selected)-1] >> freelistChunkShift
+	}
+	t.ledger.mu.Unlock()
+	return selected, baseExtents, true
 }
 
 const maxReusedRangeChunkAttempts = 2048

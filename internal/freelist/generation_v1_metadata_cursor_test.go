@@ -108,7 +108,7 @@ func TestMetadataLosingClaimPreservesTransaction4627(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := candidateIDFromString("losing-metadata")
-	if _, _, _, ok := txn.tryReusedMetadata(id); ok {
+	if _, _, ok := txn.tryReusedMetadata(id); ok {
 		t.Fatal("accepted conflicting data ownership")
 	}
 	if txn.root != before.root || !maps.Equal(txn.replacedMetadata, before.replacedMetadata) || !maps.Equal(txn.changedChunks, before.changedChunks) || !slices.Equal(txn.allocated, before.allocated) || !slices.Equal(txn.abandonedAppends, before.abandonedAppends) {
@@ -125,7 +125,7 @@ func TestMetadataImpossibleRunDoesNotAllocate4627(t *testing.T) {
 	root := txn.root
 	id := candidateIDFromString("too-small")
 	allocs := testing.AllocsPerRun(100, func() {
-		if _, _, _, ok := txn.tryReusedMetadata(id); ok {
+		if _, _, ok := txn.tryReusedMetadata(id); ok {
 			t.Fatal("three pages cannot hold metadata while keeping the selected chunk nonempty")
 		}
 	})
@@ -182,7 +182,7 @@ func TestMetadataCursorOccupiedChunkAdvancesWithoutOwnershipLoss4627(t *testing.
 		t.Fatal(err)
 	}
 	txn := NewFreelistTxn(MustNewFreelistGenerationV1(1, 512, free, nil), ledger)
-	_, _, _, ok := txn.tryReusedMetadata(candidateIDFromString("denied"))
+	_, _, ok := txn.tryReusedMetadata(candidateIDFromString("denied"))
 	if ok || ledger.nextReuseChunk != 1 {
 		t.Fatal("occupied attempt must advance hint only")
 	}
@@ -194,7 +194,7 @@ func TestMetadataCursorOccupiedChunkAdvancesWithoutOwnershipLoss4627(t *testing.
 	if err := ledger.Abandon(blocker); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, ok = txn.tryReusedMetadata(candidateIDFromString("retry"))
+	_, _, ok = txn.tryReusedMetadata(candidateIDFromString("retry"))
 	if !ok {
 		t.Fatal("wrap retry failed after blocker release")
 	}
@@ -239,7 +239,7 @@ func TestMetadataCursorCompletionPolicy4627(t *testing.T) {
 }
 
 func (s capabilityCheckedMetadataSink4627) WritePage(id uint64, data []byte) error {
-	if _, exists := s.store.Pages[id]; exists && !s.safe.Allocatable(id) {
+	if _, exists := s.store.Pages[id]; exists && id < s.safe.HighWater() && !s.safe.Allocatable(id) {
 		return fmt.Errorf("overwrite page %d without staged capability", id)
 	}
 	return (&overwritingMetadataSink4627{store: s.store, remaining: 1}).WritePage(id, data)

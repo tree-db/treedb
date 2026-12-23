@@ -161,11 +161,15 @@ func (s *leafGenerationManifestStore) gcRevisionsWithHeldViewsLocked(ctx context
 	inventory := make(map[string][32]byte)
 	pending := make(map[string]bool)
 	first := true
+	sawIdentityPinned := false
 	for {
 		entries, scannedBytes := 0, int64(0)
-		files, census, err := s.scanRevisionGCBatch(ctx, opts, held, parentID, currentName, first, inventory, pending, &entries, &scannedBytes)
+		files, census, batchIdentityPinned, err := s.scanRevisionGCBatch(ctx, opts, held, parentID, currentName, first, inventory, pending, &entries, &scannedBytes)
 		if err != nil {
 			return err
+		}
+		if batchIdentityPinned {
+			sawIdentityPinned = true
 		}
 		if first {
 			stats.ManifestRevisionsTotal += census.ManifestRevisionsTotal
@@ -199,8 +203,18 @@ func (s *leafGenerationManifestStore) gcRevisionsWithHeldViewsLocked(ctx context
 			return err
 		}
 		if opts.DryRun || len(pending) == 0 {
-			if !opts.DryRun && stats.ManifestRevisionsTotal-stats.ManifestRevisionsDeleted <= 1 {
-				s.obsoleteRevisionsPossible = false
+			if !opts.DryRun {
+				if stats.ManifestRevisionsTotal-stats.ManifestRevisionsDeleted <= 1 {
+					s.obsoleteRevisionsPossible = false
+					s.obsoleteRevisionsUncheckedOrPinned = false
+				} else {
+					// Keep revision cleanup eligible only when an external
+					// stable-resource identity pin blocked deletion (invisible
+					// to the commitSeq/stateVersion/manifestRevision/pinnedCount
+					// clean-scan memo). Memo-tracked active/visible/heldPins
+					// protections must not bypass the quiet window or loop.
+					s.obsoleteRevisionsUncheckedOrPinned = sawIdentityPinned
+				}
 			}
 			return nil
 		}
@@ -217,7 +231,7 @@ func closeRevisionGCBatch(files []leafManifestRevisionGCFile) {
 // Footprint limits are checked independently for each complete inventory, as
 // required by MaintenanceLimits; they are not cumulative I/O quotas. Each scan
 // rechecks current/held/registry protection from fresh captures.
-func (s *leafGenerationManifestStore) scanRevisionGCBatch(ctx context.Context, opts LeafGenerationGCOptions, held func(*leafGenerationManifest) bool, parentID rootpublication.StableIdentity, currentName string, first bool, inventory map[string][32]byte, pending map[string]bool, entries *int, scannedBytes *int64) (files []leafManifestRevisionGCFile, census LeafGenerationGCStats, resultErr error) {
+func (s *leafGenerationManifestStore) scanRevisionGCBatch(ctx context.Context, opts LeafGenerationGCOptions, held func(*leafGenerationManifest) bool, parentID rootpublication.StableIdentity, currentName string, first bool, inventory map[string][32]byte, pending map[string]bool, entries *int, scannedBytes *int64) (files []leafManifestRevisionGCFile, census LeafGenerationGCStats, sawIdentityPinned bool, resultErr error) {
 	defer func() {
 		if resultErr != nil {
 			closeRevisionGCBatch(files)
@@ -225,23 +239,23 @@ func (s *leafGenerationManifestStore) scanRevisionGCBatch(ctx context.Context, o
 		}
 	}()
 	if _, err := s.parent.Seek(0, io.SeekStart); err != nil {
-		return nil, census, err
+		return nil, census, false, err
 	}
 	currentFound := false
 	seenPending := make(map[string]bool)
 	for {
 		if err := ctx.Err(); err != nil {
-			return files, census, err
+			return files, census, sawIdentityPinned, err
 		}
 		batch, readErr := s.parent.ReadDir(64)
 		for _, entry := range batch {
 			*entries++
 			if opts.MaintenanceLimits.enabled() && *entries > opts.MaintenanceLimits.NativeEntries {
-				return files, census, ErrLeafGenerationMaintenanceLimit
+				return files, census, sawIdentityPinned, ErrLeafGenerationMaintenanceLimit
 			}
 			name := entry.Name()
 			if strings.HasPrefix(name, "manifest.gc.") {
-				return files, census, ErrRecoveryRequired
+				return files, census, sawIdentityPinned, ErrRecoveryRequired
 			}
 			if !strings.HasPrefix(name, "manifest.durable.") {
 				continue
@@ -316,6 +330,7 @@ func (s *leafGenerationManifestStore) scanRevisionGCBatch(ctx context.Context, o
 				namespace := fmt.Sprintf("%s:%d:%x/%s", parentID.Platform, parentID.VolumeID, parentID.ObjectID, name)
 				lease, err := s.registry.BeginDeleteAt(identity, namespace)
 				if errors.Is(err, rootpublication.ErrResourcePinned) {
+					sawIdentityPinned = true
 					if first {
 						census.ManifestRevisionsProtected++
 					}
@@ -339,27 +354,27 @@ func (s *leafGenerationManifestStore) scanRevisionGCBatch(ctx context.Context, o
 				return nil
 			}()
 			if err != nil {
-				return files, census, err
+				return files, census, sawIdentityPinned, err
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
-			return files, census, readErr
+			return files, census, sawIdentityPinned, readErr
 		}
 	}
 	if !currentFound {
-		return files, census, rootpublication.ErrUnresolvedResource
+		return files, census, sawIdentityPinned, rootpublication.ErrUnresolvedResource
 	}
 	if !first {
 		for name := range pending {
 			if !seenPending[name] {
-				return files, census, rootpublication.ErrResourceConflict
+				return files, census, sawIdentityPinned, rootpublication.ErrResourceConflict
 			}
 		}
 	}
-	return files, census, nil
+	return files, census, sawIdentityPinned, nil
 }
 
 func (s *leafGenerationManifestStore) deleteRevisionLocked(f leafManifestRevisionGCFile, lease *rootpublication.IdentityDeleteLease) error {

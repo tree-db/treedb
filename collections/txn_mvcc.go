@@ -114,6 +114,37 @@ func (m *CollectionManager) awaitELRTicket(ticket uint64) error {
 	return db.AwaitCommandWALTicketDurable(ticket)
 }
 
+func (m *CollectionManager) awaitELRTicketContext(ctx context.Context, ticket uint64) (depErr error, canceled bool) {
+	if ticket == 0 || m == nil {
+		return nil, false
+	}
+	var db *backenddb.DB
+	if m.nativeJSON != nil {
+		db = m.nativeJSON.db
+	} else {
+		db = m.db
+	}
+	if db == nil {
+		return nil, false
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return db.AwaitCommandWALTicketDurable(ticket), false
+	}
+	if err := ctx.Err(); err != nil {
+		return err, true
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- db.AwaitCommandWALTicketDurable(ticket)
+	}()
+	select {
+	case err := <-done:
+		return err, false
+	case <-ctx.Done():
+		return ctx.Err(), true
+	}
+}
+
 func txnRowLockShardIndex(key txnKeyID) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -1454,6 +1485,15 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	return nil
 }
 
+func (tx *Transaction) closeWithoutELRWait() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil
+	}
+	return tx.closeLocked(false)
+}
+
 func (tx *Transaction) Abort() error {
 	if tx == nil {
 		return nil
@@ -1537,7 +1577,8 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	if m.nativeJSON != nil {
-		return tx.commitNativeLocked(ctx, true, nil, nil, nil)
+		_, err := tx.commitNativeLocked(ctx, true, nil, nil, nil)
+		return err
 	}
 	return tx.commitLegacyLocked(ctx, nil, true)
 }
@@ -1698,7 +1739,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			_ = tx.Abort()
+			_ = tx.closeWithoutELRWait()
 			return err
 		}
 	}
@@ -1749,18 +1790,26 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			return tx.closeLocked(false)
 		}
 		var err error
+		depTicket := tx.elrDepTicket
 		if tx.shouldValidateReadOnlyCommitLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
 			err = tx.validateReadOnlyConflictsLocked()
+			if errors.Is(err, ErrTxnConflict) {
+				if cur := m.currentELRTicket(); cur > depTicket {
+					depTicket = cur
+				}
+			}
 			m.txnCommitMu.Unlock()
 		}
-		depTicket := tx.elrDepTicket
 		m := tx.manager
 		closeErr := tx.closeLocked(false)
 		unlockTxMu()
 		if depTicket != 0 && m != nil {
-			if depErr := m.awaitELRTicket(depTicket); depErr != nil {
+			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+				if canceled {
+					return depErr
+				}
 				return errors.Join(err, depErr)
 			}
 		}
@@ -1802,12 +1851,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	recorded := false
+	published := true
 	var err error
 	if m.nativeJSON != nil {
 		if replayIntent != nil {
 			err = backenddb.ErrNativeSemanticUnsupported
 		} else {
-			err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded)
+			published, err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded)
 		}
 	} else {
 		err = tx.commitLegacyLocked(ctx, replayIntent, false)
@@ -1824,11 +1874,27 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		_ = tx.closeLocked(false)
 		unlockTxMu()
 		if depTicket != 0 {
-			if depErr := m.awaitELRTicket(depTicket); depErr != nil {
+			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+				if canceled {
+					return depErr
+				}
 				return errors.Join(err, depErr)
 			}
 		}
 		return err
+	}
+
+	if !published {
+		depTicket := tx.elrDepTicket
+		unlockCommitMu()
+		closeErr := tx.closeLocked(false)
+		unlockTxMu()
+		if depTicket != 0 {
+			if depErr, _ := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+				return depErr
+			}
+		}
+		return closeErr
 	}
 
 	if !recorded {
@@ -2525,7 +2591,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	}
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool) error {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 	}
@@ -2541,30 +2607,30 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		for docKey := range st.writes {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
 			if m.txnInFlightKeys != nil {
 				if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
-					return ErrTxnConflict
+					return false, ErrTxnConflict
 				}
 			}
 		}
 		if tx.opts.Isolation == IsolationSerializable && st.scanned {
 			if tx.checkCollectionVersionConflictLocked(colName) {
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
 			if m.txnInFlightCols != nil && m.txnInFlightCols[colName] > 0 {
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
 		}
 		if tx.shouldValidateReadsLocked() {
 			for docKey := range st.reads {
 				if tx.checkKeyVersionConflictLocked(colName, docKey) {
-					return ErrTxnConflict
+					return false, ErrTxnConflict
 				}
 				if m.txnInFlightKeys != nil {
 					if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
-						return ErrTxnConflict
+						return false, ErrTxnConflict
 					}
 				}
 			}
@@ -2665,9 +2731,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	ntx, err := tx.manager.nativeJSON.Begin(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
 		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
-			return ErrTxnConflict
+			return false, ErrTxnConflict
 		}
-		return err
+		return false, err
 	}
 	defer func() { _ = ntx.Close() }()
 
@@ -2719,7 +2785,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 			m.txnCommitMu.Unlock()
 			if recheckErr != nil {
-				return recheckErr
+				return false, recheckErr
 			}
 		}
 	}
@@ -2728,11 +2794,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		b := &ntx.bindings[i]
 		st := tx.collections[b.name]
 		if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
-			return ErrTxnConflict
+			return false, ErrTxnConflict
 		}
 		if tx.opts.Isolation == IsolationSerializable && st.scanned {
 			if b.probe.collection == nil || b.probe.collection.documentGeneration != st.nativeDocGen {
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
 		}
 	}
@@ -2751,15 +2817,15 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			liveRead, capErr := tx.manager.nativeJSON.Capture(colName)
 			if capErr != nil {
 				if errors.Is(capErr, ErrCollectionNotFound) || errors.Is(capErr, tree.ErrKeyNotFound) {
-					return ErrTxnConflict
+					return false, ErrTxnConflict
 				}
-				return capErr
+				return false, capErr
 			}
 			if liveRead == nil || liveRead.collection == nil || st.nativeIncarnation == 0 || liveRead.collection.incarnation != st.nativeIncarnation {
 				if liveRead != nil {
 					_ = liveRead.Close()
 				}
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
 			roLiveRead = liveRead
 		}
@@ -2805,7 +2871,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			_ = roLiveRead.Close()
 		}
 		if checkErr != nil {
-			return checkErr
+			return false, checkErr
 		}
 	}
 
@@ -2814,37 +2880,37 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		b := &prep.batches[i]
 		if len(b.insertIDs) > 0 {
 			if err := ntx.InsertBatchInto(b.colName, b.insertIDs, b.insertDocs); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if len(b.updates) > 0 {
 			if _, err := ntx.UpdateBatchInto(b.colName, b.updates); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if len(b.deleteIDs) > 0 {
 			if _, err := ntx.DeleteBatchFrom(b.colName, b.deleteIDs); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if !stagedMutations {
-		return nil
+		return false, nil
 	}
 	if validateOnly {
 		if err := ntx.finalizeNativeRows(false); err != nil {
 			if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
-				return ErrTxnConflict
+				return false, ErrTxnConflict
 			}
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 	if tx.beforeNativeCommit != nil {
 		tx.beforeNativeCommit()
@@ -2917,11 +2983,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
-			return ErrTxnConflict
+			return false, ErrTxnConflict
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 type txnLegacyCollectionCommit struct {

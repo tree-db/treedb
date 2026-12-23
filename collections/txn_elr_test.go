@@ -691,6 +691,455 @@ func TestTxnELR_NonScanningSerializableReadWriteConflict(t *testing.T) {
 	}
 }
 
+// TestTxnELR_NetZeroWriteAfterELRReadWaitsForSync verifies Finding 1: when a
+// transaction reads an ELR-installed write and then inserts+deletes a different
+// previously absent key (producing a staged tombstone with no WAL frame), Commit
+// still waits outside all locks for elrDepTicket before acknowledging.
+func TestTxnELR_NetZeroWriteAfterELRReadWaitsForSync(t *testing.T) {
+	const colName = "elr_netzero_wait"
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+
+	ctx := context.Background()
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var pauseOnce sync.Once
+	undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+			pauseOnce.Do(func() {
+				close(syncEntered)
+				<-releaseSync
+			})
+		}
+		return nil
+	})
+	defer undo()
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx1 begin: %v", err)
+	}
+	if ok, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, colName, []byte("acct-1"), RowLockModeUpdate, false, false); err != nil || !ok {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 lock: ok=%t err=%v", ok, err)
+	}
+	if _, err := tx1.Replace(colName, []byte("acct-1"), []byte(`{"balance":90}`)); err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 put: %v", err)
+	}
+	tx1Done := make(chan error, 1)
+	go func() {
+		tx1Done <- tx1.Commit(ctx)
+	}()
+
+	select {
+	case <-syncEntered:
+	case err := <-tx1Done:
+		close(releaseSync)
+		t.Fatalf("tx1 returned before fdatasync pause: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		t.Fatalf("timed out waiting for tx1 fdatasync pause")
+	}
+
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		close(releaseSync)
+		t.Fatalf("tx2 begin: %v", err)
+	}
+	raw, err := tx2.Get(colName, []byte("acct-1"))
+	if err != nil {
+		close(releaseSync)
+		_ = tx2.Abort()
+		t.Fatalf("tx2 get acct-1: %v", err)
+	}
+	if got := elrDecodeBalance(t, raw); got != 90 {
+		close(releaseSync)
+		_ = tx2.Abort()
+		t.Fatalf("tx2 saw %d, want 90", got)
+	}
+	// Insert and delete a previously absent key: staged tombstone keeps tx2 on
+	// the write path, but prepareNativeCommitLocked drops it (no WAL frame).
+	if _, err := tx2.Insert(colName, []byte("temp-absent"), []byte(`{"balance":1}`)); err != nil {
+		close(releaseSync)
+		_ = tx2.Abort()
+		t.Fatalf("tx2 insert temp-absent: %v", err)
+	}
+	deleted, err := tx2.Delete(colName, []byte("temp-absent"))
+	if err != nil || !deleted {
+		close(releaseSync)
+		_ = tx2.Abort()
+		t.Fatalf("tx2 delete temp-absent: deleted=%t err=%v", deleted, err)
+	}
+
+	tx2Done := make(chan error, 1)
+	go func() {
+		tx2Done <- tx2.Commit(ctx)
+	}()
+
+	select {
+	case err := <-tx2Done:
+		close(releaseSync)
+		t.Fatalf("DIRTY ACK: net-zero tx2 returned %v while tx1's fdatasync was still paused", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	// Verify tx2 released txnCommitMu before waiting on the dependency ticket.
+	if !mgr.txnCommitMu.TryLock() {
+		close(releaseSync)
+		t.Fatalf("tx2 held txnCommitMu while waiting on ELR dependency ticket")
+	}
+	mgr.txnCommitMu.Unlock()
+
+	close(releaseSync)
+
+	if err := <-tx1Done; err != nil {
+		t.Fatalf("tx1 commit failed: %v", err)
+	}
+	if err := <-tx2Done; err != nil {
+		t.Fatalf("tx2 commit failed: %v", err)
+	}
+}
+
+// TestTxnELR_ReadOnlyValidationConflictWaitsForNewerTicket verifies Finding 2:
+// when read-only commit validation returns ErrTxnConflict due to an ELR write
+// installed after the reader's snapshot, Commit waits outside all locks for the
+// newer WAL ticket before returning the conflict.
+func TestTxnELR_ReadOnlyValidationConflictWaitsForNewerTicket(t *testing.T) {
+	const colName = "elr_ro_conflict"
+	pubDB, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+
+	ctx := context.Background()
+	txR, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("txR begin: %v", err)
+	}
+	raw, err := txR.Get(colName, []byte("acct-1"))
+	if err != nil {
+		_ = txR.Abort()
+		t.Fatalf("txR get: %v", err)
+	}
+	if got := elrDecodeBalance(t, raw); got != 100 {
+		_ = txR.Abort()
+		t.Fatalf("txR saw %d, want 100", got)
+	}
+	roInitialTicket := txR.elrDepTicket
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var pauseOnce sync.Once
+	undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+			pauseOnce.Do(func() {
+				close(syncEntered)
+				<-releaseSync
+			})
+		}
+		return nil
+	})
+	defer undo()
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = txR.Abort()
+		t.Fatalf("tx1 begin: %v", err)
+	}
+	if ok, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, colName, []byte("acct-1"), RowLockModeUpdate, false, false); err != nil || !ok {
+		_ = tx1.Abort()
+		_ = txR.Abort()
+		t.Fatalf("tx1 lock: ok=%t err=%v", ok, err)
+	}
+	if _, err := tx1.Replace(colName, []byte("acct-1"), []byte(`{"balance":90}`)); err != nil {
+		_ = tx1.Abort()
+		_ = txR.Abort()
+		t.Fatalf("tx1 put: %v", err)
+	}
+	tx1Done := make(chan error, 1)
+	go func() {
+		tx1Done <- tx1.Commit(ctx)
+	}()
+
+	select {
+	case <-syncEntered:
+	case err := <-tx1Done:
+		close(releaseSync)
+		_ = txR.Abort()
+		t.Fatalf("tx1 returned before fdatasync pause: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		_ = txR.Abort()
+		t.Fatalf("timed out waiting for tx1 fdatasync pause")
+	}
+
+	backend, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		close(releaseSync)
+		_ = txR.Abort()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	if cur := backend.CurrentCommandWALTicket(); cur <= roInitialTicket {
+		close(releaseSync)
+		_ = txR.Abort()
+		t.Fatalf("expected newer WAL ticket > %d, got %d", roInitialTicket, cur)
+	}
+
+	txRDone := make(chan error, 1)
+	go func() {
+		txRDone <- txR.Commit(ctx)
+	}()
+
+	select {
+	case err := <-txRDone:
+		close(releaseSync)
+		t.Fatalf("DIRTY CONFLICT: read-only txR returned %v while conflicting tx1's fdatasync was still paused", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	close(releaseSync)
+
+	if err := <-tx1Done; err != nil {
+		t.Fatalf("tx1 commit failed: %v", err)
+	}
+	err = <-txRDone
+	if !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("txR err = %v, want ErrTxnConflict", err)
+	}
+}
+
+// TestTxnELR_CommitHonorsContextCancellation verifies Finding 3: pre-canceled
+// Commit and Commit canceled while waiting on an ELR WAL dependency return
+// ctx.Err() promptly instead of blocking until fdatasync finishes or returning
+// a validation outcome that depends on an unsynced write.
+func TestTxnELR_CommitHonorsContextCancellation(t *testing.T) {
+	cases := []string{
+		"pre_canceled",
+		"cancel_while_waiting_no_write",
+		"cancel_while_waiting_ro_conflict",
+		"cancel_while_waiting_write_conflict",
+	}
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			const colName = "elr_ctx_cancel"
+			_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+			elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+
+			ctx := context.Background()
+			var txPre *Transaction
+			if tc == "cancel_while_waiting_ro_conflict" || tc == "cancel_while_waiting_write_conflict" {
+				var err error
+				txPre, err = mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+				if err != nil {
+					t.Fatalf("txPre begin: %v", err)
+				}
+				if _, err := txPre.Get(colName, []byte("acct-1")); err != nil {
+					_ = txPre.Abort()
+					t.Fatalf("txPre get: %v", err)
+				}
+			}
+
+			syncEntered := make(chan struct{})
+			releaseSync := make(chan struct{})
+			var pauseOnce sync.Once
+			undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+					pauseOnce.Do(func() {
+						close(syncEntered)
+						<-releaseSync
+					})
+				}
+				return nil
+			})
+			defer undo()
+
+			tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				if txPre != nil {
+					_ = txPre.Abort()
+				}
+				t.Fatalf("tx1 begin: %v", err)
+			}
+			if ok, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, colName, []byte("acct-1"), RowLockModeUpdate, false, false); err != nil || !ok {
+				_ = tx1.Abort()
+				if txPre != nil {
+					_ = txPre.Abort()
+				}
+				t.Fatalf("tx1 lock: ok=%t err=%v", ok, err)
+			}
+			if _, err := tx1.Replace(colName, []byte("acct-1"), []byte(`{"balance":90}`)); err != nil {
+				_ = tx1.Abort()
+				if txPre != nil {
+					_ = txPre.Abort()
+				}
+				t.Fatalf("tx1 put: %v", err)
+			}
+			tx1Done := make(chan error, 1)
+			go func() {
+				tx1Done <- tx1.Commit(ctx)
+			}()
+
+			select {
+			case <-syncEntered:
+			case err := <-tx1Done:
+				close(releaseSync)
+				if txPre != nil {
+					_ = txPre.Abort()
+				}
+				t.Fatalf("tx1 returned before fdatasync pause: %v", err)
+			case <-time.After(5 * time.Second):
+				close(releaseSync)
+				if txPre != nil {
+					_ = txPre.Abort()
+				}
+				t.Fatalf("timed out waiting for tx1 fdatasync pause")
+			}
+
+			var targetTx *Transaction
+			if txPre != nil {
+				targetTx = txPre
+				if tc == "cancel_while_waiting_write_conflict" {
+					if _, err := targetTx.Replace(colName, []byte("acct-1"), []byte(`{"balance":50}`)); err != nil {
+						close(releaseSync)
+						_ = targetTx.Abort()
+						t.Fatalf("targetTx replace: %v", err)
+					}
+				}
+			} else {
+				targetTx, err = mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+				if err != nil {
+					close(releaseSync)
+					t.Fatalf("targetTx begin: %v", err)
+				}
+				if _, err := targetTx.Get(colName, []byte("acct-1")); err != nil {
+					close(releaseSync)
+					_ = targetTx.Abort()
+					t.Fatalf("targetTx get: %v", err)
+				}
+			}
+
+			cctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tc == "pre_canceled" {
+				cancel()
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				done <- targetTx.Commit(cctx)
+			}()
+
+			if tc != "pre_canceled" {
+				select {
+				case err := <-done:
+					close(releaseSync)
+					t.Fatalf("targetTx returned early before cancel: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				cancel()
+			}
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					close(releaseSync)
+					t.Fatalf("targetTx err = %v, want context.Canceled", err)
+				}
+				if errors.Is(err, ErrTxnConflict) {
+					close(releaseSync)
+					t.Fatalf("targetTx err = %v, must not leak ErrTxnConflict when canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(releaseSync)
+				t.Fatalf("targetTx.Commit ignored context cancellation while waiting on ELR ticket")
+			}
+
+			close(releaseSync)
+			if err := <-tx1Done; err != nil {
+				t.Fatalf("tx1 commit failed: %v", err)
+			}
+		})
+	}
+}
+
+// TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions verifies Finding 4:
+// inserting and then deleting a previously absent key produces no published
+// mutation and must not advance txnSeq, txnKeyVer, or txnCollectionVer so a
+// concurrent transaction that began before the no-op can still insert the key.
+func TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions(t *testing.T) {
+	const colName = "elr_netzero_ver"
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	elrMustSeedBalance(t, mgr, colName, "existing", 100)
+
+	ctx := context.Background()
+	txBefore, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("txBefore begin: %v", err)
+	}
+	txNoop, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("txNoop begin: %v", err)
+	}
+
+	seqBefore := mgr.txnSeq.Load()
+	if _, err := txNoop.Insert(colName, []byte("absent-temp"), []byte(`{"balance":1}`)); err != nil {
+		_ = txNoop.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("txNoop insert: %v", err)
+	}
+	deleted, err := txNoop.Delete(colName, []byte("absent-temp"))
+	if err != nil || !deleted {
+		_ = txNoop.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("txNoop delete: deleted=%t err=%v", deleted, err)
+	}
+	if err := txNoop.Commit(ctx); err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("txNoop commit: %v", err)
+	}
+
+	if got := mgr.txnSeq.Load(); got != seqBefore {
+		_ = txBefore.Abort()
+		t.Fatalf("net-zero native commit bumped txnSeq from %d to %d", seqBefore, got)
+	}
+	mgr.txnCommitMu.Lock()
+	_, hasKeyVer := mgr.txnKeyVer[txnKeyID{collection: colName, docID: "absent-temp"}]
+	colVer := mgr.txnCollectionVer[colName]
+	mgr.txnCommitMu.Unlock()
+	if hasKeyVer {
+		_ = txBefore.Abort()
+		t.Fatalf("net-zero native commit recorded txnKeyVer entry for absent-temp")
+	}
+	if colVer != 0 {
+		_ = txBefore.Abort()
+		t.Fatalf("net-zero native commit recorded txnCollectionVer[%q] = %d, want 0", colName, colVer)
+	}
+
+	if _, err := txBefore.Insert(colName, []byte("absent-temp"), []byte(`{"balance":2}`)); err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("txBefore insert absent-temp: %v", err)
+	}
+	if err := txBefore.Commit(ctx); err != nil {
+		t.Fatalf("txBefore commit failed after net-zero no-op: %v", err)
+	}
+
+	verifyTx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("verify begin: %v", err)
+	}
+	raw, err := verifyTx.Get(colName, []byte("absent-temp"))
+	if err != nil {
+		_ = verifyTx.Abort()
+		t.Fatalf("verify get: %v", err)
+	}
+	if err := verifyTx.Commit(ctx); err != nil {
+		t.Fatalf("verify commit: %v", err)
+	}
+	if got := elrDecodeBalance(t, raw); got != 2 {
+		t.Fatalf("absent-temp balance = %d, want 2", got)
+	}
+}
+
 func BenchmarkTxnELR_ContendedHotKeyDurable(b *testing.B) {
 	const colName = "elr_bench"
 	_, mgr, _ := openTxnELRTestDBAt(b, b.TempDir(), colName, true)

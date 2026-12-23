@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -225,6 +226,7 @@ type textV2RewriteRunOptions struct {
 	Rewrite               TextIndexRewriteOptions
 	DryRun                bool
 	NeedStorageStats      bool
+	SkipStorageInspection bool
 	AllowZeroDebtFastSkip bool
 	Decide                func(before TextIndexStorageStats, plan TextIndexRewriteStats) textV2RewriteDecision
 }
@@ -583,9 +585,19 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	if len(rootIDs) != len(rootNames) {
 		return empty, emptyStorage, "", unexpectedOrderedRootCountError(catalog.meta.Name, len(rootNames), len(rootIDs))
 	}
-	nextCatalog := cloneCatalogWithRootUpdates(catalog, catalog.meta, rootNames, rootIDs)
-	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
-	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+	// Publish validation only guards metadata and the roots updated by this
+	// rewrite; a concurrent rewrite of another text index in the same collection
+	// could have committed new descriptors during planning. Only populate the
+	// system-root caches from a snapshot verified to match newSystemRoot.
+	if postSnap := c.db.AcquireSnapshot(); postSnap != nil {
+		if snapshotSystemRoot(postSnap) == newSystemRoot {
+			if freshCatalog, freshErr := loadCollectionCatalog(postSnap, catalog.meta.Name); freshErr == nil && freshCatalog != nil {
+				c.rememberCatalogAtSystemRoot(newSystemRoot, freshCatalog)
+				c.noteWriteDomainCatalog(newSystemRoot, freshCatalog)
+			}
+		}
+		_ = postSnap.Close()
+	}
 	stats := plan.stats
 	stats.RootGenerationAfter = plan.nextStatus.RootGeneration
 	return stats, beforeStats, "", nil
@@ -639,7 +651,7 @@ func prepareTextV2RewriteRun(ctx context.Context, snap *backenddb.Snapshot, cata
 			}, beforeStats, TextIndexMaintenanceSkipReasonNoDebt, nil
 		}
 	}
-	if run.NeedStorageStats || run.Decide != nil {
+	if run.NeedStorageStats || (run.Decide != nil && !run.SkipStorageInspection) {
 		var err error
 		beforeStats, err = inspectTextV2IndexStorageWithBudgetContext(ctx, snap, catalog, def, budget)
 		if err != nil {
@@ -647,6 +659,28 @@ func prepareTextV2RewriteRun(ctx context.Context, snap *backenddb.Snapshot, cata
 				return &textV2RewritePlan{stats: textV2BudgetExhaustedRewriteStats(indexName, beforeStats, budget.reason)}, beforeStats, budget.reason, nil
 			}
 			return nil, beforeStats, "", err
+		}
+	} else if run.SkipStorageInspection && beforeStats.V2RootGeneration == 0 {
+		generationsRootName := collectionTextV2GenerationsRootName(catalog.meta.Name, def.Name)
+		if status, ok, err := readTextV2StatusAtRoot(snap, catalog, generationsRootName); err == nil && ok {
+			totalBlocks, blocksOK := status.totalPostingBlocks()
+			if !blocksOK {
+				totalBlocks = math.MaxUint64
+			}
+			beforeStats = TextIndexStorageStats{
+				Version:               TextIndexVersionV2,
+				Documents:             status.LiveDocuments,
+				V2NextOrdinal:         status.NextOrdinal,
+				V2LiveDocuments:       status.LiveDocuments,
+				V2DeletedDocs:         status.DeletedDocuments,
+				V2RootGeneration:      status.RootGeneration,
+				V2StatsGeneration:     status.StatsGeneration,
+				V2PostingBlocks:       totalBlocks,
+				V2SealedPostingBlocks: status.SealedPostingBlocks,
+				V2MicroPostingBlocks:  status.MicroPostingBlocks,
+				V2DeltaPostingBlocks:  status.DeltaPostingBlocks,
+			}
+			beforeStats.V2RewriteMergeState = textV2RewriteMergeStateFromStats(beforeStats)
 		}
 	}
 	var err error

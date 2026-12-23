@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -5127,4 +5128,296 @@ func TestIngestFiles_ParquetDeclaredTemporalPathOnlyAndIDKey(t *testing.T) {
 	if gotPayload.String != "1970-01-01 00:00:00" {
 		t.Fatalf("gotPayload.String = %q, want %q", gotPayload.String, "1970-01-01 00:00:00")
 	}
+}
+
+func TestCompactParquetRowHintAndBucketPool(t *testing.T) {
+	t.Run("row_hint_sizing", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			batchSize        int
+			targetBatchBytes int64
+			fixedRowBytes    int64
+			rgRemaining      int64
+			want             int
+		}{
+			{"removes_4096_cap", 256_000, 0, 0, 120_000, 120_000},
+			{"bounds_by_small_rg", 256_000, 96 << 20, 1024, 12, 12},
+			{"bounds_by_byte_budget", 256_000, 96 << 20, 1024, 1_000_000, 98_304},
+			{"bounds_by_batch_size", 10_000, 96 << 20, 512, 50_000, 10_000},
+			{"default_when_zero", 0, 0, 0, 10_000, 4096},
+			{"floor_at_one", 100, 64, 1024, 50, 1},
+		}
+		for _, tc := range cases {
+			if got := compactParquetRowHint(tc.batchSize, tc.targetBatchBytes, tc.fixedRowBytes, tc.rgRemaining); got != tc.want {
+				t.Errorf("%s: compactParquetRowHint(%d, %d, %d, %d) = %d, want %d",
+					tc.name, tc.batchSize, tc.targetBatchBytes, tc.fixedRowBytes, tc.rgRemaining, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("pool_reuses_and_bounds", func(t *testing.T) {
+		specs := []ColumnStoreColumn{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64},
+			{Name: "s", Path: "s", ValueType: ColumnStoreValueString},
+		}
+		pool := newCompactSortBucketPool(2, 1<<20)
+		b1 := pool.acquire(specs, 256)
+		b1.rows = 10
+		b1.idArena = append(b1.idArena, "abc"...)
+		b1.cols[0].i64 = append(b1.cols[0].i64, 42)
+		b1.cols[1].codes = append(b1.cols[1].codes, 0)
+		_, _, err := b1.cols[1].strDict.internString("hello")
+		if err != nil {
+			t.Fatalf("internString: %v", err)
+		}
+		pool.release(b1)
+
+		b2 := pool.acquire(specs, 256)
+		if b2 != b1 {
+			t.Fatalf("expected pool to reuse released bucket")
+		}
+		if b2.rows != 0 || len(b2.idArena) != 0 || len(b2.cols[0].i64) != 0 || b2.cols[1].strDict.count() != 0 {
+			t.Fatalf("reused bucket was not cleanly reset: rows=%d idArena=%d i64=%d dict=%d",
+				b2.rows, len(b2.idArena), len(b2.cols[0].i64), b2.cols[1].strDict.count())
+		}
+
+		// Oversized bucket must be dropped instead of retained.
+		tinyPool := newCompactSortBucketPool(2, 128)
+		big := tinyPool.acquire(specs, 1024)
+		tinyPool.release(big)
+		reacq := tinyPool.acquire(specs, 16)
+		if reacq == big {
+			t.Fatalf("expected oversized bucket to be dropped instead of pooled")
+		}
+
+		// Concurrent acquire/release must be race-free.
+		concPool := newCompactSortBucketPool(4, 1<<20)
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 64; i++ {
+					b := concPool.acquire(specs, 64)
+					b.rows = 1
+					b.cols[0].i64 = append(b.cols[0].i64, int64(i))
+					concPool.release(b)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}
+
+func TestCompactParquetNarrowIntFastPaths(t *testing.T) {
+	type narrowRow struct {
+		ID  string `parquet:"_id"`
+		I8  int32  `parquet:"i8"`
+		I16 int32  `parquet:"i16"`
+		U8  uint32 `parquet:"u8"`
+		U16 uint32 `parquet:"u16"`
+		U32 uint32 `parquet:"u32"`
+		U64 int64  `parquet:"u64"`
+		Opt *int32 `parquet:"opt,optional"`
+	}
+	dir := t.TempDir()
+	pqPath := filepath.Join(dir, "narrow.parquet")
+	optVal := int32(7)
+	rows := []narrowRow{
+		{ID: "1", I8: -128, I16: -32768, U8: 255, U16: 65535, U32: math.MaxUint32, U64: 0, Opt: &optVal},
+		{ID: "2", I8: 127, I16: 32767, U8: 0, U16: 0, U32: 42, U64: math.MaxInt64, Opt: nil},
+	}
+	if err := parquet.WriteFile(pqPath, rows); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	dbDir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dbDir)
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	col := ingestFilesCreateCollection(t, mgr, "narrow_ints", CollectionOptions{
+		DocumentFormat: DocumentFormatJSON,
+		ColumnStore: &ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			Columns: []ColumnStoreColumn{
+				{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString},
+				{Name: "i8", Path: "i8", ValueType: ColumnStoreValueInt8},
+				{Name: "i16", Path: "i16", ValueType: ColumnStoreValueInt16},
+				{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8},
+				{Name: "u16", Path: "u16", ValueType: ColumnStoreValueUint16},
+				{Name: "u32", Path: "u32", ValueType: ColumnStoreValueUint32},
+				{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64},
+				{Name: "opt", Path: "opt", ValueType: ColumnStoreValueInt16, Nullable: true},
+			},
+		},
+	})
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		BatchSize: 16,
+		Workers:   2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+	for _, want := range []struct {
+		id  string
+		i8  int64
+		i16 int64
+		u8  uint64
+		u16 uint64
+		u32 uint64
+	}{
+		{"1", -128, -32768, 255, 65535, math.MaxUint32},
+		{"2", 127, 32767, 0, 0, 42},
+	} {
+		raw, err := col.Get([]byte(want.id))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", want.id, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", want.id, err)
+		}
+		if int64(doc["i8"].(float64)) != want.i8 ||
+			int64(doc["i16"].(float64)) != want.i16 ||
+			uint64(doc["u8"].(float64)) != want.u8 ||
+			uint64(doc["u16"].(float64)) != want.u16 ||
+			uint64(doc["u32"].(float64)) != want.u32 {
+			t.Fatalf("row %s mismatch: %+v", want.id, doc)
+		}
+	}
+}
+
+func TestCompactParquetWideMultiFlushAllocs(t *testing.T) {
+	// Smoke + alloc-measurement test across multiple flushes on a wide schema
+	// mixing INT16/UINT32/INT64/STRING columns through the compact bucket path.
+	const numCols = 32
+	const numRows = 32_000
+	const batchSize = 8_000
+	schemaNode := parquet.Group{
+		"_id": parquet.String(),
+	}
+	colSpecs := []ColumnStoreColumn{
+		{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString},
+	}
+	for i := 0; i < numCols; i++ {
+		name := fmt.Sprintf("c%02d", i)
+		switch i % 4 {
+		case 0:
+			schemaNode[name] = parquet.Int(32)
+			colSpecs = append(colSpecs, ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueInt16, Owner: TypedStorageOwnerColumnPart})
+		case 1:
+			schemaNode[name] = parquet.Uint(32)
+			colSpecs = append(colSpecs, ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart})
+		case 2:
+			schemaNode[name] = parquet.Int(64)
+			colSpecs = append(colSpecs, ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart})
+		case 3:
+			schemaNode[name] = parquet.String()
+			colSpecs = append(colSpecs, ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true})
+		}
+	}
+	schema := parquet.NewSchema("wide", schemaNode)
+	dir := t.TempDir()
+	pqPath := filepath.Join(dir, "wide.parquet")
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	pw := parquet.NewGenericWriter[any](f, schema)
+	cols := schema.Columns()
+	colKinds := make([]int, len(cols))
+	for ci, lc := range cols {
+		colName := lc[0]
+		if colName == "_id" {
+			colKinds[ci] = -1
+			continue
+		}
+		var idx int
+		_, _ = fmt.Sscanf(colName, "c%02d", &idx)
+		colKinds[ci] = idx % 4
+	}
+	batch := make([]parquet.Row, 0, 1000)
+	for r := 0; r < numRows; r++ {
+		var row parquet.Row
+		for ci, kind := range colKinds {
+			switch kind {
+			case -1:
+				row = append(row, parquet.ValueOf(fmt.Sprintf("%08d", r)).Level(0, 0, ci))
+			case 0:
+				row = append(row, parquet.ValueOf(int32(r%1000)).Level(0, 0, ci))
+			case 1:
+				row = append(row, parquet.ValueOf(uint32(r)).Level(0, 0, ci))
+			case 2:
+				row = append(row, parquet.ValueOf(int64(r*17)).Level(0, 0, ci))
+			case 3:
+				row = append(row, parquet.ValueOf(fmt.Sprintf("val_%d", r%64)).Level(0, 0, ci))
+			}
+		}
+		batch = append(batch, row)
+		if len(batch) == 1000 {
+			if _, err := pw.WriteRows(batch); err != nil {
+				t.Fatalf("WriteRows: %v", err)
+			}
+			batch = batch[:0]
+		}
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("Close parquet writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close parquet file: %v", err)
+	}
+
+	dbDir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dbDir)
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	col := ingestFilesCreateCollection(t, mgr, "wide", CollectionOptions{
+		DocumentFormat:               DocumentFormatJSON,
+		PrimaryLayout:                PrimaryLayoutColumnShredded,
+		DisableIndexedWriteMemtables: true,
+		ColumnStore: &ColumnStoreConfig{
+			Enabled:                 true,
+			OmitPrimaryKeyIndex:     true,
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			Columns:                 colSpecs,
+		},
+	})
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		BatchSize: batchSize,
+		Workers:   2,
+	})
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != numRows {
+		t.Fatalf("RowsInserted=%d, want %d", res.RowsInserted, numRows)
+	}
+	t.Logf("wide multi-flush ingest: rows=%d allocs=%d totalAllocMiB=%.2f",
+		res.RowsInserted, after.Mallocs-before.Mallocs, float64(after.TotalAlloc-before.TotalAlloc)/(1<<20))
 }

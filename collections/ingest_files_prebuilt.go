@@ -42,6 +42,7 @@ type ingestPrebuiltColumnBatch struct {
 	omittedDocuments   bool
 	bulkAtomicCommit   bool
 	compactBucket      *compactSortBucket
+	compactBucketPool  *compactSortBucketPool
 	compactOrder       []uint32
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
@@ -75,7 +76,11 @@ func (p *ingestPrebuiltColumnBatch) release() {
 	p.documents = nil
 	p.omittedDocuments = false
 	p.bulkAtomicCommit = false
+	if p.compactBucket != nil && p.compactBucketPool != nil {
+		p.compactBucketPool.release(p.compactBucket)
+	}
 	p.compactBucket = nil
+	p.compactBucketPool = nil
 	p.compactOrder = nil
 	p.entries = nil
 	p.retained = columnRetainedPayloadStorageDocuments{}

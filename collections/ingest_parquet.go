@@ -2671,7 +2671,7 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 					return err
 				}
 			}
-			decErr, flushErr := w.appendCompactParquetRow(ctx, plan, cursors, rowsRead, &idScratch, &convertScratch, &pendingCompactStrs)
+			decErr, flushErr := w.appendCompactParquetRow(ctx, plan, cursors, rowsRead, rg.NumRows()-rowsRead+1, &idScratch, &convertScratch, &pendingCompactStrs)
 			if flushErr != nil {
 				return flushErr
 			}
@@ -3356,16 +3356,26 @@ func appendCompactBucketDeclaredValue(col *compactBucketColumn, prevRows int, va
 		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 		col.bools = append(col.bools, val.Bool)
 	case ColumnStoreValueString:
-		raw := []byte(val.String)
-		if !utf8.Valid(raw) {
-			raw, *utf8Buf = normalizeParquetUTF8Bytes(*utf8Buf, raw)
+		var (
+			code   uint32
+			isNew  bool
+			err    error
+			nBytes int64
+		)
+		if utf8.ValidString(val.String) {
+			code, isNew, err = col.strDict.internString(val.String)
+			nBytes = int64(len(val.String))
+		} else {
+			raw, normBuf := normalizeParquetUTF8Bytes(*utf8Buf, []byte(val.String))
+			*utf8Buf = normBuf
+			code, isNew, err = col.strDict.intern(raw)
+			nBytes = int64(len(raw))
 		}
-		code, isNew, err := col.strDict.intern(raw)
 		if err != nil {
 			return 0, err
 		}
 		if isNew {
-			extra += int64(len(raw)) + 20
+			extra += nBytes + 20
 		}
 		extra += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 		col.codes = append(col.codes, code)
@@ -3576,6 +3586,36 @@ func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
 				col.i32 = append(col.i32, v)
 				return extra, nil
 			}
+		case ColumnStoreValueInt16:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				if v >= math.MinInt16 && v <= math.MaxInt16 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.i16 = append(col.i16, int16(v))
+					return extra, nil
+				}
+			}
+		case ColumnStoreValueInt8:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				if v >= math.MinInt8 && v <= math.MaxInt8 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.i8 = append(col.i8, int8(v))
+					return extra, nil
+				}
+			}
 		case ColumnStoreValueUint64:
 			if c.mode == pqFlatModeInt64 && n.logical == pqLogUnsignedInt {
 				if c.nonNullIx >= len(c.int64s) {
@@ -3588,6 +3628,81 @@ func (c *parquetFlatColumnCursor) decodeIntoCompactBucketCol(
 				extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 				col.u64 = append(col.u64, v)
 				return extra, nil
+			}
+			if c.mode == pqFlatModeInt64 && n.logical != pqLogDecimal {
+				if c.nonNullIx >= len(c.int64s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int64s[c.nonNullIx]
+				if v >= 0 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.u64 = append(col.u64, uint64(v))
+					return extra, nil
+				}
+			}
+		case ColumnStoreValueUint32:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				if n.logical == pqLogUnsignedInt || v >= 0 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.u32 = append(col.u32, uint32(v))
+					return extra, nil
+				}
+			}
+		case ColumnStoreValueUint16:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				var u uint32
+				if n.logical == pqLogUnsignedInt {
+					u = uint32(v)
+				} else if v >= 0 {
+					u = uint32(v)
+				} else {
+					u = math.MaxUint32
+				}
+				if u <= math.MaxUint16 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.u16 = append(col.u16, uint16(u))
+					return extra, nil
+				}
+			}
+		case ColumnStoreValueUint8:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal {
+				if c.nonNullIx >= len(c.int32s) {
+					return 0, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				var u uint32
+				if n.logical == pqLogUnsignedInt {
+					u = uint32(v)
+				} else if v >= 0 {
+					u = uint32(v)
+				} else {
+					u = math.MaxUint32
+				}
+				if u <= math.MaxUint8 {
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					extra := appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
+					col.u8 = append(col.u8, uint8(u))
+					return extra, nil
+				}
 			}
 		case ColumnStoreValueDouble:
 			if c.mode == pqFlatModeDouble && n.logical == pqLogNone {
@@ -3895,17 +4010,27 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredIntoCompactBucket(
 			extraBytes += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 			col.codes = append(col.codes, code)
 		case pqPendingStrGoString:
-			norm := []byte(p.str)
-			if len(norm) > 0 && !utf8.Valid(norm) {
-				norm, w.tsvUTF8Buf = normalizeParquetUTF8Bytes(w.tsvUTF8Buf, norm)
+			var (
+				code   uint32
+				isNew  bool
+				err    error
+				nBytes int64
+			)
+			if utf8.ValidString(p.str) {
+				code, isNew, err = col.strDict.internString(p.str)
+				nBytes = int64(len(p.str))
+			} else {
+				norm, normBuf := normalizeParquetUTF8Bytes(w.tsvUTF8Buf, []byte(p.str))
+				w.tsvUTF8Buf = normBuf
+				code, isNew, err = col.strDict.intern(norm)
+				nBytes = int64(len(norm))
 			}
-			code, isNew, err := col.strDict.intern(norm)
 			if err != nil {
 				rollback()
 				return 0, err
 			}
 			if isNew {
-				extraBytes += int64(len(norm)) + 20
+				extraBytes += nBytes + 20
 			}
 			extraBytes += appendCompactBucketColFlag(col, prevRows, compactFlagPresent)
 			col.codes = append(col.codes, code)
@@ -3926,21 +4051,42 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredIntoCompactBucket(
 	return delta, nil
 }
 
+func compactParquetRowHint(batchSize int, targetBatchBytes int64, fixedRowBytes int64, rgRemaining int64) int {
+	hint := batchSize
+	if hint <= 0 {
+		hint = 4096
+	}
+	if rgRemaining > 0 && rgRemaining < int64(hint) {
+		hint = int(rgRemaining)
+	}
+	if targetBatchBytes > 0 && fixedRowBytes > 0 {
+		estRows := targetBatchBytes / fixedRowBytes
+		if estRows < 1 {
+			estRows = 1
+		}
+		if estRows < int64(hint) {
+			hint = int(estRows)
+		}
+	}
+	if hint < 1 {
+		return 1
+	}
+	return hint
+}
+
 func (w *ingestWorkerState) appendCompactParquetRow(
 	ctx context.Context,
 	plan *ingestParquetPlan,
 	cursors []parquetFlatColumnCursor,
 	rowNum int64,
+	rgRemaining int64,
 	idScratch *[]byte,
 	convertScratch *[]byte,
 	pendingStrs *[]parquetPendingCompactString,
 ) (decErr error, flushErr error) {
 	if w.batchCompactBucket == nil || w.batchCompactBucketSchema != plan.declaredSchemaHash {
-		rowHint := w.opts.BatchSize
-		if rowHint <= 0 || rowHint > 4096 {
-			rowHint = 4096
-		}
-		w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+		rowHint := compactParquetRowHint(w.opts.BatchSize, w.opts.TargetBatchBytes, plan.compactFixedRowBytes, rgRemaining)
+		w.batchCompactBucket = w.compactBucketPool.acquire(plan.declaredCfg.Columns, rowHint)
 		w.batchCompactBucketSchema = plan.declaredSchemaHash
 		w.batchCompactBucketGen++
 		w.batchCompactPresorted = true
@@ -3995,10 +4141,7 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 			if flushErr := w.flush(ctx); flushErr != nil {
 				return nil, flushErr
 			}
-			rowHint := w.opts.BatchSize
-			if rowHint <= 0 || rowHint > 4096 {
-				rowHint = 4096
-			}
+			rowHint := compactParquetRowHint(w.opts.BatchSize, w.opts.TargetBatchBytes, plan.compactFixedRowBytes, rgRemaining-1)
 			w.batchTrustedJSON = true
 			w.batchHasDeclared = true
 			w.batchAllDeclared = true
@@ -4006,7 +4149,7 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 			w.batchUseCompactBucket = true
 			w.batchDeclaredSchema = plan.declaredSchemaHash
 			w.batchDeclaredCfg = plan.declaredCfg
-			b = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+			b = w.compactBucketPool.acquire(plan.declaredCfg.Columns, rowHint)
 			w.batchCompactBucket = b
 			w.batchCompactBucketSchema = plan.declaredSchemaHash
 			w.batchCompactBucketGen++

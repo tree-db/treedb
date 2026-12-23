@@ -1354,6 +1354,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		}
 	}()
 
+	compactBucketPool := newCompactSortBucketPool(workerCount, max(normOpts.TargetBatchBytes+normOpts.TargetBatchBytes/4, int64(16<<20)))
+
 	// Launch parallel worker pool.
 	var workerWG sync.WaitGroup
 	for w := 0; w < workerCount; w++ {
@@ -1383,6 +1385,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				workerID:               workerID,
 				commitCh:               commitCh,
 				budget:                 budget,
+				compactBucketPool:      compactBucketPool,
 				rowsSkipped:            &rowsSkipped,
 			}
 			defer st.cleanup()
@@ -1502,6 +1505,67 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	return res, nil
 }
 
+type compactSortBucketPool struct {
+	mu             sync.Mutex
+	maxRetainBytes int64
+	maxPooled      int
+	buckets        []*compactSortBucket
+}
+
+func newCompactSortBucketPool(maxPooled int, maxRetainBytes int64) *compactSortBucketPool {
+	if maxPooled <= 0 {
+		return nil
+	}
+	return &compactSortBucketPool{
+		maxRetainBytes: maxRetainBytes,
+		maxPooled:      maxPooled,
+	}
+}
+
+func (p *compactSortBucketPool) acquire(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
+	if p != nil {
+		p.mu.Lock()
+		for i := len(p.buckets) - 1; i >= 0; i-- {
+			b := p.buckets[i]
+			p.buckets[i] = nil
+			p.buckets = p.buckets[:i]
+			if len(b.cols) == len(specs) {
+				matched := true
+				for ci := range specs {
+					if b.cols[ci].spec.ValueType != specs[ci].ValueType ||
+						b.cols[ci].spec.Name != specs[ci].Name ||
+						b.cols[ci].spec.Path != specs[ci].Path {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					p.mu.Unlock()
+					b.ensureRowCapacity(rowHint)
+					return b
+				}
+			}
+		}
+		p.mu.Unlock()
+	}
+	return newCompactSortBucket(specs, rowHint)
+}
+
+func (p *compactSortBucketPool) release(b *compactSortBucket) {
+	if p == nil || b == nil {
+		return
+	}
+	if p.maxRetainBytes > 0 && b.capacityBytes() > p.maxRetainBytes {
+		return
+	}
+	b.reset(p.maxRetainBytes)
+	p.mu.Lock()
+	if len(p.buckets) < p.maxPooled {
+		p.buckets = append(p.buckets, b)
+	}
+	p.mu.Unlock()
+}
+
 type ingestWorkerState struct {
 	col                    *Collection
 	schema                 *RowSchema
@@ -1552,6 +1616,7 @@ type ingestWorkerState struct {
 	batchCompactBucketSchema uint64
 	batchCompactBucketGen    uint64
 	batchCompactPresorted    bool
+	compactBucketPool        *compactSortBucketPool
 	compactBatchScratch      compactBucketBatchScratch
 	declaredInterner         *columnDeclaredStringInterner
 
@@ -2245,8 +2310,12 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	}
 
 	slabsOwnedByPrebuilt := false
+	compactBucketOwnedByPrebuilt := false
 	budgetTransferred := false
 	defer func() {
+		if !compactBucketOwnedByPrebuilt && compactBucket != nil {
+			w.compactBucketPool.release(compactBucket)
+		}
 		if !slabsOwnedByPrebuilt && len(declaredSlabs) > 0 {
 			releaseColumnDeclaredValueSlabs(declaredSlabs)
 		}
@@ -2275,6 +2344,7 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			ids = recIDs
 			docs = recDocs
 			batchBytes = totalBytes
+			w.compactBucketPool.release(compactBucket)
 			compactBucket = nil
 			omittedDocs = false
 			return nil
@@ -2369,6 +2439,10 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		if err == nil {
 			if hasDeclared && compactBucket == nil {
 				slabsOwnedByPrebuilt = true
+			}
+			if compactBucket != nil && prebuilt != nil && prebuilt.compactBucket == compactBucket {
+				prebuilt.compactBucketPool = w.compactBucketPool
+				compactBucketOwnedByPrebuilt = true
 			}
 			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{

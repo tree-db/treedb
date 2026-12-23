@@ -110,7 +110,9 @@ func TestCommitSeqForSystemRootPostPublishTOCTOU(t *testing.T) {
 		// Certify a physical-only rewrite whose minBaseCommitSeq > 0 (simulating
 		// prior page retirement). A zero baseCommitSeq would fail closed here.
 		setAfterPublishBeforeCommitSeqTestHook(t, nil)
+		col.writeDomain.mu.RLock()
 		oldPrimary := col.writeDomain.primaryRoot
+		col.writeDomain.mu.RUnlock()
 		snap := d.AcquireSnapshot()
 		if snap == nil {
 			t.Fatal("AcquireSnapshot returned nil")
@@ -124,9 +126,38 @@ func TestCommitSeqForSystemRootPostPublishTOCTOU(t *testing.T) {
 		if newPrimary == oldPrimary {
 			t.Fatalf("expected rewritten primary root: old=%d new=%d", oldPrimary, newPrimary)
 		}
+		var rewriteHookCalls atomic.Int32
+		var rewriteHookSeq atomic.Uint64
+		var rewriteHookAccepted atomic.Bool
 		setPhysicalRootRewriteTestHook(t, func(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
-			return p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq >= publishedSeq && baseCommitSeq < racingSeq
+			rewriteHookCalls.Add(1)
+			rewriteHookSeq.Store(baseCommitSeq)
+			ok := p == d.Pager() && oldRootID == oldPrimary && newRootID == newPrimary && baseCommitSeq == publishedSeq
+			if ok {
+				rewriteHookAccepted.Store(true)
+			}
+			return ok
 		})
+
+		// Exercise physical-root rebasing directly while the empty write domain
+		// still holds (oldPrimary, publishedSeq, publishedSysRoot); inserting b2
+		// first would let ensureWriteDomainLocked reload the latest catalog and
+		// bypass the physical-rewrite hook.
+		col.writeDomain.mu.Lock()
+		_, revalErr := col.revalidateBufferedWriteDomainLocked(col.writeDomain)
+		revalPrimary := col.writeDomain.primaryRoot
+		revalSeq := col.writeDomain.baseCommitSeq
+		revalSysRoot := col.writeDomain.baseSystemRoot
+		col.writeDomain.mu.Unlock()
+		if revalErr != nil {
+			t.Fatalf("revalidateBufferedWriteDomainLocked across minBaseCommitSeq>0 rewrite failed: %v", revalErr)
+		}
+		if rewriteHookCalls.Load() != 1 || rewriteHookSeq.Load() != publishedSeq || !rewriteHookAccepted.Load() {
+			t.Fatalf("physical rewrite hook calls=%d baseCommitSeq=%d accepted=%v, want calls=1 baseCommitSeq=%d accepted=true", rewriteHookCalls.Load(), rewriteHookSeq.Load(), rewriteHookAccepted.Load(), publishedSeq)
+		}
+		if revalPrimary != newPrimary || revalSeq != racingSeq || revalSysRoot != racingSysRoot {
+			t.Fatalf("revalidated domain=(primary=%d seq=%d sys=%d), want (primary=%d seq=%d sys=%d)", revalPrimary, revalSeq, revalSysRoot, newPrimary, racingSeq, racingSysRoot)
+		}
 
 		if _, err := col.InsertBatch([][]byte{[]byte("b2")}, [][]byte{encodeTemplateDocForTest(t, &enc, []string{"service", "total"}, []any{"mcp", int64(3)})}); err != nil {
 			t.Fatalf("insert b2: %v", err)

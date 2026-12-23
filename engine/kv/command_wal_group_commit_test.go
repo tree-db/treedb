@@ -1946,3 +1946,67 @@ func TestPublicCommandWALGroupCommitDefaultMaxBytesAllowsMultiMiBCoalescing(t *t
 		t.Fatalf("trigger.commit_limit_total=%q want 1", got)
 	}
 }
+
+func TestPublicCommandWALGroupCommitMaxCommitsAbove64ForC512(t *testing.T) {
+	const writers = 512
+	var g publicCommandWALGroupCommit
+	g.mu.Lock()
+	g.initLocked()
+	g.mu.Unlock()
+
+	if g.maxCommits <= 64 {
+		t.Fatalf("default maxCommits=%d, want > 64 for c=256..512 coalescing", g.maxCommits)
+	}
+	if g.maxBytes != defaultPublicCommandWALGroupMaxBytes {
+		t.Fatalf("default maxBytes=%d, want %d (32 MiB bound preserved)", g.maxBytes, defaultPublicCommandWALGroupMaxBytes)
+	}
+
+	var wg sync.WaitGroup
+	var triggered atomic.Int64
+	start := make(chan struct{})
+	wg.Add(writers)
+	for i := 0; i < writers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, _, err := g.register(512, true, false); err != nil {
+				t.Errorf("register: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	g.mu.Lock()
+	pending := g.pendingCount
+	limit := g.maxCommits
+	wasTriggered := g.pendingTriggered
+	g.mu.Unlock()
+	if wasTriggered {
+		triggered.Add(1)
+	}
+	if pending != writers {
+		t.Fatalf("pendingCount=%d, want %d", pending, writers)
+	}
+	if limit <= 64 {
+		t.Fatalf("maxCommits=%d, want > 64", limit)
+	}
+	if g.triggerCommits.Load() != 1 && limit < writers {
+		t.Fatalf("expected commit limit trigger when limit=%d < writers=%d, got %d", limit, writers, g.triggerCommits.Load())
+	}
+	if limit >= writers && g.triggerCommits.Load() != 1 {
+		t.Fatalf("expected single commit limit trigger at %d writers (limit=%d), got %d", writers, limit, g.triggerCommits.Load())
+	}
+
+	// Verify maxBytes (32 MiB) still bounds a batch of oversized commits below maxCommits.
+	var gBytes publicCommandWALGroupCommit
+	gBytes.mu.Lock()
+	gBytes.initLocked()
+	gBytes.mu.Unlock()
+	if _, _, err := gBytes.register(defaultPublicCommandWALGroupMaxBytes, true, false); err != nil {
+		t.Fatalf("register maxBytes: %v", err)
+	}
+	if gBytes.triggerBytes.Load() != 1 {
+		t.Fatalf("triggerBytes=%d, want 1 at maxBytes=%d", gBytes.triggerBytes.Load(), defaultPublicCommandWALGroupMaxBytes)
+	}
+}

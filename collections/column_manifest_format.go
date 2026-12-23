@@ -727,10 +727,24 @@ func encodeColumnManifestPartRecord(asset ColumnPreparedAsset) ([]byte, error) {
 	if asset.PartRole == "" {
 		asset.PartRole = inferColumnManifestPartRole(asset.Ref.Kind, asset.Reason)
 	}
-	if err := validateColumnPreparedAssetForPlan(asset); err != nil {
+	sortKey, err := columnSortKeysFromMatchString(asset.SortKey)
+	if err != nil {
 		return nil, err
 	}
+	if err := validateColumnPreparedAssetForPlanWithSortKeys(asset, sortKey); err != nil {
+		return nil, err
+	}
+	size := 4 + 2 + 10*8 +
+		manifestStringEncodedSize(string(asset.Ref.Kind)) +
+		manifestStringEncodedSize(asset.Ref.Namespace) +
+		manifestStringEncodedSize(asset.Reason) +
+		manifestStringEncodedSize(string(asset.PartRole)) +
+		8
+	for _, key := range sortKey {
+		size += manifestStringEncodedSize(key.Column) + manifestStringEncodedSize(string(key.effectiveDirection()))
+	}
 	var b bytes.Buffer
+	b.Grow(size)
 	writeManifestUint32(&b, columnManifestPartMagic)
 	writeManifestUint16(&b, columnManifestRecordVersion)
 	writeManifestString(&b, string(asset.Ref.Kind))
@@ -747,13 +761,6 @@ func encodeColumnManifestPartRecord(asset ColumnPreparedAsset) ([]byte, error) {
 	writeManifestUint64(&b, asset.GenerationID)
 	writeManifestString(&b, asset.Reason)
 	writeManifestString(&b, string(asset.PartRole))
-	sortKey, err := columnSortKeysFromMatchString(asset.SortKey)
-	if err != nil {
-		return nil, err
-	}
-	if uint64(len(sortKey)) > columnManifestSortKeyMaxColumns {
-		return nil, fmt.Errorf("collections: column manifest sort key columns=%d exceeds cap %d", len(sortKey), columnManifestSortKeyMaxColumns)
-	}
 	writeColumnManifestSortKey(&b, sortKey)
 	return b.Bytes(), nil
 }
@@ -813,8 +820,16 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 	if int64ValueRecords > 0 {
 		snapshot.Int64Values = make([]columnManifestInt64ValuesSnapshot, 0, int64ValueRecords)
 	}
-	livePartNamespaces := make(map[[2]uint64]string, partRecords)
-	livePartRows := make(map[[2]uint64]int, partRecords)
+	var livePartNamespaces map[[2]uint64]string
+	var livePartRows map[[2]uint64]int
+	needLivePartNamespaces := metadataRecords > 0 || dictionaryRecords > 0 || int64ValueRecords > 0
+	needLivePartRows := metadataRecords > 0 || int64ValueRecords > 0
+	if needLivePartNamespaces {
+		livePartNamespaces = make(map[[2]uint64]string, partRecords)
+	}
+	if needLivePartRows {
+		livePartRows = make(map[[2]uint64]int, partRecords)
+	}
 	for _, record := range records {
 		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) {
 			continue
@@ -834,8 +849,12 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 			return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest part generation=%d is newer than header generation=%d", part.AssetRef.Generation, snapshot.Generation)
 		}
 		if part.AssetRef.Generation <= snapshot.Generation {
-			livePartNamespaces[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}] = part.AssetRef.Namespace
-			livePartRows[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}] = part.Rows
+			if needLivePartNamespaces {
+				livePartNamespaces[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}] = part.AssetRef.Namespace
+			}
+			if needLivePartRows {
+				livePartRows[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}] = part.Rows
+			}
 		}
 		if part.AssetRef.Generation == snapshot.Generation {
 			snapshot.Parts = append(snapshot.Parts, part)
@@ -1047,6 +1066,74 @@ func decodeColumnManifestHeaderRecord(raw []byte) (columnManifestSnapshot, error
 	}, nil
 }
 
+func columnAssetKindFromBytes(raw []byte) ColumnAssetKind {
+	switch string(raw) {
+	case string(ColumnAssetKindTCS1PartImage):
+		return ColumnAssetKindTCS1PartImage
+	case string(ColumnAssetKindTCS1TypedColumnPart):
+		return ColumnAssetKindTCS1TypedColumnPart
+	case string(ColumnAssetKindTCS1AggregateMetadata):
+		return ColumnAssetKindTCS1AggregateMetadata
+	case string(ColumnAssetKindTCS1DictionaryCodes):
+		return ColumnAssetKindTCS1DictionaryCodes
+	case string(ColumnAssetKindTCS1Int64Values):
+		return ColumnAssetKindTCS1Int64Values
+	case string(ColumnAssetKindTCS1HNSWSearchPack):
+		return ColumnAssetKindTCS1HNSWSearchPack
+	case string(ColumnAssetKindQueryReadyBase):
+		return ColumnAssetKindQueryReadyBase
+	case string(ColumnAssetKindQueryReadyDelta):
+		return ColumnAssetKindQueryReadyDelta
+	case string(ColumnAssetKindQueryReadyConsolidatedBase):
+		return ColumnAssetKindQueryReadyConsolidatedBase
+	case "":
+		return ""
+	default:
+		return ColumnAssetKind(raw)
+	}
+}
+
+func columnManifestPartRoleFromBytes(raw []byte) ColumnManifestPartRole {
+	switch string(raw) {
+	case string(ColumnManifestPartRoleBase):
+		return ColumnManifestPartRoleBase
+	case string(ColumnManifestPartRoleDelta):
+		return ColumnManifestPartRoleDelta
+	case string(ColumnManifestPartRoleTombstone):
+		return ColumnManifestPartRoleTombstone
+	case "":
+		return ""
+	default:
+		return ColumnManifestPartRole(raw)
+	}
+}
+
+func columnSortDirectionFromBytes(raw []byte) ColumnSortDirection {
+	switch string(raw) {
+	case string(ColumnSortAscending):
+		return ColumnSortAscending
+	case string(ColumnSortDescending):
+		return ColumnSortDescending
+	default:
+		return ColumnSortDirection(raw)
+	}
+}
+
+func columnPublishReasonFromBytes(raw []byte) string {
+	switch string(raw) {
+	case string(ColumnPublishOperationInsert):
+		return string(ColumnPublishOperationInsert)
+	case string(ColumnPublishOperationUpdate):
+		return string(ColumnPublishOperationUpdate)
+	case string(ColumnPublishOperationDelete):
+		return string(ColumnPublishOperationDelete)
+	case "":
+		return ""
+	default:
+		return string(raw)
+	}
+}
+
 func decodeColumnManifestPartRecord(raw []byte) (columnManifestPartSnapshot, error) {
 	cur := manifestCursor{raw: raw}
 	if magic := cur.u32(); magic != columnManifestPartMagic {
@@ -1056,7 +1143,7 @@ func decodeColumnManifestPartRecord(raw []byte) (columnManifestPartSnapshot, err
 	if !isSupportedColumnManifestRecordVersion(version) {
 		return columnManifestPartSnapshot{}, fmt.Errorf("collections: unsupported column manifest part version=%d", version)
 	}
-	kind := ColumnAssetKind(cur.string())
+	kind := columnAssetKindFromBytes(cur.stringBytes())
 	namespace := cur.string()
 	generation := cur.u64()
 	partID := cur.u64()
@@ -1071,10 +1158,10 @@ func decodeColumnManifestPartRecord(raw []byte) (columnManifestPartSnapshot, err
 	bytes64 := cur.u64()
 	publishID := cur.u64()
 	generationID := cur.u64()
-	reason := cur.string()
+	reason := columnPublishReasonFromBytes(cur.stringBytes())
 	role := ColumnManifestPartRole("")
 	if version >= columnManifestRecordVersionV3 {
-		role = ColumnManifestPartRole(cur.string())
+		role = columnManifestPartRoleFromBytes(cur.stringBytes())
 	}
 	sortKey := []ColumnSortKey(nil)
 	if version >= columnManifestRecordVersionV4 {
@@ -1117,8 +1204,8 @@ func decodeColumnManifestPartRecord(raw []byte) (columnManifestPartSnapshot, err
 		Length:     int64(length64),
 		Checksum:   uint32(checksum64),
 	}
-	asset := ColumnPreparedAsset{Ref: ref, Rows: int(rows64), Bytes: int64(bytes64), PublishID: publishID, GenerationID: generationID, Reason: reason, PartRole: role, SortKey: columnSortKeyMatchString(sortKey)}
-	if err := validateColumnPreparedAssetForPlan(asset); err != nil {
+	asset := ColumnPreparedAsset{Ref: ref, Rows: int(rows64), Bytes: int64(bytes64), PublishID: publishID, GenerationID: generationID, Reason: reason, PartRole: role}
+	if err := validateColumnPreparedAssetForPlanWithSortKeys(asset, sortKey); err != nil {
 		return columnManifestPartSnapshot{}, err
 	}
 	return columnManifestPartSnapshot{
@@ -1131,6 +1218,167 @@ func decodeColumnManifestPartRecord(raw []byte) (columnManifestPartSnapshot, err
 		PartRole:     role,
 		SortKey:      sortKey,
 	}, nil
+}
+
+// decodeColumnManifestPartRecordRef validates raw identically to
+// decodeColumnManifestPartRecord and returns only its ColumnAssetRef without
+// allocating sort-key slices or copying namespace when it matches
+// expectedNamespace.
+func decodeColumnManifestPartRecordRef(raw []byte, expectedNamespace string) (ColumnAssetRef, error) {
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnManifestPartMagic {
+		return ColumnAssetRef{}, fmt.Errorf("collections: bad column manifest part magic=0x%08x", magic)
+	}
+	version := cur.u16()
+	if !isSupportedColumnManifestRecordVersion(version) {
+		return ColumnAssetRef{}, fmt.Errorf("collections: unsupported column manifest part version=%d", version)
+	}
+	kind := columnAssetKindFromBytes(cur.stringBytes())
+	namespaceBytes := cur.stringBytes()
+	generation := cur.u64()
+	partID := cur.u64()
+	fileID64 := cur.u64()
+	offset64 := cur.u64()
+	length64 := cur.u64()
+	checksum64 := cur.u64()
+	rows64 := uint64(0)
+	if version >= columnManifestRecordVersionV2 {
+		rows64 = cur.u64()
+	}
+	bytes64 := cur.u64()
+	_ = cur.u64() // publishID
+	_ = cur.u64() // generationID
+	reason := columnPublishReasonFromBytes(cur.stringBytes())
+	role := ColumnManifestPartRole("")
+	if version >= columnManifestRecordVersionV3 {
+		role = columnManifestPartRoleFromBytes(cur.stringBytes())
+	}
+	var sortKeyCount uint64
+	if version >= columnManifestRecordVersionV4 {
+		var err error
+		sortKeyCount, err = validateColumnManifestSortKeyForScan(&cur, kind)
+		if err != nil {
+			return ColumnAssetRef{}, err
+		}
+	}
+	if err := cur.err; err != nil {
+		return ColumnAssetRef{}, err
+	}
+	if role == "" {
+		if version >= columnManifestRecordVersionV3 && (kind == ColumnAssetKindTCS1PartImage || kind == ColumnAssetKindTCS1TypedColumnPart) {
+			return ColumnAssetRef{}, errors.New("collections: column manifest part role is required for v3 typed-storage part record")
+		}
+		role = inferColumnManifestPartRole(kind, reason)
+	}
+	if fileID64 > uint64(math.MaxUint32) {
+		return ColumnAssetRef{}, errors.New("collections: column manifest part file_id overflows uint32")
+	}
+	if checksum64 > uint64(math.MaxUint32) {
+		return ColumnAssetRef{}, errors.New("collections: column manifest part checksum overflows uint32")
+	}
+	if rows64 > uint64(maxCollectionInt) {
+		return ColumnAssetRef{}, errors.New("collections: column manifest part rows overflows int")
+	}
+	if offset64 > uint64(math.MaxInt64) || length64 > uint64(math.MaxInt64) || bytes64 > uint64(math.MaxInt64) {
+		return ColumnAssetRef{}, errors.New("collections: column manifest part offsets or byte counts overflow int64")
+	}
+	if cur.pos != len(raw) {
+		return ColumnAssetRef{}, errors.New("collections: trailing bytes in column manifest part record")
+	}
+	var namespace string
+	if expectedNamespace != "" && manifestBytesEqualString(namespaceBytes, expectedNamespace) {
+		namespace = expectedNamespace
+	} else if namespaceBytes != nil {
+		namespace = string(namespaceBytes)
+	}
+	ref := ColumnAssetRef{
+		Kind:       kind,
+		Namespace:  namespace,
+		Generation: generation,
+		PartID:     partID,
+		FileID:     uint32(fileID64),
+		Offset:     int64(offset64),
+		Length:     int64(length64),
+		Checksum:   uint32(checksum64),
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return ColumnAssetRef{}, err
+	}
+	switch ref.Kind {
+	case ColumnAssetKindQueryReadyBase, ColumnAssetKindQueryReadyDelta, ColumnAssetKindQueryReadyConsolidatedBase:
+		return ColumnAssetRef{}, fmt.Errorf("collections: non-authoritative query-ready asset kind %s cannot enter a manifest publish plan", ref.Kind)
+	}
+	if int(rows64) < 0 {
+		return ColumnAssetRef{}, fmt.Errorf("collections: column prepared asset rows=%d cannot be negative", int(rows64))
+	}
+	if int64(bytes64) <= 0 {
+		return ColumnAssetRef{}, fmt.Errorf("collections: column prepared asset bytes=%d must be positive", int64(bytes64))
+	}
+	if int64(bytes64) != ref.Length {
+		return ColumnAssetRef{}, fmt.Errorf("collections: column prepared asset bytes=%d does not match ref length=%d", int64(bytes64), ref.Length)
+	}
+	if err := validateColumnManifestPartRoleForAsset(role, ref.Kind, reason); err != nil {
+		return ColumnAssetRef{}, err
+	}
+	if sortKeyCount > 0 && ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
+		return ColumnAssetRef{}, fmt.Errorf("collections: column prepared asset sort key is only valid for %s refs, got %s", ColumnAssetKindTCS1TypedColumnPart, ref.Kind)
+	}
+	return ref, nil
+}
+
+func validateColumnManifestSortKeyForScan(cur *manifestCursor, kind ColumnAssetKind) (uint64, error) {
+	count := cur.u64()
+	if cur.err != nil {
+		return 0, cur.err
+	}
+	if count > columnManifestSortKeyMaxColumns {
+		cur.err = fmt.Errorf("collections: column manifest sort key columns=%d exceeds cap %d", count, columnManifestSortKeyMaxColumns)
+		return 0, cur.err
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	if kind != ColumnAssetKindTCS1TypedColumnPart {
+		return count, fmt.Errorf("collections: column manifest sort key is only valid for %s refs, got %s", ColumnAssetKindTCS1TypedColumnPart, kind)
+	}
+	if count > typedColumnPartSortKeyMaxColumns {
+		return count, fmt.Errorf("collections: column manifest sort key columns=%d exceeds cap %d", count, typedColumnPartSortKeyMaxColumns)
+	}
+	var seenInline [8][]byte
+	var seenMap map[string]struct{}
+	for i := uint64(0); i < count; i++ {
+		col := cur.stringBytes()
+		dir := cur.stringBytes()
+		if cur.err != nil {
+			return 0, cur.err
+		}
+		if len(col) == 0 {
+			return count, errors.New("collections: column manifest sort key column is required")
+		}
+		if count <= uint64(len(seenInline)) {
+			for j := uint64(0); j < i; j++ {
+				if bytes.Equal(seenInline[j], col) {
+					return count, fmt.Errorf("collections: column manifest duplicate sort key column %q", string(col))
+				}
+			}
+			seenInline[i] = col
+		} else {
+			if seenMap == nil {
+				seenMap = make(map[string]struct{}, int(count))
+			}
+			colStr := string(col)
+			if _, exists := seenMap[colStr]; exists {
+				return count, fmt.Errorf("collections: column manifest duplicate sort key column %q", colStr)
+			}
+			seenMap[colStr] = struct{}{}
+		}
+		switch columnSortDirectionFromBytes(dir) {
+		case ColumnSortAscending, ColumnSortDescending:
+		default:
+			return count, fmt.Errorf("collections: column manifest sort key column %q direction %q is unsupported", string(col), string(dir))
+		}
+	}
+	return count, nil
 }
 
 func isSupportedColumnManifestRecordVersion(version uint16) bool {
@@ -1532,7 +1780,10 @@ func readColumnManifestSortKey(cur *manifestCursor) []ColumnSortKey {
 	out := make([]ColumnSortKey, 0, count)
 	for i := uint64(0); i < count; i++ {
 		column := cur.string()
-		direction := ColumnSortDirection(cur.string())
+		direction := columnSortDirectionFromBytes(cur.stringBytes())
+		if cur.err != nil {
+			return nil
+		}
 		out = append(out, ColumnSortKey{Column: column, Direction: direction, Desc: direction == ColumnSortDescending})
 	}
 	return out

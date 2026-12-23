@@ -682,8 +682,11 @@ func TestAutoCodecPartImageHeaderProfileRoundTrip(t *testing.T) {
 				t.Fatalf("direct AutoCodecProfile=%q want %q", imgDirect.AutoCodecProfile, tc.wantProfile)
 			}
 			gotFlags := binary.LittleEndian.Uint16(imgDirect.Bytes[6:8])
-			if gotFlags != tc.wantHeaderFlags {
-				t.Fatalf("header flags=0x%04x want 0x%04x", gotFlags, tc.wantHeaderFlags)
+			if gotFlags&columnPartImageFlagAutoCodecProfileMask != tc.wantHeaderFlags {
+				t.Fatalf("header flags legacy bits=0x%04x (full=0x%04x) want 0x%04x", gotFlags&columnPartImageFlagAutoCodecProfileMask, gotFlags, tc.wantHeaderFlags)
+			}
+			if tc.wantProfile != "" && gotFlags&columnPartImageFlagHasPolicyStampV1 == 0 {
+				t.Fatalf("expected TCIM policy stamp bit set for profile %q (flags=0x%04x)", tc.wantProfile, gotFlags)
 			}
 
 			// Full parse round-trip.

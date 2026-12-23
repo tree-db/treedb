@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/tree-db/minlz"
@@ -59,7 +60,7 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		HasGoal: true,
 		Tier:    compresspolicy.TierGen1ColumnL1,
 	}, compresspolicy.ColumnarBlockRegular)
-	if err != nil || zCodec != CompressionZSTD || zDec.ActualCodec != "zstd" || zDec.EligibleChoices != 3 {
+	if err != nil || zCodec != CompressionZSTD || !strings.HasPrefix(zDec.ActualCodec, "zstd_") || zDec.Counters.WinnerCodec != zDec.ActualCodec || zDec.EligibleChoices < 3 {
 		t.Fatalf("expected ZSTD winner, got codec=%v dec=%+v err=%v", zCodec, zDec, err)
 	}
 	if zDec.Counters.EffectiveIntent != "column:balanced" || zDec.ObservedClass != "regular" {
@@ -174,8 +175,8 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		if encErr != nil {
 			t.Fatalf("large dict %s encode: %v", tc.name, encErr)
 		}
-		if stats.zstdTrials != 1 {
-			t.Fatalf("large dict %s expected 1 ZSTD trial, got stats=%+v", tc.name, stats)
+		if stats.zstdTrials < 1 && stats.zstdProbes < 1 {
+			t.Fatalf("large dict %s expected ZSTD probe/trial, got stats=%+v", tc.name, stats)
 		}
 		if got, decErr := DecodeAutoBlock(nil, c, len(dRaw), out, 0); decErr != nil || !bytes.Equal(got, dRaw) {
 			t.Fatalf("large dict %s decode failed: err=%v", tc.name, decErr)
@@ -218,10 +219,11 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			continue
 		}
 		if len(zTrial) < len(mlzOut) && compresspolicy.ShouldPreferMinLZOverZSTD(coldSpec.ZSTDMinExtraSave, mlzRatio, zRatio) {
+			cal := compresspolicy.DefaultCalibrator()
 			wantCands := []compresspolicy.CandidateObservation{
-				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, len(candRaw), len(candRaw), false),
-				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, len(candRaw), len(mlzOut), false),
-				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: coldSpec.ZSTDLevel}, len(candRaw), len(zTrial), false),
+				makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, len(candRaw), len(candRaw), false, cal),
+				makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, len(candRaw), len(mlzOut), false, cal),
+				makeCalibratedColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: coldSpec.ZSTDLevel}, len(candRaw), len(zTrial), false, cal),
 			}
 			wantRes, _, wErr := compresspolicy.CompeteColumnarCandidates(coldIntent, len(candRaw), compresspolicy.ColumnarClassRegular, 0, compresspolicy.CompetitionLimits{MinCompressibilitySave: coldSpec.MinSavingsRatio}, wantCands)
 			if wErr != nil {
@@ -238,7 +240,7 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			if encErr != nil {
 				t.Fatalf("EncodeAutoBlockWithDecision(cold divergent): %v", encErr)
 			}
-			if c != CompressionZSTD || dec.ActualCodec != "zstd" || dec.Counters.WinnerCodec != "zstd" {
+			if c != CompressionZSTD || !strings.HasPrefix(dec.ActualCodec, "zstd_") || dec.Counters.WinnerCodec != dec.ActualCodec {
 				t.Fatalf("mix=%d expected ZSTD winner (minlz=%.4f zstd=%.4f), got codec=%v dec=%+v", mix, mlzRatio, zRatio, c, dec)
 			}
 			if dec.Counters.EffectiveIntent != "column:net_bytes_cold" {
@@ -455,19 +457,26 @@ func TestAutoColumnCPUCostIndependentOfSize(t *testing.T) {
 	zstdDefID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault}
 	zstdBetterID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelBetter}
 
+	cal := compresspolicy.NewCalibrator(compresspolicy.CalibrationDeterministicPriors)
+
 	// CPU cost estimates must be independent of stored payload length.
-	smallMinlz := makeColumnarCandidateObservation(minlzID, rawLen, rawLen/10, false)
-	largeMinlz := makeColumnarCandidateObservation(minlzID, rawLen, rawLen*9/10, false)
+	smallMinlz := makeCalibratedColumnarCandidateObservation(minlzID, rawLen, rawLen/10, false, cal)
+	largeMinlz := makeCalibratedColumnarCandidateObservation(minlzID, rawLen, rawLen*9/10, false, cal)
 	if smallMinlz.EncodeNs != largeMinlz.EncodeNs || smallMinlz.DecodeNs != largeMinlz.DecodeNs {
 		t.Fatalf("minlz CPU cost depends on stored size: small=(%d,%d) large=(%d,%d)",
 			smallMinlz.EncodeNs, smallMinlz.DecodeNs, largeMinlz.EncodeNs, largeMinlz.DecodeNs)
 	}
 
-	rawEnc, rawDec := columnarCandidateCPUCost(rawID, rawLen)
-	mEnc, mDec := columnarCandidateCPUCost(minlzID, rawLen)
-	zfEnc, zfDec := columnarCandidateCPUCost(zstdFastID, rawLen)
-	zdEnc, zdDec := columnarCandidateCPUCost(zstdDefID, rawLen)
-	zbEnc, zbDec := columnarCandidateCPUCost(zstdBetterID, rawLen)
+	rawObs := makeCalibratedColumnarCandidateObservation(rawID, rawLen, rawLen, false, cal)
+	mObs := makeCalibratedColumnarCandidateObservation(minlzID, rawLen, rawLen, false, cal)
+	zfObs := makeCalibratedColumnarCandidateObservation(zstdFastID, rawLen, rawLen, false, cal)
+	zdObs := makeCalibratedColumnarCandidateObservation(zstdDefID, rawLen, rawLen, false, cal)
+	zbObs := makeCalibratedColumnarCandidateObservation(zstdBetterID, rawLen, rawLen, false, cal)
+	rawEnc, rawDec := rawObs.EncodeNs, rawObs.DecodeNs
+	mEnc, mDec := mObs.EncodeNs, mObs.DecodeNs
+	zfEnc, zfDec := zfObs.EncodeNs, zfObs.DecodeNs
+	zdEnc, zdDec := zdObs.EncodeNs, zdObs.DecodeNs
+	zbEnc, zbDec := zbObs.EncodeNs, zbObs.DecodeNs
 	if !(rawEnc+rawDec < mEnc+mDec && mEnc+mDec < zfEnc+zfDec && zfEnc+zfDec < zdEnc+zdDec && zdEnc+zdDec < zbEnc+zbDec) {
 		t.Fatalf("expected total CPU cost order raw < minlz < zstd_fastest < zstd_default < zstd_better, got %d %d %d %d %d",
 			rawEnc+rawDec, mEnc+mDec, zfEnc+zfDec, zdEnc+zdDec, zbEnc+zbDec)
@@ -482,11 +491,11 @@ func TestAutoColumnCPUCostIndependentOfSize(t *testing.T) {
 	zstdStored := rawLen * 39 / 100
 
 	calCands := []compresspolicy.CandidateObservation{
-		makeColumnarCandidateObservation(rawID, rawLen, rawLen, false),
-		makeColumnarCandidateObservation(minlzID, rawLen, minlzStored, false),
-		makeColumnarCandidateObservation(zstdDefID, rawLen, zstdStored, false),
+		makeCalibratedColumnarCandidateObservation(rawID, rawLen, rawLen, false, cal),
+		makeCalibratedColumnarCandidateObservation(minlzID, rawLen, minlzStored, false, cal),
+		makeCalibratedColumnarCandidateObservation(zstdDefID, rawLen, zstdStored, false, cal),
 	}
-	calRes, _, err := compresspolicy.CompeteColumnarCandidates(balIntent, rawLen, compresspolicy.ColumnarClassRegular, 0, lim, calCands)
+	calRes, err := compresspolicy.CompeteCandidatesWithProfile(balIntent, compresspolicy.StreamColumn, compresspolicy.SectionRoleDataGranule, lim, 0, calCands)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +508,7 @@ func TestAutoColumnCPUCostIndependentOfSize(t *testing.T) {
 		{ID: minlzID, RawBytes: rawLen, StoredPayloadBytes: int64(minlzStored), EncodeNs: 1000, DecodeNs: 1000, SampleCount: 1},
 		{ID: zstdDefID, RawBytes: rawLen, StoredPayloadBytes: int64(zstdStored), EncodeNs: 1000, DecodeNs: 1000, SampleCount: 1},
 	}
-	eqRes, _, err := compresspolicy.CompeteColumnarCandidates(balIntent, rawLen, compresspolicy.ColumnarClassRegular, 0, lim, eqCands)
+	eqRes, err := compresspolicy.CompeteCandidatesWithProfile(balIntent, compresspolicy.StreamColumn, compresspolicy.SectionRoleDataGranule, lim, 0, eqCands)
 	if err != nil {
 		t.Fatal(err)
 	}

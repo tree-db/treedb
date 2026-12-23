@@ -3936,7 +3936,7 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 		if err != nil {
 			return nil, err
 		}
-		if flags != 0 && flags != dictionaryIndexedFlagDense && flags != dictionaryIndexedFlagFrontCoded {
+		if flags != 0 && flags != dictionaryIndexedFlagDense && flags != dictionaryIndexedFlagFrontCoded && flags != dictionaryIndexedFlagFSST {
 			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s unsupported flags=0x%x", name, flags)
 		}
 		codecU16, err := dec.u16()
@@ -4084,6 +4084,9 @@ func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Comp
 }
 
 func decodeIndexedDictionaryColumnCodeValues(name string, blockBytes []byte, entries int, flags uint16) ([]dictCodeValue, error) {
+	if flags == dictionaryIndexedFlagFSST {
+		return DecodeIndexedFSSTDictionaryColumnCodeValues(name, blockBytes, entries)
+	}
 	if flags == dictionaryIndexedFlagFrontCoded {
 		var tmpOut DecodedDictionaries
 		tmpOut.ValuesByCode = make(map[string][]string, 1)
@@ -4138,6 +4141,16 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 		scratch = nextScratch
 		if err != nil {
 			return nil, err
+		}
+		if col.flags == dictionaryIndexedFlagFSST {
+			tmpOut := DecodedDictionaries{
+				Forward: make(map[string]map[string]int64, 1),
+			}
+			if err := DecodeIndexedFSSTDictionaryColumnBlock(col.name, blockBytes, col.entryCount, DictionaryDecodeMode{Forward: true}, &tmpOut); err != nil {
+				return nil, err
+			}
+			out[col.name] = tmpOut.Forward[col.name]
+			continue
 		}
 		if col.flags == dictionaryIndexedFlagFrontCoded {
 			tmpOut := DecodedDictionaries{
@@ -4286,7 +4299,14 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 			}
 		}
 		cardinality, isLowCard := lowCardinality[col.name]
-		if col.flags == dictionaryIndexedFlagFrontCoded {
+		if col.flags == dictionaryIndexedFlagFSST {
+			if err := DecodeIndexedFSSTDictionaryColumnBlock(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
+				return DecodedDictionaries{}, err
+			}
+			if reusedPrevZstd {
+				scratch = prevScratch[:0]
+			}
+		} else if col.flags == dictionaryIndexedFlagFrontCoded {
 			if err := decodeIndexedFrontCodedColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
 				return DecodedDictionaries{}, err
 			}
@@ -4321,6 +4341,179 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		}
 	}
 	return out, nil
+}
+
+// DecodeIndexedFSSTDictionaryColumnCodeValues decodes an FSST DICT v2 column
+// block into ordered (code, value) pairs, failing closed on corruption.
+func DecodeIndexedFSSTDictionaryColumnCodeValues(name string, blockBytes []byte, entries int) ([]dictCodeValue, error) {
+	tmpOut := DecodedDictionaries{
+		ValuesByCode: make(map[string][]string, 1),
+	}
+	if err := DecodeIndexedFSSTDictionaryColumnBlock(name, blockBytes, entries, DictionaryDecodeMode{ValuesByCode: true}, &tmpOut); err != nil {
+		return nil, err
+	}
+	vals := tmpOut.ValuesByCode[name]
+	out := make([]dictCodeValue, len(vals))
+	for j, v := range vals {
+		out[j] = dictCodeValue{code: int64(j), value: v}
+	}
+	return out, nil
+}
+
+// DecodeIndexedFSSTDictionaryColumnBlock decodes a DICT v2 per-column block
+// flagged with DictionaryIndexedFlagFSST into out according to mode. It fails
+// closed on truncated headers, corrupt FSST symbol tables, excessive declared
+// expansion ratios (> MaxFSSTDictExpansionRatio), duplicate values, trailing
+// bytes, or invalid UTF-8 (unless mode.SkipUTF8Validation is set).
+func DecodeIndexedFSSTDictionaryColumnBlock(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
+	if entries < 0 {
+		return fmt.Errorf("typedcolumn: fsst dictionary %s negative entry count=%d", name, entries)
+	}
+	nData := len(blockBytes)
+	if entries == 0 {
+		if nData == dictionaryFrontCodedHeaderBytes {
+			if total := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes]); total != 0 {
+				return fmt.Errorf("typedcolumn: fsst dictionary %s empty entries with total_str_bytes=%d", name, total)
+			}
+		} else if nData != 0 {
+			return fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", name, nData)
+		}
+		if mode.FlatValuesByCode {
+			out.FlatValuesByCode[name] = newFlatDictionaryWithFlags(nil, []uint32{0}, mode.SkipUTF8Validation, true)
+		}
+		if mode.Forward {
+			out.Forward[name] = make(map[string]int64)
+		}
+		if mode.Reverse {
+			out.Reverse[name] = make(map[int64]string)
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[name] = []string{}
+		}
+		return nil
+	}
+	if nData < dictionaryFSSTHeaderBytes {
+		return fmt.Errorf("typedcolumn: truncated fsst dictionary %s header: have %d bytes", name, nData)
+	}
+	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
+	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
+		return fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	if maxExpanded := FSSTDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
+	}
+	off := dictionaryFrontCodedHeaderBytes
+	tblLenU64, n := binary.Uvarint(blockBytes[off:])
+	if n <= 0 {
+		return fmt.Errorf("typedcolumn: corrupt fsst dictionary %s table length varint", name)
+	}
+	off += n
+	if tblLenU64 == 0 || tblLenU64 > uint64(nData-off) {
+		return fmt.Errorf("typedcolumn: truncated fsst dictionary %s table bytes=%d remaining=%d", name, tblLenU64, nData-off)
+	}
+	tbl, err := UnmarshalFSSTTable(blockBytes[off : off+int(tblLenU64)])
+	if err != nil {
+		return fmt.Errorf("typedcolumn: invalid fsst dictionary %s table: %w", name, err)
+	}
+	off += int(tblLenU64)
+
+	totalStrBytes := int(totalStrBytesU64)
+	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
+	arena := make([]byte, 0, totalStrBytes)
+	var offsets []uint32
+	if wantFlat {
+		offsets = make([]uint32, entries+1)
+	}
+	var values []string
+	if mode.ValuesByCode {
+		values = make([]string, entries)
+	}
+	var fwd map[string]int64
+	if mode.Forward {
+		fwd = make(map[string]int64, entries)
+	}
+	var rev map[int64]string
+	if mode.Reverse {
+		rev = make(map[int64]string, entries)
+	}
+
+	strictAsc := true
+	prevStart := 0
+	prevLen := 0
+	for j := 0; j < entries; j++ {
+		if off >= nData {
+			return fmt.Errorf("typedcolumn: truncated fsst dictionary %s at entry %d", name, j)
+		}
+		encLenU64, vn := binary.Uvarint(blockBytes[off:])
+		if vn <= 0 {
+			return fmt.Errorf("typedcolumn: corrupt fsst dictionary %s entry %d length varint", name, j)
+		}
+		off += vn
+		if encLenU64 > uint64(nData-off) {
+			return fmt.Errorf("typedcolumn: truncated fsst dictionary %s entry %d payload len=%d remaining=%d", name, j, encLenU64, nData-off)
+		}
+		entryStart := len(arena)
+		if encLenU64 > 0 {
+			var decErr error
+			arena, decErr = tbl.DecodeInto(arena, blockBytes[off:off+int(encLenU64)])
+			if decErr != nil {
+				return fmt.Errorf("typedcolumn: decode fsst dictionary %s entry %d: %w", name, j, decErr)
+			}
+			off += int(encLenU64)
+		}
+		if len(arena) > totalStrBytes {
+			return fmt.Errorf("typedcolumn: fsst dictionary %s expanded bytes=%d exceeds header=%d", name, len(arena), totalStrBytes)
+		}
+		valBytes := arena[entryStart:]
+		if !mode.SkipUTF8Validation && !utf8.Valid(valBytes) {
+			return fmt.Errorf("typedcolumn: fsst dictionary %s entry %d is invalid utf-8", name, j)
+		}
+		if wantFlat {
+			offsets[j] = uint32(entryStart)
+		}
+		if j > 0 && strictAsc {
+			if bytes.Compare(arena[prevStart:prevStart+prevLen], valBytes) >= 0 {
+				strictAsc = false
+			}
+		}
+		prevStart = entryStart
+		prevLen = len(valBytes)
+		if mode.ValuesByCode || mode.Forward || mode.Reverse {
+			s := string(valBytes)
+			if mode.ValuesByCode {
+				values[j] = s
+			}
+			if mode.Forward {
+				if _, dup := fwd[s]; dup {
+					return fmt.Errorf("typedcolumn: duplicate dictionary value %q in %s", s, name)
+				}
+				fwd[s] = int64(j)
+			}
+			if mode.Reverse {
+				rev[int64(j)] = s
+			}
+		}
+	}
+	if off != nData {
+		return fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", name, nData-off)
+	}
+	if len(arena) != totalStrBytes {
+		return fmt.Errorf("typedcolumn: fsst dictionary %s decoded bytes=%d want header=%d", name, len(arena), totalStrBytes)
+	}
+	if wantFlat {
+		offsets[entries] = uint32(totalStrBytes)
+		out.FlatValuesByCode[name] = newFlatDictionaryWithFlags(arena, offsets, mode.SkipUTF8Validation, strictAsc)
+	}
+	if mode.ValuesByCode {
+		out.ValuesByCode[name] = values
+	}
+	if mode.Forward {
+		out.Forward[name] = fwd
+	}
+	if mode.Reverse {
+		out.Reverse[name] = rev
+	}
+	return nil
 }
 
 func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {

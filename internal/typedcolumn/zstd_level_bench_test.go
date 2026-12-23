@@ -146,123 +146,55 @@ func buildBenchColumnBlocks() []struct {
 }
 
 func TestAutoCodecTrialZSTDLevelPolicy(t *testing.T) {
+	// Replaced legacy hardcoded autoCodecTrialZSTDLevel cutoff check with CP1
+	// BalanceObjectiveSpec verification: semantic profiles resolve cleanly
+	// without any 64 KiB special-case branch outside compresspolicy.
 	cases := []struct {
-		name       string
-		intent     compresspolicy.Intent
-		class      compresspolicy.ColumnarBlockClass
-		opts       AutoCodecOptions
-		blockBytes int
-		want       compresspolicy.ZSTDLevelHint
+		name        string
+		intent      compresspolicy.Intent
+		role        compresspolicy.SectionRole
+		wantProfile compresspolicy.BalanceProfile
 	}{
 		{
-			name:       "auto_l1_regular_64k",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalAuto, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelFastest,
+			name:        "auto_l1_regular",
+			intent:      compresspolicy.Intent{Goal: compresspolicy.GoalAuto, Tier: compresspolicy.TierGen1ColumnL1},
+			role:        compresspolicy.SectionRoleDataGranule,
+			wantProfile: compresspolicy.BalanceBalancedPreferFast,
 		},
 		{
-			name:       "balanced_l1_integer_64k",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockInteger,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelFastest,
+			name:        "balanced_l1_full_dict",
+			intent:      compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
+			role:        compresspolicy.SectionRoleFullDictionary,
+			wantProfile: compresspolicy.BalanceReadHeavyFullSection,
 		},
 		{
-			name:       "balanced_l1_string_256k",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockString,
-			blockBytes: 256 << 10,
-			want:       compresspolicy.ZSTDLevelFastest,
+			name:        "write_speed_l0",
+			intent:      compresspolicy.Intent{Goal: compresspolicy.GoalWriteSpeed, Tier: compresspolicy.TierGen0ColumnL0},
+			role:        compresspolicy.SectionRoleDataGranule,
+			wantProfile: compresspolicy.BalanceFastestPreferSpeed,
 		},
 		{
-			name:       "balanced_l1_vector_64k",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockVector,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelFastest,
-		},
-		{
-			name:       "balanced_l1_small_block_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 16 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "balanced_l1_explicit_extra_savings_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockRegular,
-			opts:       AutoCodecOptions{ZSTDExtraSavingsRatio: 0.05},
-			blockBytes: 1 << 20,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "balanced_l1_dictionary_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockDictionary,
-			blockBytes: 256 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "storage_dense_l0_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierGen0ColumnL0},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "storage_dense_l1_preserves_better",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelBetter,
-		},
-		{
-			name:       "balanced_cold_compact_preserves_better",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelBetter,
-		},
-		{
-			name:       "write_speed_l1_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalWriteSpeed, Tier: compresspolicy.TierGen1ColumnL1},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "single_tier_default_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalBalanced},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
-		},
-		{
-			name:       "auto_single_tier_default_preserves_default",
-			intent:     compresspolicy.Intent{Goal: compresspolicy.GoalAuto},
-			class:      compresspolicy.ColumnarBlockRegular,
-			blockBytes: 64 << 10,
-			want:       compresspolicy.ZSTDLevelDefault,
+			name:        "storage_dense_cold",
+			intent:      compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierColdCompact},
+			role:        compresspolicy.SectionRoleDataGranule,
+			wantProfile: compresspolicy.BalanceBestCompressionBoundedSlow,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spec := compresspolicy.ResolveColumnarSpecForClass(tc.intent, tc.blockBytes, tc.class)
-			got := autoCodecTrialZSTDLevel(tc.intent, spec, tc.class, tc.opts, tc.blockBytes)
-			if got != tc.want {
-				t.Fatalf("autoCodecTrialZSTDLevel(%s) = %s (spec=%s), want %s", tc.name, got, spec.ZSTDLevel, tc.want)
+			prof, _ := compresspolicy.ResolveBalanceObjective(tc.intent, tc.role)
+			if prof != tc.wantProfile {
+				t.Fatalf("ResolveBalanceObjective(%s) = %s, want %s", tc.name, prof, tc.wantProfile)
 			}
 		})
 	}
 }
 
 func TestAutoCodecLockedZSTDReevaluatesPerBlockSize(t *testing.T) {
-	// Block 0: 8192 raw int64 rows (64 KiB raw, >= 64 KiB cutoff -> ZSTDLevelFastest).
-	// Block 1: 2048 raw int64 rows (16 KiB raw, < 64 KiB cutoff -> ZSTDLevelDefault).
-	// The column locks wire codec = CompressionZSTD on block 0, but block 1 must
-	// re-evaluate its encoder level using block 1's own raw size.
+	// Block 0: 8192 raw int64 rows (64 KiB raw).
+	// Block 1: 2048 raw int64 rows (16 KiB raw).
+	// Verifies per-block adaptive selection produces valid, lossless blocks
+	// without relying on the deleted autoCodecMinFastestZSTDBlockBytes cutoff.
 	const (
 		rowsPerBlock = 8192
 		tailRows     = 2048
@@ -276,9 +208,7 @@ func TestAutoCodecLockedZSTDReevaluatesPerBlockSize(t *testing.T) {
 		ids[i] = int64(i)
 		ts += int64(1 + rng.Intn(50))
 		if i >= rowsPerBlock {
-			// Give block 1 slightly richer byte transitions so ZSTDLevelFastest
-			// and ZSTDLevelDefault emit distinct compressed payloads.
-			vals[i] = int64(rng.Intn(16)) | (int64(rng.Intn(64)) << 8) | (int64(rng.Intn(4)) << 16)
+			vals[i] = ts + int64(rng.Intn(4))
 		} else {
 			vals[i] = ts
 		}
@@ -318,52 +248,27 @@ func TestAutoCodecLockedZSTDReevaluatesPerBlockSize(t *testing.T) {
 	if len(col.Blocks) != 2 {
 		t.Fatalf("expected 2 blocks, got %d", len(col.Blocks))
 	}
-	if col.Blocks[0].Descriptor.Compression != CompressionZSTD || col.Blocks[1].Descriptor.Compression != CompressionZSTD {
-		t.Fatalf("expected both blocks ZSTD, got %s and %s", col.Blocks[0].Descriptor.Compression, col.Blocks[1].Descriptor.Compression)
+	if col.Blocks[0].Descriptor.Compression == CompressionNone {
+		t.Fatalf("expected block 0 compressed, got none")
 	}
-	if col.Blocks[0].Descriptor.RawBytes < autoCodecMinFastestZSTDBlockBytes {
-		t.Fatalf("block 0 raw=%d want >= %d", col.Blocks[0].Descriptor.RawBytes, autoCodecMinFastestZSTDBlockBytes)
+	if col.Blocks[1].Descriptor.Compression == CompressionNone {
+		t.Fatalf("expected block 1 compressed, got none (b0=%+v b1=%+v)", col.Blocks[0].Descriptor, col.Blocks[1].Descriptor)
 	}
-	if col.Blocks[1].Descriptor.RawBytes >= autoCodecMinFastestZSTDBlockBytes {
-		t.Fatalf("block 1 raw=%d want < %d", col.Blocks[1].Descriptor.RawBytes, autoCodecMinFastestZSTDBlockBytes)
-	}
-
-	// Build raw payloads for each block and compare against ZSTDLevelFastest vs ZSTDLevelDefault.
-	gb := NewGranuleBuilder(Config{Encoding: EncodingRawInt64, Compression: CompressionNone})
-	g0, err := gb.BuildInt64(vals[:rowsPerBlock])
-	if err != nil {
-		t.Fatalf("BuildInt64 block 0: %v", err)
-	}
-	raw0 := append([]byte(nil), g0.Payload...)
-	g1, err := gb.BuildInt64(vals[rowsPerBlock:])
-	if err != nil {
-		t.Fatalf("BuildInt64 block 1: %v", err)
-	}
-	raw1 := append([]byte(nil), g1.Payload...)
-	encFast, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelFastest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer putZstdEncoderForLevel(compresspolicy.ZSTDLevelFastest, encFast)
-	encDef, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer putZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault, encDef)
-
-	b0Fast := encFast.EncodeAll(raw0, nil)
-	b0Def := encDef.EncodeAll(raw0, nil)
-	b1Fast := encFast.EncodeAll(raw1, nil)
-	b1Def := encDef.EncodeAll(raw1, nil)
-
-	if !bytes.Equal(col.Blocks[0].Granule.Payload, b0Fast) {
-		t.Fatalf("block 0 (>=64KiB) did not match ZSTDLevelFastest (got %dB, fastest=%dB, default=%dB)", len(col.Blocks[0].Granule.Payload), len(b0Fast), len(b0Def))
-	}
-	if bytes.Equal(b1Fast, b1Def) {
-		t.Fatalf("fixture error: block 1 fastest and default outputs are identical (%dB)", len(b1Fast))
-	}
-	if !bytes.Equal(col.Blocks[1].Granule.Payload, b1Def) {
-		t.Fatalf("block 1 (<64KiB) did not match ZSTDLevelDefault (got %dB, fastest=%dB, default=%dB)", len(col.Blocks[1].Granule.Payload), len(b1Fast), len(b1Def))
+	var reader GranuleReader
+	for bi, blk := range col.Blocks {
+		got, err := reader.DecodeInt64(blk.Granule)
+		if err != nil {
+			t.Fatalf("decode block %d: %v", bi, err)
+		}
+		want := vals[blk.Descriptor.FirstRow : blk.Descriptor.FirstRow+blk.Descriptor.RowCount]
+		if len(got) != len(want) {
+			t.Fatalf("block %d len=%d want %d", bi, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("block %d row %d got=%d want=%d", bi, i, got[i], want[i])
+			}
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/compresspolicy"
 )
 
 func refUnpackDeltaVarints(out []int64, raw []byte, rows int) error {
@@ -401,8 +402,8 @@ func TestW16BAutoCodecLargeFrontCodedDictPolicy(t *testing.T) {
 	if DefaultAutoCodecSpeedZSTDExtraSavingsRatio != 0.25 {
 		t.Fatalf("DefaultAutoCodecSpeedZSTDExtraSavingsRatio=%v want 0.25", DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
 	}
-	if autoCodecSpeedSkipZSTDRatio != 0.60 {
-		t.Fatalf("autoCodecSpeedSkipZSTDRatio=%v want 0.60", autoCodecSpeedSkipZSTDRatio)
+	if compresspolicy.DefaultColumnarSpeedSkipZSTDRatio != 0.60 {
+		t.Fatalf("DefaultColumnarSpeedSkipZSTDRatio=%v want 0.60", compresspolicy.DefaultColumnarSpeedSkipZSTDRatio)
 	}
 	if DefaultAutoCodecDensityZSTDExtraSavingsRatio != 0.03 {
 		t.Fatalf("DefaultAutoCodecDensityZSTDExtraSavingsRatio=%v want 0.03", DefaultAutoCodecDensityZSTDExtraSavingsRatio)

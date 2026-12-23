@@ -205,7 +205,7 @@ func (w *Writer) AppendRawFramesWritevInto(records []Record, k int, dst []page.V
 
 	// Adaptive strategy: only use writev when the estimated iov/flush behavior
 	// is no worse than the contiguous-buffer fallback.
-	if !w.shouldUseRawWritev(records, k, rawPayloadBytes) {
+	if !w.shouldUseRawWritev(records, k, rawPayloadBytes) || w.allowsCompactLeafLogPayload() {
 		stats := FrameStats{Kept: false}
 		for i := 0; i < len(records); i += k {
 			end := i + k
@@ -458,7 +458,7 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 		}
 	}
 
-	if w.cipher != nil {
+	if w.cipher != nil || w.allowsCompactLeafLogPayload() {
 		stats := FrameStats{Kept: false}
 		for i := 0; i < len(records); i += k {
 			end := i + k

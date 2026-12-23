@@ -1161,6 +1161,24 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				})
 			}
 
+			var frameSummary valuelog.LeafFrameValuePtrSummary
+			summaryVSet, _ := snap.reader.vlogs.(*valuelog.Set)
+			appendSummaryPtr := func(item pendingOuterLeaf, ptr page.ValuePtr) {
+				if !page.IsValueLogFileID(ptr.FileID) {
+					return
+				}
+				if wr.ptrs == nil {
+					initCap := r.end - r.start
+					if initCap < 64 {
+						initCap = 64
+					} else if initCap > 4096 {
+						initCap = 4096
+					}
+					wr.ptrs = make([]scannedPtr, 0, initCap)
+				}
+				wr.ptrs = append(wr.ptrs, scannedPtr{pageID: item.pageID, ptr: ptr})
+			}
+
 			nextCtxCheck := r.start
 			for j := r.start; j < r.end; {
 				if j >= nextCtxCheck {
@@ -1189,6 +1207,41 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if !runValueLog {
 					j = runEnd
 					continue
+				}
+
+				if summaryVSet != nil && firstPtr.IsGrouped() {
+					firstNeed := -1
+					for idx := j; idx < runEnd; idx++ {
+						if !pendingOuterLeaves[idx].ptr().HasKnownNoValuePtrs() {
+							firstNeed = idx
+							break
+						}
+					}
+					if firstNeed < 0 {
+						j = runEnd
+						continue
+					}
+					hasSummary, sumErr := summaryVSet.ReadLeafFrameValuePtrSummary(pendingOuterLeaves[firstNeed].ptr().ValuePtr(), readChecksum, &frameSummary)
+					if sumErr != nil {
+						wr.err = sumErr
+						return wr
+					}
+					if hasSummary {
+						for idx := j; idx < runEnd; idx++ {
+							item := pendingOuterLeaves[idx]
+							itemPtr := item.ptr()
+							if itemPtr.HasKnownNoValuePtrs() {
+								continue
+							}
+							wr.outerLeafRecords++
+							wr.outerLeafBytes += int64(page.PageSize)
+							for _, ptr := range frameSummary.SubIndexPtrs(itemPtr.GroupedSubIndex()) {
+								appendSummaryPtr(item, ptr)
+							}
+						}
+						j = runEnd
+						continue
+					}
 				}
 
 				if runEnd-j == 1 {

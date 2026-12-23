@@ -202,7 +202,10 @@ func parseGroupedFramePayloadAll(payload []byte) (FrameHeader, int, [MaxFrameK +
 		off += 4
 	}
 	rawLen := offsets[k]
-	framePayload := payload[prefixLen:]
+	framePayload, _, err := splitFrameSummaryTrailer(payload, prefixLen, frame.Flags)
+	if err != nil {
+		return FrameHeader{}, 0, offsets, 0, nil, err
+	}
 	if len(framePayload) == 0 && rawLen != 0 {
 		return FrameHeader{}, 0, offsets, 0, nil, ErrCorrupt
 	}

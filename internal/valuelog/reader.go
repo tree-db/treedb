@@ -1253,7 +1253,7 @@ func readAtWithDictCipher(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dict
 			return nil, ErrCorrupt
 		}
 		fFlags := frameHeader[1]
-		if fFlags&frameFlagEncoded == 0 {
+		if fFlags&(frameFlagEncoded|FrameFlagHasValuePtrSummary) == 0 {
 			ridBytes := k * 8
 			offsetBytes := (k + 1) * 4
 			prefixLen := FrameHeaderSize + ridBytes + offsetBytes
@@ -1521,7 +1521,7 @@ func readAtWithDictCipherToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC b
 			return nil, false, ErrCorrupt
 		}
 		fFlags := frameHeader[1]
-		if fFlags&frameFlagEncoded == 0 {
+		if fFlags&(frameFlagEncoded|FrameFlagHasValuePtrSummary) == 0 {
 			ridBytes := k * 8
 			offsetBytes := (k + 1) * 4
 			prefixLen := FrameHeaderSize + ridBytes + offsetBytes

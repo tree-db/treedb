@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -6414,29 +6416,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		var collectionState *collectionRewriteRootState
 		runValueLogRewriteScanRootHook(root.rootID)
-		it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
-			IteratorWithOptions(nil, nil, tree.IteratorOptions{
-				Mode:                           tree.IteratorModePointerProjection,
-				SkipKnownInlineOnlyOuterLeaves: true,
-			})
-		defer func() { _ = it.Close() }()
-		for ; it.Valid(); it.Next() {
-			if err := ctx.Err(); err != nil {
-				canceledErr = err
-				break
-			}
-			_, oldPtr, flags := it.UnsafeEntry()
+
+		processCandidate := func(unsafeKey []byte, oldPtr page.ValuePtr, flags byte) error {
 			if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(oldPtr.FileID) {
-				continue
+				return nil
 			}
 			if restrictSource {
 				if restrictSingleID {
 					if oldPtr.FileID != singleSourceID {
-						continue
+						return nil
 					}
 				} else {
 					if _, ok := sourceIDs[oldPtr.FileID]; !ok {
-						continue
+						return nil
 					}
 				}
 				if sourceChunkSet != nil {
@@ -6445,11 +6437,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						return chunkErr
 					}
 					if !ok {
-						continue
+						return nil
 					}
 				}
 			}
-			unsafeKey := it.UnsafeKey()
 			sourceBytes := int64(0)
 			if trackSourceBytes {
 				if page.ValuePtrIsGrouped(oldPtr) {
@@ -6466,7 +6457,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || deferPublishForSegmentReduction || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 							budgetSkippedRecord = true
 							stopScanning = true
-							break
+							return nil
 						}
 						seenGroupedSourceFrames[gk] = struct{}{}
 					}
@@ -6479,7 +6470,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || deferPublishForSegmentReduction || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 						budgetSkippedRecord = true
 						stopScanning = true
-						break
+						return nil
 					}
 				}
 			}
@@ -6526,11 +6517,361 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			if maxCopiedBytes > 0 && selectedSourceBytes >= maxCopiedBytes && !deferPublishForSegmentReduction {
 				stopScanning = true
-				break
+				return nil
 			}
+			return nil
 		}
-		if err := it.Error(); err != nil {
-			return err
+
+		// Fast path: walk internal nodes sequentially and prefilter outer-leaf
+		// grouped frames by their uncompressed ValuePtr summary trailer in
+		// physical (FileID, Offset, SubIndex) order, decompressing ONLY leaves
+		// whose live subIndex actually references SourceFileIDs (and chunks).
+		var errUseIterator = errors.New("rewrite: use iterator fallback")
+		scanRootDirect := func() error {
+			vset, ok := snap.reader.vlogs.(*valuelog.Set)
+			if !ok || vset == nil {
+				return errUseIterator
+			}
+			readChecksum := snap.reader.ReadChecksumEnabled()
+			verifyAlways := snap.idx.pager.VerifyOnRead()
+			seqReader := vset.NewSequentialReader()
+			defer seqReader.Close()
+
+			var (
+				win                valuelog.ReadAheadWindow
+				frameSummary       valuelog.LeafFrameValuePtrSummary
+				scratch            []byte
+				pendingOuterLeaves []pendingOuterLeaf
+				neededItems        []pendingOuterLeaf
+				childStacks        = make([][]uint64, 0, 8)
+			)
+			const maxPendingOuterLeaves = 4 << 20
+
+			scanLeafNode := func(leafBytes []byte, itemPtr page.LeafLogPtr, verifyPageCRC bool, pageCRCVerified bool, recCRCVerified bool) error {
+				if len(leafBytes) != page.PageSize {
+					return fmt.Errorf("vlog-rewrite: invalid outer leaf size %d for file=%d offset=%d", len(leafBytes), itemPtr.FileID, itemPtr.Offset)
+				}
+				n := node.NewNodeView(leafBytes)
+				if verifyPageCRC && !(pageCRCVerified && recCRCVerified) {
+					if !n.VerifyChecksum() {
+						return fmt.Errorf("vlog-rewrite: checksum mismatch on outer leaf file=%d offset=%d", itemPtr.FileID, itemPtr.Offset)
+					}
+				}
+				if n.Type() != page.PageTypeLeaf {
+					return fmt.Errorf("vlog-rewrite: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), itemPtr.FileID, itemPtr.Offset)
+				}
+				count := n.Count()
+				for i := uint16(0); i < count; i++ {
+					if i&63 == 0 {
+						if err := ctx.Err(); err != nil {
+							canceledErr = err
+							return nil
+						}
+					}
+					key, _, oldPtr, flags, entryErr := n.GetLeafEntryView(i)
+					if entryErr != nil {
+						return entryErr
+					}
+					if err := processCandidate(key, oldPtr, flags); err != nil {
+						return err
+					}
+					if stopScanning || canceledErr != nil {
+						return nil
+					}
+				}
+				return nil
+			}
+
+			subIndexMatchesFilter := func(subIndex uint8) (bool, error) {
+				for _, ptr := range frameSummary.SubIndexPtrs(subIndex) {
+					if !page.IsValueLogFileID(ptr.FileID) {
+						continue
+					}
+					if restrictSource {
+						if restrictSingleID {
+							if ptr.FileID != singleSourceID {
+								continue
+							}
+						} else {
+							if _, ok := sourceIDs[ptr.FileID]; !ok {
+								continue
+							}
+						}
+						if sourceChunkSet != nil {
+							ok, chunkErr := rewriteSourceChunkSelected(ptr, sourceChunkSet, sourceChunkBytes)
+							if chunkErr != nil {
+								return false, chunkErr
+							}
+							if !ok {
+								continue
+							}
+						}
+					}
+					return true, nil
+				}
+				return false, nil
+			}
+
+			decodeAndScanItem := func(item pendingOuterLeaf) error {
+				itemPtr := item.ptr()
+				data, lease, hit, state, viewErr := snap.reader.ReadLeafLogPageUnsafeViewWithState(itemPtr)
+				if viewErr != nil {
+					return viewErr
+				}
+				if hit {
+					scanErr := scanLeafNode(data, itemPtr, readChecksum, state.PageChecksumVerified, state.RecordChecksumVerified)
+					if lease != nil {
+						lease.ReleaseLeafLogPageView()
+					}
+					return scanErr
+				}
+				if cap(scratch) < page.PageSize {
+					scratch = make([]byte, 0, page.PageSize)
+				}
+				data, readErr := seqReader.ReadAppend(itemPtr.ValuePtr(), scratch[:0])
+				if readErr != nil {
+					if !errors.Is(readErr, valuelog.ErrFileNotFound) {
+						// Fall back to snapshot reader for non-Set / special errors.
+						data, _, state, readErr = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(itemPtr, scratch[:0], &win)
+					}
+					if readErr != nil {
+						return readErr
+					}
+				} else {
+					state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+				}
+				scratch = data[:0]
+				return scanLeafNode(data, itemPtr, readChecksum, state.PageChecksumVerified, state.RecordChecksumVerified)
+			}
+
+			flushPending := func() error {
+				if len(pendingOuterLeaves) == 0 {
+					return nil
+				}
+				defer func() { pendingOuterLeaves = pendingOuterLeaves[:0] }()
+				if len(pendingOuterLeaves) > 1 {
+					slices.SortFunc(pendingOuterLeaves, func(a, b pendingOuterLeaf) int {
+						if a.fileID != b.fileID {
+							return cmp.Compare(a.fileID, b.fileID)
+						}
+						if a.offset != b.offset {
+							return cmp.Compare(a.offset, b.offset)
+						}
+						if a.groupedSubIndex() != b.groupedSubIndex() {
+							return cmp.Compare(a.groupedSubIndex(), b.groupedSubIndex())
+						}
+						return cmp.Compare(a.pageID, b.pageID)
+					})
+				}
+				for j := 0; j < len(pendingOuterLeaves); {
+					if stopScanning || canceledErr != nil {
+						return nil
+					}
+					if err := ctx.Err(); err != nil {
+						canceledErr = err
+						return nil
+					}
+					first := pendingOuterLeaves[j]
+					firstPtr := first.ptr()
+					runEnd := j + 1
+					if firstPtr.IsGrouped() {
+						for runEnd < len(pendingOuterLeaves) &&
+							pendingOuterLeaves[runEnd].fileID == first.fileID &&
+							pendingOuterLeaves[runEnd].offset == first.offset {
+							runEnd++
+						}
+					}
+					neededItems = neededItems[:0]
+					if firstPtr.IsGrouped() {
+						hasSummary, sumErr := vset.ReadLeafFrameValuePtrSummary(firstPtr.ValuePtr(), readChecksum, &frameSummary)
+						if sumErr != nil {
+							return sumErr
+						}
+						if hasSummary {
+							if restrictSource {
+								var mayRef bool
+								if restrictSingleID {
+									mayRef = frameSummary.MayReferenceAny(singleSourceID, nil)
+								} else {
+									mayRef = frameSummary.MayReferenceAny(0, sourceIDs)
+								}
+								if !mayRef {
+									j = runEnd
+									continue
+								}
+							}
+							for idx := j; idx < runEnd; idx++ {
+								match, matchErr := subIndexMatchesFilter(pendingOuterLeaves[idx].ptr().GroupedSubIndex())
+								if matchErr != nil {
+									return matchErr
+								}
+								if match {
+									neededItems = append(neededItems, pendingOuterLeaves[idx])
+								}
+							}
+							if len(neededItems) == 0 {
+								j = runEnd
+								continue
+							}
+						} else {
+							neededItems = append(neededItems, pendingOuterLeaves[j:runEnd]...)
+						}
+					} else {
+						neededItems = append(neededItems, first)
+					}
+					for _, item := range neededItems {
+						if err := decodeAndScanItem(item); err != nil {
+							return err
+						}
+						if stopScanning || canceledErr != nil {
+							return nil
+						}
+					}
+					j = runEnd
+				}
+				return nil
+			}
+
+			var walk func(uint64, int) error
+			walk = func(pageID uint64, depth int) error {
+				if stopScanning || canceledErr != nil {
+					return nil
+				}
+				if err := ctx.Err(); err != nil {
+					canceledErr = err
+					return nil
+				}
+				data, getErr := snap.idx.pager.Get(pageID)
+				if getErr != nil {
+					return getErr
+				}
+				n := node.NewNodeView(data)
+				if verifyAlways || !snap.idx.pager.IsVerified(pageID) {
+					if !n.VerifyChecksum() {
+						return fmt.Errorf("vlog-rewrite: checksum mismatch on page %d", pageID)
+					}
+					if !verifyAlways {
+						snap.idx.pager.MarkVerified(pageID)
+					}
+				}
+				switch n.Type() {
+				case page.PageTypePrimaryDirectory:
+					return errUseIterator
+				case page.PageTypeLeaf:
+					count := n.Count()
+					for i := uint16(0); i < count; i++ {
+						if i&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								canceledErr = err
+								return nil
+							}
+						}
+						key, _, oldPtr, flags, entryErr := n.GetLeafEntryView(i)
+						if entryErr != nil {
+							return entryErr
+						}
+						if err := processCandidate(key, oldPtr, flags); err != nil {
+							return err
+						}
+						if stopScanning || canceledErr != nil {
+							return nil
+						}
+					}
+					return nil
+				case page.PageTypeInternal:
+					for len(childStacks) <= depth {
+						childStacks = append(childStacks, nil)
+					}
+					children := childStacks[depth][:0]
+					walkErr := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
+						if ptr.HasKnownNoValuePtrs() {
+							return nil
+						}
+						pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
+						return nil
+					})
+					if walkErr != nil {
+						childStacks[depth] = children[:0]
+						return walkErr
+					}
+					if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
+						if err := flushPending(); err != nil {
+							childStacks[depth] = children[:0]
+							return err
+						}
+					}
+					if stopScanning || canceledErr != nil {
+						childStacks[depth] = children[:0]
+						return nil
+					}
+					if len(children) > 1 {
+						slices.Sort(children)
+					}
+					childStacks[depth] = children
+					for i := 0; i < len(children); i++ {
+						if err := walk(children[i], depth+1); err != nil {
+							childStacks[depth] = children[:0]
+							return err
+						}
+						if stopScanning || canceledErr != nil {
+							childStacks[depth] = children[:0]
+							return nil
+						}
+					}
+					childStacks[depth] = children[:0]
+					return nil
+				default:
+					return fmt.Errorf("vlog-rewrite: invalid page type %d on page %d", n.Type(), pageID)
+				}
+			}
+
+			// Peek root page type before processing any candidates so primary
+			// directory roots fall back cleanly without duplicate emission.
+			rootData, rootGetErr := snap.idx.pager.Get(root.rootID)
+			if rootGetErr != nil {
+				return rootGetErr
+			}
+			rootNode := node.NewNodeView(rootData)
+			if rootNode.Type() == page.PageTypePrimaryDirectory {
+				return errUseIterator
+			}
+
+			if err := walk(root.rootID, 0); err != nil {
+				return err
+			}
+			if stopScanning || canceledErr != nil {
+				return nil
+			}
+			return flushPending()
+		}
+
+		directErr := scanRootDirect()
+		if errors.Is(directErr, errUseIterator) {
+			it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
+				IteratorWithOptions(nil, nil, tree.IteratorOptions{
+					Mode:                           tree.IteratorModePointerProjection,
+					SkipKnownInlineOnlyOuterLeaves: true,
+				})
+			defer func() { _ = it.Close() }()
+			for ; it.Valid(); it.Next() {
+				if err := ctx.Err(); err != nil {
+					canceledErr = err
+					break
+				}
+				unsafeKey := it.UnsafeKey()
+				_, oldPtr, flags := it.UnsafeEntry()
+				if err := processCandidate(unsafeKey, oldPtr, flags); err != nil {
+					return err
+				}
+				if stopScanning || canceledErr != nil {
+					break
+				}
+			}
+			if err := it.Error(); err != nil {
+				return err
+			}
+		} else if directErr != nil {
+			return directErr
 		}
 		if canceledErr == nil {
 			if err := flushBatch(root, &collectionState); err != nil {
@@ -8409,7 +8750,7 @@ func collectRewriteSwapPointerMatches(tr *tree.Tree, b *batch.Batch, swaps []rew
 	defer func() { _ = it.Close() }()
 	var delta *valueLogRefDelta
 
-	for _, swap := range swaps {
+	for i, swap := range swaps {
 		for it.Valid() {
 			curr := it.UnsafeKey()
 			cmp := bytes.Compare(curr, swap.key)
@@ -8437,7 +8778,9 @@ func collectRewriteSwapPointerMatches(tr *tree.Tree, b *batch.Batch, swaps []rew
 					}
 				}
 			}
-			it.Next()
+			if i+1 < len(swaps) {
+				it.Next()
+			}
 			break
 		}
 	}
@@ -10388,6 +10731,7 @@ func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
 	fp.SetBlockZSTDLevel(leafZSTDLevel)
 	fp.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
 	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
+	fp.SetEmitLeafValuePtrSummary(true)
 	return fp
 }
 

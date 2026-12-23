@@ -275,7 +275,10 @@ func (r *SequentialReader) decodeGroupedRecord(f *File, ptr page.ValuePtr, start
 		return false, ErrRecordTooLarge
 	}
 
-	framePayload := payload[prefixLen:]
+	framePayload, _, err := splitFrameSummaryTrailer(payload, prefixLen, payload[1])
+	if err != nil {
+		return false, err
+	}
 	if encoded {
 		frame := FrameHeader{
 			Version:  payload[0],

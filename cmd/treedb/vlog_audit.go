@@ -520,7 +520,7 @@ func classifyPhysicalFrame(grouped bool, h valuelog.FrameHeader) (codecKey strin
 	if !grouped {
 		return "raw_ungrouped", 0, false, true
 	}
-	if h.Flags&^valuelog.FrameFlagCompressed != 0 {
+	if h.Flags&^(valuelog.FrameFlagCompressed|valuelog.FrameFlagHasValuePtrSummary) != 0 {
 		return "grouped_unknown_flags", h.Reserved, h.Flags&valuelog.FrameFlagCompressed != 0, false
 	}
 	if h.Flags&valuelog.FrameFlagCompressed == 0 {

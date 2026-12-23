@@ -417,6 +417,7 @@ type Transaction struct {
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
 	testCommitWriteErr error
+	testBeforeELRWait  func()
 	inFlightSlot       txnInFlightSlot
 }
 
@@ -1884,6 +1885,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		_ = tx.closeLocked(false)
 		unlockTxMu()
 		if depTicket != 0 {
+			if tx.testBeforeELRWait != nil {
+				tx.testBeforeELRWait()
+			}
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				return resolveELRWaitError(err, depErr, canceled)
 			}

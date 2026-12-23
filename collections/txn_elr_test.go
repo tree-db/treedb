@@ -1222,6 +1222,9 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 	}
 
 	baseGoroutines := runtime.NumGoroutine()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSync) }) }
+	t.Cleanup(release)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
@@ -1229,14 +1232,18 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 				t.Fatalf("tx2 begin: %v", err)
 			}
 			if tx2.elrDepTicket < depTicket {
-				_ = tx2.Abort()
+				_ = tx2.closeWithoutELRWait()
 				t.Fatalf("tx2.elrDepTicket = %d, want >= %d", tx2.elrDepTicket, depTicket)
 			}
 			if _, err := tx2.Replace(colName, []byte("acct-2"), []byte(`{"balance":210}`)); err != nil {
-				_ = tx2.Abort()
+				_ = tx2.closeWithoutELRWait()
 				t.Fatalf("tx2 replace: %v", err)
 			}
 			tx2.testCommitWriteErr = tc.commitErr
+			waitEntered := make(chan struct{})
+			tx2.testBeforeELRWait = func() {
+				close(waitEntered)
+			}
 
 			cctx, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -1247,9 +1254,16 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 			}()
 
 			select {
+			case <-waitEntered:
+			case got := <-commitDone:
+				t.Fatalf("tx2.Commit returned before entering ELR dependency wait: %v", got)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for tx2.Commit to enter ELR dependency wait")
+			}
+			select {
 			case got := <-commitDone:
 				t.Fatalf("tx2.Commit returned before cancel: %v", got)
-			case <-time.After(15 * time.Millisecond):
+			case <-time.After(2 * time.Millisecond):
 			}
 			cancel()
 
@@ -1286,11 +1300,11 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 		time.Sleep(5 * time.Millisecond)
 	}
 	if got := runtime.NumGoroutine(); got > baseGoroutines+4 {
-		close(releaseSync)
+		release()
 		t.Fatalf("goroutine leak after canceled ELR waits: before=%d after=%d", baseGoroutines, got)
 	}
 
-	close(releaseSync)
+	release()
 	if err := <-tx1Done; err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}

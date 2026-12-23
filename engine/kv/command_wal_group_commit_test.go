@@ -2195,36 +2195,98 @@ func TestPublicCommandWALGroupCommitAwaitTicketDurableContext(t *testing.T) {
 	})
 
 	t.Run("terminal_error_wakes_waiter", func(t *testing.T) {
-		var g publicCommandWALGroupCommit
-		g.mu.Lock()
-		g.initLocked()
-		g.nextTicket = 2
-		g.nextTicketAtomic.Store(2)
-		g.mu.Unlock()
+		t.Run("cancellable_private_waiter_without_broadcast", func(t *testing.T) {
+			var g publicCommandWALGroupCommit
+			g.mu.Lock()
+			g.initLocked()
+			g.nextTicket = 2
+			g.nextTicketAtomic.Store(2)
+			g.mu.Unlock()
 
-		done := make(chan error, 1)
-		go func() {
-			done <- g.awaitTicketDurableContext(context.Background(), 2)
-		}()
-		select {
-		case err := <-done:
-			t.Fatalf("waiter returned early: %v", err)
-		case <-time.After(10 * time.Millisecond):
-		}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-		sentinel := errors.New("terminal sync error")
-		g.mu.Lock()
-		g.setTerminalErrLocked(sentinel)
-		g.cond.Broadcast()
-		g.mu.Unlock()
+			done := make(chan error, 1)
+			go func() {
+				done <- g.awaitTicketDurableContext(ctx, 2)
+			}()
 
-		select {
-		case err := <-done:
-			if !errors.Is(err, sentinel) {
-				t.Fatalf("waiter err=%v, want %v", err, sentinel)
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				g.mu.Lock()
+				n := len(g.ticketWaiters)
+				g.mu.Unlock()
+				if n == 1 {
+					break
+				}
+				time.Sleep(time.Millisecond)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("waiter did not wake on terminal error")
-		}
+			g.mu.Lock()
+			registered := len(g.ticketWaiters)
+			g.mu.Unlock()
+			if registered != 1 {
+				t.Fatalf("registered cancellable waiters=%d, want 1", registered)
+			}
+
+			// Do NOT call g.cond.Broadcast(); setTerminalErrLocked must wake the
+			// private waiter channel directly.
+			sentinel := errors.New("terminal sync error")
+			g.mu.Lock()
+			g.setTerminalErrLocked(sentinel)
+			g.mu.Unlock()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("cancellable waiter err=%v, want %v", err, sentinel)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("cancellable waiter did not wake on terminal error without broadcast")
+			}
+
+			g.mu.Lock()
+			remaining := len(g.ticketWaiters)
+			g.mu.Unlock()
+			if remaining != 0 {
+				t.Fatalf("remaining waiters after terminal error=%d, want 0", remaining)
+			}
+		})
+
+		t.Run("condvar_waiter", func(t *testing.T) {
+			var g publicCommandWALGroupCommit
+			g.mu.Lock()
+			g.initLocked()
+			g.nextTicket = 2
+			g.nextTicketAtomic.Store(2)
+			g.mu.Unlock()
+
+			started := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				close(started)
+				done <- g.awaitTicketDurableContext(context.Background(), 2)
+			}()
+			<-started
+			select {
+			case err := <-done:
+				t.Fatalf("waiter returned early: %v", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+
+			sentinel := errors.New("terminal sync error")
+			g.mu.Lock()
+			g.setTerminalErrLocked(sentinel)
+			g.cond.Broadcast()
+			g.mu.Unlock()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("waiter err=%v, want %v", err, sentinel)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("waiter did not wake on terminal error")
+			}
+		})
 	})
 }

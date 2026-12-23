@@ -5448,6 +5448,16 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 		t.Fatalf("narrow workerBatchBytes=%d, want %d", narrowPol.workerBatchBytes, int64(defaultIngestFilesTargetBatchBytes))
 	}
 
+	// Wide schema with 2-3 workers also respects the 384 MiB aggregate budget cap
+	// even when a larger TargetBatchBytes is requested.
+	twoWorkerOpts := defaultOpts
+	twoWorkerOpts.Workers = 2
+	twoWorkerOpts.TargetBatchBytes = 128 << 20
+	twoWorkerBudget := computeIngestBudgetLimit(twoWorkerOpts, 105, true)
+	if twoWorkerBudget > ingestCompactMaxBulkAutoBudget {
+		t.Fatalf("2-worker wide budgetLimit=%d exceeds cap %d", twoWorkerBudget, int64(ingestCompactMaxBulkAutoBudget))
+	}
+
 	// Wide schema (105 cols) with 8 workers bounds aggregate live budget,
 	// per-worker batch target, commit/release queue depth, and pool retention.
 	wideBudget := computeIngestBudgetLimit(defaultOpts, 105, true)

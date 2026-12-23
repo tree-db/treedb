@@ -547,7 +547,7 @@ func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulk
 			budgetLimit = scaled
 		}
 	}
-	if colCount >= ingestCompactWideSchemaCols && normOpts.Workers >= 4 {
+	if colCount >= ingestCompactWideSchemaCols && normOpts.Workers > 1 {
 		if budgetLimit > ingestCompactMaxBulkAutoBudget {
 			budgetLimit = ingestCompactMaxBulkAutoBudget
 		}

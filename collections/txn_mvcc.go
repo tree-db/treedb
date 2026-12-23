@@ -363,6 +363,9 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 
 type txnSavepointCollection struct {
 	writes        map[string]txnStagedWrite
+	snapExisted   map[string]bool
+	snapDocCache  map[string][]byte
+	snapBaseSeq   map[string]uint64
 	hasWrites     bool
 	meta          CollectionMeta
 	stagedCreated bool
@@ -741,9 +744,6 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					continue
 				}
 			}
-			if tx.hasSavepointWriteLocked(name, docKey) {
-				continue
-			}
 			delete(st.snapExisted, docKey)
 			delete(st.snapDocCache, docKey)
 			delete(st.snapBaseSeq, docKey)
@@ -775,6 +775,15 @@ func (tx *Transaction) recomputeActiveTxnSeqLocked() {
 			}
 		}
 	}
+	for i := range tx.savepoints {
+		for _, sc := range tx.savepoints[i].collections {
+			for _, ks := range sc.snapBaseSeq {
+				if ks < minTrackedSeq {
+					minTrackedSeq = ks
+				}
+			}
+		}
+	}
 	tx.manager.updateActiveTxnSeq(tx, minTrackedSeq)
 }
 
@@ -800,17 +809,6 @@ func (tx *Transaction) decRowLockCountLocked(colName string) bool {
 
 func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
 	return tx.rowLockCounts[colName] > 0
-}
-
-func (tx *Transaction) hasSavepointWriteLocked(colName, docKey string) bool {
-	for i := range tx.savepoints {
-		if sc, ok := tx.savepoints[i].collections[colName]; ok && sc.writes != nil {
-			if _, written := sc.writes[docKey]; written {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // Meta returns the captured CollectionMeta for collectionName within the
@@ -1708,8 +1706,44 @@ func (tx *Transaction) Savepoint(name string) error {
 		if spCols == nil {
 			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
 		}
+		var (
+			spSnapExisted  map[string]bool
+			spSnapDocCache map[string][]byte
+			spSnapBaseSeq  map[string]uint64
+		)
+		if len(st.writes) > 0 {
+			for k := range st.writes {
+				if st.snapExisted != nil {
+					if ex, ok := st.snapExisted[k]; ok {
+						if spSnapExisted == nil {
+							spSnapExisted = make(map[string]bool, len(st.writes))
+						}
+						spSnapExisted[k] = ex
+					}
+				}
+				if st.snapDocCache != nil {
+					if doc, ok := st.snapDocCache[k]; ok {
+						if spSnapDocCache == nil {
+							spSnapDocCache = make(map[string][]byte, len(st.writes))
+						}
+						spSnapDocCache[k] = append([]byte(nil), doc...)
+					}
+				}
+				if st.snapBaseSeq != nil {
+					if ks, ok := st.snapBaseSeq[k]; ok {
+						if spSnapBaseSeq == nil {
+							spSnapBaseSeq = make(map[string]uint64, len(st.writes))
+						}
+						spSnapBaseSeq[k] = ks
+					}
+				}
+			}
+		}
 		spCols[colName] = txnSavepointCollection{
 			writes:        cloneTxnWritesMap(st.writes),
+			snapExisted:   spSnapExisted,
+			snapDocCache:  spSnapDocCache,
+			snapBaseSeq:   spSnapBaseSeq,
 			hasWrites:     st.hasWrites,
 			meta:          *st.meta.copy(),
 			stagedCreated: st.stagedCreated,
@@ -1759,6 +1793,30 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		if saved, ok := sp.collections[colName]; ok {
 			st.writes = cloneTxnWritesMap(saved.writes)
 			st.hasWrites = saved.hasWrites
+			if len(saved.snapExisted) > 0 {
+				if st.snapExisted == nil {
+					st.snapExisted = make(map[string]bool, len(saved.snapExisted))
+				}
+				for k, ex := range saved.snapExisted {
+					st.snapExisted[k] = ex
+				}
+			}
+			if len(saved.snapDocCache) > 0 {
+				if st.snapDocCache == nil {
+					st.snapDocCache = make(map[string][]byte, len(saved.snapDocCache))
+				}
+				for k, doc := range saved.snapDocCache {
+					st.snapDocCache[k] = append([]byte(nil), doc...)
+				}
+			}
+			if len(saved.snapBaseSeq) > 0 {
+				if st.snapBaseSeq == nil {
+					st.snapBaseSeq = make(map[string]uint64, len(saved.snapBaseSeq))
+				}
+				for k, ks := range saved.snapBaseSeq {
+					st.snapBaseSeq[k] = ks
+				}
+			}
 			st.meta = *saved.meta.copy()
 			st.stagedCreated = saved.stagedCreated
 			st.stagedDropped = saved.stagedDropped

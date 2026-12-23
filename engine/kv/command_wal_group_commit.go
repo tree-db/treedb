@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -674,22 +675,69 @@ func (group *publicCommandWALGroupCommit) currentTicket() uint64 {
 // durable WAL sync or the group enters a terminal error state. It never forces
 // a sync or mutates publishTicket.
 func (group *publicCommandWALGroupCommit) awaitTicketDurable(ticket uint64) error {
+	return group.awaitTicketDurableContext(context.Background(), ticket)
+}
+
+// awaitTicketDurableContext blocks outside caller locks until ticket has
+// completed durable WAL sync, the group enters a terminal error state, or ctx
+// is canceled. It never forces a sync or mutates publishTicket, and it wakes
+// the condition-variable waiter on cancellation so no waiter goroutine leaks.
+func (group *publicCommandWALGroupCommit) awaitTicketDurableContext(ctx context.Context, ticket uint64) error {
 	if group == nil || ticket == 0 {
 		return nil
 	}
 	if group.completedTicketAtomic.Load() >= ticket && !group.hasTerminalErr.Load() {
 		return nil
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	group.mu.Lock()
+	if group.completedTicket >= ticket || group.terminalErr != nil {
+		err := group.terminalErr
+		group.mu.Unlock()
+		return err
+	}
+	if group.cond.L == nil {
+		group.mu.Unlock()
+		return nil
+	}
+	var stop func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			group.mu.Lock()
+			if group.cond.L != nil {
+				group.cond.Broadcast()
+			}
+			group.mu.Unlock()
+		})
+	}
 	for group.completedTicket < ticket && group.terminalErr == nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				group.mu.Unlock()
+				if stop != nil {
+					stop()
+				}
+				return err
+			}
+		}
 		if group.cond.L == nil {
 			group.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
 			return nil
 		}
 		group.cond.Wait()
 	}
 	err := group.terminalErr
 	group.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	return err
 }
 

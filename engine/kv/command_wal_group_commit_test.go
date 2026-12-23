@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -2009,4 +2010,134 @@ func TestPublicCommandWALGroupCommitMaxCommitsAbove64ForC512(t *testing.T) {
 	if gBytes.triggerBytes.Load() != 1 {
 		t.Fatalf("triggerBytes=%d, want 1 at maxBytes=%d", gBytes.triggerBytes.Load(), defaultPublicCommandWALGroupMaxBytes)
 	}
+}
+
+func TestPublicCommandWALGroupCommitAwaitTicketDurableContext(t *testing.T) {
+	t.Run("completed_fast_path_ignores_canceled_context", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.nextTicket = 5
+		g.nextTicketAtomic.Store(5)
+		g.setCompletedTicketLocked(5)
+		g.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := g.awaitTicketDurableContext(ctx, 5); err != nil {
+			t.Fatalf("completed ticket returned %v with canceled ctx, want nil", err)
+		}
+	})
+
+	t.Run("pre_canceled_stalled_ticket_returns_without_advancing", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.nextTicket = 1
+		g.nextTicketAtomic.Store(1)
+		initPublished := g.publishTicket
+		g.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := g.awaitTicketDurableContext(ctx, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+		g.mu.Lock()
+		completed, published, termErr := g.completedTicket, g.publishTicket, g.terminalErr
+		g.mu.Unlock()
+		if completed != 0 || published != initPublished || termErr != nil {
+			t.Fatalf("frontier mutated: completed=%d published=%d (want %d) terminalErr=%v", completed, published, initPublished, termErr)
+		}
+	})
+
+	t.Run("cancel_releases_stalled_waiters_without_leak_or_frontier_advance", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.nextTicket = 1
+		g.nextTicketAtomic.Store(1)
+		initPublished := g.publishTicket
+		g.mu.Unlock()
+
+		baseGoroutines := runtime.NumGoroutine()
+		const waiters = 32
+		errs := make(chan error, waiters)
+		for i := 0; i < waiters; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- g.awaitTicketDurableContext(ctx, 1)
+			}()
+			select {
+			case err := <-done:
+				cancel()
+				t.Fatalf("waiter %d exited before cancel: %v", i, err)
+			case <-time.After(2 * time.Millisecond):
+			}
+			cancel()
+			select {
+			case err := <-done:
+				errs <- err
+			case <-time.After(2 * time.Second):
+				t.Fatalf("waiter %d blocked after cancel", i)
+			}
+		}
+		close(errs)
+		for err := range errs {
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter err=%v, want context.Canceled", err)
+			}
+		}
+
+		g.mu.Lock()
+		completed, published, termErr := g.completedTicket, g.publishTicket, g.terminalErr
+		g.mu.Unlock()
+		if completed != 0 || g.completedTicketAtomic.Load() != 0 || published != initPublished || termErr != nil {
+			t.Fatalf("frontier mutated: completed=%d atomic=%d published=%d (want %d) terminalErr=%v",
+				completed, g.completedTicketAtomic.Load(), published, initPublished, termErr)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for runtime.NumGoroutine() > baseGoroutines+4 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := runtime.NumGoroutine(); got > baseGoroutines+4 {
+			t.Fatalf("goroutine leak after %d canceled waits: before=%d after=%d", waiters, baseGoroutines, got)
+		}
+	})
+
+	t.Run("terminal_error_wakes_waiter", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.nextTicket = 2
+		g.nextTicketAtomic.Store(2)
+		g.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- g.awaitTicketDurableContext(context.Background(), 2)
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("waiter returned early: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+
+		sentinel := errors.New("terminal sync error")
+		g.mu.Lock()
+		g.setTerminalErrLocked(sentinel)
+		g.cond.Broadcast()
+		g.mu.Unlock()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("waiter err=%v, want %v", err, sentinel)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiter did not wake on terminal error")
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -2018,6 +2019,12 @@ func (tdb *DB) AwaitCommandWALTicketDurable(ticket uint64) error {
 		return nil
 	}
 	return tdb.commandWALGroupCommit.awaitTicketDurable(ticket)
+}
+func (tdb *DB) AwaitCommandWALTicketDurableContext(ctx context.Context, ticket uint64) error {
+	if tdb == nil || !tdb.commandWALCached || ticket == 0 {
+		return nil
+	}
+	return tdb.commandWALGroupCommit.awaitTicketDurableContext(ctx, ticket)
 }
 func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr error) (result db.NativeCommandWALCompletionResult, err error) {
 	c.withdrawIntent()

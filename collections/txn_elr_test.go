@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1137,6 +1138,146 @@ func TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions(t *testing.T) {
 	}
 	if got := elrDecodeBalance(t, raw); got != 2 {
 		t.Fatalf("absent-temp balance = %d, want 2", got)
+	}
+}
+
+// TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel verifies that
+// when a mutating transaction has a nonzero ELR dependency ticket and the wait
+// context is canceled while the ticket is still stalled, ErrCommitAmbiguous and
+// CommitPublicationAccepted errors are preserved instead of masked by
+// context.Canceled, and repeated canceled waits do not leak goroutines.
+func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) {
+	const colName = "elr_ambiguous_cancel"
+	pubDB, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	elrMustSeedBalance(t, mgr, colName, "acct-1", 100)
+
+	ctx := context.Background()
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var pauseOnce sync.Once
+	undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+			pauseOnce.Do(func() {
+				close(syncEntered)
+				<-releaseSync
+			})
+		}
+		return nil
+	})
+	defer undo()
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx1 begin: %v", err)
+	}
+	if ok, _, _, _, err := tx1.LockKeyForReadCommittedRefresh(ctx, colName, []byte("acct-1"), RowLockModeUpdate, false, false); err != nil || !ok {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 lock: ok=%t err=%v", ok, err)
+	}
+	if _, err := tx1.Replace(colName, []byte("acct-1"), []byte(`{"balance":90}`)); err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("tx1 put: %v", err)
+	}
+	tx1Done := make(chan error, 1)
+	go func() {
+		tx1Done <- tx1.Commit(ctx)
+	}()
+
+	select {
+	case <-syncEntered:
+	case err := <-tx1Done:
+		close(releaseSync)
+		t.Fatalf("tx1 exited before fdatasync pause: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		t.Fatalf("timed out waiting for tx1 fdatasync pause")
+	}
+
+	backend, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		close(releaseSync)
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	depTicket := backend.CurrentCommandWALTicket()
+	if depTicket == 0 {
+		close(releaseSync)
+		t.Fatalf("expected nonzero depTicket while tx1 is paused in fdatasync")
+	}
+
+	cause := errors.New("post-publication failure")
+	ambiguousErr := fmt.Errorf("wal publish: %w: %w", ErrCommitAmbiguous, cause)
+	acceptedErr := &txnCommittedCleanupError{err: cause}
+	cases := []struct {
+		name      string
+		commitErr error
+		wantOrig  bool
+	}{
+		{name: "err_commit_ambiguous", commitErr: ambiguousErr, wantOrig: true},
+		{name: "commit_publication_accepted", commitErr: acceptedErr, wantOrig: true},
+		{name: "err_txn_conflict", commitErr: ErrTxnConflict, wantOrig: false},
+	}
+
+	baseGoroutines := runtime.NumGoroutine()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			type waitRes struct {
+				err      error
+				canceled bool
+			}
+			waitDone := make(chan waitRes, 1)
+			go func() {
+				depErr, canceled := mgr.awaitELRTicketContext(cctx, depTicket)
+				waitDone <- waitRes{err: depErr, canceled: canceled}
+			}()
+
+			select {
+			case r := <-waitDone:
+				t.Fatalf("awaitELRTicketContext returned before cancel: %+v", r)
+			case <-time.After(15 * time.Millisecond):
+			}
+			cancel()
+
+			var res waitRes
+			select {
+			case res = <-waitDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("awaitELRTicketContext did not unblock on cancel")
+			}
+			if !res.canceled || !errors.Is(res.err, context.Canceled) {
+				t.Fatalf("wait result = (%v, %t), want (context.Canceled, true)", res.err, res.canceled)
+			}
+
+			got := resolveELRWaitError(tc.commitErr, res.err, res.canceled)
+			if tc.wantOrig {
+				if !errors.Is(got, tc.commitErr) {
+					t.Fatalf("resolveELRWaitError = %v, want %v", got, tc.commitErr)
+				}
+				if errors.Is(got, context.Canceled) {
+					t.Fatalf("resolveELRWaitError = %v, should preserve original commit error instead of context.Canceled", got)
+				}
+			} else {
+				if !errors.Is(got, context.Canceled) || errors.Is(got, tc.commitErr) {
+					t.Fatalf("resolveELRWaitError = %v, want context.Canceled without %v", got, tc.commitErr)
+				}
+			}
+		})
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > baseGoroutines+4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines+4 {
+		close(releaseSync)
+		t.Fatalf("goroutine leak after canceled ELR waits: before=%d after=%d", baseGoroutines, got)
+	}
+
+	close(releaseSync)
+	if err := <-tx1Done; err != nil {
+		t.Fatalf("tx1 commit failed: %v", err)
 	}
 }
 

@@ -130,19 +130,26 @@ func (m *CollectionManager) awaitELRTicketContext(ctx context.Context, ticket ui
 	if ctx == nil || ctx.Done() == nil {
 		return db.AwaitCommandWALTicketDurable(ticket), false
 	}
-	if err := ctx.Err(); err != nil {
-		return err, true
+	err := db.AwaitCommandWALTicketDurableContext(ctx, ticket)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return err, true
+		}
 	}
-	done := make(chan error, 1)
-	go func() {
-		done <- db.AwaitCommandWALTicketDurable(ticket)
-	}()
-	select {
-	case err := <-done:
-		return err, false
-	case <-ctx.Done():
-		return ctx.Err(), true
+	return err, false
+}
+
+func resolveELRWaitError(commitErr, depErr error, canceled bool) error {
+	if depErr == nil {
+		return commitErr
 	}
+	if canceled {
+		if errors.Is(commitErr, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(commitErr) {
+			return commitErr
+		}
+		return depErr
+	}
+	return errors.Join(commitErr, depErr)
 }
 
 func txnRowLockShardIndex(key txnKeyID) uint64 {
@@ -1875,10 +1882,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		unlockTxMu()
 		if depTicket != 0 {
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-				if canceled {
-					return depErr
-				}
-				return errors.Join(err, depErr)
+				return resolveELRWaitError(err, depErr, canceled)
 			}
 		}
 		return err

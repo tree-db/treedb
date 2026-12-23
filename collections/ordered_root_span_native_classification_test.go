@@ -26,7 +26,7 @@ const (
 	collectionRouteFlushBufferedNoIndexLocked                        collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).flushBufferedNoIndexLocked"
 	collectionRouteBufferIndexedInsertPlanLocked                     collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).bufferIndexedInsertPlanLocked"
 	collectionRoutePublishPreparedIndexedFlush                       collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).publishPreparedIndexedFlush"
-	collectionRouteCompactRootOverlaysLocked                         collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).compactRootOverlaysLocked"
+	collectionRouteCompactRootOverlaysPublishLocked                  collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).publishRootOverlayCompactionLocked"
 	collectionRoutePublishUpdateBatchPlanLocked                      collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).publishUpdateBatchPlanLocked"
 	collectionRouteBuildRootDescriptorSystemDeltaIterator            collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).buildRootDescriptorSystemDeltaIterator"
 	collectionRouteBuildOverlayDescriptorSystemDelta                 collectionOrderedRootRouteAnchor = "TreeDB/collections.(*Collection).buildRootOverlayDescriptorSystemDeltaIteratorForMeta"
@@ -64,7 +64,7 @@ var collectionOrderedRootRouteAnchorEvidence = map[collectionOrderedRootRouteAnc
 	collectionRouteFlushBufferedNoIndexLocked:                        (*Collection).flushBufferedNoIndexLocked,
 	collectionRouteBufferIndexedInsertPlanLocked:                     (*Collection).bufferIndexedInsertPlanLocked,
 	collectionRoutePublishPreparedIndexedFlush:                       (*Collection).publishPreparedIndexedFlush,
-	collectionRouteCompactRootOverlaysLocked:                         (*Collection).compactRootOverlaysLocked,
+	collectionRouteCompactRootOverlaysPublishLocked:                  (*Collection).publishRootOverlayCompactionLocked,
 	collectionRoutePublishUpdateBatchPlanLocked:                      (*Collection).publishUpdateBatchPlanLocked,
 	collectionRouteBuildRootDescriptorSystemDeltaIterator:            (*Collection).buildRootDescriptorSystemDeltaIterator,
 	collectionRouteBuildOverlayDescriptorSystemDelta:                 (*Collection).buildRootOverlayDescriptorSystemDeltaIteratorForMeta,
@@ -209,7 +209,7 @@ func collectionOrderedRootRouteClassificationRows() []collectionOrderedRootRoute
 		{
 			ID:               "overlay-compaction-maintenance",
 			PublicAnchors:    []collectionOrderedRootRouteAnchor{collectionRouteCollectionCompactRootOverlays},
-			InternalAnchors:  []collectionOrderedRootRouteAnchor{collectionRouteCompactRootOverlaysLocked, collectionRouteBuildOverlayDescriptorSystemDelta},
+			InternalAnchors:  []collectionOrderedRootRouteAnchor{collectionRouteCompactRootOverlaysPublishLocked, collectionRouteBuildOverlayDescriptorSystemDelta},
 			DBPublishAnchors: []collectionOrderedRootRouteAnchor{collectionRouteDBPublishOrderedRootDeltaGroup},
 			ExpectedOutcome:  collectionOrderedRootOutcomeOverlayCompaction,
 			DownstreamActions: []collectionOrderedRootDownstreamAction{

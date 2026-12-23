@@ -178,6 +178,33 @@ type testSchemaBackfillPublishHook struct {
 	fn func(string)
 }
 
+var testRootOverlayCompactionDuringMaterializeHook struct {
+	mu sync.Mutex
+	fn func() error
+}
+
+func setRootOverlayCompactionDuringMaterializeTestHook(fn func() error) func() {
+	testRootOverlayCompactionDuringMaterializeHook.mu.Lock()
+	prev := testRootOverlayCompactionDuringMaterializeHook.fn
+	testRootOverlayCompactionDuringMaterializeHook.fn = fn
+	testRootOverlayCompactionDuringMaterializeHook.mu.Unlock()
+	return func() {
+		testRootOverlayCompactionDuringMaterializeHook.mu.Lock()
+		testRootOverlayCompactionDuringMaterializeHook.fn = prev
+		testRootOverlayCompactionDuringMaterializeHook.mu.Unlock()
+	}
+}
+
+func runRootOverlayCompactionDuringMaterializeTestHook() error {
+	testRootOverlayCompactionDuringMaterializeHook.mu.Lock()
+	fn := testRootOverlayCompactionDuringMaterializeHook.fn
+	testRootOverlayCompactionDuringMaterializeHook.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 type collectionCatalogLoadFaultStage string
 
 const (
@@ -5948,6 +5975,19 @@ func (c *Collection) CompactRootOverlays(ctx context.Context) (CollectionRootOve
 	return result.stats, err
 }
 
+type rootOverlayCompactionPlan struct {
+	snap           *backenddb.Snapshot
+	catalog        *collectionCatalog
+	baseMeta       CollectionMeta
+	baseCommitSeq  uint64
+	baseSystemRoot uint64
+	rootNames      []string
+	baseRootIDs    map[string]uint64
+	rootOverlays   map[string][]uint64
+	policies       []backenddb.OrderedRootStoragePolicy
+	stats          CollectionRootOverlayCompactionStats
+}
+
 func (c *Collection) compactRootOverlays(ctx context.Context) (collectionRootOverlayCompactionResult, error) {
 	var result collectionRootOverlayCompactionResult
 	if c == nil {
@@ -5962,63 +6002,116 @@ func (c *Collection) compactRootOverlays(ctx context.Context) (collectionRootOve
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+
+	// Phase 1 (locked): flush buffered writes and capture a pinned snapshot,
+	// catalog metadata, and exact overlay descriptor expectations. Keep snap
+	// alive through Phase 2 publish so value-log GC cannot unlink segments
+	// referenced by copied FlagPointer entries.
 	unlockSchema, err := c.lockCollectionSchemaWriteWithContext(ctx)
 	if err != nil {
 		return result, err
 	}
-	defer unlockSchema()
 	unlockMutation, err := c.lockMutationWithContext(ctx)
 	if err != nil {
+		unlockSchema()
 		return result, err
 	}
-	defer unlockMutation.Unlock()
 	if c.writeDomain != nil {
 		c.writeDomain.waitIndexedAsyncFlush()
 	}
-	return c.compactRootOverlaysLocked(ctx)
-}
-
-func (c *Collection) compactRootOverlaysLocked(ctx context.Context) (collectionRootOverlayCompactionResult, error) {
-	var result collectionRootOverlayCompactionResult
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if err := c.flushBufferedWrites(); err != nil {
-		return result, err
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	snap := c.db.AcquireSnapshot()
-	if snap == nil {
-		return result, backenddb.ErrClosed
-	}
-	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	plan, err := c.captureRootOverlayCompactionPlanLocked(ctx)
+	unlockMutation.Unlock()
+	unlockSchema()
 	if err != nil {
 		return result, err
 	}
-	if catalog == nil {
-		return result, errCollectionNotFound
-	}
-	rootNames := catalog.overlayRootNames()
-	if len(rootNames) == 0 {
+	if plan == nil {
 		return result, nil
 	}
-	baseRootIDs := make(map[string]uint64, len(rootNames))
-	rootOverlays := make(map[string][]uint64, len(rootNames))
-	ordered := make([]backenddb.OrderedRootDeltaPublishInput, 0, len(rootNames))
-	cleanupIters := func() {
-		for i := range ordered {
-			if ordered[i].Iter != nil {
-				_ = ordered[i].Iter.Close()
-			}
-		}
+	defer func() { _ = plan.snap.Close() }()
+	result.stats = plan.stats
+
+	// Unlocked phase: materialize merged root stacks into frozen memtables
+	// using pointer projection (zero value-log reads/decompression for
+	// FlagPointer entries) and pre-pointerize any oversized inline values so
+	// concurrent readers and writers are never blocked behind schemaMu.
+	if err := runRootOverlayCompactionDuringMaterializeTestHook(); err != nil {
+		return result, err
 	}
-	for _, rootName := range rootNames {
+	tables, err := materializeRootOverlayCompactionTables(ctx, plan)
+	if err != nil {
+		return result, err
+	}
+	defer resetCollectionTables(tables)
+	publishTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, plan.baseMeta, plan.rootNames, tables)
+	if err != nil {
+		return result, err
+	}
+	defer cleanupPointerized()
+
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+
+	// Phase 2 (locked, canonical order schemaMu -> mutationMu): validate exact
+	// descriptors in preflight and atomically publish folded base roots while
+	// clearing overlay descriptors.
+	unlockSchema2, err := c.lockCollectionSchemaWriteWithContext(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer unlockSchema2()
+	unlockMutation2, err := c.lockMutationWithContext(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer unlockMutation2.Unlock()
+	return c.publishRootOverlayCompactionLocked(ctx, plan, publishTables)
+}
+
+func (c *Collection) captureRootOverlayCompactionPlanLocked(ctx context.Context) (*rootOverlayCompactionPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, backenddb.ErrClosed
+	}
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil {
+		_ = snap.Close()
+		return nil, err
+	}
+	if catalog == nil {
+		_ = snap.Close()
+		return nil, errCollectionNotFound
+	}
+	rawRootNames := catalog.overlayRootNames()
+	if len(rawRootNames) == 0 {
+		_ = snap.Close()
+		return nil, nil
+	}
+	plan := &rootOverlayCompactionPlan{
+		snap:           snap,
+		catalog:        catalog,
+		baseMeta:       catalog.meta,
+		baseCommitSeq:  snapshotCommitSeq(snap),
+		baseSystemRoot: snapshotSystemRoot(snap),
+		rootNames:      make([]string, 0, len(rawRootNames)),
+		baseRootIDs:    make(map[string]uint64, len(rawRootNames)),
+		rootOverlays:   make(map[string][]uint64, len(rawRootNames)),
+		policies:       make([]backenddb.OrderedRootStoragePolicy, 0, len(rawRootNames)),
+	}
+	for _, rootName := range rawRootNames {
 		if err := ctx.Err(); err != nil {
-			cleanupIters()
-			return result, err
+			_ = snap.Close()
+			return nil, err
 		}
 		overlays := append([]uint64(nil), catalog.overlayRootIDs(rootName)...)
 		if len(overlays) == 0 {
@@ -6026,46 +6119,142 @@ func (c *Collection) compactRootOverlaysLocked(ctx context.Context) (collectionR
 		}
 		policy, err := collectionRootStoragePolicyForDB(c.db, catalog.meta, rootName)
 		if err != nil {
-			cleanupIters()
-			return result, err
+			_ = snap.Close()
+			return nil, err
 		}
-		it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, false)
+		plan.rootNames = append(plan.rootNames, rootName)
+		plan.baseRootIDs[rootName] = catalog.rootID(rootName)
+		plan.rootOverlays[rootName] = overlays
+		plan.policies = append(plan.policies, policy)
+		plan.stats.Roots++
+		plan.stats.OverlayRoots += len(overlays)
+	}
+	if len(plan.rootNames) == 0 {
+		_ = snap.Close()
+		return nil, nil
+	}
+	return plan, nil
+}
+
+func materializeRootOverlayCompactionTables(ctx context.Context, plan *rootOverlayCompactionPlan) ([]memtable.Table, error) {
+	tables := make([]memtable.Table, 0, len(plan.rootNames))
+	for _, rootName := range plan.rootNames {
+		if err := ctx.Err(); err != nil {
+			resetCollectionTables(tables)
+			return nil, err
+		}
+		it, err := collectionIteratorAtCatalogRootWithModeAndInspectionError(
+			plan.snap,
+			plan.catalog,
+			rootName,
+			nil,
+			nil,
+			false,
+			backenddb.IteratorModePointerProjection,
+			0,
+			nil,
+			ctx.Err,
+		)
 		if err != nil {
-			cleanupIters()
-			return result, err
+			resetCollectionTables(tables)
+			return nil, err
 		}
-		if it == nil {
+		table := newCollectionRunTable(0)
+		if it != nil {
+			step := 0
+			for it.Valid() {
+				step++
+				if step&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						_ = it.Close()
+						resetCollectionTables(tables)
+						return nil, err
+					}
+				}
+				keyCopy := append([]byte(nil), it.UnsafeKey()...)
+				val, ptr, flags, rev := iterator.UnsafeEntryWithRevision(it)
+				if err := it.Error(); err != nil {
+					_ = it.Close()
+					resetCollectionTables(tables)
+					return nil, err
+				}
+				if flags&node.FlagPointer != 0 {
+					setCollectionRunEntryStealWithRevision(table, keyCopy, nil, ptr, flags, rev)
+				} else {
+					var valCopy []byte
+					if len(val) > 0 {
+						valCopy = append([]byte(nil), val...)
+					}
+					setCollectionRunEntryStealWithRevision(table, keyCopy, valCopy, ptr, flags, rev)
+				}
+				it.Next()
+			}
+			iterErr := it.Error()
+			_ = it.Close()
+			if iterErr != nil {
+				resetCollectionTables(tables)
+				return nil, iterErr
+			}
+		}
+		table.Freeze()
+		tables = append(tables, table)
+	}
+	return tables, nil
+}
+
+func (c *Collection) publishRootOverlayCompactionLocked(ctx context.Context, plan *rootOverlayCompactionPlan, publishTables []memtable.Table) (collectionRootOverlayCompactionResult, error) {
+	result := collectionRootOverlayCompactionResult{stats: plan.stats}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	ordered := make([]backenddb.OrderedRootDeltaPublishInput, 0, len(plan.rootNames))
+	cleanupIters := func() {
+		for i := range ordered {
+			if ordered[i].Iter != nil {
+				_ = ordered[i].Iter.Close()
+			}
+		}
+	}
+	defer cleanupIters()
+	for i, rootName := range plan.rootNames {
+		var it iterator.UnsafeIterator
+		if publishTables[i] != nil && publishTables[i].Len() > 0 {
+			it = publishTables[i].NewIterator(nil, nil)
+		} else {
 			it = &systemTargetIterator{}
 		}
-		baseRootIDs[rootName] = catalog.rootID(rootName)
-		rootOverlays[rootName] = overlays
+		_ = rootName
 		ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
 			BaseRoot:      0,
 			Iter:          it,
-			StoragePolicy: policy,
+			StoragePolicy: plan.policies[i],
 		})
-		result.stats.Roots++
-		result.stats.OverlayRoots += len(overlays)
 	}
-	if len(ordered) == 0 {
-		return result, nil
+	preflight := func() error {
+		return c.validateRootOverlayDescriptorSystemDeltaForMeta(plan.baseMeta, plan.baseCommitSeq, plan.baseSystemRoot, plan.rootNames, plan.baseRootIDs, plan.rootOverlays)
 	}
-	baseSystemRoot := snapshotSystemRoot(snap)
-	baseCommitSeq := snapshotCommitSeq(snap)
-	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		return c.buildRootOverlayCompactionSystemDeltaIteratorForMeta(catalog.meta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootOverlays, rootIDs)
+	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return c.buildRootOverlayCompactionSystemDeltaIteratorForMeta(plan.baseMeta, plan.baseCommitSeq, plan.baseSystemRoot, plan.rootNames, plan.baseRootIDs, plan.rootOverlays, rootIDs)
 	})
-	cleanupIters()
 	if err != nil {
 		return result, err
 	}
-	if len(rootIDs) != len(rootNames) {
-		return result, unexpectedOrderedRootCountError(catalog.meta.Name, len(rootNames), len(rootIDs))
+	if len(rootIDs) != len(plan.rootNames) {
+		return result, unexpectedOrderedRootCountError(plan.baseMeta.Name, len(plan.rootNames), len(rootIDs))
 	}
-	nextCatalog := cloneCatalogWithRootUpdates(catalog, catalog.meta, rootNames, rootIDs)
-	c.setMeta(catalog.meta)
-	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
-	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+	// Only populate the system-root caches from a snapshot verified to match
+	// newSystemRoot so a concurrent unrelated collection root commit cannot
+	// cache a stale catalog under newSystemRoot.
+	if postSnap := c.db.AcquireSnapshot(); postSnap != nil {
+		if snapshotSystemRoot(postSnap) == newSystemRoot {
+			if freshCatalog, freshErr := loadCollectionCatalog(postSnap, plan.baseMeta.Name); freshErr == nil && freshCatalog != nil {
+				c.setMeta(freshCatalog.meta)
+				c.rememberCatalogAtSystemRoot(newSystemRoot, freshCatalog)
+				c.noteWriteDomainCatalog(newSystemRoot, freshCatalog)
+			}
+		}
+		_ = postSnap.Close()
+	}
 	result.rootIDs = appendCollectionCompactStorageProtectedRootIDs(result.rootIDs, rootIDs)
 	result.systemRootID = newSystemRoot
 	return result, nil
@@ -31935,6 +32124,10 @@ func collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap *backenddb.Snapsh
 // The optional inspection error checks cancellation during physical merge
 // work, including superseded rows and tombstones that never reach a callback.
 func collectionIteratorAtCatalogRootWithInspectionError(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, start, end []byte, includeDeleted bool, maxInspected int, onInspected func(int), inspectionError func() error) (iterator.UnsafeIterator, error) {
+	return collectionIteratorAtCatalogRootWithModeAndInspectionError(snap, catalog, rootName, start, end, includeDeleted, 0, maxInspected, onInspected, inspectionError)
+}
+
+func collectionIteratorAtCatalogRootWithModeAndInspectionError(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, start, end []byte, includeDeleted bool, mode backenddb.IteratorMode, maxInspected int, onInspected func(int), inspectionError func() error) (iterator.UnsafeIterator, error) {
 	if catalog != nil && catalog.nativeText != nil {
 		return catalog.nativeText.iterator(rootName, start, end, includeDeleted, maxInspected, onInspected, inspectionError)
 	}
@@ -31951,7 +32144,7 @@ func collectionIteratorAtCatalogRootWithInspectionError(snap *backenddb.Snapshot
 		if rootID == 0 {
 			return nil, nil
 		}
-		it, err := snap.IteratorAtRootWithOptions(rootID, start, end, backenddb.IteratorOptions{IncludeTombstones: includeDeleted})
+		it, err := snap.IteratorAtRootWithOptions(rootID, start, end, backenddb.IteratorOptions{IncludeTombstones: includeDeleted, Mode: mode})
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			return nil, nil
 		}
@@ -31980,7 +32173,7 @@ func collectionIteratorAtCatalogRootWithInspectionError(snap *backenddb.Snapshot
 		if rootID == 0 {
 			continue
 		}
-		it, err := snap.IteratorAtRootWithOptions(rootID, start, end, backenddb.IteratorOptions{IncludeTombstones: true})
+		it, err := snap.IteratorAtRootWithOptions(rootID, start, end, backenddb.IteratorOptions{IncludeTombstones: true, Mode: mode})
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			continue
 		}

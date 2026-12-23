@@ -8614,6 +8614,9 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 	var nextIdx atomic.Int64
 	var totalBytes atomic.Int64
 	var totalInMemBytes atomic.Int64
+	for b := 0; b < bucketCount; b++ {
+		totalInMemBytes.Add(buckets[b].capacityBytes())
+	}
 	var errMu sync.Mutex
 	var firstErr error
 	workCtx, cancel := context.WithCancel(ctx)
@@ -8663,6 +8666,32 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 			var partBuf globalSortTypedPartBuffer
 			defer partBuf.resetRefs()
 			var partIDs globalSortPartIDs
+			var livePartBytes int64
+			releasePartBytes := func() {
+				if livePartBytes != 0 {
+					totalInMemBytes.Add(-livePartBytes)
+					livePartBytes = 0
+				}
+			}
+			defer releasePartBytes()
+			reconcilePartBytes := func(target int64) bool {
+				delta := target - livePartBytes
+				livePartBytes = target
+				if delta == 0 {
+					return true
+				}
+				if delta > 0 {
+					// Revert livePartBytes tracking if atomic reservation fails so
+					// deferred releasePartBytes subtracts only what was actually held.
+					if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, delta) {
+						livePartBytes -= delta
+						return false
+					}
+					return true
+				}
+				totalInMemBytes.Add(delta)
+				return true
+			}
 			perBucketRefs := make([][]spillRowRef, bucketCount)
 			keyBuf := make([]globalSortKeyAtom, len(sortColIdxInTyped))
 			var col0StrLookup globalSortPartCol0StringLookup
@@ -8685,6 +8714,25 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					continue
 				}
 				ref := assetRef.Ref
+
+				// Pre-reserve staging capacity before physicalID decode and typed part load;
+				// reconciled against exact backing capacities after decode.
+				var typedRefLen int64
+				if tref, ok := typedRefsByGen[ref.Generation]; ok && tref.Ref.Length > 0 {
+					typedRefLen = tref.Ref.Length
+				}
+				var physRefLen int64
+				if ref.Length > 0 {
+					physRefLen = ref.Length
+				}
+				prePartBytes := physRefLen*2 + typedRefLen*2
+				if prePartBytes < 0 {
+					prePartBytes = math.MaxInt64
+				}
+				if !reconcilePartBytes(prePartBytes) {
+					setErr(errGlobalSortInMemBudgetExceeded)
+					return
+				}
 
 				partIDs.reset()
 				var rowAssetVals [][]columnDeclaredValue
@@ -8784,42 +8832,17 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					continue
 				}
 
-				var livePartBytes int64
-				releasePartBytes := func() {
-					if livePartBytes != 0 {
-						totalInMemBytes.Add(-livePartBytes)
-						livePartBytes = 0
-					}
-				}
-				var typedRefLen int64
-				if tref, ok := typedRefsByGen[ref.Generation]; ok && tref.Ref.Length > 0 {
-					typedRefLen = tref.Ref.Length
-				}
-				prePartBytes := typedRefLen*2 + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
-				if prePartBytes < 0 {
-					prePartBytes = math.MaxInt64
-				}
-				if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, prePartBytes) {
-					setErr(errGlobalSortInMemBudgetExceeded)
-					return
-				}
-				livePartBytes = prePartBytes
 				if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
-					releasePartBytes()
 					setErr(err)
 					return
 				}
 				actualPartBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + int64(cap(partIDs.arena)) + int64(cap(partIDs.offsets))*4
-				deltaPartBytes := actualPartBytes - livePartBytes
-				livePartBytes = actualPartBytes
-				if cur := totalInMemBytes.Add(deltaPartBytes); inMemBudget > 0 && cur > inMemBudget {
-					releasePartBytes()
+				if !reconcilePartBytes(actualPartBytes) {
 					partBuf.resetRefs()
 					setErr(errGlobalSortInMemBudgetExceeded)
 					return
 				}
 				if rowCount > partBuf.rows {
-					releasePartBytes()
 					partBuf.resetRefs()
 					setErr(fmt.Errorf("collections: global sort-merge row_count=%d > typed_column_part rows=%d", rowCount, partBuf.rows))
 					return
@@ -8887,18 +8910,16 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 						continue
 					}
 					reserveBytes := estimateGlobalSortRefsReserveBytes(state.cfg.Columns, &partIDs, rowAssetVals, colRoutes, &partBuf, refs)
-					if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, reserveBytes) {
-						releasePartBytes()
-						partBuf.resetRefs()
-						setErr(errGlobalSortInMemBudgetExceeded)
-						return
-					}
 					bucketMu[b].Lock()
 					if workCtx.Err() != nil {
 						bucketMu[b].Unlock()
-						totalInMemBytes.Add(-reserveBytes)
-						releasePartBytes()
 						partBuf.resetRefs()
+						return
+					}
+					if !reserveGlobalSortInMemBytes(&totalInMemBytes, inMemBudget, reserveBytes) {
+						bucketMu[b].Unlock()
+						partBuf.resetRefs()
+						setErr(errGlobalSortInMemBudgetExceeded)
 						return
 					}
 					bkt := buckets[b]
@@ -8909,19 +8930,16 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 					bucketMu[b].Unlock()
 					cur := totalInMemBytes.Add((newBytes - prevBytes) - reserveBytes)
 					if appendErr != nil {
-						releasePartBytes()
 						partBuf.resetRefs()
 						setErr(appendErr)
 						return
 					}
 					if inMemBudget > 0 && cur > inMemBudget {
-						releasePartBytes()
 						partBuf.resetRefs()
 						setErr(errGlobalSortInMemBudgetExceeded)
 						return
 					}
 				}
-				releasePartBytes()
 				partBuf.resetRefs()
 			}
 		}()
@@ -9039,7 +9057,38 @@ func estimateGlobalSortRefsReserveBytes(
 		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
 			total += n
 		case ColumnStoreValueString:
-			total += n * 20 // 4B code + conservative 16B dict/slot allowance, reconciled after append
+			// Per-row conservative overhead: codes (4B) + strDict offsets (4B) + hashes (8B) + slots (4B) + flags (1B), rounded up.
+			total += n * 24
+			if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+				tc := &partBuf.columns[route.srcIdx]
+				if len(tc.dictByCode) > 0 && (tc.kind == gsPartColString || (tc.kind == gsPartColNullableScalar && tc.scalarType == typedColumnCompactScalarString)) {
+					dictLen := len(tc.dictByCode)
+					srcDict := tc.dictByCode
+					srcVals := tc.i64
+					srcNulls := tc.nulls
+					srcDefaults := tc.defaults
+					nullable := tc.kind == gsPartColNullableScalar
+					for _, ref := range refs {
+						pr := ref.partRow
+						if nullable && (srcNulls[pr] || srcDefaults[pr]) {
+							continue
+						}
+						if sc := srcVals[pr]; uint64(sc) < uint64(dictLen) {
+							total += int64(len(srcDict[sc]))
+						}
+					}
+				} else if len(tc.fallbackVals) > 0 {
+					for _, ref := range refs {
+						if int(ref.partRow) < len(tc.fallbackVals) {
+							total += int64(len(tc.fallbackVals[ref.partRow].String))
+						}
+					}
+				}
+			} else if !route.isTyped && len(rowAssetVals) > 0 {
+				for _, ref := range refs {
+					total += int64(len(rowAssetVals[ref.physRow][route.srcIdx].String))
+				}
+			}
 		default:
 			if !route.isTyped && len(rowAssetVals) > 0 {
 				for _, ref := range refs {

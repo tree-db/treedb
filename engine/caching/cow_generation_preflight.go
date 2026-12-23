@@ -74,9 +74,10 @@ func (b *Batch) cowBuildGenerationPreflight(valueLogEnabled bool, eligibleIdxs [
 		pf.journalArena, pf.journalArenaErr = b.cowJournalArenaCharge()
 	}
 	if len(b.entries) != 0 || b.cowState.native == nil {
-		if valueLogEnabled && (!useEligibleIdxs || len(eligibleIdxs) > 0) {
-			pf.allowPointers = b.db.allowValueLogPointers()
-		}
+		// Predict pointers from batch-local eligibility only. allowValueLogPointers()
+		// reads non-atomic lane paths when a hard cap is configured and is checked
+		// strictly inside writerMu in cowGenerationRolloverWithPreflight.
+		pf.allowPointers = valueLogEnabled && (!useEligibleIdxs || len(eligibleIdxs) > 0)
 		pf.groups, pf.n, pf.pointers = b.cowPopulatePredictionGroups(pf.allowPointers, eligibleIdxs, useEligibleIdxs)
 	}
 	return pf

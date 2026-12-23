@@ -300,11 +300,11 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 	}
 	if len(conflicts) > 0 {
 		waitCh = entry.waitCh
-		s.mu.Unlock()
 		t.waitMu.Lock()
 		if t.detectDeadlockLocked(tx, conflicts) {
 			delete(t.waiting, tx)
 			t.waitMu.Unlock()
+			s.mu.Unlock()
 			return false, nil, true
 		}
 		if t.waiting == nil {
@@ -312,6 +312,7 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 		}
 		t.waiting[tx] = txnRowLockWaiter{key: key, mode: mode, holders: conflicts}
 		t.waitMu.Unlock()
+		s.mu.Unlock()
 		return false, waitCh, false
 	}
 	if prev, ok := entry.holders[tx]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
@@ -479,7 +480,8 @@ type txnStagedWrite struct {
 	docID         []byte
 	document      []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
 	priorDocument []byte
-	noopRebase    bool // statement-time rebase returned changed=false; retained for commit validation
+	rebaseInput   []byte // first rebase callback's actual input bytes (preserved across RefreshSnapshot & chaining)
+	noopRebase    bool   // statement-time rebase net effect equals rebaseInput; retained for commit validation
 }
 
 func cloneTxnDocumentBytes(doc []byte) []byte {
@@ -1392,10 +1394,18 @@ func (tx *Transaction) StageReadCommittedRebase(
 			return true, false, err
 		}
 	}
-	w := txnStagedWrite{op: txnOpPut, changeOp: ChangeOpUpdate, docID: ownedID, priorDocument: priorDoc}
+	w := txnStagedWrite{op: txnOpPut, changeOp: ChangeOpUpdate, docID: ownedID, priorDocument: priorDoc, rebaseInput: priorDoc}
+	if chg {
+		w.document = cloneTxnDocumentBytes(newDoc)
+	} else {
+		w.document = priorDoc
+	}
 	nextRebase := rebase
 	if chainRebase {
-		w.noopRebase = prevWrite.noopRebase && !chg
+		if prevWrite.rebaseInput != nil {
+			w.rebaseInput = prevWrite.rebaseInput
+		}
+		w.noopRebase = bytes.Equal(w.document, w.rebaseInput)
 		if len(prevWrite.priorDocument) > 0 {
 			w.priorDocument = prevWrite.priorDocument
 		}
@@ -1422,11 +1432,6 @@ func (tx *Transaction) StageReadCommittedRebase(
 		}
 	} else {
 		w.noopRebase = !chg
-	}
-	if chg {
-		w.document = cloneTxnDocumentBytes(newDoc)
-	} else {
-		w.document = priorDoc
 	}
 	if st.writes == nil {
 		st.writes = make(map[string]txnStagedWrite, 4)
@@ -2045,8 +2050,7 @@ func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKe
 	if keepOldDoc {
 		out.oldDoc = cloneTxnDocumentBytes(liveDoc)
 	}
-	if st.snapExisted[docKey] && bytes.Equal(st.snapDocCache[docKey], liveDoc) {
-		w := st.writes[docKey]
+	if w := st.writes[docKey]; w.rebaseInput != nil && bytes.Equal(w.rebaseInput, liveDoc) {
 		out.doc = w.document
 		out.changed = !w.noopRebase
 		return out, true, nil
@@ -2507,7 +2511,14 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	hasRebases := tx.hasRebasesLocked()
 	if hasRebases {
 		if err := tx.acquireRebaseLocksForCommitLocked(ctx); err != nil {
+			depTicket := tx.elrDepTicket
 			_ = tx.closeLocked(false)
+			if errors.Is(err, ErrTxnConflict) && depTicket != 0 {
+				unlockTxMu()
+				if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+					return resolveELRWaitError(err, depErr, canceled)
+				}
+			}
 			return err
 		}
 		if m.isClosing() {
@@ -3329,11 +3340,11 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 			snapExists := st.snapExisted[k]
 			switch w.op {
 			case txnOpPut:
-				if !snapExists {
+				if _, isRebase := st.rebases[k]; isRebase {
+					b.rebaseKeys = append(b.rebaseKeys, k)
+				} else if !snapExists {
 					b.insertIDs = append(b.insertIDs, w.docID)
 					b.insertDocs = append(b.insertDocs, w.document)
-				} else if _, isRebase := st.rebases[k]; isRebase {
-					b.rebaseKeys = append(b.rebaseKeys, k)
 				} else {
 					replacement := w.document
 					b.updates = append(b.updates, UpdateBatchItem{
@@ -4578,6 +4589,7 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 		}
 		for _, k := range keys {
 			w := st.writes[k]
+			existed := st.snapExisted[k]
 			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
 				if !out.changed {
 					continue
@@ -4586,10 +4598,10 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 				if len(out.oldDoc) > 0 {
 					w.priorDocument = out.oldDoc
 				}
+				existed = true
 			} else if w.noopRebase {
 				continue
 			}
-			existed := st.snapExisted[k]
 			switch w.op {
 			case txnOpPut:
 				op := ChangeOpInsert

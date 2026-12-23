@@ -1399,6 +1399,168 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 			t.Fatalf("getTxnRebaseCounters re-inserted closed manager into sync.Map")
 		}
 	})
+
+	t.Run("refresh_snapshot_aba_uses_rebase_input", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 1)
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{
+			Isolation:    IsolationReadCommitted,
+			TrackReadSet: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Capture snapDocCache["1"] = 1.
+		if _, err := tx1.Get("accounts", []byte("1")); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		// Intervening tx2 updates 1 -> 2.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":2}`)); err != nil {
+			_ = tx1.Abort()
+			_ = tx2.Abort()
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		// RefreshSnapshot advances the view to 2 while TrackReadSet retains snapDocCache=1.
+		if err := tx1.RefreshSnapshot(); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		// Rebase input is 2, optimistic output is 3.
+		if _, _, err := tx1.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		// Intervening tx3 returns row 2 -> 1 (matching stale snapDocCache, NOT rebaseInput!).
+		tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx3.Replace("accounts", []byte("1"), []byte(`{"balance":1}`)); err != nil {
+			_ = tx1.Abort()
+			_ = tx3.Abort()
+			t.Fatal(err)
+		}
+		if err := tx3.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("tx1 commit failed: %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 2 {
+			t.Fatalf("balance = %d, want 2 (rebased onto live 1, not fast-pathed 3)", got)
+		}
+		if stats := mgr.ReadCommittedRebaseStats(); stats.RebasedAtCommit != 1 || stats.FastPathUnchanged != 0 {
+			t.Fatalf("unexpected stats: %+v, want RebasedAtCommit=1 FastPathUnchanged=0", stats)
+		}
+	})
+
+	t.Run("cancelling_chain_fast_path_is_noop", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		cs, err := mgr.Watch(ctx, WatchOptions{Collection: "accounts", FullDocument: "updateLookup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cs.Close() }()
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(-10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("cancelling chain commit failed: %v", err)
+		}
+		if got := mustGetRebaseBalance(t, col, "1"); got != 100 {
+			t.Fatalf("balance = %d, want 100", got)
+		}
+		if stats := mgr.ReadCommittedRebaseStats(); stats.FastPathUnchanged != 1 || stats.RebasedAtCommit != 0 {
+			t.Fatalf("unexpected stats: %+v, want FastPathUnchanged=1 RebasedAtCommit=0", stats)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if extra, err := cs.Next(waitCtx); err == nil {
+			t.Fatalf("expected no change event for cancelling +10/-10 fast-path noop, got %+v", extra)
+		}
+	})
+
+	t.Run("change_stream_rebase_after_track_read_set_missing_emits_update", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+
+		cs, err := mgr.Watch(ctx, WatchOptions{Collection: "accounts", FullDocument: "updateLookup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cs.Close() }()
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{
+			Isolation:    IsolationReadCommitted,
+			TrackReadSet: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Record "x" as missing (snapExisted["x"] = false).
+		if raw, err := tx1.Get("accounts", []byte("x")); err != nil || raw != nil {
+			_ = tx1.Abort()
+			t.Fatalf("expected missing key x, got raw=%q err=%v", raw, err)
+		}
+
+		// Intervening insert creates "x" at 100.
+		elrMustSeedBalance(t, mgr, "accounts", "x", 100)
+		insEv := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+		if insEv.OperationType != ChangeOpInsert || string(insEv.DocumentID) != "x" {
+			t.Fatalf("expected insert event for x, got %+v", insEv)
+		}
+
+		if err := tx1.RefreshSnapshot(); err != nil {
+			_ = tx1.Abort()
+			t.Fatal(err)
+		}
+		if matched, chg, err := tx1.StageReadCommittedRebase("accounts", []byte("x"), rebaseAddDelta(25, 0, errCheck)); err != nil || !matched || !chg {
+			_ = tx1.Abort()
+			t.Fatalf("stage rebase x: matched=%v chg=%v err=%v", matched, chg, err)
+		}
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("tx1 commit failed: %v", err)
+		}
+
+		ev := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+		if ev.OperationType != ChangeOpUpdate {
+			t.Fatalf("event op = %v, want ChangeOpUpdate (not ChangeOpInsert)", ev.OperationType)
+		}
+		if string(ev.DocumentID) != "x" || decodeRebaseBalance(t, ev.FullDocument) != 125 || decodeRebaseBalance(t, ev.PriorDocument) != 100 {
+			t.Fatalf("unexpected event: id=%q full=%q prior=%q, want x/125/100", ev.DocumentID, ev.FullDocument, ev.PriorDocument)
+		}
+	})
 }
 
 func BenchmarkTxnReadCommittedHotKeyRebaseVsPessimisticLock(b *testing.B) {

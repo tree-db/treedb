@@ -326,13 +326,23 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	if err := ctx.Err(); err != nil {
 		return ColumnMetadataAggResult{}, err
 	}
+	var (
+		rlsTenantFilter bool
+		rlsTenantCol    string
+		rlsTenantVal    string
+	)
 	if c.RLSEnabled() {
-		_, _, bypass, err := c.ResolveRLSPrincipal(ctx)
+		rlsRes, err := c.ResolveRLSRead(ctx)
 		if err != nil {
 			return ColumnMetadataAggResult{}, err
 		}
-		if !bypass {
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+		if !rlsRes.Bypass {
+			if rlsRes.RowCheckRequired || len(rlsRes.Predicates) != 1 || rlsRes.Predicates[0].IsInt64 || rlsRes.Predicates[0].Op != RLSPredicateEq {
+				return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+			}
+			rlsTenantFilter = true
+			rlsTenantCol = rlsRes.Predicates[0].Field
+			rlsTenantVal = rlsRes.Predicates[0].StrVal
 		}
 	}
 
@@ -420,6 +430,25 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			continue
 		}
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: column %q (type=%s) unsupported for metadata aggregate op %d", ErrColumnQueryPlanUnsupported, sp.Column, f.ValueType, sp.Op)
+	}
+
+	rlsTenantStringIdx := -1
+	if rlsTenantFilter {
+		tf, ok := fieldByName[rlsTenantCol]
+		if !ok || tf.Nullable || tf.ValueType != ColumnStoreValueString || !tf.Dictionary {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+		}
+		name := tf.Name
+		if name == "" {
+			name = tf.Path
+		}
+		idx, seen := stringColsIdx[name]
+		if !seen {
+			idx = len(stringCols)
+			stringColsIdx[name] = idx
+			stringCols = append(stringCols, name)
+		}
+		rlsTenantStringIdx = idx
 	}
 
 	refsByGeneration, err := typedColumnPhysicalQueryRefsByGeneration(view)
@@ -762,6 +791,26 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					}
 					rowCount = image.Rows
 					haveRowCount = true
+				}
+			}
+
+			if rlsTenantFilter {
+				if rowCount == 0 {
+					continue
+				}
+				sv := partStrVals[rlsTenantStringIdx]
+				if !sv.found || !sv.hasValue {
+					setErr(fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported))
+					return
+				}
+				if sv.maxStr < rlsTenantVal || sv.minStr > rlsTenantVal {
+					// Disjoint part: provably zero rows visible to this tenant.
+					continue
+				}
+				if sv.minStr != rlsTenantVal || sv.maxStr != rlsTenantVal {
+					// Mixed part spanning multiple tenants: fail closed so caller scans rows/columns.
+					setErr(fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported))
+					return
 				}
 			}
 

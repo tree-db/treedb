@@ -1,0 +1,114 @@
+package collections
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_pure_meta", `, "options": {
+		"column_sidecars": {
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+
+	// Flush separate pure-tenant parts for t1 and t2.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("a2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","amount":10}`),
+			[]byte(`{"tenant_id":"t1","amount":25}`),
+		},
+	); err != nil {
+		t.Fatalf("insert t1: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush t1: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("b1"), []byte("b2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t2","amount":500}`),
+			[]byte(`{"tenant_id":"t2","amount":700}`),
+		},
+	); err != nil {
+		t.Fatalf("insert t2: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush t2: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	ctxT3 := WithPrincipal(context.Background(), Principal{TenantID: "t3"})
+
+	res, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1 pure parts): %v", err)
+	}
+	if res.Values[0].Int64 != 2 || res.Values[1].Int64 != 35 {
+		t.Fatalf("t1 pure-part metadata got cnt=%d sum=%d, want 2/35", res.Values[0].Int64, res.Values[1].Int64)
+	}
+	if res.PartsScanned != 1 {
+		t.Fatalf("t1 PartsScanned=%d, want 1 (disjoint t2 part must be skipped)", res.PartsScanned)
+	}
+
+	// Disjoint tenant t3 sees zero rows and scans zero parts!
+	res3, err := col.QueryColumnMetadataAggregates(ctxT3, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t3): %v", err)
+	}
+	if res3.Values[0].Int64 != 0 || res3.PartsScanned != 0 {
+		t.Fatalf("t3 got cnt=%d parts=%d, want 0/0", res3.Values[0].Int64, res3.PartsScanned)
+	}
+
+	// Now flush a mixed part containing both t1 and t2: must fail closed!
+	ctxAdmin := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	if _, err := col.InsertBatchContext(
+		ctxAdmin,
+		[][]byte{[]byte("m1"), []byte("m2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","amount":1}`),
+			[]byte(`{"tenant_id":"t2","amount":2}`),
+		},
+	); err != nil {
+		t.Fatalf("insert mixed: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush mixed: %v", err)
+	}
+	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("mixed part err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}
+
+func TestRLS_CoveringIndexCountDocuments(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_cov_cnt", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}]`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2"), []byte("3")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","val":1}`),
+			[]byte(`{"tenant_id":"t1","val":2}`),
+			[]byte(`{"tenant_id":"t2","val":3}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	res, err := col.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(t1): %v", err)
+	}
+	if res.Count != 2 || !res.Covering || res.PrimaryDocsRead != 0 {
+		t.Fatalf("CountDocuments(t1) got=%+v, want count=2 covering=true primary_docs_read=0", res)
+	}
+}

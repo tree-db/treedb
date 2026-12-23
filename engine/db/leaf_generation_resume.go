@@ -290,6 +290,10 @@ func (s *leafGenerationResumeSession) loadGC(idx *indexGen, pageID uint64) ([]ui
 }
 
 func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, depth int, rawIDs []uint32) bool {
+	return s.storeGCIfEpoch(idx, pageID, depth, rawIDs, false, 0)
+}
+
+func (s *leafGenerationResumeSession) storeGCIfEpoch(idx *indexGen, pageID uint64, depth int, rawIDs []uint32, checkEpoch bool, wantEpoch uint64) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -302,7 +306,7 @@ func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, dept
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) {
 		return false
 	}
 	if s.gc == nil {
@@ -333,11 +337,15 @@ func (s *leafGenerationResumeSession) storeGC(idx *indexGen, pageID uint64, dept
 }
 
 func (s *leafGenerationResumeSession) loadPlan(idx *indexGen, pageID uint64) (leafGenerationSubtreeStats, bool) {
+	return s.loadPlanForRev(idx, pageID, false, 0)
+}
+
+func (s *leafGenerationResumeSession) loadPlanForRev(idx *indexGen, pageID uint64, checkRev bool, wantRev uint64) (leafGenerationSubtreeStats, bool) {
 	if s == nil || idx == nil || !s.hasEntries.Load() {
 		return nil, false
 	}
 	s.mu.Lock()
-	if s.idx != idx {
+	if s.idx != idx || (checkRev && s.planManifestRev != wantRev) {
 		s.mu.Unlock()
 		return nil, false
 	}
@@ -380,6 +388,10 @@ func canonicalizeResumePlanItems(totals leafGenerationSubtreeStats) []leafGenera
 }
 
 func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats) bool {
+	return s.storePlanIfEpochAndRev(idx, pageID, depth, totals, false, 0, false, 0)
+}
+
+func (s *leafGenerationResumeSession) storePlanIfEpochAndRev(idx *indexGen, pageID uint64, depth int, totals leafGenerationSubtreeStats, checkEpoch bool, wantEpoch uint64, checkRev bool, wantRev uint64) bool {
 	if s == nil || idx == nil || depth < 0 || depth > maxLeafGenerationResumeDepth {
 		return false
 	}
@@ -392,7 +404,7 @@ func (s *leafGenerationResumeSession) storePlan(idx *indexGen, pageID uint64, de
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.idx != idx {
+	if s.idx != idx || (checkEpoch && s.reuseEpoch.Load() != wantEpoch) || (checkRev && s.planManifestRev != wantRev) {
 		return false
 	}
 	if s.plan == nil {

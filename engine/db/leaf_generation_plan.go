@@ -1720,10 +1720,12 @@ func (db *DB) scanLeafGenerationLiveStatsWithOptions(ctx context.Context, snap *
 	if db.indexOuterLeavesInValueLog && snap.idx != nil {
 		session = db.leafGenerationResumeSession()
 		if session != nil && session.prepareForIndexGen(db, snap.idx, snap.idx.pager.VerifyOnRead()) {
+			var manifestRev uint64
 			if snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
-				session.syncPlanManifestRevision(snap.state.LeafGenerations.sourceManifest.ManifestRevision)
+				manifestRev = snap.state.LeafGenerations.sourceManifest.ManifestRevision
 			}
-			if opts.scanPageBudget > 0 || session.hasPlanResume(snap.idx) {
+			session.syncPlanManifestRevision(manifestRev)
+			if opts.scanPageBudget > 0 {
 				disableStreamDirect = true
 			}
 		} else {

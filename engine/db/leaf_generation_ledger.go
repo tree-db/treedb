@@ -320,7 +320,11 @@ func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view
 		return
 	}
 	if view == nil {
-		l.invalidate()
+		l.mu.Lock()
+		if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+			l.resetInvalidLocked()
+		}
+		l.mu.Unlock()
 		return
 	}
 	for genID, t := range totals {
@@ -329,8 +333,13 @@ func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view
 		}
 		if _, exists := view.Generations[genID]; !exists {
 			// Refuse to seed a ledger containing a generation absent from the
-			// snapshot's active view (e.g. deleted or retiring).
-			l.invalidate()
+			// snapshot's active view (e.g. deleted or retiring), without
+			// needlessly dropping a newer valid ledger on the same incarnation.
+			l.mu.Lock()
+			if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+				l.resetInvalidLocked()
+			}
+			l.mu.Unlock()
 			return
 		}
 	}
@@ -861,7 +870,7 @@ func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBS
 			return
 		}
 		for genID, t := range l.totals {
-			if t.LivePages <= 0 {
+			if t.LivePages <= 0 && t.LiveBytes <= 0 {
 				continue
 			}
 			if _, exists := newState.LeafGenerations.Generations[genID]; !exists {

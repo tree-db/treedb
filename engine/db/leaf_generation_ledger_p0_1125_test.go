@@ -93,8 +93,8 @@ func TestLeafGenerationLedger_P0_1125_SubtreeCacheCannotPoisonLedgerOrDeleteLive
 		d.storeLeafGenerationSubtreeStats(sysRoot, poison)
 	}
 
-	// 1. LeafGenerationPlan must ignore the poisoned subtree cache and never
-	// seed bogus/deleted gen 999999 into leaf_gen_ledger.meta.
+	// 1. LeafGenerationPlan must ignore the poisoned subtree cache when seeding
+	// leaf_gen_ledger.meta (either leaving the ledger unseeded or without 999999).
 	if _, err := d.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{}); err != nil {
 		t.Fatalf("LeafGenerationPlan: %v", err)
 	}
@@ -105,6 +105,19 @@ func TestLeafGenerationLedger_P0_1125_SubtreeCacheCannotPoisonLedgerOrDeleteLive
 		if hasBogus {
 			t.Fatal("LeafGenerationPlan seeded bogus deleted gen 999999 from stale subtree cache")
 		}
+	}
+	// Explicitly verify a pre-existing valid ledger is not overwritten by a cached scan.
+	preLedger := d.leafGenerationLedger()
+	preLedger.invalidate()
+	if _, err := d.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{}); err != nil {
+		t.Fatalf("LeafGenerationPlan #2: %v", err)
+	}
+	preLedger.mu.RLock()
+	stillInvalid := !preLedger.valid
+	_, hasBogus2 := preLedger.totals[999999]
+	preLedger.mu.RUnlock()
+	if hasBogus2 || !stillInvalid {
+		t.Fatalf("expected poisoned LeafGenerationPlan not to seed ledger, got valid=%v bogus=%v", !stillInvalid, hasBogus2)
 	}
 
 	// 2. CompactStoragePlan must likewise ignore the poisoned subtree cache.
@@ -211,14 +224,25 @@ func TestLeafGenerationResumeSession_P0_1125_ReuseEpochAndManifestRevision(t *te
 
 	// syncPlanManifestRevision must drop cached plan entries on revision change.
 	s.syncPlanManifestRevision(10)
-	if !s.storePlan(idx, 100, 1, leafGenerationSubtreeStats{27210: {LivePages: 40, LiveBytes: 1000}}) {
-		t.Fatal("storePlan failed")
+	if !s.storePlanIfEpochAndRev(idx, 100, 1, leafGenerationSubtreeStats{27210: {LivePages: 40, LiveBytes: 1000}}, true, s.reuseEpoch.Load(), true, 10) {
+		t.Fatal("storePlanIfEpochAndRev(rev=10) failed")
 	}
-	if _, ok := s.loadPlan(idx, 100); !ok {
+	// Concurrent stale rev=9 store must be rejected under s.mu.
+	if s.storePlanIfEpochAndRev(idx, 101, 1, leafGenerationSubtreeStats{27210: {LivePages: 1, LiveBytes: 10}}, true, s.reuseEpoch.Load(), true, 9) {
+		t.Fatal("expected storePlanIfEpochAndRev to reject stale manifest revision")
+	}
+	// Stale reuseEpoch store must be rejected under s.mu.
+	if s.storePlanIfEpochAndRev(idx, 102, 1, leafGenerationSubtreeStats{27210: {LivePages: 1, LiveBytes: 10}}, true, s.reuseEpoch.Load()-1, true, 10) {
+		t.Fatal("expected storePlanIfEpochAndRev to reject stale reuseEpoch")
+	}
+	if _, ok := s.loadPlanForRev(idx, 100, true, 10); !ok {
 		t.Fatal("expected plan hit before manifest revision change")
 	}
+	if _, ok := s.loadPlanForRev(idx, 100, true, 11); ok {
+		t.Fatal("expected loadPlanForRev to reject mismatched manifest revision")
+	}
 	s.syncPlanManifestRevision(11)
-	if _, ok := s.loadPlan(idx, 100); ok {
+	if _, ok := s.loadPlanForRev(idx, 100, true, 11); ok {
 		t.Fatal("expected plan entry cleared after manifest revision change")
 	}
 }

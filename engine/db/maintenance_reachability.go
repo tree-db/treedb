@@ -573,9 +573,15 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 
 	resumeActive := opts.resumeSession != nil && opts.resumePageBudget > 0 && opts.resumeSession.prepareForIndexGen(db, snap.idx, verifyAlways)
-	var scanReuseEpoch uint64
+	var (
+		scanReuseEpoch  uint64
+		scanManifestRev uint64
+	)
 	if resumeActive {
 		scanReuseEpoch = opts.resumeSession.reuseEpoch.Load()
+		if snap.state != nil && snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
+			scanManifestRev = snap.state.LeafGenerations.sourceManifest.ManifestRevision
+		}
 	}
 	resumeGC := resumeActive && collectLeafFiles && !collectValueLog && !collectLeafTotals && !opts.ExcludePrimaryLeafFileIDs
 	resumePlan := resumeActive && collectLeafTotals && !collectLeafFiles && !collectValueLog && !streamDirect
@@ -591,7 +597,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				slices.Sort(ids)
 				ids = slices.Compact(ids)
 			}
-			if opts.resumeSession.reuseEpoch.Load() == scanReuseEpoch && opts.resumeSession.storeGC(snap.idx, pageID, depth, ids) {
+			if opts.resumeSession.storeGCIfEpoch(snap.idx, pageID, depth, ids, true, scanReuseEpoch) {
 				result.resumeStored++
 			}
 			if depth > 0 {
@@ -657,7 +663,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				return stats, nil
 			}
 			if resumePlan {
-				if stats, ok := opts.resumeSession.loadPlan(snap.idx, pageID); ok {
+				if stats, ok := opts.resumeSession.loadPlanForRev(snap.idx, pageID, true, scanManifestRev); ok {
 					result.counters.MemoHits++
 					result.resumeHits++
 					leafMemo[pageID] = stats
@@ -865,7 +871,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		saveResumeGC(pageID, depth)
 		if resumePlan && depth <= maxLeafGenerationResumeDepth && !resumeIncomplete[depth] {
-			if opts.resumeSession.reuseEpoch.Load() == scanReuseEpoch && opts.resumeSession.storePlan(snap.idx, pageID, depth, entry.leafTotals) {
+			if opts.resumeSession.storePlanIfEpochAndRev(snap.idx, pageID, depth, entry.leafTotals, true, scanReuseEpoch, true, scanManifestRev) {
 				result.resumeStored++
 			}
 		}

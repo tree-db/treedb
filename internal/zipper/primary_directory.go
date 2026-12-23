@@ -642,7 +642,7 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 						return 0, nil, metrics, e
 					}
 					if flags&node.FlagPointer != 0 {
-						cfg.oldPointerRefs.add(ptr.FileID, 1)
+						cfg.oldPointerRefs.addPtr(ptr)
 					}
 				}
 			}

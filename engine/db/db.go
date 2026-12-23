@@ -4550,8 +4550,10 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	}
 	if !db.readOnly && !db.publicationPoisoned.Load() {
 		db.persistLeafGenerationLedger()
+		db.persistValueLogSegmentLedger()
 	}
 	db.detachLeafGenerationLedger()
+	db.detachValueLogSegmentLedger()
 	if err := db.valueLogRefTracker.close(); err != nil {
 		db.retainOriginalCleanupError(err)
 		cleanupFailed(err)
@@ -5656,6 +5658,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 		}
 		post.vlogRefTrackerAdvanced = true
 	}
+	db.advanceValueLogSegmentLedgerLocked(idx, oldUserRootID, oldSysRootID, newRootID, sysRootID, post.commitSeq, post.vlogRefDelta)
 	post.kickPrune = db.pruner.Enabled()
 	post.doPrune = !post.kickPrune
 	post.sync = sync

@@ -3210,7 +3210,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			return
 		}
 		if cfg.oldPointerRefs != nil {
-			cfg.oldPointerRefs.add(ptr.FileID, 1)
+			cfg.oldPointerRefs.addPtr(ptr)
 		}
 		metrics.ValueLogDeadBytes += int(ptr.Length)
 	}

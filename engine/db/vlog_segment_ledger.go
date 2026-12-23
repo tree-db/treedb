@@ -1,0 +1,1036 @@
+package db
+
+import (
+	"cmp"
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"weak"
+
+	"treedb.dev/internal/atomicfile"
+	"treedb.dev/internal/crc"
+	"treedb.dev/internal/valuelog"
+)
+
+const (
+	valueLogSegmentLedgerFileName = "vlog_seg_ledger.meta"
+	valueLogSegmentLedgerVersion  = uint32(1)
+
+	valueLogSegmentLedgerHeaderSize = 8 + // magic
+		4 + // version
+		4 + // flags
+		8 + // commitSeq
+		8 + // minTrackedHistoryCommitSeq
+		8 + // userRootPageID
+		8 + // systemRootPageID
+		valueLogRefIncarnationDiskSize + // physical index incarnation
+		4 + // totalsCount
+		4 // stagedCount
+	valueLogSegmentLedgerEntrySize   = 32 // fileID u32 | flags u32 | liveRefs u64 | liveBytes i64 | liveRecords i64
+	valueLogSegmentLedgerStagedSize  = 32 // lastReachableCommitSeq u64 | fileID u32 | pad u32 | refs u64 | bytes i64
+	valueLogSegmentLedgerTrailerSize = 4  // crc32c u32
+
+	// Persistence budget target: 1,000 segments fits strictly under 64 KiB
+	// (~31.4 KiB with zero staged entries, ~62.7 KiB even with 1,000 collapsed
+	// staged entries).
+	valueLogSegmentLedgerMaxDiskBytes = 64 << 10
+
+	// Per-process memory bounds: strictly O(active_segments).
+	valueLogSegmentLedgerMaxStagedTotal = 2048
+
+	valueLogSegmentLedgerFlagClean          = uint32(1 << 0)
+	valueLogSegmentLedgerFlagLiveBytesValid = uint32(1 << 1)
+
+	valueLogSegmentEntryFlagHasGrouped = uint32(1 << 0)
+)
+
+var (
+	valueLogSegmentLedgerMagic = [8]byte{'T', 'V', 'L', 'S', 'L', 'D', 'G', '1'}
+	errValueLogSegmentLedger   = errors.New("treedb: invalid or corrupt value-log segment ledger")
+)
+
+type valueLogSegmentLedgerBasis struct {
+	commitSeq        uint64
+	userRootPageID   uint64
+	systemRootPageID uint64
+	incarnation      valueLogRefIncarnation
+}
+
+func (b valueLogSegmentLedgerBasis) matchesLive(other valueLogSegmentLedgerBasis) bool {
+	return b.commitSeq == other.commitSeq &&
+		b.userRootPageID == other.userRootPageID &&
+		b.systemRootPageID == other.systemRootPageID &&
+		b.incarnation.samePhysical(other.incarnation)
+}
+
+func (b valueLogSegmentLedgerBasis) matchesPersisted(other valueLogSegmentLedgerBasis) bool {
+	return b.commitSeq == other.commitSeq &&
+		b.userRootPageID == other.userRootPageID &&
+		b.systemRootPageID == other.systemRootPageID &&
+		b.incarnation.samePhysical(other.incarnation)
+}
+
+type valueLogSegmentTotals struct {
+	liveRefs    uint64
+	liveBytes   int64
+	liveRecords int64
+	hasGrouped  bool
+}
+
+type valueLogSegmentLedgerStagedRetirement struct {
+	lastReachableCommitSeq uint64
+	fileID                 uint32
+	refs                   uint64
+	bytes                  int64
+}
+
+type valueLogSegmentLedgerSeed struct {
+	totals         map[uint32]valueLogSegmentTotals
+	liveBytesValid bool
+}
+
+// valueLogSegmentLedger maintains compact O(active_segments) live-reference,
+// live-byte, and live-record totals for ordinary value_vlog segments on
+// outer-leaf DBs (strictly excluding rewriteLeafLogLaneID via
+// isOrdinaryValueLogFileID) with recoverable-horizon retirement staging.
+//
+// Soundness invariants (mirroring leafGenerationLedger from L6a):
+//   - Positive additions (+refs, +bytes, +records) apply immediately on commit
+//     activation under durablePublishMu (zero disk I/O).
+//   - Negative retirements (-refs, -bytes, -records) decrement visible totals
+//     immediately and stage against lastReachableCommitSeq (= prior CommitSeq)
+//     so a value_vlog segment never reads 0 live refs/bytes for GC while still
+//     reachable from an unretired durable meta-page slot.
+//   - minTrackedHistoryCommitSeq records the earliest CommitSeq whose
+//     transitions have been witnessed continuously without gaps; GC may only
+//     trust staged retirements when minRecoverableCommitSeq >= minTrackedHistoryCommitSeq.
+//   - Unenumerated transitions (whole-root drop, cold root replacement, missing
+//     or mismatched delta, underflow/overflow) fail closed by setting
+//     valid = false so the next maintenance pass re-seeds from one L4 scan.
+//   - Grouped value_vlog segments deduplicate physical frame bytes across
+//     sibling pointers during reachability scans. Their liveRefs remain exact
+//     across every mutation; if a grouped pointer delta arrives while liveRefs
+//     stays non-zero, liveBytesValid flips to false (fail closed for
+//     CompactStoragePlan live-byte planning while ValueLogGC stays O(segments)).
+//   - Persists strictly as a standalone binary metadata file
+//     (vlog_seg_ledger.meta) adding 0 leaf_vlog records and 0 value_vlog pointers.
+type valueLogSegmentLedger struct {
+	disabled                   atomic.Bool
+	persistMu                  sync.Mutex // lock order: persistMu -> mu
+	mu                         sync.RWMutex
+	valid                      bool
+	liveBytesValid             bool
+	dirty                      bool
+	version                    uint64
+	loadAttempted              bool
+	basis                      valueLogSegmentLedgerBasis
+	minTrackedHistoryCommitSeq uint64
+	totals                     map[uint32]valueLogSegmentTotals
+	staged                     []valueLogSegmentLedgerStagedRetirement
+}
+
+var valueLogSegmentLedgers sync.Map // map[weak.Pointer[DB]]*valueLogSegmentLedger
+
+func newValueLogSegmentLedger() *valueLogSegmentLedger {
+	return &valueLogSegmentLedger{}
+}
+
+func (db *DB) valueLogSegmentLedger() *valueLogSegmentLedger {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return nil
+	}
+	key := weak.Make(db)
+	if v, ok := valueLogSegmentLedgers.Load(key); ok {
+		return v.(*valueLogSegmentLedger)
+	}
+	l := newValueLogSegmentLedger()
+	v, existed := valueLogSegmentLedgers.LoadOrStore(key, l)
+	if !existed {
+		runtime.AddCleanup(db, func(k weak.Pointer[DB]) {
+			valueLogSegmentLedgers.Delete(k)
+		}, key)
+	}
+	return v.(*valueLogSegmentLedger)
+}
+
+func (db *DB) existingValueLogSegmentLedger() *valueLogSegmentLedger {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return nil
+	}
+	v, ok := valueLogSegmentLedgers.Load(weak.Make(db))
+	if !ok {
+		return nil
+	}
+	return v.(*valueLogSegmentLedger)
+}
+
+func (db *DB) detachValueLogSegmentLedger() {
+	if db == nil {
+		return
+	}
+	valueLogSegmentLedgers.Delete(weak.Make(db))
+}
+
+func (db *DB) valueLogSegmentLedgerPath() string {
+	if db == nil || db.dir == "" {
+		return ""
+	}
+	return filepath.Join(db.dir, valueLogSegmentLedgerFileName)
+}
+
+func captureValueLogSegmentLedgerBasis(snap *Snapshot) (valueLogSegmentLedgerBasis, bool) {
+	if snap == nil || snap.state == nil || snap.idx == nil {
+		return valueLogSegmentLedgerBasis{}, false
+	}
+	inc, err := captureValueLogRefIncarnation(snap.idx)
+	if err != nil {
+		return valueLogSegmentLedgerBasis{}, false
+	}
+	return valueLogSegmentLedgerBasis{
+		commitSeq:        snap.state.CommitSeq,
+		userRootPageID:   snap.state.RootPageID,
+		systemRootPageID: snap.state.SystemRootPageID,
+		incarnation:      inc,
+	}, true
+}
+
+func captureValueLogSegmentLedgerBasisForIdx(idx *indexGen, commitSeq, userRoot, systemRoot uint64) (valueLogSegmentLedgerBasis, bool) {
+	if idx == nil {
+		return valueLogSegmentLedgerBasis{}, false
+	}
+	inc, err := captureValueLogRefIncarnation(idx)
+	if err != nil {
+		return valueLogSegmentLedgerBasis{}, false
+	}
+	return valueLogSegmentLedgerBasis{
+		commitSeq:        commitSeq,
+		userRootPageID:   userRoot,
+		systemRootPageID: systemRoot,
+		incarnation:      inc,
+	}, true
+}
+
+func cloneValueLogSegmentTotalsMap(src map[uint32]valueLogSegmentTotals) map[uint32]valueLogSegmentTotals {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[uint32]valueLogSegmentTotals, len(src))
+	for id, t := range src {
+		dst[id] = t
+	}
+	return dst
+}
+
+func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLedgerBasis) {
+	if l == nil || db == nil {
+		return
+	}
+	l.mu.RLock()
+	attempted := l.loadAttempted
+	l.mu.RUnlock()
+	if attempted {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.loadAttempted {
+		return
+	}
+	l.loadAttempted = true
+	if l.valid {
+		return
+	}
+	path := db.valueLogSegmentLedgerPath()
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > valueLogSegmentLedgerMaxDiskBytes {
+		return
+	}
+	basis, minTracked, liveBytesValid, totals, staged, err := decodeValueLogSegmentLedger(data)
+	if err != nil {
+		return
+	}
+	if !basis.matchesPersisted(expected) {
+		return
+	}
+	l.basis = basis
+	l.minTrackedHistoryCommitSeq = minTracked
+	l.liveBytesValid = liveBytesValid
+	l.totals = totals
+	l.staged = staged
+	l.valid = true
+	l.dirty = false
+	l.version++
+}
+
+func (l *valueLogSegmentLedger) resetInvalidLocked() {
+	l.valid = false
+	l.liveBytesValid = false
+	l.dirty = false
+	l.basis = valueLogSegmentLedgerBasis{}
+	l.minTrackedHistoryCommitSeq = 0
+	clear(l.totals)
+	l.staged = l.staged[:0]
+	l.version++
+}
+
+func (l *valueLogSegmentLedger) invalidate() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.resetInvalidLocked()
+	l.mu.Unlock()
+}
+
+func (l *valueLogSegmentLedger) isValidFor(basis valueLogSegmentLedgerBasis) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.RLock()
+	ok := l.valid && l.basis.matchesLive(basis)
+	l.mu.RUnlock()
+	return ok
+}
+
+func (l *valueLogSegmentLedger) seed(basis valueLogSegmentLedgerBasis, totals map[uint32]valueLogSegmentTotals, liveBytesValid bool) {
+	if l == nil || l.disabled.Load() {
+		return
+	}
+	clean := make(map[uint32]valueLogSegmentTotals, len(totals))
+	for fileID, t := range totals {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		if t.liveRefs == 0 {
+			continue
+		}
+		if liveBytesValid && (t.liveBytes < 0 || t.liveRecords < 0) {
+			liveBytesValid = false
+		}
+		if !liveBytesValid {
+			t.liveBytes = 0
+			t.liveRecords = 0
+		}
+		clean[fileID] = t
+	}
+	l.mu.Lock()
+	// Never overwrite a valid ledger that has already advanced past this scan's
+	// basis on the same physical index incarnation; also preserve staged
+	// retirement history when a refs-only seed arrives for the exact same basis
+	// (or don't downgrade a liveBytesValid ledger with a refs-only seed).
+	if l.valid && l.basis.incarnation.samePhysical(basis.incarnation) {
+		if l.basis.commitSeq > basis.commitSeq {
+			l.mu.Unlock()
+			return
+		}
+		if l.basis.commitSeq == basis.commitSeq &&
+			l.basis.userRootPageID == basis.userRootPageID &&
+			l.basis.systemRootPageID == basis.systemRootPageID {
+			if l.liveBytesValid && !liveBytesValid {
+				l.mu.Unlock()
+				return
+			}
+			// Same basis upgrade (e.g. refs-only -> liveBytesValid) preserves
+			// minTrackedHistoryCommitSeq and staged retirements.
+			l.loadAttempted = true
+			l.liveBytesValid = liveBytesValid
+			l.totals = clean
+			l.dirty = true
+			l.version++
+			l.mu.Unlock()
+			return
+		}
+	}
+	l.loadAttempted = true
+	l.valid = true
+	l.liveBytesValid = liveBytesValid
+	l.dirty = true
+	l.basis = basis
+	l.minTrackedHistoryCommitSeq = basis.commitSeq
+	l.totals = clean
+	l.staged = l.staged[:0]
+	l.version++
+	l.mu.Unlock()
+}
+
+func (l *valueLogSegmentLedger) lookupReferencedSet(db *DB, basis valueLogSegmentLedgerBasis) (map[uint32]struct{}, bool) {
+	if l == nil || l.disabled.Load() {
+		return nil, false
+	}
+	l.ensureLoaded(db, basis)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.valid || !l.basis.matchesLive(basis) {
+		return nil, false
+	}
+	refs := make(map[uint32]struct{}, len(l.totals))
+	for fileID, t := range l.totals {
+		if t.liveRefs > 0 && isOrdinaryValueLogFileID(fileID) {
+			refs[fileID] = struct{}{}
+		}
+	}
+	return refs, true
+}
+
+func (l *valueLogSegmentLedger) lookupPlanTotals(db *DB, basis valueLogSegmentLedgerBasis, vlogSet *valuelog.Set) (
+	refs map[uint32]struct{},
+	liveBytes map[uint32]int64,
+	liveCopyBytes map[uint32]int64,
+	ok bool,
+) {
+	if l == nil || l.disabled.Load() {
+		return nil, nil, nil, false
+	}
+	l.ensureLoaded(db, basis)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.valid || !l.liveBytesValid || !l.basis.matchesLive(basis) {
+		return nil, nil, nil, false
+	}
+	refs = make(map[uint32]struct{}, len(l.totals))
+	liveBytes = make(map[uint32]int64, len(l.totals))
+	liveCopyBytes = make(map[uint32]int64, len(l.totals))
+	for fileID, t := range l.totals {
+		if t.liveRefs == 0 || !isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		if vlogSet != nil {
+			f := vlogSet.Files[fileID]
+			if f == nil || (f.File == nil && !f.IsRemote()) || f.IsZombie.Load() {
+				return nil, nil, nil, false
+			}
+		}
+		refs[fileID] = struct{}{}
+		liveBytes[fileID] = t.liveBytes
+		copyBytes := t.liveBytes - 4*t.liveRecords
+		if copyBytes < 0 {
+			copyBytes = 0
+		}
+		liveCopyBytes[fileID] = copyBytes
+	}
+	return refs, liveBytes, liveCopyBytes, true
+}
+
+func (l *valueLogSegmentLedger) lookupGCLiveAndRecoverable(
+	db *DB,
+	basis valueLogSegmentLedgerBasis,
+	vlogSet *valuelog.Set,
+	minRecoverableCommitSeq uint64,
+	allMatchVisible bool,
+	dryRun bool,
+) (live map[uint32]struct{}, recoverable map[uint32]struct{}, ok bool) {
+	if l == nil || l.disabled.Load() {
+		return nil, nil, false
+	}
+	l.ensureLoaded(db, basis)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.valid || !l.basis.matchesLive(basis) {
+		return nil, nil, false
+	}
+	live = make(map[uint32]struct{}, len(l.totals))
+	for fileID, t := range l.totals {
+		if t.liveRefs == 0 || !isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		if vlogSet != nil {
+			if f := vlogSet.Files[fileID]; f == nil || (f.File == nil && !f.IsRemote()) || f.IsZombie.Load() {
+				return nil, nil, false
+			}
+		}
+		live[fileID] = struct{}{}
+	}
+	if allMatchVisible {
+		if !dryRun && basis.commitSeq > 0 {
+			l.drainStagedBeforeLocked(basis.commitSeq)
+		}
+		recoverable = make(map[uint32]struct{}, len(live))
+		for fileID := range live {
+			recoverable[fileID] = struct{}{}
+		}
+		return live, recoverable, true
+	}
+	if minRecoverableCommitSeq == 0 || minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq {
+		// Uncovered older durable slot exists prior to when ledger history began.
+		return nil, nil, false
+	}
+	recoverable = make(map[uint32]struct{}, len(live)+len(l.staged))
+	for fileID := range live {
+		recoverable[fileID] = struct{}{}
+	}
+	for _, s := range l.staged {
+		if s.fileID == 0 || !isOrdinaryValueLogFileID(s.fileID) || (s.refs == 0 && s.bytes <= 0) {
+			continue
+		}
+		if s.lastReachableCommitSeq >= minRecoverableCommitSeq {
+			recoverable[s.fileID] = struct{}{}
+		}
+	}
+	if !dryRun {
+		l.drainStagedBeforeLocked(minRecoverableCommitSeq)
+	}
+	return live, recoverable, true
+}
+
+func (l *valueLogSegmentLedger) drainStagedBeforeLocked(oldestRecoverable uint64) {
+	if oldestRecoverable == 0 {
+		return
+	}
+	kept := l.staged[:0]
+	changed := false
+	for _, s := range l.staged {
+		if s.lastReachableCommitSeq < oldestRecoverable {
+			changed = true
+			continue
+		}
+		kept = append(kept, s)
+	}
+	l.staged = kept
+	if oldestRecoverable > l.minTrackedHistoryCommitSeq {
+		l.minTrackedHistoryCommitSeq = oldestRecoverable
+		changed = true
+	}
+	if changed {
+		l.dirty = true
+		l.version++
+	}
+}
+
+func (l *valueLogSegmentLedger) stageRetirementLocked(lastReachableCommitSeq uint64, fileID uint32, refs uint64, bytes int64) {
+	if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || (refs == 0 && bytes <= 0) {
+		return
+	}
+	for i := range l.staged {
+		if l.staged[i].fileID == fileID && l.staged[i].lastReachableCommitSeq == lastReachableCommitSeq {
+			if refs <= math.MaxUint64-l.staged[i].refs {
+				l.staged[i].refs += refs
+			} else {
+				l.staged[i].refs = math.MaxUint64
+			}
+			if bytes > 0 && bytes <= math.MaxInt64-l.staged[i].bytes {
+				l.staged[i].bytes += bytes
+			}
+			return
+		}
+	}
+	l.staged = append(l.staged, valueLogSegmentLedgerStagedRetirement{
+		lastReachableCommitSeq: lastReachableCommitSeq,
+		fileID:                 fileID,
+		refs:                   refs,
+		bytes:                  bytes,
+	})
+	if len(l.staged) > valueLogSegmentLedgerMaxStagedTotal {
+		l.staged = collapseValueLogSegmentLedgerStaged(l.staged)
+	}
+}
+
+func collapseValueLogSegmentLedgerStaged(staged []valueLogSegmentLedgerStagedRetirement) []valueLogSegmentLedgerStagedRetirement {
+	if len(staged) == 0 {
+		return nil
+	}
+	byFile := make(map[uint32]valueLogSegmentLedgerStagedRetirement, len(staged))
+	for _, s := range staged {
+		if s.fileID == 0 || !isOrdinaryValueLogFileID(s.fileID) || (s.refs == 0 && s.bytes <= 0) {
+			continue
+		}
+		cur, exists := byFile[s.fileID]
+		if !exists {
+			byFile[s.fileID] = s
+			continue
+		}
+		// Sound conservative compaction: take max(lastReachableCommitSeq) so
+		// retention is never shortened.
+		if s.lastReachableCommitSeq > cur.lastReachableCommitSeq {
+			cur.lastReachableCommitSeq = s.lastReachableCommitSeq
+		}
+		if s.refs <= math.MaxUint64-cur.refs {
+			cur.refs += s.refs
+		} else {
+			cur.refs = math.MaxUint64
+		}
+		if s.bytes > 0 && s.bytes <= math.MaxInt64-cur.bytes {
+			cur.bytes += s.bytes
+		}
+		byFile[s.fileID] = cur
+	}
+	out := make([]valueLogSegmentLedgerStagedRetirement, 0, len(byFile))
+	for _, s := range byFile {
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b valueLogSegmentLedgerStagedRetirement) int {
+		if c := cmp.Compare(a.lastReachableCommitSeq, b.lastReachableCommitSeq); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.fileID, b.fileID)
+	})
+	return out
+}
+
+// advanceValueLogSegmentLedgerLocked advances the outer-leaf value_vlog segment
+// ledger in commit order under durablePublishMu (zero disk I/O).
+func (db *DB) advanceValueLogSegmentLedgerLocked(
+	idx *indexGen,
+	oldUserRootID, oldSysRootID uint64,
+	newUserRootID, newSysRootID uint64,
+	commitSeq uint64,
+	delta *valueLogRefDelta,
+) {
+	l := db.existingValueLogSegmentLedger()
+	if l == nil {
+		return
+	}
+	l.mu.RLock()
+	valid := l.valid
+	sameIndex := idx != nil && l.basis.incarnation.indexID == idx.id
+	l.mu.RUnlock()
+	if !valid {
+		return
+	}
+	if !sameIndex || delta == nil {
+		l.invalidate()
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.valid {
+		return
+	}
+	if idx == nil || l.basis.incarnation.indexID != idx.id {
+		l.resetInvalidLocked()
+		return
+	}
+	if commitSeq == l.basis.commitSeq {
+		if newUserRootID == l.basis.userRootPageID && newSysRootID == l.basis.systemRootPageID {
+			return
+		}
+		l.resetInvalidLocked()
+		return
+	}
+	if commitSeq != l.basis.commitSeq+1 ||
+		oldUserRootID != l.basis.userRootPageID ||
+		oldSysRootID != l.basis.systemRootPageID {
+		l.resetInvalidLocked()
+		return
+	}
+	// No-op root transition: preserve totals and advance basis.
+	if newUserRootID == oldUserRootID && newSysRootID == oldSysRootID {
+		l.basis.commitSeq = commitSeq
+		l.dirty = true
+		l.version++
+		return
+	}
+
+	// Collect ordinary value_vlog ref deltas (+ then -).
+	var addRefs, retRefs map[uint32]uint64
+	overflow := false
+	_ = delta.forEachChange(func(fileID uint32, change int64) error {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+			return nil
+		}
+		if change > 0 {
+			if addRefs == nil {
+				addRefs = make(map[uint32]uint64, 4)
+			}
+			u := uint64(change)
+			if u > math.MaxUint64-addRefs[fileID] {
+				overflow = true
+				return nil
+			}
+			addRefs[fileID] += u
+		} else {
+			if retRefs == nil {
+				retRefs = make(map[uint32]uint64, 4)
+			}
+			u := uint64(-change)
+			if u > math.MaxUint64-retRefs[fileID] {
+				overflow = true
+				return nil
+			}
+			retRefs[fileID] += u
+		}
+		return nil
+	})
+	if overflow {
+		l.resetInvalidLocked()
+		return
+	}
+
+	// Collect ordinary value_vlog byte/record deltas if exact.
+	var byteDeltas map[uint32]valueLogByteDelta
+	bytesExact := delta.bytesExact && l.liveBytesValid
+	if bytesExact {
+		_ = delta.forEachByteDelta(func(fileID uint32, d valueLogByteDelta) error {
+			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+				return nil
+			}
+			if byteDeltas == nil {
+				byteDeltas = make(map[uint32]valueLogByteDelta, 4)
+			}
+			cur := byteDeltas[fileID]
+			if d.hasGrouped {
+				cur.hasGrouped = true
+			}
+			if d.unknownLen {
+				cur.unknownLen = true
+			}
+			if !cur.unknownLen {
+				nextBytes, ok := addInt64Checked(cur.bytes, d.bytes)
+				nextRecs, ok2 := addInt64Checked(cur.records, d.records)
+				if !ok || !ok2 {
+					cur.unknownLen = true
+				} else {
+					cur.bytes = nextBytes
+					cur.records = nextRecs
+				}
+			}
+			byteDeltas[fileID] = cur
+			return nil
+		})
+	}
+
+	// Validate negative ref underflows before mutating totals.
+	for fileID, dec := range retRefs {
+		available := l.totals[fileID].liveRefs + addRefs[fileID]
+		if dec > available {
+			l.resetInvalidLocked()
+			return
+		}
+	}
+
+	// Apply positive additions first.
+	if l.totals == nil && len(addRefs) > 0 {
+		l.totals = make(map[uint32]valueLogSegmentTotals, len(addRefs))
+	}
+	for fileID, inc := range addRefs {
+		cur := l.totals[fileID]
+		if inc > math.MaxUint64-cur.liveRefs {
+			l.resetInvalidLocked()
+			return
+		}
+		cur.liveRefs += inc
+		l.totals[fileID] = cur
+	}
+
+	// Apply negative retirements and stage behind lastReachableCommitSeq.
+	lastReachable := l.basis.commitSeq
+	for fileID, dec := range retRefs {
+		cur := l.totals[fileID]
+		cur.liveRefs -= dec
+		var stagedBytes int64
+		if bd, ok := byteDeltas[fileID]; ok && !bd.hasGrouped && !bd.unknownLen && bd.bytes < 0 {
+			stagedBytes = -bd.bytes
+		}
+		l.stageRetirementLocked(lastReachable, fileID, dec, stagedBytes)
+		if cur.liveRefs == 0 {
+			delete(l.totals, fileID)
+		} else {
+			l.totals[fileID] = cur
+		}
+	}
+
+	// Apply byte/record deltas (fail closed for liveBytesValid only if grouped,
+	// unknown length, or arithmetic inconsistency occurs while liveRefs > 0).
+	if !delta.bytesExact {
+		l.liveBytesValid = false
+	} else if bytesExact {
+		for fileID, bd := range byteDeltas {
+			cur, exists := l.totals[fileID]
+			if !exists {
+				// liveRefs reached 0; removing the segment is exact even if grouped.
+				continue
+			}
+			if bd.hasGrouped || cur.hasGrouped || bd.unknownLen {
+				cur.hasGrouped = cur.hasGrouped || bd.hasGrouped
+				cur.liveBytes = 0
+				cur.liveRecords = 0
+				l.totals[fileID] = cur
+				l.liveBytesValid = false
+				continue
+			}
+			nextBytes, ok1 := addInt64Checked(cur.liveBytes, bd.bytes)
+			nextRecs, ok2 := addInt64Checked(cur.liveRecords, bd.records)
+			if !ok1 || !ok2 || nextBytes < 0 || nextRecs < 0 {
+				l.liveBytesValid = false
+				continue
+			}
+			cur.liveBytes = nextBytes
+			cur.liveRecords = nextRecs
+			l.totals[fileID] = cur
+		}
+	}
+	if !l.liveBytesValid {
+		for fileID, cur := range l.totals {
+			cur.liveBytes = 0
+			cur.liveRecords = 0
+			l.totals[fileID] = cur
+		}
+	}
+
+	l.basis.commitSeq = commitSeq
+	l.basis.userRootPageID = newUserRootID
+	l.basis.systemRootPageID = newSysRootID
+	l.dirty = true
+	l.version++
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func (db *DB) persistValueLogSegmentLedger() {
+	if db == nil || db.readOnly || db.dir == "" || !db.indexOuterLeavesInValueLog {
+		return
+	}
+	l := db.existingValueLogSegmentLedger()
+	if l == nil {
+		return
+	}
+	path := db.valueLogSegmentLedgerPath()
+	// Lock order: persistMu -> mu. Serialize snapshot, atomic write, and
+	// version-guarded dirty-clear so concurrent callers can never overwrite a
+	// newer persisted file or drop pending dirty state.
+	l.persistMu.Lock()
+	defer l.persistMu.Unlock()
+	l.mu.Lock()
+	if !l.valid {
+		l.mu.Unlock()
+		_ = os.Remove(path)
+		return
+	}
+	if !l.dirty {
+		l.mu.Unlock()
+		return
+	}
+	basis := l.basis
+	snapVersion := l.version
+	minTracked := l.minTrackedHistoryCommitSeq
+	liveBytesValid := l.liveBytesValid
+	totals := cloneValueLogSegmentTotalsMap(l.totals)
+	staged := append([]valueLogSegmentLedgerStagedRetirement(nil), l.staged...)
+	l.mu.Unlock()
+
+	blob, ok := encodeValueLogSegmentLedger(basis, minTracked, liveBytesValid, totals, staged)
+	if !ok {
+		return
+	}
+	if err := atomicfile.WriteNoSync(path, blob, 0o600); err != nil {
+		db.reportError(err)
+		return
+	}
+	l.mu.Lock()
+	if l.valid && l.version == snapVersion && l.basis.matchesPersisted(basis) {
+		l.dirty = false
+	}
+	l.mu.Unlock()
+}
+
+func encodeValueLogSegmentLedger(
+	basis valueLogSegmentLedgerBasis,
+	minTracked uint64,
+	liveBytesValid bool,
+	totals map[uint32]valueLogSegmentTotals,
+	staged []valueLogSegmentLedgerStagedRetirement,
+) ([]byte, bool) {
+	if !basis.incarnation.valid() {
+		return nil, false
+	}
+	type segEntry struct {
+		fileID uint32
+		totals valueLogSegmentTotals
+	}
+	entries := make([]segEntry, 0, len(totals))
+	for fileID, t := range totals {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || t.liveRefs == 0 {
+			continue
+		}
+		if liveBytesValid && (t.liveBytes < 0 || t.liveRecords < 0) {
+			return nil, false
+		}
+		entries = append(entries, segEntry{fileID: fileID, totals: t})
+	}
+	slices.SortFunc(entries, func(a, b segEntry) int {
+		return cmp.Compare(a.fileID, b.fileID)
+	})
+
+	activeStaged := make([]valueLogSegmentLedgerStagedRetirement, 0, len(staged))
+	for _, s := range staged {
+		if s.fileID == 0 || !isOrdinaryValueLogFileID(s.fileID) || (s.refs == 0 && s.bytes <= 0) {
+			continue
+		}
+		activeStaged = append(activeStaged, s)
+	}
+	calcSize := func(nEntries, nStaged int) int {
+		return valueLogSegmentLedgerHeaderSize + nEntries*valueLogSegmentLedgerEntrySize + nStaged*valueLogSegmentLedgerStagedSize + valueLogSegmentLedgerTrailerSize
+	}
+	if calcSize(len(entries), len(activeStaged)) > valueLogSegmentLedgerMaxDiskBytes {
+		activeStaged = collapseValueLogSegmentLedgerStaged(activeStaged)
+	}
+	if calcSize(len(entries), len(activeStaged)) > valueLogSegmentLedgerMaxDiskBytes {
+		return nil, false
+	}
+	slices.SortFunc(activeStaged, func(a, b valueLogSegmentLedgerStagedRetirement) int {
+		if c := cmp.Compare(a.lastReachableCommitSeq, b.lastReachableCommitSeq); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.fileID, b.fileID)
+	})
+
+	flags := valueLogSegmentLedgerFlagClean
+	if liveBytesValid {
+		flags |= valueLogSegmentLedgerFlagLiveBytesValid
+	}
+	totalSize := calcSize(len(entries), len(activeStaged))
+	buf := make([]byte, 0, totalSize)
+	buf = append(buf, valueLogSegmentLedgerMagic[:]...)
+	var hdr [40]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], valueLogSegmentLedgerVersion)
+	binary.LittleEndian.PutUint32(hdr[4:8], flags)
+	binary.LittleEndian.PutUint64(hdr[8:16], basis.commitSeq)
+	binary.LittleEndian.PutUint64(hdr[16:24], minTracked)
+	binary.LittleEndian.PutUint64(hdr[24:32], basis.userRootPageID)
+	binary.LittleEndian.PutUint64(hdr[32:40], basis.systemRootPageID)
+	buf = append(buf, hdr[:]...)
+	buf = appendValueLogRefIncarnation(buf, basis.incarnation)
+	var counts [8]byte
+	binary.LittleEndian.PutUint32(counts[0:4], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(counts[4:8], uint32(len(activeStaged)))
+	buf = append(buf, counts[:]...)
+
+	for _, e := range entries {
+		var rec [valueLogSegmentLedgerEntrySize]byte
+		var eFlags uint32
+		if e.totals.hasGrouped {
+			eFlags |= valueLogSegmentEntryFlagHasGrouped
+		}
+		var lb, lr int64
+		if liveBytesValid {
+			lb = e.totals.liveBytes
+			lr = e.totals.liveRecords
+		}
+		binary.LittleEndian.PutUint32(rec[0:4], e.fileID)
+		binary.LittleEndian.PutUint32(rec[4:8], eFlags)
+		binary.LittleEndian.PutUint64(rec[8:16], e.totals.liveRefs)
+		binary.LittleEndian.PutUint64(rec[16:24], uint64(lb))
+		binary.LittleEndian.PutUint64(rec[24:32], uint64(lr))
+		buf = append(buf, rec[:]...)
+	}
+	for _, s := range activeStaged {
+		var rec [valueLogSegmentLedgerStagedSize]byte
+		binary.LittleEndian.PutUint64(rec[0:8], s.lastReachableCommitSeq)
+		binary.LittleEndian.PutUint32(rec[8:12], s.fileID)
+		binary.LittleEndian.PutUint32(rec[12:16], 0)
+		binary.LittleEndian.PutUint64(rec[16:24], s.refs)
+		binary.LittleEndian.PutUint64(rec[24:32], uint64(s.bytes))
+		buf = append(buf, rec[:]...)
+	}
+	sum := crc.Checksum(buf)
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], sum)
+	buf = append(buf, trailer[:]...)
+	return buf, true
+}
+
+func decodeValueLogSegmentLedger(data []byte) (
+	basis valueLogSegmentLedgerBasis,
+	minTracked uint64,
+	liveBytesValid bool,
+	totals map[uint32]valueLogSegmentTotals,
+	staged []valueLogSegmentLedgerStagedRetirement,
+	err error,
+) {
+	if len(data) < valueLogSegmentLedgerHeaderSize+valueLogSegmentLedgerTrailerSize {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	payload := data[:len(data)-valueLogSegmentLedgerTrailerSize]
+	wantCRC := binary.LittleEndian.Uint32(data[len(data)-valueLogSegmentLedgerTrailerSize:])
+	if crc.Checksum(payload) != wantCRC {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	if string(payload[:8]) != string(valueLogSegmentLedgerMagic[:]) {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	version := binary.LittleEndian.Uint32(payload[8:12])
+	flags := binary.LittleEndian.Uint32(payload[12:16])
+	if version != valueLogSegmentLedgerVersion || flags&valueLogSegmentLedgerFlagClean == 0 {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	liveBytesValid = flags&valueLogSegmentLedgerFlagLiveBytesValid != 0
+	basis.commitSeq = binary.LittleEndian.Uint64(payload[16:24])
+	minTracked = binary.LittleEndian.Uint64(payload[24:32])
+	basis.userRootPageID = binary.LittleEndian.Uint64(payload[32:40])
+	basis.systemRootPageID = binary.LittleEndian.Uint64(payload[40:48])
+	incOff := 48
+	incEnd := incOff + valueLogRefIncarnationDiskSize
+	inc, incErr := decodeValueLogRefIncarnation(payload[incOff:incEnd])
+	if incErr != nil {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	basis.incarnation = inc
+	totalsCount := binary.LittleEndian.Uint32(payload[incEnd : incEnd+4])
+	stagedCount := binary.LittleEndian.Uint32(payload[incEnd+4 : incEnd+8])
+	expectedLen := uint64(valueLogSegmentLedgerHeaderSize) +
+		uint64(totalsCount)*uint64(valueLogSegmentLedgerEntrySize) +
+		uint64(stagedCount)*uint64(valueLogSegmentLedgerStagedSize)
+	if expectedLen != uint64(len(payload)) {
+		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+	}
+	off := valueLogSegmentLedgerHeaderSize
+	totals = make(map[uint32]valueLogSegmentTotals, totalsCount)
+	var prevFileID uint32
+	for i := uint32(0); i < totalsCount; i++ {
+		fileID := binary.LittleEndian.Uint32(payload[off : off+4])
+		eFlags := binary.LittleEndian.Uint32(payload[off+4 : off+8])
+		liveRefs := binary.LittleEndian.Uint64(payload[off+8 : off+16])
+		liveBytes := int64(binary.LittleEndian.Uint64(payload[off+16 : off+24]))
+		liveRecords := int64(binary.LittleEndian.Uint64(payload[off+24 : off+32]))
+		off += valueLogSegmentLedgerEntrySize
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || (i > 0 && fileID <= prevFileID) || liveRefs == 0 || liveBytes < 0 || liveRecords < 0 {
+			return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		}
+		prevFileID = fileID
+		totals[fileID] = valueLogSegmentTotals{
+			liveRefs:    liveRefs,
+			liveBytes:   liveBytes,
+			liveRecords: liveRecords,
+			hasGrouped:  eFlags&valueLogSegmentEntryFlagHasGrouped != 0,
+		}
+	}
+	if stagedCount > 0 {
+		staged = make([]valueLogSegmentLedgerStagedRetirement, 0, stagedCount)
+		for i := uint32(0); i < stagedCount; i++ {
+			lastReachable := binary.LittleEndian.Uint64(payload[off : off+8])
+			fileID := binary.LittleEndian.Uint32(payload[off+8 : off+12])
+			refs := binary.LittleEndian.Uint64(payload[off+16 : off+24])
+			bytesVal := int64(binary.LittleEndian.Uint64(payload[off+24 : off+32]))
+			off += valueLogSegmentLedgerStagedSize
+			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || bytesVal < 0 {
+				return basis, 0, false, nil, nil, errValueLogSegmentLedger
+			}
+			if refs == 0 && bytesVal == 0 {
+				continue
+			}
+			staged = append(staged, valueLogSegmentLedgerStagedRetirement{
+				lastReachableCommitSeq: lastReachable,
+				fileID:                 fileID,
+				refs:                   refs,
+				bytes:                  bytesVal,
+			})
+		}
+	}
+	return basis, minTracked, liveBytesValid, totals, staged, nil
+}

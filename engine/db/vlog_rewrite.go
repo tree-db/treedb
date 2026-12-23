@@ -8324,7 +8324,7 @@ func subtractReplacedSystemDescriptorPointers(idx *indexGen, state *DBState, sys
 		if it.Valid() && bytes.Equal(it.UnsafeKey(), aliasKey) {
 			_, oldPtr, flags := it.UnsafeEntry()
 			if flags&node.FlagPointer != 0 && page.IsValueLogFileID(oldPtr.FileID) {
-				delta.add(oldPtr.FileID, -1)
+				delta.addPtr(oldPtr, -1)
 			}
 		}
 		if err := it.Error(); err != nil {
@@ -8771,10 +8771,10 @@ func collectRewriteSwapPointerMatches(tr *tree.Tree, b *batch.Batch, swaps []rew
 						delta = newValueLogRefDelta()
 					}
 					if page.IsValueLogFileID(swap.oldPtr.FileID) {
-						delta.add(swap.oldPtr.FileID, -1)
+						delta.addPtr(swap.oldPtr, -1)
 					}
 					if page.IsValueLogFileID(swap.newPtr.FileID) {
-						delta.add(swap.newPtr.FileID, 1)
+						delta.addPtr(swap.newPtr, 1)
 					}
 				}
 			}

@@ -778,12 +778,20 @@ func orderedRootEntryEqual(baseIter, targetIter iterator.UnsafeIterator) bool {
 	return bytes.Equal(baseVal, targetVal)
 }
 
-func orderedRootEntryValueLogFileID(iter iterator.UnsafeIterator) (uint32, bool) {
+func orderedRootEntryValueLogPtr(iter iterator.UnsafeIterator) (page.ValuePtr, bool) {
 	if iter == nil || !iter.Valid() {
-		return 0, false
+		return page.ValuePtr{}, false
 	}
 	_, ptr, flags := iter.UnsafeEntry()
 	if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
+		return page.ValuePtr{}, false
+	}
+	return ptr, true
+}
+
+func orderedRootEntryValueLogFileID(iter iterator.UnsafeIterator) (uint32, bool) {
+	ptr, ok := orderedRootEntryValueLogPtr(iter)
+	if !ok {
 		return 0, false
 	}
 	return ptr.FileID, true
@@ -815,7 +823,7 @@ func (it *orderedRootValueLogRefDeltaIterator) capture(key []byte, ptr page.Valu
 		it.delta.requiresCandidateProjection = true
 	}
 	if flags&node.FlagPointer != 0 && page.IsValueLogFileID(ptr.FileID) {
-		it.delta.add(ptr.FileID, 1)
+		it.delta.addPtr(ptr, 1)
 	}
 }
 
@@ -1259,8 +1267,8 @@ func collectValueLogRefDeltaFromIterator(iter iterator.UnsafeIterator) (*valueLo
 	defer iter.Close()
 	delta := newValueLogRefDelta()
 	for iter.Valid() {
-		if fileID, ok := orderedRootEntryValueLogFileID(iter); ok {
-			delta.add(fileID, 1)
+		if ptr, ok := orderedRootEntryValueLogPtr(iter); ok {
+			delta.addPtr(ptr, 1)
 		}
 		iter.Next()
 	}
@@ -1337,6 +1345,14 @@ func mergeValueLogRefDeltaInto(dst **valueLogRefDelta, src *valueLogRefDelta) {
 		(*dst).addPositive(fileID, count)
 		return nil
 	})
+	if !src.bytesExact {
+		(*dst).bytesExact = false
+	} else if (*dst).bytesExact {
+		_ = src.forEachByteDelta(func(fileID uint32, bd valueLogByteDelta) error {
+			(*dst).addByteDelta(fileID, bd)
+			return nil
+		})
+	}
 }
 
 func addOuterLeafSegmentsToValueLogRefDelta(log LeafPageLog, delta *valueLogRefDelta) error {
@@ -1831,7 +1847,7 @@ func (db *DB) buildOrderedRootDeltaBatchValueLogRefDelta(idx *indexGen, baseRoot
 		entries, _ := delta.ApplyPlan()
 		for i := range entries {
 			if entries[i].Type == batch.OpPut && entries[i].IsPtr && page.IsValueLogFileID(entries[i].ValuePtr.FileID) {
-				refDelta.add(entries[i].ValuePtr.FileID, 1)
+				refDelta.addPtr(entries[i].ValuePtr, 1)
 			}
 		}
 	}
@@ -2053,8 +2069,8 @@ func buildOrderedRootDeltaBatch(baseIter, targetIter iterator.UnsafeIterator, tr
 		switch {
 		case !targetValid:
 			if vlogRefDelta != nil {
-				if fileID, ok := orderedRootEntryValueLogFileID(baseIter); ok {
-					vlogRefDelta.add(fileID, -1)
+				if ptr, ok := orderedRootEntryValueLogPtr(baseIter); ok {
+					vlogRefDelta.addPtr(ptr, -1)
 				}
 			}
 			if err := delta.Delete(baseIter.UnsafeKey()); err != nil {
@@ -2066,8 +2082,8 @@ func buildOrderedRootDeltaBatch(baseIter, targetIter iterator.UnsafeIterator, tr
 			baseValid = baseIter.Valid()
 		case !baseValid:
 			if vlogRefDelta != nil {
-				if fileID, ok := orderedRootEntryValueLogFileID(targetIter); ok {
-					vlogRefDelta.add(fileID, 1)
+				if ptr, ok := orderedRootEntryValueLogPtr(targetIter); ok {
+					vlogRefDelta.addPtr(ptr, 1)
 				}
 			}
 			if err := orderedRootBatchPut(delta, targetIter, false, false); err != nil {
@@ -2081,8 +2097,8 @@ func buildOrderedRootDeltaBatch(baseIter, targetIter iterator.UnsafeIterator, tr
 			switch cmp := bytes.Compare(baseIter.UnsafeKey(), targetIter.UnsafeKey()); {
 			case cmp < 0:
 				if vlogRefDelta != nil {
-					if fileID, ok := orderedRootEntryValueLogFileID(baseIter); ok {
-						vlogRefDelta.add(fileID, -1)
+					if ptr, ok := orderedRootEntryValueLogPtr(baseIter); ok {
+						vlogRefDelta.addPtr(ptr, -1)
 					}
 				}
 				if err := delta.Delete(baseIter.UnsafeKey()); err != nil {
@@ -2094,8 +2110,8 @@ func buildOrderedRootDeltaBatch(baseIter, targetIter iterator.UnsafeIterator, tr
 				baseValid = baseIter.Valid()
 			case cmp > 0:
 				if vlogRefDelta != nil {
-					if fileID, ok := orderedRootEntryValueLogFileID(targetIter); ok {
-						vlogRefDelta.add(fileID, 1)
+					if ptr, ok := orderedRootEntryValueLogPtr(targetIter); ok {
+						vlogRefDelta.addPtr(ptr, 1)
 					}
 				}
 				if err := orderedRootBatchPut(delta, targetIter, false, false); err != nil {
@@ -2108,11 +2124,11 @@ func buildOrderedRootDeltaBatch(baseIter, targetIter iterator.UnsafeIterator, tr
 			default:
 				if !orderedRootEntryEqual(baseIter, targetIter) {
 					if vlogRefDelta != nil {
-						if fileID, ok := orderedRootEntryValueLogFileID(baseIter); ok {
-							vlogRefDelta.add(fileID, -1)
+						if ptr, ok := orderedRootEntryValueLogPtr(baseIter); ok {
+							vlogRefDelta.addPtr(ptr, -1)
 						}
-						if fileID, ok := orderedRootEntryValueLogFileID(targetIter); ok {
-							vlogRefDelta.add(fileID, 1)
+						if ptr, ok := orderedRootEntryValueLogPtr(targetIter); ok {
+							vlogRefDelta.addPtr(ptr, 1)
 						}
 					}
 					if err := orderedRootBatchPut(delta, targetIter, false, false); err != nil {

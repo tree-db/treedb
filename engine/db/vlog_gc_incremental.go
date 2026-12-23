@@ -104,11 +104,27 @@ func runLookupValueLogRefAtKeyHook() {
 	}
 }
 
+type valueLogByteDelta struct {
+	bytes      int64
+	records    int64
+	hasGrouped bool
+	unknownLen bool
+}
+
+type valueLogByteDeltaEntry struct {
+	fileID uint32
+	delta  valueLogByteDelta
+}
+
 type valueLogRefDelta struct {
 	inline                                      [16]valueLogRefDeltaEntry
 	inlineN                                     int
 	changes                                     map[uint32]int64
 	positives                                   map[uint32]int64
+	byteInline                                  [16]valueLogByteDeltaEntry
+	byteInlineN                                 int
+	byteChanges                                 map[uint32]valueLogByteDelta
+	bytesExact                                  bool
 	requiresCandidateProjection                 bool
 	allowEmptyDependencyReuse                   bool
 	outerLeafDependencyReuse                    bool
@@ -127,7 +143,7 @@ const valueLogRefDeltaPoolMaxRetainedEntries = 512
 
 var valueLogRefDeltaPool = sync.Pool{
 	New: func() any {
-		return &valueLogRefDelta{}
+		return &valueLogRefDelta{bytesExact: true}
 	},
 }
 
@@ -139,8 +155,9 @@ type valueLogRefDeltaEntry struct {
 func newValueLogRefDelta() *valueLogRefDelta {
 	d, _ := valueLogRefDeltaPool.Get().(*valueLogRefDelta)
 	if d == nil {
-		return &valueLogRefDelta{}
+		return &valueLogRefDelta{bytesExact: true}
 	}
+	d.bytesExact = true
 	return d
 }
 
@@ -160,6 +177,18 @@ func (d *valueLogRefDelta) resetForReuse() {
 		clear(d.inline[:d.inlineN])
 		d.inlineN = 0
 	}
+	if d.byteInlineN > 0 {
+		clear(d.byteInline[:d.byteInlineN])
+		d.byteInlineN = 0
+	}
+	if d.byteChanges != nil {
+		if len(d.byteChanges) > valueLogRefDeltaPoolMaxRetainedEntries {
+			d.byteChanges = nil
+		} else {
+			clear(d.byteChanges)
+		}
+	}
+	d.bytesExact = true
 	if d.rawChanges != nil {
 		releaseValueLogRefDelta(d.rawChanges)
 		d.rawChanges = nil
@@ -205,10 +234,134 @@ func (d *valueLogRefDelta) add(fileID uint32, delta int64) {
 	if d == nil || delta == 0 {
 		return
 	}
+	if isOrdinaryValueLogFileID(fileID) {
+		d.bytesExact = false
+	}
 	if delta > 0 {
 		d.addPositive(fileID, delta)
 	}
 	d.addChange(fileID, delta)
+}
+
+func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
+	if d == nil || ptr.FileID == 0 || sign == 0 {
+		return
+	}
+	if sign > 0 {
+		d.addPositive(ptr.FileID, sign)
+	}
+	d.addChange(ptr.FileID, sign)
+	if !page.IsValueLogFileID(ptr.FileID) || !isOrdinaryValueLogFileID(ptr.FileID) {
+		return
+	}
+	if page.ValuePtrIsGrouped(ptr) && page.ValuePtrSubIndex(ptr) > 0 {
+		d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true})
+		return
+	}
+	hint := page.ValuePtrRecordLength(ptr)
+	if hint == 0 || valueLogRecordLengthNeedsHeader(ptr, hint) {
+		d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, unknownLen: true})
+		return
+	}
+	deltaBytes := int64(hint) + 4
+	if sign < 0 {
+		deltaBytes = -deltaBytes
+	}
+	d.addByteDelta(ptr.FileID, valueLogByteDelta{bytes: deltaBytes, records: sign})
+}
+
+func mergeValueLogByteDelta(dst *valueLogByteDelta, src valueLogByteDelta) {
+	if src.hasGrouped {
+		dst.hasGrouped = true
+	}
+	if src.unknownLen {
+		dst.unknownLen = true
+		dst.bytes = 0
+		dst.records = 0
+		return
+	}
+	if dst.unknownLen {
+		return
+	}
+	nextBytes, ok1 := addInt64Checked(dst.bytes, src.bytes)
+	nextRecs, ok2 := addInt64Checked(dst.records, src.records)
+	if !ok1 || !ok2 {
+		dst.unknownLen = true
+		dst.bytes = 0
+		dst.records = 0
+		return
+	}
+	dst.bytes = nextBytes
+	dst.records = nextRecs
+}
+
+func (d *valueLogRefDelta) addByteDelta(fileID uint32, bd valueLogByteDelta) {
+	if d == nil || fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+		return
+	}
+	if bd.bytes == 0 && bd.records == 0 && !bd.hasGrouped && !bd.unknownLen {
+		return
+	}
+	if d.byteChanges == nil {
+		for i := 0; i < d.byteInlineN; i++ {
+			if d.byteInline[i].fileID != fileID {
+				continue
+			}
+			mergeValueLogByteDelta(&d.byteInline[i].delta, bd)
+			cur := d.byteInline[i].delta
+			if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.unknownLen {
+				last := d.byteInlineN - 1
+				d.byteInline[i] = d.byteInline[last]
+				d.byteInline[last] = valueLogByteDeltaEntry{}
+				d.byteInlineN = last
+			}
+			return
+		}
+		if d.byteInlineN < len(d.byteInline) {
+			d.byteInline[d.byteInlineN] = valueLogByteDeltaEntry{fileID: fileID, delta: bd}
+			d.byteInlineN++
+			return
+		}
+		capHint := d.byteInlineN + 1
+		if capHint < valueLogRefDeltaPromotedMapInitCap {
+			capHint = valueLogRefDeltaPromotedMapInitCap
+		}
+		d.byteChanges = make(map[uint32]valueLogByteDelta, capHint)
+		for i := 0; i < d.byteInlineN; i++ {
+			entry := d.byteInline[i]
+			d.byteChanges[entry.fileID] = entry.delta
+			d.byteInline[i] = valueLogByteDeltaEntry{}
+		}
+		d.byteInlineN = 0
+	}
+	cur := d.byteChanges[fileID]
+	mergeValueLogByteDelta(&cur, bd)
+	if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.unknownLen {
+		delete(d.byteChanges, fileID)
+		return
+	}
+	d.byteChanges[fileID] = cur
+}
+
+func (d *valueLogRefDelta) forEachByteDelta(fn func(fileID uint32, bd valueLogByteDelta) error) error {
+	if d == nil {
+		return nil
+	}
+	if d.byteChanges != nil {
+		for fileID, bd := range d.byteChanges {
+			if err := fn(fileID, bd); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := 0; i < d.byteInlineN; i++ {
+		entry := d.byteInline[i]
+		if err := fn(entry.fileID, entry.delta); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // addChange merges only the net reference-count change. Callers that combine
@@ -810,6 +963,9 @@ func (db *DB) persistValueLogRefTrackerWithPolicy(skipEmpty bool) error {
 		return err
 	}
 	db.valueLogRefTracker.markPersistedClean(commitSeq, incarnation, revision, counts.used == 0)
+	if !db.readOnly && !db.publicationPoisoned.Load() {
+		db.persistValueLogSegmentLedger()
+	}
 	return nil
 }
 
@@ -843,16 +999,24 @@ func (db *DB) referencedValueLogSegmentsWithSourceAtSeqPolicy(ctx context.Contex
 	}
 	seq, generation := db.currentValueLogRefView()
 	var trackerRevisionBeforeScan uint64
-	// Outer-leaf maintenance needs both logical ValuePtrs and raw leaf-log
-	// segments. Publication only applies logical deltas, so GC/rewrite cannot
-	// serve outer-leaf maintenance from this tracker even after a full rebuild.
-	useTracker := db.valueLogRefTracker != nil && !db.indexOuterLeavesInValueLog
+	useTracker := db.valueLogRefTracker != nil
 	if db.valueLogRefTracker != nil {
 		trackerRevisionBeforeScan = db.valueLogRefTracker.revisionSnapshot()
 	}
 	if useTracker {
 		if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, generation); ok {
 			return refs, valueLogRefResolutionSourceTracker, seq, nil
+		}
+	}
+	if ledger := db.valueLogSegmentLedger(); ledger != nil {
+		if snap := db.AcquireSnapshot(); snap != nil {
+			basis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
+			_ = snap.Close()
+			if haveBasis {
+				if refs, ok := ledger.lookupReferencedSet(db, basis); ok {
+					return refs, valueLogRefResolutionSourceTracker, basis.commitSeq, nil
+				}
+			}
 		}
 	}
 	counts, basis, err := db.scanValueLogRefCountsOwnedWithBasis(ctx)
@@ -1151,7 +1315,7 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 	if oldPointerRefsCollected {
 		delta.requiresCandidateProjection = db.indexOuterLeavesInValueLog && oldEntriesRemoved > 0
 		var countErr error
-		oldPointerRefs.ForEach(func(fileID uint32, count uint64) bool {
+		oldPointerRefs.ForEachWithBytes(func(fileID uint32, count, byteSum uint64, flags uint8) bool {
 			if !page.IsValueLogFileID(fileID) {
 				return true
 			}
@@ -1159,7 +1323,25 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 				countErr = fmt.Errorf("treedb: value-log ref decrement overflow for file %d: %d", fileID, count)
 				return false
 			}
-			delta.add(fileID, -int64(count))
+			delta.addChange(fileID, -int64(count))
+			if isOrdinaryValueLogFileID(fileID) {
+				hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
+				unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
+				var deltaBytes int64
+				if !hasGrouped && !unknownLen {
+					if byteSum > uint64(^uint64(0)>>1) {
+						unknownLen = true
+					} else {
+						deltaBytes = -int64(byteSum)
+					}
+				}
+				delta.addByteDelta(fileID, valueLogByteDelta{
+					bytes:      deltaBytes,
+					records:    -int64(count),
+					hasGrouped: hasGrouped,
+					unknownLen: unknownLen,
+				})
+			}
 			return true
 		})
 		if countErr != nil {
@@ -1168,7 +1350,7 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 		}
 		for i := range entries {
 			if entries[i].Type == batchpkg.OpPut && entries[i].IsPtr && page.IsValueLogFileID(entries[i].ValuePtr.FileID) {
-				delta.add(entries[i].ValuePtr.FileID, 1)
+				delta.addPtr(entries[i].ValuePtr, 1)
 			}
 		}
 		return delta, nil
@@ -1186,7 +1368,7 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 		for it.Valid() {
 			_, ptr, flags := it.UnsafeEntry()
 			if flags&node.FlagPointer != 0 && page.IsValueLogFileID(ptr.FileID) {
-				delta.add(ptr.FileID, -1)
+				delta.addPtr(ptr, -1)
 			}
 			it.Next()
 		}
@@ -1200,16 +1382,16 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 	}
 	for i := range entries {
 		if !batchpkg.DeleteRangesContainKey(ranges, entries[i].Key) {
-			oldFileID, oldRef, err := lookupValueLogRefAtKey(tr, entries[i].Key)
+			oldPtr, oldRef, err := lookupValueLogPtrAtKey(tr, entries[i].Key)
 			if err != nil {
 				return nil, err
 			}
 			if oldRef {
-				delta.add(oldFileID, -1)
+				delta.addPtr(oldPtr, -1)
 			}
 		}
 		if entries[i].Type == batchpkg.OpPut && entries[i].IsPtr && page.IsValueLogFileID(entries[i].ValuePtr.FileID) {
-			delta.add(entries[i].ValuePtr.FileID, 1)
+			delta.addPtr(entries[i].ValuePtr, 1)
 		}
 	}
 	return delta, nil
@@ -1250,22 +1432,30 @@ func (db *DB) newNoopValueLogRefDeltaForRootsIfTrackable(idx *indexGen, baseSeq,
 	return delta
 }
 
-func lookupValueLogRefAtKey(tr *tree.Tree, key []byte) (uint32, bool, error) {
+func lookupValueLogPtrAtKey(tr *tree.Tree, key []byte) (page.ValuePtr, bool, error) {
 	runLookupValueLogRefAtKeyHook()
 	if tr == nil {
-		return 0, false, nil
+		return page.ValuePtr{}, false, nil
 	}
 	entry, err := tr.GetEntry(key)
 	if err != nil {
 		if errors.Is(err, tree.ErrKeyNotFound) {
-			return 0, false, nil
+			return page.ValuePtr{}, false, nil
 		}
-		return 0, false, err
+		return page.ValuePtr{}, false, err
 	}
 	if entry.Flags&node.FlagPointer == 0 || !page.IsValueLogFileID(entry.ValuePtr.FileID) {
-		return 0, false, nil
+		return page.ValuePtr{}, false, nil
 	}
-	return entry.ValuePtr.FileID, true, nil
+	return entry.ValuePtr, true, nil
+}
+
+func lookupValueLogRefAtKey(tr *tree.Tree, key []byte) (uint32, bool, error) {
+	ptr, ok, err := lookupValueLogPtrAtKey(tr, key)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	return ptr.FileID, true, nil
 }
 
 type valueLogRefCountsDisk struct {

@@ -1,0 +1,901 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
+)
+
+func TestValueLogSegmentLedger_EncodeDecode1000SegmentsUnder64KiB(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        12345,
+		userRootPageID:   111,
+		systemRootPageID: 222,
+		incarnation:      inc,
+	}
+
+	totals := make(map[uint32]valueLogSegmentTotals, 1000)
+	for i := uint32(1); i <= 1000; i++ {
+		fid, err := valuelog.EncodeFileID(0, i)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", i, err)
+		}
+		totals[fid] = valueLogSegmentTotals{
+			liveRefs:    uint64(i * 3),
+			liveBytes:   int64(i * 4096),
+			liveRecords: int64(i),
+			hasGrouped:  i%5 == 0,
+		}
+	}
+
+	// Zero staged entries: ~31.4 KiB << 64 KiB.
+	blobEmpty, ok := encodeValueLogSegmentLedger(basis, 12300, true, totals, nil)
+	if !ok {
+		t.Fatal("encodeValueLogSegmentLedger(0 staged) failed")
+	}
+	if len(blobEmpty) >= valueLogSegmentLedgerMaxDiskBytes {
+		t.Fatalf("encoded 1000 segments (0 staged) = %d bytes, want < %d", len(blobEmpty), valueLogSegmentLedgerMaxDiskBytes)
+	}
+	gotBasis, gotMinTracked, gotLiveValid, gotTotals, gotStaged, err := decodeValueLogSegmentLedger(blobEmpty)
+	if err != nil {
+		t.Fatalf("decodeValueLogSegmentLedger(0 staged): %v", err)
+	}
+	if !gotBasis.matchesPersisted(basis) || gotMinTracked != 12300 || !gotLiveValid || len(gotStaged) != 0 || !reflect.DeepEqual(gotTotals, totals) {
+		t.Fatalf("round-trip mismatch (0 staged): basis=%+v minTracked=%d liveValid=%v staged=%d totals=%d",
+			gotBasis, gotMinTracked, gotLiveValid, len(gotStaged), len(gotTotals))
+	}
+
+	// 2,000 staged entries across 1,000 segments: collapses cleanly to <= 1,000 entries and < 64 KiB.
+	staged := make([]valueLogSegmentLedgerStagedRetirement, 0, 2000)
+	for i := uint32(1); i <= 1000; i++ {
+		fid, _ := valuelog.EncodeFileID(0, i)
+		staged = append(staged, valueLogSegmentLedgerStagedRetirement{
+			lastReachableCommitSeq: 12340,
+			fileID:                 fid,
+			refs:                   1,
+			bytes:                  1000,
+		})
+		staged = append(staged, valueLogSegmentLedgerStagedRetirement{
+			lastReachableCommitSeq: 12344,
+			fileID:                 fid,
+			refs:                   2,
+			bytes:                  2000,
+		})
+	}
+	blobStaged, ok := encodeValueLogSegmentLedger(basis, 12340, true, totals, staged)
+	if !ok {
+		t.Fatal("encodeValueLogSegmentLedger(2000 staged) failed")
+	}
+	if len(blobStaged) >= valueLogSegmentLedgerMaxDiskBytes {
+		t.Fatalf("encoded 1000 segments (collapsed staged) = %d bytes, want < %d", len(blobStaged), valueLogSegmentLedgerMaxDiskBytes)
+	}
+	_, _, _, gotTotals2, gotStaged2, err := decodeValueLogSegmentLedger(blobStaged)
+	if err != nil {
+		t.Fatalf("decodeValueLogSegmentLedger(collapsed staged): %v", err)
+	}
+	if len(gotStaged2) != 1000 || !reflect.DeepEqual(gotTotals2, totals) {
+		t.Fatalf("collapsed staged mismatch: staged=%d want 1000", len(gotStaged2))
+	}
+
+	// Verify corruption/version/magic/leaf_vlog lane rejections.
+	corrupt := append([]byte(nil), blobEmpty...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	if _, _, _, _, _, err := decodeValueLogSegmentLedger(corrupt); !errors.Is(err, errValueLogSegmentLedger) {
+		t.Fatalf("expected errValueLogSegmentLedger for bad CRC, got %v", err)
+	}
+
+	badMagic := append([]byte(nil), blobEmpty...)
+	badMagic[0] = 'X'
+	binary.LittleEndian.PutUint32(badMagic[len(badMagic)-4:], crc.Checksum(badMagic[:len(badMagic)-4]))
+	if _, _, _, _, _, err := decodeValueLogSegmentLedger(badMagic); !errors.Is(err, errValueLogSegmentLedger) {
+		t.Fatalf("expected errValueLogSegmentLedger for bad magic, got %v", err)
+	}
+
+	badVer := append([]byte(nil), blobEmpty...)
+	binary.LittleEndian.PutUint32(badVer[8:12], valueLogSegmentLedgerVersion+1)
+	binary.LittleEndian.PutUint32(badVer[len(badVer)-4:], crc.Checksum(badVer[:len(badVer)-4]))
+	if _, _, _, _, _, err := decodeValueLogSegmentLedger(badVer); !errors.Is(err, errValueLogSegmentLedger) {
+		t.Fatalf("expected errValueLogSegmentLedger for bad version, got %v", err)
+	}
+
+	// leaf_vlog lane MUST be rejected on encode/decode.
+	leafFID, _ := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	mixed := map[uint32]valueLogSegmentTotals{
+		leafFID: {liveRefs: 5, liveBytes: 500, liveRecords: 1},
+	}
+	blobMixed, ok := encodeValueLogSegmentLedger(basis, 1, true, mixed, nil)
+	if !ok {
+		t.Fatal("encodeValueLogSegmentLedger(mixed) failed")
+	}
+	_, _, _, gotMixed, _, err := decodeValueLogSegmentLedger(blobMixed)
+	if err != nil {
+		t.Fatalf("decodeValueLogSegmentLedger(mixed): %v", err)
+	}
+	if len(gotMixed) != 0 {
+		t.Fatalf("leaf_vlog segment leaked into ledger: %v", gotMixed)
+	}
+}
+
+func TestValueLogSegmentLedger_StagingAndRecoverableHorizon(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, _ := valuelog.EncodeFileID(0, 1)
+	fid2, _ := valuelog.EncodeFileID(0, 2)
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        10,
+		userRootPageID:   100,
+		systemRootPageID: 200,
+		incarnation:      inc,
+	}
+
+	l := newValueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 3, liveBytes: 300, liveRecords: 3},
+		fid2: {liveRefs: 1, liveBytes: 100, liveRecords: 1},
+	}, true)
+
+	// Simulate retirement of fid2 at commitSeq=11 (lastReachable=10), then commit 12.
+	l.mu.Lock()
+	l.stageRetirementLocked(10, fid2, 1, 100)
+	delete(l.totals, fid2)
+	l.basis.commitSeq = 11
+	l.mu.Unlock()
+
+	basis.commitSeq = 11
+	// Uncovered older durable slot (< minTrackedHistoryCommitSeq=10) must fail closed.
+	if _, _, ok := l.lookupGCLiveAndRecoverable(nil, basis, nil, 9, false, true); ok {
+		t.Fatal("expected fail-closed lookup when minRecoverableCommitSeq < minTrackedHistoryCommitSeq")
+	}
+	// Recoverable slot at seq=10 still retains fid2 even though liveRefs dropped to 0.
+	live, rec, ok := l.lookupGCLiveAndRecoverable(nil, basis, nil, 10, false, true)
+	if !ok {
+		t.Fatal("expected ledger lookup to succeed at seq=10")
+	}
+	if _, inLive := live[fid2]; inLive {
+		t.Fatal("retired fid2 should not be in live set")
+	}
+	if _, inRec := rec[fid2]; !inRec {
+		t.Fatal("retired fid2 must stay in recoverable set while slot at seq=10 exists")
+	}
+	// DryRun must NOT drain staged entry at seq=10 even when minRecoverable=11.
+	live, rec, ok = l.lookupGCLiveAndRecoverable(nil, basis, nil, 11, false, true)
+	if !ok || len(l.staged) != 1 {
+		t.Fatalf("dryRun unexpectedly drained staged entries: ok=%v staged=%d", ok, len(l.staged))
+	}
+	if _, inRec := rec[fid2]; inRec {
+		t.Fatal("fid2 should not be recoverable when minRecoverable=11 > lastReachable=10")
+	}
+	if _, inLive := live[fid1]; !inLive {
+		t.Fatal("fid1 must stay live")
+	}
+	// Non-dry-run drains staged entries < 11 and advances minTrackedHistoryCommitSeq.
+	if _, _, ok := l.lookupGCLiveAndRecoverable(nil, basis, nil, 11, false, false); !ok {
+		t.Fatal("expected non-dry-run lookup to succeed")
+	}
+	l.mu.RLock()
+	remaining := len(l.staged)
+	minTracked := l.minTrackedHistoryCommitSeq
+	l.mu.RUnlock()
+	if remaining != 0 || minTracked != 11 {
+		t.Fatalf("after drain: staged=%d minTracked=%d, want 0, 11", remaining, minTracked)
+	}
+}
+
+func TestValueLogSegmentLedger_PersistenceVersionGuardAndNoLogWrites(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if db != nil {
+			closeNoErr(t, db)
+		}
+	}()
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	defer func() {
+		if leafLog != nil {
+			_ = leafLog.Close()
+		}
+	}()
+
+	if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	snap := db.AcquireSnapshot()
+	basis, ok := captureValueLogSegmentLedgerBasis(snap)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis failed")
+	}
+
+	l := db.valueLogSegmentLedger()
+	fid1, _ := valuelog.EncodeFileID(0, 1)
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 1, liveBytes: 128, liveRecords: 1},
+	}, true)
+
+	logsBefore := listLogFileSizes(t, dir)
+	db.persistValueLogSegmentLedger()
+	logsAfter := listLogFileSizes(t, dir)
+	if !reflect.DeepEqual(logsBefore, logsAfter) {
+		t.Fatalf("persistValueLogSegmentLedger mutated log files:\nbefore=%v\nafter=%v", logsBefore, logsAfter)
+	}
+	if _, err := os.Stat(filepath.Join(dir, valueLogSegmentLedgerFileName)); err != nil {
+		t.Fatalf("expected %s to exist: %v", valueLogSegmentLedgerFileName, err)
+	}
+
+	// Read-only handle must never overwrite/create ledger file.
+	_ = os.Remove(filepath.Join(dir, valueLogSegmentLedgerFileName))
+	ll := leafLog
+	d := db
+	leafLog = nil
+	db = nil
+	closeNoErr(t, ll)
+	closeNoErr(t, d)
+	ro, err := Open(Options{Dir: dir, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Open(ro): %v", err)
+	}
+	ro.persistValueLogSegmentLedger()
+	_ = ro.Close()
+	if _, err := os.Stat(filepath.Join(dir, valueLogSegmentLedgerFileName)); !os.IsNotExist(err) {
+		t.Fatalf("read-only DB wrote ledger file: err=%v", err)
+	}
+}
+
+func listLogFileSizes(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+	out := make(map[string]int64)
+	for _, sub := range []string{ValueLogDirPath(dir), LeafLogDirPath(dir)} {
+		entries, err := os.ReadDir(sub)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			out[filepath.Join(filepath.Base(sub), e.Name())] = info.Size()
+		}
+	}
+	return out
+}
+
+func appendEncryptedUngroupedPointers(t *testing.T, dir string, cipher *crypto.FrameCipher, lane, seq uint32, ridBase uint64, n int, valueAt func(i int) []byte) []page.ValuePtr {
+	t.Helper()
+	walDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatalf("mkdir wal: %v", err)
+	}
+	fileID, err := valuelog.EncodeFileID(lane, seq)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	path := valuelog.SegmentPath(walDir, fileID)
+	w, err := valuelog.NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if cipher != nil {
+		w.SetCipher(cipher)
+	}
+	ptrs := make([]page.ValuePtr, 0, n)
+	for i := 0; i < n; i++ {
+		ptr, err := w.Append(0, nil, ridBase+uint64(i), valueAt(i))
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+		ptrs = append(ptrs, ptr)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	registerTestValueLogProducer(t, dir, path, fileID)
+	return ptrs
+}
+
+func TestValueLogSegmentLedger_OuterLeafDBMatchesFullAuditAcrossChurnDropReopenAndCrash(t *testing.T) {
+	dir := t.TempDir()
+	ring := newTestEncryptionKeyRing(t, 1, 0x6b)
+
+	openDB := func() (*DB, *rewriteWriter) {
+		d, err := Open(Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			EncryptionKeyRing:          ring,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 64,
+				Compression:      ValueLogCompressionOff,
+				ReadIntegrity:    IntegrityVerify,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		ll := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		ll.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		ll.cipher = d.frameCipher
+		d.SetLeafPageLog(ll)
+		return d, ll
+	}
+
+	assertMatchesFullScan := func(t *testing.T, d *DB, label string, expectLedgerHit bool) {
+		t.Helper()
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatalf("%s: AcquireSnapshot nil", label)
+		}
+		defer func() { _ = snap.Close() }()
+
+		scanRes, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+			Collectors: maintenanceReachabilityValueLogRefCounts |
+				maintenanceReachabilityValueLogLiveBytes |
+				maintenanceReachabilityLeafGenerationTotals,
+		})
+		if err != nil {
+			t.Fatalf("%s: maintenanceReachabilityScan: %v", label, err)
+		}
+
+		// Verify ledger state directly against the full scan.
+		basis, ok := captureValueLogSegmentLedgerBasis(snap)
+		if !ok {
+			t.Fatalf("%s: captureValueLogSegmentLedgerBasis failed", label)
+		}
+		l := d.valueLogSegmentLedger()
+		refs, liveBytes, _, hit := l.lookupPlanTotals(d, basis, snap.state.ValueLogSet)
+		if expectLedgerHit && !hit {
+			l.mu.RLock()
+			t.Fatalf("%s: expected valueLogSegmentLedger hit, got miss (valid=%v liveBytesValid=%v lBasis=%+v wantBasis=%+v totals=%+v)",
+				label, l.valid, l.liveBytesValid, l.basis, basis, l.totals)
+			l.mu.RUnlock()
+		}
+		if hit {
+			if !reflect.DeepEqual(refs, scanRes.valueLogReferencedSegments) {
+				t.Fatalf("%s: ref set mismatch: ledger=%v scan=%v", label, refs, scanRes.valueLogReferencedSegments)
+			}
+			if !reflect.DeepEqual(liveBytes, scanRes.valueLogLiveBytesBySegment) {
+				t.Fatalf("%s: live bytes mismatch: ledger=%v scan=%v", label, liveBytes, scanRes.valueLogLiveBytesBySegment)
+			}
+			l.mu.RLock()
+			for fid, cnt := range scanRes.valueLogRefCounts {
+				if cnt == 0 {
+					continue
+				}
+				if got := l.totals[fid].liveRefs; got != cnt {
+					l.mu.RUnlock()
+					t.Fatalf("%s: file %d liveRefs=%d want %d", label, fid, got, cnt)
+				}
+			}
+			l.mu.RUnlock()
+		}
+
+		// Verify referencedValueLogSegmentsWithSource matches too.
+		trRefs, src, err := d.referencedValueLogSegmentsWithSource(context.Background())
+		if err != nil {
+			t.Fatalf("%s: referencedValueLogSegmentsWithSource: %v", label, err)
+		}
+		if expectLedgerHit && src != valueLogRefResolutionSourceTracker {
+			t.Fatalf("%s: referencedValueLogSegmentsWithSource source=%v want tracker", label, src)
+		}
+		if !reflect.DeepEqual(trRefs, scanRes.valueLogReferencedSegments) {
+			t.Fatalf("%s: tracker refs mismatch: got=%v scan=%v", label, trRefs, scanRes.valueLogReferencedSegments)
+		}
+	}
+
+	d, ll := openDB()
+	cipher := d.frameCipher
+
+	// Seed 2 ordinary encrypted ungrouped value_vlog segments.
+	seg1Ptrs := appendEncryptedUngroupedPointers(t, dir, cipher, 0, 1, 10_000, 60, func(i int) []byte {
+		return bytes.Repeat([]byte(fmt.Sprintf("seg1-val-%03d|", i)), 16)
+	})
+	seg2Ptrs := appendEncryptedUngroupedPointers(t, dir, cipher, 0, 2, 20_000, 40, func(i int) []byte {
+		return bytes.Repeat([]byte(fmt.Sprintf("seg2-val-%03d|", i)), 20)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Mixed inserts: pointers + inline values.
+	b := d.NewBatch().(*Batch)
+	for i := 0; i < 40; i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("k/%04d", i)), seg1Ptrs[i]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("inline/%04d", i)), []byte("small")); err != nil {
+			t.Fatalf("Set inline(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+
+	// Warm both ledgers via CompactStoragePlan.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-insert", true)
+
+	// Overwrites (seg1 -> seg2, seg1 -> inline) + point deletes.
+	b = d.NewBatch().(*Batch)
+	for i := 0; i < 10; i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("k/%04d", i)), seg2Ptrs[i]); err != nil {
+			t.Fatalf("overwrite ptr(%d): %v", i, err)
+		}
+	}
+	for i := 10; i < 15; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k/%04d", i)), []byte("inlined")); err != nil {
+			t.Fatalf("overwrite inline(%d): %v", i, err)
+		}
+	}
+	for i := 15; i < 20; i++ {
+		if err := b.Delete([]byte(fmt.Sprintf("k/%04d", i))); err != nil {
+			t.Fatalf("Delete(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync churn: %v", err)
+	}
+	closeNoErr(t, b)
+	assertMatchesFullScan(t, d, "after-overwrite-delete", true)
+
+	// Steady-state CompactStoragePlan must execute with 0 B+Tree page reads and 0 outer-leaf reads.
+	var pagesVisited, outerReads atomic.Uint64
+	restoreScanHook := setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+		pagesVisited.Add(res.counters.PagesVisited)
+		outerReads.Add(uint64(res.outerLeafRecords))
+	})
+	planStart := time.Now()
+	planStats, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true})
+	planDur := time.Since(planStart)
+	restoreScanHook()
+	if err != nil {
+		t.Fatalf("steady-state CompactStoragePlan: %v", err)
+	}
+	if pagesVisited.Load() != 0 || outerReads.Load() != 0 || planStats.Audit.PagesVisited != 0 || planStats.Audit.OuterLeafReads != 0 {
+		t.Fatalf("expected 0 page/outer-leaf reads on ledger hit, got hook=(pages=%d outer=%d) stats=(pages=%d outer=%d)",
+			pagesVisited.Load(), outerReads.Load(), planStats.Audit.PagesVisited, planStats.Audit.OuterLeafReads)
+	}
+	t.Logf("steady-state CompactStoragePlan (ledger hit): %s", planDur)
+
+	// Range delete across k/0020..k/0028.
+	b = d.NewBatch().(*Batch)
+	if err := b.DeleteRange([]byte("k/0020"), []byte("k/0028")); err != nil {
+		t.Fatalf("DeleteRange: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync delete range: %v", err)
+	}
+	closeNoErr(t, b)
+	assertMatchesFullScan(t, d, "after-delete-range", true)
+
+	// Save a pre-rewrite snapshot root as a protected root to verify fail-closed retention.
+	protSnap := d.AcquireSnapshot()
+	protUserRoot := protSnap.state.RootPageID
+	protSysRoot := protSnap.state.SystemRootPageID
+	_ = protSnap.Close()
+
+	// ValueLogRewriteOnline on seg1.
+	if _, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{seg1Ptrs[0].FileID},
+		BatchSize:     8,
+	}); err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	// ProtectedRootIDs plan MUST fail closed (never omit protected root's refs/bytes).
+	protPlan, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		DisableZeroByteValueLogCleanup:       true,
+		LeafGenerationProtectedRootIDs:       []uint64{protUserRoot},
+		LeafGenerationProtectedSystemRootIDs: []uint64{protSysRoot},
+	})
+	if err != nil {
+		t.Fatalf("protected CompactStoragePlan: %v", err)
+	}
+	if protPlan.Audit.SharedScans == 0 {
+		t.Fatal("expected ProtectedRootIDs plan to fail closed to a reachability scan")
+	}
+
+	// Re-seed via normal CompactStoragePlan and verify exact parity.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("post-rewrite CompactStoragePlan: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-rewrite", true)
+
+	// Whole-root collection add & drop: drop must invalidate ledger fail-closed.
+	colMT := memtable.NewAppendOnlyWithEntryCapacity(4)
+	for i := 0; i < 4; i++ {
+		colMT.SetEntry([]byte(fmt.Sprintf("doc/%02d", i)), nil, seg2Ptrs[20+i], node.FlagPointer)
+	}
+	colMT.Freeze()
+	_, _, err = d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          colMT.NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("publish collection root: %v", err)
+	}
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("re-seed after collection add: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-collection-add", true)
+
+	// Drop the collection descriptor (unenumerated whole-root drop).
+	if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		dm := memtable.NewAppendOnlyWithEntryCapacity(1)
+		dm.Delete([]byte(maintenanceTestCollectionRootKey))
+		dm.Freeze()
+		return dm.NewIterator(nil, nil), nil
+	}); err != nil {
+		t.Fatalf("drop collection root: %v", err)
+	}
+	// Whole-root drop must invalidate ledger (or match full scan after re-seed).
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		t.Fatalf("re-seed after whole-root drop: %v", err)
+	}
+	assertMatchesFullScan(t, d, "after-whole-root-drop", true)
+
+	// Clean reopen: ledger must load cleanly from vlog_seg_ledger.meta with 0 scans!
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint before reopen: %v", err)
+	}
+	closeNoErr(t, ll)
+	closeNoErr(t, d)
+
+	d, ll = openDB()
+	pagesVisited.Store(0)
+	outerReads.Store(0)
+	restoreScanHook = setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+		pagesVisited.Add(res.counters.PagesVisited)
+		outerReads.Add(uint64(res.outerLeafRecords))
+	})
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		restoreScanHook()
+		t.Fatalf("CompactStoragePlan after clean reopen: %v", err)
+	}
+	restoreScanHook()
+	if pagesVisited.Load() != 0 || outerReads.Load() != 0 {
+		t.Fatalf("expected 0 page/outer-leaf reads after clean reopen, got pages=%d outer=%d", pagesVisited.Load(), outerReads.Load())
+	}
+	assertMatchesFullScan(t, d, "after-clean-reopen", true)
+
+	// Simulated unclean crash recovery: corrupt vlog_seg_ledger.meta and reopen.
+	closeNoErr(t, ll)
+	closeNoErr(t, d)
+	ledgerPath := filepath.Join(dir, valueLogSegmentLedgerFileName)
+	if err := os.WriteFile(ledgerPath, []byte("corrupt-crash-garbage"), 0o600); err != nil {
+		t.Fatalf("corrupt ledger file: %v", err)
+	}
+	d, ll = openDB()
+	defer closeNoErr(t, d)
+	defer closeNoErr(t, ll)
+
+	// Must fail closed, re-seed cleanly via one scan, and then hit again!
+	var crashScans atomic.Uint64
+	restoreScanHook = setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		crashScans.Add(1)
+	})
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{DisableZeroByteValueLogCleanup: true}); err != nil {
+		restoreScanHook()
+		t.Fatalf("CompactStoragePlan after crash corruption: %v", err)
+	}
+	restoreScanHook()
+	if crashScans.Load() != 1 {
+		t.Fatalf("expected exactly 1 fail-closed re-seed scan after corrupt ledger, got %d", crashScans.Load())
+	}
+	assertMatchesFullScan(t, d, "after-crash-reseed", true)
+}
+
+func TestValueLogSegmentLedger_GroupedSegmentKeepsRefCountsValidAndFailsClosedOnLiveBytes(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid, _ := valuelog.EncodeFileID(0, 1)
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+	idx := db.idx.Load()
+	basis.incarnation.indexID = idx.id
+
+	l := db.valueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid: {liveRefs: 4, liveBytes: 1000, liveRecords: 1, hasGrouped: true},
+	}, true)
+
+	// Mutating a grouped pointer while liveRefs stays > 0 must invalidate
+	// liveBytesValid (fail closed for CompactStoragePlan) while keeping liveRefs
+	// exact (O(segments) ValueLogGC stays valid).
+	d := newValueLogRefDelta()
+	d.addPtr(page.ValuePtr{FileID: fid, Offset: 128, Length: page.ValuePtrMarkGrouped(500, 1)}, -1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 10, 20, 11, 20, 2, d)
+	releaseValueLogRefDelta(d)
+
+	basis2 := basis
+	basis2.commitSeq = 2
+	basis2.userRootPageID = 11
+	if _, _, _, ok := l.lookupPlanTotals(db, basis2, nil); ok {
+		t.Fatal("expected lookupPlanTotals to fail closed on grouped segment live-byte mutation")
+	}
+	refs, ok := l.lookupReferencedSet(db, basis2)
+	if !ok {
+		t.Fatal("expected lookupReferencedSet to remain valid after grouped mutation")
+	}
+	if _, exists := refs[fid]; !exists {
+		t.Fatalf("expected fid %d to remain referenced", fid)
+	}
+	l.mu.RLock()
+	gotRefs := l.totals[fid].liveRefs
+	l.mu.RUnlock()
+	if gotRefs != 3 {
+		t.Fatalf("liveRefs=%d want 3", gotRefs)
+	}
+}
+
+func TestValueLogRefTracker_EnabledForOuterLeafDB(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	dir := d.Dir()
+
+	ptrs := appendPointersInNewSegment(t, dir, 0, 1, 70_000, 4, func(i int) []byte {
+		return bytes.Repeat([]byte(fmt.Sprintf("outer-tracker-%d|", i)), 16)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	for i, ptr := range ptrs {
+		if err := b.SetPointer([]byte(fmt.Sprintf("k/%d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+
+	// First call warms tracker via fallback scan; second call MUST serve from tracker.
+	refs1, _, err := d.referencedValueLogSegmentsWithSource(context.Background())
+	if err != nil {
+		t.Fatalf("warm referencedValueLogSegmentsWithSource: %v", err)
+	}
+	refs2, src, err := d.referencedValueLogSegmentsWithSource(context.Background())
+	if err != nil {
+		t.Fatalf("second referencedValueLogSegmentsWithSource: %v", err)
+	}
+	if src != valueLogRefResolutionSourceTracker {
+		t.Fatalf("expected valueLogRefResolutionSourceTracker for outer-leaf DB, got %v", src)
+	}
+	if !reflect.DeepEqual(refs1, refs2) {
+		t.Fatalf("ref mismatch: %v vs %v", refs1, refs2)
+	}
+	leafFID, _ := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	if _, leaked := refs2[leafFID]; leaked {
+		t.Fatalf("leaf_vlog file %d leaked into referencedValueLogSegments", leafFID)
+	}
+}
+
+func BenchmarkCompactStoragePlan_100KOuterLeaves_LedgerVsScan(b *testing.B) {
+	targetLeaves := 100_000
+	if testing.Short() {
+		targetLeaves = 2_000
+	}
+	dir := b.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 512,
+			Compression:      ValueLogCompressionOff,
+		},
+	})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	b.Cleanup(func() {
+		benchmarkCloseNoErr(b, leafLog)
+		benchmarkCloseNoErr(b, db)
+	})
+
+	// Seed one ordinary ungrouped value_vlog segment referenced alongside ~100K
+	// outer leaves so both leafGenerationLedger and valueLogSegmentLedger run.
+	vlogPtrs := appendPointersInNewSegmentBench(b, dir, 0, 1, 1, 512, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('a' + i%23)}, 256)
+	})
+	if err := db.RefreshValueLogSet(); err != nil {
+		b.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	const valSize = 480
+	const batchSize = 4096
+	const keysPerLeafApprox = 8
+	totalKeys := targetLeaves * keysPerLeafApprox
+	valBuf := make([]byte, valSize)
+	for i := 0; i < totalKeys; i += batchSize {
+		end := i + batchSize
+		if end > totalKeys {
+			end = totalKeys
+		}
+		raw := db.NewBatch().(*Batch)
+		for k := i; k < end; k++ {
+			var key [16]byte
+			copy(key[:], "l6b-")
+			binary.BigEndian.PutUint64(key[4:12], uint64(k))
+			if k < len(vlogPtrs) {
+				if err := raw.SetPointer(key[:], vlogPtrs[k]); err != nil {
+					_ = raw.Close()
+					b.Fatalf("SetPointer(%d): %v", k, err)
+				}
+				continue
+			}
+			x := uint64(k)*0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
+			for j := 0; j < len(valBuf); j += 8 {
+				x ^= x << 13
+				x ^= x >> 7
+				x ^= x << 17
+				if len(valBuf)-j >= 8 {
+					binary.LittleEndian.PutUint64(valBuf[j:j+8], x)
+				}
+			}
+			if err := raw.Set(key[:], valBuf); err != nil {
+				_ = raw.Close()
+				b.Fatalf("Set(%d): %v", k, err)
+			}
+		}
+		if err := raw.Write(); err != nil {
+			_ = raw.Close()
+			b.Fatalf("Write: %v", err)
+		}
+		benchmarkCloseNoErr(b, raw)
+		if (i/batchSize)%16 == 15 && end < totalKeys {
+			if err := leafLog.rotateLeaf(); err != nil {
+				b.Fatalf("rotateLeaf: %v", err)
+			}
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		b.Fatalf("Checkpoint: %v", err)
+	}
+
+	opts := CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		DisableZeroByteValueLogCleanup: true,
+	}
+	seedStart := time.Now()
+	if _, err := db.CompactStoragePlan(context.Background(), opts); err != nil {
+		b.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+	b.Logf("seeded ledgers for ~%d outer leaves in %s", targetLeaves, time.Since(seedStart))
+
+	b.Run("Ledger", func(b *testing.B) {
+		var scans, pages, outer atomic.Uint64
+		restore := setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+			scans.Add(1)
+			pages.Add(res.counters.PagesVisited)
+			outer.Add(uint64(res.outerLeafRecords))
+		})
+		defer restore()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			db.rewritePlanLiveBytesMu.Lock()
+			db.rewritePlanLiveBytesCache = valueLogRewriteLiveBytesCache{}
+			db.rewritePlanLiveBytesMu.Unlock()
+			db.clearLeafGenerationReachabilityCaches()
+			b.StartTimer()
+			if _, err := db.CompactStoragePlan(context.Background(), opts); err != nil {
+				b.Fatalf("CompactStoragePlan(Ledger): %v", err)
+			}
+		}
+		b.StopTimer()
+		if b.N > 0 {
+			b.ReportMetric(float64(scans.Load())/float64(b.N), "scans/op")
+			b.ReportMetric(float64(pages.Load())/float64(b.N), "pages/op")
+			b.ReportMetric(float64(outer.Load())/float64(b.N), "outer_leaf_reads/op")
+		}
+	})
+
+	b.Run("FullScan", func(b *testing.B) {
+		var scans, pages, outer atomic.Uint64
+		restore := setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+			scans.Add(1)
+			pages.Add(res.counters.PagesVisited)
+			outer.Add(uint64(res.outerLeafRecords))
+		})
+		defer restore()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			if l := db.existingLeafGenerationLedger(); l != nil {
+				l.invalidate()
+			}
+			if l := db.existingValueLogSegmentLedger(); l != nil {
+				l.invalidate()
+			}
+			db.rewritePlanLiveBytesMu.Lock()
+			db.rewritePlanLiveBytesCache = valueLogRewriteLiveBytesCache{}
+			db.rewritePlanLiveBytesMu.Unlock()
+			db.clearLeafGenerationReachabilityCaches()
+			b.StartTimer()
+			if _, err := db.CompactStoragePlan(context.Background(), opts); err != nil {
+				b.Fatalf("CompactStoragePlan(FullScan): %v", err)
+			}
+		}
+		b.StopTimer()
+		if b.N > 0 {
+			b.ReportMetric(float64(scans.Load())/float64(b.N), "scans/op")
+			b.ReportMetric(float64(pages.Load())/float64(b.N), "pages/op")
+			b.ReportMetric(float64(outer.Load())/float64(b.N), "outer_leaf_reads/op")
+		}
+	})
+}

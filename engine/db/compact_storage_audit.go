@@ -43,6 +43,7 @@ type compactStorageAuditCachedRaw struct {
 }
 type compactStorageAuditRaw struct {
 	countRecords valueLogRefCounts
+	vlogSeed     *valueLogSegmentLedgerSeed
 	compactStorageAuditCachedRaw
 }
 
@@ -562,6 +563,38 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			counters:                         counters,
 		},
 	}
+	if err == nil && db.indexOuterLeavesInValueLog && db.hasOrdinaryValueLogSegments(vlogSet) && len(in.protectedRootIDs) == 0 && len(in.protectedSystemRootIDs) == 0 {
+		totals := make(map[uint32]valueLogSegmentTotals, len(result.valueLogReferencedSegments))
+		if scanOpts.CountMetadata != nil {
+			for _, slot := range raw.countRecords.slots {
+				if slot.fileID == 0 || slot.count == 0 || !isOrdinaryValueLogFileID(slot.fileID) {
+					continue
+				}
+				totals[slot.fileID] = valueLogSegmentTotals{
+					liveRefs:    slot.count,
+					liveBytes:   result.valueLogLiveBytesBySegment[slot.fileID],
+					liveRecords: result.valueLogLiveRecordsBySegment[slot.fileID],
+					hasGrouped:  result.valueLogHasGroupedBySegment[slot.fileID],
+				}
+			}
+		} else {
+			for fileID, cnt := range result.valueLogRefCounts {
+				if fileID == 0 || cnt == 0 || !isOrdinaryValueLogFileID(fileID) {
+					continue
+				}
+				totals[fileID] = valueLogSegmentTotals{
+					liveRefs:    cnt,
+					liveBytes:   result.valueLogLiveBytesBySegment[fileID],
+					liveRecords: result.valueLogLiveRecordsBySegment[fileID],
+					hasGrouped:  result.valueLogHasGroupedBySegment[fileID],
+				}
+			}
+		}
+		raw.vlogSeed = &valueLogSegmentLedgerSeed{
+			totals:         totals,
+			liveBytesValid: true,
+		}
+	}
 	if err == nil {
 		runCompactStorageSharedAuditScanHook(raw.counters)
 	}
@@ -628,6 +661,53 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 	return in, raw, stats, err
 }
 
+func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput) (compactStorageAuditCachedRaw, bool) {
+	if db == nil || !db.indexOuterLeavesInValueLog || in == nil || in.snap == nil || in.snap.state == nil || in.protectedBasisDrifted {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	if len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	leafLedger := db.leafGenerationLedger()
+	if leafLedger == nil {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	leafBasis, haveLeafBasis := captureLeafGenerationLedgerBasis(in.snap, in.manifest)
+	if !haveLeafBasis {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	leafLive, leafOK := leafLedger.lookupPlanTotals(db, leafBasis)
+	if !leafOK {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	vlogSet := in.snap.state.ValueLogSet
+	if !db.hasOrdinaryValueLogSegments(vlogSet) {
+		return compactStorageAuditCachedRaw{
+			leafGenerationLive: leafLive,
+		}, true
+	}
+	vlogLedger := db.valueLogSegmentLedger()
+	if vlogLedger == nil {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	vlogBasis := valueLogSegmentLedgerBasis{
+		commitSeq:        in.snap.state.CommitSeq,
+		userRootPageID:   in.snap.state.RootPageID,
+		systemRootPageID: in.snap.state.SystemRootPageID,
+		incarnation:      in.key.RefIncarnation,
+	}
+	refs, liveBytes, liveCopyBytes, vlogOK := vlogLedger.lookupPlanTotals(db, vlogBasis, vlogSet)
+	if !vlogOK {
+		return compactStorageAuditCachedRaw{}, false
+	}
+	return compactStorageAuditCachedRaw{
+		valueLogReferencedSegments:     refs,
+		valueLogLiveBytesBySegment:     liveBytes,
+		valueLogLiveCopyBytesBySegment: liveCopyBytes,
+		leafGenerationLive:             leafLive,
+	}, true
+}
+
 func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession, allowStale bool) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, bool, error) {
 	var aggregate CompactStorageAuditStats
 	maxAttempts := 2
@@ -647,9 +727,17 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			}
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
 		}
-		var raw compactStorageAuditRaw
+		var (
+			raw       compactStorageAuditRaw
+			didScan   bool
+			ledgerHit bool
+		)
 		if !in.protectedBasisDrifted && session != nil && session.valid && session.key == in.key {
 			raw.compactStorageAuditCachedRaw = session.raw
+			aggregate.StructuralReuseHits++
+		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(in); ok {
+			raw.compactStorageAuditCachedRaw = cached
+			ledgerHit = true
 			aggregate.StructuralReuseHits++
 		} else {
 			raw, err = db.scanCompactStorageAudit(ctx, in)
@@ -658,6 +746,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				in.close()
 				return nil, compactStorageAuditRaw{}, aggregate, false, err
 			}
+			didScan = true
 			addCompactStorageAuditStats(&aggregate, raw.counters)
 			aggregate.StructuralReuseMisses++
 			if session != nil && session.valid {
@@ -693,6 +782,31 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(in.protectedRootIDs, in.protectedSystemRootIDs)
 					}
 					db.storeCachedLeafGenerationLiveStats(cacheKey, raw.leafGenerationLive)
+				}
+			}
+			if didScan && !ledgerHit && db.indexOuterLeavesInValueLog && !in.protectedBasisDrifted && len(in.protectedRootIDs) == 0 && len(in.protectedSystemRootIDs) == 0 && in.snap != nil && in.snap.state != nil {
+				if raw.leafGenerationLive.Generations != nil {
+					if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
+						if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
+							leafLedger.seed(leafBasis, raw.leafGenerationLive.Generations)
+							if !db.readOnly && !db.publicationPoisoned.Load() {
+								db.persistLeafGenerationLedger()
+							}
+						}
+					}
+				}
+				if raw.vlogSeed != nil {
+					if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+						vlogLedger.seed(valueLogSegmentLedgerBasis{
+							commitSeq:        in.snap.state.CommitSeq,
+							userRootPageID:   in.snap.state.RootPageID,
+							systemRootPageID: in.snap.state.SystemRootPageID,
+							incarnation:      in.key.RefIncarnation,
+						}, raw.vlogSeed.totals, raw.vlogSeed.liveBytesValid)
+						if !db.readOnly && !db.publicationPoisoned.Load() {
+							db.persistValueLogSegmentLedger()
+						}
+					}
 				}
 			}
 			return in, raw, aggregate, true, nil

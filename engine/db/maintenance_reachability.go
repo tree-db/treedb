@@ -74,6 +74,8 @@ type maintenanceReachabilityResult struct {
 	rootUsesAllOuterLeafRefs         map[uint64]bool
 	valueLogLiveBytesBySegment       map[uint32]int64
 	valueLogLiveCopyBytesBySegment   map[uint32]int64
+	valueLogLiveRecordsBySegment     map[uint32]int64
+	valueLogHasGroupedBySegment      map[uint32]bool
 	leafGenerationLive               leafGenerationLiveScanStats
 	leafFileIDs                      map[uint32]struct{}
 	baseLeafFileIDs                  map[uint32]struct{}
@@ -331,6 +333,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		liveBytes   int64
 		liveRecords int64
 		pointers    uint64
+		hasGrouped  bool
 	}
 	type memoEntry struct {
 		leafTotals        leafGenerationSubtreeStats
@@ -454,6 +457,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if collectLive {
 					if page.ValuePtrIsGrouped(ptr) {
+						if page.ValuePtrSubIndex(ptr) > 0 {
+							tally.hasGrouped = true
+						}
 						if ptr.Offset < 4 {
 							return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 						}
@@ -464,6 +470,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						}
 						start := ptr.Offset - 4
 						if _, ok := starts[start]; ok {
+							tally.hasGrouped = true
 							result.counters.GroupedRecordDedupeHits++
 							segmentTallies[ptr.FileID] = tally
 							return nil
@@ -499,6 +506,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			if collectLive {
 				if page.ValuePtrIsGrouped(ptr) {
+					if page.ValuePtrSubIndex(ptr) > 0 {
+						tally.hasGrouped = true
+					}
 					if ptr.Offset < 4 {
 						return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 					}
@@ -882,6 +892,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				tally.liveBytes += local.liveBytes
 				tally.liveRecords += local.liveRecords
 				tally.pointers += local.pointers
+				tally.hasGrouped = tally.hasGrouped || local.hasGrouped
 				segmentTallies[fileID] = tally
 			}
 			result.counters.PointerProjections += local.pointers
@@ -1469,6 +1480,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						}
 						if collectLive {
 							if page.ValuePtrIsGrouped(ptr) {
+								if page.ValuePtrSubIndex(ptr) > 0 {
+									tally.hasGrouped = true
+								}
 								if ptr.Offset < 4 {
 									return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 								}
@@ -1479,6 +1493,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								}
 								start := ptr.Offset - 4
 								if _, ok := starts[start]; ok {
+									tally.hasGrouped = true
 									result.counters.GroupedRecordDedupeHits++
 									segmentTallies[ptr.FileID] = tally
 									continue
@@ -1511,6 +1526,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					if collectLive {
 						if page.ValuePtrIsGrouped(ptr) {
+							if page.ValuePtrSubIndex(ptr) > 0 {
+								tally.hasGrouped = true
+							}
 							if ptr.Offset < 4 {
 								return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 							}
@@ -1612,6 +1630,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				copyBytes = 0
 			}
 			result.valueLogLiveCopyBytesBySegment[fileID] = copyBytes
+			if result.valueLogLiveRecordsBySegment == nil {
+				result.valueLogLiveRecordsBySegment = make(map[uint32]int64, len(segmentTallies))
+			}
+			result.valueLogLiveRecordsBySegment[fileID] = tally.liveRecords
+			if tally.hasGrouped {
+				if result.valueLogHasGroupedBySegment == nil {
+					result.valueLogHasGroupedBySegment = make(map[uint32]bool)
+				}
+				result.valueLogHasGroupedBySegment[fileID] = true
+			}
 		}
 	}
 	result.counters.SharedScans = 1

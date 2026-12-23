@@ -312,3 +312,50 @@ func TestNormalizeRequirementsMultiFieldGroupedFallback(t *testing.T) {
 		t.Fatalf("expected ErrResourceConflict, got %v", err)
 	}
 }
+
+func TestOwnedObligationIndexChunkedRefundWhenOneLeafSurvives(t *testing.T) {
+	field := ReachabilityColumnManifest
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+
+	const numChunks = 4
+	const count = ownedObligationIndexSlabChunkSlots * numChunks
+	src := makeBenchObligations(count, field, false)
+	backing, err := newResourceObligationBacking(&owner, src, field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withBacking := owner.Bytes()
+
+	root, err := buildOwnedResourceObligationIndex(backing, &owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkCharge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(resourceAllocationSlab{}))) +
+		retainedalloc.AllocationCharge(uint64(ownedObligationIndexSlabChunkSlots)*uint64(unsafe.Sizeof(ownedObligationIndexSlabNode{})))
+	if got, want := owner.Bytes(), withBacking+numChunks*chunkCharge; got != want {
+		t.Fatalf("built owner bytes=%d want %d (4 chunks)", got, want)
+	}
+	// Walk to a leaf node (left == nil && right == nil) and retain only it.
+	leaf := root
+	for leaf.left != nil || leaf.right != nil {
+		if leaf.left != nil {
+			leaf = leaf.left
+		} else {
+			leaf = leaf.right
+		}
+	}
+	if !leaf.retainAllocation() {
+		t.Fatal("failed to retain leaf")
+	}
+	backing.release()
+	releaseOwnedResourceObligationIndex(root)
+	// Unrelated 3 chunks must be refunded immediately; only the leaf's chunk remains.
+	if got, want := owner.Bytes(), withBacking+chunkCharge; got != want {
+		t.Fatalf("after releasing root with 1 surviving leaf: owner bytes=%d want %d (1 chunk)", got, want)
+	}
+	releaseOwnedResourceObligationIndex(leaf)
+	if owner.Bytes() != 0 {
+		t.Fatalf("after releasing leaf: leaked %d bytes", owner.Bytes())
+	}
+}

@@ -139,8 +139,21 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 		if err := col.flushBufferedWrites(); err != nil {
 			t.Fatalf("flushBufferedWrites[%d]: %v", i, err)
 		}
-		if _, found, err := col.GetRow(id, nil); err != nil || !found {
-			t.Fatalf("GetRow(%s) after flush: found=%v err=%v", id, found, err)
+		// Verify publication directly in a fresh backend snapshot rather than
+		// GetRow/GetInto, which can hit the write buffer if a flush dropped work.
+		snap := col.db.AcquireSnapshot()
+		if snap == nil {
+			t.Fatalf("AcquireSnapshot[%d] returned nil", i)
+		}
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil {
+			_ = snap.Close()
+			t.Fatalf("catalogForSnapshot[%d]: %v", i, err)
+		}
+		_, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), id, nil)
+		_ = snap.Close()
+		if err != nil || !found {
+			t.Fatalf("published snapshot lookup(%s) after flush: found=%v err=%v", id, found, err)
 		}
 	}
 	wg.Wait()

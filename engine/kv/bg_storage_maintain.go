@@ -19,6 +19,7 @@ import (
 
 const (
 	defaultBackgroundStorageCompactionInterval = 10 * time.Minute
+	defaultBgCompactPassTimeout                = 10 * time.Minute
 	envDisableBackgroundStorageCompaction      = "TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION"
 
 	defaultBgCompactBand1Ratio                              = 1.08
@@ -174,6 +175,7 @@ type bgStorageMaintainWorker struct {
 
 	// Injectable test seams (guarded by stateMu; nil/zero uses production defaults).
 	nowFn                   func() time.Time
+	passTimeout             time.Duration
 	writeKickThresholdBytes uint64
 	writeQuietWindow        time.Duration
 	writeKickMaxWait        time.Duration
@@ -186,6 +188,9 @@ type bgStorageMaintainWorker struct {
 	queueBacklogFn          func(db *DB) int64
 
 	runs                   atomic.Uint64
+	startedRuns            atomic.Uint64
+	inFlight               atomic.Bool
+	activeSinceUnix        atomic.Int64
 	compactions            atomic.Uint64
 	bulkIngestSkips        atomic.Uint64
 	gateSkips              atomic.Uint64
@@ -228,6 +233,18 @@ func (w *bgStorageMaintainWorker) now() time.Time {
 		return fn()
 	}
 	return time.Now()
+}
+
+func (w *bgStorageMaintainWorker) autonomousPassTimeout() time.Duration {
+	if w != nil {
+		w.stateMu.Lock()
+		d := w.passTimeout
+		w.stateMu.Unlock()
+		if d > 0 {
+			return d
+		}
+	}
+	return defaultBgCompactPassTimeout
 }
 
 func (w *bgStorageMaintainWorker) readCommitSeq(db *DB) uint64 {
@@ -368,7 +385,9 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 			case <-w.kickCh:
 			case <-ticker.C:
 			}
-			_, _ = w.runOnceMode(ctx, db, true)
+			passCtx, passCancel := context.WithTimeout(ctx, w.autonomousPassTimeout())
+			_, _ = w.runOnceMode(passCtx, db, true)
+			passCancel()
 		}
 	}()
 }
@@ -763,6 +782,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	if db.backend == nil || db.backend.IsClosing() {
 		return false, nil
 	}
+	w.startedRuns.Add(1)
+	w.inFlight.Store(true)
+	w.activeSinceUnix.Store(now.Unix())
+	defer func() {
+		w.inFlight.Store(false)
+		w.activeSinceUnix.Store(0)
+	}()
 	if autonomous && db.backend.BulkIngestActive() {
 		w.bulkIngestDeferred.Store(true)
 		if !db.backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
@@ -1724,6 +1750,9 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	out["treedb.bg_storage_compact.enabled"] = fmt.Sprintf("%t", w.Enabled())
 	out["treedb.bg_storage_compact.interval_ms"] = fmt.Sprintf("%d", w.interval.Milliseconds())
 	out["treedb.bg_storage_compact.runs"] = fmt.Sprintf("%d", w.runs.Load())
+	out["treedb.bg_storage_compact.started_runs"] = fmt.Sprintf("%d", w.startedRuns.Load())
+	out["treedb.bg_storage_compact.in_flight"] = fmt.Sprintf("%t", w.inFlight.Load())
+	out["treedb.bg_storage_compact.active_since_unix"] = fmt.Sprintf("%d", w.activeSinceUnix.Load())
 	out["treedb.bg_storage_compact.compactions"] = fmt.Sprintf("%d", w.compactions.Load())
 	out["treedb.bg_storage_compact.bulk_ingest_skips_total"] = fmt.Sprintf("%d", w.bulkIngestSkips.Load())
 	out["treedb.bg_storage_compact.gate_skips_total"] = fmt.Sprintf("%d", w.gateSkips.Load())

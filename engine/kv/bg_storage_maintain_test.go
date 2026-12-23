@@ -2008,3 +2008,135 @@ func TestBgStorageMaintain_CommitChurnIncompleteRotationDoesNotStarveRatioCoreDe
 		t.Fatalf("expected partial collection ratio to remain deferred after core debt cleared: acted=%v hookRunCalls=%d", acted2, hookRunCalls.Load())
 	}
 }
+
+func TestBackgroundStorageCompaction_AutonomousPassTimeoutUnwindsAndTracksInFlight(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if defaultBgCompactPassTimeout != 10*time.Minute {
+		t.Fatalf("defaultBgCompactPassTimeout=%v want 10m", defaultBgCompactPassTimeout)
+	}
+
+	pass1Started := make(chan struct{})
+	pass1Canceled := make(chan error, 1)
+	pass2Done := make(chan struct{}, 1)
+	var attempt atomic.Int32
+
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.passTimeout = 80 * time.Millisecond
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return makeMockStoragePlan(100<<20, 20<<20), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		if attempt.Add(1) == 1 {
+			close(pass1Started)
+			<-ctx.Done()
+			pass1Canceled <- ctx.Err()
+			return CompactStorageStats{}, ctx.Err()
+		}
+		select {
+		case pass2Done <- struct{}{}:
+		default:
+		}
+		return CompactStorageStats{
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+				GenerationsDeleted: 1,
+				BytesDeleted:       20 << 20,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	db.KickBackgroundStorageCompaction()
+	select {
+	case <-pass1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("autonomous pass 1 did not start in time")
+	}
+
+	// While pass 1 is blocked inside compactCore, observability stats must report
+	// in_flight=true, started_runs=1, active_since_unix>0, runs=0.
+	inFlightStats := db.Stats()
+	if inFlightStats["treedb.bg_storage_compact.in_flight"] != "true" {
+		t.Fatalf("expected in_flight=true while blocked, got %q", inFlightStats["treedb.bg_storage_compact.in_flight"])
+	}
+	if inFlightStats["treedb.bg_storage_compact.started_runs"] != "1" {
+		t.Fatalf("expected started_runs=1 while blocked, got %q", inFlightStats["treedb.bg_storage_compact.started_runs"])
+	}
+	if inFlightStats["treedb.bg_storage_compact.active_since_unix"] == "0" {
+		t.Fatalf("expected active_since_unix > 0 while blocked, got %q", inFlightStats["treedb.bg_storage_compact.active_since_unix"])
+	}
+	if inFlightStats["treedb.bg_storage_compact.runs"] != "0" {
+		t.Fatalf("expected runs=0 while blocked, got %q", inFlightStats["treedb.bg_storage_compact.runs"])
+	}
+
+	select {
+	case ctxErr := <-pass1Canceled:
+		if !errors.Is(ctxErr, context.DeadlineExceeded) {
+			t.Fatalf("expected autonomous pass timeout DeadlineExceeded, got %v", ctxErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("autonomous pass 1 was not canceled by passTimeout")
+	}
+
+	// Wait for pass 1 to finish unwinding and clear in_flight / active_since_unix.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !w.inFlight.Load() && w.runs.Load() == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	afterPass1 := db.Stats()
+	if afterPass1["treedb.bg_storage_compact.in_flight"] != "false" {
+		t.Fatalf("expected in_flight=false after timeout unwind, got %q", afterPass1["treedb.bg_storage_compact.in_flight"])
+	}
+	if afterPass1["treedb.bg_storage_compact.active_since_unix"] != "0" {
+		t.Fatalf("expected active_since_unix=0 after timeout unwind, got %q", afterPass1["treedb.bg_storage_compact.active_since_unix"])
+	}
+	if afterPass1["treedb.bg_storage_compact.started_runs"] != "1" || afterPass1["treedb.bg_storage_compact.runs"] != "1" {
+		t.Fatalf("expected started_runs=1 runs=1 after timeout unwind, got started=%q runs=%q",
+			afterPass1["treedb.bg_storage_compact.started_runs"], afterPass1["treedb.bg_storage_compact.runs"])
+	}
+
+	// Clear timeout-induced backoff and kick again to prove Start's loop remains healthy.
+	w.stateMu.Lock()
+	w.noProgressStreak = 0
+	w.backoffUntil = time.Time{}
+	w.noProgressStreakAtomic.Store(0)
+	w.backoffUntilUnix.Store(0)
+	w.stateMu.Unlock()
+
+	db.KickBackgroundStorageCompaction()
+	select {
+	case <-pass2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start loop did not run subsequent pass after timeout unwind")
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !w.inFlight.Load() && w.runs.Load() == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	afterPass2 := db.Stats()
+	if afterPass2["treedb.bg_storage_compact.started_runs"] != "2" || afterPass2["treedb.bg_storage_compact.runs"] != "2" {
+		t.Fatalf("expected started_runs=2 runs=2 after pass 2, got started=%q runs=%q",
+			afterPass2["treedb.bg_storage_compact.started_runs"], afterPass2["treedb.bg_storage_compact.runs"])
+	}
+	if afterPass2["treedb.bg_storage_compact.in_flight"] != "false" {
+		t.Fatalf("expected in_flight=false after pass 2, got %q", afterPass2["treedb.bg_storage_compact.in_flight"])
+	}
+}

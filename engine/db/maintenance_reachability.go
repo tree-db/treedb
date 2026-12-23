@@ -579,7 +579,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		scanManifestRev uint64
 	)
 	if resumeActive {
-		scanReuseEpoch = opts.resumeSession.reuseEpoch.Load()
+		scanReuseEpoch = opts.resumeSession.beginScan()
+		defer opts.resumeSession.endScan()
 		if snap.state != nil && snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
 			scanManifestRev = snap.state.LeafGenerations.sourceManifest.ManifestRevision
 		}
@@ -588,6 +589,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	resumePlan := resumeActive && collectLeafTotals && !collectLeafFiles && !collectValueLog && !streamDirect
 	var resumeFileIDStacks [maxLeafGenerationResumeDepth + 1][]uint32
 	var resumeIncomplete [maxLeafGenerationResumeDepth + 1]bool
+	var resumeWalked *[maxLeafGenerationResumeDepth + 1]leafGenerationPageFilter
+	if resumeGC || resumePlan {
+		resumeWalked = new([maxLeafGenerationResumeDepth + 1]leafGenerationPageFilter)
+	}
 	saveResumeGC := func(pageID uint64, depth int) {
 		if !resumeGC || depth > maxLeafGenerationResumeDepth {
 			return
@@ -598,11 +603,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				slices.Sort(ids)
 				ids = slices.Compact(ids)
 			}
-			if opts.resumeSession.storeGCIfEpoch(snap.idx, pageID, depth, ids, true, scanReuseEpoch) {
+			if opts.resumeSession.storeGCForScan(snap.idx, pageID, depth, ids, scanReuseEpoch, &resumeWalked[depth]) {
 				result.resumeStored++
 			}
 			if depth > 0 {
 				resumeFileIDStacks[depth-1] = append(resumeFileIDStacks[depth-1], ids...)
+				resumeWalked[depth-1].merge(&resumeWalked[depth])
 			}
 			resumeFileIDStacks[depth] = ids[:0]
 		} else if depth > 0 {
@@ -632,6 +638,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if depth > 0 {
 					parentIdx := min(depth-1, maxLeafGenerationResumeDepth)
 					resumeFileIDStacks[parentIdx] = append(resumeFileIDStacks[parentIdx], ids...)
+					resumeWalked[parentIdx].add(pageID)
 				}
 				result.counters.MemoHits++
 				result.resumeHits++
@@ -665,6 +672,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			if resumePlan {
 				if stats, ok := opts.resumeSession.loadPlanForRev(snap.idx, pageID, true, scanManifestRev); ok {
+					if depth > 0 {
+						resumeWalked[min(depth-1, maxLeafGenerationResumeDepth)].add(pageID)
+					}
 					result.counters.MemoHits++
 					result.resumeHits++
 					leafMemo[pageID] = stats
@@ -695,6 +705,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		if resumePlan && depth <= maxLeafGenerationResumeDepth {
 			resumeIncomplete[depth] = false
+		}
+		if resumeWalked != nil {
+			if depth <= maxLeafGenerationResumeDepth {
+				resumeWalked[depth].clear()
+				resumeWalked[depth].add(pageID)
+			} else {
+				resumeWalked[maxLeafGenerationResumeDepth].add(pageID)
+			}
 		}
 		if collectLeaf {
 			runLeafGenerationSubtreeCacheMissHook(pageID)
@@ -871,9 +889,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			leafMemo[pageID] = entry.leafTotals
 		}
 		saveResumeGC(pageID, depth)
-		if resumePlan && depth <= maxLeafGenerationResumeDepth && !resumeIncomplete[depth] {
-			if opts.resumeSession.storePlanIfEpochAndRev(snap.idx, pageID, depth, entry.leafTotals, true, scanReuseEpoch, true, scanManifestRev) {
-				result.resumeStored++
+		if resumePlan && depth <= maxLeafGenerationResumeDepth {
+			if !resumeIncomplete[depth] {
+				if opts.resumeSession.storePlanForScanAndRev(snap.idx, pageID, depth, entry.leafTotals, scanReuseEpoch, &resumeWalked[depth], true, scanManifestRev) {
+					result.resumeStored++
+				}
+			}
+			if depth > 0 {
+				resumeWalked[depth-1].merge(&resumeWalked[depth])
 			}
 		}
 		if collectLeafTotals && leafCacheEffective && !verifyAlways && !resumePlan {

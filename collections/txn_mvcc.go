@@ -362,19 +362,19 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 }
 
 type txnSavepointCollection struct {
-	writes        map[string]txnStagedWrite
-	snapExisted   map[string]bool
-	snapDocCache  map[string][]byte
-	snapBaseSeq   map[string]uint64
+	writes            map[string]txnStagedWrite
+	snapExisted       map[string]bool
+	snapDocCache      map[string][]byte
+	snapBaseSeq       map[string]uint64
 	hasWrites         bool
 	meta              CollectionMeta
 	nativeIncarnation uint64
 	nativeDocGen      uint64
 	stagedCreated     bool
-	stagedDropped bool
-	schemaAltered bool
-	indexAltered  bool
-	existedInSnap bool
+	stagedDropped     bool
+	schemaAltered     bool
+	indexAltered      bool
+	existedInSnap     bool
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -1742,19 +1742,19 @@ func (tx *Transaction) Savepoint(name string) error {
 			}
 		}
 		spCols[colName] = txnSavepointCollection{
-			writes:        cloneTxnWritesMap(st.writes),
-			snapExisted:   spSnapExisted,
-			snapDocCache:  spSnapDocCache,
-			snapBaseSeq:   spSnapBaseSeq,
+			writes:            cloneTxnWritesMap(st.writes),
+			snapExisted:       spSnapExisted,
+			snapDocCache:      spSnapDocCache,
+			snapBaseSeq:       spSnapBaseSeq,
 			hasWrites:         st.hasWrites,
 			meta:              *st.meta.copy(),
 			nativeIncarnation: st.nativeIncarnation,
 			nativeDocGen:      st.nativeDocGen,
 			stagedCreated:     st.stagedCreated,
-			stagedDropped: st.stagedDropped,
-			schemaAltered: st.schemaAltered,
-			indexAltered:  st.indexAltered,
-			existedInSnap: st.existedInSnap,
+			stagedDropped:     st.stagedDropped,
+			schemaAltered:     st.schemaAltered,
+			indexAltered:      st.indexAltered,
+			existedInSnap:     st.existedInSnap,
 		}
 	}
 	tx.savepoints = append(tx.savepoints, txnSavepoint{

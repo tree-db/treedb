@@ -204,13 +204,20 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 		}
 	case compresspolicy.PromotionKeepCurrent:
 		out := base
-		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal &&
-			compresspolicy.IsZSTDCodec(promo.TargetCodec) &&
-			!base.forbidZSTD {
-			out.blockCompression = true
-			out.codec = promo.TargetCodec
-			if promo.TargetZSTDLevel > out.zstdLevel {
-				out.zstdLevel = promo.TargetZSTDLevel
+		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal ||
+			promo.SkipReason == compresspolicy.PromotionSkipParetoOptimal {
+			if compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+				if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && !base.forbidZSTD {
+					out.blockCompression = true
+					out.codec = promo.TargetCodec
+					if promo.TargetZSTDLevel > out.zstdLevel {
+						out.zstdLevel = promo.TargetZSTDLevel
+					}
+				}
+			} else if promo.TargetCodec != valuelog.BlockCodecNone {
+				out.blockCompression = true
+				out.codec = promo.TargetCodec
+				out.zstdLevel = compresspolicy.ZSTDLevelFastest
 			}
 		}
 		return out

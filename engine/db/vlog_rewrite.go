@@ -2273,13 +2273,13 @@ func applyPromotionDecisionToRewriteWriter(w *rewriteWriter, baseDec compresspol
 			w.blockCodec = valuelog.BlockCodecNone
 		}
 	case compresspolicy.PromotionKeepCurrent:
-		if promo.TargetCodec == valuelog.BlockCodecMinLZ {
+		if promo.TargetCodec != valuelog.BlockCodecNone && !compresspolicy.IsZSTDCodec(promo.TargetCodec) {
 			if forLeaf {
 				w.setLeafBlockCompression(true)
-				w.leafBlockCodec = valuelog.BlockCodecMinLZ
+				w.leafBlockCodec = promo.TargetCodec
 			} else {
 				w.blockCompression = true
-				w.blockCodec = valuelog.BlockCodecMinLZ
+				w.blockCodec = promo.TargetCodec
 			}
 			return
 		}

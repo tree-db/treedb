@@ -46,6 +46,8 @@ type COWBoundedDecoder struct {
 	fastDetach                   [24]byte
 	work                         cowDecoderWork
 	dictionary                   zstd.BorrowedDictionary
+	lz4Dict                      []byte
+	lz4DictOwner                 any
 	producerID, rawCap, inputCap uint64
 	closed                       bool
 }
@@ -319,6 +321,48 @@ func (d *COWBoundedDecoder) run() error {
 	}
 }
 
+// NewCOWBoundedDictLZ4Decoder validates exact definition provenance before
+// admission and constructs a budgeted dictionary-LZ4 decoder without validating
+// ZSTD dictionary grammar or allocating a zstd.Decoder. Both raw LZ4 history
+// dictionaries and ZSTD-formatted dictionaries are supported.
+func NewCOWBoundedDictLZ4Decoder(producerID uint64, definition []byte, dictionaryOwner any, rawCap, inputCap uint64, receipt cowDecoderReceipt, base uint64) (*COWBoundedDecoder, error) {
+	if producerID == 0 || len(definition) == 0 {
+		return nil, ErrMissingDict
+	}
+	digest := sha256.Sum256(definition)
+	if binary.BigEndian.Uint64(digest[:8]) != producerID {
+		return nil, ErrCorrupt
+	}
+	if dictionaryOwner == nil {
+		return nil, ErrCOWReadCapacity
+	}
+	if uint64(len(definition)) > math.MaxInt32 {
+		return nil, ErrCOWReadCapacity
+	}
+	sizes, err := COWBoundedDecoderRetentionSizes(rawCap, inputCap, max(rawCap, 1024))
+	if err != nil {
+		return nil, err
+	}
+	floor := retainedalloc.AllocationCharge(sizes.OwnerWrapper) + retainedalloc.AllocationCharge(rawCap) + retainedalloc.AllocationCharge(inputCap)
+	if receipt == nil || base < floor {
+		return nil, ErrCOWReadCapacity
+	}
+	initial := iterator.OrdinalScanWork{RecordLimit: 1, ByteLimit: 2 * memtable.COWRetentionAcquireWorkBytes()}
+	if ready, err := receipt.ResizeWork(base, &initial); err != nil {
+		return nil, err
+	} else if !ready {
+		return nil, ErrCOWReadCapacity
+	}
+	return &COWBoundedDecoder{
+		producerID:   producerID,
+		rawCap:       rawCap,
+		inputCap:     inputCap,
+		lz4Dict:      definition,
+		lz4DictOwner: dictionaryOwner,
+		work:         cowDecoderWork{receipt: receipt, base: base},
+	}, nil
+}
+
 // Decode preserves the original exact producer/shape/input/output contracts.
 // On every return all engine aliases of caller input/raw have been reset away;
 // the immutable definition and actual reusable decoder storage remain charged.
@@ -331,7 +375,7 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.decoder == nil {
+	if d.closed || (d.decoder == nil && len(d.lz4Dict) == 0) {
 		return nil, ErrCOWDecoderClosed
 	}
 	if frame.DictID != d.producerID {
@@ -340,7 +384,25 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	if uint64(len(payload)) > d.inputCap {
 		return nil, ErrCOWReadCapacity
 	}
-	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagKnown != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap || frame.DictID != 0 && frame.Reserved != 0 {
+	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagKnown != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap {
+		return nil, ErrCorrupt
+	}
+	if frame.DictID != 0 && frame.Reserved != 0 && BlockCodec(frame.Reserved) != BlockCodecLZ4 {
+		return nil, ErrCorrupt
+	}
+	if frame.DictID != 0 && BlockCodec(frame.Reserved) == BlockCodecLZ4 {
+		dict := d.lz4Dict
+		if len(dict) == 0 {
+			dict = d.dictionary.Data
+		}
+		out, err := decodeCOWDictLZ4Payload(payload, dict, dst)
+		if err != nil {
+			d.closeLocked()
+			return nil, err
+		}
+		return out, nil
+	}
+	if d.decoder == nil {
 		return nil, ErrCorrupt
 	}
 	if BlockCodec(frame.Reserved) == BlockCodecZSTDByteSplit4 {
@@ -598,6 +660,8 @@ func (d *COWBoundedDecoder) closeLocked() {
 		d.work.Release(zstd.BoundedControlSize())
 	}
 	d.dictionary = zstd.BorrowedDictionary{}
+	d.lz4Dict = nil
+	d.lz4DictOwner = nil
 	d.closed = true
 }
 func (d *COWBoundedDecoder) Close() {

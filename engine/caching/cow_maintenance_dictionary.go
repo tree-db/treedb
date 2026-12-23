@@ -150,7 +150,11 @@ func (s *cowMaintenanceLeafScope) ReadNativeMaintenanceDictionaryLeaf(snapshot *
 		lease.Close()
 	}()
 	input, raw = make([]byte, sizes.InputBacking), make([]byte, sizes.RawBacking)
-	decoder, err = valuelog.NewCOWBoundedDecoder(shape.DictID, owner.Bytes, owner, sizes.RawBacking, sizes.InputBacking, window, lease, charge)
+	if shape.Codec == valuelog.BlockCodecLZ4 {
+		decoder, err = valuelog.NewCOWBoundedDictLZ4Decoder(shape.DictID, owner.Bytes, owner, sizes.RawBacking, sizes.InputBacking, lease, charge)
+	} else {
+		decoder, err = valuelog.NewCOWBoundedDecoder(shape.DictID, owner.Bytes, owner, sizes.RawBacking, sizes.InputBacking, window, lease, charge)
+	}
 	if err != nil {
 		return nil, err
 	}

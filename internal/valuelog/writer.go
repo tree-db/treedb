@@ -3183,7 +3183,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		}
 	}
 
-	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(w.blockCodec)}, dst[0], k)
+	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(frameCodec)}, dst[0], k)
 	return dst, FrameStats{
 		Records:            k,
 		RawPayloadBytes:    rawPayloadBytes,

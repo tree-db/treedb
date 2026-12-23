@@ -211,7 +211,10 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		s.frame = FrameHeader{Version: prefix[0], Flags: prefix[1], K: prefix[2], Reserved: prefix[3], DictID: binary.LittleEndian.Uint64(prefix[4:12])}
 		s.DictID, s.Compressed, s.Encrypted = s.frame.DictID, s.frame.Flags&FrameFlagCompressed != 0, s.frame.Flags&FrameFlagEncrypted != 0
 		if s.frame.Reserved != 0 {
-			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecMinLZ {
+			if !s.Compressed || BlockCodec(s.frame.Reserved) > BlockCodecMinLZ {
+				return COWRecordShape{}, ErrCOWReadUnsupported
+			}
+			if s.DictID != 0 && BlockCodec(s.frame.Reserved) != BlockCodecLZ4 {
 				return COWRecordShape{}, ErrCOWReadUnsupported
 			}
 			s.Codec = BlockCodec(s.frame.Reserved)
@@ -1570,9 +1573,75 @@ func COWDecoderRetentionSizes(definitionBytes, rawCap, inputCap, windowCap uint6
 type COWDecoder struct {
 	mu                           sync.Mutex
 	decoder                      *zstd.Decoder
+	dict                         []byte
 	blockCodec                   BlockCodec
 	blockOnly, closed            bool
 	producerID, rawCap, inputCap uint64
+}
+
+// COWDictLZ4DecoderRetentionSizes describes a budgeted dictionary-LZ4 decoder
+// that retains only its dictionary copy and caller-owned scratch, with no ZSTD
+// decoder state or grammar validation.
+func COWDictLZ4DecoderRetentionSizes(definitionBytes, rawCap, inputCap uint64) (COWDecoderAllocationSizes, error) {
+	if unsafe.Sizeof(uintptr(0)) != 8 || definitionBytes == 0 || definitionBytes > math.MaxInt32 || rawCap == 0 || rawCap > math.MaxUint32 || inputCap == 0 || inputCap > math.MaxUint32 {
+		return COWDecoderAllocationSizes{}, ErrCOWReadCapacity
+	}
+	return COWDecoderAllocationSizes{OwnerWrapper: uint64(unsafe.Sizeof(COWDecoder{})), DefinitionCopy: definitionBytes, RawBacking: rawCap, InputBacking: inputCap}, nil
+}
+
+// NewCOWDictLZ4Decoder validates sha256(definition)[:8] == producerID and
+// admits a dictionary-LZ4 decoder without validating ZSTD dictionary grammar or
+// allocating a zstd.Decoder. It supports both raw LZ4 history dictionaries and
+// ZSTD-formatted dictionaries.
+func NewCOWDictLZ4Decoder(producerID uint64, definition []byte, rawCap, inputCap uint64, admit func(COWDecoderAllocationSizes) error) (*COWDecoder, error) {
+	if producerID == 0 || len(definition) == 0 {
+		return nil, ErrMissingDict
+	}
+	digest := sha256.Sum256(definition)
+	if binary.BigEndian.Uint64(digest[:8]) != producerID {
+		return nil, ErrCorrupt
+	}
+	sizes, err := COWDictLZ4DecoderRetentionSizes(uint64(len(definition)), rawCap, inputCap)
+	if err != nil {
+		return nil, err
+	}
+	if admit == nil {
+		return nil, ErrCOWReadCapacity
+	}
+	if err := admit(sizes); err != nil {
+		return nil, err
+	}
+	dictCopy := make([]byte, len(definition))
+	copy(dictCopy, definition)
+	return &COWDecoder{
+		dict:       dictCopy,
+		blockCodec: BlockCodecLZ4,
+		blockOnly:  true,
+		producerID: producerID,
+		rawCap:     rawCap,
+		inputCap:   inputCap,
+	}, nil
+}
+
+func decodeCOWDictLZ4Payload(payload, dict, dst []byte) ([]byte, error) {
+	if len(dict) == 0 {
+		return nil, ErrMissingDict
+	}
+	need := len(dst)
+	if need == 0 {
+		if len(payload) != 0 {
+			return nil, ErrCorrupt
+		}
+		return dst[:0], nil
+	}
+	n, err := lz4.UncompressBlockWithDict(payload, dst[:need:need], dict)
+	if err != nil {
+		return nil, err
+	}
+	if n != need {
+		return nil, ErrCorrupt
+	}
+	return dst[:need:need], nil
 }
 
 // COWBlockDecoderRetentionSizes describes allocation-free Snappy/LZ4/MinLZ
@@ -1663,11 +1732,16 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagKnown != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap {
 		return nil, ErrCorrupt
 	}
-	if frame.DictID != 0 && frame.Reserved != 0 {
+	if frame.DictID != 0 && frame.Reserved != 0 && BlockCodec(frame.Reserved) != BlockCodecLZ4 {
 		return nil, ErrCorrupt
 	}
-	if d.blockOnly && (frame.DictID != 0 || BlockCodec(frame.Reserved) != d.blockCodec) {
-		return nil, ErrCorrupt
+	if d.blockOnly {
+		if BlockCodec(frame.Reserved) != d.blockCodec {
+			return nil, ErrCorrupt
+		}
+		if (frame.DictID != 0) != (len(d.dict) > 0) {
+			return nil, ErrCorrupt
+		}
 	}
 	need := len(dst)
 	fastCap := need
@@ -1696,10 +1770,14 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 			out, err = s2.Decode(dst, payload)
 		}
 	case BlockCodecLZ4:
-		var n int
-		n, err = lz4.UncompressBlock(payload, dst)
-		if err == nil {
-			out = dst[:n]
+		if frame.DictID != 0 {
+			out, err = decodeCOWDictLZ4Payload(payload, d.dict, dst)
+		} else {
+			var n int
+			n, err = lz4.UncompressBlock(payload, dst)
+			if err == nil {
+				out = dst[:n]
+			}
 		}
 	case BlockCodecMinLZ:
 		var isMLZ bool
@@ -1737,6 +1815,7 @@ func (d *COWDecoder) Close() {
 		d.decoder.Close()
 		d.decoder = nil
 	}
+	d.dict = nil
 	d.closed = true
 	d.producerID, d.rawCap, d.inputCap = 0, 0, 0
 }

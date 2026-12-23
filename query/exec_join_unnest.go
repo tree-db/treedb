@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -383,18 +387,16 @@ func (cp *CompiledPlan) applyLookup(
 
 	var (
 		foreignRLSEnforced bool
-		foreignRLSPrinc    collections.Principal
-		foreignRLSPolicy   collections.RLSPolicy
+		foreignRLSRes      collections.RLSResolvedRead
 	)
 	if foreignCol.RLSEnabled() {
-		fp, fpol, fbypass, rlsErr := foreignCol.ResolveRLSPrincipal(ctx)
+		rlsRes, rlsErr := foreignCol.ResolveRLSRead(ctx)
 		if rlsErr != nil {
 			return nil, rlsErr
 		}
-		if !fbypass {
+		if !rlsRes.Bypass {
 			foreignRLSEnforced = true
-			foreignRLSPrinc = fp
-			foreignRLSPolicy = fpol
+			foreignRLSRes = rlsRes
 		}
 	}
 
@@ -514,8 +516,9 @@ func (cp *CompiledPlan) applyLookup(
 
 	// Check which lookup strategy applies.
 	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignMeta, spec.ForeignField)
-	if foreignRLSEnforced {
-		// Force Strategy 1 or Strategy 3 where full foreign documents are available for RLS checks.
+	if foreignRLSEnforced && (foreignRLSRes.RowCheckRequired || len(foreignRLSRes.Predicates) == 0) {
+		// Keep opaque ReadPredicate (and defensive empty-predicate cases) fail-closed
+		// on Strategy 1 or Strategy 3 where full foreign documents are verified via CheckRLSRead.
 		foreignIdxName = ""
 	}
 	if foreignIdxName != "" {
@@ -528,6 +531,9 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	switch {
+	case len(uniqueKeys) == 0:
+		// Short-circuit: no non-null local keys to look up (RLS principal already verified above).
+
 	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON && cp.opts.NullSemantics != NullSemanticsMongo:
 		// Strategy 1: direct _id point lookups.
 		scratch := AcquireExecutorScratch(maxMem)
@@ -584,7 +590,7 @@ func (cp *CompiledPlan) applyLookup(
 						return nil, matErr
 					}
 				}
-				allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSPrinc, foreignRLSPolicy, checkDoc)
+				allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
 				if rlsErr != nil {
 					return nil, rlsErr
 				}
@@ -628,6 +634,9 @@ func (cp *CompiledPlan) applyLookup(
 
 	case foreignIdxName != "":
 		// Strategy 2: chunked IndexedPredicateIn (512 keys/batch) via QueryRowsWithIndexes.
+		// When foreign RLS is declarative (!RowCheckRequired), always verify every
+		// foreignRLSRes.Predicates conjunct on every fetched row (never trust the
+		// join-key index match alone).
 		projFields := spec.ForeignFields
 		needFullObj := len(projFields) == 0
 		var reqFields []string
@@ -635,6 +644,23 @@ func (cp *CompiledPlan) applyLookup(
 			reqFields = append([]string{spec.ForeignField}, projFields...)
 		} else {
 			reqFields = []string{spec.ForeignField}
+		}
+		var rlsFieldSlots []int
+		if foreignRLSEnforced && !needFullObj {
+			rlsFieldSlots = make([]int, len(foreignRLSRes.Predicates))
+			fieldToSlot := make(map[string]int, len(reqFields)+len(foreignRLSRes.Predicates))
+			for i, fn := range reqFields {
+				fieldToSlot[fn] = i
+			}
+			for ri, rp := range foreignRLSRes.Predicates {
+				slot, exists := fieldToSlot[rp.Field]
+				if !exists {
+					slot = len(reqFields)
+					reqFields = append(reqFields, rp.Field)
+					fieldToSlot[rp.Field] = slot
+				}
+				rlsFieldSlots[ri] = slot
+			}
 		}
 
 		scratch := AcquireExecutorScratch(maxMem)
@@ -682,9 +708,56 @@ func (cp *CompiledPlan) applyLookup(
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
 				if !needFullObj {
-					fVals := make([]Value, len(projFields))
 					var docLoaded, docFound bool
 					var rowFmt collections.DocumentFormat
+					if foreignRLSEnforced {
+						allowed := true
+						needFullRLSCheck := false
+						for ri, rp := range foreignRLSRes.Predicates {
+							ok, needDoc := projectedScalarMatchesRLSPredicate(r.Values[rlsFieldSlots[ri]], rp)
+							if needDoc {
+								needFullRLSCheck = true
+								break
+							}
+							if !ok {
+								allowed = false
+								break
+							}
+						}
+						if needFullRLSCheck {
+							scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+							if err != nil {
+								return nil, err
+							}
+							stats.PrimaryDocsRead++
+							if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+								return nil, ErrScanLimitExceeded
+							}
+							docLoaded = true
+							if !docFound {
+								allowed = false
+							} else {
+								checkDoc := scratch.DocBuf
+								if rowFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+									var matErr error
+									checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+									if matErr != nil {
+										return nil, matErr
+									}
+								}
+								var rlsErr error
+								allowed, rlsErr = foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+								if rlsErr != nil {
+									return nil, rlsErr
+								}
+							}
+						}
+						if !allowed {
+							scratch.RowArena.Reset()
+							continue
+						}
+					}
+					fVals := make([]Value, len(projFields))
 					for fi, fn := range projFields {
 						var fv Value
 						if r.Values[fi+1].Kind == collections.ProjectedScalarOther {
@@ -727,6 +800,24 @@ func (cp *CompiledPlan) applyLookup(
 					if !found {
 						continue
 					}
+					if foreignRLSEnforced {
+						checkDoc := scratch.DocBuf
+						if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+							var matErr error
+							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+							if matErr != nil {
+								return nil, matErr
+							}
+						}
+						allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+						if rlsErr != nil {
+							return nil, rlsErr
+						}
+						if !allowed {
+							scratch.RowArena.Reset()
+							continue
+						}
+					}
 					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
@@ -741,137 +832,224 @@ func (cp *CompiledPlan) applyLookup(
 		}
 
 	default:
-		// Strategy 3: bounded MaxMemoryBytes arena hash table fallback via scan.
-		projFields := append([]string{spec.ForeignField}, spec.ForeignFields...)
-		needFullObj := len(spec.ForeignFields) == 0
-		baseProj, err := foreignCol.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
-		if err != nil {
-			return nil, err
+		// Strategy 3: columnar semi-join IN pushdown (when eligible) or parallel
+		// bounded-memory row scan fallback.
+		workers := cp.opts.Workers
+		if workers <= 0 {
+			workers = runtime.GOMAXPROCS(0)
+			if workers < 1 {
+				workers = 1
+			}
 		}
-		defer baseProj.Close()
 
-		var mat *collections.StoredDocumentJSONMaterializer
-		if foreignFmt == collections.DocumentFormatTemplateV1 {
-			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
+		checkKeyNeeded := func(cand Value) bool {
+			fh := HashValue(cand)
+			for _, idx := range seenHashes[fh] {
+				if ValuesEqualForGroup(uniqueKeys[idx], cand, cp.opts.NullSemantics) {
+					return true
+				}
+			}
+			return false
+		}
+
+		usedColumnar := false
+		if colMatches, handled, colErr := cp.tryLookupColumnarSemiJoin(
+			ctx, foreignCol, foreignMeta, spec, uniqueKeys, checkKeyNeeded,
+			foreignRLSEnforced, foreignRLSRes, workers, memUsed, maxMem, stats,
+		); colErr != nil {
+			return nil, colErr
+		} else if handled {
+			usedColumnar = true
+			sort.Slice(colMatches, func(i, j int) bool {
+				if colMatches[i].partIdx != colMatches[j].partIdx {
+					return colMatches[i].partIdx < colMatches[j].partIdx
+				}
+				return colMatches[i].rowIdx < colMatches[j].rowIdx
+			})
+			for _, m := range colMatches {
+				if err := addForeignMatch(m.key, m.obj); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		if !usedColumnar {
+			projFields := append([]string{spec.ForeignField}, spec.ForeignFields...)
+			needFullObj := len(spec.ForeignFields) == 0
+
+			type rowLookupMatch struct {
+				docID []byte
+				key   Value
+				obj   Value
+			}
+			var (
+				mergeMu       sync.Mutex
+				mergedMatches []rowLookupMatch
+				totalDocs     atomic.Int64
+				totalFullMats atomic.Int64
+				totalMem      atomic.Int64
+			)
+			totalMem.Store(memUsed)
+			prevDocs := stats.PrimaryDocsRead
+
+			err = foreignCol.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(_ int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+				proj, pErr := foreignCol.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
+				if pErr != nil {
+					return pErr
+				}
+				defer proj.Close()
+
+				var mat *collections.StoredDocumentJSONMaterializer
+				if foreignFmt == collections.DocumentFormatTemplateV1 {
+					mat, pErr = foreignCol.NewStoredDocumentJSONMaterializer()
+					if pErr != nil {
+						return pErr
+					}
+					defer mat.Close()
+				}
+
+				scratch := AcquireExecutorScratch(maxMem)
+				defer scratch.Release()
+				scratch.EnsureTuple(len(projFields))
+
+				var (
+					localMatches  []rowLookupMatch
+					localDocs     int64
+					localFullMats int64
+					n             int64
+				)
+				for {
+					if n&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					rec, ok, err := next()
+					if err != nil {
+						return err
+					}
+					if !ok {
+						break
+					}
+					if foreignRLSEnforced {
+						checkDoc := rec.Document
+						if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+							var matErr error
+							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+							if matErr != nil {
+								return matErr
+							}
+						}
+						allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+						if rlsErr != nil {
+							return rlsErr
+						}
+						if !allowed {
+							continue
+						}
+					}
+					n++
+					if cp.opts.MaxScanDocs > 0 {
+						if prevDocs+totalDocs.Add(1) > cp.opts.MaxScanDocs {
+							return ErrScanLimitExceeded
+						}
+					} else {
+						localDocs++
+					}
+					_, err = proj.Extract(rec.Document, scratch.Projected)
+					if err != nil {
+						return err
+					}
+					var fk Value
+					if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
+						fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						if err != nil {
+							return err
+						}
+					} else {
+						fk = ValueFromProjectedScalar(scratch.Projected[0])
+					}
+					if cp.opts.NullSemantics == NullSemanticsSQL && fk.IsNullOrMissing() {
+						scratch.RowArena.Reset()
+						continue
+					}
+					// Only retain foreign rows whose join key is needed by at least one local row!
+					needed := checkKeyNeeded(fk)
+					if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
+						for _, elem := range fk.Elems {
+							if checkKeyNeeded(elem) {
+								needed = true
+								break
+							}
+						}
+					}
+					if !needed {
+						scratch.RowArena.Reset()
+						continue
+					}
+					var obj Value
+					if !needFullObj {
+						fVals := make([]Value, len(spec.ForeignFields))
+						for fi, fn := range spec.ForeignFields {
+							var fv Value
+							if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
+								fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								if err != nil {
+									return err
+								}
+							} else {
+								fv = ValueFromProjectedScalar(scratch.Projected[fi+1])
+							}
+							fVals[fi] = CloneValueOwned(fv)
+						}
+						obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
+					} else {
+						obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						if err != nil {
+							return err
+						}
+						localFullMats++
+					}
+					fkOwned := CloneValueOwned(fk)
+					idCopy := bytes.Clone(rec.ID)
+					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + int64(len(idCopy)) + 32
+					if maxMem > 0 && totalMem.Add(delta) > maxMem {
+						return ErrMemoryLimitExceeded
+					}
+					localMatches = append(localMatches, rowLookupMatch{
+						docID: idCopy,
+						key:   fkOwned,
+						obj:   obj,
+					})
+					scratch.RowArena.Reset()
+				}
+				if localDocs > 0 {
+					totalDocs.Add(localDocs)
+				}
+				if localFullMats > 0 {
+					totalFullMats.Add(localFullMats)
+				}
+				if len(localMatches) > 0 {
+					mergeMu.Lock()
+					mergedMatches = append(mergedMatches, localMatches...)
+					mergeMu.Unlock()
+				}
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
-			defer mat.Close()
-		}
+			stats.PrimaryDocsRead += totalDocs.Load()
+			stats.FullDocsMaterialized += totalFullMats.Load()
 
-		scratch := AcquireExecutorScratch(maxMem)
-		defer scratch.Release()
-		scratch.EnsureTuple(len(projFields))
-
-		err = foreignCol.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: 1}, func(_ int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
-			var n int64
-			for {
-				if n&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+			sort.Slice(mergedMatches, func(i, j int) bool {
+				return bytes.Compare(mergedMatches[i].docID, mergedMatches[j].docID) < 0
+			})
+			for _, m := range mergedMatches {
+				if err := addForeignMatch(m.key, m.obj); err != nil {
+					return nil, err
 				}
-				rec, ok, err := next()
-				if err != nil {
-					return err
-				}
-				if !ok {
-					return nil
-				}
-				if foreignRLSEnforced {
-					checkDoc := rec.Document
-					if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
-						var matErr error
-						checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
-						if matErr != nil {
-							return matErr
-						}
-					}
-					allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSPrinc, foreignRLSPolicy, checkDoc)
-					if rlsErr != nil {
-						return rlsErr
-					}
-					if !allowed {
-						continue
-					}
-				}
-				n++
-				stats.PrimaryDocsRead++
-				if cp.opts.MaxScanDocs > 0 && (n > cp.opts.MaxScanDocs || stats.PrimaryDocsRead > cp.opts.MaxScanDocs) {
-					return ErrScanLimitExceeded
-				}
-				_, err = baseProj.Extract(rec.Document, scratch.Projected)
-				if err != nil {
-					return err
-				}
-				var fk Value
-				if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
-					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-					if err != nil {
-						return err
-					}
-				} else {
-					fk = ValueFromProjectedScalar(scratch.Projected[0])
-				}
-				if cp.opts.NullSemantics == NullSemanticsSQL && fk.IsNullOrMissing() {
-					scratch.RowArena.Reset()
-					continue
-				}
-				// Only retain foreign rows whose join key is needed by at least one local row!
-				needed := false
-				checkKeyNeeded := func(cand Value) bool {
-					fh := HashValue(cand)
-					for _, idx := range seenHashes[fh] {
-						if ValuesEqualForGroup(uniqueKeys[idx], cand, cp.opts.NullSemantics) {
-							return true
-						}
-					}
-					return false
-				}
-				needed = checkKeyNeeded(fk)
-				if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
-					for _, elem := range fk.Elems {
-						if checkKeyNeeded(elem) {
-							needed = true
-							break
-						}
-					}
-				}
-				if !needed {
-					scratch.RowArena.Reset()
-					continue
-				}
-				var obj Value
-				if !needFullObj {
-					fVals := make([]Value, len(spec.ForeignFields))
-					for fi, fn := range spec.ForeignFields {
-						var fv Value
-						if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
-							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-							if err != nil {
-								return err
-							}
-						} else {
-							fv = ValueFromProjectedScalar(scratch.Projected[fi+1])
-						}
-						fVals[fi] = CloneValueOwned(fv)
-					}
-					obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
-				} else {
-					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-					if err != nil {
-						return err
-					}
-					stats.FullDocsMaterialized++
-				}
-				if err := addForeignMatch(CloneValueOwned(fk), obj); err != nil {
-					return err
-				}
-				scratch.RowArena.Reset()
 			}
-		})
-		if err != nil {
-			return nil, err
 		}
 	}
 
@@ -1041,6 +1219,269 @@ func (cp *CompiledPlan) applyLookup(
 		stats.MemoryBytesUsed = outMem
 	}
 	return out, nil
+}
+
+type columnarLookupMatch struct {
+	partIdx int
+	rowIdx  int
+	key     Value
+	obj     Value
+}
+
+func isColumnarIntZoneType(vt collections.ColumnStoreValueType) bool {
+	switch vt {
+	case collections.ColumnStoreValueInt64,
+		collections.ColumnStoreValueInt32,
+		collections.ColumnStoreValueInt16,
+		collections.ColumnStoreValueInt8,
+		collections.ColumnStoreValueUint32,
+		collections.ColumnStoreValueUint16,
+		collections.ColumnStoreValueUint8:
+		return true
+	default:
+		return false
+	}
+}
+
+func projectedScalarMatchesRLSPredicate(ps collections.ProjectedScalar, pred collections.RLSPredicate) (matched bool, needFullDoc bool) {
+	if pred.Field == "" {
+		return false, false
+	}
+	if pred.IsInt64 {
+		switch ps.Kind {
+		case collections.ProjectedScalarInt64:
+			if pred.Op == collections.RLSPredicateEq {
+				return ps.Int64 == pred.IntVal, false
+			}
+			if pred.Op == collections.RLSPredicateIn {
+				for _, want := range pred.IntVals {
+					if ps.Int64 == want {
+						return true, false
+					}
+				}
+				return false, false
+			}
+			return false, false
+		case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
+			return false, false
+		default:
+			return false, true
+		}
+	}
+	switch ps.Kind {
+	case collections.ProjectedScalarString:
+		s := string(ps.Bytes)
+		if pred.Op == collections.RLSPredicateEq {
+			return s == pred.StrVal, false
+		}
+		if pred.Op == collections.RLSPredicateIn {
+			for _, want := range pred.StrVals {
+				if s == want {
+					return true, false
+				}
+			}
+			return false, false
+		}
+		return false, false
+	case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
+		return false, false
+	default:
+		return false, true
+	}
+}
+
+// tryLookupColumnarSemiJoin pushes a small (<= 64 keys), homogeneous, non-Mongo
+// scalar lookup IN predicate directly into ScanProjectedColumnsParallel with
+// EnforceRLS: true so non-matching foreign parts/granules are pruned with
+// PrimaryDocsRead == 0. Returns (nil, false, nil) to fall back to parallel row
+// scan when ineligible or unsupported.
+func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
+	ctx context.Context,
+	foreignCol *collections.Collection,
+	foreignMeta collections.CollectionMeta,
+	spec *LookupSpec,
+	uniqueKeys []Value,
+	checkKeyNeeded func(Value) bool,
+	foreignRLSEnforced bool,
+	foreignRLSRes collections.RLSResolvedRead,
+	workers int,
+	baseMem int64,
+	maxMem int64,
+	stats *ExecutionStats,
+) ([]columnarLookupMatch, bool, error) {
+	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 {
+		return nil, false, nil
+	}
+	if len(uniqueKeys) == 0 || len(uniqueKeys) > 64 {
+		return nil, false, nil
+	}
+	if foreignRLSEnforced && foreignRLSRes.RowCheckRequired {
+		return nil, false, nil
+	}
+	if spec.ForeignField == "_id" || isMetadataField(spec.ForeignField) {
+		return nil, false, nil
+	}
+	for _, fn := range spec.ForeignFields {
+		if isMetadataField(fn) {
+			return nil, false, nil
+		}
+	}
+
+	// Require homogeneous key type: all KindInt64 or all KindString.
+	firstKind := uniqueKeys[0].Kind
+	if firstKind != KindInt64 && firstKind != KindString {
+		return nil, false, nil
+	}
+	for i := 1; i < len(uniqueKeys); i++ {
+		if uniqueKeys[i].Kind != firstKind {
+			return nil, false, nil
+		}
+	}
+
+	layout, err := collections.ResolveTypedStorageLayout(foreignMeta)
+	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+		return nil, false, nil
+	}
+	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
+	for _, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if key != "" {
+			fieldByPath[key] = f
+		}
+	}
+
+	fkField, ok := fieldByPath[spec.ForeignField]
+	if !ok || fkField.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(fkField.ValueType) {
+		return nil, false, nil
+	}
+	if firstKind == KindInt64 && !isColumnarIntZoneType(fkField.ValueType) {
+		return nil, false, nil
+	}
+	if firstKind == KindString && fkField.ValueType != collections.ColumnStoreValueString {
+		return nil, false, nil
+	}
+
+	colNames := make([]string, 1+len(spec.ForeignFields))
+	fkName := fkField.Name
+	if fkName == "" {
+		fkName = fkField.Path
+	}
+	colNames[0] = fkName
+	for i, path := range spec.ForeignFields {
+		f, exists := fieldByPath[path]
+		if !exists || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+			return nil, false, nil
+		}
+		name := f.Name
+		if name == "" {
+			name = f.Path
+		}
+		colNames[i+1] = name
+	}
+
+	zp := collections.ColumnZonePredicate{
+		Column: colNames[0],
+		Op:     collections.ColumnZoneOpIn,
+	}
+	if firstKind == KindString {
+		zp.IsString = true
+		zp.StrSet = make([]string, len(uniqueKeys))
+		for i, k := range uniqueKeys {
+			zp.StrSet[i] = string(k.Bytes)
+		}
+	} else {
+		zp.IntSet = make([]int64, len(uniqueKeys))
+		for i, k := range uniqueKeys {
+			zp.IntSet[i] = k.I64
+		}
+	}
+
+	var (
+		scanCount     atomic.Int64
+		totalMem      atomic.Int64
+		workerTuples  = make([][]Value, workers)
+		workerMatches = make([][]columnarLookupMatch, workers)
+	)
+	totalMem.Store(baseMem)
+
+	scanStats, err := foreignCol.ScanProjectedColumnsParallel(ctx, colNames, collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		ZonePredicates:                []collections.ColumnZonePredicate{zp},
+		EnforceRLS:                    true,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if workerID < 0 || workerID >= workers {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		visCount := columnarBatchVisibleRows(batch)
+		if n := scanCount.Add(visCount); cp.opts.MaxScanDocs > 0 && n > cp.opts.MaxScanDocs {
+			return ErrScanLimitExceeded
+		}
+		if batch.Rows == 0 || visCount == 0 {
+			return nil
+		}
+		tuple := workerTuples[workerID]
+		if len(tuple) < len(colNames) {
+			tuple = make([]Value, len(colNames))
+			workerTuples[workerID] = tuple
+		}
+		local := workerMatches[workerID]
+		for r := 0; r < batch.Rows; r++ {
+			if r&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if batch.Visible != nil && !batch.Visible[r] {
+				continue
+			}
+			fillTupleFromColumnBatch(tuple[:1], batch.Columns[:1], r)
+			fk := tuple[0]
+			if fk.IsNullOrMissing() || !checkKeyNeeded(fk) {
+				continue
+			}
+			fillTupleFromColumnBatch(tuple, batch.Columns, r)
+			fkOwned := CloneValueOwned(tuple[0])
+			fVals := make([]Value, len(spec.ForeignFields))
+			for fi := range spec.ForeignFields {
+				fVals[fi] = CloneValueOwned(tuple[fi+1])
+			}
+			obj := buildProjectedForeignObject(spec.ForeignFields, fVals)
+			delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + 32
+			if maxMem > 0 && totalMem.Add(delta) > maxMem {
+				return ErrMemoryLimitExceeded
+			}
+			local = append(local, columnarLookupMatch{
+				partIdx: batch.PartIdx,
+				rowIdx:  r,
+				key:     fkOwned,
+				obj:     obj,
+			})
+		}
+		workerMatches[workerID] = local
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	stats.RowsExamined += scanCount.Load()
+	recordColumnarScanStats(stats, scanStats)
+	var mergedMatches []columnarLookupMatch
+	for _, wm := range workerMatches {
+		mergedMatches = append(mergedMatches, wm...)
+	}
+	return mergedMatches, true, nil
 }
 
 func buildProjectedForeignObject(fields []string, vals []Value) Value {

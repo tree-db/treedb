@@ -831,9 +831,6 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.ObservedSourceBytesPending += size
 				continue
 			}
-			if opts.observedSourceOutcomeOut != nil {
-				opts.observedSourceOutcomeOut[id] = nil
-			}
 			candidates[id] = candidate{path: f.Path, size: size, observed: true}
 		}
 	} else {
@@ -966,23 +963,40 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		}
 		zombieFileIDs := make(map[uint32]struct{}, len(candidates))
 		for id := range candidates {
-			if err := db.closeSystemValueLogWriterIfFileID(id); err != nil {
-				return stats, err
+			var retireErr error
+			if hook := db.testValueLogGCMarkZombieHook; hook != nil {
+				retireErr = hook(id)
 			}
-			if err := vm.MarkZombie(id); err != nil {
-				return stats, err
+			if retireErr == nil {
+				retireErr = db.closeSystemValueLogWriterIfFileID(id)
+			}
+			if retireErr == nil {
+				retireErr = vm.MarkZombie(id)
+			}
+			if retireErr != nil {
+				if opts.observedSourceOutcomeOut != nil {
+					opts.observedSourceOutcomeOut[id] = retireErr
+					delete(candidates, id)
+					continue
+				}
+				return stats, retireErr
+			}
+			if opts.observedSourceOutcomeOut != nil {
+				opts.observedSourceOutcomeOut[id] = nil
 			}
 			zombieFileIDs[id] = struct{}{}
 		}
-		db.evictLeafPageReadCacheFileIDs(zombieFileIDs)
-		if err := db.publishValueLogSetNoRefresh(); err != nil {
-			return stats, err
+		if len(zombieFileIDs) > 0 {
+			db.evictLeafPageReadCacheFileIDs(zombieFileIDs)
+			if err := db.publishValueLogSetNoRefresh(); err != nil {
+				return stats, err
+			}
+			// The new current topology no longer selects these files. Persistent
+			// durable-root resource tokens and snapshot ValueLogSets now own any
+			// required physical retention, so the capability's cloned pins can drop
+			// before releasing this operation's local manager set.
+			recoverableRoots.Release()
 		}
-		// The new current topology no longer selects these files. Persistent
-		// durable-root resource tokens and snapshot ValueLogSets now own any
-		// required physical retention, so the capability's cloned pins can drop
-		// before releasing this operation's local manager set.
-		recoverableRoots.Release()
 	}
 
 	if set != nil {

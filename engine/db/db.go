@@ -200,6 +200,9 @@ type DB struct {
 	// Test hook used to invalidate a value-log GC recoverable-root capability
 	// immediately before its destructive revalidation.
 	testValueLogGCBeforeRevalidateHook func()
+	// Test hook used to inject a segment-local retirement failure inside
+	// valueLogGC before closing writers / marking a candidate zombie.
+	testValueLogGCMarkZombieHook func(id uint32) error
 
 	postValueLogGCHookMu sync.Mutex
 	postValueLogGCHook   func() error

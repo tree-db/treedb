@@ -626,12 +626,13 @@ type columnarLateTopNSpec struct {
 	topKCap int
 
 	// Phase 1: minimal filter + ORDER BY columns.
-	phase1Cols          []string
-	phase1FullSlots     []int
-	phase1Filter        *CompiledExpr
-	phase1FastFilter    []columnarFastPred
-	hasPhase1FastFilter bool
-	phase1OrderBy       []compiledOrderBy
+	phase1Cols           []string
+	phase1FullSlots      []int
+	phase1Filter         *CompiledExpr
+	phase1FastFilter     []columnarFastPred
+	phase1ResidualFilter []*CompiledExpr
+	hasPhase1FastFilter  bool
+	phase1OrderBy        []compiledOrderBy
 
 	// Direct-field ORDER BY keys already captured in Phase 1 heap entries
 	// (value is full-tuple slot index, or -1 if order key is a non-field expr).
@@ -820,20 +821,22 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		phase2FullSlots = append(phase2FullSlots, fullSlot)
 	}
 
-	fastPreds, hasFast := compileColumnarFastFilter(phase1Filter)
+	fastPreds, residualPreds := compileColumnarFastFilterSplit(phase1Filter)
+	hasFast := len(fastPreds) > 0 && len(residualPreds) == 0
 
 	spec := &columnarLateTopNSpec{
-		topKCap:             topKCap,
-		phase1Cols:          phase1Cols,
-		phase1FullSlots:     phase1FullSlots,
-		phase1Filter:        phase1Filter,
-		phase1FastFilter:    fastPreds,
-		hasPhase1FastFilter: hasFast,
-		phase1OrderBy:       phase1OrderBy,
-		orderKeyToFullSlot:  orderKeyToFullSlot,
-		phase2Cols:          phase2Cols,
-		phase2FullSlots:     phase2FullSlots,
-		topKBoundSlot:       -1,
+		topKCap:              topKCap,
+		phase1Cols:           phase1Cols,
+		phase1FullSlots:      phase1FullSlots,
+		phase1Filter:         phase1Filter,
+		phase1FastFilter:     fastPreds,
+		phase1ResidualFilter: residualPreds,
+		hasPhase1FastFilter:  hasFast,
+		phase1OrderBy:        phase1OrderBy,
+		orderKeyToFullSlot:   orderKeyToFullSlot,
+		phase2Cols:           phase2Cols,
+		phase2FullSlots:      phase2FullSlots,
+		topKBoundSlot:        -1,
 	}
 
 	// Enable shared int64/string Top-K part- and granule-level zone pruning and
@@ -1255,7 +1258,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	}
 
 	var phase1FastFilter []columnarFastPred
-	if spec.hasPhase1FastFilter && len(spec.phase1FastFilter) > 0 {
+	hasResidualFilter := len(spec.phase1ResidualFilter) > 0
+	if len(spec.phase1FastFilter) > 0 {
 		phase1FastFilter = make([]columnarFastPred, len(spec.phase1FastFilter))
 		copy(phase1FastFilter, spec.phase1FastFilter)
 	}
@@ -1273,6 +1277,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		maxScan <= 0 &&
 		topKBound != nil &&
 		!includeDocIDs &&
+		!hasResidualFilter &&
 		len(phase1FastFilter) > 0 &&
 		isInfallibleTopNExpr(spec.phase1Filter) &&
 		fastFilterHasExpensiveDictLikeOnOtherCol(spec.phase1Cols, phase1FastFilter, spec.topKBoundSlot, spec.topKBoundCol)
@@ -1299,6 +1304,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			}
 		}
 		nonFilterSlots := make(map[int]bool, len(spec.phase1Cols))
+		for _, re := range spec.phase1ResidualFilter {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, ob := range spec.phase1OrderBy {
 			collectCompiledExprSlots(ob.expr, nonFilterSlots)
 		}
@@ -2550,7 +2558,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 						return recordFatal(ErrScanLimitExceeded)
 					}
 				}
-				hasDirectOrder := len(directOrderSlots) == len(spec.phase1OrderBy)
+				hasDirectOrder := len(directOrderSlots) == len(spec.phase1OrderBy) && !hasResidualFilter
 				if useAllRows {
 					for r := 0; r < batch.Rows; r++ {
 						if r&1023 == 0 {
@@ -2568,6 +2576,16 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 							}
 						} else {
 							fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+							if hasResidualFilter {
+								pass, rErr := evalResidualExprs(spec.phase1ResidualFilter, scratch.Tuple[:numPhase1], emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+								if rErr != nil {
+									return recordFatal(rErr)
+								}
+								if !pass {
+									scratch.RowArena.Reset()
+									continue
+								}
+							}
 							if err := considerRow(r, physRowFor(r)); err != nil {
 								return err
 							}
@@ -2590,6 +2608,16 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 							}
 						} else {
 							fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+							if hasResidualFilter {
+								pass, rErr := evalResidualExprs(spec.phase1ResidualFilter, scratch.Tuple[:numPhase1], emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+								if rErr != nil {
+									return recordFatal(rErr)
+								}
+								if !pass {
+									scratch.RowArena.Reset()
+									continue
+								}
+							}
 							if err := considerRow(r, physRowFor(r)); err != nil {
 								return err
 							}

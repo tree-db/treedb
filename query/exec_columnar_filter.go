@@ -25,6 +25,8 @@ const (
 	colPredDictGt
 	colPredDictGte
 	colPredDictIn
+	colPredIsNull
+	colPredIsNotNull
 )
 
 // columnarFastPred is a compiled single-column predicate that can execute
@@ -48,166 +50,311 @@ type columnarFastPred struct {
 	negated          bool
 }
 
+func isNullPredKind(k columnarFastPredKind) bool {
+	return k == colPredIsNull || k == colPredIsNotNull
+}
+
+// columnarColumnHasNoNulls reports whether col is guaranteed to contain zero
+// NULL/Missing values across [0, n) without consulting per-row bitmaps or
+// dictionary code bounds.
+func columnarColumnHasNoNulls(col *collections.ProjectedColumnSlice, n int) bool {
+	if col.Valid != nil || col.Missing != nil {
+		return false
+	}
+	switch col.Kind {
+	case collections.ProjectedColumnInt64:
+		return len(col.Int64s) >= n
+	case collections.ProjectedColumnFloat64:
+		return len(col.Float64s) >= n
+	case collections.ProjectedColumnBool:
+		return len(col.Bools) >= n
+	case collections.ProjectedColumnBytes:
+		return len(col.Bytes) >= n
+	case collections.ProjectedColumnString:
+		if col.DictBytes == nil && len(col.DictOffsets) <= 1 && col.Dict == nil {
+			return len(col.Strings) >= n
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// columnarColumnNeedsFullNullCheck reports whether determining NULL/Missing for
+// a row in col must check dictionary code bounds or backing-slice lengths in
+// addition to Valid/Missing bitmaps (matching fillTupleFromColumnBatch).
+func columnarColumnNeedsFullNullCheck(col *collections.ProjectedColumnSlice, n int) bool {
+	switch col.Kind {
+	case collections.ProjectedColumnInt64:
+		return len(col.Int64s) < n
+	case collections.ProjectedColumnFloat64:
+		return len(col.Float64s) < n
+	case collections.ProjectedColumnBool:
+		return len(col.Bools) < n
+	case collections.ProjectedColumnBytes:
+		return len(col.Bytes) < n
+	case collections.ProjectedColumnString:
+		if col.DictBytes != nil || len(col.DictOffsets) > 1 || col.Dict != nil {
+			return true
+		}
+		return len(col.Strings) < n
+	default:
+		return true
+	}
+}
+
+// columnarRowIsNullOrMissingFull reports whether row r of col materializes to
+// KindNull or KindMissing in fillTupleFromColumnBatch.
+func columnarRowIsNullOrMissingFull(col *collections.ProjectedColumnSlice, r int) bool {
+	if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+		return true
+	}
+	switch col.Kind {
+	case collections.ProjectedColumnInt64:
+		return r >= len(col.Int64s)
+	case collections.ProjectedColumnFloat64:
+		return r >= len(col.Float64s)
+	case collections.ProjectedColumnBool:
+		return r >= len(col.Bools)
+	case collections.ProjectedColumnBytes:
+		return r >= len(col.Bytes)
+	case collections.ProjectedColumnString:
+		if col.DictBytes != nil {
+			code, ok := colDictCodeAt(col, r)
+			return !ok || code < 0 || int(code) >= len(col.DictBytes)
+		}
+		if len(col.DictOffsets) > 1 {
+			code, ok := colDictCodeAt(col, r)
+			return !ok || code < 0 || int(code)+1 >= len(col.DictOffsets)
+		}
+		if col.Dict != nil {
+			code, ok := colDictCodeAt(col, r)
+			return !ok || code < 0 || int(code) >= len(col.Dict)
+		}
+		return r >= len(col.Strings)
+	default:
+		return true
+	}
+}
+
+func columnarNullPredRowMatches(col *collections.ProjectedColumnSlice, r int, isNotNull bool, fullCheck bool) bool {
+	var isNull bool
+	if fullCheck {
+		isNull = columnarRowIsNullOrMissingFull(col, r)
+	} else {
+		isNull = columnarRowIsNullOrMissing(col, r)
+	}
+	if isNotNull {
+		return !isNull
+	}
+	return isNull
+}
+
+// evalResidualExprs evaluates a slice of residual AND-conjunct expressions on a
+// materialized row tuple, returning true iff every conjunct evaluates truthy.
+func evalResidualExprs(residual []*CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (bool, error) {
+	for _, re := range residual {
+		ok, err := re.EvalBool(tuple, meta, arena, semantics)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// compileColumnarFastFilterSplit extracts every top-level AND conjunct that
+// compiles into a columnarFastPred and returns any remaining conjuncts as
+// residual EvalBool expressions.
+func compileColumnarFastFilterSplit(ce *CompiledExpr) (pushed []columnarFastPred, residual []*CompiledExpr) {
+	if ce == nil {
+		return nil, nil
+	}
+	var walk func(e *CompiledExpr)
+	walk = func(e *CompiledExpr) {
+		if e == nil {
+			return
+		}
+		if e.kind == ExprBinary && e.binOp == OpAnd {
+			walk(e.left)
+			walk(e.right)
+			return
+		}
+		if pred, ok := compileColumnarFastPredConjunct(e); ok {
+			pushed = append(pushed, pred)
+			return
+		}
+		residual = append(residual, e)
+	}
+	walk(ce)
+	return pushed, residual
+}
+
+func compileColumnarFastPredConjunct(e *CompiledExpr) (columnarFastPred, bool) {
+	if e == nil {
+		return columnarFastPred{}, false
+	}
+	if e.kind == ExprUnary && (e.unOp == OpIsNull || e.unOp == OpIsNotNull) &&
+		e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
+		k := colPredIsNull
+		if e.unOp == OpIsNotNull {
+			k = colPredIsNotNull
+		}
+		return columnarFastPred{
+			slotIdx: e.child.slotIdx,
+			kind:    k,
+		}, true
+	}
+	if e.kind == ExprInList && !e.inHasNull && !e.matchArrayElem && len(e.inList) > 0 && e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
+		allInt := true
+		allStr := true
+		for _, v := range e.inList {
+			if v.Kind != KindInt64 {
+				allInt = false
+			}
+			if v.Kind != KindString {
+				allStr = false
+			}
+		}
+		if allInt {
+			set := make(map[int64]struct{}, len(e.inList))
+			for _, v := range e.inList {
+				set[v.I64] = struct{}{}
+			}
+			return columnarFastPred{
+				slotIdx: e.child.slotIdx,
+				kind:    colPredIntIn,
+				intSet:  set,
+				negated: e.negated,
+			}, true
+		}
+		if allStr {
+			set := make(map[string]struct{}, len(e.inList))
+			for _, v := range e.inList {
+				set[v.AsString()] = struct{}{}
+			}
+			return columnarFastPred{
+				slotIdx: e.child.slotIdx,
+				kind:    colPredDictIn,
+				strSet:  set,
+				negated: e.negated,
+			}, true
+		}
+	}
+	if e.kind == ExprBinary && e.binOp == OpOr {
+		if slot, needles, ok := extractOrContainsLike(e); ok {
+			var ac *ahoCorasickMatcher
+			if len(needles) >= ahoCorasickNeedleThreshold {
+				ac = compileAhoCorasick(needles)
+			}
+			return columnarFastPred{
+				slotIdx:   slot,
+				kind:      colPredDictMultiLike,
+				ac:        ac,
+				acNeedles: needles,
+			}, true
+		}
+	}
+	if e.kind == ExprLike && e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
+		pred := columnarFastPred{
+			slotIdx:         e.child.slotIdx,
+			kind:            colPredDictLike,
+			likeFast:        e.likeFast,
+			likeNeedle:      e.likeNeedle,
+			likePattern:     e.patternBytes,
+			caseInsensitive: e.caseInsensitive,
+			negated:         e.negated,
+		}
+		if !pred.caseInsensitive && pred.likeFast == likeFastGeneral {
+			if lit := extractLongestLikeLiteral(pred.likePattern); len(lit) >= 2 {
+				pred.prefilterLiteral = lit
+			}
+		}
+		return pred, true
+	}
+	if e.kind == ExprBinary && e.left != nil && e.right != nil {
+		var slot int
+		var lit Value
+		var op BinaryOp
+		if e.left.kind == ExprFieldRef && e.left.slotIdx >= 0 && len(e.left.subPath) == 0 && e.right.kind == ExprLiteral {
+			slot = e.left.slotIdx
+			lit = e.right.lit
+			op = e.binOp
+		} else if e.right.kind == ExprFieldRef && e.right.slotIdx >= 0 && len(e.right.subPath) == 0 && e.left.kind == ExprLiteral {
+			slot = e.right.slotIdx
+			lit = e.left.lit
+			op = flipZoneBinOp(e.binOp)
+		} else {
+			return columnarFastPred{}, false
+		}
+		if lit.Kind == KindInt64 {
+			var k columnarFastPredKind
+			switch op {
+			case OpEq:
+				k = colPredIntEq
+			case OpNeq:
+				k = colPredIntNeq
+			case OpLt:
+				k = colPredIntLt
+			case OpLte:
+				k = colPredIntLte
+			case OpGt:
+				k = colPredIntGt
+			case OpGte:
+				k = colPredIntGte
+			default:
+				return columnarFastPred{}, false
+			}
+			return columnarFastPred{
+				slotIdx: slot,
+				kind:    k,
+				intVal:  lit.I64,
+			}, true
+		}
+		if lit.Kind == KindString {
+			var k columnarFastPredKind
+			switch op {
+			case OpEq:
+				k = colPredDictEq
+			case OpNeq:
+				k = colPredDictNeq
+			case OpLt:
+				k = colPredDictLt
+			case OpLte:
+				k = colPredDictLte
+			case OpGt:
+				k = colPredDictGt
+			case OpGte:
+				k = colPredDictGte
+			default:
+				return columnarFastPred{}, false
+			}
+			return columnarFastPred{
+				slotIdx: slot,
+				kind:    k,
+				strVal:  lit.Bytes,
+			}, true
+		}
+	}
+	return columnarFastPred{}, false
+}
+
 // compileColumnarFastFilter compiles an AND-conjunction of simple int64
-// comparisons and dictionary-string LIKE/EQ/NEQ predicates into a flat slice
-// of columnarFastPreds. Returns (preds, true) only when the entire filter is
-// covered (zero residual); otherwise returns (nil, false) to use EvalBool.
+// comparisons, dictionary-string LIKE/EQ/NEQ predicates, and single-column
+// IS NULL / IS NOT NULL predicates into a flat slice of columnarFastPreds.
+// Returns (preds, true) only when the entire filter is covered (zero residual);
+// otherwise returns (nil, false) to use EvalBool.
 func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 	if ce == nil {
 		return nil, false
 	}
-	var out []columnarFastPred
-	var walk func(e *CompiledExpr) bool
-	walk = func(e *CompiledExpr) bool {
-		if e == nil {
-			return false
-		}
-		if e.kind == ExprBinary && e.binOp == OpAnd {
-			return walk(e.left) && walk(e.right)
-		}
-		if e.kind == ExprInList && !e.inHasNull && !e.matchArrayElem && len(e.inList) > 0 && e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
-			allInt := true
-			allStr := true
-			for _, v := range e.inList {
-				if v.Kind != KindInt64 {
-					allInt = false
-				}
-				if v.Kind != KindString {
-					allStr = false
-				}
-			}
-			if allInt {
-				set := make(map[int64]struct{}, len(e.inList))
-				for _, v := range e.inList {
-					set[v.I64] = struct{}{}
-				}
-				out = append(out, columnarFastPred{
-					slotIdx: e.child.slotIdx,
-					kind:    colPredIntIn,
-					intSet:  set,
-					negated: e.negated,
-				})
-				return true
-			}
-			if allStr {
-				set := make(map[string]struct{}, len(e.inList))
-				for _, v := range e.inList {
-					set[v.AsString()] = struct{}{}
-				}
-				out = append(out, columnarFastPred{
-					slotIdx: e.child.slotIdx,
-					kind:    colPredDictIn,
-					strSet:  set,
-					negated: e.negated,
-				})
-				return true
-			}
-		}
-		if e.kind == ExprBinary && e.binOp == OpOr {
-			if slot, needles, ok := extractOrContainsLike(e); ok {
-				var ac *ahoCorasickMatcher
-				if len(needles) >= ahoCorasickNeedleThreshold {
-					ac = compileAhoCorasick(needles)
-				}
-				out = append(out, columnarFastPred{
-					slotIdx:   slot,
-					kind:      colPredDictMultiLike,
-					ac:        ac,
-					acNeedles: needles,
-				})
-				return true
-			}
-		}
-		if e.kind == ExprLike && e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
-			pred := columnarFastPred{
-				slotIdx:         e.child.slotIdx,
-				kind:            colPredDictLike,
-				likeFast:        e.likeFast,
-				likeNeedle:      e.likeNeedle,
-				likePattern:     e.patternBytes,
-				caseInsensitive: e.caseInsensitive,
-				negated:         e.negated,
-			}
-			if !pred.caseInsensitive && pred.likeFast == likeFastGeneral {
-				if lit := extractLongestLikeLiteral(pred.likePattern); len(lit) >= 2 {
-					pred.prefilterLiteral = lit
-				}
-			}
-			out = append(out, pred)
-			return true
-		}
-		if e.kind == ExprBinary && e.left != nil && e.right != nil {
-			var slot int
-			var lit Value
-			var op BinaryOp
-			if e.left.kind == ExprFieldRef && e.left.slotIdx >= 0 && len(e.left.subPath) == 0 && e.right.kind == ExprLiteral {
-				slot = e.left.slotIdx
-				lit = e.right.lit
-				op = e.binOp
-			} else if e.right.kind == ExprFieldRef && e.right.slotIdx >= 0 && len(e.right.subPath) == 0 && e.left.kind == ExprLiteral {
-				slot = e.right.slotIdx
-				lit = e.left.lit
-				op = flipZoneBinOp(e.binOp)
-			} else {
-				return false
-			}
-			if lit.Kind == KindInt64 {
-				var k columnarFastPredKind
-				switch op {
-				case OpEq:
-					k = colPredIntEq
-				case OpNeq:
-					k = colPredIntNeq
-				case OpLt:
-					k = colPredIntLt
-				case OpLte:
-					k = colPredIntLte
-				case OpGt:
-					k = colPredIntGt
-				case OpGte:
-					k = colPredIntGte
-				default:
-					return false
-				}
-				out = append(out, columnarFastPred{
-					slotIdx: slot,
-					kind:    k,
-					intVal:  lit.I64,
-				})
-				return true
-			}
-			if lit.Kind == KindString {
-				var k columnarFastPredKind
-				switch op {
-				case OpEq:
-					k = colPredDictEq
-				case OpNeq:
-					k = colPredDictNeq
-				case OpLt:
-					k = colPredDictLt
-				case OpLte:
-					k = colPredDictLte
-				case OpGt:
-					k = colPredDictGt
-				case OpGte:
-					k = colPredDictGte
-				default:
-					return false
-				}
-				out = append(out, columnarFastPred{
-					slotIdx: slot,
-					kind:    k,
-					strVal:  lit.Bytes,
-				})
-				return true
-			}
-		}
-		return false
-	}
-	if !walk(ce) || len(out) == 0 {
+	pushed, residual := compileColumnarFastFilterSplit(ce)
+	if len(residual) != 0 || len(pushed) == 0 {
 		return nil, false
 	}
-	return out, true
+	return pushed, true
 }
 
 func compiledExprHasDictRangePred(ce *CompiledExpr) bool {
@@ -501,10 +648,14 @@ func evalColumnarFastFilterMask(
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
-		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
+		if !isNullPredKind(p.kind) && (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
 			return nil, false
 		}
 		switch p.kind {
+		case colPredIsNull, colPredIsNotNull:
+			if (col.Valid != nil && len(col.Valid) < n) || (col.Missing != nil && len(col.Missing) < n) {
+				return nil, false
+			}
 		case colPredIntEq, colPredIntNeq, colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte, colPredIntIn:
 			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
 				return nil, false
@@ -570,10 +721,17 @@ func evalColumnarFastFilterMask(
 				} else {
 					score = 5
 				}
+			case colPredIsNull:
+				if columnarColumnHasNoNulls(&batch.Columns[p.slotIdx], n) {
+					return dstRows[:0], true
+				}
+				score = 10
 			case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
 				score = 30
 			case colPredIntNeq:
 				score = 90
+			case colPredIsNotNull:
+				score = 95
 			}
 		}
 		if score < bestScore {
@@ -593,6 +751,20 @@ func evalColumnarFastFilterMask(
 	col0 := &batch.Columns[p0.slotIdx]
 	nullable0 := col0.Valid != nil || col0.Missing != nil
 	switch p0.kind {
+	case colPredIsNull, colPredIsNotNull:
+		isNotNull := p0.kind == colPredIsNotNull
+		if columnarColumnHasNoNulls(col0, n) {
+			if isNotNull {
+				out = fillAllVisibleRowIndices(batch, out)
+			}
+			break
+		}
+		fullCheck := columnarColumnNeedsFullNullCheck(col0, n)
+		for r := 0; r < n; r++ {
+			if (vis == nil || vis[r]) && columnarNullPredRowMatches(col0, r, isNotNull, fullCheck) {
+				out = append(out, r)
+			}
+		}
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 && vis == nil {
@@ -777,6 +949,21 @@ func evalColumnarFastFilterMask(
 		nullable := col.Valid != nil || col.Missing != nil
 		w := 0
 		switch p.kind {
+		case colPredIsNull, colPredIsNotNull:
+			isNotNull := p.kind == colPredIsNotNull
+			if columnarColumnHasNoNulls(col, n) {
+				if isNotNull {
+					w = len(out)
+				}
+				break
+			}
+			fullCheck := columnarColumnNeedsFullNullCheck(col, n)
+			for _, r := range out {
+				if columnarNullPredRowMatches(col, r, isNotNull, fullCheck) {
+					out[w] = r
+					w++
+				}
+			}
 		case colPredIntEq:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {

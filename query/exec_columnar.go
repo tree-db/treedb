@@ -461,6 +461,9 @@ func computeColumnarFilterOnlyColumns(
 		if !ok {
 			return nil
 		}
+		if isNullPredKind(p.kind) {
+			continue
+		}
 		if isDictPredKind(p.kind) {
 			if f.ValueType != collections.ColumnStoreValueString || !f.Dictionary || f.Nullable {
 				return nil
@@ -1288,15 +1291,21 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 
 	zonePreds := cp.extractColumnarZonePredicates()
-	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
-	if hasFastFilter {
+	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	hasPushedFilter := len(fastFilter) > 0
+	hasResidualFilter := len(residualFilter) > 0
+	hasFastFilter := hasPushedFilter && !hasResidualFilter
+	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
 	var filterOnlyCols []bool
-	if hasFastFilter && len(zonePreds) > 0 {
+	if hasPushedFilter && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
+		for _, re := range residualFilter {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, pp := range cp.preProject {
 			collectCompiledExprSlots(pp.expr, nonFilterSlots)
 		}
@@ -1309,7 +1318,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
-	if hasFastFilter {
+	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	emptyMeta := RowMeta{}
@@ -1446,6 +1455,62 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 				for _, r := range matched {
 					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+					for _, pp := range cp.preProject {
+						v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return err
+						}
+						scratch.Tuple[pp.slotIdx] = v
+					}
+					if err := tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
+						return err
+					}
+					scratch.RowArena.Reset()
+				}
+				return nil
+			}
+		}
+		if hasPushedFilter && hasResidualFilter {
+			var matched []int
+			var ok bool
+			if allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
+				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+				ok = true
+			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+				ok = true
+			} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
+				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+				if valid {
+					if allTrue {
+						matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+					} else if impossible {
+						matched = workerSelRows[workerID][:0]
+					} else {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+					}
+					ok = true
+				}
+			} else {
+				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
+			}
+			if ok {
+				workerSelRows[workerID] = matched[:0]
+				for i, r := range matched {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+					pass, err := evalResidualExprs(residualFilter, scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return err
+					}
+					if !pass {
+						scratch.RowArena.Reset()
+						continue
+					}
 					for _, pp := range cp.preProject {
 						v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 						if err != nil {
@@ -1691,13 +1756,18 @@ func (cp *CompiledPlan) execColumnarRows(
 	}
 
 	emptyMeta := RowMeta{}
-	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
-	if hasFastFilter {
+	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	hasPushedFilter := len(fastFilter) > 0
+	hasResidualFilter := len(residualFilter) > 0
+	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	var filterOnlyCols []bool
-	if hasFastFilter && len(zonePreds) > 0 && (maxScan <= 0 || !canEarlyStop) && len(cp.postProject) > 0 {
+	if hasPushedFilter && len(zonePreds) > 0 && (maxScan <= 0 || !canEarlyStop) && len(cp.postProject) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
+		for _, re := range residualFilter {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, pp := range cp.preProject {
 			collectCompiledExprSlots(pp.expr, nonFilterSlots)
 		}
@@ -1711,7 +1781,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
-	if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
+	if hasPushedFilter && (maxScan <= 0 || !canEarlyStop) {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
@@ -1876,7 +1946,7 @@ func (cp *CompiledPlan) execColumnarRows(
 			return nil
 		}
 
-		if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
+		if hasPushedFilter && (maxScan <= 0 || !canEarlyStop) {
 			allPredsTrue := allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
 			var matched []int
 			var ok bool
@@ -1975,6 +2045,16 @@ func (cp *CompiledPlan) execColumnarRows(
 						}
 					}
 					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+					if hasResidualFilter {
+						pass, err := evalResidualExprs(residualFilter, scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return recordFatal(err)
+						}
+						if !pass {
+							scratch.RowArena.Reset()
+							return nil
+						}
+					}
 					return stageMatchedRow(r)
 				}
 				if useAllRows {

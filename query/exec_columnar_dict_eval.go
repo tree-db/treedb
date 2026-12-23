@@ -721,10 +721,14 @@ func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []co
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
-		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
+		if !isNullPredKind(p.kind) && (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
 			return false
 		}
-		if isDictPredKind(p.kind) {
+		if isNullPredKind(p.kind) {
+			if (col.Valid != nil && len(col.Valid) < n) || (col.Missing != nil && len(col.Missing) < n) {
+				return false
+			}
+		} else if isDictPredKind(p.kind) {
 			if !isDictStringColumn(col, n) {
 				return false
 			}
@@ -955,6 +959,20 @@ func evalColumnarDictFilterMaskWithLUTs(
 	nullable0 := col0.Valid != nil || col0.Missing != nil
 
 	switch p0.kind {
+	case colPredIsNull, colPredIsNotNull:
+		isNotNull := p0.kind == colPredIsNotNull
+		if columnarColumnHasNoNulls(col0, n) {
+			if isNotNull {
+				out = fillAllVisibleRowIndices(batch, out)
+			}
+			break
+		}
+		fullCheck := columnarColumnNeedsFullNullCheck(col0, n)
+		for r := 0; r < n; r++ {
+			if (vis == nil || vis[r]) && columnarNullPredRowMatches(col0, r, isNotNull, fullCheck) {
+				out = append(out, r)
+			}
+		}
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
@@ -1073,6 +1091,21 @@ func evalColumnarDictFilterMaskWithLUTs(
 		nullable := col.Valid != nil || col.Missing != nil
 		w := 0
 		switch p.kind {
+		case colPredIsNull, colPredIsNotNull:
+			isNotNull := p.kind == colPredIsNotNull
+			if columnarColumnHasNoNulls(col, n) {
+				if isNotNull {
+					w = len(out)
+				}
+				break
+			}
+			fullCheck := columnarColumnNeedsFullNullCheck(col, n)
+			for _, r := range out {
+				if columnarNullPredRowMatches(col, r, isNotNull, fullCheck) {
+					out[w] = r
+					w++
+				}
+			}
 		case colPredIntEq:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
@@ -1149,6 +1182,9 @@ func evalColumnarDictFilterMaskWithLUTs(
 
 func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *columnarFastPred, lut []uint8, r int) bool {
 	col := &batch.Columns[p.slotIdx]
+	if p.kind == colPredIsNull || p.kind == colPredIsNotNull {
+		return columnarNullPredRowMatches(col, r, p.kind == colPredIsNotNull, columnarColumnNeedsFullNullCheck(col, batch.Rows))
+	}
 	if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
 		return false
 	}
@@ -1233,6 +1269,29 @@ func rangeHasColumnarDictFilterMatch(
 
 	if len(order) == 1 {
 		switch p0.kind {
+		case colPredIsNull, colPredIsNotNull:
+			isNotNull := p0.kind == colPredIsNotNull
+			if columnarColumnHasNoNulls(col0, end) {
+				if !isNotNull {
+					return false
+				}
+				if vis == nil {
+					return true
+				}
+				for r := start; r < end; r++ {
+					if vis[r] {
+						return true
+					}
+				}
+				return false
+			}
+			fullCheck := columnarColumnNeedsFullNullCheck(col0, end)
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && columnarNullPredRowMatches(col0, r, isNotNull, fullCheck) {
+					return true
+				}
+			}
+			return false
 		case colPredIntEq:
 			v, vals := p0.intVal, col0.Int64s
 			if !nullable0 && vis == nil {
@@ -1371,6 +1430,25 @@ func rangeHasColumnarDictFilterMatch(
 	}
 
 	switch p0.kind {
+	case colPredIsNull, colPredIsNotNull:
+		isNotNull := p0.kind == colPredIsNotNull
+		if columnarColumnHasNoNulls(col0, end) {
+			if !isNotNull {
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && restMatches(r) {
+					return true
+				}
+			}
+			return false
+		}
+		fullCheck := columnarColumnNeedsFullNullCheck(col0, end)
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && columnarNullPredRowMatches(col0, r, isNotNull, fullCheck) && restMatches(r) {
+				return true
+			}
+		}
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
 		for r := start; r < end; r++ {

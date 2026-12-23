@@ -440,6 +440,136 @@ func TestNativeJSONTxnReleasesCompressionWorkspaceAfterEncode(t *testing.T) {
 	}
 }
 
+func TestNativeJSONTxnCompressionWorkspaceCapacityFallsBackToRaw(t *testing.T) {
+	const (
+		maxInFlight = uint64(8 << 20)
+		numDocs     = 16
+	)
+	pad := bytes.Repeat([]byte("a"), 20<<10)
+	doc := append(append([]byte(`{"memo":"`), pad...), []byte(`"}`)...)
+	ids := make([][]byte, numDocs)
+	docs := make([][]byte, numDocs)
+	var rawPayload uint64 = uint64(10 + len("docs"))
+	for i := 0; i < numDocs; i++ {
+		ids[i] = []byte(fmt.Sprintf("d-%04d", i))
+		docs[i] = doc
+		rawPayload += uint64(8 + len(ids[i]) + len(docs[i]))
+	}
+	ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(numDocs, rawPayload, compresspolicy.DurabilityStrictFsync)
+	if ws == 0 {
+		t.Fatalf("expected non-zero compression workspace for rawPayload=%d", rawPayload)
+	}
+
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	limits := treedb.DefaultCOWMemtableLimits()
+	limits.MaxInFlightBytes = maxInFlight
+	limits.MaxGenerationBytes = maxInFlight
+	limits.MaxTotalBytes = maxInFlight * 2
+	limits.MaxRetiredBytes = maxInFlight * 2
+	opts.COWMemtableLimits = limits
+	opts.DisableBackgroundPrune = true
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	handle, err := db.NativeSemanticBackend()
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(handle)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	meta := CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Reserve enough of the COW budget so raw staging fits while the additional
+	// compression workspace (~ws) hits ErrCOWCapacity.
+	runTight := func(name string, headroom uint64, fn func(ntx *NativeJSONTxn) error) {
+		t.Helper()
+		ntx, err := mgr.nativeJSON.Begin("docs")
+		if err != nil {
+			t.Fatalf("%s nativeJSON.Begin: %v", name, err)
+		}
+		defer func() { _ = ntx.Close() }()
+		statsOwner, ok := ntx.core.NativeAllocator().(interface{ Stats() memtable.COWStats })
+		if !ok {
+			t.Fatalf("%s NativeAllocator does not implement Stats() memtable.COWStats", name)
+		}
+		stats0 := statsOwner.Stats()
+		used := stats0.ReservedBytes
+		if used >= maxInFlight || maxInFlight-used <= headroom {
+			t.Fatalf("%s unexpected COW budget state: used=%d max=%d headroom=%d ws=%d", name, used, maxInFlight, headroom, ws)
+		}
+		fillerBytes := maxInFlight - used - headroom
+		filler, err := ntx.core.NativeAllocator().AdmitNativeBytes(fillerBytes)
+		if err != nil {
+			t.Fatalf("%s AdmitNativeBytes(filler=%d): %v", name, fillerBytes, err)
+		}
+		beforeFn := statsOwner.Stats()
+		fnErr := fn(ntx)
+		afterFn := statsOwner.Stats()
+		filler.Close()
+		if fnErr != nil {
+			t.Fatalf("%s failed instead of falling back to raw: %v (rawPayload=%d ws=%d headroom=%d)", name, fnErr, rawPayload, ws, headroom)
+		}
+		if len(ntx.members) != 1 || len(ntx.members[0].Payload) < 2 {
+			t.Fatalf("%s expected 1 member payload, got %d", name, len(ntx.members))
+		}
+		if ver := binary.LittleEndian.Uint16(ntx.members[0].Payload[:2]); ver != 1 {
+			t.Fatalf("%s expected raw v1 fallback, got ver=%d", name, ver)
+		}
+		if afterFn.ExternalLeases > beforeFn.ExternalLeases+1 {
+			t.Fatalf("%s leaked external lease: before=%d after=%d", name, beforeFn.ExternalLeases, afterFn.ExternalLeases)
+		}
+		if err := ntx.Commit(); err != nil {
+			t.Fatalf("%s Commit: %v", name, err)
+		}
+	}
+
+	runTight("insert", ws+128<<10, func(ntx *NativeJSONTxn) error {
+		return ntx.InsertBatchInto("docs", ids, docs)
+	})
+	for i := 0; i < numDocs; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil || !bytes.Equal(got, doc) {
+			t.Fatalf("inserted doc[%d] mismatch: err=%v got_len=%d", i, err, len(got))
+		}
+	}
+
+	// Verify UpdateBatchInto falls back cleanly to raw v1 too.
+	pad2 := bytes.Repeat([]byte("b"), 20<<10)
+	doc2 := append(append([]byte(`{"memo":"`), pad2...), []byte(`"}`)...)
+	updates := make([]UpdateBatchItem, numDocs)
+	for i := 0; i < numDocs; i++ {
+		updates[i] = UpdateBatchItem{
+			DocumentID: ids[i],
+			Update: func(current []byte) ([]byte, bool, error) {
+				return doc2, true, nil
+			},
+		}
+	}
+	runTight("update", 5*rawPayload+512<<10, func(ntx *NativeJSONTxn) error {
+		_, err := ntx.UpdateBatchInto("docs", updates)
+		return err
+	})
+	for i := 0; i < numDocs; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil || !bytes.Equal(got, doc2) {
+			t.Fatalf("updated doc[%d] mismatch: err=%v got_len=%d", i, err, len(got))
+		}
+	}
+}
+
 func TestNativeJSONTxnIncompressibleCompositeOverCapRefusesPrePublication(t *testing.T) {
 	dir := t.TempDir()
 	db, mgr := openLargeCompositeDurableDB(t, dir)

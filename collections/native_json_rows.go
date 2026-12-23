@@ -1824,11 +1824,20 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	var payload []byte
+	var releaseWorkspace func()
 	if compressWAL {
-		releaseWorkspace, wsErr := t.admitMemberCompressionWorkspace(g, docs)
+		var wsErr error
+		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
 		if wsErr != nil {
-			return wsErr
+			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
+				return wsErr
+			}
+			// Optional compression workspace failed admission after the raw
+			// member was already admitted; fall back to uncompressed raw v1.
+			compressWAL = false
 		}
+	}
+	if compressWAL {
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
@@ -2086,11 +2095,20 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	var payload []byte
+	var releaseWorkspace func()
 	if compressWAL {
-		releaseWorkspace, wsErr := t.admitMemberCompressionWorkspace(g, docs)
+		var wsErr error
+		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
 		if wsErr != nil {
-			return nil, wsErr
+			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
+				return nil, wsErr
+			}
+			// Optional compression workspace failed admission after the raw
+			// member was already admitted; fall back to uncompressed raw v1.
+			compressWAL = false
 		}
+	}
+	if compressWAL {
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
 			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,

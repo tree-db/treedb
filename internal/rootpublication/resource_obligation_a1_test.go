@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/internal/retainedalloc"
 )
@@ -206,5 +207,108 @@ func TestStableLogicalObligationPriorityMatchesFNV64a(t *testing.T) {
 		if got != h.Sum64() {
 			t.Fatalf("priority mismatch: got %x want %x", got, h.Sum64())
 		}
+	}
+}
+
+func TestOwnedObligationIndexSlabSingleArrayChargeAndTreapInvariants(t *testing.T) {
+	field := ReachabilityColumnManifest
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+
+	const count = 64
+	slab, nodes, err := newOwnedObligationIndexSlab(&owner, count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCharge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(resourceAllocationSlab{}))) +
+		retainedalloc.AllocationCharge(uint64(count)*uint64(unsafe.Sizeof(ownedObligationIndexSlabNode{})))
+	if slab.charge != wantCharge || owner.Bytes() != wantCharge {
+		t.Fatalf("slab charge=%d owner=%d want=%d (len=%d)", slab.charge, owner.Bytes(), wantCharge, len(nodes))
+	}
+	releaseUnusedOwnedObligationIndexSlab(slab, count)
+	if owner.Bytes() != 0 {
+		t.Fatalf("release leaked %d bytes", owner.Bytes())
+	}
+
+	// Verify BST + min-heap invariants on the zero-alloc Cartesian-tree build.
+	src := makeBenchObligations(count, field, false)
+	backing, err := newResourceObligationBacking(&owner, src, field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := buildOwnedResourceObligationIndex(backing, &owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visited := 0
+	var check func(n *stableLogicalObligationIndexNode)
+	check = func(n *stableLogicalObligationIndexNode) {
+		if n == nil {
+			return
+		}
+		if n.left != nil {
+			if !stableLogicalObligationIndexLess(n.left.key, n.key) {
+				t.Fatalf("BST violation on left child")
+			}
+			if n.left.priority < n.priority {
+				t.Fatalf("min-heap violation on left child")
+			}
+			check(n.left)
+		}
+		visited++
+		if n.right != nil {
+			if !stableLogicalObligationIndexLess(n.key, n.right.key) {
+				t.Fatalf("BST violation on right child")
+			}
+			if n.right.priority < n.priority {
+				t.Fatalf("min-heap violation on right child")
+			}
+			check(n.right)
+		}
+	}
+	check(root)
+	if visited != count {
+		t.Fatalf("visited=%d want %d", visited, count)
+	}
+	releaseOwnedResourceObligationIndex(root)
+	backing.release()
+	if owner.Bytes() != 0 {
+		t.Fatalf("leaked %d bytes", owner.Bytes())
+	}
+}
+
+func TestNormalizeRequirementsMultiFieldGroupedFallback(t *testing.T) {
+	fields := []ReachabilityField{
+		ReachabilityColumnManifest,
+		ReachabilityTypedColumnValue,
+		ReachabilityTypedColumnCode,
+	}
+	// Interleaved per-field-sorted input (matches Benchmark multi/sorted).
+	interleaved := makeBenchObligationsMultiField(30, fields, false)
+	got, err := NormalizeStableLogicalObligationRequirements(StableLogicalObligationRequirements{
+		ScopedFields: fields,
+		Obligations:  interleaved,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Obligations) != 30 {
+		t.Fatalf("len=%d want 30", len(got.Obligations))
+	}
+	for i := 1; i < len(got.Obligations); i++ {
+		if compareResourceObligationByField(got.Obligations[i-1], got.Obligations[i]) >= 0 {
+			t.Fatalf("output not strictly sorted by (field, key) at %d", i)
+		}
+	}
+	// Conflicting duplicate inside one bucket must fail with ErrResourceConflict.
+	withConflict := append([]StableLogicalObligation(nil), interleaved...)
+	dup := withConflict[0]
+	dup.Digest[0] ^= 0xff
+	withConflict = append(withConflict, dup)
+	if _, err := NormalizeStableLogicalObligationRequirements(StableLogicalObligationRequirements{
+		ScopedFields: fields,
+		Obligations:  withConflict,
+	}); !errors.Is(err, ErrResourceConflict) {
+		t.Fatalf("expected ErrResourceConflict, got %v", err)
 	}
 }

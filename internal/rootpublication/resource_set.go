@@ -3505,7 +3505,6 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 			return StableLogicalObligationRequirements{}, err
 		}
 	} else if len(requirements.Obligations) > 0 {
-		normalized = make([]StableLogicalObligation, len(requirements.Obligations))
 		strictlySorted := true
 		for i, obligation := range requirements.Obligations {
 			_, global := scoped[obligation.Reachability]
@@ -3519,29 +3518,75 @@ func NormalizeStableLogicalObligationRequirements(requirements StableLogicalObli
 			if err := validateStableLogicalObligation(obligation, obligation.Reachability); err != nil {
 				return StableLogicalObligationRequirements{}, err
 			}
-			normalized[i] = obligation
-			if i > 0 && compareResourceObligationByField(normalized[i-1], obligation) >= 0 {
+			if i > 0 && compareResourceObligationByField(requirements.Obligations[i-1], obligation) >= 0 {
 				strictlySorted = false
 			}
 		}
-		if !strictlySorted {
-			slices.SortFunc(normalized, compareResourceObligationByField)
-			write := 0
-			for _, obligation := range normalized {
-				if write > 0 {
-					prev := normalized[write-1]
-					if stableLogicalObligationSameKey(prev, obligation) {
-						if prev != obligation {
-							key := stableLogicalObligationKey(obligation)
-							return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
-						}
-						continue
-					}
-				}
-				normalized[write] = obligation
-				write++
+		if strictlySorted {
+			normalized = make([]StableLogicalObligation, len(requirements.Obligations))
+			copy(normalized, requirements.Obligations)
+		} else {
+			// Stably group into per-field buckets in sorted allFields order,
+			// sorting only buckets whose keys are out of order.
+			fieldIdx := make(map[ReachabilityField]int, len(allFields))
+			counts := make([]int, len(allFields))
+			for i, field := range allFields {
+				fieldIdx[field] = i
 			}
-			normalized = normalized[:write]
+			for _, obligation := range requirements.Obligations {
+				counts[fieldIdx[obligation.Reachability]]++
+			}
+			offsets := make([]int, len(allFields))
+			total := 0
+			for i, c := range counts {
+				offsets[i] = total
+				total += c
+			}
+			grouped := make([]StableLogicalObligation, total)
+			bucketSorted := make([]bool, len(allFields))
+			for i := range bucketSorted {
+				bucketSorted[i] = true
+			}
+			writePos := make([]int, len(allFields))
+			copy(writePos, offsets)
+			for _, obligation := range requirements.Obligations {
+				idx := fieldIdx[obligation.Reachability]
+				pos := writePos[idx]
+				if pos > offsets[idx] && !stableLogicalObligationLess(grouped[pos-1], obligation) {
+					bucketSorted[idx] = false
+				}
+				grouped[pos] = obligation
+				writePos[idx] = pos + 1
+			}
+			write := 0
+			for i, c := range counts {
+				if c == 0 {
+					continue
+				}
+				bucket := grouped[offsets[i] : offsets[i]+c]
+				if !bucketSorted[i] {
+					slices.SortFunc(bucket, compareResourceObligation)
+					for j, obligation := range bucket {
+						if j > 0 && stableLogicalObligationSameKey(bucket[j-1], obligation) {
+							if bucket[j-1] != obligation {
+								key := stableLogicalObligationKey(obligation)
+								return StableLogicalObligationRequirements{}, fmt.Errorf("%w: logical obligation %+v has conflicting immutable checksum or digest", ErrResourceConflict, key)
+							}
+							continue
+						}
+						grouped[write] = obligation
+						write++
+					}
+					continue
+				}
+				if write == offsets[i] {
+					write += c
+					continue
+				}
+				copy(grouped[write:write+c], bucket)
+				write += c
+			}
+			normalized = grouped[:write]
 		}
 	}
 	if len(normalized) > 0 {

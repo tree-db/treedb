@@ -245,12 +245,16 @@ func newOwnedObligationIndexSlab(owner *retainedalloc.Owner, count int) (*resour
 	if count <= 0 {
 		return nil, nil, nil
 	}
-	slabHeader := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(resourceAllocationSlab{})))
-	nodeCharge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(ownedObligationIndexSlabNode{})))
-	if uint64(count) > (math.MaxUint64-slabHeader)/nodeCharge {
+	slotSize := uint64(unsafe.Sizeof(ownedObligationIndexSlabNode{}))
+	if uint64(count) > math.MaxUint64/slotSize {
 		return nil, nil, retainedalloc.ErrCapacity
 	}
-	charge := slabHeader + uint64(count)*nodeCharge
+	slabHeader := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(resourceAllocationSlab{})))
+	arrayCharge := retainedalloc.AllocationCharge(uint64(count) * slotSize)
+	if arrayCharge > math.MaxUint64-slabHeader {
+		return nil, nil, retainedalloc.ErrCapacity
+	}
+	charge := slabHeader + arrayCharge
 	if err := owner.AddPending(charge); err != nil {
 		return nil, nil, err
 	}
@@ -275,12 +279,42 @@ func releaseUnusedOwnedObligationIndexSlab(slab *resourceAllocationSlab, unused 
 	}
 }
 
+// unwindCartesianRightSpine restores downward right pointers along the
+// pointer-reversed right spine and returns the treap root.
+func unwindCartesianRightSpine(spineTop *stableLogicalObligationIndexNode) *stableLogicalObligationIndexNode {
+	var root *stableLogicalObligationIndexNode
+	for spineTop != nil {
+		parent := spineTop.right
+		spineTop.right = root
+		root = spineTop
+		spineTop = parent
+	}
+	return root
+}
+
+// pushCartesianRightSpine inserts curr at the rightmost position using
+// in-node right-pointer reversal (zero extra allocations, strict O(N) total).
+// Uses strict '>' so earlier equal-priority keys stay above later keys,
+// matching insertMut's strict '<' promotion rule.
+func pushCartesianRightSpine(spineTop, curr *stableLogicalObligationIndexNode) *stableLogicalObligationIndexNode {
+	var lastPopped *stableLogicalObligationIndexNode
+	for spineTop != nil && spineTop.priority > curr.priority {
+		parent := spineTop.right
+		spineTop.right = lastPopped
+		lastPopped = spineTop
+		spineTop = parent
+	}
+	curr.left = lastPopped
+	curr.right = spineTop
+	return curr
+}
+
 // buildOwnedResourceObligationIndex constructs a fresh unshared treap from all
 // values in backing without path-cloning intermediate nodes. All nodes and
 // their resourceAllocation headers are allocated from a single admitted slab
 // with exact per-node refcounting. When backing.values is strictly sorted
 // (the normal invariant of resourceObligationBacking), the treap is built in
-// O(N) time via a monotonic-priority Cartesian-tree stack.
+// O(N) time with zero auxiliary heap allocations via right-spine pointer reversal.
 func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, error) {
 	if owner == nil || backing == nil || backing.allocation == nil || backing.allocation.owner != owner {
 		return nil, ErrResourceOwnership
@@ -295,18 +329,15 @@ func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner
 	}
 	used := 0
 	// Fast path: backing.values is sorted and deduplicated by construction.
-	// Use a Cartesian-tree stack matching insertMut's strict '<' promotion rule.
 	strictlySorted := true
-	var stack []*stableLogicalObligationIndexNode
+	var spineTop *stableLogicalObligationIndexNode
 	for i, value := range backing.values {
 		if i > 0 {
 			prev := backing.values[i-1]
 			if !stableLogicalObligationLess(prev, value) {
 				if stableLogicalObligationSameKey(prev, value) {
 					if prev != value {
-						if len(stack) > 0 {
-							releaseOwnedResourceObligationIndex(stack[0])
-						}
+						releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 						releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 						return nil, ErrResourceConflict
 					}
@@ -317,9 +348,7 @@ func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner
 			}
 		}
 		if !backing.retain() {
-			if len(stack) > 0 {
-				releaseOwnedResourceObligationIndex(stack[0])
-			}
+			releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 			releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 			return nil, ErrResourceOwnership
 		}
@@ -337,35 +366,20 @@ func buildOwnedResourceObligationIndex(backing *resourceObligationBacking, owner
 			obligation: value,
 			priority:   prio,
 		}
-		curr := &slot.node
-		var lastPopped *stableLogicalObligationIndexNode
-		for len(stack) > 0 && stack[len(stack)-1].priority > prio {
-			lastPopped = stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-		}
-		curr.left = lastPopped
-		if len(stack) > 0 {
-			stack[len(stack)-1].right = curr
-		}
-		stack = append(stack, curr)
+		spineTop = pushCartesianRightSpine(spineTop, &slot.node)
 	}
 	if strictlySorted {
 		releaseUnusedOwnedObligationIndexSlab(slab, n-used)
-		if len(stack) == 0 {
-			return nil, nil
-		}
-		return stack[0], nil
+		return unwindCartesianRightSpine(spineTop), nil
 	}
 	// Fallback if an internal caller ever passed unsorted values.
 	var root *stableLogicalObligationIndexNode
-	if len(stack) > 0 {
-		root = stack[0]
-		releaseOwnedResourceObligationIndex(root)
-		root = nil
+	if spineTop != nil {
+		releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 	}
 	// Unused slots from the aborted fast pass already had their ref dropped by
-	// releaseOwnedResourceObligationIndex(root); re-allocate a clean slab for
-	// the unsorted fallback path (rarely reached).
+	// releaseOwnedResourceObligationIndex; re-allocate a clean slab for the
+	// unsorted fallback path (rarely reached).
 	releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 	slab, nodes, err = newOwnedObligationIndexSlab(owner, n)
 	if err != nil {
@@ -511,8 +525,8 @@ func ownedObligationRefKeyLess(a, b stableLogicalObligationIndex) bool {
 
 // buildOwnedResourceObligationIndexFromRefs constructs a fresh unshared treap
 // from refs using a single slab allocation for all nodes and their
-// resourceAllocation headers. When refs is sorted, uses an O(N) Cartesian-tree
-// stack builder.
+// resourceAllocation headers. When refs is sorted, uses an O(N) zero-alloc
+// Cartesian-tree right-spine pointer reversal builder.
 func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner *retainedalloc.Owner) (*stableLogicalObligationIndexNode, error) {
 	n := len(refs)
 	if n == 0 {
@@ -524,12 +538,10 @@ func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner 
 	}
 	used := 0
 	strictlySorted := true
-	var stack []*stableLogicalObligationIndexNode
+	var spineTop *stableLogicalObligationIndexNode
 	for i, ref := range refs {
 		if ref.backing == nil || ref.backing.allocation == nil || ref.backing.allocation.owner != owner || ref.ordinal < 0 || ref.ordinal >= len(ref.backing.values) {
-			if len(stack) > 0 {
-				releaseOwnedResourceObligationIndex(stack[0])
-			}
+			releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 			releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 			return nil, ErrResourceOwnership
 		}
@@ -538,9 +550,7 @@ func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner 
 			if !stableLogicalObligationIndexLess(prev.key, ref.key) {
 				if prev.key == ref.key {
 					if prev.obligation != ref.obligation {
-						if len(stack) > 0 {
-							releaseOwnedResourceObligationIndex(stack[0])
-						}
+						releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 						releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 						return nil, ErrResourceConflict
 					}
@@ -551,9 +561,7 @@ func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner 
 			}
 		}
 		if !ref.backing.retain() {
-			if len(stack) > 0 {
-				releaseOwnedResourceObligationIndex(stack[0])
-			}
+			releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 			releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 			return nil, ErrResourceOwnership
 		}
@@ -570,27 +578,14 @@ func buildOwnedResourceObligationIndexFromRefs(refs []ownedObligationRef, owner 
 			obligation: ref.obligation,
 			priority:   prio,
 		}
-		curr := &slot.node
-		var lastPopped *stableLogicalObligationIndexNode
-		for len(stack) > 0 && stack[len(stack)-1].priority > prio {
-			lastPopped = stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-		}
-		curr.left = lastPopped
-		if len(stack) > 0 {
-			stack[len(stack)-1].right = curr
-		}
-		stack = append(stack, curr)
+		spineTop = pushCartesianRightSpine(spineTop, &slot.node)
 	}
 	if strictlySorted {
 		releaseUnusedOwnedObligationIndexSlab(slab, n-used)
-		if len(stack) == 0 {
-			return nil, nil
-		}
-		return stack[0], nil
+		return unwindCartesianRightSpine(spineTop), nil
 	}
-	if len(stack) > 0 {
-		releaseOwnedResourceObligationIndex(stack[0])
+	if spineTop != nil {
+		releaseOwnedResourceObligationIndex(unwindCartesianRightSpine(spineTop))
 	}
 	releaseUnusedOwnedObligationIndexSlab(slab, n-used)
 	slab, nodes, err = newOwnedObligationIndexSlab(owner, n)

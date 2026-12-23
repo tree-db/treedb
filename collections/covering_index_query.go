@@ -173,8 +173,8 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 							tenantBound = true
 						}
 					} else if i == len(req.Prefix) && !req.Lower.Unbounded && !req.Upper.Unbounded && req.Lower.Inclusive && req.Upper.Inclusive {
-						if ls, lok := req.Lower.Value.(string); lok && ls == p.TenantID {
-							if us, uok := req.Upper.Value.(string); uok && us == p.TenantID {
+						if ls, lok := req.Lower.Value.(string); lok && ls != "" && p.HasTenant(ls) {
+							if us, uok := req.Upper.Value.(string); uok && us == ls {
 								tenantBound = true
 							}
 						}

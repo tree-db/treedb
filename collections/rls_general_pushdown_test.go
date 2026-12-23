@@ -423,3 +423,19 @@ func TestRLS_ChangeStream_TenantIDsOnlyPrincipal(t *testing.T) {
 		t.Fatalf("cs.Next got doc=%q, want d2 (must skip unauthorized t3)", string(ev.DocumentID))
 	}
 }
+
+func TestRLS_CoveringIndexRejectsEmptyRangeBoundForTenantIDsOnlyPrincipal(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_cov_empty_range", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}]`)
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxOnlyIDs := WithPrincipal(context.Background(), Principal{TenantIDs: []string{"t1"}})
+	_, err := col.RunCoveringIndexQuery(ctxOnlyIDs, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Lower:     IndexRangeBound{Value: "", Inclusive: true},
+		Upper:     IndexRangeBound{Value: "", Inclusive: true},
+	})
+	if !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("empty range bound err=%v, want ErrRLSDenied", err)
+	}
+}

@@ -4088,8 +4088,12 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 	if targetBatchBytes <= 0 {
 		targetBatchBytes = w.opts.TargetBatchBytes
 	}
+	rowHintBatchBytes := w.compactRowHintBatchBytes
+	if rowHintBatchBytes <= 0 {
+		rowHintBatchBytes = targetBatchBytes
+	}
 	if w.batchCompactBucket == nil || w.batchCompactBucketSchema != plan.declaredSchemaHash {
-		rowHint := compactParquetRowHint(w.opts.BatchSize, targetBatchBytes, plan.compactFixedRowBytes, rgRemaining)
+		rowHint := compactParquetRowHint(w.opts.BatchSize, rowHintBatchBytes, plan.compactFixedRowBytes, rgRemaining)
 		w.batchCompactBucket = w.compactBucketPool.acquire(plan.declaredCfg.Columns, rowHint)
 		w.batchCompactBucketSchema = plan.declaredSchemaHash
 		w.batchCompactBucketGen++
@@ -4145,7 +4149,7 @@ func (w *ingestWorkerState) appendCompactParquetRow(
 			if flushErr := w.flush(ctx); flushErr != nil {
 				return nil, flushErr
 			}
-			rowHint := compactParquetRowHint(w.opts.BatchSize, targetBatchBytes, plan.compactFixedRowBytes, rgRemaining-1)
+			rowHint := compactParquetRowHint(w.opts.BatchSize, rowHintBatchBytes, plan.compactFixedRowBytes, rgRemaining-1)
 			w.batchTrustedJSON = true
 			w.batchHasDeclared = true
 			w.batchAllDeclared = true

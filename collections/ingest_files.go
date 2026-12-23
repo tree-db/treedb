@@ -518,6 +518,7 @@ func (c *Collection) beginBackgroundIndexVacuumDeferral() func() {
 type ingestCompactMemoryPolicy struct {
 	budgetLimit             int64
 	workerBatchBytes        int64
+	workerRowHintBatchBytes int64
 	poolMaxPooled           int
 	poolMaxRetainBytes      int64
 	poolMaxTotalRetainBytes int64
@@ -547,7 +548,7 @@ func computeIngestBudgetLimit(normOpts IngestFilesOptions, colCount int, canBulk
 			budgetLimit = scaled
 		}
 	}
-	if colCount >= ingestCompactWideSchemaCols && normOpts.Workers > 1 {
+	if canBulkAtomicCommit && colCount >= ingestCompactWideSchemaCols && normOpts.Workers > 1 {
 		if budgetLimit > ingestCompactMaxBulkAutoBudget {
 			budgetLimit = ingestCompactMaxBulkAutoBudget
 		}
@@ -563,8 +564,12 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 	if workerBatchBytes <= 0 {
 		workerBatchBytes = defaultIngestFilesTargetBatchBytes
 	}
+	workerRowHintBatchBytes := workerBatchBytes
 	if colCount >= ingestCompactWideSchemaCols && workerCount > 1 && budgetLimit > 0 {
 		perWorker := budgetLimit / int64(workerCount)
+		if perWorker > 0 && perWorker < workerRowHintBatchBytes {
+			workerRowHintBatchBytes = perWorker
+		}
 		if perWorker < ingestCompactMinWorkerBatchBytes {
 			perWorker = ingestCompactMinWorkerBatchBytes
 		}
@@ -574,10 +579,11 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 	}
 	poolMaxRetainBytes := max(workerBatchBytes+workerBatchBytes/4, int64(16<<20))
 	poolMaxTotalRetainBytes := int64(ingestCompactMaxPoolRetainBytes)
-	if workerCount == 1 {
-		poolMaxTotalRetainBytes = poolMaxRetainBytes
-	} else if budgetLimit > 0 && budgetLimit < poolMaxTotalRetainBytes {
+	if budgetLimit > 0 && budgetLimit < poolMaxTotalRetainBytes {
 		poolMaxTotalRetainBytes = budgetLimit
+	}
+	if workerCount == 1 && poolMaxRetainBytes < poolMaxTotalRetainBytes {
+		poolMaxTotalRetainBytes = poolMaxRetainBytes
 	}
 	poolMaxPooled := workerCount
 	commitChCap := workerCount * 2
@@ -593,6 +599,7 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 	return ingestCompactMemoryPolicy{
 		budgetLimit:             budgetLimit,
 		workerBatchBytes:        workerBatchBytes,
+		workerRowHintBatchBytes: workerRowHintBatchBytes,
 		poolMaxPooled:           poolMaxPooled,
 		poolMaxRetainBytes:      poolMaxRetainBytes,
 		poolMaxTotalRetainBytes: poolMaxTotalRetainBytes,
@@ -1446,31 +1453,32 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		go func(workerID uint32) {
 			defer workerWG.Done()
 			st := &ingestWorkerState{
-				col:                     c,
-				schema:                  schema,
-				rowMapping:              rowMapping,
-				rowCompiled:             rowCompiled,
-				rowMetaSnapshot:         meta,
-				canPrebuildRowSchema:    canPrebuildRowSchema,
-				rowPrebuildIneligible:   &rowPrebuildIneligible,
-				rowBootstrapClaimed:     &rowBootstrapClaimed,
-				rowTemplateReady:        rowTemplateReady,
-				signalRowBootstrapDone:  signalRowBootstrapDone,
-				tsvColTypes:             colTypes,
-				docFormat:               docFormat,
-				opts:                    normOpts,
-				compactTargetBatchBytes: memPolicy.workerBatchBytes,
-				canPrebuildColumn:       canPrebuildColumn,
-				canBulkAtomicCommit:     canBulkAtomicCommit,
-				prebuildInnerWorkers:    prebuildInnerWorkers,
-				canTryPrepared:          canTryPrepared,
-				preparedIneligible:      &preparedIneligible,
-				runPrefix:               runPrefix,
-				workerID:                workerID,
-				commitCh:                commitCh,
-				budget:                  budget,
-				compactBucketPool:       compactBucketPool,
-				rowsSkipped:             &rowsSkipped,
+				col:                      c,
+				schema:                   schema,
+				rowMapping:               rowMapping,
+				rowCompiled:              rowCompiled,
+				rowMetaSnapshot:          meta,
+				canPrebuildRowSchema:     canPrebuildRowSchema,
+				rowPrebuildIneligible:    &rowPrebuildIneligible,
+				rowBootstrapClaimed:      &rowBootstrapClaimed,
+				rowTemplateReady:         rowTemplateReady,
+				signalRowBootstrapDone:   signalRowBootstrapDone,
+				tsvColTypes:              colTypes,
+				docFormat:                docFormat,
+				opts:                     normOpts,
+				compactTargetBatchBytes:  memPolicy.workerBatchBytes,
+				compactRowHintBatchBytes: memPolicy.workerRowHintBatchBytes,
+				canPrebuildColumn:        canPrebuildColumn,
+				canBulkAtomicCommit:      canBulkAtomicCommit,
+				prebuildInnerWorkers:     prebuildInnerWorkers,
+				canTryPrepared:           canTryPrepared,
+				preparedIneligible:       &preparedIneligible,
+				runPrefix:                runPrefix,
+				workerID:                 workerID,
+				commitCh:                 commitCh,
+				budget:                   budget,
+				compactBucketPool:        compactBucketPool,
+				rowsSkipped:              &rowsSkipped,
 			}
 			defer st.cleanup()
 			for item := range workCh {
@@ -1664,33 +1672,34 @@ func (p *compactSortBucketPool) release(b *compactSortBucket) {
 }
 
 type ingestWorkerState struct {
-	col                     *Collection
-	schema                  *RowSchema
-	rowMapping              *ingestRowSchemaMapping
-	rowCompiled             *compiledRowSchema
-	rowMetaSnapshot         CollectionMeta
-	canPrebuildRowSchema    bool
-	rowPrebuildIneligible   *atomic.Bool
-	rowBootstrapClaimed     *atomic.Bool
-	rowTemplateReady        <-chan struct{}
-	signalRowBootstrapDone  func()
-	tsvColTypes             map[string]ColumnStoreValueType
-	docFormat               DocumentFormat
-	opts                    IngestFilesOptions
-	compactTargetBatchBytes int64
-	canPrebuildColumn       bool
-	canBulkAtomicCommit     bool
-	prebuildInnerWorkers    int
-	canTryPrepared          bool
-	preparedIneligible      *atomic.Bool
-	runPrefix               [8]byte
-	workerID                uint32
-	seq                     uint64
-	commitCh                chan<- ingestCommitBatch
-	budget                  *ingestByteBudget
-	heldBudgetBytes         int64
-	heldDirectBudgetBytes   int64
-	rowsSkipped             *atomic.Int64
+	col                      *Collection
+	schema                   *RowSchema
+	rowMapping               *ingestRowSchemaMapping
+	rowCompiled              *compiledRowSchema
+	rowMetaSnapshot          CollectionMeta
+	canPrebuildRowSchema     bool
+	rowPrebuildIneligible    *atomic.Bool
+	rowBootstrapClaimed      *atomic.Bool
+	rowTemplateReady         <-chan struct{}
+	signalRowBootstrapDone   func()
+	tsvColTypes              map[string]ColumnStoreValueType
+	docFormat                DocumentFormat
+	opts                     IngestFilesOptions
+	compactTargetBatchBytes  int64
+	compactRowHintBatchBytes int64
+	canPrebuildColumn        bool
+	canBulkAtomicCommit      bool
+	prebuildInnerWorkers     int
+	canTryPrepared           bool
+	preparedIneligible       *atomic.Bool
+	runPrefix                [8]byte
+	workerID                 uint32
+	seq                      uint64
+	commitCh                 chan<- ingestCommitBatch
+	budget                   *ingestByteBudget
+	heldBudgetBytes          int64
+	heldDirectBudgetBytes    int64
+	rowsSkipped              *atomic.Int64
 
 	// Accumulated batch across file boundaries.
 	ids                      [][]byte

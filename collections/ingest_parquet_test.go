@@ -5440,6 +5440,39 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	if singlePol.poolMaxTotalRetainBytes != singlePol.poolMaxRetainBytes {
 		t.Fatalf("single-worker poolMaxTotalRetainBytes=%d, want %d", singlePol.poolMaxTotalRetainBytes, singlePol.poolMaxRetainBytes)
 	}
+	// Single-worker with very large TargetBatchBytes still caps pool total retention
+	// at min(poolMaxRetainBytes, ingestCompactMaxPoolRetainBytes, budgetLimit).
+	hugeSingleOpts := singleOpts
+	hugeSingleOpts.TargetBatchBytes = 512 << 20
+	hugeSingleBudget := int64(192 << 20)
+	hugeSinglePol := computeIngestCompactMemoryPolicy(hugeSingleOpts, 1, 105, hugeSingleBudget)
+	if hugeSinglePol.workerBatchBytes != hugeSingleOpts.TargetBatchBytes {
+		t.Fatalf("huge single-worker workerBatchBytes=%d, want %d", hugeSinglePol.workerBatchBytes, hugeSingleOpts.TargetBatchBytes)
+	}
+	if hugeSinglePol.poolMaxTotalRetainBytes != hugeSingleBudget {
+		t.Fatalf("huge single-worker poolMaxTotalRetainBytes=%d, want %d", hugeSinglePol.poolMaxTotalRetainBytes, hugeSingleBudget)
+	}
+
+	// Non-bulk wide-schema ingest is not clamped to ingestCompactMaxBulkAutoBudget.
+	nonBulkOpts := defaultOpts
+	nonBulkOpts.TargetBatchBytes = 128 << 20
+	nonBulkBudget := computeIngestBudgetLimit(nonBulkOpts, 105, false)
+	if nonBulkBudget != nonBulkOpts.TargetBatchBytes*4 {
+		t.Fatalf("non-bulk wide budgetLimit=%d, want %d", nonBulkBudget, nonBulkOpts.TargetBatchBytes*4)
+	}
+
+	// 64-worker wide schema bounds rowHint batch bytes by actual per-worker share
+	// (384 MiB / 64 = 6 MiB) without the 16 MiB flush floor.
+	w64Opts := defaultOpts
+	w64Opts.Workers = 64
+	w64Budget := computeIngestBudgetLimit(w64Opts, 105, true)
+	w64Pol := computeIngestCompactMemoryPolicy(w64Opts, 64, 105, w64Budget)
+	if w64Pol.workerRowHintBatchBytes != 6<<20 {
+		t.Fatalf("64-worker workerRowHintBatchBytes=%d, want %d", w64Pol.workerRowHintBatchBytes, int64(6<<20))
+	}
+	if w64Pol.workerBatchBytes != ingestCompactMinWorkerBatchBytes {
+		t.Fatalf("64-worker workerBatchBytes=%d, want floor %d", w64Pol.workerBatchBytes, int64(ingestCompactMinWorkerBatchBytes))
+	}
 
 	// Narrow schema with 8 workers keeps full TargetBatchBytes.
 	narrowBudget := computeIngestBudgetLimit(defaultOpts, 8, true)

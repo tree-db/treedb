@@ -7,38 +7,25 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testing.T) {
-	bopts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
-	bopts.BackgroundCheckpointInterval = -1
-	bopts.BackgroundCheckpointIdleDuration = -1
-	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(bopts)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
 	if err != nil {
-		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		t.Fatalf("backenddb.Open: %v", err)
 	}
 	mgr := NewCollectionManager(d)
 	t.Cleanup(func() {
 		_ = mgr.Close()
-		_ = cleanupDB()
+		_ = d.Close()
 	})
-	opts, err := NewHybridCollectionOptions(EnginePresetConfig{
-		DocumentFormat: DocumentFormatTemplateV1,
-		RowSchema: &RowSchema{
-			Columns: []RowColumnDef{
-				{Name: "id", Type: RowColInt64, Nullable: false, PrimaryKey: true},
-				{Name: "tenant_id", Type: RowColString, Nullable: false},
-			},
-		},
-		Columns: []ColumnStoreColumn{
-			{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewHybridCollectionOptions: %v", err)
-	}
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "empty_flush_fast", Options: opts}); err != nil {
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "empty_flush_fast",
+	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
 	col, err := mgr.OpenCollection("empty_flush_fast")
@@ -131,14 +118,14 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 	// 5. Verify buffered writes are actually queued before flush, then run
 	// concurrent writers + empty/non-empty flushers under -race.
 	seedID := []byte("k-seed")
-	if _, err := col.InsertRowBatch([][]byte{seedID}, [][]RowValue{{RowInt64(-1), RowString("t1")}}); err != nil {
-		t.Fatalf("InsertRowBatch(seed): %v", err)
+	if _, err := col.InsertBatch([][]byte{seedID}, [][]byte{[]byte(`{"id":-1,"tenant_id":"t1"}`)}); err != nil {
+		t.Fatalf("InsertBatch(seed): %v", err)
 	}
 	domain.mu.RLock()
 	pending := domain.count
 	domain.mu.RUnlock()
 	if pending == 0 {
-		t.Fatalf("expected InsertRowBatch(seed) to buffer pending work before flush")
+		t.Fatalf("expected InsertBatch(seed) to buffer pending work before flush")
 	}
 	if err := col.flushBufferedWrites(); err != nil {
 		t.Fatalf("flushBufferedWrites(seed): %v", err)
@@ -174,9 +161,9 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 	}
 	for i := 0; i < numWrites; i++ {
 		id := []byte(fmt.Sprintf("k-%04d", i))
-		row := []RowValue{RowInt64(int64(i)), RowString("t1")}
-		if _, err := col.InsertRowBatch([][]byte{id}, [][]RowValue{row}); err != nil {
-			t.Fatalf("InsertRowBatch[%d]: %v", i, err)
+		doc := []byte(fmt.Sprintf(`{"id":%d,"tenant_id":"t1"}`, i))
+		if _, err := col.InsertBatch([][]byte{id}, [][]byte{doc}); err != nil {
+			t.Fatalf("InsertBatch[%d]: %v", i, err)
 		}
 		if err := col.flushBufferedWrites(); err != nil {
 			t.Fatalf("flushBufferedWrites[%d]: %v", i, err)

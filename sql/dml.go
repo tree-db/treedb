@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -25,6 +26,10 @@ import (
 )
 
 const defaultDMLChunkSize = 512
+
+// sqlReadCommittedDeltaRebaseHits counts READ COMMITTED UPDATE statements
+// dispatched onto the commit-time commutative signed-integer delta rebase path.
+var sqlReadCommittedDeltaRebaseHits atomic.Int64
 
 // UpdateStats reports DML execution fast-path counters for UPDATE statements.
 type UpdateStats struct {
@@ -4710,6 +4715,480 @@ func evalMultiUpdateOps(
 		allOps = append(allOps, rowOps)
 	}
 	return allOps, nil
+}
+
+func indexFieldCoversColumn(field, colName string) bool {
+	return field == colName || strings.HasPrefix(field, colName+".")
+}
+
+func isColCoveredByUniqueTextOrVectorIndex(meta collections.CollectionMeta, colName string) bool {
+	for _, idx := range meta.Indexes {
+		if !idx.Unique {
+			continue
+		}
+		if indexFieldCoversColumn(idx.Field, colName) {
+			return true
+		}
+		for _, comp := range idx.Components {
+			if indexFieldCoversColumn(comp.Field, colName) {
+				return true
+			}
+		}
+	}
+	for _, tidx := range meta.TextIndexes {
+		for _, f := range tidx.Fields {
+			if indexFieldCoversColumn(f.Field, colName) {
+				return true
+			}
+		}
+	}
+	for _, vidx := range meta.VectorIndexes {
+		if indexFieldCoversColumn(vidx.Field, colName) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasIndexedGeneratedColumn(meta collections.CollectionMeta) bool {
+	schema := meta.Options.RowSchema
+	if schema == nil {
+		return false
+	}
+	for _, sc := range schema.Columns {
+		if sc.GeneratedExpr != "" && isColCoveredByUniqueTextOrVectorIndex(meta, sc.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCommutativeSignedIntDeltaOps reports whether every assignment compiles to
+// a commutative signed-integer (INT2/INT4/INT8) delta increment eligible for
+// READ COMMITTED commit-time rebasing.
+func isCommutativeSignedIntDeltaOps(ops []compiledUpdateOp, assignmentCount int, meta collections.CollectionMeta) bool {
+	if len(ops) == 0 || len(ops) != assignmentCount || meta.Options.RowSchema == nil {
+		return false
+	}
+	if hasIndexedGeneratedColumn(meta) {
+		return false
+	}
+	var seen map[string]struct{}
+	for i, op := range ops {
+		if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
+			return false
+		}
+		if op.RowCol.PrimaryKey || op.RowCol.GeneratedExpr != "" || op.Path != op.RowCol.Name {
+			return false
+		}
+		if !isSignedIntKind(TypeFromRowColumn(*op.RowCol).Kind) {
+			return false
+		}
+		if isColCoveredByUniqueTextOrVectorIndex(meta, op.RowCol.Name) {
+			return false
+		}
+		if len(ops) > 1 {
+			if seen == nil {
+				seen = make(map[string]struct{}, len(ops))
+				for j := 0; j < i; j++ {
+					seen[ops[j].RowCol.Name] = struct{}{}
+				}
+			}
+			if _, dup := seen[op.RowCol.Name]; dup {
+				return false
+			}
+			seen[op.RowCol.Name] = struct{}{}
+		}
+	}
+	return true
+}
+
+func opsHaveNarrowSignedIntInc(ops []compiledUpdateOp) bool {
+	for _, op := range ops {
+		if op.Kind == updateOpInc && !op.IsFloat && !op.IsUint && op.RowCol != nil {
+			k := TypeFromRowColumn(*op.RowCol).Kind
+			if k == SQLTypeInt2 || k == SQLTypeInt4 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkSignedIntWidthBounds enforces SQL INT2 (smallint) and INT4 (integer)
+// range limits after applying a delta increment, returning SQLSTATE 22003 on
+// overflow. INT8 overflow is enforced by checkedAddInt64 during patching.
+func checkSignedIntWidthBounds(ops []compiledUpdateOp, schema *collections.RowSchema, tuple []query.Value) error {
+	if schema == nil || len(ops) == 0 || len(tuple) == 0 {
+		return nil
+	}
+	for _, op := range ops {
+		if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.RowCol == nil {
+			continue
+		}
+		sqlKind := TypeFromRowColumn(*op.RowCol).Kind
+		if sqlKind != SQLTypeInt2 && sqlKind != SQLTypeInt4 {
+			continue
+		}
+		idx := -1
+		for ci, sc := range schema.Columns {
+			if sc.Name == op.RowCol.Name {
+				idx = ci
+				break
+			}
+		}
+		if idx < 0 || idx >= len(tuple) || tuple[idx].IsNullOrMissing() {
+			continue
+		}
+		if tuple[idx].Kind != query.KindInt64 {
+			continue
+		}
+		v := tuple[idx].I64
+		if sqlKind == SQLTypeInt2 && (v < math.MinInt16 || v > math.MaxInt16) {
+			return schemaErr("22003", "smallint out of range for column %q", op.RowCol.Name)
+		}
+		if sqlKind == SQLTypeInt4 && (v < math.MinInt32 || v > math.MaxInt32) {
+			return schemaErr("22003", "integer out of range for column %q", op.RowCol.Name)
+		}
+	}
+	return nil
+}
+
+func buildDMLTargetQuals(targetTable, targetAlias string) map[string]struct{} {
+	targetQuals := make(map[string]struct{}, 2)
+	if targetAlias != "" {
+		targetQuals[targetAlias] = struct{}{}
+	} else {
+		targetQuals[targetTable] = struct{}{}
+		if bare := bareTableQualifier(targetTable); bare != "" {
+			targetQuals[bare] = struct{}{}
+		}
+	}
+	return targetQuals
+}
+
+func exprHasOnlyPureNodes(e Expr, checkIdent func(*IdentExpr) bool) bool {
+	if e == nil {
+		return true
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr:
+		return true
+	case *IdentExpr:
+		return checkIdent(n)
+	case *BinaryExpr:
+		return exprHasOnlyPureNodes(n.Left, checkIdent) && exprHasOnlyPureNodes(n.Right, checkIdent)
+	case *UnaryExpr:
+		return exprHasOnlyPureNodes(n.Child, checkIdent)
+	case *CastExpr:
+		return exprHasOnlyPureNodes(n.Expr, checkIdent)
+	case *FuncExpr:
+		upper := strings.ToUpper(n.Name)
+		if isVolatileGeneratedFuncName(upper) || isAggregateFuncName(upper) {
+			return false
+		}
+		for _, arg := range n.Args {
+			if !exprHasOnlyPureNodes(arg, checkIdent) {
+				return false
+			}
+		}
+		return true
+	case *CaseExpr:
+		if n.Operand != nil && !exprHasOnlyPureNodes(n.Operand, checkIdent) {
+			return false
+		}
+		for _, w := range n.Whens {
+			if !exprHasOnlyPureNodes(w.Cond, checkIdent) || !exprHasOnlyPureNodes(w.Result, checkIdent) {
+				return false
+			}
+		}
+		return n.Else == nil || exprHasOnlyPureNodes(n.Else, checkIdent)
+	case *BetweenExpr:
+		return exprHasOnlyPureNodes(n.Child, checkIdent) && exprHasOnlyPureNodes(n.Low, checkIdent) && exprHasOnlyPureNodes(n.High, checkIdent)
+	case *InExpr:
+		if !exprHasOnlyPureNodes(n.Child, checkIdent) {
+			return false
+		}
+		for _, item := range n.List {
+			if !exprHasOnlyPureNodes(item, checkIdent) {
+				return false
+			}
+		}
+		return true
+	case *LikeExpr:
+		return exprHasOnlyPureNodes(n.Child, checkIdent) && exprHasOnlyPureNodes(n.Pattern, checkIdent)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if !exprHasOnlyPureNodes(el, checkIdent) {
+				return false
+			}
+		}
+		return true
+	case *SubscriptExpr:
+		return exprHasOnlyPureNodes(n.Target, checkIdent) && exprHasOnlyPureNodes(n.Index, checkIdent)
+	case *JSONPathExpr:
+		return exprHasOnlyPureNodes(n.Target, checkIdent)
+	default:
+		return false
+	}
+}
+
+// isPureTargetPKJoinWhere reports whether where contains a top-level conjunctive
+// equality target.pk = from.col and references ZERO non-PK target columns,
+// subqueries, window functions, aggregates, or volatile functions.
+func isPureTargetPKJoinWhere(
+	where Expr,
+	targetTable string,
+	targetAlias string,
+	pkColName string,
+	targetCols []string,
+	fromCols map[string]struct{},
+) bool {
+	if where == nil || pkColName == "" {
+		return false
+	}
+	targetQuals := buildDMLTargetQuals(targetTable, targetAlias)
+	targetColSet := make(map[string]struct{}, len(targetCols)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range targetCols {
+		targetColSet[c] = struct{}{}
+	}
+	fromHasIdent := func(id *IdentExpr) bool {
+		if fromCols == nil {
+			return true
+		}
+		if len(id.Parts) == 2 {
+			if _, ok := fromCols[id.Parts[0]+"."+id.Parts[1]]; ok {
+				return true
+			}
+			_, ok := fromCols[id.Parts[1]]
+			return ok
+		}
+		_, ok := fromCols[id.Parts[0]]
+		return ok
+	}
+	resolveJoinIdent := func(id *IdentExpr) (isTargetPK bool, isFrom bool) {
+		if id == nil {
+			return false, false
+		}
+		switch len(id.Parts) {
+		case 2:
+			if _, isTarget := targetQuals[id.Parts[0]]; isTarget {
+				return id.Parts[1] == pkColName, false
+			}
+			return false, fromHasIdent(id)
+		case 1:
+			col := id.Parts[0]
+			if _, isTargetCol := targetColSet[col]; isTargetCol {
+				return col == pkColName, false
+			}
+			return false, fromHasIdent(id)
+		default:
+			return false, false
+		}
+	}
+	var hasTopLevelPKJoin func(e Expr) bool
+	hasTopLevelPKJoin = func(e Expr) bool {
+		bin, ok := e.(*BinaryExpr)
+		if !ok || bin == nil {
+			return false
+		}
+		if bin.Op == query.OpAnd {
+			return hasTopLevelPKJoin(bin.Left) || hasTopLevelPKJoin(bin.Right)
+		}
+		if bin.Op != query.OpEq {
+			return false
+		}
+		lid, lok := bin.Left.(*IdentExpr)
+		rid, rok := bin.Right.(*IdentExpr)
+		if !lok || !rok {
+			return false
+		}
+		lPK, lFrom := resolveJoinIdent(lid)
+		rPK, rFrom := resolveJoinIdent(rid)
+		return (lPK && rFrom) || (rPK && lFrom)
+	}
+	if !hasTopLevelPKJoin(where) {
+		return false
+	}
+	return exprHasOnlyPureNodes(where, func(id *IdentExpr) bool {
+		isPK, isFrom := resolveJoinIdent(id)
+		return isPK || isFrom
+	})
+}
+
+func isMultiUpdateIntDeltaASTEligible(
+	assignments []Assignment,
+	targetTable string,
+	targetAlias string,
+	schema *collections.RowSchema,
+	meta collections.CollectionMeta,
+) bool {
+	if len(assignments) == 0 || schema == nil || hasIndexedGeneratedColumn(meta) {
+		return false
+	}
+	targetQuals := buildDMLTargetQuals(targetTable, targetAlias)
+	targetColSet := make(map[string]struct{}, len(schema.Columns)+1)
+	targetColSet["_id"] = struct{}{}
+	for _, c := range schema.Columns {
+		targetColSet[c.Name] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(assignments))
+	for _, a := range assignments {
+		if a.Column == "_id" || strings.IndexByte(a.Column, '.') >= 0 {
+			return false
+		}
+		sc, ok := rowSchemaColumnByName(schema, a.Column)
+		if !ok || sc.PrimaryKey || sc.GeneratedExpr != "" {
+			return false
+		}
+		if !isSignedIntKind(TypeFromRowColumn(sc).Kind) {
+			return false
+		}
+		if isColCoveredByUniqueTextOrVectorIndex(meta, sc.Name) {
+			return false
+		}
+		if _, dup := seen[sc.Name]; dup {
+			return false
+		}
+		seen[sc.Name] = struct{}{}
+		bin, ok := a.Value.(*BinaryExpr)
+		if !ok || bin == nil || (bin.Op != query.OpAdd && bin.Op != query.OpSub) {
+			return false
+		}
+		leftID, ok := bin.Left.(*IdentExpr)
+		if !ok || leftID == nil {
+			return false
+		}
+		leftOK := false
+		if len(leftID.Parts) == 1 && leftID.Parts[0] == a.Column {
+			leftOK = true
+		} else if len(leftID.Parts) == 2 && leftID.Parts[1] == a.Column {
+			if _, isT := targetQuals[leftID.Parts[0]]; isT {
+				leftOK = true
+			}
+		}
+		if !leftOK {
+			return false
+		}
+		rhsPure := exprHasOnlyPureNodes(bin.Right, func(id *IdentExpr) bool {
+			if id == nil {
+				return false
+			}
+			switch len(id.Parts) {
+			case 2:
+				_, isT := targetQuals[id.Parts[0]]
+				return !isT
+			case 1:
+				_, isT := targetColSet[id.Parts[0]]
+				return !isT
+			default:
+				return false
+			}
+		})
+		if !rhsPure {
+			return false
+		}
+	}
+	return true
+}
+
+// tryCompileMultiUpdateIntDeltaOps recognizes UPDATE ... FROM assignments of the
+// form target.col = target.col ± fromOnlyExpr where every delta evaluates to an
+// exact signed int64, emitting commutative updateOpInc ops for commit-time
+// READ COMMITTED rebasing. Returns (nil, false, nil) when ineligible so the
+// caller falls back cleanly to evalMultiUpdateOps + pessimistic row locking.
+func tryCompileMultiUpdateIntDeltaOps(
+	joinRes *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+) ([][]compiledUpdateOp, bool, error) {
+	if joinRes == nil || joinRes.joinedTbl == nil || schema == nil || len(assignments) == 0 {
+		return nil, false, nil
+	}
+	rowCols := make([]*collections.RowColumnDef, len(assignments))
+	deltaExprs := make([]*compiledMemExpr, len(assignments))
+	isSub := make([]bool, len(assignments))
+	seen := make(map[string]struct{}, len(assignments))
+
+	for i, a := range assignments {
+		if a.Column == "_id" || strings.IndexByte(a.Column, '.') >= 0 {
+			return nil, false, nil
+		}
+		sc, ok := rowSchemaColumnByName(schema, a.Column)
+		if !ok || sc.PrimaryKey || sc.GeneratedExpr != "" {
+			return nil, false, nil
+		}
+		if !isSignedIntKind(TypeFromRowColumn(sc).Kind) {
+			return nil, false, nil
+		}
+		if _, dup := seen[sc.Name]; dup {
+			return nil, false, nil
+		}
+		seen[sc.Name] = struct{}{}
+		bin, ok := a.Value.(*BinaryExpr)
+		if !ok || bin == nil || (bin.Op != query.OpAdd && bin.Op != query.OpSub) {
+			return nil, false, nil
+		}
+		leftID, ok := bin.Left.(*IdentExpr)
+		if !ok || leftID == nil {
+			return nil, false, nil
+		}
+		leftIdx, ok := joinRes.joinedTbl.colIndex[leftID.Path()]
+		if !ok || leftIdx < 0 || leftIdx >= joinRes.nTarget || joinRes.joinedTbl.columns[leftIdx] != a.Column {
+			return nil, false, nil
+		}
+		rhsPure := exprHasOnlyPureNodes(bin.Right, func(id *IdentExpr) bool {
+			if id == nil || (len(id.Parts) != 1 && len(id.Parts) != 2) {
+				return false
+			}
+			idx, found := joinRes.joinedTbl.colIndex[id.Path()]
+			return found && idx >= joinRes.nTarget
+		})
+		if !rhsPure {
+			return nil, false, nil
+		}
+		ce, err := compileMemExpr(bin.Right, joinRes.joinedTbl, params)
+		if err != nil {
+			return nil, false, nil
+		}
+		scCopy := sc
+		rowCols[i] = &scCopy
+		deltaExprs[i] = ce
+		isSub[i] = bin.Op == query.OpSub
+	}
+
+	allOps := make([][]compiledUpdateOp, 0, len(joinRes.joinedTbl.rows))
+	for _, row := range joinRes.joinedTbl.rows {
+		if joinRes.ec != nil {
+			if err := joinRes.ec.ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		rowOps := make([]compiledUpdateOp, 0, len(assignments))
+		for i, a := range assignments {
+			dv, err := deltaExprs[i].eval(row)
+			if err != nil || dv.Kind != query.KindInt64 {
+				return nil, false, nil
+			}
+			if isSub[i] && dv.I64 == math.MinInt64 {
+				return nil, false, fmt.Errorf("integer overflow negating subtraction delta for field %q", a.Column)
+			}
+			delta := dv.I64
+			if isSub[i] {
+				delta = -delta
+			}
+			rowOps = append(rowOps, compiledUpdateOp{
+				Path:     a.Column,
+				Kind:     updateOpInc,
+				DeltaI64: delta,
+				RowCol:   rowCols[i],
+			})
+		}
+		allOps = append(allOps, rowOps)
+	}
+	return allOps, true, nil
 }
 
 func normalizeUpdateOpUUIDValue(op *compiledUpdateOp) error {

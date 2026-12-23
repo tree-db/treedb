@@ -1625,19 +1625,37 @@ func (c *sqlConn) withStmtSavepoint(fn func() error) error {
 	return nil
 }
 
-func (c *sqlConn) tableHasConstraintsInTx(tx *collections.Transaction, tableName string, checkIncoming bool) bool {
-	if tx == nil || tableName == "" {
+func (c *sqlConn) tableHasForeignKeysInTx(tx *collections.Transaction, tableName string) bool {
+	if c == nil || tx == nil || tableName == "" {
 		return false
 	}
 	if meta, err := tx.Meta(tableName); err == nil && meta.Options.RowSchema != nil {
-		if len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0 {
+		if len(meta.Options.RowSchema.ForeignKeys) > 0 {
+			return true
+		}
+	}
+	if c.connector != nil && c.connector.mgr != nil {
+		if refs, err := listReferencingFKsInTx(c.connector.mgr, tx, tableName); err == nil && len(refs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *sqlConn) tableHasConstraintsInTx(tx *collections.Transaction, tableName string, checkIncoming bool) bool {
+	if c == nil || tx == nil || tableName == "" {
+		return false
+	}
+	if meta, err := tx.Meta(tableName); err == nil && meta.Options.RowSchema != nil {
+		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
+			return true
+		}
+		if !checkIncoming && len(meta.Options.RowSchema.ForeignKeys) > 0 {
 			return true
 		}
 	}
 	if checkIncoming {
-		if refs, err := listReferencingFKsInTx(c.connector.mgr, tx, tableName); err == nil && len(refs) > 0 {
-			return true
-		}
+		return c.tableHasForeignKeysInTx(tx, tableName)
 	}
 	return false
 }

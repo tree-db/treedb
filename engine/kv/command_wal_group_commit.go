@@ -16,9 +16,9 @@ const (
 	defaultPublicCommandWALGroupDelay                    = 200 * time.Microsecond
 	defaultPublicCommandWALGroupArrivalMinDelay          = 25 * time.Microsecond
 	defaultPublicCommandWALGroupPeerDelay                = 3500 * time.Microsecond
-	defaultPublicCommandWALGroupPeerMinDelay             = 500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMinDelay             = 125 * time.Microsecond
 	defaultPublicCommandWALGroupPeerMaxDelay             = 6 * time.Millisecond
-	defaultPublicCommandWALGroupPeerMaxMinDelay          = 1500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMaxMinDelay          = 400 * time.Microsecond
 	defaultPublicCommandWALGroupBulkMinBytes             = 64 << 10
 	defaultPublicCommandWALGroupBulkCohortMinBytes       = 4 << 10
 	defaultPublicCommandWALGroupBulkPeerDelay            = 25 * time.Millisecond
@@ -893,6 +893,13 @@ func (group *publicCommandWALGroupCommit) bulkPeerWaitActiveLocked() bool {
 	bulkMinBytes := group.bulkPeerMinBytes
 	if bulkMinBytes <= 0 {
 		bulkMinBytes = defaultPublicCommandWALGroupBulkMinBytes
+		if group.pendingBytes < bulkMinBytes {
+			return false
+		}
+		if group.pendingCount > 1 && group.pendingBytes/group.pendingCount < defaultPublicCommandWALGroupBulkCohortMinBytes {
+			return false
+		}
+		return true
 	}
 	return group.pendingBytes >= bulkMinBytes
 }
@@ -908,7 +915,9 @@ func clampPublicCommandWALDuration(d, minD, maxD time.Duration) time.Duration {
 }
 
 // recordFsyncLatency updates the lock-free EWMA of physical WAL sync duration
-// (alpha = 1/8) outside group.mu.
+// (alpha = 1/8) outside group.mu, clamping single-sample outlier spikes to
+// max(prev*2, defaultPublicCommandWALGroupPeerMinDelay) so isolated checkpoint
+// or rotation pauses cannot latch peer wait limits into multi-millisecond stalls.
 func (group *publicCommandWALGroupCommit) recordFsyncLatency(d time.Duration) {
 	var sample uint64
 	if d > 0 {
@@ -918,13 +927,26 @@ func (group *publicCommandWALGroupCommit) recordFsyncLatency(d time.Duration) {
 		sample = 1
 	}
 	group.syncNsTotal.Add(sample)
+	minCap := uint64(defaultPublicCommandWALGroupPeerMinDelay.Nanoseconds())
 	for {
 		prev := group.fsyncEWMANs.Load()
 		var next uint64
 		if prev == 0 {
 			next = sample
 		} else {
-			next = (prev*7 + sample) / 8
+			ewmaSample := sample
+			maxSample := prev * 2
+			if maxSample < prev || maxSample < minCap {
+				if maxSample < prev {
+					maxSample = sample
+				} else {
+					maxSample = minCap
+				}
+			}
+			if ewmaSample > maxSample {
+				ewmaSample = maxSample
+			}
+			next = (prev*7 + ewmaSample) / 8
 			if next == 0 {
 				next = 1
 			}
@@ -937,18 +959,22 @@ func (group *publicCommandWALGroupCommit) recordFsyncLatency(d time.Duration) {
 
 // arrivalDelayLocked returns the deliberate arrival collection window for
 // waiting on unannounced concurrent writers. Explicit caller/test delay
-// overrides and hooks are preserved verbatim; otherwise measured fsync EWMA
-// scales the arrival budget within [25us, 200us].
+// overrides and hooks are preserved verbatim; lone c=1 arrivals use the
+// minimal arrival floor, and concurrent arrivals scale measured fsync EWMA
+// within [25us, 200us].
 func (group *publicCommandWALGroupCommit) arrivalDelayLocked() time.Duration {
 	if group.delay != defaultPublicCommandWALGroupDelay ||
 		group.testBeforeSync != nil || group.testBeforeLeaderWait != nil {
 		return group.delay
 	}
+	activePeers := int(group.durableIntents.Load()) + group.pendingCount
+	if activePeers <= 1 {
+		return defaultPublicCommandWALGroupArrivalMinDelay
+	}
 	ewma := group.fsyncEWMANs.Load()
 	if ewma == 0 {
 		return group.delay
 	}
-	activePeers := int(group.durableIntents.Load()) + group.pendingCount
 	var adaptive time.Duration
 	if activePeers >= 4 {
 		adaptive = time.Duration(ewma / 3)
@@ -984,8 +1010,8 @@ func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, pee
 	if group.peerDelay <= 0 && group.peerMaxDelay <= 0 {
 		if ewma := group.fsyncEWMANs.Load(); ewma > 0 {
 			// Scale announced COW producer preparation wait with physical fsync
-			// latency while keeping a preparation-safe floor (500us / 1500us) so
-			// concurrent COW cohorts still coalesce without 3.5ms-6ms stalls on
+			// latency while keeping a low NVMe-friendly floor (125us / 400us) so
+			// concurrent COW cohorts still coalesce without 500us-6ms stalls on
 			// fast local NVMe.
 			peerDelay = clampPublicCommandWALDuration(
 				time.Duration(ewma),

@@ -2371,16 +2371,17 @@ func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
 		if got := g.fsyncEWMANs.Load(); got != uint64((100 * time.Microsecond).Nanoseconds()) {
 			t.Fatalf("first EWMA sample = %d ns, want %d ns", got, (100 * time.Microsecond).Nanoseconds())
 		}
-		// Second sample applies (ewma*7 + lat) / 8.
+		// Second sample is outlier-clamped to max(prev*2, peerMinDelay) = 200us,
+		// so EWMA applies (ewma*7 + 200us) / 8 instead of spiking on the 900us outlier.
 		g.recordFsyncLatency(900 * time.Microsecond)
-		wantSecond := (uint64(100_000)*7 + uint64(900_000)) / 8
+		wantSecond := (uint64(100_000)*7 + uint64(200_000)) / 8
 		if got := g.fsyncEWMANs.Load(); got != wantSecond {
 			t.Fatalf("second EWMA sample = %d ns, want %d ns", got, wantSecond)
 		}
 
 		// Fast NVMe (100us fsync): deliberate arrival wait scales down to 25us
 		// (< 4 active peers) / 33.3us (>= 4 active peers), while COW preparation
-		// peerDelay preserves its 500us / 1500us preparation-safe floor.
+		// peerDelay uses its lowered 125us / 400us NVMe floor.
 		g.fsyncEWMANs.Store(uint64((100 * time.Microsecond).Nanoseconds()))
 		g.durableIntents.Store(2)
 		g.mu.Lock()
@@ -2528,6 +2529,97 @@ func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
 		}
 		if got := publicStatUint64(t, db, "treedb.command_wal.group_commit.fsync_ewma_ns"); got == 0 {
 			t.Fatalf("expected fsync_ewma_ns > 0, stats=%v", stats["treedb.command_wal.group_commit.fsync_ewma_ns"])
+		}
+	})
+}
+
+func TestPublicCommandWALGroupCommitEWMASpikeDampeningAndNVMeFloors(t *testing.T) {
+	t.Run("Single20msSpikeDoesNotLatch6msPeerWait", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.mu.Unlock()
+
+		for i := 0; i < 4; i++ {
+			g.recordFsyncLatency(200 * time.Microsecond)
+		}
+		g.recordFsyncLatency(20 * time.Millisecond)
+
+		ewma := time.Duration(g.fsyncEWMANs.Load())
+		if ewma >= 500*time.Microsecond {
+			t.Fatalf("fsyncEWMA after single 20ms spike = %v, want < 500us", ewma)
+		}
+		g.mu.Lock()
+		peerDelay, peerMaxDelay := g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if peerDelay >= 500*time.Microsecond {
+			t.Fatalf("peerDelay after single 20ms spike = %v, want < 500us", peerDelay)
+		}
+		if peerMaxDelay >= 2*time.Millisecond {
+			t.Fatalf("peerMaxDelay after single 20ms spike = %v, want < 2ms (must not latch to 6ms)", peerMaxDelay)
+		}
+		// Raw sync_ns_total must still account for the full observed 20ms sync.
+		if wantTotal := uint64((4*200*time.Microsecond + 20*time.Millisecond).Nanoseconds()); g.syncNsTotal.Load() != wantTotal {
+			t.Fatalf("syncNsTotal = %d ns, want %d ns", g.syncNsTotal.Load(), wantTotal)
+		}
+	})
+
+	t.Run("SmallCommitsTotaling64KiBDoNotTriggerBulkCliff", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.mu.Unlock()
+
+		for i := 0; i < 64; i++ {
+			if _, _, err := g.register(1024, true, false); err != nil {
+				t.Fatalf("register %d: %v", i, err)
+			}
+		}
+		g.mu.Lock()
+		bulkActive := g.bulkPeerWaitActiveLocked()
+		peerDelay, peerMaxDelay := g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if bulkActive {
+			t.Fatalf("bulkPeerWaitActiveLocked() = true for 64x1KiB non-bulk commits, want false")
+		}
+		if peerDelay >= defaultPublicCommandWALGroupBulkPeerDelay || peerMaxDelay >= defaultPublicCommandWALGroupBulkPeerMaxDelay {
+			t.Fatalf("peerWaitLimitsLocked() = (%v, %v), must not hit 25-120ms bulk cliff", peerDelay, peerMaxDelay)
+		}
+	})
+
+	t.Run("NVMeEWMAProducesSub500usPeerDelayAndLowC1ArrivalDelay", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.mu.Unlock()
+
+		for _, ewma := range []time.Duration{100 * time.Microsecond, 200 * time.Microsecond, 300 * time.Microsecond} {
+			g.fsyncEWMANs.Store(uint64(ewma.Nanoseconds()))
+			g.durableIntents.Store(1)
+			g.mu.Lock()
+			g.pendingCount = 0
+			arrival := g.arrivalDelayLocked()
+			peerDelay, peerMaxDelay := g.peerWaitLimitsLocked()
+			g.mu.Unlock()
+			if peerDelay >= 500*time.Microsecond {
+				t.Fatalf("ewma=%v peerDelay=%v, want < 500us", ewma, peerDelay)
+			}
+			if peerMaxDelay >= 1500*time.Microsecond {
+				t.Fatalf("ewma=%v peerMaxDelay=%v, want < 1500us", ewma, peerMaxDelay)
+			}
+			if arrival > defaultPublicCommandWALGroupArrivalMinDelay {
+				t.Fatalf("ewma=%v c=1 arrivalDelay=%v, want <= %v", ewma, arrival, defaultPublicCommandWALGroupArrivalMinDelay)
+			}
+		}
+		// Cold start (ewma == 0) lone c=1 arrival must also avoid the 200us delay.
+		g.fsyncEWMANs.Store(0)
+		g.durableIntents.Store(1)
+		g.mu.Lock()
+		g.pendingCount = 0
+		coldArrival := g.arrivalDelayLocked()
+		g.mu.Unlock()
+		if coldArrival > defaultPublicCommandWALGroupArrivalMinDelay {
+			t.Fatalf("cold c=1 arrivalDelay=%v, want <= %v", coldArrival, defaultPublicCommandWALGroupArrivalMinDelay)
 		}
 	})
 }

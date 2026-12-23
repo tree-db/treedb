@@ -9,10 +9,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/pierrec/lz4/v4"
-	"github.com/tree-db/compress/s2"
-	"github.com/tree-db/compress/zstd"
-	"github.com/tree-db/minlz"
 	"treedb.dev/internal/columnlayout"
 	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/typedcolumn"
@@ -1443,110 +1439,11 @@ func typedColumnPreparedDictionaryRequestNeedsReverse(request typedColumnPrepare
 }
 
 func decodeTypedColumnPreparedDictionarySectionBytes(section typedcolumn.ColumnPartImageSection, stored []byte) ([]byte, error) {
-	rawBytes := section.RawBytes
-	if rawBytes == 0 && section.Compression == typedcolumn.CompressionNone {
-		rawBytes = len(stored)
+	out, err := typedcolumn.DecompressSectionPayloadInto(nil, section.Compression, section.RawBytes, stored, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
+	if err != nil {
+		return nil, fmt.Errorf("collections: typed-column prepared dictionaries: %w", err)
 	}
-	switch section.Compression {
-	case typedcolumn.CompressionNone:
-		if len(stored) != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries section bytes=%d want raw bytes=%d", len(stored), rawBytes)
-		}
-		return stored, nil
-	case typedcolumn.CompressionSnappy:
-		if rawBytes <= 0 {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d is invalid", rawBytes)
-		}
-		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
-		}
-		decodedLen, err := s2.DecodedLen(stored)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decoded length: %w", err)
-		}
-		if decodedLen != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decoded length=%d want=%d", decodedLen, rawBytes)
-		}
-		out, err := s2.Decode(make([]byte, decodedLen), stored)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decode: %w", err)
-		}
-		if len(out) != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decoded length=%d want=%d", len(out), rawBytes)
-		}
-		return out, nil
-	case typedcolumn.CompressionLZ4:
-		if rawBytes <= 0 {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d is invalid", rawBytes)
-		}
-		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
-		}
-		out := make([]byte, rawBytes)
-		n, err := lz4.UncompressBlock(stored, out)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries lz4 decode: %w", err)
-		}
-		if n != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries lz4 decoded length=%d want=%d", n, rawBytes)
-		}
-		return out, nil
-	case typedcolumn.CompressionZSTD:
-		if rawBytes <= 0 {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d is invalid", rawBytes)
-		}
-		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
-		}
-		maxDecodedBytes := rawBytes
-		if maxDecodedBytes < 1<<20 {
-			maxDecodedBytes = 1 << 20
-		}
-		dec, err := zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(uint64(maxDecodedBytes)),
-			zstd.WithDecodeAllCapLimit(true),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decoder: %w", err)
-		}
-		out, err := dec.DecodeAll(stored, make([]byte, 0, rawBytes+zstdDecodeFastSlack))
-		dec.Close()
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decode: %w", err)
-		}
-		if len(out) != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decoded length=%d want=%d", len(out), rawBytes)
-		}
-		return out, nil
-	case typedcolumn.CompressionMinLZ:
-		if rawBytes <= 0 {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d is invalid", rawBytes)
-		}
-		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
-		}
-		isMLZ, decodedLen, err := minlz.IsMinLZ(stored)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length: %w", err)
-		}
-		if !isMLZ {
-			return nil, errors.New("collections: typed-column prepared dictionaries payload is not valid minlz")
-		}
-		if decodedLen != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length=%d want=%d", decodedLen, rawBytes)
-		}
-		out, err := minlz.Decode(make([]byte, decodedLen), stored)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decode: %w", err)
-		}
-		if len(out) != rawBytes {
-			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length=%d want=%d", len(out), rawBytes)
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("collections: typed-column prepared dictionaries section compression=%s is unsupported", section.Compression)
-	}
+	return out, nil
 }
 
 type typedColumnPreparedDictionaryDecoder struct {

@@ -24,7 +24,85 @@ const (
 	columnPartImageFlagAutoCodecProfileSpeed    uint16 = 1
 	columnPartImageFlagAutoCodecProfileBalanced uint16 = 2
 	columnPartImageFlagAutoCodecProfileDensity  uint16 = 3
+
+	columnPartImageFlagPolicyProfileShift uint16 = 2
+	columnPartImageFlagPolicyProfileMask  uint16 = 0x007C
+	columnPartImagePolicyProfileMax       uint8  = 31
+
+	columnPartImageFlagPolicyTierShift uint16 = 7
+	columnPartImageFlagPolicyTierMask  uint16 = 0x0380
+	columnPartImagePolicyTierMax       uint8  = 7
+
+	columnPartImageFlagPolicyReservedMask uint16 = 0x7C00
+	columnPartImageFlagHasPolicyStampV1   uint16 = 0x8000
 )
+
+// ColumnPartImagePolicyStamp encodes the full semantic compression policy
+// profile (0..31) and lifecycle tier (0..7) in TCIM v4 headerFlags bits 2..9
+// when bit 15 (columnPartImageFlagHasPolicyStampV1) is set.
+type ColumnPartImagePolicyStamp struct {
+	Present     bool  `json:"present,omitempty"`
+	ProfileCode uint8 `json:"profile_code,omitempty"`
+	TierCode    uint8 `json:"tier_code,omitempty"`
+}
+
+func legacyAutoCodecProfileFlagFromName(profile string) (uint16, error) {
+	switch profile {
+	case "":
+		return columnPartImageFlagAutoCodecProfileNone, nil
+	case "speed":
+		return columnPartImageFlagAutoCodecProfileSpeed, nil
+	case "balanced":
+		return columnPartImageFlagAutoCodecProfileBalanced, nil
+	case "density":
+		return columnPartImageFlagAutoCodecProfileDensity, nil
+	default:
+		return 0, fmt.Errorf("typedcolumn: unsupported autocodec profile %q", profile)
+	}
+}
+
+// EncodeColumnPartImagePolicyStampFlags encodes an optional 16-bit policy stamp
+// together with the nearest legacy 2-bit AutoCodec summary bucket into TCIM v4
+// headerFlags.
+func EncodeColumnPartImagePolicyStampFlags(stamp ColumnPartImagePolicyStamp, legacyProfile string) (uint16, error) {
+	legacyBits, err := legacyAutoCodecProfileFlagFromName(legacyProfile)
+	if err != nil {
+		return 0, err
+	}
+	if !stamp.Present {
+		return legacyBits, nil
+	}
+	if stamp.ProfileCode > columnPartImagePolicyProfileMax {
+		return 0, fmt.Errorf("typedcolumn: policy stamp profile code %d exceeds max %d", stamp.ProfileCode, columnPartImagePolicyProfileMax)
+	}
+	if stamp.TierCode > columnPartImagePolicyTierMax {
+		return 0, fmt.Errorf("typedcolumn: policy stamp tier code %d exceeds max %d", stamp.TierCode, columnPartImagePolicyTierMax)
+	}
+	return columnPartImageFlagHasPolicyStampV1 |
+		(uint16(stamp.ProfileCode) << columnPartImageFlagPolicyProfileShift) |
+		(uint16(stamp.TierCode) << columnPartImageFlagPolicyTierShift) |
+		legacyBits, nil
+}
+
+// DecodeColumnPartImagePolicyStampFlags decodes TCIM v4 headerFlags into a
+// ColumnPartImagePolicyStamp and legacy 2-bit AutoCodecProfile name. Images
+// with bit 15 == 1 and any reserved bit (bits 10..14, mask 0x7C00) set fail
+// closed.
+func DecodeColumnPartImagePolicyStampFlags(flags uint16) (ColumnPartImagePolicyStamp, string, error) {
+	legacyProfile := decodeColumnPartImageAutoCodecProfileFlag(flags)
+	if flags&columnPartImageFlagHasPolicyStampV1 == 0 {
+		return ColumnPartImagePolicyStamp{}, legacyProfile, nil
+	}
+	if flags&columnPartImageFlagPolicyReservedMask != 0 {
+		return ColumnPartImagePolicyStamp{}, "", fmt.Errorf("typedcolumn: unsupported TCIM policy stamp flags 0x%04x", flags)
+	}
+	stamp := ColumnPartImagePolicyStamp{
+		Present:     true,
+		ProfileCode: uint8((flags & columnPartImageFlagPolicyProfileMask) >> columnPartImageFlagPolicyProfileShift),
+		TierCode:    uint8((flags & columnPartImageFlagPolicyTierMask) >> columnPartImageFlagPolicyTierShift),
+	}
+	return stamp, legacyProfile, nil
+}
 
 func encodeColumnPartImageAutoCodecProfileFlag(profile AutoCodecProfile) (uint16, string, error) {
 	switch profile {
@@ -72,13 +150,26 @@ func encodeColumnPartImageAutoCodecOptionsFlag(opts AutoCodecOptions) (uint16, s
 }
 
 func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageOptions) (uint16, string, error) {
+	var flags uint16
+	var legacyProfile string
+	var err error
 	if part != nil && part.Options.Compression.AutoCodec {
-		return encodeColumnPartImageAutoCodecOptionsFlag(part.Options.Compression.AutoCodecOptions)
+		flags, legacyProfile, err = encodeColumnPartImageAutoCodecOptionsFlag(part.Options.Compression.AutoCodecOptions)
+	} else if opts.SectionAutoCodec {
+		flags, legacyProfile, err = encodeColumnPartImageAutoCodecOptionsFlag(opts.SectionAutoCodecOptions)
+	} else {
+		flags, legacyProfile = columnPartImageFlagAutoCodecProfileNone, ""
 	}
-	if opts.SectionAutoCodec {
-		return encodeColumnPartImageAutoCodecOptionsFlag(opts.SectionAutoCodecOptions)
+	if err != nil {
+		return 0, "", err
 	}
-	return columnPartImageFlagAutoCodecProfileNone, "", nil
+	if opts.PolicyStamp.Present {
+		flags, err = EncodeColumnPartImagePolicyStampFlags(opts.PolicyStamp, legacyProfile)
+		if err != nil {
+			return 0, "", err
+		}
+	}
+	return flags, legacyProfile, nil
 }
 
 const (
@@ -194,10 +285,14 @@ type ColumnPartImageOptions struct {
 	// L0 bulk ingest sets SectionZSTDLevelSet = true and SectionZSTDLevel =
 	// ZSTDLevelFastest to avoid zstd.doubleFastEncoder CPU and ~16 MiB/worker
 	// live encoder state while keeping wire format "zstd".
-	SectionZSTDLevel                compresspolicy.ZSTDLevelHint
-	SectionZSTDLevelSet             bool
-	SectionAutoCodec                bool
-	SectionAutoCodecOptions         AutoCodecOptions
+	SectionZSTDLevel        compresspolicy.ZSTDLevelHint
+	SectionZSTDLevelSet     bool
+	SectionAutoCodec        bool
+	SectionAutoCodecOptions AutoCodecOptions
+	// PolicyStamp optionally writes the 16-bit semantic (profile, tier) policy
+	// stamp into TCIM v4 headerFlags bits 2..9 with bit 15 set. When Present is
+	// false, only the legacy 2-bit summary bucket is written.
+	PolicyStamp                     ColumnPartImagePolicyStamp
 	RowLocatorSectionCompression    Compression
 	RowLocatorSectionCompressionSet bool
 	DictionarySectionCompression    Compression
@@ -213,13 +308,14 @@ type ColumnPartImageOptions struct {
 }
 
 type ColumnPartImage struct {
-	Version          uint16                   `json:"version"`
-	AutoCodecProfile string                   `json:"auto_codec_profile,omitempty"`
-	PartID           uint64                   `json:"part_id"`
-	Rows             int                      `json:"rows"`
-	ManifestBytes    int                      `json:"manifest_bytes"`
-	Sections         []ColumnPartImageSection `json:"sections"`
-	Bytes            []byte                   `json:"-"`
+	Version          uint16                     `json:"version"`
+	AutoCodecProfile string                     `json:"auto_codec_profile,omitempty"`
+	PolicyStamp      ColumnPartImagePolicyStamp `json:"policy_stamp,omitempty"`
+	PartID           uint64                     `json:"part_id"`
+	Rows             int                        `json:"rows"`
+	ManifestBytes    int                        `json:"manifest_bytes"`
+	Sections         []ColumnPartImageSection   `json:"sections"`
+	Bytes            []byte                     `json:"-"`
 }
 
 type ColumnPartImageSection struct {
@@ -915,6 +1011,7 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 	image := ColumnPartImage{
 		Version:          columnPartImageVersion,
 		AutoCodecProfile: autoProfile,
+		PolicyStamp:      b.opts.PolicyStamp,
 		PartID:           b.part.Descriptor.PartID,
 		Rows:             b.part.Descriptor.RowCount,
 		ManifestBytes:    len(manifest),
@@ -2259,7 +2356,7 @@ func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section Co
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
-	if !useAuto && b.opts.BuildCodec == nil && compression == CompressionZSTD && b.opts.SectionZSTDLevelSet && b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault {
+	if !useAuto && compression == CompressionZSTD && b.opts.SectionZSTDLevelSet && (b.opts.BuildCodec != nil || b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault) {
 		if !canCompressImageSection(section, len(data), compression) {
 			section.Length = len(data)
 			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
@@ -2267,7 +2364,13 @@ func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []b
 			}
 			return columnPartImageSectionData{section: section, data: data}, dst, nil
 		}
-		selection, err := admitCompressionIntoWithZSTDLevel(dst[:0], data, 0, compression, b.opts.SectionZSTDLevel)
+		var selection CompressionSelection
+		var err error
+		if b.opts.BuildCodec != nil {
+			selection, err = admitCompressionIntoWithCodecAndZSTDLevel(dst[:0], data, 0, compression, b.opts.BuildCodec, b.opts.SectionZSTDLevel)
+		} else {
+			selection, err = admitCompressionIntoWithZSTDLevel(dst[:0], data, 0, compression, b.opts.SectionZSTDLevel)
+		}
 		if err != nil {
 			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
 		}

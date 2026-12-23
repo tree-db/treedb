@@ -22,8 +22,8 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 	treeDBDir := profileInventoryTreeDBDir(t)
 	methods := profileInventoryMethods(t, treeDBDir, "kv", "DB")
 	want := []string{
-		"AcquireMVCCReadCut", "AcquireSnapshot", "BeginLogicalMVCC", "CanShareNativeJournalCompletion", "CaptureNativeSemanticState", "Checkpoint", "Close", "CommitLogicalMVCC", "CompactIndex", "CompactStorage",
-		"CompactStorageLeafPageLogOwnerClassification", "CompactStoragePlan", "DeferredVectorBuildMaintenance", "Delete",
+		"AcquireMVCCReadCut", "AcquireSnapshot", "AwaitCommandWALTicketDurable", "BeginLogicalMVCC", "CanShareNativeJournalCompletion", "CaptureNativeSemanticState", "Checkpoint", "Close", "CommitLogicalMVCC", "CompactIndex", "CompactStorage",
+		"CompactStorageLeafPageLogOwnerClassification", "CompactStoragePlan", "CurrentCommandWALTicket", "DeferredVectorBuildMaintenance", "Delete",
 		"DeleteRange", "DeleteSync", "Dir", "DurabilityMode", "EndNativeJournalCompletion", "EstimateMVCCWriteWork", "FragmentationReport", "Get",
 		"GetAppend", "GetMany", "GetManyParallelPlan", "GetManyView", "GetUnsafe",
 		"GetVersioned", "GetVersionedAppend", "Has", "HasMany", "HasPrefixes",

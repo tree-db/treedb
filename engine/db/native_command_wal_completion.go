@@ -23,6 +23,20 @@ type NativeCommandWALSpareCompletion interface {
 	RegisterNativeCommandWALWithSpare(func(bool) (uint64, error), rootpublication.AcceptedTicket) error
 }
 
+// NativeCommandWALTicketProvider optionally exposes the monotonic command-WAL
+// group-commit ticket assigned to a registered native publication.
+type NativeCommandWALTicketProvider interface {
+	NativeCommandWALTicket() uint64
+}
+
+// NativeCommandWALTicketTracker optionally exposes read-only monotonic
+// command-WAL ticket queries and durability waits for MVCC Early Lock Release.
+// Implementations must never force a sync or mutate publication ordering.
+type NativeCommandWALTicketTracker interface {
+	CurrentCommandWALTicket() uint64
+	AwaitCommandWALTicketDurable(ticket uint64) error
+}
+
 // NativeCommandWALCompletionResult reports the assignment and wait of this
 // actual public registration. Several waits can share one physical sync.
 type NativeCommandWALCompletionResult struct {
@@ -67,6 +81,32 @@ type NativeJournalCompletionOwner interface {
 // serialize concurrent commits ahead of the group-commit barrier.
 func (db *DB) NativeCommandWALGroupCommitActive() bool {
 	return db != nil && db.commandWAL && db.resolvedProfile == ProfileCommandWALDurable && db.nativeCommandWALCompletion != nil
+}
+
+// CurrentCommandWALTicket returns the highest allocated command-WAL
+// group-commit ticket (0 when group commit is inactive or no ticket exists).
+// Callers use this after capturing a snapshot to bound ELR commit dependencies.
+func (db *DB) CurrentCommandWALTicket() uint64 {
+	if db == nil || !db.commandWAL || db.resolvedProfile != ProfileCommandWALDurable {
+		return 0
+	}
+	if tracker, ok := db.nativeCommandWALCompletion.(NativeCommandWALTicketTracker); ok {
+		return tracker.CurrentCommandWALTicket()
+	}
+	return 0
+}
+
+// AwaitCommandWALTicketDurable blocks outside caller locks until ticket has
+// completed durable WAL sync or the group enters a terminal error state.
+// It never forces a sync or mutates publication ordering.
+func (db *DB) AwaitCommandWALTicketDurable(ticket uint64) error {
+	if ticket == 0 || db == nil || !db.commandWAL || db.resolvedProfile != ProfileCommandWALDurable {
+		return nil
+	}
+	if tracker, ok := db.nativeCommandWALCompletion.(NativeCommandWALTicketTracker); ok {
+		return tracker.AwaitCommandWALTicketDurable(ticket)
+	}
+	return nil
 }
 
 // AnnounceNativeDurableWaiter announces a durable native producer queued on a

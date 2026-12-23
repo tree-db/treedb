@@ -82,6 +82,38 @@ type txnRowLockTable struct {
 	shards [txnRowLockShards]txnRowLockShard
 }
 
+func (m *CollectionManager) currentELRTicket() uint64 {
+	if m == nil {
+		return 0
+	}
+	var db *backenddb.DB
+	if m.nativeJSON != nil {
+		db = m.nativeJSON.db
+	} else {
+		db = m.db
+	}
+	if db == nil {
+		return 0
+	}
+	return db.CurrentCommandWALTicket()
+}
+
+func (m *CollectionManager) awaitELRTicket(ticket uint64) error {
+	if ticket == 0 || m == nil {
+		return nil
+	}
+	var db *backenddb.DB
+	if m.nativeJSON != nil {
+		db = m.nativeJSON.db
+	} else {
+		db = m.db
+	}
+	if db == nil {
+		return nil
+	}
+	return db.AwaitCommandWALTicketDurable(ticket)
+}
+
 func txnRowLockShardIndex(key txnKeyID) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -342,6 +374,7 @@ type Transaction struct {
 	savepoints         []txnSavepoint
 	rowLocks           map[txnKeyID]RowLockMode
 	hasRowLocks        bool
+	elrDepTicket       uint64
 	closed             bool
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
@@ -447,6 +480,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		startSeq:      startSeq,
 		snap:          snap,
 		nativeCapture: nativeCapture,
+		elrDepTicket:  m.currentELRTicket(),
 	}
 	m.activeTxnCount.Add(1)
 	m.registerActiveTxn(tx, startSeq)
@@ -660,6 +694,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	tx.nativeCapture = newNativeCapture
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	if ticket := m.currentELRTicket(); ticket > tx.elrDepTicket {
+		tx.elrDepTicket = ticket
+	}
 	minTrackedSeq := newSeq
 	for _, st := range tx.collections {
 		for _, ks := range st.snapBaseSeq {
@@ -1422,11 +1459,23 @@ func (tx *Transaction) Abort() error {
 		return nil
 	}
 	tx.mu.Lock()
-	defer tx.mu.Unlock()
 	if tx.closed {
+		tx.mu.Unlock()
 		return nil
 	}
-	return tx.closeLocked(false)
+	depTicket := tx.elrDepTicket
+	m := tx.manager
+	closeErr := tx.closeLocked(false)
+	tx.mu.Unlock()
+	// Wait outside tx.mu, m.txnCommitMu, and row-lock shards so a rejected
+	// reader (e.g. insufficient_funds) that observed an ELR-released write
+	// never returns before that write's WAL frame is durably synced.
+	if depTicket != 0 && m != nil {
+		if waitErr := m.awaitELRTicket(depTicket); waitErr != nil {
+			return errors.Join(waitErr, closeErr)
+		}
+	}
+	return closeErr
 }
 
 // Commit validates optimistic concurrency constraints and atomically applies
@@ -1655,7 +1704,14 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	tx.mu.Lock()
-	defer tx.mu.Unlock()
+	txMuLocked := true
+	unlockTxMu := func() {
+		if txMuLocked {
+			txMuLocked = false
+			tx.mu.Unlock()
+		}
+	}
+	defer unlockTxMu()
 	if tx.closed {
 		return ErrTxnClosed
 	}
@@ -1679,7 +1735,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 	}
 
-	// Read-only or no-write transaction: check read-set if TrackReadSet, then close.
+	// Read-only or no-write transaction: check read-set if TrackReadSet, then
+	// close and wait for any observed ELR commit-dependency ticket outside all
+	// locks (tx.mu, m.txnCommitMu, row-lock shards, and group.mu).
 	if !hasAnyWrites {
 		if replayIntent != nil && tx.manager != nil && tx.manager.db != nil {
 			if err := tx.manager.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
@@ -1690,18 +1748,26 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			}
 			return tx.closeLocked(false)
 		}
+		var err error
 		if tx.shouldValidateReadOnlyCommitLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
-			err := tx.validateReadOnlyConflictsLocked()
+			err = tx.validateReadOnlyConflictsLocked()
 			m.txnCommitMu.Unlock()
-			closeErr := tx.closeLocked(false)
-			if err != nil {
-				return err
-			}
-			return closeErr
 		}
-		return tx.closeLocked(false)
+		depTicket := tx.elrDepTicket
+		m := tx.manager
+		closeErr := tx.closeLocked(false)
+		unlockTxMu()
+		if depTicket != 0 && m != nil {
+			if depErr := m.awaitELRTicket(depTicket); depErr != nil {
+				return errors.Join(err, depErr)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		return closeErr
 	}
 
 	m := tx.manager
@@ -1748,8 +1814,20 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	if err != nil {
+		depTicket := tx.elrDepTicket
+		if errors.Is(err, ErrTxnConflict) {
+			if cur := m.currentELRTicket(); cur > depTicket {
+				depTicket = cur
+			}
+		}
 		unlockCommitMu()
 		_ = tx.closeLocked(false)
+		unlockTxMu()
+		if depTicket != 0 {
+			if depErr := m.awaitELRTicket(depTicket); depErr != nil {
+				return errors.Join(err, depErr)
+			}
+		}
 		return err
 	}
 
@@ -1808,13 +1886,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		tx.snap = nil
 	}
 	if tx.manager != nil {
-		if len(tx.rowLocks) > 0 {
-			if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-				v.(*txnRowLockTable).releaseAll(tx, tx.rowLocks)
-			}
-			tx.rowLocks = nil
-		}
-		tx.hasRowLocks = false
+		tx.releaseRowLocksLocked()
 		tx.manager.unregisterActiveTxn(tx)
 		remaining := tx.manager.activeTxnCount.Add(-1)
 		if remaining == 0 {
@@ -1829,6 +1901,21 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		}
 	}
 	return closeErr
+}
+
+func (tx *Transaction) releaseRowLocksLocked() {
+	if tx.manager == nil {
+		tx.rowLocks = nil
+		tx.hasRowLocks = false
+		return
+	}
+	if len(tx.rowLocks) > 0 {
+		if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
+			v.(*txnRowLockTable).releaseAll(tx, tx.rowLocks)
+		}
+		tx.rowLocks = nil
+	}
+	tx.hasRowLocks = false
 }
 
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
@@ -2771,21 +2858,42 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	defer exitCS()
-	if !concurrentNative && !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-		ntx.beforeDurableWait = func() {
-			// Only run after logical install inside native.BeforeDurableWait.
-			// Skip fallback invocations from early error exits (including
-			// all-typed/columnar bindings not zeroed by
-			// releaseStageBuffersBeforeDurableWait).
-			if !ntx.beforeDurableWaitInstalled {
-				return
+	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
+		if concurrentNative {
+			// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
+			// appended (ticket1 assigned) and its COW cut is logically installed,
+			// publish committed key versions and clear in-flight reservations
+			// under m.txnCommitMu via finishInFlight(true), and ONLY AFTER
+			// m.txnCommitMu is released, release tx.rowLocks so lock order never
+			// nests m.txnCommitMu and txnRowLockShard.mu.
+			//
+			// Dependent mutating transactions append strictly after ticket1
+			// (ticket2 > ticket1) and automatically wait for ticket1's fdatasync
+			// before ACKing; read-only and rejected transactions wait on their
+			// captured elrDepTicket outside all locks before returning.
+			ntx.beforeDurableWait = func() {
+				if !ntx.beforeDurableWaitInstalled {
+					return
+				}
+				finishInFlight(true)
+				tx.releaseRowLocksLocked()
 			}
-			if !*recorded {
-				*recorded = true
-				newSeq := tx.manager.txnSeq.Add(1)
-				tx.recordCommittedKeysLocked(newSeq)
+		} else {
+			ntx.beforeDurableWait = func() {
+				// Only run after logical install inside native.BeforeDurableWait.
+				// Skip fallback invocations from early error exits (including
+				// all-typed/columnar bindings not zeroed by
+				// releaseStageBuffersBeforeDurableWait).
+				if !ntx.beforeDurableWaitInstalled {
+					return
+				}
+				if !*recorded {
+					*recorded = true
+					newSeq := tx.manager.txnSeq.Add(1)
+					tx.recordCommittedKeysLocked(newSeq)
+				}
+				unlockCommitMu()
 			}
-			unlockCommitMu()
 		}
 	}
 	err = ntx.Commit()

@@ -116,6 +116,112 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 	return out
 }
 
+func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, outCols []string) []string {
+	if sel == nil {
+		return inferCollectionOutputSQLTypes(col, outCols)
+	}
+	if col == nil || len(outCols) == 0 {
+		return nil
+	}
+	meta := col.Meta()
+	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
+	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
+	if !hasRow && !hasCol {
+		return nil
+	}
+	lookup := make(map[string]string, len(outCols))
+	if hasRow {
+		for _, rc := range meta.Options.RowSchema.Columns {
+			if st := canonicalRowColumnSQLType(rc); st != "" {
+				lookup[strings.ToLower(rc.Name)] = st
+			}
+		}
+	}
+	if hasCol {
+		for _, cs := range meta.Options.ColumnStore.Columns {
+			name := cs.Name
+			if name == "" {
+				name = cs.Path
+			}
+			key := strings.ToLower(name)
+			if lookup[key] != "" {
+				continue
+			}
+			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
+				lookup[key] = st
+			}
+		}
+	}
+
+	out := make([]string, len(outCols))
+	anySet := false
+	outIdx := 0
+	for _, item := range sel.Select {
+		if outIdx >= len(outCols) {
+			break
+		}
+		if item.Star {
+			if hasRow {
+				for _, rc := range meta.Options.RowSchema.Columns {
+					if outIdx >= len(outCols) {
+						break
+					}
+					if st := lookup[strings.ToLower(rc.Name)]; st != "" {
+						out[outIdx] = st
+						anySet = true
+					}
+					outIdx++
+				}
+				continue
+			}
+			if hasCol {
+				if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+					for _, colName := range *meta.Options.DeclaredColumns {
+						if outIdx >= len(outCols) {
+							break
+						}
+						if st := lookup[strings.ToLower(colName)]; st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+						outIdx++
+					}
+				} else {
+					for _, cs := range meta.Options.ColumnStore.Columns {
+						if outIdx >= len(outCols) {
+							break
+						}
+						name := cs.Name
+						if name == "" {
+							name = cs.Path
+						}
+						if st := lookup[strings.ToLower(name)]; st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+						outIdx++
+					}
+				}
+				continue
+			}
+			// Unknown star expansion: avoid guessing types from output aliases.
+			return nil
+		}
+		if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
+			srcName := id.Parts[len(id.Parts)-1]
+			if st := lookup[strings.ToLower(srcName)]; st != "" {
+				out[outIdx] = st
+				anySet = true
+			}
+		}
+		outIdx++
+	}
+	if !anySet {
+		return nil
+	}
+	return out
+}
+
 func sqlTypeNameFromQueryValueKind(k query.ValueKind) string {
 	switch k {
 	case query.KindBool:
@@ -230,6 +336,10 @@ type queryRows struct {
 }
 
 func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
+	return newQueryRowsWithSelect(cs, nil, res)
+}
+
+func newQueryRowsWithSelect(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult) *queryRows {
 	cols := cs.Columns
 	if len(cols) == 0 && res != nil {
 		cols = res.Columns
@@ -244,7 +354,7 @@ func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
 	}
 	return &queryRows{
 		cols:          cols,
-		colTypes:      inferCollectionOutputSQLTypes(cs.Collection, cols),
+		colTypes:      inferSelectOutputSQLTypes(cs.Collection, sel, cols),
 		rows:          rows,
 		joinExtracts:  cs.JoinExtracts,
 		asTextCols:    cs.AsTextCols,

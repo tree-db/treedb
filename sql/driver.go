@@ -1703,7 +1703,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		var pkFast preparedPKFastExec
 		if preparePKFastExec(col, sel, params, nil, &pkFast) {
 			sr := c.acquireStreamedRows(pkFast.shape.outCols, qopts.MaxMemoryBytes)
-			sr.setColTypes(inferCollectionOutputSQLTypes(col, pkFast.shape.outCols))
+			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, pkFast.shape.outCols))
 			handled, rerr := runPKFastExec(ctx, col, &pkFast, qopts.MaxScanDocs, sr.appendFn)
 			if handled {
 				if rerr != nil {
@@ -1719,7 +1719,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, err
 		} else if read != nil {
 			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
-			sr.setColTypes(inferCollectionOutputSQLTypes(col, cols))
+			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, cols))
 			if err := streamSecondaryRead(ctx, read, sr.appendFn); err != nil {
 				_ = sr.Close()
 				return nil, err
@@ -1774,7 +1774,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return newExplainRows(cs.Collection, plan), nil
 	}
 	if cs.LimitZero {
-		return newQueryRows(cs, nil), nil
+		return newQueryRowsWithSelect(cs, sel, nil), nil
 	}
 	if canStreamSelectRows(cs) {
 		cols := cs.Columns
@@ -1783,7 +1783,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		if len(cols) > 0 {
 			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
-			sr.setColTypes(inferCollectionOutputSQLTypes(col, cols))
+			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, cols))
 			if _, err := cs.Plan.Stream(ctx, sr.appendFn); err != nil {
 				_ = sr.Close()
 				return nil, err
@@ -1796,7 +1796,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err != nil {
 		return nil, err
 	}
-	return newQueryRows(cs, res), nil
+	return newQueryRowsWithSelect(cs, sel, res), nil
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {

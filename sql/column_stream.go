@@ -5,6 +5,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -110,50 +111,73 @@ func QueryColumnBatches(
 		if !ok || sc == nil || sc.connector == nil || sc.connector.mgr == nil {
 			return fmt.Errorf("%w: connection is not a TreeDB *sqlConn", ErrColumnStreamUnsupported)
 		}
-		if sc.activeTx != nil {
-			return fmt.Errorf("%w: direct column streaming is disabled inside an active transaction", ErrColumnStreamUnsupported)
-		}
-		execCtx := sc.withSearchPathSession(ctx)
-		if selIsPart, pErr := selectInvolvesPartitionedParent(sc.connector.mgr, sel); pErr != nil {
-			return pErr
-		} else if selIsPart {
-			return fmt.Errorf("%w: partitioned parent tables are unsupported", ErrColumnStreamUnsupported)
-		}
-		if resolvesToVirtualCatalog(execCtx, sc.connector.mgr, sel.From.Name) {
-			return fmt.Errorf("%w: virtual catalog tables are unsupported", ErrColumnStreamUnsupported)
-		}
-		col, colHandle, err := sc.connector.acquireCollection(sel.From.Name)
-		if err != nil {
-			if errors.Is(err, collections.ErrCollectionNotFound) {
-				if _, isView, vErr := lookupView(execCtx, sc.connector.mgr, sel.From.Name); vErr == nil && isView {
-					return fmt.Errorf("%w: views are unsupported", ErrColumnStreamUnsupported)
-				}
-			}
-			return err
-		}
-		defer sc.connector.releaseCollectionHandle(colHandle)
-
-		if col.RLSEnabled() {
-			_, _, bypass, rlsErr := col.ResolveRLSPrincipal(execCtx)
-			if rlsErr != nil {
-				return rlsErr
-			}
-			if !bypass {
-				return fmt.Errorf("%w: direct column streaming is disabled when RLS is enforced", ErrColumnStreamUnsupported)
-			}
-		}
-
-		reqCols, err := resolveColumnStreamSpecs(col, sel)
-		if err != nil {
-			return err
-		}
-
-		return query.StreamColumnBatches(execCtx, query.ColumnStreamRequest{
-			Collection: col,
-			Columns:    reqCols,
-			Limit:      limit,
-		}, emit)
+		return queryColumnBatchesOnConn(ctx, sc, sel, args, limit, emit)
 	})
+}
+
+func queryColumnBatchesOnConn(
+	ctx context.Context,
+	sc *sqlConn,
+	sel *SelectStmt,
+	args []any,
+	limit int64,
+	emit func(*ColumnBatch) error,
+) error {
+	_ = args
+	if sc == nil || sc.connector == nil || sc.connector.mgr == nil {
+		return fmt.Errorf("%w: connection is not a TreeDB *sqlConn", ErrColumnStreamUnsupported)
+	}
+	if sc.activeTx != nil {
+		return fmt.Errorf("%w: direct column streaming is disabled inside an active transaction", ErrColumnStreamUnsupported)
+	}
+	execCtx := sc.withSearchPathSession(ctx)
+	resolvedStmt, rErr := sc.resolveStmtSearchPath(execCtx, sel)
+	if rErr != nil {
+		return rErr
+	}
+	resolvedSel, ok := resolvedStmt.(*SelectStmt)
+	if !ok || resolvedSel == nil {
+		return fmt.Errorf("%w: resolved statement is not a SELECT", ErrColumnStreamUnsupported)
+	}
+	if selIsPart, pErr := selectInvolvesPartitionedParent(sc.connector.mgr, resolvedSel); pErr != nil {
+		return pErr
+	} else if selIsPart {
+		return fmt.Errorf("%w: partitioned parent tables are unsupported", ErrColumnStreamUnsupported)
+	}
+	if resolvesToVirtualCatalog(execCtx, sc.connector.mgr, resolvedSel.From.Name) {
+		return fmt.Errorf("%w: virtual catalog tables are unsupported", ErrColumnStreamUnsupported)
+	}
+	col, colHandle, err := sc.connector.acquireCollection(resolvedSel.From.Name)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(execCtx, sc.connector.mgr, resolvedSel.From.Name); vErr == nil && isView {
+				return fmt.Errorf("%w: views are unsupported", ErrColumnStreamUnsupported)
+			}
+		}
+		return err
+	}
+	defer sc.connector.releaseCollectionHandle(colHandle)
+
+	if col.RLSEnabled() {
+		_, _, bypass, rlsErr := col.ResolveRLSPrincipal(execCtx)
+		if rlsErr != nil {
+			return rlsErr
+		}
+		if !bypass {
+			return fmt.Errorf("%w: direct column streaming is disabled when RLS is enforced", ErrColumnStreamUnsupported)
+		}
+	}
+
+	reqCols, err := resolveColumnStreamSpecs(col, resolvedSel)
+	if err != nil {
+		return err
+	}
+
+	return query.StreamColumnBatches(execCtx, query.ColumnStreamRequest{
+		Collection: col,
+		Columns:    reqCols,
+		Limit:      limit,
+	}, emit)
 }
 
 func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
@@ -169,6 +193,9 @@ func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
 			}
 			return e.Val.I64, nil
 		case query.KindUint64:
+			if e.Val.U64 > math.MaxInt64 {
+				return -1, fmt.Errorf("%w: LIMIT exceeds int64 range", ErrColumnStreamUnsupported)
+			}
 			return int64(e.Val.U64), nil
 		default:
 			return -1, fmt.Errorf("%w: non-integer LIMIT expression", ErrColumnStreamUnsupported)
@@ -190,6 +217,9 @@ func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
 			}
 			return v, nil
 		case uint64:
+			if v > math.MaxInt64 {
+				return -1, fmt.Errorf("%w: LIMIT exceeds int64 range", ErrColumnStreamUnsupported)
+			}
 			return int64(v), nil
 		case int32:
 			if v < 0 {
@@ -211,6 +241,9 @@ func parseColumnStreamLimit(expr Expr, args []any) (int64, error) {
 }
 
 func columnBatchKindForValueType(vt collections.ColumnStoreValueType) ColumnBatchKind {
+	if !collections.ColumnarProjectedScanSupportsType(vt) {
+		return ColumnBatchUnknown
+	}
 	switch vt {
 	case collections.ColumnStoreValueInt64,
 		collections.ColumnStoreValueInt32,
@@ -298,14 +331,20 @@ func resolveColumnStreamSpecs(col *collections.Collection, sel *SelectStmt) ([]q
 		byLower[lower] = info
 	}
 
-	// If RowSchema defines column order for SELECT *, honor it when all columns are columnar.
-	starCols := ordered
-	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+	// Match sql/compiler.go SELECT * expansion strictly: reject SELECT * unless
+	// every column in the full SQL star expansion is a streamable typed column.
+	var (
+		starCols []colMetaInfo
+		starErr  error
+	)
+	if isExplicitZeroColumnTable(meta) {
+		starErr = fmt.Errorf("%w: zero-column table %q is unsupported", ErrColumnStreamUnsupported, sel.From.Name)
+	} else if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		rsOrdered := make([]colMetaInfo, 0, len(meta.Options.RowSchema.Columns))
 		for _, rc := range meta.Options.RowSchema.Columns {
 			info, ok := byLower[strings.ToLower(rc.Name)]
 			if !ok {
-				// Non-columnar declared column in table -> SELECT * cannot stream cleanly.
+				starErr = fmt.Errorf("%w: SELECT * includes non-streamable column %q", ErrColumnStreamUnsupported, rc.Name)
 				rsOrdered = nil
 				break
 			}
@@ -315,6 +354,32 @@ func resolveColumnStreamSpecs(col *collections.Collection, sel *SelectStmt) ([]q
 		if rsOrdered != nil {
 			starCols = rsOrdered
 		}
+	} else if cs := meta.Options.ColumnStore; cs != nil && cs.Enabled && len(cs.Columns) > 0 &&
+		(meta.Options.Engine == collections.EngineColumn || cs.OmitPrimaryKeyIndex) {
+		if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+			declOrdered := make([]colMetaInfo, 0, len(*meta.Options.DeclaredColumns))
+			for _, colName := range *meta.Options.DeclaredColumns {
+				info, ok := byLower[strings.ToLower(colName)]
+				if !ok {
+					starErr = fmt.Errorf("%w: SELECT * includes non-streamable declared column %q", ErrColumnStreamUnsupported, colName)
+					declOrdered = nil
+					break
+				}
+				info.outputName = colName
+				declOrdered = append(declOrdered, info)
+			}
+			if declOrdered != nil {
+				starCols = declOrdered
+			}
+		} else {
+			if len(ordered) != len(cs.Columns) {
+				starErr = fmt.Errorf("%w: SELECT * includes non-streamable columnar column in table %q", ErrColumnStreamUnsupported, sel.From.Name)
+			} else {
+				starCols = ordered
+			}
+		}
+	} else {
+		starErr = fmt.Errorf("%w: SELECT * on document/non-fixed-schema table %q is unsupported", ErrColumnStreamUnsupported, sel.From.Name)
 	}
 
 	primaryLower := strings.ToLower(sel.From.Name)
@@ -323,6 +388,9 @@ func resolveColumnStreamSpecs(col *collections.Collection, sel *SelectStmt) ([]q
 	out := make([]query.ColumnStreamColumn, 0, len(sel.Select))
 	for _, item := range sel.Select {
 		if item.Star {
+			if starErr != nil {
+				return nil, starErr
+			}
 			if len(starCols) == 0 {
 				return nil, fmt.Errorf("%w: table %q has no streamable columnar columns", ErrColumnStreamUnsupported, sel.From.Name)
 			}

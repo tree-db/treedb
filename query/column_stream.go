@@ -137,13 +137,70 @@ func setBitmapAllValid(buf []byte, nRows int) {
 	}
 }
 
+func columnBatchKindForStorageType(vt collections.ColumnStoreValueType) ColumnBatchKind {
+	if !collections.ColumnarProjectedScanSupportsType(vt) {
+		return ColumnBatchUnknown
+	}
+	switch vt {
+	case collections.ColumnStoreValueInt64,
+		collections.ColumnStoreValueInt32,
+		collections.ColumnStoreValueInt16,
+		collections.ColumnStoreValueInt8:
+		return ColumnBatchInt64
+	case collections.ColumnStoreValueUint64,
+		collections.ColumnStoreValueUint32,
+		collections.ColumnStoreValueUint16,
+		collections.ColumnStoreValueUint8:
+		return ColumnBatchUint64
+	case collections.ColumnStoreValueDouble,
+		collections.ColumnStoreValueFloat32:
+		return ColumnBatchFloat64
+	case collections.ColumnStoreValueBool:
+		return ColumnBatchBool
+	case collections.ColumnStoreValueString:
+		return ColumnBatchUTF8
+	case collections.ColumnStoreValueBytes:
+		return ColumnBatchBytes
+	default:
+		return ColumnBatchUnknown
+	}
+}
+
+func validateColumnStreamKinds(col *collections.Collection, cols []ColumnStreamColumn) error {
+	meta := col.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+		return fmt.Errorf("%w: typed storage not enabled", ErrColumnStreamUnsupported)
+	}
+	byName := make(map[string]collections.ColumnStoreValueType, len(meta.Options.ColumnStore.Columns)*2)
+	for _, cs := range meta.Options.ColumnStore.Columns {
+		if cs.Name != "" {
+			byName[cs.Name] = cs.ValueType
+		}
+		if cs.Path != "" {
+			byName[cs.Path] = cs.ValueType
+		}
+	}
+	for _, reqCol := range cols {
+		vt, ok := byName[reqCol.Name]
+		if !ok {
+			return fmt.Errorf("%w: column %q not declared in typed storage", ErrColumnStreamUnsupported, reqCol.Name)
+		}
+		wantKind := columnBatchKindForStorageType(vt)
+		if wantKind == ColumnBatchUnknown || reqCol.Kind != wantKind {
+			return fmt.Errorf("%w: column %q requested kind %d does not match storage type %q (expected kind %d)", ErrColumnStreamUnsupported, reqCol.Name, reqCol.Kind, vt, wantKind)
+		}
+	}
+	return nil
+}
+
 // StreamColumnBatches streams projected columns directly from typedcolumn parts
 // as bounded Arrow-ready batches (<= MaxColumnStreamBatchRows rows each).
 //
 // All eligibility checks (collection presence, RLS non-bypass, active
 // typedcolumn parts, column coverage, and type support) run before the first
-// emit call. If any check fails, ErrColumnStreamUnsupported is returned with
-// zero emits.
+// emit call. If any check fails before any emit, ErrColumnStreamUnsupported is
+// returned with zero emits. Once any emit has been invoked,
+// ErrColumnStreamUnsupported is never returned.
 func StreamColumnBatches(
 	ctx context.Context,
 	req ColumnStreamRequest,
@@ -168,6 +225,9 @@ func StreamColumnBatches(
 		if c.Name == "" || c.Kind == ColumnBatchUnknown {
 			return fmt.Errorf("%w: unsupported column %q", ErrColumnStreamUnsupported, c.Name)
 		}
+	}
+	if err := validateColumnStreamKinds(req.Collection, req.Columns); err != nil {
+		return err
 	}
 	if req.Limit == 0 {
 		return nil
@@ -207,10 +267,11 @@ func StreamColumnBatches(
 	}
 
 	var (
-		emitMu    sync.Mutex
-		remaining = req.Limit // < 0 means unlimited
-		stopped   atomic.Bool
-		stopErr   error
+		emitMu     sync.Mutex
+		emittedAny bool
+		remaining  = req.Limit // < 0 means unlimited
+		stopped    atomic.Bool
+		stopErr    error
 	)
 
 	setStopErr := func(err error) {
@@ -248,12 +309,25 @@ func StreamColumnBatches(
 				if stopped.Load() {
 					return errColumnStreamLimitReached
 				}
-				// Find up to MaxColumnStreamBatchRows visible rows for this chunk.
+				chunkCap := MaxColumnStreamBatchRows
+				if req.Limit >= 0 {
+					emitMu.Lock()
+					rem := remaining
+					emitMu.Unlock()
+					if rem <= 0 {
+						stopped.Store(true)
+						return errColumnStreamLimitReached
+					}
+					if rem < int64(chunkCap) {
+						chunkCap = int(rem)
+					}
+				}
+				// Find up to chunkCap visible rows for this chunk before encoding.
 				start := pos
 				end := start
 				outRows := 0
 				hasInvisible := false
-				for end < srcRows && outRows < MaxColumnStreamBatchRows {
+				for end < srcRows && outRows < chunkCap {
 					if visible == nil || visible[end] {
 						outRows++
 					} else {
@@ -283,10 +357,10 @@ func StreamColumnBatches(
 					return errColumnStreamLimitReached
 				}
 				if remaining > 0 && int64(outRows) > remaining {
-					// Trim the final batch in place to honor exact LIMIT.
 					trimBatch(&wb.batch, int(remaining))
 					outRows = int(remaining)
 				}
+				emittedAny = true
 				emitErr := emit(&wb.batch)
 				if emitErr != nil {
 					if stopErr == nil {
@@ -310,24 +384,41 @@ func StreamColumnBatches(
 		},
 	)
 
+	emitMu.Lock()
+	hadEmit := emittedAny
+	recordedStopErr := stopErr
+	emitMu.Unlock()
+
 	if err != nil {
+		finalErr := err
 		if errors.Is(err, errColumnStreamLimitReached) {
-			if stopErr != nil && !errors.Is(stopErr, errColumnStreamLimitReached) {
-				return stopErr
+			if recordedStopErr == nil || errors.Is(recordedStopErr, errColumnStreamLimitReached) {
+				return nil
 			}
-			return nil
+			finalErr = recordedStopErr
+		} else if recordedStopErr != nil && !errors.Is(recordedStopErr, errColumnStreamLimitReached) {
+			finalErr = recordedStopErr
 		}
-		if stopErr != nil && !errors.Is(stopErr, errColumnStreamLimitReached) {
-			return stopErr
+
+		if hadEmit {
+			// Never return ErrColumnStreamUnsupported after any batch has been emitted.
+			if errors.Is(finalErr, ErrColumnStreamUnsupported) || errors.Is(finalErr, collections.ErrColumnQueryPlanUnsupported) {
+				return fmt.Errorf("treedb/query: column stream aborted after partial emit: %s", finalErr.Error())
+			}
+			return finalErr
 		}
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) ||
-			strings.Contains(err.Error(), "no typed_column_part") ||
-			strings.Contains(err.Error(), "requires active column manifest") ||
-			strings.Contains(err.Error(), "typed storage not enabled") ||
-			strings.Contains(err.Error(), "RLS is enforced") {
-			return fmt.Errorf("%w: %v", ErrColumnStreamUnsupported, err)
+
+		if errors.Is(finalErr, ErrColumnStreamUnsupported) {
+			return finalErr
 		}
-		return err
+		if errors.Is(finalErr, collections.ErrColumnQueryPlanUnsupported) ||
+			strings.Contains(finalErr.Error(), "no typed_column_part") ||
+			strings.Contains(finalErr.Error(), "requires active column manifest") ||
+			strings.Contains(finalErr.Error(), "typed storage not enabled") ||
+			strings.Contains(finalErr.Error(), "RLS is enforced") {
+			return fmt.Errorf("%w: %v", ErrColumnStreamUnsupported, finalErr)
+		}
+		return finalErr
 	}
 	return nil
 }

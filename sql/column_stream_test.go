@@ -93,6 +93,11 @@ func TestRowsColumnTypeDatabaseTypeName(t *testing.T) {
 	// memTableRows via literal SELECT.
 	assertColTypes(`SELECT 1 AS n, 'abc' AS s, true AS flag`,
 		[]string{"BIGINT", "TEXT", "BOOLEAN"})
+	// Alias must never hijack source column type on empty result (LIMIT 0).
+	assertColTypes(`SELECT id AS sval FROM typed_dx LIMIT 0`,
+		[]string{"BIGINT"})
+	assertColTypes(`SELECT 'x' AS id FROM typed_dx LIMIT 0`,
+		[]string{""})
 }
 
 func isArrowBitSet(bitmap []byte, idx int) bool {
@@ -364,18 +369,22 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	unsupportedQueries := []struct {
 		name string
 		sql  string
+		args []any
 	}{
-		{"non_select_insert", `INSERT INTO row_only_t (id, name) VALUES (2, 'b')`},
-		{"join", `SELECT a.id FROM col_stream_t a JOIN row_only_t b ON a.id = b.id`},
-		{"expression", `SELECT id + 1 FROM col_stream_t`},
-		{"where", `SELECT id FROM col_stream_t WHERE id > 1`},
-		{"order_by", `SELECT id FROM col_stream_t ORDER BY id`},
-		{"distinct", `SELECT DISTINCT id FROM col_stream_t`},
-		{"non_columnar", `SELECT id, name FROM row_only_t`},
+		{"non_select_insert", `INSERT INTO row_only_t (id, name) VALUES (2, 'b')`, nil},
+		{"join", `SELECT a.id FROM col_stream_t a JOIN row_only_t b ON a.id = b.id`, nil},
+		{"expression", `SELECT id + 1 FROM col_stream_t`, nil},
+		{"where", `SELECT id FROM col_stream_t WHERE id > 1`, nil},
+		{"order_by", `SELECT id FROM col_stream_t ORDER BY id`, nil},
+		{"distinct", `SELECT DISTINCT id FROM col_stream_t`, nil},
+		{"non_columnar", `SELECT id, name FROM row_only_t`, nil},
+		{"star_non_columnar", `SELECT * FROM row_only_t`, nil},
+		{"limit_uint64_overflow_literal", `SELECT id FROM col_stream_t LIMIT 9223372036854775808`, nil},
+		{"limit_uint64_overflow_param", `SELECT id FROM col_stream_t LIMIT $1`, []any{uint64(math.MaxInt64) + 1}},
 	}
 	for _, tc := range unsupportedQueries {
 		emits := 0
-		err := QueryColumnBatches(ctx, db, tc.sql, nil, func(*ColumnBatch) error {
+		err := QueryColumnBatches(ctx, db, tc.sql, tc.args, func(*ColumnBatch) error {
 			emits++
 			return nil
 		})
@@ -385,6 +394,50 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 		if emits != 0 {
 			t.Fatalf("%s: emits=%d want 0 (no partial emits)", tc.name, emits)
 		}
+	}
+
+	// Verify session search_path resolution before lookup / eligibility checks.
+	if _, err := db.ExecContext(ctx, `CREATE SCHEMA sp_col_test`); err != nil {
+		t.Fatalf("CREATE SCHEMA: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "sp_col_test.items", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection(sp_col_test.items): %v", err)
+	}
+	spCol, err := mgr.OpenCollection("sp_col_test.items")
+	if err != nil {
+		t.Fatalf("OpenCollection(sp_col_test.items): %v", err)
+	}
+	if _, err := spCol.InsertBatch([][]byte{[]byte("sp-1")}, [][]byte{[]byte(`{"id":99,"uval":7,"fval":1.5,"bval":true,"sval":"sp"}`)}); err != nil {
+		t.Fatalf("InsertBatch(sp_col_test.items): %v", err)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SET search_path TO sp_col_test`); err != nil {
+		t.Fatalf("SET search_path: %v", err)
+	}
+	spStmt, err := Parse(`SELECT id FROM items`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	spSel := spStmt.(*SelectStmt)
+	spRows := 0
+	var spID int64
+	if err := conn.Raw(func(dc any) error {
+		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, func(b *ColumnBatch) error {
+			spRows += b.Rows
+			if b.Rows > 0 {
+				spID = b.Columns[0].Int64s[0]
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("search_path queryColumnBatchesOnConn: %v", err)
+	}
+	if spRows != 1 || spID != 99 {
+		t.Fatalf("search_path got rows=%d id=%d want rows=1 id=99", spRows, spID)
 	}
 
 	// Verify uint64 > math.MaxInt64 fails closed cleanly with zero partial emits

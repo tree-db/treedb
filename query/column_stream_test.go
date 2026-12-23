@@ -61,6 +61,22 @@ func TestStreamColumnBatches_ValidationAndEncoding(t *testing.T) {
 		t.Fatalf("limit=0 emits=%d want 0", emits)
 	}
 
+	// Mismatched ColumnBatchKind (signedness mismatch) -> ErrColumnStreamUnsupported with zero emits.
+	err = StreamColumnBatches(ctx, ColumnStreamRequest{
+		Collection: col,
+		Columns:    []ColumnStreamColumn{{Name: "CounterID", OutputName: "CounterID", SQLType: "UBIGINT", Kind: ColumnBatchUint64}},
+		Limit:      -1,
+	}, func(*ColumnBatch) error {
+		emits++
+		return nil
+	})
+	if !errors.Is(err, ErrColumnStreamUnsupported) {
+		t.Fatalf("mismatched kind err=%v want ErrColumnStreamUnsupported", err)
+	}
+	if emits != 0 {
+		t.Fatalf("mismatched kind emits=%d want 0", emits)
+	}
+
 	// Unit test encodeBytesChunk Arrow offsets & LSB-first validity.
 	var dst ColumnVector
 	var buf columnStreamColBuf

@@ -495,9 +495,12 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 				haveCurrentFileIDs = true
 				detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(currentFileIDs)
 				if err != nil {
-					return stats, false, err
-				}
-				if len(detachCandidates) > 0 {
+					// Fall back to all sealed/retiring IDs when the created-segment
+					// inventory fails rather than aborting GC detachment.
+					db.mu.RLock()
+					detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+					db.mu.RUnlock()
+				} else if len(detachCandidates) > 0 {
 					db.mu.RLock()
 					detachedSealedRawFileIDs = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
 					db.mu.RUnlock()

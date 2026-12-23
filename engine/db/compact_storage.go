@@ -2288,10 +2288,19 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 			return false, err
 		}
 		detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
-		if err != nil || len(detachCandidates) == 0 {
-			return false, err
-		}
-		if manifest != nil {
+		if err != nil {
+			// Fall back to all sealed/retiring IDs when the created-segment
+			// inventory fails rather than aborting detachment.
+			if manifest != nil {
+				detachSet = collectAllSealedLeafRawFileIDs(manifest)
+			} else {
+				db.mu.RLock()
+				detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+				db.mu.RUnlock()
+			}
+		} else if len(detachCandidates) == 0 {
+			return false, nil
+		} else if manifest != nil {
 			detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
 		} else {
 			db.mu.RLock()

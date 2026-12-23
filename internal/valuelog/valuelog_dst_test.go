@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -161,6 +163,8 @@ func TestValueLog_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		recoveredAfterCrash := h.Sometimes("recovered_after_crash")
+		ackedWrite := h.Sometimes("acked_write")
 		const dir = "vlog"
 		var (
 			mu        sync.Mutex
@@ -195,7 +199,7 @@ func TestValueLog_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 			mu.Unlock()
 
 			if boot > 0 && len(snapshot) > 0 {
-				h.Mark("recovered_after_crash")
+				recoveredAfterCrash()
 				if err := dstVerifyAllAcked(w, dir, snapshot); err != nil {
 					h.Failf("post-crash recovery failed (boot %d): %v", boot, err)
 					return
@@ -264,7 +268,7 @@ func TestValueLog_DST_PowerLossAndStrictPOSIX(t *testing.T) {
 				mu.Lock()
 				acked = append(acked, pending...)
 				mu.Unlock()
-				h.Mark("acked_write")
+				ackedWrite()
 
 				// 4. Write an un-synced tail record before closing/crashing to
 				// exercise torn-tail handling on recovery.
@@ -311,6 +315,7 @@ func TestValueLog_DST_DiskErrors(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		ackedWrite := h.Sometimes("acked_write")
 		const dir = "vlog"
 		var (
 			mu       sync.Mutex
@@ -372,7 +377,7 @@ func TestValueLog_DST_DiskErrors(t *testing.T) {
 				mu.Lock()
 				acked = append(acked, pending...)
 				mu.Unlock()
-				h.Mark("acked_write")
+				ackedWrite()
 				return true
 			}
 
@@ -453,6 +458,9 @@ func TestValueLog_DST_DiskCorrupt(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		corruptDetectedReadAt := h.Sometimes("corrupt_detected_readat")
+		corruptDetectedScan := h.Sometimes("corrupt_detected_scan")
+		corruptDetectedCompIDScan := h.Sometimes("corrupt_detected_compid_scan")
 		const dir = "vlog"
 		var (
 			mu    sync.Mutex
@@ -550,7 +558,7 @@ func TestValueLog_DST_DiskCorrupt(t *testing.T) {
 				got, rerr := ReadAtWithDict(f, rec.ptr, true, nil, nil, nil, templ.DecodeOptions{})
 				_ = f.Close()
 				if rerr != nil {
-					h.Mark("corrupt_detected_readat")
+					corruptDetectedReadAt()
 					continue
 				}
 				if !bytes.Equal(got, rec.payload) {
@@ -559,7 +567,8 @@ func TestValueLog_DST_DiskCorrupt(t *testing.T) {
 				}
 			}
 
-			for fid, expected := range byFile {
+			for _, fid := range slices.Sorted(maps.Keys(byFile)) {
+				expected := byFile[fid]
 				segPath := dstSegmentPath(dir, fid)
 				rd, err := NewReaderWithWorldAndBufferSize(w, segPath, fid, 4096)
 				if err != nil {
@@ -570,7 +579,7 @@ func TestValueLog_DST_DiskCorrupt(t *testing.T) {
 					gotRID, val, _, rerr := rd.ReadNext()
 					if rerr != nil {
 						if !errors.Is(rerr, io.EOF) {
-							h.Mark("corrupt_detected_scan")
+							corruptDetectedScan()
 						}
 						break
 					}
@@ -589,7 +598,7 @@ func TestValueLog_DST_DiskCorrupt(t *testing.T) {
 				_ = rd.Close()
 
 				if _, serr := ScanSegmentCompressionIDsWithWorld(w, segPath, fid, false, nil, nil); serr != nil {
-					h.Mark("corrupt_detected_compid_scan")
+					corruptDetectedCompIDScan()
 				}
 			}
 		})
@@ -705,6 +714,9 @@ func TestValueLog_DST_RotateTo(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		rotateSynced := h.Sometimes("rotate_synced")
+		postRotateAcked := h.Sometimes("post_rotate_acked")
+		rotateUnsyncedAcked := h.Sometimes("rotate_unsynced_acked")
 		const dir = "vlog"
 		var (
 			mu       sync.Mutex
@@ -760,7 +772,7 @@ func TestValueLog_DST_RotateTo(t *testing.T) {
 				fileID: fid, segPath: segPath, ptr: ptr1, rid: rid, payload: p1,
 			})
 			mu.Unlock()
-			h.Mark("rotate_synced")
+			rotateSynced()
 
 			// Write record to segment 2 and verify its pointer uses fid2.
 			p2 := dstPayload(uint64(fid2), rid2, 256)
@@ -780,7 +792,7 @@ func TestValueLog_DST_RotateTo(t *testing.T) {
 				fileID: fid2, segPath: segPath2, ptr: ptr2, rid: rid2, payload: p2,
 			})
 			mu.Unlock()
-			h.Mark("post_rotate_acked")
+			postRotateAcked()
 
 			// Rotate with syncCurrent=false to ensure the unsynced path also stays on simdisk.
 			mu.Lock()
@@ -810,7 +822,7 @@ func TestValueLog_DST_RotateTo(t *testing.T) {
 				fileID: fid3, segPath: segPath3, ptr: ptr3, rid: rid3, payload: p3,
 			})
 			mu.Unlock()
-			h.Mark("rotate_unsynced_acked")
+			rotateUnsyncedAcked()
 		})
 
 		h.Final("verify_rotated_acked", func(_ *dst.World) error {

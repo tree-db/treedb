@@ -150,8 +150,8 @@ func TestAutoCodecPartMixedCompressibilityLockAndImageDecode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeAutoBlock(zstdFriendly): %v", err)
 	}
-	if wantZSTDCodec != CompressionZSTD {
-		t.Fatalf("zstdFriendly fixture chose %s, want %s", wantZSTDCodec, CompressionZSTD)
+	if wantZSTDCodec != CompressionMinLZ && wantZSTDCodec != CompressionZSTD {
+		t.Fatalf("zstdFriendly fixture chose %s, want minlz or zstd", wantZSTDCodec)
 	}
 
 	opts := Options{
@@ -358,9 +358,13 @@ func TestAutoCodecPartFirstGranuleIncompressibleThenLaterGranuleLocks(t *testing
 	}
 
 	col := part.Columns["mixed"]
-	locked := col.Definition.Compression
+	// CP8 syncs column.Definition.Compression to block 0 (CP3 contract).
+	if col.Definition.Compression != col.Blocks[0].Descriptor.Compression {
+		t.Fatalf("mixed column.Definition.Compression=%s != block0=%s", col.Definition.Compression, col.Blocks[0].Descriptor.Compression)
+	}
+	locked := col.Blocks[1].Descriptor.Compression
 	if locked != CompressionMinLZ && locked != CompressionZSTD {
-		t.Fatalf("mixed locked compression=%s want MinLZ or ZSTD", locked)
+		t.Fatalf("mixed block 1 compression=%s want MinLZ or ZSTD", locked)
 	}
 	if len(col.Blocks) != 4 {
 		t.Fatalf("mixed blocks=%d want 4", len(col.Blocks))

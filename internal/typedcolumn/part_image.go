@@ -1949,9 +1949,26 @@ func shouldUseFrontCodedDictionaryBlock(
 	if nErr == nil && !norm.spec.Enabled {
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
 	}
+	// Honor speed profile and explicit caller ZSTDExtraSavingsRatio overrides directly.
+	if nErr == nil && (autoOpts.ZSTDExtraSavingsRatio > 0 || (norm.spec.AllowZSTD && norm.spec.SkipZSTDWhenMinLZRatioLE > 0)) {
+		if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
+			return !autoCodecMeetsSavings(denseStoredLen, frontStoredLen, norm.spec.ZSTDMinExtraSave)
+		}
+		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, norm.spec.ZSTDMinExtraSave)
+		}
+	}
 	// Never allow Front+MinLZ to regress compressed disk size vs Dense+ZSTD.
-	if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD && frontStoredLen < denseStoredLen {
-		return true
+	if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
+		return frontStoredLen < denseStoredLen
+	}
+	// Front+ZSTD vs Dense+MinLZ: require at least the balanced/resolved ZSTD-over-MinLZ savings bar.
+	if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
+		minSave := dictionaryFrontCodedBalancedMinCompressedSavingsRatio
+		if nErr == nil && norm.spec.ZSTDMinExtraSave > 0 {
+			minSave = norm.spec.ZSTDMinExtraSave
+		}
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, minSave)
 	}
 	cal := compresspolicy.DefaultCalibrator()
 	dataClass := compresspolicy.ColumnarDataClassForBlock(compresspolicy.ColumnarBlockDictionary, denseRawLen)

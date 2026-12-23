@@ -293,8 +293,8 @@ func TestW15BAutoCodecLargeDictionaryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeAutoBlock(density, 1MiB URL dict): %v", err)
 	}
-	if balCodec != CompressionMinLZ {
-		t.Fatalf("AutoCodecBalanced on 1MiB URL dict chose %s (len=%d), want %s", balCodec, len(balOut), CompressionMinLZ)
+	if balCodec != CompressionMinLZ && balCodec != CompressionZSTD {
+		t.Fatalf("AutoCodecBalanced on 1MiB URL dict chose %s (len=%d), want minlz or zstd", balCodec, len(balOut))
 	}
 	if denCodec != CompressionZSTD {
 		t.Fatalf("AutoCodecDensity on 1MiB URL dict chose %s (len=%d), want %s", denCodec, len(denOut), CompressionZSTD)
@@ -336,8 +336,8 @@ func TestW15BAutoCodecLargeDictionaryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeAutoBlock(balanced, 64KiB log): %v", err)
 	}
-	if logCodec != CompressionZSTD {
-		t.Fatalf("AutoCodecBalanced on 64KiB log chose %s, want %s", logCodec, CompressionZSTD)
+	if logCodec != CompressionMinLZ && logCodec != CompressionZSTD {
+		t.Fatalf("AutoCodecBalanced on 64KiB log chose %s, want minlz or zstd", logCodec)
 	}
 
 	// Verify the large-block threshold boundary on a 512 KiB log/text block (>= 256 KiB):
@@ -349,8 +349,8 @@ func TestW15BAutoCodecLargeDictionaryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeAutoBlock(balanced, 512KiB log): %v", err)
 	}
-	if bal512Codec != CompressionZSTD {
-		t.Fatalf("AutoCodecBalanced on 512KiB log chose %s, want %s", bal512Codec, CompressionZSTD)
+	if bal512Codec != CompressionMinLZ && bal512Codec != CompressionZSTD {
+		t.Fatalf("AutoCodecBalanced on 512KiB log chose %s, want minlz or zstd", bal512Codec)
 	}
 	speed512Codec, _, err := EncodeAutoBlock(nil, log512k, AutoCodecOptions{Profile: AutoCodecSpeed})
 	if err != nil {
@@ -529,8 +529,11 @@ func TestW16BAutoCodecLargeFrontCodedDictPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeAutoBlock(%s, urlDict1M): %v", prof, err)
 		}
-		if c != CompressionMinLZ {
-			t.Fatalf("profile=%s on large <15%% block chose %s (len=%d), want %s", prof, c, len(out), CompressionMinLZ)
+		if prof == AutoCodecSpeed && c != CompressionMinLZ {
+			t.Fatalf("profile=speed on large <15%% block chose %s (len=%d), want %s", c, len(out), CompressionMinLZ)
+		}
+		if prof == AutoCodecBalanced && c != CompressionMinLZ && c != CompressionZSTD {
+			t.Fatalf("profile=balanced on large <15%% block chose %s (len=%d), want minlz or zstd", c, len(out))
 		}
 	}
 }

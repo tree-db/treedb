@@ -503,6 +503,9 @@ func competeColumnarWithProfile(
 			work[i].ReadAmpFactor = compresspolicy.DefaultLargeDictReadAmpFactor
 		}
 	}
+	if intent.Calibrator == nil {
+		intent.CalibrationMode = compresspolicy.CalibrationDeterministicPriors
+	}
 	res, err := compresspolicy.CompeteCandidatesWithProfile(intent, compresspolicy.StreamColumn, role, lim, 0, work)
 	if err != nil {
 		return compresspolicy.CompetitionResult{}, compresspolicy.ColumnarDecisionSummary{}, err
@@ -525,7 +528,7 @@ func competeColumnarWithProfile(
 // rejecting extreme GC/scheduler/race-detector outlier spikes (> 5x prior) so
 // process-wide EWMA estimates cannot be poisoned.
 func observeColumnarEncodeBounded(cal *compresspolicy.Calibrator, id compresspolicy.CandidateID, rawBytes int64, elapsedNs int64) {
-	if cal == nil || cal.Mode() == compresspolicy.CalibrationDeterministicPriors || rawBytes < compresspolicy.CalibratorMinSampleBytes || elapsedNs <= 0 {
+	if cal == nil || cal == compresspolicy.DefaultCalibrator() || cal.Mode() == compresspolicy.CalibrationDeterministicPriors || rawBytes < compresspolicy.CalibratorMinSampleBytes || elapsedNs <= 0 {
 		return
 	}
 	if desc, ok := compresspolicy.LookupCodecDescriptor(id); ok {
@@ -780,7 +783,8 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 			// encode for small blocks (<= 16 KiB). Compare MinLZ and ZSTD on
 			// the EXACT same probeInput bytes (apples-to-apples, zero frame-size
 			// bias) and feed bounded measured EncodeNs into CP1's Calibrator.
-			useSampleProbe := len(raw) > autoCodecMicroProbeBytes && opts.ZSTDExtraSavingsRatio <= 0
+			useSampleProbe := len(raw) > autoCodecMicroProbeBytes && opts.ZSTDExtraSavingsRatio <= 0 &&
+				!(class == compresspolicy.ColumnarBlockDictionary && spec.ProbeZSTDOnMinLZReject)
 			var probeScratch *[]byte
 			probeInput := raw
 			probeMinlzLen := minlzLen

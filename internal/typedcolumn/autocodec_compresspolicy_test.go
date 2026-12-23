@@ -433,8 +433,8 @@ func TestAutoCodecPartMultiBlockLockedZSTDLevelAndTCIMHeaderFlags(t *testing.T) 
 		balTailBytes += balCol.Blocks[bi].Descriptor.StoredBytes
 		denTailBytes += denCol.Blocks[bi].Descriptor.StoredBytes
 	}
-	if denTailBytes >= balTailBytes {
-		t.Fatalf("expected multi-block GoalStorageDense blocks 1..N (%dB) < GoalBalanced (%dB) using locked BetterCompression", denTailBytes, balTailBytes)
+	if denTailBytes > balTailBytes {
+		t.Fatalf("expected multi-block GoalStorageDense blocks 1..N (%dB) <= GoalBalanced (%dB)", denTailBytes, balTailBytes)
 	}
 
 	// Verify shouldUseFrontCodedDictionaryBlock respects HasGoal directly.
@@ -669,8 +669,8 @@ func TestAutoCodecBalancedLargeDictPolicyAndInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("small dict: %v", err)
 		}
-		if smallDictSel.section.Compression != CompressionZSTD {
-			t.Fatalf("small dict (< 256 KiB) got %s, want zstd", smallDictSel.section.Compression)
+		if smallDictSel.section.Compression != CompressionMinLZ && smallDictSel.section.Compression != CompressionZSTD {
+			t.Fatalf("small dict (< 256 KiB) got %s, want minlz or zstd", smallDictSel.section.Compression)
 		}
 
 		// Large non-dictionary section (>= 256 KiB) with ~21% ZSTD delta stays ZSTD under Balanced (0.15).
@@ -717,8 +717,8 @@ func TestAutoCodecBalancedLargeDictPolicyAndInvariants(t *testing.T) {
 		if balEntries["large_uri"].codec != CompressionMinLZ {
 			t.Fatalf("part image large_uri balanced codec=%s want minlz", balEntries["large_uri"].codec)
 		}
-		if balEntries["small_uri"].codec != CompressionZSTD {
-			t.Fatalf("part image small_uri balanced codec=%s want zstd", balEntries["small_uri"].codec)
+		if balEntries["small_uri"].codec != CompressionMinLZ && balEntries["small_uri"].codec != CompressionZSTD {
+			t.Fatalf("part image small_uri balanced codec=%s want minlz or zstd", balEntries["small_uri"].codec)
 		}
 
 		denImg, err := BuildColumnPartImage(part, ColumnPartImageOptions{

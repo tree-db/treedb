@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -40,7 +41,11 @@ func TestVlogAutotuneMetricsVirtualTime(t *testing.T) {
 }
 
 func TestValueLogAutotuneShouldSwitch_DwellAndGain(t *testing.T) {
-	db := &DB{}
+	// Use GoalBalanced so EncodeTimeWeight (0.15) does not dominate the ratio
+	// improvement (0.9 -> 0.7) at equal encode cost. Under GoalAuto/TierGen0HotValue
+	// (BalanceFastestPreferSpeed, EncodeTimeWeight=3.0), the weighted cost ratio is
+	// ~1.05 (< 1.10 MinGainToSwitch).
+	db := &DB{valueLogCompressionGoal: compresspolicy.GoalBalanced}
 	db.valueLogAutotuneOptions = valuelog.AutotuneOptions{
 		Mode:            valuelog.AutotuneMedium,
 		MinGainToSwitch: 0.10,

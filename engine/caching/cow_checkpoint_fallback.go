@@ -2,11 +2,15 @@ package caching
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
@@ -381,8 +385,158 @@ func (db *DB) rotateValueLogForCodecUpgradeMuHeld(l *lane) error {
 	return db.rotateValueLogMuHeldToSeqCapture(l, l.vlogSeq+2, nil)
 }
 
-func fileHasBlockCodecFrames(ctx context.Context, path string, codec valuelog.BlockCodec) (bool, error) {
-	if path == "" {
+// suboptimalGen0CodecsForIntent returns the non-target block codecs considered
+// eligible for warm/cold background promotion under intent.
+func suboptimalGen0CodecsForIntent(intent compresspolicy.Intent) []valuelog.BlockCodec {
+	if intent.Goal == compresspolicy.GoalOff || intent.Override.DisableGenerational {
+		return nil
+	}
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return nil
+	}
+	// When the target tier uses ZSTD (warm/cold promotion), any fast Gen0
+	// codec (MinLZ, LZ4, Snappy) is a candidate for timed multi-candidate
+	// promotion evaluation.
+	if compresspolicy.IsZSTDCodec(dec.Codec) || compresspolicy.TargetCodecIsZSTD(intent) {
+		return []valuelog.BlockCodec{
+			valuelog.BlockCodecMinLZ,
+			valuelog.BlockCodecLZ4,
+			valuelog.BlockCodecSnappy,
+		}
+	}
+	switch dec.Codec {
+	case valuelog.BlockCodecMinLZ:
+		return []valuelog.BlockCodec{valuelog.BlockCodecLZ4, valuelog.BlockCodecSnappy}
+	case valuelog.BlockCodecLZ4:
+		return []valuelog.BlockCodec{valuelog.BlockCodecSnappy}
+	default:
+		return nil
+	}
+}
+
+// rewritableCodecUpgradeCodecs narrows suboptimal Gen0 codecs to those that
+// engine/db's ValueLogRewritePlan currently handles under CodecUpgradeToZSTD.
+// Wiring LZ4/Snappy into ValueLogRewritePlan is tracked on #1187 (CP9a);
+// sealing them earlier would cause infinite +2 / sealed_no_target rotations.
+func rewritableCodecUpgradeCodecs(codecs []valuelog.BlockCodec) []valuelog.BlockCodec {
+	for _, c := range codecs {
+		if c == valuelog.BlockCodecMinLZ {
+			return []valuelog.BlockCodec{valuelog.BlockCodecMinLZ}
+		}
+	}
+	return nil
+}
+
+// valuelogRecordFlagGrouped mirrors internal/valuelog's unexported recordFlagGrouped.
+const valuelogRecordFlagGrouped byte = 1 << 0
+
+// readerAtHasAnyNonDictBlockCodecFramesContext scans a value-log segment reader
+// for any compressed non-dictionary (DictID == 0) grouped frame encoded with
+// one of targets. Unlike valuelog.ReaderAtHasAnyBlockCodecFramesContext, this
+// guards DictID == 0 so dict_lz4 frames (Reserved == BlockCodecLZ4, DictID != 0)
+// are never misclassified as plain LZ4 block frames.
+func readerAtHasAnyNonDictBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, size int64, targets ...valuelog.BlockCodec) (has bool, complete bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
+	}
+	if len(targets) == 0 || r == nil || size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+		return false, true, nil
+	}
+	var targetMask uint64
+	hasHighTarget := false
+	for _, target := range targets {
+		if target < 64 {
+			targetMask |= 1 << uint(target)
+		} else {
+			hasHighTarget = true
+		}
+	}
+	matchesTarget := func(codec valuelog.BlockCodec) bool {
+		if codec < 64 {
+			return targetMask&(1<<uint(codec)) != 0
+		}
+		if !hasHighTarget {
+			return false
+		}
+		for _, target := range targets {
+			if codec == target {
+				return true
+			}
+		}
+		return false
+	}
+	const (
+		headerAndFrameSize = valuelog.HeaderSize + valuelog.FrameHeaderSize
+		maxScanBufBytes    = 256 << 10
+	)
+	bufSize := size
+	if bufSize > maxScanBufBytes {
+		bufSize = maxScanBufBytes
+	}
+	if bufSize < headerAndFrameSize {
+		bufSize = headerAndFrameSize
+	}
+	buf := make([]byte, int(bufSize))
+	var (
+		bufStart int64
+		bufEnd   int64
+		off      int64
+		steps    int
+		prevSpan int64
+	)
+	for size-off >= int64(headerAndFrameSize) {
+		if ctx != nil && steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, false, err
+			}
+		}
+		steps++
+		if off < bufStart || off+int64(headerAndFrameSize) > bufEnd {
+			want := int64(len(buf))
+			if prevSpan >= maxScanBufBytes {
+				want = headerAndFrameSize
+			}
+			if rem := size - off; rem < want {
+				want = rem
+			}
+			n, err := r.ReadAt(buf[:want], off)
+			if n < headerAndFrameSize {
+				if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return false, true, nil
+				}
+				return false, false, err
+			}
+			bufStart = off
+			bufEnd = off + int64(n)
+		}
+		hdr := buf[off-bufStart : off-bufStart+int64(headerAndFrameSize)]
+		if hdr[4] != valuelog.Version {
+			return false, true, nil
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(hdr[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
+			return false, true, nil
+		}
+		if hdr[5]&valuelogRecordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
+			frameHeader := hdr[valuelog.HeaderSize:]
+			if frameHeader[0] == valuelog.FrameVersion &&
+				frameHeader[1]&valuelog.FrameFlagCompressed != 0 &&
+				binary.LittleEndian.Uint64(frameHeader[4:12]) == 0 &&
+				matchesTarget(valuelog.BlockCodec(frameHeader[3])) {
+				return true, true, nil
+			}
+		}
+		prevSpan = int64(valuelog.HeaderSize) + bodyLen
+		off += prevSpan
+	}
+	return false, true, nil
+}
+
+func fileHasAnyBlockCodecFrames(ctx context.Context, path string, codecs ...valuelog.BlockCodec) (bool, error) {
+	if path == "" || len(codecs) == 0 {
 		return false, nil
 	}
 	f, err := os.Open(path)
@@ -397,24 +551,45 @@ func fileHasBlockCodecFrames(ctx context.Context, path string, codec valuelog.Bl
 	if err != nil {
 		return false, err
 	}
-	has, _, scanErr := valuelog.ReaderAtHasBlockCodecFramesContext(ctx, f, info.Size(), codec)
+	has, _, scanErr := readerAtHasAnyNonDictBlockCodecFramesContext(ctx, f, info.Size(), codecs...)
 	return has, scanErr
+}
+
+// segmentEncodingSuboptimalForTier reports whether the segment at path contains
+// frames encoded with a Gen0 codec suboptimal for the target compresspolicy
+// tier/intent (e.g. MinLZ, LZ4, or Snappy when warm/cold ZSTD is preferred).
+func segmentEncodingSuboptimalForTier(ctx context.Context, path string, intent compresspolicy.Intent) (bool, error) {
+	targets := suboptimalGen0CodecsForIntent(intent)
+	if len(targets) == 0 {
+		return false, nil
+	}
+	return fileHasAnyBlockCodecFrames(ctx, path, targets...)
+}
+
+func fileHasBlockCodecFrames(ctx context.Context, path string, codec valuelog.BlockCodec) (bool, error) {
+	return fileHasAnyBlockCodecFrames(ctx, path, codec)
 }
 
 type minLZLaneCandidate struct {
 	l                *lane
 	expectedPath     string // l.vlogPath observed under l.vlogMu ("" for unopened reopened lane)
 	expectedSeq      int    // l.vlogSeq observed under l.vlogMu
-	inspectPath      string // on-disk file path containing MinLZ frames
+	inspectPath      string // on-disk file path containing suboptimal codec frames
 	isSharedUnopened bool
 }
 
-// inspectMinLZLaneOffLock checks one ordinary value-log lane off-lock (never
-// holding l.vlogMu across disk reads) and returns a minLZLaneCandidate if the
+// inspectSuboptimalLaneOffLock checks one ordinary value-log lane off-lock
+// (never holding l.vlogMu across disk reads) and returns a candidate if the
 // lane's current segment (or seq-1 behind an active open segment, or an
-// unopened reopened lane's persisted seq segment) contains BlockCodecMinLZ
-// frames with size >= minActiveBytes.
-func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, minActiveBytes int64) (cand minLZLaneCandidate, activePath string, found bool, err error) {
+// unopened reopened lane's persisted seq segment) contains non-dict frames
+// encoded with any codec suboptimal for intent with size >= minActiveBytes.
+func (db *DB) inspectSuboptimalLaneOffLock(ctx context.Context, l *lane, isAux bool, minActiveBytes int64, intent compresspolicy.Intent) (cand minLZLaneCandidate, activePath string, found bool, err error) {
+	return db.inspectLaneForBlockCodecsOffLock(ctx, l, isAux, minActiveBytes, suboptimalGen0CodecsForIntent(intent))
+}
+
+// inspectLaneForBlockCodecsOffLock checks one ordinary value-log lane off-lock
+// for non-dict frames encoded with any codec in targets.
+func (db *DB) inspectLaneForBlockCodecsOffLock(ctx context.Context, l *lane, isAux bool, minActiveBytes int64, targets []valuelog.BlockCodec) (cand minLZLaneCandidate, activePath string, found bool, err error) {
 	if db == nil || l == nil || db.isLeafLogAppendLane(l) {
 		return minLZLaneCandidate{}, "", false, nil
 	}
@@ -422,6 +597,9 @@ func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return minLZLaneCandidate{}, "", false, ctxErr
 		}
+	}
+	if len(targets) == 0 {
+		return minLZLaneCandidate{}, "", false, nil
 	}
 	l.vlogMu.Lock()
 	path := l.vlogPath
@@ -450,15 +628,15 @@ func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, 
 		if fileSize <= 0 || (minActiveBytes > 0 && fileSize < minActiveBytes) {
 			return false, nil
 		}
-		return fileHasBlockCodecFrames(ctx, filePath, valuelog.BlockCodecMinLZ)
+		return fileHasAnyBlockCodecFrames(ctx, filePath, targets...)
 	}
 
 	if path != "" {
-		hasMinLZ, scanErr := checkFile(path, size)
+		hasSub, scanErr := checkFile(path, size)
 		if scanErr != nil {
 			return minLZLaneCandidate{}, path, false, scanErr
 		}
-		if hasMinLZ {
+		if hasSub {
 			return minLZLaneCandidate{
 				l:            l,
 				expectedPath: path,
@@ -470,11 +648,11 @@ func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, 
 		// whenever path (seq) is active, so check seq-1 off-lock as well.
 		if seq > 1 {
 			prevPath := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, seq-1))
-			hasPrevMinLZ, prevErr := checkFile(prevPath, 0)
+			hasPrevSub, prevErr := checkFile(prevPath, 0)
 			if prevErr != nil {
 				return minLZLaneCandidate{}, path, false, prevErr
 			}
-			if hasPrevMinLZ {
+			if hasPrevSub {
 				return minLZLaneCandidate{
 					l:            l,
 					expectedPath: path,
@@ -496,11 +674,11 @@ func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, 
 		return minLZLaneCandidate{}, "", false, nil
 	}
 	inspectPath := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, seq))
-	hasMinLZ, scanErr := checkFile(inspectPath, 0)
+	hasSub, scanErr := checkFile(inspectPath, 0)
 	if scanErr != nil {
 		return minLZLaneCandidate{}, "", false, scanErr
 	}
-	if !hasMinLZ {
+	if !hasSub {
 		return minLZLaneCandidate{}, "", false, nil
 	}
 	return minLZLaneCandidate{
@@ -512,20 +690,27 @@ func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, 
 	}, "", true, nil
 }
 
+// inspectMinLZLaneOffLock checks one ordinary value-log lane for rewritable
+// warm-promotion suboptimal codecs (currently MinLZ; #1187 CP9a covers LZ4/Snappy).
+func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, minActiveBytes int64) (cand minLZLaneCandidate, activePath string, found bool, err error) {
+	warmIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec)
+	return db.inspectLaneForBlockCodecsOffLock(ctx, l, isAux, minActiveBytes, rewritableCodecUpgradeCodecs(suboptimalGen0CodecsForIntent(warmIntent)))
+}
+
 // SealActiveMinLZValueLogLanesIfCOWIdle seals any active or unopened reopened
 // ordinary value-log lane whose current segment size is at least minActiveBytes
-// and contains BlockCodecMinLZ frames under the COW maintenance writer fence,
-// and only when the COW memtables are completely empty so no unflushed pointers
-// can reference any newly sealed segment.
+// and contains rewritable non-dict suboptimal Gen0 codec frames (currently
+// MinLZ; #1187 CP9a covers LZ4/Snappy) under the COW maintenance writer fence,
+// only when COW memtables are completely empty.
 func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
 	return db.SealActiveMinLZValueLogLanesIfCOWIdleContext(context.Background(), minActiveBytes)
 }
 
 // SealActiveMinLZValueLogLanesIfCOWIdleContext is the context-aware variant of
-// SealActiveMinLZValueLogLanesIfCOWIdle. Disk scanning
-// (fileHasBlockCodecFrames) is performed off-lock before acquiring the COW
-// maintenance writer fence, honoring ctx cancellation, and each lane's current
-// path and sequence are re-verified under l.vlogMu before rotating.
+// SealActiveMinLZValueLogLanesIfCOWIdle. Disk scanning is performed off-lock
+// before acquiring the COW maintenance writer fence, honoring ctx cancellation,
+// and each lane's current path and sequence are re-verified under l.vlogMu
+// before rotating.
 func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, minActiveBytes int64) (rotated int, clean bool, err error) {
 	if db == nil || db.cow == nil {
 		return 0, false, nil
@@ -536,13 +721,17 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
+	warmIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec)
+	// Only seal segments whose codec engine/db ValueLogRewritePlan can currently
+	// rewrite under CodecUpgradeToZSTD (MinLZ); follow-up #1187 (CP9a) adds LZ4/Snappy.
+	rewritableTargets := rewritableCodecUpgradeCodecs(suboptimalGen0CodecsForIntent(warmIntent))
 	var (
 		candidates      []minLZLaneCandidate
 		activePathSnap  = make(map[string]struct{})
-		closedMinLZList []string
+		closedSubList   []string
 	)
 	for i := range db.lanes {
-		cand, activePath, found, scanErr := db.inspectMinLZLaneOffLock(ctx, &db.lanes[i], false, minActiveBytes)
+		cand, activePath, found, scanErr := db.inspectLaneForBlockCodecsOffLock(ctx, &db.lanes[i], false, minActiveBytes, rewritableTargets)
 		if scanErr != nil {
 			return 0, false, scanErr
 		}
@@ -554,7 +743,7 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		cand, activePath, found, scanErr := db.inspectMinLZLaneOffLock(ctx, l, true, minActiveBytes)
+		cand, activePath, found, scanErr := db.inspectLaneForBlockCodecsOffLock(ctx, l, true, minActiveBytes, rewritableTargets)
 		if scanErr != nil {
 			return 0, false, scanErr
 		}
@@ -572,21 +761,21 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 		if _, isActive := activePathSnap[retainedPath]; isActive {
 			continue
 		}
-		hasMinLZ, scanErr := fileHasBlockCodecFrames(ctx, retainedPath, valuelog.BlockCodecMinLZ)
+		isSub, scanErr := fileHasAnyBlockCodecFrames(ctx, retainedPath, rewritableTargets...)
 		if scanErr != nil {
 			if ctx.Err() != nil {
 				return 0, false, scanErr
 			}
 			continue
 		}
-		if hasMinLZ {
-			closedMinLZList = append(closedMinLZList, retainedPath)
+		if isSub {
+			closedSubList = append(closedSubList, retainedPath)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
-	if len(candidates) == 0 && len(closedMinLZList) == 0 {
+	if len(candidates) == 0 && len(closedSubList) == 0 {
 		return 0, true, nil
 	}
 
@@ -632,9 +821,9 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 		}
 		// Since cowHasNoUnflushedWritesLocked() holds under the COW maintenance
 		// fence, no unflushed pointers reference any already-closed ordinary
-		// MinLZ segment either; drop retained pins on closed MinLZ segments so
+		// suboptimal segment either; drop retained pins on closed segments so
 		// CompactStorageFull can rewrite and GC them in the same pass.
-		for _, retainedPath := range closedMinLZList {
+		for _, retainedPath := range closedSubList {
 			if _, isActive := activePaths[retainedPath]; isActive {
 				continue
 			}

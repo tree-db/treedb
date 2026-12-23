@@ -263,7 +263,7 @@ func TestCachingDB_AutoLZ4DictEndToEndAndStats(t *testing.T) {
 	}
 }
 
-func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
+func TestCachingDB_COWBTreeAllowsLZ4DictAndReadsCleanly(t *testing.T) {
 	maindbDir := t.TempDir()
 
 	const valueCount = 64
@@ -315,7 +315,6 @@ func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
 		_ = backend.Close()
 		t.Fatalf("open cached cow_btree: %v", err)
 	}
-	defer func() { _ = cached.Close() }()
 	cached.SetDictStore(store)
 
 	for i := range cached.lanes {
@@ -323,9 +322,22 @@ func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
 		if s == nil {
 			continue
 		}
-		if !s.disableDictLZ4 {
-			t.Fatalf("expected cow_btree lane %d selector to disable dict_lz4", i)
+		if s.disableDictLZ4 {
+			_ = cached.Close()
+			t.Fatalf("expected cow_btree lane %d selector to allow dict_lz4 (CP2+CP5)", i)
 		}
+		// Warm each lane's selector with throughput-favoring dict_lz4 metrics
+		// so AutoThroughput actually emits dict_lz4 frames on the real COW write path.
+		s.mu.Lock()
+		s.dwellBytes = 0
+		s.exploreBytes = 0
+		s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+		s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.72, throughput: 1.20, samples: 8}
+		s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.65, throughput: 1.30, samples: 8}
+		s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.30, throughput: 1.05, samples: 8}
+		s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{ratio: 0.36, throughput: 1.85, samples: 8}
+		s.currentCandidate = vlogAutoCandidateDictLZ4
+		s.mu.Unlock()
 	}
 
 	b := cached.NewBatch()
@@ -333,30 +345,75 @@ func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
 		key := []byte(fmt.Sprintf("k%06d", i))
 		if err := b.Set(key, val); err != nil {
 			_ = b.Close()
+			_ = cached.Close()
 			t.Fatalf("batch Set: %v", err)
 		}
 	}
 	if err := b.WriteSync(); err != nil {
 		_ = b.Close()
+		_ = cached.Close()
 		t.Fatalf("batch WriteSync: %v", err)
 	}
 	_ = b.Close()
 	if err := cached.Checkpoint(); err != nil {
+		_ = cached.Close()
 		t.Fatalf("Checkpoint: %v", err)
 	}
 
 	stats := cached.Stats()
-	if got := stats["treedb.cache.vlog_write_mode.frames.dict_lz4"]; got != "0" {
-		t.Fatalf("expected cow_btree to emit 0 dict_lz4 frames, got %q", got)
+	autoFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict_lz4"], 10, 64)
+	modeFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_write_mode.frames.dict_lz4"], 10, 64)
+	t.Logf("cow_btree dict_lz4 frames: auto=%d write_mode=%d", autoFrames, modeFrames)
+	if autoFrames == 0 || modeFrames == 0 {
+		_ = cached.Close()
+		t.Fatalf("expected cow_btree to emit dict_lz4 frames in stats, got auto=%d write_mode=%d", autoFrames, modeFrames)
 	}
 	for i, want := range values {
 		key := []byte(fmt.Sprintf("k%06d", i))
 		got, err := cached.Get(key)
 		if err != nil {
+			_ = cached.Close()
 			t.Fatalf("cow_btree Get(%s): %v", key, err)
 		}
 		if !bytes.Equal(got, want) {
+			_ = cached.Close()
 			t.Fatalf("cow_btree Get(%s) mismatch", key)
+		}
+	}
+	if err := cached.Close(); err != nil {
+		t.Fatalf("Close cow_btree: %v", err)
+	}
+
+	// Reopen and verify all records (including any dict_lz4 frames) read back cleanly.
+	backend2, err := db.Open(db.Options{Dir: maindbDir})
+	if err != nil {
+		t.Fatalf("reopen maindb: %v", err)
+	}
+	store2 := dictdb.New(backend2)
+	cached2, err := Open(maindbDir, backend2, Options{
+		MemtableMode:             "cow_btree",
+		DisableWAL:               true,
+		AllowUnsafe:              true,
+		FlushThreshold:           8 << 20,
+		ValueLogPointerThreshold: 64,
+		ValueLogCompression:      uint8(vlogCompressionAuto),
+		ValueLogAutoPolicy:       uint8(vlogAutoThroughput),
+	})
+	if err != nil {
+		_ = backend2.Close()
+		t.Fatalf("reopen cached cow_btree: %v", err)
+	}
+	defer func() { _ = cached2.Close() }()
+	cached2.SetDictStore(store2)
+
+	for i, want := range values {
+		key := []byte(fmt.Sprintf("k%06d", i))
+		got, err := cached2.Get(key)
+		if err != nil {
+			t.Fatalf("reopen cow_btree Get(%s): %v", key, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("reopen cow_btree Get(%s) mismatch", key)
 		}
 	}
 }

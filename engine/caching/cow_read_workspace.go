@@ -347,6 +347,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 	// producer here, retiring incompatible idle storage before new admission.
 	// Cut-local borrowed readers retain their original independent lifetimes.
 	blockOnly := shape.DictID == 0 && isStatelessBlockCodec(shape.Codec)
+	dictLZ4 := shape.DictID != 0 && shape.Codec == valuelog.BlockCodecLZ4
 	if !blockOnly && w.snapshot == nil && w.basis == nil {
 		for i, c := range w.codecs {
 			if c != nil && !(c.id == 0 && isStatelessBlockCodec(c.codec)) && (c.id != shape.DictID || c.codec != shape.Codec) {
@@ -459,6 +460,14 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 	var decoder cowReadDecoder
 	if blockOnly {
 		decoder, err = valuelog.NewCOWBlockDecoder(shape.Codec, raw, input, func(valuelog.COWDecoderAllocationSizes) error { return nil })
+	} else if dictLZ4 {
+		var dictionaryOwner any
+		if owner != nil {
+			dictionaryOwner = owner
+		} else if w.snapshot != nil {
+			dictionaryOwner = w.snapshot
+		}
+		decoder, err = valuelog.NewCOWBoundedDictLZ4Decoder(shape.DictID, definition, dictionaryOwner, raw, input, lease, bytes)
 	} else {
 		// Dictionary bytes remain owned by the independent definition or original
 		// cut. The bounded continuation grows THIS original codec receipt before

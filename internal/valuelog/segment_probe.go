@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"time"
 
 	"github.com/tree-db/compress/zstd"
 )
@@ -124,6 +126,50 @@ type SegmentProbeResult struct {
 	Complete             bool
 }
 
+// PromotionProbeCandidate describes one trial compression configuration for
+// ProbeSegmentWithOptionsContext.
+type PromotionProbeCandidate struct {
+	Codec     BlockCodec
+	ZSTDLevel zstd.EncoderLevel
+	DictID    uint64
+	Dict      []byte
+}
+
+// PromotionProbeCandidateResult reports measured stored bytes and encode/decode
+// timings for one trial compression candidate.
+type PromotionProbeCandidateResult struct {
+	Codec       BlockCodec
+	ZSTDLevel   zstd.EncoderLevel
+	DictID      uint64
+	StoredBytes int64
+	EncodeNs    int64
+	DecodeNs    int64
+	TrialCount  int
+	ErrorCount  int
+}
+
+// PromotionProbeOptions configures ProbeSegmentWithOptionsContext.
+type PromotionProbeOptions struct {
+	TargetCodec           BlockCodec
+	TargetZSTDLevel       zstd.EncoderLevel
+	MaxSampleFrames       int
+	MaxSampleRawBytes     int64
+	TargetRegroupRawBytes int
+	MaxRegroupK           int
+	DictLookup            func(dictID uint64) ([]byte, error)
+	Candidates            []PromotionProbeCandidate
+	Clock                 func() time.Time
+}
+
+// PromotionProbeResult extends SegmentProbeResult with per-candidate measured
+// sizes and encode/decode CPU timings.
+type PromotionProbeResult struct {
+	SegmentProbeResult
+	Candidates    []PromotionProbeCandidateResult
+	MinLZEncodeNs int64
+	MinLZDecodeNs int64
+}
+
 type probeFrameLoc struct {
 	off     int64
 	bodyLen int64
@@ -131,9 +177,10 @@ type probeFrameLoc struct {
 }
 
 // collectProbeFrameLocationsContext scans record headers across r[0:size) and
-// selects up to maxFrames non-encrypted, non-dict grouped frames distributed
-// across the head, middle, and tail of the segment using O(maxFrames) memory.
-func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size int64, maxFrames int) (selected []probeFrameLoc, dictSkipped int, complete bool, err error) {
+// selects up to maxFrames non-encrypted grouped frames distributed across the
+// head, middle, and tail of the segment using O(maxFrames) memory. Dictionary
+// frames are skipped unless allowDict is true.
+func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size int64, maxFrames int, allowDict bool) (selected []probeFrameLoc, dictSkipped int, complete bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, false, err
@@ -199,7 +246,7 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 				flags := frameHeader[1]
 				dictID := binary.LittleEndian.Uint64(frameHeader[4:12])
 				if flags&FrameFlagEncrypted == 0 {
-					if dictID != 0 {
+					if dictID != 0 && !allowDict {
 						dictSkipped++
 					} else {
 						loc := probeFrameLoc{off: off, bodyLen: bodyLen}
@@ -317,20 +364,255 @@ func ProbeSegmentForPromotionContext(
 	maxSampleFrames int,
 	maxSampleRawBytes int64,
 ) (SegmentProbeResult, error) {
+	res, err := probeSegmentWithOptionsContext(ctx, r, size, PromotionProbeOptions{
+		TargetCodec:       targetCodec,
+		TargetZSTDLevel:   targetZSTDLevel,
+		MaxSampleFrames:   maxSampleFrames,
+		MaxSampleRawBytes: maxSampleRawBytes,
+	}, false)
+	return res.SegmentProbeResult, err
+}
+
+func ensureProbeDecodeScratch(dst []byte, need int) []byte {
+	if need <= 0 {
+		return dst[:0]
+	}
+	if cap(dst) < need {
+		return make([]byte, 0, need)
+	}
+	return dst[:0]
+}
+
+func probeTrialCandidate(
+	cand PromotionProbeCandidate,
+	raw []byte,
+	minLZBytes int64,
+	minLZValid bool,
+	measureTimingAndDecode bool,
+	encScratch []byte,
+	decScratch []byte,
+	clock func() time.Time,
+) (storedBytes int64, encNs int64, decNs int64, nextEncScratch []byte, nextDecScratch []byte, ok bool) {
+	rawLen64 := int64(len(raw))
+	nextEncScratch = encScratch
+	nextDecScratch = decScratch
+	switch {
+	case cand.Codec == BlockCodecNone && cand.DictID == 0:
+		return rawLen64, 0, 0, nextEncScratch, nextDecScratch, true
+	case cand.Codec == BlockCodecMinLZ && cand.DictID == 0:
+		if minLZValid {
+			return minLZBytes, 0, 0, nextEncScratch, nextDecScratch, true
+		}
+		var t0 time.Time
+		if measureTimingAndDecode {
+			t0 = clock()
+		}
+		out, encErr := EncodeMinLZAuto(nextEncScratch[:0], raw)
+		if measureTimingAndDecode {
+			encNs = clock().Sub(t0).Nanoseconds()
+		}
+		if encErr != nil {
+			if errors.Is(encErr, errEncodedTooLarge) {
+				return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, true
+			}
+			return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, false
+		}
+		nextEncScratch = out[:0]
+		stored := int64(len(out))
+		if stored > rawLen64 {
+			stored = rawLen64
+		}
+		if measureTimingAndDecode {
+			t1 := clock()
+			dec, decErr := decodeBlockPayload(uint8(BlockCodecMinLZ), out, uint32(len(raw)), nextDecScratch[:0])
+			decNs = clock().Sub(t1).Nanoseconds()
+			if decErr != nil || len(dec) != len(raw) {
+				return rawLen64, encNs, decNs, nextEncScratch, nextDecScratch, false
+			}
+			nextDecScratch = dec[:0]
+		}
+		return stored, encNs, decNs, nextEncScratch, nextDecScratch, true
+	case cand.DictID != 0 && len(cand.Dict) > 0 && cand.Codec == BlockCodecLZ4:
+		var t0 time.Time
+		if measureTimingAndDecode {
+			t0 = clock()
+		}
+		out, encErr := encodeDictLZ4PayloadWithScratch(raw, cand.Dict, nextEncScratch[:0], nil)
+		if measureTimingAndDecode {
+			encNs = clock().Sub(t0).Nanoseconds()
+		}
+		if encErr != nil {
+			if errors.Is(encErr, errEncodedTooLarge) {
+				return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, true
+			}
+			return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, false
+		}
+		nextEncScratch = out[:0]
+		stored := int64(len(out))
+		if stored > rawLen64 {
+			stored = rawLen64
+		}
+		if measureTimingAndDecode {
+			t1 := clock()
+			dec, decErr := decodeDictLZ4Payload(out, cand.Dict, uint32(len(raw)), nextDecScratch[:0])
+			decNs = clock().Sub(t1).Nanoseconds()
+			if decErr != nil || len(dec) != len(raw) {
+				return rawLen64, encNs, decNs, nextEncScratch, nextDecScratch, false
+			}
+			nextDecScratch = dec[:0]
+		}
+		return stored, encNs, decNs, nextEncScratch, nextDecScratch, true
+	case cand.DictID != 0 && len(cand.Dict) > 0 && (cand.Codec == BlockCodecNone || cand.Codec == BlockCodecZSTD):
+		level := normalizeDictFrameEncodeLevel(cand.ZSTDLevel)
+		codecs := getDictCodecsWithOpts(cand.DictID, cand.Dict, level, true)
+		if codecs == nil || codecs.encPool == nil || codecs.decPool == nil {
+			return rawLen64, 0, 0, nextEncScratch, nextDecScratch, false
+		}
+		enc := codecs.encPool.Get().(*zstd.Encoder)
+		var t0 time.Time
+		if measureTimingAndDecode {
+			t0 = clock()
+		}
+		out := enc.EncodeAll(raw, nextEncScratch[:0])
+		if measureTimingAndDecode {
+			encNs = clock().Sub(t0).Nanoseconds()
+		}
+		codecs.encPool.Put(enc)
+		nextEncScratch = out[:0]
+		stored := int64(len(out))
+		if stored > rawLen64 {
+			stored = rawLen64
+		}
+		if measureTimingAndDecode {
+			nextDecScratch = ensureProbeDecodeScratch(nextDecScratch, zstdDecodeDstCap(uint32(len(raw))))
+			dec := codecs.decPool.Get().(*zstd.Decoder)
+			t1 := clock()
+			decOut, decErr := dec.DecodeAll(out, nextDecScratch[:0])
+			decNs = clock().Sub(t1).Nanoseconds()
+			codecs.decPool.Put(dec)
+			if decErr != nil || len(decOut) != len(raw) {
+				return rawLen64, encNs, decNs, nextEncScratch, nextDecScratch, false
+			}
+			nextDecScratch = decOut[:0]
+		}
+		return stored, encNs, decNs, nextEncScratch, nextDecScratch, true
+	default:
+		nextEncScratch = ensureBlockEncodeScratch(nextEncScratch, cand.Codec, len(raw))
+		var t0 time.Time
+		if measureTimingAndDecode {
+			t0 = clock()
+		}
+		out, encErr := encodeBlockPayloadWithLevelAndScratch(cand.Codec, normalizeBlockZSTDLevel(cand.ZSTDLevel), raw, nextEncScratch[:0], nil)
+		if measureTimingAndDecode {
+			encNs = clock().Sub(t0).Nanoseconds()
+		}
+		if encErr != nil {
+			if errors.Is(encErr, errEncodedTooLarge) {
+				return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, true
+			}
+			return rawLen64, encNs, 0, nextEncScratch, nextDecScratch, false
+		}
+		nextEncScratch = out[:0]
+		stored := int64(len(out))
+		if stored > rawLen64 {
+			stored = rawLen64
+		}
+		if measureTimingAndDecode {
+			t1 := clock()
+			dec, decErr := decodeBlockPayload(uint8(cand.Codec), out, uint32(len(raw)), nextDecScratch[:0])
+			decNs = clock().Sub(t1).Nanoseconds()
+			if decErr != nil || len(dec) != len(raw) {
+				return rawLen64, encNs, decNs, nextEncScratch, nextDecScratch, false
+			}
+			nextDecScratch = dec[:0]
+		}
+		return stored, encNs, decNs, nextEncScratch, nextDecScratch, true
+	}
+}
+
+// ProbeSegmentWithOptionsContext samples frames across r[0:size), optionally
+// decodes dictionary-compressed source frames via opts.DictLookup, regroups
+// contiguous payloads up to opts.TargetRegroupRawBytes / opts.MaxRegroupK, and
+// runs timed trial encode+decode measurements for each configured candidate.
+func ProbeSegmentWithOptionsContext(
+	ctx context.Context,
+	r io.ReaderAt,
+	size int64,
+	opts PromotionProbeOptions,
+) (PromotionProbeResult, error) {
+	return probeSegmentWithOptionsContext(ctx, r, size, opts, true)
+}
+
+func probeSegmentWithOptionsContext(
+	ctx context.Context,
+	r io.ReaderAt,
+	size int64,
+	opts PromotionProbeOptions,
+	measureTimingAndDecode bool,
+) (PromotionProbeResult, error) {
+	maxSampleFrames := opts.MaxSampleFrames
 	if maxSampleFrames <= 0 {
 		maxSampleFrames = DefaultPromotionProbeMaxFrames
 	}
+	maxSampleRawBytes := opts.MaxSampleRawBytes
 	if maxSampleRawBytes <= 0 {
 		maxSampleRawBytes = DefaultPromotionProbeMaxRawBytes
 	}
-	targetZSTDLevel = normalizeBlockZSTDLevel(targetZSTDLevel)
+	regroupTarget := opts.TargetRegroupRawBytes
+	if regroupTarget <= 0 {
+		regroupTarget = probeRegroupTargetRawBytes
+	}
+	clock := opts.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	targetZSTDLevel := normalizeBlockZSTDLevel(opts.TargetZSTDLevel)
 
-	res := SegmentProbeResult{
-		CandidateCodec:     targetCodec,
-		CandidateZSTDLevel: targetZSTDLevel,
+	candidates := opts.Candidates
+	if len(candidates) == 0 {
+		candidates = []PromotionProbeCandidate{{
+			Codec:     opts.TargetCodec,
+			ZSTDLevel: targetZSTDLevel,
+		}}
+	} else {
+		cp := make([]PromotionProbeCandidate, len(opts.Candidates))
+		for i, c := range opts.Candidates {
+			if c.DictID != 0 {
+				if len(c.Dict) == 0 {
+					return PromotionProbeResult{}, fmt.Errorf("valuelog: probe candidate %d (dict_id=%d) missing dictionary bytes: %w", i, c.DictID, ErrMissingDict)
+				}
+				switch c.Codec {
+				case BlockCodecNone, BlockCodecZSTD:
+					c.ZSTDLevel = normalizeDictFrameEncodeLevel(c.ZSTDLevel)
+				case BlockCodecLZ4:
+				default:
+					return PromotionProbeResult{}, fmt.Errorf("valuelog: probe candidate %d (dict_id=%d) unsupported dict codec %d: %w", i, c.DictID, c.Codec, UnsupportedBlockCodecError{CodecID: uint8(c.Codec)})
+				}
+			} else {
+				c.ZSTDLevel = normalizeBlockZSTDLevel(c.ZSTDLevel)
+			}
+			cp[i] = c
+		}
+		candidates = cp
 	}
 
-	locs, dictSkipped, complete, err := collectProbeFrameLocationsContext(ctx, r, size, maxSampleFrames)
+	res := PromotionProbeResult{
+		SegmentProbeResult: SegmentProbeResult{
+			CandidateCodec:     candidates[0].Codec,
+			CandidateZSTDLevel: candidates[0].ZSTDLevel,
+		},
+		Candidates: make([]PromotionProbeCandidateResult, len(candidates)),
+	}
+	for i, c := range candidates {
+		res.Candidates[i] = PromotionProbeCandidateResult{
+			Codec:     c.Codec,
+			ZSTDLevel: c.ZSTDLevel,
+			DictID:    c.DictID,
+		}
+	}
+
+	allowDict := opts.DictLookup != nil
+	locs, dictSkipped, complete, err := collectProbeFrameLocationsContext(ctx, r, size, maxSampleFrames, allowDict)
 	res.DictFramesSkipped = dictSkipped
 	if err != nil {
 		return res, err
@@ -344,12 +626,33 @@ func ProbeSegmentForPromotionContext(
 		bodyBuf         []byte
 		decodeScratch   []byte
 		encScratch      []byte
+		trialDecScratch []byte
 		groupRawBuf     []byte
+		groupK          int
 		groupMinLZKnown int64
 		groupAllMinLZ         = true
 		prevEndOff      int64 = -1
 		codecRawTotals  [8]int64
+		dictCache       map[uint64][]byte
 	)
+	lookupDict := func(dictID uint64) ([]byte, bool) {
+		if opts.DictLookup == nil {
+			return nil, false
+		}
+		if dictCache == nil {
+			dictCache = make(map[uint64][]byte)
+		}
+		if d, ok := dictCache[dictID]; ok {
+			return d, len(d) > 0
+		}
+		d, err := opts.DictLookup(dictID)
+		if err != nil || len(d) == 0 {
+			dictCache[dictID] = nil
+			return nil, false
+		}
+		dictCache[dictID] = d
+		return d, true
+	}
 
 	flushGroup := func() {
 		if len(groupRawBuf) == 0 {
@@ -359,37 +662,66 @@ func ProbeSegmentForPromotionContext(
 		// Trial MinLZ: reuse exact on-disk MinLZ bytes when every frame in the
 		// contiguous window was already MinLZ; otherwise trial-encode MinLZ.
 		minLZLen := rawLen64
+		minLZEncNs := int64(0)
+		minLZDecNs := int64(0)
+		minLZOK := true
 		if groupAllMinLZ {
 			minLZLen = groupMinLZKnown
 		} else {
-			if out, encErr := EncodeMinLZAuto(encScratch[:0], groupRawBuf); encErr == nil {
+			var t0 time.Time
+			if measureTimingAndDecode {
+				t0 = clock()
+			}
+			out, encErr := EncodeMinLZAuto(encScratch[:0], groupRawBuf)
+			if measureTimingAndDecode {
+				minLZEncNs = clock().Sub(t0).Nanoseconds()
+			}
+			if encErr == nil {
 				encScratch = out[:0]
 				if int64(len(out)) < minLZLen {
 					minLZLen = int64(len(out))
 				}
+				if measureTimingAndDecode {
+					t1 := clock()
+					dec, decErr := decodeBlockPayload(uint8(BlockCodecMinLZ), out, uint32(len(groupRawBuf)), trialDecScratch[:0])
+					minLZDecNs = clock().Sub(t1).Nanoseconds()
+					if decErr != nil || len(dec) != len(groupRawBuf) {
+						minLZOK = false
+						minLZLen = rawLen64
+					} else {
+						trialDecScratch = dec[:0]
+					}
+				}
+			} else if !errors.Is(encErr, errEncodedTooLarge) {
+				minLZOK = false
 			}
 		}
 		res.MinLZBytes += minLZLen
+		res.MinLZEncodeNs += minLZEncNs
+		res.MinLZDecodeNs += minLZDecNs
 
-		// Trial candidate target codec/level on the contiguous window (up to
-		// 128 KiB, reflecting Gen >= 1 grouped-frame rewrite/pack width).
-		candLen := rawLen64
-		switch targetCodec {
-		case BlockCodecNone:
-			candLen = rawLen64
-		case BlockCodecMinLZ:
-			candLen = minLZLen
-		default:
-			encScratch = ensureBlockEncodeScratch(encScratch, targetCodec, len(groupRawBuf))
-			if out, encErr := encodeBlockPayloadWithLevelAndScratch(targetCodec, targetZSTDLevel, groupRawBuf, encScratch, nil); encErr == nil {
-				encScratch = out[:0]
-				if int64(len(out)) < candLen {
-					candLen = int64(len(out))
-				}
+		for i, cand := range candidates {
+			var stored, encNs, decNs int64
+			var ok bool
+			if cand.Codec == BlockCodecMinLZ && cand.DictID == 0 {
+				stored, encNs, decNs, ok = minLZLen, minLZEncNs, minLZDecNs, minLZOK
+			} else {
+				stored, encNs, decNs, encScratch, trialDecScratch, ok = probeTrialCandidate(
+					cand, groupRawBuf, minLZLen, false, measureTimingAndDecode, encScratch, trialDecScratch, clock,
+				)
+			}
+			res.Candidates[i].StoredBytes += stored
+			res.Candidates[i].EncodeNs += encNs
+			res.Candidates[i].DecodeNs += decNs
+			if ok {
+				res.Candidates[i].TrialCount++
+			} else {
+				res.Candidates[i].ErrorCount++
 			}
 		}
-		res.CandidateStoredBytes += candLen
+		res.CandidateStoredBytes = res.Candidates[0].StoredBytes
 		groupRawBuf = groupRawBuf[:0]
+		groupK = 0
 		groupMinLZKnown = 0
 		groupAllMinLZ = true
 	}
@@ -468,13 +800,17 @@ func ProbeSegmentForPromotionContext(
 			}
 			return res, readErr
 		}
-		prevEndOff = loc.off + int64(HeaderSize) + loc.bodyLen
+		nextEndOff := loc.off + int64(HeaderSize) + loc.bodyLen
 		fh, _, offsets, payload, err := DecodeFrame(bodySlice)
-		if err != nil || fh.K == 0 || fh.DictID != 0 || fh.Flags&FrameFlagEncrypted != 0 || len(offsets) != int(fh.K)+1 {
+		if err != nil || fh.K == 0 || fh.Flags&FrameFlagEncrypted != 0 || len(offsets) != int(fh.K)+1 {
+			flushGroup()
+			prevEndOff = -1
 			continue
 		}
 		rawLen := offsets[len(offsets)-1]
 		if rawLen == 0 || int64(rawLen) > maxPromotionProbeFrameRawBytes {
+			flushGroup()
+			prevEndOff = -1
 			continue
 		}
 
@@ -483,17 +819,77 @@ func ProbeSegmentForPromotionContext(
 			frameStoredBytes int64
 			rawPayload       []byte
 		)
-		if fh.Flags&FrameFlagCompressed != 0 {
+		if fh.DictID != 0 {
+			dict, ok := lookupDict(fh.DictID)
+			if !ok {
+				res.DictFramesSkipped++
+				flushGroup()
+				prevEndOff = -1
+				continue
+			}
+			if fh.Flags&FrameFlagCompressed != 0 {
+				frameStoredBytes = int64(len(payload))
+				switch BlockCodec(fh.Reserved) {
+				case BlockCodecLZ4:
+					frameCodec = BlockCodecLZ4
+					decoded, decErr := decodeDictLZ4Payload(payload, dict, rawLen, decodeScratch[:0])
+					if decErr != nil {
+						flushGroup()
+						prevEndOff = -1
+						continue
+					}
+					decodeScratch = decoded[:0]
+					rawPayload = decoded
+				case BlockCodecNone:
+					frameCodec = BlockCodecZSTD
+					codecs := getDictCodecs(fh.DictID, dict)
+					if codecs == nil || codecs.decPool == nil {
+						res.DictFramesSkipped++
+						flushGroup()
+						prevEndOff = -1
+						continue
+					}
+					decodeScratch = ensureProbeDecodeScratch(decodeScratch, zstdDecodeDstCap(rawLen))
+					dec := codecs.decPool.Get().(*zstd.Decoder)
+					decoded, decErr := dec.DecodeAll(payload, decodeScratch[:0])
+					codecs.decPool.Put(dec)
+					if decErr != nil || uint32(len(decoded)) != rawLen {
+						flushGroup()
+						prevEndOff = -1
+						continue
+					}
+					decodeScratch = decoded[:0]
+					rawPayload = decoded
+				default:
+					flushGroup()
+					prevEndOff = -1
+					continue
+				}
+			} else {
+				if int(rawLen) > len(payload) {
+					flushGroup()
+					prevEndOff = -1
+					continue
+				}
+				frameCodec = BlockCodecNone
+				frameStoredBytes = int64(rawLen)
+				rawPayload = payload[:rawLen]
+			}
+		} else if fh.Flags&FrameFlagCompressed != 0 {
 			frameCodec = BlockCodec(fh.Reserved)
 			frameStoredBytes = int64(len(payload))
 			decoded, decErr := decodeBlockPayload(fh.Reserved, payload, rawLen, decodeScratch[:0])
 			if decErr != nil {
+				flushGroup()
+				prevEndOff = -1
 				continue
 			}
 			decodeScratch = decoded[:0]
 			rawPayload = decoded
 		} else {
 			if int(rawLen) > len(payload) {
+				flushGroup()
+				prevEndOff = -1
 				continue
 			}
 			frameCodec = BlockCodecNone
@@ -512,18 +908,41 @@ func ProbeSegmentForPromotionContext(
 		regionRawBytes[rIdx] += rawLen64
 		regionFrames[rIdx]++
 
-		if len(groupRawBuf) > 0 && len(groupRawBuf)+len(rawPayload) > probeRegroupTargetRawBytes {
-			flushGroup()
-		}
-		groupRawBuf = append(groupRawBuf, rawPayload...)
-		if frameCodec == BlockCodecMinLZ {
-			groupMinLZKnown += frameStoredBytes
+		if opts.MaxRegroupK > 0 && int(fh.K) > opts.MaxRegroupK {
+			// Split oversized source frame at decoded record boundaries so
+			// trial groups never exceed opts.MaxRegroupK.
+			for recIdx := 0; recIdx < int(fh.K); recIdx++ {
+				start, end := offsets[recIdx], offsets[recIdx+1]
+				if end < start || int(end) > len(rawPayload) {
+					continue
+				}
+				rec := rawPayload[start:end]
+				if len(groupRawBuf) > 0 && (len(groupRawBuf)+len(rec) > regroupTarget || groupK >= opts.MaxRegroupK) {
+					flushGroup()
+				}
+				groupRawBuf = append(groupRawBuf, rec...)
+				groupK++
+				groupAllMinLZ = false
+				if len(groupRawBuf) >= regroupTarget || groupK >= opts.MaxRegroupK {
+					flushGroup()
+				}
+			}
 		} else {
-			groupAllMinLZ = false
+			if len(groupRawBuf) > 0 && (len(groupRawBuf)+len(rawPayload) > regroupTarget || (opts.MaxRegroupK > 0 && groupK+int(fh.K) > opts.MaxRegroupK)) {
+				flushGroup()
+			}
+			groupRawBuf = append(groupRawBuf, rawPayload...)
+			groupK += int(fh.K)
+			if frameCodec == BlockCodecMinLZ && fh.DictID == 0 {
+				groupMinLZKnown += frameStoredBytes
+			} else {
+				groupAllMinLZ = false
+			}
+			if len(groupRawBuf) >= regroupTarget || (opts.MaxRegroupK > 0 && groupK >= opts.MaxRegroupK) {
+				flushGroup()
+			}
 		}
-		if len(groupRawBuf) >= probeRegroupTargetRawBytes {
-			flushGroup()
-		}
+		prevEndOff = nextEndOff
 	}
 	flushGroup()
 
@@ -567,7 +986,7 @@ func SampleSegmentPayloadsContext(ctx context.Context, r io.ReaderAt, size int64
 	if maxRawBytes <= 0 {
 		maxRawBytes = DefaultPromotionProbeMaxRawBytes
 	}
-	locs, _, _, err := collectProbeFrameLocationsContext(ctx, r, size, DefaultPromotionProbeMaxFrames)
+	locs, _, _, err := collectProbeFrameLocationsContext(ctx, r, size, DefaultPromotionProbeMaxFrames, false)
 	if err != nil || len(locs) == 0 {
 		return nil, err
 	}

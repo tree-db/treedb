@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
@@ -411,5 +412,262 @@ func TestProbeSegmentForPromotion_BufferedCoalescedReads(t *testing.T) {
 	f.bumpSealedCodecEpoch()
 	if got, ok := f.CachedSealedPromotion(0x123); ok || got != SealedPromotionUnknown {
 		t.Fatalf("expected epoch bump to invalidate SealedPromotionNoSamples, got (%v, %v)", got, ok)
+	}
+}
+
+func TestProbeSegmentWithOptions_DictSourceAndMeasuredTimings(t *testing.T) {
+	dict := makeRawLZ4HistoryDict(32 << 10)
+	dictID := testDictIDFor(dict)
+
+	var buf bytes.Buffer
+	w := NewWriterWithSink(&buf, page.ValueLogFileID(1))
+	w.SetDictCodec(BlockCodecLZ4)
+	w.SetEncodeSampleStride(0)
+	rid := uint64(1)
+	for f := 0; f < 10; f++ {
+		recs := make([]Record, 8)
+		for i := range recs {
+			recs[i] = Record{
+				RID: rid,
+				Value: []byte(fmt.Sprintf(
+					`{"tenant":"acme-corp","region":"us-east-1","service":"billing","event":"invoice_paid","currency":"USD","status":"settled","tier":"enterprise","frame":%d,"seq":%d}`,
+					f, i,
+				)),
+			}
+			rid++
+		}
+		dst := make([]page.ValuePtr, len(recs))
+		if _, _, err := w.AppendFrameWithStatsInto(dictID, dict, recs, dst); err != nil {
+			t.Fatalf("AppendFrameWithStatsInto: %v", err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	seg := buf.Bytes()
+
+	// Legacy wrapper without DictLookup still skips dict frames.
+	legacy, err := ProbeSegmentForPromotionContext(context.Background(), bytes.NewReader(seg), int64(len(seg)), BlockCodecZSTD, zstd.SpeedDefault, 12, 192<<10)
+	if err != nil {
+		t.Fatalf("ProbeSegmentForPromotionContext(dict): %v", err)
+	}
+	if legacy.SampledFrames != 0 || legacy.DictFramesSkipped == 0 {
+		t.Fatalf("expected legacy probe to skip dict frames, got SampledFrames=%d DictFramesSkipped=%d", legacy.SampledFrames, legacy.DictFramesSkipped)
+	}
+
+	// Deterministic synthetic clock advancing 1000ns per call.
+	var tick int64
+	baseTime := time.Unix(1700000000, 0)
+	fakeClock := func() time.Time {
+		tick += 1000
+		return baseTime.Add(time.Duration(tick))
+	}
+
+	res, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(seg), int64(len(seg)), PromotionProbeOptions{
+		MaxSampleFrames:       12,
+		MaxSampleRawBytes:     192 << 10,
+		TargetRegroupRawBytes: 4096,
+		MaxRegroupK:           16,
+		DictLookup: func(id uint64) ([]byte, error) {
+			if id == dictID {
+				return dict, nil
+			}
+			return nil, ErrMissingDict
+		},
+		Candidates: []PromotionProbeCandidate{
+			{Codec: BlockCodecMinLZ},
+			{Codec: BlockCodecLZ4, DictID: dictID, Dict: dict},
+			{Codec: BlockCodecZSTD, ZSTDLevel: zstd.SpeedDefault},
+		},
+		Clock: fakeClock,
+	})
+	if err != nil {
+		t.Fatalf("ProbeSegmentWithOptionsContext(dict): %v", err)
+	}
+	if !res.Complete {
+		t.Fatalf("expected Complete=true")
+	}
+	if res.SampledFrames == 0 || res.DictFramesSkipped != 0 {
+		t.Fatalf("expected dict frames decoded, got SampledFrames=%d DictFramesSkipped=%d", res.SampledFrames, res.DictFramesSkipped)
+	}
+	if res.CurrentCodec != BlockCodecLZ4 {
+		t.Fatalf("CurrentCodec=%v want BlockCodecLZ4", res.CurrentCodec)
+	}
+	if len(res.Candidates) != 3 {
+		t.Fatalf("len(Candidates)=%d want 3", len(res.Candidates))
+	}
+	for i, c := range res.Candidates {
+		if c.TrialCount == 0 || c.ErrorCount != 0 {
+			t.Fatalf("candidate[%d] (%v) TrialCount=%d ErrorCount=%d", i, c.Codec, c.TrialCount, c.ErrorCount)
+		}
+		if c.EncodeNs <= 0 || c.DecodeNs <= 0 {
+			t.Fatalf("candidate[%d] (%v) expected positive EncodeNs/DecodeNs, got enc=%d dec=%d", i, c.Codec, c.EncodeNs, c.DecodeNs)
+		}
+		if c.StoredBytes <= 0 {
+			t.Fatalf("candidate[%d] (%v) expected positive StoredBytes, got %d", i, c.Codec, c.StoredBytes)
+		}
+	}
+	if res.MinLZEncodeNs <= 0 || res.MinLZDecodeNs <= 0 {
+		t.Fatalf("expected positive MinLZEncodeNs/MinLZDecodeNs, got enc=%d dec=%d", res.MinLZEncodeNs, res.MinLZDecodeNs)
+	}
+}
+
+func TestProbeSegmentWithOptions_SkipBreaksContiguityAndMaxRegroupKSplits(t *testing.T) {
+	dictA := makeRawLZ4HistoryDict(32 << 10)
+	dictAID := testDictIDFor(dictA)
+	dictB := append([]byte(nil), dictA...)
+	dictB[4] = 'B'
+	dictBID := testDictIDFor(dictB)
+
+	var buf bytes.Buffer
+	w := NewWriterWithSink(&buf, page.ValueLogFileID(1))
+	w.SetDictCodec(BlockCodecLZ4)
+	w.SetEncodeSampleStride(0)
+
+	makeRecs := func(baseRID uint64, count int) []Record {
+		recs := make([]Record, count)
+		for i := range recs {
+			recs[i] = Record{
+				RID: baseRID + uint64(i),
+				Value: []byte(fmt.Sprintf(
+					`{"tenant":"acme-corp","region":"us-east-1","service":"billing","event":"invoice_paid","currency":"USD","status":"settled","tier":"enterprise","rid":%d}`,
+					baseRID+uint64(i),
+				)),
+			}
+		}
+		return recs
+	}
+
+	// Frame 0 (dictA, K=2), Frame 1 (dictB - missing), Frame 2 (dictA, K=2).
+	dst := make([]page.ValuePtr, 2)
+	if _, _, err := w.AppendFrameWithStatsInto(dictAID, dictA, makeRecs(1, 2), dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.AppendFrameWithStatsInto(dictBID, dictB, makeRecs(10, 2), dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.AppendFrameWithStatsInto(dictAID, dictA, makeRecs(20, 2), dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	seg := buf.Bytes()
+
+	res, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(seg), int64(len(seg)), PromotionProbeOptions{
+		MaxSampleFrames:       12,
+		MaxSampleRawBytes:     192 << 10,
+		TargetRegroupRawBytes: 128 << 10,
+		MaxRegroupK:           16,
+		DictLookup: func(id uint64) ([]byte, error) {
+			if id == dictAID {
+				return dictA, nil
+			}
+			return nil, ErrMissingDict
+		},
+		Candidates: []PromotionProbeCandidate{{Codec: BlockCodecMinLZ}},
+	})
+	if err != nil {
+		t.Fatalf("ProbeSegmentWithOptionsContext(gap): %v", err)
+	}
+	if res.SampledFrames != 2 || res.DictFramesSkipped != 1 {
+		t.Fatalf("got SampledFrames=%d DictFramesSkipped=%d want 2, 1", res.SampledFrames, res.DictFramesSkipped)
+	}
+	if res.Candidates[0].TrialCount != 2 {
+		t.Fatalf("expected skipped frame to break contiguity into 2 trials, got TrialCount=%d", res.Candidates[0].TrialCount)
+	}
+
+	// Single source frame with K=6 and MaxRegroupK=2 must split into 3 trials.
+	var bigBuf bytes.Buffer
+	bw := NewWriterWithSink(&bigBuf, page.ValueLogFileID(2))
+	bw.SetBlockCompression(BlockCodecMinLZ, true)
+	bw.SetEncodeSampleStride(0)
+	bigRecs := makeRecs(100, 6)
+	bigDst := make([]page.ValuePtr, 6)
+	if _, _, err := bw.AppendFrameWithStatsInto(0, nil, bigRecs, bigDst); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	bigSeg := bigBuf.Bytes()
+	splitRes, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(bigSeg), int64(len(bigSeg)), PromotionProbeOptions{
+		MaxSampleFrames:       12,
+		MaxSampleRawBytes:     192 << 10,
+		TargetRegroupRawBytes: 128 << 10,
+		MaxRegroupK:           2,
+		Candidates:            []PromotionProbeCandidate{{Codec: BlockCodecMinLZ}},
+	})
+	if err != nil {
+		t.Fatalf("ProbeSegmentWithOptionsContext(split): %v", err)
+	}
+	if splitRes.Candidates[0].TrialCount != 3 || splitRes.Candidates[0].ErrorCount != 0 {
+		t.Fatalf("expected 3 split trials with 0 errors, got %+v", splitRes.Candidates[0])
+	}
+}
+
+func TestProbeSegmentWithOptions_DictZSTDSourceAndCandidateValidation(t *testing.T) {
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte("probe-dict-zstd-source-and-trial-sample-"), 128)
+		samples[i][0] = byte(i)
+	}
+	zstdDict, err := buildBenchDict(517, samples)
+	if err != nil {
+		t.Fatalf("buildBenchDict: %v", err)
+	}
+	dictID := testDictIDFor(zstdDict)
+
+	// Invalid candidates must be rejected before running trials.
+	if _, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(nil), 0, PromotionProbeOptions{
+		Candidates: []PromotionProbeCandidate{{Codec: BlockCodecLZ4, DictID: dictID}},
+	}); !errors.Is(err, ErrMissingDict) {
+		t.Fatalf("missing dict candidate err=%v want ErrMissingDict", err)
+	}
+	if _, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(nil), 0, PromotionProbeOptions{
+		Candidates: []PromotionProbeCandidate{{Codec: BlockCodecMinLZ, DictID: dictID, Dict: zstdDict}},
+	}); err == nil {
+		t.Fatalf("expected error for unsupported dict codec candidate")
+	}
+
+	// Dict-ZSTD frame as the FIRST sampled frame (cold decodeScratch).
+	var buf bytes.Buffer
+	w := NewWriterWithSink(&buf, page.ValueLogFileID(3))
+	w.SetDictCodec(BlockCodecNone)
+	w.SetEncodeSampleStride(0)
+	recs := []Record{
+		{RID: 1, Value: samples[0]},
+		{RID: 2, Value: samples[1]},
+	}
+	dst := make([]page.ValuePtr, len(recs))
+	if _, stats, err := w.AppendFrameWithStatsInto(dictID, zstdDict, recs, dst); err != nil {
+		t.Fatalf("AppendFrameWithStatsInto(dict_zstd): %v", err)
+	} else if !stats.Kept {
+		t.Fatalf("expected dict_zstd frame kept, stats=%+v", stats)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	seg := buf.Bytes()
+
+	res, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(seg), int64(len(seg)), PromotionProbeOptions{
+		DictLookup: func(id uint64) ([]byte, error) {
+			if id == dictID {
+				return zstdDict, nil
+			}
+			return nil, ErrMissingDict
+		},
+		Candidates: []PromotionProbeCandidate{
+			{Codec: BlockCodecZSTD, DictID: dictID, Dict: zstdDict},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProbeSegmentWithOptionsContext(dict_zstd): %v", err)
+	}
+	if res.SampledFrames != 1 || res.DictFramesSkipped != 0 {
+		t.Fatalf("expected dict-ZSTD source decoded, got SampledFrames=%d DictFramesSkipped=%d", res.SampledFrames, res.DictFramesSkipped)
+	}
+	if res.Candidates[0].TrialCount != 1 || res.Candidates[0].ErrorCount != 0 {
+		t.Fatalf("expected dict-ZSTD trial success, got %+v", res.Candidates[0])
 	}
 }

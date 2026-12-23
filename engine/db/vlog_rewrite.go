@@ -6788,14 +6788,17 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							return nil
 						}
 						pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
-						if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
-							return flushPending()
-						}
 						return nil
 					})
 					if walkErr != nil {
 						childStacks[depth] = children[:0]
 						return walkErr
+					}
+					if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
+						if err := flushPending(); err != nil {
+							childStacks[depth] = children[:0]
+							return err
+						}
 					}
 					if stopScanning || canceledErr != nil {
 						childStacks[depth] = children[:0]

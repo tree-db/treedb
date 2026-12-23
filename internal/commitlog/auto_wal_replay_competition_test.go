@@ -92,7 +92,8 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 		}
 	}
 
-	// Raw KV payload must NEVER emit a ZSTD tag even under GoalStorageDense + strict fsync.
+	// Raw KV payload may emit ZSTD v7 under GoalStorageDense + strict fsync,
+	// and never emits ZSTD under relaxed/no-fsync or write_speed/read_latency.
 	var rb RawKVBatchPayloadBuilder
 	_ = rb.ResetWithHint(64, 64<<10)
 	compVal := bytes.Repeat([]byte("raw-kv-replay-safe-payload-0123456789abcdef"), 24)
@@ -106,14 +107,18 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 	if !compressed {
 		t.Fatalf("expected raw KV compressible payload to compress")
 	}
-	if ver := binary.LittleEndian.Uint16(rawOut[0:2]); ver != rawKVBatchPayloadVersionMinLZ && ver != rawKVBatchPayloadVersionS2 {
-		t.Fatalf("raw KV emitted unexpected version=%d (must be MinLZ or S2, never ZSTD)", ver)
+	if ver := binary.LittleEndian.Uint16(rawOut[0:2]); ver != rawKVBatchPayloadVersionZstd && ver != rawKVBatchPayloadVersionMinLZ && ver != rawKVBatchPayloadVersionS2 {
+		t.Fatalf("raw KV emitted unexpected version=%d", ver)
 	}
-	if rawDec.Counters.WinnerCodec != "minlz" && rawDec.Counters.WinnerCodec != "s2" {
+	if rawDec.Counters.WinnerCodec != "zstd" && rawDec.Counters.WinnerCodec != "minlz" && rawDec.Counters.WinnerCodec != "s2" {
 		t.Fatalf("unexpected raw KV counters: %+v", rawDec.Counters)
 	}
 	if ops, err := DecodeRawKVBatchPayload(rawOut); err != nil || len(ops) != 64 {
 		t.Fatalf("DecodeRawKVBatchPayload: ops=%d err=%v", len(ops), err)
+	}
+	rawRelOut, relCompressed, _ := CompressRawKVBatchPayloadWithDecision(nil, rawKV, compresspolicy.GoalStorageDense, compresspolicy.DurabilityRelaxed, true)
+	if !relCompressed || binary.LittleEndian.Uint16(rawRelOut[0:2]) == rawKVBatchPayloadVersionZstd {
+		t.Fatalf("relaxed raw KV emitted ZSTD or failed to compress: compressed=%t ver=%d", relCompressed, binary.LittleEndian.Uint16(rawRelOut[0:2]))
 	}
 
 	// Threshold-adjacent raw KV payload below rawKVBatchCompressMinBytes stays raw.
@@ -135,7 +140,8 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 		t.Fatalf("incompressible noise compressed=%t len=%d want false/%d", nComp, len(nOut), len(noiseRaw))
 	}
 
-	// BSON batch stays on BSON-columnar MinLZ under GoalAuto + strict fsync and decodes identically.
+	// BSON batch competes BSON-columnar v6 (ZSTD) vs v7 (MinLZ) under GoalAuto + strict fsync
+	// (no CompeteMinLZFirst short-circuit) and decodes identically.
 	bsonDocs := make([]CollectionDocument, 128)
 	for i := range bsonDocs {
 		docBytes, err := bson.Marshal(bson.D{
@@ -153,8 +159,8 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ver := binary.LittleEndian.Uint16(bsonOut[0:2]); ver != collectionBatchPayloadVersionBSONColumnarMinLZ {
-		t.Fatalf("BSON GoalAuto strict_fsync emitted version=%d, want %d (BSON-columnar MinLZ)", ver, collectionBatchPayloadVersionBSONColumnarMinLZ)
+	if ver := binary.LittleEndian.Uint16(bsonOut[0:2]); ver != collectionBatchPayloadVersionBSONColumnarZstd && ver != collectionBatchPayloadVersionBSONColumnarMinLZ {
+		t.Fatalf("BSON GoalAuto strict_fsync emitted version=%d, want %d or %d (BSON-columnar)", ver, collectionBatchPayloadVersionBSONColumnarZstd, collectionBatchPayloadVersionBSONColumnarMinLZ)
 	}
 	if decodedBSON, err := DecodeCollectionInsertBatchByIDPayload(bsonOut); err != nil || len(decodedBSON.Documents) != len(bsonDocs) {
 		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(bson): err=%v len=%d", err, len(decodedBSON.Documents))

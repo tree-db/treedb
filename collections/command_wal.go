@@ -160,8 +160,8 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		)
 		if compressWAL {
 			var counters compresspolicy.BoundedDecisionCounters
-			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-				nil, meta.Name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+				nil, meta.Name, docs, c.db.CommandWALCompressionIntent(),
 			)
 			if err == nil {
 				c.db.RecordCommandWALDecision(counters)
@@ -187,8 +187,8 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 	)
 	if compressWAL {
 		var counters compresspolicy.BoundedDecisionCounters
-		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-			lease.buf[:0], meta.Name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+			lease.buf[:0], meta.Name, docs, c.db.CommandWALCompressionIntent(),
 		)
 		if err == nil {
 			c.db.RecordCommandWALDecision(counters)

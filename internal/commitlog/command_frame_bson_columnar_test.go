@@ -12,6 +12,7 @@ import (
 
 	"github.com/tree-db/minlz"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/compresspolicy"
 )
 
 func makeBSONColumnarTestDocs(t *testing.T, n int) []CollectionDocument {
@@ -65,11 +66,11 @@ func TestCollectionBatchBSONColumnarV7AndV6RoundTripAndExactBytes(t *testing.T) 
 			}
 			v4 := encodeCollectionInsertBatchZstdTo(nil, rawV1, len(rawV1))
 
-			// Default encoder emits v7 (BSON-columnar MinLZ SIMD).
+			// Explicit fast policy emits v7 (BSON-columnar MinLZ SIMD).
 			dst := make([]byte, 0, len(rawV1)+64)
-			compV7, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+			compV7, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dst, "orders", docs, compresspolicy.GoalWriteSpeed, compresspolicy.DurabilityStrictFsync)
 			if err != nil {
-				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo: %v", err)
 			}
 			if got := binary.LittleEndian.Uint16(compV7[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
 				t.Fatalf("payload version=%d want %d (v7 BSON-columnar MinLZ)", got, collectionBatchPayloadVersionBSONColumnarMinLZ)
@@ -169,7 +170,7 @@ func TestCollectionBatchBSONColumnarV7AndV6RejectCorruptionFailClosed(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	compV7, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+	compV7, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "orders", docs, compresspolicy.GoalWriteSpeed, compresspolicy.DurabilityStrictFsync)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,9 +387,9 @@ func TestCollectionBatchBSONColumnarEdgeCasesAndSlowPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
 		}
-		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+		comp, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "orders", docs, compresspolicy.GoalWriteSpeed, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
-			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo: %v", err)
 		}
 		if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
 			t.Fatalf("version=%d want %d", got, collectionBatchPayloadVersionBSONColumnarMinLZ)
@@ -644,13 +645,14 @@ func TestCollectionBatchBSONColumnarConcurrentRace(t *testing.T) {
 	batches := []struct {
 		name      string
 		docs      []CollectionDocument
+		goal      compresspolicy.CompressionGoal
 		wantVer   uint16
 		checkFull bool
 	}{
-		{name: "1shard", docs: smallDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
-		{name: "2shard", docs: twoShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
-		{name: "4shard", docs: fourShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: false},
-		{name: "fallback", docs: fallbackDocs, wantVer: collectionBatchPayloadVersionZstd, checkFull: false},
+		{name: "1shard", docs: smallDocs, goal: compresspolicy.GoalWriteSpeed, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
+		{name: "2shard", docs: twoShardDocs, goal: compresspolicy.GoalWriteSpeed, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
+		{name: "4shard", docs: fourShardDocs, goal: compresspolicy.GoalAuto, wantVer: collectionBatchPayloadVersionBSONColumnarZstd, checkFull: false},
+		{name: "fallback", docs: fallbackDocs, goal: compresspolicy.GoalAuto, wantVer: collectionBatchPayloadVersionZstd, checkFull: false},
 	}
 
 	const workers = 12
@@ -664,7 +666,7 @@ func TestCollectionBatchBSONColumnarConcurrentRace(t *testing.T) {
 			var dst []byte
 			for it := 0; it < iters; it++ {
 				b := batches[(id+it)%len(batches)]
-				comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst[:0], "orders", b.docs)
+				comp, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dst[:0], "orders", b.docs, b.goal, compresspolicy.DurabilityStrictFsync)
 				if err != nil {
 					errCh <- fmt.Errorf("worker %d %s encode: %w", id, b.name, err)
 					return
@@ -752,9 +754,9 @@ func TestCollectionBatchBSONColumnarW7_37FieldsAndSpecializedOpsParity(t *testin
 		// Pass a small dst (typical ~100 KiB compressed buffer, smaller than maxComp)
 		// to exercise the scratch-owned compBuf path.
 		dst := make([]byte, 0, 128<<10)
-		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+		comp, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dst, "orders", docs, compresspolicy.GoalWriteSpeed, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
-			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo: %v", err)
 		}
 		if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
 			t.Fatalf("version=%d want %d", got, collectionBatchPayloadVersionBSONColumnarMinLZ)

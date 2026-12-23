@@ -1347,10 +1347,13 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// data-independent COW/index preimage construction on multi-core CPUs
 		// for both durable and relaxed modes (BSON-columnar MinLZ SIMD shrinks
 		// WAL writes ~19x while encoding asynchronously in <0.6 ms/batch).
-		walDurability := compressPolicyDurabilityForMode(m.db.DurabilityMode())
-		if !payloadOverflow && n >= 256 && runtime.GOMAXPROCS(0) > 1 && (m.db.DurabilityMode() == backenddb.DurabilityDurable || m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed) {
+		walIntent := m.db.CommandWALCompressionIntent()
+		walDisabled := walIntent.Goal == compresspolicy.GoalOff ||
+			walIntent.BalanceProfile == compresspolicy.BalanceOff ||
+			(walIntent.Goal == compresspolicy.GoalAuto && walIntent.Override.HasMode && walIntent.Override.Mode == compresspolicy.ModeOff)
+		if !payloadOverflow && !walDisabled && n >= 256 && runtime.GOMAXPROCS(0) > 1 && (m.db.DurabilityMode() == backenddb.DurabilityDurable || m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed) {
 			payloadCharge := memtable.COWAllocationCharge(payloadSize)
-			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, walDurability)
+			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(len(docs), payloadSize, walIntent)
 			if workspaceBytes > 0 {
 				wsCharge := memtable.COWAllocationCharge(workspaceBytes)
 				if wsCharge <= ^uint64(0)-payloadCharge {
@@ -1362,11 +1365,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 						if hook := nativeBulkAsyncWALLaunchHook; hook != nil {
 							hook()
 						}
-						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte, walDurability compresspolicy.DurabilitySensitivity) {
+						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte, walIntent compresspolicy.Intent) {
 							defer close(asyncWALDone)
 							buf := (*bufPtr)[:0]
-							enc, counters, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-								buf, name, docs, compresspolicy.GoalAuto, walDurability,
+							enc, counters, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+								buf, name, docs, walIntent,
 							)
 							if encErr != nil {
 								*bufPtr = buf[:0]
@@ -1387,7 +1390,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 								asyncWALCRC = commitlog.ChecksumCommandPayload(enc)
 								asyncWALHasCRC = true
 							}
-						}(name, docs, bufPtr, walDurability)
+						}(name, docs, bufPtr, walIntent)
 					}
 				}
 			}
@@ -2014,8 +2017,12 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// Compressed Command WAL (BSON-columnar MinLZ SIMD v7 / Zstd v4-v6)
 		// shrinks WAL bandwidth ~19x in durable mode and also avoids writing
 		// hundreds of MiB of raw relaxed WAL on large batches (>=256 docs).
-		if m.db.DurabilityMode() == backenddb.DurabilityDurable || (m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed && n >= 256) {
-			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, compressPolicyDurabilityForMode(m.db.DurabilityMode()))
+		walIntent := m.db.CommandWALCompressionIntent()
+		walDisabled := walIntent.Goal == compresspolicy.GoalOff ||
+			walIntent.BalanceProfile == compresspolicy.BalanceOff ||
+			(walIntent.Goal == compresspolicy.GoalAuto && walIntent.Override.HasMode && walIntent.Override.Mode == compresspolicy.ModeOff)
+		if !walDisabled && (m.db.DurabilityMode() == backenddb.DurabilityDurable || (m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed && n >= 256)) {
+			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(len(docs), payloadSize, walIntent)
 		}
 		useCompressed := false
 		admittedCharge := payloadCharge
@@ -2032,6 +2039,14 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			}
 		}
 		if !useCompressed {
+			if walDisabled {
+				m.db.RecordCommandWALDecision(compresspolicy.BoundedDecisionCounters{
+					RequestedIntent: "off",
+					EffectiveIntent: "off",
+					WinnerCodec:     "raw",
+					SkipReason:      "goal_off",
+				})
+			}
 			if err = admitMandatory(payloadCharge); err != nil {
 				return nil, err
 			}
@@ -2059,8 +2074,8 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
 			buf := (*bufPtr)[:0]
 			var counters compresspolicy.BoundedDecisionCounters
-			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-				buf, name, docs, compresspolicy.GoalAuto, compressPolicyDurabilityForMode(m.db.DurabilityMode()),
+			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+				buf, name, docs, walIntent,
 			)
 			if err != nil {
 				*bufPtr = buf[:0]

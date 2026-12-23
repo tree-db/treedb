@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -212,6 +213,7 @@ const (
 	rawKVBatchPayloadVersionWithRevisions = uint16(4)
 	rawKVBatchPayloadVersionMinLZ         = uint16(5)
 	rawKVBatchPayloadVersionS2            = uint16(6)
+	rawKVBatchPayloadVersionZstd          = uint16(7)
 	rawKVBatchHeaderSize                  = 2 + 4
 	rawKVBatchCompressedHeaderSize        = 2 + 4
 	rawKVBatchCompressMinBytes            = 16 << 10
@@ -3086,6 +3088,9 @@ func RawKVBatchCompressedScratchCap(rawLen int) int {
 	} else {
 		maxComp = s2.MaxEncodedLen(rawLen)
 	}
+	if maxZstd := collectionBatchZstdMaxEncodedLen(rawLen); maxZstd > maxComp {
+		maxComp = maxZstd
+	}
 	if maxComp <= 0 {
 		return 0
 	}
@@ -3259,10 +3264,177 @@ func CompressRawKVBatchPayloadWithRetention(dst, raw []byte, goal compresspolicy
 }
 
 // CompressRawKVBatchPayloadWithDecision applies the replay-safe RawKVBatch
-// compression policy (raw, MinLZ, or existing S2 fallback — never ZSTD) and
-// returns the decision carrying the shared 5-key bounded observability counters.
+// compression policy (raw, MinLZ v5, S2 v6, or ZSTD v7) via CP1
+// CompeteCandidates and returns the decision carrying the shared 5-key
+// bounded observability counters.
 func CompressRawKVBatchPayloadWithDecision(dst, raw []byte, goal compresspolicy.CompressionGoal, durability compresspolicy.DurabilitySensitivity, retain bool) (out []byte, compressed bool, dec compresspolicy.CommandWALDecision) {
-	dec = compresspolicy.ResolveCommandWALCompression(goal, durability, len(raw), 0)
+	return CompressRawKVBatchPayloadWithIntent(dst, raw, compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen0CommandWAL,
+		Durability: durability,
+	}, retain)
+}
+
+func isCompressedRawKVBatchPayloadVersion(version uint16) bool {
+	return version == rawKVBatchPayloadVersionMinLZ ||
+		version == rawKVBatchPayloadVersionS2 ||
+		version == rawKVBatchPayloadVersionZstd
+}
+
+func commandWALIntentDisabled(intent compresspolicy.Intent) bool {
+	return intent.Goal == compresspolicy.GoalOff ||
+		intent.BalanceProfile == compresspolicy.BalanceOff ||
+		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeOff)
+}
+
+func commandWALIntentAllowsZSTD(intent compresspolicy.Intent) bool {
+	if commandWALIntentDisabled(intent) {
+		return false
+	}
+	if intent.Durability != compresspolicy.DurabilityStrictFsync {
+		return false
+	}
+	if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
+		switch intent.BalanceProfile {
+		case compresspolicy.BalanceFastestPreferSpeed, compresspolicy.BalanceReadLatency, compresspolicy.BalanceOff:
+			return false
+		default:
+			return true
+		}
+	}
+	return intent.Goal != compresspolicy.GoalWriteSpeed && intent.Goal != compresspolicy.GoalReadLatency
+}
+
+func commandWALAllowsZSTD(intent compresspolicy.Intent, dec compresspolicy.CommandWALDecision) bool {
+	if dec.Mode != compresspolicy.CommandWALModeZSTD {
+		return false
+	}
+	return commandWALIntentAllowsZSTD(intent)
+}
+
+func commandWALMinSavingsRatio(intent compresspolicy.Intent, dec compresspolicy.CommandWALDecision) float64 {
+	if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
+		if _, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault); spec.MinCompressibilitySave > 0 && spec.MinCompressibilitySave < 1 {
+			return spec.MinCompressibilitySave
+		}
+	}
+	if dec.MinSavingsRatio > 0 && dec.MinSavingsRatio < 1 {
+		return dec.MinSavingsRatio
+	}
+	if _, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault); spec.MinCompressibilitySave > 0 && spec.MinCompressibilitySave < 1 {
+		return spec.MinCompressibilitySave
+	}
+	return compresspolicy.PromotionMinCompressibilitySave
+}
+
+func commandWALMaxSavedLen(rawLen int, minSave float64) int {
+	if rawLen <= 0 {
+		return 0
+	}
+	if minSave <= 0 || minSave >= 1 {
+		return rawLen - rawLen/8
+	}
+	maxLen := int(math.Floor(float64(rawLen) * (1.0 - minSave)))
+	if maxLen < 0 {
+		return 0
+	}
+	if maxLen > rawLen {
+		return rawLen
+	}
+	return maxLen
+}
+
+func commandWALCalibratedDecodeNs(intent compresspolicy.Intent, id compresspolicy.CandidateID, rawBytes int64) int64 {
+	if rawBytes <= 0 {
+		return 0
+	}
+	cal := intent.Calibrator
+	if cal == nil {
+		cal = compresspolicy.DefaultCalibrator()
+	}
+	_, decNsPerKiB := cal.EffectiveCostsWithRegistry(intent.Registry, id, rawBytes)
+	if decNsPerKiB <= 0 {
+		return 0
+	}
+	est := int64(math.Ceil(decNsPerKiB * float64(rawBytes) / 1024.0))
+	if est <= 0 {
+		return 1
+	}
+	return est
+}
+
+func commandWALObserveEncode(intent compresspolicy.Intent, id compresspolicy.CandidateID, rawBytes, measuredNs int64) {
+	if testCommandWALEncodeElapsed != nil || intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		return
+	}
+	if rawBytes < compresspolicy.CalibratorMinSampleBytes || measuredNs <= 0 {
+		return
+	}
+	cal := intent.Calibrator
+	if cal == nil {
+		cal = compresspolicy.DefaultCalibrator()
+	}
+	cal.ObserveEncodeWithRegistry(intent.Registry, id, rawBytes, measuredNs)
+}
+
+func resolveCommandWALDecisionForIntent(intent compresspolicy.Intent, rawLen int, probeRatio float64) compresspolicy.CommandWALDecision {
+	goal := intent.Goal
+	if commandWALIntentDisabled(intent) {
+		goal = compresspolicy.GoalOff
+	} else if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
+		switch intent.BalanceProfile {
+		case compresspolicy.BalanceFastestPreferSpeed:
+			goal = compresspolicy.GoalWriteSpeed
+		case compresspolicy.BalanceReadLatency:
+			goal = compresspolicy.GoalReadLatency
+		case compresspolicy.BalanceBestCompressionBoundedSlow, compresspolicy.BalanceReadHeavyFullSection:
+			goal = compresspolicy.GoalStorageDense
+		default:
+			goal = compresspolicy.GoalBalanced
+		}
+	}
+	dec := compresspolicy.ResolveCommandWALCompression(goal, intent.Durability, rawLen, probeRatio)
+	if commandWALIntentDisabled(intent) {
+		dec.Mode = compresspolicy.CommandWALModeRaw
+		dec.Counters.RequestedIntent = "off"
+		dec.Counters.EffectiveIntent = "off"
+		dec.Counters.WinnerCodec = "raw"
+		dec.Counters.SkipReason = "goal_off"
+	} else if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
+		if _, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault); spec.MinCompressibilitySave > 0 && spec.MinCompressibilitySave < 1 {
+			dec.MinSavingsRatio = spec.MinCompressibilitySave
+		}
+	}
+	return dec
+}
+
+func tryEncodeRawKVZstd(dst, raw []byte) []byte {
+	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		return nil
+	}
+	defer collectionBatchZstdEncPool.Put(enc)
+	return enc.EncodeAll(raw, dst[:0])
+}
+
+// CompressRawKVBatchPayloadWithIntent applies the replay-safe RawKVBatch
+// compression policy (raw, MinLZ v5, S2 v6, or ZSTD v7) using full
+// compresspolicy.Intent (including BalanceProfile, Override.Mode, Calibrator,
+// and DurabilitySensitivity) and routes multi-codec selection through CP1
+// CompeteCandidates with policy MinCompressibilitySave and calibrated decode costs.
+func CompressRawKVBatchPayloadWithIntent(dst, raw []byte, intent compresspolicy.Intent, retain bool) (out []byte, compressed bool, dec compresspolicy.CommandWALDecision) {
+	if intent.Tier != compresspolicy.TierGen0CommandWAL {
+		intent.Tier = compresspolicy.TierGen0CommandWAL
+	}
+	dec = resolveCommandWALDecisionForIntent(intent, len(raw), 0)
+	if commandWALIntentDisabled(intent) {
+		dec.Mode = compresspolicy.CommandWALModeRaw
+		dec.Counters.RequestedIntent = "off"
+		dec.Counters.EffectiveIntent = "off"
+		dec.Counters.WinnerCodec = "raw"
+		dec.Counters.SkipReason = "goal_off"
+		return raw, false, dec
+	}
 	if len(raw) < rawKVBatchCompressMinBytes || len(raw) > rawKVBatchCompressMaxBytes {
 		dec.Mode = compresspolicy.CommandWALModeRaw
 		dec.Counters.WinnerCodec = "raw"
@@ -3288,7 +3460,8 @@ func CompressRawKVBatchPayloadWithDecision(dst, raw []byte, goal compresspolicy.
 		dec.Counters.SkipReason = "unsupported_version"
 		return raw, false, dec
 	}
-	maxSavedLen := len(raw) - len(raw)/8
+	minSave := commandWALMinSavingsRatio(intent, dec)
+	maxSavedLen := commandWALMaxSavedLen(len(raw), minSave)
 	if maxSavedLen <= rawKVBatchCompressedHeaderSize {
 		dec.Mode = compresspolicy.CommandWALModeRaw
 		dec.Counters.WinnerCodec = "raw"
@@ -3300,13 +3473,66 @@ func CompressRawKVBatchPayloadWithDecision(dst, raw []byte, goal compresspolicy.
 		scratch = dst[rawKVBatchCompressedHeaderSize:cap(dst)]
 	}
 	if probeRatio := rawKVBatchPayloadProbeRatio(scratch, raw); probeRatio > 0 {
-		probeDec := compresspolicy.ResolveCommandWALCompression(goal, durability, len(raw), probeRatio)
+		probeDec := resolveCommandWALDecisionForIntent(intent, len(raw), probeRatio)
 		if probeDec.Mode == compresspolicy.CommandWALModeRaw {
 			return raw, false, probeDec
 		}
 	}
-	if len(raw) <= minlz.MaxBlockSize {
-		maxComp := minlz.MaxEncodedLen(len(raw))
+
+	writeFramed := func(target []byte, tag uint16, comp []byte) []byte {
+		outLen := rawKVBatchCompressedHeaderSize + len(comp)
+		var buf []byte
+		if cap(target) >= outLen {
+			buf = target[:outLen]
+		} else {
+			buf = make([]byte, outLen)
+		}
+		if len(comp) > 0 && &comp[0] != &buf[rawKVBatchCompressedHeaderSize] {
+			copy(buf[rawKVBatchCompressedHeaderSize:], comp)
+		}
+		binary.LittleEndian.PutUint16(buf[0:2], tag)
+		binary.LittleEndian.PutUint32(buf[2:6], uint32(len(raw)))
+		return buf
+	}
+
+	useMinLZ := len(raw) <= minlz.MaxBlockSize
+	allowZSTD := commandWALAllowsZSTD(intent, dec)
+
+	// Fast path (Relaxed, NoFsync, WriteSpeed, ReadLatency, FastestPreferSpeed):
+	// never execute ZSTD trials.
+	if !allowZSTD {
+		if useMinLZ {
+			maxComp := minlz.MaxEncodedLen(len(raw))
+			if maxComp <= 0 {
+				dec.Mode = compresspolicy.CommandWALModeRaw
+				dec.Counters.WinnerCodec = "raw"
+				dec.Counters.SkipReason = "no_beneficial_candidate"
+				return raw, false, dec
+			}
+			needed := rawKVBatchCompressedHeaderSize + maxComp
+			var buf []byte
+			if cap(dst) >= needed {
+				buf = dst[:needed]
+			} else {
+				buf = make([]byte, needed)
+			}
+			t0 := time.Now()
+			comp := tryEncodeMinLZBlockRetained(buf[rawKVBatchCompressedHeaderSize:needed], raw, commitLogMinLZEncodeLevel(len(raw)), retain)
+			measured := time.Since(t0).Nanoseconds()
+			if len(comp) == 0 || rawKVBatchCompressedHeaderSize+len(comp) > maxSavedLen {
+				dec.Mode = compresspolicy.CommandWALModeRaw
+				dec.Counters.WinnerCodec = "raw"
+				dec.Counters.SkipReason = "no_beneficial_candidate"
+				return raw, false, dec
+			}
+			commandWALObserveEncode(intent, compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, int64(len(raw)), measured)
+			out = writeFramed(buf, rawKVBatchPayloadVersionMinLZ, comp)
+			dec.Mode = compresspolicy.CommandWALModeMinLZ
+			dec.Counters.WinnerCodec = "minlz"
+			dec.Counters.SkipReason = "none"
+			return out, true, dec
+		}
+		maxComp := s2.MaxEncodedLen(len(raw))
 		if maxComp <= 0 {
 			dec.Mode = compresspolicy.CommandWALModeRaw
 			dec.Counters.WinnerCodec = "raw"
@@ -3320,84 +3546,211 @@ func CompressRawKVBatchPayloadWithDecision(dst, raw []byte, goal compresspolicy.
 		} else {
 			buf = make([]byte, needed)
 		}
-		compDst := buf[rawKVBatchCompressedHeaderSize:needed]
-		comp := tryEncodeMinLZBlockRetained(compDst, raw, commitLogMinLZEncodeLevel(len(raw)), retain)
-		if len(comp) == 0 {
+		comp := s2.Encode(buf[rawKVBatchCompressedHeaderSize:needed], raw)
+		if len(comp) == 0 || rawKVBatchCompressedHeaderSize+len(comp) > maxSavedLen {
 			dec.Mode = compresspolicy.CommandWALModeRaw
 			dec.Counters.WinnerCodec = "raw"
 			dec.Counters.SkipReason = "no_beneficial_candidate"
 			return raw, false, dec
 		}
-		outLen := rawKVBatchCompressedHeaderSize + len(comp)
-		if outLen > maxSavedLen {
-			dec.Mode = compresspolicy.CommandWALModeRaw
-			dec.Counters.WinnerCodec = "raw"
-			dec.Counters.SkipReason = "no_beneficial_candidate"
-			return raw, false, dec
-		}
-		out = buf[:outLen]
-		if &comp[0] != &out[rawKVBatchCompressedHeaderSize] {
-			copy(out[rawKVBatchCompressedHeaderSize:], comp)
-		}
-		binary.LittleEndian.PutUint16(out[0:2], rawKVBatchPayloadVersionMinLZ)
-		binary.LittleEndian.PutUint32(out[2:6], uint32(len(raw)))
+		out = writeFramed(buf, rawKVBatchPayloadVersionS2, comp)
 		dec.Mode = compresspolicy.CommandWALModeMinLZ
-		dec.Counters.WinnerCodec = "minlz"
+		dec.Counters.WinnerCodec = "s2"
 		dec.Counters.SkipReason = "none"
 		return out, true, dec
 	}
-	maxComp := s2.MaxEncodedLen(len(raw))
-	if maxComp <= 0 {
-		dec.Mode = compresspolicy.CommandWALModeRaw
-		dec.Counters.WinnerCodec = "raw"
-		dec.Counters.SkipReason = "no_beneficial_candidate"
-		return raw, false, dec
+
+	// Competition path (DurabilityStrictFsync with ZSTD-eligible goal/profile):
+	// compete fast codec (MinLZ v5 <= 8 MiB, else S2 v6) vs ZSTD (v7) vs raw
+	// through CP1 CompeteCandidates using policy MinCompressibilitySave and
+	// calibrated replay DecodeNs.
+	var (
+		cands    [3]compresspolicy.CandidateObservation
+		nCands   int
+		fastIdx  = -1
+		fastBuf  []byte
+		fastComp []byte
+		fastTag  uint16
+		zstdIdx  = -1
+		zstdPtr  *[]byte
+		zstdComp []byte
+	)
+	cands[nCands] = compresspolicy.CandidateObservation{
+		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+		RawBytes:           int64(len(raw)),
+		StoredPayloadBytes: int64(len(raw)),
+		SampleCount:        1,
 	}
-	needed := rawKVBatchCompressedHeaderSize + maxComp
-	var buf []byte
-	if cap(dst) >= needed {
-		buf = dst[:needed]
+	nCands++
+
+	fastID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	if useMinLZ {
+		if maxComp := minlz.MaxEncodedLen(len(raw)); maxComp > 0 {
+			needed := rawKVBatchCompressedHeaderSize + maxComp
+			if cap(dst) >= needed {
+				fastBuf = dst[:needed]
+			} else {
+				fastBuf = make([]byte, needed)
+			}
+			t0 := time.Now()
+			comp := tryEncodeMinLZBlockRetained(fastBuf[rawKVBatchCompressedHeaderSize:needed], raw, commitLogMinLZEncodeLevel(len(raw)), retain)
+			measured := time.Since(t0).Nanoseconds()
+			if len(comp) > 0 && rawKVBatchCompressedHeaderSize+len(comp) <= maxSavedLen {
+				commandWALObserveEncode(intent, fastID, int64(len(raw)), measured)
+				fastIdx = nCands
+				fastComp = comp
+				fastTag = rawKVBatchPayloadVersionMinLZ
+				cands[nCands] = compresspolicy.CandidateObservation{
+					ID:                 fastID,
+					RawBytes:           int64(len(raw)),
+					HeaderBytes:        rawKVBatchCompressedHeaderSize,
+					StoredPayloadBytes: int64(len(comp)),
+					EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measured),
+					DecodeNs:           commandWALCalibratedDecodeNs(intent, fastID, int64(len(raw))),
+					SampleCount:        1,
+				}
+				nCands++
+			}
+		}
 	} else {
-		buf = make([]byte, needed)
+		if maxComp := s2.MaxEncodedLen(len(raw)); maxComp > 0 {
+			needed := rawKVBatchCompressedHeaderSize + maxComp
+			if cap(dst) >= needed {
+				fastBuf = dst[:needed]
+			} else {
+				fastBuf = make([]byte, needed)
+			}
+			t0 := time.Now()
+			comp := s2.Encode(fastBuf[rawKVBatchCompressedHeaderSize:needed], raw)
+			measured := time.Since(t0).Nanoseconds()
+			if len(comp) > 0 && rawKVBatchCompressedHeaderSize+len(comp) <= maxSavedLen {
+				// S2 stands in for the fast StreamWAL family slot because
+				// StreamWAL legality only lists MinLZ and ZSTD; winner tag/label
+				// maps back to rawKVBatchPayloadVersionS2 / "s2" below. Do not
+				// record S2 encode timings or apply MinLZ decode priors under
+				// BlockCodecMinLZ to avoid polluting MinLZ calibration stats.
+				// Use a conservative Snappy-family large-block decode prior
+				// (300 ns/KiB, matching Snappy's LargeBlock prior in
+				// internal/compresspolicy/registry.go) so TotalCPUNs does not
+				// treat S2 decode cost as zero and MaxDecodeNsPerByte ceilings
+				// do not reject S2 as incomparable until BlockCodecS2 has its
+				// own descriptor and calibration slot (#1187).
+				const s2LargeBlockPriorDecodeNsPerKiB = 300
+				s2DecodeNs := int64(math.Ceil(float64(len(raw)) * s2LargeBlockPriorDecodeNsPerKiB / 1024.0))
+				if s2DecodeNs <= 0 {
+					s2DecodeNs = 1
+				}
+				fastIdx = nCands
+				fastComp = comp
+				fastTag = rawKVBatchPayloadVersionS2
+				cands[nCands] = compresspolicy.CandidateObservation{
+					ID:                 fastID,
+					RawBytes:           int64(len(raw)),
+					HeaderBytes:        rawKVBatchCompressedHeaderSize,
+					StoredPayloadBytes: int64(len(comp)),
+					EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measured),
+					DecodeNs:           s2DecodeNs,
+					SampleCount:        1,
+				}
+				nCands++
+			}
+		}
 	}
-	compDst := buf[rawKVBatchCompressedHeaderSize:needed]
-	comp := s2.Encode(compDst, raw)
-	if len(comp) == 0 {
+
+	zstdID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}
+	zstdMax := collectionBatchZstdMaxEncodedLen(len(raw))
+	if zstdMax > 0 {
+		zstdPtr = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, zstdMax)
+		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, zstdPtr)
+		t0 := time.Now()
+		comp := tryEncodeRawKVZstd(*zstdPtr, raw)
+		measured := time.Since(t0).Nanoseconds()
+		*zstdPtr = comp
+		if len(comp) > 0 && rawKVBatchCompressedHeaderSize+len(comp) <= maxSavedLen {
+			commandWALObserveEncode(intent, zstdID, int64(len(raw)), measured)
+			zstdIdx = nCands
+			zstdComp = comp
+			cands[nCands] = compresspolicy.CandidateObservation{
+				ID:                 zstdID,
+				RawBytes:           int64(len(raw)),
+				HeaderBytes:        rawKVBatchCompressedHeaderSize,
+				StoredPayloadBytes: int64(len(comp)),
+				EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecZSTD, measured),
+				DecodeNs:           commandWALCalibratedDecodeNs(intent, zstdID, int64(len(raw))),
+				SampleCount:        1,
+			}
+			nCands++
+		}
+	}
+
+	if fastIdx < 0 && zstdIdx < 0 {
 		dec.Mode = compresspolicy.CommandWALModeRaw
 		dec.Counters.WinnerCodec = "raw"
 		dec.Counters.SkipReason = "no_beneficial_candidate"
 		return raw, false, dec
 	}
-	outLen := rawKVBatchCompressedHeaderSize + len(comp)
-	if outLen > maxSavedLen {
+
+	res, err := compresspolicy.CompeteCandidates(
+		intent,
+		compresspolicy.StreamWAL,
+		compresspolicy.ObjectiveAuto,
+		compresspolicy.CompetitionLimits{MinCompressibilitySave: minSave},
+		0,
+		cands[:nCands],
+	)
+	if err != nil {
 		dec.Mode = compresspolicy.CommandWALModeRaw
 		dec.Counters.WinnerCodec = "raw"
 		dec.Counters.SkipReason = "no_beneficial_candidate"
 		return raw, false, dec
 	}
-	out = buf[:outLen]
-	if &comp[0] != &out[rawKVBatchCompressedHeaderSize] {
-		copy(out[rawKVBatchCompressedHeaderSize:], comp)
+	dec.Counters = res.Counters
+	switch res.WinnerIndex {
+	case zstdIdx:
+		out = writeFramed(dst, rawKVBatchPayloadVersionZstd, zstdComp)
+		dec.Mode = compresspolicy.CommandWALModeZSTD
+		dec.Counters.WinnerCodec = "zstd"
+		dec.Counters.SkipReason = "none"
+		return out, true, dec
+	case fastIdx:
+		out = writeFramed(fastBuf, fastTag, fastComp)
+		dec.Mode = compresspolicy.CommandWALModeMinLZ
+		if fastTag == rawKVBatchPayloadVersionS2 {
+			dec.Counters.WinnerCodec = "s2"
+		} else {
+			dec.Counters.WinnerCodec = "minlz"
+		}
+		dec.Counters.SkipReason = "none"
+		return out, true, dec
+	default:
+		dec.Mode = compresspolicy.CommandWALModeRaw
+		dec.Counters.WinnerCodec = "raw"
+		if dec.Counters.SkipReason == "" || dec.Counters.SkipReason == "none" {
+			dec.Counters.SkipReason = "no_beneficial_candidate"
+		}
+		return raw, false, dec
 	}
-	binary.LittleEndian.PutUint16(out[0:2], rawKVBatchPayloadVersionS2)
-	binary.LittleEndian.PutUint32(out[2:6], uint32(len(raw)))
-	dec.Mode = compresspolicy.CommandWALModeMinLZ
-	dec.Counters.WinnerCodec = "s2"
-	dec.Counters.SkipReason = "none"
-	return out, true, dec
 }
 
 // decompressRawKVBatchPayload unpacks a compressed RawKVBatch sub-version into
 // a freshly allocated owned buffer so callers of ScanRawKVBatchPayload* that
 // retain visited slices past callback return remain memory-safe. Uncompressed
-// payloads are returned unchanged.
+// payloads (v1..v4) are returned unchanged; unknown outer versions fail closed
+// with ErrCommandWALUnsupportedVersion.
 func decompressRawKVBatchPayload(payload []byte) ([]byte, error) {
 	if len(payload) < rawKVBatchHeaderSize {
 		return nil, ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
-	if version != rawKVBatchPayloadVersionMinLZ && version != rawKVBatchPayloadVersionS2 {
+	switch version {
+	case rawKVBatchPayloadVersion,
+		rawKVZeroBatchPayloadV2,
+		rawKVZeroBatchPayloadV3,
+		rawKVBatchPayloadVersionWithRevisions:
 		return payload, nil
+	case rawKVBatchPayloadVersionMinLZ, rawKVBatchPayloadVersionS2, rawKVBatchPayloadVersionZstd:
+	default:
+		return nil, ErrCommandWALUnsupportedVersion
 	}
 	if len(payload) < rawKVBatchCompressedHeaderSize {
 		return nil, ErrCorrupt
@@ -3435,6 +3788,18 @@ func decompressRawKVBatchPayload(payload []byte) ([]byte, error) {
 		}
 		dst := make([]byte, int(rawLen))
 		raw, err = s2.Decode(dst, body)
+	case rawKVBatchPayloadVersionZstd:
+		var hdr zstd.Header
+		if hdrErr := hdr.Decode(body); hdrErr != nil || !hdr.HasFCS || hdr.FrameContentSize != uint64(rawLen) {
+			return nil, ErrCorrupt
+		}
+		dec, _ := collectionBatchZstdDecPool.Get().(*zstd.Decoder)
+		if dec == nil {
+			return nil, ErrCorrupt
+		}
+		dst := make([]byte, 0, int(rawLen))
+		raw, err = dec.DecodeAll(body, dst)
+		collectionBatchZstdDecPool.Put(dec)
 	default:
 		return nil, ErrCommandWALUnsupportedVersion
 	}
@@ -3448,7 +3813,7 @@ func decompressRawKVBatchPayload(payload []byte) ([]byte, error) {
 		rawKVZeroBatchPayloadV3,
 		rawKVBatchPayloadVersionWithRevisions:
 		return raw, nil
-	case rawKVBatchPayloadVersionMinLZ, rawKVBatchPayloadVersionS2:
+	case rawKVBatchPayloadVersionMinLZ, rawKVBatchPayloadVersionS2, rawKVBatchPayloadVersionZstd:
 		return nil, ErrCorrupt
 	default:
 		return nil, ErrCommandWALUnsupportedVersion
@@ -3547,7 +3912,7 @@ func ScanRawKVBatchRIDs(payload []byte, visit func(rid uint64) error) error {
 		return ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
-	if version == rawKVBatchPayloadVersionMinLZ || version == rawKVBatchPayloadVersionS2 {
+	if isCompressedRawKVBatchPayloadVersion(version) {
 		raw, err := decompressRawKVBatchPayload(payload)
 		if err != nil {
 			return err
@@ -3574,7 +3939,7 @@ func ScanRawKVBatchPayloadWithRevision(payload []byte, visit func(op RawKVOp, ke
 		return ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
-	if version == rawKVBatchPayloadVersionMinLZ || version == rawKVBatchPayloadVersionS2 {
+	if isCompressedRawKVBatchPayloadVersion(version) {
 		raw, err := decompressRawKVBatchPayload(payload)
 		if err != nil {
 			return err
@@ -3926,11 +4291,26 @@ func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayload
 // Relaxed and no-fsync modes exclude ZSTD scratch because they cannot enter
 // ZSTD compression or MinLZ-vs-ZSTD competition.
 func CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(docCount int, rawPayloadBytes uint64, durability compresspolicy.DurabilitySensitivity) uint64 {
+	return CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(docCount, rawPayloadBytes, compresspolicy.Intent{
+		Goal:       compresspolicy.GoalAuto,
+		Tier:       compresspolicy.TierGen0CommandWAL,
+		Durability: durability,
+	})
+}
+
+// CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent returns the peak
+// transient workspace bytes required for intent. GoalOff / BalanceOff / ModeOff
+// returns 0 because zero compression scratch or compressor trials execute.
+// Relaxed, no-fsync, and speed/read-latency policies exclude ZSTD scratch.
+func CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(docCount int, rawPayloadBytes uint64, intent compresspolicy.Intent) uint64 {
 	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
 		return 0
 	}
+	if commandWALIntentDisabled(intent) {
+		return 0
+	}
 	ws := rawPayloadBytes
-	if durability == compresspolicy.DurabilityRelaxed || durability == compresspolicy.DurabilityNoFsync {
+	if !commandWALIntentAllowsZSTD(intent) {
 		if rawPayloadBytes <= minlz.MaxBlockSize {
 			if maxMLZ := minlz.MaxEncodedLen(int(rawPayloadBytes)); maxMLZ > 0 {
 				ws += collectionBatchS2HeaderSize + uint64(maxMLZ)
@@ -3993,9 +4373,8 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 // CollectionInsertBatchByIDV1 payload into dst using compresspolicy's
 // ResolveCommandWALCompression decision:
 //   - GoalOff / small / incompressible -> raw v1.
-//   - DurabilityNoFsync / DurabilityRelaxed / GoalWriteSpeed / GoalReadLatency -> MinLZ (v7/v5), never ZSTD.
-//   - DurabilityStrictFsync with CompeteMinLZFirst (GoalAuto/GoalBalanced) -> tries MinLZ (v7/v5) first, falling back to ZSTD (v6/v4).
-//   - DurabilityStrictFsync without CompeteMinLZFirst (GoalStorageDense) -> BSON-columnar ZSTD (v6) or ZSTD (v4).
+//   - DurabilityNoFsync / DurabilityRelaxed / GoalWriteSpeed / GoalReadLatency -> MinLZ (v7/v5) or S2 (v3), never ZSTD.
+//   - DurabilityStrictFsync -> competes MinLZ/S2 vs ZSTD across both BSON-columnar (v6/v7) and flat (v3/v4/v5) via CP1 CompeteCandidates.
 func EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(
 	dst []byte,
 	collection string,
@@ -4033,11 +4412,40 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 	goal compresspolicy.CompressionGoal,
 	durability compresspolicy.DurabilitySensitivity,
 ) ([]byte, compresspolicy.BoundedDecisionCounters, error) {
+	return EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(dst, collection, docs, compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen0CommandWAL,
+		Durability: durability,
+	})
+}
+
+// EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo encodes a
+// canonical CollectionInsertBatchByIDV1 payload using the full
+// compresspolicy.Intent (including BalanceProfile, Override.Mode, Calibrator,
+// and DurabilitySensitivity) and routes both BSON-columnar (v6 ZSTD vs v7 MinLZ)
+// and flat (v3 S2 vs v4 ZSTD vs v5 MinLZ vs v1 raw) selection through CP1
+// CompeteCandidates with policy MinCompressibilitySave and calibrated replay
+// DecodeNs. Under GoalOff / BalanceOff / ModeOff, zero compressor trials run.
+func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
+	dst []byte,
+	collection string,
+	docs []CollectionDocument,
+	intent compresspolicy.Intent,
+) ([]byte, compresspolicy.BoundedDecisionCounters, error) {
+	if intent.Tier != compresspolicy.TierGen0CommandWAL {
+		intent.Tier = compresspolicy.TierGen0CommandWAL
+	}
 	if len(docs) < 2 {
 		out, err := EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
+		req := intent.Goal.String()
+		eff := intent.Goal.String()
+		if commandWALIntentDisabled(intent) {
+			req = "off"
+			eff = "off"
+		}
 		return out, compresspolicy.BoundedDecisionCounters{
-			RequestedIntent: goal.String(),
-			EffectiveIntent: goal.String(),
+			RequestedIntent: req,
+			EffectiveIntent: eff,
 			WinnerCodec:     "raw",
 			SkipReason:      "below_min_docs",
 		}, err
@@ -4053,7 +4461,10 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 	if err != nil {
 		return nil, compresspolicy.BoundedDecisionCounters{}, err
 	}
-	dec := compresspolicy.ResolveCommandWALCompression(goal, durability, total, 0)
+	dec := resolveCommandWALDecisionForIntent(intent, total, 0)
+	if commandWALIntentDisabled(intent) {
+		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), dec.Counters, nil
+	}
 	if total < collectionBatchS2MinBytes || uint64(total) > collectionBatchS2MaxDecodedBytes {
 		dec.Counters.WinnerCodec = "raw"
 		if total < collectionBatchS2MinBytes {
@@ -4067,15 +4478,8 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), dec.Counters, nil
 	}
 
-	if out, ok := tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(dst, collection, ordered, total, dec); ok {
-		switch binary.LittleEndian.Uint16(out[0:2]) {
-		case collectionBatchPayloadVersionBSONColumnarMinLZ:
-			dec.Counters.WinnerCodec = "bson_columnar_minlz"
-		case collectionBatchPayloadVersionBSONColumnarZstd:
-			dec.Counters.WinnerCodec = "bson_columnar_zstd"
-		}
-		dec.Counters.SkipReason = "none"
-		return out, dec.Counters, nil
+	if out, colCounters, ok := tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(dst, collection, ordered, total, intent, dec); ok {
+		return out, colCounters, nil
 	}
 
 	rawBuf := acquireCollectionBatchScratch(&collectionBatchRawScratchPool, total)
@@ -4097,138 +4501,21 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 			releaseCollectionBatchScratch(&collectionBatchCompScratchPool, probeBuf)
 		}
 		if probeRatio > 0 {
-			dec = compresspolicy.ResolveCommandWALCompression(goal, durability, total, probeRatio)
+			dec = resolveCommandWALDecisionForIntent(intent, total, probeRatio)
 			if dec.Mode == compresspolicy.CommandWALModeRaw {
 				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 			}
 		}
 	}
 
-	if dec.Mode == compresspolicy.CommandWALModeZSTD && dec.CompeteMinLZFirst {
-		var (
-			cands    [3]compresspolicy.CandidateObservation
-			nCands   int
-			minlzBuf *[]byte
-			minlzOut []byte
-			minlzOK  bool
-			zstdBuf  *[]byte
-			zstdOut  []byte
-			zstdOK   bool
-		)
-		cands[nCands] = compresspolicy.CandidateObservation{
-			ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
-			RawBytes:           int64(total),
-			StoredPayloadBytes: int64(total),
-			SampleCount:        1,
-		}
-		nCands++
-		if total <= minlz.MaxBlockSize {
-			if maxComp := minlz.MaxEncodedLen(total); maxComp > 0 {
-				minlzBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+maxComp)
-				defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, minlzBuf)
-				t0 := time.Now()
-				out, compLen, ok := tryEncodeCollectionInsertBatchMinLZTo((*minlzBuf)[:0], raw, total, commitLogMinLZEncodeLevel(total))
-				elapsed := commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, time.Since(t0).Nanoseconds())
-				if ok {
-					minlzOut = out
-					minlzOK = true
-					cands[nCands] = compresspolicy.CandidateObservation{
-						ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
-						RawBytes:           int64(total),
-						HeaderBytes:        collectionBatchS2HeaderSize,
-						StoredPayloadBytes: int64(compLen),
-						EncodeNs:           elapsed,
-						SampleCount:        1,
-					}
-					nCands++
-				}
-			}
-		}
-		zstdMax := collectionBatchZstdMaxEncodedLen(total)
-		zstdBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+zstdMax)
-		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, zstdBuf)
-		t0 := time.Now()
-		out, compLen, ok := tryEncodeCollectionInsertBatchZstdTo((*zstdBuf)[:0], raw, total)
-		elapsed := commandWALEncodeElapsed(valuelog.BlockCodecZSTD, time.Since(t0).Nanoseconds())
-		if ok {
-			zstdOut = out
-			zstdOK = true
-			cands[nCands] = compresspolicy.CandidateObservation{
-				ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest},
-				RawBytes:           int64(total),
-				HeaderBytes:        collectionBatchS2HeaderSize,
-				StoredPayloadBytes: int64(compLen),
-				EncodeNs:           elapsed,
-				SampleCount:        1,
-			}
-			nCands++
-		}
-		if !minlzOK && !zstdOK {
-			dec.Counters.WinnerCodec = "raw"
-			dec.Counters.SkipReason = "no_beneficial_candidate"
-			return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
-		}
-		compDec, compErr := compresspolicy.ResolveCommandWALCompetition(goal, durability, total, cands[:nCands])
-		if compErr == nil {
-			switch compDec.Mode {
-			case compresspolicy.CommandWALModeMinLZ:
-				if minlzOK {
-					var res []byte
-					if cap(dst) >= len(minlzOut) {
-						res = dst[:len(minlzOut)]
-					} else {
-						res = make([]byte, len(minlzOut))
-					}
-					copy(res, minlzOut)
-					compDec.Counters.WinnerCodec = "minlz"
-					compDec.Counters.SkipReason = "none"
-					return res, compDec.Counters, nil
-				}
-			case compresspolicy.CommandWALModeZSTD:
-				if zstdOK {
-					var res []byte
-					if cap(dst) >= len(zstdOut) {
-						res = dst[:len(zstdOut)]
-					} else {
-						res = make([]byte, len(zstdOut))
-					}
-					copy(res, zstdOut)
-					compDec.Counters.WinnerCodec = "zstd"
-					compDec.Counters.SkipReason = "none"
-					return res, compDec.Counters, nil
-				}
-			default:
-				compDec.Counters.WinnerCodec = "raw"
-				return copyCollectionInsertBatchRawTo(dst, raw, total), compDec.Counters, nil
-			}
-		}
-		if minlzOK {
-			var res []byte
-			if cap(dst) >= len(minlzOut) {
-				res = dst[:len(minlzOut)]
-			} else {
-				res = make([]byte, len(minlzOut))
-			}
-			copy(res, minlzOut)
-			dec.Counters.WinnerCodec = "minlz"
-			dec.Counters.SkipReason = "none"
-			return res, dec.Counters, nil
-		}
-		var res []byte
-		if cap(dst) >= len(zstdOut) {
-			res = dst[:len(zstdOut)]
-		} else {
-			res = make([]byte, len(zstdOut))
-		}
-		copy(res, zstdOut)
-		dec.Counters.WinnerCodec = "zstd"
-		dec.Counters.SkipReason = "none"
-		return res, dec.Counters, nil
-	}
+	minSave := commandWALMinSavingsRatio(intent, dec)
+	maxSavedLen := commandWALMaxSavedLen(total, minSave)
+	allowZSTD := commandWALAllowsZSTD(intent, dec)
+	useMinLZ := total <= minlz.MaxBlockSize
 
-	if dec.Mode == compresspolicy.CommandWALModeMinLZ {
-		if total <= minlz.MaxBlockSize {
-			if out, _, ok := tryEncodeCollectionInsertBatchMinLZTo(dst, raw, total, commitLogMinLZEncodeLevel(total)); ok {
+	if !allowZSTD {
+		if useMinLZ {
+			if out, _, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen); ok {
 				dec.Counters.WinnerCodec = "minlz"
 				dec.Counters.SkipReason = "none"
 				return out, dec.Counters, nil
@@ -4239,14 +4526,134 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 	}
 
-	if out, _, ok := tryEncodeCollectionInsertBatchZstdTo(dst, raw, total); ok {
-		dec.Counters.WinnerCodec = "zstd"
-		dec.Counters.SkipReason = "none"
-		return out, dec.Counters, nil
+	if !useMinLZ {
+		// Above minlz.MaxBlockSize (8 MiB), workspace budgets reserve raw + maxZstd
+		// without a concurrent S2 buffer; encode ZSTD v4 directly.
+		if out, _, ok := tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw, total, maxSavedLen); ok {
+			dec.Counters.WinnerCodec = "zstd"
+			dec.Counters.SkipReason = "none"
+			return out, dec.Counters, nil
+		}
+		dec.Counters.WinnerCodec = "raw"
+		dec.Counters.SkipReason = "no_beneficial_candidate"
+		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 	}
-	dec.Counters.WinnerCodec = "raw"
-	dec.Counters.SkipReason = "no_beneficial_candidate"
-	return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+
+	// Competition path (<= 8 MiB): compete MinLZ (v5) vs ZSTD (v4) vs raw (v1)
+	// through CP1 CompeteCandidates using policy MinCompressibilitySave and
+	// calibrated replay DecodeNs.
+	var (
+		cands   [3]compresspolicy.CandidateObservation
+		nCands  int
+		fastIdx int = -1
+		fastBuf *[]byte
+		fastOut []byte
+		zstdIdx int = -1
+		zstdBuf *[]byte
+		zstdOut []byte
+	)
+	cands[nCands] = compresspolicy.CandidateObservation{
+		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+		RawBytes:           int64(total),
+		StoredPayloadBytes: int64(total),
+		SampleCount:        1,
+	}
+	nCands++
+
+	fastID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	if maxComp := minlz.MaxEncodedLen(total); maxComp > 0 {
+		fastBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+maxComp)
+		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, fastBuf)
+		t0 := time.Now()
+		out, compLen, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo((*fastBuf)[:0], raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen)
+		measured := time.Since(t0).Nanoseconds()
+		if ok {
+			commandWALObserveEncode(intent, fastID, int64(total), measured)
+			fastIdx = nCands
+			fastOut = out
+			cands[nCands] = compresspolicy.CandidateObservation{
+				ID:                 fastID,
+				RawBytes:           int64(total),
+				HeaderBytes:        collectionBatchS2HeaderSize,
+				StoredPayloadBytes: int64(compLen),
+				EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measured),
+				DecodeNs:           commandWALCalibratedDecodeNs(intent, fastID, int64(total)),
+				SampleCount:        1,
+			}
+			nCands++
+		}
+	}
+
+	zstdID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}
+	zstdMax := collectionBatchZstdMaxEncodedLen(total)
+	if zstdMax > 0 {
+		zstdBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+zstdMax)
+		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, zstdBuf)
+		t0 := time.Now()
+		out, compLen, ok := tryEncodeCollectionInsertBatchZstdWithLimitTo((*zstdBuf)[:0], raw, total, maxSavedLen)
+		measured := time.Since(t0).Nanoseconds()
+		if ok {
+			commandWALObserveEncode(intent, zstdID, int64(total), measured)
+			zstdIdx = nCands
+			zstdOut = out
+			cands[nCands] = compresspolicy.CandidateObservation{
+				ID:                 zstdID,
+				RawBytes:           int64(total),
+				HeaderBytes:        collectionBatchS2HeaderSize,
+				StoredPayloadBytes: int64(compLen),
+				EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecZSTD, measured),
+				DecodeNs:           commandWALCalibratedDecodeNs(intent, zstdID, int64(total)),
+				SampleCount:        1,
+			}
+			nCands++
+		}
+	}
+
+	if fastIdx < 0 && zstdIdx < 0 {
+		dec.Counters.WinnerCodec = "raw"
+		dec.Counters.SkipReason = "no_beneficial_candidate"
+		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+	}
+
+	compRes, compErr := compresspolicy.CompeteCandidates(
+		intent,
+		compresspolicy.StreamWAL,
+		compresspolicy.ObjectiveAuto,
+		compresspolicy.CompetitionLimits{MinCompressibilitySave: minSave},
+		0,
+		cands[:nCands],
+	)
+	if compErr != nil {
+		dec.Counters.WinnerCodec = "raw"
+		dec.Counters.SkipReason = "no_beneficial_candidate"
+		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+	}
+	copyOut := func(src []byte) []byte {
+		var res []byte
+		if cap(dst) >= len(src) {
+			res = dst[:len(src)]
+		} else {
+			res = make([]byte, len(src))
+		}
+		copy(res, src)
+		return res
+	}
+	switch compRes.WinnerIndex {
+	case fastIdx:
+		compRes.Counters.WinnerCodec = "minlz"
+		compRes.Counters.SkipReason = "none"
+		return copyOut(fastOut), compRes.Counters, nil
+	case zstdIdx:
+		compRes.Counters.WinnerCodec = "zstd"
+		compRes.Counters.SkipReason = "none"
+		return copyOut(zstdOut), compRes.Counters, nil
+	default:
+		compRes.Counters.WinnerCodec = "raw"
+		if compRes.Counters.SkipReason == "" || compRes.Counters.SkipReason == "none" {
+			compRes.Counters.SkipReason = "no_beneficial_candidate"
+		}
+		return copyCollectionInsertBatchRawTo(dst, raw, total), compRes.Counters, nil
+	}
 }
 
 func copyCollectionInsertBatchRawTo(dst, raw []byte, total int) []byte {
@@ -4268,6 +4675,10 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 }
 
 func tryEncodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) (out []byte, compLen int, ok bool) {
+	return tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, level, total-total/8)
+}
+
+func tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw []byte, total, level, maxSavedLen int) (out []byte, compLen int, ok bool) {
 	maxComp := minlz.MaxEncodedLen(total)
 	if maxComp < 0 {
 		return nil, 0, false
@@ -4278,7 +4689,7 @@ func tryEncodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) (o
 		comp := tryEncodeMinLZBlock(compDst, raw, level)
 		if len(comp) > 0 {
 			outLen := collectionBatchS2HeaderSize + len(comp)
-			if outLen <= total-total/8 {
+			if outLen <= maxSavedLen {
 				out = dst[:outLen]
 				if &comp[0] != &out[collectionBatchS2HeaderSize] {
 					copy(out[collectionBatchS2HeaderSize:], comp)
@@ -4296,7 +4707,7 @@ func tryEncodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) (o
 	comp := tryEncodeMinLZBlock((*compBuf)[:maxComp], raw, level)
 	if len(comp) > 0 {
 		outLen := collectionBatchS2HeaderSize + len(comp)
-		if outLen <= total-total/8 {
+		if outLen <= maxSavedLen {
 			if cap(dst) >= outLen {
 				out = dst[:outLen]
 			} else {
@@ -4319,6 +4730,10 @@ func encodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) []byte {
 }
 
 func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byte, compLen int, ok bool) {
+	return tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw, total, total-total/8)
+}
+
+func tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw []byte, total, maxSavedLen int) (out []byte, compLen int, ok bool) {
 	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
 	if enc == nil {
 		return nil, 0, false
@@ -4332,7 +4747,7 @@ func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byt
 	if cap(dst) >= collectionBatchS2HeaderSize+maxZstd {
 		out = dst[:collectionBatchS2HeaderSize]
 		out = enc.EncodeAll(raw, out)
-		if len(out) <= total-total/8 {
+		if len(out) <= maxSavedLen {
 			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionZstd)
 			binary.LittleEndian.PutUint32(out[2:6], uint32(total))
 			return out, len(out) - collectionBatchS2HeaderSize, true
@@ -4346,7 +4761,7 @@ func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byt
 	*compBuf = comp
 
 	outLen := collectionBatchS2HeaderSize + len(comp)
-	if outLen <= total-total/8 {
+	if outLen <= maxSavedLen {
 		if cap(dst) >= outLen {
 			out = dst[:outLen]
 		} else {

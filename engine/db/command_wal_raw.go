@@ -170,6 +170,8 @@ type commandWALBatchIntent struct {
 	statsPath                  commandWALAppendStatsPath
 	statsPathSet               bool
 	rawKVFinalize              RawKVCommandWALFinalize
+	rawKVCompressedChecked     bool
+	precompressedPayload       []byte
 }
 
 // RawKVCommandWALFinalize is the internal cached-publication validation seam.
@@ -535,6 +537,159 @@ func (db *DB) NewCommandWALDurablePrefixGroupIntent(participants []*CommandWALIn
 
 func (intent *CommandWALIntent) staged() bool {
 	return intent != nil && intent.inner.staged
+}
+
+// precompressRawKVCommandWALIntent probes and compresses RawKVBatch payloads
+// before acquiring LockCommandWALPublishWithBarriers so dual-codec competition
+// never blocks the publish lock. Returns a release function that must run
+// after the command frame is appended.
+func (db *DB) precompressRawKVCommandWALIntent(intent *commandWALBatchIntent) func() {
+	if db == nil || intent == nil || intent.fromReplay || intent.lsn != 0 || intent.rawKVFinalize != nil || intent.rawKVCompressedChecked {
+		return nil
+	}
+	if intent.rawKVDirect || len(intent.payload) == 0 {
+		return nil
+	}
+	if intent.kind != commitlog.CommandKindRawKVBatch ||
+		(intent.payloadFormat != commitlog.PayloadFormatRawKVBatchV1 &&
+			intent.payloadFormat != commitlog.PayloadFormatRawKVBatchV2) {
+		return nil
+	}
+	intent.rawKVCompressedChecked = true
+	walIntent := db.CommandWALCompressionIntent()
+	if walIntent.Goal == compresspolicy.GoalOff || walIntent.BalanceProfile == compresspolicy.BalanceOff {
+		dec := compresspolicy.ResolveCommandWALCompression(
+			compresspolicy.GoalOff,
+			walIntent.Durability,
+			len(intent.payload),
+			0,
+		)
+		db.RecordCommandWALDecision(dec.Counters)
+		return nil
+	}
+	scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(intent.payload))
+	if scratchCap <= 0 {
+		dec := compresspolicy.ResolveCommandWALCompression(
+			walIntent.Goal,
+			walIntent.Durability,
+			len(intent.payload),
+			0,
+		)
+		if dec.Counters.SkipReason == "" || dec.Counters.SkipReason == "none" {
+			if len(intent.payload) > commitlog.RawKVBatchCompressMaxBytes {
+				dec.Counters.SkipReason = "above_max_size"
+			} else {
+				dec.Counters.SkipReason = "below_min_size"
+			}
+			dec.Counters.WinnerCodec = "raw"
+		}
+		db.RecordCommandWALDecision(dec.Counters)
+		return nil
+	}
+	compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
+	// A single oversized batch must not permanently raise the memory
+	// floor of an embedded database. Keep reuse across nearby writes
+	// but allow GC to reclaim both the scratch class and the encoder.
+	retain := db.commandWALSegmentTargetBytes <= 0 || int64(len(intent.payload)) <= db.commandWALSegmentTargetBytes
+	release := func() {
+		intent.precompressedPayload = nil
+		if retain {
+			releaseRawKVDirectPayloadBuf(compScratch)
+		} else if idx, _, ok := rawKVDirectPayloadPoolClass(scratchCap); ok {
+			overflow := compScratch
+			rawKVDirectPayloadPools[idx].pool.Put(&overflow)
+		}
+	}
+	compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithIntent(
+		compScratch,
+		intent.payload,
+		walIntent,
+		retain,
+	)
+	db.RecordCommandWALDecision(compDec.Counters)
+	if !compressed {
+		release()
+		return nil
+	}
+	intent.precompressedPayload = compPayload
+	return release
+}
+
+// materializeRawKVDirectPayload encodes a deferred rawKVDirect intent into a
+// pooled uncompressed payload buffer so precompression and external-dependency
+// capture can inspect intent.payload without re-encoding inside the append path.
+// The returned release function must run after appendCommandWALIntentWithTiming
+// returns.
+func (db *DB) materializeRawKVDirectPayload(intent *commandWALBatchIntent) (func(), error) {
+	if intent == nil || !intent.rawKVDirect {
+		return nil, nil
+	}
+	scan := intent.rawKVScan
+	if scan == nil {
+		scan = db.rawKVCommandWALOperationScanner(intent.rawKVEntries, &intent.rawKVRIDCache, nil)
+	}
+	pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
+	payload, err := commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, scan)
+	if err != nil {
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+		return nil, err
+	}
+	intent.payload = payload
+	intent.rawKVDirect = false
+	intent.rawKVScan = nil
+	intent.statsPath = commandWALAppendStatsEntryScan
+	intent.statsPathSet = true
+	if !intent.rawKVPlan.HasExternalRIDOp {
+		intent.trustedPayload = true
+		intent.trustedNoExternalRIDs = true
+	}
+	return func() {
+		intent.payload = nil
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+	}, nil
+}
+
+// prepareRawKVIntentForAppend materializes any deferred rawKVDirect payload and
+// runs RawKVBatch compression competition before acquiring the publish lock.
+// The returned release function must run after the command frame is appended.
+func (db *DB) prepareRawKVIntentForAppend(intent *commandWALBatchIntent) (func(), error) {
+	releasePayload, err := db.materializeRawKVDirectPayload(intent)
+	if err != nil {
+		return nil, err
+	}
+	releasePrecomp := db.precompressRawKVCommandWALIntent(intent)
+	if releasePayload == nil && releasePrecomp == nil {
+		return nil, nil
+	}
+	return func() {
+		if releasePrecomp != nil {
+			releasePrecomp()
+		}
+		if releasePayload != nil {
+			releasePayload()
+		}
+	}, nil
+}
+
+// CommandWALCompressionIntent returns the resolved compresspolicy.Intent for
+// CommandWAL payload encoding on db, honoring CompressionGoal,
+// ValueLog.Compression == ValueLogCompressionOff (when CompressionGoal is
+// GoalAuto), and the DB's actual durability sensitivity.
+func (db *DB) CommandWALCompressionIntent() compresspolicy.Intent {
+	if db == nil {
+		return compresspolicy.Intent{
+			Tier:       compresspolicy.TierGen0CommandWAL,
+			Durability: compresspolicy.DurabilityStrictFsync,
+		}
+	}
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0CommandWAL)
+	if intent.Goal == compresspolicy.GoalOff ||
+		intent.BalanceProfile == compresspolicy.BalanceOff ||
+		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeOff) {
+		intent.Goal = compresspolicy.GoalOff
+		intent.BalanceProfile = compresspolicy.BalanceOff
+	}
+	return intent
 }
 
 func (db *DB) CommandWALEnabled() bool {
@@ -1874,6 +2029,9 @@ func (db *DB) AppendRawKVCommandWALOrderedEntriesWithMode(entries []batchpkg.Ent
 	if len(entries) == 0 {
 		return 0, nil
 	}
+	if db.readOnly {
+		return 0, ErrReadOnly
+	}
 	intent, err := db.newRawKVCommandWALIntentFromEntries(entries, mode.allowsMaterializedRID())
 	if intent == nil || err != nil {
 		return 0, err
@@ -1882,6 +2040,11 @@ func (db *DB) AppendRawKVCommandWALOrderedEntriesWithMode(entries []batchpkg.Ent
 	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
+	if releasePrepared, err := db.prepareRawKVIntentForAppend(&publicIntent.inner); err != nil {
+		return 0, err
+	} else if releasePrepared != nil {
+		defer releasePrepared()
+	}
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
 }
 
@@ -1920,6 +2083,9 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndMode(scanEntries f
 	if scanEntries == nil {
 		return 0, nil
 	}
+	if db.readOnly {
+		return 0, ErrReadOnly
+	}
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if intent == nil || err != nil {
 		return 0, err
@@ -1928,6 +2094,11 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndMode(scanEntries f
 	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
+	if releasePrepared, err := db.prepareRawKVIntentForAppend(&publicIntent.inner); err != nil {
+		return 0, err
+	} else if releasePrepared != nil {
+		defer releasePrepared()
+	}
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
 }
 
@@ -1965,6 +2136,15 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndModeMeasured(scanE
 	planningStart := time.Now()
 	timing.BackendIntentPlanningSerializationObserved = true
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
+	if intent != nil && err == nil {
+		if releasePrepared, prepErr := db.prepareRawKVIntentForAppend(intent); prepErr != nil {
+			releaseUnassignedCommandWALIntent(intent)
+			intent = nil
+			err = prepErr
+		} else if releasePrepared != nil {
+			defer releasePrepared()
+		}
+	}
 	timing.BackendIntentPlanningSerialization += time.Since(planningStart)
 	if intent == nil || err != nil {
 		return 0, timing, err
@@ -2492,6 +2672,12 @@ func (db *DB) appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare func(
 			}
 		}
 	}
+	// This path intentionally stays deferred/direct and does not call
+	// precompressRawKVCommandWALIntent before acquiring the publish lock:
+	// prepare() runs under LockCommandWALPublishWithBarriers (or the caller's
+	// staging guard) and produces the entry snapshot that scanEntries reads.
+	// rawKVCompressedChecked remains false so appendCommandWALIntentWithTiming
+	// runs compression inline only after the payload is materialized.
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if measured {
 		timing.BackendIntentPlanningSerialization += time.Since(planningStart)
@@ -3852,25 +4038,13 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	}
 	if intent.rawKVDirect {
 		appendPath = commandWALAppendStatsEntryScan
-		scan := intent.rawKVScan
-		if scan == nil {
-			scan = db.rawKVCommandWALOperationScanner(intent.rawKVEntries, &intent.rawKVRIDCache, nil)
-		}
-		pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
-		payload, err := commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, scan)
+		releasePayload, err := db.materializeRawKVDirectPayload(intent)
 		if err != nil {
-			releaseRawKVDirectPayloadBuf(pooledPayload)
 			return 0, err
 		}
-		intent.payload = payload
-		if !intent.rawKVPlan.HasExternalRIDOp {
-			intent.trustedPayload = true
-			intent.trustedNoExternalRIDs = true
+		if releasePayload != nil {
+			defer releasePayload()
 		}
-		defer func() {
-			intent.payload = nil
-			releaseRawKVDirectPayloadBuf(pooledPayload)
-		}()
 	} else if intent.trustedPayload && !intent.statsPathSet {
 		appendPath = commandWALAppendStatsPayload
 	}
@@ -3946,54 +4120,60 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if intent.kind == commitlog.CommandKindRawKVBatch &&
 		(intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV1 ||
 			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
-		if db.valueLogCompressionGoal == CompressionGoalOff {
-			dec := compresspolicy.ResolveCommandWALCompression(
-				compresspolicy.GoalOff,
-				dbDurabilityToPolicy(db.durability),
-				len(appendPayload),
-				0,
-			)
-			db.RecordCommandWALDecision(dec.Counters)
-		} else if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
-			compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
-			// A single oversized batch must not permanently raise the memory
-			// floor of an embedded database. Keep reuse across nearby writes
-			// but allow GC to reclaim both the scratch class and the encoder.
-			retain := db.commandWALSegmentTargetBytes <= 0 || int64(len(appendPayload)) <= db.commandWALSegmentTargetBytes
-			if retain {
-				defer releaseRawKVDirectPayloadBuf(compScratch)
-			} else if idx, _, ok := rawKVDirectPayloadPoolClass(scratchCap); ok {
-				overflow := compScratch
-				defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
-			}
-			compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithDecision(
-				compScratch,
-				appendPayload,
-				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
-				dbDurabilityToPolicy(db.durability), retain,
-			)
-			db.RecordCommandWALDecision(compDec.Counters)
-			if compressed {
-				appendPayload = compPayload
+		if intent.rawKVCompressedChecked {
+			if len(intent.precompressedPayload) > 0 {
+				appendPayload = intent.precompressedPayload
 				appendPayloadCRC = 0
 				appendHasPayloadCRC = false
 			}
 		} else {
-			dec := compresspolicy.ResolveCommandWALCompression(
-				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
-				dbDurabilityToPolicy(db.durability),
-				len(appendPayload),
-				0,
-			)
-			if dec.Counters.SkipReason == "" || dec.Counters.SkipReason == "none" {
-				if len(appendPayload) > commitlog.RawKVBatchCompressMaxBytes {
-					dec.Counters.SkipReason = "above_max_size"
-				} else {
-					dec.Counters.SkipReason = "below_min_size"
+			walIntent := db.CommandWALCompressionIntent()
+			if walIntent.Goal == compresspolicy.GoalOff || walIntent.BalanceProfile == compresspolicy.BalanceOff {
+				dec := compresspolicy.ResolveCommandWALCompression(
+					compresspolicy.GoalOff,
+					walIntent.Durability,
+					len(appendPayload),
+					0,
+				)
+				db.RecordCommandWALDecision(dec.Counters)
+			} else if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
+				compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
+				retain := db.commandWALSegmentTargetBytes <= 0 || int64(len(appendPayload)) <= db.commandWALSegmentTargetBytes
+				if retain {
+					defer releaseRawKVDirectPayloadBuf(compScratch)
+				} else if idx, _, ok := rawKVDirectPayloadPoolClass(scratchCap); ok {
+					overflow := compScratch
+					defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
 				}
-				dec.Counters.WinnerCodec = "raw"
+				compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithIntent(
+					compScratch,
+					appendPayload,
+					walIntent,
+					retain,
+				)
+				db.RecordCommandWALDecision(compDec.Counters)
+				if compressed {
+					appendPayload = compPayload
+					appendPayloadCRC = 0
+					appendHasPayloadCRC = false
+				}
+			} else {
+				dec := compresspolicy.ResolveCommandWALCompression(
+					walIntent.Goal,
+					walIntent.Durability,
+					len(appendPayload),
+					0,
+				)
+				if dec.Counters.SkipReason == "" || dec.Counters.SkipReason == "none" {
+					if len(appendPayload) > commitlog.RawKVBatchCompressMaxBytes {
+						dec.Counters.SkipReason = "above_max_size"
+					} else {
+						dec.Counters.SkipReason = "below_min_size"
+					}
+					dec.Counters.WinnerCodec = "raw"
+				}
+				db.RecordCommandWALDecision(dec.Counters)
 			}
-			db.RecordCommandWALDecision(dec.Counters)
 		}
 	}
 	if requestTiming != nil {

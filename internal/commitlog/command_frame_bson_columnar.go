@@ -6,11 +6,13 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -1891,12 +1893,7 @@ func encodeBSONColumnarMinLZ(dst, src []byte) ([]byte, error) {
 }
 
 // tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo builds the lossless
-// BSON-columnar body at most once and compresses it according to dec:
-//   - CommandWALModeRaw -> returns (nil, false) immediately.
-//   - CommandWALModeMinLZ -> MinLZ (v7) only, never ZSTD.
-//   - CommandWALModeZSTD with CompeteMinLZFirst -> tries MinLZ (v7) first and
-//     falls back to ZSTD (v6) if MinLZ exceeds block limit or fails savings gate.
-//   - CommandWALModeZSTD without CompeteMinLZFirst (GoalStorageDense) -> ZSTD (v6).
+// BSON-columnar body at most once and compresses it via CP1 CompeteCandidates.
 func tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(
 	dst []byte,
 	collection string,
@@ -1904,8 +1901,47 @@ func tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(
 	rawTotal int,
 	dec compresspolicy.CommandWALDecision,
 ) ([]byte, bool) {
-	if dec.Mode == compresspolicy.CommandWALModeRaw {
-		return nil, false
+	goal := compresspolicy.GoalAuto
+	switch dec.Counters.RequestedIntent {
+	case "off":
+		goal = compresspolicy.GoalOff
+	case "write_speed":
+		goal = compresspolicy.GoalWriteSpeed
+	case "read_latency":
+		goal = compresspolicy.GoalReadLatency
+	case "balanced":
+		goal = compresspolicy.GoalBalanced
+	case "storage_dense":
+		goal = compresspolicy.GoalStorageDense
+	}
+	dur := compresspolicy.DurabilityStrictFsync
+	if dec.Mode == compresspolicy.CommandWALModeMinLZ {
+		dur = compresspolicy.DurabilityRelaxed
+	}
+	out, _, ok := tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(dst, collection, ordered, rawTotal, compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen0CommandWAL,
+		Durability: dur,
+	}, dec)
+	return out, ok
+}
+
+// tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo builds the lossless
+// BSON-columnar body at most once and competes v7 (MinLZ) vs v6 (ZSTD) vs raw
+// via CP1 CompeteCandidates using policy MinCompressibilitySave and calibrated
+// EncodeNs + replay DecodeNs. Under GoalOff / BalanceOff / ModeOff or
+// non-ZSTD-eligible policies (Relaxed, NoFsync, WriteSpeed, ReadLatency,
+// FastestPreferSpeed), zero ZSTD trials execute.
+func tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(
+	dst []byte,
+	collection string,
+	ordered []CollectionDocument,
+	rawTotal int,
+	intent compresspolicy.Intent,
+	dec compresspolicy.CommandWALDecision,
+) ([]byte, compresspolicy.BoundedDecisionCounters, bool) {
+	if dec.Mode == compresspolicy.CommandWALModeRaw || commandWALIntentDisabled(intent) {
+		return nil, dec.Counters, false
 	}
 	active := bsonColumnarActiveEncoders.Add(1)
 	defer bsonColumnarActiveEncoders.Add(-1)
@@ -1914,20 +1950,157 @@ func tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(
 	defer releaseBSONColumnarScratch(s)
 	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
 	if !ok {
-		return nil, false
+		return nil, dec.Counters, false
 	}
-	if dec.Mode == compresspolicy.CommandWALModeMinLZ || dec.CompeteMinLZFirst {
-		if out, ok := encodeBSONColumnarBodyMinLZTo(dst, s, body, rawTotal); ok {
-			return out, true
+	minSave := commandWALMinSavingsRatio(intent, dec)
+	maxSavedLen := commandWALMaxSavedLen(rawTotal, minSave)
+	if maxSavedLen <= collectionBatchS2HeaderSize {
+		return nil, dec.Counters, false
+	}
+	allowZSTD := commandWALAllowsZSTD(intent, dec)
+	bodyLen := len(body)
+
+	writeFramed := func(target []byte, tag uint16, comp []byte) []byte {
+		outLen := collectionBatchS2HeaderSize + len(comp)
+		var out []byte
+		if cap(target) >= outLen {
+			out = target[:outLen]
+		} else {
+			out = make([]byte, outLen)
 		}
-		if dec.Mode == compresspolicy.CommandWALModeMinLZ {
-			return nil, false
+		if len(comp) > 0 && &comp[0] != &out[collectionBatchS2HeaderSize] {
+			copy(out[collectionBatchS2HeaderSize:], comp)
+		}
+		binary.LittleEndian.PutUint16(out[0:2], tag)
+		binary.LittleEndian.PutUint32(out[2:6], uint32(bodyLen))
+		return out
+	}
+
+	// Fast path (Relaxed, NoFsync, WriteSpeed, ReadLatency, FastestPreferSpeed):
+	// never execute ZSTD trials, and gate MinLZ scratch on rawTotal <= minlz.MaxBlockSize
+	// to match CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent.
+	if !allowZSTD {
+		if rawTotal > minlz.MaxBlockSize {
+			return nil, dec.Counters, false
+		}
+		out, ok := encodeBSONColumnarBodyMinLZWithLimitTo(dst, s, body, maxSavedLen)
+		if !ok {
+			return nil, dec.Counters, false
+		}
+		counters := dec.Counters
+		counters.WinnerCodec = "bson_columnar_minlz"
+		counters.SkipReason = "none"
+		return out, counters, true
+	}
+
+	// Competition path: compete BSON-columnar v7 (MinLZ) vs v6 (ZSTD) vs raw
+	// without short-circuiting on CompeteMinLZFirst.
+	var (
+		cands    [3]compresspolicy.CandidateObservation
+		nCands   int
+		minlzIdx = -1
+		minlzPtr *[]byte
+		minlzC   []byte
+		zstdIdx  = -1
+		zstdC    []byte
+	)
+	cands[nCands] = compresspolicy.CandidateObservation{
+		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+		RawBytes:           int64(rawTotal),
+		StoredPayloadBytes: int64(rawTotal),
+		SampleCount:        1,
+	}
+	nCands++
+
+	minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	if rawTotal <= minlz.MaxBlockSize && bodyLen <= minlz.MaxBlockSize {
+		if maxComp := minlz.MaxEncodedLen(bodyLen); maxComp > 0 {
+			minlzPtr = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
+			defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, minlzPtr)
+			t0 := time.Now()
+			comp, err := encodeBSONColumnarMinLZ((*minlzPtr)[:maxComp], body)
+			measured := time.Since(t0).Nanoseconds()
+			if err == nil && len(comp) > 0 && collectionBatchS2HeaderSize+len(comp) <= maxSavedLen {
+				commandWALObserveEncode(intent, minlzID, int64(rawTotal), measured)
+				minlzIdx = nCands
+				minlzC = comp
+				cands[nCands] = compresspolicy.CandidateObservation{
+					ID:                 minlzID,
+					RawBytes:           int64(rawTotal),
+					HeaderBytes:        collectionBatchS2HeaderSize,
+					StoredPayloadBytes: int64(len(comp)),
+					EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measured),
+					DecodeNs:           commandWALCalibratedDecodeNs(intent, minlzID, int64(bodyLen)),
+					SampleCount:        1,
+				}
+				nCands++
+			}
 		}
 	}
-	return encodeBSONColumnarBodyZstdTo(dst, s, body, rawTotal)
+
+	zstdID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}
+	if enc, _ := collectionBatchColumnarZstdEncPool.Get().(*zstd.Encoder); enc != nil {
+		if cap(s.compBuf) < bodyLen {
+			s.compBuf = make([]byte, 0, bodyLen)
+		}
+		t0 := time.Now()
+		comp := enc.EncodeAll(body, s.compBuf[:0])
+		measured := time.Since(t0).Nanoseconds()
+		s.compBuf = comp
+		collectionBatchColumnarZstdEncPool.Put(enc)
+		if len(comp) > 0 && collectionBatchS2HeaderSize+len(comp) <= maxSavedLen {
+			commandWALObserveEncode(intent, zstdID, int64(rawTotal), measured)
+			zstdIdx = nCands
+			zstdC = comp
+			cands[nCands] = compresspolicy.CandidateObservation{
+				ID:                 zstdID,
+				RawBytes:           int64(rawTotal),
+				HeaderBytes:        collectionBatchS2HeaderSize,
+				StoredPayloadBytes: int64(len(comp)),
+				EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecZSTD, measured),
+				DecodeNs:           commandWALCalibratedDecodeNs(intent, zstdID, int64(bodyLen)),
+				SampleCount:        1,
+			}
+			nCands++
+		}
+	}
+
+	if minlzIdx < 0 && zstdIdx < 0 {
+		return nil, dec.Counters, false
+	}
+
+	compRes, compErr := compresspolicy.CompeteCandidates(
+		intent,
+		compresspolicy.StreamWAL,
+		compresspolicy.ObjectiveAuto,
+		compresspolicy.CompetitionLimits{MinCompressibilitySave: minSave},
+		0,
+		cands[:nCands],
+	)
+	if compErr != nil {
+		return nil, dec.Counters, false
+	}
+	switch compRes.WinnerIndex {
+	case minlzIdx:
+		out := writeFramed(dst, collectionBatchPayloadVersionBSONColumnarMinLZ, minlzC)
+		compRes.Counters.WinnerCodec = "bson_columnar_minlz"
+		compRes.Counters.SkipReason = "none"
+		return out, compRes.Counters, true
+	case zstdIdx:
+		out := writeFramed(dst, collectionBatchPayloadVersionBSONColumnarZstd, zstdC)
+		compRes.Counters.WinnerCodec = "bson_columnar_zstd"
+		compRes.Counters.SkipReason = "none"
+		return out, compRes.Counters, true
+	default:
+		return nil, compRes.Counters, false
+	}
 }
 
 func encodeBSONColumnarBodyMinLZTo(dst []byte, s *bsonColumnarEncodeScratch, body []byte, rawTotal int) ([]byte, bool) {
+	return encodeBSONColumnarBodyMinLZWithLimitTo(dst, s, body, rawTotal-rawTotal/8)
+}
+
+func encodeBSONColumnarBodyMinLZWithLimitTo(dst []byte, s *bsonColumnarEncodeScratch, body []byte, maxSavedLen int) ([]byte, bool) {
 	if len(body) > minlz.MaxBlockSize {
 		return nil, false
 	}
@@ -1943,7 +2116,7 @@ func encodeBSONColumnarBodyMinLZTo(dst []byte, s *bsonColumnarEncodeScratch, bod
 			return nil, false
 		}
 		outLen := collectionBatchS2HeaderSize + len(comp)
-		if outLen <= rawTotal-rawTotal/8 {
+		if outLen <= maxSavedLen {
 			out := dst[:outLen]
 			if &comp[0] != &out[collectionBatchS2HeaderSize] {
 				copy(out[collectionBatchS2HeaderSize:], comp)
@@ -1962,7 +2135,7 @@ func encodeBSONColumnarBodyMinLZTo(dst []byte, s *bsonColumnarEncodeScratch, bod
 		return nil, false
 	}
 	outLen := collectionBatchS2HeaderSize + len(comp)
-	if outLen <= rawTotal-rawTotal/8 {
+	if outLen <= maxSavedLen {
 		var out []byte
 		if cap(dst) >= outLen {
 			out = dst[:outLen]

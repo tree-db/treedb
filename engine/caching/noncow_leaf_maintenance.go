@@ -41,21 +41,66 @@ const (
 )
 
 type nonCOWLeafMaintenanceState struct {
-	lastPackAttemptNS       atomic.Int64
-	lastPackErrored         atomic.Bool
-	lastPackNoCandidates    atomic.Bool
-	lastPackFastRetry       atomic.Bool
-	lastEmergencyNegProbeNS atomic.Int64
-	lastGCAttemptNS         atomic.Int64
-	lastGCTimeoutLogNS      atomic.Int64
-	actionableReclaimBytes  atomic.Int64
-	packTimeoutStreak       atomic.Uint64
-	packBackoffUntilNS      atomic.Int64
-	gcTimeoutStreak         atomic.Uint64
-	gcBackoffUntilNS        atomic.Int64
-	gcSoftCooldownUntilNS   atomic.Int64
-	timeoutShift            atomic.Int32
-	timeoutShiftUpdatedNS   atomic.Int64
+	lastPackAttemptNS        atomic.Int64
+	lastPackErrored          atomic.Bool
+	lastPackNoCandidates     atomic.Bool
+	lastPackFastRetry        atomic.Bool
+	lastEmergencyNegProbeNS  atomic.Int64
+	lastGCAttemptNS          atomic.Int64
+	lastGCTimeoutLogNS       atomic.Int64
+	actionableReclaimBytes   atomic.Int64
+	packTimeoutStreak        atomic.Uint64
+	packBackoffUntilNS       atomic.Int64
+	gcTimeoutStreak          atomic.Uint64
+	gcBackoffUntilNS         atomic.Int64
+	gcSoftCooldownUntilNS    atomic.Int64
+	timeoutShift             atomic.Int32
+	timeoutShiftUpdatedNS    atomic.Int64
+	backendMaintenanceActive atomic.Int64
+}
+
+type backendMaintenanceActiveReader interface {
+	MaintenanceActive() bool
+}
+
+// BeginNonCOWBackendMaintenance marks a direct non-COW backend maintenance
+// operation (such as CompactStorage or VacuumIndexOnline) as active so
+// automatic periodic non-COW leaf GC/pack skips cleanly instead of waiting on
+// backend.maintenanceMu until its scan deadline expires.
+func (db *DB) BeginNonCOWBackendMaintenance() func() {
+	if db == nil {
+		return func() {}
+	}
+	st := db.ensureNonCOWLeafMaintenanceState()
+	st.backendMaintenanceActive.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			st.backendMaintenanceActive.Add(-1)
+		})
+	}
+}
+
+func (db *DB) nonCOWBackendMaintenanceBusy(st *nonCOWLeafMaintenanceState) bool {
+	if st != nil && st.backendMaintenanceActive.Load() > 0 {
+		return true
+	}
+	if db == nil {
+		return false
+	}
+	if reader, ok := db.backend.(backendMaintenanceActiveReader); ok {
+		return reader.MaintenanceActive()
+	}
+	return false
+}
+
+// NonCOWBackendMaintenanceActive reports whether a non-COW backend maintenance
+// call (or backend.maintenanceMu lock) is currently active.
+func (db *DB) NonCOWBackendMaintenanceActive() bool {
+	if db == nil {
+		return false
+	}
+	return db.nonCOWBackendMaintenanceBusy(db.ensureNonCOWLeafMaintenanceState())
 }
 
 func nonCOWLeafBackoffDuration(streak uint64) time.Duration {
@@ -422,6 +467,9 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 		return false
 	}
 	st := db.ensureNonCOWLeafMaintenanceState()
+	if db.nonCOWBackendMaintenanceBusy(st) {
+		return false
+	}
 	if runGC || !db.nonCOWLeafPackEnabled() {
 		return db.maybeRunPeriodicNonCOWLeafGC(now, st)
 	}
@@ -440,7 +488,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 		return false
 	}
 	defer db.releaseVlogGenerationMaintenanceActive()
-	if db.closing.Load() || db.maintenanceActive.Load() ||
+	if db.closing.Load() || db.maintenanceActive.Load() || db.nonCOWBackendMaintenanceBusy(st) ||
 		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.coalesceDeferredVectorBuildVlogMaintenance() {
 		return false
 	}
@@ -459,7 +507,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafMaintenance(now time.Time, runGC bool) b
 }
 
 func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintenanceState) bool {
-	if !db.nonCOWLeafGCEnabled() || st == nil {
+	if !db.nonCOWLeafGCEnabled() || st == nil || db.nonCOWBackendMaintenanceBusy(st) {
 		return false
 	}
 	if st.gcCooldownActive(now) {
@@ -485,7 +533,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		return false
 	}
 	defer db.releaseVlogGenerationMaintenanceActive()
-	if db.closing.Load() || db.maintenanceActive.Load() ||
+	if db.closing.Load() || db.maintenanceActive.Load() || db.nonCOWBackendMaintenanceBusy(st) ||
 		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.coalesceDeferredVectorBuildVlogMaintenance() {
 		return false
 	}
@@ -493,7 +541,6 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		return false
 	}
 	defer releaseNonCOWLeafMaintenanceGate()
-	st.lastGCAttemptNS.Store(now.UnixNano())
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerRunning)
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonPeriodicGC)
 	defer db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
@@ -504,12 +551,18 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		gcCallbackDone bool
 		gcCallbackErr  error
 		gcCallbackHit  bool
+		gcSkippedBusy  bool
 	)
 	err := db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
 		skipCheckpoint:        true,
 		skipRetainedPruneWait: true,
 	}, func() error {
 		defer func() { gcCallbackDone = true }()
+		if db.nonCOWBackendMaintenanceBusy(st) {
+			gcSkippedBusy = true
+			return nil
+		}
+		st.lastGCAttemptNS.Store(now.UnixNano())
 		ctx, cancel := db.leafGenerationPackMaintenanceContext(timeout)
 		defer cancel()
 		preStateVersion, prePinnedCount := db.leafGenerationGCPrePassState()
@@ -530,9 +583,16 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 		}
 		return nil
 	})
+	if gcSkippedBusy && err == nil {
+		return false
+	}
 	if !gcCallbackDone {
 		// Pre-callback RefreshValueLogSet failure.
 		err = db.recordNonCOWLeafGCOutcome(st, "GC refresh", timeout, sealedGens, sealedBytes, time.Now(), err)
+	} else if gcSkippedBusy {
+		if backenddb.IsCompactStorageOnlyStaleRootError(err) {
+			return false
+		}
 	} else if !gcCallbackHit {
 		// Finalize GC streak/backoff after post-callback reconciliation completes.
 		phase := "GC"
@@ -550,7 +610,7 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 }
 
 func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintenanceState) (attempted bool, retErr error) {
-	if db.closing.Load() || db.maintenanceActive.Load() {
+	if db.closing.Load() || db.maintenanceActive.Load() || db.nonCOWBackendMaintenanceBusy(st) {
 		return false, nil
 	}
 	if st != nil && st.packBackoffActive(now) {
@@ -593,6 +653,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		packTimedOut      bool
 		packSoftCooldown  bool
 		packSucceeded     bool
+		packSkippedBusy   bool
 		packBackoff       time.Duration
 		packSliceErr      error
 		packCallbackDone  bool
@@ -601,9 +662,12 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		followUpGCTimeout time.Duration
 	)
 	defer func() {
+		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+		if packSkippedBusy && packSliceErr == nil {
+			return
+		}
 		end := time.Now()
 		db.vlogGenerationLeafPackLastWallNanos.Store(uint64(end.Sub(started)))
-		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 		st.lastPackAttemptNS.Store(end.UnixNano())
 		if packTimedOut {
 			advanceAtomicInt64Max(&st.packBackoffUntilNS, end.Add(packBackoff).UnixNano())
@@ -625,6 +689,10 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		skipRetainedPruneWait: true,
 	}, func() error {
 		defer func() { packCallbackDone = true }()
+		if db.nonCOWBackendMaintenanceBusy(st) {
+			packSkippedBusy = true
+			return nil
+		}
 		ctx, cancel := db.leafGenerationPackMaintenanceContext(nonCOWLeafPackTimeout)
 		protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 		packStats, packErr = runner.LeafGenerationPackRunOnce(ctx, backenddb.LeafGenerationPackFromPlanOptions{
@@ -729,7 +797,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 				return nil
 			}
 		}
-		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() {
+		if gc, ok := db.backend.(backendLeafGenerationGCRunner); ok && !envBool(envDisableVlogGenerationGC) && !db.closing.Load() && !db.nonCOWBackendMaintenanceBusy(st) {
 			gcTimeout := db.nonCOWLeafGCTimeoutDuration(st, sealedGens, debtOK)
 			followUpGCTimeout = gcTimeout
 			followUpGCRan = true
@@ -814,6 +882,9 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 		if followUpGCRan && !followUpGCFailed {
 			_ = db.recordNonCOWLeafGCOutcome(st, "GC", followUpGCTimeout, sealedGens, sealedBytes, time.Now(), nil)
 		}
+	}
+	if packSkippedBusy && fnErr == nil && reconcileErr == nil {
+		return false, nil
 	}
 	var err error
 	if fnErr != nil {

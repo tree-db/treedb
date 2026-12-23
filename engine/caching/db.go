@@ -29303,6 +29303,10 @@ planned:
 			db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 			return
 		}
+		if backenddb.IsCompactStorageOnlyStaleRootError(err) {
+			db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+			return
+		}
 		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 		db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: %w", err))
 		return

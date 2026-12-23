@@ -827,6 +827,16 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
+// MaintenanceActive reports whether the backend maintenance lock is currently
+// held (for example by CompactStorage, VacuumIndexOnline, ValueLogRewriteOnline,
+// or LeafGenerationGC).
+func (db *DB) MaintenanceActive() bool {
+	if db == nil {
+		return false
+	}
+	return db.maintenanceMu.IsLocked()
+}
+
 // Locks held: acquires maintenanceMu for non-DryRun runs (released on return);
 // CompactStorageQuick keeps CodecUpgradeToZSTD=false and bounded copy limits.
 func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {

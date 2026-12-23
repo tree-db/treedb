@@ -2,6 +2,9 @@ package db
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,5 +210,154 @@ func TestLeafGenerationPackFromPlan_ForceBypassesSelectionThresholds(t *testing.
 	}
 	if got, want := stats.GenerationsMatched, 1; got != want {
 		t.Fatalf("GenerationsMatched=%d, want %d", got, want)
+	}
+}
+
+func TestLeafGenerationPackRunOnce_DisappearedCandidateSkipsCleanly(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+
+	cases := []struct {
+		name   string
+		mutate func(m *leafGenerationManifest, targetID uint64)
+	}{
+		{
+			name: "removed",
+			mutate: func(m *leafGenerationManifest, targetID uint64) {
+				filtered := m.Generations[:0]
+				for _, g := range m.Generations {
+					if g.GenerationID != targetID {
+						filtered = append(filtered, g)
+					}
+				}
+				m.Generations = filtered
+			},
+		},
+		{
+			name: "non_sealed_retiring",
+			mutate: func(m *leafGenerationManifest, targetID uint64) {
+				for i := range m.Generations {
+					if m.Generations[i].GenerationID == targetID {
+						m.Generations[i].State = leafGenerationStateRetiring
+					}
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, leafLog, dir := openLeafGenerationPackTestDB(t)
+
+			writeLeafGenerationKeys(t, db, "k", 2048, 'a')
+			_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+			rawFileID1 := page.ValueLogSegmentID(fileID1)
+			if err := leafLog.rotateLeaf(); err != nil {
+				t.Fatalf("rotateLeaf: %v", err)
+			}
+			writeLeafGenerationKeyRange(t, db, "k", 0, 1024, 'b')
+			writeLeafGenerationKeys(t, db, "z", 32, 'z')
+
+			manifestBefore := loadLeafGenerationManifestOrFatal(t, dir)
+			gen1 := findLeafGenerationByFileID(t, manifestBefore, rawFileID1)
+
+			var saved *leafGenerationManifest
+			var once sync.Once
+			unregister := registerLeafGenerationLiveScanHook(func() {
+				once.Do(func() {
+					db.writeMu.Lock()
+					db.mu.Lock()
+					saved = db.leafGenerationManifest.clone()
+					tc.mutate(db.leafGenerationManifest, gen1.GenerationID)
+					db.mu.Unlock()
+					db.writeMu.Unlock()
+				})
+			})
+			defer unregister()
+			t.Cleanup(func() {
+				if saved != nil {
+					db.writeMu.Lock()
+					db.mu.Lock()
+					db.leafGenerationManifest = saved
+					db.mu.Unlock()
+					db.writeMu.Unlock()
+				}
+			})
+
+			stats, err := db.LeafGenerationPackRunOnce(context.Background(), LeafGenerationPackFromPlanOptions{
+				MaxGenerations: 1,
+				Sync:           true,
+			})
+			if err != nil {
+				t.Fatalf("LeafGenerationPackRunOnce returned error on %s candidate: %v", tc.name, err)
+			}
+			if stats.Ran {
+				t.Fatalf("expected Ran=false on %s candidate, got stats=%+v", tc.name, stats)
+			}
+			if got, want := stats.SkipReason, "candidate_generation_gone"; got != want {
+				t.Fatalf("SkipReason=%q, want %q", got, want)
+			}
+
+			// Explicit-ID direct LeafGenerationPack MUST still return an error.
+			if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+				GenerationIDs: []uint64{gen1.GenerationID},
+				Sync:          true,
+			}); err == nil {
+				t.Fatalf("expected direct LeafGenerationPack to error for %s candidate %d", tc.name, gen1.GenerationID)
+			}
+		})
+	}
+}
+
+func TestIsLeafGenerationPackCandidateGoneError_Boundaries(t *testing.T) {
+	cands := []uint64{7, 11}
+	if !isLeafGenerationPackCandidateGoneError(fmt.Errorf("leaf generation pack: generation 7 not found"), cands) {
+		t.Fatal("expected exact not-found error to match")
+	}
+	if !isLeafGenerationPackCandidateGoneError(fmt.Errorf("leaf generation pack: generation 11 state=%q, want %q", leafGenerationStateRetiring, leafGenerationStateSealed), cands) {
+		t.Fatal("expected exact non-sealed state error to match")
+	}
+	if isLeafGenerationPackCandidateGoneError(fmt.Errorf("leaf generation pack: generation 99 not found"), cands) {
+		t.Fatal("unexpected match for non-candidate generation ID")
+	}
+	if isLeafGenerationPackCandidateGoneError(errors.Join(fmt.Errorf("leaf generation pack: generation 7 not found"), errors.New("disk I/O")), cands) {
+		t.Fatal("unexpected match for joined hard error")
+	}
+}
+
+func TestMaintenanceActive_TracksMaintenanceMu(t *testing.T) {
+	db, _, _ := openLeafGenerationPackTestDB(t)
+	if db.MaintenanceActive() {
+		t.Fatal("expected MaintenanceActive()==false initially")
+	}
+	db.maintenanceMu.Lock()
+	if !db.MaintenanceActive() {
+		db.maintenanceMu.Unlock()
+		t.Fatal("expected MaintenanceActive()==true while maintenanceMu is locked")
+	}
+	db.maintenanceMu.Unlock()
+	if db.MaintenanceActive() {
+		t.Fatal("expected MaintenanceActive()==false after maintenanceMu unlock")
+	}
+	if !db.maintenanceMu.TryLock() {
+		t.Fatal("expected TryLock to succeed")
+	}
+	if !db.MaintenanceActive() {
+		db.maintenanceMu.Unlock()
+		t.Fatal("expected MaintenanceActive()==true after TryLock")
+	}
+	db.maintenanceMu.Unlock()
+	if db.MaintenanceActive() {
+		t.Fatal("expected MaintenanceActive()==false after TryLock unlock")
+	}
+	if err := db.lockMaintenanceContext(context.Background()); err != nil {
+		t.Fatalf("lockMaintenanceContext: %v", err)
+	}
+	if !db.MaintenanceActive() {
+		db.maintenanceMu.Unlock()
+		t.Fatal("expected MaintenanceActive()==true after lockMaintenanceContext")
+	}
+	db.maintenanceMu.Unlock()
+	if db.MaintenanceActive() {
+		t.Fatal("expected MaintenanceActive()==false after lockMaintenanceContext unlock")
 	}
 }

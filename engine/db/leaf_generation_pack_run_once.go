@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"treedb.dev/internal/transactionowner"
 )
@@ -80,9 +82,53 @@ func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafG
 	packStats, err := db.leafGenerationPackSelected(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance)
 	stats.Transition = packStats.transition
 	if err != nil {
+		if isLeafGenerationPackCandidateGoneError(err, selection.GenerationIDs) {
+			stats.SkipReason = "candidate_generation_gone"
+			return stats, nil
+		}
 		return stats, err
 	}
 	stats.Pack = packStats
 	stats.Ran = true
 	return stats, nil
+}
+
+// isLeafGenerationPackCandidateGoneError reports whether err is the exact
+// disappeared or non-sealed candidate error emitted by
+// resolveLeafGenerationPackSourceFileIDs for one of the planned candidateIDs.
+func isLeafGenerationPackCandidateGoneError(err error, candidateIDs []uint64) bool {
+	if err == nil || len(candidateIDs) == 0 {
+		return false
+	}
+	msg := err.Error()
+	const prefix = "leaf generation pack: generation "
+	if !strings.HasPrefix(msg, prefix) {
+		return false
+	}
+	rest := msg[len(prefix):]
+	space := strings.IndexByte(rest, ' ')
+	if space <= 0 {
+		return false
+	}
+	genID, parseErr := strconv.ParseUint(rest[:space], 10, 64)
+	if parseErr != nil {
+		return false
+	}
+	found := false
+	for _, id := range candidateIDs {
+		if id == genID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	suffix := rest[space+1:]
+	if suffix == "not found" {
+		return true
+	}
+	const statePrefix = `state="`
+	wantSuffix := fmt.Sprintf(`", want %q`, leafGenerationStateSealed)
+	return strings.HasPrefix(suffix, statePrefix) && strings.HasSuffix(suffix, wantSuffix)
 }

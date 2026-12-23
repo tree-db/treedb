@@ -1674,7 +1674,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	if m.nativeJSON != nil {
-		_, err := tx.commitNativeLocked(ctx, true, nil, nil, nil)
+		_, err := tx.commitNativeLocked(ctx, true, nil, nil, nil, nil)
 		return err
 	}
 	return tx.commitLegacyLocked(ctx, nil, true)
@@ -1998,10 +1998,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		nativePrep = tx.prepareNativeCommitLocked()
 	}
 
-	m.txnCommitMu.Lock()
-	m.txnCommitSerialized = true
-	m.txnCommitInFlight.Store(true)
-	commitMuLocked := true
+	var commitMuLocked bool
 	unlockCommitMu := func() {
 		if commitMuLocked {
 			commitMuLocked = false
@@ -2012,25 +2009,48 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 	defer unlockCommitMu()
 
-	if m.isClosing() {
-		unlockCommitMu()
-		_ = tx.closeLocked(false)
-		return backenddb.ErrClosed
-	}
-
 	recorded := false
 	published := true
 	var err error
-	if tx.testCommitWriteErr != nil {
-		published, err = false, tx.testCommitWriteErr
-	} else if m.nativeJSON != nil {
-		if replayIntent != nil {
-			err = backenddb.ErrNativeSemanticUnsupported
-		} else {
-			published, err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded)
+	for attempt := 0; ; attempt++ {
+		m.txnCommitMu.Lock()
+		m.txnCommitSerialized = true
+		m.txnCommitInFlight.Store(true)
+		commitMuLocked = true
+
+		if m.isClosing() {
+			unlockCommitMu()
+			_ = tx.closeLocked(false)
+			return backenddb.ErrClosed
 		}
-	} else {
-		err = tx.commitLegacyLocked(ctx, replayIntent, false)
+
+		recorded = false
+		published = true
+		var refusal *nativeInsertProjectedRefusal
+		if tx.testCommitWriteErr != nil {
+			published, err = false, tx.testCommitWriteErr
+		} else if m.nativeJSON != nil {
+			if replayIntent != nil {
+				err = backenddb.ErrNativeSemanticUnsupported
+			} else {
+				published, err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded, &refusal)
+			}
+		} else {
+			err = tx.commitLegacyLocked(ctx, replayIntent, false)
+		}
+		if refusal != nil && attempt+1 < nativeInsertAttempts && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+			unlockCommitMu()
+			if m.isClosing() {
+				_ = tx.closeLocked(false)
+				return backenddb.ErrClosed
+			}
+			if reliefErr := m.nativeJSON.db.PrepareNativeProjectedGeneration(refusal.pressure); reliefErr != nil {
+				_ = tx.closeLocked(false)
+				return joinErrors(err, reliefErr)
+			}
+			continue
+		}
+		break
 	}
 
 	if err != nil {
@@ -2780,7 +2800,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	}
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool) (bool, error) {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 	}
@@ -3151,7 +3171,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 		}
 	}
-	err = ntx.Commit()
+	var projectedRefusal *nativeInsertProjectedRefusal
+	var observeProjection **nativeInsertProjectedRefusal
+	if projected != nil {
+		*projected = nil
+		observeProjection = &projectedRefusal
+	}
+	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if mustRecord && csCaptured {
 		tx.emitChangeStreamEventsLocked()
@@ -3173,6 +3199,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return false, ErrTxnConflict
+		}
+		if projected != nil && projectedRefusal != nil && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+			*projected = projectedRefusal
 		}
 		return false, err
 	}

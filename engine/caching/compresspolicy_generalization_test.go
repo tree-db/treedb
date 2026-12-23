@@ -710,4 +710,22 @@ func TestCompressPolicy_BalanceOffTemplateAndReadLatencyFrameLimits(t *testing.T
 	if got := dbRL.valueLogBlockRawLimit(nil, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got != 16<<10 {
 		t.Fatalf("valueLogBlockRawLimit(BalanceReadLatency) = %d, want 16384", got)
 	}
+	// BalanceReadLatency overrides legacy GoalStorageDense.
+	dbOverrideRL := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalStorageDense,
+		valueLogBalanceProfile:  compresspolicy.BalanceReadLatency,
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	if tb, mk := dbOverrideRL.compressionGoalFrameLimits(nil); tb != 16<<10 || mk != 8 {
+		t.Fatalf("compressionGoalFrameLimits(GoalStorageDense+BalanceReadLatency) = (%d, %d), want (16384, 8)", tb, mk)
+	}
+	// Dense BalanceProfile overrides legacy GoalReadLatency (no read-latency clamp).
+	dbOverrideDense := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalReadLatency,
+		valueLogBalanceProfile:  compresspolicy.BalanceBestCompressionBoundedSlow,
+		valueLogBlockCodec:      valuelog.BlockCodecZSTD,
+	}
+	if tb, mk := dbOverrideDense.compressionGoalFrameLimits(nil); tb != 0 || mk != 0 {
+		t.Fatalf("compressionGoalFrameLimits(GoalReadLatency+BalanceBestCompression) = (%d, %d), want (0, 0)", tb, mk)
+	}
 }

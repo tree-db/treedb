@@ -3255,14 +3255,26 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 	return db.clampLiveLeafLogFrameK(l, k)
 }
 
+func (db *DB) isReadLatencyPolicy() bool {
+	if db == nil {
+		return false
+	}
+	if db.valueLogCompressionGoal == compresspolicy.GoalOff || db.valueLogBalanceProfile == compresspolicy.BalanceOff ||
+		(db.valueLogCompressionGoal == compresspolicy.GoalAuto && vlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff) {
+		return false
+	}
+	if db.valueLogBalanceProfile != compresspolicy.BalanceAuto && db.valueLogBalanceProfile.Valid() {
+		return db.valueLogBalanceProfile == compresspolicy.BalanceReadLatency
+	}
+	return db.valueLogCompressionGoal == compresspolicy.GoalReadLatency
+}
+
 func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFrameK int) {
 	if db == nil {
 		return 0, 0
 	}
 	isLeaf := db.isLeafLogAppendLane(l)
-	readLatency := db.valueLogCompressionGoal == compresspolicy.GoalReadLatency ||
-		(db.valueLogCompressionGoal == compresspolicy.GoalAuto && db.valueLogBalanceProfile == compresspolicy.BalanceReadLatency)
-	if !readLatency && !isLeaf {
+	if !db.isReadLatencyPolicy() && !isLeaf {
 		return 0, 0
 	}
 	tier := compresspolicy.TierGen0HotValue
@@ -3284,9 +3296,7 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	if db == nil || (writeMode != vlogWriteBlock && !isDict) {
 		return 0
 	}
-	readLatency := db.valueLogCompressionGoal == compresspolicy.GoalReadLatency ||
-		(db.valueLogCompressionGoal == compresspolicy.GoalAuto && db.valueLogBalanceProfile == compresspolicy.BalanceReadLatency)
-	if readLatency || db.isLeafLogAppendLane(l) {
+	if db.isReadLatencyPolicy() || db.isLeafLogAppendLane(l) {
 		if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
 			return targetBytes
 		}

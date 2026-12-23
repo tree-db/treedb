@@ -19,6 +19,7 @@ type nonCOWLeafMaintStubBackend struct {
 	packCalls     int
 	gcCalls       int
 	debtCalls     int
+	countCalls    int
 	hasCandCalls  int
 	debtGens      int
 	debtBytes     int64
@@ -28,6 +29,7 @@ type nonCOWLeafMaintStubBackend struct {
 	packErr       error
 	gcResp        backenddb.LeafGenerationGCStats
 	gcErr         error
+	onGC          func()
 	lastPackOpts  backenddb.LeafGenerationPackFromPlanOptions
 	lastGCDead    time.Duration
 	lastHasGCDead bool
@@ -39,6 +41,13 @@ func (b *nonCOWLeafMaintStubBackend) LeafGenerationSealedDebt() (int, int64) {
 	defer b.mu.Unlock()
 	b.debtCalls++
 	return b.debtGens, b.debtBytes
+}
+
+func (b *nonCOWLeafMaintStubBackend) LeafGenerationSealedCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.countCalls++
+	return b.debtGens
 }
 
 func (b *nonCOWLeafMaintStubBackend) LeafGenerationHasGCCandidates() (bool, bool, uint64, uint64, uint64, uint64) {
@@ -59,7 +68,6 @@ func (b *nonCOWLeafMaintStubBackend) LeafGenerationPackRunOnce(_ context.Context
 
 func (b *nonCOWLeafMaintStubBackend) LeafGenerationGC(ctx context.Context, _ backenddb.LeafGenerationGCOptions) (backenddb.LeafGenerationGCStats, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.gcCalls++
 	if dl, ok := ctx.Deadline(); ok {
 		b.lastGCDead = time.Until(dl)
@@ -67,7 +75,13 @@ func (b *nonCOWLeafMaintStubBackend) LeafGenerationGC(ctx context.Context, _ bac
 	} else {
 		b.lastHasGCDead = false
 	}
-	return b.gcResp, b.gcErr
+	onGC := b.onGC
+	resp, err := b.gcResp, b.gcErr
+	b.mu.Unlock()
+	if onGC != nil {
+		onGC()
+	}
+	return resp, err
 }
 
 func openNonCOWLeafMaintTestDB(t *testing.T, disableWAL bool) (*DB, *nonCOWLeafMaintStubBackend) {
@@ -767,5 +781,105 @@ func TestNonCOWLeafMaintenance_RecoverableRootSetStaleIsSoft(t *testing.T) {
 	}
 	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
 		t.Fatalf("expected mixed stale+hard error to record hard GC backoff: streak=%d", st.gcTimeoutStreak.Load())
+	}
+}
+
+func TestNonCOWLeafMaintenance_PackTimeoutShiftResetsOnGCFailureAndSplitsReconcileErr(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	// Case 1: pack + reconcile succeed, follow-up GC fails -> pack timeoutShift,
+	// streak, and backoff reset while GC records its own backoff.
+	gcErr := errors.New("gc boom")
+	stub.mu.Lock()
+	stub.packErr = nil
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{Ran: true}
+	stub.gcErr = gcErr
+	stub.onGC = nil
+	stub.mu.Unlock()
+	st.timeoutShift.Store(2)
+	st.packTimeoutStreak.Store(2)
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+
+	attempted, err := db.runNonCOWLeafPackSliceLocked(time.Now(), st)
+	if !attempted || !errors.Is(err, gcErr) {
+		t.Fatalf("case 1 attempted=%v err=%v want true/gcErr", attempted, err)
+	}
+	if st.timeoutShift.Load() != 0 || st.packTimeoutStreak.Load() != 0 || st.packBackoffUntilNS.Load() != 0 {
+		t.Fatalf("expected pack timeoutShift/streak/backoff reset on pack+reconcile success despite GC failure: shift=%d streak=%d backoff=%d",
+			st.timeoutShift.Load(), st.packTimeoutStreak.Load(), st.packBackoffUntilNS.Load())
+	}
+	if st.lastPackErrored.Load() {
+		t.Fatal("follow-up GC error must not mark lastPackErrored=true")
+	}
+	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected follow-up GC error recorded independently: streak=%d", st.gcTimeoutStreak.Load())
+	}
+
+	// Case 2: simultaneous follow-up GC error + reconcile error -> both errors
+	// preserved and each subsystem records its own failure once (no double-count,
+	// pack timeoutShift NOT reset).
+	reconcileErr := errors.New("reconcile boom")
+	stub.mu.Lock()
+	stub.packErr = nil
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{Ran: true}
+	stub.gcErr = gcErr
+	stub.onGC = func() {
+		db.recordRetiredVlogReconcileError(reconcileErr)
+	}
+	stub.mu.Unlock()
+	st.timeoutShift.Store(2)
+	st.packTimeoutStreak.Store(0)
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	st.gcTimeoutStreak.Store(0)
+	st.gcBackoffUntilNS.Store(0)
+	st.lastGCAttemptNS.Store(0)
+
+	attempted, err = db.runNonCOWLeafPackSliceLocked(time.Now(), st)
+	if !attempted || !errors.Is(err, gcErr) || !errors.Is(err, reconcileErr) {
+		t.Fatalf("case 2 attempted=%v err=%v want both gcErr and reconcileErr", attempted, err)
+	}
+	if st.timeoutShift.Load() != 2 {
+		t.Fatalf("expected timeoutShift preserved on reconcile failure, got %d", st.timeoutShift.Load())
+	}
+	if !st.lastPackErrored.Load() || st.packTimeoutStreak.Load() != 1 || !st.packBackoffActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected reconcile failure to record pack error once: errored=%v streak=%d",
+			st.lastPackErrored.Load(), st.packTimeoutStreak.Load())
+	}
+	if st.gcTimeoutStreak.Load() != 1 || !st.gcBackoffActive(time.Now().Add(5*time.Second)) {
+		t.Fatalf("expected GC failure recorded once without double-count from reconcileErr: streak=%d", st.gcTimeoutStreak.Load())
+	}
+}
+
+func TestNonCOWLeafMaintenance_EmergencyDebtUsesSealedCount(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	st := db.ensureNonCOWLeafMaintenanceState()
+	st.actionableReclaimBytes.Store(0)
+	st.lastEmergencyNegProbeNS.Store(0)
+	stub.mu.Lock()
+	stub.debtGens = nonCOWLeafPackEmergencyDebtGenerations
+	stub.countCalls = 0
+	stub.debtCalls = 0
+	stub.mu.Unlock()
+
+	if !db.nonCOWLeafEmergencyDebtActive(time.Now(), st, false) {
+		t.Fatal("expected emergency debt active from LeafGenerationSealedCount")
+	}
+	stub.mu.Lock()
+	countCalls, debtCalls := stub.countCalls, stub.debtCalls
+	stub.mu.Unlock()
+	if countCalls != 1 || debtCalls != 0 {
+		t.Fatalf("countCalls=%d debtCalls=%d want 1/0", countCalls, debtCalls)
 	}
 }

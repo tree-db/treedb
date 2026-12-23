@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1463,9 +1464,13 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 		if err != nil {
 			t.Fatalf("open backend: %v", err)
 		}
+		var sawZeroTokenProbe atomic.Bool
 		recorder := &rewriteBudgetRecordingBackend{
 			DB: backend,
 			planFn: func(opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+				if opts.MaxSourceBytes == 0 && opts.MaxCopiedBytes == 0 && opts.AllowSmallRewriteLaneCoalesce {
+					sawZeroTokenProbe.Store(true)
+				}
 				if opts.MaxSourceBytes > 0 && opts.MaxSourceBytes < 1024 {
 					return backenddb.ValueLogRewritePlan{}, nil
 				}
@@ -1488,13 +1493,46 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 		db.valueLogRewriteTriggerBytes = 1 << 40
 		db.valueLogRewriteTriggerRatioPPM = 0
 		db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
-		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().UnixNano())
+		// Pause accrual through the initial wake so the first pass deterministically
+		// exercises startTokens (including the zero-token admission branch).
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
 
 		wakeAt := time.Now().Add(20 * time.Millisecond).UnixNano()
 		db.vlogGenerationRewriteDeadlineStreak.Store(1)
 		db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
 		db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
 		db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+
+		deferDeadline := time.Now().Add(schedulerTestWait(t))
+		for !db.vlogGenerationCoalesceBudgetRefillWakeRunning.Load() {
+			if time.Now().After(deferDeadline) {
+				t.Fatalf("expected refill wake armed on first pass (startTokens=%d): tokens=%d pending=%v sawZeroProbe=%v",
+					startTokens, db.vlogGenerationRewriteBudgetTokensBytes.Load(),
+					db.vlogGenerationFollowUpCoalesceRetryPending.Load(),
+					sawZeroTokenProbe.Load())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, calls := recorder.recordedRewrite(); calls != 0 {
+			t.Fatalf("expected 0 rewrites before refill (startTokens=%d), got=%d", startTokens, calls)
+		}
+		if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+			t.Fatalf("expected coalesce retry pending during budget deferral (startTokens=%d)", startTokens)
+		}
+		if startTokens == 0 {
+			if got := db.vlogGenerationRewriteBudgetTokensBytes.Load(); got != 0 {
+				t.Fatalf("expected accrual paused at 0 tokens on first pass, got=%d", got)
+			}
+			if !sawZeroTokenProbe.Load() {
+				t.Fatal("expected empty_bucket case to exercise zero-token unbounded coalesce probe")
+			}
+		}
+		if db.vlogGenerationCheckpointKickPending.Load() {
+			t.Fatal("budget deferral must not hand off via checkpoint kick")
+		}
+
+		// Allow accrual so the armed refill wake refills and executes.
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(-2 * time.Second).UnixNano())
 
 		deadline := time.Now().Add(schedulerTestWait(t))
 		for {
@@ -1522,7 +1560,8 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 	t.Run("empty_bucket", func(t *testing.T) {
 		runRefillCase(t, 0)
 	})
-	t.Run("pair_exceeds_bucket_capacity_terminal", func(t *testing.T) {
+	runOversizedTerminalCase := func(t *testing.T, startTokens int64) {
+		t.Helper()
 		dir := t.TempDir()
 		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
 		if err != nil {
@@ -1549,8 +1588,8 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 		db.valueLogGenerationWarmTarget = 0
 		db.valueLogGenerationColdTarget = 0
 		db.valueLogRewriteTriggerRatioPPM = 0
-		db.vlogGenerationRewriteBudgetTokensBytes.Store(256)
-		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().UnixNano())
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
 
 		wakeAt := time.Now().Add(20 * time.Millisecond).UnixNano()
 		db.vlogGenerationRewriteDeadlineStreak.Store(1)
@@ -1561,7 +1600,7 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 		deadline := time.Now().Add(schedulerTestWait(t))
 		for db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
 			if time.Now().After(deadline) {
-				t.Fatal("expected oversized pair exceeding bucket capacity to clear retry pending terminally")
+				t.Fatalf("expected oversized pair exceeding bucket capacity (startTokens=%d) to clear retry pending terminally", startTokens)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -1570,6 +1609,296 @@ func TestVlogGenerationRewriteDeadline_CoalesceWakeRearmsForBudgetRefill(t *test
 		}
 		if _, calls := recorder.recordedRewrite(); calls != 0 {
 			t.Fatalf("expected 0 rewrites for oversized pair, got=%d", calls)
+		}
+	}
+	t.Run("pair_exceeds_bucket_capacity_terminal", func(t *testing.T) {
+		runOversizedTerminalCase(t, 256)
+	})
+	t.Run("empty_bucket_pair_exceeds_bucket_capacity_terminal", func(t *testing.T) {
+		runOversizedTerminalCase(t, 0)
+	})
+	t.Run("empty_bucket_transient_probe_error_preserves_retry", func(t *testing.T) {
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		recorder := &rewriteBudgetRecordingBackend{
+			DB: backend,
+			planFn: func(backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+				return backenddb.ValueLogRewritePlan{}, errors.New("transient planner failure")
+			},
+		}
+		spy := followUpCoalesceAlwaysHasCandidatesBackend{rewriteBudgetRecordingBackend: recorder}
+		db, cleanup := openRewriteQueueTestDB(t, dir, spy)
+		t.Cleanup(cleanup)
+		forceVlogMaintenanceIdle(db)
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(0)
+		db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+		outcome := vlogGenerationFollowUpCoalesceNone
+		var needed int64
+		if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{
+			bypassQuiet:         true,
+			skipCheckpoint:      true,
+			coalesceOutcome:     &outcome,
+			coalesceNeededBytes: &needed,
+		}, 0, 0, 0, nil); err != nil {
+			t.Fatalf("unexpected error on empty-bucket transient probe: %v", err)
+		}
+		if outcome != vlogGenerationFollowUpCoalesceNone {
+			t.Fatalf("outcome=%v want None", outcome)
+		}
+		if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+			t.Fatal("expected transient probe error on empty bucket to preserve retry pending")
+		}
+	})
+}
+
+func TestVlogGenerationRewriteDeadline_CoalesceQueueBudgetDeferralRearmsWake(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
+	prepareDirectSchedulerTest(t)
+
+	runQueueRefillCase := func(t *testing.T, seedQueue bool, startTokens int64, automatic bool) {
+		t.Helper()
+		id1, err := valuelog.EncodeFileID(1, 181)
+		if err != nil {
+			t.Fatalf("encode id1: %v", err)
+		}
+		id2, err := valuelog.EncodeFileID(1, 182)
+		if err != nil {
+			t.Fatalf("encode id2: %v", err)
+		}
+		segs := []backenddb.ValueLogRewritePlanSegment{
+			{FileID: id1, BytesTotal: 512, BytesLive: 512, CoalesceOnly: true},
+			{FileID: id2, BytesTotal: 512, BytesLive: 512, CoalesceOnly: true},
+		}
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		recorder := &rewriteBudgetRecordingBackend{
+			DB: backend,
+			planResponse: backenddb.ValueLogRewritePlan{
+				SourceFileIDs:     []uint32{id1, id2},
+				SelectedSegments:  segs,
+				SelectedBytesLive: 1024,
+			},
+			rewriteResponse: backenddb.ValueLogRewriteStats{RecordsCopied: 2},
+		}
+		db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+		t.Cleanup(cleanup)
+		forceVlogMaintenanceIdle(db)
+		db.valueLogRewriteMinSegmentAge = 0
+		if seedQueue {
+			if err := db.setVlogGenerationRewriteLedger(segs); err != nil {
+				t.Fatalf("seed ledger: %v", err)
+			}
+		} else {
+			if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+				t.Fatalf("clear queue: %v", err)
+			}
+		}
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+		db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+
+		opts := vlogGenerationMaintenanceOptions{
+			bypassQuiet:           true,
+			skipRetainedPruneWait: true,
+			skipCheckpoint:        true,
+			automatic:             automatic,
+		}
+		if seedQueue {
+			opts.rewriteDebtDrain = true
+			opts.debugSource = "rewrite_queue_pending"
+		}
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, opts)
+
+		if _, calls := recorder.recordedRewrite(); calls != 0 {
+			t.Fatalf("expected rewrite deferred before refill, got=%d", calls)
+		}
+		if ledger, err := db.currentVlogGenerationRewriteLedger(); err != nil || len(ledger) != 2 {
+			t.Fatalf("expected coalesce ledger preserved on deferral, len=%d err=%v", len(ledger), err)
+		}
+		if !db.vlogGenerationRewriteQueueBudgetRefillWakeRunning.Load() {
+			t.Fatal("expected delayed rewrite-queue refill wake armed on budget deferral")
+		}
+		if automatic && !db.vlogGenerationRewriteQueueBudgetRefillWakeAutomatic.Load() {
+			t.Fatal("expected delayed rewrite-queue refill wake to preserve automatic mode")
+		}
+		if seedQueue && startTokens == 0 && db.vlogGenerationRewriteQueuedDebtSkipBudgetEmpty.Load() == 0 {
+			t.Fatal("expected empty-bucket queue exit counter incremented")
+		}
+
+		// Allow accrual so the armed wake refills and drains the queued pair.
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(-2 * time.Second).UnixNano())
+		deadline := time.Now().Add(schedulerTestWait(t))
+		for {
+			if _, calls := recorder.recordedRewrite(); calls >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				_, calls := recorder.recordedRewrite()
+				t.Fatalf("rewrite-queue refill wake did not execute: calls=%d tokens=%d wakeRunning=%v",
+					calls, db.vlogGenerationRewriteBudgetTokensBytes.Load(),
+					db.vlogGenerationRewriteQueueBudgetRefillWakeRunning.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	t.Run("persisted_pair_rearms_wake_preserving_automatic", func(t *testing.T) {
+		runQueueRefillCase(t, true, 256, true)
+	})
+	t.Run("planned_pair_rearms_wake_preserving_automatic", func(t *testing.T) {
+		runQueueRefillCase(t, false, 256, true)
+	})
+	t.Run("empty_bucket_queue_exit_rearms_wake", func(t *testing.T) {
+		runQueueRefillCase(t, true, 0, true)
+	})
+}
+
+func TestVlogGenerationRewriteDeadline_CoalesceGuardsFilterBeforeSelection(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
+	prepareDirectSchedulerTest(t)
+
+	idA, err := valuelog.EncodeFileID(1, 191)
+	if err != nil {
+		t.Fatalf("encode idA: %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(1, 192)
+	if err != nil {
+		t.Fatalf("encode idB: %v", err)
+	}
+	idC, err := valuelog.EncodeFileID(1, 193)
+	if err != nil {
+		t.Fatalf("encode idC: %v", err)
+	}
+	idD, err := valuelog.EncodeFileID(1, 194)
+	if err != nil {
+		t.Fatalf("encode idD: %v", err)
+	}
+	protPathA := valuelog.SegmentPath("", idA)
+	segs := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100, BytesLive: 100, CoalesceOnly: true},
+		{FileID: idB, BytesTotal: 100, BytesLive: 100, CoalesceOnly: true},
+		{FileID: idC, BytesTotal: 200, BytesLive: 200, CoalesceOnly: true},
+		{FileID: idD, BytesTotal: 200, BytesLive: 200, CoalesceOnly: true},
+	}
+
+	t.Run("budget_deferral_skips_protected_pair", func(t *testing.T) {
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		recorder := &rewriteBudgetRecordingBackend{DB: backend}
+		db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+		t.Cleanup(cleanup)
+		forceVlogMaintenanceIdle(db)
+		db.valueLogRewriteMinSegmentAge = 0
+		db.valueLogRetain[protPathA] = struct{}{}
+		if err := db.setVlogGenerationRewriteLedger(segs); err != nil {
+			t.Fatalf("seed ledger: %v", err)
+		}
+		needed, deferred := db.vlogGenerationCoalesceLedgerDeferredForBudget(segs, nil, 2, 150, []string{protPathA}, true, time.Now())
+		if !deferred || needed != 300 {
+			t.Fatalf("deferred=(%d,%v) want (300,true) for unguarded pair [B,C]", needed, deferred)
+		}
+
+		// With budget=150, maintenance must preserve the ledger and arm a refill wake
+		// instead of dropping the whole ledger because protected A was smallest.
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(150)
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+			bypassQuiet:           true,
+			skipRetainedPruneWait: true,
+			skipCheckpoint:        true,
+			rewriteDebtDrain:      true,
+			debugSource:           "rewrite_queue_pending",
+		})
+		if _, calls := recorder.recordedRewrite(); calls != 0 {
+			t.Fatalf("expected 0 rewrites at budget=150, got=%d", calls)
+		}
+		if ledger, err := db.currentVlogGenerationRewriteLedger(); err != nil || len(ledger) != 4 {
+			t.Fatalf("expected ledger preserved when unguarded pair [B,C] is budget-deferred, len=%d err=%v", len(ledger), err)
+		}
+		if !db.vlogGenerationRewriteQueueBudgetRefillWakeRunning.Load() {
+			t.Fatal("expected refill wake armed for unguarded pair [B,C]")
+		}
+	})
+
+	t.Run("current_budget_selection_runs_eligible_pair", func(t *testing.T) {
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		recorder := &rewriteBudgetRecordingBackend{
+			DB:              backend,
+			rewriteResponse: backenddb.ValueLogRewriteStats{RecordsCopied: 2},
+		}
+		db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+		t.Cleanup(cleanup)
+		forceVlogMaintenanceIdle(db)
+		db.valueLogRewriteMinSegmentAge = 0
+		db.valueLogRetain[protPathA] = struct{}{}
+		if err := db.setVlogGenerationRewriteLedger(segs); err != nil {
+			t.Fatalf("seed ledger: %v", err)
+		}
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(400)
+		db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+			bypassQuiet:           true,
+			skipRetainedPruneWait: true,
+			skipCheckpoint:        true,
+			rewriteDebtDrain:      true,
+			debugSource:           "rewrite_queue_pending",
+		})
+		rewrites := recorder.recordedRewrites()
+		if len(rewrites) != 1 {
+			t.Fatalf("expected eligible unguarded pair [B,C] executed, got %d rewrites", len(rewrites))
+		}
+		got := rewrites[0].SourceFileIDs
+		if len(got) != 2 || (got[0] != idB && got[1] != idB) || (got[0] != idC && got[1] != idC) {
+			t.Fatalf("executed IDs=%v want [%d %d]", got, idB, idC)
+		}
+	})
+
+	t.Run("reserved_lane_peer_does_not_displace_eligible_pair", func(t *testing.T) {
+		idReserved, err := valuelog.EncodeFileID(0, 195)
+		if err != nil {
+			t.Fatalf("encode idReserved: %v", err)
+		}
+		reservedSegs := []backenddb.ValueLogRewritePlanSegment{
+			{FileID: idReserved, BytesTotal: 100, BytesLive: 100, CoalesceOnly: true},
+			{FileID: idB, BytesTotal: 100, BytesLive: 100, CoalesceOnly: true},
+			{FileID: idC, BytesTotal: 200, BytesLive: 200, CoalesceOnly: true},
+			{FileID: idD, BytesTotal: 200, BytesLive: 200, CoalesceOnly: true},
+		}
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		recorder := &rewriteBudgetRecordingBackend{DB: backend}
+		db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+		t.Cleanup(cleanup)
+		forceVlogMaintenanceIdle(db)
+		db.valueLogRewriteMinSegmentAge = 0
+		if err := db.setVlogGenerationRewriteLedger(reservedSegs); err != nil {
+			t.Fatalf("seed ledger: %v", err)
+		}
+		needed, deferred := db.vlogGenerationCoalesceLedgerDeferredForBudget(reservedSegs, nil, 2, 150, nil, true, time.Now())
+		if !deferred || needed != 300 {
+			t.Fatalf("reserved-lane deferred=(%d,%v) want (300,true) for unguarded pair [B,C]", needed, deferred)
 		}
 	})
 }

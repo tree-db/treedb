@@ -24,6 +24,11 @@ func (b *noCandidatesPackBackend) LeafGenerationSealedDebt() (int, int64) {
 	return b.privateCOWPackHeldBackend.LeafGenerationSealedDebt()
 }
 
+func (b *noCandidatesPackBackend) LeafGenerationSealedCount() int {
+	b.debtCalls++
+	return b.privateCOWPackHeldBackend.LeafGenerationSealedCount()
+}
+
 func (b *noCandidatesPackBackend) LeafGenerationPackRunOnceForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
 	b.packCalls++
 	if b.packErr != nil {

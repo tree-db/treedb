@@ -1867,6 +1867,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if joinRes != nil {
 		rowIndices = make([]int, 0, len(ids))
 	}
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1882,8 +1888,14 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
 		}
+		if format == collections.DocumentFormatTemplateV1 && col != nil && mat == nil {
+			mat, err = col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMat(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat)
 		if err != nil {
 			return nil, err
 		}
@@ -2344,35 +2356,67 @@ func execInsertInTx(
 		if err != nil {
 			return 0, err
 		}
-		// Pre-validate all IDs before staging any row so a mid-statement
-		// duplicate or existing-key failure leaves zero partial writes staged.
-		if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
-			return 0, err
-		}
-		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
-			for _, rv := range rowValues {
-				if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rv); err != nil {
-					return 0, err
-				}
+		hasChecks := len(meta.Options.RowSchema.CheckConstraints) > 0
+		hasFKs := conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0
+		setAllStagedJSON := func() {
+			if format != collections.DocumentFormatTemplateV1 || len(rawJSONs) == 0 {
+				return
 			}
-		}
-		var inserted int64
-		runInsert := func() error {
 			for i := range ids {
-				if err := ctx.Err(); err != nil {
-					rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
-					return err
-				}
-				if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-					rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
-					return err
-				}
-				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+				if i < len(rawJSONs) {
 					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
 				}
-				inserted++
 			}
-			if conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
+		}
+		if !hasChecks && !hasFKs {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err := tx.InsertBatch(stmt.Table, ids, docs); err != nil {
+				return 0, err
+			}
+			setAllStagedJSON()
+			return int64(len(ids)), nil
+		}
+		if !hasFKs {
+			// Without FKs, precheck PKs before CHECKs to preserve
+			// PK-before-CHECK error precedence without taking a statement
+			// savepoint (which clones st.writes/st.rebases/stagedTemplateJSON)
+			// or leaving delete tombstones in st.writes on constraint failure.
+			if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
+				return 0, err
+			}
+			if hasChecks {
+				for _, rv := range rowValues {
+					if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rv); err != nil {
+						return 0, err
+					}
+				}
+			}
+			if err := tx.InsertBatch(stmt.Table, ids, docs); err != nil {
+				return 0, err
+			}
+			setAllStagedJSON()
+			return int64(len(ids)), nil
+		}
+		runInsert := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Stage via InsertBatch first so duplicate/existing-PK checks run
+			// atomically before CHECK/FK validation (PK-before-CHECK precedence).
+			if err := tx.InsertBatch(stmt.Table, ids, docs); err != nil {
+				return err
+			}
+			setAllStagedJSON()
+			if hasChecks {
+				for _, rv := range rowValues {
+					if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rv); err != nil {
+						return err
+					}
+				}
+			}
+			if hasFKs {
 				for _, rv := range rowValues {
 					tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rv)
 					if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, tuple); err != nil {
@@ -2382,14 +2426,10 @@ func execInsertInTx(
 			}
 			return nil
 		}
-		if conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
-			if err := conn.withStmtSavepoint(runInsert); err != nil {
-				return 0, err
-			}
-		} else if err := runInsert(); err != nil {
+		if err := conn.withStmtSavepoint(runInsert); err != nil {
 			return 0, err
 		}
-		return inserted, nil
+		return int64(len(ids)), nil
 	}
 
 	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
@@ -2419,26 +2459,20 @@ func execInsertInTx(
 			ids[i] = []byte(bson.NewObjectID().Hex())
 		}
 	}
-	if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-
-	var inserted int64
-	for i := range ids {
-		if err := ctx.Err(); err != nil {
-			rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
-			return 0, err
-		}
-		if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-			rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
-			return 0, err
-		}
-		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
-			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
-		}
-		inserted++
+	if err := tx.InsertBatch(stmt.Table, ids, docs); err != nil {
+		return 0, err
 	}
-	return inserted, nil
+	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
+		for i := range ids {
+			if i < len(rawJSONs) {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
+			}
+		}
+	}
+	return int64(len(ids)), nil
 }
 
 func precheckTxInsertIDs(ctx context.Context, tx *collections.Transaction, table string, ids [][]byte) error {
@@ -2929,6 +2963,12 @@ func execUpdateInTx(
 		changed     bool
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -2944,8 +2984,14 @@ func execUpdateInTx(
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
 		}
+		if format == collections.DocumentFormatTemplateV1 && col != nil && mat == nil {
+			mat, err = col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return 0, err
+			}
+		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMat(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat)
 		if err != nil {
 			return 0, err
 		}
@@ -3134,6 +3180,18 @@ func patchDocBytesForTx(
 	hasStagedRawJSON bool,
 	ops []compiledUpdateOp,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesForTxWithMat(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, nil)
+}
+
+func patchDocBytesForTxWithMat(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+) ([]byte, []byte, bool, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
 		b, chg, err := patchBSONDocument(current, ops)
@@ -3166,11 +3224,13 @@ func patchDocBytesForTx(
 		if err != nil {
 			return nil, nil, false, err
 		}
-		mat, err := col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, nil, false, err
+		if mat == nil {
+			mat, err = col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			defer func() { _ = mat.Close() }()
 		}
-		defer func() { _ = mat.Close() }()
 		reencoded, changed, err := mat.PatchTemplateV1Document(current, patches)
 		if err != nil || !changed {
 			return nil, nil, false, err
@@ -4930,91 +4990,172 @@ func executeSelectInTx(
 		}, nil
 	}
 
-	// General scan path via tx.Scan (snapshot + staged RYOW merge).
+	// Point-ID-set fast path: WHERE _id IN (...) or WHERE <pk_col> IN (...)
+	// (O(|IN|) tx.GetInto lookups, zero full-table tx.Scan).
+	var staged []stagedRow
+	var memUsed int64
+	var scanned int64
 	maxScan := math.MaxInt
 	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
 		maxScan = int(opts.MaxScanDocs)
 	}
-
-	var staged []stagedRow
-	var memUsed int64
-	var scanned int64
 	stopAfter := 0
-	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
-		off := plan.Offset
-		if off < 0 {
-			off = 0
-		}
-		stopAfter = off + plan.Limit
-	}
 	stoppedEarly := false
-	visit := func(rec collections.DocumentRecord) (bool, error) {
-		scanned++
-		if scanned&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-		}
-		arena.Reset()
-		row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
-		if err != nil {
-			return false, err
-		}
-		if !matched {
-			return true, nil
-		}
-		rowBytes := int64(len(row.ID)) + 64
-		for _, v := range row.Values {
-			rowBytes += query.ValueApproxBytes(v)
-		}
-		for _, v := range orderVals {
-			rowBytes += query.ValueApproxBytes(v)
-		}
-		memUsed += rowBytes
-		if maxMem > 0 && memUsed > maxMem {
-			return false, query.ErrMemoryLimitExceeded
-		}
-		staged = append(staged, stagedRow{row: row, orderVals: orderVals})
-		if stopAfter > 0 && len(staged) >= stopAfter {
-			stoppedEarly = true
-			return false, nil
-		}
-		return true, nil
-	}
+	usedPKInFastPath := false
 	var truncated bool
-	if !sessionEval {
-		truncated, err = tx.Scan(sel.From.Name, maxScan, visit)
+	var pkInBufPtr *[]byte
+	defer func() {
+		if pkInBufPtr != nil {
+			pkPointDocPool.Put(pkInBufPtr)
+		}
+	}()
+
+	if pointIDs, ok, err := extractPointIDSetPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias); err != nil {
+		return nil, nil, err
+	} else if ok {
+		txPKInPointFastPathHits.Add(1)
+		usedPKInFastPath = true
+		if len(pointIDs) == 0 {
+			return cs, &query.QueryResult{Columns: cs.Columns}, nil
+		}
+		if lockMode == collections.RowLockModeNone && !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
+			off := plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			if off > math.MaxInt-plan.Limit {
+				stopAfter = math.MaxInt
+			} else {
+				stopAfter = off + plan.Limit
+			}
+		}
+		stagedCap := len(pointIDs)
+		if stopAfter > 0 && stopAfter < stagedCap {
+			stagedCap = stopAfter
+		}
+		pkInBufPtr = pkPointDocPool.Get().(*[]byte)
+		staged = make([]stagedRow, 0, stagedCap)
+		for i, id := range pointIDs {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+			rawDoc, found, err := tx.GetInto(sel.From.Name, id, (*pkInBufPtr)[:0])
+			if cap(rawDoc) <= 1<<20 {
+				*pkInBufPtr = rawDoc[:0]
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			if !found {
+				continue
+			}
+			scanned++
+			if opts.MaxScanDocs > 0 && scanned > opts.MaxScanDocs {
+				return nil, nil, query.ErrScanLimitExceeded
+			}
+			arena.Reset()
+			row, orderVals, matched, err := evalDoc(id, rawDoc)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !matched {
+				continue
+			}
+			rowBytes := int64(len(row.ID)) + 64
+			for _, v := range row.Values {
+				rowBytes += query.ValueApproxBytes(v)
+			}
+			for _, v := range orderVals {
+				rowBytes += query.ValueApproxBytes(v)
+			}
+			memUsed += rowBytes
+			if maxMem > 0 && memUsed > maxMem {
+				return nil, nil, query.ErrMemoryLimitExceeded
+			}
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+			if stopAfter > 0 && len(staged) >= stopAfter {
+				stoppedEarly = true
+				break
+			}
+		}
 	} else {
-		// Catalog reads may reenter tx. Copy borrowed records under Scan,
-		// then evaluate predicates with the mutex released. Charge the
-		// buffered input and the matched output to the same memory limit.
-		var records []collections.DocumentRecord
-		truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
-			if err := ctx.Err(); err != nil {
+		// General scan path via tx.Scan (snapshot + staged RYOW merge).
+		if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
+			off := plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			stopAfter = off + plan.Limit
+		}
+		visit := func(rec collections.DocumentRecord) (bool, error) {
+			scanned++
+			if scanned&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			arena.Reset()
+			row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
+			if err != nil {
 				return false, err
 			}
-			memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+			if !matched {
+				return true, nil
+			}
+			rowBytes := int64(len(row.ID)) + 64
+			for _, v := range row.Values {
+				rowBytes += query.ValueApproxBytes(v)
+			}
+			for _, v := range orderVals {
+				rowBytes += query.ValueApproxBytes(v)
+			}
+			memUsed += rowBytes
 			if maxMem > 0 && memUsed > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
-			records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+			if stopAfter > 0 && len(staged) >= stopAfter {
+				stoppedEarly = true
+				return false, nil
+			}
 			return true, nil
-		})
-		if err == nil {
-			for _, rec := range records {
-				var more bool
-				more, err = visit(rec)
-				if err != nil || !more {
-					break
+		}
+		if !sessionEval {
+			truncated, err = tx.Scan(sel.From.Name, maxScan, visit)
+		} else {
+			// Catalog reads may reenter tx. Copy borrowed records under Scan,
+			// then evaluate predicates with the mutex released. Charge the
+			// buffered input and the matched output to the same memory limit.
+			var records []collections.DocumentRecord
+			truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+				if maxMem > 0 && memUsed > maxMem {
+					return false, query.ErrMemoryLimitExceeded
+				}
+				records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
+				return true, nil
+			})
+			if err == nil {
+				for _, rec := range records {
+					var more bool
+					more, err = visit(rec)
+					if err != nil || !more {
+						break
+					}
 				}
 			}
 		}
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	if truncated && !stoppedEarly && opts.MaxScanDocs > 0 {
-		return nil, nil, query.ErrScanLimitExceeded
+		if err != nil {
+			return nil, nil, err
+		}
+		if truncated && !stoppedEarly && opts.MaxScanDocs > 0 {
+			return nil, nil, query.ErrScanLimitExceeded
+		}
 	}
 
 	applyDistinct := func(rows []stagedRow) []stagedRow {
@@ -5053,6 +5194,104 @@ func executeSelectInTx(
 			}
 			return false
 		})
+	}
+
+	// For unbounded PK IN queries, lock in canonical bytes.Compare ascending
+	// order before ORDER BY so concurrent IN (2, 1) and IN (1, 2) queries
+	// never deadlock, and refresh sibling rows if any lock triggers RC refresh.
+	if usedPKInFastPath && plan.Limit <= 0 && plan.Offset <= 0 {
+		if lockMode != collections.RowLockModeNone {
+			if tx.Isolation() == collections.IsolationReadCommitted {
+				surviving := make([]stagedRow, 0, len(staged))
+				anyRefreshed := false
+				for _, sr := range staged {
+					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
+					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
+					if err != nil {
+						return nil, nil, err
+					}
+					if refreshed {
+						anyRefreshed = true
+					}
+					if !acquired {
+						continue
+					}
+					if refreshed || anyRefreshed {
+						docBytes, exists := refreshedDoc, refreshedExists
+						if !refreshed {
+							var readErr error
+							docBytes, exists, readErr = tx.GetInto(sel.From.Name, sr.row.ID, (*pkInBufPtr)[:0])
+							if cap(docBytes) <= 1<<20 {
+								*pkInBufPtr = docBytes[:0]
+							}
+							if readErr != nil {
+								tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+								return nil, nil, readErr
+							}
+						}
+						if !exists {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							anyRefreshed = true
+							continue
+						}
+						arena.Reset()
+						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
+						if err != nil {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							return nil, nil, err
+						}
+						if !stillMatched {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							anyRefreshed = true
+							continue
+						}
+						rowBytes := int64(len(refreshedRow.ID)) + 64
+						for _, v := range refreshedRow.Values {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						for _, v := range refreshedOrderVals {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						memUsed += rowBytes
+						if maxMem > 0 && memUsed > maxMem {
+							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							return nil, nil, query.ErrMemoryLimitExceeded
+						}
+						sr.row = refreshedRow
+						sr.orderVals = refreshedOrderVals
+						anyRefreshed = true
+					}
+					surviving = append(surviving, sr)
+				}
+				staged = surviving
+			} else {
+				surviving := make([]stagedRow, 0, len(staged))
+				for _, sr := range staged {
+					acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
+					if err != nil {
+						return nil, nil, err
+					}
+					if !acquired {
+						continue
+					}
+					surviving = append(surviving, sr)
+				}
+				staged = surviving
+			}
+		}
+		staged = applyDistinct(staged)
+		applyOrderBy(staged)
+		outRows := make([]query.Row, len(staged))
+		for i, sr := range staged {
+			outRows[i] = sr.row
+		}
+		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
+			return nil, nil, err
+		}
+		return cs, &query.QueryResult{
+			Columns: cs.Columns,
+			Rows:    outRows,
+		}, nil
 	}
 
 	// DISTINCT

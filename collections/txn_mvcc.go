@@ -1281,6 +1281,107 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	return append([]byte(nil), ownedID...), nil
 }
 
+// InsertBatch atomically validates and stages multiple new document inserts in
+// collectionName under a single transaction lock acquisition. If any id is
+// empty, duplicated within the batch, or already exists in the transaction
+// view, InsertBatch returns an error without staging any mutations.
+func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byte) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	if len(ids) != len(documents) {
+		return errors.New("collections: ids and documents length mismatch")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if len(id) == 0 {
+			return errors.New("collections: document id cannot be empty")
+		}
+		key := string(id)
+		if _, dup := seen[key]; dup {
+			return ErrDocumentExists
+		}
+		seen[key] = struct{}{}
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	trackReads := tx.shouldTrackReadsLocked()
+	// Pre-validate every key before mutating st.writes so a duplicate or
+	// existing-key failure leaves zero partial writes staged.
+	for _, id := range ids {
+		key := string(id)
+		if st.writes != nil {
+			if w, ok := st.writes[key]; ok {
+				if w.op == txnOpPut {
+					if trackReads {
+						tx.recordReadLocked(st, id)
+					}
+					return ErrDocumentExists
+				}
+				// Staged delete: absent in transaction view; snapshot baseline
+				// was already captured when the delete was staged.
+				continue
+			}
+		}
+		_, found, err := tx.readFromViewLocked(st, id, nil)
+		if err != nil {
+			return err
+		}
+		if found {
+			if trackReads {
+				tx.recordReadLocked(st, id)
+			}
+			return ErrDocumentExists
+		}
+	}
+	if st.writes == nil {
+		st.writes = make(map[string]txnStagedWrite, len(ids))
+	}
+	captureBaseline := !st.stagedCreated && !st.stagedDropped
+	if captureBaseline && st.snapExisted == nil {
+		st.snapExisted = make(map[string]bool, len(ids))
+		st.snapDocCache = make(map[string][]byte, len(ids))
+		st.snapBaseSeq = make(map[string]uint64, len(ids))
+	}
+	if trackReads && st.reads == nil {
+		st.reads = make(map[string]struct{}, len(ids))
+	}
+	for i, id := range ids {
+		ownedID := append([]byte(nil), id...)
+		key := string(ownedID)
+		if trackReads {
+			st.reads[key] = struct{}{}
+		}
+		if captureBaseline {
+			if _, captured := st.snapExisted[key]; !captured {
+				st.snapExisted[key] = false
+				st.snapBaseSeq[key] = tx.startSeq
+				st.snapDocCache[key] = nil
+			}
+		}
+		tx.stageWriteLocked(st, txnStagedWrite{
+			op:       txnOpPut,
+			changeOp: ChangeOpInsert,
+			docID:    ownedID,
+			document: cloneTxnDocumentBytes(documents[i]),
+		})
+	}
+	return nil
+}
+
 // Replace stages a replacement of an existing document in collectionName.
 // Returns (false, nil) if the document does not exist in the transaction view.
 func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool, error) {

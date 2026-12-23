@@ -789,6 +789,23 @@ func patchDocBytesWithGeneratedCols(
 	hasStagedRawJSON bool,
 	ops []compiledUpdateOp,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesWithGeneratedColsMat(ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, nil)
+}
+
+func patchDocBytesWithGeneratedColsMat(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	tableName string,
+	id []byte,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+) ([]byte, []byte, bool, error) {
 	var (
 		repl        []byte
 		patchedJSON []byte
@@ -802,7 +819,7 @@ func patchDocBytesWithGeneratedCols(
 				return nil, nil, false, err
 			}
 		}
-		repl, patchedJSON, changed, err = patchDocBytesForTx(col, format, current, stagedRawJSON, hasStagedRawJSON, ops)
+		repl, patchedJSON, changed, err = patchDocBytesForTxWithMat(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -834,7 +851,7 @@ func patchDocBytesWithGeneratedCols(
 	if len(genOps) == 0 {
 		return repl, patchedJSON, changed, nil
 	}
-	repl2, patchedJSON2, changed2, err := patchDocBytesForTx(col, format, baseDoc, baseJSON, hasBaseJSON, genOps)
+	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMat(col, format, baseDoc, baseJSON, hasBaseJSON, genOps, mat)
 	if err != nil {
 		return nil, nil, false, err
 	}

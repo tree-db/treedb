@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,10 @@ const defaultDMLChunkSize = 512
 // sqlReadCommittedDeltaRebaseHits counts READ COMMITTED UPDATE statements
 // dispatched onto the commit-time commutative signed-integer delta rebase path.
 var sqlReadCommittedDeltaRebaseHits atomic.Int64
+
+// txPKInPointFastPathHits counts transactional SELECT statements dispatched
+// onto the point-ID-set (WHERE pk/_id IN (...)) lookup fast path.
+var txPKInPointFastPathHits atomic.Int64
 
 // UpdateStats reports DML execution fast-path counters for UPDATE statements.
 type UpdateStats struct {
@@ -1927,6 +1932,102 @@ func extractPointIDPredicateForSchema(
 		}
 	}
 	return append([]byte(nil), v.Bytes...), true, nil
+}
+
+// extractPointIDSetPredicateForSchema recognizes non-negated WHERE _id IN (...)
+// or WHERE <pk_col> IN (...) predicates whose list contains only literal or
+// non-vector parameter expressions. SQL NULL elements and empty non-UUID _id
+// strings are skipped; if no usable IDs remain, an empty non-nil ids slice is
+// returned with ok=true.
+// Matching IDs are sorted and deduplicated in canonical bytes.Compare order.
+func extractPointIDSetPredicateForSchema(
+	where Expr,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	tableName string,
+	tableAlias string,
+) (ids [][]byte, ok bool, err error) {
+	in, ok := where.(*InExpr)
+	if !ok || in.Negated || len(in.List) == 0 {
+		return nil, false, nil
+	}
+	idExpr, ok := in.Child.(*IdentExpr)
+	if !ok {
+		return nil, false, nil
+	}
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	var isPK bool
+	if identMatchesColumn(idExpr, "_id", tableName, tableAlias) {
+		isPK = false
+	} else if hasPK && identMatchesColumn(idExpr, pkCol.Name, tableName, tableAlias) {
+		isPK = true
+	} else {
+		return nil, false, nil
+	}
+	var uuidIDCol bool
+	if !isPK && schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			uuidIDCol = true
+		}
+	}
+	ids = make([][]byte, 0, len(in.List))
+	for _, item := range in.List {
+		switch ve := item.(type) {
+		case *LiteralExpr:
+		case *ParamExpr:
+			if ve.Index >= 0 && ve.Index < len(params) && params[ve.Index].IsVec {
+				return nil, false, nil
+			}
+		default:
+			return nil, false, nil
+		}
+		v, err := evalDMLExpr(item, params)
+		if err != nil {
+			return nil, false, err
+		}
+		if v.Kind == query.KindNull {
+			continue
+		}
+		if isPK {
+			encoded, ok := encodePKQueryValueForSeek(pkCol, v)
+			if !ok {
+				return nil, false, nil
+			}
+			ids = append(ids, encoded)
+			continue
+		}
+		if v.Kind != query.KindString {
+			return nil, false, nil
+		}
+		if uuidIDCol {
+			norm, ok := query.NormalizeUUID(v.AsString())
+			if !ok {
+				return nil, false, &SQLStateError{
+					Code:    sqlStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+				}
+			}
+			ids = append(ids, []byte(norm))
+			continue
+		}
+		if len(v.Bytes) == 0 {
+			continue
+		}
+		ids = append(ids, append([]byte(nil), v.Bytes...))
+	}
+	if len(ids) > 1 {
+		sort.Slice(ids, func(i, j int) bool {
+			return bytes.Compare(ids[i], ids[j]) < 0
+		})
+		out := ids[:1]
+		for _, id := range ids[1:] {
+			if !bytes.Equal(id, out[len(out)-1]) {
+				out = append(out, id)
+			}
+		}
+		ids = out
+	}
+	return ids, true, nil
 }
 
 func resolveMatchingIDs(

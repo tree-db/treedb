@@ -290,7 +290,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		if err != nil {
 			return nil, err
 		}
-		db.leafGenerationManifest = manifest
+		db.setLeafGenerationManifestLocked(manifest)
 	}
 
 	initialState := &DBState{
@@ -665,7 +665,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 		if err != nil {
 			return nil, err
 		}
-		db.leafGenerationManifest = manifest
+		db.setLeafGenerationManifestLocked(manifest)
 	}
 
 	initialState := &DBState{

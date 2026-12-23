@@ -728,6 +728,16 @@ func (db *DB) CompactStorageForPrivateCOW(owner *transactionowner.Owner, ctx con
 	return db.compactStorageWithOwner(ctx, opts, owner, false)
 }
 
+// LeafGenerationSealedCount reports the current count of sealed leaf-log
+// generations in O(1) without locking, cloning the manifest, or scanning
+// segment files.
+func (db *DB) LeafGenerationSealedCount() int {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return 0
+	}
+	return int(db.leafGenerationSealedCount.Load())
+}
+
 // LeafGenerationSealedDebt reports the current count and best-effort byte
 // footprint of sealed leaf-log generations without scanning the index tree.
 func (db *DB) LeafGenerationSealedDebt() (generations int, bytes int64) {
@@ -1164,11 +1174,14 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	compactLeafPackCreatedFileIDs := make(map[uint32]struct{})
 	var compactLeafPackPlanState compactStorageLeafPackPlanState
 	compactLeafPackPlanState.resetFromPlan(stats.LeafGenerationPlan)
+	var lastDetachedLeafStamp compactStorageLeafDetachStamp
 	if opts.Mode != CompactStorageQuick {
 		sealedCurrent := false
 		if err := db.runCompactStoragePhase(ctx, &stats, "seal-current-leaf-generation", func() error {
 			var err error
-			sealedCurrent, err = db.sealCompactStorageCurrentLeafGeneration(compactLeafLog)
+			var detachedStamp compactStorageLeafDetachStamp
+			sealedCurrent, detachedStamp, err = db.sealCompactStorageCurrentLeafGenerationWithStamp(compactLeafLog)
+			lastDetachedLeafStamp = detachedStamp
 			return err
 		}); err != nil {
 			return stats, err
@@ -1259,8 +1272,16 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			return stats, err
 		}
 		if opts.Mode != CompactStorageQuick && compactLeafLog == nil {
-			if _, err := db.detachCompactStorageSealedLeafWriters(); err != nil {
-				return stats, err
+			skipped := db.shouldSkipCompactStorageDetach(lastDetachedLeafStamp)
+			if db.compactStorageBeforeDetachCheck != nil {
+				db.compactStorageBeforeDetachCheck(skipped)
+			}
+			if !skipped {
+				_, detachedStamp, err := db.detachCompactStorageSealedLeafWritersWithStamp()
+				if err != nil {
+					return stats, err
+				}
+				lastDetachedLeafStamp = detachedStamp
 			}
 		}
 	}
@@ -1952,9 +1973,40 @@ func compactStorageHasMaterialStaleValueLogDebt(plan ValueLogRewritePlan) bool {
 	return compactStorageRatioAtLeastPPM(uint64(plan.BytesStale), uint64(plan.BytesTotal), compactStorageMaterialStaleValueLogRatioPPM)
 }
 
-func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWriter) (bool, error) {
+type compactStorageLeafDetachStamp struct {
+	valid                      bool
+	manifestEpoch              uint64
+	leafGenerationStateVersion uint64
+	leafPageLogVersion         uint64
+}
+
+func (db *DB) currentLeafDetachStampLocked() compactStorageLeafDetachStamp {
+	return compactStorageLeafDetachStamp{
+		valid:                      true,
+		manifestEpoch:              db.leafGenerationManifestEpoch.Load(),
+		leafGenerationStateVersion: db.currentLeafGenerationStateVersion(),
+		leafPageLogVersion:         db.leafPageLogVersion,
+	}
+}
+
+func (db *DB) currentLeafDetachStamp() compactStorageLeafDetachStamp {
 	if db == nil {
-		return false, nil
+		return compactStorageLeafDetachStamp{}
+	}
+	db.writeMu.RLock()
+	stamp := db.currentLeafDetachStampLocked()
+	db.writeMu.RUnlock()
+	return stamp
+}
+
+func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWriter) (bool, error) {
+	changedOrDetached, _, err := db.sealCompactStorageCurrentLeafGenerationWithStamp(compactLeafLog)
+	return changedOrDetached, err
+}
+
+func (db *DB) sealCompactStorageCurrentLeafGenerationWithStamp(compactLeafLog *rewriteWriter) (bool, compactStorageLeafDetachStamp, error) {
+	if db == nil {
+		return false, compactStorageLeafDetachStamp{}, nil
 	}
 	var sealedFileIDs []uint32
 	// Sidecar errors may call back into the DB. Report them after releasing
@@ -1971,31 +2023,32 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 	db.mu.Lock()
 	if db.leafGenerationManifest == nil {
 		db.mu.Unlock()
-		return false, nil
+		return false, compactStorageLeafDetachStamp{}, nil
 	}
 	nextManifest := db.leafGenerationManifest.clone()
 	db.mu.Unlock()
 
 	rawFileIDs, changed, err := nextManifest.sealCurrentGeneration(commitSeq)
 	if err != nil {
-		return false, err
+		return false, compactStorageLeafDetachStamp{}, err
 	}
 	detachedAny := false
+	detachedChecked := false
 	if compactLeafLog != nil {
 		if !changed {
-			return false, nil
+			return false, compactStorageLeafDetachStamp{}, nil
 		}
 		if _, currentFileID, ok := compactLeafLog.CurrentValueLogSegment(); ok {
 			if currentRawFileID, ok := rawLeafGenerationFileID(currentFileID); ok {
 				for _, sealedRawFileID := range rawFileIDs {
 					if sealedRawFileID == currentRawFileID {
 						if err := compactLeafLog.rotateLeaf(); err != nil {
-							return false, err
+							return false, compactStorageLeafDetachStamp{}, err
 						}
 						if db.valueLogManager != nil {
 							if rotatedPath, rotatedFileID, ok := compactLeafLog.CurrentValueLogSegment(); ok {
 								if err := db.valueLogManager.RegisterSegment(rotatedPath, rotatedFileID); err != nil {
-									return false, err
+									return false, compactStorageLeafDetachStamp{}, err
 								}
 							}
 						}
@@ -2011,69 +2064,327 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 		// not skip them as active writers.
 		detached, err := db.detachCompactStorageSealedLeafWritersLocked(nextManifest)
 		if err != nil {
-			return false, err
+			return false, compactStorageLeafDetachStamp{}, err
 		}
 		detachedAny = detached
+		detachedChecked = true
 	}
 	if !changed {
-		return detachedAny, nil
+		var detachedStamp compactStorageLeafDetachStamp
+		if detachedChecked {
+			detachedStamp = db.currentLeafDetachStampLocked()
+		}
+		return detachedAny, detachedStamp, nil
 	}
 
 	if err := db.replaceLeafGenerationManifest(nextManifest); err != nil {
-		return false, err
+		return false, compactStorageLeafDetachStamp{}, err
 	}
 	sealedFileIDs = rawFileIDs
 	db.mu.Lock()
-	db.leafGenerationManifest = nextManifest
+	db.setLeafGenerationManifestLocked(nextManifest)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
-		return false, err
+		return false, compactStorageLeafDetachStamp{}, err
 	}
-	return true, nil
+	var detachedStamp compactStorageLeafDetachStamp
+	if detachedChecked {
+		detachedStamp = db.currentLeafDetachStampLocked()
+	}
+	return true, detachedStamp, nil
 }
 
 func (db *DB) detachCompactStorageSealedLeafWriters() (bool, error) {
+	detached, _, err := db.detachCompactStorageSealedLeafWritersWithStamp()
+	return detached, err
+}
+
+func (db *DB) detachCompactStorageSealedLeafWritersWithStamp() (bool, compactStorageLeafDetachStamp, error) {
 	if db == nil {
-		return false, nil
+		return false, compactStorageLeafDetachStamp{}, nil
 	}
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()
 	db.durablePublishMu.Lock()
 	defer db.durablePublishMu.Unlock()
 	if db.leafPageLog == nil {
-		return false, nil
+		return false, compactStorageLeafDetachStamp{}, nil
 	}
-	db.mu.RLock()
-	manifest := db.leafGenerationManifest.clone()
-	db.mu.RUnlock()
-	return db.detachCompactStorageSealedLeafWritersLocked(manifest)
+	detached, err := db.detachCompactStorageSealedLeafWritersLocked(nil)
+	if err != nil {
+		return false, compactStorageLeafDetachStamp{}, err
+	}
+	return detached, db.currentLeafDetachStampLocked(), nil
 }
 
-func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
-	if db == nil || db.leafPageLog == nil || manifest == nil {
-		return false, nil
+func collectAllSealedLeafRawFileIDs(manifest *leafGenerationManifest) map[uint32]struct{} {
+	if manifest == nil {
+		return nil
 	}
-	detachSet := make(map[uint32]struct{})
+	var detachSet map[uint32]struct{}
 	for _, gen := range manifest.Generations {
 		if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
 			continue
 		}
 		for _, rawID := range gen.FileIDs {
-			if rawID != 0 {
-				detachSet[rawID] = struct{}{}
+			if rawID == 0 {
+				continue
 			}
+			if detachSet == nil {
+				detachSet = make(map[uint32]struct{}, len(manifest.Generations))
+			}
+			detachSet[rawID] = struct{}{}
 		}
 	}
-	if len(detachSet) == 0 {
+	return detachSet
+}
+
+func collectActiveSealedLeafRawFileIDs(manifest *leafGenerationManifest, activeRawFileIDs map[uint32]struct{}) map[uint32]struct{} {
+	if manifest == nil || len(activeRawFileIDs) == 0 {
+		return nil
+	}
+	var detachSet map[uint32]struct{}
+	for _, gen := range manifest.Generations {
+		if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
+			continue
+		}
+		for _, rawID := range gen.FileIDs {
+			if rawID == 0 {
+				continue
+			}
+			if _, active := activeRawFileIDs[rawID]; !active {
+				continue
+			}
+			if detachSet == nil {
+				detachSet = make(map[uint32]struct{}, len(activeRawFileIDs))
+			}
+			detachSet[rawID] = struct{}{}
+		}
+	}
+	return detachSet
+}
+
+func (db *DB) shouldSkipCompactStorageDetach(lastDetached compactStorageLeafDetachStamp) bool {
+	return lastDetached.valid && db.currentLeafDetachStamp() == lastDetached
+}
+
+func leafPageLogReportsCurrentSegments(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsCurrentSegments(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		if len(lanes) == 0 {
+			return false
+		}
+		sawLane := false
+		for _, lane := range lanes {
+			if lane == nil {
+				continue
+			}
+			sawLane = true
+			if !leafPageLogReportsCurrentSegments(lane) {
+				return false
+			}
+		}
+		return sawLane
+	}
+	_, ok := log.(LeafPageLogCurrentSegmentProvider)
+	return ok
+}
+
+func leafPageLogReportsCreatedSegments(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsCreatedSegments(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		if len(lanes) == 0 {
+			return false
+		}
+		sawLane := false
+		for _, lane := range lanes {
+			if lane == nil {
+				continue
+			}
+			sawLane = true
+			if !leafPageLogReportsCreatedSegments(lane) {
+				return false
+			}
+		}
+		return sawLane
+	}
+	if _, ok := log.(LeafPageLogCreatedSegmentProvider); ok {
+		return true
+	}
+	_, ok := log.(interface {
+		createdSegmentsSnapshot() ([]rewriteCreatedSegment, error)
+	})
+	return ok
+}
+
+func leafPageLogCanFilterSealedDetach(log LeafPageLog) (reportsCurrent, canFilter bool) {
+	reportsCurrent = leafPageLogReportsCurrentSegments(log)
+	return reportsCurrent, reportsCurrent && leafPageLogReportsCreatedSegments(log)
+}
+
+func (db *DB) leafPageLogCreatedAndCurrentRawFileIDSet(currentRaw map[uint32]struct{}) (map[uint32]struct{}, error) {
+	if db == nil || db.leafPageLog == nil {
+		return currentRaw, nil
+	}
+	created, err := leafPageLogCreatedSegments(db.leafPageLog)
+	if err != nil || len(created) == 0 {
+		return currentRaw, err
+	}
+	var out map[uint32]struct{}
+	for _, seg := range created {
+		rawID, ok := rawLeafGenerationFileID(seg.FileID)
+		if !ok {
+			continue
+		}
+		if _, exists := currentRaw[rawID]; exists {
+			continue
+		}
+		if out == nil {
+			out = make(map[uint32]struct{}, len(currentRaw)+len(created))
+			for id := range currentRaw {
+				out[id] = struct{}{}
+			}
+		}
+		out[rawID] = struct{}{}
+	}
+	if out == nil {
+		return currentRaw, nil
+	}
+	return out, nil
+}
+
+func manifestHasSealedOrRetiringLeafFiles(manifest *leafGenerationManifest) bool {
+	if manifest == nil {
+		return false
+	}
+	for _, gen := range manifest.Generations {
+		if (gen.State == leafGenerationStateSealed || gen.State == leafGenerationStateRetiring) && len(gen.FileIDs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func leafPageLogReportsLegacyCurrentSegment(log LeafPageLog) bool {
+	if log == nil {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		return leafPageLogReportsLegacyCurrentSegment(wrapped.inner)
+	}
+	if group, ok := log.(*leafPageLogLaneGroup); ok {
+		lanes, _ := group.snapshotLanesAndLocks()
+		for _, lane := range lanes {
+			if leafPageLogReportsLegacyCurrentSegment(lane) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := log.(leafPageLogCurrentSegmentProvider)
+	return ok
+}
+
+func (db *DB) demoteDisappearedObservedLeafWriters(before, after, detachSet map[uint32]struct{}) bool {
+	if db == nil || len(before) == 0 || len(detachSet) == 0 {
+		return false
+	}
+	var disappeared map[uint32]struct{}
+	for rawID := range before {
+		if _, targeted := detachSet[rawID]; !targeted {
+			continue
+		}
+		if _, stillActive := after[rawID]; stillActive {
+			continue
+		}
+		if disappeared == nil {
+			disappeared = make(map[uint32]struct{}, len(before))
+		}
+		disappeared[rawID] = struct{}{}
+	}
+	if len(disappeared) == 0 {
+		return false
+	}
+	db.demoteSealedLeafLogCurrentWritable(disappeared, after)
+	return true
+}
+
+func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
+	if db == nil || db.leafPageLog == nil {
 		return false, nil
 	}
-	beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil {
-		return false, err
+	var hasDetachDebt bool
+	if manifest != nil {
+		hasDetachDebt = manifestHasSealedOrRetiringLeafFiles(manifest)
+	} else {
+		db.mu.RLock()
+		hasDetachDebt = manifestHasSealedOrRetiringLeafFiles(db.leafGenerationManifest)
+		db.mu.RUnlock()
 	}
-	for rawID := range detachSet {
-		if _, active := beforeCurrent[rawID]; !active {
-			delete(detachSet, rawID)
+	if !hasDetachDebt {
+		return false, nil
+	}
+	reportsCurrent, canFilter := leafPageLogCanFilterSealedDetach(db.leafPageLog)
+	var legacyBefore map[uint32]struct{}
+	var legacyBeforeOK bool
+	var detachSet map[uint32]struct{}
+	if !canFilter {
+		if !reportsCurrent && leafPageLogReportsLegacyCurrentSegment(db.leafPageLog) {
+			if observed, err := db.currentLeafPageLogRawFileIDSet(); err == nil && len(observed) > 0 {
+				legacyBefore = observed
+				legacyBeforeOK = true
+			}
+		}
+		if manifest != nil {
+			detachSet = collectAllSealedLeafRawFileIDs(manifest)
+		} else {
+			db.mu.RLock()
+			detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+			db.mu.RUnlock()
+		}
+	} else {
+		beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
+		if err != nil {
+			if manifest != nil {
+				detachSet = collectAllSealedLeafRawFileIDs(manifest)
+			} else {
+				db.mu.RLock()
+				detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+				db.mu.RUnlock()
+			}
+		} else {
+			detachCandidates, err := db.leafPageLogCreatedAndCurrentRawFileIDSet(beforeCurrent)
+			if err != nil {
+				// Fall back to all sealed/retiring IDs when the created-segment
+				// inventory fails rather than aborting detachment.
+				if manifest != nil {
+					detachSet = collectAllSealedLeafRawFileIDs(manifest)
+				} else {
+					db.mu.RLock()
+					detachSet = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
+					db.mu.RUnlock()
+				}
+			} else if len(detachCandidates) == 0 {
+				return false, nil
+			} else if manifest != nil {
+				detachSet = collectActiveSealedLeafRawFileIDs(manifest, detachCandidates)
+			} else {
+				db.mu.RLock()
+				detachSet = collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, detachCandidates)
+				db.mu.RUnlock()
+			}
 		}
 	}
 	if len(detachSet) == 0 {
@@ -2081,6 +2392,16 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 	}
 	if err := detachSealedLeafPageLogSegments(db.leafPageLog, detachSet); err != nil {
 		return false, err
+	}
+	if !reportsCurrent {
+		if legacyBeforeOK {
+			if legacyAfter, err := db.currentLeafPageLogRawFileIDSet(); err == nil {
+				return db.demoteDisappearedObservedLeafWriters(legacyBefore, legacyAfter, detachSet), nil
+			}
+		}
+		// Without a complete current-segment snapshot, do not demote writable
+		// flags or report segments detached based on a missing inventory.
+		return false, nil
 	}
 	stillCurrent, err := db.currentLeafPageLogRawFileIDSet()
 	if err != nil {
@@ -4223,6 +4544,56 @@ func (db *DB) demoteSealedLeafLogCurrentWritable(sealedRawFileIDs, stillCurrentR
 			continue
 		}
 		if _, sealed := sealedRawFileIDs[rawID]; sealed {
+			db.valueLogManager.DemoteCurrentWritable(id)
+		}
+	}
+}
+
+// reconcileSealedLeafLogCurrentWritable clears stale current-writable flags in
+// valueLogManager for sealed or retiring leaf-log files that are no longer
+// reported by any active writer (for example after a prior pass detached a
+// segment and was cancelled before demotion completed).
+func (db *DB) reconcileSealedLeafLogCurrentWritable(stillCurrentRawFileIDs map[uint32]struct{}) {
+	if db == nil || db.valueLogManager == nil {
+		return
+	}
+	writableIDs := db.valueLogManager.CurrentWritableFileIDs()
+	if len(writableIDs) == 0 {
+		return
+	}
+	var candidates map[uint32]struct{}
+	for _, id := range writableIDs {
+		lane, _ := valuelog.DecodeFileID(id)
+		if lane != valuelog.ReservedLeafLogLaneID {
+			continue
+		}
+		rawID := page.ValueLogSegmentID(id)
+		if rawID == 0 {
+			continue
+		}
+		if _, current := stillCurrentRawFileIDs[rawID]; current {
+			continue
+		}
+		if candidates == nil {
+			candidates = make(map[uint32]struct{}, len(writableIDs))
+		}
+		candidates[rawID] = struct{}{}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	db.mu.RLock()
+	sealedCandidates := collectActiveSealedLeafRawFileIDs(db.leafGenerationManifest, candidates)
+	db.mu.RUnlock()
+	if len(sealedCandidates) == 0 {
+		return
+	}
+	for _, id := range writableIDs {
+		lane, _ := valuelog.DecodeFileID(id)
+		if lane != valuelog.ReservedLeafLogLaneID {
+			continue
+		}
+		if _, sealed := sealedCandidates[page.ValueLogSegmentID(id)]; sealed {
 			db.valueLogManager.DemoteCurrentWritable(id)
 		}
 	}

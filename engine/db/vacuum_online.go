@@ -2557,7 +2557,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		leafGenerationView := oldState.LeafGenerations
 		if leafGenerationChanged {
 			leafGenerationView = stagedLeafGenerationView
-			db.leafGenerationManifest = stagedLeafGenerationView.sourceManifest
+			db.setLeafGenerationManifestLocked(stagedLeafGenerationView.sourceManifest)
 		}
 		newState := &DBState{
 			primaryRoot:                db.primaryCurrentRootV5(),

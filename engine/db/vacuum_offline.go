@@ -334,7 +334,7 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 		}
 		durableResources = preparedResources
 		d.mu.Lock()
-		d.leafGenerationManifest = persistedManifest
+		d.setLeafGenerationManifestLocked(persistedManifest)
 		d.mu.Unlock()
 	}
 	outputHasLeafLogRefs, err := vacuumOutputHasLeafLogRefs(newPager, reader, userRoot, sysRoot)

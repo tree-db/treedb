@@ -399,15 +399,53 @@ func (s *leafGenerationResumeSession) stats() (entries int, bytes int64) {
 	return entries, bytes
 }
 
+// leafGenerationScanIncompleteError reports bounded slice progress without
+// constructing *fmt.wrapErrors (which the publication source guard tracks as
+// potentially carrying DBState-bearing errors across unrelated fmt.Sprintf
+// error paths).
+type leafGenerationScanIncompleteError struct {
+	saved            int
+	pageBudget       int
+	deadlineExceeded bool
+}
+
+func (e leafGenerationScanIncompleteError) Error() string {
+	if e.deadlineExceeded {
+		return fmt.Sprintf("%s: saved %d subtrees (%v)", ErrLeafGenerationScanIncomplete.Error(), e.saved, context.DeadlineExceeded)
+	}
+	return fmt.Sprintf("%s: saved %d subtrees (page budget %d)", ErrLeafGenerationScanIncomplete.Error(), e.saved, e.pageBudget)
+}
+
+func (e leafGenerationScanIncompleteError) Unwrap() error {
+	if e.deadlineExceeded {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (e leafGenerationScanIncompleteError) Is(target error) bool {
+	return target == ErrLeafGenerationScanIncomplete
+}
+
 func makeLeafGenerationScanBudgetError(saved int, hits uint64, pageBudget int, cause error) error {
 	if errors.Is(cause, context.Canceled) {
 		return cause
 	}
 	if saved > 0 {
-		if cause != nil {
-			return fmt.Errorf("%w: saved %d subtrees (%w)", ErrLeafGenerationScanIncomplete, saved, cause)
+		if errors.Is(cause, context.DeadlineExceeded) {
+			return leafGenerationScanIncompleteError{
+				saved:            saved,
+				pageBudget:       pageBudget,
+				deadlineExceeded: true,
+			}
 		}
-		return fmt.Errorf("%w: saved %d subtrees (page budget %d)", ErrLeafGenerationScanIncomplete, saved, pageBudget)
+		if cause != nil {
+			return fmt.Errorf("%w: saved %d subtrees (%v)", ErrLeafGenerationScanIncomplete, saved, cause)
+		}
+		return leafGenerationScanIncompleteError{
+			saved:      saved,
+			pageBudget: pageBudget,
+		}
 	}
 	if cause != nil {
 		return cause

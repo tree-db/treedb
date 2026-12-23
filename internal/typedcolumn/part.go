@@ -2476,7 +2476,7 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 func isCompactLogicalEncoding(enc Encoding) bool {
 	switch enc {
 	case EncodingPCO, EncodingDeltaVarint, EncodingDoubleDeltaVarint,
-		EncodingDeltaBitpack, EncodingByteSplitFloat32Vector:
+		EncodingDeltaBitpack:
 		return true
 	default:
 		return false

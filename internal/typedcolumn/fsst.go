@@ -251,6 +251,9 @@ func (t *FSSTTable) DecodeIntoBounded(dst, src []byte, maxBytes int) ([]byte, er
 	if len(src) == 0 {
 		return dst, nil
 	}
+	if maxBytes == 0 {
+		return nil, fmt.Errorf("typedcolumn: fsst decoded entry exceeds budget=%d", maxBytes)
+	}
 	// Pre-size conservatively (2x, clamped to maxBytes) and leave 8-byte tail slack.
 	est := len(src) * 2
 	if est > maxBytes {

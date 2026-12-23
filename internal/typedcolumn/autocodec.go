@@ -916,12 +916,7 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 						zOnly = append(zOnly, c)
 					}
 				}
-				if len(zOnly) == 1 {
-					winnerID = zOnly[0].ID
-					winner = CompressionZSTD
-					summary.FallbackReason = ""
-					summary.Counters.SkipReason = "none"
-				} else if len(zOnly) > 1 {
+				if len(zOnly) >= 1 {
 					zRes, zSummary, zErr := competeColumnarWithProfile(intent, role, classSize, dataClass, lim, zOnly)
 					if zErr != nil {
 						for _, s := range fullEncodedZSTD {
@@ -929,7 +924,7 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 						}
 						return CompressionNone, nil, AutoCodecDecision{}, 0, zErr
 					}
-					if columnarCandidateToCompression(zRes.Winner) == CompressionZSTD {
+					if zRes.WinnerIndex >= 0 && columnarCandidateToCompression(zRes.Winner) == CompressionZSTD {
 						winnerID = zRes.Winner
 						winner = CompressionZSTD
 						summary = zSummary

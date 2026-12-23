@@ -632,3 +632,90 @@ func TestColumnPartBuilder_AutoSelectsPCOFSSTAndVectorByteSplit(t *testing.T) {
 		}
 	})
 }
+
+func TestCompeteDictCandidateSubset_EnforcesCeilingsAndRejectsNoWinner(t *testing.T) {
+	speedIntent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalWriteSpeed,
+		Tier: compresspolicy.TierGen0ColumnL0,
+	}
+	const rawLen = 64 << 10
+	// Single-element ZSTD candidate exceeds GoalWriteSpeed@L0 encode ceiling:
+	// must NOT short-circuit and accept it.
+	singleZSTD := []dictCandidateSpec{
+		{rep: dictRepFrontCoded, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: 16 << 10},
+	}
+	if win, ok := competeDictCandidateSubset(rawLen, singleZSTD, []int{0}, speedIntent, compresspolicy.CompetitionLimits{}); ok || win != -1 {
+		t.Fatalf("single ZSTD under GoalWriteSpeed@L0: got (%d, %v), want (-1, false)", win, ok)
+	}
+
+	// Multiple ZSTD candidates all exceeding GoalWriteSpeed@L0 ceilings produce
+	// WinnerIndex < 0 and must return (-1, false) rather than promoting idxMap[0].
+	multiZSTD := []dictCandidateSpec{
+		{rep: dictRepDense, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: 20 << 10},
+		{rep: dictRepFrontCoded, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelBetter, storedLen: 14 << 10},
+	}
+	if win, ok := competeDictCandidateSubset(rawLen, multiZSTD, []int{0, 1}, speedIntent, compresspolicy.CompetitionLimits{}); ok || win != -1 {
+		t.Fatalf("multi ZSTD under GoalWriteSpeed@L0: got (%d, %v), want (-1, false)", win, ok)
+	}
+
+	// In selectDictionaryCandidate with ZSTDExtraSavingsRatio > 0, when ZSTD is
+	// rejected (!okZ) and non-ZSTD passes (okNonZ), return bestNonZ.
+	mixed := []dictCandidateSpec{
+		{rep: dictRepDense, codec: CompressionMinLZ, storedLen: 32 << 10},
+		{rep: dictRepFrontCoded, codec: CompressionZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault, storedLen: 16 << 10},
+	}
+	gotIdx := selectDictionaryCandidate(rawLen, mixed, true, AutoCodecOptions{
+		HasGoal:               true,
+		Goal:                  compresspolicy.GoalWriteSpeed,
+		Tier:                  compresspolicy.TierGen0ColumnL0,
+		ZSTDExtraSavingsRatio: 0.05,
+	})
+	if gotIdx != 0 {
+		t.Fatalf("selectDictionaryCandidate with rejected ZSTD got index %d (%+v), want 0 (MinLZ)", gotIdx, mixed[gotIdx])
+	}
+}
+
+func TestAutoCodec_ZSTDExtraSavingsRatio_SingleCandidateRespectsEncodeCeiling(t *testing.T) {
+	// Build a highly repetitive 64 KiB block where ZSTD compresses far better
+	// than MinLZ so a single ZSTD level clears ProbeFailed checks, while still
+	// exceeding GoalWriteSpeed@L0's encode ceiling.
+	var buf bytes.Buffer
+	for i := 0; buf.Len() < 64<<10; i++ {
+		fmt.Fprintf(&buf, `{"id":%d,"url":"https://api.example.org/v1/items/segment-%03d/detail?env=prod&region=us-west-2"}`+"\n", i, i%128)
+	}
+	raw64k := buf.Bytes()[:64<<10]
+
+	codec, out, dec, err := EncodeAutoBlockWithDecision(nil, raw64k, AutoCodecOptions{
+		HasGoal:               true,
+		Goal:                  compresspolicy.GoalWriteSpeed,
+		Tier:                  compresspolicy.TierGen0ColumnL0,
+		ZSTDExtraSavingsRatio: 0.01,
+	}, compresspolicy.ColumnarBlockRegular)
+	if err != nil {
+		t.Fatalf("EncodeAutoBlockWithDecision: %v", err)
+	}
+	if codec == CompressionZSTD || strings.HasPrefix(dec.ActualCodec, "zstd") {
+		t.Fatalf("ZSTD bypassed GoalWriteSpeed@L0 encode ceiling under ZSTDExtraSavingsRatio: codec=%s decision=%+v", codec, dec)
+	}
+	got, decErr := DecodeAutoBlock(nil, codec, len(raw64k), out, 0)
+	if decErr != nil {
+		t.Fatalf("DecodeAutoBlock: %v", decErr)
+	}
+	if !bytes.Equal(got, raw64k) {
+		t.Fatalf("round-trip mismatch")
+	}
+}
+
+func TestFSSTDecodeIntoBounded_ZeroMaxBytesWithNonEmptySrc(t *testing.T) {
+	var tbl FSSTTable
+	tbl.Count = 1
+	tbl.Lens[0] = 1
+	tbl.Symbols[0][0] = 'a'
+	if _, err := tbl.DecodeIntoBounded(nil, []byte{0}, 0); err == nil {
+		t.Fatal("expected error for maxBytes=0 with non-empty src")
+	}
+	out, err := tbl.DecodeIntoBounded(nil, nil, 0)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("DecodeIntoBounded(nil, nil, 0) = (%v, %v), want (empty, nil)", out, err)
+	}
+}

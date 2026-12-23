@@ -2007,6 +2007,12 @@ func dictionaryCodecRegistry() (*compresspolicy.CodecRegistry, *[3][5]compresspo
 					Name:              "dict_" + repNames[rep] + "_" + baseDesc.Name,
 					OrderRank:         uint16(100 + rep*10 + ci),
 					LegalStreams:      compresspolicy.StreamMaskColumn,
+					// Leave MaxBlockBytes unset (0): obs.RawBytes holds the
+					// shared denseRawLen baseline for ratio scoring, built-in
+					// ZSTD's 1 MiB vlog cap does not apply to typedcolumn
+					// dictionaries, and selectSectionPayloadLevelIntoWithLogicalSize
+					// already enforces per-representation encoder limits
+					// (including minlz.MaxBlockSize) before competition.
 					EncoderStateBytes: baseDesc.EncoderStateBytes,
 					DecoderStateBytes: baseDesc.DecoderStateBytes,
 					SmallBlock:        small,
@@ -2024,9 +2030,12 @@ func dictionaryCodecRegistry() (*compresspolicy.CodecRegistry, *[3][5]compresspo
 	return dictCodecSlots.reg, &dictCodecSlots.ids
 }
 
-func effectiveDictZSTDLevel(useAuto bool, compression Compression, rawLen int, opts ColumnPartImageOptions) compresspolicy.ZSTDLevelHint {
+func effectiveDictZSTDLevel(useAuto bool, compression Compression, winLevel compresspolicy.ZSTDLevelHint, rawLen int, opts ColumnPartImageOptions) compresspolicy.ZSTDLevelHint {
 	if compression != CompressionZSTD {
 		return 0
+	}
+	if winLevel != 0 {
+		return winLevel
 	}
 	if !useAuto {
 		if opts.SectionZSTDLevelSet {
@@ -2054,9 +2063,6 @@ func competeDictCandidateSubset(
 ) (int, bool) {
 	if len(indices) == 0 {
 		return -1, false
-	}
-	if len(indices) == 1 {
-		return indices[0], true
 	}
 	reg, ids := dictionaryCodecRegistry()
 	intent.Registry = reg
@@ -2096,11 +2102,8 @@ func competeDictCandidateSubset(
 	if len(obsList) == 0 {
 		return -1, false
 	}
-	if len(obsList) == 1 {
-		return idxMap[0], true
-	}
 	res, _, err := competeColumnarWithProfile(intent, compresspolicy.SectionRoleFullDictionary, denseRawLen, dataClass, lim, obsList)
-	if err != nil {
+	if err != nil || res.WinnerIndex < 0 {
 		return -1, false
 	}
 	for i, obs := range obsList {
@@ -2108,7 +2111,26 @@ func competeDictCandidateSubset(
 			return idxMap[i], true
 		}
 	}
-	return idxMap[0], true
+	return -1, false
+}
+
+func dictFallbackCandidateIndex(cands []dictCandidateSpec, valid []int) int {
+	for _, i := range valid {
+		if cands[i].rep == dictRepDense && cands[i].codec == CompressionNone {
+			return i
+		}
+	}
+	for _, i := range valid {
+		if cands[i].codec == CompressionNone {
+			return i
+		}
+	}
+	for _, i := range valid {
+		if cands[i].rep == dictRepDense {
+			return i
+		}
+	}
+	return valid[0]
 }
 
 // selectDictionaryCandidate picks the winning dictionary representation among
@@ -2186,13 +2208,20 @@ func selectDictionaryCandidate(
 				}
 				return bestNonZ
 			}
+			if okNonZ {
+				return bestNonZ
+			}
+			if okZ {
+				return bestZ
+			}
+			return dictFallbackCandidateIndex(cands, valid)
 		}
 	}
 
 	if win, ok := competeDictCandidateSubset(denseRawLen, cands, valid, intent, lim); ok {
 		return win
 	}
-	return valid[0]
+	return dictFallbackCandidateIndex(cands, valid)
 }
 
 func shouldUseFrontCodedDictionaryBlock(
@@ -2339,7 +2368,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				rawBlock := rawEnc.bytes()
 				rawScratch = rawBlock
 
-				denseSelected, nextEncScratch, err := b.selectSectionPayloadIntoWithLogicalSize(encScratch[:0], blockSection, rawBlock, denseRawSize, compression, useAuto)
+				denseSelected, nextEncScratch, denseZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(encScratch[:0], blockSection, rawBlock, denseRawSize, compression, useAuto)
 				if err != nil {
 					return columnPartImageSectionData{}, err
 				}
@@ -2358,14 +2387,14 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				repCands = append(repCands, dictCandidateSpec{
 					rep:       dictRepDense,
 					codec:     denseSelected.section.Compression,
-					zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseRawSize, b.opts),
+					zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseZSTDLevel, denseRawSize, b.opts),
 					storedLen: len(denseSelected.data),
 				})
 				repSels = append(repSels, denseSelected)
 				repRawLens = append(repRawLens, uint64(denseRawSize))
 				repFlags = append(repFlags, flags)
 				if hasFrontCandidate {
-					frontSelected, nextFrontEncScratch, err := b.selectSectionPayloadIntoWithLogicalSize(frontEncScratch[:0], blockSection, frontScratch, denseRawSize, compression, useAuto)
+					frontSelected, nextFrontEncScratch, frontZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(frontEncScratch[:0], blockSection, frontScratch, denseRawSize, compression, useAuto)
 					if err != nil {
 						return columnPartImageSectionData{}, err
 					}
@@ -2375,7 +2404,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					repCands = append(repCands, dictCandidateSpec{
 						rep:       dictRepFrontCoded,
 						codec:     frontSelected.section.Compression,
-						zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, denseRawSize, b.opts),
+						zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, frontZSTDLevel, denseRawSize, b.opts),
 						storedLen: len(frontSelected.data),
 					})
 					repSels = append(repSels, frontSelected)
@@ -2383,7 +2412,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					repFlags = append(repFlags, dictionaryIndexedFlagFrontCoded)
 				}
 				if hasFSSTCandidate {
-					fsstSelected, nextFSSTEncScratch, err := b.selectSectionPayloadIntoWithLogicalSize(fsstEncScratch[:0], blockSection, fsstScratch, denseRawSize, compression, useAuto)
+					fsstSelected, nextFSSTEncScratch, fsstZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(fsstEncScratch[:0], blockSection, fsstScratch, denseRawSize, compression, useAuto)
 					if err != nil {
 						return columnPartImageSectionData{}, err
 					}
@@ -2393,7 +2422,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					repCands = append(repCands, dictCandidateSpec{
 						rep:       dictRepFSST,
 						codec:     fsstSelected.section.Compression,
-						zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, denseRawSize, b.opts),
+						zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, fsstZSTDLevel, denseRawSize, b.opts),
 						storedLen: len(fsstSelected.data),
 					})
 					repSels = append(repSels, fsstSelected)
@@ -2745,13 +2774,18 @@ func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section Co
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
+	selected, scratch, _, err := b.selectSectionPayloadLevelIntoWithLogicalSize(dst, section, data, logicalSize, compression, useAuto)
+	return selected, scratch, err
+}
+
+func (b *columnPartImageBuilder) selectSectionPayloadLevelIntoWithLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, compresspolicy.ZSTDLevelHint, error) {
 	if !useAuto && compression == CompressionZSTD && b.opts.SectionZSTDLevelSet && (b.opts.BuildCodec != nil || b.opts.SectionZSTDLevel != compresspolicy.ZSTDLevelDefault) {
 		if !canCompressImageSection(section, len(data), compression) {
 			section.Length = len(data)
 			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
 				section.RawBytes = len(data)
 			}
-			return columnPartImageSectionData{section: section, data: data}, dst, nil
+			return columnPartImageSectionData{section: section, data: data}, dst, 0, nil
 		}
 		var selection CompressionSelection
 		var err error
@@ -2761,14 +2795,18 @@ func (b *columnPartImageBuilder) selectSectionPayloadIntoWithLogicalSize(dst []b
 			selection, err = admitCompressionIntoWithZSTDLevel(dst[:0], data, 0, compression, b.opts.SectionZSTDLevel)
 		}
 		if err != nil {
-			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
+			return columnPartImageSectionData{}, dst, 0, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
 		}
 		section.Compression = selection.Actual
 		section.RawBytes = len(data)
 		section.Length = len(selection.Payload)
-		return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, nil
+		var winLevel compresspolicy.ZSTDLevelHint
+		if selection.Actual == CompressionZSTD {
+			winLevel = b.opts.SectionZSTDLevel
+		}
+		return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, winLevel, nil
 	}
-	return selectImageSectionPayloadWithAutoCodecIntoForColumnsAndLogicalSize(dst, section, data, logicalSize, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
+	return selectImageSectionPayloadWithAutoCodecLevelIntoForColumnsAndLogicalSize(dst, section, data, logicalSize, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
 }
 
 func (b *columnPartImageBuilder) sectionCompression(kind ColumnPartImageSectionKind) Compression {
@@ -2829,6 +2867,11 @@ func selectImageSectionPayloadWithAutoCodecIntoForColumns(dst []byte, section Co
 }
 
 func selectImageSectionPayloadWithAutoCodecIntoForColumnsAndLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions, columns map[string]ColumnPartColumn) (columnPartImageSectionData, []byte, error) {
+	selected, scratch, _, err := selectImageSectionPayloadWithAutoCodecLevelIntoForColumnsAndLogicalSize(dst, section, data, logicalSize, compression, codec, autoCodec, autoOpts, columns)
+	return selected, scratch, err
+}
+
+func selectImageSectionPayloadWithAutoCodecLevelIntoForColumnsAndLogicalSize(dst []byte, section ColumnPartImageSection, data []byte, logicalSize int, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions, columns map[string]ColumnPartColumn) (columnPartImageSectionData, []byte, compresspolicy.ZSTDLevelHint, error) {
 	if autoCodec {
 		if !canCompressImageSectionWithAuto(section, len(data), compression, true) {
 			section.Compression = CompressionNone
@@ -2836,38 +2879,45 @@ func selectImageSectionPayloadWithAutoCodecIntoForColumnsAndLogicalSize(dst []by
 			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
 				section.RawBytes = len(data)
 			}
-			return columnPartImageSectionData{section: section, data: data}, dst, nil
+			return columnPartImageSectionData{section: section, data: data}, dst, 0, nil
 		}
-		chosen, encoded, err := encodeAutoBlockWithClassAndLogicalSize(dst[:0], data, autoOpts, columnarBlockClassForSection(section, columns), logicalSize, nil)
+		chosen, encoded, _, winLevel, err := encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst[:0], data, autoOpts, columnarBlockClassForSection(section, columns), logicalSize, nil)
 		if err != nil {
-			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
+			return columnPartImageSectionData{}, dst, 0, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
 		}
 		if chosen == CompressionNone || len(encoded) >= len(data) {
 			section.Compression = CompressionNone
 			section.RawBytes = len(data)
 			section.Length = len(data)
-			return columnPartImageSectionData{section: section, data: data}, encoded, nil
+			return columnPartImageSectionData{section: section, data: data}, encoded, 0, nil
 		}
 		section.Compression = chosen
 		section.RawBytes = len(data)
 		section.Length = len(encoded)
-		return columnPartImageSectionData{section: section, data: encoded}, encoded, nil
+		if chosen != CompressionZSTD {
+			winLevel = 0
+		}
+		return columnPartImageSectionData{section: section, data: encoded}, encoded, winLevel, nil
 	}
 	if !canCompressImageSection(section, len(data), compression) {
 		section.Length = len(data)
 		if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
 			section.RawBytes = len(data)
 		}
-		return columnPartImageSectionData{section: section, data: data}, dst, nil
+		return columnPartImageSectionData{section: section, data: data}, dst, 0, nil
 	}
 	selection, err := admitCompressionIntoWithCodec(dst[:0], data, 0, compression, codec)
 	if err != nil {
-		return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
+		return columnPartImageSectionData{}, dst, 0, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
 	}
 	section.Compression = selection.Actual
 	section.RawBytes = len(data)
 	section.Length = len(selection.Payload)
-	return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, nil
+	var winLevel compresspolicy.ZSTDLevelHint
+	if selection.Actual == CompressionZSTD {
+		winLevel = compresspolicy.ZSTDLevelDefault
+	}
+	return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, winLevel, nil
 }
 
 func canCompressImageSectionWithAuto(section ColumnPartImageSection, rawBytes int, compression Compression, autoCodec bool) bool {

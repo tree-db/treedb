@@ -430,3 +430,93 @@ func BenchmarkCOWBudgetExternalLease32Readers(b *testing.B) {
 		})
 	})
 }
+
+func BenchmarkCOWBudgetAcquireExternalValue64(b *testing.B) {
+	p := (64 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0)
+	for _, tc := range []struct {
+		name   string
+		charge uint64
+		hold   int
+	}{
+		{name: "256B/hold1", charge: 256, hold: 1},
+		{name: "4096B/hold1", charge: 4096, hold: 1},
+		{name: "4096B/hold4", charge: 4096, hold: 4},
+		{name: "16384B/hold2", charge: 16384, hold: 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			budget, err := NewCOWBudget(DefaultCOWLimits())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer budget.Close()
+
+			b.SetParallelism(p)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				held := make([]COWExternalLease, tc.hold)
+				for pb.Next() {
+					var n int
+					for i := 0; i < tc.hold; i++ {
+						l, err := budget.AcquireExternalValue(tc.charge)
+						if err != nil {
+							b.Error(err)
+							for j := 0; j < n; j++ {
+								held[j].Close()
+							}
+							return
+						}
+						held[i] = l
+						n++
+					}
+					for i := n - 1; i >= 0; i-- {
+						held[i].Close()
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkCOWBudgetAcquireExternalValue64WithHeadroomChurn(b *testing.B) {
+	budget, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer budget.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var v uint64
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				v++
+				budget.fastHeadroom.Store(v)
+			}
+		}
+	}()
+
+	p := (64 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0)
+	b.SetParallelism(p)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			l, err := budget.AcquireExternalValue(256)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			l.Close()
+		}
+	})
+	b.StopTimer()
+	close(stop)
+	wg.Wait()
+}

@@ -13,6 +13,10 @@ on:
         description: 'Override seed count (-dst.seeds) for non-plant DST sweeps (0 = test default)'
         required: false
         default: "2000"
+      detector_seeds:
+        description: 'Seed count (-dst.seeds) for v0.4.0 DST detectors (0 = skip detector step)'
+        required: false
+        default: "100"
 
 permissions:
   contents: read
@@ -25,7 +29,7 @@ jobs:
   dst-soak:
     name: go-dst-kit Nightly Soak
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,42 +42,97 @@ jobs:
 
       - name: Compute soak seed parameters
         id: seed
+        env:
+          INPUT_FIRST_SEED: ${{ github.event.inputs.first_seed }}
+          INPUT_SEEDS: ${{ github.event.inputs.seeds }}
+          INPUT_DETECTOR_SEEDS: ${{ github.event.inputs.detector_seeds }}
         run: |
-          FIRST="${{ github.event.inputs.first_seed }}"
-          if [ -z "$FIRST" ]; then
+          set -euo pipefail
+          FIRST="${INPUT_FIRST_SEED}"
+          if [ -z "${FIRST}" ]; then
             FIRST="$(date -u +%Y%m%d)0000"
           fi
-          SEEDS="${{ github.event.inputs.seeds }}"
-          if [ -z "$SEEDS" ]; then
+          SEEDS="${INPUT_SEEDS}"
+          if [ -z "${SEEDS}" ]; then
             SEEDS="2000"
           fi
-          echo "first=${FIRST}" >> "$GITHUB_OUTPUT"
-          echo "seeds=${SEEDS}" >> "$GITHUB_OUTPUT"
-          echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
+          DETECTOR_SEEDS="${INPUT_DETECTOR_SEEDS}"
+          if [ -z "${DETECTOR_SEEDS}" ]; then
+            DETECTOR_SEEDS="100"
+          fi
+          for pair in "first_seed:${FIRST}" "seeds:${SEEDS}" "detector_seeds:${DETECTOR_SEEDS}"; do
+            name="${pair%%:*}"
+            val="${pair#*:}"
+            case "${val}" in
+              ""|*[!0-9]*)
+                echo "::error::Invalid ${name}=${val} (must be an unsigned integer)"
+                exit 1
+                ;;
+            esac
+          done
+          SEEDS="${SEEDS#"${SEEDS%%[!0]*}"}"
+          [ -n "${SEEDS}" ] || SEEDS="0"
+          DETECTOR_SEEDS="${DETECTOR_SEEDS#"${DETECTOR_SEEDS%%[!0]*}"}"
+          [ -n "${DETECTOR_SEEDS}" ] || DETECTOR_SEEDS="0"
+          {
+            echo "first=${FIRST}"
+            echo "seeds=${SEEDS}"
+            echo "detector_seeds=${DETECTOR_SEEDS}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "DST soak base seed=${FIRST} seeds=${SEEDS} detector_seeds=${DETECTOR_SEEDS}"
 
       - name: Run DST plant controls (default seeds)
+        timeout-minutes: 5
         run: |
-          go test -trimpath -count=1 -timeout 5m -v \
+          go test -trimpath -count=1 -timeout 4m -v \
             ./internal/valuelog ./internal/commitlog \
             -run 'PlantedBug'
 
       - name: Run high-seed DST sweeps (rotating base seed)
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          DST_FIRST: ${{ steps.seed.outputs.first }}
+          DST_SEEDS: ${{ steps.seed.outputs.seeds }}
         run: |
           set -euo pipefail
-          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles/sweep"
           mkdir -p "${BUNDLE_DIR}"
-          ARGS=(-dst.first="${{ steps.seed.outputs.first }}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
-          if [ "${{ steps.seed.outputs.seeds }}" != "0" ]; then
-            ARGS+=(-dst.seeds="${{ steps.seed.outputs.seeds }}")
+          ARGS=(-dst.first="${DST_FIRST}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
+          if [ "${DST_SEEDS}" != "0" ]; then
+            ARGS+=(-dst.seeds="${DST_SEEDS}")
           fi
-          go test -trimpath -count=1 -timeout 20m -v \
-            ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog \
+          go test -trimpath -count=1 -timeout 22m -v \
+            ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog ./engine/db ./engine/caching \
             -run '_DST_' \
             -skip 'PlantedBug' \
             "${ARGS[@]}"
 
+      - name: Run v0.4.0 DST detectors (race, lockdep, leaks, useafterclose)
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' && steps.seed.outputs.detector_seeds != '0' }}
+        timeout-minutes: 20
+        env:
+          DST_FIRST: ${{ steps.seed.outputs.first }}
+          DST_DETECTOR_SEEDS: ${{ steps.seed.outputs.detector_seeds }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles/detectors"
+          mkdir -p "${BUNDLE_DIR}"
+          go test -trimpath -race -count=1 -timeout 18m -v \
+            ./objstore ./internal/valuelog ./engine/kv ./internal/commitlog ./engine/db ./engine/caching \
+            -run '_DST_' \
+            -skip 'PlantedBug' \
+            -dst.first="${DST_FIRST}" \
+            -dst.seeds="${DST_DETECTOR_SEEDS}" \
+            -dst.keepgoing \
+            -dst.race \
+            -dst.lockdep \
+            -dst.leaks \
+            -dst.useafterclose \
+            -dst.bundle="${BUNDLE_DIR}"
+
       - name: Upload DST failure bundles
-        if: failure()
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: treedb-dst-bundles-${{ github.run_id }}

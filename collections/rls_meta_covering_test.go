@@ -324,3 +324,34 @@ func TestRLS_CoveringIndexRejectsFullJSONDuplicateKeyRisk(t *testing.T) {
 		t.Fatalf("RunCoveringIndexQuery(t1 full JSON) err=%v, want ErrRLSDenied", err)
 	}
 }
+
+func TestRLS_MetadataAggregates_RejectsCrossNamespaceStorageNameCollision(t *testing.T) {
+	// Real tenant_id path exists, AND another column's storage Name collides
+	// with "amount" (and a third column's storage Name collides with "tenant_id").
+	col := openColumnOnlyRLSTestCol(t, "rls_meta_cross_ns", nil, []ColumnStoreColumn{
+		{Name: "real_tenant", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "tenant_id", Path: "spoof_tenant", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "real_amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "spoof_amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	})
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("m1"), []byte("m2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","spoof_tenant":"t1","amount":10,"spoof_amount":999}`),
+			[]byte(`{"tenant_id":"t2","spoof_tenant":"t1","amount":20,"spoof_amount":888}`),
+		},
+	); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("cross-namespace collision err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}

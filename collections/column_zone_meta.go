@@ -445,23 +445,48 @@ func (c *Collection) QueryColumnMetadataAggregates(
 
 	rlsTenantStringIdx := -1
 	if rlsTenantFilter {
-		// Resolve strictly by document Path so a storage Name cannot shadow
-		// the authoritative RLS tenant path.
+		// Resolve strictly by document Path and reject cross-namespace
+		// Name/Path collisions so neither metadata lookup nor the mixed-part
+		// fallback can ever bind the tenant predicate to a different column.
 		var tf TypedStorageField
-		foundPath := false
+		matchCount := 0
 		for _, f := range fields {
 			if f.Path == rlsTenantCol {
 				tf = f
-				foundPath = true
-				break
+				matchCount++
 			}
 		}
-		if !foundPath || tf.Nullable || tf.ValueType != ColumnStoreValueString || !tf.Dictionary {
+		if matchCount != 1 || tf.Nullable || tf.ValueType != ColumnStoreValueString || !tf.Dictionary {
 			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
 		}
 		name := tf.Name
 		if name == "" {
 			name = tf.Path
+		}
+		for _, other := range fields {
+			if other.Path == rlsTenantCol {
+				continue
+			}
+			if other.Name == name || other.Path == name {
+				return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous RLS storage column %q for path %q", ErrColumnQueryPlanUnsupported, name, rlsTenantCol)
+			}
+		}
+		// Reject aggregate storage names that collide with another field's
+		// Name or Path so mixed-part fallback always aggregates the exact field.
+		for i, sp := range specs {
+			if sp.Op == ColumnMetadataAggCountStar || resolvedCols[i] == "" {
+				continue
+			}
+			target := resolvedCols[i]
+			hits := 0
+			for _, other := range fields {
+				if other.Name == target || other.Path == target {
+					hits++
+				}
+			}
+			if hits > 1 {
+				return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous aggregate column %q across Name/Path namespaces", ErrColumnQueryPlanUnsupported, sp.Column)
+			}
 		}
 		idx, seen := stringColsIdx[name]
 		if !seen {

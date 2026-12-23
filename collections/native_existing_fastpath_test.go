@@ -162,14 +162,21 @@ func TestOpenCollectionFastPathSchemaAlter(t *testing.T) {
 }
 
 func TestOpenCollectionFastPathConcurrentInvalidation(t *testing.T) {
-	_, m, _, _ := nativeCatalogFixture(t, t.TempDir(), true)
+	_, m, initial, _ := nativeCatalogFixture(t, t.TempDir(), true)
+
+	type expectedPhase struct {
+		dropped bool
+		indexes int
+		prevInc uint64
+	}
 
 	const readers = 6
-	const iterations = 120
+	const iterations = 40
 	var wg sync.WaitGroup
 	errCh := make(chan error, readers+1)
 	stop := make(chan struct{})
 
+	// Background readers continuously exercise OpenCollection concurrently with DDL/drop/recreate.
 	for range readers {
 		wg.Add(1)
 		go func() {
@@ -203,32 +210,126 @@ func TestOpenCollectionFastPathConcurrentInvalidation(t *testing.T) {
 		}()
 	}
 
+	// Coordinated verifier reader: after each catalog change, wait for this reader
+	// to observe the exact expected state before the writer advances to the next change.
+	phaseCh := make(chan expectedPhase)
+	ackCh := make(chan error)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer close(stop)
-		for i := range iterations {
-			if i%2 == 0 {
-				if col, err := m.OpenCollection("docs"); err == nil {
-					_, _ = col.CreateIndex(IndexDefinition{Name: "tenant", Field: "tenant", ValueType: IndexValueString})
-					_, _ = col.DropIndex("tenant")
+		for phase := range phaseCh {
+			col, err := m.OpenCollection("docs")
+			if phase.dropped {
+				if !errors.Is(err, ErrCollectionNotFound) {
+					ackCh <- errors.New("expected ErrCollectionNotFound after drop, got: " + errString(err))
+					return
 				}
-			} else {
-				_, _ = m.DropCollection("docs")
-				_, _ = m.CreateCollection(&CollectionMeta{
-					Name:    "docs",
-					Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
-				})
+				ackCh <- nil
+				continue
 			}
+			if err != nil {
+				ackCh <- err
+				return
+			}
+			meta := col.MetaView()
+			if meta.Name != "docs" {
+				ackCh <- errors.New("unexpected collection name: " + meta.Name)
+				return
+			}
+			if len(meta.Indexes) != phase.indexes {
+				ackCh <- errors.New("unexpected index count after catalog change")
+				return
+			}
+			if phase.indexes == 1 && meta.Indexes[0].Name != "tenant" {
+				ackCh <- errors.New("unexpected index name: " + meta.Indexes[0].Name)
+				return
+			}
+			if phase.prevInc != 0 && col.nativeIncarnation == phase.prevInc {
+				ackCh <- errors.New("recreated collection reused previous incarnation")
+				return
+			}
+			ackCh <- nil
 		}
 	}()
 
+	verify := func(p expectedPhase) error {
+		phaseCh <- p
+		return <-ackCh
+	}
+
+	curInc := initial.nativeIncarnation
+	var writerErr error
+	for i := range iterations {
+		if i%2 == 0 {
+			col, err := m.OpenCollection("docs")
+			if err != nil {
+				writerErr = err
+				break
+			}
+			if _, err := col.CreateIndex(IndexDefinition{Name: "tenant", Field: "tenant", ValueType: IndexValueString}); err != nil {
+				writerErr = err
+				break
+			}
+			if err := verify(expectedPhase{indexes: 1}); err != nil {
+				writerErr = err
+				break
+			}
+			if _, err := col.DropIndex("tenant"); err != nil {
+				writerErr = err
+				break
+			}
+			if err := verify(expectedPhase{indexes: 0}); err != nil {
+				writerErr = err
+				break
+			}
+		} else {
+			prevInc := curInc
+			if _, err := m.DropCollection("docs"); err != nil {
+				writerErr = err
+				break
+			}
+			if err := verify(expectedPhase{dropped: true}); err != nil {
+				writerErr = err
+				break
+			}
+			if _, err := m.CreateCollection(&CollectionMeta{
+				Name:    "docs",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+			}); err != nil {
+				writerErr = err
+				break
+			}
+			if err := verify(expectedPhase{indexes: 0, prevInc: prevInc}); err != nil {
+				writerErr = err
+				break
+			}
+			recreated, err := m.OpenCollection("docs")
+			if err != nil {
+				writerErr = err
+				break
+			}
+			curInc = recreated.nativeIncarnation
+		}
+	}
+	close(phaseCh)
+	close(stop)
 	wg.Wait()
+
+	if writerErr != nil {
+		t.Fatalf("concurrent invalidation failed: %v", writerErr)
+	}
 	select {
 	case err := <-errCh:
 		t.Fatalf("concurrent OpenCollection failed: %v", err)
 	default:
 	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return err.Error()
 }
 
 func TestTemplateV1LookupAndValueCorrectness(t *testing.T) {

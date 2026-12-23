@@ -33,6 +33,33 @@ var textV2RewriteBeforePublishTestHook struct {
 	hook func() error
 }
 
+var textV2RewriteDuringPlanTestHook struct {
+	sync.Mutex
+	hook func() error
+}
+
+func setTextV2RewriteDuringPlanTestHook(hook func() error) func() {
+	textV2RewriteDuringPlanTestHook.Lock()
+	previous := textV2RewriteDuringPlanTestHook.hook
+	textV2RewriteDuringPlanTestHook.hook = hook
+	textV2RewriteDuringPlanTestHook.Unlock()
+	return func() {
+		textV2RewriteDuringPlanTestHook.Lock()
+		textV2RewriteDuringPlanTestHook.hook = previous
+		textV2RewriteDuringPlanTestHook.Unlock()
+	}
+}
+
+func runTextV2RewriteDuringPlanTestHook() error {
+	textV2RewriteDuringPlanTestHook.Lock()
+	hook := textV2RewriteDuringPlanTestHook.hook
+	textV2RewriteDuringPlanTestHook.Unlock()
+	if hook == nil {
+		return nil
+	}
+	return hook()
+}
+
 func setTextV2RewriteBeforePublishTestHook(hook func() error) func() {
 	textV2RewriteBeforePublishTestHook.Lock()
 	previous := textV2RewriteBeforePublishTestHook.hook
@@ -370,7 +397,14 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	}
 	runCollectionSchemaMutationBeforeLockHookForTest()
 	unlockSchema := c.lockCollectionSchemaWrite()
-	defer unlockSchema()
+	schemaLocked := true
+	releaseSchema := func() {
+		if schemaLocked {
+			schemaLocked = false
+			unlockSchema()
+		}
+	}
+	defer releaseSchema()
 	if err := ctx.Err(); err != nil {
 		return empty, emptyStorage, "", err
 	}
@@ -378,10 +412,6 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		if err := c.flushCollectionWriteDomainsForSchemaMutation(); err != nil {
 			return empty, emptyStorage, "", err
 		}
-	}
-	if c.db.CommandWALEnabled() && !run.DryRun && replayIntent == nil {
-		admission := c.lockCollectionCommandWALAdmission()
-		defer admission.unlock()
 	}
 
 	snap := c.db.AcquireSnapshot()
@@ -408,7 +438,17 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	if def.Version != TextIndexVersionV2 {
 		return empty, emptyStorage, "", fmt.Errorf("%w: text index %q is %q; rewrite/merge is only available for explicit text index v2", ErrTextIndexUnavailable, indexName, def.Version)
 	}
+	// Release coord.schemaMu before the potentially multi-second BM25 scan,
+	// rewrite plan build, and delta pointerization so concurrent readers and
+	// RLS updates (e.g. Prune(strip)) are never stalled waiting behind a queued
+	// schema writer. We re-acquire schemaMu -> commandWALAdmission strictly
+	// for the brief publish phase below, where validateRootDescriptorSystemDeltaForMeta
+	// fails closed on any concurrent schema or base-root modification.
+	releaseSchema()
 
+	if err := runTextV2RewriteDuringPlanTestHook(); err != nil {
+		return empty, emptyStorage, "", err
+	}
 	plan, beforeStats, reason, err := prepareTextV2RewriteRun(ctx, snap, catalog, def, run)
 	if err != nil {
 		return empty, emptyStorage, "", err
@@ -416,6 +456,11 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	defer resetTextV2RewritePlanTables(plan)
 	if plan.stats.Noop {
 		if replayIntent != nil {
+			unlockReplay, err := c.lockCollectionSchemaWriteWithContext(ctx)
+			if err != nil {
+				return empty, emptyStorage, "", err
+			}
+			defer unlockReplay()
 			if err := c.db.PublishCommandWALNoop(replayIntent, false); err != nil {
 				return empty, emptyStorage, "", err
 			}
@@ -463,6 +508,11 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	}
 	if len(rootNames) == 0 {
 		if replayIntent != nil {
+			unlockReplay, err := c.lockCollectionSchemaWriteWithContext(ctx)
+			if err != nil {
+				return empty, emptyStorage, "", err
+			}
+			defer unlockReplay()
 			if err := c.db.PublishCommandWALNoop(replayIntent, false); err != nil {
 				return empty, emptyStorage, "", err
 			}
@@ -477,6 +527,21 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		return empty, emptyStorage, "", err
 	}
 	defer cleanupPointerized()
+
+	if err := ctx.Err(); err != nil {
+		return empty, emptyStorage, "", err
+	}
+	// Re-acquire locks in canonical order (schemaMu -> commandWALAdmission)
+	// strictly for publish validation and commit.
+	unlockPublishSchema, err := c.lockCollectionSchemaWriteWithContext(ctx)
+	if err != nil {
+		return empty, emptyStorage, "", err
+	}
+	defer unlockPublishSchema()
+	if c.db.CommandWALEnabled() && !run.DryRun && replayIntent == nil {
+		admission := c.lockCollectionCommandWALAdmission()
+		defer admission.unlock()
+	}
 
 	ordered := make([]backenddb.OrderedRootDeltaPublishInput, 0, len(rootNames))
 	iterators := make([]iterator.UnsafeIterator, 0, len(rootNames))
@@ -496,10 +561,10 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		return empty, emptyStorage, "", err
 	}
 	preflight := func() error {
-		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+		return c.validateRootDescriptorSystemDeltaForMeta(baseMeta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 	}
 	buildSystemDelta := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+		return c.buildRootDescriptorSystemDeltaIteratorForMeta(baseMeta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64

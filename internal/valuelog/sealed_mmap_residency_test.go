@@ -2,6 +2,7 @@ package valuelog
 
 import (
 	"bytes"
+	"os"
 	"runtime"
 	"testing"
 	"unsafe"
@@ -61,8 +62,8 @@ func assertSealedMmapResidencyParity(t *testing.T, m *Manager, step string) {
 }
 
 func TestSealedMmapResidencyIndex_ParityAcrossTransitions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("mmap unsupported on windows")
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("mmap not supported on this platform")
 	}
 	if ^uintptr(0)>>63 != 0 {
 		if got := unsafe.Sizeof(File{}); got != 3128 {
@@ -248,8 +249,8 @@ func TestSealedMmapResidencyIndex_ParityAcrossTransitions(t *testing.T) {
 }
 
 func TestSealedMmapResidencyIndex_NoCrossClassEvictionOrContamination(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("mmap unsupported on windows")
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("mmap not supported on this platform")
 	}
 	dir := t.TempDir()
 	writeSeg := func(lane, seq uint32, fill byte) (uint32, page.ValuePtr) {
@@ -307,4 +308,221 @@ func TestSealedMmapResidencyIndex_NoCrossClassEvictionOrContamination(t *testing
 	if ev != 0 {
 		t.Fatalf("expected 0 cross-class evictions, got %d", ev)
 	}
+}
+
+func TestSealedMmapResidencyIndex_RefreshesVerifiedSizeGrowthBeforeByteCapChecks(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("mmap not supported on this platform")
+	}
+
+	t.Run("lazy_admission_fast_path_with_free_slot", func(t *testing.T) {
+		dir := t.TempDir()
+		withMappedSealedBudget(t, 2)
+		withMappedSealedBytesBudget(t, 1<<30)
+
+		m, err := NewManager(dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		m.SetCurrentWritableMmapEnabled(true)
+
+		openAndWrite := func(seq uint32, prevID uint32, payloadLen int, fill byte) (uint32, string, int64) {
+			id := mustEncodeFileID(t, 0, seq)
+			path := SegmentPath(dir, id)
+			w, err := NewWriter(path, id)
+			if err != nil {
+				t.Fatalf("NewWriter(%d): %v", seq, err)
+			}
+			w.SetFlushedSizeObserver(m.NoteFlushedFileSize)
+			if err := m.RegisterSegment(path, id); err != nil {
+				_ = w.Close()
+				t.Fatalf("RegisterSegment(%d): %v", seq, err)
+			}
+			if err := m.PromoteCurrentWritableReplacing(id, prevID); err != nil {
+				_ = w.Close()
+				t.Fatalf("PromoteCurrentWritableReplacing(%d, %d): %v", seq, prevID, err)
+			}
+			if _, err := w.Append(0, nil, uint64(seq), bytes.Repeat([]byte{fill}, payloadLen)); err != nil {
+				_ = w.Close()
+				t.Fatalf("Append(%d): %v", seq, err)
+			}
+			if err := w.Flush(); err != nil {
+				_ = w.Close()
+				t.Fatalf("Flush(%d): %v", seq, err)
+			}
+			sz := w.Size()
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close(%d): %v", seq, err)
+			}
+			return id, path, sz
+		}
+
+		// Promote id1 replacing id0 so id0 is retained as a mapped sealed segment,
+		// then demote id1 without replacement so id1 is unmapped and slot 2 is free.
+		id0, path0, sz0 := openAndWrite(1, 0, 4096, 'a')
+		id1, _, sz1 := openAndWrite(2, id0, 4096, 'b')
+		m.DemoteCurrentWritable(id1)
+
+		m.mu.RLock()
+		f0, f1 := m.files[id0], m.files[id1]
+		m.mu.RUnlock()
+		f0Data, _ := f0.mmapData.Load().([]byte)
+		if len(f0Data) == 0 {
+			t.Fatalf("expected f0 to retain over-EOF mapping after rotation demotion")
+		}
+		if f1Data, _ := f1.mmapData.Load().([]byte); len(f1Data) != 0 {
+			t.Fatalf("expected f1 to be unmapped after demotion without replacement")
+		}
+
+		// Set the byte cap so initial f0 + f1 fits with 1 segment slot still free.
+		withMappedSealedBytesBudget(t, sz0+sz1)
+
+		// Grow f0 on disk within its over-EOF mapping and verify the new range
+		// without acquiring m.mu (matching a reader hitting ensureMmapRangeReadable).
+		const extra = 8192
+		osFile, err := os.OpenFile(path0, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(%s): %v", path0, err)
+		}
+		if _, err := osFile.Write(bytes.Repeat([]byte{'g'}, extra)); err != nil {
+			_ = osFile.Close()
+			t.Fatalf("Write extra bytes: %v", err)
+		}
+		if err := osFile.Close(); err != nil {
+			t.Fatalf("Close extra writer: %v", err)
+		}
+		newSize0 := sz0 + extra
+		if _, ok := f0.ensureMmapRangeReadable(f0Data, 0, newSize0); !ok {
+			t.Fatalf("expected ensureMmapRangeReadable to succeed within over-EOF mapping")
+		}
+		if !m.sealedMmapResidencyDirty[0].Load() {
+			t.Fatalf("expected sealedMmapResidencyDirty[0] to be set after verifiedFileSize growth")
+		}
+
+		// Block eviction of f0 via dead-mapping cap exhaustion so admission MUST
+		// reject with sealedLazyMmapDenyBytesCap if and only if f0's grown size
+		// is refreshed before the fast-path byte-budget check.
+		f0.deadMappingsCount.Store(uint64(effectiveMaxDeadMappings(len(f0Data))))
+		defer f0.deadMappingsCount.Store(0)
+
+		m.mu.Lock()
+		cachedBefore := m.sealedMmapResidency[0].bytes
+		allowed, reason := m.allowSealedLazyMmapLocked(f1, sz1)
+		refreshedAfter := m.sealedMmapResidency[0].bytes
+		m.mu.Unlock()
+
+		if cachedBefore != uint64(sz0) {
+			t.Fatalf("expected cached bytes=%d before admission check, got %d", sz0, cachedBefore)
+		}
+		if allowed || reason != sealedLazyMmapDenyBytesCap {
+			t.Fatalf("expected denial by bytes cap after resident growth (free slot available), got allowed=%v reason=%v", allowed, reason)
+		}
+		if refreshedAfter != uint64(newSize0) {
+			t.Fatalf("expected refreshed residency bytes=%d, got %d", newSize0, refreshedAfter)
+		}
+		assertSealedMmapResidencyParity(t, m, "lazy admission after resident growth")
+
+		// Now allow eviction and verify f1 is admitted by evicting f0 rather than
+		// keeping both mapped over the byte cap.
+		f0.deadMappingsCount.Store(0)
+		m.mu.Lock()
+		allowed, reason = m.allowSealedLazyMmapLocked(f1, sz1)
+		_, f0StillResident := m.sealedMmapResidency[0].entries[id0]
+		m.mu.Unlock()
+		if !allowed || reason != sealedLazyMmapDenyNone {
+			t.Fatalf("expected admission via eviction once unblocked, got allowed=%v reason=%v", allowed, reason)
+		}
+		if f0StillResident {
+			t.Fatalf("expected grown f0 to be evicted to satisfy byte cap")
+		}
+	})
+
+	t.Run("demote_current_checks_refreshed_resident_bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		withMappedSealedBudget(t, 2)
+		withMappedSealedBytesBudget(t, 1<<30)
+
+		m, err := NewManager(dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		m.SetCurrentWritableMmapEnabled(true)
+
+		openActive := func(seq uint32, prevID uint32, payloadLen int, fill byte) (uint32, string, int64) {
+			id := mustEncodeFileID(t, 0, seq)
+			path := SegmentPath(dir, id)
+			w, err := NewWriter(path, id)
+			if err != nil {
+				t.Fatalf("NewWriter(%d): %v", seq, err)
+			}
+			w.SetFlushedSizeObserver(m.NoteFlushedFileSize)
+			if err := m.RegisterSegment(path, id); err != nil {
+				_ = w.Close()
+				t.Fatalf("RegisterSegment(%d): %v", seq, err)
+			}
+			if err := m.PromoteCurrentWritableReplacing(id, prevID); err != nil {
+				_ = w.Close()
+				t.Fatalf("PromoteCurrentWritableReplacing(%d, %d): %v", seq, prevID, err)
+			}
+			if _, err := w.Append(0, nil, uint64(seq), bytes.Repeat([]byte{fill}, payloadLen)); err != nil {
+				_ = w.Close()
+				t.Fatalf("Append(%d): %v", seq, err)
+			}
+			if err := w.Flush(); err != nil {
+				_ = w.Close()
+				t.Fatalf("Flush(%d): %v", seq, err)
+			}
+			sz := w.Size()
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close(%d): %v", seq, err)
+			}
+			return id, path, sz
+		}
+
+		// Promote id1 replacing id0 so id0 stays mapped as sealed while id1 is active.
+		id0, path0, sz0 := openActive(1, 0, 4096, 'x')
+		id1, _, sz1 := openActive(2, id0, 4096, 'y')
+
+		m.mu.RLock()
+		f0, f1 := m.files[id0], m.files[id1]
+		m.mu.RUnlock()
+		f0Data, _ := f0.mmapData.Load().([]byte)
+		if len(f0Data) == 0 {
+			t.Fatalf("expected f0 to retain over-EOF mapping after demotion")
+		}
+
+		withMappedSealedBytesBudget(t, sz0+sz1)
+
+		const extra = 8192
+		osFile, err := os.OpenFile(path0, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(%s): %v", path0, err)
+		}
+		if _, err := osFile.Write(bytes.Repeat([]byte{'d'}, extra)); err != nil {
+			_ = osFile.Close()
+			t.Fatalf("Write extra bytes: %v", err)
+		}
+		if err := osFile.Close(); err != nil {
+			t.Fatalf("Close extra writer: %v", err)
+		}
+		newSize0 := sz0 + extra
+		if _, ok := f0.ensureMmapRangeReadable(f0Data, 0, newSize0); !ok {
+			t.Fatalf("expected ensureMmapRangeReadable to succeed within over-EOF mapping")
+		}
+
+		m.mu.Lock()
+		retain := m.allowDemotedCurrentMmapLocked(f1, 0)
+		refreshedBytes := m.sealedMmapResidency[0].bytes
+		m.mu.Unlock()
+
+		if retain {
+			t.Fatalf("expected allowDemotedCurrentMmapLocked to return false after resident growth exceeded byte cap")
+		}
+		if refreshedBytes != uint64(newSize0) {
+			t.Fatalf("expected refreshed residency bytes=%d, got %d", newSize0, refreshedBytes)
+		}
+		assertSealedMmapResidencyParity(t, m, "demote check after resident growth")
+	})
 }

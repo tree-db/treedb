@@ -613,14 +613,14 @@ func openFile(path string, id uint32, dictLookup DictLookup, templateLookup Temp
 	return vf, nil
 }
 
-func atomicMaxInt64(dst *atomic.Int64, val int64) {
+func atomicMaxInt64(dst *atomic.Int64, val int64) bool {
 	for {
 		cur := dst.Load()
 		if cur >= val {
-			return
+			return false
 		}
 		if dst.CompareAndSwap(cur, val) {
-			return
+			return true
 		}
 	}
 }
@@ -629,8 +629,16 @@ func (f *File) noteVerifiedFileSize(size int64) {
 	if f == nil || size <= 0 {
 		return
 	}
-	atomicMaxInt64(&f.fileSize, size)
-	atomicMaxInt64(&f.verifiedFileSize, size)
+	grewFile := atomicMaxInt64(&f.fileSize, size)
+	grewVerified := atomicMaxInt64(&f.verifiedFileSize, size)
+	if (grewFile || grewVerified) && f.manager != nil && !f.currentWritable.Load() {
+		// Checking currentWritable after atomicMaxInt64 ensures a concurrent
+		// demoteCurrentWritableLocked (which stores currentWritable=false before
+		// computing effectiveMappedFileBytes) cannot miss the growth.
+		if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
+			f.manager.sealedMmapResidencyDirty[sealedMmapBucketIdx(f.ID)].Store(true)
+		}
+	}
 }
 
 var (
@@ -2180,6 +2188,7 @@ type Manager struct {
 	sealedMmapEvictBucket          [2]sealedMmapEvictRateBucket  // [0]=value, [1]=leaf
 	sealedMmapPendingReserve       [2]sealedMmapPendingReserve   // [0]=value, [1]=leaf; protected by m.mu
 	sealedMmapResidency            [2]sealedMmapResidencyClass   // [0]=value, [1]=leaf; protected by m.mu
+	sealedMmapResidencyDirty       [2]atomic.Bool                // set when a mapped sealed file's verified/file size grows off m.mu
 	sealedMmapClassEpoch           [2]atomic.Uint64              // bumped when a mapped sealed segment detaches
 	sealedMmapNow                  func() time.Time              // test-only clock hook; nil uses time.Now
 	sealedMmapEvictions            atomic.Uint64
@@ -4787,6 +4796,44 @@ func (m *Manager) untrackSealedMmapResidentLocked(f *File) bool {
 	return true
 }
 
+func (m *Manager) refreshSealedMmapResidencyBytesLocked(bucketIdx int) bool {
+	if m == nil || !m.sealedMmapResidencyDirty[bucketIdx].Load() {
+		return false
+	}
+	m.sealedMmapResidencyDirty[bucketIdx].Store(false)
+	cls := &m.sealedMmapResidency[bucketIdx]
+	if len(cls.entries) == 0 {
+		cls.bytes = 0
+		return true
+	}
+	var total uint64
+	for id, entry := range cls.entries {
+		f := entry.file
+		if f == nil || f.currentWritable.Load() || m.files[id] != f {
+			delete(cls.entries, id)
+			continue
+		}
+		data, _ := f.mmapData.Load().([]byte)
+		if len(data) == 0 {
+			delete(cls.entries, id)
+			continue
+		}
+		b := effectiveMappedFileBytes(f, data)
+		if b != entry.bytes {
+			entry.bytes = b
+			cls.entries[id] = entry
+		}
+		total += b
+	}
+	if len(cls.entries) == 0 {
+		cls.entries = nil
+		cls.bytes = 0
+		return true
+	}
+	cls.bytes = total
+	return true
+}
+
 func (m *Manager) noteSealedMmapDetachedLocked(f *File) {
 	m.noteSealedMmapDetachedWithHintLocked(f, false)
 }
@@ -4942,6 +4989,11 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	}
 
 	cls := &m.sealedMmapResidency[bucketIdx]
+	if maxBytes > 0 && m.refreshSealedMmapResidencyBytesLocked(bucketIdx) && targetMapped {
+		if entry, ok := cls.entries[target.ID]; ok && entry.file == target {
+			targetEffectiveCurrent = entry.bytes
+		}
+	}
 	mappedSealed := len(cls.entries)
 	mappedSealedBytes := cls.bytes
 
@@ -5256,6 +5308,9 @@ func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint
 	}
 	if maxSegments <= 0 {
 		return false
+	}
+	if maxBytes > 0 {
+		m.refreshSealedMmapResidencyBytesLocked(bucketIdx)
 	}
 	cls := &m.sealedMmapResidency[bucketIdx]
 	mappedSealed := len(cls.entries)

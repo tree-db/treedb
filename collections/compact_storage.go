@@ -1516,9 +1516,6 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 			if !found {
 				continue
 			}
-			if m.isAutoMaintainTextBackedOff(meta.Name, def.Name, v2Status.RootGeneration) {
-				continue
-			}
 			meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
 			if err != nil {
 				if isBenignCollectionAutoMaintainError(err) {
@@ -1534,7 +1531,7 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 	return false, nil
 }
 
-func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, policy TextIndexMaintenancePolicy) ([]autoMaintainTextV2DueIndex, error) {
+func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, mgr *CollectionManager, policy TextIndexMaintenancePolicy) ([]autoMaintainTextV2DueIndex, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil {
 		return nil, nil
 	}
@@ -1577,6 +1574,9 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 			return nil, err
 		}
 		if !found {
+			continue
+		}
+		if mgr != nil && mgr.isAutoMaintainTextBackedOff(catalog.meta.Name, def.Name, v2Status.RootGeneration) {
 			continue
 		}
 		meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
@@ -1635,7 +1635,7 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			}
 			return 0, 0, false, openErr
 		}
-		due, dueErr := col.textV2IndexesMeetingMaintenancePolicy(ctx, policy)
+		due, dueErr := col.textV2IndexesMeetingMaintenancePolicy(ctx, m, policy)
 		if dueErr != nil {
 			if isBenignCollectionAutoMaintainError(dueErr) {
 				continue
@@ -1643,9 +1643,6 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 			return 0, 0, false, dueErr
 		}
 		for _, target := range due {
-			if m.isAutoMaintainTextBackedOff(meta.Name, target.indexName, target.rootGeneration) {
-				continue
-			}
 			targets = append(targets, autoMaintainTextV2Target{
 				collection:     col,
 				indexName:      target.indexName,

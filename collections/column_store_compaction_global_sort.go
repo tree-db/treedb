@@ -3336,6 +3336,19 @@ func (w *globalSortSpillBucketWriter) close() error {
 	return err
 }
 
+func estimateColumnDeclaredValueBytes(dv columnDeclaredValue) int64 {
+	// Include the struct footprint plus all retained variable-sized backing slices.
+	const structBytes int64 = 256
+	return structBytes +
+		int64(len(dv.String)) +
+		int64(len(dv.StringBytes)) +
+		int64(len(dv.Bytes)) +
+		int64(len(dv.DenseNumericVector)) +
+		int64(len(dv.Float32Vector))*4 +
+		int64(len(dv.Uint32List))*4 +
+		int64(len(dv.AdjacencyList))*4
+}
+
 func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 	if b == nil {
 		return 0
@@ -3357,7 +3370,9 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 		total += int64(len(c.bools))
 		total += int64(len(c.codes)) * 4
 		total += c.strDict.estimatedBytes()
-		total += int64(len(c.fallback)) * 256
+		for j := range c.fallback {
+			total += estimateColumnDeclaredValueBytes(c.fallback[j])
+		}
 	}
 	b.approxBytes = total
 	return total

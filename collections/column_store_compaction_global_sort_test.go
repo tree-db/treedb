@@ -1692,3 +1692,123 @@ func TestGlobalSortMergePhase1InMemFastPathAndSpillControl(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
+	// 1. Unit check: recomputeEstimatedBytes counts all backing slices on fallback values.
+	vecCol := ColumnStoreColumn{
+		Name:       "Vec",
+		Path:       "Vec",
+		ValueType:  ColumnStoreValueFloat32Vector,
+		VectorDims: 1024,
+		Owner:      TypedStorageOwnerColumnPart,
+	}
+	bkt := newCompactSortBucket([]ColumnStoreColumn{vecCol}, 0)
+	bkt.cols[0].fallback = append(bkt.cols[0].fallback, columnDeclaredValue{
+		Type:               ColumnStoreValueFloat32Vector,
+		Present:            true,
+		String:             strings.Repeat("s", 100),
+		StringBytes:        make([]byte, 120),
+		Bytes:              make([]byte, 200),
+		DenseNumericVector: make([]byte, 300),
+		Float32Vector:      make([]float32, 1024), // 4096 bytes
+		Uint32List:         make([]uint32, 50),    // 200 bytes
+		AdjacencyList:      make([]uint32, 25),    // 100 bytes
+	})
+	est := bkt.recomputeEstimatedBytes()
+	wantPayload := int64(256 + 100 + 120 + 200 + 300 + 1024*4 + 50*4 + 25*4)
+	if est < wantPayload {
+		t.Fatalf("recomputeEstimatedBytes()=%d want >= %d (must include fallback backing slices)", est, wantPayload)
+	}
+
+	// 2. Integration check: overlapping parts with highly compressible Float32Vector
+	// payloads whose pre-flight estimate fits inside memBudget, while retained decoded
+	// fallback payload bytes exceed memBudget, MUST fall back cleanly to Phase 2 spill.
+	ctx := context.Background()
+	const (
+		numParts    = 4
+		rowsPerPart = 64
+		totalRows   = numParts * rowsPerPart
+		vecDims     = 512 // 2048 bytes/row decoded (~512 KiB total decoded across 256 rows)
+		targetRows  = 128
+	)
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "a6_vec_spill",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "Vec", Path: "Vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: vecDims, Owner: TypedStorageOwnerColumnPart},
+				},
+				SortKey:                 []ColumnSortKey{{Column: "CounterID"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("a6_vec_spill")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Identical zero/constant vector compresses tightly on disk while expanding to
+	// 2048 bytes/row (> 512 KiB total) when decoded into fallback slices.
+	var vecBuilder strings.Builder
+	vecBuilder.WriteByte('[')
+	for i := 0; i < vecDims; i++ {
+		if i > 0 {
+			vecBuilder.WriteByte(',')
+		}
+		vecBuilder.WriteByte('0')
+	}
+	vecBuilder.WriteByte(']')
+	vecJSON := vecBuilder.String()
+
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for r := 0; r < rowsPerPart; r++ {
+			globalIdx := p*rowsPerPart + r
+			counterID := int64((r*numParts + p) % 100)
+			ids[r] = []byte(fmt.Sprintf("%08d", globalIdx))
+			docs[r] = []byte(fmt.Sprintf(`{"CounterID":%d,"Vec":%s}`, counterID, vecJSON))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	// Budget comfortably exceeds the old flat estimate (~256*256B = ~64 KiB plus small
+	// compressed disk bytes) yet is well below the true ~512 KiB decoded vector payload.
+	const memBudget = 256 << 10
+	spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+	inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+
+	compacted, partsBefore, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, memBudget)
+	if err != nil {
+		t.Fatalf("compact(budget=%d): %v", memBudget, err)
+	}
+	if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+		t.Fatalf("compact: compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+			compacted, partsBefore, rowsCompacted, numParts, totalRows)
+	}
+	spillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+	inMemCount := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+	if inMemCount != 0 {
+		t.Fatalf("expected in-mem fast path to fall back to spill when decoded fallback payload exceeds budget, got inMemCount=%d", inMemCount)
+	}
+	if spillChunks == 0 {
+		t.Fatalf("expected Phase 1 scatter spill chunks > 0 after fallback payload exceeded budget, got 0")
+	}
+}

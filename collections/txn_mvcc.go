@@ -366,9 +366,11 @@ type txnSavepointCollection struct {
 	snapExisted   map[string]bool
 	snapDocCache  map[string][]byte
 	snapBaseSeq   map[string]uint64
-	hasWrites     bool
-	meta          CollectionMeta
-	stagedCreated bool
+	hasWrites         bool
+	meta              CollectionMeta
+	nativeIncarnation uint64
+	nativeDocGen      uint64
+	stagedCreated     bool
 	stagedDropped bool
 	schemaAltered bool
 	indexAltered  bool
@@ -1726,7 +1728,7 @@ func (tx *Transaction) Savepoint(name string) error {
 						if spSnapDocCache == nil {
 							spSnapDocCache = make(map[string][]byte, len(st.writes))
 						}
-						spSnapDocCache[k] = append([]byte(nil), doc...)
+						spSnapDocCache[k] = doc
 					}
 				}
 				if st.snapBaseSeq != nil {
@@ -1744,9 +1746,11 @@ func (tx *Transaction) Savepoint(name string) error {
 			snapExisted:   spSnapExisted,
 			snapDocCache:  spSnapDocCache,
 			snapBaseSeq:   spSnapBaseSeq,
-			hasWrites:     st.hasWrites,
-			meta:          *st.meta.copy(),
-			stagedCreated: st.stagedCreated,
+			hasWrites:         st.hasWrites,
+			meta:              *st.meta.copy(),
+			nativeIncarnation: st.nativeIncarnation,
+			nativeDocGen:      st.nativeDocGen,
+			stagedCreated:     st.stagedCreated,
 			stagedDropped: st.stagedDropped,
 			schemaAltered: st.schemaAltered,
 			indexAltered:  st.indexAltered,
@@ -1806,7 +1810,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 					st.snapDocCache = make(map[string][]byte, len(saved.snapDocCache))
 				}
 				for k, doc := range saved.snapDocCache {
-					st.snapDocCache[k] = append([]byte(nil), doc...)
+					st.snapDocCache[k] = doc
 				}
 			}
 			if len(saved.snapBaseSeq) > 0 {
@@ -1818,6 +1822,10 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				}
 			}
 			st.meta = *saved.meta.copy()
+			if saved.existedInSnap && saved.nativeIncarnation != 0 {
+				st.nativeIncarnation = saved.nativeIncarnation
+				st.nativeDocGen = saved.nativeDocGen
+			}
 			st.stagedCreated = saved.stagedCreated
 			st.stagedDropped = saved.stagedDropped
 			st.schemaAltered = saved.schemaAltered

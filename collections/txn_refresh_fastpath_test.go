@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -521,5 +522,53 @@ func TestTxnReadCommittedRefreshFastPath_ReleaseSavepointAdvancesWatermark(t *te
 	}
 	if got := mgr.minActiveTxnSeq(nil); got != rc.startSeq {
 		t.Fatalf("expected minActiveTxnSeq to advance to %d after ReleaseSavepoint, got %d", rc.startSeq, got)
+	}
+}
+
+func TestTxnReadCommittedRefreshFastPath_SavepointRestoresNativeIdentityOnRecreate(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_sp_recreate", true)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	if _, err := rc.Insert("rc_sp_recreate", []byte("k1"), []byte(`{"balance":10}`)); err != nil {
+		t.Fatalf("insert k1: %v", err)
+	}
+	if err := rc.Savepoint("sp1"); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if err := rc.StageReplaceAllDocuments("rc_sp_recreate", nil); err != nil {
+		t.Fatalf("stage replace all empty: %v", err)
+	}
+
+	// Concurrently drop and recreate the collection.
+	if _, err := mgr.DropCollection("rc_sp_recreate"); err != nil {
+		t.Fatalf("drop collection: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rc_sp_recreate"}); err != nil {
+		t.Fatalf("recreate collection: %v", err)
+	}
+
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("refresh after recreate: %v", err)
+	}
+	if err := rc.RollbackToSavepoint("sp1"); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+	if err := rc.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict after concurrent drop+recreate, got: %v", err)
+	}
+
+	// Verify the recreated collection remains empty.
+	col, err := mgr.OpenCollection("rc_sp_recreate")
+	if err != nil {
+		t.Fatalf("open recreated collection: %v", err)
+	}
+	doc, err := col.Get([]byte("k1"))
+	if err == nil && doc != nil {
+		t.Fatalf("expected recreated collection to remain empty, got %q", string(doc))
 	}
 }

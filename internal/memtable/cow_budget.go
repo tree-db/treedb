@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"treedb.dev/internal/retainedalloc"
@@ -69,9 +70,10 @@ const (
 	cowFastLeasesMask    = (uint64(1) << 23) - 1
 	cowFastShardFrozen   = uint64(1) << 63
 
-	cowLeaseStateOpen   uint32 = 0
-	cowLeaseStateClosed uint32 = 1
-	cowLeaseStateLocked uint32 = 2
+	cowLeaseStateOpen     uint32 = 0
+	cowLeaseStateClosed   uint32 = 1
+	cowLeaseStateLocked   uint32 = 2
+	cowLeaseStateResizing uint32 = 3
 )
 
 type cowFastExtShard struct {
@@ -367,6 +369,34 @@ func (b *COWBudget) tryFastRelease(idx uint8, charge uint64) bool {
 	}
 }
 
+func (b *COWBudget) tryFastResize(idx uint8, oldCharge, target uint64) bool {
+	s := &b.fastExt.shards[idx]
+	for {
+		cur := s.state.Load()
+		if cur&cowFastShardFrozen != 0 {
+			return false
+		}
+		avail := cur & cowFastAvailMask
+		var newAvail uint64
+		if target > oldCharge {
+			delta := target - oldCharge
+			if delta > avail {
+				return false
+			}
+			newAvail = avail - delta
+		} else {
+			newAvail = avail + (oldCharge - target)
+		}
+		next := (cur &^ cowFastAvailMask) | newAvail
+		if s.state.CompareAndSwap(cur, next) {
+			if target > oldCharge && newAvail < s.minAvail.Load() {
+				s.recordMinAvail(newAvail)
+			}
+			return true
+		}
+	}
+}
+
 func (b *COWBudget) tryCarveFastShardLocked(idx uint8, charge uint64) bool {
 	if b.fastExt == nil || b.maintenanceChild || b.closed || charge > cowFastExtMaxLease {
 		return false
@@ -491,6 +521,10 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 		if st == cowLeaseStateLocked {
 			return !l.closed
 		}
+		if st == cowLeaseStateResizing {
+			runtime.Gosched()
+			continue
+		}
 		if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateLocked) {
 			idx := l.fastSlot - 1
 			s := &b.fastExt.shards[idx]
@@ -535,7 +569,7 @@ func (l *COWExternalLease) isClosedLocked() bool {
 		if st == cowLeaseStateClosed {
 			return true
 		}
-		if st == cowLeaseStateOpen {
+		if st == cowLeaseStateOpen || st == cowLeaseStateResizing {
 			return false
 		}
 	}
@@ -669,6 +703,9 @@ func (b *COWBudget) AcquireExternalValue(bytes uint64) (COWExternalLease, error)
 		if b.tryFastAcquire(idx, bytes) {
 			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx + 1, embedded: true}, nil
 		}
+		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, bytes) {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx2 + 1, embedded: true}, nil
+		}
 	}
 	return b.acquireExternalValueSlow(idx, bytes, fastEligible)
 }
@@ -733,6 +770,9 @@ func (b *COWBudget) acquireExternal(bytes uint64, nativeSource bool) (*COWExtern
 		if b.tryFastAcquire(idx, charge) {
 			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx + 1}, nil
 		}
+		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, charge) {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx2 + 1}, nil
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -778,6 +818,38 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 		return ErrCOWCapacity
 	}
 	b := l.budget
+	if slot := l.fastSlot; slot != 0 {
+		for {
+			st := atomic.LoadUint32(&l.state)
+			if st == cowLeaseStateClosed {
+				return ErrCOWClosed
+			}
+			if st == cowLeaseStateLocked {
+				break
+			}
+			if st == cowLeaseStateResizing {
+				runtime.Gosched()
+				continue
+			}
+			if target > cowFastExtMaxLease {
+				break
+			}
+			if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateResizing) {
+				oldCharge := l.charge
+				if target == oldCharge {
+					atomic.StoreUint32(&l.state, cowLeaseStateOpen)
+					return nil
+				}
+				if b.tryFastResize(slot-1, oldCharge, target) {
+					l.charge = target
+					atomic.StoreUint32(&l.state, cowLeaseStateOpen)
+					return nil
+				}
+				atomic.StoreUint32(&l.state, cowLeaseStateOpen)
+				break
+			}
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.promoteFastLeaseLocked(l) {
@@ -816,19 +888,29 @@ func (l *COWExternalLease) Close() {
 	}
 	b := l.budget
 	if slot := l.fastSlot; slot != 0 {
-		if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateClosed) {
-			if b.tryFastRelease(slot-1, l.charge) {
+		for {
+			st := atomic.LoadUint32(&l.state)
+			if st == cowLeaseStateClosed {
 				return
 			}
-			b.mu.Lock()
-			b.refundFrozenFastLeaseLocked(slot-1, l.charge)
-			b.releaseControlLocked()
-			b.mu.Unlock()
-			b.releaseMaintenanceReservation()
-			return
-		}
-		if atomic.LoadUint32(&l.state) == cowLeaseStateClosed {
-			return
+			if st == cowLeaseStateLocked {
+				break
+			}
+			if st == cowLeaseStateResizing {
+				runtime.Gosched()
+				continue
+			}
+			if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateClosed) {
+				if b.tryFastRelease(slot-1, l.charge) {
+					return
+				}
+				b.mu.Lock()
+				b.refundFrozenFastLeaseLocked(slot-1, l.charge)
+				b.releaseControlLocked()
+				b.mu.Unlock()
+				b.releaseMaintenanceReservation()
+				return
+			}
 		}
 	}
 	b.mu.Lock()

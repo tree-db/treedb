@@ -213,6 +213,80 @@ func BenchmarkCollectRewriteSwapPointerMatches_DeltaTracking(b *testing.B) {
 	b.Run("WithDelta", func(b *testing.B) { bench(b, true) })
 }
 
+func BenchmarkCollectRewriteSwapPointerMatches_Sparse(b *testing.B) {
+	const totalKeys = 65536
+	const sparseSwaps = 32
+	dir := b.TempDir()
+	db, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+		ValueLog: ValueLogOptions{
+			ForcePointers: true,
+		},
+	})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	oldPtrs := appendPointersInNewSegmentBench(b, dir, 0, 1, 100000, totalKeys, func(int) []byte { return []byte("old-payload-value") })
+	newPtrs := appendPointersInNewSegmentBench(b, dir, 0, 2, 200000, sparseSwaps, func(int) []byte { return []byte("new-payload-value") })
+
+	bt, ok := db.NewBatch().(*Batch)
+	if !ok {
+		b.Fatalf("NewBatch type assertion failed")
+	}
+	stride := totalKeys / sparseSwaps
+	swaps := make([]rewriteSwap, 0, sparseSwaps)
+	for i := 0; i < totalKeys; i++ {
+		var key [8]byte
+		binary.BigEndian.PutUint64(key[:], uint64(i+1))
+		if err := bt.SetPointer(key[:], oldPtrs[i]); err != nil {
+			_ = bt.Close()
+			b.Fatalf("SetPointer(%d): %v", i, err)
+		}
+		if i%stride == 0 && len(swaps) < sparseSwaps {
+			keyCopy := append([]byte(nil), key[:]...)
+			swaps = append(swaps, rewriteSwap{
+				key:    keyCopy,
+				oldPtr: oldPtrs[i],
+				newPtr: newPtrs[len(swaps)],
+			})
+		}
+	}
+	if err := bt.Write(); err != nil {
+		_ = bt.Close()
+		b.Fatalf("seed Write: %v", err)
+	}
+	_ = bt.Close()
+
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.state == nil {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		b.Fatalf("missing snapshot state")
+	}
+	defer func() { _ = snap.Close() }()
+
+	batch := batchpkg.Acquire(db.valueLogManager, db.InlineThreshold())
+	defer batchpkg.Release(batch)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batch.Reset()
+		delta, err := collectRewriteSwapPointerMatches(&snap.tree, batch, swaps, true)
+		if err != nil {
+			b.Fatalf("collectRewriteSwapPointerMatches: %v", err)
+		}
+		if len(batch.SortedEntries()) != len(swaps) {
+			b.Fatalf("matched %d, want %d", len(batch.SortedEntries()), len(swaps))
+		}
+		releaseValueLogRefDelta(delta)
+	}
+}
+
 func setupRewriteSwapMatchBench(tb testing.TB, swapCount int) (*DB, []rewriteSwap, func()) {
 	tb.Helper()
 	dir, err := os.MkdirTemp("", "treedb-vlog-rewrite-swap-bench-*")

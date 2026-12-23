@@ -8735,6 +8735,8 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	return nil
 }
 
+const rewriteSwapSeekAfterSteps = 16
+
 func collectRewriteSwapPointerMatches(tr *tree.Tree, b *batch.Batch, swaps []rewriteSwap, trackValueLogRefDelta bool) (*valueLogRefDelta, error) {
 	if tr == nil || b == nil || len(swaps) == 0 {
 		return nil, nil
@@ -8751,12 +8753,30 @@ func collectRewriteSwapPointerMatches(tr *tree.Tree, b *batch.Batch, swaps []rew
 	var delta *valueLogRefDelta
 
 	for i, swap := range swaps {
+		if !it.Valid() {
+			break
+		}
+		steps := 0
 		for it.Valid() {
 			curr := it.UnsafeKey()
 			cmp := bytes.Compare(curr, swap.key)
 			if cmp < 0 {
-				it.Next()
-				continue
+				if steps < rewriteSwapSeekAfterSteps {
+					it.Next()
+					steps++
+					continue
+				}
+				// Sparse swaps spanning wide key ranges must not linearly scan
+				// (and decompress) every intermediate outer-leaf frame while
+				// holding db.writeMu.
+				it.Seek(swap.key)
+				if !it.Valid() {
+					break
+				}
+				cmp = bytes.Compare(it.UnsafeKey(), swap.key)
+				if cmp != 0 {
+					break
+				}
 			}
 			if cmp > 0 {
 				break

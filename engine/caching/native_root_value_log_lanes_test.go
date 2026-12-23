@@ -93,8 +93,12 @@ func TestCachingValueLogAppenderIndependentHotWritersPreserveOrderAfterReopen(t 
 	}
 
 	values := make([][]byte, len(lanes)*8)
+	minPerVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
+	if minPerVal < 1024 {
+		minPerVal = 1024
+	}
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte(i + 1)}, 1024+i)
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, minPerVal+i)
 	}
 	ptrs, err := backend.AppendValueLogValues(values)
 	if err != nil {
@@ -233,8 +237,9 @@ func TestReconcileSplitValueLogWritersDoesNotSpuriouslyRotateSharedNativeRootLan
 
 	appender := newCachingValueLogAppender(db, &db.lanes[0])
 	values := make([][]byte, 16)
+	perVal := (valueLogSmallAppendSingleLaneBytes + len(values) - 1) / len(values)
 	for i := range values {
-		values[i] = bytes.Repeat([]byte{byte('a' + i)}, 256)
+		values[i] = bytes.Repeat([]byte{byte('a' + i)}, perVal)
 	}
 	if _, err := appender.AppendValues(values); err != nil {
 		t.Fatalf("AppendValues: %v", err)
@@ -245,11 +250,18 @@ func TestReconcileSplitValueLogWritersDoesNotSpuriouslyRotateSharedNativeRootLan
 
 	beforeSeq := make([]int, len(lanes))
 	beforePath := make([]string, len(lanes))
+	distinctPaths := make(map[string]struct{}, len(lanes))
 	for i, l := range lanes {
 		l.vlogMu.Lock()
 		beforeSeq[i] = l.vlogSeq
 		beforePath[i] = l.vlogPath
 		l.vlogMu.Unlock()
+		if beforePath[i] != "" {
+			distinctPaths[beforePath[i]] = struct{}{}
+		}
+	}
+	if len(distinctPaths) != len(lanes) {
+		t.Fatalf("expected %d distinct nonempty shared writer paths before reconcile, got %d: %v", len(lanes), len(distinctPaths), beforePath)
 	}
 
 	beforeEntries, err := os.ReadDir(db.valueLogDir)
@@ -836,4 +848,131 @@ func TestSyncValueLogDirCoalescedConcurrencyErrorAndOrdering(t *testing.T) {
 			t.Fatalf("durabilitycut lane creation should bypass coalesced dir sync: calls before=%d after=%d", beforeCalls, got)
 		}
 	})
+}
+
+func TestNativeRootValueLogAppend_SmallBatchUsesSingleLane(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(4)
+	lanes := db.nativeRootValueLogAppendLanesSnapshot()
+	if len(lanes) != 4 || !db.nativeRootValueLogAppendShared {
+		t.Fatalf("expected 4 shared native-root append lanes, got len=%d shared=%v", len(lanes), db.nativeRootValueLogAppendShared)
+	}
+	appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
+
+	// Small batches (< 1 MiB) across appendRecords, AppendValues, and
+	// AppendValuesWithMaxWorkers must stay on canonical lane 0 instead of
+	// opening 4 tiny segment files.
+	small := make([]valuelog.Record, 16)
+	smallVals := make([][]byte, 16)
+	for i := range small {
+		v := bytes.Repeat([]byte{byte('a' + i)}, 1024)
+		small[i] = valuelog.Record{RID: uint64(i + 1), Value: v}
+		smallVals[i] = v
+	}
+	if _, err := appender.appendRecords(small); err != nil {
+		t.Fatalf("appendRecords(small): %v", err)
+	}
+	if _, err := appender.AppendValues(smallVals); err != nil {
+		t.Fatalf("AppendValues(small): %v", err)
+	}
+	if _, err := appender.AppendValuesWithMaxWorkers(smallVals, 4); err != nil {
+		t.Fatalf("AppendValuesWithMaxWorkers(small): %v", err)
+	}
+	// Legacy selectors that would otherwise pick a non-zero lane must still stay on lane 0.
+	if _, err := appender.appendRecords([]valuelog.Record{{RID: 2, Value: bytes.Repeat([]byte("s"), 1024)}}); err != nil {
+		t.Fatalf("appendRecords(small RID=2): %v", err)
+	}
+	appender.nextLaneRR.Store(1)
+	if _, err := appender.AppendValuesWithMaxWorkers(smallVals, 1); err != nil {
+		t.Fatalf("AppendValuesWithMaxWorkers(small maxWorkers=1 nextLaneRR=1): %v", err)
+	}
+	openedAfterSmall := 0
+	for i, l := range lanes {
+		l.vlogMu.Lock()
+		opened := l.vlogPath != "" || l.vlog != nil
+		l.vlogMu.Unlock()
+		if opened {
+			openedAfterSmall++
+			if i != 0 {
+				t.Fatalf("expected small batch to stay on canonical lane 0, but lane %d opened", i)
+			}
+		}
+	}
+	if openedAfterSmall != 1 {
+		t.Fatalf("openedAfterSmall = %d, want 1", openedAfterSmall)
+	}
+
+	// Large batch (>= 1 MiB) must still stripe across all 4 shared lanes.
+	large := make([]valuelog.Record, 16)
+	for i := range large {
+		large[i] = valuelog.Record{RID: uint64(100 + i), Value: bytes.Repeat([]byte{byte('A' + i)}, 128<<10)}
+	}
+	if _, err := appender.appendRecords(large); err != nil {
+		t.Fatalf("appendRecords(large): %v", err)
+	}
+	openedAfterLarge := 0
+	for _, l := range lanes {
+		l.vlogMu.Lock()
+		opened := l.vlogPath != "" || l.vlog != nil
+		l.vlogMu.Unlock()
+		if opened {
+			openedAfterLarge++
+		}
+	}
+	if openedAfterLarge != 4 {
+		t.Fatalf("openedAfterLarge = %d, want 4", openedAfterLarge)
+	}
+}
+
+func TestNativeRootValueLogAppend_LargeSingletonsDistributeByRID(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(4)
+	lanes := db.nativeRootValueLogAppendLanesSnapshot()
+	appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
+	payload := bytes.Repeat([]byte("L"), valueLogSmallAppendSingleLaneBytes)
+	files := make(map[uint32]struct{}, len(lanes))
+	for i := 0; i < len(lanes); i++ {
+		ptrs, err := appender.AppendValues([][]byte{payload})
+		if err != nil {
+			t.Fatalf("AppendValues(large singleton %d): %v", i, err)
+		}
+		files[ptrs[0].FileID] = struct{}{}
+	}
+	if len(files) != len(lanes) {
+		t.Fatalf("large singleton appends opened %d files, want %d: %v", len(files), len(lanes), files)
+	}
 }

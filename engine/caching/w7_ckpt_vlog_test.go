@@ -82,7 +82,7 @@ func TestW7CkptConcurrentAppendValuesPreservesIntegrityAndBalance(t *testing.T) 
 	appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
 
 	// Single caller on a fresh appender must fan out across all lanes.
-	singleVals := w7CkptMakeBSONLikePayloads(width*4, 600, 1)
+	singleVals := w7CkptMakeBSONLikePayloads(width*4, (valueLogSmallAppendSingleLaneBytes+width*4-1)/(width*4), 1)
 	singlePtrs, err := appender.AppendValues(singleVals)
 	if err != nil {
 		t.Fatalf("single AppendValues: %v", err)
@@ -106,7 +106,7 @@ func TestW7CkptConcurrentAppendValuesPreservesIntegrityAndBalance(t *testing.T) 
 	// inflight balanced back to zero.
 	const (
 		callers       = 4
-		batchesPerCal = 16
+		batchesPerCal = 8
 		batchSize     = 256
 	)
 	type result struct {
@@ -122,7 +122,7 @@ func TestW7CkptConcurrentAppendValuesPreservesIntegrityAndBalance(t *testing.T) 
 			defer wg.Done()
 			local := make([]result, 0, batchesPerCal)
 			for b := 0; b < batchesPerCal; b++ {
-				vals := w7CkptMakeBSONLikePayloads(batchSize, 600, cid*1000+b)
+				vals := w7CkptMakeBSONLikePayloads(batchSize, (valueLogSmallAppendSingleLaneBytes+batchSize-1)/batchSize, cid*1000+b)
 				ptrs, err := appender.AppendValues(vals)
 				if err != nil {
 					errCh <- err
@@ -242,7 +242,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		// because durable external-RID command WAL commits depend on the directory
 		// entry being crash-durable before Checkpoint().
 		appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
-		vals := w7CkptMakeBSONLikePayloads(width*8, 600, 99)
+		vals := w7CkptMakeBSONLikePayloads(width*8, (valueLogSmallAppendSingleLaneBytes+width*8-1)/(width*8), 99)
 		ptrs, err := appender.AppendValues(vals)
 		if err != nil {
 			t.Fatalf("AppendValues: %v", err)
@@ -277,7 +277,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		}
 
 		appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
-		vals := w7CkptMakeBSONLikePayloads(width*8, 600, 101)
+		vals := w7CkptMakeBSONLikePayloads(width*8, (valueLogSmallAppendSingleLaneBytes+width*8-1)/(width*8), 101)
 		ptrs, err := appender.AppendValues(vals)
 		if err != nil {
 			t.Fatalf("AppendValues: %v", err)
@@ -363,7 +363,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 
 		// Initial segment creation defers parent-dir sync until the first checkpoint.
 		appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
-		vals := w7CkptMakeBSONLikePayloads(width*8, 600, 107)
+		vals := w7CkptMakeBSONLikePayloads(width*8, (valueLogSmallAppendSingleLaneBytes+width*8-1)/(width*8), 107)
 		if _, err := appender.AppendValues(vals); err != nil {
 			t.Fatalf("AppendValues: %v", err)
 		}
@@ -420,7 +420,7 @@ func TestW7CkptExternalRefSyncHandlesClosedWriterAndRotatedAuxLane(t *testing.T)
 		t.Fatalf("lanes=%d want %d", len(lanes), width)
 	}
 	appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
-	vals := w7CkptMakeBSONLikePayloads(width*8, 600, 123)
+	vals := w7CkptMakeBSONLikePayloads(width*8, (valueLogSmallAppendSingleLaneBytes+width*8-1)/(width*8), 123)
 	if _, err := appender.AppendValues(vals); err != nil {
 		t.Fatalf("AppendValues: %v", err)
 	}

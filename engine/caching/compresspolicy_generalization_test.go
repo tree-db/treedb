@@ -307,7 +307,7 @@ func TestCP5_NonDictCodecScanIgnoresDictLZ4AndHonorsDisableGenerational(t *testi
 	values := make([][]byte, 32)
 	var history bytes.Buffer
 	for i := range values {
-		v := []byte(fmt.Sprintf(`{"$type":"app.bsky.feed.post","createdAt":"2026-04-01T12:00:%02d.000Z","did":"did:plc:%08x","text":"dict_lz4 header scan regression record %06d repeated json payload"}`, i%60, i*2654435761, i))
+		v := []byte(fmt.Sprintf(`{"$type":"app.bsky.feed.post","createdAt":"2026-04-01T12:00:%02d.000Z","did":"did:plc:%08x","text":"dict_lz4 header scan regression record %06d repeated json payload"}`, i%60, uint32(i)*2654435761, i))
 		values[i] = v
 		history.Write(v)
 	}

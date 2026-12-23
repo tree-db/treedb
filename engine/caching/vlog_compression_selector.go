@@ -879,15 +879,19 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 			if k < 1 {
 				k = 1
 			}
+			overhead := frameHeaderOverhead(k)
 			groupRaw := int64(unitPayloadBytes) * int64(k)
 			if unitPayloadBytes <= 0 || groupRaw <= 0 {
-				return frameHeaderOverhead(k)
+				return overhead
+			}
+			if groupRaw > refRaw {
+				return (overhead*refRaw + groupRaw/2) / groupRaw
 			}
 			frames := (refRaw + groupRaw - 1) / groupRaw
 			if frames < 1 {
 				frames = 1
 			}
-			return frames * frameHeaderOverhead(k)
+			return frames * overhead
 		}
 		var headerBytes int64
 		var decodeNs int64

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 )
@@ -184,5 +186,117 @@ func TestPrivateCOWLeafPackSourceHandoffAdmissionAndExactWitness(t *testing.T) {
 	}
 	if stagingCalls != 0 {
 		t.Fatalf("pre-handoff failure started %d private copies", stagingCalls)
+	}
+}
+
+func TestPrivateCOWLeafPackSourceHandoffPreservesSameEpochGrouping(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		priorCommitOffset uint64
+		wantNewGen        bool
+	}{
+		{name: "same-commit-existing-writable", priorCommitOffset: 0, wantNewGen: false},
+		{name: "new-epoch-groups-multiple-successors", priorCommitOffset: 1, wantNewGen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, leafLog, _ := openLeafGenerationPackTestDB(t)
+			prepareLeafGenerationPackTestCandidate(t, d, leafLog, 1024)
+			owner := transactionowner.New()
+			if err := d.BindPrivateCOWOwner(owner); err != nil {
+				t.Fatal(err)
+			}
+			d.nativeSemanticActive.Store(true)
+
+			// Ensure the current writable generation is nonempty at the exact
+			// commit epoch under test before handoff rotates two successors.
+			if err := leafLog.rotateLeaf(); err != nil {
+				t.Fatal(err)
+			}
+			_, currentFID := currentLeafSegmentOrFatal(t, leafLog)
+			beforeToken, ok := d.StateToken()
+			if !ok {
+				t.Fatal("missing state token")
+			}
+			if beforeToken.CommitSeq <= tc.priorCommitOffset {
+				t.Fatalf("unexpected commit seq %d for offset %d", beforeToken.CommitSeq, tc.priorCommitOffset)
+			}
+			regCommit := beforeToken.CommitSeq - tc.priorCommitOffset
+			d.writeMu.Lock()
+			err := d.noteCreatedLeafGenerationFileIDs(regCommit, []uint32{currentFID})
+			d.writeMu.Unlock()
+			if err != nil {
+				t.Fatalf("noteCreatedLeafGenerationFileIDs: %v", err)
+			}
+			if err := d.publishLeafGenerationState(false); err != nil {
+				t.Fatalf("publishLeafGenerationState: %v", err)
+			}
+			beforeManifest := d.leafGenerationManifest.clone()
+			beforeCurrent := beforeManifest.Generations[beforeManifest.currentGenerationIndex()]
+			if beforeCurrent.PublishedCommitSeq != regCommit {
+				t.Fatalf("beforeCurrent.PublishedCommitSeq=%d, want %d", beforeCurrent.PublishedCommitSeq, regCommit)
+			}
+			var sourceID uint32
+			for _, g := range beforeManifest.Generations {
+				if g.State == leafGenerationStateSealed && len(g.FileIDs) > 0 {
+					sourceID = g.FileIDs[0]
+					break
+				}
+			}
+			if sourceID == 0 {
+				t.Fatal("missing sealed source file ID")
+			}
+
+			var succIDs []uint32
+			originalLog := d.leafPageLog
+			observed := &packHandoffObservedLog{
+				packHandoffCachedLog: packHandoffCachedLog{LeafPageLog: originalLog},
+				handoff: func(context.Context, *transactionowner.Owner, []LeafPageLogPackSource) error {
+					for range 2 {
+						if err := leafLog.rotateLeaf(); err != nil {
+							return err
+						}
+						_, fid := currentLeafSegmentOrFatal(t, leafLog)
+						succIDs = append(succIDs, page.ValueLogSegmentID(fid))
+					}
+					return nil
+				},
+			}
+			d.SetLeafPageLog(observed)
+			t.Cleanup(func() { d.SetLeafPageLog(originalLog) })
+
+			set := d.valueLogManager.CurrentSetNoRefresh()
+			if set == nil {
+				t.Fatal("missing value log set")
+			}
+			defer d.valueLogManager.Release(set)
+			transition, err := d.handoffPrivateCOWLeafPackSources(context.Background(), owner, set, []uint32{sourceID})
+			if err != nil {
+				t.Fatalf("handoffPrivateCOWLeafPackSources: %v", err)
+			}
+			if !transition.changed {
+				t.Fatal("expected handoff reconciliation to publish successor files")
+			}
+			afterManifest := d.leafGenerationManifest
+			afterCurrent := afterManifest.Generations[afterManifest.currentGenerationIndex()]
+			if tc.wantNewGen {
+				if got, want := len(afterManifest.Generations), len(beforeManifest.Generations)+1; got != want {
+					t.Fatalf("len(Generations)=%d, want %d (%+v)", got, want, afterManifest.Generations)
+				}
+				if got, want := afterCurrent.FileIDs, succIDs; !reflect.DeepEqual(got, want) {
+					t.Fatalf("new-epoch current FileIDs=%v, want %v", got, want)
+				}
+			} else {
+				if got, want := len(afterManifest.Generations), len(beforeManifest.Generations); got != want {
+					t.Fatalf("len(Generations)=%d, want %d (%+v)", got, want, afterManifest.Generations)
+				}
+				if got, want := afterManifest.CurrentGenerationID, beforeManifest.CurrentGenerationID; got != want {
+					t.Fatalf("CurrentGenerationID=%d, want %d", got, want)
+				}
+				wantFiles := append(append([]uint32(nil), beforeCurrent.FileIDs...), succIDs...)
+				if got := afterCurrent.FileIDs; !reflect.DeepEqual(got, wantFiles) {
+					t.Fatalf("same-epoch current FileIDs=%v, want %v", got, wantFiles)
+				}
+			}
+		})
 	}
 }

@@ -1272,3 +1272,99 @@ func TestStagedLeafGenerationManifestWithPending_OutOfOrderCommitSeqDoesNotSuppr
 		t.Fatalf("staged manifest omitted higher-seq pending file %d", raw14)
 	}
 }
+
+func TestReconcileLeafGenerationManifestWithFiles_CogroupSameCommitOption(t *testing.T) {
+	makeRaw := func(seq uint32) (leafGenerationBootstrapFile, uint32) {
+		fid, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", seq, err)
+		}
+		raw := page.ValueLogSegmentID(fid)
+		return leafGenerationBootstrapFile{rawFileID: raw, lane: rewriteLeafLogLaneID, seq: seq}, raw
+	}
+	f1, raw1 := makeRaw(1)
+	f2, raw2 := makeRaw(2)
+	f3, raw3 := makeRaw(3)
+	files := []leafGenerationBootstrapFile{f1, f2, f3}
+
+	baseSameCommit := &leafGenerationManifest{
+		Version:             leafGenerationManifestVersion,
+		CurrentGenerationID: 1,
+		NextGenerationID:    2,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateWritable, FileIDs: []uint32{raw1}, CreatedCommitSeq: 10, PublishedCommitSeq: 10},
+		},
+	}
+
+	// Reopen recovery path: never co-groups unknown tail files at a single reopen commitSeq.
+	recovered, changed, err := reconcileLeafGenerationManifestWithFiles(baseSameCommit, files, 10)
+	if err != nil {
+		t.Fatalf("reconcileLeafGenerationManifestWithFiles: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected recovery reconciliation to change manifest")
+	}
+	if got, want := len(recovered.Generations), 3; got != want {
+		t.Fatalf("recovery len(Generations)=%d, want %d (%+v)", got, want, recovered.Generations)
+	}
+	for i, want := range []struct {
+		id    uint64
+		state string
+		files []uint32
+	}{
+		{1, leafGenerationStateSealed, []uint32{raw1}},
+		{2, leafGenerationStateSealed, []uint32{raw2}},
+		{3, leafGenerationStateWritable, []uint32{raw3}},
+	} {
+		g := recovered.Generations[i]
+		if g.GenerationID != want.id || g.State != want.state || !reflect.DeepEqual(g.FileIDs, want.files) {
+			t.Fatalf("recovery gen[%d]=%+v, want id=%d state=%s files=%v", i, g, want.id, want.state, want.files)
+		}
+	}
+
+	// Live handoff path, same commitSeq as current nonempty writable generation:
+	// keeps all same-epoch successors in the existing generation.
+	liveSame, changed, err := reconcileLeafGenerationManifestWithFilesOptions(baseSameCommit, files, 10, true)
+	if err != nil {
+		t.Fatalf("reconcileLeafGenerationManifestWithFilesOptions(same): %v", err)
+	}
+	if !changed {
+		t.Fatal("expected live reconciliation to change manifest")
+	}
+	if got, want := len(liveSame.Generations), 1; got != want {
+		t.Fatalf("live same-epoch len(Generations)=%d, want %d (%+v)", got, want, liveSame.Generations)
+	}
+	if liveSame.CurrentGenerationID != 1 || liveSame.Generations[0].State != leafGenerationStateWritable {
+		t.Fatalf("live same-epoch current=%+v", liveSame.Generations[0])
+	}
+	if got, want := liveSame.Generations[0].FileIDs, []uint32{raw1, raw2, raw3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("live same-epoch FileIDs=%v, want %v", got, want)
+	}
+
+	// Live handoff path, newer commitSeq than current nonempty writable generation:
+	// seals the previous generation once and groups both new successors together.
+	basePriorCommit := &leafGenerationManifest{
+		Version:             leafGenerationManifestVersion,
+		CurrentGenerationID: 1,
+		NextGenerationID:    2,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateWritable, FileIDs: []uint32{raw1}, CreatedCommitSeq: 9, PublishedCommitSeq: 9},
+		},
+	}
+	liveNewEpoch, changed, err := reconcileLeafGenerationManifestWithFilesOptions(basePriorCommit, files, 10, true)
+	if err != nil {
+		t.Fatalf("reconcileLeafGenerationManifestWithFilesOptions(new epoch): %v", err)
+	}
+	if !changed {
+		t.Fatal("expected live new-epoch reconciliation to change manifest")
+	}
+	if got, want := len(liveNewEpoch.Generations), 2; got != want {
+		t.Fatalf("live new-epoch len(Generations)=%d, want %d (%+v)", got, want, liveNewEpoch.Generations)
+	}
+	if liveNewEpoch.Generations[0].State != leafGenerationStateSealed || !reflect.DeepEqual(liveNewEpoch.Generations[0].FileIDs, []uint32{raw1}) {
+		t.Fatalf("live new-epoch gen[0]=%+v", liveNewEpoch.Generations[0])
+	}
+	if liveNewEpoch.Generations[1].GenerationID != 2 || liveNewEpoch.Generations[1].State != leafGenerationStateWritable || !reflect.DeepEqual(liveNewEpoch.Generations[1].FileIDs, []uint32{raw2, raw3}) {
+		t.Fatalf("live new-epoch gen[1]=%+v", liveNewEpoch.Generations[1])
+	}
+}

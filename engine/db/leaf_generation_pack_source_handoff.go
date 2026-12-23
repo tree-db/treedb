@@ -74,7 +74,7 @@ func (db *DB) handoffPrivateCOWLeafPackSources(ctx context.Context, owner *trans
 	if currentToken != transition.before {
 		return leafGenerationPackHandoffTransition{}, ErrRootPublicationBasisMismatch
 	}
-	changed, err := db.reconcileLeafGenerationManifestWithDirLocked(transition.before.CommitSeq)
+	changed, err := db.reconcileLeafGenerationManifestWithDirLockedOptions(transition.before.CommitSeq, true)
 	if err != nil {
 		return leafGenerationPackHandoffTransition{}, err
 	}

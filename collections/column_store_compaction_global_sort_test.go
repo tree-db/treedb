@@ -1803,7 +1803,72 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 
 	// Budget comfortably exceeds the old flat estimate (~256*256B = ~64 KiB plus small
 	// compressed disk bytes) yet is well below the true ~512 KiB decoded vector payload.
+	// Directly assert partitionInsertOnlyPartsInMemory returns
+	// errGlobalSortInMemBudgetExceeded for this fixture under memBudget
+	// (independent of whether preflight estimates would skip it).
 	const memBudget = 256 << 10
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	view, err := col.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
+		state.snap,
+		state.catalog,
+		state.meta.Name,
+		state.baseRoot,
+		state.cfg,
+		true,
+		columnManifestScanNoSidecars(),
+	)
+	if err != nil {
+		closeState()
+		t.Fatalf("prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars: %v", err)
+	}
+	typedRefsByGen, err := typedColumnPhysicalQueryRefsByGeneration(view)
+	if err != nil {
+		closeState()
+		t.Fatalf("typedColumnPhysicalQueryRefsByGeneration: %v", err)
+	}
+	colRoutes, expectedRowCols, _, err := state.buildInsertOnlyColumnRoutes()
+	if err != nil {
+		closeState()
+		t.Fatalf("buildInsertOnlyColumnRoutes: %v", err)
+	}
+	typedFields := columnStoreTypedColumnPartFields(state.cfg)
+	sortColIdxInTyped := []int{0}
+	for i, f := range typedFields {
+		if f.Name == "CounterID" {
+			sortColIdxInTyped[0] = i
+			break
+		}
+	}
+	sortDirs := []ColumnSortDirection{ColumnSortAscending}
+	buckets, _, inMemErr := col.partitionInsertOnlyPartsInMemory(
+		ctx,
+		state,
+		view,
+		typedRefsByGen,
+		colRoutes,
+		expectedRowCols,
+		typedFields,
+		sortColIdxInTyped,
+		sortDirs,
+		nil,
+		1,
+		ColumnAssetReadIntegrityVerify,
+		memBudget,
+		memBudget,
+	)
+	for _, b := range buckets {
+		if b != nil {
+			b.reset(0)
+		}
+	}
+	closeState()
+	if !errors.Is(inMemErr, errGlobalSortInMemBudgetExceeded) {
+		t.Fatalf("partitionInsertOnlyPartsInMemory(budget=%d): err=%v want %v", memBudget, inMemErr, errGlobalSortInMemBudgetExceeded)
+	}
+
 	spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
 	inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
 

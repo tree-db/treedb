@@ -86,6 +86,9 @@ func getTxnRebaseCounters(m *CollectionManager) *txnRebaseCounters {
 	if v, ok := txnManagerRebaseCounters.Load(m); ok {
 		return v.(*txnRebaseCounters)
 	}
+	if m.isClosing() {
+		return nil
+	}
 	c := &txnRebaseCounters{}
 	actual, _ := txnManagerRebaseCounters.LoadOrStore(m, c)
 	return actual.(*txnRebaseCounters)
@@ -146,8 +149,16 @@ type txnRowLockShard struct {
 	locks map[txnKeyID]*txnRowLockEntry
 }
 
+type txnRowLockWaiter struct {
+	key     txnKeyID
+	mode    RowLockMode
+	holders []*Transaction
+}
+
 type txnRowLockTable struct {
-	shards [txnRowLockShards]txnRowLockShard
+	shards  [txnRowLockShards]txnRowLockShard
+	waitMu  sync.Mutex
+	waiting map[*Transaction]txnRowLockWaiter
 }
 
 func (m *CollectionManager) currentELRTicket() uint64 {
@@ -249,10 +260,17 @@ func getRowLockTable(m *CollectionManager) *txnRowLockTable {
 }
 
 func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}) {
+	acquired, waitCh, _ = t.tryAcquireCore(key, tx, mode, false)
+	return acquired, waitCh
+}
+
+func (t *txnRowLockTable) tryAcquireOrWait(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}, deadlock bool) {
+	return t.tryAcquireCore(key, tx, mode, true)
+}
+
+func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode RowLockMode, checkDeadlock bool) (acquired bool, waitCh <-chan struct{}, deadlock bool) {
 	s := &t.shards[txnRowLockShardIndex(key)]
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.locks == nil {
 		s.locks = make(map[txnKeyID]*txnRowLockEntry)
 	}
@@ -263,20 +281,85 @@ func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLock
 			waitCh:  make(chan struct{}),
 		}
 		s.locks[key] = entry
-		return true, nil
+		s.mu.Unlock()
+		return true, nil, false
 	}
+	var conflicts []*Transaction
 	for other, otherMode := range entry.holders {
 		if other == tx {
 			continue
 		}
 		if rowLockModesConflict(otherMode, mode) {
-			return false, entry.waitCh
+			if !checkDeadlock {
+				waitCh = entry.waitCh
+				s.mu.Unlock()
+				return false, waitCh, false
+			}
+			conflicts = append(conflicts, other)
 		}
+	}
+	if len(conflicts) > 0 {
+		waitCh = entry.waitCh
+		s.mu.Unlock()
+		t.waitMu.Lock()
+		if t.detectDeadlockLocked(tx, conflicts) {
+			delete(t.waiting, tx)
+			t.waitMu.Unlock()
+			return false, nil, true
+		}
+		if t.waiting == nil {
+			t.waiting = make(map[*Transaction]txnRowLockWaiter)
+		}
+		t.waiting[tx] = txnRowLockWaiter{key: key, mode: mode, holders: conflicts}
+		t.waitMu.Unlock()
+		return false, waitCh, false
 	}
 	if prev, ok := entry.holders[tx]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 		entry.holders[tx] = mode
 	}
-	return true, nil
+	s.mu.Unlock()
+	return true, nil, false
+}
+
+func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders []*Transaction) bool {
+	if len(t.waiting) == 0 || len(startHolders) == 0 {
+		return false
+	}
+	visited := make(map[*Transaction]struct{}, len(startHolders))
+	stack := make([]*Transaction, 0, len(startHolders))
+	for _, h := range startHolders {
+		if h == self {
+			return true
+		}
+		if _, seen := visited[h]; !seen {
+			visited[h] = struct{}{}
+			stack = append(stack, h)
+		}
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		w, ok := t.waiting[cur]
+		if !ok {
+			continue
+		}
+		for _, next := range w.holders {
+			if next == self {
+				return true
+			}
+			if _, seen := visited[next]; !seen {
+				visited[next] = struct{}{}
+				stack = append(stack, next)
+			}
+		}
+	}
+	return false
+}
+
+func (t *txnRowLockTable) clearWait(tx *Transaction) {
+	t.waitMu.Lock()
+	delete(t.waiting, tx)
+	t.waitMu.Unlock()
 }
 
 func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLockMode) {
@@ -492,6 +575,7 @@ type Transaction struct {
 	elrDepTicket       uint64
 	forceFullRefresh   bool
 	closed             bool
+	closeCh            chan struct{}
 	beforeNativeBegin  func()
 	beforeNativeCommit func()
 	testCommitWriteErr error
@@ -2054,15 +2138,26 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 		done = ctx.Done()
 	}
 	for _, k := range keys {
+		waited := false
 		for {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
+					if waited {
+						tbl.clearWait(tx)
+					}
 					rollbackAcquired()
 					return err
 				}
 			}
-			got, waitCh := tbl.tryAcquire(k, tx, RowLockModeUpdate)
+			got, waitCh, deadlock := tbl.tryAcquireOrWait(k, tx, RowLockModeUpdate)
+			if deadlock {
+				rollbackAcquired()
+				return ErrTxnConflict
+			}
 			if got {
+				if waited {
+					tbl.clearWait(tx)
+				}
 				prev, existed := tx.rowLocks[k]
 				acquired = append(acquired, acquiredUndo{key: k, prev: prev, existed: existed})
 				if tx.rowLocks == nil {
@@ -2075,15 +2170,24 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				tx.hasRowLocks = true
 				break
 			}
+			waited = true
+			if tx.closeCh == nil {
+				tx.closeCh = make(chan struct{})
+			}
+			closeCh := tx.closeCh
 			tx.mu.Unlock()
 			var ctxErr error
+			var aborted bool
 			select {
 			case <-waitCh:
+			case <-closeCh:
+				aborted = true
 			case <-done:
 				ctxErr = ctx.Err()
 			}
 			tx.mu.Lock()
-			if tx.closed {
+			tbl.clearWait(tx)
+			if tx.closed || aborted {
 				return ErrTxnClosed
 			}
 			if ctxErr != nil {
@@ -2561,6 +2665,10 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		return nil
 	}
 	tx.closed = true
+	if tx.closeCh != nil {
+		close(tx.closeCh)
+		tx.closeCh = nil
+	}
 	var closeErr error
 	for _, st := range tx.collections {
 		if st.view != nil {
@@ -2611,9 +2719,13 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	}
 	if len(tx.rowLocks) > 0 {
 		if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-			v.(*txnRowLockTable).releaseAll(tx, tx.rowLocks)
+			tbl := v.(*txnRowLockTable)
+			tbl.clearWait(tx)
+			tbl.releaseAll(tx, tx.rowLocks)
 		}
 		tx.rowLocks = nil
+	} else if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
+		v.(*txnRowLockTable).clearWait(tx)
 	}
 	tx.rowLockCounts = nil
 	tx.hasRowLocks = false

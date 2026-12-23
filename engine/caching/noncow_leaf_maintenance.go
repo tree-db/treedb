@@ -54,6 +54,7 @@ type nonCOWLeafMaintenanceState struct {
 	gcTimeoutStreak          atomic.Uint64
 	gcBackoffUntilNS         atomic.Int64
 	gcSoftCooldownUntilNS    atomic.Int64
+	gcResumePending          atomic.Bool
 	timeoutShift             atomic.Int32
 	timeoutShiftUpdatedNS    atomic.Int64
 	backendMaintenanceActive atomic.Int64
@@ -109,7 +110,7 @@ func (db *DB) runPeriodicNonCOWLeafGC(ctx context.Context) (stats backenddb.Leaf
 	if stats.ManifestRevisionBytesDeleted > 0 {
 		db.vlogGenerationLeafGCDeletedManifestBytes.Add(uint64(stats.ManifestRevisionBytesDeleted))
 	}
-	if err != nil {
+	if err != nil && !(errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && stats.PartialProgress && !errors.Is(err, context.Canceled)) {
 		db.vlogGenerationLeafGCErrors.Add(1)
 	}
 	return stats, false, err
@@ -477,6 +478,10 @@ func (db *DB) reportNonCOWLeafGCTimeout(st *nonCOWLeafMaintenanceState, phase st
 }
 
 func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase string, timeout time.Duration, sealedGens int, sealedBytes int64, end time.Time, err error) error {
+	return db.recordNonCOWLeafGCOutcomeWithProgress(st, phase, timeout, sealedGens, sealedBytes, end, false, err)
+}
+
+func (db *DB) recordNonCOWLeafGCOutcomeWithProgress(st *nonCOWLeafMaintenanceState, phase string, timeout time.Duration, sealedGens int, sealedBytes int64, end time.Time, partialProgress bool, err error) error {
 	if st == nil {
 		return err
 	}
@@ -485,8 +490,20 @@ func (db *DB) recordNonCOWLeafGCOutcome(st *nonCOWLeafMaintenanceState, phase st
 		st.gcTimeoutStreak.Store(0)
 		st.gcBackoffUntilNS.Store(0)
 		st.gcSoftCooldownUntilNS.Store(0)
+		st.gcResumePending.Store(false)
 		return nil
 	}
+	if errors.Is(err, backenddb.ErrLeafGenerationScanIncomplete) && partialProgress && !errors.Is(err, context.Canceled) {
+		// Bounded slice made forward cursor progress into the pin-free resume
+		// session: clear error backoff and schedule a prompt follow-up slice
+		// without escalating timeout streaks or spamming notifyError.
+		st.gcTimeoutStreak.Store(0)
+		st.gcBackoffUntilNS.Store(0)
+		st.gcSoftCooldownUntilNS.Store(0)
+		st.gcResumePending.Store(true)
+		return nil
+	}
+	st.gcResumePending.Store(false)
 	if backenddb.IsCompactStorageOnlyStaleRootError(err) {
 		// Concurrent root advances during capture/revalidation are benign; apply
 		// a soft completion-based cooldown to both standalone and follow-up GC
@@ -577,8 +594,10 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 	if st.gcCooldownActive(now) {
 		return false
 	}
-	if last := st.lastGCAttemptNS.Load(); last != 0 && now.Sub(time.Unix(0, last)) < nonCOWLeafGCMinInterval {
-		return false
+	if !st.gcResumePending.Load() {
+		if last := st.lastGCAttemptNS.Load(); last != 0 && now.Sub(time.Unix(0, last)) < nonCOWLeafGCMinInterval {
+			return false
+		}
 	}
 	if !db.shouldRunAutomaticPeriodicLeafGC() {
 		return false
@@ -635,12 +654,13 @@ func (db *DB) maybeRunPeriodicNonCOWLeafGC(now time.Time, st *nonCOWLeafMaintena
 			gcSkippedBusy = true
 			return errBackendMaintenanceSkippedBusy
 		}
+		st.gcResumePending.Store(false)
 		st.lastGCAttemptNS.Store(now.UnixNano())
 		leafProgress := leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
 		db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 		if gcErr != nil {
 			gcCallbackHit = true
-			gcCallbackErr = db.recordNonCOWLeafGCOutcome(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), gcErr)
+			gcCallbackErr = db.recordNonCOWLeafGCOutcomeWithProgress(st, "GC", timeout, sealedGens, sealedBytes, time.Now(), leafStats.PartialProgress, gcErr)
 			return gcCallbackErr
 		}
 		if ctx.Err() == nil && !db.nonCOWBackendMaintenanceBusy(st) {
@@ -800,7 +820,16 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			return nil
-		} else if isNonCOWLeafTimeoutError(packErr) {
+		} else if errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) && packStats.PartialProgress && !errors.Is(packErr, context.Canceled) {
+			// Bounded plan scan made forward progress into the pin-free resume
+			// session: schedule a prompt follow-up without escalating pack
+			// timeout backoff or chaining GC onto an incomplete plan slice.
+			db.vlogGenerationLeafPackSkips.Add(1)
+			db.storeVlogGenerationLeafPackLastSkipReason(packErr.Error())
+			st.lastPackNoCandidates.Store(false)
+			st.lastPackFastRetry.Store(true)
+			return nil
+		} else if isNonCOWLeafTimeoutError(packErr) || errors.Is(packErr, backenddb.ErrLeafGenerationScanIncomplete) {
 			packTimedOut = true
 			streak := st.packTimeoutStreak.Add(1)
 			packBackoff = nonCOWLeafBackoffDuration(streak)
@@ -906,7 +935,7 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			db.recordAutomaticPeriodicLeafGCOutcome(preStateVersion, prePinnedCount, leafProgress, gcErr)
 			if gcErr != nil {
 				followUpGCFailed = true
-				return db.recordNonCOWLeafGCOutcome(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcErr)
+				return db.recordNonCOWLeafGCOutcomeWithProgress(st, "GC", gcTimeout, sealedGens, sealedBytes, time.Now(), gcStats.PartialProgress, gcErr)
 			}
 			if gcCtx.Err() == nil && !db.nonCOWBackendMaintenanceBusy(st) {
 				if pruneErr := db.tryPruneDeletedLeafGenerationsForPeriodic(); pruneErr != nil {

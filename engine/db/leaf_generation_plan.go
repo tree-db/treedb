@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -76,6 +77,10 @@ type LeafGenerationPlanOptions struct {
 	// probe evaluation (defaults to TierGen1WarmRewrite; CompactStorage sets
 	// TierColdCompact).
 	compressionTier compresspolicy.LifecycleTier
+	// scanPageBudget bounds index.db page reads per planning slice before
+	// yielding ErrLeafGenerationScanIncomplete with saved depth<=2 subtree
+	// totals in the pin-free resume session.
+	scanPageBudget int
 }
 
 type LeafGenerationPlanGeneration struct {
@@ -237,6 +242,7 @@ type leafGenerationLiveStatsScanOptions struct {
 	DisableCache           bool
 	ProtectedRootIDs       []uint64
 	ProtectedSystemRootIDs []uint64
+	scanPageBudget         int
 }
 
 var leafGenerationLiveScanHook struct {
@@ -389,7 +395,7 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	plan.CurrentCommitSeq = snap.state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
 
-	liveScan, err := db.leafGenerationLiveStatsForSnapshotWithProtectedRoots(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+	liveScan, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, opts.scanPageBudget)
 	if err != nil {
 		return plan, err
 	}
@@ -1203,24 +1209,31 @@ func (db *DB) leafGenerationLiveStatsForSnapshot(ctx context.Context, snap *Snap
 }
 
 func (db *DB) leafGenerationLiveStatsForSnapshotWithProtectedRoots(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (leafGenerationLiveScanStats, error) {
-	if len(protectedRootIDs) == 0 && len(protectedSystemRootIDs) == 0 {
+	return db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, protectedRootIDs, protectedSystemRootIDs, 0)
+}
+
+func (db *DB) leafGenerationLiveStatsForSnapshotWithOptions(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64, scanPageBudget int) (leafGenerationLiveScanStats, error) {
+	if scanPageBudget == 0 && len(protectedRootIDs) == 0 && len(protectedSystemRootIDs) == 0 {
 		return db.leafGenerationLiveStatsForSnapshot(ctx, snap)
 	}
 	if snap == nil || snap.state == nil {
 		return db.leafGenerationLiveStatsForSnapshotUncachedWithProtectedRoots(ctx, snap, protectedRootIDs, protectedSystemRootIDs)
 	}
 	cacheKey, cacheable := leafGenerationLiveStatsKeyForState(snap.state)
-	if cacheable {
+	if cacheable && (len(protectedRootIDs) > 0 || len(protectedSystemRootIDs) > 0) {
 		cacheKey.protectedRoots = leafGenerationProtectedRootsHash(protectedRootIDs, protectedSystemRootIDs)
+	}
+	if cacheable {
 		if stats, ok := db.loadCachedLeafGenerationLiveStats(cacheKey); ok {
 			return stats, nil
 		}
 	}
 	runLeafGenerationLiveScanHook()
 	stats, err := db.scanLeafGenerationLiveStatsWithOptions(ctx, snap, leafGenerationLiveStatsScanOptions{
-		DisableCache:           true,
+		DisableCache:           len(protectedRootIDs) > 0 || len(protectedSystemRootIDs) > 0,
 		ProtectedRootIDs:       protectedRootIDs,
 		ProtectedSystemRootIDs: protectedSystemRootIDs,
+		scanPageBudget:         scanPageBudget,
 	})
 	if err != nil {
 		return leafGenerationLiveScanStats{}, err
@@ -1665,14 +1678,35 @@ func (db *DB) scanLeafGenerationLiveStatsWithOptions(ctx context.Context, snap *
 	if snap == nil || snap.state == nil || snap.state.LeafGenerations == nil || snap.idx == nil || snap.idx.pager == nil {
 		return stats, nil
 	}
+	var session *leafGenerationResumeSession
+	var disableStreamDirect bool
+	if db.indexOuterLeavesInValueLog && snap.idx != nil {
+		session = db.leafGenerationResumeSession()
+		if session != nil && session.prepareForIndexGen(db, snap.idx, snap.idx.pager.VerifyOnRead()) {
+			if opts.scanPageBudget > 0 || session.hasPlanResume(snap.idx) {
+				disableStreamDirect = true
+			}
+		} else {
+			session = nil
+		}
+	}
 	result, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
 		Collectors:              maintenanceReachabilityLeafGenerationTotals,
 		ProtectedRootIDs:        opts.ProtectedRootIDs,
 		ProtectedSystemRootIDs:  opts.ProtectedSystemRootIDs,
 		DisableLeafSubtreeCache: opts.DisableCache,
+		disableStreamDirect:     disableStreamDirect,
+		resumeSession:           session,
+		resumePageBudget:        opts.scanPageBudget,
 	})
 	if err != nil {
+		if session != nil && (errors.Is(err, ErrLeafGenerationScanIncomplete) || errors.Is(err, context.DeadlineExceeded)) {
+			session.markPlanResumeActive(snap.idx)
+		}
 		return leafGenerationLiveScanStats{}, err
+	}
+	if session != nil {
+		session.clearPlanResumeActive(snap.idx)
 	}
 	return result.leafGenerationLive, nil
 }

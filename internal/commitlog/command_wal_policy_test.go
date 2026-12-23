@@ -177,11 +177,11 @@ func TestEncodeCollectionInsertBatchByIDPayloadWithPolicyTo(t *testing.T) {
 			wantVersion: collectionBatchPayloadVersionBSONColumnarMinLZ,
 		},
 		{
-			name:        "bson_strict_fsync_balanced_prefers_columnar_minlz",
+			name:        "bson_strict_fsync_balanced_competes_columnar_zstd",
 			docs:        bsonDocs,
 			goal:        compresspolicy.GoalBalanced,
 			durability:  compresspolicy.DurabilityStrictFsync,
-			wantVersion: collectionBatchPayloadVersionBSONColumnarMinLZ,
+			wantVersion: collectionBatchPayloadVersionBSONColumnarZstd,
 		},
 		{
 			name:        "bson_strict_fsync_storage_dense_uses_columnar_zstd",

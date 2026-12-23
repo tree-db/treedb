@@ -537,6 +537,27 @@ func (intent *CommandWALIntent) staged() bool {
 	return intent != nil && intent.inner.staged
 }
 
+// CommandWALCompressionIntent returns the resolved compresspolicy.Intent for
+// CommandWAL payload encoding on db, honoring CompressionGoal,
+// ValueLog.Compression == ValueLogCompressionOff (when CompressionGoal is
+// GoalAuto), and the DB's actual durability sensitivity.
+func (db *DB) CommandWALCompressionIntent() compresspolicy.Intent {
+	if db == nil {
+		return compresspolicy.Intent{
+			Tier:       compresspolicy.TierGen0CommandWAL,
+			Durability: compresspolicy.DurabilityStrictFsync,
+		}
+	}
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0CommandWAL)
+	if intent.Goal == compresspolicy.GoalOff ||
+		intent.BalanceProfile == compresspolicy.BalanceOff ||
+		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeOff) {
+		intent.Goal = compresspolicy.GoalOff
+		intent.BalanceProfile = compresspolicy.BalanceOff
+	}
+	return intent
+}
+
 func (db *DB) CommandWALEnabled() bool {
 	return db != nil && db.commandWAL
 }
@@ -3946,10 +3967,11 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if intent.kind == commitlog.CommandKindRawKVBatch &&
 		(intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV1 ||
 			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
-		if db.valueLogCompressionGoal == CompressionGoalOff {
+		walIntent := db.CommandWALCompressionIntent()
+		if walIntent.Goal == compresspolicy.GoalOff || walIntent.BalanceProfile == compresspolicy.BalanceOff {
 			dec := compresspolicy.ResolveCommandWALCompression(
 				compresspolicy.GoalOff,
-				dbDurabilityToPolicy(db.durability),
+				walIntent.Durability,
 				len(appendPayload),
 				0,
 			)
@@ -3966,11 +3988,11 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 				overflow := compScratch
 				defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
 			}
-			compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithDecision(
+			compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithIntent(
 				compScratch,
 				appendPayload,
-				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
-				dbDurabilityToPolicy(db.durability), retain,
+				walIntent,
+				retain,
 			)
 			db.RecordCommandWALDecision(compDec.Counters)
 			if compressed {
@@ -3980,8 +4002,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			}
 		} else {
 			dec := compresspolicy.ResolveCommandWALCompression(
-				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
-				dbDurabilityToPolicy(db.durability),
+				walIntent.Goal,
+				walIntent.Durability,
 				len(appendPayload),
 				0,
 			)

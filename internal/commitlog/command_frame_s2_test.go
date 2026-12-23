@@ -414,8 +414,8 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dense): %v", err)
 			}
-			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
-				t.Fatalf("expected V4 Zstd payload")
+			if got := binary.LittleEndian.Uint16(payload[0:2]); got != collectionBatchPayloadVersionZstd && got != collectionBatchPayloadVersionMinLZ {
+				t.Fatalf("expected compressed V4 Zstd or V5 MinLZ payload, got %d", got)
 			}
 			frame, err := EncodeCommandFrameV2(CommandEnvelope{
 				LSN:             i,

@@ -74,6 +74,9 @@ type publicCommandWALGroupCommit struct {
 	bulkDurableIntents        atomic.Int64
 	leaderWaitingPeer         atomic.Bool
 	publishTicketAtomic       atomic.Uint64
+	nextTicketAtomic          atomic.Uint64
+	completedTicketAtomic     atomic.Uint64
+	hasTerminalErr            atomic.Bool
 
 	attempts             atomic.Uint64
 	groups               atomic.Uint64
@@ -586,7 +589,7 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 	}
 	if !durable && !group.leaderActive && group.pendingCount == 0 {
 		group.bypassRelaxedNoGroup.Add(1)
-		group.completedTicket = ticket
+		group.setCompletedTicketLocked(ticket)
 		if alreadyInstalled && group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && group.publishTicket == ticket {
 			group.setPublishTicketLocked(ticket + 1)
 		}
@@ -651,7 +654,43 @@ func (group *publicCommandWALGroupCommit) allocateTicketLocked() (uint64, error)
 		return 0, group.terminalErr
 	}
 	group.nextTicket++
+	group.nextTicketAtomic.Store(group.nextTicket)
 	return group.nextTicket, nil
+}
+
+func (group *publicCommandWALGroupCommit) setCompletedTicketLocked(v uint64) {
+	group.completedTicket = v
+	group.completedTicketAtomic.Store(v)
+}
+
+func (group *publicCommandWALGroupCommit) currentTicket() uint64 {
+	if group == nil {
+		return 0
+	}
+	return group.nextTicketAtomic.Load()
+}
+
+// awaitTicketDurable blocks outside caller locks until ticket has completed
+// durable WAL sync or the group enters a terminal error state. It never forces
+// a sync or mutates publishTicket.
+func (group *publicCommandWALGroupCommit) awaitTicketDurable(ticket uint64) error {
+	if group == nil || ticket == 0 {
+		return nil
+	}
+	if group.completedTicketAtomic.Load() >= ticket && !group.hasTerminalErr.Load() {
+		return nil
+	}
+	group.mu.Lock()
+	for group.completedTicket < ticket && group.terminalErr == nil {
+		if group.cond.L == nil {
+			group.mu.Unlock()
+			return nil
+		}
+		group.cond.Wait()
+	}
+	err := group.terminalErr
+	group.mu.Unlock()
+	return err
 }
 
 func (group *publicCommandWALGroupCommit) awaitRegistered(tdb *DB, ticket uint64, leader, force, observeWait bool) (uint64, error) {
@@ -791,6 +830,12 @@ func (group *publicCommandWALGroupCommit) setTerminalErrLocked(err error) {
 		err = errors.Join(err, cancelErr)
 	}
 	group.terminalErr = err
+	if err != nil {
+		// Store before any subsequent setCompletedTicketLocked so lock-free
+		// fast-path readers checking completedTicketAtomic then hasTerminalErr
+		// cannot miss a terminal sync error.
+		group.hasTerminalErr.Store(true)
+	}
 }
 
 func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandWALPublication, publishErr error) {
@@ -837,7 +882,7 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 	if publishErr != nil {
 		group.errors.Add(1)
 		group.setTerminalErrLocked(publishErr)
-		group.completedTicket = group.nextTicket
+		group.setCompletedTicketLocked(group.nextTicket)
 		group.pendingFirstTicket = 0
 		group.pendingCount = 0
 		group.pendingDeadline = time.Time{}
@@ -1297,9 +1342,9 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 		if batch.commits == 0 && len(batch.forceTickets) == 0 {
 			group.mu.Lock()
 			if group.terminalErr != nil {
-				group.completedTicket = group.nextTicket
+				group.setCompletedTicketLocked(group.nextTicket)
 			} else {
-				group.completedTicket = batch.lastTicket
+				group.setCompletedTicketLocked(batch.lastTicket)
 				if group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && batch.firstTicket != 0 && group.publishTicket == batch.firstTicket {
 					group.setPublishTicketLocked(batch.lastTicket + 1)
 				}
@@ -1388,7 +1433,7 @@ func (group *publicCommandWALGroupCommit) failPanickedLeader(tdb *DB) {
 	if group.terminalErr == nil {
 		group.setTerminalErrLocked(ErrRecoveryRequired)
 	}
-	group.completedTicket = group.nextTicket
+	group.setCompletedTicketLocked(group.nextTicket)
 	group.leaderActive = false
 	group.cond.Broadcast()
 	group.mu.Unlock()
@@ -1404,7 +1449,7 @@ func (group *publicCommandWALGroupCommit) failPanickedCompletion(tdb *DB) {
 	if group.terminalErr == nil {
 		group.errors.Add(1)
 		group.setTerminalErrLocked(ErrRecoveryRequired)
-		group.completedTicket = group.nextTicket
+		group.setCompletedTicketLocked(group.nextTicket)
 		group.cond.Broadcast()
 	}
 }
@@ -1453,14 +1498,14 @@ func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *p
 		for _, ticket := range batch.forceTickets {
 			group.retryableErrors[ticket] = batch.err
 		}
-		group.completedTicket = batch.lastTicket
+		group.setCompletedTicketLocked(batch.lastTicket)
 	} else if group.terminalErr == nil && batch.err != nil {
 		group.setTerminalErrLocked(batch.err)
 	}
 	if group.terminalErr != nil {
-		group.completedTicket = group.nextTicket
+		group.setCompletedTicketLocked(group.nextTicket)
 	} else if !retryableForceOnlyErr {
-		group.completedTicket = batch.lastTicket
+		group.setCompletedTicketLocked(batch.lastTicket)
 		if group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && batch.firstTicket != 0 && group.publishTicket == batch.firstTicket {
 			group.setPublishTicketLocked(batch.lastTicket + 1)
 		}

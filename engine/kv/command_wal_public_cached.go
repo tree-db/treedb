@@ -2001,6 +2001,24 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 	c.registration = registration
 	return err
 }
+func (c *nativePublicCommandWALCompletion) NativeCommandWALTicket() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.registration.ticket
+}
+func (tdb *DB) CurrentCommandWALTicket() uint64 {
+	if tdb == nil || !tdb.commandWALCached {
+		return 0
+	}
+	return tdb.commandWALGroupCommit.currentTicket()
+}
+func (tdb *DB) AwaitCommandWALTicketDurable(ticket uint64) error {
+	if tdb == nil || !tdb.commandWALCached || ticket == 0 {
+		return nil
+	}
+	return tdb.commandWALGroupCommit.awaitTicketDurable(ticket)
+}
 func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr error) (result db.NativeCommandWALCompletionResult, err error) {
 	c.withdrawIntent()
 	tdb, registration := c.db, c.registration

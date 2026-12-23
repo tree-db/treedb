@@ -611,6 +611,9 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	err = b.WriteAfterCommandWALAppendWithPreparedRevision(effectiveDurable, r.registerFn)
 	cancelUnconsumedSpare()
 	if err == nil && native.BeforeDurableWait != nil {
+		if tk, ok := r.completion.(backenddb.NativeCommandWALTicketProvider); ok {
+			native.BeforeDurableWaitTicket = tk.NativeCommandWALTicket()
+		}
 		fn := native.BeforeDurableWait
 		native.BeforeDurableWait = nil
 		fn()

@@ -240,10 +240,15 @@ type NativePreparedPublication struct {
 	// logical COW installation and durable WAL registration have succeeded and
 	// writer/publication gates have been released, immediately before awaiting
 	// durable WAL completion. Callers use it to release outer serialization gates
-	// (such as per-collection bulk insert gates) so concurrent producers can
-	// overlap WAL appends into the same group-commit sync wave before any ACK is
-	// returned. The publisher always detaches it before calling and on every exit.
+	// (such as per-collection bulk insert gates or MVCC row locks under ELR) so
+	// concurrent producers can overlap WAL appends into the same group-commit sync
+	// wave before any ACK is returned. The publisher always detaches it before
+	// calling and on every exit.
 	BeforeDurableWait func()
+	// BeforeDurableWaitTicket carries the monotonic command-WAL group-commit
+	// ticket assigned to this publication when BeforeDurableWait is invoked
+	// (0 when unavailable).
+	BeforeDurableWaitTicket uint64
 }
 
 // NativeLogicalPlan is an original transaction-owned immutable operation plan.

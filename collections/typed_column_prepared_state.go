@@ -1439,7 +1439,11 @@ func typedColumnPreparedDictionaryRequestNeedsReverse(request typedColumnPrepare
 }
 
 func decodeTypedColumnPreparedDictionarySectionBytes(section typedcolumn.ColumnPartImageSection, stored []byte) ([]byte, error) {
-	out, err := typedcolumn.DecompressSectionPayloadInto(nil, section.Compression, section.RawBytes, stored, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
+	maxDecodeBytes := maxTypedColumnPreparedCompressedDictionarySectionRawBytes
+	if section.Compression == typedcolumn.CompressionNone {
+		maxDecodeBytes = 0
+	}
+	out, err := typedcolumn.DecompressSectionPayloadInto(nil, section.Compression, section.RawBytes, stored, maxDecodeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("collections: typed-column prepared dictionaries: %w", err)
 	}

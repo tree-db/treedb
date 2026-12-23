@@ -12,7 +12,6 @@ import (
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
 	"treedb.dev/internal/compresspolicy"
-	"treedb.dev/internal/crc"
 )
 
 func TestColumnPartImage_PolicyStampRoundTripAndReservedReject(t *testing.T) {
@@ -163,7 +162,6 @@ func TestColumnPartImage_HeterogeneousBlocksCertifyAndDecode(t *testing.T) {
 	blocks := make([]ColumnBlock, 0, len(specs))
 	blockDescs := make([]ColumnBlockDescriptor, 0, len(specs))
 	granules := make([]GranuleDescriptor, 0, len(specs))
-	var sectionPayload []byte
 	for i, sp := range specs {
 		b := NewGranuleBuilder(Config{Encoding: sp.enc, Compression: sp.comp})
 		g, err := b.BuildInt64(makeVals(sp.base))
@@ -196,7 +194,6 @@ func TestColumnPartImage_HeterogeneousBlocksCertifyAndDecode(t *testing.T) {
 			VisibleRows: blockRows,
 			MarkOrdinal: i,
 		})
-		sectionPayload = append(sectionPayload, g.Payload...)
 	}
 
 	locators := make(map[int64]RowLocator, totalRows)
@@ -350,8 +347,130 @@ func TestColumnPartImage_HeterogeneousBlocksCertifyAndDecode(t *testing.T) {
 	if err := restoreColumnDefinitionCompressionFromImageSections(parsed, badCols); err == nil {
 		t.Fatal("expected restoreColumnDefinitionCompressionFromImageSections to reject incompatible block encoding")
 	}
-	_ = sectionPayload
-	_ = crc.Checksum
+}
+
+func TestColumnPartImage_RawInt64CompressionFallbackKeepsStreaming(t *testing.T) {
+	// Legacy compressed raw_int64 sections where a block fell back to
+	// CompressionNone must keep StreamingCertified=true and DirectViewCertified=false.
+	const blockRows = 1024
+	const totalRows = 2 * blockRows
+	compVals := make([]int64, blockRows)
+	for i := range compVals {
+		compVals[i] = 1000 + int64(i%8)*100
+	}
+	rawVals := make([]int64, blockRows)
+	for i := range rawVals {
+		rawVals[i] = int64(i)
+	}
+	g0, err := NewGranuleBuilder(Config{Encoding: EncodingRawInt64, Compression: CompressionZSTD}).BuildInt64(compVals)
+	if err != nil {
+		t.Fatalf("block 0 BuildInt64: %v", err)
+	}
+	if g0.Compression != CompressionZSTD {
+		t.Fatalf("block 0 compression=%s want zstd", g0.Compression)
+	}
+	g1, err := NewGranuleBuilder(Config{Encoding: EncodingRawInt64, Compression: CompressionNone}).BuildInt64(rawVals)
+	if err != nil {
+		t.Fatalf("block 1 BuildInt64: %v", err)
+	}
+	bd0 := ColumnBlockDescriptor{FirstRow: 0, RowCount: blockRows, FirstGranule: 0, LastGranule: 0, Encoding: g0.Encoding, Compression: g0.Compression, RawBytes: g0.RawBytes, StoredBytes: g0.StoredBytes}
+	bd1 := ColumnBlockDescriptor{FirstRow: blockRows, RowCount: blockRows, FirstGranule: 1, LastGranule: 1, Encoding: g1.Encoding, Compression: g1.Compression, RawBytes: g1.RawBytes, StoredBytes: g1.StoredBytes}
+	locators := make(map[int64]RowLocator, totalRows)
+	for i := 0; i < totalRows; i++ {
+		locators[int64(i)] = RowLocator{PrimaryID: int64(i), PartID: 101, PartRow: i, GranuleOrdinal: i / blockRows, RowInGranule: i % blockRows}
+	}
+	marks := []SortKeyMark{
+		{Rows: blockRows, Columns: []string{"v"}, Prefixes: []SortKeyPrefixSummary{{Columns: []string{"v"}, Lower: SortKeyBound{Values: []int64{0}}, UpperExclusive: SortKeyBound{Exclusive: true, Values: []int64{blockRows}}}}},
+		{Rows: blockRows, Columns: []string{"v"}, Prefixes: []SortKeyPrefixSummary{{Columns: []string{"v"}, Lower: SortKeyBound{Values: []int64{blockRows}}, UpperExclusive: SortKeyBound{Exclusive: true, Values: []int64{totalRows}}}}},
+	}
+	part := &ColumnPart{
+		Locators: locators,
+		Marks:    marks,
+		Options: Options{
+			SchemaVersion:     1,
+			SchemaMode:        ColumnSchemaFixed,
+			Columns:           []ColumnDefinition{{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionZSTD}},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"v"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "v", Direction: SortKeyAsc, Nulls: SortKeyNullsLast}}},
+			PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows, DefaultCodecBlockRows: blockRows},
+		},
+		Descriptor: ColumnPartDescriptor{
+			Version:           columnPartDescriptorVersion,
+			PartID:            101,
+			SchemaVersion:     1,
+			RowCount:          totalRows,
+			VisibleRowCount:   totalRows,
+			LogicalPrimaryKey: []string{"v"},
+			SortKey:           []SortKeyColumn{{Column: "v", Direction: SortKeyAsc, Nulls: SortKeyNullsLast}},
+			Granules: []GranuleDescriptor{
+				{Ordinal: 0, FirstRow: 0, RowCount: blockRows, VisibleRows: blockRows, MarkOrdinal: 0},
+				{Ordinal: 1, FirstRow: blockRows, RowCount: blockRows, VisibleRows: blockRows, MarkOrdinal: 1},
+			},
+			Columns: []ColumnPartColumnDescriptor{{Name: "v", Type: ColumnTypeInt64, Blocks: []ColumnBlockDescriptor{bd0, bd1}}},
+		},
+		Columns: map[string]ColumnPartColumn{
+			"v": {
+				Definition: ColumnDefinition{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionZSTD},
+				Blocks:     []ColumnBlock{{Descriptor: bd0, Granule: g0}, {Descriptor: bd1, Granule: g1}},
+			},
+		},
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{LayoutLogicalTypes: map[string]string{"v": "int64"}})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	cert, err := CertifyColumnPartLayoutContractFromImage(img)
+	if err != nil {
+		t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+	}
+	colContract, ok := cert.Column("v")
+	if !ok {
+		t.Fatal("missing column v")
+	}
+	if colContract.DirectViewCertified {
+		t.Fatal("expected DirectViewCertified=false for raw_int64 section with compression fallback")
+	}
+	if !colContract.StreamingCertified || !colContract.StatsCertified || !colContract.PruningCertified {
+		t.Fatalf("expected streaming/stats/pruning=true, got streaming=%v stats=%v pruning=%v", colContract.StreamingCertified, colContract.StatsCertified, colContract.PruningCertified)
+	}
+}
+
+func TestRawOrdinalColumnPartImage_ReturnsPolicyStamp(t *testing.T) {
+	rows := 32
+	vals := make([]int64, rows)
+	for i := range vals {
+		vals[i] = int64(i * 5)
+	}
+	wantStamp := ColumnPartImagePolicyStamp{Present: true, ProfileCode: 11, TierCode: 3}
+	res, err := BuildRawOrdinalColumnPartImage(123, Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, StatsDisabled: true},
+			{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+	}, RawOrdinalColumnValues{
+		Rows:  rows,
+		Int64: vals,
+	}, ColumnPartImageOptions{
+		LayoutLogicalTypes: map[string]string{"id": "int64", "v": "int64"},
+		PolicyStamp:        wantStamp,
+	})
+	if err != nil {
+		t.Fatalf("BuildRawOrdinalColumnPartImage: %v", err)
+	}
+	if res.Image.PolicyStamp != wantStamp {
+		t.Fatalf("returned Image.PolicyStamp=%+v want %+v", res.Image.PolicyStamp, wantStamp)
+	}
+	parsed, err := ParseColumnPartImage(res.Image.Bytes)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+	if parsed.PolicyStamp != wantStamp {
+		t.Fatalf("parsed PolicyStamp=%+v want %+v", parsed.PolicyStamp, wantStamp)
+	}
 }
 
 func TestByteSplitFloat32Vector_MinLZRoundTrip(t *testing.T) {

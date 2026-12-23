@@ -546,7 +546,18 @@ func columnPartContractLayoutForBlocks(logicalType string, sectionDef ColumnDefi
 		} else {
 			direct = direct && bl.direct
 		}
-		streaming = streaming && bl.streaming
+		blockStreaming := bl.streaming
+		if sectionDef.Encoding == EncodingRawInt64 &&
+			sectionDef.Compression != CompressionNone &&
+			block.Descriptor.Encoding == EncodingRawInt64 &&
+			block.Descriptor.Compression == CompressionNone &&
+			bl.direct {
+			// Preserve legacy StreamingCertified for compressed raw_int64 sections
+			// where an individual block fell back to CompressionNone, while keeping
+			// DirectViewCertified false.
+			blockStreaming = true
+		}
+		streaming = streaming && blockStreaming
 		stats = stats && bl.stats
 		pruning = pruning && bl.pruning
 	}

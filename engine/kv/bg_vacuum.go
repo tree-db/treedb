@@ -51,6 +51,7 @@ const (
 	backgroundIndexVacuumOutcomeForegroundSkip                     = "foreground_skip"
 	backgroundIndexVacuumOutcomeDeferredVectorBuildSkip            = "deferred_vector_build_skip"
 	backgroundIndexVacuumOutcomeBulkIngestSkip                     = "bulk_ingest_skip"
+	backgroundIndexVacuumOutcomeGateSkip                           = "gate_skip"
 	backgroundIndexVacuumOutcomeUnchanged                          = "unchanged"
 	backgroundIndexVacuumOutcomeNoDebt                             = "no_debt"
 	backgroundIndexVacuumOutcomeRetry                              = "retry"
@@ -94,6 +95,24 @@ func normalizeBGIndexVacuumConfig(cfg bgIndexVacuumConfig) bgIndexVacuumConfig {
 		cfg.CollectionRootPages = defaultBackgroundIndexVacuumCollectionRootPages
 	}
 	return cfg
+}
+
+// bgIndexVacuumGate bounds concurrent process-wide automatic background index
+// vacuum probes and passes across all DBs in a multi-repo daemon so dozens of
+// repositories sharing CPU/NVMe cannot scan or vacuum in parallel.
+var bgIndexVacuumGate = make(chan struct{}, 1)
+
+func tryAcquireBgIndexVacuumGate() bool {
+	select {
+	case bgIndexVacuumGate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseBgIndexVacuumGate() {
+	<-bgIndexVacuumGate
 }
 
 type bgIndexVacuumWorker struct {
@@ -158,6 +177,7 @@ type bgIndexVacuumWorker struct {
 	deferredVectorBuildDebt    atomic.Bool
 	deferredVectorBuildSkips   atomic.Uint64
 	bulkIngestSkips            atomic.Uint64
+	gateSkips                  atomic.Uint64
 	deferredVectorBuildDebtSet atomic.Uint64
 	deferredVectorBuildExpired atomic.Uint64
 
@@ -909,6 +929,16 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		return nil
 	}
 
+	if !force {
+		if !tryAcquireBgIndexVacuumGate() {
+			w.gateSkips.Add(1)
+			w.lastOutcome.Store(backgroundIndexVacuumOutcomeGateSkip)
+			w.finishRun(now, "")
+			return nil
+		}
+		defer releaseBgIndexVacuumGate()
+	}
+
 	probeStarted := time.Now()
 	rep, err := backgroundIndexVacuumTriggerReport(db, ctx)
 	w.probes.Add(1)
@@ -1198,6 +1228,7 @@ type bgIndexVacuumStats struct {
 	DeferredVectorBuildDebt    bool
 	DeferredVectorBuildSkips   uint64
 	BulkIngestSkips            uint64
+	GateSkips                  uint64
 	DeferredVectorBuildDebtSet uint64
 	DeferredVectorBuildExpired uint64
 
@@ -1256,6 +1287,7 @@ func (w *bgIndexVacuumWorker) Stats() bgIndexVacuumStats {
 		DeferredVectorBuildDebt:      w.deferredVectorBuildDebt.Load(),
 		DeferredVectorBuildSkips:     w.deferredVectorBuildSkips.Load(),
 		BulkIngestSkips:              w.bulkIngestSkips.Load(),
+		GateSkips:                    w.gateSkips.Load(),
 		DeferredVectorBuildDebtSet:   w.deferredVectorBuildDebtSet.Load(),
 		DeferredVectorBuildExpired:   w.deferredVectorBuildExpired.Load(),
 		LastRunUnix:                  w.lastRunUnix.Load(),
@@ -1343,6 +1375,7 @@ func bgIndexVacuumStatsInto(out map[string]string, w *bgIndexVacuumWorker, phase
 	out["treedb.bg_vacuum.deferred_vector_build.debt"] = fmt.Sprintf("%t", stats.DeferredVectorBuildDebt)
 	out["treedb.bg_vacuum.deferred_vector_build.skips_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildSkips)
 	out["treedb.bg_vacuum.bulk_ingest_skips_total"] = fmt.Sprintf("%d", stats.BulkIngestSkips)
+	out["treedb.bg_vacuum.gate_skips_total"] = fmt.Sprintf("%d", stats.GateSkips)
 	out["treedb.bg_vacuum.deferred_vector_build.debt_coalesced_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildDebtSet)
 	out["treedb.bg_vacuum.deferred_vector_build.expired_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildExpired)
 	out["treedb.bg_vacuum.last_run_unix"] = fmt.Sprintf("%d", stats.LastRunUnix)

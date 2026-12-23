@@ -241,6 +241,8 @@ type postPinUndoLog struct {
 	prevStaleDropped  uint64
 	prevActivations   uint64
 	prevDeactivations uint64
+	prevMaxBornChunk  uint64
+	createdChunks     []uint64
 	born              []bornUndoEntry
 	ring              []ringUndoEntry
 	dirty             []dirtyUndoEntry
@@ -346,6 +348,7 @@ func (p *PostPinTracker) beginUndo(log *postPinUndoLog) {
 		prevStaleDropped:  p.staleDropped,
 		prevActivations:   p.activations,
 		prevDeactivations: p.deactivations,
+		prevMaxBornChunk:  p.maxBornChunk,
 	}
 	p.undo = log
 }
@@ -448,6 +451,9 @@ func (p *PostPinTracker) rollbackUndo(log *postPinUndoLog) {
 			p.maxBornChunk = chunkNo
 		}
 	}
+	for i := len(log.createdChunks) - 1; i >= 0; i-- {
+		delete(p.bornChunks, log.createdChunks[i])
+	}
 	p.active = log.prevActive
 	p.ringCursor = log.prevRingCursor
 	p.ringDropped = log.prevRingDropped
@@ -456,6 +462,7 @@ func (p *PostPinTracker) rollbackUndo(log *postPinUndoLog) {
 	p.staleDropped = log.prevStaleDropped
 	p.activations = log.prevActivations
 	p.deactivations = log.prevDeactivations
+	p.maxBornChunk = log.prevMaxBornChunk
 	*log = postPinUndoLog{}
 }
 
@@ -615,6 +622,9 @@ func (p *PostPinTracker) RecordAlloc(pageID, allocCommitSeq uint64) {
 	if chunk == nil {
 		chunk = new([freelistChunkSize]uint64)
 		p.bornChunks[chunkNo] = chunk
+		if p.undo != nil {
+			p.undo.createdChunks = append(p.undo.createdChunks, chunkNo)
+		}
 	}
 	prev := chunk[offset]
 	if prev == allocCommitSeq {
@@ -789,11 +799,18 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 	var promote []retiredPage
 	scannedTotal := 0
 
-	// Reserve part of the scan budget for the dirty-chunk fallback queue when
-	// both queues are non-empty so neither can starve the other.
+	// Reserve part of the scan and promotion budgets for the dirty-chunk
+	// fallback queue when both queues are non-empty so continuous ring
+	// replenishment cannot starve overflow pages.
 	ringBudget := maxScan
-	if len(p.dirtyChunkQueue) > 0 && len(p.ring) > 0 && maxScan > 1 {
-		ringBudget = maxScan / 2
+	ringPromoteBudget := maxPromote
+	if len(p.dirtyChunkQueue) > 0 && len(p.ring) > 0 {
+		if maxScan > 1 {
+			ringBudget = maxScan / 2
+		}
+		if maxPromote > 1 {
+			ringPromoteBudget = maxPromote / 2
+		}
 	}
 	if ringBudget > len(p.ring) {
 		ringBudget = len(p.ring)
@@ -802,7 +819,7 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 	if idx >= len(p.ring) {
 		idx = 0
 	}
-	for scanned := 0; scanned < ringBudget && len(promote) < maxPromote && len(p.ring) > 0; {
+	for scanned := 0; scanned < ringBudget && len(promote) < ringPromoteBudget && len(p.ring) > 0; {
 		if idx >= len(p.ring) {
 			idx = 0
 		}

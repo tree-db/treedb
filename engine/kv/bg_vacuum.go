@@ -125,17 +125,70 @@ func tryAcquireBgIndexVacuumGateWithPriority(w *bgIndexVacuumWorker, isHighDebt 
 		bgIndexVacuumHighDebtOwner = nil
 		bgIndexVacuumHighDebtUntil = 0
 	}
-	if bgIndexVacuumHighDebtOwner != nil && bgIndexVacuumHighDebtOwner != w && !isHighDebt() {
-		bgIndexVacuumHighDebtMu.Unlock()
+	otherReserved := bgIndexVacuumHighDebtOwner != nil && bgIndexVacuumHighDebtOwner != w
+	bgIndexVacuumHighDebtMu.Unlock()
+
+	highDebt := false
+	highDebtChecked := false
+	if otherReserved {
+		// Evaluate DB-local debt snapshot strictly outside bgIndexVacuumHighDebtMu
+		// so other DBs never block on allocator/snapshot locks.
+		highDebt = isHighDebt()
+		highDebtChecked = true
+		if !highDebt {
+			return false
+		}
+	}
+
+	if !tryAcquireBgIndexVacuumGate() {
+		if !highDebtChecked {
+			highDebt = isHighDebt()
+		}
+		if highDebt && w != nil {
+			bgIndexVacuumHighDebtMu.Lock()
+			nowNS = time.Now().UnixNano()
+			if bgIndexVacuumHighDebtOwner != nil && nowNS >= bgIndexVacuumHighDebtUntil {
+				bgIndexVacuumHighDebtOwner = nil
+				bgIndexVacuumHighDebtUntil = 0
+			}
+			if bgIndexVacuumHighDebtOwner == nil || bgIndexVacuumHighDebtOwner == w {
+				bgIndexVacuumHighDebtOwner = w
+				bgIndexVacuumHighDebtUntil = now.Add(backgroundIndexVacuumHighDebtGateReserveWindow).UnixNano()
+			}
+			bgIndexVacuumHighDebtMu.Unlock()
+		}
 		return false
 	}
-	if !tryAcquireBgIndexVacuumGate() {
-		if w != nil && (bgIndexVacuumHighDebtOwner == nil || bgIndexVacuumHighDebtOwner == w) && isHighDebt() {
-			bgIndexVacuumHighDebtOwner = w
-			bgIndexVacuumHighDebtUntil = now.Add(backgroundIndexVacuumHighDebtGateReserveWindow).UnixNano()
+
+	bgIndexVacuumHighDebtMu.Lock()
+	nowNS = time.Now().UnixNano()
+	if bgIndexVacuumHighDebtOwner != nil && nowNS >= bgIndexVacuumHighDebtUntil {
+		bgIndexVacuumHighDebtOwner = nil
+		bgIndexVacuumHighDebtUntil = 0
+	}
+	yieldToOther := bgIndexVacuumHighDebtOwner != nil && bgIndexVacuumHighDebtOwner != w
+	if yieldToOther {
+		if !highDebtChecked {
+			bgIndexVacuumHighDebtMu.Unlock()
+			highDebt = isHighDebt()
+			highDebtChecked = true
+			bgIndexVacuumHighDebtMu.Lock()
+			nowNS = time.Now().UnixNano()
+			if bgIndexVacuumHighDebtOwner != nil && nowNS >= bgIndexVacuumHighDebtUntil {
+				bgIndexVacuumHighDebtOwner = nil
+				bgIndexVacuumHighDebtUntil = 0
+			}
+			yieldToOther = bgIndexVacuumHighDebtOwner != nil && bgIndexVacuumHighDebtOwner != w
 		}
-		bgIndexVacuumHighDebtMu.Unlock()
-		return false
+		if yieldToOther && !highDebt {
+			owner := bgIndexVacuumHighDebtOwner
+			bgIndexVacuumHighDebtMu.Unlock()
+			releaseBgIndexVacuumGateWithoutWake()
+			if owner != nil {
+				owner.Kick()
+			}
+			return false
+		}
 	}
 	if bgIndexVacuumHighDebtOwner == w {
 		bgIndexVacuumHighDebtOwner = nil
@@ -157,8 +210,26 @@ func clearBgIndexVacuumHighDebtReservation(w *bgIndexVacuumWorker) {
 	bgIndexVacuumHighDebtMu.Unlock()
 }
 
+func releaseBgIndexVacuumGateWithoutWake() {
+	<-bgIndexVacuumGate
+}
+
 func releaseBgIndexVacuumGate() {
 	<-bgIndexVacuumGate
+	// Wake a waiting high-debt reservation owner before its 5s window expires.
+	nowNS := time.Now().UnixNano()
+	bgIndexVacuumHighDebtMu.Lock()
+	var owner *bgIndexVacuumWorker
+	if bgIndexVacuumHighDebtOwner != nil && nowNS < bgIndexVacuumHighDebtUntil {
+		owner = bgIndexVacuumHighDebtOwner
+	} else if bgIndexVacuumHighDebtOwner != nil {
+		bgIndexVacuumHighDebtOwner = nil
+		bgIndexVacuumHighDebtUntil = 0
+	}
+	bgIndexVacuumHighDebtMu.Unlock()
+	if owner != nil {
+		owner.Kick()
+	}
 }
 
 type bgIndexVacuumWorker struct {
@@ -889,6 +960,7 @@ func (w *bgIndexVacuumWorker) Stop() {
 		close(w.stopCh)
 		<-w.doneCh
 		w.enabled.Store(false)
+		clearBgIndexVacuumHighDebtReservation(w)
 	})
 }
 

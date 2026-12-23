@@ -3629,6 +3629,17 @@ func CompressRawKVBatchPayloadWithIntent(dst, raw []byte, intent compresspolicy.
 				// maps back to rawKVBatchPayloadVersionS2 / "s2" below. Do not
 				// record S2 encode timings or apply MinLZ decode priors under
 				// BlockCodecMinLZ to avoid polluting MinLZ calibration stats.
+				// Use a conservative Snappy-family large-block decode prior
+				// (300 ns/KiB, matching Snappy's LargeBlock prior in
+				// internal/compresspolicy/registry.go) so TotalCPUNs does not
+				// treat S2 decode cost as zero and MaxDecodeNsPerByte ceilings
+				// do not reject S2 as incomparable until BlockCodecS2 has its
+				// own descriptor and calibration slot (#1187).
+				const s2LargeBlockPriorDecodeNsPerKiB = 300
+				s2DecodeNs := int64(math.Ceil(float64(len(raw)) * s2LargeBlockPriorDecodeNsPerKiB / 1024.0))
+				if s2DecodeNs <= 0 {
+					s2DecodeNs = 1
+				}
 				fastIdx = nCands
 				fastComp = comp
 				fastTag = rawKVBatchPayloadVersionS2
@@ -3638,6 +3649,7 @@ func CompressRawKVBatchPayloadWithIntent(dst, raw []byte, intent compresspolicy.
 					HeaderBytes:        rawKVBatchCompressedHeaderSize,
 					StoredPayloadBytes: int64(len(comp)),
 					EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measured),
+					DecodeNs:           s2DecodeNs,
 					SampleCount:        1,
 				}
 				nCands++

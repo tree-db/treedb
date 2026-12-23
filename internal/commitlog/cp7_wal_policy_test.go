@@ -154,7 +154,16 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := streamEnc.Write(compRaw); err != nil {
+	half := len(compRaw) / 2
+	if _, err := streamEnc.Write(compRaw[:half]); err != nil {
+		_ = streamEnc.Close()
+		t.Fatal(err)
+	}
+	if err := streamEnc.Flush(); err != nil {
+		_ = streamEnc.Close()
+		t.Fatal(err)
+	}
+	if _, err := streamEnc.Write(compRaw[half:]); err != nil {
 		_ = streamEnc.Close()
 		t.Fatal(err)
 	}
@@ -164,6 +173,9 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	var noFCSHdr zstd.Header
 	if err := noFCSHdr.Decode(noFCSBuf.Bytes()); err != nil {
 		t.Fatalf("decode stream zstd header: %v", err)
+	}
+	if noFCSHdr.HasFCS {
+		t.Fatalf("expected streaming encoder without FCS to omit HasFCS, got %+v", noFCSHdr)
 	}
 	badFrames := []struct {
 		name    string
@@ -176,15 +188,9 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 		{"v7_fcs_mismatch", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(compRaw)+8), tiedOut[rawKVBatchCompressedHeaderSize:]), ErrCorrupt},
 		{"v7_corrupt_body", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(raw)), []byte{0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff}), ErrCorrupt},
 		{"v7_nested_zstd", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(tiedOut)), nestedZstd), ErrCorrupt},
+		{"v7_missing_fcs", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(compRaw)), noFCSBuf.Bytes()), ErrCorrupt},
 		{"unknown_outer_v8", rawKVWALCompressTestMakeWrapped(8, uint32(len(raw)), raw), ErrCommandWALUnsupportedVersion},
 		{"unknown_outer_v99", rawKVWALCompressTestMakeWrapped(99, uint32(len(raw)), raw), ErrCommandWALUnsupportedVersion},
-	}
-	if !noFCSHdr.HasFCS {
-		badFrames = append(badFrames, struct {
-			name    string
-			payload []byte
-			wantErr error
-		}{"v7_missing_fcs", rawKVWALCompressTestMakeWrapped(rawKVBatchPayloadVersionZstd, uint32(len(compRaw)), noFCSBuf.Bytes()), ErrCorrupt})
 	}
 	for _, tc := range badFrames {
 		t.Run(tc.name, func(t *testing.T) {

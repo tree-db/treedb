@@ -547,6 +547,9 @@ func (db *DB) precompressRawKVCommandWALIntent(intent *commandWALBatchIntent) fu
 	if db == nil || intent == nil || intent.fromReplay || intent.lsn != 0 || intent.rawKVFinalize != nil || intent.rawKVCompressedChecked {
 		return nil
 	}
+	if intent.rawKVDirect || len(intent.payload) == 0 {
+		return nil
+	}
 	if intent.kind != commitlog.CommandKindRawKVBatch ||
 		(intent.payloadFormat != commitlog.PayloadFormatRawKVBatchV1 &&
 			intent.payloadFormat != commitlog.PayloadFormatRawKVBatchV2) {
@@ -589,6 +592,7 @@ func (db *DB) precompressRawKVCommandWALIntent(intent *commandWALBatchIntent) fu
 	// but allow GC to reclaim both the scratch class and the encoder.
 	retain := db.commandWALSegmentTargetBytes <= 0 || int64(len(intent.payload)) <= db.commandWALSegmentTargetBytes
 	release := func() {
+		intent.precompressedPayload = nil
 		if retain {
 			releaseRawKVDirectPayloadBuf(compScratch)
 		} else if idx, _, ok := rawKVDirectPayloadPoolClass(scratchCap); ok {
@@ -609,6 +613,62 @@ func (db *DB) precompressRawKVCommandWALIntent(intent *commandWALBatchIntent) fu
 	}
 	intent.precompressedPayload = compPayload
 	return release
+}
+
+// materializeRawKVDirectPayload encodes a deferred rawKVDirect intent into a
+// pooled uncompressed payload buffer so precompression and external-dependency
+// capture can inspect intent.payload without re-encoding inside the append path.
+// The returned release function must run after appendCommandWALIntentWithTiming
+// returns.
+func (db *DB) materializeRawKVDirectPayload(intent *commandWALBatchIntent) (func(), error) {
+	if intent == nil || !intent.rawKVDirect {
+		return nil, nil
+	}
+	scan := intent.rawKVScan
+	if scan == nil {
+		scan = db.rawKVCommandWALOperationScanner(intent.rawKVEntries, &intent.rawKVRIDCache, nil)
+	}
+	pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
+	payload, err := commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, scan)
+	if err != nil {
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+		return nil, err
+	}
+	intent.payload = payload
+	intent.rawKVDirect = false
+	intent.rawKVScan = nil
+	intent.statsPath = commandWALAppendStatsEntryScan
+	intent.statsPathSet = true
+	if !intent.rawKVPlan.HasExternalRIDOp {
+		intent.trustedPayload = true
+		intent.trustedNoExternalRIDs = true
+	}
+	return func() {
+		intent.payload = nil
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+	}, nil
+}
+
+// prepareRawKVIntentForAppend materializes any deferred rawKVDirect payload and
+// runs RawKVBatch compression competition before acquiring the publish lock.
+// The returned release function must run after the command frame is appended.
+func (db *DB) prepareRawKVIntentForAppend(intent *commandWALBatchIntent) (func(), error) {
+	releasePayload, err := db.materializeRawKVDirectPayload(intent)
+	if err != nil {
+		return nil, err
+	}
+	releasePrecomp := db.precompressRawKVCommandWALIntent(intent)
+	if releasePayload == nil && releasePrecomp == nil {
+		return nil, nil
+	}
+	return func() {
+		if releasePrecomp != nil {
+			releasePrecomp()
+		}
+		if releasePayload != nil {
+			releasePayload()
+		}
+	}, nil
 }
 
 // CommandWALCompressionIntent returns the resolved compresspolicy.Intent for
@@ -1969,6 +2029,9 @@ func (db *DB) AppendRawKVCommandWALOrderedEntriesWithMode(entries []batchpkg.Ent
 	if len(entries) == 0 {
 		return 0, nil
 	}
+	if db.readOnly {
+		return 0, ErrReadOnly
+	}
 	intent, err := db.newRawKVCommandWALIntentFromEntries(entries, mode.allowsMaterializedRID())
 	if intent == nil || err != nil {
 		return 0, err
@@ -1977,6 +2040,11 @@ func (db *DB) AppendRawKVCommandWALOrderedEntriesWithMode(entries []batchpkg.Ent
 	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
+	if releasePrepared, err := db.prepareRawKVIntentForAppend(&publicIntent.inner); err != nil {
+		return 0, err
+	} else if releasePrepared != nil {
+		defer releasePrepared()
+	}
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
 }
 
@@ -2015,6 +2083,9 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndMode(scanEntries f
 	if scanEntries == nil {
 		return 0, nil
 	}
+	if db.readOnly {
+		return 0, ErrReadOnly
+	}
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if intent == nil || err != nil {
 		return 0, err
@@ -2023,6 +2094,11 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndMode(scanEntries f
 	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
+	if releasePrepared, err := db.prepareRawKVIntentForAppend(&publicIntent.inner); err != nil {
+		return 0, err
+	} else if releasePrepared != nil {
+		defer releasePrepared()
+	}
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
 }
 
@@ -2061,8 +2137,12 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndModeMeasured(scanE
 	timing.BackendIntentPlanningSerializationObserved = true
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if intent != nil && err == nil {
-		if releasePrecomp := db.precompressRawKVCommandWALIntent(intent); releasePrecomp != nil {
-			defer releasePrecomp()
+		if releasePrepared, prepErr := db.prepareRawKVIntentForAppend(intent); prepErr != nil {
+			releaseUnassignedCommandWALIntent(intent)
+			intent = nil
+			err = prepErr
+		} else if releasePrepared != nil {
+			defer releasePrepared()
 		}
 	}
 	timing.BackendIntentPlanningSerialization += time.Since(planningStart)
@@ -2592,6 +2672,12 @@ func (db *DB) appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare func(
 			}
 		}
 	}
+	// This path intentionally stays deferred/direct and does not call
+	// precompressRawKVCommandWALIntent before acquiring the publish lock:
+	// prepare() runs under LockCommandWALPublishWithBarriers (or the caller's
+	// staging guard) and produces the entry snapshot that scanEntries reads.
+	// rawKVCompressedChecked remains false so appendCommandWALIntentWithTiming
+	// runs compression inline only after the payload is materialized.
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if measured {
 		timing.BackendIntentPlanningSerialization += time.Since(planningStart)
@@ -3952,25 +4038,13 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	}
 	if intent.rawKVDirect {
 		appendPath = commandWALAppendStatsEntryScan
-		scan := intent.rawKVScan
-		if scan == nil {
-			scan = db.rawKVCommandWALOperationScanner(intent.rawKVEntries, &intent.rawKVRIDCache, nil)
-		}
-		pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
-		payload, err := commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, scan)
+		releasePayload, err := db.materializeRawKVDirectPayload(intent)
 		if err != nil {
-			releaseRawKVDirectPayloadBuf(pooledPayload)
 			return 0, err
 		}
-		intent.payload = payload
-		if !intent.rawKVPlan.HasExternalRIDOp {
-			intent.trustedPayload = true
-			intent.trustedNoExternalRIDs = true
+		if releasePayload != nil {
+			defer releasePayload()
 		}
-		defer func() {
-			intent.payload = nil
-			releaseRawKVDirectPayloadBuf(pooledPayload)
-		}()
 	} else if intent.trustedPayload && !intent.statsPathSet {
 		appendPath = commandWALAppendStatsPayload
 	}

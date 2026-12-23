@@ -1950,6 +1950,275 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		}
 		_ = holder.Abort()
 	})
+
+	t.Run("rollback_to_savepoint_during_rebase_wait_drops_insert", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, accountsCol := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "transfers"}); err != nil {
+			t.Fatalf("create transfers: %v", err)
+		}
+		transfersCol, err := mgr.OpenCollection("transfers")
+		if err != nil {
+			t.Fatalf("open transfers: %v", err)
+		}
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if err := tx.Savepoint("sp1"); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if _, err := tx.Insert("transfers", []byte("rolled_back"), []byte(`{"amount":10}`)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		slot := &txnInFlightSlot{}
+		mgr.txnCommitMu.Lock()
+		if mgr.txnInFlightKeys == nil {
+			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
+		}
+		mgr.txnInFlightKeys[key] = slot
+		mgr.txnInFlightCount++
+		mgr.txnCommitInFlight.Store(true)
+		mgr.txnCommitMu.Unlock()
+
+		releaseSlot := func() {
+			mgr.txnCommitMu.Lock()
+			if cur, ok := mgr.txnInFlightKeys[key]; ok && cur == slot {
+				delete(mgr.txnInFlightKeys, key)
+				if slot.ch != nil {
+					close(slot.ch)
+					slot.ch = nil
+				}
+				mgr.txnInFlightCount--
+				mgr.txnCommitInFlight.Store(mgr.txnInFlightCount > 0)
+			}
+			mgr.txnCommitMu.Unlock()
+		}
+		defer releaseSlot()
+
+		done := make(chan error, 1)
+		go func() { done <- tx.Commit(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			mgr.txnCommitMu.Lock()
+			allocated := slot.ch != nil
+			mgr.txnCommitMu.Unlock()
+			if allocated {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for rebaseWaitCh slot.ch allocation")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Concurrent RollbackToSavepoint acquires tx.mu once Commit releases it
+		// to block on rebaseWaitCh, removing the staged insert before retry.
+		if err := tx.RollbackToSavepoint("sp1"); err != nil {
+			t.Fatalf("RollbackToSavepoint: %v", err)
+		}
+		releaseSlot()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("tx.Commit: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("tx.Commit timed out after releasing rebaseWaitCh")
+		}
+
+		if got := mustGetRebaseBalance(t, accountsCol, "1"); got != 110 {
+			t.Fatalf("accounts/1 balance = %d, want 110", got)
+		}
+		if doc, err := transfersCol.Get([]byte("rolled_back")); err != nil || doc != nil {
+			t.Fatalf("transfers/rolled_back Get = (%q, %v), want (nil, nil)", string(doc), err)
+		}
+	})
+
+	t.Run("try_acquire_on_retired_row_lock_table_returns_closed", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiter, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder.Abort()
+			t.Fatal(err)
+		}
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		tbl := getRowLockTable(mgr)
+		if ok, err := holder.LockKey(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false); err != nil || !ok {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("holder lock: ok=%v err=%v", ok, err)
+		}
+
+		if err := mgr.Close(); err != nil {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("mgr.Close: %v", err)
+		}
+
+		// Detached table must be retired and reject lock acquisition without
+		// inserting into entry.holders or t.waiting.
+		acq, waitCh, deadlock, closed := tbl.tryAcquireCore(key, waiter, RowLockModeUpdate, true)
+		if !closed || acq || waitCh != nil || deadlock {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("detached tryAcquireCore = (acq=%v, waitCh=%v, deadlock=%v, closed=%v), want (false, nil, false, true)", acq, waitCh, deadlock, closed)
+		}
+		s := &tbl.shards[txnRowLockShardIndex(key)]
+		s.mu.Lock()
+		nLocks := len(s.locks)
+		retired := s.retired
+		s.mu.Unlock()
+		if !retired || nLocks != 0 || tbl.waiterCount.Load() != 0 {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("detached shard state: retired=%v locks=%d waiters=%d, want (true, 0, 0)", retired, nLocks, tbl.waiterCount.Load())
+		}
+
+		// Calling getRowLockTable after Close must return a retired table and
+		// must not leave an entry in txnManagerRowLocks.
+		afterTbl := getRowLockTable(mgr)
+		if _, _, _, closed := afterTbl.tryAcquireCore(key, waiter, RowLockModeUpdate, true); !closed {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("post-close getRowLockTable returned non-retired table")
+		}
+		if _, present := txnManagerRowLocks.Load(mgr); present {
+			_ = holder.Abort()
+			_ = waiter.Abort()
+			t.Fatalf("post-close getRowLockTable leaked entry in txnManagerRowLocks")
+		}
+
+		_ = holder.Abort()
+		_ = waiter.Abort()
+	})
+
+	t.Run("concurrent_rebase_staged_during_commit_lock_wait_is_locked", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, accountsCol := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+		elrMustSeedBalance(t, mgr, "accounts", "2", 200)
+
+		holder1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := holder1.LockKey(ctx, "accounts", []byte("1"), RowLockModeUpdate, false, false); err != nil || !ok {
+			_ = holder1.Abort()
+			t.Fatalf("holder1 lock: ok=%v err=%v", ok, err)
+		}
+		holder2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder1.Abort()
+			t.Fatal(err)
+		}
+		if ok, err := holder2.LockKey(ctx, "accounts", []byte("2"), RowLockModeUpdate, false, false); err != nil || !ok {
+			_ = holder1.Abort()
+			_ = holder2.Abort()
+			t.Fatalf("holder2 lock: ok=%v err=%v", ok, err)
+		}
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = holder1.Abort()
+			_ = holder2.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = holder1.Abort()
+			_ = holder2.Abort()
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- tx.Commit(ctx) }()
+
+		key1 := txnKeyID{collection: "accounts", docID: "1"}
+		key2 := txnKeyID{collection: "accounts", docID: "2"}
+		tbl := getRowLockTable(mgr)
+		waitForTxKey := func(want txnKeyID) {
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				tbl.waitMu.Lock()
+				w, waiting := tbl.waiting[tx]
+				tbl.waitMu.Unlock()
+				if waiting && w.key == want {
+					return
+				}
+				if time.Now().After(deadline) {
+					_ = holder1.Abort()
+					_ = holder2.Abort()
+					t.Fatalf("timed out waiting for tx to block on %+v (last waiting=%v key=%+v)", want, waiting, w.key)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+
+		// Wait until tx is blocked on accounts/1 inside acquireRebaseLocksForCommitLocked.
+		waitForTxKey(key1)
+
+		// Concurrently stage a rebase on accounts/2 while tx.mu is released.
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("2"), rebaseAddDelta(20, 0, errCheck)); err != nil {
+			_ = holder1.Abort()
+			_ = holder2.Abort()
+			t.Fatalf("concurrent StageReadCommittedRebase(2): %v", err)
+		}
+
+		// Release accounts/1; tx must notice rebaseSetSeq changed, rebuild the
+		// lock set, and block waiting for holder2's lock on accounts/2 instead
+		// of committing without locking accounts/2.
+		if err := holder1.Abort(); err != nil {
+			_ = holder2.Abort()
+			t.Fatalf("holder1 abort: %v", err)
+		}
+		waitForTxKey(key2)
+
+		select {
+		case err := <-done:
+			_ = holder2.Abort()
+			t.Fatalf("tx.Commit completed before accounts/2 lock was released: %v", err)
+		default:
+		}
+
+		if err := holder2.Abort(); err != nil {
+			t.Fatalf("holder2 abort: %v", err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("tx.Commit: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("tx.Commit timed out after releasing accounts/2 lock")
+		}
+
+		if got := mustGetRebaseBalance(t, accountsCol, "1"); got != 110 {
+			t.Fatalf("accounts/1 balance = %d, want 110", got)
+		}
+		if got := mustGetRebaseBalance(t, accountsCol, "2"); got != 220 {
+			t.Fatalf("accounts/2 balance = %d, want 220", got)
+		}
+	})
 }
 
 func BenchmarkTxnReadCommittedHotKeyRebaseVsPessimisticLock(b *testing.B) {

@@ -802,6 +802,29 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 	install.postActivationCompleted = true
 	db := install.db
 	var reportErr error
+	var (
+		capturedLedgerTotals map[uint32]valueLogSegmentTotals
+		capturedLedgerBasis  valueLogSegmentLedgerBasis
+		haveCapturedLedger   bool
+	)
+	if db.indexOuterLeavesInValueLog && install.vlogRefCounts != nil {
+		scanned := install.vlogRefCounts
+		if scanned.commitSeq == install.next.CommitSeq && scanned.idx == install.idx && scanned.incarnation.indexID == install.idx.id && scanned.incarnation.valid() {
+			capturedLedgerTotals = make(map[uint32]valueLogSegmentTotals, scanned.counts.used)
+			for _, slot := range scanned.counts.slots {
+				if slot.fileID != 0 && slot.count > 0 && isOrdinaryValueLogFileID(slot.fileID) {
+					capturedLedgerTotals[slot.fileID] = valueLogSegmentTotals{liveRefs: slot.count}
+				}
+			}
+			capturedLedgerBasis = valueLogSegmentLedgerBasis{
+				commitSeq:        scanned.commitSeq,
+				userRootPageID:   scanned.userRootID,
+				systemRootPageID: scanned.systemRootID,
+				incarnation:      scanned.incarnation,
+			}
+			haveCapturedLedger = true
+		}
+	}
 	if db.valueLogRefTracker != nil {
 		if scanned := install.vlogRefCounts; scanned != nil {
 			// The full fallback scan already counted this exact candidate. Only
@@ -834,6 +857,46 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 		}
 		tracker.mu.Unlock()
 		install.post.vlogRefTrackerAdvanced = true
+	}
+	if db.indexOuterLeavesInValueLog {
+		var oldSysRootID uint64
+		if install.post.oldState != nil {
+			oldSysRootID = install.post.oldState.SystemRootPageID
+		}
+		// Prefer advancing an already-valid live-bytes ledger from the exact
+		// incremental delta even when durable-root publication ran a raw
+		// outer-leaf candidate scan (install.vlogRefCounts != nil). Fall back
+		// to seeding refs-only from the scan if the ledger is cold or loses
+		// liveBytesValid.
+		advancedExact := false
+		if install.post.vlogRefDelta != nil {
+			db.advanceValueLogSegmentLedgerLocked(
+				install.idx,
+				install.oldUserRootID, oldSysRootID,
+				install.newUserRootID, install.next.SystemRootPageID,
+				install.post.commitSeq, install.post.vlogRefDelta,
+			)
+			if ledger := db.existingValueLogSegmentLedger(); ledger != nil {
+				ledger.mu.RLock()
+				advancedExact = ledger.valid && ledger.liveBytesValid && ledger.basis.commitSeq == install.post.commitSeq
+				ledger.mu.RUnlock()
+			}
+		}
+		if !advancedExact {
+			if haveCapturedLedger {
+				if ledger := db.valueLogSegmentLedger(); ledger != nil {
+					ledger.seed(capturedLedgerBasis, capturedLedgerTotals, false)
+				}
+			} else if install.vlogRefCounts != nil {
+				if ledger := db.existingValueLogSegmentLedger(); ledger != nil {
+					ledger.invalidate()
+				}
+			} else if install.post.vlogRefDelta == nil {
+				if ledger := db.existingValueLogSegmentLedger(); ledger != nil {
+					ledger.invalidate()
+				}
+			}
+		}
 	}
 	install.releaseReferenceCountEvidence()
 	install.post.kickPrune = db.pruner.Enabled()

@@ -397,8 +397,14 @@ func TestCompactStorageFastPlan_IndexBloatZeroOuterLeafReads(t *testing.T) {
 			compactStorageAutoMetadataFastPathThresholdFn.Store(prevThresholdFn)
 
 			// 3. Exact-parity full audit mode (default options) still performs
-			// the full shared reachability walk and computes ValueLogGC &
-			// LeafGenerationPlan unchanged.
+			// the full shared reachability walk when ledgers are cold and
+			// computes ValueLogGC & LeafGenerationPlan unchanged.
+			if l := reopened.existingLeafGenerationLedger(); l != nil {
+				l.invalidate()
+			}
+			if l := reopened.existingValueLogSegmentLedger(); l != nil {
+				l.invalidate()
+			}
 			fullPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
 				Mode: CompactStorageFull,
 			})

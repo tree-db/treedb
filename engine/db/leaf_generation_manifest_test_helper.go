@@ -64,6 +64,9 @@ func (db *DB) SplitLeafGenerationManifestForTest(includeWritable bool) error {
 	if err := db.replaceLeafGenerationManifest(next); err != nil {
 		return err
 	}
+	if l := db.existingLeafGenerationLedger(); l != nil {
+		l.invalidate()
+	}
 	db.mu.Lock()
 	db.leafGenerationManifest = next
 	db.mu.Unlock()

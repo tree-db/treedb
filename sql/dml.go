@@ -2877,7 +2877,13 @@ func prepareInsertDocsWithMgr(
 	return ids, docs, nil
 }
 
-const serialReserveBlockSize int64 = 64
+// serialReserveBlockSize controls how many serial IDs are reserved per durable
+// high-water write. Post-ELR mutex profiling (25dbdf04, c=64 durable pgwire at
+// 8.2k TPS) showed nextSerialValue accounted for 993 ms (17.1%) of total mutex
+// delay at block size 64 (~128 persists/sec under entry.mu). Reserving 4096 IDs
+// cuts durable high-water writes by 64x (~2 persists/sec) with the same
+// gap-on-crash contract.
+const serialReserveBlockSize int64 = 4096
 
 type serialTableKey struct {
 	dbID  any

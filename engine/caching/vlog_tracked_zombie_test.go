@@ -226,3 +226,73 @@ func TestRetainedPrune_ObservedSourceFastPathBatchesMarkValueLogZombies(t *testi
 		t.Fatalf("expected deferred segment %s to remain retained", paths[1])
 	}
 }
+
+func TestRetainedPrune_FullScanLoopBatchesMarkValueLogZombies(t *testing.T) {
+	dir := t.TempDir()
+	mock := NewMockBackend()
+	backend := &recordingBatchZombieBackend{
+		MockBackend: mock,
+		outcomes:    make(map[uint32]error),
+	}
+	database, err := Open(dir, backend, Options{
+		DisableWAL: true, RelaxedSync: true, AllowUnsafe: true,
+		FlushThreshold: 256 << 20, MemtableShards: 1, JournalLanes: 1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	var paths [3]string
+	var ids [3]uint32
+	for i := 0; i < 3; i++ {
+		id, err := valuelog.EncodeFileID(0, uint32(250+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = id
+		paths[i] = filepath.Join(database.valueLogDir, valueLogName(0, 250+i))
+		w, err := valuelog.NewWriter(paths[i], id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Append(0, nil, uint64(i+1), bytes.Repeat([]byte("q"), 128)); err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		database.markValueLogRetain(paths[i])
+		seedRetainedPrunePressure(database, paths[i], 128)
+	}
+	backend.outcomes[ids[0]] = nil
+	backend.outcomes[ids[1]] = backenddb.ErrValueLogZombieDeferred
+	backend.outcomes[ids[2]] = valuelog.ErrFileNotFound
+
+	// Force=true with empty observedSourceIDs exercises the full-scan retained
+	// prune loop (caching/db.go:8327) rather than the observed-source fast path.
+	stats, ran := database.runRetainedValueLogPruneInline(true, nil)
+	if !ran || stats.ScanError {
+		t.Fatalf("unexpected prune result: ran=%t stats=%+v", ran, stats)
+	}
+	if backend.batchCalls != 1 {
+		t.Fatalf("batchCalls=%d want 1", backend.batchCalls)
+	}
+	if backend.singleCalls != 0 {
+		t.Fatalf("singleCalls=%d want 0 (expected batch path in full loop)", backend.singleCalls)
+	}
+	if len(backend.lastIDs) != 3 {
+		t.Fatalf("lastIDs=%v want 3 IDs", backend.lastIDs)
+	}
+	if stats.ZombieMarkedSegments != 1 {
+		t.Fatalf("ZombieMarkedSegments=%d want 1 (stats=%+v)", stats.ZombieMarkedSegments, stats)
+	}
+	if stats.RemovedSegments != 1 {
+		t.Fatalf("RemovedSegments=%d want 1 (stats=%+v)", stats.RemovedSegments, stats)
+	}
+	if !database.valueLogRetained(paths[1]) {
+		t.Fatalf("expected deferred segment %s to remain retained", paths[1])
+	}
+}

@@ -8278,6 +8278,59 @@ func (db *DB) pruneRetainedValueLogsWithObservedContextOptions(ctx context.Conte
 
 	removed := false
 	marked := false
+	var batchOutcomes map[uint32]error
+	var expectedByID map[uint32]rootpublication.StableIdentity
+	useBatchOutcomes := false
+	if batchMarker, ok := db.backend.(valueLogBatchZombieMarker); ok {
+		var batchIDs []uint32
+		seenIDs := make(map[uint32]struct{}, len(candidatePaths))
+		for _, candidate := range candidatePaths {
+			if !candidate.hasID {
+				continue
+			}
+			if _, live := liveIDs[candidate.id]; live {
+				continue
+			}
+			if _, dup := seenIDs[candidate.id]; dup {
+				continue
+			}
+			seenIDs[candidate.id] = struct{}{}
+			batchIDs = append(batchIDs, candidate.id)
+		}
+		if len(batchIDs) > 0 {
+			if err := retainedPruneContextErr(ctx); err != nil {
+				if !db.observeRetainedPruneAbortError(&out, err) {
+					out.ScanError = true
+					db.reportError(fmt.Errorf("cachingdb: retained value-log prune canceled before reclaim: %w", err))
+				}
+				return out
+			}
+			expectedByID = make(map[uint32]rootpublication.StableIdentity, len(batchIDs))
+			if db.valueLogReader != nil {
+				for _, id := range batchIDs {
+					expectedByID[id], _ = db.valueLogReader.StableSegmentIdentity(id)
+					_ = db.valueLogReader.EvictSegment(id)
+				}
+			}
+			outcomes, bErr := batchMarker.MarkValueLogZombies(ctx, batchIDs)
+			if bErr != nil {
+				if errors.Is(bErr, backenddb.ErrValueLogZombieDeferred) {
+					return out
+				}
+				if errors.Is(bErr, context.Canceled) || errors.Is(bErr, context.DeadlineExceeded) {
+					if !db.observeRetainedPruneAbortError(&out, bErr) {
+						out.ScanError = true
+						db.reportError(fmt.Errorf("cachingdb: retained value-log prune canceled before reclaim: %w", bErr))
+					}
+					return out
+				}
+				db.reportError(fmt.Errorf("cachingdb: failed to batch-mark value-logs zombie: %w", bErr))
+				return out
+			}
+			batchOutcomes = outcomes
+			useBatchOutcomes = true
+		}
+	}
 	for i, candidate := range candidatePaths {
 		if i == 0 || i&foregroundWriteResumeCheckMask == 0 {
 			if err := retainedPruneContextErr(ctx); err != nil {
@@ -8320,11 +8373,18 @@ func (db *DB) pruneRetainedValueLogsWithObservedContextOptions(ctx context.Conte
 
 		if marker, ok := db.backend.(valueLogZombieMarker); ok {
 			var expectedIdentity rootpublication.StableIdentity
-			if db.valueLogReader != nil {
-				expectedIdentity, _ = db.valueLogReader.StableSegmentIdentity(id)
-				_ = db.valueLogReader.EvictSegment(id)
+			var err error
+			if useBatchOutcomes {
+				expectedIdentity = expectedByID[id]
+				err = batchOutcomes[id]
+			} else {
+				if db.valueLogReader != nil {
+					expectedIdentity, _ = db.valueLogReader.StableSegmentIdentity(id)
+					_ = db.valueLogReader.EvictSegment(id)
+				}
+				err = marker.MarkValueLogZombie(id)
 			}
-			if err := marker.MarkValueLogZombie(id); err != nil {
+			if err != nil {
 				if errors.Is(err, backenddb.ErrValueLogZombieDeferred) {
 					continue
 				}

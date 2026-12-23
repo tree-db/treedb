@@ -141,6 +141,14 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 			// Require the covering index to enforce strict leading equality on
 			// the tenant field for one non-empty authorized tenant ID.
 			meta := c.currentMeta()
+			// Only trust index-derived tenant values when duplicate JSON keys
+			// cannot disagree with document-level RLS (strict RowSchema or
+			// column-only RetainedPayload=none).
+			rowSchemaStrict := meta.Options.RowSchema != nil
+			colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
+			if !rowSchemaStrict && !colOnly {
+				return CoveringIndexQueryResult{}, ErrRLSDenied
+			}
 			var idxDef IndexDefinition
 			foundIdx := false
 			for _, candidate := range meta.Indexes {

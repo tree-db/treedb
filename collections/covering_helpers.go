@@ -432,22 +432,34 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	covFilter := filter
 	canTryCovering := !rlsEnforce
 	if rlsEnforce && rlsPolicy.ReadPredicate == nil && rlsPolicy.ReadFilter == nil {
-		if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 && !filter.hasLogicalCombinators() {
-			tenantField := rlsPolicy.EffectiveTenantField()
-			covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)
-			covPreds = append(covPreds, filter.Predicates...)
-			covPreds = append(covPreds, FieldPredicate{
-				Field: tenantField,
-				Op:    FilterOpEq,
-				Value: FieldString(tids[0]),
-			})
-			covFilter = filter
-			covFilter.Predicates = covPreds
-			canTryCovering = true
+		rowSchemaStrict := meta.Options.RowSchema != nil
+		colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
+		if (rowSchemaStrict || colOnly) && !filter.hasLogicalCombinators() {
+			if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 {
+				tenantField := rlsPolicy.EffectiveTenantField()
+				covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)
+				covPreds = append(covPreds, filter.Predicates...)
+				covPreds = append(covPreds, FieldPredicate{
+					Field: tenantField,
+					Op:    FilterOpEq,
+					Value: FieldString(tids[0]),
+				})
+				covFilter = filter
+				covFilter.Predicates = covPreds
+				canTryCovering = true
+			}
 		}
 	}
 	if canTryCovering {
-		if req, empty, ok := planCoveringCountQuery(meta, covFilter, opts.Limit, maxScan); ok {
+		covLimit := opts.Limit
+		if covLimit < 0 {
+			covLimit = 0
+		}
+		covMaxScan := maxScan
+		if covMaxScan < 0 {
+			covMaxScan = 0
+		}
+		if req, empty, ok := planCoveringCountQuery(meta, covFilter, covLimit, covMaxScan); ok {
 			if empty {
 				return CountResult{Count: 0, Covering: true}, nil
 			}

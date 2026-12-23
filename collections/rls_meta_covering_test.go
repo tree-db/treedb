@@ -70,7 +70,9 @@ func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
 		t.Fatalf("t3 got cnt=%d parts=%d, want 0/0", res3.Values[0].Int64, res3.PartsScanned)
 	}
 
-	// Now flush a mixed part containing both t1 and t2: must fail closed!
+	// Now flush a mixed part containing both t1 and t2: must fall back
+	// internally and return exact visible aggregates without leaking tenant
+	// placement via an error oracle.
 	ctxAdmin := WithPrincipal(context.Background(), Principal{AllowBypass: true})
 	if _, err := col.InsertBatchContext(
 		ctxAdmin,
@@ -85,13 +87,30 @@ func TestRLS_PureTenantPartMetadataAggregates(t *testing.T) {
 	if err := col.Flush(); err != nil {
 		t.Fatalf("flush mixed: %v", err)
 	}
-	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-		t.Fatalf("mixed part err=%v, want ErrColumnQueryPlanUnsupported", err)
+	resMixed, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("mixed part QueryColumnMetadataAggregates(t1): %v", err)
+	}
+	if resMixed.Values[0].Int64 != 3 || resMixed.Values[1].Int64 != 36 {
+		t.Fatalf("t1 mixed-part metadata got cnt=%d sum=%d, want 3/36", resMixed.Values[0].Int64, resMixed.Values[1].Int64)
+	}
+	// A tenant lexicographically between t1 and t2 ("t15") has zero visible
+	// rows and must receive the exact same non-error zero result as disjoint t3.
+	ctxMid := WithPrincipal(context.Background(), Principal{TenantID: "t15"})
+	resMid, err := col.QueryColumnMetadataAggregates(ctxMid, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}})
+	if err != nil {
+		t.Fatalf("mixed part QueryColumnMetadataAggregates(t15): %v", err)
+	}
+	if resMid.Values[0].Int64 != 0 {
+		t.Fatalf("t15 mixed-part metadata got cnt=%d, want 0", resMid.Values[0].Int64)
 	}
 }
 
 func TestRLS_CoveringIndexCountDocuments(t *testing.T) {
-	_, col := openGeneralRLSTestCol(t, "rls_cov_cnt", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}]`)
+	_, col := openGeneralRLSTestCol(t, "rls_cov_cnt", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}], "options": {"column_sidecars": {"retained_payload": "none", "columns": [{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true}, {"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"}]}}`)
 	if _, err := col.InsertBatch(
 		[][]byte{[]byte("1"), []byte("2"), []byte("3")},
 		[][]byte{
@@ -111,6 +130,15 @@ func TestRLS_CoveringIndexCountDocuments(t *testing.T) {
 	}
 	if res.Count != 2 || !res.Covering || res.PrimaryDocsRead != 0 {
 		t.Fatalf("CountDocuments(t1) got=%+v, want count=2 covering=true primary_docs_read=0", res)
+	}
+
+	// Negative CountOptions.Limit must be treated as unlimited (matching row scan).
+	resNeg, err := col.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{Limit: -1})
+	if err != nil {
+		t.Fatalf("CountDocuments(t1, Limit=-1): %v", err)
+	}
+	if resNeg.Count != 2 || !resNeg.Covering || resNeg.PrimaryDocsRead != 0 {
+		t.Fatalf("CountDocuments(t1, Limit=-1) got=%+v, want count=2 covering=true primary_docs_read=0", resNeg)
 	}
 
 	// Single tenant supplied solely via TenantIDs must also use covering count.
@@ -207,5 +235,38 @@ func TestRLS_PureTenantPartMetadata_RejectsFullJSONDuplicateKeyRisk(t *testing.T
 		{Op: ColumnMetadataAggSum, Column: "amount"},
 	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
 		t.Fatalf("full-JSON duplicate-key risk err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}
+
+func TestRLS_CoveringIndexRejectsFullJSONDuplicateKeyRisk(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_cov_dup_json", `, "indexes": [{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}]`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("dup1")},
+		[][]byte{[]byte(`{"tenant_id":"t2","tenant_id":"t1","val":1}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+
+	// CountDocuments must fall back to row-checked scan (not covering) on full JSON.
+	res, err := col.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(t1 full JSON): %v", err)
+	}
+	if res.Covering {
+		t.Fatalf("CountDocuments(t1 full JSON) unexpectedly used covering index: %+v", res)
+	}
+	if res.Count != 0 {
+		t.Fatalf("CountDocuments(t1 full JSON) count=%d, want 0 (first duplicate key is t2)", res.Count)
+	}
+
+	// Direct RunCoveringIndexQuery must fail closed on full JSON without RowSchema.
+	if _, err := col.RunCoveringIndexQuery(ctxT1, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Prefix:    []any{"t1"},
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("RunCoveringIndexQuery(t1 full JSON) err=%v, want ErrRLSDenied", err)
 	}
 }

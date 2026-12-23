@@ -696,7 +696,11 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	}
 
 	// Explicit goal restrictions (matching resolveSemanticGoal and Gen0CandidateAllowed).
-	switch intent.Goal {
+	effGoal := intent.Goal
+	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	switch effGoal {
 	case GoalReadLatency:
 		if IsZSTDCodec(id.Codec) {
 			return CandidateExcludePolicyDisallows
@@ -718,7 +722,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			((intent.Override.HasBlockCodec && isExplicitAutoBlockCodec(intent.Override.BlockCodec) && !IsZSTDCodec(intent.Override.BlockCodec) && id.Codec == intent.Override.BlockCodec) ||
 				id.Codec == dec.Codec)
 		if !explicitLegacy {
-			if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+			if !intent.Override.AllowOuterLeafZSTD && effGoal != GoalStorageDense {
 				if id.Codec != fastLeaf {
 					return CandidateExcludePolicyDisallows
 				}

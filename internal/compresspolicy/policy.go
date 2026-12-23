@@ -535,6 +535,10 @@ func Resolve(intent Intent, obs StreamObservation) Decision {
 			Codec:   valuelog.BlockCodecNone,
 		}
 	}
+	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
+		intent.Override.HasBlockCodec && isExplicitAutoBlockCodec(intent.Override.BlockCodec) {
+		return resolveLegacyOverride(intent, obs)
+	}
 	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
 		intent.Goal = GoalForBalanceProfile(intent.BalanceProfile)
 	}
@@ -923,7 +927,11 @@ func AllowsDict(intent Intent) bool {
 	if !dec.Enabled {
 		return false
 	}
-	if intent.Goal == GoalOff || intent.Goal == GoalReadLatency || intent.Goal == GoalWriteSpeed {
+	effGoal := intent.Goal
+	if effGoal == GoalAuto && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		effGoal = GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	if effGoal == GoalOff || effGoal == GoalReadLatency || effGoal == GoalWriteSpeed {
 		return false
 	}
 	if isLeafVLogFastAuto(intent) {

@@ -247,6 +247,41 @@ func TestBalanceProfile_ModeOffOverrideWins(t *testing.T) {
 	}
 }
 
+func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) {
+	// Explicit ModeBlock + LZ4 must remain LZ4 across Resolve and IsCandidateLegalForStream
+	// even when paired with a non-Auto BalanceProfile.
+	pinIntent := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierColdCompact,
+		BalanceProfile: BalanceReadHeavyFullSection,
+		Override: ExplicitOverride{
+			HasMode:       true,
+			Mode:          ModeBlock,
+			HasBlockCodec: true,
+			BlockCodec:    valuelog.BlockCodecLZ4,
+		},
+	}
+	if dec := Resolve(pinIntent, StreamObservation{}); !dec.Enabled || dec.Codec != valuelog.BlockCodecLZ4 {
+		t.Fatalf("Resolve(ReadHeavy + ModeBlock + LZ4) = %+v, want enabled LZ4", dec)
+	}
+	if ex := IsCandidateLegalForStream(pinIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected pinned LZ4 to remain legal under ReadHeavy+ModeBlock, got %v", ex)
+	}
+
+	// AllowsDict and IsCandidateLegalForStream must use effective goal for BalanceReadLatency.
+	readLatIntent := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotValue,
+		BalanceProfile: BalanceReadLatency,
+	}
+	if AllowsDict(readLatIntent) {
+		t.Fatalf("AllowsDict(GoalAuto + BalanceReadLatency) = true, want false")
+	}
+	if ex := IsCandidateLegalForStream(readLatIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludePolicyDisallows {
+		t.Fatalf("expected ZSTD disallowed under GoalAuto+BalanceReadLatency, got %v", ex)
+	}
+}
+
 func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {
 	cands := []CandidateObservation{
 		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 32_000, SampleCount: 8},

@@ -4400,6 +4400,53 @@ func encodeCollectionInsertBatchRawTo(dst []byte, collection string, ordered []C
 	return payload
 }
 
+// CollectionBatchDecodedPayloadLen returns the decoded payload byte length of a
+// CollectionInsertBatchByIDV1 or CollectionUpdateBatchByIDV1 payload without
+// allocating or decompressing it. Raw version-1 payloads return len(payload);
+// compressed versions 3..7 validate the 6-byte header and return the declared
+// uncompressed byte length, rejecting lengths above
+// collectionBatchS2MaxDecodedBytes with ErrRecordTooLarge. Unknown versions
+// (including colocated vector version 2) return ErrCommandWALUnsupportedVersion.
+func CollectionBatchDecodedPayloadLen(payload []byte) (int, error) {
+	if len(payload) < 2 {
+		return 0, ErrCorrupt
+	}
+	ver := binary.LittleEndian.Uint16(payload[0:2])
+	switch ver {
+	case collectionBatchPayloadVersionRaw:
+		return len(payload), nil
+	case collectionBatchPayloadVersionS2,
+		collectionBatchPayloadVersionZstd,
+		collectionBatchPayloadVersionMinLZ:
+		if len(payload) < collectionBatchS2HeaderSize {
+			return 0, ErrCorrupt
+		}
+		rawLen := binary.LittleEndian.Uint32(payload[2:6])
+		if rawLen < 10 {
+			return 0, ErrCorrupt
+		}
+		if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
+			return 0, ErrRecordTooLarge
+		}
+		return int(rawLen), nil
+	case collectionBatchPayloadVersionBSONColumnarZstd,
+		collectionBatchPayloadVersionBSONColumnarMinLZ:
+		if len(payload) < collectionBatchS2HeaderSize {
+			return 0, ErrCorrupt
+		}
+		rawLen := binary.LittleEndian.Uint32(payload[2:6])
+		if rawLen < 12 {
+			return 0, ErrCorrupt
+		}
+		if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
+			return 0, ErrRecordTooLarge
+		}
+		return int(rawLen), nil
+	default:
+		return 0, ErrCommandWALUnsupportedVersion
+	}
+}
+
 // decompressCollectionBatchPayloadIfS2Borrowed unpacks a version-3 (S2),
 // version-4 (Zstd), or version-5 (MinLZ) compressed CollectionInsertBatchByIDV1
 // payload into a pooled scratch buffer. When buf is non-nil, the caller must
@@ -4669,6 +4716,19 @@ func EncodeCollectionUpdateBatchByIDPayload(collection string, docs []Collection
 // when capacity permits.
 func EncodeCollectionUpdateBatchByIDPayloadTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
 	return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
+}
+
+// EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo matches
+// EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo for canonical
+// CollectionUpdateBatchByIDV1 payloads.
+func EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
+	dst []byte,
+	collection string,
+	docs []CollectionDocument,
+	goal compresspolicy.CompressionGoal,
+	durability compresspolicy.DurabilitySensitivity,
+) ([]byte, compresspolicy.BoundedDecisionCounters, error) {
+	return EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(dst, collection, docs, goal, durability)
 }
 
 func DecodeCollectionUpdateBatchByIDPayload(payload []byte) (CollectionUpdateBatchByIDPayload, error) {

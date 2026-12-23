@@ -14,6 +14,10 @@ const (
 	// transport owners still apply their own, possibly narrower admission.
 	MaxCompositeMutationCommandBytesV1 = 768 << 10
 	MaxCompositeMutationPayloadBytesV1 = MaxCompositeMutationCommandBytesV1 - commandFrameHeaderSize
+	// Bound aggregate decoded member bytes across a single composite frame so
+	// up to MaxCompositeMutationMembersV1 highly compressed members cannot
+	// amplify startup replay memory to 128 * collectionBatchS2MaxDecodedBytes.
+	MaxCompositeMutationDecodedBytesV1 = 16 << 20
 	MaxCompositeMutationMembersV1      = 128
 	compositeMutationHeaderBytesV1     = 2 + 2
 	compositeMutationMemberBytesV1     = 2 + 2 + 8 + 4
@@ -30,6 +34,42 @@ type CompositeMutationMember struct {
 	PayloadFormat PayloadFormat
 	Incarnation   uint64
 	Payload       []byte
+}
+
+func isAllowedCompositeCollectionBatchVersion(ver uint16) bool {
+	switch ver {
+	case collectionBatchPayloadVersionRaw,
+		collectionBatchPayloadVersionS2,
+		collectionBatchPayloadVersionZstd,
+		collectionBatchPayloadVersionMinLZ,
+		collectionBatchPayloadVersionBSONColumnarZstd,
+		collectionBatchPayloadVersionBSONColumnarMinLZ:
+		return true
+	default:
+		return false
+	}
+}
+
+func checkCompositeMutationMemberDecodedBudget(member CompositeMutationMember, decodedTotal int) (int, error) {
+	decodedLen := len(member.Payload)
+	if (member.Kind == CommandKindCollectionInsertBatchByID && member.PayloadFormat == PayloadFormatCollectionInsertBatchByIDV1) ||
+		(member.Kind == CommandKindCollectionUpdateBatchByID && member.PayloadFormat == PayloadFormatCollectionUpdateBatchByIDV1) {
+		if member.Incarnation == 0 {
+			return 0, ErrCorrupt
+		}
+		if len(member.Payload) < 2 {
+			return 0, ErrCommandWALUnsupportedVersion
+		}
+		var err error
+		decodedLen, err = CollectionBatchDecodedPayloadLen(member.Payload)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if decodedLen > MaxCompositeMutationDecodedBytesV1-decodedTotal {
+		return 0, ErrRecordTooLarge
+	}
+	return decodedTotal + decodedLen, nil
 }
 
 func validateCompositeMutationMember(member CompositeMutationMember) error {
@@ -62,11 +102,22 @@ func validateCompositeMutationMember(member CompositeMutationMember) error {
 	if member.Kind == CommandKindCollectionReplaceSourceByID && member.PayloadFormat == PayloadFormatCollectionReplaceSourceByIDV1 {
 		return validateCompositeDeleteOnlySource(member.Payload)
 	}
-	if member.Kind != CommandKindRawKVBatch && member.PayloadFormat != PayloadFormatCollectionTypedBatchByIDV1 && member.PayloadFormat != PayloadFormatCollectionTypedSourceByIDV1 &&
-		(len(member.Payload) < 2 || binary.LittleEndian.Uint16(member.Payload[:2]) != 1) {
-		// Version-two colocated vector mutations carry standalone attempt and
-		// outcome control. They cannot enter as apparently ordinary row members.
-		return ErrCommandWALUnsupportedVersion
+	if member.Kind != CommandKindRawKVBatch && member.PayloadFormat != PayloadFormatCollectionTypedBatchByIDV1 && member.PayloadFormat != PayloadFormatCollectionTypedSourceByIDV1 {
+		if len(member.Payload) < 2 {
+			return ErrCommandWALUnsupportedVersion
+		}
+		ver := binary.LittleEndian.Uint16(member.Payload[:2])
+		if member.Kind == CommandKindCollectionDeleteBatchByID {
+			if ver != collectionBatchPayloadVersionRaw {
+				// Version-two colocated vector mutations carry standalone attempt and
+				// outcome control. They cannot enter as apparently ordinary row members.
+				return ErrCommandWALUnsupportedVersion
+			}
+		} else if !isAllowedCompositeCollectionBatchVersion(ver) {
+			// Version-two colocated vector mutations carry standalone attempt and
+			// outcome control. They cannot enter as apparently ordinary row members.
+			return ErrCommandWALUnsupportedVersion
+		}
 	}
 	// Only the existing payload validator is used, without assigning any child
 	// identity or invoking a command application path.
@@ -122,9 +173,15 @@ func PlanCompositeMutationPayload(members []CompositeMutationMember) (int, error
 		return 0, ErrRecordTooLarge
 	}
 	total := compositeMutationHeaderBytesV1
+	decodedTotal := 0
 	for _, member := range members {
 		if len(member.Payload) > MaxCompositeMutationPayloadBytesV1-compositeMutationMemberBytesV1-total {
 			return 0, ErrRecordTooLarge
+		}
+		var err error
+		decodedTotal, err = checkCompositeMutationMemberDecodedBudget(member, decodedTotal)
+		if err != nil {
+			return 0, err
 		}
 		if err := validateCompositeMutationMember(member); err != nil {
 			return 0, err
@@ -176,8 +233,13 @@ func validateCompositeMutationPayload(raw []byte) (int, error) {
 		return 0, ErrCorrupt
 	}
 	off := compositeMutationHeaderBytesV1
+	decodedTotal := 0
 	for range count {
 		member, next, err := compositeMutationMemberView(raw, off)
+		if err != nil {
+			return 0, err
+		}
+		decodedTotal, err = checkCompositeMutationMemberDecodedBudget(member, decodedTotal)
 		if err != nil {
 			return 0, err
 		}

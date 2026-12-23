@@ -20,6 +20,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -737,6 +738,10 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 }
 
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
+	return t.admitMemberPayloadWithCompression(g, docs, ids, false)
+}
+
+func (t *NativeJSONTxn) admitMemberPayloadWithCompression(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte, compressWAL bool) error {
 	// v1 header=10+name; canonical encoders copy one header array before sort.
 	n := uint64(10 + len(g.name))
 	for _, doc := range docs {
@@ -762,6 +767,15 @@ func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commi
 	charge := memtable.COWAllocationCharge(n)
 	if docHeaders > ^uint64(0)-charge || idHeaders > ^uint64(0)-charge-docHeaders {
 		return memtable.ErrCOWCapacity
+	}
+	if compressWAL && len(docs) >= 2 && len(ids) == 0 {
+		if ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), n, compresspolicy.DurabilityStrictFsync); ws > 0 {
+			wsCharge := memtable.COWAllocationCharge(ws)
+			if wsCharge > ^uint64(0)-(charge+docHeaders+idHeaders) {
+				return memtable.ErrCOWCapacity
+			}
+			charge += wsCharge
+		}
 	}
 	return t.admitStage(g, charge+docHeaders+idHeaders)
 }
@@ -1795,10 +1809,22 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		docs[i] = commitlog.CollectionDocument{ID: row.id, Document: canonical}
 	}
-	if err = t.admitMemberPayload(g, docs, nil); err != nil {
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	if err = t.admitMemberPayloadWithCompression(g, docs, nil, compressWAL); err != nil {
 		return err
 	}
-	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
+	var payload []byte
+	if compressWAL {
+		var counters compresspolicy.BoundedDecisionCounters
+		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		)
+		if err == nil {
+			t.db.RecordCommandWALDecision(counters)
+		}
+	} else {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
+	}
 	if err != nil {
 		return err
 	}
@@ -2038,10 +2064,22 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			result[changedIndices[i]].Modified = true
 		}
 	}
-	if err = t.admitMemberPayload(g, docs, nil); err != nil {
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	if err = t.admitMemberPayloadWithCompression(g, docs, nil, compressWAL); err != nil {
 		return nil, err
 	}
-	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+	var payload []byte
+	if compressWAL {
+		var counters compresspolicy.BoundedDecisionCounters
+		payload, counters, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
+			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		)
+		if err == nil {
+			t.db.RecordCommandWALDecision(counters)
+		}
+	} else {
+		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+	}
 	if err != nil {
 		return nil, err
 	}

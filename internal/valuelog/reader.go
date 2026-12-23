@@ -55,8 +55,8 @@ func decodeScratchCapForRawLen(rawLen uint32) int {
 }
 
 const (
-	smallDecodeScratchPoolEntries = 128
-	largeDecodeScratchPoolEntries = 16
+	smallDecodeScratchPoolEntries = 32
+	largeDecodeScratchPoolEntries = 4
 
 	smallDecodeScratchClassCount = 6 // 8KiB, 16KiB, 32KiB, 64KiB, 128KiB, 256KiB
 	largeDecodeScratchClassCount = 4 // 512KiB, 1MiB, 2MiB, 4MiB
@@ -256,27 +256,27 @@ func getDecodeScratch(minCap int) []byte {
 				decodeScratchLargePoolGetsTotal.Add(1)
 			}
 			cls, classCap := largeDecodeScratchClassForGet(minCap)
-			for i := cls; i < largeDecodeScratchClassCount; i++ {
-				select {
-				case buf := <-largeDecodeScratchPools[i]:
-					largeDecodeScratchEntries.Add(-1)
-					if HotPathStatsCompiledIn {
-						noteDecodeScratchLargePoolTake(cap(buf))
-					}
-					if cap(buf) < minCap {
-						if HotPathStatsCompiledIn {
-							decodeScratchLargePoolTooSmallTotal.Add(1)
-							decodeScratchLargePoolMissesTotal.Add(1)
-							decodeScratchLargeAllocCallsTotal.Add(1)
-							decodeScratchLargeAllocatedBytesTotal.Add(uint64(classCap))
-						}
-						buf = make([]byte, 0, classCap)
-					} else if HotPathStatsCompiledIn {
-						decodeScratchLargePoolHitsTotal.Add(1)
-					}
-					return buf[:0]
-				default:
+			// Exact-class lookup only: falling back to a larger class can pin
+			// a 4 MiB slice for a 257 KiB grouped frame inside groupedFrameCache.
+			select {
+			case buf := <-largeDecodeScratchPools[cls]:
+				largeDecodeScratchEntries.Add(-1)
+				if HotPathStatsCompiledIn {
+					noteDecodeScratchLargePoolTake(cap(buf))
 				}
+				if cap(buf) < minCap {
+					if HotPathStatsCompiledIn {
+						decodeScratchLargePoolTooSmallTotal.Add(1)
+						decodeScratchLargePoolMissesTotal.Add(1)
+						decodeScratchLargeAllocCallsTotal.Add(1)
+						decodeScratchLargeAllocatedBytesTotal.Add(uint64(classCap))
+					}
+					buf = make([]byte, 0, classCap)
+				} else if HotPathStatsCompiledIn {
+					decodeScratchLargePoolHitsTotal.Add(1)
+				}
+				return buf[:0]
+			default:
 			}
 			if HotPathStatsCompiledIn {
 				decodeScratchLargePoolMissesTotal.Add(1)
@@ -295,27 +295,26 @@ func getDecodeScratch(minCap int) []byte {
 		decodeScratchSmallPoolGetsTotal.Add(1)
 	}
 	cls, classCap := smallDecodeScratchClassForGet(minCap)
-	for i := cls; i < smallDecodeScratchClassCount; i++ {
-		select {
-		case buf := <-smallDecodeScratchPools[i]:
-			smallDecodeScratchEntries.Add(-1)
-			if HotPathStatsCompiledIn {
-				noteDecodeScratchSmallPoolTake(cap(buf))
-			}
-			if cap(buf) < minCap {
-				if HotPathStatsCompiledIn {
-					decodeScratchSmallPoolTooSmallTotal.Add(1)
-					decodeScratchSmallPoolMissesTotal.Add(1)
-					decodeScratchSmallAllocCallsTotal.Add(1)
-					decodeScratchSmallAllocatedBytesTotal.Add(uint64(classCap))
-				}
-				buf = make([]byte, 0, classCap)
-			} else if HotPathStatsCompiledIn {
-				decodeScratchSmallPoolHitsTotal.Add(1)
-			}
-			return buf[:0]
-		default:
+	// Exact-class lookup only to avoid pinning oversized slices for tiny frames.
+	select {
+	case buf := <-smallDecodeScratchPools[cls]:
+		smallDecodeScratchEntries.Add(-1)
+		if HotPathStatsCompiledIn {
+			noteDecodeScratchSmallPoolTake(cap(buf))
 		}
+		if cap(buf) < minCap {
+			if HotPathStatsCompiledIn {
+				decodeScratchSmallPoolTooSmallTotal.Add(1)
+				decodeScratchSmallPoolMissesTotal.Add(1)
+				decodeScratchSmallAllocCallsTotal.Add(1)
+				decodeScratchSmallAllocatedBytesTotal.Add(uint64(classCap))
+			}
+			buf = make([]byte, 0, classCap)
+		} else if HotPathStatsCompiledIn {
+			decodeScratchSmallPoolHitsTotal.Add(1)
+		}
+		return buf[:0]
+	default:
 	}
 	if HotPathStatsCompiledIn {
 		decodeScratchSmallPoolMissesTotal.Add(1)

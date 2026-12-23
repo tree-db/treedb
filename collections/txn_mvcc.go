@@ -3734,6 +3734,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
 	// and verify every bound collection still has the exact same incarnation
 	// (and documentGeneration for serializable scanned collections).
+	if len(boundColNames) == 0 {
+		return false, nil
+	}
 	if tx.beforeNativeBegin != nil {
 		tx.beforeNativeBegin()
 	}

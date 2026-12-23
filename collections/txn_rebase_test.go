@@ -2047,6 +2047,91 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("rollback_all_rebases_during_rebase_wait_does_not_panic", func(t *testing.T) {
+		ctx := context.Background()
+		_, mgr, accountsCol := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+		elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{
+			Isolation:    IsolationReadCommitted,
+			TrackReadSet: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Savepoint taken BEFORE staging the rebase so rolling back empties
+		// boundColNames completely (no writes, no rebases, no tracked reads).
+		if err := tx.Savepoint("sp0"); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil {
+			_ = tx.Abort()
+			t.Fatal(err)
+		}
+
+		key := txnKeyID{collection: "accounts", docID: "1"}
+		slot := &txnInFlightSlot{}
+		mgr.txnCommitMu.Lock()
+		if mgr.txnInFlightKeys == nil {
+			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
+		}
+		mgr.txnInFlightKeys[key] = slot
+		mgr.txnInFlightCount++
+		mgr.txnCommitInFlight.Store(true)
+		mgr.txnCommitMu.Unlock()
+
+		releaseSlot := func() {
+			mgr.txnCommitMu.Lock()
+			if cur, ok := mgr.txnInFlightKeys[key]; ok && cur == slot {
+				delete(mgr.txnInFlightKeys, key)
+				if slot.ch != nil {
+					close(slot.ch)
+					slot.ch = nil
+				}
+				mgr.txnInFlightCount--
+				mgr.txnCommitInFlight.Store(mgr.txnInFlightCount > 0)
+			}
+			mgr.txnCommitMu.Unlock()
+		}
+		defer releaseSlot()
+
+		done := make(chan error, 1)
+		go func() { done <- tx.Commit(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			mgr.txnCommitMu.Lock()
+			allocated := slot.ch != nil
+			mgr.txnCommitMu.Unlock()
+			if allocated {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for rebaseWaitCh slot.ch allocation")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if err := tx.RollbackToSavepoint("sp0"); err != nil {
+			t.Fatalf("RollbackToSavepoint: %v", err)
+		}
+		releaseSlot()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("tx.Commit: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("tx.Commit timed out after releasing rebaseWaitCh")
+		}
+
+		if got := mustGetRebaseBalance(t, accountsCol, "1"); got != 100 {
+			t.Fatalf("accounts/1 balance = %d, want 100", got)
+		}
+	})
+
 	t.Run("try_acquire_on_retired_row_lock_table_returns_closed", func(t *testing.T) {
 		ctx := context.Background()
 		_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)

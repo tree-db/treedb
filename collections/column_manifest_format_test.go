@@ -219,6 +219,77 @@ func TestColumnManifestPartRecordRejectsSortKeyOnNonTypedAsset1948(t *testing.T)
 	}
 }
 
+func TestColumnManifestPartRecordSortKeyDirectionAndNULParity1036(t *testing.T) {
+	encodeRawSortKey := func(col string, dir string) []byte {
+		var b bytes.Buffer
+		writeManifestUint32(&b, columnManifestPartMagic)
+		writeManifestUint16(&b, columnManifestRecordVersionV4)
+		writeManifestString(&b, string(ColumnAssetKindTCS1TypedColumnPart))
+		writeManifestString(&b, "events_column_assets")
+		writeManifestUint64(&b, 9)   // generation
+		writeManifestUint64(&b, 1)   // partID
+		writeManifestUint64(&b, 1)   // fileID
+		writeManifestUint64(&b, 32)  // offset
+		writeManifestUint64(&b, 256) // length
+		writeManifestUint64(&b, 123) // checksum
+		writeManifestUint64(&b, 8)   // rows
+		writeManifestUint64(&b, 256) // bytes
+		writeManifestUint64(&b, 17)  // publishID
+		writeManifestUint64(&b, 9)   // generationID
+		writeManifestString(&b, string(ColumnPublishOperationInsert))
+		writeManifestString(&b, string(ColumnManifestPartRoleBase))
+		writeManifestUint64(&b, 1) // sort key count
+		writeManifestString(&b, col)
+		writeManifestString(&b, dir)
+		return b.Bytes()
+	}
+
+	t.Run("direction_parity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			dir  string
+		}{
+			{name: "empty_ascending", dir: ""},
+			{name: "desc", dir: string(ColumnSortDescending)},
+			{name: "unrecognized_nul_free", dir: "asc"},
+			{name: "unrecognized_custom", dir: "ascending"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := encodeRawSortKey("time_us", tc.dir)
+				full, fullErr := decodeColumnManifestPartRecord(raw)
+				ref, refErr := decodeColumnManifestPartRecordRef(raw, "events_column_assets")
+				if fullErr != nil || refErr != nil {
+					t.Fatalf("parity mismatch fullErr=%v refErr=%v (want both nil)", fullErr, refErr)
+				}
+				if ref != full.AssetRef {
+					t.Fatalf("ref=%+v want %+v", ref, full.AssetRef)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_embedded_nul", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			col  string
+			dir  string
+		}{
+			{name: "column_nul", col: "time\x00us", dir: ""},
+			{name: "direction_nul", col: "time_us", dir: "de\x00sc"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := encodeRawSortKey(tc.col, tc.dir)
+				if _, err := decodeColumnManifestPartRecord(raw); err == nil || !strings.Contains(err.Error(), "malformed column sort key metadata") {
+					t.Fatalf("decodeColumnManifestPartRecord err=%v want malformed column sort key metadata", err)
+				}
+				if _, err := decodeColumnManifestPartRecordRef(raw, "events_column_assets"); err == nil || !strings.Contains(err.Error(), "malformed column sort key metadata") {
+					t.Fatalf("decodeColumnManifestPartRecordRef err=%v want malformed column sort key metadata", err)
+				}
+			})
+		}
+	})
+}
+
 func mustEncodeColumnManifestHeaderRecordVersionM1634(t *testing.T, version uint16) []byte {
 	t.Helper()
 	var b bytes.Buffer

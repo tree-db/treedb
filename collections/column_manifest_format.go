@@ -1355,6 +1355,9 @@ func validateColumnManifestSortKeyForScan(cur *manifestCursor, kind ColumnAssetK
 		if len(col) == 0 {
 			return count, errors.New("collections: column manifest sort key column is required")
 		}
+		if bytes.IndexByte(col, 0) >= 0 || bytes.IndexByte(dir, 0) >= 0 {
+			return count, fmt.Errorf("collections: malformed column sort key metadata")
+		}
 		if count <= uint64(len(seenInline)) {
 			for j := uint64(0); j < i; j++ {
 				if bytes.Equal(seenInline[j], col) {
@@ -1372,7 +1375,7 @@ func validateColumnManifestSortKeyForScan(cur *manifestCursor, kind ColumnAssetK
 			}
 			seenMap[colStr] = struct{}{}
 		}
-		switch columnSortDirectionFromBytes(dir) {
+		switch (ColumnSortKey{Direction: columnSortDirectionFromBytes(dir)}).effectiveDirection() {
 		case ColumnSortAscending, ColumnSortDescending:
 		default:
 			return count, fmt.Errorf("collections: column manifest sort key column %q direction %q is unsupported", string(col), string(dir))

@@ -1215,6 +1215,9 @@ func validateColumnAssetSortKeys(kind ColumnAssetKind, sortKeys []ColumnSortKey)
 		if sortKey.Column == "" {
 			return errors.New("collections: column prepared asset sort key column is required")
 		}
+		if strings.IndexByte(sortKey.Column, 0) >= 0 || strings.IndexByte(string(sortKey.Direction), 0) >= 0 {
+			return fmt.Errorf("collections: malformed column sort key metadata")
+		}
 		if len(sortKeys) <= 8 {
 			for j := 0; j < i; j++ {
 				if sortKeys[j].Column == sortKey.Column {

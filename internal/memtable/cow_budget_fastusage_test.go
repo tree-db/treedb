@@ -202,6 +202,57 @@ func TestCOWBudgetFastResizeOverlapPeakPreservedOnOrdinaryClose(t *testing.T) {
 	}
 }
 
+func TestCOWBudgetExternalAllocationFitsWithConcurrentFastResize(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	fl, err := b.AcquireExternal(128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fl.Close()
+	if fl.fastSlot == 0 {
+		t.Fatalf("expected 128B lease to use fast path")
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = b.ExternalAllocationFitsWith(1024, fl)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 2000; i++ {
+		target := uint64(128)
+		if i%2 == 0 {
+			target = 2048
+		}
+		if err := fl.Resize(target); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Resize(%d) failed: %v", target, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if fl.fastSlot == 0 {
+		t.Fatalf("expected lease to remain on fast path during concurrent fit queries")
+	}
+}
+
 func setupBudgetWithCarvedShards(b *testing.B, n int) *COWBudget {
 	b.Helper()
 	budget, err := NewCOWBudget(DefaultCOWLimits())

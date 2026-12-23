@@ -754,6 +754,36 @@ func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligib
 	return COWExternalLease{budget: b, charge: bytes, embedded: true}, nil
 }
 
+func (l *COWExternalLease) liveChargeLocked() (uint64, bool) {
+	if l.fastSlot == 0 {
+		if l.closed {
+			return 0, false
+		}
+		return l.charge, true
+	}
+	for {
+		st := atomic.LoadUint32(&l.state)
+		if st == cowLeaseStateClosed {
+			return 0, false
+		}
+		if st == cowLeaseStateLocked {
+			if l.closed {
+				return 0, false
+			}
+			return l.charge, true
+		}
+		if st == cowLeaseStateResizing {
+			runtime.Gosched()
+			continue
+		}
+		if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateResizing) {
+			charge := l.charge
+			atomic.StoreUint32(&l.state, cowLeaseStateOpen)
+			return charge, true
+		}
+	}
+}
+
 // ExternalAllocationFitsWith reports whether a new lease can coexist with the
 // distinct required leases after every other allocation is refunded. Leases
 // charged to another budget do not consume this budget's capacity.
@@ -765,10 +795,14 @@ func (b *COWBudget) ExternalAllocationFitsWith(bytes uint64, required ...*COWExt
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, lease := range required {
-		if lease == nil || lease.budget != b || lease.isClosedLocked() {
+		if lease == nil || lease.budget != b {
 			continue
 		}
-		charge, ok = cowAdd(charge, lease.charge)
+		leaseCharge, live := lease.liveChargeLocked()
+		if !live {
+			continue
+		}
+		charge, ok = cowAdd(charge, leaseCharge)
 		if !ok {
 			return false
 		}

@@ -361,3 +361,39 @@ func TestMaintenanceActive_TracksMaintenanceMu(t *testing.T) {
 		t.Fatal("expected MaintenanceActive()==false after lockMaintenanceContext unlock")
 	}
 }
+
+func TestTryMaintenanceEntrypoints_ReturnErrMaintenanceBusyWithoutWaiting(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	writeLeafGenerationKeys(t, db, "k", 2048, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, db, "k", 0, 1024, 'b')
+	writeLeafGenerationKeys(t, db, "z", 32, 'z')
+
+	db.maintenanceMu.Lock()
+	defer db.maintenanceMu.Unlock()
+
+	start := time.Now()
+	if _, err := db.TryLeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("TryLeafGenerationGC err=%v want ErrMaintenanceBusy", err)
+	}
+	if _, _, err := db.TryPruneDeletedLeafGenerations(); !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("TryPruneDeletedLeafGenerations err=%v want ErrMaintenanceBusy", err)
+	}
+	stats, err := db.TryLeafGenerationPackRunOnce(context.Background(), LeafGenerationPackFromPlanOptions{
+		MaxGenerations: 1,
+		Sync:           true,
+	})
+	if !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("TryLeafGenerationPackRunOnce err=%v want ErrMaintenanceBusy", err)
+	}
+	if stats.Ran || stats.SkipReason != "maintenance_busy" {
+		t.Fatalf("TryLeafGenerationPackRunOnce stats=%+v want Ran=false SkipReason=maintenance_busy", stats)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("non-blocking maintenance entrypoints waited %s", elapsed)
+	}
+}

@@ -827,6 +827,10 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
+// ErrMaintenanceBusy is returned by non-blocking maintenance entrypoints when
+// another operation already holds the backend maintenance lock.
+var ErrMaintenanceBusy = errors.New("treedb: backend maintenance busy")
+
 // MaintenanceActive reports whether the backend maintenance lock is currently
 // held (for example by CompactStorage, VacuumIndexOnline, ValueLogRewriteOnline,
 // or LeafGenerationGC).

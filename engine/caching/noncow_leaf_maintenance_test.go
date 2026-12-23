@@ -25,6 +25,8 @@ type nonCOWLeafMaintStubBackend struct {
 	debtGens      int
 	debtBytes     int64
 	maintActive   bool
+	pruneErr      error
+	pruneCalls    int
 	hasSegCand    bool
 	hasRevCand    bool
 	packResp      backenddb.LeafGenerationPackRunOnceStats
@@ -63,6 +65,21 @@ func (b *nonCOWLeafMaintStubBackend) MaintenanceActive() bool {
 		return b.DB.MaintenanceActive()
 	}
 	return false
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryLeafGenerationGC(ctx context.Context, opts backenddb.LeafGenerationGCOptions) (backenddb.LeafGenerationGCStats, error) {
+	return b.LeafGenerationGC(ctx, opts)
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryLeafGenerationPackRunOnce(ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+	return b.LeafGenerationPackRunOnce(ctx, opts)
+}
+
+func (b *nonCOWLeafMaintStubBackend) TryPruneDeletedLeafGenerations() (int, int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneCalls++
+	return 0, 0, b.pruneErr
 }
 
 func (b *nonCOWLeafMaintStubBackend) LeafGenerationHasGCCandidates() (bool, bool, uint64, uint64, uint64, uint64) {
@@ -1276,5 +1293,57 @@ func TestNonCOWLeafGC_SkipsCleanlyWhileBackendMaintenanceLockHeld(t *testing.T) 
 	}
 	if st.gcTimeoutStreak.Load() != 0 || notified.Load() != 0 {
 		t.Fatalf("unexpected error/streak after clean GC run: streak=%d notified=%d", st.gcTimeoutStreak.Load(), notified.Load())
+	}
+
+	// Case 3: late ErrMaintenanceBusy from TryLeafGenerationGC / TryLeafGenerationPackRunOnce
+	// must bypass reconciliation, cooldown stamping, attempt counters, and backoff.
+	st.lastGCAttemptNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	prevGCRuns := db.vlogGenerationLeafGCRuns.Load()
+	prevGCErrors := db.vlogGenerationLeafGCErrors.Load()
+	prevPackAttempts := db.vlogGenerationLeafPackAttempts.Load()
+	prevPackAdmitted := db.vlogGenerationLeafPackAdmitted.Load()
+	stub.mu.Lock()
+	stub.gcErr = backenddb.ErrMaintenanceBusy
+	stub.packErr = backenddb.ErrMaintenanceBusy
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); ran {
+		t.Fatal("expected GC tick returning ErrMaintenanceBusy to return false")
+	}
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); ran {
+		t.Fatal("expected pack tick returning ErrMaintenanceBusy to return false")
+	}
+	if st.gcTimeoutStreak.Load() != 0 || st.packTimeoutStreak.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("ErrMaintenanceBusy escalated state: gcStreak=%d packStreak=%d notified=%d",
+			st.gcTimeoutStreak.Load(), st.packTimeoutStreak.Load(), notified.Load())
+	}
+	if st.lastGCAttemptNS.Load() != 0 || st.lastPackAttemptNS.Load() != 0 {
+		t.Fatalf("ErrMaintenanceBusy stamped cooldowns: gc=%d pack=%d", st.lastGCAttemptNS.Load(), st.lastPackAttemptNS.Load())
+	}
+	if db.vlogGenerationLeafGCRuns.Load() != prevGCRuns || db.vlogGenerationLeafGCErrors.Load() != prevGCErrors {
+		t.Fatalf("ErrMaintenanceBusy mutated GC run/error counters")
+	}
+	if db.vlogGenerationLeafPackAttempts.Load() != prevPackAttempts || db.vlogGenerationLeafPackAdmitted.Load() != prevPackAdmitted {
+		t.Fatalf("ErrMaintenanceBusy inflated pack attempt/admission counters")
+	}
+
+	// Case 4: TryPruneDeletedLeafGenerations returning ErrMaintenanceBusy must be ignored cleanly.
+	stub.mu.Lock()
+	stub.gcErr = nil
+	stub.packErr = nil
+	stub.pruneErr = backenddb.ErrMaintenanceBusy
+	stub.pruneCalls = 0
+	stub.mu.Unlock()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); !ran {
+		t.Fatal("expected GC pass with busy non-blocking prune to complete cleanly")
+	}
+	stub.mu.Lock()
+	pruneCalls := stub.pruneCalls
+	stub.mu.Unlock()
+	if pruneCalls != 1 {
+		t.Fatalf("expected TryPruneDeletedLeafGenerations called once, got %d", pruneCalls)
+	}
+	if st.gcTimeoutStreak.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("busy prune escalated state: streak=%d notified=%d", st.gcTimeoutStreak.Load(), notified.Load())
 	}
 }

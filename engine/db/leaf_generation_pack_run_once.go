@@ -29,6 +29,15 @@ func (db *DB) LeafGenerationPackRunOnce(ctx context.Context, opts LeafGeneration
 	return db.leafGenerationPackRunOnce(ctx, opts, true)
 }
 
+// TryLeafGenerationPackRunOnce computes the current plan, applies bounded
+// selection, and acquires the backend maintenance lock without waiting before
+// running the rewrite. If another operation already holds maintenanceMu when
+// packing is about to begin, it returns ErrMaintenanceBusy immediately with
+// SkipReason="maintenance_busy".
+func (db *DB) TryLeafGenerationPackRunOnce(ctx context.Context, opts LeafGenerationPackFromPlanOptions) (LeafGenerationPackRunOnceStats, error) {
+	return db.leafGenerationPackRunOnceWithOwnerAndTryLock(ctx, opts, true, nil, true)
+}
+
 // LeafGenerationPackRunOnceForPrivateCOW runs only this equivalent physical
 // rewrite for the cache's originally bound owner. The caller keeps its flush
 // lease through basis refresh; this method grants no callback a publisher role.
@@ -58,6 +67,10 @@ func (db *DB) leafGenerationPackRunOnce(ctx context.Context, opts LeafGeneration
 }
 
 func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, owner *transactionowner.Owner) (LeafGenerationPackRunOnceStats, error) {
+	return db.leafGenerationPackRunOnceWithOwnerAndTryLock(ctx, opts, lockMaintenance, owner, false)
+}
+
+func (db *DB) leafGenerationPackRunOnceWithOwnerAndTryLock(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, owner *transactionowner.Owner, tryLock bool) (LeafGenerationPackRunOnceStats, error) {
 	var stats LeafGenerationPackRunOnceStats
 	plan, err := db.leafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts), owner)
 	if err != nil {
@@ -79,6 +92,14 @@ func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafG
 	stats.Selection = selection
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
+	if tryLock && lockMaintenance {
+		if !db.maintenanceMu.TryLock() {
+			stats.SkipReason = "maintenance_busy"
+			return stats, ErrMaintenanceBusy
+		}
+		defer db.maintenanceMu.Unlock()
+		lockMaintenance = false
+	}
 	packStats, err := db.leafGenerationPackSelected(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance)
 	stats.Transition = packStats.transition
 	if err != nil {

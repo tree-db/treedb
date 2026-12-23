@@ -104,6 +104,14 @@ func countOwnedPhysicalDurability(owner *retainedalloc.Owner, sets []*StableReso
 		}
 		capacity += n
 	}
+	type physicalCountBorrow struct {
+		token       *StableResourceToken
+		logicalLane string
+		resourceID  string
+		frontier    DurableFrontier
+	}
+	// Preserve the historical admission charge envelope so callers capping
+	// temporary count budgets against sizeof(stableResourceEntry) stay compatible.
 	width := uint64(unsafe.Sizeof(stableResourceEntry{}))
 	if uint64(capacity) > uint64(^uint(0)>>1)/width {
 		return 0, retainedalloc.ErrCapacity
@@ -112,10 +120,16 @@ func countOwnedPhysicalDurability(owner *retainedalloc.Owner, sets []*StableReso
 	if err := owner.AddPending(charge); err != nil {
 		return 0, err
 	}
-	entries := make([]stableResourceEntry, 0, capacity)
+	var seen map[*stableResourceLogicalIndexNode]struct{}
+	if len(sets) > 1 && capacity > 16 {
+		seen = make(map[*stableResourceLogicalIndexNode]struct{}, capacity)
+	}
+	entries := make([]physicalCountBorrow, 0, capacity)
 	defer func() {
 		clear(entries)
 		entries = nil
+		clear(seen)
+		seen = nil
 		owner.RemovePending(charge)
 	}()
 	for _, set := range sets {
@@ -127,7 +141,7 @@ func countOwnedPhysicalDurability(owner *retainedalloc.Owner, sets []*StableReso
 			set.mu.Unlock()
 			return 0, ErrResourceOwnership
 		}
-		valid := set.rangeEntriesLocked(func(entry *stableResourceEntry) bool {
+		visit := func(entry *stableResourceEntry) bool {
 			if len(entries) == capacity {
 				return false // Frozen candidate inventory cannot grow under its lease.
 			}
@@ -135,24 +149,29 @@ func countOwnedPhysicalDurability(owner *retainedalloc.Owner, sets []*StableReso
 			if token == nil || token.released.Load() || token.metadata == nil || token.metadata.owner != owner {
 				return false
 			}
-			entries = append(entries, stableResourceEntry{token: token, logicalLane: entry.logicalLane, resourceID: entry.resourceID, frontier: entry.frontier})
+			entries = append(entries, physicalCountBorrow{
+				token:       token,
+				logicalLane: entry.logicalLane,
+				resourceID:  entry.resourceID,
+				frontier:    entry.frontier,
+			})
 			return true
-		})
+		}
+		var valid bool
+		if set.kindViews != nil && seen != nil {
+			valid = rangeStableResourceKindViewsUnique(set.kindViews, seen, visit)
+		} else {
+			valid = set.rangeEntriesLocked(visit)
+		}
 		set.mu.Unlock()
 		if !valid {
 			return 0, ErrResourceOwnership
 		}
 	}
-	slices.SortFunc(entries, func(a, b stableResourceEntry) int {
+	slices.SortFunc(entries, func(a, b physicalCountBorrow) int {
 		left := stableLogicalResourceKey{kind: a.token.kind, lane: a.logicalLane, resourceID: a.resourceID, generation: a.token.generation}
 		right := stableLogicalResourceKey{kind: b.token.kind, lane: b.logicalLane, resourceID: b.resourceID, generation: b.token.generation}
-		if stableLogicalResourceKeyLess(left, right) {
-			return -1
-		}
-		if stableLogicalResourceKeyLess(right, left) {
-			return 1
-		}
-		return 0
+		return stableLogicalResourceKeyCompare(left, right)
 	})
 	for i := 1; i < len(entries); i++ {
 		left, right := &entries[i-1], &entries[i]
@@ -160,13 +179,9 @@ func countOwnedPhysicalDurability(owner *retainedalloc.Owner, sets []*StableReso
 			return 0, ErrResourceConflict
 		}
 	}
-	slices.SortFunc(entries, func(a, b stableResourceEntry) int {
-		left, right := a.token.physicalIdentityKey(), b.token.physicalIdentityKey()
-		if stablePhysicalIdentityKeyLess(left, right) {
-			return -1
-		}
-		if stablePhysicalIdentityKeyLess(right, left) {
-			return 1
+	slices.SortFunc(entries, func(a, b physicalCountBorrow) int {
+		if c := stablePhysicalIdentityKeyCompare(a.token.physicalIdentityKey(), b.token.physicalIdentityKey()); c != 0 {
+			return c
 		}
 		lk, rk := a.token.physicalCoalescingKey(), b.token.physicalCoalescingKey()
 		if c := cmp.Compare(lk.kind, rk.kind); c != 0 {

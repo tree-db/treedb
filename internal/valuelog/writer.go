@@ -1865,11 +1865,25 @@ func (w *Writer) AppendEncodedFrameOne(body []byte) (page.ValuePtr, error) {
 		if len(body) < prefixLen {
 			return page.ValuePtr{}, ErrCorrupt
 		}
-		sealed, err := w.sealPayloadAt(body[prefixLen:], uint64(start))
+		framePayload, summaryEnv, splitErr := splitFrameSummaryTrailer(body, prefixLen, body[1])
+		if splitErr != nil {
+			return page.ValuePtr{}, splitErr
+		}
+		sealed, err := w.sealPayloadAt(framePayload, uint64(start))
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
+		var sealedSummary []byte
+		if len(summaryEnv) > 0 {
+			sealedSummary, err = w.sealSummaryAt(summaryEnv, uint64(start))
+			if err != nil {
+				return page.ValuePtr{}, err
+			}
+		}
 		encBodyLen := prefixLen + len(sealed)
+		if len(sealedSummary) > 0 {
+			encBodyLen += len(sealedSummary) + valuePtrSummaryLenSize
+		}
 		if encBodyLen > int(^uint32(0)) || recordSizeExceedsMax(uint32(encBodyLen)) {
 			return page.ValuePtr{}, ErrRecordTooLarge
 		}
@@ -1887,7 +1901,12 @@ func (w *Writer) AppendEncodedFrameOne(body []byte) (page.ValuePtr, error) {
 		binary.LittleEndian.PutUint32(buf[16:20], bodyLen)
 		copy(buf[HeaderSize:HeaderSize+prefixLen], body[:prefixLen])
 		buf[HeaderSize+1] |= FrameFlagEncrypted
-		copy(buf[HeaderSize+prefixLen:], sealed)
+		off := HeaderSize + prefixLen
+		off += copy(buf[off:], sealed)
+		if len(sealedSummary) > 0 {
+			off += copy(buf[off:], sealedSummary)
+			binary.LittleEndian.PutUint32(buf[off:off+valuePtrSummaryLenSize], uint32(len(sealedSummary)))
+		}
 		sum := crc.Checksum(buf[4:])
 		binary.LittleEndian.PutUint32(buf[0:4], sum)
 		if err := w.writeBytes(buf); err != nil {
@@ -3226,13 +3245,23 @@ func (w *Writer) appendLZ4DictFrameWithStatsInto(dictID uint64, dict []byte, rec
 	w.noBenefit = 0
 	w.skipRemain = 0
 
-	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
+	storedPayloadBytes := len(encoded)
+	flags := FrameFlagCompressed
 	start := w.size
+	if w.cipher != nil {
+		var sealErr error
+		encoded, sealErr = w.sealPayloadAt(encoded, uint64(start))
+		if sealErr != nil {
+			return nil, FrameStats{}, sealErr
+		}
+		flags |= FrameFlagEncrypted
+	}
+
+	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
 	summaryTrailer, hasSummary, sumErr := w.prepareLeafSummaryTrailer(records, start, bodyLen)
 	if sumErr != nil {
 		return nil, FrameStats{}, sumErr
 	}
-	flags := FrameFlagCompressed
 	if hasSummary {
 		flags |= FrameFlagHasValuePtrSummary
 		bodyLen += len(summaryTrailer) + valuePtrSummaryLenSize
@@ -3303,7 +3332,7 @@ func (w *Writer) appendLZ4DictFrameWithStatsInto(dictID uint64, dict []byte, rec
 	return dst, FrameStats{
 		Records:            k,
 		RawPayloadBytes:    rawPayloadBytes,
-		StoredPayloadBytes: len(encoded),
+		StoredPayloadBytes: storedPayloadBytes,
 		Attempted:          true,
 		Kept:               true,
 		EncodeNs:           encodeNs,

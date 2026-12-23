@@ -387,6 +387,12 @@ func decodeLeafValuePtrSummary(k uint8, plain []byte, dst *LeafFrameValuePtrSumm
 // summary trailer of the grouped outer-leaf frame referenced by ptr without
 // decrypting or decompressing the frame payload.
 //
+// verifyCRC is intentionally unused on this fast path because only the record
+// header, frame header, trailing 4-byte length delimiter, and summary envelope
+// are read (never the frame prefix or compressed/encrypted payload bytes).
+// Summary integrity is always checked via the trailer CRC32C and, when
+// FrameFlagEncrypted is set, AEAD authentication using domain-separated AAD.
+//
 // Returns (true, nil) when the frame carries FrameFlagHasValuePtrSummary and
 // its summary was authenticated (if encrypted) and decoded into dst.
 // Returns (false, nil) for legacy/ungrouped frames without the flag so callers
@@ -404,6 +410,10 @@ func (s *Set) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, ds
 
 // ReadLeafFrameValuePtrSummary reads and decodes the uncompressed ValuePtr
 // summary trailer for ptr without decrypting or decompressing the frame payload.
+//
+// verifyCRC is unused on this fast path: only the trailer CRC32C (and AEAD tag
+// when encrypted) is verified, not the outer record CRC32C, frame prefix, or
+// payload bytes.
 func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, dst *LeafFrameValuePtrSummary) (bool, error) {
 	if f == nil || f.readerAt() == nil {
 		return false, errors.New("valuelog: nil file")
@@ -535,7 +545,10 @@ readAtPath:
 	}
 
 decodeSummary:
-	_ = verifyCRC // summary payload is always authenticated by AEAD (encrypted) or trailer CRC32C (plain)
+	// verifyCRC is unused here: the fast path does not read the frame prefix or
+	// payload bytes, so integrity relies on the AEAD tag (when encrypted) plus
+	// the trailer CRC32C verified in decodeLeafValuePtrSummary.
+	_ = verifyCRC
 	plain := summaryEnv
 	if frameFlags&FrameFlagEncrypted != 0 {
 		if f.cipher == nil {

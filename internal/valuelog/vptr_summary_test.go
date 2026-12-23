@@ -420,3 +420,162 @@ func TestLeafFrameValuePtrSummary_DomainSeparatedAADPreventsSplicing(t *testing.
 		t.Fatalf("tampered summary err=%v want ErrAuthFailed", err)
 	}
 }
+
+func TestLeafFrameValuePtrSummary_EncryptedLZ4DictAndAppendEncodedFrameOne(t *testing.T) {
+	valFile1, _ := EncodeFileID(0, 7)
+	valFile2, _ := EncodeFileID(0, 9)
+	ptrA := page.ValuePtr{FileID: valFile1, Offset: 4096, Length: page.ValuePtrMarkGrouped(256, 2)}
+	ptrB := page.ValuePtr{FileID: valFile2, Offset: 8192, Length: 512}
+	leaf := buildTestOuterLeafPage(t, false, []page.ValuePtr{ptrA, ptrB})
+	fc := newTestFrameCipher(t, 1, 0x88)
+
+	t.Run("encrypted_lz4_dict", func(t *testing.T) {
+		leafDir, leafPath, fileID := makeLeafVLogPath(t)
+		dictID := uint64(4242)
+		dictBytes := append([]byte(nil), leaf[:2048]...)
+
+		w, err := NewWriter(leafPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetDictCodec(BlockCodecLZ4)
+		w.SetCipher(fc)
+		w.SetKeepPolicy(1000, 0, 0)
+
+		recs := []Record{{RID: 1, Value: leaf}, {RID: 2, Value: leaf}}
+		var dst [2]page.ValuePtr
+		ptrs, _, err := w.AppendFrameWithStatsInto(dictID, dictBytes, recs, dst[:])
+		if err != nil {
+			t.Fatalf("AppendFrameWithStatsInto(lz4 dict enc): %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		_, _, fh := readFirstRecordHeaderAndBody(t, leafPath)
+		wantFlags := FrameFlagCompressed | FrameFlagEncrypted | FrameFlagHasValuePtrSummary
+		if fh.Flags&wantFlags != wantFlags {
+			t.Fatalf("flags=0x%02x want all of 0x%02x set", fh.Flags, wantFlags)
+		}
+
+		mgr, err := NewManager(leafDir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.SetCipher(fc)
+		mgr.SetDictLookup(func(id uint64) ([]byte, error) {
+			if id == dictID {
+				return dictBytes, nil
+			}
+			return nil, ErrMissingDict
+		})
+		for i, ptr := range ptrs {
+			got, err := mgr.Read(ptr)
+			if err != nil {
+				t.Fatalf("mgr.Read(%d): %v", i, err)
+			}
+			if !bytes.Equal(got, leaf) {
+				t.Fatalf("mgr.Read(%d) mismatch", i)
+			}
+		}
+
+		poisonFramePayloadAndFixCRC(t, leafPath, 0)
+		mgr2, err := NewManager(leafDir)
+		if err != nil {
+			t.Fatalf("NewManager(poisoned): %v", err)
+		}
+		defer mgr2.Close()
+		mgr2.SetCipher(fc)
+		mgr2.SetDictLookup(func(id uint64) ([]byte, error) {
+			if id == dictID {
+				return dictBytes, nil
+			}
+			return nil, ErrMissingDict
+		})
+		set2 := mgr2.CurrentSetNoRefresh()
+		defer mgr2.Release(set2)
+
+		var summary LeafFrameValuePtrSummary
+		has, err := set2.ReadLeafFrameValuePtrSummary(ptrs[0], true, &summary)
+		if err != nil || !has {
+			t.Fatalf("ReadLeafFrameValuePtrSummary failed: has=%v err=%v", has, err)
+		}
+		if got := summary.SubIndexPtrs(0); len(got) != 2 || got[0] != ptrA || got[1] != ptrB {
+			t.Fatalf("summary subIndex 0 mismatch: %v", got)
+		}
+		if _, err := mgr2.Read(ptrs[0]); err == nil {
+			t.Fatal("expected poisoned encrypted LZ4-dict payload read to fail")
+		}
+	})
+
+	t.Run("encrypted_append_encoded_frame_one", func(t *testing.T) {
+		leafDir, leafPath, fileID := makeLeafVLogPath(t)
+		fp := NewFramePreparer()
+		fp.SetBlockCompression(BlockCodecZSTD, true)
+		fp.SetEmitLeafValuePtrSummary(true)
+
+		body, _, err := fp.PrepareFrameInto(nil, 0, nil, []Record{{RID: 1, Value: leaf}})
+		if err != nil {
+			t.Fatalf("PrepareFrameInto: %v", err)
+		}
+		if body[1]&FrameFlagHasValuePtrSummary == 0 {
+			t.Fatalf("prepared body missing FrameFlagHasValuePtrSummary: flags=0x%02x", body[1])
+		}
+
+		w, err := NewWriter(leafPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetCipher(fc)
+		ptr, err := w.AppendEncodedFrameOne(body)
+		if err != nil {
+			t.Fatalf("AppendEncodedFrameOne: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		_, _, fh := readFirstRecordHeaderAndBody(t, leafPath)
+		wantFlags := FrameFlagEncrypted | FrameFlagHasValuePtrSummary
+		if fh.Flags&wantFlags != wantFlags {
+			t.Fatalf("flags=0x%02x want all of 0x%02x set", fh.Flags, wantFlags)
+		}
+
+		mgr, err := NewManager(leafDir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.SetCipher(fc)
+		got, err := mgr.Read(ptr)
+		if err != nil {
+			t.Fatalf("mgr.Read: %v", err)
+		}
+		if !bytes.Equal(got, leaf) {
+			t.Fatal("mgr.Read mismatch")
+		}
+
+		poisonFramePayloadAndFixCRC(t, leafPath, 0)
+		mgr2, err := NewManager(leafDir)
+		if err != nil {
+			t.Fatalf("NewManager(poisoned): %v", err)
+		}
+		defer mgr2.Close()
+		mgr2.SetCipher(fc)
+		set2 := mgr2.CurrentSetNoRefresh()
+		defer mgr2.Release(set2)
+
+		var summary LeafFrameValuePtrSummary
+		has, err := set2.ReadLeafFrameValuePtrSummary(ptr, true, &summary)
+		if err != nil || !has {
+			t.Fatalf("ReadLeafFrameValuePtrSummary failed: has=%v err=%v", has, err)
+		}
+		if got := summary.SubIndexPtrs(0); len(got) != 2 || got[0] != ptrA || got[1] != ptrB {
+			t.Fatalf("summary subIndex 0 mismatch: %v", got)
+		}
+		if _, err := mgr2.Read(ptr); err == nil {
+			t.Fatal("expected poisoned encrypted AppendEncodedFrameOne payload read to fail")
+		}
+	})
+}

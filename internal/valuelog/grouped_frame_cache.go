@@ -1890,7 +1890,6 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 	var sk *groupedFrameTinyLFU
 	var candEst uint8
 
-	origRaw, origPooled := raw, pooled
 	var releaseOversizedPooled []byte
 	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
 		releaseOversizedPooled = raw
@@ -1973,7 +1972,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, origRaw, origPooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2103,7 +2102,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
 					c.releaseRetained(chargeBytes)
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, origRaw, origPooled, cowVerified, shape, pinOut, limitsOut) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 						return true
 					}
 					c.skippedAdmission.Add(1)

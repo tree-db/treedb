@@ -243,6 +243,20 @@ func TestDetachCompactStorageSealedLeafWriters_NoCloneAndSkipsNonActive(t *testi
 	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
 	raw1 := page.ValueLogSegmentID(fileID1)
 
+	// With zero sealed/retiring generations, detach must return early without
+	// snapshotting either current or created segments.
+	earlyWrapper := &countingDetachingLeafLog{LeafPageLog: leafLog}
+	database.SetLeafPageLog(earlyWrapper)
+	if detached, err := database.detachCompactStorageSealedLeafWriters(); err != nil {
+		t.Fatalf("detachCompactStorageSealedLeafWriters (no debt): %v", err)
+	} else if detached {
+		t.Fatalf("expected detached=false when manifest has no sealed/retiring files")
+	}
+	if got := earlyWrapper.currentCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 currentCalls when manifest has no sealed/retiring files, got %d", got)
+	}
+	database.SetLeafPageLog(leafLog)
+
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf: %v", err)
 	}

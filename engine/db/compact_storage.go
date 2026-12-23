@@ -2265,8 +2265,31 @@ func (db *DB) leafPageLogCreatedAndCurrentRawFileIDSet(currentRaw map[uint32]str
 	return out, nil
 }
 
+func manifestHasSealedOrRetiringLeafFiles(manifest *leafGenerationManifest) bool {
+	if manifest == nil {
+		return false
+	}
+	for _, gen := range manifest.Generations {
+		if (gen.State == leafGenerationStateSealed || gen.State == leafGenerationStateRetiring) && len(gen.FileIDs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
 	if db == nil || db.leafPageLog == nil {
+		return false, nil
+	}
+	var hasDetachDebt bool
+	if manifest != nil {
+		hasDetachDebt = manifestHasSealedOrRetiringLeafFiles(manifest)
+	} else {
+		db.mu.RLock()
+		hasDetachDebt = manifestHasSealedOrRetiringLeafFiles(db.leafGenerationManifest)
+		db.mu.RUnlock()
+	}
+	if !hasDetachDebt {
 		return false, nil
 	}
 	reportsCurrent, canFilter := leafPageLogCanFilterSealedDetach(db.leafPageLog)

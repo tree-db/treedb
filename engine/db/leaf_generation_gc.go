@@ -482,7 +482,13 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 			return stats, false, err
 		}
 		if detachSealedCurrentWriters && db.leafPageLog != nil {
-			if !canFilterDetach {
+			db.mu.RLock()
+			hasDetachDebt := manifestHasSealedOrRetiringLeafFiles(db.leafGenerationManifest)
+			db.mu.RUnlock()
+			if !hasDetachDebt {
+				// No sealed or retiring generations have files to detach; skip
+				// created-segment inventory while still sampling current writers below.
+			} else if !canFilterDetach {
 				db.mu.RLock()
 				detachedSealedRawFileIDs = collectAllSealedLeafRawFileIDs(db.leafGenerationManifest)
 				db.mu.RUnlock()

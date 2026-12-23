@@ -648,6 +648,7 @@ func TestRadixLocalPreAgg_MarginalHitRateFastBailAndDictHashConsistency(t *testi
 		OrderBy: []OrderBySpec{
 			{Expr: Field("c"), Desc: true},
 			{Expr: Field("UserID"), Desc: false},
+			{Expr: Field("m"), Desc: false},
 		},
 		Limit: 20,
 	}

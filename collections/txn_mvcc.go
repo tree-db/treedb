@@ -476,9 +476,9 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		}
 	}
 
-	m.txnCommitMu.Lock()
+	m.txnCommitMu.RLock()
 	if m.isClosing() {
-		m.txnCommitMu.Unlock()
+		m.txnCommitMu.RUnlock()
 		return nil, backenddb.ErrClosed
 	}
 	startSeq := m.txnSeq.Load()
@@ -488,19 +488,19 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, backenddb.ErrClosed
 		}
 		var err error
 		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
 		if err != nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, err
 		}
 	} else if m.db != nil {
 		snap = m.db.AcquireSnapshot()
 		if snap == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return nil, backenddb.ErrClosed
 		}
 		snap.DetachForegroundRead()
@@ -515,7 +515,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	}
 	m.activeTxnCount.Add(1)
 	m.registerActiveTxn(tx, startSeq)
-	m.txnCommitMu.Unlock()
+	m.txnCommitMu.RUnlock()
 
 	return tx, nil
 }
@@ -562,53 +562,82 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		}
 	}
 
-	// Hold txnCommitMu across txnSeq.Load() and snapshot capture so the
+	// Hold txnCommitMu.RLock across txnSeq.Load() and snapshot capture so the
 	// sequence number matches the captured state atomically against concurrent
-	// writers recording committed keys. On the native durable path without an
-	// active change stream, txnCommitMu is released before the durable WAL wait
-	// so RefreshSnapshot does not block on fsync.
-	m.txnCommitMu.Lock()
+	// writers recording committed keys while allowing concurrent refreshes and
+	// BeginTransaction calls to run in parallel. On the native durable path
+	// without an active change stream, txnCommitMu is released before the
+	// durable WAL wait so RefreshSnapshot does not block on fsync.
+	m.txnCommitMu.RLock()
 	if m.isClosing() {
-		m.txnCommitMu.Unlock()
+		m.txnCommitMu.RUnlock()
 		return backenddb.ErrClosed
 	}
 	newSeq := m.txnSeq.Load()
+	// Fast-path skip when the native snapshot cut is already current, no
+	// transaction commit is in flight, and no newer ELR WAL ticket exists.
+	// This also catches direct non-transactional writes because they install
+	// a new semantic root set pointer.
+	if m.nativeJSON != nil && tx.nativeCapture != nil &&
+		newSeq == tx.startSeq &&
+		m.txnInFlightCount == 0 && !m.txnCommitSerialized &&
+		tx.elrDepTicket == m.currentELRTicket() {
+		if m.nativeJSON.db == nil {
+			m.txnCommitMu.RUnlock()
+			return backenddb.ErrClosed
+		}
+		if txState := tx.nativeCapture.State(); txState != nil &&
+			m.nativeJSON.db.WithNativeSemanticStateReadOnly(func(cur backenddb.NativeSemanticState) bool {
+				return cur == txState
+			}) {
+			m.txnCommitMu.RUnlock()
+			return nil
+		}
+	}
 	var (
 		newSnap          *backenddb.Snapshot
 		newNativeCapture backenddb.NativeSemanticCapture
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		var err error
 		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
 		if err != nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return err
 		}
 	} else if m.db != nil {
 		newSnap = m.db.AcquireSnapshot()
 		if newSnap == nil {
-			m.txnCommitMu.Unlock()
+			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		newSnap.DetachForegroundRead()
 	}
-	m.txnCommitMu.Unlock()
+	m.txnCommitMu.RUnlock()
 
 	type refreshedView struct {
+		name        string
+		st          *txnCollectionState
 		view        *CollectionReadView
 		meta        CollectionMeta
 		incarnation uint64
 		docGen      uint64
 	}
-	rebuilt := make(map[string]refreshedView, len(tx.collections))
+	var rebuiltBuf [4]refreshedView
+	var rebuilt []refreshedView
+	if n := len(tx.collections); n <= len(rebuiltBuf) {
+		rebuilt = rebuiltBuf[:0]
+	} else {
+		rebuilt = make([]refreshedView, 0, n)
+	}
 	cleanupRebuilt := func() {
-		for _, rv := range rebuilt {
-			if rv.view != nil {
-				_ = rv.view.Close()
+		for i := range rebuilt {
+			if rebuilt[i].view != nil {
+				_ = rebuilt[i].view.Close()
 			}
 		}
 		if newNativeCapture != nil {
@@ -668,20 +697,21 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		} else {
 			meta = st.col.Meta()
 		}
-		rebuilt[name] = refreshedView{
+		rebuilt = append(rebuilt, refreshedView{
+			name:        name,
+			st:          st,
 			view:        view,
 			meta:        meta,
 			incarnation: incarnation,
 			docGen:      docGen,
-		}
+		})
 	}
 
 	var closeErr error
-	for name, st := range tx.collections {
-		rv, ok := rebuilt[name]
-		if !ok {
-			continue
-		}
+	for i := range rebuilt {
+		rv := &rebuilt[i]
+		name := rv.name
+		st := rv.st
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
@@ -2270,6 +2300,23 @@ func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string,
 	if !tx.manager.txnCommitInFlight.Load() && tx.manager.txnSeq.Load() == baseSeq {
 		return false, nil
 	}
+	tx.manager.txnCommitMu.RLock()
+	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
+	var needsAlloc bool
+	if tx.manager.txnInFlightKeys != nil {
+		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
+			if slot.ch != nil {
+				waitCh = slot.ch
+			} else {
+				needsAlloc = true
+			}
+		}
+	}
+	tx.manager.txnCommitMu.RUnlock()
+	if !needsAlloc {
+		return conflict, waitCh
+	}
+	// Slow path: lazily allocate the in-flight notification channel under exclusive lock.
 	tx.manager.txnCommitMu.Lock()
 	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
 	if tx.manager.txnInFlightKeys != nil {

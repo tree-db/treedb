@@ -1,0 +1,159 @@
+package collections
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+)
+
+func TestTxnReadCommittedRefreshFastPath_SkipsRedundantCapture(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_fastpath", true)
+	elrMustSeedBalance(t, mgr, "rc_fastpath", "k1", 10)
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Brand-new RC transaction with no concurrent commits skips redundant capture.
+	origCap := tx.nativeCapture
+	if origCap == nil {
+		t.Fatalf("expected non-nil nativeCapture on native RC transaction")
+	}
+	if err := tx.RefreshSnapshot(); err != nil {
+		t.Fatalf("initial RefreshSnapshot: %v", err)
+	}
+	if tx.nativeCapture != origCap {
+		t.Fatalf("expected RefreshSnapshot fast-path to keep original nativeCapture when unchanged")
+	}
+
+	// After reading a document with still no concurrent commits, still skips.
+	raw, err := tx.Get("rc_fastpath", []byte("k1"))
+	if err != nil {
+		t.Fatalf("get k1: %v", err)
+	}
+	var got elrAccount
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Balance != 10 {
+		t.Fatalf("got balance %d, want 10", got.Balance)
+	}
+	if err := tx.RefreshSnapshot(); err != nil {
+		t.Fatalf("second RefreshSnapshot: %v", err)
+	}
+	if tx.nativeCapture != origCap {
+		t.Fatalf("expected RefreshSnapshot fast-path to skip capture after read with no commits")
+	}
+}
+
+func TestTxnReadCommittedRefreshFastPath_ObservesConcurrentCommit(t *testing.T) {
+	_, mgr, _ := openTxnELRTestDBAt(t, t.TempDir(), "rc_commit", true)
+	elrMustSeedBalance(t, mgr, "rc_commit", "k1", 100)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	origCap := rc.nativeCapture
+	raw, err := rc.Get("rc_commit", []byte("k1"))
+	if err != nil {
+		t.Fatalf("initial get: %v", err)
+	}
+	var acc elrAccount
+	if err := json.Unmarshal(raw, &acc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if acc.Balance != 100 {
+		t.Fatalf("initial balance=%d want 100", acc.Balance)
+	}
+
+	// Commit a concurrent transaction modifying k1.
+	w, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := w.Replace("rc_commit", []byte("k1"), []byte(`{"balance":250}`)); err != nil {
+		_ = w.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+	if err := w.Commit(context.Background()); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+
+	// RefreshSnapshot must NOT take the fast-path skip and must observe 250.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("RefreshSnapshot after commit: %v", err)
+	}
+	if rc.nativeCapture == origCap {
+		t.Fatalf("expected RefreshSnapshot to advance nativeCapture after concurrent commit")
+	}
+	raw, err = rc.Get("rc_commit", []byte("k1"))
+	if err != nil {
+		t.Fatalf("post-refresh get: %v", err)
+	}
+	if err := json.Unmarshal(raw, &acc); err != nil {
+		t.Fatalf("unmarshal post-refresh: %v", err)
+	}
+	if acc.Balance != 250 {
+		t.Fatalf("post-refresh balance=%d want 250", acc.Balance)
+	}
+
+	// Subsequent refresh with no further commits takes the fast-path again.
+	afterCap := rc.nativeCapture
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("third RefreshSnapshot: %v", err)
+	}
+	if rc.nativeCapture != afterCap {
+		t.Fatalf("expected RefreshSnapshot fast-path after settling")
+	}
+}
+
+func TestTxnReadCommittedRefreshFastPath_ObservesDirectWrite(t *testing.T) {
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "rc_direct", true)
+	elrMustSeedBalance(t, mgr, "rc_direct", "k1", 42)
+
+	rc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rc txn: %v", err)
+	}
+	defer func() { _ = rc.Abort() }()
+
+	origCap := rc.nativeCapture
+	seqBefore := mgr.txnSeq.Load()
+	if _, err := rc.Get("rc_direct", []byte("k1")); err != nil {
+		t.Fatalf("initial get: %v", err)
+	}
+
+	// Perform a direct non-transactional write (does not increment mgr.txnSeq).
+	if _, _, err := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"balance":99}`), true, nil
+	}); err != nil {
+		t.Fatalf("direct update: %v", err)
+	}
+	if mgr.txnSeq.Load() != seqBefore {
+		t.Fatalf("expected direct Update not to bump txnSeq (got %d vs %d)", mgr.txnSeq.Load(), seqBefore)
+	}
+
+	// RefreshSnapshot must detect the new semantic root set pointer and refresh.
+	if err := rc.RefreshSnapshot(); err != nil {
+		t.Fatalf("RefreshSnapshot after direct write: %v", err)
+	}
+	if rc.nativeCapture == origCap {
+		t.Fatalf("expected RefreshSnapshot to advance nativeCapture after direct non-tx write")
+	}
+	raw, err := rc.Get("rc_direct", []byte("k1"))
+	if err != nil {
+		t.Fatalf("post-refresh get: %v", err)
+	}
+	var acc elrAccount
+	if err := json.Unmarshal(raw, &acc); err != nil {
+		t.Fatalf("unmarshal post-refresh: %v", err)
+	}
+	if acc.Balance != 99 {
+		t.Fatalf("post-refresh balance=%d want 99", acc.Balance)
+	}
+}

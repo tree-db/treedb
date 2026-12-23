@@ -485,14 +485,16 @@ type CollectionManager struct {
 	ttlRunning                               bool
 
 	// txnCommitMu serializes MVCC conflict validation, txnSeq updates,
-	// committed-key recording, and in-flight key reservations. On the native
-	// CommandWAL group-commit path when no change stream is captured, it is
-	// released in beforeDurableWait so concurrent disjoint durable transactions
-	// can share a WAL sync wave. On non-group-commit native paths (fast/relaxed)
-	// without an active change stream, write keys are reserved in
-	// txnInFlightKeys under txnCommitMu and the lock is released across
-	// nativeJSON.Begin/validation/ntx.Commit().
-	txnCommitMu         sync.Mutex
+	// committed-key recording, and in-flight key reservations. Readers
+	// (BeginTransaction, refreshSnapshotLocked, and read-only conflict checks
+	// without lazy slot allocation) acquire RLock so concurrent snapshots run
+	// in parallel. On the native CommandWAL group-commit path when no change
+	// stream is captured, Lock is released in beforeDurableWait so concurrent
+	// disjoint durable transactions can share a WAL sync wave. On
+	// non-group-commit native paths (fast/relaxed) without an active change
+	// stream, write keys are reserved in txnInFlightKeys under txnCommitMu and
+	// the lock is released across nativeJSON.Begin/validation/ntx.Commit().
+	txnCommitMu         sync.RWMutex
 	txnCommitSerialized bool
 	txnCommitInFlight   atomic.Bool
 	txnInFlightCount    int64

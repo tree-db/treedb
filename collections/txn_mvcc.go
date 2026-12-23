@@ -2106,7 +2106,7 @@ func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string,
 	}
 	tx.manager.txnCommitMu.Lock()
 	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
-	if !conflict && tx.manager.txnInFlightKeys != nil {
+	if tx.manager.txnInFlightKeys != nil {
 		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
 			if slot.ch == nil {
 				slot.ch = make(chan struct{})

@@ -240,6 +240,107 @@ func TestTxnMVCCConcurrentDisjointAndConflictingCommits(t *testing.T) {
 	}
 }
 
+func TestTxnMVCCReadCommittedRefreshWaitsForInFlightAfterPriorConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mgr := openTxnR3BTestDB(t, tc.profile, "r3b_rc")
+			ctx := context.Background()
+
+			seed, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("seed begin: %v", err)
+			}
+			if _, err := seed.Insert("r3b_rc", []byte("rc-key"), []byte(`{"_id":"rc-key","v":0}`)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			if err := seed.Commit(ctx); err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			reader, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("reader begin: %v", err)
+			}
+			defer func() { _ = reader.Abort() }()
+			if _, err := reader.Get("r3b_rc", []byte("rc-key")); err != nil {
+				t.Fatalf("reader get: %v", err)
+			}
+
+			// First writer completes, making reader's baseline stale (conflict == true).
+			w1, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("w1 begin: %v", err)
+			}
+			if _, err := w1.Replace("r3b_rc", []byte("rc-key"), []byte(`{"_id":"rc-key","v":1}`)); err != nil {
+				t.Fatalf("w1 replace: %v", err)
+			}
+			if err := w1.Commit(ctx); err != nil {
+				t.Fatalf("w1 commit: %v", err)
+			}
+
+			// Second writer on the same key pauses in flight.
+			w2, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("w2 begin: %v", err)
+			}
+			if _, err := w2.Replace("r3b_rc", []byte("rc-key"), []byte(`{"_id":"rc-key","v":2}`)); err != nil {
+				t.Fatalf("w2 replace: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			w2.beforeNativeCommit = func() {
+				close(entered)
+				<-release
+			}
+			w2Done := make(chan error, 1)
+			go func() {
+				w2Done <- w2.Commit(ctx)
+			}()
+			<-entered
+
+			type lockResult struct {
+				acquired  bool
+				doc       []byte
+				exists    bool
+				refreshed bool
+				err       error
+			}
+			lockDone := make(chan lockResult, 1)
+			go func() {
+				acq, doc, exists, refreshed, lErr := reader.LockKeyForReadCommittedRefresh(ctx, "r3b_rc", []byte("rc-key"), RowLockModeUpdate, false, false)
+				lockDone <- lockResult{acquired: acq, doc: doc, exists: exists, refreshed: refreshed, err: lErr}
+			}()
+
+			select {
+			case res := <-lockDone:
+				close(release)
+				<-w2Done
+				t.Fatalf("LockKeyForReadCommittedRefresh returned early before in-flight w2 finished: %+v doc=%q", res, res.doc)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(release)
+			if err := <-w2Done; err != nil {
+				t.Fatalf("w2 commit: %v", err)
+			}
+
+			res := <-lockDone
+			if res.err != nil || !res.acquired || !res.exists || !res.refreshed {
+				t.Fatalf("RC refresh lock = %+v, want acquired=true exists=true refreshed=true err=nil", res)
+			}
+			if string(res.doc) != `{"_id":"rc-key","v":2}` {
+				t.Fatalf("RC refreshed doc = %q, want v:2", string(res.doc))
+			}
+		})
+	}
+}
+
 func BenchmarkTxnMVCCConcurrentDisjointCommit(b *testing.B) {
 	for _, tc := range []struct {
 		name    string

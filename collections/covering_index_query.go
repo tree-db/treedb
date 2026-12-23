@@ -139,7 +139,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 				return CoveringIndexQueryResult{}, ErrRLSMissingPrincipal
 			}
 			// Require the covering index to enforce strict leading equality on
-			// the tenant field for the authenticated principal.
+			// the tenant field for one non-empty authorized tenant ID.
 			meta := c.currentMeta()
 			var idxDef IndexDefinition
 			foundIdx := false

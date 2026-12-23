@@ -434,8 +434,18 @@ func (c *Collection) QueryColumnMetadataAggregates(
 
 	rlsTenantStringIdx := -1
 	if rlsTenantFilter {
-		tf, ok := fieldByName[rlsTenantCol]
-		if !ok || tf.Nullable || tf.ValueType != ColumnStoreValueString || !tf.Dictionary {
+		// Resolve strictly by document Path so a storage Name cannot shadow
+		// the authoritative RLS tenant path.
+		var tf TypedStorageField
+		foundPath := false
+		for _, f := range fields {
+			if f.Path == rlsTenantCol {
+				tf = f
+				foundPath = true
+				break
+			}
+		}
+		if !foundPath || tf.Nullable || tf.ValueType != ColumnStoreValueString || !tf.Dictionary {
 			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
 		}
 		name := tf.Name

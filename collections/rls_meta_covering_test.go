@@ -111,4 +111,71 @@ func TestRLS_CoveringIndexCountDocuments(t *testing.T) {
 	if res.Count != 2 || !res.Covering || res.PrimaryDocsRead != 0 {
 		t.Fatalf("CountDocuments(t1) got=%+v, want count=2 covering=true primary_docs_read=0", res)
 	}
+
+	// Single tenant supplied solely via TenantIDs must also use covering count.
+	ctxT1OnlyIDs := WithPrincipal(context.Background(), Principal{TenantIDs: []string{"t1"}})
+	resIDs, err := col.CountDocuments(ctxT1OnlyIDs, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(TenantIDs=[t1]): %v", err)
+	}
+	if resIDs.Count != 2 || !resIDs.Covering || resIDs.PrimaryDocsRead != 0 {
+		t.Fatalf("CountDocuments(TenantIDs=[t1]) got=%+v, want count=2 covering=true primary_docs_read=0", resIDs)
+	}
+
+	// Empty tenant bound must be rejected fail-closed on direct covering queries.
+	if _, err := col.RunCoveringIndexQuery(ctxT1OnlyIDs, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Prefix:    []any{""},
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("empty tenant bound err=%v, want ErrRLSDenied", err)
+	}
+
+	// ReadFilter must fail closed on direct RunCoveringIndexQuery.
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ Principal) ([]RLSPredicate, bool) {
+			return nil, false
+		},
+	})
+	if _, err := col.RunCoveringIndexQuery(ctxT1, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Prefix:    []any{"t1"},
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("ReadFilter direct covering query err=%v, want ErrRLSDenied", err)
+	}
+}
+
+func TestRLS_PureTenantPartMetadata_StorageNameCannotShadowPath(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_meta_shadow", `, "options": {
+		"column_sidecars": {
+			"columns": [
+				{"name": "tenant_id", "path": "other_col", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+	// other_col is purely "t1", while actual tenant_id path has "t2" (must NOT leak!).
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("s1"), []byte("s2")},
+		[][]byte{
+			[]byte(`{"other_col":"t1","tenant_id":"t2","amount":999}`),
+			[]byte(`{"other_col":"t1","tenant_id":"t2","amount":888}`),
+		},
+	); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("shadowed storage Name err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
 }

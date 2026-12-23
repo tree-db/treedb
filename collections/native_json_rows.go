@@ -738,10 +738,6 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 }
 
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
-	return t.admitMemberPayloadWithCompression(g, docs, ids, false)
-}
-
-func (t *NativeJSONTxn) admitMemberPayloadWithCompression(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte, compressWAL bool) error {
 	// v1 header=10+name; canonical encoders copy one header array before sort.
 	n := uint64(10 + len(g.name))
 	for _, doc := range docs {
@@ -768,16 +764,30 @@ func (t *NativeJSONTxn) admitMemberPayloadWithCompression(g *nativeJSONTxnBindin
 	if docHeaders > ^uint64(0)-charge || idHeaders > ^uint64(0)-charge-docHeaders {
 		return memtable.ErrCOWCapacity
 	}
-	if compressWAL && len(docs) >= 2 && len(ids) == 0 {
-		if ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), n, compresspolicy.DurabilityStrictFsync); ws > 0 {
-			wsCharge := memtable.COWAllocationCharge(ws)
-			if wsCharge > ^uint64(0)-(charge+docHeaders+idHeaders) {
-				return memtable.ErrCOWCapacity
-			}
-			charge += wsCharge
-		}
-	}
 	return t.admitStage(g, charge+docHeaders+idHeaders)
+}
+
+func (t *NativeJSONTxn) admitMemberCompressionWorkspace(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument) (func(), error) {
+	if len(docs) < 2 {
+		return nil, nil
+	}
+	n := uint64(10 + len(g.name))
+	for _, doc := range docs {
+		extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
+		if extra > ^uint64(0)-n {
+			return nil, memtable.ErrCOWCapacity
+		}
+		n += extra
+	}
+	ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), n, compresspolicy.DurabilityStrictFsync)
+	if ws == 0 {
+		return nil, nil
+	}
+	lease, err := t.core.NativeAllocator().AdmitNativeBytes(ws)
+	if err != nil {
+		return nil, err
+	}
+	return lease.Close, nil
 }
 
 // Admit aggregate staging headers before the maintained planner/callback adapter.
@@ -1809,16 +1819,23 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		docs[i] = commitlog.CollectionDocument{ID: row.id, Document: canonical}
 	}
-	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
-	if err = t.admitMemberPayloadWithCompression(g, docs, nil, compressWAL); err != nil {
+	if err = t.admitMemberPayload(g, docs, nil); err != nil {
 		return err
 	}
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	var payload []byte
 	if compressWAL {
+		releaseWorkspace, wsErr := t.admitMemberCompressionWorkspace(g, docs)
+		if wsErr != nil {
+			return wsErr
+		}
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
 		)
+		if releaseWorkspace != nil {
+			releaseWorkspace()
+		}
 		if err == nil {
 			t.db.RecordCommandWALDecision(counters)
 		}
@@ -2064,16 +2081,23 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			result[changedIndices[i]].Modified = true
 		}
 	}
-	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
-	if err = t.admitMemberPayloadWithCompression(g, docs, nil, compressWAL); err != nil {
+	if err = t.admitMemberPayload(g, docs, nil); err != nil {
 		return nil, err
 	}
+	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	var payload []byte
 	if compressWAL {
+		releaseWorkspace, wsErr := t.admitMemberCompressionWorkspace(g, docs)
+		if wsErr != nil {
+			return nil, wsErr
+		}
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
 			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
 		)
+		if releaseWorkspace != nil {
+			releaseWorkspace()
+		}
 		if err == nil {
 			t.db.RecordCommandWALDecision(counters)
 		}

@@ -551,10 +551,177 @@ func TestCompositeMutationDecodedBytesBound(t *testing.T) {
 	if _, err := CollectionBatchDecodedPayloadLen(shortZstd); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("short zstd header err=%v, want ErrCorrupt", err)
 	}
-	hugeHdr := make([]byte, collectionBatchS2HeaderSize)
-	binary.LittleEndian.PutUint16(hugeHdr[:2], collectionBatchPayloadVersionZstd)
-	binary.LittleEndian.PutUint32(hugeHdr[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
-	if _, err := CollectionBatchDecodedPayloadLen(hugeHdr); !errors.Is(err, ErrRecordTooLarge) {
-		t.Fatalf("huge zstd header err=%v, want ErrRecordTooLarge", err)
+	for _, ver := range []uint16{collectionBatchPayloadVersionS2, collectionBatchPayloadVersionZstd, collectionBatchPayloadVersionMinLZ} {
+		hdr := make([]byte, collectionBatchS2HeaderSize)
+		binary.LittleEndian.PutUint16(hdr[:2], ver)
+		binary.LittleEndian.PutUint32(hdr[2:6], 9)
+		if _, err := CollectionBatchDecodedPayloadLen(hdr); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("ver=%d rawLen=9 err=%v, want ErrCorrupt", ver, err)
+		}
+		binary.LittleEndian.PutUint32(hdr[2:6], uint32(collectionBatchS2MaxDecodedBytes))
+		if got, err := CollectionBatchDecodedPayloadLen(hdr); err != nil || got != collectionBatchS2MaxDecodedBytes {
+			t.Fatalf("ver=%d rawLen=max got=%d err=%v", ver, got, err)
+		}
+		binary.LittleEndian.PutUint32(hdr[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
+		if _, err := CollectionBatchDecodedPayloadLen(hdr); !errors.Is(err, ErrRecordTooLarge) {
+			t.Fatalf("ver=%d rawLen=max+1 err=%v, want ErrRecordTooLarge", ver, err)
+		}
+	}
+	for _, ver := range []uint16{collectionBatchPayloadVersionBSONColumnarZstd, collectionBatchPayloadVersionBSONColumnarMinLZ} {
+		hdr := make([]byte, collectionBatchS2HeaderSize)
+		binary.LittleEndian.PutUint16(hdr[:2], ver)
+		binary.LittleEndian.PutUint32(hdr[2:6], 11)
+		if _, err := CollectionBatchDecodedPayloadLen(hdr); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("ver=%d rawLen=11 err=%v, want ErrCorrupt", ver, err)
+		}
+		binary.LittleEndian.PutUint32(hdr[2:6], uint32(collectionBatchS2MaxDecodedBytes))
+		if got, err := CollectionBatchDecodedPayloadLen(hdr); err != nil || got != collectionBatchS2MaxDecodedBytes {
+			t.Fatalf("ver=%d rawLen=max got=%d err=%v", ver, got, err)
+		}
+		binary.LittleEndian.PutUint32(hdr[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
+		if _, err := CollectionBatchDecodedPayloadLen(hdr); !errors.Is(err, ErrRecordTooLarge) {
+			t.Fatalf("ver=%d rawLen=max+1 err=%v, want ErrRecordTooLarge", ver, err)
+		}
+	}
+}
+
+func makeAmplifiedBSONColumnarBody(numFields, keyLen, docCount int) []byte {
+	var body []byte
+	hdr := make([]byte, 12)
+	binary.LittleEndian.PutUint16(hdr[0:2], collectionBatchBSONColumnarInnerVersion)
+	binary.LittleEndian.PutUint32(hdr[2:6], 1)
+	binary.LittleEndian.PutUint32(hdr[6:10], uint32(docCount))
+	binary.LittleEndian.PutUint16(hdr[10:12], uint16(numFields))
+	body = append(body, hdr...)
+	body = append(body, 'c')
+	keyPrefix := bytes.Repeat([]byte("k"), keyLen-3)
+	for c := 0; c < numFields; c++ {
+		var fh [3]byte
+		fh[0] = 0x0A // BSON null (0-byte value column)
+		binary.LittleEndian.PutUint16(fh[1:3], uint16(keyLen))
+		body = append(body, fh[:]...)
+		body = append(body, keyPrefix...)
+		body = append(body, '0'+byte(c/100), '0'+byte((c/10)%10), '0'+byte(c%10))
+	}
+	for i := 0; i < docCount; i++ {
+		id := fmt.Sprintf("i%04d", i)
+		body = append(body, byte(len(id)))
+		body = append(body, id...)
+	}
+	return body
+}
+
+func TestCompositeMutationBSONColumnarAmplificationRejected(t *testing.T) {
+	// 256 null fields * 64B keys => ~16.9 KiB reconstructed per doc.
+	// 1,024 docs => ~17.3 MiB totalRaw (> 16 MiB cap) from a ~23 KiB colBody.
+	colBody := makeAmplifiedBSONColumnarBody(collectionBatchBSONColumnarMaxFields, 64, 1024)
+	if len(colBody) >= 64<<10 {
+		t.Fatalf("expected compact colBody, got %d bytes", len(colBody))
+	}
+
+	// Wrap in v6 (ZSTD) and v7 (MinLZ).
+	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		t.Fatal("zstd encoder unavailable")
+	}
+	zstdComp := enc.EncodeAll(colBody, nil)
+	collectionBatchZstdEncPool.Put(enc)
+	v6 := make([]byte, collectionBatchS2HeaderSize+len(zstdComp))
+	binary.LittleEndian.PutUint16(v6[0:2], collectionBatchPayloadVersionBSONColumnarZstd)
+	binary.LittleEndian.PutUint32(v6[2:6], uint32(len(colBody)))
+	copy(v6[collectionBatchS2HeaderSize:], zstdComp)
+
+	mlzComp, err := minlz.Encode(nil, colBody, minlz.LevelFastest)
+	if err != nil {
+		t.Fatalf("minlz.Encode: %v", err)
+	}
+	v7 := make([]byte, collectionBatchS2HeaderSize+len(mlzComp))
+	binary.LittleEndian.PutUint16(v7[0:2], collectionBatchPayloadVersionBSONColumnarMinLZ)
+	binary.LittleEndian.PutUint32(v7[2:6], uint32(len(colBody)))
+	copy(v7[collectionBatchS2HeaderSize:], mlzComp)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"v6_bson_columnar_zstd", v6},
+		{"v7_bson_columnar_minlz", v7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := []CompositeMutationMember{{
+				Kind:          CommandKindCollectionInsertBatchByID,
+				PayloadFormat: PayloadFormatCollectionInsertBatchByIDV1,
+				Incarnation:   9,
+				Payload:       tc.payload,
+			}}
+			if _, err := PlanCompositeMutationPayload(member); !errors.Is(err, ErrRecordTooLarge) {
+				t.Fatalf("PlanCompositeMutationPayload(%s) err=%v, want ErrRecordTooLarge", tc.name, err)
+			}
+			wire := make([]byte, compositeMutationHeaderBytesV1+compositeMutationMemberBytesV1+len(tc.payload))
+			binary.LittleEndian.PutUint16(wire[:2], 1)
+			binary.LittleEndian.PutUint16(wire[2:4], 1)
+			binary.LittleEndian.PutUint16(wire[4:6], uint16(CommandKindCollectionInsertBatchByID))
+			binary.LittleEndian.PutUint16(wire[6:8], uint16(PayloadFormatCollectionInsertBatchByIDV1))
+			binary.LittleEndian.PutUint64(wire[8:16], 9)
+			binary.LittleEndian.PutUint32(wire[16:20], uint32(len(tc.payload)))
+			copy(wire[20:], tc.payload)
+			if err := ScanCompositeMutationPayload(wire, nil); !errors.Is(err, ErrRecordTooLarge) {
+				t.Fatalf("ScanCompositeMutationPayload(%s) err=%v, want ErrRecordTooLarge", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCompositeMutationDeleteOnlySourceRespectsDecodedCapBeforeDecompress(t *testing.T) {
+	deleteSection, err := EncodeCollectionDeleteBatchByIDPayload("typed", [][]byte{[]byte("old")})
+	if err != nil {
+		t.Fatalf("EncodeCollectionDeleteBatchByIDPayload: %v", err)
+	}
+	wrap := func(inserted []byte) []byte {
+		out := make([]byte, 4+len(deleteSection)+len(inserted))
+		binary.LittleEndian.PutUint32(out[:4], uint32(len(deleteSection)))
+		copy(out[4:], deleteSection)
+		copy(out[4+len(deleteSection):], inserted)
+		return out
+	}
+
+	// Claim 16 MiB + 1 with a bogus 10-byte body: must reject with ErrRecordTooLarge
+	// before attempting decompression (which would return ErrCorrupt).
+	hugeInserted := make([]byte, collectionBatchS2HeaderSize+10)
+	binary.LittleEndian.PutUint16(hugeInserted[:2], collectionBatchPayloadVersionZstd)
+	binary.LittleEndian.PutUint32(hugeInserted[2:6], uint32(MaxCompositeMutationDecodedBytesV1+1))
+	hugeSource := wrap(hugeInserted)
+	member := []CompositeMutationMember{{
+		Kind:          CommandKindCollectionReplaceSourceByID,
+		PayloadFormat: PayloadFormatCollectionReplaceSourceByIDV1,
+		Incarnation:   13,
+		Payload:       hugeSource,
+	}}
+	if _, err := PlanCompositeMutationPayload(member); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("planner err=%v, want ErrRecordTooLarge", err)
+	}
+	wire := make([]byte, compositeMutationHeaderBytesV1+compositeMutationMemberBytesV1+len(hugeSource))
+	binary.LittleEndian.PutUint16(wire[:2], 1)
+	binary.LittleEndian.PutUint16(wire[2:4], 1)
+	binary.LittleEndian.PutUint16(wire[4:6], uint16(CommandKindCollectionReplaceSourceByID))
+	binary.LittleEndian.PutUint16(wire[6:8], uint16(PayloadFormatCollectionReplaceSourceByIDV1))
+	binary.LittleEndian.PutUint64(wire[8:16], 13)
+	binary.LittleEndian.PutUint32(wire[16:20], uint32(len(hugeSource)))
+	copy(wire[20:], hugeSource)
+	if err := ScanCompositeMutationPayload(wire, nil); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("validator err=%v, want ErrRecordTooLarge", err)
+	}
+
+	// Columnar inserted section on a delete-only source must be rejected as unsupported version.
+	colInserted := make([]byte, collectionBatchS2HeaderSize+10)
+	binary.LittleEndian.PutUint16(colInserted[:2], collectionBatchPayloadVersionBSONColumnarZstd)
+	binary.LittleEndian.PutUint32(colInserted[2:6], 64)
+	if _, err := PlanCompositeMutationPayload([]CompositeMutationMember{{
+		Kind:          CommandKindCollectionReplaceSourceByID,
+		PayloadFormat: PayloadFormatCollectionReplaceSourceByIDV1,
+		Incarnation:   13,
+		Payload:       wrap(colInserted),
+	}}); !errors.Is(err, ErrCommandWALUnsupportedVersion) {
+		t.Fatalf("columnar delete-only source err=%v, want ErrCommandWALUnsupportedVersion", err)
 	}
 }

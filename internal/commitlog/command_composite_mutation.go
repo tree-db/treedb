@@ -73,97 +73,130 @@ func checkCompositeMutationMemberDecodedBudget(member CompositeMutationMember, d
 }
 
 func validateCompositeMutationMember(member CompositeMutationMember) error {
+	_, err := validateCompositeMutationMemberMax(member, MaxCompositeMutationDecodedBytesV1)
+	return err
+}
+
+func validateCompositeMutationMemberMax(member CompositeMutationMember, remainingDecoded int) (int, error) {
 	switch member.Kind {
 	case CommandKindRawKVBatch:
 		if member.Incarnation != 0 || (member.PayloadFormat != PayloadFormatRawKVBatchV1 && member.PayloadFormat != PayloadFormatRawKVBatchV2) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	case CommandKindCollectionInsertBatchByID:
 		if member.Incarnation == 0 || (member.PayloadFormat != PayloadFormatCollectionInsertBatchByIDV1 && member.PayloadFormat != PayloadFormatCollectionTypedBatchByIDV1) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	case CommandKindCollectionUpdateBatchByID:
 		if member.Incarnation == 0 || (member.PayloadFormat != PayloadFormatCollectionUpdateBatchByIDV1 && member.PayloadFormat != PayloadFormatCollectionTypedBatchByIDV1) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	case CommandKindCollectionReplaceSourceByID:
 		if member.Incarnation == 0 || (member.PayloadFormat != PayloadFormatCollectionTypedSourceByIDV1 && member.PayloadFormat != PayloadFormatCollectionReplaceSourceByIDV1) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	case CommandKindCollectionDeleteBatchByID:
 		if member.Incarnation == 0 || member.PayloadFormat != PayloadFormatCollectionDeleteBatchByIDV1 {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	default:
 		// This excludes recursion, staged catalog/DDL, source import/progress,
 		// graph, split-vector, partition, and durability control commands.
-		return ErrCommandWALUnsupportedKind
+		return 0, ErrCommandWALUnsupportedKind
 	}
 	if member.Kind == CommandKindCollectionReplaceSourceByID && member.PayloadFormat == PayloadFormatCollectionReplaceSourceByIDV1 {
-		return validateCompositeDeleteOnlySource(member.Payload)
+		return validateCompositeDeleteOnlySourceMax(member.Payload, uint64(remainingDecoded))
 	}
 	if member.Kind != CommandKindRawKVBatch && member.PayloadFormat != PayloadFormatCollectionTypedBatchByIDV1 && member.PayloadFormat != PayloadFormatCollectionTypedSourceByIDV1 {
 		if len(member.Payload) < 2 {
-			return ErrCommandWALUnsupportedVersion
+			return 0, ErrCommandWALUnsupportedVersion
 		}
 		ver := binary.LittleEndian.Uint16(member.Payload[:2])
 		if member.Kind == CommandKindCollectionDeleteBatchByID {
 			if ver != collectionBatchPayloadVersionRaw {
 				// Version-two colocated vector mutations carry standalone attempt and
 				// outcome control. They cannot enter as apparently ordinary row members.
-				return ErrCommandWALUnsupportedVersion
+				return 0, ErrCommandWALUnsupportedVersion
 			}
 		} else if !isAllowedCompositeCollectionBatchVersion(ver) {
 			// Version-two colocated vector mutations carry standalone attempt and
 			// outcome control. They cannot enter as apparently ordinary row members.
-			return ErrCommandWALUnsupportedVersion
+			return 0, ErrCommandWALUnsupportedVersion
 		}
+	}
+	if (member.Kind == CommandKindCollectionInsertBatchByID && member.PayloadFormat == PayloadFormatCollectionInsertBatchByIDV1) ||
+		(member.Kind == CommandKindCollectionUpdateBatchByID && member.PayloadFormat == PayloadFormatCollectionUpdateBatchByIDV1) {
+		return validateCollectionInsertBatchByIDPayloadMax(member.Payload, uint64(remainingDecoded))
+	}
+	if len(member.Payload) > remainingDecoded {
+		return 0, ErrRecordTooLarge
 	}
 	// Only the existing payload validator is used, without assigning any child
 	// identity or invoking a command application path.
-	return validateCommandEnvelopePayload(CommandEnvelope{Kind: member.Kind,
-		PayloadFormat: member.PayloadFormat, Payload: member.Payload})
+	if err := validateCommandEnvelopePayload(CommandEnvelope{Kind: member.Kind,
+		PayloadFormat: member.PayloadFormat, Payload: member.Payload}); err != nil {
+		return 0, err
+	}
+	return len(member.Payload), nil
 }
 
 // The maintained typed producer uses the original source codec for a delete-
 // only replacement. Reuse its existing non-owning section/header validators;
 // ordinary JSON source inserts and colocated control envelopes stay fenced.
-func validateCompositeDeleteOnlySource(payload []byte) error {
+func validateCompositeDeleteOnlySourceMax(payload []byte, maxDecodedBytes uint64) (int, error) {
 	deleted, inserted, err := collectionTypedSourceSections(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(deleted) < 2 || binary.LittleEndian.Uint16(deleted) != 1 {
-		return ErrCommandWALUnsupportedVersion
+		return 0, ErrCommandWALUnsupportedVersion
 	}
 	if err = validateCollectionDeleteBatchByIDPayload(deleted); err != nil {
-		return err
+		return 0, err
+	}
+	if uint64(len(deleted)) > maxDecodedBytes {
+		return 0, ErrRecordTooLarge
+	}
+	remaining := maxDecodedBytes - uint64(len(deleted))
+	if len(inserted) >= 2 {
+		ver := binary.LittleEndian.Uint16(inserted[:2])
+		if ver == collectionBatchPayloadVersionBSONColumnarZstd || ver == collectionBatchPayloadVersionBSONColumnarMinLZ {
+			// Delete-only sources carry zero inserted documents; columnar codecs require >= 2.
+			return 0, ErrCommandWALUnsupportedVersion
+		}
+	}
+	insertedDecodedLen, err := CollectionBatchDecodedPayloadLen(inserted)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(insertedDecodedLen) > remaining {
+		return 0, ErrRecordTooLarge
 	}
 	insertedRaw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(inserted)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if scratch != nil {
 		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
 	}
 	if err = validateCollectionInsertBatchByIDRawPayload(insertedRaw); err != nil {
-		return err
+		return 0, err
 	}
 	oldName, _, _, err := parseCollectionBatchHeader(deleted)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	newName, count, _, err := parseCollectionBatchHeader(insertedRaw)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if count != 0 {
-		return ErrCommandWALUnsupportedKind
+		return 0, ErrCommandWALUnsupportedKind
 	}
 	if !bytes.Equal(oldName, newName) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
-	return nil
+	return len(deleted) + len(insertedRaw), nil
 }
 
 // PlanCompositeMutationPayload validates every member before returning the
@@ -178,14 +211,14 @@ func PlanCompositeMutationPayload(members []CompositeMutationMember) (int, error
 		if len(member.Payload) > MaxCompositeMutationPayloadBytesV1-compositeMutationMemberBytesV1-total {
 			return 0, ErrRecordTooLarge
 		}
-		var err error
-		decodedTotal, err = checkCompositeMutationMemberDecodedBudget(member, decodedTotal)
+		if _, err := checkCompositeMutationMemberDecodedBudget(member, decodedTotal); err != nil {
+			return 0, err
+		}
+		memberDecoded, err := validateCompositeMutationMemberMax(member, MaxCompositeMutationDecodedBytesV1-decodedTotal)
 		if err != nil {
 			return 0, err
 		}
-		if err := validateCompositeMutationMember(member); err != nil {
-			return 0, err
-		}
+		decodedTotal += memberDecoded
 		total += compositeMutationMemberBytesV1 + len(member.Payload)
 	}
 	return total, nil
@@ -239,13 +272,14 @@ func validateCompositeMutationPayload(raw []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		decodedTotal, err = checkCompositeMutationMemberDecodedBudget(member, decodedTotal)
+		if _, err := checkCompositeMutationMemberDecodedBudget(member, decodedTotal); err != nil {
+			return 0, err
+		}
+		memberDecoded, err := validateCompositeMutationMemberMax(member, MaxCompositeMutationDecodedBytesV1-decodedTotal)
 		if err != nil {
 			return 0, err
 		}
-		if err := validateCompositeMutationMember(member); err != nil {
-			return 0, err
-		}
+		decodedTotal += memberDecoded
 		off = next
 	}
 	if off != len(raw) {

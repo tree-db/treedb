@@ -4611,18 +4611,23 @@ func DecodeCollectionInsertBatchByIDPayload(payload []byte) (CollectionInsertBat
 }
 
 func validateCollectionInsertBatchByIDPayload(payload []byte) error {
+	_, err := validateCollectionInsertBatchByIDPayloadMax(payload, collectionBatchS2MaxDecodedBytes)
+	return err
+}
+
+func validateCollectionInsertBatchByIDPayloadMax(payload []byte, maxDecodedBytes uint64) (int, error) {
 	if len(payload) >= 2 {
 		ver := binary.LittleEndian.Uint16(payload[0:2])
 		if ver == collectionBatchPayloadVersionBSONColumnarZstd || ver == collectionBatchPayloadVersionBSONColumnarMinLZ {
 			if len(payload) < collectionBatchS2HeaderSize {
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			rawLen := binary.LittleEndian.Uint32(payload[2:6])
 			if rawLen < 12 {
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
-			if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
-				return ErrRecordTooLarge
+			if uint64(rawLen) > collectionBatchS2MaxDecodedBytes || uint64(rawLen) > maxDecodedBytes {
+				return 0, ErrRecordTooLarge
 			}
 			body := payload[collectionBatchS2HeaderSize:]
 			var (
@@ -4632,22 +4637,22 @@ func validateCollectionInsertBatchByIDPayload(payload []byte) error {
 			)
 			if ver == collectionBatchPayloadVersionBSONColumnarMinLZ {
 				if rawLen > minlz.MaxBlockSize {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				isMLZ, decodedLen, mlzErr := minlz.IsMinLZ(body)
 				if mlzErr != nil || !isMLZ || decodedLen != int(rawLen) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				compScratch = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, int(rawLen))
 				colBody, decErr = minlz.Decode((*compScratch)[:int(rawLen)], body)
 			} else {
 				var hdr zstd.Header
 				if hdrErr := hdr.Decode(body); hdrErr != nil || (hdr.HasFCS && hdr.FrameContentSize != uint64(rawLen)) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				dec, _ := collectionBatchZstdDecPool.Get().(*zstd.Decoder)
 				if dec == nil {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				compScratch = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, int(rawLen))
 				colBody, decErr = dec.DecodeAll(body, (*compScratch)[:0])
@@ -4655,21 +4660,35 @@ func validateCollectionInsertBatchByIDPayload(payload []byte) error {
 			}
 			if decErr != nil || len(colBody) != int(rawLen) {
 				releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compScratch)
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			*compScratch = colBody
 			defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compScratch)
-			return validateCollectionInsertBatchBSONColumnar(colBody)
+			return validateCollectionInsertBatchBSONColumnarMax(colBody, maxDecodedBytes)
+		}
+		if ver == collectionBatchPayloadVersionS2 || ver == collectionBatchPayloadVersionZstd || ver == collectionBatchPayloadVersionMinLZ {
+			decodedLen, err := CollectionBatchDecodedPayloadLen(payload)
+			if err != nil {
+				return 0, err
+			}
+			if uint64(decodedLen) > maxDecodedBytes {
+				return 0, ErrRecordTooLarge
+			}
+		} else if ver == collectionBatchPayloadVersionRaw && uint64(len(payload)) > maxDecodedBytes {
+			return 0, ErrRecordTooLarge
 		}
 	}
 	raw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if scratch != nil {
 		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
 	}
-	return validateCollectionInsertBatchByIDRawPayload(raw)
+	if err := validateCollectionInsertBatchByIDRawPayload(raw); err != nil {
+		return 0, err
+	}
+	return len(raw), nil
 }
 
 func validateCollectionInsertBatchByIDRawPayload(payload []byte) error {

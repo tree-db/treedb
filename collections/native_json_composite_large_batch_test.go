@@ -16,6 +16,7 @@ import (
 	"treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
 )
@@ -344,6 +345,99 @@ func TestNativeJSONTxnLargeMultiCollectionBatch4096CommitsAndReplays(t *testing.
 			t.Fatalf("replayed transfer[%d] mismatch: err=%v got_len=%d want_len=%d", i, err, len(got), len(wantTransfers[i]))
 		}
 	}
+	// Verify secondary indexes survived crash-recovery WAL replay intact.
+	acctHits, err := accounts2.FindByIndexValue("account_id", "acct-00042")
+	if err != nil || len(acctHits) != 1 || string(acctHits[0]) != "a-00042" {
+		t.Fatalf("replayed account_id index lookup mismatch: hits=%q err=%v", acctHits, err)
+	}
+	xferHits, err := transfers2.FindByIndexValue("from_acct", "acct-00007")
+	wantXferHits := numTransfers / numAccounts
+	if err != nil || len(xferHits) != wantXferHits {
+		t.Fatalf("replayed from_acct index lookup mismatch: got=%d want=%d err=%v", len(xferHits), wantXferHits, err)
+	}
+}
+
+func TestNativeJSONTxnReleasesCompressionWorkspaceAfterEncode(t *testing.T) {
+	const numTransfers = 512
+	dir := t.TempDir()
+	db, mgr := openLargeCompositeDurableDB(t, dir)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	createAccountsAndTransfersCollections(t, mgr)
+
+	var enc TemplateV1Encoder
+	ids := make([][]byte, numTransfers)
+	docs := make([][]byte, numTransfers)
+	var rawPayload uint64 = uint64(10 + len("transfers"))
+	for i := 0; i < numTransfers; i++ {
+		ids[i] = []byte(fmt.Sprintf("t-%06d", i))
+		doc, err := makeTemplateV1TransferDoc(&enc, i, i%64, (i+1)%64, int64(100+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[i] = doc
+		rawPayload += uint64(8 + len(ids[i]) + len(docs[i]))
+	}
+	ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(numTransfers, rawPayload, compresspolicy.DurabilityStrictFsync)
+	if ws == 0 {
+		t.Fatalf("expected non-zero compression workspace for rawPayload=%d", rawPayload)
+	}
+
+	ntx, err := mgr.nativeJSON.Begin("transfers")
+	if err != nil {
+		t.Fatalf("nativeJSON.Begin: %v", err)
+	}
+	defer func() { _ = ntx.Close() }()
+
+	if err := ntx.InsertBatchInto("transfers", ids, docs); err != nil {
+		t.Fatalf("InsertBatchInto: %v", err)
+	}
+	statsOwner, ok := ntx.core.NativeAllocator().(interface{ Stats() memtable.COWStats })
+	if !ok {
+		t.Fatal("NativeAllocator does not implement Stats() memtable.COWStats")
+	}
+	stageBefore := ntx.bindings[0].stageCharge
+	statsBefore := statsOwner.Stats()
+	synthDocs := []commitlog.CollectionDocument{
+		{ID: ids[0], Document: make([]byte, int(rawPayload))},
+		{ID: ids[1], Document: nil},
+	}
+	releaseWS, err := ntx.admitMemberCompressionWorkspace(&ntx.bindings[0], synthDocs)
+	if err != nil {
+		t.Fatalf("admitMemberCompressionWorkspace: %v", err)
+	}
+	if releaseWS == nil {
+		t.Fatal("expected non-nil release func")
+	}
+	statsHeld := statsOwner.Stats()
+	if statsHeld.ExternalLeases != statsBefore.ExternalLeases+1 || statsHeld.ExternalBytes < statsBefore.ExternalBytes+ws {
+		t.Fatalf("workspace not transiently admitted: before=%+v held=%+v ws=%d", statsBefore, statsHeld, ws)
+	}
+	if ntx.bindings[0].stageCharge != stageBefore {
+		t.Fatalf("workspace polluted stageCharge while held: before=%d held=%d", stageBefore, ntx.bindings[0].stageCharge)
+	}
+	releaseWS()
+	statsAfter := statsOwner.Stats()
+	if statsAfter.ExternalLeases != statsBefore.ExternalLeases || statsAfter.ExternalBytes != statsBefore.ExternalBytes {
+		t.Fatalf("workspace lease leaked after release: before=%+v after=%+v", statsBefore, statsAfter)
+	}
+	if ntx.bindings[0].stageCharge != stageBefore {
+		t.Fatalf("stageCharge changed after release: before=%d after=%d", stageBefore, ntx.bindings[0].stageCharge)
+	}
+	// Verify a second InsertBatchInto does not leak an external workspace lease.
+	ids2 := make([][]byte, numTransfers)
+	for i := 0; i < numTransfers; i++ {
+		ids2[i] = []byte(fmt.Sprintf("u-%06d", i))
+	}
+	if err := ntx.InsertBatchInto("transfers", ids2, docs); err != nil {
+		t.Fatalf("second InsertBatchInto: %v", err)
+	}
+	statsAfterSecond := statsOwner.Stats()
+	if statsAfterSecond.ExternalLeases != statsBefore.ExternalLeases {
+		t.Fatalf("second InsertBatchInto leaked external lease: before=%d after=%d", statsBefore.ExternalLeases, statsAfterSecond.ExternalLeases)
+	}
 }
 
 func TestNativeJSONTxnIncompressibleCompositeOverCapRefusesPrePublication(t *testing.T) {
@@ -408,14 +502,22 @@ func TestNativeJSONTxnIncompressibleCompositeOverCapRefusesPrePublication(t *tes
 		t.Fatalf("expected ErrRecordTooLarge or ErrCOWCapacity for incompressible >768KiB composite, got: %v", err)
 	}
 
-	// Verify zero partial mutations published in either collection.
+	// Verify zero partial mutations published in either collection and no composite WAL frame written.
 	gotAcct, err := accounts.Get([]byte("a-1"))
 	if err != nil || !bytes.Equal(gotAcct, origAcct) {
 		t.Fatalf("account mutated despite refused commit: got=%q err=%v", gotAcct, err)
 	}
-	gotBlob, err := blobs.Get([]byte("b-0000"))
-	if err != nil || gotBlob != nil {
-		t.Fatalf("blob appeared despite refused commit: got=%q err=%v", gotBlob, err)
+	for i := 0; i < numBlobs; i++ {
+		gotBlob, err := blobs.Get(blobIDs[i])
+		if err != nil || gotBlob != nil {
+			t.Fatalf("blob[%d] appeared despite refused commit: got=%q err=%v", i, gotBlob, err)
+		}
+	}
+	frames := readAllCommandWALFrames(t, backenddb.WALDirPath(dir))
+	for _, f := range frames {
+		if f.Kind == commitlog.CommandKindCompositeMutation {
+			t.Fatalf("unexpected CompositeMutationV1 frame persisted for refused txn: len=%d", len(f.Payload))
+		}
 	}
 }
 

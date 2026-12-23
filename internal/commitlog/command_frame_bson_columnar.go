@@ -2322,12 +2322,21 @@ func decodeCollectionInsertBatchBSONColumnarToRaw(colBody []byte) (raw []byte, s
 // documents, enforcing identical header, strictly-increasing ID, column-bounds,
 // NUL-terminator, EOF, and 128 MiB decoded-size checks as full decode.
 func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
+	_, err := validateCollectionInsertBatchBSONColumnarMax(colBody, collectionBatchS2MaxDecodedBytes)
+	return err
+}
+
+// validateCollectionInsertBatchBSONColumnarMax validates a decompressed
+// version-6/version-7 columnar body in place without allocating or
+// reconstructing raw BSON documents, enforcing maxDecodedBytes on the exact
+// reconstructed raw v1 BSON batch length totalRaw and returning totalRaw.
+func validateCollectionInsertBatchBSONColumnarMax(colBody []byte, maxDecodedBytes uint64) (int, error) {
 	if len(colBody) < 12 {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	off := 0
 	if binary.LittleEndian.Uint16(colBody[off:off+2]) != collectionBatchBSONColumnarInnerVersion {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	off += 2
 	colLen := binary.LittleEndian.Uint32(colBody[off : off+4])
@@ -2337,15 +2346,15 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 	fieldCountU16 := binary.LittleEndian.Uint16(colBody[off : off+2])
 	off += 2
 	if colLen == 0 || docCountU32 < 2 || fieldCountU16 == 0 || int(fieldCountU16) > collectionBatchBSONColumnarMaxFields {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	if uint64(colLen) > uint64(len(colBody)-off) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	off += int(colLen)
 	docCount, err := commandPayloadCountToInt(docCountU32)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	ncols := int(fieldCountU16)
 
@@ -2355,20 +2364,20 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 	minPerDocColBytes := uint64(2)
 	for c := 0; c < ncols; c++ {
 		if off+3 > len(colBody) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		typ := colBody[off]
 		off++
 		if !bsonColumnarTypeSupported(typ) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		keyLen := int(binary.LittleEndian.Uint16(colBody[off : off+2]))
 		off += 2
 		if keyLen == 0 || off+keyLen > len(colBody) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		if bytes.IndexByte(colBody[off:off+keyLen], 0) >= 0 {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		off += keyLen
 		w := bsonColumnarFixedWidth(typ)
@@ -2383,30 +2392,30 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 		}
 	}
 	if uint64(docCount) > uint64(len(colBody)-off)/minPerDocColBytes {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	totalRaw := uint64(10) + uint64(colLen)
 	minPerDocRaw := uint64(8) + 1 + fixedPerDocBase
-	if totalRaw > collectionBatchS2MaxDecodedBytes || uint64(docCount) > (collectionBatchS2MaxDecodedBytes-totalRaw)/minPerDocRaw {
-		return ErrRecordTooLarge
+	if totalRaw > maxDecodedBytes || uint64(docCount) > (maxDecodedBytes-totalRaw)/minPerDocRaw {
+		return 0, ErrRecordTooLarge
 	}
 
 	var prevID []byte
 	for i := 0; i < docCount; i++ {
 		idLen, n := binary.Uvarint(colBody[off:])
 		if n <= 0 || idLen == 0 || idLen > uint64(len(colBody)-off-n) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		off += n
 		id := colBody[off : off+int(idLen)]
 		off += int(idLen)
 		if i > 0 && bytes.Compare(prevID, id) >= 0 {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		prevID = id
 		extra := uint64(8) + idLen + fixedPerDocBase
-		if extra > collectionBatchS2MaxDecodedBytes-totalRaw {
-			return ErrRecordTooLarge
+		if extra > maxDecodedBytes-totalRaw {
+			return 0, ErrRecordTooLarge
 		}
 		totalRaw += extra
 	}
@@ -2415,7 +2424,7 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 		if w := int(widths[c]); w >= 0 {
 			need := uint64(docCount) * uint64(w)
 			if need > uint64(len(colBody)-off) {
-				return ErrCorrupt
+				return 0, ErrCorrupt
 			}
 			off += int(need)
 			continue
@@ -2425,16 +2434,16 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 			for i := 0; i < docCount; i++ {
 				l, n := binary.Uvarint(colBody[off:])
 				if n <= 0 || l < 1 || l > uint64(len(colBody)-off-n) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				off += n
 				if colBody[off+int(l)-1] != 0 {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				off += int(l)
 				add := uint64(4) + l
-				if add > collectionBatchS2MaxDecodedBytes-totalRaw {
-					return ErrRecordTooLarge
+				if add > maxDecodedBytes-totalRaw {
+					return 0, ErrRecordTooLarge
 				}
 				totalRaw += add
 			}
@@ -2442,19 +2451,19 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 			for i := 0; i < docCount; i++ {
 				l, n := binary.Uvarint(colBody[off:])
 				if n <= 0 || l < 5 {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				bodyBytes := l - 4
 				if bodyBytes > uint64(len(colBody)-off-n) {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				off += n
 				if colBody[off+int(bodyBytes)-1] != 0 {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				off += int(bodyBytes)
-				if l > collectionBatchS2MaxDecodedBytes-totalRaw {
-					return ErrRecordTooLarge
+				if l > maxDecodedBytes-totalRaw {
+					return 0, ErrRecordTooLarge
 				}
 				totalRaw += l
 			}
@@ -2462,25 +2471,25 @@ func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
 			for i := 0; i < docCount; i++ {
 				l, n := binary.Uvarint(colBody[off:])
 				if n <= 0 {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				rem := uint64(len(colBody) - off - n)
 				if rem < 1 || l > rem-1 {
-					return ErrCorrupt
+					return 0, ErrCorrupt
 				}
 				off += n + 1 + int(l)
 				add := uint64(5) + l
-				if add > collectionBatchS2MaxDecodedBytes-totalRaw {
-					return ErrRecordTooLarge
+				if add > maxDecodedBytes-totalRaw {
+					return 0, ErrRecordTooLarge
 				}
 				totalRaw += add
 			}
 		default:
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	}
 	if off != len(colBody) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
-	return nil
+	return int(totalRaw), nil
 }

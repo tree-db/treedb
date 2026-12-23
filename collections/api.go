@@ -459,6 +459,7 @@ type CollectionManager struct {
 	autoMaintainPlanTimeoutStrikes           map[string]uint32
 	autoMaintainGCTimeoutStrikes             map[string]uint32
 	autoMaintainTextBackoff                  map[string]autoMaintainTextBackoffState
+	autoMaintainTypedBackoff                 map[string]autoMaintainTimeoutBackoffState
 	autoMaintainPlanCleanMu                  sync.Mutex
 	autoMaintainPlanCleanCommitSeq           uint64
 	autoMaintainPlanCleanColCount            int

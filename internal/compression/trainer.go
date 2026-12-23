@@ -15,6 +15,8 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/tree-db/compress/zstd"
+	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -1265,9 +1267,10 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		p.HoldoutNetMarginBytes = p.HoldoutBestNoDictBytes - netBytes
 	}
 
-	// Select best dict bytes using throughput (with net ratio including
-	// amortized retained dictionary bytes) when IO cost is known; otherwise
-	// fall back to net-ratio-first, speed-second policy.
+	// Select best dict bytes using CP1 CompeteCandidates scoring (including
+	// net stored bytes with amortized dict overhead, 1x encode & decode CPU,
+	// and grouped ReadAmpFactor) so history ranking cannot pick a decode-heavy
+	// dictionary blindly.
 	bestIdx := -1
 	bestProfile := candProfiles[0].profile
 	bestFromCache := candProfiles[0].fromCache
@@ -1282,56 +1285,90 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		}
 		return p.TotalRatio
 	}
-	if ioNsPerStoredByte > 0 {
-		scores := make([]float64, len(candProfiles))
-		encCosts := make([]float64, len(candProfiles))
-		for i := range candProfiles {
-			p := candProfiles[i].profile
-			nr := profileNetRatio(p)
-			if p == nil || nr <= 0 {
-				continue
-			}
-			encodeNsPerRaw := 0.0
-			if p.EncodeNsEstimate > 0 && p.AvgSampleBytes > 0 {
-				encodeNsPerRaw = float64(p.EncodeNsEstimate) / float64(p.AvgSampleBytes)
-			}
-			denom := encodeNsPerRaw + ioNsPerStoredByte*nr
-			if denom <= 0 {
-				continue
-			}
-			scores[i] = 1.0 / denom
-			encCosts[i] = encodeNsPerRaw
-			if scores[i] > bestScore {
-				bestScore = scores[i]
+	intent := compresspolicy.Intent{
+		Goal:   compresspolicy.GoalAuto,
+		Stream: compresspolicy.StreamValueVLog,
+	}
+	scores := make([]float64, len(candProfiles))
+	encCosts := make([]float64, len(candProfiles))
+	for i := range candProfiles {
+		p := candProfiles[i].profile
+		if p == nil || p.HoldoutRawBytes <= 0 {
+			continue
+		}
+		samples := uint64(p.Samples)
+		if samples == 0 {
+			samples = 1
+		}
+		k := p.K
+		if k <= 0 {
+			k = 1
+		}
+		dictCodec := valuelog.BlockCodecZSTD
+		if p.DictCodec == "dict_lz4" {
+			dictCodec = valuelog.BlockCodecLZ4
+		}
+		obs := []compresspolicy.CandidateObservation{
+			{
+				ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+				RawBytes:           p.HoldoutRawBytes,
+				StoredPayloadBytes: p.HoldoutRawBytes,
+				SampleCount:        samples,
+				FrameK:             1,
+				ReadAmpFactor:      1.0,
+			},
+			{
+				ID:                 compresspolicy.CandidateID{Codec: dictCodec, IsDict: true},
+				RawBytes:           p.HoldoutRawBytes,
+				StoredPayloadBytes: p.HoldoutDictStoredBytes,
+				AmortizedDictBytes: p.HoldoutAmortizedDictBytes,
+				EncodeNs:           p.EncodeNsEstimate * int64(samples),
+				TrainProbeNs:       p.HoldoutBuildNs,
+				DecodeNs:           p.DecodeNsEstimate * int64(samples),
+				SampleCount:        samples,
+				FrameK:             k,
+				ReadAmpFactor:      float64(k),
+				DictAvailable:      true,
+			},
+		}
+		if res, err := compresspolicy.CompeteCandidates(intent, compresspolicy.StreamValueVLog, compresspolicy.ObjectiveBalanced, compresspolicy.CompetitionLimits{}, 0, obs); err == nil {
+			if res.Winner.IsDict && res.Score > 0 {
+				scores[i] = res.Score
 			}
 		}
-		if bestScore > 0 {
-			cut := bestScore * (1.0 - ratioSlack)
-			for i := range candProfiles {
-				if scores[i] <= 0 || scores[i] < cut {
-					continue
-				}
-				if bestIdx < 0 {
-					bestIdx = i
-					bestEncCost = encCosts[i]
-					continue
-				}
-				if scores[i] > bestScore {
-					bestIdx = i
-					bestScore = scores[i]
-					bestEncCost = encCosts[i]
-					continue
-				}
-				if encCosts[i] < bestEncCost {
-					bestIdx = i
-					bestEncCost = encCosts[i]
-					continue
-				}
-				if encCosts[i] == bestEncCost && candProfiles[i].profile.HistoryBytes < candProfiles[bestIdx].profile.HistoryBytes {
-					bestIdx = i
-					bestEncCost = encCosts[i]
-					continue
-				}
+		if p.EncodeNsEstimate > 0 && p.AvgSampleBytes > 0 {
+			encCosts[i] = float64(p.EncodeNsEstimate) / float64(p.AvgSampleBytes)
+		}
+		if scores[i] > bestScore {
+			bestScore = scores[i]
+		}
+	}
+	if bestScore > 0 {
+		cut := bestScore * (1.0 - ratioSlack)
+		for i := range candProfiles {
+			if scores[i] <= 0 || scores[i] < cut {
+				continue
+			}
+			if bestIdx < 0 {
+				bestIdx = i
+				bestEncCost = encCosts[i]
+				continue
+			}
+			if scores[i] > bestScore {
+				bestIdx = i
+				bestScore = scores[i]
+				bestEncCost = encCosts[i]
+				continue
+			}
+			if encCosts[i] < bestEncCost {
+				bestIdx = i
+				bestEncCost = encCosts[i]
+				continue
+			}
+			if encCosts[i] == bestEncCost && candProfiles[i].profile.HistoryBytes < candProfiles[bestIdx].profile.HistoryBytes {
+				bestIdx = i
+				bestEncCost = encCosts[i]
+				continue
 			}
 		}
 	}
@@ -1540,18 +1577,11 @@ func selectProbeK(ks []int, evalLen int) int {
 		return 1
 	}
 	valid := make([]int, 0, len(ks))
-	hasEight := false
 	for _, k := range ks {
 		if k <= 0 || k > evalLen {
 			continue
 		}
-		if k == 8 {
-			hasEight = true
-		}
 		valid = append(valid, k)
-	}
-	if hasEight {
-		return 8
 	}
 	if len(valid) == 0 {
 		return 1
@@ -1997,11 +2027,18 @@ func (t *Trainer) maybeAcceptProfile(profile *ActiveProfile, evalSamples [][]byt
 	}
 	t.rollingRatioCur.Store(math.Float64bits(profile.TotalRatio))
 
-	// Holdout admission gate: compare candidate net bytes (compressed frame +
-	// framing metadata + amortized retained dict bytes) against both raw bytes
-	// and the strongest legal non-dict block codec on the exact same holdout
-	// groups.
-	if profile.HoldoutRawBytes > 0 {
+	// Check whether a compresspolicy admission predicate is installed. When
+	// active, let the policy callback be the sole admission authority so dense
+	// or cold thresholds (e.g. 3%) are not pre-vetoed by the static 5% fallback.
+	var admitFn func(*ActiveProfile) bool
+	if v := t.admitProfile.Load(); v != nil {
+		if fn, ok := v.(func(*ActiveProfile) bool); ok && fn != nil {
+			admitFn = fn
+		}
+	}
+
+	// Standalone fallback admission gate when no policy callback is installed.
+	if admitFn == nil && profile.HoldoutRawBytes > 0 {
 		minSavings := profile.HoldoutMinSavingsRatio
 		if minSavings <= 0 || minSavings >= 1.0 {
 			minSavings = DefaultTrainMinSavingsRatio
@@ -2087,16 +2124,22 @@ func (t *Trainer) maybeAcceptProfile(profile *ActiveProfile, evalSamples [][]byt
 			return
 		}
 	}
-	if v := t.admitProfile.Load(); v != nil {
-		if fn, ok := v.(func(*ActiveProfile) bool); ok && fn != nil && !fn(profile) {
-			t.recordHoldoutReject("policy_rejected")
-			return
-		}
+	if admitFn != nil && !admitFn(profile) {
+		t.recordHoldoutReject("policy_rejected")
+		return
 	}
 	t.consecutiveLosses.Store(0)
 	t.lastRejectTime.Store(time.Time{})
 	t.clearBootstrapResume()
 	t.acceptProfile(profile)
+}
+
+func (t *Trainer) LastProfile() *ActiveProfile {
+	if t == nil {
+		return nil
+	}
+	p, _ := t.lastProfile.Load().(*ActiveProfile)
+	return p
 }
 
 func (t *Trainer) AcceptProfile(profile *ActiveProfile) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -33,10 +34,14 @@ func newValueLogDictClassifierTrainer(t *testing.T) *compression.Trainer {
 
 func highEntropyValueLogRecords(n, valueBytes int) []valuelog.Record {
 	records := make([]valuelog.Record, n)
+	var state uint64 = 0x9e3779b97f4a7c15
 	for i := range records {
 		value := make([]byte, valueBytes)
 		for j := range value {
-			value[j] = byte((j + i) & 0xff)
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			value[j] = byte(state >> 32)
 		}
 		records[i] = valuelog.Record{RID: uint64(i + 1), Value: value}
 	}
@@ -153,15 +158,20 @@ func TestValueLogDictClassifierBypass_ArmsIncompressibleHold(t *testing.T) {
 		valueLogDictMetricsPauseBytes:        1 << 20,
 	}
 
-	highEntropy := make([]byte, 4096)
-	for i := range highEntropy {
-		highEntropy[i] = byte(i)
+	highEntropy := highEntropyValueLogRecords(1, 4096)[0].Value
+	for i := 1; i < compresspolicy.IncompressibleBypassStreak; i++ {
+		if !db.valueLogDictClassifierBypass(highEntropy, false) {
+			t.Fatalf("hit %d: expected high-entropy sample to bypass dict path", i)
+		}
+		if hold := db.valueLogDictIncompressibleHoldRemaining.Load(); hold != 0 {
+			t.Fatalf("hit %d: expected hold not to arm before streak=%d, got=%d", i, compresspolicy.IncompressibleBypassStreak, hold)
+		}
 	}
 	if !db.valueLogDictClassifierBypass(highEntropy, false) {
-		t.Fatalf("expected high-entropy sample to bypass dict path")
+		t.Fatalf("expected high-entropy sample to bypass dict path on final streak hit")
 	}
 	if hold := db.valueLogDictIncompressibleHoldRemaining.Load(); hold == 0 {
-		t.Fatalf("expected hold to arm after high-entropy hit")
+		t.Fatalf("expected hold to arm after streak=%d high-entropy hits", compresspolicy.IncompressibleBypassStreak)
 	}
 }
 

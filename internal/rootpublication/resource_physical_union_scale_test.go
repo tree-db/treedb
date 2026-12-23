@@ -353,3 +353,90 @@ func BenchmarkCountOwnedPhysicalDurabilitySharedSegments(b *testing.B) {
 		}
 	}
 }
+
+func TestCountOwnedPhysicalDurabilityPathCopiedSharedSubtree(t *testing.T) {
+	dir := t.TempDir()
+	registry := NewIdentityPinRegistry()
+	const numFiles = 32
+	files := make([]*os.File, numFiles)
+	for i := range files {
+		files[i] = createTestSegmentFile(t, dir, registry, uint32(i+1))
+	}
+	var owner retainedalloc.Owner
+	base := makeSharedSegmentResourceSet(t, &owner, registry, files, func(fileIdx int, kind ResourceKind) uint64 {
+		return uint64(1024 * (fileIdx + 1))
+	}, 0)
+	defer func() {
+		if err := base.ReleaseWithError(); err != nil {
+			t.Fatalf("release base: %v", err)
+		}
+		if got := owner.Bytes(); got != 0 {
+			t.Fatalf("retainedalloc leaked %d bytes after releasing base", got)
+		}
+	}()
+
+	// Verify rangeStableResourceKindViewsUnique deduplicates path-copied
+	// immutable logical-index subtrees while preserving exact count.
+	base.mu.Lock()
+	var views *resourceKindBacking = base.kindViews
+	base.mu.Unlock()
+	if views == nil {
+		t.Fatal("expected owned StableResourceSet to populate kindViews")
+	}
+
+	var firstRoot *stableResourceLogicalIndexNode
+	for _, cell := range views.cells {
+		if cell.view.logical != nil {
+			firstRoot = cell.view.logical
+			break
+		}
+	}
+	if firstRoot == nil {
+		t.Fatal("expected non-nil logical index root")
+	}
+	// Construct a path-copied root sharing firstRoot's exact child pointers.
+	pathCopied := *firstRoot
+	seen := make(map[*stableResourceLogicalIndexNode]struct{})
+	firstCount := 0
+	if !rangeStableResourceLogicalIndexUnique(firstRoot, seen, func(*stableResourceEntry) bool {
+		firstCount++
+		return true
+	}) {
+		t.Fatal("first walk returned false")
+	}
+	if firstCount == 0 {
+		t.Fatal("expected non-empty logical index")
+	}
+	dedupCount := 0
+	if !rangeStableResourceLogicalIndexUnique(&pathCopied, seen, func(*stableResourceEntry) bool {
+		dedupCount++
+		return true
+	}) {
+		t.Fatal("path-copied walk returned false")
+	}
+	if dedupCount != 1 {
+		t.Fatalf("path-copied shared-subtree walk visited %d entries, want only the 1 new root node", dedupCount)
+	}
+
+	// Build a second set sharing the same physical files and verify
+	// countOwnedPhysicalDurability reports the exact deduplicated physical count.
+	other := makeSharedSegmentResourceSet(t, &owner, registry, files, func(fileIdx int, kind ResourceKind) uint64 {
+		baseBytes := uint64(1024 * (fileIdx + 1))
+		if fileIdx == numFiles-1 && kind == ResourceColumnAsset {
+			return baseBytes + 64
+		}
+		return baseBytes
+	}, 0)
+	defer func() {
+		if err := other.ReleaseWithError(); err != nil {
+			t.Fatalf("release other: %v", err)
+		}
+	}()
+	count, err := countOwnedPhysicalDurability(&owner, []*StableResourceSet{base, other})
+	if err != nil {
+		t.Fatalf("countOwnedPhysicalDurability: %v", err)
+	}
+	if want := numFiles * 2; count != want {
+		t.Fatalf("count=%d, want %d", count, want)
+	}
+}

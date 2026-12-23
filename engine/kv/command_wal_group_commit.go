@@ -26,7 +26,7 @@ const (
 	defaultPublicCommandWALGroupBulkPeerPerPeerDelay     = 10 * time.Millisecond
 	defaultPublicCommandWALGroupBulkPeerAdaptiveMaxDelay = 120 * time.Millisecond
 	defaultPublicCommandWALGroupBulkQueuedGraceDelay     = 2 * time.Millisecond
-	defaultPublicCommandWALGroupMaxCommits               = 64
+	defaultPublicCommandWALGroupMaxCommits               = 512
 	defaultPublicCommandWALGroupMaxBytes                 = 32 << 20
 )
 
@@ -1320,6 +1320,10 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 		returned = true
 		return
 	}
+	if cancelErr := batch.barrierTicket.CancelAccepted(); cancelErr != nil {
+		batch.err = errors.Join(batch.err, cancelErr)
+	}
+	batch.barrierTicket = rootpublication.AcceptedTicket{}
 	group.syncAndCompleteGroup(tdb, &batch, 0)
 	returned = true
 }
@@ -1362,10 +1366,6 @@ func (group *publicCommandWALGroupCommit) captureGroup(tdb *DB, batch *publicCom
 	if tdb.cached != nil && tdb.cached.COWMode() {
 		if batch.commits != 0 {
 			batch.target, batch.barrier, batch.err = tdb.backend.CapturePrivateCOWCommandWALPrefixInto(&group.capturedPrefix, tdb.txnOwner, &batch.barrierTicket)
-			if cancelErr := batch.barrierTicket.CancelAccepted(); cancelErr != nil {
-				batch.err = errors.Join(batch.err, cancelErr)
-			}
-			batch.barrierTicket = rootpublication.AcceptedTicket{}
 		} else {
 			batch.target, batch.barrier, batch.err = tdb.backend.CaptureCommandWALPrefixInto(&group.capturedPrefix, tdb.txnOwner)
 		}

@@ -360,16 +360,17 @@ var (
 	errDuplicateCodec   = errors.New("compresspolicy: codec descriptor already registered")
 )
 
-// Register adds or registers a custom CodecDescriptor into r.
-func (r *CodecRegistry) Register(desc CodecDescriptor) error {
+// Register adds or registers a custom CodecDescriptor into r, returning the
+// assigned CandidateID (with CodecSlot populated when auto-assigned).
+func (r *CodecRegistry) Register(desc CodecDescriptor) (CandidateID, error) {
 	if r == nil {
-		return errInvalidCodecDesc
+		return CandidateID{}, errInvalidCodecDesc
 	}
 	if desc.Name == "" {
-		return errInvalidCodecDesc
+		return CandidateID{}, errInvalidCodecDesc
 	}
 	if desc.ID.CodecSlot != 0 && int(desc.ID.CodecSlot) >= MaxRegisteredCodecs {
-		return errInvalidCodecDesc
+		return CandidateID{}, errInvalidCodecDesc
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -388,17 +389,17 @@ func (r *CodecRegistry) Register(desc CodecDescriptor) error {
 			}
 		}
 		if slot < 0 {
-			return errRegistryFull
+			return CandidateID{}, errRegistryFull
 		}
 		desc.ID.CodecSlot = uint16(slot)
 	} else if next.used[slot] {
-		return errDuplicateCodec
+		return CandidateID{}, errDuplicateCodec
 	}
 	next.descs[slot] = desc
 	next.used[slot] = true
 	next.count++
 	r.snap.Store(&next)
-	return nil
+	return desc.ID, nil
 }
 
 // Lookup returns the registered CodecDescriptor for id with zero allocations.
@@ -460,8 +461,9 @@ func (r *CodecRegistry) EligibleForStream(stream StreamClass, rawBytes int64, ca
 	return n
 }
 
-// RegisterCodecDescriptor registers desc in the global default CodecRegistry.
-func RegisterCodecDescriptor(desc CodecDescriptor) error {
+// RegisterCodecDescriptor registers desc in the global default CodecRegistry
+// and returns the assigned CandidateID.
+func RegisterCodecDescriptor(desc CodecDescriptor) (CandidateID, error) {
 	return defaultCodecRegistry.Register(desc)
 }
 

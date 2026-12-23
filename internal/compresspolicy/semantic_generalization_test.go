@@ -8,9 +8,8 @@ import (
 
 func TestCodecRegistry_SyntheticAutoSelectedAndGated(t *testing.T) {
 	reg := NewCodecRegistry()
-	magicID := CandidateID{Codec: valuelog.BlockCodec(200), CodecSlot: 40}
-	err := reg.Register(CodecDescriptor{
-		ID:                magicID,
+	magicID, err := reg.Register(CodecDescriptor{
+		ID:                CandidateID{Codec: valuelog.BlockCodec(200)},
 		Name:              "magic_fast_dense",
 		OrderRank:         40,
 		LegalStreams:      StreamMaskValueVLog | StreamMaskColumn,
@@ -30,6 +29,9 @@ func TestCodecRegistry_SyntheticAutoSelectedAndGated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register synthetic codec failed: %v", err)
 	}
+	if magicID.CodecSlot == 0 {
+		t.Fatalf("expected auto-assigned non-zero CodecSlot")
+	}
 
 	WithScopedCodecRegistry(reg, func() {
 		rawBytes := int64(128 << 10)
@@ -37,15 +39,7 @@ func TestCodecRegistry_SyntheticAutoSelectedAndGated(t *testing.T) {
 			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: rawBytes, StoredPayloadBytes: rawBytes, EncodeNs: 1000, DecodeNs: 1000, SampleCount: 4},
 			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, RawBytes: rawBytes, StoredPayloadBytes: int64(float64(rawBytes) * 0.31), EncodeNs: 300_000, DecodeNs: 115_000, SampleCount: 4},
 			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: rawBytes, StoredPayloadBytes: int64(float64(rawBytes) * 0.30), EncodeNs: 960_000, DecodeNs: 135_000, SampleCount: 4},
-			{ID: magicID},
-		}
-		cands[3] = CandidateObservation{
-			ID:                 magicID,
-			RawBytes:           rawBytes,
-			StoredPayloadBytes: int64(float64(rawBytes) * 0.24),
-			EncodeNs:           100_000,
-			DecodeNs:           32_000,
-			SampleCount:        4,
+			{ID: magicID, RawBytes: rawBytes, StoredPayloadBytes: int64(float64(rawBytes) * 0.24), EncodeNs: 100_000, DecodeNs: 32_000, SampleCount: 4},
 		}
 
 		// Auto-selected under BalanceBalancedPreferFast on legal stream.
@@ -220,6 +214,31 @@ func TestCalibrator_LiveEWMAFlipsOn3xSpeedShift_DeterministicIgnoresObservations
 	}
 	if resDet.Winner != fastestID {
 		t.Fatalf("deterministic priors winner = %s, want %s (must ignore observations)", resDet.Winner.Name(), fastestID.Name())
+	}
+
+	// Verify semantic monotonicity: if BalanceBalancedPreferFast chooses zstd_default
+	// at 3x speedup, BalanceBalanced must also choose zstd_default (never invert).
+	resBal, err := CompeteCandidates(
+		Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite, BalanceProfile: BalanceBalanced, Calibrator: liveCal, CalibrationMode: CalibrationLiveEWMA},
+		StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands,
+	)
+	if err != nil {
+		t.Fatalf("BalanceBalanced after 3x speedup error: %v", err)
+	}
+	if resBal.Winner != defaultID {
+		t.Fatalf("BalanceBalanced after 3x speedup winner = %s, want %s (must not invert vs BalanceBalancedPreferFast)", resBal.Winner.Name(), defaultID.Name())
+	}
+
+	// Verify WorkingSetMemoryWeight monotonicity across profiles.
+	wSpeed := BalanceObjectiveSpecForProfile(BalanceFastestPreferSpeed).WorkingSetMemoryWeight
+	wRead := BalanceObjectiveSpecForProfile(BalanceReadLatency).WorkingSetMemoryWeight
+	wPrefFast := BalanceObjectiveSpecForProfile(BalanceBalancedPreferFast).WorkingSetMemoryWeight
+	wBal := BalanceObjectiveSpecForProfile(BalanceBalanced).WorkingSetMemoryWeight
+	wReadHeavy := BalanceObjectiveSpecForProfile(BalanceReadHeavyFullSection).WorkingSetMemoryWeight
+	wDense := BalanceObjectiveSpecForProfile(BalanceBestCompressionBoundedSlow).WorkingSetMemoryWeight
+	if !(wSpeed >= wRead && wRead >= wPrefFast && wPrefFast >= wBal && wBal >= wReadHeavy && wReadHeavy >= wDense) {
+		t.Fatalf("WorkingSetMemoryWeight not monotonic: speed=%v read=%v pref_fast=%v bal=%v read_heavy=%v dense=%v",
+			wSpeed, wRead, wPrefFast, wBal, wReadHeavy, wDense)
 	}
 }
 

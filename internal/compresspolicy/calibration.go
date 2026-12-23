@@ -128,10 +128,16 @@ func updateEWMA(dst *atomic.Uint64, sample float64) {
 	}
 }
 
-// ObserveEncode records one encode timing sample for id.
+// ObserveEncode records one encode timing sample for id using the active registry.
 // Samples smaller than CalibratorMinSampleBytes or with non-positive elapsedNs
 // are ignored. When c is in CalibrationDeterministicPriors mode, this is a no-op.
 func (c *Calibrator) ObserveEncode(id CandidateID, rawBytes int64, elapsedNs int64) {
+	c.ObserveEncodeWithRegistry(nil, id, rawBytes, elapsedNs)
+}
+
+// ObserveEncodeWithRegistry records one encode timing sample for id using reg
+// (or the active registry when reg is nil).
+func (c *Calibrator) ObserveEncodeWithRegistry(reg *CodecRegistry, id CandidateID, rawBytes int64, elapsedNs int64) {
 	if c == nil || c.Mode() == CalibrationDeterministicPriors {
 		return
 	}
@@ -139,7 +145,7 @@ func (c *Calibrator) ObserveEncode(id CandidateID, rawBytes int64, elapsedNs int
 	if !ok {
 		return
 	}
-	slot, ok := currentCodecRegistry(nil).SlotFor(id)
+	slot, ok := currentCodecRegistry(reg).SlotFor(id)
 	if !ok {
 		return
 	}
@@ -147,10 +153,16 @@ func (c *Calibrator) ObserveEncode(id CandidateID, rawBytes int64, elapsedNs int
 	updateEWMA(&c.ewma[slot][bucket].encodeBits, sample)
 }
 
-// ObserveDecode records one decode timing sample for id.
+// ObserveDecode records one decode timing sample for id using the active registry.
 // Samples smaller than CalibratorMinSampleBytes or with non-positive elapsedNs
 // are ignored. When c is in CalibrationDeterministicPriors mode, this is a no-op.
 func (c *Calibrator) ObserveDecode(id CandidateID, rawBytes int64, elapsedNs int64) {
+	c.ObserveDecodeWithRegistry(nil, id, rawBytes, elapsedNs)
+}
+
+// ObserveDecodeWithRegistry records one decode timing sample for id using reg
+// (or the active registry when reg is nil).
+func (c *Calibrator) ObserveDecodeWithRegistry(reg *CodecRegistry, id CandidateID, rawBytes int64, elapsedNs int64) {
 	if c == nil || c.Mode() == CalibrationDeterministicPriors {
 		return
 	}
@@ -158,7 +170,7 @@ func (c *Calibrator) ObserveDecode(id CandidateID, rawBytes int64, elapsedNs int
 	if !ok {
 		return
 	}
-	slot, ok := currentCodecRegistry(nil).SlotFor(id)
+	slot, ok := currentCodecRegistry(reg).SlotFor(id)
 	if !ok {
 		return
 	}

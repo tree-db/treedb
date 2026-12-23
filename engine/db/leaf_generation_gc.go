@@ -660,7 +660,7 @@ func (db *DB) leafGenerationGCDryRunFromScan(basis leafGenerationGCScanBasis, li
 		db.writeMu.Unlock()
 		return stats, true, nil
 	}
-	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	currentLeafLogRawFileIDs, currentInventoryComplete, err := db.currentLeafPageLogRawFileIDSetWithCompleteness()
 	if err != nil {
 		runLeafGenerationGCExclusivePhaseHook(false)
 		db.writeMu.Unlock()
@@ -679,7 +679,7 @@ func (db *DB) leafGenerationGCDryRunFromScan(basis leafGenerationGCScanBasis, li
 	runLeafGenerationGCExclusivePhaseHook(false)
 	db.writeMu.Unlock()
 
-	decision := db.buildLeafGenerationGCDecision(manifest, filePaths, currentLeafLogRawFileIDs, liveGenerations, recoverableGenerations, basis.commitSeq, true)
+	decision := db.buildLeafGenerationGCDecision(manifest, filePaths, currentLeafLogRawFileIDs, currentInventoryComplete, liveGenerations, recoverableGenerations, basis.commitSeq, true)
 	return decision.stats, false, nil
 }
 
@@ -702,7 +702,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 	if !ok {
 		return outcome, ErrRecoverableRootSetStale
 	}
-	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	currentLeafLogRawFileIDs, currentInventoryComplete, err := db.currentLeafPageLogRawFileIDSetWithCompleteness()
 	if err != nil {
 		return outcome, err
 	}
@@ -710,7 +710,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		return outcome, err
 	}
 	filePaths := db.leafGenerationFilePaths(manifest)
-	decision := db.buildLeafGenerationGCDecision(manifest, filePaths, currentLeafLogRawFileIDs, liveGenerations, recoverableGenerations, basis.commitSeq, false)
+	decision := db.buildLeafGenerationGCDecision(manifest, filePaths, currentLeafLogRawFileIDs, currentInventoryComplete, liveGenerations, recoverableGenerations, basis.commitSeq, false)
 	outcome.stats = decision.stats
 	outcome.retiringRecoverableOnly = decision.retiringRecoverableOnly
 	recoverableRoots.Release()
@@ -911,7 +911,7 @@ func (db *DB) collectRecoverableLeafGenerationIDs(ctx context.Context, roots *Re
 	return roots.leafGenerationIDsForFiles(scan.leafFileIDs, current)
 }
 
-func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, filePaths map[uint32]string, currentLeafLogRawFileIDs map[uint32]struct{}, liveGenerations, recoverableGenerations map[uint64]struct{}, currentCommitSeq uint64, dryRun bool) leafGenerationGCDecision {
+func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, filePaths map[uint32]string, currentLeafLogRawFileIDs map[uint32]struct{}, currentInventoryComplete bool, liveGenerations, recoverableGenerations map[uint64]struct{}, currentCommitSeq uint64, dryRun bool) leafGenerationGCDecision {
 	decision := leafGenerationGCDecision{zombieFileIDs: make(map[uint32]struct{})}
 	activeFileRefs := leafGenerationActiveFileRefCounts(manifest)
 	for i := range manifest.Generations {
@@ -934,7 +934,11 @@ func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, fi
 		if gen.State == leafGenerationStateDeleted {
 			// Zombie state is in-memory only. After a reopen, deleted manifest records
 			// whose files are still present must be marked zombie again so deletion is
-			// retried, unless another active generation has legitimately reused the ID.
+			// retried, unless another active generation has legitimately reused the ID
+			// or the installed leaf-page log cannot prove it holds no open writer.
+			if !currentInventoryComplete {
+				continue
+			}
 			seenFiles := make(map[uint32]struct{}, len(gen.FileIDs))
 			for _, fileID := range gen.FileIDs {
 				if fileID == 0 {
@@ -984,10 +988,10 @@ func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, fi
 		// so a later pass can reclaim it after every durable fallback advances.
 		if _, ok := recoverableGenerations[gen.GenerationID]; ok {
 			decision.stats.GenerationsRetiring++
-			if db.leafGenerationPins.count(gen.GenerationID) == 0 {
+			if currentInventoryComplete && db.leafGenerationPins.count(gen.GenerationID) == 0 {
 				decision.retiringRecoverableOnly = true
 			}
-			if gen.State != leafGenerationStateRetiring {
+			if currentInventoryComplete && gen.State != leafGenerationStateRetiring {
 				gen.State = leafGenerationStateRetiring
 				if currentCommitSeq > gen.RetiredCommitSeq {
 					gen.RetiredCommitSeq = currentCommitSeq
@@ -998,12 +1002,25 @@ func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, fi
 		}
 		if db.leafGenerationPins.count(gen.GenerationID) > 0 {
 			decision.stats.GenerationsRetiring++
-			if gen.State != leafGenerationStateRetiring {
+			if currentInventoryComplete && gen.State != leafGenerationStateRetiring {
 				gen.State = leafGenerationStateRetiring
 				if currentCommitSeq > gen.RetiredCommitSeq {
 					gen.RetiredCommitSeq = currentCommitSeq
 				}
 				decision.intermediateChanged = true
+			}
+			continue
+		}
+		// When the installed leaf-page log cannot report a complete current-segment
+		// inventory (for example, a legacy CurrentValueLogSegment-only reporter, a
+		// non-reporting log, or a lane group containing a non-reporting lane), an
+		// unreported writer may still append to this generation. Defer deletion and
+		// preserve its current state rather than unlinking an open segment.
+		if !currentInventoryComplete {
+			if gen.State == leafGenerationStateRetiring {
+				decision.stats.GenerationsRetiring++
+			} else {
+				decision.stats.GenerationsLive++
 			}
 			continue
 		}
@@ -1079,6 +1096,18 @@ func leafGenerationFileIDsEqualForGC(a, b []uint32) bool {
 		}
 	}
 	return true
+}
+
+func (db *DB) currentLeafPageLogRawFileIDSetWithCompleteness() (map[uint32]struct{}, bool, error) {
+	if db == nil || db.leafPageLog == nil {
+		return nil, true, nil
+	}
+	complete := leafPageLogReportsCurrentSegments(db.leafPageLog)
+	current, err := db.currentLeafPageLogRawFileIDSet()
+	if err != nil {
+		return nil, false, err
+	}
+	return current, complete, nil
 }
 
 func (db *DB) currentLeafPageLogRawFileIDSet() (map[uint32]struct{}, error) {

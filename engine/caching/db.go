@@ -632,6 +632,7 @@ func compactCallerFunc(fn string) string {
 
 func callerSampleSnapshots(statsMap *sync.Map, limit int) []batchSetCallerSampleSnapshot {
 	snaps := make([]batchSetCallerSampleSnapshot, 0, 16)
+	//dst:ok callerSampleSnapshots collects pure stats snapshots and total-order sorts snaps by (bytes desc, calls desc, frame asc) below.
 	statsMap.Range(func(key, value any) bool {
 		frame, _ := key.(string)
 		stats, _ := value.(*batchSetCallerSampleStats)

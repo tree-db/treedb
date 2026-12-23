@@ -883,3 +883,240 @@ func TestNonCOWLeafMaintenance_EmergencyDebtUsesSealedCount(t *testing.T) {
 		t.Fatalf("countCalls=%d debtCalls=%d want 1/0", countCalls, debtCalls)
 	}
 }
+
+func TestNonCOWLeafMaintenance_BroadcastsDeferredVectorBuildWaiterOnRelease(t *testing.T) {
+	runCase := func(t *testing.T, runGC bool) {
+		t.Helper()
+		db, stub := openNonCOWLeafMaintTestDB(t, false)
+		t.Setenv(envDisableVlogGenerationLoop, "0")
+		if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+			t.Fatal(err)
+		}
+		forceVlogMaintenanceIdle(db)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		hook := func() {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		stub.mu.Lock()
+		stub.onGC = hook
+		if runGC {
+			stub.packErr = nil
+			stub.packResp = backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}
+		}
+		stub.mu.Unlock()
+
+		doneMaint := make(chan struct{})
+		go func() {
+			defer close(doneMaint)
+			db.maybeRunPeriodicNonCOWLeafMaintenance(time.Now(), runGC)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("maintenance callback did not start")
+		}
+
+		beginDone := make(chan bool, 1)
+		go func() {
+			beginDone <- db.BeginDeferredVectorBuildMaintenance()
+		}()
+		// Give BeginDeferredVectorBuildMaintenance time to park on checkpointCond.
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+
+		select {
+		case ok := <-beginDone:
+			if !ok {
+				t.Fatal("BeginDeferredVectorBuildMaintenance returned false")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("BeginDeferredVectorBuildMaintenance hung waiting for scheduler release broadcast")
+		}
+		<-doneMaint
+		db.EndDeferredVectorBuildMaintenance(false)
+	}
+	t.Run("pack_path", func(t *testing.T) { runCase(t, false) })
+	t.Run("gc_path", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestNonCOWLeafMaintenance_LegacyPackExcludedOnPeriodicTick(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, true)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	forceVlogMaintenanceIdle(db)
+
+	attempted, ran, err := db.maybeRunLeafGenerationPackMaintenance(false, true, leafGenerationPackMaintenanceAdmission{allowed: true}, vlogGenerationMaintenanceOptions{periodic: true})
+	if err != nil || attempted || ran {
+		t.Fatalf("legacy packer bypassed non-COW guard on periodic tick: attempted=%v ran=%v err=%v", attempted, ran, err)
+	}
+	stub.mu.Lock()
+	calls := stub.packCalls
+	stub.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("legacy packer invoked backend on eligible non-COW store: packCalls=%d", calls)
+	}
+}
+
+func TestNonCOWLeafMaintenance_SteadyPhaseArmingAllowsNonGCRewriteOnly(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+	// Make non-COW leaf maintenance yield so we test the fallthrough gate cleanly.
+	now := time.Now()
+	st.packBackoffUntilNS.Store(now.Add(2 * time.Minute).UnixNano())
+	st.gcBackoffUntilNS.Store(now.Add(2 * time.Minute).UnixNano())
+
+	if db.vlogGenerationWALOnSteadyArmed.Load() {
+		t.Fatal("expected vlogGenerationWALOnSteadyArmed=false on default leaf-only arming")
+	}
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); ran {
+		t.Fatal("expected WAL-on non-COW store not to fall through before explicit steady arming")
+	}
+
+	// Simulate an explicit transition back to steady phase (from Restore -> Steady).
+	db.SetMaintenancePhase(MaintenancePhaseRestore)
+	db.SetMaintenancePhase(MaintenancePhaseSteady)
+	if !db.vlogGenerationWALOnSteadyArmed.Load() {
+		t.Fatal("expected explicit steady transition to set vlogGenerationWALOnSteadyArmed=true")
+	}
+	// Non-GC tick may now proceed to ordinary value-log maintenance, while runGC=true stays blocked.
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(true); ran {
+		t.Fatal("expected WAL-on periodic GC tick to remain blocked after explicit steady arming")
+	}
+	if ran := db.maybeRunPeriodicVlogGenerationMaintenance(false); !ran {
+		t.Fatal("expected non-GC tick to fall through to ordinary rewrite maintenance after explicit steady arming")
+	}
+	stub.mu.Lock()
+	packCalls, gcCalls := stub.packCalls, stub.gcCalls
+	stub.mu.Unlock()
+	if packCalls != 0 || gcCalls != 0 {
+		t.Fatalf("fallthrough bypassed non-COW leaf backoff: packCalls=%d gcCalls=%d", packCalls, gcCalls)
+	}
+}
+
+func TestNonCOWLeafMaintenance_CopyBudgetRecoversAfterSelectionSkip(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	// Debt-mode timeout shrinks timeoutShift and records timeoutShiftUpdatedNS.
+	st.timeoutShift.Store(nonCOWLeafPackMaxTimeoutShift - 1)
+	stub.mu.Lock()
+	stub.packErr = context.DeadlineExceeded
+	stub.gcErr = nil
+	stub.mu.Unlock()
+	if attempted, _ := db.runNonCOWLeafPackSliceLocked(time.Now(), st); !attempted {
+		t.Fatal("expected timeout slice to run")
+	}
+	if got := st.timeoutShift.Load(); got != nonCOWLeafPackMaxTimeoutShift {
+		t.Fatalf("timeoutShift=%d want %d after timeout", got, nonCOWLeafPackMaxTimeoutShift)
+	}
+	if st.timeoutShiftUpdatedNS.Load() == 0 {
+		t.Fatal("expected timeoutShiftUpdatedNS stamped on timeout shrink")
+	}
+
+	// Selection skip within cooldown keeps the reduced cap.
+	stub.mu.Lock()
+	stub.packErr = nil
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{Ran: false, SkipReason: "selection:no candidate fits max bytes"}
+	stub.mu.Unlock()
+	st.packBackoffUntilNS.Store(0)
+	st.lastPackAttemptNS.Store(0)
+	st.gcSoftCooldownUntilNS.Store(time.Now().Add(time.Minute).UnixNano())
+	if attempted, _ := db.runNonCOWLeafPackSliceLocked(time.Now(), st); !attempted {
+		t.Fatal("expected selection-skip slice to run")
+	}
+	if got := st.timeoutShift.Load(); got != nonCOWLeafPackMaxTimeoutShift {
+		t.Fatalf("expected timeoutShift unchanged during recovery cooldown, got %d", got)
+	}
+
+	// After recovery cooldown expires, selection skip steps timeoutShift down and enables fast retry.
+	st.timeoutShiftUpdatedNS.Store(time.Now().Add(-(nonCOWLeafBackoffMax + time.Second)).UnixNano())
+	st.lastPackAttemptNS.Store(0)
+	if attempted, _ := db.runNonCOWLeafPackSliceLocked(time.Now(), st); !attempted {
+		t.Fatal("expected post-cooldown selection-skip slice to run")
+	}
+	if got := st.timeoutShift.Load(); got != nonCOWLeafPackMaxTimeoutShift-1 {
+		t.Fatalf("expected timeoutShift stepped down to %d after cooldown, got %d", nonCOWLeafPackMaxTimeoutShift-1, got)
+	}
+	if !st.lastPackFastRetry.Load() {
+		t.Fatal("expected lastPackFastRetry=true to probe recovered budget promptly")
+	}
+
+	// A fresh timeout shrinks timeoutShift right back up.
+	stub.mu.Lock()
+	stub.packErr = context.DeadlineExceeded
+	stub.mu.Unlock()
+	st.lastPackAttemptNS.Store(0)
+	if attempted, _ := db.runNonCOWLeafPackSliceLocked(time.Now(), st); !attempted {
+		t.Fatal("expected fresh-timeout slice to run")
+	}
+	if got := st.timeoutShift.Load(); got != nonCOWLeafPackMaxTimeoutShift {
+		t.Fatalf("expected timeoutShift shrunk back to %d on fresh timeout, got %d", nonCOWLeafPackMaxTimeoutShift, got)
+	}
+}
+
+func TestNonCOWLeafMaintenance_ProcessGateBoundsConcurrency(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+
+	// Hold the process-wide gate simulating another repository's active pass.
+	if !tryAcquireNonCOWLeafMaintenanceGate() {
+		t.Fatal("expected process gate initially available")
+	}
+	gateHeld := true
+	defer func() {
+		if gateHeld {
+			releaseNonCOWLeafMaintenanceGate()
+		}
+	}()
+
+	now := time.Now()
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); ran {
+		t.Fatal("expected pack path to yield when process gate is busy")
+	}
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, true); ran {
+		t.Fatal("expected GC path to yield when process gate is busy")
+	}
+	if db.vlogGenerationMaintenanceActive.Load() {
+		t.Fatal("vlogGenerationMaintenanceActive must be released when yielding to process gate")
+	}
+	if st.lastPackAttemptNS.Load() != 0 || st.lastGCAttemptNS.Load() != 0 {
+		t.Fatalf("gate skip must not stamp attempt cooldowns: pack=%d gc=%d", st.lastPackAttemptNS.Load(), st.lastGCAttemptNS.Load())
+	}
+	stub.mu.Lock()
+	packCalls, gcCalls := stub.packCalls, stub.gcCalls
+	stub.mu.Unlock()
+	if packCalls != 0 || gcCalls != 0 {
+		t.Fatalf("backend invoked while process gate was busy: pack=%d gc=%d", packCalls, gcCalls)
+	}
+
+	// Once released, the very next tick proceeds immediately (no starvation/cooldown).
+	releaseNonCOWLeafMaintenanceGate()
+	gateHeld = false
+	if ran := db.maybeRunPeriodicNonCOWLeafMaintenance(now, false); !ran {
+		t.Fatal("expected pack+GC pass to proceed immediately after process gate release")
+	}
+	stub.mu.Lock()
+	packCalls, gcCalls = stub.packCalls, stub.gcCalls
+	stub.mu.Unlock()
+	if packCalls != 1 || gcCalls != 1 {
+		t.Fatalf("after gate release pack=%d gc=%d want 1/1", packCalls, gcCalls)
+	}
+}

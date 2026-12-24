@@ -2160,6 +2160,8 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			sourceIndex         *indexGen
 			sourceIndexID       uint64
 			sourceIndexIdentity rootpublication.StableIdentity
+			sourceUserRoot      uint64
+			sourceSystemRoot    uint64
 			sourceExact         bool
 		)
 		if recoverableRoots != nil {
@@ -2180,8 +2182,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}
 			sourceResources, sourceIndexID, sourceIndexIdentity, sourceExact = recoverableRoots.resourcesForRootExact(visibleRoot)
 			sourceIndex = recoverableRoots.idx
+			sourceUserRoot = visibleRoot.UserRootPageID
+			sourceSystemRoot = visibleRoot.SystemRootPageID
 		} else {
 			sourceResources = db.durableRoot.slotResources[db.durableRoot.slot]
+			sourceUserRoot = baseMeta.UserRootPageID
+			sourceSystemRoot = baseMeta.SystemRootPageID
 		}
 		durableCaptureStarted := time.Now()
 		currentPrimaryOverlayFlattened := false
@@ -2195,7 +2201,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 		}
 		durableResources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
-			ctx, sourceResources, sourceExact, true, projectionBlockedReason, sourceIndex, sourceIndexID, sourceIndexIdentity, newPager, nextMeta,
+			ctx, sourceResources, sourceExact, true, projectionBlockedReason, sourceIndex, sourceIndexID, sourceIndexIdentity, sourceUserRoot, sourceSystemRoot, newPager, nextMeta,
 		)
 		runStats.DurableResourceCaptureDuration += time.Since(durableCaptureStarted)
 		if err != nil {
@@ -2904,7 +2910,7 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 		projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 	}
 	resources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
-		ctx, sourceResources, sourceExact, false, projectionBlockedReason, snapshot.idx, sourceIndexID, sourceIndexIdentity, newPager, meta,
+		ctx, sourceResources, sourceExact, false, projectionBlockedReason, snapshot.idx, sourceIndexID, sourceIndexIdentity, root.UserRootPageID, root.SystemRootPageID, newPager, meta,
 	)
 	if err == nil {
 		err = ctx.Err()

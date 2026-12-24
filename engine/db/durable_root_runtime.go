@@ -2188,6 +2188,8 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 	sourceIndex *indexGen,
 	sourceIndexID uint64,
 	sourceIndexIdentity rootpublication.StableIdentity,
+	sourceUserRoot uint64,
+	sourceSystemRoot uint64,
 	rebuiltPager *pager.Pager,
 	meta page.MetaPageBody,
 ) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
@@ -2272,7 +2274,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 				break
 			}
 			if rebuiltDurableSourcePolicySupportedV1(diagnostics.Physical()) {
-				resources, preflight, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx, rebuiltPager, meta, source, sourceIndex, projectCurrentPacked)
+				resources, preflight, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx, rebuiltPager, meta, source, sourceIndex, sourceUserRoot, sourceSystemRoot, projectCurrentPacked)
 				if !errors.Is(err, errOuterLeafFastCaptureFallbackNeeded) {
 					exactWork.ProjectionFallbackReason = projectionBlockedReason
 					return resources, exactWork, err
@@ -2305,7 +2307,7 @@ var errOuterLeafFastCaptureFallbackNeeded = errors.New("treedb: outer-leaf fast 
 // leaf_vlog) directly from rebuiltPager's internal pages. Because online vacuum
 // preserves every logical KV entry and ValuePtr unchanged, this produces the
 // exact same durable resource closure without decompressing leaf_vlog payloads.
-func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, sourceIndex *indexGen, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, preflight *rebuiltOuterLeafPreflightV1, outputWork rebuiltDurableResourceWorkV1, retErr error) {
+func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, sourceIndex *indexGen, sourceUserRoot, sourceSystemRoot uint64, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, preflight *rebuiltOuterLeafPreflightV1, outputWork rebuiltDurableResourceWorkV1, retErr error) {
 	defer db.finishResourceCapture(&output, &retErr)
 	var work rebuiltDurableResourceWorkV1
 	diagnostics, captureErr := source.AcquirePhysicalDiagnostics()
@@ -2370,6 +2372,53 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 		}
 	}
 
+	// Lazily inspect sourceIndex's internal pages (zero leaf_vlog reads or
+	// zstd decompression) when preservedValuePtrRefs is unavailable (for
+	// example, when rebuilding an older recoverable root with
+	// projectCurrentPacked=false or when the segment ledger is cold). Because
+	// source is an authoritative exact closure of (sourceIndex, sourceUserRoot,
+	// sourceSystemRoot) and online vacuum preserves every ValuePtr unchanged on
+	// this path, any ResourceValueLog file absent from sourceOuterRefs must have
+	// been referenced by at least one ValuePtr in the source root and therefore
+	// still has a surviving ValuePtr in the rebuilt index.
+	var (
+		sourceOuterRefsLoaded bool
+		sourceOuterRefs       map[uint32]struct{}
+	)
+	ensureSourceOuterRefs := func() (map[uint32]struct{}, error) {
+		if sourceOuterRefsLoaded {
+			return sourceOuterRefs, nil
+		}
+		sourceOuterRefsLoaded = true
+		if sourceIndex == nil || sourceIndex.pager == nil ||
+			sourceUserRoot < 2 || sourceSystemRoot < 2 ||
+			primaryarena.IsPage(sourceUserRoot) || primaryarena.IsPage(sourceSystemRoot) {
+			return nil, nil
+		}
+		srcSet := db.valueLogManager.CurrentSetNoRefresh()
+		srcState := DBState{
+			RootPageID:                 sourceUserRoot,
+			SystemRootPageID:           sourceSystemRoot,
+			ValueLogSet:                srcSet,
+			LeafGenerations:            leafGenerations,
+			LeafGenerationStateVersion: leafGenerationStateVersion,
+		}
+		srcSnap := &Snapshot{
+			snapshotBody: &snapshotBody{
+				db: db, idx: &indexGen{pager: sourceIndex.pager}, state: &srcState,
+				vlogManager: db.valueLogManager, vlogPinned: true, reader: newValueReader(srcSet),
+				registryShardHint: snapshotShardHintUnset,
+			},
+		}
+		srcPreflight, srcErr := db.scanCandidateOuterLeafReferencesOnlyV1(ctx, srcSnap)
+		srcCloseErr := srcSnap.Close()
+		if srcErr != nil || srcCloseErr != nil {
+			return nil, joinNonNilErrors(srcErr, srcCloseErr)
+		}
+		sourceOuterRefs = srcPreflight.outerRefs
+		return sourceOuterRefs, nil
+	}
+
 	exactPackedFileIDs := make(map[uint32]rootpublication.StableIdentity)
 	exactPackedIdentities := make(map[rootpublication.StableIdentity]struct{})
 	var reachablePacks []rootpublication.StableIdentity
@@ -2386,10 +2435,19 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 			_, inOuter := outerRefs[fileID]
 			_, inValuePtrs := preservedValuePtrRefs[fileID]
 			if !inOuter && !inValuePtrs {
-				// Cannot prove this non-reserved file has a surviving ValuePtr
-				// or rebuilt LeafLogPtr (it may be an obsolete shared-lane leaf
-				// segment); fall back to exact ValuePtr scan reusing preflight.
-				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
+				srcOuter, srcErr := ensureSourceOuterRefs()
+				if srcErr != nil {
+					return nil, nil, work, srcErr
+				}
+				if srcOuter == nil {
+					return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
+				}
+				if _, inSourceOuter := srcOuter[fileID]; inSourceOuter {
+					// fileID was referenced as a shared-lane outer-leaf segment
+					// in the source root and is absent from rebuilt outerRefs;
+					// fall back to exact ValuePtr scan reusing preflight.
+					return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
+				}
 			}
 			inheritedValueLogCount++
 			if !inOuter {
@@ -2406,10 +2464,18 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
-			if _, ok := outerRefs[uint32(generation)]; !ok {
+			fileID := uint32(generation)
+			if _, ok := outerRefs[fileID]; !ok {
+				if preservedValuePtrRefs != nil {
+					if _, inValuePtrs := preservedValuePtrRefs[fileID]; !inValuePtrs {
+						// Proved absent from both rebuilt LeafLogPtrs and
+						// preserved ValuePtrs; safe to drop from closure.
+						continue
+					}
+				}
 				// Inherited reserved-lane file is absent from rebuilt LeafLogPtrs;
-				// it may still be referenced via a ValuePtr, so fall back to the
-				// full candidate scan reusing preflight.
+				// without ValuePtr proof it may still be referenced via a ValuePtr,
+				// so fall back to the full candidate scan reusing preflight.
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
 			continue
@@ -2440,6 +2506,11 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 		if _, reachable := outerRefs[fileID]; reachable {
 			reachablePacks = append(reachablePacks, descriptor.Identity())
 		} else if projectCurrentPacked {
+			if preservedValuePtrRefs != nil {
+				if _, inValuePtrs := preservedValuePtrRefs[fileID]; !inValuePtrs {
+					continue
+				}
+			}
 			// Inherited packed file is absent from rebuilt LeafLogPtrs; it may
 			// still be referenced via an unchanged ValuePtr, so fall back to
 			// exact ValuePtr scan reusing preflight before dropping it.

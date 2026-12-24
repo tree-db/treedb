@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1265,7 +1266,7 @@ func TestCaptureRebuiltIndexOuterLeafFastPath_CounterParityWithOverlappingShared
 	meta := d.meta
 	d.mu.RUnlock()
 
-	fastRes, _, fastWork, err := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(context.Background(), idx.pager, meta, source, idx, true)
+	fastRes, _, fastWork, err := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(context.Background(), idx.pager, meta, source, idx, meta.UserRootPageID, meta.SystemRootPageID, true)
 	if err != nil {
 		t.Fatalf("captureRebuiltIndexOuterLeafResourcesOnlyV1: %v", err)
 	}
@@ -1350,5 +1351,199 @@ func TestVacuumIndexOnline_BaseOnlyPrimaryRootPreservesProjectionAndLedgers(t *t
 		if !stillValid {
 			t.Fatal("expected valueLogSegmentLedger preserved across base-only PRIMARY vacuum")
 		}
+	}
+}
+
+func TestCaptureRebuiltIndexOuterLeafFastPath_OlderRecoverableRootProvesValueLogWithoutLedger(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	rawLeafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{MaxSegmentBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog: %v", err)
+	}
+	defer func() { _ = rawLeafLog.Close() }()
+	d.SetLeafPageLog(rawLeafLog)
+
+	valPtr1 := appendPointersInNewSegment(t, dir, 0, 1, 30_000, 1, func(int) []byte {
+		return []byte("older-root-vlog-value-1")
+	})[0]
+	valPtr2 := appendPointersInNewSegment(t, dir, 0, 2, 30_100, 1, func(int) []byte {
+		return []byte("older-root-vlog-value-2")
+	})[0]
+	appendPointersInNewSegment(t, dir, 0, 3, 30_200, 1, func(int) []byte {
+		return []byte("older-root-vlog-active")
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	b1 := d.NewBatch().(*Batch)
+	if err := b1.SetPointer([]byte("k-val-1"), valPtr1); err != nil {
+		_ = b1.Close()
+		t.Fatalf("SetPointer k-val-1: %v", err)
+	}
+	if err := b1.WriteSync(); err != nil {
+		_ = b1.Close()
+		t.Fatalf("WriteSync b1: %v", err)
+	}
+	_ = b1.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+
+	// Second commit so the two durable root slots hold distinct commits.
+	b2 := d.NewBatch().(*Batch)
+	if err := b2.SetPointer([]byte("k-val-2"), valPtr2); err != nil {
+		_ = b2.Close()
+		t.Fatalf("SetPointer k-val-2: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("WriteSync b2: %v", err)
+	}
+	_ = b2.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+
+	// Invalidate segment ledger so preservedValuePtrRefs is guaranteed nil,
+	// matching projectCurrentPacked=false (rebuildRecoverableRootWithSharedV1).
+	if l := d.existingValueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+
+	idx := d.idx.Load()
+	d.durablePublishMu.Lock()
+	source := d.durableRoot.slotResources[d.durableRoot.slot]
+	d.durablePublishMu.Unlock()
+	d.mu.RLock()
+	meta := d.meta
+	d.mu.RUnlock()
+
+	var fullScanCalls atomic.Int64
+	d.testScanCandidateExternalReferencesHook = func() {
+		fullScanCalls.Add(1)
+	}
+	t.Cleanup(func() { d.testScanCandidateExternalReferencesHook = nil })
+
+	// Direct fast-path check with projectCurrentPacked=false (older recoverable root).
+	fastRes, _, fastWork, err := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(
+		context.Background(), idx.pager, meta, source, idx, meta.UserRootPageID, meta.SystemRootPageID, false,
+	)
+	if err != nil {
+		t.Fatalf("captureRebuiltIndexOuterLeafResourcesOnlyV1(projectCurrentPacked=false): %v", err)
+	}
+	defer func() { _ = d.releaseCapturedRootResources(fastRes) }()
+	if got := fullScanCalls.Load(); got != 0 {
+		t.Fatalf("fast capture unexpectedly triggered full candidate scan: calls=%d", got)
+	}
+
+	fullRes, fullWork, err := d.captureRebuiltIndexDurableResourcesWithWorkV1(idx.pager, meta, source)
+	if err != nil {
+		t.Fatalf("captureRebuiltIndexDurableResourcesWithWorkV1: %v", err)
+	}
+	defer func() { _ = d.releaseCapturedRootResources(fullRes) }()
+	if fastWork.UniqueScannedExternalSegments != fullWork.UniqueScannedExternalSegments {
+		t.Fatalf("UniqueScannedExternalSegments mismatch: fast=%d full=%d", fastWork.UniqueScannedExternalSegments, fullWork.UniqueScannedExternalSegments)
+	}
+	if fastWork.ReusedNonValueLogDescriptors != fullWork.ReusedNonValueLogDescriptors {
+		t.Fatalf("ReusedNonValueLogDescriptors mismatch: fast=%d full=%d", fastWork.ReusedNonValueLogDescriptors, fullWork.ReusedNonValueLogDescriptors)
+	}
+
+	// Verify that a full online vacuum with distinct recoverable slots does not
+	// fall back to full leaf_vlog decompression even with a cold segment ledger.
+	fullScanCalls.Store(0)
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	if got := fullScanCalls.Load(); got != 0 {
+		t.Fatalf("VacuumIndexOnlineWithStats triggered full candidate scan: calls=%d want 0", got)
+	}
+}
+
+func TestCaptureRebuiltIndexOuterLeafFastPath_DroppedSharedLaneLeafSegmentFallsBack(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	// Shared-lane (lane 0) outer-leaf log so the leaf file is classified as
+	// ResourceValueLog in source and appears in sourceOuterRefs.
+	sharedLeafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 10, 64<<20)
+	defer func() { _ = sharedLeafLog.Close() }()
+	d.SetLeafPageLog(sharedLeafLog)
+
+	b := d.NewBatch().(*Batch)
+	if err := b.Set([]byte("k-shared"), bytes.Repeat([]byte("s"), 64)); err != nil {
+		_ = b.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Capture source root (references sharedLeafLog on lane 0), then replace
+	// with a reserved-lane leaf log and write a new root whose rebuilt
+	// outerRefs no longer reference sharedLeafLog.
+	idx := d.idx.Load()
+	d.durablePublishMu.Lock()
+	source := d.durableRoot.slotResources[d.durableRoot.slot]
+	d.durablePublishMu.Unlock()
+	d.mu.RLock()
+	sourceMeta := d.meta
+	d.mu.RUnlock()
+
+	reservedLeafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{MaxSegmentBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog: %v", err)
+	}
+	defer func() { _ = reservedLeafLog.Close() }()
+	d.SetLeafPageLog(reservedLeafLog)
+
+	b2 := d.NewBatch().(*Batch)
+	if err := b2.Set([]byte("k-shared"), bytes.Repeat([]byte("t"), 64)); err != nil {
+		_ = b2.Close()
+		t.Fatalf("Set overwrite: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("WriteSync overwrite: %v", err)
+	}
+	_ = b2.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	d.mu.RLock()
+	rebuiltMeta := d.meta
+	d.mu.RUnlock()
+
+	// Passing source (referencing lane-0 sharedLeafLog) with rebuiltMeta
+	// (referencing only reservedLeafLog) and projectCurrentPacked=false must
+	// detect that the dropped ResourceValueLog was in sourceOuterRefs and fall
+	// back safely to errOuterLeafFastCaptureFallbackNeeded.
+	_, _, _, fastErr := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(
+		context.Background(), idx.pager, rebuiltMeta, source, idx, sourceMeta.UserRootPageID, sourceMeta.SystemRootPageID, false,
+	)
+	if !errors.Is(fastErr, errOuterLeafFastCaptureFallbackNeeded) {
+		t.Fatalf("expected errOuterLeafFastCaptureFallbackNeeded for dropped shared-lane leaf segment, got %v", fastErr)
 	}
 }

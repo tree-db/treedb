@@ -1060,11 +1060,23 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(
 		return nil, fmt.Errorf("collections: StoredDocumentTemplateV1IngestEnvelope requires template-v1 format, got %q", m.documentFormat)
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.beginForegroundRead != nil {
-		endRead := m.beginForegroundRead()
-		defer endRead()
+	begin := m.beginForegroundRead
+	if begin == nil {
+		defer m.mu.Unlock()
+		return m.storedDocumentTemplateV1IngestEnvelopeLocked(document)
 	}
+	m.mu.Unlock()
+	endRead := begin()
+	defer endRead()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.nativeRead == nil && m.templateResolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	return m.storedDocumentTemplateV1IngestEnvelopeLocked(document)
+}
+
+func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeLocked(document []byte) ([]byte, error) {
 	resolver := m.activeTemplateV1ResolverLocked()
 	allowIDCache := true
 	storedDoc := document

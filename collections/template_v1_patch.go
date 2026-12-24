@@ -2908,23 +2908,7 @@ func scanStoredTemplateV1ScalarOnlyValue(raw []byte, pos *int) (bool, error) {
 		}
 		*pos += int(n)
 		return true, nil
-	case templateV1KindArray:
-		*pos = start + 1
-		count, err := readTemplateV1Uvarint(raw, pos)
-		if err != nil {
-			return false, err
-		}
-		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
-			return false, err
-		}
-		for i := uint64(0); i < count; i++ {
-			ok, err := scanStoredTemplateV1ScalarOnlyValue(raw, pos)
-			if err != nil || !ok {
-				return false, err
-			}
-		}
-		return true, nil
-	case templateV1KindObject, templateV1KindSlottedObject:
+	case templateV1KindArray, templateV1KindObject, templateV1KindSlottedObject:
 		return false, nil
 	default:
 		return false, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)

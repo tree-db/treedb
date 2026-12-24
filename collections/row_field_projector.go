@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+	"weak"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
@@ -182,14 +183,111 @@ type RowFieldProjector struct {
 	lastRootID                   uint64
 	lastRootPlan                 *templateV1NodePlan
 	lazyCol                      *Collection
+	externalNativeRead           *NativeJSONRead // unowned caller/tx snapshot; never closed by Close()
 	rowSchemaFastID              uint64
 	rowSchemaFastPlan            *templateV1NodePlan
 	closed                       bool
 }
 
+const (
+	projectorTrieCacheSets           = 128 // 128 * 2-way = 256 bounded entries
+	projectorTrieCacheMaxPaths       = 64
+	projectorTrieCacheMaxPathBytes   = 2048 // 2 KiB total path bytes per cached entry
+	projectorTrieCacheMaxNodes       = 64   // max trie nodes per cached entry
+	rowSchemaFastPlanCacheSlots      = 256
+	rowSchemaFastPlanCacheMaxColumns = 64   // max RowSchema columns for caching fast plan
+	rowSchemaFastPlanCacheMaxNameB   = 4096 // max total column name bytes in cached compiled schema
+	rowSchemaFastPlanCacheMaxSteps   = 64   // max root children / slotted steps per cached fast plan
+)
+
+type projectorTrieCacheEntry struct {
+	paths []string
+	root  *projectorPathNode
+}
+
+type rowSchemaFastPlanCacheEntry struct {
+	compiled weak.Pointer[compiledRowSchema]
+	root     *projectorPathNode
+	plan     *templateV1NodePlan
+}
+
+var (
+	emptyProjectorPathNode projectorPathNode
+	projectorTrieCache     [projectorTrieCacheSets][2]atomic.Pointer[projectorTrieCacheEntry]
+	rowSchemaFastPlanCache [rowSchemaFastPlanCacheSlots]atomic.Pointer[rowSchemaFastPlanCacheEntry]
+)
+
+func hashProjectorPaths(paths []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	h ^= uint64(len(paths))
+	h *= prime64
+	for _, p := range paths {
+		h ^= uint64(len(p))
+		h *= prime64
+		for i := 0; i < len(p); i++ {
+			h ^= uint64(p[i])
+			h *= prime64
+		}
+	}
+	return h
+}
+
+func projectorPathsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func rowSchemaFastPlanCacheSlot(compiled *compiledRowSchema, root *projectorPathNode) uint64 {
+	a := uint64(uintptr(unsafe.Pointer(compiled))) >> 4
+	b := uint64(uintptr(unsafe.Pointer(root))) >> 4
+	h := a*11400714819323198485 ^ b*14029467366897019727
+	h ^= h >> 33
+	return h & (rowSchemaFastPlanCacheSlots - 1)
+}
+
+func compiledRowSchemaWithinFastPlanCacheBounds(compiled *compiledRowSchema) bool {
+	if compiled == nil || len(compiled.schema.Columns) > rowSchemaFastPlanCacheMaxColumns {
+		return false
+	}
+	totalNameBytes := 0
+	for i := range compiled.schema.Columns {
+		totalNameBytes += len(compiled.schema.Columns[i].Name)
+		if totalNameBytes > rowSchemaFastPlanCacheMaxNameB {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Collection) tryBuildRowSchemaFastPlan(root *projectorPathNode, opts RowFieldProjectorOptions) (uint64, *templateV1NodePlan, bool) {
+	return c.tryBuildRowSchemaFastPlanForRead(root, false, opts, nil)
+}
+
+func (c *Collection) tryBuildRowSchemaFastPlanForRead(root *projectorPathNode, rootCacheable bool, opts RowFieldProjectorOptions, externalNativeRead *NativeJSONRead) (uint64, *templateV1NodePlan, bool) {
 	if opts.NormalizeExtendedJSONNumbers {
 		return 0, nil, false
+	}
+	if externalNativeRead != nil {
+		if externalNativeRead.collection == nil ||
+			externalNativeRead.collection.schema == nil ||
+			externalNativeRead.collection.incarnation == 0 ||
+			c.nativeIncarnation == 0 ||
+			externalNativeRead.collection.incarnation != c.nativeIncarnation ||
+			externalNativeRead.meta.Options.RowSchema == nil ||
+			normalizedDocumentFormat(externalNativeRead.meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+			return 0, nil, false
+		}
 	}
 	rowTplID := c.rowTemplateID.Load()
 	if rowTplID == 0 {
@@ -198,6 +296,18 @@ func (c *Collection) tryBuildRowSchemaFastPlan(root *projectorPathNode, opts Row
 	compiled, err := c.compiledRowSchema()
 	if err != nil || compiled == nil {
 		return 0, nil, false
+	}
+	if externalNativeRead != nil {
+		if !rowSchemaEqual(&compiled.schema, externalNativeRead.meta.Options.RowSchema) {
+			return 0, nil, false
+		}
+	}
+	var slot uint64
+	if rootCacheable {
+		slot = rowSchemaFastPlanCacheSlot(compiled, root)
+		if cached := rowSchemaFastPlanCache[slot].Load(); cached != nil && cached.compiled.Value() == compiled && cached.root == root {
+			return rowTplID, cached.plan, true
+		}
 	}
 	for i := range root.children {
 		edge := &root.children[i]
@@ -222,10 +332,18 @@ func (c *Collection) tryBuildRowSchemaFastPlan(root *projectorPathNode, opts Row
 			child:   edge.child,
 		})
 	}
-	return rowTplID, &templateV1NodePlan{
+	plan := &templateV1NodePlan{
 		fieldCount:   len(compiled.sortedFields),
 		slottedSteps: slottedSteps,
-	}, true
+	}
+	if rootCacheable && len(root.children) <= rowSchemaFastPlanCacheMaxSteps && compiledRowSchemaWithinFastPlanCacheBounds(compiled) {
+		rowSchemaFastPlanCache[slot].Store(&rowSchemaFastPlanCacheEntry{
+			compiled: weak.Make(compiled),
+			root:     root,
+			plan:     plan,
+		})
+	}
+	return rowTplID, plan, true
 }
 
 func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
@@ -276,14 +394,55 @@ func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
 }
 
 func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
+	root, _, err := buildProjectorTrieCached(paths)
+	return root, err
+}
+
+func buildProjectorTrieCached(paths []string) (*projectorPathNode, bool, error) {
+	if len(paths) == 0 {
+		return &emptyProjectorPathNode, true, nil
+	}
+	cacheable := len(paths) <= projectorTrieCacheMaxPaths
+	if cacheable {
+		totalPathBytes := 0
+		for _, p := range paths {
+			totalPathBytes += len(p)
+			if totalPathBytes > projectorTrieCacheMaxPathBytes {
+				cacheable = false
+				break
+			}
+		}
+	}
+	var set uint64
+	if cacheable {
+		set = hashProjectorPaths(paths) & (projectorTrieCacheSets - 1)
+		if e0 := projectorTrieCache[set][0].Load(); e0 != nil && projectorPathsEqual(e0.paths, paths) {
+			return e0.root, true, nil
+		}
+		if e1 := projectorTrieCache[set][1].Load(); e1 != nil && projectorPathsEqual(e1.paths, paths) {
+			return e1.root, true, nil
+		}
+	}
+	// Clone path strings before splitting when cacheable so cached trie edges
+	// never alias a large caller-owned backing string.
+	buildPaths := paths
+	var copied []string
+	if cacheable {
+		copied = make([]string, len(paths))
+		for i, p := range paths {
+			copied[i] = strings.Clone(p)
+		}
+		buildPaths = copied
+	}
 	root := &projectorPathNode{}
-	for slotIdx, rawPath := range paths {
+	nodeCount := 1
+	for slotIdx, rawPath := range buildPaths {
 		if rawPath == "" {
-			return nil, fmt.Errorf("collections: invalid empty field path at index %d", slotIdx)
+			return nil, false, fmt.Errorf("collections: invalid empty field path at index %d", slotIdx)
 		}
 		segs, err := projSplitEscapedFieldPath(rawPath)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		cur := root
 		cur.totalSlots++
@@ -297,6 +456,7 @@ func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
 			}
 			if next == nil {
 				next = &projectorPathNode{}
+				nodeCount++
 				cur.children = append(cur.children, projectorPathEdge{
 					key:      seg,
 					keyBytes: []byte(seg),
@@ -308,7 +468,18 @@ func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
 		}
 		cur.slotIndices = append(cur.slotIndices, slotIdx)
 	}
-	return root, nil
+	cacheable = cacheable && nodeCount <= projectorTrieCacheMaxNodes
+	if cacheable {
+		entry := &projectorTrieCacheEntry{
+			paths: copied,
+			root:  root,
+		}
+		if prev0 := projectorTrieCache[set][0].Load(); prev0 != nil {
+			projectorTrieCache[set][1].Store(prev0)
+		}
+		projectorTrieCache[set][0].Store(entry)
+	}
+	return root, cacheable, nil
 }
 
 // NewRowFieldProjector constructs a reusable single-goroutine field projector
@@ -329,7 +500,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	if c == nil {
 		return nil, errCollectionNil
 	}
-	root, err := buildProjectorTrie(paths)
+	root, rootCacheable, err := buildProjectorTrieCached(paths)
 	if err != nil {
 		return nil, err
 	}
@@ -342,17 +513,22 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	// template ID is already known and all requested paths are top-level
 	// non-JSON RowSchema columns, precompute the slotted-TD1D jump plan
 	// directly from the compiled RowSchema and defer snapshot/NativeJSONRead
-	// capture lazily (only acquired if a non-matching template ID is ever seen).
-	if externalNativeRead == nil && externalSnap == nil {
+	// template state lazily (only acquired if a non-matching template ID is
+	// ever seen, forwarding externalNativeRead to preserve tx snapshot isolation).
+	if externalSnap == nil && (externalNativeRead == nil || c.nativeJSON != nil) {
 		meta := c.currentMeta()
+		if externalNativeRead != nil {
+			meta = externalNativeRead.meta
+		}
 		if meta.Options.RowSchema != nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
-			if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
+			if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlanForRead(root, rootCacheable, opts, externalNativeRead); ok {
 				return &RowFieldProjector{
 					format:             DocumentFormatTemplateV1,
 					numPaths:           len(paths),
 					root:               root,
 					fullJSONObjectScan: fullJSONObjectScan,
 					lazyCol:            c,
+					externalNativeRead: externalNativeRead,
 					rowSchemaFastID:    rowFastID,
 					rowSchemaFastPlan:  rowFastPlan,
 				}, nil
@@ -402,9 +578,10 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	if format == DocumentFormatTemplateV1 {
 		proj.shared = shared
 		proj.lazyCol = c
+		proj.externalNativeRead = externalNativeRead
 		proj.templateByID = make(map[uint64]*templateV1Template, 16)
 		proj.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
-		if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
+		if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlanForRead(root, rootCacheable, opts, externalNativeRead); ok {
 			proj.rowSchemaFastID = rowFastID
 			proj.rowSchemaFastPlan = rowFastPlan
 		}
@@ -570,7 +747,7 @@ func (p *RowFieldProjector) ensureTemplateState() error {
 	if p.lazyCol == nil {
 		return errTemplateV1MissingResolver
 	}
-	_, shared, err := p.lazyCol.acquireProjectorTemplateState(nil, nil, nil)
+	_, shared, err := p.lazyCol.acquireProjectorTemplateState(p.externalNativeRead, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -602,6 +779,7 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
 		fullJSONObjectScan:           p.fullJSONObjectScan,
 		lazyCol:                      p.lazyCol,
+		externalNativeRead:           p.externalNativeRead,
 		rowSchemaFastID:              p.rowSchemaFastID,
 		rowSchemaFastPlan:            p.rowSchemaFastPlan,
 	}
@@ -636,6 +814,7 @@ func (p *RowFieldProjector) Close() error {
 	p.lastRootID = 0
 	p.lastRootPlan = nil
 	p.lazyCol = nil
+	p.externalNativeRead = nil
 	p.rowSchemaFastID = 0
 	p.rowSchemaFastPlan = nil
 	shared := p.shared
@@ -1414,17 +1593,28 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	shared.templates[id] = tpl
 	shared.mu.Unlock()
 	p.templateByID[id] = tpl
-	if p.lazyCol != nil && p.lazyCol.rowTemplateID.Load() == 0 {
+	canLearnRowTpl := p.lazyCol != nil && p.lazyCol.rowTemplateID.Load() == 0
+	if canLearnRowTpl && p.externalNativeRead != nil {
+		canLearnRowTpl = p.externalNativeRead.collection != nil &&
+			p.externalNativeRead.collection.schema != nil &&
+			p.externalNativeRead.collection.incarnation != 0 &&
+			p.lazyCol.nativeIncarnation != 0 &&
+			p.externalNativeRead.collection.incarnation == p.lazyCol.nativeIncarnation &&
+			p.externalNativeRead.meta.Options.RowSchema != nil
+	}
+	if canLearnRowTpl {
 		if compiled, cerr := p.lazyCol.compiledRowSchema(); cerr == nil && compiled != nil && len(tpl.fields) == len(compiled.sortedFields) {
-			match := true
-			for i, f := range compiled.sortedFields {
-				if tpl.fields[i] != f {
-					match = false
-					break
+			if p.externalNativeRead == nil || rowSchemaEqual(&compiled.schema, p.externalNativeRead.meta.Options.RowSchema) {
+				match := true
+				for i, f := range compiled.sortedFields {
+					if tpl.fields[i] != f {
+						match = false
+						break
+					}
 				}
-			}
-			if match {
-				p.lazyCol.storeRowTemplateID(id)
+				if match {
+					p.lazyCol.storeRowTemplateID(id)
+				}
 			}
 		}
 	}

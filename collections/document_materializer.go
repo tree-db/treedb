@@ -182,6 +182,7 @@ type CollectionReadView struct {
 	catalog         *collectionCatalog
 	ownsSnap        bool
 	closed          bool
+	pooled          bool
 	typedGraphOwner *typedGraphReadOwner
 
 	assetScopeKind                  mappedresource.ScopeKind
@@ -624,7 +625,7 @@ func (v *CollectionReadView) Close() error {
 		v.catalog = nil // drop private admission callbacks before releasing their owner
 		read, lease := v.nativeRead, v.nativeLease
 		v.nativeRead, v.nativeLease, v.collection = nil, nil, nil
-		err := read.Close()
+		err := read.releasePooled()
 		read = nil
 		v = nil
 		lease.Close()

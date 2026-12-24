@@ -23,6 +23,18 @@ type nativeOpenCacheEntry struct {
 	meta             CollectionMeta
 	coord            *collectionSchemaCoordinator
 	rowTemplateCache catalogRowTemplateCache
+	sharedCol        atomic.Pointer[Collection]
+}
+
+func (e *nativeOpenCacheEntry) sharedCollection(m *CollectionManager, name string) *Collection {
+	if col := e.sharedCol.Load(); col != nil {
+		return col
+	}
+	col := newOpenedNativeCollection(m, name, e)
+	if e.sharedCol.CompareAndSwap(nil, col) {
+		return col
+	}
+	return e.sharedCol.Load()
 }
 
 type nativeCollectionNotFoundError struct{}
@@ -90,9 +102,32 @@ func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) 
 	return true
 }
 
+// OpenCollectionShared opens a collection by name and, for native collections
+// on a warm semantic cut, returns a shared cached *Collection handle without
+// allocating a per-open wrapper.
+//
+// Callers MUST treat the returned handle as shared across openers: handle-scoped
+// diagnostic fields such as LastInsertStats, LastUpdateStats, and
+// LastDocumentScanStats are NOT isolated per caller. Intended for internal SQL
+// and transaction execution paths that never read per-handle stats. Exported
+// OpenCollection continues to return an independent handle per call.
+func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, error) {
+	if m != nil && m.nativeJSON != nil {
+		if m.isClosing() {
+			return nil, backenddb.ErrClosed
+		}
+		return m.openNativeCollectionWithShared(name, true)
+	}
+	return m.OpenCollection(name)
+}
+
 // The existing API's native role owns no legacy coordinator, write domain or
 // raw barrier. Both public frontends use the same NativeJSONTxn preparation.
 func (m *CollectionManager) openNativeCollection(name string) (collection *Collection, resultErr error) {
+	return m.openNativeCollectionWithShared(name, false)
+}
+
+func (m *CollectionManager) openNativeCollectionWithShared(name string, shared bool) (collection *Collection, resultErr error) {
 	if err := ValidateCollectionName(name); err != nil {
 		return nil, err
 	}
@@ -132,6 +167,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 					if relErr := cut.Release(); relErr != nil {
 						return nil, relErr
 					}
+					if shared {
+						return entry.sharedCollection(m, name), nil
+					}
 					return newOpenedNativeCollection(m, name, entry), nil
 				}
 			}
@@ -167,6 +205,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
 		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil {
+			if shared {
+				return entry.sharedCollection(m, name), nil
+			}
 			return newOpenedNativeCollection(m, name, entry), nil
 		}
 	}
@@ -186,6 +227,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 		coord:       coord,
 	}
 	m.nativeJSON.openCache.Store(name, entry)
+	if shared {
+		return entry.sharedCollection(m, name), nil
+	}
 	return newOpenedNativeCollection(m, name, entry), nil
 }
 
@@ -1007,19 +1051,120 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 	}
 }
 
+var collectionReadViewPool = sync.Pool{
+	New: func() any {
+		return new(CollectionReadView)
+	},
+}
+
 func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSemanticCapture) (*CollectionReadView, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureFromSharedCapture(capture, c.name)
+	read, err := c.nativeJSON.captureFromSharedCapturePooled(capture, c.name)
 	if err != nil {
 		return nil, err
 	}
 	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
 	if err != nil {
-		return nil, joinErrors(err, read.Close())
+		return nil, joinErrors(err, read.releasePooled())
 	}
 	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
+}
+
+// openNativeReadViewFromCapturePooled opens a single-owner pooled
+// CollectionReadView backed by collectionReadViewPool and nativeJSONReadPool.
+// Callers MUST NOT expose the view externally and MUST terminate it with a
+// single final releasePooled() call.
+func (c *Collection) openNativeReadViewFromCapturePooled(capture backenddb.NativeSemanticCapture) (*CollectionReadView, error) {
+	if c.manager.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.captureFromSharedCapturePooled(capture, c.name)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+	if err != nil {
+		return nil, joinErrors(err, read.releasePooled())
+	}
+	v := collectionReadViewPool.Get().(*CollectionReadView)
+	*v = CollectionReadView{collection: c, nativeRead: read, nativeLease: lease, pooled: true}
+	return v, nil
+}
+
+// releasePooled closes v (if still open) and returns a single-owner pooled
+// CollectionReadView to collectionReadViewPool. Exported Close() never pools v
+// so callers that double-close an externally visible view remain race-free.
+func (v *CollectionReadView) releasePooled() error {
+	if v == nil {
+		return nil
+	}
+	pooled := v.pooled
+	v.pooled = false
+	err := v.Close()
+	if !pooled || err != nil {
+		return err
+	}
+	*v = CollectionReadView{}
+	collectionReadViewPool.Put(v)
+	return nil
+}
+
+// Clone returns an independent deep copy of m whose slices and nested pointers
+// do not alias m.
+func (m CollectionMeta) Clone() CollectionMeta {
+	return m.copyValue()
+}
+
+// InspectNativeCatalogMetas borrows the current pinned native semantic cut and
+// invokes fn with each collection's name and a read-only view of its
+// CollectionMeta in lexicographic name order without allocating copies of
+// RowSchema, CollectionOptions, or IndexDefinitions.
+//
+// Callers MUST treat meta as strictly read-only and MUST NOT retain meta or any
+// slices or pointers inside meta past fn. Returning false from fn stops
+// iteration early.
+//
+// Returns (true, err) when the manager is native and a complete borrowed cut
+// was inspected, or (false, err) when the manager is non-native, closing, or a
+// complete borrowed cut is unavailable so the caller should fall back to
+// ListCollections.
+func (m *CollectionManager) InspectNativeCatalogMetas(fn func(name string, meta *CollectionMeta) bool) (handled bool, resultErr error) {
+	if m == nil || m.nativeJSON == nil || m.nativeJSON.db == nil {
+		return false, nil
+	}
+	if fn == nil {
+		return false, errors.New("collections: nil native catalog metadata inspector")
+	}
+	if m.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	cut, err := m.nativeJSON.db.BorrowNativeSemanticCut()
+	if err != nil {
+		if errors.Is(err, backenddb.ErrClosed) {
+			return false, err
+		}
+		return false, nil
+	}
+	defer func() {
+		relErr := cut.Release()
+		if handled {
+			resultErr = joinErrors(resultErr, relErr)
+		}
+	}()
+	engine, ok := cut.State().(*nativeEngineVersion)
+	if !ok || engine == nil || engine.inventory != nil || engine.names == nil {
+		return false, nil
+	}
+	handled = true
+	engine.names.Scan(func(name string, col *nativeCollectionState) bool {
+		if col == nil || col.schema == nil || col.schema.meta == nil {
+			return true
+		}
+		return fn(name, col.schema.meta)
+	})
+	return true, nil
 }
 
 // InspectNativeMeta borrows the current pinned native semantic cut and invokes

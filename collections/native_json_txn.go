@@ -77,12 +77,21 @@ type NativeJSONTxn struct {
 	imported                   *nativeEngineVersion
 	dependencies               []txnhistory.Dependency
 	inlineDeps                 [8]txnhistory.Dependency
+	pooledDeps                 []txnhistory.Dependency
+	pooledDepsUsed             int
+	pooledDepsHandedOut        bool
 	inlinePrefetchIDs          [256]byte
 	inlinePrefetchIDsUsed      int
 	depKeySlab                 []byte
 	updatePayloadBuf           []byte
 	batchMutations             []memtable.COWMutation
+	batchMutationsUsed         int
 	batchEffects               []txnhistory.Effect
+	batchEffectsUsed           int
+	batchRows                  []nativeJSONRow
+	batchRowsUsed              int
+	batchChanged               []preparedBatchUpdate
+	batchChangedUsed           int
 	custody                    *nativeMutationCustody
 	rawStaged                  bool
 	structuredBSONUpdate       bool
@@ -102,7 +111,10 @@ type NativeJSONTxn struct {
 	failure                    error
 }
 
-const nativeJSONMultiPoolMaxCount = 4
+const (
+	nativeJSONMultiPoolMaxCount  = 4
+	nativeJSONTxnBatchPoolMaxCap = 4096
+)
 
 type nativeJSONMultiBacking struct {
 	bindings    []nativeJSONTxnBinding
@@ -476,9 +488,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 		t.charge += backing + keyCharge
 	}
 	if len(t.dependencies) == cap(t.dependencies) {
-		next := make([]txnhistory.Dependency, len(t.dependencies), capacity)
-		copy(next, t.dependencies)
-		t.dependencies = next
+		t.growDependencies(capacity)
 	}
 	var keyCopy, endCopy []byte
 	if totalKeyBytes > 0 {
@@ -549,6 +559,140 @@ func (t *NativeJSONTxn) trackPointDependenciesBatch(namespace txnhistory.Namespa
 	return owned, nil
 }
 
+func sameDepsBacking(a, b []txnhistory.Dependency) bool {
+	return cap(a) > 0 && cap(b) > 0 && &a[:1][0] == &b[:1][0]
+}
+
+func (t *NativeJSONTxn) clearPooledDepsLocked() {
+	if cap(t.pooledDeps) > 0 && t.pooledDepsHandedOut {
+		if sameDepsBacking(t.dependencies, t.pooledDeps) {
+			used := t.pooledDepsUsed
+			if len(t.dependencies) > used {
+				used = len(t.dependencies)
+			}
+			if used > 0 {
+				clear(t.pooledDeps[:used])
+			}
+		} else {
+			clear(t.pooledDeps[:cap(t.pooledDeps)])
+		}
+		t.pooledDeps = t.pooledDeps[:0]
+		t.pooledDepsUsed = 0
+		t.pooledDepsHandedOut = false
+	}
+}
+
+func (t *NativeJSONTxn) growDependencies(newCap int) {
+	if cap(t.pooledDeps) >= newCap {
+		if !sameDepsBacking(t.dependencies, t.pooledDeps) {
+			if t.pooledDepsHandedOut {
+				clear(t.pooledDeps[:cap(t.pooledDeps)])
+				t.pooledDepsUsed = 0
+			}
+			copy(t.pooledDeps[:len(t.dependencies):newCap], t.dependencies)
+		}
+		t.dependencies = t.pooledDeps[:len(t.dependencies):newCap]
+		t.pooledDepsHandedOut = true
+		if len(t.dependencies) > t.pooledDepsUsed {
+			t.pooledDepsUsed = len(t.dependencies)
+		}
+		return
+	}
+	next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
+	copy(next, t.dependencies)
+	t.clearPooledDepsLocked()
+	t.dependencies = next
+	if t.pooled && cap(next) <= nativeJSONTxnBatchPoolMaxCap {
+		t.pooledDeps = next[:0]
+		t.pooledDepsUsed = len(next)
+		t.pooledDepsHandedOut = true
+	}
+}
+
+func depKeyChunkTarget(rem uint64, coarse bool) uint64 {
+	if rem >= 32768 {
+		return rem &^ uint64(8191)
+	}
+	if coarse {
+		if memtable.COWAllocationCharge(rem) <= rem+512 {
+			return rem
+		}
+		switch {
+		case rem >= 16368:
+			return 16368
+		case rem >= 8176:
+			return 8176
+		case rem >= 4080:
+			return 4080
+		case rem >= 2032:
+			return 2032
+		case rem >= 1008:
+			return 1008
+		case rem >= 512:
+			return 512
+		default:
+			return rem
+		}
+	}
+	switch {
+	case rem >= 512:
+		return 512
+	case rem >= 256:
+		return 256
+	case rem >= 128:
+		return 128
+	case rem >= 64:
+		return 64
+	case rem >= 32:
+		return 32
+	default:
+		return rem
+	}
+}
+
+func priceDepKeyChunkedSpill(n, inlineRem, slabRem int, spillBytes uint64, idAt func(int) []byte, coarse bool) (uint64, bool) {
+	var (
+		totalCharge uint64
+		chunkLen    uint64
+		rem         = spillBytes
+	)
+	target := depKeyChunkTarget(rem, coarse)
+	for i := 0; i < n; i++ {
+		idLen := len(idAt(i))
+		if idLen == 0 {
+			continue
+		}
+		if idLen <= inlineRem {
+			inlineRem -= idLen
+			continue
+		}
+		if idLen <= slabRem {
+			slabRem -= idLen
+			continue
+		}
+		uLen := uint64(idLen)
+		if chunkLen > 0 && chunkLen+uLen > target {
+			c := memtable.COWAllocationCharge(chunkLen)
+			if c > ^uint64(0)-totalCharge {
+				return 0, false
+			}
+			totalCharge += c
+			rem -= chunkLen
+			chunkLen = 0
+			target = depKeyChunkTarget(rem, coarse)
+		}
+		chunkLen += uLen
+	}
+	if chunkLen > 0 {
+		c := memtable.COWAllocationCharge(chunkLen)
+		if c > ^uint64(0)-totalCharge {
+			return 0, false
+		}
+		totalCharge += c
+	}
+	return totalCharge, true
+}
+
 func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Namespace, kind txnhistory.EffectKind, n int, idAt func(int) []byte, ownedDst [][]byte) error {
 	if n <= 0 {
 		return nil
@@ -582,6 +726,8 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 	const (
 		depKeyLayoutFullSlab uint8 = iota
 		depKeyLayoutSpillSlab
+		depKeyLayoutChunkedCoarse
+		depKeyLayoutChunkedStrict
 		depKeyLayoutSeparate
 	)
 	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
@@ -591,17 +737,21 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 	var keySlabCharge uint64
 	if !useInlineKeys && !useSlabKeys {
 		fullSlabCharge := memtable.COWAllocationCharge(totalIDBytes)
-		// Price all three layouts: (1) one full heap slab, (2) greedy inline/
-		// existing-slab + single spill-only slab, and (3) greedy inline/
-		// existing-slab + separate per-spill copies. Pick the minimum COW charge
-		// (breaking ties toward fewer allocations: full slab > spill slab > separate).
+		// Price candidate layouts: (1) one full heap slab, (2) greedy inline/
+		// existing-slab + single spill-only slab, (3) greedy inline/existing-slab
+		// + size-class-aligned chunked slabs (coarse or strict zero-waste), and
+		// (4) separate per-spill copies. Never charge more than the minimum
+		// separate-copy COW charge so optional slab padding cannot starve later
+		// callback input clones or replacements under tight COW budgets.
 		inlineRem := 0
 		if t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) {
 			inlineRem = len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed
 		}
 		slabRem := cap(t.depKeySlab) - len(t.depKeySlab)
+		initInlineRem, initSlabRem := inlineRem, slabRem
 		var sepCharge uint64
 		sepOverflow := false
+		spillCount := 0
 		for i := 0; i < n; i++ {
 			idLen := len(idAt(i))
 			if idLen == 0 {
@@ -616,6 +766,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 				continue
 			}
 			spillBytes += uint64(idLen)
+			spillCount++
 			if !sepOverflow {
 				c := memtable.COWAllocationCharge(uint64(idLen))
 				if c > ^uint64(0)-sepCharge {
@@ -633,8 +784,26 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 			}
 		}
 		if !sepOverflow && sepCharge < keySlabCharge {
-			keySlabCharge = sepCharge
-			keyLayout = depKeyLayoutSeparate
+			// Separate copies beat a single slab due to Go size-class rounding
+			// (e.g. 16-byte ordered PKs in batches of 1,024-4,096 keys).
+			// Replace per-key bytes.Clone with size-class-aligned chunked slabs
+			// whose total COW charge is strictly <= sepCharge.
+			strictLayout := depKeyLayoutSeparate
+			strictCharge := sepCharge
+			if spillCount >= 2 {
+				if c, ok := priceDepKeyChunkedSpill(n, initInlineRem, initSlabRem, spillBytes, idAt, false); ok && c <= sepCharge {
+					strictLayout = depKeyLayoutChunkedStrict
+					strictCharge = c
+				}
+			}
+			keyLayout = strictLayout
+			keySlabCharge = strictCharge
+			if spillCount >= 4 {
+				if coarseCharge, ok := priceDepKeyChunkedSpill(n, initInlineRem, initSlabRem, spillBytes, idAt, true); ok && coarseCharge <= strictCharge {
+					keyLayout = depKeyLayoutChunkedCoarse
+					keySlabCharge = coarseCharge
+				}
+			}
 		}
 	}
 	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
@@ -647,9 +816,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		t.charge += backing + keySlabCharge
 	}
 	if needLen > cap(t.dependencies) {
-		next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
-		copy(next, t.dependencies)
-		t.dependencies = next
+		t.growDependencies(newCap)
 	}
 	if keyLayout != depKeyLayoutFullSlab {
 		var spillSlab []byte
@@ -657,6 +824,11 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 			spillSlab = make([]byte, spillBytes)
 		}
 		spillOff := 0
+		chunked := keyLayout == depKeyLayoutChunkedCoarse || keyLayout == depKeyLayoutChunkedStrict
+		coarse := keyLayout == depKeyLayoutChunkedCoarse
+		var chunk []byte
+		chunkOff := 0
+		remSpill := spillBytes
 		for i := 0; i < n; i++ {
 			id := idAt(i)
 			var dst []byte
@@ -675,6 +847,40 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 					dst = spillSlab[spillOff : spillOff+len(id) : spillOff+len(id)]
 					copy(dst, id)
 					spillOff += len(id)
+				} else if chunked {
+					if chunkOff == len(chunk) {
+						simInline := 0
+						if t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) {
+							simInline = len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed
+						}
+						simSlab := cap(t.depKeySlab) - len(t.depKeySlab)
+						target := depKeyChunkTarget(remSpill, coarse)
+						var chunkLen uint64
+						for j := i; j < n; j++ {
+							jLen := len(idAt(j))
+							if jLen == 0 {
+								continue
+							}
+							if jLen <= simInline {
+								simInline -= jLen
+								continue
+							}
+							if jLen <= simSlab {
+								simSlab -= jLen
+								continue
+							}
+							if chunkLen > 0 && chunkLen+uint64(jLen) > target {
+								break
+							}
+							chunkLen += uint64(jLen)
+						}
+						chunk = make([]byte, chunkLen)
+						chunkOff = 0
+						remSpill -= chunkLen
+					}
+					dst = chunk[chunkOff : chunkOff+len(id) : chunkOff+len(id)]
+					copy(dst, id)
+					chunkOff += len(id)
 				} else {
 					dst = bytes.Clone(id)
 				}
@@ -1192,7 +1398,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		if err := admit(uint64(totalEffects) * uint64(unsafe.Sizeof(txnhistory.Effect{}))); err != nil {
 			return err
 		}
-		effects = make([]txnhistory.Effect, 0, totalEffects)
+		effects = t.allocBatchEffects(totalEffects)[:0]
 		for i := 0; i < t.count; i++ {
 			effects = append(effects, t.bindings[i].effects...)
 		}
@@ -1614,19 +1820,37 @@ func (t *NativeJSONTxn) releasePooled() error {
 	t.multiBacking = nil
 	admit0 := t.admitStage0
 	buf := t.updatePayloadBuf
+	// t.Close() (closeLocked) has already cleared every used prefix of these
+	// pooled slices; enforce only the retention cap here without re-clearing [:cap].
+	deps := t.pooledDeps
+	if cap(deps) > nativeJSONTxnBatchPoolMaxCap {
+		deps = nil
+	} else {
+		deps = deps[:0]
+	}
 	muts := t.batchMutations
-	if cap(muts) > 64 {
+	if cap(muts) > nativeJSONTxnBatchPoolMaxCap {
 		muts = nil
-	} else if len(muts) > 0 {
-		clear(muts)
+	} else {
 		muts = muts[:0]
 	}
 	effs := t.batchEffects
-	if cap(effs) > 64 {
+	if cap(effs) > nativeJSONTxnBatchPoolMaxCap {
 		effs = nil
-	} else if len(effs) > 0 {
-		clear(effs)
+	} else {
 		effs = effs[:0]
+	}
+	rows := t.batchRows
+	if cap(rows) > nativeJSONTxnBatchPoolMaxCap {
+		rows = nil
+	} else {
+		rows = rows[:0]
+	}
+	changed := t.batchChanged
+	if cap(changed) > nativeJSONTxnBatchPoolMaxCap {
+		changed = nil
+	} else {
+		changed = changed[:0]
 	}
 	t.mu.Unlock()
 	if multi != nil {
@@ -1642,35 +1866,108 @@ func (t *NativeJSONTxn) releasePooled() error {
 	*t = NativeJSONTxn{
 		admitStage0:      admit0,
 		updatePayloadBuf: buf,
+		pooledDeps:       deps,
 		batchMutations:   muts,
 		batchEffects:     effs,
+		batchRows:        rows,
+		batchChanged:     changed,
 	}
 	nativeJSONTxnPool.Put(t)
 	return err
 }
 
 func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
-	if t.pooled && t.count == 1 && n <= 64 {
-		if cap(t.batchMutations) < n {
-			t.batchMutations = make([]memtable.COWMutation, n)
-		} else {
-			t.batchMutations = t.batchMutations[:n]
+	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
+		used := t.batchMutationsUsed
+		if used == 0 {
+			if cap(t.batchMutations) < n {
+				t.batchMutations = make([]memtable.COWMutation, n)
+			} else {
+				t.batchMutations = t.batchMutations[:n]
+			}
+			t.batchMutationsUsed = n
+			return t.batchMutations[:n:n]
 		}
-		return t.batchMutations
+		if used+n <= cap(t.batchMutations) {
+			end := used + n
+			t.batchMutations = t.batchMutations[:end]
+			t.batchMutationsUsed = end
+			return t.batchMutations[used:end:end]
+		}
 	}
 	return make([]memtable.COWMutation, n)
 }
 
 func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
-	if t.pooled && t.count == 1 && n <= 64 {
-		if cap(t.batchEffects) < n {
-			t.batchEffects = make([]txnhistory.Effect, n)
-		} else {
-			t.batchEffects = t.batchEffects[:n]
+	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
+		used := t.batchEffectsUsed
+		if used == 0 {
+			if cap(t.batchEffects) < n {
+				t.batchEffects = make([]txnhistory.Effect, n)
+			} else {
+				t.batchEffects = t.batchEffects[:n]
+			}
+			t.batchEffectsUsed = n
+			return t.batchEffects[:n:n]
 		}
-		return t.batchEffects
+		if used+n <= cap(t.batchEffects) {
+			end := used + n
+			t.batchEffects = t.batchEffects[:end]
+			t.batchEffectsUsed = end
+			return t.batchEffects[used:end:end]
+		}
 	}
 	return make([]txnhistory.Effect, n)
+}
+
+func (t *NativeJSONTxn) allocBatchRows(n int) []nativeJSONRow {
+	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
+		used := t.batchRowsUsed
+		if used == 0 {
+			if cap(t.batchRows) < n {
+				t.batchRows = make([]nativeJSONRow, n)
+			} else {
+				t.batchRows = t.batchRows[:n]
+				clear(t.batchRows)
+			}
+			t.batchRowsUsed = n
+			return t.batchRows[:n:n]
+		}
+		if used+n <= cap(t.batchRows) {
+			end := used + n
+			t.batchRows = t.batchRows[:end]
+			t.batchRowsUsed = end
+			out := t.batchRows[used:end:end]
+			clear(out)
+			return out
+		}
+	}
+	return make([]nativeJSONRow, n)
+}
+
+func (t *NativeJSONTxn) allocBatchChanged(n int) []preparedBatchUpdate {
+	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
+		used := t.batchChangedUsed
+		if used == 0 {
+			if cap(t.batchChanged) < n {
+				t.batchChanged = make([]preparedBatchUpdate, n)
+			} else {
+				t.batchChanged = t.batchChanged[:n]
+				clear(t.batchChanged)
+			}
+			t.batchChangedUsed = n
+			return t.batchChanged[:n:n]
+		}
+		if used+n <= cap(t.batchChanged) {
+			end := used + n
+			t.batchChanged = t.batchChanged[:end]
+			t.batchChangedUsed = end
+			out := t.batchChanged[used:end:end]
+			clear(out)
+			return out
+		}
+	}
+	return make([]preparedBatchUpdate, n)
 }
 
 func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
@@ -1680,6 +1977,33 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 	// COW leases here prevents overlapping durable group-commit producers from
 	// stacking multiple full batch staging charges against MaxInFlightBytes
 	// while waiting on the same WAL sync wave.
+	t.preparedPub.Effects = nil
+	t.preparedPub.Dependencies = nil
+	t.clearPooledDepsLocked()
+	t.dependencies = nil
+	// Clear only the used prefix of each pooled batch buffer before closing
+	// stage leases so no slice on t retains byte references into refunded
+	// staging buffers during durable wait, without rescanning unused capacity.
+	if t.batchRowsUsed > 0 {
+		clear(t.batchRows[:t.batchRowsUsed])
+		t.batchRows = t.batchRows[:0]
+		t.batchRowsUsed = 0
+	}
+	if t.batchChangedUsed > 0 {
+		clear(t.batchChanged[:t.batchChangedUsed])
+		t.batchChanged = t.batchChanged[:0]
+		t.batchChangedUsed = 0
+	}
+	if t.batchMutationsUsed > 0 {
+		clear(t.batchMutations[:t.batchMutationsUsed])
+		t.batchMutations = t.batchMutations[:0]
+		t.batchMutationsUsed = 0
+	}
+	if t.batchEffectsUsed > 0 {
+		clear(t.batchEffects[:t.batchEffectsUsed])
+		t.batchEffects = t.batchEffects[:0]
+		t.batchEffectsUsed = 0
+	}
 	for i := range t.bindings {
 		g := &t.bindings[i]
 		if g.typed != nil {
@@ -1705,8 +2029,6 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 			lease.Close()
 		}
 	}
-	t.preparedPub.Effects = nil
-	t.preparedPub.Dependencies = nil
 }
 
 func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *memtable.COWExternalLease) {
@@ -1731,8 +2053,29 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.bindings = nil
 	t.members = nil
 	clear(t.singleMember[:])
+	t.clearPooledDepsLocked()
 	t.dependencies = nil
 	clear(t.inlineDeps[:])
+	if t.batchMutationsUsed > 0 {
+		clear(t.batchMutations[:t.batchMutationsUsed])
+		t.batchMutations = t.batchMutations[:0]
+		t.batchMutationsUsed = 0
+	}
+	if t.batchEffectsUsed > 0 {
+		clear(t.batchEffects[:t.batchEffectsUsed])
+		t.batchEffects = t.batchEffects[:0]
+		t.batchEffectsUsed = 0
+	}
+	if t.batchRowsUsed > 0 {
+		clear(t.batchRows[:t.batchRowsUsed])
+		t.batchRows = t.batchRows[:0]
+		t.batchRowsUsed = 0
+	}
+	if t.batchChangedUsed > 0 {
+		clear(t.batchChanged[:t.batchChangedUsed])
+		t.batchChanged = t.batchChanged[:0]
+		t.batchChangedUsed = 0
+	}
 	t.inlinePrefetchIDsUsed = 0
 	t.depKeySlab = nil
 	t.preparedPub = backenddb.NativePreparedPublication{}

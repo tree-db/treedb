@@ -21,6 +21,17 @@ func TestDispatchLeadingCommentsAndKeywords(t *testing.T) {
 		{"   ", ""},
 		{"/* c */ BEGIN", "BEGIN"},
 		{"-- c\nSET TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET"},
+		{"-- comment\r\nSELECT 1", "SELECT"},
+		{"-- comment\rSELECT 1", "SELECT"},
+		{`"BEGIN"`, ""},
+		{`"SET" foo = 1`, ""},
+		{`"SHOW" TimeZone`, ""},
+		{`"RESET" ALL`, ""},
+		{`"DISCARD" ALL`, ""},
+		{`"DEALLOCATE" ALL`, ""},
+		{`'SET' foo`, ""},
+		{`$$DISCARD$$ ALL`, ""},
+		{"(SELECT 1)", ""},
 	}
 	for _, tc := range cases {
 		if got := firstKeywordUpper(tc.sql); got != tc.want {
@@ -34,6 +45,7 @@ func TestDispatchLeadingCommentsAndKeywords(t *testing.T) {
 		want string
 	}{
 		{"SELECT 1", "select1"},
+		{"SELECT 1;", ""},
 		{"/* comment */ select   version( )", "selectversion()"},
 		{"-- line\nSELECT pg_backend_pid()", "selectpg_backend_pid()"},
 		{"SELECT current_database()", "selectcurrent_database()"},
@@ -78,6 +90,57 @@ func TestDispatchLeadingCommentsAndKeywords(t *testing.T) {
 	}
 	if isSessionStatement("/* c */ SHOW TABLES") {
 		t.Errorf("SHOW TABLES must not be classified as session statement")
+	}
+	for _, q := range []string{
+		"SET search_path = myschema",
+		"/* c */ SET search_path = myschema",
+		"SHOW search_path",
+		"-- c\nSHOW search_path",
+	} {
+		if isSessionStatement(q) {
+			t.Errorf("isSessionStatement(%q) = true, want false", q)
+		}
+	}
+	for _, q := range []string{
+		`"SET" foo = 1`,
+		`'SET' foo`,
+		`"SHOW" TimeZone`,
+		`"RESET" ALL`,
+		`"DISCARD" ALL`,
+		`"DEALLOCATE" ALL`,
+		`$$DISCARD$$ ALL`,
+		"SET=1",
+		"SHOW=1",
+		"RESET(1)",
+		"DISCARD=1",
+		"DEALLOCATE=1",
+	} {
+		if isSessionStatement(q) {
+			t.Errorf("isSessionStatement(%q) = true, want false", q)
+		}
+		if _, ok := describeSessionStatement(q); ok {
+			t.Errorf("describeSessionStatement(%q) = true, want false", q)
+		}
+		ch := &connHandler{session: make(map[string]string), params: make(map[string]string)}
+		if handled, err := ch.tryHandleSession(q, true, 0); handled || err != nil {
+			t.Errorf("tryHandleSession(%q) = (%v, %v), want (false, nil)", q, handled, err)
+		}
+	}
+	for _, q := range []string{
+		"/* outer /* nested */ */ BEGIN",
+		"/* outer /* nested */ */ SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+	} {
+		if !isTxnControlStatement(q) {
+			t.Errorf("isTxnControlStatement(%q) = false, want true", q)
+		}
+	}
+	for _, q := range []string{
+		`"BEGIN"`,
+		`"SET" TRANSACTION ISOLATION LEVEL READ COMMITTED`,
+	} {
+		if isTxnControlStatement(q) {
+			t.Errorf("isTxnControlStatement(%q) = true, want false", q)
+		}
 	}
 }
 

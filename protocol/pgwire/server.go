@@ -2312,16 +2312,20 @@ func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args [
 
 // --- Transaction Control ---
 
-func isTxnControlStatement(s string) bool {
-	kw := firstKeywordUpper(s)
+func isTxnControlKeyword(kw, rest string) bool {
 	switch kw {
 	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE":
 		return true
 	case "SET":
-		return isSetTransactionStatement(s)
+		return isSetTransactionStatement(rest)
 	default:
 		return false
 	}
+}
+
+func isTxnControlStatement(s string) bool {
+	kw, rest := firstKeywordUpperAndRest(s)
+	return isTxnControlKeyword(kw, rest)
 }
 
 func isSetTransactionStatement(s string) bool {
@@ -2497,10 +2501,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
 	}
-	if !isTxnControlStatement(s) {
+	kw, rest := firstKeywordUpperAndRest(s)
+	if !isTxnControlKeyword(kw, rest) {
 		return false, nil
 	}
-	toks, err := tokenizeSQL(s)
+	toks, err := tokenizeSQL(rest)
 	if err != nil {
 		return false, nil
 	}
@@ -2811,10 +2816,17 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 
 // --- Session Compatibility ---
 
+func hasKeywordBoundary(rest string, kwLen int) bool {
+	return len(rest) == kwLen || isLeadingSpaceByte(rest[kwLen])
+}
+
 func isSessionStatement(s string) bool {
 	kw, rest := firstKeywordUpperAndRest(s)
 	switch kw {
 	case "SET":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false
@@ -2824,8 +2836,11 @@ func isSessionStatement(s string) bool {
 		}
 		return true
 	case "RESET", "DISCARD", "DEALLOCATE":
-		return true
+		return hasKeywordBoundary(rest, len(kw))
 	case "SHOW":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && (strings.EqualFold(fields[1], "TABLES") || strings.EqualFold(normalizeShowParam(fields), "search_path")) {
 			return false
@@ -2851,6 +2866,9 @@ func describeSessionStatement(s string) ([]colDesc, bool) {
 	kw, rest := firstKeywordUpperAndRest(s)
 	switch kw {
 	case "SHOW":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return nil, false
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && !strings.EqualFold(fields[1], "TABLES") {
 			return []colDesc{{Name: normalizeShowParam(fields), OID: OIDText}}, true
@@ -2921,6 +2939,9 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 	kw, rest := firstKeywordUpperAndRest(s)
 	switch kw {
 	case "SET":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false, nil
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
@@ -2954,6 +2975,9 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("SET")
 
 	case "SHOW":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false, nil
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "TABLES") {
 			return false, nil // Forward SHOW TABLES to TreeDB/sql.
@@ -2981,12 +3005,18 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("SHOW")
 
 	case "RESET":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false, nil
+		}
 		if handled, err := c.handleIsolation(rest); handled {
 			return true, err
 		}
 		return true, c.wc.writeCommandComplete("RESET")
 
 	case "DISCARD":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false, nil
+		}
 		fields := strings.Fields(rest)
 		all := len(fields) > 1 && strings.EqualFold(fields[1], "ALL")
 		if all && (c.tx != nil || c.implicitTx != nil) {
@@ -3009,6 +3039,9 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 
 	case "DEALLOCATE":
+		if !hasKeywordBoundary(rest, len(kw)) {
+			return false, nil
+		}
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[len(fields)-1], "ALL") {
 			for name, ps := range c.stmts {
@@ -6443,6 +6476,10 @@ func firstKeywordUpper(s string) string {
 	return kw
 }
 
+func isLeadingSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
 // skipLeadingSQLSpaceAndComments advances past ASCII whitespace, -- line
 // comments, and PostgreSQL nested /* ... */ block comments. Returns (pos, true)
 // on success or (len(s), false) on an unterminated block comment.
@@ -6451,13 +6488,13 @@ func skipLeadingSQLSpaceAndComments(s string) (int, bool) {
 	n := len(s)
 	for i < n {
 		c := s[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+		if isLeadingSpaceByte(c) {
 			i++
 			continue
 		}
 		if c == '-' && i+1 < n && s[i+1] == '-' {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && s[i] != '\r' {
 				i++
 			}
 			continue
@@ -6697,24 +6734,18 @@ func firstKeywordUpperAndRest(s string) (string, string) {
 		return "", ""
 	}
 	b := s[start]
-	if isSQLIdentStart(b) {
-		end := start + 1
-		for end < len(s) && isSQLIdentContinue(s[end]) {
-			end++
-		}
-		raw := s[start:end]
-		if kw, known := canonicalSQLKeywordUpper(raw); known {
-			return kw, s[start:]
-		}
-		return strings.ToUpper(raw), s[start:]
-	}
-	// Fallback to the full lexer for quoted identifiers or punctuation tokens.
-	lex := tdbsql.NewLexer(s[start:])
-	tok := lex.Next()
-	if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokError {
+	if !isSQLIdentStart(b) {
 		return "", ""
 	}
-	return strings.ToUpper(tok.Raw), s[start:]
+	end := start + 1
+	for end < len(s) && isSQLIdentContinue(s[end]) {
+		end++
+	}
+	raw := s[start:end]
+	if kw, known := canonicalSQLKeywordUpper(raw); known {
+		return kw, s[start:]
+	}
+	return strings.ToUpper(raw), s[start:]
 }
 
 // matchSessionSelect matches the 4 short built-in session SELECT shortcuts
@@ -6761,19 +6792,4 @@ func matchSessionSelect(s string) string {
 
 func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-func normalizeNoSpaceLower(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if !isSpaceByte(s[i]) {
-			c := s[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
 }

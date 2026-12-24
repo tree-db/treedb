@@ -2042,43 +2042,56 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
 				if uint64(needRows) <= ^uint64(0)/rowSize {
 					exactCharge := memtable.COWAllocationCharge(uint64(needRows) * rowSize)
-					targetCap := needRows
 					baseCap := cap(g.rows.rows)
 					if baseCap < len(g.rows.inlineRows) {
 						baseCap = len(g.rows.inlineRows)
 					}
-					if baseCap <= maxInt/2 && baseCap*2 > needRows {
-						doubledCap := baseCap * 2
-						if uint64(doubledCap) <= ^uint64(0)/rowSize {
-							doubledCharge := memtable.COWAllocationCharge(uint64(doubledCap) * rowSize)
-							if doubledCharge == exactCharge {
-								targetCap = doubledCap
-							} else {
-								// Only double beyond needRows when ample COW headroom
-								// exists beyond doubledCharge plus the mandatory
-								// downstream WAL payload and member-slot charges.
-								memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
-								slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
-								if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {
-									downstream := memberCharge + slotCharge
-									if doubledCharge <= ^uint64(0)-downstream && t.hasSpeculativeHeadroom(doubledCharge+downstream) {
-										targetCap = doubledCap
-									}
-								}
+					geometricCap := needRows
+					if baseCap <= maxInt/2 && baseCap*2 > geometricCap {
+						geometricCap = baseCap * 2
+					}
+					// Use the largest capacity up to geometricCap that fits within
+					// exactCharge (zero extra COW bytes) before considering any
+					// extra reservation.
+					sameChargeCap := needRows
+					if geometricCap > needRows {
+						cand := exactCharge / rowSize
+						if cand > uint64(geometricCap) {
+							cand = uint64(geometricCap)
+						}
+						for cand > uint64(needRows) && memtable.COWAllocationCharge(cand*rowSize) > exactCharge {
+							cand--
+						}
+						if cand > uint64(needRows) {
+							sameChargeCap = int(cand)
+						}
+					}
+					targetCap := sameChargeCap
+					if geometricCap > sameChargeCap && uint64(geometricCap) <= ^uint64(0)/rowSize {
+						doubledCharge := memtable.COWAllocationCharge(uint64(geometricCap) * rowSize)
+						// Only double beyond sameChargeCap when ample COW headroom
+						// exists beyond doubledCharge plus the mandatory downstream
+						// WAL payload and member-slot charges.
+						memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
+						slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
+						if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {
+							downstream := memberCharge + slotCharge
+							if doubledCharge <= ^uint64(0)-downstream && t.hasSpeculativeHeadroom(doubledCharge+downstream) {
+								targetCap = geometricCap
 							}
 						}
 					}
 					targetCharge := exactCharge
-					if targetCap != needRows {
+					if targetCap != sameChargeCap {
 						targetCharge = memtable.COWAllocationCharge(uint64(targetCap) * rowSize)
 					}
 					if admitErr := t.admitStage(g, targetCharge); admitErr == nil {
 						next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
 						copy(next, g.rows.rows)
 						g.rows.rows = next
-					} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) {
+					} else if targetCap > sameChargeCap && errors.Is(admitErr, memtable.ErrCOWCapacity) {
 						if exactErr := t.admitStage(g, exactCharge); exactErr == nil {
-							next := make([]nativeJSONRow, len(g.rows.rows), needRows)
+							next := make([]nativeJSONRow, len(g.rows.rows), sameChargeCap)
 							copy(next, g.rows.rows)
 							g.rows.rows = next
 						} else if !errors.Is(exactErr, memtable.ErrCOWCapacity) {

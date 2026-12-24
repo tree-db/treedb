@@ -1579,9 +1579,17 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		t.Fatalf("tight-budget exact row growth InsertBatchInto failed (exactNeed=%d slack=%d penalty=%d): %v",
 			exactNeed, slack, doublingPenalty, err)
 	}
-	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != 17 || gotCap != 17 {
+	wantSameChargeCap := exactRowCharge / rowSize
+	if wantSameChargeCap > 32 {
+		wantSameChargeCap = 32
+	}
+	for wantSameChargeCap > 17 && memtable.COWAllocationCharge(wantSameChargeCap*rowSize) > exactRowCharge {
+		wantSameChargeCap--
+	}
+
+	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != 17 || gotCap != int(wantSameChargeCap) {
 		_ = txTight.Close()
-		t.Fatalf("tight-budget row backing len=%d cap=%d, want 17/17", gotLen, gotCap)
+		t.Fatalf("tight-budget row backing len=%d cap=%d, want 17/%d", gotLen, gotCap, wantSameChargeCap)
 	}
 	if gotStageDelta := txTight.bindings[0].stageCharge - tightStageBefore; gotStageDelta != exactStageNeed {
 		_ = txTight.Close()
@@ -1602,6 +1610,65 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 	}
 	if err := verify.Close(); err != nil {
 		t.Fatal(err)
+	}
+
+	// 3. Repeated single-row inserts under sustained COW pressure (< 512 KiB
+	//    headroom): verify the same-charge spare capacity (wantSameChargeCap > 17)
+	//    is reused across subsequent single-row inserts with zero reallocation!
+	if wantSameChargeCap > 17 {
+		txReuse, err := mgr.nativeJSON.Begin("row_tight")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reusePrimeIDs := make([][]byte, 16)
+		for i := 0; i < 16; i++ {
+			reusePrimeIDs[i] = []byte(fmt.Sprintf("r-%02d", i))
+		}
+		if err := txReuse.InsertBatchInto("row_tight", reusePrimeIDs, primeDocs); err != nil {
+			_ = txReuse.Close()
+			t.Fatal(err)
+		}
+		pressureBlocker, err := budget.AcquireExternal(0)
+		if err != nil {
+			_ = txReuse.Close()
+			t.Fatal(err)
+		}
+		if err := pressureBlocker.Resize(remainingHeadroom() - (200 << 10)); err != nil {
+			pressureBlocker.Close()
+			_ = txReuse.Close()
+			t.Fatal(err)
+		}
+		if err := txReuse.InsertBatchInto("row_tight", [][]byte{[]byte("r-16")}, [][]byte{[]byte(`{"v":16}`)}); err != nil {
+			pressureBlocker.Close()
+			_ = txReuse.Close()
+			t.Fatalf("17th single-row insert under pressure failed: %v", err)
+		}
+		ptr17 := &txReuse.bindings[0].rows.rows[0]
+		cap17 := cap(txReuse.bindings[0].rows.rows)
+		if cap17 != int(wantSameChargeCap) {
+			pressureBlocker.Close()
+			_ = txReuse.Close()
+			t.Fatalf("17th row under pressure cap=%d, want %d", cap17, wantSameChargeCap)
+		}
+		for idx := 17; idx < cap17; idx++ {
+			id := []byte(fmt.Sprintf("r-%02d", idx))
+			doc := []byte(fmt.Sprintf(`{"v":%d}`, idx))
+			if err := txReuse.InsertBatchInto("row_tight", [][]byte{id}, [][]byte{doc}); err != nil {
+				pressureBlocker.Close()
+				_ = txReuse.Close()
+				t.Fatalf("row %d single-row insert under pressure failed: %v", idx+1, err)
+			}
+			if cap(txReuse.bindings[0].rows.rows) != cap17 || &txReuse.bindings[0].rows.rows[0] != ptr17 {
+				pressureBlocker.Close()
+				_ = txReuse.Close()
+				t.Fatalf("row %d unexpectedly reallocated same-charge spare backing: cap=%d (was %d)",
+					idx+1, cap(txReuse.bindings[0].rows.rows), cap17)
+			}
+		}
+		pressureBlocker.Close()
+		if err := txReuse.Commit(); err != nil {
+			t.Fatalf("repeated single-row inserts under pressure Commit failed: %v", err)
+		}
 	}
 
 	if err := closeAll(); err != nil {

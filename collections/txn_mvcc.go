@@ -141,8 +141,6 @@ func rowLockModesConflict(held, requested RowLockMode) bool {
 	return held.isExclusive() || requested.isExclusive()
 }
 
-var txnManagerRowLocks sync.Map // *CollectionManager -> *txnRowLockTable
-
 var txnRowLockEntryPool = sync.Pool{
 	New: func() any {
 		return &txnRowLockEntry{}
@@ -212,17 +210,18 @@ type txnKeyVerShard struct {
 }
 
 type txnCommitShardTable struct {
-	shards           [txnKeyVerShards]txnKeyVerShard
-	dirtyMask        atomic.Uint64
-	colVerMu         sync.Mutex
-	colVerDirty      atomic.Bool
-	inFlightCols     map[string]int
-	collectionVer    map[string]uint64
-	colVerPruneAt    int
-	inFlightCount    atomic.Int64
-	commitSerialized atomic.Bool
-	evictedSeqMax    atomic.Uint64
-	totalKeyVer      atomic.Int64
+	shards            [txnKeyVerShards]txnKeyVerShard
+	dirtyMask         atomic.Uint64
+	colVerMu          sync.Mutex
+	colVerDirty       atomic.Bool
+	inFlightCols      map[string]int
+	collectionVer     map[string]uint64
+	colVerPruneAt     int
+	inFlightCount     atomic.Int64
+	commitSerialized  atomic.Bool
+	evictedSeqMax     atomic.Uint64
+	totalKeyVer       atomic.Int64
+	reclaimShardScans atomic.Uint64
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
@@ -306,38 +305,48 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 	return deleted
 }
 
-func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx int, minSeq uint64) int {
-	reclaimed := 0
-	// 1. Prune any other shards already held by the caller in heldMask.
-	otherHeld := heldMask &^ (uint64(1) << uint(curIdx))
+func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx int, minSeq uint64, scannedMask *uint64) int {
+	// 1. Prune any other un-scanned shards already held by the caller in heldMask.
+	otherHeld := heldMask &^ (uint64(1) << uint(curIdx)) &^ *scannedMask
 	for m := otherHeld; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros64(m)
+		*scannedMask |= uint64(1) << uint(idx)
 		other := &cs.shards[idx]
-		if len(other.keyVer) > 0 {
-			if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
-				updateShardPruneAtLocked(other)
-				reclaimed += deleted
-			}
+		if len(other.keyVer) == 0 {
+			continue
+		}
+		cs.reclaimShardScans.Add(1)
+		if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
+			updateShardPruneAtLocked(other)
+			return deleted
 		}
 	}
-	// 2. Opportunistically prune dirty unlocked shards using non-blocking TryLock()
-	// so lock order is never violated and deadlock is impossible.
-	candidates := cs.dirtyMask.Load() &^ heldMask
+	// 2. Opportunistically prune un-scanned dirty unlocked shards using
+	// non-blocking TryLock() so lock order is never violated and deadlock is
+	// impossible. Stop as soon as any shard frees >= 1 slot so we avoid
+	// scanning remaining shards unnecessarily.
+	candidates := cs.dirtyMask.Load() &^ heldMask &^ *scannedMask
 	for m := candidates; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros64(m)
 		other := &cs.shards[idx]
 		if !other.mu.TryLock() {
 			continue
 		}
+		*scannedMask |= uint64(1) << uint(idx)
+		var deleted int
 		if len(other.keyVer) > 0 {
-			if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
+			cs.reclaimShardScans.Add(1)
+			deleted = cs.pruneStaleShardLocked(other, minSeq)
+			if deleted > 0 {
 				updateShardPruneAtLocked(other)
-				reclaimed += deleted
 			}
 		}
 		other.mu.Unlock()
+		if deleted > 0 {
+			return deleted
+		}
 	}
-	return reclaimed
+	return 0
 }
 
 func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64) int {
@@ -421,7 +430,6 @@ type txnRowLockTable struct {
 	waitMu      sync.Mutex
 	waiting     map[*Transaction]txnRowLockWaiter
 	waiterCount atomic.Int64
-	commit      txnCommitShardTable
 }
 
 func (t *txnRowLockTable) markShardDirty(idx uint64) {
@@ -432,27 +440,30 @@ func (t *txnRowLockTable) markShardDirty(idx uint64) {
 	t.dirtyMask.Or(bit)
 }
 
-var txnManagerCommitState sync.Map // *CollectionManager -> *txnCommitShardTable (fallback for mock managers with nil db/nativeJSON)
+func (m *CollectionManager) closeTxnRowLocks() {
+	if m == nil {
+		return
+	}
+	if tbl := m.txnRowLocks.Swap(nil); tbl != nil {
+		tbl.wakeAllAndClear()
+	}
+}
 
 func getTxnCommitState(m *CollectionManager) *txnCommitShardTable {
 	if m == nil {
 		return &txnCommitShardTable{}
 	}
-	if v, ok := txnManagerRowLocks.Load(m); ok {
-		return &v.(*txnRowLockTable).commit
+	if cs := m.txnCommitShards.Load(); cs != nil {
+		return cs
 	}
-	if !m.isClosing() {
-		return &getRowLockTable(m).commit
+	cs := &txnCommitShardTable{}
+	if m.txnCommitShards.CompareAndSwap(nil, cs) {
+		return cs
 	}
-	if !m.closing.Load() && m.db == nil && m.nativeJSON == nil {
-		if v, ok := txnManagerCommitState.Load(m); ok {
-			return v.(*txnCommitShardTable)
-		}
-		cs := &txnCommitShardTable{}
-		actual, _ := txnManagerCommitState.LoadOrStore(m, cs)
-		return actual.(*txnCommitShardTable)
+	if existing := m.txnCommitShards.Load(); existing != nil {
+		return existing
 	}
-	return &txnCommitShardTable{}
+	return cs
 }
 
 func (m *CollectionManager) currentELRTicket() uint64 {
@@ -545,18 +556,37 @@ func txnRowLockShardIndex(key txnKeyID) uint64 {
 }
 
 func getRowLockTable(m *CollectionManager) *txnRowLockTable {
-	if v, ok := txnManagerRowLocks.Load(m); ok {
-		return v.(*txnRowLockTable)
+	if m == nil {
+		tbl := &txnRowLockTable{}
+		tbl.wakeAllAndClear()
+		return tbl
+	}
+	if tbl := m.txnRowLocks.Load(); tbl != nil {
+		if m.isClosing() {
+			m.txnRowLocks.CompareAndSwap(tbl, nil)
+			tbl.wakeAllAndClear()
+		}
+		return tbl
 	}
 	tbl := &txnRowLockTable{}
 	if m.isClosing() {
 		tbl.wakeAllAndClear()
 		return tbl
 	}
-	actual, _ := txnManagerRowLocks.LoadOrStore(m, tbl)
-	out := actual.(*txnRowLockTable)
+	if m.txnRowLocks.CompareAndSwap(nil, tbl) {
+		if m.isClosing() {
+			m.txnRowLocks.CompareAndSwap(tbl, nil)
+			tbl.wakeAllAndClear()
+		}
+		return tbl
+	}
+	out := m.txnRowLocks.Load()
+	if out == nil {
+		tbl.wakeAllAndClear()
+		return tbl
+	}
 	if m.isClosing() {
-		txnManagerRowLocks.CompareAndDelete(m, out)
+		m.txnRowLocks.CompareAndSwap(out, nil)
 		out.wakeAllAndClear()
 	}
 	return out
@@ -1274,7 +1304,9 @@ func (tx *Transaction) getRowLockTable() *txnRowLockTable {
 	if tx.rowLockTable != nil {
 		return tx.rowLockTable
 	}
-	return getRowLockTable(tx.manager)
+	tbl := getRowLockTable(tx.manager)
+	tx.rowLockTable = tbl
+	return tbl
 }
 
 func (tx *Transaction) getCommitState() *txnCommitShardTable {
@@ -1353,12 +1385,10 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		m.txnCommitMu.RUnlock()
 		return nil, backenddb.ErrClosed
 	}
-	tbl := getRowLockTable(m)
 	tx := &Transaction{
-		manager:      m,
-		opts:         opt,
-		rowLockTable: tbl,
-		commitState:  &tbl.commit,
+		manager:     m,
+		opts:        opt,
+		commitState: getTxnCommitState(m),
 	}
 	// Increment activeTxnCount and register tx in txnActiveSeqs atomically
 	// BEFORE loading txnSeq so concurrent RLock finishInFlight commits that
@@ -3905,9 +3935,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	if len(tx.rowLocks) > 0 {
 		tbl := tx.rowLockTable
 		if tbl == nil {
-			if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-				tbl = v.(*txnRowLockTable)
-			}
+			tbl = tx.manager.txnRowLocks.Load()
 		}
 		if tbl != nil {
 			tbl.clearWait(tx)
@@ -3917,9 +3945,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	} else {
 		tbl := tx.rowLockTable
 		if tbl == nil {
-			if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-				tbl = v.(*txnRowLockTable)
-			}
+			tbl = tx.manager.txnRowLocks.Load()
 		}
 		if tbl != nil {
 			tbl.clearWait(tx)
@@ -4322,16 +4348,14 @@ func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) boo
 }
 
 func (m *CollectionManager) resetTxnVersionTrackingLocked() {
-	if v, ok := txnManagerRowLocks.Load(m); ok {
-		tbl := v.(*txnRowLockTable)
-		tbl.commit.reset()
-		tbl.resetIdleOversized()
-		if m.isClosing() {
-			txnManagerRowLocks.CompareAndDelete(m, tbl)
-		}
+	if cs := m.txnCommitShards.Load(); cs != nil {
+		cs.reset()
 	}
-	if v, ok := txnManagerCommitState.LoadAndDelete(m); ok {
-		v.(*txnCommitShardTable).reset()
+	if tbl := m.txnRowLocks.Load(); tbl != nil {
+		tbl.resetIdleOversized()
+		if m.isClosing() && m.txnRowLocks.CompareAndSwap(tbl, nil) {
+			tbl.wakeAllAndClear()
+		}
 	}
 }
 
@@ -4366,6 +4390,10 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 }
 
 func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, heldShardMask uint64, newSeq uint64) {
+	// Track shards already scanned for stale entries during this recording pass
+	// so multi-key commits at a live-pinned global cap scan each shard at most
+	// once rather than O(keys * shards).
+	var crossScannedMask uint64
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			continue
@@ -4386,8 +4414,10 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				if e, exists := s.keyVer[k]; exists && e != nil {
 					// Mutate the entry pointer in place so Go 1.26 map
 					// assignment never replaces the cloned stored key string
-					// with an InsertBatch idSlab slice.
-					e.ver = newSeq
+					// with an InsertBatch idSlab slice. Keep monotonic max.
+					if newSeq > e.ver {
+						e.ver = newSeq
+					}
 					continue
 				}
 			}
@@ -4405,11 +4435,18 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			reserved := cs.tryReserveKeyVerSlot()
 			if !reserved {
 				minSeq := tx.manager.minActiveTxnSeq(tx)
-				if cs.pruneStaleShardLocked(s, minSeq) > 0 {
-					updateShardPruneAtLocked(s)
-					reserved = cs.tryReserveKeyVerSlot()
+				shardBit := uint64(1) << uint(shardIdx)
+				if crossScannedMask&shardBit == 0 {
+					crossScannedMask |= shardBit
+					if cs.pruneStaleShardLocked(s, minSeq) > 0 {
+						updateShardPruneAtLocked(s)
+						reserved = cs.tryReserveKeyVerSlot()
+					}
 				}
-				if !reserved && cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, minSeq) > 0 {
+				for !reserved {
+					if cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, minSeq, &crossScannedMask) == 0 {
+						break
+					}
 					reserved = cs.tryReserveKeyVerSlot()
 				}
 			}
@@ -4462,7 +4499,9 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 	wroteCol := false
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			cs.collectionVer[colName] = newSeq
+			if newSeq > cs.collectionVer[colName] {
+				cs.collectionVer[colName] = newSeq
+			}
 			wroteCol = true
 			continue
 		}
@@ -4478,7 +4517,9 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 				break
 			}
 			if wroteAny {
-				cs.collectionVer[colName] = newSeq
+				if newSeq > cs.collectionVer[colName] {
+					cs.collectionVer[colName] = newSeq
+				}
 				wroteCol = true
 			}
 		}

@@ -911,7 +911,7 @@ func TestTxnConcurrentNativeCommit64StressW6C4(t *testing.T) {
 	if got := tbl.totalLocks(); got != 0 {
 		t.Fatalf("leaked row locks: %d", got)
 	}
-	cs := &tbl.commit
+	cs := getTxnCommitState(mgr)
 	if got := cs.inFlightCount.Load(); got != 0 {
 		t.Fatalf("leaked inFlightCount: %d", got)
 	}
@@ -2011,6 +2011,7 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	ctx := context.Background()
 	_, mgr := w6c4OpenFastNativeDB(t, "idle_dirty")
 	tbl := getRowLockTable(mgr)
+	cs := getTxnCommitState(mgr)
 
 	// 1. Lone read-only transaction close must touch 0 shards on both tables.
 	// Hold locks on clean shards 7 (row locks) and 11 (commit keyVer); if reset
@@ -2020,20 +2021,20 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 		t.Fatalf("begin roTx: %v", err)
 	}
 	tbl.shards[7].mu.Lock()
-	tbl.commit.shards[11].mu.Lock()
+	cs.shards[11].mu.Lock()
 	done := make(chan error, 1)
 	go func() {
 		done <- roTx.Abort()
 	}()
 	select {
 	case err := <-done:
-		tbl.commit.shards[11].mu.Unlock()
+		cs.shards[11].mu.Unlock()
 		tbl.shards[7].mu.Unlock()
 		if err != nil {
 			t.Fatalf("roTx.Abort: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		tbl.commit.shards[11].mu.Unlock()
+		cs.shards[11].mu.Unlock()
 		tbl.shards[7].mu.Unlock()
 		t.Fatalf("lone read-only transaction close blocked on clean shard mutex (full 64-shard sweep occurred)")
 	}
@@ -2045,7 +2046,6 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 		t.Fatalf("begin tx: %v", err)
 	}
 	// Dirty commit shard 3 with keyVer + evictedSeq + oversized empty inFlight.
-	cs := &tbl.commit
 	cs.shards[3].mu.Lock()
 	cs.shards[3].keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "idle_dirty", docID: "d1"}: {ver: 9}}
 	cs.shards[3].peakEntries = txnKeyVerShardMaxEntries + 10
@@ -2097,6 +2097,238 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	if !locks5Nil || peak5 != 0 || tbl.dirtyMask.Load() != 0 {
 		t.Fatalf("dirty row-lock shard 5 not cleaned: locksNil=%v peak=%d dirtyMask=%#x", locks5Nil, peak5, tbl.dirtyMask.Load())
 	}
+}
+
+func TestTxnCollectionVerMonotonicOutOfOrderRLockW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(10)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	ssiTx := &Transaction{
+		manager:  mgr,
+		opts:     TransactionOptions{Isolation: IsolationSerializable},
+		startSeq: 10,
+		collections: map[string]*txnCollectionState{
+			"orders": {name: "orders", scanned: true},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(ssiTx, ssiTx.startSeq)
+
+	txHigh := &Transaction{
+		manager:  mgr,
+		startSeq: 9,
+		collections: map[string]*txnCollectionState{
+			"orders": {
+				name:      "orders",
+				hasWrites: true,
+				writes:    map[string]txnStagedWrite{"k2": {op: txnOpPut, docID: []byte("k2")}},
+			},
+		},
+	}
+	txLow := &Transaction{
+		manager:  mgr,
+		startSeq: 9,
+		collections: map[string]*txnCollectionState{
+			"orders": {
+				name:      "orders",
+				hasWrites: true,
+				writes:    map[string]txnStagedWrite{"k1": {op: txnOpPut, docID: []byte("k1")}},
+			},
+		},
+	}
+
+	cs := getTxnCommitState(mgr)
+	// Out-of-order RLock finishInFlight arrival: higher seq=11 enters colVerMu first,
+	// then lower seq=10 enters second and must NOT regress collectionVer["orders"].
+	cs.colVerMu.Lock()
+	txHigh.recordCommittedCollectionsLocked(cs, 11)
+	txLow.recordCommittedCollectionsLocked(cs, 10)
+	gotColVer := cs.collectionVer["orders"]
+	cs.colVerMu.Unlock()
+
+	if gotColVer != 11 {
+		t.Fatalf("collectionVer[orders] regressed on out-of-order lower seq: got %d want 11", gotColVer)
+	}
+	if !ssiTx.checkCollectionVersionConflictLocked("orders") {
+		t.Fatalf("IsolationSerializable tx at startSeq=10 missed seq=11 commit after out-of-order seq=10 update")
+	}
+
+	// Out-of-order lower seq on an existing keyVer entry must also not regress e.ver.
+	mgr.activeTxnCount.Add(1)
+	txHigh.recordCommittedKeysLocked(11)
+	txHigh.recordCommittedKeysLocked(9)
+	idx := txnKeyShardIndex("orders", "k2")
+	cs.shards[idx].mu.Lock()
+	e := cs.shards[idx].keyVer[txnKeyID{collection: "orders", docID: "k2"}]
+	cs.shards[idx].mu.Unlock()
+	if e == nil || e.ver != 11 {
+		t.Fatalf("keyVer[orders/k2] regressed on out-of-order lower seq: %+v want ver=11", e)
+	}
+
+	mgr.activeTxnCount.Add(-1)
+	mgr.unregisterActiveTxn(ssiTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnKeyVerBoundedCrossShardReclaimLivePinnedW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(2)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	// Long-lived transaction pins all ver=2 entries as live across all 64 shards.
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: map[string]*txnCollectionState{"pin": {name: "pin"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	cs := getTxnCommitState(mgr)
+	// Seed 1 live entry in every shard (0..63) and set totalKeyVer to hard cap.
+	seeded := 0
+	for i := 0; seeded < txnKeyVerShards; i++ {
+		k := fmt.Sprintf("live-%d", i)
+		idx := txnKeyShardIndex("pin", k)
+		cs.shards[idx].mu.Lock()
+		if len(cs.shards[idx].keyVer) == 0 {
+			cs.shards[idx].keyVer = map[txnKeyID]*txnKeyVerEntry{
+				{collection: "pin", docID: k}: {ver: 2},
+			}
+			cs.shards[idx].pruneAt = txnKeyVerShardMaxEntries
+			cs.markShardDirty(idx)
+			seeded++
+		}
+		cs.shards[idx].mu.Unlock()
+	}
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
+	cs.reclaimShardScans.Store(0)
+
+	// Build a 256-key multi-shard commit (4 new keys per shard across all 64 shards).
+	const keysPerShard = 4
+	writes := make(map[string]txnStagedWrite, txnKeyVerShards*keysPerShard)
+	counts := [txnKeyVerShards]int{}
+	rem := txnKeyVerShards * keysPerShard
+	for i := 0; rem > 0; i++ {
+		k := fmt.Sprintf("new-%d", i)
+		idx := txnKeyShardIndex("pin", k)
+		if counts[idx] < keysPerShard {
+			counts[idx]++
+			writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+			rem--
+		}
+	}
+
+	writer := &Transaction{
+		manager:  mgr,
+		startSeq: 2,
+		collections: map[string]*txnCollectionState{
+			"pin": {name: "pin", hasWrites: true, writes: writes},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer, writer.startSeq)
+
+	seq3 := mgr.txnSeq.Add(1)
+	writer.recordCommittedKeysLocked(seq3)
+	mgr.unregisterActiveTxn(writer)
+	mgr.activeTxnCount.Add(-1)
+
+	scans := cs.reclaimShardScans.Load()
+	if scans > txnKeyVerShards {
+		t.Fatalf("cross-shard reclaim scans not bounded per commit pass: scans=%d > %d", scans, txnKeyVerShards)
+	}
+	if got := cs.totalKeyVer.Load(); got > txnKeyVerHardMaxEntries {
+		t.Fatalf("totalKeyVer exceeded hard cap: got %d > %d", got, txnKeyVerHardMaxEntries)
+	}
+
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnHooklessManagerNoGlobalRegistryAndCloseWakesWaitersW6C4(t *testing.T) {
+	// 1. A hookless manager dropped without Close() stores its tables strictly
+	// on its own atomic.Pointer fields with zero global registry involvement.
+	hookless := &CollectionManager{}
+	cs := getTxnCommitState(hookless)
+	if hookless.txnCommitShards.Load() != cs {
+		t.Fatalf("hookless manager did not store commit shard table on m.txnCommitShards")
+	}
+	// Post-close/hookless getRowLockTable returns a retired table without storing.
+	retiredTbl := getRowLockTable(hookless)
+	if hookless.txnRowLocks.Load() != nil {
+		t.Fatalf("hookless manager unexpectedly stored txnRowLocks while closing/db==nil")
+	}
+	if _, _, _, closed := retiredTbl.tryAcquireCore(txnKeyID{collection: "c", docID: "1"}, &Transaction{}, RowLockModeUpdate, true); !closed {
+		t.Fatalf("expected retired row-lock table for hookless nil-db manager")
+	}
+
+	// 2. Real open manager wakes blocked row-lock waiters on Close() and detaches m.txnRowLocks.
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileNoWALFast, t.TempDir()))
+	if err != nil {
+		t.Fatalf("open semantic db: %v", err)
+	}
+	t.Cleanup(func() { _ = pubDB.Close() })
+	d, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "wake_close"}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+
+	tx1, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin tx1: %v", err)
+	}
+	tx2, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("begin tx2: %v", err)
+	}
+	ctx := context.Background()
+	if acq, err := tx1.LockKey(ctx, "wake_close", []byte("k1"), RowLockModeUpdate, false, false); err != nil || !acq {
+		_ = tx1.Abort()
+		_ = tx2.Abort()
+		t.Fatalf("tx1 LockKey: acq=%v err=%v", acq, err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		_, lockErr := tx2.LockKey(ctx, "wake_close", []byte("k1"), RowLockModeUpdate, false, false)
+		waitDone <- lockErr
+	}()
+	// Wait until tx2 is actively waiting in the row-lock table.
+	tbl := mgr.txnRowLocks.Load()
+	if tbl == nil {
+		t.Fatalf("expected mgr.txnRowLocks to be populated while lock is held")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for tbl.waiterCount.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for tx2 to block on row lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	select {
+	case err := <-waitDone:
+		if !errors.Is(err, backenddb.ErrClosed) {
+			t.Fatalf("waiter after mgr.Close returned %v, want ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("row-lock waiter not woken by mgr.Close()")
+	}
+	if mgr.txnRowLocks.Load() != nil {
+		t.Fatalf("expected mgr.txnRowLocks == nil after mgr.Close()")
+	}
+	_ = tx1.Abort()
+	_ = tx2.Abort()
 }
 
 func BenchmarkTxnRowLockUncontended(b *testing.B) {

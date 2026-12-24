@@ -385,7 +385,7 @@ func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
 func BenchmarkTxnRowLockTableStriped(b *testing.B) {
 	mgr := &CollectionManager{}
 	tbl := getRowLockTable(mgr)
-	defer txnManagerRowLocks.Delete(mgr)
+	defer mgr.closeTxnRowLocks()
 
 	b.RunParallel(func(pb *testing.PB) {
 		tx := &Transaction{manager: mgr}

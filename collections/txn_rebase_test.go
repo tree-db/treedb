@@ -2096,17 +2096,17 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		}
 
 		// Calling getRowLockTable after Close must return a retired table and
-		// must not leave an entry in txnManagerRowLocks.
+		// must not retain a table on mgr.txnRowLocks.
 		afterTbl := getRowLockTable(mgr)
 		if _, _, _, closed := afterTbl.tryAcquireCore(key, waiter, RowLockModeUpdate, true); !closed {
 			_ = holder.Abort()
 			_ = waiter.Abort()
 			t.Fatalf("post-close getRowLockTable returned non-retired table")
 		}
-		if _, present := txnManagerRowLocks.Load(mgr); present {
+		if mgr.txnRowLocks.Load() != nil {
 			_ = holder.Abort()
 			_ = waiter.Abort()
-			t.Fatalf("post-close getRowLockTable leaked entry in txnManagerRowLocks")
+			t.Fatalf("post-close getRowLockTable retained entry on mgr.txnRowLocks")
 		}
 
 		_ = holder.Abort()

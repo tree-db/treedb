@@ -300,63 +300,71 @@ func TestCollectionUpdateBatchContext_DoesNotRetryPolicyHookErrors(t *testing.T)
 	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
 	sentinel := errors.New("custom policy failure")
 
-	t.Run("WritePreimageCheckNotRetried", func(t *testing.T) {
-		calls := 0
-		col.SetRLSPolicy(RLSPolicy{
-			Enabled:     true,
-			TenantField: "tenant_id",
-			WritePreimageCheck: func(context.Context, Principal, []byte) error {
-				calls++
-				if calls == 1 {
-					return sentinel
-				}
-				return nil
-			},
-		})
-		_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
-			{
-				DocumentID: []byte("d1"),
-				Update: func([]byte) ([]byte, bool, error) {
-					return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+	for _, tc := range []struct {
+		name      string
+		policyErr error
+	}{
+		{name: "CustomSentinel", policyErr: sentinel},
+		{name: "ErrConcurrentMutation", policyErr: ErrConcurrentMutation},
+	} {
+		t.Run("WritePreimageCheckNotRetried/"+tc.name, func(t *testing.T) {
+			calls := 0
+			col.SetRLSPolicy(RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+				WritePreimageCheck: func(context.Context, Principal, []byte) error {
+					calls++
+					if calls == 1 {
+						return tc.policyErr
+					}
+					return nil
 				},
-			},
+			})
+			_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+				{
+					DocumentID: []byte("d1"),
+					Update: func([]byte) ([]byte, bool, error) {
+						return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+					},
+				},
+			})
+			if !errors.Is(err, tc.policyErr) {
+				t.Fatalf("err=%v want %v", err, tc.policyErr)
+			}
+			if calls != 1 {
+				t.Fatalf("WritePreimageCheck calls=%d want 1 (must not retry policy errors)", calls)
+			}
 		})
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("err=%v want %v", err, sentinel)
-		}
-		if calls != 1 {
-			t.Fatalf("WritePreimageCheck calls=%d want 1 (must not retry policy errors)", calls)
-		}
-	})
 
-	t.Run("WriteCheckNotRetried", func(t *testing.T) {
-		calls := 0
-		col.SetRLSPolicy(RLSPolicy{
-			Enabled:     true,
-			TenantField: "tenant_id",
-			WriteCheck: func(context.Context, Principal, []byte) error {
-				calls++
-				if calls == 1 {
-					return sentinel
-				}
-				return nil
-			},
-		})
-		_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
-			{
-				DocumentID: []byte("d1"),
-				Update: func([]byte) ([]byte, bool, error) {
-					return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+		t.Run("WriteCheckNotRetried/"+tc.name, func(t *testing.T) {
+			calls := 0
+			col.SetRLSPolicy(RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+				WriteCheck: func(context.Context, Principal, []byte) error {
+					calls++
+					if calls == 1 {
+						return tc.policyErr
+					}
+					return nil
 				},
-			},
+			})
+			_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+				{
+					DocumentID: []byte("d1"),
+					Update: func([]byte) ([]byte, bool, error) {
+						return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+					},
+				},
+			})
+			if !errors.Is(err, tc.policyErr) {
+				t.Fatalf("err=%v want %v", err, tc.policyErr)
+			}
+			if calls != 1 {
+				t.Fatalf("WriteCheck calls=%d want 1 (must not retry policy errors)", calls)
+			}
 		})
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("err=%v want %v", err, sentinel)
-		}
-		if calls != 1 {
-			t.Fatalf("WriteCheck calls=%d want 1 (must not retry policy errors)", calls)
-		}
-	})
+	}
 }
 
 func TestCollectionUpdateBatchContext_HiddenRowExcludedFromLastUpdateStats(t *testing.T) {

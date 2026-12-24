@@ -7,6 +7,36 @@ import (
 	"sync"
 )
 
+// rlsTerminalError wraps an RLS authorization or materialization error without
+// exposing Unwrap so batch mutation retry classifiers (e.g. ErrConcurrentMutation)
+// never re-execute a rejected policy hook. UpdateBatchContext unwraps it back
+// to the caller's original error before returning.
+type rlsTerminalError struct {
+	err error
+}
+
+func (e *rlsTerminalError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func unwrapRLSTerminalError(err error) error {
+	var itemErr *UpdateBatchItemError
+	if errors.As(err, &itemErr) {
+		var term *rlsTerminalError
+		if errors.As(itemErr.Err, &term) {
+			return &UpdateBatchItemError{Index: itemErr.Index, Err: term.err}
+		}
+	}
+	var term *rlsTerminalError
+	if errors.As(err, &term) {
+		return term.err
+	}
+	return err
+}
+
 // testUpdateBatchContextAfterMaterializerHook is an internal test hook invoked
 // after UpdateBatchContext opens its initial TemplateV1 materializer and before
 // updateBatchUnchecked acquires its batch snapshot.
@@ -128,7 +158,10 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 					}
 				}
 				if preErr := checkPreimage(current); preErr != nil {
-					return nil, false, preErr
+					if errors.Is(preErr, errRLSHiddenTarget) {
+						return nil, false, preErr
+					}
+					return nil, false, &rlsTerminalError{err: preErr}
 				}
 
 				replacement, changed, err := orig.Update(current)
@@ -136,7 +169,7 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 					return replacement, changed, err
 				}
 				if writeErr := checkWrite(replacement); writeErr != nil {
-					return nil, false, writeErr
+					return nil, false, &rlsTerminalError{err: writeErr}
 				}
 				return replacement, true, nil
 			},
@@ -145,7 +178,7 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 
 	results, err := c.updateBatchUnchecked(wrapped)
 	if err != nil {
-		return nil, err
+		return nil, unwrapRLSTerminalError(err)
 	}
 	if len(results) != len(items) {
 		return nil, fmt.Errorf("collections: update batch result count %d does not match input length %d", len(results), len(items))

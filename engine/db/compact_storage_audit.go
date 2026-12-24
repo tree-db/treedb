@@ -572,10 +572,11 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 					continue
 				}
 				totals[slot.fileID] = valueLogSegmentTotals{
-					liveRefs:    slot.count,
-					liveBytes:   result.valueLogLiveBytesBySegment[slot.fileID],
-					liveRecords: result.valueLogLiveRecordsBySegment[slot.fileID],
-					hasGrouped:  result.valueLogHasGroupedBySegment[slot.fileID],
+					liveRefs:         slot.count,
+					liveBytes:        result.valueLogLiveBytesBySegment[slot.fileID],
+					liveRecords:      result.valueLogLiveRecordsBySegment[slot.fileID],
+					maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[slot.fileID],
+					hasGrouped:       result.valueLogHasGroupedBySegment[slot.fileID],
 				}
 			}
 		} else {
@@ -584,10 +585,11 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 					continue
 				}
 				totals[fileID] = valueLogSegmentTotals{
-					liveRefs:    cnt,
-					liveBytes:   result.valueLogLiveBytesBySegment[fileID],
-					liveRecords: result.valueLogLiveRecordsBySegment[fileID],
-					hasGrouped:  result.valueLogHasGroupedBySegment[fileID],
+					liveRefs:         cnt,
+					liveBytes:        result.valueLogLiveBytesBySegment[fileID],
+					liveRecords:      result.valueLogLiveRecordsBySegment[fileID],
+					maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[fileID],
+					hasGrouped:       result.valueLogHasGroupedBySegment[fileID],
 				}
 			}
 		}
@@ -717,8 +719,21 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		allowDriftedFallback := allowStale && attempt+1 == maxAttempts
+		var finishVlogSeedScan func()
+		if db.indexOuterLeavesInValueLog {
+			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+				finishVlogSeedScan = vlogLedger.beginSeedScan()
+			}
+		}
+		releaseSeedScan := func() {
+			if finishVlogSeedScan != nil {
+				finishVlogSeedScan()
+				finishVlogSeedScan = nil
+			}
+		}
 		in, err := db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, allowDriftedFallback)
 		if err != nil {
+			releaseSeedScan()
 			if errors.Is(err, errCompactStorageAuditProtectedBasisDrift) {
 				if attempt+1 < maxAttempts {
 					aggregate.RevalidationRetries++
@@ -734,15 +749,18 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			ledgerHit bool
 		)
 		if !in.protectedBasisDrifted && session != nil && session.valid && session.key == in.key {
+			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = session.raw
 			aggregate.StructuralReuseHits++
 		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(in); ok {
+			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = cached
 			ledgerHit = true
 			aggregate.StructuralReuseHits++
 		} else {
 			raw, err = db.scanCompactStorageAudit(ctx, in)
 			if err != nil {
+				releaseSeedScan()
 				raw.countRecords.close()
 				in.close()
 				return nil, compactStorageAuditRaw{}, aggregate, false, err
@@ -759,8 +777,44 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		if len(in.snap.leafGenerationIDs) > 0 {
 			in.snap.releaseLeafGenerationPins()
 		}
+		seedValueLogLedger := func() {
+			if !didScan || ledgerHit || !db.indexOuterLeavesInValueLog || in.protectedBasisDrifted ||
+				len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 ||
+				in.snap == nil || in.snap.state == nil || raw.vlogSeed == nil {
+				return
+			}
+			vlogLedger := db.valueLogSegmentLedger()
+			if vlogLedger == nil {
+				return
+			}
+			if db.durablePublishMu.TryLock() {
+				seeded := false
+				view := db.snapshotViewRO.Load()
+				if view != nil && view.state != nil && view.idx != nil {
+					seeded = vlogLedger.seedAndCatchUp(
+						valueLogSegmentLedgerBasis{
+							commitSeq:        in.snap.state.CommitSeq,
+							userRootPageID:   in.snap.state.RootPageID,
+							systemRootPageID: in.snap.state.SystemRootPageID,
+							incarnation:      in.key.RefIncarnation,
+						},
+						raw.vlogSeed.totals,
+						raw.vlogSeed.liveBytesValid,
+						view.idx,
+						view.state.CommitSeq,
+						view.state.RootPageID,
+						view.state.SystemRootPageID,
+					)
+				}
+				db.durablePublishMu.Unlock()
+				if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
+					db.persistValueLogSegmentLedger()
+				}
+			}
+		}
 		valid, err := db.compactStorageAuditRevalidate(in, opts, &raw, attempt)
 		if err != nil {
+			releaseSeedScan()
 			raw.countRecords.close()
 			in.close()
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
@@ -796,32 +850,17 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 						}
 					}
 				}
-				if raw.vlogSeed != nil {
-					if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil && db.durablePublishMu.TryLock() {
-						seeded := false
-						view := db.snapshotViewRO.Load()
-						if view != nil && view.state != nil && view.idx != nil &&
-							view.idx.id == in.key.RefIncarnation.indexID &&
-							view.state.CommitSeq == in.snap.state.CommitSeq &&
-							view.state.RootPageID == in.snap.state.RootPageID &&
-							view.state.SystemRootPageID == in.snap.state.SystemRootPageID {
-							vlogLedger.seed(valueLogSegmentLedgerBasis{
-								commitSeq:        in.snap.state.CommitSeq,
-								userRootPageID:   in.snap.state.RootPageID,
-								systemRootPageID: in.snap.state.SystemRootPageID,
-								incarnation:      in.key.RefIncarnation,
-							}, raw.vlogSeed.totals, raw.vlogSeed.liveBytesValid)
-							seeded = true
-						}
-						db.durablePublishMu.Unlock()
-						if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
-							db.persistValueLogSegmentLedger()
-						}
-					}
-				}
 			}
+			seedValueLogLedger()
+			releaseSeedScan()
 			return in, raw, aggregate, true, nil
 		}
+		// Even when concurrent writes advanced CommitSeq during a long cold
+		// scan, catch-up-seed the value-log segment ledger from the exact
+		// snapshot scan + recorded commit deltas so subsequent maintenance
+		// passes hit the ledger in O(segments).
+		seedValueLogLedger()
+		releaseSeedScan()
 		if allowStale {
 			// The scan already completed against a pinned MVCC snapshot (and did
 			// not publish to valueLogRefTracker because valid is false). For

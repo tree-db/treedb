@@ -105,15 +105,27 @@ func runLookupValueLogRefAtKeyHook() {
 }
 
 type valueLogByteDelta struct {
-	bytes      int64
-	records    int64
-	hasGrouped bool
-	unknownLen bool
+	bytes            int64
+	records          int64
+	hasGrouped       bool
+	hasGroupedRetire bool
+	unknownLen       bool
 }
 
 type valueLogByteDeltaEntry struct {
 	fileID uint32
 	delta  valueLogByteDelta
+}
+
+type valueLogGroupedFrameKey struct {
+	fileID uint32
+	offset uint64
+}
+
+type valueLogGroupedFrameAdd struct {
+	fileID    uint32
+	offset    uint64
+	recordLen uint32
 }
 
 type valueLogRefDelta struct {
@@ -124,6 +136,9 @@ type valueLogRefDelta struct {
 	byteInline                                  [16]valueLogByteDeltaEntry
 	byteInlineN                                 int
 	byteChanges                                 map[uint32]valueLogByteDelta
+	groupedAddInline                            [8]valueLogGroupedFrameAdd
+	groupedAddInlineN                           int
+	groupedAddOverflow                          map[valueLogGroupedFrameKey]uint32
 	bytesExact                                  bool
 	requiresCandidateProjection                 bool
 	allowEmptyDependencyReuse                   bool
@@ -187,6 +202,17 @@ func (d *valueLogRefDelta) resetForReuse() {
 			d.byteChanges = nil
 		} else {
 			clear(d.byteChanges)
+		}
+	}
+	if d.groupedAddInlineN > 0 {
+		clear(d.groupedAddInline[:d.groupedAddInlineN])
+		d.groupedAddInlineN = 0
+	}
+	if d.groupedAddOverflow != nil {
+		if len(d.groupedAddOverflow) > valueLogRefDeltaPoolMaxRetainedEntries {
+			d.groupedAddOverflow = nil
+		} else {
+			clear(d.groupedAddOverflow)
 		}
 	}
 	d.bytesExact = true
@@ -273,7 +299,17 @@ func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
 		return
 	}
 	if page.ValuePtrIsGrouped(ptr) {
-		d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true})
+		if sign < 0 {
+			d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true, hasGroupedRetire: true})
+			return
+		}
+		hint := page.ValuePtrRecordLength(ptr)
+		if ptr.Offset < 4 || hint == 0 || valueLogRecordLengthNeedsHeader(ptr, hint) {
+			d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true, unknownLen: true})
+			return
+		}
+		d.addGroupedAddFrame(ptr.FileID, ptr.Offset, hint)
+		d.addByteDelta(ptr.FileID, valueLogByteDelta{hasGrouped: true})
 		return
 	}
 	hint := page.ValuePtrRecordLength(ptr)
@@ -288,9 +324,103 @@ func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
 	d.addByteDelta(ptr.FileID, valueLogByteDelta{bytes: deltaBytes, records: sign})
 }
 
+func (d *valueLogRefDelta) addGroupedAddFrame(fileID uint32, offset uint64, recordLen uint32) {
+	if d == nil || fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+		return
+	}
+	if recordLen == 0 || offset < 4 {
+		d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
+		return
+	}
+	if d.groupedAddOverflow == nil {
+		for i := 0; i < d.groupedAddInlineN; i++ {
+			if d.groupedAddInline[i].fileID == fileID && d.groupedAddInline[i].offset == offset {
+				if d.groupedAddInline[i].recordLen != recordLen {
+					d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
+				}
+				return
+			}
+		}
+		if d.groupedAddInlineN < len(d.groupedAddInline) {
+			d.groupedAddInline[d.groupedAddInlineN] = valueLogGroupedFrameAdd{
+				fileID:    fileID,
+				offset:    offset,
+				recordLen: recordLen,
+			}
+			d.groupedAddInlineN++
+			return
+		}
+		d.groupedAddOverflow = make(map[valueLogGroupedFrameKey]uint32, len(d.groupedAddInline)*2)
+		for i := 0; i < d.groupedAddInlineN; i++ {
+			e := d.groupedAddInline[i]
+			d.groupedAddOverflow[valueLogGroupedFrameKey{fileID: e.fileID, offset: e.offset}] = e.recordLen
+			d.groupedAddInline[i] = valueLogGroupedFrameAdd{}
+		}
+		d.groupedAddInlineN = 0
+	}
+	key := valueLogGroupedFrameKey{fileID: fileID, offset: offset}
+	if prevLen, exists := d.groupedAddOverflow[key]; exists {
+		if prevLen != recordLen {
+			d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
+		}
+		return
+	}
+	d.groupedAddOverflow[key] = recordLen
+}
+
+func (d *valueLogRefDelta) forEachGroupedAddFrame(fn func(fileID uint32, offset uint64, recordLen uint32) error) error {
+	if d == nil || fn == nil {
+		return nil
+	}
+	if d.groupedAddOverflow != nil {
+		for k, recordLen := range d.groupedAddOverflow {
+			if err := fn(k.fileID, k.offset, recordLen); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := 0; i < d.groupedAddInlineN; i++ {
+		e := d.groupedAddInline[i]
+		if err := fn(e.fileID, e.offset, e.recordLen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *valueLogRefDelta) cloneForLedgerCatchup() *valueLogRefDelta {
+	if d == nil {
+		return nil
+	}
+	out := &valueLogRefDelta{
+		bytesExact: d.bytesExact,
+	}
+	_ = d.forEachChange(func(fileID uint32, change int64) error {
+		if isOrdinaryValueLogFileID(fileID) && change != 0 {
+			out.addChange(fileID, change)
+		}
+		return nil
+	})
+	if d.bytesExact {
+		_ = d.forEachByteDelta(func(fileID uint32, bd valueLogByteDelta) error {
+			out.addByteDelta(fileID, bd)
+			return nil
+		})
+		_ = d.forEachGroupedAddFrame(func(fileID uint32, offset uint64, recordLen uint32) error {
+			out.addGroupedAddFrame(fileID, offset, recordLen)
+			return nil
+		})
+	}
+	return out
+}
+
 func mergeValueLogByteDelta(dst *valueLogByteDelta, src valueLogByteDelta) {
 	if src.hasGrouped {
 		dst.hasGrouped = true
+	}
+	if src.hasGroupedRetire {
+		dst.hasGroupedRetire = true
 	}
 	if src.unknownLen {
 		dst.unknownLen = true
@@ -327,7 +457,7 @@ func (d *valueLogRefDelta) addByteDelta(fileID uint32, bd valueLogByteDelta) {
 			}
 			mergeValueLogByteDelta(&d.byteInline[i].delta, bd)
 			cur := d.byteInline[i].delta
-			if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.unknownLen {
+			if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.hasGroupedRetire && !cur.unknownLen {
 				last := d.byteInlineN - 1
 				d.byteInline[i] = d.byteInline[last]
 				d.byteInline[last] = valueLogByteDeltaEntry{}
@@ -354,7 +484,7 @@ func (d *valueLogRefDelta) addByteDelta(fileID uint32, bd valueLogByteDelta) {
 	}
 	cur := d.byteChanges[fileID]
 	mergeValueLogByteDelta(&cur, bd)
-	if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.unknownLen {
+	if cur.bytes == 0 && cur.records == 0 && !cur.hasGrouped && !cur.hasGroupedRetire && !cur.unknownLen {
 		delete(d.byteChanges, fileID)
 		return
 	}

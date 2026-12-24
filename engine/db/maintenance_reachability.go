@@ -67,19 +67,20 @@ type maintenanceReachabilityScanOptions struct {
 }
 
 type maintenanceReachabilityResult struct {
-	valueLogRefCounts                map[uint32]uint64
-	countRecords                     valueLogRefCounts
-	valueLogReferencedSegments       map[uint32]struct{}
-	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
-	rootUsesAllOuterLeafRefs         map[uint64]bool
-	valueLogLiveBytesBySegment       map[uint32]int64
-	valueLogLiveCopyBytesBySegment   map[uint32]int64
-	valueLogLiveRecordsBySegment     map[uint32]int64
-	valueLogHasGroupedBySegment      map[uint32]bool
-	leafGenerationLive               leafGenerationLiveScanStats
-	leafFileIDs                      map[uint32]struct{}
-	baseLeafFileIDs                  map[uint32]struct{}
-	counters                         CompactStorageAuditStats
+	valueLogRefCounts                 map[uint32]uint64
+	countRecords                      valueLogRefCounts
+	valueLogReferencedSegments        map[uint32]struct{}
+	valueLogReferencedSegmentsByRoot  map[uint64]map[uint32]struct{}
+	rootUsesAllOuterLeafRefs          map[uint64]bool
+	valueLogLiveBytesBySegment        map[uint32]int64
+	valueLogLiveCopyBytesBySegment    map[uint32]int64
+	valueLogLiveRecordsBySegment      map[uint32]int64
+	valueLogHasGroupedBySegment       map[uint32]bool
+	valueLogMaxGroupedOffsetBySegment map[uint32]uint64
+	leafGenerationLive                leafGenerationLiveScanStats
+	leafFileIDs                       map[uint32]struct{}
+	baseLeafFileIDs                   map[uint32]struct{}
+	counters                          CompactStorageAuditStats
 
 	// Internal evidence for collector-selection tests. These count actual
 	// expensive collector work, not merely selected collectors.
@@ -329,11 +330,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			(streamDirectWithShared && valueLogRootCount > 0))
 
 	type valueLogSegmentTally struct {
-		references  uint64
-		liveBytes   int64
-		liveRecords int64
-		pointers    uint64
-		hasGrouped  bool
+		references       uint64
+		liveBytes        int64
+		liveRecords      int64
+		pointers         uint64
+		maxGroupedOffset uint64
+		hasGrouped       bool
 	}
 	type memoEntry struct {
 		leafTotals        leafGenerationSubtreeStats
@@ -456,6 +458,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					return err
 				}
 				if collectLive {
+					if ptr.Offset > tally.maxGroupedOffset {
+						tally.maxGroupedOffset = ptr.Offset
+					}
 					if page.ValuePtrIsGrouped(ptr) {
 						tally.hasGrouped = true
 						if ptr.Offset < 4 {
@@ -503,6 +508,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				tally.references++
 			}
 			if collectLive {
+				if ptr.Offset > tally.maxGroupedOffset {
+					tally.maxGroupedOffset = ptr.Offset
+				}
 				if page.ValuePtrIsGrouped(ptr) {
 					tally.hasGrouped = true
 					if ptr.Offset < 4 {
@@ -924,6 +932,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				tally.liveRecords += local.liveRecords
 				tally.pointers += local.pointers
 				tally.hasGrouped = tally.hasGrouped || local.hasGrouped
+				if local.maxGroupedOffset > tally.maxGroupedOffset {
+					tally.maxGroupedOffset = local.maxGroupedOffset
+				}
 				segmentTallies[fileID] = tally
 			}
 			result.counters.PointerProjections += local.pointers
@@ -1510,6 +1521,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							return err
 						}
 						if collectLive {
+							if ptr.Offset > tally.maxGroupedOffset {
+								tally.maxGroupedOffset = ptr.Offset
+							}
 							if page.ValuePtrIsGrouped(ptr) {
 								tally.hasGrouped = true
 								if ptr.Offset < 4 {
@@ -1554,6 +1568,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						tally.references++
 					}
 					if collectLive {
+						if ptr.Offset > tally.maxGroupedOffset {
+							tally.maxGroupedOffset = ptr.Offset
+						}
 						if page.ValuePtrIsGrouped(ptr) {
 							tally.hasGrouped = true
 							if ptr.Offset < 4 {
@@ -1661,6 +1678,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.valueLogLiveRecordsBySegment = make(map[uint32]int64, len(segmentTallies))
 			}
 			result.valueLogLiveRecordsBySegment[fileID] = tally.liveRecords
+			if tally.maxGroupedOffset > 0 {
+				if result.valueLogMaxGroupedOffsetBySegment == nil {
+					result.valueLogMaxGroupedOffsetBySegment = make(map[uint32]uint64)
+				}
+				result.valueLogMaxGroupedOffsetBySegment[fileID] = tally.maxGroupedOffset
+			}
 			if tally.hasGrouped {
 				if result.valueLogHasGroupedBySegment == nil {
 					result.valueLogHasGroupedBySegment = make(map[uint32]bool)

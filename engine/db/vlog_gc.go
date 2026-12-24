@@ -450,16 +450,30 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			// scan covering both the current root and any alternate recoverable
 			// roots. This avoids scanning the full tree twice back-to-back and
 			// keeps publishPrepareMu held directly once the scan matches.
+			var finishVlogSeedScan func()
+			if repairTracker && db.indexOuterLeavesInValueLog {
+				if ledger := db.valueLogSegmentLedger(); ledger != nil {
+					finishVlogSeedScan = ledger.beginSeedScan()
+				}
+			}
+			releaseSeedScan := func() {
+				if finishVlogSeedScan != nil {
+					finishVlogSeedScan()
+					finishVlogSeedScan = nil
+				}
+			}
 			if opts.DryRun {
 				recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
 			} else {
 				recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
 			}
 			if err != nil {
+				releaseSeedScan()
 				return stats, err
 			}
 			captured := recoverableRoots.Roots()
 			if len(captured) == 0 {
+				releaseSeedScan()
 				recoverableRoots.Release()
 				recoverableRoots = nil
 				return stats, ErrRecoverableRootSetStale
@@ -482,6 +496,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			var scanBasis valueLogRefScanBasis
 			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
 			if err != nil {
+				releaseSeedScan()
 				visibleCounts.close()
 				recoverableRoots.Release()
 				recoverableRoots = nil
@@ -504,6 +519,8 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			}
 			if repairTracker {
 				var ledgerTotals map[uint32]valueLogSegmentTotals
+				var minRecSeq uint64
+				var recoverableOnly []uint32
 				if db.indexOuterLeavesInValueLog {
 					ledgerTotals = make(map[uint32]valueLogSegmentTotals, visibleCounts.used)
 					for _, slot := range visibleCounts.slots {
@@ -511,25 +528,54 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 							ledgerTotals[slot.fileID] = valueLogSegmentTotals{liveRefs: slot.count}
 						}
 					}
+					for _, r := range captured {
+						if r.CommitSeq == 0 {
+							minRecSeq = 0
+							break
+						}
+						if minRecSeq == 0 || r.CommitSeq < minRecSeq {
+							minRecSeq = r.CommitSeq
+						}
+					}
+					if minRecSeq > 0 && minRecSeq < scanBasis.commitSeq {
+						for fid := range referenced {
+							if fid == 0 || !isOrdinaryValueLogFileID(fid) {
+								continue
+							}
+							if _, liveNow := ledgerTotals[fid]; !liveNow {
+								recoverableOnly = append(recoverableOnly, fid)
+							}
+						}
+					}
 				}
 				if db.durablePublishMu.TryLock() {
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
-					if view != nil && view.state != nil && view.idx != nil &&
-						view.idx.id == scanBasis.incarnation.indexID &&
-						view.state.CommitSeq == scanBasis.commitSeq &&
-						view.state.RootPageID == scanBasis.userRootID &&
-						view.state.SystemRootPageID == scanBasis.systemRootID {
-						db.valueLogRefTracker.replaceUnlessAdvancedOwnedWithBasis(&visibleCounts, scanBasis.commitSeq, scanBasis.incarnation, true, trackerRevisionBeforeScan, &scanBasis)
+					if view != nil && view.state != nil && view.idx != nil {
+						if view.idx.id == scanBasis.incarnation.indexID &&
+							view.state.CommitSeq == scanBasis.commitSeq &&
+							view.state.RootPageID == scanBasis.userRootID &&
+							view.state.SystemRootPageID == scanBasis.systemRootID {
+							db.valueLogRefTracker.replaceUnlessAdvancedOwnedWithBasis(&visibleCounts, scanBasis.commitSeq, scanBasis.incarnation, true, trackerRevisionBeforeScan, &scanBasis)
+						}
 						if db.indexOuterLeavesInValueLog {
 							if ledger := db.valueLogSegmentLedger(); ledger != nil {
-								ledger.seed(valueLogSegmentLedgerBasis{
-									commitSeq:        scanBasis.commitSeq,
-									userRootPageID:   scanBasis.userRootID,
-									systemRootPageID: scanBasis.systemRootID,
-									incarnation:      scanBasis.incarnation,
-								}, ledgerTotals, false)
-								seededLedger = true
+								seededLedger = ledger.seedAndCatchUpWithRecoverable(
+									valueLogSegmentLedgerBasis{
+										commitSeq:        scanBasis.commitSeq,
+										userRootPageID:   scanBasis.userRootID,
+										systemRootPageID: scanBasis.systemRootID,
+										incarnation:      scanBasis.incarnation,
+									},
+									ledgerTotals,
+									false,
+									minRecSeq,
+									recoverableOnly,
+									view.idx,
+									view.state.CommitSeq,
+									view.state.RootPageID,
+									view.state.SystemRootPageID,
+								)
 							}
 						}
 					}
@@ -540,6 +586,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				}
 				visibleCounts.close()
 			}
+			releaseSeedScan()
 			runValueLogGCPostScanHook()
 			if opts.DryRun {
 				break

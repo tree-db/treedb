@@ -1073,6 +1073,203 @@ func TestValueLogSegmentLedger_UngroupedOuterLeafTracksExactLiveBytesAcrossChurn
 	}
 }
 
+func TestValueLogSegmentLedger_GroupedAppendOnlyInsertsPreserveLiveBytes(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, _ := valuelog.EncodeFileID(0, 1)
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+	idx := db.idx.Load()
+	basis.incarnation.indexID = idx.id
+
+	l := db.valueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 4, liveBytes: 504, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+	}, true)
+
+	// Commit 2: append 3 sibling pointers in ONE new grouped frame at offset 604
+	// (recordLen=400) plus 2 pointers in a second new frame at offset 1008
+	// (recordLen=300). Both offsets are strictly > maxGroupedOffset(100), and
+	// sibling pointers sharing the same offset must be deduplicated to 1 frame.
+	d2 := newValueLogRefDelta()
+	for sub := uint8(0); sub < 3; sub++ {
+		d2.addPtr(page.ValuePtr{FileID: fid1, Offset: 604, Length: page.ValuePtrMarkGrouped(400, sub)}, 1)
+	}
+	for sub := uint8(0); sub < 2; sub++ {
+		d2.addPtr(page.ValuePtr{FileID: fid1, Offset: 1008, Length: page.ValuePtrMarkGrouped(300, sub)}, 1)
+	}
+	db.advanceValueLogSegmentLedgerLocked(idx, 10, 20, 11, 20, 2, d2)
+	releaseValueLogRefDelta(d2)
+
+	basis2 := basis
+	basis2.commitSeq = 2
+	basis2.userRootPageID = 11
+	refs, liveBytes, liveCopy, ok := l.lookupPlanTotals(db, basis2, nil)
+	if !ok {
+		t.Fatal("expected lookupPlanTotals hit after append-only grouped inserts")
+	}
+	// liveBytes = 504 + (400+4) + (300+4) = 1212; liveRecords = 1 + 2 = 3; liveCopy = 1212 - 4*3 = 1200.
+	if len(refs) != 1 || liveBytes[fid1] != 1212 || liveCopy[fid1] != 1200 {
+		t.Fatalf("unexpected grouped append totals: refs=%v live=%v copy=%v", refs, liveBytes, liveCopy)
+	}
+
+	// Commit 3: non-monotonic grouped offset (<= maxGroupedOffset 1008) must fail
+	// closed for liveBytesValid while keeping liveRefs exact for ValueLogGC.
+	d3 := newValueLogRefDelta()
+	d3.addPtr(page.ValuePtr{FileID: fid1, Offset: 604, Length: page.ValuePtrMarkGrouped(400, 3)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 11, 20, 12, 20, 3, d3)
+	releaseValueLogRefDelta(d3)
+
+	basis3 := basis
+	basis3.commitSeq = 3
+	basis3.userRootPageID = 12
+	if _, _, _, ok := l.lookupPlanTotals(db, basis3, nil); ok {
+		t.Fatal("expected lookupPlanTotals to fail closed on non-monotonic grouped offset")
+	}
+	refs3, ok := l.lookupReferencedSet(db, basis3)
+	if !ok || len(refs3) != 1 {
+		t.Fatalf("expected lookupReferencedSet to remain valid after non-monotonic grouped add, ok=%v refs=%v", ok, refs3)
+	}
+}
+
+func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, _ := valuelog.EncodeFileID(0, 1)
+	fid2, _ := valuelog.EncodeFileID(0, 2)
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+	idx := db.idx.Load()
+	inc.indexID = idx.id
+
+	l := db.valueLogSegmentLedger()
+	finishScan := l.beginSeedScan()
+
+	// Simulate a cold scan starting at commitSeq=5 while commits 6 and 7 arrive
+	// before the scan finishes (commit 6 appends grouped frame in fid1; commit 7
+	// appends a new grouped frame in fid2).
+	seedBasis := valueLogSegmentLedgerBasis{
+		commitSeq:        5,
+		userRootPageID:   50,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	d6 := newValueLogRefDelta()
+	d6.addPtr(page.ValuePtr{FileID: fid1, Offset: 500, Length: page.ValuePtrMarkGrouped(200, 0)}, 1)
+	d6.addPtr(page.ValuePtr{FileID: fid1, Offset: 500, Length: page.ValuePtrMarkGrouped(200, 1)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, d6)
+	releaseValueLogRefDelta(d6)
+
+	d7 := newValueLogRefDelta()
+	d7.addPtr(page.ValuePtr{FileID: fid2, Offset: 4, Length: page.ValuePtrMarkGrouped(300, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 51, 20, 52, 20, 7, d7)
+	releaseValueLogRefDelta(d7)
+
+	seeded := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		7, 52, 20,
+	)
+	finishScan()
+	if !seeded {
+		t.Fatal("expected seedAndCatchUp to replay commits 6..7 and succeed")
+	}
+
+	basis7 := valueLogSegmentLedgerBasis{
+		commitSeq:        7,
+		userRootPageID:   52,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	refs, liveBytes, liveCopy, ok := l.lookupPlanTotals(db, basis7, nil)
+	if !ok {
+		t.Fatal("expected lookupPlanTotals hit at commitSeq=7 after seedAndCatchUp")
+	}
+	if len(refs) != 2 || liveBytes[fid1] != 608 || liveBytes[fid2] != 304 || liveCopy[fid1] != 600 || liveCopy[fid2] != 300 {
+		t.Fatalf("unexpected caught-up totals: refs=%v live=%v copy=%v", refs, liveBytes, liveCopy)
+	}
+
+	// Verify catch-up fails closed when noteCatchupGap is recorded mid-scan.
+	l.invalidate()
+	finishScan2 := l.beginSeedScan()
+	l.noteCatchupGap()
+	if l.seedAndCatchUp(seedBasis, map[uint32]valueLogSegmentTotals{fid1: {liveRefs: 1}}, true, idx, 7, 52, 20) {
+		finishScan2()
+		t.Fatal("expected seedAndCatchUp to fail closed when catch-up gap occurred")
+	}
+	finishScan2()
+
+	// Verify seedAndCatchUpWithRecoverable records recoverable-only segments
+	// behind an older durable slot so ValueLogGC hits O(segments) immediately.
+	fidOld, _ := valuelog.EncodeFileID(0, 9)
+	l.invalidate()
+	finishScan3 := l.beginSeedScan()
+	d6r := newValueLogRefDelta()
+	d6r.addPtr(page.ValuePtr{FileID: fid2, Offset: 4, Length: page.ValuePtrMarkGrouped(300, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, d6r)
+	releaseValueLogRefDelta(d6r)
+	seededRec := l.seedAndCatchUpWithRecoverable(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		false,
+		2, // older durable slot at commitSeq=2 < seedBasis.commitSeq=5
+		[]uint32{fidOld},
+		idx,
+		6, 51, 20,
+	)
+	finishScan3()
+	if !seededRec {
+		t.Fatal("expected seedAndCatchUpWithRecoverable to succeed")
+	}
+	basis6 := valueLogSegmentLedgerBasis{commitSeq: 6, userRootPageID: 51, systemRootPageID: 20, incarnation: inc}
+	live, rec, ok := l.lookupGCLiveAndRecoverable(db, basis6, nil, 2, false, true)
+	if !ok {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit with older durable slot at seq=2")
+	}
+	if _, hasLiveOld := live[fidOld]; hasLiveOld {
+		t.Fatalf("fidOld must not appear in live set: %v", live)
+	}
+	if _, hasRecOld := rec[fidOld]; !hasRecOld {
+		t.Fatalf("fidOld must be retained in recoverable set while minRecSeq=2: %v", rec)
+	}
+	// Once both durable slots advance to seq=5, fidOld (lastReachable=4) drops.
+	_, recAfter, ok := l.lookupGCLiveAndRecoverable(db, basis6, nil, 5, false, false)
+	if !ok {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit at minRecSeq=5")
+	}
+	if _, stillRec := recAfter[fidOld]; stillRec {
+		t.Fatalf("fidOld should be reclaimable once minRecSeq=5: %v", recAfter)
+	}
+}
+
 func TestValueLogRefTracker_EnabledForOuterLeafDB(t *testing.T) {
 	d, _ := openLeafGenerationGCTestDB(t)
 	dir := d.Dir()

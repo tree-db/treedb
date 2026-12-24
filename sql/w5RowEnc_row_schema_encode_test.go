@@ -705,6 +705,52 @@ func TestEncodeRowSchemaJSON_WhitespaceHeavySlabCap(t *testing.T) {
 	}
 }
 
+func TestEncodeRowSchemaTemplateV1_ScalarJSONSlabCap(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "j1", Type: collections.RowColJSON, Nullable: true},
+			{Name: "j2", Type: collections.RowColJSON, Nullable: true},
+			{Name: "j3", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+
+	const n = 4096
+	rows := make([][]collections.RowValue, n)
+	for i := range rows {
+		rows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowJSON([]byte("true")),
+			collections.RowJSON([]byte("123")),
+			collections.RowJSON([]byte("false")),
+		}
+	}
+
+	_, docEst := estimateRowSchemaBatchSlabs(schema, rows, 32, true)
+	docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1 scalar JSON): %v", err)
+	}
+	totalDocLen := 0
+	for i := range docs {
+		totalDocLen += len(docs[i])
+		if cap(docs[i]) != len(docs[i]) {
+			t.Fatalf("docs[%d] cap=%d != len=%d", i, cap(docs[i]), len(docs[i]))
+		}
+	}
+	// Scalar JSON cells must not incur speculative +64B/cell template-record
+	// preallocation overhead (which would add 4096*3*64 = 786 KiB of waste).
+	if docEst > totalDocLen+(128<<10) {
+		t.Fatalf("scalar JSON docEst=%d excessively exceeds totalDocLen=%d (delta=%d)", docEst, totalDocLen, docEst-totalDocLen)
+	}
+	if got, want := string(rawJSONs[0]), `{"id":0,"j1":true,"j2":123,"j3":false}`; got != want {
+		t.Fatalf("row 0 JSON got=%q want=%q", got, want)
+	}
+	if got, want := string(rawJSONs[n-1]), fmt.Sprintf(`{"id":%d,"j1":true,"j2":123,"j3":false}`, n-1); got != want {
+		t.Fatalf("last row JSON got=%q want=%q", got, want)
+	}
+}
+
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
 	schema := &collections.RowSchema{
 		Columns: []collections.RowColumnDef{

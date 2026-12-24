@@ -462,6 +462,24 @@ func appendRowSchemaJSONWithPrefixes(dst []byte, schema *collections.RowSchema, 
 	return append(dst, '}'), nil
 }
 
+func jsonValueMayContainObject(raw []byte) bool {
+	limit := len(raw)
+	if limit > 64 {
+		limit = 64
+	}
+	for i := 0; i < limit; i++ {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collections.RowValue, jsonKeyOverhead int, wantTemplateV1 bool) (int, int) {
 	cols := schema.Columns
 	numRows := len(rows)
@@ -501,8 +519,9 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 	}
 
 	const (
-		rowSchemaJSONCellPreallocCap  = 4096
-		rowSchemaJSONTotalPreallocCap = 256 << 10
+		rowSchemaJSONCellPreallocCap         = 4096
+		rowSchemaJSONTotalPreallocCap        = 256 << 10
+		rowSchemaJSONNestedRecPreallocBudget = 64 << 10
 	)
 
 	jsonEst := numRows * fixedJSONPerRow
@@ -511,6 +530,7 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 		docEst = numRows * fixedDocPerRow
 	}
 	jsonRawBudget := rowSchemaJSONTotalPreallocCap
+	jsonNestedRecBudget := rowSchemaJSONNestedRecPreallocBudget
 	for _, cells := range rows {
 		if len(cells) != len(cols) {
 			break
@@ -552,7 +572,11 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 				jsonRawBudget -= est
 				jsonEst += est + 4
 				if wantTemplateV1 {
-					docEst += 64 + est
+					docEst += 1 + est
+					if jsonNestedRecBudget >= 64 && jsonValueMayContainObject(rv.Bytes) {
+						docEst += 64
+						jsonNestedRecBudget -= 64
+					}
 				}
 			case collections.RowColFloat32Vector:
 				jsonEst += 2 + len(rv.Float32Vector)*16

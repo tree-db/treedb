@@ -1374,7 +1374,8 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	if !opts.DryRun && stats.SystemMetadataGC.PointerEntriesDeleted > 0 {
 		if err := db.runCompactStorageReclamationPhase(ctx, &stats, "value-log-gc-after-system-metadata-gc", func() error {
 			gc, err := db.valueLogGC(ctx, ValueLogGCOptions{
-				ProtectedPaths: compactStorageValueLogProtectedPaths(opts),
+				ProtectedPaths:  compactStorageValueLogProtectedPaths(opts),
+				maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
 			}, !maintenanceLocked)
 			if err != nil {
 				return err

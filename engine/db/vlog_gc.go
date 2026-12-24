@@ -237,20 +237,22 @@ var errValueLogGCFinalRootDrifted = fmt.Errorf("%w: root drifted during GC reval
 // non-blocking publishPrepareMu.TryLock(), avoiding wasted turns and redundant
 // reachability rescans.
 //
-// On nil error, publishPrepareMu is held by the caller and droppedPrepareGate
+// On nil error, publishPrepareMu is held by the caller, droppedPrepareGate
 // reports whether publishPrepareMu was released and reacquired while waiting on
-// durablePublishMu contention (so callers that classified candidates before
-// final revalidation know to recheck pending-append/pre-spill pins under the
-// reacquired gate before mutating).
-// On non-nil error, publishPrepareMu is NOT held.
+// durablePublishMu contention, and durableHeld reports whether durablePublishMu
+// was retained across the return (only possible when keepDurableOnDrop is true
+// and droppedPrepareGate is true, allowing callers to reclassify candidate pins
+// without surrendering their granted FIFO durable turn).
+// On non-nil error, neither publishPrepareMu nor durablePublishMu is held.
 func (db *DB) revalidateRecoverableRootsForValueLogGC(
 	ctx context.Context,
 	recoverableRoots *RecoverableRootSet,
 	publishPrepareHeld bool,
 	checkCommitSeq bool,
 	expectedCommitSeq uint64,
+	keepDurableOnDrop bool,
 	revalContentionRetries *int,
-) (bool, error) {
+) (bool, bool, error) {
 	held := publishPrepareHeld
 	releaseHeld := func() {
 		if held {
@@ -260,75 +262,95 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 	}
 	if !held {
 		if err := db.publishPrepareMu.LockContext(ctx); err != nil {
-			return false, err
+			return false, false, err
 		}
 		held = true
 	}
 	if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 		releaseHeld()
-		return false, errValueLogGCFinalRootDrifted
+		return false, false, errValueLogGCFinalRootDrifted
 	}
 	revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 	if revalErr == nil {
-		return false, nil
+		return false, false, nil
 	}
 	releaseHeld()
 	if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
 		if IsCompactStorageOnlyStaleRootError(revalErr) {
-			return false, errValueLogGCFinalRootDrifted
+			return false, false, errValueLogGCFinalRootDrifted
 		}
-		return false, revalErr
+		return false, false, revalErr
 	}
 	for {
 		*revalContentionRetries++
 		if *revalContentionRetries > recoverableRootSetContentionAttempts {
-			return false, ErrRecoverableRootSetStale
+			return false, false, ErrRecoverableRootSetStale
 		}
 		if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return false, ctxErr
+				return false, false, ctxErr
 			}
-			return false, ErrRecoverableRootSetStale
+			return false, false, ErrRecoverableRootSetStale
 		}
 		if !db.publishPrepareMu.TryLock() {
 			db.durablePublishMu.Unlock()
 			// Wait for in-flight prepare readers to drain before trying again
 			// so a single long-lived prepare reader cannot burn the retry budget.
 			if err := db.publishPrepareMu.LockContext(ctx); err != nil {
-				return false, err
+				return false, false, err
 			}
 			if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 				db.publishPrepareMu.Unlock()
-				return false, errValueLogGCFinalRootDrifted
+				return false, false, errValueLogGCFinalRootDrifted
+			}
+			if keepDurableOnDrop {
+				if db.durablePublishMu.TryLock() {
+					revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+					if revalErr == nil {
+						return true, true, nil
+					}
+					db.durablePublishMu.Unlock()
+					db.publishPrepareMu.Unlock()
+					if IsCompactStorageOnlyStaleRootError(revalErr) {
+						return false, false, errValueLogGCFinalRootDrifted
+					}
+					return false, false, revalErr
+				}
+				db.publishPrepareMu.Unlock()
+				continue
 			}
 			revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 			if revalErr == nil {
-				return true, nil
+				return true, false, nil
 			}
 			db.publishPrepareMu.Unlock()
 			if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
 				if IsCompactStorageOnlyStaleRootError(revalErr) {
-					return false, errValueLogGCFinalRootDrifted
+					return false, false, errValueLogGCFinalRootDrifted
 				}
-				return false, revalErr
+				return false, false, revalErr
 			}
 			continue
 		}
 		if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 			db.durablePublishMu.Unlock()
 			db.publishPrepareMu.Unlock()
-			return false, errValueLogGCFinalRootDrifted
+			return false, false, errValueLogGCFinalRootDrifted
 		}
 		revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
-		db.durablePublishMu.Unlock()
 		if revalErr == nil {
-			return true, nil
+			if keepDurableOnDrop {
+				return true, true, nil
+			}
+			db.durablePublishMu.Unlock()
+			return true, false, nil
 		}
+		db.durablePublishMu.Unlock()
 		db.publishPrepareMu.Unlock()
 		if IsCompactStorageOnlyStaleRootError(revalErr) {
-			return false, errValueLogGCFinalRootDrifted
+			return false, false, errValueLogGCFinalRootDrifted
 		}
-		return false, revalErr
+		return false, false, revalErr
 	}
 }
 
@@ -556,7 +578,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 									}
 									continue
 								}
-								_, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, lockedFastPath, true, scannedSeq, &revalContentionRetries)
+								_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, lockedFastPath, true, scannedSeq, false, &revalContentionRetries)
 								if revalErr == nil {
 									publishPrepareLocked = true
 									break
@@ -614,7 +636,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 						if opts.DryRun {
 							break
 						}
-						_, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, &revalContentionRetries)
+						_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, false, &revalContentionRetries)
 						if revalErr == nil {
 							publishPrepareLocked = true
 							break
@@ -858,7 +880,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 				break
 			}
 
-			_, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, &revalContentionRetries)
+			_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, false, &revalContentionRetries)
 			if revalErr == nil {
 				publishPrepareLocked = true
 				break
@@ -957,12 +979,21 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	var candidates map[uint32]candidate
 	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
 	didDirectoryRefresh := false
+	finalDurableHeld := false
+	releaseFinalDurable := func() {
+		if finalDurableHeld {
+			db.durablePublishMu.Unlock()
+			finalDurableHeld = false
+		}
+	}
+	defer releaseFinalDurable()
 
 	// Re-run candidate classification if final durable-root revalidation had to
-	// release and reacquire publishPrepareMu due to durable contention. That
-	// ensures MarkZombie only mutates segments classified (including pending
-	// append and pre-spill file pins) within the same uninterrupted
-	// publishPrepareMu critical section as the passing final revalidation.
+	// release and reacquire publishPrepareMu due to durable contention. We keep
+	// the granted FIFO durable turn held across the in-memory reclassification
+	// so MarkZombie only mutates segments classified (including pending-append
+	// and pre-spill file pins) within the same uninterrupted publishPrepareMu
+	// critical section without surrendering the durable turn.
 	for {
 		stats = ValueLogGCStats{}
 		if opts.observedSourceOutcomeOut != nil {
@@ -1001,6 +1032,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 				_ = vm.Release(set)
 				set = nil
 			}
+			releaseFinalDurable()
 			return stats, finishEmptyInventory()
 		}
 		localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
@@ -1010,6 +1042,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			if len(localFiles) == 0 {
 				_ = vm.Release(set)
 				set = nil
+				releaseFinalDurable()
 				return stats, finishEmptyInventory()
 			}
 		}
@@ -1282,6 +1315,25 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			return stats, nil
 		}
 		if len(candidates) == 0 {
+			releaseFinalDurable()
+			break
+		}
+		if finalDurableHeld {
+			// We already hold both publishPrepareMu and our granted FIFO
+			// durablePublishMu turn across reclassification; validate directly
+			// and release the durable turn before MarkZombie.
+			if !observedOnly && scannedSeq != 0 && db.currentCommitSeq() != scannedSeq {
+				releaseFinalDurable()
+				return stats, errValueLogGCFinalRootDrifted
+			}
+			if err := recoverableRoots.revalidateWithDurablePublishLockHeld(); err != nil {
+				releaseFinalDurable()
+				if IsCompactStorageOnlyStaleRootError(err) {
+					return stats, errValueLogGCFinalRootDrifted
+				}
+				return stats, err
+			}
+			releaseFinalDurable()
 			break
 		}
 		// Consume the exact recovery authority only after classification is
@@ -1296,17 +1348,20 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 		}
 		wasPublishPrepareLocked := publishPrepareLocked
 		publishPrepareLocked = false
-		droppedPrepareGate, err := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, wasPublishPrepareLocked, !observedOnly && scannedSeq != 0, scannedSeq, &revalContentionRetries)
+		droppedPrepareGate, heldDurable, err := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, wasPublishPrepareLocked, !observedOnly && scannedSeq != 0, scannedSeq, true, &revalContentionRetries)
 		if err != nil {
 			return stats, err
 		}
 		publishPrepareLocked = true
+		finalDurableHeld = heldDurable
 		if droppedPrepareGate {
 			// Re-run candidate classification under the freshly-acquired
-			// publishPrepareMu so any pending-append or pre-spill file pin added
-			// while the gate was released is observed before MarkZombie.
+			// publishPrepareMu (keeping the granted FIFO durable turn held) so
+			// any pending-append or pre-spill file pin added while the gate was
+			// released is observed before MarkZombie without surrendering the turn.
 			continue
 		}
+		releaseFinalDurable()
 		break
 	}
 	if len(candidates) > 0 {

@@ -140,9 +140,16 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 	if _, _, err := EncodeAutoBlock(nil, logBody64k, AutoCodecOptions{Profile: AutoCodecProfile(42)}); err == nil {
 		t.Fatal("expected error for unsupported AutoCodecProfile")
 	}
-	_, zstdPayload, err := EncodeAutoBlock(nil, logBody64k, AutoCodecOptions{Profile: AutoCodecBalanced})
+	zstdCodec, zstdPayload, err := EncodeAutoBlock(nil, logBody64k, AutoCodecOptions{Profile: AutoCodecDensity})
 	if err != nil {
 		t.Fatalf("prepare zstd payload: %v", err)
+	}
+	if zstdCodec != AutoBlockCodecZSTD {
+		t.Fatalf("prepare zstd payload codec=%s want %s", zstdCodec, AutoBlockCodecZSTD)
+	}
+	decodedZSTD, err := DecodeAutoBlock(nil, zstdCodec, len(logBody64k), zstdPayload, 0)
+	if err != nil || !bytes.Equal(decodedZSTD, logBody64k) {
+		t.Fatalf("decode intact zstd payload: err=%v len=%d want=%d", err, len(decodedZSTD), len(logBody64k))
 	}
 	if _, err := DecodeAutoBlock(nil, AutoBlockCodecZSTD, len(logBody64k), zstdPayload, 1024); err == nil {
 		t.Fatal("expected error when rawLen exceeds maxDecodeBytes")

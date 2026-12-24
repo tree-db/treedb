@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -486,6 +487,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	}()
 
 	// Compactor + Reachability + GC goroutine.
+	var gcAttempts atomic.Int64
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -538,6 +540,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				Detailed:                 true,
 				CandidateRefs:            candidates,
 			}
+			gcAttempts.Add(1)
 			gcStats, err := col.ColumnAssetGC(ctx, gcOpts)
 			if err != nil {
 				if errors.Is(err, ErrColumnAssetReachabilityIncomplete) {
@@ -585,6 +588,9 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent asset worker error: %v", err)
+	}
+	if gcAttempts.Load() == 0 {
+		t.Fatal("expected at least one concurrent ColumnAssetGC attempt while historical snapshot was pinned")
 	}
 
 	// Final settle: compact any remaining parts, checkpoint, advance fallback, GC, close, reopen, verify.

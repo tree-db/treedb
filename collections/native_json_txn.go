@@ -79,6 +79,7 @@ type NativeJSONTxn struct {
 	inlineDeps                 [8]txnhistory.Dependency
 	pooledDeps                 []txnhistory.Dependency
 	pooledDepsUsed             int
+	pooledDepsHandedOut        bool
 	inlinePrefetchIDs          [256]byte
 	inlinePrefetchIDsUsed      int
 	depKeySlab                 []byte
@@ -558,35 +559,53 @@ func (t *NativeJSONTxn) trackPointDependenciesBatch(namespace txnhistory.Namespa
 	return owned, nil
 }
 
+func sameDepsBacking(a, b []txnhistory.Dependency) bool {
+	return cap(a) > 0 && cap(b) > 0 && &a[:1][0] == &b[:1][0]
+}
+
+func (t *NativeJSONTxn) clearPooledDepsLocked() {
+	if cap(t.pooledDeps) > 0 && t.pooledDepsHandedOut {
+		if sameDepsBacking(t.dependencies, t.pooledDeps) {
+			used := t.pooledDepsUsed
+			if len(t.dependencies) > used {
+				used = len(t.dependencies)
+			}
+			if used > 0 {
+				clear(t.pooledDeps[:used])
+			}
+		} else {
+			clear(t.pooledDeps[:cap(t.pooledDeps)])
+		}
+		t.pooledDeps = t.pooledDeps[:0]
+		t.pooledDepsUsed = 0
+		t.pooledDepsHandedOut = false
+	}
+}
+
 func (t *NativeJSONTxn) growDependencies(newCap int) {
 	if cap(t.pooledDeps) >= newCap {
-		base := t.pooledDeps[:len(t.dependencies):newCap]
-		if len(t.dependencies) == 0 || &t.dependencies[0] != &t.pooledDeps[:1][0] {
-			copy(base, t.dependencies)
+		if !sameDepsBacking(t.dependencies, t.pooledDeps) {
+			if t.pooledDepsHandedOut {
+				clear(t.pooledDeps[:cap(t.pooledDeps)])
+				t.pooledDepsUsed = 0
+			}
+			copy(t.pooledDeps[:len(t.dependencies):newCap], t.dependencies)
 		}
-		t.dependencies = base
+		t.dependencies = t.pooledDeps[:len(t.dependencies):newCap]
+		t.pooledDepsHandedOut = true
 		if len(t.dependencies) > t.pooledDepsUsed {
 			t.pooledDepsUsed = len(t.dependencies)
 		}
 		return
 	}
-	oldUsed := t.pooledDepsUsed
-	if len(t.dependencies) > 0 && cap(t.pooledDeps) > 0 && &t.dependencies[0] == &t.pooledDeps[:1][0] && len(t.dependencies) > oldUsed {
-		oldUsed = len(t.dependencies)
-	}
 	next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
 	copy(next, t.dependencies)
+	t.clearPooledDepsLocked()
 	t.dependencies = next
 	if t.pooled && cap(next) <= nativeJSONTxnBatchPoolMaxCap {
-		if oldUsed > 0 {
-			clear(t.pooledDeps[:oldUsed])
-		}
 		t.pooledDeps = next[:0]
 		t.pooledDepsUsed = len(next)
-	} else if oldUsed > 0 {
-		clear(t.pooledDeps[:oldUsed])
-		t.pooledDeps = t.pooledDeps[:0]
-		t.pooledDepsUsed = 0
+		t.pooledDepsHandedOut = true
 	}
 }
 
@@ -1960,6 +1979,8 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 	// while waiting on the same WAL sync wave.
 	t.preparedPub.Effects = nil
 	t.preparedPub.Dependencies = nil
+	t.clearPooledDepsLocked()
+	t.dependencies = nil
 	// Clear only the used prefix of each pooled batch buffer before closing
 	// stage leases so no slice on t retains byte references into refunded
 	// staging buffers during durable wait, without rescanning unused capacity.
@@ -2032,17 +2053,9 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.bindings = nil
 	t.members = nil
 	clear(t.singleMember[:])
-	depsUsed := t.pooledDepsUsed
-	if len(t.dependencies) > 0 && cap(t.pooledDeps) > 0 && &t.dependencies[0] == &t.pooledDeps[:1][0] && len(t.dependencies) > depsUsed {
-		depsUsed = len(t.dependencies)
-	}
+	t.clearPooledDepsLocked()
 	t.dependencies = nil
 	clear(t.inlineDeps[:])
-	if depsUsed > 0 {
-		clear(t.pooledDeps[:depsUsed])
-		t.pooledDeps = t.pooledDeps[:0]
-		t.pooledDepsUsed = 0
-	}
 	if t.batchMutationsUsed > 0 {
 		clear(t.batchMutations[:t.batchMutationsUsed])
 		t.batchMutations = t.batchMutations[:0]

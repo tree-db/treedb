@@ -1945,6 +1945,7 @@ func TestW6C3_PooledBuffersClearOnlyUsedPrefix(t *testing.T) {
 	tx.batchChangedUsed = 4
 	tx.pooledDeps = depBacking[:0]
 	tx.pooledDepsUsed = 0
+	tx.pooledDepsHandedOut = true
 	tx.dependencies = depBacking[:4:16]
 
 	if err := tx.releasePooled(); err != nil {
@@ -1969,4 +1970,74 @@ func TestW6C3_PooledBuffersClearOnlyUsedPrefix(t *testing.T) {
 	clear(rowBacking[4:])
 	clear(chgBacking[4:])
 	clear(depBacking[4:])
+}
+
+func TestW6C3_PooledDepsExternallyReplacedStillCleared(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "ext_rebind")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// 1. Hand out pooledDeps (cap=16, initial len=1 -> pooledDepsUsed=1),
+	//    append 10 more deps directly into t.dependencies (len=11), then replace
+	//    t.dependencies with a different backing slice (simulating external
+	//    rebind in native_json_crud / native_bulk_insert). releasePooled MUST
+	//    clear the entire old pooledDeps backing so no Dependency pointers leak.
+	tx, err := mgr.nativeJSON.beginPooled("ext_rebind")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	depBacking := make([]txnhistory.Dependency, 0, 16)
+	tx.pooledDeps = depBacking
+	tx.pooledDepsUsed = 0
+	tx.pooledDepsHandedOut = false
+
+	tx.growDependencies(16)
+	if !tx.pooledDepsHandedOut || !sameDepsBacking(tx.dependencies, depBacking) {
+		_ = tx.releasePooled()
+		t.Fatalf("expected growDependencies to bind pooledDeps: handedOut=%v", tx.pooledDepsHandedOut)
+	}
+	for i := 0; i < 10; i++ {
+		tx.dependencies = append(tx.dependencies, txnhistory.Dependency{
+			Key: []byte(fmt.Sprintf("k-%02d", i)),
+			End: []byte(fmt.Sprintf("e-%02d", i)),
+		})
+	}
+	// Simulate an external caller replacing t.dependencies with a new backing array.
+	tx.dependencies = append([]txnhistory.Dependency(nil), tx.dependencies...)
+	if sameDepsBacking(tx.dependencies, depBacking) {
+		_ = tx.releasePooled()
+		t.Fatal("expected distinct backing array after external rebind")
+	}
+
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+	fullBacking := depBacking[:cap(depBacking)]
+	for i := range fullBacking {
+		if fullBacking[i].Key != nil || fullBacking[i].End != nil {
+			t.Fatalf("externally replaced pooledDeps[%d] leaked pointer: %+v", i, fullBacking[i])
+		}
+	}
+
+	// 2. Verify an untouched pooledDeps (pooledDepsHandedOut == false, txn stays
+	//    on inlineDeps) is NOT redundantly scanned/cleared on releasePooled.
+	tx2, err := mgr.nativeJSON.beginPooled("ext_rebind")
+	if err != nil {
+		t.Fatalf("beginPooled(2): %v", err)
+	}
+	untouched := make([]txnhistory.Dependency, 16)
+	untouched[0].Key = []byte("untouched-sentinel")
+	tx2.pooledDeps = untouched[:0]
+	tx2.pooledDepsUsed = 0
+	tx2.pooledDepsHandedOut = false
+	if err := tx2.releasePooled(); err != nil {
+		t.Fatalf("releasePooled(2): %v", err)
+	}
+	if untouched[0].Key == nil {
+		t.Fatal("untouched pooledDeps was redundantly cleared when pooledDepsHandedOut == false")
+	}
+	clear(untouched)
 }

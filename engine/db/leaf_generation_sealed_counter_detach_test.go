@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestLeafGenerationSealedCount_TracksLifecycleAndReopen(t *testing.T) {
@@ -355,7 +356,7 @@ func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, err := database.CompactStorage(ctx, CompactStorageOptions{
+	stats, err := database.CompactStorage(ctx, CompactStorageOptions{
 		Mode:              CompactStorageDefault,
 		LeafPackMaxPasses: 2,
 	})
@@ -365,12 +366,30 @@ func TestCompactStorage_SkipsRedundantDetachWhenStateVersionUnchanged(t *testing
 	if got := database.LeafGenerationSealedCount(); got != mustCountSealedFromManifest(database) {
 		t.Fatalf("LeafGenerationSealedCount=%d, want %d", got, mustCountSealedFromManifest(database))
 	}
-	// leaf-generation-pack-1 installs a new manifest revision for the rewritten
-	// segment, so the post-pack guard must re-check (not falsely skip) and
-	// still avoid calling DetachSealedLeafPageLogSegments again.
 	t.Logf("detachChecks=%v detachCalls=%d currentCalls=%d sealedCount=%d", detachChecks, wrapper.detachCalls.Load(), wrapper.currentCalls.Load(), database.LeafGenerationSealedCount())
-	if len(detachChecks) == 0 || detachChecks[0] {
-		t.Fatalf("expected post-pack detach check to run after pack manifest install, got checks=%v", detachChecks)
+	if rootpublication.StableRelativeNamespaceSupported() {
+		// leaf-generation-pack-1 installs a new manifest revision for the rewritten
+		// segment, so the post-pack guard must re-check (not falsely skip) and
+		// still avoid calling DetachSealedLeafPageLogSegments again.
+		if len(detachChecks) == 0 || detachChecks[0] {
+			t.Fatalf("expected post-pack detach check to run after pack manifest install, got checks=%v", detachChecks)
+		}
+	} else {
+		// On platforms without stable relative namespace support (Windows),
+		// leaf-generation-pack-1 exits as Unsupported before the post-pack
+		// detach check; leaf-generation-gc performs the single detach call.
+		var sawUnsupportedPack bool
+		for _, phase := range stats.Phases {
+			if phase.Name == "leaf-generation-pack-1" && phase.Status == CompactStoragePhaseStatusUnsupported {
+				sawUnsupportedPack = true
+			}
+		}
+		if !sawUnsupportedPack {
+			t.Fatalf("expected leaf-generation-pack-1 to report unsupported on this platform, phases=%+v", stats.Phases)
+		}
+		if len(detachChecks) != 0 {
+			t.Fatalf("expected no post-pack detach check when leaf-generation-pack-1 is unsupported, got checks=%v", detachChecks)
+		}
 	}
 	if got := wrapper.detachCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 detach call (during initial seal), got %d", got)

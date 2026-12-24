@@ -5986,3 +5986,43 @@ func TestCleanupUnpublishedRewriteWriterWithRegistered_RemovesBeforeUnlink(t *te
 		t.Fatalf("reader.Refresh after rollback cleanup: %v", err)
 	}
 }
+
+func TestRecordSizeRotatedCoalescePairs_IncludesNonAdjacentPairs(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	sizes := []int64{504, 504, 504, 216}
+	created := make([]rewriteCreatedSegment, len(sizes))
+	for i, sz := range sizes {
+		id := mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+1))
+		p := filepath.Join(dir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, i+1))
+		if err := os.WriteFile(p, make([]byte, sz), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", p, err)
+		}
+		created[i] = rewriteCreatedSegment{
+			path:              p,
+			fileID:            id,
+			rotatedForMaxSize: i < len(sizes)-1,
+		}
+	}
+
+	opts := ValueLogRewriteOnlineOptions{BatchSize: 1, MaxSegmentBytes: 1024}
+	d.recordSizeRotatedCoalescePairs(opts, created)
+	skipGroups, saturated := d.snapshotRewriteCoalesceSkipState()
+	if saturated {
+		t.Fatalf("did not expect saturation for 4 created segments")
+	}
+	id0, id2 := created[0].fileID, created[2].fileID
+	nonAdj := map[uint32]struct{}{id0: {}, id2: {}}
+	sizeMap := map[uint32]int64{id0: 504, id2: 504}
+	if !rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, nonAdj, sizeMap, sizeMap) {
+		t.Fatalf("expected non-adjacent pair (%d, %d) to be skipped, got skipGroups=%v", id0, id2, skipGroups)
+	}
+	if got := len(skipGroups); got != 6 {
+		t.Fatalf("len(skipGroups)=%d want 6 (3 adjacent + 3 non-adjacent)", got)
+	}
+}

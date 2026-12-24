@@ -196,6 +196,10 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
 		opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 		opts.ValueLog.PointerThreshold = 64
+		// Pin static priors so earlier tests in the same process updating the
+		// global DefaultCalibrator EWMA cannot bias Auto's 512 KiB exploration
+		// probe from LZ4 to MinLZ.
+		opts.ValueLog.PolicyConfig = &CompressionPolicyConfig{CalibrationMode: CompressionCalibrationDeterministicPriors}
 		db, err := Open(opts)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -216,6 +220,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		opts.ValueLog.Generational.Policy = ValueLogGenerationOff
 		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.PolicyConfig = &CompressionPolicyConfig{CalibrationMode: CompressionCalibrationDeterministicPriors}
 		db, err := Open(opts)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -236,6 +241,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		ApplyEmbeddedSizing(&opts)
 		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.PolicyConfig = &CompressionPolicyConfig{CalibrationMode: CompressionCalibrationDeterministicPriors}
 		db, err := Open(opts)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -274,6 +280,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		dir2 := t.TempDir()
 		opts2 := OptionsForSemantic(ProfileNoWALFast, dir2)
 		opts2.ValueLog.PointerThreshold = 64
+		opts2.ValueLog.PolicyConfig = &CompressionPolicyConfig{CalibrationMode: CompressionCalibrationDeterministicPriors}
 		db2, err := Open(opts2)
 		if err != nil {
 			t.Fatalf("Open(env=0): %v", err)

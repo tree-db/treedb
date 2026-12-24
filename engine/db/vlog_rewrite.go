@@ -678,6 +678,8 @@ func (db *DB) recordSwapCapCoalesceGroup(targetSegBytes int64, batchSize int, id
 	db.recordCoalesceSkipKey(rewriteCoalesceSwapCapGroupKey(targetSegBytes, batchSize, ids, sizes, liveByID))
 }
 
+const maxSizeRotatedCoalescePairsPerCall = 16
+
 func (db *DB) recordSizeRotatedCoalescePairs(opts ValueLogRewriteOnlineOptions, created []rewriteCreatedSegment) {
 	if db == nil || len(created) < 2 {
 		return
@@ -688,29 +690,63 @@ func (db *DB) recordSizeRotatedCoalescePairs(opts ValueLogRewriteOnlineOptions, 
 	if smallMax <= 0 || batchSize <= 0 {
 		return
 	}
-	for i := 0; i < len(created)-1; i++ {
-		a, b := created[i], created[i+1]
-		if !a.rotatedForMaxSize || a.fileID == 0 || b.fileID == 0 || a.path == "" || b.path == "" {
+	type smallCreatedSeg struct {
+		fileID            uint32
+		size              int64
+		rotatedForMaxSize bool
+	}
+	eligible := make([]smallCreatedSeg, 0, len(created))
+	for _, seg := range created {
+		if seg.fileID == 0 || seg.path == "" {
 			continue
 		}
-		laneA, _ := valuelog.DecodeFileID(a.fileID)
-		laneB, _ := valuelog.DecodeFileID(b.fileID)
-		if laneA != defaultRewriteLaneID || laneB != defaultRewriteLaneID {
+		lane, _ := valuelog.DecodeFileID(seg.fileID)
+		if lane != defaultRewriteLaneID {
 			continue
 		}
-		infoA, errA := os.Stat(a.path)
-		infoB, errB := os.Stat(b.path)
-		if errA != nil || errB != nil {
+		info, err := os.Stat(seg.path)
+		if err != nil {
 			continue
 		}
-		sizeA, sizeB := infoA.Size(), infoB.Size()
-		if sizeA <= 0 || sizeB <= 0 || sizeA > smallMax || sizeB > smallMax {
+		size := info.Size()
+		if size <= 0 || size > smallMax {
 			continue
 		}
+		eligible = append(eligible, smallCreatedSeg{
+			fileID:            seg.fileID,
+			size:              size,
+			rotatedForMaxSize: seg.rotatedForMaxSize,
+		})
+	}
+	if len(eligible) < 2 {
+		return
+	}
+	recordPair := func(a, b smallCreatedSeg) {
 		ids := map[uint32]struct{}{a.fileID: {}, b.fileID: {}}
-		sizes := map[uint32]int64{a.fileID: sizeA, b.fileID: sizeB}
-		live := map[uint32]int64{a.fileID: sizeA, b.fileID: sizeB}
+		sizes := map[uint32]int64{a.fileID: a.size, b.fileID: b.size}
+		live := map[uint32]int64{a.fileID: a.size, b.fileID: b.size}
 		db.recordCoalesceSkipKey(rewriteCoalesceSwapCapGroupKey(maxBytes, batchSize, ids, sizes, live))
+	}
+	recorded := 0
+	for i := 0; i < len(eligible)-1 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
+		if !eligible[i].rotatedForMaxSize {
+			continue
+		}
+		recordPair(eligible[i], eligible[i+1])
+		recorded++
+	}
+	// Phase 2 of selectRewriteSourceSegments can drop a middle segment and
+	// propose a non-adjacent pair from the same size-rotated run. Record
+	// bounded non-adjacent pairs too so sealed all-live outputs do not retain
+	// false coalesce debt (e.g. macOS arm64 producing 4x<=504B instead of 3).
+	for i := 0; i < len(eligible)-2 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
+		if !eligible[i].rotatedForMaxSize {
+			continue
+		}
+		for j := i + 2; j < len(eligible) && recorded < maxSizeRotatedCoalescePairsPerCall; j++ {
+			recordPair(eligible[i], eligible[j])
+			recorded++
+		}
 	}
 }
 

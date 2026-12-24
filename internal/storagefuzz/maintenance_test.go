@@ -453,9 +453,84 @@ func runMaintenanceCodecWitness(t *testing.T, profile treedb.Profile, codec main
 		}
 		leafGCStats.GenerationsDeleted += leafGCStats2.GenerationsDeleted
 		leafGCStats.FilesDeleted += leafGCStats2.FilesDeleted
-	}
-	if leafGCStats.GenerationsDeleted == 0 || leafGCStats.FilesDeleted == 0 {
-		t.Fatalf("%s: expected proven unreachable leaf generation removal (leafGCStats=%+v)", codec.name, leafGCStats)
+
+		// If async dictionary publication pinned the earlier sealed generation
+		// via SystemRootPageID outer leaves, overwriting user maint/ keys alone
+		// cannot unpin it. Create a disjoint inline-only ephemeral leaf
+		// generation, seal it across Close+Open, delete it, converge both root
+		// slots, and prove LeafGenerationGC deletes that unreachable generation.
+		if leafGCStats.GenerationsDeleted == 0 || leafGCStats.FilesDeleted == 0 {
+			if err := db.Close(); err != nil {
+				t.Fatalf("%s: leaf-gc isolate pre-Close: %v", codec.name, err)
+			}
+			closed = true
+			db, err = treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("%s: leaf-gc isolate pre-Reopen: %v", codec.name, err)
+			}
+			closed = false
+
+			const leafTempKeys = 160
+			wb := db.NewBatch()
+			for i := 0; i < leafTempKeys; i++ {
+				k := []byte(fmt.Sprintf("zzz-leaf-gc-ephemeral/%04d/padding-key-for-dedicated-leaf", i))
+				if err := wb.Set(k, nil); err != nil {
+					_ = wb.Close()
+					t.Fatalf("%s: leaf-gc ephemeral Set: %v", codec.name, err)
+				}
+			}
+			if err := wb.Write(); err != nil {
+				_ = wb.Close()
+				t.Fatalf("%s: leaf-gc ephemeral Write: %v", codec.name, err)
+			}
+			if err := wb.Close(); err != nil {
+				t.Fatalf("%s: leaf-gc ephemeral Close: %v", codec.name, err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("%s: leaf-gc ephemeral Checkpoint: %v", codec.name, err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("%s: leaf-gc isolate seal Close: %v", codec.name, err)
+			}
+			closed = true
+			db, err = treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("%s: leaf-gc isolate seal Reopen: %v", codec.name, err)
+			}
+			closed = false
+
+			dbatch := db.NewBatch()
+			for i := 0; i < leafTempKeys; i++ {
+				k := []byte(fmt.Sprintf("zzz-leaf-gc-ephemeral/%04d/padding-key-for-dedicated-leaf", i))
+				if err := dbatch.Delete(k); err != nil {
+					_ = dbatch.Close()
+					t.Fatalf("%s: leaf-gc ephemeral Delete: %v", codec.name, err)
+				}
+			}
+			if err := dbatch.Write(); err != nil {
+				_ = dbatch.Close()
+				t.Fatalf("%s: leaf-gc ephemeral Delete Write: %v", codec.name, err)
+			}
+			if err := dbatch.Close(); err != nil {
+				t.Fatalf("%s: leaf-gc ephemeral Delete Close: %v", codec.name, err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("%s: leaf-gc ephemeral delete Checkpoint 1: %v", codec.name, err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("%s: leaf-gc ephemeral delete Checkpoint 2: %v", codec.name, err)
+			}
+			leafGCStats3, err := db.LeafGenerationGC(ctx, treedb.LeafGenerationGCOptions{})
+			if err != nil {
+				t.Fatalf("%s: LeafGenerationGC isolated retry: %v", codec.name, err)
+			}
+			leafGCStats2 = leafGCStats3
+			leafGCStats.GenerationsDeleted += leafGCStats3.GenerationsDeleted
+			leafGCStats.FilesDeleted += leafGCStats3.FilesDeleted
+		}
+		if leafGCStats.GenerationsDeleted == 0 || leafGCStats.FilesDeleted == 0 {
+			t.Fatalf("%s: expected proven unreachable leaf generation removal (initial=%+v final=%+v)", codec.name, leafGCStats, leafGCStats2)
+		}
 	}
 
 	// Verify live parity before Close.

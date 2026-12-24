@@ -41,7 +41,7 @@ func openLeafGenerationResumeTestDB(t *testing.T, disablePostPinReuse bool) (*DB
 }
 
 func TestLeafGenerationResumeSession_BoundsAndReuseInvalidation(t *testing.T) {
-	p1, err := pager.Open(filepath.Join(t.TempDir(), "idx1.db"), 4096)
+	p1, err := pager.Open(filepath.Join(t.TempDir(), "idx1.db"), 64<<10)
 	if err != nil {
 		t.Fatalf("pager1 open: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestLeafGenerationResumeSession_BoundsAndReuseInvalidation(t *testing.T) {
 	}
 	idx1 := newIndexGen(1, p1, a1, nil)
 
-	p2, err := pager.Open(filepath.Join(t.TempDir(), "idx2.db"), 4096)
+	p2, err := pager.Open(filepath.Join(t.TempDir(), "idx2.db"), 64<<10)
 	if err != nil {
 		t.Fatalf("pager2 open: %v", err)
 	}
@@ -644,7 +644,7 @@ func TestLeafGenerationGC_DoesNotClobberNonDeadlineErrorWhenCtxExpired(t *testin
 }
 
 func TestLeafGenerationResumeSession_PlanCompactSliceAndByteCap(t *testing.T) {
-	p, err := pager.Open(filepath.Join(t.TempDir(), "idx-plan.db"), 4096)
+	p, err := pager.Open(filepath.Join(t.TempDir(), "idx-plan.db"), 64<<10)
 	if err != nil {
 		t.Fatalf("pager open: %v", err)
 	}

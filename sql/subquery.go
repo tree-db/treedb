@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -93,6 +95,32 @@ func estimateRowBytes(vals []query.Value) int64 {
 	return delta
 }
 
+func estimateValueDynamicBytes(v query.Value) int64 {
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		return int64(len(v.Bytes))
+	case query.KindArray, query.KindObject:
+		var n int64
+		for _, e := range v.Elems {
+			n += estimateValueBytes(e)
+		}
+		return n
+	default:
+		return 0
+	}
+}
+
+// estimateRowDynamicBytes returns a row's slice-header plus dynamic payload
+// bytes (Bytes/Elems), excluding the top-level len(vals)*sizeof(query.Value)
+// slots when those slots were already charged upfront on a preallocated slab.
+func estimateRowDynamicBytes(vals []query.Value) int64 {
+	var delta int64 = 24
+	for _, v := range vals {
+		delta += estimateValueDynamicBytes(v)
+	}
+	return delta
+}
+
 func (b *memBudget) addBytes(delta int64) error {
 	if b == nil || b.limit <= 0 {
 		return nil
@@ -111,6 +139,17 @@ func (b *memBudget) addValues(vals []query.Value) error {
 	return b.addBytes(estimateRowBytes(vals))
 }
 
+func (b *memBudget) releaseBytes(delta int64) {
+	if b == nil || delta <= 0 {
+		return
+	}
+	if delta >= b.used {
+		b.used = 0
+	} else {
+		b.used -= delta
+	}
+}
+
 func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 	if b == nil || b.maxResultBytes <= 0 {
 		return nil
@@ -123,6 +162,124 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 		}
 	}
 	return nil
+}
+
+// Bounded power-of-two size-classed sync.Pool for transient []query.Value batch
+// slabs (16 .. 65536 values). Allocations above maxPooledValuesSlabLen stay
+// unpooled. Every returned slab is cleared across its full capacity before Put
+// so GC never retains dead string/byte/elem references and subsequent queries
+// never observe stale values.
+const (
+	minPooledValuesSlabShift = 4                             // 16 values
+	maxPooledValuesSlabShift = 16                            // 65536 values
+	maxPooledValuesSlabLen   = 1 << maxPooledValuesSlabShift // 65536 values
+	valuesSlabPoolCount      = maxPooledValuesSlabShift - minPooledValuesSlabShift + 1
+)
+
+type pooledValuesSlab struct {
+	buf        []query.Value
+	classIdx   uint8
+	budget     *memBudget
+	slackBytes int64
+}
+
+var valuesSlabPools [valuesSlabPoolCount]sync.Pool
+
+func valuesSlabPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > maxPooledValuesSlabLen {
+		return 0, 0, false
+	}
+	if n <= (1 << minPooledValuesSlabShift) {
+		return 0, 1 << minPooledValuesSlabShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - minPooledValuesSlabShift, 1 << shift, true
+}
+
+func getPooledValuesSlab(n int) ([]query.Value, *pooledValuesSlab) {
+	if n <= 0 {
+		return nil, nil
+	}
+	classIdx, classCap, ok := valuesSlabPoolClass(n)
+	if !ok {
+		return make([]query.Value, n), nil
+	}
+	if v := valuesSlabPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*pooledValuesSlab); valid && cap(h.buf) == classCap && int(h.classIdx) == classIdx {
+			return h.buf[:n:n], h
+		}
+	}
+	buf := make([]query.Value, classCap)
+	h := &pooledValuesSlab{
+		buf:      buf,
+		classIdx: uint8(classIdx),
+	}
+	return buf[:n:n], h
+}
+
+// acquireValuesSlabForBudget acquires a []query.Value slab for rows*cols
+// elements while respecting b's memory budget:
+//   - If the requested rows*cols cells do not fit in b, returns (nil, nil).
+//   - If the rounded power-of-two pool class (including unused class slack and
+//     per-row slice headers) fits in b, borrows a pooled slab and charges the
+//     unused class slack to b until putPooledValuesSlab releases it.
+//   - If only the requested rows*cols cells fit (not the larger pool class),
+//     falls back to an exact-size unpooled allocation (handle == nil).
+func acquireValuesSlabForBudget(b *memBudget, rows, cols int) ([]query.Value, *pooledValuesSlab) {
+	if !b.canPreallocValuesSlab(rows, cols) {
+		return nil, nil
+	}
+	n := rows * cols
+	_, classCap, ok := valuesSlabPoolClass(n)
+	if !ok {
+		return make([]query.Value, n), nil
+	}
+	valBytes := int64(unsafe.Sizeof(query.Value{}))
+	if b != nil && b.limit > 0 {
+		// Ensure the full rounded class capacity (plus row slice headers) fits
+		// in the remaining budget before leasing a larger size class; otherwise
+		// fall back to exact-size unpooled allocation so rounding never exceeds
+		// MaxMemoryBytes or spuriously rejects a query whose exact rows fit.
+		if !b.canPreallocValuesSlab(classCap, 1) {
+			return make([]query.Value, n), nil
+		}
+		headerBytes := int64(rows) * 24
+		classBytes := int64(classCap) * valBytes
+		if headerBytes > math.MaxInt64-classBytes || b.used > b.limit-(classBytes+headerBytes) {
+			return make([]query.Value, n), nil
+		}
+	}
+	slab, handle := getPooledValuesSlab(n)
+	if handle != nil && b != nil && b.limit > 0 && classCap > n {
+		slackBytes := int64(classCap-n) * valBytes
+		b.used += slackBytes
+		handle.budget = b
+		handle.slackBytes = slackBytes
+	}
+	return slab, handle
+}
+
+func putPooledValuesSlab(h *pooledValuesSlab) {
+	if h == nil || cap(h.buf) == 0 {
+		return
+	}
+	if h.budget != nil && h.slackBytes > 0 {
+		h.budget.releaseBytes(h.slackBytes)
+	}
+	h.budget = nil
+	h.slackBytes = 0
+	idx := int(h.classIdx)
+	if idx >= len(valuesSlabPools) {
+		return
+	}
+	classCap := 1 << (minPooledValuesSlabShift + idx)
+	if cap(h.buf) != classCap {
+		return
+	}
+	full := h.buf[:classCap:classCap]
+	clear(full)
+	h.buf = full
+	valuesSlabPools[idx].Put(h)
 }
 
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
@@ -144,6 +301,50 @@ type memTable struct {
 	catalogCtx        context.Context
 	sessionLookup     func(string) (string, bool)
 	rows              [][]query.Value
+	pooledSlab        *pooledValuesSlab // non-nil only when this memTable exclusively owns a pooled []query.Value backing slab
+}
+
+// releaseOwnedSlab clears and returns this memTable's exclusively owned pooled
+// []query.Value backing slab (if any) and detaches t.rows. Callers MUST invoke
+// this only after all references to t.rows and its row slices are unreachable.
+func (t *memTable) releaseOwnedSlab() {
+	if t == nil || t.pooledSlab == nil {
+		return
+	}
+	h := t.pooledSlab
+	t.pooledSlab = nil
+	t.rows = nil
+	putPooledValuesSlab(h)
+}
+
+// detachPooledSlabToExact copies t.rows into an exact-size unpooled
+// []query.Value backing slice and immediately returns t.pooledSlab to the pool,
+// refunding any charged pool-class slack bytes on its budget. Returns the
+// number of slack bytes refunded.
+func (t *memTable) detachPooledSlabToExact() int64 {
+	if t == nil || t.pooledSlab == nil {
+		return 0
+	}
+	slack := t.pooledSlab.slackBytes
+	if len(t.rows) > 0 {
+		totalCells := 0
+		for _, r := range t.rows {
+			totalCells += len(r)
+		}
+		exact := make([]query.Value, totalCells)
+		pos := 0
+		for i, r := range t.rows {
+			n := len(r)
+			dst := exact[pos : pos+n : pos+n]
+			copy(dst, r)
+			t.rows[i] = dst
+			pos += n
+		}
+	}
+	h := t.pooledSlab
+	t.pooledSlab = nil
+	putPooledValuesSlab(h)
+	return slack
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -7497,8 +7698,21 @@ func evalSimpleValuesScalar(e Expr, params []ParamValue) (query.Value, bool) {
 }
 
 // evalValuesList materializes a VALUES (...), (...) list as a memTable with
-// default column names column1, column2, ...
+// default column names column1, column2, ... using exact-size unpooled slabs
+// (safe for ordinary SELECT / CTE / derived-table queries that do not release
+// pooled slabs).
 func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	return ec.evalValuesListWithPool(stmt, outer, false)
+}
+
+// evalValuesListPooled materializes a VALUES list backed by a budget-checked
+// pooled []query.Value slab. Callers MUST guarantee releaseOwnedSlab() runs
+// once the returned memTable's rows are no longer referenced (e.g. evalMultiDMLJoin).
+func (ec *extendedExecCtx) evalValuesListPooled(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	return ec.evalValuesListWithPool(stmt, outer, true)
+}
+
+func (ec *extendedExecCtx) evalValuesListWithPool(stmt *SelectStmt, outer *outerScope, usePool bool) (*memTable, error) {
 	if len(stmt.Values) == 0 {
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
@@ -7516,10 +7730,20 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 	tbl.databaseName = dbName
 	numRows := len(stmt.Values)
 	tbl.rows = make([][]query.Value, 0, numRows)
-	var slab []query.Value
-	if ec.budget.canPreallocValuesSlab(numRows, numCols) {
+	var (
+		slab       []query.Value
+		slabHandle *pooledValuesSlab
+	)
+	if usePool {
+		slab, slabHandle = acquireValuesSlabForBudget(ec.budget, numRows, numCols)
+	} else if ec.budget.canPreallocValuesSlab(numRows, numCols) {
 		slab = make([]query.Value, numRows*numCols)
 	}
+	defer func() {
+		if slabHandle != nil {
+			putPooledValuesSlab(slabHandle)
+		}
+	}()
 	var emptyTbl *memTable
 	for rIdx, row := range stmt.Values {
 		if len(row) != numCols {
@@ -7559,10 +7783,30 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 		}
 		if ec.budget != nil {
 			if err := ec.budget.addBytes(estimateRowBytes(out)); err != nil {
-				return nil, err
+				if slabHandle != nil && slabHandle.slackBytes > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && ec.budget.used-slabHandle.slackBytes <= ec.budget.limit {
+					// Pooling rounded up to a larger size class whose unused slack
+					// tipped a tight budget over the limit even though the exact
+					// rows fit: detach to an exact-size unpooled slab and refund slack.
+					exactSlab := make([]query.Value, numRows*numCols)
+					copied := (rIdx + 1) * numCols
+					copy(exactSlab[:copied], slab[:copied])
+					for k := range tbl.rows {
+						base := k * numCols
+						tbl.rows[k] = exactSlab[base : base+numCols : base+numCols]
+					}
+					base := rIdx * numCols
+					out = exactSlab[base : base+numCols : base+numCols]
+					putPooledValuesSlab(slabHandle)
+					slabHandle = nil
+					slab = exactSlab
+				} else {
+					return nil, err
+				}
 			}
 		}
 		tbl.rows = append(tbl.rows, out)
 	}
+	tbl.pooledSlab = slabHandle
+	slabHandle = nil
 	return tbl, nil
 }

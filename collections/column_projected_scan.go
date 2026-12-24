@@ -1939,7 +1939,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var preKeepGranules []bool
 			var preGranuleRowOffsets []int
 			var preGranulePhysicalFirstRows []int
-			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny {
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(rlsStringListBindings) == 0 && ws.batch.Visible == nil {
 				if firstCol, ok := part.columnByName(unionNames[0]); ok {
 					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
 						numBlocks = len(pc.Blocks)

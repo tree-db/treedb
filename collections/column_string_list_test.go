@@ -865,3 +865,176 @@ func BenchmarkRLS_ContainsAny(b *testing.B) {
 		}
 	})
 }
+
+// TestRLS_ContainsAny_PreFilterAndPreFilterGranuleMultiBlockParity is a
+// regression test for multi-block parts under EnforceRLS + RLSPredicateContainsAny
+// combined with PreFilter and PreFilterGranule (both non-zero-copy and zero-copy).
+// Block 0 and Block 1 have disjoint authorization patterns and disjoint bucket
+// values so unaligned sub-part compaction would leak unauthorized Block 1 rows
+// and drop authorized Block 1 rows.
+func TestRLS_ContainsAny_PreFilterAndPreFilterGranuleMultiBlockParity(t *testing.T) {
+	dir := t.TempDir()
+	db := stringListOpenDB(t, dir, true)
+	defer db.Close()
+
+	mgr := NewCollectionManager(db)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "rls_prefilter_multiblock",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+					{Name: "bucket", Path: "bucket", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Nullable: false, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "acl_groups", Path: "acl_groups", ValueType: ColumnStoreValueStringList, Nullable: false, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_prefilter_multiblock")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 16,384 rows in a single part (2 physical 8,192-row blocks):
+	//   Block 0 [0, 8192):      bucket=0, authorized rows [0, 100)
+	//   Block 1 [8192, 16384):  bucket=1, authorized rows [8192+500, 8192+600)
+	const blockRows = 8192
+	const totalRows = 2 * blockRows
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	authorizedAll := make(map[int64]bool, 200)
+	wantBlock1Authorized := make([]int64, 0, 100)
+	for r := 0; r < totalRows; r++ {
+		bucket := int64(0)
+		auth := false
+		if r < blockRows {
+			bucket = 0
+			auth = r < 100
+		} else {
+			bucket = 1
+			off := r - blockRows
+			auth = off >= 500 && off < 600
+		}
+		acl := `["grp-other"]`
+		if auth {
+			acl = `["grp-target","grp-other"]`
+			authorizedAll[int64(r)] = true
+			if bucket == 1 {
+				wantBlock1Authorized = append(wantBlock1Authorized, int64(r))
+			}
+		}
+		ids[r] = []byte(fmt.Sprintf("mb%05d", r))
+		docs[r] = []byte(fmt.Sprintf(`{"row_id":%d,"bucket":%d,"tenant_id":"t1","acl_groups":%s}`, r, bucket, acl))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(p Principal) ([]RLSPredicate, bool) {
+			return []RLSPredicate{
+				{Field: "acl_groups", Op: RLSPredicateContainsAny, StrVals: p.Roles},
+			}, true
+		},
+	})
+
+	ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1", Roles: []string{"grp-target"}})
+
+	verifyScan := func(t *testing.T, name string, opts ColumnarBatchScanOptions, wantStatsVisible int64) {
+		t.Helper()
+		var (
+			gotBlock1IDs     []int64
+			actualVisibleCnt int64
+		)
+		opts.Workers = 1
+		opts.EnforceRLS = true
+		opts.PreFilterColumns = []string{"bucket"}
+		stats, err := col.ScanProjectedColumnsParallel(ctx, []string{"row_id", "bucket"}, opts, func(_ int, batch *ProjectedColumnBatch) error {
+			rowIDs := batch.Columns[0].Int64s
+			buckets := batch.Columns[1].Int64s
+			for r := 0; r < batch.Rows; r++ {
+				if batch.Visible != nil && !batch.Visible[r] {
+					continue
+				}
+				actualVisibleCnt++
+				id := rowIDs[r]
+				if !authorizedAll[id] {
+					return fmt.Errorf("%s: RLS bypass leaked unauthorized row_id=%d (bucket=%d, batchRow=%d, batchRows=%d)", name, id, buckets[r], r, batch.Rows)
+				}
+				if buckets[r] == 1 {
+					gotBlock1IDs = append(gotBlock1IDs, id)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s: ScanProjectedColumnsParallel: %v", name, err)
+		}
+		sort.Slice(gotBlock1IDs, func(i, j int) bool { return gotBlock1IDs[i] < gotBlock1IDs[j] })
+		if !slices.Equal(gotBlock1IDs, wantBlock1Authorized) {
+			t.Fatalf("%s: authorized block-1 IDs mismatch: got len=%d (first=%v) want len=%d (first=%v)",
+				name, len(gotBlock1IDs), gotBlock1IDs[:min(5, len(gotBlock1IDs))], len(wantBlock1Authorized), wantBlock1Authorized[:5])
+		}
+		if stats.VisibleRows != actualVisibleCnt {
+			t.Fatalf("%s: stats.VisibleRows=%d != delivered visible rows=%d", name, stats.VisibleRows, actualVisibleCnt)
+		}
+		if stats.VisibleRows != wantStatsVisible {
+			t.Fatalf("%s: stats.VisibleRows=%d want %d", name, stats.VisibleRows, wantStatsVisible)
+		}
+	}
+
+	t.Run("PreFilter_DropBlock0_KeepBlock1", func(t *testing.T) {
+		verifyScan(t, "PreFilter", ColumnarBatchScanOptions{
+			PreFilter: func(_ int, pre *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+				if len(keepGranules) > 1 {
+					keepGranules[0] = false
+				}
+				for _, b := range pre.Columns[0].Int64s {
+					if b == 1 {
+						return true, nil
+					}
+				}
+				return false, nil
+			},
+		}, int64(len(authorizedAll)))
+	})
+
+	t.Run("PreFilterGranule_NonZeroCopy_DropBlock0_KeepBlock1", func(t *testing.T) {
+		restoreOff := setGlobalColumnBlockCacheForTest(newColumnBlockCache(0))
+		defer restoreOff()
+		verifyScan(t, "PreFilterGranule_NonZeroCopy", ColumnarBatchScanOptions{
+			PreFilterGranule: func(_ int, pre *ProjectedColumnBatch) (bool, error) {
+				for _, b := range pre.Columns[0].Int64s {
+					if b == 1 {
+						return true, nil
+					}
+				}
+				return false, nil
+			},
+		}, int64(len(authorizedAll)))
+	})
+
+	t.Run("PreFilterGranule_ZeroCopy_DropBlock0_KeepBlock1", func(t *testing.T) {
+		globalColumnPartHeaderCache.clear()
+		defer globalColumnPartHeaderCache.clear()
+		restoreOn := setGlobalColumnBlockCacheForTest(newColumnBlockCache(64 << 20))
+		defer restoreOn()
+		verifyScan(t, "PreFilterGranule_ZeroCopy", ColumnarBatchScanOptions{
+			PreFilterGranule: func(_ int, pre *ProjectedColumnBatch) (bool, error) {
+				for _, b := range pre.Columns[0].Int64s {
+					if b == 1 {
+						return true, nil
+					}
+				}
+				return false, nil
+			},
+		}, int64(len(wantBlock1Authorized)))
+	})
+}

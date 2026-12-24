@@ -1232,7 +1232,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	case typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector:
 		want, ok := typedcolumn.PackedUintVectorEncoding(physical)
 		return ReasonEncodingPhysicalMismatch, ok && encoding == want
-	case typedcolumn.ColumnTypeUint32List:
+	case typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeStringList:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32OffsetsList
 	case typedcolumn.ColumnTypeBytes:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawBytesOffsets

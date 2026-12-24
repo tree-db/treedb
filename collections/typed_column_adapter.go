@@ -11556,7 +11556,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		}
 	} else {
 		for i := range columns {
-			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+			if !typedColumnAdapterIsDictionaryColumnType(columns[i].Definition.Type) {
 				continue
 			}
 			name := columns[i].Definition.Name
@@ -18594,6 +18594,17 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 	if len(col.Dictionary) == 0 {
 		return true
 	}
+	if pred.Op == ColumnZoneOpContainsAny {
+		if pred.Negated || pred.CaseInsensitive || len(pred.StrSet) == 0 {
+			return false
+		}
+		for _, cand := range pred.StrSet {
+			if _, ok := col.Dictionary[cand]; ok {
+				return true
+			}
+		}
+		return false
+	}
 	for s := range col.Dictionary {
 		var okMatch bool
 		switch pred.Op {
@@ -18610,13 +18621,6 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 		case ColumnZoneOpGte:
 			okMatch = s >= pred.StrVal
 		case ColumnZoneOpIn:
-			for _, cand := range pred.StrSet {
-				if s == cand {
-					okMatch = true
-					break
-				}
-			}
-		case ColumnZoneOpContainsAny:
 			for _, cand := range pred.StrSet {
 				if s == cand {
 					okMatch = true

@@ -107,6 +107,8 @@ func missingLeafRefPaths(root string, counts map[uint32]int) []string {
 }
 
 func liveFileIDsMissingFromSet(db pointerProjectionBackend, counts map[uint32]int) []uint32 {
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	state := db.State()
 	if state == nil || state.ValueLogSet == nil {
 		out := make([]uint32, 0, len(counts))
@@ -145,8 +147,26 @@ type backendLiveFileSources struct {
 	nested map[uint32]int
 }
 
+type pinnedPointerProjectionBackend struct {
+	*backenddb.Snapshot
+	dir string
+}
+
+func (p *pinnedPointerProjectionBackend) Dir() string { return p.dir }
+
+func pinPointerProjectionBackend(db pointerProjectionBackend) (pointerProjectionBackend, func()) {
+	if acquirer, ok := db.(interface{ AcquireSnapshot() *backenddb.Snapshot }); ok {
+		if snap := acquirer.AcquireSnapshot(); snap != nil {
+			return &pinnedPointerProjectionBackend{Snapshot: snap, dir: db.Dir()}, func() { _ = snap.Close() }
+		}
+	}
+	return db, func() {}
+}
+
 func collectBackendLiveFileSources(t *testing.T, db pointerProjectionBackend) backendLiveFileSources {
 	t.Helper()
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	out := backendLiveFileSources{
 		direct: make(map[uint32]int, 128),
 		leaf:   make(map[uint32]int, 128),
@@ -198,6 +218,8 @@ func collectBackendLiveFileCounts(t *testing.T, db pointerProjectionBackend) map
 
 func tryCollectBackendLiveFileCounts(t *testing.T, db pointerProjectionBackend) (map[uint32]int, error) {
 	t.Helper()
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	out := make(map[uint32]int, 128)
 	it, err := db.IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
 	if err != nil {
@@ -638,13 +660,17 @@ func TestCachedGenerationalMaintenance_LeafRefsRemainReopenable(t *testing.T) {
 		t.Fatalf("expected leaf generation gc maintenance to run")
 	}
 
-	preCloseCounts := collectBackendLiveFileCounts(t, backend)
-	if missingIDs := liveFileIDsMissingFromSet(backend, preCloseCounts); len(missingIDs) != 0 {
-		t.Fatalf("pre-close backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, preCloseCounts); len(missing) != 0 {
-		t.Fatalf("pre-close backend already references missing value-log files: %v", missing[:min(4, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		preCloseCounts := collectBackendLiveFileCounts(t, pinned)
+		if missingIDs := liveFileIDsMissingFromSet(pinned, preCloseCounts); len(missingIDs) != 0 {
+			t.Fatalf("pre-close backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, preCloseCounts); len(missing) != 0 {
+			t.Fatalf("pre-close backend already references missing value-log files: %v", missing[:min(4, len(missing))])
+		}
+	}()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -775,27 +801,35 @@ func TestCachedGenerationalMaintenance_DirectPointersRemainInCurrentSet_WALOn(t 
 	if err := db.checkpointForBackendMaintenance(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
-	before := collectBackendLiveFileCounts(t, backend)
-	if missingIDs := liveFileIDsMissingFromSet(backend, before); len(missingIDs) != 0 {
-		t.Fatalf("pre-maintenance backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, before); len(missing) != 0 {
-		t.Fatalf("pre-maintenance backend references missing value-log files: %v", missing[:min(8, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		before := collectBackendLiveFileCounts(t, pinned)
+		if missingIDs := liveFileIDsMissingFromSet(pinned, before); len(missingIDs) != 0 {
+			t.Fatalf("pre-maintenance backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, before); len(missing) != 0 {
+			t.Fatalf("pre-maintenance backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+	}()
 
 	forceVlogMaintenanceIdle(db)
 	db.maybeRunVlogGenerationMaintenance(false)
 
-	after, err := tryCollectBackendLiveFileCounts(t, backend)
-	if err != nil {
-		t.Fatalf("post-maintenance iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(backend, after); len(missingIDs) != 0 {
-		t.Fatalf("post-maintenance backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
-		t.Fatalf("post-maintenance backend references missing value-log files: %v", missing[:min(8, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		after, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("post-maintenance iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
+			t.Fatalf("post-maintenance backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
+			t.Fatalf("post-maintenance backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+	}()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -890,16 +924,20 @@ func TestCachedGenerationalMaintenance_BackgroundSchedulerIdle_WALOn(t *testing.
 	if err := db.checkpointForBackendMaintenance(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
-	after, err := tryCollectBackendLiveFileCounts(t, backend)
-	if err != nil {
-		t.Fatalf("post-checkpoint iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(backend, after); len(missingIDs) != 0 {
-		t.Fatalf("post-checkpoint backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
-		t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		after, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("post-checkpoint iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
+			t.Fatalf("post-checkpoint backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
+			t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+	}()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -991,16 +1029,20 @@ func TestCachedGenerationalMaintenance_LeafRefsBackgroundReopenable_WALOn(t *tes
 		forceVlogMaintenanceIdle(db)
 		db.maybeRunVlogGenerationMaintenance(false)
 
-		counts, err := tryCollectBackendLiveFileCounts(t, backend)
-		if err != nil {
-			t.Fatalf("round %d iterator error: %v", round, err)
-		}
-		if missingIDs := liveFileIDsMissingFromSet(backend, counts); len(missingIDs) != 0 {
-			t.Fatalf("round %d backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
-			t.Fatalf("round %d backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+		func() {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			counts, err := tryCollectBackendLiveFileCounts(t, pinned)
+			if err != nil {
+				t.Fatalf("round %d iterator error: %v", round, err)
+			}
+			if missingIDs := liveFileIDsMissingFromSet(pinned, counts); len(missingIDs) != 0 {
+				t.Fatalf("round %d backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
+				t.Fatalf("round %d backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+		}()
 	}
 
 	if err := db.Close(); err != nil {
@@ -1122,12 +1164,22 @@ func TestCachedGenerationalMaintenance_DirectPointersSeedPhaseLarge_WALOn(t *tes
 		t.Fatalf("checkpoint: %v", err)
 	}
 
-	after, err := tryCollectBackendLiveFileCounts(t, backend)
-	if err != nil {
-		t.Fatalf("post-checkpoint iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(backend, after); len(missingIDs) != 0 {
-		sources := collectBackendLiveFileSources(t, backend)
+	missingIDs, sources := func() ([]uint32, backendLiveFileSources) {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		after, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("post-checkpoint iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
+			return missingIDs, collectBackendLiveFileSources(t, pinned)
+		}
+		if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
+			t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+		return nil, backendLiveFileSources{}
+	}()
+	if len(missingIDs) != 0 {
 		type sourceKind struct {
 			id           uint32
 			direct       int
@@ -1160,9 +1212,6 @@ func TestCachedGenerationalMaintenance_DirectPointersSeedPhaseLarge_WALOn(t *tes
 			})
 		}
 		t.Fatalf("post-checkpoint backend references file IDs missing from current set: %v (sample=%+v rewrite_runs=%d gc_runs=%d retained=%v)", missingIDs[:min(8, len(missingIDs))], sample, db.vlogGenerationRewriteRuns.Load(), db.vlogGenerationGCRuns.Load(), db.valueLogRetainedPaths())
-	}
-	if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
-		t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
 	}
 
 	if err := db.Close(); err != nil {
@@ -1250,13 +1299,17 @@ func TestCachedGenerationalMaintenance_DirectPointersManualGC_WALOn(t *testing.T
 		t.Fatalf("checkpoint: %v", err)
 	}
 
-	before, err := tryCollectBackendLiveFileCounts(t, backend)
-	if err != nil {
-		t.Fatalf("pre-gc iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(backend, before); len(missingIDs) != 0 {
-		t.Fatalf("pre-gc backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		before, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("pre-gc iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, before); len(missingIDs) != 0 {
+			t.Fatalf("pre-gc backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+	}()
 
 	stats, err := backend.ValueLogGC(context.Background(), backenddb.ValueLogGCOptions{
 		ProtectedPaths: db.valueLogProtectedPaths(),
@@ -1268,16 +1321,20 @@ func TestCachedGenerationalMaintenance_DirectPointersManualGC_WALOn(t *testing.T
 		t.Fatalf("expected manual gc to observe value-log segments in large seed phase, got %+v", stats)
 	}
 
-	after, err := tryCollectBackendLiveFileCounts(t, backend)
-	if err != nil {
-		t.Fatalf("post-gc iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(backend, after); len(missingIDs) != 0 {
-		t.Fatalf("post-gc backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
-		t.Fatalf("post-gc backend references missing value-log files: %v", missing[:min(8, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		after, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("post-gc iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
+			t.Fatalf("post-gc backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
+			t.Fatalf("post-gc backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+	}()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -1369,64 +1426,74 @@ func testCachedRepeatedRewriteVacuumLeafRefsRemainReopenable(t *testing.T, disab
 
 	rewriteRounds := 0
 	for round := 0; round < rounds; round++ {
-		preRoundCounts := collectBackendLiveFileCounts(t, backend)
-		if missingIDs := liveFileIDsMissingFromSet(backend, preRoundCounts); len(missingIDs) != 0 {
-			t.Fatalf("round %d pre-rewrite backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, preRoundCounts); len(missing) != 0 {
-			t.Fatalf("round %d pre-rewrite backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+		preRoundCounts := func() map[uint32]int {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			counts := collectBackendLiveFileCounts(t, pinned)
+			if missingIDs := liveFileIDsMissingFromSet(pinned, counts); len(missingIDs) != 0 {
+				t.Fatalf("round %d pre-rewrite backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
+				t.Fatalf("round %d pre-rewrite backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+			return counts
+		}()
 
 		err := db.runWithBackendMaintenance(func() error {
-			postCheckpointCounts := collectBackendLiveFileCounts(t, backend)
-			if missingIDs := liveFileIDsMissingFromSet(backend, postCheckpointCounts); len(missingIDs) != 0 {
-				liveIDs, liveErr := db.collectValueLogLiveIDs()
-				liveSample := make([]uint32, 0, min(8, len(missingIDs)))
-				for _, id := range missingIDs[:min(8, len(missingIDs))] {
-					if _, ok := liveIDs[id]; ok {
-						liveSample = append(liveSample, id)
+			leafCounts, currentSet, sourceIDs := func() (map[uint32]int, *valuelog.Set, []uint32) {
+				pinned, unpin := pinPointerProjectionBackend(backend)
+				defer unpin()
+				postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
+				if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
+					liveIDs, liveErr := db.collectValueLogLiveIDs()
+					liveSample := make([]uint32, 0, min(8, len(missingIDs)))
+					for _, id := range missingIDs[:min(8, len(missingIDs))] {
+						if _, ok := liveIDs[id]; ok {
+							liveSample = append(liveSample, id)
+						}
+					}
+					t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
+						round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
+				}
+				if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
+					t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+				}
+
+				state := pinned.State()
+				if state == nil {
+					t.Fatalf("missing backend state round %d", round)
+				}
+				leafCounts := collectLeafRefFileCounts(t, pinned.Pager(), state.RootPageID)
+				currentSet := state.ValueLogSet
+				if currentSet == nil {
+					t.Fatalf("missing current value-log set round %d", round)
+				}
+				maxByLane := make(map[uint32]uint32)
+				for id := range currentSet.Files {
+					seg := page.ValueLogSegmentID(id)
+					lane := seg >> 23
+					seq := seg & ((1 << 23) - 1)
+					if cur, ok := maxByLane[lane]; !ok || seq > cur {
+						maxByLane[lane] = seq
 					}
 				}
-				t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
-					round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
-			}
-			if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
-				t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-			}
 
-			state := backend.State()
-			if state == nil {
-				t.Fatalf("missing backend state round %d", round)
-			}
-			leafCounts := collectLeafRefFileCounts(t, backend.Pager(), state.RootPageID)
-			currentSet := backend.State().ValueLogSet
-			if currentSet == nil {
-				t.Fatalf("missing current value-log set round %d", round)
-			}
-			maxByLane := make(map[uint32]uint32)
-			for id := range currentSet.Files {
-				seg := page.ValueLogSegmentID(id)
-				lane := seg >> 23
-				seq := seg & ((1 << 23) - 1)
-				if cur, ok := maxByLane[lane]; !ok || seq > cur {
-					maxByLane[lane] = seq
+				sourceIDs := make([]uint32, 0, 8)
+				for fileID, count := range leafCounts {
+					if count < 8 {
+						continue
+					}
+					seg := page.ValueLogSegmentID(fileID)
+					lane := seg >> 23
+					seq := seg & ((1 << 23) - 1)
+					if maxByLane[lane] == seq {
+						continue
+					}
+					sourceIDs = append(sourceIDs, fileID)
 				}
-			}
-
-			sourceIDs := make([]uint32, 0, 8)
-			for fileID, count := range leafCounts {
-				if count < 8 {
-					continue
-				}
-				seg := page.ValueLogSegmentID(fileID)
-				lane := seg >> 23
-				seq := seg & ((1 << 23) - 1)
-				if maxByLane[lane] == seq {
-					continue
-				}
-				sourceIDs = append(sourceIDs, fileID)
-			}
-			sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				return leafCounts, currentSet, sourceIDs
+			}()
 			if len(sourceIDs) < 4 {
 				return nil
 			}
@@ -1456,50 +1523,54 @@ func testCachedRepeatedRewriteVacuumLeafRefsRemainReopenable(t *testing.T, disab
 		}
 
 		writeBatch(fmt.Sprintf("round-%02d", round), postRoundWrites)
-		postRoundCounts, err := tryCollectBackendLiveFileCounts(t, backend)
-		if err != nil {
-			var missingID uint32
-			if id, ok := extractMissingValueLogID(err); ok {
-				missingID = id
-				state := backend.State()
-				inSet := false
-				if state != nil && state.ValueLogSet != nil {
-					_, inSet = state.ValueLogSet.Files[missingID]
-				}
-				if refresher, ok := any(backend).(interface{ RefreshValueLogSet() error }); ok {
-					if refreshErr := refresher.RefreshValueLogSet(); refreshErr != nil {
-						t.Fatalf("round %d post-write iterator error: %v (missing_id=%d refresh_err=%v)", round, err, missingID, refreshErr)
+		func() {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			postRoundCounts, err := tryCollectBackendLiveFileCounts(t, pinned)
+			if err != nil {
+				var missingID uint32
+				if id, ok := extractMissingValueLogID(err); ok {
+					missingID = id
+					state := backend.State()
+					inSet := false
+					if state != nil && state.ValueLogSet != nil {
+						_, inSet = state.ValueLogSet.Files[missingID]
 					}
+					if refresher, ok := any(backend).(interface{ RefreshValueLogSet() error }); ok {
+						if refreshErr := refresher.RefreshValueLogSet(); refreshErr != nil {
+							t.Fatalf("round %d post-write iterator error: %v (missing_id=%d refresh_err=%v)", round, err, missingID, refreshErr)
+						}
+					}
+					refreshed := backend.State()
+					inRefreshedSet := false
+					if refreshed != nil && refreshed.ValueLogSet != nil {
+						_, inRefreshedSet = refreshed.ValueLogSet.Files[missingID]
+					}
+					path := valueLogPathForFileID(dir, missingID)
+					_, statErr := os.Stat(path)
+					laneID, _ := valuelog.DecodeFileID(missingID)
+					currentPath := ""
+					currentSeq := 0
+					currentRetained := false
+					if lane := db.valueLogLaneByID(int(laneID)); lane != nil {
+						lane.vlogMu.Lock()
+						currentPath = lane.vlogPath
+						currentSeq = lane.vlogSeq
+						currentRetained = lane.vlogPath != "" && lane.vlogPath == lane.vlogRetainedPath
+						lane.vlogMu.Unlock()
+					}
+					t.Fatalf("round %d post-write iterator error: %v (missing_id=%d in_set=%v in_refreshed_set=%v path=%s stat_err=%v current_lane_path=%s current_lane_seq=%d current_lane_retained=%v)",
+						round, err, missingID, inSet, inRefreshedSet, path, statErr, currentPath, currentSeq, currentRetained)
 				}
-				refreshed := backend.State()
-				inRefreshedSet := false
-				if refreshed != nil && refreshed.ValueLogSet != nil {
-					_, inRefreshedSet = refreshed.ValueLogSet.Files[missingID]
-				}
-				path := valueLogPathForFileID(dir, missingID)
-				_, statErr := os.Stat(path)
-				laneID, _ := valuelog.DecodeFileID(missingID)
-				currentPath := ""
-				currentSeq := 0
-				currentRetained := false
-				if lane := db.valueLogLaneByID(int(laneID)); lane != nil {
-					lane.vlogMu.Lock()
-					currentPath = lane.vlogPath
-					currentSeq = lane.vlogSeq
-					currentRetained = lane.vlogPath != "" && lane.vlogPath == lane.vlogRetainedPath
-					lane.vlogMu.Unlock()
-				}
-				t.Fatalf("round %d post-write iterator error: %v (missing_id=%d in_set=%v in_refreshed_set=%v path=%s stat_err=%v current_lane_path=%s current_lane_seq=%d current_lane_retained=%v)",
-					round, err, missingID, inSet, inRefreshedSet, path, statErr, currentPath, currentSeq, currentRetained)
+				t.Fatalf("round %d post-write iterator error: %v", round, err)
 			}
-			t.Fatalf("round %d post-write iterator error: %v", round, err)
-		}
-		if missingIDs := liveFileIDsMissingFromSet(backend, postRoundCounts); len(missingIDs) != 0 {
-			t.Fatalf("round %d post-write backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, postRoundCounts); len(missing) != 0 {
-			t.Fatalf("round %d post-write backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+			if missingIDs := liveFileIDsMissingFromSet(pinned, postRoundCounts); len(missingIDs) != 0 {
+				t.Fatalf("round %d post-write backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, postRoundCounts); len(missing) != 0 {
+				t.Fatalf("round %d post-write backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+		}()
 	}
 
 	if rewriteRounds == 0 {
@@ -1666,58 +1737,67 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 
 	rewriteRounds := 0
 	for round := 0; round < rounds; round++ {
-		preRoundCounts := collectBackendLiveFileCounts(t, backend)
-		if missingIDs := liveFileIDsMissingFromSet(backend, preRoundCounts); len(missingIDs) != 0 {
-			t.Fatalf("round %d pre-rewrite backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, preRoundCounts); len(missing) != 0 {
-			t.Fatalf("round %d pre-rewrite backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+		func() {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			counts := collectBackendLiveFileCounts(t, pinned)
+			if missingIDs := liveFileIDsMissingFromSet(pinned, counts); len(missingIDs) != 0 {
+				t.Fatalf("round %d pre-rewrite backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
+				t.Fatalf("round %d pre-rewrite backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+		}()
 
 		err := db.runWithBackendMaintenance(func() error {
-			postCheckpointCounts := collectBackendLiveFileCounts(t, backend)
-			if missingIDs := liveFileIDsMissingFromSet(backend, postCheckpointCounts); len(missingIDs) != 0 {
-				liveIDs, liveErr := db.collectValueLogLiveIDs()
-				liveSample := make([]uint32, 0, min(8, len(missingIDs)))
-				for _, id := range missingIDs[:min(8, len(missingIDs))] {
-					if _, ok := liveIDs[id]; ok {
-						liveSample = append(liveSample, id)
+			postCheckpointCounts, sourceIDs := func() (map[uint32]int, []uint32) {
+				pinned, unpin := pinPointerProjectionBackend(backend)
+				defer unpin()
+				postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
+				if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
+					liveIDs, liveErr := db.collectValueLogLiveIDs()
+					liveSample := make([]uint32, 0, min(8, len(missingIDs)))
+					for _, id := range missingIDs[:min(8, len(missingIDs))] {
+						if _, ok := liveIDs[id]; ok {
+							liveSample = append(liveSample, id)
+						}
+					}
+					t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
+						round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
+				}
+				if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
+					t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+				}
+
+				state := pinned.State()
+				if state == nil || state.ValueLogSet == nil {
+					t.Fatalf("missing backend state/value-log set round %d", round)
+				}
+				maxByLane := make(map[uint32]uint32)
+				for id := range state.ValueLogSet.Files {
+					lane, seq := uint32(page.ValueLogSegmentID(id)>>23), uint32(page.ValueLogSegmentID(id)&((1<<23)-1))
+					if cur, ok := maxByLane[lane]; !ok || seq > cur {
+						maxByLane[lane] = seq
 					}
 				}
-				t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
-					round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
-			}
-			if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
-				t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-			}
 
-			state := backend.State()
-			if state == nil || state.ValueLogSet == nil {
-				t.Fatalf("missing backend state/value-log set round %d", round)
-			}
-			maxByLane := make(map[uint32]uint32)
-			for id := range state.ValueLogSet.Files {
-				lane, seq := uint32(page.ValueLogSegmentID(id)>>23), uint32(page.ValueLogSegmentID(id)&((1<<23)-1))
-				if cur, ok := maxByLane[lane]; !ok || seq > cur {
-					maxByLane[lane] = seq
+				sourceIDs := make([]uint32, 0, 8)
+				for fileID, count := range postCheckpointCounts {
+					if count < 32 {
+						continue
+					}
+					lane, seq := uint32(page.ValueLogSegmentID(fileID)>>23), uint32(page.ValueLogSegmentID(fileID)&((1<<23)-1))
+					if lane >= 248 {
+						continue
+					}
+					if maxByLane[lane] == seq {
+						continue
+					}
+					sourceIDs = append(sourceIDs, fileID)
 				}
-			}
-
-			sourceIDs := make([]uint32, 0, 8)
-			for fileID, count := range postCheckpointCounts {
-				if count < 32 {
-					continue
-				}
-				lane, seq := uint32(page.ValueLogSegmentID(fileID)>>23), uint32(page.ValueLogSegmentID(fileID)&((1<<23)-1))
-				if lane >= 248 {
-					continue
-				}
-				if maxByLane[lane] == seq {
-					continue
-				}
-				sourceIDs = append(sourceIDs, fileID)
-			}
-			sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				return postCheckpointCounts, sourceIDs
+			}()
 			if len(sourceIDs) < 4 {
 				t.Logf("round %d has %d eligible sealed sources among direct pointers %v", round, len(sourceIDs), postCheckpointCounts)
 				return nil
@@ -1756,28 +1836,32 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		}
 
 		writeBatch(fmt.Sprintf("round-%02d", round), 0, postRoundWrites)
-		postRoundCounts, err := tryCollectBackendLiveFileCounts(t, backend)
-		if err != nil {
-			var missingID uint32
-			if id, ok := extractMissingValueLogID(err); ok {
-				missingID = id
-				refreshedState := backend.State()
-				inSet := false
-				if refreshedState != nil && refreshedState.ValueLogSet != nil {
-					_, inSet = refreshedState.ValueLogSet.Files[missingID]
+		func() {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			postRoundCounts, err := tryCollectBackendLiveFileCounts(t, pinned)
+			if err != nil {
+				var missingID uint32
+				if id, ok := extractMissingValueLogID(err); ok {
+					missingID = id
+					refreshedState := backend.State()
+					inSet := false
+					if refreshedState != nil && refreshedState.ValueLogSet != nil {
+						_, inSet = refreshedState.ValueLogSet.Files[missingID]
+					}
+					path := valueLogPathForFileID(dir, missingID)
+					_, statErr := os.Stat(path)
+					t.Fatalf("round %d post-write iterator error: %v (missing_id=%d in_set=%v path=%s stat_err=%v)", round, err, missingID, inSet, path, statErr)
 				}
-				path := valueLogPathForFileID(dir, missingID)
-				_, statErr := os.Stat(path)
-				t.Fatalf("round %d post-write iterator error: %v (missing_id=%d in_set=%v path=%s stat_err=%v)", round, err, missingID, inSet, path, statErr)
+				t.Fatalf("round %d post-write iterator error: %v", round, err)
 			}
-			t.Fatalf("round %d post-write iterator error: %v", round, err)
-		}
-		if missingIDs := liveFileIDsMissingFromSet(backend, postRoundCounts); len(missingIDs) != 0 {
-			t.Fatalf("round %d post-write backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, postRoundCounts); len(missing) != 0 {
-			t.Fatalf("round %d post-write backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+			if missingIDs := liveFileIDsMissingFromSet(pinned, postRoundCounts); len(missingIDs) != 0 {
+				t.Fatalf("round %d post-write backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, postRoundCounts); len(missing) != 0 {
+				t.Fatalf("round %d post-write backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+		}()
 	}
 
 	if rewriteRounds == 0 {

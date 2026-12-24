@@ -14,12 +14,13 @@ type OwnedCallbackCloseGuard struct {
 	caller     atomic.Uint64 // existing serialized publication Finish lane
 	cleanup    atomic.Uint64 // existing serialized cache cleanup worker lane
 	checkpoint atomic.Uint64 // existing size-maintenance worker's NotifyError
+	reconcile  atomic.Uint64 // retired value-log reconciler's NotifyError
 }
 
 // CheckClose must precede any Close side effect or wait.
 func (g *OwnedCallbackCloseGuard) CheckClose() error {
 	if g != nil {
-		if caller := currentGoroutineID(); caller != 0 && (g.caller.Load() == caller || g.cleanup.Load() == caller || g.checkpoint.Load() == caller) {
+		if caller := currentGoroutineID(); caller != 0 && (g.caller.Load() == caller || g.cleanup.Load() == caller || g.checkpoint.Load() == caller || g.reconcile.Load() == caller) {
 			return errPublicationCallbackCloseV6
 		}
 	}
@@ -90,6 +91,23 @@ func (g *OwnedCallbackCloseGuard) EnterCheckpointNotification() error {
 }
 
 func (g *OwnedCallbackCloseGuard) LeaveCheckpointNotification() { g.checkpoint.Store(0) }
+
+// EnterReconcileNotification marks the retired value-log reconciler's
+// synchronous NotifyError independently from the size worker's checkpoint lane
+// so concurrent callbacks cannot suppress each other while Close still rejects
+// reentry from either worker.
+func (g *OwnedCallbackCloseGuard) EnterReconcileNotification() error {
+	if g == nil {
+		return rootpublication.ErrPublisherProtocol
+	}
+	caller := currentGoroutineID()
+	if caller == 0 || !g.reconcile.CompareAndSwap(0, caller) {
+		return rootpublication.ErrDurableRootOwnership
+	}
+	return nil
+}
+
+func (g *OwnedCallbackCloseGuard) LeaveReconcileNotification() { g.reconcile.Store(0) }
 
 func (g *OwnedCallbackCloseGuard) Leave()        { g.caller.Store(0) }
 func (g *OwnedCallbackCloseGuard) LeaveCleanup() { g.cleanup.Store(0) }

@@ -221,4 +221,13 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 			t.Fatalf("validate compressed primary layout: %v", err)
 		}
 	})
+
+	t.Run("heterogeneous auto compressed blocks", func(t *testing.T) {
+		if err := validateTypedColumnProductionActualCompression(field.Path, 2, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD, 64, 128, "descriptor"); err != nil {
+			t.Fatalf("expected heterogeneous minlz->zstd block allowed, got %v", err)
+		}
+		if err := validateTypedColumnProductionActualCompression(field.Path, 1, typedcolumn.CompressionZSTD, typedcolumn.CompressionMinLZ, 64, 128, "descriptor"); err != nil {
+			t.Fatalf("expected heterogeneous zstd->minlz block allowed, got %v", err)
+		}
+	})
 }

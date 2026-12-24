@@ -680,7 +680,10 @@ func validateTypedColumnProductionActualCompression(label string, blockIndex int
 	if err := validateTypedColumnProductionCompression(actualCompression); err != nil {
 		return err
 	}
-	if actualCompression != typedcolumn.CompressionNone && actualCompression != requestedCompression {
+	// AutoCodec columns record block 0's codec in column.Definition.Compression
+	// while permitting heterogeneous legal codecs across subsequent blocks;
+	// keep explicit uncompressed requests strictly rejecting compressed blocks.
+	if requestedCompression == typedcolumn.CompressionNone && actualCompression != typedcolumn.CompressionNone {
 		return fmt.Errorf("%w: field %q block %d %s compression=%s not admitted by requested compression=%s", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
 	}
 	if actualCompression == typedcolumn.CompressionNone {

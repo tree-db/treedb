@@ -413,10 +413,13 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 		}
 	}
 
-	// Unsupported column type.
-	uSchema := &RowSchema{Columns: []RowColumnDef{{Name: "x", Type: RowColumnType("bogus")}}}
+	// Unsupported column type (both non-null and NULL cells must fail closed).
+	uSchema := &RowSchema{Columns: []RowColumnDef{{Name: "x", Type: RowColumnType("bogus"), Nullable: true}}}
 	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, uSchema, []RowValue{RowInt64(1)}); err == nil {
-		t.Fatal("expected error for unsupported column type")
+		t.Fatal("expected error for unsupported column type (non-null)")
+	}
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, uSchema, []RowValue{RowNull()}); err == nil {
+		t.Fatal("expected error for unsupported column type (NULL cell)")
 	}
 
 	// In-place schema mutation must not hit stale cached plan.

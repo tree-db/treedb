@@ -1682,11 +1682,16 @@ func buildTemplateV1RowSchemaPlan(schema *RowSchema) (*templateV1RowSchemaPlan, 
 	colTypes := make([]RowColumnType, n)
 	hasJSON := false
 	for i := range schema.Columns {
-		colNames[i] = strings.Clone(schema.Columns[i].Name)
-		colTypes[i] = schema.Columns[i].Type
-		if schema.Columns[i].Type == RowColJSON {
+		col := schema.Columns[i]
+		switch col.Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColFloat32Vector:
+		case RowColJSON:
 			hasJSON = true
+		default:
+			return nil, fmt.Errorf("collections: unsupported row_schema type %q for column %q", col.Type, col.Name)
 		}
+		colNames[i] = strings.Clone(col.Name)
+		colTypes[i] = col.Type
 	}
 	for sortedPos, colIdx := range order {
 		field := colNames[colIdx]

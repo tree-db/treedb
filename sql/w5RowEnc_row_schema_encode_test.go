@@ -924,7 +924,14 @@ func TestEncodeRowSchemaValuesForTx_LargeBatchChunkedSlabs(t *testing.T) {
 			t.Fatalf("mixed row %d missing 3-index slice", i)
 		}
 	}
-	// Rows 0..1 share chunk A, row 2 has its own dedicated buffer, rows 3..4 share chunk B.
+	// Rows 0, 1, 3, 4 share ONE open shared chunk (oversized row 2 uses its
+	// own dedicated buffer without flushing the active shared chunk!).
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedDocs[1])), len(mixedDocs[1])) != unsafe.Pointer(unsafe.SliceData(mixedDocs[3])) {
+		t.Fatal("expected surrounding normal rows 1 and 3 to stay contiguous in the same shared doc chunk")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedRaw[1])), len(mixedRaw[1])) != unsafe.Pointer(unsafe.SliceData(mixedRaw[3])) {
+		t.Fatal("expected surrounding normal rows 1 and 3 to stay contiguous in the same shared json chunk")
+	}
 	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedDocs[1])), len(mixedDocs[1])) == unsafe.Pointer(unsafe.SliceData(mixedDocs[2])) {
 		t.Fatal("oversized row 2 unexpectedly shared backing array with preceding chunk")
 	}
@@ -939,6 +946,55 @@ func TestEncodeRowSchemaValuesForTx_LargeBatchChunkedSlabs(t *testing.T) {
 	}
 	if got := string(mixedRaw[2]); got != fmt.Sprintf(`{"body":"%s","id":3}`, oversized) {
 		t.Fatalf("oversized row 2 rawJSON mismatch (len=%d)", len(got))
+	}
+
+	// 3. Large RowColJSON handling:
+	// - A 400 KiB compact JSON row gets its own exact dedicated slice while
+	//   surrounding normal rows stay contiguous in the shared chunk.
+	// - A 1 MiB whitespace-heavy JSON row compacts down to tiny bytes and
+	//   packs right into the shared chunk without allocating a 1 MiB slab.
+	jsonSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+	compactBigJSON := []byte(`{"v":"` + strings.Repeat("z", 400<<10) + `"}`)
+	whitespaceBigJSON := append(bytes.Repeat([]byte(" "), 1<<20), `{"ok":1}`...)
+	jsonMixed := [][]collections.RowValue{
+		{collections.RowInt64(1), collections.RowJSON([]byte(`{"s":1}`))},
+		{collections.RowInt64(2), collections.RowJSON(compactBigJSON)},
+		{collections.RowInt64(3), collections.RowJSON(whitespaceBigJSON)},
+		{collections.RowInt64(4), collections.RowJSON([]byte(`{"s":4}`))},
+	}
+	jmDocs, jmRaw, err := encodeRowSchemaValuesForTx(jsonSchema, jsonMixed, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(large RowColJSON mixed): %v", err)
+	}
+	for i := range jsonMixed {
+		if cap(jmDocs[i]) != len(jmDocs[i]) || cap(jmRaw[i]) != len(jmRaw[i]) {
+			t.Fatalf("jsonMixed row %d missing 3-index slice", i)
+		}
+	}
+	// Rows 0, 2 (whitespace-compacted), and 3 stay contiguous in the shared slab;
+	// row 1 (400 KiB compact JSON) is placed in its own dedicated slice.
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jmRaw[0])), len(jmRaw[0])) != unsafe.Pointer(unsafe.SliceData(jmRaw[2])) {
+		t.Fatal("expected whitespace-compacted row 2 rawJSON to pack contiguously with row 0")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jmRaw[2])), len(jmRaw[2])) != unsafe.Pointer(unsafe.SliceData(jmRaw[3])) {
+		t.Fatal("expected row 3 rawJSON to pack contiguously with row 2")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jmDocs[0])), len(jmDocs[0])) != unsafe.Pointer(unsafe.SliceData(jmDocs[2])) {
+		t.Fatal("expected whitespace-compacted row 2 doc to pack contiguously with row 0")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jmDocs[2])), len(jmDocs[2])) != unsafe.Pointer(unsafe.SliceData(jmDocs[3])) {
+		t.Fatal("expected row 3 doc to pack contiguously with row 2")
+	}
+	if got := string(jmRaw[2]); got != `{"id":3,"meta":{"ok":1}}` {
+		t.Fatalf("row 2 rawJSON got=%q want=%q", got, `{"id":3,"meta":{"ok":1}}`)
+	}
+	if len(jmRaw[1]) < 400<<10 {
+		t.Fatalf("row 1 compact JSON len=%d unexpectedly truncated", len(jmRaw[1]))
 	}
 }
 

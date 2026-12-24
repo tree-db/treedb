@@ -1394,6 +1394,9 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 				continue
 			}
 			if entry.Flags&node.FlagPointer != 0 {
+				if len(ptrTasks) == 0 && cap(ptrTasks) < uniqueN-r {
+					ptrTasks = make([]nativePtrReadTask, 0, uniqueN-r)
+				}
 				ptrTasks = append(ptrTasks, nativePtrReadTask{itemIdx: itemIdx, rowIdx: r, ptr: entry.ValuePtr})
 			} else if entry.Value != nil {
 				if len(entry.Value) == 0 {
@@ -1419,6 +1422,9 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 					// Temporarily store the borrowed memtable slice in opening until
 					// copied into owned admitted storage immediately after this loop.
 					g.rows.rows[r].opening = entry.Value
+					if len(memInlineRows) == 0 && cap(memInlineRows) < uniqueN-r {
+						memInlineRows = make([]int, 0, uniqueN-r)
+					}
 					memInlineRows = append(memInlineRows, r)
 				}
 			}
@@ -1426,6 +1432,12 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 		}
 		if !hasBaseRoot {
 			continue
+		}
+		if len(missRows) == 0 && cap(missRows) < uniqueN-r {
+			missRows = make([]int, 0, uniqueN-r)
+		}
+		if len(missKeys) == 0 && cap(missKeys) < uniqueN-r {
+			missKeys = make([][]byte, 0, uniqueN-r)
 		}
 		missRows = append(missRows, r)
 		missKeys = append(missKeys, id)
@@ -1497,6 +1509,15 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 				continue
 			}
 			if entry.Flags&node.FlagPointer != 0 {
+				if rem := len(missRows) - m; len(ptrTasks)+rem > cap(ptrTasks) {
+					if len(ptrTasks) == 0 {
+						ptrTasks = make([]nativePtrReadTask, 0, rem)
+					} else {
+						grown := make([]nativePtrReadTask, len(ptrTasks), len(ptrTasks)+rem)
+						copy(grown, ptrTasks)
+						ptrTasks = grown
+					}
+				}
 				itemIdx := r
 				if !strictlySorted {
 					itemIdx = uniqueOrder[r]
@@ -2569,7 +2590,6 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		}
 	}
 	var singleDocInput [1][]byte
-	var ownedDocChunk []byte
 	isJSONFormat := !primaryOnlyBSONSet && !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
 	for i := range items {
 		var row *nativeJSONRow
@@ -2638,52 +2658,16 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
 			continue
 		}
-		// Copy callback-owned bytes before invoking another callback. Template
+		if err = t.admitRowDocument(g, row.id, document); err != nil {
+			return nil, err
+		}
+		// Copy callback-owned bytes before invoking another callback. Use exact-size
+		// copies because later callback replacement sizes and input-clone charges are
+		// unknown at this point, so unused speculative tail bytes must never starve
+		// a subsequent callback's admission under tight COW budgets. Template
 		// envelopes must be prepared together: a TD1H replacement may precede
 		// its defining TD1I envelope later in this same UpdateBatch member.
-		var ownedDocument []byte
-		if len(document) <= cap(ownedDocChunk)-len(ownedDocChunk) {
-			idCharge := memtable.COWAllocationCharge(uint64(len(row.id)))
-			if idCharge > ^uint64(0)/2 {
-				return nil, memtable.ErrCOWCapacity
-			}
-			if err = t.admitStage(g, 2*idCharge); err != nil {
-				return nil, err
-			}
-			start := len(ownedDocChunk)
-			ownedDocChunk = append(ownedDocChunk, document...)
-			ownedDocument = ownedDocChunk[start:len(ownedDocChunk):len(ownedDocChunk)]
-		} else {
-			allocatedChunk := false
-			remRows := len(items) - i
-			if remRows > 1 && len(document) <= 2048 && t.hasSpeculativeHeadroom(4096) {
-				chunkCap := 4080
-				if remRows <= chunkCap/len(document) {
-					chunkCap = remRows * len(document)
-				}
-				if chunkCap < len(document) {
-					chunkCap = len(document)
-				}
-				idCharge := memtable.COWAllocationCharge(uint64(len(row.id)))
-				docChunkCharge := memtable.COWAllocationCharge(uint64(chunkCap))
-				if idCharge <= (^uint64(0)-docChunkCharge)/2 {
-					if admitErr := t.admitStage(g, 2*idCharge+docChunkCharge); admitErr == nil {
-						ownedDocChunk = make([]byte, len(document), chunkCap)
-						copy(ownedDocChunk, document)
-						ownedDocument = ownedDocChunk[:len(document):len(document)]
-						allocatedChunk = true
-					} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
-						return nil, admitErr
-					}
-				}
-			}
-			if !allocatedChunk {
-				if err = t.admitRowDocument(g, row.id, document); err != nil {
-					return nil, err
-				}
-				ownedDocument = bytes.Clone(document)
-			}
-		}
+		ownedDocument := bytes.Clone(document)
 		if templateBatch {
 			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: ownedDocument})
 			changedIndices = append(changedIndices, i)

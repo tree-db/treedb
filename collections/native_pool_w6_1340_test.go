@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -786,6 +787,8 @@ func TestW6C3_BatchPoolOverflowStandaloneNoOversizedBacking(t *testing.T) {
 		}
 	}()
 
+	// Start from empty pooled slices so prior sync.Pool state cannot mask the overflow path.
+	tx.batchMutations, tx.batchEffects, tx.batchRows, tx.batchChanged = nil, nil, nil, nil
 	// Pre-populate each pool buffer with cap=10, then request overflow n=20.
 	m1 := tx.allocBatchMutations(10)
 	m1[0].Key = []byte("k0")
@@ -1469,6 +1472,236 @@ func BenchmarkUpdateBatchInto_256(b *testing.B) {
 		if _, err := tx.UpdateBatchInto("bench_upd", items); err != nil {
 			_ = tx.releasePooled()
 			b.Fatalf("UpdateBatchInto: %v", err)
+		}
+		if err := tx.releasePooled(); err != nil {
+			b.Fatalf("releasePooled: %v", err)
+		}
+	}
+}
+
+func TestW6C3_UpdateBatchIntoLargeLaterCloneNotStarvedBySpeculativeTail(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "upd_nospec")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// Row 0 is tiny; Row 1 is 768 KiB so at Row 0 remaining headroom (>768 KiB)
+	// exceeds a 4*4096 + 512 KiB speculative gate, yet any unused speculative
+	// chunk tail admitted at Row 0 would starve Row 1's 768 KiB input clone.
+	id0 := []byte("0000000000000001")
+	id1 := []byte("0000000000000002")
+	smallDoc := []byte(`{"id":0}`)
+	smallRepl := []byte(`{"id":0,"v":1}`)
+	largeDoc := []byte(`{"id":1,"p":"` + strings.Repeat("x", (768<<10)-15) + `"}`)
+
+	seed, err := mgr.nativeJSON.Begin("upd_nospec")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch([][]byte{id0, id1}, [][]byte{smallDoc, largeDoc}); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	makeItems := func() []UpdateBatchItem {
+		return []UpdateBatchItem{
+			{DocumentID: id0, Update: func([]byte) ([]byte, bool, error) { return smallRepl, true, nil }},
+			{DocumentID: id1, Update: func(cur []byte) ([]byte, bool, error) {
+				if len(cur) != len(largeDoc) {
+					return nil, false, fmt.Errorf("unexpected large doc len=%d", len(cur))
+				}
+				return nil, false, nil
+			}},
+		}
+	}
+
+	// Probe exact COW delta on an already-primed stage lease (using one prior
+	// unrelated insert so stageLeases[0] grows monotonically via Resize with no
+	// initial AdmitNativeBytes rounding slack).
+	primeID := [][]byte{[]byte("0000000000000000")}
+	primeDoc := [][]byte{[]byte(`{"p":1}`)}
+	txProbe, err := mgr.nativeJSON.Begin("upd_nospec")
+	if err != nil {
+		t.Fatalf("probe Begin: %v", err)
+	}
+	if err := txProbe.InsertBatchInto("upd_nospec", primeID, primeDoc); err != nil {
+		_ = txProbe.Close()
+		t.Fatalf("probe prime InsertBatchInto: %v", err)
+	}
+	stageBefore := txProbe.bindings[0].stageCharge
+	txBefore := txProbe.charge
+	if _, err := txProbe.UpdateBatchInto("upd_nospec", makeItems()); err != nil {
+		_ = txProbe.Close()
+		t.Fatalf("probe UpdateBatchInto: %v", err)
+	}
+	exactDelta := (txProbe.charge - txBefore) + (txProbe.bindings[0].stageCharge - stageBefore)
+	if err := txProbe.Close(); err != nil {
+		t.Fatalf("probe Close: %v", err)
+	}
+
+	// Now leave exactDelta + 256 B slack (strictly less than any 4 KiB
+	// speculative chunk tail, while still > 768 KiB at callback 0!).
+	w6c3DrainCOWBudget(t, mgr, budget)
+	txTight, err := mgr.nativeJSON.Begin("upd_nospec")
+	if err != nil {
+		t.Fatalf("tight Begin: %v", err)
+	}
+	if err := txTight.InsertBatchInto("upd_nospec", primeID, primeDoc); err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight prime InsertBatchInto: %v", err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	rem := w6c3RemainingHeadroom(budget)
+	if rem <= exactDelta+256 {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("insufficient headroom for test setup: rem=%d exactDelta=%d", rem, exactDelta)
+	}
+	if err := blocker.Resize(rem - (exactDelta + 256)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	res, err := txTight.UpdateBatchInto("upd_nospec", makeItems())
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight UpdateBatchInto starved later large clone (exactDelta=%d): %v", exactDelta, err)
+	}
+	if len(res) != 2 || !res[0].Matched || !res[0].Modified || !res[1].Matched || res[1].Modified {
+		_ = txTight.Close()
+		t.Fatalf("unexpected tight results: %+v", res)
+	}
+	if err := txTight.Commit(); err != nil {
+		t.Fatalf("tight Commit: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_PrefetchNativeBatchRowsAbovePoolCapSingleAllocAndDrop(t *testing.T) {
+	db, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "pf_large")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	const n = 1536 // > prefetchBatchScratchMaxCap (1024)
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"p":"row-%04d"}`, i, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("pf_large")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	runPrefetch := func(label string) {
+		t.Helper()
+		tx, err := mgr.nativeJSON.beginPooled("pf_large")
+		if err != nil {
+			t.Fatalf("%s beginPooled: %v", label, err)
+		}
+		defer func() {
+			if err := tx.releasePooled(); err != nil {
+				t.Fatalf("%s releasePooled: %v", label, err)
+			}
+		}()
+		g := &tx.bindings[0]
+		ok, direct, err := tx.prefetchNativeBatchRows(g, n, func(i int) []byte { return ids[i] })
+		if err != nil || !ok || !direct {
+			t.Fatalf("%s prefetchNativeBatchRows: ok=%v direct=%v err=%v", label, ok, direct, err)
+		}
+		if len(g.rows.rows) != n {
+			t.Fatalf("%s rows len=%d want %d", label, len(g.rows.rows), n)
+		}
+		for _, idx := range []int{0, 511, 1024, n - 1} {
+			if !bytes.Equal(g.rows.rows[idx].id, ids[idx]) || !bytes.Equal(g.rows.rows[idx].opening, docs[idx]) {
+				t.Fatalf("%s row[%d] mismatch: id=%q doc=%q", label, idx, g.rows.rows[idx].id, g.rows.rows[idx].opening)
+			}
+		}
+	}
+
+	// 1. Dense memtable-inline batch (> 1024).
+	runPrefetch("memtable-inline")
+
+	// 2. Checkpoint to base tree so all 1536 rows take the base-tree miss path densely.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	runPrefetch("base-tree-miss")
+
+	// 3. Verify putPrefetchBatchScratch still enforces the 1024 retention cap.
+	sc := &prefetchBatchScratch{
+		missRows:      make([]int, 0, n),
+		missKeys:      make([][]byte, 0, n),
+		ptrTasks:      make([]nativePtrReadTask, 0, n),
+		memInlineRows: make([]int, 0, n),
+	}
+	putPrefetchBatchScratch(sc)
+	if cap(sc.missRows) > prefetchBatchScratchMaxCap ||
+		cap(sc.missKeys) > prefetchBatchScratchMaxCap ||
+		cap(sc.ptrTasks) > prefetchBatchScratchMaxCap ||
+		cap(sc.memInlineRows) > prefetchBatchScratchMaxCap {
+		t.Fatalf("putPrefetchBatchScratch retained oversized caps: missRows=%d missKeys=%d ptrTasks=%d memInline=%d",
+			cap(sc.missRows), cap(sc.missKeys), cap(sc.ptrTasks), cap(sc.memInlineRows))
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func BenchmarkPrefetchNativeBatchRows_1536(b *testing.B) {
+	db, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_pf_1536")
+	defer func() { _ = closeAll() }()
+
+	const n = 1536
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"p":"row-%04d"}`, i, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("bench_pf_1536")
+	if err != nil {
+		b.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		b.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		b.Fatalf("seed Commit: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		b.Fatalf("Checkpoint: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := mgr.nativeJSON.beginPooled("bench_pf_1536")
+		if err != nil {
+			b.Fatalf("beginPooled: %v", err)
+		}
+		if ok, _, err := tx.prefetchNativeBatchRows(&tx.bindings[0], n, func(k int) []byte { return ids[k] }); err != nil || !ok {
+			_ = tx.releasePooled()
+			b.Fatalf("prefetchNativeBatchRows: ok=%v err=%v", ok, err)
 		}
 		if err := tx.releasePooled(); err != nil {
 			b.Fatalf("releasePooled: %v", err)

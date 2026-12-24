@@ -1671,6 +1671,36 @@ func TestVlogCompressionSelector_RespectsDeterministicPriorsAndIntentCalibrator(
 	if got := setup(compresspolicy.CalibrationLiveEWMA, poisoned).preferredCandidate(false); got != vlogAutoCandidateBlockMinLZ {
 		t.Fatalf("live mode ignored intent.Calibrator: got %v, want %v", got, vlogAutoCandidateBlockMinLZ)
 	}
+
+	// Also exercise unprobedPriorScore via preferredProbeCandidateForPayload
+	// with multiple eligible zero-sample codecs.
+	poisonedProbe := compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16<<10, 16)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecSnappy}, 16<<10, 16<<20)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, 16<<20)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, 16<<20)
+	setupProbe := func(mode compresspolicy.CalibrationMode, cal *compresspolicy.Calibrator) *vlogCompressionSelector {
+		s := newVlogCompressionSelector(vlogAutoThroughput, 0, 0)
+		intent := s.effectiveIntent()
+		intent.CalibrationMode = mode
+		intent.Calibrator = cal
+		s.setIntent(intent)
+		// Leave Snappy, LZ4, and MinLZ unprobed (samples=0).
+		return s
+	}
+	detProbePoisoned := setupProbe(compresspolicy.CalibrationDeterministicPriors, poisonedProbe).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	detProbeFresh := setupProbe(compresspolicy.CalibrationDeterministicPriors, fresh).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	if detProbePoisoned != detProbeFresh {
+		t.Fatalf("deterministic probe mode varied with calibrator: poisoned=%v fresh=%v", detProbePoisoned, detProbeFresh)
+	}
+	liveProbeFresh := setupProbe(compresspolicy.CalibrationLiveEWMA, fresh).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	liveProbePoisoned := setupProbe(compresspolicy.CalibrationLiveEWMA, poisonedProbe).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	if liveProbePoisoned != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("live probe mode ignored intent.Calibrator: got %v (fresh=%v), want %v", liveProbePoisoned, liveProbeFresh, vlogAutoCandidateBlockMinLZ)
+	}
+	if liveProbePoisoned == liveProbeFresh {
+		t.Fatalf("expected poisoned probe calibrator to change live winner, both got %v", liveProbePoisoned)
+	}
 }
 
 func TestVlogAutoSelectorMinLZVsZSTDParetoGate_LargePayloadAndRetainedStorageFirst(t *testing.T) {

@@ -286,7 +286,11 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	rewriteStats    backenddb.ValueLogRewriteStats
 	rewriteStatsSet bool
 	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
-	retryRelease    <-chan struct{}
+	// retryRelease, when non-nil, parks any background retry after the first
+	// rewrite call until closed. Callers must close retryRelease before
+	// cleanup() (db.Close()) so db.wg.Wait() cannot deadlock (e.g. via a LIFO
+	// t.Cleanup registered after t.Cleanup(cleanup)).
+	retryRelease <-chan struct{}
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) getRewriteCalls() int {
@@ -2890,6 +2894,10 @@ func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T
 			db.valueLogRewriteTriggerRatioPPM = 300_000
 			db.valueLogRewriteBudgetBytes = startTokens
 			db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+			// Freeze budget accrual so a queued retry goroutine entering
+			// maintenance before ValueLogRewriteOnline parks cannot add tokens
+			// ahead of the exact balance assertion below.
+			db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
 
 			if err := db.setVlogGenerationRewriteLedger(ledger); err != nil {
 				t.Fatalf("setVlogGenerationRewriteLedger: %v", err)

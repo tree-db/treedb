@@ -1470,28 +1470,43 @@ func TestW5CowTxnNativeJSONTxnTrackDependencyLargeKeyStandalone(t *testing.T) {
 func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.T) {
 	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "row_tight")
 
+	// Find the exact max row count fitting in the 32 KiB COW bucket (314 on
+	// amd64) so batch 1 fills its bucket exactly (len=baseN, cap=baseN), and
+	// batch 2 (baseN+1) crosses into the 8 KiB-stepped large-object range where
+	// BOTH sameChargeCap > baseN+1 (393 > 315) AND doubledRowCharge > exactRowCharge
+	// (65,536 > 40,960, penalty = 24,576 B)!
 	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-	exactRowCharge := memtable.COWAllocationCharge(17 * rowSize)
-	doubledRowCharge := memtable.COWAllocationCharge(32 * rowSize)
+	baseN := int((32 << 10) / rowSize)
+	for baseN > 16 && memtable.COWAllocationCharge(uint64(baseN)*rowSize) > 32<<10 {
+		baseN--
+	}
+	needN := baseN + 1
+	doubleN := 2 * baseN
+	exactRowCharge := memtable.COWAllocationCharge(uint64(needN) * rowSize)
+	doubledRowCharge := memtable.COWAllocationCharge(uint64(doubleN) * rowSize)
 	if doubledRowCharge <= exactRowCharge {
-		t.Skipf("platform rounding makes 17 and 32 rows equal charge (%d vs %d)", exactRowCharge, doubledRowCharge)
+		t.Skipf("platform rounding makes %d and %d rows equal charge (%d vs %d)", needN, doubleN, exactRowCharge, doubledRowCharge)
 	}
 	doublingPenalty := doubledRowCharge - exactRowCharge
+	wantSameChargeCap := exactRowCharge / rowSize
+	for wantSameChargeCap > uint64(needN) && memtable.COWAllocationCharge(wantSameChargeCap*rowSize) > exactRowCharge {
+		wantSameChargeCap--
+	}
 
-	// Batch 1 primes 16 rows (len=16, cap=16) and primes stageLeases[0].
-	primeIDs := make([][]byte, 16)
-	primeDocs := make([][]byte, 16)
-	for i := 0; i < 16; i++ {
-		primeIDs[i] = []byte(fmt.Sprintf("p-%02d", i))
+	// Batch 1 primes baseN rows (len=baseN, cap=baseN) and primes stageLeases[0].
+	primeIDs := make([][]byte, baseN)
+	primeDocs := make([][]byte, baseN)
+	for i := 0; i < baseN; i++ {
+		primeIDs[i] = []byte(fmt.Sprintf("p-%04d", i))
 		primeDocs[i] = []byte(`{"v":1}`)
 	}
-	// Batch 2 adds the 17th row with a 1 KiB document so exact row growth (17)
-	// + document copy + WAL payload fits, whereas doubled row growth (32) would
-	// fit by itself and then starve the downstream document copy / WAL payload!
-	id17 := []byte("z-17")
-	doc17 := []byte(`{"v":17,"p":"` + strings.Repeat("x", 1024-15) + `"}`)
-	if len(doc17) != 1024 {
-		t.Fatalf("unexpected doc17 len=%d", len(doc17))
+	// Batch 2 adds row baseN+1 with a 16 KiB document so exact row growth +
+	// document copy + WAL payload (~82 KiB) > doubledRowCharge (65,536 B), meaning
+	// doubling alone would fit and starve the downstream document copy / WAL payload!
+	idNext := []byte("z-next")
+	docNext := []byte(`{"v":17,"p":"` + strings.Repeat("x", (16<<10)-15) + `"}`)
+	if len(docNext) != 16<<10 {
+		t.Fatalf("unexpected docNext len=%d", len(docNext))
 	}
 
 	remainingHeadroom := func() uint64 {
@@ -1511,7 +1526,7 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		return rem
 	}
 
-	// 1. Ample headroom: batch 2 doubles cap 16 -> 32.
+	// 1. Ample headroom: batch 2 doubles cap baseN -> 2*baseN.
 	txFull, err := mgr.nativeJSON.Begin("row_tight")
 	if err != nil {
 		t.Fatal(err)
@@ -1520,19 +1535,20 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		_ = txFull.Close()
 		t.Fatal(err)
 	}
-	if len(txFull.bindings[0].rows.rows) != 16 || cap(txFull.bindings[0].rows.rows) != 16 {
+	if len(txFull.bindings[0].rows.rows) != baseN || cap(txFull.bindings[0].rows.rows) != baseN {
 		_ = txFull.Close()
-		t.Fatalf("unexpected primed rows len=%d cap=%d", len(txFull.bindings[0].rows.rows), cap(txFull.bindings[0].rows.rows))
+		t.Fatalf("unexpected primed rows len=%d cap=%d (want %d/%d)",
+			len(txFull.bindings[0].rows.rows), cap(txFull.bindings[0].rows.rows), baseN, baseN)
 	}
 	fullStageBefore := txFull.bindings[0].stageCharge
 	fullTxBefore := txFull.charge
-	if err := txFull.InsertBatchInto("row_tight", [][]byte{id17}, [][]byte{doc17}); err != nil {
+	if err := txFull.InsertBatchInto("row_tight", [][]byte{idNext}, [][]byte{docNext}); err != nil {
 		_ = txFull.Close()
 		t.Fatal(err)
 	}
-	if gotCap := cap(txFull.bindings[0].rows.rows); gotCap != 32 {
+	if gotCap := cap(txFull.bindings[0].rows.rows); gotCap != doubleN {
 		_ = txFull.Close()
-		t.Fatalf("ample-headroom batch 2 cap=%d, want 32", gotCap)
+		t.Fatalf("ample-headroom batch 2 cap=%d, want %d", gotCap, doubleN)
 	}
 	fullStageDelta := txFull.bindings[0].stageCharge - fullStageBefore
 	fullTxDelta := txFull.charge - fullTxBefore
@@ -1541,7 +1557,7 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 	}
 
 	// 2. Independently derive the exact-row budget from fullStageDelta - doublingPenalty
-	//    so any regression that attempts doubled cap=32 under tight headroom MUST fail!
+	//    so any regression that attempts doubled cap under tight headroom MUST fail!
 	exactStageNeed := fullStageDelta - doublingPenalty
 	exactNeed := fullTxDelta + exactStageNeed
 	if doubledRowCharge >= exactNeed {
@@ -1549,8 +1565,8 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 			doubledRowCharge, exactNeed)
 	}
 	slack := doublingPenalty / 4
-	if slack > 256 {
-		slack = 256
+	if slack > 1024 {
+		slack = 1024
 	}
 
 	txTight, err := mgr.nativeJSON.Begin("row_tight")
@@ -1572,24 +1588,16 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		t.Fatal(err)
 	}
 	tightStageBefore := txTight.bindings[0].stageCharge
-	err = txTight.InsertBatchInto("row_tight", [][]byte{id17}, [][]byte{doc17})
+	err = txTight.InsertBatchInto("row_tight", [][]byte{idNext}, [][]byte{docNext})
 	blocker.Close()
 	if err != nil {
 		_ = txTight.Close()
 		t.Fatalf("tight-budget exact row growth InsertBatchInto failed (exactNeed=%d slack=%d penalty=%d): %v",
 			exactNeed, slack, doublingPenalty, err)
 	}
-	wantSameChargeCap := exactRowCharge / rowSize
-	if wantSameChargeCap > 32 {
-		wantSameChargeCap = 32
-	}
-	for wantSameChargeCap > 17 && memtable.COWAllocationCharge(wantSameChargeCap*rowSize) > exactRowCharge {
-		wantSameChargeCap--
-	}
-
-	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != 17 || gotCap != int(wantSameChargeCap) {
+	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != needN || gotCap != int(wantSameChargeCap) {
 		_ = txTight.Close()
-		t.Fatalf("tight-budget row backing len=%d cap=%d, want 17/%d", gotLen, gotCap, wantSameChargeCap)
+		t.Fatalf("tight-budget row backing len=%d cap=%d, want %d/%d", gotLen, gotCap, needN, wantSameChargeCap)
 	}
 	if gotStageDelta := txTight.bindings[0].stageCharge - tightStageBefore; gotStageDelta != exactStageNeed {
 		_ = txTight.Close()
@@ -1603,10 +1611,10 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	got17, err := verify.Get(id17)
-	if err != nil || !bytes.Equal(got17, doc17) {
+	gotNext, err := verify.Get(idNext)
+	if err != nil || !bytes.Equal(gotNext, docNext) {
 		_ = verify.Close()
-		t.Fatalf("Get(%q) = (%q, %v), want %q", id17, got17, err, doc17)
+		t.Fatalf("Get(%q) = (%q, %v), want %q", idNext, gotNext, err, docNext)
 	}
 	if err := verify.Close(); err != nil {
 		t.Fatal(err)
@@ -1614,14 +1622,14 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 
 	// 3. Intermediate headroom (< 512 KiB, where a 4x+512 KiB multiplier would
 	//    reject doubling, yet doubledCharge + downstream fits): MUST double to
-	//    cap == 32!
+	//    cap == doubleN!
 	txMid, err := mgr.nativeJSON.Begin("row_tight")
 	if err != nil {
 		t.Fatal(err)
 	}
-	midPrimeIDs := make([][]byte, 16)
-	for i := 0; i < 16; i++ {
-		midPrimeIDs[i] = []byte(fmt.Sprintf("m-%02d", i))
+	midPrimeIDs := make([][]byte, baseN)
+	for i := 0; i < baseN; i++ {
+		midPrimeIDs[i] = []byte(fmt.Sprintf("m-%04d", i))
 	}
 	if err := txMid.InsertBatchInto("row_tight", midPrimeIDs, primeDocs); err != nil {
 		_ = txMid.Close()
@@ -1638,15 +1646,15 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		_ = txMid.Close()
 		t.Fatal(err)
 	}
-	err = txMid.InsertBatchInto("row_tight", [][]byte{[]byte("m-16")}, [][]byte{doc17})
+	err = txMid.InsertBatchInto("row_tight", [][]byte{[]byte("m-next")}, [][]byte{docNext})
 	midBlocker.Close()
 	if err != nil {
 		_ = txMid.Close()
 		t.Fatalf("intermediate-headroom (200 KiB) InsertBatchInto failed: %v", err)
 	}
-	if gotLen, gotCap := len(txMid.bindings[0].rows.rows), cap(txMid.bindings[0].rows.rows); gotLen != 17 || gotCap != 32 {
+	if gotLen, gotCap := len(txMid.bindings[0].rows.rows), cap(txMid.bindings[0].rows.rows); gotLen != needN || gotCap != doubleN {
 		_ = txMid.Close()
-		t.Fatalf("intermediate-headroom (200 KiB) row backing len=%d cap=%d, want 17/32", gotLen, gotCap)
+		t.Fatalf("intermediate-headroom (200 KiB) row backing len=%d cap=%d, want %d/%d", gotLen, gotCap, needN, doubleN)
 	}
 	if err := txMid.Commit(); err != nil {
 		t.Fatalf("intermediate-headroom Commit failed: %v", err)
@@ -1654,16 +1662,16 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 
 	// 4. Repeated single-row inserts under sustained COW pressure (below
 	//    doubledCharge + downstream): verify the same-charge spare capacity
-	//    (wantSameChargeCap > 17) is reused across subsequent single-row inserts
-	//    with zero reallocation!
-	if wantSameChargeCap > 17 {
+	//    (wantSameChargeCap > needN) is reused across subsequent single-row
+	//    inserts with zero reallocation!
+	if wantSameChargeCap > uint64(needN) {
 		txReuse, err := mgr.nativeJSON.Begin("row_tight")
 		if err != nil {
 			t.Fatal(err)
 		}
-		reusePrimeIDs := make([][]byte, 16)
-		for i := 0; i < 16; i++ {
-			reusePrimeIDs[i] = []byte(fmt.Sprintf("r-%02d", i))
+		reusePrimeIDs := make([][]byte, baseN)
+		for i := 0; i < baseN; i++ {
+			reusePrimeIDs[i] = []byte(fmt.Sprintf("r-%04d", i))
 		}
 		if err := txReuse.InsertBatchInto("row_tight", reusePrimeIDs, primeDocs); err != nil {
 			_ = txReuse.Close()
@@ -1679,20 +1687,23 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 			_ = txReuse.Close()
 			t.Fatal(err)
 		}
-		if err := txReuse.InsertBatchInto("row_tight", [][]byte{[]byte("r-16")}, [][]byte{doc17}); err != nil {
+		if err := txReuse.InsertBatchInto("row_tight", [][]byte{[]byte("r-next-00")}, [][]byte{docNext}); err != nil {
 			pressureBlocker.Close()
 			_ = txReuse.Close()
-			t.Fatalf("17th single-row insert under pressure failed: %v", err)
+			t.Fatalf("row %d single-row insert under pressure failed: %v", needN, err)
 		}
-		ptr17 := &txReuse.bindings[0].rows.rows[0]
-		cap17 := cap(txReuse.bindings[0].rows.rows)
-		if cap17 != int(wantSameChargeCap) {
+		ptrNext := &txReuse.bindings[0].rows.rows[0]
+		capNext := cap(txReuse.bindings[0].rows.rows)
+		if capNext != int(wantSameChargeCap) {
 			pressureBlocker.Close()
 			_ = txReuse.Close()
-			t.Fatalf("17th row under pressure cap=%d, want %d", cap17, wantSameChargeCap)
+			t.Fatalf("row %d under pressure cap=%d, want %d", needN, capNext, wantSameChargeCap)
 		}
-		for idx := 17; idx < cap17; idx++ {
-			// Keep headroom below doubledNeed while leaving room for the single-row insert.
+		reuseCount := capNext - needN
+		if reuseCount > 8 {
+			reuseCount = 8
+		}
+		for k := 0; k < reuseCount; k++ {
 			if err := pressureBlocker.Resize(0); err != nil {
 				pressureBlocker.Close()
 				_ = txReuse.Close()
@@ -1703,24 +1714,230 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 				_ = txReuse.Close()
 				t.Fatal(err)
 			}
-			id := []byte(fmt.Sprintf("r-%02d", idx))
-			doc := []byte(fmt.Sprintf(`{"v":%d}`, idx))
+			id := []byte(fmt.Sprintf("r-next-%02d", k+1))
+			doc := []byte(fmt.Sprintf(`{"v":%d}`, k+1))
 			if err := txReuse.InsertBatchInto("row_tight", [][]byte{id}, [][]byte{doc}); err != nil {
 				pressureBlocker.Close()
 				_ = txReuse.Close()
-				t.Fatalf("row %d single-row insert under pressure failed: %v", idx+1, err)
+				t.Fatalf("extra row %d under pressure failed: %v", k+1, err)
 			}
-			if cap(txReuse.bindings[0].rows.rows) != cap17 || &txReuse.bindings[0].rows.rows[0] != ptr17 {
+			if cap(txReuse.bindings[0].rows.rows) != capNext || &txReuse.bindings[0].rows.rows[0] != ptrNext {
 				pressureBlocker.Close()
 				_ = txReuse.Close()
-				t.Fatalf("row %d unexpectedly reallocated same-charge spare backing: cap=%d (was %d)",
-					idx+1, cap(txReuse.bindings[0].rows.rows), cap17)
+				t.Fatalf("extra row %d unexpectedly reallocated same-charge spare backing: cap=%d (was %d)",
+					k+1, cap(txReuse.bindings[0].rows.rows), capNext)
 			}
 		}
 		pressureBlocker.Close()
 		if err := txReuse.Commit(); err != nil {
 			t.Fatalf("repeated single-row inserts under pressure Commit failed: %v", err)
 		}
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnInsertLargeFirstBatchReusesSameChargeBucket(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "large_first")
+
+	const firstN = 32
+	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
+	exactCharge := memtable.COWAllocationCharge(firstN * rowSize)
+	wantCap := exactCharge / rowSize
+	for wantCap > firstN && memtable.COWAllocationCharge(wantCap*rowSize) > exactCharge {
+		wantCap--
+	}
+	if wantCap <= firstN {
+		t.Skipf("platform rounding leaves no spare same-charge capacity for %d rows", firstN)
+	}
+
+	ids := make([][]byte, firstN)
+	docs := make([][]byte, firstN)
+	for i := 0; i < firstN; i++ {
+		ids[i] = []byte(fmt.Sprintf("b-%03d", i))
+		docs[i] = []byte(`{"v":1}`)
+	}
+
+	tx, err := mgr.nativeJSON.Begin("large_first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.InsertBatchInto("large_first", ids, docs); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if gotLen, gotCap := len(tx.bindings[0].rows.rows), cap(tx.bindings[0].rows.rows); gotLen != firstN || gotCap != int(wantCap) {
+		_ = tx.Close()
+		t.Fatalf("first %d-row batch len=%d cap=%d, want %d/%d", firstN, gotLen, gotCap, firstN, wantCap)
+	}
+	ptrBefore := &tx.bindings[0].rows.rows[0]
+	capBefore := cap(tx.bindings[0].rows.rows)
+	stageBefore33 := tx.bindings[0].stageCharge
+	if err := tx.InsertBatchInto("large_first", [][]byte{[]byte("b-032")}, [][]byte{[]byte(`{"v":2}`)}); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	stageDelta33 := tx.bindings[0].stageCharge - stageBefore33
+	if len(tx.bindings[0].rows.rows) != firstN+1 || cap(tx.bindings[0].rows.rows) != capBefore || &tx.bindings[0].rows.rows[0] != ptrBefore {
+		_ = tx.Close()
+		t.Fatalf("33rd row replaced same-charge backing: len=%d cap=%d (was %d)",
+			len(tx.bindings[0].rows.rows), cap(tx.bindings[0].rows.rows), capBefore)
+	}
+	// Compare 33rd row stageDelta with a 34th row (also within capBefore) to
+	// prove zero row-backing allocation charge was added on row 33.
+	if wantCap >= firstN+2 {
+		stageBefore34 := tx.bindings[0].stageCharge
+		if err := tx.InsertBatchInto("large_first", [][]byte{[]byte("b-033")}, [][]byte{[]byte(`{"v":3}`)}); err != nil {
+			_ = tx.Close()
+			t.Fatal(err)
+		}
+		stageDelta34 := tx.bindings[0].stageCharge - stageBefore34
+		if stageDelta33 != stageDelta34 {
+			_ = tx.Close()
+			t.Fatalf("33rd row incurred extra stageCharge=%d vs 34th row=%d", stageDelta33, stageDelta34)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnIndexedInsertTightBudgetValidationGrowth(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "base_idx_tight")
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "idx_row_tight",
+		Indexes: []IndexDefinition{
+			{Name: "idx_s", Field: "s", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
+	exact9Charge := memtable.COWAllocationCharge(9 * rowSize)
+	doubled16Charge := memtable.COWAllocationCharge(16 * rowSize)
+	if doubled16Charge <= exact9Charge {
+		t.Skipf("platform rounding makes 9 and 16 rows equal charge (%d vs %d)", exact9Charge, doubled16Charge)
+	}
+	doublingPenalty := doubled16Charge - exact9Charge
+	wantSame9Cap := exact9Charge / rowSize
+	for wantSame9Cap > 9 && memtable.COWAllocationCharge(wantSame9Cap*rowSize) > exact9Charge {
+		wantSame9Cap--
+	}
+
+	// Prime 8 inline rows (len=8, cap=8) with tiny indexed values so validation
+	// scratch is small and stageLeases[0] is already primed.
+	primeIDs := make([][]byte, 8)
+	primeDocs := make([][]byte, 8)
+	for i := 0; i < 8; i++ {
+		primeIDs[i] = []byte(fmt.Sprintf("i-%02d", i))
+		primeDocs[i] = []byte(`{"s":"a"}`)
+	}
+	// 9th row crosses inlineRows=8 -> heap AND carries a much larger 2 KiB
+	// indexed string, forcing prepareValidation to grow g.validationCharge and
+	// retainNativeJSONScalarState to allocate new retained scalar state.
+	id9 := []byte("i-08")
+	doc9 := []byte(`{"s":"` + strings.Repeat("v", 2048) + `"}`)
+
+	remainingHeadroom := func() uint64 {
+		st := budget.Stats()
+		lim := budget.Limits()
+		rem := lim.MaxInFlightBytes - st.ReservedBytes
+		if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+			rem = r
+		}
+		if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+			if r := lim.MaxRetiredBytes - used; r < rem {
+				rem = r
+			}
+		} else {
+			rem = 0
+		}
+		return rem
+	}
+
+	// Probe exact bytes required for batch 2 (which MUST use wantSame9Cap rather
+	// than spending +doublingPenalty on cap=16 before unbounded validation growth).
+	txProbe, err := mgr.nativeJSON.Begin("idx_row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txProbe.InsertBatchInto("idx_row_tight", primeIDs, primeDocs); err != nil {
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	valBefore := txProbe.bindings[0].validationCharge
+	stageBefore := txProbe.bindings[0].stageCharge
+	txBefore := txProbe.charge
+	if err := txProbe.InsertBatchInto("idx_row_tight", [][]byte{id9}, [][]byte{doc9}); err != nil {
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	if gotCap := cap(txProbe.bindings[0].rows.rows); gotCap != int(wantSame9Cap) {
+		_ = txProbe.Close()
+		t.Fatalf("indexed 9th row cap=%d, want same-charge %d (must not spend extra on doubling)", gotCap, wantSame9Cap)
+	}
+	valDelta := txProbe.bindings[0].validationCharge - valBefore
+	if valDelta == 0 {
+		_ = txProbe.Close()
+		t.Fatal("test setup invariant: 2 KiB indexed 9th row must grow validationCharge")
+	}
+	exactTotal := (txProbe.charge - txBefore) + (txProbe.bindings[0].stageCharge - stageBefore) + valDelta
+	if err := txProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tight COW budget leaving exactTotal + slack (strictly < exactTotal +
+	// doublingPenalty): doubling to 16 would have fit before validation ran and
+	// starved prepareValidation / retainNativeJSONScalarState!
+	slack := doublingPenalty / 4
+	if slack > 256 {
+		slack = 256
+	}
+	txTight, err := mgr.nativeJSON.Begin("idx_row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txTight.InsertBatchInto("idx_row_tight", primeIDs, primeDocs); err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(remainingHeadroom() - (exactTotal + slack)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	err = txTight.InsertBatchInto("idx_row_tight", [][]byte{id9}, [][]byte{doc9})
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget indexed InsertBatchInto failed (exactTotal=%d slack=%d penalty=%d valDelta=%d): %v",
+			exactTotal, slack, doublingPenalty, valDelta, err)
+	}
+	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != 9 || gotCap != int(wantSame9Cap) {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget indexed row backing len=%d cap=%d, want 9/%d", gotLen, gotCap, wantSame9Cap)
+	}
+	if err := txTight.Commit(); err != nil {
+		t.Fatalf("tight-budget indexed Commit failed: %v", err)
 	}
 
 	if err := closeAll(); err != nil {

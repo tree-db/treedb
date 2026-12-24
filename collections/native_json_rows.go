@@ -2085,28 +2085,28 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 					if baseCap <= maxInt/2 && baseCap*2 > geometricCap {
 						geometricCap = baseCap * 2
 					}
-					// Use the largest capacity up to geometricCap that fits within
-					// exactCharge (zero extra COW bytes) before considering any
-					// extra reservation.
+					// Compute the largest capacity that fits within exactCharge
+					// (zero extra COW bytes) independently of geometricCap so even
+					// a large first batch reuses the full already-charged bucket.
 					sameChargeCap := needRows
-					if geometricCap > needRows {
-						cand := exactCharge / rowSize
-						if cand > uint64(geometricCap) {
-							cand = uint64(geometricCap)
-						}
-						for cand > uint64(needRows) && memtable.COWAllocationCharge(cand*rowSize) > exactCharge {
-							cand--
-						}
-						if cand > uint64(needRows) {
-							sameChargeCap = int(cand)
-						}
+					cand := exactCharge / rowSize
+					if cand > uint64(maxInt) {
+						cand = uint64(maxInt)
+					}
+					for cand > uint64(needRows) && memtable.COWAllocationCharge(cand*rowSize) > exactCharge {
+						cand--
+					}
+					if cand > uint64(needRows) {
+						sameChargeCap = int(cand)
 					}
 					targetCap := sameChargeCap
-					if geometricCap > sameChargeCap && uint64(geometricCap) <= ^uint64(0)/rowSize {
+					// Only spend extra COW bytes on doubling beyond sameChargeCap
+					// when validateDocument cannot allocate unbounded validation
+					// or retained scalar state, and doubledCharge plus mandatory
+					// downstream WAL payload and member-slot charges fit.
+					if len(g.probe.meta.Indexes) == 0 && len(runtimes) == 0 &&
+						geometricCap > sameChargeCap && uint64(geometricCap) <= ^uint64(0)/rowSize {
 						doubledCharge := memtable.COWAllocationCharge(uint64(geometricCap) * rowSize)
-						// Double beyond sameChargeCap whenever the doubled backing
-						// plus mandatory downstream WAL payload and member-slot
-						// charges fit in remaining COW headroom.
 						memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
 						slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
 						if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {

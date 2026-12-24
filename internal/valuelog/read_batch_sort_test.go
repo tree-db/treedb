@@ -435,6 +435,135 @@ func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *t
 	})
 }
 
+func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing.T) {
+	dir := t.TempDir()
+	files := make(map[uint32]*File, readAheadWindowSlots)
+	var (
+		seg0CRA   *countingReaderAt
+		seg0Early page.ValuePtr
+		seg0Far1  []page.ValuePtr
+		seg0Far2  []page.ValuePtr
+		warmPtrs  []page.ValuePtr
+	)
+	for sIdx := 0; sIdx < readAheadWindowSlots; sIdx++ {
+		fileID, err := EncodeFileID(255, uint32(sIdx+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID %d: %v", sIdx, err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("value-l255-%06d.log", sIdx+1))
+		w, err := NewWriter(path, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter %d: %v", sIdx, err)
+		}
+		// Keep uncompressed so frame offsets advance past readAheadWindowSlotBytes
+		// deterministically on segment 0.
+		w.SetBlockCompression(BlockCodecNone, false)
+		if sIdx == 0 {
+			early, err := w.AppendFrame(0, nil, []Record{
+				{RID: 1, Value: bytes.Repeat([]byte("e"), 1024)},
+			})
+			if err != nil {
+				t.Fatalf("AppendFrame early: %v", err)
+			}
+			seg0Early = early[0]
+			// Pad past the 128 KiB warm window of early[0].
+			for pad := 0; pad < 20; pad++ {
+				if _, err := w.AppendFrame(0, nil, []Record{
+					{RID: uint64(10 + pad), Value: bytes.Repeat([]byte("p"), 8192)},
+				}); err != nil {
+					t.Fatalf("AppendFrame pad %d: %v", pad, err)
+				}
+			}
+			seg0Far1, err = w.AppendFrame(0, nil, []Record{
+				{RID: 100, Value: bytes.Repeat([]byte("A"), 2048)},
+				{RID: 101, Value: bytes.Repeat([]byte("B"), 2048)},
+			})
+			if err != nil {
+				t.Fatalf("AppendFrame far1: %v", err)
+			}
+			seg0Far2, err = w.AppendFrame(0, nil, []Record{
+				{RID: 102, Value: bytes.Repeat([]byte("C"), 2048)},
+				{RID: 103, Value: bytes.Repeat([]byte("D"), 2048)},
+			})
+			if err != nil {
+				t.Fatalf("AppendFrame far2: %v", err)
+			}
+			warmPtrs = append(warmPtrs, seg0Early)
+		} else {
+			p, err := w.AppendFrame(0, nil, []Record{
+				{RID: uint64(1000 + sIdx), Value: bytes.Repeat([]byte("w"), 256)},
+			})
+			if err != nil {
+				t.Fatalf("AppendFrame seg %d: %v", sIdx, err)
+			}
+			warmPtrs = append(warmPtrs, p[0])
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close writer %d: %v", sIdx, err)
+		}
+		osFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open %d: %v", sIdx, err)
+		}
+		t.Cleanup(func() { _ = osFile.Close() })
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat %d: %v", sIdx, err)
+		}
+		cra := &countingReaderAt{r: osFile}
+		if sIdx == 0 {
+			seg0CRA = cra
+		}
+		f := &File{
+			ID:   fileID,
+			Path: path,
+			remote: &remoteSegmentSource{
+				reader: cra,
+				size:   info.Size(),
+				path:   path,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		files[fileID] = f
+	}
+	set := &Set{Files: files}
+
+	// Warm all 24 baseline slots.
+	var win ReadAheadWindow
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(warmPtrs, nil, &win); err != nil {
+		t.Fatalf("warm all 24 slots: %v", err)
+	}
+	callsBefore := seg0CRA.calls.Load()
+
+	// Run a non-monotonic reordered batch reading two adjacent grouped frames
+	// beyond segment 0's warm 128 KiB window. Overflow speculative read-ahead
+	// must coalesce both frames into a single 128 KiB ReadAt refill AND promote
+	// that range to the baseline window on commit.
+	batch := []page.ValuePtr{seg0Far2[0], seg0Far1[0], seg0Far2[1], seg0Far1[1]}
+	got, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, &win)
+	if err != nil {
+		t.Fatalf("reordered batch with all 24 slots warm: %v", err)
+	}
+	if !bytes.Equal(got[0], bytes.Repeat([]byte("C"), 2048)) ||
+		!bytes.Equal(got[1], bytes.Repeat([]byte("A"), 2048)) ||
+		!bytes.Equal(got[2], bytes.Repeat([]byte("D"), 2048)) ||
+		!bytes.Equal(got[3], bytes.Repeat([]byte("B"), 2048)) {
+		t.Fatalf("payload mismatch from all-24-warm reordered batch")
+	}
+	callsAfter := seg0CRA.calls.Load()
+	if delta := callsAfter - callsBefore; delta != 1 {
+		t.Fatalf("expected 1 shared ReadAt refill for adjacent frames beyond warm slot, got %d", delta)
+	}
+
+	// Subsequent read of seg0Far2[1] must hit the promoted baseline window with 0 extra ReadAt calls.
+	if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{seg0Far2[1]}, nil, &win); err != nil {
+		t.Fatalf("follow-up read after commit: %v", err)
+	}
+	if delta := seg0CRA.calls.Load() - callsAfter; delta != 0 {
+		t.Fatalf("expected 0 ReadAt calls after overflow slot promoted on commit, got %d", delta)
+	}
+}
+
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "value-l255-000001.log")

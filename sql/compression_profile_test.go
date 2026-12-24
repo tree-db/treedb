@@ -12,6 +12,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -458,7 +459,7 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 	})
 
 	t.Run("tx_create_drop_sidecar_cleanup_and_declared_types", func(t *testing.T) {
-		db, _ := openCachedLeafLogSQLDB(t)
+		db, mgr := openCachedLeafLogSQLDB(t)
 
 		// Transactional CREATE TABLE records explicit profile only on commit.
 		txCommit, err := db.BeginTx(ctx, nil)
@@ -598,8 +599,8 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		if _, err := txSP3.Exec(`CREATE TABLE sp_drop_leak (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
 			t.Fatalf("tx CREATE sp_drop_leak: %v", err)
 		}
-		if _, err := txSP3.Exec(`DROP TABLE sp_drop_leak`); err != nil {
-			t.Fatalf("tx DROP sp_drop_leak: %v", err)
+		if _, err := txSP3.Exec(`ROLLBACK TO SAVEPOINT s1`); err != nil {
+			t.Fatalf("ROLLBACK TO SAVEPOINT s1 sp3: %v", err)
 		}
 		if _, err := txSP3.Exec(`CREATE TABLE sp_drop_leak (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
 			t.Fatalf("tx recreate sp_drop_leak: %v", err)
@@ -608,7 +609,38 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 			t.Fatalf("commit txSP3: %v", err)
 		}
 		if ddl := showCreateTableDDL(t, db, "sp_drop_leak"); strings.Contains(ddl, "compression_profile") {
-			t.Fatalf("sp_drop_leak leaked profile across tx DROP+CREATE: %q", ddl)
+			t.Fatalf("sp_drop_leak leaked profile after ROLLBACK TO SAVEPOINT: %q", ddl)
+		}
+
+		// Transactional DROP+CREATE without savepoint rollback clears profile.
+		txSP4, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx sp4: %v", err)
+		}
+		if _, err := txSP4.Exec(`CREATE TABLE sp_drop_recreate (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("tx CREATE sp_drop_recreate: %v", err)
+		}
+		if _, err := txSP4.Exec(`DROP TABLE sp_drop_recreate`); err != nil {
+			t.Fatalf("tx DROP sp_drop_recreate: %v", err)
+		}
+		if _, err := txSP4.Exec(`CREATE TABLE sp_drop_recreate (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("tx recreate sp_drop_recreate: %v", err)
+		}
+		if err := txSP4.Commit(); err != nil {
+			t.Fatalf("commit txSP4: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "sp_drop_recreate"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("sp_drop_recreate leaked profile across tx DROP+CREATE: %q", ddl)
+		}
+
+		// Explicit compression_profile = 'auto' on a row/doc table must not write a redundant sidecar row.
+		if _, err := db.Exec(`CREATE TABLE auto_no_sidecar (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'auto')`); err != nil {
+			t.Fatalf("CREATE TABLE auto_no_sidecar: %v", err)
+		}
+		if sidecarCol, sErr := mgr.OpenCollection("_treedb_sql_compression_profiles"); sErr == nil {
+			if raw, gErr := sidecarCol.Get([]byte("auto_no_sidecar")); gErr != nil || len(raw) != 0 {
+				t.Fatalf("expected no redundant sidecar row for auto_no_sidecar, got raw=%q err=%v", raw, gErr)
+			}
 		}
 
 		// DATE, UUID, and TIMESTAMPTZ DeclaredType preservation across SHOW CREATE TABLE and LIKE.
@@ -738,6 +770,52 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 		if got := rtAutoCol.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceAuto {
 			t.Fatalf("replayed auto table BalanceProfile = %s, want auto", got)
+		}
+
+		// Connector defaultCompressionProfile also applies to transactional CREATE TABLE.
+		txDef, err := colDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx txDef: %v", err)
+		}
+		if _, err := txDef.Exec(`CREATE TABLE tx_def_prof (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("tx CREATE TABLE tx_def_prof: %v", err)
+		}
+		if err := txDef.Commit(); err != nil {
+			t.Fatalf("commit txDef: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, colDB, "tx_def_prof"); !strings.Contains(ddl, "compression_profile = 'read_latency'") {
+			t.Fatalf("tx_def_prof SHOW CREATE TABLE = %q, want read_latency from connector default", ddl)
+		}
+		if sidecarCol, sErr := colMgr.OpenCollection("_treedb_sql_compression_profiles"); sErr != nil {
+			t.Fatalf("expected sidecar collection after tx commit: %v", sErr)
+		} else if raw, gErr := sidecarCol.Get([]byte("tx_def_prof")); gErr != nil || !strings.Contains(string(raw), "read_latency") {
+			t.Fatalf("tx_def_prof sidecar = %q err=%v, want read_latency", raw, gErr)
+		}
+	})
+
+	t.Run("native_compact_fallback_returns_unsupported", func(t *testing.T) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		database, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = database.Close() }()
+		handle, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := collections.NewCollectionManager(handle)
+		defer func() { _ = mgr.Close() }()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`CREATE TABLE native_doc (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE native_doc: %v", err)
+		}
+		if _, err := db.Exec(`COMPACT TABLE native_doc`); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			t.Fatalf("COMPACT TABLE native_doc err = %v, want ErrNativeSemanticUnsupported", err)
 		}
 	})
 }

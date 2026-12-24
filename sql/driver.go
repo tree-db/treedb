@@ -1842,6 +1842,22 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	return newQueryRowsWithSelect(cs, sel, res), nil
 }
 
+func (c *sqlConn) applyDefaultCompressionProfile(stmt Stmt) Stmt {
+	s, ok := stmt.(*CreateTableStmt)
+	if !ok || s == nil {
+		return stmt
+	}
+	if defProf := c.connector.cfg.defaultCompressionProfile; defProf != collections.CompressionBalanceAuto &&
+		s.PartitionOf == nil && !hasLikeIncludeStorage(s) && !hasExplicitCompressionOption(s.Options) {
+		cp := *s
+		opts := append([]DDLOption(nil), s.Options...)
+		opts = append(opts, DDLOption{Key: "compression_profile", Value: defProf.String()})
+		cp.Options = opts
+		return &cp
+	}
+	return stmt
+}
+
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
 	if c.txAbortedByDeadlock {
 		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
@@ -1895,6 +1911,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return nil, err
 	}
 	if c.activeTx != nil {
+		stmt = c.applyDefaultCompressionProfile(stmt)
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -2002,15 +2019,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *CreateTableStmt:
-		createStmt := s
-		if defProf := c.connector.cfg.defaultCompressionProfile; defProf != collections.CompressionBalanceAuto &&
-			s.PartitionOf == nil && !hasLikeIncludeStorage(s) && !hasExplicitCompressionOption(s.Options) {
-			cp := *s
-			opts := append([]DDLOption(nil), s.Options...)
-			opts = append(opts, DDLOption{Key: "compression_profile", Value: defProf.String()})
-			cp.Options = opts
-			createStmt = &cp
-		}
+		createStmt := c.applyDefaultCompressionProfile(s).(*CreateTableStmt)
 		var tempOwner uint64
 		if createStmt.AsSelect != nil {
 			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, createStmt, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx), &tempOwner)

@@ -35,7 +35,7 @@ func (c *Collection) setBalanceProfileWithReplay(ctx context.Context, profile Co
 		return fmt.Errorf("collections: unsupported balance profile %d", profile)
 	}
 	if c.nativeJSON != nil {
-		return fmt.Errorf("%w: SetBalanceProfile is not supported on native collections", backenddb.ErrNativeSemanticUnsupported)
+		return c.nativeSetBalanceProfile(ctx, profile)
 	}
 	if c.db == nil {
 		return errCollectionDBNil

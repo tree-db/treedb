@@ -391,9 +391,9 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if rZero.EligibleCount != 3 || rZero.Winner.Codec != valuelog.BlockCodecZSTD {
 		t.Fatalf("deterministic priors should keep all 3 candidates eligible and pick ZSTD, got %+v", rZero)
 	}
-	// TrainProbeNs must be cleared under CalibrationDeterministicPriors.
+	// TrainProbeNs must be cleared under CalibrationDeterministicPriors (score and winner invariant).
 	cProbe := []CandidateObservation{
-		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, TrainProbeNs: 100_000_000, SampleCount: 8},
 		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
 		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_000, DecodeNs: 1_000, TrainProbeNs: 100_000_000, SampleCount: 8},
 	}
@@ -405,8 +405,8 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if err != nil {
 		t.Fatalf("CompeteCandidates(det, no probe): %v", err)
 	}
-	if rProbe.Winner != rNoProbe.Winner {
-		t.Fatalf("deterministic priors leaked TrainProbeNs: probe=%+v noProbe=%+v", rProbe.Winner, rNoProbe.Winner)
+	if rProbe.Winner != rNoProbe.Winner || rProbe.Score != rNoProbe.Score {
+		t.Fatalf("deterministic priors leaked TrainProbeNs: probe=(%+v, %.8f) noProbe=(%+v, %.8f)", rProbe.Winner, rProbe.Score, rNoProbe.Winner, rNoProbe.Score)
 	}
 }
 

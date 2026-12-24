@@ -167,12 +167,39 @@ func w6c5AssertBudgetEqual(t *testing.T, label string, before, after memtable.CO
 	if after.TotalBytes > before.TotalBytes ||
 		after.HistoryBytes > before.HistoryBytes ||
 		after.ReservedBytes > before.ReservedBytes ||
+		after.DeferredBytes > before.DeferredBytes ||
+		after.RetiredBytes > before.RetiredBytes ||
 		after.ExternalBytes > before.ExternalBytes ||
 		after.ExternalLeases > before.ExternalLeases ||
 		after.Sources > before.Sources ||
 		after.Generations > before.Generations {
 		t.Fatalf("%s COW budget leaked: before=%+v after=%+v", label, before, after)
 	}
+}
+
+// w6c5AssertNoLiveBudgetLeak asserts that a failed attempt against a live DB's
+// shared COWBudget does not increase any budget counter. Unrelated background
+// DB cleanup may asynchronously drop leases between samples, so *before is
+// ratcheted downward per field after each check so subsequent loop iterations
+// still catch even a 1-byte leak instead of masking it behind earlier drops.
+func w6c5AssertNoLiveBudgetLeak(t *testing.T, label string, before *memtable.COWStats, after memtable.COWStats) {
+	t.Helper()
+	if after.HistoryBytes > before.HistoryBytes ||
+		after.ReservedBytes > before.ReservedBytes ||
+		after.DeferredBytes > before.DeferredBytes ||
+		after.RetiredBytes > before.RetiredBytes ||
+		after.TotalBytes > before.TotalBytes ||
+		after.ExternalBytes > before.ExternalBytes ||
+		after.ExternalLeases > before.ExternalLeases {
+		t.Fatalf("%s leaked live COW budget: before=%+v after=%+v", label, *before, after)
+	}
+	before.HistoryBytes = min(before.HistoryBytes, after.HistoryBytes)
+	before.ReservedBytes = min(before.ReservedBytes, after.ReservedBytes)
+	before.DeferredBytes = min(before.DeferredBytes, after.DeferredBytes)
+	before.RetiredBytes = min(before.RetiredBytes, after.RetiredBytes)
+	before.TotalBytes = min(before.TotalBytes, after.TotalBytes)
+	before.ExternalBytes = min(before.ExternalBytes, after.ExternalBytes)
+	before.ExternalLeases = min(before.ExternalLeases, after.ExternalLeases)
 }
 
 // w6c5AssertBudgetExternalNoGrowth is used only after a *successful* publish
@@ -1146,20 +1173,12 @@ func TestW6C5PrepareNativeMultiPrimaryWarmBaseFailedAdmissionZeroHistoryLeak(t *
 					t.Fatalf("warm failAt=%d/%d repeat=%d finishPrivateNative: %v", failAt, totalAdmits, repeat, ferr)
 				}
 			}
-			after := budget.Stats()
-			if after.HistoryBytes != before.HistoryBytes ||
-				after.TotalBytes != before.TotalBytes ||
-				after.ReservedBytes != before.ReservedBytes ||
-				after.ExternalBytes != before.ExternalBytes ||
-				after.ExternalLeases != before.ExternalLeases {
-				t.Fatalf("warm failAt=%d/%d repeat=%d leaked history/total bytes: before=%+v after=%+v",
-					failAt, totalAdmits, repeat, before, after)
-			}
+			w6c5AssertNoLiveBudgetLeak(t, fmt.Sprintf("warm failAt=%d/%d repeat=%d", failAt, totalAdmits, repeat), &before, budget.Stats())
 		}
 	}
 
 	// 2. Direct prepareNativeDomainUpdateObservedWithAdmit on warm live base:
-	//    failing domain-state admission must not touch HistoryBytes or TotalBytes.
+	//    failing domain-state admission must not leak HistoryBytes or TotalBytes.
 	before := budget.Stats()
 	for repeat := 0; repeat < 3; repeat++ {
 		failAlloc := &w6c5CountingFailAllocator{NativeSemanticAllocator: warmBase.allocator, failAt: 1}
@@ -1171,15 +1190,12 @@ func TestW6C5PrepareNativeMultiPrimaryWarmBaseFailedAdmissionZeroHistoryLeak(t *
 		if !errors.Is(err, memtable.ErrCOWCapacity) || badDom != nil {
 			t.Fatalf("direct warm domain fail repeat=%d got dom=%v err=%v", repeat, badDom, err)
 		}
-		after := budget.Stats()
-		if after.HistoryBytes != before.HistoryBytes || after.TotalBytes != before.TotalBytes {
-			t.Fatalf("direct warm domain fail repeat=%d leaked history/total: before=%+v after=%+v", repeat, before, after)
-		}
+		w6c5AssertNoLiveBudgetLeak(t, fmt.Sprintf("direct warm domain fail repeat=%d", repeat), &before, budget.Stats())
 	}
 
 	// 3. Mixed warm + cold 2-collection batch where the cold root fails:
-	//    warm root must not be published before cold root succeeds, so HistoryBytes
-	//    and TotalBytes return byte-for-byte to baseline.
+	//    warm root must not be published before cold root succeeds, so no
+	//    COW budget counters increase over baseline.
 	mixedBase, err := prepareNativeCollectionChanges(coldBase, []nativeJSONPrimaryChange{
 		{collection: coldA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
 	}, nil, false)
@@ -1216,10 +1232,7 @@ func TestW6C5PrepareNativeMultiPrimaryWarmBaseFailedAdmissionZeroHistoryLeak(t *
 			t.Fatal(ferr)
 		}
 	}
-	after := budget.Stats()
-	if after.HistoryBytes != before.HistoryBytes || after.TotalBytes != before.TotalBytes {
-		t.Fatalf("mixed warm+cold failCold leaked history/total: before=%+v after=%+v", before, after)
-	}
+	w6c5AssertNoLiveBudgetLeak(t, "mixed warm+cold failCold", &before, budget.Stats())
 }
 
 func TestW6C5PrepareNativeMultiPrimaryColdRootsShedTemporarySequentially(t *testing.T) {
@@ -2604,14 +2617,7 @@ func TestW6C5PrepareNativeSinglePrimaryWarmFailedAdmissionZeroHistoryLeak(t *tes
 					t.Fatal(ferr)
 				}
 			}
-			after := budget.Stats()
-			if after.HistoryBytes != before.HistoryBytes ||
-				after.ReservedBytes != before.ReservedBytes ||
-				after.DeferredBytes != before.DeferredBytes ||
-				after.RetiredBytes != before.RetiredBytes ||
-				after.TotalBytes != before.TotalBytes {
-				t.Fatalf("single-primary warm failAt=%d rep=%d leaked budget while live base stayed pinned: before=%+v after=%+v", failAt, rep, before, after)
-			}
+			w6c5AssertNoLiveBudgetLeak(t, fmt.Sprintf("single-primary warm failAt=%d rep=%d", failAt, rep), &before, budget.Stats())
 		}
 	}
 }
@@ -2840,14 +2846,7 @@ func TestW6C5PrepareNativeNamedDomainWarmFailedMapAdmissionZeroHistoryLeak(t *te
 					t.Fatal(ferr)
 				}
 			}
-			after := budget.Stats()
-			if after.HistoryBytes != before.HistoryBytes ||
-				after.ReservedBytes != before.ReservedBytes ||
-				after.DeferredBytes != before.DeferredBytes ||
-				after.RetiredBytes != before.RetiredBytes ||
-				after.TotalBytes != before.TotalBytes {
-				t.Fatalf("named-domain failAt=%d rep=%d leaked budget while warm base stayed live: before=%+v after=%+v", failAt, rep, before, after)
-			}
+			w6c5AssertNoLiveBudgetLeak(t, fmt.Sprintf("named-domain failAt=%d rep=%d", failAt, rep), &before, budget.Stats())
 		}
 	}
 }

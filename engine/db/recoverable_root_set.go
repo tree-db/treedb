@@ -1167,12 +1167,20 @@ func (set *RecoverableRootSet) Revalidate() error {
 // Contention therefore refuses this captured capability without deleting or
 // zombifying anything. A later pass captures and validates a fresh root set.
 func (set *RecoverableRootSet) revalidateWithPublishPrepareLockHeld() error {
+	err := set.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+	if errors.Is(err, errRecoverableRootSetPublishContended) {
+		return ErrRecoverableRootSetStale
+	}
+	return err
+}
+
+func (set *RecoverableRootSet) revalidateWithPublishPrepareLockHeldDistinguishingContention() error {
 	if set == nil || set.released.Load() || set.db == nil {
 		return ErrRecoverableRootSetStale
 	}
 	db := set.db
 	if !db.durablePublishMu.TryLock() {
-		return ErrRecoverableRootSetStale
+		return errRecoverableRootSetPublishContended
 	}
 	defer db.durablePublishMu.Unlock()
 	return set.revalidateWithDurablePublishLockHeld()

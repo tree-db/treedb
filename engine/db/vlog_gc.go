@@ -328,6 +328,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		repairTracker := db.valueLogRefTracker != nil
 		useTracker := repairTracker
 		refreshedForMissingFile := false
+		revalContentionRetries := 0
 		for attempt := 0; ; attempt++ {
 			var err error
 			if useTracker {
@@ -396,13 +397,37 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 								break
 							}
 							if !lockedFastPath {
-								db.publishPrepareMu.Lock()
+								if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									return stats, lockErr
+								}
 							}
 							if db.currentCommitSeq() == scannedSeq {
-								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 								if revalErr == nil {
 									publishPrepareLocked = true
 									break
+								}
+								if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+									db.publishPrepareMu.Unlock()
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									revalContentionRetries++
+									if revalContentionRetries > recoverableRootSetContentionAttempts {
+										stats.AbortedStaleScan = true
+										return stats, nil
+									}
+									if !db.lockDurablePublishContext(ctx) {
+										if ctxErr := ctx.Err(); ctxErr != nil {
+											return stats, ctxErr
+										}
+										stats.AbortedStaleScan = true
+										return stats, nil
+									}
+									db.durablePublishMu.Unlock()
+									attempt--
+									continue
 								}
 								if !IsCompactStorageOnlyStaleRootError(revalErr) {
 									db.publishPrepareMu.Unlock()
@@ -630,16 +655,44 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				visibleCounts.close()
 			}
 			releaseSeedScan()
+			if err := ctx.Err(); err != nil {
+				recoverableRoots.Release()
+				recoverableRoots = nil
+				return stats, err
+			}
 			runValueLogGCPostScanHook()
 			if opts.DryRun {
 				break
 			}
 
-			db.publishPrepareMu.Lock()
+			if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+				recoverableRoots.Release()
+				recoverableRoots = nil
+				return stats, lockErr
+			}
 			if db.currentCommitSeq() == scannedSeq {
-				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld(); revalErr == nil {
+				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention(); revalErr == nil {
 					publishPrepareLocked = true
 					break
+				} else if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+					db.publishPrepareMu.Unlock()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					revalContentionRetries++
+					if revalContentionRetries > recoverableRootSetContentionAttempts {
+						stats.AbortedStaleScan = true
+						return stats, nil
+					}
+					if !db.lockDurablePublishContext(ctx) {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return stats, ctxErr
+						}
+						stats.AbortedStaleScan = true
+						return stats, nil
+					}
+					db.durablePublishMu.Unlock()
+					attempt--
+					continue
 				} else if !IsCompactStorageOnlyStaleRootError(revalErr) {
 					db.publishPrepareMu.Unlock()
 					recoverableRoots.Release()

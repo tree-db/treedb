@@ -470,3 +470,52 @@ func TestCaptureRecoverableRootSetLockingPublishPrepare_CancelsWhileReaderHoldsG
 	}
 	releaseReader()
 }
+
+func TestValueLogGC_PostScanCancellationReturnsContextError(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 1, 10_000, 1, func(int) []byte {
+		return []byte("cancel-live-payload")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("cancel-active-payload")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("k1"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if l := database.valueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var hookFired atomic.Bool
+	// Cancel during the cold ref scan so post-scan seed wait returns false and
+	// ValueLogGC must immediately return context.Canceled instead of blocking on
+	// publishPrepareMu or returning a nil-error AbortedStaleScan.
+	restore := registerScanValueLogRefCountsHook(func() {
+		hookFired.Store(true)
+		cancel()
+	})
+	defer restore()
+
+	_, gcErr := database.ValueLogGC(ctx, ValueLogGCOptions{})
+	if !hookFired.Load() {
+		t.Fatal("expected cold ref scan hook to fire")
+	}
+	if !errors.Is(gcErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled on post-scan cancellation, got %v", gcErr)
+	}
+}

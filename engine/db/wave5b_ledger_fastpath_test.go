@@ -256,3 +256,132 @@ func TestValueLogRewriteChunkPlan_YoungSegmentUsesLedgerAgeBlockedFastPath(t *te
 		t.Fatalf("warm audit with current protected roots scans=%d want 0 (ledger miss)", got)
 	}
 }
+
+func TestValueLogRewriteChunkPlan_CrossChunkRecordColdWarmParity(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+		IndexPackedValuePtr:        true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	t.Cleanup(func() {
+		if err := leafLog.Close(); err != nil {
+			t.Errorf("close leafLog: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+
+	// Sealed segment 1 has two live records where record 0 (~1500B) crosses the
+	// 1024B chunk boundary into chunk 1 and record 1 (~500B) finishes chunk 1.
+	// Active segment 2 has one live ~1500B record crossing the 1024B boundary.
+	ptrs1 := appendPointersInNewSegment(t, dir, 0, 1, 263_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("x"), 1500)
+		}
+		return bytes.Repeat([]byte("y"), 500)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, 0, 2, 263_100, 1, func(int) []byte {
+		return bytes.Repeat([]byte("z"), 1500)
+	})
+
+	b := db.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("s1-r0"), ptrs1[0]); err != nil {
+		t.Fatalf("set s1-r0: %v", err)
+	}
+	if err := b.SetPointer([]byte("s1-r1"), ptrs1[1]); err != nil {
+		t.Fatalf("set s1-r1: %v", err)
+	}
+	if err := b.SetPointer([]byte("s2-r0"), ptrs2[0]); err != nil {
+		t.Fatalf("set s2-r0: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("flush leafLog: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("refresh value log set: %v", err)
+	}
+
+	var directCalls atomic.Int64
+	hook := func(got *DB) {
+		if got == db {
+			directCalls.Add(1)
+		}
+	}
+	testCollectValueLogLiveBytesByChunkDirectHook.Store(&hook)
+	t.Cleanup(func() { testCollectValueLogLiveBytesByChunkDirectHook.Store(nil) })
+
+	ctx := context.Background()
+	const chunkBytes = int64(1024)
+
+	checkParity := func(name string, planOpts ValueLogRewriteOnlineOptions, wantAgeBlocked bool) {
+		t.Helper()
+		if ledger := db.valueLogSegmentLedger(); ledger != nil {
+			ledger.invalidate()
+		}
+		directCalls.Store(0)
+		cold, err := db.ValueLogRewriteChunkPlan(ctx, planOpts, chunkBytes)
+		if err != nil {
+			t.Fatalf("%s cold ValueLogRewriteChunkPlan: %v", name, err)
+		}
+		if got := directCalls.Load(); got != 1 {
+			t.Fatalf("%s cold direct walk calls=%d want 1", name, got)
+		}
+
+		directCalls.Store(0)
+		warm, err := db.ValueLogRewriteChunkPlan(ctx, planOpts, chunkBytes)
+		if err != nil {
+			t.Fatalf("%s warm ValueLogRewriteChunkPlan: %v", name, err)
+		}
+		if got := directCalls.Load(); got != 0 {
+			t.Fatalf("%s warm direct walk calls=%d want 0", name, got)
+		}
+
+		if cold.BytesTotal != warm.BytesTotal || cold.BytesLive != warm.BytesLive || cold.BytesStale != warm.BytesStale {
+			t.Fatalf("%s overall bytes mismatch: cold=(total=%d live=%d stale=%d) warm=(total=%d live=%d stale=%d)",
+				name, cold.BytesTotal, cold.BytesLive, cold.BytesStale, warm.BytesTotal, warm.BytesLive, warm.BytesStale)
+		}
+		if cold.BytesStale != 0 || warm.BytesStale != 0 {
+			t.Fatalf("%s expected zero stale bytes for fully-live cross-chunk records: cold=%d warm=%d", name, cold.BytesStale, warm.BytesStale)
+		}
+		if cold.ChunksSelected != 0 || warm.ChunksSelected != 0 {
+			t.Fatalf("%s expected 0 selected chunks for fully-live segments: cold=%d warm=%d", name, cold.ChunksSelected, warm.ChunksSelected)
+		}
+		if cold.AgeBlockedChunks != warm.AgeBlockedChunks ||
+			cold.AgeBlockedBytesTotal != warm.AgeBlockedBytesTotal ||
+			cold.AgeBlockedBytesLive != warm.AgeBlockedBytesLive ||
+			cold.AgeBlockedBytesStale != warm.AgeBlockedBytesStale {
+			t.Fatalf("%s age-blocked mismatch: cold=(chunks=%d total=%d live=%d stale=%d) warm=(chunks=%d total=%d live=%d stale=%d)",
+				name,
+				cold.AgeBlockedChunks, cold.AgeBlockedBytesTotal, cold.AgeBlockedBytesLive, cold.AgeBlockedBytesStale,
+				warm.AgeBlockedChunks, warm.AgeBlockedBytesTotal, warm.AgeBlockedBytesLive, warm.AgeBlockedBytesStale)
+		}
+		if wantAgeBlocked && (warm.AgeBlockedChunks < 2 || warm.AgeBlockedBytesStale != 0) {
+			t.Fatalf("%s expected >=2 fully-live age-blocked chunks, got chunks=%d stale=%d", name, warm.AgeBlockedChunks, warm.AgeBlockedBytesStale)
+		}
+	}
+
+	// 1. Young multi-chunk sealed segment + active cross-chunk segment.
+	checkParity("young_cross_chunk", ValueLogRewriteOnlineOptions{
+		MinSegmentStaleBytes: 64,
+		MinSegmentAge:        time.Hour,
+	}, true)
+
+	// 2. Mature multi-chunk sealed segment + active cross-chunk segment.
+	checkParity("mature_cross_chunk", ValueLogRewriteOnlineOptions{
+		MinSegmentStaleBytes: 64,
+	}, false)
+}

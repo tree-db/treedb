@@ -111,6 +111,30 @@ func valueLogChunkOffsetForPtr(ptr page.ValuePtr, chunkBytes int64) (int64, erro
 	return (start / chunkBytes) * chunkBytes, nil
 }
 
+// addValueLogRecordBytesToChunks attributes a physical record spanning
+// [start, start+totalBytes) across every chunkBytes slice it overlaps so each
+// chunk's live bytes stay bounded by its physical size, sum(live_i) == fileLive,
+// and 0 <= stale_i <= fileStale for every chunk.
+func addValueLogRecordBytesToChunks(liveByChunk map[valueLogChunkKey]int64, fileID uint32, start, totalBytes, chunkBytes int64) {
+	if totalBytes <= 0 || start < 0 {
+		return
+	}
+	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+	remaining := totalBytes
+	pos := start
+	for remaining > 0 {
+		chunkOffset := (pos / chunkBytes) * chunkBytes
+		chunkEnd := chunkOffset + chunkBytes
+		span := chunkEnd - pos
+		if span > remaining {
+			span = remaining
+		}
+		liveByChunk[valueLogChunkKey{fileID: fileID, chunkOffset: chunkOffset}] += span
+		pos += span
+		remaining -= span
+	}
+}
+
 func shouldCountGroupedRewriteRecord(ptr page.ValuePtr, seenGroupedRecords *map[groupedRecordKey]struct{}) (bool, error) {
 	if !page.ValuePtrIsGrouped(ptr) {
 		return true, nil
@@ -160,6 +184,10 @@ func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes i
 }
 
 func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunkBytes int64) (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
+	return db.estimateValueLogLiveAndCopyBytesByChunkWithSpan(ctx, chunkBytes, false)
+}
+
+func (db *DB) estimateValueLogLiveAndCopyBytesByChunkWithSpan(ctx context.Context, chunkBytes int64, splitCrossChunk bool) (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
 	if db == nil {
 		return nil, nil, fmt.Errorf("missing db")
 	}
@@ -221,7 +249,7 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 			return liveByChunk, copyByFile, nil
 		}
 
-		if err := db.collectValueLogLiveBytesByChunkDirectWithSeed(ctx, snap, roots, liveByChunk, copyByFile, seedTotals, &seenGroupedRecords, chunkBytes); err != nil {
+		if err := db.collectValueLogLiveBytesByChunkDirectWithSeed(ctx, snap, roots, liveByChunk, copyByFile, seedTotals, &seenGroupedRecords, chunkBytes, splitCrossChunk); err != nil {
 			return nil, nil, err
 		}
 		if haveSeedBasis && vlogLedger != nil {
@@ -276,7 +304,7 @@ func (db *DB) collectValueLogLiveBytesByChunkDirect(
 	seenGroupedRecords *map[groupedRecordKey]struct{},
 	chunkBytes int64,
 ) error {
-	return db.collectValueLogLiveBytesByChunkDirectWithSeed(ctx, snap, roots, liveByChunk, copyByFile, nil, seenGroupedRecords, chunkBytes)
+	return db.collectValueLogLiveBytesByChunkDirectWithSeed(ctx, snap, roots, liveByChunk, copyByFile, nil, seenGroupedRecords, chunkBytes, false)
 }
 
 func (db *DB) collectValueLogLiveBytesByChunkDirectWithSeed(
@@ -288,6 +316,7 @@ func (db *DB) collectValueLogLiveBytesByChunkDirectWithSeed(
 	seedTotals map[uint32]valueLogSegmentTotals,
 	seenGroupedRecords *map[groupedRecordKey]struct{},
 	chunkBytes int64,
+	splitCrossChunk bool,
 ) error {
 	if hook := testCollectValueLogLiveBytesByChunkDirectHook.Load(); hook != nil && *hook != nil {
 		(*hook)(db)
@@ -306,13 +335,21 @@ func (db *DB) collectValueLogLiveBytesByChunkDirectWithSeed(
 			seedTotals[ptr.FileID] = t
 		}
 		return db.collectValueLogPtrLiveBytes(ptr, seenGroupedRecords, set, func(ptr page.ValuePtr, recordLen uint32) error {
-			chunkOffset, err := valueLogChunkOffsetForPtr(ptr, chunkBytes)
-			if err != nil {
-				return err
-			}
 			// Chunk/file byte budgets include the CRC preceding ptr.Offset;
 			// copyByFile excludes it to match execution MaxCopiedBytes accounting.
-			liveByChunk[valueLogChunkKey{fileID: ptr.FileID, chunkOffset: chunkOffset}] += int64(recordLen) + 4
+			if splitCrossChunk {
+				start, err := valueLogRecordStartOffset(ptr)
+				if err != nil {
+					return err
+				}
+				addValueLogRecordBytesToChunks(liveByChunk, ptr.FileID, start, int64(recordLen)+4, chunkBytes)
+			} else {
+				chunkOffset, err := valueLogChunkOffsetForPtr(ptr, chunkBytes)
+				if err != nil {
+					return err
+				}
+				liveByChunk[valueLogChunkKey{fileID: ptr.FileID, chunkOffset: chunkOffset}] += int64(recordLen) + 4
+			}
 			if copyByFile != nil {
 				copyByFile[ptr.FileID] += int64(recordLen)
 			}
@@ -934,30 +971,36 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 			}
 		}
 		if !ledgerSkippedChunkScan {
-			liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+			// Split physical record spans across overlapped chunks so each
+			// chunk's live bytes stay bounded by chunkTotal, sum(live_i) ==
+			// fileLive, and 0 <= stale_i <= fileStale — giving exact cold/warm
+			// parity with file-level valueLogSegmentLedger totals for overall,
+			// age-blocked, and mature chunk selection accounting.
+			liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunkWithSpan(ctx, chunkBytes, true)
 			if err != nil {
 				return plan, err
+			}
+			liveByFile = make(map[uint32]int64, len(fileIDs))
+			for key, live := range liveByChunk {
+				if live > 0 {
+					liveByFile[key.fileID] += live
+				}
 			}
 			for _, id := range fileIDs {
 				size := fileSize(files[id])
 				if size <= 0 {
 					continue
 				}
-				for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
-					chunkTotal := chunkBytes
-					if remaining := size - chunkOffset; remaining < chunkTotal {
-						chunkTotal = remaining
-					}
-					live := liveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
-					if live < 0 {
-						live = 0
-					}
-					if live > chunkTotal {
-						live = chunkTotal
-					}
-					plan.BytesLive += live
-					plan.BytesStale += chunkTotal - live
+				live := liveByFile[id]
+				if live < 0 {
+					live = 0
 				}
+				if live > size {
+					live = size
+				}
+				liveByFile[id] = live
+				plan.BytesLive += live
+				plan.BytesStale += size - live
 			}
 		}
 	}

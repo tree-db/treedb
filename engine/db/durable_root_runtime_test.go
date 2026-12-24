@@ -85,7 +85,17 @@ func TestLeafGenerationPackPublishSkipsFallbackCandidateScanAndAllowsGC(t *testi
 	if len(plan.CandidateGenerationIDs) == 0 {
 		t.Fatalf("expected at least one sealed candidate generation, got plan=%+v", plan)
 	}
-	targetGenID := plan.CandidateGenerationIDs[0]
+	targetGen := plan.Candidates[0]
+	targetGenID := targetGen.GenerationID
+	targetFileIDs := make(map[uint32]struct{}, len(targetGen.FileIDs))
+	for _, rawID := range targetGen.FileIDs {
+		if rawID != 0 {
+			targetFileIDs[page.ValueLogFileID(rawID)] = struct{}{}
+		}
+	}
+	if len(targetFileIDs) == 0 {
+		t.Fatalf("target generation %d has no file IDs: %+v", targetGenID, targetGen)
+	}
 
 	var scanCalls atomic.Int64
 	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
@@ -107,18 +117,189 @@ func TestLeafGenerationPackPublishSkipsFallbackCandidateScanAndAllowsGC(t *testi
 	if got := scanCalls.Load(); got != 0 {
 		t.Fatalf("LeafGenerationPack triggered %d fallback maintenanceReachabilityScan(s) under valueLogPublicationMu; want 0", got)
 	}
-	// Ensure subsequent Checkpoint + LeafGenerationGC reclaims the evacuated
-	// source generation cleanly (proving the new durable root slot did not
-	// retain a pin on the evacuated raw source file).
+	// Immediately after packing (before Checkpoint advances slots), verify the
+	// newly selected durable slot dropped the evacuated source file IDs.
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	if selectedSlot == nil {
+		t.Fatal("expected non-nil durable root slot resources after pack")
+	}
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) {
+			fid := uint32(desc.Generation)
+			if _, stillPinned := targetFileIDs[fid]; stillPinned {
+				_ = diag.CloseWithError()
+				t.Fatalf("newly selected durable slot still pins evacuated target file %d (kind=%v)", fid, desc.Kind)
+			}
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+
+	// Ensure subsequent Checkpoint + LeafGenerationGC actually retires or deletes targetGenID.
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(post-pack): %v", err)
 	}
-	gcStats, err := db.LeafGenerationGC(t.Context(), LeafGenerationGCOptions{})
-	if err != nil {
+	if _, err := db.LeafGenerationGC(t.Context(), LeafGenerationGCOptions{}); err != nil {
 		t.Fatalf("LeafGenerationGC: %v", err)
 	}
-	if gcStats.GenerationsDeleted == 0 && gcStats.GenerationsRetiring == 0 {
-		t.Fatalf("expected evacuated source generation %d to be deleted or retiring, got gcStats=%+v", targetGenID, gcStats)
+	postPlan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("post-GC LeafGenerationPlan: %v", err)
+	}
+	for _, g := range postPlan.Generations {
+		if g.GenerationID == targetGenID && g.State != leafGenerationStateRetiring && g.State != leafGenerationStateDeleted {
+			t.Fatalf("target generation %d still in state=%q after Checkpoint+LeafGenerationGC", targetGenID, g.State)
+		}
+	}
+}
+
+type rotatingNoCreatedInventoryLeafLog struct {
+	*rewriteWriter
+	rotateAfterFirstAppend bool
+	appends                int
+	appendedFileIDs        []uint32
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) CreatedSegments() ([]LeafPageLogSegment, error) {
+	// Simulate CommandWAL-style leaf appender that clears created-segment
+	// records once registered, leaving only CurrentSegments().
+	return nil, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	ptr, err := l.rewriteWriter.AppendLeafPage(leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	l.appendedFileIDs = append(l.appendedFileIDs, ptr.ValueLogFileID())
+	l.appends++
+	if l.rotateAfterFirstAppend && l.appends == 1 {
+		if rErr := l.rewriteWriter.rotateLeaf(); rErr != nil {
+			return page.LeafLogPtr{}, rErr
+		}
+	}
+	return ptr, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPages(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	ptrs := make([]page.LeafLogPtr, len(leafPages))
+	for i, lp := range leafPages {
+		ptr, err := l.AppendLeafPage(lp)
+		if err != nil {
+			return nil, err
+		}
+		ptrs[i] = ptr
+	}
+	return ptrs, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPageNoDict(leafPage []byte) (page.LeafLogPtr, error) {
+	return l.AppendLeafPage(leafPage)
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPagesNoDict(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	return l.AppendLeafPages(leafPages)
+}
+
+func TestLeafGenerationPackPublishCapturesRotatedLateAppendLeafSegments(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Create enough collection roots with long descriptor keys so SYSTEM spans
+	// multiple outer leaves and descriptor publication writes >= 2 outer leaves.
+	padName := bytes.Repeat([]byte("n"), 220)
+	sysOps := make([]SystemKVOp, 0, 24)
+	for c := 0; c < 24; c++ {
+		colRoot, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(32, nil)...).NewIterator(nil, nil))
+		if err != nil {
+			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
+		}
+		sysOps = append(sysOps, SystemKVOp{
+			Key:   []byte(fmt.Sprintf("%scol_%02d_%s", collectionRootDescriptorPrefix, c, padName)),
+			Value: encodeMaintenanceRootID(colRoot),
+		})
+	}
+	if err := db.ApplySystemOps(sysOps, true); err != nil {
+		t.Fatalf("register collection roots: %v", err)
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "after-seal", 64, 'x')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	// Swap in a rotating leaf log that clears CreatedSegments() and rotates
+	// immediately after the first late SYSTEM descriptor append.
+	rotLog := &rotatingNoCreatedInventoryLeafLog{
+		rewriteWriter:          leafLog,
+		rotateAfterFirstAppend: true,
+	}
+	db.SetLeafPageLog(rotLog)
+
+	var scanCalls atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scanCalls.Add(1)
+	})
+	defer restore()
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 fallback scans, got %d", got)
+	}
+	if len(rotLog.appendedFileIDs) < 2 {
+		t.Fatalf("expected >= 2 late-appended leaf writes to exercise rotation, got %v", rotLog.appendedFileIDs)
+	}
+	distinct := make(map[uint32]struct{})
+	for _, fid := range rotLog.appendedFileIDs {
+		distinct[fid] = struct{}{}
+	}
+	if len(distinct) < 2 {
+		t.Fatalf("expected late appends across >= 2 distinct rotated segments, got %v", rotLog.appendedFileIDs)
+	}
+
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	present := make(map[uint32]struct{})
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) {
+			present[uint32(desc.Generation)] = struct{}{}
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+	for fid := range distinct {
+		if _, ok := present[fid]; !ok {
+			t.Fatalf("late-appended rotated leaf segment %d missing from durable slot closure (present=%v)", fid, present)
+		}
 	}
 }
 

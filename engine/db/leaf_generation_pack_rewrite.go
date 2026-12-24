@@ -267,10 +267,13 @@ type leafRefRewriteCtx struct {
 	internalRemapInlineLen     int
 	rewrittenCommittedChildren map[uint64][]uint64 // committed oldID -> immediate committed child oldIDs rewritten
 
-	fencedRebase                bool
-	fencedLeafAppender          LeafPageLog
-	fencedRebaseLeavesRemaining int
-	fencedLeafAppended          bool
+	fencedRebase                 bool
+	fencedLeafAppender           LeafPageLog
+	fencedRebaseLeavesRemaining  int
+	fencedLeafAppended           bool
+	fencedLeafFileIDs            map[uint32]struct{}
+	fencedLeafEvidenceIncomplete bool
+	systemAppendLeafLog          *recordingLeafPageLog
 
 	retired           []uint64
 	copied            int
@@ -1557,6 +1560,14 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 			c.copiedBytes += int64(len(pages[i]))
 			c.fencedRebaseLeavesRemaining--
 			c.fencedLeafAppended = true
+			if fid := newPtr.ValueLogFileID(); fid != 0 {
+				if c.fencedLeafFileIDs == nil {
+					c.fencedLeafFileIDs = make(map[uint32]struct{}, 4)
+				}
+				c.fencedLeafFileIDs[fid] = struct{}{}
+			} else {
+				c.fencedLeafEvidenceIncomplete = true
+			}
 		}
 		return refs, nil
 	}
@@ -2579,6 +2590,61 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 	}
 }
 
+type recordingLeafPageLog struct {
+	base       zipper.LeafPageLog
+	fileIDs    map[uint32]struct{}
+	incomplete bool
+}
+
+func (l *recordingLeafPageLog) record(ptr page.LeafLogPtr) {
+	if fid := ptr.ValueLogFileID(); fid != 0 {
+		if l.fileIDs == nil {
+			l.fileIDs = make(map[uint32]struct{}, 4)
+		}
+		l.fileIDs[fid] = struct{}{}
+	} else {
+		l.incomplete = true
+	}
+}
+
+func (l *recordingLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	if l == nil || l.base == nil {
+		return page.LeafLogPtr{}, errors.New("leaf page log unavailable")
+	}
+	ptr, err := l.base.AppendLeafPage(leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	l.record(ptr)
+	return ptr, nil
+}
+
+func (l *recordingLeafPageLog) AppendLeafPages(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	if l == nil || l.base == nil {
+		return nil, errors.New("leaf page log unavailable")
+	}
+	if batch, ok := l.base.(zipper.LeafPageBatchLog); ok {
+		ptrs, err := batch.AppendLeafPages(leafPages)
+		if err != nil {
+			return nil, err
+		}
+		for _, ptr := range ptrs {
+			l.record(ptr)
+		}
+		return ptrs, nil
+	}
+	ptrs := make([]page.LeafLogPtr, len(leafPages))
+	for i, lp := range leafPages {
+		ptr, err := l.base.AppendLeafPage(lp)
+		if err != nil {
+			return nil, err
+		}
+		l.record(ptr)
+		ptrs[i] = ptr
+	}
+	return ptrs, nil
+}
+
 // Both pack phases rewrite collection descriptors in SYSTEM. The collection
 // leaves being relocated can use a different placement policy.
 func (c *leafRefRewriteCtx) initSystemZipper(base *zipper.Zipper, reader zipper.LeafPageReader, log zipper.LeafPageLog) {
@@ -2596,6 +2662,11 @@ func (c *leafRefRewriteCtx) initSystemZipper(base *zipper.Zipper, reader zipper.
 		// rewriteWriter must stay non-dictionary-encoded (dictID=0) even when
 		// publishCtx.writer is nil and db.leafPageLog is a compact rewriteWriter.
 		log = wrapNoDictLeafPageLog(log)
+		if c.writer == nil {
+			recorder := &recordingLeafPageLog{base: log}
+			c.systemAppendLeafLog = recorder
+			log = recorder
+		}
 	}
 	z.SetLeafPageLog(log)
 	z.SetLeafPageReader(reader)
@@ -3949,6 +4020,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 
 	collectionPublishStarted := time.Now()
+	var collectionPublishLeafLog *recordingLeafPageLog
 	if len(publishCollectionReplacements) > 0 {
 		if db.leafPageLog == nil {
 			return cleanupAndUnlock(errors.New("vlog-rewrite: collection root publication requires leaf page log"))
@@ -3961,6 +4033,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			alloc:      publishAlloc,
 		}
 		publishCtx.initSystemZipper(idx.zipper, db.valueLogManager, db.leafPageLog)
+		collectionPublishLeafLog = publishCtx.systemAppendLeafLog
 		var changed bool
 		publishedSysRoot, changed, err = publishCtx.applySystemRootCollectionRootReplacements(publishedSysRoot, publishCollectionReplacements)
 		if err != nil {
@@ -4041,11 +4114,24 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// page IDs even if the finalizer later returns an accepted error.
 	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
 	var packDelta *valueLogRefDelta
-	if db.indexOuterLeavesInValueLog {
+	lateAppendIncomplete := leafCtx.fencedLeafEvidenceIncomplete ||
+		(collectionPublishLeafLog != nil && collectionPublishLeafLog.incomplete)
+	if db.indexOuterLeavesInValueLog && !lateAppendIncomplete {
 		packDelta = newValueLogRefDelta()
 		if err := db.prepareRewriteOuterLeafDependencyReuse(packDelta, true); err != nil {
 			releaseValueLogRefDelta(packDelta)
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: prepare outer-leaf dependency reuse: %w", err))
+		}
+		lateAppended := make(map[uint32]struct{}, len(leafCtx.fencedLeafFileIDs))
+		for id := range leafCtx.fencedLeafFileIDs {
+			packDelta.addPositive(id, 1)
+			lateAppended[id] = struct{}{}
+		}
+		if collectionPublishLeafLog != nil {
+			for id := range collectionPublishLeafLog.fileIDs {
+				packDelta.addPositive(id, 1)
+				lateAppended[id] = struct{}{}
+			}
 		}
 		// When the pack ran without a copy-byte budget or chunk filter, every
 		// live outer-leaf pointer to the source generations across user,
@@ -4054,10 +4140,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		// LeafGenerationGC can reclaim them immediately without a full scan.
 		if leafCtx.maxCopiedBytes == 0 && len(sourceChunks) == 0 {
 			if hasSingleSourceID {
-				packDelta.addEvacuatedOuterLeaf(singleSourceID)
+				if _, appended := lateAppended[singleSourceID]; !appended {
+					packDelta.addEvacuatedOuterLeaf(singleSourceID)
+				}
 			} else {
 				for id := range sourceIDs {
-					packDelta.addEvacuatedOuterLeaf(id)
+					if _, appended := lateAppended[id]; !appended {
+						packDelta.addEvacuatedOuterLeaf(id)
+					}
 				}
 			}
 		}

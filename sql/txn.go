@@ -4644,6 +4644,7 @@ func canElideExactPKFilter(
 	sel *SelectStmt,
 	plan query.QueryPlan,
 	col *collections.Collection,
+	mgr *collections.CollectionManager,
 	schema *collections.RowSchema,
 	hasPointID bool,
 	hasPointIDs bool,
@@ -4657,7 +4658,7 @@ func canElideExactPKFilter(
 	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
 		return false
 	}
-	if col != nil && col.RLSPolicy().Enabled {
+	if (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(sel.From.Name).Enabled) {
 		return false
 	}
 	if sel.Where == nil || plan.Filter == nil {
@@ -4671,7 +4672,11 @@ func canElideExactPKFilter(
 		if field.Path == "_id" {
 			return true
 		}
-		return hasPK && field.Path == pkCol.Name
+		// Fail closed for RowColFloat64 PKs: encodePKQueryValueForSeek's
+		// int64(float64(v)) round-trip check saturates +2^63 to math.MaxInt64
+		// (and 2^64 to math.MaxUint64) on ARM64, so compiledFilter must still
+		// verify exact cross-numeric equality.
+		return hasPK && pkCol.Type != collections.RowColFloat64 && field.Path == pkCol.Name
 	}
 	if hasPointID {
 		if plan.Filter.Kind != query.ExprBinary || plan.Filter.BinOp != query.OpEq || plan.Filter.MatchArrayElem || plan.Filter.MongoTypeBracket {
@@ -4868,7 +4873,7 @@ func executeSelectInTx(
 
 	var compiledFilter *query.CompiledExpr
 	if plan.Filter != nil {
-		if canElideExactPKFilter(sel, plan, col, sc.meta.Options.RowSchema, hasPointID, hasPointIDs) {
+		if canElideExactPKFilter(sel, plan, col, mgr, sc.meta.Options.RowSchema, hasPointID, hasPointIDs) {
 			txPKFilterElidedHits.Add(1)
 		} else {
 			compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)

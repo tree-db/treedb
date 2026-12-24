@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -501,7 +502,7 @@ func TestSelectInTxPKInCorrectnessMatrix(t *testing.T) {
 		exactPlan := query.QueryPlan{
 			Filter: query.In(query.Field("id"), query.Int64Value(1)),
 		}
-		if !canElideExactPKFilter(sel, exactPlan, col, schema, false, true) {
+		if !canElideExactPKFilter(sel, exactPlan, col, conn.mgr, schema, false, true) {
 			t.Fatalf("expected exact PK IN plan without RLS to be elidable")
 		}
 		injectedPlan := query.QueryPlan{
@@ -510,22 +511,22 @@ func TestSelectInTxPKInCorrectnessMatrix(t *testing.T) {
 				query.Eq(query.Field("tenant_id"), query.Lit(query.StringValue("t1"))),
 			),
 		}
-		if canElideExactPKFilter(sel, injectedPlan, col, schema, false, true) {
+		if canElideExactPKFilter(sel, injectedPlan, col, conn.mgr, schema, false, true) {
 			t.Fatalf("injected conjunct in plan.Filter MUST NOT elide")
 		}
 		groupedPlan := exactPlan
 		groupedPlan.GroupBy = &query.GroupBySpec{}
-		if canElideExactPKFilter(sel, groupedPlan, col, schema, false, true) {
+		if canElideExactPKFilter(sel, groupedPlan, col, conn.mgr, schema, false, true) {
 			t.Fatalf("grouped plan MUST NOT elide")
 		}
 		selWithJoin := *sel
 		selWithJoin.Join = &JoinClause{}
-		if canElideExactPKFilter(&selWithJoin, exactPlan, col, schema, false, true) {
+		if canElideExactPKFilter(&selWithJoin, exactPlan, col, conn.mgr, schema, false, true) {
 			t.Fatalf("joined select MUST NOT elide")
 		}
 		selWithUnnest := *sel
 		selWithUnnest.Unnest = &UnnestClause{}
-		if canElideExactPKFilter(&selWithUnnest, exactPlan, col, schema, false, true) {
+		if canElideExactPKFilter(&selWithUnnest, exactPlan, col, conn.mgr, schema, false, true) {
 			t.Fatalf("unnest select MUST NOT elide")
 		}
 		if _, err := conn.mgr.CreateCollection(&collections.CollectionMeta{
@@ -539,9 +540,80 @@ func TestSelectInTxPKInCorrectnessMatrix(t *testing.T) {
 			t.Fatalf("OpenCollection rls_guard_test: %v", err)
 		}
 		rlsCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "grp"})
-		if canElideExactPKFilter(sel, exactPlan, rlsCol, schema, false, true) {
+		rlsSel := *sel
+		rlsSel.From = TableRef{Name: "rls_guard_test"}
+		if canElideExactPKFilter(&rlsSel, exactPlan, rlsCol, conn.mgr, schema, false, true) {
 			t.Fatalf("RLS-enabled collection MUST NOT elide")
 		}
+		if canElideExactPKFilter(&rlsSel, exactPlan, nil, conn.mgr, schema, false, true) {
+			t.Fatalf("RLS-enabled collection with nil col handle MUST NOT elide via mgr fallback")
+		}
+	}
+}
+
+func TestSelectInTxPKInFloat64PKFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _ := openBatchStagingTestDB(t)
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE float_pk (id DOUBLE PRECISION PRIMARY KEY, val INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE float_pk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO float_pk (id, val) VALUES ($1, $2), ($3, $4)`, float64(uint64(1)<<63), int64(42), 1.5, int64(7)); err != nil {
+		t.Fatalf("INSERT float_pk: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Querying a DOUBLE PRECISION PRIMARY KEY row storing 2^63 (9223372036854775808.0)
+	// with int64(math.MaxInt64) MUST return 0 rows and MUST fail closed (0 elisions),
+	// even on ARM64 where int64(float64(math.MaxInt64)) saturates back to math.MaxInt64.
+	beforeElide := txPKFilterElidedHits.Load()
+	for _, q := range []string{
+		`SELECT val FROM float_pk WHERE id = $1`,
+		`SELECT val FROM float_pk WHERE id IN ($1)`,
+	} {
+		rs, err := tx.QueryContext(ctx, q, int64(math.MaxInt64))
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		rows := 0
+		for rs.Next() {
+			rows++
+		}
+		if err := rs.Err(); err != nil {
+			_ = rs.Close()
+			t.Fatalf("%s rs.Err: %v", q, err)
+		}
+		_ = rs.Close()
+		if rows != 0 {
+			t.Fatalf("%s with math.MaxInt64 returned %d rows, want 0", q, rows)
+		}
+	}
+
+	// Exact float lookup still returns the expected row while failing closed on elision.
+	for _, q := range []string{
+		`SELECT val FROM float_pk WHERE id = $1`,
+		`SELECT val FROM float_pk WHERE id IN ($1)`,
+	} {
+		var val int64
+		if err := tx.QueryRowContext(ctx, q, 1.5).Scan(&val); err != nil {
+			t.Fatalf("%s (1.5): %v", q, err)
+		}
+		if val != 7 {
+			t.Fatalf("%s (1.5) got val=%d, want 7", q, val)
+		}
+	}
+
+	if delta := txPKFilterElidedHits.Load() - beforeElide; delta != 0 {
+		t.Fatalf("RowColFloat64 PK queries elided %d times, want 0", delta)
 	}
 }
 

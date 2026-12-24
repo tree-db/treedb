@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
@@ -32,6 +33,11 @@ type Config struct {
 
 	// DefaultFormat sets the default DocumentFormat for auto-created document collections.
 	DefaultFormat collections.DocumentFormat
+
+	// DefaultCompressionProfile sets the default CompressionBalanceProfile for
+	// CREATE TABLE statements that omit an explicit compression_profile or
+	// compression_goal option.
+	DefaultCompressionProfile treedb.CompressionBalanceProfile
 
 	// MaxFrameBytes bounds incoming PG wire message lengths (defaults to 64 MiB).
 	MaxFrameBytes int
@@ -94,9 +100,12 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
-		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+3)
+		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+4)
 		if cfg.DefaultFormat != "" {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
+		}
+		if cfg.DefaultCompressionProfile != treedb.CompressionBalanceAuto {
+			opts = append(opts, tdbsql.WithDefaultCompressionProfile(cfg.DefaultCompressionProfile))
 		}
 		opts = append(opts, cfg.SQLOptions...)
 		// Apply server-level COPY FROM security guardrails last so cfg.SQLOptions
@@ -3674,6 +3683,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, firstKeywordUpper(rawSQL), false
 	case "REFRESH":
 		return false, "REFRESH MATERIALIZED VIEW", false
+	case "COMPACT":
+		return false, "COMPACT", false
 	default:
 		return false, "OK", false
 	}

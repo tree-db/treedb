@@ -403,6 +403,8 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txStagedCreateRefs = nil
 		c.txStagedSerial = nil
 		c.txTypeBindings = nil
+		c.txCompressionProfilesTx = nil
+		c.txCompressionProfiles = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
@@ -622,6 +624,8 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txStagedCreateRefs:      cloneStringSet(c.txStagedCreateRefs),
 			txStagedSerial:          cloneStagedSerialMap(c.txStagedSerial),
 			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
+			txCompressionProfilesTx: c.txCompressionProfilesTx,
+			txCompressionProfiles:   cloneCompressionProfiles(c.txCompressionProfiles),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
 			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
@@ -671,6 +675,8 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.txStagedCreateRefs = restoredRefs
 				c.txStagedSerial = cloneStagedSerialMap(c.savepoints[i].txStagedSerial)
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
+				c.txCompressionProfilesTx = c.savepoints[i].txCompressionProfilesTx
+				c.txCompressionProfiles = cloneCompressionProfiles(c.savepoints[i].txCompressionProfiles)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
 				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
 				if c.savepoints[i].txDeferredFKChecksLen <= len(c.txDeferredFKChecks) {
@@ -4034,7 +4040,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
 		}
-		return execShowCreateTableInTx(ctx, c.connector.mgr, c.activeTx, s.Table)
+		return execShowCreateTableInTxWithDefault(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {

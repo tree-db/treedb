@@ -6985,7 +6985,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prepCfg := state.cfg.copy()
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
-			allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfile(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile)
+			allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfileExplicit(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile, opts.OverrideBalanceProfile)
 			// Dynamically scale inner column-fill workers as sibling bucket
 			// workers finish, eliminating single-core tail stragglers.
 			colWorkers := maxProcs

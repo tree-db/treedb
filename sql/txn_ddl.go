@@ -452,7 +452,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		}
 	}
 
-	meta, engine, err := buildCreateTableMetaWithTxAndCatalog(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
+	meta, engine, compProfile, hasComp, err := buildCreateTableMetaWithProfile(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +494,24 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		c.txTempTables[stmt.Name] = true
 	} else {
 		delete(c.txTempTables, stmt.Name)
+	}
+	if c.txCompressionProfilesTx != c.activeTx {
+		c.txCompressionProfilesTx = c.activeTx
+		c.txCompressionProfiles = nil
+	}
+	if hasComp {
+		metaHasProfile := (meta.Options.ColumnStore != nil && meta.Options.ColumnStore.BalanceProfile == compProfile) ||
+			(meta.Options.ColumnSidecars != nil && meta.Options.ColumnSidecars.BalanceProfile == compProfile)
+		if !metaHasProfile && compProfile != collections.CompressionBalanceAuto {
+			if c.txCompressionProfiles == nil {
+				c.txCompressionProfiles = make(map[string]collections.CompressionBalanceProfile)
+			}
+			c.txCompressionProfiles[stmt.Name] = compProfile
+		} else {
+			delete(c.txCompressionProfiles, stmt.Name)
+		}
+	} else if c.txCompressionProfiles != nil {
+		delete(c.txCompressionProfiles, stmt.Name)
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -597,6 +615,9 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 		_ = c.activeTx.StageDropCollection(stmt.Name)
 		delete(c.txTempTables, stmt.Name)
 		delete(c.txStagedSerial, stmt.Name)
+		if c.txCompressionProfilesTx == c.activeTx {
+			delete(c.txCompressionProfiles, stmt.Name)
+		}
 		return nil, err
 	}
 	return driver.RowsAffected(n), nil
@@ -639,6 +660,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
 	delete(c.txStagedSerial, stmt.Name)
+	if c.txCompressionProfilesTx == c.activeTx && c.txCompressionProfiles != nil {
+		delete(c.txCompressionProfiles, stmt.Name)
+	}
 	if !c.savepointsRetainStagedCreate(stmt.Name) {
 		c.untrackStagedCreate(stmt.Name)
 	}
@@ -1100,6 +1124,12 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	if isPartitionAlterStmt(stmt) {
 		return nil, fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
+	if isCompressionOptionsOnlyAlter(stmt) {
+		if _, err := validateAlterCompressionOptions(stmt.Actions); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: ALTER TABLE SET/RESET (compression_profile) is not supported inside a transaction", ErrTransactionsUnsupported)
 	}
 	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
 		return nil, err
@@ -1645,6 +1675,12 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedCreateRefs := c.detachTxStagedCreateRefs(tx)
 	stagedSerial := c.txStagedSerial
 	typeBindings := c.txTypeBindings
+	var compressionProfiles map[string]collections.CompressionBalanceProfile
+	if c.txCompressionProfilesTx == tx {
+		compressionProfiles = c.txCompressionProfiles
+	}
+	c.txCompressionProfilesTx = nil
+	c.txCompressionProfiles = nil
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	sessionUndo := c.detachTxLocalSessionUndo()
@@ -1675,7 +1711,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, stagedTemplateJSON)
+	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, compressionProfiles, stagedTemplateJSON)
 	c.applySessionUndoSlice(sessionUndo, err == nil)
 	return err
 }
@@ -1688,6 +1724,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	stagedCreateRefs map[string]struct{},
 	stagedSerial map[string]map[string]int64,
 	typeBindings map[string]map[string]string,
+	compressionProfiles map[string]collections.CompressionBalanceProfile,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) error {
 	mgr := c.connector.mgr
@@ -2256,6 +2293,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if dropped {
 			resetTableSerialSequences(mgr, st.Name)
 			_ = deleteTableColumnUserTypes(ctx, mgr, st.Name)
+			_ = deleteTableCompressionProfile(ctx, mgr, st.Name)
 			tempTableOwnerMu.Lock()
 			delete(tempTableOwners, makeTableLockKey(mgr, st.Name))
 			tempTableOwnerMu.Unlock()
@@ -2279,9 +2317,38 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, st.Meta.Options.RowSchema); err != nil {
 			return err
 		}
+		if st.StagedCreated {
+			recorded := false
+			if prof, ok := compressionProfiles[st.Name]; ok && prof != collections.CompressionBalanceAuto {
+				metaHasProfile := (st.Meta.Options.ColumnStore != nil && st.Meta.Options.ColumnStore.BalanceProfile == prof) ||
+					(st.Meta.Options.ColumnSidecars != nil && st.Meta.Options.ColumnSidecars.BalanceProfile == prof)
+				if !metaHasProfile {
+					if err := recordTableCompressionProfile(ctx, mgr, st.Name, prof); err != nil {
+						return err
+					}
+					recorded = true
+				}
+			}
+			if !recorded && st.ExistedInSnap {
+				if err := deleteTableCompressionProfile(ctx, mgr, st.Name); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
 	return nil
+}
+
+func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfile) map[string]collections.CompressionBalanceProfile {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]collections.CompressionBalanceProfile, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // stageAndSwapTxTable stages the final schema + RYOW rows of table into a

@@ -509,6 +509,13 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 			eff.HasEngine = true
 		}
 	}
+	if !hasExplicitCompressionOption(eff.Options) {
+		if parentProfile := lookupEffectiveTableCompressionProfile(mgr, parentMeta); parentProfile != collections.CompressionBalanceAuto {
+			opts := append([]DDLOption(nil), eff.Options...)
+			opts = append(opts, DDLOption{Key: "compression_profile", Value: parentProfile.String()})
+			eff.Options = opts
+		}
+	}
 	if len(parentMeta.Options.RowSchema.CheckConstraints) > 0 {
 		checks := make([]CheckConstraintDef, len(parentMeta.Options.RowSchema.CheckConstraints))
 		for i, rc := range parentMeta.Options.RowSchema.CheckConstraints {

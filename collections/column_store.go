@@ -710,7 +710,7 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		return nil, err
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
-	effectiveOff := out.BalanceProfile == CompressionBalanceOff || out.CompressionGoal == CompressionGoalOff
+	effectiveOff := out.CompressionGoal == CompressionGoalOff
 	if effectiveOff {
 		if typedColumnCompressionDefault || out.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
 			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
@@ -1832,10 +1832,10 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 		writeHashString(&d, "compression_goal")
 		writeHashUint64(&d, uint64(cfg.CompressionGoal))
 	}
-	if cfg.BalanceProfile != CompressionBalanceAuto {
-		writeHashString(&d, "balance_profile")
-		writeHashUint64(&d, uint64(cfg.BalanceProfile))
-	}
+	// BalanceProfile is a mutable runtime compression policy hint (updated via
+	// SetBalanceProfile / ALTER TABLE SET|RESET compression_profile) and is
+	// intentionally excluded from SchemaHash so existing TCIM parts and vector
+	// graph base identities remain readable across profile changes.
 	if cfg.AutoCodecProfile != "" {
 		writeHashString(&d, cfg.AutoCodecProfile)
 	}

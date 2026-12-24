@@ -183,7 +183,13 @@ func preparedInsertSchemaMeta(meta CollectionMeta) CollectionMeta {
 		cfg.RecoveryAuthoritativeManifest = nil
 		cfg.RecoveryAuthoritativeAppliedCommandLSN = 0
 		cfg.PhysicalMutationParts = 0
+		cfg.BalanceProfile = CompressionBalanceAuto
 		meta.Options.ColumnStore = &cfg
+	}
+	if meta.Options.ColumnSidecars != nil {
+		cfg := *meta.Options.ColumnSidecars
+		cfg.BalanceProfile = CompressionBalanceAuto
+		meta.Options.ColumnSidecars = &cfg
 	}
 	return copyCollectionMeta(meta)
 }

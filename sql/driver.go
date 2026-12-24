@@ -30,12 +30,13 @@ func init() {
 type Option func(*connectorConfig)
 
 type connectorConfig struct {
-	queryOpts         query.QueryOptions
-	dmlChunkSize      int
-	defaultFormat     collections.DocumentFormat
-	parseCache        *ParseCache
-	allowCopyFromFile bool
-	copyFromRoots     []string
+	queryOpts                 query.QueryOptions
+	dmlChunkSize              int
+	defaultFormat             collections.DocumentFormat
+	defaultCompressionProfile collections.CompressionBalanceProfile
+	parseCache                *ParseCache
+	allowCopyFromFile         bool
+	copyFromRoots             []string
 }
 
 // WithMaxMemoryBytes sets the per-query memory budget (defaults to 64 MiB).
@@ -67,6 +68,14 @@ func WithDMLChunkSize(n int) Option {
 // a collection on INSERT via DSN or configured Connector.
 func WithDefaultFormat(f collections.DocumentFormat) Option {
 	return func(c *connectorConfig) { c.defaultFormat = f }
+}
+
+// WithDefaultCompressionProfile sets the default CompressionBalanceProfile
+// applied to CREATE TABLE statements that omit an explicit compression_profile
+// or compression_goal option (and do not inherit one via PARTITION OF or
+// LIKE ... INCLUDING STORAGE/ALL).
+func WithDefaultCompressionProfile(p collections.CompressionBalanceProfile) Option {
+	return func(c *connectorConfig) { c.defaultCompressionProfile = p }
 }
 
 // WithParseCache overrides the default 256-entry LRU parsed-AST cache.
@@ -649,7 +658,7 @@ func (d *treedbDriver) Open(dsn string) (driver.Conn, error) {
 // OpenConnector implements driver.DriverContext so database/sql calls
 // Connector.Close() when sql.DB.Close() is invoked.
 func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
-	dir, format, durability, err := parseDSN(dsn)
+	dir, format, durability, compProfile, err := parseDSNWithCompression(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +670,9 @@ func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
 		opts := treedb.OptionsFor(treedb.ProfileFast, dir)
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
+		if compProfile != treedb.CompressionBalanceAuto {
+			opts.ValueLog.BalanceProfile = compProfile
+		}
 		backend, cleanup, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, err
@@ -671,6 +683,9 @@ func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
 		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
+		if compProfile != treedb.CompressionBalanceAuto {
+			opts.ValueLog.BalanceProfile = compProfile
+		}
 		owner, oerr := treedb.Open(opts)
 		if oerr != nil {
 			return nil, oerr
@@ -688,19 +703,69 @@ func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
 		owned:   true,
 		cleanup: cleanup,
 		cfg: connectorConfig{
-			dmlChunkSize:  defaultDMLChunkSize,
-			defaultFormat: format,
-			parseCache:    defaultParseCache,
+			dmlChunkSize:              defaultDMLChunkSize,
+			defaultFormat:             format,
+			defaultCompressionProfile: compProfile,
+			parseCache:                defaultParseCache,
 		},
 	}, nil
 }
 
+func parseDSNQueryParams(rawQuery string) (collections.DocumentFormat, string, collections.CompressionBalanceProfile, error) {
+	format := collections.DocumentFormatJSON
+	compProfile := collections.CompressionBalanceAuto
+	q, qerr := url.ParseQuery(rawQuery)
+	if qerr != nil {
+		return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: invalid DSN query: %w", qerr)
+	}
+	if f := q.Get("format"); f != "" {
+		switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
+		case collections.DocumentFormatJSON:
+			format = collections.DocumentFormatJSON
+		case collections.DocumentFormatTemplateV1:
+			format = collections.DocumentFormatTemplateV1
+		case collections.DocumentFormatBSON:
+			format = collections.DocumentFormatBSON
+		default:
+			return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
+		}
+	}
+	durability := strings.ToLower(strings.TrimSpace(q.Get("durability")))
+	var hasProfile bool
+	var prevKey string
+	for _, key := range []string{"compression_profile", "compression_goal"} {
+		vals, ok := q[key]
+		if !ok {
+			continue
+		}
+		for _, raw := range vals {
+			parsed, err := treedb.ParseCompressionBalanceProfile(raw)
+			if err != nil {
+				return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: invalid DSN %s %q: %w", key, raw, err)
+			}
+			if hasProfile && parsed != compProfile {
+				return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: conflicting DSN %s (%s) and %s (%s)", prevKey, compProfile, key, parsed)
+			}
+			compProfile = parsed
+			hasProfile = true
+			prevKey = key
+		}
+	}
+	return format, durability, compProfile, nil
+}
+
 func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durability string, err error) {
+	dir, format, durability, _, err = parseDSNWithCompression(dsn)
+	return dir, format, durability, err
+}
+
+func parseDSNWithCompression(dsn string) (dir string, format collections.DocumentFormat, durability string, compProfile collections.CompressionBalanceProfile, err error) {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
-		return "", "", "", fmt.Errorf("treedb/sql: empty DSN")
+		return "", "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: empty DSN")
 	}
 	format = collections.DocumentFormatJSON
+	compProfile = collections.CompressionBalanceAuto
 	if strings.HasPrefix(dsn, "file://") {
 		rest := strings.TrimPrefix(dsn, "file://")
 		var rawQuery string
@@ -715,7 +780,7 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 		} else {
 			u, uerr := url.Parse(dsn)
 			if uerr != nil {
-				return "", "", "", fmt.Errorf("treedb/sql: invalid DSN %q: %w", dsn, uerr)
+				return "", "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: invalid DSN %q: %w", dsn, uerr)
 			}
 			dir = u.Host + u.Path
 			if u.Host == "" && len(dir) >= 3 && dir[0] == '/' && isASCIIAlpha(dir[1]) && dir[2] == ':' {
@@ -725,52 +790,26 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 			}
 			rawQuery = u.RawQuery
 		}
-		q, qerr := url.ParseQuery(rawQuery)
-		if qerr != nil {
-			return "", "", "", fmt.Errorf("treedb/sql: invalid DSN query: %w", qerr)
+		format, durability, compProfile, err = parseDSNQueryParams(rawQuery)
+		if err != nil {
+			return "", "", "", collections.CompressionBalanceAuto, err
 		}
-		if f := q.Get("format"); f != "" {
-			switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
-			case collections.DocumentFormatJSON:
-				format = collections.DocumentFormatJSON
-			case collections.DocumentFormatTemplateV1:
-				format = collections.DocumentFormatTemplateV1
-			case collections.DocumentFormatBSON:
-				format = collections.DocumentFormatBSON
-			default:
-				return "", "", "", fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
-			}
-		}
-		durability = strings.ToLower(strings.TrimSpace(q.Get("durability")))
 	} else {
 		// Bare directory path (optionally with ?query).
 		if qIdx := strings.IndexByte(dsn, '?'); qIdx >= 0 {
 			dir = dsn[:qIdx]
-			q, qerr := url.ParseQuery(dsn[qIdx+1:])
-			if qerr != nil {
-				return "", "", "", fmt.Errorf("treedb/sql: invalid DSN query: %w", qerr)
+			format, durability, compProfile, err = parseDSNQueryParams(dsn[qIdx+1:])
+			if err != nil {
+				return "", "", "", collections.CompressionBalanceAuto, err
 			}
-			if f := q.Get("format"); f != "" {
-				switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
-				case collections.DocumentFormatJSON:
-					format = collections.DocumentFormatJSON
-				case collections.DocumentFormatTemplateV1:
-					format = collections.DocumentFormatTemplateV1
-				case collections.DocumentFormatBSON:
-					format = collections.DocumentFormatBSON
-				default:
-					return "", "", "", fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
-				}
-			}
-			durability = strings.ToLower(strings.TrimSpace(q.Get("durability")))
 		} else {
 			dir = dsn
 		}
 	}
 	if dir == "" {
-		return "", "", "", fmt.Errorf("treedb/sql: DSN missing directory path")
+		return "", "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: DSN missing directory path")
 	}
-	return dir, format, durability, nil
+	return dir, format, durability, compProfile, nil
 }
 
 func isRawWindowsDrivePath(p string) bool {
@@ -805,6 +844,8 @@ type sqlSavepoint struct {
 	txStagedCreateRefs      map[string]struct{}
 	txStagedSerial          map[string]map[string]int64
 	txTypeBindings          map[string]map[string]string
+	txCompressionProfilesTx *collections.Transaction
+	txCompressionProfiles   map[string]collections.CompressionBalanceProfile
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
@@ -829,6 +870,8 @@ type sqlConn struct {
 	txStagedCreateRefs        map[string]struct{}
 	txStagedSerial            map[string]map[string]int64
 	txTypeBindings            map[string]map[string]string
+	txCompressionProfilesTx   *collections.Transaction
+	txCompressionProfiles     map[string]collections.CompressionBalanceProfile
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool
 	txDeferredFKChecks        []deferredFKCheck
@@ -1549,7 +1592,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
 		}
-		return execShowCreateTable(ctx, c.connector.mgr, s.Table)
+		return execShowCreateTableWithDefault(ctx, c.connector.mgr, s.Table, c.connector.cfg.defaultCompressionProfile)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {
@@ -1959,22 +2002,31 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *CreateTableStmt:
+		createStmt := s
+		if defProf := c.connector.cfg.defaultCompressionProfile; defProf != collections.CompressionBalanceAuto &&
+			s.PartitionOf == nil && !hasLikeIncludeStorage(s) && !hasExplicitCompressionOption(s.Options) {
+			cp := *s
+			opts := append([]DDLOption(nil), s.Options...)
+			opts = append(opts, DDLOption{Key: "compression_profile", Value: defProf.String()})
+			cp.Options = opts
+			createStmt = &cp
+		}
 		var tempOwner uint64
-		if s.AsSelect != nil {
-			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx), &tempOwner)
+		if createStmt.AsSelect != nil {
+			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, createStmt, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx), &tempOwner)
 			if tempOwner != 0 {
-				c.trackTempTable(s.Name, tempOwner)
+				c.trackTempTable(createStmt.Name, tempOwner)
 			}
 			if err != nil {
 				return nil, err
 			}
 			return driver.RowsAffected(n), nil
 		}
-		if err := execCreateTable(ctx, c.connector.mgr, s, &tempOwner); err != nil {
+		if err := execCreateTable(ctx, c.connector.mgr, createStmt, &tempOwner); err != nil {
 			return nil, err
 		}
 		if tempOwner != 0 {
-			c.trackTempTable(s.Name, tempOwner)
+			c.trackTempTable(createStmt.Name, tempOwner)
 		}
 		return driver.RowsAffected(0), nil
 

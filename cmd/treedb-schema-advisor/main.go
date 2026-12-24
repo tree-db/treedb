@@ -12,6 +12,11 @@ import (
 	"treedb.dev/internal/schemaadvisor"
 )
 
+var (
+	compareSchemasFn = schemaadvisor.CompareSchemas
+	runLoadTestFn    = schemaadvisor.RunLoadTest
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -58,7 +63,38 @@ Usage:
 `)
 }
 
-func openManager(dbDir string, readOnly bool) (*collections.CollectionManager, func() error, error) {
+func parseCompressionProfileFlags(profileRaw, goalRaw string) (treedb.CompressionBalanceProfile, bool, error) {
+	pTrim := strings.TrimSpace(profileRaw)
+	gTrim := strings.TrimSpace(goalRaw)
+	if pTrim == "" && gTrim == "" {
+		return treedb.CompressionBalanceAuto, false, nil
+	}
+	var (
+		profile treedb.CompressionBalanceProfile
+		has     bool
+	)
+	if pTrim != "" {
+		p, err := treedb.ParseCompressionBalanceProfile(pTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-profile %q: %w", profileRaw, err)
+		}
+		profile = p
+		has = true
+	}
+	if gTrim != "" {
+		g, err := treedb.ParseCompressionBalanceProfile(gTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-goal %q: %w", goalRaw, err)
+		}
+		if has && g != profile {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("conflicting -compression-profile (%s) and -compression-goal (%s)", profile, g)
+		}
+		profile = g
+	}
+	return profile, true, nil
+}
+
+func openManager(dbDir string, readOnly bool, compProfile ...treedb.CompressionBalanceProfile) (*collections.CollectionManager, func() error, error) {
 	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
 	opts.ReadOnly = readOnly
 	opts.IndexOuterLeavesInValueLog = true
@@ -66,6 +102,9 @@ func openManager(dbDir string, readOnly bool) (*collections.CollectionManager, f
 	opts.BackgroundCheckpointIdleDuration = -1
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if len(compProfile) > 0 && compProfile[0] != treedb.CompressionBalanceAuto {
+		opts.ValueLog.BalanceProfile = compProfile[0]
+	}
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
@@ -105,11 +144,17 @@ func runInspect(args []string) error {
 	sample := fs.Int("sample", 1000, "Max documents sampled per collection for field profiling")
 	outSchema := fs.String("out-schema", "", "Optional path to write starter schema JSON")
 	format := fs.String("format", "md", "Output format: md or json")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
+	compProfile, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*dbDir) == "" {
 		return fmt.Errorf("--db is required")
 	}
-	mgr, cleanup, err := openManager(*dbDir, true)
+	mgr, cleanup, err := openManager(*dbDir, true, compProfile)
 	if err != nil {
 		return err
 	}
@@ -215,7 +260,13 @@ func runApply(args []string) error {
 	dropExtra := fs.Bool("drop-extra", false, "Drop live indexes not declared in schema")
 	dryRun := fs.Bool("dry-run", false, "Print reconciliation actions without mutating DB")
 	format := fs.String("format", "md", "Output format: md or json")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
+	compProfile, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*dbDir) == "" || strings.TrimSpace(*schemaPath) == "" {
 		return fmt.Errorf("--db and --schema are required")
 	}
@@ -223,7 +274,7 @@ func runApply(args []string) error {
 	if err != nil {
 		return err
 	}
-	mgr, cleanup, err := openManager(*dbDir, *dryRun)
+	mgr, cleanup, err := openManager(*dbDir, *dryRun, compProfile)
 	if err != nil {
 		return err
 	}
@@ -254,7 +305,13 @@ func runAdvise(args []string) error {
 	iters := fs.Int("iters", 60, "Iterations per query for --verify")
 	outSchema := fs.String("out-schema", "", "Optional path to write recommended schema JSON")
 	format := fs.String("format", "md", "Output format: md or json")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
+	bp, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*schemaPath) == "" || strings.TrimSpace(*workloadPath) == "" {
 		return fmt.Errorf("--schema and --workload are required")
 	}
@@ -274,10 +331,11 @@ func runAdvise(args []string) error {
 	}
 	var comp *schemaadvisor.ComparisonReport
 	if *verify {
-		comp, err = schemaadvisor.CompareSchemas(spec, advice.RecommendedSchema, wl, schemaadvisor.LoadTestOptions{
+		comp, err = compareSchemasFn(spec, advice.RecommendedSchema, wl, schemaadvisor.LoadTestOptions{
 			DefaultDocsPerCollection: *scale,
 			IterationsPerQuery:       *iters,
 			ForceFullScan:            *baselineFullScan,
+			BalanceProfile:           bp,
 		})
 		if err != nil {
 			return err
@@ -303,7 +361,13 @@ func runLoadTest(args []string) error {
 	scale := fs.Int("scale", 5000, "Default synthetic docs per collection")
 	iters := fs.Int("iters", 80, "Iterations per query")
 	format := fs.String("format", "md", "Output format: md or json")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
+	bp, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*schemaPath) == "" || strings.TrimSpace(*workloadPath) == "" {
 		return fmt.Errorf("--schema and --workload are required")
 	}
@@ -319,13 +383,14 @@ func runLoadTest(args []string) error {
 		DefaultDocsPerCollection: *scale,
 		IterationsPerQuery:       *iters,
 		ForceFullScan:            *baselineFullScan,
+		BalanceProfile:           bp,
 	}
 	if strings.TrimSpace(*comparePath) != "" {
 		cand, err := schemaadvisor.LoadSchemaFile(*comparePath)
 		if err != nil {
 			return err
 		}
-		comp, err := schemaadvisor.CompareSchemas(spec, cand, wl, opts)
+		comp, err := compareSchemasFn(spec, cand, wl, opts)
 		if err != nil {
 			return err
 		}
@@ -335,7 +400,7 @@ func runLoadTest(args []string) error {
 		fmt.Print(schemaadvisor.FormatComparisonMarkdown(comp))
 		return nil
 	}
-	rep, err := schemaadvisor.RunLoadTest(spec, wl, opts)
+	rep, err := runLoadTestFn(spec, wl, opts)
 	if err != nil {
 		return err
 	}

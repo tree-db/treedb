@@ -293,12 +293,22 @@ func quoteShowCreateTableName(name string) string {
 }
 
 // FormatShowCreateTable reconstructs a canonical CREATE TABLE DDL statement
-// from persisted CollectionMeta, including ENGINE = ... and ORDER BY (...).
+// from persisted CollectionMeta, including ENGINE = ..., ORDER BY (...), and
+// non-default WITH (compression_profile = '...').
 func FormatShowCreateTable(meta collections.CollectionMeta) string {
+	return formatShowCreateTableWithProfile(meta, metaCompressionBalanceProfile(meta))
+}
+
+func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile collections.CompressionBalanceProfile) string {
+	return formatShowCreateTableWithProfileAndDefault(meta, profile, collections.CompressionBalanceAuto)
+}
+
+func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
 	b.WriteString(quoteShowCreateTableName(meta.Name))
 
+	declaredByCol := typedColumnDeclaredTypesByName(meta)
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
 	var vectorDimsByCol map[string]int
 	if layoutErr == nil && len(layout.Fields) > 0 {
@@ -417,7 +427,16 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 		}
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
-			def := quoteShowCreateIdent(field.Name) + " " + formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
+			typeStr := formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
+			if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
+				d := strings.ToUpper(strings.TrimSpace(rawDecl))
+				if d == "DATE" || d == "UUID" ||
+					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
+					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
+					typeStr = d
+				}
+			}
+			def := quoteShowCreateIdent(field.Name) + " " + typeStr
 			if !field.Nullable {
 				def += " NOT NULL"
 			}
@@ -445,6 +464,12 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 		b.WriteString(" ORDER BY (")
 		b.WriteString(strings.Join(quoted, ", "))
 		b.WriteString(")")
+	}
+
+	if profile.Valid() && (profile != collections.CompressionBalanceAuto || defaultProfile != collections.CompressionBalanceAuto) {
+		b.WriteString(" WITH (compression_profile = '")
+		b.WriteString(profile.String())
+		b.WriteString("')")
 	}
 
 	return b.String()
@@ -475,6 +500,10 @@ func (r *showCreateTableRows) Next(dest []driver.Value) error {
 }
 
 func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string) (driver.Rows, error) {
+	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
+}
+
+func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -488,14 +517,18 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 			}
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
-				createDDL: FormatShowCreateTable(st.Meta),
+				createDDL: formatShowCreateTableWithProfileAndDefault(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile),
 			}, nil
 		}
 	}
-	return execShowCreateTable(ctx, mgr, table)
+	return execShowCreateTableWithDefault(ctx, mgr, table, defaultProfile)
 }
 
 func execShowCreateTable(ctx context.Context, mgr *collections.CollectionManager, table string) (driver.Rows, error) {
+	return execShowCreateTableWithDefault(ctx, mgr, table, collections.CompressionBalanceAuto)
+}
+
+func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.CollectionManager, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -509,6 +542,6 @@ func execShowCreateTable(ctx context.Context, mgr *collections.CollectionManager
 	meta := col.Meta()
 	return &showCreateTableRows{
 		table:     meta.Name,
-		createDDL: FormatShowCreateTable(meta),
+		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),
 	}, nil
 }

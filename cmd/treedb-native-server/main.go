@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"treedb.dev"
@@ -31,6 +32,8 @@ func run(parent context.Context) (resultErr error) {
 	addr := flag.String("addr", "127.0.0.1:7100", "TCP address to listen on")
 	dataDir := flag.String("dir", "/tmp/treedb-native-server", "TreeDB data directory")
 	profile := flag.String("profile", string(treedb.ProfileCommandWALDurable), "TreeDB profile: "+treedb.ProfileFlagHelp+"; ColumnGraph requires command_wal_durable and offline public owner/API Optimize after vector writes")
+	compressionProfile := flag.String("compression-profile", "", "Semantic compression balance profile: auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, or off")
+	compressionGoal := flag.String("compression-goal", "", "Alias for -compression-profile")
 	legacyStorage := flag.Bool("legacy-storage", false, "use legacy storage for specialized typed and normalized/quantized routes; default is shared COW")
 	cowLoadMemory := flag.String("cow-load-memory", "auto", "COW memory budget: auto uses larger limits for shared COW with command_wal_relaxed; compact uses engine defaults")
 	pprofAddr := flag.String("pprof", "", "optional net/http/pprof listen address, e.g. 127.0.0.1:6060")
@@ -46,9 +49,16 @@ func run(parent context.Context) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	compProfile, compSet, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return err
+	}
 	opts, err := nativeServerOptions(normalizedProfile, *dataDir, *legacyStorage, *cowLoadMemory)
 	if err != nil {
 		return err
+	}
+	if compSet {
+		opts.ValueLog.BalanceProfile = compProfile
 	}
 
 	if *blockProfileRate > 0 {
@@ -106,6 +116,37 @@ func run(parent context.Context) (resultErr error) {
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
+}
+
+func parseCompressionProfileFlags(profileRaw, goalRaw string) (treedb.CompressionBalanceProfile, bool, error) {
+	pTrim := strings.TrimSpace(profileRaw)
+	gTrim := strings.TrimSpace(goalRaw)
+	if pTrim == "" && gTrim == "" {
+		return treedb.CompressionBalanceAuto, false, nil
+	}
+	var (
+		profile treedb.CompressionBalanceProfile
+		has     bool
+	)
+	if pTrim != "" {
+		p, err := treedb.ParseCompressionBalanceProfile(pTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-profile %q: %w", profileRaw, err)
+		}
+		profile = p
+		has = true
+	}
+	if gTrim != "" {
+		g, err := treedb.ParseCompressionBalanceProfile(gTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-goal %q: %w", goalRaw, err)
+		}
+		if has && g != profile {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("conflicting -compression-profile (%s) and -compression-goal (%s)", profile, g)
+		}
+		profile = g
+	}
+	return profile, true, nil
 }
 
 func parsePublicProfileFlag(raw string) (treedb.Profile, error) {

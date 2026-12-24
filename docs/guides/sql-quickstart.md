@@ -303,3 +303,40 @@ Unsupported transaction constructs fail closed with `ErrTransactionsUnsupported`
 Autocommit query-wide `UPDATE` and `DELETE` execute as chunked by-ID mutations
 (non-atomic across chunks); wrap multi-row mutations in a transaction when
 atomic all-or-nothing commit is required.
+
+## Compression Profiles & `COMPACT`
+
+Tables default to `compression_profile = 'auto'` (tiered automatic
+`compresspolicy`: `Gen0`/`L0` fast -> `Gen1`/`L1` balanced -> `Cold` dense).
+Override per database via DSN or per table via DDL:
+
+```sql
+-- DSN default (alias: ?compression_goal=<profile>)
+-- file:///path/to/db?compression_profile=balanced
+
+-- Per-table policy on CREATE TABLE (alias: compression_goal)
+CREATE TABLE events (
+  id BIGINT,
+  ts TIMESTAMP,
+  v DOUBLE,
+  url TEXT
+) ENGINE = column WITH (compression_profile = 'best_compression_bounded_slow');
+
+-- Round-trip and inheritance
+SHOW CREATE TABLE events;
+CREATE TABLE events_clone (LIKE events INCLUDING ALL) ENGINE = column;
+-- Bare LIKE or EXCLUDING STORAGE defaults to 'auto'; DeclaredType always copies.
+-- PARTITION OF inherits the parent profile unless overridden in child WITH (...).
+
+-- Update policy and converge existing L0/L1 parts
+ALTER TABLE events SET (compression_profile = 'read_latency');
+COMPACT TABLE events WITH (mode = 'full');
+ALTER TABLE events RESET (compression_profile);
+```
+
+Supported profiles: `auto`, `fastest_prefer_speed`, `read_latency`,
+`balanced_prefer_fast`, `balanced`, `read_heavy_full_section`,
+`best_compression_bounded_slow`, and `off`. Invalid or conflicting values fail
+closed before catalog mutation. `COMPACT [TABLE] <name>` cannot run inside an
+explicit transaction block (SQLSTATE `25001`) and requires an `AllowBypass`
+principal on RLS-enabled tables.

@@ -515,8 +515,14 @@ func runCompact(dir string, args []string) {
 	maxSegmentBytes := fs.Int64("rewrite-max-segment-bytes", 0, "Maximum value-log segment bytes during rewrite (0=default)")
 	leafPackPasses := fs.Int("leaf-pack-max-passes", 0, "Maximum leaf-generation pack passes (0=default)")
 	commandWALSettle := fs.Bool("command-wal-settle", false, "Run compact, command-WAL checkpoint fallback refresh, checkpoint, leaf GC, and final dry-run audit; emits an endpoint receipt")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile (auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, off)")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
 
+	compProfile, compSet, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		fatalf("%v", err)
+	}
 	if !*rw {
 		fatalf("compact requires -rw")
 	}
@@ -542,6 +548,9 @@ func runCompact(dir string, args []string) {
 	rootDir := resolveTreeDBRootDir(dir)
 	opts := treedb.Options{Dir: rootDir}
 	applyPersistedFormatConfig(rootDir, &opts)
+	if compSet {
+		opts.ValueLog.BalanceProfile = compProfile
+	}
 	compactOpts := treedb.CompactStorageOptions{
 		Mode:                           treedb.CompactStorageMode(parseCompactStorageModeFlag("compact", *mode)),
 		SyncEachPhase:                  *syncEachPhase,
@@ -612,9 +621,18 @@ func runCompactPlan(dir string, args []string) {
 	fs := flag.NewFlagSet("compact-plan", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "Emit JSON report")
 	mode := fs.String("mode", "full", "Compaction mode: full|quick|exhaustive")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile (auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, off)")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
 
+	compProfile, compSet, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		fatalf("%v", err)
+	}
 	opts := treedb.Options{Dir: dir, ReadOnly: true}
+	if compSet {
+		opts.ValueLog.BalanceProfile = compProfile
+	}
 	db := openTreeDBWithOptions(opts)
 	defer closeTreeDB(db)
 
@@ -836,6 +854,37 @@ func parseTemplateModeFlag(v string) (template.Mode, error) {
 	}
 }
 
+func parseCompressionProfileFlags(profileRaw, goalRaw string) (treedb.CompressionBalanceProfile, bool, error) {
+	pTrim := strings.TrimSpace(profileRaw)
+	gTrim := strings.TrimSpace(goalRaw)
+	if pTrim == "" && gTrim == "" {
+		return treedb.CompressionBalanceAuto, false, nil
+	}
+	var (
+		profile treedb.CompressionBalanceProfile
+		has     bool
+	)
+	if pTrim != "" {
+		p, err := treedb.ParseCompressionBalanceProfile(pTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-profile %q: %w", profileRaw, err)
+		}
+		profile = p
+		has = true
+	}
+	if gTrim != "" {
+		g, err := treedb.ParseCompressionBalanceProfile(gTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-goal %q: %w", goalRaw, err)
+		}
+		if has && g != profile {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("conflicting -compression-profile (%s) and -compression-goal (%s)", profile, g)
+		}
+		profile = g
+	}
+	return profile, true, nil
+}
+
 func runVlogRewrite(dir string, args []string) {
 	fs := flag.NewFlagSet("vlog-rewrite", flag.ExitOnError)
 	rw := fs.Bool("rw", false, "Open read-write (required; may replay WAL or repair files)")
@@ -843,8 +892,14 @@ func runVlogRewrite(dir string, args []string) {
 	templateMinSavingsBytes := fs.Int("template-min-savings-bytes", 0, "Template encode minimum byte savings (0=default)")
 	templateColdSearchAfter := fs.Int("template-cold-search-after", 0, "Template cold-search threshold (0=default)")
 	templateColdSearchProbeEvery := fs.Int("template-cold-search-probe-every", 0, "Template cold-search probe cadence (0=default)")
+	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile (auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, off)")
+	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
 
+	compProfile, compSet, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		fatalf("%v", err)
+	}
 	if !*rw {
 		fatalf("vlog-rewrite requires -rw")
 	}
@@ -857,6 +912,9 @@ func runVlogRewrite(dir string, args []string) {
 	rootDir := resolveTreeDBRootDir(dir)
 	opts := treedb.Options{Dir: rootDir}
 	applyPersistedFormatConfig(dir, &opts)
+	if compSet {
+		opts.ValueLog.BalanceProfile = compProfile
+	}
 	opts.ValueLog.TemplateMode = templateMode
 	if *templateMinSavingsBytes > 0 {
 		opts.ValueLog.TemplateConfig.MinSavingsBytes = *templateMinSavingsBytes

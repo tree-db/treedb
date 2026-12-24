@@ -89,7 +89,7 @@ func (p *nativeJSONRows) insertTouchedOwnedWithTxn(t *NativeJSONTxn, g *nativeJS
 	return p.insertTouchedOwnedCore(id, value, idOwnedAndAdmitted, valueOwnedAndAdmitted, nil, t, g)
 }
 
-func (p *nativeJSONRows) reserveWithTxn(t *NativeJSONTxn, g *nativeJSONTxnBinding, need int) error {
+func (p *nativeJSONRows) tryReserveWithTxn(t *NativeJSONTxn, g *nativeJSONTxnBinding, need int) error {
 	if need <= cap(p.rows) {
 		return nil
 	}
@@ -99,7 +99,7 @@ func (p *nativeJSONRows) reserveWithTxn(t *NativeJSONTxn, g *nativeJSONTxnBindin
 	}
 	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
 	if need < 0 || uint64(need) > ^uint64(0)/rowSize {
-		return memtable.ErrCOWCapacity
+		return nil
 	}
 	// Preserve inlineRows as the geometric baseline so crossing inlineRows=8
 	// (e.g. a 9-row first batch) allocates at least cap=16 rather than 9.
@@ -114,14 +114,15 @@ func (p *nativeJSONRows) reserveWithTxn(t *NativeJSONTxn, g *nativeJSONTxnBindin
 	if uint64(targetCap) > ^uint64(0)/rowSize {
 		targetCap = need
 	}
-	if err := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); err != nil {
-		if targetCap == need || !errors.Is(err, memtable.ErrCOWCapacity) {
-			return err
+	targetCharge := memtable.COWAllocationCharge(uint64(targetCap) * rowSize)
+	if !t.hasSpeculativeHeadroom(targetCharge) {
+		return nil
+	}
+	if err := t.admitStage(g, targetCharge); err != nil {
+		if errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil
 		}
-		targetCap = need
-		if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); err != nil {
-			return err
-		}
+		return err
 	}
 	var next []nativeJSONRow
 	if t != nil && t.pooled {
@@ -341,12 +342,25 @@ func resolveNativeJSONFinalRowsWithSchemaAndTxn(name string, schema *nativeSchem
 	if maxDocument > int(^uint(0)>>1)-bytesCap {
 		return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
 	}
-	// Admit each actual backing separately: byteBuf (bytesCap) and scratchBuf
-	// (maxDocument) are distinct allocations, so sum their rounded charges
-	// independently before allocating.
-	if !addArrayCharge(bytesCap, 1) ||
-		!addArrayCharge(maxDocument, 1) ||
-		!addArrayCharge(stateCount, uint64(unsafe.Sizeof([][]byte{}))) ||
+	// Compare one combined backing against separate retained + pooled scratch
+	// backings and keep whichever admits for strictly fewer rounded COW bytes.
+	useCombinedBuf := false
+	if bytesCap > 0 && maxDocument > 0 {
+		combinedCharge := memtable.COWAllocationCharge(uint64(bytesCap + maxDocument))
+		bytesCharge := memtable.COWAllocationCharge(uint64(bytesCap))
+		scratchCharge := memtable.COWAllocationCharge(uint64(maxDocument))
+		if bytesCharge > ^uint64(0)-scratchCharge || combinedCharge < bytesCharge+scratchCharge {
+			useCombinedBuf = true
+		}
+	}
+	if useCombinedBuf {
+		if !addArrayCharge(bytesCap+maxDocument, 1) {
+			return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
+		}
+	} else if !addArrayCharge(bytesCap, 1) || !addArrayCharge(maxDocument, 1) {
+		return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
+	}
+	if !addArrayCharge(stateCount, uint64(unsafe.Sizeof([][]byte{}))) ||
 		!addArrayCharge(stateCount, uint64(unsafe.Sizeof([]byte{}))) {
 		return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
 	}
@@ -355,30 +369,36 @@ func resolveNativeJSONFinalRowsWithSchemaAndTxn(name string, schema *nativeSchem
 			return collectionOptions{}, nil, nil, err
 		}
 	}
-	var byteBuf []byte
-	if bytesCap > 0 {
-		byteBuf = make([]byte, 0, bytesCap)
-	}
 	var (
+		byteBuf    []byte
 		scratchBox *resolveIndexScratch
 		scratchBuf []byte
 	)
-	if maxDocument > 0 {
-		scratchBox = resolveIndexScratchPool.Get().(*resolveIndexScratch)
-		scratchBuf = scratchBox.buf
-		if cap(scratchBuf) < maxDocument {
-			scratchBuf = make([]byte, 0, maxDocument)
-		} else {
-			scratchBuf = scratchBuf[:0]
+	if useCombinedBuf {
+		combined := make([]byte, 0, bytesCap+maxDocument)
+		byteBuf = combined[:0:bytesCap]
+		scratchBuf = combined[bytesCap : bytesCap : bytesCap+maxDocument]
+	} else {
+		if bytesCap > 0 {
+			byteBuf = make([]byte, 0, bytesCap)
 		}
-		defer func() {
-			if cap(scratchBuf) <= 64<<10 {
-				scratchBox.buf = scratchBuf[:0]
+		if maxDocument > 0 {
+			scratchBox = resolveIndexScratchPool.Get().(*resolveIndexScratch)
+			scratchBuf = scratchBox.buf
+			if cap(scratchBuf) < maxDocument {
+				scratchBuf = make([]byte, 0, maxDocument)
 			} else {
-				scratchBox.buf = nil
+				scratchBuf = scratchBuf[:0]
 			}
-			resolveIndexScratchPool.Put(scratchBox)
-		}()
+			defer func() {
+				if cap(scratchBuf) <= 64<<10 {
+					scratchBox.buf = scratchBuf[:0]
+				} else {
+					scratchBox.buf = nil
+				}
+				resolveIndexScratchPool.Put(scratchBox)
+			}()
+		}
 	}
 	var encoder indexEncodeArena
 	if bytesCap > 0 || stateCount > 0 || maxDocument > 0 {
@@ -2272,29 +2292,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}, trackedIDs); err != nil {
 		return err
 	}
-	if len(ids) > 0 && len(g.rows.rows) <= int(^uint(0)>>1)-len(ids) {
-		upperNeed := len(g.rows.rows) + len(ids)
-		if upperNeed > cap(g.rows.rows) && upperNeed > len(g.rows.inlineRows) {
-			absent := len(ids)
-			hasLiveDup := false
-			if len(g.rows.rows) > 0 {
-				absent = 0
-				for i := range trackedIDs {
-					if existing := g.rows.find(trackedIDs[i]); existing == nil {
-						absent++
-					} else if existing.current != nil {
-						hasLiveDup = true
-						break
-					}
-				}
-			}
-			if !hasLiveDup && absent > 0 && len(g.rows.rows)+absent > cap(g.rows.rows) {
-				if err = g.rows.reserveWithTxn(t, g, len(g.rows.rows)+absent); err != nil {
-					return err
-				}
-			}
-		}
-	}
 	var docSlab []byte
 	useDocSlab := false
 	if totalDocBytes > 0 {
@@ -2321,6 +2318,27 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		state, err := t.validateDocument(g, doc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
 			return err
+		}
+		if rem := len(ids) - i; len(g.rows.rows) == cap(g.rows.rows) &&
+			cap(g.rows.rows) > 0 &&
+			rem > cap(g.rows.rows) &&
+			len(g.rows.rows) <= int(^uint(0)>>1)-rem &&
+			g.rows.find(trackedIDs[i]) == nil {
+			absent := 1
+			hasLiveDup := false
+			for j := i + 1; j < len(trackedIDs); j++ {
+				if existing := g.rows.find(trackedIDs[j]); existing == nil {
+					absent++
+				} else if existing.current != nil {
+					hasLiveDup = true
+					break
+				}
+			}
+			if !hasLiveDup && absent > cap(g.rows.rows) {
+				if err = g.rows.tryReserveWithTxn(t, g, len(g.rows.rows)+absent); err != nil {
+					return err
+				}
+			}
 		}
 		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
 		if err != nil {

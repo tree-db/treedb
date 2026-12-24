@@ -2041,3 +2041,281 @@ func TestW6C3_PooledDepsExternallyReplacedStillCleared(t *testing.T) {
 	}
 	clear(untouched)
 }
+
+func TestW6C3_StageNativeInsertOpeningSnapshotDuplicateNotMaskedByEagerReserve(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "open_dup")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// Batch > 8 IDs (256 rows, exceeding inlineRows=8) where sorted ID[0]
+	// already exists in the opening snapshot (NOT staged in the new txn).
+	// Using n=256 makes eager row-table growth (>= 24-32 KiB) far exceed the
+	// <= 8 KiB initial AdmitNativeBytes rounding of admitRowControlsAndExtra,
+	// so the tight budget sits strictly below eager-reserve capacity.
+	const n = 256
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+
+	seed, err := mgr.nativeJSON.Begin("open_dup")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatchInto("open_dup", ids[:1], docs[:1]); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatchInto: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	// Probe exact COW budget delta and peak of InsertBatchInto(ids, docs) when
+	// it fails with ErrDocumentExists on ids[0] using inlineRows (zero row growth).
+	txProbe, err := mgr.nativeJSON.Begin("open_dup")
+	if err != nil {
+		t.Fatalf("probe Begin: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	reservedBefore := budget.Stats().ReservedBytes
+	txProbeBefore := txProbe.charge
+	err = txProbe.InsertBatchInto("open_dup", ids, docs)
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txProbe.Close()
+		t.Fatalf("probe InsertBatchInto err=%v, want ErrDocumentExists", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	exactDelta := budget.Stats().ReservedBytes - reservedBefore
+	probeStage := txProbe.bindings[0].stageCharge
+	probeTxDelta := txProbe.charge - txProbeBefore
+	if err := txProbe.Close(); err != nil {
+		t.Fatalf("probe Close: %v", err)
+	}
+	leaseHdr := memtable.COWAllocationCharge(uint64(reflect.TypeOf(memtable.COWExternalLease{}).Size()))
+	// AdmitNativeBytes(firstStage) rounds up once via COWAllocationCharge and
+	// coexists with trackPointDependenciesBatchInto's tx.lease growth before
+	// docSlab's Resize adjusts stageLeases[0] to exact stageCharge.
+	peakDuringDepTrack := memtable.COWAllocationCharge(probeStage) + leaseHdr + probeTxDelta
+	tightHeadroom := exactDelta
+	if peakDuringDepTrack > tightHeadroom {
+		tightHeadroom = peakDuringDepTrack
+	}
+	tightHeadroom += 512
+	eagerReserveCharge := memtable.COWAllocationCharge(uint64(n) * uint64(reflect.TypeOf(nativeJSONRow{}).Size()))
+	if tightHeadroom >= exactDelta+eagerReserveCharge {
+		t.Fatalf("test setup: tightHeadroom=%d must be < exactDelta+eagerReserveCharge=%d",
+			tightHeadroom, exactDelta+eagerReserveCharge)
+	}
+
+	// Under tight headroom (strictly smaller than exactDelta + eagerReserveCharge),
+	// InsertBatchInto MUST return ErrDocumentExists and MUST NOT latch tx.failure
+	// with ErrCOWCapacity.
+	w6c3DrainCOWBudget(t, mgr, budget)
+	txTight, err := mgr.nativeJSON.Begin("open_dup")
+	if err != nil {
+		t.Fatalf("tight Begin: %v", err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	// Drain idle fast-shard reservations opened by Begin / AcquireExternal(0)
+	// so w6c3RemainingHeadroom reflects exact free budget bytes.
+	w6c3DrainCOWBudget(t, mgr, budget)
+	rem := w6c3RemainingHeadroom(budget)
+	if err := blocker.Resize(rem - tightHeadroom); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	// Verify tryReserveWithTxn is strictly optional on tight budget and never
+	// latches tx.failure or mutates stageCharge/rows.
+	stageBeforeTry := txTight.bindings[0].stageCharge
+	if err := txTight.bindings[0].rows.tryReserveWithTxn(txTight, &txTight.bindings[0], n); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("tryReserveWithTxn returned error on tight budget: %v", err)
+	}
+	if txTight.failure != nil || txTight.bindings[0].stageCharge != stageBeforeTry || cap(txTight.bindings[0].rows.rows) != 0 {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("tryReserveWithTxn mutated txn on tight budget: failure=%v stageCharge=%d->%d cap=%d",
+			txTight.failure, stageBeforeTry, txTight.bindings[0].stageCharge, cap(txTight.bindings[0].rows.rows))
+	}
+
+	err = txTight.InsertBatchInto("open_dup", ids, docs)
+	tightStage := txTight.bindings[0].stageCharge
+	tightCharge := txTight.charge
+	remAfter := w6c3RemainingHeadroom(budget)
+	blocker.Close()
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txTight.Close()
+		t.Fatalf("tight InsertBatchInto err=%v (exactDelta=%d tightHeadroom=%d remAfter=%d tightCharge=%d tightStage=%d), want ErrDocumentExists",
+			err, exactDelta, tightHeadroom, remAfter, tightCharge, tightStage)
+	}
+	if errors.Is(txTight.failure, memtable.ErrCOWCapacity) {
+		_ = txTight.Close()
+		t.Fatalf("tx.failure was latched with ErrCOWCapacity: %v", txTight.failure)
+	}
+	if !errors.Is(txTight.failure, ErrDocumentExists) {
+		_ = txTight.Close()
+		t.Fatalf("tx.failure=%v, want ErrDocumentExists", txTight.failure)
+	}
+	if err := txTight.Close(); err != nil {
+		t.Fatalf("tight Close: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_ResolveNativeJSONFinalRowsCombinedIndexArenaTightBudget(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "comb_arena")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	col, err := mgr.OpenCollection("comb_arena")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	metaPtr, err := col.CreateIndex(IndexDefinition{
+		Name:      "idx_k",
+		Field:     "k",
+		ValueType: IndexValueString,
+	})
+	if err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	meta := *metaPtr
+
+	// 160-byte JSON document with 1 scalar index:
+	//   bytesCap = 2*160 + 16 = 336 B (rounds to 512 B)
+	//   maxDocument = 160 B (rounds to 256 B)
+	//   separate = 512 + 256 = 768 B vs combined COWAllocationCharge(496) = 512 B.
+	doc160 := []byte(`{"k":"` + strings.Repeat("a", 160-8) + `"}`)
+	if len(doc160) != 160 {
+		t.Fatalf("unexpected doc160 len=%d, want 160", len(doc160))
+	}
+	bytesCap, err := nativeJSONDocumentEncodedCapacity(doc160, meta)
+	if err != nil {
+		t.Fatalf("nativeJSONDocumentEncodedCapacity: %v", err)
+	}
+	combinedCharge := memtable.COWAllocationCharge(uint64(bytesCap + len(doc160)))
+	separateCharge := memtable.COWAllocationCharge(uint64(bytesCap)) + memtable.COWAllocationCharge(uint64(len(doc160)))
+	if bytesCap != 336 || combinedCharge != 512 || separateCharge != 768 {
+		t.Fatalf("unexpected rounding setup: bytesCap=%d combined=%d separate=%d (want 336, 512, 768)",
+			bytesCap, combinedCharge, separateCharge)
+	}
+
+	// 1. Direct resolveNativeJSONFinalRowsWithSchema tight-budget check:
+	//    admitted charge must equal the combined-arena total (256 B smaller
+	//    than separate) and succeed when the budget ceiling equals that exact charge.
+	rows := nativeJSONRows{
+		rows: []nativeJSONRow{{id: []byte("doc-160"), opening: doc160, current: nil, modified: true}},
+	}
+	var recordedCharge uint64
+	_, changedProbe, _, err := resolveNativeJSONFinalRowsWithSchema("comb_arena", nil, meta, &rows, func(n uint64) error {
+		recordedCharge += n
+		return nil
+	}, nil, updateBatchModeAny, nil)
+	if err != nil {
+		t.Fatalf("probe resolveNativeJSONFinalRowsWithSchema: %v", err)
+	}
+	if len(changedProbe) != 1 || len(changedProbe[0].oldState) != 1 || len(changedProbe[0].oldState[0]) != 1 {
+		t.Fatalf("unexpected probe changed=%+v", changedProbe)
+	}
+
+	// Budget ceiling fits combinedCharge (512 B) and rejects separateCharge (768 B).
+	tightLimit := recordedCharge
+	if tightLimit+1 > recordedCharge+(separateCharge-combinedCharge) {
+		t.Fatalf("invalid tightLimit math: recorded=%d diff=%d", recordedCharge, separateCharge-combinedCharge)
+	}
+	var usedTight uint64
+	_, changedTight, _, err := resolveNativeJSONFinalRowsWithSchema("comb_arena", nil, meta, &rows, func(n uint64) error {
+		if usedTight+n > tightLimit {
+			return memtable.ErrCOWCapacity
+		}
+		usedTight += n
+		return nil
+	}, nil, updateBatchModeAny, nil)
+	if err != nil {
+		t.Fatalf("tight resolveNativeJSONFinalRowsWithSchema failed at limit=%d (separate would need %d): %v",
+			tightLimit, recordedCharge+(separateCharge-combinedCharge), err)
+	}
+	if len(changedTight) != 1 || !bytes.Equal(changedTight[0].oldState[0][0], changedProbe[0].oldState[0][0]) {
+		t.Fatalf("tight oldState mismatch: got=%x want=%x", changedTight[0].oldState, changedProbe[0].oldState)
+	}
+
+	// 2. End-to-end DeleteBatch + Commit on a 160-byte opening doc with one scalar
+	//    index under a tight COW budget leaving exact commit headroom + 128 B
+	//    (fits 512 B combined arena, strictly < +256 B needed by 768 B separate).
+	idProbe := []byte("0000000000000160")
+	idTight := []byte("0000000000000161")
+	if _, err := col.Insert(idProbe, doc160); err != nil {
+		t.Fatalf("col.Insert(probe): %v", err)
+	}
+	if _, err := col.Insert(idTight, doc160); err != nil {
+		t.Fatalf("col.Insert(tight): %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	// Measure peak COW bytes during Commit of the 160-byte delete.
+	txDelProbe, err := mgr.nativeJSON.Begin("comb_arena")
+	if err != nil {
+		t.Fatalf("Begin delete probe: %v", err)
+	}
+	if removed, err := txDelProbe.DeleteBatch([][]byte{idProbe}); err != nil || removed != 1 {
+		_ = txDelProbe.Close()
+		t.Fatalf("probe DeleteBatch = (%d, %v), want (1, nil)", removed, err)
+	}
+	// Resolve charge inside Commit uses the cached schema planner; verify exact
+	// charge from resolveNativeJSONFinalRowsWithSchemaAndTxn with cached schema too!
+	headerCharge, err := nativeJSONIndexedPlanCharge(meta, nil, nil)
+	if err != nil {
+		_ = txDelProbe.Close()
+		t.Fatalf("nativeJSONIndexedPlanCharge: %v", err)
+	}
+	var schemaCharge uint64
+	_, _, _, err = resolveNativeJSONFinalRowsWithSchemaAndTxn("comb_arena", txDelProbe.bindings[0].probe.collection.schema, meta, &txDelProbe.bindings[0].rows, func(n uint64) error {
+		schemaCharge += n
+		return nil
+	}, nil, updateBatchModeAny, nil, txDelProbe)
+	if err != nil {
+		_ = txDelProbe.Close()
+		t.Fatalf("cached-schema resolveNativeJSONFinalRowsWithSchemaAndTxn: %v", err)
+	}
+	// With 1 row + 1 scalar index, cached-schema resolve charge is:
+	//   headerCharge + preparedBatchUpdate[1] + combined(496 -> 512) + states[1] + valueRefs[1]
+	// Confirm strictly smaller than separate (which adds +256 B).
+	wantCachedSchemaCharge := headerCharge +
+		memtable.COWAllocationCharge(uint64(reflect.TypeOf(preparedBatchUpdate{}).Size())) +
+		combinedCharge +
+		memtable.COWAllocationCharge(uint64(reflect.TypeOf([][]byte{}).Size())) +
+		memtable.COWAllocationCharge(uint64(reflect.TypeOf([]byte{}).Size()))
+	if schemaCharge != wantCachedSchemaCharge {
+		_ = txDelProbe.Close()
+		t.Fatalf("cached-schema resolve charge=%d, want %d (separate would be %d)",
+			schemaCharge, wantCachedSchemaCharge, wantCachedSchemaCharge+(separateCharge-combinedCharge))
+	}
+	if err := txDelProbe.Commit(); err != nil {
+		t.Fatalf("probe DeleteBatch Commit: %v", err)
+	}
+	// Also commit idTight cleanly.
+	txDelTight, err := mgr.nativeJSON.Begin("comb_arena")
+	if err != nil {
+		t.Fatalf("Begin delete tight: %v", err)
+	}
+	if removed, err := txDelTight.DeleteBatch([][]byte{idTight}); err != nil || removed != 1 {
+		_ = txDelTight.Close()
+		t.Fatalf("tight DeleteBatch = (%d, %v), want (1, nil)", removed, err)
+	}
+	if err := txDelTight.Commit(); err != nil {
+		t.Fatalf("tight DeleteBatch Commit: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}

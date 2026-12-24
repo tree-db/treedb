@@ -1489,6 +1489,80 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if !okPlanUp || liveBytesUp[fid1] != 404 || liveBytesUp[fid2] != 304 {
 		t.Fatalf("expected upgraded live-byte totals exact after stale audit replay: ok=%v bytes=%v", okPlanUp, liveBytesUp)
 	}
+
+	// HIGH regression: GC refs-only scan starts at S=5 where fidMid is LIVE (so
+	// not in recoverableOnlyFileIDs). Commit 6 retires fidMid, then an audit
+	// seeds liveBytesValid=true at G=6 (minTracked=6, so fidMid is not staged).
+	// When GC's refs-only scan finishes and extends history down to minRecSeq=2,
+	// it MUST replay S=5 -> G=6 so fidMid is staged (lastReachable=5) and
+	// retained by ValueLogGC while minRecSeq=2, while preserving exact totals.
+	fidMid, _ := valuelog.EncodeFileID(0, 11)
+	l.invalidate()
+	finishScan9 := l.beginSeedScan()
+	dRetireMid := newValueLogRefDelta()
+	dRetireMid.addPtr(page.ValuePtr{FileID: fidMid, Offset: 4, Length: page.ValuePtrMarkGrouped(200, 0)}, -1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, dRetireMid)
+	releaseValueLogRefDelta(dRetireMid)
+	// Audit seeds at G=6 with minTracked=6 (fidMid already gone at G=6).
+	l.seed(basis6, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+	}, true)
+	// GC refs-only scan from S=5 extends history floor down to minRecSeq=2.
+	gcExtendOK := l.seedAndCatchUpWithRecoverable(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1:   {liveRefs: 2},
+			fidMid: {liveRefs: 1},
+		},
+		false,
+		2,
+		[]uint32{fidOld},
+		idx,
+		6, 51, 20,
+	)
+	finishScan9()
+	if !gcExtendOK {
+		t.Fatal("expected GC refs-only history extension with intermediate retirement replay to succeed")
+	}
+	_, recMid, okGCMid := l.lookupGCLiveAndRecoverable(db, basis6, nil, 2, false, true)
+	if !okGCMid {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit at minRecSeq=2 after GC history extension")
+	}
+	if _, hasMid := recMid[fidMid]; !hasMid {
+		t.Fatalf("CRITICAL: fidMid retired between S=5 and G=6 was not staged during GC history extension: rec=%v", recMid)
+	}
+	if _, hasOld := recMid[fidOld]; !hasOld {
+		t.Fatalf("expected fidOld retained in recoverable set: rec=%v", recMid)
+	}
+	_, liveBytesMid, _, okPlanMid := l.lookupPlanTotals(db, basis6, nil)
+	if !okPlanMid || liveBytesMid[fid1] != 404 {
+		t.Fatalf("expected existing liveBytesValid totals preserved after GC history extension: ok=%v bytes=%v", okPlanMid, liveBytesMid)
+	}
+
+	// Verify gap clears only the stale prefix while still recording subsequent
+	// commits so a newer concurrent scan starting after the gap catches up.
+	l.invalidate()
+	finishOldScan := l.beginSeedScan()
+	l.noteCatchupGap()
+	finishNewScan := l.beginSeedScan()
+	dAfterGap := newValueLogRefDelta()
+	dAfterGap.addPtr(page.ValuePtr{FileID: fid2, Offset: 4, Length: page.ValuePtrMarkGrouped(300, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, dAfterGap)
+	releaseValueLogRefDelta(dAfterGap)
+	newScanOK := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		6, 51, 20,
+	)
+	finishNewScan()
+	finishOldScan()
+	if !newScanOK {
+		t.Fatal("expected newer concurrent scan starting after catch-up gap to catch up cleanly")
+	}
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

@@ -98,6 +98,7 @@ type valueLogLedgerCatchupStep struct {
 	newSysRootID  uint64
 	commitSeq     uint64
 	delta         *valueLogRefDelta
+	entries       int
 }
 
 type valueLogSegmentLedgerStagedRetirement struct {
@@ -154,7 +155,6 @@ type valueLogSegmentLedger struct {
 	catchup                    []valueLogLedgerCatchupStep
 	catchupEntries             int
 	catchupRefsOnly            bool
-	catchupOverflow            bool
 }
 
 func (l *valueLogSegmentLedger) beginSeedScan() func() {
@@ -171,7 +171,6 @@ func (l *valueLogSegmentLedger) beginSeedScan() func() {
 					l.catchup = nil
 					l.catchupEntries = 0
 					l.catchupRefsOnly = false
-					l.catchupOverflow = false
 				}
 				l.mu.Unlock()
 			}
@@ -185,9 +184,11 @@ func (l *valueLogSegmentLedger) noteCatchupGap() {
 	}
 	l.mu.Lock()
 	if l.seedScanActive.Load() > 0 {
-		l.catchupOverflow = true
+		// Clear the stale prefix before the gap, but keep recording commits
+		// after the gap so newer concurrent seed scans can still catch up.
 		l.catchup = nil
 		l.catchupEntries = 0
+		l.catchupRefsOnly = false
 	}
 	l.mu.Unlock()
 }
@@ -561,7 +562,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 
 	var startIdx, endIdx int
 	if viewCommitSeq > seedBasis.commitSeq {
-		if l.catchupOverflow || len(l.catchup) == 0 {
+		if len(l.catchup) == 0 {
 			return false
 		}
 		// Verify a gap-free contiguous chain from seedBasis.commitSeq -> viewCommitSeq.
@@ -660,9 +661,10 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 
 	// When a refs-only GC scan matches an already-valid ledger at the exact
 	// verified live basis (even if concurrent writes advanced the ledger during
-	// the scan), either merge strictly older recoverable history without
-	// replacing current totals/liveBytesValid, or preserve the existing ledger
-	// when history could not be extended within the staging cap.
+	// the scan), replay the validated deltas against the scan totals in
+	// temporary state so segments live at seedBasis and retired before a newer
+	// seed are properly staged before lowering minTrackedHistoryCommitSeq,
+	// without replacing current live totals or liveBytesValid.
 	if !liveBytesValid && prevValid && prevBasis.incarnation.samePhysical(seedBasis.incarnation) &&
 		prevBasis.commitSeq == viewCommitSeq &&
 		prevBasis.userRootPageID == viewUserRootID &&
@@ -670,7 +672,32 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		if nextMinTracked >= prevMinTracked {
 			return false
 		}
-		mergedStaged := append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...)
+		tmp := &valueLogSegmentLedger{
+			valid:                      true,
+			liveBytesValid:             false,
+			basis:                      seedBasis,
+			minTrackedHistoryCommitSeq: nextMinTracked,
+			totals:                     clean,
+			staged:                     append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...),
+		}
+		for i := startIdx; i < endIdx; i++ {
+			st := l.catchup[i]
+			tmp.applyDeltaLocked(
+				st.indexID,
+				st.oldUserRootID, st.oldSysRootID,
+				st.newUserRootID, st.newSysRootID,
+				st.commitSeq, st.delta,
+			)
+			if !tmp.valid {
+				return false
+			}
+		}
+		if tmp.basis.commitSeq != viewCommitSeq ||
+			tmp.basis.userRootPageID != viewUserRootID ||
+			tmp.basis.systemRootPageID != viewSysRootID {
+			return false
+		}
+		mergedStaged := append([]valueLogSegmentLedgerStagedRetirement(nil), tmp.staged...)
 		for _, s := range prevStaged {
 			if s.lastReachableCommitSeq >= seedBasis.commitSeq {
 				mergedStaged = append(mergedStaged, s)
@@ -1017,11 +1044,13 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.seedScanActive.Load() > 0 {
-		if idx == nil || delta == nil || len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps {
-			l.catchupOverflow = true
+		if idx == nil || delta == nil {
+			// Gap in the delta stream: drop the discontinuous prefix but keep
+			// recording subsequent commits so newer seed scans can still catch up.
 			l.catchup = nil
 			l.catchupEntries = 0
-		} else if !l.catchupOverflow {
+			l.catchupRefsOnly = false
+		} else {
 			includeBytes := !l.catchupRefsOnly
 			estEntries := delta.estimatedLedgerCatchupRefEntries()
 			if includeBytes {
@@ -1034,19 +1063,30 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 				refTotal := 0
 				for i := range l.catchup {
 					l.catchup[i].delta.stripByteDetailsForLedgerCatchup()
-					refTotal += l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
+					re := l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
+					l.catchup[i].entries = re
+					refTotal += re
 				}
 				l.catchupEntries = refTotal
 				l.catchupRefsOnly = true
 				includeBytes = false
 				estEntries = delta.estimatedLedgerCatchupRefEntries()
 			}
-			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
-				l.catchupOverflow = true
+			// Evict oldest buffered head steps when step count or entry budget
+			// would be exceeded so newer concurrent scans retain a bounded
+			// contiguous suffix instead of being poisoned by an earlier scan.
+			if estEntries > valueLogSegmentLedgerMaxCatchupEntries {
 				l.catchup = nil
 				l.catchupEntries = 0
-				l.catchupRefsOnly = false
 			} else {
+				for len(l.catchup) > 0 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+					l.catchupEntries -= l.catchup[0].entries
+					l.catchup[0] = valueLogLedgerCatchupStep{}
+					l.catchup = l.catchup[1:]
+				}
+				if l.catchupEntries < 0 {
+					l.catchupEntries = 0
+				}
 				l.catchupEntries += estEntries
 				l.catchup = append(l.catchup, valueLogLedgerCatchupStep{
 					indexID:       idx.id,
@@ -1056,6 +1096,7 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					newSysRootID:  newSysRootID,
 					commitSeq:     commitSeq,
 					delta:         delta.cloneForLedgerCatchup(includeBytes),
+					entries:       estEntries,
 				})
 			}
 		}

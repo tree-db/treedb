@@ -5129,6 +5129,7 @@ func executeSelectInTx(
 		lockedReadArenaMaxBytes = 16 << 20
 	)
 	var memUsed int64
+	var sessionBatchMem int64
 	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
 	var rawDocArena []byte
 	var rawDocArenaCap int64
@@ -5143,7 +5144,7 @@ func executeSelectInTx(
 		}
 	}
 	dropRawDocArenaIfOverBudget := func() {
-		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+rawDocArenaCap > maxMem {
+		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+sessionBatchMem+rawDocArenaCap > maxMem {
 			dropRawDocArena()
 		}
 	}
@@ -5167,7 +5168,7 @@ func executeSelectInTx(
 				nextCap = lockedReadArenaMaxBytes
 			}
 			if maxMem > 0 {
-				avail := maxMem - memUsed
+				avail := maxMem - (memUsed + sessionBatchMem)
 				if avail < int64(needLen) {
 					captureRawForLockCache = false
 					return 0, 0, false
@@ -5446,7 +5447,7 @@ func executeSelectInTx(
 				rowBytes += query.ValueApproxBytes(v)
 			}
 			memUsed += rowBytes
-			if maxMem > 0 && memUsed > maxMem {
+			if maxMem > 0 && memUsed+sessionBatchMem > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
 			dropRawDocArenaIfOverBudget()
@@ -5462,29 +5463,41 @@ func executeSelectInTx(
 			truncated, err = tx.Scan(sel.From.Name, maxScan, visit)
 		} else {
 			// Catalog reads may reenter tx. Copy borrowed records under Scan,
-			// then evaluate predicates with the mutex released. Charge the
-			// buffered input and the matched output to the same memory limit.
+			// then evaluate predicates with the mutex released. Track the
+			// temporary copied-record buffer separately and refund it as
+			// records are consumed and when the batch goes out of scope.
 			var records []collections.DocumentRecord
+			var batchRecMem int64
 			truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
-				if maxMem > 0 && memUsed > maxMem {
+				recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
+				batchRecMem += recBytes
+				if maxMem > 0 && memUsed+batchRecMem > maxMem {
 					return false, query.ErrMemoryLimitExceeded
 				}
 				records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 				return true, nil
 			})
+			sessionBatchMem = batchRecMem
 			if err == nil {
-				for _, rec := range records {
+				for i, rec := range records {
 					var more bool
 					more, err = visit(rec)
+					recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
+					records[i] = collections.DocumentRecord{}
+					sessionBatchMem -= recBytes
+					if sessionBatchMem < 0 {
+						sessionBatchMem = 0
+					}
 					if err != nil || !more {
 						break
 					}
 				}
 			}
+			records = nil
+			sessionBatchMem = 0
 		}
 		if err != nil {
 			return nil, nil, err
@@ -5540,7 +5553,8 @@ func executeSelectInTx(
 			if tx.Isolation() == collections.IsolationReadCommitted {
 				surviving := staged[:0]
 				anyRefreshed := false
-				for _, sr := range staged {
+				for i := range staged {
+					sr := staged[i]
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5551,6 +5565,8 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
+						staged[i].row.Values = nil
+						staged[i].orderVals = nil
 						memUsed -= sr.memBytes
 						sr.memBytes = 0
 						continue
@@ -5571,6 +5587,8 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							staged[i].row.Values = nil
+							staged[i].orderVals = nil
 							memUsed -= sr.memBytes
 							sr.memBytes = 0
 							anyRefreshed = true
@@ -5584,6 +5602,8 @@ func executeSelectInTx(
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							staged[i].row.Values = nil
+							staged[i].orderVals = nil
 							memUsed -= sr.memBytes
 							sr.memBytes = 0
 							anyRefreshed = true
@@ -5601,6 +5621,8 @@ func executeSelectInTx(
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return nil, nil, query.ErrMemoryLimitExceeded
 						}
+						staged[i].row.Values = nil
+						staged[i].orderVals = nil
 						memUsed = nextMem
 						sr.memBytes = rowBytes
 						dropRawDocArenaIfOverBudget()
@@ -5674,7 +5696,8 @@ func executeSelectInTx(
 			lockMeta := make(map[string]rowLockPrev, len(staged))
 			anyRefreshed := false
 			lockBatch := func(candidates []stagedRow) error {
-				for _, sr := range candidates {
+				for idx := range candidates {
+					sr := candidates[idx]
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5688,6 +5711,8 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
+						candidates[idx].row.Values = nil
+						candidates[idx].orderVals = nil
 						memUsed -= sr.memBytes
 						sr.memBytes = 0
 						continue
@@ -5710,6 +5735,8 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							candidates[idx].row.Values = nil
+							candidates[idx].orderVals = nil
 							memUsed -= sr.memBytes
 							sr.memBytes = 0
 							anyRefreshed = true
@@ -5723,6 +5750,8 @@ func executeSelectInTx(
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							candidates[idx].row.Values = nil
+							candidates[idx].orderVals = nil
 							memUsed -= sr.memBytes
 							sr.memBytes = 0
 							anyRefreshed = true
@@ -5740,6 +5769,8 @@ func executeSelectInTx(
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return query.ErrMemoryLimitExceeded
 						}
+						candidates[idx].row.Values = nil
+						candidates[idx].orderVals = nil
 						memUsed = nextMem
 						sr.memBytes = rowBytes
 						dropRawDocArenaIfOverBudget()
@@ -5801,7 +5832,7 @@ func executeSelectInTx(
 							rowBytes += query.ValueApproxBytes(v)
 						}
 						memUsed += rowBytes
-						if maxMem > 0 && memUsed > maxMem {
+						if maxMem > 0 && memUsed+sessionBatchMem > maxMem {
 							return false, query.ErrMemoryLimitExceeded
 						}
 						dropRawDocArenaIfOverBudget()
@@ -5819,6 +5850,7 @@ func executeSelectInTx(
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, refillVisit)
 					} else {
 						var records []collections.DocumentRecord
+						var batchRecMem int64
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 							if err := ctx.Err(); err != nil {
 								return false, err
@@ -5826,22 +5858,32 @@ func executeSelectInTx(
 							if bytes.Compare(rec.ID, lastID) <= 0 {
 								return true, nil
 							}
-							memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
-							if maxMem > 0 && memUsed > maxMem {
+							recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
+							batchRecMem += recBytes
+							if maxMem > 0 && memUsed+batchRecMem > maxMem {
 								return false, query.ErrMemoryLimitExceeded
 							}
 							records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 							return true, nil
 						})
+						sessionBatchMem = batchRecMem
 						if refillErr == nil {
-							for _, rec := range records {
+							for i, rec := range records {
 								more, vErr := refillVisit(rec)
+								recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
+								records[i] = collections.DocumentRecord{}
+								sessionBatchMem -= recBytes
+								if sessionBatchMem < 0 {
+									sessionBatchMem = 0
+								}
 								if vErr != nil || !more {
 									refillErr = vErr
 									break
 								}
 							}
 						}
+						records = nil
+						sessionBatchMem = 0
 					}
 					if refillErr != nil {
 						return nil, nil, refillErr

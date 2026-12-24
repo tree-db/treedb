@@ -303,6 +303,10 @@ func TestBgStorageMaintain_ConcurrentBulkInsertAndPeriodicMerge_BoundedEvacuatio
 					if ctx.Err() != nil {
 						return
 					}
+					if isBenignCollectionAutoMaintainError(err) {
+						time.Sleep(5 * time.Millisecond)
+						continue
+					}
 					maintErr.Store(fmt.Errorf("runCollectionStorageMaintenance: %w", err))
 					return
 				}

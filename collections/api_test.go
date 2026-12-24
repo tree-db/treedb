@@ -5436,7 +5436,13 @@ func testCollectionCompactStorageFoldsRoots(t *testing.T, settledCodec bool) {
 		t.Fatalf("CompactStoragePlan(production leaf-pack thresholds) after: %v", err)
 	}
 	leafPlan := prodPlan.Storage.LeafGenerationPlan
-	if settledCodec && leafPlan.CodecUpgradeCandidates != 0 {
+	// When leaf-generation-pack is unsupported (e.g. Windows), generation 1 stays
+	// sealed with separate k=1 uncompressed/ZSTD leaf frames from individual
+	// commits. Even under settled ZSTD options, evaluateLeafGenerationPromotion
+	// can still report CodecUpgradeEligible=true because repacking those k=1
+	// frames into a grouped k=3 ZSTD frame saves bytes. Verify below that only
+	// that exact refused generation remains as debt.
+	if settledCodec && !packUnsupported && leafPlan.CodecUpgradeCandidates != 0 {
 		t.Fatalf("unexpected codec upgrade debt in settled leaf fixture: %+v", leafPlan)
 	}
 	// A profitable codec upgrade overrides the byte floor even when pack

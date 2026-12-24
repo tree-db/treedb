@@ -109,8 +109,11 @@ func TestTypedGraphPublicFoldReclaimsWholeGenerationsWithoutPack(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(plan.Candidates) != 0 || plan.Admission != "no_candidates" {
-			t.Fatalf("fixture requires whole-generation-only debt: %+v", plan)
+		candidateFileIDs := make(map[uint32]struct{})
+		for _, candidate := range plan.Candidates {
+			for _, rawID := range candidate.FileIDs {
+				candidateFileIDs[rawID] = struct{}{}
+			}
 		}
 		for _, generation := range plan.Generations {
 			if generation.SkipReason != "whole_generation_gc_candidate" {
@@ -120,6 +123,9 @@ func TestTypedGraphPublicFoldReclaimsWholeGenerationsWithoutPack(t *testing.T) {
 				t.Fatalf("invalid whole-dead generation: %+v", generation)
 			}
 			for _, rawID := range generation.FileIDs {
+				if _, inPack := candidateFileIDs[rawID]; inPack {
+					t.Fatalf("whole-dead generation file %d must not be a pack candidate: %+v", rawID, plan)
+				}
 				path := valuelog.SegmentPath(backenddb.LeafLogDirPath(dir), page.ValueLogFileID(rawID))
 				if _, err := os.Stat(path); err != nil {
 					t.Fatal(err)
@@ -130,14 +136,20 @@ func TestTypedGraphPublicFoldReclaimsWholeGenerationsWithoutPack(t *testing.T) {
 		if len(deadPaths) == 0 {
 			t.Fatal("fixture produced no whole-dead native generations")
 		}
-		// The same bounded pack admission used by Fold is a no-op. GC must
-		// not depend on Ran being true; no copy pass is necessary here.
+		// Whole-dead generations must remain excluded from pack source files
+		// even if small mixed metadata/index generations are packed. GC must
+		// still reclaim the whole-dead generation files without copying them.
 		packed, err := db.LeafGenerationPackRunOnce(ctx, backenddb.LeafGenerationPackFromPlanOptions{
 			Sync: true, MaxGenerations: opts.Maintenance.NativeEntries,
 			MaxBytesToCopy: opts.Maintenance.NativeBytes, MaintenanceLimits: limits,
 		})
-		if err != nil || packed.Ran {
-			t.Fatalf("whole-generation-only pack: ran=%v err=%v", packed.Ran, err)
+		if err != nil {
+			t.Fatalf("pack run failed: ran=%v err=%v", packed.Ran, err)
+		}
+		for _, path := range deadPaths {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("whole-dead generation removed before GC: %s: %v", path, err)
+			}
 		}
 	}
 	typedGraphPublicationAfterAcceptedHook.Unlock()

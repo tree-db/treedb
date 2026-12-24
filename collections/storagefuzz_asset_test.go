@@ -587,7 +587,9 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 			})
 			if err != nil {
 				fallbackErr = fmt.Errorf("fallback ColumnStoreCompact while snapshot pinned: %w", err)
-			} else if len(fallbackMerge.SupersededRefs) > 0 {
+			} else if len(fallbackMerge.SupersededRefs) == 0 {
+				fallbackErr = fmt.Errorf("fallback ColumnStoreCompact while snapshot pinned produced no SupersededRefs: %+v", fallbackMerge)
+			} else {
 				allSuperseded = append(allSuperseded, fallbackMerge.SupersededRefs...)
 			}
 		}

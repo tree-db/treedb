@@ -2211,11 +2211,12 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 			logicalTypes[column.Definition.Name] = string(logical)
 		}
 	}
+	allowFSST := typedColumnAdapterAllowsFSSTDictionaries(p.Options)
 	imageOpts := typedcolumn.ColumnPartImageOptions{
 		Dictionaries:          p.Dictionary,
 		LayoutLogicalTypes:    logicalTypes,
 		BuildCodec:            p.Options.BuildCodec,
-		AllowFSSTDictionaries: true,
+		AllowFSSTDictionaries: allowFSST,
 		PolicyStamp:           p.Options.PolicyStamp,
 	}
 	if p.Options.SectionAutoCodec {

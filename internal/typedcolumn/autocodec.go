@@ -633,8 +633,11 @@ func eligibleZSTDLevelsForStream(dst *[3]compresspolicy.ZSTDLevelHint, intent co
 			continue
 		}
 		// Keep level probing bounded to policy-relevant levels so fast/balanced
-		// profiles don't burn ZSTD-Better CPU unless dense/cold policy enables it.
+		// profiles don't burn heavier ZSTD CPU unless the policy enables it.
 		if d.ID.ZSTDLevel == compresspolicy.ZSTDLevelBetter && spec.ZSTDLevel != compresspolicy.ZSTDLevelBetter {
+			continue
+		}
+		if d.ID.ZSTDLevel == compresspolicy.ZSTDLevelDefault && spec.ZSTDLevel == compresspolicy.ZSTDLevelFastest {
 			continue
 		}
 		if count < len(dst) {

@@ -760,6 +760,24 @@ func TestAutoCodec_BalanceProfilePreservedInResolveIntent(t *testing.T) {
 	}
 }
 
+func TestEligibleZSTDLevelsForStream_FastestSkipsDefaultLevel(t *testing.T) {
+	var buf [3]compresspolicy.ZSTDLevelHint
+	intent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen0ColumnL0}
+	spec := compresspolicy.ResolveColumnarSpec(intent, 64<<10)
+	if spec.ZSTDLevel != compresspolicy.ZSTDLevelFastest {
+		t.Fatalf("expected TierGen0ColumnL0 ZSTDLevelFastest, got %v", spec.ZSTDLevel)
+	}
+	levels, minlzOK := eligibleZSTDLevelsForStream(&buf, intent, 64<<10, spec)
+	if !minlzOK {
+		t.Fatal("expected MinLZ eligible on TierGen0ColumnL0")
+	}
+	for _, lvl := range levels {
+		if lvl == compresspolicy.ZSTDLevelDefault || lvl == compresspolicy.ZSTDLevelBetter {
+			t.Fatalf("TierGen0ColumnL0 must not probe heavier ZSTD level %v (levels=%v)", lvl, levels)
+		}
+	}
+}
+
 func TestFSSTDecodeIntoBounded_ZeroMaxBytesWithNonEmptySrc(t *testing.T) {
 	var tbl FSSTTable
 	tbl.Count = 1

@@ -2324,7 +2324,11 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				}
 			}
 			hasFSSTCandidate := false
-			if b.opts.AllowFSSTDictionaries && col.entries == nil && entryCount >= dictionaryFSSTMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
+			if b.opts.AllowFSSTDictionaries &&
+				b.opts.SectionAutoCodecOptions.Tier != compresspolicy.TierGen0ColumnL0 &&
+				b.opts.SectionAutoCodecOptions.Goal != compresspolicy.GoalWriteSpeed &&
+				b.opts.SectionAutoCodecOptions.BalanceProfile != compresspolicy.BalanceFastestPreferSpeed &&
+				col.entries == nil && entryCount >= dictionaryFSSTMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
 				maxFSSTSize := denseRawSize * 7 / 8
 				if maxFSSTSize > dictionaryFSSTHeaderBytes {
 					if cap(fsstScratch) < maxFSSTSize {

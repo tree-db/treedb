@@ -745,7 +745,6 @@ func (p *preparedTypedColumnPartImage) finalize(partID uint64) (typedColumnPartI
 
 func typedColumnPublicationImageOptions(part *typedColumnAdapterPart) typedcolumn.ColumnPartImageOptions {
 	imageOpts := part.imageOptions()
-	imageOpts.AllowFSSTDictionaries = true
 	if typedColumnPublicationShouldUsePerColumnDictBlocks(part) {
 		imageOpts.PerColumnDictionaryBlocks = true
 	}

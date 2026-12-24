@@ -1612,9 +1612,50 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		t.Fatal(err)
 	}
 
-	// 3. Repeated single-row inserts under sustained COW pressure (< 512 KiB
-	//    headroom): verify the same-charge spare capacity (wantSameChargeCap > 17)
-	//    is reused across subsequent single-row inserts with zero reallocation!
+	// 3. Intermediate headroom (< 512 KiB, where a 4x+512 KiB multiplier would
+	//    reject doubling, yet doubledCharge + downstream fits): MUST double to
+	//    cap == 32!
+	txMid, err := mgr.nativeJSON.Begin("row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	midPrimeIDs := make([][]byte, 16)
+	for i := 0; i < 16; i++ {
+		midPrimeIDs[i] = []byte(fmt.Sprintf("m-%02d", i))
+	}
+	if err := txMid.InsertBatchInto("row_tight", midPrimeIDs, primeDocs); err != nil {
+		_ = txMid.Close()
+		t.Fatal(err)
+	}
+	midBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txMid.Close()
+		t.Fatal(err)
+	}
+	// Leave 200 KiB (< 512 KiB safety margin, > fullNeed = exactNeed + doublingPenalty).
+	if err := midBlocker.Resize(remainingHeadroom() - (200 << 10)); err != nil {
+		midBlocker.Close()
+		_ = txMid.Close()
+		t.Fatal(err)
+	}
+	err = txMid.InsertBatchInto("row_tight", [][]byte{[]byte("m-16")}, [][]byte{doc17})
+	midBlocker.Close()
+	if err != nil {
+		_ = txMid.Close()
+		t.Fatalf("intermediate-headroom (200 KiB) InsertBatchInto failed: %v", err)
+	}
+	if gotLen, gotCap := len(txMid.bindings[0].rows.rows), cap(txMid.bindings[0].rows.rows); gotLen != 17 || gotCap != 32 {
+		_ = txMid.Close()
+		t.Fatalf("intermediate-headroom (200 KiB) row backing len=%d cap=%d, want 17/32", gotLen, gotCap)
+	}
+	if err := txMid.Commit(); err != nil {
+		t.Fatalf("intermediate-headroom Commit failed: %v", err)
+	}
+
+	// 4. Repeated single-row inserts under sustained COW pressure (below
+	//    doubledCharge + downstream): verify the same-charge spare capacity
+	//    (wantSameChargeCap > 17) is reused across subsequent single-row inserts
+	//    with zero reallocation!
 	if wantSameChargeCap > 17 {
 		txReuse, err := mgr.nativeJSON.Begin("row_tight")
 		if err != nil {
@@ -1633,12 +1674,12 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 			_ = txReuse.Close()
 			t.Fatal(err)
 		}
-		if err := pressureBlocker.Resize(remainingHeadroom() - (200 << 10)); err != nil {
+		if err := pressureBlocker.Resize(remainingHeadroom() - (exactNeed + slack)); err != nil {
 			pressureBlocker.Close()
 			_ = txReuse.Close()
 			t.Fatal(err)
 		}
-		if err := txReuse.InsertBatchInto("row_tight", [][]byte{[]byte("r-16")}, [][]byte{[]byte(`{"v":16}`)}); err != nil {
+		if err := txReuse.InsertBatchInto("row_tight", [][]byte{[]byte("r-16")}, [][]byte{doc17}); err != nil {
 			pressureBlocker.Close()
 			_ = txReuse.Close()
 			t.Fatalf("17th single-row insert under pressure failed: %v", err)
@@ -1651,6 +1692,17 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 			t.Fatalf("17th row under pressure cap=%d, want %d", cap17, wantSameChargeCap)
 		}
 		for idx := 17; idx < cap17; idx++ {
+			// Keep headroom below doubledNeed while leaving room for the single-row insert.
+			if err := pressureBlocker.Resize(0); err != nil {
+				pressureBlocker.Close()
+				_ = txReuse.Close()
+				t.Fatal(err)
+			}
+			if err := pressureBlocker.Resize(remainingHeadroom() - (exactNeed + slack)); err != nil {
+				pressureBlocker.Close()
+				_ = txReuse.Close()
+				t.Fatal(err)
+			}
 			id := []byte(fmt.Sprintf("r-%02d", idx))
 			doc := []byte(fmt.Sprintf(`{"v":%d}`, idx))
 			if err := txReuse.InsertBatchInto("row_tight", [][]byte{id}, [][]byte{doc}); err != nil {
@@ -1669,6 +1721,128 @@ func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.
 		if err := txReuse.Commit(); err != nil {
 			t.Fatalf("repeated single-row inserts under pressure Commit failed: %v", err)
 		}
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnDeleteBatchLargeDuplicateAndPrecedence(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "del_large")
+
+	const n = 48
+	seedIDs := make([][]byte, 2*n)
+	seedDocs := make([][]byte, 2*n)
+	for i := 0; i < 2*n; i++ {
+		seedIDs[i] = []byte(fmt.Sprintf("k-%03d", i))
+		seedDocs[i] = []byte(fmt.Sprintf(`{"i":%d}`, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.InsertBatch(seedIDs, seedDocs); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Late duplicate in >16 unsorted batch returns ErrDuplicateDocumentID.
+	dupBatch := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		dupBatch[i] = seedIDs[n-1-i]
+	}
+	dupBatch[n-1] = seedIDs[n-1-3] // duplicates index 3
+	txDup, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txDup.DeleteBatch(dupBatch); !errors.Is(err, ErrDuplicateDocumentID) {
+		_ = txDup.Close()
+		t.Fatalf("late duplicate DeleteBatch err=%v, want %v", err, ErrDuplicateDocumentID)
+	}
+	if err := txDup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Empty ID before duplicate returns empty-ID error (not ErrDuplicateDocumentID).
+	emptyFirst := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		emptyFirst[i] = seedIDs[n-1-i]
+	}
+	emptyFirst[20] = nil
+	emptyFirst[35] = emptyFirst[2]
+	txEmptyFirst, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txEmptyFirst.DeleteBatch(emptyFirst); err == nil || errors.Is(err, ErrDuplicateDocumentID) {
+		_ = txEmptyFirst.Close()
+		t.Fatalf("empty-before-dup DeleteBatch err=%v, want non-nil empty-id error", err)
+	}
+	if err := txEmptyFirst.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Duplicate before empty ID returns ErrDuplicateDocumentID (not empty-ID error).
+	dupFirst := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		dupFirst[i] = seedIDs[n-1-i]
+	}
+	dupFirst[20] = dupFirst[2]
+	dupFirst[35] = nil
+	txDupFirst, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txDupFirst.DeleteBatch(dupFirst); !errors.Is(err, ErrDuplicateDocumentID) {
+		_ = txDupFirst.Close()
+		t.Fatalf("dup-before-empty DeleteBatch err=%v, want %v", err, ErrDuplicateDocumentID)
+	}
+	if err := txDupFirst.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Distinct >16 unsorted batch (0..n-1 reversed) + distinct >16 ascending
+	//    batch (n..2n-1) both delete cleanly and persist after commit.
+	revIDs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		revIDs[i] = seedIDs[n-1-i]
+	}
+	txDel, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := txDel.DeleteBatch(revIDs); err != nil || removed != n {
+		_ = txDel.Close()
+		t.Fatalf("unsorted DeleteBatch(48) = (%d, %v), want (%d, nil)", removed, err, n)
+	}
+	if removed, err := txDel.DeleteBatch(seedIDs[n : 2*n]); err != nil || removed != n {
+		_ = txDel.Close()
+		t.Fatalf("ascending DeleteBatch(48) = (%d, %v), want (%d, nil)", removed, err, n)
+	}
+	if err := txDel.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	verify, err := mgr.nativeJSON.Begin("del_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range seedIDs {
+		if _, err := verify.Get(id); !errors.Is(err, tree.ErrKeyNotFound) {
+			_ = verify.Close()
+			t.Fatalf("deleted key %q Get err=%v, want %v", id, err, tree.ErrKeyNotFound)
+		}
+	}
+	if err := verify.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := closeAll(); err != nil {

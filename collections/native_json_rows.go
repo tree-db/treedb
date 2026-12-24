@@ -743,6 +743,41 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 	return retained, err
 }
 
+func (t *NativeJSONTxn) hasBudgetHeadroom(need uint64) bool {
+	if t.core == nil {
+		return false
+	}
+	alloc := t.core.NativeAllocator()
+	if alloc == nil {
+		return true
+	}
+	budget, ok := alloc.(*memtable.COWBudget)
+	if !ok || budget == nil {
+		return false
+	}
+	if budget.HasFastHeadroom(need) {
+		return true
+	}
+	st := budget.Stats()
+	lim := budget.Limits()
+	if st.ReservedBytes > lim.MaxInFlightBytes || lim.MaxInFlightBytes-st.ReservedBytes < need {
+		return false
+	}
+	if st.TotalBytes > lim.MaxTotalBytes || lim.MaxTotalBytes-st.TotalBytes < need {
+		return false
+	}
+	retiredUsed := st.HistoryBytes
+	if st.ReservedBytes > ^uint64(0)-retiredUsed {
+		return false
+	}
+	retiredUsed += st.ReservedBytes
+	if st.DeferredBytes > ^uint64(0)-retiredUsed {
+		return false
+	}
+	retiredUsed += st.DeferredBytes
+	return retiredUsed <= lim.MaxRetiredBytes && lim.MaxRetiredBytes-retiredUsed >= need
+}
+
 func nativeInsertMemberPayloadCharge(name string, docCount, totalIDBytes, totalDocBytes int) (uint64, bool) {
 	if docCount < 0 || totalIDBytes < 0 || totalDocBytes < 0 {
 		return 0, false
@@ -2069,14 +2104,14 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 					targetCap := sameChargeCap
 					if geometricCap > sameChargeCap && uint64(geometricCap) <= ^uint64(0)/rowSize {
 						doubledCharge := memtable.COWAllocationCharge(uint64(geometricCap) * rowSize)
-						// Only double beyond sameChargeCap when ample COW headroom
-						// exists beyond doubledCharge plus the mandatory downstream
-						// WAL payload and member-slot charges.
+						// Double beyond sameChargeCap whenever the doubled backing
+						// plus mandatory downstream WAL payload and member-slot
+						// charges fit in remaining COW headroom.
 						memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
 						slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
 						if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {
 							downstream := memberCharge + slotCharge
-							if doubledCharge <= ^uint64(0)-downstream && t.hasSpeculativeHeadroom(doubledCharge+downstream) {
+							if doubledCharge <= ^uint64(0)-downstream && t.hasBudgetHeadroom(doubledCharge+downstream) {
 								targetCap = geometricCap
 							}
 						}
@@ -2568,46 +2603,71 @@ func (t *NativeJSONTxn) DeleteBatchFrom(name string, ids [][]byte) (count int, r
 	if err := t.admitRowControls(g, len(ids)); err != nil {
 		return 0, err
 	}
-	var inlineTrackedIDs [32][]byte
-	var trackedIDs [][]byte
-	if len(ids) > 1 {
-		canBatch := true
-		for i, id := range ids {
-			if len(id) == 0 {
-				canBatch = false
-				break
+	firstEmptyIdx := len(ids)
+	for i, id := range ids {
+		if len(id) == 0 {
+			firstEmptyIdx = i
+			break
+		}
+	}
+	firstDupIdx := len(ids)
+	if firstEmptyIdx > 1 {
+		prefix := firstEmptyIdx
+		if prefix <= 16 {
+			for i := 1; i < prefix && firstDupIdx == len(ids); i++ {
+				for _, prior := range ids[:i] {
+					if bytes.Equal(ids[i], prior) {
+						firstDupIdx = i
+						break
+					}
+				}
 			}
-			for _, prior := range ids[:i] {
-				if bytes.Equal(id, prior) {
-					canBatch = false
+		} else {
+			strictlyAscending := true
+			for i := 1; i < prefix; i++ {
+				if bytes.Compare(ids[i-1], ids[i]) >= 0 {
+					strictlyAscending = false
 					break
 				}
 			}
-			if !canBatch {
-				break
+			if !strictlyAscending {
+				// One int per item is already admitted by admitRowControls.
+				order := make([]int, prefix)
+				for i := range order {
+					order[i] = i
+				}
+				slices.SortFunc(order, func(a, b int) int {
+					if c := bytes.Compare(ids[a], ids[b]); c != 0 {
+						return c
+					}
+					return cmp.Compare(a, b)
+				})
+				for k := 1; k < prefix; k++ {
+					if bytes.Equal(ids[order[k-1]], ids[order[k]]) && order[k] < firstDupIdx {
+						firstDupIdx = order[k]
+					}
+				}
 			}
 		}
-		if canBatch {
-			if len(ids) <= len(inlineTrackedIDs) {
-				trackedIDs = inlineTrackedIDs[:len(ids)]
-			} else {
-				trackedIDs = make([][]byte, len(ids))
-			}
-			if err := t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
-				return ids[i]
-			}, trackedIDs); err != nil {
-				return 0, err
-			}
+	}
+	var inlineTrackedIDs [32][]byte
+	var trackedIDs [][]byte
+	if len(ids) > 1 && firstEmptyIdx == len(ids) && firstDupIdx == len(ids) {
+		if len(ids) <= len(inlineTrackedIDs) {
+			trackedIDs = inlineTrackedIDs[:len(ids)]
+		} else {
+			trackedIDs = make([][]byte, len(ids))
+		}
+		if err := t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
+			return ids[i]
+		}, trackedIDs); err != nil {
+			return 0, err
 		}
 	}
 	removed := make([][]byte, 0, len(ids))
 	for i, id := range ids {
-		if trackedIDs == nil {
-			for _, prior := range ids[:i] {
-				if bytes.Equal(id, prior) {
-					return 0, ErrDuplicateDocumentID
-				}
-			}
+		if i == firstDupIdx {
+			return 0, ErrDuplicateDocumentID
 		}
 		if err := t.admitRowDocument(g, id, nil); err != nil {
 			return 0, err

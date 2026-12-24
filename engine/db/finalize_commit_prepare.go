@@ -183,39 +183,38 @@ func (g *publishPrepareGate) Unlock() {
 	g.mu.Unlock()
 }
 
-// durablePublishGate serializes durable root publication like sync.Mutex while
-// supporting context-cancellable acquisition (LockContext) that removes
-// cancelled waiters cleanly from the queue without leaving background
-// goroutines blocked on the mutex.
+type durablePublishWaiter struct {
+	ready chan struct{}
+	done  bool
+}
+
+// durablePublishGate serializes durable root publication with strict FIFO
+// waiter handoff so queued waiters cannot be starved by continuous publishers,
+// while supporting context-cancellable acquisition (LockContext) that removes
+// cancelled waiters directly from the queue without leaving background
+// goroutines behind.
 type durablePublishGate struct {
 	mu      sync.Mutex
-	cond    *sync.Cond
 	locked  bool
-	waiters int
+	waiters []*durablePublishWaiter
 }
 
 func (g *durablePublishGate) Lock() {
 	g.mu.Lock()
-	if !g.locked {
+	if !g.locked && len(g.waiters) == 0 {
 		g.locked = true
 		g.mu.Unlock()
 		return
 	}
-	if g.cond == nil {
-		g.cond = sync.NewCond(&g.mu)
-	}
-	g.waiters++
-	for g.locked {
-		g.cond.Wait()
-	}
-	g.waiters--
-	g.locked = true
+	w := &durablePublishWaiter{ready: make(chan struct{})}
+	g.waiters = append(g.waiters, w)
 	g.mu.Unlock()
+	<-w.ready
 }
 
 func (g *durablePublishGate) TryLock() bool {
 	g.mu.Lock()
-	if g.locked {
+	if g.locked || len(g.waiters) > 0 {
 		g.mu.Unlock()
 		return false
 	}
@@ -230,10 +229,17 @@ func (g *durablePublishGate) Unlock() {
 		g.mu.Unlock()
 		panic("treedb: Unlock of unlocked durablePublishGate")
 	}
-	g.locked = false
-	if g.waiters > 0 && g.cond != nil {
-		g.cond.Broadcast()
+	if len(g.waiters) > 0 {
+		w := g.waiters[0]
+		copy(g.waiters, g.waiters[1:])
+		g.waiters[len(g.waiters)-1] = nil
+		g.waiters = g.waiters[:len(g.waiters)-1]
+		w.done = true
+		close(w.ready)
+		g.mu.Unlock()
+		return
 	}
+	g.locked = false
 	g.mu.Unlock()
 }
 
@@ -246,7 +252,7 @@ func (g *durablePublishGate) LockContext(ctx context.Context) bool {
 		return true
 	}
 	g.mu.Lock()
-	if !g.locked {
+	if !g.locked && len(g.waiters) == 0 {
 		if ctx.Err() != nil {
 			g.mu.Unlock()
 			return false
@@ -255,36 +261,37 @@ func (g *durablePublishGate) LockContext(ctx context.Context) bool {
 		g.mu.Unlock()
 		return true
 	}
-	if g.cond == nil {
-		g.cond = sync.NewCond(&g.mu)
-	}
-	g.waiters++
-	stopCancel := context.AfterFunc(ctx, func() {
-		g.mu.Lock()
-		g.cond.Broadcast()
-		g.mu.Unlock()
-	})
-	defer stopCancel()
-	for g.locked {
+	w := &durablePublishWaiter{ready: make(chan struct{})}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+
+	select {
+	case <-w.ready:
 		if ctx.Err() != nil {
-			g.waiters--
+			g.Unlock()
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		g.mu.Lock()
+		if !w.done {
+			for i, cand := range g.waiters {
+				if cand == w {
+					copy(g.waiters[i:], g.waiters[i+1:])
+					g.waiters[len(g.waiters)-1] = nil
+					g.waiters = g.waiters[:len(g.waiters)-1]
+					break
+				}
+			}
+			w.done = true
 			g.mu.Unlock()
 			return false
 		}
-		g.cond.Wait()
-	}
-	if ctx.Err() != nil {
-		g.waiters--
-		if g.waiters > 0 {
-			g.cond.Broadcast()
-		}
 		g.mu.Unlock()
+		// Unlock already handed ownership to w before cancellation locked g.mu.
+		g.Unlock()
 		return false
 	}
-	g.waiters--
-	g.locked = true
-	g.mu.Unlock()
-	return true
 }
 
 // finalizeCommitPrepareGuard keeps value-log GC from scanning reachability and

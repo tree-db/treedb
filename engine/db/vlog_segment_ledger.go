@@ -140,18 +140,67 @@ func newValueLogLedgerCoalescedDeltaFromRefDelta(delta *valueLogRefDelta) *value
 	return cd
 }
 
-func cloneValueLogLedgerCatchupStep(st valueLogLedgerCatchupStep) valueLogLedgerCatchupStep {
-	if st.coalesced != nil {
-		entries := make(map[uint32]valueLogLedgerCoalescedEntry, len(st.coalesced.entries))
-		for k, v := range st.coalesced.entries {
-			entries[k] = v
-		}
-		st.coalesced = &valueLogLedgerCoalescedDelta{
-			entries:  entries,
-			overflow: st.coalesced.overflow,
-		}
+// preflightCoalesceValueLogLedgerCatchupSteps checks continuity and computes
+// the resulting entry count in O(len(src)) without copying dst's accumulated
+// coalesced map, allowing accepted pairs to merge in place.
+func preflightCoalesceValueLogLedgerCatchupSteps(dst, src valueLogLedgerCatchupStep) (int, bool) {
+	if dst.indexID == 0 ||
+		dst.indexID != src.indexID ||
+		src.startCommitSeq != dst.commitSeq+1 ||
+		src.oldUserRootID != dst.newUserRootID ||
+		src.oldSysRootID != dst.newSysRootID ||
+		(dst.delta == nil && dst.coalesced == nil) ||
+		(src.delta == nil && src.coalesced == nil) {
+		return 0, false
 	}
-	return st
+	if dst.coalesced != nil {
+		count := len(dst.coalesced.entries)
+		if src.coalesced != nil {
+			for fileID := range src.coalesced.entries {
+				if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+					continue
+				}
+				if _, exists := dst.coalesced.entries[fileID]; !exists {
+					count++
+				}
+			}
+			return count, true
+		}
+		_ = src.delta.forEachChange(func(fileID uint32, change int64) error {
+			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+				return nil
+			}
+			if _, exists := dst.coalesced.entries[fileID]; !exists {
+				count++
+			}
+			return nil
+		})
+		return count, true
+	}
+	// dst is an uncoalesced single-commit delta; compute exact merged count
+	// against src without modifying either step.
+	seen := make(map[uint32]struct{}, dst.delta.estimatedLedgerCatchupRefEntries()+4)
+	_ = dst.delta.forEachChange(func(fileID uint32, change int64) error {
+		if fileID != 0 && isOrdinaryValueLogFileID(fileID) && change != 0 {
+			seen[fileID] = struct{}{}
+		}
+		return nil
+	})
+	if src.coalesced != nil {
+		for fileID := range src.coalesced.entries {
+			if fileID != 0 && isOrdinaryValueLogFileID(fileID) {
+				seen[fileID] = struct{}{}
+			}
+		}
+	} else {
+		_ = src.delta.forEachChange(func(fileID uint32, change int64) error {
+			if fileID != 0 && isOrdinaryValueLogFileID(fileID) && change != 0 {
+				seen[fileID] = struct{}{}
+			}
+			return nil
+		})
+	}
+	return len(seen), true
 }
 
 func coalesceValueLogLedgerCatchupSteps(dst *valueLogLedgerCatchupStep, src valueLogLedgerCatchupStep) bool {
@@ -1482,32 +1531,37 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					if mergeIdx < 0 {
 						break
 					}
-					first := cloneValueLogLedgerCatchupStep(*l.catchup.at(mergeIdx))
+					firstPtr := l.catchup.at(mergeIdx)
 					second := *l.catchup.at(mergeIdx + 1)
-					prevEntries := first.entries + second.entries
-					if !coalesceValueLogLedgerCatchupSteps(&first, second) {
+					prevEntries := firstPtr.entries + second.entries
+					mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*firstPtr, second)
+					if !canMerge {
 						break
 					}
-					nextTotal := l.catchupEntries - prevEntries + first.entries
-					if first.entries > valueLogSegmentLedgerMaxCatchupEntries || nextTotal > l.catchupEntries && nextTotal > valueLogSegmentLedgerMaxCatchupEntries {
+					nextTotal := l.catchupEntries - prevEntries + mergedEntries
+					if mergedEntries > valueLogSegmentLedgerMaxCatchupEntries || (nextTotal > l.catchupEntries && nextTotal > valueLogSegmentLedgerMaxCatchupEntries) {
 						break
 					}
-					l.catchup.replaceMergedPair(mergeIdx, first)
-					l.catchupEntries = nextTotal
+					if !coalesceValueLogLedgerCatchupSteps(firstPtr, second) {
+						break
+					}
+					merged := *firstPtr
+					l.catchup.replaceMergedPair(mergeIdx, merged)
+					l.catchupEntries = l.catchupEntries - prevEntries + merged.entries
 				}
 				// Before evicting, try merging the incoming step into the tail
-				// when its boundary is unprotected and the merged deque fits
-				// both caps; leave the original tail untouched if rejected.
+				// in place when its boundary is unprotected and preflight proves
+				// continuity + cap compliance; leave tail untouched if rejected.
 				if l.catchup.len() >= 1 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.isCatchupBoundaryProtectedLocked(newStep) {
 					tailPtr := l.catchup.at(l.catchup.len() - 1)
-					candTail := cloneValueLogLedgerCatchupStep(*tailPtr)
-					prevTail := candTail.entries
-					if coalesceValueLogLedgerCatchupSteps(&candTail, newStep) {
-						nextTotal := l.catchupEntries - prevTail + candTail.entries
-						if nextTotal <= valueLogSegmentLedgerMaxCatchupEntries {
-							*tailPtr = candTail
-							l.catchupEntries = nextTotal
-							newStep.indexID = 0 // consumed into tail
+					prevTail := tailPtr.entries
+					if mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*tailPtr, newStep); canMerge {
+						nextTotal := l.catchupEntries - prevTail + mergedEntries
+						if mergedEntries <= valueLogSegmentLedgerMaxCatchupEntries && nextTotal <= valueLogSegmentLedgerMaxCatchupEntries {
+							if coalesceValueLogLedgerCatchupSteps(tailPtr, newStep) {
+								l.catchupEntries = l.catchupEntries - prevTail + tailPtr.entries
+								newStep.indexID = 0 // consumed into tail
+							}
 						}
 					}
 				}

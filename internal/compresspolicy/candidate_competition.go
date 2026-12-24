@@ -956,24 +956,44 @@ func CompeteCandidates(
 		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) {
 		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
 	}
-	var detReg *CodecRegistry
-	if intent.CalibrationMode == CalibrationDeterministicPriors {
-		detReg = intent.Registry
+	var detStackBuf [12]CandidateObservation
+	if intent.CalibrationMode == CalibrationDeterministicPriors && len(cands) > 0 {
+		detReg := intent.Registry
 		if detReg == nil {
 			detReg = DefaultCodecRegistry()
 		}
-	}
-	effectiveCPUNs := func(obs CandidateObservation) int64 {
-		if detReg != nil && obs.RawBytes > 0 {
-			if desc, ok := detReg.Lookup(obs.ID); ok {
-				priors := desc.PriorsForBytes(obs.RawBytes)
-				sum := (priors.PriorEncodeNsPerKiB + priors.PriorDecodeNsPerKiB) * float64(obs.RawBytes) / 1024.0
-				if sum > 0 {
-					return int64(sum)
+		var work []CandidateObservation
+		if len(cands) <= len(detStackBuf) {
+			work = detStackBuf[:len(cands)]
+		} else {
+			work = make([]CandidateObservation, len(cands))
+		}
+		copy(work, cands)
+		for i := range work {
+			if work[i].RawBytes <= 0 {
+				continue
+			}
+			desc, ok := detReg.Lookup(work[i].ID)
+			if !ok {
+				continue
+			}
+			priors := desc.PriorsForBytes(work[i].RawBytes)
+			if priors.PriorEncodeNsPerKiB > 0 {
+				enc := int64(priors.PriorEncodeNsPerKiB * float64(work[i].RawBytes) / 1024.0)
+				if enc < 1 {
+					enc = 1
 				}
+				work[i].EncodeNs = enc
+			}
+			if priors.PriorDecodeNsPerKiB > 0 {
+				dec := int64(priors.PriorDecodeNsPerKiB * float64(work[i].RawBytes) / 1024.0)
+				if dec < 1 {
+					dec = 1
+				}
+				work[i].DecodeNs = dec
 			}
 		}
-		return obs.TotalCPUNs()
+		cands = work
 	}
 	effObj := resolveCompetitionObjective(intent, obj)
 	effLim := normalizeCompetitionLimits(intent, effObj, lim)
@@ -1104,7 +1124,7 @@ func CompeteCandidates(
 			incumbentNet = net
 			incumbentRatio = ratio
 		}
-		if cpu := effectiveCPUNs(obs); cpu > 0 {
+		if cpu := obs.TotalCPUNs(); cpu > 0 {
 			tp := float64(obs.RawBytes) / float64(cpu)
 			if tp > fastestTP {
 				fastestTP = tp
@@ -1178,7 +1198,7 @@ func CompeteCandidates(
 			return 1.0 / ratio, net, ratio
 		}
 		tp := fastestTP
-		if cpu := effectiveCPUNs(obs); cpu > 0 {
+		if cpu := obs.TotalCPUNs(); cpu > 0 {
 			tp = float64(obs.RawBytes) / float64(cpu)
 		} else if !obs.ID.IsRaw() {
 			tp = 0

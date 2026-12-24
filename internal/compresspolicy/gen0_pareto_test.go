@@ -369,6 +369,25 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if !Gen0CandidateAllowed(zstdPin, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
 		t.Fatalf("expected Gen0CandidateAllowed to allow pinned ZSTD under BalanceReadLatency+ModeBlock")
 	}
+	// CalibrationDeterministicPriors evaluates MaxDecodeNsPerByte against priors,
+	// not zero/huge wall-clock EncodeNs/DecodeNs observations.
+	cZeroWall := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+	}
+	limDec := CompetitionLimits{MaxDecodeNsPerByte: 5.0}
+	rZero, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, limDec, 0, cZeroWall)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, zero wall): %v", err)
+	}
+	rSlowLim, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, limDec, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, slow wall with lim): %v", err)
+	}
+	if rZero.Winner != rSlowLim.Winner || rZero.EligibleCount != rSlowLim.EligibleCount {
+		t.Fatalf("deterministic priors validation differed by wall time: zero=%+v slow=%+v", rZero, rSlowLim)
+	}
 }
 
 func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {

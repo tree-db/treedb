@@ -1172,6 +1172,7 @@ type BackgroundColumnCompactionController struct {
 
 	stopOnce        sync.Once
 	unregisterClose func()
+	cycleMu         sync.Mutex
 
 	mu                        sync.Mutex
 	running                   bool
@@ -1717,6 +1718,11 @@ func isBackgroundCompactionRetryablePreApplyTree(err error) bool {
 func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
+		return
+	}
+	ctrl.cycleMu.Lock()
+	defer ctrl.cycleMu.Unlock()
+	if c.db.IsClosing() || ctrl.ctx.Err() != nil {
 		return
 	}
 

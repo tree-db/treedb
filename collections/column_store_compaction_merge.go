@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
@@ -2943,6 +2944,10 @@ func columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey []byte, prior []c
 }
 
 func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, windows [][]uint64, opts ColumnStoreCompactOptions, initialStats ColumnStoreCompactStats) (ColumnStoreCompactStats, error) {
+	return c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, initialStats, 0)
+}
+
+func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx context.Context, windows [][]uint64, opts ColumnStoreCompactOptions, initialStats ColumnStoreCompactStats, mutationLockTimeout time.Duration) (ColumnStoreCompactStats, error) {
 	stats := initialStats
 	if len(windows) == 0 {
 		return stats, nil
@@ -3701,6 +3706,15 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				baseRootIDs[locatorRootName] = locatorBaseRoot
 			}
 			preflight := c.columnStoreCompactionRootDescriptorPreflight(state, rootNames, baseRootIDs)
+			unlock, err := c.lockMutationWithOptionalTimeout(ctx, mutationLockTimeout)
+			if err != nil {
+				_ = deltaIter.Close()
+				if locatorIter != nil {
+					_ = locatorIter.Close()
+				}
+				closeState()
+				return stats, cleanupWave(err)
+			}
 			publishResources := mergedStableResources
 			mergedStableResources = nil
 			orderedInputs := []backenddb.StorageMaintenanceRootDeltaPublishInput{
@@ -3729,6 +3743,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			)
 			closeState()
 			if err != nil {
+				unlock.Unlock()
 				if columnAssetRewritePublishFailedBeforeApply(err) {
 					if errors.Is(err, ErrConcurrentMutation) && attempt < maxInsertOnlyMergePublishRetries {
 						if cleanupErr := cleanupWave(nil); cleanupErr != nil {
@@ -3741,6 +3756,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				return stats, err
 			}
 			if len(rootIDs) != len(rootNames) || rootIDs[0] == 0 {
+				unlock.Unlock()
 				return stats, unexpectedOrderedRootCountError(state.meta.Name, len(rootNames), len(rootIDs))
 			}
 			wavePhysBytes := waveSkippedPhysBytes
@@ -3767,6 +3783,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 			c.invalidateTypedGraphPublication()
+			unlock.Unlock()
 			slotResults = nil
 			scanCtx = nil
 			waveItems = nil

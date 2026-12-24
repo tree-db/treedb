@@ -182,6 +182,19 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	return c.columnStoreCompactWithLockTimeout(ctx, opts, 0)
 }
 
+func (c *Collection) lockMutationWithOptionalTimeout(ctx context.Context, timeout time.Duration) (collectionMutationUnlock, error) {
+	lockCtx := ctx
+	var lockCancel context.CancelFunc
+	if timeout > 0 {
+		lockCtx, lockCancel = autoMaintainBoundedSubContext(ctx, timeout)
+	}
+	unlock, err := c.lockMutationWithContext(lockCtx)
+	if lockCancel != nil {
+		lockCancel()
+	}
+	return unlock, err
+}
+
 func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts ColumnStoreCompactOptions, mutationLockTimeout time.Duration) (ColumnStoreCompactStats, error) {
 	var stats ColumnStoreCompactStats
 	if c == nil {
@@ -228,20 +241,8 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	} else if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}
-	lockCtx := ctx
-	var lockCancel context.CancelFunc
-	if mutationLockTimeout > 0 {
-		lockCtx, lockCancel = autoMaintainBoundedSubContext(ctx, mutationLockTimeout)
-	}
-	unlock, err := c.lockMutationWithContext(lockCtx)
-	if lockCancel != nil {
-		lockCancel()
-	}
-	if err != nil {
-		return stats, err
-	}
-	stats, err = c.columnStoreCompact(ctx, opts)
-	unlock.Unlock()
+	var err error
+	stats, err = c.columnStoreCompactWithPublishLock(ctx, opts, mutationLockTimeout)
 	if stats.Compacted {
 		c.invalidateTypedGraphPublication()
 		c.invalidateOnlineVectorStates()
@@ -332,6 +333,10 @@ func canonicalCompactionTypedColumnCompression(raw ColumnStoreTypedColumnCompres
 }
 
 func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
+	return c.columnStoreCompactWithPublishLock(ctx, opts, 0)
+}
+
+func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts ColumnStoreCompactOptions, mutationLockTimeout time.Duration) (ColumnStoreCompactStats, error) {
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
 		defer closeState()
@@ -382,7 +387,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 
 	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		if opts.GlobalSortMerge {
-			gsStats, handled, err := c.columnStoreCompactGlobalSortMerge(ctx, state, opts, stats, &closeState)
+			gsStats, handled, err := c.columnStoreCompactGlobalSortMerge(ctx, state, opts, stats, &closeState, mutationLockTimeout)
 			if err != nil || handled {
 				return gsStats, err
 			}
@@ -394,7 +399,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		if !hasMutation {
 			closeState()
 			closeState = nil
-			return c.columnStoreCompactInsertOnlyMerge(ctx, windows, opts, stats)
+			return c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, stats, mutationLockTimeout)
 		}
 	}
 
@@ -541,6 +546,18 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		baseRootIDs[locatorRootName] = locatorBaseRoot
 	}
 	preflight := c.columnStoreCompactionRootDescriptorPreflight(state, rootNames, baseRootIDs)
+	// Acquire domain.mutationMu only for the brief publish + catalog/meta
+	// update critical section so foreground writes are never blocked across
+	// snapshot materialization, column compression, or locator construction.
+	unlock, err := c.lockMutationWithOptionalTimeout(ctx, mutationLockTimeout)
+	if err != nil {
+		_ = deltaIter.Close()
+		if locatorIter != nil {
+			_ = locatorIter.Close()
+		}
+		return stats, cleanupPrepared(err)
+	}
+	defer unlock.Unlock()
 	// The maintenance publisher owns and releases the producer closure once it
 	// is attached to the candidate durable slot.
 	durableResources := prepared.stableResources

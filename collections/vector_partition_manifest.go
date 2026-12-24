@@ -3217,6 +3217,7 @@ func (c *Collection) ReclaimVectorPartitionGenerationV1(ctx context.Context, ind
 				return s.persistVectorPartitionRewriteDebtV1(records, oldRefs)
 			},
 			releaseVectorPartitionReclaimIDs: reclaimIDs,
+			mutationLocked:                   true,
 		})
 		if err != nil {
 			return err

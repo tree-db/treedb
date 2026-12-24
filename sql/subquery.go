@@ -35,6 +35,12 @@ func (b *memBudget) canPreallocValuesSlab(rows, cols int) bool {
 	return b.canPreallocBytes(rows, cols, int64(unsafe.Sizeof(query.Value{})))
 }
 
+// canPreallocUpdateOpsSlab reports whether eagerly allocating rows*assigns
+// compiledUpdateOp slots fits within the remaining query memory budget.
+func (b *memBudget) canPreallocUpdateOpsSlab(rows, assigns int) bool {
+	return b.canPreallocBytes(rows, assigns, int64(unsafe.Sizeof(compiledUpdateOp{})))
+}
+
 // canPreallocBytes reports whether eagerly allocating rows*cols elements of
 // elemBytes fits within the remaining query memory budget and hard cell cap.
 func (b *memBudget) canPreallocBytes(rows, cols int, elemBytes int64) bool {

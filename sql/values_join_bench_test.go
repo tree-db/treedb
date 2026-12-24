@@ -129,6 +129,14 @@ func TestValuesSlabAndMultiDMLFastPathCorrectness(t *testing.T) {
 		t.Fatalf("shadow qualified-name rows affected = %d, want 0", n)
 	}
 	checkBal(1, 750)
+	resShadowDottedQual, err := db.Exec(`UPDATE vals_acct AS "v.x" SET balance = balance + v.d FROM (VALUES (1, 50)) AS v("x.balance", d) WHERE "v.x".id = v."x.balance"`)
+	if err != nil {
+		t.Fatalf("shadow dotted-qualified update: %v", err)
+	}
+	if n, _ := resShadowDottedQual.RowsAffected(); n != 0 {
+		t.Fatalf("shadow dotted-qualified rows affected = %d, want 0", n)
+	}
+	checkBal(1, 750)
 
 	// 7. Float literals (including -0.0) and boolean literals in VALUES.
 	rowsLit, err := db.Query(`SELECT a, b, c, d FROM (VALUES (-0.0, 1.25, -2.5, true), (0.0, -3.5, 4.0, false)) AS v(a, b, c, d)`)
@@ -186,6 +194,40 @@ func TestValuesSlabAndMultiDMLFastPathCorrectness(t *testing.T) {
 	}
 	if _, err := budgetEC.evalValuesList(budgetStmt.(*SelectStmt), nil); err == nil {
 		t.Fatalf("expected evalValuesList to fail under tight memBudget")
+	}
+}
+
+func TestMemBudgetCanPreallocSlabBounds(t *testing.T) {
+	var nilBudget *memBudget
+	if !nilBudget.canPreallocBytes(10, 4, 80) {
+		t.Fatalf("nil budget should allow bounded slab")
+	}
+	if nilBudget.canPreallocBytes(0, 4, 80) || nilBudget.canPreallocBytes(10, 0, 80) || nilBudget.canPreallocBytes(10, 4, 0) {
+		t.Fatalf("non-positive dimensions must return false")
+	}
+	if nilBudget.canPreallocBytes((1<<24)+1, 1, 80) {
+		t.Fatalf("cell count above 1<<24 cap must return false")
+	}
+	if (&memBudget{limit: 0}).canPreallocBytes(10, 4, 80) != true {
+		t.Fatalf("limit <= 0 should allow bounded slab")
+	}
+	if (&memBudget{used: 100, limit: 50}).canPreallocBytes(1, 1, 8) {
+		t.Fatalf("used > limit must return false")
+	}
+	if (&memBudget{used: 0, limit: math.MaxInt64}).canPreallocBytes(1000, 1000, math.MaxInt64/100) {
+		t.Fatalf("cells*elemBytes overflow must return false")
+	}
+	if !(&memBudget{used: 20, limit: 100}).canPreallocBytes(2, 4, 10) {
+		t.Fatalf("exact boundary used == limit - est must return true")
+	}
+	if (&memBudget{used: 21, limit: 100}).canPreallocBytes(2, 4, 10) {
+		t.Fatalf("1 byte over boundary must return false")
+	}
+	if (&memBudget{used: 0, limit: 100}).canPreallocUpdateOpsSlab(1, 1) {
+		t.Fatalf("update op slab larger than limit must return false")
+	}
+	if !(&memBudget{used: 0, limit: 4096}).canPreallocValuesSlab(2, 4) {
+		t.Fatalf("small values slab within budget must return true")
 	}
 }
 

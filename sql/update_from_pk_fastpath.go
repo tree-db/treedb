@@ -315,6 +315,11 @@ func extractMultiDMLPKJoinCol(
 				}
 				return false, -1, false
 			}
+			if strings.ContainsRune(qual, '.') || strings.ContainsRune(col, '.') {
+				// Quoted identifiers containing '.' (e.g. v."x.balance" against target
+				// alias "v.x") can collide with target-first entries in joinedTbl.colIndex.
+				return false, -1, false
+			}
 			idx, found := fromTbl.colIndex[qual+"."+col]
 			if found {
 				return false, idx, true

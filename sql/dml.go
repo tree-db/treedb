@@ -4817,8 +4817,12 @@ func evalMultiUpdateOps(
 			activeAssigns++
 		}
 	}
+	var opsBudget *memBudget
+	if res.ec != nil {
+		opsBudget = res.ec.budget
+	}
 	var opsSlab []compiledUpdateOp
-	if activeAssigns > 0 && len(res.joinedTbl.rows) > 0 && len(res.joinedTbl.rows) <= (1<<30)/activeAssigns {
+	if opsBudget.canPreallocUpdateOpsSlab(len(res.joinedTbl.rows), activeAssigns) {
 		opsSlab = make([]compiledUpdateOp, len(res.joinedTbl.rows)*activeAssigns)
 	}
 	opsSlabPos := 0
@@ -5380,7 +5384,7 @@ func tryCompileMultiUpdateIntDeltaOps(
 		opsBudget = joinRes.ec.budget
 	}
 	var opsSlab []compiledUpdateOp
-	if opsBudget.canPreallocBytes(nRows, nAssign, 64) {
+	if opsBudget.canPreallocUpdateOpsSlab(nRows, nAssign) {
 		opsSlab = make([]compiledUpdateOp, nRows*nAssign)
 	}
 	opsSlabPos := 0

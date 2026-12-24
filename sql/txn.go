@@ -5572,13 +5572,19 @@ func executeSelectInTx(
 		}
 	}
 
+	releaseStagedRowPayloads := func(sr *stagedRow) {
+		clear(sr.row.Values)
+		clear(sr.orderVals)
+	}
+
 	applyDistinct := func(rows []stagedRow) []stagedRow {
 		if !plan.Distinct || len(rows) <= 1 {
 			return rows
 		}
 		seen := make(map[uint64][]int, len(rows))
 		deduped := rows[:0]
-		for _, sr := range rows {
+		for i := range rows {
+			sr := rows[i]
 			h := query.HashValueTuple(sr.row.Values)
 			dup := false
 			for _, prevIdx := range seen[h] {
@@ -5590,8 +5596,11 @@ func executeSelectInTx(
 			if !dup {
 				seen[h] = append(seen[h], len(deduped))
 				deduped = append(deduped, sr)
+			} else {
+				releaseStagedRowPayloads(&sr)
 			}
 		}
+		clear(rows[len(deduped):])
 		return deduped
 	}
 
@@ -5629,6 +5638,7 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
+						releaseStagedRowPayloads(&sr)
 						continue
 					}
 					if refreshed || anyRefreshed {
@@ -5647,6 +5657,7 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							releaseStagedRowPayloads(&sr)
 							anyRefreshed = true
 							continue
 						}
@@ -5658,6 +5669,7 @@ func executeSelectInTx(
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							releaseStagedRowPayloads(&sr)
 							anyRefreshed = true
 							continue
 						}
@@ -5674,6 +5686,7 @@ func executeSelectInTx(
 							return nil, nil, query.ErrMemoryLimitExceeded
 						}
 						dropRawDocArenaIfOverBudget()
+						releaseStagedRowPayloads(&sr)
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
@@ -5695,6 +5708,7 @@ func executeSelectInTx(
 						return nil, nil, err
 					}
 					if !acquired {
+						releaseStagedRowPayloads(&sr)
 						continue
 					}
 					surviving = append(surviving, sr)
@@ -5740,7 +5754,8 @@ func executeSelectInTx(
 			lockMeta := make(map[string]rowLockPrev, len(staged))
 			anyRefreshed := false
 			lockBatch := func(candidates []stagedRow) error {
-				for _, sr := range candidates {
+				for idx := range candidates {
+					sr := candidates[idx]
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5754,6 +5769,7 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
+						releaseStagedRowPayloads(&sr)
 						continue
 					}
 					if refreshed || anyRefreshed {
@@ -5774,6 +5790,7 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							releaseStagedRowPayloads(&sr)
 							anyRefreshed = true
 							continue
 						}
@@ -5785,6 +5802,7 @@ func executeSelectInTx(
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+							releaseStagedRowPayloads(&sr)
 							anyRefreshed = true
 							continue
 						}
@@ -5801,6 +5819,7 @@ func executeSelectInTx(
 							return query.ErrMemoryLimitExceeded
 						}
 						dropRawDocArenaIfOverBudget()
+						releaseStagedRowPayloads(&sr)
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
@@ -5813,6 +5832,9 @@ func executeSelectInTx(
 					lockMeta[string(sr.row.ID)] = rowLockPrev{mode: prevMode, hadLock: hadLock}
 					surviving = append(surviving, sr)
 					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
+						for j := idx + 1; j < len(candidates); j++ {
+							releaseStagedRowPayloads(&candidates[j])
+						}
 						break
 					}
 				}
@@ -5931,14 +5953,23 @@ func executeSelectInTx(
 			if start > len(surviving) {
 				start = len(surviving)
 			}
-			keptRows := surviving
-			if plan.Limit > 0 && len(keptRows) > start+plan.Limit {
-				keptRows = keptRows[:start+plan.Limit]
+			end := len(surviving)
+			if plan.Limit > 0 && end > start+plan.Limit {
+				end = start + plan.Limit
 			}
+			keptRows := surviving[:end]
 			outSlice := keptRows[start:]
 			outRows = make([]query.Row, len(outSlice))
 			for i, sr := range outSlice {
 				outRows[i] = sr.row
+			}
+			// Clear projection slots on discarded rows so surviving neighbors in
+			// shared txValueRowSlab chunks never pin discarded large payloads.
+			for i := 0; i < start; i++ {
+				releaseStagedRowPayloads(&surviving[i])
+			}
+			for i := end; i < len(surviving); i++ {
+				releaseStagedRowPayloads(&surviving[i])
 			}
 			// Release any newly acquired locks (and lock-only read tracking) on
 			// candidates discarded by LIMIT or DISTINCT after refresh, while
@@ -5957,20 +5988,26 @@ func executeSelectInTx(
 		} else {
 			outRows = make([]query.Row, 0, len(staged))
 			skippedOffset := 0
-			for _, sr := range staged {
+			for idx := range staged {
+				sr := staged[idx]
 				acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 				if err != nil {
 					return nil, nil, err
 				}
 				if !acquired {
+					releaseStagedRowPayloads(&staged[idx])
 					continue
 				}
 				if skippedOffset < start {
+					releaseStagedRowPayloads(&staged[idx])
 					skippedOffset++
 					continue
 				}
 				outRows = append(outRows, sr.row)
 				if plan.Limit > 0 && len(outRows) >= plan.Limit {
+					for j := idx + 1; j < len(staged); j++ {
+						releaseStagedRowPayloads(&staged[j])
+					}
 					break
 				}
 			}
@@ -5979,12 +6016,19 @@ func executeSelectInTx(
 		if start > len(staged) {
 			start = len(staged)
 		}
-		staged = staged[start:]
-		if plan.Limit > 0 && len(staged) > plan.Limit {
-			staged = staged[:plan.Limit]
+		end := len(staged)
+		if plan.Limit > 0 && end > start+plan.Limit {
+			end = start + plan.Limit
 		}
-		outRows = make([]query.Row, len(staged))
-		for i, sr := range staged {
+		for i := 0; i < start; i++ {
+			releaseStagedRowPayloads(&staged[i])
+		}
+		for i := end; i < len(staged); i++ {
+			releaseStagedRowPayloads(&staged[i])
+		}
+		outSlice := staged[start:end]
+		outRows = make([]query.Row, len(outSlice))
+		for i, sr := range outSlice {
 			outRows[i] = sr.row
 		}
 	}

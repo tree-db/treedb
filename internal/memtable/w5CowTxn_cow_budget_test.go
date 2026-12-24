@@ -2,7 +2,6 @@ package memtable
 
 import (
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,14 +129,11 @@ func TestW5CowTxnCOWBudgetRefillMinAvailPeakAccounting(t *testing.T) {
 			t.Fatalf("tryFastAcquire(%d) failed", i)
 		}
 	}
-	// Peak so far: 4 * 32 KiB = 128 KiB.
+	// Peak so far: 4 * 32 KiB = 128 KiB (avail == 0, minAvail == 0 atomically!).
 	// Release 2 leases so current in-use drops to 64 KiB while prior peak is 128 KiB.
 	if !b.tryFastRelease(shard, charge) || !b.tryFastRelease(shard, charge) {
 		t.Fatal("tryFastRelease failed")
 	}
-
-	// Capture old epoch before refill to test stale recordMinAvail rejection later.
-	oldEpoch := (b.fastExt.shards[shard].state.Load() >> cowFastEpochShift) & cowFastEpochMask
 
 	// Refill shard 7 directly (+128 KiB -> carved=256 KiB) while acquiring one 32 KiB lease
 	// (current in-use becomes 96 KiB, still below prior peak of 128 KiB!).
@@ -149,11 +145,8 @@ func TestW5CowTxnCOWBudgetRefillMinAvailPeakAccounting(t *testing.T) {
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
 
-	// Inject a stale recordMinAvail from oldEpoch with avail=0 (simulating a preempted
-	// goroutine from before the refill). It MUST be ignored so peak is NOT overcounted!
-	b.fastExt.shards[shard].recordMinAvail(oldEpoch, 0)
-
-	// Peak MUST still be exactly base.TotalBytes + 128 KiB (NOT base + 256 KiB!).
+	// Peak MUST still be exactly base.TotalBytes + 128 KiB (NOT base + 256 KiB,
+	// and never losing the zero-avail 128 KiB peak across the rebound + refill!).
 	wantPeak1 := base.TotalBytes + 4*charge
 	if got := b.Stats(); got.PeakBytes != wantPeak1 {
 		t.Fatalf("PeakBytes after refill=%d, want exact %d (diff=%d)", got.PeakBytes, wantPeak1, int64(got.PeakBytes)-int64(wantPeak1))
@@ -380,7 +373,7 @@ func TestW5CowTxnCOWBudgetParallel64AcquireResizeCloseStress(t *testing.T) {
 	}
 }
 
-func TestW5CowTxnCOWBudgetRefillEpochHandoffPreservesOldPeak(t *testing.T) {
+func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 	b, err := NewCOWBudget(DefaultCOWLimits())
 	if err != nil {
 		t.Fatal(err)
@@ -392,82 +385,62 @@ func TestW5CowTxnCOWBudgetRefillEpochHandoffPreservesOldPeak(t *testing.T) {
 		}
 	}()
 
-	// Deterministic reproduction of the refill epoch handoff race:
-	// 1. Shard is in oldEpoch with a low observed minAvail (16 KiB -> peak 112 KiB).
-	// 2. Concurrent releases raise curAvail back to 96 KiB.
-	// 3. Refill advances s.state from oldEpoch -> nextEpoch (+128 KiB delta) and
-	//    pauses before completing its s.minAvail handoff.
-	// 4. A nextEpoch writer calls recordMinAvail(nextEpoch, 200 KiB). It MUST NOT
-	//    overwrite (oldEpoch, 16 KiB); it must wait until refill translates and
-	//    publishes (nextEpoch, 16 KiB + 128 KiB = 144 KiB), preserving the 112 KiB peak!
+	// Verify single-CAS linearizable peak accounting on zero-avail hit -> rebound ->
+	// refill -> partial use -> higher peak -> drain (impossible to lose or overcount
+	// peak because minAvail transitions atomically in the same CAS word as avail).
+	base := b.Stats()
 	const shard uint8 = 9
-	const delta uint64 = 128 << 10
+	const chunk uint64 = 128 << 10
 	s := &b.fastExt.shards[shard]
 
 	b.mu.Lock()
-	if !b.carveNewFastShardLocked(shard, 16<<10) {
+	if !b.carveNewFastShardLocked(shard, 32<<10) {
 		b.mu.Unlock()
 		t.Fatal("initial carve failed")
 	}
-	cur := s.state.Load()
-	oldEpoch := (cur >> cowFastEpochShift) & cowFastEpochMask
-	nextEpoch := (oldEpoch + 1) & cowFastEpochMask
-	const lowOldMin uint64 = 16 << 10
-	s.minAvail.Store((oldEpoch << cowFastMinEpochShift) | lowOldMin)
-	s.state.Store((nextEpoch << cowFastEpochShift) | (uint64(1) << cowFastLeasesShift) | (200 << 10))
 	b.mu.Unlock()
 
-	doneHigh := make(chan struct{})
-	go func() {
-		defer close(doneHigh)
-		s.recordMinAvail(nextEpoch, 200<<10)
-	}()
-	for i := 0; i < 64; i++ {
-		runtime.Gosched()
+	// Drive avail to exact 0 (128 KiB peak), then release 96 KiB so avail rebounds to 96 KiB.
+	for i := 0; i < 3; i++ {
+		if !b.tryFastAcquire(shard, 32<<10) {
+			t.Fatalf("tryFastAcquire(%d) failed", i)
+		}
 	}
-	// While refill has not yet published nextEpoch to s.minAvail, oldEpoch's
-	// minimum MUST remain intact (never clobbered by the nextEpoch writer).
-	if got := s.minAvail.Load(); got != (oldEpoch<<cowFastMinEpochShift)|lowOldMin {
-		t.Fatalf("nextEpoch recordMinAvail clobbered oldEpoch minAvail: got=%#x want=%#x", got, (oldEpoch<<cowFastMinEpochShift)|lowOldMin)
+	if st := s.state.Load(); (st&cowFastAvailMask) != 0 || ((st>>cowFastMinShift)&cowFastMinMask) != 0 {
+		t.Fatalf("expected avail=0 and minAvail=0 atomically, got avail=%d minAvail=%d",
+			st&cowFastAvailMask, (st>>cowFastMinShift)&cowFastMinMask)
 	}
-	// Complete refill's Step-2 handoff: translate lowOldMin + delta = 144 KiB into nextEpoch.
-	translated := lowOldMin + delta
-	if !s.minAvail.CompareAndSwap((oldEpoch<<cowFastMinEpochShift)|lowOldMin, (nextEpoch<<cowFastMinEpochShift)|translated) {
-		t.Fatal("Step-2 handoff CAS failed unexpectedly")
+	for i := 0; i < 3; i++ {
+		if !b.tryFastRelease(shard, 32<<10) {
+			t.Fatalf("tryFastRelease(%d) failed", i)
+		}
 	}
-	<-doneHigh
-	if got := s.minAvail.Load(); got != (nextEpoch<<cowFastMinEpochShift)|translated {
-		t.Fatalf("after handoff minAvail=%#x, want=%#x (old peak lost!)", got, (nextEpoch<<cowFastMinEpochShift)|translated)
-	}
-
-	// Symmetric case: a nextEpoch writer with a LOWER avail (100 KiB < 144 KiB)
-	// waits for handoff and then cleanly lowers minAvail to 100 KiB.
-	nextEpoch2 := (nextEpoch + 1) & cowFastEpochMask
-	s.state.Store((nextEpoch2 << cowFastEpochShift) | (uint64(1) << cowFastLeasesShift) | (100 << 10))
-	doneLow := make(chan struct{})
-	go func() {
-		defer close(doneLow)
-		s.recordMinAvail(nextEpoch2, 100<<10)
-	}()
-	for i := 0; i < 64; i++ {
-		runtime.Gosched()
-	}
-	translated2 := translated + delta
-	if !s.minAvail.CompareAndSwap((nextEpoch<<cowFastMinEpochShift)|translated, (nextEpoch2<<cowFastMinEpochShift)|translated2) {
-		t.Fatal("second Step-2 handoff CAS failed unexpectedly")
-	}
-	<-doneLow
-	if got := s.minAvail.Load(); got != (nextEpoch2<<cowFastMinEpochShift)|(100<<10) {
-		t.Fatalf("after lower nextEpoch write minAvail=%#x, want=%#x", got, (nextEpoch2<<cowFastMinEpochShift)|(100<<10))
-	}
-
-	// Restore shard 9 accounting so cleanup & drain invariants hold cleanly.
+	// Refill shard (+128 KiB) while taking 16 KiB: newAvail = 96+128-16 = 208 KiB,
+	// newMin = min(0+128, 208) = 128 KiB -> peak = 256 - 128 = 128 KiB preserved!
 	b.mu.Lock()
-	s.state.Store((nextEpoch2 << cowFastEpochShift) | s.carved)
-	s.minAvail.Store((nextEpoch2 << cowFastMinEpochShift) | s.carved)
+	if !b.refillFastShardLocked(shard, 16<<10, true) {
+		b.mu.Unlock()
+		t.Fatal("refillFastShardLocked failed")
+	}
+	b.mu.Unlock()
+	if st := s.state.Load(); (st&cowFastAvailMask) != (208<<10) || ((st>>cowFastMinShift)&cowFastMinMask) != chunk {
+		t.Fatalf("unexpected post-refill state: avail=%d (want %d) minAvail=%d (want %d)",
+			st&cowFastAvailMask, 208<<10, (st>>cowFastMinShift)&cowFastMinMask, chunk)
+	}
+	if got := b.Stats().PeakBytes; got != base.TotalBytes+chunk {
+		t.Fatalf("PeakBytes after zero-avail rebound+refill=%d, want exact %d", got, base.TotalBytes+chunk)
+	}
+	// Release both live leases (32 KiB + 16 KiB) and drain.
+	if !b.tryFastRelease(shard, 32<<10) || !b.tryFastRelease(shard, 16<<10) {
+		t.Fatal("final releases failed")
+	}
+	b.mu.Lock()
 	b.drainFastShardsLocked()
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
+	if got := b.Stats().PeakBytes; got != base.TotalBytes+chunk {
+		t.Fatalf("PeakBytes after drain=%d, want exact %d", got, base.TotalBytes+chunk)
+	}
 
 	// Concurrent refill + acquire/release stress on a single shard under -race.
 	b2, err := NewCOWBudget(DefaultCOWLimits())

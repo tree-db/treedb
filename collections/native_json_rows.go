@@ -1808,20 +1808,15 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	g.resolvedFinal = nativeJSONResolvedFinalRows{}
 	g.primaryOnlyBSONSet = false
-	var docCharge uint64
+	var idOnlyCharge uint64
 	for i := range ids {
 		idCharge := memtable.COWAllocationCharge(uint64(len(ids[i])))
-		docBytes := memtable.COWAllocationCharge(uint64(len(documents[i])))
-		if idCharge > (^uint64(0)-docBytes)/2 {
+		if idCharge > ^uint64(0)/2 || 2*idCharge > ^uint64(0)-idOnlyCharge {
 			return memtable.ErrCOWCapacity
 		}
-		rowCharge := 2*idCharge + docBytes
-		if rowCharge > ^uint64(0)-docCharge {
-			return memtable.ErrCOWCapacity
-		}
-		docCharge += rowCharge
+		idOnlyCharge += 2 * idCharge
 	}
-	if err := t.admitRowControlsAndExtra(g, len(ids), docCharge); err != nil {
+	if err := t.admitRowControlsAndExtra(g, len(ids), idOnlyCharge); err != nil {
 		return err
 	}
 	planner, err := nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
@@ -1908,11 +1903,23 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			g.rows.rows = g.rows.inlineRows[:0]
 		} else {
 			rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-			if uint64(needRows) <= ^uint64(0)/rowSize {
-				if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(needRows)*rowSize)); admitErr == nil {
-					next := make([]nativeJSONRow, len(g.rows.rows), needRows)
+			targetCap := needRows
+			if curCap := cap(g.rows.rows); curCap > 0 && curCap <= maxInt/2 && curCap*2 > targetCap {
+				targetCap = curCap * 2
+			}
+			if uint64(targetCap) <= ^uint64(0)/rowSize {
+				if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); admitErr == nil {
+					next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
 					copy(next, g.rows.rows)
 					g.rows.rows = next
+				} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) && uint64(needRows) <= ^uint64(0)/rowSize {
+					if exactErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(needRows)*rowSize)); exactErr == nil {
+						next := make([]nativeJSONRow, len(g.rows.rows), needRows)
+						copy(next, g.rows.rows)
+						g.rows.rows = next
+					} else if !errors.Is(exactErr, memtable.ErrCOWCapacity) {
+						return exactErr
+					}
 				} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
 					return admitErr
 				}
@@ -1921,6 +1928,9 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	var docSlab []byte
 	if totalDocBytes > 0 {
+		if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(totalDocBytes))); err != nil {
+			return err
+		}
 		docSlab = make([]byte, totalDocBytes)
 	}
 	docOff := 0
@@ -2174,7 +2184,6 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			}
 		}
 	}
-	var ownedDocSlab []byte
 	var singleDocInput [1][]byte
 	isJSONFormat := !primaryOnlyBSONSet && !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
 	for i := range items {
@@ -2247,38 +2256,13 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
 			continue
 		}
-		// Copy callback-owned bytes into a chunked admitted slab before invoking
-		// another callback. Template envelopes must be prepared together: a TD1H
-		// replacement may precede its defining TD1I envelope later in this same
-		// UpdateBatch member.
-		if len(document) > cap(ownedDocSlab)-len(ownedDocSlab) {
-			remaining := len(items) - i
-			chunkCap := len(document)
-			if remaining > 1 && len(document) < (64<<10) {
-				const maxSlab = 64 << 10
-				want := maxSlab
-				if remaining <= maxSlab/len(document) {
-					want = len(document) * remaining
-				}
-				if want > chunkCap && t.hasSpeculativeHeadroom(uint64(want)) {
-					chunkCap = want
-				}
-			}
-			if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
-				if chunkCap > len(document) && errors.Is(err, memtable.ErrCOWCapacity) {
-					chunkCap = len(document)
-					if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
-						return nil, err
-					}
-				} else {
-					return nil, err
-				}
-			}
-			ownedDocSlab = make([]byte, 0, chunkCap)
+		if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(document)))); err != nil {
+			return nil, err
 		}
-		start := len(ownedDocSlab)
-		ownedDocSlab = append(ownedDocSlab, document...)
-		ownedDocument := ownedDocSlab[start:len(ownedDocSlab):len(ownedDocSlab)]
+		// Copy callback-owned bytes before invoking another callback. Template
+		// envelopes must be prepared together: a TD1H replacement may precede
+		// its defining TD1I envelope later in this same UpdateBatch member.
+		ownedDocument := bytes.Clone(document)
 		if templateBatch {
 			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: ownedDocument})
 			changedIndices = append(changedIndices, i)

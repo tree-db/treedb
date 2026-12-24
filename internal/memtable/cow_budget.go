@@ -68,13 +68,13 @@ const (
 	cowFastExtMaxCarved       = 4 << 20   // 4 MiB cap across all shards on small budgets
 	cowFastExtMaxLargeCarved  = 16 << 20  // 16 MiB cap across all shards on >= 64 MiB budgets
 	cowFastExtMaxShardCarved  = 1 << 20   // 1 MiB cap per individual carved shard
-	cowFastAvailBits          = 24
-	cowFastAvailMask          = (uint64(1) << cowFastAvailBits) - 1
-	cowFastLeasesShift        = 24
-	cowFastLeasesMask         = (uint64(1) << 20) - 1
-	cowFastEpochShift         = 44
-	cowFastEpochMask          = (uint64(1) << 19) - 1
-	cowFastMinEpochShift      = 24
+	cowFastAvailBits          = 22
+	cowFastAvailMask          = (uint64(1) << cowFastAvailBits) - 1 // up to 4 MiB - 1 per shard (maxShardCarved = 1 MiB)
+	cowFastMinShift           = 22
+	cowFastMinBits            = 21
+	cowFastMinMask            = (uint64(1) << cowFastMinBits) - 1 // up to 2 MiB - 1 per shard (maxShardCarved = 1 MiB)
+	cowFastLeasesShift        = 43
+	cowFastLeasesMask         = (uint64(1) << 20) - 1 // up to 1,048,575 simultaneous leases per shard
 	cowFastShardFrozen        = uint64(1) << 63
 
 	cowLeaseStateOpen     uint32 = 0
@@ -84,11 +84,10 @@ const (
 )
 
 type cowFastExtShard struct {
-	state    atomic.Uint64 // [63: frozen][62..44: epoch][43..24: active leases][23..0: available bytes]
-	minAvail atomic.Uint64 // [63..24: epoch][23..0: minimum avail observed since last drain/carve/refill]
-	carved   uint64        // guarded by b.mu: total bytes carved into this shard
-	orphans  int           // guarded by b.mu: active leases folded into b.stats on freeze
-	_        [64 - 3*8 - unsafe.Sizeof(int(0))]byte
+	state   atomic.Uint64 // [63: frozen][62..43: active leases][42..22: minAvail][21..0: available bytes]
+	carved  uint64        // guarded by b.mu: total bytes carved into this shard
+	orphans int           // guarded by b.mu: active leases folded into b.stats on freeze
+	_       [64 - 2*8 - unsafe.Sizeof(int(0))]byte
 }
 
 type cowFastExtPool struct {
@@ -255,14 +254,11 @@ func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
 			}
 			st := s.state.Load()
 			avail := st & cowFastAvailMask
+			minAvail := (st >> cowFastMinShift) & cowFastMinMask
 			leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
 			inUse += s.carved - avail
-			curEpoch := (st >> cowFastEpochShift) & cowFastEpochMask
-			minAvail := avail
-			if minRaw := s.minAvail.Load(); (minRaw >> cowFastMinEpochShift) == curEpoch {
-				if m := minRaw & cowFastAvailMask; m < minAvail {
-					minAvail = m
-				}
+			if minAvail > avail {
+				minAvail = avail
 			}
 			sumPeak += s.carved - minAvail
 		}
@@ -273,14 +269,11 @@ func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
 		s := &b.fastExt.shards[i]
 		st := s.state.Load()
 		avail := st & cowFastAvailMask
+		minAvail := (st >> cowFastMinShift) & cowFastMinMask
 		leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
 		inUse += s.carved - avail
-		curEpoch := (st >> cowFastEpochShift) & cowFastEpochMask
-		minAvail := avail
-		if minRaw := s.minAvail.Load(); (minRaw >> cowFastMinEpochShift) == curEpoch {
-			if m := minRaw & cowFastAvailMask; m < minAvail {
-				minAvail = m
-			}
+		if minAvail > avail {
+			minAvail = avail
 		}
 		sumPeak += s.carved - minAvail
 	}
@@ -376,33 +369,6 @@ func (b *COWBudget) statsSnapshotLocked() COWStats {
 	return out
 }
 
-//go:noinline
-func (s *cowFastExtShard) recordMinAvail(epoch, newAvail uint64) {
-	want := (epoch << cowFastMinEpochShift) | newAvail
-	for {
-		prev := s.minAvail.Load()
-		prevEpoch := prev >> cowFastMinEpochShift
-		if prevEpoch == epoch {
-			prevMin := prev & cowFastAvailMask
-			if newAvail >= prevMin || s.minAvail.CompareAndSwap(prev, want) {
-				return
-			}
-			continue
-		}
-		// Never overwrite an older epoch's minAvail from lock-free writers:
-		// if refill just advanced s.state from prevEpoch -> epoch and has not
-		// yet finished translating oldMin + delta under b.mu, wait briefly so
-		// refill preserves the old epoch's peak before we merge newAvail.
-		if ((prevEpoch + 1) & cowFastEpochMask) == epoch {
-			runtime.Gosched()
-			continue
-		}
-		// Stale observation from an earlier epoch before a refill or drain;
-		// drop it so it never overcounts peak in a newer epoch.
-		return
-	}
-}
-
 func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
 	s := &b.fastExt.shards[idx]
 	for {
@@ -415,13 +381,13 @@ func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
 		if avail == 0 || charge > avail || leases >= cowFastLeasesMask {
 			return false
 		}
-		epoch := (cur >> cowFastEpochShift) & cowFastEpochMask
+		minAvail := (cur >> cowFastMinShift) & cowFastMinMask
 		newAvail := avail - charge
-		next := (epoch << cowFastEpochShift) | ((leases + 1) << cowFastLeasesShift) | newAvail
+		if newAvail < minAvail {
+			minAvail = newAvail
+		}
+		next := ((leases + 1) << cowFastLeasesShift) | (minAvail << cowFastMinShift) | newAvail
 		if s.state.CompareAndSwap(cur, next) {
-			if prev := s.minAvail.Load(); (prev>>cowFastMinEpochShift) != epoch || newAvail < (prev&cowFastAvailMask) {
-				s.recordMinAvail(epoch, newAvail)
-			}
 			return true
 		}
 	}
@@ -436,8 +402,8 @@ func (b *COWBudget) tryFastRelease(idx uint8, charge uint64) bool {
 		}
 		avail := cur & cowFastAvailMask
 		leases := (cur >> cowFastLeasesShift) & cowFastLeasesMask
-		epochBits := cur & (cowFastEpochMask << cowFastEpochShift)
-		next := epochBits | ((leases - 1) << cowFastLeasesShift) | (avail + charge)
+		minBits := cur & (cowFastMinMask << cowFastMinShift)
+		next := ((leases - 1) << cowFastLeasesShift) | minBits | (avail + charge)
 		if s.state.CompareAndSwap(cur, next) {
 			return true
 		}
@@ -452,6 +418,7 @@ func (b *COWBudget) tryFastResize(idx uint8, oldCharge, target uint64) bool {
 			return false
 		}
 		avail := cur & cowFastAvailMask
+		minAvail := (cur >> cowFastMinShift) & cowFastMinMask
 		var newAvail uint64
 		if target > oldCharge {
 			delta := target - oldCharge
@@ -459,17 +426,14 @@ func (b *COWBudget) tryFastResize(idx uint8, oldCharge, target uint64) bool {
 				return false
 			}
 			newAvail = avail - delta
+			if newAvail < minAvail {
+				minAvail = newAvail
+			}
 		} else {
 			newAvail = avail + (oldCharge - target)
 		}
-		next := (cur &^ cowFastAvailMask) | newAvail
+		next := (cur &^ ((cowFastMinMask << cowFastMinShift) | cowFastAvailMask)) | (minAvail << cowFastMinShift) | newAvail
 		if s.state.CompareAndSwap(cur, next) {
-			if target > oldCharge {
-				epoch := (cur >> cowFastEpochShift) & cowFastEpochMask
-				if prev := s.minAvail.Load(); (prev>>cowFastMinEpochShift) != epoch || newAvail < (prev&cowFastAvailMask) {
-					s.recordMinAvail(epoch, newAvail)
-				}
-			}
 			return true
 		}
 	}
@@ -484,7 +448,7 @@ func (b *COWBudget) carveNewFastShardLocked(idx uint8, charge uint64) bool {
 		return false
 	}
 	chunk := b.fastExt.fastChunk
-	if chunk < charge || b.fastExt.carved+chunk > b.fastExt.maxCarved {
+	if chunk < charge || chunk > cowFastMinMask || b.fastExt.carved+chunk > b.fastExt.maxCarved {
 		return false
 	}
 	if b.unallocatedHeadroomLocked() < 4*chunk {
@@ -494,12 +458,10 @@ func (b *COWBudget) carveNewFastShardLocked(idx uint8, charge uint64) bool {
 		return false
 	}
 	avail := chunk - charge
-	epoch := ((s.minAvail.Load() >> cowFastMinEpochShift) + 1) & cowFastEpochMask
 	s.carved = chunk
 	b.fastExt.carved += chunk
 	b.fastExt.carvedMask |= uint64(1) << idx
-	s.minAvail.Store((epoch << cowFastMinEpochShift) | avail)
-	s.state.Store((epoch << cowFastEpochShift) | (uint64(1) << cowFastLeasesShift) | avail)
+	s.state.Store((uint64(1) << cowFastLeasesShift) | (avail << cowFastMinShift) | avail)
 	b.updatePeakWithFastUsageLocked()
 	b.updateFastHeadroomLocked()
 	return true
@@ -527,13 +489,16 @@ func (b *COWBudget) refillFastShardLocked(idx uint8, needBytes uint64, addLease 
 	if addLease && b.stats.ExternalLeases > int(^uint(0)>>1)-int(cowFastLeasesMask) {
 		return false
 	}
-	var oldEpoch, nextEpoch, curAvail, newAvail uint64
+	// Atomically shift avail and minAvail by +delta (minus needBytes on avail)
+	// in a single CAS so peak accounting is strictly linearizable with every
+	// concurrent lock-free acquire, resize, and release.
 	for {
 		cur := s.state.Load()
 		if cur&cowFastShardFrozen != 0 {
 			return false
 		}
-		curAvail = cur & cowFastAvailMask
+		curAvail := cur & cowFastAvailMask
+		curMin := (cur >> cowFastMinShift) & cowFastMinMask
 		leases := (cur >> cowFastLeasesShift) & cowFastLeasesMask
 		if addLease && leases >= cowFastLeasesMask {
 			return false
@@ -541,36 +506,20 @@ func (b *COWBudget) refillFastShardLocked(idx uint8, needBytes uint64, addLease 
 		if curAvail+delta < needBytes || curAvail+delta-needBytes > cowFastAvailMask {
 			return false
 		}
-		oldEpoch = (cur >> cowFastEpochShift) & cowFastEpochMask
-		nextEpoch = (oldEpoch + 1) & cowFastEpochMask
-		newAvail = curAvail + delta - needBytes
+		newAvail := curAvail + delta - needBytes
+		newMin := curMin + delta
+		if newAvail < newMin {
+			newMin = newAvail
+		}
+		if newMin > cowFastMinMask {
+			return false
+		}
 		nextLeases := leases
 		if addLease {
 			nextLeases++
 		}
-		next := (nextEpoch << cowFastEpochShift) | (nextLeases << cowFastLeasesShift) | newAvail
+		next := (nextLeases << cowFastLeasesShift) | (newMin << cowFastMinShift) | newAvail
 		if s.state.CompareAndSwap(cur, next) {
-			break
-		}
-	}
-	// Preserve exact peak accounting across refill: because recordMinAvail never
-	// advances s.minAvail out of oldEpoch, s.minAvail is guaranteed to still carry
-	// oldEpoch here (including any late old-epoch recordMinAvail that won before
-	// this CAS). Translate effOldMin by +delta so (s.carved + delta) - (effOldMin + delta)
-	// equals s.carved - effOldMin, then publish nextEpoch before new-epoch writers merge.
-	for {
-		prev := s.minAvail.Load()
-		effOldMin := curAvail
-		if (prev >> cowFastMinEpochShift) == oldEpoch {
-			if m := prev & cowFastAvailMask; m < effOldMin {
-				effOldMin = m
-			}
-		}
-		initMin := effOldMin + delta
-		if newAvail < initMin {
-			initMin = newAvail
-		}
-		if s.minAvail.CompareAndSwap(prev, (nextEpoch<<cowFastMinEpochShift)|initMin) {
 			break
 		}
 	}
@@ -655,22 +604,17 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 			}
 		}
 		avail := finalState & cowFastAvailMask
+		minAvail := (finalState >> cowFastMinShift) & cowFastMinMask
 		activeLeases := int((finalState >> cowFastLeasesShift) & cowFastLeasesMask)
 		totalInUse += s.carved - avail
-		curEpoch := (finalState >> cowFastEpochShift) & cowFastEpochMask
-		minAvail := avail
-		if minRaw := s.minAvail.Load(); (minRaw >> cowFastMinEpochShift) == curEpoch {
-			if m := minRaw & cowFastAvailMask; m < minAvail {
-				minAvail = m
-			}
+		if minAvail > avail {
+			minAvail = avail
 		}
 		sumPeak += s.carved - minAvail
 		totalLeases += activeLeases
 		s.orphans += activeLeases
 		b.fastExt.carved -= s.carved
 		s.carved = 0
-		nextEpoch := ((finalState >> cowFastEpochShift) + 1) & cowFastEpochMask
-		s.minAvail.Store(nextEpoch << cowFastMinEpochShift)
 		s.state.Store(cowFastShardFrozen)
 		if avail > 0 {
 			reclaimed = true
@@ -736,8 +680,8 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 				cur := s.state.Load()
 				avail := cur & cowFastAvailMask
 				leases := (cur >> cowFastLeasesShift) & cowFastLeasesMask
-				epochBits := cur & (cowFastEpochMask << cowFastEpochShift)
-				next := epochBits | ((leases - 1) << cowFastLeasesShift) | avail
+				minBits := cur & (cowFastMinMask << cowFastMinShift)
+				next := ((leases - 1) << cowFastLeasesShift) | minBits | avail
 				if s.state.CompareAndSwap(cur, next) {
 					break
 				}

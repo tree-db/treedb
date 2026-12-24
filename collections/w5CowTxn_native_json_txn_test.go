@@ -428,13 +428,13 @@ func TestW5CowTxnNativeJSONTxnUpdateBatchDuplicateIDAndTightBudget(t *testing.T)
 		_ = txProbe.Close()
 		t.Fatal(err)
 	}
-	beforeProbe := budget.Stats().ReservedBytes
+	initProbeCharge := txProbe.charge
 	if _, err := txProbe.UpdateBatchInto("tight_upd", items); err != nil {
 		probeBlocker.Close()
 		_ = txProbe.Close()
 		t.Fatal(err)
 	}
-	exactNeed := budget.Stats().ReservedBytes - beforeProbe
+	exactNeed := (txProbe.charge - initProbeCharge) + txProbe.bindings[0].stageCharge + txProbe.bindings[0].validationCharge
 	probeBlocker.Close()
 	if err := txProbe.Close(); err != nil {
 		t.Fatal(err)
@@ -543,13 +543,13 @@ func TestW5CowTxnNativeJSONTxnInsertBatchUnevenIndexedTightBudget(t *testing.T) 
 		_ = txProbe.Close()
 		t.Fatal(err)
 	}
-	beforeProbe := budget.Stats().ReservedBytes
+	initProbeCharge := txProbe.charge
 	if err := txProbe.InsertBatchInto("idx_uneven", ids, docs); err != nil {
 		probeBlocker.Close()
 		_ = txProbe.Close()
 		t.Fatalf("probe uneven indexed InsertBatchInto failed: %v", err)
 	}
-	exactNeed := budget.Stats().ReservedBytes - beforeProbe
+	exactNeed := (txProbe.charge - initProbeCharge) + txProbe.bindings[0].stageCharge + txProbe.bindings[0].validationCharge
 	probeBlocker.Close()
 	if err := txProbe.Close(); err != nil {
 		t.Fatal(err)
@@ -586,6 +586,76 @@ func TestW5CowTxnNativeJSONTxnInsertBatchUnevenIndexedTightBudget(t *testing.T) 
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("tight-budget uneven indexed Commit failed: %v", err)
 	}
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnInsertGeometricGrowthAndDocSlabCharge(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "geom_slab")
+
+	// 1. Repeated small ascending InsertBatchInto calls in one txn must grow
+	//    g.rows.rows geometrically rather than linearly copying on every batch.
+	tx, err := mgr.nativeJSON.Begin("geom_slab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for b := 0; b < 5; b++ {
+		ids := [][]byte{
+			[]byte(fmt.Sprintf("g-%02d-a", b)),
+			[]byte(fmt.Sprintf("g-%02d-b", b)),
+			[]byte(fmt.Sprintf("g-%02d-c", b)),
+		}
+		docs := [][]byte{[]byte(`{"b":1}`), []byte(`{"b":2}`), []byte(`{"b":3}`)}
+		if err := tx.InsertBatchInto("geom_slab", ids, docs); err != nil {
+			_ = tx.Close()
+			t.Fatalf("batch %d InsertBatchInto: %v", b, err)
+		}
+	}
+	// After 5 batches of 3 rows (15 rows total, crossing inlineRows=8 at batch 2),
+	// geometric growth from cap=8 -> 16 leaves cap >= 16 rather than exact 15.
+	if gotLen, gotCap := len(tx.bindings[0].rows.rows), cap(tx.bindings[0].rows.rows); gotLen != 15 || gotCap < 16 {
+		_ = tx.Close()
+		t.Fatalf("expected geometric row growth: len=%d cap=%d (want len=15 cap>=16)", gotLen, gotCap)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Large-object docSlab rounding admission: 32,768 B + 2 B = 32,770 B slab
+	//    rounds up to 40,960 B under COWAllocationCharge (exceeding individual sum
+	//    32,768 + 16 = 32,784 B). Verify stageCharge accounts for the actual slab
+	//    charge (>= COWAllocationCharge(32770)) and commits cleanly.
+	txSlab, err := mgr.nativeJSON.Begin("geom_slab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigDoc := []byte(`{"p":"` + strings.Repeat("a", 32768-8) + `"}`)
+	if len(bigDoc) != 32768 {
+		_ = txSlab.Close()
+		t.Fatalf("unexpected bigDoc len=%d", len(bigDoc))
+	}
+	tinyDoc := []byte(`{}`)
+	if len(tinyDoc) != 2 {
+		_ = txSlab.Close()
+		t.Fatalf("unexpected tinyDoc len=%d", len(tinyDoc))
+	}
+	if err := txSlab.InsertBatchInto("geom_slab", [][]byte{[]byte("slab-0"), []byte("slab-1")}, [][]byte{bigDoc, tinyDoc}); err != nil {
+		_ = txSlab.Close()
+		t.Fatalf("slab rounding InsertBatchInto failed: %v", err)
+	}
+	wantSlabCharge := memtable.COWAllocationCharge(uint64(len(bigDoc) + len(tinyDoc)))
+	if got := txSlab.bindings[0].stageCharge; got < wantSlabCharge {
+		_ = txSlab.Close()
+		t.Fatalf("stageCharge=%d < actual rounded docSlab charge %d", got, wantSlabCharge)
+	}
+	if err := txSlab.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
 	}

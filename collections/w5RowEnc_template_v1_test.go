@@ -398,6 +398,21 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 		}
 	}
 
+	// Float32Vector array length boundary: templateV1MaxArrayElements accepted,
+	// templateV1MaxArrayElements+1 rejected fail-closed before encoding.
+	maxVec := make([]float32, templateV1MaxArrayElements)
+	maxVecDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, vSchema, []RowValue{RowFloat32Vector(maxVec)})
+	if err != nil {
+		t.Fatalf("expected float32_vector of len=%d to succeed: %v", templateV1MaxArrayElements, err)
+	}
+	if !bytes.HasPrefix(maxVecDoc, []byte(templateV1InputMagic)) {
+		t.Fatalf("max-length float32_vector doc missing TD1I magic")
+	}
+	overMaxVec := make([]float32, templateV1MaxArrayElements+1)
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, vSchema, []RowValue{RowFloat32Vector(overMaxVec)}); err == nil {
+		t.Fatalf("expected error for float32_vector of len=%d (> max %d)", len(overMaxVec), templateV1MaxArrayElements)
+	}
+
 	// RowColJSON non-nil empty slice / malformed / trailing garbage / whitespace-only.
 	jSchema := &RowSchema{Columns: []RowColumnDef{{Name: "j", Type: RowColJSON}}}
 	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, jSchema, []RowValue{RowJSON([]byte{})}); err == nil {

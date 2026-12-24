@@ -1377,6 +1377,55 @@ func TestEncodeRowSchemaValuesForTx_FinalSlabCapAndExactOversizedCopy(t *testing
 	if longEst.docMaxTotal < len(longDocs[0]) {
 		t.Fatalf("long field name docMaxTotal=%d < actual len=%d", longEst.docMaxTotal, len(longDocs[0]))
 	}
+
+	// 5. Padded 1 KiB null JSON cell in single-slab path must NOT grow the
+	// TemplateV1 backing slab to worst-case ~128 KiB for an ~82-byte document.
+	padded1KNull := append(bytes.Repeat([]byte(" "), 1020), "null"...)
+	padSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "j", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+	padRows := [][]collections.RowValue{{collections.RowJSON(padded1KNull)}}
+	// Warm encoder caches once, then measure total allocated bytes per op.
+	if _, _, err := encodeRowSchemaValuesForTx(padSchema, padRows, collections.DocumentFormatTemplateV1); err != nil {
+		t.Fatalf("warmup padded 1 KiB null: %v", err)
+	}
+	br := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			docs, rawJSONs, err := encodeRowSchemaValuesForTx(padSchema, padRows, collections.DocumentFormatTemplateV1)
+			if err != nil || len(docs) != 1 || string(rawJSONs[0]) != `{"j":null}` {
+				b.Fatalf("unexpected encode result: err=%v raw=%q", err, rawJSONs)
+			}
+		}
+	})
+	if got := br.AllocedBytesPerOp(); got > 16<<10 {
+		t.Fatalf("1 KiB padded null allocated %d B/op (must stay well below 128 KiB worst-case bound; want <= 16 KiB)", got)
+	}
+
+	// 6. Malformed UTF-8 bytes inside quoted JSON strings expand 3x to U+FFFD
+	// (0xEF 0xBF 0xBD) in TemplateV1: 10,000 rows of `"<8 invalid bytes>"`
+	// emit >1 MiB total TemplateV1 bytes and MUST stay bounded to <=1 MiB per
+	// shared slab chunk.
+	invalidUTF8JSON := []byte{'"', 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, '"'}
+	const nBadUTF8 = 10000
+	badUTF8Rows := make([][]collections.RowValue, nBadUTF8)
+	for i := range badUTF8Rows {
+		badUTF8Rows[i] = []collections.RowValue{collections.RowJSON(invalidUTF8JSON)}
+	}
+	badDocs, badRaw, err := encodeRowSchemaValuesForTx(padSchema, badUTF8Rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("invalid UTF-8 JSON batch encode: %v", err)
+	}
+	docChunks, maxDocChunk := countContiguousSlabChunks(badDocs)
+	if docChunks < 2 || maxDocChunk > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("invalid UTF-8 TemplateV1 doc chunks=%d maxChunk=%d want >=2 chunks and <=%d", docChunks, maxDocChunk, rowSchemaMaxSlabChunkBytes)
+	}
+	_, maxRawChunk := countContiguousSlabChunks(badRaw)
+	if maxRawChunk > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("invalid UTF-8 rawJSON maxChunk=%d exceeds %d", maxRawChunk, rowSchemaMaxSlabChunkBytes)
+	}
 }
 
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {

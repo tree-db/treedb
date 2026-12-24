@@ -564,6 +564,31 @@ func float32VectorJSONBounds(v []float32) (minB, estB, maxB int) {
 	return minB, estB, maxB
 }
 
+// rowColJSONTemplateV1MaxBytes returns a strict saturating upper bound on the
+// TemplateV1 encoded byte length of a non-null RowColJSON payload. Accounts for
+// 3-byte U+FFFD replacement of invalid UTF-8 bytes inside quoted JSON strings
+// by json.Decoder as well as nested object TD1T record expansion.
+func rowColJSONTemplateV1MaxBytes(raw []byte, rawStr string) (maxB int, mayObj bool) {
+	rawLen := len(raw)
+	if raw == nil && rawStr != "" {
+		rawLen = len(rawStr)
+	}
+	if rawLen == 0 {
+		return 1, false
+	}
+	if raw != nil {
+		mayObj = jsonValueMayContainObject(raw)
+	} else if rawStr != "" {
+		mayObj = jsonStringMayContainObject(rawStr)
+	}
+	if mayObj || rawLen > 64 {
+		return mulSaturatingBound(rawLen, 128, 128), mayObj
+	}
+	// Short scalar JSON: quoted string with invalid UTF-8 bytes expands up to
+	// 3 bytes per raw byte (U+FFFD = 0xEF 0xBF 0xBD) plus kind + uvarint (11B).
+	return mulSaturatingBound(rawLen, 3, 11), false
+}
+
 type rowSchemaBatchSlabEstimate struct {
 	jsonTotal       int
 	jsonMaxTotal    int
@@ -753,25 +778,12 @@ func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]c
 					}
 					docRawBudget -= dSpec
 					dAdd := 1 + dSpec
-					var mayObj bool
-					if raw != nil {
-						mayObj = jsonValueMayContainObject(raw)
-					} else if rv.String != "" {
-						mayObj = jsonStringMayContainObject(rv.String)
-					}
+					dMax, mayObj := rowColJSONTemplateV1MaxBytes(raw, rv.String)
 					if mayObj && jsonNestedRecBudget >= 64 {
 						dAdd += 64
 						jsonNestedRecBudget -= 64
 					}
 					docEst += dAdd
-					var dMax int
-					if rawLen == 0 {
-						dMax = 1
-					} else if mayObj || rawLen > 64 {
-						dMax = mulSaturatingBound(rawLen, 128, 128)
-					} else {
-						dMax = addSaturatingBound(11, rawLen)
-					}
 					docMaxTotal = addSaturatingBound(docMaxTotal, dMax)
 					rowDocMax = addSaturatingBound(rowDocMax, dMax)
 				}
@@ -898,21 +910,8 @@ func computeSingleRowSlabBounds(cols []collections.RowColumnDef, cells []collect
 				b.docMin = addSaturatingBound(b.docMin, 1)
 				b.docBaseEst += 1
 				b.docRawSpec += capped
-				if rawLen == 0 {
-					b.docMax = addSaturatingBound(b.docMax, 1)
-				} else {
-					var mayObj bool
-					if raw != nil {
-						mayObj = jsonValueMayContainObject(raw)
-					} else if rv.String != "" {
-						mayObj = jsonStringMayContainObject(rv.String)
-					}
-					if mayObj || rawLen > 64 {
-						b.docMax = addSaturatingBound(b.docMax, mulSaturatingBound(rawLen, 128, 128))
-					} else {
-						b.docMax = addSaturatingBound(b.docMax, addSaturatingBound(11, rawLen))
-					}
-				}
+				dMax, _ := rowColJSONTemplateV1MaxBytes(raw, rv.String)
+				b.docMax = addSaturatingBound(b.docMax, dMax)
 			}
 		case collections.RowColFloat32Vector:
 			jMin, jEst, jMax := float32VectorJSONBounds(rv.Float32Vector)
@@ -1131,8 +1130,11 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 	// Fast single-slab path for normal batches (<= 1 MiB worst-case encoded,
 	// no row > 256 KiB worst-case encoded): record per-row end offsets during
 	// the encoding loop and construct 3-index-clipped slices after all appends
-	// finish so slab growth never retains earlier backing arrays. Initial cap
-	// and any fallback growth are strictly capped at min(1 MiB, maxBound).
+	// finish so slab growth never retains earlier backing arrays.
+	// Worst-case row bounds decide direct-vs-scratch only (never as slab
+	// growth sizes): when cap(slab)-len(slab) < maxRowMax, encode into reusable
+	// scratch and grow using the measured byte length so padded/escapable rows
+	// never inflate backing storage to worst-case bounds.
 	if !useChunked {
 		jsonLimit := est.jsonMaxTotal
 		if jsonLimit > rowSchemaMaxSlabChunkBytes {
@@ -1147,14 +1149,21 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 				jsonEnds = make([]int, len(rows))
 			}
 			jsonSlab := make([]byte, 0, initialSingleSlabCap(est.jsonTotal, jsonLimit))
+			var jsonScratch []byte
 			var err error
 			for ri, cells := range rows {
-				if cap(jsonSlab)-len(jsonSlab) < est.maxJSONRowMax && cap(jsonSlab) < jsonLimit {
-					jsonSlab = growSlabUpTo(jsonSlab, est.maxJSONRowMax, jsonLimit)
-				}
-				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
-				if err != nil {
-					return nil, nil, err
+				if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
+					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+					if err != nil {
+						return nil, nil, err
+					}
+				} else {
+					jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+					if err != nil {
+						return nil, nil, err
+					}
+					jsonSlab = growSlabUpTo(jsonSlab, len(jsonScratch), jsonLimit)
+					jsonSlab = append(jsonSlab, jsonScratch...)
 				}
 				jsonEnds[ri] = len(jsonSlab)
 			}
@@ -1181,24 +1190,38 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		docEnds := ends[len(rows):]
 		jsonSlab := make([]byte, 0, initialSingleSlabCap(est.jsonTotal, jsonLimit))
 		docSlab := make([]byte, 0, initialSingleSlabCap(est.docTotal, docLimit))
+		var jsonScratch []byte
+		var docScratch []byte
 		var enc collections.TemplateV1Encoder
 		var err error
 		for ri, cells := range rows {
-			if cap(jsonSlab)-len(jsonSlab) < est.maxJSONRowMax && cap(jsonSlab) < jsonLimit {
-				jsonSlab = growSlabUpTo(jsonSlab, est.maxJSONRowMax, jsonLimit)
-			}
-			jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
-			if err != nil {
-				return nil, nil, err
+			if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
+				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+				jsonSlab = growSlabUpTo(jsonSlab, len(jsonScratch), jsonLimit)
+				jsonSlab = append(jsonSlab, jsonScratch...)
 			}
 			jsonEnds[ri] = len(jsonSlab)
 
-			if cap(docSlab)-len(docSlab) < est.maxDocRowMax && cap(docSlab) < docLimit {
-				docSlab = growSlabUpTo(docSlab, est.maxDocRowMax, docLimit)
-			}
-			docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
-			if err != nil {
-				return nil, nil, err
+			if cap(docSlab)-len(docSlab) >= est.maxDocRowMax {
+				docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				docScratch, err = enc.EncodeRowSchemaValuesSelfContainedInto(docScratch[:0], schema, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+				docSlab = growSlabUpTo(docSlab, len(docScratch), docLimit)
+				docSlab = append(docSlab, docScratch...)
 			}
 			docEnds[ri] = len(docSlab)
 		}
@@ -1217,14 +1240,14 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 	}
 
 	// Chunked path using strict encoded-byte bounds:
-	// - Direct append into active shared slab ONLY when conservative upper bound
-	//   proves encoded size <= 256 KiB AND len(slab)+rowMax <= 1 MiB, pre-growing
-	//   via growBoundedChunkSlab so cap(slab) never exceeds 1 MiB.
+	// - Append directly into the active shared slab ONLY when the worst-case
+	//   upper bound proves encoded size <= 256 KiB, len(slab)+rowMax <= 1 MiB,
+	//   AND rowMax fits in the slab's existing capacity (zero growth).
 	// - Otherwise encode into reusable per-call scratch to measure exact encoded
-	//   length: > 256 KiB gets an exact-sized dedicated slice (cap == len, zero
-	//   retained speculative capacity, keeping the shared slab open); <= 256 KiB
-	//   flushes shared slab first if len(slab)+n > 1 MiB so every shared slab
-	//   strictly stays <= 1 MiB in both len and cap.
+	//   length n: > 256 KiB gets an exact-sized dedicated slice (cap == len,
+	//   keeping the shared slab open); <= 256 KiB flushes the shared slab first
+	//   if len(slab)+n > 1 MiB, then sizes/grows strictly using measured n so
+	//   every shared slab stays <= 1 MiB without worst-case over-reservation.
 	var jsonEntriesBuf [64]rowSchemaChunkEntry
 	jsonEntries := jsonEntriesBuf[:0]
 	var jsonSlab []byte
@@ -1237,16 +1260,16 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 			b := computeSingleRowSlabBounds(schema.Columns, cells, est, false)
 			if b.jsonMax <= rowSchemaOversizedRowThreshold && len(jsonSlab)+b.jsonMax <= rowSchemaMaxSlabChunkBytes {
 				if jsonSlab == nil {
-					jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, b.jsonMax))
-				} else {
-					jsonSlab = growBoundedChunkSlab(jsonSlab, b.jsonMax)
+					jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, 0))
 				}
-				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
-				if err != nil {
-					return nil, nil, err
+				if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
+					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+					if err != nil {
+						return nil, nil, err
+					}
+					jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
+					continue
 				}
-				jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
-				continue
 			}
 			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
 			if err != nil {
@@ -1287,18 +1310,21 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		b := computeSingleRowSlabBounds(schema.Columns, cells, est, true)
 
 		// Encode JSON side (rawJSONs[ri]).
+		directJSON := false
 		if b.jsonMax <= rowSchemaOversizedRowThreshold && len(jsonSlab)+b.jsonMax <= rowSchemaMaxSlabChunkBytes {
 			if jsonSlab == nil {
-				jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, b.jsonMax))
-			} else {
-				jsonSlab = growBoundedChunkSlab(jsonSlab, b.jsonMax)
+				jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, 0))
 			}
-			jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
-			if err != nil {
-				return nil, nil, err
+			if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
+				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+				jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
+				directJSON = true
 			}
-			jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
-		} else {
+		}
+		if !directJSON {
 			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
 			if err != nil {
 				return nil, nil, err
@@ -1325,18 +1351,21 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		}
 
 		// Encode TemplateV1 side (docs[ri]).
+		directDoc := false
 		if b.docMax <= rowSchemaOversizedRowThreshold && len(docSlab)+b.docMax <= rowSchemaMaxSlabChunkBytes {
 			if docSlab == nil {
-				docSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, true, &docRawPreallocBudget, b.docMax))
-			} else {
-				docSlab = growBoundedChunkSlab(docSlab, b.docMax)
+				docSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, true, &docRawPreallocBudget, 0))
 			}
-			docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
-			if err != nil {
-				return nil, nil, err
+			if cap(docSlab)-len(docSlab) >= b.docMax {
+				docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
+				if err != nil {
+					return nil, nil, err
+				}
+				docEntries = append(docEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(docSlab)})
+				directDoc = true
 			}
-			docEntries = append(docEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(docSlab)})
-		} else {
+		}
+		if !directDoc {
 			docScratch, err = enc.EncodeRowSchemaValuesSelfContainedInto(docScratch[:0], schema, cells)
 			if err != nil {
 				return nil, nil, err

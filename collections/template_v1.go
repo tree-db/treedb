@@ -1788,6 +1788,9 @@ func appendTemplateV1RowSchemaScalarValue(dst []byte, col RowColumnDef, rv RowVa
 		if rv.Float32Vector == nil {
 			return append(dst, templateV1KindNull), nil
 		}
+		if uint64(len(rv.Float32Vector)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 field %q: template-v1 array length exceeds maximum %d", col.Name, templateV1MaxArrayElements)
+		}
 		dst = append(dst, templateV1KindArray)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(rv.Float32Vector)))
 		var buf [9]byte

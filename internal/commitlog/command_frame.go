@@ -308,23 +308,24 @@ const (
 
 	// Collection command frames carry deterministic user-level collection
 	// mutations. They do not encode physical root deltas.
-	CommandKindCollectionInsertBatchByID      CommandKind = 100
-	CommandKindCollectionDeleteBatchByID      CommandKind = 101
-	CommandKindCollectionUpdateBatchByID      CommandKind = 102
-	CommandKindCollectionRebuildVectorIndex   CommandKind = 103
-	CommandKindCollectionReplaceSourceByID    CommandKind = 104
-	CommandKindCollectionPersistPartitionLive CommandKind = 105
-	CommandKindCollectionSplitVectorInsertV1  CommandKind = 106
-	CommandKindCollectionVectorPrepareV1      CommandKind = 107
-	CommandKindCollectionRewriteTextIndex     CommandKind = 108
-	CommandKindCatalogCreateCollection        CommandKind = 200
-	CommandKindCatalogIndexMutation           CommandKind = 201
-	CommandKindCatalogDropCollection          CommandKind = 202
-	CommandKindCatalogRenameCollection        CommandKind = 203
+	CommandKindCollectionInsertBatchByID       CommandKind = 100
+	CommandKindCollectionDeleteBatchByID       CommandKind = 101
+	CommandKindCollectionUpdateBatchByID       CommandKind = 102
+	CommandKindCollectionRebuildVectorIndex    CommandKind = 103
+	CommandKindCollectionReplaceSourceByID     CommandKind = 104
+	CommandKindCollectionPersistPartitionLive  CommandKind = 105
+	CommandKindCollectionSplitVectorInsertV1   CommandKind = 106
+	CommandKindCollectionVectorPrepareV1       CommandKind = 107
+	CommandKindCollectionRewriteTextIndex      CommandKind = 108
+	CommandKindCatalogCreateCollection         CommandKind = 200
+	CommandKindCatalogIndexMutation            CommandKind = 201
+	CommandKindCatalogDropCollection           CommandKind = 202
+	CommandKindCatalogRenameCollection         CommandKind = 203
 	CommandKindCatalogCollectionIndexMutation  CommandKind = 204
 	CommandKindCatalogCollectionBalanceProfile CommandKind = 205
-	CommandKindCatalogMutationPlaceholder     CommandKind = CommandKindCatalogCreateCollection
-	CommandKindDurablePrefixBarrier           CommandKind = 300
+	CommandKindCatalogCollectionColumnSidecars CommandKind = 206
+	CommandKindCatalogMutationPlaceholder      CommandKind = CommandKindCatalogCreateCollection
+	CommandKindDurablePrefixBarrier            CommandKind = 300
 )
 
 // CommandScope identifies which logical TreeDB surface a command mutates.
@@ -341,28 +342,29 @@ const (
 type PayloadFormat uint16
 
 const (
-	PayloadFormatRawKVBatchV1                     PayloadFormat = 1
-	PayloadFormatNativeWireDeterministic          PayloadFormat = 2
-	PayloadFormatCollectionInsertBatchByIDV1      PayloadFormat = 3
-	PayloadFormatCollectionDeleteBatchByIDV1      PayloadFormat = 4
-	PayloadFormatCollectionUpdateBatchByIDV1      PayloadFormat = 5
-	PayloadFormatCatalogCreateCollectionV1        PayloadFormat = 6
-	PayloadFormatCollectionRebuildVectorIndexV1   PayloadFormat = 7
-	PayloadFormatDurablePrefixBarrierV1           PayloadFormat = 8
-	PayloadFormatRawKVBatchV2                     PayloadFormat = 9
-	PayloadFormatCollectionReplaceSourceByIDV1    PayloadFormat = 10
-	PayloadFormatCollectionTypedBatchByIDV1       PayloadFormat = 11
-	PayloadFormatCollectionTypedSourceByIDV1      PayloadFormat = 12
-	PayloadFormatCollectionTypedMetadataByIDV1    PayloadFormat = 13
-	PayloadFormatCollectionSourceImportV2         PayloadFormat = 14
-	PayloadFormatCollectionSplitVectorInsertV1    PayloadFormat = 15
-	PayloadFormatCollectionVectorPrepareV1        PayloadFormat = 16
-	PayloadFormatCatalogIndexMutationV1           PayloadFormat = 17
-	PayloadFormatCollectionRewriteTextIndexV1     PayloadFormat = 18
-	PayloadFormatCatalogDropCollectionV1          PayloadFormat = 19
-	PayloadFormatCatalogRenameCollectionV1        PayloadFormat = 20
+	PayloadFormatRawKVBatchV1                      PayloadFormat = 1
+	PayloadFormatNativeWireDeterministic           PayloadFormat = 2
+	PayloadFormatCollectionInsertBatchByIDV1       PayloadFormat = 3
+	PayloadFormatCollectionDeleteBatchByIDV1       PayloadFormat = 4
+	PayloadFormatCollectionUpdateBatchByIDV1       PayloadFormat = 5
+	PayloadFormatCatalogCreateCollectionV1         PayloadFormat = 6
+	PayloadFormatCollectionRebuildVectorIndexV1    PayloadFormat = 7
+	PayloadFormatDurablePrefixBarrierV1            PayloadFormat = 8
+	PayloadFormatRawKVBatchV2                      PayloadFormat = 9
+	PayloadFormatCollectionReplaceSourceByIDV1     PayloadFormat = 10
+	PayloadFormatCollectionTypedBatchByIDV1        PayloadFormat = 11
+	PayloadFormatCollectionTypedSourceByIDV1       PayloadFormat = 12
+	PayloadFormatCollectionTypedMetadataByIDV1     PayloadFormat = 13
+	PayloadFormatCollectionSourceImportV2          PayloadFormat = 14
+	PayloadFormatCollectionSplitVectorInsertV1     PayloadFormat = 15
+	PayloadFormatCollectionVectorPrepareV1         PayloadFormat = 16
+	PayloadFormatCatalogIndexMutationV1            PayloadFormat = 17
+	PayloadFormatCollectionRewriteTextIndexV1      PayloadFormat = 18
+	PayloadFormatCatalogDropCollectionV1           PayloadFormat = 19
+	PayloadFormatCatalogRenameCollectionV1         PayloadFormat = 20
 	PayloadFormatCatalogCollectionIndexMutationV1  PayloadFormat = 21
 	PayloadFormatCatalogCollectionBalanceProfileV1 PayloadFormat = 22
+	PayloadFormatCatalogCollectionColumnSidecarsV1 PayloadFormat = 23
 )
 
 // RawKVOp is a deterministic raw key/value mutation inside a RawKVBatch
@@ -2580,6 +2582,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogCollectionBalanceProfileV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCatalogCollectionColumnSidecars:
+		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogCollectionColumnSidecarsV1 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCommandWALUnsupportedKind
 	}
@@ -2653,6 +2659,9 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 		return err
 	case CommandKindCatalogCollectionBalanceProfile:
 		_, err := DecodeCatalogCollectionBalanceProfilePayload(env.Payload)
+		return err
+	case CommandKindCatalogCollectionColumnSidecars:
+		_, err := DecodeCatalogCollectionColumnSidecarsPayload(env.Payload)
 		return err
 	default:
 		return nil

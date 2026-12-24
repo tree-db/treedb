@@ -18,6 +18,7 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
+	"treedb.dev/internal/typedcolumn"
 )
 
 // ColumnStoreCompactOptions controls logical column-store compaction.
@@ -428,7 +429,16 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		}
 	}
 
-	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
+	hasPreEvolParts := false
+	if state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+		var preErr error
+		hasPreEvolParts, preErr = c.columnStoreCompactionHasPreEvolutionParts(state, opts.ReadIntegrity)
+		if preErr != nil {
+			return stats, preErr
+		}
+	}
+
+	if !opts.Force && !hasPreEvolParts && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		if opts.GlobalSortMerge {
 			gsStats, handled, err := c.columnStoreCompactGlobalSortMerge(ctx, state, opts, stats, &closeState, mutationLockTimeout)
 			if err != nil || handled {
@@ -454,7 +464,7 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 	stats.RowsScanned = visibilityDiag.RowsScanned
 	stats.DeletedRows = visibilityDiag.DeletedRows
 	stats.PhysicalBytesRead = visibilityDiag.PhysicalBytesScanned
-	if !opts.Force && visibilityDiag.MutationParts == 0 && state.cfg.PhysicalMutationParts == 0 {
+	if !opts.Force && !hasPreEvolParts && visibilityDiag.MutationParts == 0 && state.cfg.PhysicalMutationParts == 0 {
 		return stats, nil
 	}
 	stats.RowsCompacted = len(rows)
@@ -796,6 +806,32 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
+	var preEvolGens map[uint64]bool
+	if state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
+		if err != nil {
+			return nil, visible.Diagnostics, err
+		}
+	}
+	var (
+		preEvolResolver templateV1Resolver
+		preEvolDocBuf   []byte
+		primaryRoot     string
+	)
+	if len(preEvolGens) > 0 {
+		primaryRoot = state.catalog.primaryRootName
+		if primaryRoot == "" {
+			primaryRoot = collectionPrimaryRootName(state.meta.Name)
+		}
+		if normalizedDocumentFormat(state.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+			preEvolResolver = &templateV1SnapshotResolver{
+				snap:   state.snap,
+				rootID: state.catalog.rootID(collectionTemplateRootName(state.meta.Name)),
+				byID:   make(map[uint64]*templateV1Template),
+				byHash: make(map[[32]byte]*templateV1Template),
+			}
+		}
+	}
 	typedCache := typedColumnPartReconstructionCache{ReadCache: &readCache}
 	rows := make([]columnDeclaredRow, 0, len(visible.Rows))
 	var typedScratch []columnDeclaredValue
@@ -805,6 +841,24 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 			return nil, visible.Diagnostics, err
 		}
 		if row.Deleted {
+			continue
+		}
+		if preEvolGens[row.Generation] {
+			docBytes, found, getErr := collectionGetAppendAtCatalogRoot(state.snap, state.catalog, primaryRoot, row.ID, preEvolDocBuf[:0])
+			if getErr != nil {
+				return nil, visible.Diagnostics, fmt.Errorf("collections: compaction pre-evolution primary doc read: %w", getErr)
+			}
+			preEvolDocBuf = docBytes
+			if !found {
+				continue
+			}
+			extracted, extErr := extractColumnDeclaredRowsFromDocumentsForFormat(state.meta, []columnWriteDocument{{ID: row.ID, Document: docBytes}}, preEvolResolver)
+			if extErr != nil {
+				return nil, visible.Diagnostics, fmt.Errorf("collections: compaction pre-evolution doc extract: %w", extErr)
+			}
+			if len(extracted) == 1 {
+				rows = append(rows, extracted[0])
+			}
 			continue
 		}
 		typedValues, err := c.typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCache(state.snap, state.baseRoot, state.cfg, row, &typedCache, typedScratch)
@@ -823,6 +877,84 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 		})
 	}
 	return rows, visible.Diagnostics, nil
+}
+
+func (c *Collection) columnStoreCompactionPreEvolutionGenerations(state columnStoreCompactionState, readCache *columnPhysicalAssetReadCache) (map[uint64]bool, error) {
+	if !state.cfg.Enabled || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
+		return nil, nil
+	}
+	wantVersion := uint32(state.cfg.SchemaHash)
+	prefixes := typedColumnPrefixSchemaVersionsForConfig(state.cfg)
+	var (
+		out        map[uint64]bool
+		rawScratch []byte
+	)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return nil, err
+		}
+		if part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.PartRole == ColumnManifestPartRoleTombstone {
+			continue
+		}
+		if part.AssetRef.Generation > state.manifest.Generation {
+			continue
+		}
+		raw, err := readCache.read(part.AssetRef, rawScratch)
+		if err != nil {
+			return nil, fmt.Errorf("collections: compaction pre-evolution header read generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
+		}
+		rawScratch = raw
+		img, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			return nil, fmt.Errorf("collections: compaction pre-evolution header parse generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
+		}
+		cp, err := typedcolumn.ColumnPartFromImageWithOptions(img, typedcolumn.ColumnPartImageReadOptions{
+			IncludeRowLocators:       false,
+			ValidateRowLocators:      false,
+			IncludeAggregateMetadata: false,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("collections: compaction pre-evolution descriptor parse generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
+		}
+		if cp.Descriptor.SchemaVersion != wantVersion {
+			matched := false
+			for _, p := range prefixes {
+				if p.SchemaVersion == cp.Descriptor.SchemaVersion {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil, fmt.Errorf("collections: compaction typed_column_part generation=%d part_id=%d schema_version=%d want %d", part.AssetRef.Generation, part.AssetRef.PartID, cp.Descriptor.SchemaVersion, wantVersion)
+			}
+			if out == nil {
+				out = make(map[uint64]bool)
+			}
+			out[part.AssetRef.Generation] = true
+		}
+	}
+	return out, nil
+}
+
+func (c *Collection) columnStoreCompactionHasPreEvolutionParts(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) (bool, error) {
+	if !state.cfg.Enabled || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
+		return false, nil
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+	gens, err := c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
+	if err != nil {
+		return false, err
+	}
+	return len(gens) > 0, nil
 }
 
 type resolvedCompactionCompressionPlan struct {

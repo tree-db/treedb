@@ -52,6 +52,12 @@ var (
 	// ErrColumnManifestIdentityNonZeroReserved is returned when a column manifest
 	// identity record has non-zero reserved trailer bytes.
 	ErrColumnManifestIdentityNonZeroReserved = errors.New("collections: non-zero column manifest identity reserved trailer")
+	// ErrColumnSidecarSchemaConflict is returned by ReconcileColumnSidecars when
+	// a requested column conflicts with an existing column definition.
+	ErrColumnSidecarSchemaConflict = errors.New("collections: column sidecar schema conflict")
+	// ErrColumnSidecarsNotEnabled is returned by ReconcileColumnSidecars when
+	// projected column sidecars are not enabled on the collection.
+	ErrColumnSidecarsNotEnabled = errors.New("collections: column sidecars are not enabled on this collection")
 )
 
 type ColumnStoreValueType string
@@ -363,9 +369,9 @@ type ColumnStoreConfig struct {
 }
 
 type ColumnStoreColumn struct {
-	Name         string               `json:"name"`
-	Path         string               `json:"path"`
-	ValueType    ColumnStoreValueType `json:"value_type"`
+	Name      string               `json:"name"`
+	Path      string               `json:"path"`
+	ValueType ColumnStoreValueType `json:"value_type"`
 	// DeclaredType preserves SQL types (for example DATE, TIMESTAMP) that share
 	// a typed column storage value type.
 	DeclaredType string `json:"declared_type,omitempty"`
@@ -1970,4 +1976,123 @@ func columnManifestIdentityRecordIterator(record [columnManifestIdentityRecordSi
 		key:   newColumnManifestIdentityRecordKey(),
 		value: value,
 	}}}
+}
+
+func collectionHasColumnSidecars(meta CollectionMeta) bool {
+	if meta.Options.ColumnSidecars != nil {
+		return true
+	}
+	cfg := meta.Options.ColumnStore
+	return cfg != nil && cfg.Enabled && cfg.RetainedPayload == ColumnRetainedPayloadFull
+}
+
+func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []ColumnStoreColumn) ([]ColumnStoreColumn, int, error) {
+	merged := make([]ColumnStoreColumn, len(existing), len(existing)+len(requested))
+	copy(merged, existing)
+
+	byName := make(map[string]ColumnStoreColumn, len(existing)+len(requested))
+	byPath := make(map[string]string, len(existing)+len(requested))
+	for _, col := range existing {
+		byName[col.Name] = col
+		if col.Path != "" {
+			byPath[col.Path] = col.Name
+		}
+	}
+
+	added := 0
+	for _, req := range requested {
+		reqOwner, err := columnStoreColumnOwner(req)
+		if err != nil {
+			return nil, 0, fmt.Errorf("collections: invalid column %q owner: %w", req.Name, err)
+		}
+		if cur, exists := byName[req.Name]; exists {
+			curOwner := columnStoreColumnOwnerOrRowAsset(cur)
+			if cur.Path != req.Path ||
+				cur.ValueType != req.ValueType ||
+				cur.Nullable != req.Nullable ||
+				cur.Dictionary != req.Dictionary ||
+				curOwner != reqOwner ||
+				cur.DeclaredType != req.DeclaredType ||
+				cur.BytesPerRow != req.BytesPerRow ||
+				cur.AdjacencyDegree != req.AdjacencyDegree ||
+				cur.AdjacencyLayout != req.AdjacencyLayout ||
+				cur.FixedWidthEncoding != req.FixedWidthEncoding {
+				return nil, 0, fmt.Errorf("%w: column %q existing={path=%q type=%q nullable=%t dict=%t owner=%q} requested={path=%q type=%q nullable=%t dict=%t owner=%q}",
+					ErrColumnSidecarSchemaConflict,
+					req.Name,
+					cur.Path, cur.ValueType, cur.Nullable, cur.Dictionary, curOwner,
+					req.Path, req.ValueType, req.Nullable, req.Dictionary, reqOwner,
+				)
+			}
+			continue
+		}
+		if existingName, pathUsed := byPath[req.Path]; pathUsed && existingName != req.Name {
+			return nil, 0, fmt.Errorf("%w: column %q path %q already declared by column %q",
+				ErrColumnSidecarSchemaConflict, req.Name, req.Path, existingName)
+		}
+		merged = append(merged, req)
+		byName[req.Name] = req
+		if req.Path != "" {
+			byPath[req.Path] = req.Name
+		}
+		added++
+	}
+	return merged, added, nil
+}
+
+type typedColumnPrefixSchemaVersion struct {
+	SchemaVersion    uint32
+	TypedColumnCount int
+}
+
+func columnStorePrefixConfig(cfg ColumnStoreConfig, prefixCols int) ColumnStoreConfig {
+	out := cfg.copy()
+	if prefixCols < len(out.Columns) {
+		out.Columns = out.Columns[:prefixCols:prefixCols]
+	}
+	out.SortKey = filterColumnSortKeysForColumns(out.SortKey, out.Columns)
+	out.AggregateMetadata = filterColumnAggregateMetadataForColumns(out.AggregateMetadata, out.Columns)
+	out.SchemaHash = hashColumnStoreSchema(&out)
+	return out
+}
+
+func columnStoreMatchPrefixSchemaHash(cfg ColumnStoreConfig, gotHash uint64) (ColumnStoreConfig, int, bool) {
+	if gotHash == cfg.SchemaHash {
+		return cfg, len(cfg.Columns), true
+	}
+	if !cfg.Enabled || cfg.RetainedPayload != ColumnRetainedPayloadFull || len(cfg.Columns) <= 1 {
+		return ColumnStoreConfig{}, 0, false
+	}
+	for k := len(cfg.Columns) - 1; k >= 1; k-- {
+		prefixCfg := columnStorePrefixConfig(cfg, k)
+		if prefixCfg.SchemaHash == gotHash {
+			return prefixCfg, k, true
+		}
+	}
+	return ColumnStoreConfig{}, 0, false
+}
+
+func typedColumnPrefixSchemaVersionsForConfig(cfg ColumnStoreConfig) []typedColumnPrefixSchemaVersion {
+	if !cfg.Enabled || cfg.RetainedPayload != ColumnRetainedPayloadFull || len(cfg.Columns) <= 1 {
+		return nil
+	}
+	out := make([]typedColumnPrefixSchemaVersion, 0, len(cfg.Columns)-1)
+	typedCount := 0
+	for k := 1; k < len(cfg.Columns); k++ {
+		if columnStoreColumnIsTypedColumnPart(cfg.Columns[k-1]) {
+			typedCount++
+		}
+		if typedCount == 0 {
+			continue
+		}
+		prefixCfg := columnStorePrefixConfig(cfg, k)
+		out = append(out, typedColumnPrefixSchemaVersion{
+			SchemaVersion:    uint32(prefixCfg.SchemaHash),
+			TypedColumnCount: typedCount,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

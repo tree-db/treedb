@@ -116,7 +116,15 @@ func buildTypedColumnLatestRowResolver(view columnPhysicalScanSnapshotView, read
 			diag.PhysicalRowIDLookups++
 			diag.PhysicalBytesScanned += int64(len(raw))
 		}
-		_, err = scanColumnPhysicalAssetRowsWithManifestOperation(raw, assetRef.Ref, view.CollectionName, &view.Config, projection, assetRef.Reason, func(row columnPhysicalScanRowView) error {
+		assetCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, raw)
+		assetProj := projection
+		if len(assetCfg.Columns) != len(assetProj.outputByColumn) {
+			assetProj.outputByColumn = make([]int, len(assetCfg.Columns))
+			for i := range assetProj.outputByColumn {
+				assetProj.outputByColumn[i] = -1
+			}
+		}
+		_, err = scanColumnPhysicalAssetRowsWithManifestOperation(raw, assetRef.Ref, view.CollectionName, &assetCfg, assetProj, assetRef.Reason, func(row columnPhysicalScanRowView) error {
 			if row.RowIndex < 0 || row.RowIndex >= assetRef.Rows {
 				return fmt.Errorf("collections: typed-column latest-visible row_index=%d outside manifest rows=%d", row.RowIndex, assetRef.Rows)
 			}

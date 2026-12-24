@@ -235,6 +235,8 @@ type typedColumnAdapterOptions struct {
 	OmitContiguousLocatorMap        bool
 	Fields                          []TypedStorageField
 	SortKey                         []ColumnSortKey
+	AllowSchemaEvolution            bool
+	SchemaEvolutionConfig           *ColumnStoreConfig
 }
 
 type typedColumnAdapterRow struct {
@@ -357,6 +359,22 @@ type typedColumnAdapterPart struct {
 	dictOverridesBuf [4]typedColumnAdapterDictOverride
 	detachedPayloads bool
 	rawImage         typedcolumn.ColumnPartImage
+}
+
+func (p *typedColumnAdapterPart) isPreEvolution() bool {
+	return p != nil && p.Part != nil && len(p.Part.Columns) < len(p.Columns)+1
+}
+
+func (p *typedColumnAdapterPart) hasPhysicalColumn(name string) bool {
+	if p == nil || p.Part == nil {
+		return false
+	}
+	col := p.columnPtrByName(name)
+	if col == nil {
+		return false
+	}
+	_, ok := p.Part.Columns[col.Definition.Name]
+	return ok
 }
 
 // typedColumnAdapterPreparedBatch contains only schema-bound row values and
@@ -1982,6 +2000,11 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
 			continue
 		}
+		if part != nil {
+			if _, ok := part.Columns[columns[i].Definition.Name]; !ok {
+				continue
+			}
+		}
 		mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
 		if mode.Forward || mode.Reverse || mode.ValuesByCode {
 			if dictModes == nil {
@@ -2017,7 +2040,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		}
 		return nil, err
 	}
-	if err := validateTypedColumnAdapterMetadata(decoded.Forward, columns); err != nil {
+	if err := validateTypedColumnAdapterMetadataForPart(decoded.Forward, columns, part); err != nil {
 		if prepareDiagnostics != nil {
 			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 		}
@@ -2027,7 +2050,10 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
 			continue
 		}
-		partColumn := part.Columns[columns[i].Definition.Name]
+		partColumn, hasPartCol := part.Columns[columns[i].Definition.Name]
+		if !hasPartCol {
+			continue
+		}
 		columns[i].Definition.Cardinality = partColumn.Definition.Cardinality
 		mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
 		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
@@ -2178,6 +2204,23 @@ func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns
 		}
 	}
 	return nil
+}
+
+func validateTypedColumnAdapterImageSchemaWithEvolution(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32, allowEvolution bool, cfg *ColumnStoreConfig) error {
+	if part == nil || schemaVersion == 0 || part.Descriptor.SchemaVersion == schemaVersion || !allowEvolution || cfg == nil {
+		return validateTypedColumnAdapterImageSchema(part, columns, schemaVersion)
+	}
+	prefixes := typedColumnPrefixSchemaVersionsForConfig(*cfg)
+	for _, prefix := range prefixes {
+		if prefix.SchemaVersion != part.Descriptor.SchemaVersion {
+			continue
+		}
+		if prefix.TypedColumnCount > len(columns) {
+			continue
+		}
+		return validateTypedColumnAdapterImageSchema(part, columns[:prefix.TypedColumnCount], prefix.SchemaVersion)
+	}
+	return validateTypedColumnAdapterImageSchema(part, columns, schemaVersion)
 }
 
 func (p *typedColumnAdapterPart) buildImage() (typedcolumn.ColumnPartImage, error) {
@@ -7910,6 +7953,9 @@ func typedColumnAdapterSchemaDigest(opts typedColumnAdapterOptions) [32]byte {
 		writeStr(string(f.AdjacencyLayout))
 		writeStr(string(f.FixedWidthEncoding))
 	}
+	if opts.AllowSchemaEvolution {
+		writeBool(true)
+	}
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
@@ -8815,6 +8861,10 @@ func typedColumnAdapterMetadataHasEntry(metadata map[string]int64, colName, mark
 }
 
 func validateTypedColumnAdapterMetadata(dictionaries map[string]map[string]int64, columns []typedColumnAdapterColumn) error {
+	return validateTypedColumnAdapterMetadataForPart(dictionaries, columns, nil)
+}
+
+func validateTypedColumnAdapterMetadataForPart(dictionaries map[string]map[string]int64, columns []typedColumnAdapterColumn, part *typedcolumn.ColumnPart) error {
 	if len(columns) == 0 {
 		return nil
 	}
@@ -8824,6 +8874,11 @@ func validateTypedColumnAdapterMetadata(dictionaries map[string]map[string]int64
 	}
 	for i := range columns {
 		column := &columns[i]
+		if part != nil {
+			if _, ok := part.Columns[column.Definition.Name]; !ok {
+				continue
+			}
+		}
 		if !typedColumnAdapterMetadataHasEntry(metadata, column.Definition.Name, typedColumnAdapterMetadataValueTypeMark, string(column.Field.ValueType)) {
 			return fmt.Errorf("collections: typed-column adapter image value type metadata mismatch for column %q", column.Definition.Name)
 		}
@@ -11016,7 +11071,7 @@ func typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
 						return typedColumnAdapterProjectedPart{}, err
 					}
 				}
-				if err := validateTypedColumnAdapterImageSchema(meta.part, cols, adapterOpts.SchemaVersion); err != nil {
+				if err := validateTypedColumnAdapterImageSchemaWithEvolution(meta.part, cols, adapterOpts.SchemaVersion, adapterOpts.AllowSchemaEvolution, adapterOpts.SchemaEvolutionConfig); err != nil {
 					return typedColumnAdapterProjectedPart{}, err
 				}
 				applyTypedColumnAdapterStoredDefinitions(cols, meta.part)
@@ -11093,7 +11148,7 @@ func typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
 		}
 		colIdx = buildTypedColumnAdapterColumnIndex(columns)
 	}
-	if err := validateTypedColumnAdapterImageSchema(cp, columns, adapterOpts.SchemaVersion); err != nil {
+	if err := validateTypedColumnAdapterImageSchemaWithEvolution(cp, columns, adapterOpts.SchemaVersion, adapterOpts.AllowSchemaEvolution, adapterOpts.SchemaEvolutionConfig); err != nil {
 		return typedColumnAdapterProjectedPart{}, err
 	}
 	applyTypedColumnAdapterStoredDefinitions(columns, cp)
@@ -11189,7 +11244,10 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		if mask == 0 {
 			return
 		}
-		partColumn := part.Columns[name]
+		partColumn, hasPartCol := part.Columns[name]
+		if !hasPartCol {
+			return
+		}
 		colID := cache.internCol(name)
 
 		if cached, ok := cache.getDictCompact(compactPart, colID, mask); ok {
@@ -11295,7 +11353,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 	if err != nil {
 		return err
 	}
-	if err := validateTypedColumnAdapterMetadata(decoded.Forward, columns); err != nil {
+	if err := validateTypedColumnAdapterMetadataForPart(decoded.Forward, columns, part); err != nil {
 		return err
 	}
 
@@ -16316,6 +16374,11 @@ func typedColumnAdapterPartMatchesZone(
 	// preserving exact tie-safe (< / >) and NULLS FIRST/LAST semantics.
 	if topKBound != nil && topKBound.Column != "" && topKBound.hasActiveBound() {
 		colMeta, hasColMeta := part.columnByName(topKBound.Column)
+		if hasColMeta {
+			if _, hasPC := part.Part.Columns[colMeta.Definition.Name]; !hasPC {
+				hasColMeta = false
+			}
+		}
 		if hasColMeta {
 			if topKBound.IsString {
 				if boundStr, active := topKBound.StringCutoff(); active && columnMetadataAggSupportsStringStats(colMeta.Field) {

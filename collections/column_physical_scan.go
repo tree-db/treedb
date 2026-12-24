@@ -580,7 +580,20 @@ func (c *Collection) scanColumnPhysicalRowsInSnapshotView(
 		}
 		rawScratch = raw
 		diag.PhysicalBytesScanned += int64(len(raw))
-		summary, err := scanColumnPhysicalAssetRowsWithManifestOperation(raw, ref, view.CollectionName, &cfg, projection, assetRef.Reason, req.Visitor)
+		assetCfg := columnPhysicalAssetConfigForHeader(cfg, view.FullConfig, raw)
+		assetProj := projection
+		if len(assetCfg.Columns) != len(assetProj.outputByColumn) {
+			assetProj = projection
+			assetProj.outputByColumn = make([]int, len(assetCfg.Columns))
+			for i := range assetProj.outputByColumn {
+				if i < len(projection.outputByColumn) {
+					assetProj.outputByColumn[i] = projection.outputByColumn[i]
+				} else {
+					assetProj.outputByColumn[i] = -1
+				}
+			}
+		}
+		summary, err := scanColumnPhysicalAssetRowsWithManifestOperation(raw, ref, view.CollectionName, &assetCfg, assetProj, assetRef.Reason, req.Visitor)
 		if err != nil {
 			if req.RequireInsertOnly && errors.Is(err, errColumnPhysicalAssetManifestOperationMismatch) {
 				return diag, errColumnPhysicalQueryNeedsVisibility
@@ -2902,6 +2915,47 @@ func validateColumnPhysicalAssetScanHeader(header columnPhysicalAssetScanHeader,
 		return fmt.Errorf("unsupported column physical asset operation %q", header.Operation)
 	}
 	return nil
+}
+
+func peekColumnPhysicalAssetSchemaHash(raw []byte) (uint64, bool) {
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnPhysicalAssetMagic {
+		return 0, false
+	}
+	version := cur.u16()
+	if !isSupportedColumnPhysicalAssetVersion(version) {
+		return 0, false
+	}
+	_ = cur.stringBytes() // collection
+	_ = cur.stringBytes() // namespace
+	_ = cur.u64()         // generation
+	_ = cur.u64()         // partID
+	_ = cur.u64()         // appliedCommandLSN
+	_ = cur.stringBytes() // operation
+	schemaHash := cur.u64()
+	if cur.err != nil {
+		return 0, false
+	}
+	return schemaHash, true
+}
+
+// columnPhysicalAssetConfigForHeader returns rowCfg directly when raw's header
+// matches rowCfg.SchemaHash (common case, zero allocations). For collections
+// with projected column sidecars (RetainedPayload == ColumnRetainedPayloadFull)
+// that underwent additive schema evolution via ReconcileColumnSidecars, it
+// matches pre-evolution assets against exact cryptographic prefix schema hashes.
+func columnPhysicalAssetConfigForHeader(rowCfg ColumnStoreConfig, fullCfg ColumnStoreConfig, raw []byte) ColumnStoreConfig {
+	if !fullCfg.Enabled || fullCfg.RetainedPayload != ColumnRetainedPayloadFull || len(fullCfg.Columns) <= 1 {
+		return rowCfg
+	}
+	gotHash, ok := peekColumnPhysicalAssetSchemaHash(raw)
+	if !ok || gotHash == rowCfg.SchemaHash {
+		return rowCfg
+	}
+	if prefixFull, _, matched := columnStoreMatchPrefixSchemaHash(fullCfg, gotHash); matched {
+		return columnStoreRowAssetConfig(prefixFull)
+	}
+	return rowCfg
 }
 
 func columnPhysicalScanOperationFromBytes(raw []byte) (ColumnPublishOperation, bool) {

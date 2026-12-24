@@ -638,3 +638,115 @@ func TestStreamingFilePeakIncludesEmitterCarryOver(t *testing.T) {
 		t.Fatal("accepted overflow across phases")
 	}
 }
+
+func TestMergeGlobalDictColumnChunkedBoundariesAndTotalAlloc(t *testing.T) {
+	const (
+		numParts      = 16
+		uniquePerPart = 4096
+	)
+	cursors := make([]partDictCursor, numParts)
+	for p := 0; p < numParts; p++ {
+		var buf []byte
+		offs := make([]uint32, uniquePerPart)
+		for i := 0; i < uniquePerPart; i++ {
+			s := fmt.Sprintf("p%02d-chunked-high-card-%012d", p, i)
+			if p == 0 && (i == uniquePerPart-1 || i == uniquePerPart-3 || i == uniquePerPart-5) {
+				// Alternate short strings with values larger than maxStrChunkBytes
+				// (256 KiB) to verify tail-filling across chunk boundaries.
+				s = s + string(bytes.Repeat([]byte(string(byte('x'+((uniquePerPart-i)%3)))), 300<<10))
+			}
+			offs[i] = uint32(len(buf))
+			var hdr [4]byte
+			binary.LittleEndian.PutUint32(hdr[:], uint32(len(s)))
+			buf = append(buf, hdr[:]...)
+			buf = append(buf, s...)
+		}
+		cursors[p] = partDictCursor{buf: buf, offs: offs, remapLen: uniquePerPart}
+	}
+
+	m1, err := mergeGlobalDictColumnFromCursors("s", cursors, true, 1)
+	if err != nil {
+		t.Fatalf("merge W=1: %v", err)
+	}
+	m4, err := mergeGlobalDictColumnFromCursors("s", cursors, true, 4)
+	if err != nil {
+		t.Fatalf("merge W=4: %v", err)
+	}
+	if m1.numValues != m4.numValues || m1.totalStringBytes != m4.totalStringBytes || m1.emptyGlobal != m4.emptyGlobal {
+		t.Fatalf("W=1 vs W=4 metadata mismatch: %+v vs %+v", m1, m4)
+	}
+	if len(m1.partRemaps) != len(m4.partRemaps) {
+		t.Fatalf("remap len mismatch: %d vs %d", len(m1.partRemaps), len(m4.partRemaps))
+	}
+	for i := range m1.partRemaps {
+		if m1.partRemaps[i] != m4.partRemaps[i] {
+			t.Fatalf("remap[%d] mismatch: W=1 %d vs W=4 %d", i, m1.partRemaps[i], m4.partRemaps[i])
+		}
+	}
+	// Verify flattened string bytes and workerEnds/workerByteBase reconstruction
+	// match between W=1 and W=4 (including >256 KiB entry and nullable empty entry).
+	reconstruct := func(m mergedGlobalDictColumn) []string {
+		var flat []byte
+		for _, chunks := range m.workerStrings {
+			for _, ch := range chunks {
+				flat = append(flat, ch...)
+			}
+		}
+		vals := make([]string, 0, m.numValues)
+		prev := uint32(0)
+		for w := range m.workerEnds {
+			base := m.workerByteBase[w]
+			for _, chunk := range m.workerEnds[w] {
+				for _, endOff := range chunk {
+					absEnd := base + endOff
+					if absEnd < prev || int(absEnd) > len(flat) {
+						t.Fatalf("invalid end offset %d (prev=%d flatLen=%d worker=%d)", absEnd, prev, len(flat), w)
+					}
+					vals = append(vals, string(flat[prev:absEnd]))
+					prev = absEnd
+				}
+			}
+		}
+		if int(prev) != len(flat) {
+			t.Fatalf("reconstructed end=%d != flatLen=%d", prev, len(flat))
+		}
+		return vals
+	}
+	v1, v4 := reconstruct(m1), reconstruct(m4)
+	if len(v1) != len(v4) {
+		t.Fatalf("reconstructed value count mismatch: W=1 %d vs W=4 %d", len(v1), len(v4))
+	}
+	for i := range v1 {
+		if v1[i] != v4[i] {
+			t.Fatalf("reconstructed value[%d] mismatch: W=1 %q vs W=4 %q", i, v1[i], v4[i])
+		}
+	}
+	// Ensure chunked backing capacity tracks actual bytes closely without 1.25x/2x doubling waste.
+	var totalStrCap int64
+	for _, chunks := range m4.workerStrings {
+		for _, ch := range chunks {
+			totalStrCap += int64(cap(ch))
+		}
+	}
+	if maxCap := int64(m4.totalStringBytes) + 4*(256<<10); totalStrCap > maxCap {
+		t.Fatalf("workerStrings cap=%d exceeds tight chunked bound=%d (len=%d)", totalStrCap, maxCap, m4.totalStringBytes)
+	}
+	// Verify merge allocation stays close to live output bytes (no 4-5x slice-growth churn).
+	if !queryReadyTestRaceEnabled {
+		var ms0, ms1 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&ms0)
+		mCheck, err := mergeGlobalDictColumnFromCursors("s", cursors, true, 4)
+		runtime.ReadMemStats(&ms1)
+		if err != nil {
+			t.Fatalf("merge alloc check: %v", err)
+		}
+		runtime.KeepAlive(mCheck)
+		allocDelta := int64(ms1.TotalAlloc - ms0.TotalAlloc)
+		liveOut := int64(mCheck.totalStringBytes) + int64(mCheck.numValues)*4 + int64(len(mCheck.partRemaps))*4
+		// Expect well under 2x live output (prior growing-slice code allocated ~4-5x).
+		if allocDelta > liveOut*2 {
+			t.Fatalf("merge TotalAlloc delta=%d exceeds 2x liveOut=%d", allocDelta, liveOut)
+		}
+	}
+}

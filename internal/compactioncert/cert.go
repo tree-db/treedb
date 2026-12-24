@@ -524,7 +524,11 @@ func RenderSummaryMarkdown(result Result) string {
 	if len(failedCases) > 0 {
 		fmt.Fprintf(&sb, "\n## Failures\n\n")
 		for _, c := range failedCases {
-			fmt.Fprintf(&sb, "- `%s` (`%s`): %s\n", c.ID, c.Status, c.Error)
+			fmt.Fprintf(&sb, "- `%s` (`%s`): %s (bg_runs=%d compactions=%d during_writes=%d band=%d no_progress=%d stale_audit=%d backoff_armed=%t last_bg_err=%q)\n",
+				c.ID, c.Status, c.Error,
+				c.BGCompactionRuns, c.BGCompactions, c.BGCompactionsDuringWrite,
+				c.LastBGBand, c.NoProgressStreak, c.StaleAuditStreak,
+				c.BackoffUntilUnix > 0, c.LastBGErr)
 		}
 	}
 	return sb.String()

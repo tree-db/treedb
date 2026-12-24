@@ -162,8 +162,9 @@ type bgStorageMaintainWorker struct {
 	backoffUntil         time.Time
 	backoffStartFgBytes  uint64
 
-	collectionPlanRetried bool
-	leafRetryArmed        bool
+	collectionPlanRetried       bool
+	coreDebtSupersessionRetried bool
+	leafRetryArmed              bool
 	leafRetryCommitSeq    uint64
 	leafRetryQuietSince   time.Time
 
@@ -585,6 +586,7 @@ func (w *bgStorageMaintainWorker) armLeafSettle(db *DB, stats CompactStorageStat
 
 func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, beforeFgBytes, afterFgBytes uint64) {
 	w.collectionPlanRetried = false
+	w.coreDebtSupersessionRetried = false
 	w.leafRetryArmed = false
 	// If >= 64 MiB of foreground writes arrived concurrently during this pass,
 	// preserve beforeFgBytes as the baseline so the burst is not swallowed.
@@ -1065,6 +1067,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 			} else if !hookPlan.IncompleteScan {
 				w.collectionPlanRetried = false
+				w.coreDebtSupersessionRetried = false
 				w.lastWriteKickFgBytes = beforeFgBytes
 				w.noProgressStreak = 0
 				w.backoffUntil = time.Time{}
@@ -1264,6 +1267,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		collectionYieldedOnly := assessment.collectionActionable && !hookDidWork && !overlayClearedConcurrently && hookBudgetYielded
 		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || overlayClearedConcurrently
 		coreMadeProgress := true
+		coreDebtClearedConcurrently := false
 		if assessment.coreActionable {
 			if !coreRan {
 				coreMadeProgress = false
@@ -1302,12 +1306,21 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					runtime.GOOS != "windows" &&
 					!afterIndexVacuumUnsupported
 				afterCoreStats := CompactStorageStats{
-					Before:        coreStats.After,
-					Phases:        coreStats.Phases,
-					RemainingDebt: coreStats.RemainingDebt,
+					Before:              coreStats.After,
+					Phases:              coreStats.Phases,
+					RemainingDebt:       coreStats.RemainingDebt,
+					ValueLogRewritePlan: coreStats.ValueLogRewritePlan,
+					LeafGenerationPlan:  coreStats.LeafGenerationPlan,
 				}
 				afterLeafPackGens, _ := actionableCoreLeafPackDebt(afterCoreStats)
 				afterActionableLeafGens := afterLeafPackGens + coreStats.RemainingDebt.LeafGCGenerations
+				beforeRewriteSegs, beforeRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
+				afterRewriteSegs, _ := actionableCoreValueLogRewriteDebt(afterCoreStats)
+				beforeLeafPackGens, _ := actionableCoreLeafPackDebt(corePlan)
+				beforeGCSegs := corePlan.RemainingDebt.ValueLogGCSegments
+				afterGCSegs := coreStats.RemainingDebt.ValueLogGCSegments
+				beforeLeafGCGens := corePlan.RemainingDebt.LeafGCGenerations
+				afterLeafGCGens := coreStats.RemainingDebt.LeafGCGenerations
 				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable || afterActionableLeafGens >= defaultBgCompactBand1LeafGenCount
 				// If compaction reclaimed bytes and drove core storage back into Band 0
 				// (e.g., reclaiming < 2 MiB on a small DB while a few KiB of unsupported
@@ -1357,6 +1370,34 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				// Concurrent debt supersession: if core execution legitimately
+				// skipped (coreDidWork=false) because every planned actionable
+				// debt category cleared completely (== 0) while foreground writes
+				// or commits advanced (e.g., ValueLogRewriteSegments 1->0 replaced
+				// by fresh ValueLogGCSegments from concurrent writes), allow one
+				// backoff-neutral retry on the next tick instead of immediately
+				// arming a 10m backoff. Guard against planCore(Default/Full) vs
+				// compactCore(Quick) mode skew on Band 1 so Full-only small-segment
+				// or zero-dead consolidation debt never suppresses backoff.
+				writesAdvanced := afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq
+				rewriteModeSkewSafe := mode != CompactStorageQuick ||
+					(beforeRewriteBytes > 0 && rewritePlanIsQuickEligible(corePlan))
+				leafPackModeSkewSafe := mode != CompactStorageQuick
+				plannedRewriteCleared := beforeRewriteSegs > 0 && afterRewriteSegs == 0 && rewriteModeSkewSafe
+				plannedGCCleared := beforeGCSegs > 0 && afterGCSegs == 0
+				plannedLeafPackCleared := beforeLeafPackGens > 0 && afterLeafPackGens == 0 && leafPackModeSkewSafe
+				plannedLeafGCCleared := beforeLeafGCGens > 0 && afterLeafGCGens == 0
+				plannedIndexVacCleared := assessment.indexVacuumActionable && !afterIndexVacuumActionable
+				anyPlannedDebtCleared := plannedRewriteCleared || plannedGCCleared || plannedLeafPackCleared || plannedLeafGCCleared || plannedIndexVacCleared
+				coreDebtClearedConcurrently = !unsupportedVacuumOnly &&
+					!coreDidWork &&
+					writesAdvanced &&
+					anyPlannedDebtCleared &&
+					(beforeRewriteSegs == 0 || plannedRewriteCleared) &&
+					(beforeGCSegs == 0 || plannedGCCleared) &&
+					(beforeLeafPackGens == 0 || plannedLeafPackCleared) &&
+					(beforeLeafGCGens == 0 || plannedLeafGCCleared) &&
+					(!assessment.indexVacuumActionable || plannedIndexVacCleared)
 				// A budget-capped value-log rewrite slice can migrate live
 				// pointers out of a large (>256 MiB) segment without
 				// unreferencing the source segment until a subsequent slice
@@ -1377,6 +1418,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 		if collectionMadeProgress && coreMadeProgress {
 			w.collectionPlanRetried = false
+			w.coreDebtSupersessionRetried = false
 			w.lastWriteKickFgBytes = afterFgBytes
 			w.noProgressStreak = 0
 			w.backoffUntil = time.Time{}
@@ -1387,6 +1429,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			// the observed debt. Give the newer state one fresh pass before
 			// applying no-progress backoff.
 			w.collectionPlanRetried = true
+			w.Kick()
+		} else if coreDebtClearedConcurrently && collectionMadeProgress && !w.coreDebtSupersessionRetried {
+			// Keep backoff accounting neutral (neither reset noProgressStreak nor
+			// clear backoffUntil) and allow at most one consecutive zero-work
+			// retry so trickle writes cannot suppress backoff indefinitely.
+			w.coreDebtSupersessionRetried = true
+			w.lastWriteKickFgBytes = afterFgBytes
 			w.Kick()
 		} else if collectionYieldedOnly && coreMadeProgress {
 			// A partial GC rotation yielded on pass budget without deleting any
@@ -1510,6 +1559,30 @@ func coreStorageBytes(stats CompactStorageStats) int64 {
 // storage compaction does not trigger coarse Band-2 stalls during active
 // workloads, while real stale bloat in stale MinLZ segments or coexisting
 // stale ZSTD segments is always preserved.
+// rewritePlanIsQuickEligible reports whether every actionable planned value-log
+// rewrite segment (excluding pure zero-stale codec-upgrade segments, matching
+// actionableCoreValueLogRewriteDebt) satisfies CompactStorageQuick's default
+// policy (stale ratio >= 0.30, non-coalesce-only, positive stale bytes), ruling
+// out Full-only small-segment consolidation skew when planCore(Default/Full)
+// feeds compactCore(Quick).
+func rewritePlanIsQuickEligible(corePlan CompactStorageStats) bool {
+	plan := corePlan.ValueLogRewritePlan
+	actionable := 0
+	for _, seg := range plan.SelectedSegments {
+		if seg.BytesStale <= 0 && seg.CodecUpgradeEligible {
+			continue
+		}
+		if seg.CoalesceOnly || seg.BytesTotal <= 0 || seg.BytesStale <= 0 {
+			return false
+		}
+		if float64(seg.BytesStale)/float64(seg.BytesTotal) < 0.30 {
+			return false
+		}
+		actionable++
+	}
+	return actionable > 0
+}
+
 func actionableCoreValueLogRewriteDebt(corePlan CompactStorageStats) (segments int, bytes int64) {
 	plan := corePlan.ValueLogRewritePlan
 	if plan.SegmentsSelected > 0 || len(plan.SelectedSegments) > 0 {

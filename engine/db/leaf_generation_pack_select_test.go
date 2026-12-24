@@ -571,3 +571,60 @@ func TestCompactStorageFullPlanOptions_ForwardsReclaimPerCopyToSmallGenClassific
 			leafGenerationPackDefaultMinReclaimPerByteCopiedPPM)
 	}
 }
+
+func TestLeafGenerationPackSelect_InBudgetPositiveDeadPreferredOverOversizeAndCopyLimit(t *testing.T) {
+	// One oversized regular generation (300 MiB copy, 4 MiB dead) + two small
+	// consolidation-tagged generations (4 MiB copy, 100 KiB dead each) under
+	// a 10 MiB copy cap and 192 KiB reclaim floor.
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (4 << 20) + (200 << 10),
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   304 << 20,
+				BytesLive:    300 << 20,
+				BytesDead:    4 << 20,
+				BytesToCopy:  300 << 20,
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (4 << 20) + (100 << 10),
+				BytesLive:             4 << 20,
+				BytesDead:             100 << 10,
+				BytesToCopy:           4 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (4 << 20) + (100 << 10),
+				BytesLive:             4 << 20,
+				BytesDead:             100 << 10,
+				BytesToCopy:           4 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	for _, allowOversize := range []bool{false, true} {
+		sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+			MinExpectedReclaimBytes:    192 << 10,
+			MaxBytesToCopy:             10 << 20,
+			allowZeroDeadConsolidation: true,
+			allowSingleOversize:        allowOversize,
+		})
+		if err != nil {
+			t.Fatalf("allowOversize=%t SelectLeafGenerationPackCandidates: %v", allowOversize, err)
+		}
+		if len(sel.GenerationIDs) != 2 || sel.GenerationIDs[0] != 2 || sel.GenerationIDs[1] != 3 {
+			t.Fatalf("allowOversize=%t selected %v, want [2 3] (in-budget positive-dead batch)", allowOversize, sel.GenerationIDs)
+		}
+	}
+}

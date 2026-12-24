@@ -15,6 +15,8 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -466,5 +468,189 @@ func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopen
 		if closeErr := d2.Close(); closeErr == nil || !errors.Is(closeErr, retainedErr) {
 			t.Fatalf("Close = %v, want retained source error %v", closeErr, retainedErr)
 		}
+	})
+
+	t.Run("zero_byte_segment_validates_committed_references", func(t *testing.T) {
+		dirZ := t.TempDir()
+		optsZ := opts
+		optsZ.Dir = dirZ
+		d, ll := openWithLeafLog(optsZ)
+		bw := d.NewBatch()
+		for i := 0; i < 64; i++ {
+			if err := bw.Set([]byte(fmt.Sprintf("z/%04d", i)), bytes.Repeat([]byte{'q'}, 128)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := bw.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = bw.Close()
+		manifestZ := loadLeafGenerationManifestOrFatal(t, dirZ)
+		var refRawID uint32
+		for _, g := range manifestZ.Generations {
+			if len(g.FileIDs) > 0 {
+				refRawID = g.FileIDs[0]
+				break
+			}
+		}
+		if refRawID == 0 {
+			t.Fatal("expected committed leaf generation file ID")
+		}
+		// Unreferenced 0-byte segment must return an empty index cleanly.
+		unreferencedRawID := refRawID + 999
+		unrefPath := leafGenerationFallbackPath(dirZ, unreferencedRawID)
+		if err := os.WriteFile(unrefPath, nil, 0o600); err != nil {
+			t.Fatalf("WriteFile unreferenced 0-byte segment: %v", err)
+		}
+		idxUnref, err := d.scanLeafGenerationRecordLengthIndexFromDisk(unreferencedRawID)
+		if err != nil {
+			t.Fatalf("expected unreferenced 0-byte segment to succeed, got %v", err)
+		}
+		if idxUnref.len() != 0 {
+			t.Fatalf("expected empty index for unreferenced 0-byte segment, got %d entries", idxUnref.len())
+		}
+
+		// Referenced 0-byte segment must fail closed as source corruption.
+		refPath := leafGenerationFallbackPath(dirZ, refRawID)
+		if err := os.Truncate(refPath, 0); err != nil {
+			t.Fatalf("Truncate referenced segment to 0: %v", err)
+		}
+		if _, err := d.scanLeafGenerationRecordLengthIndexFromDisk(refRawID); err == nil {
+			t.Fatal("expected committed-referenced 0-byte segment to fail closed")
+		}
+		_ = ll.Close()
+		_ = d.Close()
+	})
+
+	t.Run("closing_admission_refusal_requeues_for_teardown_without_source_error", func(t *testing.T) {
+		dirC := t.TempDir()
+		optsC := opts
+		optsC.Dir = dirC
+		d, ll := openWithLeafLog(optsC)
+		bw := d.NewBatch()
+		for i := 0; i < 128; i++ {
+			if err := bw.Set([]byte(fmt.Sprintf("c/%04d", i)), bytes.Repeat([]byte{'r'}, 128)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := bw.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = bw.Close()
+		manifestC := loadLeafGenerationManifestOrFatal(t, dirC)
+		var rawID uint32
+		for _, g := range manifestC.Generations {
+			if len(g.FileIDs) > 0 {
+				rawID = g.FileIDs[0]
+				break
+			}
+		}
+		if rawID == 0 {
+			t.Fatal("expected leaf generation file ID")
+		}
+		segPathC := leafGenerationFallbackPath(dirC, rawID)
+		origC, err := os.ReadFile(segPathC)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		var h [valuelog.HeaderSize]byte
+		h[4] = valuelog.Version
+		binary.LittleEndian.PutUint32(h[16:20], 4096)
+		if err := os.WriteFile(segPathC, append(append([]byte(nil), origC...), append(h[:], bytes.Repeat([]byte{0x33}, 32)...)...), 0o600); err != nil {
+			t.Fatalf("WriteFile truncated tail: %v", err)
+		}
+		_ = os.Remove(segPathC + leafGenerationRecordLengthIndexSuffix)
+		d.leafGenerationRecordLengthMu.Lock()
+		clear(d.leafGenerationRecordLengthByFile)
+		d.leafGenerationRecordLengthMu.Unlock()
+
+		// Simulate Close() having closed public snapshot admission before an
+		// in-flight checkpoint reaches persistLeafGenerationRecordLengthIndexes.
+		d.closing.Store(true)
+		d.persistLeafGenerationRecordLengthIndexes([]uint32{rawID})
+		if bgErr := d.backgroundError(); bgErr != nil {
+			d.closing.Store(false)
+			_ = ll.Close()
+			_ = d.Close()
+			t.Fatalf("expected closing admission refusal to requeue without retaining source error, got %v", bgErr)
+		}
+		d.leafGenerationRecordLengthMu.Lock()
+		_, requeued := d.leafGenerationDeferredRecordLengthFileIDs[rawID]
+		d.leafGenerationRecordLengthMu.Unlock()
+		if !requeued {
+			d.closing.Store(false)
+			_ = ll.Close()
+			_ = d.Close()
+			t.Fatalf("expected rawID=%d requeued for Close teardown flush", rawID)
+		}
+		// Restore closing=false so Close() runs its full teardown flush path
+		// cleanly and persists the requeued sidecar without error.
+		d.closing.Store(false)
+		if err := ll.Close(); err != nil {
+			t.Fatalf("ll.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close after requeued deferred flush: %v", err)
+		}
+		if _, err := os.Stat(segPathC + leafGenerationRecordLengthIndexSuffix); err != nil {
+			t.Fatalf("expected .lenidx persisted by Close teardown flush: %v", err)
+		}
+	})
+
+	t.Run("collection_root_truncated_record_fails_closed", func(t *testing.T) {
+		dirCol := t.TempDir()
+		optsCol := opts
+		optsCol.Dir = dirCol
+		d, ll := openWithLeafLog(optsCol)
+		colMT := memtable.NewAppendOnlyWithEntryCapacity(128)
+		for i := 0; i < 128; i++ {
+			colMT.Set([]byte(fmt.Sprintf("col/%04d", i)), bytes.Repeat([]byte{'x'}, 128))
+		}
+		colMT.Freeze()
+		if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+			{
+				BaseRoot:      0,
+				Iter:          colMT.NewIterator(nil, nil),
+				StoragePolicy: OrderedRootStorageValueLogLeaves,
+			},
+		}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(rootIDs[0])).NewIterator(nil, nil), nil
+		}); err != nil {
+			t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		manifestCol := loadLeafGenerationManifestOrFatal(t, dirCol)
+		var colRawID uint32
+		for _, g := range manifestCol.Generations {
+			if len(g.FileIDs) > 0 {
+				colRawID = g.FileIDs[len(g.FileIDs)-1]
+			}
+		}
+		if colRawID == 0 {
+			t.Fatal("expected collection leaf generation file ID")
+		}
+		colSegPath := leafGenerationFallbackPath(dirCol, colRawID)
+		if err := os.Truncate(colSegPath, valuelog.HeaderSize+16); err != nil {
+			t.Fatalf("Truncate collection leaf segment: %v", err)
+		}
+		_ = os.Remove(colSegPath + leafGenerationRecordLengthIndexSuffix)
+		d.leafGenerationRecordLengthMu.Lock()
+		clear(d.leafGenerationRecordLengthByFile)
+		d.leafGenerationRecordLengthMu.Unlock()
+
+		committed, err := d.isLeafGenerationRecordCommitted(colRawID, 0, valuelog.HeaderSize+16)
+		if err != nil {
+			t.Fatalf("isLeafGenerationRecordCommitted: %v", err)
+		}
+		if !committed {
+			t.Fatal("expected truncated leaf record referenced only by collection root to be reported committed")
+		}
+		if _, err := d.scanLeafGenerationRecordLengthIndexFromDisk(colRawID); err == nil {
+			t.Fatal("expected scanLeafGenerationRecordLengthIndexFromDisk to fail closed on collection-referenced truncated leaf")
+		}
+		_ = ll.Close()
+		_ = d.Close()
 	})
 }

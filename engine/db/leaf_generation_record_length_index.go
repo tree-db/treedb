@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -348,6 +350,13 @@ func (db *DB) persistLeafGenerationRecordLengthIndex(rawFileID uint32) (sourceEr
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
+			if errors.Is(err, errLeafGenerationExtentCheckClosing) {
+				// Close() already closed public snapshot admission before
+				// draining in-flight checkpoints; requeue for the teardown-only
+				// Close flush instead of retaining a bogus source corruption error.
+				db.queueDeferredLeafGenerationRecordLengthIndexes([]uint32{rawFileID})
+				return nil, nil
+			}
 			return err, nil
 		}
 		db.storeLeafGenerationRecordLengthIndex(rawFileID, idx)
@@ -360,12 +369,16 @@ func (db *DB) scanLeafGenerationRecordLengthIndexFromDisk(rawFileID uint32) (*le
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
 	path := leafGenerationFallbackPath(db.dir, rawFileID)
+	var validator func(recordOff, size int64) (bool, error)
+	if db.idx.Load() != nil && db.state.Load() != nil {
+		validator = func(recordOff, size int64) (bool, error) {
+			return db.isLeafGenerationRecordCommitted(rawFileID, recordOff, size)
+		}
+	}
 	return scanLeafGenerationRecordLengthIndexPathWithValidator(
 		path,
 		page.ValueLogFileID(rawFileID),
-		func(recordOff, size int64) (bool, error) {
-			return db.isLeafGenerationRecordCommitted(rawFileID, recordOff, size)
-		},
+		validator,
 	)
 }
 
@@ -374,6 +387,7 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 		return true, nil
 	}
 	var snap *Snapshot
+	var reader tree.ValueLogReader
 	closeSnap := false
 	if db.leafGenerationCloseTeardownScan.Load() {
 		// Teardown-only view after Close has set closing and drained publication
@@ -384,14 +398,19 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 			return true, errors.New("leaf generation extent check: teardown index unavailable")
 		}
 		snap = &Snapshot{snapshotBody: &snapshotBody{db: db, idx: idx, state: state}}
+		reader = db.valueLogManager
 	} else {
 		snap = db.AcquireSnapshot()
 		if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
 			if snap != nil {
 				_ = snap.Close()
 			}
+			if db.closing.Load() {
+				return true, errLeafGenerationExtentCheckClosing
+			}
 			return true, errors.New("leaf generation extent check: snapshot unavailable")
 		}
+		reader = &snap.reader
 		closeSnap = true
 	}
 	if closeSnap {
@@ -399,9 +418,10 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	}
 
 	// Collect all committed roots from the recoverable root set (active visible
-	// snapshot plus all durable recovery slots) without acquiring maintenanceMu.
-	// Fail closed unless recovery-root capture converges so a truncated record
-	// reachable only from an older recovery slot can never be misclassified.
+	// snapshot plus all durable recovery slots), including collection base and
+	// overlay roots referenced via system-tree descriptors, without acquiring
+	// maintenanceMu. Fail closed unless recovery-root capture and descriptor
+	// enumeration both succeed.
 	var recSet *RecoverableRootSet
 	var lastCapErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -438,16 +458,41 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 		}
 		roots = append(roots, id)
 	}
+	var sysRoots []uint64
+	appendSysRoot := func(id uint64) {
+		if id == 0 {
+			return
+		}
+		for _, existing := range sysRoots {
+			if existing == id {
+				return
+			}
+		}
+		sysRoots = append(sysRoots, id)
+		appendRoot(id)
+	}
 	appendRoot(snap.state.RootPageID)
-	appendRoot(snap.state.SystemRootPageID)
+	appendSysRoot(snap.state.SystemRootPageID)
 	for _, r := range recSet.Roots() {
 		appendRoot(r.UserRootPageID)
-		appendRoot(r.SystemRootPageID)
+		appendSysRoot(r.SystemRootPageID)
+	}
+	for _, sysRootID := range sysRoots {
+		descs, err := vacuumCollectCollectionRootDescriptorsWithContext(context.Background(), snap.idx.pager, reader, sysRootID)
+		if err != nil {
+			return true, fmt.Errorf("leaf generation extent check: collect collection descriptors for system root %d: %w", sysRootID, err)
+		}
+		for _, desc := range descs {
+			appendRoot(desc.rootID)
+		}
 	}
 
 	checkLeafPtr := func(ptr page.LeafLogPtr) bool {
 		if ptr.FileID != rawFileID {
 			return false
+		}
+		if size <= 0 {
+			return true
 		}
 		if ptr.Offset >= 4 && int64(ptr.Offset)-4 >= recordOff {
 			return true
@@ -520,7 +565,10 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	return false, nil
 }
 
-var errLeafRecordCommittedStop = errors.New("leaf generation record committed")
+var (
+	errLeafRecordCommittedStop          = errors.New("leaf generation record committed")
+	errLeafGenerationExtentCheckClosing = errors.New("leaf generation extent check: database closing")
+)
 
 func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafGenerationRecordLengthIndex, error) {
 	return scanLeafGenerationRecordLengthIndexPathWithValidator(path, fileID, nil)
@@ -556,11 +604,23 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 		}
 	}
 	if size <= 0 {
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(0, 0)
+			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+				return nil, checkErr
+			}
+			if checkErr != nil || committed {
+				return nil, fmt.Errorf("leaf generation plan: truncated empty segment at %s", seg.Path)
+			}
+		}
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
 	if size < int64(valuelog.HeaderSize) {
 		if isCommitted != nil {
 			committed, checkErr := isCommitted(0, size)
+			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+				return nil, checkErr
+			}
 			if checkErr == nil && !committed {
 				return &leafGenerationRecordLengthIndex{}, nil
 			}
@@ -610,6 +670,9 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 				// persistence retains the source corruption error.
 				if isCommitted != nil {
 					committed, checkErr := isCommitted(recordOff, size)
+					if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+						return nil, checkErr
+					}
 					if checkErr == nil && !committed {
 						return idx, nil
 					}
@@ -639,6 +702,9 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 		// accept only when proven outside committed leaf extent.
 		if isCommitted != nil {
 			committed, checkErr := isCommitted(off, size)
+			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+				return nil, checkErr
+			}
 			if checkErr == nil && !committed {
 				return idx, nil
 			}

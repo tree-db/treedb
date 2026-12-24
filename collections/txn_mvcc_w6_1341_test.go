@@ -1337,6 +1337,316 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 	mgr.activeTxnCount.Add(-1)
 }
 
+func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
+	t.Run("empty_below_threshold_shard_advances_evictedSeq_without_overrun", func(t *testing.T) {
+		mgr := &CollectionManager{}
+		mgr.txnSeq.Store(1)
+		defer mgr.resetTxnVersionTrackingLocked()
+
+		oldTx := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			collections: map[string]*txnCollectionState{"col": {name: "col"}},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+		cs := getTxnCommitState(mgr)
+		cs.totalKeyVer.Store(txnKeyVerHardMaxEntries) // global cap completely full
+
+		key := "k-empty-shard"
+		shardIdx := txnKeyShardIndex("col", key)
+		writer := &Transaction{
+			manager:  mgr,
+			startSeq: 1,
+			collections: map[string]*txnCollectionState{
+				"col": {
+					name:      "col",
+					hasWrites: true,
+					writes: map[string]txnStagedWrite{
+						key: {op: txnOpPut, docID: []byte(key)},
+					},
+				},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(writer, writer.startSeq)
+
+		seq2 := mgr.txnSeq.Add(1)
+		writer.recordCommittedKeysLocked(seq2)
+		mgr.unregisterActiveTxn(writer)
+		mgr.activeTxnCount.Add(-1)
+
+		if got := cs.totalKeyVer.Load(); got != txnKeyVerHardMaxEntries {
+			t.Fatalf("totalKeyVer = %d, want exactly %d (no unbudgeted insert)", got, txnKeyVerHardMaxEntries)
+		}
+		s := &cs.shards[shardIdx]
+		s.mu.Lock()
+		shardLen := len(s.keyVer)
+		shardEvicted := s.evictedSeq
+		s.mu.Unlock()
+		if shardLen != 0 {
+			t.Fatalf("empty shard inserted unbudgeted key: len=%d", shardLen)
+		}
+		if shardEvicted != seq2 || cs.evictedSeqMax.Load() != seq2 {
+			t.Fatalf("evictedSeq not advanced: shard=%d global=%d want=%d", shardEvicted, cs.evictedSeqMax.Load(), seq2)
+		}
+		if !oldTx.checkKeyVersionConflictLocked("col", key) {
+			t.Fatalf("expected conservative conflict on key after shard evictedSeq advanced")
+		}
+
+		mgr.unregisterActiveTxn(oldTx)
+		mgr.activeTxnCount.Add(-1)
+	})
+
+	t.Run("populated_below_threshold_shard_hard_evicts_and_stays_within_cap", func(t *testing.T) {
+		mgr := &CollectionManager{}
+		mgr.txnSeq.Store(1)
+		defer mgr.resetTxnVersionTrackingLocked()
+
+		oldTx := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			collections: map[string]*txnCollectionState{"col": {name: "col"}},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+		// Find 3 keys in the same shard.
+		targetShard := txnKeyShardIndex("col", "b-0")
+		var k0, k1, k2 string
+		k0 = "b-0"
+		for i := 1; k1 == "" || k2 == ""; i++ {
+			cand := fmt.Sprintf("b-%d", i)
+			if txnKeyShardIndex("col", cand) != targetShard {
+				continue
+			}
+			if k1 == "" {
+				k1 = cand
+			} else {
+				k2 = cand
+			}
+		}
+
+		cs := getTxnCommitState(mgr)
+		s := &cs.shards[targetShard]
+		s.mu.Lock()
+		s.keyVer = map[txnKeyID]uint64{
+			{collection: "col", docID: k0}: 2,
+			{collection: "col", docID: k1}: 2,
+		}
+		s.pruneAt = txnKeyVerShardMaxEntries // 1024 >> len(s.keyVer)=2 (below threshold!)
+		s.peakEntries = 2
+		s.mu.Unlock()
+		cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
+		mgr.txnSeq.Store(2)
+
+		writer := &Transaction{
+			manager:  mgr,
+			startSeq: 2,
+			collections: map[string]*txnCollectionState{
+				"col": {
+					name:      "col",
+					hasWrites: true,
+					writes: map[string]txnStagedWrite{
+						k2: {op: txnOpPut, docID: []byte(k2)},
+					},
+				},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(writer, writer.startSeq)
+
+		seq3 := mgr.txnSeq.Add(1)
+		writer.recordCommittedKeysLocked(seq3)
+		mgr.unregisterActiveTxn(writer)
+		mgr.activeTxnCount.Add(-1)
+
+		if got := cs.totalKeyVer.Load(); got > txnKeyVerHardMaxEntries {
+			t.Fatalf("totalKeyVer exceeded hard cap: got %d > %d", got, txnKeyVerHardMaxEntries)
+		}
+		s.mu.Lock()
+		shardLen := len(s.keyVer)
+		shardEvicted := s.evictedSeq
+		verK2 := s.keyVer[txnKeyID{collection: "col", docID: k2}]
+		s.mu.Unlock()
+		if shardEvicted != seq3 || cs.evictedSeqMax.Load() != seq3 {
+			t.Fatalf("expected hard eviction on below-threshold shard at global cap: shard=%d global=%d want=%d", shardEvicted, cs.evictedSeqMax.Load(), seq3)
+		}
+		if shardLen != 1 || verK2 != seq3 {
+			t.Fatalf("expected fresh shard with k2@%d: len=%d verK2=%d", seq3, shardLen, verK2)
+		}
+
+		mgr.unregisterActiveTxn(oldTx)
+		mgr.activeTxnCount.Add(-1)
+	})
+}
+
+func TestTxnKeyVerConcurrentDisjointShardsCapEnforcedW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: map[string]*txnCollectionState{"conc": {name: "conc"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Precompute 4 distinct keys per shard for 32 disjoint shards (0..31).
+	const (
+		numShards   = 32
+		keysPerTx   = 4
+		freeHeadway = 12
+	)
+	shardKeys := make([][]string, numShards)
+	remaining := numShards * keysPerTx
+	for i := 0; remaining > 0; i++ {
+		k := fmt.Sprintf("ck-%d", i)
+		idx := txnKeyShardIndex("conc", k)
+		if idx < numShards && len(shardKeys[idx]) < keysPerTx {
+			shardKeys[idx] = append(shardKeys[idx], k)
+			remaining--
+		}
+	}
+
+	cs := getTxnCommitState(mgr)
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries - freeHeadway)
+
+	var (
+		wg        sync.WaitGroup
+		overCap   atomic.Bool
+		maxSeen   atomic.Int64
+		startGate = make(chan struct{})
+	)
+	// Concurrent observer continuously asserts totalKeyVer never exceeds hard cap.
+	doneObs := make(chan struct{})
+	var obsWG sync.WaitGroup
+	obsWG.Add(1)
+	go func() {
+		defer obsWG.Done()
+		for {
+			cur := cs.totalKeyVer.Load()
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur > txnKeyVerHardMaxEntries {
+				overCap.Store(true)
+			}
+			select {
+			case <-doneObs:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	for sIdx := 0; sIdx < numShards; sIdx++ {
+		wg.Add(1)
+		go func(shard int) {
+			defer wg.Done()
+			writes := make(map[string]txnStagedWrite, keysPerTx)
+			for _, k := range shardKeys[shard] {
+				writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+			}
+			tx := &Transaction{
+				manager:  mgr,
+				startSeq: 1,
+				collections: map[string]*txnCollectionState{
+					"conc": {name: "conc", hasWrites: true, writes: writes},
+				},
+			}
+			mgr.activeTxnCount.Add(1)
+			mgr.registerActiveTxn(tx, tx.startSeq)
+			<-startGate
+			seq := mgr.txnSeq.Add(1)
+			tx.recordCommittedKeysLocked(seq)
+			if cur := cs.totalKeyVer.Load(); cur > txnKeyVerHardMaxEntries {
+				overCap.Store(true)
+			}
+			mgr.unregisterActiveTxn(tx)
+			mgr.activeTxnCount.Add(-1)
+		}(sIdx)
+	}
+	close(startGate)
+	wg.Wait()
+	close(doneObs)
+	obsWG.Wait()
+
+	if overCap.Load() || cs.totalKeyVer.Load() > txnKeyVerHardMaxEntries {
+		t.Fatalf("totalKeyVer exceeded hard cap %d: maxSeen=%d final=%d", txnKeyVerHardMaxEntries, maxSeen.Load(), cs.totalKeyVer.Load())
+	}
+	// Every committed key must still cause a conflict for oldTx (via keyVer or evictedSeq).
+	for sIdx := 0; sIdx < numShards; sIdx++ {
+		for _, k := range shardKeys[sIdx] {
+			if !oldTx.checkKeyVersionConflictLocked("conc", k) {
+				t.Fatalf("lost conflict tracking for committed key %q on shard %d", k, sIdx)
+			}
+		}
+	}
+
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
+	// 1. Verify cs.reset() discards oversized map backing based on peakEntries even when current len <= threshold.
+	cs := &txnCommitShardTable{}
+	s := &cs.shards[0]
+	s.keyVer = map[txnKeyID]uint64{{collection: "c", docID: "only-one"}: 5}
+	s.peakEntries = txnKeyVerShardMaxEntries + 500
+	cs.totalKeyVer.Store(1)
+	cs.reset()
+	if s.keyVer != nil {
+		t.Fatalf("expected oversized-peak shard map to be replaced with nil on reset")
+	}
+	if s.peakEntries != 0 || cs.totalKeyVer.Load() != 0 {
+		t.Fatalf("expected peakEntries=0 totalKeyVer=0 after reset, got peak=%d total=%d", s.peakEntries, cs.totalKeyVer.Load())
+	}
+
+	// 2. Verify closeLocked clears tx.rowLockTable and tx.commitState after Abort and Commit.
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "refs")
+
+	tx1, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin tx1: %v", err)
+	}
+	if err := tx1.Abort(); err != nil {
+		t.Fatalf("abort tx1: %v", err)
+	}
+	tx1.mu.Lock()
+	if tx1.rowLockTable != nil || tx1.commitState != nil {
+		tx1.mu.Unlock()
+		t.Fatalf("expected nil rowLockTable/commitState after Abort, got (%v, %v)", tx1.rowLockTable, tx1.commitState)
+	}
+	tx1.mu.Unlock()
+
+	tx2, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin tx2: %v", err)
+	}
+	if _, err := tx2.Insert("refs", []byte("r1"), []byte(`{"v":1}`)); err != nil {
+		_ = tx2.Abort()
+		t.Fatalf("insert tx2: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("commit tx2: %v", err)
+	}
+	tx2.mu.Lock()
+	if tx2.rowLockTable != nil || tx2.commitState != nil {
+		tx2.mu.Unlock()
+		t.Fatalf("expected nil rowLockTable/commitState after Commit, got (%v, %v)", tx2.rowLockTable, tx2.commitState)
+	}
+	tx2.mu.Unlock()
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

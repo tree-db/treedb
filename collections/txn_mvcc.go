@@ -192,12 +192,13 @@ const (
 )
 
 type txnKeyVerShard struct {
-	mu         sync.Mutex
-	keyVer     map[txnKeyID]uint64
-	inFlight   map[txnKeyID]*txnInFlightSlot
-	pruneAt    int
-	evictedSeq uint64
-	_          [64]byte // cache-line padding to prevent false sharing across shards
+	mu          sync.Mutex
+	keyVer      map[txnKeyID]uint64
+	inFlight    map[txnKeyID]*txnInFlightSlot
+	pruneAt     int
+	peakEntries int
+	evictedSeq  uint64
+	_           [64]byte // cache-line padding to prevent false sharing across shards
 }
 
 type txnCommitShardTable struct {
@@ -259,12 +260,67 @@ func (cs *txnCommitShardTable) unlockShardMask(mask uint64) {
 	}
 }
 
+func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
+	for {
+		cur := cs.totalKeyVer.Load()
+		if cur >= txnKeyVerHardMaxEntries {
+			return false
+		}
+		if cs.totalKeyVer.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
+	deleted := 0
+	for k, ver := range s.keyVer {
+		if ver <= minSeq {
+			delete(s.keyVer, k)
+			deleted++
+		}
+	}
+	if deleted > 0 {
+		cs.totalKeyVer.Add(-int64(deleted))
+	}
+	return deleted
+}
+
+func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, newSeq uint64) int {
+	freed := len(s.keyVer)
+	// Replace map with nil (rather than clear) so any multi-million-entry map
+	// bucket backing is released promptly to GC.
+	s.keyVer = nil
+	s.peakEntries = 0
+	if freed > 0 {
+		cs.totalKeyVer.Add(-int64(freed))
+	}
+	if newSeq > s.evictedSeq {
+		s.evictedSeq = newSeq
+	}
+	cs.recordEvictedSeq(newSeq)
+	s.pruneAt = txnKeyVerShardMaxEntries
+	return freed
+}
+
+func updateShardPruneAtLocked(s *txnKeyVerShard) {
+	if len(s.keyVer) >= txnKeyVerShardMaxEntries {
+		next := len(s.keyVer) * 2
+		if next > txnKeyVerHardMaxEntries {
+			next = txnKeyVerHardMaxEntries
+		}
+		s.pruneAt = next
+	} else {
+		s.pruneAt = txnKeyVerShardMaxEntries
+	}
+}
+
 func (cs *txnCommitShardTable) reset() {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
 		cleared := len(s.keyVer)
-		if cleared > txnKeyVerShardMaxEntries {
+		if cleared > txnKeyVerShardMaxEntries || s.peakEntries > txnKeyVerShardMaxEntries {
 			s.keyVer = nil
 		} else {
 			clear(s.keyVer)
@@ -272,6 +328,7 @@ func (cs *txnCommitShardTable) reset() {
 		if cleared > 0 {
 			cs.totalKeyVer.Add(-int64(cleared))
 		}
+		s.peakEntries = 0
 		s.evictedSeq = 0
 		s.pruneAt = 0
 		s.mu.Unlock()
@@ -3714,6 +3771,8 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 			}
 		}
 	}
+	tx.rowLockTable = nil
+	tx.commitState = nil
 	return closeErr
 }
 
@@ -4159,72 +4218,17 @@ func (m *CollectionManager) resetTxnVersionTrackingLocked() {
 	}
 }
 
-func (tx *Transaction) pruneOrEvictShardLocked(cs *txnCommitShardTable, s *txnKeyVerShard, newSeq uint64) {
-	minSeq := tx.manager.minActiveTxnSeq(tx)
-	deleted := 0
-	for k, ver := range s.keyVer {
-		if ver <= minSeq {
-			delete(s.keyVer, k)
-			deleted++
-		}
-	}
-	if deleted > 0 {
-		cs.totalKeyVer.Add(-int64(deleted))
-	}
-	// Only hard-evict live entries when the global aggregate key-version count
-	// reaches txnKeyVerHardMaxEntries so skewed hot shards cannot trigger
-	// premature false conflicts while total live keys remain within budget.
-	if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
-		cleared := len(s.keyVer)
-		clear(s.keyVer)
-		cs.totalKeyVer.Add(-int64(cleared))
-		s.evictedSeq = newSeq
-		cs.recordEvictedSeq(newSeq)
-		s.pruneAt = txnKeyVerShardMaxEntries
-		return
-	}
-	if len(s.keyVer) >= txnKeyVerShardMaxEntries {
-		next := len(s.keyVer) * 2
-		if next > txnKeyVerHardMaxEntries {
-			next = txnKeyVerHardMaxEntries
-		}
-		s.pruneAt = next
-	} else {
-		s.pruneAt = txnKeyVerShardMaxEntries
-	}
-}
-
 func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 	cs := tx.getCommitState()
 	minSeq := tx.manager.minActiveTxnSeq(tx)
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		deleted := 0
-		for k, ver := range s.keyVer {
-			if ver <= minSeq {
-				delete(s.keyVer, k)
-				deleted++
-			}
-		}
-		if deleted > 0 {
-			cs.totalKeyVer.Add(-int64(deleted))
-		}
+		cs.pruneStaleShardLocked(s, minSeq)
 		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
-			cleared := len(s.keyVer)
-			clear(s.keyVer)
-			cs.totalKeyVer.Add(-int64(cleared))
-			s.evictedSeq = newSeq
-			cs.recordEvictedSeq(newSeq)
-			s.pruneAt = txnKeyVerShardMaxEntries
-		} else if len(s.keyVer) >= txnKeyVerShardMaxEntries {
-			next := len(s.keyVer) * 2
-			if next > txnKeyVerHardMaxEntries {
-				next = txnKeyVerHardMaxEntries
-			}
-			s.pruneAt = next
+			cs.hardEvictShardLocked(s, newSeq)
 		} else {
-			s.pruneAt = txnKeyVerShardMaxEntries
+			updateShardPruneAtLocked(s)
 		}
 		s.mu.Unlock()
 	}
@@ -4258,21 +4262,49 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				}
 			}
 			s := &cs.shards[txnKeyShardIndex(colName, docKey)]
-			if s.keyVer == nil {
-				s.keyVer = make(map[txnKeyID]uint64, 16)
-			}
-			if _, exists := s.keyVer[k]; exists {
-				s.keyVer[k] = newSeq
-				continue
+			if s.keyVer != nil {
+				if _, exists := s.keyVer[k]; exists {
+					s.keyVer[k] = newSeq
+					continue
+				}
 			}
 			if s.pruneAt == 0 {
 				s.pruneAt = txnKeyVerShardMaxEntries
 			}
 			if len(s.keyVer) >= s.pruneAt {
-				tx.pruneOrEvictShardLocked(cs, s, newSeq)
+				minSeq := tx.manager.minActiveTxnSeq(tx)
+				cs.pruneStaleShardLocked(s, minSeq)
+				updateShardPruneAtLocked(s)
+			}
+			// Atomically reserve a global budget slot via CAS so concurrent
+			// shard insertions can never exceed txnKeyVerHardMaxEntries.
+			reserved := cs.tryReserveKeyVerSlot()
+			if !reserved {
+				minSeq := tx.manager.minActiveTxnSeq(tx)
+				if cs.pruneStaleShardLocked(s, minSeq) > 0 {
+					updateShardPruneAtLocked(s)
+					reserved = cs.tryReserveKeyVerSlot()
+				}
+			}
+			if !reserved {
+				if cs.hardEvictShardLocked(s, newSeq) > 0 {
+					reserved = cs.tryReserveKeyVerSlot()
+				}
+			}
+			if !reserved {
+				// Shard was already empty (or another goroutine claimed the
+				// freed slot) and the global cap is still full; s.evictedSeq
+				// and evictedSeqMax already cover newSeq, so do not insert an
+				// unbudgeted entry.
+				continue
+			}
+			if s.keyVer == nil {
+				s.keyVer = make(map[txnKeyID]uint64, 16)
 			}
 			s.keyVer[k] = newSeq
-			cs.totalKeyVer.Add(1)
+			if n := len(s.keyVer); n > s.peakEntries {
+				s.peakEntries = n
+			}
 		}
 	}
 }

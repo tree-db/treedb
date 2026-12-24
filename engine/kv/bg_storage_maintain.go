@@ -1559,24 +1559,28 @@ func coreStorageBytes(stats CompactStorageStats) int64 {
 // storage compaction does not trigger coarse Band-2 stalls during active
 // workloads, while real stale bloat in stale MinLZ segments or coexisting
 // stale ZSTD segments is always preserved.
-// rewritePlanIsQuickEligible reports whether every planned value-log rewrite
-// segment satisfies CompactStorageQuick's default policy (stale ratio >= 0.30,
-// non-coalesce-only, positive stale bytes), ruling out Full-only small-segment
-// consolidation skew when planCore(Default/Full) feeds compactCore(Quick).
+// rewritePlanIsQuickEligible reports whether every actionable planned value-log
+// rewrite segment (excluding pure zero-stale codec-upgrade segments, matching
+// actionableCoreValueLogRewriteDebt) satisfies CompactStorageQuick's default
+// policy (stale ratio >= 0.30, non-coalesce-only, positive stale bytes), ruling
+// out Full-only small-segment consolidation skew when planCore(Default/Full)
+// feeds compactCore(Quick).
 func rewritePlanIsQuickEligible(corePlan CompactStorageStats) bool {
 	plan := corePlan.ValueLogRewritePlan
-	if len(plan.SelectedSegments) == 0 {
-		return false
-	}
+	actionable := 0
 	for _, seg := range plan.SelectedSegments {
+		if seg.BytesStale <= 0 && seg.CodecUpgradeEligible {
+			continue
+		}
 		if seg.CoalesceOnly || seg.BytesTotal <= 0 || seg.BytesStale <= 0 {
 			return false
 		}
 		if float64(seg.BytesStale)/float64(seg.BytesTotal) < 0.30 {
 			return false
 		}
+		actionable++
 	}
-	return true
+	return actionable > 0
 }
 
 func actionableCoreValueLogRewriteDebt(corePlan CompactStorageStats) (segments int, bytes int64) {

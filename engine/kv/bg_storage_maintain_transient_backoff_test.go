@@ -606,6 +606,35 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 			wantStreak:  1,
 		},
 		{
+			name: "mixed_plan_with_zero_stale_codec_upgrade_and_quick_eligible_stale_segment",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments:      2,
+				ValueLogRewriteBytes:         4500 << 10,
+				ValueLogCodecUpgradeSegments: 1,
+				ValueLogCodecUpgradeBytes:    6 << 20,
+			},
+			planRewrite: treedbdb.ValueLogRewritePlan{
+				SegmentsSelected:     2,
+				CodecUpgradeSegments: 1,
+				CodecUpgradeBytes:    6 << 20,
+				SelectedBytesTotal:   12 << 20,
+				SelectedBytesStale:   4500 << 10,
+				SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+					{FileID: 1, BytesTotal: 6 << 20, BytesStale: 4500 << 10, StaleRatio: 0.75},
+					{FileID: 2, BytesTotal: 6 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+				},
+			},
+			beforeBytes: 24 << 20,
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    5000 << 10,
+			},
+			advanceFg:   true,
+			passes:      1,
+			wantBackoff: false,
+			wantStreak:  0,
+		},
+		{
 			name: "quiescent_rewrite_cleared_still_backs_off",
 			planDebt: CompactStorageDebt{
 				ValueLogRewriteSegments: 1,
@@ -666,7 +695,7 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 			db, err := Open(Options{
 				Dir:                                 dir,
 				BackgroundIndexVacuumInterval:       -1,
-				BackgroundStorageCompactionInterval: time.Hour,
+				BackgroundStorageCompactionInterval: -1,
 			})
 			if err != nil {
 				t.Fatalf("Open: %v", err)

@@ -478,7 +478,7 @@ func TestValueLogRewriteOffline_HonorsReadLatencyAndOff(t *testing.T) {
 	}
 
 	// 1. Offline rewrite with CompressionGoalReadLatency must convert grouped
-	// K=16 ZSTD -> MinLZ with K<=8 and zero dicts.
+	// K=16 ZSTD -> fast non-ZSTD block codec (MinLZ/LZ4/Snappy) with K<=8 and zero dicts.
 	readLatOpts := baseOpts
 	readLatOpts.ValueLog.CompressionGoal = CompressionGoalReadLatency
 	if _, err := ValueLogRewriteOffline(readLatOpts); err != nil {
@@ -488,24 +488,24 @@ func TestValueLogRewriteOffline_HonorsReadLatencyAndOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir(read_latency): %v", err)
 	}
-	sawMinLZ := false
+	sawFastBlock := false
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
 			continue
 		}
-		_, maxK, minlzFrames, zstdFrames, dictFrames, _ := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+		_, maxK, _, zstdFrames, dictFrames, compressedFrames := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
 		if maxK > 8 {
 			t.Fatalf("offline read_latency segment %s maxK=%d > 8", e.Name(), maxK)
 		}
 		if zstdFrames != 0 || dictFrames != 0 {
 			t.Fatalf("offline read_latency segment %s had zstd=%d dict=%d, want 0", e.Name(), zstdFrames, dictFrames)
 		}
-		if minlzFrames > 0 {
-			sawMinLZ = true
+		if compressedFrames > 0 {
+			sawFastBlock = true
 		}
 	}
-	if !sawMinLZ {
-		t.Fatalf("offline read_latency rewrite produced no MinLZ frames")
+	if !sawFastBlock {
+		t.Fatalf("offline read_latency rewrite produced no fast non-ZSTD block frames")
 	}
 
 	// 2. Offline rewrite with CompressionGoalOff must emit uncompressed records.

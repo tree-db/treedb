@@ -380,6 +380,16 @@ func TestCompactStorageFastPlan_IndexBloatZeroOuterLeafReads(t *testing.T) {
 					t.Fatalf("allow_stale_auto_short_circuit should skip per-segment ValueLogGC enrichment, got %+v", autoPlan.ValueLogGC)
 				}
 			} else {
+				// Step 2a already ran a full audit and seeded the ledgers;
+				// invalidate them here (matching step 3 below) so we verify
+				// the cold fallback executes a full reachability audit rather
+				// than hitting ledger reuse (SharedScans=0, StructuralReuseHits=1).
+				if l := reopened.existingLeafGenerationLedger(); l != nil {
+					l.invalidate()
+				}
+				if l := reopened.existingValueLogSegmentLedger(); l != nil {
+					l.invalidate()
+				}
 				winPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
 					Mode:                    CompactStorageDefault,
 					AllowStaleAuditSnapshot: true,

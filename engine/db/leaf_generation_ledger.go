@@ -752,7 +752,7 @@ func cancelMatchingLeafLogPtrs(added, retired []page.LeafLogPtr) (netAdded, netR
 
 func (l *leafGenerationLedger) advanceIncarnation(
 	oldIndexID uint64,
-	oldCommitSeq, oldUserRootID, oldSysRootID uint64,
+	oldCommitSeq, oldUserRootID, oldSysRootID, oldLeafGenStateVersion uint64,
 	newBasis leafGenerationLedgerBasis,
 ) bool {
 	if l == nil || l.disabled.Load() {
@@ -768,6 +768,7 @@ func (l *leafGenerationLedger) advanceIncarnation(
 		l.basis.commitSeq != oldCommitSeq ||
 		l.basis.userRootPageID != oldUserRootID ||
 		l.basis.systemRootPageID != oldSysRootID ||
+		l.basis.leafGenerationStateVersion != oldLeafGenStateVersion ||
 		(newBasis.commitSeq != oldCommitSeq && newBasis.commitSeq != oldCommitSeq+1) {
 		l.resetInvalidLocked()
 		return false
@@ -821,6 +822,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterVacuumLocked(
 		oldState.CommitSeq,
 		oldState.RootPageID,
 		oldState.SystemRootPageID,
+		oldState.LeafGenerationStateVersion,
 		leafGenerationLedgerBasis{
 			commitSeq:                  newState.CommitSeq,
 			userRootPageID:             newState.RootPageID,

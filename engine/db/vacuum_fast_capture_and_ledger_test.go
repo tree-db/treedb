@@ -844,3 +844,58 @@ func TestLeafGenerationViewsHaveSameMembership(t *testing.T) {
 		t.Fatal("expected added fileID in manifest to report membership changed")
 	}
 }
+
+func TestLeafGenerationLedger_AdvanceIncarnationRejectsStaleStateVersion(t *testing.T) {
+	inc1 := testLeafGenIncarnation()
+	inc2 := inc1
+	inc2.indexID = inc1.indexID + 1
+	inc2.data.Generation++
+
+	l := newLeafGenerationLedger()
+	basis1 := leafGenerationLedgerBasis{
+		commitSeq:                  10,
+		userRootPageID:             100,
+		systemRootPageID:           200,
+		leafGenerationStateVersion: 3,
+		manifestRevision:           5,
+		incarnation:                inc1,
+	}
+	l.seed(basis1, map[uint64]leafGenerationLiveTotals{
+		1: {LivePages: 4, LiveBytes: 16384},
+	})
+
+	nextBasis := leafGenerationLedgerBasis{
+		commitSeq:                  11,
+		userRootPageID:             101,
+		systemRootPageID:           201,
+		leafGenerationStateVersion: 5,
+		manifestRevision:           7,
+		incarnation:                inc2,
+	}
+	// Matching indexID, commitSeq, and roots, but oldState has a newer
+	// LeafGenerationStateVersion (4 != ledger's 3): must fail closed.
+	if l.advanceIncarnation(inc1.indexID, 10, 100, 200, 4, nextBasis) {
+		t.Fatal("expected advanceIncarnation to reject stale LeafGenerationStateVersion")
+	}
+	l.mu.RLock()
+	validAfterMismatch := l.valid
+	l.mu.RUnlock()
+	if validAfterMismatch {
+		t.Fatal("expected ledger invalidated after LeafGenerationStateVersion mismatch")
+	}
+
+	// Re-seed and verify matching LeafGenerationStateVersion rebases cleanly.
+	l.seed(basis1, map[uint64]leafGenerationLiveTotals{
+		1: {LivePages: 4, LiveBytes: 16384},
+	})
+	if !l.advanceIncarnation(inc1.indexID, 10, 100, 200, 3, nextBasis) {
+		t.Fatal("expected advanceIncarnation to succeed when LeafGenerationStateVersion matches")
+	}
+	l.mu.RLock()
+	validAfterMatch := l.valid
+	gotBasis := l.basis
+	l.mu.RUnlock()
+	if !validAfterMatch || gotBasis != nextBasis {
+		t.Fatalf("unexpected rebased ledger state: valid=%v basis=%+v want %+v", validAfterMatch, gotBasis, nextBasis)
+	}
+}

@@ -503,22 +503,40 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 						// O(segments) lookup cannot be starved by continuous
 						// foreground writes.
 						lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook()
-						if lockedFastPath && !didDirectoryRefresh {
-							// Stage directory discovery and os.Stat size
-							// accounting outside durablePublishMu and
-							// publishPrepareMu so the warm-ledger critical
-							// section performs only in-memory checks.
-							if err := vm.Refresh(); err != nil {
-								return stats, err
-							}
-							didDirectoryRefresh = true
-							if preSet := valueLogGCPostRefreshCurrentSetNoRefresh(vm); preSet != nil {
-								preFiles := db.valueOnlyValueLogFiles(preSet.Files)
-								stagedFileSizes = make(map[uint32]int64, len(preFiles))
-								for id, f := range preFiles {
-									stagedFileSizes[id] = fileSize(f)
+						var (
+							preBasisIdx   *indexGen
+							preBasisInc   valueLogRefIncarnation
+							preBasisValid bool
+						)
+						if lockedFastPath {
+							if !didDirectoryRefresh {
+								// Stage directory discovery and os.Stat size
+								// accounting outside durablePublishMu and
+								// publishPrepareMu so the warm-ledger critical
+								// section performs only in-memory checks.
+								if err := vm.Refresh(); err != nil {
+									return stats, err
 								}
-								_ = vm.Release(preSet)
+								didDirectoryRefresh = true
+								if preSet := valueLogGCPostRefreshCurrentSetNoRefresh(vm); preSet != nil {
+									preFiles := db.valueOnlyValueLogFiles(preSet.Files)
+									stagedFileSizes = make(map[uint32]int64, len(preFiles))
+									for id, f := range preFiles {
+										stagedFileSizes[id] = fileSize(f)
+									}
+									_ = vm.Release(preSet)
+								}
+							}
+							// Pre-resolve the current index incarnation outside
+							// both publication gates so the locked warm-ledger
+							// lookup never calls fstat under durablePublishMu.
+							if preSnap := db.AcquireSnapshot(); preSnap != nil {
+								if b, ok := captureValueLogSegmentLedgerBasis(preSnap); ok {
+									preBasisIdx = preSnap.idx
+									preBasisInc = b.incarnation
+									preBasisValid = true
+								}
+								_ = preSnap.Close()
 							}
 						}
 						fastPathDurableHeld := false
@@ -547,7 +565,23 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 							return stats, err
 						}
 						if snap := db.AcquireSnapshot(); snap != nil {
-							ledgerBasis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
+							var (
+								ledgerBasis valueLogSegmentLedgerBasis
+								haveBasis   bool
+							)
+							if lockedFastPath {
+								if preBasisValid && snap.idx == preBasisIdx && snap.state != nil {
+									ledgerBasis = valueLogSegmentLedgerBasis{
+										commitSeq:        snap.state.CommitSeq,
+										userRootPageID:   snap.state.RootPageID,
+										systemRootPageID: snap.state.SystemRootPageID,
+										incarnation:      preBasisInc,
+									}
+									haveBasis = true
+								}
+							} else {
+								ledgerBasis, haveBasis = captureValueLogSegmentLedgerBasis(snap)
+							}
 							vlogSet := (*valuelog.Set)(nil)
 							if snap.state != nil {
 								vlogSet = snap.state.ValueLogSet
@@ -1023,7 +1057,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			if f.IsRemote() {
 				return f.RemoteSize()
 			}
-			return f.SizeBestEffort()
+			return f.SizeNoStat()
 		}
 		sz := fileSize(f)
 		if stagedFileSizes == nil {

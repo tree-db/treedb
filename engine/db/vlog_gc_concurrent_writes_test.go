@@ -983,6 +983,7 @@ func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.
 	// validation, the publisher must queue behind GC rather than taking
 	// durablePublishMu and forcing a reclassification or stale deferral.
 	var hookCalls atomic.Int64
+	var observedWaiter atomic.Bool
 	writerDone := make(chan error, 1)
 	database.testValueLogGCBeforeRevalidateHook = func() {
 		if hookCalls.Add(1) != 1 {
@@ -1009,6 +1010,7 @@ func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.
 			waiters := len(database.durablePublishMu.waiters)
 			database.durablePublishMu.mu.Unlock()
 			if held && waiters > 0 {
+				observedWaiter.Store(true)
 				return
 			}
 			time.Sleep(time.Millisecond)
@@ -1024,6 +1026,9 @@ func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.
 	}
 	if gcErr != nil {
 		t.Fatalf("warm-ledger ValueLogGC failed with queued publisher: %v (stats=%+v)", gcErr, stats)
+	}
+	if !observedWaiter.Load() {
+		t.Fatal("expected warm-ledger GC hook to observe a queued publisher waiting on durablePublishMu")
 	}
 	if got := hookCalls.Load(); got != 1 {
 		t.Fatalf("expected single warm-ledger validation pass without reclassification/retry, got %d", got)

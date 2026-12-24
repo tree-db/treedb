@@ -335,6 +335,19 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 		return nil, false, errors.New("treedb: capture recoverable root set stable index")
 	}
 
+	var precomputedIndexIdentity rootpublication.StableIdentity
+	if err := stable.idx.pager.WithStableResourceFile(func(file *os.File) error {
+		var identityErr error
+		precomputedIndexIdentity, identityErr = rootpublication.StableIdentityFromFile(file)
+		return identityErr
+	}); err != nil {
+		if closeErr := stable.Close(); closeErr != nil {
+			db.retainOriginalCleanupError(closeErr)
+			return nil, false, errors.Join(err, closeErr)
+		}
+		return nil, false, err
+	}
+
 	contentionRetries := 0
 	durableHeld := false
 	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; {
@@ -397,7 +410,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 				continue
 			}
 		}
-		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true, durableHeld)
+		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true, durableHeld, &precomputedIndexIdentity)
 		if err != nil && !(retry && errors.Is(err, errRecoverableRootSetPublishContended)) {
 			if durableHeld {
 				db.durablePublishMu.Unlock()
@@ -467,10 +480,10 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 }
 
 func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
-	return db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, false, false)
+	return db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, false, false, nil)
 }
 
-func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, publishPrepareHeld, durablePublishHeld bool) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
+func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, publishPrepareHeld, durablePublishHeld bool, precomputedIndexIdentity *rootpublication.StableIdentity) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
 	metadata := db.valueLogIdentityPins.MetadataOwner()
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(RecoverableRootSet{})))
 	if err := metadata.AddPending(charge); err != nil {
@@ -499,7 +512,9 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 	}()
 
 	var rootResourceIndex rootpublication.StableIdentity
-	if err := stable.idx.pager.WithStableResourceFile(func(file *os.File) error {
+	if precomputedIndexIdentity != nil {
+		rootResourceIndex = *precomputedIndexIdentity
+	} else if err := stable.idx.pager.WithStableResourceFile(func(file *os.File) error {
 		var identityErr error
 		rootResourceIndex, identityErr = rootpublication.StableIdentityFromFile(file)
 		return identityErr

@@ -227,6 +227,18 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 					targetMode, opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
 			}
 		}
+
+		// Independent caller AutoPolicy/CallerPolicy is preserved on DefaultLZ4.
+		callerOpts := backenddb.Options{
+			ValueLog:       backenddb.ValueLogOptions{AutoPolicy: backenddb.ValueLogAutoThroughput},
+			ValueLogIntent: backenddb.ValueLogIntentProvenance{CallerPolicy: true},
+		}
+		if err := ConfigureRowStoreStorage(&callerOpts, RowStoreCompressionDefaultLZ4, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(default-lz4 with caller policy): %v", err)
+		}
+		if callerOpts.ValueLog.AutoPolicy != backenddb.ValueLogAutoThroughput || !callerOpts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("DefaultLZ4 wiped caller policy: AutoPolicy=%v CallerPolicy=%v", callerOpts.ValueLog.AutoPolicy, callerOpts.ValueLogIntent.CallerPolicy)
+		}
 	})
 }
 

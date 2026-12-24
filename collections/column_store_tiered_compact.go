@@ -1843,13 +1843,13 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 		if runRollup {
 			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(ctrl.ctx)
 			if rollupErr != nil {
-				if isBackgroundCompactionBenignCancelErr(rollupErr) || isBackgroundCompactionRetryablePreApplyErr(rollupErr) {
+				if isBackgroundCompactionBenignCancelErr(rollupErr) {
 					if cycle.CompactStats.Compacted {
 						ctrl.recordCycle(cycle)
 					}
 					return
 				}
-				if cycle.Err == nil {
+				if !isBackgroundCompactionRetryablePreApplyErr(rollupErr) && cycle.Err == nil {
 					cycle.Err = rollupErr
 				}
 			} else {

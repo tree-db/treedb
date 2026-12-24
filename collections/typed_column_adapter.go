@@ -691,6 +691,20 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 		def.CompressionSet = true
 		return validateTypedColumnProductionDefinition(field, *def)
 	}
+	if field.ValueType == ColumnStoreValueInt64 && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian {
+		// Enforce fixed-width int64 compression policy on the writer path only
+		// so existing stored compressed parts remain readable via
+		// validateTypedColumnProductionCompressionForField.
+		if opts.DefaultCompressionSet && opts.DefaultCompression != typedcolumn.CompressionNone {
+			if opts.DefaultCompressionOnlySupported {
+				return validateTypedColumnProductionDefinition(field, *def)
+			}
+			return fmt.Errorf("%w: compression %s is unsupported for fixed-width field %q", errTypedColumnProductionLayoutUnsupported, opts.DefaultCompression, field.Path)
+		}
+		if opts.AutoCodec && opts.DefaultCompressionOnlySupported {
+			return validateTypedColumnProductionDefinition(field, *def)
+		}
+	}
 	if opts.AutoCodec {
 		if field.ValueType == ColumnStoreValueFloat32Vector {
 			// Non-column_graph float32_vector columns participate in CP8's

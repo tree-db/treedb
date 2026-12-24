@@ -207,8 +207,28 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			}
 		}
 	}
-	return db.valueLogGCAttempt(ctx, opts)
+	observedOnly := len(opts.ObservedSourceFileIDs) > 0 && opts.ObservedSourceAssumeUnreferenced
+	maxFinalDriftRetries := 0
+	if !observedOnly && !opts.DryRun && opts.maxStaleRetries > 0 {
+		maxFinalDriftRetries = opts.maxStaleRetries
+	}
+	for attempt := 0; ; attempt++ {
+		attemptStats, err := db.valueLogGCAttempt(ctx, opts)
+		if errors.Is(err, errValueLogGCFinalRootDrifted) {
+			if attempt < maxFinalDriftRetries {
+				continue
+			}
+			return attemptStats, ErrRecoverableRootSetStale
+		}
+		return attemptStats, err
+	}
 }
+
+// errValueLogGCFinalRootDrifted marks ordinary root/commit drift during
+// revalidation (as distinct from private-build deferral) so ordinary GC with a
+// configured retry budget can restart capture and classification instead of
+// deferring after a single overlapping commit.
+var errValueLogGCFinalRootDrifted = fmt.Errorf("%w: root drifted during GC revalidation", ErrRecoverableRootSetStale)
 
 // revalidateRecoverableRootsForValueLogGC validates recoverableRoots under
 // publishPrepareMu (acquiring it if not already held). When durablePublishMu is
@@ -246,7 +266,7 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 	}
 	if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 		releaseHeld()
-		return false, ErrRecoverableRootSetStale
+		return false, errValueLogGCFinalRootDrifted
 	}
 	revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 	if revalErr == nil {
@@ -254,6 +274,9 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 	}
 	releaseHeld()
 	if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+		if IsCompactStorageOnlyStaleRootError(revalErr) {
+			return false, errValueLogGCFinalRootDrifted
+		}
 		return false, revalErr
 	}
 	for {
@@ -276,7 +299,7 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 			}
 			if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 				db.publishPrepareMu.Unlock()
-				return false, ErrRecoverableRootSetStale
+				return false, errValueLogGCFinalRootDrifted
 			}
 			revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 			if revalErr == nil {
@@ -284,6 +307,9 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 			}
 			db.publishPrepareMu.Unlock()
 			if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+				if IsCompactStorageOnlyStaleRootError(revalErr) {
+					return false, errValueLogGCFinalRootDrifted
+				}
 				return false, revalErr
 			}
 			continue
@@ -291,7 +317,7 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 		if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
 			db.durablePublishMu.Unlock()
 			db.publishPrepareMu.Unlock()
-			return false, ErrRecoverableRootSetStale
+			return false, errValueLogGCFinalRootDrifted
 		}
 		revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
 		db.durablePublishMu.Unlock()
@@ -299,6 +325,9 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 			return true, nil
 		}
 		db.publishPrepareMu.Unlock()
+		if IsCompactStorageOnlyStaleRootError(revalErr) {
+			return false, errValueLogGCFinalRootDrifted
+		}
 		return false, revalErr
 	}
 }

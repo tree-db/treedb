@@ -815,9 +815,22 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				}
 			}
 		}
+		// Seed the value-log segment ledger from the exact snapshot scan +
+		// recorded commit deltas BEFORE revalidating the audit basis so any
+		// ordinary publication that lands while waiting for the FIFO durable
+		// gate is observed by compactStorageAuditRevalidate (preventing a
+		// superseded scan from being reported or cached as revalidated).
+		seedValueLogLedger()
+		releaseSeedScan()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				raw.countRecords.close()
+				in.close()
+				return nil, compactStorageAuditRaw{}, aggregate, false, err
+			}
+		}
 		valid, err := db.compactStorageAuditRevalidate(in, opts, &raw, attempt)
 		if err != nil {
-			releaseSeedScan()
 			raw.countRecords.close()
 			in.close()
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
@@ -849,28 +862,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					}
 				}
 			}
-			seedValueLogLedger()
-			releaseSeedScan()
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					in.close()
-					return nil, compactStorageAuditRaw{}, aggregate, false, err
-				}
-			}
 			return in, raw, aggregate, true, nil
-		}
-		// Even when concurrent writes advanced CommitSeq during a long cold
-		// scan, catch-up-seed the value-log segment ledger from the exact
-		// snapshot scan + recorded commit deltas so subsequent maintenance
-		// passes hit the ledger in O(segments).
-		seedValueLogLedger()
-		releaseSeedScan()
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				raw.countRecords.close()
-				in.close()
-				return nil, compactStorageAuditRaw{}, aggregate, false, err
-			}
 		}
 		if allowStale {
 			// The scan already completed against a pinned MVCC snapshot (and did

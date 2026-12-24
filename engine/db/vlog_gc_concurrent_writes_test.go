@@ -813,3 +813,100 @@ func TestDurablePublishGate_DeferOnPrivateBuildWakesQueuedGCWhenPrivateBuildTake
 	}
 	gate.Unlock()
 }
+
+func TestValueLogGC_FinalRevalidateRootDriftRetriesAndReclaims(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	appendPointersInNewSegment(t, database.dir, 0, 1, 10_000, 2, func(i int) []byte {
+		return []byte(fmt.Sprintf("drift-retry-dead-%d", i))
+	})
+	deadPath := filepath.Join(ValueLogDirPath(database.dir), "value-l0-000001.log")
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("drift-retry-live")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 3, 30_000, 1, func(int) []byte {
+		return []byte("drift-retry-active")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("live-key"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	// Warm the ledger before GC so the first attempt uses the warm-ledger fast path.
+	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+
+	// On the first final-revalidation attempt, launch a real serialized batch
+	// (batch.go:733) while GC holds publishPrepareMu. The serialized batch
+	// acquires durablePublishMu and blocks on RLockNested; when GC sees durable
+	// contention and drops publishPrepareMu to wait on its FIFO turn, the
+	// serialized batch completes its commit (advancing CommitSeq) before GC
+	// revalidates. With maxStaleRetries > 0, GC must observe drift (hookCalls >= 2),
+	// retry capture and classification, and reclaim deadPath instead of deferring.
+	var hookCalls atomic.Int64
+	writerDone := make(chan error, 1)
+	database.testValueLogGCBeforeRevalidateHook = func() {
+		if hookCalls.Add(1) != 1 {
+			return
+		}
+		go func() {
+			b := database.NewBatch().(*Batch)
+			err := b.Set([]byte("concurrent-drift-key"), []byte("concurrent-drift-val"))
+			if err == nil {
+				var intent *commandWALBatchIntent
+				intent, err = database.prepareRawKVCommandWALIntent(b, true)
+				if err == nil {
+					defer releaseUnassignedCommandWALIntent(intent)
+					err = b.writeSerialized(true, intent, 0, nil)
+				}
+			}
+			_ = b.Close()
+			writerDone <- err
+		}()
+		// Wait until the serialized batch holds durablePublishMu before returning
+		// so final revalidation deterministically hits durable contention.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			database.durablePublishMu.mu.Lock()
+			held := database.durablePublishMu.locked
+			database.durablePublishMu.mu.Unlock()
+			if held {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	defer func() { database.testValueLogGCBeforeRevalidateHook = nil }()
+
+	stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{
+		maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
+	})
+	if hookCalls.Load() > 0 {
+		if wErr := <-writerDone; wErr != nil {
+			t.Fatalf("concurrent SetSync: %v", wErr)
+		}
+	}
+	if gcErr != nil {
+		t.Fatalf("ValueLogGC failed after single overlapping commit during final validation: %v (stats=%+v)", gcErr, stats)
+	}
+	if got := hookCalls.Load(); got < 2 {
+		t.Fatalf("expected final-validation drift retry (hookCalls >= 2), got %d", got)
+	}
+	if stats.SegmentsDeleted != 1 {
+		t.Fatalf("SegmentsDeleted=%d want 1 (stats=%+v)", stats.SegmentsDeleted, stats)
+	}
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("dead segment %s still exists after ValueLogGC retry: err=%v", deadPath, err)
+	}
+}

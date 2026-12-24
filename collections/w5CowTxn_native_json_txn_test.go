@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/txnhistory"
 )
 
@@ -324,6 +326,266 @@ func TestW5CowTxnNativeJSONTxnTrackDependencySlabAndCOW(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Verify post-commit key absence for deleted keys and survival for untouched key.
+	txVerify, err := mgr.nativeJSON.Begin("deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, deleted := range [][]byte{[]byte("d1"), []byte("d3")} {
+		if got, err := txVerify.Get(deleted); !errors.Is(err, tree.ErrKeyNotFound) {
+			_ = txVerify.Close()
+			t.Fatalf("Get(%q) after DeleteBatch = (%q, %v), want ErrKeyNotFound", deleted, got, err)
+		}
+	}
+	if got, err := txVerify.Get([]byte("d2")); err != nil || string(got) != `{"n":2}` {
+		_ = txVerify.Close()
+		t.Fatalf("Get(d2) after DeleteBatch = (%q, %v), want {\"n\":2}", got, err)
+	}
+	if err := txVerify.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnUpdateBatchDuplicateIDAndTightBudget(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "tight_upd")
+
+	// Seed 64 rows.
+	const n = 64
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("u-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"p":"init"}`, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Duplicate DocumentID in UpdateBatchInto must fail cleanly with ErrDuplicateDocumentID.
+	txDup, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txDup.UpdateBatchInto("tight_upd", []UpdateBatchItem{
+		{DocumentID: ids[0], Update: func(cur []byte) ([]byte, bool, error) { return cur, true, nil }},
+		{DocumentID: ids[0], Update: func(cur []byte) ([]byte, bool, error) { return cur, true, nil }},
+	}); !errors.Is(err, ErrDuplicateDocumentID) {
+		_ = txDup.Close()
+		t.Fatalf("duplicate UpdateBatchInto err=%v, want ErrDuplicateDocumentID", err)
+	}
+	if err := txDup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Tight-budget UpdateBatchInto with 1 changed row (~1 KiB) + 63 no-op callbacks:
+	//    Speculative 64 KiB ownedDocSlab MUST NOT reserve unused tail capacity that
+	//    starves mandatory downstream member-payload admission!
+	repl := []byte(`{"id":0,"p":"` + strings.Repeat("a", 1024) + `"}`)
+	items := make([]UpdateBatchItem, n)
+	for i := 0; i < n; i++ {
+		idx := i
+		items[i] = UpdateBatchItem{
+			DocumentID: ids[i],
+			Update: func([]byte) ([]byte, bool, error) {
+				if idx == 0 {
+					return repl, true, nil
+				}
+				return nil, false, nil
+			},
+		}
+	}
+
+	// Measure exact COW bytes required under tight headroom (below the speculative
+	// headroom margin so exact sizing is used), then re-run leaving only +8 KiB
+	// slack — far less than the 64 KiB speculative slab that would starve
+	// downstream admitMemberPayload.
+	txProbe, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	if err := probeBlocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes - (300 << 10)); err != nil {
+		probeBlocker.Close()
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	beforeProbe := budget.Stats().ReservedBytes
+	if _, err := txProbe.UpdateBatchInto("tight_upd", items); err != nil {
+		probeBlocker.Close()
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	exactNeed := budget.Stats().ReservedBytes - beforeProbe
+	probeBlocker.Close()
+	if err := txProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	txTight, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaveHeadroom := exactNeed + (8 << 10)
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	used := budget.Stats().ReservedBytes
+	limit := budget.Limits().MaxInFlightBytes
+	if limit <= used+leaveHeadroom {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("unexpectedly small budget headroom: limit=%d used=%d leave=%d", limit, used, leaveHeadroom)
+	}
+	if err := blocker.Resize(limit - used - leaveHeadroom); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	res, err := txTight.UpdateBatchInto("tight_upd", items)
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget UpdateBatchInto with 1 modified + 63 no-ops failed (leave=%d): %v", leaveHeadroom, err)
+	}
+	if len(res) != n || !res[0].Modified || res[1].Modified {
+		_ = txTight.Close()
+		t.Fatalf("unexpected tight-budget UpdateBatchInto results: r0=%+v r1=%+v", res[0], res[1])
+	}
+	if err := txTight.Commit(); err != nil {
+		t.Fatalf("tight-budget UpdateBatchInto Commit failed: %v", err)
+	}
+
+	txCheck, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got0, err := txCheck.Get(ids[0])
+	if err != nil {
+		_ = txCheck.Close()
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got0, repl) {
+		_ = txCheck.Close()
+		t.Fatalf("committed doc 0 mismatch: len=%d want=%d", len(got0), len(repl))
+	}
+	if err := txCheck.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnInsertBatchUnevenIndexedTightBudget(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "base_col")
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "idx_uneven",
+		Indexes: []IndexDefinition{
+			{Name: "idx_s", Field: "s", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a 64-row batch where row 0 has a large 1 KiB indexed string and rows
+	// 1..63 have tiny 4-byte strings. Under a tight budget, refillNativeJSONScalarArena
+	// must NOT speculatively reserve 64 KiB of unused scalar arena tail that starves
+	// downstream admitMemberPayload.
+	const n = 64
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	ids[0] = []byte("k-0000")
+	docs[0] = []byte(`{"s":"` + strings.Repeat("x", 1024) + `"}`)
+	for i := 1; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("k-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"s":"v%03d"}`, i))
+	}
+
+	// Measure exact COW bytes required under tight headroom (below the 512 KiB
+	// speculative margin so exact scalar-arena sizing is used), then re-run
+	// leaving only +8 KiB slack — far below a 64 KiB speculative scalar arena!
+	txProbe, err := mgr.nativeJSON.Begin("idx_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	if err := probeBlocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes - (450 << 10)); err != nil {
+		probeBlocker.Close()
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	beforeProbe := budget.Stats().ReservedBytes
+	if err := txProbe.InsertBatchInto("idx_uneven", ids, docs); err != nil {
+		probeBlocker.Close()
+		_ = txProbe.Close()
+		t.Fatalf("probe uneven indexed InsertBatchInto failed: %v", err)
+	}
+	exactNeed := budget.Stats().ReservedBytes - beforeProbe
+	probeBlocker.Close()
+	if err := txProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := mgr.nativeJSON.Begin("idx_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaveHeadroom := exactNeed + (8 << 10)
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	used := budget.Stats().ReservedBytes
+	limit := budget.Limits().MaxInFlightBytes
+	if err := blocker.Resize(limit - used - leaveHeadroom); err != nil {
+		blocker.Close()
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	err = tx.InsertBatchInto("idx_uneven", ids, docs)
+	blocker.Close()
+	if err != nil {
+		_ = tx.Close()
+		t.Fatalf("tight-budget uneven indexed InsertBatchInto failed (leave=%d): %v", leaveHeadroom, err)
+	}
+	// Verify retained scalar arena did not speculatively over-allocate 64 KiB.
+	if gotCap := cap(tx.bindings[0].retainedScalar.buf); gotCap > 8<<10 {
+		_ = tx.Close()
+		t.Fatalf("retainedScalar.buf speculatively over-allocated under tight budget: cap=%d", gotCap)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tight-budget uneven indexed Commit failed: %v", err)
+	}
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
 	}

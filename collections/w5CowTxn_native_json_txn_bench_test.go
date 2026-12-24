@@ -9,7 +9,12 @@ func BenchmarkNativeJSONTxn_InsertAndUpdateBatch_1024(b *testing.B) {
 	const batchN = 1024
 
 	b.Run("InsertBatch1024", func(b *testing.B) {
-		_, mgr, _, _ := openNativeJSONPoolTestManager(b, "bench_ins")
+		_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_ins")
+		defer func() {
+			if err := closeAll(); err != nil {
+				b.Error(err)
+			}
+		}()
 		ids := make([][]byte, batchN)
 		docs := make([][]byte, batchN)
 		for i := 0; i < batchN; i++ {
@@ -34,7 +39,12 @@ func BenchmarkNativeJSONTxn_InsertAndUpdateBatch_1024(b *testing.B) {
 	})
 
 	b.Run("UpdateBatch1024", func(b *testing.B) {
-		_, mgr, _, _ := openNativeJSONPoolTestManager(b, "bench_upd")
+		_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_upd")
+		defer func() {
+			if err := closeAll(); err != nil {
+				b.Error(err)
+			}
+		}()
 		ids := make([][]byte, batchN)
 		docs := make([][]byte, batchN)
 		repl := make([][]byte, batchN)

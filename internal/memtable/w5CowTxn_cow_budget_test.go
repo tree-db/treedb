@@ -2,6 +2,7 @@ package memtable
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -228,7 +229,9 @@ func TestW5CowTxnCOWBudgetResizeRefillsFastShardInsteadOfPromoting(t *testing.T)
 		}
 	}()
 
+	b.mu.Lock()
 	carvedBefore := b.fastExt.shards[idx].carved
+	b.mu.Unlock()
 	// Resize l to 24 KiB (<= cowFastExtMaxLease). It MUST refill idx and stay on
 	// fastSlot == slot with state == cowLeaseStateOpen!
 	if err := l.Resize(24 << 10); err != nil {
@@ -239,9 +242,12 @@ func TestW5CowTxnCOWBudgetResizeRefillsFastShardInsteadOfPromoting(t *testing.T)
 		l.Close()
 		t.Fatalf("Resize demoted fast lease instead of refilling shard: slot=%d (want %d) state=%d", l.fastSlot, slot, atomic.LoadUint32(&l.state))
 	}
-	if b.fastExt.shards[idx].carved <= carvedBefore {
+	b.mu.Lock()
+	carvedAfter := b.fastExt.shards[idx].carved
+	b.mu.Unlock()
+	if carvedAfter <= carvedBefore {
 		l.Close()
-		t.Fatalf("expected shard %d carved to grow on Resize refill: before=%d after=%d", idx, carvedBefore, b.fastExt.shards[idx].carved)
+		t.Fatalf("expected shard %d carved to grow on Resize refill: before=%d after=%d", idx, carvedBefore, carvedAfter)
 	}
 	assertFastCarvedMaskInvariant(t, b)
 
@@ -371,5 +377,170 @@ func TestW5CowTxnCOWBudgetParallel64AcquireResizeCloseStress(t *testing.T) {
 	b.Close()
 	if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
 		t.Fatalf("leaked budget stats after Close: %+v", got)
+	}
+}
+
+func TestW5CowTxnCOWBudgetRefillEpochHandoffPreservesOldPeak(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 || got.ControlBytes != 0 {
+			t.Fatalf("leaked budget stats: %+v", got)
+		}
+	}()
+
+	// Deterministic reproduction of the refill epoch handoff race:
+	// 1. Shard is in oldEpoch with a low observed minAvail (16 KiB -> peak 112 KiB).
+	// 2. Concurrent releases raise curAvail back to 96 KiB.
+	// 3. Refill advances s.state from oldEpoch -> nextEpoch (+128 KiB delta) and
+	//    pauses before completing its s.minAvail handoff.
+	// 4. A nextEpoch writer calls recordMinAvail(nextEpoch, 200 KiB). It MUST NOT
+	//    overwrite (oldEpoch, 16 KiB); it must wait until refill translates and
+	//    publishes (nextEpoch, 16 KiB + 128 KiB = 144 KiB), preserving the 112 KiB peak!
+	const shard uint8 = 9
+	const delta uint64 = 128 << 10
+	s := &b.fastExt.shards[shard]
+
+	b.mu.Lock()
+	if !b.carveNewFastShardLocked(shard, 16<<10) {
+		b.mu.Unlock()
+		t.Fatal("initial carve failed")
+	}
+	cur := s.state.Load()
+	oldEpoch := (cur >> cowFastEpochShift) & cowFastEpochMask
+	nextEpoch := (oldEpoch + 1) & cowFastEpochMask
+	const lowOldMin uint64 = 16 << 10
+	s.minAvail.Store((oldEpoch << cowFastMinEpochShift) | lowOldMin)
+	s.state.Store((nextEpoch << cowFastEpochShift) | (uint64(1) << cowFastLeasesShift) | (200 << 10))
+	b.mu.Unlock()
+
+	doneHigh := make(chan struct{})
+	go func() {
+		defer close(doneHigh)
+		s.recordMinAvail(nextEpoch, 200<<10)
+	}()
+	for i := 0; i < 64; i++ {
+		runtime.Gosched()
+	}
+	// While refill has not yet published nextEpoch to s.minAvail, oldEpoch's
+	// minimum MUST remain intact (never clobbered by the nextEpoch writer).
+	if got := s.minAvail.Load(); got != (oldEpoch<<cowFastMinEpochShift)|lowOldMin {
+		t.Fatalf("nextEpoch recordMinAvail clobbered oldEpoch minAvail: got=%#x want=%#x", got, (oldEpoch<<cowFastMinEpochShift)|lowOldMin)
+	}
+	// Complete refill's Step-2 handoff: translate lowOldMin + delta = 144 KiB into nextEpoch.
+	translated := lowOldMin + delta
+	if !s.minAvail.CompareAndSwap((oldEpoch<<cowFastMinEpochShift)|lowOldMin, (nextEpoch<<cowFastMinEpochShift)|translated) {
+		t.Fatal("Step-2 handoff CAS failed unexpectedly")
+	}
+	<-doneHigh
+	if got := s.minAvail.Load(); got != (nextEpoch<<cowFastMinEpochShift)|translated {
+		t.Fatalf("after handoff minAvail=%#x, want=%#x (old peak lost!)", got, (nextEpoch<<cowFastMinEpochShift)|translated)
+	}
+
+	// Symmetric case: a nextEpoch writer with a LOWER avail (100 KiB < 144 KiB)
+	// waits for handoff and then cleanly lowers minAvail to 100 KiB.
+	nextEpoch2 := (nextEpoch + 1) & cowFastEpochMask
+	s.state.Store((nextEpoch2 << cowFastEpochShift) | (uint64(1) << cowFastLeasesShift) | (100 << 10))
+	doneLow := make(chan struct{})
+	go func() {
+		defer close(doneLow)
+		s.recordMinAvail(nextEpoch2, 100<<10)
+	}()
+	for i := 0; i < 64; i++ {
+		runtime.Gosched()
+	}
+	translated2 := translated + delta
+	if !s.minAvail.CompareAndSwap((nextEpoch<<cowFastMinEpochShift)|translated, (nextEpoch2<<cowFastMinEpochShift)|translated2) {
+		t.Fatal("second Step-2 handoff CAS failed unexpectedly")
+	}
+	<-doneLow
+	if got := s.minAvail.Load(); got != (nextEpoch2<<cowFastMinEpochShift)|(100<<10) {
+		t.Fatalf("after lower nextEpoch write minAvail=%#x, want=%#x", got, (nextEpoch2<<cowFastMinEpochShift)|(100<<10))
+	}
+
+	// Restore shard 9 accounting so cleanup & drain invariants hold cleanly.
+	b.mu.Lock()
+	s.state.Store((nextEpoch2 << cowFastEpochShift) | s.carved)
+	s.minAvail.Store((nextEpoch2 << cowFastMinEpochShift) | s.carved)
+	b.drainFastShardsLocked()
+	b.mu.Unlock()
+	assertFastCarvedMaskInvariant(t, b)
+
+	// Concurrent refill + acquire/release stress on a single shard under -race.
+	b2, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b2.Close()
+		if got := b2.Stats(); got.TotalBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 || got.ControlBytes != 0 {
+			t.Fatalf("leaked b2 stats: %+v", got)
+		}
+	}()
+	base2 := b2.Stats()
+	const stressShard uint8 = 11
+	b2.mu.Lock()
+	if !b2.carveNewFastShardLocked(stressShard, 16<<10) {
+		b2.mu.Unlock()
+		t.Fatal("stress carve failed")
+	}
+	b2.mu.Unlock()
+	if !b2.tryFastRelease(stressShard, 16<<10) {
+		t.Fatal("stress initial release failed")
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var maxObservedLive atomic.Uint64
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if b2.tryFastAcquire(stressShard, 8<<10) {
+						if b2.tryFastAcquire(stressShard, 16<<10) {
+							b2.tryFastRelease(stressShard, 16<<10)
+						}
+						b2.tryFastRelease(stressShard, 8<<10)
+					}
+				}
+			}
+		}()
+	}
+	for r := 0; r < 5; r++ {
+		b2.mu.Lock()
+		ok := b2.refillFastShardLocked(stressShard, 8<<10, true)
+		b2.mu.Unlock()
+		if ok {
+			st := b2.Stats()
+			for {
+				prev := maxObservedLive.Load()
+				if st.TotalBytes <= prev || maxObservedLive.CompareAndSwap(prev, st.TotalBytes) {
+					break
+				}
+			}
+			b2.tryFastRelease(stressShard, 8<<10)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	b2.mu.Lock()
+	maxCarved := b2.fastExt.shards[stressShard].carved
+	b2.drainFastShardsLocked()
+	b2.mu.Unlock()
+	final2 := b2.Stats()
+	if final2.PeakBytes < maxObservedLive.Load() {
+		t.Fatalf("PeakBytes underreported: peak=%d < maxObservedLive=%d", final2.PeakBytes, maxObservedLive.Load())
+	}
+	if final2.PeakBytes > base2.TotalBytes+maxCarved {
+		t.Fatalf("PeakBytes overreported: peak=%d > base(%d)+maxCarved(%d)", final2.PeakBytes, base2.TotalBytes, maxCarved)
 	}
 }

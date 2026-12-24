@@ -371,6 +371,25 @@ func (t *NativeJSONTxn) binding(name string) *nativeJSONTxnBinding {
 	return nil
 }
 
+func (t *NativeJSONTxn) hasSpeculativeHeadroom(speculativeBytes uint64) bool {
+	if t.core == nil {
+		return false
+	}
+	budget, ok := t.core.NativeAllocator().(*memtable.COWBudget)
+	if !ok || budget == nil {
+		return false
+	}
+	// Require ample uncontested headroom (at least 4x the speculative reservation
+	// plus a 512 KiB safety margin) before pre-reserving multi-row slab/arena
+	// capacity so unused speculative tail bytes can never starve mandatory
+	// downstream admissions under tight COW budgets.
+	const margin = 512 << 10
+	if speculativeBytes > (^uint64(0)-margin)/4 {
+		return false
+	}
+	return budget.HasFastHeadroom(4*speculativeBytes + margin)
+}
+
 // trackRead admits a replacement dependency array and new key before allocation.
 // The coarse lease conservatively retains previous array capacity until Close;
 // no dependency backing is refunded while a descriptor can still borrow it.
@@ -404,7 +423,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 	var newSlabCap uint64
 	if !useInline && !useSlab {
 		newSlabCap = totalKeyBytes
-		if newSlabCap < 1024 {
+		if newSlabCap < 1024 && t.hasSpeculativeHeadroom(1024) {
 			newSlabCap = 1024
 		}
 		keyCharge = memtable.COWAllocationCharge(newSlabCap)

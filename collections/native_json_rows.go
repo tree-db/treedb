@@ -669,22 +669,37 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 			nativeJSONScalarRefillCapacity(valueCount, cap(arena.valueRefs)-len(arena.valueRefs), rows, valueSize),
 		}
 	}
-	admit := func(caps [3]int) error {
+	chargeFor := func(caps [3]int) (uint64, bool) {
 		charge := memtable.COWAllocationCharge(uint64(caps[0]))
 		for i, unit := range [...]int{stateSize, valueSize} {
 			n := memtable.COWAllocationCharge(uint64(caps[i+1]) * uint64(unit))
 			if n > ^uint64(0)-charge {
-				return memtable.ErrCOWCapacity
+				return 0, false
 			}
 			charge += n
 		}
+		return charge, true
+	}
+	admit := func(caps [3]int) error {
+		charge, ok := chargeFor(caps)
+		if !ok {
+			return memtable.ErrCOWCapacity
+		}
 		return t.admitStage(g, charge)
 	}
-	caps := capacities(min(rowsRemaining, 64))
+	exact := capacities(1)
+	caps := exact
+	if rowsRemaining > 1 {
+		spec := capacities(min(rowsRemaining, 64))
+		if spec != exact {
+			if specCharge, ok := chargeFor(spec); ok && t.hasSpeculativeHeadroom(specCharge) {
+				caps = spec
+			}
+		}
+	}
 	if err := admit(caps); err != nil {
 		// Spare capacity is optional. A failed resize leaves the original
 		// receipt and all arena backings intact.
-		exact := capacities(1)
 		if caps == exact || !errors.Is(err, memtable.ErrCOWCapacity) {
 			return err
 		}
@@ -2134,7 +2149,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		}
 	}
 	preAdmittedCallbackClone := false
-	if prefetched && !primaryOnlyBSONSet {
+	if prefetched && !primaryOnlyBSONSet && len(g.rows.rows) == len(items) {
 		var totalCloneCharge uint64
 		overflow := false
 		for j := range g.rows.rows {
@@ -2241,9 +2256,11 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			chunkCap := len(document)
 			if remaining > 1 && len(document) < (64<<10) {
 				const maxSlab = 64 << 10
-				if remaining > maxSlab/len(document) {
-					chunkCap = maxSlab
-				} else if want := len(document) * remaining; want > chunkCap {
+				want := maxSlab
+				if remaining <= maxSlab/len(document) {
+					want = len(document) * remaining
+				}
+				if want > chunkCap && t.hasSpeculativeHeadroom(uint64(want)) {
 					chunkCap = want
 				}
 			}

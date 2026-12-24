@@ -471,7 +471,7 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 	return 0
 }
 
-func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64) int {
+func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64, retainOne bool) (int, bool) {
 	cs.markShardDirty(idx)
 	evictSeq := newSeq
 	for _, e := range s.keyVer {
@@ -487,28 +487,39 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	s.setMinVerLocked(0)
 	s.setPruneScannedSeqLocked(0)
 	s.pruneEmptyScans = 0
+	retained := false
 	if freed > 0 {
-		cs.totalKeyVer.Add(-int64(freed))
+		deduct := freed
+		if retainOne {
+			// Transfer 1 freed slot directly to the caller so concurrent
+			// commits cannot steal it and retry loops are unnecessary.
+			deduct = freed - 1
+			retained = true
+		}
+		if deduct > 0 {
+			cs.totalKeyVer.Add(-int64(deduct))
+		}
 	}
 	if evictSeq > s.evictedSeq {
 		s.evictedSeq = evictSeq
 	}
 	cs.recordEvictedSeq(evictSeq)
 	s.pruneAt = txnKeyVerShardMaxEntries
-	return freed
+	return freed, retained
 }
 
-func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, newSeq uint64) int {
+func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, newSeq uint64, retainOne bool) (int, bool) {
 	// 1. Prefer any nonempty shard already held by the caller in heldMask.
 	otherHeld := heldMask &^ (uint64(1) << uint(curIdx))
 	for m := otherHeld; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros64(m)
 		other := &cs.shards[idx]
 		if len(other.keyVer) > 0 {
-			return cs.hardEvictShardLocked(other, idx, newSeq)
+			return cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
 		}
 	}
-	// 2. Non-blocking TryLock() across dirty unlocked shards (100% deadlock-free).
+	// 2. Single bounded non-blocking TryLock() pass across dirty unlocked
+	// shards (100% deadlock-free).
 	candidates := cs.dirtyMask.Load() &^ heldMask
 	for m := candidates; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros64(m)
@@ -516,16 +527,19 @@ func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, 
 		if !other.mu.TryLock() {
 			continue
 		}
-		var freed int
+		var (
+			freed    int
+			retained bool
+		)
 		if len(other.keyVer) > 0 {
-			freed = cs.hardEvictShardLocked(other, idx, newSeq)
+			freed, retained = cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
 		}
 		other.mu.Unlock()
 		if freed > 0 {
-			return freed
+			return freed, retained
 		}
 	}
-	return 0
+	return 0, false
 }
 
 func updateShardPruneAtLocked(s *txnKeyVerShard) {
@@ -2172,10 +2186,6 @@ func (tx *Transaction) ReserveStagedWrites(collectionName string, n int) {
 	if n > tx.stagedWriteHints[collectionName] {
 		tx.stagedWriteHints[collectionName] = n
 	}
-	if st, ok := tx.collections[collectionName]; ok && st != nil {
-		includeRebases := tx.opts.Isolation == IsolationReadCommitted && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered
-		tx.applyStagedWriteHintLocked(st, n, includeRebases)
-	}
 }
 
 func (tx *Transaction) stagedWriteHintLocked(colName string, minCap int) int {
@@ -2186,24 +2196,6 @@ func (tx *Transaction) stagedWriteHintLocked(colName string, minCap int) int {
 		}
 	}
 	return n
-}
-
-func (tx *Transaction) applyStagedWriteHintLocked(st *txnCollectionState, n int, includeRebases bool) {
-	if st == nil || n <= 0 {
-		return
-	}
-	if n > txnReserveStagedWritesMax {
-		n = txnReserveStagedWritesMax
-	}
-	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, n)
-	}
-	if includeRebases && st.rebases == nil {
-		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, n)
-	}
-	if !st.stagedCreated && !st.stagedDropped && st.snapBaseline == nil {
-		st.snapBaseline = make(map[string]txnSnapBaseline, n)
-	}
 }
 
 // InsertBatch atomically validates and stages multiple new document inserts in
@@ -4586,7 +4578,7 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 		s.mu.Lock()
 		cs.pruneStaleShardLocked(s, minSeq)
 		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
-			cs.hardEvictShardLocked(s, i, newSeq)
+			cs.hardEvictShardLocked(s, i, newSeq, false)
 		} else {
 			updateShardPruneAtLocked(s)
 		}
@@ -4671,24 +4663,17 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			}
 			if !reserved {
 				if len(s.keyVer) > 0 {
-					if cs.hardEvictShardLocked(s, shardIdx, newSeq) > 0 {
-						reserved = cs.tryReserveKeyVerSlot()
-					}
+					_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
 				} else {
 					// Destination shard is empty so local eviction cannot free a
-					// slot; evict a nonempty shard (held or TryLock'd) so this
-					// empty shard can record its exact key version without
-					// prematurely bumping its own eviction watermark.
-					for !reserved {
-						if cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq) == 0 {
-							break
-						}
-						reserved = cs.tryReserveKeyVerSlot()
-					}
+					// slot; make a single bounded attempt to evict a nonempty
+					// shard (retaining 1 freed slot directly so no concurrent
+					// commit can steal it).
+					_, reserved = cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq, true)
 					if !reserved {
 						// No nonempty shard could be evicted; advance this
 						// shard's eviction watermark so no conflict is lost.
-						cs.hardEvictShardLocked(s, shardIdx, newSeq)
+						cs.hardEvictShardLocked(s, shardIdx, newSeq, false)
 					}
 				}
 			}

@@ -3421,6 +3421,188 @@ func TestTxnMixedDDLWatchConcurrentDMLNoDeadlockW6C4(t *testing.T) {
 	}
 }
 
+func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	cs := getTxnCommitState(mgr)
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{"evict": {name: "evict"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Find keys mapping to two distinct shards (shardA and shardB).
+	var keyA, keyB, keyB2 string
+	shardA, shardB := -1, -1
+	for i := 0; keyA == "" || keyB == "" || keyB2 == ""; i++ {
+		k := fmt.Sprintf("he-%d", i)
+		idx := txnKeyShardIndex("evict", k)
+		if keyA == "" {
+			keyA = k
+			shardA = idx
+		} else if idx != shardA {
+			if keyB == "" {
+				keyB = k
+				shardB = idx
+			} else if idx == shardB && keyB2 == "" {
+				keyB2 = k
+			}
+		}
+	}
+
+	// Populate 1 live entry on shardA and fill global budget to hard cap.
+	sA := &cs.shards[shardA]
+	sA.mu.Lock()
+	sA.keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "evict", docID: keyA}: {ver: 2}}
+	sA.setMinVerLocked(2)
+	sA.mu.Unlock()
+	cs.markShardDirty(shardA)
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
+
+	// Subcase 1: shardB is empty at global cap; single bounded hardEvictOtherShard
+	// evicts shardA and transfers its 1 slot directly to shardB (totalKeyVer
+	// stays at hard cap, shardB records keyB without bumping shardB.evictedSeq).
+	w1 := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{
+			"evict": {
+				name:      "evict",
+				hasWrites: true,
+				writes:    map[string]txnStagedWrite{keyB: {op: txnOpPut, docID: []byte(keyB)}},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(w1, w1.startSeq)
+	seq3 := mgr.txnSeq.Add(1)
+	w1.recordCommittedKeysLocked(seq3)
+	mgr.unregisterActiveTxn(w1)
+	mgr.activeTxnCount.Add(-1)
+
+	if got := cs.totalKeyVer.Load(); got != txnKeyVerHardMaxEntries {
+		t.Fatalf("expected direct 1-slot transfer to preserve totalKeyVer=%d, got %d", txnKeyVerHardMaxEntries, got)
+	}
+	sB := &cs.shards[shardB]
+	sB.mu.Lock()
+	eB := sB.keyVer[txnKeyID{collection: "evict", docID: keyB}]
+	evB := sB.evictedSeq
+	sB.mu.Unlock()
+	if eB == nil || eB.ver != seq3 {
+		t.Fatalf("expected shardB to record keyB@%d via direct slot transfer, got %+v", seq3, eB)
+	}
+	if evB != 0 {
+		t.Fatalf("expected shardB.evictedSeq=0 after direct slot transfer from shardA, got %d", evB)
+	}
+
+	// Subcase 2: All other nonempty shards are locked (TryLock fails) and
+	// destination shardA is empty at hard cap -> single bounded attempt falls
+	// back immediately to advancing shardA.evictedSeq without looping.
+	sB.mu.Lock()
+	w2 := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{
+			"evict": {
+				name:      "evict",
+				hasWrites: true,
+				writes:    map[string]txnStagedWrite{keyA: {op: txnOpPut, docID: []byte(keyA)}},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(w2, w2.startSeq)
+	seq4 := mgr.txnSeq.Add(1)
+	w2.recordCommittedKeysLocked(seq4)
+	mgr.unregisterActiveTxn(w2)
+	mgr.activeTxnCount.Add(-1)
+	sB.mu.Unlock()
+
+	if got := cs.totalKeyVer.Load(); got != txnKeyVerHardMaxEntries {
+		t.Fatalf("expected totalKeyVer=%d unchanged on fallback, got %d", txnKeyVerHardMaxEntries, got)
+	}
+	sA.mu.Lock()
+	evA := sA.evictedSeq
+	lenA := len(sA.keyVer)
+	sA.mu.Unlock()
+	if evA != seq4 || lenA != 0 {
+		t.Fatalf("expected fallback watermark seq=%d and empty shardA, got evA=%d lenA=%d", seq4, evA, lenA)
+	}
+
+	if err := oldTx.closeLocked(false); err != nil {
+		t.Fatalf("close oldTx: %v", err)
+	}
+}
+
+func TestTxnReserveStagedWritesLazyAfterReadW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "lazy_col")
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+
+	// Perform a metadata/document read so lazy_col is registered in tx.collections
+	// with nil staging maps.
+	if got, err := tx.Get("lazy_col", []byte("missing-key")); err != nil || got != nil {
+		_ = tx.Abort()
+		t.Fatalf("Get missing-key = (%q, %v), want (nil, nil)", got, err)
+	}
+
+	// ReserveStagedWrites must only record the capacity hint without eagerly
+	// allocating writes, rebases, or snapBaseline maps.
+	tx.ReserveStagedWrites("lazy_col", 4096)
+	tx.ReserveStagedWrites("lazy_col", 128)  // smaller hint must not shrink
+	tx.ReserveStagedWrites("lazy_col", 8192) // larger hint updates max
+
+	tx.mu.Lock()
+	st := tx.collections["lazy_col"]
+	hint := tx.stagedWriteHints["lazy_col"]
+	writesNil := st != nil && st.writes == nil
+	rebasesNil := st != nil && st.rebases == nil
+	baselineNil := st != nil && st.snapBaseline == nil
+	tx.mu.Unlock()
+
+	if st == nil {
+		_ = tx.Abort()
+		t.Fatalf("expected lazy_col registered after Get")
+	}
+	if hint != 8192 {
+		_ = tx.Abort()
+		t.Fatalf("stagedWriteHints[lazy_col] = %d, want 8192", hint)
+	}
+	if !writesNil || !rebasesNil || !baselineNil {
+		_ = tx.Abort()
+		t.Fatalf("expected lazy nil staging maps after read+ReserveStagedWrites, got writesNil=%v rebasesNil=%v baselineNil=%v", writesNil, rebasesNil, baselineNil)
+	}
+
+	// First real write allocates st.writes and st.snapBaseline lazily using the hint.
+	if _, err := tx.Insert("lazy_col", []byte("k1"), []byte(`{"ok":true}`)); err != nil {
+		_ = tx.Abort()
+		t.Fatalf("Insert: %v", err)
+	}
+	tx.mu.Lock()
+	writesAllocated := st.writes != nil
+	baselineAllocated := st.snapBaseline != nil
+	rebasesStillNil := st.rebases == nil
+	tx.mu.Unlock()
+	if !writesAllocated || !baselineAllocated || !rebasesStillNil {
+		_ = tx.Abort()
+		t.Fatalf("expected writes+snapBaseline allocated on first Insert and rebases still nil, got writes=%v baseline=%v rebasesNil=%v", writesAllocated, baselineAllocated, rebasesStillNil)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

@@ -227,6 +227,37 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 	if uint64(prefixLen)+uint64(offsets[k]) != uint64(valueLen) {
 		return true, ErrCorrupt
 	}
+	if limits.MaxRecordSize > 0 && int64(offsets[k]) > limits.MaxRecordSize {
+		return true, ErrRecordTooLarge
+	}
+	declaredEnd := start + HeaderSize + int64(valueLen)
+	extentChecked := false
+	if f.File != nil {
+		if info, err := f.File.Stat(); err == nil {
+			extentChecked = true
+			if declaredEnd > info.Size() {
+				return true, io.ErrUnexpectedEOF
+			}
+		}
+	}
+	if f.remote != nil && f.remote.size > 0 {
+		extentChecked = true
+		if declaredEnd > f.remote.size {
+			return true, io.ErrUnexpectedEOF
+		}
+	}
+	if sz := f.fileSize.Load(); sz > 0 {
+		extentChecked = true
+		if declaredEnd > sz {
+			return true, io.ErrUnexpectedEOF
+		}
+	}
+	if !extentChecked && valueLen > 0 {
+		var tailByte [1]byte
+		if _, err := f.readerAt().ReadAt(tailByte[:], declaredEnd-1); err != nil {
+			return true, err
+		}
+	}
 	for _, ptr := range ptrs {
 		sub := int(page.ValuePtrSubIndex(ptr))
 		if sub < 0 || sub >= k {
@@ -239,6 +270,12 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 	for i := range seenIdx {
 		seenIdx[i] = -1
 	}
+	var rawScratch []byte
+	defer func() {
+		if rawScratch != nil {
+			putDecodeScratch(rawScratch)
+		}
+	}()
 	for j, ptr := range ptrs {
 		sub := int(page.ValuePtrSubIndex(ptr))
 		if prevJ := seenIdx[sub]; prevJ >= 0 {
@@ -248,18 +285,24 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 		valStart := offsets[sub]
 		valEnd := offsets[sub+1]
 		valLen := int(valEnd - valStart)
-		buf := dst[j][:0]
-		if cap(buf) < valLen {
-			buf = make([]byte, valLen)
-		} else {
-			buf = buf[:valLen]
-		}
+		var rawVal []byte
 		if valLen > 0 {
-			if _, err := ra.ReadAt(buf, rawBase+int64(valStart)); err != nil {
+			if cap(rawScratch) < valLen {
+				if rawScratch != nil {
+					putDecodeScratch(rawScratch)
+				}
+				rawScratch = getDecodeScratch(valLen)
+			}
+			rawVal = rawScratch[:valLen]
+			if _, err := ra.ReadAt(rawVal, rawBase+int64(valStart)); err != nil {
 				return true, err
 			}
 		}
-		dst[j] = buf
+		out, err := f.appendGroupedBatchValue(dst[j][:0], rawVal)
+		if err != nil {
+			return true, err
+		}
+		dst[j] = out
 		seenIdx[sub] = j
 	}
 	return true, nil

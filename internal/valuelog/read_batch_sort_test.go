@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestReadUnsafeAppendBatchWithWindow_InterleavedGroupedFramesCoalesce(t *testing.T) {
@@ -739,6 +740,126 @@ func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads
 	if delta := cra.calls.Load() - callsAfterWarm; delta != 0 {
 		t.Fatalf("expected 0 backing ReadAt calls for buffered sparse plain sub-value, got %d", delta)
 	}
+
+	// Verify per-value leaf-log compact decoding parity on unchecked sparse plain path
+	// against the full verified path.
+	t.Run("decodes_per_value_compact_leaf_payload", func(t *testing.T) {
+		leafDir := filepath.Join(dir, compactLeafPagePayloadDirName)
+		if err := os.MkdirAll(leafDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll leaf_vlog: %v", err)
+		}
+		leafPath := filepath.Join(leafDir, "value-l255-000002.log")
+		leafFileID, err := EncodeFileID(255, 2)
+		if err != nil {
+			t.Fatalf("EncodeFileID leaf: %v", err)
+		}
+		lw, err := NewWriter(leafPath, leafFileID)
+		if err != nil {
+			t.Fatalf("NewWriter leaf: %v", err)
+		}
+		lw.SetBlockCompression(BlockCodecNone, false)
+		// Build a valid sparse 4 KiB leaf page encoded as a compact leaf-log payload,
+		// plus large padding sub-values so total frame > 128 KiB.
+		leafPage := make([]byte, page.PageSize)
+		lb := node.NewBuilderWithOptions(leafPage, page.PageTypeLeaf, node.BuilderOptions{})
+		lb.SetPageID(42)
+		if err := lb.AddLeafEntry([]byte("k1"), []byte("v1"), node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry: %v", err)
+		}
+		lb.Finish()
+		compactLeaf, ok, err := MaybeCompactLeafLogPayload(leafPage)
+		if err != nil || !ok {
+			t.Fatalf("MaybeCompactLeafLogPayload: ok=%v err=%v", ok, err)
+		}
+		lRecs := make([]Record, 6)
+		lRecs[0] = Record{RID: 1, Value: compactLeaf}
+		for i := 1; i < len(lRecs); i++ {
+			lRecs[i] = Record{RID: uint64(i + 1), Value: bytes.Repeat([]byte{byte('0' + i)}, 32<<10)}
+		}
+		lPtrs, err := lw.AppendFrame(0, nil, lRecs)
+		if err != nil {
+			t.Fatalf("AppendFrame leaf: %v", err)
+		}
+		if err := lw.Close(); err != nil {
+			t.Fatalf("Close leaf writer: %v", err)
+		}
+		lf, err := os.Open(leafPath)
+		if err != nil {
+			t.Fatalf("Open leaf: %v", err)
+		}
+		defer func() { _ = lf.Close() }()
+		lInfo, err := lf.Stat()
+		if err != nil {
+			t.Fatalf("Stat leaf: %v", err)
+		}
+		makeFile := func() *File {
+			ff := &File{
+				ID:   leafFileID,
+				Path: leafPath,
+				remote: &remoteSegmentSource{
+					reader: lf,
+					size:   lInfo.Size(),
+					path:   leafPath,
+				},
+			}
+			ff.fileSize.Store(lInfo.Size())
+			return ff
+		}
+		fullSet := &Set{Files: map[uint32]*File{leafFileID: makeFile()}, disableReadChecksum: false}
+		sparseSet := &Set{Files: map[uint32]*File{leafFileID: makeFile()}, disableReadChecksum: true}
+
+		var fullWin, sparseWin ReadAheadWindow
+		wantDecoded, err := fullSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{lPtrs[0], lPtrs[0]}, nil, &fullWin)
+		if err != nil {
+			t.Fatalf("full verified read: %v", err)
+		}
+		gotDecoded, err := sparseSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{lPtrs[0], lPtrs[0]}, nil, &sparseWin)
+		if err != nil {
+			t.Fatalf("sparse unchecked read: %v", err)
+		}
+		if !bytes.Equal(gotDecoded[0], leafPage) || !bytes.Equal(gotDecoded[0], wantDecoded[0]) || !bytes.Equal(gotDecoded[1], wantDecoded[1]) {
+			t.Fatalf("compact leaf decode mismatch: got len=%d want len=%d", len(gotDecoded[0]), len(wantDecoded[0]))
+		}
+	})
+
+	// Verify truncated unrequested tail is rejected rather than returning early sub-values.
+	t.Run("rejects_truncated_unrequested_tail", func(t *testing.T) {
+		truncPath := filepath.Join(dir, "value-l255-000003.log")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if err := os.WriteFile(truncPath, raw[:len(raw)-128], 0o600); err != nil {
+			t.Fatalf("WriteFile truncated: %v", err)
+		}
+		tf, err := os.Open(truncPath)
+		if err != nil {
+			t.Fatalf("Open truncated: %v", err)
+		}
+		defer func() { _ = tf.Close() }()
+		tInfo, err := tf.Stat()
+		if err != nil {
+			t.Fatalf("Stat truncated: %v", err)
+		}
+		ff := &File{
+			ID:   fileID,
+			Path: truncPath,
+			remote: &remoteSegmentSource{
+				reader: tf,
+				size:   tInfo.Size(),
+				path:   truncPath,
+			},
+		}
+		ff.fileSize.Store(tInfo.Size())
+		truncSet := &Set{
+			Files:               map[uint32]*File{fileID: ff},
+			disableReadChecksum: true,
+		}
+		var tWin ReadAheadWindow
+		if _, err := truncSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs[0], ptrs[0]}, nil, &tWin); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF for truncated unrequested tail, got %v", err)
+		}
+	})
 }
 
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {

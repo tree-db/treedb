@@ -3406,12 +3406,14 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			targetCompressedBytes = leafLogBlockTargetCompressedBytes
 		}
 	}
-	if db.storageFirstValueLogAuto(avgPayloadBytes) &&
+	if (db.storageFirstValueLogAuto(avgPayloadBytes) ||
+		(compressionMode == vlogCompressionBlock && db.forceValueLogPointers)) &&
 		ratioSamples == 0 &&
 		ratio >= 0.98 {
-		// Storage-owned retained payload streams are expected to be JSON-like in the
-		// storage-parity workload. Bootstrap grouped frames on the first batch so
-		// compression can exploit cross-record repetition before lane ratios exist.
+		// Storage-owned retained payload streams (and explicit size-targeted
+		// force-pointer microblock writers) are expected to be compressible.
+		// Bootstrap grouped frames on the first batch so compression can exploit
+		// cross-record repetition before lane ratios exist.
 		ratio = forcePointerBlockBootstrapRatio
 	}
 	if db.isLiveLeafLogLane(l) && ratioSamples == 0 {

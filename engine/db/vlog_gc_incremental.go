@@ -156,6 +156,8 @@ type valueLogRefDelta struct {
 	rawExact                                    bool
 	rawIndexID, rawInput, rawOutput             uint64
 	leafPtrsExact                               bool
+	leafPtrsMultiRoot                           bool
+	leafPtrsOrderedGroupVerified                bool
 	leafRawIndexID, leafRawInput, leafRawOutput uint64
 	leafAddedPtrs                               []page.LeafLogPtr
 	leafRetiredPtrs                             []page.LeafLogPtr
@@ -230,6 +232,8 @@ func (d *valueLogRefDelta) resetForReuse() {
 	d.rawExact = false
 	d.rawIndexID, d.rawInput, d.rawOutput = 0, 0, 0
 	d.leafPtrsExact = false
+	d.leafPtrsMultiRoot = false
+	d.leafPtrsOrderedGroupVerified = false
 	d.leafRawIndexID, d.leafRawInput, d.leafRawOutput = 0, 0, 0
 	if cap(d.leafAddedPtrs) > valueLogRefDeltaPoolMaxRetainedEntries {
 		d.leafAddedPtrs = nil
@@ -269,6 +273,28 @@ func (d *valueLogRefDelta) resetForReuse() {
 			clear(d.positives)
 		}
 	}
+}
+
+func (d *valueLogRefDelta) setExactLeafPtrs(indexID, inputRoot, outputRoot uint64, added, retired []page.LeafLogPtr) {
+	if d == nil || indexID == 0 {
+		return
+	}
+	d.leafPtrsExact = true
+	d.leafPtrsMultiRoot = false
+	d.leafRawIndexID, d.leafRawInput, d.leafRawOutput = indexID, inputRoot, outputRoot
+	d.leafAddedPtrs = append(d.leafAddedPtrs[:0], added...)
+	d.leafRetiredPtrs = append(d.leafRetiredPtrs[:0], retired...)
+}
+
+func (d *valueLogRefDelta) setExactNoopLeafPtrs(indexID, inputRoot, outputRoot uint64) {
+	if d == nil || indexID == 0 {
+		return
+	}
+	d.leafPtrsExact = true
+	d.leafPtrsMultiRoot = false
+	d.leafRawIndexID, d.leafRawInput, d.leafRawOutput = indexID, inputRoot, outputRoot
+	d.leafAddedPtrs = d.leafAddedPtrs[:0]
+	d.leafRetiredPtrs = d.leafRetiredPtrs[:0]
 }
 
 func (d *valueLogRefDelta) addEvacuatedOuterLeaf(fileID uint32) {

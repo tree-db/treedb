@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -947,4 +950,272 @@ func BenchmarkLeafGenerationPlan_100KOuterLeaves_LedgerVsScan(b *testing.B) {
 			b.ReportMetric(float64(pages.Load())/float64(b.N), "pages/op")
 		}
 	})
+}
+
+func makeOrderedRootTestDelta(t *testing.T, sets map[string]string, dels []string) *batchpkg.Batch {
+	t.Helper()
+	mt := memtable.NewAppendOnlyWithEntryCapacity(len(sets) + len(dels))
+	for k, v := range sets {
+		mt.Set([]byte(k), []byte(v))
+	}
+	for _, k := range dels {
+		mt.Delete([]byte(k))
+	}
+	mt.Freeze()
+	it := mt.NewIterator(nil, nil)
+	delta, err := OrderedRootDeltaBatchFromIterator(it)
+	_ = it.Close()
+	if err != nil {
+		t.Fatalf("OrderedRootDeltaBatchFromIterator: %v", err)
+	}
+	return delta
+}
+
+func TestLeafGenerationLedger_OrderedRootCollectionCommitsStayValidAndZeroScanAudit(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	// Create an initial collection root and publish its descriptor in SystemRootPageID.
+	initDelta := makeOrderedRootTestDelta(t, map[string]string{
+		"span-0001": "payload-0001",
+		"span-0002": "payload-0002",
+		"span-0003": "payload-0003",
+	}, nil)
+	defer func() { _ = initDelta.Close() }()
+
+	descKey := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "traces"...)
+	_, roots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		[]OrderedRootDeltaBatchPublishInput{{BaseRoot: 0, Delta: initDelta}},
+		func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+			sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+			sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+			sys.Freeze()
+			return sys.NewIterator(nil, nil), nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initial PublishOrderedRootDeltaBatchGroup: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush initial: %v", err)
+	}
+	colRoot := roots[0]
+
+	// Seed both valueLogSegmentLedger and leafGenerationLedger via one audit.
+	if _, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true}); err != nil {
+		t.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+	ll := db.existingLeafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+
+	// Publish multiple collection commits (puts + deletes) that mutate both
+	// colRoot and SystemRootPageID — the exact traces-db WriteSpans/Prune pattern.
+	for round := 0; round < 4; round++ {
+		sets := map[string]string{
+			fmt.Sprintf("span-r%d-a", round): fmt.Sprintf("val-a-%d", round),
+			fmt.Sprintf("span-r%d-b", round): fmt.Sprintf("val-b-%d", round),
+		}
+		var dels []string
+		if round > 0 {
+			dels = []string{fmt.Sprintf("span-r%d-a", round-1)}
+		}
+		d := makeOrderedRootTestDelta(t, sets, dels)
+		_, nextRoots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+			[]OrderedRootDeltaBatchPublishInput{{BaseRoot: colRoot, Delta: d}},
+			func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+				sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+				sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+				sys.Freeze()
+				return sys.NewIterator(nil, nil), nil
+			},
+		)
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("round %d PublishOrderedRootDeltaBatchGroup: %v", round, err)
+		}
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush round %d: %v", round, err)
+		}
+		colRoot = nextRoots[0]
+	}
+
+	// CompactStoragePlan must hit BOTH ledgers with 0 reachability scans!
+	var scans atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scans.Add(1)
+	})
+	defer restore()
+
+	warmStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("warm CompactStoragePlan: %v", err)
+	}
+	if got := scans.Load(); got != 0 {
+		ll.mu.RLock()
+		valid, basis := ll.valid, ll.basis
+		ll.mu.RUnlock()
+		st := db.state.Load()
+		t.Fatalf("expected 0 reachability scans after ordered-root collection commits, got %d (leafLedger valid=%v basis=%+v; state commit=%d sysRoot=%d leafVer=%d)",
+			got, valid, basis, st.CommitSeq, st.SystemRootPageID, st.LeafGenerationStateVersion)
+	}
+
+	// Verify warm ledger totals match a cold full scan exactly.
+	ll.invalidate()
+	db.clearLeafGenerationReachabilityCaches()
+	scans.Store(0)
+	coldStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("cold CompactStoragePlan: %v", err)
+	}
+	if scans.Load() == 0 {
+		t.Fatal("expected cold CompactStoragePlan to run a reachability scan")
+	}
+	if !reflect.DeepEqual(warmStats.LeafGenerationPlan.Generations, coldStats.LeafGenerationPlan.Generations) {
+		t.Fatalf("warm vs cold LeafGenerationPlan mismatch:\nwarm=%+v\ncold=%+v",
+			warmStats.LeafGenerationPlan.Generations, coldStats.LeafGenerationPlan.Generations)
+	}
+}
+
+func TestLeafGenerationLedger_SeedAndCatchUpAcrossConcurrentCollectionCommits(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	// Establish initial collection root.
+	initDelta := makeOrderedRootTestDelta(t, map[string]string{
+		"c-0001": "v-0001",
+		"c-0002": "v-0002",
+	}, nil)
+	defer func() { _ = initDelta.Close() }()
+	descKey := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "traces"...)
+	_, roots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		[]OrderedRootDeltaBatchPublishInput{{BaseRoot: 0, Delta: initDelta}},
+		func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+			sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+			sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+			sys.Freeze()
+			return sys.NewIterator(nil, nil), nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initial PublishOrderedRootDeltaBatchGroup: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush initial: %v", err)
+	}
+	colRoot := roots[0]
+
+	ll := db.leafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	ll.invalidate()
+
+	// Start seed scan tracker BEFORE acquiring snapshot (simulating a long
+	// cold audit scan while foreground collection & user commits keep landing).
+	seedHandle := ll.beginSeedScanTracker()
+	defer seedHandle.release()
+
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if len(snap.leafGenerationIDs) > 0 {
+		snap.releaseLeafGenerationPins()
+	}
+	seedBasis, ok := captureLeafGenerationLedgerBasis(snap, manifest)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis failed")
+	}
+	scanStats, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions: %v", err)
+	}
+
+	// Land 5 concurrent commits (mix of collection/system-root + user-root) while
+	// the scan at seedBasis.commitSeq was in flight.
+	for i := 0; i < 3; i++ {
+		d := makeOrderedRootTestDelta(t, map[string]string{
+			fmt.Sprintf("c-live-%d", i): fmt.Sprintf("payload-%d", i),
+		}, nil)
+		_, nextRoots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+			[]OrderedRootDeltaBatchPublishInput{{BaseRoot: colRoot, Delta: d}},
+			func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+				sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+				sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+				sys.Freeze()
+				return sys.NewIterator(nil, nil), nil
+			},
+		)
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("concurrent collection commit %d: %v", i, err)
+		}
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush %d: %v", i, err)
+		}
+		colRoot = nextRoots[0]
+	}
+	for i := 0; i < 2; i++ {
+		b := db.NewBatch().(*Batch)
+		if err := b.Set([]byte(fmt.Sprintf("u-live-%d", i)), []byte(fmt.Sprintf("uval-%d", i))); err != nil {
+			t.Fatalf("user Set %d: %v", i, err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("user WriteSync %d: %v", i, err)
+		}
+		closeNoErr(t, b)
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush user %d: %v", i, err)
+		}
+	}
+
+	// Seed + catch up from seedBasis across all 5 concurrent commits!
+	if !db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, seedBasis, scanStats.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to converge across concurrent collection+user commits")
+	}
+	seedHandle.release()
+
+	liveState := db.state.Load()
+	ll.mu.RLock()
+	gotValid, gotSeq := ll.valid, ll.basis.commitSeq
+	ll.mu.RUnlock()
+	if !gotValid || gotSeq != liveState.CommitSeq {
+		t.Fatalf("expected caught-up leaf ledger valid=true commitSeq=%d, got valid=%v commitSeq=%d",
+			liveState.CommitSeq, gotValid, gotSeq)
+	}
+
+	// Next LeafGenerationPlan must hit the caught-up ledger with 0 scans and
+	// match a cold scan byte-for-byte!
+	var leafScans atomic.Int64
+	restoreLeafScan := registerLeafGenerationLiveScanHook(func() { leafScans.Add(1) })
+	defer restoreLeafScan()
+
+	warmPlan, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("warm LeafGenerationPlan: %v", err)
+	}
+	if got := leafScans.Load(); got != 0 {
+		t.Fatalf("expected 0 leaf scans after seedAndCatchUp, got %d", got)
+	}
+
+	ll.invalidate()
+	db.clearLeafGenerationReachabilityCaches()
+	leafScans.Store(0)
+	coldPlan, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("cold LeafGenerationPlan: %v", err)
+	}
+	if leafScans.Load() == 0 {
+		t.Fatal("expected cold LeafGenerationPlan to scan")
+	}
+	if !reflect.DeepEqual(warmPlan.Generations, coldPlan.Generations) {
+		t.Fatalf("warm vs cold LeafGenerationPlan after catchup mismatch:\nwarm=%+v\ncold=%+v",
+			warmPlan.Generations, coldPlan.Generations)
+	}
 }

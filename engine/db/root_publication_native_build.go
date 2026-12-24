@@ -1035,6 +1035,9 @@ func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input Order
 		}
 	} else if covered {
 		delta.requiresCandidateProjection = false
+		if delta.leafPtrsExact {
+			delta.leafPtrsOrderedGroupVerified = true
+		}
 		group.nativeRootTransitions = group.nativeRootTransitions[:0]
 	} else {
 		delta.requiresCandidateProjection = true

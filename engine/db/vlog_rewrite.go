@@ -7881,6 +7881,9 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
+		vlogRefDelta.leafPtrsOrderedGroupVerified = true
+	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, systemOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
 			return errors.Join(err, freeErr)
@@ -8068,9 +8071,33 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	systemDelta.Freeze()
 	systemIter := systemDelta.NewIterator(nil, nil)
 	systemOpts := systemRootOrderedPublishOptions(db)
-	newSystemRoot, systemRetired, systemMetrics, systemTouched, _, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(systemRoot, systemIter, systemOpts, 0, false, false, tracker)
+	trackSysLeafPtrs := vlogRefDelta != nil && vlogRefDelta.leafPtrsExact && systemOpts.outerLeavesInValueLog
+	newSystemRoot, systemRetired, systemMetrics, systemTouched, systemRefDelta, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(systemRoot, systemIter, systemOpts, 0, trackSysLeafPtrs, false, tracker)
 	if err != nil {
+		if systemRefDelta != nil {
+			releaseValueLogRefDelta(systemRefDelta)
+		}
 		return freeTrackedOnErr(err)
+	}
+	if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
+		if trackSysLeafPtrs {
+			if systemRefDelta != nil && systemRefDelta.leafPtrsExact && systemRefDelta.leafRawIndexID == vlogRefDelta.leafRawIndexID {
+				vlogRefDelta.leafPtrsMultiRoot = true
+				vlogRefDelta.leafPtrsOrderedGroupVerified = true
+				vlogRefDelta.leafAddedPtrs = append(vlogRefDelta.leafAddedPtrs, systemRefDelta.leafAddedPtrs...)
+				vlogRefDelta.leafRetiredPtrs = append(vlogRefDelta.leafRetiredPtrs, systemRefDelta.leafRetiredPtrs...)
+			} else {
+				vlogRefDelta.leafPtrsExact = false
+				vlogRefDelta.leafAddedPtrs = vlogRefDelta.leafAddedPtrs[:0]
+				vlogRefDelta.leafRetiredPtrs = vlogRefDelta.leafRetiredPtrs[:0]
+			}
+		} else if !systemOpts.outerLeavesInValueLog && db.indexSystemLeavesInPager {
+			vlogRefDelta.leafPtrsMultiRoot = true
+			vlogRefDelta.leafPtrsOrderedGroupVerified = true
+		}
+	}
+	if systemRefDelta != nil {
+		releaseValueLogRefDelta(systemRefDelta)
 	}
 	touched = append(touched, systemTouched...)
 	retired = append(retired, systemRetired...)
@@ -8156,7 +8183,7 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 		return rootID, nil, metrics, nil, nil, false, err
 	}
 	if vlogRefDelta != nil && opts.outerLeavesInValueLog {
-		ok, err := recordRewriteAppliedRawLeafPositives(rootZipper, &applyRes, rootID, applyRes.RootID, vlogRefDelta)
+		ok, err := recordRewriteAppliedRawLeafPositives(rootZipper, &applyRes, idx.id, rootID, applyRes.RootID, vlogRefDelta)
 		if err != nil {
 			releaseValueLogRefDelta(vlogRefDelta)
 			return rootID, nil, metrics, nil, nil, false, err
@@ -8181,16 +8208,25 @@ func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, ou
 	return addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, delta)
 }
 
-func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyResult, oldRoot, newRoot uint64, delta *valueLogRefDelta) (bool, error) {
+func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyResult, indexID, oldRoot, newRoot uint64, delta *valueLogRefDelta) (bool, error) {
 	if z == nil || res == nil || delta == nil {
 		return false, nil
 	}
-	return z.RawLeafReferenceDelta(res, oldRoot, newRoot, func(fileID uint32, change int64) error {
+	ok, err := z.RawLeafReferenceDelta(res, oldRoot, newRoot, func(fileID uint32, change int64) error {
 		if change > 0 && fileID != 0 {
 			delta.addPositive(fileID, change)
 		}
 		return nil
 	})
+	if err != nil || !ok {
+		return ok, err
+	}
+	if indexID != 0 {
+		if added, retired, ptrsExact := z.RawLeafReferencePtrs(res, oldRoot, newRoot); ptrsExact {
+			delta.setExactLeafPtrs(indexID, oldRoot, newRoot, added, retired)
+		}
+	}
+	return true, nil
 }
 
 func buildCollectionRootDescriptorUpdateDelta(idx *indexGen, state *DBState, systemRoot, oldRootID, newRootID uint64, aliasKeys [][]byte) (*memtable.AppendOnly, error) {
@@ -8607,7 +8643,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 		}
 	}()
 	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
-		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta)
+		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, idx.id, rootID, newRoot, vlogRefDelta)
 		if err != nil {
 			freeErr := tracker.FreeAll()
 			if freeErr != nil {
@@ -8806,7 +8842,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 		}
 	}()
 	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
-		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta)
+		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, idx.id, rootID, newRoot, vlogRefDelta)
 		if err != nil {
 			if freeErr := tracker.FreeAll(); freeErr != nil {
 				return errors.Join(err, freeErr)

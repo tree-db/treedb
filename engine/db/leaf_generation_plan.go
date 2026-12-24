@@ -375,6 +375,17 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		db.writeMu.RUnlock()
 		return plan, err
 	}
+	var leafSeedScan *leafGenerationSeedScanHandle
+	if ledger := db.leafGenerationLedger(); ledger != nil {
+		leafSeedScan = ledger.beginSeedScanTracker()
+	}
+	releaseLeafSeedScan := func() {
+		if leafSeedScan != nil {
+			leafSeedScan.release()
+			leafSeedScan = nil
+		}
+	}
+	defer releaseLeafSeedScan()
 	snap := db.AcquireSnapshot()
 	db.writeMu.RUnlock()
 	if snap == nil {
@@ -415,15 +426,20 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 			}
 		}
 	}
-	if !ledgerHit {
+	if ledgerHit {
+		releaseLeafSeedScan()
+	} else {
 		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, extraProtectedRoots, extraProtectedSystemRoots, opts.scanPageBudget)
 		if err != nil {
 			return plan, err
 		}
 		runLeafGenerationPlanPostScanHook()
 		if haveLedBasis && !hasProtectedRoots && !liveScan.usedSubtreeCache {
-			db.seedLeafGenerationLedgerIfCurrentIndex(snap, ledgerBasis, liveScan.Generations)
+			if !db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, ledgerBasis, liveScan.Generations) {
+				db.seedLeafGenerationLedgerIfCurrentIndex(snap, ledgerBasis, liveScan.Generations)
+			}
 		}
+		releaseLeafSeedScan()
 	}
 	plan, err = db.leafGenerationPlanFromLiveStatsWithActiveFiles(ctx, opts, snap.state, manifest, liveScan, currentLeafLogRawFileIDs)
 	if err != nil {

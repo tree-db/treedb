@@ -135,6 +135,7 @@ type rootPublicationVisibleInstallV1 struct {
 	next             page.MetaPageBody
 
 	post                            finalizeCommitPost
+	installedState                  *DBState
 	previousVisibleResources        *rootpublication.StableResourceSet
 	vlogRefCounts                   *candidateValueLogRefCountsV1
 	valueLogSet                     *valuelog.Set
@@ -752,6 +753,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		}
 	}
 	newState := install.prepareState()
+	install.installedState = newState
 	if install.leafGenerationView != nil {
 		db.leafGenerationStateVersion = newState.LeafGenerationStateVersion
 	}
@@ -908,6 +910,7 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 				}
 			}
 		}
+		db.recordLeafGenerationLedgerCommitLocked(install.idx, install.post.oldState, install.installedState, install.post.vlogRefDelta)
 	}
 	if len(install.post.clearLeafGenerationPendingFileIDs) > 0 {
 		db.clearLeafGenerationPendingFileIDs(install.post.clearLeafGenerationPendingFileIDs)

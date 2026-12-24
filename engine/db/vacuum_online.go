@@ -2569,6 +2569,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		oldRootPublication := db.rootPublication
 		previousDurableResources := db.durableRoot.slotResources
 		previousPrimary := db.durableRoot.primary
+		// Drain any pending leaf-generation ledger commit steps before taking
+		// rootReuseMu/db.mu so advanceLeafGenerationLedgerAfterVacuumLocked can
+		// preserve the ledger across cutover without doing disk I/O under lock.
+		if ll := db.existingLeafGenerationLedger(); ll != nil {
+			ll.drainPending(db)
+		}
 		// Finish every old-view Set capture before replacing its publication
 		// reference. Its eventual release may run outside this short gate.
 		db.rootReuseMu.Lock()

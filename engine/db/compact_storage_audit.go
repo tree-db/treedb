@@ -753,16 +753,26 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		allowDriftedFallback := allowStale && attempt+1 == maxAttempts
-		var vlogSeedScan *valueLogSeedScanHandle
+		var (
+			vlogSeedScan *valueLogSeedScanHandle
+			leafSeedScan *leafGenerationSeedScanHandle
+		)
 		if db.indexOuterLeavesInValueLog {
 			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
 				vlogSeedScan = vlogLedger.beginSeedScanTracker()
+			}
+			if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
+				leafSeedScan = leafLedger.beginSeedScanTracker()
 			}
 		}
 		releaseSeedScan := func() {
 			if vlogSeedScan != nil {
 				vlogSeedScan.release()
 				vlogSeedScan = nil
+			}
+			if leafSeedScan != nil {
+				leafSeedScan.release()
+				leafSeedScan = nil
 			}
 		}
 		in, err := db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, allowDriftedFallback)
@@ -857,7 +867,9 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				return
 			}
 			if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
-				db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)
+				if !db.seedLeafGenerationLedgerAndCatchUp(ctx, in.snap, leafBasis, raw.leafGenerationLive.Generations) {
+					db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)
+				}
 			}
 		}
 		// Seed both ledgers from the exact snapshot scan + recorded commit

@@ -3968,6 +3968,9 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 		docID := docIDs[r]
 		if len(docID) == 0 {
 			for bi := range builders {
+				if !builders[bi].field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document missing non-null declared column %q", ErrColumnDeclaredValueUnsupported, builders[bi].field.Name)
+				}
 				builders[bi].missing[r] = true
 				builders[bi].anyMissing = true
 				builders[bi].anyInvalid = true
@@ -3981,6 +3984,9 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 		}
 		if !found {
 			for bi := range builders {
+				if !builders[bi].field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document missing non-null declared column %q", ErrColumnDeclaredValueUnsupported, builders[bi].field.Name)
+				}
 				builders[bi].missing[r] = true
 				builders[bi].anyMissing = true
 				builders[bi].anyInvalid = true
@@ -3996,80 +4002,58 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 			sc := scalars[bi]
 			switch sc.Kind {
 			case ProjectedScalarMissing:
+				if !b.field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document missing non-null declared column %q", ErrColumnDeclaredValueUnsupported, b.field.Name)
+				}
 				b.missing[r] = true
 				b.anyMissing = true
 				b.anyInvalid = true
 				continue
 			case ProjectedScalarNull:
+				if !b.field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document null non-null declared column %q", ErrColumnDeclaredValueUnsupported, b.field.Name)
+				}
 				b.anyInvalid = true
 				continue
 			}
 			switch b.kind {
 			case ProjectedColumnInt64:
-				switch sc.Kind {
-				case ProjectedScalarInt64:
-					b.int64s[r] = sc.Int64
-					b.valid[r] = true
-				case ProjectedScalarUint64:
-					if sc.Uint64 <= math.MaxInt64 {
-						b.int64s[r] = int64(sc.Uint64)
-						b.valid[r] = true
-					} else {
-						b.anyInvalid = true
-					}
-				case ProjectedScalarFloat64:
-					if v, convErr := exactFloat64AsInt64(sc.Float64); convErr == nil {
-						b.int64s[r] = v
-						b.valid[r] = true
-					} else {
-						b.anyInvalid = true
-					}
-				default:
-					b.anyInvalid = true
+				v, convErr := projectedFallbackDecodeInt(b.field.ValueType, sc, b.field.Name)
+				if convErr != nil {
+					return fetchedRows, convErr
 				}
+				b.int64s[r] = v
+				b.valid[r] = true
 			case ProjectedColumnFloat64:
-				switch sc.Kind {
-				case ProjectedScalarFloat64:
-					if !math.IsNaN(sc.Float64) && !math.IsInf(sc.Float64, 0) {
-						b.float64s[r] = sc.Float64
-						b.valid[r] = true
-					} else {
-						b.anyInvalid = true
-					}
-				case ProjectedScalarInt64:
-					b.float64s[r] = float64(sc.Int64)
-					b.valid[r] = true
-				case ProjectedScalarUint64:
-					b.float64s[r] = float64(sc.Uint64)
-					b.valid[r] = true
-				default:
-					b.anyInvalid = true
+				v, convErr := projectedFallbackDecodeFloat(b.field.ValueType, sc, b.field.Name)
+				if convErr != nil {
+					return fetchedRows, convErr
 				}
+				b.float64s[r] = v
+				b.valid[r] = true
 			case ProjectedColumnBool:
-				if sc.Kind == ProjectedScalarBool {
-					b.bools[r] = sc.Bool
-					b.valid[r] = true
-				} else {
-					b.anyInvalid = true
+				if sc.Kind != ProjectedScalarBool {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document column %q expected bool", ErrColumnDeclaredValueUnsupported, b.field.Name)
 				}
+				b.bools[r] = sc.Bool
+				b.valid[r] = true
 			case ProjectedColumnString:
-				if sc.Kind == ProjectedScalarString {
-					if b.field.Dictionary {
-						code, exists := b.dictMap[string(sc.Bytes)]
-						if !exists {
-							owned := string(sc.Bytes)
-							code = int32(len(b.dictVals))
-							b.dictVals = append(b.dictVals, owned)
-							b.dictMap[owned] = code
-						}
-						b.tempCodes[r] = code
-					} else {
-						b.strings[r] = string(sc.Bytes)
-					}
-					b.valid[r] = true
-				} else {
-					b.anyInvalid = true
+				if sc.Kind != ProjectedScalarString {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document column %q expected string", ErrColumnDeclaredValueUnsupported, b.field.Name)
 				}
+				if b.field.Dictionary {
+					code, exists := b.dictMap[string(sc.Bytes)]
+					if !exists {
+						owned := string(sc.Bytes)
+						code = int32(len(b.dictVals))
+						b.dictVals = append(b.dictVals, owned)
+						b.dictMap[owned] = code
+					}
+					b.tempCodes[r] = code
+				} else {
+					b.strings[r] = string(sc.Bytes)
+				}
+				b.valid[r] = true
 			}
 		}
 	}
@@ -4104,6 +4088,156 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 	}
 
 	return fetchedRows, nil
+}
+
+func projectedFallbackDecodeInt(vt ColumnStoreValueType, sc ProjectedScalar, colName string) (int64, error) {
+	var (
+		signed     int64
+		unsigned   uint64
+		isUnsigned bool
+	)
+	switch sc.Kind {
+	case ProjectedScalarInt64:
+		signed = sc.Int64
+	case ProjectedScalarUint64:
+		unsigned = sc.Uint64
+		isUnsigned = true
+	case ProjectedScalarFloat64:
+		if vt == ColumnStoreValueUint64 {
+			u, err := exactFloat64AsUint64(sc.Float64)
+			if err != nil {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q: %v", ErrColumnDeclaredValueUnsupported, colName, err)
+			}
+			unsigned = u
+			isUnsigned = true
+		} else {
+			v, err := exactFloat64AsInt64(sc.Float64)
+			if err != nil {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q: %v", ErrColumnDeclaredValueUnsupported, colName, err)
+			}
+			signed = v
+		}
+	default:
+		return 0, fmt.Errorf("%w: pre-evolution document column %q expected %s integer", ErrColumnDeclaredValueUnsupported, colName, vt)
+	}
+
+	switch vt {
+	case ColumnStoreValueInt8:
+		if isUnsigned {
+			if unsigned > math.MaxInt8 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q int8 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < math.MinInt8 || signed > math.MaxInt8 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q int8 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueInt16:
+		if isUnsigned {
+			if unsigned > math.MaxInt16 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q int16 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < math.MinInt16 || signed > math.MaxInt16 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q int16 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueInt32:
+		if isUnsigned {
+			if unsigned > math.MaxInt32 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q int32 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < math.MinInt32 || signed > math.MaxInt32 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q int32 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueInt64:
+		if isUnsigned {
+			if unsigned > math.MaxInt64 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q int64 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		return signed, nil
+	case ColumnStoreValueUint8:
+		if isUnsigned {
+			if unsigned > math.MaxUint8 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q uint8 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < 0 || signed > math.MaxUint8 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q uint8 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueUint16:
+		if isUnsigned {
+			if unsigned > math.MaxUint16 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q uint16 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < 0 || signed > math.MaxUint16 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q uint16 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueUint32:
+		if isUnsigned {
+			if unsigned > math.MaxUint32 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q uint32 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			return int64(unsigned), nil
+		}
+		if signed < 0 || signed > math.MaxUint32 {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q uint32 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return signed, nil
+	case ColumnStoreValueUint64:
+		var u uint64
+		if isUnsigned {
+			u = unsigned
+		} else {
+			if signed < 0 {
+				return 0, fmt.Errorf("%w: pre-evolution document column %q uint64 out of range", ErrColumnDeclaredValueUnsupported, colName)
+			}
+			u = uint64(signed)
+		}
+		if u > math.MaxInt64 {
+			return 0, fmt.Errorf("%w: uint64 value %d in column %q exceeds int64 range", ErrColumnQueryPlanUnsupported, u, colName)
+		}
+		return int64(u), nil
+	default:
+		return 0, fmt.Errorf("%w: pre-evolution document column %q unsupported integer type %q", ErrColumnDeclaredValueUnsupported, colName, vt)
+	}
+}
+
+func projectedFallbackDecodeFloat(vt ColumnStoreValueType, sc ProjectedScalar, colName string) (float64, error) {
+	var f float64
+	switch sc.Kind {
+	case ProjectedScalarFloat64:
+		f = sc.Float64
+	case ProjectedScalarInt64:
+		f = float64(sc.Int64)
+	case ProjectedScalarUint64:
+		f = float64(sc.Uint64)
+	default:
+		return 0, fmt.Errorf("%w: pre-evolution document column %q expected %s number", ErrColumnDeclaredValueUnsupported, colName, vt)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("%w: pre-evolution document column %q non-finite float", ErrColumnDeclaredValueUnsupported, colName)
+	}
+	if vt == ColumnStoreValueFloat32 {
+		f32 := float32(f)
+		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
+			return 0, fmt.Errorf("%w: pre-evolution document column %q float32 out of range", ErrColumnDeclaredValueUnsupported, colName)
+		}
+		return float64(f32), nil
+	}
+	return f, nil
 }
 
 func finalizeFallbackStringDictSlice(

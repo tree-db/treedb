@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -428,13 +429,15 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		}
 	}
 
+	var preEvolGens map[uint64]bool
 	hasPreEvolParts := false
-	if state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+	if state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		var preErr error
-		hasPreEvolParts, preErr = c.columnStoreCompactionHasPreEvolutionParts(state, opts.ReadIntegrity)
+		preEvolGens, preErr = c.columnStoreCompactionPreEvolutionGenerationsFromDisk(state, opts.ReadIntegrity)
 		if preErr != nil {
 			return stats, preErr
 		}
+		hasPreEvolParts = len(preEvolGens) > 0
 	}
 
 	if !opts.Force && !hasPreEvolParts && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
@@ -455,7 +458,7 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		}
 	}
 
-	rows, visibilityDiag, err := c.materializeColumnStoreCompactionRows(ctx, state, opts.ReadIntegrity)
+	rows, visibilityDiag, err := c.materializeColumnStoreCompactionRowsWithPreEvolGens(ctx, state, opts.ReadIntegrity, preEvolGens, true)
 	if err != nil {
 		return stats, err
 	}
@@ -763,6 +766,10 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 }
 
 func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, columnPhysicalScanDiagnostics, error) {
+	return c.materializeColumnStoreCompactionRowsWithPreEvolGens(ctx, state, readIntegrity, nil, false)
+}
+
+func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx context.Context, state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, preEvolGens map[uint64]bool, preEvolGensResolved bool) ([]columnDeclaredRow, columnPhysicalScanDiagnostics, error) {
 	if columnStoreOmitPrimaryKeyIndex(state.meta) {
 		genSet := make(map[uint64]struct{}, len(state.records))
 		for _, rec := range state.records {
@@ -805,8 +812,7 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
-	var preEvolGens map[uint64]bool
-	if state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
+	if !preEvolGensResolved && state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 		if err != nil {
 			return nil, visible.Diagnostics, err
@@ -878,10 +884,16 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
+// columnStoreCompactionPreEvolHeaderScanCount counts pre-evolution typed-part
+// header scans performed during compaction (used by tests to verify zero scans
+// on non-evolved collections and at most one scan per evolved compaction).
+var columnStoreCompactionPreEvolHeaderScanCount atomic.Int64
+
 func (c *Collection) columnStoreCompactionPreEvolutionGenerations(state columnStoreCompactionState, readCache *columnPhysicalAssetReadCache) (map[uint64]bool, error) {
-	if !state.cfg.Enabled || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
+	if !state.cfg.Enabled || !state.cfg.SchemaEvolved || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
 		return nil, nil
 	}
+	columnStoreCompactionPreEvolHeaderScanCount.Add(1)
 	wantVersion := uint32(state.cfg.SchemaHash)
 	prefixes := typedColumnPrefixSchemaVersionsForConfig(state.cfg)
 	var (
@@ -931,21 +943,17 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerations(state columnSt
 	return out, nil
 }
 
-func (c *Collection) columnStoreCompactionHasPreEvolutionParts(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) (bool, error) {
-	if !state.cfg.Enabled || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
-		return false, nil
+func (c *Collection) columnStoreCompactionPreEvolutionGenerationsFromDisk(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) (map[uint64]bool, error) {
+	if !state.cfg.Enabled || !state.cfg.SchemaEvolved || state.cfg.RetainedPayload != ColumnRetainedPayloadFull || len(state.cfg.Columns) <= 1 {
+		return nil, nil
 	}
 	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
-	gens, err := c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
-	if err != nil {
-		return false, err
-	}
-	return len(gens) > 0, nil
+	return c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 }
 
 type resolvedCompactionCompressionPlan struct {
@@ -1115,6 +1123,7 @@ func columnStoreCompactionUpdatedMeta(base CollectionMeta, identity ColumnManife
 	cfg.ActiveManifest = &active
 	cfg.RecoveryAuthoritativeManifest = &recovery
 	cfg.PhysicalMutationParts = 0
+	cfg.SchemaEvolved = false
 	updated.Options.ColumnStore = &cfg
 	return normalizeCollectionMeta(updated)
 }

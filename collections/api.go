@@ -6485,6 +6485,12 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 		return 0, err
 	}
 
+	if replay == nil && newMeta.Options.ColumnStore != nil && len(newMeta.Options.ColumnStore.Columns) > len(existingCols) {
+		if err := validateReconcileColumnSidecarsExistingDocs(snap, catalog, newMeta, newMeta.Options.ColumnStore.Columns[len(existingCols):]); err != nil {
+			return 0, err
+		}
+	}
+
 	preflight := func() error {
 		return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), snapshotSystemRoot(snap), snapshotCommitSeq(snap))
 	}
@@ -6531,6 +6537,32 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 		activeRecords, err := activeColumnManifestRecordsForScan(records, manifestSnap.Generation)
 		if err != nil {
 			return 0, err
+		}
+
+		hasActivePhysicalParts := false
+		hasActiveTypedParts := false
+		for _, rec := range activeRecords {
+			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+				continue
+			}
+			part, decErr := decodeColumnManifestPartRecord(rec.value)
+			if decErr != nil {
+				return 0, decErr
+			}
+			if part.PartRole == ColumnManifestPartRoleTombstone {
+				continue
+			}
+			if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart {
+				hasActiveTypedParts = true
+			} else {
+				hasActivePhysicalParts = true
+			}
+		}
+		if hasActivePhysicalParts && !columnStoreHasTypedColumnPartOwners(*baseCfg) && columnStoreHasTypedColumnPartOwners(*newCfg) {
+			return 0, fmt.Errorf("%w: cannot add first typed_column_part column to populated row-only collection (existing generations have no typed_column_part sidecars)", ErrColumnSidecarSchemaConflict)
+		}
+		if hasActiveTypedParts {
+			newCfg.SchemaEvolved = true
 		}
 
 		updatedHeader := encodeColumnManifestHeaderRecordForSchemaHash(manifestSnap, newCfg.SchemaHash)
@@ -6655,6 +6687,76 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	c.invalidateTypedGraphPublication()
 	return added, nil
+}
+
+func validateReconcileColumnSidecarsExistingDocs(snap *backenddb.Snapshot, catalog *collectionCatalog, newMeta CollectionMeta, addedCols []ColumnStoreColumn) error {
+	if snap == nil || catalog == nil || len(addedCols) == 0 || newMeta.Options.ColumnStore == nil {
+		return nil
+	}
+	primaryRootName := catalog.primaryRootName
+	if primaryRootName == "" {
+		primaryRootName = collectionPrimaryRootName(newMeta.Name)
+	}
+	primaryRootID := catalog.rootID(primaryRootName)
+	if primaryRootID == 0 {
+		return nil
+	}
+	addedMeta := *newMeta.copy()
+	addedCfg := addedMeta.Options.ColumnStore.copy()
+	addedCfg.Columns = slices.Clone(addedCols)
+	addedMeta.Options.ColumnStore = &addedCfg
+
+	var resolver templateV1Resolver
+	if normalizedDocumentFormat(addedMeta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		resolver = &templateV1SnapshotResolver{
+			snap:   snap,
+			rootID: catalog.rootID(collectionTemplateRootName(newMeta.Name)),
+			byID:   make(map[uint64]*templateV1Template),
+			byHash: make(map[[32]byte]*templateV1Template),
+		}
+	}
+
+	it, err := snap.IteratorAtRoot(primaryRootID, nil, nil)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+
+	const batchSize = 256
+	batch := make([]columnWriteDocument, 0, batchSize)
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if _, err := extractColumnDeclaredRowsFromDocumentsForFormat(addedMeta, batch, resolver); err != nil {
+			return fmt.Errorf("collections: reconcile column sidecars existing document validation failed: %w", err)
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for it.Valid() {
+		if it.IsDeleted() {
+			it.Next()
+			continue
+		}
+		batch = append(batch, columnWriteDocument{
+			ID:       bytes.Clone(it.UnsafeKey()),
+			Document: it.ValueCopy(nil),
+		})
+		if len(batch) >= batchSize {
+			if err := flushBatch(); err != nil {
+				return err
+			}
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return flushBatch()
 }
 
 func (c *Collection) newCatalogColumnSidecarsCommandWALIntent(collection string, cols []ColumnStoreColumn) (*backenddb.CommandWALIntent, error) {

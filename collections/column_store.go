@@ -353,6 +353,7 @@ type ColumnStoreConfig struct {
 	RecoveryAuthoritativeManifest          *ColumnManifestIdentity           `json:"recovery_authoritative_manifest,omitempty"`
 	RecoveryAuthoritativeAppliedCommandLSN uint64                            `json:"recovery_authoritative_applied_command_lsn,omitempty"`
 	PhysicalMutationParts                  uint64                            `json:"physical_mutation_parts,omitempty"`
+	SchemaEvolved                          bool                              `json:"schema_evolved,omitempty"`
 	ProfileSupport                         ColumnStoreProfileSupport         `json:"profile_support,omitempty"`
 	TypedColumnCompression                 ColumnStoreTypedColumnCompression `json:"typed_column_compression,omitempty"`
 	TypedColumnSectionCompression          ColumnStoreTypedColumnCompression `json:"typed_column_section_compression,omitempty"`
@@ -1986,6 +1987,79 @@ func collectionHasColumnSidecars(meta CollectionMeta) bool {
 	return cfg != nil && cfg.Enabled && cfg.RetainedPayload == ColumnRetainedPayloadFull
 }
 
+func canonicalizeColumnStoreColumnForReconcile(col ColumnStoreColumn) (ColumnStoreColumn, error) {
+	out := col
+	valueType, err := normalizeColumnStoreValueType(out.ValueType)
+	if err != nil {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q value_type: %w", col.Name, err)
+	}
+	out.ValueType = valueType
+	owner, err := columnStoreColumnOwner(out)
+	if err != nil {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q owner: %w", col.Name, err)
+	}
+	out.Owner = owner
+	fixedWidthEncoding, err := normalizeColumnFixedWidthEncoding(out.FixedWidthEncoding)
+	if err != nil {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q fixed_width_encoding: %w", col.Name, err)
+	}
+	out.FixedWidthEncoding = fixedWidthEncoding
+	adjacencyLayout, err := normalizeColumnAdjacencyListLayout(out.AdjacencyLayout)
+	if err != nil {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q adjacency_layout: %w", col.Name, err)
+	}
+	out.AdjacencyLayout = adjacencyLayout
+	if out.ValueType == ColumnStoreValueFloat32Vector {
+		if out.VectorDims < 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q vector_dims: must be non-negative for float32_vector", col.Name)
+		}
+		if out.ElementsPerRow < 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q elements_per_row: must be non-negative for float32_vector", col.Name)
+		}
+		if out.VectorDims <= 0 && out.ElementsPerRow <= 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q vector_dims: must be positive", col.Name)
+		}
+		if out.VectorDims > 0 && out.ElementsPerRow > 0 && out.VectorDims != out.ElementsPerRow {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q elements_per_row: must match vector_dims for float32_vector", col.Name)
+		}
+		dim := out.VectorDims
+		if dim == 0 {
+			dim = out.ElementsPerRow
+		}
+		out.VectorDims = dim
+		out.ElementsPerRow = dim
+	} else if out.VectorDims != 0 {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q vector_dims: only float32_vector columns may set vector_dims", col.Name)
+	}
+	if columnStoreValueTypeIsDenseNumericVector(out.ValueType) {
+		if out.ElementsPerRow <= 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q elements_per_row: must be positive for value_type %q", col.Name, out.ValueType)
+		}
+	} else if columnStoreValueTypeIsPackedUintVector(out.ValueType) {
+		if out.ElementsPerRow <= 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q elements_per_row: must be positive for value_type %q", col.Name, out.ValueType)
+		}
+		wantBits, _ := columnStorePackedUintVectorBits(out.ValueType)
+		if out.BitsPerElement != 0 && out.BitsPerElement != wantBits {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q bits_per_element=%d want %d for value_type %q", col.Name, out.BitsPerElement, wantBits, out.ValueType)
+		}
+		out.BitsPerElement = wantBits
+	} else if out.ValueType != ColumnStoreValueFloat32Vector && out.ElementsPerRow != 0 {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q elements_per_row: only dense or packed vector columns may set elements_per_row", col.Name)
+	}
+	if out.ValueType == ColumnStoreValueByteVector {
+		if out.BytesPerRow <= 0 {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q bytes_per_row: must be positive for byte_vector", col.Name)
+		}
+	} else if out.BytesPerRow != 0 {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q bytes_per_row: only byte_vector columns may set bytes_per_row", col.Name)
+	}
+	if !columnStoreValueTypeIsPackedUintVector(out.ValueType) && out.BitsPerElement != 0 {
+		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q bits_per_element: only packed_uint vector columns may set bits_per_element", col.Name)
+	}
+	return out, nil
+}
+
 func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []ColumnStoreColumn) ([]ColumnStoreColumn, int, error) {
 	merged := make([]ColumnStoreColumn, len(existing), len(existing)+len(requested))
 	copy(merged, existing)
@@ -1993,7 +2067,12 @@ func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []Co
 	byName := make(map[string]ColumnStoreColumn, len(existing)+len(requested))
 	byPath := make(map[string]string, len(existing)+len(requested))
 	for _, col := range existing {
-		byName[col.Name] = col
+		canon, err := canonicalizeColumnStoreColumnForReconcile(col)
+		if err != nil {
+			canon = col
+			canon.Owner = columnStoreColumnOwnerOrRowAsset(col)
+		}
+		byName[col.Name] = canon
 		if col.Path != "" {
 			byPath[col.Path] = col.Name
 		}
@@ -2001,27 +2080,29 @@ func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []Co
 
 	added := 0
 	for _, req := range requested {
-		reqOwner, err := columnStoreColumnOwner(req)
+		reqCanon, err := canonicalizeColumnStoreColumnForReconcile(req)
 		if err != nil {
-			return nil, 0, fmt.Errorf("collections: invalid column %q owner: %w", req.Name, err)
+			return nil, 0, err
 		}
 		if cur, exists := byName[req.Name]; exists {
-			curOwner := columnStoreColumnOwnerOrRowAsset(cur)
-			if cur.Path != req.Path ||
-				cur.ValueType != req.ValueType ||
-				cur.Nullable != req.Nullable ||
-				cur.Dictionary != req.Dictionary ||
-				curOwner != reqOwner ||
-				cur.DeclaredType != req.DeclaredType ||
-				cur.BytesPerRow != req.BytesPerRow ||
-				cur.AdjacencyDegree != req.AdjacencyDegree ||
-				cur.AdjacencyLayout != req.AdjacencyLayout ||
-				cur.FixedWidthEncoding != req.FixedWidthEncoding {
-				return nil, 0, fmt.Errorf("%w: column %q existing={path=%q type=%q nullable=%t dict=%t owner=%q} requested={path=%q type=%q nullable=%t dict=%t owner=%q}",
+			if cur.Path != reqCanon.Path ||
+				cur.ValueType != reqCanon.ValueType ||
+				cur.Nullable != reqCanon.Nullable ||
+				cur.Dictionary != reqCanon.Dictionary ||
+				cur.Owner != reqCanon.Owner ||
+				cur.DeclaredType != reqCanon.DeclaredType ||
+				cur.VectorDims != reqCanon.VectorDims ||
+				cur.ElementsPerRow != reqCanon.ElementsPerRow ||
+				cur.BitsPerElement != reqCanon.BitsPerElement ||
+				cur.BytesPerRow != reqCanon.BytesPerRow ||
+				cur.AdjacencyDegree != reqCanon.AdjacencyDegree ||
+				cur.AdjacencyLayout != reqCanon.AdjacencyLayout ||
+				cur.FixedWidthEncoding != reqCanon.FixedWidthEncoding {
+				return nil, 0, fmt.Errorf("%w: column %q existing={path=%q type=%q nullable=%t dict=%t owner=%q vector_dims=%d elements_per_row=%d bits_per_element=%d bytes_per_row=%d} requested={path=%q type=%q nullable=%t dict=%t owner=%q vector_dims=%d elements_per_row=%d bits_per_element=%d bytes_per_row=%d}",
 					ErrColumnSidecarSchemaConflict,
 					req.Name,
-					cur.Path, cur.ValueType, cur.Nullable, cur.Dictionary, curOwner,
-					req.Path, req.ValueType, req.Nullable, req.Dictionary, reqOwner,
+					cur.Path, cur.ValueType, cur.Nullable, cur.Dictionary, cur.Owner, cur.VectorDims, cur.ElementsPerRow, cur.BitsPerElement, cur.BytesPerRow,
+					reqCanon.Path, reqCanon.ValueType, reqCanon.Nullable, reqCanon.Dictionary, reqCanon.Owner, reqCanon.VectorDims, reqCanon.ElementsPerRow, reqCanon.BitsPerElement, reqCanon.BytesPerRow,
 				)
 			}
 			continue
@@ -2031,7 +2112,7 @@ func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []Co
 				ErrColumnSidecarSchemaConflict, req.Name, req.Path, existingName)
 		}
 		merged = append(merged, req)
-		byName[req.Name] = req
+		byName[req.Name] = reqCanon
 		if req.Path != "" {
 			byPath[req.Path] = req.Name
 		}

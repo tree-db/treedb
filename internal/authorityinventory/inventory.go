@@ -65,7 +65,7 @@ func buildRows() []Row {
 	columnConfigFields := []string{
 		"Enabled", "OmitPrimaryKeyIndex", "Columns", "SortKey", "AggregateMetadata", "RetainedPayload", "RetainedPayloadEncoding", "Reconstruction",
 		"AssetManager", "ManifestRoot", "ActiveManifest", "RecoveryAuthoritativeManifest", "RecoveryAuthoritativeAppliedCommandLSN",
-		"PhysicalMutationParts", "ProfileSupport", "TypedColumnCompression", "TypedColumnSectionCompression", "CompressionPolicy", "CompressionGoal", "BalanceProfile", "AutoCodecProfile", "L0Buffer", "AutoAggregateMetadata", "AutoCompaction", "Locator",
+		"PhysicalMutationParts", "SchemaEvolved", "ProfileSupport", "TypedColumnCompression", "TypedColumnSectionCompression", "CompressionPolicy", "CompressionGoal", "BalanceProfile", "AutoCodecProfile", "L0Buffer", "AutoAggregateMetadata", "AutoCompaction", "Locator",
 		"ControlRootStoragePolicy", "SchemaHash",
 	}
 	for _, field := range columnConfigFields {

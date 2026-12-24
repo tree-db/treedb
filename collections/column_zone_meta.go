@@ -364,14 +364,18 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
 	}
 	if rlsTenantFilter {
-		// Fail closed unless the stored tenant column is guaranteed free of
-		// JSON duplicate-key disagreement (column-only RetainedPayloadNone or
-		// strict typed RowSchema). For full JSON payloads, the column extractor
-		// keeps the last duplicate key while document-level RLS uses
-		// jsonparser.Get (first key).
+		// Fail closed unless the stored tenant column is guaranteed to agree
+		// with document-level RLS: column-only RetainedPayloadNone, strict
+		// typed RowSchema, or JSON/template-v1 formats (which share canonical
+		// last-key-wins semantics). BSON retains first-key-wins semantics and
+		// stays fail-closed unless RetainedPayload=none.
 		meta := c.currentMeta()
-		if view.FullConfig.RetainedPayload != ColumnRetainedPayloadNone && meta.Options.RowSchema == nil {
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require RetainedPayload=none or strict RowSchema to guarantee agreement with document-level RLS", ErrColumnQueryPlanUnsupported)
+		docFmt := normalizedDocumentFormat(meta.Options.DocumentFormat)
+		if view.FullConfig.RetainedPayload != ColumnRetainedPayloadNone &&
+			meta.Options.RowSchema == nil &&
+			docFmt != DocumentFormatJSON &&
+			docFmt != DocumentFormatTemplateV1 {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require RetainedPayload=none, strict RowSchema, or JSON/template-v1 format to guarantee agreement with document-level RLS", ErrColumnQueryPlanUnsupported)
 		}
 	}
 	if view.MutationParts != 0 {
@@ -467,25 +471,31 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			if other.Path == rlsTenantCol {
 				continue
 			}
-			if other.Name == name || other.Path == name {
+			if other.Name == name || other.Path == name || other.Name == rlsTenantCol {
 				return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous RLS storage column %q for path %q", ErrColumnQueryPlanUnsupported, name, rlsTenantCol)
 			}
 		}
-		// Reject aggregate storage names that collide with another field's
-		// Name or Path so mixed-part fallback always aggregates the exact field.
+		// Reject aggregate column identifiers (both requested sp.Column and
+		// resolved storage name) that collide with another field's Name or
+		// Path regardless of declaration order so mixed-part fallback always
+		// aggregates the exact field.
 		for i, sp := range specs {
 			if sp.Op == ColumnMetadataAggCountStar || resolvedCols[i] == "" {
 				continue
 			}
-			target := resolvedCols[i]
-			hits := 0
-			for _, other := range fields {
-				if other.Name == target || other.Path == target {
-					hits++
+			for _, target := range [2]string{sp.Column, resolvedCols[i]} {
+				if target == "" {
+					continue
 				}
-			}
-			if hits > 1 {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous aggregate column %q across Name/Path namespaces", ErrColumnQueryPlanUnsupported, sp.Column)
+				hits := 0
+				for _, other := range fields {
+					if other.Name == target || other.Path == target {
+						hits++
+					}
+				}
+				if hits > 1 {
+					return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous aggregate column %q across Name/Path namespaces", ErrColumnQueryPlanUnsupported, sp.Column)
+				}
 			}
 		}
 		idx, seen := stringColsIdx[name]

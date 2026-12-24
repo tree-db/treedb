@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -593,19 +594,15 @@ func extractRLSInt64Value(doc []byte, format DocumentFormat, field string) (int6
 			return 0, false
 		}
 	}
-	var (
-		val int64
-		err error
-	)
-	if strings.IndexByte(field, '.') < 0 {
-		val, err = jsonparser.GetInt(doc, field)
-	} else {
-		val, err = jsonparser.GetInt(doc, strings.Split(field, ".")...)
+	val, dataType, ok := extractJSONLastKeyValue(doc, field)
+	if !ok || dataType != jsonparser.Number || len(val) == 0 || val[0] == '+' {
+		return 0, false
 	}
+	iv, err := strconv.ParseInt(string(val), 10, 64)
 	if err != nil {
 		return 0, false
 	}
-	return val, true
+	return iv, true
 }
 
 func matchRLSPredicateSliceValue(col *ProjectedColumnSlice, rowIdx int, pred RLSPredicate) bool {
@@ -957,18 +954,58 @@ func extractRLSTenantValueBSON(doc []byte, field string) (string, bool) {
 	return rv.StringValue(), true
 }
 
-func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
-	var (
-		val      []byte
-		dataType jsonparser.ValueType
-		err      error
-	)
-	if strings.IndexByte(field, '.') < 0 {
-		val, dataType, _, err = jsonparser.Get(doc, field)
-	} else {
-		val, dataType, _, err = jsonparser.Get(doc, strings.Split(field, ".")...)
+// extractJSONLastKeyValue walks a dot-separated field path through a JSON
+// object using last-key-wins semantics (matching encoding/json, secondary
+// index builders, and the typed column store). Any parse error, missing
+// segment, or non-object intermediate segment fails closed.
+func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.ValueType, bool) {
+	if len(doc) == 0 || field == "" {
+		return nil, jsonparser.NotExist, false
 	}
-	if err != nil || dataType != jsonparser.String {
+	cur := doc
+	rest := field
+	for {
+		dot := strings.IndexByte(rest, '.')
+		var seg string
+		hasMore := dot >= 0
+		if hasMore {
+			seg = rest[:dot]
+			rest = rest[dot+1:]
+		} else {
+			seg = rest
+		}
+		if seg == "" {
+			return nil, jsonparser.NotExist, false
+		}
+		var (
+			found    bool
+			lastVal  []byte
+			lastType jsonparser.ValueType
+		)
+		err := jsonparser.ObjectEach(cur, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+			if len(key) == len(seg) && string(key) == seg {
+				found = true
+				lastVal = value
+				lastType = dataType
+			}
+			return nil
+		})
+		if err != nil || !found {
+			return nil, jsonparser.NotExist, false
+		}
+		if !hasMore {
+			return lastVal, lastType, true
+		}
+		if lastType != jsonparser.Object {
+			return nil, jsonparser.NotExist, false
+		}
+		cur = lastVal
+	}
+}
+
+func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
+	val, dataType, ok := extractJSONLastKeyValue(doc, field)
+	if !ok || dataType != jsonparser.String {
 		return "", false
 	}
 	if bytes.IndexByte(val, '\\') >= 0 {

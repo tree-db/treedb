@@ -434,7 +434,8 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if rlsEnforce && rlsPolicy.ReadPredicate == nil && rlsPolicy.ReadFilter == nil {
 		rowSchemaStrict := meta.Options.RowSchema != nil
 		colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
-		if (rowSchemaStrict || colOnly) && !filter.hasLogicalCombinators() {
+		isJSON := normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatJSON
+		if (rowSchemaStrict || colOnly || isJSON) && !filter.hasLogicalCombinators() {
 			if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 {
 				tenantField := rlsPolicy.EffectiveTenantField()
 				covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)

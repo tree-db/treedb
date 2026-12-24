@@ -69,6 +69,12 @@ type RowFieldProjectorOptions struct {
 	// into ProjectedScalarInt64 / ProjectedScalarFloat64 on JSON and template-v1
 	// documents, matching secondary index numeric extraction semantics.
 	NormalizeExtendedJSONNumbers bool
+
+	// FullJSONObjectScan disables early exit once all target slots are first
+	// populated when scanning JSON objects so duplicate object keys resolve
+	// with canonical last-key-wins semantics (matching encoding/json and RLS).
+	// Automatically enabled when the collection has RLS enabled.
+	FullJSONObjectScan bool
 }
 
 type projNeedle struct {
@@ -166,6 +172,7 @@ type RowFieldProjector struct {
 	requiredNeedles              []projNeedle
 	requiredAnyNeedles           []projNeedle
 	normalizeExtendedJSONNumbers bool
+	fullJSONObjectScan           bool
 	unescapeBuf                  []byte
 	keyBuf                       []byte
 	shared                       *sharedProjectorTemplateState
@@ -328,6 +335,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	if c.nativeJSON == nil && c.db == nil {
 		return nil, errCollectionDBNil
 	}
+	fullJSONObjectScan := opts.FullJSONObjectScan || c.RLSEnabled()
 
 	// Fast path for warm RowSchema (ENGINE = row) collections: when the row
 	// template ID is already known and all requested paths are top-level
@@ -339,12 +347,13 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		if meta.Options.RowSchema != nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 			if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
 				return &RowFieldProjector{
-					format:            DocumentFormatTemplateV1,
-					numPaths:          len(paths),
-					root:              root,
-					lazyCol:           c,
-					rowSchemaFastID:   rowFastID,
-					rowSchemaFastPlan: rowFastPlan,
+					format:             DocumentFormatTemplateV1,
+					numPaths:           len(paths),
+					root:               root,
+					fullJSONObjectScan: fullJSONObjectScan,
+					lazyCol:            c,
+					rowSchemaFastID:    rowFastID,
+					rowSchemaFastPlan:  rowFastPlan,
 				}, nil
 			}
 		}
@@ -387,6 +396,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		requiredNeedles:              needles,
 		requiredAnyNeedles:           anyNeedles,
 		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
+		fullJSONObjectScan:           fullJSONObjectScan,
 	}
 	if format == DocumentFormatTemplateV1 {
 		proj.shared = shared
@@ -589,6 +599,7 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		requiredNeedles:              p.requiredNeedles,
 		requiredAnyNeedles:           p.requiredAnyNeedles,
 		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+		fullJSONObjectScan:           p.fullJSONObjectScan,
 		lazyCol:                      p.lazyCol,
 		rowSchemaFastID:              p.rowSchemaFastID,
 		rowSchemaFastPlan:            p.rowSchemaFastPlan,
@@ -816,10 +827,25 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 	if pos >= len(doc) || doc[pos] != '{' {
 		return false, errors.New("collections: malformed JSON document")
 	}
-	if _, err := p.scanJSONObject(doc, &pos, p.root, out, false); err != nil {
+	if _, err := p.scanJSONObject(doc, &pos, p.root, out, p.fullJSONObjectScan); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func resetProjectorSubtreeSlots(node *projectorPathNode, out []ProjectedScalar) {
+	for _, slot := range node.slotIndices {
+		out[slot] = ProjectedScalar{}
+	}
+	for i := range node.children {
+		resetProjectorSubtreeSlots(node.children[i].child, out)
+	}
+}
+
+func resetProjectorDescendantSlots(node *projectorPathNode, out []ProjectedScalar) {
+	for i := range node.children {
+		resetProjectorSubtreeSlots(node.children[i].child, out)
+	}
 }
 
 func skipJSONWhitespace(doc []byte, pos int) int {
@@ -904,6 +930,9 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 					out[slot] = valScalar
 				}
 				if len(child.children) > 0 {
+					if p.fullJSONObjectScan {
+						resetProjectorDescendantSlots(child, out)
+					}
 					subSlots := child.totalSlots - len(child.slotIndices)
 					subAdvance := needAdvance || remaining > subSlots
 					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance)
@@ -944,6 +973,9 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 					}
 					out[slot] = val
 				}
+				if p.fullJSONObjectScan && len(child.children) > 0 {
+					resetProjectorDescendantSlots(child, out)
+				}
 				if descSlots > 0 {
 					foundTotal += descSlots
 					remaining -= descSlots
@@ -951,6 +983,9 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 			} else {
 				// Target expected nested object fields, but value is not an object.
 				// Descendant slots under child are resolved as Missing.
+				if p.fullJSONObjectScan {
+					resetProjectorDescendantSlots(child, out)
+				}
 				foundTotal += child.totalSlots
 				remaining -= child.totalSlots
 				if needAdvance || remaining > 0 {

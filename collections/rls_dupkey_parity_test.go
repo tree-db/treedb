@@ -1,0 +1,845 @@
+package collections
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
+)
+
+func w2DupKeyOpenCol(t *testing.T, meta *CollectionMeta) *Collection {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open durable backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", meta.Name, err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", meta.Name, err)
+	}
+	return col
+}
+
+func w2DupKeyMustBSON(t *testing.T, doc bson.D) []byte {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	return raw
+}
+
+func w2DupKeyOverwriteCachedCatalogColumns(t *testing.T, col *Collection, cols []ColumnStoreColumn) {
+	t.Helper()
+	snap := col.db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := col.catalogForSnapshot(snap)
+	if err != nil || catalog == nil {
+		t.Fatalf("catalogForSnapshot: catalog=%v err=%v", catalog, err)
+	}
+	updated := *catalog
+	cfgCopy := *catalog.meta.Options.ColumnStore
+	cfgCopy.Columns = cols
+	updated.meta.Options.ColumnStore = &cfgCopy
+
+	commitSeq := snapshotCommitSeq(snap)
+	systemRoot := snapshotSystemRoot(snap)
+	entry := &cachedCollectionCatalog{
+		pager:      updated.pager,
+		systemRoot: systemRoot,
+		commitSeq:  commitSeq,
+		catalog:    &updated,
+	}
+	col.catalogCache.Store(entry)
+	col.catalogMu.Lock()
+	col.catalogCommitSeq = commitSeq
+	col.catalogSystemRoot = systemRoot
+	col.catalog = &updated
+	col.catalogMu.Unlock()
+	if col.writeDomain != nil {
+		col.writeDomain.catalogCache.Store(entry)
+	}
+	col.meta.Store(&updated.meta)
+}
+
+func TestRLS_DupKeyParity_FullJSONVisibilityAcrossAllPaths(t *testing.T) {
+	// 1. Full-JSON collection with columnar sidecars (tests GetContext,
+	// CheckRLSWrite, RowFieldProjector, ScanProjectedColumnsParallel,
+	// RunColumnAnalyticalQuery, QueryColumnMetadataAggregates).
+	colStore := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_columnar",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+
+	type docCase struct {
+		id         string
+		doc        string
+		wantTenant string // "" means visible to neither t1 nor t2
+		amount     int64
+	}
+	columnarCases := []docCase{
+		{id: "d1", doc: `{"tenant_id":"t2","tenant_id":"t1","amount":10}`, wantTenant: "t1", amount: 10},
+		{id: "d2", doc: `{"amount":20,"tenant_id":"t2","tenant_id":"t1"}`, wantTenant: "t1", amount: 20},
+		{id: "d3", doc: `{"tenant_id":"t1","tenant_id":"t2","amount":30}`, wantTenant: "t2", amount: 30},
+		{id: "d4", doc: `{"\u0074enant_id":"t2","tenant_id":"t1","amount":40}`, wantTenant: "t1", amount: 40},
+		{id: "d5", doc: `{"tenant_id":"t1","\u0074enant_id":"t2","amount":50}`, wantTenant: "t2", amount: 50},
+	}
+
+	ids := make([][]byte, len(columnarCases))
+	docs := make([][]byte, len(columnarCases))
+	for i, tc := range columnarCases {
+		ids[i] = []byte(tc.id)
+		docs[i] = []byte(tc.doc)
+	}
+	if _, err := colStore.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch(columnar): %v", err)
+	}
+	if err := colStore.Flush(); err != nil {
+		t.Fatalf("Flush(columnar): %v", err)
+	}
+
+	policy := RLSPolicy{Enabled: true, TenantField: "tenant_id"}
+	colStore.SetRLSPolicy(policy)
+
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+
+	// Check GetContext + CheckRLSWrite + RowFieldProjector (and Clone) per doc.
+	proj, err := colStore.NewRowFieldProjector([]string{"tenant_id", "amount"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector: %v", err)
+	}
+	defer func() { _ = proj.Close() }()
+	if !proj.fullJSONObjectScan {
+		t.Fatalf("RLS-enabled collection must auto-enable fullJSONObjectScan on RowFieldProjector")
+	}
+	projClone, err := proj.Clone()
+	if err != nil {
+		t.Fatalf("proj.Clone: %v", err)
+	}
+	defer func() { _ = projClone.Close() }()
+	if !projClone.fullJSONObjectScan {
+		t.Fatalf("RowFieldProjector.Clone() must preserve fullJSONObjectScan")
+	}
+
+	out := make([]ProjectedScalar, 2)
+	for _, tc := range columnarCases {
+		for _, tenant := range []string{"t1", "t2"} {
+			ctx := WithPrincipal(context.Background(), Principal{TenantID: tenant})
+			_, getErr := colStore.GetContext(ctx, []byte(tc.id))
+			wantVisible := tc.wantTenant == tenant
+			if wantVisible && getErr != nil {
+				t.Fatalf("GetContext(%s, %s) err=%v, want visible", tenant, tc.id, getErr)
+			}
+			if !wantVisible && !errors.Is(getErr, ErrNotFound) {
+				t.Fatalf("GetContext(%s, %s) err=%v, want ErrNotFound", tenant, tc.id, getErr)
+			}
+			writeErr := colStore.CheckRLSWrite(ctx, Principal{TenantID: tenant}, policy, []byte(tc.doc))
+			if wantVisible && writeErr != nil {
+				t.Fatalf("CheckRLSWrite(%s, %s) err=%v, want nil", tenant, tc.id, writeErr)
+			}
+			if !wantVisible && !errors.Is(writeErr, ErrRLSDenied) {
+				t.Fatalf("CheckRLSWrite(%s, %s) err=%v, want ErrRLSDenied", tenant, tc.id, writeErr)
+			}
+		}
+
+		for name, p := range map[string]*RowFieldProjector{"orig": proj, "clone": projClone} {
+			ok, err := p.Extract([]byte(tc.doc), out)
+			if err != nil || !ok {
+				t.Fatalf("RowFieldProjector(%s, %s): ok=%v err=%v", name, tc.id, ok, err)
+			}
+			if out[0].Kind != ProjectedScalarString || string(out[0].Bytes) != tc.wantTenant {
+				t.Fatalf("RowFieldProjector(%s, %s) tenant=%+v (%q), want %q", name, tc.id, out[0], string(out[0].Bytes), tc.wantTenant)
+			}
+			if out[1].Kind != ProjectedScalarInt64 || out[1].Int64 != tc.amount {
+				t.Fatalf("RowFieldProjector(%s, %s) amount=%+v, want %d", name, tc.id, out[1], tc.amount)
+			}
+		}
+	}
+
+	// Expected totals: t1 -> d1(10)+d2(20)+d4(40) = 3 rows, sum 70; t2 -> d3(30)+d5(50) = 2 rows, sum 80.
+	type expectedAgg struct {
+		tenant string
+		ctx    context.Context
+		count  int64
+		sum    int64
+	}
+	for _, exp := range []expectedAgg{
+		{tenant: "t1", ctx: ctxT1, count: 3, sum: 70},
+		{tenant: "t2", ctx: ctxT2, count: 2, sum: 80},
+	} {
+		// ScanProjectedColumnsParallel(EnforceRLS: true)
+		var scanCount, scanSum int64
+		if _, err := colStore.ScanProjectedColumnsParallel(exp.ctx, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, b *ProjectedColumnBatch) error {
+			for r := 0; r < b.Rows; r++ {
+				if b.Visible != nil && !b.Visible[r] {
+					continue
+				}
+				scanCount++
+				scanSum += b.Columns[0].Int64s[r]
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel(%s): %v", exp.tenant, err)
+		}
+		if scanCount != exp.count || scanSum != exp.sum {
+			t.Fatalf("ScanProjectedColumnsParallel(%s) got count=%d sum=%d, want %d/%d", exp.tenant, scanCount, scanSum, exp.count, exp.sum)
+		}
+
+		// RunColumnAnalyticalQuery (both GroupSumInt64 and GroupCount)
+		aqRes, err := colStore.RunColumnAnalyticalQuery(exp.ctx, ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupSumInt64,
+			GroupColumn: "tenant_id",
+			ValueColumn: "amount",
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "tenant_id", Kind: ColumnPhysicalQueryPredicateEqual, Value: exp.tenant},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunColumnAnalyticalQuery(%s sum): %v", exp.tenant, err)
+		}
+		if len(aqRes.Groups) != 1 || aqRes.Groups[0].Key != exp.tenant || aqRes.Groups[0].Int64 != exp.sum {
+			t.Fatalf("RunColumnAnalyticalQuery(%s sum) groups=%+v, want key=%s sum=%d", exp.tenant, aqRes.Groups, exp.tenant, exp.sum)
+		}
+		aqCntRes, err := colStore.RunColumnAnalyticalQuery(exp.ctx, ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupCount,
+			GroupColumn: "tenant_id",
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "tenant_id", Kind: ColumnPhysicalQueryPredicateEqual, Value: exp.tenant},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunColumnAnalyticalQuery(%s count): %v", exp.tenant, err)
+		}
+		if len(aqCntRes.Groups) != 1 || aqCntRes.Groups[0].Key != exp.tenant || aqCntRes.Groups[0].Count != int(exp.count) {
+			t.Fatalf("RunColumnAnalyticalQuery(%s count) groups=%+v, want key=%s count=%d", exp.tenant, aqCntRes.Groups, exp.tenant, exp.count)
+		}
+
+		// QueryColumnMetadataAggregates
+		metaRes, err := colStore.QueryColumnMetadataAggregates(exp.ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggCountStar},
+			{Op: ColumnMetadataAggSum, Column: "amount"},
+		})
+		if err != nil {
+			t.Fatalf("QueryColumnMetadataAggregates(%s): %v", exp.tenant, err)
+		}
+		if metaRes.Values[0].Int64 != exp.count || metaRes.Values[1].Int64 != exp.sum {
+			t.Fatalf("QueryColumnMetadataAggregates(%s) got count=%d sum=%d, want %d/%d", exp.tenant, metaRes.Values[0].Int64, metaRes.Values[1].Int64, exp.count, exp.sum)
+		}
+	}
+
+	// 2. Full-JSON collection with secondary index on tenant_id (tests
+	// CountDocuments covering path, RunCoveringIndexQuery, and null overwrite).
+	colIdx := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_indexed",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	})
+	idxCases := []docCase{
+		{id: "i1", doc: `{"tenant_id":"t2","tenant_id":"t1","amount":10}`, wantTenant: "t1", amount: 10},
+		{id: "i2", doc: `{"amount":10,"tenant_id":"t2","tenant_id":"t1"}`, wantTenant: "t1", amount: 10},
+		{id: "i3", doc: `{"tenant_id":"t1","tenant_id":"t2","amount":10}`, wantTenant: "t2", amount: 10},
+		{id: "i4", doc: `{"tenant_id":"t1","tenant_id":null,"amount":10}`, wantTenant: "", amount: 10},
+	}
+	idxIDs := make([][]byte, len(idxCases))
+	idxDocs := make([][]byte, len(idxCases))
+	for i, tc := range idxCases {
+		idxIDs[i] = []byte(tc.id)
+		idxDocs[i] = []byte(tc.doc)
+	}
+	if _, err := colIdx.InsertBatch(idxIDs, idxDocs); err != nil {
+		t.Fatalf("InsertBatch(indexed): %v", err)
+	}
+	colIdx.SetRLSPolicy(policy)
+
+	// Null overwrite must be invisible to both t1 and t2 via GetContext and rejected by CheckRLSWrite.
+	for _, tenant := range []string{"t1", "t2"} {
+		ctx := WithPrincipal(context.Background(), Principal{TenantID: tenant})
+		if _, err := colIdx.GetContext(ctx, []byte("i4")); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetContext(%s, null-overwrite) err=%v, want ErrNotFound", tenant, err)
+		}
+		if err := colIdx.CheckRLSWrite(ctx, Principal{TenantID: tenant}, policy, []byte(idxCases[3].doc)); !errors.Is(err, ErrRLSDenied) {
+			t.Fatalf("CheckRLSWrite(%s, null-overwrite) err=%v, want ErrRLSDenied", tenant, err)
+		}
+	}
+	// Malformed JSON must fail closed in CheckRLSRead / CheckRLSWrite.
+	if ok, err := colIdx.CheckRLSRead(ctxT1, Principal{TenantID: "t1"}, policy, []byte(`{"tenant_id":"t1", invalid}`)); err != nil || ok {
+		t.Fatalf("CheckRLSRead(malformed) ok=%v err=%v, want false/nil", ok, err)
+	}
+	if err := colIdx.CheckRLSWrite(ctxT1, Principal{TenantID: "t1"}, policy, []byte(`{"tenant_id":"t1", invalid}`)); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("CheckRLSWrite(malformed) err=%v, want ErrRLSDenied", err)
+	}
+
+	// CountDocuments (covering) and RunCoveringIndexQuery must agree 100% with GetContext:
+	// t1 sees i1, i2 (count=2); t2 sees i3 (count=1); i4 (null overwrite) visible to neither.
+	for _, exp := range []struct {
+		tenant string
+		ctx    context.Context
+		count  int64
+	}{
+		{tenant: "t1", ctx: ctxT1, count: 2},
+		{tenant: "t2", ctx: ctxT2, count: 1},
+	} {
+		cntRes, err := colIdx.CountDocuments(exp.ctx, DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("CountDocuments(%s): %v", exp.tenant, err)
+		}
+		if !cntRes.Covering || cntRes.PrimaryDocsRead != 0 || cntRes.Count != exp.count {
+			t.Fatalf("CountDocuments(%s) got=%+v, want count=%d covering=true primary_docs_read=0", exp.tenant, cntRes, exp.count)
+		}
+		covRes, err := colIdx.RunCoveringIndexQuery(exp.ctx, CoveringIndexQueryRequest{
+			IndexName: "idx_tenant",
+			Kind:      CoveringIndexQueryCount,
+			Lower:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+			Upper:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+		})
+		if err != nil {
+			t.Fatalf("RunCoveringIndexQuery(%s): %v", exp.tenant, err)
+		}
+		if covRes.Count != exp.count || covRes.Diagnostics.PrimaryDocsRead != 0 {
+			t.Fatalf("RunCoveringIndexQuery(%s) got=%+v, want count=%d primary_docs_read=0", exp.tenant, covRes, exp.count)
+		}
+	}
+}
+
+func TestRLS_DupKeyParity_NestedAndInt64(t *testing.T) {
+	// Nested TenantField: "org.id"
+	colNested := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name:    "w2_dupkey_nested",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	nestedCases := []struct {
+		id         string
+		doc        string
+		wantTenant string
+	}{
+		{id: "n1", doc: `{"org":{"id":"t2"},"org":{"id":"t1"}}`, wantTenant: "t1"},
+		{id: "n2", doc: `{"org":{"id":"t1"},"org":{"other":"y"}}`, wantTenant: ""},
+		{id: "n3", doc: `{"org":{"id":"t1"},"org":42}`, wantTenant: ""},
+		{id: "n4", doc: `{"org":{"id":"t1","id":"t2"}}`, wantTenant: "t2"},
+		{id: "n5", doc: `{"org":42,"org":{"id":"t1"}}`, wantTenant: "t1"},
+	}
+	for _, tc := range nestedCases {
+		if _, err := colNested.Insert([]byte(tc.id), []byte(tc.doc)); err != nil {
+			t.Fatalf("Insert(%s): %v", tc.id, err)
+		}
+	}
+	nestedPolicy := RLSPolicy{Enabled: true, TenantField: "org.id"}
+	colNested.SetRLSPolicy(nestedPolicy)
+
+	// Project both ["org.id"] (shape b: len(slotIndices)==0) and ["org", "org.id"] (shape c: len(slotIndices)>0 && len(children)>0).
+	projLeafOnly, err := colNested.NewRowFieldProjector([]string{"org.id"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(leafOnly): %v", err)
+	}
+	defer func() { _ = projLeafOnly.Close() }()
+	projWithParent, err := colNested.NewRowFieldProjector([]string{"org", "org.id"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(withParent): %v", err)
+	}
+	defer func() { _ = projWithParent.Close() }()
+
+	out1 := make([]ProjectedScalar, 1)
+	out2 := make([]ProjectedScalar, 2)
+	for _, tc := range nestedCases {
+		for _, tenant := range []string{"t1", "t2"} {
+			ctx := WithPrincipal(context.Background(), Principal{TenantID: tenant})
+			_, getErr := colNested.GetContext(ctx, []byte(tc.id))
+			wantVisible := tc.wantTenant == tenant
+			if wantVisible && getErr != nil {
+				t.Fatalf("nested GetContext(%s, %s) err=%v, want visible", tenant, tc.id, getErr)
+			}
+			if !wantVisible && !errors.Is(getErr, ErrNotFound) {
+				t.Fatalf("nested GetContext(%s, %s) err=%v, want ErrNotFound", tenant, tc.id, getErr)
+			}
+			writeErr := colNested.CheckRLSWrite(ctx, Principal{TenantID: tenant}, nestedPolicy, []byte(tc.doc))
+			if wantVisible && writeErr != nil {
+				t.Fatalf("nested CheckRLSWrite(%s, %s) err=%v, want nil", tenant, tc.id, writeErr)
+			}
+			if !wantVisible && !errors.Is(writeErr, ErrRLSDenied) {
+				t.Fatalf("nested CheckRLSWrite(%s, %s) err=%v, want ErrRLSDenied", tenant, tc.id, writeErr)
+			}
+		}
+
+		if ok, err := projLeafOnly.Extract([]byte(tc.doc), out1); err != nil || !ok {
+			t.Fatalf("projLeafOnly(%s): ok=%v err=%v", tc.id, ok, err)
+		}
+		if ok, err := projWithParent.Extract([]byte(tc.doc), out2); err != nil || !ok {
+			t.Fatalf("projWithParent(%s): ok=%v err=%v", tc.id, ok, err)
+		}
+		if tc.wantTenant == "" {
+			if out1[0].Kind != ProjectedScalarMissing {
+				t.Fatalf("projLeafOnly(%s) got=%+v, want Missing", tc.id, out1[0])
+			}
+			if out2[1].Kind != ProjectedScalarMissing {
+				t.Fatalf("projWithParent(%s) org.id got=%+v, want Missing", tc.id, out2[1])
+			}
+		} else {
+			if out1[0].Kind != ProjectedScalarString || string(out1[0].Bytes) != tc.wantTenant {
+				t.Fatalf("projLeafOnly(%s) got=%+v (%q), want %q", tc.id, out1[0], string(out1[0].Bytes), tc.wantTenant)
+			}
+			if out2[1].Kind != ProjectedScalarString || string(out2[1].Bytes) != tc.wantTenant {
+				t.Fatalf("projWithParent(%s) org.id got=%+v (%q), want %q", tc.id, out2[1], string(out2[1].Bytes), tc.wantTenant)
+			}
+		}
+	}
+
+	// Int64 ReadFilter: duplicate keys, floats, exponents, nulls, strings, nested replacement.
+	colInt := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name:    "w2_dupkey_int64",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	intCases := []struct {
+		id      string
+		doc     string
+		wantVis bool
+	}{
+		{id: "int1", doc: `{"tenant_id":"t1","org_id":2,"org_id":1}`, wantVis: true},
+		{id: "int2", doc: `{"tenant_id":"t1","org_id":1,"org_id":2}`, wantVis: false},
+		{id: "int3", doc: `{"tenant_id":"t1","org_id":1,"org_id":1.5}`, wantVis: false},
+		{id: "int4", doc: `{"tenant_id":"t1","org_id":1,"org_id":1e0}`, wantVis: false},
+		{id: "int5", doc: `{"tenant_id":"t1","org_id":1,"org_id":null}`, wantVis: false},
+		{id: "int6", doc: `{"tenant_id":"t1","org_id":1,"org_id":"1"}`, wantVis: false},
+	}
+	for _, tc := range intCases {
+		if _, err := colInt.Insert([]byte(tc.id), []byte(tc.doc)); err != nil {
+			t.Fatalf("Insert(%s): %v", tc.id, err)
+		}
+	}
+	colInt.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ Principal) ([]RLSPredicate, bool) {
+			return []RLSPredicate{{Field: "org_id", Op: RLSPredicateEq, IsInt64: true, IntVal: 1}}, true
+		},
+	})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	for _, tc := range intCases {
+		_, err := colInt.GetContext(ctxT1, []byte(tc.id))
+		if tc.wantVis && err != nil {
+			t.Fatalf("int64 GetContext(%s) err=%v, want visible", tc.id, err)
+		}
+		if !tc.wantVis && !errors.Is(err, ErrNotFound) {
+			t.Fatalf("int64 GetContext(%s) err=%v, want ErrNotFound", tc.id, err)
+		}
+	}
+
+	// Columnar int64 ReadFilter parity (GetContext vs ScanProjectedColumnsParallel).
+	colIntCol := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_int64_col",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "org_id", Path: "org_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colIntCol.InsertBatch(
+		[][]byte{[]byte("c1"), []byte("c2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","org_id":2,"org_id":1,"amount":11}`),
+			[]byte(`{"tenant_id":"t1","org_id":1,"org_id":2,"amount":22}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(int64_col): %v", err)
+	}
+	if err := colIntCol.Flush(); err != nil {
+		t.Fatalf("Flush(int64_col): %v", err)
+	}
+	colIntCol.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ Principal) ([]RLSPredicate, bool) {
+			return []RLSPredicate{{Field: "org_id", Op: RLSPredicateEq, IsInt64: true, IntVal: 1}}, true
+		},
+	})
+	if _, err := colIntCol.GetContext(ctxT1, []byte("c1")); err != nil {
+		t.Fatalf("colIntCol GetContext(c1) err=%v, want visible", err)
+	}
+	if _, err := colIntCol.GetContext(ctxT1, []byte("c2")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("colIntCol GetContext(c2) err=%v, want ErrNotFound", err)
+	}
+	var cCount, cSum int64
+	if _, err := colIntCol.ScanProjectedColumnsParallel(ctxT1, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, b *ProjectedColumnBatch) error {
+		for r := 0; r < b.Rows; r++ {
+			if b.Visible != nil && !b.Visible[r] {
+				continue
+			}
+			cCount++
+			cSum += b.Columns[0].Int64s[r]
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("colIntCol ScanProjectedColumnsParallel: %v", err)
+	}
+	if cCount != 1 || cSum != 11 {
+		t.Fatalf("colIntCol ScanProjectedColumnsParallel got count=%d sum=%d, want 1/11", cCount, cSum)
+	}
+}
+
+func TestRowFieldProjector_FullJSONObjectScan_DuplicateReplacementShapes(t *testing.T) {
+	// Non-RLS collection: default opts must keep fast early-exit (fullJSONObjectScan == false),
+	// while explicit FullJSONObjectScan: true enables full-object last-key-wins + Clone preservation.
+	col := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name:    "w2_dupkey_proj_shapes",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+
+	fastProj, err := col.NewRowFieldProjector([]string{"tenant_id"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(default): %v", err)
+	}
+	defer func() { _ = fastProj.Close() }()
+	if fastProj.fullJSONObjectScan {
+		t.Fatalf("non-RLS default RowFieldProjector must keep fullJSONObjectScan=false")
+	}
+
+	// Shape (a): object->object replacement clearing unmentioned descendants (including 3-level nesting).
+	pA, err := col.NewRowFieldProjector([]string{"org.id", "org.name", "org.other", "a.b.c"}, RowFieldProjectorOptions{FullJSONObjectScan: true})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(shapeA): %v", err)
+	}
+	defer func() { _ = pA.Close() }()
+	pAClone, err := pA.Clone()
+	if err != nil {
+		t.Fatalf("pA.Clone: %v", err)
+	}
+	defer func() { _ = pAClone.Close() }()
+	if !pAClone.fullJSONObjectScan {
+		t.Fatalf("pA.Clone() lost fullJSONObjectScan")
+	}
+	outA := make([]ProjectedScalar, 4)
+	for name, p := range map[string]*RowFieldProjector{"orig": pA, "clone": pAClone} {
+		ok, err := p.Extract([]byte(`{"org":{"id":"t1","name":"old"},"a":{"b":{"c":"deep"}},"org":{"other":"y"},"a":{"other":1}}`), outA)
+		if err != nil || !ok {
+			t.Fatalf("shapeA(%s): ok=%v err=%v", name, ok, err)
+		}
+		if outA[0].Kind != ProjectedScalarMissing || outA[1].Kind != ProjectedScalarMissing ||
+			outA[2].Kind != ProjectedScalarString || string(outA[2].Bytes) != "y" ||
+			outA[3].Kind != ProjectedScalarMissing {
+			t.Fatalf("shapeA(%s) out=%+v, want [Missing, Missing, String(y), Missing]", name, outA)
+		}
+	}
+
+	// Shape (b): object->non-object when len(child.slotIndices) == 0.
+	pB, err := col.NewRowFieldProjector([]string{"org.id"}, RowFieldProjectorOptions{FullJSONObjectScan: true})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(shapeB): %v", err)
+	}
+	defer func() { _ = pB.Close() }()
+	outB := make([]ProjectedScalar, 1)
+	for _, doc := range []string{
+		`{"org":{"id":"t1"},"org":42}`,
+		`{"org":{"id":"t1"},"org":null}`,
+		`{"org":{"id":"t1"},"org":[1,2,3]}`,
+		`{"org":{"id":"t1"},"tail":1,"org":"scalar"}`,
+	} {
+		ok, err := pB.Extract([]byte(doc), outB)
+		if err != nil || !ok {
+			t.Fatalf("shapeB(%s): ok=%v err=%v", doc, ok, err)
+		}
+		if outB[0].Kind != ProjectedScalarMissing {
+			t.Fatalf("shapeB(%s) got=%+v, want Missing", doc, outB[0])
+		}
+	}
+
+	// Shape (c): object->scalar when len(child.slotIndices) > 0 && len(child.children) > 0.
+	pC, err := col.NewRowFieldProjector([]string{"org", "org.id"}, RowFieldProjectorOptions{FullJSONObjectScan: true})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(shapeC): %v", err)
+	}
+	defer func() { _ = pC.Close() }()
+	outC := make([]ProjectedScalar, 2)
+	ok, err := pC.Extract([]byte(`{"org":{"id":"t1"},"org":42}`), outC)
+	if err != nil || !ok {
+		t.Fatalf("shapeC(int): ok=%v err=%v", ok, err)
+	}
+	if outC[0].Kind != ProjectedScalarInt64 || outC[0].Int64 != 42 || outC[1].Kind != ProjectedScalarMissing {
+		t.Fatalf("shapeC(int) out=%+v, want [Int64(42), Missing]", outC)
+	}
+	ok, err = pC.Extract([]byte(`{"org":{"id":"t1"},"org":[1,2],"tail":true}`), outC)
+	if err != nil || !ok {
+		t.Fatalf("shapeC(array): ok=%v err=%v", ok, err)
+	}
+	if outC[0].Kind != ProjectedScalarOther || outC[1].Kind != ProjectedScalarMissing {
+		t.Fatalf("shapeC(array) out=%+v, want [Other, Missing]", outC)
+	}
+
+	// Verify all trailing-key needAdvance skip paths (leaf object, array scalar, trailing duplicate key).
+	pTrail, err := col.NewRowFieldProjector([]string{"leafObj", "arr", "tenant_id"}, RowFieldProjectorOptions{FullJSONObjectScan: true})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector(trail): %v", err)
+	}
+	defer func() { _ = pTrail.Close() }()
+	outT := make([]ProjectedScalar, 3)
+	ok, err = pTrail.Extract([]byte(`{"leafObj":{"x":1},"arr":[1,2,3],"tenant_id":"t1","extra":"ok","tenant_id":"t2"}`), outT)
+	if err != nil || !ok {
+		t.Fatalf("trail: ok=%v err=%v", ok, err)
+	}
+	if outT[0].Kind != ProjectedScalarOther || outT[1].Kind != ProjectedScalarOther ||
+		outT[2].Kind != ProjectedScalarString || string(outT[2].Bytes) != "t2" {
+		t.Fatalf("trail out=%+v, want [Other, Other, String(t2)]", outT)
+	}
+}
+
+func TestRLS_CoveringAndMetadataFormatGuards_FailClosedForSchemalessTemplateV1AndBSON(t *testing.T) {
+	// 1. Schemaless DocumentFormatTemplateV1 (RowSchema == nil) MUST fail closed on covering queries.
+	colTV1 := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_tv1_schemaless",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	})
+	tv1Doc := encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"tenant_id":"t1","v":1}`)
+	if _, err := colTV1.Insert([]byte("tv1"), tv1Doc); err != nil {
+		t.Fatalf("Insert(tv1): %v", err)
+	}
+	colTV1.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+
+	if _, err := colTV1.RunCoveringIndexQuery(ctxT1, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Prefix:    []any{"t1"},
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("schemaless template-v1 RunCoveringIndexQuery err=%v, want ErrRLSDenied", err)
+	}
+	cntTV1, err := colTV1.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("schemaless template-v1 CountDocuments: %v", err)
+	}
+	if cntTV1.Covering {
+		t.Fatalf("schemaless template-v1 CountDocuments must NOT use covering index: %+v", cntTV1)
+	}
+	if cntTV1.Count != 1 {
+		t.Fatalf("schemaless template-v1 CountDocuments count=%d, want 1", cntTV1.Count)
+	}
+
+	// 2. DocumentFormatBSON MUST keep first-key-wins semantics and fail closed on covering queries.
+	colBSON := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_bson",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatBSON,
+		},
+	})
+	dupBSON := w2DupKeyMustBSON(t, bson.D{
+		{Key: "tenant_id", Value: "t2"},
+		{Key: "tenant_id", Value: "t1"},
+		{Key: "v", Value: int32(1)},
+	})
+	if _, err := colBSON.Insert([]byte("b1"), dupBSON); err != nil {
+		t.Fatalf("Insert(bson): %v", err)
+	}
+	colBSON.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+
+	if _, err := colBSON.GetContext(ctxT2, []byte("b1")); err != nil {
+		t.Fatalf("BSON GetContext(t2 first-key-wins) err=%v, want visible", err)
+	}
+	if _, err := colBSON.GetContext(ctxT1, []byte("b1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BSON GetContext(t1) err=%v, want ErrNotFound", err)
+	}
+	if _, err := colBSON.RunCoveringIndexQuery(ctxT2, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Prefix:    []any{"t2"},
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("BSON RunCoveringIndexQuery err=%v, want ErrRLSDenied", err)
+	}
+	cntBSON, err := colBSON.CountDocuments(ctxT2, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("BSON CountDocuments(t2): %v", err)
+	}
+	if cntBSON.Covering || cntBSON.Count != 1 {
+		t.Fatalf("BSON CountDocuments(t2) got=%+v, want count=1 covering=false", cntBSON)
+	}
+
+	// 3. DocumentFormatBSON with ColumnStore RetainedPayloadFull MUST stay fail-closed on QueryColumnMetadataAggregates.
+	colBSONMeta := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_bson_meta",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatBSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colBSONMeta.Insert([]byte("bm1"), w2DupKeyMustBSON(t, bson.D{
+		{Key: "tenant_id", Value: "t1"},
+		{Key: "amount", Value: int64(10)},
+	})); err != nil {
+		t.Fatalf("Insert(bson meta): %v", err)
+	}
+	if err := colBSONMeta.Flush(); err != nil {
+		t.Fatalf("Flush(bson meta): %v", err)
+	}
+	colBSONMeta.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	if _, err := colBSONMeta.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("BSON full-payload QueryColumnMetadataAggregates err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+
+	// 4. DocumentFormatTemplateV1 with ColumnStore RetainedPayloadFull IS permitted on QueryColumnMetadataAggregates.
+	colTV1Meta := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_tv1_meta",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colTV1Meta.Insert([]byte("tm1"), encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"tenant_id":"t1","amount":77}`)); err != nil {
+		t.Fatalf("Insert(tv1 meta): %v", err)
+	}
+	if err := colTV1Meta.Flush(); err != nil {
+		t.Fatalf("Flush(tv1 meta): %v", err)
+	}
+	colTV1Meta.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	tv1MetaRes, err := colTV1Meta.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("template-v1 full-payload QueryColumnMetadataAggregates: %v", err)
+	}
+	if tv1MetaRes.Values[0].Int64 != 1 || tv1MetaRes.Values[1].Int64 != 77 {
+		t.Fatalf("template-v1 full-payload QueryColumnMetadataAggregates got cnt=%d sum=%d, want 1/77", tv1MetaRes.Values[0].Int64, tv1MetaRes.Values[1].Int64)
+	}
+}
+
+func TestRLS_MetadataAggregates_CollisionGuards_ReverseOrderTenantAndDuplicatePath(t *testing.T) {
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+
+	seedValid := func(t *testing.T, name string) *Collection {
+		t.Helper()
+		col := openColumnOnlyRLSTestCol(t, name, nil, []ColumnStoreColumn{
+			{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+			{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		})
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("r1"), []byte("r2")},
+			[][]byte{
+				[]byte(`{"tenant_id":"t1","amount":10}`),
+				[]byte(`{"tenant_id":"t2","amount":20}`),
+			},
+		); err != nil {
+			t.Fatalf("insert(%s): %v", name, err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("flush(%s): %v", name, err)
+		}
+		col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+		return col
+	}
+
+	// 1. Reverse-order aggregate collision: {Name:"amount", Path:"spoof_amount"} BEFORE {Name:"real_amount", Path:"amount"}.
+	colRev := seedValid(t, "w2_dupkey_meta_rev")
+	w2DupKeyOverwriteCachedCatalogColumns(t, colRev, []ColumnStoreColumn{
+		{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "amount", Path: "spoof_amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "real_amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	})
+	if _, err := colRev.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) || !strings.Contains(err.Error(), "ambiguous aggregate column") {
+		t.Fatalf("reverse-order aggregate collision err=%v, want ambiguous aggregate column ErrColumnQueryPlanUnsupported", err)
+	}
+
+	// 2. Tenant-column collision alone (even on COUNT(*), without colliding amount), in both declaration orders.
+	for _, tc := range []struct {
+		name string
+		cols []ColumnStoreColumn
+	}{
+		{
+			name: "real_before_spoof",
+			cols: []ColumnStoreColumn{
+				{Name: "real_tenant", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "tenant_id", Path: "spoof_tenant", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+			},
+		},
+		{
+			name: "spoof_before_real",
+			cols: []ColumnStoreColumn{
+				{Name: "tenant_id", Path: "spoof_tenant", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "real_tenant", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+			},
+		},
+	} {
+		t.Run("tenant_collision_"+tc.name, func(t *testing.T) {
+			colT := seedValid(t, "w2_dupkey_meta_tcol_"+tc.name)
+			w2DupKeyOverwriteCachedCatalogColumns(t, colT, tc.cols)
+			if _, err := colT.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+				{Op: ColumnMetadataAggCountStar},
+			}); !errors.Is(err, ErrColumnQueryPlanUnsupported) || !strings.Contains(err.Error(), "ambiguous RLS storage column") {
+				t.Fatalf("tenant-column collision (%s) err=%v, want ambiguous RLS storage column ErrColumnQueryPlanUnsupported", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Duplicate tenant Path (matchCount == 2) MUST be rejected.
+	colDupPath := seedValid(t, "w2_dupkey_meta_dup_path")
+	w2DupKeyOverwriteCachedCatalogColumns(t, colDupPath, []ColumnStoreColumn{
+		{Name: "tenant_a", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "tenant_b", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+	})
+	if _, err := colDupPath.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("duplicate tenant Path (matchCount==2) err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+}

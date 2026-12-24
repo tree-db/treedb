@@ -4285,18 +4285,48 @@ func evalMultiDMLJoin(
 			return nil, err
 		}
 	} else if fromRef.Subquery != nil {
-		subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
-		if sErr != nil {
-			return nil, sErr
-		}
-		subTbl = normalizeDerivedMemTable(subTbl, fromRef.Subquery)
-		if len(fromRef.ColumnAliases) > 0 {
-			subTbl, sErr = renameMemTableColumns(subTbl, fromRef.Alias, fromRef.ColumnAliases)
+		if sub := fromRef.Subquery; len(sub.Values) > 0 && len(sub.With) == 0 && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil && sub.setOp == nil && sub.recursive == nil && !sub.Distinct {
+			// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
+			subTbl, sErr := ec.evalValuesList(sub, nil)
 			if sErr != nil {
 				return nil, sErr
 			}
+			if len(fromRef.ColumnAliases) > 0 {
+				if len(fromRef.ColumnAliases) > len(subTbl.columns) {
+					return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, fromRef.Alias, len(subTbl.columns), len(fromRef.ColumnAliases))
+				}
+				copy(subTbl.columns, fromRef.ColumnAliases)
+			}
+			idx := make(map[string]int, len(subTbl.columns)*2)
+			for i, colName := range subTbl.columns {
+				if _, exists := idx[colName]; !exists {
+					idx[colName] = i
+				}
+				if fromRef.Alias != "" {
+					if _, exists := idx[fromRef.Alias+"."+colName]; !exists {
+						idx[fromRef.Alias+"."+colName] = i
+					}
+				}
+			}
+			subTbl.colIndex = idx
+			if fromRef.Alias != "" {
+				subTbl.rootAliases = map[string]bool{fromRef.Alias: true}
+			}
+			fromTbl = subTbl
+		} else {
+			subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
+			if sErr != nil {
+				return nil, sErr
+			}
+			subTbl = normalizeDerivedMemTable(subTbl, fromRef.Subquery)
+			if len(fromRef.ColumnAliases) > 0 {
+				subTbl, sErr = renameMemTableColumns(subTbl, fromRef.Alias, fromRef.ColumnAliases)
+				if sErr != nil {
+					return nil, sErr
+				}
+			}
+			fromTbl = subTbl.cloneWithAlias(fromRef.Alias, "")
 		}
-		fromTbl = subTbl.cloneWithAlias(fromRef.Alias, "")
 	} else {
 		fromTbl, err = ec.loadTableSource(fromRef.Name, fromAlias)
 		if err != nil {
@@ -4463,7 +4493,7 @@ func evalMultiDMLJoin(
 	}
 
 	var whereCE *compiledMemExpr
-	if where != nil {
+	if where != nil && !(usePKFast && pkPlan.exactWhereOnly) {
 		resolvedWhere, err := ec.resolveSubqueriesInExpr(where, curScope, joinedTbl)
 		if err != nil {
 			return nil, err
@@ -4489,7 +4519,17 @@ func evalMultiDMLJoin(
 			targetByID[k] = ti
 		}
 		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
-		scratch := make([]query.Value, nTarget+nFrom)
+		rowWidth := nTarget + nFrom
+		joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
+		var joinedSlab []query.Value
+		if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
+			joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
+		}
+		joinedSlabPos := 0
+		var scratch []query.Value
+		if whereCE != nil {
+			scratch = make([]query.Value, rowWidth)
+		}
 		for fi, fRow := range fromTbl.rows {
 			if fi&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -4508,29 +4548,39 @@ func evalMultiDMLJoin(
 			if !found {
 				continue
 			}
-			copy(scratch[:nTarget], targetTbl.rows[ti])
-			copy(scratch[nTarget:], fRow)
-			matched := true
 			if whereCE != nil {
-				var bErr error
-				matched, bErr = whereCE.evalBool(scratch)
+				copy(scratch[:nTarget], targetTbl.rows[ti])
+				copy(scratch[nTarget:], fRow)
+				matched, bErr := whereCE.evalBool(scratch)
 				if bErr != nil {
 					return nil, bErr
 				}
+				if !matched {
+					continue
+				}
 			}
-			if matched {
-				seenIDs[idKey] = struct{}{}
-				rowCopy := make([]query.Value, nTarget+nFrom)
+			seenIDs[idKey] = struct{}{}
+			var rowCopy []query.Value
+			if joinedSlab != nil && joinedSlabPos+rowWidth <= len(joinedSlab) {
+				rowCopy = joinedSlab[joinedSlabPos : joinedSlabPos+rowWidth : joinedSlabPos+rowWidth]
+				joinedSlabPos += rowWidth
+			} else {
+				rowCopy = make([]query.Value, rowWidth)
+			}
+			if whereCE != nil {
 				copy(rowCopy, scratch)
-				if err := budget.addValues(rowCopy); err != nil {
-					return nil, err
-				}
-				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
-					return nil, err
-				}
-				joinedTbl.rows = append(joinedTbl.rows, rowCopy)
-				matchedIDs = append(matchedIDs, append([]byte(nil), idBytes...))
+			} else {
+				copy(rowCopy[:nTarget], targetTbl.rows[ti])
+				copy(rowCopy[nTarget:], fRow)
 			}
+			if err := budget.addValues(rowCopy); err != nil {
+				return nil, err
+			}
+			if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
+				return nil, err
+			}
+			joinedTbl.rows = append(joinedTbl.rows, rowCopy)
+			matchedIDs = append(matchedIDs, idBytes)
 		}
 	} else if len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
 		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
@@ -4761,12 +4811,33 @@ func evalMultiUpdateOps(
 		compiledExprs[i] = ce
 	}
 
+	activeAssigns := 0
+	for i := range assignments {
+		if !skipAssign[i] {
+			activeAssigns++
+		}
+	}
+	var opsBudget *memBudget
+	if res.ec != nil {
+		opsBudget = res.ec.budget
+	}
+	var opsSlab []compiledUpdateOp
+	if opsBudget.canPreallocUpdateOpsSlab(len(res.joinedTbl.rows), activeAssigns) {
+		opsSlab = make([]compiledUpdateOp, len(res.joinedTbl.rows)*activeAssigns)
+	}
+	opsSlabPos := 0
 	allOps := make([][]compiledUpdateOp, 0, len(res.joinedTbl.rows))
 	for _, row := range res.joinedTbl.rows {
 		if err := res.ec.ctx.Err(); err != nil {
 			return nil, err
 		}
-		rowOps := make([]compiledUpdateOp, 0, len(assignments))
+		var rowOps []compiledUpdateOp
+		if opsSlab != nil && opsSlabPos+activeAssigns <= len(opsSlab) {
+			rowOps = opsSlab[opsSlabPos : opsSlabPos : opsSlabPos+activeAssigns]
+			opsSlabPos += activeAssigns
+		} else {
+			rowOps = make([]compiledUpdateOp, 0, activeAssigns)
+		}
 		for i, a := range assignments {
 			if skipAssign[i] {
 				continue
@@ -5243,7 +5314,11 @@ func tryCompileMultiUpdateIntDeltaOps(
 	}
 	rowCols := make([]*collections.RowColumnDef, len(assignments))
 	deltaExprs := make([]*compiledMemExpr, len(assignments))
+	rhsColIdx := make([]int, len(assignments))
 	isSub := make([]bool, len(assignments))
+	for i := range rhsColIdx {
+		rhsColIdx[i] = -1
+	}
 	seen := make(map[string]struct{}, len(assignments))
 
 	for i, a := range assignments {
@@ -5273,6 +5348,15 @@ func tryCompileMultiUpdateIntDeltaOps(
 		if !ok || leftIdx < 0 || leftIdx >= joinRes.nTarget || joinRes.joinedTbl.columns[leftIdx] != a.Column {
 			return nil, false, nil
 		}
+		if rhsID, ok := bin.Right.(*IdentExpr); ok && rhsID != nil && (len(rhsID.Parts) == 1 || len(rhsID.Parts) == 2) {
+			if idx, found := joinRes.joinedTbl.colIndex[rhsID.Path()]; found && idx >= joinRes.nTarget {
+				scCopy := sc
+				rowCols[i] = &scCopy
+				rhsColIdx[i] = idx
+				isSub[i] = bin.Op == query.OpSub
+				continue
+			}
+		}
 		rhsPure := exprHasOnlyPureNodes(bin.Right, func(id *IdentExpr) bool {
 			if id == nil || (len(id.Parts) != 1 && len(id.Parts) != 2) {
 				return false
@@ -5293,16 +5377,45 @@ func tryCompileMultiUpdateIntDeltaOps(
 		isSub[i] = bin.Op == query.OpSub
 	}
 
-	allOps := make([][]compiledUpdateOp, 0, len(joinRes.joinedTbl.rows))
+	nAssign := len(assignments)
+	nRows := len(joinRes.joinedTbl.rows)
+	var opsBudget *memBudget
+	if joinRes.ec != nil {
+		opsBudget = joinRes.ec.budget
+	}
+	var opsSlab []compiledUpdateOp
+	if opsBudget.canPreallocUpdateOpsSlab(nRows, nAssign) {
+		opsSlab = make([]compiledUpdateOp, nRows*nAssign)
+	}
+	opsSlabPos := 0
+	allOps := make([][]compiledUpdateOp, 0, nRows)
 	for _, row := range joinRes.joinedTbl.rows {
 		if joinRes.ec != nil {
 			if err := joinRes.ec.ctx.Err(); err != nil {
 				return nil, false, err
 			}
 		}
-		rowOps := make([]compiledUpdateOp, 0, len(assignments))
+		var rowOps []compiledUpdateOp
+		if opsSlab != nil && opsSlabPos+nAssign <= len(opsSlab) {
+			rowOps = opsSlab[opsSlabPos : opsSlabPos : opsSlabPos+nAssign]
+			opsSlabPos += nAssign
+		} else {
+			rowOps = make([]compiledUpdateOp, 0, nAssign)
+		}
 		for i, a := range assignments {
-			dv, err := deltaExprs[i].eval(row)
+			var (
+				dv  query.Value
+				err error
+			)
+			if colIdx := rhsColIdx[i]; colIdx >= 0 {
+				if colIdx < len(row) {
+					dv = row[colIdx]
+				} else {
+					dv = query.NullValue()
+				}
+			} else {
+				dv, err = deltaExprs[i].eval(row)
+			}
 			if err != nil || dv.Kind != query.KindInt64 {
 				return nil, false, nil
 			}

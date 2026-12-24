@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -294,10 +295,12 @@ func extractMultiDMLPKJoinCol(
 			targetQuals[bare] = struct{}{}
 		}
 	}
-	targetColSet := make(map[string]struct{}, len(targetCols))
+	targetColSet := make(map[string]struct{}, len(targetCols)+2)
 	for _, c := range targetCols {
 		targetColSet[c] = struct{}{}
 	}
+	targetColSet["_id"] = struct{}{}
+	targetColSet["_doc"] = struct{}{}
 
 	resolveOperand := func(id *IdentExpr) (isTargetPK bool, fromIdx int, ok bool) {
 		if id == nil {
@@ -312,6 +315,11 @@ func extractMultiDMLPKJoinCol(
 				}
 				return false, -1, false
 			}
+			if strings.ContainsRune(qual, '.') || strings.ContainsRune(col, '.') {
+				// Quoted identifiers containing '.' (e.g. v."x.balance" against target
+				// alias "v.x") can collide with target-first entries in joinedTbl.colIndex.
+				return false, -1, false
+			}
 			idx, found := fromTbl.colIndex[qual+"."+col]
 			if found {
 				return false, idx, true
@@ -319,6 +327,11 @@ func extractMultiDMLPKJoinCol(
 			return false, -1, false
 		case 1:
 			col := id.Parts[0]
+			if strings.ContainsRune(col, '.') {
+				// Quoted unqualified identifiers containing '.' (e.g. "t.balance")
+				// can collide with qualified target entries in joinedTbl.colIndex.
+				return false, -1, false
+			}
 			if _, isTargetCol := targetColSet[col]; isTargetCol {
 				if col == pkColName {
 					return true, -1, true
@@ -368,14 +381,36 @@ func extractMultiDMLPKJoinCol(
 		}
 		return -1, false
 	}
-	return walk(where)
+	fromIdx, ok := walk(where)
+	return fromIdx, ok
+}
+
+// isStandalonePKJoinWhere reports whether where is strictly a single equality
+// binary expression (no AND/OR residual terms) linking target.pk = from.col.
+func isStandalonePKJoinWhere(where Expr) bool {
+	bin, ok := where.(*BinaryExpr)
+	return ok && bin != nil && bin.Op == query.OpEq
+}
+
+func pkJoinValueExactType(pkCol collections.RowColumnDef, v query.Value) bool {
+	switch pkCol.Type {
+	case collections.RowColInt64:
+		return v.Kind == query.KindInt64
+	case collections.RowColString:
+		return v.Kind == query.KindString && !isUUIDDeclaredType(pkCol.DeclaredType)
+	case collections.RowColBytes:
+		return v.Kind == query.KindBytes
+	default:
+		return false
+	}
 }
 
 type multiDMLPointLookupPlan struct {
-	targetTbl   *memTable
-	fromColIdx  int
-	pkCol       collections.RowColumnDef
-	idByFromRow [][]byte // encoded PK bytes for each fromTbl row, or nil if NULL/unencodable
+	targetTbl      *memTable
+	fromColIdx     int
+	pkCol          collections.RowColumnDef
+	idByFromRow    [][]byte // encoded PK bytes for each fromTbl row, or nil if NULL/unencodable
+	exactWhereOnly bool     // true iff where is strictly target.pk = from.col with exact non-coerced types
 }
 
 // tryLoadMultiDMLTargetByPK attempts to load only the target rows referenced by
@@ -453,13 +488,18 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	idByFromRow := make([][]byte, len(fromTbl.rows))
 	candIDs := make([][]byte, 0, len(fromTbl.rows))
 	seenCand := make(map[string]struct{}, len(fromTbl.rows))
+	exactWhereOnly := isStandalonePKJoinWhere(where)
 	for i, fRow := range fromTbl.rows {
 		if fromColIdx >= len(fRow) {
+			exactWhereOnly = false
 			continue
 		}
 		v := fRow[fromColIdx]
 		if v.Kind == query.KindNull || v.Kind == query.KindMissing {
 			continue
+		}
+		if exactWhereOnly && !pkJoinValueExactType(pkCol, v) {
+			exactWhereOnly = false
 		}
 		encoded, encOK := encodePKQueryValueForSeek(pkCol, v)
 		if !encOK {
@@ -489,10 +529,11 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	}
 	multiDMLPointFastPathHits.Add(1)
 	return &multiDMLPointLookupPlan{
-		targetTbl:   targetTbl,
-		fromColIdx:  fromColIdx,
-		pkCol:       pkCol,
-		idByFromRow: idByFromRow,
+		targetTbl:      targetTbl,
+		fromColIdx:     fromColIdx,
+		pkCol:          pkCol,
+		idByFromRow:    idByFromRow,
+		exactWhereOnly: exactWhereOnly,
 	}, true, nil
 }
 
@@ -611,6 +652,14 @@ func loadCollectionRowsByIDs(
 		defer func() { _ = readView.Close() }()
 	}
 	var rawBuf []byte
+	var docSlab []byte
+
+	nCols := len(cols)
+	var rowSlab []query.Value
+	if budget.canPreallocValuesSlab(len(ids), nCols) {
+		rowSlab = make([]query.Value, len(ids)*nCols)
+	}
+	rowSlabPos := 0
 
 	tbl.rows = make([][]query.Value, 0, len(ids))
 	for i, id := range ids {
@@ -624,8 +673,8 @@ func loadCollectionRowsByIDs(
 			found bool
 		)
 		if tx != nil {
-			raw, err = tx.Get(name, id)
-			found = raw != nil
+			rawBuf, found, err = tx.GetInto(name, id, rawBuf[:0])
+			raw = rawBuf
 		} else {
 			rawBuf, _, found, err = readView.GetIntoWithFormat(id, rawBuf[:0])
 			raw = rawBuf
@@ -647,7 +696,9 @@ func loadCollectionRowsByIDs(
 				rawJSON = stagedRaw
 				isStaged = true
 				if len(stagedRaw) > 0 {
-					docVal = query.BytesValue(append([]byte(nil), stagedRaw...))
+					start := len(docSlab)
+					docSlab = append(docSlab, stagedRaw...)
+					docVal = query.BytesValue(docSlab[start:len(docSlab):len(docSlab)])
 				} else {
 					docVal = query.NullValue()
 				}
@@ -662,7 +713,9 @@ func loadCollectionRowsByIDs(
 					rawJSON = raw
 				}
 				if len(rawJSON) > 0 {
-					docVal = query.BytesValue(append([]byte(nil), rawJSON...))
+					start := len(docSlab)
+					docSlab = append(docSlab, rawJSON...)
+					docVal = query.BytesValue(docSlab[start:len(docSlab):len(docSlab)])
 				} else {
 					docVal = query.NullValue()
 				}
@@ -679,7 +732,9 @@ func loadCollectionRowsByIDs(
 			}
 		} else {
 			if len(raw) > 0 {
-				docVal = query.BytesValue(append([]byte(nil), raw...))
+				start := len(docSlab)
+				docSlab = append(docSlab, raw...)
+				docVal = query.BytesValue(docSlab[start:len(docSlab):len(docSlab)])
 			} else {
 				docVal = query.NullValue()
 			}
@@ -709,7 +764,13 @@ func loadCollectionRowsByIDs(
 			}
 		}
 
-		row := make([]query.Value, len(cols))
+		var row []query.Value
+		if rowSlab != nil && rowSlabPos+nCols <= len(rowSlab) {
+			row = rowSlab[rowSlabPos : rowSlabPos+nCols : rowSlabPos+nCols]
+			rowSlabPos += nCols
+		} else {
+			row = make([]query.Value, nCols)
+		}
 		for ci, cn := range cols {
 			if cn == "_id" {
 				row[ci] = query.StringValue(string(id))

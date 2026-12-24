@@ -8,14 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
-	"weak"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -560,7 +557,7 @@ func TestW5Txn_UpdateFromIncludeDocAndBatchedEnumParity(t *testing.T) {
 	}
 }
 
-func TestW5Txn_ExecuteSelectInTx_SlabsAndArenaIsolation(t *testing.T) {
+func TestW5Txn_ExecuteSelectInTx_PKInForUpdateAndArenaIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -821,564 +818,40 @@ func TestW5Txn_ExecuteSelectInTx_SlabsAndArenaIsolation(t *testing.T) {
 		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("executeSelectInTx MaxMemoryBytes=512 err = %v, want ErrMemoryLimitExceeded", err)
 		}
-	})
-}
 
-func TestW5Txn_SelectSlabUnits(t *testing.T) {
-	t.Run("value_row_slab_bounds_and_isolation", func(t *testing.T) {
-		slab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
-		var unused int64
-		slack := int64(64 << 20)
-		// 1st row: standalone exact slice.
-		r0 := slab.allocRow(1024, &slack, &unused)
-		if len(r0) != 3 || cap(r0) != 3 {
-			t.Fatalf("row 0 len/cap = %d/%d, want 3/3", len(r0), cap(r0))
-		}
-		if slab.buf != nil || unused != 0 {
-			t.Fatalf("row 0 unexpectedly allocated chunk buf (unused=%d)", unused)
-		}
-		// Rows 2..1024: bounded chunked slices with 3-index cap == width.
-		rows := make([][]query.Value, 1024)
-		rows[0] = r0
-		rows[0][0] = query.Int64Value(0)
-		for i := 1; i < 1024; i++ {
-			r := slab.allocRow(1024-i, &slack, &unused)
-			if len(r) != 3 || cap(r) != 3 {
-				t.Fatalf("row %d len/cap = %d/%d, want 3/3", i, len(r), cap(r))
-			}
-			r[0] = query.Int64Value(int64(i))
-			r[1] = query.Int64Value(int64(i * 10))
-			r[2] = query.BoolValue(i%2 == 0)
-			rows[i] = r
-		}
-		if unused != 0 {
-			t.Fatalf("expected 0 unused bytes after filling exact 1024 rows, got %d", unused)
-		}
-		// Appending to row i must NOT clobber row i+1 (enforced by 3-index cap).
-		_ = append(rows[1], query.Int64Value(999999))
-		if rows[2][0].I64 != 2 {
-			t.Fatalf("append on row 1 clobbered row 2: got %d, want 2", rows[2][0].I64)
-		}
-		for i := 0; i < 1024; i++ {
-			if rows[i][0].I64 != int64(i) {
-				t.Fatalf("row %d corrupted: got %d", i, rows[i][0].I64)
-			}
-		}
-	})
-
-	t.Run("id_byte_slab_bounds_and_isolation", func(t *testing.T) {
-		slab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
-		var unused int64
-		slack := int64(64 << 20)
-		id0 := slab.copyOwned([]byte("id-0000"), 1024, &slack, &unused)
-		if string(id0) != "id-0000" || slab.buf != nil || unused != 0 {
-			t.Fatalf("first ID should use standalone copy, got %q buf=%v unused=%d", id0, slab.buf != nil, unused)
-		}
-		ids := make([][]byte, 1024)
-		ids[0] = id0
-		for i := 1; i < 1024; i++ {
-			src := []byte(fmt.Sprintf("id-%04d", i))
-			copied := slab.copyOwned(src, 1024-i, &slack, &unused)
-			if len(copied) != len(src) || cap(copied) != len(src) {
-				t.Fatalf("id %d len/cap = %d/%d, want %d/%d", i, len(copied), cap(copied), len(src), len(src))
-			}
-			src[0] = 'X' // mutate caller buffer
-			ids[i] = copied
-		}
-		_ = append(ids[1], 'Z')
-		if string(ids[2]) != "id-0002" {
-			t.Fatalf("append on id 1 clobbered id 2: got %q", ids[2])
-		}
-		for i := 0; i < 1024; i++ {
-			want := fmt.Sprintf("id-%04d", i)
-			if string(ids[i]) != want {
-				t.Fatalf("id %d = %q, want %q", i, ids[i], want)
-			}
-		}
-	})
-
-	t.Run("cleared_neighbor_slab_slots_allow_gc", func(t *testing.T) {
-		slab := txValueRowSlab{width: 2, nextChunkRows: txSelectMinValueChunkRows}
-		const n = 48
-		rows := make([][]query.Value, n)
-		weaks := make([]weak.Pointer[byte], n)
-		for i := 0; i < n; i++ {
-			r := slab.allocRow(n-i, nil, nil)
-			buf := make([]byte, 8192)
-			buf[0] = byte(i + 1)
-			r[0] = query.Int64Value(int64(i))
-			r[1] = query.BytesValue(buf)
-			weaks[i] = weak.Make(&buf[0])
-			rows[i] = r
-		}
-		// Keep only the last row (which lives inside a shared slab chunk with
-		// earlier rows) and clear every discarded row's projection slots.
-		surviving := rows[n-1]
-		for i := 0; i < n-1; i++ {
-			clear(rows[i])
-			rows[i] = nil
-		}
-		rows = nil
-		slab = txValueRowSlab{}
-
-		// Run GC cycles to collect cleared neighbor payloads while keeping the
-		// surviving row (and its backing slab array) strongly reachable.
-		for attempt := 0; attempt < 5; attempt++ {
-			runtime.GC()
-		}
-		collected := 0
-		for i := 0; i < n-1; i++ {
-			if weaks[i].Value() == nil {
-				collected++
-			}
-		}
-		if collected != n-1 {
-			t.Fatalf("expected all %d cleared neighbor payloads to be GC-reclaimed, got %d", n-1, collected)
-		}
-		if surviving[0].I64 != int64(n-1) || len(surviving[1].Bytes) != 8192 || surviving[1].Bytes[0] != byte(n) {
-			t.Fatalf("surviving row corrupted: id=%d len=%d b0=%d", surviving[0].I64, len(surviving[1].Bytes), surviving[1].Bytes[0])
-		}
-		runtime.KeepAlive(surviving)
-	})
-
-	t.Run("sparse_compaction_respects_memory_budget", func(t *testing.T) {
-		projSlab := txValueRowSlab{width: 2, nextChunkRows: txSelectMinValueChunkRows}
-		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
-		var unused int64
-		slack := int64(64 << 20)
-		var rows [32]query.Row
-		for i := 0; i < len(rows); i++ {
-			vals := projSlab.allocRow(len(rows)-i, &slack, &unused)
-			vals[0] = query.Int64Value(int64(i))
-			vals[1] = query.StringValue(fmt.Sprintf("v-%02d", i))
-			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, &slack, &unused)
-			rows[i] = query.Row{ID: id, Values: vals}
-		}
-		// Keep 2 sparse rows from different allocations (standalone row 0 + chunk row 31).
-		tightOut := []query.Row{rows[0], rows[31]}
-		origVal0 := &tightOut[0].Values[0]
-		origID0 := &tightOut[0].ID[0]
-		// Remaining headroom is 1 byte (smaller than both replacement buffers): must skip compaction cleanly.
-		compactSparseTxSelectRows(tightOut, &projSlab, &idSlab, 1000, 999)
-		if &tightOut[0].Values[0] != origVal0 || &tightOut[0].ID[0] != origID0 {
-			t.Fatalf("expected sparse compaction to be skipped when remaining memory budget is too small")
-		}
-		if tightOut[0].Values[0].I64 != 0 || tightOut[1].Values[0].I64 != 31 {
-			t.Fatalf("skipped compaction corrupted values: got (%d, %d)", tightOut[0].Values[0].I64, tightOut[1].Values[0].I64)
-		}
-
-		// With sufficient remaining memory budget, both Values and IDs compact cleanly.
-		compactSparseTxSelectRows(tightOut, &projSlab, &idSlab, 64<<20, 0)
-		valStep := uintptr(len(tightOut[0].Values)) * unsafe.Sizeof(query.Value{})
-		if uintptr(unsafe.Pointer(&tightOut[1].Values[0]))-uintptr(unsafe.Pointer(&tightOut[0].Values[0])) != valStep {
-			t.Fatalf("expected Values to compact contiguously when budget allows")
-		}
-		idStep := uintptr(len(tightOut[0].ID))
-		if uintptr(unsafe.Pointer(&tightOut[1].ID[0]))-uintptr(unsafe.Pointer(&tightOut[0].ID[0])) != idStep {
-			t.Fatalf("expected IDs to compact contiguously when budget allows")
-		}
-		if tightOut[0].Values[0].I64 != 0 || tightOut[0].Values[1].AsString() != "v-00" || string(tightOut[0].ID) != "k-00" ||
-			tightOut[1].Values[0].I64 != 31 || tightOut[1].Values[1].AsString() != "v-31" || string(tightOut[1].ID) != "k-31" {
-			t.Fatalf("compacted rows mismatch: %+v", tightOut)
-		}
-	})
-
-	t.Run("shared_unused_budget_zero_double_counting", func(t *testing.T) {
-		valSize := int64(unsafe.Sizeof(query.Value{}))
-		projSlab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
-		orderSlab := txValueRowSlab{width: 1, nextChunkRows: txSelectMinValueChunkRows}
-		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
-		const maxMem = int64(64 << 20)
-		var memUsed, unused int64
-		var standaloneBytes int64
-
-		for i := 0; i < 64; i++ {
-			id := []byte(fmt.Sprintf("key-%04d", i))
-			rowSlotBytes := int64(3+1)*valSize + int64(len(id))
-			alreadyReserved := projSlab.reservedForNextRow() + orderSlab.reservedForNextRow() + idSlab.reservedForNextID(len(id))
-			slack := maxMem - (memUsed + unused + rowSlotBytes - alreadyReserved)
-			vals := projSlab.allocRow(0, &slack, &unused)
-			ord := orderSlab.allocRow(0, &slack, &unused)
-			ownID := idSlab.copyOwned(id, 0, &slack, &unused)
-			if i == 0 {
-				standaloneBytes += int64(len(vals)+len(ord))*valSize + int64(len(ownID))
-			}
-			// Simulate row admission charging exactly the populated row slots + ID bytes.
-			memUsed += int64(len(vals)+len(ord))*valSize + int64(len(ownID))
-
-			wantTotal := standaloneBytes + (projSlab.allocatedVals+orderSlab.allocatedVals)*valSize + idSlab.allocatedBytes
-			if gotTotal := memUsed + unused; gotTotal != wantTotal {
-				t.Fatalf("row %d: memUsed(%d)+unused(%d)=%d, want exact backing total %d", i, memUsed, unused, gotTotal, wantTotal)
-			}
-			if slack < 0 {
-				t.Fatalf("row %d: slack went negative (%d)", i, slack)
-			}
-		}
-	})
-}
-
-func TestW5Txn_ExecuteSelectInTx_ThreeSlabsTightBudgetAccounting(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	db, conn, cleanup := openW5TxnTestDB(t)
-	defer cleanup()
-
-	if _, err := db.ExecContext(ctx, `CREATE TABLE tight_slab_t (id INT PRIMARY KEY, sort_key INT, payload TEXT) ENGINE = row`); err != nil {
-		t.Fatalf("CREATE TABLE: %v", err)
-	}
-	bigPayload := strings.Repeat("x", 5000)
-	if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO tight_slab_t (id, sort_key, payload) VALUES (1, 2, 'a'), (2, 1, '%s')`, bigPayload)); err != nil {
-		t.Fatalf("INSERT: %v", err)
-	}
-
-	col, err := conn.mgr.OpenCollection("tight_slab_t")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-	// General scan (remainingHint=0) with ORDER BY would grow projSlab (width=3),
-	// orderSlab (width=1), and idSlab on the 2nd matched row while the 2nd
-	// row's 5000-byte payload nearly exhausts MaxMemoryBytes=6000.
-	stmt, err := ParseUncached(`SELECT id, sort_key, payload FROM tight_slab_t WHERE id > 0 ORDER BY sort_key`)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	sel := stmt.(*SelectStmt)
-
-	tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
-	if err != nil {
-		t.Fatalf("BeginTransaction: %v", err)
-	}
-	defer func() { _ = tx.Abort() }()
-
-	// Logical 2-row footprint is ~5785 bytes. At MaxMemoryBytes=6000, slabs
-	// size from post-row headroom (~215 bytes), falling back to exact
-	// standalone allocations instead of spuriously failing the query.
-	_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 6000})
-	if err != nil {
-		t.Fatalf("MaxMemoryBytes=6000 err = %v, want nil (slabs must fall back to exact allocation when slack does not fit)", err)
-	}
-	if len(res.Rows) != 2 || res.Rows[0].Values[0].I64 != 2 || res.Rows[1].Values[0].I64 != 1 {
-		t.Fatalf("unexpected rows: len=%d", len(res.Rows))
-	}
-	if got := res.Rows[0].Values[2].AsString(); got != bigPayload {
-		t.Fatalf("row 2 payload len = %d, want %d", len(got), len(bigPayload))
-	}
-
-	// Below the 2-row footprint (~5785 bytes), the query must still be rejected.
-	_, _, err = executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 5700})
-	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
-		t.Fatalf("MaxMemoryBytes=5700 err = %v, want ErrMemoryLimitExceeded", err)
-	}
-
-	// Session-evaluated RC locking LIMIT scan with refill: releasing the
-	// initial copied-record batch charge before refill lets the refill succeed
-	// within a budget that fits (staged rows + live refill batch) but would
-	// exceed MaxMemoryBytes if the unreachable initial batch stayed charged.
-	t.Run("session_eval_releases_batch_mem_before_refill", func(t *testing.T) {
-		if _, err := db.ExecContext(ctx, `CREATE TABLE sess_refill_t (id INT PRIMARY KEY, payload TEXT) ENGINE = row`); err != nil {
-			t.Fatalf("CREATE sess_refill_t: %v", err)
-		}
-		p5k := strings.Repeat("y", 5000)
-		if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO sess_refill_t (id, payload) VALUES (1, '%s'), (2, '%s')`, p5k, p5k)); err != nil {
-			t.Fatalf("INSERT sess_refill_t: %v", err)
-		}
-		refCol, err := conn.mgr.OpenCollection("sess_refill_t")
+		// Single-ID point lookup with ORDER BY validates ORDER BY without
+		// retaining/charging unused orderVals.
+		ptStmt, err := Parse(`SELECT id, balance FROM select_slab_t WHERE id = 1 ORDER BY name FOR UPDATE`)
 		if err != nil {
-			t.Fatalf("OpenCollection sess_refill_t: %v", err)
+			t.Fatalf("Parse single-ID ORDER BY: %v", err)
 		}
-
-		// Begin tx1 and force snapshot initialization so tx1 still sees row 1
-		// during its initial scan even after tx2 deletes row 1.
-		tx1, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+		_, ptRes, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, ptStmt.(*SelectStmt), nil, query.QueryOptions{MaxMemoryBytes: 512})
 		if err != nil {
-			t.Fatalf("BeginTransaction tx1: %v", err)
+			t.Fatalf("single-ID ORDER BY MaxMemoryBytes=512: %v", err)
 		}
-		defer func() { _ = tx1.Abort() }()
-		if _, _, err := tx1.GetInto("sess_refill_t", encodeInt64PKID(1), nil); err != nil {
-			t.Fatalf("tx1 warm snapshot GetInto: %v", err)
-		}
-
-		// Delete row 1 via a committed transaction so MVCC records the new
-		// version and tx1's RC FOR UPDATE LIMIT 1 refreshes, drops row 1, and
-		// refills row 2 via the sessionEval refill path.
-		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
-		if err != nil {
-			t.Fatalf("BeginTx tx2: %v", err)
-		}
-		if _, err := tx2.ExecContext(ctx, `DELETE FROM sess_refill_t WHERE id = 1`); err != nil {
-			_ = tx2.Rollback()
-			t.Fatalf("tx2 DELETE row 1: %v", err)
-		}
-		if err := tx2.Commit(); err != nil {
-			t.Fatalf("tx2 Commit: %v", err)
+		if len(ptRes.Rows) != 1 || ptRes.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("single-ID ORDER BY rows = %+v, want [id=1]", ptRes.Rows)
 		}
 
-		refStmt, err := ParseUncached(`SELECT id, to_regnamespace('public'), payload FROM sess_refill_t WHERE id > 0 LIMIT 1 FOR UPDATE`)
-		if err != nil {
-			t.Fatalf("Parse session refill: %v", err)
-		}
-		refSel := refStmt.(*SelectStmt)
-		if !selectNeedsSession(refSel) {
-			t.Fatalf("expected selectNeedsSession=true for to_regnamespace() query")
-		}
-
-		// Initial batch copies rows 1+2 (~10.3 KiB), stages row 1 (~5.4 KiB) -> peak ~15.7 KiB.
-		// After releasing initial batch, refill copies row 2 (~5.2 KiB) and stages row 2 (~5.4 KiB) -> peak ~16.0 KiB.
-		// Without releasing the initial batch, refill peak would be ~26.3 KiB (> 18 KiB).
-		_, refRes, err := executeSelectInTx(ctx, refCol, conn.mgr, tx1, nil, refSel, nil, query.QueryOptions{MaxMemoryBytes: 18 << 10})
-		if err != nil {
-			t.Fatalf("sessionEval refill under MaxMemoryBytes=18KiB failed: %v", err)
-		}
-		if len(refRes.Rows) != 1 || refRes.Rows[0].Values[0].I64 != 2 {
-			t.Fatalf("sessionEval refill rows = %+v, want [id=2]", refRes.Rows)
-		}
-		if got := refRes.Rows[0].Values[2].AsString(); got != p5k {
-			t.Fatalf("sessionEval refill payload len = %d, want %d", len(got), len(p5k))
-		}
-	})
-}
-
-func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	db, conn, cleanup := openW5TxnTestDB(t)
-	defer cleanup()
-
-	if _, err := db.ExecContext(ctx, `
-		CREATE TABLE big_slab_t (
-			id INT PRIMARY KEY,
-			sort_key INT,
-			grp INT,
-			big_text TEXT,
-			big_bytes BYTEA
-		) ENGINE = row
-	`); err != nil {
-		t.Fatalf("CREATE TABLE: %v", err)
-	}
-
-	// PK-IN evaluates keys in ascending encoded PK order:
-	//   id=1      -> standalone 1st row
-	//   id=2..17  -> 16-row slab chunk #1
-	//   id=18..80 -> 63-row slab chunk #2 (~7.75 MiB of 128 KiB neighbor payloads)
-	// Placing the tiny surviving row at id=48 (with sort_key=0) guarantees it
-	// shares slab chunk #2 with 62 large discarded neighbor rows.
-	const totalRows = 80
-	const tinyID = 48
-	const largeSize = 64 << 10 // 64 KiB string + 64 KiB bytes = 128 KiB per discarded row
-	bigStrPrefix := strings.Repeat("A", largeSize-16)
-	bigBytesHex := "\\x" + strings.Repeat("ab", largeSize)
-
-	for i := 1; i <= totalRows; i++ {
-		var txt, bhex string
-		sortKey := i
-		if i == tinyID {
-			txt = "tiny-row-48"
-			bhex = "\\x01020304"
-			sortKey = 0
-		} else {
-			txt = fmt.Sprintf("%s-%04d", bigStrPrefix, i)
-			bhex = bigBytesHex
-		}
-		grp := (i - 1) % 4
-		if _, err := db.ExecContext(ctx, fmt.Sprintf(
-			`INSERT INTO big_slab_t (id, sort_key, grp, big_text, big_bytes) VALUES (%d, %d, %d, '%s', '%s')`,
-			i, sortKey, grp, txt, bhex,
-		)); err != nil {
-			t.Fatalf("INSERT %d: %v", i, err)
-		}
-	}
-
-	col, err := conn.mgr.OpenCollection("big_slab_t")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-
-	var inList strings.Builder
-	for i := 1; i <= totalRows; i++ {
-		if i > 1 {
-			inList.WriteByte(',')
-		}
-		fmt.Fprintf(&inList, "%d", i)
-	}
-
-	measureRetained := func(t *testing.T, querySQL string, wantIDs []int64) {
-		t.Helper()
-		stmt, err := ParseUncached(querySQL)
-		if err != nil {
-			t.Fatalf("Parse %q: %v", querySQL, err)
-		}
-		sel := stmt.(*SelectStmt)
-
-		runtime.GC()
-		runtime.GC()
-		var before runtime.MemStats
-		runtime.ReadMemStats(&before)
-
-		tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
-		if err != nil {
-			t.Fatalf("BeginTransaction: %v", err)
-		}
-		defer func() { _ = tx.Abort() }()
-
-		_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{})
-		if err != nil {
-			t.Fatalf("executeSelectInTx %q: %v", querySQL, err)
-		}
-		if len(res.Rows) != len(wantIDs) {
-			t.Fatalf("rows = %d, want %d", len(res.Rows), len(wantIDs))
-		}
-		for i, wantID := range wantIDs {
-			if gotID := res.Rows[i].Values[0].I64; gotID != wantID {
-				t.Fatalf("row %d id = %d, want %d", i, gotID, wantID)
-			}
-			if wantID == tinyID {
-				if got := res.Rows[i].Values[1].AsString(); got != "tiny-row-48" {
-					t.Fatalf("row %d big_text = %q, want tiny-row-48", tinyID, got)
-				}
-				if !bytes.Equal(res.Rows[i].Values[2].Bytes, []byte{1, 2, 3, 4}) {
-					t.Fatalf("row %d big_bytes = %x, want 01020304", tinyID, res.Rows[i].Values[2].Bytes)
-				}
-			} else {
-				wantSuffix := fmt.Sprintf("-%04d", wantID)
-				if got := res.Rows[i].Values[1].AsString(); !strings.HasSuffix(got, wantSuffix) || len(got) != largeSize-16+len(wantSuffix) {
-					t.Fatalf("row %d big_text len=%d suffix mismatch", wantID, len(got))
-				}
-				if len(res.Rows[i].Values[2].Bytes) != largeSize {
-					t.Fatalf("row %d big_bytes len = %d, want %d", wantID, len(res.Rows[i].Values[2].Bytes), largeSize)
-				}
-			}
-		}
-
-		// Close tx before measuring so only res (and any pinned slab neighbors)
-		// remains live across GC.
+		// Release tx's FOR UPDATE row locks before starting rrTx on the same keys.
 		_ = tx.Abort()
-		runtime.GC()
-		runtime.GC()
-		var after runtime.MemStats
-		runtime.ReadMemStats(&after)
-		runtime.KeepAlive(res)
 
-		// The 62 discarded neighbors sharing chunk #2 with tinyID total ~7.75 MiB;
-		// with cleared slab slots, keeping tinyID alive must retain far less than
-		// 3 MiB above baseline.
-		if len(wantIDs) == 1 && wantIDs[0] == tinyID && after.HeapAlloc > before.HeapAlloc+(3<<20) {
-			t.Fatalf("query %q pinned excessive heap while holding 1 shared-slab small row: before=%d after=%d delta=%d",
-				querySQL, before.HeapAlloc, after.HeapAlloc, after.HeapAlloc-before.HeapAlloc)
-		}
-	}
-
-	t.Run("order_by_limit_1_unlocked", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1`, inList.String())
-		measureRetained(t, q, []int64{tinyID})
-	})
-
-	t.Run("order_by_offset_limit_unlocked", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2 OFFSET 3`, inList.String())
-		measureRetained(t, q, []int64{3, 4})
-	})
-
-	t.Run("order_by_limit_1_for_update_rc", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1 FOR UPDATE`, inList.String())
-		measureRetained(t, q, []int64{tinyID})
-	})
-
-	t.Run("order_by_offset_limit_for_update_rc", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2 OFFSET 3 FOR UPDATE`, inList.String())
-		measureRetained(t, q, []int64{3, 4})
-	})
-
-	t.Run("distinct_discards_duplicate_large_payloads", func(t *testing.T) {
-		tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		// Non-RC locking SELECT with ORDER BY ... LIMIT 1 bounds outRows capacity.
+		rrTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
 		if err != nil {
-			t.Fatalf("BeginTx: %v", err)
+			t.Fatalf("BeginTransaction RR: %v", err)
 		}
-		defer func() { _ = tx.Rollback() }()
-		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT grp, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY grp`, inList.String()))
+		defer func() { _ = rrTx.Abort() }()
+		limStmt, err := Parse(`SELECT id, balance, name FROM select_slab_t WHERE id IN (1,2,3,4,5,6,7,8,9,10) ORDER BY id LIMIT 1 FOR UPDATE`)
 		if err != nil {
-			t.Fatalf("DISTINCT query: %v", err)
+			t.Fatalf("Parse RR LIMIT 1: %v", err)
 		}
-		cnt := 0
-		for rows.Next() {
-			var grp int
-			var b []byte
-			if err := rows.Scan(&grp, &b); err != nil {
-				_ = rows.Close()
-				t.Fatalf("Scan: %v", err)
-			}
-			cnt++
-		}
-		_ = rows.Close()
-		// tinyID=48 has grp=3 with tiny big_bytes + other grp=3 rows have large big_bytes; grp=0,1,2 have 1 each => 5 distinct rows.
-		if cnt != 5 {
-			t.Fatalf("DISTINCT count = %d, want 5", cnt)
-		}
-	})
-
-	t.Run("sparse_multi_chunk_result_compacts_slabs", func(t *testing.T) {
-		// ORDER BY sort_key LIMIT 2 selects id=48 (chunk #2, sort_key=0) and
-		// id=1 (standalone, sort_key=1) out of 80 staged rows across 2 chunks.
-		// Sparse compaction must pack both rows' Values and IDs into single
-		// contiguous result-owned slices, releasing the multi-row slabs.
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2`, inList.String())
-		stmt, err := ParseUncached(q)
+		_, limRes, err := executeSelectInTx(ctx, col, conn.mgr, rrTx, nil, limStmt.(*SelectStmt), nil, query.QueryOptions{})
 		if err != nil {
-			t.Fatalf("Parse: %v", err)
+			t.Fatalf("executeSelectInTx RR LIMIT 1: %v", err)
 		}
-		tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
-		if err != nil {
-			t.Fatalf("BeginTransaction: %v", err)
-		}
-		defer func() { _ = tx.Abort() }()
-
-		_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, stmt.(*SelectStmt), nil, query.QueryOptions{})
-		if err != nil {
-			t.Fatalf("executeSelectInTx: %v", err)
-		}
-		if len(res.Rows) != 2 {
-			t.Fatalf("rows = %d, want 2", len(res.Rows))
-		}
-		if res.Rows[0].Values[0].I64 != tinyID || res.Rows[1].Values[0].I64 != 1 {
-			t.Fatalf("got ids (%d, %d), want (%d, 1)", res.Rows[0].Values[0].I64, res.Rows[1].Values[0].I64, tinyID)
-		}
-		// Rows originally came from different allocations (chunk #2 vs standalone);
-		// after sparse compaction they must sit contiguously in one compact slab.
-		valStep := uintptr(len(res.Rows[0].Values)) * unsafe.Sizeof(query.Value{})
-		p0 := uintptr(unsafe.Pointer(&res.Rows[0].Values[0]))
-		p1 := uintptr(unsafe.Pointer(&res.Rows[1].Values[0]))
-		if p1-p0 != valStep {
-			t.Fatalf("expected compacted Values slices to be contiguous (diff=%d, want %d)", p1-p0, valStep)
-		}
-		idStep := uintptr(len(res.Rows[0].ID))
-		id0 := uintptr(unsafe.Pointer(&res.Rows[0].ID[0]))
-		id1 := uintptr(unsafe.Pointer(&res.Rows[1].ID[0]))
-		if id1-id0 != idStep {
-			t.Fatalf("expected compacted ID slices to be contiguous (diff=%d, want %d)", id1-id0, idStep)
-		}
-	})
-
-	t.Run("non_rc_locking_bounds_out_rows_cap", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1 FOR UPDATE`, inList.String())
-		stmt, err := ParseUncached(q)
-		if err != nil {
-			t.Fatalf("Parse: %v", err)
-		}
-		tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
-		if err != nil {
-			t.Fatalf("BeginTransaction: %v", err)
-		}
-		defer func() { _ = tx.Abort() }()
-
-		_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, stmt.(*SelectStmt), nil, query.QueryOptions{})
-		if err != nil {
-			t.Fatalf("executeSelectInTx RR FOR UPDATE: %v", err)
-		}
-		if len(res.Rows) != 1 || cap(res.Rows) != 1 {
-			t.Fatalf("RR FOR UPDATE LIMIT 1 len/cap = %d/%d, want 1/1", len(res.Rows), cap(res.Rows))
-		}
-		if res.Rows[0].Values[0].I64 != tinyID || res.Rows[0].Values[1].AsString() != "tiny-row-48" {
-			t.Fatalf("unexpected row: id=%d text=%q", res.Rows[0].Values[0].I64, res.Rows[0].Values[1].AsString())
+		if len(limRes.Rows) != 1 || cap(limRes.Rows) != 1 || limRes.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("RR LIMIT 1 len/cap=%d/%d id=%v, want 1/1 id=1", len(limRes.Rows), cap(limRes.Rows), limRes.Rows)
 		}
 	})
 }

@@ -705,10 +705,6 @@ func prepareNativeDomainsParallel(
 // avoids OwnedMapBuilder allocations on small directories via SetSingle, and
 // guarantees exact refcount and COWExternalLease cleanup on every failure path.
 func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
-	return prepareNativeMultiPrimaryUpdatesWithBatch(base, changes, reportProjection, true)
-}
-
-func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection, allowBatch bool) (*nativeEngineVersion, error) {
 	count := len(changes)
 	allocator := base.allocator
 	if allocator == nil {
@@ -770,16 +766,37 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 		}
 	}
 
-	// Compute per-collection domain parameters and detect whether any target
-	// already has a live pending COWRoot.
+	// Prepare all count primary roots before taking the optional batch COW
+	// reservation so the batch reserve never starves root capacity:
+	// - Cold roots (old == nil || old.pending == nil) own a fresh private
+	//   generation not shared with base; publishing each immediately and
+	//   closing its writer sheds its Temporary staging bytes before the next
+	//   root or admission runs, while Release+Drain on error refunds 100% of
+	//   its HistoryBytes and TotalBytes.
+	// - Warm roots (old != nil && old.pending != nil) stage via PrepareInto
+	//   without charging HistoryBytes to the live shared generation until all
+	//   roots and structural/map admissions have succeeded; Cancel on any
+	//   error refunds 100% of staging bytes with zero HistoryBytes leak.
 	var (
 		rootIDs         [nativeMultiPrimaryFastMax]uint64
 		policies        [nativeMultiPrimaryFastMax]backenddb.OrderedRootStoragePolicy
 		interpretations [nativeMultiPrimaryFastMax]uint64
-		hasWarmRoot     bool
+		coldRoots       [nativeMultiPrimaryFastMax]*memtable.COWRoot
+		warmStaging     [nativeMultiPrimaryFastMax]memtable.COWRootPrepared
 	)
+	defer func() {
+		for i := 0; i < count; i++ {
+			warmStaging[i].Cancel()
+			if coldRoots[i] != nil {
+				retirement := coldRoots[i].Release()
+				coldRoots[i] = nil
+				retirement.Drain()
+			}
+		}
+	}()
 	for i := 0; i < count; i++ {
 		change := &changes[i]
+		c := change.collection
 		old := oldDomains[i]
 		rootID := uint64(0)
 		policy := change.primaryPolicy
@@ -788,9 +805,6 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 			rootID = old.baseRoot
 			policy = old.storagePolicy
 			interpretation = old.interpretation
-			if old.pending != nil {
-				hasWarmRoot = true
-			}
 		}
 		if err := validateNativeDomainPrepareArgs(old, "primary", rootID, interpretation, policy, allocator); err != nil {
 			return nil, err
@@ -798,50 +812,24 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 		rootIDs[i] = rootID
 		policies[i] = policy
 		interpretations[i] = interpretation
-	}
-
-	// Keep cold-root preparations unpublished (cancellable) until all roots and
-	// structural/map admissions have succeeded so no HistoryBytes are ever
-	// retained on failure. When all roots are cold, prepare them before the
-	// optional batch reservation so the reserve cannot starve cold root writers.
-	// When any root is warm (where PrepareAndPublish publishes immediately into
-	// the live shared generation), admit and build all structural objects and
-	// shrink unused batch reserve first so no structural or map refusal can
-	// leave unrefunded history on the live generation.
-	var (
-		coldWriters  [nativeMultiPrimaryFastMax]*memtable.COWWriter
-		coldPrepared [nativeMultiPrimaryFastMax]*memtable.COWPrepared
-	)
-	defer func() {
-		for i := 0; i < count; i++ {
-			if coldPrepared[i] != nil {
-				retirement := coldPrepared[i].Cancel()
-				coldPrepared[i] = nil
-				retirement.Drain()
+		var rerr error
+		if old != nil && old.pending != nil {
+			prepareOpts := memtable.COWPrepareOptions{
+				KnownBrandNewKeys: change.knownBrandNewKeys,
+				PrebuiltBulk:      change.prebuiltPrimary,
 			}
-			if coldWriters[i] != nil {
-				retirement := coldWriters[i].Close()
-				coldWriters[i] = nil
-				retirement.Drain()
-			}
+			rerr = old.pending.PrepareInto(&warmStaging[i], change.entries, prepareOpts, reportProjection)
+		} else {
+			coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 		}
-	}()
-	if !hasWarmRoot {
-		for i := 0; i < count; i++ {
-			change := &changes[i]
-			c := change.collection
-			w, prep, rerr := prepareNativeColdDomainRoot(change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
-			if rerr != nil {
-				if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
-					rerr = &nativeInsertProjectedRefusal{
-						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-						schema:   weak.Make(c.schema),
-					}
+		if rerr != nil {
+			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+				rerr = &nativeInsertProjectedRefusal{
+					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+					schema:   weak.Make(c.schema),
 				}
-				return nil, rerr
 			}
-			coldWriters[i] = w
-			coldPrepared[i] = prep
+			return nil, rerr
 		}
 	}
 
@@ -851,11 +839,11 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 	// so total items including newly inserted keys stay well below leaf max 63).
 	// When any map is empty or large enough to require an OwnedMapBuilder,
 	// skip the batch reservation and use unbatched per-allocation admission.
-	canBatch := allowBatch
+	canBatch := true
 	nLen := base.names.Len()
 	cLen := base.collections.Len()
 	pLen := 0
-	if canBatch && (nLen == 0 || nLen > nativeMultiPrimarySetSingleMax || cLen == 0 || cLen > nativeMultiPrimarySetSingleMax) {
+	if nLen == 0 || nLen > nativeMultiPrimarySetSingleMax || cLen == 0 || cLen > nativeMultiPrimarySetSingleMax {
 		canBatch = false
 	}
 	if canBatch && !sharePending {
@@ -955,7 +943,7 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 			}
 			// Upfront upper-bound batch reservation did not fit under a tight
 			// COW budget; fall through to the unbatched per-allocation path
-			// below, which releases intermediate map copies as it goes.
+			// below, reusing the already-prepared roots.
 		} else {
 			batch = &nativeMultiPrimaryBatchLease{
 				refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
@@ -1090,107 +1078,14 @@ func prepareNativeMultiPrimaryUpdatesWithBatch(base *nativeEngineVersion, change
 		}
 	}
 
-	// All structural and map admissions have now succeeded. Shrink unused batch
-	// reserve and temporary intermediate map copies immediately before touching
-	// any warm pending roots.
-	if batch != nil {
-		batch.finishPrepare()
-	}
-
-	if hasWarmRoot {
-		// Prepare any mixed cold roots first while still cancellable.
-		for i := 0; i < count; i++ {
-			old := oldDomains[i]
-			if old != nil && old.pending != nil {
-				continue
-			}
-			change := &changes[i]
-			c := change.collection
-			w, prep, rerr := prepareNativeColdDomainRoot(change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
-			if rerr != nil {
-				if batch != nil && errors.Is(rerr, memtable.ErrCOWCapacity) {
-					for j := 0; j < count; j++ {
-						if coldPrepared[j] != nil {
-							ret := coldPrepared[j].Cancel()
-							coldPrepared[j] = nil
-							ret.Drain()
-						}
-						if coldWriters[j] != nil {
-							ret := coldWriters[j].Close()
-							coldWriters[j] = nil
-							ret.Drain()
-						}
-					}
-					if ferr := finishPrivateNative(next.Release()); ferr != nil {
-						return nil, ferr
-					}
-					return prepareNativeMultiPrimaryUpdatesWithBatch(base, changes, reportProjection, false)
-				}
-				if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
-					rerr = &nativeInsertProjectedRefusal{
-						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-						schema:   weak.Make(c.schema),
-					}
-				}
-				return next, rerr
-			}
-			coldWriters[i] = w
-			coldPrepared[i] = prep
-		}
-		warmPublished := 0
-		for i := 0; i < count; i++ {
-			old := oldDomains[i]
-			if old == nil || old.pending == nil {
-				continue
-			}
-			change := &changes[i]
-			c := change.collection
-			prepareOpts := memtable.COWPrepareOptions{
-				KnownBrandNewKeys: change.knownBrandNewKeys,
-				PrebuiltBulk:      change.prebuiltPrimary,
-			}
-			root, rerr := old.pending.PrepareAndPublish(change.entries, prepareOpts, reportProjection)
-			if rerr != nil {
-				if warmPublished == 0 && batch != nil && errors.Is(rerr, memtable.ErrCOWCapacity) {
-					for j := 0; j < count; j++ {
-						if coldPrepared[j] != nil {
-							ret := coldPrepared[j].Cancel()
-							coldPrepared[j] = nil
-							ret.Drain()
-						}
-						if coldWriters[j] != nil {
-							ret := coldWriters[j].Close()
-							coldWriters[j] = nil
-							ret.Drain()
-						}
-					}
-					if ferr := finishPrivateNative(next.Release()); ferr != nil {
-						return nil, ferr
-					}
-					return prepareNativeMultiPrimaryUpdatesWithBatch(base, changes, reportProjection, false)
-				}
-				if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
-					rerr = &nativeInsertProjectedRefusal{
-						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-						schema:   weak.Make(c.schema),
-					}
-				}
-				return next, rerr
-			}
-			p.ownedDomains[i].pending = root
-			warmPublished++
-		}
-	}
-
-	// Publish all remaining cold roots (infallible once Prepare succeeded).
+	// Commit point: every primary root and every structural/map admission has
+	// succeeded. Transfer cold roots and infallibly publish staged warm roots.
 	for i := 0; i < count; i++ {
-		if coldPrepared[i] != nil {
-			root := coldPrepared[i].Publish()
-			coldPrepared[i] = nil
-			retirement := coldWriters[i].Close()
-			coldWriters[i] = nil
-			retirement.Drain()
-			p.ownedDomains[i].pending = root
+		if coldRoots[i] != nil {
+			p.ownedDomains[i].pending = coldRoots[i]
+			coldRoots[i] = nil
+		} else {
+			p.ownedDomains[i].pending = warmStaging[i].Publish()
 		}
 	}
 	return next, nil

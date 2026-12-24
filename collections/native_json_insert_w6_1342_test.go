@@ -1202,6 +1202,211 @@ func TestW6C5PrepareNativeMultiPrimaryWarmBaseFailedAdmissionZeroHistoryLeak(t *
 	}
 }
 
+func TestW6C5PrepareNativeMultiPrimaryColdRootsShedTemporarySequentially(t *testing.T) {
+	owner, _, cols, _ := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "ca", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "cb", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	colA, _ := base.names.Get("ca")
+	colB, _ := base.names.Get("cb")
+
+	// Build two cold-root mutation batches whose per-root staging charge
+	// (History + Temporary) is large enough (~50 KiB each) that sequential
+	// cold Publish (shedding Temporary + ReservedBytes before root #2) fits
+	// inside MaxInFlightBytes, whereas holding both cold COWPrepareds
+	// simultaneously would exceed MaxInFlightBytes.
+	const numRows = 256
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = 'a'
+	}
+	makeMuts := func(prefix string) []memtable.COWMutation {
+		muts := make([]memtable.COWMutation, numRows)
+		for i := 0; i < numRows; i++ {
+			muts[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%04d", prefix, i)),
+				Value: payload,
+				Flags: node.FlagInline,
+			}
+		}
+		return muts
+	}
+	mutsA := makeMuts("a")
+	mutsB := makeMuts("b")
+
+	// Measure one cold root's exact COWCharge via a probe COWBudget.
+	probeLimits := memtable.DefaultCOWLimits()
+	probeBudget, err := memtable.NewCOWBudget(probeLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := probeBudget.NewNativeCOWWriter(nativePendingSourceCharge())
+	if err != nil {
+		probeBudget.Close()
+		t.Fatal(err)
+	}
+	singleCharge, err := pw.Estimate(mutsA, memtable.COWPrepareOptions{})
+	pwRet := pw.Close()
+	pwRet.Drain()
+	probeBudget.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleTotal := singleCharge.Total()
+	if singleTotal < 32<<10 {
+		t.Fatalf("expected substantial single-root staging charge, got %+v", singleCharge)
+	}
+
+	// Set MaxInFlightBytes so 1 cold root + structural allocations fit cleanly,
+	// while 2 overlapping unpublished cold roots (2 * singleTotal) cannot fit.
+	tightLimits := memtable.DefaultCOWLimits()
+	tightLimits.MaxInFlightBytes = singleTotal + (16 << 10)
+	if tightLimits.MaxInFlightBytes >= 2*singleTotal {
+		t.Fatalf("test setup error: MaxInFlightBytes (%d) must be < 2*singleTotal (%d)",
+			tightLimits.MaxInFlightBytes, 2*singleTotal)
+	}
+	tightBudget, err := memtable.NewCOWBudget(tightLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		tightBudget.Close()
+		stats := tightBudget.Stats()
+		if stats.TotalBytes != 0 || stats.ExternalLeases != 0 || stats.Generations != 0 {
+			t.Errorf("tightBudget leaked: %+v", stats)
+		}
+	}()
+
+	tightBase := w6c5ShallowEngine(base, tightBudget)
+	before := tightBudget.Stats()
+	next, err := prepareNativeCollectionChanges(tightBase, []nativeJSONPrimaryChange{
+		{collection: colA, entries: mutsA},
+		{collection: colB, entries: mutsB},
+	}, nil, false)
+	if err != nil {
+		if next != nil {
+			_ = finishPrivateNative(next.Release())
+		}
+		t.Fatalf("sequential cold-root prepare under tight MaxInFlightBytes (%d, singleTotal=%d) failed: %v",
+			tightLimits.MaxInFlightBytes, singleTotal, err)
+	}
+	if err := finishPrivateNative(next.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "sequential cold-root tight MaxInFlightBytes", before, tightBudget.Stats())
+}
+
+func TestW6C5PrepareNativeMultiPrimaryWarmSecondRootFailureZeroHistoryLeak(t *testing.T) {
+	owner, _, cols, _ := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "w1", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "w2", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+	coldA, _ := coldBase.names.Get("w1")
+	coldB, _ := coldBase.names.Get("w2")
+
+	// Use an isolated COWBudget with tight MaxGenerationBytes so warm root #1
+	// stages cleanly while warm root #2 fails with ErrCOWCapacity.
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxGenerationBytes = 64 << 10
+	limits.MaxInFlightBytes = 128 << 10
+	limits.MaxTotalBytes = 512 << 10
+	limits.MaxRetiredBytes = 512 << 10
+	budget, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		budget.Close()
+		stats := budget.Stats()
+		if stats.TotalBytes != 0 || stats.HistoryBytes != 0 || stats.ExternalLeases != 0 || stats.Generations != 0 {
+			t.Errorf("isolated warm budget leaked: %+v", stats)
+		}
+	}()
+
+	seedDoc := w6c5MarshalDoc(t, "v", 2)
+	warmBase, err := prepareNativeCollectionChanges(w6c5ShallowEngine(coldBase, budget), []nativeJSONPrimaryChange{
+		{collection: coldA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+		{collection: coldB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare warmBase failed: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	warmA, _ := warmBase.names.Get("w1")
+	warmB, _ := warmBase.names.Get("w2")
+	domA, _ := warmA.domains.Get("primary")
+	domB, _ := warmB.domains.Get("primary")
+	if domA == nil || domA.pending == nil || domB == nil || domB.pending == nil {
+		t.Fatal("expected live warm pending COWRoots on warmBase")
+	}
+
+	smallUpd := w6c5MarshalDoc(t, "v", 9)
+	oversizedVal := make([]byte, 80<<10) // exceeds MaxGenerationBytes (64 KiB)
+	before := budget.Stats()
+	for attempt := 0; attempt < 5; attempt++ {
+		next, err := prepareNativeCollectionChanges(warmBase, []nativeJSONPrimaryChange{
+			{collection: warmA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: smallUpd, Flags: node.FlagInline}}},
+			{collection: warmB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: oversizedVal, Flags: node.FlagInline}}},
+		}, nil, false)
+		if !errors.Is(err, memtable.ErrCOWCapacity) {
+			if next != nil {
+				_ = finishPrivateNative(next.Release())
+			}
+			t.Fatalf("attempt=%d err=%v want ErrCOWCapacity", attempt, err)
+		}
+		if next != nil {
+			if ferr := finishPrivateNative(next.Release()); ferr != nil {
+				t.Fatalf("attempt=%d finishPrivateNative: %v", attempt, ferr)
+			}
+		}
+		after := budget.Stats()
+		if after.HistoryBytes != before.HistoryBytes ||
+			after.TotalBytes != before.TotalBytes ||
+			after.ReservedBytes != before.ReservedBytes ||
+			after.ExternalBytes != before.ExternalBytes ||
+			after.ExternalLeases != before.ExternalLeases {
+			t.Fatalf("attempt=%d warm root #2 failure leaked HistoryBytes/TotalBytes: before=%+v after=%+v",
+				attempt, before, after)
+		}
+	}
+}
+
 func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {
 	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
 		{Name: "acct", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},

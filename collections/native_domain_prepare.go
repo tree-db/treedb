@@ -41,30 +41,6 @@ func validateNativeDomainPrepareArgs(base *nativeDomainState, name string, baseR
 	return nil
 }
 
-func prepareNativeColdDomainRoot(entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWWriter, *memtable.COWPrepared, error) {
-	prepareOpts := memtable.COWPrepareOptions{
-		KnownBrandNewKeys: knownBrandNewKeys,
-		PrebuiltBulk:      prebuiltBulk,
-	}
-	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
-	if err != nil {
-		return nil, nil, err
-	}
-	var prepared *memtable.COWPrepared
-	if reportProjection {
-		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
-	} else {
-		prepared, err = writer.Prepare(entries, prepareOpts)
-	}
-	if err != nil {
-		retirement := writer.Close()
-		writer = nil
-		retirement.Drain()
-		return nil, nil, err
-	}
-	return writer, prepared, nil
-}
-
 func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, err
@@ -76,8 +52,20 @@ func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, int
 	if base != nil && base.pending != nil {
 		return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
 	}
-	writer, prepared, err := prepareNativeColdDomainRoot(entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
 	if err != nil {
+		return nil, err
+	}
+	var prepared *memtable.COWPrepared
+	if reportProjection {
+		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
+	} else {
+		prepared, err = writer.Prepare(entries, prepareOpts)
+	}
+	if err != nil {
+		retirement := writer.Close()
+		writer = nil
+		retirement.Drain()
 		return nil, err
 	}
 	root := prepared.Publish()

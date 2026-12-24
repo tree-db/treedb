@@ -229,6 +229,137 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 	return prepared.Publish(), nil
 }
 
+// COWRootPrepared holds a cancellable successor preparation staged from an
+// owned immutable COWRoot without charging generation history until Publish is
+// invoked. Callers must keep the struct at a fixed address after PrepareInto
+// and call either Publish or Cancel once; Cancel refunds all staging charges
+// (ReservedBytes, TotalBytes, and zero HistoryBytes added) and releases the
+// retained owner root.
+type COWRootPrepared struct {
+	owner    *COWRoot
+	writer   COWWriter
+	forked   *COWWriter
+	prep     COWPrepared
+	prepared *COWPrepared
+}
+
+// PrepareInto stages a cancellable successor root into dst without publishing
+// or charging generation history on the common non-ordered path. Callers must
+// finish dst via Publish or Cancel.
+func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts COWPrepareOptions, observeProjected bool) error {
+	if r == nil || dst == nil {
+		return ErrCOWClosed
+	}
+	if !r.RetainOwned() {
+		return ErrCOWClosed
+	}
+	if r.tree == nil {
+		retired := r.Release()
+		retired.Drain()
+		return ErrCOWClosed
+	}
+	if r.ordered != nil || opts.ResourceSlots != 0 {
+		w, err := ForkCOWWriter(r)
+		if err != nil {
+			retired := r.Release()
+			retired.Drain()
+			return err
+		}
+		var prep *COWPrepared
+		if observeProjected {
+			prep, err = w.PrepareNativeProjectedWithOptions(entries, opts)
+		} else {
+			prep, err = w.Prepare(entries, opts)
+		}
+		if err != nil {
+			wret := w.Close()
+			wret.Drain()
+			retired := r.Release()
+			retired.Drain()
+			return err
+		}
+		dst.owner = r
+		dst.forked = w
+		dst.prepared = prep
+		return nil
+	}
+	dst.owner = r
+	dst.writer = COWWriter{
+		private:       r.tree,
+		delta:         r.delta,
+		l1:            r.l1,
+		bulk:          r.bulk,
+		deltaAdded:    r.deltaAdded,
+		hasTombstones: r.hasTombstones,
+		generation:    r.generation,
+		maxEntries:    r.Len(),
+	}
+	if r.tree.Len() > 0 {
+		dst.writer.privateMaxKey, _, dst.writer.hasPrivateMax = r.tree.Max()
+	}
+	prepared, err := dst.writer.prepare(&dst.prep, entries, opts, observeProjected)
+	if err != nil {
+		dst.owner = nil
+		dst.writer = COWWriter{}
+		dst.prep = COWPrepared{}
+		retired := r.Release()
+		retired.Drain()
+		return err
+	}
+	dst.prepared = prepared
+	return nil
+}
+
+// Publish transfers a staged root preparation into an immutable COWRoot and
+// releases the retained owner reference. It is infallible once PrepareInto
+// succeeded.
+func (p *COWRootPrepared) Publish() *COWRoot {
+	if p == nil || p.prepared == nil {
+		panic("COW root preparation consumed")
+	}
+	root := p.prepared.Publish()
+	p.prepared = nil
+	p.prep = COWPrepared{}
+	if p.forked != nil {
+		ret := p.forked.Close()
+		p.forked = nil
+		ret.Drain()
+	}
+	p.writer = COWWriter{}
+	owner := p.owner
+	p.owner = nil
+	if owner != nil {
+		ret := owner.Release()
+		ret.Drain()
+	}
+	return root
+}
+
+// Cancel aborts a staged root preparation, refunding all staging charges and
+// releasing the retained owner reference. Cancel is safe to call on a zero or
+// already-consumed COWRootPrepared.
+func (p *COWRootPrepared) Cancel() {
+	if p == nil || p.prepared == nil {
+		return
+	}
+	ret := p.prepared.Cancel()
+	p.prepared = nil
+	p.prep = COWPrepared{}
+	ret.Drain()
+	if p.forked != nil {
+		wret := p.forked.Close()
+		p.forked = nil
+		wret.Drain()
+	}
+	p.writer = COWWriter{}
+	owner := p.owner
+	p.owner = nil
+	if owner != nil {
+		oret := owner.Release()
+		oret.Drain()
+	}
+}
+
 // NewCOWWriterWithMaintenanceConstruction admits only a fixed empty-source
 // constructor from the original coarse reserve. Subsequent Prepare calls still
 // use the producer budget, including payload, COW nodes, resources and scratch.

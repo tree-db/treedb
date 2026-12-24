@@ -152,6 +152,7 @@ func TestDecodeScratchPool_ReusesLargeBuffer(t *testing.T) {
 
 func TestFileDecodeScratch_RetainsParallelSmallBuffers(t *testing.T) {
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	first := make([]byte, 0, 32<<10)
 	second := make([]byte, 0, 64<<10)
 	f.releaseDecodeScratch(first)
@@ -171,6 +172,7 @@ func TestFileDecodeScratch_RetainsParallelSmallBuffers(t *testing.T) {
 
 func TestFileDecodeScratch_BoundsPerFileSmallSpares(t *testing.T) {
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	for i := 0; i < fileDecodeScratchSpareKeep+4; i++ {
 		f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	}
@@ -271,6 +273,7 @@ func TestFileDecodeScratch_ReusesLargeBuffer(t *testing.T) {
 	}
 
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	buf := f.takeDecodeScratch(minCap)
 	if cap(buf) < minCap {
 		t.Fatalf("cap(buf)=%d < minCap=%d", cap(buf), minCap)

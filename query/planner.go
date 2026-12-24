@@ -773,10 +773,11 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.extractIndexPredicates(meta)
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
-	// Preserve selective indexed scans (Route 7) for non-analytical lookups and full-key
-	// unique equality predicates, while routing analytical GROUP BY queries with
-	// typedcolumn coverage to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
-	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && !cp.hasUniqueEqualityIndexPred(meta))) && cp.tryPlanColumnarScan(meta) {
+	// Preserve selective indexed scans (Route 7) for non-analytical lookups, full-key
+	// unique equality predicates, and bounded MaxScanDocs budgets, while routing
+	// analytical GROUP BY queries with typedcolumn coverage to RouteColumnarScan
+	// ahead of non-unique RouteIndexedRowScan.
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasUniqueEqualityIndexPred(meta))) && cp.tryPlanColumnarScan(meta) {
 		if len(cp.indexPreds) > 0 {
 			cp.indexPreds = nil
 			cp.indexCombinator = collections.IndexedPredicateAnd

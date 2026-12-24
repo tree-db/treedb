@@ -281,7 +281,28 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("non-columnarized GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
 	}
 
-	// 8. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
+	// 8. Positive MaxScanDocs budget with selective index predicate -> MUST stay on RouteIndexedRowScan
+	// so a surviving columnar granule with more total rows (6) than MaxScanDocs (3) does not
+	// spuriously fail with ErrScanLimitExceeded when only 3 rows match tenant_id = 't1'.
+	planMaxScan, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{MaxScanDocs: 3})
+	if err != nil {
+		t.Fatalf("Compile(MaxScanDocs): %v", err)
+	}
+	if got := planMaxScan.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("MaxScanDocs GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+	resMaxScan, err := planMaxScan.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(MaxScanDocs=3): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "MaxScanDocs GROUP BY", resMaxScan.Rows, wantExplicit.Rows)
+
+	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	refCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 

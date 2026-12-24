@@ -350,12 +350,21 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 
 	contentionRetries := 0
 	durableHeld := false
+	prepareReserved := false
+	releasePrepareReservation := func() {
+		if prepareReserved {
+			db.publishPrepareMu.EndWriterReservation()
+			prepareReserved = false
+		}
+	}
+	defer releasePrepareReservation()
 	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; {
 		if err := ctx.Err(); err != nil {
 			if durableHeld {
 				db.durablePublishMu.Unlock()
 				durableHeld = false
 			}
+			releasePrepareReservation()
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
 				return nil, false, errors.Join(err, closeErr)
@@ -363,20 +372,38 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 			return nil, false, err
 		}
 		if durableHeld {
-			// We hold the FIFO durable turn: try non-blocking prepare admission
-			// so capture makes immediate progress without surrendering the turn.
-			if !db.publishPrepareMu.TryLock() {
+			// We hold the FIFO durable turn (and a writerWaiting reservation
+			// blocking fresh top-level RLock callers): try non-blocking prepare
+			// admission so capture makes immediate progress without surrendering
+			// the turn.
+			acquiredPrepare := false
+			if prepareReserved {
+				acquiredPrepare = db.publishPrepareMu.TryLockFromWriterReservation()
+				if acquiredPrepare {
+					prepareReserved = false
+				}
+			} else {
+				acquiredPrepare = db.publishPrepareMu.TryLock()
+			}
+			if !acquiredPrepare {
 				db.durablePublishMu.Unlock()
 				durableHeld = false
 				continue
 			}
 		} else {
-			if err := db.publishPrepareMu.LockContext(ctx); err != nil {
+			var lockErr error
+			if prepareReserved {
+				prepareReserved = false
+				lockErr = db.publishPrepareMu.LockContextFromWriterReservation(ctx)
+			} else {
+				lockErr = db.publishPrepareMu.LockContext(ctx)
+			}
+			if lockErr != nil {
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
-					return nil, false, errors.Join(err, closeErr)
+					return nil, false, errors.Join(lockErr, closeErr)
 				}
-				return nil, false, err
+				return nil, false, lockErr
 			}
 			// Acquire durablePublishMu non-blockingly while holding
 			// publishPrepareMu so capture and the caller's immediate ledger
@@ -386,16 +413,23 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 			if db.durablePublishMu.TryLock() {
 				durableHeld = true
 			} else {
-				db.publishPrepareMu.Unlock()
 				contentionRetries++
 				if contentionRetries > recoverableRootSetContentionAttempts {
+					db.publishPrepareMu.Unlock()
 					if closeErr := stable.Close(); closeErr != nil {
 						db.retainOriginalCleanupError(closeErr)
 						return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
 					}
 					return nil, false, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
 				}
+				// Atomically downgrade exclusive prepare ownership to a
+				// writerWaiting reservation while waiting on our FIFO durable
+				// turn so fresh top-level RLock callers cannot barge in while
+				// existing publishers drain via RLockNested.
+				db.publishPrepareMu.UnlockToWriterReservation()
+				prepareReserved = true
 				if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
+					releasePrepareReservation()
 					waitErr := ctx.Err()
 					if waitErr == nil {
 						waitErr = ErrRecoverableRootSetStale
@@ -429,19 +463,20 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 			db.durablePublishMu.Unlock()
 			durableHeld = false
 		}
-		db.publishPrepareMu.Unlock()
 		if errors.Is(err, errRecoverableRootSetPublishContended) {
 			contentionRetries++
 			if contentionRetries > recoverableRootSetContentionAttempts {
+				db.publishPrepareMu.Unlock()
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
 					return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
 				}
 				return nil, false, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
 			}
-			// Wait outside publishPrepareMu for our FIFO durable turn, then
-			// retain durablePublishMu into the next iteration to try capture.
+			db.publishPrepareMu.UnlockToWriterReservation()
+			prepareReserved = true
 			if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
+				releasePrepareReservation()
 				waitErr := ctx.Err()
 				if waitErr == nil {
 					waitErr = ErrRecoverableRootSetStale
@@ -455,6 +490,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 			durableHeld = true
 			continue
 		}
+		db.publishPrepareMu.Unlock()
 		attempt++
 		if waitCoordinator != nil && waitDurableSeq != 0 && attempt < recoverableRootSetCaptureAttempts {
 			if waitErr := waitCoordinator.WaitForInFlightDurableFrontier(ctx, waitDurableSeq); waitErr != nil {

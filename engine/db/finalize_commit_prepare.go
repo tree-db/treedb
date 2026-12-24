@@ -183,6 +183,113 @@ func (g *publishPrepareGate) Unlock() {
 	g.mu.Unlock()
 }
 
+// UnlockToWriterReservation atomically releases exclusive ownership while
+// keeping a pending writerWaiting claim so fresh top-level RLock callers cannot
+// barge in while GC waits for durablePublishMu, whereas existing publishers
+// calling RLockNested continue to drain freely without deadlock.
+func (g *publishPrepareGate) UnlockToWriterReservation() {
+	g.mu.Lock()
+	if !g.writerActive {
+		g.mu.Unlock()
+		panic("treedb: UnlockToWriterReservation of unlocked publishPrepareGate")
+	}
+	g.writerActive = false
+	g.writerWaiting++
+	if g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+// TryLockFromWriterReservation upgrades a held writerWaiting reservation into
+// exclusive ownership without blocking if no readers or writers are active.
+// On false, the reservation remains held.
+func (g *publishPrepareGate) TryLockFromWriterReservation() bool {
+	g.mu.Lock()
+	if g.writerActive || g.readers > 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return true
+}
+
+// LockContextFromWriterReservation upgrades a held writerWaiting reservation
+// into exclusive ownership, releasing the reservation on cancellation.
+func (g *publishPrepareGate) LockContextFromWriterReservation(ctx context.Context) error {
+	g.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive && g.cond != nil {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+	}
+	if !g.writerActive && g.readers == 0 {
+		g.writerWaiting--
+		g.writerActive = true
+		g.mu.Unlock()
+		return nil
+	}
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	var stopCancel func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			g.mu.Lock()
+			g.cond.Broadcast()
+			g.mu.Unlock()
+		})
+	}
+	if stopCancel != nil {
+		defer stopCancel()
+	}
+	for g.writerActive || g.readers > 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				g.writerWaiting--
+				if g.writerWaiting == 0 && !g.writerActive {
+					g.cond.Broadcast()
+				}
+				g.mu.Unlock()
+				return err
+			}
+		}
+		g.cond.Wait()
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return nil
+}
+
+// EndWriterReservation releases a pending writerWaiting reservation acquired
+// via UnlockToWriterReservation without acquiring exclusive ownership.
+func (g *publishPrepareGate) EndWriterReservation() {
+	g.mu.Lock()
+	g.writerWaiting--
+	if g.writerWaiting == 0 && !g.writerActive && g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
 type durablePublishWaiter struct {
 	ready               chan struct{}
 	done                bool

@@ -660,8 +660,9 @@ func TestValueLogGC_FinalRevalidateContentionRechecksPendingAppendPin(t *testing
 		database.durablePublishMu.Lock()
 		go func() {
 			defer close(pinInstalled)
-			// Acquire shared prepare admission once GC releases publishPrepareMu.
-			database.publishPrepareMu.RLock()
+			// Acquire nested prepare admission (matching a real publisher that
+			// already holds durablePublishMu) once GC downgrades publishPrepareMu.
+			database.publishPrepareMu.RLockNested()
 			database.pendingValueLogAppendMu.Lock()
 			if database.pendingValueLogAppendFileIDRefs == nil {
 				database.pendingValueLogAppendFileIDRefs = make(map[uint32]int)

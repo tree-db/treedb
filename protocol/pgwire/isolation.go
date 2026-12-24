@@ -138,6 +138,10 @@ func (c *connHandler) setCurrentOptions(opts *stdsql.TxOptions, tag string) erro
 }
 
 func (c *connHandler) handleIsolation(sql string) (bool, error) {
+	kw := firstKeywordUpper(sql)
+	if kw != "SET" && kw != "RESET" {
+		return false, nil
+	}
 	toks, err := tokenizeSQL(sql)
 	if err != nil || len(toks) < 2 {
 		return false, nil

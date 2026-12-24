@@ -689,7 +689,79 @@ const (
 	materializerPatchScratchMaxRetainSliceCap = 64
 )
 
-var noOpTemplateV1Admit = func(uint64) error { return nil }
+type materializerNativeTemplateResolver struct {
+	read *NativeJSONRead
+}
+
+func (r *materializerNativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if r == nil || r.read == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	return r.read.lookupTemplateV1(id)
+}
+
+func (r *materializerNativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if r == nil || r.read == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	nr := r.read
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	for _, tpl := range nr.templateCache {
+		if tpl.hash == hash {
+			return tpl, nil
+		}
+	}
+	lease, err := nr.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	return nr.templateResolver(admit).lookupTemplateV1ByHash(hash)
+}
+
+func (r *materializerNativeTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	if r == nil || r.read == nil {
+		return 0, errTemplateV1MissingResolver
+	}
+	nr := r.read
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	lease, err := nr.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return 0, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	return nr.templateResolver(admit).nextTemplateV1ID()
+}
 
 // StoredDocumentJSONMaterializer reuses any resources needed to materialize
 // stored collection documents as JSON.
@@ -699,7 +771,7 @@ type StoredDocumentJSONMaterializer struct {
 	documentFormat      DocumentFormat
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
-	cachedResolver      templateV1Resolver
+	nativeResolver      materializerNativeTemplateResolver
 	patchScratch        TemplateV1PatchScratch
 	patchDocBuf         []byte
 	hashDocBuf          []byte
@@ -726,7 +798,7 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.beginForegroundRead = nil
 	m.nativeRead = nil
 	m.templateResolver = nil
-	m.cachedResolver = nil
+	m.nativeResolver = materializerNativeTemplateResolver{}
 	m.patchScratch = TemplateV1PatchScratch{}
 	m.patchDocBuf = nil
 	m.hashDocBuf = nil
@@ -749,7 +821,7 @@ func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Re
 	tplResolver := m.templateResolver
 	m.mu.Unlock()
 	if nativeRead != nil {
-		return nativeRead.templateResolver(noOpTemplateV1Admit)
+		return &materializerNativeTemplateResolver{read: nativeRead}
 	}
 	return tplResolver
 }
@@ -758,15 +830,11 @@ func (m *StoredDocumentJSONMaterializer) activeTemplateV1ResolverLocked() templa
 	if m == nil {
 		return nil
 	}
-	if m.cachedResolver != nil {
-		return m.cachedResolver
-	}
 	if m.nativeRead != nil {
-		m.cachedResolver = m.nativeRead.templateResolver(noOpTemplateV1Admit)
-		return m.cachedResolver
+		m.nativeResolver.read = m.nativeRead
+		return &m.nativeResolver
 	}
-	m.cachedResolver = m.templateResolver
-	return m.cachedResolver
+	return m.templateResolver
 }
 
 func (m *StoredDocumentJSONMaterializer) lookupOrBuildTemplateRecord(id uint64, tpl *templateV1Template, allowIDCache bool) (templateV1Record, error) {
@@ -993,7 +1061,23 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 		return nil, false, fmt.Errorf("collections: PatchTemplateV1Document requires template-v1 format, got %q", m.documentFormat)
 	}
 	m.mu.Lock()
+	begin := m.beginForegroundRead
+	if begin == nil {
+		defer m.mu.Unlock()
+		return m.patchTemplateV1DocumentLocked(document, patches)
+	}
+	m.mu.Unlock()
+	endRead := begin()
+	defer endRead()
+	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.nativeRead == nil && m.templateResolver == nil {
+		return nil, false, errTemplateV1MissingResolver
+	}
+	return m.patchTemplateV1DocumentLocked(document, patches)
+}
+
+func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
 	resolver := m.activeTemplateV1ResolverLocked()
 	allowIDCache := true
 	storedDoc := document
@@ -1100,22 +1184,6 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 	if m == nil {
 		return nil, errCollectionNil
 	}
-	if m.documentFormat == DocumentFormatTemplateV1 &&
-		(hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic)) {
-		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
-		if err != nil {
-			return nil, err
-		}
-		return templateV1StoredDocumentJSON(prepared[0], nextResolver)
-	}
-	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
-		return m.nativeRead.templateJSON(document)
-	}
-	endForegroundRead := noCollectionForegroundReadEnd
-	if m.beginForegroundRead != nil {
-		endForegroundRead = m.beginForegroundRead()
-	}
-	defer endForegroundRead()
 	switch m.documentFormat {
 	case DocumentFormatJSON:
 		return bytes.Clone(document), nil
@@ -1126,8 +1194,33 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 		}
 		return bson.MarshalExtJSON(raw, true, false)
 	case DocumentFormatTemplateV1:
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			return templateV1StoredDocumentJSON(prepared[0], nextResolver)
+		}
 		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
 			return bytes.Clone(document), nil
+		}
+		m.mu.Lock()
+		if nr := m.nativeRead; nr != nil {
+			m.mu.Unlock()
+			return nr.templateJSON(document)
+		}
+		begin := m.beginForegroundRead
+		if begin == nil {
+			defer m.mu.Unlock()
+			return templateV1StoredDocumentJSON(document, m.templateResolver)
+		}
+		m.mu.Unlock()
+		endRead := begin()
+		defer endRead()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.templateResolver == nil {
+			return nil, errTemplateV1MissingResolver
 		}
 		return templateV1StoredDocumentJSON(document, m.templateResolver)
 	default:
@@ -1166,26 +1259,6 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 	if byteSlicesAlias(dst[len(dst):cap(dst)], document) {
 		dst = slices.Clone(dst)
 	}
-	if m.documentFormat == DocumentFormatTemplateV1 &&
-		(hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic)) {
-		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
-		if err != nil {
-			return nil, err
-		}
-		raw, err := templateV1StoredDocumentJSON(prepared[0], nextResolver)
-		if err != nil {
-			return nil, err
-		}
-		return append(dst, raw...), nil
-	}
-	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
-		return m.nativeRead.templateJSONAppend(dst, document)
-	}
-	endForegroundRead := noCollectionForegroundReadEnd
-	if m.beginForegroundRead != nil {
-		endForegroundRead = m.beginForegroundRead()
-	}
-	defer endForegroundRead()
 	switch m.documentFormat {
 	case DocumentFormatJSON:
 		return append(dst, document...), nil
@@ -1200,8 +1273,37 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 		}
 		return append(dst, ext...), nil
 	case DocumentFormatTemplateV1:
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := templateV1StoredDocumentJSON(prepared[0], nextResolver)
+			if err != nil {
+				return nil, err
+			}
+			return append(dst, raw...), nil
+		}
 		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
 			return append(dst, document...), nil
+		}
+		m.mu.Lock()
+		if nr := m.nativeRead; nr != nil {
+			m.mu.Unlock()
+			return nr.templateJSONAppend(dst, document)
+		}
+		begin := m.beginForegroundRead
+		if begin == nil {
+			defer m.mu.Unlock()
+			return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
+		}
+		m.mu.Unlock()
+		endRead := begin()
+		defer endRead()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.templateResolver == nil {
+			return nil, errTemplateV1MissingResolver
 		}
 		return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
 	default:

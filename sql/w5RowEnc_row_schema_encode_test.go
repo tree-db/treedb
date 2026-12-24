@@ -820,6 +820,128 @@ func TestEncodeRowSchemaValuesForTx_PostLoopSlabGrowthSingleBackingArray(t *test
 	}
 }
 
+func countContiguousSlabChunks(slices [][]byte) (chunks int, maxChunkBytes int) {
+	if len(slices) == 0 {
+		return 0, 0
+	}
+	chunks = 1
+	curBytes := len(slices[0])
+	for i := 0; i < len(slices)-1; i++ {
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(slices[i])), len(slices[i])) == unsafe.Pointer(unsafe.SliceData(slices[i+1])) {
+			curBytes += len(slices[i+1])
+		} else {
+			if curBytes > maxChunkBytes {
+				maxChunkBytes = curBytes
+			}
+			chunks++
+			curBytes = len(slices[i+1])
+		}
+	}
+	if curBytes > maxChunkBytes {
+		maxChunkBytes = curBytes
+	}
+	return chunks, maxChunkBytes
+}
+
+func TestEncodeRowSchemaValuesForTx_LargeBatchChunkedSlabs(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "body", Type: collections.RowColString},
+		},
+	}
+
+	// 1. Multi-MiB batch (160 x 20 KiB = ~3.2 MiB) must split into multiple
+	// bounded <= 1 MiB chunks instead of repeatedly growing one multi-MiB slab.
+	const n = 160
+	body20K := strings.Repeat("x", 20<<10)
+	rows := make([][]collections.RowValue, n)
+	for i := range rows {
+		rows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowString(body20K),
+		}
+	}
+
+	docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1 multi-MiB): %v", err)
+	}
+	docChunks, maxDocChunk := countContiguousSlabChunks(docs)
+	jsonChunks, maxJSONChunk := countContiguousSlabChunks(rawJSONs)
+	if docChunks < 3 || maxDocChunk > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("TemplateV1 doc chunking out of bounds: chunks=%d maxChunkBytes=%d (limit=%d)", docChunks, maxDocChunk, rowSchemaMaxSlabChunkBytes)
+	}
+	if jsonChunks < 3 || maxJSONChunk > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("TemplateV1 rawJSON chunking out of bounds: chunks=%d maxChunkBytes=%d (limit=%d)", jsonChunks, maxJSONChunk, rowSchemaMaxSlabChunkBytes)
+	}
+	for i := range rows {
+		if cap(docs[i]) != len(docs[i]) || cap(rawJSONs[i]) != len(rawJSONs[i]) {
+			t.Fatalf("row %d missing 3-index slice", i)
+		}
+		wantJSON := fmt.Sprintf(`{"body":"%s","id":%d}`, body20K, i)
+		if string(rawJSONs[i]) != wantJSON {
+			t.Fatalf("row %d JSON mismatch (len got=%d want=%d)", i, len(rawJSONs[i]), len(wantJSON))
+		}
+	}
+	// Verify zero aliasing across adjacent rows (including chunk boundaries).
+	for i := 0; i < n-1; i++ {
+		nextDocHead := append([]byte(nil), docs[i+1][:16]...)
+		nextJSONHead := append([]byte(nil), rawJSONs[i+1][:16]...)
+		_ = append(docs[i], 0xEE, 0xFF)
+		_ = append(rawJSONs[i], 'Z', 'Z')
+		if !bytes.Equal(docs[i+1][:16], nextDocHead) || !bytes.Equal(rawJSONs[i+1][:16], nextJSONHead) {
+			t.Fatalf("row %d append aliased row %d", i, i+1)
+		}
+	}
+
+	// Same check for JSON-only format.
+	jsonOnlyDocs, _, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON multi-MiB): %v", err)
+	}
+	jOnlyChunks, maxJOnlyChunk := countContiguousSlabChunks(jsonOnlyDocs)
+	if jOnlyChunks < 3 || maxJOnlyChunk > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("JSON-only chunking out of bounds: chunks=%d maxChunkBytes=%d (limit=%d)", jOnlyChunks, maxJOnlyChunk, rowSchemaMaxSlabChunkBytes)
+	}
+
+	// 2. Oversized single row (> 256 KiB) surrounded by normal rows must use
+	// its own dedicated backing array without forcing a shared-chunk copy.
+	oversized := strings.Repeat("y", 300<<10)
+	mixedRows := [][]collections.RowValue{
+		{collections.RowInt64(1), collections.RowString("small-before-1")},
+		{collections.RowInt64(2), collections.RowString("small-before-2")},
+		{collections.RowInt64(3), collections.RowString(oversized)},
+		{collections.RowInt64(4), collections.RowString("small-after-1")},
+		{collections.RowInt64(5), collections.RowString("small-after-2")},
+	}
+	mixedDocs, mixedRaw, err := encodeRowSchemaValuesForTx(schema, mixedRows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(mixed oversized): %v", err)
+	}
+	for i := range mixedRows {
+		if cap(mixedDocs[i]) != len(mixedDocs[i]) || cap(mixedRaw[i]) != len(mixedRaw[i]) {
+			t.Fatalf("mixed row %d missing 3-index slice", i)
+		}
+	}
+	// Rows 0..1 share chunk A, row 2 has its own dedicated buffer, rows 3..4 share chunk B.
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedDocs[1])), len(mixedDocs[1])) == unsafe.Pointer(unsafe.SliceData(mixedDocs[2])) {
+		t.Fatal("oversized row 2 unexpectedly shared backing array with preceding chunk")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedDocs[2])), len(mixedDocs[2])) == unsafe.Pointer(unsafe.SliceData(mixedDocs[3])) {
+		t.Fatal("oversized row 2 unexpectedly shared backing array with following chunk")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedRaw[1])), len(mixedRaw[1])) == unsafe.Pointer(unsafe.SliceData(mixedRaw[2])) {
+		t.Fatal("oversized row 2 rawJSON unexpectedly shared backing array with preceding chunk")
+	}
+	if unsafe.Add(unsafe.Pointer(unsafe.SliceData(mixedRaw[2])), len(mixedRaw[2])) == unsafe.Pointer(unsafe.SliceData(mixedRaw[3])) {
+		t.Fatal("oversized row 2 rawJSON unexpectedly shared backing array with following chunk")
+	}
+	if got := string(mixedRaw[2]); got != fmt.Sprintf(`{"body":"%s","id":3}`, oversized) {
+		t.Fatalf("oversized row 2 rawJSON mismatch (len=%d)", len(got))
+	}
+}
+
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
 	schema := &collections.RowSchema{
 		Columns: []collections.RowColumnDef{

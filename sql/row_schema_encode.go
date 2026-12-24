@@ -502,11 +502,33 @@ func jsonStringMayContainObject(raw string) bool {
 	return false
 }
 
+const (
+	rowSchemaJSONCellPreallocCap         = 4096
+	rowSchemaJSONTotalPreallocCap        = 256 << 10
+	rowSchemaJSONNestedRecPreallocBudget = 64 << 10
+	rowSchemaMaxSlabChunkBytes           = 1 << 20   // 1 MiB cap per slab chunk
+	rowSchemaOversizedRowThreshold       = 256 << 10 // dedicated buffer for single rows > 256 KiB
+)
+
+type rowSchemaBatchSlabEstimate struct {
+	jsonTotal       int
+	docTotal        int
+	fixedJSONPerRow int
+	fixedDocPerRow  int
+	hasVarCol       bool
+	hasOversized    bool
+}
+
 func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collections.RowValue, jsonKeyOverhead int, wantTemplateV1 bool) (int, int) {
+	est := computeRowSchemaBatchSlabEstimate(schema, rows, jsonKeyOverhead, wantTemplateV1)
+	return est.jsonTotal, est.docTotal
+}
+
+func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]collections.RowValue, jsonKeyOverhead int, wantTemplateV1 bool) rowSchemaBatchSlabEstimate {
 	cols := schema.Columns
 	numRows := len(rows)
 	if numRows == 0 {
-		return 0, 0
+		return rowSchemaBatchSlabEstimate{}
 	}
 	fixedJSONPerRow := jsonKeyOverhead + 1 // closing '}' (or "{}" when empty)
 	if len(cols) == 0 {
@@ -537,14 +559,14 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 		if wantTemplateV1 {
 			docEst = numRows * fixedDocPerRow
 		}
-		return jsonEst, docEst
+		return rowSchemaBatchSlabEstimate{
+			jsonTotal:       jsonEst,
+			docTotal:        docEst,
+			fixedJSONPerRow: fixedJSONPerRow,
+			fixedDocPerRow:  fixedDocPerRow,
+			hasOversized:    fixedJSONPerRow > rowSchemaOversizedRowThreshold || (wantTemplateV1 && fixedDocPerRow > rowSchemaOversizedRowThreshold),
+		}
 	}
-
-	const (
-		rowSchemaJSONCellPreallocCap         = 4096
-		rowSchemaJSONTotalPreallocCap        = 256 << 10
-		rowSchemaJSONNestedRecPreallocBudget = 64 << 10
-	)
 
 	jsonEst := numRows * fixedJSONPerRow
 	docEst := 0
@@ -553,32 +575,45 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 	}
 	jsonRawBudget := rowSchemaJSONTotalPreallocCap
 	jsonNestedRecBudget := rowSchemaJSONNestedRecPreallocBudget
+	hasOversized := false
 	for _, cells := range rows {
 		if len(cells) != len(cols) {
 			break
 		}
+		rowJSON := fixedJSONPerRow
+		rowDoc := fixedDocPerRow
 		for ci, col := range cols {
 			rv := cells[ci]
 			if rv.IsNull {
 				switch col.Type {
 				case collections.RowColString, collections.RowColBytes, collections.RowColJSON, collections.RowColFloat32Vector:
 					jsonEst += 4
+					rowJSON += 4
 					if wantTemplateV1 {
 						docEst++
+						rowDoc++
 					}
 				}
 				continue
 			}
 			switch col.Type {
 			case collections.RowColString:
-				jsonEst += len(rv.String) + 8
+				jAdd := len(rv.String) + 8
+				jsonEst += jAdd
+				rowJSON += jAdd
 				if wantTemplateV1 {
-					docEst += 5 + len(rv.String)
+					dAdd := 5 + len(rv.String)
+					docEst += dAdd
+					rowDoc += dAdd
 				}
 			case collections.RowColBytes:
-				jsonEst += base64.StdEncoding.EncodedLen(len(rv.Bytes)) + 2
+				jAdd := base64.StdEncoding.EncodedLen(len(rv.Bytes)) + 2
+				jsonEst += jAdd
+				rowJSON += jAdd
 				if wantTemplateV1 {
-					docEst += 5 + len(rv.Bytes)
+					dAdd := 5 + len(rv.Bytes)
+					docEst += dAdd
+					rowDoc += dAdd
 				}
 			case collections.RowColJSON:
 				// Cap raw-JSON preallocation contribution so whitespace-heavy
@@ -598,8 +633,9 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 				}
 				jsonRawBudget -= est
 				jsonEst += est + 4
+				rowJSON += est + 4
 				if wantTemplateV1 {
-					docEst += 1 + est
+					dAdd := 1 + est
 					if jsonNestedRecBudget >= 64 {
 						var mayObj bool
 						if raw != nil {
@@ -608,20 +644,115 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 							mayObj = jsonStringMayContainObject(rv.String)
 						}
 						if mayObj {
-							docEst += 64
+							dAdd += 64
 							jsonNestedRecBudget -= 64
 						}
 					}
+					docEst += dAdd
+					rowDoc += dAdd
 				}
 			case collections.RowColFloat32Vector:
-				jsonEst += 2 + len(rv.Float32Vector)*16
+				jAdd := 2 + len(rv.Float32Vector)*16
+				jsonEst += jAdd
+				rowJSON += jAdd
 				if wantTemplateV1 {
-					docEst += 5 + len(rv.Float32Vector)*9
+					dAdd := 5 + len(rv.Float32Vector)*9
+					docEst += dAdd
+					rowDoc += dAdd
 				}
 			}
 		}
+		if rowJSON > rowSchemaOversizedRowThreshold || (wantTemplateV1 && rowDoc > rowSchemaOversizedRowThreshold) {
+			hasOversized = true
+		}
 	}
-	return jsonEst, docEst
+	return rowSchemaBatchSlabEstimate{
+		jsonTotal:       jsonEst,
+		docTotal:        docEst,
+		fixedJSONPerRow: fixedJSONPerRow,
+		fixedDocPerRow:  fixedDocPerRow,
+		hasVarCol:       true,
+		hasOversized:    hasOversized,
+	}
+}
+
+func estimateSingleRowSlabBytes(cols []collections.RowColumnDef, cells []collections.RowValue, est rowSchemaBatchSlabEstimate, wantTemplateV1 bool) (int, int) {
+	if !est.hasVarCol || len(cells) != len(cols) {
+		if wantTemplateV1 {
+			return est.fixedJSONPerRow, est.fixedDocPerRow
+		}
+		return est.fixedJSONPerRow, 0
+	}
+	rowJSON := est.fixedJSONPerRow
+	rowDoc := 0
+	if wantTemplateV1 {
+		rowDoc = est.fixedDocPerRow
+	}
+	for ci, col := range cols {
+		rv := cells[ci]
+		if rv.IsNull {
+			switch col.Type {
+			case collections.RowColString, collections.RowColBytes, collections.RowColJSON, collections.RowColFloat32Vector:
+				rowJSON += 4
+				if wantTemplateV1 {
+					rowDoc++
+				}
+			}
+			continue
+		}
+		switch col.Type {
+		case collections.RowColString:
+			rowJSON += len(rv.String) + 8
+			if wantTemplateV1 {
+				rowDoc += 5 + len(rv.String)
+			}
+		case collections.RowColBytes:
+			rowJSON += base64.StdEncoding.EncodedLen(len(rv.Bytes)) + 2
+			if wantTemplateV1 {
+				rowDoc += 5 + len(rv.Bytes)
+			}
+		case collections.RowColJSON:
+			rawLen := len(rv.Bytes)
+			if rv.Bytes == nil && rv.String != "" {
+				rawLen = len(rv.String)
+			}
+			if rawLen > rowSchemaJSONCellPreallocCap {
+				rawLen = rowSchemaJSONCellPreallocCap
+			}
+			rowJSON += rawLen + 4
+			if wantTemplateV1 {
+				rowDoc += 1 + rawLen
+			}
+		case collections.RowColFloat32Vector:
+			rowJSON += 2 + len(rv.Float32Vector)*16
+			if wantTemplateV1 {
+				rowDoc += 5 + len(rv.Float32Vector)*9
+			}
+		}
+	}
+	return rowJSON, rowDoc
+}
+
+func flushRowSchemaSlabChunk(out [][]byte, slab []byte, ends []int, startRow, endRow int) {
+	if startRow >= endRow {
+		return
+	}
+	offset := 0
+	for ri := startRow; ri < endRow; ri++ {
+		end := ends[ri]
+		out[ri] = slab[offset:end:end]
+		offset = end
+	}
+}
+
+func nextSlabChunkCap(remainingEst int) int {
+	if remainingEst <= 0 {
+		return 4096
+	}
+	if remainingEst > rowSchemaMaxSlabChunkBytes {
+		return rowSchemaMaxSlabChunkBytes
+	}
+	return remainingEst
 }
 
 func encodeRowSchemaValuesBSON(schema *collections.RowSchema, rows [][]collections.RowValue) ([][]byte, [][]byte, error) {
@@ -720,12 +851,12 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		pStart = pEnd
 	}
 
-	jsonEst, docEst := estimateRowSchemaBatchSlabs(schema, rows, len(prefixBytes), wantTemplateV1)
-	jsonSlab := make([]byte, 0, jsonEst)
+	est := computeRowSchemaBatchSlabEstimate(schema, rows, len(prefixBytes), wantTemplateV1)
+	useChunked := est.hasOversized || est.jsonTotal > rowSchemaMaxSlabChunkBytes || (wantTemplateV1 && est.docTotal > rowSchemaMaxSlabChunkBytes)
 
 	// Record per-row end offsets during the encoding loop and construct
-	// 3-index-clipped slices after all appends finish so slab growth never
-	// retains earlier backing arrays.
+	// 3-index-clipped slices after each chunk finishes so slab growth never
+	// retains earlier backing arrays and huge batches never copy multi-MiB slabs.
 	if !wantTemplateV1 {
 		var endsBuf [64]int
 		var jsonEnds []int
@@ -734,19 +865,48 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		} else {
 			jsonEnds = make([]int, len(rows))
 		}
+		jsonRemaining := est.jsonTotal
+		jsonSlab := make([]byte, 0, nextSlabChunkCap(jsonRemaining))
+		jsonChunkStart := 0
 		var err error
 		for ri, cells := range rows {
+			if useChunked {
+				rowJSONEst, _ := estimateSingleRowSlabBytes(schema.Columns, cells, est, false)
+				jsonRemaining -= rowJSONEst
+				if rowJSONEst > rowSchemaOversizedRowThreshold {
+					flushRowSchemaSlabChunk(docs, jsonSlab, jsonEnds, jsonChunkStart, ri)
+					jsonSlab = nil
+					jsonChunkStart = ri + 1
+					rowBuf := make([]byte, 0, rowJSONEst)
+					rowBuf, err = appendRowSchemaJSONWithPrefixes(rowBuf, schema, sortedOrder, keyPrefixes, cells)
+					if err != nil {
+						return nil, nil, err
+					}
+					docs[ri] = rowBuf[:len(rowBuf):len(rowBuf)]
+					continue
+				}
+				if len(jsonSlab) > 0 && len(jsonSlab)+rowJSONEst > rowSchemaMaxSlabChunkBytes {
+					flushRowSchemaSlabChunk(docs, jsonSlab, jsonEnds, jsonChunkStart, ri)
+					jsonSlab = make([]byte, 0, nextSlabChunkCap(jsonRemaining+rowJSONEst))
+					jsonChunkStart = ri
+				} else if jsonSlab == nil {
+					jsonSlab = make([]byte, 0, nextSlabChunkCap(jsonRemaining+rowJSONEst))
+				}
+			} else if jsonSlab == nil {
+				jsonSlab = make([]byte, 0, nextSlabChunkCap(est.jsonTotal))
+			}
 			jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
 			if err != nil {
 				return nil, nil, err
 			}
 			jsonEnds[ri] = len(jsonSlab)
+			if len(jsonSlab) >= rowSchemaMaxSlabChunkBytes {
+				flushRowSchemaSlabChunk(docs, jsonSlab, jsonEnds, jsonChunkStart, ri+1)
+				jsonSlab = nil
+				jsonChunkStart = ri + 1
+			}
 		}
-		jStart := 0
-		for ri, jEnd := range jsonEnds {
-			docs[ri] = jsonSlab[jStart:jEnd:jEnd]
-			jStart = jEnd
-		}
+		flushRowSchemaSlabChunk(docs, jsonSlab, jsonEnds, jsonChunkStart, len(rows))
 		return docs, nil, nil
 	}
 
@@ -760,32 +920,85 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 	jsonEnds := ends[:len(rows)]
 	docEnds := ends[len(rows):]
 
-	docSlab := make([]byte, 0, docEst)
+	jsonRemaining := est.jsonTotal
+	docRemaining := est.docTotal
+	jsonSlab := make([]byte, 0, nextSlabChunkCap(jsonRemaining))
+	docSlab := make([]byte, 0, nextSlabChunkCap(docRemaining))
+	jsonChunkStart := 0
+	docChunkStart := 0
 	var enc collections.TemplateV1Encoder
 	var err error
 	for ri, cells := range rows {
-		jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
-		if err != nil {
-			return nil, nil, err
+		var rowJSONEst, rowDocEst int
+		if useChunked {
+			rowJSONEst, rowDocEst = estimateSingleRowSlabBytes(schema.Columns, cells, est, true)
+			jsonRemaining -= rowJSONEst
+			docRemaining -= rowDocEst
 		}
-		jsonEnds[ri] = len(jsonSlab)
 
-		docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
-		if err != nil {
-			return nil, nil, err
+		// Encode JSON side (rawJSONs[ri]).
+		if useChunked && rowJSONEst > rowSchemaOversizedRowThreshold {
+			flushRowSchemaSlabChunk(rawJSONs, jsonSlab, jsonEnds, jsonChunkStart, ri)
+			jsonSlab = nil
+			jsonChunkStart = ri + 1
+			rowBuf := make([]byte, 0, rowJSONEst)
+			rowBuf, err = appendRowSchemaJSONWithPrefixes(rowBuf, schema, sortedOrder, keyPrefixes, cells)
+			if err != nil {
+				return nil, nil, err
+			}
+			rawJSONs[ri] = rowBuf[:len(rowBuf):len(rowBuf)]
+		} else {
+			if useChunked && len(jsonSlab) > 0 && len(jsonSlab)+rowJSONEst > rowSchemaMaxSlabChunkBytes {
+				flushRowSchemaSlabChunk(rawJSONs, jsonSlab, jsonEnds, jsonChunkStart, ri)
+				jsonSlab = make([]byte, 0, nextSlabChunkCap(jsonRemaining+rowJSONEst))
+				jsonChunkStart = ri
+			} else if jsonSlab == nil {
+				jsonSlab = make([]byte, 0, nextSlabChunkCap(jsonRemaining+rowJSONEst))
+			}
+			jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+			if err != nil {
+				return nil, nil, err
+			}
+			jsonEnds[ri] = len(jsonSlab)
+			if len(jsonSlab) >= rowSchemaMaxSlabChunkBytes {
+				flushRowSchemaSlabChunk(rawJSONs, jsonSlab, jsonEnds, jsonChunkStart, ri+1)
+				jsonSlab = nil
+				jsonChunkStart = ri + 1
+			}
 		}
-		docEnds[ri] = len(docSlab)
-	}
-	jStart := 0
-	dStart := 0
-	for ri := range rows {
-		jEnd := jsonEnds[ri]
-		rawJSONs[ri] = jsonSlab[jStart:jEnd:jEnd]
-		jStart = jEnd
 
-		dEnd := docEnds[ri]
-		docs[ri] = docSlab[dStart:dEnd:dEnd]
-		dStart = dEnd
+		// Encode TemplateV1 side (docs[ri]).
+		if useChunked && rowDocEst > rowSchemaOversizedRowThreshold {
+			flushRowSchemaSlabChunk(docs, docSlab, docEnds, docChunkStart, ri)
+			docSlab = nil
+			docChunkStart = ri + 1
+			rowBuf := make([]byte, 0, rowDocEst)
+			rowBuf, err = enc.EncodeRowSchemaValuesSelfContainedInto(rowBuf, schema, cells)
+			if err != nil {
+				return nil, nil, err
+			}
+			docs[ri] = rowBuf[:len(rowBuf):len(rowBuf)]
+		} else {
+			if useChunked && len(docSlab) > 0 && len(docSlab)+rowDocEst > rowSchemaMaxSlabChunkBytes {
+				flushRowSchemaSlabChunk(docs, docSlab, docEnds, docChunkStart, ri)
+				docSlab = make([]byte, 0, nextSlabChunkCap(docRemaining+rowDocEst))
+				docChunkStart = ri
+			} else if docSlab == nil {
+				docSlab = make([]byte, 0, nextSlabChunkCap(docRemaining+rowDocEst))
+			}
+			docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
+			if err != nil {
+				return nil, nil, err
+			}
+			docEnds[ri] = len(docSlab)
+			if len(docSlab) >= rowSchemaMaxSlabChunkBytes {
+				flushRowSchemaSlabChunk(docs, docSlab, docEnds, docChunkStart, ri+1)
+				docSlab = nil
+				docChunkStart = ri + 1
+			}
+		}
 	}
+	flushRowSchemaSlabChunk(rawJSONs, jsonSlab, jsonEnds, jsonChunkStart, len(rows))
+	flushRowSchemaSlabChunk(docs, docSlab, docEnds, docChunkStart, len(rows))
 	return docs, rawJSONs, nil
 }

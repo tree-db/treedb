@@ -79,6 +79,7 @@ type NativeJSONTxn struct {
 	inlineDeps                 [8]txnhistory.Dependency
 	inlinePrefetchIDs          [256]byte
 	inlinePrefetchIDsUsed      int
+	depKeySlab                 []byte
 	updatePayloadBuf           []byte
 	batchMutations             []memtable.COWMutation
 	batchEffects               []txnhistory.Effect
@@ -385,25 +386,109 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 			return memtable.ErrCOWCapacity
 		}
 		capacity *= 2
+		if capacity == 0 {
+			capacity = 1
+		}
 		if uint64(capacity) > ^uint64(0)/size {
 			return memtable.ErrCOWCapacity
 		}
 		backing = memtable.COWAllocationCharge(uint64(capacity) * size)
 	}
-	key := memtable.COWAllocationCharge(uint64(len(id))) + memtable.COWAllocationCharge(uint64(len(end)))
-	if key > ^uint64(0)-backing || backing+key > ^uint64(0)-t.charge {
+	if uint64(len(id)) > ^uint64(0)-uint64(len(end)) {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + backing + key); err != nil {
-		return err
+	totalKeyBytes := uint64(len(id)) + uint64(len(end))
+	useInline := totalKeyBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalKeyBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
+	useSlab := !useInline && totalKeyBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
+	var keyCharge uint64
+	var newSlabCap uint64
+	if !useInline && !useSlab {
+		newSlabCap = totalKeyBytes
+		if newSlabCap < 1024 {
+			newSlabCap = 1024
+		}
+		keyCharge = memtable.COWAllocationCharge(newSlabCap)
 	}
-	t.charge += backing + key
+	if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
+		if newSlabCap > totalKeyBytes {
+			newSlabCap = totalKeyBytes
+			keyCharge = memtable.COWAllocationCharge(newSlabCap)
+		}
+		if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
+			return memtable.ErrCOWCapacity
+		}
+	}
+	if backing+keyCharge != 0 {
+		if err := t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+			if newSlabCap > totalKeyBytes && errors.Is(err, memtable.ErrCOWCapacity) {
+				newSlabCap = totalKeyBytes
+				keyCharge = memtable.COWAllocationCharge(newSlabCap)
+				if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
+					return memtable.ErrCOWCapacity
+				}
+				if err = t.lease.Resize(t.charge + backing + keyCharge); err != nil {
+					return err
+				}
+			} else {
+				return err
+			}
+		}
+		t.charge += backing + keyCharge
+	}
 	if len(t.dependencies) == cap(t.dependencies) {
 		next := make([]txnhistory.Dependency, len(t.dependencies), capacity)
 		copy(next, t.dependencies)
 		t.dependencies = next
 	}
-	t.dependencies = append(t.dependencies, txnhistory.Dependency{Namespace: namespace, Kind: kind, Key: bytes.Clone(id), End: bytes.Clone(end)})
+	var keyCopy, endCopy []byte
+	if totalKeyBytes > 0 {
+		if useInline {
+			if len(id) > 0 {
+				start := t.inlinePrefetchIDsUsed
+				endPos := start + len(id)
+				keyCopy = t.inlinePrefetchIDs[start:endPos:endPos]
+				copy(keyCopy, id)
+				t.inlinePrefetchIDsUsed = endPos
+			} else if id != nil {
+				keyCopy = []byte{}
+			}
+			if len(end) > 0 {
+				start := t.inlinePrefetchIDsUsed
+				endPos := start + len(end)
+				endCopy = t.inlinePrefetchIDs[start:endPos:endPos]
+				copy(endCopy, end)
+				t.inlinePrefetchIDsUsed = endPos
+			} else if end != nil {
+				endCopy = []byte{}
+			}
+		} else {
+			if !useSlab {
+				t.depKeySlab = make([]byte, 0, newSlabCap)
+			}
+			if len(id) > 0 {
+				start := len(t.depKeySlab)
+				t.depKeySlab = append(t.depKeySlab, id...)
+				keyCopy = t.depKeySlab[start:len(t.depKeySlab):len(t.depKeySlab)]
+			} else if id != nil {
+				keyCopy = []byte{}
+			}
+			if len(end) > 0 {
+				start := len(t.depKeySlab)
+				t.depKeySlab = append(t.depKeySlab, end...)
+				endCopy = t.depKeySlab[start:len(t.depKeySlab):len(t.depKeySlab)]
+			} else if end != nil {
+				endCopy = []byte{}
+			}
+		}
+	} else {
+		if id != nil {
+			keyCopy = []byte{}
+		}
+		if end != nil {
+			endCopy = []byte{}
+		}
+	}
+	t.dependencies = append(t.dependencies, txnhistory.Dependency{Namespace: namespace, Kind: kind, Key: keyCopy, End: endCopy})
 	return nil
 }
 
@@ -452,8 +537,9 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		backing = memtable.COWAllocationCharge(uint64(newCap) * depSize)
 	}
 	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
+	useSlabKeys := !useInlineKeys && totalIDBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
 	var keySlabCharge uint64
-	if !useInlineKeys {
+	if !useInlineKeys && !useSlabKeys {
 		keySlabCharge = memtable.COWAllocationCharge(totalIDBytes)
 	}
 	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
@@ -477,6 +563,11 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 			end := start + int(totalIDBytes)
 			keySlab = t.inlinePrefetchIDs[start:end:end]
 			t.inlinePrefetchIDsUsed = end
+		} else if useSlabKeys {
+			start := len(t.depKeySlab)
+			end := start + int(totalIDBytes)
+			keySlab = t.depKeySlab[start:end:end]
+			t.depKeySlab = t.depKeySlab[:end]
 		} else {
 			keySlab = make([]byte, totalIDBytes)
 		}
@@ -1506,6 +1597,8 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	clear(t.singleMember[:])
 	t.dependencies = nil
 	clear(t.inlineDeps[:])
+	t.inlinePrefetchIDsUsed = 0
+	t.depKeySlab = nil
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false

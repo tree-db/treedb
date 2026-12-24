@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -412,10 +413,11 @@ func (s *Server) serveConn(nc net.Conn) {
 		h.session["application_name"] = app
 	}
 	h.dbName = h.databaseName()
-	h.dbCtx = tdbsql.WithAdvisoryDisconnectCheck(
-		tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam),
+	h.rawBaseCtx = tdbsql.WithAdvisoryDisconnectCheck(
+		s.baseCtx,
 		func() bool { return connDisconnected(h.nc) },
 	)
+	_ = h.baseDatabaseCtx()
 
 	s.mu.Lock()
 	if s.closed {
@@ -668,7 +670,22 @@ type connHandler struct {
 	inImplicitBatch     bool
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
+	rawBaseCtx          context.Context
 	dbCtx               context.Context
+	dbBatchCtx          context.Context
+	dbCtxName           string
+
+	// Cached bound method-value session callbacks and composed query context to
+	// avoid per-statement closure and context.WithValue allocations on hot paths.
+	lookupSessionParamFn     func(string) (string, bool)
+	setSessionParamFn        func(name, value string, isLocal, reset bool) (string, error)
+	activeCtx                context.Context
+	activeCtxDB              string
+	activeCtxImplicit        bool
+	cachedQueryParent        context.Context
+	cachedQueryDB            string
+	cachedQueryImplicitBatch bool
+	cachedQueryCtx           context.Context
 
 	stmts          map[string]*preparedStmt
 	portals        map[string]*portal
@@ -702,28 +719,70 @@ func (c *connHandler) databaseName() string {
 	return "treedb"
 }
 
+func (c *connHandler) ensureSessionParamFns() {
+	if c.lookupSessionParamFn == nil {
+		c.lookupSessionParamFn = c.lookupSessionParam
+	}
+	if c.setSessionParamFn == nil {
+		c.setSessionParamFn = c.setSessionParam
+	}
+}
+
 func (c *connHandler) baseDatabaseCtx() context.Context {
-	if c != nil && c.dbCtx != nil {
+	if c == nil {
+		return tdbsql.WithDatabaseName(context.Background(), "treedb")
+	}
+	dbName := c.databaseName()
+	if c.dbCtx != nil && c.dbCtxName == dbName {
 		return c.dbCtx
 	}
-	var base context.Context
-	if c != nil && c.srv != nil && c.srv.baseCtx != nil {
-		base = c.srv.baseCtx
-	} else {
-		base = context.Background()
+	c.ensureSessionParamFns()
+	base := c.rawBaseCtx
+	if base == nil {
+		if c.srv != nil && c.srv.baseCtx != nil {
+			base = c.srv.baseCtx
+		} else {
+			base = context.Background()
+		}
 	}
-	return tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(base, c.databaseName()), c.lookupSessionParam)
+	ctx := tdbsql.WithDatabaseName(base, dbName)
+	ctx = tdbsql.WithSessionParamLookup(ctx, c.lookupSessionParamFn)
+	ctx = tdbsql.WithSessionParamSetter(ctx, c.setSessionParamFn)
+	c.dbCtx = ctx
+	c.dbCtxName = dbName
+	c.dbBatchCtx = tdbsql.WithImplicitBatch(ctx)
+	return ctx
 }
 
 func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(c.baseDatabaseCtx())
+	return c.beginActiveCtxForBatch(false)
+}
+
+func (c *connHandler) beginActiveCtxForBatch(implicitBatch bool) (context.Context, context.CancelFunc) {
+	base := c.baseDatabaseCtx()
+	if implicitBatch {
+		base = c.dbBatchCtx
+	}
+	ctx, cancel := context.WithCancel(base)
 	c.activeMu.Lock()
 	c.activeCancel = cancel
 	c.activeMu.Unlock()
+	c.activeCtx = ctx
+	c.activeCtxDB = c.dbCtxName
+	c.activeCtxImplicit = implicitBatch
 	return ctx, cancel
 }
 
 func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
+	if c.activeCtx != nil && c.cachedQueryParent == c.activeCtx {
+		c.cachedQueryParent = nil
+		c.cachedQueryCtx = nil
+		c.cachedQueryDB = ""
+		c.cachedQueryImplicitBatch = false
+	}
+	c.activeCtx = nil
+	c.activeCtxDB = ""
+	c.activeCtxImplicit = false
 	c.activeMu.Lock()
 	c.activeCancel = nil
 	c.activeMu.Unlock()
@@ -1134,13 +1193,13 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 		return c.wc.flush()
 	}
-	ctx, cancel := c.beginActiveCtx()
-	defer c.endActiveCtx(cancel)
 	prevBatch := c.inImplicitBatch
 	if c.tx == nil {
 		c.inImplicitBatch = true
 	}
 	defer func() { c.inImplicitBatch = prevBatch }()
+	ctx, cancel := c.beginActiveCtxForBatch(len(rest) == 0 && c.inImplicitBatch)
+	defer c.endActiveCtx(cancel)
 
 	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
 		return wireErr
@@ -1715,7 +1774,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		c.inImplicitBatch = true
 	}
 
-	ctx, cancel := c.beginActiveCtx()
+	ctx, cancel := c.beginActiveCtxForBatch(c.inImplicitBatch)
 	defer c.endActiveCtx(cancel)
 
 	switch ps.kind {
@@ -1832,10 +1891,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			p.materializeArgs()
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
 			// open across PortalSuspended -> Execute resume cycles.
-			rowCtx, rowCancel := context.WithCancel(c.baseDatabaseCtx())
+			rowBase := c.baseDatabaseCtx()
+			rowImplicit := c.inImplicitBatch
+			if rowImplicit {
+				rowBase = c.dbBatchCtx
+			}
+			rowCtx, rowCancel := context.WithCancel(rowBase)
 			c.activeMu.Lock()
 			c.activeCancel = rowCancel
 			c.activeMu.Unlock()
+			c.activeCtx = rowCtx
+			c.activeCtxDB = c.dbCtxName
+			c.activeCtxImplicit = rowImplicit
 			rows, err := c.queryPrepared(rowCtx, ps, p.args)
 			if startedImplicit && implicitStorageUnsupported(err) {
 				c.rollbackStorageAttempt()
@@ -3154,14 +3221,60 @@ func (c *connHandler) execSessionSQL(s string) error {
 	return err
 }
 
-func (c *connHandler) queryContext(ctx context.Context) context.Context {
-	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
-	ctx = tdbsql.WithSessionParamLookup(ctx, c.lookupSessionParam)
-	ctx = tdbsql.WithSessionParamSetter(ctx, c.setSessionParam)
-	if c.inImplicitBatch {
-		ctx = tdbsql.WithImplicitBatch(ctx)
+func isComparableContext(ctx context.Context) bool {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		return true
 	}
-	return ctx
+	t := reflect.TypeOf(ctx)
+	return t != nil && t.Kind() == reflect.Pointer
+}
+
+func (c *connHandler) queryContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbName := c.databaseName()
+	if c.activeCtx != nil && ctx == c.activeCtx && c.activeCtxDB == dbName && c.activeCtxImplicit == c.inImplicitBatch {
+		return ctx
+	}
+	if c.dbCtx != nil && c.dbCtxName == dbName {
+		if ctx == c.dbCtx {
+			if c.inImplicitBatch {
+				return c.dbBatchCtx
+			}
+			return c.dbCtx
+		}
+		if ctx == c.dbBatchCtx && c.inImplicitBatch {
+			return c.dbBatchCtx
+		}
+	}
+	if c.cachedQueryCtx != nil &&
+		c.cachedQueryDB == dbName &&
+		c.cachedQueryImplicitBatch == c.inImplicitBatch &&
+		ctx == c.cachedQueryParent {
+		return c.cachedQueryCtx
+	}
+
+	c.ensureSessionParamFns()
+	origCtx := ctx
+	var out context.Context
+	if c.activeCtx != nil && ctx == c.activeCtx && c.activeCtxDB == dbName && !c.activeCtxImplicit && c.inImplicitBatch {
+		out = tdbsql.WithImplicitBatch(ctx)
+	} else {
+		out = tdbsql.WithDatabaseName(ctx, dbName)
+		out = tdbsql.WithSessionParamLookup(out, c.lookupSessionParamFn)
+		out = tdbsql.WithSessionParamSetter(out, c.setSessionParamFn)
+		if c.inImplicitBatch {
+			out = tdbsql.WithImplicitBatch(out)
+		}
+	}
+	if isComparableContext(origCtx) {
+		c.cachedQueryParent = origCtx
+		c.cachedQueryDB = dbName
+		c.cachedQueryImplicitBatch = c.inImplicitBatch
+		c.cachedQueryCtx = out
+	}
+	return out
 }
 
 func canonicalPGSessionParamKey(key string) string {

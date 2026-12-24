@@ -209,7 +209,34 @@ type parser struct {
 	paramChunk []ParamExpr
 }
 
-const parserStandaloneNodeLimit = 4
+const (
+	parserStandaloneNodeLimit = 4
+	minSmallIntLiteral        = -1024
+	maxSmallIntLiteral        = 16383
+)
+
+var (
+	// smallIntLiterals caches immutable *LiteralExpr nodes for small signed
+	// integers so hot multi-row INSERT/VALUES/OLTP queries incur zero heap
+	// allocations for common integer literals. Entries MUST NEVER be mutated.
+	smallIntLiterals [maxSmallIntLiteral - minSmallIntLiteral + 1]LiteralExpr
+	nullLiteral      = LiteralExpr{Val: query.NullValue()}
+	trueLiteral      = LiteralExpr{Val: query.BoolValue(true)}
+	falseLiteral     = LiteralExpr{Val: query.BoolValue(false)}
+)
+
+func init() {
+	for i := range smallIntLiterals {
+		smallIntLiterals[i].Val = query.Int64Value(int64(minSmallIntLiteral + i))
+	}
+}
+
+func smallIntLiteral(n int64) *LiteralExpr {
+	if n >= minSmallIntLiteral && n <= maxSmallIntLiteral {
+		return &smallIntLiterals[n-minSmallIntLiteral]
+	}
+	return nil
+}
 
 func nextParserSlabChunkSize(curCap int) int {
 	switch {
@@ -224,7 +251,143 @@ func nextParserSlabChunkSize(curCap int) int {
 	}
 }
 
+func nextExprRowSlabChunkSize(curCap, minNeed int) int {
+	next := 1024
+	switch {
+	case curCap < 64:
+		next = 64
+	case curCap < 256:
+		next = 256
+	}
+	if next < minNeed {
+		next = minNeed
+	}
+	return next
+}
+
+type exprRowSlab struct {
+	chunk []Expr
+	used  int
+}
+
+func (p *parser) parseExprRowExact(colHint int, checkCurrentTS *bool) ([]Expr, error) {
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if colHint > 0 {
+		row := make([]Expr, 0, colHint)
+		for {
+			e, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+				*checkCurrentTS = true
+			}
+			row = append(row, e)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		if len(row) != cap(row) {
+			exact := make([]Expr, len(row))
+			copy(exact, row)
+			return exact, nil
+		}
+		return row[:len(row):len(row)], nil
+	}
+	var stackBuf [16]Expr
+	row := stackBuf[:0]
+	for {
+		e, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+			*checkCurrentTS = true
+		}
+		row = append(row, e)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	exact := make([]Expr, len(row))
+	copy(exact, row)
+	return exact, nil
+}
+
+func (p *parser) parseExprRowSlab(slab *exprRowSlab, expectedWidth int, checkCurrentTS *bool) ([]Expr, error) {
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if expectedWidth < 1 {
+		expectedWidth = 1
+	}
+	if len(slab.chunk)-slab.used < expectedWidth {
+		slab.chunk = make([]Expr, nextExprRowSlabChunkSize(len(slab.chunk), expectedWidth))
+		slab.used = 0
+	}
+	start := slab.used
+	avail := len(slab.chunk) - start
+	n := 0
+	var spill []Expr
+	for {
+		e, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+			*checkCurrentTS = true
+		}
+		if spill != nil {
+			spill = append(spill, e)
+		} else if n < avail {
+			slab.chunk[start+n] = e
+			n++
+		} else {
+			spill = make([]Expr, n, n+4)
+			copy(spill, slab.chunk[start:start+n])
+			clear(slab.chunk[start : start+n])
+			spill = append(spill, e)
+		}
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	if spill != nil {
+		return spill[:len(spill):len(spill)], nil
+	}
+	end := start + n
+	slab.used = end
+	return slab.chunk[start:end:end], nil
+}
+
 func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
+	switch v.Kind {
+	case query.KindInt64:
+		if lit := smallIntLiteral(v.I64); lit != nil {
+			return lit
+		}
+	case query.KindNull:
+		return &nullLiteral
+	case query.KindBool:
+		if v.Bool {
+			return &trueLiteral
+		}
+		return &falseLiteral
+	}
 	if p.litCount < parserStandaloneNodeLimit {
 		p.litCount++
 		return &LiteralExpr{Val: v}
@@ -1969,24 +2132,22 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	if _, err := p.expect(TokValues); err != nil {
 		return nil, err
 	}
+	var rowSlab exprRowSlab
 	for {
-		if _, err := p.expect(TokLParen); err != nil {
-			return nil, err
-		}
-		row := make([]Expr, 0, len(stmt.Columns))
-		for {
-			e, err := p.parseExpr()
-			if err != nil {
-				return nil, err
+		var (
+			row []Expr
+			err error
+		)
+		if len(stmt.Rows) == 0 {
+			row, err = p.parseExprRowExact(len(stmt.Columns), &stmt.hasCurrentTimestamp)
+		} else {
+			expectedWidth := len(stmt.Columns)
+			if expectedWidth == 0 {
+				expectedWidth = len(stmt.Rows[0])
 			}
-			stmt.hasCurrentTimestamp = stmt.hasCurrentTimestamp || isInsertCurrentTimestamp(e)
-			row = append(row, e)
-			if p.cur.Kind != TokComma {
-				break
-			}
-			p.advance()
+			row, err = p.parseExprRowSlab(&rowSlab, expectedWidth, &stmt.hasCurrentTimestamp)
 		}
-		if _, err := p.expect(TokRParen); err != nil {
+		if err != nil {
 			return nil, err
 		}
 		if len(stmt.Columns) > 0 && len(row) != len(stmt.Columns) {
@@ -2805,15 +2966,22 @@ func (p *parser) parseUnary() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Fold negative numeric literals directly in place on the freshly
-		// allocated LiteralExpr (preserving positional ORDER BY / GROUP BY
-		// ordinals such as -(-1) -> 1), while leaving -MinInt64 unfolded so
-		// downstream evaluation handles overflow without int64 wraparound.
+		// Fold negative numeric literals directly (preserving positional
+		// ORDER BY / GROUP BY ordinals such as -(-1) -> 1), while leaving
+		// -MinInt64 unfolded so downstream evaluation handles overflow without
+		// int64 wraparound. Never mutate static interned LiteralExpr entries.
 		if lit, ok := child.(*LiteralExpr); ok {
 			switch lit.Val.Kind {
 			case query.KindInt64:
 				if lit.Val.I64 != math.MinInt64 {
-					lit.Val = query.Int64Value(-lit.Val.I64)
+					neg := -lit.Val.I64
+					if interned := smallIntLiteral(neg); interned != nil {
+						return interned, nil
+					}
+					if lit == smallIntLiteral(lit.Val.I64) {
+						return p.allocLiteral(query.Int64Value(neg)), nil
+					}
+					lit.Val = query.Int64Value(neg)
 					return lit, nil
 				}
 			case query.KindUint64:
@@ -2822,7 +2990,11 @@ func (p *parser) parseUnary() (Expr, error) {
 					return lit, nil
 				}
 				if lit.Val.U64 <= math.MaxInt64 {
-					lit.Val = query.Int64Value(-int64(lit.Val.U64))
+					neg := -int64(lit.Val.U64)
+					if interned := smallIntLiteral(neg); interned != nil {
+						return interned, nil
+					}
+					lit.Val = query.Int64Value(neg)
 					return lit, nil
 				}
 				lit.Val = query.Float64Value(-float64(lit.Val.U64))
@@ -6499,23 +6671,18 @@ func (p *parser) parseValuesSource() (*SelectStmt, error) {
 		return nil, err
 	}
 	var rows [][]Expr
+	var rowSlab exprRowSlab
 	for {
-		if _, err := p.expect(TokLParen); err != nil {
-			return nil, err
+		var (
+			row []Expr
+			err error
+		)
+		if len(rows) == 0 {
+			row, err = p.parseExprRowExact(0, nil)
+		} else {
+			row, err = p.parseExprRowSlab(&rowSlab, len(rows[0]), nil)
 		}
-		var row []Expr
-		for {
-			e, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			row = append(row, e)
-			if p.cur.Kind != TokComma {
-				break
-			}
-			p.advance()
-		}
-		if _, err := p.expect(TokRParen); err != nil {
+		if err != nil {
 			return nil, err
 		}
 		if len(rows) > 0 && len(row) != len(rows[0]) {

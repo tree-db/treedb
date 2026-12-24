@@ -31,8 +31,15 @@ func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options Colum
 	if c.manager.isClosing() {
 		return ColumnStoreCompactStats{}, backenddb.ErrClosed
 	}
-	if !nativeTypedMeta(c.currentMeta()) || options.MergeInsertOnlyParts {
+	if !nativeTypedMeta(c.currentMeta()) {
 		return ColumnStoreCompactStats{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	if options.AutoCodecProfile != "" {
+		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(options.AutoCodecProfile)
+		if err != nil {
+			return ColumnStoreCompactStats{}, err
+		}
+		options.AutoCodecProfile = canonicalProfile
 	}
 	defer c.beginBackgroundIndexVacuumDeferral()()
 	operation := &nativeColumnCompaction{collection: c, ctx: ctx, options: options}
@@ -174,12 +181,54 @@ func cloneNativeCompactionRefs(refs []ColumnAssetRef) []ColumnAssetRef {
 	return result
 }
 
+func nativeCompactionHasMultipleDataParts(records []columnManifestRecord) (bool, error) {
+	if len(records) == 0 {
+		return false, nil
+	}
+	var firstGen uint64
+	seen := false
+	for _, record := range records {
+		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(record.value)
+		if err != nil {
+			return false, err
+		}
+		if part.AssetRef.Kind != ColumnAssetKindTCS1PartImage && part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart {
+			continue
+		}
+		if !seen {
+			firstGen = part.AssetRef.Generation
+			seen = true
+		} else if part.AssetRef.Generation != firstGen {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (w *nativeTypedMaterialization) materializeCompaction(context columnPhysicalAssetBuildContext) error {
 	operation := w.input.compaction
 	cfg := *w.meta.Options.ColumnStore
-	// An already insert-only physical prefix needs no rewrite. Pending commands
-	// have been materialized in this same group before this decision.
-	if cfg.PhysicalMutationParts == 0 {
+	opts := operation.options
+	hasOverride := opts.OverrideBalanceProfile ||
+		opts.BalanceProfile != CompressionBalanceAuto ||
+		opts.CompressionGoal != CompressionGoalAuto ||
+		opts.AutoCodecProfile != "" ||
+		opts.TypedColumnCompression != ""
+	needsRewrite := cfg.PhysicalMutationParts != 0 || opts.Force || hasOverride
+	if !needsRewrite && opts.MergeInsertOnlyParts && cfg.ActiveManifest != nil {
+		multiple, err := nativeCompactionHasMultipleDataParts(w.records)
+		if err != nil {
+			return err
+		}
+		needsRewrite = multiple
+	}
+	// An already insert-only physical prefix with no forced rewrite, override,
+	// or multi-part merge needs no rewrite. Pending commands have been
+	// materialized in this same group before this decision.
+	if cfg.ActiveManifest == nil || !needsRewrite {
 		// Preserve the unchanged manifest's exact obligations. The finalizer
 		// retains its original base handles; this work need not produce assets.
 		var generation uint64
@@ -193,16 +242,67 @@ func (w *nativeTypedMaterialization) materializeCompaction(context columnPhysica
 		w.requirements = requirements
 		return nil
 	}
-	if cfg.ActiveManifest == nil || cfg.ActiveManifest.Generation == ^uint64(0) {
+	if cfg.ActiveManifest.Generation == ^uint64(0) {
 		return memtable.ErrCOWCapacity
 	}
+	effectiveBalanceProfile := cfg.BalanceProfile
+	effectiveGoal := cfg.CompressionGoal
+	if opts.OverrideBalanceProfile || opts.BalanceProfile != CompressionBalanceAuto {
+		effectiveBalanceProfile = opts.BalanceProfile
+		effectiveGoal = CompressionGoalAuto
+	} else if opts.CompressionGoal != CompressionGoalAuto {
+		effectiveGoal = opts.CompressionGoal
+		effectiveBalanceProfile = CompressionBalanceAuto
+	}
+	effectiveTypedComp := opts.TypedColumnCompression
+	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
+		effectiveTypedComp = ColumnStoreTypedColumnCompressionNone
+	} else if effectiveTypedComp == "" {
+		if opts.OverrideBalanceProfile && opts.BalanceProfile == CompressionBalanceAuto {
+			effectiveTypedComp = ColumnStoreTypedColumnCompressionAuto
+		} else if opts.AutoCodecProfile != "" {
+			if cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
+				cfg.CompressionPolicy == TypedColumnTieredAutoCodec ||
+				cfg.BalanceProfile != CompressionBalanceAuto ||
+				cfg.CompressionGoal != CompressionGoalAuto {
+				effectiveTypedComp = ColumnStoreTypedColumnCompressionAuto
+			}
+		} else if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
+			effectiveTypedComp = ColumnStoreTypedColumnCompressionNone
+		} else if effectiveBalanceProfile != CompressionBalanceAuto || effectiveGoal != CompressionGoalAuto {
+			effectiveTypedComp = ColumnStoreTypedColumnCompressionAuto
+		} else {
+			switch cfg.CompressionPolicy {
+			case TypedColumnTieredCompression:
+				effectiveTypedComp = TypedColumnCompressionZSTD
+			case TypedColumnTieredAutoCodec:
+				effectiveTypedComp = ColumnStoreTypedColumnCompressionAuto
+			}
+		}
+	}
+	prepCfg := cfg.copy()
+	allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfileExplicit(
+		&prepCfg,
+		effectiveTypedComp,
+		opts.AutoCodecProfile,
+		opts.CompressionGoal,
+		opts.BalanceProfile,
+		opts.OverrideBalanceProfile,
+	)
 	generation := cfg.ActiveManifest.Generation + 1
 	rows := w.compactionRows
-	input := columnWritePublishInput{meta: w.meta, operation: ColumnPublishOperationInsert, rows: len(rows), declaredRows: rows, declaredRowsReady: true}
+	input := columnWritePublishInput{
+		allowCompactionZSTD: allowCompactionZSTD,
+		meta:                w.meta,
+		operation:           ColumnPublishOperationInsert,
+		rows:                len(rows),
+		declaredRows:        rows,
+		declaredRowsReady:   true,
+	}
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	var err error
 	if len(rows) != 0 {
-		prepared, err = context.prepareRows(prepared, input, ColumnPublishAssetPrepareInput{Collection: w.meta.Name, ColumnStore: cfg, Operation: ColumnPublishOperationInsert, AppliedCommandLSN: cfg.RecoveryAuthoritativeAppliedCommandLSN, CurrentManifest: cfg.ActiveManifest}, rows, nil, nil, generation, columnPhysicalRowAssetPartID, typedColumnPartAssetPartID)
+		prepared, err = context.prepareRows(prepared, input, ColumnPublishAssetPrepareInput{Collection: w.meta.Name, ColumnStore: prepCfg, Operation: ColumnPublishOperationInsert, AppliedCommandLSN: cfg.RecoveryAuthoritativeAppliedCommandLSN, CurrentManifest: cfg.ActiveManifest}, rows, nil, nil, generation, columnPhysicalRowAssetPartID, typedColumnPartAssetPartID)
 		if err != nil {
 			return err
 		}

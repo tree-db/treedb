@@ -458,6 +458,7 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 		storageMode = backenddb.CompactStorageExhaustive
 	}
 	explicitNonAutoProfile := stmt.HasCompactBalanceProfile && stmt.CompactBalanceProfile != collections.CompressionBalanceAuto
+	isNative := c.connector.mgr.UsesNativeCommandWALApply()
 	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 		compactOpts := collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts:   true,
@@ -473,9 +474,10 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 			if explicitNonAutoProfile {
 				return nil, fmt.Errorf("%w: COMPACT WITH (compression_profile = '%s') is not supported on native backend for table %q", backenddb.ErrNativeSemanticUnsupported, stmt.CompactBalanceProfile, table)
 			}
-			// Native semantic backend does not support MergeInsertOnlyParts;
-			// fall back to collection storage compaction when supported.
-			if _, csErr := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); csErr != nil && !errors.Is(csErr, backenddb.ErrNativeSemanticUnsupported) {
+			if isNative {
+				return nil, fmt.Errorf("%w: COMPACT is not supported on native backend for table %q", backenddb.ErrNativeSemanticUnsupported, table)
+			}
+			if _, csErr := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); csErr != nil {
 				return nil, csErr
 			}
 		}
@@ -483,7 +485,16 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 		if explicitNonAutoProfile {
 			return nil, fmt.Errorf("%w: COMPACT WITH (compression_profile = '%s') requires a column-store table (got %q)", ErrUnsupportedSQL, stmt.CompactBalanceProfile, table)
 		}
-		if _, err := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		if isNative {
+			return nil, fmt.Errorf("%w: COMPACT is not supported on native backend for table %q", backenddb.ErrNativeSemanticUnsupported, table)
+		}
+		// Keep non-native row/doc COMPACT scoped to this table when it has no
+		// column sidecars or vector indexes to rewrite via CompactStorage.
+		if meta.Options.ColumnSidecars == nil && len(meta.VectorIndexes) == 0 {
+			if _, err := col.CompactRootOverlays(ctx); err != nil {
+				return nil, err
+			}
+		} else if _, err := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); err != nil {
 			return nil, err
 		}
 	}

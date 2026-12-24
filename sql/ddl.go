@@ -1189,7 +1189,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	if hasComp {
 		metaHasProfile := (opts.ColumnStore != nil && opts.ColumnStore.BalanceProfile == compProfile) ||
 			(opts.ColumnSidecars != nil && opts.ColumnSidecars.BalanceProfile == compProfile)
-		if !metaHasProfile {
+		if !metaHasProfile && compProfile != collections.CompressionBalanceAuto {
 			if err := recordTableCompressionProfile(ctx, mgr, stmt.Name, compProfile); err != nil {
 				_, _ = mgr.DropCollection(stmt.Name)
 				return err

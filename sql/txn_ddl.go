@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -2221,8 +2222,155 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		publishedInEarlyPhase[tblName] = true
 	}
 
+	// Stage _treedb_sql_compression_profiles sidecar puts/deletes inside tx so
+	// they commit atomically with Phase 4 (tx.Commit) instead of post-commit.
+	profilePuts := make(map[string]collections.CompressionBalanceProfile)
+	var profileDeletes []string
+	for _, st := range stagedList {
+		if isReservedInternalCollection(st.Name) {
+			continue
+		}
+		if st.StagedDropped {
+			if st.ExistedInSnap {
+				profileDeletes = append(profileDeletes, st.Name)
+			}
+			continue
+		}
+		if st.StagedCreated {
+			recorded := false
+			if prof, ok := compressionProfiles[st.Name]; ok && prof != collections.CompressionBalanceAuto {
+				metaHasProfile := (st.Meta.Options.ColumnStore != nil && st.Meta.Options.ColumnStore.BalanceProfile == prof) ||
+					(st.Meta.Options.ColumnSidecars != nil && st.Meta.Options.ColumnSidecars.BalanceProfile == prof)
+				if !metaHasProfile {
+					profilePuts[st.Name] = prof
+					recorded = true
+				}
+			}
+			if !recorded && st.ExistedInSnap {
+				profileDeletes = append(profileDeletes, st.Name)
+			}
+		}
+	}
+	var deferredProfilePuts map[string]collections.CompressionBalanceProfile
+	var deferredProfileDeletes []string
+	if len(profilePuts) > 0 || len(profileDeletes) > 0 {
+		unlockProf, profLockErr := acquireTableWriteLock(ctx, mgr, reservedCompressionProfilesCollection)
+		if profLockErr != nil {
+			runUndo()
+			return profLockErr
+		}
+		profExists, profExistsErr := tableExists(mgr, reservedCompressionProfilesCollection)
+		if profExistsErr != nil {
+			unlockProf()
+			runUndo()
+			return profExistsErr
+		}
+		stagedInTx := false
+		if !profExists {
+			if len(profilePuts) > 0 {
+				profMeta := collections.CollectionMeta{
+					Name:    reservedCompressionProfilesCollection,
+					Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+				}
+				if sErr := tx.StageCreateCollection(profMeta); sErr != nil {
+					unlockProf()
+					runUndo()
+					return sErr
+				}
+				if _, _, cErr := mgr.CreateCollectionWithStatus(profMeta); cErr != nil {
+					unlockProf()
+					runUndo()
+					return cErr
+				}
+				if bErr := tx.BindCreatedCollection(reservedCompressionProfilesCollection); bErr != nil {
+					unlockProf()
+					runUndo()
+					return bErr
+				}
+				stagedInTx = true
+			}
+		} else if txExists, teErr := tx.CollectionExistsInTx(reservedCompressionProfilesCollection); teErr != nil {
+			unlockProf()
+			runUndo()
+			return teErr
+		} else if txExists {
+			stagedInTx = true
+		} else {
+			// Rare race: another transaction created _treedb_sql_compression_profiles
+			// after tx opened its snapshot, so tx cannot write to it directly.
+			deferredProfilePuts = profilePuts
+			deferredProfileDeletes = profileDeletes
+		}
+		if stagedInTx {
+			putNames := make([]string, 0, len(profilePuts))
+			for name := range profilePuts {
+				putNames = append(putNames, name)
+			}
+			slices.Sort(putNames)
+			var insertIDs, insertDocs [][]byte
+			for _, name := range putNames {
+				prof := profilePuts[name]
+				id := []byte(name)
+				payload, mErr := json.Marshal(tableCompressionProfileRecord{
+					Table:   name,
+					Profile: prof.String(),
+				})
+				if mErr != nil {
+					unlockProf()
+					runUndo()
+					return mErr
+				}
+				existing, gErr := tx.Get(reservedCompressionProfilesCollection, id)
+				if gErr != nil {
+					unlockProf()
+					runUndo()
+					return gErr
+				}
+				if len(existing) > 0 {
+					matched, rErr := tx.Replace(reservedCompressionProfilesCollection, id, payload)
+					if rErr != nil {
+						unlockProf()
+						runUndo()
+						return rErr
+					}
+					if matched {
+						continue
+					}
+				}
+				insertIDs = append(insertIDs, id)
+				insertDocs = append(insertDocs, payload)
+			}
+			if len(insertIDs) > 0 {
+				if iErr := tx.InsertBatch(reservedCompressionProfilesCollection, insertIDs, insertDocs); iErr != nil {
+					unlockProf()
+					runUndo()
+					return iErr
+				}
+			}
+			slices.Sort(profileDeletes)
+			for _, name := range slices.Compact(profileDeletes) {
+				id := []byte(name)
+				existing, gErr := tx.Get(reservedCompressionProfilesCollection, id)
+				if gErr != nil {
+					unlockProf()
+					runUndo()
+					return gErr
+				}
+				if len(existing) > 0 {
+					if _, dErr := tx.Delete(reservedCompressionProfilesCollection, id); dErr != nil {
+						unlockProf()
+						runUndo()
+						return dErr
+					}
+				}
+			}
+		}
+		unlockProf()
+	}
+
 	// Phase 4: Commit all remaining DML writes (newly created tables + untouched
-	// existing tables + index-only-altered tables) via standard MVCC tx.Commit.
+	// existing tables + index-only-altered tables + compression profile sidecar)
+	// via standard MVCC tx.Commit.
 	if err := tx.Commit(ctx); err != nil {
 		runUndo()
 		return err
@@ -2293,7 +2441,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if dropped {
 			resetTableSerialSequences(mgr, st.Name)
 			_ = deleteTableColumnUserTypes(ctx, mgr, st.Name)
-			_ = deleteTableCompressionProfile(ctx, mgr, st.Name)
 			tempTableOwnerMu.Lock()
 			delete(tempTableOwners, makeTableLockKey(mgr, st.Name))
 			tempTableOwnerMu.Unlock()
@@ -2317,23 +2464,15 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, st.Meta.Options.RowSchema); err != nil {
 			return err
 		}
-		if st.StagedCreated {
-			recorded := false
-			if prof, ok := compressionProfiles[st.Name]; ok && prof != collections.CompressionBalanceAuto {
-				metaHasProfile := (st.Meta.Options.ColumnStore != nil && st.Meta.Options.ColumnStore.BalanceProfile == prof) ||
-					(st.Meta.Options.ColumnSidecars != nil && st.Meta.Options.ColumnSidecars.BalanceProfile == prof)
-				if !metaHasProfile {
-					if err := recordTableCompressionProfile(ctx, mgr, st.Name, prof); err != nil {
-						return err
-					}
-					recorded = true
-				}
-			}
-			if !recorded && st.ExistedInSnap {
-				if err := deleteTableCompressionProfile(ctx, mgr, st.Name); err != nil {
-					return err
-				}
-			}
+	}
+	for tbl, prof := range deferredProfilePuts {
+		if err := recordTableCompressionProfile(ctx, mgr, tbl, prof); err != nil {
+			return err
+		}
+	}
+	for _, tbl := range deferredProfileDeletes {
+		if err := deleteTableCompressionProfile(ctx, mgr, tbl); err != nil {
+			return err
 		}
 	}
 

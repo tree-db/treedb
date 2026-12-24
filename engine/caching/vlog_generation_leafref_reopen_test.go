@@ -107,6 +107,8 @@ func missingLeafRefPaths(root string, counts map[uint32]int) []string {
 }
 
 func liveFileIDsMissingFromSet(db pointerProjectionBackend, counts map[uint32]int) []uint32 {
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	state := db.State()
 	if state == nil || state.ValueLogSet == nil {
 		out := make([]uint32, 0, len(counts))
@@ -145,8 +147,26 @@ type backendLiveFileSources struct {
 	nested map[uint32]int
 }
 
+type pinnedPointerProjectionBackend struct {
+	*backenddb.Snapshot
+	dir string
+}
+
+func (p *pinnedPointerProjectionBackend) Dir() string { return p.dir }
+
+func pinPointerProjectionBackend(db pointerProjectionBackend) (pointerProjectionBackend, func()) {
+	if acquirer, ok := db.(interface{ AcquireSnapshot() *backenddb.Snapshot }); ok {
+		if snap := acquirer.AcquireSnapshot(); snap != nil {
+			return &pinnedPointerProjectionBackend{Snapshot: snap, dir: db.Dir()}, func() { _ = snap.Close() }
+		}
+	}
+	return db, func() {}
+}
+
 func collectBackendLiveFileSources(t *testing.T, db pointerProjectionBackend) backendLiveFileSources {
 	t.Helper()
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	out := backendLiveFileSources{
 		direct: make(map[uint32]int, 128),
 		leaf:   make(map[uint32]int, 128),
@@ -198,6 +218,8 @@ func collectBackendLiveFileCounts(t *testing.T, db pointerProjectionBackend) map
 
 func tryCollectBackendLiveFileCounts(t *testing.T, db pointerProjectionBackend) (map[uint32]int, error) {
 	t.Helper()
+	db, unpin := pinPointerProjectionBackend(db)
+	defer unpin()
 	out := make(map[uint32]int, 128)
 	it, err := db.IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
 	if err != nil {

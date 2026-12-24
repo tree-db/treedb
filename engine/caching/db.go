@@ -22293,7 +22293,7 @@ func (db *DB) maintainCOWReservationPressure() {
 		return
 	}
 	guard := db.ownedCloseGuard
-	if err := guard.EnterCheckpointNotification(); err != nil {
+	if enterErr := guard.EnterCheckpointNotification(); enterErr != nil {
 		return
 	}
 	defer guard.LeaveCheckpointNotification()
@@ -22335,7 +22335,7 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 		return false, nil
 	}
 	guard := db.ownedCloseGuard
-	if err := guard.EnterCheckpointNotification(); err != nil {
+	if enterErr := guard.EnterCheckpointNotification(); enterErr != nil {
 		return false, nil
 	}
 	defer guard.LeaveCheckpointNotification()

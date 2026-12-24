@@ -416,22 +416,38 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 	if uint64(len(id)) > ^uint64(0)-uint64(len(end)) {
 		return memtable.ErrCOWCapacity
 	}
+	const nativeDepKeySlabSize = 1024
 	totalKeyBytes := uint64(len(id)) + uint64(len(end))
 	useInline := totalKeyBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalKeyBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
 	useSlab := !useInline && totalKeyBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
+	useNewSlab := false
 	var keyCharge uint64
-	var newSlabCap uint64
 	if !useInline && !useSlab {
-		newSlabCap = totalKeyBytes
-		if newSlabCap < 1024 && t.hasSpeculativeHeadroom(1024) {
-			newSlabCap = 1024
+		// Only allocate a shared 1 KiB slab when the dependency fits within half
+		// the slab (so at least two such dependencies can share it) and ample
+		// headroom is available; larger keys use exact standalone copies so they
+		// neither waste slab rounding nor clobber an active slab tail for smaller keys.
+		if totalKeyBytes <= nativeDepKeySlabSize/2 && t.hasSpeculativeHeadroom(nativeDepKeySlabSize) {
+			useNewSlab = true
+			keyCharge = memtable.COWAllocationCharge(nativeDepKeySlabSize)
+		} else {
+			idCharge := memtable.COWAllocationCharge(uint64(len(id)))
+			endCharge := memtable.COWAllocationCharge(uint64(len(end)))
+			if idCharge > ^uint64(0)-endCharge {
+				return memtable.ErrCOWCapacity
+			}
+			keyCharge = idCharge + endCharge
 		}
-		keyCharge = memtable.COWAllocationCharge(newSlabCap)
 	}
 	if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
-		if newSlabCap > totalKeyBytes {
-			newSlabCap = totalKeyBytes
-			keyCharge = memtable.COWAllocationCharge(newSlabCap)
+		if useNewSlab {
+			useNewSlab = false
+			idCharge := memtable.COWAllocationCharge(uint64(len(id)))
+			endCharge := memtable.COWAllocationCharge(uint64(len(end)))
+			if idCharge > ^uint64(0)-endCharge {
+				return memtable.ErrCOWCapacity
+			}
+			keyCharge = idCharge + endCharge
 		}
 		if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
 			return memtable.ErrCOWCapacity
@@ -439,9 +455,14 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 	}
 	if backing+keyCharge != 0 {
 		if err := t.lease.Resize(t.charge + backing + keyCharge); err != nil {
-			if newSlabCap > totalKeyBytes && errors.Is(err, memtable.ErrCOWCapacity) {
-				newSlabCap = totalKeyBytes
-				keyCharge = memtable.COWAllocationCharge(newSlabCap)
+			if useNewSlab && errors.Is(err, memtable.ErrCOWCapacity) {
+				useNewSlab = false
+				idCharge := memtable.COWAllocationCharge(uint64(len(id)))
+				endCharge := memtable.COWAllocationCharge(uint64(len(end)))
+				if idCharge > ^uint64(0)-endCharge {
+					return memtable.ErrCOWCapacity
+				}
+				keyCharge = idCharge + endCharge
 				if keyCharge > ^uint64(0)-backing || backing+keyCharge > ^uint64(0)-t.charge {
 					return memtable.ErrCOWCapacity
 				}
@@ -480,9 +501,9 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 			} else if end != nil {
 				endCopy = []byte{}
 			}
-		} else {
-			if !useSlab {
-				t.depKeySlab = make([]byte, 0, newSlabCap)
+		} else if useSlab || useNewSlab {
+			if useNewSlab {
+				t.depKeySlab = make([]byte, 0, nativeDepKeySlabSize)
 			}
 			if len(id) > 0 {
 				start := len(t.depKeySlab)
@@ -498,6 +519,9 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 			} else if end != nil {
 				endCopy = []byte{}
 			}
+		} else {
+			keyCopy = bytes.Clone(id)
+			endCopy = bytes.Clone(end)
 		}
 	} else {
 		if id != nil {

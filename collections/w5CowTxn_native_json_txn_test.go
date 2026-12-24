@@ -953,6 +953,49 @@ func TestW5CowTxnNativeJSONTxnDelete8Reinsert8NoOverlayGrowth(t *testing.T) {
 	if err := verify.Close(); err != nil {
 		t.Fatal(err)
 	}
+
+	// Also exercise the binary-search branch (len(trackedIDs)*8 < len(existing)):
+	// fill a 16-row overlay, delete its last entry, and reinsert that single ID.
+	const fullN = 16
+	fullIDs := make([][]byte, fullN)
+	fullDocs := make([][]byte, fullN)
+	for i := 0; i < fullN; i++ {
+		fullIDs[i] = []byte(fmt.Sprintf("f-%02d", i))
+		fullDocs[i] = []byte(fmt.Sprintf(`{"f":%d}`, i))
+	}
+	seedFull, err := mgr.nativeJSON.Begin("del_reins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedFull.InsertBatch(fullIDs, fullDocs); err != nil {
+		_ = seedFull.Close()
+		t.Fatal(err)
+	}
+	if err := seedFull.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	txBin, err := mgr.nativeJSON.Begin("del_reins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := txBin.DeleteBatch(fullIDs); err != nil || removed != fullN {
+		_ = txBin.Close()
+		t.Fatalf("DeleteBatch(16) = (%d, %v)", removed, err)
+	}
+	capBefore := cap(txBin.bindings[0].rows.rows)
+	ptrBefore := &txBin.bindings[0].rows.rows[0]
+	if err := txBin.InsertBatchInto("del_reins", [][]byte{fullIDs[fullN-1]}, [][]byte{[]byte(`{"f":99}`)}); err != nil {
+		_ = txBin.Close()
+		t.Fatalf("single reinsert into full 16-row overlay failed: %v", err)
+	}
+	if cap(txBin.bindings[0].rows.rows) != capBefore || &txBin.bindings[0].rows.rows[0] != ptrBefore {
+		_ = txBin.Close()
+		t.Fatalf("single reinsert unexpectedly grew 16-row overlay: cap=%d (was %d)", cap(txBin.bindings[0].rows.rows), capBefore)
+	}
+	if err := txBin.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
 	}
@@ -1398,6 +1441,145 @@ func TestW5CowTxnNativeJSONTxnSpillOnlyDepSlabTightCOW(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnTrackDependencyLargeKeyStandalone(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "dep_large")
+
+	tx, err := mgr.nativeJSON.Begin("dep_large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := tx.bindings[0].namespace()
+
+	// Fill inlinePrefetchIDs (256 B) and open an active 1024 B depKeySlab with a
+	// small 64 B key so 960 B of active slab tail remains.
+	if err := tx.trackDependency(ns, txnhistory.PointEffect, bytes.Repeat([]byte{'i'}, 256), nil); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if err := tx.trackDependency(ns, txnhistory.PointEffect, bytes.Repeat([]byte{'s'}, 64), nil); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if len(tx.depKeySlab) != 64 || cap(tx.depKeySlab) != 1024 {
+		_ = tx.Close()
+		t.Fatalf("unexpected active slab state: len=%d cap=%d", len(tx.depKeySlab), cap(tx.depKeySlab))
+	}
+	slabPtr := &tx.depKeySlab[0]
+
+	// Repeated 700 B keys (> 1024/2 = 512 B): each fits neither inline nor (after
+	// the first if slab were used) should allocate an oversized 1024 B slab, AND
+	// once a 700 B key doesn't fit in remaining slab tail (first push remaining tail
+	// below 700 B with a 300 B key so 660 B remains), the 700 B key MUST use exact
+	// standalone storage (COWAllocationCharge(700) == 1024 B, NOT 2048 B) AND leave
+	// the active depKeySlab tail intact for subsequent small keys!
+	if err := tx.trackDependency(ns, txnhistory.PointEffect, bytes.Repeat([]byte{'m'}, 300), nil); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	// Now active slab has len=364, cap=1024 (660 B free < 700 B).
+	beforeLarge := tx.charge
+	key700 := bytes.Repeat([]byte{'L'}, 700)
+	if err := tx.trackDependency(ns, txnhistory.PointEffect, key700, nil); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	gotLargeCharge := tx.charge - beforeLarge
+	wantExact700 := memtable.COWAllocationCharge(700)
+	if gotLargeCharge != wantExact700 {
+		_ = tx.Close()
+		t.Fatalf("700 B trackDependency charge=%d, want exact %d (slab charge=%d)",
+			gotLargeCharge, wantExact700, memtable.COWAllocationCharge(1024))
+	}
+	// Active depKeySlab tail must be preserved (pointer unchanged) so a subsequent
+	// small 64 B key uses it with zero extra COW charge!
+	if &tx.depKeySlab[0] != slabPtr {
+		_ = tx.Close()
+		t.Fatal("700 B standalone dependency clobbered active depKeySlab tail")
+	}
+	beforeSmall := tx.charge
+	if err := tx.trackDependency(ns, txnhistory.PointEffect, bytes.Repeat([]byte{'t'}, 64), nil); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if tx.charge != beforeSmall {
+		_ = tx.Close()
+		t.Fatalf("small key after standalone 700 B key did not reuse preserved slab tail: charge %d -> %d", beforeSmall, tx.charge)
+	}
+	if err := tx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnInsertBatchSparseIndexedTightBudget(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "base_sparse")
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "idx_sparse",
+		Indexes: []IndexDefinition{
+			{Name: "idx_s", Field: "s", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1 row with the indexed field followed by 63 rows missing that field.
+	// Under low headroom, refillNativeJSONScalarArena MUST NOT reserve 64
+	// value-ref slots or 64x byte capacity for the 63 rows missing the field!
+	const n = 64
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	ids[0] = []byte("sp-0000")
+	docs[0] = []byte(`{"s":"` + strings.Repeat("v", 200) + `"}`)
+	for i := 1; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("sp-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"other":%d}`, i))
+	}
+
+	tx, err := mgr.nativeJSON.Begin("idx_sparse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes - (300 << 10)); err != nil {
+		blocker.Close()
+		_ = tx.Close()
+		t.Fatal(err)
+	}
+	err = tx.InsertBatchInto("idx_sparse", ids, docs)
+	blocker.Close()
+	if err != nil {
+		_ = tx.Close()
+		t.Fatalf("tight-budget sparse indexed InsertBatchInto failed: %v", err)
+	}
+	if gotRefCap := cap(tx.bindings[0].retainedScalar.valueRefs); gotRefCap != 1 {
+		_ = tx.Close()
+		t.Fatalf("sparse indexed batch over-reserved valueRefs: cap=%d, want exact 1", gotRefCap)
+	}
+	if gotBufCap := cap(tx.bindings[0].retainedScalar.buf); gotBufCap > 256 {
+		_ = tx.Close()
+		t.Fatalf("sparse indexed batch over-reserved scalar buf: cap=%d, want <= 256", gotBufCap)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tight-budget sparse indexed Commit failed: %v", err)
+	}
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
 	}

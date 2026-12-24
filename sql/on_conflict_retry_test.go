@@ -112,3 +112,144 @@ func TestOnConflictAutocommitRetryPinsClockAndDefaults(t *testing.T) {
 		t.Fatalf("statement clock drifted into retry: got ts=%v, attempt0Time=%v, attempt1Time=%v", gotTS, attempt0Time.UTC(), attempt1Time.UTC())
 	}
 }
+
+func TestOnConflictAutocommitRetry_OutlastsContendingBurst(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE oc_burst (id INT PRIMARY KEY, v BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE oc_burst: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_burst (id, v) VALUES (1, 0)`); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+
+	// Simulate a 220ms burst of contending commits on row 1 driven by a virtual
+	// clock advanced only by retry waits (longer than the old 140ms unjittered
+	// wrapping backoff window across 64 retries, well within the jittered
+	// exponential backoff window).
+	const burstDuration = 220 * time.Millisecond
+	var (
+		virtualElapsed time.Duration
+		attempts       int
+		forcedRetries  int
+	)
+	sleepCtx := tdbsql.WithOnConflictSleepHookForTest(ctx, func(_ context.Context, d time.Duration) error {
+		virtualElapsed += d
+		return nil
+	})
+	hookCtx := tdbsql.WithOnConflictBeforeCommitHookForTest(sleepCtx, func(attempt int, tx *collections.Transaction) error {
+		attempts++
+		if virtualElapsed < burstDuration {
+			forcedRetries++
+			_, err := db.ExecContext(ctx, `UPDATE oc_burst SET v = v + 1 WHERE id = 1`)
+			return err
+		}
+		return nil
+	})
+
+	if _, err := db.ExecContext(hookCtx, `
+		INSERT INTO oc_burst (id, v) VALUES (1, 1)
+		ON CONFLICT (id) DO UPDATE SET v = oc_burst.v + EXCLUDED.v
+	`); err != nil {
+		t.Fatalf("INSERT ON CONFLICT exhausted retries after %d attempts (virtual=%v): %v", attempts, virtualElapsed, err)
+	}
+	if forcedRetries == 0 || attempts <= 1 {
+		t.Fatalf("expected contending burst to force retries, got forcedRetries=%d attempts=%d virtualElapsed=%v", forcedRetries, attempts, virtualElapsed)
+	}
+
+	var gotV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM oc_burst WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT v: %v", err)
+	}
+	if gotV != int64(attempts) {
+		t.Fatalf("v = %d, want %d (attempts=%d; lost update!)", gotV, attempts, attempts)
+	}
+}
+
+func TestOnConflictAutocommitRetry_RetriesInnerErrTxnConflict(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE oc_inner (id INT PRIMARY KEY, v BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE oc_inner: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_inner (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+
+	var execCalls, beforeCommitCalls int
+	afterCtx := tdbsql.WithOnConflictAfterExecHookForTest(ctx, func(_ *collections.Transaction) error {
+		execCalls++
+		if execCalls == 1 {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	})
+	hookCtx := tdbsql.WithOnConflictBeforeCommitHookForTest(afterCtx, func(_ int, _ *collections.Transaction) error {
+		beforeCommitCalls++
+		return nil
+	})
+
+	if _, err := db.ExecContext(hookCtx, `
+		INSERT INTO oc_inner (id, v) VALUES (1, 5)
+		ON CONFLICT (id) DO UPDATE SET v = oc_inner.v + EXCLUDED.v
+	`); err != nil {
+		t.Fatalf("INSERT ON CONFLICT failed to retry inner ErrTxnConflict: %v", err)
+	}
+	if execCalls != 2 || beforeCommitCalls != 1 {
+		t.Fatalf("execCalls=%d beforeCommitCalls=%d, want 2 and 1", execCalls, beforeCommitCalls)
+	}
+
+	var gotV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM oc_inner WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT v: %v", err)
+	}
+	if gotV != 15 {
+		t.Fatalf("v = %d, want 15 (aborted first attempt leaked or committed twice)", gotV)
+	}
+}
+
+func TestOnConflictRetryBackoff_ExponentialAndJittered(t *testing.T) {
+	const (
+		base = 250 * time.Microsecond
+		capD = 25 * time.Millisecond
+	)
+	for _, attempt := range []int{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 63} {
+		eff := attempt
+		if eff < 0 {
+			eff = 0
+		}
+		limit := base
+		for i := 0; i < eff && limit < capD; i++ {
+			limit *= 2
+		}
+		if limit > capD {
+			limit = capD
+		}
+		half := limit / 2
+		for s := 0; s < 32; s++ {
+			d := tdbsql.OnConflictRetryBackoffForTest(attempt)
+			if d < half || d > limit {
+				t.Fatalf("attempt=%d backoff=%v outside [%v, %v]", attempt, d, half, limit)
+			}
+		}
+	}
+
+	// Verify jitter produces distinct values across repeated samples at the same attempt.
+	seen := make(map[time.Duration]struct{}, 32)
+	for i := 0; i < 64; i++ {
+		seen[tdbsql.OnConflictRetryBackoffForTest(7)] = struct{}{}
+	}
+	if len(seen) < 4 {
+		t.Fatalf("expected jittered backoff values at attempt=7, got only %d distinct value(s)", len(seen))
+	}
+}

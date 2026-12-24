@@ -1071,8 +1071,14 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 		requireLeafGenerationPackPromotionSupport(t)
 		dir := t.TempDir()
 		d, err := Open(Options{
-			Dir:                        dir,
-			Durability:                 DurabilityWALOffRelaxed,
+			Dir: dir,
+			// Use DurabilityDurable (DurabilityStrictFsync: wT=0.35, wS=0.65)
+			// rather than DurabilityWALOffRelaxed (DurabilityNoFsync: wT=0.80,
+			// wS=0.20) so gen1's ~22% relative ZSTD density win over MinLZ
+			// deterministically beats hysteresis even on hosts where live-timed
+			// MinLZ (#1335) is >3x faster than ZSTD@Default, while high-entropy
+			// gen2 still keeps MinLZ.
+			Durability:                 DurabilityDurable,
 			DisableBackgroundPrune:     true,
 			IndexOuterLeavesInValueLog: true,
 			LeafPrefixCompression:      true,

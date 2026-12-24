@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testing.T) {
@@ -184,6 +187,165 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 		if err != nil || !found {
 			t.Fatalf("published snapshot lookup(%s) after flush: found=%v err=%v", id, found, err)
 		}
+	}
+	wg.Wait()
+}
+
+func TestEnsureQueryReadyColumnGeneration_SkipFlushAvoidsDuplicateFlush(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:             t.TempDir(),
+		ResolvedProfile: backenddb.ProfileCommandWALDurable,
+		CommandWAL:      true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+	var meta CollectionMeta
+	if err := json.Unmarshal([]byte(`{
+		"name": "qr_skip_flush",
+		"text_indexes": [
+			{"name": "idx_txt_cat", "fields": [{"field": "category"}]}
+		],
+		"options": {
+			"document_format": "json",
+			"buffered_indexed_writes": true,
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "full",
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("qr_skip_flush")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","category":"books","amount":10}`),
+			[]byte(`{"tenant_id":"t1","category":"books","amount":20}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(initial): %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration: %v", err)
+	}
+	domain := col.writeDomain
+	if domain == nil {
+		t.Fatalf("expected non-nil writeDomain")
+	}
+
+	// 1. skipFlush=true must not acquire domain.mu even when an exclusive write lock is held.
+	domain.mu.Lock()
+	doneSkip := make(chan error, 1)
+	go func() {
+		_, _, _, release, prepErr := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, true)
+		if release != nil {
+			_ = release()
+		}
+		doneSkip <- prepErr
+	}()
+	select {
+	case prepErr := <-doneSkip:
+		domain.mu.Unlock()
+		if prepErr != nil {
+			t.Fatalf("ensurePinnedQueryReadyFiles(skipFlush=true): %v", prepErr)
+		}
+	case <-time.After(2 * time.Second):
+		domain.mu.Unlock()
+		t.Fatalf("ensurePinnedQueryReadyFiles(skipFlush=true) blocked on domain.mu; duplicate flushBufferedWrites was not skipped")
+	}
+
+	// 2. skipFlush=false (and public EnsureQueryReadyColumnGeneration) must still invoke flushBufferedWrites.
+	domain.mu.Lock()
+	doneFlush := make(chan error, 1)
+	go func() {
+		_, _, _, release, prepErr := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+		if release != nil {
+			_ = release()
+		}
+		doneFlush <- prepErr
+	}()
+	select {
+	case prepErr := <-doneFlush:
+		domain.mu.Unlock()
+		t.Fatalf("ensurePinnedQueryReadyFiles(skipFlush=false) returned immediately while domain.mu.Lock was held (err=%v)", prepErr)
+	case <-time.After(50 * time.Millisecond):
+		domain.mu.Unlock()
+	}
+	if prepErr := <-doneFlush; prepErr != nil {
+		t.Fatalf("ensurePinnedQueryReadyFiles(skipFlush=false) after unlock: %v", prepErr)
+	}
+
+	// 3. Genuinely buffered (unflushed) writes must become visible to
+	// RunColumnAnalyticalQuery via its single upfront flushBufferedWrites() call.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("r3")},
+		[][]byte{[]byte(`{"tenant_id":"t1","category":"books","amount":30}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(buffered): %v", err)
+	}
+	domain.mu.RLock()
+	pending := domain.count
+	domain.mu.RUnlock()
+	if pending == 0 {
+		t.Fatalf("expected InsertBatch(buffered) to stage pending writes in writeDomain before RunColumnAnalyticalQuery")
+	}
+	req := ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "category",
+		Predicates: []ColumnPhysicalQueryPredicate{
+			{Column: "tenant_id", Kind: ColumnPhysicalQueryPredicateEqual, Value: "t1"},
+		},
+	}
+	res, err := col.RunColumnAnalyticalQuery(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(after buffered insert): %v", err)
+	}
+	if len(res.Groups) != 1 || res.Groups[0].Key != "books" || res.Groups[0].Count != 3 {
+		t.Fatalf("unexpected group counts after buffered insert: %+v", res.Groups)
+	}
+
+	// 4. Concurrent analytical query burst under -race.
+	var wg sync.WaitGroup
+	wg.Add(16)
+	for g := 0; g < 16; g++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				r, err := col.RunColumnAnalyticalQuery(context.Background(), req)
+				if err != nil {
+					t.Errorf("concurrent RunColumnAnalyticalQuery: %v", err)
+					return
+				}
+				if len(r.Groups) != 1 || r.Groups[0].Count != 3 {
+					t.Errorf("concurrent unexpected count: %+v", r.Groups)
+					return
+				}
+			}
+		}()
 	}
 	wg.Wait()
 }

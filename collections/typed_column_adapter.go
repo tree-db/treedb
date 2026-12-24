@@ -680,13 +680,30 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 			return fmt.Errorf("%w: unsupported int64 encoding override %s", errTypedColumnProductionLayoutUnsupported, opts.Int64Encoding)
 		}
 	}
-	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) {
+	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) &&
+		(opts.AutoCodec || !opts.DefaultCompressionSet || opts.DefaultCompression == typedcolumn.CompressionNone || opts.DefaultCompressionOnlySupported) {
 		// column_graph ANN traversal requires uncompressed direct-view mmap
 		// sections (validateColumnVectorGraphTypedColumnDenseVectorSection).
+		// Explicit benchmark/env overrides (DefaultCompressionOnlySupported==false)
+		// continue through definition validation so unsupported codecs fail closed.
 		def.Encoding = typedcolumn.EncodingRawFloat32Vector
 		def.Compression = typedcolumn.CompressionNone
 		def.CompressionSet = true
 		return validateTypedColumnProductionDefinition(field, *def)
+	}
+	if field.ValueType == ColumnStoreValueInt64 && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian {
+		// Enforce fixed-width int64 compression policy on the writer path only
+		// so existing stored compressed parts remain readable via
+		// validateTypedColumnProductionCompressionForField.
+		if opts.DefaultCompressionSet && opts.DefaultCompression != typedcolumn.CompressionNone {
+			if opts.DefaultCompressionOnlySupported {
+				return validateTypedColumnProductionDefinition(field, *def)
+			}
+			return fmt.Errorf("%w: compression %s is unsupported for fixed-width field %q", errTypedColumnProductionLayoutUnsupported, opts.DefaultCompression, field.Path)
+		}
+		if opts.AutoCodec && opts.DefaultCompressionOnlySupported {
+			return validateTypedColumnProductionDefinition(field, *def)
+		}
 	}
 	if opts.AutoCodec {
 		if field.ValueType == ColumnStoreValueFloat32Vector {

@@ -2386,8 +2386,9 @@ func TestRLS_DupKeyParity_PreparedInsertHybridTemplateV1UnicodeEscapes(t *testin
 		Options: CollectionOptions{
 			DocumentFormat: DocumentFormatTemplateV1,
 			ColumnStore: &ColumnStoreConfig{
-				Enabled:         true,
-				RetainedPayload: ColumnRetainedPayloadFull,
+				Enabled:                true,
+				RetainedPayload:        ColumnRetainedPayloadFull,
+				TypedColumnCompression: TypedColumnCompressionMinLZ,
 				Columns: []ColumnStoreColumn{
 					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
 					{Name: "note", Path: "note", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},

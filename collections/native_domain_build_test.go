@@ -126,9 +126,15 @@ func testNativeDomainBuildStripedPointers(t *testing.T, count int) {
 	}
 
 	ids, docs := make([][]byte, count), make([][]byte, count)
+	payloadLen := 2048
+	if count == 257 {
+		// Cross valueLogSmallAppendSingleLaneBytes (1 MiB) so the striped
+		// physical appender fans out across multiple lanes.
+		payloadLen = 4096
+	}
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("row-%04d", i))
-		docs[i], err = bson.Marshal(bson.D{{Key: "row", Value: i}, {Key: "payload", Value: string(bytes.Repeat([]byte("p"), 2048))}})
+		docs[i], err = bson.Marshal(bson.D{{Key: "row", Value: i}, {Key: "payload", Value: string(bytes.Repeat([]byte("p"), payloadLen))}})
 		if err != nil {
 			t.Fatal(err)
 		}

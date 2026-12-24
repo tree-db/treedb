@@ -1983,6 +1983,14 @@ func TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema(t *testing.
 	if err != nil {
 		t.Fatalf("NewHybridCollectionOptions: %v", err)
 	}
+	hybridOpts.ColumnSidecars = nil
+	hybridOpts.ColumnStore = NewProjectedColumnSidecarConfig(
+		[]ColumnStoreColumn{{Name: "v", Path: "v", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart}},
+		nil,
+		nil,
+	)
+	hybridOpts.ColumnStore.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingTemplateV1
+	hybridOpts.ColumnStore.TypedColumnCompression = TypedColumnCompressionMinLZ
 
 	for _, tc := range []struct {
 		name string

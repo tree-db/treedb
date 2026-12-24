@@ -591,7 +591,8 @@ func TestPreparedInsertRepeatedStringsChargeCommitBeforeWAL(t *testing.T) {
 		},
 		AggregateMetadata: []ColumnAggregateMetadata{{Name: "by_group", GroupColumn: "group", Kind: ColumnAggregateCount}},
 		RetainedPayload:   ColumnRetainedPayloadNonColumn, RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-		Reconstruction: ColumnReconstructionRetainedPayloadAndColumns,
+		Reconstruction:         ColumnReconstructionRetainedPayloadAndColumns,
+		TypedColumnCompression: TypedColumnCompressionMinLZ,
 	}}}
 	if _, err := NewCollectionManager(d).CreateCollection(&meta); err != nil {
 		t.Fatal(err)
@@ -716,7 +717,8 @@ func TestPreparedInsertSharedStringAcrossTypedDictionariesChargedBeforeWAL(t *te
 	meta := CollectionMeta{Name: "shared", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: &ColumnStoreConfig{
 		Enabled: true, Columns: columns,
 		RetainedPayload: ColumnRetainedPayloadNonColumn, RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-		Reconstruction: ColumnReconstructionRetainedPayloadAndColumns,
+		Reconstruction:         ColumnReconstructionRetainedPayloadAndColumns,
+		TypedColumnCompression: TypedColumnCompressionMinLZ,
 	}}}
 	if _, err := NewCollectionManager(d).CreateCollection(&meta); err != nil {
 		t.Fatal(err)
@@ -1699,7 +1701,9 @@ func TestPreparedInsertThreeAggregateSpecsRemainEligible(t *testing.T) {
 			{Name: "q5", Column: "time_us", GroupColumn: "did", Kind: ColumnAggregateMin, Predicates: postPredicates},
 		},
 		RetainedPayload: ColumnRetainedPayloadNonColumn, RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-		Reconstruction: ColumnReconstructionRetainedPayloadAndColumns,
+		Reconstruction:                ColumnReconstructionRetainedPayloadAndColumns,
+		TypedColumnCompression:        ColumnStoreTypedColumnCompressionLZ4,
+		TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionZSTD,
 	}}}
 	if _, err := NewCollectionManager(d).CreateCollection(&meta); err != nil {
 		t.Fatal(err)
@@ -1912,6 +1916,7 @@ func TestPreparedInsertCallerRootProfileLimitReturnsResourceLimitAndFallbackSucc
 					[]ColumnSortKey{{Column: "row_id", Direction: ColumnSortAscending}},
 					nil,
 				)
+				cfg.TypedColumnCompression = TypedColumnCompressionMinLZ
 				if _, err := mgr.CreateCollection(&CollectionMeta{
 					Name: "events_hybrid",
 					Options: CollectionOptions{

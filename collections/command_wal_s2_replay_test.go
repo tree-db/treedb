@@ -286,16 +286,18 @@ func TestCollectionCommandWALBSONColumnarV6ReplayDurable(t *testing.T) {
 			}
 			if env.Kind == commitlog.CommandKindCollectionInsertBatchByID &&
 				env.PayloadFormat == commitlog.PayloadFormatCollectionInsertBatchByIDV1 &&
-				len(env.Payload) >= 6 &&
-				binary.LittleEndian.Uint16(env.Payload[0:2]) == 7 {
-				foundV6 = true
+				len(env.Payload) >= 6 {
+				ver := binary.LittleEndian.Uint16(env.Payload[0:2])
+				if ver == 6 || ver == 7 {
+					foundV6 = true
+				}
 			}
 		}
 		_ = r.Close()
 	}
 	if !foundV6 {
 		_ = d.Close()
-		t.Fatalf("expected version 7 BSON-columnar MinLZ CollectionInsertBatchByID frame in WAL")
+		t.Fatalf("expected version 6 (ZSTD) or 7 (MinLZ) BSON-columnar CollectionInsertBatchByID frame in WAL")
 	}
 
 	// Copy the live DB directory before Close() so the copy relies on WAL

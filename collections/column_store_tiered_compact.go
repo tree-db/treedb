@@ -1674,6 +1674,46 @@ func isBackgroundCompactionBenignCancelErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
 }
 
+func isBackgroundCompactionRetryablePreApplyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrConcurrentMutation) &&
+		errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed) &&
+		isBackgroundCompactionRetryablePreApplyTree(err)
+}
+
+func isBackgroundCompactionRetryablePreApplyTree(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBackgroundCompactionRetryablePreApplyTree(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBackgroundCompactionRetryablePreApplyTree(wrapped)
+	}
+	return errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
+		errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed)
+}
+
 func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
@@ -1749,7 +1789,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 			TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
 		})
 		if err != nil {
-			if isBackgroundCompactionBenignCancelErr(err) {
+			if isBackgroundCompactionBenignCancelErr(err) || isBackgroundCompactionRetryablePreApplyErr(err) {
 				return
 			}
 			cycle.Err = err
@@ -1809,7 +1849,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 					}
 					return
 				}
-				if cycle.Err == nil {
+				if !isBackgroundCompactionRetryablePreApplyErr(rollupErr) && cycle.Err == nil {
 					cycle.Err = rollupErr
 				}
 			} else {

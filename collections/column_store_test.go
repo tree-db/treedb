@@ -862,11 +862,11 @@ func TestColumnStoreTypedColumnCompressionPolicyNormalizes2297(t *testing.T) {
 		t.Fatalf("normalizeCollectionMeta default: %v", err)
 	}
 	defaultCfg := meta.Options.ColumnStore
-	if got := defaultCfg.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionLZ4 {
-		t.Fatalf("typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionLZ4)
+	if got := defaultCfg.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
-	if got := defaultCfg.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionZSTD {
-		t.Fatalf("typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionZSTD)
+	if got := defaultCfg.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
 
 	defaultAlias := testColumnStoreConfig(nil)
@@ -876,11 +876,11 @@ func TestColumnStoreTypedColumnCompressionPolicyNormalizes2297(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalizeCollectionMeta default alias: %v", err)
 	}
-	if got := defaultAliasMeta.Options.ColumnStore.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionLZ4 {
-		t.Fatalf("alias typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionLZ4)
+	if got := defaultAliasMeta.Options.ColumnStore.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("alias typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
-	if got := defaultAliasMeta.Options.ColumnStore.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionZSTD {
-		t.Fatalf("alias typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionZSTD)
+	if got := defaultAliasMeta.Options.ColumnStore.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("alias typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
 	if defaultAliasMeta.Options.ColumnStore.SchemaHash != defaultCfg.SchemaHash {
 		t.Fatalf("schema hash should canonicalize default alias: alias=%x default=%x", defaultAliasMeta.Options.ColumnStore.SchemaHash, defaultCfg.SchemaHash)
@@ -1333,10 +1333,10 @@ func assertNormalizedColumnStoreMeta(t *testing.T, meta CollectionMeta) {
 	if cfg.ProfileSupport != ColumnStoreProfileDurableOnly {
 		t.Fatalf("unexpected profile support: %q", cfg.ProfileSupport)
 	}
-	if got := cfg.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionLZ4 {
+	if got := cfg.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionAuto {
 		t.Fatalf("unexpected typed_column_compression: %q", got)
 	}
-	if got := cfg.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionZSTD {
+	if got := cfg.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionAuto {
 		t.Fatalf("unexpected typed_column_section_compression: %q", got)
 	}
 }

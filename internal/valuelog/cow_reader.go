@@ -1069,9 +1069,12 @@ func (f *File) ReadCOWGroupedFrameFromInputAndPin(
 		)
 		stored, cache, buf, cowLimits = f.groupedFrameCacheStoreCOWVerifiedAndPin(int64(ptr.Offset-4), shape, offsets, rawCopy, rawLen > 0)
 		if stored {
-			cachedRaw := rawCopy
-			if rawLen == 0 {
-				cachedRaw = nil
+			// Use buf.raw rather than rawCopy: storeEntryWithPin /
+			// storeScanWindowWithPin may copy oversized pooled buffers into a
+			// tight slice and immediately return rawCopy to decodeScratchPool.
+			var cachedRaw []byte
+			if buf != nil {
+				cachedRaw = buf.raw
 			}
 			dst.setCached(
 				cache,

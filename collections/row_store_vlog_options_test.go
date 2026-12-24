@@ -172,6 +172,9 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		if opts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
 			t.Fatalf("expected block/zstd, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
 		}
+		if opts.ValueLog.AutoPolicy != backenddb.ValueLogAutoSize || !opts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("expected AutoPolicy=AutoSize CallerPolicy=true, got policy=%v callerPolicy=%v", opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
+		}
 		if opts.ValueLog.BlockTargetCompressedBytes != 64<<10 {
 			t.Fatalf("BlockTargetCompressedBytes=%d want %d", opts.ValueLog.BlockTargetCompressedBytes, 64<<10)
 		}
@@ -187,6 +190,9 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		}
 		if opts.ValueLog.Compression != backenddb.ValueLogCompressionDict || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
 			t.Fatalf("expected dict/zstd, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+		}
+		if opts.ValueLog.AutoPolicy != backenddb.ValueLogAutoSize || !opts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("expected AutoPolicy=AutoSize CallerPolicy=true, got policy=%v callerPolicy=%v", opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
 		}
 		if opts.ValueLog.BlockTargetCompressedBytes != 32<<10 {
 			t.Fatalf("BlockTargetCompressedBytes=%d want %d", opts.ValueLog.BlockTargetCompressedBytes, 32<<10)
@@ -216,6 +222,22 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 				t.Fatalf("after switch to %q: ForcePointers=%v PointerThreshold=%d want (false, 0)",
 					targetMode, opts.ValueLog.ForcePointers, opts.ValueLog.PointerThreshold)
 			}
+			if opts.ValueLog.AutoPolicy != 0 || opts.ValueLogIntent.CallerPolicy {
+				t.Fatalf("after switch to %q: AutoPolicy=%v CallerPolicy=%v want (0, false)",
+					targetMode, opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
+			}
+		}
+
+		// Independent caller AutoPolicy/CallerPolicy is preserved on DefaultLZ4.
+		callerOpts := backenddb.Options{
+			ValueLog:       backenddb.ValueLogOptions{AutoPolicy: backenddb.ValueLogAutoThroughput},
+			ValueLogIntent: backenddb.ValueLogIntentProvenance{CallerPolicy: true},
+		}
+		if err := ConfigureRowStoreStorage(&callerOpts, RowStoreCompressionDefaultLZ4, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(default-lz4 with caller policy): %v", err)
+		}
+		if callerOpts.ValueLog.AutoPolicy != backenddb.ValueLogAutoThroughput || !callerOpts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("DefaultLZ4 wiped caller policy: AutoPolicy=%v CallerPolicy=%v", callerOpts.ValueLog.AutoPolicy, callerOpts.ValueLogIntent.CallerPolicy)
 		}
 	})
 }

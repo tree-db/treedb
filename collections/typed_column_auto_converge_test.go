@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -1286,4 +1288,35 @@ func TestTypedColumnAutoConverge_StopAndCloseRaceClean(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBackgroundCompactionRetryablePreApplyErr(t *testing.T) {
+	cleanupErr := errors.New("cleanup wave failed")
+	validPreflight := errors.Join(
+		backenddb.ErrStorageMaintenancePublishPreApplyFailed,
+		errors.Join(
+			errColumnAssetRewritePublishPreflightFailed,
+			fmt.Errorf("%w: concurrent root modification detected", ErrConcurrentMutation),
+		),
+	)
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "valid_preflight_race", err: validPreflight, want: true},
+		{name: "wrapped_valid_preflight_race", err: fmt.Errorf("compact: %w", validPreflight), want: true},
+		{name: "missing_pre_apply_marker", err: fmt.Errorf("compact: %w", ErrConcurrentMutation), want: false},
+		{name: "missing_contention_marker", err: errors.Join(backenddb.ErrStorageMaintenancePublishPreApplyFailed, errColumnAssetRewritePublishPreflightFailed), want: false},
+		{name: "fatal_recovery_required_joined", err: errors.Join(backenddb.ErrStorageMaintenancePublishPreApplyFailed, ErrConcurrentMutation, backenddb.ErrRecoveryRequired), want: false},
+		{name: "fatal_cleanup_joined", err: errors.Join(validPreflight, cleanupErr), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isBackgroundCompactionRetryablePreApplyErr(tc.err); got != tc.want {
+				t.Fatalf("isBackgroundCompactionRetryablePreApplyErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }

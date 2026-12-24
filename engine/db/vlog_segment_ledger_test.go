@@ -1385,6 +1385,110 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if _, hasFid2 := liveBig[fid2]; !hasFid2 {
 		t.Fatalf("expected fid2 live after refs-only catch-up replay, got %v", liveBig)
 	}
+
+	// Verify two-commit cumulative byte-detail buffer fill: commit 1 fills
+	// exactly 4096 entries (1 ref + 1 byte + 4094 grouped frames), commit 2
+	// adds 1 ref entry -> buffered byte details are stripped so catch-up keeps
+	// both commits for GC reference replay instead of overflowing.
+	l.invalidate()
+	finishScan7 := l.beginSeedScan()
+	dFill := newValueLogRefDelta()
+	for i := 0; i < valueLogSegmentLedgerMaxCatchupEntries-2; i++ {
+		dFill.addPtr(page.ValuePtr{
+			FileID: fid2,
+			Offset: uint64(4 + i*64),
+			Length: page.ValuePtrMarkGrouped(40, 0),
+		}, 1)
+	}
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, dFill)
+	releaseValueLogRefDelta(dFill)
+	fid3, _ := valuelog.EncodeFileID(0, 3)
+	dNext := newValueLogRefDelta()
+	dNext.addPtr(page.ValuePtr{FileID: fid3, Offset: 4, Length: page.ValuePtrMarkGrouped(40, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 51, 20, 52, 20, 7, dNext)
+	releaseValueLogRefDelta(dNext)
+	seededCum := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		7, 52, 20,
+	)
+	finishScan7()
+	if !seededCum {
+		t.Fatal("expected two-commit cumulative byte-detail overflow to strip buffered byte details and succeed for GC catch-up")
+	}
+	basis7Cum := valueLogSegmentLedgerBasis{commitSeq: 7, userRootPageID: 52, systemRootPageID: 20, incarnation: inc}
+	if _, _, _, okPlanCum := l.lookupPlanTotals(db, basis7Cum, nil); okPlanCum {
+		t.Fatal("expected liveBytesValid=false after cumulative refs-only catch-up fallback")
+	}
+	liveCum, _, okGCCum := l.lookupGCLiveAndRecoverable(db, basis7Cum, nil, 7, false, false)
+	if !okGCCum {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit after cumulative refs-only catch-up fallback")
+	}
+	if _, hasF2 := liveCum[fid2]; !hasF2 {
+		t.Fatalf("expected fid2 live after cumulative catch-up, got %v", liveCum)
+	}
+	if _, hasF3 := liveCum[fid3]; !hasF3 {
+		t.Fatalf("expected fid3 live after cumulative catch-up, got %v", liveCum)
+	}
+
+	// HIGH regression: Audit scans at commit S=5 while GC concurrently seeds a
+	// refs-only ledger at newer commit G=6 with minRecoverableCommitSeq=2,
+	// staging recoverable-only segment fidOld at G-1=5 (>= S). When the audit
+	// replays S=5 -> G=6 and upgrades liveBytesValid=true, fidOld MUST stay
+	// protected in staged so ValueLogGC cannot delete it while minRecSeq=2.
+	l.invalidate()
+	finishScan8 := l.beginSeedScan()
+	d6audit := newValueLogRefDelta()
+	d6audit.addPtr(page.ValuePtr{FileID: fid2, Offset: 4, Length: page.ValuePtrMarkGrouped(300, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, d6audit)
+	releaseValueLogRefDelta(d6audit)
+	// Concurrent GC seeds refs-only ledger at G=6 with fidOld staged at G-1=5.
+	gcSeedOK := l.seedAndCatchUpWithRecoverable(
+		basis6,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2},
+			fid2: {liveRefs: 1},
+		},
+		false,
+		2,
+		[]uint32{fidOld},
+		idx,
+		6, 51, 20,
+	)
+	if !gcSeedOK {
+		finishScan8()
+		t.Fatal("expected concurrent GC seed at G=6 to succeed")
+	}
+	// Stale audit finishes at S=5 (fidOld is absent from S=5 and from d6audit)
+	// and replays S=5 -> G=6 to upgrade liveBytesValid=true.
+	auditUpgradeOK := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		6, 51, 20,
+	)
+	finishScan8()
+	if !auditUpgradeOK {
+		t.Fatal("expected stale audit replay S=5 -> G=6 to upgrade liveBytesValid cleanly")
+	}
+	_, recAfterUpgrade, okUpgradeGC := l.lookupGCLiveAndRecoverable(db, basis6, nil, 2, false, true)
+	if !okUpgradeGC {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit at minRecSeq=2 after stale audit upgrade")
+	}
+	if _, hasOld := recAfterUpgrade[fidOld]; !hasOld {
+		t.Fatalf("CRITICAL: fidOld staged at G-1=5 by concurrent GC was dropped by stale audit replay S=5 -> G=6: rec=%v", recAfterUpgrade)
+	}
+	_, liveBytesUp, _, okPlanUp := l.lookupPlanTotals(db, basis6, nil)
+	if !okPlanUp || liveBytesUp[fid1] != 404 || liveBytesUp[fid2] != 304 {
+		t.Fatalf("expected upgraded live-byte totals exact after stale audit replay: ok=%v bytes=%v", okPlanUp, liveBytesUp)
+	}
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

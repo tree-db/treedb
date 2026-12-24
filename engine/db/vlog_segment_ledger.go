@@ -153,6 +153,7 @@ type valueLogSegmentLedger struct {
 	staged                     []valueLogSegmentLedgerStagedRetirement
 	catchup                    []valueLogLedgerCatchupStep
 	catchupEntries             int
+	catchupRefsOnly            bool
 	catchupOverflow            bool
 }
 
@@ -169,6 +170,7 @@ func (l *valueLogSegmentLedger) beginSeedScan() func() {
 				if l.seedScanActive.Load() == 0 {
 					l.catchup = nil
 					l.catchupEntries = 0
+					l.catchupRefsOnly = false
 					l.catchupOverflow = false
 				}
 				l.mu.Unlock()
@@ -718,10 +720,53 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 			return false
 		}
 	}
-	return l.valid &&
-		l.basis.commitSeq == viewCommitSeq &&
-		l.basis.userRootPageID == viewUserRootID &&
-		l.basis.systemRootPageID == viewSysRootID
+	if !l.valid ||
+		l.basis.commitSeq != viewCommitSeq ||
+		l.basis.userRootPageID != viewUserRootID ||
+		l.basis.systemRootPageID != viewSysRootID {
+		if prevValid {
+			l.valid = prevValid
+			l.liveBytesValid = prevLiveBytesValid
+			l.dirty = prevDirty
+			l.basis = prevBasis
+			l.minTrackedHistoryCommitSeq = prevMinTracked
+			l.totals = prevTotals
+			l.staged = prevStaged
+		}
+		return false
+	}
+	if prevValid && prevBasis.incarnation.samePhysical(seedBasis.incarnation) &&
+		prevMinTracked > 0 && prevMinTracked < seedBasis.commitSeq &&
+		prevBasis.commitSeq > seedBasis.commitSeq &&
+		l.minTrackedHistoryCommitSeq <= prevMinTracked {
+		// Conservatively merge any prior staged retirements at >= seedBasis.commitSeq
+		// (e.g., recoverable-only segments staged at G-1 by a concurrent GC seed at G > S)
+		// that were absent from both the stale audit snapshot at S and the replayed deltas.
+		var extraStaged []valueLogSegmentLedgerStagedRetirement
+		for _, s := range prevStaged {
+			if s.lastReachableCommitSeq >= seedBasis.commitSeq {
+				extraStaged = append(extraStaged, s)
+			}
+		}
+		if len(extraStaged) > 0 {
+			merged := append(append([]valueLogSegmentLedgerStagedRetirement(nil), l.staged...), extraStaged...)
+			if len(merged) > valueLogSegmentLedgerMaxStagedTotal {
+				merged = collapseValueLogSegmentLedgerStaged(merged)
+			}
+			if len(merged) > valueLogSegmentLedgerMaxStagedTotal {
+				l.valid = prevValid
+				l.liveBytesValid = prevLiveBytesValid
+				l.dirty = prevDirty
+				l.basis = prevBasis
+				l.minTrackedHistoryCommitSeq = prevMinTracked
+				l.totals = prevTotals
+				l.staged = prevStaged
+				return false
+			}
+			l.staged = merged
+		}
+	}
+	return true
 }
 
 func (l *valueLogSegmentLedger) lookupReferencedSet(db *DB, basis valueLogSegmentLedgerBasis) (map[uint32]struct{}, bool) {
@@ -977,19 +1022,30 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			l.catchup = nil
 			l.catchupEntries = 0
 		} else if !l.catchupOverflow {
-			estEntries := delta.estimatedLedgerCatchupEntries()
-			includeBytes := true
-			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
-				refEntries := delta.estimatedLedgerCatchupRefEntries()
-				if l.catchupEntries+refEntries <= valueLogSegmentLedgerMaxCatchupEntries {
-					estEntries = refEntries
-					includeBytes = false
+			includeBytes := !l.catchupRefsOnly
+			estEntries := delta.estimatedLedgerCatchupRefEntries()
+			if includeBytes {
+				estEntries = delta.estimatedLedgerCatchupEntries()
+			}
+			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.catchupRefsOnly {
+				// Strip byte detail from all already-buffered steps and switch
+				// the chain to refs-only so cumulative grouped frame detail
+				// never drops GC's reference catch-up chain.
+				refTotal := 0
+				for i := range l.catchup {
+					l.catchup[i].delta.stripByteDetailsForLedgerCatchup()
+					refTotal += l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
 				}
+				l.catchupEntries = refTotal
+				l.catchupRefsOnly = true
+				includeBytes = false
+				estEntries = delta.estimatedLedgerCatchupRefEntries()
 			}
 			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
 				l.catchupOverflow = true
 				l.catchup = nil
 				l.catchupEntries = 0
+				l.catchupRefsOnly = false
 			} else {
 				l.catchupEntries += estEntries
 				l.catchup = append(l.catchup, valueLogLedgerCatchupStep{

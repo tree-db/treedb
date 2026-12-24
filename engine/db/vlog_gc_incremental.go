@@ -450,6 +450,19 @@ func (d *valueLogRefDelta) cloneForLedgerCatchup(includeBytes bool) *valueLogRef
 	return out
 }
 
+func (d *valueLogRefDelta) stripByteDetailsForLedgerCatchup() {
+	if d == nil {
+		return
+	}
+	d.bytesExact = false
+	clear(d.byteInline[:d.byteInlineN])
+	d.byteInlineN = 0
+	d.byteChanges = nil
+	clear(d.groupedAddInline[:d.groupedAddInlineN])
+	d.groupedAddInlineN = 0
+	d.groupedAddOverflow = nil
+}
+
 func mergeValueLogByteDelta(dst *valueLogByteDelta, src valueLogByteDelta) {
 	if src.hasGrouped {
 		dst.hasGrouped = true

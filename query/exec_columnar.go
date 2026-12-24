@@ -2246,11 +2246,18 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		}
 	}()
 
-	var fastPreds []columnarFastPred
+	var (
+		fastPreds     []columnarFastPred
+		residualPreds []*CompiledExpr
+	)
 	if len(cp.lateMatColumnarFastFilter) > 0 {
 		fastPreds = make([]columnarFastPred, len(cp.lateMatColumnarFastFilter))
 		copy(fastPreds, cp.lateMatColumnarFastFilter)
+	} else if cp.lateMatFilter != nil {
+		fastPreds, residualPreds = compileColumnarFastFilterSplit(cp.lateMatFilter)
 	}
+	hasResidualFilter := len(residualPreds) > 0
+	infallibleFilter := isInfallibleTopNExpr(cp.lateMatFilter)
 	numFields := len(cp.lateMatScanFields)
 	var (
 		zonePreds            []collections.ColumnZonePredicate
@@ -2260,7 +2267,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		orderByZoneNullsLast bool
 		topKOrderSlot        = -1
 	)
-	if isInfallibleTopNExpr(cp.lateMatFilter) {
+	if infallibleFilter {
 		zonePreds = cp.extractColumnarZonePredicatesFor(cp.lateMatScanFields, cp.lateMatColumnarCols)
 		if topKLimit > 0 && len(cp.lateMatOrderBy) >= 1 {
 			allInfallibleOrderBy := true
@@ -2291,15 +2298,18 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		bindColumnarFastPredsToZone(fastPreds, cp.lateMatColumnarCols, zonePreds)
 	}
 	var filterOnlyCols []bool
-	if len(fastPreds) > 0 && len(zonePreds) > 0 {
+	if infallibleFilter && len(fastPreds) > 0 && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.lateMatColumnarCols))
+		for _, re := range residualPreds {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, ob := range cp.lateMatOrderBy {
 			collectCompiledExprSlots(ob.expr, nonFilterSlots)
 		}
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.lateMatScanFields, cp.lateMatColumnarCols, fastPreds, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
-	if len(fastPreds) > 0 {
+	if infallibleFilter && len(fastPreds) > 0 {
 		preFilter = buildColumnarPreFilterSpec(cp.lateMatColumnarCols, cp.lateMatFilter, fastPreds, cp.opts.NullSemantics, workers, false)
 	}
 
@@ -2362,16 +2372,31 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 			}
 			if ok {
 				workerMatch[workerID] = matched
-				for _, r := range matched {
+				for i, r := range matched {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
 					if r < 0 || r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {
 						continue
 					}
 					fillTupleFromColumnBatch(scratch.Tuple[:numFields], batch.Columns, r)
+					meta := RowMeta{ID: batch.DocIDs[r]}
+					if hasResidualFilter {
+						pass, rErr := evalResidualExprs(residualPreds, scratch.Tuple[:numFields], meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if rErr != nil {
+							return rErr
+						}
+						if !pass {
+							scratch.RowArena.Reset()
+							continue
+						}
+					}
 					if topKBound != nil && topKOrderSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[topKOrderSlot]) {
 						scratch.RowArena.Reset()
 						continue
 					}
-					meta := RowMeta{ID: batch.DocIDs[r]}
 					for oi, ob := range cp.lateMatOrderBy {
 						v, eErr := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 						if eErr != nil {

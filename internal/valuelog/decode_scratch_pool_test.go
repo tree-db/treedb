@@ -264,6 +264,43 @@ func TestFileDecodeScratch_BoundsGlobalRetentionAcrossManyFiles(t *testing.T) {
 	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
 		t.Fatalf("closed/zombie files leaked global budget: got=%d want=%d", got, beforeGlobal)
 	}
+
+	// Net-delta replacement: with only 64 KiB of global headroom remaining,
+	// a file already holding a 64 KiB primary must still be allowed to replace
+	// it with a 128 KiB buffer (charging only the +64 KiB net increase).
+	target := &File{}
+	t.Cleanup(target.dropReadCaches)
+	target.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
+	fillerCount := int((fileDecodeScratchGlobalMaxBytes - beforeGlobal - fileDecodeScratchRetainMaxBytes) / fileDecodeScratchRetainMaxBytes)
+	fillers := make([]*File, 0, fillerCount)
+	for i := 0; i < fillerCount; i++ {
+		ff := &File{}
+		ff.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+		fillers = append(fillers, ff)
+	}
+	t.Cleanup(func() {
+		for _, ff := range fillers {
+			ff.dropReadCaches()
+		}
+	})
+	// Headroom is now exactly 64 KiB; target holds 64 KiB primary + 64 KiB spare?
+	// No, target holds only 64 KiB primary, so replacing with 128 KiB trims the
+	// displaced 64 KiB spare and grows retained bytes by exactly +64 KiB.
+	target.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	if got := cap(target.decodeScratch); got != fileDecodeScratchRetainMaxBytes {
+		t.Fatalf("net-delta replacement cap=%d want %d (global=%d/%d)",
+			got, fileDecodeScratchRetainMaxBytes, fileDecodeScratchGlobalBytes.Load(), fileDecodeScratchGlobalMaxBytes)
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("net-delta replacement exceeded global cap: got=%d want<=%d", got, fileDecodeScratchGlobalMaxBytes)
+	}
+	target.dropReadCaches()
+	for _, ff := range fillers {
+		ff.dropReadCaches()
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("global bytes after net-delta cleanup=%d want %d", got, beforeGlobal)
+	}
 }
 
 func TestFileDecodeScratch_ReusesLargeBuffer(t *testing.T) {

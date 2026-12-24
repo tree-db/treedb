@@ -750,52 +750,103 @@ func (f *File) stashDecodeScratchLocked(buf []byte) {
 		putDecodeScratch(buf)
 		return
 	}
-	if !tryReserveFileDecodeScratchGlobal(int64(cap(buf))) {
+
+	// Compute the post-replacement and post-trim buffer layout on the stack so
+	// we only reserve the positive net delta against the process-wide budget
+	// (allowing a larger buffer to replace a smaller primary with tight
+	// headroom) and refund any net decrease cleanly.
+	oldTotal := int64(cap(f.decodeScratch))
+	for _, spare := range f.decodeScratchSpare {
+		oldTotal += int64(cap(spare))
+	}
+
+	nextPrimary := f.decodeScratch
+	var nextSpares [fileDecodeScratchSpareKeep][]byte
+	nextSpareCount := copy(nextSpares[:], f.decodeScratchSpare)
+	var evicted [fileDecodeScratchSpareKeep + 2][]byte
+	evictedCount := 0
+
+	if cap(nextPrimary) == 0 {
+		nextPrimary = buf
+	} else {
+		candidate := buf
+		if cap(candidate) > cap(nextPrimary) {
+			nextPrimary, candidate = candidate, nextPrimary
+		}
+		if nextSpareCount < fileDecodeScratchSpareKeep {
+			nextSpares[nextSpareCount] = candidate[:0]
+			nextSpareCount++
+		} else {
+			evicted[evictedCount] = candidate
+			evictedCount++
+		}
+	}
+
+	newTotal := int64(cap(nextPrimary))
+	for i := 0; i < nextSpareCount; i++ {
+		newTotal += int64(cap(nextSpares[i]))
+	}
+	for newTotal > fileDecodeScratchRetainMaxBytes && nextSpareCount > 0 {
+		nextSpareCount--
+		dropped := nextSpares[nextSpareCount]
+		nextSpares[nextSpareCount] = nil
+		newTotal -= int64(cap(dropped))
+		evicted[evictedCount] = dropped
+		evictedCount++
+	}
+	if newTotal > fileDecodeScratchRetainMaxBytes && cap(nextPrimary) > 0 {
+		dropped := nextPrimary
+		nextPrimary = nil
+		newTotal -= int64(cap(dropped))
+		evicted[evictedCount] = dropped
+		evictedCount++
+	}
+
+	delta := newTotal - oldTotal
+	if delta > 0 && !tryReserveFileDecodeScratchGlobal(delta) {
 		putDecodeScratch(buf)
 		return
 	}
-	if cap(f.decodeScratch) == 0 {
-		f.decodeScratch = buf
-		if len(f.decodeScratchSpare) != 0 {
-			f.trimDecodeScratchLocked()
+
+	f.decodeScratch = nextPrimary
+	if nextSpareCount == 0 {
+		clear(f.decodeScratchSpare)
+		f.decodeScratchSpare = f.decodeScratchSpare[:0]
+	} else {
+		if cap(f.decodeScratchSpare) < nextSpareCount {
+			f.decodeScratchSpare = make([][]byte, nextSpareCount)
+		} else {
+			if len(f.decodeScratchSpare) > nextSpareCount {
+				clear(f.decodeScratchSpare[nextSpareCount:])
+			}
+			f.decodeScratchSpare = f.decodeScratchSpare[:nextSpareCount]
 		}
-		return
+		copy(f.decodeScratchSpare, nextSpares[:nextSpareCount])
 	}
-	if cap(buf) > cap(f.decodeScratch) {
-		old := f.decodeScratch
-		f.decodeScratch = buf
-		buf = old
+	if delta < 0 {
+		releaseFileDecodeScratchGlobal(-delta)
 	}
-	if len(f.decodeScratchSpare) < fileDecodeScratchSpareKeep {
-		f.decodeScratchSpare = append(f.decodeScratchSpare, buf[:0])
-		f.trimDecodeScratchLocked()
-		return
+	for i := 0; i < evictedCount; i++ {
+		putDecodeScratch(evicted[i])
 	}
-	releaseFileDecodeScratchGlobal(int64(cap(buf)))
-	putDecodeScratch(buf)
-	f.trimDecodeScratchLocked()
 }
 
-func (f *File) trimDecodeScratchLocked() {
-	total := cap(f.decodeScratch)
-	for _, spare := range f.decodeScratchSpare {
-		total += cap(spare)
+func (f *File) dropDecodeScratch() {
+	if f == nil {
+		return
 	}
-	for total > fileDecodeScratchRetainMaxBytes && len(f.decodeScratchSpare) > 0 {
-		last := len(f.decodeScratchSpare) - 1
-		buf := f.decodeScratchSpare[last]
-		f.decodeScratchSpare[last] = nil
-		f.decodeScratchSpare = f.decodeScratchSpare[:last]
-		total -= cap(buf)
-		releaseFileDecodeScratchGlobal(int64(cap(buf)))
-		putDecodeScratch(buf)
-	}
-	if total > fileDecodeScratchRetainMaxBytes && cap(f.decodeScratch) > 0 {
-		buf := f.decodeScratch
+	f.scratchMu.Lock()
+	if f.decodeScratch != nil {
+		releaseFileDecodeScratchGlobal(int64(cap(f.decodeScratch)))
+		putDecodeScratch(f.decodeScratch)
 		f.decodeScratch = nil
-		releaseFileDecodeScratchGlobal(int64(cap(buf)))
-		putDecodeScratch(buf)
 	}
+	for _, scratch := range f.decodeScratchSpare {
+		releaseFileDecodeScratchGlobal(int64(cap(scratch)))
+		putDecodeScratch(scratch)
+	}
+	f.decodeScratchSpare = nil
+	f.scratchMu.Unlock()
 }
 
 func (f *File) decodeScratchRetainedLocked() (buffers int, bytes uint64) {
@@ -1184,18 +1235,7 @@ func (f *File) dropReadCaches() {
 	if cache != nil {
 		cache.clear()
 	}
-	f.scratchMu.Lock()
-	if f.decodeScratch != nil {
-		releaseFileDecodeScratchGlobal(int64(cap(f.decodeScratch)))
-		putDecodeScratch(f.decodeScratch)
-		f.decodeScratch = nil
-	}
-	for _, scratch := range f.decodeScratchSpare {
-		releaseFileDecodeScratchGlobal(int64(cap(scratch)))
-		putDecodeScratch(scratch)
-	}
-	f.decodeScratchSpare = nil
-	f.scratchMu.Unlock()
+	f.dropDecodeScratch()
 }
 
 // Close consumes the original physical handles once. Failed mappings and the

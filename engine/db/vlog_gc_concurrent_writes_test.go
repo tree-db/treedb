@@ -134,3 +134,51 @@ func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvatio
 		})
 	}
 }
+
+func TestCaptureRecoverableRootSetLockingPublishPrepare_NoDeadlockWhenDurablePublishHeld(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	// Simulate a private grouped producer holding durablePublishMu while needing
+	// nested publishPrepareMu admission; captureRecoverableRootSetLockingPublishPrepare
+	// must never block on durablePublishMu while holding publishPrepareMu.
+	database.durablePublishMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		database.maintenanceMu.Lock()
+		defer database.maintenanceMu.Unlock()
+		set, err := database.captureRecoverableRootSetLockingPublishPrepare(context.Background())
+		if err != nil {
+			done <- err
+			return
+		}
+		database.publishPrepareMu.Unlock()
+		set.Release()
+		done <- nil
+	}()
+
+	// Hold durablePublishMu briefly and acquire nested publishPrepareMu admission
+	// (which would deadlock if the goroutine held publishPrepareMu while waiting
+	// on durablePublishMu).
+	time.Sleep(3 * time.Millisecond)
+	database.publishPrepareMu.RLockNested()
+	database.publishPrepareMu.RUnlock()
+	database.durablePublishMu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("captureRecoverableRootSetLockingPublishPrepare: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("captureRecoverableRootSetLockingPublishPrepare deadlocked while durablePublishMu was held")
+	}
+}

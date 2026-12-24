@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
@@ -283,7 +284,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			return nil, err
 		}
 		db.publishPrepareMu.Lock()
-		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHint(stable)
+		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true)
 		if err != nil {
 			db.publishPrepareMu.Unlock()
 			if closeErr := stable.Close(); closeErr != nil {
@@ -305,6 +306,21 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 				}
 				return nil, waitErr
 			}
+		} else if attempt+1 < recoverableRootSetCaptureAttempts {
+			// Yield briefly outside publishPrepareMu so any in-flight durable
+			// publisher holding durablePublishMu that needs nested
+			// publishPrepareMu admission can complete cleanly before retry.
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if closeErr := stable.Close(); closeErr != nil {
+					db.retainOriginalCleanupError(closeErr)
+					return nil, errors.Join(ctx.Err(), closeErr)
+				}
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	if closeErr := stable.Close(); closeErr != nil {
@@ -320,6 +336,10 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 }
 
 func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
+	return db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, false)
+}
+
+func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, publishPrepareHeld bool) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
 	metadata := db.valueLogIdentityPins.MetadataOwner()
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(RecoverableRootSet{})))
 	if err := metadata.AddPending(charge); err != nil {
@@ -408,7 +428,13 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 		set.resources = append(set.resources, visibleResources)
 	}
 
-	db.durablePublishMu.Lock()
+	if publishPrepareHeld {
+		if !db.durablePublishMu.TryLock() {
+			return nil, true, nil, 0, nil
+		}
+	} else {
+		db.durablePublishMu.Lock()
+	}
 	db.rootReuseMu.RLock()
 	if db.idx.Load() != stable.idx {
 		db.rootReuseMu.RUnlock()
@@ -584,7 +610,13 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	if !ok || current != state || db.idx.Load() != stable.idx || db.systemRootPublishEpoch.Load() != systemRootEpoch {
 		return nil, true, nil, 0, nil
 	}
-	db.durablePublishMu.Lock()
+	if publishPrepareHeld {
+		if !db.durablePublishMu.TryLock() {
+			return nil, true, nil, 0, nil
+		}
+	} else {
+		db.durablePublishMu.Lock()
+	}
 	currentDurable := db.recoverableDurableBasisLocked()
 	currentMatches := durable.equal(currentDurable)
 	db.durablePublishMu.Unlock()

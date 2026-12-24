@@ -525,6 +525,8 @@ type CollectionManager struct {
 	// stream, write keys are reserved in txnInFlightKeys under txnCommitMu and
 	// the lock is released across nativeJSON.Begin/validation/ntx.Commit().
 	txnCommitMu         sync.RWMutex
+	txnRowLocks         atomic.Pointer[txnRowLockTable]
+	txnCommitShards     atomic.Pointer[txnCommitShardTable]
 	txnCommitSerialized bool
 	txnCommitInFlight   atomic.Bool
 	txnInFlightCount    int64
@@ -538,6 +540,8 @@ type CollectionManager struct {
 	txnKeyVerPruneAt    int
 	txnActiveMu         sync.Mutex
 	txnActiveSeqs       map[*Transaction]uint64
+	txnMinActiveSeq     atomic.Uint64
+	txnActiveRecomputes atomic.Uint64
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex
@@ -3074,9 +3078,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	m.bgCompactionMu.Unlock()
 	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
-	if v, ok := txnManagerRowLocks.LoadAndDelete(m); ok {
-		v.(*txnRowLockTable).wakeAllAndClear()
-	}
+	m.closeTxnRowLocks()
 	txnManagerRebaseCounters.Delete(m)
 	m.closeChangeStreams()
 	m.StopTTLSweeper()

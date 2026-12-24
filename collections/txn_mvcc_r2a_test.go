@@ -54,8 +54,8 @@ func TestTxnKeyVer_PruneAndNoFalseConflictBeyond65536(t *testing.T) {
 	mgr.unregisterActiveTxn(writerTx)
 	mgr.activeTxnCount.Add(-1)
 
-	if mgr.txnEvictedSeq != 0 {
-		t.Fatalf("expected txnEvictedSeq == 0 while oldTx is open with %d keys, got %d", totalKeys, mgr.txnEvictedSeq)
+	if evicted := w6c4TxnEvictedSeq(mgr); evicted != 0 {
+		t.Fatalf("expected txnEvictedSeq == 0 while oldTx is open with %d keys, got %d", totalKeys, evicted)
 	}
 	if oldTx.checkKeyVersionConflictLocked("orders", "unrelated-key") {
 		t.Fatalf("false-positive conflict on unrelated key after %d committed keys", totalKeys)
@@ -98,14 +98,14 @@ func TestTxnKeyVer_PruneAndNoFalseConflictBeyond65536(t *testing.T) {
 	mgr.unregisterActiveTxn(writer2)
 	mgr.activeTxnCount.Add(-1)
 
-	if got := len(mgr.txnKeyVer); got != 1 {
+	if got := w6c4TxnKeyVerLen(mgr); got != 1 {
 		t.Fatalf("expected stale entries <= newTx.startSeq to be pruned leaving 1 entry, got %d", got)
 	}
-	if mgr.txnEvictedSeq != 0 {
-		t.Fatalf("expected txnEvictedSeq == 0 after prune, got %d", mgr.txnEvictedSeq)
+	if evicted := w6c4TxnEvictedSeq(mgr); evicted != 0 {
+		t.Fatalf("expected txnEvictedSeq == 0 after prune, got %d", evicted)
 	}
-	if mgr.txnKeyVerPruneAt != txnKeyVerMaxEntries {
-		t.Fatalf("expected txnKeyVerPruneAt reset to %d, got %d", txnKeyVerMaxEntries, mgr.txnKeyVerPruneAt)
+	if pruneSum := w6c4TxnKeyVerPruneAtSum(mgr); pruneSum != txnKeyVerMaxEntries {
+		t.Fatalf("expected txnKeyVerPruneAt reset to %d, got %d", txnKeyVerMaxEntries, pruneSum)
 	}
 	if !newTx.checkKeyVersionConflictLocked("orders", "after-prune") {
 		t.Fatalf("expected true conflict on after-prune key")
@@ -324,7 +324,7 @@ func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
 			}()
 
 			<-entered
-			if !mgr.txnCommitInFlight.Load() {
+			if !w6c4TxnHasCommitInFlight(mgr) {
 				close(release)
 				t.Fatalf("expected txnCommitInFlight == true while writer holds txnCommitMu")
 			}
@@ -383,15 +383,20 @@ func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
 }
 
 func BenchmarkTxnRowLockTableStriped(b *testing.B) {
-	mgr := &CollectionManager{}
-	tbl := getRowLockTable(mgr)
-	defer txnManagerRowLocks.Delete(mgr)
+	tbl := &txnRowLockTable{}
 
+	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
-		tx := &Transaction{manager: mgr}
+		tx := &Transaction{}
 		key := txnKeyID{collection: "items", docID: fmt.Sprintf("k-%p", tx)}
+		if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+			b.Fatalf("warmup tryAcquire failed")
+		}
+		tbl.releaseOne(tx, key)
 		for pb.Next() {
-			tbl.tryAcquire(key, tx, RowLockModeUpdate)
+			if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+				b.Fatalf("tryAcquire failed")
+			}
 			tbl.releaseOne(tx, key)
 		}
 	})

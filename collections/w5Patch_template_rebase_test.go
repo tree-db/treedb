@@ -1345,7 +1345,7 @@ func TestW5Patch_StageReadCommittedRebase_MutatingCallbackIsolation(t *testing.T
 
 	tx.mu.Lock()
 	st := tx.collections["accounts"]
-	snapDoc := string(st.snapDocCache["1"])
+	snapDoc := string(st.snapBaseline["1"].doc)
 	w1 := st.writes["1"]
 	tx.mu.Unlock()
 	if snapDoc != `{"balance":100}` {

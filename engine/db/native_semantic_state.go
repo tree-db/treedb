@@ -236,6 +236,19 @@ type NativePreparedPublication struct {
 	// application locks. It grants no assignment or installation authority.
 	// The publisher detaches it before calling, including on assigned failure.
 	ObserveAssigned func(uint64) error
+	// BeforeLogicalInstall runs once synchronously immediately before
+	// publishing the logical COW cut (after checkpoint admission waits,
+	// rollover/pressure retries, canonical preparation, and command-WAL append
+	// have all completed). Callers pair it with AfterLogicalInstall to fence
+	// snapshot-cut capture against sequence advancement across only the short
+	// cut swap. The publisher detaches it before calling and on every exit.
+	BeforeLogicalInstall func()
+	// AfterLogicalInstall runs once synchronously immediately after the
+	// logical COW cut installation attempt finishes (with installed == true iff
+	// the new cut became visible), before releasing writer gates or entering
+	// any checkpoint or WAL durability wait. The publisher detaches it before
+	// calling and on every exit.
+	AfterLogicalInstall func(installed bool)
 	// BeforeDurableWait runs once synchronously on the publisher goroutine after
 	// logical COW installation and durable WAL registration have succeeded and
 	// writer/publication gates have been released, immediately before awaiting

@@ -751,36 +751,19 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		// Simulate an in-flight writer with an unallocated slot.ch.
 		key := txnKeyID{collection: "accounts", docID: "1"}
 		slot := &txnInFlightSlot{}
-		mgr.txnCommitMu.Lock()
-		if mgr.txnInFlightKeys == nil {
-			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
-		}
-		mgr.txnInFlightKeys[key] = slot
-		mgr.txnInFlightCount++
-		mgr.txnCommitInFlight.Store(true)
-		mgr.txnCommitMu.Unlock()
+		w6c4TxnInjectInFlightSlot(mgr, key, slot)
 
 		done := make(chan error, 1)
 		go func() { done <- tx1.Commit(ctx) }()
 
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			mgr.txnCommitMu.Lock()
-			allocated := slot.ch != nil
-			mgr.txnCommitMu.Unlock()
+			allocated := slot.hasWaitCh()
 			if allocated {
 				break
 			}
 			if time.Now().After(deadline) {
-				mgr.txnCommitMu.Lock()
-				delete(mgr.txnInFlightKeys, key)
-				if slot.ch != nil {
-					close(slot.ch)
-					slot.ch = nil
-				}
-				mgr.txnInFlightCount--
-				mgr.txnCommitInFlight.Store(false)
-				mgr.txnCommitMu.Unlock()
+				w6c4TxnRemoveInFlightSlot(mgr, key, slot)
 				t.Fatalf("timed out waiting for lazy slot.ch allocation")
 			}
 			time.Sleep(time.Millisecond)
@@ -792,14 +775,7 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		case <-time.After(15 * time.Millisecond):
 		}
 
-		mgr.txnCommitMu.Lock()
-		delete(mgr.txnInFlightKeys, key)
-		ch := slot.ch
-		slot.ch = nil
-		mgr.txnInFlightCount--
-		mgr.txnCommitInFlight.Store(false)
-		mgr.txnCommitMu.Unlock()
-		close(ch)
+		w6c4TxnRemoveInFlightSlot(mgr, key, slot)
 
 		select {
 		case got := <-done:
@@ -1726,35 +1702,15 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 
 		key := txnKeyID{collection: "accounts", docID: "1"}
 		slot := &txnInFlightSlot{}
-		mgr.txnCommitMu.Lock()
-		if mgr.txnInFlightKeys == nil {
-			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
-		}
-		mgr.txnInFlightKeys[key] = slot
-		mgr.txnInFlightCount++
-		mgr.txnCommitInFlight.Store(true)
-		mgr.txnCommitMu.Unlock()
-		defer func() {
-			mgr.txnCommitMu.Lock()
-			delete(mgr.txnInFlightKeys, key)
-			if slot.ch != nil {
-				close(slot.ch)
-				slot.ch = nil
-			}
-			mgr.txnInFlightCount--
-			mgr.txnCommitInFlight.Store(false)
-			mgr.txnCommitMu.Unlock()
-		}()
+		w6c4TxnInjectInFlightSlot(mgr, key, slot)
+		defer w6c4TxnRemoveInFlightSlot(mgr, key, slot)
 
 		done := make(chan error, 1)
 		go func() { done <- tx.Commit(context.Background()) }()
 
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			mgr.txnCommitMu.Lock()
-			allocated := slot.ch != nil
-			mgr.txnCommitMu.Unlock()
-			if allocated {
+			if slot.hasWaitCh() {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -1982,27 +1938,10 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 
 		key := txnKeyID{collection: "accounts", docID: "1"}
 		slot := &txnInFlightSlot{}
-		mgr.txnCommitMu.Lock()
-		if mgr.txnInFlightKeys == nil {
-			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
-		}
-		mgr.txnInFlightKeys[key] = slot
-		mgr.txnInFlightCount++
-		mgr.txnCommitInFlight.Store(true)
-		mgr.txnCommitMu.Unlock()
+		w6c4TxnInjectInFlightSlot(mgr, key, slot)
 
 		releaseSlot := func() {
-			mgr.txnCommitMu.Lock()
-			if cur, ok := mgr.txnInFlightKeys[key]; ok && cur == slot {
-				delete(mgr.txnInFlightKeys, key)
-				if slot.ch != nil {
-					close(slot.ch)
-					slot.ch = nil
-				}
-				mgr.txnInFlightCount--
-				mgr.txnCommitInFlight.Store(mgr.txnInFlightCount > 0)
-			}
-			mgr.txnCommitMu.Unlock()
+			w6c4TxnRemoveInFlightSlot(mgr, key, slot)
 		}
 		defer releaseSlot()
 
@@ -2011,10 +1950,7 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			mgr.txnCommitMu.Lock()
-			allocated := slot.ch != nil
-			mgr.txnCommitMu.Unlock()
-			if allocated {
+			if slot.hasWaitCh() {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -2072,27 +2008,10 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 
 		key := txnKeyID{collection: "accounts", docID: "1"}
 		slot := &txnInFlightSlot{}
-		mgr.txnCommitMu.Lock()
-		if mgr.txnInFlightKeys == nil {
-			mgr.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot)
-		}
-		mgr.txnInFlightKeys[key] = slot
-		mgr.txnInFlightCount++
-		mgr.txnCommitInFlight.Store(true)
-		mgr.txnCommitMu.Unlock()
+		w6c4TxnInjectInFlightSlot(mgr, key, slot)
 
 		releaseSlot := func() {
-			mgr.txnCommitMu.Lock()
-			if cur, ok := mgr.txnInFlightKeys[key]; ok && cur == slot {
-				delete(mgr.txnInFlightKeys, key)
-				if slot.ch != nil {
-					close(slot.ch)
-					slot.ch = nil
-				}
-				mgr.txnInFlightCount--
-				mgr.txnCommitInFlight.Store(mgr.txnInFlightCount > 0)
-			}
-			mgr.txnCommitMu.Unlock()
+			w6c4TxnRemoveInFlightSlot(mgr, key, slot)
 		}
 		defer releaseSlot()
 
@@ -2101,10 +2020,7 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			mgr.txnCommitMu.Lock()
-			allocated := slot.ch != nil
-			mgr.txnCommitMu.Unlock()
-			if allocated {
+			if slot.hasWaitCh() {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -2180,17 +2096,17 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		}
 
 		// Calling getRowLockTable after Close must return a retired table and
-		// must not leave an entry in txnManagerRowLocks.
+		// must not retain a table on mgr.txnRowLocks.
 		afterTbl := getRowLockTable(mgr)
 		if _, _, _, closed := afterTbl.tryAcquireCore(key, waiter, RowLockModeUpdate, true); !closed {
 			_ = holder.Abort()
 			_ = waiter.Abort()
 			t.Fatalf("post-close getRowLockTable returned non-retired table")
 		}
-		if _, present := txnManagerRowLocks.Load(mgr); present {
+		if mgr.txnRowLocks.Load() != nil {
 			_ = holder.Abort()
 			_ = waiter.Abort()
-			t.Fatalf("post-close getRowLockTable leaked entry in txnManagerRowLocks")
+			t.Fatalf("post-close getRowLockTable retained entry on mgr.txnRowLocks")
 		}
 
 		_ = holder.Abort()

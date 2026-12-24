@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -139,19 +141,42 @@ func rowLockModesConflict(held, requested RowLockMode) bool {
 	return held.isExclusive() || requested.isExclusive()
 }
 
-var txnManagerRowLocks sync.Map // *CollectionManager -> *txnRowLockTable
-
-type txnRowLockEntry struct {
-	holders map[*Transaction]RowLockMode
-	waitCh  chan struct{}
+var txnRowLockEntryPool = sync.Pool{
+	New: func() any {
+		return &txnRowLockEntry{}
+	},
 }
 
-const txnRowLockShards = 64
+func getTxnRowLockEntry() *txnRowLockEntry {
+	return txnRowLockEntryPool.Get().(*txnRowLockEntry)
+}
+
+func putTxnRowLockEntry(entry *txnRowLockEntry) {
+	entry.owner = nil
+	entry.ownerMode = RowLockModeNone
+	entry.holders = nil
+	entry.waitCh = nil
+	txnRowLockEntryPool.Put(entry)
+}
+
+type txnRowLockEntry struct {
+	owner     *Transaction
+	ownerMode RowLockMode
+	holders   map[*Transaction]RowLockMode // nil unless >= 2 concurrent shared holders exist
+	waitCh    chan struct{}                // lazily allocated under shard mu only when a waiter blocks
+}
+
+const (
+	txnRowLockShards                      = 64
+	txnRowLockShardIdleResetPeakThreshold = 1024
+)
 
 type txnRowLockShard struct {
-	mu      sync.Mutex
-	retired bool
-	locks   map[txnKeyID]*txnRowLockEntry
+	mu          sync.Mutex
+	retired     bool
+	locks       map[txnKeyID]*txnRowLockEntry
+	peakEntries int
+	_           [64]byte // cache-line padding to prevent false sharing across shards
 }
 
 type txnRowLockWaiter struct {
@@ -160,11 +185,463 @@ type txnRowLockWaiter struct {
 	holders []*Transaction
 }
 
+const (
+	txnKeyVerShards                     = 64
+	txnKeyVerMaxEntries                 = 65536
+	txnKeyVerHardMaxEntries             = 4 * 1024 * 1024
+	txnKeyVerShardMaxEntries            = txnKeyVerMaxEntries / txnKeyVerShards
+	txnKeyVerShardHardMaxEntries        = txnKeyVerHardMaxEntries / txnKeyVerShards
+	txnKeyVerIncrementalPruneThreshold  = 4096
+	txnKeyVerIncrementalPruneShards     = 2
+	txnKeyVerIncrementalPruneMaxEntries = 128
+	txnCollectionVerPruneThreshold      = 1024
+)
+
+type txnKeyVerEntry struct {
+	ver uint64
+}
+
+type txnKeyVerShard struct {
+	mu                    sync.Mutex
+	keyVer                map[txnKeyID]*txnKeyVerEntry
+	inFlight              map[txnKeyID]*txnInFlightSlot
+	pruneAt               int
+	peakEntries           int
+	inFlightPeak          int
+	evictedSeq            uint64
+	minVer                uint64
+	minVerAtomic          atomic.Uint64
+	pruneScannedSeq       uint64
+	pruneScannedSeqAtomic atomic.Uint64
+	pruneEmptyScans       uint8
+	_                     [64]byte // cache-line padding to prevent false sharing across shards
+}
+
+func (s *txnKeyVerShard) setMinVerLocked(ver uint64) {
+	s.minVer = ver
+	s.minVerAtomic.Store(ver)
+}
+
+func (s *txnKeyVerShard) setPruneScannedSeqLocked(seq uint64) {
+	s.pruneScannedSeq = seq
+	s.pruneScannedSeqAtomic.Store(seq)
+}
+
+type txnCommitShardTable struct {
+	shards                  [txnKeyVerShards]txnKeyVerShard
+	dirtyMask               atomic.Uint64
+	nativeSeqFence          sync.RWMutex
+	colVerMu                sync.Mutex
+	colVerDirty             atomic.Bool
+	inFlightCols            map[string]int
+	collectionVer           map[string]uint64
+	colVerPruneAt           int
+	inFlightCount           atomic.Int64
+	commitSerialized        atomic.Bool
+	evictedSeqMax           atomic.Uint64
+	totalKeyVer             atomic.Int64
+	reclaimShardScans       atomic.Uint64
+	pruneCursor             atomic.Uint32
+	incrementalPruneLocks   atomic.Uint64
+	incrementalPruneEntries atomic.Uint64
+}
+
+func txnKeyShardIndex(colName, docKey string) int {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(colName); i++ {
+		h ^= uint64(colName[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(docKey); i++ {
+		h ^= uint64(docKey[i])
+		h *= prime64
+	}
+	return int(h & (txnKeyVerShards - 1))
+}
+
+func (cs *txnCommitShardTable) hasCommitInFlight() bool {
+	return cs.inFlightCount.Load() > 0 || cs.commitSerialized.Load()
+}
+
+func (cs *txnCommitShardTable) recordEvictedSeq(seq uint64) {
+	for {
+		cur := cs.evictedSeqMax.Load()
+		if seq <= cur || cs.evictedSeqMax.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func (cs *txnCommitShardTable) lockShardMask(mask uint64) {
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		cs.shards[idx].mu.Lock()
+	}
+}
+
+func (cs *txnCommitShardTable) unlockShardMask(mask uint64) {
+	for m := mask; m != 0; {
+		idx := 63 - bits.LeadingZeros64(m)
+		cs.shards[idx].mu.Unlock()
+		m &^= uint64(1) << uint(idx)
+	}
+}
+
+func (cs *txnCommitShardTable) markShardDirty(idx int) {
+	bit := uint64(1) << uint(idx)
+	if cs.dirtyMask.Load()&bit != 0 {
+		return
+	}
+	cs.dirtyMask.Or(bit)
+}
+
+func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
+	for {
+		cur := cs.totalKeyVer.Load()
+		if cur >= txnKeyVerHardMaxEntries {
+			return false
+		}
+		if cs.totalKeyVer.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
+	deleted := 0
+	var minRemaining uint64
+	for k, e := range s.keyVer {
+		if e == nil || e.ver <= minSeq {
+			delete(s.keyVer, k)
+			deleted++
+			continue
+		}
+		if minRemaining == 0 || e.ver < minRemaining {
+			minRemaining = e.ver
+		}
+	}
+	s.setMinVerLocked(minRemaining)
+	s.setPruneScannedSeqLocked(0)
+	s.pruneEmptyScans = 0
+	if deleted > 0 {
+		cs.totalKeyVer.Add(-int64(deleted))
+	}
+	return deleted
+}
+
+// pruneStaleIncremental performs a bounded non-blocking TryLock sweep over up
+// to txnKeyVerIncrementalPruneShards dirty non-held shards (capped at
+// txnKeyVerIncrementalPruneMaxEntries total entries examined per call) when
+// totalKeyVer is above txnKeyVerIncrementalPruneThreshold. Shards whose
+// conservative lower bound minVerAtomic is 0 or > minSeq are skipped lock-free
+// in O(1) without acquiring s.mu. It only deletes entries <= minSeq and never
+// advances any eviction watermark.
+func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uint64) int {
+	if cs.totalKeyVer.Load() < txnKeyVerIncrementalPruneThreshold {
+		return 0
+	}
+	dirty := cs.dirtyMask.Load() &^ heldMask
+	if dirty == 0 {
+		return 0
+	}
+	start := int(cs.pruneCursor.Add(txnKeyVerIncrementalPruneShards)-txnKeyVerIncrementalPruneShards) & (txnKeyVerShards - 1)
+	reclaimed := 0
+	probed := 0
+	budget := txnKeyVerIncrementalPruneMaxEntries
+	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards && budget > 0; step++ {
+		idx := (start + step) & (txnKeyVerShards - 1)
+		if dirty&(uint64(1)<<uint(idx)) == 0 {
+			continue
+		}
+		s := &cs.shards[idx]
+		// Lock-free O(1) skip when empty, when every retained entry has
+		// ver > minSeq (e.g. an old snapshot pins minSeq below all versions),
+		// or when bounded sampling already confirmed no stale entries at minSeq.
+		if minV := s.minVerAtomic.Load(); minV == 0 || minSeq < minV || minSeq <= s.pruneScannedSeqAtomic.Load() {
+			continue
+		}
+		if !s.mu.TryLock() {
+			continue
+		}
+		cs.incrementalPruneLocks.Add(1)
+		probed++
+		if len(s.keyVer) > 0 && s.minVer != 0 && minSeq >= s.minVer && minSeq > s.pruneScannedSeq {
+			deleted := 0
+			examined := 0
+			var minRemaining uint64
+			completed := true
+			for k, e := range s.keyVer {
+				if examined >= budget {
+					completed = false
+					break
+				}
+				examined++
+				if e == nil || e.ver <= minSeq {
+					delete(s.keyVer, k)
+					deleted++
+					continue
+				}
+				if minRemaining == 0 || e.ver < minRemaining {
+					minRemaining = e.ver
+				}
+			}
+			budget -= examined
+			if examined > 0 {
+				cs.incrementalPruneEntries.Add(uint64(examined))
+			}
+			if completed {
+				s.setMinVerLocked(minRemaining)
+				s.setPruneScannedSeqLocked(0)
+				s.pruneEmptyScans = 0
+			} else if deleted > 0 {
+				s.pruneEmptyScans = 0
+			} else {
+				s.pruneEmptyScans++
+				if s.pruneEmptyScans >= 2 {
+					s.setPruneScannedSeqLocked(minSeq)
+					s.pruneEmptyScans = 0
+				}
+			}
+			if deleted > 0 {
+				cs.totalKeyVer.Add(-int64(deleted))
+				reclaimed += deleted
+				updateShardPruneAtLocked(s)
+				if len(s.keyVer) == 0 && s.peakEntries > txnKeyVerShardMaxEntries {
+					s.keyVer = nil
+					s.peakEntries = 0
+				}
+			}
+		} else if len(s.keyVer) == 0 && s.minVer != 0 {
+			s.setMinVerLocked(0)
+			s.setPruneScannedSeqLocked(0)
+			s.pruneEmptyScans = 0
+		}
+		s.mu.Unlock()
+	}
+	return reclaimed
+}
+
+func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx int, minSeq uint64, scannedMask *uint64) int {
+	// 1. Prune any other un-scanned shards already held by the caller in heldMask.
+	otherHeld := heldMask &^ (uint64(1) << uint(curIdx)) &^ *scannedMask
+	for m := otherHeld; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		*scannedMask |= uint64(1) << uint(idx)
+		other := &cs.shards[idx]
+		if len(other.keyVer) == 0 {
+			continue
+		}
+		cs.reclaimShardScans.Add(1)
+		if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
+			updateShardPruneAtLocked(other)
+			return deleted
+		}
+	}
+	// 2. Opportunistically prune un-scanned dirty unlocked shards using
+	// non-blocking TryLock() so lock order is never violated and deadlock is
+	// impossible. Stop as soon as any shard frees >= 1 slot so we avoid
+	// scanning remaining shards unnecessarily.
+	candidates := cs.dirtyMask.Load() &^ heldMask &^ *scannedMask
+	for m := candidates; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if !other.mu.TryLock() {
+			continue
+		}
+		*scannedMask |= uint64(1) << uint(idx)
+		var deleted int
+		if len(other.keyVer) > 0 {
+			cs.reclaimShardScans.Add(1)
+			deleted = cs.pruneStaleShardLocked(other, minSeq)
+			if deleted > 0 {
+				updateShardPruneAtLocked(other)
+			}
+		}
+		other.mu.Unlock()
+		if deleted > 0 {
+			return deleted
+		}
+	}
+	return 0
+}
+
+func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64, retainOne bool) (int, bool) {
+	cs.markShardDirty(idx)
+	evictSeq := newSeq
+	for _, e := range s.keyVer {
+		if e != nil && e.ver > evictSeq {
+			evictSeq = e.ver
+		}
+	}
+	freed := len(s.keyVer)
+	// Replace map with nil (rather than clear) so any multi-million-entry map
+	// bucket backing is released promptly to GC.
+	s.keyVer = nil
+	s.peakEntries = 0
+	s.setMinVerLocked(0)
+	s.setPruneScannedSeqLocked(0)
+	s.pruneEmptyScans = 0
+	retained := false
+	if freed > 0 {
+		deduct := freed
+		if retainOne {
+			// Transfer 1 freed slot directly to the caller so concurrent
+			// commits cannot steal it and retry loops are unnecessary.
+			deduct = freed - 1
+			retained = true
+		}
+		if deduct > 0 {
+			cs.totalKeyVer.Add(-int64(deduct))
+		}
+	}
+	if evictSeq > s.evictedSeq {
+		s.evictedSeq = evictSeq
+	}
+	cs.recordEvictedSeq(evictSeq)
+	s.pruneAt = txnKeyVerShardMaxEntries
+	return freed, retained
+}
+
+func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, newSeq uint64, retainOne bool) (int, bool) {
+	// 1. Prefer any nonempty shard already held by the caller in heldMask.
+	otherHeld := heldMask &^ (uint64(1) << uint(curIdx))
+	for m := otherHeld; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if len(other.keyVer) > 0 {
+			return cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
+		}
+	}
+	// 2. Single bounded non-blocking TryLock() pass across dirty unlocked
+	// shards (100% deadlock-free).
+	candidates := cs.dirtyMask.Load() &^ heldMask
+	for m := candidates; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if !other.mu.TryLock() {
+			continue
+		}
+		var (
+			freed    int
+			retained bool
+		)
+		if len(other.keyVer) > 0 {
+			freed, retained = cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
+		}
+		other.mu.Unlock()
+		if freed > 0 {
+			return freed, retained
+		}
+	}
+	return 0, false
+}
+
+func updateShardPruneAtLocked(s *txnKeyVerShard) {
+	if len(s.keyVer) >= txnKeyVerShardMaxEntries {
+		next := len(s.keyVer) * 2
+		if next > txnKeyVerHardMaxEntries {
+			next = txnKeyVerHardMaxEntries
+		}
+		s.pruneAt = next
+	} else {
+		s.pruneAt = txnKeyVerShardMaxEntries
+	}
+}
+
+func (cs *txnCommitShardTable) reset() {
+	mask := cs.dirtyMask.Swap(0)
+	var stillDirty uint64
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		s := &cs.shards[idx]
+		s.mu.Lock()
+		cleared := len(s.keyVer)
+		if cleared > txnKeyVerShardMaxEntries || s.peakEntries > txnKeyVerShardMaxEntries {
+			s.keyVer = nil
+		} else {
+			clear(s.keyVer)
+		}
+		if cleared > 0 {
+			cs.totalKeyVer.Add(-int64(cleared))
+		}
+		if len(s.inFlight) == 0 && s.inFlightPeak > txnKeyVerShardMaxEntries {
+			s.inFlight = nil
+			s.inFlightPeak = 0
+		}
+		s.peakEntries = 0
+		s.evictedSeq = 0
+		s.pruneAt = 0
+		s.setMinVerLocked(0)
+		s.setPruneScannedSeqLocked(0)
+		s.pruneEmptyScans = 0
+		if len(s.inFlight) > 0 || s.inFlightPeak > txnKeyVerShardMaxEntries {
+			stillDirty |= uint64(1) << uint(idx)
+		}
+		s.mu.Unlock()
+	}
+	if stillDirty != 0 {
+		cs.dirtyMask.Or(stillDirty)
+	}
+	if cs.colVerDirty.Swap(false) {
+		cs.colVerMu.Lock()
+		clear(cs.collectionVer)
+		cs.colVerPruneAt = 0
+		cs.colVerMu.Unlock()
+	}
+	if cs.evictedSeqMax.Load() != 0 {
+		cs.evictedSeqMax.Store(0)
+	}
+	if mask != 0 || cs.totalKeyVer.Load() != 0 {
+		cs.totalKeyVer.Store(0)
+	}
+}
+
 type txnRowLockTable struct {
 	shards      [txnRowLockShards]txnRowLockShard
+	dirtyMask   atomic.Uint64
 	waitMu      sync.Mutex
 	waiting     map[*Transaction]txnRowLockWaiter
 	waiterCount atomic.Int64
+}
+
+func (t *txnRowLockTable) markShardDirty(idx uint64) {
+	bit := uint64(1) << idx
+	if t.dirtyMask.Load()&bit != 0 {
+		return
+	}
+	t.dirtyMask.Or(bit)
+}
+
+func (m *CollectionManager) closeTxnRowLocks() {
+	if m == nil {
+		return
+	}
+	if tbl := m.txnRowLocks.Swap(nil); tbl != nil {
+		tbl.wakeAllAndClear()
+	}
+}
+
+func getTxnCommitState(m *CollectionManager) *txnCommitShardTable {
+	if m == nil {
+		return &txnCommitShardTable{}
+	}
+	if cs := m.txnCommitShards.Load(); cs != nil {
+		return cs
+	}
+	cs := &txnCommitShardTable{}
+	if m.txnCommitShards.CompareAndSwap(nil, cs) {
+		return cs
+	}
+	if existing := m.txnCommitShards.Load(); existing != nil {
+		return existing
+	}
+	return cs
 }
 
 func (m *CollectionManager) currentELRTicket() uint64 {
@@ -257,35 +734,59 @@ func txnRowLockShardIndex(key txnKeyID) uint64 {
 }
 
 func getRowLockTable(m *CollectionManager) *txnRowLockTable {
-	if v, ok := txnManagerRowLocks.Load(m); ok {
-		return v.(*txnRowLockTable)
+	if m == nil {
+		tbl := &txnRowLockTable{}
+		tbl.wakeAllAndClear()
+		return tbl
+	}
+	if tbl := m.txnRowLocks.Load(); tbl != nil {
+		if m.isClosing() {
+			m.txnRowLocks.CompareAndSwap(tbl, nil)
+			tbl.wakeAllAndClear()
+		}
+		return tbl
 	}
 	tbl := &txnRowLockTable{}
 	if m.isClosing() {
 		tbl.wakeAllAndClear()
 		return tbl
 	}
-	actual, _ := txnManagerRowLocks.LoadOrStore(m, tbl)
-	out := actual.(*txnRowLockTable)
+	if m.txnRowLocks.CompareAndSwap(nil, tbl) {
+		if m.isClosing() {
+			m.txnRowLocks.CompareAndSwap(tbl, nil)
+			tbl.wakeAllAndClear()
+		}
+		return tbl
+	}
+	out := m.txnRowLocks.Load()
+	if out == nil {
+		tbl.wakeAllAndClear()
+		return tbl
+	}
 	if m.isClosing() {
-		txnManagerRowLocks.CompareAndDelete(m, out)
+		m.txnRowLocks.CompareAndSwap(out, nil)
 		out.wakeAllAndClear()
 	}
 	return out
 }
 
 func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}) {
-	acquired, waitCh, _, _ = t.tryAcquireCore(key, tx, mode, false)
+	acquired, waitCh, _, _ = t.tryAcquireCoreWithWait(key, tx, mode, false, true)
 	return acquired, waitCh
 }
 
 func (t *txnRowLockTable) tryAcquireOrWait(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}, deadlock bool) {
-	acquired, waitCh, deadlock, _ = t.tryAcquireCore(key, tx, mode, true)
+	acquired, waitCh, deadlock, _ = t.tryAcquireCoreWithWait(key, tx, mode, true, true)
 	return acquired, waitCh, deadlock
 }
 
 func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode RowLockMode, checkDeadlock bool) (acquired bool, waitCh <-chan struct{}, deadlock bool, closed bool) {
-	s := &t.shards[txnRowLockShardIndex(key)]
+	return t.tryAcquireCoreWithWait(key, tx, mode, checkDeadlock, true)
+}
+
+func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, mode RowLockMode, checkDeadlock bool, needWaitCh bool) (acquired bool, waitCh <-chan struct{}, deadlock bool, closed bool) {
+	shardIdx := txnRowLockShardIndex(key)
+	s := &t.shards[shardIdx]
 	s.mu.Lock()
 	if s.retired {
 		s.mu.Unlock()
@@ -296,13 +797,73 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 	}
 	entry := s.locks[key]
 	if entry == nil {
-		entry = &txnRowLockEntry{
-			holders: map[*Transaction]RowLockMode{tx: mode},
-			waitCh:  make(chan struct{}),
-		}
+		entry = getTxnRowLockEntry()
+		entry.owner = tx
+		entry.ownerMode = mode
 		s.locks[key] = entry
+		if n := len(s.locks); n > s.peakEntries {
+			s.peakEntries = n
+		}
+		t.markShardDirty(shardIdx)
 		s.mu.Unlock()
 		return true, nil, false, false
+	}
+	if entry.holders == nil {
+		// Fast path: single inline holder.
+		if entry.owner == tx {
+			if mode.isExclusive() && !entry.ownerMode.isExclusive() {
+				entry.ownerMode = mode
+			}
+			s.mu.Unlock()
+			return true, nil, false, false
+		}
+		if !rowLockModesConflict(entry.ownerMode, mode) {
+			// Promote to multi-holder map only when >= 2 concurrent shared holders exist.
+			entry.holders = map[*Transaction]RowLockMode{
+				entry.owner: entry.ownerMode,
+				tx:          mode,
+			}
+			entry.owner = nil
+			entry.ownerMode = RowLockModeNone
+			s.mu.Unlock()
+			return true, nil, false, false
+		}
+		if !checkDeadlock {
+			if needWaitCh {
+				if entry.waitCh == nil {
+					entry.waitCh = make(chan struct{})
+				}
+				waitCh = entry.waitCh
+			}
+			s.mu.Unlock()
+			return false, waitCh, false, false
+		}
+		var singleBuf [1]*Transaction
+		singleBuf[0] = entry.owner
+		t.waitMu.Lock()
+		if t.detectDeadlockLocked(tx, singleBuf[:]) {
+			if _, ok := t.waiting[tx]; ok {
+				delete(t.waiting, tx)
+				t.waiterCount.Add(-1)
+			}
+			t.waitMu.Unlock()
+			s.mu.Unlock()
+			return false, nil, true, false
+		}
+		if entry.waitCh == nil {
+			entry.waitCh = make(chan struct{})
+		}
+		waitCh = entry.waitCh
+		if t.waiting == nil {
+			t.waiting = make(map[*Transaction]txnRowLockWaiter)
+		}
+		if _, exists := t.waiting[tx]; !exists {
+			t.waiterCount.Add(1)
+		}
+		t.waiting[tx] = txnRowLockWaiter{key: key, mode: mode, holders: []*Transaction{entry.owner}}
+		t.waitMu.Unlock()
+		s.mu.Unlock()
+		return false, waitCh, false, false
 	}
 	var conflicts []*Transaction
 	for other, otherMode := range entry.holders {
@@ -311,7 +872,12 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 		}
 		if rowLockModesConflict(otherMode, mode) {
 			if !checkDeadlock {
-				waitCh = entry.waitCh
+				if needWaitCh {
+					if entry.waitCh == nil {
+						entry.waitCh = make(chan struct{})
+					}
+					waitCh = entry.waitCh
+				}
 				s.mu.Unlock()
 				return false, waitCh, false, false
 			}
@@ -319,7 +885,6 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 		}
 	}
 	if len(conflicts) > 0 {
-		waitCh = entry.waitCh
 		t.waitMu.Lock()
 		if t.detectDeadlockLocked(tx, conflicts) {
 			if _, ok := t.waiting[tx]; ok {
@@ -330,6 +895,10 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 			s.mu.Unlock()
 			return false, nil, true, false
 		}
+		if entry.waitCh == nil {
+			entry.waitCh = make(chan struct{})
+		}
+		waitCh = entry.waitCh
 		if t.waiting == nil {
 			t.waiting = make(map[*Transaction]txnRowLockWaiter)
 		}
@@ -433,13 +1002,24 @@ func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLoc
 	if entry == nil {
 		return
 	}
+	if entry.holders == nil {
+		if entry.owner == tx && entry.ownerMode != prev {
+			entry.ownerMode = prev
+			t.pruneWaiterHolderLocked(tx, key, prev)
+			if entry.waitCh != nil {
+				close(entry.waitCh)
+				entry.waitCh = nil
+			}
+		}
+		return
+	}
 	if cur, ok := entry.holders[tx]; ok && cur != prev {
 		entry.holders[tx] = prev
 		t.pruneWaiterHolderLocked(tx, key, prev)
 		if entry.waitCh != nil {
 			close(entry.waitCh)
+			entry.waitCh = nil
 		}
-		entry.waitCh = make(chan struct{})
 	}
 }
 
@@ -454,6 +1034,18 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 	if entry == nil {
 		return
 	}
+	if entry.holders == nil {
+		if entry.owner == tx {
+			t.pruneWaiterHolderLocked(tx, key, RowLockModeNone)
+			if entry.waitCh != nil {
+				close(entry.waitCh)
+				entry.waitCh = nil
+			}
+			delete(s.locks, key)
+			putTxnRowLockEntry(entry)
+		}
+		return
+	}
 	if _, ok := entry.holders[tx]; ok {
 		delete(entry.holders, tx)
 		t.pruneWaiterHolderLocked(tx, key, RowLockModeNone)
@@ -463,9 +1055,33 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 		}
 		if len(entry.holders) == 0 {
 			delete(s.locks, key)
-		} else {
-			entry.waitCh = make(chan struct{})
+			putTxnRowLockEntry(entry)
 		}
+	}
+}
+
+func (t *txnRowLockTable) resetIdleOversized() {
+	mask := t.dirtyMask.Swap(0)
+	if mask == 0 {
+		return
+	}
+	var stillDirty uint64
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		s := &t.shards[idx]
+		s.mu.Lock()
+		if len(s.locks) == 0 {
+			if s.peakEntries > txnRowLockShardIdleResetPeakThreshold {
+				s.locks = nil
+				s.peakEntries = 0
+			}
+		} else {
+			stillDirty |= uint64(1) << uint(idx)
+		}
+		s.mu.Unlock()
+	}
+	if stillDirty != 0 {
+		t.dirtyMask.Or(stillDirty)
 	}
 }
 
@@ -475,14 +1091,20 @@ func (t *txnRowLockTable) wakeAllAndClear() {
 		s.mu.Lock()
 		s.retired = true
 		for k, entry := range s.locks {
-			if entry != nil && entry.waitCh != nil {
-				close(entry.waitCh)
-				entry.waitCh = nil
+			if entry != nil {
+				if entry.waitCh != nil {
+					close(entry.waitCh)
+					entry.waitCh = nil
+				}
+				putTxnRowLockEntry(entry)
 			}
 			delete(s.locks, k)
 		}
+		s.locks = nil
+		s.peakEntries = 0
 		s.mu.Unlock()
 	}
+	t.dirtyMask.Store(0)
 	t.waitMu.Lock()
 	clear(t.waiting)
 	t.waiterCount.Store(0)
@@ -505,11 +1127,6 @@ func (t *txnRowLockTable) totalLocks() int {
 	}
 	return total
 }
-
-const (
-	txnKeyVerMaxEntries     = 65536
-	txnKeyVerHardMaxEntries = 4 * 1024 * 1024
-)
 
 // IsolationLevel controls the snapshot visibility semantics of a Transaction.
 type IsolationLevel uint8
@@ -548,9 +1165,62 @@ type txnKeyID struct {
 	docID      string
 }
 
+var txnClosedCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 type txnInFlightSlot struct {
-	ch chan struct{} // lazily allocated under m.txnCommitMu only when a waiter blocks
+	mu     sync.Mutex
+	ch     chan struct{} // lazily allocated under mu only when a waiter blocks
+	closed bool
 }
+
+func (s *txnInFlightSlot) waitCh() <-chan struct{} {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return txnClosedCh
+	}
+	if s.ch == nil {
+		s.ch = make(chan struct{})
+	}
+	ch := s.ch
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *txnInFlightSlot) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		if s.ch != nil {
+			close(s.ch)
+			s.ch = nil
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *txnInFlightSlot) hasWaitCh() bool {
+	s.mu.Lock()
+	ok := s.ch != nil
+	s.mu.Unlock()
+	return ok
+}
+
+type txnSnapBaseline struct {
+	existed bool
+	baseSeq uint64
+	doc     []byte
+}
+
+const (
+	txnReserveStagedWritesMax       = 65536
+	txnInsertBatchDocChunkBytes     = 64 << 10 // bounded 64 KiB chunk backing so 1 surviving row pins <= 64 KiB
+	txnInsertBatchDocSlabMaxDocSize = 32 << 10 // docs > 32 KiB are cloned individually
+)
 
 type txnStagedOp uint8
 
@@ -602,12 +1272,10 @@ type txnCollectionState struct {
 	rebases              map[string]TxnReadCommittedRebaseFunc
 	reads                map[string]struct{}
 	scanned              bool
-	snapExisted          map[string]bool           // cached snapshot existence for written/read keys
-	snapDocCache         map[string][]byte         // cached snapshot doc bytes for written/read keys
-	snapBaseSeq          map[string]uint64         // per-key txn sequence when baseline was captured
-	lockedReadCache      map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
-	lockedReadArena      []byte                    // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
-	lockedReadCacheBytes int                       // live bytes appended into lockedReadArena since last clear
+	snapBaseline         map[string]txnSnapBaseline // cached snapshot existence, baseSeq, and doc bytes for written/read keys
+	lockedReadCache      map[string]lockedReadSpan  // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
+	lockedReadArena      []byte                     // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
+	lockedReadCacheBytes int                        // live bytes appended into lockedReadArena since last clear
 	hasWrites            bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
@@ -748,9 +1416,7 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 type txnSavepointCollection struct {
 	writes            map[string]txnStagedWrite
 	rebases           map[string]TxnReadCommittedRebaseFunc
-	snapExisted       map[string]bool
-	snapDocCache      map[string][]byte
-	snapBaseSeq       map[string]uint64
+	snapBaseline      map[string]txnSnapBaseline
 	hasWrites         bool
 	meta              CollectionMeta
 	nativeIncarnation uint64
@@ -785,56 +1451,140 @@ type txnSavepoint struct {
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu                 sync.Mutex
-	manager            *CollectionManager
-	opts               TransactionOptions
-	startSeq           uint64
-	snap               *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	collections        map[string]*txnCollectionState
-	savepoints         []txnSavepoint
-	rowLocks           map[txnKeyID]RowLockMode
-	rowLockCounts      map[string]int
-	hasRowLocks        bool
-	elrDepTicket       uint64
-	rebaseSetSeq       uint64
-	forceFullRefresh   bool
-	closed             bool
-	closeCh            chan struct{}
-	noopRebaseKeys     map[txnKeyID]struct{}
-	beforeNativeBegin  func()
-	beforeNativeCommit func()
-	testCommitWriteErr error
-	testBeforeELRWait  func()
-	inFlightSlot       txnInFlightSlot
+	mu                      sync.Mutex
+	manager                 *CollectionManager
+	opts                    TransactionOptions
+	startSeq                uint64
+	snap                    *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture           backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	collections             map[string]*txnCollectionState
+	stagedWriteHints        map[string]int
+	savepoints              []txnSavepoint
+	rowLocks                map[txnKeyID]RowLockMode
+	rowLockCounts           map[string]int
+	hasRowLocks             bool
+	elrDepTicket            uint64
+	rebaseSetSeq            uint64
+	forceFullRefresh        bool
+	closed                  bool
+	closeCh                 chan struct{}
+	noopRebaseKeys          map[txnKeyID]struct{}
+	beforeNativeBegin       func()
+	beforeNativeCommit      func()
+	testBeforeNativeSeqBump func()
+	testWrapNativeCore      func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
+	testCommitWriteErr      error
+	testBeforeELRWait       func()
+	rowLockTable            *txnRowLockTable
+	commitState             *txnCommitShardTable
+	inFlightSlot            txnInFlightSlot
+}
+
+func (tx *Transaction) getRowLockTable() *txnRowLockTable {
+	if tx.rowLockTable != nil {
+		return tx.rowLockTable
+	}
+	tbl := getRowLockTable(tx.manager)
+	tx.rowLockTable = tbl
+	return tbl
+}
+
+func (tx *Transaction) getCommitState() *txnCommitShardTable {
+	if tx.commitState != nil {
+		return tx.commitState
+	}
+	return getTxnCommitState(tx.manager)
+}
+
+func (m *CollectionManager) registerActiveTxnLocked(tx *Transaction, startSeq uint64) {
+	wasEmpty := len(m.txnActiveSeqs) == 0
+	if m.txnActiveSeqs == nil {
+		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
+	}
+	old, existed := m.txnActiveSeqs[tx]
+	m.txnActiveSeqs[tx] = startSeq
+	if wasEmpty || startSeq < m.txnMinActiveSeq.Load() {
+		m.txnMinActiveSeq.Store(startSeq)
+	} else if existed && old <= m.txnMinActiveSeq.Load() && startSeq > old {
+		m.recomputeMinActiveSeqLocked()
+	}
+}
+
+func (m *CollectionManager) recomputeMinActiveSeqLocked() uint64 {
+	m.txnActiveRecomputes.Add(1)
+	minSeq := m.txnSeq.Load()
+	for _, seq := range m.txnActiveSeqs {
+		if seq < minSeq {
+			minSeq = seq
+		}
+	}
+	m.txnMinActiveSeq.Store(minSeq)
+	return minSeq
 }
 
 func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
 	m.txnActiveMu.Lock()
-	if m.txnActiveSeqs == nil {
-		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
-	}
-	m.txnActiveSeqs[tx] = startSeq
+	m.registerActiveTxnLocked(tx, startSeq)
 	m.txnActiveMu.Unlock()
 }
 
-func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) {
+func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) (advanced bool, newMin uint64) {
 	m.txnActiveMu.Lock()
-	if _, ok := m.txnActiveSeqs[tx]; ok {
-		m.txnActiveSeqs[tx] = seq
+	defer m.txnActiveMu.Unlock()
+	old, ok := m.txnActiveSeqs[tx]
+	if !ok {
+		return false, m.txnSeq.Load()
 	}
-	m.txnActiveMu.Unlock()
+	m.txnActiveSeqs[tx] = seq
+	curMin := m.txnMinActiveSeq.Load()
+	if seq < curMin {
+		m.txnMinActiveSeq.Store(seq)
+		return false, seq
+	}
+	if old > curMin || seq == old {
+		return false, curMin
+	}
+	newMin = m.recomputeMinActiveSeqLocked()
+	return newMin > curMin, newMin
 }
 
-func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) {
+func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) (advanced bool, newMin uint64) {
 	m.txnActiveMu.Lock()
+	defer m.txnActiveMu.Unlock()
+	old, ok := m.txnActiveSeqs[tx]
+	if !ok {
+		if len(m.txnActiveSeqs) == 0 {
+			return false, m.txnSeq.Load()
+		}
+		return false, m.txnMinActiveSeq.Load()
+	}
 	delete(m.txnActiveSeqs, tx)
-	m.txnActiveMu.Unlock()
+	curMin := m.txnMinActiveSeq.Load()
+	if len(m.txnActiveSeqs) == 0 {
+		now := m.txnSeq.Load()
+		m.txnMinActiveSeq.Store(now)
+		return now > curMin, now
+	}
+	if old > curMin {
+		return false, curMin
+	}
+	newMin = m.recomputeMinActiveSeqLocked()
+	return newMin > curMin, newMin
 }
 
 func (m *CollectionManager) minActiveTxnSeq(exclude *Transaction) uint64 {
 	m.txnActiveMu.Lock()
 	defer m.txnActiveMu.Unlock()
+	if len(m.txnActiveSeqs) == 0 {
+		return m.txnSeq.Load()
+	}
+	curMin := m.txnMinActiveSeq.Load()
+	if exclude == nil {
+		return curMin
+	}
+	if old, ok := m.txnActiveSeqs[exclude]; !ok || old > curMin {
+		return curMin
+	}
 	minSeq := m.txnSeq.Load()
 	for t, seq := range m.txnActiveSeqs {
 		if t == exclude {
@@ -878,40 +1628,62 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		m.txnCommitMu.RUnlock()
 		return nil, backenddb.ErrClosed
 	}
+	cs := getTxnCommitState(m)
+	tx := &Transaction{
+		manager:     m,
+		opts:        opt,
+		commitState: cs,
+	}
+	if m.nativeJSON != nil {
+		// Fence native cut capture with concurrent writers' {installCut; txnSeq.Add(1)}
+		// so startSeq is aligned with the captured cut (zero false conflicts, zero missed conflicts).
+		cs.nativeSeqFence.RLock()
+	}
+	// Increment activeTxnCount and register tx in txnActiveSeqs atomically
+	// BEFORE loading txnSeq so concurrent RLock finishInFlight commits that
+	// advance txnSeq strictly after startSeq always observe activeTxnCount >= 2
+	// and minActiveTxnSeq <= startSeq.
+	m.txnActiveMu.Lock()
+	m.activeTxnCount.Add(1)
 	startSeq := m.txnSeq.Load()
+	tx.startSeq = startSeq
+	m.registerActiveTxnLocked(tx, startSeq)
+	m.txnActiveMu.Unlock()
+
+	rollbackBegin := func() {
+		m.unregisterActiveTxn(tx)
+		m.activeTxnCount.Add(-1)
+		m.txnCommitMu.RUnlock()
+	}
+
 	var (
 		snap          *backenddb.Snapshot
 		nativeCapture backenddb.NativeSemanticCapture
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
-			m.txnCommitMu.RUnlock()
+			cs.nativeSeqFence.RUnlock()
+			rollbackBegin()
 			return nil, backenddb.ErrClosed
 		}
 		var err error
 		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		cs.nativeSeqFence.RUnlock()
 		if err != nil {
-			m.txnCommitMu.RUnlock()
+			rollbackBegin()
 			return nil, err
 		}
 	} else if m.db != nil {
 		snap = m.db.AcquireSnapshot()
 		if snap == nil {
-			m.txnCommitMu.RUnlock()
+			rollbackBegin()
 			return nil, backenddb.ErrClosed
 		}
 		snap.DetachForegroundRead()
 	}
-	tx := &Transaction{
-		manager:       m,
-		opts:          opt,
-		startSeq:      startSeq,
-		snap:          snap,
-		nativeCapture: nativeCapture,
-		elrDepTicket:  m.currentELRTicket(),
-	}
-	m.activeTxnCount.Add(1)
-	m.registerActiveTxn(tx, startSeq)
+	tx.snap = snap
+	tx.nativeCapture = nativeCapture
+	tx.elrDepTicket = m.currentELRTicket()
 	m.txnCommitMu.RUnlock()
 
 	return tx, nil
@@ -970,6 +1742,10 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		m.txnCommitMu.RUnlock()
 		return backenddb.ErrClosed
 	}
+	cs := tx.getCommitState()
+	if m.nativeJSON != nil {
+		cs.nativeSeqFence.RLock()
+	}
 	newSeq := m.txnSeq.Load()
 	// Fast-path skip when the retained native COW cut itself is still live, no
 	// transaction commit is in flight, and no newer ELR WAL ticket exists.
@@ -978,13 +1754,15 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	// semanticRootSet with a changed shard root.
 	if !tx.forceFullRefresh && m.nativeJSON != nil && tx.nativeCapture != nil &&
 		newSeq == tx.startSeq &&
-		m.txnInFlightCount == 0 && !m.txnCommitSerialized &&
+		cs.inFlightCount.Load() == 0 && !cs.commitSerialized.Load() &&
 		tx.elrDepTicket == m.currentELRTicket() {
 		if m.nativeJSON.db == nil {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		if checker, ok := tx.nativeCapture.(interface{ IsCurrentNativeCut() bool }); ok && checker.IsCurrentNativeCut() {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return nil
 		}
@@ -995,11 +1773,13 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		var err error
 		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		cs.nativeSeqFence.RUnlock()
 		if err != nil {
 			m.txnCommitMu.RUnlock()
 			return err
@@ -1125,7 +1905,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		// Prune cached baselines for keys that are neither currently staged for
 		// write nor protected by a row lock held by this transaction, so future
 		// writes to those keys capture fresh baselines from the refreshed view.
-		for docKey := range st.snapExisted {
+		for docKey := range st.snapBaseline {
 			if st.writes != nil {
 				if _, written := st.writes[docKey]; written {
 					continue
@@ -1141,9 +1921,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					continue
 				}
 			}
-			delete(st.snapExisted, docKey)
-			delete(st.snapDocCache, docKey)
-			delete(st.snapBaseSeq, docKey)
+			delete(st.snapBaseline, docKey)
 		}
 	}
 	if tx.nativeCapture != nil {
@@ -1166,17 +1944,17 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 func (tx *Transaction) recomputeActiveTxnSeqLocked() {
 	minTrackedSeq := tx.startSeq
 	for _, st := range tx.collections {
-		for _, ks := range st.snapBaseSeq {
-			if ks < minTrackedSeq {
-				minTrackedSeq = ks
+		for _, b := range st.snapBaseline {
+			if b.baseSeq < minTrackedSeq {
+				minTrackedSeq = b.baseSeq
 			}
 		}
 	}
 	for i := range tx.savepoints {
 		for _, sc := range tx.savepoints[i].collections {
-			for _, ks := range sc.snapBaseSeq {
-				if ks < minTrackedSeq {
-					minTrackedSeq = ks
+			for _, b := range sc.snapBaseline {
+				if b.baseSeq < minTrackedSeq {
+					minTrackedSeq = b.baseSeq
 				}
 			}
 		}
@@ -1440,6 +2218,46 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	return append([]byte(nil), ownedID...), nil
 }
 
+// ReserveStagedWrites records a capacity hint for the transaction's internal
+// staging maps (writes, rebases under READ COMMITTED, and snapshot baselines)
+// for collectionName (clamped to a safe upper bound), avoiding repeated map
+// growth and rehashing during large batch updates or commit-time READ COMMITTED
+// rebases.
+//
+// ReserveStagedWrites does not open or register collectionName in the
+// transaction's touched collection set; hints are applied lazily when a real
+// write/rebase/insert allocates nil maps, and existing non-nil maps are never
+// rebuilt or copied.
+func (tx *Transaction) ReserveStagedWrites(collectionName string, n int) {
+	if tx == nil || n <= 0 || collectionName == "" {
+		return
+	}
+	if n > txnReserveStagedWritesMax {
+		n = txnReserveStagedWritesMax
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed || tx.opts.ReadOnly {
+		return
+	}
+	if tx.stagedWriteHints == nil {
+		tx.stagedWriteHints = make(map[string]int, 2)
+	}
+	if n > tx.stagedWriteHints[collectionName] {
+		tx.stagedWriteHints[collectionName] = n
+	}
+}
+
+func (tx *Transaction) stagedWriteHintLocked(colName string, minCap int) int {
+	n := minCap
+	if tx.stagedWriteHints != nil {
+		if h := tx.stagedWriteHints[colName]; h > n {
+			n = h
+		}
+	}
+	return n
+}
+
 // InsertBatch atomically validates and stages multiple new document inserts in
 // collectionName under a single transaction lock acquisition. If any id is
 // empty, duplicated within the batch, or already exists in the transaction
@@ -1463,15 +2281,24 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		return nil
 	}
 	seen := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
+	remainingIDBytes := 0
+	remainingDocBytes := 0
+	for i, id := range ids {
 		if len(id) == 0 {
 			return errors.New("collections: document id cannot be empty")
 		}
-		key := string(id)
+		key := unsafeStringFromBytes(id)
 		if _, dup := seen[key]; dup {
 			return ErrDocumentExists
 		}
 		seen[key] = struct{}{}
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			remainingIDBytes += len(id)
+		}
+		docLen := len(documents[i])
+		if docLen > 0 && docLen <= txnInsertBatchDocSlabMaxDocSize {
+			remainingDocBytes += docLen
+		}
 	}
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
@@ -1481,7 +2308,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	// Pre-validate every key before mutating st.writes so a duplicate or
 	// existing-key failure leaves zero partial writes staged.
 	for _, id := range ids {
-		key := string(id)
+		key := unsafeStringFromBytes(id)
 		if st.writes != nil {
 			if w, ok := st.writes[key]; ok {
 				if w.op == txnOpPut {
@@ -1506,36 +2333,93 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 			return ErrDocumentExists
 		}
 	}
+	initCap := tx.stagedWriteHintLocked(st.name, len(ids))
 	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, len(ids))
+		st.writes = make(map[string]txnStagedWrite, initCap)
 	}
 	captureBaseline := !st.stagedCreated && !st.stagedDropped
-	if captureBaseline && st.snapExisted == nil {
-		st.snapExisted = make(map[string]bool, len(ids))
-		st.snapDocCache = make(map[string][]byte, len(ids))
-		st.snapBaseSeq = make(map[string]uint64, len(ids))
+	if captureBaseline && st.snapBaseline == nil {
+		st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
 	}
 	if trackReads && st.reads == nil {
-		st.reads = make(map[string]struct{}, len(ids))
+		st.reads = make(map[string]struct{}, initCap)
 	}
+	// Pack owned IDs and non-empty documents into bounded 64 KiB 3-index
+	// cap-clamped chunks so small batches use 1 chunk each while large batches
+	// bound retained memory per surviving row to <= 64 KiB.
+	var (
+		idChunk  []byte
+		docChunk []byte
+		idOff    int
+		docOff   int
+	)
 	for i, id := range ids {
-		ownedID := append([]byte(nil), id...)
-		key := string(ownedID)
+		var ownedID []byte
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(idChunk)-idOff < len(id) {
+				chunkSize := remainingIDBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(id) {
+					chunkSize = len(id)
+				}
+				idChunk = make([]byte, chunkSize)
+				idOff = 0
+			}
+			idEnd := idOff + len(id)
+			copy(idChunk[idOff:idEnd], id)
+			ownedID = idChunk[idOff:idEnd:idEnd]
+			idOff = idEnd
+			remainingIDBytes -= len(id)
+		} else {
+			ownedID = append([]byte(nil), id...)
+		}
+		// ownedID is backed by our immutable transaction-owned chunk and
+		// cap-clamped, so unsafeStringFromBytes avoids a per-row string copy.
+		key := unsafeStringFromBytes(ownedID)
+
+		var ownedDoc []byte
+		srcDoc := documents[i]
+		if len(srcDoc) == 0 {
+			ownedDoc = []byte{}
+		} else if len(srcDoc) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(docChunk)-docOff < len(srcDoc) {
+				chunkSize := remainingDocBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(srcDoc) {
+					chunkSize = len(srcDoc)
+				}
+				docChunk = make([]byte, chunkSize)
+				docOff = 0
+			}
+			docEnd := docOff + len(srcDoc)
+			copy(docChunk[docOff:docEnd], srcDoc)
+			ownedDoc = docChunk[docOff:docEnd:docEnd]
+			docOff = docEnd
+			remainingDocBytes -= len(srcDoc)
+		} else {
+			ownedDoc = cloneTxnDocumentBytes(srcDoc)
+		}
+
 		if trackReads {
 			st.reads[key] = struct{}{}
 		}
 		if captureBaseline {
-			if _, captured := st.snapExisted[key]; !captured {
-				st.snapExisted[key] = false
-				st.snapBaseSeq[key] = tx.startSeq
-				st.snapDocCache[key] = nil
+			if _, captured := st.snapBaseline[key]; !captured {
+				st.snapBaseline[key] = txnSnapBaseline{
+					existed: false,
+					baseSeq: tx.startSeq,
+				}
 			}
 		}
-		tx.stageWriteLocked(st, txnStagedWrite{
+		tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: ChangeOpInsert,
 			docID:    ownedID,
-			document: cloneTxnDocumentBytes(documents[i]),
+			document: ownedDoc,
 		})
 	}
 	return nil
@@ -1843,10 +2727,10 @@ func (tx *Transaction) stageReadCommittedRebase(
 		w.noopRebase = !chg
 	}
 	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, 8)
+		st.writes = make(map[string]txnStagedWrite, tx.stagedWriteHintLocked(st.name, 8))
 	}
 	if st.rebases == nil {
-		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, 8)
+		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, tx.stagedWriteHintLocked(st.name, 8))
 	}
 	st.writes[docKey] = w
 	st.rebases[docKey] = nextRebase
@@ -1941,7 +2825,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			tx.mu.Unlock()
 			return false, err
 		}
-		tbl := getRowLockTable(tx.manager)
+		tbl := tx.getRowLockTable()
 		var (
 			acquired bool
 			waitCh   <-chan struct{}
@@ -1949,9 +2833,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			closed   bool
 		)
 		if noWait || skipLocked {
-			acquired, waitCh, _, closed = tbl.tryAcquireCore(key, tx, mode, false)
+			acquired, waitCh, _, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, false, false)
 		} else {
-			acquired, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx, mode, true)
+			acquired, waitCh, deadlock, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, true, true)
 		}
 		if closed {
 			tx.mu.Unlock()
@@ -2080,7 +2964,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			tx.mu.Unlock()
 			return false, nil, false, false, err
 		}
-		tbl := getRowLockTable(tx.manager)
+		tbl := tx.getRowLockTable()
 		var (
 			got      bool
 			waitCh   <-chan struct{}
@@ -2088,9 +2972,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			closed   bool
 		)
 		if noWait || skipLocked {
-			got, waitCh, _, closed = tbl.tryAcquireCore(key, tx, mode, false)
+			got, waitCh, _, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, false, false)
 		} else {
-			got, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx, mode, true)
+			got, waitCh, deadlock, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, true, true)
 		}
 		if closed {
 			tx.mu.Unlock()
@@ -2160,17 +3044,21 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					tx.mu.Unlock()
 					return false, nil, false, false, readErr
 				}
-				if st.snapExisted == nil {
-					st.snapExisted = make(map[string]bool, 4)
-					st.snapDocCache = make(map[string][]byte, 4)
-					st.snapBaseSeq = make(map[string]uint64, 4)
+				if st.snapBaseline == nil {
+					// Do not spend a large ReserveStagedWrites hint on a row
+					// lock acquisition that may never write.
+					st.snapBaseline = make(map[string]txnSnapBaseline, 4)
 				}
-				st.snapExisted[key.docID] = found
-				st.snapBaseSeq[key.docID] = tx.startSeq
+				var cachedDoc []byte
 				if found {
-					st.snapDocCache[key.docID] = cloneTxnDocumentBytes(doc)
-				} else {
-					st.snapDocCache[key.docID] = nil
+					cachedDoc = cloneTxnDocumentBytes(doc)
+				}
+				st.snapBaseline[key.docID] = txnSnapBaseline{
+					existed: found,
+					baseSeq: tx.startSeq,
+					doc:     cachedDoc,
+				}
+				if !found {
 					tx.deleteLockedReadCacheLocked(st, key.docID)
 					// Row was deleted before we acquired the lock; release any
 					// newly acquired lock (preserving any prior lock held by tx).
@@ -2287,7 +3175,7 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	key := txnKeyID{collection: collectionName, docID: string(id)}
-	tbl := getRowLockTable(tx.manager)
+	tbl := tx.getRowLockTable()
 	if !existed {
 		_, wasLocked := tx.rowLocks[key]
 		tbl.releaseOne(tx, key)
@@ -2304,13 +3192,11 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 				_, hasStagedWrite := st.writes[key.docID]
 				if !hasStagedWrite {
 					deletedOldBaseline := false
-					if ks, ok := st.snapBaseSeq[key.docID]; ok && ks < tx.startSeq {
+					if b, ok := st.snapBaseline[key.docID]; ok && b.baseSeq < tx.startSeq {
 						deletedOldBaseline = true
 					}
 					delete(st.reads, key.docID)
-					delete(st.snapExisted, key.docID)
-					delete(st.snapDocCache, key.docID)
-					delete(st.snapBaseSeq, key.docID)
+					delete(st.snapBaseline, key.docID)
 					if deletedOldBaseline {
 						tx.forceFullRefresh = true
 						tx.recomputeActiveTxnSeqLocked()
@@ -2476,7 +3362,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	if m.nativeJSON != nil {
-		_, err := tx.commitNativeLocked(ctx, true, nil, nil, nil, nil, nil)
+		_, err := tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil)
 		return err
 	}
 	_, err := tx.commitLegacyLocked(ctx, nil, true)
@@ -2576,19 +3462,16 @@ func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKe
 	return out, false, nil
 }
 
-func (tx *Transaction) checkKeyConflictOrRebaseWaitLocked(colName, docKey string, isRebase bool, rebaseWaitCh *<-chan struct{}) (wait bool, err error) {
-	if !isRebase && tx.checkKeyVersionConflictLocked(colName, docKey) {
+func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard, colName, docKey string, baseSeq uint64, isRebase bool, rebaseWaitCh *<-chan struct{}) (wait bool, err error) {
+	if !isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
 		return false, ErrTxnConflict
 	}
-	if tx.manager.txnInFlightKeys != nil {
-		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
+	if s.inFlight != nil {
+		if slot := s.inFlight[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
 			if !isRebase || rebaseWaitCh == nil {
 				return false, ErrTxnConflict
 			}
-			if slot.ch == nil {
-				slot.ch = make(chan struct{})
-			}
-			*rebaseWaitCh = slot.ch
+			*rebaseWaitCh = slot.waitCh()
 			return true, nil
 		}
 	}
@@ -2601,7 +3484,7 @@ func (tx *Transaction) checkKeyConflictOrRebaseWaitLocked(colName, docKey string
 // tx.mu held and returns with tx.mu held. On error, only locks newly acquired
 // or upgraded by this call are rolled back.
 func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) error {
-	tbl := getRowLockTable(tx.manager)
+	tbl := tx.getRowLockTable()
 	var done <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
@@ -2776,45 +3659,21 @@ func (tx *Transaction) Savepoint(name string) error {
 		if spCols == nil {
 			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
 		}
-		var (
-			spSnapExisted  map[string]bool
-			spSnapDocCache map[string][]byte
-			spSnapBaseSeq  map[string]uint64
-		)
-		if len(st.writes) > 0 {
+		var spSnapBaseline map[string]txnSnapBaseline
+		if len(st.writes) > 0 && st.snapBaseline != nil {
 			for k := range st.writes {
-				if st.snapExisted != nil {
-					if ex, ok := st.snapExisted[k]; ok {
-						if spSnapExisted == nil {
-							spSnapExisted = make(map[string]bool, len(st.writes))
-						}
-						spSnapExisted[k] = ex
+				if b, ok := st.snapBaseline[k]; ok {
+					if spSnapBaseline == nil {
+						spSnapBaseline = make(map[string]txnSnapBaseline, len(st.writes))
 					}
-				}
-				if st.snapDocCache != nil {
-					if doc, ok := st.snapDocCache[k]; ok {
-						if spSnapDocCache == nil {
-							spSnapDocCache = make(map[string][]byte, len(st.writes))
-						}
-						spSnapDocCache[k] = doc
-					}
-				}
-				if st.snapBaseSeq != nil {
-					if ks, ok := st.snapBaseSeq[k]; ok {
-						if spSnapBaseSeq == nil {
-							spSnapBaseSeq = make(map[string]uint64, len(st.writes))
-						}
-						spSnapBaseSeq[k] = ks
-					}
+					spSnapBaseline[k] = b
 				}
 			}
 		}
 		spCols[colName] = txnSavepointCollection{
 			writes:            cloneTxnWritesMap(st.writes),
 			rebases:           cloneTxnRebasesMap(st.rebases),
-			snapExisted:       spSnapExisted,
-			snapDocCache:      spSnapDocCache,
-			snapBaseSeq:       spSnapBaseSeq,
+			snapBaseline:      spSnapBaseline,
 			hasWrites:         st.hasWrites,
 			meta:              st.meta,
 			nativeIncarnation: st.nativeIncarnation,
@@ -2868,28 +3727,12 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.writes = cloneTxnWritesMap(saved.writes)
 			st.rebases = cloneTxnRebasesMap(saved.rebases)
 			st.hasWrites = saved.hasWrites
-			if len(saved.snapExisted) > 0 {
-				if st.snapExisted == nil {
-					st.snapExisted = make(map[string]bool, len(saved.snapExisted))
+			if len(saved.snapBaseline) > 0 {
+				if st.snapBaseline == nil {
+					st.snapBaseline = make(map[string]txnSnapBaseline, len(saved.snapBaseline))
 				}
-				for k, ex := range saved.snapExisted {
-					st.snapExisted[k] = ex
-				}
-			}
-			if len(saved.snapDocCache) > 0 {
-				if st.snapDocCache == nil {
-					st.snapDocCache = make(map[string][]byte, len(saved.snapDocCache))
-				}
-				for k, doc := range saved.snapDocCache {
-					st.snapDocCache[k] = doc
-				}
-			}
-			if len(saved.snapBaseSeq) > 0 {
-				if st.snapBaseSeq == nil {
-					st.snapBaseSeq = make(map[string]uint64, len(saved.snapBaseSeq))
-				}
-				for k, ks := range saved.snapBaseSeq {
-					st.snapBaseSeq[k] = ks
+				for k, b := range saved.snapBaseline {
+					st.snapBaseline[k] = b
 				}
 			}
 			st.meta = saved.meta
@@ -3082,13 +3925,21 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		nativePrep = tx.prepareNativeCommitLocked()
 	}
 
-	var commitMuLocked bool
+	cs := tx.getCommitState()
+	var (
+		commitMuLocked bool
+		commitMuRead   bool
+	)
 	unlockCommitMu := func() {
 		if commitMuLocked {
 			commitMuLocked = false
-			m.txnCommitSerialized = false
-			m.txnCommitInFlight.Store(m.txnInFlightCount > 0)
-			m.txnCommitMu.Unlock()
+			if commitMuRead {
+				commitMuRead = false
+				m.txnCommitMu.RUnlock()
+			} else {
+				cs.commitSerialized.Store(false)
+				m.txnCommitMu.Unlock()
+			}
 		}
 	}
 	defer unlockCommitMu()
@@ -3101,10 +3952,25 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	published := true
 	var err error
 	for attempt := 0; ; attempt++ {
-		m.txnCommitMu.Lock()
-		m.txnCommitSerialized = true
-		m.txnCommitInFlight.Store(true)
-		commitMuLocked = true
+		concurrentNative := false
+		if tx.testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !m.changeStreamEnabled() {
+			if nativePrep == nil {
+				nativePrep = tx.prepareNativeCommitLocked()
+			}
+			if len(nativePrep.batches) > 0 && !tx.hasSerializableScanLocked() && !tx.hasStagedDDLLocked() {
+				concurrentNative = true
+			}
+		}
+		if concurrentNative {
+			m.txnCommitMu.RLock()
+			commitMuLocked = true
+			commitMuRead = true
+		} else {
+			m.txnCommitMu.Lock()
+			cs.commitSerialized.Store(true)
+			commitMuLocked = true
+			commitMuRead = false
+		}
 
 		if m.isClosing() {
 			unlockCommitMu()
@@ -3122,7 +3988,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
-				published, err = tx.commitNativeLocked(ctx, false, nativePrep, unlockCommitMu, &recorded, &refusal, &rebaseWaitCh)
+				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, nativePrep, unlockCommitMu, &recorded, &refusal, &rebaseWaitCh)
 			}
 		} else {
 			published, err = tx.commitLegacyLocked(ctx, replayIntent, false)
@@ -3287,12 +4153,11 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		st.writes = nil
 		st.rebases = nil
 		st.reads = nil
-		st.snapExisted = nil
-		st.snapDocCache = nil
-		st.snapBaseSeq = nil
+		st.snapBaseline = nil
 		tx.clearLockedReadCacheLocked(st)
 	}
 	tx.collections = nil
+	tx.stagedWriteHints = nil
 	tx.savepoints = nil
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
@@ -3304,7 +4169,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 	}
 	if tx.manager != nil {
 		tx.releaseRowLocksLocked()
-		tx.manager.unregisterActiveTxn(tx)
+		advanced, newMin := tx.manager.unregisterActiveTxn(tx)
 		remaining := tx.manager.activeTxnCount.Add(-1)
 		if remaining == 0 {
 			if commitMuHeld {
@@ -3315,8 +4180,18 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 				}
 				tx.manager.txnCommitMu.Unlock()
 			}
+		} else if advanced {
+			cs := tx.commitState
+			if cs == nil {
+				cs = tx.manager.txnCommitShards.Load()
+			}
+			if cs != nil && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+				cs.pruneStaleIncremental(0, newMin)
+			}
 		}
 	}
+	tx.rowLockTable = nil
+	tx.commitState = nil
 	return closeErr
 }
 
@@ -3331,14 +4206,23 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		return
 	}
 	if len(tx.rowLocks) > 0 {
-		if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-			tbl := v.(*txnRowLockTable)
+		tbl := tx.rowLockTable
+		if tbl == nil {
+			tbl = tx.manager.txnRowLocks.Load()
+		}
+		if tbl != nil {
 			tbl.clearWait(tx)
 			tbl.releaseAll(tx, tx.rowLocks)
 		}
 		tx.rowLocks = nil
-	} else if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
-		v.(*txnRowLockTable).clearWait(tx)
+	} else {
+		tbl := tx.rowLockTable
+		if tbl == nil {
+			tbl = tx.manager.txnRowLocks.Load()
+		}
+		if tbl != nil {
+			tbl.clearWait(tx)
+		}
 	}
 	tx.rowLockCounts = nil
 	tx.hasRowLocks = false
@@ -3556,36 +4440,39 @@ func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool,
 	return found, err
 }
 
-func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
+func (tx *Transaction) captureSnapshotBaselineWithDocCapLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte, initCap int) {
 	if st.stagedCreated || st.stagedDropped {
 		return
 	}
-	if st.snapExisted != nil {
-		if _, captured := st.snapExisted[key]; captured {
+	if st.snapBaseline != nil {
+		if _, captured := st.snapBaseline[key]; captured {
 			return
 		}
-	}
-	if st.snapExisted == nil {
-		st.snapExisted = make(map[string]bool, 8)
-		st.snapDocCache = make(map[string][]byte, 8)
-		st.snapBaseSeq = make(map[string]uint64, 8)
-	}
-	st.snapExisted[key] = found
-	st.snapBaseSeq[key] = tx.startSeq
-	if found {
-		st.snapDocCache[key] = ownedDoc
 	} else {
-		st.snapDocCache[key] = nil
+		st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
+	}
+	var doc []byte
+	if found {
+		doc = ownedDoc
+	}
+	st.snapBaseline[key] = txnSnapBaseline{
+		existed: found,
+		baseSeq: tx.startSeq,
+		doc:     doc,
 	}
 }
 
-func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
+	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, ownedDoc, tx.stagedWriteHintLocked(st.name, 8))
+}
+
+func (tx *Transaction) captureSnapshotBaselineCapLocked(st *txnCollectionState, id []byte, initCap int) error {
 	if st.stagedCreated || st.stagedDropped {
 		return nil
 	}
 	key := string(id)
-	if st.snapExisted != nil {
-		if _, captured := st.snapExisted[key]; captured {
+	if st.snapBaseline != nil {
+		if _, captured := st.snapBaseline[key]; captured {
 			return nil
 		}
 	}
@@ -3593,8 +4480,12 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 	if err != nil {
 		return err
 	}
-	tx.captureSnapshotBaselineWithDocLocked(st, key, found, doc)
+	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, doc, initCap)
 	return nil
+}
+
+func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+	return tx.captureSnapshotBaselineCapLocked(st, id, tx.stagedWriteHintLocked(st.name, 8))
 }
 
 func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
@@ -3604,16 +4495,21 @@ func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
 	key := string(id)
 	if _, ok := st.reads[key]; !ok {
 		st.reads[key] = struct{}{}
-		_ = tx.captureSnapshotBaselineLocked(st, id)
+		// Do not spend a ReserveStagedWrites write-capacity hint on a tracked
+		// read; use a small default map capacity instead.
+		_ = tx.captureSnapshotBaselineCapLocked(st, id, 4)
 	}
 }
 
 func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite) {
+	tx.stageWriteWithKeyLocked(st, string(w.docID), w)
+}
+
+func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key string, w txnStagedWrite) {
 	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, 4)
+		st.writes = make(map[string]txnStagedWrite, tx.stagedWriteHintLocked(st.name, 4))
 	}
-	key := string(w.docID)
-	if st.rebases != nil {
+	if len(st.rebases) > 0 {
 		if _, had := st.rebases[key]; had {
 			delete(st.rebases, key)
 			tx.rebaseSetSeq++
@@ -3632,6 +4528,27 @@ func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite
 	tx.deleteLockedReadCacheLocked(st, key)
 }
 
+func (tx *Transaction) hasSerializableScanLocked() bool {
+	if tx.opts.Isolation != IsolationSerializable {
+		return false
+	}
+	for _, st := range tx.collections {
+		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.scanned {
+			return true
+		}
+	}
+	return false
+}
+
+func (tx *Transaction) hasStagedDDLLocked() bool {
+	for _, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered {
+			return true
+		}
+	}
+	return false
+}
+
 func (tx *Transaction) hasAnyReadsLocked() bool {
 	for _, st := range tx.collections {
 		if len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned) {
@@ -3642,120 +4559,270 @@ func (tx *Transaction) hasAnyReadsLocked() bool {
 }
 
 func (tx *Transaction) checkCollectionVersionConflictLocked(colName string) bool {
-	m := tx.manager
-	if m.txnEvictedSeq > tx.startSeq {
+	cs := tx.getCommitState()
+	if cs.evictedSeqMax.Load() > tx.startSeq {
 		return true
 	}
-	if m.txnCollectionVer != nil {
-		if ver, ok := m.txnCollectionVer[colName]; ok && ver > tx.startSeq {
-			return true
+	cs.colVerMu.Lock()
+	var conflict bool
+	if cs.collectionVer != nil {
+		if ver, ok := cs.collectionVer[colName]; ok && ver > tx.startSeq {
+			conflict = true
 		}
 	}
-	return false
+	cs.colVerMu.Unlock()
+	return conflict
+}
+
+func (tx *Transaction) keyBaseSeqLocked(st *txnCollectionState, docKey string) uint64 {
+	if st != nil && st.snapBaseline != nil {
+		if b, ok := st.snapBaseline[docKey]; ok {
+			return b.baseSeq
+		}
+	}
+	return tx.startSeq
 }
 
 func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string, st *txnCollectionState) (conflict bool, waitCh <-chan struct{}) {
-	baseSeq := tx.startSeq
-	if st.snapBaseSeq != nil {
-		if ks, ok := st.snapBaseSeq[docKey]; ok {
-			baseSeq = ks
-		}
-	}
-	// Check txnCommitInFlight before txnSeq so a writer that has already
-	// installed its changes (or reserved the key in-flight, or holds
-	// txnCommitMu) forces synchronization instead of taking the lock-free fast path.
-	if !tx.manager.txnCommitInFlight.Load() && tx.manager.txnSeq.Load() == baseSeq {
+	baseSeq := tx.keyBaseSeqLocked(st, docKey)
+	cs := tx.getCommitState()
+	// Check inFlightCount / commitSerialized before txnSeq so a writer that has
+	// already installed its changes (or reserved the key in-flight, or holds
+	// serialized txnCommitMu) forces synchronization instead of taking the
+	// lock-free fast path.
+	if !cs.hasCommitInFlight() && tx.manager.txnSeq.Load() == baseSeq {
 		return false, nil
 	}
 	tx.manager.txnCommitMu.RLock()
-	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
-	var needsAlloc bool
-	if tx.manager.txnInFlightKeys != nil {
-		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
-			if slot.ch != nil {
-				waitCh = slot.ch
-			} else {
-				needsAlloc = true
-			}
+	k := txnKeyID{collection: colName, docID: docKey}
+	s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+	s.mu.Lock()
+	conflict = tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq)
+	if s.inFlight != nil {
+		if slot := s.inFlight[k]; slot != nil {
+			waitCh = slot.waitCh()
 		}
 	}
+	s.mu.Unlock()
 	tx.manager.txnCommitMu.RUnlock()
-	if !needsAlloc {
-		return conflict, waitCh
-	}
-	// Slow path: lazily allocate the in-flight notification channel under exclusive lock.
-	tx.manager.txnCommitMu.Lock()
-	conflict = tx.checkKeyVersionConflictLocked(colName, docKey)
-	if tx.manager.txnInFlightKeys != nil {
-		if slot := tx.manager.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; slot != nil {
-			if slot.ch == nil {
-				slot.ch = make(chan struct{})
-			}
-			waitCh = slot.ch
-		}
-	}
-	tx.manager.txnCommitMu.Unlock()
 	return conflict, waitCh
 }
 
-func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
-	m := tx.manager
-	baseSeq := tx.startSeq
-	if st := tx.collections[colName]; st != nil && st.snapBaseSeq != nil {
-		if ks, ok := st.snapBaseSeq[docKey]; ok {
-			baseSeq = ks
-		}
-	}
-	if m.txnEvictedSeq > baseSeq {
+func (tx *Transaction) checkKeyVersionConflictShardLocked(s *txnKeyVerShard, colName, docKey string, baseSeq uint64) bool {
+	if s.evictedSeq > baseSeq {
 		return true
 	}
-	if m.txnKeyVer != nil {
-		if ver, ok := m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}]; ok && ver > baseSeq {
+	if s.keyVer != nil {
+		if e, ok := s.keyVer[txnKeyID{collection: colName, docID: docKey}]; ok && e != nil && e.ver > baseSeq {
 			return true
 		}
 	}
 	return false
 }
 
+func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
+	cs := tx.getCommitState()
+	baseSeq := tx.keyBaseSeqLocked(tx.collections[colName], docKey)
+	s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+	s.mu.Lock()
+	conflict := tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq)
+	s.mu.Unlock()
+	return conflict
+}
+
 func (m *CollectionManager) resetTxnVersionTrackingLocked() {
-	if len(m.txnKeyVer) > txnKeyVerMaxEntries {
-		m.txnKeyVer = nil
-	} else {
-		clear(m.txnKeyVer)
+	if cs := m.txnCommitShards.Load(); cs != nil {
+		cs.reset()
 	}
-	clear(m.txnCollectionVer)
-	m.txnEvictedSeq = 0
-	m.txnKeyVerPruneAt = 0
-	txnManagerRowLocks.Delete(m)
+	if tbl := m.txnRowLocks.Load(); tbl != nil {
+		tbl.resetIdleOversized()
+		if m.isClosing() && m.txnRowLocks.CompareAndSwap(tbl, nil) {
+			tbl.wakeAllAndClear()
+		}
+	}
 }
 
 func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
-	m := tx.manager
-	minSeq := m.minActiveTxnSeq(tx)
-	for k, ver := range m.txnKeyVer {
+	cs := tx.getCommitState()
+	minSeq := tx.manager.minActiveTxnSeq(tx)
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		cs.pruneStaleShardLocked(s, minSeq)
+		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
+			cs.hardEvictShardLocked(s, i, newSeq, false)
+		} else {
+			updateShardPruneAtLocked(s)
+		}
+		cs.markShardDirty(i)
+		s.mu.Unlock()
+	}
+	cs.colVerMu.Lock()
+	for col, ver := range cs.collectionVer {
 		if ver <= minSeq {
-			delete(m.txnKeyVer, k)
+			delete(cs.collectionVer, col)
 		}
 	}
-	for col, ver := range m.txnCollectionVer {
-		if ver <= minSeq {
-			delete(m.txnCollectionVer, col)
-		}
-	}
-	if len(m.txnKeyVer) >= txnKeyVerHardMaxEntries {
-		clear(m.txnKeyVer)
-		m.txnEvictedSeq = newSeq
-		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
-		return
-	}
-	if len(m.txnKeyVer) >= txnKeyVerMaxEntries {
-		next := len(m.txnKeyVer) * 2
-		if next > txnKeyVerHardMaxEntries {
-			next = txnKeyVerHardMaxEntries
-		}
-		m.txnKeyVerPruneAt = next
+	if len(cs.collectionVer) >= txnCollectionVerPruneThreshold {
+		cs.colVerPruneAt = len(cs.collectionVer) * 2
 	} else {
-		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
+		cs.colVerPruneAt = txnCollectionVerPruneThreshold
+	}
+	cs.colVerDirty.Store(true)
+	cs.colVerMu.Unlock()
+}
+
+func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, heldShardMask uint64, newSeq uint64) {
+	// Track shards already scanned for stale entries during this recording pass
+	// so multi-key commits at a live-pinned global cap scan each shard at most
+	// once rather than O(keys * shards).
+	var crossScannedMask uint64
+	for colName, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
+		if !st.hasWrites || len(st.writes) == 0 {
+			continue
+		}
+		for docKey := range st.writes {
+			k := txnKeyID{collection: colName, docID: docKey}
+			if len(tx.noopRebaseKeys) > 0 {
+				if _, skip := tx.noopRebaseKeys[k]; skip {
+					continue
+				}
+			}
+			shardIdx := txnKeyShardIndex(colName, docKey)
+			s := &cs.shards[shardIdx]
+			if s.keyVer != nil {
+				if e, exists := s.keyVer[k]; exists && e != nil {
+					// Mutate the entry pointer in place so Go 1.26 map
+					// assignment never replaces the cloned stored key string
+					// with an InsertBatch idSlab slice. Keep monotonic max.
+					if newSeq > e.ver {
+						e.ver = newSeq
+					}
+					continue
+				}
+			}
+			cs.markShardDirty(shardIdx)
+			if s.pruneAt == 0 {
+				s.pruneAt = txnKeyVerShardMaxEntries
+			}
+			if len(s.keyVer) >= s.pruneAt {
+				minSeq := tx.manager.minActiveTxnSeq(tx)
+				cs.pruneStaleShardLocked(s, minSeq)
+				updateShardPruneAtLocked(s)
+			}
+			// Atomically reserve a global budget slot via CAS so concurrent
+			// shard insertions can never exceed txnKeyVerHardMaxEntries.
+			reserved := cs.tryReserveKeyVerSlot()
+			if !reserved {
+				minSeq := tx.manager.minActiveTxnSeq(tx)
+				shardBit := uint64(1) << uint(shardIdx)
+				if crossScannedMask&shardBit == 0 {
+					crossScannedMask |= shardBit
+					if cs.pruneStaleShardLocked(s, minSeq) > 0 {
+						updateShardPruneAtLocked(s)
+						reserved = cs.tryReserveKeyVerSlot()
+					}
+				}
+				for !reserved {
+					if cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, minSeq, &crossScannedMask) == 0 {
+						break
+					}
+					reserved = cs.tryReserveKeyVerSlot()
+				}
+			}
+			if !reserved {
+				if len(s.keyVer) > 0 {
+					_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
+				} else {
+					// Destination shard is empty so local eviction cannot free a
+					// slot; make a single bounded attempt to evict a nonempty
+					// shard (retaining 1 freed slot directly so no concurrent
+					// commit can steal it).
+					_, reserved = cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq, true)
+					if !reserved {
+						// No nonempty shard could be evicted; advance this
+						// shard's eviction watermark so no conflict is lost.
+						cs.hardEvictShardLocked(s, shardIdx, newSeq, false)
+					}
+				}
+			}
+			if !reserved {
+				// Shard was already empty (or another goroutine claimed the
+				// freed slot) and the global cap is still full; s.evictedSeq
+				// and evictedSeqMax already cover newSeq, so do not insert an
+				// unbudgeted entry.
+				continue
+			}
+			if s.keyVer == nil {
+				s.keyVer = make(map[txnKeyID]*txnKeyVerEntry, 16)
+			}
+			// Clone docID on new key insert so a surviving keyVer entry cannot
+			// retain an entire InsertBatch idSlab after tx closes.
+			ownedKey := txnKeyID{collection: k.collection, docID: strings.Clone(k.docID)}
+			s.keyVer[ownedKey] = &txnKeyVerEntry{ver: newSeq}
+			if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
+				s.setMinVerLocked(newSeq)
+			}
+			if n := len(s.keyVer); n > s.peakEntries {
+				s.peakEntries = n
+			}
+		}
+	}
+}
+
+func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable, newSeq uint64) {
+	if cs.collectionVer == nil {
+		cs.collectionVer = make(map[string]uint64, 16)
+	}
+	if cs.colVerPruneAt == 0 {
+		cs.colVerPruneAt = txnCollectionVerPruneThreshold
+	}
+	if len(cs.collectionVer) >= cs.colVerPruneAt {
+		minSeq := tx.manager.minActiveTxnSeq(tx)
+		for col, ver := range cs.collectionVer {
+			if ver <= minSeq {
+				delete(cs.collectionVer, col)
+			}
+		}
+		if len(cs.collectionVer) >= txnCollectionVerPruneThreshold {
+			cs.colVerPruneAt = len(cs.collectionVer) * 2
+		} else {
+			cs.colVerPruneAt = txnCollectionVerPruneThreshold
+		}
+	}
+	wroteCol := false
+	for colName, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			if newSeq > cs.collectionVer[colName] {
+				cs.collectionVer[colName] = newSeq
+			}
+			wroteCol = true
+			continue
+		}
+		if st.hasWrites && len(st.writes) > 0 {
+			wroteAny := false
+			for docKey := range st.writes {
+				if len(tx.noopRebaseKeys) > 0 {
+					if _, skip := tx.noopRebaseKeys[txnKeyID{collection: colName, docID: docKey}]; skip {
+						continue
+					}
+				}
+				wroteAny = true
+				break
+			}
+			if wroteAny {
+				if newSeq > cs.collectionVer[colName] {
+					cs.collectionVer[colName] = newSeq
+				}
+				wroteCol = true
+			}
+		}
+	}
+	if wroteCol {
+		cs.colVerDirty.Store(true)
 	}
 }
 
@@ -3766,37 +4833,34 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	if m.activeTxnCount.Load() <= 1 {
 		return
 	}
-	if m.txnKeyVer == nil {
-		m.txnKeyVer = make(map[txnKeyID]uint64, 64)
-	}
-	if m.txnCollectionVer == nil {
-		m.txnCollectionVer = make(map[string]uint64, 16)
-	}
-	if m.txnKeyVerPruneAt == 0 {
-		m.txnKeyVerPruneAt = txnKeyVerMaxEntries
-	}
+	cs := tx.getCommitState()
+	var writeShardMask uint64
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			m.txnCollectionVer[colName] = newSeq
 			continue
 		}
-		if st.hasWrites && len(st.writes) > 0 {
-			wroteAny := false
-			for docKey := range st.writes {
-				k := txnKeyID{collection: colName, docID: docKey}
-				if _, skip := tx.noopRebaseKeys[k]; skip {
+		if !st.hasWrites || len(st.writes) == 0 {
+			continue
+		}
+		for docKey := range st.writes {
+			if len(tx.noopRebaseKeys) > 0 {
+				if _, skip := tx.noopRebaseKeys[txnKeyID{collection: colName, docID: docKey}]; skip {
 					continue
 				}
-				wroteAny = true
-				if len(m.txnKeyVer) >= m.txnKeyVerPruneAt {
-					tx.pruneOrEvictTxnKeyVerLocked(newSeq)
-				}
-				m.txnKeyVer[k] = newSeq
 			}
-			if wroteAny {
-				m.txnCollectionVer[colName] = newSeq
-			}
+			writeShardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 		}
+	}
+	if writeShardMask != 0 {
+		cs.lockShardMask(writeShardMask)
+		tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
+		cs.unlockShardMask(writeShardMask)
+	}
+	cs.colVerMu.Lock()
+	tx.recordCommittedCollectionsLocked(cs, newSeq)
+	cs.colVerMu.Unlock()
+	if cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+		cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
 	}
 }
 
@@ -3859,9 +4923,8 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 						return err
 					}
 				}
-				snapExists := st.snapExisted[docKey]
-				snapDoc := st.snapDocCache[docKey]
-				if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+				b := st.snapBaseline[docKey]
+				if b.existed != (liveDoc != nil) || (b.existed && !bytes.Equal(b.doc, liveDoc)) {
 					return ErrTxnConflict
 				}
 			}
@@ -3921,9 +4984,8 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 					return err
 				}
 			}
-			snapExists := st.snapExisted[docKey]
-			snapDoc := st.snapDocCache[docKey]
-			if snapExists != liveFound || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+			b := st.snapBaseline[docKey]
+			if b.existed != liveFound || (b.existed && !bytes.Equal(b.doc, liveDoc)) {
 				return ErrTxnConflict
 			}
 		}
@@ -3984,7 +5046,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 		}
 		for _, k := range sortedKeys {
 			w := st.writes[k]
-			snapExists := st.snapExisted[k]
+			snapExists := st.snapBaseline[k].existed
 			switch w.op {
 			case txnOpPut:
 				if _, isRebase := st.rebases[k]; isRebase {
@@ -4019,7 +5081,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	}
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}) (bool, error) {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 	}
@@ -4029,117 +5091,183 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts),
 	// plus in-flight key/collection conflicts against concurrent native commits.
 	m := tx.manager
+	cs := tx.getCommitState()
+	validateReads := tx.shouldValidateReadsLocked()
+
+	var shardMask uint64
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			continue
 		}
 		for docKey := range st.writes {
-			_, isRebase := st.rebases[docKey]
-			if wait, err := tx.checkKeyConflictOrRebaseWaitLocked(colName, docKey, isRebase, rebaseWaitCh); wait || err != nil {
-				return false, err
-			}
+			shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 		}
-		if tx.opts.Isolation == IsolationSerializable && st.scanned {
-			if tx.checkCollectionVersionConflictLocked(colName) {
-				return false, ErrTxnConflict
-			}
-			if m.txnInFlightCols != nil && m.txnInFlightCols[colName] > 0 {
-				return false, ErrTxnConflict
-			}
-		}
-		if tx.shouldValidateReadsLocked() {
+		if validateReads {
 			for docKey := range st.reads {
-				_, isRebase := st.rebases[docKey]
-				if wait, err := tx.checkKeyConflictOrRebaseWaitLocked(colName, docKey, isRebase, rebaseWaitCh); wait || err != nil {
-					return false, err
-				}
+				shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 			}
 		}
 	}
 
-	// On non-group-commit native profiles (fast/relaxed) without an active
-	// change stream, reserve this transaction's write keys and collections
-	// under txnCommitMu and release txnCommitMu across nativeJSON.Begin,
-	// live-vs-snapshot validation, batch replay, and ntx.Commit() so disjoint
-	// transactions commit concurrently.
-	stagedMutations := len(prep.batches) > 0
-	hasSerializableScan := false
-	if tx.opts.Isolation == IsolationSerializable {
-		for _, st := range tx.collections {
-			if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.scanned {
-				hasSerializableScan = true
-				break
-			}
-		}
-	}
-	concurrentNative := !validateOnly && stagedMutations && !hasSerializableScan && unlockCommitMu != nil && recorded != nil &&
-		!m.changeStreamEnabled() && m.nativeJSON != nil && m.nativeJSON.db != nil
 	var (
 		inFlightSlot     *txnInFlightSlot
 		reservedKeys     []txnKeyID
 		reservedCols     []string
 		reservedKeysBuf  [4]txnKeyID
 		reservedColsBuf  [2]string
+		writeShardMask   uint64
 		inFlightReleased bool
-		finishInFlight   func(shouldRecord bool)
+		finishInFlight   func(shouldRecord bool, preAssignedSeq uint64)
 	)
-	if concurrentNative {
-		tx.inFlightSlot = txnInFlightSlot{}
-		inFlightSlot = &tx.inFlightSlot
-		if m.txnInFlightKeys == nil {
-			m.txnInFlightKeys = make(map[txnKeyID]*txnInFlightSlot, 64)
-		}
-		if m.txnInFlightCols == nil {
-			m.txnInFlightCols = make(map[string]int, 8)
-		}
-		reservedKeys = reservedKeysBuf[:0]
-		reservedCols = reservedColsBuf[:0]
-		for _, colName := range prep.writeColNames {
-			st := tx.collections[colName]
-			if st == nil || !st.hasWrites || len(st.writes) == 0 {
+	if shardMask != 0 {
+		cs.lockShardMask(shardMask)
+		for colName, st := range tx.collections {
+			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 				continue
 			}
-			m.txnInFlightCols[colName]++
-			reservedCols = append(reservedCols, colName)
 			for docKey := range st.writes {
-				k := txnKeyID{collection: colName, docID: docKey}
-				m.txnInFlightKeys[k] = inFlightSlot
-				reservedKeys = append(reservedKeys, k)
+				_, isRebase := st.rebases[docKey]
+				s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+				baseSeq := tx.keyBaseSeqLocked(st, docKey)
+				if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, rebaseWaitCh); wait || err != nil {
+					cs.unlockShardMask(shardMask)
+					return false, err
+				}
+			}
+			if validateReads {
+				for docKey := range st.reads {
+					_, isRebase := st.rebases[docKey]
+					s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+					baseSeq := tx.keyBaseSeqLocked(st, docKey)
+					if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, rebaseWaitCh); wait || err != nil {
+						cs.unlockShardMask(shardMask)
+						return false, err
+					}
+				}
 			}
 		}
-		m.txnInFlightCount++
-		m.txnCommitInFlight.Store(true)
-		finishInFlight = func(shouldRecord bool) {
+		if concurrentNative {
+			tx.inFlightSlot = txnInFlightSlot{}
+			inFlightSlot = &tx.inFlightSlot
+			reservedKeys = reservedKeysBuf[:0]
+			reservedCols = reservedColsBuf[:0]
+			for _, colName := range prep.writeColNames {
+				st := tx.collections[colName]
+				if st == nil || !st.hasWrites || len(st.writes) == 0 {
+					continue
+				}
+				reservedCols = append(reservedCols, colName)
+				for docKey := range st.writes {
+					k := txnKeyID{collection: colName, docID: docKey}
+					idx := txnKeyShardIndex(colName, docKey)
+					writeShardMask |= uint64(1) << uint(idx)
+					s := &cs.shards[idx]
+					if s.inFlight == nil {
+						s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
+					}
+					s.inFlight[k] = inFlightSlot
+					if n := len(s.inFlight); n > s.inFlightPeak {
+						s.inFlightPeak = n
+					}
+					cs.markShardDirty(idx)
+					reservedKeys = append(reservedKeys, k)
+				}
+			}
+			cs.inFlightCount.Add(1)
+		}
+		cs.unlockShardMask(shardMask)
+	} else if concurrentNative {
+		cs.inFlightCount.Add(1)
+	}
+
+	if concurrentNative {
+		cs.colVerMu.Lock()
+		if cs.inFlightCols == nil {
+			cs.inFlightCols = make(map[string]int, 8)
+		}
+		for _, colName := range reservedCols {
+			cs.inFlightCols[colName]++
+		}
+		cs.colVerMu.Unlock()
+
+		finishInFlight = func(shouldRecord bool, preAssignedSeq uint64) {
 			if inFlightReleased {
 				return
 			}
 			inFlightReleased = true
-			m.txnCommitMu.Lock()
-			if shouldRecord && !*recorded {
+			m.txnCommitMu.RLock()
+			var (
+				recordedNow bool
+				newSeq      uint64
+			)
+			if writeShardMask != 0 {
+				cs.lockShardMask(writeShardMask)
+				if shouldRecord && !*recorded {
+					*recorded = true
+					recordedNow = true
+					if preAssignedSeq != 0 {
+						newSeq = preAssignedSeq
+					} else {
+						newSeq = m.txnSeq.Add(1)
+					}
+					if m.activeTxnCount.Load() > 1 {
+						tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
+					}
+				}
+				for _, k := range reservedKeys {
+					s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+					if s.inFlight != nil {
+						delete(s.inFlight, k)
+					}
+				}
+				cs.unlockShardMask(writeShardMask)
+			} else if shouldRecord && !*recorded {
 				*recorded = true
-				newSeq := m.txnSeq.Add(1)
-				tx.recordCommittedKeysLocked(newSeq)
-			}
-			for _, k := range reservedKeys {
-				delete(m.txnInFlightKeys, k)
-			}
-			for _, colName := range reservedCols {
-				if n := m.txnInFlightCols[colName]; n <= 1 {
-					delete(m.txnInFlightCols, colName)
+				recordedNow = true
+				if preAssignedSeq != 0 {
+					newSeq = preAssignedSeq
 				} else {
-					m.txnInFlightCols[colName] = n - 1
+					newSeq = m.txnSeq.Add(1)
 				}
 			}
-			if inFlightSlot.ch != nil {
-				close(inFlightSlot.ch)
-				inFlightSlot.ch = nil
+			cs.colVerMu.Lock()
+			if recordedNow && m.activeTxnCount.Load() > 1 {
+				tx.recordCommittedCollectionsLocked(cs, newSeq)
 			}
-			m.txnInFlightCount--
-			m.txnCommitInFlight.Store(m.txnCommitSerialized || m.txnInFlightCount > 0)
-			m.txnCommitMu.Unlock()
+			for _, colName := range reservedCols {
+				if n := cs.inFlightCols[colName]; n <= 1 {
+					delete(cs.inFlightCols, colName)
+				} else {
+					cs.inFlightCols[colName] = n - 1
+				}
+			}
+			cs.colVerMu.Unlock()
+			cs.inFlightCount.Add(-1)
+			if inFlightSlot != nil {
+				inFlightSlot.close()
+			}
+			m.txnCommitMu.RUnlock()
+			if recordedNow && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+				cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
+			}
 		}
-		defer finishInFlight(false)
+		defer finishInFlight(false, 0)
 		unlockCommitMu()
+	} else if tx.opts.Isolation == IsolationSerializable {
+		for colName, st := range tx.collections {
+			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.scanned {
+				continue
+			}
+			if tx.checkCollectionVersionConflictLocked(colName) {
+				return false, ErrTxnConflict
+			}
+			cs.colVerMu.Lock()
+			busy := cs.inFlightCols != nil && cs.inFlightCols[colName] > 0
+			cs.colVerMu.Unlock()
+			if busy {
+				return false, ErrTxnConflict
+			}
+		}
 	}
 
 	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
@@ -4158,30 +5286,34 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return false, err
 	}
+	if tx.testWrapNativeCore != nil {
+		ntx.core = tx.testWrapNativeCore(ntx.core)
+	}
 	defer func() { _ = ntx.releasePooled() }()
 
 	// Close the ABA window between releasing txnCommitMu and nativeJSON.Begin:
-	// write keys are reserved in txnInFlightKeys and serializable scans stay
-	// serialized above, so only unreserved read-only tracked keys need
+	// write keys are reserved in per-shard inFlight maps and serializable scans
+	// stay serialized above, so only unreserved read-only tracked keys need
 	// revalidation once the native dependency basis has been captured.
-	if concurrentNative && tx.shouldValidateReadsLocked() {
-		needsRecheck := false
-		for _, st := range tx.collections {
+	if concurrentNative && validateReads {
+		var recheckMask uint64
+		for colName, st := range tx.collections {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 				continue
 			}
 			for docKey := range st.reads {
-				if _, alsoWritten := st.writes[docKey]; !alsoWritten {
-					needsRecheck = true
-					break
+				if _, alsoWritten := st.writes[docKey]; alsoWritten {
+					continue
 				}
-			}
-			if needsRecheck {
-				break
+				if _, isRebase := st.rebases[docKey]; isRebase {
+					continue
+				}
+				recheckMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 			}
 		}
-		if needsRecheck {
-			m.txnCommitMu.Lock()
+		if recheckMask != 0 {
+			m.txnCommitMu.RLock()
+			cs.lockShardMask(recheckMask)
 			var recheckErr error
 			for colName, st := range tx.collections {
 				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
@@ -4194,12 +5326,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					if _, isRebase := st.rebases[docKey]; isRebase {
 						continue
 					}
-					if tx.checkKeyVersionConflictLocked(colName, docKey) {
+					s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+					baseSeq := tx.keyBaseSeqLocked(st, docKey)
+					if tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
 						recheckErr = ErrTxnConflict
 						break
 					}
-					if m.txnInFlightKeys != nil {
-						if _, busy := m.txnInFlightKeys[txnKeyID{collection: colName, docID: docKey}]; busy {
+					if s.inFlight != nil {
+						if _, busy := s.inFlight[txnKeyID{collection: colName, docID: docKey}]; busy {
 							recheckErr = ErrTxnConflict
 							break
 						}
@@ -4209,7 +5343,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					break
 				}
 			}
-			m.txnCommitMu.Unlock()
+			cs.unlockShardMask(recheckMask)
+			m.txnCommitMu.RUnlock()
 			if recheckErr != nil {
 				return false, recheckErr
 			}
@@ -4279,8 +5414,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					return liveErr
 				}
 			}
-			snapExists := st.snapExisted[docKey]
-			snapDoc := st.snapDocCache[docKey]
+			b := st.snapBaseline[docKey]
+			snapExists := b.existed
+			snapDoc := b.doc
 			if allowRebase {
 				if rebaseFn, isRebase := st.rebases[docKey]; isRebase {
 					out, fast, rbErr := tx.resolveRebaseAtCommitLocked(st, docKey, liveDoc, liveDoc != nil, rebaseFn, m.changeStreamEnabled(), validateOnly)
@@ -4420,27 +5556,100 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	defer exitCS()
-	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-		if concurrentNative {
-			// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
-			// appended (ticket1 assigned) and its COW cut is logically installed,
-			// publish committed key versions and clear in-flight reservations
-			// under m.txnCommitMu via finishInFlight(true), and ONLY AFTER
-			// m.txnCommitMu is released, release tx.rowLocks so lock order never
-			// nests m.txnCommitMu and txnRowLockShard.mu.
-			//
-			// Dependent mutating transactions append strictly after ticket1
-			// (ticket2 > ticket1) and automatically wait for ticket1's fdatasync
-			// before ACKing; read-only and rejected transactions wait on their
-			// captured elrDepTicket outside all locks before returning.
-			ntx.beforeDurableWait = func() {
-				if !ntx.beforeDurableWaitInstalled {
-					return
+	var (
+		seqFenceLocked   bool
+		assignedSeq      uint64
+		logicalInstalled bool
+	)
+	unlockSeqFence := func() {
+		if seqFenceLocked {
+			seqFenceLocked = false
+			cs.nativeSeqFence.Unlock()
+		}
+	}
+	defer unlockSeqFence()
+	if concurrentNative {
+		elrEarlyRelease := !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		// Acquire nativeSeqFence ONLY inside BeforeLogicalInstall immediately
+		// before publishing the logical COW cut (after checkpoint admission
+		// waits, rollover/pressure retries, canonical preparation, and command-
+		// WAL append complete) and release it immediately in AfterLogicalInstall
+		// after bumping m.txnSeq.Add(1), BEFORE writerMu.Unlock(), any
+		// checkpoint/WAL durability wait, or finishInFlight.
+		ntx.beforeLogicalInstall = func() {
+			cs.nativeSeqFence.Lock()
+			seqFenceLocked = true
+		}
+		ntx.afterLogicalInstall = func(installed bool) {
+			if installed {
+				logicalInstalled = true
+				if tx.testBeforeNativeSeqBump != nil {
+					tx.testBeforeNativeSeqBump()
 				}
-				finishInFlight(true)
+				if assignedSeq == 0 {
+					assignedSeq = tx.manager.txnSeq.Add(1)
+				}
+			}
+			unlockSeqFence()
+		}
+		ntx.afterCommitNativeFallback = func(installed bool) {
+			if installed {
+				logicalInstalled = true
+				if assignedSeq == 0 {
+					if !seqFenceLocked {
+						cs.nativeSeqFence.Lock()
+						seqFenceLocked = true
+					}
+					if tx.testBeforeNativeSeqBump != nil {
+						tx.testBeforeNativeSeqBump()
+					}
+					assignedSeq = tx.manager.txnSeq.Add(1)
+				}
+			}
+			unlockSeqFence()
+		}
+		ntx.beforeDurableWait = func() {
+			if !ntx.beforeDurableWaitInstalled {
+				return
+			}
+			logicalInstalled = true
+			if assignedSeq == 0 {
+				if tx.testBeforeNativeSeqBump != nil {
+					tx.testBeforeNativeSeqBump()
+				}
+				assignedSeq = tx.manager.txnSeq.Add(1)
+			}
+			unlockSeqFence()
+			// When change streams were inactive at commit entry (!csCaptured),
+			// logical cut installation is already visible to any future Watch
+			// baseline, so release changeStreamCommitMu.RLock() BEFORE
+			// finishInFlight reacquires m.txnCommitMu.RLock() (and before WAL
+			// durability wait). This preserves strict global lock order
+			// (txnCommitMu -> changeStreamCommitMu -> writeMu -> writerMu ->
+			// nativeSeqFence -> cutMu) and prevents a 3-way deadlock with Watch
+			// (changeStreamCommitMu.Lock) and serialized/mixed-DDL commits
+			// (txnCommitMu.Lock -> changeStreamCommitMu.RLock).
+			if !csCaptured {
+				exitCS()
+			}
+			if elrEarlyRelease {
+				// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
+				// appended (ticket1 assigned) and its COW cut is logically installed,
+				// publish committed key versions and clear in-flight reservations
+				// under m.txnCommitMu via finishInFlight, and ONLY AFTER
+				// m.txnCommitMu is released, release tx.rowLocks so lock order never
+				// nests m.txnCommitMu and txnRowLockShard.mu.
+				finishInFlight(true, assignedSeq)
 				tx.releaseRowLocksLocked()
 			}
-		} else {
+		}
+	} else {
+		ntx.afterCommitNativeFallback = func(installed bool) {
+			if installed {
+				logicalInstalled = true
+			}
+		}
+		if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
 			ntx.beforeDurableWait = func() {
 				// Only run after logical install inside native.BeforeDurableWait.
 				// Skip fallback invocations from early error exits (including
@@ -4449,11 +5658,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if !ntx.beforeDurableWaitInstalled {
 					return
 				}
+				logicalInstalled = true
 				if !*recorded {
 					*recorded = true
 					newSeq := tx.manager.txnSeq.Add(1)
 					tx.recordCommittedKeysLocked(newSeq)
 				}
+				exitCS()
 				unlockCommitMu()
 			}
 		}
@@ -4465,7 +5676,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		observeProjection = &projectedRefusal
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
-	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	unlockSeqFence()
+	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || logicalInstalled || assignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
@@ -4474,7 +5686,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	exitCS()
 	if concurrentNative {
-		finishInFlight(mustRecord)
+		finishInFlight(mustRecord, assignedSeq)
 	}
 	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
 		if mustRecord && !*recorded {
@@ -4487,10 +5699,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	if err != nil {
+		if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || logicalInstalled {
+			return false, err
+		}
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return false, ErrTxnConflict
 		}
-		if projected != nil && projectedRefusal != nil && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+		if projected != nil && projectedRefusal != nil {
 			*projected = projectedRefusal
 		}
 		return false, err
@@ -4712,9 +5927,8 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			if err != nil {
 				return err
 			}
-			snapExists := st.snapExisted[docKey]
-			snapDoc := st.snapDocCache[docKey]
-			if snapExists != liveFound || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+			b := st.snapBaseline[docKey]
+			if b.existed != liveFound || (b.existed && !bytes.Equal(b.doc, liveDoc)) {
 				return ErrTxnConflict
 			}
 			return nil
@@ -4782,8 +5996,9 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 
 		for idx, k := range sortedKeys {
 			w := st.writes[k]
-			snapExists := st.snapExisted[k]
-			snapDoc := st.snapDocCache[k]
+			b := st.snapBaseline[k]
+			snapExists := b.existed
+			snapDoc := b.doc
 			targetDoc := w.document
 			if _, isRebase := st.rebases[k]; isRebase {
 				out := legacyRebaseOutcomes[txnKeyID{collection: colName, docID: k}]
@@ -5266,7 +6481,7 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 		}
 		for _, k := range keys {
 			w := st.writes[k]
-			existed := st.snapExisted[k]
+			existed := st.snapBaseline[k].existed
 			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
 				if !out.changed {
 					continue
@@ -5679,11 +6894,12 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	st.schemaAltered = false
 	st.existedInSnap = false
 	if len(st.writes) > 0 {
-		st.snapExisted = make(map[string]bool, len(st.writes))
-		st.snapDocCache = make(map[string][]byte, len(st.writes))
+		st.snapBaseline = make(map[string]txnSnapBaseline, len(st.writes))
 		for k := range st.writes {
-			st.snapExisted[k] = false
-			st.snapDocCache[k] = nil
+			st.snapBaseline[k] = txnSnapBaseline{
+				existed: false,
+				baseSeq: tx.startSeq,
+			}
 		}
 	}
 	return nil

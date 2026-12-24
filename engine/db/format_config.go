@@ -65,6 +65,7 @@ type FormatConfig struct {
 	ValueLogAutoPolicy         string `json:"vlog_auto_policy"`
 	AllowOuterLeafZSTD         bool   `json:"allow_outer_leaf_zstd,omitempty"`
 	ValueLogBlockCodecExplicit bool   `json:"vlog_block_codec_explicit,omitempty"`
+	CompressionProfile         string `json:"compression_profile,omitempty"`
 
 	// IntegritySHA256 holds an optional SHA-256 hex digest of the canonical
 	// JSON encoding of this struct with IntegritySHA256 cleared. It is always
@@ -127,6 +128,7 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 	vlogCodec := formatOptionBlockCodec(opts)
 	vlogPolicy := formatOptionAutoPolicy(opts)
 	allowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	balanceProfile := opts.ValueLog.BalanceProfile
 	_, codecInherited, _ := valueLogIntentInheritance(opts)
 	vlogCodecExplicit := vlogCodec != ValueLogBlockAuto && !codecInherited
 	if opts.ValueLogIntent.HasNonEnvFormat {
@@ -134,7 +136,12 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		vlogCodec = opts.ValueLogIntent.NonEnvBlockCodec
 		vlogPolicy = opts.ValueLogIntent.NonEnvAutoPolicy
 		allowOuterLeafZSTD = opts.ValueLogIntent.NonEnvAllowLeafZSTD
+		balanceProfile = opts.ValueLogIntent.NonEnvBalanceProfile
 		vlogCodecExplicit = opts.ValueLogIntent.NonEnvBlockCodec != ValueLogBlockAuto
+	}
+	compressionProfile := ""
+	if balanceProfile != CompressionBalanceAuto && balanceProfile.Valid() {
+		compressionProfile = normalizeFormatConfigMode(balanceProfile.String())
 	}
 	cfg := FormatConfig{
 		Version:           formatConfigVersion,
@@ -156,6 +163,7 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 			vlogCodec == ValueLogBlockZSTD &&
 			!allowOuterLeafZSTD &&
 			vlogCodecExplicit,
+		CompressionProfile: compressionProfile,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
 	// child IDs, so keep base-delta disabled for outer-leaf-in-vlog roots until
@@ -184,14 +192,20 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 	}
 	if ok {
 		cfg.RelaxedStandaloneWALStream = existing.RelaxedStandaloneWALStream
-		if opts.ValueLog.CompressionGoal != CompressionGoalAuto || opts.ValueLogIntent.PreservePersisted {
-			// Runtime CompressionGoal or transient caller/env overrides must not
-			// clobber persisted format.json value-log codec settings on an existing store.
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto || opts.ValueLog.BalanceProfile != CompressionBalanceAuto || opts.ValueLogIntent.PreservePersisted {
+			// Runtime CompressionGoal, BalanceProfile, or transient caller/env
+			// overrides must not clobber persisted format.json value-log codec
+			// settings on an existing store.
 			cfg.ValueLogCompression = existing.ValueLogCompression
 			cfg.ValueLogBlockCodec = existing.ValueLogBlockCodec
 			cfg.ValueLogAutoPolicy = existing.ValueLogAutoPolicy
 			cfg.AllowOuterLeafZSTD = existing.AllowOuterLeafZSTD
 			cfg.ValueLogBlockCodecExplicit = existing.ValueLogBlockCodecExplicit
+			cfg.CompressionProfile = existing.CompressionProfile
+		} else if existing.CompressionProfile != "" {
+			// Bare reopen on an existing store (e.g. direct engine/db.Open)
+			// must not erase a persisted compression_profile.
+			cfg.CompressionProfile = existing.CompressionProfile
 		}
 		if cfg.StoreID == 0 && existing.StoreID != 0 {
 			cfg.StoreID = existing.StoreID
@@ -246,6 +260,11 @@ func (cfg FormatConfig) ApplyToOptions(opts *Options) {
 		opts.ValueLog.AutoPolicy = p
 	}
 	opts.ValueLog.AllowOuterLeafZSTD = cfg.AllowOuterLeafZSTD
+	if raw := normalizeFormatConfigMode(cfg.CompressionProfile); raw != "" {
+		if bp, err := ParseCompressionBalanceProfile(raw); err == nil {
+			opts.ValueLog.BalanceProfile = bp
+		}
+	}
 }
 
 // ApplyCompressionFormatToOptions merges persisted value-log compression
@@ -288,6 +307,37 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLogIntent.PersistedAllowLeafZSTD = true
 	}
+	cfg.applyPersistedCompressionProfile(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
+}
+
+func (cfg FormatConfig) applyPersistedCompressionProfile(opts *Options, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts == nil {
+		return
+	}
+	if !opts.ValueLogIntent.CallerBalanceProfile &&
+		!hasCallerMode && !hasCallerCodec && !hasCallerPolicy && !hasCallerAllowLeafZSTD &&
+		opts.ValueLog.BalanceProfile == CompressionBalanceAuto &&
+		opts.ValueLog.CompressionGoal == CompressionGoalAuto {
+		if raw := normalizeFormatConfigMode(cfg.CompressionProfile); raw != "" {
+			if bp, err := ParseCompressionBalanceProfile(raw); err == nil && bp != CompressionBalanceAuto {
+				opts.ValueLog.BalanceProfile = bp
+				opts.ValueLogIntent.PersistedBalanceProfile = true
+			}
+		}
+	}
+}
+
+func valueLogCallerExplicitnessForMerge(opts Options) (hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts.ValueLogIntent.HasSeeded {
+		return opts.ValueLogIntent.CallerMode,
+			opts.ValueLogIntent.CallerCodec,
+			opts.ValueLogIntent.CallerPolicy,
+			opts.ValueLogIntent.CallerAllowLeafZSTD
+	}
+	return opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto),
+		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+		opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
 }
 
 func valueLogIntentInheritance(opts Options) (modeInherited, codecInherited, policyInherited bool) {
@@ -470,6 +520,11 @@ func decodeFormatConfigBytes(data []byte, diagnosticName string) (FormatConfig, 
 	if raw := normalizeFormatConfigMode(cfg.ValueLogAutoPolicy); raw != "" {
 		if _, ok := parseValueLogAutoPolicy(raw); !ok {
 			return FormatConfig{}, fmt.Errorf("treedb: decode %s: unsupported vlog_auto_policy %q", diagnosticName, cfg.ValueLogAutoPolicy)
+		}
+	}
+	if raw := normalizeFormatConfigMode(cfg.CompressionProfile); raw != "" {
+		if _, err := ParseCompressionBalanceProfile(raw); err != nil {
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: %w", diagnosticName, err)
 		}
 	}
 	return cfg, nil
@@ -857,8 +912,9 @@ func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConf
 		return FormatConfig{}, readErr
 	}
 	var gate struct {
-		RequiredFeatures           []string `json:"required_features"`
-		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_ext4_wal_stream"`
+		RequiredFeatures           []string        `json:"required_features"`
+		RelaxedStandaloneWALStream *bool           `json:"relaxed_standalone_ext4_wal_stream"`
+		CompressionProfile         json.RawMessage `json:"compression_profile,omitempty"`
 	}
 	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil &&
 		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_ext4_wal_stream"))) {
@@ -873,6 +929,16 @@ func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConf
 	}
 	if gate.RelaxedStandaloneWALStream != nil && *gate.RelaxedStandaloneWALStream {
 		cfg.RelaxedStandaloneWALStream = true
+	}
+	if cfg.CompressionProfile == "" && len(gate.CompressionProfile) > 0 {
+		var rawProfile string
+		if json.Unmarshal(gate.CompressionProfile, &rawProfile) == nil {
+			if cp := normalizeFormatConfigMode(rawProfile); cp != "" {
+				if bp, cpErr := ParseCompressionBalanceProfile(cp); cpErr == nil && bp != CompressionBalanceAuto {
+					cfg.CompressionProfile = bp.String()
+				}
+			}
+		}
 	}
 	for _, feature := range gate.RequiredFeatures {
 		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
@@ -1100,18 +1166,7 @@ func applyFormatConfigForMaintenanceWithOptions(opts *Options, allowCommandWAL b
 	}
 	opts.CommandWAL = opts.CommandWAL || requiresCommandWAL
 	cfg.ApplyIndexFormatToOptions(opts)
-	var hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool
-	if opts.ValueLogIntent.HasSeeded {
-		hasCallerMode = opts.ValueLogIntent.CallerMode
-		hasCallerCodec = opts.ValueLogIntent.CallerCodec
-		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy
-		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD
-	} else {
-		hasCallerMode = opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto)
-		hasCallerCodec = opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto
-		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
-		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
-	}
+	hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD := valueLogCallerExplicitnessForMerge(*opts)
 	cfg.ApplyCompressionFormatToOptions(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 	return nil
 }

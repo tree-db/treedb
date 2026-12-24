@@ -928,8 +928,10 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	callerBalanceProfile := opts.ValueLog.BalanceProfile != CompressionBalanceAuto
 	preEnvOpts := opts
 	envMode, envCodec, envPolicy, envGoal := applyEnvMaintenanceOverridesReturningFlags(&opts)
+	envBalanceProfile := applyEnvCompressionProfileOverride(&opts)
 
 	dir, err := resolveOpenDir(opts.Dir)
 	if err != nil {
@@ -942,7 +944,8 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	explicitCodec := envCodec || callerCodec
 	explicitPolicy := envPolicy || callerPolicy
 	explicitAllowLeafZSTD := callerAllowLeafZSTD
-	if envMode || envCodec || envPolicy || envGoal {
+	explicitBalanceProfile := envBalanceProfile || callerBalanceProfile
+	if envMode || envCodec || envPolicy || envGoal || envBalanceProfile {
 		// Keep environment overrides transient on fresh DB creation: record
 		// pre-env values for format.json while letting explicit* govern runtime.
 		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
@@ -951,7 +954,8 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	opts.ValueLogIntent.CallerCodec = explicitCodec
 	opts.ValueLogIntent.CallerPolicy = explicitPolicy
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
-	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+	opts.ValueLogIntent.CallerBalanceProfile = explicitBalanceProfile
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || explicitBalanceProfile || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
 	}
 
@@ -1103,13 +1107,6 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			return nil, err
 		}
 	}
-	cachedBlockCodec := opts.ValueLog.BlockCodec
-	if cachedBlockCodec == ValueLogBlockAuto && opts.ValueLog.Compression == ValueLogCompressionAuto {
-		// Keep public Options and format.json at ValueLogBlockAuto (0), while
-		// giving caching's selector ZSTD as its settled/Gen-1 target instead
-		// of the legacy Snappy fallback so tiered hot MinLZ -> ZSTD stays live.
-		cachedBlockCodec = ValueLogBlockZSTD
-	}
 	cached, err := caching.Open(opts.Dir, backend, caching.Options{
 		FlushThreshold:                             opts.FlushThreshold,
 		MemtableMode:                               cacheMode,
@@ -1164,8 +1161,10 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogRawWritevMinBatchRecords:           opts.ValueLog.RawWritevMinBatchRecords,
 		ValueLogMaxSegmentBytes:                    valueLogMaxSegmentBytes,
 		ValueLogCompressionGoal:                    uint8(opts.ValueLog.CompressionGoal),
+		ValueLogBalanceProfile:                     uint8(opts.ValueLog.BalanceProfile),
+		ValueLogPolicyConfig:                       opts.ValueLog.PolicyConfig,
 		ValueLogCompression:                        uint8(opts.ValueLog.Compression),
-		ValueLogBlockCodec:                         uint8(cachedBlockCodec),
+		ValueLogBlockCodec:                         uint8(opts.ValueLog.BlockCodec),
 		ValueLogAllowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
 		ValueLogBlockTargetCompressedBytes:         opts.ValueLog.BlockTargetCompressedBytes,
 		ValueLogIncompressibleHoldBytes:            opts.ValueLog.IncompressibleHoldBytes,
@@ -1370,6 +1369,7 @@ const (
 	//
 	// These are env-driven so downstream apps can toggle behavior without
 	// plumbing new CLI flags through multiple repos.
+	envCompressionProfile   = "TREEDB_COMPRESSION_PROFILE"     // auto|fastest_prefer_speed|read_latency|balanced_prefer_fast|balanced|read_heavy_full_section|best_compression_bounded_slow|off
 	envCompressionGoal      = "TREEDB_COMPRESSION_GOAL"        // auto|balanced|write_speed|read_latency|storage_dense|off
 	envVlogCompression      = "TREEDB_VLOG_COMPRESSION"        // auto|dict|block|off
 	envVlogAutoPolicy       = "TREEDB_VLOG_AUTO_POLICY"        // balanced|throughput|size
@@ -1614,6 +1614,8 @@ func applyEnvMaintenanceOverridesReturningFlags(opts *Options) (appliedMode, app
 
 func valueLogBlockCodecFromPolicy(codec valuelog.BlockCodec) ValueLogBlockCodec {
 	switch codec {
+	case valuelog.BlockCodecSnappy:
+		return ValueLogBlockSnappy
 	case valuelog.BlockCodecLZ4:
 		return ValueLogBlockLZ4
 	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
@@ -1621,7 +1623,7 @@ func valueLogBlockCodecFromPolicy(codec valuelog.BlockCodec) ValueLogBlockCodec 
 	case valuelog.BlockCodecMinLZ:
 		return ValueLogBlockMinLZ
 	default:
-		return ValueLogBlockSnappy
+		return ValueLogBlockAuto
 	}
 }
 
@@ -1641,6 +1643,20 @@ func compressPolicyDurabilityFromOptions(durability DurabilityMode) compresspoli
 // Gen 0 hot writes and Gen >= 1 rewrite/pack targets. CompressionGoalAuto (0)
 // is a no-op to preserve full backward compatibility with explicit low-level
 // options and profile presets.
+func applyEnvCompressionProfileOverride(opts *Options) bool {
+	if opts == nil {
+		return false
+	}
+	if val, ok := envString(envCompressionProfile); ok {
+		if bp, err := ParseCompressionBalanceProfile(val); err == nil {
+			opts.ValueLog.BalanceProfile = bp
+			return true
+		}
+		log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.BalanceProfile", envCompressionProfile, val)
+	}
+	return false
+}
+
 func applyEnvCompressionGoalOverride(opts *Options) bool {
 	if opts == nil {
 		return false
@@ -1673,9 +1689,20 @@ func applyCompressionGoalOptions(opts *Options) error {
 	if opts == nil {
 		return nil
 	}
+	if !opts.ValueLog.BalanceProfile.Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression balance profile %d", opts.ValueLog.BalanceProfile)
+	}
+	if err := opts.ValueLog.PolicyConfig.Validate(); err != nil {
+		return err
+	}
 	goal := compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal)
 	if !goal.Valid() {
 		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
+	// When BalanceProfile is set explicitly, pass semantic policy directly to
+	// db.Open and caching.Open without lossy overwriting of legacy fields.
+	if opts.ValueLog.BalanceProfile != CompressionBalanceAuto {
+		return nil
 	}
 	if goal == compresspolicy.GoalAuto {
 		return nil

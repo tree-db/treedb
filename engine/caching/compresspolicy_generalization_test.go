@@ -625,3 +625,120 @@ func TestCP5_AutotuneCandidatePreservesMeasuredDecodeCost(t *testing.T) {
 		t.Fatalf("DecodeNsEstimate = %d, want measured %d", got.DecodeNsEstimate, measured)
 	}
 }
+
+func TestCompressPolicy_BalanceProfilePreservesExplicitBlockAndDictModes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rawMode  vlogCompressionMode
+		wantMode vlogCompressionMode
+	}{
+		{name: "default_becomes_auto", rawMode: vlogCompressionDefault, wantMode: vlogCompressionAuto},
+		{name: "auto_stays_auto", rawMode: vlogCompressionAuto, wantMode: vlogCompressionAuto},
+		{name: "block_preserved", rawMode: vlogCompressionBlock, wantMode: vlogCompressionBlock},
+		{name: "dict_preserved", rawMode: vlogCompressionDict, wantMode: vlogCompressionDict},
+		{name: "off_preserved", rawMode: vlogCompressionOff, wantMode: vlogCompressionOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			cached, err := Open(dir, backend, Options{
+				MemtableMode:           "cow_btree",
+				DisableWAL:             true,
+				AllowUnsafe:            true,
+				ValueLogCompression:    uint8(tc.rawMode),
+				ValueLogBalanceProfile: uint8(compresspolicy.BalanceReadHeavyFullSection),
+				ValueLogPolicyConfig: &backenddb.CompressionPolicyConfig{
+					SavedBytesWeight:   1.5,
+					EncodeTimeWeight:   2.5,
+					DecodeTimeWeight:   3.5,
+					MinEncodeMBps:      120,
+					MaxDecodeNsPerByte: 4.0,
+					MaxReadAmpFactor:   3.0,
+					CalibrationMode:    backenddb.CompressionCalibrationDeterministicPriors,
+				},
+			})
+			if err != nil {
+				_ = backend.Close()
+				t.Fatalf("open cached: %v", err)
+			}
+			defer func() { _ = cached.Close() }()
+
+			if cached.valueLogCompressionMode != uint8(tc.wantMode) {
+				t.Fatalf("valueLogCompressionMode=%d, want %d", cached.valueLogCompressionMode, tc.wantMode)
+			}
+			intent := cached.compressPolicyIntent(compresspolicy.TierGen0HotValue, cached.valueLogBlockCodec)
+			wantOv := compresspolicy.BalanceObjectiveOverrides{
+				SavedBytesWeight:   1.5,
+				EncodeTimeWeight:   2.5,
+				DecodeTimeWeight:   3.5,
+				MinEncodeMBps:      120,
+				MaxDecodeNsPerByte: 4.0,
+				MaxReadAmpFactor:   3.0,
+			}
+			if intent.ObjectiveOverrides != wantOv {
+				t.Fatalf("ObjectiveOverrides=%+v, want %+v", intent.ObjectiveOverrides, wantOv)
+			}
+			if intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors {
+				t.Fatalf("CalibrationMode=%v, want deterministic_priors", intent.CalibrationMode)
+			}
+		})
+	}
+}
+
+func TestCompressPolicy_BalanceOffTemplateAndReadLatencyFrameLimits(t *testing.T) {
+	dbOff := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalAuto,
+		valueLogBalanceProfile:  compresspolicy.BalanceOff,
+		valueLogTemplateEnabled: true,
+	}
+	if dbOff.templateCompressionEnabled() {
+		t.Fatalf("expected BalanceOff to suppress templateCompressionEnabled()")
+	}
+
+	dbRL := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalAuto,
+		valueLogBalanceProfile:  compresspolicy.BalanceReadLatency,
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	targetBytes, maxK := dbRL.compressionGoalFrameLimits(nil)
+	if targetBytes != 16<<10 || maxK != 8 {
+		t.Fatalf("compressionGoalFrameLimits(BalanceReadLatency) = (%d, %d), want (16384, 8)", targetBytes, maxK)
+	}
+	if got := dbRL.valueLogBlockRawLimit(nil, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got != 16<<10 {
+		t.Fatalf("valueLogBlockRawLimit(BalanceReadLatency) = %d, want 16384", got)
+	}
+	// BalanceReadLatency overrides legacy GoalStorageDense.
+	dbOverrideRL := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalStorageDense,
+		valueLogBalanceProfile:  compresspolicy.BalanceReadLatency,
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	if tb, mk := dbOverrideRL.compressionGoalFrameLimits(nil); tb != 16<<10 || mk != 8 {
+		t.Fatalf("compressionGoalFrameLimits(GoalStorageDense+BalanceReadLatency) = (%d, %d), want (16384, 8)", tb, mk)
+	}
+	// Dense BalanceProfile overrides legacy GoalReadLatency (no read-latency clamp).
+	dbOverrideDense := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalReadLatency,
+		valueLogBalanceProfile:  compresspolicy.BalanceBestCompressionBoundedSlow,
+		valueLogBlockCodec:      valuelog.BlockCodecZSTD,
+	}
+	if tb, mk := dbOverrideDense.compressionGoalFrameLimits(nil); tb != 0 || mk != 0 {
+		t.Fatalf("compressionGoalFrameLimits(GoalReadLatency+BalanceBestCompression) = (%d, %d), want (0, 0)", tb, mk)
+	}
+	// Explicit ModeBlock + BlockCodec still preserves BalanceReadLatency frame limits.
+	dbRLBlock := &DB{
+		valueLogCompressionGoal: compresspolicy.GoalAuto,
+		valueLogBalanceProfile:  compresspolicy.BalanceReadLatency,
+		valueLogCompressionMode: uint8(vlogCompressionBlock),
+		valueLogBlockCodec:      valuelog.BlockCodecMinLZ,
+	}
+	if tb, mk := dbRLBlock.compressionGoalFrameLimits(nil); tb != 16<<10 || mk != 8 {
+		t.Fatalf("compressionGoalFrameLimits(BalanceReadLatency+ModeBlock) = (%d, %d), want (16384, 8)", tb, mk)
+	}
+	if got := dbRLBlock.valueLogBlockRawLimit(nil, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got != 16<<10 {
+		t.Fatalf("valueLogBlockRawLimit(BalanceReadLatency+ModeBlock) = %d, want 16384", got)
+	}
+}

@@ -32,7 +32,10 @@ type (
 	CompactStoragePhaseStatus                    = kv.CompactStoragePhaseStatus
 	CompactStorageStats                          = kv.CompactStorageStats
 	CompactStorageUsage                          = kv.CompactStorageUsage
+	CompressionBalanceProfile                    = kv.CompressionBalanceProfile
+	CompressionCalibrationMode                   = kv.CompressionCalibrationMode
 	CompressionGoal                              = kv.CompressionGoal
+	CompressionPolicyConfig                      = kv.CompressionPolicyConfig
 	ConditionalTxn                               = kv.ConditionalTxn
 	DB                                           = kv.DB
 	DeferredVectorBuildMaintenance               = kv.DeferredVectorBuildMaintenance
@@ -130,6 +133,16 @@ const (
 	CompactStoragePhaseStatusSucceeded                     = kv.CompactStoragePhaseStatusSucceeded
 	CompactStoragePhaseStatusUnsupported                   = kv.CompactStoragePhaseStatusUnsupported
 	CompactStorageQuick                                    = kv.CompactStorageQuick
+	CompressionBalanceAuto                                 = kv.CompressionBalanceAuto
+	CompressionBalanceBalanced                             = kv.CompressionBalanceBalanced
+	CompressionBalanceBalancedPreferFast                   = kv.CompressionBalanceBalancedPreferFast
+	CompressionBalanceBestCompressionBoundedSlow           = kv.CompressionBalanceBestCompressionBoundedSlow
+	CompressionBalanceFastestPreferSpeed                   = kv.CompressionBalanceFastestPreferSpeed
+	CompressionBalanceOff                                  = kv.CompressionBalanceOff
+	CompressionBalanceReadHeavyFullSection                 = kv.CompressionBalanceReadHeavyFullSection
+	CompressionBalanceReadLatency                          = kv.CompressionBalanceReadLatency
+	CompressionCalibrationDeterministicPriors              = kv.CompressionCalibrationDeterministicPriors
+	CompressionCalibrationLiveEWMA                         = kv.CompressionCalibrationLiveEWMA
 	CompressionGoalAuto                                    = kv.CompressionGoalAuto
 	CompressionGoalBalanced                                = kv.CompressionGoalBalanced
 	CompressionGoalOff                                     = kv.CompressionGoalOff
@@ -423,6 +436,12 @@ func OptionsForSemantic(profile kv.Profile, dir string) kv.Options {
 // ParsePublicProfile, it accepts bench_unsafe.
 func ParseBenchmarkProfile(raw string, fallback kv.Profile) (kv.Profile, bool) {
 	return kv.ParseBenchmarkProfile(raw, fallback)
+}
+
+// ParseCompressionBalanceProfile parses a canonical CompressionBalanceProfile
+// name or documented alias (case-insensitive, allowing "_" or "-" separators).
+func ParseCompressionBalanceProfile(raw string) (kv.CompressionBalanceProfile, error) {
+	return kv.ParseCompressionBalanceProfile(raw)
 }
 
 // ParseProfile parses a profile name using TreeDB's standard profile vocabulary.

@@ -631,6 +631,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			return CandidateExcludePolicyDisallows
 		}
 	}
+	effGoal := effectiveGoal(intent)
 	if id.IsDict {
 		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
 			return CandidateExcludePolicyDisallows
@@ -644,7 +645,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 		if !AllowsDict(intent) {
 			return CandidateExcludePolicyDisallows
 		}
-		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && effGoal != GoalStorageDense {
 			return CandidateExcludePolicyDisallows
 		}
 		if !dictAvailable {
@@ -696,7 +697,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	}
 
 	// Explicit goal restrictions (matching resolveSemanticGoal and Gen0CandidateAllowed).
-	switch intent.Goal {
+	switch effGoal {
 	case GoalReadLatency:
 		if IsZSTDCodec(id.Codec) {
 			return CandidateExcludePolicyDisallows
@@ -718,7 +719,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			((intent.Override.HasBlockCodec && isExplicitAutoBlockCodec(intent.Override.BlockCodec) && !IsZSTDCodec(intent.Override.BlockCodec) && id.Codec == intent.Override.BlockCodec) ||
 				id.Codec == dec.Codec)
 		if !explicitLegacy {
-			if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+			if !intent.Override.AllowOuterLeafZSTD && effGoal != GoalStorageDense {
 				if id.Codec != fastLeaf {
 					return CandidateExcludePolicyDisallows
 				}
@@ -951,8 +952,46 @@ func CompeteCandidates(
 	incompressibleStreak int,
 	cands []CandidateObservation,
 ) (CompetitionResult, error) {
-	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+	if (intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid()) ||
+		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) {
 		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
+	}
+	var detStackBuf [12]CandidateObservation
+	if intent.CalibrationMode == CalibrationDeterministicPriors && len(cands) > 0 {
+		detReg := currentCodecRegistry(intent.Registry)
+		var work []CandidateObservation
+		if len(cands) <= len(detStackBuf) {
+			work = detStackBuf[:len(cands)]
+		} else {
+			work = make([]CandidateObservation, len(cands))
+		}
+		copy(work, cands)
+		for i := range work {
+			if work[i].RawBytes <= 0 {
+				continue
+			}
+			desc, ok := detReg.Lookup(work[i].ID)
+			if !ok {
+				continue
+			}
+			priors := desc.PriorsForBytes(work[i].RawBytes)
+			work[i].TrainProbeNs = 0
+			if priors.PriorEncodeNsPerKiB > 0 {
+				enc := int64(priors.PriorEncodeNsPerKiB * float64(work[i].RawBytes) / 1024.0)
+				if enc < 1 {
+					enc = 1
+				}
+				work[i].EncodeNs = enc
+			}
+			if priors.PriorDecodeNsPerKiB > 0 {
+				dec := int64(priors.PriorDecodeNsPerKiB * float64(work[i].RawBytes) / 1024.0)
+				if dec < 1 {
+					dec = 1
+				}
+				work[i].DecodeNs = dec
+			}
+		}
+		cands = work
 	}
 	effObj := resolveCompetitionObjective(intent, obj)
 	effLim := normalizeCompetitionLimits(intent, effObj, lim)
@@ -1373,10 +1412,10 @@ func CompeteCandidatesWithProfile(
 	}
 
 	effLim := lim
-	if !validPositiveFloat(effLim.MaxReadAmpFactor) {
+	if validPositiveFloat(intent.ObjectiveOverrides.MaxReadAmpFactor) || !validPositiveFloat(effLim.MaxReadAmpFactor) {
 		effLim.MaxReadAmpFactor = spec.MaxReadAmpFactor
 	}
-	if effLim.MaxDecodeNsPerByte <= 0 {
+	if validPositiveFloat(intent.ObjectiveOverrides.MaxDecodeNsPerByte) || effLim.MaxDecodeNsPerByte <= 0 {
 		effLim.MaxDecodeNsPerByte = spec.MaxDecodeNsPerByte
 	}
 	if !validPositiveFloat(effLim.MinCompressibilitySave) || effLim.MinCompressibilitySave >= 1.0 {

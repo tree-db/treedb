@@ -242,16 +242,17 @@ type StreamObservation struct {
 
 // Intent is the full semantic input to the compression policy compiler.
 type Intent struct {
-	Goal            CompressionGoal
-	Tier            LifecycleTier
-	Stream          StreamClass
-	Access          AccessHint
-	Durability      DurabilitySensitivity
-	Override        ExplicitOverride
-	BalanceProfile  BalanceProfile
-	CalibrationMode CalibrationMode
-	Calibrator      *Calibrator
-	Registry        *CodecRegistry
+	Goal               CompressionGoal
+	Tier               LifecycleTier
+	Stream             StreamClass
+	Access             AccessHint
+	Durability         DurabilitySensitivity
+	Override           ExplicitOverride
+	BalanceProfile     BalanceProfile
+	ObjectiveOverrides BalanceObjectiveOverrides
+	CalibrationMode    CalibrationMode
+	Calibrator         *Calibrator
+	Registry           *CodecRegistry
 }
 
 // Decision is the compiled compression plan for a given Intent and observation.
@@ -413,7 +414,7 @@ func isExplicitAutoBlockCodec(codec valuelog.BlockCodec) bool {
 }
 
 func frameGeometry(intent Intent) (targetBytes int, maxK int) {
-	goal, tier, access := intent.Goal, intent.Tier, intent.Access
+	goal, tier, access := effectiveGoal(intent), intent.Tier, intent.Access
 	if goal == GoalOff {
 		return 0, 0
 	}
@@ -527,11 +528,20 @@ func defaultZSTDLevelForTier(tier LifecycleTier, goal CompressionGoal) ZSTDLevel
 //     winner_codec, skip_reason, holdoff_active) with zero per-key or per-dict
 //     cardinality.
 func Resolve(intent Intent, obs StreamObservation) Decision {
-	if intent.Goal == GoalOff {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
 		return Decision{
 			Enabled: false,
 			Codec:   valuelog.BlockCodecNone,
 		}
+	}
+	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
+		intent.Override.HasBlockCodec &&
+		(isExplicitAutoBlockCodec(intent.Override.BlockCodec) || intent.Override.BlockCodec == valuelog.BlockCodecSnappy) {
+		return resolveLegacyOverride(intent, obs)
+	}
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		intent.Goal = GoalForBalanceProfile(intent.BalanceProfile)
 	}
 
 	if intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) {
@@ -908,6 +918,20 @@ func AllowsGen1CodecUpgrade(intent Intent) bool {
 		dec.UpgradeCodec != dec.Codec
 }
 
+// effectiveGoal returns the semantic Goal governing intent after applying
+// explicit Off/ModeOff checks and valid non-Auto BalanceProfile precedence
+// (matching Resolve).
+func effectiveGoal(intent Intent) CompressionGoal {
+	if intent.Goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		return GoalOff
+	}
+	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		return GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	return intent.Goal
+}
+
 // AllowsDict reports whether dictionary compression is permitted for intent.
 // Goals that forbid dictionary overhead (GoalOff, GoalReadLatency,
 // GoalWriteSpeed) and tiers that never use dictionaries (TierGen0CommandWAL,
@@ -918,7 +942,8 @@ func AllowsDict(intent Intent) bool {
 	if !dec.Enabled {
 		return false
 	}
-	if intent.Goal == GoalOff || intent.Goal == GoalReadLatency || intent.Goal == GoalWriteSpeed {
+	effGoal := effectiveGoal(intent)
+	if effGoal == GoalOff || effGoal == GoalReadLatency || effGoal == GoalWriteSpeed {
 		return false
 	}
 	if isLeafVLogFastAuto(intent) {

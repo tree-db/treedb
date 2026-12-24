@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -246,6 +247,8 @@ type DB struct {
 	policy                         WritePolicy
 	valueLogCompression            ValueLogCompressionMode
 	valueLogCompressionGoal        CompressionGoal
+	valueLogBalanceProfile         CompressionBalanceProfile
+	valueLogPolicyConfig           *CompressionPolicyConfig
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
 	valueLogModeInherited          bool
@@ -1128,6 +1131,144 @@ func (g CompressionGoal) String() string {
 	return compresspolicy.CompressionGoal(g).String()
 }
 
+// CompressionBalanceProfile selects a generalized semantic compression balance
+// profile shared across value logs, outer leaves, command WAL, and typed
+// columnar storage.
+type CompressionBalanceProfile uint8
+
+const (
+	// CompressionBalanceAuto preserves explicit low-level overrides when
+	// supplied, or applies TreeDB's generation-tiered Pareto default.
+	CompressionBalanceAuto CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceAuto)
+	// CompressionBalanceFastestPreferSpeed prioritizes hot encode throughput.
+	CompressionBalanceFastestPreferSpeed CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceFastestPreferSpeed)
+	// CompressionBalanceReadLatency prioritizes point-read decode latency.
+	CompressionBalanceReadLatency CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceReadLatency)
+	// CompressionBalanceBalancedPreferFast balances size and speed with a mild
+	// encode-speed preference.
+	CompressionBalanceBalancedPreferFast CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceBalancedPreferFast)
+	// CompressionBalanceBalanced balances write speed, read latency, and size.
+	CompressionBalanceBalanced CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceBalanced)
+	// CompressionBalanceReadHeavyFullSection optimizes full-section decode speed
+	// and density for read-heavy dictionaries/sections.
+	CompressionBalanceReadHeavyFullSection CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceReadHeavyFullSection)
+	// CompressionBalanceBestCompressionBoundedSlow minimizes stored bytes with
+	// a bounded encode-speed floor.
+	CompressionBalanceBestCompressionBoundedSlow CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceBestCompressionBoundedSlow)
+	// CompressionBalanceOff disables compression across all lifecycle tiers.
+	CompressionBalanceOff CompressionBalanceProfile = CompressionBalanceProfile(compresspolicy.BalanceOff)
+)
+
+// Valid reports whether p is a defined CompressionBalanceProfile value.
+func (p CompressionBalanceProfile) Valid() bool {
+	return compresspolicy.BalanceProfile(p).Valid()
+}
+
+// String returns the canonical snake_case name of p.
+func (p CompressionBalanceProfile) String() string {
+	return compresspolicy.BalanceProfile(p).String()
+}
+
+// ParseCompressionBalanceProfile parses a canonical CompressionBalanceProfile
+// name or documented alias (case-insensitive, allowing "_" or "-" separators).
+func ParseCompressionBalanceProfile(raw string) (CompressionBalanceProfile, error) {
+	bp, ok := compresspolicy.ParseBalanceProfile(raw)
+	if !ok {
+		return CompressionBalanceAuto, fmt.Errorf("treedb: invalid compression balance profile %q", raw)
+	}
+	return CompressionBalanceProfile(bp), nil
+}
+
+// CompressionCalibrationMode selects whether cost scoring uses live host EWMA
+// timings or deterministic static descriptor priors.
+type CompressionCalibrationMode uint8
+
+const (
+	// CompressionCalibrationLiveEWMA adapts encode/decode cost estimates using
+	// observed host timings.
+	CompressionCalibrationLiveEWMA CompressionCalibrationMode = CompressionCalibrationMode(compresspolicy.CalibrationLiveEWMA)
+	// CompressionCalibrationDeterministicPriors uses exact static priors for
+	// deterministic replay and testing.
+	CompressionCalibrationDeterministicPriors CompressionCalibrationMode = CompressionCalibrationMode(compresspolicy.CalibrationDeterministicPriors)
+)
+
+// Valid reports whether m is a defined CompressionCalibrationMode value.
+func (m CompressionCalibrationMode) Valid() bool {
+	return m == CompressionCalibrationLiveEWMA || m == CompressionCalibrationDeterministicPriors
+}
+
+// String returns the canonical snake_case name of m.
+func (m CompressionCalibrationMode) String() string {
+	return compresspolicy.CalibrationMode(m).String()
+}
+
+// CompressionPolicyConfig specifies optional custom continuous utility weights
+// and hard feasibility ceilings for semantic compression policy selection.
+// Zero values for floors/ceilings leave that constraint unconstrained.
+type CompressionPolicyConfig struct {
+	SavedBytesWeight   float64
+	EncodeTimeWeight   float64
+	DecodeTimeWeight   float64
+	MinEncodeMBps      float64
+	MaxDecodeNsPerByte float64
+	MaxReadAmpFactor   float64
+	CalibrationMode    CompressionCalibrationMode
+}
+
+// Validate checks that all weights and bounds in c are finite, non-negative,
+// and use a valid CalibrationMode.
+func (c *CompressionPolicyConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	fields := []struct {
+		name string
+		val  float64
+	}{
+		{"SavedBytesWeight", c.SavedBytesWeight},
+		{"EncodeTimeWeight", c.EncodeTimeWeight},
+		{"DecodeTimeWeight", c.DecodeTimeWeight},
+		{"MinEncodeMBps", c.MinEncodeMBps},
+		{"MaxDecodeNsPerByte", c.MaxDecodeNsPerByte},
+		{"MaxReadAmpFactor", c.MaxReadAmpFactor},
+	}
+	for _, f := range fields {
+		if math.IsNaN(f.val) || math.IsInf(f.val, 0) || f.val < 0 {
+			return fmt.Errorf("treedb: invalid compression policy config %s=%v", f.name, f.val)
+		}
+	}
+	if c.MaxReadAmpFactor > 0 && c.MaxReadAmpFactor < 1.0 {
+		return fmt.Errorf("treedb: invalid compression policy config MaxReadAmpFactor=%v (must be 0 or >= 1.0)", c.MaxReadAmpFactor)
+	}
+	if !c.CalibrationMode.Valid() {
+		return fmt.Errorf("treedb: invalid compression calibration mode %d", c.CalibrationMode)
+	}
+	return nil
+}
+
+func applyCompressionPolicyConfig(intent *compresspolicy.Intent, cfg *CompressionPolicyConfig) {
+	if intent == nil || cfg == nil {
+		return
+	}
+	intent.CalibrationMode = compresspolicy.CalibrationMode(cfg.CalibrationMode)
+	intent.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{
+		SavedBytesWeight:   cfg.SavedBytesWeight,
+		EncodeTimeWeight:   cfg.EncodeTimeWeight,
+		DecodeTimeWeight:   cfg.DecodeTimeWeight,
+		MinEncodeMBps:      cfg.MinEncodeMBps,
+		MaxDecodeNsPerByte: cfg.MaxDecodeNsPerByte,
+		MaxReadAmpFactor:   cfg.MaxReadAmpFactor,
+	}
+}
+
+func cloneCompressionPolicyConfig(c *CompressionPolicyConfig) *CompressionPolicyConfig {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
 // ValueLogIntentProvenance records transient profile-seed and caller-override
 // provenance for value-log compression options so Open and maintenance can
 // distinguish inherited profile defaults from explicit caller/env pins without
@@ -1139,17 +1280,19 @@ type ValueLogIntentProvenance struct {
 	SeededAutoPolicy    ValueLogAutoPolicy
 	SeededAllowLeafZSTD bool
 
-	CallerMode          bool
-	CallerCodec         bool
-	CallerPolicy        bool
-	CallerAllowLeafZSTD bool
+	CallerMode           bool
+	CallerCodec          bool
+	CallerPolicy         bool
+	CallerAllowLeafZSTD  bool
+	CallerBalanceProfile bool
 
 	// Persisted* record explicit pins loaded from format.json so bare reopens
 	// preserve persisted values even when they match the profile seed default.
-	PersistedMode          bool
-	PersistedCodec         bool
-	PersistedPolicy        bool
-	PersistedAllowLeafZSTD bool
+	PersistedMode           bool
+	PersistedCodec          bool
+	PersistedPolicy         bool
+	PersistedAllowLeafZSTD  bool
+	PersistedBalanceProfile bool
 
 	// PreservePersisted prevents format.json compression fields from being
 	// overwritten when a transient caller or environment override is active.
@@ -1158,11 +1301,12 @@ type ValueLogIntentProvenance struct {
 	// HasNonEnvFormat preserves the pre-env value-log compression settings for
 	// fresh format.json writes so transient TREEDB_VLOG_* environment overrides
 	// apply at runtime without becoming persisted store intent.
-	HasNonEnvFormat     bool
-	NonEnvCompression   ValueLogCompressionMode
-	NonEnvBlockCodec    ValueLogBlockCodec
-	NonEnvAutoPolicy    ValueLogAutoPolicy
-	NonEnvAllowLeafZSTD bool
+	HasNonEnvFormat      bool
+	NonEnvCompression    ValueLogCompressionMode
+	NonEnvBlockCodec     ValueLogBlockCodec
+	NonEnvAutoPolicy     ValueLogAutoPolicy
+	NonEnvAllowLeafZSTD  bool
+	NonEnvBalanceProfile CompressionBalanceProfile
 }
 
 // ValueLogBlockCodec selects the block codec used for block compression modes.
@@ -1420,6 +1564,13 @@ type ValueLogOptions struct {
 	// Zero (CompressionGoalAuto) preserves existing low-level Compression,
 	// BlockCodec, and AutoPolicy behavior.
 	CompressionGoal CompressionGoal
+	// BalanceProfile selects a generalized semantic compression balance profile
+	// persisted in format.json as "compression_profile" (omitted when auto).
+	// When non-Auto, BalanceProfile takes precedence over CompressionGoal.
+	BalanceProfile CompressionBalanceProfile
+	// PolicyConfig optionally supplies custom continuous utility weights,
+	// feasibility ceilings, and calibration mode.
+	PolicyConfig *CompressionPolicyConfig
 	// Compression selects value-log compression behavior.
 	Compression ValueLogCompressionMode
 	// BlockCodec selects the block codec for block compression.
@@ -3104,6 +3255,8 @@ func open(opts Options, nativeSemanticOwner bool) (*DB, error) {
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
+			hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD := valueLogCallerExplicitnessForMerge(opts)
+			cfg.applyPersistedCompressionProfile(&opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 		}
 	}
 	if opts.ChunkSize == 0 {
@@ -3263,6 +3416,12 @@ func validateOptions(opts Options) error {
 	}
 	if !compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal).Valid() {
 		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
+	if !opts.ValueLog.BalanceProfile.Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression balance profile %d", opts.ValueLog.BalanceProfile)
+	}
+	if err := opts.ValueLog.PolicyConfig.Validate(); err != nil {
+		return err
 	}
 	switch opts.ValueLog.BlockCodec {
 	case ValueLogBlockAuto, ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
@@ -3582,6 +3741,8 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		keepRecent:                     opts.KeepRecent,
 		valueLogCompression:            opts.ValueLog.Compression,
 		valueLogCompressionGoal:        opts.ValueLog.CompressionGoal,
+		valueLogBalanceProfile:         opts.ValueLog.BalanceProfile,
+		valueLogPolicyConfig:           cloneCompressionPolicyConfig(opts.ValueLog.PolicyConfig),
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
 		valueLogModeInherited:          modeInherited,

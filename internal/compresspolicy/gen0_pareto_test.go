@@ -6,185 +6,41 @@ import (
 	"treedb.dev/internal/valuelog"
 )
 
-func TestSelectGen0Candidate_UnmeasuredOffNormalizesToFastestCandidate(t *testing.T) {
-	// Real CPU encode rates below 1.0 GB/s (e.g. MinLZ 0.45 GB/s, ZSTD 0.18 GB/s)
-	// with unmeasured Off (Samples == 0) must NOT be falsely rejected by a
-	// synthetic 1.01 GB/s throughput gate.
-	intent := Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityRelaxed,
-	}
-	cands := []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.25, ThroughputBytesPerNs: 0.45, Samples: 8},
-		{Codec: valuelog.BlockCodecZSTD, Ratio: 0.24, ThroughputBytesPerNs: 0.18, Samples: 8},
-	}
-
-	sel := SelectGen0Candidate(intent, Gen0CandidateStats{}, cands)
-	if sel.BypassToOff {
-		t.Fatalf("unexpected BypassToOff for compressible candidates: %+v", sel)
-	}
-	if sel.Selected.Codec != valuelog.BlockCodecMinLZ || sel.SelectedIndex != 0 {
-		t.Fatalf("selected=%+v (idx=%d), want MinLZ (idx=0)", sel.Selected, sel.SelectedIndex)
-	}
-	if sel.BaselineThroughputBytesPerNs != 0.45 {
-		t.Fatalf("baseline=%.3f want 0.450 (fastest observed candidate)", sel.BaselineThroughputBytesPerNs)
-	}
-	if !sel.ZSTDDominatedByMinLZ {
-		t.Fatalf("expected ZSTD (4%% extra savings < 10%%) to be dominated by MinLZ")
-	}
-}
-
-func TestSelectGen0Candidate_RealMeasuredOffBaselineAndDurabilityWeights(t *testing.T) {
-	off := Gen0CandidateStats{
-		Codec:                valuelog.BlockCodecNone,
-		Ratio:                1.0,
-		ThroughputBytesPerNs: 2.0, // real measured 2.0 GB/s raw write
-		Samples:              8,
-	}
-
-	// ZSTD saves 25% extra bytes over MinLZ (0.30 vs 0.40) at 0.35 GB/s vs MinLZ 0.90 GB/s.
-	cands := []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.40, ThroughputBytesPerNs: 0.90, Samples: 8},
-		{Codec: valuelog.BlockCodecZSTD, Ratio: 0.30, ThroughputBytesPerNs: 0.35, Samples: 8},
-	}
-
-	// Under DurabilityStrictFsync, byte savings dominate NVMe fdatasync latency -> ZSTD wins.
-	strictSel := SelectGen0Candidate(Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityStrictFsync,
-	}, off, cands)
-	if strictSel.Selected.Codec != valuelog.BlockCodecZSTD {
-		t.Fatalf("DurabilityStrictFsync selected=%v want ZSTD (sel=%+v)", strictSel.Selected.Codec, strictSel)
-	}
-	if strictSel.BaselineThroughputBytesPerNs != 2.0 {
-		t.Fatalf("DurabilityStrictFsync baseline=%.2f want 2.0", strictSel.BaselineThroughputBytesPerNs)
-	}
-
-	// Under DurabilityNoFsync, ZSTD (0.35 GB/s) fails the no-fsync throughput gate
-	// (< 0.50 * MinLZ 0.90 GB/s) and throughput weighting -> MinLZ wins.
-	noFsyncSel := SelectGen0Candidate(Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityNoFsync,
-	}, off, cands)
-	if noFsyncSel.Selected.Codec != valuelog.BlockCodecMinLZ {
-		t.Fatalf("DurabilityNoFsync selected=%v want MinLZ (sel=%+v)", noFsyncSel.Selected.Codec, noFsyncSel)
-	}
-	if !noFsyncSel.ZSTDDominatedByMinLZ {
-		t.Fatalf("DurabilityNoFsync expected ZSTD dominated when below no-fsync throughput gate")
-	}
-
-	// Even under DurabilityStrictFsync, if ZSTD only saves 5% over MinLZ (< 10%
-	// GoalBalanced threshold), MinLZ wins the Pareto gate.
-	narrowCands := []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.40, ThroughputBytesPerNs: 0.90, Samples: 8},
-		{Codec: valuelog.BlockCodecZSTD, Ratio: 0.38, ThroughputBytesPerNs: 0.35, Samples: 8},
-	}
-	narrowSel := SelectGen0Candidate(Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityStrictFsync,
-	}, off, narrowCands)
-	if narrowSel.Selected.Codec != valuelog.BlockCodecMinLZ || !narrowSel.ZSTDDominatedByMinLZ {
-		t.Fatalf("DurabilityStrictFsync narrow margin selected=%v dominated=%t, want MinLZ dominated=true",
-			narrowSel.Selected.Codec, narrowSel.ZSTDDominatedByMinLZ)
-	}
-}
-
-func TestSelectGen0Candidate_IncompressibleFastBypass(t *testing.T) {
-	intent := Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityStrictFsync,
-	}
-	incompCands := []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.99, ThroughputBytesPerNs: 0.80, Samples: 4},
-		{Codec: valuelog.BlockCodecZSTD, Ratio: 0.97, ThroughputBytesPerNs: 0.25, Samples: 4},
-	}
-	sel := SelectGen0Candidate(intent, Gen0CandidateStats{}, incompCands)
-	if !sel.BypassToOff || !sel.Selected.IsOff() || sel.SelectedIndex != -1 {
-		t.Fatalf("incompressible ratio>=0.96 expected BypassToOff, got %+v", sel)
-	}
-	if sel.HoldBytes != Gen0DefaultHoldBytes || sel.ProbeBytes != Gen0DefaultProbeBytes {
-		t.Fatalf("hold/probe=(%d,%d) want (%d,%d)", sel.HoldBytes, sel.ProbeBytes, Gen0DefaultHoldBytes, Gen0DefaultProbeBytes)
-	}
-
-	// Single outlier incompressible sample (Samples == 1, streak < 2) must NOT
-	// trigger 64 MiB fast-bypass holdoff prematurely.
-	singleOutlier := SelectGen0CandidateWithStreak(intent, Gen0CandidateStats{}, []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.99, ThroughputBytesPerNs: 0.80, Samples: 1},
-	}, 1)
-	if singleOutlier.BypassToOff {
-		t.Fatalf("single outlier sample (samples=1, streak=1) must not trigger BypassToOff: %+v", singleOutlier)
-	}
-
-	// Streak >= 2 triggers fast-bypass even before all candidates have samples.
-	streakSel := SelectGen0CandidateWithStreak(intent, Gen0CandidateStats{}, []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.80, ThroughputBytesPerNs: 0.80, Samples: 1},
-	}, 2)
-	if !streakSel.BypassToOff || !streakSel.Selected.IsOff() {
-		t.Fatalf("streak=2 expected BypassToOff, got %+v", streakSel)
-	}
-
-	// GoalStorageDense uses shorter hold/probe cadence so recovery is probed sooner.
-	denseSel := SelectGen0Candidate(Intent{
-		Goal:       GoalStorageDense,
-		Tier:       TierGen0HotValue,
-		Durability: DurabilityStrictFsync,
-	}, Gen0CandidateStats{}, incompCands)
-	if !denseSel.BypassToOff || denseSel.HoldBytes != Gen0DenseHoldBytes || denseSel.ProbeBytes != Gen0DenseProbeBytes {
-		t.Fatalf("dense incompressible expected shorter hold/probe=(%d,%d), got %+v", Gen0DenseHoldBytes, Gen0DenseProbeBytes, denseSel)
-	}
-}
-
-func TestSelectGen0Candidate_LeafAndGoalGuards(t *testing.T) {
-	cands := []Gen0CandidateStats{
-		{Codec: valuelog.BlockCodecLZ4, Ratio: 0.45, ThroughputBytesPerNs: 0.95, Samples: 8},
-		{Codec: valuelog.BlockCodecMinLZ, Ratio: 0.35, ThroughputBytesPerNs: 0.90, Samples: 8},
-		{Codec: valuelog.BlockCodecZSTD, Ratio: 0.20, ThroughputBytesPerNs: 0.60, Samples: 8},
-		{Codec: valuelog.BlockCodecZSTD, IsDict: true, Ratio: 0.12, ThroughputBytesPerNs: 0.55, Samples: 8},
+func TestCompeteCandidates_Gen0ParetoAndGuards(t *testing.T) {
+	cands := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 32_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 24 << 10, EncodeNs: 32_000, DecodeNs: 5_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 600_000, DecodeNs: 120_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 64 << 10, StoredPayloadBytes: 10 << 10, EncodeNs: 500_000, DecodeNs: 100_000, DictAvailable: true, SampleCount: 8},
 	}
 
 	// GoalOff disables compression cleanly.
-	offSel := SelectGen0Candidate(Intent{Goal: GoalOff, Tier: TierGen0HotValue}, Gen0CandidateStats{}, cands)
-	if !offSel.Selected.IsOff() || offSel.BypassToOff {
-		t.Fatalf("GoalOff expected Off without bypass flag, got %+v", offSel)
+	offRes, err := CompeteCandidates(Intent{Goal: GoalOff, Tier: TierGen0HotValue}, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands)
+	if err != nil || !offRes.Winner.IsRaw() {
+		t.Fatalf("GoalOff expected raw winner, got res=%+v err=%v", offRes, err)
 	}
 
 	// GoalReadLatency forbids ZSTD and Dict.
-	rlSel := SelectGen0Candidate(Intent{Goal: GoalReadLatency, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}, Gen0CandidateStats{}, cands)
-	if rlSel.Selected.IsDict || IsZSTDCodec(rlSel.Selected.Codec) || rlSel.Selected.IsOff() {
-		t.Fatalf("GoalReadLatency must select fast non-ZSTD non-dict codec, got %+v", rlSel.Selected)
+	rlRes, err := CompeteCandidates(Intent{Goal: GoalReadLatency, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands)
+	if err != nil || rlRes.Winner.IsDict || IsZSTDCodec(rlRes.Winner.Codec) || rlRes.Winner.IsRaw() {
+		t.Fatalf("GoalReadLatency must select fast non-ZSTD non-dict codec, got res=%+v err=%v", rlRes, err)
 	}
 
 	// TierGen0HotLeaf without AllowOuterLeafZSTD excludes ZSTD and Dict, selecting MinLZ.
-	leafSel := SelectGen0Candidate(Intent{Goal: GoalBalanced, Tier: TierGen0HotLeaf, Durability: DurabilityStrictFsync}, Gen0CandidateStats{}, cands)
-	if leafSel.Selected.Codec != valuelog.BlockCodecMinLZ || leafSel.Selected.IsDict {
-		t.Fatalf("TierGen0HotLeaf default expected MinLZ, got %+v", leafSel.Selected)
-	}
-
-	// TierGen0HotLeaf with DisableLeafHotMinLZ excludes both ZSTD and MinLZ -> LZ4.
-	leafNoMinLZ := SelectGen0Candidate(Intent{
-		Goal:       GoalBalanced,
-		Tier:       TierGen0HotLeaf,
-		Durability: DurabilityStrictFsync,
-		Override:   ExplicitOverride{DisableLeafHotMinLZ: true},
-	}, Gen0CandidateStats{}, cands)
-	if leafNoMinLZ.Selected.Codec != valuelog.BlockCodecLZ4 {
-		t.Fatalf("TierGen0HotLeaf DisableLeafHotMinLZ expected LZ4, got %+v", leafNoMinLZ.Selected)
+	leafRes, err := CompeteCandidates(Intent{Goal: GoalBalanced, Tier: TierGen0HotLeaf, Durability: DurabilityStrictFsync}, StreamLeafVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands)
+	if err != nil || leafRes.Winner.Codec != valuelog.BlockCodecMinLZ || leafRes.Winner.IsDict {
+		t.Fatalf("TierGen0HotLeaf default expected MinLZ, got res=%+v err=%v", leafRes, err)
 	}
 
 	// TierGen0HotLeaf with AllowOuterLeafZSTD allows ZSTD competition.
-	leafZSTD := SelectGen0Candidate(Intent{
+	leafZSTDRes, err := CompeteCandidates(Intent{
 		Goal:       GoalBalanced,
 		Tier:       TierGen0HotLeaf,
 		Durability: DurabilityStrictFsync,
 		Override:   ExplicitOverride{AllowOuterLeafZSTD: true},
-	}, Gen0CandidateStats{}, cands)
-	if !IsZSTDCodec(leafZSTD.Selected.Codec) {
-		t.Fatalf("TierGen0HotLeaf AllowOuterLeafZSTD expected ZSTD/DictZSTD winner, got %+v", leafZSTD.Selected)
+	}, StreamLeafVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands)
+	if err != nil || !IsZSTDCodec(leafZSTDRes.Winner.Codec) {
+		t.Fatalf("TierGen0HotLeaf AllowOuterLeafZSTD expected ZSTD/DictZSTD winner, got res=%+v err=%v", leafZSTDRes, err)
 	}
 }
 
@@ -197,20 +53,23 @@ func TestResolveCommandWALCompression(t *testing.T) {
 		probeRatio      float64
 		wantMode        CommandWALMode
 		wantCompeteHint bool
+		wantSkipReason  string
 	}{
 		{
-			name:       "goal_off_returns_raw",
-			goal:       GoalOff,
-			durability: DurabilityStrictFsync,
-			rawLen:     64 << 10,
-			wantMode:   CommandWALModeRaw,
+			name:           "goal_off_returns_raw",
+			goal:           GoalOff,
+			durability:     DurabilityStrictFsync,
+			rawLen:         64 << 10,
+			wantMode:       CommandWALModeRaw,
+			wantSkipReason: "goal_off",
 		},
 		{
-			name:       "small_payload_returns_raw",
-			goal:       GoalBalanced,
-			durability: DurabilityStrictFsync,
-			rawLen:     4 << 10,
-			wantMode:   CommandWALModeRaw,
+			name:           "small_payload_returns_raw",
+			goal:           GoalBalanced,
+			durability:     DurabilityStrictFsync,
+			rawLen:         4 << 10,
+			wantMode:       CommandWALModeRaw,
+			wantSkipReason: "below_min_size",
 		},
 		{
 			name:       "incompressible_probe_returns_raw",
@@ -279,6 +138,10 @@ func TestResolveCommandWALCompression(t *testing.T) {
 				t.Fatalf("ResolveCommandWALCompression(%v,%v,%d,%.2f) = %+v, want mode=%v compete=%t",
 					tc.goal, tc.durability, tc.rawLen, tc.probeRatio, got, tc.wantMode, tc.wantCompeteHint)
 			}
+			if tc.wantSkipReason != "" && got.Counters.SkipReason != tc.wantSkipReason {
+				t.Fatalf("ResolveCommandWALCompression(%v,%v,%d,%.2f) skip_reason=%q, want %q",
+					tc.goal, tc.durability, tc.rawLen, tc.probeRatio, got.Counters.SkipReason, tc.wantSkipReason)
+			}
 		})
 	}
 }
@@ -297,14 +160,13 @@ func TestGen0ParetoZeroAllocs(t *testing.T) {
 
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = ScoreGen0Candidate(intent, off, cands[0])
-		_ = SelectGen0Candidate(intent, off, cands)
 		_ = ResolveCommandWALCompression(GoalBalanced, DurabilityStrictFsync, 64<<10, 0.35)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs/op in Gen0 pareto helpers, got %.2f", allocs)
 	}
 }
 
-func TestResolveCommandWALCompetition_ReplaySafeAndCounters(t *testing.T) {
+func TestCompeteCandidates_CommandWALReplaySafeAndCounters(t *testing.T) {
 	// Strict fsync + GoalAuto: MinLZ and ZSTD both save 40% incl. headers,
 	// with MinLZ faster -> MinLZ wins with bounded 5-key counters.
 	cands := []CandidateObservation{
@@ -314,15 +176,16 @@ func TestResolveCommandWALCompetition_ReplaySafeAndCounters(t *testing.T) {
 		// Dictionary candidate must always be excluded on StreamWAL.
 		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 16 << 10, EncodeNs: 100_000, DictAvailable: true, SampleCount: 4},
 	}
-	dec, err := ResolveCommandWALCompetition(GoalAuto, DurabilityStrictFsync, 64<<10, cands)
+	lim := CompetitionLimits{MinCompressibilitySave: gen0CommandWALMinSavingsFraction}
+	res, err := CompeteCandidates(Intent{Goal: GoalAuto, Tier: TierGen0CommandWAL, Durability: DurabilityStrictFsync}, StreamWAL, ObjectiveAuto, lim, 0, cands)
 	if err != nil {
-		t.Fatalf("ResolveCommandWALCompetition: %v", err)
+		t.Fatalf("CompeteCandidates(WAL strict): %v", err)
 	}
-	if dec.Mode != CommandWALModeMinLZ {
-		t.Fatalf("strict_fsync GoalAuto tie at 40%% saved: mode=%v, want minlz", dec.Mode)
+	if res.Winner.Codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("strict_fsync GoalAuto tie at 40%% saved: winner=%v, want minlz", res.Winner.Codec)
 	}
-	if dec.Counters.RequestedIntent != "auto" || dec.Counters.EffectiveIntent != "wal:balanced" || dec.Counters.WinnerCodec != "minlz" || dec.Counters.HoldoffActive {
-		t.Fatalf("unexpected 5-key counters: %+v", dec.Counters)
+	if res.Counters.RequestedIntent != "auto" || res.Counters.EffectiveIntent != "wal:balanced" || res.Counters.WinnerCodec != "minlz" || res.Counters.HoldoffActive {
+		t.Fatalf("unexpected 5-key counters: %+v", res.Counters)
 	}
 
 	// Relaxed and no-fsync modes must exclude ZSTD even if ZSTD saves more bytes.
@@ -332,23 +195,299 @@ func TestResolveCommandWALCompetition_ReplaySafeAndCounters(t *testing.T) {
 		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 40 << 10, EncodeNs: 80_000, DecodeNs: 25_000, SampleCount: 4},
 	}
 	for _, dur := range []DurabilitySensitivity{DurabilityRelaxed, DurabilityNoFsync} {
-		got, err := ResolveCommandWALCompetition(GoalStorageDense, dur, 64<<10, zstdSmaller)
+		got, err := CompeteCandidates(Intent{Goal: GoalStorageDense, Tier: TierGen0CommandWAL, Durability: dur}, StreamWAL, ObjectiveAuto, lim, 0, zstdSmaller)
 		if err != nil {
-			t.Fatalf("ResolveCommandWALCompetition(dur=%s): %v", dur, err)
+			t.Fatalf("CompeteCandidates(dur=%s): %v", dur, err)
 		}
-		if got.Mode != CommandWALModeMinLZ || got.Counters.WinnerCodec != "minlz" {
+		if got.Winner.Codec != valuelog.BlockCodecMinLZ || got.Counters.WinnerCodec != "minlz" {
 			t.Fatalf("dur=%s got=%+v, want minlz (ZSTD excluded)", dur, got)
 		}
 	}
 
-	// GoalOff and below-min-size bypass cleanly to raw with bounded skip reason.
-	offDec, err := ResolveCommandWALCompetition(GoalOff, DurabilityStrictFsync, 64<<10, cands)
-	if err != nil || offDec.Mode != CommandWALModeRaw || offDec.Counters.SkipReason != "goal_off" {
-		t.Fatalf("GoalOff got=%+v err=%v", offDec, err)
+	// GoalOff bypasses cleanly to raw with bounded skip reason.
+	offRes, err := CompeteCandidates(Intent{Goal: GoalOff, Tier: TierGen0CommandWAL, Durability: DurabilityStrictFsync}, StreamWAL, ObjectiveAuto, lim, 0, cands)
+	if err != nil || !offRes.Winner.IsRaw() || offRes.Counters.SkipReason != "policy_disabled" {
+		t.Fatalf("GoalOff got=%+v err=%v", offRes, err)
 	}
-	smallDec, err := ResolveCommandWALCompetition(GoalAuto, DurabilityStrictFsync, 1024, cands)
-	if err != nil || smallDec.Mode != CommandWALModeRaw || smallDec.Counters.SkipReason != "below_min_size" {
-		t.Fatalf("below_min_size got=%+v err=%v", smallDec, err)
+}
+
+func TestGen0IncompressibleHoldCadence_BalanceProfile(t *testing.T) {
+	hold, probe := Gen0IncompressibleHoldCadence(Intent{
+		Goal:           GoalAuto,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+	})
+	if hold != Gen0DenseHoldBytes || probe != Gen0DenseProbeBytes {
+		t.Fatalf("BalanceBestCompressionBoundedSlow cadence = (%d, %d), want (%d, %d)",
+			hold, probe, Gen0DenseHoldBytes, Gen0DenseProbeBytes)
+	}
+	holdDefault, probeDefault := Gen0IncompressibleHoldCadence(Intent{
+		Goal:           GoalAuto,
+		BalanceProfile: BalanceFastestPreferSpeed,
+	})
+	if holdDefault != Gen0DefaultHoldBytes || probeDefault != Gen0DefaultProbeBytes {
+		t.Fatalf("BalanceFastestPreferSpeed cadence = (%d, %d), want (%d, %d)",
+			holdDefault, probeDefault, Gen0DefaultHoldBytes, Gen0DefaultProbeBytes)
+	}
+}
+
+func TestBalanceProfile_ModeOffOverrideWins(t *testing.T) {
+	intent := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierColdCompact,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+		Override:       ExplicitOverride{HasMode: true, Mode: ModeOff},
+	}
+	dec := Resolve(intent, StreamObservation{})
+	if dec.Enabled || dec.Codec != valuelog.BlockCodecNone {
+		t.Fatalf("Resolve(best_compression + ModeOff) = %+v, want disabled/raw", dec)
+	}
+	prof, spec := ResolveBalanceObjective(intent, SectionRoleDefault)
+	if prof != BalanceOff || spec != (BalanceObjectiveSpec{}) {
+		t.Fatalf("ResolveBalanceObjective(best_compression + ModeOff) = (%v, %+v), want BalanceOff/zero", prof, spec)
+	}
+}
+
+func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) {
+	// Explicit ModeBlock + LZ4 must remain LZ4 across Resolve and IsCandidateLegalForStream
+	// even when paired with a non-Auto BalanceProfile.
+	pinIntent := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierColdCompact,
+		BalanceProfile: BalanceReadHeavyFullSection,
+		Override: ExplicitOverride{
+			HasMode:       true,
+			Mode:          ModeBlock,
+			HasBlockCodec: true,
+			BlockCodec:    valuelog.BlockCodecLZ4,
+		},
+	}
+	if dec := Resolve(pinIntent, StreamObservation{}); !dec.Enabled || dec.Codec != valuelog.BlockCodecLZ4 {
+		t.Fatalf("Resolve(ReadHeavy + ModeBlock + LZ4) = %+v, want enabled LZ4", dec)
+	}
+	if ex := IsCandidateLegalForStream(pinIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected pinned LZ4 to remain legal under ReadHeavy+ModeBlock, got %v", ex)
+	}
+	snappyPin := pinIntent
+	snappyPin.Override.BlockCodec = valuelog.BlockCodecSnappy
+	if dec := Resolve(snappyPin, StreamObservation{}); !dec.Enabled || dec.Codec != valuelog.BlockCodecSnappy {
+		t.Fatalf("Resolve(ReadHeavy + ModeBlock + Snappy) = %+v, want enabled Snappy", dec)
+	}
+	if ex := IsCandidateLegalForStream(snappyPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecSnappy}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected pinned Snappy to remain legal under ReadHeavy+ModeBlock, got %v", ex)
+	}
+	// BalanceBestCompressionBoundedSlow maps to GoalStorageDense, so dict on hot leaf must be legal.
+	bestLeafDict := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotLeaf,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+	}
+	if ex := IsCandidateLegalForStream(bestLeafDict, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 16<<10, true); ex != CandidateExcludeNone {
+		t.Fatalf("expected dict_zstd legal on hot leaf under BalanceBestCompressionBoundedSlow, got %v", ex)
+	}
+
+	// AllowsDict and IsCandidateLegalForStream must use effective goal for BalanceReadLatency.
+	readLatIntent := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotValue,
+		BalanceProfile: BalanceReadLatency,
+	}
+	if AllowsDict(readLatIntent) {
+		t.Fatalf("AllowsDict(GoalAuto + BalanceReadLatency) = true, want false")
+	}
+	if ex := IsCandidateLegalForStream(readLatIntent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludePolicyDisallows {
+		t.Fatalf("expected ZSTD disallowed under GoalAuto+BalanceReadLatency, got %v", ex)
+	}
+	if !Gen0CandidateAllowed(bestLeafDict, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
+		t.Fatalf("expected Gen0CandidateAllowed to allow ZSTD on hot leaf under BalanceBestCompressionBoundedSlow")
+	}
+
+	// Valid non-Auto BalanceProfile overrides non-Off legacy Goal across Resolve,
+	// IsCandidateLegalForStream, AllowsDict, and Gen0CandidateAllowed.
+	overrideRL := Intent{
+		Goal:           GoalReadLatency,
+		Tier:           TierGen1WarmRewrite,
+		BalanceProfile: BalanceBestCompressionBoundedSlow,
+	}
+	if ex := IsCandidateLegalForStream(overrideRL, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludeNone {
+		t.Fatalf("expected BalanceBestCompressionBoundedSlow to override GoalReadLatency for ZSTD, got %v", ex)
+	}
+	overrideDense := Intent{
+		Goal:           GoalStorageDense,
+		Tier:           TierGen1WarmRewrite,
+		BalanceProfile: BalanceReadLatency,
+	}
+	if AllowsDict(overrideDense) {
+		t.Fatalf("expected BalanceReadLatency to override GoalStorageDense in AllowsDict")
+	}
+	if ex := IsCandidateLegalForStream(overrideDense, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, false); ex != CandidateExcludePolicyDisallows {
+		t.Fatalf("expected BalanceReadLatency to override GoalStorageDense for ZSTD, got %v", ex)
+	}
+
+	// Deterministic priors alone (BalanceAuto + zero overrides) must ignore measured timing swings.
+	detIntent := Intent{Goal: GoalAuto, Tier: TierGen1WarmRewrite, CalibrationMode: CalibrationDeterministicPriors}
+	cFast := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+	}
+	cSlow := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 500_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 500_000, DecodeNs: 500_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 50_000_000, DecodeNs: 50_000_000, SampleCount: 8},
+	}
+	rFast, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cFast)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, fast): %v", err)
+	}
+	rSlow, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, slow): %v", err)
+	}
+	if rFast.Winner != rSlow.Winner {
+		t.Fatalf("deterministic priors changed winner with measured timings: fast=%+v slow=%+v", rFast.Winner, rSlow.Winner)
+	}
+	// CalibrationDeterministicPriors preserves explicit ObjectiveNetBytesCold.
+	rCold, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, cold): %v", err)
+	}
+	if rCold.Objective != ObjectiveNetBytesCold || rCold.Winner.Codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("deterministic cold objective = (%v, %+v), want (ObjectiveNetBytesCold, ZSTD)", rCold.Objective, rCold.Winner)
+	}
+	// Gen0CandidateAllowed matches Resolve/IsCandidateLegalForStream for ModeBlock + ZSTD pin.
+	zstdPin := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotValue,
+		BalanceProfile: BalanceReadLatency,
+		Override: ExplicitOverride{
+			HasMode:       true,
+			Mode:          ModeBlock,
+			HasBlockCodec: true,
+			BlockCodec:    valuelog.BlockCodecZSTD,
+		},
+	}
+	if !Gen0CandidateAllowed(zstdPin, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
+		t.Fatalf("expected Gen0CandidateAllowed to allow pinned ZSTD under BalanceReadLatency+ModeBlock")
+	}
+	// CalibrationDeterministicPriors evaluates MaxDecodeNsPerByte against priors,
+	// not zero/huge wall-clock EncodeNs/DecodeNs observations.
+	cZeroWall := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 0, DecodeNs: 0, SampleCount: 8},
+	}
+	limDec := CompetitionLimits{MaxDecodeNsPerByte: 5.0}
+	rZero, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, limDec, 0, cZeroWall)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, zero wall): %v", err)
+	}
+	rSlowLim, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveAuto, limDec, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, slow wall with lim): %v", err)
+	}
+	if rZero.Winner != rSlowLim.Winner || rZero.EligibleCount != rSlowLim.EligibleCount {
+		t.Fatalf("deterministic priors validation differed by wall time: zero=%+v slow=%+v", rZero, rSlowLim)
+	}
+	if rZero.EligibleCount != 3 || rZero.Winner.Codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("deterministic priors should keep all 3 candidates eligible and pick ZSTD, got %+v", rZero)
+	}
+	// TrainProbeNs must be cleared under CalibrationDeterministicPriors (score and winner invariant).
+	cProbe := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, TrainProbeNs: 100_000_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_000, DecodeNs: 1_000, TrainProbeNs: 100_000_000, SampleCount: 8},
+	}
+	rProbe, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cProbe)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, probe): %v", err)
+	}
+	rNoProbe, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cFast)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, no probe): %v", err)
+	}
+	if rProbe.Winner != rNoProbe.Winner || rProbe.Score != rNoProbe.Score {
+		t.Fatalf("deterministic priors leaked TrainProbeNs: probe=(%+v, %.8f) noProbe=(%+v, %.8f)", rProbe.Winner, rProbe.Score, rNoProbe.Winner, rNoProbe.Score)
+	}
+}
+
+func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {
+	cands := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 32_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 64_000, DecodeNs: 16_000, SampleCount: 8},
+		// ~33 MB/s encode (> 20 MB/s default floor for BalanceBestCompressionBoundedSlow), ~9.8 ns/B decode.
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_966_080, DecodeNs: 640_000, SampleCount: 8},
+	}
+
+	// Under BalanceBestCompressionBoundedSlow, ZSTD wins by default (tiny EncodeTimeWeight).
+	baseRes, err := CompeteCandidates(
+		Intent{Goal: GoalAuto, Tier: TierGen1WarmRewrite, BalanceProfile: BalanceBestCompressionBoundedSlow},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		cands,
+	)
+	if err != nil || !IsZSTDCodec(baseRes.Winner.Codec) {
+		t.Fatalf("baseline expected ZSTD winner, got res=%+v err=%v", baseRes, err)
+	}
+
+	// Raising EncodeTimeWeight flips the winner to MinLZ.
+	fastWeightRes, err := CompeteCandidates(
+		Intent{
+			Goal:           GoalAuto,
+			Tier:           TierGen1WarmRewrite,
+			BalanceProfile: BalanceBestCompressionBoundedSlow,
+			ObjectiveOverrides: BalanceObjectiveOverrides{
+				EncodeTimeWeight: 10.0,
+			},
+		},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		cands,
+	)
+	if err != nil || fastWeightRes.Winner.Codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("EncodeTimeWeight override expected MinLZ winner, got res=%+v err=%v", fastWeightRes, err)
+	}
+
+	// Raising MinEncodeMBps excludes ZSTD (~33 MB/s < 100 MB/s) and flips winner to MinLZ.
+	encFloorRes, err := CompeteCandidates(
+		Intent{
+			Goal:           GoalAuto,
+			Tier:           TierGen1WarmRewrite,
+			BalanceProfile: BalanceBestCompressionBoundedSlow,
+			ObjectiveOverrides: BalanceObjectiveOverrides{
+				MinEncodeMBps: 100.0,
+			},
+		},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{},
+		0,
+		cands,
+	)
+	if err != nil || encFloorRes.Winner.Codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("MinEncodeMBps override expected MinLZ winner, got res=%+v err=%v", encFloorRes, err)
+	}
+
+	// MaxDecodeNsPerByte override excludes ZSTD even with BalanceAuto and an existing permissive limit.
+	decCapRes, err := CompeteCandidates(
+		Intent{
+			Goal: GoalAuto,
+			Tier: TierGen1WarmRewrite,
+			ObjectiveOverrides: BalanceObjectiveOverrides{
+				MaxDecodeNsPerByte: 2.0,
+			},
+		},
+		StreamValueVLog,
+		ObjectiveAuto,
+		CompetitionLimits{MaxDecodeNsPerByte: 100.0},
+		0,
+		cands,
+	)
+	if err != nil || decCapRes.Winner.Codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("MaxDecodeNsPerByte override expected MinLZ winner, got res=%+v err=%v", decCapRes, err)
 	}
 }
 

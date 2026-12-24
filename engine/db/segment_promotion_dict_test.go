@@ -1428,35 +1428,58 @@ func TestResolveLeafPackEncodingProfile_GoalAutoKeepCurrentMatchesUpgrade(t *tes
 				t.Fatalf("baseLeafPackEncodingProfile() = %+v, want ZSTD level=%v", base, tc.wantLevel)
 			}
 
-			// Already-ZSTD generation where cold/warm probe keeps current ZSTD.
-			keepCurrentDec := compresspolicy.EvaluateSegmentPromotion(intent, compresspolicy.SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecZSTD,
-				CurrentStoredBytes:   40000,
-				RawBytes:             100000,
-				MinLZBytes:           55000,
-				CandidateStoredBytes: 39800, // <3% extra savings over current ZSTD -> KeepCurrent/AlreadyOptimal
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   tc.wantLevel,
-				SampledFrames:        8,
-			})
-			if keepCurrentDec.Action != compresspolicy.PromotionKeepCurrent ||
-				keepCurrentDec.SkipReason != compresspolicy.PromotionSkipAlreadyOptimal {
-				t.Fatalf("expected already-ZSTD gen to resolve to KeepCurrent/AlreadyOptimal, got %+v", keepCurrentDec)
+			// Already-ZSTD generation where cold/warm probe keeps current ZSTD via CompeteCandidates v2.
+			keepRes, err := compresspolicy.CompeteCandidates(
+				intent,
+				compresspolicy.StreamLeafVLog,
+				compresspolicy.ObjectiveAuto,
+				compresspolicy.CompetitionLimits{},
+				0,
+				[]compresspolicy.CandidateObservation{
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 100000, StoredPayloadBytes: 100000, SampleCount: 8},
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 100000, StoredPayloadBytes: 55000, SampleCount: 8},
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}, RawBytes: 100000, StoredPayloadBytes: 40000, SampleCount: 8, IsIncumbent: true},
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: tc.wantLevel}, RawBytes: 100000, StoredPayloadBytes: 39800, SampleCount: 8},
+				},
+			)
+			if err != nil {
+				t.Fatalf("CompeteCandidates(keepCurrent): %v", err)
+			}
+			if !keepRes.KeptIncumbent {
+				t.Fatalf("expected already-ZSTD gen to keep incumbent via CompeteCandidates, got %+v", keepRes)
+			}
+			keepCurrentDec := compresspolicy.PromotionDecision{
+				Action:          compresspolicy.PromotionKeepCurrent,
+				SkipReason:      compresspolicy.PromotionSkipAlreadyOptimal,
+				TargetCodec:     keepRes.Winner.Codec,
+				TargetZSTDLevel: keepRes.Winner.ZSTDLevel,
 			}
 
 			// MinLZ generation where ZSTD beats MinLZ well beyond margin -> PromotionUpgrade.
-			upgradeDec := compresspolicy.EvaluateSegmentPromotion(intent, compresspolicy.SegmentProbeObservation{
-				CurrentCodec:         valuelog.BlockCodecMinLZ,
-				CurrentStoredBytes:   60000,
-				RawBytes:             100000,
-				MinLZBytes:           60000,
-				CandidateStoredBytes: 38000,
-				CandidateCodec:       valuelog.BlockCodecZSTD,
-				CandidateZSTDLevel:   tc.wantLevel,
-				SampledFrames:        8,
-			})
-			if upgradeDec.Action != compresspolicy.PromotionUpgrade {
-				t.Fatalf("expected MinLZ gen to resolve to PromotionUpgrade, got %+v", upgradeDec)
+			upgradeRes, err := compresspolicy.CompeteCandidates(
+				intent,
+				compresspolicy.StreamLeafVLog,
+				compresspolicy.ObjectiveAuto,
+				compresspolicy.CompetitionLimits{},
+				0,
+				[]compresspolicy.CandidateObservation{
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 100000, StoredPayloadBytes: 100000, SampleCount: 8},
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 100000, StoredPayloadBytes: 60000, SampleCount: 8, IsIncumbent: true},
+					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: tc.wantLevel}, RawBytes: 100000, StoredPayloadBytes: 38000, SampleCount: 8},
+				},
+			)
+			if err != nil {
+				t.Fatalf("CompeteCandidates(upgrade): %v", err)
+			}
+			if upgradeRes.KeptIncumbent || upgradeRes.Winner.Codec != valuelog.BlockCodecZSTD {
+				t.Fatalf("expected MinLZ gen to upgrade to ZSTD via CompeteCandidates, got %+v", upgradeRes)
+			}
+			upgradeDec := compresspolicy.PromotionDecision{
+				Action:          compresspolicy.PromotionUpgrade,
+				SkipReason:      compresspolicy.PromotionSkipNone,
+				TargetCodec:     upgradeRes.Winner.Codec,
+				TargetZSTDLevel: upgradeRes.Winner.ZSTDLevel,
+				ShouldRewrite:   true,
 			}
 
 			profKeep := resolveLeafPackEncodingProfile(base, keepCurrentDec, true)

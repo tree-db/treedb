@@ -546,7 +546,7 @@ func TestValueLogRewriteOffline_HonorsReadLatencyAndOff(t *testing.T) {
 	}
 }
 
-func scanSegmentFrameMaxRawBytes(t *testing.T, segPath string) (frames int, maxK int, maxRawBytes int, minlzFrames int, zstdFrames int, dictFrames int) {
+func scanSegmentFrameMaxRawBytes(t *testing.T, segPath string) (frames int, maxK int, maxRawBytes int, fastBlockFrames int, zstdFrames int, dictFrames int) {
 	t.Helper()
 	const recordFlagGrouped byte = 1 << 0
 	data, err := os.ReadFile(segPath)
@@ -580,8 +580,8 @@ func scanSegmentFrameMaxRawBytes(t *testing.T, segPath string) (frames int, maxK
 			}
 			if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
 				switch valuelog.BlockCodec(hdr.Reserved) {
-				case valuelog.BlockCodecMinLZ:
-					minlzFrames++
+				case valuelog.BlockCodecMinLZ, valuelog.BlockCodecLZ4, valuelog.BlockCodecSnappy:
+					fastBlockFrames++
 				case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 					zstdFrames++
 				}
@@ -597,7 +597,7 @@ func scanSegmentFrameMaxRawBytes(t *testing.T, segPath string) (frames int, maxK
 		}
 		off = end
 	}
-	return frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames
+	return frames, maxK, maxRawBytes, fastBlockFrames, zstdFrames, dictFrames
 }
 
 func TestValueLogRewriteOffline_RecompressesGroupedUncompressedUnderExplicitGoal(t *testing.T) {
@@ -762,7 +762,7 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
 				continue
 			}
-			frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, filepath.Join(leafDir, e.Name()))
+			frames, maxK, maxRawBytes, fastBlockFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, filepath.Join(leafDir, e.Name()))
 			totalFrames += frames
 			if maxK > 4 {
 				t.Fatalf("segment %s maxK=%d want <=4 for 4KiB leaves under 16KiB cap", e.Name(), maxK)
@@ -770,9 +770,9 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 			if maxRawBytes > targetCap {
 				t.Fatalf("segment %s maxRawBytes=%d exceeded 16KiB cap %d", e.Name(), maxRawBytes, targetCap)
 			}
-			if minlzFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
-				t.Fatalf("segment %s expected MinLZ-only frames, got minlz=%d zstd=%d dict=%d",
-					e.Name(), minlzFrames, zstdFrames, dictFrames)
+			if fastBlockFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
+				t.Fatalf("segment %s expected fast non-ZSTD block-only frames (minlz/lz4/snappy), got fast=%d zstd=%d dict=%d",
+					e.Name(), fastBlockFrames, zstdFrames, dictFrames)
 			}
 		}
 		if totalFrames < 5 {
@@ -841,7 +841,7 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 		overallMaxK := 0
 		for _, rawID := range stats.CreatedFileIDs {
 			segPath := leafLogSegmentPath(t, dir, rawID)
-			frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, segPath)
+			frames, maxK, maxRawBytes, fastBlockFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, segPath)
 			totalFrames += frames
 			if maxK > overallMaxK {
 				overallMaxK = maxK
@@ -852,9 +852,9 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 			if maxRawBytes > targetCap {
 				t.Fatalf("serial packed leaf segment %s maxRawBytes=%d > %d", segPath, maxRawBytes, targetCap)
 			}
-			if minlzFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
-				t.Fatalf("serial packed leaf segment %s expected MinLZ-only frames, got minlz=%d zstd=%d dict=%d",
-					segPath, minlzFrames, zstdFrames, dictFrames)
+			if fastBlockFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
+				t.Fatalf("serial packed leaf segment %s expected fast non-ZSTD block-only frames (minlz/lz4/snappy), got fast=%d zstd=%d dict=%d",
+					segPath, fastBlockFrames, zstdFrames, dictFrames)
 			}
 		}
 		if stats.LeafFramesWritten != totalFrames {
@@ -925,7 +925,7 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 		overallMaxK := 0
 		for _, rawID := range stats.CreatedFileIDs {
 			segPath := leafLogSegmentPath(t, dir, rawID)
-			frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, segPath)
+			frames, maxK, maxRawBytes, fastBlockFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, segPath)
 			totalFrames += frames
 			if maxK > overallMaxK {
 				overallMaxK = maxK
@@ -936,9 +936,9 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 			if maxRawBytes > targetCap {
 				t.Fatalf("packed leaf segment %s maxRawBytes=%d exceeded ReadLatency 16KiB cap %d", segPath, maxRawBytes, targetCap)
 			}
-			if minlzFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
-				t.Fatalf("packed leaf segment %s expected MinLZ-only frames, got minlz=%d zstd=%d dict=%d",
-					segPath, minlzFrames, zstdFrames, dictFrames)
+			if fastBlockFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
+				t.Fatalf("packed leaf segment %s expected fast non-ZSTD block-only frames (minlz/lz4/snappy), got fast=%d zstd=%d dict=%d",
+					segPath, fastBlockFrames, zstdFrames, dictFrames)
 			}
 		}
 		if totalFrames == 0 {

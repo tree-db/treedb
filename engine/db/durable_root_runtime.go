@@ -2464,18 +2464,10 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
-			fileID := uint32(generation)
-			if _, ok := outerRefs[fileID]; !ok {
-				if preservedValuePtrRefs != nil {
-					if _, inValuePtrs := preservedValuePtrRefs[fileID]; !inValuePtrs {
-						// Proved absent from both rebuilt LeafLogPtrs and
-						// preserved ValuePtrs; safe to drop from closure.
-						continue
-					}
-				}
+			if _, ok := outerRefs[uint32(generation)]; !ok {
 				// Inherited reserved-lane file is absent from rebuilt LeafLogPtrs;
-				// without ValuePtr proof it may still be referenced via a ValuePtr,
-				// so fall back to the full candidate scan reusing preflight.
+				// it may still be referenced via a ValuePtr, so fall back to the
+				// full candidate scan reusing preflight.
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
 			continue
@@ -2506,11 +2498,6 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 		if _, reachable := outerRefs[fileID]; reachable {
 			reachablePacks = append(reachablePacks, descriptor.Identity())
 		} else if projectCurrentPacked {
-			if preservedValuePtrRefs != nil {
-				if _, inValuePtrs := preservedValuePtrRefs[fileID]; !inValuePtrs {
-					continue
-				}
-			}
 			// Inherited packed file is absent from rebuilt LeafLogPtrs; it may
 			// still be referenced via an unchanged ValuePtr, so fall back to
 			// exact ValuePtr scan reusing preflight before dropping it.

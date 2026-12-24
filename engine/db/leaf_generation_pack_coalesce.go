@@ -794,8 +794,14 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			}
 			queued := make([]bool, runLen)
 			sparseCrossGenRun := make([]int, runLen)
+			type probeRay struct {
+				start int
+				dir   int // -1 left, +1 right
+				count int
+			}
 			for len(frontier) > 0 {
 				var wave []int
+				var rays []probeRay
 				queueNeighbor := func(idx int) bool {
 					if idx < 0 || idx >= runLen || !isCrossGenAt(idx) || loaded[idx] || queued[idx] {
 						return false
@@ -813,15 +819,25 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						// while single isolated sparse leaves stay 1-hop bounded.
 						probeSpan = sparseCrossGenProbeChunk
 					}
+					leftCount := 0
 					for step := 1; step <= probeSpan; step++ {
 						if !queueNeighbor(j - step) {
 							break
 						}
+						leftCount++
 					}
+					if leftCount > 0 {
+						rays = append(rays, probeRay{start: j, dir: -1, count: leftCount})
+					}
+					rightCount := 0
 					for step := 1; step <= probeSpan; step++ {
 						if !queueNeighbor(j + step) {
 							break
 						}
+						rightCount++
+					}
+					if rightCount > 0 {
+						rays = append(rays, probeRay{start: j, dir: +1, count: rightCount})
 					}
 				}
 				if len(wave) == 0 {
@@ -830,30 +846,68 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				if err := loadIndices(wave, true); err != nil {
 					return nil, true, err
 				}
+				// Propagate frontier reachability strictly outward along each
+				// probe ray and stop at any dense barrier so speculative chunk
+				// probes never restart new waves beyond an unmergeable dense leaf.
+				inNextFrontier := make([]bool, runLen)
 				nextFrontier := frontier[:0]
-				for _, k := range wave {
-					if sparse[k] {
-						prevRun := 0
-						if k > 0 && sparseCrossGenRun[k-1] > prevRun {
-							prevRun = sparseCrossGenRun[k-1]
-						}
-						if k+1 < runLen && sparseCrossGenRun[k+1] > prevRun {
-							prevRun = sparseCrossGenRun[k+1]
-						}
-						sparseCrossGenRun[k] = prevRun + 1
+				addNext := func(k int) {
+					if !inNextFrontier[k] {
+						inNextFrontier[k] = true
 						nextFrontier = append(nextFrontier, k)
-						continue
 					}
-					// Dense cross-gen neighbor: expand further if it pairs with
-					// an already-loaded neighbor, OR if its right neighbor is a
-					// loaded sparse leaf — in a [sparse cross-gen, dense
-					// cross-gen, sparse primary] triple, the dense leaf can pair
-					// with its left neighbor and extend that group into the
-					// sparse primary on its right.
-					if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed &&
-						((k > 0 && canPairMerge(k-1, k)) ||
-							(k+1 < runLen && (canPairMerge(k, k+1) || (loaded[k+1] && sparse[k+1])))) {
-						nextFrontier = append(nextFrontier, k)
+				}
+				for _, ray := range rays {
+					for step := 1; step <= ray.count; step++ {
+						k := ray.start + ray.dir*step
+						if sparse[k] {
+							prev := k - ray.dir
+							prevRun := 0
+							if prev >= 0 && prev < runLen {
+								prevRun = sparseCrossGenRun[prev]
+							}
+							if prevRun+1 > sparseCrossGenRun[k] {
+								sparseCrossGenRun[k] = prevRun + 1
+							}
+							if step == ray.count {
+								addNext(k)
+							}
+							continue
+						}
+						// Dense cross-gen leaf: can continue past it ONLY if
+						// it can pair with its inward neighbor or (when moving
+						// left from a sparse right neighbor) needs a 1-hop
+						// far-left probe to check [sparse cg, dense cg, sparse].
+						canContinue := false
+						if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed {
+							if ray.dir == -1 {
+								if (k+1 < runLen && (canPairMerge(k, k+1) || (loaded[k+1] && sparse[k+1]))) ||
+									(k > 0 && canPairMerge(k-1, k)) {
+									canContinue = true
+								}
+							} else {
+								if (k > 0 && canPairMerge(k-1, k)) || (k+1 < runLen && canPairMerge(k, k+1)) {
+									canContinue = true
+								}
+							}
+						}
+						if !canContinue {
+							// Dense barrier: stop ray here so any sparse leaves
+							// speculatively loaded beyond k do NOT seed new waves.
+							break
+						}
+						if step == ray.count {
+							addNext(k)
+							break
+						}
+						// Next leaf in this same speculative chunk is already
+						// loaded; only allow continuing into it if k actually
+						// pairs with it (or when moving left, it is sparse and
+						// pairs with k).
+						nextIdx := k + ray.dir
+						if !canPairMerge(min(k, nextIdx), max(k, nextIdx)) {
+							break
+						}
 					}
 				}
 				frontier = nextFrontier

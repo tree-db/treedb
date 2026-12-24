@@ -2030,3 +2030,114 @@ func TestOuterLeafCoalesce_AlreadyLoadedCrossGenPairEvacuatesSibling(t *testing.
 		}
 	}
 }
+
+func TestOuterLeafCoalesce_PrimaryFirstStopsSpeculativeChunkAtDenseBarrier(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	makeEntries := func(prefix string, count int, valSize int, tag byte) []struct {
+		key string
+		val []byte
+	} {
+		v := makeCoalesceTestValue(tag, valSize)
+		ents := make([]struct {
+			key string
+			val []byte
+		}, count)
+		for i := 0; i < count; i++ {
+			ents[i].key = fmt.Sprintf("%s/%02d", prefix, i)
+			ents[i].val = v
+		}
+		return ents
+	}
+
+	// Layout:
+	//   [0]     sparse primary leaf
+	//   [1..2]  2 sparse cross-gen leaves (triggers 8-leaf speculative chunk probe)
+	//   [3]     dense unmergeable cross-gen barrier
+	//   [4..19] 16 sparse cross-gen leaves beyond the dense barrier
+	// Wave 3 speculatively loads [3..10], but must stop at the dense barrier [3]
+	// and never launch Wave 4 to read [11..19].
+	specs := make([]interleavedLeafSpec, 0, 20)
+	specs = append(specs,
+		interleavedLeafSpec{genIndex: 0, entries: makeEntries("a/00", 1, 200, 'P')},
+		interleavedLeafSpec{genIndex: 1, entries: makeEntries("b/01", 1, 200, 'S')},
+		interleavedLeafSpec{genIndex: 1, entries: makeEntries("b/02", 1, 200, 'S')},
+		interleavedLeafSpec{genIndex: 1, entries: makeEntries("c/03", 9, 415, 'D')},
+	)
+	for i := 4; i < 20; i++ {
+		specs = append(specs, interleavedLeafSpec{
+			genIndex: 1,
+			entries:  makeEntries(fmt.Sprintf("d/%02d", i), 1, 200, 'T'),
+		})
+	}
+
+	db, leafLog, rawIDs, _, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	var readCrossGen, batchCalls int
+	restoreHook := registerLeafGenerationCoalesceReadBatchHook(func(ptrs []page.LeafLogPtr) {
+		batchCalls++
+		for _, p := range ptrs {
+			if p.FileID == raw2 {
+				readCrossGen++
+			}
+		}
+	})
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+
+	// Wave 0: [0], Wave 1: [1], Wave 2: [2], Wave 3: [3..10] -> 4 batches, 10 cross-gen reads.
+	// Never reads [11..19] beyond the dense barrier [3].
+	if readCrossGen > 10 {
+		t.Fatalf("speculative probe restarted past dense barrier: readCrossGen=%d (want <=10)", readCrossGen)
+	}
+	if batchCalls > 4 {
+		t.Fatalf("unexpected extra probe waves past dense barrier: batchCalls=%d (want <=4)", batchCalls)
+	}
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 {
+		t.Fatalf("expected raw1 evacuated, got postByFile=%v", postByFile)
+	}
+	// Dense barrier [3] + unread leaves [11..19] = 10 untouched raw2 leaves.
+	if postByFile[raw2] < 10 {
+		t.Fatalf("expected dense barrier and distant leaves beyond it untouched (>=10 raw2 leaves), got postByFile=%v", postByFile)
+	}
+	for k, want := range expected {
+		got, err := db.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: err=%v", k, err)
+		}
+	}
+}

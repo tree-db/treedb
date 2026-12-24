@@ -383,18 +383,78 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
-	if domain != nil {
-		p.ownedDomains = append(p.ownedDomains, domain)
-	}
-	if err != nil {
-		if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
-			err = &nativeInsertProjectedRefusal{
-				pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-				schema:   weak.Make(c.schema),
+	var (
+		domain          *nativeDomainState
+		warmStaged      *memtable.COWRootPrepared
+		stagingLeaseVal memtable.COWExternalLease
+		stagingLeasePtr *memtable.COWExternalLease
+		hasStagingVal   bool
+	)
+	if old != nil && old.pending != nil {
+		if err := validateNativeDomainPrepareArgs(old, "primary", root, interpretation, policy, allocator); err != nil {
+			return next, nil, err
+		}
+		// Charge the temporary COWRootPrepared staging slot before allocating it,
+		// and release the lease only after the staged root is published or canceled.
+		stagingCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
+		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+			stagingLeaseVal, err = valAlloc.AcquireExternalValue(stagingCharge)
+			if err != nil {
+				return next, nil, err
+			}
+			hasStagingVal = true
+		} else {
+			stagingLeasePtr, err = allocator.AdmitNativeBytes(stagingCharge)
+			if err != nil {
+				return next, nil, err
 			}
 		}
-		return next, nil, err
+		defer func() {
+			if hasStagingVal {
+				stagingLeaseVal.Close()
+			} else if stagingLeasePtr != nil {
+				stagingLeasePtr.Close()
+			}
+		}()
+		warmStaged = new(memtable.COWRootPrepared)
+		defer func() {
+			if warmStaged != nil {
+				warmStaged.Cancel()
+			}
+		}()
+		prepareOpts := memtable.COWPrepareOptions{
+			KnownBrandNewKeys: knownBrandNewKeys,
+			PrebuiltBulk:      prebuiltBulk,
+		}
+		if rerr := old.pending.PrepareInto(warmStaged, entries, prepareOpts, reportProjection); rerr != nil {
+			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+				rerr = &nativeInsertProjectedRefusal{
+					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+					schema:   weak.Make(c.schema),
+				}
+			}
+			return next, nil, rerr
+		}
+		domRefund, rerr := admitNativeDomainStateRefund("primary", allocator, admit)
+		if rerr != nil {
+			return next, nil, rerr
+		}
+		domain = newNativeDomainStateFromPreparedRoot(old, "primary", root, interpretation, policy, nil, domRefund)
+		p.ownedDomains = append(p.ownedDomains, domain)
+	} else {
+		domain, err = prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
+		if domain != nil {
+			p.ownedDomains = append(p.ownedDomains, domain)
+		}
+		if err != nil {
+			if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
+				err = &nativeInsertProjectedRefusal{
+					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+					schema:   weak.Make(c.schema),
+				}
+			}
+			return next, nil, err
+		}
 	}
 	p.domains, err = c.domains.SetSingle("primary", domain, nativeDomainLifetime{}, admit)
 	if err != nil {
@@ -434,6 +494,12 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		if err != nil {
 			return next, nil, err
 		}
+	}
+	// Commit point: every structural/map admission has succeeded. Infallibly
+	// publish the staged warm root so no prior failure could leak live history.
+	if warmStaged != nil {
+		domain.pending = warmStaged.Publish()
+		warmStaged = nil
 	}
 	return next, replacement, nil
 }
@@ -777,16 +843,58 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	//   without charging HistoryBytes to the live shared generation until all
 	//   roots and structural/map admissions have succeeded; Cancel on any
 	//   error refunds 100% of staging bytes with zero HistoryBytes leak.
+	// Count warm roots up front so the temporary staging buffer is admitted
+	// before allocation and skipped entirely when warmCount == 0.
+	warmCount := 0
+	for i := 0; i < count; i++ {
+		if oldDomains[i] != nil && oldDomains[i].pending != nil {
+			warmCount++
+		}
+	}
 	var (
 		rootIDs         [nativeMultiPrimaryFastMax]uint64
 		policies        [nativeMultiPrimaryFastMax]backenddb.OrderedRootStoragePolicy
 		interpretations [nativeMultiPrimaryFastMax]uint64
 		coldRoots       [nativeMultiPrimaryFastMax]*memtable.COWRoot
-		warmStaging     [nativeMultiPrimaryFastMax]memtable.COWRootPrepared
+		warmSlotIdx     [nativeMultiPrimaryFastMax]int
+		warmStaging     []memtable.COWRootPrepared
+		stagingLeaseVal memtable.COWExternalLease
+		stagingLeasePtr *memtable.COWExternalLease
+		hasStagingVal   bool
 	)
+	for i := 0; i < count; i++ {
+		warmSlotIdx[i] = -1
+	}
+	if warmCount > 0 {
+		stagingCharge := memtable.COWAllocationCharge(uint64(warmCount) * uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
+		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+			var serr error
+			stagingLeaseVal, serr = valAlloc.AcquireExternalValue(stagingCharge)
+			if serr != nil {
+				return nil, serr
+			}
+			hasStagingVal = true
+		} else {
+			var serr error
+			stagingLeasePtr, serr = allocator.AdmitNativeBytes(stagingCharge)
+			if serr != nil {
+				return nil, serr
+			}
+		}
+		defer func() {
+			if hasStagingVal {
+				stagingLeaseVal.Close()
+			} else if stagingLeasePtr != nil {
+				stagingLeasePtr.Close()
+			}
+		}()
+		warmStaging = make([]memtable.COWRootPrepared, warmCount)
+	}
 	defer func() {
+		for j := range warmStaging {
+			warmStaging[j].Cancel()
+		}
 		for i := 0; i < count; i++ {
-			warmStaging[i].Cancel()
 			if coldRoots[i] != nil {
 				retirement := coldRoots[i].Release()
 				coldRoots[i] = nil
@@ -794,6 +902,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			}
 		}
 	}()
+	nextWarmSlot := 0
 	for i := 0; i < count; i++ {
 		change := &changes[i]
 		c := change.collection
@@ -814,11 +923,14 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		interpretations[i] = interpretation
 		var rerr error
 		if old != nil && old.pending != nil {
+			slot := nextWarmSlot
+			nextWarmSlot++
+			warmSlotIdx[i] = slot
 			prepareOpts := memtable.COWPrepareOptions{
 				KnownBrandNewKeys: change.knownBrandNewKeys,
 				PrebuiltBulk:      change.prebuiltPrimary,
 			}
-			rerr = old.pending.PrepareInto(&warmStaging[i], change.entries, prepareOpts, reportProjection)
+			rerr = old.pending.PrepareInto(&warmStaging[slot], change.entries, prepareOpts, reportProjection)
 		} else {
 			coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 		}
@@ -1084,8 +1196,8 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		if coldRoots[i] != nil {
 			p.ownedDomains[i].pending = coldRoots[i]
 			coldRoots[i] = nil
-		} else {
-			p.ownedDomains[i].pending = warmStaging[i].Publish()
+		} else if slot := warmSlotIdx[i]; slot >= 0 {
+			p.ownedDomains[i].pending = warmStaging[slot].Publish()
 		}
 	}
 	return next, nil

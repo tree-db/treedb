@@ -106,35 +106,54 @@ func newNativeDomainStateFromPreparedRoot(base *nativeDomainState, name string, 
 	return domain
 }
 
+func admitNativeDomainStateRefund(name string, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit) (*cowbtree.OwnedMapRefund, error) {
+	charge := nativeDomainStateCharge(name)
+	if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+		return admitNativeOwnedMapRefund(charge, valAlloc, nil)
+	}
+	if admit != nil {
+		return admitNativeOwnedMapRefund(charge, nil, admit)
+	}
+	lease, err := allocator.AdmitNativeBytes(charge)
+	if err != nil {
+		return nil, err
+	}
+	refund := new(cowbtree.OwnedMapRefund)
+	refund.Init(lease)
+	return refund, nil
+}
+
 func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, err
 	}
-	// Admit domain-state metadata before publishing a warm COWRoot so a domain
-	// admission refusal never leaves unrefunded history on the live generation.
-	charge := nativeDomainStateCharge(name)
-	var (
-		refund *cowbtree.OwnedMapRefund
-		err    error
-	)
-	if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
-		refund, err = admitNativeOwnedMapRefund(charge, valAlloc, nil)
-	} else if admit != nil {
-		refund, err = admitNativeOwnedMapRefund(charge, nil, admit)
-	} else {
-		var lease *memtable.COWExternalLease
-		lease, err = allocator.AdmitNativeBytes(charge)
-		if err == nil {
-			refund = new(cowbtree.OwnedMapRefund)
-			refund.Init(lease)
+	if base != nil && base.pending != nil {
+		// Warm root: admit domain-state metadata before publishing onto the
+		// live shared generation so a domain admission refusal never leaves
+		// unrefunded history on the live base generation.
+		refund, err := admitNativeDomainStateRefund(name, allocator, admit)
+		if err != nil {
+			return nil, err
 		}
+		root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+		if err != nil {
+			refund.Completion().Complete()
+			return nil, err
+		}
+		return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil
 	}
+	// Cold root: prepare and publish into a fresh private generation and close
+	// its writer first so temporary preparation peak bytes are shed before
+	// admitting domain metadata. Release+Drain on metadata refusal drops the
+	// private generation refcount to 0 and refunds 100% of its bytes.
+	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
 	if err != nil {
 		return nil, err
 	}
-	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	refund, err := admitNativeDomainStateRefund(name, allocator, admit)
 	if err != nil {
-		refund.Completion().Complete()
+		retirement := root.Release()
+		retirement.Drain()
 		return nil, err
 	}
 	return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil

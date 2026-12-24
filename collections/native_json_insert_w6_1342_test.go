@@ -32,13 +32,16 @@ func (a *w6c5CountingFailAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExt
 
 type w6c5CountingFailValueAllocator struct {
 	backenddb.NativeSemanticAllocator
-	resizeAlloc    nativeResizableExternalAllocator
-	admitCalls     atomic.Int64
-	externCalls    atomic.Int64
-	failAdmitAt    int64
-	failExternAt   int64
-	failExternErr  error
-	maxExternBytes uint64
+	resizeAlloc     nativeResizableExternalAllocator
+	admitCalls      atomic.Int64
+	externCalls     atomic.Int64
+	valExternCalls  atomic.Int64
+	lastValBytes    atomic.Uint64
+	failAdmitAt     int64
+	failExternAt    int64
+	failValExternAt int64
+	failExternErr   error
+	maxExternBytes  uint64
 }
 
 func (a *w6c5CountingFailValueAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExternalLease, error) {
@@ -61,6 +64,18 @@ func (a *w6c5CountingFailValueAllocator) AcquireExternal(n uint64) (*memtable.CO
 		return nil, memtable.ErrCOWCapacity
 	}
 	return a.resizeAlloc.AcquireExternal(n)
+}
+
+func (a *w6c5CountingFailValueAllocator) AcquireExternalValue(n uint64) (memtable.COWExternalLease, error) {
+	call := a.valExternCalls.Add(1)
+	a.lastValBytes.Store(n)
+	if a.failValExternAt > 0 && call == a.failValExternAt {
+		return memtable.COWExternalLease{}, memtable.ErrCOWCapacity
+	}
+	if va, ok := a.NativeSemanticAllocator.(nativeExternalValueAllocator); ok {
+		return va.AcquireExternalValue(n)
+	}
+	return memtable.COWExternalLease{}, memtable.ErrCOWClosed
 }
 
 func w6c5OpenFixture(tb testing.TB, metas []CollectionMeta) (*treedb.DB, *CollectionManager, []*Collection, nativeHNSWAdmissionBudget) {
@@ -558,7 +573,8 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 				}
 			}
 
-			// Verify exactly 1 AcquireExternal and 0 AdmitNativeBytes calls.
+			// Verify exactly 1 AcquireExternal, 1 warm staging AcquireExternalValue,
+			// and 0 AdmitNativeBytes calls.
 			counting := &w6c5CountingFailValueAllocator{
 				NativeSemanticAllocator: base.allocator,
 				resizeAlloc:             resizeAlloc,
@@ -570,6 +586,9 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			}
 			if got := counting.externCalls.Load(); got != 1 {
 				t.Fatalf("AcquireExternal calls=%d want 1", got)
+			}
+			if got := counting.valExternCalls.Load(); got != 1 {
+				t.Fatalf("warm staging AcquireExternalValue calls=%d want 1", got)
 			}
 			if got := counting.admitCalls.Load(); got != 0 {
 				t.Fatalf("AdmitNativeBytes fallback calls=%d want 0", got)
@@ -2298,4 +2317,300 @@ func BenchmarkPrepareNativeCollectionChanges_TwoPrimary(b *testing.B) {
 	b.Run("FourPrimary", func(b *testing.B) {
 		w6c5BenchMultiPrimary(b, 4, 4, false)
 	})
+}
+
+func TestW6C5PrepareNativeDomainColdRootShedsPeakBeforeMetadataAdmit(t *testing.T) {
+	entries := []memtable.COWMutation{
+		{Key: []byte("k0"), Value: w6c5MarshalDoc(t, "n", 1), Flags: node.FlagInline},
+	}
+	domainName := "primary"
+	metaCharge := nativeDomainStateCharge(domainName)
+
+	// 1. Measure cold root peak vs retained footprint on a probe budget.
+	probeBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeBefore := probeBudget.Stats()
+	probeRoot, err := prepareNativeDomainRoot(nil, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), entries, probeBudget, false, false, nil)
+	if err != nil {
+		t.Fatalf("probe prepareNativeDomainRoot failed: %v", err)
+	}
+	probeAfter := probeBudget.Stats()
+	coldRetained := probeAfter.TotalBytes - probeBefore.TotalBytes
+	coldPeak := probeAfter.PeakBytes - probeBefore.TotalBytes
+	rret := probeRoot.Release()
+	rret.Drain()
+	probeBudget.Close()
+	if coldPeak <= coldRetained {
+		t.Fatalf("expected cold root peak (%d) > retained (%d)", coldPeak, coldRetained)
+	}
+	// Ensure metaCharge fits in the freed temporary margin (coldPeak - coldRetained)
+	// so coldPeak + metaCharge > MaxTotalBytes while coldPeak <= MaxTotalBytes and
+	// coldRetained + metaCharge <= MaxTotalBytes.
+	if coldPeak-coldRetained <= metaCharge {
+		t.Fatalf("test setup invariant: coldPeak-coldRetained=%d must exceed metaCharge=%d", coldPeak-coldRetained, metaCharge)
+	}
+
+	// 2. Pin headroom to coldPeak so admitting domain metadata BEFORE cold root
+	//    preparation would exceed MaxTotalBytes, while shedding the cold peak
+	//    first and admitting metadata afterward succeeds cleanly.
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxTotalBytes = 4 << 20
+	limits.MaxRetiredBytes = 4 << 20
+	limits.MaxInFlightBytes = 4 << 20
+	limits.MaxGenerationBytes = 4 << 20
+	tightBudget, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		tightBudget.Close()
+		stats := tightBudget.Stats()
+		if stats.TotalBytes != 0 || stats.HistoryBytes != 0 || stats.ReservedBytes != 0 || stats.DeferredBytes != 0 || stats.Generations != 0 {
+			t.Errorf("tight cold-domain budget leaked after Close: %+v", stats)
+		}
+	}()
+	baseStats := tightBudget.Stats()
+	fillerLease, err := tightBudget.AcquireExternalValue(limits.MaxTotalBytes - baseStats.TotalBytes - coldPeak)
+	if err != nil {
+		t.Fatalf("AcquireExternalValue(filler) failed: %v", err)
+	}
+	defer fillerLease.Close()
+
+	before := tightBudget.Stats()
+	dom, err := prepareNativeDomainUpdateObservedWithAdmit(nil, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), entries, tightBudget, nil, false, false, nil)
+	if err != nil {
+		t.Fatalf("cold prepareNativeDomainUpdateObservedWithAdmit under tight peak headroom failed: %v", err)
+	}
+	comp, rerr := (nativeDomainLifetime{}).Release(dom)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	comp.Complete()
+	after := tightBudget.Stats()
+	if after.HistoryBytes != before.HistoryBytes || after.ReservedBytes != before.ReservedBytes ||
+		after.DeferredBytes != before.DeferredBytes || after.TotalBytes != before.TotalBytes {
+		t.Fatalf("cold domain release leaked bytes: before=%+v after=%+v", before, after)
+	}
+
+	// 3. When domain metadata admission fails AFTER cold root publication,
+	//    the private cold generation must release and refund 100% of bytes.
+	failAlloc := &w6c5CountingFailAllocator{
+		NativeSemanticAllocator: tightBudget,
+		failAt:                  1,
+	}
+	before = tightBudget.Stats()
+	domFail, err := prepareNativeDomainUpdateObservedWithAdmit(nil, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), entries, failAlloc, nil, false, false, nil)
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		if domFail != nil {
+			comp, _ := (nativeDomainLifetime{}).Release(domFail)
+			comp.Complete()
+		}
+		t.Fatalf("expected ErrCOWCapacity on cold metadata refusal, got err=%v", err)
+	}
+	after = tightBudget.Stats()
+	if after.HistoryBytes != before.HistoryBytes || after.ReservedBytes != before.ReservedBytes ||
+		after.DeferredBytes != before.DeferredBytes || after.TotalBytes != before.TotalBytes ||
+		after.Generations != before.Generations {
+		t.Fatalf("cold metadata refusal leaked private generation: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestW6C5PrepareNativeMultiPrimaryStagingBufferChargedBeforeAlloc(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "stg_a", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "stg_b", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	db, _, cols, budget := w6c5OpenFixture(t, metas)
+	initDoc := w6c5MarshalDoc(t, "n", 1)
+	updDoc := w6c5MarshalDoc(t, "n", 2)
+	for i := range cols {
+		if _, err := cols[i].Insert([]byte("k0"), initDoc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Warm batch (warmCount == 2): staging lease is admitted BEFORE allocation
+	//    with exact 2 * sizeof(COWRootPrepared) charge, and refusal fails cleanly
+	//    before touching roots or structural admissions.
+	probe, err := cols[0].nativeJSON.Capture(cols[0].name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseWarm := probe.capture.State().(*nativeEngineVersion)
+	resizeAlloc := baseWarm.allocator.(nativeResizableExternalAllocator)
+	colA, _ := baseWarm.names.Get("stg_a")
+	colB, _ := baseWarm.names.Get("stg_b")
+	changes := []nativeJSONPrimaryChange{
+		{collection: colA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: colB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}
+
+	wantCharge := memtable.COWAllocationCharge(2 * uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
+	warmCountAlloc := &w6c5CountingFailValueAllocator{
+		NativeSemanticAllocator: baseWarm.allocator,
+		resizeAlloc:             resizeAlloc,
+	}
+	before := budget.Stats()
+	nextWarm, err := prepareNativeCollectionChanges(w6c5ShallowEngine(baseWarm, warmCountAlloc), changes, nil, false)
+	if err != nil {
+		t.Fatalf("warm multi-primary failed: %v", err)
+	}
+	if got := warmCountAlloc.valExternCalls.Load(); got != 1 {
+		t.Fatalf("warm staging AcquireExternalValue calls=%d want 1", got)
+	}
+	if got := warmCountAlloc.lastValBytes.Load(); got != wantCharge {
+		t.Fatalf("warm staging lease charge=%d want %d", got, wantCharge)
+	}
+	if err := finishPrivateNative(nextWarm.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetExternalNoGrowth(t, "warm staging clean", before, budget.Stats())
+
+	// Fail the staging lease before warmStaging is allocated -> zero root or map work.
+	failStaging := &w6c5CountingFailValueAllocator{
+		NativeSemanticAllocator: baseWarm.allocator,
+		resizeAlloc:             resizeAlloc,
+		failValExternAt:         1,
+	}
+	before = budget.Stats()
+	failNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(baseWarm, failStaging), changes, nil, false)
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		if failNext != nil {
+			_ = finishPrivateNative(failNext.Release())
+		}
+		t.Fatalf("failValExternAt=1 got err=%v want ErrCOWCapacity", err)
+	}
+	if failStaging.externCalls.Load() != 0 || failStaging.admitCalls.Load() != 0 {
+		t.Fatalf("staging refusal should not attempt structural/map admissions: extern=%d admit=%d", failStaging.externCalls.Load(), failStaging.admitCalls.Load())
+	}
+	w6c5AssertBudgetEqual(t, "warm staging refusal", before, budget.Stats())
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Cold batch (post-Checkpoint, warmCount == 0): zero staging lease admitted.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probeCold, err := cols[0].nativeJSON.Capture(cols[0].name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probeCold.Close() }()
+	baseCold := probeCold.capture.State().(*nativeEngineVersion)
+	colACold, _ := baseCold.names.Get("stg_a")
+	colBCold, _ := baseCold.names.Get("stg_b")
+	coldChanges := []nativeJSONPrimaryChange{
+		{collection: colACold, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: colBCold, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}
+	coldCountAlloc := &w6c5CountingFailValueAllocator{
+		NativeSemanticAllocator: baseCold.allocator,
+		resizeAlloc:             baseCold.allocator.(nativeResizableExternalAllocator),
+	}
+	before = budget.Stats()
+	nextCold, err := prepareNativeCollectionChanges(w6c5ShallowEngine(baseCold, coldCountAlloc), coldChanges, nil, false)
+	if err != nil {
+		t.Fatalf("cold multi-primary failed: %v", err)
+	}
+	if got := coldCountAlloc.valExternCalls.Load(); got != 0 {
+		t.Fatalf("cold batch (warmCount==0) should admit 0 staging leases, got %d", got)
+	}
+	if got := coldCountAlloc.externCalls.Load(); got != 1 || coldCountAlloc.admitCalls.Load() != 0 {
+		t.Fatalf("cold batch expected 1 AcquireExternal and 0 AdmitNativeBytes, got extern=%d admit=%d", coldCountAlloc.externCalls.Load(), coldCountAlloc.admitCalls.Load())
+	}
+	if err := finishPrivateNative(nextCold.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "cold multi-primary release", before, budget.Stats())
+}
+
+func TestW6C5PrepareNativeSinglePrimaryWarmFailedAdmissionZeroHistoryLeak(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "single_warm_a", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "single_warm_b", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	_, _, cols, budget := w6c5OpenFixture(t, metas)
+	initDoc := w6c5MarshalDoc(t, "n", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	probe, err := cols[0].nativeJSON.Capture(cols[0].name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	colA, _ := base.names.Get("single_warm_a")
+	oldDom, _ := colA.domains.Get("primary")
+	if oldDom == nil || oldDom.pending == nil {
+		t.Fatal("expected warm live pending primary domain on single_warm_a")
+	}
+
+	bigVal := make([]byte, 16<<10)
+	for i := range bigVal {
+		bigVal[i] = byte('m')
+	}
+	singleChange := []nativeJSONPrimaryChange{{
+		collection: colA,
+		entries:    []memtable.COWMutation{{Key: []byte("k1"), Value: bigVal, Flags: node.FlagInline}},
+	}}
+
+	// Measure total AdmitNativeBytes calls on a clean run through counting allocator.
+	measure := &w6c5CountingFailAllocator{NativeSemanticAllocator: base.allocator}
+	cleanNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measure), singleChange, nil, false)
+	if err != nil {
+		t.Fatalf("clean single-primary warm prepare failed: %v", err)
+	}
+	if err := finishPrivateNative(cleanNext.Release()); err != nil {
+		t.Fatal(err)
+	}
+	totalAdmits := measure.calls.Load()
+	if totalAdmits < 7 {
+		t.Fatalf("expected >= 7 AdmitNativeBytes sites on single-primary warm prepare, got %d", totalAdmits)
+	}
+
+	// Inject ErrCOWCapacity at EVERY AdmitNativeBytes site (including after
+	// PrepareInto stages the 16 KiB warm root, up through final base.pending
+	// SetSingle). HistoryBytes, ReservedBytes, DeferredBytes, RetiredBytes,
+	// and TotalBytes must return byte-for-byte to baseline immediately!
+	before := budget.Stats()
+	for failAt := int64(1); failAt <= totalAdmits; failAt++ {
+		reps := 1
+		if failAt == totalAdmits {
+			reps = 5
+		}
+		for rep := 0; rep < reps; rep++ {
+			fa := &w6c5CountingFailAllocator{
+				NativeSemanticAllocator: base.allocator,
+				failAt:                  failAt,
+			}
+			failedNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, fa), singleChange, nil, false)
+			if !errors.Is(err, memtable.ErrCOWCapacity) {
+				if failedNext != nil {
+					_ = finishPrivateNative(failedNext.Release())
+				}
+				t.Fatalf("failAt=%d rep=%d got err=%v want ErrCOWCapacity", failAt, rep, err)
+			}
+			if failedNext != nil {
+				if ferr := finishPrivateNative(failedNext.Release()); ferr != nil {
+					t.Fatal(ferr)
+				}
+			}
+			after := budget.Stats()
+			if after.HistoryBytes != before.HistoryBytes ||
+				after.ReservedBytes != before.ReservedBytes ||
+				after.DeferredBytes != before.DeferredBytes ||
+				after.RetiredBytes != before.RetiredBytes ||
+				after.TotalBytes != before.TotalBytes {
+				t.Fatalf("single-primary warm failAt=%d rep=%d leaked budget while live base stayed pinned: before=%+v after=%+v", failAt, rep, before, after)
+			}
+		}
+	}
 }

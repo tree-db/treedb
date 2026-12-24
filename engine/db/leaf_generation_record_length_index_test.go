@@ -1,6 +1,8 @@
 package db
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/valuelog"
 )
 
 func (idx *leafGenerationRecordLengthIndex) len() int {
@@ -238,4 +242,201 @@ func loadLeafGenerationRecordLengthIndexFile(path string, rawFileID uint32) (*le
 		out += chunkEntries
 	}
 	return idx, true, nil
+}
+
+func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopenCloseAndPack(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	}
+	openWithLeafLog := func(o Options) (*DB, *rewriteWriter) {
+		t.Helper()
+		d, err := Open(o)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", o.Dir, err)
+		}
+		ll := newRewriteWriter(ValueLogDirPath(o.Dir), 0, 0, 64<<20)
+		ll.ConfigureLeafLog(LeafLogDirPath(o.Dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(ll)
+		return d, ll
+	}
+
+	db, ll1 := openWithLeafLog(opts)
+	b := db.NewBatch()
+	for i := 0; i < 256; i++ {
+		k := fmt.Sprintf("k/%04d", i)
+		v := bytes.Repeat([]byte{byte('a' + (i % 26))}, 128)
+		if err := b.Set([]byte(k), v); err != nil {
+			t.Fatalf("Set %d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync 1: %v", err)
+	}
+	_ = b.Close()
+	if err := ll1.Close(); err != nil {
+		t.Fatalf("ll1.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	matches, err := filepath.Glob(filepath.Join(dir, "leaf_vlog", "value-l*.log"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("expected leaf_vlog segment, matches=%v err=%v", matches, err)
+	}
+	sort.Strings(matches)
+	segPath := matches[len(matches)-1]
+	origData, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	if len(origData) < valuelog.HeaderSize {
+		t.Fatalf("unexpected tiny leaf_vlog segment len=%d", len(origData))
+	}
+	origSize := int64(len(origData))
+
+	// Simulate a SIGKILL mid-write: append a valid record header declaring a
+	// 4096-byte body, followed by only 128 bytes of truncated payload at EOF.
+	var hdr [valuelog.HeaderSize]byte
+	hdr[4] = valuelog.Version
+	binary.LittleEndian.PutUint32(hdr[16:20], 4096)
+	truncatedTail := append(hdr[:], bytes.Repeat([]byte{0x5a}, 128)...)
+	if err := os.WriteFile(segPath, append(append([]byte(nil), origData...), truncatedTail...), 0o600); err != nil {
+		t.Fatalf("WriteFile truncated tail: %v", err)
+	}
+	// Remove any existing .lenidx sidecar so reopen/persist must rescan disk.
+	_ = os.Remove(segPath + leafGenerationRecordLengthIndexSuffix)
+
+	// Reopen 1: all committed keys must remain readable, persist/plan/Close must
+	// succeed cleanly without retaining a "record exceeds file size" error.
+	db2, ll2 := openWithLeafLog(opts)
+	for i := 0; i < 256; i++ {
+		k := fmt.Sprintf("k/%04d", i)
+		got, err := db2.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s) after truncated tail: %v", k, err)
+		}
+		want := bytes.Repeat([]byte{byte('a' + (i % 26))}, 128)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
+	}
+	// Force scanning and persisting record-length index on the segment with the
+	// unreferenced truncated tail, then verify plan + Close succeed.
+	manifest := loadLeafGenerationManifestOrFatal(t, dir)
+	var rawIDs []uint32
+	for _, g := range manifest.Generations {
+		rawIDs = append(rawIDs, g.FileIDs...)
+	}
+	if len(rawIDs) == 0 {
+		t.Fatalf("expected non-empty leaf generation file IDs")
+	}
+	db2.persistLeafGenerationRecordLengthIndexes(rawIDs)
+	if bgErr := db2.backgroundError(); bgErr != nil {
+		t.Fatalf("unexpected retained background error on truncated tail: %v", bgErr)
+	}
+	if _, err := db2.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true}); err != nil {
+		t.Fatalf("LeafGenerationPlan after truncated tail: %v", err)
+	}
+	if err := ll2.Close(); err != nil {
+		t.Fatalf("ll2.Close: %v", err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("Close 2 after unreferenced truncated tail: %v", err)
+	}
+
+	// Verify the scanned index indexed complete records before origSize and
+	// excluded the incomplete tail record at origSize+4.
+	idx, err := scanLeafGenerationRecordLengthIndexPath(segPath, page.ValueLogFileID(rawIDs[0]))
+	if err != nil {
+		t.Fatalf("scanLeafGenerationRecordLengthIndexPath: %v", err)
+	}
+	if idx.len() == 0 {
+		t.Fatalf("expected complete records indexed before truncated tail")
+	}
+	if _, ok := idx.lookup(uint64(origSize + 4)); ok {
+		t.Fatalf("truncated tail offset %d must not be indexed", origSize+4)
+	}
+
+	// Second reopen + new writes + pack + Close must also succeed cleanly.
+	db3, ll3 := openWithLeafLog(opts)
+	b3 := db3.NewBatch()
+	for i := 0; i < 64; i++ {
+		if err := b3.Set([]byte(fmt.Sprintf("k/%04d", i)), bytes.Repeat([]byte{'z'}, 128)); err != nil {
+			t.Fatalf("Set db3 %d: %v", i, err)
+		}
+	}
+	if err := b3.WriteSync(); err != nil {
+		t.Fatalf("WriteSync 3: %v", err)
+	}
+	_ = b3.Close()
+	if _, err := db3.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{Force: true, Sync: true}); err != nil {
+		t.Fatalf("LeafGenerationPack after truncated tail: %v", err)
+	}
+	if err := ll3.Close(); err != nil {
+		t.Fatalf("ll3.Close: %v", err)
+	}
+	if err := db3.Close(); err != nil {
+		t.Fatalf("Close 3: %v", err)
+	}
+
+	// Contrast: truncating inside a live committed record referenced by all
+	// durable roots must still fail Open or Get (never silently drop data).
+	t.Run("referenced_truncated_record_still_fails_open_or_read", func(t *testing.T) {
+		dir2 := t.TempDir()
+		opts2 := opts
+		opts2.Dir = dir2
+		d, ll := openWithLeafLog(opts2)
+		for round := 0; round < 2; round++ {
+			bw := d.NewBatch()
+			for i := 0; i < 256; i++ {
+				k := fmt.Sprintf("live/%d/%04d", round, i)
+				if err := bw.Set([]byte(k), bytes.Repeat([]byte{'m'}, 128)); err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := bw.WriteSync(); err != nil {
+				t.Fatalf("WriteSync round %d: %v", round, err)
+			}
+			_ = bw.Close()
+		}
+		if err := ll.Close(); err != nil {
+			t.Fatalf("ll.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		segs, err := filepath.Glob(filepath.Join(dir2, "leaf_vlog", "value-l*.log"))
+		if err != nil || len(segs) == 0 {
+			t.Fatalf("glob leaf_vlog: %v %v", segs, err)
+		}
+		sort.Strings(segs)
+		targetSeg := segs[len(segs)-1]
+		info, err := os.Stat(targetSeg)
+		if err != nil || info.Size() <= 128 {
+			t.Fatalf("stat %s: size=%v err=%v", targetSeg, info, err)
+		}
+		if err := os.Truncate(targetSeg, valuelog.HeaderSize+16); err != nil {
+			t.Fatalf("Truncate live record: %v", err)
+		}
+		d2, err := Open(opts2)
+		if err != nil {
+			return // failing closed at Open when all durable roots reference truncated record is expected
+		}
+		defer func() { _ = d2.Close() }()
+		sawErr := false
+		for i := 0; i < 256; i++ {
+			if _, err := d2.Get([]byte(fmt.Sprintf("live/0/%04d", i))); err != nil {
+				sawErr = true
+				break
+			}
+		}
+		if !sawErr {
+			t.Fatalf("expected truncating a live committed leaf record to fail Open or Get")
+		}
+	})
 }

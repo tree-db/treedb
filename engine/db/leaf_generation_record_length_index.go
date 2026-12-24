@@ -411,8 +411,14 @@ func scanLeafGenerationRecordLengthIndex(seg *valuelog.File) (*leafGenerationRec
 			}
 			recordSize := int64(valuelog.HeaderSize) + bodyLen
 			recordOff := off + int64(pos)
-			if recordOff+recordSize > size {
-				return nil, fmt.Errorf("leaf generation plan: record exceeds file size at %s offset=%d", seg.Path, recordOff)
+			if bodyLen > size-recordOff-int64(valuelog.HeaderSize) {
+				// A hard crash (e.g. SIGKILL) mid-write can leave an
+				// unreferenced incomplete record at the tail of an active leaf
+				// log segment. Stop indexing complete records cleanly at the
+				// truncated tail; if any committed root references recordOff,
+				// direct value-log reads and source record-length lookups still
+				// fail with EOF/truncation errors.
+				return idx, nil
 			}
 			idx.offsets = append(idx.offsets, uint32(recordOff+4))
 			idx.lengths = append(idx.lengths, uint32(valuelog.HeaderSize-4)+uint32(bodyLen))

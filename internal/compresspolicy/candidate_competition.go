@@ -958,10 +958,7 @@ func CompeteCandidates(
 	}
 	var detStackBuf [12]CandidateObservation
 	if intent.CalibrationMode == CalibrationDeterministicPriors && len(cands) > 0 {
-		detReg := intent.Registry
-		if detReg == nil {
-			detReg = DefaultCodecRegistry()
-		}
+		detReg := currentCodecRegistry(intent.Registry)
 		var work []CandidateObservation
 		if len(cands) <= len(detStackBuf) {
 			work = detStackBuf[:len(cands)]
@@ -978,6 +975,7 @@ func CompeteCandidates(
 				continue
 			}
 			priors := desc.PriorsForBytes(work[i].RawBytes)
+			work[i].TrainProbeNs = 0
 			if priors.PriorEncodeNsPerKiB > 0 {
 				enc := int64(priors.PriorEncodeNsPerKiB * float64(work[i].RawBytes) / 1024.0)
 				if enc < 1 {

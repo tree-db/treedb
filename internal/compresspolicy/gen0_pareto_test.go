@@ -388,6 +388,26 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if rZero.Winner != rSlowLim.Winner || rZero.EligibleCount != rSlowLim.EligibleCount {
 		t.Fatalf("deterministic priors validation differed by wall time: zero=%+v slow=%+v", rZero, rSlowLim)
 	}
+	if rZero.EligibleCount != 3 || rZero.Winner.Codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("deterministic priors should keep all 3 candidates eligible and pick ZSTD, got %+v", rZero)
+	}
+	// TrainProbeNs must be cleared under CalibrationDeterministicPriors.
+	cProbe := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, StoredPayloadBytes: 64 << 10, EncodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, StoredPayloadBytes: 30 << 10, EncodeNs: 1_000, DecodeNs: 1_000, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, StoredPayloadBytes: 18 << 10, EncodeNs: 1_000, DecodeNs: 1_000, TrainProbeNs: 100_000_000, SampleCount: 8},
+	}
+	rProbe, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cProbe)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, probe): %v", err)
+	}
+	rNoProbe, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cFast)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, no probe): %v", err)
+	}
+	if rProbe.Winner != rNoProbe.Winner {
+		t.Fatalf("deterministic priors leaked TrainProbeNs: probe=%+v noProbe=%+v", rProbe.Winner, rNoProbe.Winner)
+	}
 }
 
 func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {

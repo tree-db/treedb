@@ -878,28 +878,41 @@ func (c *leafRefRewriteCtx) noteCrossGenSourceAbsorbed(ptr page.LeafLogPtr) {
 	c.absorbedCrossGenFileIDs[fileID] = struct{}{}
 }
 
+// leafGenerationPackSiblingEvacuationScanMaxPages bounds internal-page visits
+// while holding valueLogPublicationMu during pack publish. If a database has
+// more reachable internal pages than this cap, absorbed cross-gen siblings
+// conservatively remain pinned until the next exact dependency rebuild.
+const leafGenerationPackSiblingEvacuationScanMaxPages = 4096
+
 // findUnreferencedOuterLeafFileIDs inspects only internal and primary-directory
 // pages reachable from rootIDs (without reading or decompressing any outer leaf
 // pages) and returns the exact subset of candidates that have zero remaining
-// outer-leaf references.
-func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidates map[uint32]struct{}) (map[uint32]struct{}, error) {
+// outer-leaf references. When maxPages > 0 and the walk would exceed maxPages
+// visited pages, it stops immediately and reports complete=false so callers
+// conservatively keep unproven siblings pinned.
+func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidates map[uint32]struct{}, maxPages int) (map[uint32]struct{}, bool, error) {
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, true, nil
 	}
 	if p == nil {
-		return nil, errors.New("vlog-rewrite: nil pager during outer-leaf evacuation check")
+		return nil, false, errors.New("vlog-rewrite: nil pager during outer-leaf evacuation check")
 	}
 	remaining := make(map[uint32]struct{}, len(candidates))
 	for id := range candidates {
 		remaining[id] = struct{}{}
 	}
 	visited := make(map[uint64]struct{}, 128)
+	budgetExceeded := false
 	var walk func(pageID uint64) error
 	walk = func(pageID uint64) error {
-		if pageID == 0 || len(remaining) == 0 {
+		if pageID == 0 || len(remaining) == 0 || budgetExceeded {
 			return nil
 		}
 		if _, seen := visited[pageID]; seen {
+			return nil
+		}
+		if maxPages > 0 && len(visited) >= maxPages {
+			budgetExceeded = true
 			return nil
 		}
 		visited[pageID] = struct{}{}
@@ -926,7 +939,7 @@ func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidat
 			if err := walk(base.Ref.Page); err != nil {
 				return err
 			}
-			for i := 0; i < directory.Count() && len(remaining) > 0; i++ {
+			for i := 0; i < directory.Count() && len(remaining) > 0 && !budgetExceeded; i++ {
 				component, _ := directory.Entry(i)
 				if component.InlineAbsence() {
 					continue
@@ -940,7 +953,7 @@ func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidat
 			}
 		case page.PageTypeInternal:
 			count := n.Count()
-			for i := uint16(0); i < count && len(remaining) > 0; i++ {
+			for i := uint16(0); i < count && len(remaining) > 0 && !budgetExceeded; i++ {
 				_, childRef, err := n.GetInternalEntryRefView(i)
 				if err != nil {
 					return err
@@ -957,14 +970,17 @@ func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidat
 		return nil
 	}
 	for _, rootID := range rootIDs {
-		if len(remaining) == 0 {
+		if len(remaining) == 0 || budgetExceeded {
 			break
 		}
 		if err := walk(rootID); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return remaining, nil
+	if budgetExceeded {
+		return nil, false, nil
+	}
+	return remaining, true, nil
 }
 
 func (c *leafRefRewriteCtx) mergeAbsorbedCrossGenIntoBasis(state *DBState, basis *leafGenerationPackCopyBasis) {
@@ -4317,13 +4333,15 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 					for _, nextRoot := range rootRelocations {
 						finalRoots = append(finalRoots, nextRoot)
 					}
-					evacuatedSiblings, sibErr := findUnreferencedOuterLeafFileIDs(idx.pager, finalRoots, siblingCandidates)
+					evacuatedSiblings, complete, sibErr := findUnreferencedOuterLeafFileIDs(idx.pager, finalRoots, siblingCandidates, leafGenerationPackSiblingEvacuationScanMaxPages)
 					if sibErr != nil {
 						releaseValueLogRefDelta(packDelta)
 						return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: verify evacuated cross-gen sibling files: %w", sibErr))
 					}
-					for id := range evacuatedSiblings {
-						packDelta.addEvacuatedOuterLeaf(id)
+					if complete {
+						for id := range evacuatedSiblings {
+							packDelta.addEvacuatedOuterLeaf(id)
+						}
 					}
 				}
 			}

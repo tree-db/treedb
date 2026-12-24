@@ -1392,6 +1392,22 @@ func TestOuterLeafCoalesce_CrossGenPartialEvacuationKeepsSiblingPinned(t *testin
 	if _, pinned := slotFiles[page.ValueLogFileID(raw3)]; !pinned {
 		t.Fatalf("writable gen3 file %d missing from durable slot (present=%v)", page.ValueLogFileID(raw3), slotFiles)
 	}
+
+	// Verify budget-capped check fails safe (complete=false, no unproven drops).
+	snap := db.AcquireSnapshot()
+	defer closeNoErr(t, snap)
+	evac, complete, err := findUnreferencedOuterLeafFileIDs(
+		snap.idx.pager,
+		[]uint64{snap.state.RootPageID, snap.state.SystemRootPageID},
+		map[uint32]struct{}{page.ValueLogFileID(raw1): {}},
+		1,
+	)
+	if err != nil {
+		t.Fatalf("findUnreferencedOuterLeafFileIDs(maxPages=1): %v", err)
+	}
+	if complete || len(evac) != 0 {
+		t.Fatalf("expected budget-capped scan to report complete=false and empty evac, got complete=%v evac=%v", complete, evac)
+	}
 }
 
 func TestOuterLeafCoalesce_CrossGenDenseNeighborsUntouched(t *testing.T) {

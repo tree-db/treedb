@@ -299,6 +299,10 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 	}{
 		{"doc_in_where", `UPDATE accounts SET balance = 1 WHERE _doc IS NOT NULL`},
 		{"qualified_doc_in_set", `UPDATE accounts SET payload = accounts._doc WHERE id = 1`},
+		{"quoted_dotted_doc_in_where", `UPDATE accounts SET balance = 1 WHERE "accounts._doc" IS NOT NULL`},
+		{"three_part_path_in_where", `UPDATE accounts SET balance = 1 WHERE public.accounts.balance > 0`},
+		{"undeclared_target_field_in_where", `UPDATE accounts SET balance = 1 WHERE accounts.undeclared_field = 1`},
+		{"json_path_on_target", `UPDATE accounts SET balance = 1 WHERE accounts->'balance' IS NOT NULL`},
 		{"returning_star", `UPDATE accounts SET balance = balance + 1 WHERE id = 1 RETURNING *`},
 		{"row_to_json", `UPDATE accounts SET balance = 1 WHERE row_to_json(accounts) IS NOT NULL`},
 		{"to_json", `UPDATE accounts SET balance = 1 RETURNING to_json(accounts)`},
@@ -450,6 +454,34 @@ func TestW5SqlJoin_MultiDMLJoinSemantics(t *testing.T) {
 	}
 	if bal1 != 150 {
 		t.Fatalf("id=1 balance = %d, want 150 (second row matching residual WHERE)", bal1)
+	}
+
+	// 1b. Autocommit PK-fast-path with quoted `"join_acct._doc" IS NOT NULL` must
+	// still materialize _doc (dmlStatementNeedsDoc == true) and update matching rows.
+	beforeHits := multiDMLPointFastPathHits.Load()
+	resQuotedDoc, err := db.ExecContext(ctx, `
+		UPDATE join_acct
+		SET balance = balance + v.d
+		FROM (VALUES (1, 10), (2, 20)) AS v(id, d)
+		WHERE join_acct.id = v.id AND "join_acct._doc" IS NOT NULL`)
+	if err != nil {
+		t.Fatalf("quoted _doc UPDATE FROM: %v", err)
+	}
+	if multiDMLPointFastPathHits.Load() == beforeHits {
+		t.Fatalf("expected PK fast path hit for quoted _doc UPDATE FROM")
+	}
+	if n, err := resQuotedDoc.RowsAffected(); err != nil || n != 2 {
+		t.Fatalf("quoted _doc rows affected = %d (err=%v), want 2", n, err)
+	}
+	var bal1After, bal2After int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM join_acct WHERE id = 1`).Scan(&bal1After); err != nil {
+		t.Fatalf("select id=1 after quoted _doc: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM join_acct WHERE id = 2`).Scan(&bal2After); err != nil {
+		t.Fatalf("select id=2 after quoted _doc: %v", err)
+	}
+	if bal1After != 160 || bal2After != 220 {
+		t.Fatalf("balances after quoted _doc update = (%d, %d), want (160, 220)", bal1After, bal2After)
 	}
 
 	// 2. Simulate rcLock origCandSet subset filtering (only IDs {2, 4} returned by pointLoader)
@@ -676,6 +708,20 @@ func TestW5SqlJoin_ValidatePerRowUpdateOpsEnumColumns(t *testing.T) {
 	}
 	if err := validatePerRowUpdateOpsEnumColumns(ctx, conn.mgr, "enum_t", incOnlyOps); err != nil {
 		t.Fatalf("inc-only ops failed: %v", err)
+	}
+}
+
+func BenchmarkParseSelect1(b *testing.B) {
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		stmt, err := ParseUncached(`SELECT 1`)
+		if err != nil {
+			b.Fatalf("ParseUncached: %v", err)
+		}
+		if _, ok := stmt.(*SelectStmt); !ok {
+			b.Fatalf("unexpected stmt: %T", stmt)
+		}
 	}
 }
 

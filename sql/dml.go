@@ -4305,22 +4305,26 @@ func dmlStatementNeedsDoc(
 			return true
 		}
 	}
+	targetBare := bareTableQualifier(meta.Name)
+	checkExpr := func(e Expr) bool {
+		return dmlExprReferencesDocForSchema(e, meta.Name, targetBare, schema)
+	}
 	for _, a := range assignments {
-		if strings.EqualFold(a.Column, "_doc") || strings.HasPrefix(strings.ToLower(a.Column), "_doc.") {
+		if strings.EqualFold(a.Column, "_doc") || strings.HasPrefix(strings.ToLower(a.Column), "_doc.") || strings.ContainsRune(a.Column, '.') {
 			return true
 		}
-		if dmlExprReferencesDoc(a.Value) {
+		if checkExpr(a.Value) {
 			return true
 		}
 	}
-	if where != nil && dmlExprReferencesDoc(where) {
+	if where != nil && checkExpr(where) {
 		return true
 	}
 	for _, item := range returning {
 		if item.Star {
 			return true
 		}
-		if item.Expr != nil && dmlExprReferencesDoc(item.Expr) {
+		if item.Expr != nil && checkExpr(item.Expr) {
 			return true
 		}
 	}
@@ -4330,6 +4334,10 @@ func dmlStatementNeedsDoc(
 // dmlExprReferencesDoc conservatively reports whether expr might reference the
 // synthetic _doc column or a whole-row / JSON-document / opaque expression.
 func dmlExprReferencesDoc(e Expr) bool {
+	return dmlExprReferencesDocForSchema(e, "", "", nil)
+}
+
+func dmlExprReferencesDocForSchema(e Expr, targetName, targetBare string, schema *collections.RowSchema) bool {
 	if e == nil {
 		return false
 	}
@@ -4337,56 +4345,70 @@ func dmlExprReferencesDoc(e Expr) bool {
 	case *LiteralExpr, *ParamExpr:
 		return false
 	case *IdentExpr:
-		if len(n.Parts) == 0 {
+		if len(n.Parts) == 0 || len(n.Parts) >= 3 {
 			return true
 		}
 		for _, part := range n.Parts {
-			if strings.EqualFold(part, "_doc") || part == "*" {
+			if strings.EqualFold(part, "_doc") || strings.EqualFold(part, "doc") || part == "*" || strings.ContainsRune(part, '.') {
+				return true
+			}
+		}
+		if len(n.Parts) == 2 && schema != nil && (n.Parts[0] == targetName || (targetBare != "" && n.Parts[0] == targetBare)) {
+			col := n.Parts[1]
+			if col != "_id" && !rowSchemaHasColumn(schema, col) {
+				// memTable.resolvePath falls back to <target>._doc for undeclared fields.
 				return true
 			}
 		}
 		return false
 	case *BinaryExpr:
-		return dmlExprReferencesDoc(n.Left) || dmlExprReferencesDoc(n.Right)
+		return dmlExprReferencesDocForSchema(n.Left, targetName, targetBare, schema) ||
+			dmlExprReferencesDocForSchema(n.Right, targetName, targetBare, schema)
 	case *UnaryExpr:
-		return dmlExprReferencesDoc(n.Child)
+		return dmlExprReferencesDocForSchema(n.Child, targetName, targetBare, schema)
 	case *CastExpr:
-		return dmlExprReferencesDoc(n.Expr)
+		return dmlExprReferencesDocForSchema(n.Expr, targetName, targetBare, schema)
 	case *BetweenExpr:
-		return dmlExprReferencesDoc(n.Child) || dmlExprReferencesDoc(n.Low) || dmlExprReferencesDoc(n.High)
+		return dmlExprReferencesDocForSchema(n.Child, targetName, targetBare, schema) ||
+			dmlExprReferencesDocForSchema(n.Low, targetName, targetBare, schema) ||
+			dmlExprReferencesDocForSchema(n.High, targetName, targetBare, schema)
 	case *LikeExpr:
-		return dmlExprReferencesDoc(n.Child) || dmlExprReferencesDoc(n.Pattern)
+		return dmlExprReferencesDocForSchema(n.Child, targetName, targetBare, schema) ||
+			dmlExprReferencesDocForSchema(n.Pattern, targetName, targetBare, schema)
 	case *InExpr:
-		if dmlExprReferencesDoc(n.Child) {
+		if dmlExprReferencesDocForSchema(n.Child, targetName, targetBare, schema) {
 			return true
 		}
 		for _, item := range n.List {
-			if dmlExprReferencesDoc(item) {
+			if dmlExprReferencesDocForSchema(item, targetName, targetBare, schema) {
 				return true
 			}
 		}
 		return false
 	case *CaseExpr:
-		if dmlExprReferencesDoc(n.Operand) {
+		if dmlExprReferencesDocForSchema(n.Operand, targetName, targetBare, schema) {
 			return true
 		}
 		for _, w := range n.Whens {
-			if dmlExprReferencesDoc(w.Cond) || dmlExprReferencesDoc(w.Result) {
+			if dmlExprReferencesDocForSchema(w.Cond, targetName, targetBare, schema) ||
+				dmlExprReferencesDocForSchema(w.Result, targetName, targetBare, schema) {
 				return true
 			}
 		}
-		return dmlExprReferencesDoc(n.Else)
+		return dmlExprReferencesDocForSchema(n.Else, targetName, targetBare, schema)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
-			if dmlExprReferencesDoc(el) {
+			if dmlExprReferencesDocForSchema(el, targetName, targetBare, schema) {
 				return true
 			}
 		}
 		return false
 	case *SubscriptExpr:
-		return dmlExprReferencesDoc(n.Target) || dmlExprReferencesDoc(n.Index)
+		return dmlExprReferencesDocForSchema(n.Target, targetName, targetBare, schema) ||
+			dmlExprReferencesDocForSchema(n.Index, targetName, targetBare, schema)
 	case *JSONPathExpr:
-		return dmlExprReferencesDoc(n.Target)
+		// JSON path operators on root aliases / _doc / doc can read _doc.
+		return true
 	case *FuncExpr:
 		if n.Star {
 			return true
@@ -4399,17 +4421,17 @@ func dmlExprReferencesDoc(e Expr) bool {
 			return true
 		}
 		for _, arg := range n.Args {
-			if dmlExprReferencesDoc(arg) {
+			if dmlExprReferencesDocForSchema(arg, targetName, targetBare, schema) {
 				return true
 			}
 		}
 		for _, o := range n.OrderBy {
-			if dmlExprReferencesDoc(o.Expr) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetName, targetBare, schema) {
 				return true
 			}
 		}
 		for _, o := range n.WithinGroup {
-			if dmlExprReferencesDoc(o.Expr) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetName, targetBare, schema) {
 				return true
 			}
 		}

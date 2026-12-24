@@ -196,7 +196,7 @@ type parser struct {
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
 	qualStar   *IdentExpr
-	// Fixed-size independent chunk slabs for leaf AST nodes (64 -> 256 -> 512).
+	// Fixed-size independent chunk slabs for leaf AST nodes (4 -> 16 -> 64 -> 256 -> 512).
 	// Chunks are never grown with append so returned node pointers remain
 	// permanently valid and ParseCache ASTs never retain dead backing arrays.
 	litChunk   []LiteralExpr
@@ -206,6 +206,10 @@ type parser struct {
 
 func nextParserSlabChunkSize(curCap int) int {
 	switch {
+	case curCap < 4:
+		return 4
+	case curCap < 16:
+		return 16
 	case curCap < 64:
 		return 64
 	case curCap < 256:

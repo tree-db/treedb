@@ -3,7 +3,9 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -594,7 +596,27 @@ func extractRLSInt64Value(doc []byte, format DocumentFormat, field string) (int6
 			return 0, false
 		}
 	}
-	val, dataType, ok := extractJSONLastKeyValue(doc, field)
+	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
+	if err != nil {
+		if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+			if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
+				num, isNum := raw.(json.Number)
+				if !isNum {
+					return 0, false
+				}
+				s := num.String()
+				if len(s) == 0 || s[0] == '+' {
+					return 0, false
+				}
+				iv, parseErr := strconv.ParseInt(s, 10, 64)
+				if parseErr != nil {
+					return 0, false
+				}
+				return iv, true
+			}
+		}
+		return 0, false
+	}
 	if !ok || dataType != jsonparser.Number || len(val) == 0 || val[0] == '+' {
 		return 0, false
 	}
@@ -958,9 +980,9 @@ func extractRLSTenantValueBSON(doc []byte, field string) (string, bool) {
 // object using last-key-wins semantics (matching encoding/json, secondary
 // index builders, and the typed column store). Any parse error, missing
 // segment, or non-object intermediate segment fails closed.
-func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.ValueType, bool) {
+func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.ValueType, bool, error) {
 	if len(doc) == 0 || field == "" {
-		return nil, jsonparser.NotExist, false
+		return nil, jsonparser.NotExist, false, nil
 	}
 	cur := doc
 	rest := field
@@ -975,7 +997,7 @@ func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.Value
 			seg = rest
 		}
 		if seg == "" {
-			return nil, jsonparser.NotExist, false
+			return nil, jsonparser.NotExist, false, nil
 		}
 		var (
 			found    bool
@@ -990,32 +1012,117 @@ func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.Value
 			}
 			return nil
 		})
-		if err != nil || !found {
-			return nil, jsonparser.NotExist, false
+		if err != nil {
+			return nil, jsonparser.NotExist, false, err
+		}
+		if !found {
+			return nil, jsonparser.NotExist, false, nil
 		}
 		if !hasMore {
-			return lastVal, lastType, true
+			return lastVal, lastType, true, nil
 		}
 		if lastType != jsonparser.Object {
-			return nil, jsonparser.NotExist, false
+			return nil, jsonparser.NotExist, false, nil
 		}
 		cur = lastVal
 	}
 }
 
+// extractJSONLastKeyValueFallback decodes doc with encoding/json (UseNumber)
+// so unpaired UTF-16 surrogates normalize to U+FFFD identically to secondary
+// index builders, RowFieldProjector, and nested ColumnStore extraction while
+// staying strictly fail-closed on malformed JSON, invalid non-surrogate
+// escapes, non-object roots, and trailing non-whitespace tokens.
+func extractJSONLastKeyValueFallback(doc []byte, field string) (any, bool) {
+	if len(doc) == 0 || field == "" {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil || root == nil {
+		return nil, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, false
+	}
+	var cur any = root
+	rest := field
+	for {
+		dot := strings.IndexByte(rest, '.')
+		var seg string
+		hasMore := dot >= 0
+		if hasMore {
+			seg = rest[:dot]
+			rest = rest[dot+1:]
+		} else {
+			seg = rest
+		}
+		if seg == "" {
+			return nil, false
+		}
+		obj, ok := cur.(map[string]any)
+		if !ok || obj == nil {
+			return nil, false
+		}
+		val, exists := obj[seg]
+		if !exists {
+			return nil, false
+		}
+		if !hasMore {
+			return val, true
+		}
+		cur = val
+	}
+}
+
 func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
-	val, dataType, ok := extractJSONLastKeyValue(doc, field)
+	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
+	if err != nil {
+		if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+			if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
+				if s, isStr := raw.(string); isStr {
+					return s, true
+				}
+			}
+		}
+		return "", false
+	}
 	if !ok || dataType != jsonparser.String {
 		return "", false
 	}
 	if bytes.IndexByte(val, '\\') >= 0 {
 		unescaped, err := jsonparser.Unescape(val, nil)
 		if err != nil {
+			if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+				if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
+					if s, isStr := raw.(string); isStr {
+						return s, true
+					}
+				}
+			}
 			return "", false
 		}
 		return string(unescaped), true
 	}
 	return string(val), true
+}
+
+// rlsTrustsSecondaryTenantIndex reports whether a secondary index on the
+// collection's tenant field is guaranteed to agree with document-level RLS:
+// strict RowSchema, column-only RetainedPayload=none, or canonical JSON
+// (last-key-wins on both index extraction and RLS). Schemaless template-v1
+// (where templateV1KindBytes indexes raw bytes into IndexValueString while RLS
+// materializes base64 JSON) and BSON (first-key-wins) remain fail-closed.
+func rlsTrustsSecondaryTenantIndex(meta CollectionMeta) bool {
+	if meta.Options.RowSchema != nil {
+		return true
+	}
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone {
+		return true
+	}
+	return normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatJSON
 }
 
 func (c *Collection) getUnchecked(documentID []byte) ([]byte, error) {
@@ -1509,37 +1616,40 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 	}
 
 	// Fast path: when using default equality/IN on TenantField (no ReadPredicate/ReadFilter)
-	// and a complete single-field string secondary index covers TenantField, use
-	// EvaluateIndexPredicate directly and union results for multi-org principals.
+	// and a complete single-field string secondary index covers TenantField on a
+	// format guaranteed to agree with document-level RLS, use EvaluateIndexPredicate
+	// directly and union results for multi-org principals.
 	if policy.ReadPredicate == nil && policy.ReadFilter == nil {
 		tenantField := policy.EffectiveTenantField()
 		tenantIDs := p.EffectiveTenantIDs()
 		meta := c.MetaView()
-		for _, idx := range meta.Indexes {
-			if idx.PartialFilter != nil || idx.Sparse || shouldDedupeIndexDocumentIDs(idx, meta.Options) || len(idx.Components) > 1 {
-				continue
-			}
-			firstField := idx.Field
-			if len(idx.Components) == 1 {
-				firstField = idx.Components[0].Field
-			}
-			if firstField == tenantField && idx.ValueType == IndexValueString && len(tenantIDs) > 0 {
-				var merged [][]byte
-				allOK := true
-				for _, tid := range tenantIDs {
-					set, err := c.evaluateIndexPredicateUnchecked(ctx, IndexedScalarPredicate{
-						IndexName: idx.Name,
-						Op:        IndexedPredicateEq,
-						Value:     tid,
-					})
-					if err != nil {
-						allOK = false
-						break
-					}
-					merged = append(merged, set.IDs...)
+		if rlsTrustsSecondaryTenantIndex(meta) {
+			for _, idx := range meta.Indexes {
+				if idx.PartialFilter != nil || idx.Sparse || shouldDedupeIndexDocumentIDs(idx, meta.Options) || len(idx.Components) > 1 {
+					continue
 				}
-				if allOK {
-					return NewSortedDocIDSet(merged), nil
+				firstField := idx.Field
+				if len(idx.Components) == 1 {
+					firstField = idx.Components[0].Field
+				}
+				if firstField == tenantField && idx.ValueType == IndexValueString && len(tenantIDs) > 0 {
+					var merged [][]byte
+					allOK := true
+					for _, tid := range tenantIDs {
+						set, err := c.evaluateIndexPredicateUnchecked(ctx, IndexedScalarPredicate{
+							IndexName: idx.Name,
+							Op:        IndexedPredicateEq,
+							Value:     tid,
+						})
+						if err != nil {
+							allOK = false
+							break
+						}
+						merged = append(merged, set.IDs...)
+					}
+					if allOK {
+						return NewSortedDocIDSet(merged), nil
+					}
 				}
 			}
 		}

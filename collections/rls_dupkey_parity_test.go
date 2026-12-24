@@ -843,3 +843,334 @@ func TestRLS_MetadataAggregates_CollisionGuards_ReverseOrderTenantAndDuplicatePa
 		t.Fatalf("duplicate tenant Path (matchCount==2) err=%v, want ErrColumnQueryPlanUnsupported", err)
 	}
 }
+
+func TestRLS_DupKeyParity_UnpairedUTF16SurrogatesAndInvalidEscapes(t *testing.T) {
+	// 1. Compound OrderedV2 indexed full-JSON collection testing unpaired
+	// UTF-16 surrogates in sibling keys and tenant values across GetContext,
+	// CheckRLSWrite, RowFieldProjector, CountDocuments, and RunCoveringIndexQuery.
+	colIdx := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_surrogate_idx",
+		Indexes: []IndexDefinition{
+			{
+				Name:      "idx_tenant",
+				Field:     "tenant_id",
+				ValueType: IndexValueString,
+			},
+			{
+				Name: "idx_tenant_amount_v2",
+				Components: []IndexComponent{
+					{Field: "tenant_id", Direction: IndexDirectionAscending},
+					{Field: "amount", Direction: IndexDirectionAscending},
+				},
+				ValueType: IndexValueBSONOrderedV2,
+			},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	})
+
+	const tenantSurrogateCanon = "t1\uFFFD"
+	cases := []struct {
+		id         string
+		doc        string
+		wantTenant string
+		amount     int64
+	}{
+		{id: "s1", doc: `{"\uD800":"x","tenant_id":"t1","amount":999}`, wantTenant: "t1", amount: 999},
+		{id: "s2", doc: `{"tenant_id":"t1\uD800","amount":999}`, wantTenant: tenantSurrogateCanon, amount: 999},
+		{id: "s3", doc: `{"\uD800":"x","tenant_id":"t2","tenant_id":"t1","amount":10}`, wantTenant: "t1", amount: 10},
+	}
+	ids := make([][]byte, len(cases))
+	docs := make([][]byte, len(cases))
+	for i, tc := range cases {
+		ids[i] = []byte(tc.id)
+		docs[i] = []byte(tc.doc)
+	}
+	if _, err := colIdx.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch(surrogate idx): %v", err)
+	}
+
+	policy := RLSPolicy{Enabled: true, TenantField: "tenant_id"}
+	colIdx.SetRLSPolicy(policy)
+
+	proj, err := colIdx.NewRowFieldProjector([]string{"tenant_id", "amount"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector: %v", err)
+	}
+	defer func() { _ = proj.Close() }()
+	out := make([]ProjectedScalar, 2)
+
+	for _, tc := range cases {
+		for _, tenant := range []string{"t1", tenantSurrogateCanon, "t2"} {
+			ctx := WithPrincipal(context.Background(), Principal{TenantID: tenant})
+			_, getErr := colIdx.GetContext(ctx, []byte(tc.id))
+			wantVisible := tc.wantTenant == tenant
+			if wantVisible && getErr != nil {
+				t.Fatalf("GetContext(%q, %s) err=%v, want visible", tenant, tc.id, getErr)
+			}
+			if !wantVisible && !errors.Is(getErr, ErrNotFound) {
+				t.Fatalf("GetContext(%q, %s) err=%v, want ErrNotFound", tenant, tc.id, getErr)
+			}
+			writeErr := colIdx.CheckRLSWrite(ctx, Principal{TenantID: tenant}, policy, []byte(tc.doc))
+			if wantVisible && writeErr != nil {
+				t.Fatalf("CheckRLSWrite(%q, %s) err=%v, want nil", tenant, tc.id, writeErr)
+			}
+			if !wantVisible && !errors.Is(writeErr, ErrRLSDenied) {
+				t.Fatalf("CheckRLSWrite(%q, %s) err=%v, want ErrRLSDenied", tenant, tc.id, writeErr)
+			}
+		}
+
+		ok, err := proj.Extract([]byte(tc.doc), out)
+		if err != nil || !ok {
+			t.Fatalf("RowFieldProjector(%s): ok=%v err=%v", tc.id, ok, err)
+		}
+		if out[0].Kind != ProjectedScalarString || string(out[0].Bytes) != tc.wantTenant {
+			t.Fatalf("RowFieldProjector(%s) tenant=%+v (%q), want %q", tc.id, out[0], string(out[0].Bytes), tc.wantTenant)
+		}
+		if out[1].Kind != ProjectedScalarInt64 || out[1].Int64 != tc.amount {
+			t.Fatalf("RowFieldProjector(%s) amount=%+v, want %d", tc.id, out[1], tc.amount)
+		}
+	}
+
+	// CountDocuments (covering) and RunCoveringIndexQuery (OrderedV2 Prefix) must match GetContext.
+	for _, exp := range []struct {
+		tenant string
+		count  int64
+	}{
+		{tenant: "t1", count: 2},
+		{tenant: tenantSurrogateCanon, count: 1},
+		{tenant: "t2", count: 0},
+	} {
+		ctx := WithPrincipal(context.Background(), Principal{TenantID: exp.tenant})
+		cntRes, err := colIdx.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("CountDocuments(%q): %v", exp.tenant, err)
+		}
+		if !cntRes.Covering || cntRes.PrimaryDocsRead != 0 || cntRes.Count != exp.count {
+			t.Fatalf("CountDocuments(%q) got=%+v, want count=%d covering=true primary_docs_read=0", exp.tenant, cntRes, exp.count)
+		}
+		covRes, err := colIdx.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+			IndexName: "idx_tenant_amount_v2",
+			Kind:      CoveringIndexQueryCount,
+			Prefix:    []any{exp.tenant},
+		})
+		if err != nil {
+			t.Fatalf("RunCoveringIndexQuery(%q): %v", exp.tenant, err)
+		}
+		if covRes.Count != exp.count || covRes.Diagnostics.PrimaryDocsRead != 0 {
+			t.Fatalf("RunCoveringIndexQuery(%q) got=%+v, want count=%d primary_docs_read=0", exp.tenant, covRes, exp.count)
+		}
+	}
+
+	// Malformed non-surrogate escapes and trailing garbage must still fail closed.
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	for _, badDoc := range []string{
+		`{"tenant_id":"t1\q","amount":999}`,
+		`{"\q":"x","tenant_id":"t1","amount":999}`,
+		`{"\uD800":"x","tenant_id":"t1","amount":999} trailing`,
+		`{"\uD800":"x","tenant_id":"t1"} {}`,
+	} {
+		if ok, err := colIdx.CheckRLSRead(ctxT1, Principal{TenantID: "t1"}, policy, []byte(badDoc)); err != nil || ok {
+			t.Fatalf("CheckRLSRead(badDoc=%s) ok=%v err=%v, want false/nil", badDoc, ok, err)
+		}
+		if err := colIdx.CheckRLSWrite(ctxT1, Principal{TenantID: "t1"}, policy, []byte(badDoc)); !errors.Is(err, ErrRLSDenied) {
+			t.Fatalf("CheckRLSWrite(badDoc=%s) err=%v, want ErrRLSDenied", badDoc, err)
+		}
+	}
+
+	// Int64 ReadFilter with unpaired UTF-16 surrogate in sibling key (strict int64 rules preserved).
+	intPolicy := RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadFilter: func(_ Principal) ([]RLSPredicate, bool) {
+			return []RLSPredicate{{Field: "org_id", Op: RLSPredicateEq, IsInt64: true, IntVal: 1}}, true
+		},
+	}
+	for _, tc := range []struct {
+		doc  string
+		want bool
+	}{
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":2,"org_id":1}`, want: true},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":1,"org_id":2}`, want: false},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":1,"org_id":1.5}`, want: false},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":1,"org_id":1e0}`, want: false},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":1,"org_id":"1"}`, want: false},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":99999999999999999999999}`, want: false},
+		{doc: `{"\uD800":"x","tenant_id":"t1","org_id":1} trailing`, want: false},
+	} {
+		got, err := colIdx.CheckRLSRead(ctxT1, Principal{TenantID: "t1"}, intPolicy, []byte(tc.doc))
+		if err != nil {
+			t.Fatalf("CheckRLSRead(int surrogate %s): %v", tc.doc, err)
+		}
+		if got != tc.want {
+			t.Fatalf("CheckRLSRead(int surrogate %s)=%v, want %v", tc.doc, got, tc.want)
+		}
+	}
+
+	// 2. Full-JSON ColumnStore with a nested column + secondary index (routes
+	// through column_physical_asset.go's encoding/json column extractor)
+	// verifying QueryColumnMetadataAggregates parity with GetContext on
+	// unpaired UTF-16 surrogates.
+	colMeta := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_surrogate_meta",
+		Indexes: []IndexDefinition{
+			{
+				Name:       "idx_tag",
+				Components: []IndexComponent{{Field: "tag", Direction: IndexDirectionAscending}},
+				ValueType:  IndexValueBSONOrderedV2,
+			},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "meta.amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colMeta.InsertBatch(
+		[][]byte{[]byte("m1"), []byte("m2")},
+		[][]byte{
+			[]byte(`{"\uD800":"x","tenant_id":"t1","tag":"a","meta":{"amount":999}}`),
+			[]byte(`{"tenant_id":"t1\uD800","tag":"b","meta":{"amount":555}}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(surrogate meta): %v", err)
+	}
+	if err := colMeta.Flush(); err != nil {
+		t.Fatalf("Flush(surrogate meta): %v", err)
+	}
+	colMeta.SetRLSPolicy(policy)
+
+	for _, exp := range []struct {
+		tenant string
+		id     string
+		sum    int64
+	}{
+		{tenant: "t1", id: "m1", sum: 999},
+		{tenant: tenantSurrogateCanon, id: "m2", sum: 555},
+	} {
+		ctx := WithPrincipal(context.Background(), Principal{TenantID: exp.tenant})
+		if _, err := colMeta.GetContext(ctx, []byte(exp.id)); err != nil {
+			t.Fatalf("surrogate meta GetContext(%q, %s) err=%v, want visible", exp.tenant, exp.id, err)
+		}
+		metaRes, err := colMeta.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggCountStar},
+			{Op: ColumnMetadataAggSum, Column: "amount"},
+		})
+		if err != nil {
+			t.Fatalf("surrogate meta QueryColumnMetadataAggregates(%q): %v", exp.tenant, err)
+		}
+		if metaRes.Values[0].Int64 != 1 || metaRes.Values[1].Int64 != exp.sum {
+			t.Fatalf("surrogate meta QueryColumnMetadataAggregates(%q) got cnt=%d sum=%d, want 1/%d", exp.tenant, metaRes.Values[0].Int64, metaRes.Values[1].Int64, exp.sum)
+		}
+	}
+}
+
+func TestRLS_BuildAllowedDocIDSet_SchemalessTemplateV1BytesDoesNotTrustRawIndex(t *testing.T) {
+	// 1. Schemaless DocumentFormatTemplateV1 (RowSchema == nil) with a
+	// complete single-field IndexValueString index on tenant_id:
+	// templateV1KindBytes("t1") is indexed as raw bytes "t1" in idx_tenant,
+	// whereas document-level RLS materializes bytes as base64 JSON "dDE=".
+	// buildRLSAllowedDocIDSet MUST NOT trust the raw IndexValueString index.
+	colTV1 := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_allowset_tv1_bytes",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	})
+	docStr, err := encodeTemplateV1ObjectMap(map[string]any{"tenant_id": "t1", "v": int64(1)})
+	if err != nil {
+		t.Fatalf("encodeTemplateV1ObjectMap(str): %v", err)
+	}
+	docBytes, err := encodeTemplateV1ObjectMap(map[string]any{"tenant_id": []byte("t1"), "v": int64(2)})
+	if err != nil {
+		t.Fatalf("encodeTemplateV1ObjectMap(bytes): %v", err)
+	}
+	if _, err := colTV1.InsertBatch(
+		[][]byte{[]byte("doc_str"), []byte("doc_bytes")},
+		[][]byte{docStr, docBytes},
+	); err != nil {
+		t.Fatalf("InsertBatch(tv1 bytes): %v", err)
+	}
+
+	// Prove the raw secondary index really does contain BOTH doc_str and doc_bytes under "t1".
+	rawIdxSet, err := colTV1.evaluateIndexPredicateUnchecked(context.Background(), IndexedScalarPredicate{
+		IndexName: "idx_tenant",
+		Op:        IndexedPredicateEq,
+		Value:     "t1",
+	})
+	if err != nil {
+		t.Fatalf("evaluateIndexPredicateUnchecked: %v", err)
+	}
+	if len(rawIdxSet.IDs) != 2 {
+		t.Fatalf("raw idx_tenant('t1') returned %d docs, want 2 (proving raw index indexes templateV1KindBytes as string)", len(rawIdxSet.IDs))
+	}
+
+	policy := RLSPolicy{Enabled: true, TenantField: "tenant_id"}
+	colTV1.SetRLSPolicy(policy)
+	pT1 := Principal{TenantID: "t1"}
+	ctxT1 := WithPrincipal(context.Background(), pT1)
+
+	// Document-level RLS admits doc_str and denies doc_bytes.
+	if _, err := colTV1.GetContext(ctxT1, []byte("doc_str")); err != nil {
+		t.Fatalf("GetContext(t1, doc_str) err=%v, want visible", err)
+	}
+	if _, err := colTV1.GetContext(ctxT1, []byte("doc_bytes")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetContext(t1, doc_bytes) err=%v, want ErrNotFound", err)
+	}
+
+	// buildRLSAllowedDocIDSet must fall back to document-level RLS and return ONLY doc_str.
+	allowed, err := colTV1.buildRLSAllowedDocIDSet(ctxT1, pT1, policy, nil)
+	if err != nil {
+		t.Fatalf("buildRLSAllowedDocIDSet(t1): %v", err)
+	}
+	if len(allowed.IDs) != 1 || string(allowed.IDs[0]) != "doc_str" {
+		t.Fatalf("buildRLSAllowedDocIDSet(t1) got %q, want [\"doc_str\"] (must not leak bytes-typed doc_bytes)", allowed.IDs)
+	}
+
+	// 2. DocumentFormatBSON must also fall back to document-level RLS
+	// (preserving BSON first-key-wins semantics).
+	colBSON := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_allowset_bson",
+		Indexes: []IndexDefinition{
+			{Name: "idx_tenant", Field: "tenant_id", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatBSON,
+		},
+	})
+	dupBSON := w2DupKeyMustBSON(t, bson.D{
+		{Key: "tenant_id", Value: "t2"},
+		{Key: "tenant_id", Value: "t1"},
+	})
+	if _, err := colBSON.Insert([]byte("b_dup"), dupBSON); err != nil {
+		t.Fatalf("Insert(bson dup): %v", err)
+	}
+	colBSON.SetRLSPolicy(policy)
+
+	pT2 := Principal{TenantID: "t2"}
+	ctxT2 := WithPrincipal(context.Background(), pT2)
+	allowedT2, err := colBSON.buildRLSAllowedDocIDSet(ctxT2, pT2, policy, nil)
+	if err != nil {
+		t.Fatalf("BSON buildRLSAllowedDocIDSet(t2): %v", err)
+	}
+	if len(allowedT2.IDs) != 1 || string(allowedT2.IDs[0]) != "b_dup" {
+		t.Fatalf("BSON buildRLSAllowedDocIDSet(t2) got %q, want [\"b_dup\"]", allowedT2.IDs)
+	}
+	allowedT1, err := colBSON.buildRLSAllowedDocIDSet(ctxT1, pT1, policy, nil)
+	if err != nil {
+		t.Fatalf("BSON buildRLSAllowedDocIDSet(t1): %v", err)
+	}
+	if len(allowedT1.IDs) != 0 {
+		t.Fatalf("BSON buildRLSAllowedDocIDSet(t1) got %q, want []", allowedT1.IDs)
+	}
+}

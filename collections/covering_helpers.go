@@ -432,10 +432,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	covFilter := filter
 	canTryCovering := !rlsEnforce
 	if rlsEnforce && rlsPolicy.ReadPredicate == nil && rlsPolicy.ReadFilter == nil {
-		rowSchemaStrict := meta.Options.RowSchema != nil
-		colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
-		isJSON := normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatJSON
-		if (rowSchemaStrict || colOnly || isJSON) && !filter.hasLogicalCombinators() {
+		if rlsTrustsSecondaryTenantIndex(meta) && !filter.hasLogicalCombinators() {
 			if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 {
 				tenantField := rlsPolicy.EffectiveTenantField()
 				covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)

@@ -761,10 +761,19 @@ func TestLeafGenerationPlan_CachesLiveStatsPerPublishedState(t *testing.T) {
 func TestLeafGenerationPlan_CachesProtectedRootsCanonically(t *testing.T) {
 	db, leafLog := openLeafGenerationGCTestDB(t)
 	writeLeafGenerationKeys(t, db, "k", 64, 'a')
+	prev1 := db.State()
+	if prev1 == nil {
+		t.Fatal("expected published state after first write")
+	}
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf: %v", err)
 	}
 	writeLeafGenerationKeyRange(t, db, "k", 0, 16, 'b')
+	prev2 := db.State()
+	if prev2 == nil {
+		t.Fatal("expected published state after second write")
+	}
+	writeLeafGenerationKeyRange(t, db, "k", 16, 32, 'c')
 	state := db.State()
 	if state == nil {
 		t.Fatal("expected published state")
@@ -772,8 +781,7 @@ func TestLeafGenerationPlan_CachesProtectedRootsCanonically(t *testing.T) {
 
 	counter := withLeafGenerationLiveScanCounter(t)
 	first := LeafGenerationPlanOptions{
-		ProtectedRootIDs:       []uint64{state.RootPageID, state.RootPageID},
-		ProtectedSystemRootIDs: []uint64{state.SystemRootPageID, state.SystemRootPageID},
+		ProtectedRootIDs: []uint64{prev2.RootPageID, prev1.RootPageID, prev2.RootPageID},
 	}
 	if _, err := db.LeafGenerationPlan(context.Background(), first); err != nil {
 		t.Fatalf("LeafGenerationPlan first: %v", err)
@@ -782,8 +790,7 @@ func TestLeafGenerationPlan_CachesProtectedRootsCanonically(t *testing.T) {
 		t.Fatalf("scan count after first protected plan=%d, want %d", got, want)
 	}
 	if _, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{
-		ProtectedRootIDs:       []uint64{state.RootPageID},
-		ProtectedSystemRootIDs: []uint64{state.SystemRootPageID},
+		ProtectedRootIDs: []uint64{prev1.RootPageID, prev2.RootPageID},
 	}); err != nil {
 		t.Fatalf("LeafGenerationPlan deduplicated roots: %v", err)
 	}
@@ -791,7 +798,7 @@ func TestLeafGenerationPlan_CachesProtectedRootsCanonically(t *testing.T) {
 		t.Fatalf("scan count after reordered protected plan=%d, want %d", got, want)
 	}
 	if _, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{
-		ProtectedRootIDs: []uint64{state.RootPageID},
+		ProtectedRootIDs: []uint64{prev1.RootPageID},
 	}); err != nil {
 		t.Fatalf("LeafGenerationPlan changed roots: %v", err)
 	}

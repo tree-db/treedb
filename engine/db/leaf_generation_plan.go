@@ -398,7 +398,11 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	plan.CurrentCommitSeq = snap.state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
 
-	hasProtectedRoots := len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0
+	extraProtectedRoots, extraProtectedSystemRoots, err := filterExtraProtectedRootsForSnapshot(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+	if err != nil {
+		return plan, err
+	}
+	hasProtectedRoots := len(extraProtectedRoots) > 0 || len(extraProtectedSystemRoots) > 0
 	var (
 		liveScan     leafGenerationLiveScanStats
 		ledgerHit    bool
@@ -415,7 +419,7 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		}
 	}
 	if !ledgerHit {
-		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, opts.scanPageBudget)
+		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, extraProtectedRoots, extraProtectedSystemRoots, opts.scanPageBudget)
 		if err != nil {
 			return plan, err
 		}
@@ -1407,6 +1411,61 @@ func (db *DB) leafGenerationLiveStatsForSnapshotWithOptions(ctx context.Context,
 		db.storeCachedLeafGenerationLiveStats(cacheKey, stats)
 	}
 	return stats, nil
+}
+
+// filterExtraProtectedRootsForSnapshot strips protected root IDs already
+// covered by snap's maintenance roots (snap.state.RootPageID,
+// snap.state.SystemRootPageID, and any collection roots reachable from
+// snap.state.SystemRootPageID). CachingDB's publishedLeafGenerationProtectionIDs
+// always includes the currently published roots; in steady state they match
+// snap.state and add no reachability beyond what the incremental ledgers track.
+func filterExtraProtectedRootsForSnapshot(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (extraRoots, extraSystemRoots []uint64, err error) {
+	if snap == nil || snap.state == nil {
+		return protectedRootIDs, protectedSystemRootIDs, nil
+	}
+	userRootID := snap.state.RootPageID
+	sysRootID := snap.state.SystemRootPageID
+	for _, id := range protectedRootIDs {
+		if id == 0 || id == userRootID || id == sysRootID {
+			continue
+		}
+		extraRoots = append(extraRoots, id)
+	}
+	for _, id := range protectedSystemRootIDs {
+		if id == 0 || id == sysRootID {
+			continue
+		}
+		extraSystemRoots = append(extraSystemRoots, id)
+	}
+	if len(extraRoots) == 0 {
+		return nil, extraSystemRoots, nil
+	}
+	if snap.idx != nil && snap.idx.pager != nil {
+		mroots, merr := maintenanceRootsForSnapshotWithContext(ctx, snap)
+		if merr != nil {
+			return extraRoots, extraSystemRoots, merr
+		}
+		if len(mroots) > 0 {
+			covered := make(map[uint64]struct{}, len(mroots))
+			for _, mr := range mroots {
+				if mr.rootID != 0 {
+					covered[mr.rootID] = struct{}{}
+				}
+			}
+			filtered := extraRoots[:0]
+			for _, id := range extraRoots {
+				if _, ok := covered[id]; !ok {
+					filtered = append(filtered, id)
+				}
+			}
+			if len(filtered) == 0 {
+				extraRoots = nil
+			} else {
+				extraRoots = filtered
+			}
+		}
+	}
+	return extraRoots, extraSystemRoots, nil
 }
 
 // leafGenerationProtectedRootsHash makes cache identity independent of caller

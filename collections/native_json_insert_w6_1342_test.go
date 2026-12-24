@@ -627,8 +627,9 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 	}
 
 	t.Run("BatchedWithFallbackAdmitFailureUnwindsCleanly", func(t *testing.T) {
-		// 20 collections forces NewOwnedMapBuilder fallback for names/collections
-		// while batch AcquireExternal already succeeded.
+		// 20 collections requires NewOwnedMapBuilder for names/collections, so
+		// multi-primary skips the batch reservation up front and unwinds cleanly
+		// across every unbatched AdmitNativeBytes site.
 		metas := make([]CollectionMeta, 20)
 		for i := 0; i < 20; i++ {
 			metas[i] = CollectionMeta{
@@ -660,7 +661,7 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			{collection: c1, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: doc, Flags: node.FlagInline}}},
 		}
 
-		// Measure fallback AdmitNativeBytes count, then fail each one.
+		// Measure unbatched AdmitNativeBytes count (0 batch AcquireExternal), then fail each one.
 		measure := &w6c5CountingFailValueAllocator{NativeSemanticAllocator: base.allocator, resizeAlloc: resizeAlloc}
 		before := budget.Stats()
 		cleanNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measure), changes, nil, false)
@@ -670,10 +671,10 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 		if err := finishPrivateNative(cleanNext.Release()); err != nil {
 			t.Fatal(err)
 		}
-		w6c5AssertBudgetEqual(t, "20col batched clean", before, budget.Stats())
+		w6c5AssertBudgetEqual(t, "20col unbatched clean", before, budget.Stats())
 		fallbackCalls := measure.admitCalls.Load()
-		if measure.externCalls.Load() != 1 || fallbackCalls < 2 {
-			t.Fatalf("expected 1 externCall and >=2 fallback admitCalls, got extern=%d admit=%d", measure.externCalls.Load(), fallbackCalls)
+		if measure.externCalls.Load() != 0 || fallbackCalls < 6 {
+			t.Fatalf("expected 0 externCalls and >=6 unbatched admitCalls for 20-col builder path, got extern=%d admit=%d", measure.externCalls.Load(), fallbackCalls)
 		}
 		for failAt := int64(1); failAt <= fallbackCalls; failAt++ {
 			fa := &w6c5CountingFailValueAllocator{
@@ -913,6 +914,108 @@ func TestW6C5PrepareNativeMultiPrimaryDeferredBatchDoesNotStarveRootPrepare(t *t
 			failRoot2.externCalls.Load(), failRoot2.admitCalls.Load())
 	}
 	w6c5AssertBudgetEqual(t, "root #2 failure unwind", before, budget.Stats())
+}
+
+func TestW6C5PrepareNativeMultiPrimaryEmptyPendingSkipsBatchUnderTightBudget(t *testing.T) {
+	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "e0", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "e1", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "e2", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	for _, c := range cols {
+		if _, err := c.Insert([]byte("k0"), initDoc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("e0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	if base.collections.Len() != 3 || base.pending.Len() != 0 {
+		t.Fatalf("expected 3 collections and empty pending post-checkpoint, got collections=%d pending=%d",
+			base.collections.Len(), base.pending.Len())
+	}
+	resizeAlloc := base.allocator.(nativeResizableExternalAllocator)
+	c0, _ := base.names.Get("e0")
+	c1, _ := base.names.Get("e1")
+	updDoc := w6c5MarshalDoc(t, "v", 88)
+	changes := []nativeJSONPrimaryChange{
+		{collection: c0, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: c1, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}
+
+	// Measure exact unbatched peak budget when updating 2 of 3 collections with
+	// an empty pending directory (where the first pending insertion requires a builder).
+	measure := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+	}
+	before := budget.Stats()
+	nMeasure, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measure), changes, nil, false)
+	if err != nil {
+		t.Fatalf("measure 2-of-3 empty pending failed: %v", err)
+	}
+	unbatchedPeak := max(measure.peakTotalBytes.Load(), budget.Stats().TotalBytes)
+	if err := finishPrivateNative(nMeasure.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "measure 2-of-3 empty pending", before, budget.Stats())
+
+	// Under a tight ceiling just above unbatched peak, an upfront batch reserve
+	// (~7 KiB) would have fit alone yet pushed the subsequent empty-pending
+	// builder (~16.8 KiB) over the ceiling. Skipping batch admission up front
+	// lets preparation succeed cleanly with zero COW leak.
+	ceil := unbatchedPeak + 512
+	tight := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+		maxTotalBytes:           ceil,
+	}
+	before = budget.Stats()
+	next, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, tight), changes, nil, false)
+	if err != nil {
+		if next != nil {
+			_ = finishPrivateNative(next.Release())
+		}
+		t.Fatalf("2-of-3 empty-pending tight-budget prepare failed: %v", err)
+	}
+	if tight.externCalls.Load() != 0 {
+		t.Fatalf("externCalls=%d want 0 (empty pending requires builder, so batch reservation must be skipped)", tight.externCalls.Load())
+	}
+	if tight.writerCalls.Load() != 2 || tight.admitCalls.Load() == 0 {
+		t.Fatalf("expected 2 writers and unbatched admit calls, got writers=%d admits=%d",
+			tight.writerCalls.Load(), tight.admitCalls.Load())
+	}
+	if next.collections.Len() != 3 || next.pending.Len() != 2 || next.pending == next.collections {
+		t.Fatalf("unexpected 2-of-3 result: collections=%d pending=%d shared=%t",
+			next.collections.Len(), next.pending.Len(), next.pending == next.collections)
+	}
+	for _, name := range []string{"e0", "e1"} {
+		gotCol, ok := next.names.Get(name)
+		if !ok {
+			t.Fatalf("missing %s", name)
+		}
+		dom, ok := gotCol.domains.Get("primary")
+		if !ok || dom == nil {
+			t.Fatalf("missing primary domain on %s", name)
+		}
+		row, ok := dom.pending.Get([]byte("k0"))
+		if !ok || string(row.Value) != string(updDoc) {
+			t.Fatalf("unexpected doc on %s", name)
+		}
+	}
+	if err := finishPrivateNative(next.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "2-of-3 empty-pending tight ceiling", before, budget.Stats())
 }
 
 func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {

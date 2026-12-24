@@ -518,6 +518,15 @@ func (b *nativeMultiPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*native
 	return s, true
 }
 
+func (b *nativeMultiPrimaryBatchLease) flushShrink() {
+	b.mu.Lock()
+	if b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
+	}
+	b.mu.Unlock()
+}
+
 func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
 	b.mu.Lock()
 	unused := b.structRemaining + b.mapRemaining
@@ -800,6 +809,42 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		roots[i] = root
 	}
 
+	// Only take the single batched COW reservation when every map update in
+	// this batch is guaranteed to stay on cowbtree.OwnedMap.SetSingle's
+	// single-leaf copy path (non-empty and <= nativeMultiPrimarySetSingleMax,
+	// so total items including newly inserted keys stay well below leaf max 63).
+	// When any map is empty or large enough to require an OwnedMapBuilder,
+	// skip the batch reservation and use unbatched per-allocation admission
+	// directly on the already-prepared primary roots.
+	canBatch := true
+	nLen := base.names.Len()
+	cLen := base.collections.Len()
+	pLen := 0
+	if nLen == 0 || nLen > nativeMultiPrimarySetSingleMax || cLen == 0 || cLen > nativeMultiPrimarySetSingleMax {
+		canBatch = false
+	}
+	if canBatch && !sharePending {
+		pLen = base.pending.Len()
+		if pLen == 0 || pLen > nativeMultiPrimarySetSingleMax {
+			canBatch = false
+		}
+	}
+	for i := 0; i < count && canBatch; i++ {
+		c := changes[i].collection
+		dLen := c.domains.Len()
+		if dLen == 0 || dLen > nativeMultiPrimarySetSingleMax {
+			canBatch = false
+			break
+		}
+		if !shareDomains[i] {
+			cpLen := c.pending.Len()
+			if cpLen == 0 || cpLen > nativeMultiPrimarySetSingleMax {
+				canBatch = false
+				break
+			}
+		}
+	}
+
 	var (
 		batch     *nativeMultiPrimaryBatchLease
 		domCharge uint64
@@ -807,7 +852,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		next      *nativeEngineVersion
 		err       error
 	)
-	if resizeAlloc, ok := allocator.(nativeResizableExternalAllocator); ok {
+	if resizeAlloc, ok := allocator.(nativeResizableExternalAllocator); ok && canBatch {
 		batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
 		holderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryVersionHolder{})))
 		domCharge = nativeDomainStateCharge("primary")
@@ -834,45 +879,34 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 		for i := 0; i < count; i++ {
 			c := changes[i].collection
-			if dLen := c.domains.Len(); dLen > 0 && dLen <= nativeMultiPrimarySetSingleMax {
-				newLen := dLen
-				if oldDomains[i] == nil {
-					newLen++
-				}
-				if !addMap(nativeOwnedMapSingleLeafChargeBound(newLen)) {
-					return nil, memtable.ErrCOWCapacity
-				}
+			newLen := c.domains.Len()
+			if oldDomains[i] == nil {
+				newLen++
+			}
+			if !addMap(nativeOwnedMapSingleLeafChargeBound(newLen)) {
+				return nil, memtable.ErrCOWCapacity
 			}
 			if !shareDomains[i] {
-				if pLen := c.pending.Len(); pLen > 0 && pLen <= nativeMultiPrimarySetSingleMax {
-					if !addMap(nativeOwnedMapSingleLeafChargeBound(pLen + 1)) {
-						return nil, memtable.ErrCOWCapacity
-					}
+				if !addMap(nativeOwnedMapSingleLeafChargeBound(c.pending.Len() + 1)) {
+					return nil, memtable.ErrCOWCapacity
 				}
 			}
 		}
-		if nLen := base.names.Len(); nLen > 0 && nLen <= nativeMultiPrimarySetSingleMax {
-			if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(nLen+1)) {
-				return nil, memtable.ErrCOWCapacity
-			}
+		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(nLen)) {
+			return nil, memtable.ErrCOWCapacity
 		}
-		if cLen := base.collections.Len(); cLen > 0 && cLen <= nativeMultiPrimarySetSingleMax {
-			if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(cLen+1)) {
-				return nil, memtable.ErrCOWCapacity
-			}
+		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(cLen)) {
+			return nil, memtable.ErrCOWCapacity
 		}
 		if !sharePending {
-			pLen := base.pending.Len()
-			if pLen > 0 && pLen <= nativeMultiPrimarySetSingleMax {
-				if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(pLen+count)) {
-					return nil, memtable.ErrCOWCapacity
+			newPendingKeys := 0
+			for i := 0; i < count; i++ {
+				if _, exists := base.pending.Get(incs[i]); !exists {
+					newPendingKeys++
 				}
-			} else if pLen == 0 && count > 1 {
-				// First step creates the single-leaf root via builder fallback;
-				// remaining count-1 steps use single-leaf SetSingle.
-				if !addMap(uint64(count-1) * nativeOwnedMapSingleLeafChargeBound(count)) {
-					return nil, memtable.ErrCOWCapacity
-				}
+			}
+			if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(pLen+newPendingKeys)) {
+				return nil, memtable.ErrCOWCapacity
 			}
 		}
 		if mapReserve > ^uint64(0)-batchCharge-structTotal {
@@ -935,6 +969,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			if s, ok := batch.tryAssignMapSlice(need); ok {
 				return s, nil
 			}
+			batch.flushShrink()
 		}
 		return allocator.AdmitNativeBytes(n)
 	}

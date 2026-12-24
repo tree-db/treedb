@@ -78,18 +78,12 @@ type compactStorageAuditInput struct {
 	key                         compactStorageAuditKey
 }
 
-func (in *compactStorageAuditInput) resolveExtraProtectedRoots(ctx context.Context) error {
+func (in *compactStorageAuditInput) resolveExtraProtectedRoots() {
 	if in == nil || in.extraProtectedResolved {
-		return nil
+		return
 	}
-	extraRoots, extraSysRoots, err := filterExtraProtectedRootsForSnapshot(ctx, in.snap, in.protectedRootIDs, in.protectedSystemRootIDs)
-	if err != nil {
-		return err
-	}
-	in.extraProtectedRootIDs = extraRoots
-	in.extraProtectedSystemRootIDs = extraSysRoots
+	in.extraProtectedRootIDs, in.extraProtectedSystemRootIDs = filterExtraProtectedRootsForSnapshot(in.snap, in.protectedRootIDs, in.protectedSystemRootIDs)
 	in.extraProtectedResolved = true
-	return nil
 }
 
 func (in *compactStorageAuditInput) close() {
@@ -549,9 +543,7 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 	if in == nil {
 		return compactStorageAuditRaw{}, fmt.Errorf("compact storage audit: missing input")
 	}
-	if err := in.resolveExtraProtectedRoots(ctx); err != nil {
-		return compactStorageAuditRaw{}, err
-	}
+	in.resolveExtraProtectedRoots()
 	scanOpts := maintenanceReachabilityScanOptions{
 		Collectors:              maintenanceReachabilityLeafGenerationTotals,
 		ProtectedRootIDs:        in.extraProtectedRootIDs,
@@ -684,13 +676,11 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 	return in, raw, stats, err
 }
 
-func (db *DB) lookupCompactStorageAuditFromLedgers(ctx context.Context, in *compactStorageAuditInput) (compactStorageAuditCachedRaw, bool) {
+func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput) (compactStorageAuditCachedRaw, bool) {
 	if db == nil || !db.indexOuterLeavesInValueLog || in == nil || in.snap == nil || in.snap.state == nil || in.protectedBasisDrifted {
 		return compactStorageAuditCachedRaw{}, false
 	}
-	if err := in.resolveExtraProtectedRoots(ctx); err != nil {
-		return compactStorageAuditCachedRaw{}, false
-	}
+	in.resolveExtraProtectedRoots()
 	if len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 {
 		return compactStorageAuditCachedRaw{}, false
 	}
@@ -726,11 +716,23 @@ func (db *DB) lookupCompactStorageAuditFromLedgers(ctx context.Context, in *comp
 	if !vlogOK {
 		return compactStorageAuditCachedRaw{}, false
 	}
+	var (
+		segmentsByRoot           map[uint64]map[uint32]struct{}
+		rootUsesAllOuterLeafRefs map[uint64]bool
+	)
+	if cacheKey, ok := rewritePlanLiveBytesKeyForState(in.snap.state); ok {
+		if cachedSegs, cachedLeaf, ok := db.loadCachedValueLogRewriteRootHints(cacheKey); ok {
+			segmentsByRoot = cachedSegs
+			rootUsesAllOuterLeafRefs = cachedLeaf
+		}
+	}
 	return compactStorageAuditCachedRaw{
-		valueLogReferencedSegments:     refs,
-		valueLogLiveBytesBySegment:     liveBytes,
-		valueLogLiveCopyBytesBySegment: liveCopyBytes,
-		leafGenerationLive:             leafLive,
+		valueLogReferencedSegments:       refs,
+		valueLogReferencedSegmentsByRoot: segmentsByRoot,
+		rootUsesAllOuterLeafRefs:         rootUsesAllOuterLeafRefs,
+		valueLogLiveBytesBySegment:       liveBytes,
+		valueLogLiveCopyBytesBySegment:   liveCopyBytes,
+		leafGenerationLive:               leafLive,
 	}, true
 }
 
@@ -769,11 +771,6 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		if vlogSeedScan != nil && in.snap != nil && in.snap.state != nil && in.snap.idx != nil {
 			vlogSeedScan.pinBasis(in.snap.idx.id, in.snap.state.CommitSeq)
 		}
-		if filterErr := in.resolveExtraProtectedRoots(ctx); filterErr != nil {
-			releaseSeedScan()
-			in.close()
-			return nil, compactStorageAuditRaw{}, aggregate, false, filterErr
-		}
 		var (
 			raw       compactStorageAuditRaw
 			didScan   bool
@@ -783,12 +780,13 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = session.raw
 			aggregate.StructuralReuseHits++
-		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(ctx, in); ok {
+		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(in); ok {
 			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = cached
 			ledgerHit = true
 			aggregate.StructuralReuseHits++
 		} else {
+			in.resolveExtraProtectedRoots()
 			raw, err = db.scanCompactStorageAudit(ctx, in)
 			if err != nil {
 				releaseSeedScan()

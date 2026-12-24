@@ -174,7 +174,7 @@ func TestCompactStorageAudit_CurrentSnapshotProtectedRootsUseAndSeedLedgers(t *t
 	defer unregAudit()
 
 	ctx := context.Background()
-	in1, _, _, err := db.compactStorageSharedAudit(ctx, csOpts, nil)
+	in1, raw1, _, err := db.compactStorageSharedAudit(ctx, csOpts, nil)
 	if err != nil {
 		t.Fatalf("cold compactStorageSharedAudit: %v", err)
 	}
@@ -182,14 +182,31 @@ func TestCompactStorageAudit_CurrentSnapshotProtectedRootsUseAndSeedLedgers(t *t
 	if got := auditScans.Load(); got != 1 {
 		t.Fatalf("cold audit scans=%d want 1", got)
 	}
+	if len(raw1.valueLogReferencedSegmentsByRoot) == 0 || len(raw1.rootUsesAllOuterLeafRefs) == 0 {
+		t.Fatalf("expected cold audit to populate rewrite root hints: segs=%v leaf=%v",
+			raw1.valueLogReferencedSegmentsByRoot, raw1.rootUsesAllOuterLeafRefs)
+	}
 
 	auditScans.Store(0)
-	in2, _, _, err := db.compactStorageSharedAudit(ctx, csOpts, nil)
+	in2, raw2, _, err := db.compactStorageSharedAudit(ctx, csOpts, nil)
 	if err != nil {
 		t.Fatalf("warm compactStorageSharedAudit: %v", err)
 	}
 	in2.close()
 	if got := auditScans.Load(); got != 0 {
 		t.Fatalf("warm audit with current protected roots scans=%d want 0 (ledger miss)", got)
+	}
+	if len(raw2.valueLogReferencedSegmentsByRoot) == 0 || len(raw2.rootUsesAllOuterLeafRefs) == 0 {
+		t.Fatalf("expected warm ledger-hit audit to preserve rewrite root hints: segs=%v leaf=%v",
+			raw2.valueLogReferencedSegmentsByRoot, raw2.rootUsesAllOuterLeafRefs)
+	}
+	cacheKey, ok := rewritePlanLiveBytesKeyForState(curState)
+	if !ok {
+		t.Fatal("expected cacheable rewritePlanLiveBytesKeyForState")
+	}
+	cachedSegs, cachedLeaf, ok := db.loadCachedValueLogRewriteRootHints(cacheKey)
+	if !ok || len(cachedSegs) == 0 || len(cachedLeaf) == 0 {
+		t.Fatalf("expected warm ledger-hit audit to preserve cached rewrite root hints: ok=%v segs=%v leaf=%v",
+			ok, cachedSegs, cachedLeaf)
 	}
 }

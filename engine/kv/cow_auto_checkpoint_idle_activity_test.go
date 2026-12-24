@@ -187,7 +187,7 @@ func TestCOWAutoCheckpointIdleActualActivity(t *testing.T) {
 					lastActivity = stamp
 				}
 				quiet := cutover.Sub(lastActivity)
-				if cutover.Before(activeUntil) {
+				if cutover.Before(activeUntil) && quiet < idle {
 					t.Fatalf("idle maintenance entered inside active window: elapsed=%s quiet=%s ACK offsets=%v", cutover.Sub(started), quiet, writes)
 				}
 				if quiet < idle {

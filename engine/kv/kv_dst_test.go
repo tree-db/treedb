@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/prince776/go-dst-kit/fault"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/stableio"
 )
 
 const kvDSTDir = "kv-ext-recovery"
@@ -486,7 +488,9 @@ func TestExternalRecovery_DST_NilWorldCompatibility(t *testing.T) {
 	}
 	marker := filepath.Join(dir, externalRecoveryMarker)
 	if err := externalAtomicFileW(nil, marker, []byte(`{"Version":2,"Identity":"ok"}`)); err != nil {
-		t.Fatalf("externalAtomicFileW(nil) = %v", err)
+		if runtime.GOOS != "windows" || !errors.Is(err, stableio.ErrFilePersistenceUnsupported) {
+			t.Fatalf("externalAtomicFileW(nil) = %v", err)
+		}
 	}
 	got, err := readExternalBoundedW(nil, marker, 1024)
 	if err != nil || string(got) != `{"Version":2,"Identity":"ok"}` {

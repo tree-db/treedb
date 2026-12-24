@@ -16,6 +16,13 @@ func resolveOpenDirW(w *dstWorld, dir string) (string, error) {
 		return "", errors.New("treedb: db dir required")
 	}
 	clean := filepath.Clean(dir)
+	if dirInfo, err := statWithWorld(w, clean); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	} else if !dirInfo.IsDir() {
+		return "", fmt.Errorf("treedb: db dir is not a directory: %s", clean)
+	}
 	target := filepath.Join(clean, "index.db")
 	info, err := statWithWorld(w, target)
 	if err != nil {

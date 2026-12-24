@@ -5288,6 +5288,23 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 	return nil
 }
 
+func lookupIndexedFSSTValueAtCode(name string, blockBytes []byte, entries, targetIdx int) (string, error) {
+	if targetIdx < 0 || targetIdx >= entries {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s code %d outside cardinality %d", name, targetIdx, entries)
+	}
+	tmpOut := DecodedDictionaries{
+		ValuesByCode: make(map[string][]string, 1),
+	}
+	if err := DecodeIndexedFSSTDictionaryColumnBlock(name, blockBytes, entries, DictionaryDecodeMode{ValuesByCode: true}, &tmpOut); err != nil {
+		return "", err
+	}
+	vals := tmpOut.ValuesByCode[name]
+	if targetIdx >= len(vals) {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s code %d outside decoded values %d", name, targetIdx, len(vals))
+	}
+	return vals[targetIdx], nil
+}
+
 func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
 	if err != nil {
@@ -5303,7 +5320,7 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
 			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
 		}
-		if col.flags&(dictionaryIndexedFlagDense|dictionaryIndexedFlagFrontCoded) != 0 {
+		if col.flags&(dictionaryIndexedFlagDense|dictionaryIndexedFlagFrontCoded|dictionaryIndexedFlagFSST) != 0 {
 			if targetCode < 0 || uint64(targetCode) >= uint64(col.entryCount) {
 				return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", col.name, targetCode, col.entryCount)
 			}
@@ -5312,6 +5329,17 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		scratch = nextScratch
 		if err != nil {
 			return nil, err
+		}
+		if col.flags == dictionaryIndexedFlagFSST {
+			val, err := lookupIndexedFSSTValueAtCode(col.name, blockBytes, col.entryCount, int(targetCode))
+			if err != nil {
+				return nil, err
+			}
+			out[col.name] = val
+			if len(out) == len(codes) {
+				return out, nil
+			}
+			continue
 		}
 		if col.flags == dictionaryIndexedFlagFrontCoded {
 			val, err := lookupIndexedFrontCodedValueAtCode(col.name, blockBytes, col.entryCount, int(targetCode))

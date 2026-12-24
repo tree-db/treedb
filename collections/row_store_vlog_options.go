@@ -139,8 +139,10 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.AllowOuterLeafZSTD = false
 		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		next.ValueLog.BlockCodec = backenddb.ValueLogBlockLZ4
+		next.ValueLog.AutoPolicy = 0
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
+		next.ValueLogIntent.CallerPolicy = false
 		next.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
@@ -153,8 +155,10 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.AllowOuterLeafZSTD = true
 		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.AutoPolicy = 0
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
+		next.ValueLogIntent.CallerPolicy = false
 		next.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
@@ -167,8 +171,10 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.AllowOuterLeafZSTD = true
 		next.ValueLog.Compression = backenddb.ValueLogCompressionDict
 		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.AutoPolicy = 0
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
+		next.ValueLogIntent.CallerPolicy = false
 		next.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
@@ -182,6 +188,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.AutoPolicy = backenddb.ValueLogAutoSize
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
+		next.ValueLogIntent.CallerPolicy = true
 		if targetBlockBytes > 0 {
 			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
@@ -194,6 +201,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.AutoPolicy = backenddb.ValueLogAutoSize
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
+		next.ValueLogIntent.CallerPolicy = true
 		if targetBlockBytes > 0 {
 			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}

@@ -172,6 +172,9 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		if opts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
 			t.Fatalf("expected block/zstd, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
 		}
+		if opts.ValueLog.AutoPolicy != backenddb.ValueLogAutoSize || !opts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("expected AutoPolicy=AutoSize CallerPolicy=true, got policy=%v callerPolicy=%v", opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
+		}
 		if opts.ValueLog.BlockTargetCompressedBytes != 64<<10 {
 			t.Fatalf("BlockTargetCompressedBytes=%d want %d", opts.ValueLog.BlockTargetCompressedBytes, 64<<10)
 		}
@@ -187,6 +190,9 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		}
 		if opts.ValueLog.Compression != backenddb.ValueLogCompressionDict || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
 			t.Fatalf("expected dict/zstd, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+		}
+		if opts.ValueLog.AutoPolicy != backenddb.ValueLogAutoSize || !opts.ValueLogIntent.CallerPolicy {
+			t.Fatalf("expected AutoPolicy=AutoSize CallerPolicy=true, got policy=%v callerPolicy=%v", opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
 		}
 		if opts.ValueLog.BlockTargetCompressedBytes != 32<<10 {
 			t.Fatalf("BlockTargetCompressedBytes=%d want %d", opts.ValueLog.BlockTargetCompressedBytes, 32<<10)
@@ -215,6 +221,10 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 			if opts.ValueLog.ForcePointers || opts.ValueLog.PointerThreshold != 0 {
 				t.Fatalf("after switch to %q: ForcePointers=%v PointerThreshold=%d want (false, 0)",
 					targetMode, opts.ValueLog.ForcePointers, opts.ValueLog.PointerThreshold)
+			}
+			if opts.ValueLog.AutoPolicy != 0 || opts.ValueLogIntent.CallerPolicy {
+				t.Fatalf("after switch to %q: AutoPolicy=%v CallerPolicy=%v want (0, false)",
+					targetMode, opts.ValueLog.AutoPolicy, opts.ValueLogIntent.CallerPolicy)
 			}
 		}
 	})

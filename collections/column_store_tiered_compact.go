@@ -1675,7 +1675,43 @@ func isBackgroundCompactionBenignCancelErr(err error) bool {
 }
 
 func isBackgroundCompactionRetryablePreApplyErr(err error) bool {
-	return errors.Is(err, ErrConcurrentMutation) && errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed)
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrConcurrentMutation) &&
+		errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed) &&
+		isBackgroundCompactionRetryablePreApplyTree(err)
+}
+
+func isBackgroundCompactionRetryablePreApplyTree(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBackgroundCompactionRetryablePreApplyTree(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBackgroundCompactionRetryablePreApplyTree(wrapped)
+	}
+	return errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
+		errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed)
 }
 
 func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {

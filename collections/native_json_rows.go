@@ -608,118 +608,10 @@ func nativeBSONValidationFitsWithoutParse(g *nativeJSONTxnBinding, docLen int) b
 	return upper <= g.validationCharge
 }
 
-// nativeScalarBatchDemand tracks exact remaining scalar index state demand
-// measured up front for a batch when COW headroom is below the speculative
-// margin so low-headroom refills pack exact demand without reserving unused
-// slots for sparse/missing index fields.
-type nativeScalarBatchDemand struct {
-	known          bool
-	remBytes       int
-	remStates      int
-	remValueRefs   int
-	sepBufCharge   uint64
-	sepBufOver     bool
-	sepStateCharge uint64
-	sepStateOver   bool
-	sepRefCharge   uint64
-	sepRefOver     bool
-}
-
-func (t *NativeJSONTxn) measureBatchScalarDemand(g *nativeJSONTxnBinding, normalized [][]byte, order []int, runtimes []indexRuntime, opts collectionOptions) nativeScalarBatchDemand {
-	if len(normalized) <= 1 || len(runtimes) == 0 || opts.allowArrayValuesInIndex || opts.typedProjection != nil {
-		return nativeScalarBatchDemand{}
-	}
-	for _, runtime := range runtimes {
-		if runtime.def.multiKey {
-			return nativeScalarBatchDemand{}
-		}
-	}
-	const (
-		stateSize = uint64(unsafe.Sizeof([][]byte{}))
-		valueSize = uint64(unsafe.Sizeof([]byte{}))
-	)
-	limit := int(^uint(0) >> 1)
-	var d nativeScalarBatchDemand
-	d.known = true
-	for i := range normalized {
-		doc := normalized[orderedItemIndex(order, i)]
-		if err := t.prepareValidation(g, doc); err != nil {
-			return nativeScalarBatchDemand{}
-		}
-		state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, opts, &g.validation)
-		var rowBytes, rowValues int
-		validScalar := err == nil
-		if validScalar && len(state) > 0 {
-			for _, values := range state {
-				if len(values) > 1 {
-					validScalar = false
-					break
-				}
-				if len(values) == 0 {
-					continue
-				}
-				if len(values[0]) > limit-rowBytes {
-					validScalar = false
-					break
-				}
-				rowBytes += len(values[0])
-				rowValues++
-			}
-		}
-		clear(g.validation.states)
-		clear(g.validation.valueRefs)
-		g.validation.buf = g.validation.buf[:0]
-		g.validation.scratch = g.validation.scratch[:0]
-		g.validation.states = g.validation.states[:0]
-		g.validation.valueRefs = g.validation.valueRefs[:0]
-		if !validScalar {
-			return nativeScalarBatchDemand{}
-		}
-		if len(state) == 0 {
-			continue
-		}
-		if rowBytes > limit-d.remBytes || len(state) > limit-d.remStates || rowValues > limit-d.remValueRefs {
-			return nativeScalarBatchDemand{}
-		}
-		d.remBytes += rowBytes
-		d.remStates += len(state)
-		d.remValueRefs += rowValues
-		if rowBytes > 0 && !d.sepBufOver {
-			c := memtable.COWAllocationCharge(uint64(rowBytes))
-			if c > ^uint64(0)-d.sepBufCharge {
-				d.sepBufOver = true
-			} else {
-				d.sepBufCharge += c
-			}
-		}
-		if !d.sepStateOver {
-			c := memtable.COWAllocationCharge(uint64(len(state)) * stateSize)
-			if c > ^uint64(0)-d.sepStateCharge {
-				d.sepStateOver = true
-			} else {
-				d.sepStateCharge += c
-			}
-		}
-		if rowValues > 0 && !d.sepRefOver {
-			c := memtable.COWAllocationCharge(uint64(rowValues) * valueSize)
-			if c > ^uint64(0)-d.sepRefCharge {
-				d.sepRefOver = true
-			} else {
-				d.sepRefCharge += c
-			}
-		}
-	}
-	return d
-}
-
 // A binding keeps the active chunk of each backing. Staged rows keep their
 // slices into older chunks, so refill never copies or refunds those chunks.
 // The stage lease outlives all of these aliases.
 func (t *NativeJSONTxn) retainNativeJSONScalarState(g *nativeJSONTxnBinding, state orderedDocumentIndexState, rowsRemaining int) (orderedDocumentIndexState, error) {
-	return t.retainNativeJSONScalarStateWithDemand(g, state, rowsRemaining, nil)
-}
-
-func (t *NativeJSONTxn) retainNativeJSONScalarStateWithDemand(g *nativeJSONTxnBinding, state orderedDocumentIndexState, rowsRemaining int, demand *nativeScalarBatchDemand) (orderedDocumentIndexState, error) {
 	if len(state) == 0 {
 		return nil, nil
 	}
@@ -748,7 +640,7 @@ func (t *NativeJSONTxn) retainNativeJSONScalarStateWithDemand(g *nativeJSONTxnBi
 	if bytesCount > cap(arena.buf)-len(arena.buf) ||
 		len(state) > cap(arena.states)-len(arena.states) ||
 		valueCount > cap(arena.valueRefs)-len(arena.valueRefs) {
-		if err := t.refillNativeJSONScalarArena(g, bytesCount, len(state), valueCount, rowsRemaining, demand); err != nil {
+		if err := t.refillNativeJSONScalarArena(g, bytesCount, len(state), valueCount, rowsRemaining); err != nil {
 			return nil, err
 		}
 	}
@@ -761,106 +653,38 @@ func (t *NativeJSONTxn) retainNativeJSONScalarStateWithDemand(g *nativeJSONTxnBi
 		arena.buf = append(arena.buf, values[0]...)
 		owned[i] = arena.appendSingleValueRef(arena.buf[start:len(arena.buf):len(arena.buf)])
 	}
-	if demand != nil && demand.known {
-		const (
-			stateSize = uint64(unsafe.Sizeof([][]byte{}))
-			valueSize = uint64(unsafe.Sizeof([]byte{}))
-		)
-		demand.remBytes -= bytesCount
-		demand.remStates -= len(state)
-		demand.remValueRefs -= valueCount
-		if bytesCount > 0 && !demand.sepBufOver {
-			c := memtable.COWAllocationCharge(uint64(bytesCount))
-			if c <= demand.sepBufCharge {
-				demand.sepBufCharge -= c
-			}
-		}
-		if !demand.sepStateOver {
-			c := memtable.COWAllocationCharge(uint64(len(state)) * stateSize)
-			if c <= demand.sepStateCharge {
-				demand.sepStateCharge -= c
-			}
-		}
-		if valueCount > 0 && !demand.sepRefOver {
-			c := memtable.COWAllocationCharge(uint64(valueCount) * valueSize)
-			if c <= demand.sepRefCharge {
-				demand.sepRefCharge -= c
-			}
-		}
-	}
 	return owned, nil
 }
 
-func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, bytesCount, stateCount, valueCount, rowsRemaining int, demand *nativeScalarBatchDemand) error {
+func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, bytesCount, stateCount, valueCount, rowsRemaining int) error {
 	const (
 		stateSize = int(unsafe.Sizeof([][]byte{}))
 		valueSize = int(unsafe.Sizeof([]byte{}))
 	)
 	arena := &g.retainedScalar
-	capacitiesWithLimits := func(rows, bufSpare, sliceSpare int) [3]int {
+	capacities := func(rows int) [3]int {
 		return [3]int{
-			nativeJSONScalarRefillCapacityWithLimit(bytesCount, cap(arena.buf)-len(arena.buf), rows, 1, bufSpare),
-			nativeJSONScalarRefillCapacityWithLimit(stateCount, cap(arena.states)-len(arena.states), rows, stateSize, sliceSpare),
-			nativeJSONScalarRefillCapacityWithLimit(valueCount, cap(arena.valueRefs)-len(arena.valueRefs), rows, valueSize, sliceSpare),
+			nativeJSONScalarRefillCapacity(bytesCount, cap(arena.buf)-len(arena.buf), rows, 1),
+			nativeJSONScalarRefillCapacity(stateCount, cap(arena.states)-len(arena.states), rows, stateSize),
+			nativeJSONScalarRefillCapacity(valueCount, cap(arena.valueRefs)-len(arena.valueRefs), rows, valueSize),
 		}
 	}
-	capacities := func(rows int) [3]int {
-		return capacitiesWithLimits(rows, 64<<10, 64<<10)
-	}
-	chargeFor := func(caps [3]int) (uint64, bool) {
+	admit := func(caps [3]int) error {
 		charge := memtable.COWAllocationCharge(uint64(caps[0]))
 		for i, unit := range [...]int{stateSize, valueSize} {
 			n := memtable.COWAllocationCharge(uint64(caps[i+1]) * uint64(unit))
 			if n > ^uint64(0)-charge {
-				return 0, false
+				return memtable.ErrCOWCapacity
 			}
 			charge += n
 		}
-		return charge, true
-	}
-	admit := func(caps [3]int) error {
-		charge, ok := chargeFor(caps)
-		if !ok {
-			return memtable.ErrCOWCapacity
-		}
 		return t.admitStage(g, charge)
 	}
-	exact := capacities(1)
-	caps := exact
-	if rowsRemaining > 1 {
-		specRows := min(rowsRemaining, 64)
-		spec := capacities(specRows)
-		if spec != exact {
-			if specCharge, ok := chargeFor(spec); ok && t.hasSpeculativeHeadroom(specCharge) {
-				caps = spec
-			} else if demand != nil && demand.known {
-				// Low headroom with exact measured remaining batch demand: pack
-				// each backing to exact remaining demand only when packed COW
-				// charge is <= separate per-row charges (zero unused slots for
-				// sparse/missing fields, exact packing for uniform batches).
-				packed := exact
-				if exact[0] != 0 && demand.remBytes > exact[0] {
-					if demand.sepBufOver || memtable.COWAllocationCharge(uint64(demand.remBytes)) <= demand.sepBufCharge {
-						packed[0] = demand.remBytes
-					}
-				}
-				if exact[1] != 0 && demand.remStates > exact[1] {
-					if demand.sepStateOver || memtable.COWAllocationCharge(uint64(demand.remStates)*uint64(stateSize)) <= demand.sepStateCharge {
-						packed[1] = demand.remStates
-					}
-				}
-				if exact[2] != 0 && demand.remValueRefs > exact[2] {
-					if demand.sepRefOver || memtable.COWAllocationCharge(uint64(demand.remValueRefs)*uint64(valueSize)) <= demand.sepRefCharge {
-						packed[2] = demand.remValueRefs
-					}
-				}
-				caps = packed
-			}
-		}
-	}
+	caps := capacities(min(rowsRemaining, 64))
 	if err := admit(caps); err != nil {
 		// Spare capacity is optional. A failed resize leaves the original
 		// receipt and all arena backings intact.
+		exact := capacities(1)
 		if caps == exact || !errors.Is(err, memtable.ErrCOWCapacity) {
 			return err
 		}
@@ -884,26 +708,15 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 // Limit optional capacity both by remaining rows and by raw backing bytes.
 // A large single value still gets the full space it requires.
 func nativeJSONScalarRefillCapacity(needed, available, rows, unit int) int {
-	return nativeJSONScalarRefillCapacityWithLimit(needed, available, rows, unit, 64<<10)
-}
-
-func nativeJSONScalarRefillCapacityWithLimit(needed, available, rows, unit, maxSpareBytes int) int {
 	if needed <= available {
 		return 0
 	}
-	if maxSpareBytes <= 0 || rows <= 1 {
-		return needed
-	}
 	limit := int(^uint(0)>>1) / unit
-	spare := min(maxSpareBytes/unit, limit-needed)
+	spare := min((64<<10)/unit, limit-needed)
 	return needed + min(rows-1, spare/needed)*needed
 }
 
 func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, runtimes []indexRuntime, opts collectionOptions, rowsRemaining int) (orderedDocumentIndexState, error) {
-	return t.validateDocumentWithDemand(g, doc, runtimes, opts, rowsRemaining, nil)
-}
-
-func (t *NativeJSONTxn) validateDocumentWithDemand(g *nativeJSONTxnBinding, doc []byte, runtimes []indexRuntime, opts collectionOptions, rowsRemaining int, demand *nativeScalarBatchDemand) (orderedDocumentIndexState, error) {
 	if err := t.prepareValidation(g, doc); err != nil {
 		return nil, err
 	}
@@ -918,7 +731,7 @@ func (t *NativeJSONTxn) validateDocumentWithDemand(g *nativeJSONTxnBinding, doc 
 			}
 		}
 		if scalar {
-			retained, err = t.retainNativeJSONScalarStateWithDemand(g, state, rowsRemaining, demand)
+			retained, err = t.retainNativeJSONScalarState(g, state, rowsRemaining)
 		}
 	}
 	clear(g.validation.states)
@@ -2197,19 +2010,11 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	} else {
 		docs = make([]commitlog.CollectionDocument, len(ids))
 	}
-	var scalarDemand nativeScalarBatchDemand
-	var scalarDemandPtr *nativeScalarBatchDemand
-	if len(ids) > 1 && len(runtimes) > 0 && !t.hasSpeculativeHeadroom(64<<10) {
-		scalarDemand = t.measureBatchScalarDemand(g, normalized, order, runtimes, planner.options)
-		if scalarDemand.known {
-			scalarDemandPtr = &scalarDemand
-		}
-	}
 	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	for i := range ids {
 		origIdx := orderedItemIndex(order, i)
 		doc := normalized[origIdx]
-		state, err := t.validateDocumentWithDemand(g, doc, runtimes, planner.options, len(ids)-i, scalarDemandPtr)
+		state, err := t.validateDocument(g, doc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
 			return err
 		}
@@ -2467,14 +2272,10 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			document, modified, err = callCollectionUpdateCallback(item.Update, row.current)
 		} else {
 			// A callback may mutate its input. It never receives the retained overlay.
-			// Admit only this row's clone charge right before its callback (prefetched
-			// IDs were already admitted up front) so later rows never consume headroom
-			// before earlier callbacks run.
-			if prefetched {
-				if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(row.current)))); err != nil {
-					return nil, err
-				}
-			} else if err = t.admitRowDocument(g, row.id, row.current); err != nil {
+			// Admit only this row's clone charge right before its callback (all item
+			// IDs were already admitted up front via docIDCharge in admitRowControlsAndExtra)
+			// so later rows never consume headroom before earlier callbacks run.
+			if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(row.current)))); err != nil {
 				return nil, err
 			}
 			document, modified, err = callCollectionUpdateCallback(item.Update, bytes.Clone(row.current))

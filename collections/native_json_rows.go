@@ -2014,6 +2014,10 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			document, modified, err = callCollectionUpdateCallback(item.Update, bytes.Clone(row.current))
 		}
 		if err != nil {
+			if errors.Is(err, errRLSHiddenTarget) {
+				result[i].Matched = false
+				continue
+			}
 			return nil, updateBatchItemError(i, err)
 		}
 		if !modified {
@@ -2050,6 +2054,11 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		if err != nil {
 			return nil, updateBatchItemError(i, err)
 		}
+		if check := item.checkPreparedReplacement; check != nil {
+			if err := callCollectionPreparedCheck(check, normalized[0], planner.options.templateResolver); err != nil {
+				return nil, updateBatchItemError(i, err)
+			}
+		}
 		state, err := t.validateDocument(g, normalized[0], runtimes, planner.options, len(owned)-i)
 		if err != nil {
 			return nil, updateBatchItemError(i, err)
@@ -2075,6 +2084,11 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		}
 		planner.options = options
 		for i, document := range normalized {
+			if check := owned[changedIndices[i]].checkPreparedReplacement; check != nil {
+				if err := callCollectionPreparedCheck(check, document, planner.options.templateResolver); err != nil {
+					return nil, updateBatchItemError(changedIndices[i], err)
+				}
+			}
 			state, err := t.validateDocument(g, document, runtimes, planner.options, len(docs)-i)
 			if err != nil {
 				return nil, updateBatchItemError(changedIndices[i], err)

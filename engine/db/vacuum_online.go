@@ -2604,7 +2604,8 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}
 			vlogLedgerAdvanced = db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
 		}
-		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationChanged || sharedRootSplit)
+		leafGenerationMembershipChanged := !leafGenerationViewsHaveSameMembership(oldState.LeafGenerations, newState.LeafGenerations)
+		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationMembershipChanged || sharedRootSplit)
 		db.publishSnapshotView(newGen, newState, db.valueLogManager, nil)
 		db.rootPublication = replacementRuntime
 		replacementRuntime = nil

@@ -778,6 +778,26 @@ func (l *leafGenerationLedger) advanceIncarnation(
 	return true
 }
 
+func leafGenerationViewsHaveSameMembership(a, b *leafGenerationView) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.CurrentGenerationID != b.CurrentGenerationID || len(a.Generations) != len(b.Generations) {
+		return false
+	}
+	if a.sourceManifest == nil || b.sourceManifest == nil || len(a.sourceManifest.Generations) != len(b.sourceManifest.Generations) {
+		return false
+	}
+	for i := range a.sourceManifest.Generations {
+		ga := a.sourceManifest.Generations[i]
+		gb := b.sourceManifest.Generations[i]
+		if ga.GenerationID != gb.GenerationID || ga.State != gb.State || !slices.Equal(ga.FileIDs, gb.FileIDs) {
+			return false
+		}
+	}
+	return true
+}
+
 func (db *DB) advanceLeafGenerationLedgerAfterVacuumLocked(
 	oldIndexID uint64,
 	oldState, newState *DBState,

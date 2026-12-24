@@ -2335,6 +2335,11 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		exactPackedFileIDs[fileID] = descriptor.Identity()
 		if _, reachable := outerRefs[fileID]; reachable {
 			reachablePacks = append(reachablePacks, descriptor.Identity())
+		} else if projectCurrentPacked {
+			// Inherited packed file is absent from rebuilt LeafLogPtrs; it may
+			// still be referenced via an unchanged ValuePtr, so fall back to
+			// the full candidate scan before dropping it from durable resources.
+			return nil, work, errOuterLeafFastCaptureFallbackNeeded
 		}
 	}
 	work.UniqueScannedExternalSegments = inheritedValueLogCount + uint64(len(outerRefs))

@@ -11,6 +11,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
@@ -688,5 +689,158 @@ func TestCollectionBasis_SplitsSharedRootDetectsAliasSplit(t *testing.T) {
 	// Same destination page ID preserves alias -> not split.
 	if b.splitsSharedRoot(10, 6, 100, 60) {
 		t.Fatal("expected preserved user-root alias to report splitsSharedRoot=false")
+	}
+}
+
+func TestVacuumIndexOnline_RetainsPackedLeafFileReachedOnlyViaValuePtrAcrossReopen(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write keys and pack them into a packed outer-leaf generation file.
+	writeLeafGenerationKeys(t, d, "pack-val-only", 256, 'p')
+	if _, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+		_ = d.Close()
+		t.Fatalf("initial CompactStorage: %v", err)
+	}
+
+	// Locate a real LeafLogPtr inside a packed outer-leaf generation.
+	packedFiles := make(map[uint32]struct{})
+	if m := d.leafGenerationManifest; m != nil {
+		for _, g := range m.Generations {
+			if g.State == leafGenerationStateSealed || g.State == leafGenerationStateWritable {
+				for _, fid := range g.FileIDs {
+					packedFiles[fid] = struct{}{}
+				}
+			}
+		}
+	}
+	var packedLeafPtr page.LeafLogPtr
+	curIdx := d.idx.Load()
+	curState := d.State()
+	if err := leafrefscan.WalkRoots(context.Background(), []uint64{curState.RootPageID}, curIdx.pager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if packedLeafPtr.FileID == 0 {
+			if _, ok := packedFiles[ptr.FileID]; ok {
+				packedLeafPtr = ptr
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("WalkRoots: %v", err)
+	}
+	if packedLeafPtr.FileID == 0 {
+		_ = d.Close()
+		t.Fatal("expected at least one packed LeafLogPtr after CompactStorage")
+	}
+
+	// Store a regular ValuePtr pointing to that packed file, then overwrite ALL
+	// original keys so the packed file has zero LeafLogPtrs and is reached ONLY
+	// through the ValuePtr.
+	valPtr := packedLeafPtr.ValuePtr()
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("packed-val-key"), valPtr); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	wantPayload, err := d.Get([]byte("packed-val-key"))
+	if err != nil || len(wantPayload) == 0 {
+		_ = d.Close()
+		t.Fatalf("pre-vacuum Get(packed-val-key) len=%d err=%v", len(wantPayload), err)
+	}
+	wantPayload = append([]byte(nil), wantPayload...)
+
+	writeLeafGenerationKeys(t, d, "pack-val-only", 256, 'q')
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		_ = d.Close()
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+
+	// Rebuilt durable closure MUST retain valPtr.FileID (ResourceOuterLeafPack).
+	curSet := d.durableRoot.slotResources[d.durableRoot.slot]
+	foundPacked := false
+	for _, entry := range stableResourcePhysicalIdentitiesForTest(t, curSet) {
+		if entry.Kind == rootpublication.ResourceOuterLeafPack && entry.Generation == uint64(valPtr.FileID) {
+			foundPacked = true
+			break
+		}
+	}
+	if !foundPacked {
+		_ = d.Close()
+		t.Fatalf("rebuilt durable closure dropped packed fileID=%d referenced only via ValuePtr", valPtr.FileID)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+	got, err := reopened.Get([]byte("packed-val-key"))
+	if err != nil {
+		t.Fatalf("Reopen Get: %v", err)
+	}
+	if !bytes.Equal(got, wantPayload) {
+		t.Fatalf("Reopen Get len=%d mismatch want len=%d", len(got), len(wantPayload))
+	}
+}
+
+func TestLeafGenerationViewsHaveSameMembership(t *testing.T) {
+	m1 := &leafGenerationManifest{
+		ManifestRevision:    1,
+		CurrentGenerationID: 2,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateSealed, FileIDs: []uint32{10, 11}},
+			{GenerationID: 2, State: leafGenerationStateWritable, FileIDs: []uint32{12}},
+		},
+	}
+	m2 := &leafGenerationManifest{
+		ManifestRevision:    2, // republished revision only
+		CurrentGenerationID: 2,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateSealed, FileIDs: []uint32{10, 11}},
+			{GenerationID: 2, State: leafGenerationStateWritable, FileIDs: []uint32{12}},
+		},
+	}
+	m3 := &leafGenerationManifest{
+		ManifestRevision:    3,
+		CurrentGenerationID: 2,
+		Generations: []leafGenerationRecord{
+			{GenerationID: 1, State: leafGenerationStateSealed, FileIDs: []uint32{10, 11}},
+			{GenerationID: 2, State: leafGenerationStateWritable, FileIDs: []uint32{12, 13}},
+		},
+	}
+	var dummy DB
+	v1 := dummy.leafGenerationViewForManifest(m1)
+	v2 := dummy.leafGenerationViewForManifest(m2)
+	v3 := dummy.leafGenerationViewForManifest(m3)
+	if !leafGenerationViewsHaveSameMembership(v1, v2) {
+		t.Fatal("expected republished manifest with identical membership to match")
+	}
+	if leafGenerationViewsHaveSameMembership(v1, v3) {
+		t.Fatal("expected added fileID in manifest to report membership changed")
 	}
 }

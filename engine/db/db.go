@@ -7119,6 +7119,8 @@ func (db *DB) waitForVacuumCutoverWriteLocked() {
 	}
 }
 
+var testOnWaitForVacuumCutoverReadParked atomic.Pointer[func()]
+
 // waitForVacuumCutoverReadLocked releases writeMu.RLock while online vacuum
 // holds durablePublishMu across its final replacement sync and waits for the
 // cutover gate to close before reacquiring writeMu.RLock. Any writeMu.RLock
@@ -7135,6 +7137,9 @@ func (db *DB) waitForVacuumCutoverReadLocked() {
 			return
 		}
 		db.writeMu.RUnlock()
+		if hook := testOnWaitForVacuumCutoverReadParked.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		<-done
 		db.writeMu.RLock()
 	}

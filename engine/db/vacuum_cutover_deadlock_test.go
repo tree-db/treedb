@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -118,32 +119,65 @@ func TestRefreshCommandWALCheckpointFallback_NoDeadlockDuringVacuumCutover(t *te
 		t.Fatalf("WaitThrough: %v", err)
 	}
 
+	parked := make(chan struct{})
+	var parkedOnce sync.Once
+	hook := func() {
+		parkedOnce.Do(func() { close(parked) })
+	}
+	prevHook := testOnWaitForVacuumCutoverReadParked.Swap(&hook)
+	t.Cleanup(func() {
+		testOnWaitForVacuumCutoverReadParked.Store(prevHook)
+	})
+
 	d.writeMu.Lock()
 	d.durablePublishMu.Lock()
 	d.beginVacuumCutoverGateLocked()
 	d.writeMu.Unlock()
+
+	var releaseSimOnce sync.Once
+	releaseSim := func(withWriteLock bool) {
+		releaseSimOnce.Do(func() {
+			if withWriteLock {
+				d.writeMu.Lock()
+			}
+			d.endVacuumCutoverGateLocked()
+			d.durablePublishMu.Unlock()
+			if withWriteLock {
+				d.writeMu.Unlock()
+			}
+		})
+	}
 
 	refreshDone := make(chan error, 1)
 	go func() {
 		refreshDone <- d.RefreshCommandWALCheckpointFallback()
 	}()
 
-	// Give the goroutine a moment to enter RefreshCommandWALCheckpointFallback
-	// and park on the cutover gate after releasing writeMu.RLock.
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically until RefreshCommandWALCheckpointFallback has
+	// acquired writeMu.RLock, observed vacuumCutoverInProgress, and yielded
+	// writeMu.RUnlock before parking on the cutover gate.
+	select {
+	case <-parked:
+	case err := <-refreshDone:
+		releaseSim(false)
+		t.Fatalf("RefreshCommandWALCheckpointFallback returned before cutover gate closed: %v", err)
+	case <-time.After(5 * time.Second):
+		releaseSim(false)
+		<-refreshDone
+		t.Fatal("timed out waiting for RefreshCommandWALCheckpointFallback to park on vacuum cutover gate")
+	}
 
 	reacquired := make(chan struct{})
 	go func() {
-		d.writeMu.Lock()
-		d.endVacuumCutoverGateLocked()
-		d.durablePublishMu.Unlock()
-		d.writeMu.Unlock()
+		releaseSim(true)
 		close(reacquired)
 	}()
 
 	select {
 	case <-reacquired:
 	case <-time.After(5 * time.Second):
+		releaseSim(false)
+		<-refreshDone
 		t.Fatal("deadlock: vacuum writeMu reacquisition blocked by RefreshCommandWALCheckpointFallback holding writeMu.RLock")
 	}
 

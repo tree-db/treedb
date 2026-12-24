@@ -603,8 +603,8 @@ type mergedGlobalDictColumn struct {
 	emptyGlobal      int32
 	numValues        int
 	totalStringBytes int
-	workerStrings    [][]byte
-	workerEnds       [][]uint32
+	workerStrings    [][][]byte
+	workerEnds       [][][]uint32
 	workerByteBase   []uint32
 	partOffs         []uint32
 	partRemaps       []int32
@@ -612,11 +612,15 @@ type mergedGlobalDictColumn struct {
 
 func (m *mergedGlobalDictColumn) memoryBytes() int64 {
 	var total int64
-	for _, s := range m.workerStrings {
-		total += int64(cap(s))
+	for _, chunks := range m.workerStrings {
+		for _, s := range chunks {
+			total += int64(cap(s))
+		}
 	}
-	for _, e := range m.workerEnds {
-		total += int64(cap(e)) * 4
+	for _, chunks := range m.workerEnds {
+		for _, e := range chunks {
+			total += int64(cap(e)) * 4
+		}
 	}
 	total += int64(cap(m.partOffs))*4 + int64(cap(m.partRemaps))*4
 	return total
@@ -713,9 +717,16 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		bounds[p] = b
 	}
 
-	workerStrings := make([][]byte, workers)
-	workerEnds := make([][]uint32, workers)
+	workerStrings := make([][][]byte, workers)
+	workerEnds := make([][][]uint32, workers)
+	workerStrBytes := make([]int, workers)
+	workerEndCounts := make([]int, workers)
 	var worker0HasEmpty bool
+
+	const (
+		maxStrChunkBytes = 256 << 10
+		maxEndChunkElems = 16384
+	)
 
 	runWorker := func(w int) {
 		activeParts := make([]int, 0, numParts)
@@ -729,14 +740,17 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		m := len(activeParts)
 		if m == 0 {
 			if w == 0 && hasNullable {
-				workerEnds[0] = []uint32{0}
+				workerEnds[0] = [][]uint32{{0}}
+				workerEndCounts[0] = 1
 				worker0HasEmpty = true
 			}
 			return
 		}
 
-		// Estimate initial capacities conservatively from actual raw string bytes
-		// so repeated short strings never over-allocate backing arrays.
+		// Estimate initial chunk capacities conservatively from actual raw string
+		// bytes so repeated short strings never over-allocate, and append into
+		// bounded chunks so high-cardinality merges never pay repeated slice
+		// reallocation copies (which also inflate concurrent-GC live:bytes).
 		var activeBufBytes int
 		for _, p := range activeParts {
 			activeBufBytes += len(cursors[p].buf)
@@ -747,9 +761,45 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		}
 		denom := max(2, m)
 		estUnique := min(activeEntries, max(64, activeEntries/denom))
-		estStringBytes := min(activeRawStringBytes, max(256, activeRawStringBytes/denom), 4<<20)
-		endsBuf := make([]uint32, 0, estUnique)
-		stringsBuf := make([]byte, 0, estStringBytes)
+		estStringBytes := min(activeRawStringBytes, max(256, activeRawStringBytes/denom), maxStrChunkBytes)
+		nextEndCap := min(max(estUnique, 64), maxEndChunkElems)
+		nextStrCap := min(max(estStringBytes, 256), maxStrChunkBytes)
+		var endChunks [][]uint32
+		var endBuf []uint32
+		var endCount int
+		appendEnd := func(v uint32) {
+			if len(endBuf) == cap(endBuf) {
+				if len(endBuf) > 0 {
+					endChunks = append(endChunks, endBuf)
+				}
+				endBuf = make([]uint32, 0, nextEndCap)
+				if nextEndCap < maxEndChunkElems {
+					nextEndCap = min(nextEndCap*2, maxEndChunkElems)
+				}
+			}
+			endBuf = append(endBuf, v)
+			endCount++
+		}
+		var strChunks [][]byte
+		var strBuf []byte
+		var strLen int
+		appendStr := func(v []byte) {
+			if len(v) == 0 {
+				return
+			}
+			if len(v) > cap(strBuf)-len(strBuf) {
+				if len(strBuf) > 0 {
+					strChunks = append(strChunks, strBuf)
+				}
+				chunkCap := max(nextStrCap, len(v))
+				strBuf = make([]byte, 0, chunkCap)
+				if nextStrCap < maxStrChunkBytes {
+					nextStrCap = min(nextStrCap*2, maxStrChunkBytes)
+				}
+			}
+			strBuf = append(strBuf, v...)
+			strLen += len(v)
+		}
 
 		// Power-of-2 tournament loser tree over m active part cursors.
 		k := 1
@@ -822,7 +872,7 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		var prevVal []byte
 		var localIdx int32
 		if w == 0 && hasNullable {
-			endsBuf = append(endsBuf, 0)
+			appendEnd(0)
 			hasPrev = true
 			prevVal = nil
 			localIdx = 0
@@ -837,9 +887,9 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 				if w == 0 && len(val) == 0 {
 					worker0HasEmpty = true
 				}
-				stringsBuf = append(stringsBuf, val...)
-				endsBuf = append(endsBuf, uint32(len(stringsBuf)))
-				localIdx = int32(len(endsBuf) - 1)
+				appendStr(val)
+				appendEnd(uint32(strLen))
+				localIdx = int32(endCount - 1)
 				hasPrev = true
 				prevVal = val
 			}
@@ -862,8 +912,16 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 			winner = cur
 		}
 
-		workerStrings[w] = stringsBuf
-		workerEnds[w] = endsBuf
+		if len(strBuf) > 0 {
+			strChunks = append(strChunks, strBuf)
+		}
+		if len(endBuf) > 0 {
+			endChunks = append(endChunks, endBuf)
+		}
+		workerStrings[w] = strChunks
+		workerEnds[w] = endChunks
+		workerStrBytes[w] = strLen
+		workerEndCounts[w] = endCount
 	}
 
 	if workers == 1 {
@@ -893,8 +951,8 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		}
 		workerValueBase[w] = int32(totalValues)
 		workerByteBase[w] = uint32(totalStringBytes)
-		totalValues += uint64(len(workerEnds[w]))
-		totalStringBytes += uint64(len(workerStrings[w]))
+		totalValues += uint64(workerEndCounts[w])
+		totalStringBytes += uint64(workerStrBytes[w])
 	}
 	if totalValues > math.MaxInt32 || totalStringBytes > math.MaxUint32 {
 		return mergedGlobalDictColumn{}, fmt.Errorf("typedcolumn: global dict %s output size overflow", colName)
@@ -1137,12 +1195,16 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 		sPos := l.stringsOff
 		ePos := l.strEndsOff
 		for w := range c.workerStrings {
-			copy(out[sPos:sPos+len(c.workerStrings[w])], c.workerStrings[w])
-			sPos += len(c.workerStrings[w])
+			for _, chunk := range c.workerStrings[w] {
+				copy(out[sPos:sPos+len(chunk)], chunk)
+				sPos += len(chunk)
+			}
 			base := c.workerByteBase[w]
-			for _, endOff := range c.workerEnds[w] {
-				binary.LittleEndian.PutUint32(out[ePos:ePos+4], base+endOff)
-				ePos += 4
+			for _, chunk := range c.workerEnds[w] {
+				for _, endOff := range chunk {
+					binary.LittleEndian.PutUint32(out[ePos:ePos+4], base+endOff)
+					ePos += 4
+				}
 			}
 		}
 		pPos := l.partOffsOff
@@ -1444,11 +1506,13 @@ func streamQueryReadyGlobalDictSection(rw queryReadyStreamReadWriterAt, gdBaseOf
 		stringsOff := cursor
 		sPos := int64(stringsOff)
 		for w := range merged.workerStrings {
-			if len(merged.workerStrings[w]) > 0 {
-				if err := writeAllAt(rw, merged.workerStrings[w], gdBaseOffset+sPos); err != nil {
-					return 0, 0, 0, err
+			for _, chunk := range merged.workerStrings[w] {
+				if len(chunk) > 0 {
+					if err := writeAllAt(rw, chunk, gdBaseOffset+sPos); err != nil {
+						return 0, 0, 0, err
+					}
+					sPos += int64(len(chunk))
 				}
-				sPos += int64(len(merged.workerStrings[w]))
 			}
 		}
 		cursor += merged.totalStringBytes
@@ -1476,14 +1540,16 @@ func streamQueryReadyGlobalDictSection(rw queryReadyStreamReadWriterAt, gdBaseOf
 		}
 		for w := range merged.workerEnds {
 			base := merged.workerByteBase[w]
-			for _, endOff := range merged.workerEnds[w] {
-				if bufPos+4 > len(ioBuf) {
-					if err := flushIOBuf(); err != nil {
-						return 0, 0, 0, err
+			for _, chunk := range merged.workerEnds[w] {
+				for _, endOff := range chunk {
+					if bufPos+4 > len(ioBuf) {
+						if err := flushIOBuf(); err != nil {
+							return 0, 0, 0, err
+						}
 					}
+					binary.LittleEndian.PutUint32(ioBuf[bufPos:bufPos+4], base+endOff)
+					bufPos += 4
 				}
-				binary.LittleEndian.PutUint32(ioBuf[bufPos:bufPos+4], base+endOff)
-				bufPos += 4
 			}
 		}
 		if err := flushIOBuf(); err != nil {

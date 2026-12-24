@@ -1308,6 +1308,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				}
 				afterLeafPackGens, _ := actionableCoreLeafPackDebt(afterCoreStats)
 				afterActionableLeafGens := afterLeafPackGens + coreStats.RemainingDebt.LeafGCGenerations
+				beforeRewriteSegs, _ := actionableCoreValueLogRewriteDebt(corePlan)
+				afterRewriteSegs, _ := actionableCoreValueLogRewriteDebt(afterCoreStats)
+				beforeLeafPackGens, _ := actionableCoreLeafPackDebt(corePlan)
+				beforeGCSegs := corePlan.RemainingDebt.ValueLogGCSegments
+				afterGCSegs := coreStats.RemainingDebt.ValueLogGCSegments
+				beforeLeafGCGens := corePlan.RemainingDebt.LeafGCGenerations
+				afterLeafGCGens := coreStats.RemainingDebt.LeafGCGenerations
 				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable || afterActionableLeafGens >= defaultBgCompactBand1LeafGenCount
 				// If compaction reclaimed bytes and drove core storage back into Band 0
 				// (e.g., reclaiming < 2 MiB on a small DB while a few KiB of unsupported
@@ -1357,6 +1364,28 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				// Concurrent debt supersession: if core execution legitimately
+				// skipped (coreDidWork=false) because every planned actionable
+				// debt category decreased/cleared while foreground writes or
+				// commits advanced (e.g., ValueLogRewriteSegments 1->0 replaced
+				// by fresh ValueLogGCSegments from concurrent writes), do not
+				// freeze the worker in a 10m backoff — let the next tick assess
+				// the newer debt. Static/unchanged or quiescent debt still backs off.
+				writesAdvanced := afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq
+				plannedRewriteCleared := beforeRewriteSegs > 0 && afterRewriteSegs < beforeRewriteSegs
+				plannedGCCleared := beforeGCSegs > 0 && afterGCSegs < beforeGCSegs
+				plannedLeafPackCleared := beforeLeafPackGens > 0 && afterLeafPackGens < beforeLeafPackGens
+				plannedLeafGCCleared := beforeLeafGCGens > 0 && afterLeafGCGens < beforeLeafGCGens
+				plannedIndexVacCleared := assessment.indexVacuumActionable && !afterIndexVacuumActionable
+				anyPlannedDebtCleared := plannedRewriteCleared || plannedGCCleared || plannedLeafPackCleared || plannedLeafGCCleared || plannedIndexVacCleared
+				coreDebtClearedConcurrently := !coreDidWork &&
+					writesAdvanced &&
+					anyPlannedDebtCleared &&
+					(beforeRewriteSegs == 0 || plannedRewriteCleared) &&
+					(beforeGCSegs == 0 || plannedGCCleared) &&
+					(beforeLeafPackGens == 0 || plannedLeafPackCleared) &&
+					(beforeLeafGCGens == 0 || plannedLeafGCCleared) &&
+					(!assessment.indexVacuumActionable || plannedIndexVacCleared)
 				// A budget-capped value-log rewrite slice can migrate live
 				// pointers out of a large (>256 MiB) segment without
 				// unreferencing the source segment until a subsequent slice
@@ -1371,7 +1400,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// while the final plan still calls for another vacuum. Credit the
 				// retired generations even if their original count was below Band 1.
 				vacuumRetiredLeafDebt := vacuumRan && assessment.actionableLeafGens > 0 && afterActionableLeafGens == 0
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || vacuumRetiredLeafDebt || deferredOnContention || activeWriteDilution)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || vacuumRetiredLeafDebt || deferredOnContention || activeWriteDilution || coreDebtClearedConcurrently)
 			}
 		}
 

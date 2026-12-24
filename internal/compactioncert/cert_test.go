@@ -278,6 +278,8 @@ func TestSummaryJSONAndMarkdownRoundTrip(t *testing.T) {
 		"**1/2 passed**",
 		"## Failures",
 		"compaction starved",
+		"bg_runs=",
+		"backoff_armed=",
 	} {
 		if !strings.Contains(md, needle) {
 			t.Fatalf("markdown summary missing %q:\n%s", needle, md)

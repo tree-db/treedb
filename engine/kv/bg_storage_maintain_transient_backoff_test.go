@@ -500,3 +500,115 @@ func TestBgStorageMaintain_Phase2RecoverableRootSetStaleUnderActiveWritesDoesNot
 		t.Fatalf("pass 5: expected lastErr populated on streak=2")
 	}
 }
+
+func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T) {
+	tests := []struct {
+		name        string
+		planDebt    CompactStorageDebt
+		afterDebt   CompactStorageDebt
+		advanceFg   bool
+		wantBackoff bool
+	}{
+		{
+			name: "planned_rewrite_cleared_with_fresh_gc_debt_under_active_writes",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    5000 << 10,
+			},
+			advanceFg:   true,
+			wantBackoff: false,
+		},
+		{
+			name: "quiescent_rewrite_cleared_still_backs_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    5000 << 10,
+			},
+			advanceFg:   false,
+			wantBackoff: true,
+		},
+		{
+			name: "unchanged_rewrite_debt_under_active_writes_still_backs_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			afterDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			advanceFg:   true,
+			wantBackoff: true,
+		},
+		{
+			name: "partial_category_clear_under_active_writes_still_backs_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+				ValueLogGCSegments:      2,
+				ValueLogGCBytes:         5000 << 10,
+			},
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    9500 << 10,
+			},
+			advanceFg:   true,
+			wantBackoff: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(Options{
+				Dir:                                 dir,
+				BackgroundIndexVacuumInterval:       -1,
+				BackgroundStorageCompactionInterval: time.Hour,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			w := &db.bgStorageMaintain
+			now := time.Unix(1_700_000_000, 0)
+			w.stateMu.Lock()
+			w.nowFn = func() time.Time { return now }
+			w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+				return CompactStorageStats{
+					Before:        []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
+					RemainingDebt: tc.planDebt,
+				}, nil
+			}
+			w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+				if tc.advanceFg {
+					w.foregroundWriteBytes.Add(256 << 10)
+				}
+				return CompactStorageStats{
+					Before:        []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
+					After:         []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
+					RemainingDebt: tc.afterDebt,
+				}, nil
+			}
+			w.stateMu.Unlock()
+
+			didWork, err := w.runOnceMode(context.Background(), db, true)
+			if err != nil || didWork {
+				t.Fatalf("runOnceMode: didWork=%v err=%v want false, nil", didWork, err)
+			}
+			gotBackoff := w.backoffUntilUnix.Load() != 0
+			if gotBackoff != tc.wantBackoff {
+				t.Fatalf("backoffArmed=%v want %v (noProgress=%d until=%d)",
+					gotBackoff, tc.wantBackoff, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+			}
+		})
+	}
+}

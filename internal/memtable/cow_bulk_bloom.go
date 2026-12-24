@@ -197,6 +197,10 @@ func cowBulkBloomBuildEntries(entries []cowDeltaEntry) cowBulkBloom {
 	return cowBulkBloom{words: words}
 }
 
+func (f cowBulkBloom) empty() bool {
+	return len(f.words) == 0
+}
+
 func (f cowBulkBloom) mayContainHash(h uint64) bool {
 	return f.mayContainPrepared(uint(h>>16), cowBulkBloomMask(uint32(h)))
 }

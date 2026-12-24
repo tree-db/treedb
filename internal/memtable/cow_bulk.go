@@ -641,16 +641,24 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 	if cowKeyCompare(b.maxKey, key) < 0 || cowKeyCompare(b.minKey, key) > 0 {
 		return cowDeltaEntry{}, false, false
 	}
-	h := cowBulkBloomHashBytes(key)
-	wordHash := uint(h >> 16)
-	mask := cowBulkBloomMask(uint32(h))
+	var wordHash uint
+	var mask uint64
+	hashed := false
 	for i := len(b.runs) - 1; i >= 0; i-- {
 		run := &b.runs[i]
-		if !run.bloom.mayContainPrepared(wordHash, mask) {
-			continue
-		}
 		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
 			continue
+		}
+		if !run.bloom.empty() {
+			if !hashed {
+				h := cowBulkBloomHashBytes(key)
+				wordHash = uint(h >> 16)
+				mask = cowBulkBloomMask(uint32(h))
+				hashed = true
+			}
+			if !run.bloom.mayContainPrepared(wordHash, mask) {
+				continue
+			}
 		}
 		if idx, ok := cowDeltaFind(run.entries, key); ok {
 			return run.entries[idx], run.rawInline, true
@@ -773,7 +781,10 @@ func cowBulkAdvanceFind(entries []cowDeltaEntry, pos int, key []byte) (int, bool
 // cowBulkBuildAppend materializes the planned sorted-run append (and optional
 // cascading geometric compaction), returning the immutable successor *cowBulkRuns,
 // exact count of brand-new distinct keys added, exact cowLogicalDelta, and
-// exact structural allocation charge (equal to plan.nodeCharge).
+// exact structural allocation charge. On deduplicating compactions where
+// len(merged) < plan.mergeMaxLen, the returned charge is
+// plan.nodeCharge - plan.bloomCharge + actualBloom (<= plan.nodeCharge) so
+// COWPrepared.reconcileNodes refunds any unused Bloom filter reservation.
 func cowBulkBuildAppend(
 	private *btree.Map[string, cowValue],
 	privateMaxKey string,

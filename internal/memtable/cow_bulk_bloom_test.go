@@ -298,6 +298,32 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 				t.Fatalf("batch %d Estimate: %v", batchIdx, err)
 			}
 			beforeStats := b.Stats()
+			if batchIdx == cowBulkTierFanout-1 {
+				// First verify Cancel() after compacted bloom reconciliation returns
+				// exact pre-prepare budget stats with zero leaked bytes.
+				pCancel, err := w.Prepare(batch, COWPrepareOptions{})
+				if err != nil {
+					t.Fatalf("batch %d Prepare(cancel): %v", batchIdx, err)
+				}
+				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
+				actualBloom := cowBulkBloomCharge(batchN)
+				if actualBloom >= maxBloom {
+					ret := pCancel.Cancel()
+					ret.Drain()
+					t.Fatalf("test precondition failed: actualBloom=%d >= maxBloom=%d", actualBloom, maxBloom)
+				}
+				wantNodes := est.Nodes - (maxBloom - actualBloom)
+				if pCancel.Charge().Nodes != wantNodes {
+					ret := pCancel.Cancel()
+					ret.Drain()
+					t.Fatalf("cancelled compacted Nodes=%d want %d", pCancel.Charge().Nodes, wantNodes)
+				}
+				ret := pCancel.Cancel()
+				ret.Drain()
+				if afterCancel := b.Stats(); afterCancel.TotalBytes != beforeStats.TotalBytes || afterCancel.ReservedBytes != beforeStats.ReservedBytes || afterCancel.HistoryBytes != beforeStats.HistoryBytes {
+					t.Fatalf("Cancel after compacted bloom reconciliation leaked stats: before=%+v after=%+v", beforeStats, afterCancel)
+				}
+			}
 			p, err := w.Prepare(batch, COWPrepareOptions{})
 			if err != nil {
 				t.Fatalf("batch %d Prepare: %v", batchIdx, err)
@@ -305,9 +331,6 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 			if batchIdx == cowBulkTierFanout-1 {
 				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
 				actualBloom := cowBulkBloomCharge(batchN)
-				if actualBloom >= maxBloom {
-					t.Fatalf("test precondition failed: actualBloom=%d >= maxBloom=%d", actualBloom, maxBloom)
-				}
 				wantNodes := est.Nodes - (maxBloom - actualBloom)
 				if p.Charge().Nodes != wantNodes {
 					t.Fatalf("compacted Nodes=%d want %d (est.Nodes=%d maxBloom=%d actualBloom=%d)",
@@ -424,11 +447,18 @@ func TestCOWBulkRunsGetCorrectnessWithBloom(t *testing.T) {
 	const perRun = 1024
 	const keyspace = 100000
 
+	type wantRec struct {
+		val   string
+		flags byte
+	}
 	rng := rand.New(rand.NewSource(12600))
-	expected := make(map[string]string, numRuns*perRun)
+	expected := make(map[string]wantRec, numRuns*perRun)
 	runs := make([]cowBulkRun, numRuns)
 	totalCount := 0
 	var globalMin, globalMax string
+
+	const tombShadowKey = "acct/000042"
+	const tombOnlyKey = "acct/077777"
 
 	for r := 0; r < numRuns; r++ {
 		keySet := make(map[string]struct{}, perRun)
@@ -437,6 +467,12 @@ func TestCOWBulkRunsGetCorrectnessWithBloom(t *testing.T) {
 		keySet[fmt.Sprintf("acct/%06d", keyspace-1)] = struct{}{}
 		if r == 3 || r == 11 {
 			keySet[""] = struct{}{}
+		}
+		if r == 2 || r == 14 {
+			keySet[tombShadowKey] = struct{}{}
+		}
+		if r == 12 {
+			keySet[tombOnlyKey] = struct{}{}
 		}
 		for len(keySet) < perRun {
 			keySet[fmt.Sprintf("acct/%06d", rng.Intn(keyspace))] = struct{}{}
@@ -448,8 +484,16 @@ func TestCOWBulkRunsGetCorrectnessWithBloom(t *testing.T) {
 		sort.Strings(keys)
 		ents := make([]cowDeltaEntry, len(keys))
 		for i, k := range keys {
+			if (r == 14 && k == tombShadowKey) || (r == 12 && k == tombOnlyKey) {
+				expected[k] = wantRec{val: "", flags: node.FlagTombstone}
+				ents[i] = cowDeltaEntry{
+					key:   k,
+					value: cowEncodeValue(COWMutation{Key: []byte(k), Flags: node.FlagTombstone}),
+				}
+				continue
+			}
 			v := fmt.Sprintf("r%02d-v-%s", r, k)
-			expected[k] = v
+			expected[k] = wantRec{val: v, flags: node.FlagInline}
 			ents[i] = cowDeltaEntry{
 				key:   k,
 				value: cowEncodeValue(COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}),
@@ -477,11 +521,18 @@ func TestCOWBulkRunsGetCorrectnessWithBloom(t *testing.T) {
 		maxKey: globalMax,
 	}
 
-	// Verify every present key returns the newest run's value.
-	for k, wantV := range expected {
+	// Verify every present key (including FlagTombstone entries shadowing older
+	// inline values) returns the newest run's exact value and flags.
+	for k, want := range expected {
 		rec, ok := bulk.getRecord([]byte(k))
-		if !ok || rec.Value != wantV {
-			t.Fatalf("getRecord(%q)=(%+v,%v) want %q", k, rec, ok, wantV)
+		if !ok || rec.Value != want.val || rec.Flags != want.flags {
+			t.Fatalf("getRecord(%q)=(%+v,%v) want val=%q flags=%d", k, rec, ok, want.val, want.flags)
+		}
+	}
+	for _, tk := range []string{tombShadowKey, tombOnlyKey} {
+		rec, ok := bulk.getRecord([]byte(tk))
+		if !ok || rec.Flags != node.FlagTombstone || rec.Value != "" {
+			t.Fatalf("tombstone getRecord(%q)=(%+v,%v) want FlagTombstone", tk, rec, ok)
 		}
 	}
 
@@ -636,6 +687,28 @@ func BenchmarkCOWBulkRunsGet_16OverlappingRuns_HitOldest(b *testing.B) {
 	cowBulkBloomBenchSink = sink
 }
 
+// cowBulkRunsGetPreBloom is a benchmark-only copy of the exact pre-Bloom
+// (*cowBulkRuns).get loop (range checks + binary search without any Bloom hash,
+// mask, or empty-filter checks) for an exact, honest before/after comparison.
+func cowBulkRunsGetPreBloom(b *cowBulkRuns, key []byte) (cowDeltaEntry, bool, bool) {
+	if b == nil || len(b.runs) == 0 {
+		return cowDeltaEntry{}, false, false
+	}
+	if cowKeyCompare(b.maxKey, key) < 0 || cowKeyCompare(b.minKey, key) > 0 {
+		return cowDeltaEntry{}, false, false
+	}
+	for i := len(b.runs) - 1; i >= 0; i-- {
+		run := &b.runs[i]
+		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
+			continue
+		}
+		if idx, ok := cowDeltaFind(run.entries, key); ok {
+			return run.entries[idx], run.rawInline, true
+		}
+	}
+	return cowDeltaEntry{}, false, false
+}
+
 func BenchmarkCOWBulkRunsGet_16OverlappingRuns_NoBloomBaseline(b *testing.B) {
 	bulk, hitLatest, hitOldest, missAll := makeBench16OverlappingRuns(false)
 	cases := []struct {
@@ -653,7 +726,7 @@ func BenchmarkCOWBulkRunsGet_16OverlappingRuns_NoBloomBaseline(b *testing.B) {
 			b.ResetTimer()
 			var sink bool
 			for i := 0; i < b.N; i++ {
-				_, _, ok := bulk.get(tc.probes[i&mask])
+				_, _, ok := cowBulkRunsGetPreBloom(bulk, tc.probes[i&mask])
 				sink = sink != ok
 			}
 			cowBulkBloomBenchSink = sink

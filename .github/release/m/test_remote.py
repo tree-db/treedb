@@ -84,12 +84,23 @@ class RemoteTest(unittest.TestCase):
             send.assert_not_called()
 
     def test_proxy_uses_declared_module_paths(self):
-        for key, repo in contract.REPOS.items():
-            module = "treedb.dev" if key == "engine" else "github.com/" + repo
+        expected = {
+            "engine": "treedb.dev",
+            "cluster": "github.com/tree-db/treedb-distributed",
+            "bench": "github.com/tree-db/treedb-bench",
+            "mcp": "github.com/tree-db/treedb-repo-mcp",
+        }
+        for key, module in expected.items():
             with patch("remote.request", return_value=None) as request:
                 with self.assertRaises(Pending):
                     proxy(key, TAG, ENGINE_SHA)
                 request.assert_called_once_with(f"https://proxy.golang.org/{module}/@v/{TAG}.info", optional=True)
+        # Historical pre-rename v0.1.0 cluster tag resolves under legacy treedb-cluster path.
+        with patch("remote.request", return_value=None) as request:
+            with self.assertRaises(Pending):
+                proxy("cluster", "v0.1.0", ENGINE_SHA)
+            request.assert_called_once_with(
+                "https://proxy.golang.org/github.com/tree-db/treedb-cluster/@v/v0.1.0.info", optional=True)
 
     def test_proxy_failures_distinguish_lag_from_wrong_origin(self):
         with patch("remote.request", return_value=None):
@@ -195,6 +206,42 @@ class PublicationTest(unittest.TestCase):
             older["sha"] = BENCH_SHA
             with self.assertRaisesRegex(Blocked, "exact version and SHA"):
                 self.remote.bench_cluster(ORIGINAL, None, TAG)
+
+    def test_legacy_contract_digest_and_renamed_cluster_link_preserved(self):
+        current_bytes = Path(contract.__file__).read_bytes()
+        legacy_bytes = current_bytes.replace(b'"cluster": "tree-db/treedb-distributed"', b'"cluster": "tree-db/treedb-cluster"')
+        self.assertEqual(contract.digest(legacy_bytes), "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147")
+        legacy_mod = remote.load_contract(legacy_bytes)
+        self.assertEqual(legacy_mod.REPOS["cluster"], "tree-db/treedb-cluster")
+        with self.assertRaisesRegex(Blocked, "review the release contract"):
+            remote.load_contract(legacy_bytes + b"\n# unreviewed\n")
+
+        # Previously verified v0.1.0 cluster release saved with pre-rename manifest & link refreshes cleanly.
+        self.manifest["repository"] = "tree-db/treedb-cluster"
+        self.manifest["tag"] = "v0.1.0"
+        self.manifest["request"] = dict(ORIGINAL, module_versions=dict(ORIGINAL["module_versions"], cluster="v0.1.0"))
+        self.remote.engine_inputs[TAG] = (POLICY, ORIGINAL, RUNS["consumer-cold"], legacy_mod)
+        expected_runs = dict(self.receipt["runs"], **{"cluster-release": {"run_id": 50, "run_attempt": 1}})
+        previous = {
+            "tag": "v0.1.0",
+            "release_id": 10,
+            "sha": CLUSTER_SHA,
+            "request": self.manifest["request"],
+            "runs": expected_runs,
+            "publisher": {"run_id": 50, "run_attempt": 1},
+            "publication_file": PUBLICATION,
+            "artifacts": {f["name"]: f["digest"] for f in self.files},
+            "link": "https://github.com/tree-db/treedb-cluster/releases/tag/v0.1.0",
+            "evidence": {"cluster-release": {"ok": True}},
+        }
+        with patch("remote.api", return_value=release("v0.1.0", self.files)), \
+             patch("remote.asset_json", side_effect=[self.manifest, self.receipt]), \
+             patch("remote.tag_sha", return_value=CLUSTER_SHA), \
+             patch("remote.proxy") as proxy_mock:
+            refreshed = self.remote.read_publication("cluster", {"tag": TAG}, previous, None)
+        proxy_mock.assert_called_once_with("cluster", "v0.1.0", CLUSTER_SHA)
+        self.assertEqual(refreshed["link"], "https://github.com/tree-db/treedb-distributed/releases/tag/v0.1.0")
+        self.assertEqual(refreshed["evidence"], previous["evidence"])
 
 
 if __name__ == "__main__":

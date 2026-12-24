@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import types
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -18,6 +19,8 @@ import contract
 
 ENGINE = contract.REPOS["engine"]
 MODULES = {k: "treedb.dev" if k == "engine" else "github.com/" + repo for k, repo in contract.REPOS.items()}
+LEGACY_CLUSTER_REPOS = {"v0.1.0": "tree-db/treedb-cluster"}
+LEGACY_CONTRACT_DIGESTS = {"afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"}
 SYNC = ".github/workflows/sync-treedb.yml"
 MANIFEST = "release-manifest.json"
 PROOF = "release-proof.json"
@@ -147,13 +150,15 @@ def tag_sha(repo, tag):
 
 
 def proxy(name, tag, sha):
-    data = request(f"https://proxy.golang.org/{MODULES[name]}/@v/{tag}.info", optional=True)
+    repo = LEGACY_CLUSTER_REPOS.get(tag, contract.REPOS[name]) if name == "cluster" else contract.REPOS[name]
+    module = "treedb.dev" if name == "engine" else "github.com/" + repo
+    data = request(f"https://proxy.golang.org/{module}/@v/{tag}.info", optional=True)
     if data is None:
         raise Pending(f"{name} {tag} is not visible on the Go module proxy")
     info = contract.parse_json(data)
     origin = info.get("Origin") or {}
     check(info["Version"] == tag and origin.get("Hash") == sha and origin.get("VCS") == "git"
-          and origin.get("URL") == "https://github.com/" + contract.REPOS[name]
+          and origin.get("URL") == "https://github.com/" + repo
           and origin.get("Ref", "refs/tags/" + tag) == "refs/tags/" + tag,
           f"{name} Go proxy version or origin does not match the public tag")
 
@@ -185,10 +190,23 @@ def version(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
-def run_identity(run, name, path, run_id):
-    repo = contract.REPOS[name]
+def load_contract(code):
+    normalized = code.replace(b"\r\n", b"\n")
+    current = Path(contract.__file__).read_bytes().replace(b"\r\n", b"\n")
+    if normalized == current:
+        return contract
+    check(contract.digest(normalized) in LEGACY_CONTRACT_DIGESTS,
+          "review the release contract from the tagged engine before processing it")
+    module = types.ModuleType("legacy_contract")
+    exec(compile(normalized, "contract.py", "exec"), module.__dict__)
+    return module
+
+
+def run_identity(run, name, path, run_id, expected_repos=None):
+    allowed = expected_repos or {contract.REPOS[name]}
     check(contract.positive(run_id) and run["id"] == run_id and contract.positive(run["run_attempt"])
-          and run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
+          and run["repository"]["full_name"] == run["head_repository"]["full_name"]
+          and run["repository"]["full_name"] in allowed
           and run["head_branch"] == "main" and contract.matches(run["head_sha"], contract.SHA)
           and run["path"] in (path, f"{path}@refs/heads/main"), "wrong downstream run identity")
 
@@ -222,19 +240,18 @@ class GitHubRemote:
         contract.fields(bundle, {"request", "runs"}, "engine proof")
         pinned = f"/repos/{ENGINE}/contents/.github"
         code = api(f"{pinned}/release/a/contract.py?ref={sha}", raw=True)
-        check(code.replace(b"\r\n", b"\n") == Path(contract.__file__).read_bytes().replace(b"\r\n", b"\n"),
-              "review the release contract from the tagged engine before processing it")
+        verifier = load_contract(code)
         policy_bytes = api(f"{pinned}/release-policy.json?ref={sha}", raw=True).replace(b"\r\n", b"\n")
-        policy = contract.parse_json(policy_bytes)
-        check(type(policy["schema_version"]) is int and policy["schema_version"] == contract.VERSION,
+        policy = verifier.parse_json(policy_bytes)
+        check(type(policy["schema_version"]) is int and policy["schema_version"] == verifier.VERSION,
               "unsupported tagged release policy")
         original, runs = bundle["request"], bundle["runs"]
-        contract.check_request(original, contract.digest(policy_bytes))
+        verifier.check_request(original, verifier.digest(policy_bytes))
         check(original["engine_sha"] == sha and original["module_versions"]["engine"] == tag,
               "engine release proof does not identify the public tag")
         check(set(runs) == set(policy["phases"]["pre-tag"] + policy["phases"]["post-tag"]),
               "engine release proof contains missing or extra run pins")
-        self.engine_inputs[tag] = policy, original, runs["consumer-cold"]
+        self.engine_inputs[tag] = policy, original, runs["consumer-cold"], verifier
         identity = dict(stamp(item, tag), sha=sha, request=original, runs=runs,
                         proof_digest=files[PROOF]["digest"], link=f"https://github.com/{ENGINE}/releases/tag/{tag}")
         if previous:
@@ -243,7 +260,7 @@ class GitHubRemote:
             return previous
         evidence = {}
         for phase in ("pre-tag", "post-tag"):
-            evidence.update(verified(contract.verify(policy, phase, original, runs, self.github)))
+            evidence.update(verified(verifier.verify(policy, phase, original, runs, self.github)))
         return dict(identity, evidence=evidence)
 
     def candidates(self, name, tag, previous):
@@ -275,7 +292,12 @@ class GitHubRemote:
     def read_publication(self, name, engine, previous, cluster):
         tag = engine["tag"]
         repo = contract.REPOS[name]
-        policy, original, cold = self.engine_inputs[tag]
+        engine_input = self.engine_inputs[tag]
+        if len(engine_input) == 4:
+            policy, original, cold, verifier = engine_input
+        else:
+            policy, original, cold = engine_input
+            verifier = contract
         matching = []
         for item, hint in self.candidates(name, tag, previous):
             files = assets(item)
@@ -314,8 +336,12 @@ class GitHubRemote:
         check(name != "bench" or downstream_tag == tag, "bench tag differs from the engine")
         request_data = manifest["request"]
         contract.check_request(request_data, original["policy_sha256"])
-        check(manifest == {"schema_version": contract.VERSION, "request": request_data, "repository": repo,
-                           "commit": sha, "tag": downstream_tag}
+        manifest_repos = {repo, verifier.REPOS[name]}
+        if name == "cluster" and downstream_tag in LEGACY_CLUSTER_REPOS:
+            manifest_repos.add(LEGACY_CLUSTER_REPOS[downstream_tag])
+        check(manifest.get("repository") in manifest_repos
+              and manifest == {"schema_version": contract.VERSION, "request": request_data,
+                               "repository": manifest["repository"], "commit": sha, "tag": downstream_tag}
               and type(manifest["schema_version"]) is int
               and request_data["consumer_shas"][name] == sha
               and request_data["module_versions"][name] == downstream_tag
@@ -340,20 +366,23 @@ class GitHubRemote:
                         artifacts={key: files[key]["digest"] for key in (*conversion, publication_file)},
                         link=f"https://github.com/{repo}/releases/tag/{downstream_tag}")
         if previous:
-            check(identity == {k: v for k, v in previous.items() if k not in ("evidence", "cluster")},
+            allowed_links = {f"https://github.com/{r}/releases/tag/{downstream_tag}" for r in manifest_repos}
+            check({k: v for k, v in identity.items() if k != "link"}
+                  == {k: v for k, v in previous.items() if k not in ("evidence", "cluster", "link")}
+                  and previous.get("link") in allowed_links,
                   "previously verified downstream release identity changed")
             if name == "bench":
                 pin = previous["cluster"]
                 check(tag_sha(contract.REPOS["cluster"], pin["tag"]) == pin["sha"],
                       "previously verified bench cluster tag changed")
                 proxy("cluster", pin["tag"], pin["sha"])
-            return previous
+            return dict(previous, link=identity["link"])
 
         publisher_run = api(f"/repos/{repo}/actions/runs/{publisher['run_id']}")
         publisher_path = SYNC
         if name == "mcp" and pins[slot] == publisher:
             publisher_path = ".github/workflows/release.yml"
-        run_identity(publisher_run, name, publisher_path, publisher["run_id"])
+        run_identity(publisher_run, name, publisher_path, publisher["run_id"], expected_repos=manifest_repos)
         check(publisher_run["run_attempt"] == publisher["run_attempt"] and publisher_run["head_sha"] == sha
               and publisher_run["event"] in ("workflow_dispatch", "repository_dispatch", "schedule"),
               "public publisher run does not match its attempt, event or source")
@@ -366,7 +395,7 @@ class GitHubRemote:
         if publisher_run["status"] != "completed" or release_run["status"] != "completed":
             raise Pending("GitHub release exists and publisher receipt is still in progress")
         check(publisher_run["conclusion"] == "success", "public publisher has not completed successfully")
-        evidence = verified(contract.verify(policy, "publish-" + name, request_data, pins,
+        evidence = verified(verifier.verify(policy, "publish-" + name, request_data, pins,
                                             self.github, engine_request=original))
         public_outputs = self.github.outputs[evidence[slot]["artifact_id"]]
         archive_assets = evidence[slot].get("assets", {})

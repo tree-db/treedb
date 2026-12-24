@@ -2,6 +2,7 @@ package collections
 
 import (
 	"strings"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
@@ -123,24 +124,138 @@ func admitNativeDomainStateRefund(name string, allocator nativeDomainAllocator, 
 	return refund, nil
 }
 
-func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
+// stagedNativeWarmRoot holds a warm COWRootPrepared staged via PrepareInto
+// together with the temporary external lease charging its heap slot until
+// publish or cancel completes. Linking nodes via next avoids uncharged
+// slice allocations when multiple warm domains are staged in one batch.
+type stagedNativeWarmRoot struct {
+	domain          *nativeDomainState
+	prepared        memtable.COWRootPrepared
+	stagingLeaseVal memtable.COWExternalLease
+	stagingLeasePtr *memtable.COWExternalLease
+	hasStagingVal   bool
+	active          bool
+	next            *stagedNativeWarmRoot
+}
+
+func (s *stagedNativeWarmRoot) closeLease() {
+	if s.hasStagingVal {
+		s.stagingLeaseVal.Close()
+		s.hasStagingVal = false
+	} else if s.stagingLeasePtr != nil {
+		s.stagingLeasePtr.Close()
+		s.stagingLeasePtr = nil
+	}
+}
+
+func (s *stagedNativeWarmRoot) cancel() {
+	if s == nil {
+		return
+	}
+	if s.active {
+		s.prepared.Cancel()
+		s.active = false
+	}
+	s.domain = nil
+	s.closeLease()
+}
+
+func (s *stagedNativeWarmRoot) publish() {
+	if s == nil {
+		return
+	}
+	if s.active {
+		root := s.prepared.Publish()
+		s.active = false
+		if s.domain != nil {
+			s.domain.pending = root
+			s.domain = nil
+		}
+	}
+	s.closeLease()
+}
+
+func cancelStagedNativeWarmRoots(head *stagedNativeWarmRoot) {
+	for cur := head; cur != nil; {
+		next := cur.next
+		cur.next = nil
+		cur.cancel()
+		cur = next
+	}
+}
+
+func publishStagedNativeWarmRoots(head *stagedNativeWarmRoot) {
+	for cur := head; cur != nil; {
+		next := cur.next
+		cur.next = nil
+		cur.publish()
+		cur = next
+	}
+}
+
+// stageNativeDomainUpdateObservedWithAdmit prepares a domain state update
+// without publishing warm roots onto their live shared generation.
+//   - Warm roots (base != nil && base.pending != nil): admit a temporary
+//     external lease for stagedNativeWarmRoot, stage via PrepareInto FIRST
+//     (moving the root out of ReservedBytes/MaxInFlightBytes into DeferredBytes
+//     and refunding build-only scratch), THEN admit domain-state metadata.
+//     Returns (domain_with_nil_pending, staged, nil); the caller must either
+//     call staged.publish() once all fallible admissions succeed or
+//     staged.cancel() on any failure.
+//   - Cold roots (base == nil || base.pending == nil): prepare and publish into
+//     a fresh private generation and close its writer FIRST (shedding temporary
+//     preparation peak bytes), THEN admit domain metadata (releasing and
+//     draining the private generation on metadata refusal). Returns
+//     (domain_with_live_pending, nil, nil).
+func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, *stagedNativeWarmRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if base != nil && base.pending != nil {
-		// Warm root: admit domain-state metadata before publishing onto the
-		// live shared generation so a domain admission refusal never leaves
-		// unrefunded history on the live base generation.
+		stagingCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(stagedNativeWarmRoot{})))
+		var (
+			leaseVal memtable.COWExternalLease
+			leasePtr *memtable.COWExternalLease
+			hasVal   bool
+			err      error
+		)
+		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+			leaseVal, err = valAlloc.AcquireExternalValue(stagingCharge)
+			if err != nil {
+				return nil, nil, err
+			}
+			hasVal = true
+		} else {
+			leasePtr, err = allocator.AdmitNativeBytes(stagingCharge)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		staged := &stagedNativeWarmRoot{
+			stagingLeaseVal: leaseVal,
+			stagingLeasePtr: leasePtr,
+			hasStagingVal:   hasVal,
+		}
+		prepareOpts := memtable.COWPrepareOptions{
+			KnownBrandNewKeys: knownBrandNewKeys,
+			PrebuiltBulk:      prebuiltBulk,
+		}
+		if err := base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection); err != nil {
+			staged.closeLease()
+			return nil, nil, err
+		}
+		staged.active = true
+		// Warm root is now staged in DeferredBytes (out of ReservedBytes /
+		// MaxInFlightBytes), so admitting domain metadata does not compete
+		// with the root's in-flight preparation peak.
 		refund, err := admitNativeDomainStateRefund(name, allocator, admit)
 		if err != nil {
-			return nil, err
+			staged.cancel()
+			return nil, nil, err
 		}
-		root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
-		if err != nil {
-			refund.Completion().Complete()
-			return nil, err
-		}
-		return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil
+		domain := newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, nil, refund)
+		staged.domain = domain
+		return domain, staged, nil
 	}
 	// Cold root: prepare and publish into a fresh private generation and close
 	// its writer first so temporary preparation peak bytes are shed before
@@ -148,13 +263,22 @@ func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name st
 	// private generation refcount to 0 and refunds 100% of its bytes.
 	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	refund, err := admitNativeDomainStateRefund(name, allocator, admit)
 	if err != nil {
 		retirement := root.Release()
 		retirement.Drain()
+		return nil, nil, err
+	}
+	return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil, nil
+}
+
+func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
+	domain, staged, err := stageNativeDomainUpdateObservedWithAdmit(base, name, baseRoot, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	if err != nil {
 		return nil, err
 	}
-	return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil
+	staged.publish()
+	return domain, nil
 }

@@ -3,6 +3,7 @@ package collections
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2610,6 +2611,242 @@ func TestW6C5PrepareNativeSinglePrimaryWarmFailedAdmissionZeroHistoryLeak(t *tes
 				after.RetiredBytes != before.RetiredBytes ||
 				after.TotalBytes != before.TotalBytes {
 				t.Fatalf("single-primary warm failAt=%d rep=%d leaked budget while live base stayed pinned: before=%+v after=%+v", failAt, rep, before, after)
+			}
+		}
+	}
+}
+
+func TestW6C5PrepareNativeDomainWarmRootStagesBeforeMetadataAdmitTightInFlight(t *testing.T) {
+	// Use a 4 KiB domain name so domain metadata charge (~4.2 KiB) is large
+	// enough to cleanly exceed a tight MaxInFlightBytes margin if held during
+	// warm root preparation.
+	domainName := "warm_" + strings.Repeat("d", 4096)
+	metaCharge := nativeDomainStateCharge(domainName)
+	stagingCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(stagedNativeWarmRoot{})))
+	if metaCharge < 4096 {
+		t.Fatalf("expected metaCharge >= 4096, got %d", metaCharge)
+	}
+
+	val := make([]byte, 32<<10)
+	for i := range val {
+		val[i] = byte('w')
+	}
+	seedMuts := []memtable.COWMutation{{Key: []byte("k0"), Value: []byte("seed"), Flags: node.FlagInline}}
+	updMuts := []memtable.COWMutation{{Key: []byte("k1"), Value: val, Flags: node.FlagInline}}
+
+	// 1. Measure the exact in-flight Prepare charge of updMuts on a warm base root.
+	probeBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeBase, err := prepareNativeDomainUpdateObservedWithAdmit(nil, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), seedMuts, probeBudget, nil, false, false, nil)
+	if err != nil {
+		probeBudget.Close()
+		t.Fatal(err)
+	}
+	pw, err := memtable.ForkCOWWriter(probeBase.pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	estCharge, err := pw.Estimate(updMuts, memtable.COWPrepareOptions{})
+	pwRet := pw.Close()
+	pwRet.Drain()
+	comp, _ := (nativeDomainLifetime{}).Release(probeBase)
+	comp.Complete()
+	probeBudget.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmInFlight := estCharge.Total()
+
+	// 2. Construct a budget whose MaxInFlightBytes fits:
+	//    - stagingCharge + warmInFlight (warm root stages first, moves out of
+	//      ReservedBytes into DeferredBytes, then admits metaCharge),
+	//    - stagingCharge + metaCharge (after warm root moved to DeferredBytes),
+	//    but does NOT fit stagingCharge + metaCharge + warmInFlight!
+	//    (Also account for baseDom's own metaCharge already held in ReservedBytes.)
+	tightInFlight := metaCharge + stagingCharge + warmInFlight + 1024
+	if tightInFlight >= 2*metaCharge+stagingCharge+warmInFlight {
+		t.Fatalf("setup invariant violated: tightInFlight=%d must be < %d", tightInFlight, 2*metaCharge+stagingCharge+warmInFlight)
+	}
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxInFlightBytes = tightInFlight
+	limits.MaxTotalBytes = 8 << 20
+	limits.MaxRetiredBytes = 8 << 20
+	limits.MaxGenerationBytes = 8 << 20
+
+	b, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b.Close()
+		stats := b.Stats()
+		if stats.TotalBytes != 0 || stats.HistoryBytes != 0 || stats.ReservedBytes != 0 || stats.DeferredBytes != 0 || stats.Generations != 0 {
+			t.Errorf("tight warm-domain budget leaked after Close: %+v", stats)
+		}
+	}()
+
+	baseDom, err := prepareNativeDomainUpdateObservedWithAdmit(nil, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), seedMuts, b, nil, false, false, nil)
+	if err != nil {
+		t.Fatalf("seed cold domain failed: %v", err)
+	}
+	defer func() {
+		c, _ := (nativeDomainLifetime{}).Release(baseDom)
+		c.Complete()
+	}()
+
+	// Verify warm prepare succeeds under tightInFlight (proving metadata is
+	// NOT held in ReservedBytes concurrently with warm root PrepareInto).
+	nextDom, err := prepareNativeDomainUpdateObservedWithAdmit(baseDom, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), updMuts, b, nil, false, false, nil)
+	if err != nil {
+		t.Fatalf("warm prepareNativeDomainUpdateObservedWithAdmit under tight MaxInFlightBytes failed: %v", err)
+	}
+	if rec, ok := nextDom.pending.Get([]byte("k1")); !ok || len(rec.Value) != len(val) {
+		t.Fatalf("updated warm domain missing k1: ok=%t len=%d", ok, len(rec.Value))
+	}
+	nextComp, _ := (nativeDomainLifetime{}).Release(nextDom)
+	nextComp.Complete()
+
+	// 3. When domain metadata admission fails AFTER warm PrepareInto stages,
+	//    Cancel must restore HistoryBytes, ReservedBytes, DeferredBytes,
+	//    RetiredBytes, and TotalBytes byte-for-byte while baseDom stays live.
+	before := b.Stats()
+	for rep := 0; rep < 5; rep++ {
+		// Through w6c5CountingFailAllocator (non-value): call 1 = staging lease,
+		// call 2 = domain metadata descriptor after PrepareInto succeeded.
+		failMeta := &w6c5CountingFailAllocator{
+			NativeSemanticAllocator: b,
+			failAt:                  2,
+		}
+		badDom, err := prepareNativeDomainUpdateObservedWithAdmit(baseDom, domainName, 0, 1, backenddb.OrderedRootStoragePolicy(0), updMuts, failMeta, nil, false, false, nil)
+		if !errors.Is(err, memtable.ErrCOWCapacity) || badDom != nil {
+			if badDom != nil {
+				c, _ := (nativeDomainLifetime{}).Release(badDom)
+				c.Complete()
+			}
+			t.Fatalf("rep=%d expected ErrCOWCapacity on warm metadata refusal, got dom=%v err=%v", rep, badDom, err)
+		}
+		after := b.Stats()
+		if after.HistoryBytes != before.HistoryBytes ||
+			after.ReservedBytes != before.ReservedBytes ||
+			after.DeferredBytes != before.DeferredBytes ||
+			after.RetiredBytes != before.RetiredBytes ||
+			after.TotalBytes != before.TotalBytes {
+			t.Fatalf("rep=%d warm metadata refusal leaked bytes while baseDom stayed live: before=%+v after=%+v", rep, before, after)
+		}
+	}
+}
+
+func TestW6C5PrepareNativeNamedDomainWarmFailedMapAdmissionZeroHistoryLeak(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "named_a", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "named_b", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	_, _, cols, budget := w6c5OpenFixture(t, metas)
+	initDoc := w6c5MarshalDoc(t, "n", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	probe, err := cols[0].nativeJSON.Capture("named_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	colA, _ := base.names.Get("named_a")
+
+	// Seed a warm named domain "idx_warm" onto colA via prepareNativeCollectionChanges.
+	seedNamed := []nativeNamedCollectionChange{{
+		collection:       colA,
+		sourceGeneration: colA.documentGeneration,
+		domains: []nativeNamedDomainChange{{
+			name:                   "idx_warm",
+			expectedInterpretation: 0,
+			entries:                []memtable.COWMutation{{Key: []byte("ik0"), Value: []byte("iv0"), Flags: node.FlagInline}},
+		}},
+	}}
+	warmEngine, err := prepareNativeCollectionChanges(base, nil, seedNamed, false)
+	if err != nil {
+		t.Fatalf("seed named domain failed: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmEngine.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	warmColA, _ := warmEngine.names.Get("named_a")
+	warmIdxDom, _ := warmColA.domains.Get("idx_warm")
+	if warmIdxDom == nil || warmIdxDom.pending == nil {
+		t.Fatal("expected warm live pending named domain idx_warm")
+	}
+
+	bigVal := make([]byte, 16<<10)
+	for i := range bigVal {
+		bigVal[i] = byte('n')
+	}
+	updNamed := []nativeNamedCollectionChange{{
+		collection:       warmColA,
+		sourceGeneration: warmColA.documentGeneration,
+		domains: []nativeNamedDomainChange{{
+			name:                   "idx_warm",
+			expectedInterpretation: warmIdxDom.interpretation,
+			entries:                []memtable.COWMutation{{Key: []byte("ik1"), Value: bigVal, Flags: node.FlagInline}},
+		}},
+	}}
+
+	// Measure total AdmitNativeBytes sites on the generic named-domain path.
+	measure := &w6c5CountingFailAllocator{NativeSemanticAllocator: warmEngine.allocator}
+	cleanNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(warmEngine, measure), nil, updNamed, false)
+	if err != nil {
+		t.Fatalf("clean warm named-domain update failed: %v", err)
+	}
+	if err := finishPrivateNative(cleanNext.Release()); err != nil {
+		t.Fatal(err)
+	}
+	totalAdmits := measure.calls.Load()
+	if totalAdmits < 7 {
+		t.Fatalf("expected >= 7 AdmitNativeBytes sites on warm named-domain update, got %d", totalAdmits)
+	}
+
+	// Inject ErrCOWCapacity at EVERY AdmitNativeBytes site (including all
+	// domain/collection/engine map SetSingle calls after PrepareInto stages
+	// the warm named-domain root). HistoryBytes, ReservedBytes, DeferredBytes,
+	// RetiredBytes, and TotalBytes must return byte-for-byte to baseline!
+	before := budget.Stats()
+	for failAt := int64(1); failAt <= totalAdmits; failAt++ {
+		reps := 1
+		if failAt == totalAdmits {
+			reps = 5
+		}
+		for rep := 0; rep < reps; rep++ {
+			fa := &w6c5CountingFailAllocator{
+				NativeSemanticAllocator: warmEngine.allocator,
+				failAt:                  failAt,
+			}
+			failedNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(warmEngine, fa), nil, updNamed, false)
+			if !errors.Is(err, memtable.ErrCOWCapacity) {
+				if failedNext != nil {
+					_ = finishPrivateNative(failedNext.Release())
+				}
+				t.Fatalf("named-domain failAt=%d rep=%d got err=%v want ErrCOWCapacity", failAt, rep, err)
+			}
+			if failedNext != nil {
+				if ferr := finishPrivateNative(failedNext.Release()); ferr != nil {
+					t.Fatal(ferr)
+				}
+			}
+			after := budget.Stats()
+			if after.HistoryBytes != before.HistoryBytes ||
+				after.ReservedBytes != before.ReservedBytes ||
+				after.DeferredBytes != before.DeferredBytes ||
+				after.RetiredBytes != before.RetiredBytes ||
+				after.TotalBytes != before.TotalBytes {
+				t.Fatalf("named-domain failAt=%d rep=%d leaked budget while warm base stayed live: before=%+v after=%+v", failAt, rep, before, after)
 			}
 		}
 	}

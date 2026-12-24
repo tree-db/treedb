@@ -383,78 +383,23 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	var (
-		domain          *nativeDomainState
-		warmStaged      *memtable.COWRootPrepared
-		stagingLeaseVal memtable.COWExternalLease
-		stagingLeasePtr *memtable.COWExternalLease
-		hasStagingVal   bool
-	)
-	if old != nil && old.pending != nil {
-		if err := validateNativeDomainPrepareArgs(old, "primary", root, interpretation, policy, allocator); err != nil {
-			return next, nil, err
-		}
-		// Charge the temporary COWRootPrepared staging slot before allocating it,
-		// and release the lease only after the staged root is published or canceled.
-		stagingCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
-		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
-			stagingLeaseVal, err = valAlloc.AcquireExternalValue(stagingCharge)
-			if err != nil {
-				return next, nil, err
-			}
-			hasStagingVal = true
-		} else {
-			stagingLeasePtr, err = allocator.AdmitNativeBytes(stagingCharge)
-			if err != nil {
-				return next, nil, err
-			}
-		}
-		defer func() {
-			if hasStagingVal {
-				stagingLeaseVal.Close()
-			} else if stagingLeasePtr != nil {
-				stagingLeasePtr.Close()
-			}
-		}()
-		warmStaged = new(memtable.COWRootPrepared)
-		defer func() {
-			if warmStaged != nil {
-				warmStaged.Cancel()
-			}
-		}()
-		prepareOpts := memtable.COWPrepareOptions{
-			KnownBrandNewKeys: knownBrandNewKeys,
-			PrebuiltBulk:      prebuiltBulk,
-		}
-		if rerr := old.pending.PrepareInto(warmStaged, entries, prepareOpts, reportProjection); rerr != nil {
-			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
-				rerr = &nativeInsertProjectedRefusal{
-					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-					schema:   weak.Make(c.schema),
-				}
-			}
-			return next, nil, rerr
-		}
-		domRefund, rerr := admitNativeDomainStateRefund("primary", allocator, admit)
-		if rerr != nil {
-			return next, nil, rerr
-		}
-		domain = newNativeDomainStateFromPreparedRoot(old, "primary", root, interpretation, policy, nil, domRefund)
+	domain, stagedWarm, err := stageNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
-	} else {
-		domain, err = prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
-		if domain != nil {
-			p.ownedDomains = append(p.ownedDomains, domain)
+	}
+	defer func() {
+		if stagedWarm != nil {
+			stagedWarm.cancel()
 		}
-		if err != nil {
-			if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
-				err = &nativeInsertProjectedRefusal{
-					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-					schema:   weak.Make(c.schema),
-				}
+	}()
+	if err != nil {
+		if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
+			err = &nativeInsertProjectedRefusal{
+				pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+				schema:   weak.Make(c.schema),
 			}
-			return next, nil, err
 		}
+		return next, nil, err
 	}
 	p.domains, err = c.domains.SetSingle("primary", domain, nativeDomainLifetime{}, admit)
 	if err != nil {
@@ -497,9 +442,9 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 	}
 	// Commit point: every structural/map admission has succeeded. Infallibly
 	// publish the staged warm root so no prior failure could leak live history.
-	if warmStaged != nil {
-		domain.pending = warmStaged.Publish()
-		warmStaged = nil
+	if stagedWarm != nil {
+		stagedWarm.publish()
+		stagedWarm = nil
 	}
 	return next, replacement, nil
 }
@@ -728,9 +673,10 @@ func prepareNativeDomainsParallel(
 	inputs []preparedNativeDomainInput,
 	allocator nativeDomainAllocator,
 	reportProjection, knownBrandNewKeys bool,
-) ([]*nativeDomainState, []error) {
+) ([]*nativeDomainState, []*stagedNativeWarmRoot, []error) {
 	domainCount := len(inputs)
 	preparedDomains := make([]*nativeDomainState, domainCount)
+	preparedStaged := make([]*stagedNativeWarmRoot, domainCount)
 	preparedErrs := make([]error, domainCount)
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
 	workers := min(domainCount, max(1, runtime.GOMAXPROCS(0)))
@@ -743,7 +689,7 @@ func prepareNativeDomainsParallel(
 			}
 			in := &inputs[idx]
 			knownBrandNew := knownBrandNewKeys && nativeKnownBrandNewDomain(in.name)
-			preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
+			preparedDomains[idx], preparedStaged[idx], preparedErrs[idx] = stageNativeDomainUpdateObservedWithAdmit(
 				in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt,
 			)
 		}
@@ -760,7 +706,7 @@ func prepareNativeDomainsParallel(
 	}
 	runWorker()
 	wg.Wait()
-	return preparedDomains, preparedErrs
+	return preparedDomains, preparedStaged, preparedErrs
 }
 
 // prepareNativeMultiPrimaryUpdates is the streamlined multi-collection
@@ -1254,6 +1200,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 	}
 	p := next.preparation
 	defer p.sealPrivateBuilders(next)
+	var stagedHead *stagedNativeWarmRoot
+	defer func() {
+		if stagedHead != nil {
+			cancelStagedNativeWarmRoots(stagedHead)
+		}
+	}()
 	allocator := base.allocator
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
 	if base.catalog != nil {
@@ -1398,7 +1350,11 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				}
 			}
 			knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
-			domain, derr := prepareNativeDomainUpdateObservedWithAdmit(old, name, root, interpretation, policy, rows, allocator, admit, reportProjection, knownBrandNew, prebuilt)
+			domain, staged, derr := stageNativeDomainUpdateObservedWithAdmit(old, name, root, interpretation, policy, rows, allocator, admit, reportProjection, knownBrandNew, prebuilt)
+			if staged != nil {
+				staged.next = stagedHead
+				stagedHead = staged
+			}
 			if domain != nil {
 				p.ownedDomains = append(p.ownedDomains, domain)
 			}
@@ -1543,11 +1499,17 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				// stack-allocated for all small multi-domain updates.
 				parallelInputs := make([]preparedNativeDomainInput, len(inputs))
 				copy(parallelInputs, inputs)
+				var preparedStaged []*stagedNativeWarmRoot
 				var preparedErrs []error
-				preparedDomains, preparedErrs = prepareNativeDomainsParallel(parallelInputs, allocator, reportProjection, change.knownBrandNewKeys)
-				// Adopt every non-nil prepared domain before checking errors so
-				// rollback cleanly aborts and refunds every domain's COW lease.
+				preparedDomains, preparedStaged, preparedErrs = prepareNativeDomainsParallel(parallelInputs, allocator, reportProjection, change.knownBrandNewKeys)
+				// Adopt every non-nil prepared domain and staged warm root before
+				// checking errors so rollback cleanly cancels warm roots and
+				// refunds every domain's COW lease.
 				for i := 0; i < domainCount; i++ {
+					if preparedStaged[i] != nil {
+						preparedStaged[i].next = stagedHead
+						stagedHead = preparedStaged[i]
+					}
 					if preparedDomains[i] != nil {
 						p.ownedDomains = append(p.ownedDomains, preparedDomains[i])
 					}
@@ -1573,7 +1535,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					domain = preparedDomains[i]
 				} else {
 					knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
-					domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
+					var staged *stagedNativeWarmRoot
+					domain, staged, err = stageNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
+					if staged != nil {
+						staged.next = stagedHead
+						stagedHead = staged
+					}
 					if domain != nil {
 						p.ownedDomains = append(p.ownedDomains, domain)
 					}
@@ -1675,6 +1642,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		sealed.Retain()
 		next.collections = sealed
 		next.pending = sealed
+	}
+	// Commit point: every domain, collection, and engine admission has
+	// succeeded. Infallibly publish all staged warm roots.
+	if stagedHead != nil {
+		publishStagedNativeWarmRoots(stagedHead)
+		stagedHead = nil
 	}
 	return next, nil
 }

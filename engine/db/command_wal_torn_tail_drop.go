@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -153,7 +154,7 @@ func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDur
 }
 
 func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDropPlan, error) {
-	appliedLSN, storeID, frameCipher, dictLookup, cleanup, err := openRecoveredReadOnlyState(opts)
+	appliedLSN, storeID, frameCipher, vm, dictLookup, cleanup, err := openRecoveredReadOnlyState(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +172,14 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	}
 	if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, frameCipher); err != nil {
 		return nil, err
+	}
+	for _, seg := range segments {
+		if seg.valueLog || !isCommandWALLaneSegment(seg) {
+			continue
+		}
+		if err := commitlog.ValidateNoCurrentIdentityWitnessBeyondLogicalEnd(seg.path); err != nil {
+			return nil, err
+		}
 	}
 	physicalFrames, coveredTailRepairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, appliedLSN, opts.WALMaxSegmentBytes, frameCipher, false)
 	if err != nil {
@@ -248,6 +257,9 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	if len(afterClass.DiscardSuffix) != 0 {
 		return nil, fmt.Errorf("%w: WAL has additional unapplied suffix (first_lsn=%d) besides terminal torn durable tail lsn=%d", ErrRecoveryRequired, afterClass.Diagnostic.FirstDiscardedLSN, tornErr.LSN)
 	}
+	if err := validateRetainedMaterializedRIDsReadOnly(afterClass.CompletePrefix, segments, ridMap, vm, dictLookup, frameCipher); err != nil {
+		return nil, err
+	}
 
 	physStart, physEnd, isFixed, err := commitlog.InspectLogicalTailPhysicalRange(tornErr.SegmentPath, tornErr.StartOffset)
 	if err != nil {
@@ -300,38 +312,108 @@ func validateTornTailBackupPath(dbDir, backupPath string) error {
 	return nil
 }
 
-func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCipher, valuelog.DictLookup, func(), error) {
+func validateRetainedMaterializedRIDsReadOnly(
+	frames []commandWALV2PhysicalFrame,
+	segments []logSegment,
+	ridMap map[uint64]page.ValuePtr,
+	vm *valuelog.Manager,
+	dictLookup valuelog.DictLookup,
+	frameCipher *crypto.FrameCipher,
+) error {
+	var materializedValues map[uint64][]byte
+	ridMapLoaded := ridMap != nil
+	for i := range frames {
+		env := frames[i].Envelope
+		if env.Kind != commitlog.CommandKindRawKVBatch {
+			continue
+		}
+		entries, err := commitlog.DecodeRawKVBatchPayload(env.Payload)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Op != commitlog.RawKVOpSetMaterializedRID {
+				continue
+			}
+			if !ridMapLoaded {
+				ridMap, err = scanValueLogSegmentsWithCipher(segments, dictLookup, frameCipher)
+				if err != nil {
+					return err
+				}
+				ridMapLoaded = true
+			}
+			if ptr, ok := ridMap[entry.RID]; ok {
+				if vm == nil {
+					return fmt.Errorf("%w: missing value-log manager for materialized rid=%d", commitlog.ErrCorrupt, entry.RID)
+				}
+				got, err := vm.Read(ptr)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(got, entry.Value) {
+					return errors.Join(
+						commitlog.ErrCorrupt,
+						fmt.Errorf("%w: rid=%d", ErrCommandWALConflictingValueLogRID, entry.RID),
+					)
+				}
+				continue
+			}
+			if prev, seen := materializedValues[entry.RID]; seen {
+				if !bytes.Equal(prev, entry.Value) {
+					return errors.Join(
+						commitlog.ErrCorrupt,
+						fmt.Errorf("%w: rid=%d", ErrCommandWALConflictingValueLogRID, entry.RID),
+					)
+				}
+				continue
+			}
+			if materializedValues == nil {
+				materializedValues = make(map[uint64][]byte)
+			}
+			materializedValues[entry.RID] = entry.Value
+		}
+	}
+	return nil
+}
+
+func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCipher, *valuelog.Manager, valuelog.DictLookup, func(), error) {
+	if _, err := validateFreelistTopologyGateV2(opts.Dir); err != nil {
+		return 0, 0, nil, nil, nil, nil, err
+	}
 	if err := applyReadOnlyDefaults(&opts); err != nil {
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
+	}
+	if err := ensureNoLegacyMixedWALValueSegments(opts.Dir); err != nil {
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	if err := collectionwal.RequireCleanForReadOnlyOpen(opts.Dir); err != nil {
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	requiresDependencyDirectory, err := requiredFormatFeatureEnabled(opts.Dir, RequiredFeatureDependencyDirectoryV2)
 	if err != nil {
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	var frameCipher *crypto.FrameCipher
 	if opts.EncryptionKeyRing != nil {
 		var fcErr error
 		frameCipher, fcErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
 		if fcErr != nil {
-			return 0, 0, nil, nil, nil, fcErr
+			return 0, 0, nil, nil, nil, nil, fcErr
 		}
 	}
 	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	if handled, err := recoverPrimaryJointSwapWithRegistryV6(opts.Dir, true, valueLogIdentityPins, nil); handled || err != nil {
 		valueLogIdentityPins.Close()
-		return 0, 0, nil, nil, nil, errors.Join(err, ErrRecoveryRequired)
+		return 0, 0, nil, nil, nil, nil, errors.Join(err, ErrRecoveryRequired)
 	}
 	idxPath := filepath.Join(opts.Dir, indexFileName)
 	if _, err := os.Stat(idxPath); err != nil {
 		valueLogIdentityPins.Close()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	if err := resolveIndexChunkSize(&opts); err != nil {
 		valueLogIdentityPins.Close()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
@@ -339,7 +421,7 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	})
 	if err != nil {
 		valueLogIdentityPins.Close()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	p.SetVerifyOnRead(opts.VerifyOnRead)
 
@@ -348,7 +430,7 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	if err != nil {
 		valueLogIdentityPins.Close()
 		_ = p.Close()
-		return 0, 0, nil, nil, nil, wrapReadOnlyValueLogRecoveryError(err)
+		return 0, 0, nil, nil, nil, nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
@@ -357,20 +439,20 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 		_ = vm.Close()
 		valueLogIdentityPins.Close()
 		_ = p.Close()
-		return 0, 0, nil, nil, nil, wrapReadOnlyValueLogRecoveryError(err)
+		return 0, 0, nil, nil, nil, nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
 	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
 		_ = vm.Close()
 		valueLogIdentityPins.Close()
 		_ = p.Close()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	remoteColAssets, remoteColUnregs, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
 	if err != nil {
 		_ = vm.Close()
 		valueLogIdentityPins.Close()
 		_ = p.Close()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 
 	alloc := freelist.New(p, 0)
@@ -414,11 +496,11 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	}
 	if err := db.attachPrimaryArenaV5(gen, opts); err != nil {
 		cleanup()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	if err := db.recoverIndexGen(gen); err != nil {
 		cleanup()
-		return 0, 0, nil, nil, nil, err
+		return 0, 0, nil, nil, nil, nil, err
 	}
 	dictLookup := opts.ValueLog.DictLookup
 	if dictLookup == nil {
@@ -427,7 +509,8 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 			return loadSystemDictBytesFromRoot(p, vm, sysRoot, dictID)
 		}
 	}
-	return db.meta.AppliedCommandLSN, db.storeID, frameCipher, dictLookup, cleanup, nil
+	vm.SetDictLookup(dictLookup)
+	return db.meta.AppliedCommandLSN, db.storeID, frameCipher, vm, dictLookup, cleanup, nil
 }
 
 func writeAndSyncTornTailBackupFromRange(segPath string, physStart, physEnd int64, backupPath string) error {
@@ -467,6 +550,9 @@ func writeAndSyncTornTailBackupFromRange(segPath string, physStart, physEnd int6
 	if writeErr == nil {
 		writeErr = stableio.SyncFile(dst)
 	}
+	if writeErr == nil {
+		_, writeErr = rootpublication.NewStableNamespaceCreationProof(parent, dst, childName)
+	}
 	closeErr := dst.Close()
 	if writeErr != nil {
 		_ = rootpublication.RemoveStableChildFile(parent, childName)
@@ -475,9 +561,6 @@ func writeAndSyncTornTailBackupFromRange(segPath string, physStart, physEnd int6
 	if closeErr != nil {
 		_ = rootpublication.RemoveStableChildFile(parent, childName)
 		return fmt.Errorf("treedb: close torn WAL tail backup %s: %w", backupPath, closeErr)
-	}
-	if err := stableio.SyncFile(parent); err != nil {
-		return fmt.Errorf("treedb: sync backup directory %s: %w", parentDir, err)
 	}
 	return nil
 }

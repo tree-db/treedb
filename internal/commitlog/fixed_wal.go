@@ -2657,6 +2657,30 @@ func InspectLogicalTailPhysicalRange(path string, logicalOffset int64) (physical
 	return last.physical, end, true, nil
 }
 
+// ValidateNoCurrentIdentityWitnessBeyondLogicalEnd verifies that a TDBWAL4
+// segment (including one that appears logically empty) contains no valid
+// current-identity extent or footer witness beyond its parsed physical end.
+// Non-TDBWAL4 segments return nil.
+func ValidateNoCurrentIdentityWitnessBeyondLogicalEnd(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	state, _, err := loadFixedWAL(f)
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		return nil
+	}
+	defer state.releaseReaderSlices()
+	if !state.v4 {
+		return nil
+	}
+	return ensureNoCurrentIdentityWitnessBeyond(f, state.identity, state.physical, state.capacity)
+}
+
 // ensureNoCurrentIdentityWitnessBeyond scans [start, capacity) at 32-byte
 // alignment (covering 64-byte fixedWALAlignment) for any valid current-identity
 // extent header or footer witness in a TDBWAL4 container.

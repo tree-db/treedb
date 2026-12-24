@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"slices"
+
+	"treedb.dev/internal/crypto"
 )
 
 const (
@@ -518,7 +520,8 @@ func ValidateStreamTerminalTornTail(path string, segmentStart int64, maxSegmentB
 	if rawOuter&segmentFlagCompressed != 0 {
 		return ErrCommandWALV2CompressedRecordUnsupported
 	}
-	outerLen := uint64(rawOuter)
+	encrypted := rawOuter&segmentFlagEncrypted != 0
+	outerLen := uint64(rawOuter & segmentLenMask)
 	maxFrame := uint64(EffectiveMaxFrameSize(maxSegmentBytes))
 	if outerLen < uint64(commandFrameHeaderSize) || (maxFrame > 0 && outerLen > maxFrame) {
 		return fmt.Errorf("%w: stream terminal tail outer length=%d out of bounds (max=%d)", ErrCorrupt, outerLen, maxFrame)
@@ -542,6 +545,9 @@ func ValidateStreamTerminalTornTail(path string, segmentStart int64, maxSegmentB
 	precondLen := uint64(binary.LittleEndian.Uint32(hdr[64:68]))
 	assertLen := uint64(binary.LittleEndian.Uint32(hdr[68:72]))
 	expectedOuterLen := uint64(commandFrameHeaderSize) + payloadLen + extRefsLen + precondLen + assertLen
+	if encrypted {
+		expectedOuterLen += uint64(crypto.FrameOverhead)
+	}
 	if outerLen != expectedOuterLen {
 		return fmt.Errorf("%w: stream terminal tail outer length=%d mismatches V2 header declared length=%d", ErrCorrupt, outerLen, expectedOuterLen)
 	}

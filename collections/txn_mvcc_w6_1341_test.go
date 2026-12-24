@@ -3048,6 +3048,223 @@ func TestTxnKeyVerIncrementalStaleReclaimBelowHardCapW6C4(t *testing.T) {
 	}
 }
 
+func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
+	t.Run("pinned_old_snapshot_skips_lock_free_with_zero_scans", func(t *testing.T) {
+		mgr := &CollectionManager{}
+		mgr.txnSeq.Store(1)
+		defer mgr.resetTxnVersionTrackingLocked()
+
+		cs := getTxnCommitState(mgr)
+		oldTx := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{"pinned": {name: "pinned"}},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+		const totalKeys = 5000
+		writes := make(map[string]txnStagedWrite, totalKeys)
+		for i := 0; i < totalKeys; i++ {
+			k := fmt.Sprintf("pin-key-%05d", i)
+			writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+		}
+		w := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{
+				"pinned": {name: "pinned", hasWrites: true, writes: writes},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(w, w.startSeq)
+		seq := mgr.txnSeq.Add(1) // seq=2 > oldTx.startSeq=1
+		w.recordCommittedKeysLocked(seq)
+		if err := w.closeLocked(false); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+
+		if got := cs.totalKeyVer.Load(); got < txnKeyVerIncrementalPruneThreshold {
+			t.Fatalf("expected totalKeyVer >= %d, got %d", txnKeyVerIncrementalPruneThreshold, got)
+		}
+
+		// Reset observability counters and run repeated incremental sweeps +
+		// commits while oldTx pins minSeq=1 below every retained version (>= 2).
+		cs.incrementalPruneLocks.Store(0)
+		cs.incrementalPruneEntries.Store(0)
+		for i := 0; i < 64; i++ {
+			if freed := cs.pruneStaleIncremental(0, 1); freed != 0 {
+				t.Fatalf("sweep %d unexpectedly freed %d live-pinned entries", i, freed)
+			}
+		}
+		for i := 0; i < 10; i++ {
+			k := fmt.Sprintf("pin-extra-%d", i)
+			w2 := &Transaction{
+				manager:     mgr,
+				startSeq:    1,
+				commitState: cs,
+				collections: map[string]*txnCollectionState{
+					"pinned": {
+						name:      "pinned",
+						hasWrites: true,
+						writes:    map[string]txnStagedWrite{k: {op: txnOpPut, docID: []byte(k)}},
+					},
+				},
+			}
+			mgr.activeTxnCount.Add(1)
+			mgr.registerActiveTxn(w2, w2.startSeq)
+			seq2 := mgr.txnSeq.Add(1)
+			w2.recordCommittedKeysLocked(seq2)
+			if err := w2.closeLocked(false); err != nil {
+				t.Fatalf("close extra writer %d: %v", i, err)
+			}
+		}
+
+		if locks := cs.incrementalPruneLocks.Load(); locks != 0 {
+			t.Fatalf("expected 0 shard locks when old snapshot pins minSeq below all versions, got %d", locks)
+		}
+		if entries := cs.incrementalPruneEntries.Load(); entries != 0 {
+			t.Fatalf("expected 0 scanned entries when old snapshot pins minSeq below all versions, got %d", entries)
+		}
+		if err := oldTx.closeLocked(false); err != nil {
+			t.Fatalf("close oldTx: %v", err)
+		}
+	})
+
+	t.Run("large_stale_shard_bounded_budget_and_minVer_advance", func(t *testing.T) {
+		mgr := &CollectionManager{}
+		mgr.txnSeq.Store(1)
+		defer mgr.resetTxnVersionTrackingLocked()
+
+		cs := getTxnCommitState(mgr)
+		oldTx := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{"budget": {name: "budget"}},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+		// Collect 500 stale keys on target shard 0, plus 20 live keys on shard 0,
+		// plus 4200 live keys on other shards so totalKeyVer stays >= 4096.
+		const (
+			targetShard = 0
+			staleCount  = 500
+			liveOnZero  = 20
+			otherLive   = 4200
+		)
+		staleWrites := make(map[string]txnStagedWrite, staleCount)
+		liveWrites := make(map[string]txnStagedWrite, liveOnZero+otherLive)
+		for i := 0; len(staleWrites) < staleCount; i++ {
+			k := fmt.Sprintf("stale-s0-%d", i)
+			if txnKeyShardIndex("budget", k) == targetShard {
+				staleWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+			}
+		}
+		liveZeroCount := 0
+		otherCount := 0
+		for i := 0; liveZeroCount < liveOnZero || otherCount < otherLive; i++ {
+			k := fmt.Sprintf("live-k-%d", i)
+			idx := txnKeyShardIndex("budget", k)
+			if idx == targetShard {
+				if liveZeroCount < liveOnZero {
+					liveWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+					liveZeroCount++
+				}
+			} else if otherCount < otherLive {
+				liveWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+				otherCount++
+			}
+		}
+
+		// Record 500 stale entries at ver=2 on shard 0.
+		wStale := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{
+				"budget": {name: "budget", hasWrites: true, writes: staleWrites},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(wStale, wStale.startSeq)
+		wStale.recordCommittedKeysLocked(2)
+		mgr.unregisterActiveTxn(wStale)
+		mgr.activeTxnCount.Add(-1)
+
+		// Record live entries at ver=50 (20 on shard 0, 4200 on shards 1..63).
+		mgr.txnSeq.Store(50)
+		wLive := &Transaction{
+			manager:     mgr,
+			startSeq:    1,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{
+				"budget": {name: "budget", hasWrites: true, writes: liveWrites},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(wLive, wLive.startSeq)
+		wLive.recordCommittedKeysLocked(50)
+		mgr.unregisterActiveTxn(wLive)
+		mgr.activeTxnCount.Add(-1)
+
+		s0 := &cs.shards[targetShard]
+		if got := s0.minVerAtomic.Load(); got != 2 {
+			t.Fatalf("expected shard 0 minVerAtomic=2 before pruning, got %d", got)
+		}
+
+		// Sweep with minSeq=10: every individual call must examine at most
+		// txnKeyVerIncrementalPruneMaxEntries (128) entries, and bounded
+		// successive calls must reclaim all 500 stale entries and advance
+		// shard 0 minVerAtomic to 50.
+		totalFreed := 0
+		calls := 0
+		for calls = 0; calls < 32 && s0.minVerAtomic.Load() <= 10; calls++ {
+			beforeEntries := cs.incrementalPruneEntries.Load()
+			freed := cs.pruneStaleIncremental(0, 10)
+			examined := cs.incrementalPruneEntries.Load() - beforeEntries
+			if examined > txnKeyVerIncrementalPruneMaxEntries {
+				t.Fatalf("call %d examined %d entries > budget %d", calls, examined, txnKeyVerIncrementalPruneMaxEntries)
+			}
+			totalFreed += freed
+		}
+		if totalFreed != staleCount {
+			t.Fatalf("expected totalFreed=%d across bounded sweeps, got %d (calls=%d)", staleCount, totalFreed, calls)
+		}
+		if calls < 4 {
+			t.Fatalf("expected >= 4 bounded calls to reclaim %d stale entries at budget %d, got %d", staleCount, txnKeyVerIncrementalPruneMaxEntries, calls)
+		}
+		if got := s0.minVerAtomic.Load(); got != 50 {
+			t.Fatalf("expected shard 0 minVerAtomic to advance to 50 after completing prune, got %d", got)
+		}
+		s0.mu.Lock()
+		rem := len(s0.keyVer)
+		s0.mu.Unlock()
+		if rem != liveOnZero {
+			t.Fatalf("expected %d live entries remaining on shard 0, got %d", liveOnZero, rem)
+		}
+
+		// Once minVerAtomic advanced to 50 > minSeq (10), subsequent calls must
+		// skip lock-free with 0 locks and 0 entries examined.
+		locksBefore := cs.incrementalPruneLocks.Load()
+		entriesBefore := cs.incrementalPruneEntries.Load()
+		if freed := cs.pruneStaleIncremental(0, 10); freed != 0 {
+			t.Fatalf("unexpected freed=%d after minVer advanced above minSeq", freed)
+		}
+		if cs.incrementalPruneLocks.Load() != locksBefore || cs.incrementalPruneEntries.Load() != entriesBefore {
+			t.Fatalf("expected lock-free skip after minVer advanced to 50: locks delta=%d entries delta=%d",
+				cs.incrementalPruneLocks.Load()-locksBefore, cs.incrementalPruneEntries.Load()-entriesBefore)
+		}
+
+		if err := oldTx.closeLocked(false); err != nil {
+			t.Fatalf("close oldTx: %v", err)
+		}
+	})
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

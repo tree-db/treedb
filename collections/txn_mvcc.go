@@ -186,14 +186,15 @@ type txnRowLockWaiter struct {
 }
 
 const (
-	txnKeyVerShards                    = 64
-	txnKeyVerMaxEntries                = 65536
-	txnKeyVerHardMaxEntries            = 4 * 1024 * 1024
-	txnKeyVerShardMaxEntries           = txnKeyVerMaxEntries / txnKeyVerShards
-	txnKeyVerShardHardMaxEntries       = txnKeyVerHardMaxEntries / txnKeyVerShards
-	txnKeyVerIncrementalPruneThreshold = 4096
-	txnKeyVerIncrementalPruneShards    = 2
-	txnCollectionVerPruneThreshold     = 1024
+	txnKeyVerShards                     = 64
+	txnKeyVerMaxEntries                 = 65536
+	txnKeyVerHardMaxEntries             = 4 * 1024 * 1024
+	txnKeyVerShardMaxEntries            = txnKeyVerMaxEntries / txnKeyVerShards
+	txnKeyVerShardHardMaxEntries        = txnKeyVerHardMaxEntries / txnKeyVerShards
+	txnKeyVerIncrementalPruneThreshold  = 4096
+	txnKeyVerIncrementalPruneShards     = 2
+	txnKeyVerIncrementalPruneMaxEntries = 128
+	txnCollectionVerPruneThreshold      = 1024
 )
 
 type txnKeyVerEntry struct {
@@ -201,31 +202,48 @@ type txnKeyVerEntry struct {
 }
 
 type txnKeyVerShard struct {
-	mu           sync.Mutex
-	keyVer       map[txnKeyID]*txnKeyVerEntry
-	inFlight     map[txnKeyID]*txnInFlightSlot
-	pruneAt      int
-	peakEntries  int
-	inFlightPeak int
-	evictedSeq   uint64
-	_            [64]byte // cache-line padding to prevent false sharing across shards
+	mu                    sync.Mutex
+	keyVer                map[txnKeyID]*txnKeyVerEntry
+	inFlight              map[txnKeyID]*txnInFlightSlot
+	pruneAt               int
+	peakEntries           int
+	inFlightPeak          int
+	evictedSeq            uint64
+	minVer                uint64
+	minVerAtomic          atomic.Uint64
+	pruneScannedSeq       uint64
+	pruneScannedSeqAtomic atomic.Uint64
+	pruneEmptyScans       uint8
+	_                     [64]byte // cache-line padding to prevent false sharing across shards
+}
+
+func (s *txnKeyVerShard) setMinVerLocked(ver uint64) {
+	s.minVer = ver
+	s.minVerAtomic.Store(ver)
+}
+
+func (s *txnKeyVerShard) setPruneScannedSeqLocked(seq uint64) {
+	s.pruneScannedSeq = seq
+	s.pruneScannedSeqAtomic.Store(seq)
 }
 
 type txnCommitShardTable struct {
-	shards            [txnKeyVerShards]txnKeyVerShard
-	dirtyMask         atomic.Uint64
-	nativeSeqFence    sync.RWMutex
-	colVerMu          sync.Mutex
-	colVerDirty       atomic.Bool
-	inFlightCols      map[string]int
-	collectionVer     map[string]uint64
-	colVerPruneAt     int
-	inFlightCount     atomic.Int64
-	commitSerialized  atomic.Bool
-	evictedSeqMax     atomic.Uint64
-	totalKeyVer       atomic.Int64
-	reclaimShardScans atomic.Uint64
-	pruneCursor       atomic.Uint32
+	shards                  [txnKeyVerShards]txnKeyVerShard
+	dirtyMask               atomic.Uint64
+	nativeSeqFence          sync.RWMutex
+	colVerMu                sync.Mutex
+	colVerDirty             atomic.Bool
+	inFlightCols            map[string]int
+	collectionVer           map[string]uint64
+	colVerPruneAt           int
+	inFlightCount           atomic.Int64
+	commitSerialized        atomic.Bool
+	evictedSeqMax           atomic.Uint64
+	totalKeyVer             atomic.Int64
+	reclaimShardScans       atomic.Uint64
+	pruneCursor             atomic.Uint32
+	incrementalPruneLocks   atomic.Uint64
+	incrementalPruneEntries atomic.Uint64
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
@@ -297,12 +315,20 @@ func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 
 func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
 	deleted := 0
+	var minRemaining uint64
 	for k, e := range s.keyVer {
 		if e == nil || e.ver <= minSeq {
 			delete(s.keyVer, k)
 			deleted++
+			continue
+		}
+		if minRemaining == 0 || e.ver < minRemaining {
+			minRemaining = e.ver
 		}
 	}
+	s.setMinVerLocked(minRemaining)
+	s.setPruneScannedSeqLocked(0)
+	s.pruneEmptyScans = 0
 	if deleted > 0 {
 		cs.totalKeyVer.Add(-int64(deleted))
 	}
@@ -310,10 +336,12 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 }
 
 // pruneStaleIncremental performs a bounded non-blocking TryLock sweep over up
-// to txnKeyVerIncrementalPruneShards dirty non-held shards when totalKeyVer is
-// above txnKeyVerIncrementalPruneThreshold. It only deletes entries <= minSeq
-// and never advances any eviction watermark, preventing cold shards from
-// accumulating unbounded stale entries under continuous overlapping traffic.
+// to txnKeyVerIncrementalPruneShards dirty non-held shards (capped at
+// txnKeyVerIncrementalPruneMaxEntries total entries examined per call) when
+// totalKeyVer is above txnKeyVerIncrementalPruneThreshold. Shards whose
+// conservative lower bound minVerAtomic is 0 or > minSeq are skipped lock-free
+// in O(1) without acquiring s.mu. It only deletes entries <= minSeq and never
+// advances any eviction watermark.
 func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uint64) int {
 	if cs.totalKeyVer.Load() < txnKeyVerIncrementalPruneThreshold {
 		return 0
@@ -325,18 +353,63 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 	start := int(cs.pruneCursor.Add(txnKeyVerIncrementalPruneShards)-txnKeyVerIncrementalPruneShards) & (txnKeyVerShards - 1)
 	reclaimed := 0
 	probed := 0
-	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards; step++ {
+	budget := txnKeyVerIncrementalPruneMaxEntries
+	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards && budget > 0; step++ {
 		idx := (start + step) & (txnKeyVerShards - 1)
 		if dirty&(uint64(1)<<uint(idx)) == 0 {
 			continue
 		}
 		s := &cs.shards[idx]
+		// Lock-free O(1) skip when empty, when every retained entry has
+		// ver > minSeq (e.g. an old snapshot pins minSeq below all versions),
+		// or when bounded sampling already confirmed no stale entries at minSeq.
+		if minV := s.minVerAtomic.Load(); minV == 0 || minSeq < minV || minSeq <= s.pruneScannedSeqAtomic.Load() {
+			continue
+		}
 		if !s.mu.TryLock() {
 			continue
 		}
+		cs.incrementalPruneLocks.Add(1)
 		probed++
-		if len(s.keyVer) > 0 {
-			if deleted := cs.pruneStaleShardLocked(s, minSeq); deleted > 0 {
+		if len(s.keyVer) > 0 && s.minVer != 0 && minSeq >= s.minVer && minSeq > s.pruneScannedSeq {
+			deleted := 0
+			examined := 0
+			var minRemaining uint64
+			completed := true
+			for k, e := range s.keyVer {
+				if examined >= budget {
+					completed = false
+					break
+				}
+				examined++
+				if e == nil || e.ver <= minSeq {
+					delete(s.keyVer, k)
+					deleted++
+					continue
+				}
+				if minRemaining == 0 || e.ver < minRemaining {
+					minRemaining = e.ver
+				}
+			}
+			budget -= examined
+			if examined > 0 {
+				cs.incrementalPruneEntries.Add(uint64(examined))
+			}
+			if completed {
+				s.setMinVerLocked(minRemaining)
+				s.setPruneScannedSeqLocked(0)
+				s.pruneEmptyScans = 0
+			} else if deleted > 0 {
+				s.pruneEmptyScans = 0
+			} else {
+				s.pruneEmptyScans++
+				if s.pruneEmptyScans >= 2 {
+					s.setPruneScannedSeqLocked(minSeq)
+					s.pruneEmptyScans = 0
+				}
+			}
+			if deleted > 0 {
+				cs.totalKeyVer.Add(-int64(deleted))
 				reclaimed += deleted
 				updateShardPruneAtLocked(s)
 				if len(s.keyVer) == 0 && s.peakEntries > txnKeyVerShardMaxEntries {
@@ -344,6 +417,10 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					s.peakEntries = 0
 				}
 			}
+		} else if len(s.keyVer) == 0 && s.minVer != 0 {
+			s.setMinVerLocked(0)
+			s.setPruneScannedSeqLocked(0)
+			s.pruneEmptyScans = 0
 		}
 		s.mu.Unlock()
 	}
@@ -407,6 +484,9 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	// bucket backing is released promptly to GC.
 	s.keyVer = nil
 	s.peakEntries = 0
+	s.setMinVerLocked(0)
+	s.setPruneScannedSeqLocked(0)
+	s.pruneEmptyScans = 0
 	if freed > 0 {
 		cs.totalKeyVer.Add(-int64(freed))
 	}
@@ -483,6 +563,9 @@ func (cs *txnCommitShardTable) reset() {
 		s.peakEntries = 0
 		s.evictedSeq = 0
 		s.pruneAt = 0
+		s.setMinVerLocked(0)
+		s.setPruneScannedSeqLocked(0)
+		s.pruneEmptyScans = 0
 		if len(s.inFlight) > 0 || s.inFlightPeak > txnKeyVerShardMaxEntries {
 			stillDirty |= uint64(1) << uint(idx)
 		}
@@ -4623,6 +4706,9 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			// retain an entire InsertBatch idSlab after tx closes.
 			ownedKey := txnKeyID{collection: k.collection, docID: strings.Clone(k.docID)}
 			s.keyVer[ownedKey] = &txnKeyVerEntry{ver: newSeq}
+			if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
+				s.setMinVerLocked(newSeq)
+			}
 			if n := len(s.keyVer); n > s.peakEntries {
 				s.peakEntries = n
 			}

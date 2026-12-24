@@ -49,7 +49,7 @@ func leafLaneReadKey(i int) []byte {
 }
 
 func leafLaneReadValue(prefix string, i int) []byte {
-	return []byte(fmt.Sprintf("%s-%06d", prefix, i))
+	return append([]byte(fmt.Sprintf("%s-%06d-", prefix, i)), bytes.Repeat([]byte{'x'}, 180)...)
 }
 
 func writeLeafLaneReadBatch(t *testing.T, db *DB, count int, prefix string) map[string][]byte {
@@ -239,7 +239,7 @@ func requireLeafLaneReadSurfaces(t *testing.T, db *DB, model map[string][]byte, 
 }
 
 func TestLeafPageLogLanes_ReadSurfacesNoCacheAndReadOnlyOpen(t *testing.T) {
-	const count = 4096
+	const count = 24576
 	for _, cacheEntries := range []int{-1, 128} {
 		cacheEntries := cacheEntries
 		name := "cache_enabled"
@@ -310,7 +310,7 @@ func TestLeafPageLogLanes_ReadSurfacesNoCacheAndReadOnlyOpen(t *testing.T) {
 }
 
 func TestLeafPageLogLanes_IteratorSnapshotSurvivesMultiLaneGC(t *testing.T) {
-	const count = 4096
+	const count = 24576
 	db, leafLog, _ := openLeafLogLaneReadTestDB(t, -1)
 	defer func() {
 		_ = db.Close()

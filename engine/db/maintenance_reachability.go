@@ -1277,7 +1277,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 							wr.outerLeafRecords++
 							wr.outerLeafBytes += int64(page.PageSize)
-							for _, ptr := range frameSummary.SubIndexPtrs(itemPtr.GroupedSubIndex()) {
+							subPtrs := frameSummary.SubIndexPtrs(itemPtr.GroupedSubIndex())
+							if len(subPtrs) > 0 {
+								wr.recordsScanned += int64(len(subPtrs))
+							} else {
+								wr.recordsScanned++
+							}
+							for _, ptr := range subPtrs {
 								appendSummaryPtr(item, ptr)
 							}
 						}

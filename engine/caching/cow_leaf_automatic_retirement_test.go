@@ -1,7 +1,9 @@
 package caching
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,12 +19,39 @@ func TestPrivateCOWLeafAutomaticSourceRetirement(t *testing.T) {
 	cache, backend := privateCOWPackFixture(t)
 	// Ordinary writes and checkpoints create partly-live active sources. No setup
 	// rotation closes a selected writer, and no external reader pins the old tree.
-	privateCOWPackWrite(t, cache, backend.DB, 1, 4096)
+	// Exceed minSpanCountForPerWorkerLeafLogLane (32) and
+	// spanNativeMinOpBytesForPerWorkerLeafLogLane (4 MiB) so parallel apply
+	// creates sealed source generations naturally without manual rotation.
+	privateCOWPackWriteLarge := func(round, count int) {
+		t.Helper()
+		f := &cowPressureRolloverFixture{db: cache, backend: backend.DB}
+		for start := 0; start < count; start += 4096 {
+			end := start + 4096
+			if end > count {
+				end = count
+			}
+			b := cache.NewBatchWithSize(4096)
+			for i := start; i < end; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("pack-%05d", i)), bytes.Repeat([]byte{byte(round)}, 192)); err != nil {
+					_ = b.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := f.write(b, true, nil); err != nil {
+				_ = b.Close()
+				t.Fatal(err)
+			}
+			_ = b.Close()
+		}
+	}
+	privateCOWPackWriteLarge(1, 24576)
 	if err := cache.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
+	// Overwrite half of generation 1 across rounds so it remains partly live
+	// (not 100% dead whole-generation GC) and aged past minPublishedAgeCommits.
 	for round := 2; round <= 4; round++ {
-		privateCOWPackWrite(t, cache, backend.DB, round, 2048)
+		privateCOWPackWriteLarge(round, 12288)
 		if err := cache.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
@@ -151,9 +180,9 @@ func TestPrivateCOWLeafAutomaticSourceRetirement(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	for key, want := range map[string]byte{"pack-00000": 4, "pack-03000": 1} {
+	for key, want := range map[string]byte{"pack-00000": 4, "pack-20000": 1} {
 		got, err := reopened.Get([]byte(key))
-		if err != nil || len(got) != 128 || got[0] != want {
+		if err != nil || len(got) != 192 || got[0] != want {
 			t.Fatalf("reopened %s: %x err=%v", key, got, err)
 		}
 	}

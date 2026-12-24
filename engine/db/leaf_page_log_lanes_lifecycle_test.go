@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,12 +36,27 @@ func TestLeafLogSeqAllocatorRejectsSegmentIDExhaustion(t *testing.T) {
 }
 
 func TestLeafPageLogLanes_SmallSegmentCurrentSetAndRefreshBounded(t *testing.T) {
-	db, leafLog, opts := openLeafLogLaneGCTestDB(t, 32<<10)
+	db, leafLog, opts := openLeafLogLaneGCTestDB(t, 128<<10)
 	defer closeLeafLogLaneGCTestDB(t, db, leafLog)
 
+	writeLaneBatch := func(prefix string) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := 0; i < 24576; i++ {
+			key := []byte(fmt.Sprintf("key-%06d", i))
+			val := append([]byte(fmt.Sprintf("%s-%06d-", prefix, i)), bytes.Repeat([]byte{'x'}, 180)...)
+			if err := b.Set(key, val); err != nil {
+				t.Fatalf("Set %s %d: %v", prefix, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write %s: %v", prefix, err)
+		}
+	}
 	refreshBefore := db.valueLogManager.RefreshScanCount()
-	putBatch(t, db, 0, 4096, "base")
-	putBatch(t, db, 0, 4096, "final")
+	writeLaneBatch("base")
+	writeLaneBatch("final")
 	if got, want := db.valueLogManager.RefreshScanCount(), refreshBefore; got != want {
 		t.Fatalf("multi-lane writes triggered value-log refresh scans: before=%d after=%d", want, got)
 	}

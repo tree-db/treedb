@@ -406,7 +406,7 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	enforceLeafCap := isLeafPackFastAutoIntent(packIntent)
 	if requestedK > 0 {
 		k := normalizeLeafGenerationPackLeafFrameK(requestedK)
-		if packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
+		if (packIntent.Goal == compresspolicy.GoalReadLatency || isLeafPackFastAutoIntent(packIntent)) && packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
 			k = packDec.MaxFrameK
 		}
 		return k
@@ -1000,8 +1000,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
 		writer.leafBlockZSTDLevel = blockZSTDLevel
-		writer.blockBatchMaxKLimit = packDec.MaxFrameK
-		writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency || opts.LeafFrameK <= 0 {
+			writer.blockBatchMaxKLimit = packDec.MaxFrameK
+			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
+		}
 		if leafDictID != 0 && len(leafDictBytes) > 0 {
 			writer.SetLeafDictMode(leafDictID, leafDictBytes, leafDictUseRawPages)
 		}

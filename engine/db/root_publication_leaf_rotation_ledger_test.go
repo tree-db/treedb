@@ -797,6 +797,7 @@ func TestRootPublicationLeafRotationLedgerPublishAndEnsurePathsRecordLeafLane(t 
 func TestRootPublicationLeafRotationLedgerAfterUnreachableGenerationGC(t *testing.T) {
 	dir := t.TempDir()
 	d, log := openNativeBuildProjectionTestDB(t, dir)
+	d.SetLeafPageLog(&failingStartLeafPageLog{registeredLeafPageLog: log})
 	closed := false
 	t.Cleanup(func() {
 		if !closed {

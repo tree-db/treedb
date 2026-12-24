@@ -33,15 +33,24 @@ func leafMaintenanceOptions(dir string) Options {
 
 func leafMaintenanceWrite(t *testing.T, db *DB, round int) {
 	t.Helper()
-	b := db.NewBatch()
-	defer b.Close()
-	for i := 0; i < 4096; i++ {
-		if err := b.Set([]byte(fmt.Sprintf("leaf-maintenance-%08d", i)), bytes.Repeat([]byte{byte(round + i%251)}, 128)); err != nil {
+	// Exceed spanNativeMinOpBytesForPerWorkerLeafLogLane (4 MiB) and
+	// minSpanCountForPerWorkerLeafLogLane (32) across bounded batches so
+	// parallel apply keeps independent active leaf writers.
+	for start := 0; start < 24576; start += 4096 {
+		b := db.NewBatch()
+		for i := start; i < start+4096; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("leaf-maintenance-%08d", i)), bytes.Repeat([]byte{byte(round + i%251)}, 250)); err != nil {
+				_ = b.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			_ = b.Close()
 			t.Fatal(err)
 		}
-	}
-	if err := b.Write(); err != nil {
-		t.Fatal(err)
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.Checkpoint(); err != nil {
 		t.Fatal(err)
@@ -122,7 +131,7 @@ func TestValueLogGCNoopPreservesIndependentLeafWriters(t *testing.T) {
 	}
 	for _, i := range []int{0, 2048, 4095} {
 		got, err := db.Get([]byte(fmt.Sprintf("leaf-maintenance-%08d", i)))
-		want := bytes.Repeat([]byte{byte(postGCRound + i%251)}, 128)
+		want := bytes.Repeat([]byte{byte(postGCRound + i%251)}, 250)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopen key%d: got=%x err=%v", i, got, err)
 		}

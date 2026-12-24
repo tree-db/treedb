@@ -1054,6 +1054,18 @@ func leafPageLogCreatedSegments(log LeafPageLog) ([]LeafPageLogSegment, error) {
 	return sanitizeLeafPageLogCreatedSegments(out), nil
 }
 
+func (l replayInlineLeafPageLog) CurrentLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	if l.appender == nil {
+		return nil, nil
+	}
+	l.appender.mu.Lock()
+	defer l.appender.mu.Unlock()
+	if l.appender.writer == nil {
+		return nil, nil
+	}
+	return l.appender.writer.CurrentLeafPageLogSegmentsSnapshot()
+}
+
 func leafPageLogCurrentSegments(log LeafPageLog) ([]LeafPageLogSegment, error) {
 	if log == nil {
 		return nil, nil

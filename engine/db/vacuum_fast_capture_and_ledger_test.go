@@ -899,3 +899,93 @@ func TestLeafGenerationLedger_AdvanceIncarnationRejectsStaleStateVersion(t *test
 		t.Fatalf("unexpected rebased ledger state: valid=%v basis=%+v want %+v", validAfterMatch, gotBasis, nextBasis)
 	}
 }
+
+func TestVacuumIndexOnline_PrimaryOverlayFlattenedInvalidatesVlogCaches(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	opts.IndexPrimaryDirectory = true
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, d)
+
+	// Base segment 1 holds a pointer that will be kept; base segment 2 holds a
+	// pointer that an overlay tombstone/overwrite will hide.
+	livePtr := appendPointersInNewSegment(t, d.dir, 0, 1, 10_000, 1, func(int) []byte {
+		return []byte("primary-overlay-live-payload")
+	})[0]
+	hiddenPtr := appendPointersInNewSegment(t, d.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("primary-overlay-hidden-payload")
+	})[0]
+	appendPointersInNewSegment(t, d.dir, 0, 3, 30_000, 1, func(int) []byte {
+		return []byte("primary-overlay-active-head")
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k-live"), livePtr); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.SetPointer([]byte("k-hide"), hiddenPtr); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint base: %v", err)
+	}
+
+	// Delete k-hide in an overlay commit on top of the PRIMARY base.
+	if err := d.DeleteSync([]byte("k-hide")); err != nil {
+		t.Fatalf("DeleteSync(k-hide): %v", err)
+	}
+	// Warm the ledger/tracker before vacuum.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("pre-vacuum CompactStoragePlan: %v", err)
+	}
+
+	hadOverlay := false
+	if st := d.State(); st != nil && st.primaryRoot != nil && st.primaryRoot.dataCommit < st.CommitSeq {
+		hadOverlay = true
+	}
+
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+
+	// Post-vacuum fresh reachability must match live refs: livePtr retained,
+	// hiddenPtr absent. If an overlay was flattened, neither tracker nor ledger
+	// may retain a stale count for hiddenPtr.FileID.
+	if hadOverlay {
+		if l := d.existingValueLogSegmentLedger(); l != nil {
+			l.mu.RLock()
+			stillValid := l.valid
+			l.mu.RUnlock()
+			if stillValid {
+				t.Fatal("expected valueLogSegmentLedger invalidated after vacuum flattened PRIMARY overlay")
+			}
+		}
+	}
+	freshRefs, err := d.referencedValueLogSegments(context.Background())
+	if err != nil {
+		t.Fatalf("post-vacuum referencedValueLogSegments: %v", err)
+	}
+	if _, hasLive := freshRefs[livePtr.FileID]; !hasLive {
+		t.Fatalf("expected livePtr.FileID=%d in post-vacuum refs: %v", livePtr.FileID, freshRefs)
+	}
+	if _, hasHidden := freshRefs[hiddenPtr.FileID]; hasHidden {
+		t.Fatalf("expected hiddenPtr.FileID=%d absent after flattening overlay: %v", hiddenPtr.FileID, freshRefs)
+	}
+}

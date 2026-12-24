@@ -460,11 +460,15 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 	explicitNonAutoProfile := stmt.HasCompactBalanceProfile && stmt.CompactBalanceProfile != collections.CompressionBalanceAuto
 	isNative := c.connector.mgr.UsesNativeCommandWALApply()
 	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		overrideProfile := collections.CompressionBalanceAuto
+		if stmt.HasCompactBalanceProfile {
+			overrideProfile = targetProfile
+		}
 		compactOpts := collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts:   true,
 			GlobalSortMerge:        stmt.CompactMode != "quick" && len(collections.CollectionOrderByColumns(meta)) > 0,
 			Force:                  stmt.CompactMode == "exhaustive",
-			BalanceProfile:         targetProfile,
+			BalanceProfile:         overrideProfile,
 			OverrideBalanceProfile: stmt.HasCompactBalanceProfile,
 		}
 		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {

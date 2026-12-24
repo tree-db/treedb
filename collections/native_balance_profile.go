@@ -65,7 +65,7 @@ func (p *nativeBalanceProfileMutation) PrepareNativePublication(latest backenddb
 	}
 	next, err := prepareNativeBalanceProfileReplacement(base, old, newMeta, effects)
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{}, err
+		return backenddb.NativeFinalizedPublication{State: next}, err
 	}
 	collection, _ := next.collections.Get(old.incarnation)
 	(nativeCollectionLifetime{}).Retain(collection)
@@ -178,15 +178,21 @@ func (c *Collection) nativeSetBalanceProfile(ctx context.Context, profile Compre
 	if c.manager == nil || c.manager.isClosing() {
 		return backenddb.ErrClosed
 	}
+	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.manager == nil || c.manager.isClosing() {
+		return backenddb.ErrClosed
+	}
 	unlockSchema, err := c.lockCollectionSchemaWriteWithContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlockSchema()
 
-	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
-		return err
-	}
 	unlockVector := c.lockVectorIndexMutation()
 	defer unlockVector()
 

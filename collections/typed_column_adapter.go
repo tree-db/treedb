@@ -692,6 +692,9 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 		if field.ValueType == ColumnStoreValueFloat32Vector {
 			// Non-column_graph float32_vector columns participate in CP8's
 			// joint auto-selection (Raw uncompressed vs ByteSplit+codec).
+			// Encoding is cleared to 0 at the BuildColumnPart builder boundary
+			// in buildTypedColumnAdapterPartFromPreparedBatch so production
+			// definition validation and FP32ImageEncodedUpperBound remain strict.
 			def.Compression = typedcolumn.CompressionNone
 			def.CompressionSet = false
 		} else if opts.DefaultCompressionOnlySupported {
@@ -1671,6 +1674,19 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
+	if opts.AutoCodec {
+		for i := range columns {
+			if columns[i].Field.ValueType != ColumnStoreValueFloat32Vector || opts.isVectorIndexedField(columns[i].Field) {
+				continue
+			}
+			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+			if i+1 < len(partOpts.Columns) &&
+				partOpts.Columns[i+1].Name == columns[i].Definition.Name &&
+				partOpts.Columns[i+1].Encoding == typedcolumn.EncodingRawFloat32Vector {
+				partOpts.Columns[i+1].Encoding = 0
+			}
+		}
+	}
 	part, err := typedcolumn.BuildColumnPart(opts.PartID, partOpts, batch)
 	if err != nil {
 		return nil, err
@@ -1679,6 +1695,7 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 		synced := append([]typedColumnAdapterColumn(nil), columns...)
 		for i := range synced {
 			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
+				synced[i].Definition.Encoding = built.Definition.Encoding
 				synced[i].Definition.Compression = built.Definition.Compression
 			}
 		}
@@ -6761,6 +6778,21 @@ func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstruction(sele
 			return typedColumnPartDecodedValues{}, fmt.Errorf("collections: point reconstruction missing vector column %q", column.Definition.Name)
 		}
 		if err := validateTypedColumnPointFloat32(raw, p.Part.Descriptor.RowCount); err != nil {
+			// Mixed AutoCodec float32_vector parts (raw/none block 0 + later
+			// byte-split or compressed block) must fall back to full decoding.
+			hasMixed := false
+			for _, blk := range raw.Blocks {
+				if blk.Descriptor.Encoding == typedcolumn.EncodingByteSplitFloat32Vector ||
+					blk.Granule.Encoding == typedcolumn.EncodingByteSplitFloat32Vector ||
+					blk.Descriptor.Compression != typedcolumn.CompressionNone ||
+					blk.Granule.Compression != typedcolumn.CompressionNone {
+					hasMixed = true
+					break
+				}
+			}
+			if hasMixed {
+				continue
+			}
 			return typedColumnPartDecodedValues{}, err
 		}
 		if rawColumns == nil {
@@ -17105,7 +17137,11 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 
 		if col.Field.ValueType == ColumnStoreValueFloat32Vector &&
 			col.Definition.Encoding == typedcolumn.EncodingRawFloat32Vector &&
-			col.Definition.Compression == typedcolumn.CompressionNone {
+			col.Definition.Compression == typedcolumn.CompressionNone &&
+			blockDesc.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blockDesc.Compression == typedcolumn.CompressionNone &&
+			blockGranule.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blockGranule.Compression == typedcolumn.CompressionNone {
 			rowBytes, err := typedColumnAdapterDenseBytes(1, colDef.FixedWidthElements, 4)
 			if err != nil {
 				return nil, true, err
@@ -17739,7 +17775,9 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 			}
 		case col.Field.ValueType == ColumnStoreValueFloat32Vector &&
 			col.Definition.Encoding == typedcolumn.EncodingRawFloat32Vector &&
-			col.Definition.Compression == typedcolumn.CompressionNone:
+			col.Definition.Compression == typedcolumn.CompressionNone &&
+			blk.granule.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blk.granule.Compression == typedcolumn.CompressionNone:
 			rowBytes, err := typedColumnAdapterDenseBytes(1, partCol.definition.FixedWidthElements, 4)
 			if err != nil {
 				return nil, true, err

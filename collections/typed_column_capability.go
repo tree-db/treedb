@@ -652,16 +652,33 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
+func typedColumnProductionBlockEncodingCompatible(wantEncoding, actualEncoding typedcolumn.Encoding) bool {
+	if actualEncoding == wantEncoding {
+		return true
+	}
+	// Non-indexed float32_vector columns may switch between raw and byte-split
+	// encodings across blocks under AutoCodec while column.Definition.Encoding
+	// records block 0's encoding.
+	return (wantEncoding == typedcolumn.EncodingRawFloat32Vector || wantEncoding == typedcolumn.EncodingByteSplitFloat32Vector) &&
+		(actualEncoding == typedcolumn.EncodingRawFloat32Vector || actualEncoding == typedcolumn.EncodingByteSplitFloat32Vector)
+}
+
 func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, explicitUncompressedRequest bool, blocks []typedcolumn.ColumnBlock) error {
 	if err := validateTypedColumnProductionCompression(requestedCompression); err != nil {
 		return err
 	}
 	for i, block := range blocks {
-		if block.Descriptor.Encoding != wantEncoding {
+		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Descriptor.Encoding) {
 			return fmt.Errorf("%w: field %q block %d descriptor encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, wantEncoding)
 		}
-		if block.Granule.Encoding != wantEncoding {
+		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Granule.Encoding) {
 			return fmt.Errorf("%w: field %q block %d granule encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Granule.Encoding, wantEncoding)
+		}
+		if block.Descriptor.Encoding != block.Granule.Encoding {
+			return fmt.Errorf("%w: field %q block %d descriptor/granule encoding mismatch %s/%s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, block.Granule.Encoding)
+		}
+		if block.Descriptor.Encoding == typedcolumn.EncodingRawFloat32Vector && block.Descriptor.Compression != typedcolumn.CompressionNone {
+			return fmt.Errorf("%w: field %q block %d raw_float32_vector cannot be compressed (got %s)", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Compression)
 		}
 		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Descriptor.Compression, explicitUncompressedRequest, block.Descriptor.StoredBytes, block.Descriptor.RawBytes, "descriptor"); err != nil {
 			return err
@@ -684,6 +701,9 @@ func validateTypedColumnProductionActualCompression(label string, blockIndex int
 	// while permitting heterogeneous legal codecs across subsequent blocks;
 	// keep explicit uncompressed requests strictly rejecting compressed blocks.
 	if explicitUncompressedRequest && actualCompression != typedcolumn.CompressionNone {
+		if requestedCompression != typedcolumn.CompressionNone {
+			return fmt.Errorf("%w: field %q block %d %s compression=%s rejected by explicit uncompressed request (column definition compression=%s)", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
+		}
 		return fmt.Errorf("%w: field %q block %d %s compression=%s not admitted by requested compression=%s", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
 	}
 	if actualCompression == typedcolumn.CompressionNone {

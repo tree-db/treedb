@@ -113,6 +113,7 @@ const (
 // fields fall back to policy/profile defaults.
 type AutoCodecOptions struct {
 	Profile               AutoCodecProfile
+	BalanceProfile        compresspolicy.BalanceProfile
 	Goal                  compresspolicy.CompressionGoal
 	HasGoal               bool
 	Tier                  compresspolicy.LifecycleTier
@@ -142,26 +143,9 @@ func normalizeAutoCodecOptionsForBlock(opts AutoCodecOptions, blockBytes int) (n
 }
 
 func normalizeAutoCodecOptionsForBlockClass(opts AutoCodecOptions, blockBytes int, class compresspolicy.ColumnarBlockClass) (normalizedAutoCodecOptions, error) {
-	var intent compresspolicy.Intent
-	if opts.HasGoal {
-		if !opts.Goal.Valid() {
-			return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: unsupported autocodec compression goal %d", opts.Goal)
-		}
-		intent = compresspolicy.Intent{
-			Goal: opts.Goal,
-			Tier: opts.Tier,
-		}
-	} else {
-		switch opts.Profile {
-		case AutoCodecBalanced:
-			intent, _ = compresspolicy.ColumnarProfileIntent("balanced")
-		case AutoCodecSpeed:
-			intent, _ = compresspolicy.ColumnarProfileIntent("speed")
-		case AutoCodecDensity:
-			intent, _ = compresspolicy.ColumnarProfileIntent("density")
-		default:
-			return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
-		}
+	intent, err := resolveAutoCodecIntent(opts)
+	if err != nil {
+		return normalizedAutoCodecOptions{}, err
 	}
 
 	spec := compresspolicy.ResolveColumnarSpecForClass(intent, blockBytes, class)
@@ -409,25 +393,34 @@ func encodeAutoBlockWithClassAndLogicalSize(dst, raw []byte, opts AutoCodecOptio
 }
 
 func resolveAutoCodecIntent(opts AutoCodecOptions) (compresspolicy.Intent, error) {
+	if !opts.BalanceProfile.Valid() {
+		return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec balance profile %d", opts.BalanceProfile)
+	}
 	if opts.HasGoal {
 		if !opts.Goal.Valid() {
 			return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec compression goal %d", opts.Goal)
 		}
-		return compresspolicy.Intent{Goal: opts.Goal, Tier: opts.Tier}, nil
+		return compresspolicy.Intent{
+			Goal:           opts.Goal,
+			Tier:           opts.Tier,
+			BalanceProfile: opts.BalanceProfile,
+		}, nil
 	}
+	var intent compresspolicy.Intent
 	switch opts.Profile {
 	case AutoCodecBalanced:
-		intent, _ := compresspolicy.ColumnarProfileIntent("balanced")
-		return intent, nil
+		intent, _ = compresspolicy.ColumnarProfileIntent("balanced")
 	case AutoCodecSpeed:
-		intent, _ := compresspolicy.ColumnarProfileIntent("speed")
-		return intent, nil
+		intent, _ = compresspolicy.ColumnarProfileIntent("speed")
 	case AutoCodecDensity:
-		intent, _ := compresspolicy.ColumnarProfileIntent("density")
-		return intent, nil
+		intent, _ = compresspolicy.ColumnarProfileIntent("density")
 	default:
 		return compresspolicy.Intent{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
 	}
+	if opts.BalanceProfile != compresspolicy.BalanceAuto {
+		intent.BalanceProfile = opts.BalanceProfile
+	}
+	return intent, nil
 }
 
 func autoCodecCandidateID(actual Compression, level compresspolicy.ZSTDLevelHint) compresspolicy.CandidateID {

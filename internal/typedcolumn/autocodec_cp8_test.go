@@ -706,6 +706,60 @@ func TestAutoCodec_ZSTDExtraSavingsRatio_SingleCandidateRespectsEncodeCeiling(t 
 	}
 }
 
+func TestAutoCodec_BalanceProfilePreservedInResolveIntent(t *testing.T) {
+	readHeavyOpts := AutoCodecOptions{
+		HasGoal:        true,
+		Goal:           compresspolicy.GoalBalanced,
+		Tier:           compresspolicy.TierGen1ColumnL1,
+		BalanceProfile: compresspolicy.BalanceReadHeavyFullSection,
+	}
+	fastOpts := AutoCodecOptions{
+		HasGoal:        true,
+		Goal:           compresspolicy.GoalBalanced,
+		Tier:           compresspolicy.TierGen1ColumnL1,
+		BalanceProfile: compresspolicy.BalanceBalancedPreferFast,
+	}
+
+	rhIntent, rhProf, rhSpec, err := resolveAutoCodecBalanceObjective(readHeavyOpts, compresspolicy.ColumnarBlockRegular)
+	if err != nil {
+		t.Fatalf("resolveAutoCodecBalanceObjective(read_heavy): %v", err)
+	}
+	fastIntent, fastProf, fastSpec, err := resolveAutoCodecBalanceObjective(fastOpts, compresspolicy.ColumnarBlockRegular)
+	if err != nil {
+		t.Fatalf("resolveAutoCodecBalanceObjective(balanced_prefer_fast): %v", err)
+	}
+	if rhIntent.BalanceProfile != compresspolicy.BalanceReadHeavyFullSection || rhProf != compresspolicy.BalanceReadHeavyFullSection {
+		t.Fatalf("read_heavy BalanceProfile lost: intent=%v prof=%v", rhIntent.BalanceProfile, rhProf)
+	}
+	if fastIntent.BalanceProfile != compresspolicy.BalanceBalancedPreferFast || fastProf != compresspolicy.BalanceBalancedPreferFast {
+		t.Fatalf("balanced_prefer_fast BalanceProfile lost: intent=%v prof=%v", fastIntent.BalanceProfile, fastProf)
+	}
+	if rhSpec.EncodeTimeWeight != 0.05 || fastSpec.EncodeTimeWeight != 0.35 {
+		t.Fatalf("unexpected EncodeTimeWeight: read_heavy=%v balanced_prefer_fast=%v (want 0.05 vs 0.35)", rhSpec.EncodeTimeWeight, fastSpec.EncodeTimeWeight)
+	}
+
+	// Also verify HasGoal=false preserves explicit BalanceProfile.
+	profileOnly := AutoCodecOptions{
+		Profile:        AutoCodecBalanced,
+		BalanceProfile: compresspolicy.BalanceReadHeavyFullSection,
+	}
+	gotIntent, err := resolveAutoCodecIntent(profileOnly)
+	if err != nil {
+		t.Fatalf("resolveAutoCodecIntent(profileOnly): %v", err)
+	}
+	if gotIntent.BalanceProfile != compresspolicy.BalanceReadHeavyFullSection {
+		t.Fatalf("profileOnly BalanceProfile=%v want read_heavy_full_section", gotIntent.BalanceProfile)
+	}
+
+	// Invalid BalanceProfile fails closed.
+	if _, err := resolveAutoCodecIntent(AutoCodecOptions{BalanceProfile: compresspolicy.BalanceProfile(99)}); err == nil {
+		t.Fatal("expected invalid BalanceProfile to fail resolveAutoCodecIntent")
+	}
+	if _, err := normalizeAutoCodecOptions(AutoCodecOptions{BalanceProfile: compresspolicy.BalanceProfile(99)}); err == nil {
+		t.Fatal("expected invalid BalanceProfile to fail normalizeAutoCodecOptions")
+	}
+}
+
 func TestFSSTDecodeIntoBounded_ZeroMaxBytesWithNonEmptySrc(t *testing.T) {
 	var tbl FSSTTable
 	tbl.Count = 1

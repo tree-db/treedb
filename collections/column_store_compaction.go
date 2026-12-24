@@ -216,6 +216,13 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	if !opts.BalanceProfile.Valid() {
 		return stats, fmt.Errorf("collections: unsupported compaction balance profile %d", opts.BalanceProfile)
 	}
+	if opts.AutoCodecProfile != "" {
+		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)
+		if err != nil {
+			return stats, err
+		}
+		opts.AutoCodecProfile = canonicalProfile
+	}
 	if (opts.OverrideBalanceProfile || opts.BalanceProfile != CompressionBalanceAuto) && (opts.CompressionGoal != CompressionGoalAuto || opts.AutoCodecProfile != "") {
 		return stats, fmt.Errorf("collections: conflicting compaction overrides: balance_profile=%s cannot be combined with compression_goal=%s or auto_codec_profile=%q", opts.BalanceProfile, opts.CompressionGoal, opts.AutoCodecProfile)
 	}
@@ -391,11 +398,16 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 	} else if opts.CompressionGoal != CompressionGoalAuto {
 		effectiveGoal = opts.CompressionGoal
 		effectiveBalanceProfile = CompressionBalanceAuto
+	} else if opts.AutoCodecProfile != "" {
+		effectiveBalanceProfile = CompressionBalanceAuto
+		effectiveGoal = CompressionGoalAuto
 	}
 	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
 		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 	} else if opts.TypedColumnCompression == "" {
-		if opts.OverrideBalanceProfile && opts.BalanceProfile == CompressionBalanceAuto {
+		if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
+			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		} else if opts.OverrideBalanceProfile && opts.BalanceProfile == CompressionBalanceAuto {
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 		} else if opts.AutoCodecProfile != "" {
 			if state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
@@ -404,8 +416,6 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 				state.cfg.CompressionGoal != CompressionGoalAuto {
 				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 			}
-		} else if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
-			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 		} else if effectiveBalanceProfile != CompressionBalanceAuto || effectiveGoal != CompressionGoalAuto {
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 		} else {

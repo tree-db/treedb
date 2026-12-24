@@ -710,6 +710,11 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		return nil, err
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
+	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
+	if err != nil {
+		return nil, err
+	}
+	out.TypedColumnCompression = typedColumnCompression
 	effectiveOff := out.CompressionGoal == CompressionGoalOff
 	if effectiveOff {
 		if typedColumnCompressionDefault || out.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
@@ -723,12 +728,13 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 			out.CompressionPolicy = TypedColumnTieredAutoCodec
 		}
 	}
-	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
+	typedColumnSectionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression)
+	typedColumnSectionCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_section_compression", out.TypedColumnSectionCompression)
 	if err != nil {
 		return nil, err
 	}
-	out.TypedColumnCompression = typedColumnCompression
-	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) ||
+	out.TypedColumnSectionCompression = typedColumnSectionCompression
+	if typedColumnSectionDefault ||
 		(effectiveOff && out.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionAuto) {
 		if effectiveOff {
 			out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
@@ -740,12 +746,6 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		} else {
 			out.TypedColumnSectionCompression = out.TypedColumnCompression
 		}
-	} else {
-		typedColumnSectionCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_section_compression", out.TypedColumnSectionCompression)
-		if err != nil {
-			return nil, err
-		}
-		out.TypedColumnSectionCompression = typedColumnSectionCompression
 	}
 	if out.ActiveManifest != nil {
 		normalizeColumnManifestIdentityFormat(out.ActiveManifest)

@@ -33293,6 +33293,9 @@ func normalizedCollectionMetaDiff(expected, actual CollectionMeta) string {
 	if !slices.EqualFunc(expected.TextIndexes, actual.TextIndexes, textIndexDefinitionValuesEqual) {
 		return "text_indexes"
 	}
+	if sameCollectionMetaIgnoringBalanceProfile(expected, actual) {
+		return "balance_profile"
+	}
 	if sameCollectionMetaIgnoringColumnManifestProgress(expected, actual) {
 		return "manifest_progress"
 	}

@@ -1,6 +1,8 @@
 package kv_test
 
 import (
+	"bytes"
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 
 	"treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/kv"
 )
 
 func TestPublicCompressionBalanceProfiles_AllConstructorsReopenAndRootFacade(t *testing.T) {
@@ -277,4 +280,99 @@ func TestPublicCompressionBalanceProfiles_AllConstructorsReopenAndRootFacade(t *
 			t.Fatalf("Close(legacyDB): %v", err)
 		}
 	})
+}
+
+func TestOpenBackend_CallerBalanceProfileAutoOverridesPersisted(t *testing.T) {
+	t.Setenv("TREEDB_COMPRESSION_PROFILE", "")
+	_ = os.Unsetenv("TREEDB_COMPRESSION_PROFILE")
+	t.Setenv("TREEDB_COMPRESSION_GOAL", "")
+	_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")
+
+	dir := t.TempDir()
+	opts := kv.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	opts.ValueLog.BalanceProfile = kv.CompressionBalanceOff
+	opts.ValueLog.PointerThreshold = 64
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundStorageCompactionInterval = -1
+
+	d, err := kv.Open(opts)
+	if err != nil {
+		t.Fatalf("kv.Open(off): %v", err)
+	}
+	payload := bytes.Repeat([]byte("open-backend-auto-override-"), 256)
+	for i := 0; i < 16; i++ {
+		key := []byte(strings.Repeat("k", 4) + string(rune('a'+i)))
+		if err := d.Set(key, payload); err != nil {
+			_ = d.Close()
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	cfgBefore, ok, err := treedbdb.LoadFormatConfig(dir)
+	if err != nil || !ok || cfgBefore.CompressionProfile != "off" {
+		t.Fatalf("expected persisted compression_profile=off, got ok=%t err=%v profile=%q", ok, err, cfgBefore.CompressionProfile)
+	}
+
+	// Control: bare OpenBackend without CallerBalanceProfile must apply persisted "off".
+	bareOpts := kv.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	bareOpts.ValueLog.BalanceProfile = kv.CompressionBalanceAuto
+	bareOpts.BackgroundCheckpointInterval = -1
+	bareOpts.BackgroundCheckpointIdleDuration = -1
+	bareOpts.BackgroundStorageCompactionInterval = -1
+	bareBackend, bareCleanup, err := kv.OpenBackend(bareOpts)
+	if err != nil {
+		t.Fatalf("kv.OpenBackend(bare): %v", err)
+	}
+	bareStats, bareRewriteErr := bareBackend.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+		BatchSize: 16,
+	})
+	bareCloseErr := bareCleanup()
+	if bareRewriteErr != nil {
+		t.Fatalf("bare ValueLogRewriteOnline: %v", bareRewriteErr)
+	}
+	if bareCloseErr != nil {
+		t.Fatalf("bare cleanup: %v", bareCloseErr)
+	}
+	if bareStats.CompressionCounters.SkipReason != "policy_disabled" || bareStats.CompressionCounters.WinnerCodec != "raw" {
+		t.Fatalf("expected bare OpenBackend to apply persisted off, got counters=%+v", bareStats.CompressionCounters)
+	}
+
+	// Explicit CallerBalanceProfile=true with BalanceAuto must NOT be overridden by persisted "off".
+	reopenOpts := kv.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	reopenOpts.ValueLog.BalanceProfile = kv.CompressionBalanceAuto
+	reopenOpts.ValueLogIntent.CallerBalanceProfile = true
+	reopenOpts.BackgroundCheckpointInterval = -1
+	reopenOpts.BackgroundCheckpointIdleDuration = -1
+	reopenOpts.BackgroundStorageCompactionInterval = -1
+
+	backend, cleanup, err := kv.OpenBackend(reopenOpts)
+	if err != nil {
+		t.Fatalf("kv.OpenBackend(explicit auto): %v", err)
+	}
+	stats, rewriteErr := backend.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+		BatchSize: 16,
+	})
+	closeErr := cleanup()
+	if rewriteErr != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", rewriteErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("cleanup: %v", closeErr)
+	}
+	if stats.CompressionCounters.SkipReason == "policy_disabled" || stats.CompressionCounters.WinnerCodec == "raw" {
+		t.Fatalf("expected explicit CallerBalanceProfile=true + BalanceAuto to override persisted off, got counters=%+v before=%d after=%d copied=%d", stats.CompressionCounters, stats.BytesBefore, stats.BytesAfter, stats.RecordsCopied)
+	}
+
+	cfgAfter, ok, err := treedbdb.LoadFormatConfig(dir)
+	if err != nil || !ok || cfgAfter.CompressionProfile != "off" {
+		t.Fatalf("runtime override clobbered persisted compression_profile: ok=%t err=%v profile=%q", ok, err, cfgAfter.CompressionProfile)
+	}
 }

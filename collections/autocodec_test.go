@@ -8,6 +8,8 @@ import (
 	"math"
 	"sync"
 	"testing"
+
+	"treedb.dev/internal/compresspolicy"
 )
 
 func makeCollectionsAutoCodecNumericBlock(size int) []byte {
@@ -314,5 +316,85 @@ func TestAutoCodecCompressionGoalPublicAPIMonotonicity(t *testing.T) {
 	}
 	if _, _, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{CompressionGoal: CompressionGoalBalanced, Tier: AutoCodecTier(99)}); err == nil {
 		t.Fatal("expected error for unsupported AutoCodecTier")
+	}
+
+	// Off must still validate invalid sibling fields.
+	offInvalidCases := []AutoCodecOptions{
+		{CompressionGoal: CompressionGoalOff, BalanceProfile: CompressionBalanceProfile(99)},
+		{BalanceProfile: CompressionBalanceOff, CompressionGoal: CompressionGoal(99)},
+		{CompressionGoal: CompressionGoalOff, Tier: AutoCodecTier(99)},
+		{BalanceProfile: CompressionBalanceOff, Profile: AutoCodecProfile(99)},
+	}
+	for i, opts := range offInvalidCases {
+		if _, _, err := EncodeAutoBlock(nil, log64k, opts); err == nil {
+			t.Fatalf("case %d: expected Off with invalid sibling field %+v to fail", i, opts)
+		}
+	}
+
+	// resolveTypedColumnAutoCodecOptions forwards BalanceProfile faithfully.
+	rhCfg := ColumnStoreConfig{BalanceProfile: CompressionBalanceReadHeavyFullSection}
+	fastCfg := ColumnStoreConfig{BalanceProfile: CompressionBalanceBalancedPreferFast}
+	rhOpts, err := resolveTypedColumnAutoCodecOptions(rhCfg)
+	if err != nil {
+		t.Fatalf("resolveTypedColumnAutoCodecOptions(read_heavy): %v", err)
+	}
+	fastOpts, err := resolveTypedColumnAutoCodecOptions(fastCfg)
+	if err != nil {
+		t.Fatalf("resolveTypedColumnAutoCodecOptions(balanced_prefer_fast): %v", err)
+	}
+	if rhOpts.BalanceProfile != compresspolicy.BalanceReadHeavyFullSection {
+		t.Fatalf("read_heavy BalanceProfile=%v want read_heavy_full_section", rhOpts.BalanceProfile)
+	}
+	if fastOpts.BalanceProfile != compresspolicy.BalanceBalancedPreferFast {
+		t.Fatalf("balanced_prefer_fast BalanceProfile=%v want balanced_prefer_fast", fastOpts.BalanceProfile)
+	}
+
+	// effectiveOff normalization canonicalizes "AUTO" / " auto ".
+	offAutoCfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "")
+	offAutoCfg.CompressionGoal = CompressionGoalOff
+	offAutoCfg.TypedColumnCompression = " AUTO "
+	offAutoCfg.TypedColumnSectionCompression = "auto"
+	normOffAuto, err := normalizeColumnStoreConfig("prb_off_auto", offAutoCfg)
+	if err != nil {
+		t.Fatalf("normalizeColumnStoreConfig(off + AUTO): %v", err)
+	}
+	if normOffAuto.TypedColumnCompression != ColumnStoreTypedColumnCompressionNone ||
+		normOffAuto.TypedColumnSectionCompression != ColumnStoreTypedColumnCompressionNone {
+		t.Fatalf("expected none/none for effectiveOff + AUTO, got (%q, %q)", normOffAuto.TypedColumnCompression, normOffAuto.TypedColumnSectionCompression)
+	}
+
+	// normalizedCollectionMetaDiff distinguishes BalanceProfile-only diff from manifest_progress.
+	baseMeta := CollectionMeta{
+		Name: "prb_meta_diff",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:        true,
+				BalanceProfile: CompressionBalanceBalanced,
+				Columns:        []ColumnStoreColumn{{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart}},
+			},
+		},
+	}
+	bpDiffMeta := copyCollectionMeta(baseMeta)
+	bpCfg := bpDiffMeta.Options.ColumnStore.copy()
+	bpCfg.BalanceProfile = CompressionBalanceReadHeavyFullSection
+	bpDiffMeta.Options.ColumnStore = &bpCfg
+	if diff := normalizedCollectionMetaDiff(baseMeta, bpDiffMeta); diff != "balance_profile" {
+		t.Fatalf("normalizedCollectionMetaDiff(BalanceProfile-only) = %q want %q", diff, "balance_profile")
+	}
+
+	// Whitespace-only AutoCodecProfile must not falsely conflict with BalanceProfile pre-native dispatch.
+	var nilDBCol Collection
+	if _, err := nilDBCol.columnStoreCompactWithLockTimeout(nil, ColumnStoreCompactOptions{
+		BalanceProfile:   CompressionBalanceBalanced,
+		AutoCodecProfile: "   ",
+	}, 0); err != errCollectionDBNil {
+		t.Fatalf("expected whitespace-only AutoCodecProfile to pass conflict check and hit errCollectionDBNil, got %v", err)
+	}
+	if _, err := nilDBCol.columnStoreCompactWithLockTimeout(nil, ColumnStoreCompactOptions{
+		BalanceProfile:   CompressionBalanceBalanced,
+		AutoCodecProfile: "bogus",
+	}, 0); err == nil || err == errCollectionDBNil {
+		t.Fatalf("expected invalid AutoCodecProfile to fail pre-native validation, got %v", err)
 	}
 }

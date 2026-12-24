@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -754,5 +755,138 @@ func TestCompressPolicyAggregateMetadataHonorsOff(t *testing.T) {
 	}
 	if got := rawAuto[headerSize]; got != tcamV5CodecMinLZChunked {
 		t.Fatalf("Auto codec=%d want minlz(%d)", got, tcamV5CodecMinLZChunked)
+	}
+}
+
+func TestFloat32VectorAutoSelectsByteSplitAndKeepsIndexedRaw(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	const dims = 32
+	meta := &CollectionMeta{
+		Name: "prb_1276_f32_vec_auto",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                       true,
+				CompressionPolicy:             TypedColumnTieredAutoCodec,
+				TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
+				Columns: []ColumnStoreColumn{
+					{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: dims},
+					{Name: "aux_vec", Path: "aux_vec", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: dims},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{Name: "embedding_idx", Field: "embedding", Dimensions: dims, Metric: VectorMetricCosine, Strategy: VectorIndexStrategyColumnGraph},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const nRows = 256
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	wantAux := make([][]float32, nRows)
+	for i := 0; i < nRows; i++ {
+		vec := make([]float32, dims)
+		for j := range vec {
+			// Highly compressible shared exponent/mantissa structure.
+			vec[j] = 1.0 + float32(j)*0.001
+		}
+		wantAux[i] = vec
+		ids[i] = []byte(fmt.Sprintf("v%04d", i))
+		raw, err := json.Marshal(map[string]any{"id": i + 1, "embedding": vec, "aux_vec": vec})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		docs[i] = raw
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	state, closeState, err := col.loadColumnStoreCompactionState(context.Background())
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+		col.db.ColumnAssetRootDir(),
+		state.cfg.AssetManager.Namespace,
+		ColumnAssetReadIntegrityVerify,
+	)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+	}
+	defer func() { _ = readCache.close() }()
+
+	checked := 0
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		partRec, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if partRec.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || partRec.AssetRef.PartID != typedColumnPartAssetPartID {
+			continue
+		}
+		raw, err := readCache.read(partRec.AssetRef, nil)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		embSec, err := columnVectorGraphTypedColumnVectorSection(img, "embedding")
+		if err != nil {
+			t.Fatalf("embedding section: %v", err)
+		}
+		if embSec.Encoding != typedcolumn.EncodingRawFloat32Vector || embSec.Compression != typedcolumn.CompressionNone {
+			t.Fatalf("indexed embedding expected raw/none, got encoding=%s compression=%s", embSec.Encoding, embSec.Compression)
+		}
+		auxSec, ok := typedColumnAdapterColumnDataSection(img, "aux_vec")
+		if !ok {
+			t.Fatal("missing aux_vec data section")
+		}
+		if auxSec.Encoding != typedcolumn.EncodingByteSplitFloat32Vector || auxSec.Compression == typedcolumn.CompressionNone {
+			t.Fatalf("non-indexed compressible aux_vec expected byte_split+codec, got encoding=%s compression=%s", auxSec.Encoding, auxSec.Compression)
+		}
+		part, err := typedcolumn.ColumnPartFromImage(img)
+		if err != nil {
+			t.Fatalf("ColumnPartFromImage: %v", err)
+		}
+		gotFlat, err := part.DenseFloat32VectorColumn("aux_vec", nil)
+		if err != nil {
+			t.Fatalf("DenseFloat32VectorColumn(aux_vec): %v", err)
+		}
+		if len(gotFlat.Values) != nRows*dims {
+			t.Fatalf("decoded aux_vec len=%d want %d", len(gotFlat.Values), nRows*dims)
+		}
+		for i := 0; i < nRows; i++ {
+			for j := 0; j < dims; j++ {
+				if math.Float32bits(gotFlat.Values[i*dims+j]) != math.Float32bits(wantAux[i][j]) {
+					t.Fatalf("aux_vec[%d][%d] = %g want %g", i, j, gotFlat.Values[i*dims+j], wantAux[i][j])
+				}
+			}
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one typed_column_part")
 	}
 }

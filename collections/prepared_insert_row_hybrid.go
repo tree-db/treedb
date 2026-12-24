@@ -1723,7 +1723,7 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte
 					return errCollectionNotFound
 				}
 				if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
-					if !columnStoreWriteEnabled(currentCatalog.meta) ||
+					if (!columnStoreWriteEnabled(currentCatalog.meta) && !sameCollectionMetaIgnoringBalanceProfile(currentCatalog.meta, c.currentMeta())) ||
 						!sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, c.currentMeta()) {
 						return fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
 					}

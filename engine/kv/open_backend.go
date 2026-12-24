@@ -55,7 +55,7 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 	}
 
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
-	callerBalanceProfile := opts.ValueLog.BalanceProfile != CompressionBalanceAuto
+	callerBalanceProfile := opts.ValueLogIntent.CallerBalanceProfile || opts.ValueLog.BalanceProfile != CompressionBalanceAuto
 	preEnvOpts := opts
 	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
 	envBalanceProfile := applyEnvCompressionProfileOverride(&opts)

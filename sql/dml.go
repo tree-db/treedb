@@ -4751,7 +4751,10 @@ func evalMultiDMLJoin(
 		}
 	}
 
-	matchedIDs := make([][]byte, 0, len(targetTbl.rows))
+	var matchedIDs [][]byte
+	if whereCE == nil && len(targetTbl.rows) > 0 {
+		matchedIDs = make([][]byte, 0, len(targetTbl.rows))
+	}
 	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 && len(pkPlan.candIDs) > 0 {
 		numUnique := len(pkPlan.candIDs)
 		uniqueToTargetRow := make([]int, numUnique)
@@ -4795,14 +4798,23 @@ func evalMultiDMLJoin(
 		}
 		seenUnique := make([]bool, numUnique)
 		rowWidth := nTarget + nFrom
-		joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
-		var joinedSlab []query.Value
-		if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
-			joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
-		}
-		joinedSlabPos := 0
-		var scratch []query.Value
-		if whereCE != nil {
+		var (
+			joinedSlab         []query.Value
+			joinedSlabPos      int
+			nextResidChunkRows = 16
+			scratch            []query.Value
+		)
+		const maxResidChunkRows = 256
+		if whereCE == nil {
+			// Exact PK-only join: every loaded target row matches, so preallocate
+			// a single contiguous slab up front.
+			joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
+			if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
+				joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
+			}
+		} else {
+			// Residual WHERE predicate: allocate joined-row storage only in bounded
+			// on-demand chunks as rows actually match and pass budget admission.
 			scratch = make([]query.Value, rowWidth)
 		}
 		for fi, fRow := range fromTbl.rows {
@@ -4819,6 +4831,7 @@ func evalMultiDMLJoin(
 			if ti < 0 {
 				continue
 			}
+			idBytes := pkPlan.candIDs[uIdx]
 			if whereCE != nil {
 				copy(scratch[:nTarget], targetTbl.rows[ti])
 				copy(scratch[nTarget:], fRow)
@@ -4829,10 +4842,36 @@ func evalMultiDMLJoin(
 				if !matched {
 					continue
 				}
+				if err := budget.addValues(scratch); err != nil {
+					return nil, err
+				}
+				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
+					return nil, err
+				}
 			}
 			seenUnique[uIdx] = true
-			idBytes := pkPlan.candIDs[uIdx]
 			var rowCopy []query.Value
+			if joinedSlab == nil || joinedSlabPos+rowWidth > len(joinedSlab) {
+				if whereCE != nil {
+					rem := len(targetTbl.rows) - len(joinedTbl.rows)
+					chunkRows := nextResidChunkRows
+					if rem > 0 && chunkRows > rem {
+						chunkRows = rem
+					}
+					if chunkRows > 1 && ec.budget.canPreallocValuesSlab(chunkRows, rowWidth) {
+						joinedSlab = make([]query.Value, chunkRows*rowWidth)
+						joinedSlabPos = 0
+						if nextResidChunkRows < maxResidChunkRows {
+							nextResidChunkRows *= 4
+							if nextResidChunkRows > maxResidChunkRows {
+								nextResidChunkRows = maxResidChunkRows
+							}
+						}
+					} else {
+						joinedSlab = nil
+					}
+				}
+			}
 			if joinedSlab != nil && joinedSlabPos+rowWidth <= len(joinedSlab) {
 				rowCopy = joinedSlab[joinedSlabPos : joinedSlabPos+rowWidth : joinedSlabPos+rowWidth]
 				joinedSlabPos += rowWidth
@@ -4844,12 +4883,12 @@ func evalMultiDMLJoin(
 			} else {
 				copy(rowCopy[:nTarget], targetTbl.rows[ti])
 				copy(rowCopy[nTarget:], fRow)
-			}
-			if err := budget.addValues(rowCopy); err != nil {
-				return nil, err
-			}
-			if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
-				return nil, err
+				if err := budget.addValues(rowCopy); err != nil {
+					return nil, err
+				}
+				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
+					return nil, err
+				}
 			}
 			joinedTbl.rows = append(joinedTbl.rows, rowCopy)
 			matchedIDs = append(matchedIDs, idBytes)

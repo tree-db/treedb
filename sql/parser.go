@@ -2784,29 +2784,35 @@ func (p *parser) parseUnary() (Expr, error) {
 			}
 			return p.parsePostfixJSONTail(expr)
 		}
-		isImmediateNumeric := p.cur.Kind == TokInt || p.cur.Kind == TokFloat
 		child, err := p.parseUnary()
 		if err != nil {
 			return nil, err
 		}
-		// Fold immediate unparenthesized negative numeric literals (e.g. -450,
-		// -3.14) directly in place on the freshly allocated LiteralExpr.
-		// Parenthesized -(...) and nested - -... / - +... remain UnaryExpr{OpNeg}
-		// so downstream evaluation handles MinInt64/overflow identically.
-		if isImmediateNumeric {
-			if lit, ok := child.(*LiteralExpr); ok {
-				if lit.Val.Kind == query.KindInt64 {
+		// Fold negative numeric literals directly in place on the freshly
+		// allocated LiteralExpr (preserving positional ORDER BY / GROUP BY
+		// ordinals such as -(-1) -> 1), while leaving -MinInt64 unfolded so
+		// downstream evaluation handles overflow without int64 wraparound.
+		if lit, ok := child.(*LiteralExpr); ok {
+			switch lit.Val.Kind {
+			case query.KindInt64:
+				if lit.Val.I64 != math.MinInt64 {
 					lit.Val = query.Int64Value(-lit.Val.I64)
 					return lit, nil
 				}
-				if lit.Val.Kind == query.KindUint64 {
-					lit.Val = query.Float64Value(-float64(lit.Val.U64))
+			case query.KindUint64:
+				if lit.Val.U64 == uint64(1)<<63 {
+					lit.Val = query.Int64Value(math.MinInt64)
 					return lit, nil
 				}
-				if lit.Val.Kind == query.KindFloat64 {
-					lit.Val = query.Float64Value(-lit.Val.F64)
+				if lit.Val.U64 <= math.MaxInt64 {
+					lit.Val = query.Int64Value(-int64(lit.Val.U64))
 					return lit, nil
 				}
+				lit.Val = query.Float64Value(-float64(lit.Val.U64))
+				return lit, nil
+			case query.KindFloat64:
+				lit.Val = query.Float64Value(-lit.Val.F64)
+				return lit, nil
 			}
 		}
 		return p.allocUnary(query.OpNeg, child), nil

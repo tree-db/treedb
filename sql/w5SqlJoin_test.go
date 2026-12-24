@@ -70,42 +70,43 @@ func TestW5SqlJoin_ParserChunkSlabs(t *testing.T) {
 	})
 
 	t.Run("negative_minint64_and_uint64_edge_cases", func(t *testing.T) {
-		stmt, err := ParseUncached(`SELECT -450, -9223372036854775808, -(9223372036854775808), - +9223372036854775808, -(-9223372036854775808)`)
+		stmt, err := ParseUncached(`SELECT -450, -(-1), -9223372036854775808, -(9223372036854775808), - +9223372036854775808, -(-9223372036854775808)`)
 		if err != nil {
 			t.Fatalf("ParseUncached minint64 edge cases: %v", err)
 		}
 		sel := stmt.(*SelectStmt)
-		if len(sel.Select) != 5 {
-			t.Fatalf("select items = %d, want 5", len(sel.Select))
+		if len(sel.Select) != 6 {
+			t.Fatalf("select items = %d, want 6", len(sel.Select))
 		}
-		// Immediate unparenthesized numeric literals fold directly in place.
 		v0 := sel.Select[0].Expr.(*LiteralExpr).Val
 		if v0.Kind != query.KindInt64 || v0.I64 != -450 {
 			t.Fatalf("-450 = %+v, want Int64(-450)", v0)
 		}
+		// Safely negatable Int64 literal through parens & nested signs folds in place (preserving ORDER BY/GROUP BY ordinals).
 		v1 := sel.Select[1].Expr.(*LiteralExpr).Val
-		if v1.Kind != query.KindInt64 || v1.I64 != math.MinInt64 {
-			t.Fatalf("-9223372036854775808 = %+v, want Int64(MinInt64)", v1)
+		if v1.Kind != query.KindInt64 || v1.I64 != 1 {
+			t.Fatalf("-(-1) = %+v, want Int64(1)", v1)
 		}
-		// Parenthesized -(...) and nested - +... / -(-...) remain UnaryExpr{OpNeg}
-		// so downstream evaluation preserves exact MinInt64/overflow semantics.
-		for idx, label := range []string{"-(9223372036854775808)", "- +9223372036854775808", "-(-9223372036854775808)"} {
-			u, ok := sel.Select[idx+2].Expr.(*UnaryExpr)
-			if !ok || u.Op != query.OpNeg {
-				t.Fatalf("%s = %T (%+v), want *UnaryExpr{OpNeg}", label, sel.Select[idx+2].Expr, sel.Select[idx+2].Expr)
-			}
+		v2 := sel.Select[2].Expr.(*LiteralExpr).Val
+		if v2.Kind != query.KindInt64 || v2.I64 != math.MinInt64 {
+			t.Fatalf("-9223372036854775808 = %+v, want Int64(MinInt64)", v2)
 		}
-		lit2 := sel.Select[2].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
-		if lit2.Kind != query.KindUint64 || lit2.U64 != uint64(1)<<63 {
-			t.Fatalf("-(9223372036854775808) child = %+v, want Uint64(1<<63)", lit2)
+		v3 := sel.Select[3].Expr.(*LiteralExpr).Val
+		if v3.Kind != query.KindInt64 || v3.I64 != math.MinInt64 {
+			t.Fatalf("-(9223372036854775808) = %+v, want Int64(MinInt64)", v3)
 		}
-		lit3 := sel.Select[3].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
-		if lit3.Kind != query.KindUint64 || lit3.U64 != uint64(1)<<63 {
-			t.Fatalf("- +9223372036854775808 child = %+v, want Uint64(1<<63)", lit3)
+		v4 := sel.Select[4].Expr.(*LiteralExpr).Val
+		if v4.Kind != query.KindInt64 || v4.I64 != math.MinInt64 {
+			t.Fatalf("- +9223372036854775808 = %+v, want Int64(MinInt64)", v4)
 		}
-		lit4 := sel.Select[4].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
-		if lit4.Kind != query.KindInt64 || lit4.I64 != math.MinInt64 {
-			t.Fatalf("-(-9223372036854775808) child = %+v, want Int64(MinInt64)", lit4)
+		// -(-9223372036854775808) must NOT wrap int64 back to MinInt64.
+		u5, ok := sel.Select[5].Expr.(*UnaryExpr)
+		if !ok || u5.Op != query.OpNeg {
+			t.Fatalf("-(-9223372036854775808) = %T (%+v), want *UnaryExpr{OpNeg}", sel.Select[5].Expr, sel.Select[5].Expr)
+		}
+		lit5 := u5.Child.(*LiteralExpr).Val
+		if lit5.Kind != query.KindInt64 || lit5.I64 != math.MinInt64 {
+			t.Fatalf("-(-9223372036854775808) child = %+v, want Int64(MinInt64)", lit5)
 		}
 	})
 
@@ -212,6 +213,168 @@ func TestW5SqlJoin_ParserChunkSlabs(t *testing.T) {
 			t.Fatalf("q2 cached value corrupted: got %d, want -999", got)
 		}
 	})
+}
+
+func TestW5SqlJoin_FoldedNegIntOrderByGroupBy(t *testing.T) {
+	db, _, cleanup := openStreamTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ord_grp (id BIGINT PRIMARY KEY, grp TEXT, val BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ord_grp (id, grp, val) VALUES (1, 'b', 30), (2, 'a', 10), (3, 'b', 20), (4, 'a', 40)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// ORDER BY -(-1) must sort by positional column 1 (val), NOT by a constant!
+	rows, err := db.QueryContext(ctx, `SELECT val, id FROM ord_grp ORDER BY -(-1)`)
+	if err != nil {
+		t.Fatalf("ORDER BY -(-1): %v", err)
+	}
+	var gotVals []int64
+	for rows.Next() {
+		var v, id int64
+		if err := rows.Scan(&v, &id); err != nil {
+			t.Fatalf("scan ORDER BY row: %v", err)
+		}
+		gotVals = append(gotVals, v)
+	}
+	_ = rows.Close()
+	wantVals := []int64{10, 20, 30, 40}
+	if len(gotVals) != len(wantVals) {
+		t.Fatalf("ORDER BY -(-1) len = %d, want %d", len(gotVals), len(wantVals))
+	}
+	for i := range wantVals {
+		if gotVals[i] != wantVals[i] {
+			t.Fatalf("ORDER BY -(-1) got %v, want %v", gotVals, wantVals)
+		}
+	}
+
+	// GROUP BY -(-1) must group by positional column 1 (grp)!
+	gRows, err := db.QueryContext(ctx, `SELECT grp, SUM(val) FROM ord_grp GROUP BY -(-1) ORDER BY -(-1)`)
+	if err != nil {
+		t.Fatalf("GROUP BY -(-1): %v", err)
+	}
+	type grpSum struct {
+		grp string
+		sum int64
+	}
+	var gotGroups []grpSum
+	for gRows.Next() {
+		var gs grpSum
+		if err := gRows.Scan(&gs.grp, &gs.sum); err != nil {
+			t.Fatalf("scan GROUP BY row: %v", err)
+		}
+		gotGroups = append(gotGroups, gs)
+	}
+	_ = gRows.Close()
+	if len(gotGroups) != 2 || gotGroups[0] != (grpSum{"a", 50}) || gotGroups[1] != (grpSum{"b", 50}) {
+		t.Fatalf("GROUP BY -(-1) got %+v, want [{a 50} {b 50}]", gotGroups)
+	}
+
+	// Execution parity for -(9223372036854775808) and - +9223372036854775808.
+	var m1, m2 int64
+	if err := db.QueryRowContext(ctx, `SELECT -(9223372036854775808), - +9223372036854775808`).Scan(&m1, &m2); err != nil {
+		t.Fatalf("SELECT minint64 parity: %v", err)
+	}
+	if m1 != math.MinInt64 || m2 != math.MinInt64 {
+		t.Fatalf("minint64 parity = (%d, %d), want (%d, %d)", m1, m2, math.MinInt64, math.MinInt64)
+	}
+}
+
+func TestW5SqlJoin_SelectivePointLookupAndResidualJoin(t *testing.T) {
+	db, conn, cleanup := openStreamTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sel_acct (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	var ins strings.Builder
+	ins.WriteString("INSERT INTO sel_acct (id, balance) VALUES ")
+	for i := 1; i <= 100; i++ {
+		if i > 1 {
+			ins.WriteByte(',')
+		}
+		fmt.Fprintf(&ins, "(%d, %d)", i, i*10)
+	}
+	if _, err := db.ExecContext(ctx, ins.String()); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	col, err := conn.mgr.OpenCollection("sel_acct")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// 1. Point lookup with 500 missing IDs returns 0 rows cleanly.
+	missingIDs := make([][]byte, 500)
+	for i := range missingIDs {
+		missingIDs[i] = encodeInt64PKID(int64(10000 + i))
+	}
+	emptyTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "sel_acct", "sel_acct", missingIDs, newMemBudget(query.QueryOptions{}), false)
+	if err != nil {
+		t.Fatalf("load missing IDs: %v", err)
+	}
+	if len(emptyTbl.rows) != 0 {
+		t.Fatalf("expected 0 rows for missing IDs, got %d", len(emptyTbl.rows))
+	}
+
+	// 2. Point lookup with 500 missing IDs + 1 existing ID returns exactly 1 row.
+	mixedIDs := append(append([][]byte(nil), missingIDs...), encodeInt64PKID(42))
+	oneTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "sel_acct", "sel_acct", mixedIDs, newMemBudget(query.QueryOptions{}), false)
+	if err != nil {
+		t.Fatalf("load mixed IDs: %v", err)
+	}
+	if len(oneTbl.rows) != 1 || oneTbl.rows[0][oneTbl.colIndex["id"]].I64 != 42 {
+		t.Fatalf("expected 1 row (id=42), got %d", len(oneTbl.rows))
+	}
+
+	// 3. Selective residual-predicate UPDATE FROM (VALUES ...) over 100 existing PKs:
+	//    (a) 0 matches (all rejected by residual WHERE)
+	//    (b) 1 match
+	//    (c) 40 matches (crosses on-demand residual chunk boundary 16 -> 64)
+	var valsBuilder strings.Builder
+	for i := 1; i <= 100; i++ {
+		if i > 1 {
+			valsBuilder.WriteByte(',')
+		}
+		fmt.Fprintf(&valsBuilder, "(%d, 5)", i)
+	}
+	valsClause := valsBuilder.String()
+
+	res0, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE sel_acct SET balance = balance + v.d FROM (VALUES %s) AS v(id, d) WHERE sel_acct.id = v.id AND sel_acct.balance < 0`, valsClause))
+	if err != nil {
+		t.Fatalf("0-match residual UPDATE: %v", err)
+	}
+	if n, _ := res0.RowsAffected(); n != 0 {
+		t.Fatalf("0-match residual rows affected = %d, want 0", n)
+	}
+
+	res1, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE sel_acct SET balance = balance + v.d FROM (VALUES %s) AS v(id, d) WHERE sel_acct.id = v.id AND sel_acct.id = 50`, valsClause))
+	if err != nil {
+		t.Fatalf("1-match residual UPDATE: %v", err)
+	}
+	if n, _ := res1.RowsAffected(); n != 1 {
+		t.Fatalf("1-match residual rows affected = %d, want 1", n)
+	}
+
+	res40, err := db.ExecContext(ctx, fmt.Sprintf(`UPDATE sel_acct SET balance = balance + v.d FROM (VALUES %s) AS v(id, d) WHERE sel_acct.id = v.id AND sel_acct.id <= 40`, valsClause))
+	if err != nil {
+		t.Fatalf("40-match residual UPDATE: %v", err)
+	}
+	if n, _ := res40.RowsAffected(); n != 40 {
+		t.Fatalf("40-match residual rows affected = %d, want 40", n)
+	}
+	var b1, b40, b41, b50 int64
+	_ = db.QueryRowContext(ctx, `SELECT balance FROM sel_acct WHERE id = 1`).Scan(&b1)
+	_ = db.QueryRowContext(ctx, `SELECT balance FROM sel_acct WHERE id = 40`).Scan(&b40)
+	_ = db.QueryRowContext(ctx, `SELECT balance FROM sel_acct WHERE id = 41`).Scan(&b41)
+	_ = db.QueryRowContext(ctx, `SELECT balance FROM sel_acct WHERE id = 50`).Scan(&b50)
+	if b1 != 15 || b40 != 405 || b41 != 410 || b50 != 505 {
+		t.Fatalf("post-residual balances = (id1=%d, id40=%d, id41=%d, id50=%d), want (15, 405, 410, 505)", b1, b40, b41, b50)
+	}
 }
 
 func TestW5SqlJoin_EncodePKOrderedUint64FloatSaturation(t *testing.T) {

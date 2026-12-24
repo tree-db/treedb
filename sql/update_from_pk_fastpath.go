@@ -811,13 +811,39 @@ func loadCollectionRowsByIDsWithOptions(
 	var rawBuf []byte
 	var docSlab []byte
 
-	var idSlab []byte
-	totalIDBytes := 0
-	for _, id := range ids {
-		totalIDBytes += len(id)
-	}
-	if totalIDBytes > 0 && totalIDBytes <= (1<<24) && budget.canPreallocBytes(1, 1, int64(totalIDBytes)) {
-		idSlab = make([]byte, 0, totalIDBytes)
+	// Allocate owned _id storage on demand in bounded chunks only after a lookup
+	// returns a visible row (so missing/invisible candidates allocate 0 bytes and
+	// a single matched row never pins a multi-MiB backing array).
+	const (
+		minIDChunkBytes = 4 << 10  // 4 KiB
+		maxIDChunkBytes = 64 << 10 // 64 KiB
+		maxChunkedIDLen = 16 << 10 // 16 KiB (larger IDs use standalone copies)
+	)
+	var idChunk []byte
+	nextIDChunkCap := minIDChunkBytes
+	copyIDOwned := func(id []byte) query.Value {
+		if len(id) == 0 {
+			return query.StringValue("")
+		}
+		if len(id) > maxChunkedIDLen {
+			return query.StringBytesValue(append([]byte(nil), id...))
+		}
+		if len(idChunk)+len(id) > cap(idChunk) {
+			chunkCap := nextIDChunkCap
+			if chunkCap < len(id) {
+				chunkCap = len(id)
+			}
+			idChunk = make([]byte, 0, chunkCap)
+			if nextIDChunkCap < maxIDChunkBytes {
+				nextIDChunkCap *= 4
+				if nextIDChunkCap > maxIDChunkBytes {
+					nextIDChunkCap = maxIDChunkBytes
+				}
+			}
+		}
+		start := len(idChunk)
+		idChunk = append(idChunk, id...)
+		return query.StringBytesValue(idChunk[start:len(idChunk):len(idChunk)])
 	}
 
 	nCols := len(cols)
@@ -943,15 +969,7 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		for ci, cn := range cols {
 			if cn == "_id" {
-				if len(id) == 0 {
-					row[ci] = query.StringValue("")
-				} else if idSlab != nil && len(idSlab)+len(id) <= cap(idSlab) {
-					start := len(idSlab)
-					idSlab = append(idSlab, id...)
-					row[ci] = query.StringBytesValue(idSlab[start:len(idSlab):len(idSlab)])
-				} else {
-					row[ci] = query.StringBytesValue(append([]byte(nil), id...))
-				}
+				row[ci] = copyIDOwned(id)
 			} else if cn == "_doc" {
 				row[ci] = docVal
 			} else {

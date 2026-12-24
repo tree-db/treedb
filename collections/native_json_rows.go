@@ -743,93 +743,6 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 	return retained, err
 }
 
-func (t *NativeJSONTxn) hasBudgetHeadroom(need uint64) bool {
-	if t.core == nil {
-		return false
-	}
-	alloc := t.core.NativeAllocator()
-	if alloc == nil {
-		return true
-	}
-	budget, ok := alloc.(*memtable.COWBudget)
-	if !ok || budget == nil {
-		return false
-	}
-	if budget.HasFastHeadroom(need) {
-		return true
-	}
-	st := budget.Stats()
-	lim := budget.Limits()
-	if st.ReservedBytes > lim.MaxInFlightBytes || lim.MaxInFlightBytes-st.ReservedBytes < need {
-		return false
-	}
-	if st.TotalBytes > lim.MaxTotalBytes || lim.MaxTotalBytes-st.TotalBytes < need {
-		return false
-	}
-	retiredUsed := st.HistoryBytes
-	if st.ReservedBytes > ^uint64(0)-retiredUsed {
-		return false
-	}
-	retiredUsed += st.ReservedBytes
-	if st.DeferredBytes > ^uint64(0)-retiredUsed {
-		return false
-	}
-	retiredUsed += st.DeferredBytes
-	return retiredUsed <= lim.MaxRetiredBytes && lim.MaxRetiredBytes-retiredUsed >= need
-}
-
-func nativeInsertMemberPayloadCharge(name string, docCount, totalIDBytes, totalDocBytes int) (uint64, bool) {
-	if docCount < 0 || totalIDBytes < 0 || totalDocBytes < 0 {
-		return 0, false
-	}
-	n := uint64(10 + len(name))
-	perDoc := uint64(8)
-	if uint64(docCount) > (^uint64(0)-n)/perDoc {
-		return 0, false
-	}
-	n += uint64(docCount) * perDoc
-	if uint64(totalIDBytes) > ^uint64(0)-n {
-		return 0, false
-	}
-	n += uint64(totalIDBytes)
-	if uint64(totalDocBytes) > ^uint64(0)-n {
-		return 0, false
-	}
-	n += uint64(totalDocBytes)
-	docSize := uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
-	if uint64(docCount) > ^uint64(0)/docSize {
-		return 0, false
-	}
-	docHeaders := memtable.COWAllocationCharge(uint64(docCount) * docSize)
-	charge := memtable.COWAllocationCharge(n)
-	if docHeaders > ^uint64(0)-charge {
-		return 0, false
-	}
-	return charge + docHeaders, true
-}
-
-func (t *NativeJSONTxn) nativeAppendMemberSlotCharge() (uint64, bool) {
-	limit := commitlog.MaxCompositeMutationMembersV1
-	if t.rawStaged {
-		limit--
-	}
-	if len(t.members) < cap(t.members) || len(t.members) >= limit {
-		return 0, true
-	}
-	nextCap := cap(t.members) * 2
-	if nextCap == 0 {
-		nextCap = 1
-	}
-	if nextCap > limit {
-		nextCap = limit
-	}
-	elemSize := uint64(unsafe.Sizeof(commitlog.CompositeMutationMember{}))
-	if uint64(nextCap) > ^uint64(0)/elemSize {
-		return 0, false
-	}
-	return memtable.COWAllocationCharge(uint64(nextCap) * elemSize), true
-}
-
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
 	// v1 header=10+name; canonical encoders copy one header array before sort.
 	n := uint64(10 + len(g.name))
@@ -1982,7 +1895,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	var totalDocBytes int
-	var totalCanonicalDocBytes int
 	var separateDocCharge uint64
 	separateDocOverflow := false
 	for i := range ids {
@@ -1995,12 +1907,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return memtable.ErrCOWCapacity
 		}
 		totalDocBytes += len(doc)
-		if isTemplateV1 {
-			if len(documents[origIdx]) > maxInt-totalCanonicalDocBytes {
-				return memtable.ErrCOWCapacity
-			}
-			totalCanonicalDocBytes += len(documents[origIdx])
-		}
 		if len(doc) > 0 && !separateDocOverflow {
 			c := memtable.COWAllocationCharge(uint64(len(doc)))
 			if c > ^uint64(0)-separateDocCharge {
@@ -2009,9 +1915,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				separateDocCharge += c
 			}
 		}
-	}
-	if !isTemplateV1 {
-		totalCanonicalDocBytes = totalDocBytes
 	}
 	var inlineTrackedIDs [32][]byte
 	var trackedIDs [][]byte
@@ -2025,8 +1928,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}, trackedIDs); err != nil {
 		return err
 	}
-	// Reserve mandatory document-copy storage BEFORE optional geometric row
-	// pre-growth so unused row slots can never starve the document copy.
 	var docSlab []byte
 	useDocSlab := false
 	if totalDocBytes > 0 {
@@ -2037,106 +1938,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		useDocSlab = slab
 		if useDocSlab {
 			docSlab = make([]byte, totalDocBytes)
-		}
-	}
-	if len(g.rows.rows)+len(trackedIDs) > cap(g.rows.rows) {
-		// Count only incoming IDs absent from the existing sorted overlay so
-		// reinserting deleted overlay entries never forces unnecessary row growth.
-		// Skip the scan in O(1) when the overlay is empty or every incoming ID
-		// sorts strictly after the last existing overlay row; use binary search
-		// for small incoming batches into large overlays and merge scan otherwise.
-		newRows := len(trackedIDs)
-		if len(g.rows.rows) > 0 && bytes.Compare(g.rows.rows[len(g.rows.rows)-1].id, trackedIDs[0]) >= 0 {
-			newRows = 0
-			existing := g.rows.rows
-			if len(trackedIDs)*8 < len(existing) {
-				for _, id := range trackedIDs {
-					if g.rows.find(id) == nil {
-						newRows++
-					}
-				}
-			} else {
-				j := 0
-				for _, id := range trackedIDs {
-					for j < len(existing) && bytes.Compare(existing[j].id, id) < 0 {
-						j++
-					}
-					if j < len(existing) && bytes.Equal(existing[j].id, id) {
-						j++
-						continue
-					}
-					newRows++
-				}
-			}
-		}
-		needRows := len(g.rows.rows) + newRows
-		if needRows > cap(g.rows.rows) {
-			if cap(g.rows.rows) == 0 && needRows <= len(g.rows.inlineRows) {
-				g.rows.rows = g.rows.inlineRows[:0]
-			} else {
-				rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-				if uint64(needRows) <= ^uint64(0)/rowSize {
-					exactCharge := memtable.COWAllocationCharge(uint64(needRows) * rowSize)
-					baseCap := cap(g.rows.rows)
-					if baseCap < len(g.rows.inlineRows) {
-						baseCap = len(g.rows.inlineRows)
-					}
-					geometricCap := needRows
-					if baseCap <= maxInt/2 && baseCap*2 > geometricCap {
-						geometricCap = baseCap * 2
-					}
-					// Compute the largest capacity that fits within exactCharge
-					// (zero extra COW bytes) independently of geometricCap so even
-					// a large first batch reuses the full already-charged bucket.
-					sameChargeCap := needRows
-					cand := exactCharge / rowSize
-					if cand > uint64(maxInt) {
-						cand = uint64(maxInt)
-					}
-					for cand > uint64(needRows) && memtable.COWAllocationCharge(cand*rowSize) > exactCharge {
-						cand--
-					}
-					if cand > uint64(needRows) {
-						sameChargeCap = int(cand)
-					}
-					targetCap := sameChargeCap
-					// Only spend extra COW bytes on doubling beyond sameChargeCap
-					// when validateDocument cannot allocate unbounded validation
-					// or retained scalar state, and doubledCharge plus mandatory
-					// downstream WAL payload and member-slot charges fit.
-					if len(g.probe.meta.Indexes) == 0 && len(runtimes) == 0 &&
-						geometricCap > sameChargeCap && uint64(geometricCap) <= ^uint64(0)/rowSize {
-						doubledCharge := memtable.COWAllocationCharge(uint64(geometricCap) * rowSize)
-						memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
-						slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
-						if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {
-							downstream := memberCharge + slotCharge
-							if doubledCharge <= ^uint64(0)-downstream && t.hasBudgetHeadroom(doubledCharge+downstream) {
-								targetCap = geometricCap
-							}
-						}
-					}
-					targetCharge := exactCharge
-					if targetCap != sameChargeCap {
-						targetCharge = memtable.COWAllocationCharge(uint64(targetCap) * rowSize)
-					}
-					if admitErr := t.admitStage(g, targetCharge); admitErr == nil {
-						next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
-						copy(next, g.rows.rows)
-						g.rows.rows = next
-					} else if targetCap > sameChargeCap && errors.Is(admitErr, memtable.ErrCOWCapacity) {
-						if exactErr := t.admitStage(g, exactCharge); exactErr == nil {
-							next := make([]nativeJSONRow, len(g.rows.rows), sameChargeCap)
-							copy(next, g.rows.rows)
-							g.rows.rows = next
-						} else if !errors.Is(exactErr, memtable.ErrCOWCapacity) {
-							return exactErr
-						}
-					} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
-						return admitErr
-					}
-				}
-			}
 		}
 	}
 	docOff := 0

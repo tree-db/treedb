@@ -785,6 +785,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				return nil, true, err
 			}
 			const maxMergeableDenseUsed = page.PageSize - outerLeafCoalesceMergeSlackBytes - node.NodeHeaderSize
+			const sparseCrossGenProbeChunk = 8
 			frontier := make([]int, 0, len(primaryIndices))
 			for _, j := range primaryIndices {
 				if sparse[j] || leafPageUsedBytes(freeSpaces[j]) <= maxMergeableDenseUsed {
@@ -792,16 +793,35 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				}
 			}
 			queued := make([]bool, runLen)
+			sparseCrossGenRun := make([]int, runLen)
 			for len(frontier) > 0 {
 				var wave []int
-				for _, j := range frontier {
-					if j > 0 && isCrossGenAt(j-1) && !loaded[j-1] && !queued[j-1] {
-						queued[j-1] = true
-						wave = append(wave, j-1)
+				queueNeighbor := func(idx int) bool {
+					if idx < 0 || idx >= runLen || !isCrossGenAt(idx) || loaded[idx] || queued[idx] {
+						return false
 					}
-					if j+1 < runLen && isCrossGenAt(j+1) && !loaded[j+1] && !queued[j+1] {
-						queued[j+1] = true
-						wave = append(wave, j+1)
+					queued[idx] = true
+					wave = append(wave, idx)
+					return true
+				}
+				for _, j := range frontier {
+					probeSpan := 1
+					if sparseCrossGenRun[j] >= 2 {
+						// Confirmed multi-leaf sparse cross-gen run: batch ahead
+						// in bounded contiguous chunks so long sparse sibling
+						// runs do not devolve into serial 1-leaf read batches,
+						// while single isolated sparse leaves stay 1-hop bounded.
+						probeSpan = sparseCrossGenProbeChunk
+					}
+					for step := 1; step <= probeSpan; step++ {
+						if !queueNeighbor(j - step) {
+							break
+						}
+					}
+					for step := 1; step <= probeSpan; step++ {
+						if !queueNeighbor(j + step) {
+							break
+						}
 					}
 				}
 				if len(wave) == 0 {
@@ -813,6 +833,14 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				nextFrontier := frontier[:0]
 				for _, k := range wave {
 					if sparse[k] {
+						prevRun := 0
+						if k > 0 && sparseCrossGenRun[k-1] > prevRun {
+							prevRun = sparseCrossGenRun[k-1]
+						}
+						if k+1 < runLen && sparseCrossGenRun[k+1] > prevRun {
+							prevRun = sparseCrossGenRun[k+1]
+						}
+						sparseCrossGenRun[k] = prevRun + 1
 						nextFrontier = append(nextFrontier, k)
 						continue
 					}
@@ -853,20 +881,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				for gEnd < runLen && (sparse[gEnd] || canPairMerge(gEnd-1, gEnd)) {
 					gEnd++
 				}
-				groupHasPrimary := false
-				for g := j; g < gEnd; g++ {
-					if !isCrossGenAt(g) {
-						groupHasPrimary = true
-						break
-					}
-				}
-				if !groupHasPrimary {
-					for g := j; g < gEnd; g++ {
-						appendOutEntry(origEntries[runStart+g])
-					}
-					j = gEnd
-					continue
-				}
+				// Already-loaded cross-gen-only pairs between primary leaves
+				// also proceed to packSparseLeafGroup so they can evacuate a
+				// sibling when page count strictly drops without extra reads.
 				packedPages, packedSeps, err := c.packSparseLeafGroup(rawPages[j:gEnd])
 				if err != nil {
 					return nil, true, err

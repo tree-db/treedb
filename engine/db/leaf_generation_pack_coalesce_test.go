@@ -1874,3 +1874,159 @@ func TestOuterLeafCoalesce_PrimaryFirstPreservesMergeAcrossDenseCrossGenPredeces
 		}
 	}
 }
+
+func TestOuterLeafCoalesce_PrimaryFirstBatchesLongSparseCrossGenRun(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	// 1 sparse primary leaf at edge + 24 sparse cross-gen leaves: chunked
+	// wave probing must read all 24 in <= 6 batched calls (not 24 serial calls).
+	specs := make([]interleavedLeafSpec, 0, 25)
+	specs = append(specs, interleavedLeafSpec{
+		genIndex: 0,
+		entries: []struct {
+			key string
+			val []byte
+		}{{key: "a/0000/00", val: makeCoalesceTestValue('P', 200)}},
+	})
+	for i := 1; i <= 24; i++ {
+		specs = append(specs, interleavedLeafSpec{
+			genIndex: 1,
+			entries: []struct {
+				key string
+				val []byte
+			}{{key: fmt.Sprintf("b/%04d/00", i), val: makeCoalesceTestValue('S', 200)}},
+		})
+	}
+
+	db, leafLog, rawIDs, _, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	var batchCalls int
+	restoreHook := registerLeafGenerationCoalesceReadBatchHook(func(ptrs []page.LeafLogPtr) {
+		batchCalls++
+	})
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+	if batchCalls > 6 {
+		t.Fatalf("expected chunked batch probing (<=6 read batch calls) for 24 sparse cross-gen leaves, got %d", batchCalls)
+	}
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 || postByFile[raw2] != 0 {
+		t.Fatalf("expected full coalescing of sparse run: postByFile=%v", postByFile)
+	}
+	for k, want := range expected {
+		got, err := db.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: err=%v", k, err)
+		}
+	}
+}
+
+func TestOuterLeafCoalesce_AlreadyLoadedCrossGenPairEvacuatesSibling(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	makeEntries := func(prefix string, count int, valSize int, tag byte) []struct {
+		key string
+		val []byte
+	} {
+		v := makeCoalesceTestValue(tag, valSize)
+		ents := make([]struct {
+			key string
+			val []byte
+		}, count)
+		for i := 0; i < count; i++ {
+			ents[i].key = fmt.Sprintf("%s/%02d", prefix, i)
+			ents[i].val = v
+		}
+		return ents
+	}
+
+	// Four leaves: [primary ~2000B, cross-gen ~3000B, cross-gen ~450B, primary ~3500B].
+	// Inner two cross-gen leaves pair with each other (3450 <= 3840) but with
+	// neither outer primary. Because both are already loaded by Wave 1, merging
+	// them evacuates raw2 cleanly without extra reads.
+	specs := []interleavedLeafSpec{
+		{genIndex: 0, entries: makeEntries("a/00", 5, 380, 'P')},
+		{genIndex: 1, entries: makeEntries("b/00", 7, 405, 'C')},
+		{genIndex: 1, entries: makeEntries("c/00", 1, 400, 'C')},
+		{genIndex: 0, entries: makeEntries("d/00", 9, 380, 'P')},
+	}
+
+	db, leafLog, rawIDs, _, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 || postByFile[raw2] != 0 {
+		t.Fatalf("expected already-loaded inner cross-gen pair to merge and evacuate raw2: postByFile=%v", postByFile)
+	}
+	for k, want := range expected {
+		got, err := db.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: err=%v", k, err)
+		}
+	}
+}

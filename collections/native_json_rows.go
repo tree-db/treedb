@@ -229,10 +229,13 @@ func nativeJSONFinalRowsResolved(name string, meta CollectionMeta, rows *nativeJ
 	return nativeJSONFinalRowsResolvedWithSchema(name, nil, meta, rows, admit, prepareScratch, mode, resolver)
 }
 
+type resolveIndexScratch struct {
+	buf []byte
+}
+
 var resolveIndexScratchPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 0, 4096)
-		return &buf
+		return &resolveIndexScratch{}
 	},
 }
 
@@ -357,12 +360,12 @@ func resolveNativeJSONFinalRowsWithSchemaAndTxn(name string, schema *nativeSchem
 		byteBuf = make([]byte, 0, bytesCap)
 	}
 	var (
-		scratchPtr *[]byte
+		scratchBox *resolveIndexScratch
 		scratchBuf []byte
 	)
 	if maxDocument > 0 {
-		scratchPtr = resolveIndexScratchPool.Get().(*[]byte)
-		scratchBuf = *scratchPtr
+		scratchBox = resolveIndexScratchPool.Get().(*resolveIndexScratch)
+		scratchBuf = scratchBox.buf
 		if cap(scratchBuf) < maxDocument {
 			scratchBuf = make([]byte, 0, maxDocument)
 		} else {
@@ -370,12 +373,11 @@ func resolveNativeJSONFinalRowsWithSchemaAndTxn(name string, schema *nativeSchem
 		}
 		defer func() {
 			if cap(scratchBuf) <= 64<<10 {
-				*scratchPtr = scratchBuf[:0]
-				resolveIndexScratchPool.Put(scratchPtr)
+				scratchBox.buf = scratchBuf[:0]
 			} else {
-				*scratchPtr = nil
-				resolveIndexScratchPool.Put(scratchPtr)
+				scratchBox.buf = nil
 			}
+			resolveIndexScratchPool.Put(scratchBox)
 		}()
 	}
 	var encoder indexEncodeArena

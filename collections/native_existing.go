@@ -23,7 +23,18 @@ type nativeOpenCacheEntry struct {
 	meta             CollectionMeta
 	coord            *collectionSchemaCoordinator
 	rowTemplateCache catalogRowTemplateCache
-	sharedCol        *Collection
+	sharedCol        atomic.Pointer[Collection]
+}
+
+func (e *nativeOpenCacheEntry) sharedCollection(m *CollectionManager, name string) *Collection {
+	if col := e.sharedCol.Load(); col != nil {
+		return col
+	}
+	col := newOpenedNativeCollection(m, name, e)
+	if e.sharedCol.CompareAndSwap(nil, col) {
+		return col
+	}
+	return e.sharedCol.Load()
 }
 
 type nativeCollectionNotFoundError struct{}
@@ -145,7 +156,7 @@ func (m *CollectionManager) openNativeCollectionWithShared(name string, shared b
 					}
 					return nil, errNativeCollectionNotFound
 				}
-			} else if entry != nil && entry.coord != nil && (!shared || entry.sharedCol != nil) && state != nil &&
+			} else if entry != nil && entry.coord != nil && state != nil &&
 				state.incarnation == entry.incarnation &&
 				state.schema == entry.schema.Value() {
 				domainOK := true
@@ -157,7 +168,7 @@ func (m *CollectionManager) openNativeCollectionWithShared(name string, shared b
 						return nil, relErr
 					}
 					if shared {
-						return entry.sharedCol, nil
+						return entry.sharedCollection(m, name), nil
 					}
 					return newOpenedNativeCollection(m, name, entry), nil
 				}
@@ -193,9 +204,9 @@ func (m *CollectionManager) openNativeCollectionWithShared(name string, shared b
 	}
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
-		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil && (!shared || entry.sharedCol != nil) {
+		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil {
 			if shared {
-				return entry.sharedCol, nil
+				return entry.sharedCollection(m, name), nil
 			}
 			return newOpenedNativeCollection(m, name, entry), nil
 		}
@@ -215,10 +226,9 @@ func (m *CollectionManager) openNativeCollectionWithShared(name string, shared b
 		meta:        *meta,
 		coord:       coord,
 	}
-	entry.sharedCol = newOpenedNativeCollection(m, name, entry)
 	m.nativeJSON.openCache.Store(name, entry)
 	if shared {
-		return entry.sharedCol, nil
+		return entry.sharedCollection(m, name), nil
 	}
 	return newOpenedNativeCollection(m, name, entry), nil
 }

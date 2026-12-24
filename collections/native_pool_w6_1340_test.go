@@ -591,8 +591,12 @@ func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) 
 	if got := pub2.LastUpdateStats(); got.Items != 0 {
 		t.Fatalf("pub2.LastUpdateStats() leaked pub1 stats: %+v", got)
 	}
+	// Ordinary OpenCollection must NOT eagerly allocate entry.sharedCol.
+	if cached, ok := mgr.nativeJSON.openCache.Load("shared_col"); !ok || cached.(*nativeOpenCacheEntry).sharedCol.Load() != nil {
+		t.Fatalf("expected entry.sharedCol to remain nil until OpenCollectionShared is called")
+	}
 
-	// 2. OpenCollectionShared returns cached shared *Collection with 0 allocs/op.
+	// 2. OpenCollectionShared lazily populates and returns cached shared *Collection with 0 allocs/op.
 	s1, err := mgr.OpenCollectionShared("shared_col")
 	if err != nil {
 		t.Fatalf("OpenCollectionShared(1): %v", err)

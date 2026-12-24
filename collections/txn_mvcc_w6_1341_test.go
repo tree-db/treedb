@@ -2331,6 +2331,199 @@ func TestTxnHooklessManagerNoGlobalRegistryAndCloseWakesWaitersW6C4(t *testing.T
 	_ = tx2.Abort()
 }
 
+func TestTxnKeyVerEmptyDstShardRecoversFromPopulatedShardAtCapW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(2)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: map[string]*txnCollectionState{"rec": {name: "rec"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Pick two keys on distinct shards A and B, plus an unrelated key on shard B.
+	kA := "key-shard-a"
+	shardA := txnKeyShardIndex("rec", kA)
+	shardB := (shardA + 1) & (txnKeyVerShards - 1)
+	var kB, kBUnrelated string
+	for i := 0; kB == "" || kBUnrelated == ""; i++ {
+		cand := fmt.Sprintf("key-b-%d", i)
+		if txnKeyShardIndex("rec", cand) != shardB {
+			continue
+		}
+		if kB == "" {
+			kB = cand
+		} else {
+			kBUnrelated = cand
+		}
+	}
+
+	cs := getTxnCommitState(mgr)
+	// All capacity pinned on shard A (live ver=2 > oldTx.startSeq=1); shard B is empty.
+	cs.shards[shardA].mu.Lock()
+	cs.shards[shardA].keyVer = map[txnKeyID]*txnKeyVerEntry{
+		{collection: "rec", docID: kA}: {ver: 2},
+	}
+	cs.shards[shardA].pruneAt = txnKeyVerShardMaxEntries
+	cs.markShardDirty(shardA)
+	cs.shards[shardA].mu.Unlock()
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
+
+	writer := &Transaction{
+		manager:  mgr,
+		startSeq: 2,
+		collections: map[string]*txnCollectionState{
+			"rec": {
+				name:      "rec",
+				hasWrites: true,
+				writes: map[string]txnStagedWrite{
+					kB: {op: txnOpPut, docID: []byte(kB)},
+				},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer, writer.startSeq)
+
+	seq3 := mgr.txnSeq.Add(1)
+	writer.recordCommittedKeysLocked(seq3)
+	mgr.unregisterActiveTxn(writer)
+	mgr.activeTxnCount.Add(-1)
+
+	// Shard A should have been evicted to recover capacity, while shard B recorded
+	// kB cleanly WITHOUT bumping shard B's eviction watermark.
+	cs.shards[shardA].mu.Lock()
+	aLen := len(cs.shards[shardA].keyVer)
+	aEvicted := cs.shards[shardA].evictedSeq
+	cs.shards[shardA].mu.Unlock()
+	if aLen != 0 || aEvicted != seq3 {
+		t.Fatalf("expected shard A to be hard-evicted: len=%d evictedSeq=%d want (0, %d)", aLen, aEvicted, seq3)
+	}
+
+	cs.shards[shardB].mu.Lock()
+	bEvicted := cs.shards[shardB].evictedSeq
+	eB := cs.shards[shardB].keyVer[txnKeyID{collection: "rec", docID: kB}]
+	cs.shards[shardB].mu.Unlock()
+	if bEvicted != 0 {
+		t.Fatalf("empty shard B unexpectedly bumped its eviction watermark: got %d want 0", bEvicted)
+	}
+	if eB == nil || eB.ver != seq3 {
+		t.Fatalf("shard B failed to record exact key version for kB: %+v want ver=%d", eB, seq3)
+	}
+	if oldTx.checkKeyVersionConflictLocked("rec", kBUnrelated) {
+		t.Fatalf("false conflict on unrelated key %q in shard B", kBUnrelated)
+	}
+	if !oldTx.checkKeyVersionConflictLocked("rec", kB) {
+		t.Fatalf("expected true conflict on modified key %q in shard B", kB)
+	}
+	if !oldTx.checkKeyVersionConflictLocked("rec", kA) {
+		t.Fatalf("expected conflict on evicted key %q in shard A", kA)
+	}
+	if got := cs.totalKeyVer.Load(); got > txnKeyVerHardMaxEntries {
+		t.Fatalf("totalKeyVer exceeded hard cap: %d > %d", got, txnKeyVerHardMaxEntries)
+	}
+
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnInsertBatchDocChunksBounded64KiBW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "chunked_docs")
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+
+	// Stage 256 docs of ~1 KiB each (> 256 KiB total) so InsertBatch must split
+	// documents across >= 4 independent <= 64 KiB chunks.
+	const nRows = 256
+	pad := bytes.Repeat([]byte("x"), 1000)
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	for i := 0; i < nRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("chunk-row-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"i":%04d,"p":"%s"}`, i, pad))
+	}
+	if err := tx.InsertBatch("chunked_docs", ids, docs); err != nil {
+		_ = tx.Abort()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Group staged documents into contiguous backing-array intervals and verify
+	// every chunk span is <= txnInsertBatchDocChunkBytes (64 KiB) and multiple
+	// independent chunks were allocated.
+	type span struct {
+		start uintptr
+		end   uintptr
+	}
+	spans := make([]span, 0, nRows)
+	tx.mu.Lock()
+	st := tx.collections["chunked_docs"]
+	for i := 0; i < nRows; i++ {
+		k := string(ids[i])
+		w, ok := st.writes[k]
+		if !ok {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("missing staged write %q", k)
+		}
+		if cap(w.document) != len(w.document) {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("doc %q not cap-clamped: len=%d cap=%d", k, len(w.document), cap(w.document))
+		}
+		p := uintptr(unsafe.Pointer(unsafe.SliceData(w.document)))
+		spans = append(spans, span{start: p, end: p + uintptr(len(w.document))})
+	}
+	tx.mu.Unlock()
+
+	// Sort spans by start address and merge strictly contiguous slices belonging
+	// to the same backing chunk.
+	for i := 1; i < len(spans); i++ {
+		for j := i; j > 0 && spans[j].start < spans[j-1].start; j-- {
+			spans[j], spans[j-1] = spans[j-1], spans[j]
+		}
+	}
+	chunks := make([]span, 0, 8)
+	for _, sp := range spans {
+		if len(chunks) > 0 && sp.start == chunks[len(chunks)-1].end {
+			chunks[len(chunks)-1].end = sp.end
+		} else {
+			chunks = append(chunks, sp)
+		}
+	}
+	if len(chunks) < 4 {
+		_ = tx.Abort()
+		t.Fatalf("expected >= 4 independent <= 64 KiB doc chunks for >256 KiB batch, got %d", len(chunks))
+	}
+	for idx, c := range chunks {
+		size := c.end - c.start
+		if size > txnInsertBatchDocChunkBytes {
+			_ = tx.Abort()
+			t.Fatalf("chunk %d exceeded %d bytes: got %d", idx, txnInsertBatchDocChunkBytes, size)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	col, err := mgr.OpenCollection("chunked_docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < nRows; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil || !bytes.Equal(got, docs[i]) {
+			t.Fatalf("row %d mismatch: err=%v len=%d wantLen=%d", i, err, len(got), len(docs[i]))
+		}
+	}
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

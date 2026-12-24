@@ -351,6 +351,12 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 
 func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64) int {
 	cs.markShardDirty(idx)
+	evictSeq := newSeq
+	for _, e := range s.keyVer {
+		if e != nil && e.ver > evictSeq {
+			evictSeq = e.ver
+		}
+	}
 	freed := len(s.keyVer)
 	// Replace map with nil (rather than clear) so any multi-million-entry map
 	// bucket backing is released promptly to GC.
@@ -359,12 +365,42 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	if freed > 0 {
 		cs.totalKeyVer.Add(-int64(freed))
 	}
-	if newSeq > s.evictedSeq {
-		s.evictedSeq = newSeq
+	if evictSeq > s.evictedSeq {
+		s.evictedSeq = evictSeq
 	}
-	cs.recordEvictedSeq(newSeq)
+	cs.recordEvictedSeq(evictSeq)
 	s.pruneAt = txnKeyVerShardMaxEntries
 	return freed
+}
+
+func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, newSeq uint64) int {
+	// 1. Prefer any nonempty shard already held by the caller in heldMask.
+	otherHeld := heldMask &^ (uint64(1) << uint(curIdx))
+	for m := otherHeld; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if len(other.keyVer) > 0 {
+			return cs.hardEvictShardLocked(other, idx, newSeq)
+		}
+	}
+	// 2. Non-blocking TryLock() across dirty unlocked shards (100% deadlock-free).
+	candidates := cs.dirtyMask.Load() &^ heldMask
+	for m := candidates; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if !other.mu.TryLock() {
+			continue
+		}
+		var freed int
+		if len(other.keyVer) > 0 {
+			freed = cs.hardEvictShardLocked(other, idx, newSeq)
+		}
+		other.mu.Unlock()
+		if freed > 0 {
+			return freed
+		}
+	}
+	return 0
 }
 
 func updateShardPruneAtLocked(s *txnKeyVerShard) {
@@ -1040,8 +1076,8 @@ type txnSnapBaseline struct {
 
 const (
 	txnReserveStagedWritesMax       = 65536
-	txnInsertBatchDocSlabMaxDocSize = 256 << 10
-	txnInsertBatchDocSlabMaxBytes   = 16 << 20
+	txnInsertBatchDocChunkBytes     = 64 << 10 // bounded 64 KiB chunk backing so 1 surviving row pins <= 64 KiB
+	txnInsertBatchDocSlabMaxDocSize = 32 << 10 // docs > 32 KiB are cloned individually
 )
 
 type txnStagedOp uint8
@@ -2048,8 +2084,8 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		return nil
 	}
 	seen := make(map[string]struct{}, len(ids))
-	totalIDBytes := 0
-	totalDocBytes := 0
+	remainingIDBytes := 0
+	remainingDocBytes := 0
 	for i, id := range ids {
 		if len(id) == 0 {
 			return errors.New("collections: document id cannot be empty")
@@ -2059,10 +2095,12 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 			return ErrDocumentExists
 		}
 		seen[key] = struct{}{}
-		totalIDBytes += len(id)
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			remainingIDBytes += len(id)
+		}
 		docLen := len(documents[i])
-		if docLen > 0 && docLen <= txnInsertBatchDocSlabMaxDocSize && totalDocBytes <= txnInsertBatchDocSlabMaxBytes-docLen {
-			totalDocBytes += docLen
+		if docLen > 0 && docLen <= txnInsertBatchDocSlabMaxDocSize {
+			remainingDocBytes += docLen
 		}
 	}
 	st, err := tx.ensureCollectionLocked(collectionName)
@@ -2109,22 +2147,38 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	if trackReads && st.reads == nil {
 		st.reads = make(map[string]struct{}, initCap)
 	}
-	// Pack all owned IDs and non-empty documents (up to slab cap) into two
-	// contiguous 3-index cap-clamped slabs so a batch of N rows performs O(1)
-	// byte-slice allocations instead of 2*N per-row allocations.
-	idSlab := make([]byte, totalIDBytes)
-	var docSlab []byte
-	if totalDocBytes > 0 {
-		docSlab = make([]byte, totalDocBytes)
-	}
-	idOff := 0
-	docOff := 0
+	// Pack owned IDs and non-empty documents into bounded 64 KiB 3-index
+	// cap-clamped chunks so small batches use 1 chunk each while large batches
+	// bound retained memory per surviving row to <= 64 KiB.
+	var (
+		idChunk  []byte
+		docChunk []byte
+		idOff    int
+		docOff   int
+	)
 	for i, id := range ids {
-		idEnd := idOff + len(id)
-		copy(idSlab[idOff:idEnd], id)
-		ownedID := idSlab[idOff:idEnd:idEnd]
-		idOff = idEnd
-		// ownedID is backed by our immutable transaction-owned idSlab and
+		var ownedID []byte
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(idChunk)-idOff < len(id) {
+				chunkSize := remainingIDBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(id) {
+					chunkSize = len(id)
+				}
+				idChunk = make([]byte, chunkSize)
+				idOff = 0
+			}
+			idEnd := idOff + len(id)
+			copy(idChunk[idOff:idEnd], id)
+			ownedID = idChunk[idOff:idEnd:idEnd]
+			idOff = idEnd
+			remainingIDBytes -= len(id)
+		} else {
+			ownedID = append([]byte(nil), id...)
+		}
+		// ownedID is backed by our immutable transaction-owned chunk and
 		// cap-clamped, so unsafeStringFromBytes avoids a per-row string copy.
 		key := unsafeStringFromBytes(ownedID)
 
@@ -2132,11 +2186,23 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		srcDoc := documents[i]
 		if len(srcDoc) == 0 {
 			ownedDoc = []byte{}
-		} else if len(srcDoc) <= txnInsertBatchDocSlabMaxDocSize && docOff+len(srcDoc) <= len(docSlab) {
+		} else if len(srcDoc) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(docChunk)-docOff < len(srcDoc) {
+				chunkSize := remainingDocBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(srcDoc) {
+					chunkSize = len(srcDoc)
+				}
+				docChunk = make([]byte, chunkSize)
+				docOff = 0
+			}
 			docEnd := docOff + len(srcDoc)
-			copy(docSlab[docOff:docEnd], srcDoc)
-			ownedDoc = docSlab[docOff:docEnd:docEnd]
+			copy(docChunk[docOff:docEnd], srcDoc)
+			ownedDoc = docChunk[docOff:docEnd:docEnd]
 			docOff = docEnd
+			remainingDocBytes -= len(srcDoc)
 		} else {
 			ownedDoc = cloneTxnDocumentBytes(srcDoc)
 		}
@@ -4451,8 +4517,26 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				}
 			}
 			if !reserved {
-				if cs.hardEvictShardLocked(s, shardIdx, newSeq) > 0 {
-					reserved = cs.tryReserveKeyVerSlot()
+				if len(s.keyVer) > 0 {
+					if cs.hardEvictShardLocked(s, shardIdx, newSeq) > 0 {
+						reserved = cs.tryReserveKeyVerSlot()
+					}
+				} else {
+					// Destination shard is empty so local eviction cannot free a
+					// slot; evict a nonempty shard (held or TryLock'd) so this
+					// empty shard can record its exact key version without
+					// prematurely bumping its own eviction watermark.
+					for !reserved {
+						if cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq) == 0 {
+							break
+						}
+						reserved = cs.tryReserveKeyVerSlot()
+					}
+					if !reserved {
+						// No nonempty shard could be evicted; advance this
+						// shard's eviction watermark so no conflict is lost.
+						cs.hardEvictShardLocked(s, shardIdx, newSeq)
+					}
 				}
 			}
 			if !reserved {

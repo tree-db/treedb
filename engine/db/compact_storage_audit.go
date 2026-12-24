@@ -851,6 +851,12 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			}
 			seedValueLogLedger()
 			releaseSeedScan()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					in.close()
+					return nil, compactStorageAuditRaw{}, aggregate, false, err
+				}
+			}
 			return in, raw, aggregate, true, nil
 		}
 		// Even when concurrent writes advanced CommitSeq during a long cold
@@ -859,6 +865,13 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		// passes hit the ledger in O(segments).
 		seedValueLogLedger()
 		releaseSeedScan()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				raw.countRecords.close()
+				in.close()
+				return nil, compactStorageAuditRaw{}, aggregate, false, err
+			}
+		}
 		if allowStale {
 			// The scan already completed against a pinned MVCC snapshot (and did
 			// not publish to valueLogRefTracker because valid is false). For

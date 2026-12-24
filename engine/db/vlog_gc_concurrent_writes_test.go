@@ -519,3 +519,80 @@ func TestValueLogGC_PostScanCancellationReturnsContextError(t *testing.T) {
 		t.Fatalf("expected context.Canceled on post-scan cancellation, got %v", gcErr)
 	}
 }
+
+func TestValueLogGC_FinalRevalidateContentionReclaimsWithoutRescan(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	appendPointersInNewSegment(t, database.dir, 0, 1, 10_000, 2, func(i int) []byte {
+		return []byte(fmt.Sprintf("final-contend-dead-%d", i))
+	})
+	deadPath := filepath.Join(ValueLogDirPath(database.dir), "value-l0-000001.log")
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("final-contend-live")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 3, 30_000, 1, func(int) []byte {
+		return []byte("final-contend-active")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("live-key"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if l := database.valueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+
+	var refScans atomic.Int64
+	restoreScan := registerScanValueLogRefCountsHook(func() {
+		refScans.Add(1)
+	})
+	defer restoreScan()
+
+	// Hold durablePublishMu transiently right before final pre-MarkZombie
+	// revalidation without advancing roots. ValueLogGC must wait on its FIFO
+	// durable turn in-place and reclaim the dead segment without rescanning.
+	var hookFired atomic.Bool
+	durableReleased := make(chan struct{})
+	database.testValueLogGCBeforeRevalidateHook = func() {
+		if !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		database.durablePublishMu.Lock()
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			database.durablePublishMu.Unlock()
+			close(durableReleased)
+		}()
+	}
+	defer func() { database.testValueLogGCBeforeRevalidateHook = nil }()
+
+	stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if hookFired.Load() {
+		<-durableReleased
+	}
+	if gcErr != nil {
+		t.Fatalf("ValueLogGC: %v", gcErr)
+	}
+	if !hookFired.Load() {
+		t.Fatal("expected testValueLogGCBeforeRevalidateHook to fire")
+	}
+	if stats.SegmentsDeleted != 1 {
+		t.Fatalf("SegmentsDeleted=%d want 1 (stats=%+v)", stats.SegmentsDeleted, stats)
+	}
+	if got := refScans.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 ref scan (in-place FIFO revalidation), got %d", got)
+	}
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("dead segment %s still exists after ValueLogGC: err=%v", deadPath, err)
+	}
+}

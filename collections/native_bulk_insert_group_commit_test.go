@@ -214,107 +214,125 @@ func TestNativeBulkInsertDurableGroupCommitSlowPrepDualPath(t *testing.T) {
 
 	for _, tc := range paths {
 		t.Run(tc.name, func(t *testing.T) {
-			const (
-				producers = 8
-				waves     = 3
-				batchSize = 256
-				padBytes  = 320 // >64 KiB per batch to trigger bulk peer window
-			)
-			owner, _, _, col := openDurableBulkGroupCommitTestCollection(t, "slow_prep_"+tc.name, 4)
-			coord := col.collectionSchemaCoordinator()
-
-			batchIDs := make([][][][]byte, producers)
-			batchDocs := make([][][][]byte, producers)
-			batchBacking := make([][]uint64, producers)
-			for p := 0; p < producers; p++ {
-				batchIDs[p] = make([][][]byte, waves)
-				batchDocs[p] = make([][][]byte, waves)
-				batchBacking[p] = make([]uint64, waves)
-				for w := 0; w < waves; w++ {
-					batchIDs[p][w], batchDocs[p][w], batchBacking[p][w] = buildIndexedBulkBSONBatch(t, p*waves+w, batchSize, 4, padBytes)
+			// Cached value-log workers pool channels process-wide. Keep each
+			// virtual clock in a fresh process so pooled channels never cross
+			// synctest bubbles or escape to other tests.
+			const child = "TREEDB_SLOW_PREP_WAVE_CHILD"
+			if os.Getenv(child) != tc.name {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestNativeBulkInsertDurableGroupCommitSlowPrepDualPath$/^"+tc.name+"$", "-test.timeout=2m", "-test.v")
+				cmd.Env = append(os.Environ(), child+"="+tc.name)
+				out, err := cmd.CombinedOutput()
+				if err != nil || !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" ")) {
+					t.Fatalf("slow-prep child: %v\n%s", err, out)
 				}
+				return
 			}
+			// Run under virtual time so -race instrumentation and CPU
+			// scheduling jitter cannot consume the WAL peer wait window while
+			// simulated slow-prep delays stay exact.
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					producers = 8
+					waves     = 3
+					batchSize = 256
+					padBytes  = 320 // >64 KiB per batch to trigger bulk peer window
+				)
+				owner, _, _, col := openDurableBulkGroupCommitTestCollection(t, "slow_prep_"+tc.name, 4)
+				coord := col.collectionSchemaCoordinator()
 
-			// Simulate idx=32 slow preimage prep (25-40ms) with producer #1 of
-			// each wave intentionally slowest (40ms) while peers #2..#8 finish
-			// faster (20-35ms), exercising BOTH the producer-#1 bug and >20ms
-			// adaptive bulk wait simultaneously.
-			var enterOrder atomic.Int64
-			delayHook := func() {
-				rank := int((enterOrder.Add(1) - 1) % producers)
-				var delay time.Duration
-				if rank == 0 {
-					// First entrant in the wave is slowest (40ms).
-					delay = 40 * time.Millisecond
-				} else {
-					// Peers #2..#8 stagger from 15ms..33ms.
-					delay = time.Duration(15+(rank-1)*3) * time.Millisecond
-				}
-				time.Sleep(delay)
-			}
-			coord.durablePrepAfterEnterHook.Store(&delayHook)
-			defer coord.durablePrepAfterEnterHook.Store(nil)
-
-			statsBefore := owner.Stats()
-			syncsBefore := parseStatUint64(t, statsBefore, "treedb.command_wal.group_commit.syncs_total")
-
-			// Synchronize wave start across all 8 producers.
-			for w := 0; w < waves; w++ {
-				start := make(chan struct{})
-				errs := make([]error, producers)
-				var wg sync.WaitGroup
+				batchIDs := make([][][][]byte, producers)
+				batchDocs := make([][][][]byte, producers)
+				batchBacking := make([][]uint64, producers)
 				for p := 0; p < producers; p++ {
-					wg.Add(1)
-					go func(pid int) {
-						defer wg.Done()
-						<-start
-						errs[pid] = tc.run(col, batchIDs[pid][w], batchDocs[pid][w], batchBacking[pid][w])
-					}(p)
-				}
-				close(start)
-				wg.Wait()
-				for p, err := range errs {
-					if err != nil {
-						t.Fatalf("wave %d producer %d failed: %v", w, p, err)
+					batchIDs[p] = make([][][]byte, waves)
+					batchDocs[p] = make([][][]byte, waves)
+					batchBacking[p] = make([]uint64, waves)
+					for w := 0; w < waves; w++ {
+						batchIDs[p][w], batchDocs[p][w], batchBacking[p][w] = buildIndexedBulkBSONBatch(t, p*waves+w, batchSize, 4, padBytes)
 					}
 				}
-			}
 
-			assertCoordinatorDurablePrepClean(t, coord)
-
-			statsAfter := owner.Stats()
-			syncDelta := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.syncs_total") - syncsBefore
-			maxGroup := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.group_size_max")
-			durableLSN := parseStatUint64(t, statsAfter, "treedb.command_wal.durable_wal_lsn")
-			maxLSN := parseStatUint64(t, statsAfter, "treedb.command_wal.max_lsn")
-			if durableLSN < maxLSN {
-				t.Fatalf("post-ACK durable_wal_lsn=%d < max_lsn=%d", durableLSN, maxLSN)
-			}
-			// 3 synchronized 8-producer waves must coalesce into ~1 sync/wave
-			// (allow at most +1 for scheduling jitter, strictly below 2x split).
-			if syncDelta > uint64(waves+1) || maxGroup < producers {
-				t.Fatalf("slow-prep bulk wave split on %s: waves=%d syncs=%d max_group=%d (want syncs<=%d, max_group=%d)\nstats: groups=%s commits=%s parts=%s timeout=%s commitLim=%s byteLim=%s explicit=%s sealed=%s bypassSolo=%s cowMode=%s",
-					tc.name, waves, syncDelta, maxGroup, waves+1, producers,
-					statsAfter["treedb.command_wal.group_commit.groups_total"],
-					statsAfter["treedb.command_wal.group_commit.commits_total"],
-					statsAfter["treedb.command_wal.group_commit.participants_total"],
-					statsAfter["treedb.command_wal.group_commit.trigger.timeout_total"],
-					statsAfter["treedb.command_wal.group_commit.trigger.commit_limit_total"],
-					statsAfter["treedb.command_wal.group_commit.trigger.byte_limit_total"],
-					statsAfter["treedb.command_wal.group_commit.trigger.explicit_sync_total"],
-					statsAfter["treedb.command_wal.group_commit.trigger.sealed_collection_total"],
-					statsAfter["treedb.command_wal.group_commit.bypass.reason.solo_durable_sync_total"],
-					statsAfter["treedb.cache.memtable_mode"],
-				)
-			}
-
-			// Spot-check inserted documents from all producers/waves.
-			for p := 0; p < producers; p++ {
-				got, err := col.Get(batchIDs[p][waves-1][0])
-				if err != nil || !bytes.Equal(got, batchDocs[p][waves-1][0]) {
-					t.Fatalf("doc mismatch p=%d: err=%v gotLen=%d wantLen=%d", p, err, len(got), len(batchDocs[p][waves-1][0]))
+				// Simulate idx=32 slow preimage prep (25-40ms) with producer #1 of
+				// each wave intentionally slowest (40ms) while peers #2..#8 finish
+				// faster (20-35ms), exercising BOTH the producer-#1 bug and >20ms
+				// adaptive bulk wait simultaneously.
+				var enterOrder atomic.Int64
+				delayHook := func() {
+					rank := int((enterOrder.Add(1) - 1) % producers)
+					var delay time.Duration
+					if rank == 0 {
+						// First entrant in the wave is slowest (40ms).
+						delay = 40 * time.Millisecond
+					} else {
+						// Peers #2..#8 stagger from 15ms..33ms.
+						delay = time.Duration(15+(rank-1)*3) * time.Millisecond
+					}
+					time.Sleep(delay)
 				}
-			}
+				coord.durablePrepAfterEnterHook.Store(&delayHook)
+				defer coord.durablePrepAfterEnterHook.Store(nil)
+
+				statsBefore := owner.Stats()
+				syncsBefore := parseStatUint64(t, statsBefore, "treedb.command_wal.group_commit.syncs_total")
+
+				// Synchronize wave start across all 8 producers.
+				for w := 0; w < waves; w++ {
+					start := make(chan struct{})
+					errs := make([]error, producers)
+					var wg sync.WaitGroup
+					for p := 0; p < producers; p++ {
+						wg.Add(1)
+						go func(pid int) {
+							defer wg.Done()
+							<-start
+							errs[pid] = tc.run(col, batchIDs[pid][w], batchDocs[pid][w], batchBacking[pid][w])
+						}(p)
+					}
+					close(start)
+					wg.Wait()
+					for p, err := range errs {
+						if err != nil {
+							t.Fatalf("wave %d producer %d failed: %v", w, p, err)
+						}
+					}
+				}
+
+				assertCoordinatorDurablePrepClean(t, coord)
+
+				statsAfter := owner.Stats()
+				syncDelta := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.syncs_total") - syncsBefore
+				maxGroup := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.group_size_max")
+				durableLSN := parseStatUint64(t, statsAfter, "treedb.command_wal.durable_wal_lsn")
+				maxLSN := parseStatUint64(t, statsAfter, "treedb.command_wal.max_lsn")
+				if durableLSN < maxLSN {
+					t.Fatalf("post-ACK durable_wal_lsn=%d < max_lsn=%d", durableLSN, maxLSN)
+				}
+				// 3 synchronized 8-producer waves must coalesce into ~1 sync/wave
+				// (allow at most +1 for scheduling jitter, strictly below 2x split).
+				if syncDelta > uint64(waves+1) || maxGroup < producers {
+					t.Fatalf("slow-prep bulk wave split on %s: waves=%d syncs=%d max_group=%d (want syncs<=%d, max_group=%d)\nstats: groups=%s commits=%s parts=%s timeout=%s commitLim=%s byteLim=%s explicit=%s sealed=%s bypassSolo=%s cowMode=%s",
+						tc.name, waves, syncDelta, maxGroup, waves+1, producers,
+						statsAfter["treedb.command_wal.group_commit.groups_total"],
+						statsAfter["treedb.command_wal.group_commit.commits_total"],
+						statsAfter["treedb.command_wal.group_commit.participants_total"],
+						statsAfter["treedb.command_wal.group_commit.trigger.timeout_total"],
+						statsAfter["treedb.command_wal.group_commit.trigger.commit_limit_total"],
+						statsAfter["treedb.command_wal.group_commit.trigger.byte_limit_total"],
+						statsAfter["treedb.command_wal.group_commit.trigger.explicit_sync_total"],
+						statsAfter["treedb.command_wal.group_commit.trigger.sealed_collection_total"],
+						statsAfter["treedb.command_wal.group_commit.bypass.reason.solo_durable_sync_total"],
+						statsAfter["treedb.cache.memtable_mode"],
+					)
+				}
+
+				// Spot-check inserted documents from all producers/waves.
+				for p := 0; p < producers; p++ {
+					got, err := col.Get(batchIDs[p][waves-1][0])
+					if err != nil || !bytes.Equal(got, batchDocs[p][waves-1][0]) {
+						t.Fatalf("doc mismatch p=%d: err=%v gotLen=%d wantLen=%d", p, err, len(got), len(batchDocs[p][waves-1][0]))
+					}
+				}
+			})
 		})
 	}
 }

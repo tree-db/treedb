@@ -4040,8 +4040,35 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// so concurrent maintenance snapshots cannot read stale totals for reused
 	// page IDs even if the finalizer later returns an accepted error.
 	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
+	var packDelta *valueLogRefDelta
+	if db.indexOuterLeavesInValueLog {
+		packDelta = newValueLogRefDelta()
+		if err := db.prepareRewriteOuterLeafDependencyReuse(packDelta, true); err != nil {
+			releaseValueLogRefDelta(packDelta)
+			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: prepare outer-leaf dependency reuse: %w", err))
+		}
+		// When the pack ran without a copy-byte budget or chunk filter, every
+		// live outer-leaf pointer to the source generations across user,
+		// system, and collection roots has been relocated. Drop those evacuated
+		// raw source file IDs from the candidate durable-root slot so
+		// LeafGenerationGC can reclaim them immediately without a full scan.
+		if leafCtx.maxCopiedBytes == 0 && len(sourceChunks) == 0 {
+			if hasSingleSourceID {
+				packDelta.addEvacuatedOuterLeaf(singleSourceID)
+			} else {
+				for id := range sourceIDs {
+					packDelta.addEvacuatedOuterLeaf(id)
+				}
+			}
+		}
+	}
+	defer func() {
+		if packDelta != nil {
+			releaseValueLogRefDelta(packDelta)
+		}
+	}()
 	finalizeStarted := time.Now()
-	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0 || leafCtx.fencedLeafAppended, nil, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
+	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0 || leafCtx.fencedLeafAppended, packDelta, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
 		maintenanceCommit:         true,
 		privateCOWRewrite:         newPrivateCOWRewriteFinalization(equivalentOwner, &acceptedStateToken),
 		physicalRootRewrites:      rootRelocations,
@@ -4058,6 +4085,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		packedRootPublication:     packPublication,
 		valueLogPublicationLocked: true,
 	})
+	if finalizeErr == nil || CommitPublicationAccepted(finalizeErr) {
+		packDelta = nil
+	}
 	// The finalizer consumes producer closures on every path. A prepared retry
 	// candidate, when present, now owns their exact handles independently of the
 	// construction authority below.

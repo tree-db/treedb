@@ -63,6 +63,65 @@ func TestScanCandidateExternalReferencesSinglePassWhenNoExtraCollectionRoots(t *
 	}
 }
 
+func TestLeafGenerationPackPublishSkipsFallbackCandidateScanAndAllowsGC(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Populate generation 1, rotate to seal it, and overwrite half of its keys
+	// so generation 1 is a sealed candidate with dead bytes.
+	writeLeafGenerationKeys(t, db, "gen1", 512, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+	writeLeafGenerationKeyRange(t, db, "gen1", 0, 256, 'z')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected at least one sealed candidate generation, got plan=%+v", plan)
+	}
+	targetGenID := plan.CandidateGenerationIDs[0]
+
+	var scanCalls atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scanCalls.Add(1)
+	})
+	defer restore()
+
+	packStats, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{targetGenID},
+		Force:         true,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if packStats.LeafPagesCopied == 0 {
+		t.Fatalf("expected LeafPagesCopied > 0, got %+v", packStats)
+	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Fatalf("LeafGenerationPack triggered %d fallback maintenanceReachabilityScan(s) under valueLogPublicationMu; want 0", got)
+	}
+	// Ensure subsequent Checkpoint + LeafGenerationGC reclaims the evacuated
+	// source generation cleanly (proving the new durable root slot did not
+	// retain a pin on the evacuated raw source file).
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(post-pack): %v", err)
+	}
+	gcStats, err := db.LeafGenerationGC(t.Context(), LeafGenerationGCOptions{})
+	if err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	if gcStats.GenerationsDeleted == 0 && gcStats.GenerationsRetiring == 0 {
+		t.Fatalf("expected evacuated source generation %d to be deleted or retiring, got gcStats=%+v", targetGenID, gcStats)
+	}
+}
+
 func TestScanCandidateExternalReferencesPreservesMultiRootAndUnregisteredRetry(t *testing.T) {
 	t.Run("unregistered_producer_segment_retry", func(t *testing.T) {
 		db, _ := openLeafGenerationGCTestDB(t)

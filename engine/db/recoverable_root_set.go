@@ -247,6 +247,73 @@ func (db *DB) captureRecoverableRootSetWithMaintenanceLockHeldMode(ctx context.C
 	return nil, fmt.Errorf("%w: capture did not converge", ErrRecoverableRootSetStale)
 }
 
+// captureRecoverableRootSetLockingPublishPrepare captures the exact recoverable
+// root set and returns with db.publishPrepareMu exclusively held so an
+// O(segments) in-memory ledger lookup cannot be starved by concurrent foreground
+// commits. When an in-flight durable frontier must finish before capture
+// converges, db.publishPrepareMu is unlocked across the wait so durable
+// publication can never deadlock.
+func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context) (*RecoverableRootSet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := db.CheckStorageMaintenanceReady(); err != nil {
+		return nil, err
+	}
+	stable := db.acquireStableSnapshotWithMaintenanceLockHeld()
+	if stable == nil || stable.idx == nil || stable.idx.registry == nil {
+		if stable != nil {
+			if closeErr := stable.Close(); closeErr != nil {
+				db.retainOriginalCleanupError(closeErr)
+				return nil, errors.Join(errors.New("treedb: capture recoverable root set stable index"), closeErr)
+			}
+		}
+		return nil, errors.New("treedb: capture recoverable root set stable index")
+	}
+
+	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if closeErr := stable.Close(); closeErr != nil {
+				db.retainOriginalCleanupError(closeErr)
+				return nil, errors.Join(err, closeErr)
+			}
+			return nil, err
+		}
+		db.publishPrepareMu.Lock()
+		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHint(stable)
+		if err != nil {
+			db.publishPrepareMu.Unlock()
+			if closeErr := stable.Close(); closeErr != nil {
+				db.retainOriginalCleanupError(closeErr)
+				return nil, errors.Join(err, closeErr)
+			}
+			return nil, err
+		}
+		if !retry {
+			return capability, nil
+		}
+		db.publishPrepareMu.Unlock()
+		if waitCoordinator != nil && waitDurableSeq != 0 && attempt+1 < recoverableRootSetCaptureAttempts {
+			if waitErr := waitCoordinator.WaitForInFlightDurableFrontier(ctx, waitDurableSeq); waitErr != nil {
+				waitErr = publicRootPublicationErrorV1(waitErr)
+				if closeErr := stable.Close(); closeErr != nil {
+					db.retainOriginalCleanupError(closeErr)
+					return nil, errors.Join(waitErr, closeErr)
+				}
+				return nil, waitErr
+			}
+		}
+	}
+	if closeErr := stable.Close(); closeErr != nil {
+		db.retainOriginalCleanupError(closeErr)
+		return nil, errors.Join(ErrRecoverableRootSetStale, closeErr)
+	}
+	return nil, fmt.Errorf("%w: capture did not converge", ErrRecoverableRootSetStale)
+}
+
 func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *RecoverableRootSet, retry bool, resultErr error) {
 	capability, retry, _, _, resultErr = db.tryCaptureRecoverableRootSetWithWaitHint(stable)
 	return capability, retry, resultErr

@@ -787,7 +787,8 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			if vlogLedger == nil {
 				return
 			}
-			if db.durablePublishMu.TryLock() {
+			if ctx.Err() == nil {
+				db.durablePublishMu.Lock()
 				seeded := false
 				view := db.snapshotViewRO.Load()
 				if view != nil && view.state != nil && view.idx != nil {

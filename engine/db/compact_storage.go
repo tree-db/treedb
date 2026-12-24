@@ -1069,7 +1069,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	} else {
 		if err := db.runCompactStorageReclamationPhase(ctx, &stats, "value-log-gc", func() error {
-			gc, err := db.valueLogGC(ctx, ValueLogGCOptions{ProtectedPaths: compactStorageValueLogProtectedPaths(opts)}, !maintenanceLocked)
+			gc, err := db.valueLogGC(ctx, ValueLogGCOptions{
+				ProtectedPaths:  compactStorageValueLogProtectedPaths(opts),
+				maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
+			}, !maintenanceLocked)
 			stats.ValueLogGC = gc
 			return err
 		}); err != nil {
@@ -2473,7 +2476,10 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 		if debt.ValueLogGCSegments > 0 {
 			phaseName := fmt.Sprintf("settle-value-log-gc-%d", pass+1)
 			if err := db.runCompactStorageReclamationPhase(ctx, stats, phaseName, func() error {
-				gc, err := db.valueLogGC(ctx, ValueLogGCOptions{ProtectedPaths: compactStorageValueLogProtectedPaths(opts)}, lockMaintenance)
+				gc, err := db.valueLogGC(ctx, ValueLogGCOptions{
+					ProtectedPaths:  compactStorageValueLogProtectedPaths(opts),
+					maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
+				}, lockMaintenance)
 				stats.ValueLogGC = gc
 				return err
 			}); err != nil {
@@ -3514,7 +3520,10 @@ func (db *DB) compactStorageReferencedValueLogRefs(ctx context.Context) (map[uin
 	return refs, nil
 }
 
-const compactStorageLeafGenerationGCMaxStaleRetries = 3
+const (
+	compactStorageLeafGenerationGCMaxStaleRetries = 3
+	compactStorageValueLogGCMaxStaleRetries       = 3
+)
 
 // Reclamation can conservatively refuse a stale root capability before any
 // destructive mutation. Preserve those candidates and report deferred work;

@@ -796,6 +796,37 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	return true
 }
 
+func (l *valueLogSegmentLedger) isValid() bool {
+	if l == nil || l.disabled.Load() {
+		return false
+	}
+	l.mu.RLock()
+	valid := l.valid
+	l.mu.RUnlock()
+	return valid
+}
+
+func (l *valueLogSegmentLedger) ensureLoadedForDB(db *DB) {
+	if l == nil || l.disabled.Load() || db == nil {
+		return
+	}
+	l.mu.RLock()
+	loaded := l.loadAttempted
+	l.mu.RUnlock()
+	if loaded {
+		return
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		return
+	}
+	basis, ok := captureValueLogSegmentLedgerBasis(snap)
+	_ = snap.Close()
+	if ok {
+		l.ensureLoaded(db, basis)
+	}
+}
+
 func (l *valueLogSegmentLedger) lookupReferencedSet(db *DB, basis valueLogSegmentLedgerBasis) (map[uint32]struct{}, bool) {
 	if l == nil || l.disabled.Load() {
 		return nil, false

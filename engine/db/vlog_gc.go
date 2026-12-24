@@ -46,6 +46,13 @@ func registerValueLogGCPostScanHook(hook func()) func() {
 	}
 }
 
+func hasValueLogGCPostScanHook() bool {
+	valueLogGCPostScanHook.mu.Lock()
+	set := valueLogGCPostScanHook.fn != nil
+	valueLogGCPostScanHook.mu.Unlock()
+	return set
+}
+
 func runValueLogGCPostScanHook() {
 	valueLogGCPostScanHook.mu.Lock()
 	hook := valueLogGCPostScanHook.fn
@@ -93,6 +100,11 @@ type ValueLogGCOptions struct {
 	// ErrFileNotFound = missing from manager, ErrValueLogZombieDeferred =
 	// referenced/active/protected/remote).
 	observedSourceOutcomeOut map[uint32]error
+	// maxStaleRetries allows internal maintenance callers (such as
+	// CompactStorage) to configure the retry budget when concurrent foreground
+	// writes advance CommitSeq during GC. Zero preserves the default 1 retry
+	// (2 attempts total) for direct ValueLogGC callers.
+	maxStaleRetries int
 }
 
 // ValueLogGCStats summarizes value-log GC work.
@@ -307,9 +319,12 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		// exclusively held. Safety invariant: GC never zombifies a segment from a
 		// referenced set older than the root visible while the exclusive lock is
 		// held. A post-scan root can first-reference an old segment, so a changed
-		// commit sequence is retried outside the lock once and then conservatively
+		// commit sequence is retried outside the lock and then conservatively
 		// aborts this GC pass.
-		const maxStaleScanRetries = 1
+		maxStaleScanRetries := 1
+		if opts.maxStaleRetries > 0 {
+			maxStaleScanRetries = opts.maxStaleRetries
+		}
 		repairTracker := db.valueLogRefTracker != nil
 		useTracker := repairTracker
 		refreshedForMissingFile := false
@@ -320,12 +335,28 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				// ledger covering the full recoverable horizon (O(segments),
 				// 0 B+Tree or leaf_vlog reads).
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
-					if opts.DryRun {
+					ledger.ensureLoadedForDB(db)
+					// When running destructive GC without a test post-scan hook
+					// and the ledger is already valid, capture the recoverable
+					// root set while acquiring publishPrepareMu so the ~50us
+					// O(segments) lookup cannot be starved by continuous
+					// foreground writes.
+					lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook() && ledger.isValid()
+					if lockedFastPath {
+						recoverableRoots, err = db.captureRecoverableRootSetLockingPublishPrepare(ctx)
+					} else if opts.DryRun {
 						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
 					} else {
 						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
 					}
 					if err != nil {
+						if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
+							if attempt == maxStaleScanRetries {
+								stats.AbortedStaleScan = true
+								return stats, nil
+							}
+							continue
+						}
 						return stats, err
 					}
 					if snap := db.AcquireSnapshot(); snap != nil {
@@ -358,11 +389,15 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						if ok {
 							referenced = rec
 							scannedSeq = ledgerBasis.commitSeq
-							runValueLogGCPostScanHook()
+							if !lockedFastPath {
+								runValueLogGCPostScanHook()
+							}
 							if opts.DryRun {
 								break
 							}
-							db.publishPrepareMu.Lock()
+							if !lockedFastPath {
+								db.publishPrepareMu.Lock()
+							}
 							if db.currentCommitSeq() == scannedSeq {
 								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
 								if revalErr == nil {
@@ -385,6 +420,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 							}
 							continue
 						}
+					}
+					if lockedFastPath {
+						db.publishPrepareMu.Unlock()
 					}
 					recoverableRoots.Release()
 					recoverableRoots = nil
@@ -550,7 +588,8 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						}
 					}
 				}
-				if db.durablePublishMu.TryLock() {
+				if ctx.Err() == nil {
+					db.durablePublishMu.Lock()
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil {

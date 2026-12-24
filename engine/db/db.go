@@ -4690,7 +4690,7 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 		if err := db.flushDeferredLeafGenerationManifest(); err != nil {
 			cleanupFailed(err)
 		}
-		db.flushDeferredLeafGenerationRecordLengthIndexes()
+		db.flushDeferredLeafGenerationRecordLengthIndexesOnClose()
 	}
 	if leafGenerationManifestStore != nil {
 		leafGenerationManifestStore.Close()

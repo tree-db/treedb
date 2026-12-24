@@ -90,15 +90,120 @@ const (
 	valueLogSegmentLedgerMaxCatchupEntries = 4096
 )
 
+type valueLogLedgerCoalescedEntry struct {
+	net        int64
+	minPrefix  int64 // <= 0; minimum running prefix sum across coalesced commits
+	anyRetired bool  // true if any coalesced commit decremented this fileID
+}
+
+type valueLogLedgerCoalescedDelta struct {
+	entries  map[uint32]valueLogLedgerCoalescedEntry
+	overflow bool
+}
+
 type valueLogLedgerCatchupStep struct {
-	indexID       uint64
-	oldUserRootID uint64
-	oldSysRootID  uint64
-	newUserRootID uint64
-	newSysRootID  uint64
-	commitSeq     uint64
-	delta         *valueLogRefDelta
-	entries       int
+	indexID        uint64
+	startCommitSeq uint64
+	commitSeq      uint64
+	oldUserRootID  uint64
+	oldSysRootID   uint64
+	newUserRootID  uint64
+	newSysRootID   uint64
+	delta          *valueLogRefDelta
+	coalesced      *valueLogLedgerCoalescedDelta
+	entries        int
+}
+
+func absNegInt64(v int64) uint64 {
+	return uint64(-(v + 1)) + 1
+}
+
+func newValueLogLedgerCoalescedDeltaFromRefDelta(delta *valueLogRefDelta) *valueLogLedgerCoalescedDelta {
+	cd := &valueLogLedgerCoalescedDelta{
+		entries: make(map[uint32]valueLogLedgerCoalescedEntry, 4),
+	}
+	if delta == nil {
+		return cd
+	}
+	_ = delta.forEachChange(func(fileID uint32, change int64) error {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+			return nil
+		}
+		entry := valueLogLedgerCoalescedEntry{net: change}
+		if change < 0 {
+			entry.minPrefix = change
+			entry.anyRetired = true
+		}
+		cd.entries[fileID] = entry
+		return nil
+	})
+	return cd
+}
+
+func coalesceValueLogLedgerCatchupSteps(dst *valueLogLedgerCatchupStep, src valueLogLedgerCatchupStep) bool {
+	if dst == nil ||
+		dst.indexID == 0 ||
+		dst.indexID != src.indexID ||
+		src.startCommitSeq != dst.commitSeq+1 ||
+		src.oldUserRootID != dst.newUserRootID ||
+		src.oldSysRootID != dst.newSysRootID ||
+		(dst.delta == nil && dst.coalesced == nil) ||
+		(src.delta == nil && src.coalesced == nil) {
+		return false
+	}
+	if dst.coalesced == nil {
+		dst.coalesced = newValueLogLedgerCoalescedDeltaFromRefDelta(dst.delta)
+		dst.delta = nil
+	}
+	if src.coalesced != nil {
+		if src.coalesced.overflow {
+			dst.coalesced.overflow = true
+		}
+		for fileID, se := range src.coalesced.entries {
+			cur := dst.coalesced.entries[fileID]
+			candMin, ok1 := addInt64Checked(cur.net, se.minPrefix)
+			nextNet, ok2 := addInt64Checked(cur.net, se.net)
+			if !ok1 || !ok2 {
+				dst.coalesced.overflow = true
+			} else {
+				if candMin < cur.minPrefix {
+					cur.minPrefix = candMin
+				}
+				cur.net = nextNet
+			}
+			cur.anyRetired = cur.anyRetired || se.anyRetired
+			dst.coalesced.entries[fileID] = cur
+		}
+	} else {
+		_ = src.delta.forEachChange(func(fileID uint32, change int64) error {
+			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+				return nil
+			}
+			cur := dst.coalesced.entries[fileID]
+			nextNet, ok := addInt64Checked(cur.net, change)
+			if !ok {
+				dst.coalesced.overflow = true
+			} else {
+				if change < 0 {
+					cur.anyRetired = true
+					if nextNet < cur.minPrefix {
+						cur.minPrefix = nextNet
+					}
+				}
+				cur.net = nextNet
+			}
+			if change < 0 {
+				cur.anyRetired = true
+			}
+			dst.coalesced.entries[fileID] = cur
+			return nil
+		})
+	}
+	dst.commitSeq = src.commitSeq
+	dst.newUserRootID = src.newUserRootID
+	dst.newSysRootID = src.newSysRootID
+	dst.entries = len(dst.coalesced.entries)
+	return true
 }
 
 type valueLogSegmentLedgerStagedRetirement struct {
@@ -568,7 +673,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		// Verify a gap-free contiguous chain from seedBasis.commitSeq -> viewCommitSeq.
 		startIdx = -1
 		for i := range l.catchup {
-			if l.catchup[i].commitSeq == seedBasis.commitSeq+1 {
+			if l.catchup[i].startCommitSeq == seedBasis.commitSeq+1 {
 				startIdx = i
 				break
 			}
@@ -582,17 +687,19 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		endIdx = startIdx
 		for i := startIdx; i < len(l.catchup); i++ {
 			st := l.catchup[i]
-			if st.commitSeq > viewCommitSeq {
+			if st.startCommitSeq > viewCommitSeq {
 				break
 			}
 			if st.indexID != seedBasis.incarnation.indexID ||
-				st.commitSeq != expectSeq ||
+				st.startCommitSeq != expectSeq ||
+				st.commitSeq < st.startCommitSeq ||
+				st.commitSeq > viewCommitSeq ||
 				st.oldUserRootID != expectUser ||
 				st.oldSysRootID != expectSys ||
-				st.delta == nil {
+				(st.delta == nil && st.coalesced == nil) {
 				return false
 			}
-			expectSeq++
+			expectSeq = st.commitSeq + 1
 			expectUser = st.newUserRootID
 			expectSys = st.newSysRootID
 			endIdx = i + 1
@@ -681,13 +788,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 			staged:                     append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...),
 		}
 		for i := startIdx; i < endIdx; i++ {
-			st := l.catchup[i]
-			tmp.applyDeltaLocked(
-				st.indexID,
-				st.oldUserRootID, st.oldSysRootID,
-				st.newUserRootID, st.newSysRootID,
-				st.commitSeq, st.delta,
-			)
+			tmp.replayCatchupStepLocked(l.catchup[i])
 			if !tmp.valid {
 				return false
 			}
@@ -727,13 +828,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	l.version++
 
 	for i := startIdx; i < endIdx; i++ {
-		st := l.catchup[i]
-		l.applyDeltaLocked(
-			st.indexID,
-			st.oldUserRootID, st.oldSysRootID,
-			st.newUserRootID, st.newSysRootID,
-			st.commitSeq, st.delta,
-		)
+		l.replayCatchupStepLocked(l.catchup[i])
 		if !l.valid {
 			if prevValid {
 				l.valid = prevValid
@@ -1155,48 +1250,86 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			if includeBytes {
 				estEntries = delta.estimatedLedgerCatchupEntries()
 			}
-			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.catchupRefsOnly {
+			if (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.catchupRefsOnly {
 				// Strip byte detail from all already-buffered steps and switch
-				// the chain to refs-only so cumulative grouped frame detail
-				// never drops GC's reference catch-up chain.
+				// the chain to refs-only so cumulative grouped frame detail or
+				// long cold scans never drop GC's reference catch-up chain.
 				refTotal := 0
 				for i := range l.catchup {
-					l.catchup[i].delta.stripByteDetailsForLedgerCatchup()
-					re := l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
-					l.catchup[i].entries = re
-					refTotal += re
+					if l.catchup[i].delta != nil {
+						l.catchup[i].delta.stripByteDetailsForLedgerCatchup()
+						re := l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
+						l.catchup[i].entries = re
+						refTotal += re
+					} else if l.catchup[i].coalesced != nil {
+						re := len(l.catchup[i].coalesced.entries)
+						l.catchup[i].entries = re
+						refTotal += re
+					}
 				}
 				l.catchupEntries = refTotal
 				l.catchupRefsOnly = true
 				includeBytes = false
 				estEntries = delta.estimatedLedgerCatchupRefEntries()
 			}
-			// Evict oldest buffered head steps when step count or entry budget
-			// would be exceeded so newer concurrent scans retain a bounded
-			// contiguous suffix instead of being poisoned by an earlier scan.
+			// Coalesce oldest contiguous head steps in refs-only mode before
+			// evicting so cold GC scans survive arbitrarily many concurrent
+			// commits while memory stays strictly O(active_segments).
 			if estEntries > valueLogSegmentLedgerMaxCatchupEntries {
 				l.catchup = nil
 				l.catchupEntries = 0
 			} else {
-				for len(l.catchup) > 0 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
-					l.catchupEntries -= l.catchup[0].entries
-					l.catchup[0] = valueLogLedgerCatchupStep{}
-					l.catchup = l.catchup[1:]
+				newStep := valueLogLedgerCatchupStep{
+					indexID:        idx.id,
+					startCommitSeq: commitSeq,
+					commitSeq:      commitSeq,
+					oldUserRootID:  oldUserRootID,
+					oldSysRootID:   oldSysRootID,
+					newUserRootID:  newUserRootID,
+					newSysRootID:   newSysRootID,
+					delta:          delta.cloneForLedgerCatchup(includeBytes),
+					entries:        estEntries,
 				}
-				if l.catchupEntries < 0 {
+				for len(l.catchup) >= 2 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+					prevEntries := l.catchup[0].entries + l.catchup[1].entries
+					if !coalesceValueLogLedgerCatchupSteps(&l.catchup[0], l.catchup[1]) {
+						break
+					}
+					l.catchupEntries = l.catchupEntries - prevEntries + l.catchup[0].entries
+					copy(l.catchup[1:], l.catchup[2:])
+					l.catchup[len(l.catchup)-1] = valueLogLedgerCatchupStep{}
+					l.catchup = l.catchup[:len(l.catchup)-1]
+					if l.catchup[0].entries > valueLogSegmentLedgerMaxCatchupEntries {
+						break
+					}
+				}
+				// If a single head step plus the incoming step would still
+				// exceed the entry cap, coalesce directly into head if it stays
+				// within the O(active_segments) bound.
+				if len(l.catchup) == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+					prevHead := l.catchup[0].entries
+					if coalesceValueLogLedgerCatchupSteps(&l.catchup[0], newStep) {
+						l.catchupEntries = l.catchupEntries - prevHead + l.catchup[0].entries
+						if l.catchup[0].entries <= valueLogSegmentLedgerMaxCatchupEntries {
+							newStep.indexID = 0 // consumed into l.catchup[0]
+						}
+					}
+				}
+				if newStep.indexID != 0 {
+					for len(l.catchup) > 0 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+						l.catchupEntries -= l.catchup[0].entries
+						l.catchup[0] = valueLogLedgerCatchupStep{}
+						l.catchup = l.catchup[1:]
+					}
+					if l.catchupEntries < 0 {
+						l.catchupEntries = 0
+					}
+					l.catchupEntries += estEntries
+					l.catchup = append(l.catchup, newStep)
+				} else if l.catchupEntries > valueLogSegmentLedgerMaxCatchupEntries {
+					l.catchup = nil
 					l.catchupEntries = 0
 				}
-				l.catchupEntries += estEntries
-				l.catchup = append(l.catchup, valueLogLedgerCatchupStep{
-					indexID:       idx.id,
-					oldUserRootID: oldUserRootID,
-					oldSysRootID:  oldSysRootID,
-					newUserRootID: newUserRootID,
-					newSysRootID:  newSysRootID,
-					commitSeq:     commitSeq,
-					delta:         delta.cloneForLedgerCatchup(includeBytes),
-					entries:       estEntries,
-				})
 			}
 		}
 	}
@@ -1208,6 +1341,94 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 		return
 	}
 	l.applyDeltaLocked(idx.id, oldUserRootID, oldSysRootID, newUserRootID, newSysRootID, commitSeq, delta)
+}
+
+func (l *valueLogSegmentLedger) replayCatchupStepLocked(st valueLogLedgerCatchupStep) {
+	if st.coalesced != nil {
+		l.applyCoalescedCatchupStepLocked(st)
+		return
+	}
+	l.applyDeltaLocked(
+		st.indexID,
+		st.oldUserRootID, st.oldSysRootID,
+		st.newUserRootID, st.newSysRootID,
+		st.commitSeq, st.delta,
+	)
+}
+
+func (l *valueLogSegmentLedger) applyCoalescedCatchupStepLocked(st valueLogLedgerCatchupStep) {
+	if !l.valid {
+		return
+	}
+	if st.indexID == 0 ||
+		l.basis.incarnation.indexID != st.indexID ||
+		st.coalesced == nil ||
+		st.coalesced.overflow ||
+		st.startCommitSeq != l.basis.commitSeq+1 ||
+		st.commitSeq < st.startCommitSeq ||
+		st.oldUserRootID != l.basis.userRootPageID ||
+		st.oldSysRootID != l.basis.systemRootPageID {
+		l.resetInvalidLocked()
+		return
+	}
+	// Validate every coalesced segment transition for underflow/overflow before
+	// mutating l.totals.
+	for fileID, entry := range st.coalesced.entries {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		cur := l.totals[fileID].liveRefs
+		if entry.minPrefix < 0 && cur < absNegInt64(entry.minPrefix) {
+			l.resetInvalidLocked()
+			return
+		}
+		if entry.net > 0 {
+			if uint64(entry.net) > math.MaxUint64-cur {
+				l.resetInvalidLocked()
+				return
+			}
+		} else if entry.net < 0 {
+			if absNegInt64(entry.net) > cur {
+				l.resetInvalidLocked()
+				return
+			}
+		}
+	}
+	if l.totals == nil && len(st.coalesced.entries) > 0 {
+		l.totals = make(map[uint32]valueLogSegmentTotals, len(st.coalesced.entries))
+	}
+	lastReachable := st.commitSeq - 1
+	for fileID, entry := range st.coalesced.entries {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		cur := l.totals[fileID]
+		if entry.net > 0 {
+			cur.liveRefs += uint64(entry.net)
+		} else if entry.net < 0 {
+			cur.liveRefs -= absNegInt64(entry.net)
+		}
+		cur.liveBytes = 0
+		cur.liveRecords = 0
+		if cur.liveRefs == 0 {
+			delete(l.totals, fileID)
+		} else {
+			l.totals[fileID] = cur
+		}
+		if entry.anyRetired {
+			// Sound conservative bound: every commit c in [startCommitSeq..commitSeq]
+			// has lastReachableCommitSeq = c - 1 <= commitSeq - 1.
+			if !l.stageRetirementLocked(lastReachable, fileID, 1, 0) {
+				return
+			}
+		}
+	}
+	l.liveBytesValid = false
+	l.basis.commitSeq = st.commitSeq
+	l.basis.userRootPageID = st.newUserRootID
+	l.basis.systemRootPageID = st.newSysRootID
+	l.dirty = true
+	l.version++
 }
 
 func (l *valueLogSegmentLedger) applyDeltaLocked(

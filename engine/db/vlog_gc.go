@@ -588,8 +588,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						}
 					}
 				}
-				if ctx.Err() == nil {
-					db.durablePublishMu.Lock()
+				if db.lockDurablePublishContext(ctx) {
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil {
@@ -621,7 +620,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						}
 					}
 					db.durablePublishMu.Unlock()
-					if seededLedger && !db.readOnly && !db.publicationPoisoned.Load() {
+					if seededLedger && (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
 						db.persistValueLogSegmentLedger()
 					}
 				}

@@ -787,8 +787,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			if vlogLedger == nil {
 				return
 			}
-			if ctx.Err() == nil {
-				db.durablePublishMu.Lock()
+			if db.lockDurablePublishContext(ctx) {
 				seeded := false
 				view := db.snapshotViewRO.Load()
 				if view != nil && view.state != nil && view.idx != nil {
@@ -808,7 +807,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					)
 				}
 				db.durablePublishMu.Unlock()
-				if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
+				if seeded && (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
 					db.persistValueLogSegmentLedger()
 				}
 			}

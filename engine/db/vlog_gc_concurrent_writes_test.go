@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,7 +93,7 @@ func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvatio
 			}
 
 			var fullScans atomic.Int64
-			restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+			restore := registerScanValueLogRefCountsHook(func() {
 				fullScans.Add(1)
 			})
 			stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{
@@ -135,6 +136,92 @@ func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvatio
 	}
 }
 
+func TestValueLogGC_ColdLedgerOverrunsCatchupBufferStillReclaims(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	var deadPaths []string
+	for seq := uint32(1); seq <= 3; seq++ {
+		appendPointersInNewSegment(t, database.dir, 0, seq, uint64(seq)*1000, 4, func(i int) []byte {
+			return []byte(fmt.Sprintf("cold-overrun-dead-%d-%d", seq, i))
+		})
+		deadPaths = append(deadPaths, filepath.Join(ValueLogDirPath(database.dir), fmt.Sprintf("value-l0-%06d.log", seq)))
+	}
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 4, 40_000, 1, func(int) []byte {
+		return []byte("cold-overrun-live")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 5, 50_000, 1, func(int) []byte {
+		return []byte("cold-overrun-active")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("live-key"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if l := database.valueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+
+	// Force > valueLogSegmentLedgerMaxCatchupSteps (512) commits while the cold
+	// ValueLogGC scan is in flight. Coalesced refs-only catch-up must keep the
+	// chain contiguous from scannedSeq+1 so GC seeds the ledger and reclaims
+	// dead segments without starving.
+	const overrunCommits = valueLogSegmentLedgerMaxCatchupSteps + 120
+	var refScans atomic.Int64
+	var injectErr error
+	restoreInject := registerScanValueLogRefCountsHook(func() {
+		if refScans.Add(1) != 1 {
+			return
+		}
+		for i := 0; i < overrunCommits; i++ {
+			k := []byte(fmt.Sprintf("overrun-k-%03d", i%32))
+			v := []byte(fmt.Sprintf("overrun-v-%d", i))
+			if err := database.Set(k, v); err != nil {
+				injectErr = err
+				return
+			}
+		}
+	})
+	stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{
+		maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
+	})
+	restoreInject()
+
+	if injectErr != nil {
+		t.Fatalf("injected concurrent commits failed: %v", injectErr)
+	}
+	if gcErr != nil {
+		t.Fatalf("ValueLogGC: %v", gcErr)
+	}
+	if stats.AbortedStaleScan {
+		t.Fatalf("cold ValueLogGC starved after %d concurrent commits during scan: %+v", overrunCommits, stats)
+	}
+	if stats.SegmentsDeleted != len(deadPaths) {
+		t.Fatalf("ValueLogGC deleted=%d want %d (stats=%+v)", stats.SegmentsDeleted, len(deadPaths), stats)
+	}
+	if got := refScans.Load(); got != 1 {
+		t.Fatalf("cold overrun ValueLogGC ran %d full ref scans; want 1", got)
+	}
+	for _, p := range deadPaths {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("dead segment %s still exists after ValueLogGC: err=%v", p, err)
+		}
+	}
+	got, err := database.Get([]byte("live-key"))
+	if err != nil || string(got) != "cold-overrun-live" {
+		t.Fatalf("live-key=%q err=%v want cold-overrun-live", string(got), err)
+	}
+}
+
 func TestCaptureRecoverableRootSetLockingPublishPrepare_NoDeadlockWhenDurablePublishHeld(t *testing.T) {
 	dir := t.TempDir()
 	database, err := Open(Options{
@@ -147,38 +234,110 @@ func TestCaptureRecoverableRootSetLockingPublishPrepare_NoDeadlockWhenDurablePub
 	}
 	defer closeNoErr(t, database)
 
+	reachedContendedLock := make(chan struct{})
+	var reachedOnce sync.Once
+	restoreHook := registerRecoverableRootSetTryLockDurablePublishHook(func() {
+		reachedOnce.Do(func() {
+			close(reachedContendedLock)
+		})
+	})
+	defer restoreHook()
+
 	// Simulate a private grouped producer holding durablePublishMu while needing
 	// nested publishPrepareMu admission; captureRecoverableRootSetLockingPublishPrepare
 	// must never block on durablePublishMu while holding publishPrepareMu.
 	database.durablePublishMu.Lock()
-	done := make(chan error, 1)
+	durableHeld := true
+	releaseDurable := func() {
+		if durableHeld {
+			durableHeld = false
+			database.durablePublishMu.Unlock()
+		}
+	}
+	defer releaseDurable()
+
+	captureDone := make(chan error, 1)
 	go func() {
 		database.maintenanceMu.Lock()
 		defer database.maintenanceMu.Unlock()
 		set, err := database.captureRecoverableRootSetLockingPublishPrepare(context.Background())
 		if err != nil {
-			done <- err
+			captureDone <- err
 			return
 		}
 		database.publishPrepareMu.Unlock()
 		set.Release()
-		done <- nil
+		captureDone <- nil
 	}()
 
-	// Hold durablePublishMu briefly and acquire nested publishPrepareMu admission
-	// (which would deadlock if the goroutine held publishPrepareMu while waiting
-	// on durablePublishMu).
-	time.Sleep(3 * time.Millisecond)
-	database.publishPrepareMu.RLockNested()
-	database.publishPrepareMu.RUnlock()
-	database.durablePublishMu.Unlock()
+	select {
+	case <-reachedContendedLock:
+	case <-time.After(5 * time.Second):
+		releaseDurable()
+		<-captureDone
+		t.Fatal("captureRecoverableRootSetLockingPublishPrepare did not reach contested durablePublishMu")
+	}
+
+	nestedDone := make(chan struct{})
+	go func() {
+		database.publishPrepareMu.RLockNested()
+		database.publishPrepareMu.RUnlock()
+		close(nestedDone)
+	}()
 
 	select {
-	case err := <-done:
+	case <-nestedDone:
+	case <-time.After(5 * time.Second):
+		releaseDurable()
+		<-nestedDone
+		<-captureDone
+		t.Fatal("nested publishPrepareMu admission deadlocked while durablePublishMu was held")
+	}
+
+	releaseDurable()
+
+	select {
+	case err := <-captureDone:
 		if err != nil {
 			t.Fatalf("captureRecoverableRootSetLockingPublishPrepare: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("captureRecoverableRootSetLockingPublishPrepare deadlocked while durablePublishMu was held")
+		t.Fatal("captureRecoverableRootSetLockingPublishPrepare timed out after durablePublishMu release")
 	}
+}
+
+func TestLockDurablePublishContext_CancelsPromptlyWhenContended(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	database.durablePublishMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if database.lockDurablePublishContext(ctx) {
+		database.durablePublishMu.Unlock()
+		t.Fatal("expected lockDurablePublishContext to fail when ctx cancels while lock is held")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		database.durablePublishMu.Unlock()
+		t.Fatalf("lockDurablePublishContext blocked %v after ctx cancellation", elapsed)
+	}
+	database.durablePublishMu.Unlock()
+
+	// Ensure the abandoned waiter releases durablePublishMu cleanly so a
+	// subsequent acquisition succeeds promptly.
+	reacquireCtx, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if !database.lockDurablePublishContext(reacquireCtx) {
+		t.Fatal("expected lockDurablePublishContext to succeed after holder unlocked")
+	}
+	database.durablePublishMu.Unlock()
 }

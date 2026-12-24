@@ -1563,6 +1563,71 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if !newScanOK {
 		t.Fatal("expected newer concurrent scan starting after catch-up gap to catch up cleanly")
 	}
+
+	// Verify > valueLogSegmentLedgerMaxCatchupSteps commits during beginSeedScan
+	// coalesce head steps in refs-only mode without breaking contiguity, while
+	// conservatively staging a segment added and retired inside the coalesced range.
+	fidTransient, _ := valuelog.EncodeFileID(0, 77)
+	l.invalidate()
+	finishCoalesce := l.beginSeedScan()
+	curUser := uint64(50)
+	curSys := uint64(20)
+	const totalOverrun = valueLogSegmentLedgerMaxCatchupSteps + 150
+	for step := 1; step <= totalOverrun; step++ {
+		seq := seedBasis.commitSeq + uint64(step)
+		nextUser := curUser + 1
+		d := newValueLogRefDelta()
+		switch step {
+		case 10:
+			d.addPtr(page.ValuePtr{FileID: fidTransient, Offset: 4, Length: page.ValuePtrMarkGrouped(128, 0)}, 1)
+		case 20:
+			d.addPtr(page.ValuePtr{FileID: fidTransient, Offset: 4, Length: page.ValuePtrMarkGrouped(128, 0)}, -1)
+		default:
+			d.addPtr(page.ValuePtr{FileID: fid2, Offset: uint64(4 + step*64), Length: page.ValuePtrMarkGrouped(64, 0)}, 1)
+		}
+		db.advanceValueLogSegmentLedgerLocked(idx, curUser, curSys, nextUser, curSys, seq, d)
+		releaseValueLogRefDelta(d)
+		curUser = nextUser
+	}
+	endSeq := seedBasis.commitSeq + uint64(totalOverrun)
+	coalescedOK := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		endSeq, curUser, curSys,
+	)
+	finishCoalesce()
+	if !coalescedOK {
+		t.Fatalf("expected coalesced catch-up across %d commits (>%d max steps) to succeed", totalOverrun, valueLogSegmentLedgerMaxCatchupSteps)
+	}
+	endBasis := valueLogSegmentLedgerBasis{commitSeq: endSeq, userRootPageID: curUser, systemRootPageID: curSys, incarnation: inc}
+	// While minRecoverableCommitSeq is inside the coalesced range (at step 15),
+	// fidTransient MUST remain protected in recoverable set.
+	liveMid, recMidCoalesced, okMidCoalesced := l.lookupGCLiveAndRecoverable(db, endBasis, nil, seedBasis.commitSeq+15, false, true)
+	if !okMidCoalesced {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit after coalesced catch-up")
+	}
+	if _, hasTransientLive := liveMid[fidTransient]; hasTransientLive {
+		t.Fatalf("fidTransient should not be live at endSeq: %v", liveMid)
+	}
+	if _, hasTransientRec := recMidCoalesced[fidTransient]; !hasTransientRec {
+		t.Fatalf("fidTransient added+retired inside coalesced range MUST stay protected at minRecSeq=seed+15: %v", recMidCoalesced)
+	}
+	if _, hasF2 := liveMid[fid2]; !hasF2 {
+		t.Fatalf("expected fid2 live after coalesced catch-up: %v", liveMid)
+	}
+	// Once minRecoverableCommitSeq reaches endSeq (strictly past the coalesced
+	// range's lastReachableCommitSeq), fidTransient is cleanly reclaimable.
+	_, recEndCoalesced, okEndCoalesced := l.lookupGCLiveAndRecoverable(db, endBasis, nil, endSeq, false, false)
+	if !okEndCoalesced {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit at endSeq")
+	}
+	if _, hasTransientRec := recEndCoalesced[fidTransient]; hasTransientRec {
+		t.Fatalf("fidTransient should drain once minRecSeq reaches endSeq: %v", recEndCoalesced)
+	}
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

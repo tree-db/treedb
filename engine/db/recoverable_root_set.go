@@ -248,6 +248,80 @@ func (db *DB) captureRecoverableRootSetWithMaintenanceLockHeldMode(ctx context.C
 	return nil, fmt.Errorf("%w: capture did not converge", ErrRecoverableRootSetStale)
 }
 
+var recoverableRootSetTryLockDurablePublishHook struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func registerRecoverableRootSetTryLockDurablePublishHook(hook func()) func() {
+	recoverableRootSetTryLockDurablePublishHook.mu.Lock()
+	prev := recoverableRootSetTryLockDurablePublishHook.fn
+	recoverableRootSetTryLockDurablePublishHook.fn = hook
+	recoverableRootSetTryLockDurablePublishHook.mu.Unlock()
+	return func() {
+		recoverableRootSetTryLockDurablePublishHook.mu.Lock()
+		recoverableRootSetTryLockDurablePublishHook.fn = prev
+		recoverableRootSetTryLockDurablePublishHook.mu.Unlock()
+	}
+}
+
+func runRecoverableRootSetTryLockDurablePublishHook() {
+	recoverableRootSetTryLockDurablePublishHook.mu.Lock()
+	hook := recoverableRootSetTryLockDurablePublishHook.fn
+	recoverableRootSetTryLockDurablePublishHook.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+// lockDurablePublishContext acquires db.durablePublishMu with proper mutex
+// queueing (avoiding TryLock starvation against continuous writers) while still
+// returning promptly if ctx is cancelled before acquisition completes.
+func (db *DB) lockDurablePublishContext(ctx context.Context) bool {
+	if db == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if db.durablePublishMu.TryLock() {
+		if ctx != nil && ctx.Err() != nil {
+			db.durablePublishMu.Unlock()
+			return false
+		}
+		return true
+	}
+	if ctx == nil || ctx.Done() == nil {
+		db.durablePublishMu.Lock()
+		return true
+	}
+	acquired := make(chan struct{})
+	var done atomic.Bool
+	go func() {
+		db.durablePublishMu.Lock()
+		if !done.CompareAndSwap(false, true) {
+			db.durablePublishMu.Unlock()
+			return
+		}
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		if ctx.Err() != nil {
+			db.durablePublishMu.Unlock()
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		if done.CompareAndSwap(false, true) {
+			return false
+		}
+		<-acquired
+		db.durablePublishMu.Unlock()
+		return false
+	}
+}
+
 // captureRecoverableRootSetLockingPublishPrepare captures the exact recoverable
 // root set and returns with db.publishPrepareMu exclusively held so an
 // O(segments) in-memory ledger lookup cannot be starved by concurrent foreground
@@ -429,6 +503,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 	}
 
 	if publishPrepareHeld {
+		runRecoverableRootSetTryLockDurablePublishHook()
 		if !db.durablePublishMu.TryLock() {
 			return nil, true, nil, 0, nil
 		}
@@ -611,6 +686,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 		return nil, true, nil, 0, nil
 	}
 	if publishPrepareHeld {
+		runRecoverableRootSetTryLockDurablePublishHook()
 		if !db.durablePublishMu.TryLock() {
 			return nil, true, nil, 0, nil
 		}

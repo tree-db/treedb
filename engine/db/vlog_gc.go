@@ -207,6 +207,28 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			}
 		}
 	}
+	for finalContention := 0; ; finalContention++ {
+		if opts.observedSourceOutcomeOut != nil {
+			clear(opts.observedSourceOutcomeOut)
+		}
+		attemptStats, err := db.valueLogGCAttempt(ctx, opts)
+		if !errors.Is(err, errRecoverableRootSetPublishContended) {
+			return attemptStats, err
+		}
+		if finalContention >= recoverableRootSetContentionAttempts {
+			return ValueLogGCStats{}, ErrRecoverableRootSetStale
+		}
+		if !db.lockDurablePublishContext(ctx) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ValueLogGCStats{}, ctxErr
+			}
+			return ValueLogGCStats{}, ErrRecoverableRootSetStale
+		}
+		db.durablePublishMu.Unlock()
+	}
+}
+
+func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (stats ValueLogGCStats, retErr error) {
 	vm := db.valueLogManager
 	if vm == nil {
 		return stats, fmt.Errorf("value log manager unavailable")
@@ -337,137 +359,140 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				// 0 B+Tree or leaf_vlog reads).
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
 					ledger.ensureLoadedForDB(db)
-					// When running destructive GC without a test post-scan hook
-					// and the ledger is already valid, capture the recoverable
-					// root set while acquiring publishPrepareMu so the ~50us
-					// O(segments) lookup cannot be starved by continuous
-					// foreground writes.
-					lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook() && ledger.isValid()
-					fastPathDurableHeld := false
-					if lockedFastPath {
-						recoverableRoots, fastPathDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
-					} else if opts.DryRun {
-						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
-					} else {
-						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-					}
-					releaseFastPathDurable := func() {
-						if fastPathDurableHeld {
-							db.durablePublishMu.Unlock()
-							fastPathDurableHeld = false
+					if ledger.isValid() {
+						// When running destructive GC without a test post-scan hook
+						// and the ledger is already valid, capture the recoverable
+						// root set while acquiring publishPrepareMu so the ~50us
+						// O(segments) lookup cannot be starved by continuous
+						// foreground writes.
+						lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook()
+						fastPathDurableHeld := false
+						if lockedFastPath {
+							recoverableRoots, fastPathDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
+						} else if opts.DryRun {
+							recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+						} else {
+							recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
 						}
-					}
-					if err != nil {
-						if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
-							if attempt == maxStaleScanRetries {
-								stats.AbortedStaleScan = true
-								return stats, nil
-							}
-							continue
-						}
-						return stats, err
-					}
-					if snap := db.AcquireSnapshot(); snap != nil {
-						ledgerBasis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
-						vlogSet := (*valuelog.Set)(nil)
-						if snap.state != nil {
-							vlogSet = snap.state.ValueLogSet
-						}
-						allMatchVisible := haveBasis && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state)
-						var minRecSeq uint64
-						if haveBasis && !allMatchVisible {
-							for _, r := range recoverableRoots.Roots() {
-								if r.CommitSeq == 0 {
-									minRecSeq = 0
-									break
-								}
-								if minRecSeq == 0 || r.CommitSeq < minRecSeq {
-									minRecSeq = r.CommitSeq
-								}
+						releaseFastPathDurable := func() {
+							if fastPathDurableHeld {
+								db.durablePublishMu.Unlock()
+								fastPathDurableHeld = false
 							}
 						}
-						var (
-							rec map[uint32]struct{}
-							ok  bool
-						)
-						if haveBasis {
-							_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun)
-						}
-						_ = snap.Close()
-						if ok {
-							referenced = rec
-							scannedSeq = ledgerBasis.commitSeq
-							if !lockedFastPath {
-								runValueLogGCPostScanHook()
-							}
-							if opts.DryRun {
-								releaseFastPathDurable()
-								break
-							}
-							if !lockedFastPath {
-								if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
-									releaseFastPathDurable()
-									recoverableRoots.Release()
-									recoverableRoots = nil
-									return stats, lockErr
-								}
-							}
-							if db.currentCommitSeq() == scannedSeq {
-								var revalErr error
-								if fastPathDurableHeld {
-									revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
-									releaseFastPathDurable()
-								} else {
-									revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
-								}
-								if revalErr == nil {
-									publishPrepareLocked = true
-									break
-								}
-								if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
-									db.publishPrepareMu.Unlock()
-									recoverableRoots.Release()
-									recoverableRoots = nil
-									revalContentionRetries++
-									if revalContentionRetries > recoverableRootSetContentionAttempts {
-										stats.AbortedStaleScan = true
-										return stats, nil
-									}
-									if !db.lockDurablePublishContext(ctx) {
-										if ctxErr := ctx.Err(); ctxErr != nil {
-											return stats, ctxErr
-										}
-										stats.AbortedStaleScan = true
-										return stats, nil
-									}
-									db.durablePublishMu.Unlock()
-									attempt--
-									continue
-								}
-								if !IsCompactStorageOnlyStaleRootError(revalErr) {
-									db.publishPrepareMu.Unlock()
-									recoverableRoots.Release()
-									recoverableRoots = nil
-									return stats, revalErr
-								}
-							}
+						if err != nil {
 							releaseFastPathDurable()
-							db.publishPrepareMu.Unlock()
-							recoverableRoots.Release()
-							recoverableRoots = nil
-							if attempt == maxStaleScanRetries {
-								stats.AbortedStaleScan = true
-								return stats, nil
+							if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
+								if attempt == maxStaleScanRetries {
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								continue
 							}
-							continue
+							return stats, err
 						}
+						if snap := db.AcquireSnapshot(); snap != nil {
+							ledgerBasis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
+							vlogSet := (*valuelog.Set)(nil)
+							if snap.state != nil {
+								vlogSet = snap.state.ValueLogSet
+							}
+							allMatchVisible := haveBasis && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state)
+							var minRecSeq uint64
+							if haveBasis && !allMatchVisible {
+								for _, r := range recoverableRoots.Roots() {
+									if r.CommitSeq == 0 {
+										minRecSeq = 0
+										break
+									}
+									if minRecSeq == 0 || r.CommitSeq < minRecSeq {
+										minRecSeq = r.CommitSeq
+									}
+								}
+							}
+							var (
+								rec map[uint32]struct{}
+								ok  bool
+							)
+							if haveBasis {
+								_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun)
+							}
+							_ = snap.Close()
+							if ok {
+								referenced = rec
+								scannedSeq = ledgerBasis.commitSeq
+								if !lockedFastPath {
+									runValueLogGCPostScanHook()
+								}
+								if opts.DryRun {
+									releaseFastPathDurable()
+									break
+								}
+								if !lockedFastPath {
+									if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+										releaseFastPathDurable()
+										recoverableRoots.Release()
+										recoverableRoots = nil
+										return stats, lockErr
+									}
+								}
+								if db.currentCommitSeq() == scannedSeq {
+									var revalErr error
+									if fastPathDurableHeld {
+										revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+										releaseFastPathDurable()
+									} else {
+										revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+									}
+									if revalErr == nil {
+										publishPrepareLocked = true
+										break
+									}
+									if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+										db.publishPrepareMu.Unlock()
+										recoverableRoots.Release()
+										recoverableRoots = nil
+										revalContentionRetries++
+										if revalContentionRetries > recoverableRootSetContentionAttempts {
+											stats.AbortedStaleScan = true
+											return stats, nil
+										}
+										if !db.lockDurablePublishContext(ctx) {
+											if ctxErr := ctx.Err(); ctxErr != nil {
+												return stats, ctxErr
+											}
+											stats.AbortedStaleScan = true
+											return stats, nil
+										}
+										db.durablePublishMu.Unlock()
+										attempt--
+										continue
+									}
+									if !IsCompactStorageOnlyStaleRootError(revalErr) {
+										db.publishPrepareMu.Unlock()
+										recoverableRoots.Release()
+										recoverableRoots = nil
+										return stats, revalErr
+									}
+								}
+								releaseFastPathDurable()
+								db.publishPrepareMu.Unlock()
+								recoverableRoots.Release()
+								recoverableRoots = nil
+								if attempt == maxStaleScanRetries {
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								continue
+							}
+						}
+						releaseFastPathDurable()
+						if lockedFastPath {
+							db.publishPrepareMu.Unlock()
+						}
+						recoverableRoots.Release()
+						recoverableRoots = nil
 					}
-					releaseFastPathDurable()
-					if lockedFastPath {
-						db.publishPrepareMu.Unlock()
-					}
-					recoverableRoots.Release()
-					recoverableRoots = nil
 				}
 				if !db.indexOuterLeavesInValueLog {
 					seq, gen := db.currentValueLogRefView()
@@ -1256,7 +1281,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		if hook := db.testValueLogGCBeforeRevalidateHook; hook != nil {
 			hook()
 		}
-		if err := recoverableRoots.revalidateWithPublishPrepareLockHeld(); err != nil {
+		if err := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention(); err != nil {
 			return stats, err
 		}
 		zombieFileIDs := make(map[uint32]struct{}, len(candidates))

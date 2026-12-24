@@ -673,6 +673,36 @@ func (tx *Transaction) clearLockedReadCacheLocked(st *txnCollectionState) {
 	st.lockedReadCacheBytes = 0
 }
 
+func nativeReadViewSameCollectionCut(prev, next *CollectionReadView, pinnedIncarnation uint64) bool {
+	if prev == nil || next == nil || prev.nativeRead == nil || next.nativeRead == nil {
+		return false
+	}
+	pc := prev.nativeRead.collection
+	nc := next.nativeRead.collection
+	if pc == nil || nc == nil {
+		return false
+	}
+	if pinnedIncarnation != 0 && nc.incarnation != pinnedIncarnation {
+		return false
+	}
+	if pc != nc || pc.incarnation != nc.incarnation || pc.documentGeneration != nc.documentGeneration || pc.schema != nc.schema {
+		return false
+	}
+	pd := prev.nativeRead.domain.domain
+	nd := next.nativeRead.domain.domain
+	if pd == nil || nd == nil {
+		return pd == nd
+	}
+	return pd == nd &&
+		pd.baseRoot == nd.baseRoot &&
+		pd.catalogRoot == nd.catalogRoot &&
+		pd.interpretation == nd.interpretation &&
+		pd.sourceGeneration == nd.sourceGeneration &&
+		pd.pending == nd.pending &&
+		pd.typed == nd.typed &&
+		pd.captured == nd.captured
+}
+
 func viewMetaReadOnly(view *CollectionReadView, col *Collection) (CollectionMeta, error) {
 	if view != nil {
 		if view.nativeRead != nil {
@@ -941,23 +971,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		}
 	}
 	var (
-		newSnap              *backenddb.Snapshot
-		newNativeCapture     backenddb.NativeSemanticCapture
-		conflictedLockedKeys []txnKeyID
+		newSnap          *backenddb.Snapshot
+		newNativeCapture backenddb.NativeSemanticCapture
 	)
-	nonTxnCutAdvance := newSeq == tx.startSeq
-	if !nonTxnCutAdvance {
-		for name, st := range tx.collections {
-			if len(st.lockedReadCache) == 0 {
-				continue
-			}
-			for docKey := range st.lockedReadCache {
-				if tx.checkKeyVersionConflictLocked(name, docKey) {
-					conflictedLockedKeys = append(conflictedLockedKeys, txnKeyID{collection: name, docID: docKey})
-				}
-			}
-		}
-	}
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
 			m.txnCommitMu.RUnlock()
@@ -1070,26 +1086,10 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		rv := &rebuilt[i]
 		name := rv.name
 		st := rv.st
-		var (
-			prevViewInc uint64
-			prevSchema  *nativeSchemaState
-			newViewInc  uint64
-			newSchema   *nativeSchemaState
-		)
-		if st.view != nil && st.view.nativeRead != nil && st.view.nativeRead.collection != nil {
-			prevViewInc = st.view.nativeRead.collection.incarnation
-			prevSchema = st.view.nativeRead.collection.schema
+		clearLockedCache := true
+		if m.nativeJSON != nil {
+			clearLockedCache = !nativeReadViewSameCollectionCut(st.view, rv.view, st.nativeIncarnation)
 		}
-		if rv.view != nil && rv.view.nativeRead != nil && rv.view.nativeRead.collection != nil {
-			newViewInc = rv.view.nativeRead.collection.incarnation
-			newSchema = rv.view.nativeRead.collection.schema
-		}
-		clearLockedCache := rv.view == nil ||
-			nonTxnCutAdvance ||
-			(st.nativeIncarnation != 0 && newViewInc != 0 && newViewInc != st.nativeIncarnation) ||
-			(prevViewInc != 0 && newViewInc != 0 && newViewInc != prevViewInc) ||
-			(prevSchema != nil && newSchema != nil && newSchema != prevSchema) ||
-			(m.nativeJSON == nil && !st.hasStagedDDL() && !collectionMetaSameShallow(st.meta, rv.meta))
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
@@ -1125,11 +1125,6 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			delete(st.snapExisted, docKey)
 			delete(st.snapDocCache, docKey)
 			delete(st.snapBaseSeq, docKey)
-		}
-	}
-	for _, ck := range conflictedLockedKeys {
-		if st := tx.collections[ck.collection]; st != nil {
-			tx.deleteLockedReadCacheLocked(st, ck.docID)
 		}
 	}
 	if tx.nativeCapture != nil {

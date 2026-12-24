@@ -363,6 +363,61 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 	if err != nil || !found || !bytes.Equal(got, doc2Updated) {
 		t.Fatalf("txDirect GetInto k2 after direct Replace + RefreshSnapshot: found=%v got=%q want=%q err=%v", found, got, doc2Updated, err)
 	}
+
+	// 7. Direct col.Replace on items/k2 combined with an unrelated txOther.Commit()
+	// on another collection (bumping m.txnSeq without recording items/k2 in m.txnKeyVer)
+	// MUST still invalidate items's lockedReadCache on RefreshSnapshot. Meanwhile,
+	// committing ONLY on "other" leaves items's lockedReadCache intact.
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "other"}); err != nil {
+		t.Fatalf("CreateCollection other: %v", err)
+	}
+	txDirect.RecordLockedReadDoc("items", []byte("k2"), doc2Updated)
+
+	// Unrelated commit on "other" only -> items's lockedReadCache stays valid!
+	txOther1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction txOther1: %v", err)
+	}
+	if _, err := txOther1.Insert("other", []byte("o1"), []byte(`{"v":1}`)); err != nil {
+		_ = txOther1.Abort()
+		t.Fatalf("txOther1 Insert: %v", err)
+	}
+	if err := txOther1.Commit(ctx); err != nil {
+		t.Fatalf("txOther1 Commit: %v", err)
+	}
+	if err := txDirect.RefreshSnapshot(); err != nil {
+		t.Fatalf("txDirect RefreshSnapshot after other-only commit: %v", err)
+	}
+	txDirect.mu.Lock()
+	if _, ok := txDirect.collections["items"].lockedReadCache["k2"]; !ok {
+		txDirect.mu.Unlock()
+		t.Fatalf("expected items/k2 to remain in lockedReadCache when only unrelated collection changed")
+	}
+	txDirect.mu.Unlock()
+
+	// Now direct col.Replace on items/k2 PLUS unrelated commit on "other" -> MUST invalidate!
+	doc2Updated2 := []byte(`{"id":2,"v":333}`)
+	if _, err := col.Replace([]byte("k2"), doc2Updated2); err != nil {
+		t.Fatalf("direct col.Replace k2 (2): %v", err)
+	}
+	txOther2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction txOther2: %v", err)
+	}
+	if _, err := txOther2.Insert("other", []byte("o2"), []byte(`{"v":2}`)); err != nil {
+		_ = txOther2.Abort()
+		t.Fatalf("txOther2 Insert: %v", err)
+	}
+	if err := txOther2.Commit(ctx); err != nil {
+		t.Fatalf("txOther2 Commit: %v", err)
+	}
+	if err := txDirect.RefreshSnapshot(); err != nil {
+		t.Fatalf("txDirect RefreshSnapshot after direct Replace + unrelated commit: %v", err)
+	}
+	got, found, err = txDirect.GetInto("items", []byte("k2"), nil)
+	if err != nil || !found || !bytes.Equal(got, doc2Updated2) {
+		t.Fatalf("txDirect GetInto k2 after direct Replace + unrelated commit: found=%v got=%q want=%q err=%v", found, got, doc2Updated2, err)
+	}
 }
 
 func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
@@ -388,6 +443,7 @@ func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
 			return nil, tree.ErrKeyNotFound
 		},
 		admit:        func(uint64) error { return nil },
+		binding:      &nativeJSONTxnBinding{},
 		domainKey:    domainKey,
 		hasDomainKey: true,
 	}
@@ -418,11 +474,17 @@ func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
 	// and skips oversized (>64 KiB) templates.
 	var cache nativeCommittedTemplateCache
 	cache.storeID(domainKey, tpl)
+	if _, ok := cache.lookupHash(domainKey, tpl.hash); ok {
+		t.Fatalf("storeID must NOT populate lookupHash")
+	}
 	bytesAfterID := cache.retainedBytes
 	if bytesAfterID == 0 {
 		t.Fatalf("expected non-zero retainedBytes after storeID")
 	}
 	cache.storeHash(domainKey, tpl)
+	if gotTpl, ok := cache.lookupHash(domainKey, tpl.hash); !ok || gotTpl != tpl {
+		t.Fatalf("expected lookupHash hit after storeHash: got (%+v, %v)", gotTpl, ok)
+	}
 	if cache.retainedBytes != bytesAfterID {
 		t.Fatalf("storeHash double-counted retainedBytes: got %d, want %d", cache.retainedBytes, bytesAfterID)
 	}

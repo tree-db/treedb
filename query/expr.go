@@ -709,6 +709,7 @@ type CompiledExpr struct {
 	unOp                UnaryOp
 	child               *CompiledExpr
 	inList              []Value
+	inIndex             *inListIndex
 	inHasNull           bool
 	negated             bool
 	matchArrayElem      bool
@@ -851,10 +852,15 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				hasNull = true
 			}
 		}
+		var inIdx *inListIndex
+		if len(list) >= inListHashThreshold {
+			inIdx = buildInListIndex(list)
+		}
 		return &CompiledExpr{
 			kind:           ExprInList,
 			child:          c,
 			inList:         list,
+			inIndex:        inIdx,
 			inHasNull:      hasNull,
 			negated:        e.Negated,
 			matchArrayElem: e.MatchArrayElem,
@@ -1965,6 +1971,244 @@ func evalBitwiseBinary(op BinaryOp, lv, rv Value) (Value, error) {
 	return NullValue(), nil
 }
 
+const inListHashThreshold = 8
+
+// inListIndex accelerates ExprInList evaluation to O(1) while preserving exact
+// CompareValues parity across numeric types, NaN == NaN, -0.0 == +0.0,
+// KindDateTime rank isolation under NullSemanticsMongo, and non-SQL NULLs.
+type inListIndex struct {
+	int64Set    map[int64]struct{}
+	uint64Set   map[uint64]struct{}
+	float64Set  map[float64]struct{}
+	dateTimeSet map[int64]struct{}
+	stringSet   map[string]struct{}
+	other       []Value
+	hasNaN      bool
+}
+
+func buildInListIndex(list []Value) *inListIndex {
+	var nInt64, nUint64, nFloat64, nDateTime, nString, nOther int
+	hasNaN := false
+	for i := range list {
+		v := list[i]
+		if v.IsNullOrMissing() {
+			continue
+		}
+		switch v.Kind {
+		case KindInt64:
+			nInt64++
+		case KindUint64:
+			nUint64++
+		case KindFloat64:
+			if math.IsNaN(v.F64) {
+				hasNaN = true
+			} else {
+				nFloat64++
+			}
+		case KindDateTime:
+			nDateTime++
+		case KindString:
+			nString++
+		default:
+			nOther++
+		}
+	}
+	idx := &inListIndex{hasNaN: hasNaN}
+	if nInt64 > 0 {
+		idx.int64Set = make(map[int64]struct{}, nInt64)
+	}
+	if nUint64 > 0 {
+		idx.uint64Set = make(map[uint64]struct{}, nUint64)
+	}
+	if nFloat64 > 0 {
+		idx.float64Set = make(map[float64]struct{}, nFloat64)
+	}
+	if nDateTime > 0 {
+		idx.dateTimeSet = make(map[int64]struct{}, nDateTime)
+	}
+	if nString > 0 {
+		idx.stringSet = make(map[string]struct{}, nString)
+	}
+	if nOther > 0 {
+		idx.other = make([]Value, 0, nOther)
+	}
+	for i := range list {
+		v := list[i]
+		if v.IsNullOrMissing() {
+			continue
+		}
+		switch v.Kind {
+		case KindInt64:
+			idx.int64Set[v.I64] = struct{}{}
+		case KindUint64:
+			idx.uint64Set[v.U64] = struct{}{}
+		case KindFloat64:
+			if math.IsNaN(v.F64) {
+				continue
+			}
+			f := v.F64
+			if f == 0 {
+				f = 0 // normalize -0.0 to +0.0
+			}
+			idx.float64Set[f] = struct{}{}
+		case KindDateTime:
+			idx.dateTimeSet[v.I64] = struct{}{}
+		case KindString:
+			idx.stringSet[string(v.Bytes)] = struct{}{}
+		default:
+			idx.other = append(idx.other, v)
+		}
+	}
+	return idx
+}
+
+func (idx *inListIndex) contains(v Value, hasNull bool, semantics NullSemantics) bool {
+	if v.IsNullOrMissing() {
+		return semantics != NullSemanticsSQL && hasNull
+	}
+	switch v.Kind {
+	case KindInt64:
+		if idx.int64Set != nil {
+			if _, ok := idx.int64Set[v.I64]; ok {
+				return true
+			}
+		}
+		if semantics != NullSemanticsMongo && idx.dateTimeSet != nil {
+			if _, ok := idx.dateTimeSet[v.I64]; ok {
+				return true
+			}
+		}
+		if v.I64 >= 0 && idx.uint64Set != nil {
+			if _, ok := idx.uint64Set[uint64(v.I64)]; ok {
+				return true
+			}
+		}
+		if idx.float64Set != nil {
+			f := float64(v.I64)
+			if compareInt64Float64(v.I64, f) == 0 {
+				if _, ok := idx.float64Set[f]; ok {
+					return true
+				}
+			}
+		}
+		return false
+
+	case KindUint64:
+		if idx.uint64Set != nil {
+			if _, ok := idx.uint64Set[v.U64]; ok {
+				return true
+			}
+		}
+		if v.U64 <= math.MaxInt64 {
+			i := int64(v.U64)
+			if idx.int64Set != nil {
+				if _, ok := idx.int64Set[i]; ok {
+					return true
+				}
+			}
+			if semantics != NullSemanticsMongo && idx.dateTimeSet != nil {
+				if _, ok := idx.dateTimeSet[i]; ok {
+					return true
+				}
+			}
+		}
+		if idx.float64Set != nil {
+			f := float64(v.U64)
+			if compareUint64Float64(v.U64, f) == 0 {
+				if _, ok := idx.float64Set[f]; ok {
+					return true
+				}
+			}
+		}
+		return false
+
+	case KindFloat64:
+		f := v.F64
+		if math.IsNaN(f) {
+			return idx.hasNaN
+		}
+		if f == 0 {
+			f = 0 // normalize -0.0 to +0.0
+		}
+		if idx.float64Set != nil {
+			if _, ok := idx.float64Set[f]; ok {
+				return true
+			}
+		}
+		if !math.IsInf(f, 0) && math.Trunc(f) == f {
+			if (idx.int64Set != nil || (semantics != NullSemanticsMongo && idx.dateTimeSet != nil)) &&
+				f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+				i := int64(f)
+				if compareInt64Float64(i, f) == 0 {
+					if idx.int64Set != nil {
+						if _, ok := idx.int64Set[i]; ok {
+							return true
+						}
+					}
+					if semantics != NullSemanticsMongo && idx.dateTimeSet != nil {
+						if _, ok := idx.dateTimeSet[i]; ok {
+							return true
+						}
+					}
+				}
+			}
+			if idx.uint64Set != nil && f >= 0 && f < 18446744073709551616.0 {
+				u := uint64(f)
+				if compareUint64Float64(u, f) == 0 {
+					if _, ok := idx.uint64Set[u]; ok {
+						return true
+					}
+				}
+			}
+		}
+		return false
+
+	case KindDateTime:
+		if idx.dateTimeSet != nil {
+			if _, ok := idx.dateTimeSet[v.I64]; ok {
+				return true
+			}
+		}
+		if semantics == NullSemanticsMongo {
+			return false
+		}
+		if idx.int64Set != nil {
+			if _, ok := idx.int64Set[v.I64]; ok {
+				return true
+			}
+		}
+		if v.I64 >= 0 && idx.uint64Set != nil {
+			if _, ok := idx.uint64Set[uint64(v.I64)]; ok {
+				return true
+			}
+		}
+		if idx.float64Set != nil {
+			f := float64(v.I64)
+			if compareInt64Float64(v.I64, f) == 0 {
+				if _, ok := idx.float64Set[f]; ok {
+					return true
+				}
+			}
+		}
+		return false
+
+	case KindString:
+		if idx.stringSet == nil {
+			return false
+		}
+		_, ok := idx.stringSet[string(v.Bytes)]
+		return ok
+
+	default:
+		for i := range idx.other {
+			if cmp, ok := CompareValues(v, idx.other[i], semantics); ok && cmp == 0 {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func (ce *CompiledExpr) evalInList(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	v, err := ce.child.Eval(tuple, meta, arena, semantics)
 	if err != nil {
@@ -1977,25 +2221,39 @@ func (ce *CompiledExpr) evalInList(tuple []Value, meta RowMeta, arena *ByteArena
 		return NullValue(), nil
 	}
 	matched := false
-	if ce.matchArrayElem && v.Kind == KindArray {
-		for _, elem := range v.Elems {
-			for i := range ce.inList {
-				if cmp, ok := CompareValues(elem, ce.inList[i], semantics); ok && cmp == 0 {
+	if idx := ce.inIndex; idx != nil {
+		if ce.matchArrayElem && v.Kind == KindArray {
+			for _, elem := range v.Elems {
+				if idx.contains(elem, ce.inHasNull, semantics) {
 					matched = true
 					break
 				}
 			}
-			if matched {
-				break
+		}
+		if !matched {
+			matched = idx.contains(v, ce.inHasNull, semantics)
+		}
+	} else {
+		if ce.matchArrayElem && v.Kind == KindArray {
+			for _, elem := range v.Elems {
+				for i := range ce.inList {
+					if cmp, ok := CompareValues(elem, ce.inList[i], semantics); ok && cmp == 0 {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
 			}
 		}
-	}
-	if !matched {
-		for i := range ce.inList {
-			cmp, ok := CompareValues(v, ce.inList[i], semantics)
-			if ok && cmp == 0 {
-				matched = true
-				break
+		if !matched {
+			for i := range ce.inList {
+				cmp, ok := CompareValues(v, ce.inList[i], semantics)
+				if ok && cmp == 0 {
+					matched = true
+					break
+				}
 			}
 		}
 	}

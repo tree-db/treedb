@@ -345,7 +345,7 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		if got := col.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceAuto {
 			t.Fatalf("col.Meta().BalanceProfile after RESET = %s, want auto", got)
 		}
-		// Stamp parts back to dense first so RESET + COMPACT genuinely flips stamp from 6 -> 4.
+		// Stamp parts back to dense first so RESET + COMPACT genuinely flips stamp from 6 -> 3.
 		if _, err := db.Exec(`COMPACT TABLE t WITH (compression_profile = 'best_compression_bounded_slow')`); err != nil {
 			t.Fatalf("re-stamp dense before RESET compact: %v", err)
 		}
@@ -515,6 +515,21 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		if _, err := db.Exec(`CREATE TABLE direct_row (id BIGINT PRIMARY KEY, tag TEXT) ENGINE = row WITH (compression_profile = 'read_latency')`); err != nil {
 			t.Fatalf("CREATE TABLE direct_row: %v", err)
 		}
+		// Row table LIKE ... INCLUDING STORAGE persists inherited sidecar profile.
+		if _, err := db.Exec(`CREATE TABLE direct_row_like (LIKE direct_row INCLUDING STORAGE) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE direct_row_like: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "direct_row_like"); !strings.Contains(ddl, "compression_profile = 'read_latency'") {
+			t.Fatalf("direct_row_like SHOW CREATE TABLE = %q, want compression_profile = 'read_latency'", ddl)
+		}
+		// COMPACT WITH explicit non-auto profile fails closed on non-column row table.
+		if _, err := db.Exec(`COMPACT TABLE direct_row WITH (compression_profile = 'best_compression_bounded_slow')`); err == nil {
+			t.Fatalf("expected unsupported error for COMPACT non-column row table with explicit non-auto profile")
+		}
+		// COMPACT with auto/no override remains allowed on row tables.
+		if _, err := db.Exec(`COMPACT TABLE direct_row`); err != nil {
+			t.Fatalf("COMPACT TABLE direct_row: %v", err)
+		}
 		if _, err := db.Exec(`DROP TABLE direct_row`); err != nil {
 			t.Fatalf("DROP TABLE direct_row: %v", err)
 		}
@@ -523,6 +538,77 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 		if ddl := showCreateTableDDL(t, db, "direct_row"); strings.Contains(ddl, "compression_profile") {
 			t.Fatalf("recreated direct_row resurrected stale profile after DROP: %q", ddl)
+		}
+
+		// Savepoint rollback restores txCompressionProfiles and tx DROP+CREATE clears stale sidecar.
+		if _, err := db.Exec(`CREATE TABLE sp_row (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("CREATE TABLE sp_row: %v", err)
+		}
+		txSP, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx sp: %v", err)
+		}
+		if _, err := txSP.Exec(`DROP TABLE sp_row`); err != nil {
+			t.Fatalf("tx DROP sp_row: %v", err)
+		}
+		if _, err := txSP.Exec(`CREATE TABLE sp_row (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("tx recreate sp_row without profile: %v", err)
+		}
+		if err := txSP.Commit(); err != nil {
+			t.Fatalf("commit tx sp_row recreate: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "sp_row"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("tx DROP+CREATE sp_row leaked stale sidecar profile: %q", ddl)
+		}
+
+		txSP2, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx sp2: %v", err)
+		}
+		if _, err := txSP2.Exec(`CREATE TABLE sp_keep (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("tx CREATE sp_keep: %v", err)
+		}
+		if _, err := txSP2.Exec(`SAVEPOINT s1`); err != nil {
+			t.Fatalf("SAVEPOINT s1: %v", err)
+		}
+		if _, err := txSP2.Exec(`DROP TABLE sp_keep`); err != nil {
+			t.Fatalf("tx DROP sp_keep: %v", err)
+		}
+		if _, err := txSP2.Exec(`CREATE TABLE sp_keep (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("tx recreate sp_keep: %v", err)
+		}
+		if _, err := txSP2.Exec(`ROLLBACK TO SAVEPOINT s1`); err != nil {
+			t.Fatalf("ROLLBACK TO SAVEPOINT s1: %v", err)
+		}
+		if err := txSP2.Commit(); err != nil {
+			t.Fatalf("commit txSP2: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "sp_keep"); !strings.Contains(ddl, "compression_profile = 'read_latency'") {
+			t.Fatalf("sp_keep after ROLLBACK TO SAVEPOINT lost profile: %q", ddl)
+		}
+
+		// Savepoint rollback discards profile created after savepoint.
+		txSP3, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx sp3: %v", err)
+		}
+		if _, err := txSP3.Exec(`SAVEPOINT s1`); err != nil {
+			t.Fatalf("SAVEPOINT s1 sp3: %v", err)
+		}
+		if _, err := txSP3.Exec(`CREATE TABLE sp_drop_leak (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("tx CREATE sp_drop_leak: %v", err)
+		}
+		if _, err := txSP3.Exec(`DROP TABLE sp_drop_leak`); err != nil {
+			t.Fatalf("tx DROP sp_drop_leak: %v", err)
+		}
+		if _, err := txSP3.Exec(`CREATE TABLE sp_drop_leak (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("tx recreate sp_drop_leak: %v", err)
+		}
+		if err := txSP3.Commit(); err != nil {
+			t.Fatalf("commit txSP3: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "sp_drop_leak"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("sp_drop_leak leaked profile across tx DROP+CREATE: %q", ddl)
 		}
 
 		// DATE, UUID, and TIMESTAMPTZ DeclaredType preservation across SHOW CREATE TABLE and LIKE.
@@ -632,6 +718,26 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 		if ddl := showCreateTableDDL(t, colDB, "dsn_col"); !strings.Contains(ddl, "read_latency") {
 			t.Fatalf("dsn_col SHOW CREATE TABLE = %q, want read_latency", ddl)
+		}
+		// Under a non-auto connector default, SHOW CREATE TABLE emits explicit
+		// 'auto' so replaying the DDL on the same connection round-trips faithfully.
+		if _, err := colDB.Exec(`CREATE TABLE dsn_col_auto (id BIGINT, v DOUBLE) ENGINE = column WITH (compression_profile = 'auto')`); err != nil {
+			t.Fatalf("CREATE TABLE dsn_col_auto: %v", err)
+		}
+		autoDDL := showCreateTableDDL(t, colDB, "dsn_col_auto")
+		if !strings.Contains(autoDDL, "WITH (compression_profile = 'auto')") {
+			t.Fatalf("dsn_col_auto SHOW CREATE TABLE = %q, want WITH (compression_profile = 'auto')", autoDDL)
+		}
+		autoReplayDDL := strings.Replace(autoDDL, "CREATE TABLE dsn_col_auto ", "CREATE TABLE dsn_col_auto_rt ", 1)
+		if _, err := colDB.Exec(autoReplayDDL); err != nil {
+			t.Fatalf("replay dsn_col_auto DDL %q: %v", autoReplayDDL, err)
+		}
+		rtAutoCol, err := colMgr.OpenCollection("dsn_col_auto_rt")
+		if err != nil {
+			t.Fatalf("OpenCollection(dsn_col_auto_rt): %v", err)
+		}
+		if got := rtAutoCol.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceAuto {
+			t.Fatalf("replayed auto table BalanceProfile = %s, want auto", got)
 		}
 	})
 }

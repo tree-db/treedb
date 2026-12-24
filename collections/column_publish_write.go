@@ -991,15 +991,39 @@ func sameCollectionMetaIgnoringColumnManifestProgress(a, b CollectionMeta) bool 
 
 func clearColumnManifestProgress(meta CollectionMeta) CollectionMeta {
 	copied := copyCollectionMeta(meta)
-	if copied.Options.ColumnStore == nil {
-		return copied
+	if copied.Options.ColumnStore != nil {
+		cfg := *copied.Options.ColumnStore
+		cfg.ActiveManifest = nil
+		cfg.RecoveryAuthoritativeManifest = nil
+		cfg.RecoveryAuthoritativeAppliedCommandLSN = 0
+		cfg.PhysicalMutationParts = 0
+		cfg.BalanceProfile = CompressionBalanceAuto
+		copied.Options.ColumnStore = &cfg
 	}
-	cfg := *copied.Options.ColumnStore
-	cfg.ActiveManifest = nil
-	cfg.RecoveryAuthoritativeManifest = nil
-	cfg.RecoveryAuthoritativeAppliedCommandLSN = 0
-	cfg.PhysicalMutationParts = 0
-	copied.Options.ColumnStore = &cfg
+	if copied.Options.ColumnSidecars != nil {
+		cfg := *copied.Options.ColumnSidecars
+		cfg.BalanceProfile = CompressionBalanceAuto
+		copied.Options.ColumnSidecars = &cfg
+	}
+	return copied
+}
+
+func sameCollectionMetaIgnoringBalanceProfile(a, b CollectionMeta) bool {
+	return sameCollectionMeta(clearColumnBalanceProfile(a), clearColumnBalanceProfile(b))
+}
+
+func clearColumnBalanceProfile(meta CollectionMeta) CollectionMeta {
+	copied := copyCollectionMeta(meta)
+	if copied.Options.ColumnStore != nil {
+		cfg := *copied.Options.ColumnStore
+		cfg.BalanceProfile = CompressionBalanceAuto
+		copied.Options.ColumnStore = &cfg
+	}
+	if copied.Options.ColumnSidecars != nil {
+		cfg := *copied.Options.ColumnSidecars
+		cfg.BalanceProfile = CompressionBalanceAuto
+		copied.Options.ColumnSidecars = &cfg
+	}
 	return copied
 }
 

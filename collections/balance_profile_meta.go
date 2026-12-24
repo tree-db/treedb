@@ -47,11 +47,18 @@ func (c *Collection) setBalanceProfileWithReplay(ctx context.Context, profile Co
 	}
 	defer unlockSchema()
 
+	unlockAdmission := c.lockVectorIndexSynchronousPublicationAdmission()
+	defer unlockAdmission()
+
 	unlockMutation, err := c.lockMutationWithContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlockMutation.Unlock()
+
+	if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
+		return err
+	}
 
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {

@@ -457,16 +457,21 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 	case "exhaustive":
 		storageMode = backenddb.CompactStorageExhaustive
 	}
-	if (meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled) || meta.Options.ColumnSidecars != nil {
+	explicitNonAutoProfile := stmt.HasCompactBalanceProfile && stmt.CompactBalanceProfile != collections.CompressionBalanceAuto
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 		compactOpts := collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts:   true,
-			GlobalSortMerge:        len(collections.CollectionOrderByColumns(meta)) > 0,
+			GlobalSortMerge:        stmt.CompactMode != "quick" && len(collections.CollectionOrderByColumns(meta)) > 0,
+			Force:                  stmt.CompactMode == "exhaustive",
 			BalanceProfile:         targetProfile,
 			OverrideBalanceProfile: stmt.HasCompactBalanceProfile,
 		}
 		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
 			if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
 				return nil, err
+			}
+			if explicitNonAutoProfile {
+				return nil, fmt.Errorf("%w: COMPACT WITH (compression_profile = '%s') is not supported on native backend for table %q", backenddb.ErrNativeSemanticUnsupported, stmt.CompactBalanceProfile, table)
 			}
 			// Native semantic backend does not support MergeInsertOnlyParts;
 			// fall back to collection storage compaction when supported.
@@ -475,6 +480,9 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 			}
 		}
 	} else {
+		if explicitNonAutoProfile {
+			return nil, fmt.Errorf("%w: COMPACT WITH (compression_profile = '%s') requires a column-store table (got %q)", ErrUnsupportedSQL, stmt.CompactBalanceProfile, table)
+		}
 		if _, err := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
 			return nil, err
 		}

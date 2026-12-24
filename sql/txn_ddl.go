@@ -452,7 +452,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		}
 	}
 
-	meta, engine, err := buildCreateTableMetaWithTxAndCatalog(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
+	meta, engine, compProfile, hasComp, err := buildCreateTableMetaWithProfile(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
 	if err != nil {
 		return nil, err
 	}
@@ -499,10 +499,10 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		c.txCompressionProfilesTx = c.activeTx
 		c.txCompressionProfiles = nil
 	}
-	if compProfile, hasComp, cErr := extractCompressionProfileFromOptions(stmt.Options); cErr == nil && hasComp {
+	if hasComp {
 		metaHasProfile := (meta.Options.ColumnStore != nil && meta.Options.ColumnStore.BalanceProfile == compProfile) ||
 			(meta.Options.ColumnSidecars != nil && meta.Options.ColumnSidecars.BalanceProfile == compProfile)
-		if !metaHasProfile {
+		if !metaHasProfile && compProfile != collections.CompressionBalanceAuto {
 			if c.txCompressionProfiles == nil {
 				c.txCompressionProfiles = make(map[string]collections.CompressionBalanceProfile)
 			}
@@ -615,6 +615,9 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 		_ = c.activeTx.StageDropCollection(stmt.Name)
 		delete(c.txTempTables, stmt.Name)
 		delete(c.txStagedSerial, stmt.Name)
+		if c.txCompressionProfilesTx == c.activeTx {
+			delete(c.txCompressionProfiles, stmt.Name)
+		}
 		return nil, err
 	}
 	return driver.RowsAffected(n), nil
@@ -657,6 +660,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
 	delete(c.txStagedSerial, stmt.Name)
+	if c.txCompressionProfilesTx == c.activeTx && c.txCompressionProfiles != nil {
+		delete(c.txCompressionProfiles, stmt.Name)
+	}
 	if !c.savepointsRetainStagedCreate(stmt.Name) {
 		c.untrackStagedCreate(stmt.Name)
 	}
@@ -2311,7 +2317,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, st.Meta.Options.RowSchema); err != nil {
 			return err
 		}
-		if st.StagedCreated && compressionProfiles != nil {
+		if st.StagedCreated {
+			recorded := false
 			if prof, ok := compressionProfiles[st.Name]; ok && prof != collections.CompressionBalanceAuto {
 				metaHasProfile := (st.Meta.Options.ColumnStore != nil && st.Meta.Options.ColumnStore.BalanceProfile == prof) ||
 					(st.Meta.Options.ColumnSidecars != nil && st.Meta.Options.ColumnSidecars.BalanceProfile == prof)
@@ -2319,12 +2326,29 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					if err := recordTableCompressionProfile(ctx, mgr, st.Name, prof); err != nil {
 						return err
 					}
+					recorded = true
+				}
+			}
+			if !recorded && st.ExistedInSnap {
+				if err := deleteTableCompressionProfile(ctx, mgr, st.Name); err != nil {
+					return err
 				}
 			}
 		}
 	}
 
 	return nil
+}
+
+func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfile) map[string]collections.CompressionBalanceProfile {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]collections.CompressionBalanceProfile, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // stageAndSwapTxTable stages the final schema + RYOW rows of table into a

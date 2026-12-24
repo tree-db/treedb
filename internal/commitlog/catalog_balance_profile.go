@@ -8,6 +8,7 @@ import (
 const (
 	catalogCollectionBalanceProfilePayloadVersion    = uint16(1)
 	catalogCollectionBalanceProfilePayloadHeaderSize = 2 + 1 + 4
+	catalogCollectionBalanceProfileMax               = uint8(7) // matches compresspolicy.BalanceOff
 )
 
 // CatalogCollectionBalanceProfilePayload is the deterministic payload for
@@ -21,7 +22,7 @@ type CatalogCollectionBalanceProfilePayload struct {
 // EncodeCatalogCollectionBalanceProfilePayload encodes a deterministic
 // PayloadFormatCatalogCollectionBalanceProfileV1 command-WAL payload.
 func EncodeCatalogCollectionBalanceProfilePayload(p CatalogCollectionBalanceProfilePayload) ([]byte, error) {
-	if len(bytes.TrimSpace([]byte(p.Collection))) == 0 {
+	if len(bytes.TrimSpace([]byte(p.Collection))) == 0 || p.BalanceProfile > catalogCollectionBalanceProfileMax {
 		return nil, ErrCorrupt
 	}
 	n := uint64(catalogCollectionBalanceProfilePayloadHeaderSize) + uint64(len(p.Collection))
@@ -40,7 +41,8 @@ func EncodeCatalogCollectionBalanceProfilePayload(p CatalogCollectionBalanceProf
 // PayloadFormatCatalogCollectionBalanceProfileV1 command-WAL payload.
 func DecodeCatalogCollectionBalanceProfilePayload(b []byte) (CatalogCollectionBalanceProfilePayload, error) {
 	if len(b) < catalogCollectionBalanceProfilePayloadHeaderSize ||
-		binary.LittleEndian.Uint16(b) != catalogCollectionBalanceProfilePayloadVersion {
+		binary.LittleEndian.Uint16(b) != catalogCollectionBalanceProfilePayloadVersion ||
+		b[2] > catalogCollectionBalanceProfileMax {
 		return CatalogCollectionBalanceProfilePayload{}, ErrCorrupt
 	}
 	nameLen := uint64(binary.LittleEndian.Uint32(b[3:]))

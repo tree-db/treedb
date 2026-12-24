@@ -300,6 +300,10 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 }
 
 func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile collections.CompressionBalanceProfile) string {
+	return formatShowCreateTableWithProfileAndDefault(meta, profile, collections.CompressionBalanceAuto)
+}
+
+func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
 	b.WriteString(quoteShowCreateTableName(meta.Name))
@@ -462,7 +466,7 @@ func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile c
 		b.WriteString(")")
 	}
 
-	if profile != collections.CompressionBalanceAuto && profile.Valid() {
+	if profile.Valid() && (profile != collections.CompressionBalanceAuto || defaultProfile != collections.CompressionBalanceAuto) {
 		b.WriteString(" WITH (compression_profile = '")
 		b.WriteString(profile.String())
 		b.WriteString("')")
@@ -496,6 +500,10 @@ func (r *showCreateTableRows) Next(dest []driver.Value) error {
 }
 
 func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string) (driver.Rows, error) {
+	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
+}
+
+func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -509,14 +517,18 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 			}
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
-				createDDL: formatShowCreateTableWithProfile(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta)),
+				createDDL: formatShowCreateTableWithProfileAndDefault(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile),
 			}, nil
 		}
 	}
-	return execShowCreateTable(ctx, mgr, table)
+	return execShowCreateTableWithDefault(ctx, mgr, table, defaultProfile)
 }
 
 func execShowCreateTable(ctx context.Context, mgr *collections.CollectionManager, table string) (driver.Rows, error) {
+	return execShowCreateTableWithDefault(ctx, mgr, table, collections.CompressionBalanceAuto)
+}
+
+func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.CollectionManager, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -530,6 +542,6 @@ func execShowCreateTable(ctx context.Context, mgr *collections.CollectionManager
 	meta := col.Meta()
 	return &showCreateTableRows{
 		table:     meta.Name,
-		createDDL: formatShowCreateTableWithProfile(meta, lookupEffectiveTableCompressionProfile(mgr, meta)),
+		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),
 	}, nil
 }

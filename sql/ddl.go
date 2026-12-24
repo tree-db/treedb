@@ -300,7 +300,9 @@ func execAlterTableCompressionOptions(ctx context.Context, mgr *collections.Coll
 		if err := col.SetBalanceProfile(ctx, targetProfile); err != nil {
 			return err
 		}
-		_ = deleteTableCompressionProfile(ctx, mgr, stmt.Table)
+		if err := deleteTableCompressionProfile(ctx, mgr, stmt.Table); err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
+			return err
+		}
 		return nil
 	}
 	if targetProfile == collections.CompressionBalanceAuto {
@@ -1125,7 +1127,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
-	meta, engine, err := buildCreateTableMeta(ctx, mgr, stmt, allowDocDeclaredID)
+	meta, engine, compProfile, hasComp, err := buildCreateTableMetaWithProfile(ctx, mgr, nil, stmt, allowDocDeclaredID, nil)
 	if err != nil {
 		return err
 	}
@@ -1184,7 +1186,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 			return err
 		}
 	}
-	if compProfile, hasComp, cErr := extractCompressionProfileFromOptions(stmt.Options); cErr == nil && hasComp {
+	if hasComp {
 		metaHasProfile := (opts.ColumnStore != nil && opts.ColumnStore.BalanceProfile == compProfile) ||
 			(opts.ColumnSidecars != nil && opts.ColumnSidecars.BalanceProfile == compProfile)
 		if !metaHasProfile {
@@ -1241,9 +1243,23 @@ func buildCreateTableMetaWithTxAndCatalog(
 	allowDocDeclaredID bool,
 	listCatalogMetas func() ([]collections.CollectionMeta, error),
 ) (collections.CollectionMeta, collections.CollectionEngine, error) {
+	meta, eng, _, _, err := buildCreateTableMetaWithProfile(ctx, mgr, tx, stmt, allowDocDeclaredID, listCatalogMetas)
+	return meta, eng, err
+}
+
+func buildCreateTableMetaWithProfile(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *CreateTableStmt,
+	allowDocDeclaredID bool,
+	listCatalogMetas func() ([]collections.CollectionMeta, error),
+) (collections.CollectionMeta, collections.CollectionEngine, collections.CompressionBalanceProfile, bool, error) {
 	var (
 		outMeta collections.CollectionMeta
 		outEng  collections.CollectionEngine
+		outProf collections.CompressionBalanceProfile
+		outHasP bool
 	)
 	err := func() error {
 		if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
@@ -2217,9 +2233,11 @@ func buildCreateTableMetaWithTxAndCatalog(
 		}
 
 		outEng = engine
+		outProf = compressionProfile
+		outHasP = hasCompressionProfile
 		return nil
 	}()
-	return outMeta, outEng, err
+	return outMeta, outEng, outProf, outHasP, err
 }
 
 func expandCreateTableLikes(

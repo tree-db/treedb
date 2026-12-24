@@ -73,3 +73,51 @@ func TestCollectionSetBalanceProfilePreservesSchemaHashAndPersistsAcrossReopen(t
 		t.Fatalf("InspectTypedColumnPartMetadata after reopen: %v", err)
 	}
 }
+
+func TestCollectionSetBalanceProfileBufferedWritesAndSiblingHandle(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := ac2TieredAutoCodecConfig(TypedColumnTieredAutoCodec, "")
+	col := ac2CreateCollection(t, mgr, "bp_concurrent_handles", cfg)
+	// Open a sibling handle before SetBalanceProfile changes BalanceProfile.
+	sibling, err := mgr.OpenCollection("bp_concurrent_handles")
+	if err != nil {
+		t.Fatalf("OpenCollection sibling: %v", err)
+	}
+
+	// Stage buffered writes on the primary handle before calling SetBalanceProfile.
+	ids1, docs1, _ := ac2MakeMixedDocs(0, 64, 101)
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("initial InsertBatch on primary: %v", err)
+	}
+	if err := col.SetBalanceProfile(ctx, CompressionBalanceBestCompressionBoundedSlow); err != nil {
+		t.Fatalf("SetBalanceProfile(dense): %v", err)
+	}
+	if got := col.Meta().Options.ColumnStore.BalanceProfile; got != CompressionBalanceBestCompressionBoundedSlow {
+		t.Fatalf("primary Meta().BalanceProfile = %s, want best_compression_bounded_slow", got)
+	}
+
+	// Subsequent writes on the same handle must succeed without concurrent schema error.
+	ids2, docs2, _ := ac2MakeMixedDocs(64, 64, 202)
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("post-SetBalanceProfile InsertBatch on primary: %v", err)
+	}
+
+	// Writes on the sibling handle opened before SetBalanceProfile must also succeed.
+	ids3, docs3, _ := ac2MakeMixedDocs(128, 64, 303)
+	if _, err := sibling.InsertBatch(ids3, docs3); err != nil {
+		t.Fatalf("post-SetBalanceProfile InsertBatch on sibling: %v", err)
+	}
+	if _, err := sibling.FlushColumnarBuffer(); err != nil {
+		t.Fatalf("FlushColumnarBuffer on sibling: %v", err)
+	}
+	if got := sibling.Meta().Options.ColumnStore.BalanceProfile; got != CompressionBalanceBestCompressionBoundedSlow {
+		t.Fatalf("sibling Meta().BalanceProfile = %s, want best_compression_bounded_slow", got)
+	}
+}

@@ -844,6 +844,8 @@ type sqlSavepoint struct {
 	txStagedCreateRefs      map[string]struct{}
 	txStagedSerial          map[string]map[string]int64
 	txTypeBindings          map[string]map[string]string
+	txCompressionProfilesTx *collections.Transaction
+	txCompressionProfiles   map[string]collections.CompressionBalanceProfile
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
@@ -1590,7 +1592,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
 		}
-		return execShowCreateTable(ctx, c.connector.mgr, s.Table)
+		return execShowCreateTableWithDefault(ctx, c.connector.mgr, s.Table, c.connector.cfg.defaultCompressionProfile)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {

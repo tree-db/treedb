@@ -2787,32 +2787,40 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 }
 
 func (db *DB) vacuumBuildSystemRoot(oldPager *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, opts bulk.BuildOptions, replacements []vacuumCollectionRootReplacement) (uint64, bool, error) {
+	sysRoot, leafAppended, _, err := db.vacuumBuildSystemRootWithValuePtrDelta(oldPager, reader, systemRootID, alloc, newPager, opts, replacements)
+	return sysRoot, leafAppended, err
+}
+
+func (db *DB) vacuumBuildSystemRootWithValuePtrDelta(oldPager *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, opts bulk.BuildOptions, replacements []vacuumCollectionRootReplacement) (uint64, bool, bool, error) {
 	appendOuterLeaves := db != nil && db.systemRootUsesOuterLeaves()
 	opts.LeafPageLog = nil
 	if appendOuterLeaves {
 		if db.leafPageLog == nil {
-			return 0, false, errors.New("vacuum: leaf page log not configured")
+			return 0, false, false, errors.New("vacuum: leaf page log not configured")
 		}
 		opts.LeafPageLog = db.leafPageLog
 	}
 	sysIter := tree.New(oldPager, reader, systemRootID).IteratorWithOptions(nil, nil, tree.IteratorOptions{
 		Mode: tree.IteratorModePointerProjection,
 	})
+	var rewriteIter *vacuumSystemRootRewriteIterator
 	if len(replacements) > 0 {
-		sysIter = &vacuumSystemRootRewriteIterator{
+		rewriteIter = &vacuumSystemRootRewriteIterator{
 			base:         sysIter,
 			replacements: replacements,
 		}
+		sysIter = rewriteIter
 	}
 	sysRoot, err := bulk.BuildWithOptions(sysIter, alloc, newPager, opts)
 	err = errors.Join(err, sysIter.Close())
+	valuePtrRemoved := rewriteIter != nil && rewriteIter.replacedPointerBacked
 	if err != nil || !appendOuterLeaves {
-		return sysRoot, false, err
+		return sysRoot, false, valuePtrRemoved, err
 	}
 	if err := db.vacuumFinishOuterLeafBuild(newPager, sysRoot); err != nil {
-		return 0, false, err
+		return 0, false, valuePtrRemoved, err
 	}
-	return sysRoot, true, nil
+	return sysRoot, true, valuePtrRemoved, nil
 }
 
 // Complete the original outer-leaf producer before capturing a rebuilt root.
@@ -2849,8 +2857,9 @@ func (db *DB) vacuumFinishOuterLeafBuild(newPager *pager.Pager, root uint64) err
 }
 
 type vacuumSystemRootRewriteIterator struct {
-	base         iterator.UnsafeIterator
-	replacements []vacuumCollectionRootReplacement
+	base                  iterator.UnsafeIterator
+	replacements          []vacuumCollectionRootReplacement
+	replacedPointerBacked bool
 }
 
 func (it *vacuumSystemRootRewriteIterator) Valid() bool {
@@ -2883,8 +2892,19 @@ func (it *vacuumSystemRootRewriteIterator) UnsafeKey() []byte {
 	return it.base.UnsafeKey()
 }
 
+func (it *vacuumSystemRootRewriteIterator) noteReplacedBasePointer() {
+	if it == nil || it.base == nil || it.replacedPointerBacked {
+		return
+	}
+	_, oldPtr, oldFlags := it.base.UnsafeEntry()
+	if oldFlags&node.FlagPointer != 0 && page.IsValueLogFileID(oldPtr.FileID) {
+		it.replacedPointerBacked = true
+	}
+}
+
 func (it *vacuumSystemRootRewriteIterator) UnsafeValue() []byte {
 	if val, ok := it.replacement(); ok {
+		it.noteReplacedBasePointer()
 		return val
 	}
 	return it.base.UnsafeValue()
@@ -2892,6 +2912,7 @@ func (it *vacuumSystemRootRewriteIterator) UnsafeValue() []byte {
 
 func (it *vacuumSystemRootRewriteIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
 	if val, ok := it.replacement(); ok {
+		it.noteReplacedBasePointer()
 		return val, page.ValuePtr{}, node.FlagInline
 	}
 	return it.base.UnsafeEntry()
@@ -2899,6 +2920,7 @@ func (it *vacuumSystemRootRewriteIterator) UnsafeEntry() ([]byte, page.ValuePtr,
 
 func (it *vacuumSystemRootRewriteIterator) UnsafeEntryWithRevision() ([]byte, page.ValuePtr, byte, page.EntryRevision) {
 	if val, ok := it.replacement(); ok {
+		it.noteReplacedBasePointer()
 		return val, page.ValuePtr{}, node.FlagInline, page.LegacyEntryRevision
 	}
 	return iterator.UnsafeEntryWithRevision(it.base)

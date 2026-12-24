@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
@@ -199,5 +200,116 @@ func TestValueLogSegmentLedger_AdvanceIncarnationPreservesStateAndFailsClosedOnM
 	l.mu.RUnlock()
 	if stillValid {
 		t.Fatal("expected ledger to be invalidated on mismatched advanceIncarnation")
+	}
+}
+
+func TestVacuumIndexOnline_PointerBackedCollectionDescriptorRewriteDropsDeadValueLogAndInvalidatesTrackers(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, d)
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	defer func() { _ = leafLog.Close() }()
+	d.SetLeafPageLog(leafLog)
+
+	// Put collection data pointer in segment (lane 0, seq 1) and the system
+	// root descriptor pointer in its own exclusive segment (lane 0, seq 2).
+	dataPtr := appendPointersInNewSegment(t, dir, 0, 1, 50_000, 1, func(int) []byte {
+		return []byte("collection-data-segment-1-payload")
+	})[0]
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(data): %v", err)
+	}
+	var descPtr page.ValuePtr
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          mustFrozenSystemPointerMemtable(t, "doc/p", dataPtr).NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		descPtr = appendPointersInNewSegment(t, dir, 0, 2, 60_000, 1, func(int) []byte {
+			return encodeMaintenanceRootID(rootIDs[0])
+		})[0]
+		// Add a newer active segment so seq 2 is eligible for GC once unreferenced.
+		appendPointersInNewSegment(t, dir, 0, 3, 70_000, 1, func(int) []byte {
+			return []byte("active-head-segment-3")
+		})
+		if err := d.RefreshValueLogSet(); err != nil {
+			return nil, err
+		}
+		return mustFrozenSystemPointerMemtable(t, maintenanceTestCollectionRootKey, descPtr).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
+	}
+	if len(rootIDs) != 1 || rootIDs[0] == 0 {
+		t.Fatalf("unexpected collection root IDs: %v", rootIDs)
+	}
+
+	// Add user-tree bloat so the collection root must move during vacuum,
+	// forcing vacuumSystemRootRewriteIterator to rewrite the pointer-backed
+	// descriptor inline (removing descPtr's sole reference to seg 2).
+	writeLeafGenerationKeys(t, d, "bloat-before-vac", 64, 'x')
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Warm both valueLogRefTracker and valueLogSegmentLedger before vacuum.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("pre-vacuum CompactStoragePlan: %v", err)
+	}
+
+	stats, err := d.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	if !stats.ExactCandidateScan {
+		t.Fatalf("expected full exact candidate scan when pointer-backed descriptor is rewritten inline, got %+v", stats)
+	}
+
+	// The rebuilt current durable closure MUST NOT retain descPtr.FileID (seg 2),
+	// while still retaining dataPtr.FileID (seg 1).
+	curSet := d.durableRoot.slotResources[d.durableRoot.slot]
+	var foundData, foundDesc bool
+	for _, entry := range stableResourcePhysicalIdentitiesForTest(t, curSet) {
+		if entry.Kind != rootpublication.ResourceValueLog {
+			continue
+		}
+		if entry.Generation == uint64(dataPtr.FileID) {
+			foundData = true
+		}
+		if entry.Generation == uint64(descPtr.FileID) {
+			foundDesc = true
+		}
+	}
+	if !foundData {
+		t.Fatalf("rebuilt durable closure lost live data ResourceValueLog fileID=%d", dataPtr.FileID)
+	}
+	if foundDesc {
+		t.Fatalf("rebuilt durable closure retained dead descriptor ResourceValueLog fileID=%d after inline rewrite", descPtr.FileID)
+	}
+
+	// Both valueLogRefTracker and valueLogSegmentLedger must have failed closed
+	// rather than carrying forward a stale refcount for descPtr.FileID.
+	if ledger := d.valueLogSegmentLedger(); ledger != nil {
+		ledger.mu.RLock()
+		valid := ledger.valid
+		ledger.mu.RUnlock()
+		if valid {
+			t.Fatal("expected valueLogSegmentLedger to be invalidated when vacuum removed a descriptor ValuePtr")
+		}
+	}
+	seq, gen := d.currentValueLogRefView()
+	if refs, ok := d.valueLogRefTracker.referencedSetGeneration(seq, gen); ok {
+		if _, stale := refs[descPtr.FileID]; stale {
+			t.Fatalf("valueLogRefTracker retained stale descPtr.FileID=%d after inline descriptor rewrite: %v", descPtr.FileID, refs)
+		}
 	}
 }

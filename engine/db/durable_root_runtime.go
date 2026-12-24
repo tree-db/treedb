@@ -2048,6 +2048,7 @@ const (
 	rebuiltDurableResourceFallbackPolicy         = "unsupported-source-policy"
 	rebuiltDurableResourceFallbackIdentity       = "unresolved-index-identity"
 	rebuiltDurableResourceFallbackOuterLeafDelta = "replayed-outer-leaf-delta"
+	rebuiltDurableResourceFallbackValuePtrDelta  = "rebuilt-value-ptr-delta"
 )
 
 // projectRebuiltOlderRootDurableResourcesV1 retains the exact external
@@ -2148,7 +2149,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 			retErr = joinNonNilErrors(retErr, err)
 		}
 	}()
-	if projectCurrentPacked {
+	if projectCurrentPacked && projectionBlockedReason != rebuiltDurableResourceFallbackValuePtrDelta {
 		for _, descriptor := range diagnostics.Physical() {
 			if descriptor.Kind == rootpublication.ResourceOuterLeafPack {
 				projectionBlockedReason = "current-packed-reachability"

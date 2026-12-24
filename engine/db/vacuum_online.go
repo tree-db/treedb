@@ -1457,6 +1457,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		return checkGrowth()
 	}
 
+	var systemValuePtrRemoved bool
 	buildPreparedSystemRoot := func() (uint64, *vacuumRecordingAllocator, error) {
 		collectionRootReplacements, err := basis.replacements()
 		if err != nil {
@@ -1465,12 +1466,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		systemPages := newVacuumRecordingAllocator(systemAlloc)
 		var newSysRoot uint64
 		var systemLeafAppended bool
+		var valuePtrRemoved bool
 		effectiveInternalBaseDelta := db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog
 		systemTreeStarted := time.Now()
 		if db.indexOuterLeavesInValueLog && len(collectionRootReplacements) == 0 {
 			newSysRoot, err = vacuumClonePagerTreeWithLeafRefs(basis.snapshot.idx.pager, basis.token.systemRootPageID, systemPages, newPager, effectiveInternalBaseDelta)
 		} else {
-			newSysRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(basis.snapshot.idx.pager, &basis.snapshot.reader, basis.token.systemRootPageID, systemPages, newPager, bulk.BuildOptions{
+			newSysRoot, systemLeafAppended, valuePtrRemoved, err = db.vacuumBuildSystemRootWithValuePtrDelta(basis.snapshot.idx.pager, &basis.snapshot.reader, basis.token.systemRootPageID, systemPages, newPager, bulk.BuildOptions{
 				LeafPrefixCompression:     db.leafPrefixCompression,
 				LeafColumnar:              db.indexColumnarLeaves,
 				PackedValuePtr:            db.indexPackedValuePtr,
@@ -1486,6 +1488,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// Newly appended system leaves are outside the source resource closure.
 		rebuiltExternalClosureChanged = rebuiltExternalClosureChanged || systemLeafAppended
 		systemLeavesAppended = systemLeavesAppended || systemLeafAppended
+		systemValuePtrRemoved = valuePtrRemoved
 		if err := systemAlloc.ReleaseUnused(); err != nil {
 			return 0, nil, err
 		}
@@ -2168,7 +2171,9 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		}
 		durableCaptureStarted := time.Now()
 		projectionBlockedReason := ""
-		if rebuiltExternalClosureChanged {
+		if systemValuePtrRemoved {
+			projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
+		} else if rebuiltExternalClosureChanged {
 			projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 		}
 		durableResources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
@@ -2580,13 +2585,22 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		db.state.Store(newState)
 		publishedNewState = newState
 		// Vacuum rewrites physical index pages without changing logical value-log
-		// references, so advance the exact tracker and outer-leaf ledgers across
-		// the physical incarnation swap instead of forcing post-vacuum full scans.
-		if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {
+		// references unless a pointer-backed system descriptor was rewritten
+		// inline. Advance exact trackers/ledgers when pointers are unchanged;
+		// fail closed and invalidate when a system descriptor ValuePtr was removed.
+		var vlogLedgerAdvanced bool
+		if systemValuePtrRemoved {
 			db.valueLogRefTracker.invalidate()
-			valueLogRefTrackerErr = err
+			if l := db.existingValueLogSegmentLedger(); l != nil {
+				l.invalidate()
+			}
+		} else {
+			if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {
+				db.valueLogRefTracker.invalidate()
+				valueLogRefTrackerErr = err
+			}
+			vlogLedgerAdvanced = db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
 		}
-		vlogLedgerAdvanced := db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
 		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationChanged)
 		db.publishSnapshotView(newGen, newState, db.valueLogManager, nil)
 		db.rootPublication = replacementRuntime
@@ -2826,10 +2840,11 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	}
 	var systemRoot uint64
 	var systemLeafAppended bool
+	var systemValuePtrRemoved bool
 	if db.indexOuterLeavesInValueLog && len(replacements) == 0 {
 		systemRoot, err = vacuumClonePagerTreeWithLeafRefs(snapshot.idx.pager, root.SystemRootPageID, alloc, newPager, effectiveInternalBaseDelta)
 	} else {
-		systemRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(snapshot.idx.pager, &snapshot.reader, root.SystemRootPageID, alloc, newPager, bulk.BuildOptions{
+		systemRoot, systemLeafAppended, systemValuePtrRemoved, err = db.vacuumBuildSystemRootWithValuePtrDelta(snapshot.idx.pager, &snapshot.reader, root.SystemRootPageID, alloc, newPager, bulk.BuildOptions{
 			LeafPrefixCompression:     db.leafPrefixCompression,
 			LeafColumnar:              db.indexColumnarLeaves,
 			PackedValuePtr:            db.indexPackedValuePtr,
@@ -2854,7 +2869,9 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	work.SystemLeavesAppended = systemLeafAppended || userLeavesAppended
 	sourceResources, sourceIndexID, sourceIndexIdentity, sourceExact := roots.resourcesForRootExact(root)
 	projectionBlockedReason := ""
-	if systemLeafAppended || userLeavesAppended {
+	if systemValuePtrRemoved {
+		projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
+	} else if systemLeafAppended || userLeavesAppended {
 		projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 	}
 	resources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(

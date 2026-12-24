@@ -1268,6 +1268,45 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if _, stillRec := recAfter[fidOld]; stillRec {
 		t.Fatalf("fidOld should be reclaimable once minRecSeq=5: %v", recAfter)
 	}
+
+	// Verify extending recoverable history downward on an ALREADY liveBytesValid
+	// ledger that advanced concurrently during a GC scan preserves liveBytesValid
+	// and newer totals while covering the older durable slot.
+	l.invalidate()
+	l.seed(seedBasis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+	}, true)
+	finishScan4 := l.beginSeedScan()
+	d6ext := newValueLogRefDelta()
+	d6ext.addPtr(page.ValuePtr{FileID: fid2, Offset: 4, Length: page.ValuePtrMarkGrouped(300, 0)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, d6ext)
+	releaseValueLogRefDelta(d6ext)
+	extended := l.seedAndCatchUpWithRecoverable(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		false, // refs-only GC scan
+		2,
+		[]uint32{fidOld},
+		idx,
+		6, 51, 20,
+	)
+	finishScan4()
+	if !extended {
+		t.Fatal("expected refs-only GC scan to extend recoverable history on live-advanced ledger")
+	}
+	_, recExt, ok := l.lookupGCLiveAndRecoverable(db, basis6, nil, 2, false, true)
+	if !ok {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit after live-advanced history extension")
+	}
+	if _, hasOld := recExt[fidOld]; !hasOld {
+		t.Fatalf("expected fidOld retained in recoverable set, got %v", recExt)
+	}
+	_, liveBytesExt, _, okPlan := l.lookupPlanTotals(db, basis6, nil)
+	if !okPlan || liveBytesExt[fid1] != 404 || liveBytesExt[fid2] != 304 {
+		t.Fatalf("expected liveBytesValid and totals preserved after history extension: ok=%v bytes=%v", okPlan, liveBytesExt)
+	}
 }
 
 func TestValueLogRefTracker_EnabledForOuterLeafDB(t *testing.T) {

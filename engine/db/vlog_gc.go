@@ -389,60 +389,62 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					recoverableRoots.Release()
 					recoverableRoots = nil
 				}
-				seq, gen := db.currentValueLogRefView()
-				if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen); ok {
-					if opts.DryRun {
-						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
-					} else {
-						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-					}
-					if err != nil {
-						return stats, err
-					}
-					recoverableReferenced, err := db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
-					if err != nil {
-						recoverableRoots.Release()
-						recoverableRoots = nil
-						if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
-							if attempt == maxStaleScanRetries {
-								stats.AbortedStaleScan = true
-								return stats, nil
-							}
-							continue
+				if !db.indexOuterLeavesInValueLog {
+					seq, gen := db.currentValueLogRefView()
+					if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen); ok {
+						if opts.DryRun {
+							recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+						} else {
+							recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
 						}
-						return stats, err
-					}
-					referenced = refs
-					for fileID := range recoverableReferenced {
-						referenced[fileID] = struct{}{}
-					}
-					scannedSeq = seq
-					runValueLogGCPostScanHook()
-					if opts.DryRun {
-						break
-					}
-					db.publishPrepareMu.Lock()
-					if db.currentCommitSeq() == scannedSeq {
-						revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
-						if revalErr == nil {
-							publishPrepareLocked = true
-							break
+						if err != nil {
+							return stats, err
 						}
-						if !IsCompactStorageOnlyStaleRootError(revalErr) {
-							db.publishPrepareMu.Unlock()
+						recoverableReferenced, err := db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+						if err != nil {
 							recoverableRoots.Release()
 							recoverableRoots = nil
-							return stats, revalErr
+							if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
+								if attempt == maxStaleScanRetries {
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								continue
+							}
+							return stats, err
 						}
+						referenced = refs
+						for fileID := range recoverableReferenced {
+							referenced[fileID] = struct{}{}
+						}
+						scannedSeq = seq
+						runValueLogGCPostScanHook()
+						if opts.DryRun {
+							break
+						}
+						db.publishPrepareMu.Lock()
+						if db.currentCommitSeq() == scannedSeq {
+							revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+							if revalErr == nil {
+								publishPrepareLocked = true
+								break
+							}
+							if !IsCompactStorageOnlyStaleRootError(revalErr) {
+								db.publishPrepareMu.Unlock()
+								recoverableRoots.Release()
+								recoverableRoots = nil
+								return stats, revalErr
+							}
+						}
+						db.publishPrepareMu.Unlock()
+						recoverableRoots.Release()
+						recoverableRoots = nil
+						if attempt == maxStaleScanRetries {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						continue
 					}
-					db.publishPrepareMu.Unlock()
-					recoverableRoots.Release()
-					recoverableRoots = nil
-					if attempt == maxStaleScanRetries {
-						stats.AbortedStaleScan = true
-						return stats, nil
-					}
-					continue
 				}
 			}
 			// Non-tracker path (including indexOuterLeavesInValueLog): capture

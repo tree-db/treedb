@@ -85,7 +85,10 @@ type valueLogSegmentTotals struct {
 	hasGrouped       bool
 }
 
-const valueLogSegmentLedgerMaxCatchupSteps = 512
+const (
+	valueLogSegmentLedgerMaxCatchupSteps   = 512
+	valueLogSegmentLedgerMaxCatchupEntries = 4096
+)
 
 type valueLogLedgerCatchupStep struct {
 	indexID       uint64
@@ -149,6 +152,7 @@ type valueLogSegmentLedger struct {
 	totals                     map[uint32]valueLogSegmentTotals
 	staged                     []valueLogSegmentLedgerStagedRetirement
 	catchup                    []valueLogLedgerCatchupStep
+	catchupEntries             int
 	catchupOverflow            bool
 }
 
@@ -164,6 +168,7 @@ func (l *valueLogSegmentLedger) beginSeedScan() func() {
 				l.mu.Lock()
 				if l.seedScanActive.Load() == 0 {
 					l.catchup = nil
+					l.catchupEntries = 0
 					l.catchupOverflow = false
 				}
 				l.mu.Unlock()
@@ -179,6 +184,8 @@ func (l *valueLogSegmentLedger) noteCatchupGap() {
 	l.mu.Lock()
 	if l.seedScanActive.Load() > 0 {
 		l.catchupOverflow = true
+		l.catchup = nil
+		l.catchupEntries = 0
 	}
 	l.mu.Unlock()
 }
@@ -536,12 +543,14 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	if l.valid && l.basis.incarnation.samePhysical(seedBasis.incarnation) && l.basis.commitSeq >= viewCommitSeq {
 		if l.liveBytesValid || !liveBytesValid {
 			// If a GC scan also discovered full recoverable coverage back to an
-			// older durable slot (minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq)
-			// on the exact current commit, allow extending history downward.
-			canExtendHistory := viewCommitSeq == seedBasis.commitSeq &&
-				minRecoverableCommitSeq > 0 &&
+			// older durable slot (minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq),
+			// allow extending history downward once the chain to viewCommitSeq is validated.
+			canExtendHistory := minRecoverableCommitSeq > 0 &&
 				minRecoverableCommitSeq < seedBasis.commitSeq &&
-				(l.minTrackedHistoryCommitSeq == 0 || minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq)
+				(l.minTrackedHistoryCommitSeq == 0 || minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq) &&
+				l.basis.commitSeq == viewCommitSeq &&
+				l.basis.userRootPageID == viewUserRootID &&
+				l.basis.systemRootPageID == viewSysRootID
 			if !canExtendHistory {
 				return false
 			}
@@ -647,15 +656,32 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		}
 	}
 
-	// Preserve liveBytesValid when a refs-only GC scan only extends history on
-	// an already liveBytesValid ledger at the exact same commit.
-	if viewCommitSeq == seedBasis.commitSeq && !liveBytesValid &&
-		prevValid && prevLiveBytesValid && prevBasis.matchesLive(seedBasis) {
-		l.minTrackedHistoryCommitSeq = nextMinTracked
-		l.staged = nextStaged
-		l.dirty = true
-		l.version++
-		return true
+	// When a refs-only GC scan only extends older recoverable history on an
+	// already-valid ledger at the exact verified live basis (even if concurrent
+	// writes advanced the ledger during the scan), merge the older coverage
+	// without replacing current totals, liveBytesValid, or newer retirements.
+	if !liveBytesValid && prevValid && prevBasis.incarnation.samePhysical(seedBasis.incarnation) &&
+		prevBasis.commitSeq == viewCommitSeq &&
+		prevBasis.userRootPageID == viewUserRootID &&
+		prevBasis.systemRootPageID == viewSysRootID &&
+		nextMinTracked < prevMinTracked {
+		mergedStaged := append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...)
+		for _, s := range prevStaged {
+			if s.lastReachableCommitSeq >= seedBasis.commitSeq {
+				mergedStaged = append(mergedStaged, s)
+			}
+		}
+		if len(mergedStaged) > valueLogSegmentLedgerMaxStagedTotal {
+			mergedStaged = collapseValueLogSegmentLedgerStaged(mergedStaged)
+		}
+		if len(mergedStaged) <= valueLogSegmentLedgerMaxStagedTotal {
+			l.minTrackedHistoryCommitSeq = nextMinTracked
+			l.staged = mergedStaged
+			l.dirty = true
+			l.version++
+			return true
+		}
+		return false
 	}
 
 	l.loadAttempted = true
@@ -945,16 +971,26 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 	if l.seedScanActive.Load() > 0 {
 		if idx == nil || delta == nil || len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps {
 			l.catchupOverflow = true
+			l.catchup = nil
+			l.catchupEntries = 0
 		} else if !l.catchupOverflow {
-			l.catchup = append(l.catchup, valueLogLedgerCatchupStep{
-				indexID:       idx.id,
-				oldUserRootID: oldUserRootID,
-				oldSysRootID:  oldSysRootID,
-				newUserRootID: newUserRootID,
-				newSysRootID:  newSysRootID,
-				commitSeq:     commitSeq,
-				delta:         delta.cloneForLedgerCatchup(),
-			})
+			estEntries := delta.estimatedLedgerCatchupEntries()
+			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+				l.catchupOverflow = true
+				l.catchup = nil
+				l.catchupEntries = 0
+			} else {
+				l.catchupEntries += estEntries
+				l.catchup = append(l.catchup, valueLogLedgerCatchupStep{
+					indexID:       idx.id,
+					oldUserRootID: oldUserRootID,
+					oldSysRootID:  oldSysRootID,
+					newUserRootID: newUserRootID,
+					newSysRootID:  newSysRootID,
+					commitSeq:     commitSeq,
+					delta:         delta.cloneForLedgerCatchup(),
+				})
+			}
 		}
 	}
 	if !l.valid {

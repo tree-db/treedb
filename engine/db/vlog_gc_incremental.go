@@ -389,6 +389,29 @@ func (d *valueLogRefDelta) forEachGroupedAddFrame(fn func(fileID uint32, offset 
 	return nil
 }
 
+func (d *valueLogRefDelta) estimatedLedgerCatchupEntries() int {
+	if d == nil {
+		return 0
+	}
+	n := d.inlineN
+	if d.changes != nil {
+		n = len(d.changes)
+	}
+	if d.bytesExact {
+		if d.byteChanges != nil {
+			n += len(d.byteChanges)
+		} else {
+			n += d.byteInlineN
+		}
+		if d.groupedAddOverflow != nil {
+			n += len(d.groupedAddOverflow)
+		} else {
+			n += d.groupedAddInlineN
+		}
+	}
+	return n
+}
+
 func (d *valueLogRefDelta) cloneForLedgerCatchup() *valueLogRefDelta {
 	if d == nil {
 		return nil

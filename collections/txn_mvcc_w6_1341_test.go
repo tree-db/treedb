@@ -3265,6 +3265,162 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 	})
 }
 
+func TestTxnMixedDDLWatchConcurrentDMLNoDeadlockW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "dml_col", true)
+
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	// Goroutine 1: concurrent native DML commit with group commit ELR active
+	// and change streams inactive. Pause inside beforeDurableWait right before
+	// unlockSeqFence -> exitCS -> finishInFlight.
+	txDML, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin txDML: %v", err)
+	}
+	if _, err := txDML.Replace("dml_col", []byte("k1"), []byte(`{"v":2}`)); err != nil {
+		_ = txDML.Abort()
+		t.Fatalf("stage txDML replace: %v", err)
+	}
+
+	// Goroutine 3 (prepared before pause): mixed DDL + DML transaction taking
+	// the serialized txnCommitMu.Lock() path before entering changeStreamMu.
+	txMixed, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txDML.Abort()
+		t.Fatalf("begin txMixed: %v", err)
+	}
+	if err := txMixed.StageCreateCollection(CollectionMeta{Name: "ddl_new_col"}); err != nil {
+		_ = txMixed.Abort()
+		_ = txDML.Abort()
+		t.Fatalf("stage create collection: %v", err)
+	}
+	if _, err := txMixed.Insert("dml_col", []byte("k2"), []byte(`{"v":10}`)); err != nil {
+		_ = txMixed.Abort()
+		_ = txDML.Abort()
+		t.Fatalf("stage txMixed insert: %v", err)
+	}
+
+	atBeforeDurableWait := make(chan struct{})
+	releaseBeforeDurableWait := make(chan struct{})
+	txDML.testBeforeNativeSeqBump = func() {
+		close(atBeforeDurableWait)
+		<-releaseBeforeDurableWait
+	}
+
+	dmlDone := make(chan error, 1)
+	go func() {
+		dmlDone <- txDML.Commit(ctx)
+	}()
+
+	select {
+	case <-atBeforeDurableWait:
+	case err := <-dmlDone:
+		_ = txMixed.Abort()
+		t.Fatalf("txDML exited before beforeDurableWait hook: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseBeforeDurableWait)
+		_ = txMixed.Abort()
+		t.Fatalf("timed out waiting for txDML beforeDurableWait")
+	}
+
+	// Goroutine 2: Watch queues on changeStreamCommitMu.Lock() while txDML
+	// still holds changeStreamCommitMu.RLock().
+	type watchRes struct {
+		stream *ChangeStream
+		err    error
+	}
+	watchDone := make(chan watchRes, 1)
+	go func() {
+		s, werr := mgr.Watch(ctx, WatchOptions{})
+		watchDone <- watchRes{stream: s, err: werr}
+	}()
+
+	// Wait deterministically until Watch has queued for changeStreamCommitMu.Lock()
+	// (Go's sync.RWMutex causes TryRLock to return false as soon as a writer queues).
+	csCommitMu := mgr.changeStreamCommitLock()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if !csCommitMu.TryRLock() {
+			break
+		}
+		csCommitMu.RUnlock()
+		if time.Now().After(deadline) {
+			close(releaseBeforeDurableWait)
+			_ = txMixed.Abort()
+			t.Fatalf("timed out waiting for Watch to queue on changeStreamCommitMu.Lock()")
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+
+	// Goroutine 3: mixed DDL/DML commit acquires txnCommitMu.Lock() and then
+	// queues on changeStreamCommitMu.RLock() behind Watch.
+	mixedDone := make(chan error, 1)
+	go func() {
+		mixedDone <- txMixed.Commit(ctx)
+	}()
+
+	// Wait deterministically until txMixed holds mgr.txnCommitMu.Lock().
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if !mgr.txnCommitMu.TryRLock() {
+			break
+		}
+		mgr.txnCommitMu.RUnlock()
+		if time.Now().After(deadline) {
+			close(releaseBeforeDurableWait)
+			t.Fatalf("timed out waiting for txMixed to acquire txnCommitMu.Lock()")
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release txDML: it must release changeStreamCommitMu.RLock() BEFORE
+	// finishInFlight reacquires txnCommitMu.RLock(), allowing Watch, txMixed,
+	// and txDML to all complete with zero deadlock.
+	close(releaseBeforeDurableWait)
+
+	var (
+		dmlErr   error
+		mixedErr error
+		wRes     watchRes
+	)
+	timeout := time.After(5 * time.Second)
+	for got := 0; got < 3; got++ {
+		select {
+		case dmlErr = <-dmlDone:
+		case mixedErr = <-mixedDone:
+		case wRes = <-watchDone:
+		case <-timeout:
+			t.Fatalf("deadlock detected waiting for txDML + Watch + txMixed to complete")
+		}
+	}
+	if wRes.stream != nil {
+		defer func() { _ = wRes.stream.Close() }()
+	}
+	if dmlErr != nil {
+		t.Fatalf("txDML commit failed: %v", dmlErr)
+	}
+	if wRes.err != nil {
+		t.Fatalf("Watch failed: %v", wRes.err)
+	}
+	if mixedErr != nil {
+		t.Fatalf("txMixed commit failed: %v", mixedErr)
+	}
+
+	// Verify both mutations are visible (the staged DDL forced txMixed onto the
+	// serialized txnCommitMu.Lock() path before entering changeStreamCommitMu).
+	if got, err := col.Get([]byte("k1")); err != nil || string(got) != `{"v":2}` {
+		t.Fatalf("col.Get(k1) = (%q, %v), want v=2", got, err)
+	}
+	if got, err := col.Get([]byte("k2")); err != nil || string(got) != `{"v":10}` {
+		t.Fatalf("col.Get(k2) = (%q, %v), want v=10", got, err)
+	}
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

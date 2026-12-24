@@ -5547,6 +5547,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				assignedSeq = tx.manager.txnSeq.Add(1)
 			}
 			unlockSeqFence()
+			// When change streams were inactive at commit entry (!csCaptured),
+			// logical cut installation is already visible to any future Watch
+			// baseline, so release changeStreamCommitMu.RLock() BEFORE
+			// finishInFlight reacquires m.txnCommitMu.RLock() (and before WAL
+			// durability wait). This preserves strict global lock order
+			// (txnCommitMu -> changeStreamCommitMu -> nativeSeqFence) and
+			// prevents a 3-way deadlock with Watch (changeStreamCommitMu.Lock)
+			// and serialized/mixed-DDL commits (txnCommitMu.Lock ->
+			// changeStreamCommitMu.RLock).
+			if !csCaptured {
+				exitCS()
+			}
 			if elrEarlyRelease {
 				// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
 				// appended (ticket1 assigned) and its COW cut is logically installed,
@@ -5579,6 +5591,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					newSeq := tx.manager.txnSeq.Add(1)
 					tx.recordCommittedKeysLocked(newSeq)
 				}
+				exitCS()
 				unlockCommitMu()
 			}
 		}

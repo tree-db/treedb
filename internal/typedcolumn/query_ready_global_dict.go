@@ -219,6 +219,9 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 				if col.flags == dictionaryIndexedFlagFrontCoded {
 					return buildPartDictCursorFromFrontCodedColumnBytes(blockBytes, col.entryCount, target)
 				}
+				if col.flags == dictionaryIndexedFlagFSST {
+					return buildPartDictCursorFromFSSTColumnBytes(blockBytes, col.entryCount, target)
+				}
 				return buildPartDictCursorFromColumnBytes(blockBytes, col.entryCount, col.flags&dictionaryIndexedFlagDense != 0, target, copyOut && col.codec == CompressionNone)
 			}
 			return partDictCursor{}, false, nil
@@ -378,6 +381,64 @@ func buildPartDictCursorFromFrontCodedColumnBytes(blockBytes []byte, entries int
 	}
 	if strPos != totalStrBytes {
 		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", target, strPos, totalStrBytes)
+	}
+	cursor := partDictCursor{
+		buf:      buf,
+		offs:     offs,
+		remapLen: entries,
+	}
+	if !sorted {
+		cursor.codes = make([]int32, entries)
+		for j := 0; j < entries; j++ {
+			cursor.codes[j] = int32(j)
+		}
+		sort.Sort(partDictCursorSorter{c: &cursor})
+	}
+	return cursor, true, nil
+}
+
+func buildPartDictCursorFromFSSTColumnBytes(blockBytes []byte, entries int, target string) (partDictCursor, bool, error) {
+	if entries < 0 {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: fsst dictionary %s negative entry count=%d", target, entries)
+	}
+	var decoded DecodedDictionaries
+	if err := DecodeIndexedFSSTDictionaryColumnBlock(target, blockBytes, entries, DictionaryDecodeMode{ValuesByCode: true}, &decoded); err != nil {
+		return partDictCursor{}, false, err
+	}
+	if entries == 0 {
+		return partDictCursor{}, true, nil
+	}
+	vals := decoded.ValuesByCode[target]
+	if len(vals) != entries {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: fsst dictionary %s decoded entries=%d want %d", target, len(vals), entries)
+	}
+	var totalStrBytes uint64
+	for _, s := range vals {
+		if len(s) > maxColumnPartImageStringBytes {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", len(s), maxColumnPartImageStringBytes)
+		}
+		totalStrBytes += uint64(len(s))
+		if totalStrBytes > uint64(maxDictionaryDecodedBytes) {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: fsst dictionary %s decoded bytes=%d exceeds max=%d", target, totalStrBytes, maxDictionaryDecodedBytes)
+		}
+	}
+	totalBufBytes := totalStrBytes + uint64(entries)*4
+	if totalBufBytes > math.MaxUint32 {
+		return partDictCursor{}, false, errors.New("typedcolumn: global dict column offset overflow")
+	}
+	buf := make([]byte, int(totalBufBytes))
+	offs := make([]uint32, entries)
+	bufPos := 0
+	sorted := true
+	for j, s := range vals {
+		offs[j] = uint32(bufPos)
+		binary.LittleEndian.PutUint32(buf[bufPos:bufPos+4], uint32(len(s)))
+		bufPos += 4
+		copy(buf[bufPos:], s)
+		bufPos += len(s)
+		if j > 0 && sorted && vals[j-1] >= s {
+			sorted = false
+		}
 	}
 	cursor := partDictCursor{
 		buf:      buf,

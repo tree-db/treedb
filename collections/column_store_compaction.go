@@ -369,12 +369,13 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		return stats, fmt.Errorf("collections: conflicting compaction overrides: compression_goal=%s and auto_codec_profile=%q cannot both be set", opts.CompressionGoal, opts.AutoCodecProfile)
 	}
 	effectiveBalanceProfile := state.cfg.BalanceProfile
+	effectiveGoal := state.cfg.CompressionGoal
 	if opts.BalanceProfile != CompressionBalanceAuto {
 		effectiveBalanceProfile = opts.BalanceProfile
-	}
-	effectiveGoal := state.cfg.CompressionGoal
-	if opts.CompressionGoal != CompressionGoalAuto {
+		effectiveGoal = CompressionGoalAuto
+	} else if opts.CompressionGoal != CompressionGoalAuto {
 		effectiveGoal = opts.CompressionGoal
+		effectiveBalanceProfile = CompressionBalanceAuto
 	}
 	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
 		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone

@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+	"weak"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
@@ -205,7 +206,7 @@ type projectorTrieCacheEntry struct {
 }
 
 type rowSchemaFastPlanCacheEntry struct {
-	compiled *compiledRowSchema
+	compiled weak.Pointer[compiledRowSchema]
 	root     *projectorPathNode
 	plan     *templateV1NodePlan
 }
@@ -304,7 +305,7 @@ func (c *Collection) tryBuildRowSchemaFastPlanForRead(root *projectorPathNode, r
 	var slot uint64
 	if rootCacheable {
 		slot = rowSchemaFastPlanCacheSlot(compiled, root)
-		if cached := rowSchemaFastPlanCache[slot].Load(); cached != nil && cached.compiled == compiled && cached.root == root {
+		if cached := rowSchemaFastPlanCache[slot].Load(); cached != nil && cached.compiled.Value() == compiled && cached.root == root {
 			return rowTplID, cached.plan, true
 		}
 	}
@@ -337,7 +338,7 @@ func (c *Collection) tryBuildRowSchemaFastPlanForRead(root *projectorPathNode, r
 	}
 	if rootCacheable && len(root.children) <= rowSchemaFastPlanCacheMaxSteps && compiledRowSchemaWithinFastPlanCacheBounds(compiled) {
 		rowSchemaFastPlanCache[slot].Store(&rowSchemaFastPlanCacheEntry{
-			compiled: compiled,
+			compiled: weak.Make(compiled),
 			root:     root,
 			plan:     plan,
 		})

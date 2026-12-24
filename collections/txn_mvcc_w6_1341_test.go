@@ -1,0 +1,1039 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+)
+
+func w6c4TxnKeyVerLen(m *CollectionManager) int {
+	cs := getTxnCommitState(m)
+	total := 0
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		total += len(s.keyVer)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func w6c4TxnKeyVerHas(m *CollectionManager, k txnKeyID) bool {
+	cs := getTxnCommitState(m)
+	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+	s.mu.Lock()
+	_, ok := s.keyVer[k]
+	s.mu.Unlock()
+	return ok
+}
+
+func w6c4TxnCollectionVer(m *CollectionManager, colName string) uint64 {
+	cs := getTxnCommitState(m)
+	cs.colVerMu.Lock()
+	v := cs.collectionVer[colName]
+	cs.colVerMu.Unlock()
+	return v
+}
+
+func w6c4TxnEvictedSeq(m *CollectionManager) uint64 {
+	return getTxnCommitState(m).evictedSeqMax.Load()
+}
+
+func w6c4TxnKeyVerPruneAtSum(m *CollectionManager) int {
+	cs := getTxnCommitState(m)
+	total := 0
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		total += s.pruneAt
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func w6c4TxnHasCommitInFlight(m *CollectionManager) bool {
+	return getTxnCommitState(m).hasCommitInFlight()
+}
+
+func w6c4TxnInjectInFlightSlot(m *CollectionManager, k txnKeyID, slot *txnInFlightSlot) {
+	cs := getTxnCommitState(m)
+	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+	s.mu.Lock()
+	if s.inFlight == nil {
+		s.inFlight = make(map[txnKeyID]*txnInFlightSlot)
+	}
+	s.inFlight[k] = slot
+	s.mu.Unlock()
+	cs.inFlightCount.Add(1)
+}
+
+func w6c4TxnRemoveInFlightSlot(m *CollectionManager, k txnKeyID, slot *txnInFlightSlot) {
+	cs := getTxnCommitState(m)
+	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+	removed := false
+	s.mu.Lock()
+	if cur, ok := s.inFlight[k]; ok && cur == slot {
+		delete(s.inFlight, k)
+		removed = true
+	}
+	s.mu.Unlock()
+	if removed {
+		cs.inFlightCount.Add(-1)
+		slot.close()
+	}
+}
+
+func w6c4OpenFastNativeDB(tb testing.TB, colNames ...string) (*treedb.DB, *CollectionManager) {
+	tb.Helper()
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileNoWALFast, tb.TempDir()))
+	if err != nil {
+		tb.Fatalf("open semantic db: %v", err)
+	}
+	closeDB := collectionMaintenanceCloseOnce(pubDB.Close)
+	tb.Cleanup(func() {
+		if err := closeDB(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+			tb.Errorf("close db: %v", err)
+		}
+	})
+	d, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		tb.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	tb.Cleanup(func() {
+		if err := mgr.Close(); err != nil {
+			tb.Errorf("close manager: %v", err)
+		}
+	})
+	for _, name := range colNames {
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name}); err != nil {
+			tb.Fatalf("create collection %q: %v", name, err)
+		}
+	}
+	return pubDB, mgr
+}
+
+func TestTxnRowLockTableW6C4_SingleHolderAndMultiHolderTransitions(t *testing.T) {
+	tbl := &txnRowLockTable{}
+	key := txnKeyID{collection: "items", docID: "k1"}
+	tx1 := &Transaction{}
+	tx2 := &Transaction{}
+	tx3 := &Transaction{}
+
+	// 1. First acquire uses inline single-holder fast path (holders == nil, waitCh == nil).
+	acq, waitCh, deadlock, closed := tbl.tryAcquireCore(key, tx1, RowLockModeShare, true)
+	if !acq || waitCh != nil || deadlock || closed {
+		t.Fatalf("first acquire = (%v, %v, %v, %v), want (true, nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	s := &tbl.shards[txnRowLockShardIndex(key)]
+	s.mu.Lock()
+	e := s.locks[key]
+	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeShare || e.holders != nil || e.waitCh != nil {
+		s.mu.Unlock()
+		t.Fatalf("unexpected inline entry state: %+v", e)
+	}
+	s.mu.Unlock()
+
+	// 2. Same tx upgrading Share -> Update remains inline (holders == nil, waitCh == nil).
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx1, RowLockModeUpdate, true)
+	if !acq || waitCh != nil || deadlock || closed {
+		t.Fatalf("upgrade acquire = (%v, %v, %v, %v), want (true, nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	s.mu.Lock()
+	e = s.locks[key]
+	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeUpdate || e.holders != nil || e.waitCh != nil {
+		s.mu.Unlock()
+		t.Fatalf("unexpected upgraded entry state: %+v", e)
+	}
+	s.mu.Unlock()
+
+	// 3. Conflicting waiter allocates waitCh lazily under s.mu.
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx2, RowLockModeShare, true)
+	if acq || waitCh == nil || deadlock || closed {
+		t.Fatalf("conflicting share acquire = (%v, %v, %v, %v), want (false, non-nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+
+	// 4. Downgrading tx1 via restoreMode wakes blocked Share waiter without allocating new waitCh.
+	tbl.restoreMode(tx1, key, RowLockModeShare)
+	select {
+	case <-waitCh:
+	default:
+		t.Fatalf("expected restoreMode downgrade to close waitCh")
+	}
+	tbl.clearWait(tx2)
+
+	// 5. Second concurrent Share holder promotes entry to holders map.
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx2, RowLockModeShare, true)
+	if !acq || waitCh != nil || deadlock || closed {
+		t.Fatalf("second share acquire = (%v, %v, %v, %v), want (true, nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	s.mu.Lock()
+	e = s.locks[key]
+	if e == nil || e.owner != nil || len(e.holders) != 2 || e.waitCh != nil {
+		s.mu.Unlock()
+		t.Fatalf("unexpected promoted multi-holder entry: owner=%v holders=%v waitCh=%v", e.owner, e.holders, e.waitCh)
+	}
+	s.mu.Unlock()
+
+	// 6. Third tx requesting Update blocks on both shared holders and wakes when tx1 releases.
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx3, RowLockModeUpdate, true)
+	if acq || waitCh == nil || deadlock || closed {
+		t.Fatalf("tx3 exclusive acquire = (%v, %v, %v, %v), want (false, non-nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	tbl.releaseOne(tx1, key)
+	select {
+	case <-waitCh:
+	default:
+		t.Fatalf("expected tx1 release to wake tx3")
+	}
+	tbl.clearWait(tx3)
+
+	// Still blocked by tx2.
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx3, RowLockModeUpdate, true)
+	if acq || waitCh == nil || deadlock || closed {
+		t.Fatalf("tx3 retry while tx2 holds = (%v, %v, %v, %v), want (false, non-nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	tbl.releaseOne(tx2, key)
+	select {
+	case <-waitCh:
+	default:
+		t.Fatalf("expected tx2 release to wake tx3")
+	}
+	tbl.clearWait(tx3)
+
+	if got := tbl.totalLocks(); got != 0 {
+		t.Fatalf("totalLocks after all released = %d, want 0", got)
+	}
+
+	// 7. Re-acquire after recycling from sync.Pool uses clean inline entry.
+	acq, waitCh, deadlock, closed = tbl.tryAcquireCore(key, tx3, RowLockModeUpdate, true)
+	if !acq || waitCh != nil || deadlock || closed {
+		t.Fatalf("tx3 acquire after release = (%v, %v, %v, %v), want (true, nil, false, false)", acq, waitCh, deadlock, closed)
+	}
+	acq2, waitCh2, _, _ := tbl.tryAcquireCore(key, tx1, RowLockModeUpdate, true)
+	if acq2 || waitCh2 == nil {
+		t.Fatalf("tx1 blocked acquire = (%v, %v), want (false, non-nil)", acq2, waitCh2)
+	}
+	tbl.wakeAllAndClear()
+	select {
+	case <-waitCh2:
+	default:
+		t.Fatalf("expected wakeAllAndClear to close waitCh2")
+	}
+	if got := tbl.totalLocks(); got != 0 {
+		t.Fatalf("totalLocks after wakeAllAndClear = %d, want 0", got)
+	}
+}
+
+func TestTxnRowLockTableW6C4_Concurrent64Stress(t *testing.T) {
+	const (
+		workers = 64
+		iters   = 80
+		numKeys = 16
+	)
+	tbl := &txnRowLockTable{}
+	keys := make([]txnKeyID, numKeys)
+	for i := range keys {
+		keys[i] = txnKeyID{collection: "stress", docID: fmt.Sprintf("k-%d", i)}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		wg        sync.WaitGroup
+		deadlocks atomic.Int64
+		acquires  atomic.Int64
+	)
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tx := &Transaction{}
+			for it := 0; it < iters; it++ {
+				k1 := keys[(id+it)%numKeys]
+				k2 := keys[(id*3+it+1)%numKeys]
+				if k1 == k2 {
+					k2 = keys[(id+it+2)%numKeys]
+				}
+				held := make([]txnKeyID, 0, 2)
+				releaseHeld := func() {
+					for i := len(held) - 1; i >= 0; i-- {
+						tbl.releaseOne(tx, held[i])
+					}
+					tbl.clearWait(tx)
+					held = held[:0]
+				}
+				acquire := func(k txnKeyID, mode RowLockMode) bool {
+					for {
+						acq, waitCh, deadlock, closed := tbl.tryAcquireCore(k, tx, mode, true)
+						if closed {
+							return false
+						}
+						if deadlock {
+							deadlocks.Add(1)
+							return false
+						}
+						if acq {
+							tbl.clearWait(tx)
+							acquires.Add(1)
+							return true
+						}
+						select {
+						case <-waitCh:
+							tbl.clearWait(tx)
+						case <-ctx.Done():
+							tbl.clearWait(tx)
+							return false
+						}
+					}
+				}
+
+				mode1 := RowLockModeShare
+				if (id+it)%3 == 0 {
+					mode1 = RowLockModeUpdate
+				}
+				if !acquire(k1, mode1) {
+					releaseHeld()
+					continue
+				}
+				held = append(held, k1)
+				if mode1 == RowLockModeShare && (id+it)%5 == 0 {
+					// Exercise Share -> Update upgrade and restoreMode downgrade.
+					if acquire(k1, RowLockModeUpdate) {
+						tbl.restoreMode(tx, k1, RowLockModeShare)
+					} else {
+						releaseHeld()
+						continue
+					}
+				}
+				// Acquire a second key in non-canonical order to trigger and verify deadlock detection.
+				mode2 := RowLockModeUpdate
+				if (id+it)%4 == 0 {
+					mode2 = RowLockModeShare
+				}
+				if acquire(k2, mode2) {
+					held = append(held, k2)
+				}
+				releaseHeld()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		t.Fatalf("row lock stress timed out (possible missed wakeup or deadlock): %v", ctx.Err())
+	}
+	if acquires.Load() == 0 {
+		t.Fatalf("expected non-zero lock acquisitions")
+	}
+	if got := tbl.totalLocks(); got != 0 {
+		t.Fatalf("leaked locks after 64-goroutine stress: %d", got)
+	}
+
+	// Concurrent wakeAllAndClear while waiters are actively retrying.
+	tblClose := &txnRowLockTable{}
+	hotKey := txnKeyID{collection: "close_stress", docID: "hot"}
+	holder := &Transaction{}
+	if acq, _ := tblClose.tryAcquire(hotKey, holder, RowLockModeUpdate); !acq {
+		t.Fatalf("holder failed to acquire hotKey")
+	}
+	var closeWG sync.WaitGroup
+	for g := 0; g < 32; g++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			wtx := &Transaction{}
+			for {
+				acq, waitCh, _, closed := tblClose.tryAcquireCore(hotKey, wtx, RowLockModeUpdate, true)
+				if closed || acq {
+					tblClose.clearWait(wtx)
+					if acq {
+						tblClose.releaseOne(wtx, hotKey)
+					}
+					return
+				}
+				select {
+				case <-waitCh:
+					tblClose.clearWait(wtx)
+				case <-time.After(5 * time.Second):
+					t.Errorf("waiter not woken by wakeAllAndClear")
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	tblClose.wakeAllAndClear()
+	closeWG.Wait()
+	if got := tblClose.totalLocks(); got != 0 {
+		t.Fatalf("tblClose leaked locks: %d", got)
+	}
+}
+
+func TestTxnInsertBatchAndReserveStagedWritesW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "items", "accounts")
+
+	// 1. ReserveStagedWrites safety on edge cases (nil, non-positive, huge cap, ReadOnly, closed).
+	var nilTx *Transaction
+	nilTx.ReserveStagedWrites("items", 100)
+
+	roTx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin roTx: %v", err)
+	}
+	roTx.ReserveStagedWrites("items", 1024)
+	_ = roTx.Abort()
+	roTx.ReserveStagedWrites("items", 1024) // closed no-op
+
+	// 2. InsertBatch contiguous cap-clamped slabs + oversized doc + empty doc + input mutation isolation.
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	tx.ReserveStagedWrites("items", math.MaxInt) // must clamp safely without OOM
+	tx.ReserveStagedWrites("items", 0)
+	tx.ReserveStagedWrites("items", -5)
+
+	const nRows = 128
+	ids := make([][]byte, nRows+2)
+	docs := make([][]byte, nRows+2)
+	for i := 0; i < nRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("row-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"idx":%d,"tag":"v1"}`, i))
+	}
+	// Empty doc and oversized (> txnInsertBatchDocSlabMaxDocSize) doc.
+	ids[nRows] = []byte("row-empty")
+	docs[nRows] = nil
+	ids[nRows+1] = []byte("row-huge")
+	hugePayload := bytes.Repeat([]byte("a"), txnInsertBatchDocSlabMaxDocSize+1024)
+	docs[nRows+1] = append([]byte(`{"pad":"`), append(hugePayload, []byte(`"}`)...)...)
+
+	if err := tx.InsertBatch("items", ids, docs); err != nil {
+		_ = tx.Abort()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Mutate caller input buffers to verify deep copy into slabs.
+	for i := range ids {
+		for j := range ids[i] {
+			ids[i][j] = 'X'
+		}
+		for j := range docs[i] {
+			docs[i][j] = 'Y'
+		}
+	}
+
+	// Verify 3-index cap clamping on staged slices so appending to one never corrupts neighbors.
+	tx.mu.Lock()
+	st := tx.collections["items"]
+	for i := 0; i < nRows; i++ {
+		k := fmt.Sprintf("row-%04d", i)
+		w, ok := st.writes[k]
+		if !ok {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("missing staged write for %q", k)
+		}
+		if cap(w.docID) != len(w.docID) {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("docID %q not cap-clamped: len=%d cap=%d", k, len(w.docID), cap(w.docID))
+		}
+		if cap(w.document) != len(w.document) {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("document %q not cap-clamped: len=%d cap=%d", k, len(w.document), cap(w.document))
+		}
+		// Append to a copy of slice header and confirm next entry is untouched.
+		_ = append(w.document, '!')
+		b, hasBase := st.snapBaseline[k]
+		if !hasBase || b.existed || b.baseSeq != tx.startSeq {
+			tx.mu.Unlock()
+			_ = tx.Abort()
+			t.Fatalf("unexpected snapBaseline[%q] = %+v", k, b)
+		}
+	}
+	tx.mu.Unlock()
+
+	// Duplicate-within-batch and already-staged key rejection must leave zero partial writes.
+	if err := tx.InsertBatch("items", [][]byte{[]byte("dup"), []byte("dup")}, [][]byte{[]byte(`{"a":1}`), []byte(`{"a":2}`)}); !errors.Is(err, ErrDocumentExists) {
+		_ = tx.Abort()
+		t.Fatalf("dup batch err = %v, want ErrDocumentExists", err)
+	}
+	if err := tx.InsertBatch("items", [][]byte{[]byte("new-not-staged"), []byte("row-0001")}, [][]byte{[]byte(`{"a":1}`), []byte(`{"a":2}`)}); !errors.Is(err, ErrDocumentExists) {
+		_ = tx.Abort()
+		t.Fatalf("existing key batch err = %v, want ErrDocumentExists", err)
+	}
+	if got, err := tx.Get("items", []byte("new-not-staged")); err != nil || got != nil {
+		_ = tx.Abort()
+		t.Fatalf("partial write leaked on failed InsertBatch: (%q, %v)", got, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit InsertBatch tx: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection items: %v", err)
+	}
+	for i := 0; i < nRows; i++ {
+		got, err := col.Get([]byte(fmt.Sprintf("row-%04d", i)))
+		want := fmt.Sprintf(`{"idx":%d,"tag":"v1"}`, i)
+		if err != nil || string(got) != want {
+			t.Fatalf("row-%04d = (%q, %v), want %q", i, got, err, want)
+		}
+	}
+	if got, err := col.Get([]byte("row-empty")); err != nil || len(got) != 0 {
+		t.Fatalf("row-empty = (%q, %v), want empty", got, err)
+	}
+	if got, err := col.Get([]byte("row-huge")); err != nil || len(got) != len(hugePayload)+len(`{"pad":""}`) {
+		t.Fatalf("row-huge len = (%d, %v), want %d", len(got), err, len(hugePayload)+len(`{"pad":""}`))
+	}
+
+	// 3. ReserveStagedWrites + StageReadCommittedRebase + Savepoint + RefreshSnapshot with merged snapBaseline.
+	seedTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin seedTx: %v", err)
+	}
+	seedIDs := make([][]byte, 32)
+	seedDocs := make([][]byte, 32)
+	for i := range seedIDs {
+		seedIDs[i] = []byte(fmt.Sprintf("acct-%02d", i))
+		seedDocs[i] = []byte(`{"balance":100}`)
+	}
+	if err := seedTx.InsertBatch("accounts", seedIDs, seedDocs); err != nil {
+		_ = seedTx.Abort()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	rcTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin rcTx: %v", err)
+	}
+	rcTx.ReserveStagedWrites("accounts", 32)
+	// Repeated ReserveStagedWrites with same/smaller n must be a no-op; larger n grows cleanly.
+	rcTx.ReserveStagedWrites("accounts", 16)
+	rcTx.ReserveStagedWrites("accounts", 64)
+
+	addBalance := func(delta int) TxnReadCommittedRebaseFunc {
+		return func(liveDoc []byte) ([]byte, bool, error) {
+			var doc struct {
+				Balance int `json:"balance"`
+			}
+			if err := json.Unmarshal(liveDoc, &doc); err != nil {
+				return nil, false, err
+			}
+			doc.Balance += delta
+			out, err := json.Marshal(doc)
+			return out, true, err
+		}
+	}
+
+	for i := 0; i < 16; i++ {
+		id := []byte(fmt.Sprintf("acct-%02d", i))
+		matched, changed, err := rcTx.StageReadCommittedRebase("accounts", id, addBalance(10))
+		if err != nil || !matched || !changed {
+			_ = rcTx.Abort()
+			t.Fatalf("StageReadCommittedRebase %d: (%v, %v, %v)", i, matched, changed, err)
+		}
+	}
+	if err := rcTx.Savepoint("sp1"); err != nil {
+		_ = rcTx.Abort()
+		t.Fatalf("Savepoint: %v", err)
+	}
+	for i := 16; i < 32; i++ {
+		id := []byte(fmt.Sprintf("acct-%02d", i))
+		if _, _, err := rcTx.StageReadCommittedRebase("accounts", id, addBalance(20)); err != nil {
+			_ = rcTx.Abort()
+			t.Fatalf("StageReadCommittedRebase %d: %v", i, err)
+		}
+	}
+	if err := rcTx.RollbackToSavepoint("sp1"); err != nil {
+		_ = rcTx.Abort()
+		t.Fatalf("RollbackToSavepoint: %v", err)
+	}
+	// Concurrent writer updates acct-00 (+5) before rcTx commits.
+	otherTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = rcTx.Abort()
+		t.Fatalf("begin otherTx: %v", err)
+	}
+	if _, _, err := otherTx.StageReadCommittedRebase("accounts", []byte("acct-00"), addBalance(5)); err != nil {
+		_ = otherTx.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("otherTx rebase: %v", err)
+	}
+	if err := otherTx.Commit(ctx); err != nil {
+		_ = rcTx.Abort()
+		t.Fatalf("otherTx commit: %v", err)
+	}
+	if err := rcTx.RefreshSnapshot(); err != nil {
+		_ = rcTx.Abort()
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	if err := rcTx.Commit(ctx); err != nil {
+		t.Fatalf("rcTx commit: %v", err)
+	}
+
+	acctCol, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("OpenCollection accounts: %v", err)
+	}
+	raw0, err := acctCol.Get([]byte("acct-00"))
+	if err != nil {
+		t.Fatalf("get acct-00: %v", err)
+	}
+	if string(raw0) != `{"balance":115}` {
+		t.Fatalf("acct-00 = %s, want {\"balance\":115}", raw0)
+	}
+	raw16, err := acctCol.Get([]byte("acct-16"))
+	if err != nil {
+		t.Fatalf("get acct-16: %v", err)
+	}
+	if string(raw16) != `{"balance":100}` {
+		t.Fatalf("acct-16 (rolled back) = %s, want {\"balance\":100}", raw16)
+	}
+}
+
+func TestTxnConcurrentNativeCommit64StressW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "rc_accts", "rr_rows", "ssi_rows")
+
+	const (
+		numAccounts = 32
+		initBalance = 1000
+	)
+	seedTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin seedTx: %v", err)
+	}
+	for i := 0; i < numAccounts; i++ {
+		id := []byte(fmt.Sprintf("a-%02d", i))
+		doc := []byte(fmt.Sprintf(`{"balance":%d}`, initBalance))
+		if _, err := seedTx.Insert("rc_accts", id, doc); err != nil {
+			_ = seedTx.Abort()
+			t.Fatalf("seed rc_accts: %v", err)
+		}
+		if _, err := seedTx.Insert("rr_rows", id, []byte(`{"v":0}`)); err != nil {
+			_ = seedTx.Abort()
+			t.Fatalf("seed rr_rows: %v", err)
+		}
+		if _, err := seedTx.Insert("ssi_rows", id, []byte(`{"v":0}`)); err != nil {
+			_ = seedTx.Abort()
+			t.Fatalf("seed ssi_rows: %v", err)
+		}
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	// Explicit ABA regression check under RLock concurrent native commits:
+	// txSlow captures k="a-00" with v=0; txA updates v=0->1 and commits;
+	// txB updates v=1->0 and commits; txSlow must still get ErrTxnConflict!
+	txSlow, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead, TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("begin txSlow: %v", err)
+	}
+	if _, err := txSlow.Get("rr_rows", []byte("a-00")); err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("txSlow get: %v", err)
+	}
+	txA, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("begin txA: %v", err)
+	}
+	if _, err := txA.Replace("rr_rows", []byte("a-00"), []byte(`{"v":1}`)); err != nil {
+		_ = txA.Abort()
+		_ = txSlow.Abort()
+		t.Fatalf("txA replace: %v", err)
+	}
+	if err := txA.Commit(ctx); err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("txA commit: %v", err)
+	}
+	txB, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("begin txB: %v", err)
+	}
+	if _, err := txB.Replace("rr_rows", []byte("a-00"), []byte(`{"v":0}`)); err != nil {
+		_ = txB.Abort()
+		_ = txSlow.Abort()
+		t.Fatalf("txB replace: %v", err)
+	}
+	if err := txB.Commit(ctx); err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("txB commit: %v", err)
+	}
+	if _, err := txSlow.Replace("rr_rows", []byte("a-01"), []byte(`{"v":99}`)); err != nil {
+		_ = txSlow.Abort()
+		t.Fatalf("txSlow replace: %v", err)
+	}
+	if err := txSlow.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("txSlow ABA commit = %v, want ErrTxnConflict", err)
+	}
+
+	// 64-goroutine mixed workload:
+	// - 32 READ COMMITTED transfer workers (rebase + RefreshSnapshot) conserving total balance
+	// - 16 REPEATABLE READ read+write workers (verifying zero unexpected errors)
+	// - 12 SERIALIZABLE scan+write workers (verifying serialized isolation vs concurrent RLock commits)
+	// - 4 periodic DDL workers creating/dropping auxiliary collections
+	const (
+		rcWorkers  = 32
+		rrWorkers  = 16
+		ssiWorkers = 12
+		ddlWorkers = 4
+		rounds     = 12
+	)
+
+	addDelta := func(delta int) TxnReadCommittedRebaseFunc {
+		return func(liveDoc []byte) ([]byte, bool, error) {
+			var doc struct {
+				Balance int `json:"balance"`
+			}
+			if err := json.Unmarshal(liveDoc, &doc); err != nil {
+				return nil, false, err
+			}
+			doc.Balance += delta
+			out, err := json.Marshal(doc)
+			return out, true, err
+		}
+	}
+
+	var (
+		wg         sync.WaitGroup
+		errCh      = make(chan error, 128)
+		rcCommits  atomic.Int64
+		rrCommits  atomic.Int64
+		ssiCommits atomic.Int64
+		ddlCommits atomic.Int64
+		conflicts  atomic.Int64
+	)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	for g := 0; g < rcWorkers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				src := fmt.Sprintf("a-%02d", (id+r)%numAccounts)
+				dst := fmt.Sprintf("a-%02d", (id+r+1)%numAccounts)
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if err != nil {
+					reportErr(fmt.Errorf("rc begin: %w", err))
+					return
+				}
+				tx.ReserveStagedWrites("rc_accts", 2)
+				if _, _, err := tx.StageReadCommittedRebase("rc_accts", []byte(src), addDelta(-1)); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("rc rebase src: %w", err))
+					return
+				}
+				if r%3 == 0 {
+					if err := tx.RefreshSnapshot(); err != nil {
+						_ = tx.Abort()
+						reportErr(fmt.Errorf("rc refresh: %w", err))
+						return
+					}
+				}
+				if _, _, err := tx.StageReadCommittedRebase("rc_accts", []byte(dst), addDelta(+1)); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("rc rebase dst: %w", err))
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					if errors.Is(err, ErrTxnConflict) {
+						conflicts.Add(1)
+						continue
+					}
+					reportErr(fmt.Errorf("rc commit: %w", err))
+					return
+				}
+				rcCommits.Add(1)
+			}
+		}(g)
+	}
+
+	for g := 0; g < rrWorkers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				readKey := []byte(fmt.Sprintf("a-%02d", (id+r)%numAccounts))
+				writeKey := []byte(fmt.Sprintf("a-%02d", (id*2+r)%numAccounts))
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead, TrackReadSet: true})
+				if err != nil {
+					reportErr(fmt.Errorf("rr begin: %w", err))
+					return
+				}
+				if _, err := tx.Get("rr_rows", readKey); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("rr get: %w", err))
+					return
+				}
+				if _, err := tx.Replace("rr_rows", writeKey, []byte(fmt.Sprintf(`{"v":%d}`, id*100+r))); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("rr replace: %w", err))
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					if errors.Is(err, ErrTxnConflict) {
+						conflicts.Add(1)
+						continue
+					}
+					reportErr(fmt.Errorf("rr commit: %w", err))
+					return
+				}
+				rrCommits.Add(1)
+			}
+		}(g)
+	}
+
+	for g := 0; g < ssiWorkers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+				if err != nil {
+					reportErr(fmt.Errorf("ssi begin: %w", err))
+					return
+				}
+				if _, err := tx.Scan("ssi_rows", 8, func(rec DocumentRecord) (bool, error) {
+					return true, nil
+				}); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("ssi scan: %w", err))
+					return
+				}
+				key := []byte(fmt.Sprintf("a-%02d", (id+r)%numAccounts))
+				if _, err := tx.Replace("ssi_rows", key, []byte(fmt.Sprintf(`{"v":%d}`, id*100+r))); err != nil {
+					_ = tx.Abort()
+					reportErr(fmt.Errorf("ssi replace: %w", err))
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					if errors.Is(err, ErrTxnConflict) {
+						conflicts.Add(1)
+						continue
+					}
+					reportErr(fmt.Errorf("ssi commit: %w", err))
+					return
+				}
+				ssiCommits.Add(1)
+			}
+		}(g)
+	}
+
+	for g := 0; g < ddlWorkers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < 6; r++ {
+				aux := fmt.Sprintf("aux_ddl_%d_%d", id, r)
+				if _, err := mgr.CreateCollection(&CollectionMeta{Name: aux}); err != nil {
+					reportErr(fmt.Errorf("ddl create %s: %w", aux, err))
+					return
+				}
+				if _, err := mgr.DropCollection(aux); err != nil {
+					reportErr(fmt.Errorf("ddl drop %s: %w", aux, err))
+					return
+				}
+				ddlCommits.Add(1)
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent 64-way stress error: %v", err)
+	}
+	if rcCommits.Load() == 0 || rrCommits.Load() == 0 || ssiCommits.Load() == 0 || ddlCommits.Load() == 0 {
+		t.Fatalf("expected progress across all lanes: rc=%d rr=%d ssi=%d ddl=%d conflicts=%d",
+			rcCommits.Load(), rrCommits.Load(), ssiCommits.Load(), ddlCommits.Load(), conflicts.Load())
+	}
+
+	// Verify exact balance conservation across all rc_accts accounts.
+	rcCol, err := mgr.OpenCollection("rc_accts")
+	if err != nil {
+		t.Fatalf("open rc_accts: %v", err)
+	}
+	totalBalance := 0
+	for i := 0; i < numAccounts; i++ {
+		raw, err := rcCol.Get([]byte(fmt.Sprintf("a-%02d", i)))
+		if err != nil {
+			t.Fatalf("get a-%02d: %v", i, err)
+		}
+		var doc struct {
+			Balance int `json:"balance"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal a-%02d: %v", i, err)
+		}
+		totalBalance += doc.Balance
+	}
+	if want := numAccounts * initBalance; totalBalance != want {
+		t.Fatalf("total balance = %d, want %d (conservation violated)", totalBalance, want)
+	}
+
+	// Verify zero leaked in-flight reservations or row locks.
+	tbl := getRowLockTable(mgr)
+	if got := tbl.totalLocks(); got != 0 {
+		t.Fatalf("leaked row locks: %d", got)
+	}
+	cs := &tbl.commit
+	if got := cs.inFlightCount.Load(); got != 0 {
+		t.Fatalf("leaked inFlightCount: %d", got)
+	}
+	if cs.commitSerialized.Load() {
+		t.Fatalf("commitSerialized stayed true")
+	}
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		n := len(s.inFlight)
+		s.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("shard %d leaked %d inFlight entries", i, n)
+		}
+	}
+	cs.colVerMu.Lock()
+	nCols := len(cs.inFlightCols)
+	cs.colVerMu.Unlock()
+	if nCols != 0 {
+		t.Fatalf("leaked %d inFlightCols entries", nCols)
+	}
+}
+
+func BenchmarkTxnRowLockUncontended(b *testing.B) {
+	tbl := &txnRowLockTable{}
+	tx := &Transaction{}
+	key := txnKeyID{collection: "bench", docID: "row-1"}
+	// Warm shard map and sync.Pool once so the steady-state uncontended path is measured.
+	if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+		b.Fatal("warmup acquire failed")
+	}
+	tbl.releaseOne(tx, key)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+			b.Fatal("acquire failed")
+		}
+		tbl.releaseOne(tx, key)
+	}
+}
+
+func BenchmarkTxnInsertBatch_1024(b *testing.B) {
+	_, mgr := w6c4OpenFastNativeDB(b, "bench_insert")
+	const batchSize = 1024
+	ids := make([][]byte, batchSize)
+	docs := make([][]byte, batchSize)
+	for i := 0; i < batchSize; i++ {
+		ids[i] = []byte(fmt.Sprintf("k-%06d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"name":"item-%06d","balance":1000}`, i, i))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			b.Fatalf("BeginTransaction: %v", err)
+		}
+		if err := tx.InsertBatch("bench_insert", ids, docs); err != nil {
+			_ = tx.Abort()
+			b.Fatalf("InsertBatch: %v", err)
+		}
+		if err := tx.Abort(); err != nil {
+			b.Fatalf("Abort: %v", err)
+		}
+	}
+}
+
+func BenchmarkTxnConcurrentNativeCommit_64(b *testing.B) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(b, "bench_commit")
+
+	procs := runtime.GOMAXPROCS(0)
+	if procs < 1 {
+		procs = 1
+	}
+	par := (64 + procs - 1) / procs
+	if par < 1 {
+		par = 1
+	}
+	numSlots := par * procs
+
+	seedTx, err := mgr.BeginTransaction()
+	if err != nil {
+		b.Fatalf("seed begin: %v", err)
+	}
+	for i := 0; i < numSlots; i++ {
+		if _, err := seedTx.Insert("bench_commit", []byte(fmt.Sprintf("slot-%04d", i)), []byte(`{"v":0}`)); err != nil {
+			_ = seedTx.Abort()
+			b.Fatalf("seed insert: %v", err)
+		}
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		b.Fatalf("seed commit: %v", err)
+	}
+
+	// Keep one passive read-only transaction open so recordCommittedKeys /
+	// sharded keyVer + inFlight paths are fully exercised (matching active multi-session workloads).
+	observer, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		b.Fatalf("observer begin: %v", err)
+	}
+	b.Cleanup(func() { _ = observer.Abort() })
+
+	var nextWorker atomic.Int64
+	b.SetParallelism(par)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		workerID := nextWorker.Add(1) - 1
+		key := []byte(fmt.Sprintf("slot-%04d", workerID%int64(numSlots)))
+		seq := 0
+		for pb.Next() {
+			seq++
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				b.Fatalf("BeginTransaction: %v", err)
+			}
+			doc := []byte(fmt.Sprintf(`{"v":%d}`, seq))
+			if _, err := tx.Replace("bench_commit", key, doc); err != nil {
+				_ = tx.Abort()
+				b.Fatalf("Replace: %v", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				b.Fatalf("Commit: %v", err)
+			}
+		}
+	})
+}

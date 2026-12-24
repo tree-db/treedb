@@ -1104,8 +1104,8 @@ func TestTxnELR_NetZeroNativeWriteDoesNotBumpMVCCVersions(t *testing.T) {
 		t.Fatalf("net-zero native commit bumped txnSeq from %d to %d", seqBefore, got)
 	}
 	mgr.txnCommitMu.Lock()
-	_, hasKeyVer := mgr.txnKeyVer[txnKeyID{collection: colName, docID: "absent-temp"}]
-	colVer := mgr.txnCollectionVer[colName]
+	hasKeyVer := w6c4TxnKeyVerHas(mgr, txnKeyID{collection: colName, docID: "absent-temp"})
+	colVer := w6c4TxnCollectionVer(mgr, colName)
 	mgr.txnCommitMu.Unlock()
 	if hasKeyVer {
 		_ = txBefore.Abort()

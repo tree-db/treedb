@@ -928,50 +928,11 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			return false, false, nil
 		}
 	}
-	var totalIDBytes uint64
 	for i := 0; i < n; i++ {
-		id := docIDAt(i)
-		if len(id) == 0 {
+		if len(docIDAt(i)) == 0 {
 			return false, false, nil
 		}
-		if uint64(len(id)) > ^uint64(0)-totalIDBytes {
-			return false, false, memtable.ErrCOWCapacity
-		}
-		totalIDBytes += uint64(len(id))
 	}
-	depSize := uint64(unsafe.Sizeof(txnhistory.Dependency{}))
-	needCap := len(t.dependencies) + n
-	var depBacking uint64
-	if needCap > cap(t.dependencies) {
-		if uint64(needCap) > ^uint64(0)/depSize {
-			return false, false, memtable.ErrCOWCapacity
-		}
-		depBacking = memtable.COWAllocationCharge(uint64(needCap) * depSize)
-	}
-	idArenaCharge := memtable.COWAllocationCharge(totalIDBytes)
-	if idArenaCharge > ^uint64(0)-depBacking || depBacking+idArenaCharge > ^uint64(0)-t.charge {
-		return false, false, memtable.ErrCOWCapacity
-	}
-	if err := t.lease.Resize(t.charge + depBacking + idArenaCharge); err != nil {
-		return false, false, err
-	}
-	t.charge += depBacking + idArenaCharge
-	if needCap > cap(t.dependencies) {
-		next := make([]txnhistory.Dependency, len(t.dependencies), needCap)
-		copy(next, t.dependencies)
-		t.dependencies = next
-	}
-	var idArena []byte
-	if avail := len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed; avail >= 0 && totalIDBytes <= uint64(avail) {
-		start := t.inlinePrefetchIDsUsed
-		end := start + int(totalIDBytes)
-		idArena = t.inlinePrefetchIDs[start:end:end]
-		t.inlinePrefetchIDsUsed = end
-	} else {
-		idArena = make([]byte, totalIDBytes)
-	}
-	ns := g.namespace()
-	idOff := 0
 	var inlineOwnedIDs [32][]byte
 	var ownedIDs [][]byte
 	if n <= len(inlineOwnedIDs) {
@@ -979,21 +940,15 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 	} else {
 		ownedIDs = make([][]byte, n)
 	}
+	if err := t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, n, docIDAt, ownedIDs); err != nil {
+		return false, false, err
+	}
 	strictlySorted := true
-	for i := 0; i < n; i++ {
-		id := docIDAt(i)
-		dstID := idArena[idOff : idOff+len(id) : idOff+len(id)]
-		copy(dstID, id)
-		idOff += len(id)
-		ownedIDs[i] = dstID
-		if strictlySorted && i > 0 && bytes.Compare(ownedIDs[i-1], dstID) >= 0 {
+	for i := 1; i < n; i++ {
+		if bytes.Compare(ownedIDs[i-1], ownedIDs[i]) >= 0 {
 			strictlySorted = false
+			break
 		}
-		t.dependencies = append(t.dependencies, txnhistory.Dependency{
-			Namespace: ns,
-			Kind:      txnhistory.PointEffect,
-			Key:       dstID,
-		})
 	}
 
 	// Build a strictly sorted unique ID order up front so g.rows.rows is
@@ -1434,7 +1389,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	// never read — only row.opening != nil is checked — so preserve existence
 	// with a static sentinel instead of cloning the full document before
 	// in-place BSON patching.
-	skipOpeningClone := allowSkipOpeningClone && t.pooled && !hadPriorRowsOrMembers && len(input) > 1 &&
+	skipOpeningClone := allowSkipOpeningClone && t.pooled && t.count == 1 && !hadPriorRowsOrMembers && len(input) > 1 &&
 		len(g.probe.meta.TextIndexes) == 0 &&
 		len(g.probe.meta.VectorIndexes) == 0 &&
 		g.probe.meta.Options.ColumnSidecars == nil &&
@@ -1582,11 +1537,11 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	// Skip encoding the Command WAL payload only on private single-member pooled
 	// transactions when Command WAL is disabled. Non-pooled transactions may add
 	// additional members and run PlanCompositeMutationPayload at Commit.
-	if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.rawStaged || len(t.members) != 0 {
+	if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.count != 1 || t.rawStaged || len(t.members) != 0 {
 		if err = t.admitMemberPayload(g, docs, nil); err != nil {
 			return nil, err
 		}
-		if t.pooled && !t.rawStaged && len(t.members) == 0 {
+		if t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0 {
 			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
 			if err != nil {
 				return nil, err
@@ -1631,6 +1586,10 @@ func (t *NativeJSONTxn) touchNativeRowWithInsertProbe(g *nativeJSONTxnBinding, i
 	return t.touchNativeRowWithOptions(g, id, insert, false)
 }
 
+func (t *NativeJSONTxn) touchNativeInsertRowTracked(g *nativeJSONTxnBinding, ownedID []byte) (*nativeJSONRow, error) {
+	return t.touchNativeRowTracked(g, ownedID, true, false)
+}
+
 func (t *NativeJSONTxn) touchNativeRowWithOptions(g *nativeJSONTxnBinding, id []byte, insert, borrowInlineOpening bool) (*nativeJSONRow, error) {
 	if len(id) == 0 {
 		return nil, errors.New("collections: document id cannot be empty")
@@ -1639,6 +1598,13 @@ func (t *NativeJSONTxn) touchNativeRowWithOptions(g *nativeJSONTxnBinding, id []
 		return nil, err
 	}
 	ownedID := t.dependencies[len(t.dependencies)-1].Key
+	return t.touchNativeRowTracked(g, ownedID, insert, borrowInlineOpening)
+}
+
+func (t *NativeJSONTxn) touchNativeRowTracked(g *nativeJSONTxnBinding, ownedID []byte, insert, borrowInlineOpening bool) (*nativeJSONRow, error) {
+	if len(ownedID) == 0 {
+		return nil, errors.New("collections: document id cannot be empty")
+	}
 	if row := g.rows.find(ownedID); row != nil {
 		return row, nil
 	}
@@ -1755,13 +1721,21 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	g.resolvedFinal = nativeJSONResolvedFinalRows{}
 	g.primaryOnlyBSONSet = false
-	if err := t.admitRowControls(g, len(ids)); err != nil {
-		return err
-	}
+	var docCharge uint64
 	for i := range ids {
-		if err := t.admitRowDocument(g, ids[i], documents[i]); err != nil {
-			return err
+		idCharge := memtable.COWAllocationCharge(uint64(len(ids[i])))
+		docBytes := memtable.COWAllocationCharge(uint64(len(documents[i])))
+		if idCharge > (^uint64(0)-docBytes)/2 {
+			return memtable.ErrCOWCapacity
 		}
+		rowCharge := 2*idCharge + docBytes
+		if rowCharge > ^uint64(0)-docCharge {
+			return memtable.ErrCOWCapacity
+		}
+		docCharge += rowCharge
+	}
+	if err := t.admitRowControlsAndExtra(g, len(ids), docCharge); err != nil {
+		return err
 	}
 	planner, err := nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
 	if err != nil {
@@ -1794,17 +1768,31 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if err = rejectDuplicateDocumentIDs(items, order); err != nil {
 		return err
 	}
+	for i := range items {
+		if items[orderedItemIndex(order, i)].document == nil {
+			return backenddb.ErrNativeSemanticUnsupported
+		}
+	}
+	var inlineTrackedIDs [32][]byte
+	var trackedIDs [][]byte
+	if len(items) <= len(inlineTrackedIDs) {
+		trackedIDs = inlineTrackedIDs[:len(items)]
+	} else {
+		trackedIDs = make([][]byte, len(items))
+	}
+	if err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(items), func(i int) []byte {
+		return items[orderedItemIndex(order, i)].id
+	}, trackedIDs); err != nil {
+		return err
+	}
 	docs := make([]commitlog.CollectionDocument, len(items))
 	for i := range items {
 		item := items[orderedItemIndex(order, i)]
-		if item.document == nil {
-			return backenddb.ErrNativeSemanticUnsupported
-		}
 		state, err := t.validateDocument(g, item.document, runtimes, planner.options, len(items)-i)
 		if err != nil {
 			return err
 		}
-		row, err := t.touchNativeInsertRow(g, item.id)
+		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
 		if err != nil {
 			return err
 		}
@@ -1974,6 +1962,38 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			return nil, err
 		}
 	}
+	var inlineTrackedIDs [32][]byte
+	var trackedIDs [][]byte
+	if !prefetched && len(items) > 1 {
+		allNonEmpty := true
+		for i := range items {
+			var id []byte
+			if primaryOnlyBSONSet {
+				id = items[i].DocumentID
+			} else {
+				id = owned[i].DocumentID
+			}
+			if len(id) == 0 {
+				allNonEmpty = false
+				break
+			}
+		}
+		if allNonEmpty {
+			if len(items) <= len(inlineTrackedIDs) {
+				trackedIDs = inlineTrackedIDs[:len(items)]
+			} else {
+				trackedIDs = make([][]byte, len(items))
+			}
+			if err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(items), func(i int) []byte {
+				if primaryOnlyBSONSet {
+					return items[i].DocumentID
+				}
+				return owned[i].DocumentID
+			}, trackedIDs); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for i := range items {
 		var item UpdateBatchItem
 		if primaryOnlyBSONSet {
@@ -1987,6 +2007,11 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 				row = &g.rows.rows[i]
 			} else {
 				row = g.rows.find(item.DocumentID)
+			}
+		} else if trackedIDs != nil {
+			row, err = t.touchNativeRowTracked(g, trackedIDs[i], false, false)
+			if err != nil {
+				return nil, err
 			}
 		} else {
 			row, err = t.touchNativeRow(g, item.DocumentID)

@@ -66,7 +66,7 @@ func (db *DB) finishResourceCapture(result **rootpublication.StableResourceSet, 
 	}
 	original := *result
 	*result = nil
-	*retErr = errors.Join(*retErr, db.releaseCapturedRootResources(original))
+	*retErr = joinNonNilErrors(*retErr, db.releaseCapturedRootResources(original))
 }
 
 func (db *DB) replaceDurableRootManifestResourcesV1(base, manifest *rootpublication.StableResourceSet) (result *rootpublication.StableResourceSet, retErr error) {
@@ -82,7 +82,7 @@ func (db *DB) replaceDurableRootManifestResourcesV1(base, manifest *rootpublicat
 		}
 		base = admitted
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(base)
 		admitted, err = rootpublication.ImportStableResourceSetMetadata(metadata, manifest)
 		if err != nil {
@@ -90,7 +90,7 @@ func (db *DB) replaceDurableRootManifestResourcesV1(base, manifest *rootpublicat
 		}
 		manifest = admitted
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(manifest)
 	}
 	withoutManifest, err := rootpublication.CloneStableResourceSetExcludingKinds(base, rootpublication.ResourceOuterLeafManifest)
@@ -100,7 +100,7 @@ func (db *DB) replaceDurableRootManifestResourcesV1(base, manifest *rootpublicat
 	manifestClone, err := rootpublication.CloneStableResourceSetExcludingKinds(manifest)
 	if err != nil {
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(withoutManifest)
 		return nil, err
 	}
@@ -111,34 +111,34 @@ func (db *DB) replaceDurableRootManifestResourcesV1(base, manifest *rootpublicat
 		builder, err = rootpublication.NewStableResourceSetBuilderWithMetadata(metadata)
 		if err != nil {
 			defer func(original *rootpublication.StableResourceSet) {
-				retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(withoutManifest)
 			defer func(original *rootpublication.StableResourceSet) {
-				retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(manifestClone)
 			return nil, err
 		}
 	}
 	if err := builder.Merge(withoutManifest); err != nil {
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(withoutManifest)
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(manifestClone)
-		defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
+		defer func() { retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
 		return nil, err
 	}
 	if err := builder.Merge(manifestClone); err != nil {
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(manifestClone)
-		defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
+		defer func() { retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
 		return nil, err
 	}
 	replaced, err := builder.Freeze()
 	if err != nil {
-		defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
+		defer func() { retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
 		return nil, err
 	}
 	return replaced, nil
@@ -154,7 +154,7 @@ func (db *DB) replaceDurableRootPairManifestResourcesV1(current, older, manifest
 	}
 	replacedOlder, err := db.replaceDurableRootManifestResourcesV1(older, manifest)
 	if err != nil {
-		return nil, nil, errors.Join(err, db.releaseCapturedRootResources(replacedCurrent))
+		return nil, nil, joinNonNilErrors(err, db.releaseCapturedRootResources(replacedCurrent))
 	}
 	return replacedCurrent, replacedOlder, nil
 }
@@ -196,18 +196,18 @@ func (db *DB) prepareDurableRootManifestResourcesV1(candidate *leafGenerationMan
 	}
 	// Retain the immutable revision on failure: recovery may select a root whose
 	// exact resource closure names it after the durable-meta write begins.
-	defer func() { retErr = errors.Join(retErr, closure.ReleaseWithError()) }()
+	defer func() { retErr = joinNonNilErrors(retErr, closure.ReleaseWithError()) }()
 	manifestResources, err := closure.TakeStableResources()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	replacedCurrent, replacedOlder, err := db.replaceDurableRootPairManifestResourcesV1(current, older, manifestResources)
-	err = errors.Join(err, db.releaseCapturedRootResources(manifestResources))
+	err = joinNonNilErrors(err, db.releaseCapturedRootResources(manifestResources))
 	if err == nil {
-		err = errors.Join(db.releaseCapturedRootResources(current), db.releaseCapturedRootResources(older))
+		err = joinNonNilErrors(db.releaseCapturedRootResources(current), db.releaseCapturedRootResources(older))
 	}
 	if err != nil {
-		return nil, nil, nil, errors.Join(err, db.releaseCapturedRootResources(replacedCurrent), db.releaseCapturedRootResources(replacedOlder))
+		return nil, nil, nil, joinNonNilErrors(joinNonNilErrors(err, db.releaseCapturedRootResources(replacedCurrent)), db.releaseCapturedRootResources(replacedOlder))
 	}
 	return persisted, replacedCurrent, replacedOlder, nil
 }
@@ -880,15 +880,15 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 		references, scanErr := db.scanCandidateExternalReferencesWithCountsAndLimitsV1(recoverySnapshot, scanned, limits)
 		closeErr := recoverySnapshot.Close()
 		if scanErr != nil || closeErr != nil {
-			return nil, errors.Join(scanErr, closeErr)
+			return nil, joinNonNilErrors(scanErr, closeErr)
 		}
 		return references, nil
 	}
 	if snapshot.state == nil {
-		return nil, errors.Join(errors.New("capture candidate dependency snapshot"), snapshot.Close())
+		return nil, joinNonNilErrors(errors.New("capture candidate dependency snapshot"), snapshot.Close())
 	}
 	if snapshot.idx != idx {
-		return nil, errors.Join(errors.New("candidate dependency index changed"), snapshot.Close())
+		return nil, joinNonNilErrors(errors.New("candidate dependency index changed"), snapshot.Close())
 	}
 	// Publication registers newly produced value/outer-leaf segments before
 	// this scan, while the visible snapshot may still carry the pre-publication
@@ -896,11 +896,11 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 	// traversing a newly reachable outer leaf never consults the stale set.
 	freshSet, err := db.currentValueLogSetForPublication(limits)
 	if err != nil {
-		return nil, errors.Join(err, snapshot.Close())
+		return nil, joinNonNilErrors(err, snapshot.Close())
 	}
 	if freshSet != nil && len(freshSet.Files) == 0 {
 		if releaseErr := db.valueLogManager.Release(freshSet); releaseErr != nil {
-			return nil, errors.Join(releaseErr, snapshot.Close())
+			return nil, joinNonNilErrors(releaseErr, snapshot.Close())
 		}
 		freshSet = nil
 	}
@@ -914,13 +914,13 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 	snapshot.reader.reconfigure(freshSet, db.leafPageReadCache)
 	if oldSetPinned && oldSet != nil {
 		if err := db.valueLogManager.Release(oldSet); err != nil {
-			return nil, errors.Join(fmt.Errorf("release stale candidate dependency set: %w", err), snapshot.Close())
+			return nil, joinNonNilErrors(fmt.Errorf("release stale candidate dependency set: %w", err), snapshot.Close())
 		}
 	}
 	references, scanErr := db.scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot, scanned, limits)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
-		return nil, errors.Join(scanErr, closeErr)
+		return nil, joinNonNilErrors(scanErr, closeErr)
 	}
 	return references, nil
 }
@@ -1506,7 +1506,7 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 	}
 	if additional != nil {
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(additional)
 	}
 	metadata := db.valueLogIdentityPins.MetadataOwner()
@@ -1532,7 +1532,7 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 		}
 		base = imported
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(base)
 	}
 	if metadata != nil && additional != nil {
@@ -1542,7 +1542,7 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 		}
 		additional = imported
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(additional)
 	}
 	var builder *rootpublication.StableResourceSetBuilder
@@ -1558,7 +1558,7 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 	abandon := true
 	defer func() {
 		if abandon {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError()))
 		}
 	}()
 	merge := func(resources *rootpublication.StableResourceSet) error {
@@ -1568,10 +1568,10 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 		if metadata != nil && resources.MetadataOwner() != metadata {
 			admitted, err := rootpublication.ImportStableResourceSetMetadata(metadata, resources)
 			if err != nil {
-				return errors.Join(err, db.releaseCapturedRootResources(resources))
+				return joinNonNilErrors(err, db.releaseCapturedRootResources(resources))
 			}
 			if err := db.releaseCapturedRootResources(resources); err != nil {
-				return errors.Join(err, db.releaseCapturedRootResources(admitted))
+				return joinNonNilErrors(err, db.releaseCapturedRootResources(admitted))
 			}
 			resources = admitted
 		}
@@ -1580,14 +1580,14 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 				var err error
 				builder, err = rootpublication.NewStableResourceSetBuilderWithMetadata(metadata)
 				if err != nil {
-					return errors.Join(err, db.releaseCapturedRootResources(resources))
+					return joinNonNilErrors(err, db.releaseCapturedRootResources(resources))
 				}
 			} else {
 				builder = rootpublication.NewStableResourceSetBuilder()
 			}
 		}
 		if err := builder.Merge(resources); err != nil {
-			return errors.Join(err, db.releaseCapturedRootResources(resources))
+			return joinNonNilErrors(err, db.releaseCapturedRootResources(resources))
 		}
 		return nil
 	}
@@ -1831,7 +1831,7 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 			}
 		}
 		if validationErr != nil {
-			return nil, errors.Join(validationErr, db.releaseCapturedRootResources(resources))
+			return nil, joinNonNilErrors(validationErr, db.releaseCapturedRootResources(resources))
 		}
 	} else if timing != nil && len(mutation.Added) == 0 {
 		timing.FinalizeCandidateResourceWork.AppendOnlyFastPath++
@@ -1866,7 +1866,9 @@ func (db *DB) captureRegisteredDurableValueLogResourcesWithMetadataV1(references
 		return nil, fmt.Errorf("candidate value-log references: %d files exceed prepared limit %d", len(references), limits.MaxRegisteredValueLogFiles)
 	}
 	set := db.valueLogManager.CurrentSubsetNoRefresh(references)
-	defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(db.valueLogManager.Release(set))) }()
+	defer func() {
+		retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(db.valueLogManager.Release(set)))
+	}()
 	var fileIDScratch [8]uint32
 	fileIDs := sortedDurableResourceFileIDs(references, fileIDScratch[:])
 	localFileIDs := fileIDs[:0]
@@ -1908,7 +1910,7 @@ func (db *DB) captureRegisteredDurableValueLogResourcesWithMetadataV1(references
 	abandon := true
 	defer func() {
 		if abandon {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError()))
 		}
 	}()
 	for _, fileID := range fileIDs {
@@ -1957,7 +1959,7 @@ func (db *DB) captureRegisteredDurableValueLogResourcesWithMetadataV1(references
 		}
 		if err := builder.Add(token); err != nil {
 			defer func(original *rootpublication.StableResourceToken) {
-				retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(token)
 			return nil, err
 		}
@@ -2023,11 +2025,11 @@ func projectRebuiltOlderRootDurableResourcesV1(source *rootpublication.StableRes
 	defer func() {
 		if err := diagnostics.CloseWithError(); err != nil {
 			if output != nil {
-				err = errors.Join(err, output.ReleaseWithError())
+				err = joinNonNilErrors(err, output.ReleaseWithError())
 				output = nil
 			}
 			exact = false
-			retErr = errors.Join(retErr, err)
+			retErr = joinNonNilErrors(retErr, err)
 		}
 	}()
 	for _, entry := range diagnostics.Physical() {
@@ -2051,7 +2053,7 @@ func rebuiltOlderRootIndexAuthorityV1(source *rootpublication.StableResourceSet,
 		return false, captureErr
 	}
 	defer func() {
-		retErr = errors.Join(retErr, diagnostics.CloseWithError())
+		retErr = joinNonNilErrors(retErr, diagnostics.CloseWithError())
 		if retErr != nil {
 			valid = false
 		}
@@ -2087,10 +2089,10 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 	defer func() {
 		if err := diagnostics.CloseWithError(); err != nil {
 			if output != nil {
-				err = errors.Join(err, db.releaseCapturedRootResources(output))
+				err = joinNonNilErrors(err, db.releaseCapturedRootResources(output))
 				output = nil
 			}
-			retErr = errors.Join(retErr, err)
+			retErr = joinNonNilErrors(retErr, err)
 		}
 	}()
 	if projectCurrentPacked {
@@ -2167,10 +2169,10 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 	defer func() {
 		if err := diagnostics.CloseWithError(); err != nil {
 			if output != nil {
-				err = errors.Join(err, db.releaseCapturedRootResources(output))
+				err = joinNonNilErrors(err, db.releaseCapturedRootResources(output))
 				output = nil
 			}
-			retErr = errors.Join(retErr, err)
+			retErr = joinNonNilErrors(retErr, err)
 		}
 	}()
 	if db == nil || db.valueLogManager == nil || p == nil || meta.UserRootPageID < 2 || meta.SystemRootPageID < 2 {
@@ -2194,7 +2196,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 	references, scanErr := db.scanCandidateExternalReferencesV1(snapshot)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
-		return nil, work, errors.Join(scanErr, closeErr)
+		return nil, work, joinNonNilErrors(scanErr, closeErr)
 	}
 	work.ExactCandidateScan = true
 	work.UniqueScannedExternalSegments = uint64(len(references))
@@ -2258,7 +2260,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 	fresh, err := db.captureRegisteredDurableValueLogResourcesWithMetadataV1(references, nil, metadata)
 	if err != nil {
 		defer func(original *rootpublication.StableResourceSet) {
-			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(inherited)
 		return nil, work, err
 	}
@@ -2269,15 +2271,15 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 		builder, err = rootpublication.NewStableResourceSetBuilderWithMetadata(metadata)
 		if err != nil {
 			defer func(original *rootpublication.StableResourceSet) {
-				retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(inherited)
 			defer func(original *rootpublication.StableResourceSet) {
-				retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
+				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(fresh)
 			return nil, work, err
 		}
 	}
-	defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
+	defer func() { retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
 	closures := []struct {
 		label     string
 		resources *rootpublication.StableResourceSet
@@ -2291,7 +2293,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 			continue
 		}
 		if err := builder.Merge(resources); err != nil {
-			err = errors.Join(err, db.releaseCapturedRootResources(resources))
+			err = joinNonNilErrors(err, db.releaseCapturedRootResources(resources))
 			return nil, work, fmt.Errorf("merge %s rebuilt-index durable resources: %w", closure.label, err)
 		}
 	}
@@ -2313,7 +2315,7 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 	releaseResources := true
 	defer func() {
 		if releaseResources {
-			err = errors.Join(err, resources.ReleaseWithError())
+			err = joinNonNilErrors(err, resources.ReleaseWithError())
 		}
 	}()
 	current := db.durableRoot
@@ -2368,16 +2370,16 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 		return nil, errors.New("capture stable index snapshot")
 	}
 	if stableSnapshot.idx != idx {
-		return nil, errors.Join(errors.New("stable index generation changed during durable-root preparation"), stableSnapshot.Close())
+		return nil, joinNonNilErrors(errors.New("stable index generation changed during durable-root preparation"), stableSnapshot.Close())
 	}
 	token, err := stableSnapshot.CaptureStableIndexFileResource()
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("capture stable index resource: %w", err), stableSnapshot.Close())
+		return nil, joinNonNilErrors(fmt.Errorf("capture stable index resource: %w", err), stableSnapshot.Close())
 	}
 	releaseToken := true
 	defer func() {
 		if releaseToken {
-			err = errors.Join(err, token.ReleaseWithError())
+			err = joinNonNilErrors(err, token.ReleaseWithError())
 		}
 	}()
 	target := uint64(MetaPage0ID)
@@ -2428,7 +2430,7 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 			cause := errors.Join(err, fmt.Errorf("abort incomplete COW generation: %w", abortErr), ErrRecoveryRequired)
 			db.publicationPoisoned.Store(true)
 			if failErr := idx.allocator.FailCOWCandidateV1(prepared, cause); failErr != nil {
-				cause = errors.Join(cause, fmt.Errorf("fail incomplete COW generation: %w", failErr))
+				cause = joinNonNilErrors(cause, fmt.Errorf("fail incomplete COW generation: %w", failErr))
 			}
 			err = cause
 		}
@@ -2619,9 +2621,9 @@ func (db *DB) poisonDurableRootCandidateV1(candidate *durableRootPublishCandidat
 	db.durableRoot = current
 	db.publicationPoisoned.Store(true)
 	if wakeErr := failDurableRootAllocatorWaitersV1(candidate); wakeErr != nil {
-		err = errors.Join(err, wakeErr)
+		err = joinNonNilErrors(err, wakeErr)
 	}
-	return page.MetaPageBody{}, wrapFinalizeCommitError(errors.Join(err, ErrRecoveryRequired), false)
+	return page.MetaPageBody{}, wrapFinalizeCommitError(joinNonNilErrors(err, ErrRecoveryRequired), false)
 }
 
 type durableRootStorageTransactionV1 struct {
@@ -3014,7 +3016,7 @@ func (db *DB) executeDurableRootCandidateV1(candidate *durableRootPublishCandida
 	cleanupErr := candidate.release()
 	if err := previousResources.ReleaseWithError(); err != nil {
 		db.retainOriginalCleanupError(err)
-		cleanupErr = errors.Join(cleanupErr, err)
+		cleanupErr = joinNonNilErrors(cleanupErr, err)
 	}
 	return candidate.next, cleanupErr
 }
@@ -3045,9 +3047,9 @@ func (db *DB) executeDurableRootCandidateWithRetryV1(candidate *durableRootPubli
 	// of allowing a later allocation to wait forever.
 	db.publicationPoisoned.Store(true)
 	if wakeErr := failDurableRootAllocatorWaitersV1(candidate); wakeErr != nil {
-		lastErr = errors.Join(lastErr, wakeErr)
+		lastErr = joinNonNilErrors(lastErr, wakeErr)
 	}
-	return page.MetaPageBody{}, wrapFinalizeCommitError(errors.Join(lastErr, ErrRecoveryRequired), true)
+	return page.MetaPageBody{}, wrapFinalizeCommitError(joinNonNilErrors(lastErr, ErrRecoveryRequired), true)
 }
 
 func sameDurableRootCandidateV1(candidate *durableRootPublishCandidateV1, idx *indexGen, next page.MetaPageBody) bool {
@@ -3093,7 +3095,7 @@ func (db *DB) publishDurableRootV1(idx *indexGen, next page.MetaPageBody, retire
 	}
 	if db.rootPublication != nil {
 		return page.MetaPageBody{}, wrapFinalizeCommitError(
-			errors.Join(ErrRecoveryRequired, errDirectDurableRootPublisherDisabledV1), true,
+			joinNonNilErrors(ErrRecoveryRequired, errDirectDurableRootPublisherDisabledV1), true,
 		)
 	}
 	db.durablePublishMu.Lock()
@@ -3803,7 +3805,7 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 		return nil, fmt.Errorf("dependency value-log registration: %w", err)
 	}
 	set := db.valueLogManager.CurrentSetNoRefresh()
-	defer func() { retErr = errors.Join(retErr, db.valueLogManager.Release(set)) }()
+	defer func() { retErr = joinNonNilErrors(retErr, db.valueLogManager.Release(set)) }()
 	var builder *rootpublication.StableResourceSetBuilder
 	if metadata == nil {
 		builder = rootpublication.NewStableResourceSetBuilder()
@@ -3817,7 +3819,7 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 	abandon := true
 	defer func() {
 		if abandon {
-			retErr = errors.Join(retErr, builder.AbandonWithError())
+			retErr = joinNonNilErrors(retErr, builder.AbandonWithError())
 		}
 	}()
 	for _, entry := range entries {
@@ -3908,7 +3910,7 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 			return validateDurableDependencyContentDescriptorV1(db.dir, child, entry, physicalOnly)
 		}); err != nil {
 			defer func(original *rootpublication.StableResourceToken) {
-				retErr = errors.Join(retErr, original.ReleaseWithError())
+				retErr = joinNonNilErrors(retErr, original.ReleaseWithError())
 			}(token)
 			return nil, err
 		}
@@ -3916,19 +3918,19 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 		frontier := token.Frontier()
 		if identity.Generation != entry.Identity.Generation || !rootpublication.SamePhysicalIdentity(identity, entry.Identity) || token.Digest() != entry.Digest {
 			defer func(original *rootpublication.StableResourceToken) {
-				retErr = errors.Join(retErr, original.ReleaseWithError())
+				retErr = joinNonNilErrors(retErr, original.ReleaseWithError())
 			}(token)
 			return nil, fmt.Errorf("%w: %s file %d identity or digest differs from manifest", rootpublication.ErrResourceConflict, entry.Kind, fileID)
 		}
 		if frontier.Bytes < entry.Frontier.Bytes || frontier.MaxLSN < entry.Frontier.MaxLSN {
 			defer func(original *rootpublication.StableResourceToken) {
-				retErr = errors.Join(retErr, original.ReleaseWithError())
+				retErr = joinNonNilErrors(retErr, original.ReleaseWithError())
 			}(token)
 			return nil, fmt.Errorf("%w: %s file %d frontier is below required manifest frontier", rootpublication.ErrFrontierBeyondResource, entry.Kind, fileID)
 		}
 		if err := builder.Add(token); err != nil {
 			defer func(original *rootpublication.StableResourceToken) {
-				retErr = errors.Join(retErr, original.ReleaseWithError())
+				retErr = joinNonNilErrors(retErr, original.ReleaseWithError())
 			}(token)
 			return nil, fmt.Errorf("dependency kind=%q path=%q value-log builder Add: %w", entry.Kind, entry.DiagnosticPath, err)
 		}
@@ -4182,7 +4184,7 @@ func (db *DB) validateGenericDurableDependencyEntryWithMetadataV1(builder *rootp
 			return fmt.Errorf("dependency kind=%q path=%q recovered namespace constructor: %w", entry.Kind, entry.DiagnosticPath, err)
 		}
 		if err := registry.Observe(identity); err != nil {
-			return fmt.Errorf("dependency kind=%q path=%q observe: %w", entry.Kind, entry.DiagnosticPath, errors.Join(err, namespace.ReleaseWithError()))
+			return fmt.Errorf("dependency kind=%q path=%q observe: %w", entry.Kind, entry.DiagnosticPath, joinNonNilErrors(err, namespace.ReleaseWithError()))
 		}
 		observed := true
 		token, err := rootpublication.NewStableProducerResourceToken(rootpublication.StableResourceSpec{
@@ -4194,13 +4196,13 @@ func (db *DB) validateGenericDurableDependencyEntryWithMetadataV1(builder *rootp
 		}, policy.Classification)
 		if err != nil {
 			if observed {
-				err = errors.Join(err, registry.Unobserve(identity))
+				err = joinNonNilErrors(err, registry.Unobserve(identity))
 			}
-			return fmt.Errorf("dependency kind=%q path=%q producer constructor field=%q: %w", entry.Kind, entry.DiagnosticPath, reachability, errors.Join(err, namespace.ReleaseWithError()))
+			return fmt.Errorf("dependency kind=%q path=%q producer constructor field=%q: %w", entry.Kind, entry.DiagnosticPath, reachability, joinNonNilErrors(err, namespace.ReleaseWithError()))
 		}
 		observed = false
 		if err := builder.Add(token); err != nil {
-			return fmt.Errorf("dependency kind=%q path=%q builder Add field=%q: %w", entry.Kind, entry.DiagnosticPath, reachability, errors.Join(err, token.ReleaseWithError(), namespace.ReleaseWithError()))
+			return fmt.Errorf("dependency kind=%q path=%q builder Add field=%q: %w", entry.Kind, entry.DiagnosticPath, reachability, joinNonNilErrors(joinNonNilErrors(err, token.ReleaseWithError()), namespace.ReleaseWithError()))
 		}
 		if err := namespace.ReleaseWithError(); err != nil {
 			return err
@@ -4258,7 +4260,7 @@ func (db *DB) releaseDurableRootResourcesV1() error {
 	}
 	for _, candidate := range ambiguous {
 		if err := candidate.release(); err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
+			cleanupErr = joinNonNilErrors(cleanupErr, err)
 		}
 	}
 	if cleanupErr != nil {

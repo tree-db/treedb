@@ -280,6 +280,7 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		break
 	}
 	db.durablePublishMu.Lock()
+	db.durablePublishPrivateBuildActive.Store(true)
 	group.durablePublishLocked = true
 	db.beginBuildGroupLeafSegmentObservation()
 	group.leafSegmentObservationActive = true
@@ -510,6 +511,7 @@ func (group *RootPublicationBuildGroup) releaseDurablePublishLocked() {
 		return
 	}
 	group.durablePublishLocked = false
+	group.db.durablePublishPrivateBuildActive.Store(false)
 	group.db.durablePublishMu.Unlock()
 }
 

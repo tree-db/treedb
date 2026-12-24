@@ -215,7 +215,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		if !errors.Is(err, errRecoverableRootSetPublishContended) {
 			return attemptStats, err
 		}
-		if finalContention >= recoverableRootSetContentionAttempts {
+		if db.durablePublishPrivateBuildActive.Load() || finalContention >= recoverableRootSetContentionAttempts {
 			return ValueLogGCStats{}, ErrRecoverableRootSetStale
 		}
 		if !db.lockDurablePublishContext(ctx) {
@@ -911,7 +911,9 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 		}
 
 		if !opts.DryRun {
-			db.publishPrepareMu.Lock()
+			if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+				return stats, lockErr
+			}
 			publishPrepareLocked = true
 			if !observedOnly && db.currentCommitSeq() != scannedSeq {
 				return stats, ErrRecoverableRootSetStale

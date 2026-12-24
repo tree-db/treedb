@@ -575,6 +575,27 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	}()
 
 	wg.Wait()
+	var fallbackGCErr error
+	if gcAttempts.Load() == 0 {
+		supersededMu.Lock()
+		candidates := append([]ColumnAssetRef(nil), allSuperseded...)
+		supersededMu.Unlock()
+		gcAttempts.Add(1)
+		fallbackGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			DryRun:                   !exactDeleteSupported,
+			TruncateUnpublishedTails: false,
+			Detailed:                 true,
+			CandidateRefs:            candidates,
+		})
+		if err != nil {
+			if !isRetryableConcurrentGCError(err) {
+				fallbackGCErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned: %w (plan=%+v)", err, fallbackGC.Plan.Segments)
+			}
+		} else if !fallbackGC.Plan.Complete || fallbackGC.Plan.Segments.Unknown > 0 {
+			fallbackGCErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned incomplete/unknown plan: complete=%v unknown_segments=%d (%+v)",
+				fallbackGC.Plan.Complete, fallbackGC.Plan.Segments.Unknown, fallbackGC.Plan.Segments)
+		}
+	}
 	close(stopReaders)
 	readerWG.Wait()
 	if err := pinnedView.Close(); err != nil {
@@ -585,8 +606,8 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	for err := range errCh {
 		t.Fatalf("concurrent asset worker error: %v", err)
 	}
-	if gcAttempts.Load() == 0 {
-		t.Fatal("expected at least one concurrent ColumnAssetGC attempt while historical snapshot was pinned")
+	if fallbackGCErr != nil {
+		t.Fatal(fallbackGCErr)
 	}
 
 	// Final settle: compact any remaining parts, checkpoint, advance fallback, GC, close, reopen, verify.

@@ -869,15 +869,16 @@ func TestW5Txn_ExecuteSelectInTx_PKInForUpdateAndArenaIsolation(t *testing.T) {
 		_ = rrTx.Abort()
 
 		// Point-lookup locking SELECT consumed by OFFSET must still acquire and
-		// hold the row lock so a concurrent FOR UPDATE NOWAIT fails with 55P03.
+		// hold the row lock without evaluating fallible projections (1 / 0) so
+		// it succeeds with 0 rows while a concurrent FOR UPDATE NOWAIT fails.
 		txLock, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 		if err != nil {
 			t.Fatalf("BeginTx txLock: %v", err)
 		}
 		defer func() { _ = txLock.Rollback() }()
-		rows, err := txLock.QueryContext(ctx, `SELECT id FROM select_slab_t WHERE id = 1 OFFSET 1 FOR UPDATE`)
+		rows, err := txLock.QueryContext(ctx, `SELECT 1 / 0 FROM select_slab_t WHERE id = 1 OFFSET 1 FOR UPDATE`)
 		if err != nil {
-			t.Fatalf("txLock point OFFSET 1 FOR UPDATE: %v", err)
+			t.Fatalf("txLock point OFFSET 1 FOR UPDATE (fallible projection): %v", err)
 		}
 		if rows.Next() {
 			_ = rows.Close()

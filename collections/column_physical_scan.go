@@ -583,6 +583,13 @@ func (c *Collection) scanColumnPhysicalRowsInSnapshotView(
 		assetCfg := columnPhysicalAssetConfigForHeader(cfg, view.FullConfig, raw)
 		assetProj := projection
 		if len(assetCfg.Columns) != len(assetProj.outputByColumn) {
+			if len(req.ProjectedColumns) > 0 && len(assetCfg.Columns) < len(projection.outputByColumn) {
+				for i := len(assetCfg.Columns); i < len(projection.outputByColumn); i++ {
+					if projection.outputByColumn[i] >= 0 {
+						return diag, fmt.Errorf("%w: pre-evolution row asset missing projected column %q", ErrColumnQueryPlanUnsupported, cfg.Columns[i].Name)
+					}
+				}
+			}
 			assetProj = projection
 			assetProj.outputByColumn = make([]int, len(assetCfg.Columns))
 			for i := range assetProj.outputByColumn {

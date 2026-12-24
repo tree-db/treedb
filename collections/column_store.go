@@ -2111,6 +2111,16 @@ func reconcileColumnSidecarsColumns(existing []ColumnStoreColumn, requested []Co
 			return nil, 0, fmt.Errorf("%w: column %q path %q already declared by column %q",
 				ErrColumnSidecarSchemaConflict, req.Name, req.Path, existingName)
 		}
+		if existingName, nameAsPath := byPath[req.Name]; nameAsPath && existingName != req.Name {
+			return nil, 0, fmt.Errorf("%w: column %q name collides with existing column %q path %q",
+				ErrColumnSidecarSchemaConflict, req.Name, existingName, req.Name)
+		}
+		if req.Path != "" {
+			if _, pathAsName := byName[req.Path]; pathAsName && req.Path != req.Name {
+				return nil, 0, fmt.Errorf("%w: column %q path %q collides with existing column %q name",
+					ErrColumnSidecarSchemaConflict, req.Name, req.Path, req.Path)
+			}
+		}
 		merged = append(merged, req)
 		byName[req.Name] = reqCanon
 		if req.Path != "" {

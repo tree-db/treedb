@@ -1202,7 +1202,15 @@ func (c *Collection) scanColumnPhysicalQueryDirectInSnapshotViewWithReadCache(
 		// rawScratch may alias readCache.scratch; the direct reducer consumes raw synchronously and does not retain it.
 		rawScratch = raw
 		diag.PhysicalBytesScanned += int64(len(raw))
-		summary, err := reduceColumnPhysicalAssetDirect(raw, ref, view.CollectionName, &cfg, assetRef.Reason, exec)
+		assetCfg := columnPhysicalAssetConfigForHeader(cfg, view.FullConfig, raw)
+		if len(assetCfg.Columns) < len(cfg.Columns) {
+			if (exec.groupColumnIdx >= 0 && exec.groupColumnIdx >= len(assetCfg.Columns)) ||
+				(exec.valueColumnIdx >= 0 && exec.valueColumnIdx >= len(assetCfg.Columns)) ||
+				(exec.distinctColumnIdx >= 0 && exec.distinctColumnIdx >= len(assetCfg.Columns)) {
+				return diag, fmt.Errorf("%w: pre-evolution row asset missing required direct query column", ErrColumnQueryPlanUnsupported)
+			}
+		}
+		summary, err := reduceColumnPhysicalAssetDirect(raw, ref, view.CollectionName, &assetCfg, assetRef.Reason, exec)
 		if err != nil {
 			if errors.Is(err, errColumnPhysicalAssetManifestOperationMismatch) {
 				return diag, errColumnPhysicalQueryNeedsVisibility

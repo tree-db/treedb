@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1572,19 +1573,6 @@ func BenchmarkScanProjectedColumns_CoveredParts(b *testing.B) {
 }
 
 func TestReconcileColumnSidecars_Float32PrecisionAndOverflow(t *testing.T) {
-	// Unit-level verification of fallback decoder float32 rounding and overflow checks.
-	if got, err := projectedFallbackDecodeFloat(ColumnStoreValueFloat32, ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 16777217}, "f32"); err != nil || got != float64(float32(16777217)) {
-		t.Fatalf("float32(16777217) = (%v, %v), want (%v, nil)", got, err, float64(float32(16777217)))
-	}
-	if got, err := projectedFallbackDecodeFloat(ColumnStoreValueDouble, ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 16777217}, "dbl"); err != nil || got != 16777217 {
-		t.Fatalf("double(16777217) = (%v, %v), want (16777217, nil)", got, err)
-	}
-	for _, bad := range []float64{1e40, -1e40, math.Inf(1), math.NaN()} {
-		if _, err := projectedFallbackDecodeFloat(ColumnStoreValueFloat32, ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: bad}, "f32"); !errors.Is(err, ErrColumnDeclaredValueUnsupported) {
-			t.Fatalf("float32(%v) err=%v, want ErrColumnDeclaredValueUnsupported", bad, err)
-		}
-	}
-
 	dir := t.TempDir()
 	d := evolveSidecarOpenDB(t, dir)
 	t.Cleanup(func() { _ = d.Close() })
@@ -1613,7 +1601,7 @@ func TestReconcileColumnSidecars_Float32PrecisionAndOverflow(t *testing.T) {
 		[][]byte{[]byte("d1"), []byte("d2")},
 		[][]byte{
 			[]byte(`{"row_id":1,"score":16777217,"exact_dbl":16777217,"too_big":1e40}`),
-			[]byte(`{"row_id":2,"score":3.25,"exact_dbl":3.25,"too_big":1.0}`),
+			[]byte(`{"row_id":2,"score":1.0000000596046448,"exact_dbl":3.25,"too_big":1.0}`),
 		},
 	); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
@@ -1657,9 +1645,21 @@ func TestReconcileColumnSidecars_Float32PrecisionAndOverflow(t *testing.T) {
 	}
 
 	wantF32 := float64(float32(16777217)) // 16777216
+	parsedMid, err := strconv.ParseFloat("1.0000000596046448", 32)
+	if err != nil {
+		t.Fatalf("ParseFloat midpoint: %v", err)
+	}
+	wantMidF32 := float32(parsedMid)
+	if math.Float32bits(wantMidF32) == math.Float32bits(1.0) {
+		t.Fatalf("expected midpoint 1.0000000596046448 to single-round above 1.0")
+	}
+
 	preScores, preDbls := readScores(t, "before_compaction")
 	if math.Float64bits(preScores[1]) != math.Float64bits(wantF32) {
 		t.Fatalf("before_compaction: float32(16777217)=%v want %v", preScores[1], wantF32)
+	}
+	if math.Float32bits(float32(preScores[2])) != math.Float32bits(wantMidF32) {
+		t.Fatalf("before_compaction: float32 midpoint bits=%#x want %#x (double-rounded?)", math.Float32bits(float32(preScores[2])), math.Float32bits(wantMidF32))
 	}
 	if preDbls[1] != 16777217 {
 		t.Fatalf("before_compaction: double(16777217)=%v want 16777217", preDbls[1])
@@ -1680,29 +1680,6 @@ func TestReconcileColumnSidecars_Float32PrecisionAndOverflow(t *testing.T) {
 }
 
 func TestReconcileColumnSidecars_IntegerWidthAndSignedness(t *testing.T) {
-	// Unit-level verification of fallback decoder integer width and signedness checks.
-	for _, tc := range []struct {
-		name    string
-		vt      ColumnStoreValueType
-		sc      ProjectedScalar
-		wantErr error
-	}{
-		{name: "uint8_overflow", vt: ColumnStoreValueUint8, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 256}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "uint8_negative", vt: ColumnStoreValueUint8, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: -1}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "uint16_overflow", vt: ColumnStoreValueUint16, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 65536}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "uint32_negative", vt: ColumnStoreValueUint32, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: -5}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "int8_overflow", vt: ColumnStoreValueInt8, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 128}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "int8_underflow", vt: ColumnStoreValueInt8, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: -129}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "int16_overflow", vt: ColumnStoreValueInt16, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 32768}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "int32_overflow", vt: ColumnStoreValueInt32, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: math.MaxInt32 + 1}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "uint64_negative", vt: ColumnStoreValueUint64, sc: ProjectedScalar{Kind: ProjectedScalarInt64, Int64: -1}, wantErr: ErrColumnDeclaredValueUnsupported},
-		{name: "uint64_above_max_int64", vt: ColumnStoreValueUint64, sc: ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: math.MaxInt64 + 1}, wantErr: ErrColumnQueryPlanUnsupported},
-	} {
-		if _, err := projectedFallbackDecodeInt(tc.vt, tc.sc, tc.name); !errors.Is(err, tc.wantErr) {
-			t.Fatalf("%s: err=%v, want %v", tc.name, err, tc.wantErr)
-		}
-	}
-
 	dir := t.TempDir()
 	d := evolveSidecarOpenDB(t, dir)
 	t.Cleanup(func() { _ = d.Close() })
@@ -2303,5 +2280,263 @@ func TestReconcileColumnSidecars_ReadAtPreFilterDoesNotCorruptPayload(t *testing
 		if got[int64(i)] != want {
 			t.Fatalf("row %d corrupted under ReadAt PreFilter: got=%+v want=%+v", i, got[int64(i)], want)
 		}
+	}
+}
+
+func TestReconcileColumnSidecars_MixedRowAndTypedDirectRowAssetQuery(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_mixed_row_typed",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_mixed_row_typed")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Pre-evolution part (4 rows).
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("m1"), []byte("m2"), []byte("m3"), []byte("m4")},
+		[][]byte{
+			[]byte(`{"row_id":1,"tag":"alpha","new_tag":"x","op_name":"chat"}`),
+			[]byte(`{"row_id":2,"tag":"beta","new_tag":"y","op_name":"chat"}`),
+			[]byte(`{"row_id":3,"tag":"alpha","new_tag":"x","op_name":"embed"}`),
+			[]byte(`{"row_id":4,"tag":"beta","new_tag":"z","op_name":"embed"}`),
+		},
+	); err != nil {
+		t.Fatalf("pre InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("pre Flush: %v", err)
+	}
+
+	// Evolve schema appending both a typed-column field and a new row-asset field.
+	added, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "new_tag", Path: "new_tag", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+	})
+	if err != nil || added != 2 {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v), want (2, nil)", added, err)
+	}
+
+	// Post-evolution part (2 rows).
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("m5"), []byte("m6")},
+		[][]byte{
+			[]byte(`{"row_id":5,"tag":"alpha","new_tag":"x","op_name":"chat"}`),
+			[]byte(`{"row_id":6,"tag":"gamma","new_tag":"y","op_name":"embed"}`),
+		},
+	); err != nil {
+		t.Fatalf("post InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("post Flush: %v", err)
+	}
+
+	assertTagCounts := func(phase string) {
+		res, err := col.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupCount,
+			GroupColumn: "tag",
+		})
+		if err != nil {
+			t.Fatalf("%s: RunColumnPhysicalQuery(tag): %v", phase, err)
+		}
+		got := make(map[string]int, len(res.Groups))
+		for _, g := range res.Groups {
+			got[g.Key] = g.Count
+		}
+		if got["alpha"] != 3 || got["beta"] != 2 || got["gamma"] != 1 {
+			t.Fatalf("%s: GroupCount(tag) = %+v, want alpha=3 beta=2 gamma=1", phase, got)
+		}
+	}
+
+	// Before compaction: unchanged row-owned column works across pre+post parts;
+	// missing evolved row-owned column fails closed with ErrColumnQueryPlanUnsupported.
+	assertTagCounts("before_compaction")
+	if _, err := col.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "new_tag",
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("before_compaction: RunColumnPhysicalQuery(new_tag) err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+
+	// After compaction: both unchanged and evolved row-owned columns succeed.
+	if _, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{MergeInsertOnlyParts: true}); err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	assertTagCounts("after_compaction")
+	newTagRes, err := col.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "new_tag",
+	})
+	if err != nil {
+		t.Fatalf("after_compaction: RunColumnPhysicalQuery(new_tag): %v", err)
+	}
+	gotNew := make(map[string]int, len(newTagRes.Groups))
+	for _, g := range newTagRes.Groups {
+		gotNew[g.Key] = g.Count
+	}
+	if gotNew["x"] != 3 || gotNew["y"] != 2 || gotNew["z"] != 1 {
+		t.Fatalf("after_compaction: GroupCount(new_tag) = %+v, want x=3 y=2 z=1", gotNew)
+	}
+}
+
+func TestReconcileColumnSidecars_CrossNamePathShadowingRejected(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_cross_shadow",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "alias_col", Path: "real_path", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_cross_shadow")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Exact idempotent redeclaration of aliased column succeeds with added=0.
+	if added, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "alias_col", Path: "real_path", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); err != nil || added != 0 {
+		t.Fatalf("idempotent redeclare = (%d, %v), want (0, nil)", added, err)
+	}
+
+	// 1. New column Name collides with existing column Path.
+	if _, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "real_path", Path: "other_path", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("Name==existing.Path err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
+
+	// 2. New column Path collides with existing column Name.
+	if _, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "other_name", Path: "alias_col", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("Path==existing.Name err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
+
+	// 3. Cross-collision within the same request batch.
+	if _, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "first_name", Path: "shared_ident", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "shared_ident", Path: "second_path", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("intra-batch cross-collision err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
+	if got := col.StorageLayoutSummary().ColumnCount; got != 2 {
+		t.Fatalf("ColumnCount=%d want 2 after rejected collisions", got)
+	}
+}
+
+func TestReconcileColumnSidecars_DuplicateJSONKeysParity(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_dup_json_keys",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_dup_json_keys")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Retained JSON with BOTH duplicate root leaf keys and duplicate parent objects.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("dup-1"), []byte("dup-2")},
+		[][]byte{
+			[]byte(`{"row_id":1,"dup_leaf":1,"dup_leaf":2,"meta":{"k":"old"},"meta":{"k":"new"}}`),
+			[]byte(`{"row_id":2,"dup_leaf":10,"dup_leaf":20,"meta":{"k":"first","k":"second"}}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	added, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "dup_leaf", Path: "dup_leaf", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "meta_k", Path: "meta.k", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	})
+	if err != nil || added != 2 {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v), want (2, nil)", added, err)
+	}
+
+	type dupRow struct {
+		leaf int64
+		k    string
+	}
+	scanDup := func(phase string) map[int64]dupRow {
+		out := make(map[int64]dupRow, 2)
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "dup_leaf", "meta_k"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				rid := batch.Columns[0].Int64s[r]
+				k, ok, _ := evolveSidecarDecodeStringCell(&batch.Columns[2], r)
+				if !ok {
+					return fmt.Errorf("%s: row %d missing meta.k", phase, rid)
+				}
+				out[rid] = dupRow{leaf: batch.Columns[1].Int64s[r], k: k}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s: ScanProjectedColumnsParallel: %v", phase, err)
+		}
+		return out
+	}
+
+	pre := scanDup("before_compaction")
+	want1 := dupRow{leaf: 2, k: "new"}
+	want2 := dupRow{leaf: 20, k: "second"}
+	if pre[1] != want1 || pre[2] != want2 {
+		t.Fatalf("before_compaction: got r1=%+v r2=%+v, want r1=%+v r2=%+v", pre[1], pre[2], want1, want2)
+	}
+
+	if _, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{MergeInsertOnlyParts: true}); err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	post := scanDup("after_compaction")
+	if post[1] != pre[1] || post[2] != pre[2] {
+		t.Fatalf("after_compaction mismatch: pre=%+v post=%+v", pre, post)
 	}
 }

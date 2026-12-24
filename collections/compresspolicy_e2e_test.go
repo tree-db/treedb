@@ -890,3 +890,36 @@ func TestFloat32VectorAutoSelectsByteSplitAndKeepsIndexedRaw(t *testing.T) {
 		t.Fatal("expected at least one typed_column_part")
 	}
 }
+
+func TestTypedColumnAdapterAllowsFSSTDictionaries(t *testing.T) {
+	if typedColumnAdapterAllowsFSSTDictionaries(typedColumnAdapterOptions{
+		AutoCodec:        true,
+		AutoCodecOptions: typedcolumn.AutoCodecOptions{Tier: compresspolicy.TierGen0ColumnL0, Goal: compresspolicy.GoalBalanced, HasGoal: true},
+	}) {
+		t.Fatal("expected L0 ingest to skip FSST dictionary training")
+	}
+	if typedColumnAdapterAllowsFSSTDictionaries(typedColumnAdapterOptions{
+		AutoCodec:        true,
+		AutoCodecOptions: typedcolumn.AutoCodecOptions{Goal: compresspolicy.GoalWriteSpeed, HasGoal: true},
+	}) {
+		t.Fatal("expected GoalWriteSpeed to skip FSST dictionary training")
+	}
+	if typedColumnAdapterAllowsFSSTDictionaries(typedColumnAdapterOptions{
+		AutoCodec:        true,
+		AutoCodecOptions: typedcolumn.AutoCodecOptions{BalanceProfile: compresspolicy.BalanceFastestPreferSpeed},
+	}) {
+		t.Fatal("expected BalanceFastestPreferSpeed to skip FSST dictionary training")
+	}
+	if !typedColumnAdapterAllowsFSSTDictionaries(typedColumnAdapterOptions{
+		AutoCodec:        true,
+		AutoCodecOptions: typedcolumn.AutoCodecOptions{Tier: compresspolicy.TierGen1ColumnL1, Goal: compresspolicy.GoalBalanced, HasGoal: true},
+	}) {
+		t.Fatal("expected L1 balanced compaction to allow FSST dictionary training")
+	}
+	if !typedColumnAdapterAllowsFSSTDictionaries(typedColumnAdapterOptions{
+		AutoCodec:        true,
+		AutoCodecOptions: typedcolumn.AutoCodecOptions{BalanceProfile: compresspolicy.BalanceBestCompressionBoundedSlow},
+	}) {
+		t.Fatal("expected BalanceBestCompressionBoundedSlow to allow FSST dictionary training")
+	}
+}

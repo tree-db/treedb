@@ -135,6 +135,27 @@ func resolveTypedColumnAutoCodecIntent(cfg ColumnStoreConfig) (compresspolicy.In
 	return intent, err
 }
 
+func typedColumnAdapterAllowsFSSTDictionaries(opts typedColumnAdapterOptions) bool {
+	if opts.DefaultCompressionSet && opts.DefaultCompression == typedcolumn.CompressionNone && !opts.AutoCodec {
+		return false
+	}
+	// Avoid expensive multi-generation FSST dictionary training on fast L0
+	// ingest or write-speed-focused tiers; L1 compaction and balanced/dense
+	// tiers remain eligible.
+	ao := opts.AutoCodecOptions
+	if opts.SectionAutoCodec && ao.Tier == 0 && opts.SectionAutoCodecOptions.Tier != 0 {
+		ao = opts.SectionAutoCodecOptions
+	}
+	if ao.Tier == compresspolicy.TierGen0ColumnL0 ||
+		ao.Goal == compresspolicy.GoalWriteSpeed ||
+		ao.Goal == compresspolicy.GoalOff ||
+		ao.BalanceProfile == compresspolicy.BalanceFastestPreferSpeed ||
+		ao.BalanceProfile == compresspolicy.BalanceOff {
+		return false
+	}
+	return true
+}
+
 func resolveTypedColumnAutoCodecOptions(cfg ColumnStoreConfig) (typedcolumn.AutoCodecOptions, error) {
 	intent, err := resolveTypedColumnAutoCodecIntent(cfg)
 	if err != nil {

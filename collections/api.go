@@ -739,19 +739,125 @@ func prepareStagedTemplateV1ForLocalPatch(document []byte, fallback templateV1Re
 }
 
 type materializerNativeTemplateResolver struct {
-	read      *NativeJSONRead
-	reclaimFn func() bool
+	read              *NativeJSONRead
+	reclaimFn         func() bool
+	skipOptionalCache bool
+}
+
+func (r *materializerNativeTemplateResolver) lookupTemplateV1NoCache(id uint64) (*templateV1Template, error) {
+	nr := r.read
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	if nr.templateCache != nil {
+		if tpl, ok := nr.templateCache[id]; ok {
+			return tpl, nil
+		}
+	}
+	lease, err := nr.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	return nr.templateResolver(admit).lookupTemplateV1(id)
 }
 
 func (r *materializerNativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	if r == nil || r.read == nil {
 		return nil, errTemplateV1MissingResolver
 	}
+	if r.skipOptionalCache {
+		return r.lookupTemplateV1NoCache(id)
+	}
 	tpl, err := r.read.lookupTemplateV1(id)
 	if err != nil && errors.Is(err, memtable.ErrCOWCapacity) && r.reclaimFn != nil && r.reclaimFn() {
-		return r.read.lookupTemplateV1(id)
+		return r.lookupTemplateV1NoCache(id)
 	}
 	return tpl, err
+}
+
+type nativeNoCacheJSONTemplateResolver struct {
+	base  templateV1Resolver
+	admit func(uint64) error
+}
+
+func (r *nativeNoCacheJSONTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	tpl, err := r.base.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	var nameBytes uint64
+	for _, field := range tpl.fields {
+		nameBytes += uint64(len(field)) + 1
+	}
+	amount, err := nativeTemplateMaterializationCharge(nameBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.admit(amount); err != nil {
+		return nil, err
+	}
+	return tpl, nil
+}
+
+func (r *nativeNoCacheJSONTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	return r.base.lookupTemplateV1ByHash(hash)
+}
+
+func (r *nativeNoCacheJSONTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	return r.base.nextTemplateV1ID()
+}
+
+func materializeNativeTemplateV1JSONNoCache(nr *NativeJSONRead, dst, document []byte) ([]byte, error) {
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	lease, err := nr.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
+	if err != nil {
+		return nil, err
+	}
+	if err := admit(amount); err != nil {
+		return nil, err
+	}
+	if dst == nil {
+		dst = make([]byte, 0, len(document)*2+32)
+	}
+	wrapped := &nativeNoCacheJSONTemplateResolver{
+		base:  nr.templateResolver(admit),
+		admit: admit,
+	}
+	return appendTemplateV1StoredDocumentJSON(dst, document, wrapped)
 }
 
 func (r *materializerNativeTemplateResolver) lookupTemplateV1ByHashOnce(hash [32]byte) (*templateV1Template, error) {
@@ -1189,7 +1295,7 @@ func (r *recordingTemplateV1Resolver) nextTemplateV1ID() (uint64, error) {
 	return r.base.nextTemplateV1ID()
 }
 
-func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(storedDoc []byte, resolver templateV1Resolver, allowIDCache bool) ([]byte, error) {
+func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(storedDoc []byte, resolver templateV1Resolver, allowIDCache bool, skipOptionalCache bool) ([]byte, error) {
 	if resolver == nil {
 		return nil, errTemplateV1MissingResolver
 	}
@@ -1205,8 +1311,9 @@ func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(stored
 	if err != nil {
 		return nil, err
 	}
+	cacheAllowed := allowIDCache && !skipOptionalCache
 	if flat {
-		rec, err := m.lookupOrBuildTemplateRecord(objRef.templateID, tpl, allowIDCache)
+		rec, err := m.lookupOrBuildTemplateRecord(objRef.templateID, tpl, cacheAllowed)
 		if err != nil {
 			return nil, err
 		}
@@ -1215,25 +1322,30 @@ func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(stored
 
 	m.recResolver.base = resolver
 	m.recResolver.mat = m
-	m.recResolver.allowIDCache = allowIDCache
+	m.recResolver.allowIDCache = cacheAllowed
 	m.recResolver.seen = nil
 	m.recResolver.records = m.recResolver.records[:0]
-	hashDst := m.hashDocBuf[:0]
-	if byteSlicesAlias(hashDst, storedDoc) {
-		hashDst = nil
+	var hashDst []byte
+	if !skipOptionalCache {
+		hashDst = m.hashDocBuf[:0]
+		if byteSlicesAlias(hashDst, storedDoc) {
+			hashDst = nil
+		}
 	}
 	hashDoc, err := convertStoredTemplateV1ToHashDocument(hashDst, storedDoc, &m.recResolver)
 	var out []byte
 	if err == nil {
 		out = wrapTemplateV1IngestEnvelopeInto(nil, m.recResolver.records, hashDoc)
 	}
-	if err == nil && cap(hashDoc) <= templateV1PatchScratchMaxRetainBytes {
+	if skipOptionalCache {
+		m.hashDocBuf = nil
+	} else if err == nil && cap(hashDoc) <= templateV1PatchScratchMaxRetainBytes {
 		m.hashDocBuf = hashDoc[:0]
 	} else if cap(hashDoc) > templateV1PatchScratchMaxRetainBytes {
 		m.hashDocBuf = nil
 	}
 	clear(m.recResolver.records)
-	if cap(m.recResolver.records) > 32 {
+	if skipOptionalCache || cap(m.recResolver.records) > 32 {
 		m.recResolver.records = nil
 	} else {
 		m.recResolver.records = m.recResolver.records[:0]
@@ -1329,20 +1441,22 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 }
 
 func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentRetryLocked(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
-	out, changed, err := m.patchTemplateV1DocumentLocked(document, patches)
+	out, changed, err := m.patchTemplateV1DocumentLocked(document, patches, false)
 	if err != nil && errors.Is(err, memtable.ErrCOWCapacity) && m.releaseRetainedMemoryLocked() {
-		return m.patchTemplateV1DocumentLocked(document, patches)
+		return m.patchTemplateV1DocumentLocked(document, patches, true)
 	}
 	return out, changed, err
 }
 
-func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
+func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document []byte, patches []TemplateV1FieldPatch, skipOptionalCache bool) ([]byte, bool, error) {
+	m.nativeResolver.skipOptionalCache = skipOptionalCache
 	resolver := m.activeTemplateV1ResolverLocked()
-	allowIDCache := true
+	allowIDCache := !skipOptionalCache
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
 		preparedDoc, nextResolver, err := prepareStagedTemplateV1ForLocalPatch(document, resolver, materializerLocalTemplateIDBaseInput)
 		if err != nil {
+			m.nativeResolver.skipOptionalCache = false
 			return nil, false, err
 		}
 		storedDoc = preparedDoc
@@ -1351,6 +1465,12 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 	}
 	var patched []byte
 	defer func() {
+		m.nativeResolver.skipOptionalCache = false
+		if skipOptionalCache {
+			m.dropRetainedScratchLocked()
+			m.syncRetainedScratchBudgetLocked()
+			return
+		}
 		m.releasePatchScratch()
 		if len(patched) > 0 && !byteSlicesAlias(patched, storedDoc) {
 			if cap(patched) <= templateV1PatchScratchMaxRetainBytes {
@@ -1364,7 +1484,7 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 		m.syncRetainedScratchBudgetLocked()
 	}()
 	patchDst := m.patchDocBuf[:0]
-	if byteSlicesAlias(patchDst, storedDoc) {
+	if skipOptionalCache || byteSlicesAlias(patchDst, storedDoc) {
 		patchDst = nil
 	}
 	var (
@@ -1387,7 +1507,7 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 		patchedResolver = nextResolver
 		patchedAllowIDCache = false
 	}
-	out, err := m.storedTemplateV1ToIngestEnvelope(patchedStored, patchedResolver, patchedAllowIDCache)
+	out, err := m.storedTemplateV1ToIngestEnvelope(patchedStored, patchedResolver, patchedAllowIDCache, skipOptionalCache)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1424,16 +1544,18 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(
 }
 
 func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeRetryLocked(document []byte) ([]byte, error) {
-	out, err := m.storedDocumentTemplateV1IngestEnvelopeLocked(document)
+	out, err := m.storedDocumentTemplateV1IngestEnvelopeLocked(document, false)
 	if err != nil && errors.Is(err, memtable.ErrCOWCapacity) && m.releaseRetainedMemoryLocked() {
-		return m.storedDocumentTemplateV1IngestEnvelopeLocked(document)
+		return m.storedDocumentTemplateV1IngestEnvelopeLocked(document, true)
 	}
 	return out, err
 }
 
-func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeLocked(document []byte) ([]byte, error) {
+func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeLocked(document []byte, skipOptionalCache bool) ([]byte, error) {
+	m.nativeResolver.skipOptionalCache = skipOptionalCache
+	defer func() { m.nativeResolver.skipOptionalCache = false }()
 	resolver := m.activeTemplateV1ResolverLocked()
-	allowIDCache := true
+	allowIDCache := !skipOptionalCache
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
 		preparedDoc, nextResolver, err := prepareStagedTemplateV1ForLocalPatch(document, resolver, materializerLocalTemplateIDBaseInput)
@@ -1444,7 +1566,7 @@ func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeL
 		resolver = nextResolver
 		allowIDCache = false
 	}
-	return m.storedTemplateV1ToIngestEnvelope(storedDoc, resolver, allowIDCache)
+	return m.storedTemplateV1ToIngestEnvelope(storedDoc, resolver, allowIDCache, skipOptionalCache)
 }
 
 // StoredDocumentJSON materializes one stored collection document as JSON bytes.
@@ -1482,7 +1604,7 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 				nrRetry := m.nativeRead
 				m.mu.Unlock()
 				if released && nrRetry != nil {
-					return nrRetry.templateJSON(document)
+					return materializeNativeTemplateV1JSONNoCache(nrRetry, nil, document)
 				}
 			}
 			return out, err
@@ -1576,7 +1698,7 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 				nrRetry := m.nativeRead
 				m.mu.Unlock()
 				if released && nrRetry != nil {
-					return nrRetry.templateJSONAppend(dst[:dstMark], document)
+					return materializeNativeTemplateV1JSONNoCache(nrRetry, dst[:dstMark], document)
 				}
 			}
 			return out, err

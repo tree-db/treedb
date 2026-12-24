@@ -870,7 +870,11 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			if !ok {
 				continue
 			}
-			for _, v := range extractStoredDistinctValues(format, doc, field, mat, &jsonScratch) {
+			vals, err := extractStoredDistinctValues(format, doc, field, mat, &jsonScratch)
+			if err != nil {
+				return DistinctResult{}, err
+			}
+			for _, v := range vals {
 				if addDistinct(v) {
 					return res, nil
 				}
@@ -910,7 +914,11 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if !ok {
 			return true, nil
 		}
-		for _, v := range extractStoredDistinctValues(format, rec.Document, field, mat, &jsonScratch) {
+		vals, err := extractStoredDistinctValues(format, rec.Document, field, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		for _, v := range vals {
 			if addDistinct(v) {
 				return false, nil
 			}
@@ -1322,51 +1330,67 @@ func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringI
 	}
 }
 
-func extractStoredDistinctValues(format DocumentFormat, current []byte, field string, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) []FieldValue {
+func extractStoredDistinctValues(format DocumentFormat, current []byte, field string, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) ([]FieldValue, error) {
 	switch format {
 	case DocumentFormatBSON:
-		return extractBSONDistinctValues(current, field)
+		return extractBSONDistinctValues(current, field), nil
 	case DocumentFormatTemplateV1:
 		if mat == nil {
-			return nil
+			return nil, nil
 		}
-		if vals, ok := extractTemplateV1DistinctValues(current, field, mat.activeTemplateV1Resolver()); ok {
-			return vals
+		vals, ok, err := extractTemplateV1DistinctValues(current, field, mat.activeTemplateV1Resolver())
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return vals, nil
 		}
 		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
 		if err != nil {
-			return nil
+			if errors.Is(err, memtable.ErrCOWCapacity) {
+				return nil, err
+			}
+			return nil, nil
 		}
 		*jsonScratch = raw
-		return extractJSONDistinctValues(raw, field)
+		return extractJSONDistinctValues(raw, field), nil
 	default:
-		return extractJSONDistinctValues(current, field)
+		return extractJSONDistinctValues(current, field), nil
 	}
 }
 
-func extractTemplateV1DistinctValues(raw []byte, field string, resolver templateV1Resolver) ([]FieldValue, bool) {
+func extractTemplateV1DistinctValues(raw []byte, field string, resolver templateV1Resolver) ([]FieldValue, bool, error) {
 	root, err := parseTemplateV1StoredDocument(raw)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	segs := strings.Split(field, ".")
 	if len(segs) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	rawVal, found, err := templateV1ObjectFieldValue(root, segs[0], resolver)
-	if err != nil || !found || len(rawVal) == 0 {
-		return nil, false
+	if err != nil {
+		if errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if !found || len(rawVal) == 0 {
+		return nil, false, nil
 	}
 	pos := 0
 	cur, err := decodeTemplateV1Value(rawVal, &pos, resolver)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	for _, seg := range segs[1:] {
 		if obj, ok := cur.(map[string]any); ok {
 			next, exists := obj[seg]
 			if !exists {
-				return nil, false
+				return nil, false, nil
 			}
 			cur = next
 			continue
@@ -1374,19 +1398,19 @@ func extractTemplateV1DistinctValues(raw []byte, field string, resolver template
 		if arr, ok := cur.([]any); ok && len(seg) >= 3 && seg[0] == '[' && seg[len(seg)-1] == ']' {
 			idx, err := strconv.Atoi(seg[1 : len(seg)-1])
 			if err != nil || idx < 0 || idx >= len(arr) {
-				return nil, false
+				return nil, false, nil
 			}
 			cur = arr[idx]
 			continue
 		}
-		return nil, false
+		return nil, false, nil
 	}
 	if b, ok := cur.([]byte); ok {
-		return []FieldValue{FieldBinary(bytes.Clone(b))}, true
+		return []FieldValue{FieldBinary(bytes.Clone(b))}, true, nil
 	}
 	arr, ok := cur.([]any)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	hasBytes := false
 	for _, el := range arr {
@@ -1396,7 +1420,7 @@ func extractTemplateV1DistinctValues(raw []byte, field string, resolver template
 		}
 	}
 	if !hasBytes {
-		return nil, false
+		return nil, false, nil
 	}
 	out := make([]FieldValue, 0, len(arr))
 	for _, el := range arr {
@@ -1406,17 +1430,17 @@ func extractTemplateV1DistinctValues(raw []byte, field string, resolver template
 		}
 		encoded, err := json.Marshal(el)
 		if err != nil {
-			return nil, false
+			return nil, false, nil
 		}
 		val, dt, _, err := jsonparser.Get(encoded)
 		if err != nil {
-			return nil, false
+			return nil, false, nil
 		}
 		if fv, ok := jsonRawToFieldValue(val, dt); ok {
 			out = append(out, fv)
 		}
 	}
-	return out, true
+	return out, true, nil
 }
 
 func extractBSONDistinctValues(raw []byte, field string) []FieldValue {

@@ -290,9 +290,10 @@ type leafRefRewriteCtx struct {
 	sourceLeafProfileByFile map[uint32]leafPackEncodingProfile
 	defaultLeafProfile      leafPackEncodingProfile
 
-	readRefreshRetried bool
-	leafReadWindow     valuelog.ReadAheadWindow
-	leafReadWindowInit bool
+	readRefreshRetried       bool
+	snapshotBackedLeafReader bool
+	leafReadWindow           valuelog.ReadAheadWindow
+	leafReadWindowInit       bool
 }
 
 type leafPackFrameRange struct {
@@ -1086,17 +1087,21 @@ func (c *leafRefRewriteCtx) ensureLeafReadWindowInit() {
 	if c.leafReadWindowInit {
 		return
 	}
-	switch r := c.leafReader.(type) {
-	case snapshotLogs:
+	if c.snapshotBackedLeafReader {
 		c.leafReadWindow.EnableSnapshotFrameReuse()
-	case valueReader:
-		if _, ok := r.vlogs.(snapshotLogs); ok {
+	} else {
+		switch r := c.leafReader.(type) {
+		case snapshotLogs:
 			c.leafReadWindow.EnableSnapshotFrameReuse()
-		}
-	case *valueReader:
-		if r != nil {
+		case valueReader:
 			if _, ok := r.vlogs.(snapshotLogs); ok {
 				c.leafReadWindow.EnableSnapshotFrameReuse()
+			}
+		case *valueReader:
+			if r != nil {
+				if _, ok := r.vlogs.(snapshotLogs); ok {
+					c.leafReadWindow.EnableSnapshotFrameReuse()
+				}
 			}
 		}
 	}
@@ -3289,23 +3294,24 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	copyStarted := time.Now()
 	leafCtx := &leafRefRewriteCtx{
-		ctx:                  ctx,
-		db:                   db,
-		pager:                stagingPager,
-		leafReader:           &snap.reader,
-		alloc:                tracker,
-		writer:               writer,
-		ridAlloc:             ridAlloc,
-		sourceIDs:            sourceIDs,
-		sourceChunks:         sourceChunks,
-		sourceChunkBytes:     normalizeValueLogRewriteChunkBytes(sourceChunkBytes),
-		singleSourceID:       singleSourceID,
-		hasSingleID:          hasSingleSourceID,
-		sourceGenerationIDs:  sourceGenerationIDs,
-		useSubtreeStatsPrune: len(sourceGenerationIDs) > 0,
-		absorbableGenByFile:  absorbableGenByFile,
-		maxCopiedBytes:       maxCopiedBytes,
-		leafFrameK:           leafFrameK,
+		ctx:                      ctx,
+		db:                       db,
+		pager:                    stagingPager,
+		leafReader:               &snap.reader,
+		snapshotBackedLeafReader: true,
+		alloc:                    tracker,
+		writer:                   writer,
+		ridAlloc:                 ridAlloc,
+		sourceIDs:                sourceIDs,
+		sourceChunks:             sourceChunks,
+		sourceChunkBytes:         normalizeValueLogRewriteChunkBytes(sourceChunkBytes),
+		singleSourceID:           singleSourceID,
+		hasSingleID:              hasSingleSourceID,
+		sourceGenerationIDs:      sourceGenerationIDs,
+		useSubtreeStatsPrune:     len(sourceGenerationIDs) > 0,
+		absorbableGenByFile:      absorbableGenByFile,
+		maxCopiedBytes:           maxCopiedBytes,
+		leafFrameK:               leafFrameK,
 	}
 	if runStats != nil {
 		if len(runStats.sourceLeafProfileByFile) > 0 {
@@ -3436,6 +3442,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		rewriteErr error,
 	) {
 		leafCtx.leafReader = &targetSnap.reader
+		leafCtx.snapshotBackedLeafReader = true
 		leafCtx.leafReadWindow.Reset()
 		leafCtx.leafReadWindowInit = false
 		if toer, ok := leafCtx.leafReader.(unsafeToReader); ok {

@@ -12,6 +12,7 @@ type countingBatchLeafReader struct {
 	batchWindowCalls int
 	batchCalls       int
 	singleCalls      int
+	lastWindow       *valuelog.ReadAheadWindow
 	pages            map[page.ValuePtr][]byte
 }
 
@@ -33,8 +34,9 @@ func (r *countingBatchLeafReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, ds
 	return dst, nil
 }
 
-func (r *countingBatchLeafReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, _ *valuelog.ReadAheadWindow) ([][]byte, error) {
+func (r *countingBatchLeafReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error) {
 	r.batchWindowCalls++
+	r.lastWindow = win
 	for i, ptr := range ptrs {
 		dst[i] = append(dst[i][:0], r.pages[ptr]...)
 	}
@@ -67,8 +69,9 @@ func TestReadLeafPagesBatch_UsesSourceBatchReaderWhenPrivateReaderNonNil(t *test
 	}
 
 	ctx := &leafRefRewriteCtx{
-		leafReader:        reader,
-		privateLeafReader: privateReader,
+		leafReader:               reader,
+		privateLeafReader:        privateReader,
+		snapshotBackedLeafReader: true,
 	}
 	got, err := ctx.readLeafPagesBatch(ptrs)
 	if err != nil {
@@ -79,6 +82,9 @@ func TestReadLeafPagesBatch_UsesSourceBatchReaderWhenPrivateReaderNonNil(t *test
 	}
 	if reader.batchWindowCalls != 1 {
 		t.Fatalf("batchWindowCalls=%d want 1 (dead else-if regression)", reader.batchWindowCalls)
+	}
+	if reader.lastWindow == nil {
+		t.Fatal("expected non-nil ReadAheadWindow passed to ReadUnsafeAppendBatchWithWindow")
 	}
 	if reader.singleCalls != 0 {
 		t.Fatalf("singleCalls=%d want 0 (expected batched grouped-frame read)", reader.singleCalls)

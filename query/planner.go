@@ -868,16 +868,16 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 	if err != nil || !layout.Enabled {
 		return false
 	}
-	colTypeByField := make(map[string]collections.ColumnStoreValueType, len(layout.Fields))
+	colByField := make(map[string]collections.TypedStorageField, len(layout.Fields))
 	for _, f := range layout.Fields {
 		if f.Owner != collections.TypedStorageOwnerColumnPart {
 			continue
 		}
 		if f.Path != "" {
-			colTypeByField[f.Path] = f.ValueType
+			colByField[f.Path] = f
 		}
 		if f.Name != "" {
-			colTypeByField[f.Name] = f.ValueType
+			colByField[f.Name] = f
 		}
 	}
 
@@ -897,10 +897,14 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 		}
 	}
 
-	hasBoundPred := func(field string, vt collections.ColumnStoreValueType, bound collections.IndexRangeBound, isUpper bool) bool {
+	isDictStringCol := func(col collections.TypedStorageField) bool {
+		return col.ValueType == collections.ColumnStoreValueString && col.Dictionary
+	}
+
+	hasBoundPred := func(field string, col collections.TypedStorageField, bound collections.IndexRangeBound, isUpper bool) bool {
 		switch v := bound.Value.(type) {
 		case string:
-			if vt != collections.ColumnStoreValueString {
+			if !isDictStringCol(col) {
 				return false
 			}
 			wantKind := colPredDictGt
@@ -919,7 +923,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 				}
 			}
 		case int64:
-			if !isIntColType(vt) {
+			if !isIntColType(col.ValueType) {
 				return false
 			}
 			wantKind := colPredIntGt
@@ -942,7 +946,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 	}
 
 	hasMatchingFastPred := func(field string, op collections.IndexedPredicateOp, wantVal any, wantVals []any, lower, upper collections.IndexRangeBound) bool {
-		vt, ok := colTypeByField[field]
+		col, ok := colByField[field]
 		if !ok {
 			return false
 		}
@@ -950,7 +954,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 		case collections.IndexedPredicateEq:
 			switch v := wantVal.(type) {
 			case string:
-				if vt != collections.ColumnStoreValueString {
+				if !isDictStringCol(col) {
 					return false
 				}
 				for _, fp := range pushed {
@@ -959,7 +963,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 					}
 				}
 			case int64:
-				if !isIntColType(vt) {
+				if !isIntColType(col.ValueType) {
 					return false
 				}
 				for _, fp := range pushed {
@@ -975,7 +979,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 			}
 			switch wantVals[0].(type) {
 			case string:
-				if vt != collections.ColumnStoreValueString {
+				if !isDictStringCol(col) {
 					return false
 				}
 				for _, fp := range pushed {
@@ -1006,7 +1010,7 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 					}
 				}
 			case int64:
-				if !isIntColType(vt) {
+				if !isIntColType(col.ValueType) {
 					return false
 				}
 				for _, fp := range pushed {
@@ -1042,10 +1046,10 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 			if lower.Unbounded && upper.Unbounded {
 				return false
 			}
-			if !lower.Unbounded && !hasBoundPred(field, vt, lower, false) {
+			if !lower.Unbounded && !hasBoundPred(field, col, lower, false) {
 				return false
 			}
-			if !upper.Unbounded && !hasBoundPred(field, vt, upper, true) {
+			if !upper.Unbounded && !hasBoundPred(field, col, upper, true) {
 				return false
 			}
 			return true

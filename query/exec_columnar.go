@@ -1598,16 +1598,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if len(nonEmpty) == 0 {
 		stats.MemoryBytesUsed = totalMem.Load()
 		if len(cp.groupKeys) == 0 {
-			emptyRow := make([]Value, len(cp.groupAggs))
-			for i, a := range cp.groupAggs {
-				if a.op == AggCountStar || a.op == AggCount || a.op == AggCountDistinct {
-					emptyRow[i] = Int64Value(0)
-				} else {
-					emptyRow[i] = NullValue()
-				}
+			emptyTbl := arenaGroupTable{
+				keyCount:          0,
+				aggSpecs:          cp.groupAggs,
+				semantics:         cp.opts.NullSemantics,
+				exactIntSumString: cp.opts.ExactIntSumString,
 			}
 			stats.GroupsCreated = 1
-			return cp.finalizeGroupedTuples(ctx, [][]Value{emptyRow}, stats)
+			return cp.finalizeGroupedTuples(ctx, emptyTbl.Finalize(), stats)
 		}
 		return nil, nil
 	}

@@ -474,6 +474,72 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "execColumnarFallback GROUP BY", fbRows, wantExplicit.Rows)
 
+	// 8h. Empty-input global aggregate parity under Mongo NullSemantics (SUM -> 0, PUSH -> []
+	// matching RouteIndexedRowScan / arenaGroupTable.Finalize).
+	planEmptyMongo, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t_nonexistent"))),
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "cnt", Op: AggCountStar},
+				{Name: "sum_amt", Op: AggSum, Expr: Field("amount")},
+				{Name: "cats", Op: AggPush, Expr: Field("category")},
+			},
+		},
+	}, QueryOptions{NullSemantics: NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("Compile(empty Mongo global agg): %v", err)
+	}
+	if got := planEmptyMongo.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("empty Mongo global agg route=%s, want %s", got, RouteColumnarScan)
+	}
+	resEmptyMongo, err := planEmptyMongo.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(empty Mongo global agg): %v", err)
+	}
+	var fbEmptyStats ExecutionStats
+	wantEmptyMongo, err := planEmptyMongo.execColumnarFallback(context.Background(), &fbEmptyStats)
+	if err != nil {
+		t.Fatalf("execColumnarFallback(empty Mongo global agg): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "empty Mongo global agg", resEmptyMongo.Rows, wantEmptyMongo)
+	if len(resEmptyMongo.Rows) != 1 || resEmptyMongo.Rows[0].Values[1].Kind != KindInt64 || resEmptyMongo.Rows[0].Values[1].I64 != 0 || resEmptyMongo.Rows[0].Values[2].Kind != KindArray || len(resEmptyMongo.Rows[0].Values[2].Elems) != 0 {
+		t.Fatalf("empty Mongo global agg got=%+v, want [0 0 []]", resEmptyMongo.Rows)
+	}
+
+	// 8i. Indexed dictionary:false string column -> MUST preserve RouteIndexedRowScan.
+	metaNoDictJSON := `{
+		"name": "w2_gb_nodict_str",
+		"indexes": [
+			{"name": "idx_tag", "field": "tag", "value_type": "string"}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tag", "path": "tag", "value_type": "string", "owner": "typed_column_part", "dictionary": false},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	noDictDocs := [][]byte{
+		[]byte(`{"tag":"alpha","category":"books","amount":10}`),
+		[]byte(`{"tag":"beta","category":"games","amount":20}`),
+	}
+	colNoDict, mgrNoDict := w2GroupByRoutingOpenCollection(t, metaNoDictJSON, noDictDocs)
+	planNoDict, err := Compile(colNoDict, mgrNoDict, QueryPlan{
+		CollectionName: "w2_gb_nodict_str",
+		Filter:         Eq(Field("tag"), Lit(StringValue("alpha"))),
+		GroupBy:        baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(non-dict string): %v", err)
+	}
+	if got := planNoDict.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("indexed dictionary:false string GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
 	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	refCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})

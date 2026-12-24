@@ -1593,6 +1593,111 @@ func TestEncodeRowSchemaValuesForTx_FinalSlabCapAndExactOversizedCopy(t *testing
 	}
 }
 
+func TestEncodeRowSchemaValuesForTx_ChunkLookaheadBoundedRows(t *testing.T) {
+	jsonSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "j", Type: collections.RowColJSON},
+		},
+	}
+
+	// 1. Direct lookahead cap when raw-JSON budget is exhausted: must inspect
+	// at most rowSchemaChunkLookaheadMaxRows (256) rows even when thousands of
+	// rows remain with tiny (~10B) per-row estimates.
+	str200K := []byte(`"` + strings.Repeat("a", 200<<10) + `"`)
+	const bigN = 5000
+	many200K := make([][]collections.RowValue, bigN)
+	row200K := []collections.RowValue{collections.RowJSON(str200K)}
+	for i := range many200K {
+		many200K[i] = row200K
+	}
+	est200K := computeRowSchemaBatchSlabEstimate(jsonSchema, many200K[:1], 6, true)
+	zeroBudget := 0
+	for _, forDoc := range []bool{false, true} {
+		_, inspected := nextChunkCapForRowsCounted(jsonSchema.Columns, many200K, 0, est200K, forDoc, &zeroBudget, 0)
+		if inspected != rowSchemaChunkLookaheadMaxRows {
+			t.Fatalf("budget-exhausted lookahead (forDoc=%v) inspected=%d want %d", forDoc, inspected, rowSchemaChunkLookaheadMaxRows)
+		}
+	}
+
+	// 2. Direct lookahead cap on guaranteed-oversized skipped rows: skipped
+	// rows MUST count toward rowSchemaChunkLookaheadMaxRows so lookahead cannot
+	// scan past thousands of oversized rows on every slab rollover.
+	strSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "s", Type: collections.RowColString},
+		},
+	}
+	oversized300K := []collections.RowValue{collections.RowString(strings.Repeat("b", 300<<10))}
+	manyOversized := make([][]collections.RowValue, bigN)
+	for i := range manyOversized {
+		manyOversized[i] = oversized300K
+	}
+	estOversized := computeRowSchemaBatchSlabEstimate(strSchema, manyOversized[:1], 6, true)
+	for _, forDoc := range []bool{false, true} {
+		_, inspected := nextChunkCapForRowsCounted(strSchema.Columns, manyOversized, 0, estOversized, forDoc, nil, 0)
+		if inspected != rowSchemaChunkLookaheadMaxRows {
+			t.Fatalf("oversized-skip lookahead (forDoc=%v) inspected=%d want %d", forDoc, inspected, rowSchemaChunkLookaheadMaxRows)
+		}
+	}
+
+	// 3. End-to-end multi-rollover bounds count across budget exhaustion:
+	// 100 rows of 200 KiB quoted JSON strings (5 rows/slab -> ~20 rollovers,
+	// exhausting the 256 KiB raw-JSON prealloc budget after 64 cells) followed
+	// by 3,000 tiny JSON rows. Without the 256-row lookahead cap, each post-
+	// budget rollover would rescan all ~3,000 remaining rows (>21,000 extra
+	// bounds computations per output stream).
+	const (
+		nBigRollover = 100
+		nSmallTail   = 3000
+		totalRows    = nBigRollover + nSmallTail
+	)
+	mixed := make([][]collections.RowValue, totalRows)
+	smallRow := []collections.RowValue{collections.RowJSON([]byte("1"))}
+	for i := 0; i < nBigRollover; i++ {
+		mixed[i] = row200K
+	}
+	for i := nBigRollover; i < totalRows; i++ {
+		mixed[i] = smallRow
+	}
+
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		var boundsCount int
+		docs, rawJSONs, err := encodeRowSchemaValuesFastWithBoundsCount(jsonSchema, mixed, format, &boundsCount)
+		if err != nil {
+			t.Fatalf("encodeRowSchemaValuesFastWithBoundsCount(%s): %v", format, err)
+		}
+		jsonOut := docs
+		totalSlabs := 0
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			docChunks, maxDocChunk := countContiguousSlabChunks(docs)
+			if docChunks < 15 || maxDocChunk > rowSchemaMaxSlabChunkBytes {
+				t.Fatalf("(%s) unexpected doc chunking: chunks=%d maxChunk=%d", format, docChunks, maxDocChunk)
+			}
+			totalSlabs += docChunks
+		}
+		jsonChunks, maxJSONChunk := countContiguousSlabChunks(jsonOut)
+		if jsonChunks < 15 || maxJSONChunk > rowSchemaMaxSlabChunkBytes {
+			t.Fatalf("(%s) unexpected JSON chunking: chunks=%d maxChunk=%d", format, jsonChunks, maxJSONChunk)
+		}
+		totalSlabs += jsonChunks
+
+		// Strict upper bound: 1 main-loop bounds computation per row + at most
+		// rowSchemaChunkLookaheadMaxRows per opened shared slab chunk.
+		maxAllowedBounds := totalRows + totalSlabs*rowSchemaChunkLookaheadMaxRows
+		if boundsCount > maxAllowedBounds {
+			t.Fatalf("(%s) boundsCount=%d exceeded bounded lookahead limit=%d (rows=%d slabs=%d cap=%d)",
+				format, boundsCount, maxAllowedBounds, totalRows, totalSlabs, rowSchemaChunkLookaheadMaxRows)
+		}
+		if got := string(jsonOut[totalRows-1]); got != `{"j":1}` {
+			t.Fatalf("(%s) last row JSON got=%q want %q", format, got, `{"j":1}`)
+		}
+		if cap(jsonOut[0]) != len(jsonOut[0]) || cap(docs[0]) != len(docs[0]) {
+			t.Fatalf("(%s) missing 3-index slice on row 0", format)
+		}
+	}
+}
+
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
 	schema := &collections.RowSchema{
 		Columns: []collections.RowColumnDef{

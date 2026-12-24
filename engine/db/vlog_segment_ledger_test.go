@@ -2393,3 +2393,169 @@ func TestCompactStorageAudit_LedgerFastPathOnDriftedStalePolicyAndGroupedRetire(
 		t.Fatalf("warm vs cold rewrite plan mismatch: warm=%+v cold=%+v", warmStats.ValueLogRewritePlan, coldStats.ValueLogRewritePlan)
 	}
 }
+
+func TestValueLogSegmentLedger_GroupedFrameMapShrinkAndLockCaptureCap(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	l := newValueLogSegmentLedger()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	l.seedAndCatchUpWithDetails(
+		basis,
+		valueLogSegmentLedgerSeed{
+			totals:                 map[uint32]valueLogSegmentTotals{},
+			liveBytesValid:         true,
+			groupedFrames:          map[uint32]map[uint64]valueLogGroupedFrameLive{},
+			groupedFramesValid:     true,
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil,
+		&indexGen{id: inc.indexID}, 1, 10, 20,
+	)
+
+	// 1) Churn across 12 segments: each grows to 200 grouped frames, then
+	// retires 199 leaving 1 survivor. Each sparse map must shrink so aggregate
+	// retained capacity tracks the survivors (~12), not 12*200=2400.
+	const (
+		numSegs       = 12
+		framesPerSeg  = 200
+		frameRecLen   = uint32(128)
+		frameByteSize = int64(frameRecLen) + 4
+	)
+	commitSeq := uint64(1)
+	rootID := uint64(10)
+	for s := uint32(1); s <= numSegs; s++ {
+		fid, err := valuelog.EncodeFileID(0, s)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", s, err)
+		}
+		addDelta := newValueLogRefDelta()
+		for i := 0; i < framesPerSeg; i++ {
+			ptr := page.ValuePtr{
+				FileID: fid,
+				Offset: uint64(16 + i*256),
+				Length: page.ValuePtrMarkGrouped(frameRecLen, 0),
+			}
+			addDelta.addPtr(ptr, 1)
+		}
+		commitSeq++
+		l.mu.Lock()
+		l.applyDeltaLocked(inc.indexID, rootID, 20, rootID+1, 20, commitSeq, addDelta)
+		l.mu.Unlock()
+		rootID++
+		releaseValueLogRefDelta(addDelta)
+
+		retDelta := newValueLogRefDelta()
+		for i := 1; i < framesPerSeg; i++ {
+			ptr := page.ValuePtr{
+				FileID: fid,
+				Offset: uint64(16 + i*256),
+				Length: page.ValuePtrMarkGrouped(frameRecLen, 0),
+			}
+			retDelta.addPtr(ptr, -1)
+		}
+		commitSeq++
+		l.mu.Lock()
+		l.applyDeltaLocked(inc.indexID, rootID, 20, rootID+1, 20, commitSeq, retDelta)
+		l.mu.Unlock()
+		rootID++
+		releaseValueLogRefDelta(retDelta)
+	}
+
+	l.mu.RLock()
+	if !l.valid || !l.liveBytesValid || !l.groupedFramesValid {
+		l.mu.RUnlock()
+		t.Fatalf("expected valid grouped ledger after churn: valid=%v live=%v gf=%v", l.valid, l.liveBytesValid, l.groupedFramesValid)
+	}
+	if l.groupedFramesTotal != numSegs || l.groupedFramesRetainedCap != numSegs {
+		l.mu.RUnlock()
+		t.Fatalf("expected shrunk groupedFramesTotal=%d retainedCap=%d, got total=%d retainedCap=%d",
+			numSegs, numSegs, l.groupedFramesTotal, l.groupedFramesRetainedCap)
+	}
+	for s := uint32(1); s <= numSegs; s++ {
+		fid, _ := valuelog.EncodeFileID(0, s)
+		if got := l.totals[fid].liveBytes; got != frameByteSize {
+			l.mu.RUnlock()
+			t.Fatalf("seg %d liveBytes=%d want %d", s, got, frameByteSize)
+		}
+		if peak := l.groupedFramesPeak[fid]; peak != 1 {
+			l.mu.RUnlock()
+			t.Fatalf("seg %d peak=%d want 1 after shrink", s, peak)
+		}
+	}
+	l.mu.RUnlock()
+
+	// 2) Verify resolveMultiChunkLiveBytes caches resolved grouped segments in
+	// chunkCache and defers segments exceeding MaxGroupedLockCapture to remaining.
+	bigFID, err := valuelog.EncodeFileID(0, 99)
+	if err != nil {
+		t.Fatalf("EncodeFileID(99): %v", err)
+	}
+	bigFrames := make(map[uint64]valueLogGroupedFrameLive, valueLogSegmentLedgerMaxGroupedLockCapture+5)
+	for i := 0; i < valueLogSegmentLedgerMaxGroupedLockCapture+5; i++ {
+		bigFrames[uint64(16+i*64)] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+	}
+	smallFID, _ := valuelog.EncodeFileID(0, 1)
+	tmpPath := filepath.Join(t.TempDir(), "value-l0-test.log")
+	fObj, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := fObj.Truncate(1 << 20); err != nil {
+		_ = fObj.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	t.Cleanup(func() { _ = fObj.Close() })
+	smallFile := &valuelog.File{ID: smallFID, Path: tmpPath, File: fObj}
+	bigFile := &valuelog.File{ID: bigFID, Path: tmpPath, File: fObj}
+
+	l.mu.Lock()
+	l.totals[bigFID] = valueLogSegmentTotals{
+		liveRefs:       uint64(len(bigFrames)),
+		liveBytes:      int64(len(bigFrames)) * 36,
+		liveRecords:    int64(len(bigFrames)),
+		segmentVersion: l.bumpSegmentVersionLocked(),
+		hasGrouped:     true,
+	}
+	l.groupedFrames[bigFID] = bigFrames
+	l.groupedFramesPeak[bigFID] = len(bigFrames)
+	l.groupedFramesTotal += len(bigFrames)
+	l.groupedFramesRetainedCap += len(bigFrames)
+	epoch := l.seedEpoch
+	vers := map[uint32]uint64{
+		smallFID: l.totals[smallFID].segmentVersion,
+		bigFID:   l.totals[bigFID].segmentVersion,
+	}
+	l.mu.Unlock()
+
+	out := make(map[valueLogChunkKey]int64)
+	rem, ok := l.resolveMultiChunkLiveBytes(
+		epoch,
+		vers,
+		map[uint32]struct{}{smallFID: {}, bigFID: {}},
+		map[uint32]*valuelog.File{smallFID: smallFile, bigFID: bigFile},
+		4096,
+		out,
+	)
+	if !ok {
+		t.Fatal("expected resolveMultiChunkLiveBytes ok=true")
+	}
+	if _, smallRem := rem[smallFID]; smallRem {
+		t.Fatalf("expected smallFID resolved without remaining, rem=%v", rem)
+	}
+	if _, bigRem := rem[bigFID]; !bigRem {
+		t.Fatalf("expected oversized bigFID (> %d frames) deferred to remaining, rem=%v", valueLogSegmentLedgerMaxGroupedLockCapture, rem)
+	}
+	if got := out[valueLogChunkKey{fileID: smallFID, chunkOffset: 0}]; got != frameByteSize {
+		t.Fatalf("smallFID chunk 0 live=%d want %d", got, frameByteSize)
+	}
+	l.mu.RLock()
+	_, smallCached := l.chunkCache[smallFID]
+	l.mu.RUnlock()
+	if !smallCached {
+		t.Fatal("expected resolved smallFID grouped summary cached in chunkCache for subsequent O(1) hits")
+	}
+}

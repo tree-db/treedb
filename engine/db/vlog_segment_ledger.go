@@ -43,9 +43,13 @@ const (
 	valueLogSegmentLedgerMaxDiskBytes = 64 << 10
 
 	// Per-process memory bounds: strictly O(active_segments) for totals/staged,
-	// plus hard caps on tracked live grouped frames and cached chunk summaries.
+	// plus hard caps on tracked live grouped frames (and retained Go map
+	// high-water capacity), per-lock capture work, and cached chunk summaries.
 	valueLogSegmentLedgerMaxStagedTotal           = 2048
 	valueLogSegmentLedgerMaxGroupedFrames         = 1_000_000
+	valueLogSegmentLedgerMaxGroupedRetainedCap    = 2 * valueLogSegmentLedgerMaxGroupedFrames
+	valueLogSegmentLedgerGroupedShrinkMinPeak     = 64
+	valueLogSegmentLedgerMaxGroupedLockCapture    = 8192
 	valueLogSegmentLedgerMaxChunkCacheFiles       = 4096
 	valueLogSegmentLedgerMaxChunkCacheBytes       = 4 << 20
 	valueLogSegmentLedgerMaxChunkCacheEntryBytes  = 256 << 10
@@ -493,7 +497,9 @@ type valueLogSegmentLedger struct {
 	totals                     map[uint32]valueLogSegmentTotals
 	groupedFramesValid         bool
 	groupedFrames              map[uint32]map[uint64]valueLogGroupedFrameLive
+	groupedFramesPeak          map[uint32]int
 	groupedFramesTotal         int
+	groupedFramesRetainedCap   int
 	chunkCache                 map[uint32]valueLogChunkCacheEntry
 	chunkCacheBytes            int64
 	nonOrdinaryRefsTracked     bool
@@ -539,7 +545,9 @@ func (l *valueLogSegmentLedger) deleteChunkCacheEntryLocked(fileID uint32) {
 func (l *valueLogSegmentLedger) clearGroupedFramesLocked() {
 	l.groupedFramesValid = false
 	l.groupedFrames = nil
+	l.groupedFramesPeak = nil
 	l.groupedFramesTotal = 0
+	l.groupedFramesRetainedCap = 0
 }
 
 func (l *valueLogSegmentLedger) deleteGroupedFramesLocked(fileID uint32) {
@@ -553,6 +561,57 @@ func (l *valueLogSegmentLedger) deleteGroupedFramesLocked(fileID uint32) {
 		}
 		delete(l.groupedFrames, fileID)
 	}
+	if peak, ok := l.groupedFramesPeak[fileID]; ok {
+		l.groupedFramesRetainedCap -= peak
+		if l.groupedFramesRetainedCap < 0 {
+			l.groupedFramesRetainedCap = 0
+		}
+		delete(l.groupedFramesPeak, fileID)
+	}
+}
+
+func (l *valueLogSegmentLedger) setGroupedFramesFromSeedLocked(valid bool, frames map[uint32]map[uint64]valueLogGroupedFrameLive, total int) {
+	if !valid {
+		l.clearGroupedFramesLocked()
+		return
+	}
+	l.groupedFramesValid = true
+	l.groupedFrames = frames
+	l.groupedFramesTotal = total
+	if len(frames) == 0 {
+		l.groupedFramesPeak = nil
+		l.groupedFramesRetainedCap = 0
+		return
+	}
+	peaks := make(map[uint32]int, len(frames))
+	retained := 0
+	for fid, seg := range frames {
+		peaks[fid] = len(seg)
+		retained += len(seg)
+	}
+	l.groupedFramesPeak = peaks
+	l.groupedFramesRetainedCap = retained
+}
+
+func (l *valueLogSegmentLedger) maybeShrinkGroupedFrameMapLocked(fileID uint32, seg map[uint64]valueLogGroupedFrameLive) {
+	if len(seg) == 0 {
+		l.deleteGroupedFramesLocked(fileID)
+		return
+	}
+	peak := l.groupedFramesPeak[fileID]
+	if peak < valueLogSegmentLedgerGroupedShrinkMinPeak || len(seg)*4 > peak {
+		return
+	}
+	rebuilt := make(map[uint64]valueLogGroupedFrameLive, len(seg))
+	for off, fr := range seg {
+		rebuilt[off] = fr
+	}
+	l.groupedFrames[fileID] = rebuilt
+	l.groupedFramesRetainedCap -= peak - len(rebuilt)
+	if l.groupedFramesRetainedCap < len(rebuilt) {
+		l.groupedFramesRetainedCap = len(rebuilt)
+	}
+	l.groupedFramesPeak[fileID] = len(rebuilt)
 }
 
 func (l *valueLogSegmentLedger) invalidateGroupedAndLiveBytesLocked() {
@@ -1154,7 +1213,9 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 	prevTotals := l.totals
 	prevGroupedFramesValid := l.groupedFramesValid
 	prevGroupedFrames := l.groupedFrames
+	prevGroupedFramesPeak := l.groupedFramesPeak
 	prevGroupedFramesTotal := l.groupedFramesTotal
+	prevGroupedFramesRetainedCap := l.groupedFramesRetainedCap
 	prevChunkCache := l.chunkCache
 	prevChunkCacheBytes := l.chunkCacheBytes
 	prevNonOrdinaryTracked := l.nonOrdinaryRefsTracked
@@ -1173,7 +1234,9 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 		l.totals = prevTotals
 		l.groupedFramesValid = prevGroupedFramesValid
 		l.groupedFrames = prevGroupedFrames
+		l.groupedFramesPeak = prevGroupedFramesPeak
 		l.groupedFramesTotal = prevGroupedFramesTotal
+		l.groupedFramesRetainedCap = prevGroupedFramesRetainedCap
 		l.chunkCache = prevChunkCache
 		l.chunkCacheBytes = prevChunkCacheBytes
 		l.nonOrdinaryRefsTracked = prevNonOrdinaryTracked
@@ -1286,9 +1349,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 	l.minTrackedHistoryCommitSeq = nextMinTracked
 	l.assignFreshSegmentVersionsLocked(clean)
 	l.totals = clean
-	l.groupedFramesValid = cleanGroupedValid
-	l.groupedFrames = cleanGrouped
-	l.groupedFramesTotal = cleanGroupedTotal
+	l.setGroupedFramesFromSeedLocked(cleanGroupedValid, cleanGrouped, cleanGroupedTotal)
 	l.clearChunkCacheLocked()
 	l.nonOrdinaryRefsTracked = cleanNonOrdTracked
 	l.nonOrdinaryRefs = cleanNonOrd
@@ -1482,18 +1543,19 @@ func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegm
 }
 
 // resolveMultiChunkLiveBytes resolves exact per-chunk live bytes for as many
-// target multi-chunk files as possible without reading leaf_vlog:
-//  1. Pure-grouped segments when groupedFramesValid is true (exact per-frame
-//     offsets and lengths already reside in l.groupedFrames[fileID]), and
-//  2. Unchanged sealed segments present in l.chunkCache matching the exact
-//     (seedEpoch, segmentVersion, fileSize, chunkBytes, filePtr) tuple.
-//
-// Matching (seedEpoch, expectedSegmentVersions[fileID]) with a strictly
-// monotonic ledger-wide segmentVersion allows sealed segments untouched by
-// concurrent commits on active segments to resolve cleanly at the snapshot's
-// exact state while never reusing versions across delete-and-republish or
-// zero-net within-segment pointer replacements. Any target whose segment
-// changed or cannot be resolved in memory is returned in remaining.
+// target multi-chunk files as possible without reading leaf_vlog while keeping
+// ledger read-lock hold times strictly bounded so foreground commits are never
+// blocked:
+//  1. Unchanged sealed segments already in l.chunkCache are captured as
+//     immutable slice references in O(len(targets)) under RLock and aggregated
+//     into out after releasing the lock.
+//  2. Uncached pure-grouped segments with <= valueLogSegmentLedgerMaxGroupedLockCapture
+//     frames are copied one segment at a time under brief per-segment RLocks,
+//     aggregated into out off the lock, and stored in l.chunkCache so subsequent
+//     plans resolve them via Path 1 in O(1).
+//  3. Any segment whose version changed, is ungrouped/uncached, or exceeds the
+//     per-lock capture cap is returned in remaining for the existing snapshot
+//     scan (which then populates l.chunkCache for subsequent O(1) hits).
 func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 	seedEpoch uint64,
 	expectedSegmentVersions map[uint32]uint64,
@@ -1506,9 +1568,24 @@ func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 		return nil, true
 	}
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+
+	type cachedSummary struct {
+		fileID uint32
+		chunks []int64
+	}
+	var cachedHits []cachedSummary
+	var groupedCandidates []uint32
+	addRemaining := func(fileID uint32) {
+		if remaining == nil {
+			remaining = make(map[uint32]struct{}, len(targets))
+		}
+		remaining[fileID] = struct{}{}
+	}
+
+	// Phase A: O(len(targets)) metadata & immutable chunkCache capture under RLock.
 	l.mu.RLock()
-	defer l.mu.RUnlock()
 	if !l.valid || !l.liveBytesValid || l.seedEpoch != seedEpoch {
+		l.mu.RUnlock()
 		return nil, false
 	}
 	for fileID := range targets {
@@ -1520,50 +1597,97 @@ func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 		wantVer, hasVer := expectedSegmentVersions[fileID]
 		t, exists := l.totals[fileID]
 		if !hasVer || !exists || t.liveRefs == 0 || t.segmentVersion != wantVer {
-			if remaining == nil {
-				remaining = make(map[uint32]struct{}, len(targets))
-			}
-			remaining[fileID] = struct{}{}
+			addRemaining(fileID)
 			continue
 		}
-		// Path 1: Pure-grouped segment with exact per-frame tracking in RAM.
-		if l.groupedFramesValid {
-			segFrames := l.groupedFrames[fileID]
-			if t.liveRecords == int64(len(segFrames)) {
-				validOffsets := true
-				for off := range segFrames {
-					if off < 4 || off-4 > math.MaxInt64 {
-						validOffsets = false
-						break
-					}
-				}
-				if validOffsets {
-					for off, fr := range segFrames {
-						chunkOffset := (int64(off-4) / chunkBytes) * chunkBytes
-						out[valueLogChunkKey{fileID: fileID, chunkOffset: chunkOffset}] += int64(fr.recordLen) + 4
-					}
-					continue
-				}
-			}
-		}
-		// Path 2: Unchanged sealed segment cached from an earlier targeted walk.
+		// Path 1: Immutable chunkCache summary hit (covers both previously
+		// scanned ungrouped segments AND previously resolved grouped segments).
 		if ce, cached := l.chunkCache[fileID]; cached &&
 			ce.seedEpoch == seedEpoch &&
 			ce.segmentVersion == wantVer &&
 			ce.fileSize == size &&
 			ce.chunkBytes == chunkBytes &&
 			ce.filePtr == f {
-			for idx, live := range ce.chunks {
-				if live != 0 {
-					out[valueLogChunkKey{fileID: fileID, chunkOffset: int64(idx) * chunkBytes}] = live
-				}
-			}
+			cachedHits = append(cachedHits, cachedSummary{fileID: fileID, chunks: ce.chunks})
 			continue
 		}
-		if remaining == nil {
-			remaining = make(map[uint32]struct{}, len(targets))
+		// Path 2 candidate: pure-grouped segment with bounded frame map.
+		if l.groupedFramesValid {
+			segFrames := l.groupedFrames[fileID]
+			if t.liveRecords == int64(len(segFrames)) && len(segFrames) <= valueLogSegmentLedgerMaxGroupedLockCapture {
+				groupedCandidates = append(groupedCandidates, fileID)
+				continue
+			}
 		}
-		remaining[fileID] = struct{}{}
+		addRemaining(fileID)
+	}
+	l.mu.RUnlock()
+
+	// Phase B: Aggregate immutable cached summaries off the ledger lock.
+	for _, hit := range cachedHits {
+		for idx, live := range hit.chunks {
+			if live != 0 {
+				out[valueLogChunkKey{fileID: hit.fileID, chunkOffset: int64(idx) * chunkBytes}] = live
+			}
+		}
+	}
+
+	// Phase C: Capture bounded pure-grouped segments one per brief RLock,
+	// aggregate off the lock, and cache compact chunk summaries for future O(1) hits.
+	if len(groupedCandidates) > 0 {
+		slices.Sort(groupedCandidates)
+		type capturedFrame struct {
+			off       uint64
+			recordLen uint32
+		}
+		var scratch []capturedFrame
+		var cacheableTargets map[uint32]struct{}
+		for _, fileID := range groupedCandidates {
+			wantVer := expectedSegmentVersions[fileID]
+			scratch = scratch[:0]
+			captured := false
+			validOffsets := true
+			l.mu.RLock()
+			if !l.valid || !l.liveBytesValid || l.seedEpoch != seedEpoch {
+				l.mu.RUnlock()
+				return nil, false
+			}
+			if l.groupedFramesValid {
+				t, exists := l.totals[fileID]
+				segFrames := l.groupedFrames[fileID]
+				if exists && t.liveRefs > 0 && t.segmentVersion == wantVer &&
+					t.liveRecords == int64(len(segFrames)) &&
+					len(segFrames) <= valueLogSegmentLedgerMaxGroupedLockCapture {
+					if cap(scratch) < len(segFrames) {
+						scratch = make([]capturedFrame, 0, len(segFrames))
+					}
+					for off, fr := range segFrames {
+						if off < 4 || off-4 > math.MaxInt64 {
+							validOffsets = false
+							break
+						}
+						scratch = append(scratch, capturedFrame{off: off, recordLen: fr.recordLen})
+					}
+					captured = validOffsets
+				}
+			}
+			l.mu.RUnlock()
+			if !captured {
+				addRemaining(fileID)
+				continue
+			}
+			for _, fr := range scratch {
+				chunkOffset := (int64(fr.off-4) / chunkBytes) * chunkBytes
+				out[valueLogChunkKey{fileID: fileID, chunkOffset: chunkOffset}] += int64(fr.recordLen) + 4
+			}
+			if cacheableTargets == nil {
+				cacheableTargets = make(map[uint32]struct{}, len(groupedCandidates))
+			}
+			cacheableTargets[fileID] = struct{}{}
+		}
+		if len(cacheableTargets) > 0 {
+			l.storeMultiChunkCacheEntries(seedEpoch, cacheableTargets, expectedSegmentVersions, files, chunkBytes, out)
+		}
 	}
 	return remaining, true
 }
@@ -2457,6 +2581,9 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 					if l.groupedFrames == nil {
 						l.groupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
 					}
+					if l.groupedFramesPeak == nil {
+						l.groupedFramesPeak = make(map[uint32]int, 4)
+					}
 					if segFrames == nil {
 						segFrames = make(map[uint64]valueLogGroupedFrameLive, 16)
 						l.groupedFrames[fileID] = segFrames
@@ -2466,6 +2593,15 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 						recordLen: gd.recordLen,
 					}
 					l.groupedFramesTotal++
+					if len(segFrames) > l.groupedFramesPeak[fileID] {
+						growth := len(segFrames) - l.groupedFramesPeak[fileID]
+						if l.groupedFramesRetainedCap+growth > valueLogSegmentLedgerMaxGroupedRetainedCap {
+							failedGrouped = true
+							break
+						}
+						l.groupedFramesPeak[fileID] = len(segFrames)
+						l.groupedFramesRetainedCap += growth
+					}
 					var okB, okR bool
 					nextBytes, okB = addInt64Checked(nextBytes, int64(gd.recordLen)+4)
 					nextRecs, okR = addInt64Checked(nextRecs, 1)
@@ -2496,12 +2632,17 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 							l.groupedFramesTotal = 0
 						}
 						if len(segFrames) == 0 {
-							delete(l.groupedFrames, fileID)
+							l.deleteGroupedFramesLocked(fileID)
 						}
 					} else {
 						curFr.liveRefs = uint32(nextFrRefs)
 						segFrames[item.offset] = curFr
 					}
+				}
+			}
+			if !failedGrouped {
+				if segFrames, ok := l.groupedFrames[fileID]; ok {
+					l.maybeShrinkGroupedFrameMapLocked(fileID, segFrames)
 				}
 			}
 			if failedGrouped || nextBytes < 0 || nextRecs < 0 {

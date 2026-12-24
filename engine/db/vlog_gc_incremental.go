@@ -1588,6 +1588,62 @@ func (db *DB) buildValueLogRefDelta(p *pager.Pager, rootID uint64, baseSeq uint6
 	return delta, err
 }
 
+func (d *valueLogRefDelta) addRetiredPointerRefs(refs *zipper.PointerRefCounts, errPrefix string) error {
+	if d == nil || refs == nil {
+		return nil
+	}
+	var countErr error
+	refs.ForEachWithUngroupedBytes(func(fileID uint32, count, ungroupedCount, byteSum uint64, flags uint8) bool {
+		if !page.IsValueLogFileID(fileID) || count == 0 {
+			return true
+		}
+		if count > uint64(^uint64(0)>>1) {
+			countErr = fmt.Errorf("%s ref decrement overflow for file %d: %d", errPrefix, fileID, count)
+			return false
+		}
+		d.addChange(fileID, -int64(count))
+		if isOrdinaryValueLogFileID(fileID) {
+			hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
+			unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
+			var deltaBytes, deltaRecords int64
+			if !unknownLen && ungroupedCount > 0 {
+				if ungroupedCount > uint64(^uint64(0)>>1) || byteSum > uint64(^uint64(0)>>1) {
+					unknownLen = true
+				} else {
+					deltaRecords = -int64(ungroupedCount)
+					deltaBytes = -int64(byteSum)
+				}
+			}
+			d.addByteDelta(fileID, valueLogByteDelta{
+				bytes:            deltaBytes,
+				records:          deltaRecords,
+				hasGrouped:       hasGrouped,
+				hasGroupedRetire: hasGrouped,
+				unknownLen:       unknownLen,
+			})
+		}
+		return true
+	})
+	if countErr != nil {
+		return countErr
+	}
+	groupedFramesExact := refs.ForEachGroupedFrame(func(fileID uint32, offset uint64, count uint64) bool {
+		if !page.IsValueLogFileID(fileID) || !isOrdinaryValueLogFileID(fileID) {
+			return true
+		}
+		if count > uint64(^uint64(0)>>1) {
+			d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, hasGroupedRetire: true, unknownLen: true})
+			return true
+		}
+		d.addGroupedFrameDelta(fileID, offset, 0, -int64(count))
+		return true
+	})
+	if !groupedFramesExact {
+		d.bytesExact = false
+	}
+	return nil
+}
+
 func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, baseSeq uint64, entries []batchpkg.Entry, ranges []batchpkg.DeleteRange, oldPointerRefs *zipper.PointerRefCounts, oldEntriesRemoved uint64, oldPointerRefsCollected bool, force bool) (*valueLogRefDelta, error) {
 	if !force && !db.shouldCollectValueLogRefDelta(baseSeq) {
 		return nil, nil
@@ -1611,55 +1667,9 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 	}
 	if oldPointerRefsCollected {
 		delta.requiresCandidateProjection = db.indexOuterLeavesInValueLog && oldEntriesRemoved > 0
-		var countErr error
-		oldPointerRefs.ForEachWithUngroupedBytes(func(fileID uint32, count, ungroupedCount, byteSum uint64, flags uint8) bool {
-			if !page.IsValueLogFileID(fileID) {
-				return true
-			}
-			if count > uint64(^uint64(0)>>1) {
-				countErr = fmt.Errorf("treedb: value-log ref decrement overflow for file %d: %d", fileID, count)
-				return false
-			}
-			delta.addChange(fileID, -int64(count))
-			if isOrdinaryValueLogFileID(fileID) {
-				hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
-				unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
-				var deltaBytes, deltaRecords int64
-				if !unknownLen && ungroupedCount > 0 {
-					if ungroupedCount > uint64(^uint64(0)>>1) || byteSum > uint64(^uint64(0)>>1) {
-						unknownLen = true
-					} else {
-						deltaRecords = -int64(ungroupedCount)
-						deltaBytes = -int64(byteSum)
-					}
-				}
-				delta.addByteDelta(fileID, valueLogByteDelta{
-					bytes:            deltaBytes,
-					records:          deltaRecords,
-					hasGrouped:       hasGrouped,
-					hasGroupedRetire: hasGrouped,
-					unknownLen:       unknownLen,
-				})
-			}
-			return true
-		})
-		if countErr != nil {
+		if err := delta.addRetiredPointerRefs(oldPointerRefs, "treedb: value-log"); err != nil {
 			releaseValueLogRefDelta(delta)
-			return nil, countErr
-		}
-		groupedFramesExact := oldPointerRefs.ForEachGroupedFrame(func(fileID uint32, offset uint64, count uint64) bool {
-			if !page.IsValueLogFileID(fileID) || !isOrdinaryValueLogFileID(fileID) {
-				return true
-			}
-			if count > uint64(^uint64(0)>>1) {
-				delta.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, hasGroupedRetire: true, unknownLen: true})
-				return true
-			}
-			delta.addGroupedFrameDelta(fileID, offset, 0, -int64(count))
-			return true
-		})
-		if !groupedFramesExact {
-			delta.bytesExact = false
+			return nil, err
 		}
 		for i := range entries {
 			if entries[i].Type == batchpkg.OpPut && entries[i].IsPtr && page.IsValueLogFileID(entries[i].ValuePtr.FileID) {

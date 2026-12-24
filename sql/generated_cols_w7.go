@@ -806,6 +806,25 @@ func patchDocBytesWithGeneratedColsMat(
 	ops []compiledUpdateOp,
 	mat *collections.StoredDocumentJSONMaterializer,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesWithGeneratedColsMatProj(ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, nil, nil)
+}
+
+func patchDocBytesWithGeneratedColsMatProj(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	tableName string,
+	id []byte,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+) ([]byte, []byte, bool, error) {
 	var (
 		repl        []byte
 		patchedJSON []byte
@@ -819,7 +838,7 @@ func patchDocBytesWithGeneratedColsMat(
 				return nil, nil, false, err
 			}
 		}
-		repl, patchedJSON, changed, err = patchDocBytesForTxWithMat(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat)
+		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProj(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
 		if err != nil {
 			return nil, nil, false, err
 		}

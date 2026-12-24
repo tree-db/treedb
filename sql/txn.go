@@ -2625,6 +2625,57 @@ func execUpdateInTx(
 				}
 			}
 		}
+		var (
+			stmtMat  *collections.StoredDocumentJSONMaterializer
+			stmtProj *collections.RowFieldProjector
+			incPaths []string
+		)
+		if format == collections.DocumentFormatTemplateV1 && col != nil && len(targetIDs) > 0 {
+			appendIncPath := func(path string) {
+				for _, existing := range incPaths {
+					if existing == path {
+						return
+					}
+				}
+				incPaths = append(incPaths, path)
+			}
+			if single != nil {
+				for _, op := range single {
+					if op.Kind == updateOpInc {
+						appendIncPath(op.Path)
+					}
+				}
+			} else {
+				for _, rOps := range perRow {
+					for _, op := range rOps {
+						if op.Kind == updateOpInc {
+							appendIncPath(op.Path)
+						}
+					}
+				}
+			}
+			var mErr error
+			stmtMat, mErr = col.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				return 0, mErr
+			}
+			defer func() { _ = stmtMat.Close() }()
+			if len(incPaths) > 0 {
+				var pErr error
+				stmtProj, pErr = col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
+				if pErr != nil {
+					return 0, pErr
+				}
+				defer func() { _ = stmtProj.Close() }()
+			}
+		}
+		// LIFO defer order: stagingActive flips false BEFORE stmtProj.Close()
+		// and stmtMat.Close() run on return so later commit-time conflict
+		// rebases never touch closed statement-scoped handles.
+		var stagingActive atomic.Bool
+		stagingActive.Store(true)
+		defer stagingActive.Store(false)
+
 		var affected int64
 		run := func() error {
 			for i, rawID := range targetIDs {
@@ -2637,10 +2688,23 @@ func execUpdateInTx(
 					rowOps = perRow[i]
 				}
 				rowNarrow := opsHaveNarrowSignedIntInc(rowOps)
-				// Pure commit-time rebase closure: never capture statement-time
-				// stagedRaw/hasStagedRaw or statement-scoped materializers.
+				// Commit-time safe rebase closure: reuses statement-scoped
+				// materializer/projector ONLY while stagingActive is true
+				// (synchronous stage-time evaluation), and falls back to fresh
+				// handles during deferred commit-time conflict rebase.
+				// Never mutates docBytes and always returns newly allocated repl.
 				rebaseFn := func(docBytes []byte) ([]byte, bool, error) {
-					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps)
+					var (
+						activeMat       *collections.StoredDocumentJSONMaterializer
+						activeProj      *collections.RowFieldProjector
+						activeProjPaths []string
+					)
+					if stagingActive.Load() {
+						activeMat = stmtMat
+						activeProj = stmtProj
+						activeProjPaths = incPaths
+					}
+					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
 					if pErr != nil {
 						var se *SQLStateError
 						if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
@@ -2674,7 +2738,7 @@ func execUpdateInTx(
 					}
 					return repl, true, nil
 				}
-				matched, changed, sErr := tx.StageReadCommittedRebase(stmt.Table, id, rebaseFn)
+				matched, changed, sErr := tx.StageReadCommittedRebaseReadOnly(stmt.Table, id, rebaseFn)
 				if sErr != nil {
 					return sErr
 				}
@@ -2726,21 +2790,25 @@ func execUpdateInTx(
 			}
 			perRowOps = filterPerRowOpsByIndex(perRowOps, keepIdx)
 		}
-		for _, rowOps := range perRowOps {
-			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
-				return 0, err
-			}
+		if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, perRowOps); err != nil {
+			return 0, err
 		}
 	} else if stmt.From != nil {
 		// Under READ COMMITTED, drop any preflighted UPDATE ... FROM snapshot
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
+		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDoc(meta, stmt.Alias, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
+		joinCtx := ctx
+		if !includeDoc {
+			joinCtx = withMultiDMLOmitDoc(ctx)
+		}
 		if deltaRebaseBaseEligible && len(stmt.FromJoins) == 0 && isPureValuesFromRef(stmt.From) {
 			if pkCol, hasPK := rowSchemaPKCol(meta.Options.RowSchema); hasPK {
 				schemaColNames := collectionDeclaredColumnNames(meta)
 				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
 					isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil) {
-					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(ctx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, &lockTracker)
+					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, &lockTracker)
 					if jErr != nil {
 						return 0, jErr
 					}
@@ -2770,10 +2838,8 @@ func execUpdateInTx(
 									}
 								}
 								if allCommutative && !anyExclLocked {
-									for _, rowOps := range deltaOps {
-										if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
-											return 0, err
-										}
+									if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, deltaOps); err != nil {
+										return 0, err
 									}
 									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
 									if err == nil {
@@ -2793,7 +2859,7 @@ func execUpdateInTx(
 				}
 			}
 		}
-		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
 		if err != nil {
 			return 0, err
 		}
@@ -2801,10 +2867,8 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
-		for _, rowOps := range perRowOps {
-			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
-				return 0, err
-			}
+		if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, perRowOps); err != nil {
+			return 0, err
 		}
 		ids = joinRes.matchedIDs
 	} else {
@@ -2907,12 +2971,50 @@ func execUpdateInTx(
 		changed     bool
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
-	var mat *collections.StoredDocumentJSONMaterializer
+	var (
+		mat          *collections.StoredDocumentJSONMaterializer
+		stmtProj     *collections.RowFieldProjector
+		stmtIncPaths []string
+	)
 	defer func() {
+		if stmtProj != nil {
+			_ = stmtProj.Close()
+		}
 		if mat != nil {
 			_ = mat.Close()
 		}
 	}()
+	if format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 1 {
+		appendIncPath := func(path string) {
+			for _, existing := range stmtIncPaths {
+				if existing == path {
+					return
+				}
+			}
+			stmtIncPaths = append(stmtIncPaths, path)
+		}
+		if perRowOps != nil {
+			for _, rOps := range perRowOps {
+				for _, op := range rOps {
+					if op.Kind == updateOpInc {
+						appendIncPath(op.Path)
+					}
+				}
+			}
+		} else {
+			for _, op := range singleOps {
+				if op.Kind == updateOpInc {
+					appendIncPath(op.Path)
+				}
+			}
+		}
+		if len(stmtIncPaths) > 0 {
+			stmtProj, err = col.NewRowFieldProjector(stmtIncPaths, collections.RowFieldProjectorOptions{})
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -2935,7 +3037,7 @@ func execUpdateInTx(
 			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMat(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat)
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMatProj(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat, stmtProj, stmtIncPaths)
 		if err != nil {
 			return 0, err
 		}
@@ -3136,6 +3238,20 @@ func patchDocBytesForTxWithMat(
 	ops []compiledUpdateOp,
 	mat *collections.StoredDocumentJSONMaterializer,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesForTxWithMatProj(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, nil, nil)
+}
+
+func patchDocBytesForTxWithMatProj(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+) ([]byte, []byte, bool, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
 		b, chg, err := patchBSONDocument(current, ops)
@@ -3155,7 +3271,7 @@ func patchDocBytesForTxWithMat(
 		}
 		activeOps := ops
 		if hasIncOp(ops) {
-			filtered, err := filterTemplateV1IncOpsForRawDoc(col, current, ops)
+			filtered, err := filterTemplateV1IncOpsForRawDocWithProj(col, current, ops, proj, projPaths)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -3164,9 +3280,23 @@ func patchDocBytesForTxWithMat(
 			}
 			activeOps = filtered
 		}
-		patches, err := buildTemplateV1Patches(activeOps)
-		if err != nil {
-			return nil, nil, false, err
+		var (
+			singlePatchBuf [1]collections.TemplateV1FieldPatch
+			patches        []collections.TemplateV1FieldPatch
+			err            error
+		)
+		if len(activeOps) == 1 && activeOps[0].Kind == updateOpInc {
+			if activeOps[0].IsFloat {
+				singlePatchBuf[0] = collections.PatchIncFloat64(activeOps[0].Path, activeOps[0].DeltaF64)
+			} else {
+				singlePatchBuf[0] = collections.PatchIncInt64(activeOps[0].Path, activeOps[0].DeltaI64)
+			}
+			patches = singlePatchBuf[:]
+		} else {
+			patches, err = buildTemplateV1Patches(activeOps)
+			if err != nil {
+				return nil, nil, false, err
+			}
 		}
 		if mat == nil {
 			mat, err = col.NewStoredDocumentJSONMaterializer()
@@ -4634,6 +4764,19 @@ func canElideExactPKFilter(
 	return matchesExactField(plan.Filter.Child)
 }
 
+// cloneTxSelectValueOwned avoids deep-cloning strictly value-typed scalars
+// while preserving query.CloneValueOwned for every pointer/slice-backed kind
+// (strings, bytes, JSON, arrays, objects, etc.) so arena.Reset() never aliases
+// returned row payloads.
+func cloneTxSelectValueOwned(v query.Value) query.Value {
+	switch v.Kind {
+	case query.KindNull, query.KindBool, query.KindInt64, query.KindUint64, query.KindFloat64:
+		return v
+	default:
+		return query.CloneValueOwned(v)
+	}
+}
+
 func executeSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -4928,7 +5071,7 @@ func executeSelectInTx(
 			if err != nil {
 				return query.Row{}, nil, false, err
 			}
-			vals[i] = query.CloneValueOwned(v)
+			vals[i] = cloneTxSelectValueOwned(v)
 		}
 		var orderVals []query.Value
 		if len(compiledOrder) > 0 {
@@ -4938,7 +5081,7 @@ func executeSelectInTx(
 				if err != nil {
 					return query.Row{}, nil, false, err
 				}
-				orderVals[i] = query.CloneValueOwned(v)
+				orderVals[i] = cloneTxSelectValueOwned(v)
 			}
 		}
 		return query.Row{
@@ -5328,7 +5471,7 @@ func executeSelectInTx(
 	if usedPKInFastPath && plan.Limit <= 0 && plan.Offset <= 0 {
 		if lockMode != collections.RowLockModeNone {
 			if tx.Isolation() == collections.IsolationReadCommitted {
-				surviving := make([]stagedRow, 0, len(staged))
+				surviving := staged[:0]
 				anyRefreshed := false
 				for _, sr := range staged {
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
@@ -5397,9 +5540,10 @@ func executeSelectInTx(
 					}
 					surviving = append(surviving, sr)
 				}
+				clear(staged[len(surviving):])
 				staged = surviving
 			} else {
-				surviving := make([]stagedRow, 0, len(staged))
+				surviving := staged[:0]
 				for _, sr := range staged {
 					acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5410,6 +5554,7 @@ func executeSelectInTx(
 					}
 					surviving = append(surviving, sr)
 				}
+				clear(staged[len(surviving):])
 				staged = surviving
 			}
 		}

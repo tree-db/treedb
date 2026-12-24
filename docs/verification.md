@@ -2,6 +2,7 @@
 
 TreeDB pairs a pinned, zero-dependency Lean 4 model ([`internal/proofs/`](../internal/proofs/README.md)) with continuous live differential testing, an adversarial mutation gate, and modeled power-loss certification on every non-draft PR (`vet-guards-and-wasm` zero-Lean + power-loss smoke runs on all PRs including drafts) and daily nightly schedule. Lean 4 is strictly a verification toolchain and is **never** a Go build or runtime dependency of `treedb.dev`.
 
+- **Command-WAL V2 Recovery Semantics:** [`recovery.md`](recovery.md)
 - **Full Theorem Matrix & Mutation Catalog:** [`internal/proofs/README.md`](../internal/proofs/README.md)
 - **Crash-Consistency Namespace Model:** [`internal/powerlossoracle/README.md`](../internal/powerlossoracle/README.md)
 - **Web Overview:** [treedb.dev/verification](https://treedb.dev/verification)

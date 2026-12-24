@@ -446,44 +446,133 @@ const (
 	nativeMultiPrimaryFastMin      = 2
 	nativeMultiPrimaryFastMax      = 4
 	nativeMultiPrimarySetSingleMax = 16
+	// At most 2 domain maps per collection (8) + 3 engine maps * 4 steps (12).
+	nativeMultiPrimaryMaxMapSlices = nativeMultiPrimaryFastMax*2 + nativeMultiPrimaryFastMax*3
 )
 
-// nativeMultiPrimaryBatchLease shares one COWBudget admission across the
-// structural allocations of a small 2..4 primary-only collection update.
-// Like nativeOwnedRefundWithLease and nativeEngineRefund, it holds zero
-// backpointers to any engine version, preparation, collection, domain, or map.
-type nativeMultiPrimaryBatchLease struct {
-	refs          atomic.Int64
-	lease         cowbtree.OwnedMapLease
-	leaseStorage  memtable.COWExternalLease
-	engineRefund  nativeEngineRefund
-	domainRefunds [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
-	colRefunds    [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+type nativeResizableExternalAllocator interface {
+	AcquireExternal(bytes uint64) (*memtable.COWExternalLease, error)
 }
 
-func (b *nativeMultiPrimaryBatchLease) Close() {
-	if b == nil {
+type nativeMultiPrimaryLeaseSlice struct {
+	parent *nativeMultiPrimaryBatchLease
+	charge uint64
+}
+
+func (s *nativeMultiPrimaryLeaseSlice) Close() {
+	if s == nil {
 		return
 	}
-	refs := b.refs.Add(-1)
-	if refs < 0 {
+	parent := s.parent
+	if parent == nil {
+		return
+	}
+	parent.releaseSlice(s)
+}
+
+// nativeMultiPrimaryBatchLease acquires one lock-free COWExternalLease for a
+// 2..4 primary-only collection update while giving every distinct lifetime
+// owner (engine version, each collection, each domain, and each OwnedMap) its
+// own independently refundable receipt. Unused map reserve and temporary
+// intermediate map copies are shrunk immediately before preparation returns;
+// each retired owner shrinks the lease immediately on Close, and the final
+// Close releases the underlying COWExternalLease. Like nativeEngineRefund and
+// nativeOwnedRefundWithLease, it holds zero backpointers to any engine
+// version, preparation, collection, domain, or map.
+type nativeMultiPrimaryBatchLease struct {
+	mu              sync.Mutex
+	refs            int64
+	liveBytes       uint64
+	admittedBytes   uint64
+	structRemaining uint64
+	mapRemaining    uint64
+	preparing       bool
+	lease           *memtable.COWExternalLease
+	engineRefund    nativeEngineRefund
+	engineSlice     nativeMultiPrimaryLeaseSlice
+	domainRefunds   [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	domainSlices    [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	colRefunds      [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	colSlices       [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	mapSlices       [nativeMultiPrimaryMaxMapSlices]nativeMultiPrimaryLeaseSlice
+	mapSliceCount   int
+}
+
+func (b *nativeMultiPrimaryBatchLease) assignStructSlice(s *nativeMultiPrimaryLeaseSlice, charge uint64) {
+	b.structRemaining -= charge
+	b.refs++
+	s.parent = b
+	s.charge = charge
+}
+
+func (b *nativeMultiPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*nativeMultiPrimaryLeaseSlice, bool) {
+	if charge > b.mapRemaining || b.mapSliceCount >= len(b.mapSlices) {
+		return nil, false
+	}
+	b.mapRemaining -= charge
+	b.refs++
+	s := &b.mapSlices[b.mapSliceCount]
+	b.mapSliceCount++
+	s.parent = b
+	s.charge = charge
+	return s, true
+}
+
+func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
+	b.mu.Lock()
+	unused := b.structRemaining + b.mapRemaining
+	b.structRemaining, b.mapRemaining = 0, 0
+	b.preparing = false
+	b.liveBytes -= unused
+	b.refs--
+	if b.refs < 0 {
+		b.mu.Unlock()
 		panic("collections: native multi-primary batch lease released twice")
 	}
-	if refs != 0 {
-		return
-	}
-	lease := b.lease
-	if lease == &b.leaseStorage {
-		embedded := b.leaseStorage
-		b.leaseStorage = memtable.COWExternalLease{}
+	if b.refs == 0 {
+		lease := b.lease
 		b.lease = nil
-		embedded.Close()
+		b.mu.Unlock()
+		if lease != nil {
+			lease.Close()
+		}
 		return
 	}
-	b.lease = nil
-	if lease != nil {
-		lease.Close()
+	if b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
 	}
+	b.mu.Unlock()
+}
+
+func (b *nativeMultiPrimaryBatchLease) releaseSlice(s *nativeMultiPrimaryLeaseSlice) {
+	b.mu.Lock()
+	if s.charge == ^uint64(0) {
+		b.mu.Unlock()
+		return
+	}
+	charge := s.charge
+	s.charge = ^uint64(0)
+	b.refs--
+	if b.refs < 0 {
+		b.mu.Unlock()
+		panic("collections: native multi-primary batch lease released twice")
+	}
+	b.liveBytes -= charge
+	if b.refs == 0 {
+		lease := b.lease
+		b.lease = nil
+		b.mu.Unlock()
+		if lease != nil {
+			lease.Close()
+		}
+		return
+	}
+	if !b.preparing && b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
+	}
+	b.mu.Unlock()
 }
 
 type nativeMultiPrimaryVersionHolder struct {
@@ -666,25 +755,26 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 
 	var (
 		batch     *nativeMultiPrimaryBatchLease
-		remaining uint64
+		domCharge uint64
+		colCharge uint64
 		next      *nativeEngineVersion
 		err       error
 	)
-	if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
-		totalCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
-		addCharge := func(n uint64) bool {
-			if n > ^uint64(0)-totalCharge {
-				return false
-			}
-			totalCharge += n
-			return true
-		}
+	if resizeAlloc, ok := allocator.(nativeResizableExternalAllocator); ok {
+		batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
 		holderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryVersionHolder{})))
-		domCharge := nativeDomainStateCharge("primary")
-		colCharge := nativeCollectionStateCharge()
-		if !addCharge(holderCharge) ||
-			uint64(count) > ^uint64(0)/domCharge || !addCharge(uint64(count)*domCharge) ||
-			uint64(count) > ^uint64(0)/colCharge || !addCharge(uint64(count)*colCharge) {
+		domCharge = nativeDomainStateCharge("primary")
+		colCharge = nativeCollectionStateCharge()
+		if uint64(count) > ^uint64(0)/domCharge || uint64(count) > ^uint64(0)/colCharge {
+			return nil, memtable.ErrCOWCapacity
+		}
+		domTotal := uint64(count) * domCharge
+		colTotal := uint64(count) * colCharge
+		if domTotal > ^uint64(0)-holderCharge || colTotal > ^uint64(0)-holderCharge-domTotal {
+			return nil, memtable.ErrCOWCapacity
+		}
+		structTotal := holderCharge + domTotal + colTotal
+		if structTotal > ^uint64(0)-batchCharge {
 			return nil, memtable.ErrCOWCapacity
 		}
 		var mapReserve uint64
@@ -738,18 +828,25 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 				}
 			}
 		}
-		if !addCharge(mapReserve) {
+		if mapReserve > ^uint64(0)-batchCharge-structTotal {
 			return nil, memtable.ErrCOWCapacity
 		}
-		leaseVal, lerr := valAlloc.AcquireExternalValue(totalCharge)
+		totalCharge := batchCharge + structTotal + mapReserve
+		lease, lerr := resizeAlloc.AcquireExternal(totalCharge)
 		if lerr != nil {
 			return nil, lerr
 		}
-		batch = &nativeMultiPrimaryBatchLease{leaseStorage: leaseVal}
-		batch.lease = &batch.leaseStorage
-		batch.refs.Store(2) // 1 for this preparation frame + 1 for next.refund.lease
-		defer batch.Close()
-		remaining = mapReserve
+		batch = &nativeMultiPrimaryBatchLease{
+			refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
+			liveBytes:       totalCharge,
+			admittedBytes:   totalCharge,
+			structRemaining: structTotal,
+			mapRemaining:    mapReserve,
+			preparing:       true,
+			lease:           lease,
+		}
+		defer batch.finishPrepare()
+		batch.assignStructSlice(&batch.engineSlice, holderCharge)
 
 		holder := new(nativeMultiPrimaryVersionHolder)
 		next = &holder.fused.version
@@ -758,7 +855,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		next.allocator = base.allocator
 		next.maintenance = base.maintenance
 		next.noPendingTyped = base.noPendingTyped
-		batch.engineRefund.lease = batch
+		batch.engineRefund.lease = &batch.engineSlice
 		next.refund = &batch.engineRefund
 		next.preparation = p
 		p.ownedDomains = holder.ownedDomains[:0:count]
@@ -781,10 +878,8 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	mapAdmit := func(n uint64) (cowbtree.OwnedMapLease, error) {
 		if batch != nil {
 			need := memtable.COWAllocationCharge(n)
-			if need <= remaining {
-				remaining -= need
-				batch.refs.Add(1)
-				return batch, nil
+			if s, ok := batch.tryAssignMapSlice(need); ok {
+				return s, nil
 			}
 		}
 		return allocator.AdmitNativeBytes(n)
@@ -814,9 +909,9 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 		var domain *nativeDomainState
 		if batch != nil {
-			batch.refs.Add(1)
+			batch.assignStructSlice(&batch.domainSlices[i], domCharge)
 			refund := &batch.domainRefunds[i]
-			refund.Init(batch)
+			refund.Init(&batch.domainSlices[i])
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, root, refund)
 		} else {
 			var refund *cowbtree.OwnedMapRefund
@@ -848,9 +943,9 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		p.schema = c.schema
 		var replacement *nativeCollectionState
 		if batch != nil {
-			batch.refs.Add(1)
+			batch.assignStructSlice(&batch.colSlices[i], colCharge)
 			refund := &batch.colRefunds[i]
-			refund.Init(batch)
+			refund.Init(&batch.colSlices[i])
 			replacement = &nativeCollectionState{
 				incarnation:        c.incarnation,
 				documentGeneration: generations[i],

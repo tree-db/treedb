@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
@@ -31,11 +32,11 @@ func (a *w6c5CountingFailAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExt
 
 type w6c5CountingFailValueAllocator struct {
 	backenddb.NativeSemanticAllocator
-	valAlloc    nativeExternalValueAllocator
-	admitCalls  atomic.Int64
-	valueCalls  atomic.Int64
-	failAdmitAt int64
-	failValueAt int64
+	resizeAlloc  nativeResizableExternalAllocator
+	admitCalls   atomic.Int64
+	externCalls  atomic.Int64
+	failAdmitAt  int64
+	failExternAt int64
 }
 
 func (a *w6c5CountingFailValueAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExternalLease, error) {
@@ -46,12 +47,12 @@ func (a *w6c5CountingFailValueAllocator) AdmitNativeBytes(n uint64) (*memtable.C
 	return a.NativeSemanticAllocator.AdmitNativeBytes(n)
 }
 
-func (a *w6c5CountingFailValueAllocator) AcquireExternalValue(n uint64) (memtable.COWExternalLease, error) {
-	call := a.valueCalls.Add(1)
-	if a.failValueAt > 0 && call == a.failValueAt {
-		return memtable.COWExternalLease{}, memtable.ErrCOWCapacity
+func (a *w6c5CountingFailValueAllocator) AcquireExternal(n uint64) (*memtable.COWExternalLease, error) {
+	call := a.externCalls.Add(1)
+	if a.failExternAt > 0 && call == a.failExternAt {
+		return nil, memtable.ErrCOWCapacity
 	}
-	return a.valAlloc.AcquireExternalValue(n)
+	return a.resizeAlloc.AcquireExternal(n)
 }
 
 func w6c5OpenFixture(tb testing.TB, metas []CollectionMeta) (*treedb.DB, *CollectionManager, []*Collection, nativeHNSWAdmissionBudget) {
@@ -512,9 +513,9 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			}
 			defer func() { _ = probe.Close() }()
 			base := probe.capture.State().(*nativeEngineVersion)
-			valAlloc, ok := base.allocator.(nativeExternalValueAllocator)
+			resizeAlloc, ok := base.allocator.(nativeResizableExternalAllocator)
 			if !ok {
-				t.Fatal("expected production allocator to implement nativeExternalValueAllocator")
+				t.Fatal("expected production allocator to implement nativeResizableExternalAllocator")
 			}
 
 			updDoc := w6c5MarshalDoc(t, "n", 2)
@@ -527,18 +528,18 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 				}
 			}
 
-			// Verify exactly 1 AcquireExternalValue and 0 AdmitNativeBytes calls.
+			// Verify exactly 1 AcquireExternal and 0 AdmitNativeBytes calls.
 			counting := &w6c5CountingFailValueAllocator{
 				NativeSemanticAllocator: base.allocator,
-				valAlloc:                valAlloc,
+				resizeAlloc:             resizeAlloc,
 			}
 			before := budget.Stats()
 			next, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, counting), changes, nil, false)
 			if err != nil {
 				t.Fatalf("prepareNativeCollectionChanges failed: %v", err)
 			}
-			if got := counting.valueCalls.Load(); got != 1 {
-				t.Fatalf("AcquireExternalValue calls=%d want 1", got)
+			if got := counting.externCalls.Load(); got != 1 {
+				t.Fatalf("AcquireExternal calls=%d want 1", got)
 			}
 			if got := counting.admitCalls.Load(); got != 0 {
 				t.Fatalf("AdmitNativeBytes fallback calls=%d want 0", got)
@@ -548,32 +549,32 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			}
 			w6c5AssertBudgetEqual(t, "batched clean", before, budget.Stats())
 
-			// Inject ErrCOWCapacity on the single AcquireExternalValue call.
-			failVal := &w6c5CountingFailValueAllocator{
+			// Inject ErrCOWCapacity on the single AcquireExternal call.
+			failExt := &w6c5CountingFailValueAllocator{
 				NativeSemanticAllocator: base.allocator,
-				valAlloc:                valAlloc,
-				failValueAt:             1,
+				resizeAlloc:             resizeAlloc,
+				failExternAt:            1,
 			}
 			before = budget.Stats()
-			failNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, failVal), changes, nil, false)
+			failNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, failExt), changes, nil, false)
 			if !errors.Is(err, memtable.ErrCOWCapacity) {
 				if failNext != nil {
 					_ = finishPrivateNative(failNext.Release())
 				}
-				t.Fatalf("failValueAt=1 err=%v want ErrCOWCapacity", err)
+				t.Fatalf("failExternAt=1 err=%v want ErrCOWCapacity", err)
 			}
 			if failNext != nil {
 				if ferr := finishPrivateNative(failNext.Release()); ferr != nil {
 					t.Fatal(ferr)
 				}
 			}
-			w6c5AssertBudgetEqual(t, "batched failValueAt=1", before, budget.Stats())
+			w6c5AssertBudgetEqual(t, "batched failExternAt=1", before, budget.Stats())
 		})
 	}
 
 	t.Run("BatchedWithFallbackAdmitFailureUnwindsCleanly", func(t *testing.T) {
 		// 20 collections forces NewOwnedMapBuilder fallback for names/collections
-		// while batch AcquireExternalValue already succeeded.
+		// while batch AcquireExternal already succeeded.
 		metas := make([]CollectionMeta, 20)
 		for i := 0; i < 20; i++ {
 			metas[i] = CollectionMeta{
@@ -597,7 +598,7 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 		}
 		defer func() { _ = probe.Close() }()
 		base := probe.capture.State().(*nativeEngineVersion)
-		valAlloc := base.allocator.(nativeExternalValueAllocator)
+		resizeAlloc := base.allocator.(nativeResizableExternalAllocator)
 		c0, _ := base.names.Get("big_00")
 		c1, _ := base.names.Get("big_01")
 		changes := []nativeJSONPrimaryChange{
@@ -606,7 +607,7 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 		}
 
 		// Measure fallback AdmitNativeBytes count, then fail each one.
-		measure := &w6c5CountingFailValueAllocator{NativeSemanticAllocator: base.allocator, valAlloc: valAlloc}
+		measure := &w6c5CountingFailValueAllocator{NativeSemanticAllocator: base.allocator, resizeAlloc: resizeAlloc}
 		before := budget.Stats()
 		cleanNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measure), changes, nil, false)
 		if err != nil {
@@ -617,13 +618,13 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 		}
 		w6c5AssertBudgetEqual(t, "20col batched clean", before, budget.Stats())
 		fallbackCalls := measure.admitCalls.Load()
-		if measure.valueCalls.Load() != 1 || fallbackCalls < 2 {
-			t.Fatalf("expected 1 valueCall and >=2 fallback admitCalls, got value=%d admit=%d", measure.valueCalls.Load(), fallbackCalls)
+		if measure.externCalls.Load() != 1 || fallbackCalls < 2 {
+			t.Fatalf("expected 1 externCall and >=2 fallback admitCalls, got extern=%d admit=%d", measure.externCalls.Load(), fallbackCalls)
 		}
 		for failAt := int64(1); failAt <= fallbackCalls; failAt++ {
 			fa := &w6c5CountingFailValueAllocator{
 				NativeSemanticAllocator: base.allocator,
-				valAlloc:                valAlloc,
+				resizeAlloc:             resizeAlloc,
 				failAdmitAt:             failAt,
 			}
 			before = budget.Stats()
@@ -642,6 +643,258 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			w6c5AssertBudgetEqual(t, fmt.Sprintf("20col fallback failAt=%d", failAt), before, budget.Stats())
 		}
 	})
+}
+
+func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {
+	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "acct", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "xfer", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	colA0, _ := base.names.Get("acct")
+	colB0, _ := base.names.Get("xfer")
+
+	baseline := budget.Stats()
+	docSeed := w6c5MarshalDoc(t, "v", 5)
+	seed, err := prepareNativeCollectionChanges(base, []nativeJSONPrimaryChange{
+		{collection: colA0, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: docSeed, Flags: node.FlagInline}}},
+		{collection: colB0, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: docSeed, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare seed failed: %v", err)
+	}
+	seedReleased := false
+	defer func() {
+		if !seedReleased && seed != nil {
+			_ = finishPrivateNative(seed.Release())
+		}
+	}()
+	colASeed, _ := seed.names.Get("acct")
+	colBSeed, _ := seed.names.Get("xfer")
+
+	// With both collections already having pending COWRoots, next1 opens no new
+	// COWWriter sources, so ExternalBytes reflects the batch lease alone.
+	before := budget.Stats()
+	docA1 := w6c5MarshalDoc(t, "v", 10)
+	docB1 := w6c5MarshalDoc(t, "v", 20)
+	next1, err := prepareNativeCollectionChanges(seed, []nativeJSONPrimaryChange{
+		{collection: colASeed, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: docA1, Flags: node.FlagInline}}},
+		{collection: colBSeed, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: docB1, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare next1 failed: %v", err)
+	}
+	next1Released := false
+	defer func() {
+		if !next1Released && next1 != nil {
+			_ = finishPrivateNative(next1.Release())
+		}
+	}()
+	engineSlice, ok := next1.refund.lease.(*nativeMultiPrimaryLeaseSlice)
+	if !ok || engineSlice == nil || engineSlice.parent == nil {
+		t.Fatalf("expected next1.refund.lease to be *nativeMultiPrimaryLeaseSlice, got %T", next1.refund.lease)
+	}
+	batch := engineSlice.parent
+	leaseHeaderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+
+	// 1. Unused map reserve and temporary intermediate map copies must already
+	//    be shrunk before prepareNativeCollectionChanges returns.
+	batch.mu.Lock()
+	if batch.preparing || batch.structRemaining != 0 || batch.mapRemaining != 0 {
+		batch.mu.Unlock()
+		t.Fatalf("batch still holds unassigned reserve after prepare: preparing=%t structRem=%d mapRem=%d",
+			batch.preparing, batch.structRemaining, batch.mapRemaining)
+	}
+	if batch.liveBytes != batch.admittedBytes {
+		batch.mu.Unlock()
+		t.Fatalf("batch lease was not shrunk to liveBytes: live=%d admitted=%d", batch.liveBytes, batch.admittedBytes)
+	}
+	liveAfterNext1 := batch.liveBytes
+	// Compute exact bytes owned by next1 engine + retired maps + A (everything except B + batch header).
+	batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
+	liveBExpected := batchCharge + batch.colSlices[1].charge + batch.domainSlices[1].charge + batch.mapSlices[1].charge
+	retiredExpected := liveAfterNext1 - liveBExpected
+	if retiredExpected == 0 {
+		batch.mu.Unlock()
+		t.Fatal("expected non-zero retired bytes for engine + A + engine maps")
+	}
+	batch.mu.Unlock()
+
+	afterNext1 := budget.Stats()
+	wantAfterNext1 := liveAfterNext1 + leaseHeaderCharge
+	if got := afterNext1.ExternalBytes - before.ExternalBytes; got != wantAfterNext1 {
+		t.Fatalf("afterNext1 ExternalBytes delta=%d want %d (liveBytes=%d + leaseHeader=%d)",
+			got, wantAfterNext1, liveAfterNext1, leaseHeaderCharge)
+	}
+
+	// 2. Replace A in next2 while B from next1 remains live and shared in next2.
+	colA1, ok := next1.names.Get("acct")
+	if !ok {
+		t.Fatal("missing acct in next1")
+	}
+	colB1, ok := next1.names.Get("xfer")
+	if !ok {
+		t.Fatal("missing xfer in next1")
+	}
+	docA2 := w6c5MarshalDoc(t, "v", 30)
+	next2, err := prepareNativeCollectionChanges(next1, []nativeJSONPrimaryChange{
+		{collection: colA1, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: docA2, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare next2 failed: %v", err)
+	}
+	next2Released := false
+	defer func() {
+		if !next2Released && next2 != nil {
+			_ = finishPrivateNative(next2.Release())
+		}
+	}()
+	colB2, ok := next2.names.Get("xfer")
+	if !ok || colB2 != colB1 {
+		t.Fatal("expected next2 to retain B from next1")
+	}
+
+	beforeRetireNext1 := budget.Stats()
+	next1Released = true
+	if err := finishPrivateNative(next1.Release()); err != nil {
+		t.Fatalf("finishPrivateNative(next1) failed: %v", err)
+	}
+	afterRetireNext1 := budget.Stats()
+
+	// Verify A's collection, A's domain, A's domain map, next1's engine holder,
+	// and next1's names/collections maps were all refunded immediately while B stays live.
+	batch.mu.Lock()
+	gotRefs := batch.refs
+	gotLive := batch.liveBytes
+	gotAdmitted := batch.admittedBytes
+	batch.mu.Unlock()
+	if gotRefs != 3 {
+		t.Fatalf("batch.refs after retiring next1+A while B live = %d, want 3 (colB, domB, colB.domains)", gotRefs)
+	}
+	if gotLive != liveBExpected || gotAdmitted != liveBExpected {
+		t.Fatalf("batch live/admitted=%d/%d want %d", gotLive, gotAdmitted, liveBExpected)
+	}
+	extDrop := beforeRetireNext1.ExternalBytes - afterRetireNext1.ExternalBytes
+	if extDrop != retiredExpected {
+		t.Fatalf("ExternalBytes drop on retiring next1+A while B stays live = %d, want exact %d (before=%d after=%d)",
+			extDrop, retiredExpected, beforeRetireNext1.ExternalBytes, afterRetireNext1.ExternalBytes)
+	}
+
+	// Verify B is still readable in next2.
+	domB2, ok := colB2.domains.Get("primary")
+	if !ok || domB2 == nil {
+		t.Fatal("missing primary domain on live B in next2")
+	}
+	rowB, ok := domB2.pending.Get([]byte("k0"))
+	if !ok || string(rowB.Value) != string(docB1) {
+		t.Fatal("live B document corrupted after retiring next1+A")
+	}
+
+	// 3. Retire next2 and seed (releasing B too) and verify exact return to baseline.
+	next2Released = true
+	if err := finishPrivateNative(next2.Release()); err != nil {
+		t.Fatalf("finishPrivateNative(next2) failed: %v", err)
+	}
+	batch.mu.Lock()
+	if batch.refs != 0 || batch.lease != nil {
+		batch.mu.Unlock()
+		t.Fatalf("batch not fully closed after releasing B: refs=%d lease=%v", batch.refs, batch.lease)
+	}
+	batch.mu.Unlock()
+
+	seedReleased = true
+	if err := finishPrivateNative(seed.Release()); err != nil {
+		t.Fatalf("finishPrivateNative(seed) failed: %v", err)
+	}
+
+	afterAll := budget.Stats()
+	if afterAll.TotalBytes != baseline.TotalBytes ||
+		afterAll.ReservedBytes != baseline.ReservedBytes ||
+		afterAll.ExternalBytes != baseline.ExternalBytes ||
+		afterAll.ExternalLeases != baseline.ExternalLeases ||
+		afterAll.Sources != baseline.Sources ||
+		afterAll.Generations != baseline.Generations {
+		t.Fatalf("budget did not return cleanly to baseline: before=%+v after=%+v", baseline, afterAll)
+	}
+}
+
+func TestW6C5PrepareNativeMultiPrimaryConcurrentPartialRetirementRace(t *testing.T) {
+	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "pa", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "pb", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("pa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	colA0, _ := base.names.Get("pa")
+	colB0, _ := base.names.Get("pb")
+	doc1 := w6c5MarshalDoc(t, "v", 2)
+	doc2 := w6c5MarshalDoc(t, "v", 3)
+
+	before := budget.Stats()
+	for iter := 0; iter < 100; iter++ {
+		next1, err := prepareNativeCollectionChanges(base, []nativeJSONPrimaryChange{
+			{collection: colA0, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: doc1, Flags: node.FlagInline}}},
+			{collection: colB0, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: doc1, Flags: node.FlagInline}}},
+		}, nil, false)
+		if err != nil {
+			t.Fatalf("iter=%d prepare next1: %v", iter, err)
+		}
+		colA1, _ := next1.names.Get("pa")
+		next2, err := prepareNativeCollectionChanges(next1, []nativeJSONPrimaryChange{
+			{collection: colA1, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: doc2, Flags: node.FlagInline}}},
+		}, nil, false)
+		if err != nil {
+			_ = finishPrivateNative(next1.Release())
+			t.Fatalf("iter=%d prepare next2: %v", iter, err)
+		}
+
+		// Concurrently retire next1 (engine + A) and next2 (B) from separate goroutines.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var err1, err2 error
+		go func() {
+			defer wg.Done()
+			err1 = finishPrivateNative(next1.Release())
+		}()
+		go func() {
+			defer wg.Done()
+			err2 = finishPrivateNative(next2.Release())
+		}()
+		wg.Wait()
+		if err1 != nil || err2 != nil {
+			t.Fatalf("iter=%d concurrent retire failed: err1=%v err2=%v", iter, err1, err2)
+		}
+	}
+	w6c5AssertBudgetEqual(t, "concurrent partial retirement race", before, budget.Stats())
 }
 
 func TestW6C5PrepareNativeMultiPrimaryCOWCapacityUnwindEverySite(t *testing.T) {

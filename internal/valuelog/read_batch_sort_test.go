@@ -329,6 +329,110 @@ func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *t
 			t.Fatalf("got err=%v, want errHigh (speculative ReadAheadWindow must be cleared before caller-order retry)", err)
 		}
 	})
+
+	t.Run("warm_window_preserved_on_preflight_missing_file", func(t *testing.T) {
+		osFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = osFile.Close() }()
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+
+		errBacking := errors.New("backing read should not run for warm window hit")
+		splitAt := int64(ptrs1[0].Offset - valueLogRecordCRCPrefixBytes)
+		ra := &rangeErrReaderAt{
+			r:       osFile,
+			splitAt: splitAt,
+		}
+		f := &File{
+			ID:   fileID,
+			Path: path,
+			remote: &remoteSegmentSource{
+				reader: ra,
+				size:   info.Size(),
+				path:   path,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		set := &Set{Files: map[uint32]*File{fileID: f}}
+
+		// Warm win on frame 1 first, then poison backing ReadAt at frame 1.
+		var win ReadAheadWindow
+		if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs1[0]}, nil, &win); err != nil {
+			t.Fatalf("warm read: %v", err)
+		}
+		ra.highErr = errBacking
+
+		missingPtr := ptrs0[0]
+		missingPtr.FileID = fileID + 999
+		// Non-monotonic batch with missing file at index 2: preflight fails
+		// without touching win, so caller-order retry serves ptrs1[0] from the
+		// warm window and returns fileNotFoundError (NOT errBacking).
+		_, err = set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs1[0], ptrs0[0], missingPtr}, nil, &win)
+		var notFound *fileNotFoundError
+		if !errors.As(err, &notFound) {
+			t.Fatalf("got err=%v, want fileNotFoundError (warm window preserved on preflight failure)", err)
+		}
+	})
+
+	t.Run("warm_window_preserved_on_reordered_read_error", func(t *testing.T) {
+		corruptPath := filepath.Join(dir, "value-l255-000004.log")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		corruptOff := int(ptrs0[0].Offset) + 16
+		raw[corruptOff] ^= 0xff
+		if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		osFile, err := os.Open(corruptPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = osFile.Close() }()
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+
+		errBacking := errors.New("backing read should not run for warm window hit")
+		splitAt := int64(ptrs1[0].Offset - valueLogRecordCRCPrefixBytes)
+		ra := &rangeErrReaderAt{
+			r:       osFile,
+			splitAt: splitAt,
+		}
+		f := &File{
+			ID:   fileID,
+			Path: corruptPath,
+			remote: &remoteSegmentSource{
+				reader: ra,
+				size:   info.Size(),
+				path:   corruptPath,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		set := &Set{Files: map[uint32]*File{fileID: f}}
+
+		// Pre-warm win on frame 1 (valid), then poison backing ReadAt at frame 1.
+		var win ReadAheadWindow
+		if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs1[0]}, nil, &win); err != nil {
+			t.Fatalf("warm read: %v", err)
+		}
+		ra.highErr = errBacking
+
+		// Reordered pass reads corrupt frame 0 into an unpinned slot and fails
+		// with ErrCorrupt; rollback discards ONLY that unpinned slot while
+		// preserving frame 1's warm baseline slot so caller-order retry serves
+		// ptrs1[0] from win and returns ErrCorrupt from ptrs0[0] (NOT errBacking).
+		_, err = set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs1[0], ptrs0[0], ptrs0[1]}, nil, &win)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("got err=%v, want ErrCorrupt (warm frame 1 slot preserved across rollback)", err)
+		}
+	})
 }
 
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {

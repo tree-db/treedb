@@ -2096,12 +2096,10 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 				return out, nil
 			}
 			// Reordered fast path failed (missing file or read/checksum error):
-			// discard speculative read-ahead state and fall back to caller-order
-			// reads so the returned error matches the first failing pointer in
-			// caller order.
-			if win != nil {
-				win.Reset()
-			}
+			// readUnsafeAppendBatchReorderedWithWindow already left win intact
+			// on preflight failure and rolled back only speculative refills on
+			// read failure, so fall back to caller-order reads to preserve exact
+			// first-error semantics and any pre-existing warm window slots.
 			for i := range dst {
 				dst[i] = dst[i][:0]
 			}
@@ -2166,8 +2164,8 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [
 // grouped batch read and ReadAheadWindow sees ascending offsets, while still
 // populating dst in the caller's original pointer order.
 func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
-	// Validate file membership in original index order so missing-file errors
-	// stay deterministic with the in-order path.
+	// Validate file membership in original index order BEFORE touching win so
+	// missing-file preflight failures leave any warm caller window intact.
 	var lastCheckedFile uint32
 	for i, ptr := range ptrs {
 		if i == 0 || ptr.FileID != lastCheckedFile {
@@ -2176,6 +2174,18 @@ func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst
 			}
 			lastCheckedFile = ptr.FileID
 		}
+	}
+
+	var reorderedErr error
+	if win != nil {
+		win.beginSpeculative()
+		defer func() {
+			if reorderedErr != nil {
+				win.rollbackSpeculative()
+			} else {
+				win.commitSpeculative()
+			}
+		}()
 	}
 
 	var orderStack [64]int
@@ -2284,6 +2294,7 @@ func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst
 				}
 				ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(runPtrs, verifyCRC, runDst, win)
 				if err != nil {
+					reorderedErr = err
 					return nil, err
 				}
 				if ok {
@@ -2298,6 +2309,7 @@ func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst
 		if win != nil {
 			val, usedDst, err := f.ReadUnsafeToWithWindow(ptr, verifyCRC, dst[origIdx][:0], win)
 			if err != nil {
+				reorderedErr = err
 				return nil, err
 			}
 			if usedDst {
@@ -2309,6 +2321,7 @@ func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst
 			var err error
 			dst[origIdx], err = f.ReadUnsafeAppend(ptr, verifyCRC, dst[origIdx][:0])
 			if err != nil {
+				reorderedErr = err
 				return nil, err
 			}
 		}

@@ -914,8 +914,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	}
 	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			rows, fbErr := cp.execParallelProjectedScan(ctx, stats)
+			rows, fbErr := cp.execColumnarFallback(ctx, stats)
 			return rows, true, fbErr
 		}
 		return nil, true, err

@@ -2224,17 +2224,28 @@ func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
 }
 
 func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
-	return cp.execIndexedRowScanCore(ctx, stats, nil)
+	return cp.execIndexedRowScanCoreWithPreds(ctx, stats, nil, cp.indexPreds, cp.indexCombinator, cp.indexResidual)
 }
 
 func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *ExecutionStats, emit func(vals []Value) error) ([]Row, error) {
+	return cp.execIndexedRowScanCoreWithPreds(ctx, stats, emit, cp.indexPreds, cp.indexCombinator, cp.indexResidual)
+}
+
+func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
+	ctx context.Context,
+	stats *ExecutionStats,
+	emit func(vals []Value) error,
+	preds []collections.IndexedScalarPredicate,
+	combinator collections.IndexedPredicateCombinator,
+	residual bool,
+) ([]Row, error) {
 	orderSatisfiedByID := cp.orderByMatchesPrimaryKeyAsc()
 	req := collections.IndexedRowQueryRequest{
-		Predicates:    cp.indexPreds,
-		Combinator:    cp.indexCombinator,
+		Predicates:    preds,
+		Combinator:    combinator,
 		ProjectFields: cp.projectedFields,
 	}
-	if !cp.indexResidual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
+	if !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
 		req.Offset = cp.plan.Offset
 		req.Limit = cp.plan.Limit
 	}
@@ -2322,7 +2333,7 @@ func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *Execu
 				return nil, err
 			}
 			meta := RowMeta{ID: r.ID}
-			if cp.indexResidual && cp.filterExpr != nil {
+			if residual && cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err
@@ -2491,7 +2502,7 @@ func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *Execu
 				return nil, err
 			}
 			meta := RowMeta{ID: r.ID}
-			if cp.indexResidual && cp.filterExpr != nil {
+			if residual && cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err

@@ -64,6 +64,9 @@ type CompiledPlan struct {
 	indexPreds                []collections.IndexedScalarPredicate
 	indexCombinator           collections.IndexedPredicateCombinator
 	indexResidual             bool // true if filter has predicates not fully covered by indexPreds
+	fallbackIndexPreds        []collections.IndexedScalarPredicate
+	fallbackIndexCombinator   collections.IndexedPredicateCombinator
+	fallbackIndexResidual     bool
 	vectorIndex               string
 	textIndex                 string
 	rlsReadCheck              func(doc []byte) (bool, error)
@@ -225,6 +228,13 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 
 	plan = rewriteQueryPlanForExecution(plan)
+	if len(opts.Params) > 0 {
+		clonedParams := make([]Value, len(opts.Params))
+		for i, p := range opts.Params {
+			clonedParams[i] = CloneValueOwned(p)
+		}
+		opts.Params = clonedParams
+	}
 
 	cp := &CompiledPlan{
 		col:             col,
@@ -773,8 +783,22 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.extractIndexPredicates(meta)
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
-	// Preserve selective indexed scans (Route 7) when index predicates are present.
-	if cp.rlsReadCheck == nil && len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
+	// Preserve selective indexed scans (Route 7) for non-analytical lookups, full-key
+	// unique equality predicates, bounded MaxScanDocs budgets, and index filters that
+	// columnar prefiltering/zone pruning cannot push down (e.g. float64 equality),
+	// while routing analytical GROUP BY queries with typedcolumn coverage and a
+	// pushable indexed predicate to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasSelectiveUniqueIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta))) && cp.tryPlanColumnarScan(meta) {
+		if len(cp.indexPreds) > 0 {
+			cp.fallbackIndexPreds = cp.indexPreds
+			cp.fallbackIndexCombinator = cp.indexCombinator
+			cp.fallbackIndexResidual = cp.indexResidual
+			cp.indexPreds = nil
+			cp.indexCombinator = collections.IndexedPredicateAnd
+			cp.indexResidual = false
+			cp.explain.SelectedIndexes = nil
+			cp.explain.PushedPredicates = nil
+		}
 		return nil
 	}
 
@@ -805,6 +829,138 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.explain.Route = RouteParallelProjectedScan
 	cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector")
 	return nil
+}
+
+const maxSelectiveUniqueInList = 16
+
+// hasSelectiveUniqueIndexPred reports whether cp.indexPreds contains an AND-conjunctive
+// full-key equality or short IN list (<= maxSelectiveUniqueInList) against a unique
+// secondary index, bounding matches to a handful of rows.
+func (cp *CompiledPlan) hasSelectiveUniqueIndexPred(meta collections.CollectionMeta) bool {
+	if cp.indexCombinator != collections.IndexedPredicateAnd {
+		return false
+	}
+	for _, pred := range cp.indexPreds {
+		isSelectiveOp := pred.Op == collections.IndexedPredicateEq ||
+			(pred.Op == collections.IndexedPredicateIn && len(pred.Values) > 0 && len(pred.Values) <= maxSelectiveUniqueInList)
+		if !isSelectiveOp {
+			continue
+		}
+		for _, idx := range meta.Indexes {
+			if idx.Name == pred.IndexName {
+				if idx.Unique && len(pred.Prefix)+1 == len(indexComponentFields(idx)) {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// hasColumnarFastPredForIndex reports whether every selected index predicate in
+// cp.indexPreds constrains only dictionary-encoded string columns via Eq or In
+// with a matching columnar fast predicate on every constrained component.
+// Dictionary columns support exact value-membership pruning per granule/part
+// (unlike integer min/max range bounds or double/non-dictionary fields where a
+// selective non-unique index seek can avoid scanning every granule).
+func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta) bool {
+	if cp.filterExpr == nil || len(cp.indexPreds) == 0 {
+		return false
+	}
+	pushed, _ := compileColumnarFastFilterSplit(cp.filterExpr)
+	if len(pushed) == 0 {
+		return false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled {
+		return false
+	}
+	colByField := make(map[string]collections.TypedStorageField, len(layout.Fields))
+	for _, f := range layout.Fields {
+		if f.Owner != collections.TypedStorageOwnerColumnPart {
+			continue
+		}
+		if f.Path != "" {
+			colByField[f.Path] = f
+		}
+		if f.Name != "" {
+			colByField[f.Name] = f
+		}
+	}
+
+	hasMatchingDictStringPred := func(field string, op collections.IndexedPredicateOp, wantVal any, wantVals []any) bool {
+		col, ok := colByField[field]
+		if !ok || col.ValueType != collections.ColumnStoreValueString || !col.Dictionary {
+			return false
+		}
+		switch op {
+		case collections.IndexedPredicateEq:
+			s, ok := wantVal.(string)
+			if !ok {
+				return false
+			}
+			for _, fp := range pushed {
+				if fp.slotIdx >= 0 && fp.slotIdx < len(cp.projectedFields) && cp.projectedFields[fp.slotIdx] == field && fp.kind == colPredDictEq && string(fp.strVal) == s {
+					return true
+				}
+			}
+		case collections.IndexedPredicateIn:
+			if len(wantVals) == 0 {
+				return false
+			}
+			for _, fp := range pushed {
+				if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) || cp.projectedFields[fp.slotIdx] != field {
+					continue
+				}
+				if fp.kind == colPredDictEq && len(wantVals) == 1 {
+					if s, ok := wantVals[0].(string); ok && string(fp.strVal) == s {
+						return true
+					}
+				}
+				if fp.kind == colPredDictIn && !fp.negated && len(fp.strSet) == len(wantVals) {
+					allMatch := true
+					for _, wv := range wantVals {
+						s, ok := wv.(string)
+						if !ok {
+							allMatch = false
+							break
+						}
+						if _, exists := fp.strSet[s]; !exists {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	for _, ip := range cp.indexPreds {
+		var comps []string
+		for _, idx := range meta.Indexes {
+			if idx.Name == ip.IndexName {
+				comps = indexComponentFields(idx)
+				break
+			}
+		}
+		if len(ip.Prefix) >= len(comps) {
+			return false
+		}
+		for pi, pv := range ip.Prefix {
+			if !hasMatchingDictStringPred(comps[pi], collections.IndexedPredicateEq, pv, nil) {
+				return false
+			}
+		}
+		if !hasMatchingDictStringPred(comps[len(ip.Prefix)], ip.Op, ip.Value, ip.Values) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveTextIndexName(meta collections.CollectionMeta, requested string) (string, error) {
@@ -2100,28 +2256,45 @@ func (cp *CompiledPlan) resolveColumnarFields(meta collections.CollectionMeta) (
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
 		return nil, false
 	}
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
+	fieldIdxByPath := make(map[string]int, len(layout.Fields))
+	ambiguousPath := make(map[string]bool)
+	for fi, f := range layout.Fields {
 		key := f.Path
 		if key == "" {
 			key = f.Name
 		}
 		if key != "" {
-			fieldByPath[key] = f
+			if _, exists := fieldIdxByPath[key]; exists {
+				ambiguousPath[key] = true
+			} else {
+				fieldIdxByPath[key] = fi
+			}
 		}
 	}
 	colFields := make([]string, len(cp.projectedFields))
 	for i, path := range cp.projectedFields {
-		if isMetadataField(path) {
+		if isMetadataField(path) || ambiguousPath[path] {
 			return nil, false
 		}
-		f, ok := fieldByPath[path]
-		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+		fi, ok := fieldIdxByPath[path]
+		if !ok {
+			return nil, false
+		}
+		f := layout.Fields[fi]
+		if f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
 			return nil, false
 		}
 		name := f.Name
 		if name == "" {
 			name = f.Path
+		}
+		for oi, other := range layout.Fields {
+			if oi == fi {
+				continue
+			}
+			if other.Name == path || other.Path == path || other.Name == name || other.Path == name {
+				return nil, false
+			}
 		}
 		colFields[i] = name
 	}

@@ -212,9 +212,15 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 	return out
 }
 
-func resolveZoneLit(e *Expr, _ []Value) Value {
+func resolveZoneLit(e *Expr, params []Value) Value {
+	if e == nil {
+		return NullValue()
+	}
 	if e.Kind == ExprLiteral {
 		return e.Lit
+	}
+	if e.Kind == ExprParamRef && e.ParamIndex >= 0 && e.ParamIndex < len(params) {
+		return params[e.ParamIndex]
 	}
 	return NullValue()
 }
@@ -1184,6 +1190,97 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 	}
 }
 
+// rareIndexedGroupByLimit bounds how many matching secondary-index entries keep
+// an analytical GROUP BY on RouteIndexedRowScan before switching to
+// RouteColumnarScan. Probing via CoveringIndexQueryCount with Limit = limit+1
+// touches zero primary documents and caps work at ~65 index keys.
+const rareIndexedGroupByLimit = 64
+
+func (cp *CompiledPlan) findRareGroupByIndexPredicate(ctx context.Context) (collections.IndexedScalarPredicate, bool) {
+	if cp.col == nil || len(cp.fallbackIndexPreds) == 0 || cp.fallbackIndexCombinator != collections.IndexedPredicateAnd {
+		return collections.IndexedScalarPredicate{}, false
+	}
+	if cp.plan.Unnest != nil || cp.needsFullDoc || cp.scanNeedsRawDoc {
+		return collections.IndexedScalarPredicate{}, false
+	}
+	for _, ip := range cp.fallbackIndexPreds {
+		switch ip.Op {
+		case collections.IndexedPredicateEq:
+			if ip.Value == nil {
+				continue
+			}
+			b := collections.IndexRangeBound{Value: ip.Value, Inclusive: true}
+			res, err := cp.col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
+				IndexName: ip.IndexName,
+				Kind:      collections.CoveringIndexQueryCount,
+				Prefix:    ip.Prefix,
+				Lower:     b,
+				Upper:     b,
+				Limit:     rareIndexedGroupByLimit + 1,
+			})
+			if err == nil && res.Count <= rareIndexedGroupByLimit {
+				return ip, true
+			}
+		case collections.IndexedPredicateIn:
+			if len(ip.Values) == 0 || len(ip.Values) > rareIndexedGroupByLimit {
+				continue
+			}
+			var total int64
+			allOK := true
+			for _, v := range ip.Values {
+				if v == nil {
+					allOK = false
+					break
+				}
+				remaining := int(int64(rareIndexedGroupByLimit+1) - total)
+				if remaining <= 0 {
+					allOK = false
+					break
+				}
+				b := collections.IndexRangeBound{Value: v, Inclusive: true}
+				res, err := cp.col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
+					IndexName: ip.IndexName,
+					Kind:      collections.CoveringIndexQueryCount,
+					Prefix:    ip.Prefix,
+					Lower:     b,
+					Upper:     b,
+					Limit:     remaining,
+				})
+				if err != nil {
+					allOK = false
+					break
+				}
+				total += res.Count
+				if total > rareIndexedGroupByLimit {
+					allOK = false
+					break
+				}
+			}
+			if allOK && total <= rareIndexedGroupByLimit {
+				return ip, true
+			}
+		}
+	}
+	return collections.IndexedScalarPredicate{}, false
+}
+
+// execColumnarFallback falls back from columnar GROUP BY execution when
+// columnar parts are unsupported or unavailable, preferring displaced
+// secondary-index predicates when eligible before falling back to a full
+// parallel projected scan.
+func (cp *CompiledPlan) execColumnarFallback(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	if len(cp.fallbackIndexPreds) > 0 && cp.plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc {
+		if stats != nil {
+			stats.Route = RouteIndexedRowScan
+		}
+		return cp.execIndexedRowScanCoreWithPreds(ctx, stats, nil, cp.fallbackIndexPreds, cp.fallbackIndexCombinator, cp.fallbackIndexResidual)
+	}
+	if stats != nil {
+		stats.Route = RouteParallelProjectedScan
+	}
+	return cp.execParallelProjectedScan(ctx, stats)
+}
+
 func (cp *CompiledPlan) execColumnarGroupBy(
 	ctx context.Context,
 	workers int,
@@ -1191,6 +1288,23 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if rarePred, ok := cp.findRareGroupByIndexPredicate(ctx); ok {
+		// Fetch candidates only from the single conjunct proved bounded (<= 64
+		// index entries), and evaluate the full WHERE filter on those few rows
+		// so a common sibling conjunct never scans or materializes its posting list.
+		residual := cp.fallbackIndexResidual || len(cp.fallbackIndexPreds) > 1
+		if stats != nil {
+			stats.Route = RouteIndexedRowScan
+		}
+		return cp.execIndexedRowScanCoreWithPreds(
+			ctx,
+			stats,
+			nil,
+			[]collections.IndexedScalarPredicate{rarePred},
+			collections.IndexedPredicateAnd,
+			residual,
+		)
+	}
 	if rows, handled, err := cp.tryExecColumnarGroupByFoldedOrEarlyExit(ctx, workers, maxMem, maxScan, stats); handled || err != nil {
 		return rows, err
 	}
@@ -1208,8 +1322,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
 			if err != nil {
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-					stats.Route = RouteParallelProjectedScan
-					return cp.execParallelProjectedScan(ctx, stats)
+					return cp.execColumnarFallback(ctx, stats)
 				}
 				return nil, err
 			}
@@ -1220,22 +1333,19 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	if rows, used, err := cp.tryExecColumnarRadixGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
 	if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
 	if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
@@ -1562,8 +1672,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	})
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return nil, err
 	}
@@ -1586,16 +1695,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if len(nonEmpty) == 0 {
 		stats.MemoryBytesUsed = totalMem.Load()
 		if len(cp.groupKeys) == 0 {
-			emptyRow := make([]Value, len(cp.groupAggs))
-			for i, a := range cp.groupAggs {
-				if a.op == AggCountStar || a.op == AggCount || a.op == AggCountDistinct {
-					emptyRow[i] = Int64Value(0)
-				} else {
-					emptyRow[i] = NullValue()
-				}
+			emptyTbl := arenaGroupTable{
+				keyCount:          0,
+				aggSpecs:          cp.groupAggs,
+				semantics:         cp.opts.NullSemantics,
+				exactIntSumString: cp.opts.ExactIntSumString,
 			}
 			stats.GroupsCreated = 1
-			return cp.finalizeGroupedTuples(ctx, [][]Value{emptyRow}, stats)
+			return cp.finalizeGroupedTuples(ctx, emptyTbl.Finalize(), stats)
 		}
 		return nil, nil
 	}

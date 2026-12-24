@@ -436,76 +436,95 @@ func (db *DB) cacheSystemDictBytes(dictID uint64, dictBytes []byte) {
 	db.systemDictCache.LoadOrStore(dictID, cp)
 }
 
+func loadSystemDictBytesFromTree(tr *tree.Tree, readPtr func(page.ValuePtr) ([]byte, error), dictID uint64) ([]byte, error) {
+	entry, err := tr.GetEntry(SystemDictBytesKey(dictID))
+	if err != nil {
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
+		}
+		return nil, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
+	}
+	if entry.Flags&node.FlagPointer != 0 {
+		if readPtr == nil {
+			return nil, fmt.Errorf("treedb: dict %d requires value log reader", dictID)
+		}
+		val, err := readPtr(entry.ValuePtr)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(val)
+		if binary.BigEndian.Uint64(sum[:8]) != dictID {
+			return nil, fmt.Errorf("treedb: dict %d pointer sha256 mismatch", dictID)
+		}
+		return append([]byte(nil), val...), nil
+	}
+	if len(entry.Value) == 0 {
+		return nil, fmt.Errorf("treedb: dict %d empty inline entry", dictID)
+	}
+	switch entry.Value[0] {
+	case SystemDictEncodingInline:
+		out := append([]byte(nil), entry.Value[1:]...)
+		sum := sha256.Sum256(out)
+		if binary.BigEndian.Uint64(sum[:8]) != dictID {
+			return nil, fmt.Errorf("treedb: dict %d inline sha256 mismatch", dictID)
+		}
+		return out, nil
+	case SystemDictEncodingChunked:
+		chunkCount, totalLen, wantSum, err := DecodeSystemDictChunkHeader(entry.Value)
+		if err != nil {
+			return nil, err
+		}
+		if binary.BigEndian.Uint64(wantSum[:8]) != dictID {
+			return nil, fmt.Errorf("treedb: dict %d chunk header sha256 prefix mismatch", dictID)
+		}
+		out := make([]byte, 0, totalLen)
+		for i := uint32(0); i < chunkCount; i++ {
+			chunkEntry, err := tr.GetEntry(SystemDictChunkKey(dictID, i))
+			if err != nil {
+				return nil, fmt.Errorf("treedb: dict %d chunk %d/%d: %w", dictID, i, chunkCount, err)
+			}
+			if chunkEntry.Flags&(node.FlagTombstone|node.FlagPointer) != 0 {
+				return nil, fmt.Errorf("treedb: dict %d chunk %d invalid flags %#x", dictID, i, chunkEntry.Flags)
+			}
+			out = append(out, chunkEntry.Value...)
+		}
+		if uint32(len(out)) != totalLen {
+			return nil, fmt.Errorf("treedb: dict %d chunk length mismatch: got=%d want=%d", dictID, len(out), totalLen)
+		}
+		gotSum := sha256.Sum256(out)
+		if gotSum != wantSum {
+			return nil, fmt.Errorf("treedb: dict %d chunk sha256 mismatch", dictID)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("treedb: dict %d unsupported encoding tag %#x", dictID, entry.Value[0])
+	}
+}
+
+func loadSystemDictBytesFromRoot(p *pager.Pager, vm *valuelog.Manager, sysRoot uint64, dictID uint64) ([]byte, error) {
+	if dictID == 0 || sysRoot == 0 || p == nil {
+		return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
+	}
+	var set *valuelog.Set
+	if vm != nil {
+		set = vm.CurrentSetNoRefresh()
+		defer func() {
+			if set != nil {
+				_ = vm.Release(set)
+			}
+		}()
+	}
+	reader := newValueReader(set)
+	tr := tree.New(p, reader, sysRoot)
+	return loadSystemDictBytesFromTree(tr, reader.Read, dictID)
+}
+
 func (db *DB) loadSystemDictBytesUncached(dictID uint64) ([]byte, error) {
 	if db.closing.Load() {
 		return nil, ErrClosed
-	}
-	loadFromTree := func(tr *tree.Tree, readPtr func(page.ValuePtr) ([]byte, error)) ([]byte, error) {
-		entry, err := tr.GetEntry(SystemDictBytesKey(dictID))
-		if err != nil {
-			if errors.Is(err, tree.ErrKeyNotFound) {
-				return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
-			}
-			return nil, err
-		}
-		if entry.Flags&node.FlagTombstone != 0 {
-			return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
-		}
-		if entry.Flags&node.FlagPointer != 0 {
-			if readPtr == nil {
-				return nil, fmt.Errorf("treedb: dict %d requires value log reader", dictID)
-			}
-			val, err := readPtr(entry.ValuePtr)
-			if err != nil {
-				return nil, err
-			}
-			sum := sha256.Sum256(val)
-			if binary.BigEndian.Uint64(sum[:8]) != dictID {
-				return nil, fmt.Errorf("treedb: dict %d pointer sha256 mismatch", dictID)
-			}
-			return append([]byte(nil), val...), nil
-		}
-		if len(entry.Value) == 0 {
-			return nil, fmt.Errorf("treedb: dict %d empty inline entry", dictID)
-		}
-		switch entry.Value[0] {
-		case SystemDictEncodingInline:
-			out := append([]byte(nil), entry.Value[1:]...)
-			sum := sha256.Sum256(out)
-			if binary.BigEndian.Uint64(sum[:8]) != dictID {
-				return nil, fmt.Errorf("treedb: dict %d inline sha256 mismatch", dictID)
-			}
-			return out, nil
-		case SystemDictEncodingChunked:
-			chunkCount, totalLen, wantSum, err := DecodeSystemDictChunkHeader(entry.Value)
-			if err != nil {
-				return nil, err
-			}
-			if binary.BigEndian.Uint64(wantSum[:8]) != dictID {
-				return nil, fmt.Errorf("treedb: dict %d chunk header sha256 prefix mismatch", dictID)
-			}
-			out := make([]byte, 0, totalLen)
-			for i := uint32(0); i < chunkCount; i++ {
-				chunkEntry, err := tr.GetEntry(SystemDictChunkKey(dictID, i))
-				if err != nil {
-					return nil, fmt.Errorf("treedb: dict %d chunk %d/%d: %w", dictID, i, chunkCount, err)
-				}
-				if chunkEntry.Flags&(node.FlagTombstone|node.FlagPointer) != 0 {
-					return nil, fmt.Errorf("treedb: dict %d chunk %d invalid flags %#x", dictID, i, chunkEntry.Flags)
-				}
-				out = append(out, chunkEntry.Value...)
-			}
-			if uint32(len(out)) != totalLen {
-				return nil, fmt.Errorf("treedb: dict %d chunk length mismatch: got=%d want=%d", dictID, len(out), totalLen)
-			}
-			gotSum := sha256.Sum256(out)
-			if gotSum != wantSum {
-				return nil, fmt.Errorf("treedb: dict %d chunk sha256 mismatch", dictID)
-			}
-			return out, nil
-		default:
-			return nil, fmt.Errorf("treedb: dict %d unsupported encoding tag %#x", dictID, entry.Value[0])
-		}
 	}
 
 	snap := db.AcquireSnapshot()
@@ -515,7 +534,7 @@ func (db *DB) loadSystemDictBytesUncached(dictID uint64) ([]byte, error) {
 			return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
 		}
 		tr := tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
-		return loadFromTree(tr, snap.reader.Read)
+		return loadSystemDictBytesFromTree(tr, snap.reader.Read, dictID)
 	}
 	// Fallback when AcquireSnapshot returns nil (early open/recovery before
 	// initialState is published, or reader-registry refusal on a live DB).
@@ -524,21 +543,7 @@ func (db *DB) loadSystemDictBytesUncached(dictID uint64) ([]byte, error) {
 		return nil, err
 	}
 	defer db.releaseIndexWithDrain(idx, false)
-	if sysRoot == 0 {
-		return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
-	}
-	var set *valuelog.Set
-	if db.valueLogManager != nil {
-		set = db.valueLogManager.CurrentSetNoRefresh()
-		defer func() {
-			if set != nil {
-				_ = db.valueLogManager.Release(set)
-			}
-		}()
-	}
-	reader := newValueReader(set)
-	tr := tree.New(idx.pager, reader, sysRoot)
-	return loadFromTree(tr, reader.Read)
+	return loadSystemDictBytesFromRoot(idx.pager, db.valueLogManager, sysRoot, dictID)
 }
 
 var (

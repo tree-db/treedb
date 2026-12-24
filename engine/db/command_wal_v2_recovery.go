@@ -191,6 +191,10 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 					_ = reader.Close()
 					return nil, nil, commitlog.ErrCorrupt
 				}
+				if partial.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable && partial.Envelope.LSN <= appliedLSN {
+					_ = reader.Close()
+					return nil, nil, fmt.Errorf("%w: covered incomplete durable command frame lsn=%d applied=%d", commitlog.ErrCorrupt, partial.Envelope.LSN, appliedLSN)
+				}
 				if lsnErr := acceptPhysicalLSN(partial.Envelope.LSN); lsnErr != nil {
 					_ = reader.Close()
 					return nil, nil, lsnErr
@@ -215,6 +219,12 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 						return nil, nil, lsnErr
 					}
 					if tailEnv.LSN > appliedLSN {
+						if tailEnv.DurabilityClass == commitlog.CommandDurabilityDurable {
+							if valErr := commitlog.ValidateStreamTerminalTornTail(segment.path, start, maxSegmentBytes); valErr != nil {
+								_ = reader.Close()
+								return nil, nil, valErr
+							}
+						}
 						frames = append(frames, commandWALV2PhysicalFrame{
 							Envelope: tailEnv,
 							Coordinate: commandWALV2Coordinate{
@@ -346,6 +356,41 @@ func (e *CommandWALV2RecoveryRequiredError) Error() string {
 
 func (e *CommandWALV2RecoveryRequiredError) Unwrap() error { return ErrRecoveryRequired }
 
+// CommandWALTornDurableTailError reports a terminal torn durable WAL record
+// strictly above the durable frontier with no following complete record.
+// Open fails closed by default; callers may inspect this error and explicitly
+// invoke DropTerminalTornDurableWALRecord to drop only this terminal record
+// after backing up its raw bytes.
+type CommandWALTornDurableTailError struct {
+	Segment         string
+	SegmentPath     string
+	LSN             uint64
+	DurableFrontier uint64
+	StartOffset     int64
+	EndOffset       int64
+}
+
+func (e *CommandWALTornDurableTailError) Error() string {
+	if e == nil {
+		return commitlog.ErrCorrupt.Error()
+	}
+	seg := e.Segment
+	if seg == "" && e.SegmentPath != "" {
+		seg = filepath.Base(e.SegmentPath)
+	}
+	return fmt.Sprintf(
+		"%v: terminal torn durable WAL tail (no complete record follows): segment=%s lsn=%d durable_frontier=%d offset=%d..%d",
+		commitlog.ErrCorrupt,
+		seg,
+		e.LSN,
+		e.DurableFrontier,
+		e.StartOffset,
+		e.EndOffset,
+	)
+}
+
+func (e *CommandWALTornDurableTailError) Unwrap() error { return commitlog.ErrCorrupt }
+
 // classifyCommandWALV2Frames is a pure recovery decision. Its input must have
 // passed V2 envelope/fence decoding; dependency existence is deliberately
 // supplied separately so all frames through the durable horizon can be
@@ -398,6 +443,20 @@ func classifyCommandWALV2Frames(frames []commandWALV2PhysicalFrame, applied uint
 		atOrBelowFrontier := lsn <= result.DurableFrontier || (!expectedOverflow && expected <= result.DurableFrontier)
 		if frame.Incomplete {
 			if atOrBelowFrontier || frame.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable {
+				if !atOrBelowFrontier && !duplicate && i == len(ordered)-1 && frame.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable {
+					seg := ""
+					if frame.Coordinate.SourceSegment != "" {
+						seg = filepath.Base(frame.Coordinate.SourceSegment)
+					}
+					return result, &CommandWALTornDurableTailError{
+						Segment:         seg,
+						SegmentPath:     frame.Coordinate.SourceSegment,
+						LSN:             lsn,
+						DurableFrontier: result.DurableFrontier,
+						StartOffset:     frame.Coordinate.StartOffset,
+						EndOffset:       frame.Coordinate.EndOffset,
+					}
+				}
 				return result, fmt.Errorf("%w: incomplete command frame lsn=%d durable_frontier=%d", commitlog.ErrCorrupt, lsn, result.DurableFrontier)
 			}
 			if discardAt < 0 {

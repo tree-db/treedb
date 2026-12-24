@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
+
+	"treedb.dev/internal/crypto"
 )
 
 const (
@@ -488,6 +491,67 @@ func inspectCommandFrameV2TerminalTailFromFile(f *os.File, segmentStart int64) (
 	}
 	env, err = decodeCommandFrameV2TailIdentity(header)
 	return env, logicalSize, err
+}
+
+// ValidateStreamTerminalTornTail verifies that a stream WAL terminal tear at
+// segmentStart has an outer record length consistent with the V2 frame header's
+// declared section lengths and within EffectiveMaxFrameSize(maxSegmentBytes),
+// ensuring an inflated outer length cannot hide a complete successor frame in
+// the same stream segment.
+func ValidateStreamTerminalTornTail(path string, segmentStart int64, maxSegmentBytes int64) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	fileSize := info.Size()
+	if segmentStart < 0 || segmentStart+segmentHeaderSize > fileSize {
+		return ErrCorrupt
+	}
+	var segHdr [segmentHeaderSize]byte
+	if _, err := f.ReadAt(segHdr[:], segmentStart); err != nil {
+		return err
+	}
+	rawOuter := binary.LittleEndian.Uint32(segHdr[0:4])
+	if rawOuter&segmentFlagCompressed != 0 {
+		return ErrCommandWALV2CompressedRecordUnsupported
+	}
+	encrypted := rawOuter&segmentFlagEncrypted != 0
+	outerLen := uint64(rawOuter & segmentLenMask)
+	maxFrame := uint64(EffectiveMaxFrameSize(maxSegmentBytes))
+	if outerLen < uint64(commandFrameHeaderSize) || (maxFrame > 0 && outerLen > maxFrame) {
+		return fmt.Errorf("%w: stream terminal tail outer length=%d out of bounds (max=%d)", ErrCorrupt, outerLen, maxFrame)
+	}
+	available := uint64(fileSize - segmentStart - segmentHeaderSize)
+	if available >= outerLen {
+		return fmt.Errorf("%w: stream terminal tail available=%d is not truncated relative to outer length=%d", ErrCorrupt, available, outerLen)
+	}
+	if available < uint64(commandFrameHeaderSize) {
+		return nil
+	}
+	var hdr [commandFrameHeaderSize]byte
+	if _, err := f.ReadAt(hdr[:], segmentStart+segmentHeaderSize); err != nil {
+		return err
+	}
+	if _, err := decodeCommandFrameV2TailIdentity(hdr[:]); err != nil {
+		return err
+	}
+	payloadLen := uint64(binary.LittleEndian.Uint32(hdr[56:60]))
+	extRefsLen := uint64(binary.LittleEndian.Uint32(hdr[60:64]))
+	precondLen := uint64(binary.LittleEndian.Uint32(hdr[64:68]))
+	assertLen := uint64(binary.LittleEndian.Uint32(hdr[68:72]))
+	expectedOuterLen := uint64(commandFrameHeaderSize) + payloadLen + extRefsLen + precondLen + assertLen
+	if encrypted {
+		expectedOuterLen += uint64(crypto.FrameOverhead)
+	}
+	if outerLen != expectedOuterLen {
+		return fmt.Errorf("%w: stream terminal tail outer length=%d mismatches V2 header declared length=%d", ErrCorrupt, outerLen, expectedOuterLen)
+	}
+	return nil
 }
 
 func decodeCommandFrameV2TailIdentity(header []byte) (CommandEnvelope, error) {

@@ -47,6 +47,7 @@ Commands:
   leafgen-plan    Advanced: print explicit leaf-generation pack plan
   leafgen-pack    Advanced: pack sealed leaf generations only (requires -rw)
   leafgen-gc      Advanced: delete unreachable sealed leaf generations only (requires -rw)
+  wal-drop-torn-tail  Advanced: inspect or explicitly drop a single terminal torn durable WAL record (read-only by default; pass -apply -backup PATH)
   get             Get a single key
   keys            List keys in a range/prefix
   scan            Scan keys and values in a range/prefix (requires -allow-values)
@@ -119,6 +120,8 @@ func main() {
 		runLeafGenerationPack(dir, args)
 	case "leafgen-gc":
 		runLeafGenerationGC(dir, args)
+	case "wal-drop-torn-tail":
+		runWALDropTornTail(dir, args)
 	case "get":
 		runGet(dir, args)
 	case "keys":

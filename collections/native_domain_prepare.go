@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"strings"
+
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
@@ -27,71 +29,100 @@ func prepareNativeDomainUpdateObserved(base *nativeDomainState, name string, bas
 	return prepareNativeDomainUpdateObservedWithAdmit(base, name, baseRoot, interpretation, policy, entries, allocator, nil, reportProjection, false, nil)
 }
 
-func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
-	if allocator == nil {
+func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
+	if allocator == nil || name == "" || interpretation == 0 {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
 	prepareOpts := memtable.COWPrepareOptions{
 		KnownBrandNewKeys: knownBrandNewKeys,
 		PrebuiltBulk:      prebuiltBulk,
 	}
-	var root *memtable.COWRoot
-	var err error
 	if base != nil {
 		if name != base.name || interpretation != base.interpretation || baseRoot != base.baseRoot || policy != base.storagePolicy {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
 		if base.pending != nil {
-			root, err = base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
-			if err != nil {
-				return nil, err
-			}
+			return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
 		}
 	}
-	if root == nil {
-		writer, werr := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
-		if werr != nil {
-			return nil, werr
-		}
-		var prepared *memtable.COWPrepared
-		if reportProjection {
-			prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
-		} else {
-			prepared, err = writer.Prepare(entries, prepareOpts)
-		}
-		if err != nil {
-			retirement := writer.Close()
-			writer = nil
-			retirement.Drain()
-			return nil, err
-		}
-		root = prepared.Publish()
-		prepared = nil
+	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
+	if err != nil {
+		return nil, err
+	}
+	var prepared *memtable.COWPrepared
+	if reportProjection {
+		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
+	} else {
+		prepared, err = writer.Prepare(entries, prepareOpts)
+	}
+	if err != nil {
 		retirement := writer.Close()
 		writer = nil
 		retirement.Drain()
+		return nil, err
 	}
-	valAlloc, _ := allocator.(nativeExternalValueAllocator)
-	if valAlloc == nil && admit == nil {
-		admit = func(bytes uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(bytes) }
+	root := prepared.Publish()
+	prepared = nil
+	retirement := writer.Close()
+	writer = nil
+	retirement.Drain()
+	return root, nil
+}
+
+func newNativeDomainStateFromPreparedRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, root *memtable.COWRoot, refund *cowbtree.OwnedMapRefund) *nativeDomainState {
+	ownedName := "primary"
+	if name != "primary" {
+		ownedName = strings.Clone(name)
 	}
-	domain, err := newNativeDomainStateWithValueAllocator(name, baseRoot, interpretation, policy, root, valAlloc, admit)
+	domain := &nativeDomainState{
+		name:           ownedName,
+		baseRoot:       baseRoot,
+		catalogRoot:    baseRoot,
+		interpretation: interpretation,
+		storagePolicy:  policy,
+		pending:        root,
+		refund:         refund,
+	}
+	domain.refs.Store(1)
+	if base != nil {
+		domain.catalogRoot = base.catalogRoot
+		domain.sourceGeneration = base.sourceGeneration
+		if base.typed != nil {
+			base.typed.retain()
+			domain.typed = base.typed
+		}
+		if base.captured != nil {
+			base.captured.retain()
+			domain.captured = base.captured
+		}
+	}
+	return domain
+}
+
+func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
+	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	if err != nil {
+		return nil, err
+	}
+	charge := nativeDomainStateCharge(name)
+	var refund *cowbtree.OwnedMapRefund
+	if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+		refund, err = admitNativeOwnedMapRefund(charge, valAlloc, nil)
+	} else if admit != nil {
+		refund, err = admitNativeOwnedMapRefund(charge, nil, admit)
+	} else {
+		var lease *memtable.COWExternalLease
+		lease, err = allocator.AdmitNativeBytes(charge)
+		if err == nil {
+			refund = new(cowbtree.OwnedMapRefund)
+			refund.Init(lease)
+		}
+	}
 	if err != nil {
 		retirement := root.Release()
 		root = nil
 		retirement.Drain()
 		return nil, err
 	}
-	if base != nil {
-		domain.catalogRoot = base.catalogRoot
-		domain.sourceGeneration = base.sourceGeneration
-		base.typed.retain()
-		domain.typed = base.typed
-	}
-	if base != nil && base.captured != nil {
-		base.captured.retain()
-		domain.captured = base.captured
-	}
-	root = nil // original source edge transfers only after descriptor success
-	return domain, nil
+	return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil
 }

@@ -5211,7 +5211,10 @@ func validateCommandWALSegmentsStoreID(segments []logSegment, rootStoreID uint64
 
 // recover reads meta pages and restores state.
 func (db *DB) recover() error {
-	idx := db.idx.Load()
+	return db.recoverIndexGen(db.idx.Load())
+}
+
+func (db *DB) recoverIndexGen(idx *indexGen) error {
 	if idx == nil || idx.pager == nil {
 		return errors.New("missing pager")
 	}

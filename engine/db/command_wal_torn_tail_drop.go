@@ -16,6 +16,7 @@ import (
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
 	"treedb.dev/internal/valuelog"
+	"treedb.dev/internal/zipper"
 )
 
 // TornDurableWALDropWarning explains the inherent ambiguity of dropping a
@@ -149,12 +150,22 @@ func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDur
 }
 
 func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDropPlan, []byte, error) {
-	appliedLSN, frameCipher, err := readRecoveredAppliedCommandLSN(opts)
+	appliedLSN, storeID, frameCipher, err := readRecoveredAppliedCommandLSN(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ValidateStoreIDGate(opts.Dir, storeID); err != nil {
+		return nil, nil, err
+	}
+	expectedStoreID, err := effectiveStoreIDForWALValidation(opts.Dir, storeID)
 	if err != nil {
 		return nil, nil, err
 	}
 	segments, err := listRecoverySegmentsWithOptions(opts.Dir, true)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, frameCipher); err != nil {
 		return nil, nil, err
 	}
 	physicalFrames, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, appliedLSN, opts.WALMaxSegmentBytes, frameCipher, false)
@@ -252,31 +263,35 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	}, raw, nil
 }
 
-func readRecoveredAppliedCommandLSN(opts Options) (uint64, *crypto.FrameCipher, error) {
+func readRecoveredAppliedCommandLSN(opts Options) (uint64, uint64, *crypto.FrameCipher, error) {
 	if err := applyReadOnlyDefaults(&opts); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
+	}
+	requiresDependencyDirectory, err := requiredFormatFeatureEnabled(opts.Dir, RequiredFeatureDependencyDirectoryV2)
+	if err != nil {
+		return 0, 0, nil, err
 	}
 	var frameCipher *crypto.FrameCipher
 	if opts.EncryptionKeyRing != nil {
 		var fcErr error
 		frameCipher, fcErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
 		if fcErr != nil {
-			return 0, nil, fcErr
+			return 0, 0, nil, fcErr
 		}
 	}
 	idxPath := filepath.Join(opts.Dir, indexFileName)
 	if _, err := os.Stat(idxPath); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	if err := resolveIndexChunkSize(&opts); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
 		PrefetchOnRead: opts.PagerPrefetchOnRead,
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	defer func() { _ = p.Close() }()
 	p.SetVerifyOnRead(opts.VerifyOnRead)
@@ -286,39 +301,51 @@ func readRecoveredAppliedCommandLSN(opts Options) (uint64, *crypto.FrameCipher, 
 	layout := resolveStorageLayout(opts.Dir)
 	vm, err := valuelog.NewReadOnlyManagerForBoundedRecoveryWithStableResourcePinRegistry(layout.valueVLogDir, valueLogIdentityPins)
 	if err != nil {
-		return 0, nil, wrapReadOnlyValueLogRecoveryError(err)
+		return 0, 0, nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
 	defer func() { _ = vm.Close() }()
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
 	}
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
-		return 0, nil, wrapReadOnlyValueLogRecoveryError(err)
+		return 0, 0, nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
 
-	gen := &indexGen{id: 1, pager: p, allocator: freelist.New(p, 0)}
+	alloc := freelist.New(p, 0)
+	z := zipper.New(p, alloc)
+	gen := &indexGen{id: 1, pager: p, allocator: alloc, zipper: z}
 	db := &DB{
-		dir:                  opts.Dir,
-		readOnly:             true,
-		frameCipher:          frameCipher,
-		valueLogManager:      vm,
-		valueLogIdentityPins: valueLogIdentityPins,
-		idxAll:               map[uint64]*indexGen{gen.id: gen},
-		idxNext:              gen.id + 1,
+		dependencyDirectoryRequiredFeature: requiresDependencyDirectory,
+		dir:                                opts.Dir,
+		readOnly:                           true,
+		frameCipher:                        frameCipher,
+		valueLogManager:                    vm,
+		valueLogIdentityPins:               valueLogIdentityPins,
+		idxAll:                             map[uint64]*indexGen{gen.id: gen},
+		idxNext:                            gen.id + 1,
 	}
-	db.idx.Store(gen)
 	if err := db.attachPrimaryArenaV5(gen, opts); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	defer func() {
+		for i := range db.durableRoot.slotResources {
+			if db.durableRoot.slotResources[i] != nil {
+				db.durableRoot.slotResources[i].Release()
+				db.durableRoot.slotResources[i] = nil
+			}
+		}
 		if gen.primary != nil {
+			if db.durableRoot.primary != nil {
+				_ = db.releaseOriginalPrimaryRuntimeV5(gen.primary, db.durableRoot.primary)
+				db.durableRoot.primary = nil
+			}
 			_ = gen.primary.Close()
 		}
 	}()
-	if err := db.recover(); err != nil {
-		return 0, nil, err
+	if err := db.recoverIndexGen(gen); err != nil {
+		return 0, 0, nil, err
 	}
-	return db.meta.AppliedCommandLSN, frameCipher, nil
+	return db.meta.AppliedCommandLSN, db.storeID, frameCipher, nil
 }
 
 func writeAndSyncTornTailBackup(backupPath string, raw []byte) error {

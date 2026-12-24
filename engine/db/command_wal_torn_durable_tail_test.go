@@ -474,6 +474,159 @@ func TestTornDurableTail_RefusesWhenHigherLSNOrBelowFrontier(t *testing.T) {
 			t.Fatalf("segment mutated when backup creation failed")
 		}
 	})
+
+	t.Run("foreign_store_id_refused_without_mutation", func(t *testing.T) {
+		if !commitlog.FixedWALCreationSupported() {
+			t.Skip("fixed-container publication is unsupported on this platform")
+		}
+		dir := t.TempDir()
+		restoreAPFS := commitlog.UseFixedWALOnAPFSForTest(WALDirPath(dir))
+		defer restoreAPFS()
+
+		opts := Options{
+			Dir:                          dir,
+			Durability:                   DurabilityDurable,
+			CommandWAL:                   true,
+			JournalLanes:                 1,
+			CommandWALSegmentTargetBytes: 4 << 20,
+		}
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := database.SetSync([]byte("base"), []byte("val")); err != nil {
+			_ = database.Close()
+			t.Fatalf("SetSync: %v", err)
+		}
+		if err := database.Checkpoint(); err != nil {
+			_ = database.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		applied := database.meta.AppliedCommandLSN
+		storeID := database.storeID
+		if storeID == 0 {
+			_ = database.Close()
+			t.Fatalf("expected non-zero storeID")
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Write a fixed WAL segment tagged with a FOREIGN StoreID containing a
+		// terminal torn durable record.
+		foreignStoreID := storeID + 1
+		if foreignStoreID == 0 {
+			foreignStoreID = 1
+		}
+		j, err := commitlog.OpenCommandJournal(WALDirPath(dir), commitlog.CommandJournalOptions{
+			InitialLSN:         applied,
+			SegmentSeq:         10,
+			SegmentTargetBytes: 4 << 20,
+			StoreID:            foreignStoreID,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(foreign): %v", err)
+		}
+		segPath := j.ActivePath()
+		if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("foreign-ack"), []byte("v1"))); err != nil {
+			_ = j.Close()
+			t.Fatalf("AppendCommand(1): %v", err)
+		}
+		if err := j.Sync(); err != nil {
+			_ = j.Close()
+			t.Fatalf("Sync(1): %v", err)
+		}
+		if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("foreign-torn"), bytes.Repeat([]byte("F"), 256))); err != nil {
+			_ = j.Close()
+			t.Fatalf("AppendCommand(2): %v", err)
+		}
+		if err := j.Sync(); err != nil {
+			_ = j.Close()
+			t.Fatalf("Sync(2): %v", err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatalf("Close foreign journal: %v", err)
+		}
+		tearLastFixedWALExtentZeroPayloadAndFooter(t, segPath)
+		before, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile foreign seg: %v", err)
+		}
+
+		if _, err := InspectTerminalTornDurableWALRecord(opts); !errors.Is(err, ErrStoreIdentityMismatch) {
+			t.Fatalf("Inspect(foreign StoreID) err=%v want ErrStoreIdentityMismatch", err)
+		}
+		backupPath := filepath.Join(t.TempDir(), "foreign.bak")
+		if _, err := DropTerminalTornDurableWALRecord(opts, backupPath); !errors.Is(err, ErrStoreIdentityMismatch) {
+			t.Fatalf("Drop(foreign StoreID) err=%v want ErrStoreIdentityMismatch", err)
+		}
+		if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("refused foreign-StoreID drop created backup file")
+		}
+		after, err := os.ReadFile(segPath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("refused foreign-StoreID drop mutated segment (err=%v)", err)
+		}
+	})
+}
+
+func TestPrimaryArena_TornTerminalDurableTail_InspectAndDrop(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                          dir,
+		Durability:                   DurabilityDurable,
+		CommandWAL:                   true,
+		IndexPrimaryDirectory:        true,
+		JournalLanes:                 1,
+		CommandWALSegmentTargetBytes: 1 << 20,
+	}
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(primary): %v", err)
+	}
+	if err := database.SetSync([]byte("primary-ack"), []byte("primary-val")); err != nil {
+		_ = database.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		_ = database.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	applied := database.meta.AppliedCommandLSN
+	if err := database.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	ackLSN := applied + 1
+	tornLSN := applied + 2
+	segPath := filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 10))
+	writeStreamSegmentWithTornTail(t, segPath, ackLSN, tornLSN, commitlog.CommandDurabilityDurable)
+
+	plan, err := InspectTerminalTornDurableWALRecord(opts)
+	if err != nil {
+		t.Fatalf("InspectTerminalTornDurableWALRecord(primary): %v", err)
+	}
+	if plan.LSN != tornLSN || plan.DurableFrontier != ackLSN {
+		t.Fatalf("unexpected primary plan: %+v", plan)
+	}
+
+	backupPath := filepath.Join(t.TempDir(), "primary-torn.bak")
+	res, err := DropTerminalTornDurableWALRecord(opts, backupPath)
+	if err != nil {
+		t.Fatalf("DropTerminalTornDurableWALRecord(primary): %v", err)
+	}
+	if res.LSN != tornLSN {
+		t.Fatalf("unexpected primary drop result: %+v", res)
+	}
+
+	recovered, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(primary) after drop: %v", err)
+	}
+	defer recovered.Close()
+	if got, err := recovered.Get([]byte("primary-ack")); err != nil || !bytes.Equal(got, []byte("primary-val")) {
+		t.Fatalf("Get(primary-ack)=%q err=%v want primary-val", got, err)
+	}
 }
 
 func TestFixedWALTDBWAL4_TornTerminalDurableTail_IgnoresStaleReuseBytes(t *testing.T) {

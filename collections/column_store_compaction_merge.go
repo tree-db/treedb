@@ -212,7 +212,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	if err != nil {
 		return nil, false, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 	if err != nil {
 		return nil, false, err
 	}
@@ -426,7 +426,7 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	if err != nil {
 		return false, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 	if err != nil {
 		return false, err
 	}

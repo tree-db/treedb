@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/storagemaintenance"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -302,5 +308,451 @@ func TestCompressPolicyFSSTDictV2ParsersRoundTrip(t *testing.T) {
 		if got := decoded.Reverse["url"][code]; got != s {
 			t.Fatalf("reverse[%d]=%q want %q", code, got, s)
 		}
+	}
+}
+
+func TestCompressPolicyCP8EncodingsValidateAndRoundTripPreparedState(t *testing.T) {
+	i64Field := TypedStorageField{Name: "cnt", Path: "cnt", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueInt64}
+	i32Field := TypedStorageField{Name: "i32", Path: "i32", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueInt32}
+	u32Field := TypedStorageField{Name: "u32", Path: "u32", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueUint32}
+	u64Field := TypedStorageField{Name: "u64", Path: "u64", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueUint64}
+	f32Field := TypedStorageField{Name: "f32", Path: "f32", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueFloat32, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian}
+	f64Field := TypedStorageField{Name: "f64", Path: "f64", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueDouble, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian}
+	vecField := TypedStorageField{Name: "emb", Path: "emb", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4}
+
+	cases := []struct {
+		name  string
+		field TypedStorageField
+		def   typedcolumn.ColumnDefinition
+		vals  any
+		req   typedColumnPreparedColumnRequest
+	}{
+		{
+			name:  "int64_pco",
+			field: i64Field,
+			def:   typedcolumn.ColumnDefinition{Name: "cnt", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []int64 { out := make([]int64, 64); for i := range out { out[i] = int64(i * 17) }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "int64_delta_bitpack",
+			field: i64Field,
+			def:   typedcolumn.ColumnDefinition{Name: "cnt", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingDeltaBitpack, Compression: typedcolumn.CompressionNone},
+			vals:  func() []int64 { out := make([]int64, 64); for i := range out { out[i] = int64(1000 + i) }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "int32_pco",
+			field: i32Field,
+			def:   typedcolumn.ColumnDefinition{Name: "i32", Type: typedcolumn.ColumnTypeInt32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []int32 { out := make([]int32, 64); for i := range out { out[i] = int32(i * 5) }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: i32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "uint32_pco",
+			field: u32Field,
+			def:   typedcolumn.ColumnDefinition{Name: "u32", Type: typedcolumn.ColumnTypeUint32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []uint32 { out := make([]uint32, 64); for i := range out { out[i] = uint32(i * 9) }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: u32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "uint64_pco",
+			field: u64Field,
+			def:   typedcolumn.ColumnDefinition{Name: "u64", Type: typedcolumn.ColumnTypeUint64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []uint64 { out := make([]uint64, 64); for i := range out { out[i] = uint64(i * 13) }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: u64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "float32_pco",
+			field: f32Field,
+			def:   typedcolumn.ColumnDefinition{Name: "f32", Type: typedcolumn.ColumnTypeFloat32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []float32 { out := make([]float32, 64); for i := range out { out[i] = float32(i) * 0.5 }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: f32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "float64_pco",
+			field: f64Field,
+			def:   typedcolumn.ColumnDefinition{Name: "f64", Type: typedcolumn.ColumnTypeFloat64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
+			vals:  func() []float64 { out := make([]float64, 64); for i := range out { out[i] = float64(i) * 0.25 }; return out }(),
+			req:   typedColumnPreparedColumnRequest{Field: f64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+		{
+			name:  "float32_vector_bytesplit_minlz",
+			field: vecField,
+			def:   typedcolumn.ColumnDefinition{Name: "emb", Type: typedcolumn.ColumnTypeFloat32Vector, Encoding: typedcolumn.EncodingByteSplitFloat32Vector, Compression: typedcolumn.CompressionMinLZ, FixedWidthElements: 4},
+			vals: func() []float32 {
+				out := make([]float32, 64*4)
+				for i := range out {
+					out[i] = 1.0 + float32(i%4)*0.125
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: vecField, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateTypedColumnProductionDefinition(tc.field, tc.def); err != nil {
+				t.Fatalf("validateTypedColumnProductionDefinition: %v", err)
+			}
+			const n = 64
+			ids := make([]int64, n)
+			for i := range ids {
+				ids[i] = int64(i + 1)
+			}
+			batch := typedcolumn.Batch{
+				Rows:    n,
+				Columns: map[string][]int64{typedColumnAdapterPrimaryIDColumn: ids},
+			}
+			switch v := tc.vals.(type) {
+			case []int64:
+				batch.Columns[tc.def.Name] = v
+			case []int32:
+				batch.Int32Columns = map[string][]int32{tc.def.Name: v}
+			case []uint32:
+				batch.Uint32Columns = map[string][]uint32{tc.def.Name: v}
+			case []uint64:
+				batch.Uint64Columns = map[string][]uint64{tc.def.Name: v}
+			case []float32:
+				if tc.def.Type == typedcolumn.ColumnTypeFloat32Vector {
+					batch.Float32Vectors = map[string][]float32{tc.def.Name: v}
+				} else {
+					batch.Float32Columns = map[string][]float32{tc.def.Name: v}
+				}
+			case []float64:
+				batch.Float64Columns = map[string][]float64{tc.def.Name: v}
+			}
+			part, err := typedcolumn.BuildColumnPart(1, typedcolumn.Options{
+				SchemaVersion:     1,
+				SchemaMode:        typedcolumn.ColumnSchemaFixed,
+				PartPolicy:        typedcolumn.ColumnPartPolicy{RowsPerGranule: n},
+				Columns:           []typedcolumn.ColumnDefinition{{Name: typedColumnAdapterPrimaryIDColumn, Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingDeltaVarint}, tc.def},
+				LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{Columns: []string{typedColumnAdapterPrimaryIDColumn}},
+			}, batch)
+			if err != nil {
+				t.Fatalf("BuildColumnPart: %v", err)
+			}
+			if err := validateTypedColumnProductionPartColumnLayout(tc.field, part.Columns[tc.def.Name]); err != nil {
+				t.Fatalf("validateTypedColumnProductionPartColumnLayout: %v", err)
+			}
+			image, err := typedcolumn.BuildColumnPartImage(part, typedcolumn.ColumnPartImageOptions{SectionCompression: typedcolumn.CompressionNone})
+			if err != nil {
+				t.Fatalf("BuildColumnPartImage: %v", err)
+			}
+			adapterCols, err := typedColumnAdapterColumnsForFieldsWithOptions([]TypedStorageField{tc.field}, typedColumnAdapterOptions{AutoCodec: true, DefaultCompressionOnlySupported: true})
+			if err != nil {
+				t.Fatalf("typedColumnAdapterColumnsForFieldsWithOptions: %v", err)
+			}
+			if err := validateTypedColumnAdapterImageSchema(part, adapterCols, 1); err != nil {
+				t.Fatalf("validateTypedColumnAdapterImageSchema: %v", err)
+			}
+			ref := ColumnAssetRef{Kind: ColumnAssetKindTCS1TypedColumnPart, Namespace: "test", Generation: 1, PartID: image.PartID, FileID: 1, Length: int64(len(image.Bytes))}
+			physical := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "test", Generation: 1, PartID: columnPhysicalRowAssetPartID, FileID: 1, Length: int64(len(image.Bytes))}
+			readRange := func(offset, length int, _ bool) ([]byte, error) {
+				return image.Bytes[offset : offset+length], nil
+			}
+			prepared, diag, err := typedColumnPreparePartStateFromRanges(ref, physical, image.Rows, image.Rows, []TypedStorageField{tc.field}, 1, []typedColumnPreparedColumnRequest{tc.req}, readRange, nil)
+			if err != nil {
+				t.Fatalf("typedColumnPreparePartStateFromRanges: %v", err)
+			}
+			if prepared == nil || prepared.Columns[tc.def.Name] == nil {
+				t.Fatalf("prepared state missing column %q (diag=%+v)", tc.def.Name, diag)
+			}
+		})
+	}
+
+	t.Run("standalone_validators_reject_compression", func(t *testing.T) {
+		denseVec := TypedStorageField{Name: "u8v", Path: "u8v", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueUint8Vector, ElementsPerRow: 4}
+		denseDef := typedcolumn.ColumnDefinition{Name: "u8v", Type: typedcolumn.ColumnTypeUint8Vector, Encoding: typedcolumn.EncodingRawUint8Vector, FixedWidthElements: 4, Compression: typedcolumn.CompressionZSTD}
+		if err := validateTypedColumnProductionDenseNumericVectorDefinition(denseVec, denseDef); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("dense vector standalone validator err=%v want unsupported", err)
+		}
+		fixedBytes := TypedStorageField{Name: "fb", Path: "fb", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueByteVector, BytesPerRow: 4}
+		fixedDef := typedcolumn.ColumnDefinition{Name: "fb", Type: typedcolumn.ColumnTypeFixedBytes, Encoding: typedcolumn.EncodingRawFixedBytes, FixedWidthElements: 4, Compression: typedcolumn.CompressionLZ4}
+		if err := validateTypedColumnProductionFixedBytesDefinition(fixedBytes, fixedDef); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("fixed bytes standalone validator err=%v want unsupported", err)
+		}
+		packed := TypedStorageField{Name: "pb", Path: "pb", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValuePackedBitVector, ElementsPerRow: 8, BitsPerElement: 1}
+		packedDef := typedcolumn.ColumnDefinition{Name: "pb", Type: typedcolumn.ColumnTypePackedBitVector, Encoding: typedcolumn.EncodingRawPackedBitVector, FixedWidthElements: 8, BitsPerElement: 1, Compression: typedcolumn.CompressionSnappy}
+		if err := validateTypedColumnProductionPackedUintVectorDefinition(packed, packedDef); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("packed uint vector standalone validator err=%v want unsupported", err)
+		}
+	})
+}
+
+func TestCompressPolicyColumnGraphDefaultKeepsIndexedVectorRaw(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	const dims = 8
+	meta := &CollectionMeta{
+		Name: "cp9b_graph_raw_vec",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                       true,
+				CompressionPolicy:             TypedColumnTieredAutoCodec,
+				TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
+				Columns: []ColumnStoreColumn{
+					{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: dims},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{Name: "embedding_idx", Field: "embedding", Dimensions: dims, Metric: VectorMetricCosine, Strategy: VectorIndexStrategyColumnGraph},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const nRows = 128
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	for i := 0; i < nRows; i++ {
+		vec := make([]float32, dims)
+		for j := range vec {
+			// Highly compressible repeated structure so AutoCodec would pick ByteSplit if unpinned.
+			vec[j] = 1.0 + float32(j)*0.001
+		}
+		ids[i] = []byte(fmt.Sprintf("d%04d", i))
+		raw, err := json.Marshal(map[string]any{"id": i + 1, "embedding": vec})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		docs[i] = raw
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	state, closeState, err := col.loadColumnStoreCompactionState(context.Background())
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+		col.db.ColumnAssetRootDir(),
+		state.cfg.AssetManager.Namespace,
+		ColumnAssetReadIntegrityVerify,
+	)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+	}
+	defer func() { _ = readCache.close() }()
+
+	checked := 0
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		partRec, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if partRec.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || partRec.AssetRef.PartID != typedColumnPartAssetPartID {
+			continue
+		}
+		raw, err := readCache.read(partRec.AssetRef, nil)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		projected, err := columnVectorGraphTypedColumnProjectionPart(state.cfg, img)
+		if err != nil {
+			t.Fatalf("columnVectorGraphTypedColumnProjectionPart: %v", err)
+		}
+		cert, err := typedcolumn.CertifyColumnPartLayoutContractFromImage(img)
+		if err != nil {
+			t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+		}
+		certCol, ok := cert.Column("embedding")
+		if !ok {
+			t.Fatal("missing embedding certification")
+		}
+		sec, err := columnVectorGraphTypedColumnVectorSection(img, "embedding")
+		if err != nil {
+			t.Fatalf("columnVectorGraphTypedColumnVectorSection: %v", err)
+		}
+		if err := validateColumnVectorGraphTypedColumnDenseVectorSection(projected, sec, certCol, "embedding", nRows, dims); err != nil {
+			t.Fatalf("validateColumnVectorGraphTypedColumnDenseVectorSection: %v", err)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one typed_column_part for column_graph collection")
+	}
+}
+
+func TestCompressPolicyTieredCompactBalanceOffTriggersCheckCodec(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := ac2TieredAutoCodecConfig(TypedColumnTieredAutoCodec, "")
+	col := ac2CreateCollection(t, mgr, "cp9b_balance_off_checkcodec", cfg)
+	ids, docs, _ := ac2MakeMixedDocs(0, 512, 9302)
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Switch metadata to BalanceOff + CompressionGoalAuto + TypedColumnCompression="none"
+	// against the existing compressed L0 part (updating the manifest header schema hash
+	// and identity checksum to match) and verify countUncompactedL0Generations flags it
+	// for codec rewrite via checkCodec.
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	baseRoot := state.baseRoot
+	rootName := state.rootName
+	snap := state.manifest
+	origRecords := make([]columnManifestRecord, len(state.records))
+	for i, rec := range state.records {
+		origRecords[i] = columnManifestRecord{key: append([]byte(nil), rec.key...), value: append([]byte(nil), rec.value...)}
+	}
+	closeState()
+
+	meta := col.currentMeta().copy()
+	meta.Options.ColumnStore.BalanceProfile = CompressionBalanceOff
+	meta.Options.ColumnStore.CompressionGoal = CompressionGoalAuto
+	meta.Options.ColumnStore.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+	meta.Options.ColumnStore.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+	normalizedCfg, err := normalizeColumnStoreConfig(meta.Name, meta.Options.ColumnStore)
+	if err != nil {
+		t.Fatalf("normalizeColumnStoreConfig: %v", err)
+	}
+	encIn := ColumnPublishManifestEncodeInput{
+		Collection:        snap.Collection,
+		ColumnStore:       *normalizedCfg,
+		Operation:         snap.Operation,
+		AppliedCommandLSN: snap.AppliedCommandLSN,
+	}
+	var newHeader []byte
+	updatedRecords := make([]columnManifestRecord, len(origRecords))
+	for i, rec := range origRecords {
+		if bytes.Equal(rec.key, columnManifestHeaderRecordKeyBytes) {
+			newHeader = append([]byte(nil), rec.value...)
+			binary.BigEndian.PutUint64(newHeader[len(newHeader)-48:len(newHeader)-40], normalizedCfg.SchemaHash)
+			updatedRecords[i] = columnManifestRecord{key: rec.key, value: newHeader}
+		} else {
+			updatedRecords[i] = rec
+		}
+	}
+	if len(newHeader) == 0 {
+		t.Fatal("missing manifest header record")
+	}
+	activeRecords, err := activeColumnManifestRecordsForScan(updatedRecords, snap.Generation)
+	if err != nil {
+		t.Fatalf("activeColumnManifestRecordsForScan: %v", err)
+	}
+	normalizedCfg.ActiveManifest.Checksum = checksumColumnManifestRecords(encIn, snap.Generation, activeRecords)
+	if normalizedCfg.RecoveryAuthoritativeManifest != nil {
+		rec := *normalizedCfg.ActiveManifest
+		normalizedCfg.RecoveryAuthoritativeManifest = &rec
+	}
+	meta.Options.ColumnStore = normalizedCfg
+	encodedMeta, err := encodeCollectionMeta(*meta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	deltaEntries := []systemTargetEntry{
+		{key: append([]byte(nil), columnManifestHeaderRecordKeyBytes...), value: newHeader},
+		{key: []byte(columnManifestIdentityRecordKey), value: encodeColumnManifestIdentityRecord(*normalizedCfg.ActiveManifest)},
+	}
+	if bytes.Compare(deltaEntries[0].key, deltaEntries[1].key) > 0 {
+		deltaEntries[0], deltaEntries[1] = deltaEntries[1], deltaEntries[0]
+	}
+	if _, _, err := d.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
+		storagemaintenance.ColumnAssetRewritePlan(),
+		[]backenddb.StorageMaintenanceRootDeltaPublishInput{{
+			BaseRoot: baseRoot,
+			Iter:     &systemTargetIterator{entries: deltaEntries},
+		}},
+		nil,
+		func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return buildSystemDeltaIterator(map[string][]byte{
+				systemCollectionMetaKey(meta.Name): encodedMeta,
+				systemCollectionRootKey(rootName):  encodeRootID(rootIDs[0]),
+			})
+		},
+	); err != nil {
+		t.Fatalf("PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder: %v", err)
+	}
+	col.setMetaPtr(meta)
+
+	summary, err := col.countUncompactedL0Generations(ctx, 1, false, ColumnStoreTypedColumnCompressionNone, false, false)
+	if err != nil {
+		t.Fatalf("countUncompactedL0Generations: %v", err)
+	}
+	if summary.recompressParts == 0 {
+		t.Fatalf("expected BalanceOff + GoalAuto + none to flag compressed L0 part via checkCodec, got summary=%+v", summary)
+	}
+}
+
+func TestCompressPolicyAggregateMetadataHonorsOff(t *testing.T) {
+	entries := make([]columnAggregateMetadataEntry, 128)
+	for i := range entries {
+		entries[i] = columnAggregateMetadataEntry{
+			Group: fmt.Sprintf("group_%02d_repeated_prefix_value", i%8),
+			Hour:  i % 24,
+			Count: i + 1,
+			Min:   1,
+			Max:   int64(i + 1),
+		}
+	}
+	asset := columnAggregateMetadataAsset{
+		Collection:    "events",
+		Namespace:     "ns",
+		Generation:    1,
+		PartID:        1,
+		AggregateName: "agg",
+		GroupColumn:   "grp",
+		ValueColumn:   "val",
+		Rows:          128,
+		Entries:       entries,
+	}
+	headerSize := columnAggregateMetadataHeaderEncodedSize(asset)
+
+	rawOff, err := encodeColumnAggregateMetadataAssetWithPolicy(asset, CompressionBalanceOff, CompressionGoalAuto)
+	if err != nil {
+		t.Fatalf("encode(BalanceOff): %v", err)
+	}
+	if got := rawOff[headerSize]; got != tcamV5CodecRaw {
+		t.Fatalf("BalanceOff codec=%d want raw(%d)", got, tcamV5CodecRaw)
+	}
+
+	rawGoalOff, err := encodeColumnAggregateMetadataAssetWithPolicy(asset, CompressionBalanceAuto, CompressionGoalOff)
+	if err != nil {
+		t.Fatalf("encode(GoalOff): %v", err)
+	}
+	if got := rawGoalOff[headerSize]; got != tcamV5CodecRaw {
+		t.Fatalf("GoalOff codec=%d want raw(%d)", got, tcamV5CodecRaw)
+	}
+
+	rawAuto, err := encodeColumnAggregateMetadataAssetWithPolicy(asset, CompressionBalanceAuto, CompressionGoalAuto)
+	if err != nil {
+		t.Fatalf("encode(Auto): %v", err)
+	}
+	if got := rawAuto[headerSize]; got != tcamV5CodecMinLZChunked {
+		t.Fatalf("Auto codec=%d want minlz(%d)", got, tcamV5CodecMinLZChunked)
 	}
 }

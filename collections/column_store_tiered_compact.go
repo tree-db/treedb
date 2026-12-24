@@ -2018,7 +2018,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 		if validCodec {
 			prepCfg := state.cfg.copy()
 			allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, targetCodec)
-			effectiveGoalOff := prepCfg.CompressionGoal == CompressionGoalOff
+			effectiveGoalOff := prepCfg.BalanceProfile == CompressionBalanceOff || prepCfg.CompressionGoal == CompressionGoalOff
 			isAutoTarget = !allowCompactionZSTD && !effectiveGoalOff && prepCfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
 			if isAutoTarget || effectiveGoalOff || allowCompactionZSTD || prepCfg.TypedColumnCompression != state.cfg.TypedColumnCompression {
 				if isAutoTarget {
@@ -2040,7 +2040,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 					if sortErr != nil {
 						return columnCompactionScanSummary{}, sortErr
 					}
-					adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+					adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 					if optErr != nil {
 						return columnCompactionScanSummary{}, optErr
 					}

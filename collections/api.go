@@ -16454,7 +16454,7 @@ func (c *Collection) insertBatchNoIndex(
 				overlappedTypedPrepWG.Add(1)
 				go func() {
 					defer overlappedTypedPrepWG.Done()
-					typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+					typedBatch, prepErr := prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows), vectorIndexFieldsFromMeta(initMeta))
 					if prepErr != nil {
 						overlappedTypedPrepErr = prepErr
 						return
@@ -16491,7 +16491,7 @@ func (c *Collection) insertBatchNoIndex(
 					overlappedTypedPrepErr = prepErr
 					return
 				}
-				typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+				typedBatch, prepErr := prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows), vectorIndexFieldsFromMeta(initMeta))
 				if prepErr != nil {
 					overlappedTypedPrepErr = prepErr
 					return

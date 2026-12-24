@@ -1961,37 +1961,37 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		var compBuf []byte
 		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
 		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
-			if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
-				t.Fatalf("write frame 1: %v", err)
-			}
-			if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
-				t.Fatalf("write frame 2: %v", err)
-			}
-			if err := bw.Flush(); err != nil {
-				t.Fatalf("flush: %v", err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatalf("close writer: %v", err)
-			}
+		if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
+			t.Fatalf("write frame 1: %v", err)
+		}
+		if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
+			t.Fatalf("write frame 2: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
 
-			stream, err := openGlobalSortSpillStream(path)
-			if err != nil {
-				t.Fatalf("openGlobalSortSpillStream: %v", err)
-			}
-			defer func() { _ = stream.close() }()
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
 
-			got1, ok, err := stream.nextChunk()
-			if err != nil || !ok || !bytes.Equal(got1, p1) {
-				t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
-			}
-			got2, ok, err := stream.nextChunk()
-			if err != nil || !ok || !bytes.Equal(got2, p2) {
-				t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
-			}
-			if _, ok, err := stream.nextChunk(); err != nil || ok {
-				t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
-			}
-		})
+		got1, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got1, p1) {
+			t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
+		}
+		got2, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got2, p2) {
+			t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+		}
+		if _, ok, err := stream.nextChunk(); err != nil || ok {
+			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
+		}
+	})
 }
 
 func TestGlobalSortMergePhase1InMemBetweenPerWorkerAndTotalBudget(t *testing.T) {

@@ -216,7 +216,7 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 		}
 		var preparedTypedImage *preparedTypedColumnPartImage
 		if columnStoreHasTypedColumnPartOwners(*cfg) {
-			typedBatch, prepErr := prepareTypedColumnPartBatchFromCompactBucketViewForConfig(*cfg, 0, view, maxWorkers, opts.compactScratch)
+			typedBatch, prepErr := prepareTypedColumnPartBatchFromCompactBucketViewForConfigWithVectorIndexFields(*cfg, 0, view, maxWorkers, opts.compactScratch, vectorIndexFieldsFromMeta(meta))
 			if prepErr != nil {
 				return nil, prepErr
 			}
@@ -329,7 +329,7 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	if useBulkAtomicCommit && hasPreDecoded && omittedDocuments {
 		var preparedTypedImage *preparedTypedColumnPartImage
 		if columnStoreHasTypedColumnPartOwners(*cfg) {
-			typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, orderedDeclaredRows))
+			typedBatch, prepErr := prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, orderedDeclaredRows), vectorIndexFieldsFromMeta(meta))
 			if prepErr != nil {
 				return nil, prepErr
 			}
@@ -470,7 +470,7 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	}()
 	if retained.declaredRowsReady && len(retained.declaredRows) == len(entries) {
 		if columnStoreHasTypedColumnPartOwners(*cfg) {
-			typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
+			typedBatch, err = prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows), vectorIndexFieldsFromMeta(meta))
 			if err != nil {
 				return nil, err
 			}

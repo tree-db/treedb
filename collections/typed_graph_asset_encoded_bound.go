@@ -81,7 +81,7 @@ func typedGraphColumnEncodedBound(input columnWritePublishInput) (int64, error) 
 	if input.metadataOnly || input.operation == ColumnPublishOperationDelete || len(input.documents) == 0 {
 		return total, nil
 	}
-	encoded, err := typedColumnPublicationFP32EncodedBound(*cfg, len(input.documents))
+	encoded, err := typedColumnPublicationFP32EncodedBoundWithVectorIndexFields(*cfg, len(input.documents), vectorIndexFieldsFromMeta(input.meta))
 	if err != nil {
 		return 0, err
 	}

@@ -278,7 +278,7 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 				caps.Reducers.Int64Streaming = true
 			}
 		}
-	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint:
+	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack:
 		caps.Layout.Kind = LayoutVariableWidth
 		caps.Layout.VariableWidth = true
 		caps.Layout.Endian = EndianCodecDefined
@@ -291,6 +291,28 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 			caps.Pruning.OrderedMinMax = true
 			caps.Pruning.ValueRows = true
 		}
+	case typedcolumn.EncodingPCO:
+		caps.Layout.Kind = LayoutVariableWidth
+		caps.Layout.VariableWidth = true
+		caps.Layout.Endian = EndianCodecDefined
+		caps.DirectView = DirectViewCapability{Eligible: false, Reason: ReasonVariableWidthNoDirectView, RequiresUncompressed: true, RequiresRowCount: true, RequiresNoNulls: true, RequiresNoDefaults: true, ValidationBoundary: "prepare"}
+		if desc.Logical == columnsemantics.LogicalInt64 && desc.Physical == typedcolumn.ColumnTypeInt64 && !caps.Wrappers.Nullable {
+			caps.Reducers.Int64Streaming = true
+			caps.Reducers.Int64NumericAggregate = true
+			caps.Stats.MinMax = true
+			caps.Stats.Sum = true
+			caps.Pruning.OrderedMinMax = true
+			caps.Pruning.ValueRows = true
+		} else if !caps.Wrappers.Nullable && (desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32) {
+			caps.Stats.MinMax = true
+			caps.Stats.Sum = true
+			caps.Pruning.OrderedMinMax = true
+		}
+	case typedcolumn.EncodingByteSplitFloat32Vector:
+		caps.Layout.Kind = LayoutVariableWidth
+		caps.Layout.VariableWidth = true
+		caps.Layout.Endian = EndianCodecDefined
+		caps.DirectView = DirectViewCapability{Eligible: false, Reason: ReasonVariableWidthNoDirectView, RequiresUncompressed: true, RequiresRowCount: true, RequiresNoNulls: true, RequiresNoDefaults: true, ValidationBoundary: "prepare"}
 	case typedcolumn.EncodingNullableInt64:
 		caps.Layout.Kind = LayoutWrapper
 		caps.Layout.VariableWidth = true
@@ -1156,7 +1178,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	switch physical {
 	case typedcolumn.ColumnTypeInt64:
 		switch encoding {
-		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingNullableInt64:
+		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeLowCardinalityCode:
@@ -1170,9 +1192,9 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeFloat32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeFloat64:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat64
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat64 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeInt8:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt8
 	case typedcolumn.ColumnTypeUint8:
@@ -1182,17 +1204,17 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	case typedcolumn.ColumnTypeUint16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint16
 	case typedcolumn.ColumnTypeInt32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeUint32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeUint64:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint64
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint64 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeFloat16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat16
 	case typedcolumn.ColumnTypeBFloat16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawBFloat16
 	case typedcolumn.ColumnTypeFloat32Vector:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32Vector
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32Vector || encoding == typedcolumn.EncodingByteSplitFloat32Vector
 	case typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector, typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector, typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector, typedcolumn.ColumnTypeUint64Vector, typedcolumn.ColumnTypeInt64Vector, typedcolumn.ColumnTypeFloat16Vector, typedcolumn.ColumnTypeBFloat16Vector, typedcolumn.ColumnTypeFloat64Vector:
 		want, ok := typedcolumn.DenseFixedWidthVectorEncoding(physical)
 		return ReasonEncodingPhysicalMismatch, ok && encoding == want

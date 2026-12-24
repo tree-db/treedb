@@ -6373,7 +6373,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}
-			adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+			adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}
@@ -6389,12 +6389,13 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 				return ColumnPublishPreparedAssets{}, err
 			}
 			if !usedFast {
-				preparedTypedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(
+				preparedTypedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(
 					cfg,
 					typedColumnPartAssetPartID,
 					view,
 					nil,
 					allowCompactionZSTD,
+					vectorIndexFieldsFromMeta(state.meta),
 				)
 				if err != nil {
 					return ColumnPublishPreparedAssets{}, err

@@ -122,7 +122,7 @@ func nativeOrdinaryGraphPendingSourceCodec(meta CollectionMeta) (nativeOrdinaryG
 	if err != nil {
 		return 0, err
 	}
-	opts, err := typedColumnPublicationAdapterOptionsFromConfig(cfg, typedColumnPartAssetPartID, fields, sortKey)
+	opts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, typedColumnPartAssetPartID, fields, sortKey, false, vectorIndexFieldsFromMeta(meta))
 	if err != nil {
 		return 0, err
 	}

@@ -406,7 +406,7 @@ func (c *Collection) ConsolidateColumnAggregateMetadata(ctx context.Context) (Co
 			Rows:              totalAssetRows,
 			Entries:           entries,
 		}
-		encoded, err := encodeColumnAggregateMetadataAsset(consolidated)
+		encoded, err := encodeColumnAggregateMetadataAssetWithPolicy(consolidated, state.cfg.BalanceProfile, state.cfg.CompressionGoal)
 		if err != nil {
 			return stats, fmt.Errorf("collections: aggregate rollup encode %q: %w", aggregate.Name, err)
 		}

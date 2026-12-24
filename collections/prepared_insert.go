@@ -657,7 +657,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		}
 	}()
 	if columnStoreHasTypedColumnPartOwners(*cfg) {
-		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
+		typedBatch, err = prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows), vectorIndexFieldsFromMeta(meta))
 		if err != nil {
 			if retained.semanticStreamBlocks != nil {
 				resetCollectionRunTable(retained.semanticStreamBlocks)

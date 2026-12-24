@@ -29,13 +29,18 @@ func typedColumnPublicationAdapterOptionsFromConfig(cfg ColumnStoreConfig, partI
 }
 
 func typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg ColumnStoreConfig, partID uint64, fields []TypedStorageField, sortKey []ColumnSortKey, allowCompactionZSTD bool) (typedColumnAdapterOptions, error) {
+	return typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, partID, fields, sortKey, allowCompactionZSTD, nil)
+}
+
+func typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg ColumnStoreConfig, partID uint64, fields []TypedStorageField, sortKey []ColumnSortKey, allowCompactionZSTD bool, vectorIndexFields map[string]struct{}) (typedColumnAdapterOptions, error) {
 	opts := typedColumnAdapterOptions{
-		Collection:    "",
-		Namespace:     cfg.AssetManager.Namespace,
-		SchemaVersion: uint32(cfg.SchemaHash),
-		PartID:        partID,
-		Fields:        fields,
-		SortKey:       sortKey,
+		Collection:        "",
+		Namespace:         cfg.AssetManager.Namespace,
+		SchemaVersion:     uint32(cfg.SchemaHash),
+		PartID:            partID,
+		Fields:            fields,
+		SortKey:           sortKey,
+		VectorIndexFields: vectorIndexFields,
 	}
 	if err := applyTypedColumnProductionCompressionPolicy(cfg, allowCompactionZSTD, &opts); err != nil {
 		return typedColumnAdapterOptions{}, err

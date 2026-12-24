@@ -726,6 +726,20 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 	return validateTypedColumnProductionDefinition(field, *def)
 }
 
+func vectorIndexFieldsFromMeta(meta CollectionMeta) map[string]struct{} {
+	var out map[string]struct{}
+	for _, idx := range meta.VectorIndexes {
+		if (idx.Strategy != "" && idx.Strategy != VectorIndexStrategyColumnGraph) || idx.Field == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{}, len(meta.VectorIndexes))
+		}
+		out[idx.Field] = struct{}{}
+	}
+	return out
+}
+
 func (opts typedColumnAdapterOptions) isVectorIndexedField(field TypedStorageField) bool {
 	if len(opts.VectorIndexFields) == 0 {
 		return false
@@ -2064,10 +2078,21 @@ func typedColumnAdapterValidateStoredDefinition(field TypedStorageField, want ty
 }
 
 func typedColumnAdapterRequiresExactStoredEncoding(field TypedStorageField) bool {
-	if field.ValueType == ColumnStoreValueInt64 && !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault {
-		return false
+	if field.Nullable {
+		return true
 	}
-	return true
+	switch field.ValueType {
+	case ColumnStoreValueInt64:
+		return field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault
+	case ColumnStoreValueFloat32Vector:
+		return false
+	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64:
+		return false
+	case ColumnStoreValueFloat32, ColumnStoreValueDouble:
+		return field.FixedWidthEncoding != ColumnFixedWidthEncodingLittleEndian
+	default:
+		return true
+	}
 }
 
 func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32) error {
@@ -2121,6 +2146,10 @@ func (p *typedColumnAdapterPart) buildImage() (typedcolumn.ColumnPartImage, erro
 
 // imageOptions is shared by the actual encoder and its encoded-size proof.
 func typedColumnPublicationFP32EncodedBound(cfg ColumnStoreConfig, rows int) (int64, error) {
+	return typedColumnPublicationFP32EncodedBoundWithVectorIndexFields(cfg, rows, nil)
+}
+
+func typedColumnPublicationFP32EncodedBoundWithVectorIndexFields(cfg ColumnStoreConfig, rows int, vectorIndexFields map[string]struct{}) (int64, error) {
 	fields := columnStoreTypedColumnPartFields(cfg)
 	if len(fields) != 1 || fields[0].ValueType != ColumnStoreValueFloat32Vector {
 		return 0, ErrHybridSearchUnsupported
@@ -2129,7 +2158,7 @@ func typedColumnPublicationFP32EncodedBound(cfg ColumnStoreConfig, rows int) (in
 	if err != nil {
 		return 0, err
 	}
-	opts, err := typedColumnPublicationAdapterOptionsFromConfig(cfg, typedColumnPartAssetPartID, fields, sortKey)
+	opts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, typedColumnPartAssetPartID, fields, sortKey, false, vectorIndexFields)
 	if err != nil {
 		return 0, err
 	}

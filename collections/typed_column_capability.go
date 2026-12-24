@@ -225,13 +225,21 @@ func validateTypedColumnProductionDefinition(field TypedStorageField, def typedc
 		err = validateTypedColumnProductionInt64Definition(field, def)
 	case ColumnStoreValueFloat32:
 		if field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && !field.Nullable {
-			err = requireTypedColumnProductionTypeEncoding(field, def, typedcolumn.ColumnTypeFloat32, typedcolumn.EncodingRawFloat32)
+			if def.Type != typedcolumn.ColumnTypeFloat32 {
+				err = typedColumnProductionTypeMismatch(field, def, typedcolumn.ColumnTypeFloat32)
+			} else if def.Encoding != typedcolumn.EncodingRawFloat32 && def.Encoding != typedcolumn.EncodingPCO {
+				err = typedColumnProductionEncodingMismatch(field, def, typedcolumn.EncodingRawFloat32)
+			}
 		} else {
 			err = validateTypedColumnProductionInt64CarrierDefinition(field, def, typedcolumn.ColumnTypeInt64)
 		}
 	case ColumnStoreValueDouble:
 		if field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && !field.Nullable {
-			err = requireTypedColumnProductionTypeEncoding(field, def, typedcolumn.ColumnTypeFloat64, typedcolumn.EncodingRawFloat64)
+			if def.Type != typedcolumn.ColumnTypeFloat64 {
+				err = typedColumnProductionTypeMismatch(field, def, typedcolumn.ColumnTypeFloat64)
+			} else if def.Encoding != typedcolumn.EncodingRawFloat64 && def.Encoding != typedcolumn.EncodingPCO {
+				err = typedColumnProductionEncodingMismatch(field, def, typedcolumn.EncodingRawFloat64)
+			}
 		} else {
 			err = validateTypedColumnProductionInt64CarrierDefinition(field, def, typedcolumn.ColumnTypeInt64)
 		}
@@ -242,8 +250,10 @@ func validateTypedColumnProductionDefinition(field TypedStorageField, def typedc
 	case ColumnStoreValueFloat32Vector:
 		if field.Nullable {
 			err = fmt.Errorf("%w: nullable float32_vector field %q is unsupported", errTypedColumnProductionLayoutUnsupported, field.Path)
-		} else if e := requireTypedColumnProductionTypeEncoding(field, def, typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingRawFloat32Vector); e != nil {
-			err = e
+		} else if def.Type != typedcolumn.ColumnTypeFloat32Vector {
+			err = typedColumnProductionTypeMismatch(field, def, typedcolumn.ColumnTypeFloat32Vector)
+		} else if def.Encoding != typedcolumn.EncodingRawFloat32Vector && def.Encoding != typedcolumn.EncodingByteSplitFloat32Vector {
+			err = typedColumnProductionEncodingMismatch(field, def, typedcolumn.EncodingRawFloat32Vector)
 		} else if def.FixedWidthElements <= 0 {
 			err = fmt.Errorf("%w: float32_vector field %q requires positive fixed_width_elements", errTypedColumnProductionLayoutUnsupported, field.Path)
 		}
@@ -325,7 +335,11 @@ func validateTypedColumnProductionInt64Definition(field TypedStorageField, def t
 		return nil
 	}
 	switch def.Encoding {
-	case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint:
+	case typedcolumn.EncodingRawInt64,
+		typedcolumn.EncodingDeltaVarint,
+		typedcolumn.EncodingDoubleDeltaVarint,
+		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingPCO:
 		return nil
 	default:
 		return typedColumnProductionEncodingMismatch(field, def, typedcolumn.EncodingDeltaVarint)
@@ -419,7 +433,7 @@ func validateTypedColumnProductionDenseNumericVectorDefinition(field TypedStorag
 	if def.FixedWidthElements != field.ElementsPerRow {
 		return fmt.Errorf("%w: %s field %q fixed_width_elements=%d want elements_per_row=%d", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path, def.FixedWidthElements, field.ElementsPerRow)
 	}
-	return nil
+	return validateTypedColumnProductionCompressionForField(field, def)
 }
 
 func validateTypedColumnProductionFixedBytesDefinition(field TypedStorageField, def typedcolumn.ColumnDefinition) error {
@@ -438,7 +452,7 @@ func validateTypedColumnProductionFixedBytesDefinition(field TypedStorageField, 
 	if def.BitsPerElement != 0 {
 		return fmt.Errorf("%w: byte_vector field %q bits_per_element=%d want 0", errTypedColumnProductionLayoutUnsupported, field.Path, def.BitsPerElement)
 	}
-	return nil
+	return validateTypedColumnProductionCompressionForField(field, def)
 }
 
 func validateTypedColumnProductionPackedUintVectorDefinition(field TypedStorageField, def typedcolumn.ColumnDefinition) error {
@@ -464,7 +478,7 @@ func validateTypedColumnProductionPackedUintVectorDefinition(field TypedStorageF
 	if def.BitsPerElement != wantBits {
 		return fmt.Errorf("%w: %s field %q bits_per_element=%d want %d", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path, def.BitsPerElement, wantBits)
 	}
-	return nil
+	return validateTypedColumnProductionCompressionForField(field, def)
 }
 
 func validateTypedColumnProductionPrimitiveScalarDefinition(field TypedStorageField, def typedcolumn.ColumnDefinition) error {
@@ -475,8 +489,13 @@ func validateTypedColumnProductionPrimitiveScalarDefinition(field TypedStorageFi
 	if field.Nullable {
 		return fmt.Errorf("%w: nullable %s field %q is unsupported", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path)
 	}
-	if err := requireTypedColumnProductionTypeEncoding(field, def, wantType, wantEncoding); err != nil {
-		return err
+	if def.Type != wantType {
+		return typedColumnProductionTypeMismatch(field, def, wantType)
+	}
+	pcoAllowed := def.Encoding == typedcolumn.EncodingPCO &&
+		(field.ValueType == ColumnStoreValueInt32 || field.ValueType == ColumnStoreValueUint32 || field.ValueType == ColumnStoreValueUint64)
+	if def.Encoding != wantEncoding && !pcoAllowed {
+		return typedColumnProductionEncodingMismatch(field, def, wantEncoding)
 	}
 	if def.FixedWidthElements != 0 {
 		return fmt.Errorf("%w: %s field %q requires fixed_width_elements=0", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path)
@@ -622,7 +641,11 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 		return fmt.Errorf("%w: primary-id column %q type=%s want type=%s", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Type, typedcolumn.ColumnTypeInt64)
 	}
 	switch column.Definition.Encoding {
-	case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint:
+	case typedcolumn.EncodingRawInt64,
+		typedcolumn.EncodingDeltaVarint,
+		typedcolumn.EncodingDoubleDeltaVarint,
+		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingPCO:
 	default:
 		return fmt.Errorf("%w: primary-id column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
 	}

@@ -299,6 +299,16 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	rootPub := db.rootPublication
 	db.mu.RUnlock()
 
+	isReplacedCoordinatorClosed := func(err error) bool {
+		if !errors.Is(err, rootpublication.ErrClosed) || db.closing.Load() {
+			return false
+		}
+		db.mu.RLock()
+		replaced := db.idx.Load() != stable.idx || db.rootPublication != rootPub
+		db.mu.RUnlock()
+		return replaced
+	}
+
 	var coordinator *rootpublication.Coordinator
 	if rootPub != nil {
 		coordinator = rootPub.coordinator
@@ -307,6 +317,9 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	if coordinator != nil {
 		coordinatorView, err = coordinator.CaptureReachability()
 		if err != nil {
+			if isReplacedCoordinatorClosed(err) {
+				return nil, true, nil, 0, nil
+			}
 			return nil, false, nil, 0, publicRootPublicationErrorV1(err)
 		}
 	}
@@ -328,6 +341,11 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 
 	db.durablePublishMu.Lock()
 	db.rootReuseMu.RLock()
+	if db.idx.Load() != stable.idx {
+		db.rootReuseMu.RUnlock()
+		db.durablePublishMu.Unlock()
+		return nil, true, nil, 0, nil
+	}
 	sourceCapacity, capacityErr := checkedRetainedCapacity(5, len(db.durableRoot.ambiguous))
 	var ambiguousCharge, sourceCharge uint64
 	if capacityErr == nil {
@@ -477,7 +495,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	set.oldestRegistryID, set.idx = oldestRegistryID, stable.idx
 	if coordinator != nil {
 		if err := coordinator.RevalidateReachability(coordinatorView.Epoch); err != nil {
-			if errors.Is(err, rootpublication.ErrInvalidCandidate) {
+			if errors.Is(err, rootpublication.ErrInvalidCandidate) || isReplacedCoordinatorClosed(err) {
 				return nil, true, nil, 0, nil
 			}
 			return nil, false, nil, 0, publicRootPublicationErrorV1(err)

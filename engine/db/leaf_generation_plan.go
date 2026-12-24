@@ -387,8 +387,8 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	if err := opts.MaintenanceLimits.admitSnapshot(ctx, snap); err != nil {
 		return plan, err
 	}
-	if !db.readOnly {
-		db.flushDeferredLeafGenerationRecordLengthIndexes()
+	if !db.readOnly && !opts.MaintenanceLimits.enabled() {
+		db.flushDeferredLeafGenerationRecordLengthIndexesWithContext(ctx)
 	}
 
 	if manifest == nil || snap.state == nil {

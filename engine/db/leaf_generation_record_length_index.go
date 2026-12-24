@@ -295,15 +295,25 @@ func (db *DB) queueDeferredLeafGenerationRecordLengthIndexes(rawFileIDs []uint32
 }
 
 func (db *DB) flushDeferredLeafGenerationRecordLengthIndexes() {
-	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(false)
+	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(context.Background(), false)
+}
+
+func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesWithContext(ctx context.Context) {
+	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(ctx, false)
 }
 
 func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesOnClose() {
-	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(true)
+	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(context.Background(), true)
 }
 
-func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesWithMode(teardown bool) {
+func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesWithMode(ctx context.Context, teardown bool) {
 	if db == nil || db.readOnly {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return
 	}
 	db.leafGenerationRecordLengthMu.Lock()
@@ -330,30 +340,38 @@ func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesWithMode(teardown bo
 		live = append(live, rawFileID)
 	}
 	if len(live) > 0 {
-		if teardown {
-			db.leafGenerationCloseTeardownScan.Store(true)
-			defer db.leafGenerationCloseTeardownScan.Store(false)
-		}
-		db.persistLeafGenerationRecordLengthIndexes(live)
+		db.persistLeafGenerationRecordLengthIndexesWithMode(ctx, live, teardown)
 	}
 }
 
 func (db *DB) persistLeafGenerationRecordLengthIndex(rawFileID uint32) (sourceErr, indexErr error) {
+	return db.persistLeafGenerationRecordLengthIndexWithMode(context.Background(), rawFileID, false)
+}
+
+func (db *DB) persistLeafGenerationRecordLengthIndexWithMode(ctx context.Context, rawFileID uint32, teardown bool) (sourceErr, indexErr error) {
 	if db == nil || db.readOnly || rawFileID == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		db.queueDeferredLeafGenerationRecordLengthIndexes([]uint32{rawFileID})
 		return nil, nil
 	}
 	idx, ok := db.loadLeafGenerationRecordLengthIndex(rawFileID)
 	if !ok {
 		var err error
-		idx, err = db.scanLeafGenerationRecordLengthIndexFromDisk(rawFileID)
+		idx, err = db.scanLeafGenerationRecordLengthIndexFromDiskWithMode(ctx, rawFileID, teardown)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
 			if isTransientLeafGenerationExtentCheckErr(err) {
-				// Close() snapshot-admission refusal or concurrent root-capture
-				// staleness is transient, not source corruption; requeue for a
-				// later/Close flush instead of retaining a permanent error.
+				// Close() snapshot-admission refusal, caller cancellation, or
+				// concurrent root-capture staleness is transient, not source
+				// corruption; requeue for a later/Close flush instead of
+				// retaining a permanent error.
 				db.queueDeferredLeafGenerationRecordLengthIndexes([]uint32{rawFileID})
 				return nil, nil
 			}
@@ -365,14 +383,21 @@ func (db *DB) persistLeafGenerationRecordLengthIndex(rawFileID uint32) (sourceEr
 }
 
 func (db *DB) scanLeafGenerationRecordLengthIndexFromDisk(rawFileID uint32) (*leafGenerationRecordLengthIndex, error) {
+	return db.scanLeafGenerationRecordLengthIndexFromDiskWithMode(context.Background(), rawFileID, false)
+}
+
+func (db *DB) scanLeafGenerationRecordLengthIndexFromDiskWithMode(ctx context.Context, rawFileID uint32, teardown bool) (*leafGenerationRecordLengthIndex, error) {
 	if db == nil || rawFileID == 0 {
 		return &leafGenerationRecordLengthIndex{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	path := leafGenerationFallbackPath(db.dir, rawFileID)
 	var validator func(recordOff, size int64) (bool, error)
 	if db.idx.Load() != nil && db.state.Load() != nil {
 		validator = func(recordOff, size int64) (bool, error) {
-			return db.isLeafGenerationRecordCommitted(rawFileID, recordOff, size)
+			return db.isLeafGenerationRecordCommittedWithMode(ctx, rawFileID, recordOff, size, teardown)
 		}
 	}
 	return scanLeafGenerationRecordLengthIndexPathWithValidator(
@@ -383,10 +408,19 @@ func (db *DB) scanLeafGenerationRecordLengthIndexFromDisk(rawFileID uint32) (*le
 }
 
 func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size int64) (bool, error) {
+	return db.isLeafGenerationRecordCommittedWithMode(context.Background(), rawFileID, recordOff, size, false)
+}
+
+func (db *DB) isLeafGenerationRecordCommittedWithMode(ctx context.Context, rawFileID uint32, recordOff, size int64, teardown bool) (bool, error) {
 	if db == nil || rawFileID == 0 {
 		return true, nil
 	}
-	teardown := db.leafGenerationCloseTeardownScan.Load()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
 	var (
 		snap      *Snapshot
 		reader    tree.ValueLogReader
@@ -513,7 +547,10 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 		appendSysRoot(r.SystemRootPageID)
 	}
 	for _, sysRootID := range sysRoots {
-		descs, err := vacuumCollectCollectionRootDescriptorsWithContext(context.Background(), snap.idx.pager, reader, sysRootID)
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		descs, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, snap.idx.pager, reader, sysRootID)
 		if err != nil {
 			return true, fmt.Errorf("leaf generation extent check: collect collection descriptors for system root %d: %w", sysRootID, err)
 		}
@@ -543,6 +580,9 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	stack = append(stack, roots...)
 	committed := false
 	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		pageID := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if pageID == 0 {
@@ -618,7 +658,10 @@ var (
 )
 
 func isTransientLeafGenerationExtentCheckErr(err error) bool {
-	return errors.Is(err, errLeafGenerationExtentCheckClosing) || errors.Is(err, ErrRecoverableRootSetStale)
+	return errors.Is(err, errLeafGenerationExtentCheckClosing) ||
+		errors.Is(err, ErrRecoverableRootSetStale) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafGenerationRecordLengthIndex, error) {

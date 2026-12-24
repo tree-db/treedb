@@ -1389,6 +1389,10 @@ func (db *DB) persistLeafGenerationManifestAndRecordLengthIndexes(manifest *leaf
 }
 
 func (db *DB) persistLeafGenerationRecordLengthIndexes(rawFileIDs []uint32) {
+	db.persistLeafGenerationRecordLengthIndexesWithMode(context.Background(), rawFileIDs, false)
+}
+
+func (db *DB) persistLeafGenerationRecordLengthIndexesWithMode(ctx context.Context, rawFileIDs []uint32, teardown bool) {
 	if db == nil {
 		return
 	}
@@ -1418,7 +1422,7 @@ func (db *DB) persistLeafGenerationRecordLengthIndexes(rawFileIDs []uint32) {
 		for i, rawFileID := range rawFileIDs {
 			go func(idx int, fid uint32) {
 				defer wg.Done()
-				sourceErrs[idx], indexErrs[idx] = db.persistLeafGenerationRecordLengthIndex(fid)
+				sourceErrs[idx], indexErrs[idx] = db.persistLeafGenerationRecordLengthIndexWithMode(ctx, fid, teardown)
 			}(i, rawFileID)
 		}
 		wg.Wait()
@@ -1427,7 +1431,7 @@ func (db *DB) persistLeafGenerationRecordLengthIndexes(rawFileIDs []uint32) {
 		}
 	} else {
 		for _, rawFileID := range rawFileIDs {
-			sourceErr, indexErr := db.persistLeafGenerationRecordLengthIndex(rawFileID)
+			sourceErr, indexErr := db.persistLeafGenerationRecordLengthIndexWithMode(ctx, rawFileID, teardown)
 			recordResult(rawFileID, sourceErr, indexErr)
 		}
 	}

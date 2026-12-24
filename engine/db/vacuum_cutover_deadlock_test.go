@@ -22,21 +22,25 @@ func TestConvergeDurableRootFallback_NoDeadlockDuringVacuumCutover(t *testing.T)
 	}
 	defer d.Close()
 
-	// Create enough retired index pages that convergeDurableRootFallbackIfHighRetiredDebt
-	// would otherwise pass the retired-debt gate and acquire durablePublishMu.
-	val := bytes.Repeat([]byte("v"), 256)
-	for round := 0; round < 10; round++ {
+	// Create enough retired index pages in a single overwrite commit that
+	// convergeDurableRootFallbackIfHighRetiredDebt deterministically passes
+	// the retired-debt gate (>= 64 retired pages and >= 10% of HighWater)
+	// even when the coordinator advances OldestRecoverableCommitSeq right up
+	// to CommitSeq-1.
+	val1 := bytes.Repeat([]byte("a"), 256)
+	val2 := bytes.Repeat([]byte("b"), 256)
+	for round, val := range [][]byte{val1, val2} {
 		b := d.NewBatch()
-		for i := 0; i < 512; i++ {
+		for i := 0; i < 2048; i++ {
 			k := fmt.Sprintf("k-%04d", i)
 			if err := b.Set([]byte(k), val); err != nil {
 				_ = b.Close()
-				t.Fatalf("Set: %v", err)
+				t.Fatalf("round %d Set: %v", round, err)
 			}
 		}
 		if err := b.WriteSync(); err != nil {
 			_ = b.Close()
-			t.Fatalf("WriteSync: %v", err)
+			t.Fatalf("round %d WriteSync: %v", round, err)
 		}
 		_ = b.Close()
 	}
@@ -224,7 +228,12 @@ func TestRefreshCommandWALCheckpointFallback_PostPublishCutoverNoDeadlock(t *tes
 	})
 
 	gateStarted := make(chan struct{})
-	var closeGateOnce sync.Once
+	var (
+		hookMu        sync.Mutex
+		hookCancelled bool
+		gateOpened    bool
+		closeGateOnce sync.Once
+	)
 	closeGateAndUnlockPublish := func() {
 		closeGateOnce.Do(func() {
 			d.endVacuumCutoverGateLocked()
@@ -235,12 +244,19 @@ func TestRefreshCommandWALCheckpointFallback_PostPublishCutoverNoDeadlock(t *tes
 	refreshDone := make(chan error, 1)
 	go func() {
 		refreshDone <- d.refreshDurableRootFallbackWithOwnerAndHook(nil, func() {
+			hookMu.Lock()
+			if hookCancelled {
+				hookMu.Unlock()
+				return
+			}
 			// Raise the simulated vacuum cutover gate after publication, right
 			// before the post-publication verification acquires writeMu.RLock.
 			d.writeMu.Lock()
 			d.durablePublishMu.Lock()
 			d.beginVacuumCutoverGateLocked()
 			d.writeMu.Unlock()
+			gateOpened = true
+			hookMu.Unlock()
 			close(gateStarted)
 		})
 	}()
@@ -250,6 +266,17 @@ func TestRefreshCommandWALCheckpointFallback_PostPublishCutoverNoDeadlock(t *tes
 	case err := <-refreshDone:
 		t.Fatalf("refresh returned before afterPublish fired: %v", err)
 	case <-time.After(5 * time.Second):
+		hookMu.Lock()
+		hookCancelled = true
+		opened := gateOpened
+		hookMu.Unlock()
+		if opened {
+			closeGateAndUnlockPublish()
+		}
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+		}
 		t.Fatal("timed out waiting for afterPublish cutover hook")
 	}
 

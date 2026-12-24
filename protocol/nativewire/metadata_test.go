@@ -397,11 +397,22 @@ func TestMetadataUnsupportedCatalogCommandsReturnUnsupportedFeature(t *testing.T
 	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{Name: "users"}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
-	if _, err := client.CreateIndex(ctx, "users", collections.IndexDefinition{Name: "email", Field: "email", ValueType: collections.IndexValueString}); !isRemoteError(err, iwire.ErrUnsupportedFeature) {
-		t.Fatalf("CreateIndex command WAL rejection err=%v, want unsupported feature", err)
+	// Command WAL now supports native index DDL (CreateIndex / DropIndex) via
+	// collections.nativeMutateIndexes; verify the full round-trip rather than
+	// expecting the legacy ErrUnsupportedFeature rejection.
+	if _, err := client.CreateIndex(ctx, "users", collections.IndexDefinition{Name: "email", Field: "email", ValueType: collections.IndexValueString}); err != nil {
+		t.Fatalf("CreateIndex under command WAL: %v", err)
 	}
-	if _, err := client.DropIndex(ctx, "users", "email"); !isRemoteError(err, iwire.ErrUnsupportedFeature) {
-		t.Fatalf("DropIndex command WAL rejection err=%v, want unsupported feature", err)
+	indexes, err := client.ListIndexes(ctx, "users")
+	if err != nil || len(indexes) != 1 || indexes[0].Name != "email" {
+		t.Fatalf("ListIndexes under command WAL = (%+v, %v), want [email]", indexes, err)
+	}
+	if _, err := client.DropIndex(ctx, "users", "email"); err != nil {
+		t.Fatalf("DropIndex under command WAL: %v", err)
+	}
+	indexes, err = client.ListIndexes(ctx, "users")
+	if err != nil || len(indexes) != 0 {
+		t.Fatalf("ListIndexes after DropIndex under command WAL = (%+v, %v), want []", indexes, err)
 	}
 	dropped, err := client.DropCollection(ctx, "users")
 	if err != nil || !dropped {

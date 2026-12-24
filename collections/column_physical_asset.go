@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -1004,10 +1005,10 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 }
 
 func columnJSONParserStringBytes(raw []byte, scratch *[]byte) ([]byte, error) {
-	if bytes.IndexByte(raw, '\\') == -1 {
+	if bytes.IndexByte(raw, '\\') == -1 && utf8.Valid(raw) {
 		return raw, nil
 	}
-	unescaped, err := jsonparser.Unescape(raw, (*scratch)[:0])
+	unescaped, err := unescapeJSONStringExact(raw, (*scratch)[:0])
 	if err != nil {
 		return nil, err
 	}

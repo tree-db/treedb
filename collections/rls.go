@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -596,28 +597,27 @@ func extractRLSInt64Value(doc []byte, format DocumentFormat, field string) (int6
 			return 0, false
 		}
 	}
-	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
-	if err != nil {
-		if errors.Is(err, jsonparser.MalformedStringEscapeError) {
-			if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
-				num, isNum := raw.(json.Number)
-				if !isNum {
-					return 0, false
-				}
-				s := num.String()
-				if len(s) == 0 || s[0] == '+' {
-					return 0, false
-				}
-				iv, parseErr := strconv.ParseInt(s, 10, 64)
-				if parseErr != nil {
-					return 0, false
-				}
-				return iv, true
-			}
+	if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+		raw, ok := extractJSONLastKeyValueFallback(doc, field)
+		if !ok {
+			return 0, false
 		}
-		return 0, false
+		num, isNum := raw.(json.Number)
+		if !isNum {
+			return 0, false
+		}
+		s := num.String()
+		if len(s) == 0 || s[0] == '+' {
+			return 0, false
+		}
+		iv, parseErr := strconv.ParseInt(s, 10, 64)
+		if parseErr != nil {
+			return 0, false
+		}
+		return iv, true
 	}
-	if !ok || dataType != jsonparser.Number || len(val) == 0 || val[0] == '+' {
+	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
+	if err != nil || !ok || dataType != jsonparser.Number || len(val) == 0 || val[0] == '+' {
 		return 0, false
 	}
 	iv, err := strconv.ParseInt(string(val), 10, 64)
@@ -976,12 +976,40 @@ func extractRLSTenantValueBSON(doc []byte, field string) (string, bool) {
 	return rv.StringValue(), true
 }
 
+var jsonUnicodeEscapeSeq = []byte(`\u`)
+
+// unescapeJSONStringExact unescapes raw JSON string content (without outer
+// quotes) with exact encoding/json semantics: all UTF-16 surrogates (paired,
+// unpaired, or malformed pairs like \uD800xxDC00 / \uD800\uE000 / \uDC00\uDC00)
+// and raw invalid UTF-8 bytes normalize identically to encoding/json (each
+// invalid byte -> U+FFFD). Valid-UTF-8 strings without \u stay on the
+// zero-alloc fast path.
+func unescapeJSONStringExact(raw []byte, dst []byte) ([]byte, error) {
+	if !bytes.Contains(raw, jsonUnicodeEscapeSeq) && utf8.Valid(raw) {
+		if bytes.IndexByte(raw, '\\') < 0 {
+			return raw, nil
+		}
+		return jsonparser.Unescape(raw, dst)
+	}
+	quoted := make([]byte, 0, len(raw)+2)
+	quoted = append(quoted, '"')
+	quoted = append(quoted, raw...)
+	quoted = append(quoted, '"')
+	var s string
+	if err := json.Unmarshal(quoted, &s); err != nil {
+		return nil, err
+	}
+	return append(dst[:0], s...), nil
+}
+
 // extractJSONLastKeyValue walks a dot-separated field path through a JSON
 // object using last-key-wins semantics (matching encoding/json, secondary
-// index builders, and the typed column store). Any parse error, missing
-// segment, or non-object intermediate segment fails closed.
+// index builders, and the typed column store). It validates the entire JSON
+// document with json.Valid(doc) so trailing tokens, trailing commas, or
+// malformed sibling values fail closed. Any parse error, missing segment, or
+// non-object intermediate segment fails closed.
 func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.ValueType, bool, error) {
-	if len(doc) == 0 || field == "" {
+	if len(doc) == 0 || field == "" || !json.Valid(doc) {
 		return nil, jsonparser.NotExist, false, nil
 	}
 	cur := doc
@@ -1029,10 +1057,11 @@ func extractJSONLastKeyValue(doc []byte, field string) ([]byte, jsonparser.Value
 }
 
 // extractJSONLastKeyValueFallback decodes doc with encoding/json (UseNumber)
-// so unpaired UTF-16 surrogates normalize to U+FFFD identically to secondary
-// index builders, RowFieldProjector, and nested ColumnStore extraction while
-// staying strictly fail-closed on malformed JSON, invalid non-surrogate
-// escapes, non-object roots, and trailing non-whitespace tokens.
+// so all UTF-16 surrogates (including malformed pairs like \uD800xxDC00,
+// \uD800\uE000, \uDC00\uDC00) and raw invalid UTF-8 bytes normalize to U+FFFD
+// identically to secondary index builders, RowFieldProjector, and ColumnStore
+// extraction while staying strictly fail-closed on malformed JSON, invalid
+// non-surrogate escapes, non-object roots, and trailing non-whitespace tokens.
 func extractJSONLastKeyValueFallback(doc []byte, field string) (any, bool) {
 	if len(doc) == 0 || field == "" {
 		return nil, false
@@ -1078,30 +1107,24 @@ func extractJSONLastKeyValueFallback(doc []byte, field string) (any, bool) {
 }
 
 func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
-	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
-	if err != nil {
-		if errors.Is(err, jsonparser.MalformedStringEscapeError) {
-			if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
-				if s, isStr := raw.(string); isStr {
-					return s, true
-				}
-			}
-		}
+	if len(doc) == 0 || field == "" {
 		return "", false
 	}
-	if !ok || dataType != jsonparser.String {
+	if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+		raw, ok := extractJSONLastKeyValueFallback(doc, field)
+		if !ok {
+			return "", false
+		}
+		s, isStr := raw.(string)
+		return s, isStr
+	}
+	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
+	if err != nil || !ok || dataType != jsonparser.String {
 		return "", false
 	}
 	if bytes.IndexByte(val, '\\') >= 0 {
-		unescaped, err := jsonparser.Unescape(val, nil)
+		unescaped, err := unescapeJSONStringExact(val, nil)
 		if err != nil {
-			if errors.Is(err, jsonparser.MalformedStringEscapeError) {
-				if raw, ok := extractJSONLastKeyValueFallback(doc, field); ok {
-					if s, isStr := raw.(string); isStr {
-						return s, true
-					}
-				}
-			}
 			return "", false
 		}
 		return string(unescaped), true
@@ -1111,13 +1134,22 @@ func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
 
 // rlsTrustsSecondaryTenantIndex reports whether a secondary index on the
 // collection's tenant field is guaranteed to agree with document-level RLS:
-// strict RowSchema, column-only RetainedPayload=none, or canonical JSON
-// (last-key-wins on both index extraction and RLS). Schemaless template-v1
-// (where templateV1KindBytes indexes raw bytes into IndexValueString while RLS
-// materializes base64 JSON) and BSON (first-key-wins) remain fail-closed.
-func rlsTrustsSecondaryTenantIndex(meta CollectionMeta) bool {
+// strict RowSchema (with tenantField typed as RowColString, not RowColBytes),
+// column-only RetainedPayload=none, or canonical JSON (last-key-wins on both
+// index extraction and RLS). Schemaless template-v1 (where templateV1KindBytes
+// indexes raw bytes into IndexValueString while RLS materializes base64 JSON)
+// and BSON (first-key-wins) remain fail-closed.
+func rlsTrustsSecondaryTenantIndex(meta CollectionMeta, tenantField string) bool {
 	if meta.Options.RowSchema != nil {
-		return true
+		if tenantField == "" {
+			return true
+		}
+		for _, col := range meta.Options.RowSchema.Columns {
+			if col.Name == tenantField {
+				return col.Type == RowColString
+			}
+		}
+		return false
 	}
 	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone {
 		return true
@@ -1623,7 +1655,7 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 		tenantField := policy.EffectiveTenantField()
 		tenantIDs := p.EffectiveTenantIDs()
 		meta := c.MetaView()
-		if rlsTrustsSecondaryTenantIndex(meta) {
+		if rlsTrustsSecondaryTenantIndex(meta, tenantField) {
 			for _, idx := range meta.Indexes {
 				if idx.PartialFilter != nil || idx.Sparse || shouldDedupeIndexDocumentIDs(idx, meta.Options) || len(idx.Components) > 1 {
 					continue

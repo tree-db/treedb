@@ -3286,7 +3286,7 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			}
 			return nil
 		}); err != nil {
-			if hasNested {
+			if hasNested || errors.Is(err, jsonparser.MalformedStringEscapeError) {
 				return nil, false, nil
 			}
 			return nil, true, fmt.Errorf("collections: index extraction requires JSON document: %w", err)
@@ -3915,11 +3915,11 @@ func (a *indexEncodeArena) appendJSONParserIndexScalar(indexValueType IndexValue
 		if valueType != jsonparser.String {
 			return nil, fmt.Errorf("collections: indexed JSON value for type %q must be string, got %s", indexValueType, valueType)
 		}
-		if bytes.IndexByte(raw, '\\') == -1 {
+		if bytes.IndexByte(raw, '\\') == -1 && utf8.Valid(raw) {
 			dst = appendIndexStringComponent(dst, raw)
 			break
 		}
-		unescaped, err := jsonparser.Unescape(raw, a.scratch[:0])
+		unescaped, err := unescapeJSONStringExact(raw, a.scratch[:0])
 		if err != nil {
 			return nil, err
 		}

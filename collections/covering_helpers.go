@@ -431,10 +431,18 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	}
 	covFilter := filter
 	canTryCovering := !rlsEnforce
+	rowSchemaStrict := meta.Options.RowSchema != nil
+	colOnly := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNone
 	if rlsEnforce && rlsPolicy.ReadPredicate == nil && rlsPolicy.ReadFilter == nil {
-		if rlsTrustsSecondaryTenantIndex(meta) && !filter.hasLogicalCombinators() {
+		tenantField := rlsPolicy.EffectiveTenantField()
+		// On full-JSON collections (without RowSchema or column-only storage),
+		// DocumentFilter evaluates first-key-wins while secondary indexes use
+		// last-key-wins; only allow the RLS covering-count shortcut when the
+		// caller's DocumentFilter is empty so explicit caller filters keep
+		// identical semantics to ScanDocumentsByFilter / Find.
+		callerFilterAllowed := rowSchemaStrict || colOnly || filter.IsEmpty()
+		if rlsTrustsSecondaryTenantIndex(meta, tenantField) && callerFilterAllowed && !filter.hasLogicalCombinators() {
 			if tids := rlsPrincipal.EffectiveTenantIDs(); len(tids) == 1 {
-				tenantField := rlsPolicy.EffectiveTenantField()
 				covPreds := make([]FieldPredicate, 0, len(filter.Predicates)+1)
 				covPreds = append(covPreds, filter.Predicates...)
 				covPreds = append(covPreds, FieldPredicate{
@@ -488,7 +496,11 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	var jsonScratch []byte
 	var res CountResult
 
-	if len(filter.Or) > 0 {
+	// Skip secondary-index narrowing on full-JSON RLS queries with explicit
+	// caller filters so duplicate-key DocumentFilter evaluation matches
+	// ScanDocumentsByFilter / Find.
+	allowIndexNarrowing := !rlsEnforce || rowSchemaStrict || colOnly
+	if allowIndexNarrowing && len(filter.Or) > 0 {
 		scanCap := maxScan
 		if scanCap <= 0 {
 			scanCap = math.MaxInt
@@ -498,53 +510,55 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		}
 	}
 
-	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
-		if empty {
-			return CountResult{}, nil
-		}
-		ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
-		if err != nil {
-			return CountResult{}, err
-		}
-		res.IndexEntriesScanned = int64(len(ids))
-		var docScratch []byte
-		for _, id := range ids {
-			if err := ctx.Err(); err != nil {
-				return CountResult{}, err
+	if allowIndexNarrowing {
+		if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+			if empty {
+				return CountResult{}, nil
 			}
-			doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
+			ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
 			if err != nil {
 				return CountResult{}, err
 			}
-			if !found {
-				continue
-			}
-			docScratch = doc
-			res.PrimaryDocsRead++
-			if rlsEnforce {
-				allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+			res.IndexEntriesScanned = int64(len(ids))
+			var docScratch []byte
+			for _, id := range ids {
+				if err := ctx.Err(); err != nil {
+					return CountResult{}, err
+				}
+				doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
 				if err != nil {
 					return CountResult{}, err
 				}
-				if !allowed {
+				if !found {
 					continue
 				}
-			}
-			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
-			if err != nil {
-				return CountResult{}, err
-			}
-			if ok {
-				res.Count++
-				if opts.Limit > 0 && res.Count >= opts.Limit {
-					return res, nil
+				docScratch = doc
+				res.PrimaryDocsRead++
+				if rlsEnforce {
+					allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+					if err != nil {
+						return CountResult{}, err
+					}
+					if !allowed {
+						continue
+					}
+				}
+				ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
+				if err != nil {
+					return CountResult{}, err
+				}
+				if ok {
+					res.Count++
+					if opts.Limit > 0 && res.Count >= opts.Limit {
+						return res, nil
+					}
 				}
 			}
+			if truncated && maxScan > 0 {
+				return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+			}
+			return res, nil
 		}
-		if truncated && maxScan > 0 {
-			return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
-		}
-		return res, nil
 	}
 
 	limit := math.MaxInt

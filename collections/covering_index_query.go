@@ -141,7 +141,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 			// Require the covering index to enforce strict leading equality on
 			// the tenant field for one non-empty authorized tenant ID.
 			meta := c.currentMeta()
-			if !rlsTrustsSecondaryTenantIndex(meta) {
+			if !rlsTrustsSecondaryTenantIndex(meta, policy.EffectiveTenantField()) {
 				return CoveringIndexQueryResult{}, ErrRLSDenied
 			}
 			var idxDef IndexDefinition

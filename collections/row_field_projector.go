@@ -1028,7 +1028,12 @@ func (p *RowFieldProjector) scanJSONKey(doc []byte, pos int) ([]byte, int, error
 	}
 	c := doc[i]
 	if c == '"' {
-		return doc[start:i], i + 1, nil
+		raw := doc[start:i]
+		if utf8.Valid(raw) {
+			return raw, i + 1, nil
+		}
+		p.keyBuf = appendNormalizedJSONUTF8(p.keyBuf[:0], raw)
+		return p.keyBuf, i + 1, nil
 	}
 	if c == '\\' {
 		p.keyBuf = p.keyBuf[:0]
@@ -1053,7 +1058,13 @@ func (p *RowFieldProjector) parseJSONScalar(doc []byte, pos int, needSkipComplex
 		}
 		c := doc[i]
 		if c == '"' {
-			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: doc[start:i]}, i + 1, nil
+			raw := doc[start:i]
+			if utf8.Valid(raw) {
+				return ProjectedScalar{Kind: ProjectedScalarString, Bytes: raw}, i + 1, nil
+			}
+			bufStart := len(p.unescapeBuf)
+			p.unescapeBuf = appendNormalizedJSONUTF8(p.unescapeBuf, raw)
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i + 1, nil
 		}
 		if c == '\\' {
 			bufStart := len(p.unescapeBuf)
@@ -1193,8 +1204,35 @@ func skipJSONString(doc []byte, pos int) (int, error) {
 	return 0, errors.New("collections: unterminated JSON string")
 }
 
+// appendNormalizedJSONUTF8 copies raw into dst while replacing each invalid
+// UTF-8 byte sequence individually with U+FFFD, matching Go's encoding/json
+// unquoteBytes behavior (which does not collapse consecutive invalid bytes).
+func appendNormalizedJSONUTF8(dst, raw []byte) []byte {
+	for len(raw) > 0 {
+		if raw[0] < utf8.RuneSelf {
+			dst = append(dst, raw[0])
+			raw = raw[1:]
+			continue
+		}
+		r, size := utf8.DecodeRune(raw)
+		if r == utf8.RuneError && size == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			raw = raw[1:]
+			continue
+		}
+		dst = append(dst, raw[:size]...)
+		raw = raw[size:]
+	}
+	return dst
+}
+
 func appendUnescapedJSONString(dst, doc []byte, start, escPos int) ([]byte, int, error) {
-	dst = append(dst, doc[start:escPos]...)
+	prefix := doc[start:escPos]
+	if utf8.Valid(prefix) {
+		dst = append(dst, prefix...)
+	} else {
+		dst = appendNormalizedJSONUTF8(dst, prefix)
+	}
 	i := escPos
 	n := len(doc)
 	for i < n {
@@ -1206,8 +1244,19 @@ func appendUnescapedJSONString(dst, doc []byte, start, escPos int) ([]byte, int,
 			if c < 0x20 {
 				return nil, 0, errors.New("collections: invalid control character in JSON string")
 			}
-			dst = append(dst, c)
-			i++
+			if c < utf8.RuneSelf {
+				dst = append(dst, c)
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRune(doc[i:])
+			if r == utf8.RuneError && size == 1 {
+				dst = utf8.AppendRune(dst, utf8.RuneError)
+				i++
+				continue
+			}
+			dst = append(dst, doc[i:i+size]...)
+			i += size
 			continue
 		}
 		i++

@@ -114,8 +114,8 @@ func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvatio
 			if stats.AbortedStaleScan {
 				t.Fatalf("ValueLogGC starved with AbortedStaleScan=true under %d concurrent writes: %+v", writes.Load(), stats)
 			}
-			if stats.SegmentsDeleted != len(deadPaths) {
-				t.Fatalf("ValueLogGC deleted=%d want %d (stats=%+v, writes=%d)", stats.SegmentsDeleted, len(deadPaths), stats, writes.Load())
+			if stats.SegmentsEligible != len(deadPaths) || stats.SegmentsDeleted+stats.SegmentsPending != len(deadPaths) {
+				t.Fatalf("ValueLogGC eligible=%d deleted=%d pending=%d want eligible=%d and deleted+pending=%d (stats=%+v, writes=%d)", stats.SegmentsEligible, stats.SegmentsDeleted, stats.SegmentsPending, len(deadPaths), len(deadPaths), stats, writes.Load())
 			}
 			if coldLedger {
 				if got := fullScans.Load(); got > 1 {
@@ -126,10 +126,26 @@ func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvatio
 					t.Fatalf("warm_ledger ValueLogGC ran %d full reachability scans; want 0", got)
 				}
 			}
-			for _, p := range deadPaths {
-				if _, err := os.Stat(p); !os.IsNotExist(err) {
-					t.Fatalf("dead segment %s still exists after ValueLogGC: err=%v", p, err)
+			// If the concurrent writer held a transient ValueLogSet borrow (refCount > 0)
+			// when ValueLogGC checked os.Stat, deletion is deferred as SegmentsPending until
+			// that borrow is released (or retried asynchronously via retryZombieDelete).
+			unlinkDeadline := time.Now().Add(5 * time.Second)
+			for {
+				var remaining []string
+				for _, p := range deadPaths {
+					if _, err := os.Stat(p); err == nil {
+						remaining = append(remaining, p)
+					} else if !os.IsNotExist(err) {
+						t.Fatalf("stat dead segment %s after ValueLogGC: err=%v", p, err)
+					}
 				}
+				if len(remaining) == 0 {
+					break
+				}
+				if time.Now().After(unlinkDeadline) {
+					t.Fatalf("dead segments still exist after ValueLogGC and writer stop: remaining=%v (stats=%+v, writes=%d)", remaining, stats, writes.Load())
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 			got, err := database.Get([]byte("live-key"))
 			if err != nil || string(got) != "live-payload-retained" {

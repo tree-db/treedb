@@ -4,7 +4,7 @@ import "io"
 
 const (
 	readAheadWindowSlots            = 24
-	readAheadWindowSpeculativeSlots = 4
+	readAheadWindowSpeculativeSlots = readAheadWindowSlots
 	readAheadWindowTotalSlots       = readAheadWindowSlots + readAheadWindowSpeculativeSlots
 	readAheadWindowSlotBytes        = 128 << 10                                       // 128 KiB per slot
 	ReadAheadWindowSlotBytes        = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)

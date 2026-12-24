@@ -230,6 +230,33 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 	if limits.MaxRecordSize > 0 && int64(offsets[k]) > limits.MaxRecordSize {
 		return true, ErrRecordTooLarge
 	}
+	for _, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if sub < 0 || sub >= k {
+			return true, ErrCorrupt
+		}
+	}
+	// Estimate coverage across distinct requested sub-indices: for dense
+	// multi-sub reads covering >=50% of the raw payload, a single full-payload
+	// ReadAt is cheaper than issuing multiple selective ReadAt calls.
+	var (
+		uniqueMask     [MaxFrameK]bool
+		uniqueSubs     int
+		requestedBytes uint64
+	)
+	for _, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if uniqueMask[sub] {
+			continue
+		}
+		uniqueMask[sub] = true
+		uniqueSubs++
+		requestedBytes += uint64(offsets[sub+1] - offsets[sub])
+	}
+	if uniqueSubs > 1 && requestedBytes*2 >= uint64(offsets[k]) {
+		return false, nil
+	}
+
 	declaredEnd := start + HeaderSize + int64(valueLen)
 	extentChecked := false
 	if f.File != nil {
@@ -240,28 +267,24 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 			}
 		}
 	}
-	if f.remote != nil && f.remote.size > 0 {
+	if !extentChecked && f.remote != nil && f.remote.size > 0 {
 		extentChecked = true
 		if declaredEnd > f.remote.size {
 			return true, io.ErrUnexpectedEOF
 		}
 	}
-	if sz := f.fileSize.Load(); sz > 0 {
-		extentChecked = true
-		if declaredEnd > sz {
-			return true, io.ErrUnexpectedEOF
+	if !extentChecked {
+		if sz := f.fileSize.Load(); sz > 0 {
+			extentChecked = true
+			if declaredEnd > sz {
+				return true, io.ErrUnexpectedEOF
+			}
 		}
 	}
 	if !extentChecked && valueLen > 0 {
 		var tailByte [1]byte
 		if _, err := f.readerAt().ReadAt(tailByte[:], declaredEnd-1); err != nil {
 			return true, err
-		}
-	}
-	for _, ptr := range ptrs {
-		sub := int(page.ValuePtrSubIndex(ptr))
-		if sub < 0 || sub >= k {
-			return true, ErrCorrupt
 		}
 	}
 

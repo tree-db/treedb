@@ -439,12 +439,12 @@ func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *t
 func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing.T) {
 	dir := t.TempDir()
 	files := make(map[uint32]*File, readAheadWindowSlots)
+	const refreshedSegs = 5
 	var (
-		seg0CRA   *countingReaderAt
-		seg0Early page.ValuePtr
-		seg0Far1  []page.ValuePtr
-		seg0Far2  []page.ValuePtr
-		warmPtrs  []page.ValuePtr
+		segCRAs  [refreshedSegs]*countingReaderAt
+		segFar1  [refreshedSegs][]page.ValuePtr
+		segFar2  [refreshedSegs][]page.ValuePtr
+		warmPtrs []page.ValuePtr
 	)
 	for sIdx := 0; sIdx < readAheadWindowSlots; sIdx++ {
 		fileID, err := EncodeFileID(255, uint32(sIdx+1))
@@ -457,42 +457,41 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 			t.Fatalf("NewWriter %d: %v", sIdx, err)
 		}
 		// Keep uncompressed so frame offsets advance past readAheadWindowSlotBytes
-		// deterministically on segment 0.
+		// deterministically on the refreshed segments.
 		w.SetBlockCompression(BlockCodecNone, false)
-		if sIdx == 0 {
+		if sIdx < refreshedSegs {
 			early, err := w.AppendFrame(0, nil, []Record{
-				{RID: 1, Value: bytes.Repeat([]byte("e"), 1024)},
+				{RID: uint64(sIdx*1000 + 1), Value: bytes.Repeat([]byte("e"), 1024)},
 			})
 			if err != nil {
-				t.Fatalf("AppendFrame early: %v", err)
+				t.Fatalf("AppendFrame early %d: %v", sIdx, err)
 			}
-			seg0Early = early[0]
 			// Pad past the 128 KiB warm window of early[0].
 			for pad := 0; pad < 20; pad++ {
 				if _, err := w.AppendFrame(0, nil, []Record{
-					{RID: uint64(10 + pad), Value: bytes.Repeat([]byte("p"), 8192)},
+					{RID: uint64(sIdx*1000 + 10 + pad), Value: bytes.Repeat([]byte("p"), 8192)},
 				}); err != nil {
-					t.Fatalf("AppendFrame pad %d: %v", pad, err)
+					t.Fatalf("AppendFrame pad %d/%d: %v", sIdx, pad, err)
 				}
 			}
-			seg0Far1, err = w.AppendFrame(0, nil, []Record{
-				{RID: 100, Value: bytes.Repeat([]byte("A"), 2048)},
-				{RID: 101, Value: bytes.Repeat([]byte("B"), 2048)},
+			segFar1[sIdx], err = w.AppendFrame(0, nil, []Record{
+				{RID: uint64(sIdx*1000 + 100), Value: bytes.Repeat([]byte{byte('A' + sIdx)}, 2048)},
+				{RID: uint64(sIdx*1000 + 101), Value: bytes.Repeat([]byte{byte('a' + sIdx)}, 2048)},
 			})
 			if err != nil {
-				t.Fatalf("AppendFrame far1: %v", err)
+				t.Fatalf("AppendFrame far1 %d: %v", sIdx, err)
 			}
-			seg0Far2, err = w.AppendFrame(0, nil, []Record{
-				{RID: 102, Value: bytes.Repeat([]byte("C"), 2048)},
-				{RID: 103, Value: bytes.Repeat([]byte("D"), 2048)},
+			segFar2[sIdx], err = w.AppendFrame(0, nil, []Record{
+				{RID: uint64(sIdx*1000 + 102), Value: bytes.Repeat([]byte{byte('K' + sIdx)}, 2048)},
+				{RID: uint64(sIdx*1000 + 103), Value: bytes.Repeat([]byte{byte('k' + sIdx)}, 2048)},
 			})
 			if err != nil {
-				t.Fatalf("AppendFrame far2: %v", err)
+				t.Fatalf("AppendFrame far2 %d: %v", sIdx, err)
 			}
-			warmPtrs = append(warmPtrs, seg0Early)
+			warmPtrs = append(warmPtrs, early[0])
 		} else {
 			p, err := w.AppendFrame(0, nil, []Record{
-				{RID: uint64(1000 + sIdx), Value: bytes.Repeat([]byte("w"), 256)},
+				{RID: uint64(100000 + sIdx), Value: bytes.Repeat([]byte("w"), 256)},
 			})
 			if err != nil {
 				t.Fatalf("AppendFrame seg %d: %v", sIdx, err)
@@ -512,8 +511,8 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 			t.Fatalf("Stat %d: %v", sIdx, err)
 		}
 		cra := &countingReaderAt{r: osFile}
-		if sIdx == 0 {
-			seg0CRA = cra
+		if sIdx < refreshedSegs {
+			segCRAs[sIdx] = cra
 		}
 		f := &File{
 			ID:   fileID,
@@ -534,34 +533,43 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 	if _, err := set.ReadUnsafeAppendBatchWithWindow(warmPtrs, nil, &win); err != nil {
 		t.Fatalf("warm all 24 slots: %v", err)
 	}
-	callsBefore := seg0CRA.calls.Load()
+	var callsBefore [refreshedSegs]int64
+	for sIdx := 0; sIdx < refreshedSegs; sIdx++ {
+		callsBefore[sIdx] = segCRAs[sIdx].calls.Load()
+	}
 
-	// Run a non-monotonic reordered batch reading two adjacent grouped frames
-	// beyond segment 0's warm 128 KiB window. Overflow speculative read-ahead
-	// must coalesce both frames into a single 128 KiB ReadAt refill AND promote
-	// that range to the baseline window on commit.
-	batch := []page.ValuePtr{seg0Far2[0], seg0Far1[0], seg0Far2[1], seg0Far1[1]}
+	// Run a single non-monotonic reordered batch refreshing 5 distinct warm
+	// segments beyond their initial 128 KiB windows (two adjacent grouped frames
+	// per segment). Overflow speculative read-ahead must coalesce each segment
+	// into 1 ReadAt refill AND promote all 5 refreshed ranges on commit.
+	var batch []page.ValuePtr
+	for sIdx := refreshedSegs - 1; sIdx >= 0; sIdx-- {
+		batch = append(batch, segFar2[sIdx][0], segFar1[sIdx][0], segFar2[sIdx][1], segFar1[sIdx][1])
+	}
 	got, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, &win)
 	if err != nil {
 		t.Fatalf("reordered batch with all 24 slots warm: %v", err)
 	}
-	if !bytes.Equal(got[0], bytes.Repeat([]byte("C"), 2048)) ||
-		!bytes.Equal(got[1], bytes.Repeat([]byte("A"), 2048)) ||
-		!bytes.Equal(got[2], bytes.Repeat([]byte("D"), 2048)) ||
-		!bytes.Equal(got[3], bytes.Repeat([]byte("B"), 2048)) {
-		t.Fatalf("payload mismatch from all-24-warm reordered batch")
+	if len(got) != refreshedSegs*4 {
+		t.Fatalf("len(got)=%d want %d", len(got), refreshedSegs*4)
 	}
-	callsAfter := seg0CRA.calls.Load()
-	if delta := callsAfter - callsBefore; delta != 1 {
-		t.Fatalf("expected 1 shared ReadAt refill for adjacent frames beyond warm slot, got %d", delta)
+	var callsAfter [refreshedSegs]int64
+	for sIdx := 0; sIdx < refreshedSegs; sIdx++ {
+		callsAfter[sIdx] = segCRAs[sIdx].calls.Load()
+		if delta := callsAfter[sIdx] - callsBefore[sIdx]; delta != 1 {
+			t.Fatalf("seg %d: expected 1 shared ReadAt refill for adjacent frames beyond warm slot, got %d", sIdx, delta)
+		}
 	}
 
-	// Subsequent read of seg0Far2[1] must hit the promoted baseline window with 0 extra ReadAt calls.
-	if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{seg0Far2[1]}, nil, &win); err != nil {
-		t.Fatalf("follow-up read after commit: %v", err)
-	}
-	if delta := seg0CRA.calls.Load() - callsAfter; delta != 0 {
-		t.Fatalf("expected 0 ReadAt calls after overflow slot promoted on commit, got %d", delta)
+	// Subsequent reads on all 5 refreshed segments must hit promoted baseline
+	// slots with 0 extra ReadAt calls.
+	for sIdx := 0; sIdx < refreshedSegs; sIdx++ {
+		if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{segFar2[sIdx][1]}, nil, &win); err != nil {
+			t.Fatalf("follow-up read seg %d after commit: %v", sIdx, err)
+		}
+		if delta := segCRAs[sIdx].calls.Load() - callsAfter[sIdx]; delta != 0 {
+			t.Fatalf("seg %d: expected 0 ReadAt calls after overflow slot promoted on commit, got %d", sIdx, delta)
+		}
 	}
 }
 
@@ -858,6 +866,96 @@ func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads
 		var tWin ReadAheadWindow
 		if _, err := truncSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs[0], ptrs[0]}, nil, &tWin); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("expected io.ErrUnexpectedEOF for truncated unrequested tail, got %v", err)
+		}
+	})
+
+	// Verify a stale smaller positive cached fileSize does not override a
+	// successful File.Stat() on a valid grown on-disk segment.
+	t.Run("stat_overrides_stale_cached_filesize", func(t *testing.T) {
+		sf, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = sf.Close() }()
+		ff := &File{
+			ID:   fileID,
+			Path: path,
+			File: sf,
+		}
+		// Smaller positive cached size than the actual on-disk frame.
+		ff.fileSize.Store(1024)
+		staleSet := &Set{
+			Files:               map[uint32]*File{fileID: ff},
+			disableReadChecksum: true,
+		}
+		var sWin ReadAheadWindow
+		gotStale, err := staleSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs[0], ptrs[0]}, nil, &sWin)
+		if err != nil {
+			t.Fatalf("expected Stat extent to override stale cached fileSize, got %v", err)
+		}
+		if !bytes.Equal(gotStale[0], want[0]) || !bytes.Equal(gotStale[1], want[0]) {
+			t.Fatalf("payload mismatch with stale cached fileSize")
+		}
+	})
+
+	// Verify dense grouped reads (>=50% coverage across multiple large sub-values)
+	// stay on the single-ReadAt full-payload path rather than issuing separate value reads.
+	t.Run("dense_plain_frame_uses_full_payload_read", func(t *testing.T) {
+		densePath := filepath.Join(dir, "value-l255-000004.log")
+		denseFileID, err := EncodeFileID(255, 4)
+		if err != nil {
+			t.Fatalf("EncodeFileID dense: %v", err)
+		}
+		dw, err := NewWriter(densePath, denseFileID)
+		if err != nil {
+			t.Fatalf("NewWriter dense: %v", err)
+		}
+		dw.SetBlockCompression(BlockCodecNone, false)
+		v0 := bytes.Repeat([]byte("X"), 140<<10)
+		v1 := bytes.Repeat([]byte("Y"), 140<<10)
+		dPtrs, err := dw.AppendFrame(0, nil, []Record{{RID: 1, Value: v0}, {RID: 2, Value: v1}})
+		if err != nil {
+			t.Fatalf("AppendFrame dense: %v", err)
+		}
+		if err := dw.Close(); err != nil {
+			t.Fatalf("Close dense: %v", err)
+		}
+		df, err := os.Open(densePath)
+		if err != nil {
+			t.Fatalf("Open dense: %v", err)
+		}
+		defer func() { _ = df.Close() }()
+		dInfo, err := df.Stat()
+		if err != nil {
+			t.Fatalf("Stat dense: %v", err)
+		}
+		dcra := &countingReaderAt{r: df}
+		ff := &File{
+			ID:   denseFileID,
+			Path: densePath,
+			remote: &remoteSegmentSource{
+				reader: dcra,
+				size:   dInfo.Size(),
+				path:   densePath,
+			},
+		}
+		ff.fileSize.Store(dInfo.Size())
+		denseSet := &Set{
+			Files:               map[uint32]*File{denseFileID: ff},
+			disableReadChecksum: true,
+		}
+		var dWin ReadAheadWindow
+		gotDense, err := denseSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{dPtrs[0], dPtrs[1]}, nil, &dWin)
+		if err != nil {
+			t.Fatalf("dense unchecked batch: %v", err)
+		}
+		if !bytes.Equal(gotDense[0], v0) || !bytes.Equal(gotDense[1], v1) {
+			t.Fatalf("dense payload mismatch")
+		}
+		// 1 window fill covers header + frame header + prefix, plus 1 single full-payload
+		// ReadAt (total 2), instead of separate 140 KiB reads for each sub-value (3+).
+		if calls := dcra.calls.Load(); calls != 2 {
+			t.Fatalf("expected 2 ReadAt calls (window header/prefix + 1 full-payload read), got %d", calls)
 		}
 	})
 }

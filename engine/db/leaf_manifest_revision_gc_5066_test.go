@@ -319,6 +319,9 @@ func TestLeafManifestRevisionGCHeldAndRecovery5066(t *testing.T) {
 	// Supersede both old durable slots through ordinary complete root writes.
 	writeLeafGenerationKeys(t, database, "revision", 1024, 'c')
 	writeLeafGenerationKeys(t, database, "revision", 1024, 'd')
+	if err := database.rootPublication.coordinator.WaitThrough(context.Background(), database.State().CommitSeq); err != nil {
+		t.Fatal(err)
+	}
 	stats, err := database.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
 	if err != nil {
 		t.Fatal(err)

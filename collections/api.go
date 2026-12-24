@@ -716,6 +716,9 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	if m == nil {
 		return nil
 	}
+	if (m.documentFormat == DocumentFormatJSON || m.documentFormat == DocumentFormatBSON) && !m.columnReconstructed {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	closeFn := m.closeFn

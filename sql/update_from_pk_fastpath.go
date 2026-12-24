@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -58,6 +59,23 @@ func multiDMLSkipRCLockFromCtx(ctx context.Context) bool {
 	}
 	skip, _ := ctx.Value(multiDMLSkipRCLockCtxKey{}).(bool)
 	return skip
+}
+
+type multiDMLOmitDocCtxKey struct{}
+
+// withMultiDMLOmitDoc marks ctx so multi-DML target loaders may omit
+// materializing the hidden synthetic _doc JSON column when the statement is
+// proven not to reference _doc.
+func withMultiDMLOmitDoc(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLOmitDocCtxKey{}, true)
+}
+
+func multiDMLOmitDocFromCtx(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	omit, _ := ctx.Value(multiDMLOmitDocCtxKey{}).(bool)
+	return omit
 }
 
 func shouldRCLockDML(ctx context.Context, tx *collections.Transaction, table string) bool {
@@ -405,12 +423,80 @@ func pkJoinValueExactType(pkCol collections.RowColumnDef, v query.Value) bool {
 	}
 }
 
+func isFixedHexNumericPKCol(col collections.RowColumnDef) bool {
+	return col.Type == collections.RowColInt64 ||
+		col.Type == collections.RowColUint64 ||
+		col.Type == collections.RowColFloat64
+}
+
+func encodePKOrderedUint64(col collections.RowColumnDef, v query.Value) (uint64, bool) {
+	if v.IsNullOrMissing() {
+		return 0, false
+	}
+	switch col.Type {
+	case collections.RowColInt64:
+		switch v.Kind {
+		case query.KindInt64:
+			return uint64(v.I64) ^ (uint64(1) << 63), true
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return v.U64 ^ (uint64(1) << 63), true
+			}
+		}
+		return 0, false
+	case collections.RowColUint64:
+		switch v.Kind {
+		case query.KindUint64:
+			return v.U64, true
+		case query.KindInt64:
+			if v.I64 >= 0 {
+				return uint64(v.I64), true
+			}
+		}
+		return 0, false
+	case collections.RowColFloat64:
+		var f float64
+		switch v.Kind {
+		case query.KindFloat64:
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+				return 0, false
+			}
+			f = v.F64
+		case query.KindInt64:
+			f = float64(v.I64)
+			if f >= 0x1p63 || int64(f) != v.I64 {
+				return 0, false
+			}
+		case query.KindUint64:
+			f = float64(v.U64)
+			if f >= 0x1p64 || uint64(f) != v.U64 {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+		if f == 0 {
+			f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
+		}
+		bits := math.Float64bits(f)
+		if bits&(uint64(1)<<63) != 0 {
+			bits = ^bits
+		} else {
+			bits ^= uint64(1) << 63
+		}
+		return bits, true
+	default:
+		return 0, false
+	}
+}
+
 type multiDMLPointLookupPlan struct {
-	targetTbl      *memTable
-	fromColIdx     int
-	pkCol          collections.RowColumnDef
-	idByFromRow    [][]byte // encoded PK bytes for each fromTbl row, or nil if NULL/unencodable
-	exactWhereOnly bool     // true iff where is strictly target.pk = from.col with exact non-coerced types
+	targetTbl          *memTable
+	fromColIdx         int
+	pkCol              collections.RowColumnDef
+	candIDs            [][]byte // unique candidate PK IDs in first-seen fromTbl order
+	fromRowToUniqueIdx []int    // index into candIDs for each fromTbl row, or -1 if NULL/empty
+	exactWhereOnly     bool     // true iff where is strictly target.pk = from.col with exact non-coerced types
 }
 
 // tryLoadMultiDMLTargetByPK attempts to load only the target rows referenced by
@@ -459,7 +545,7 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 
 	var meta collections.CollectionMeta
 	if col != nil {
-		meta = col.Meta()
+		meta = col.MetaView()
 	} else {
 		// Staged-created collection in tx: fall back unless meta is available via loader.
 		return nil, false, nil
@@ -485,36 +571,87 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		return nil, false, nil
 	}
 
-	idByFromRow := make([][]byte, len(fromTbl.rows))
-	candIDs := make([][]byte, 0, len(fromTbl.rows))
-	seenCand := make(map[string]struct{}, len(fromTbl.rows))
+	nFromRows := len(fromTbl.rows)
+	fromRowToUniqueIdx := make([]int, nFromRows)
+	for i := range fromRowToUniqueIdx {
+		fromRowToUniqueIdx[i] = -1
+	}
+	candIDs := make([][]byte, 0, nFromRows)
 	exactWhereOnly := isStandalonePKJoinWhere(where)
-	for i, fRow := range fromTbl.rows {
-		if fromColIdx >= len(fRow) {
-			exactWhereOnly = false
-			continue
+
+	if isFixedHexNumericPKCol(pkCol) {
+		seenCandU64 := make(map[uint64]int, nFromRows)
+		var idSlab []byte
+		if ec.budget.canPreallocBytes(nFromRows, 1, 16) {
+			idSlab = make([]byte, nFromRows*16)
 		}
-		v := fRow[fromColIdx]
-		if v.Kind == query.KindNull || v.Kind == query.KindMissing {
-			continue
-		}
-		if exactWhereOnly && !pkJoinValueExactType(pkCol, v) {
-			exactWhereOnly = false
-		}
-		encoded, encOK := encodePKQueryValueForSeek(pkCol, v)
-		if !encOK {
-			// Unencodable / mixed-type join key: fall back to general evaluator.
-			return nil, false, nil
-		}
-		if len(encoded) == 0 {
-			// Empty string/byte keys cannot match a stored document ID.
-			continue
-		}
-		idByFromRow[i] = encoded
-		k := string(encoded)
-		if _, dup := seenCand[k]; !dup {
-			seenCand[k] = struct{}{}
+		idSlabPos := 0
+		for i, fRow := range fromTbl.rows {
+			if fromColIdx >= len(fRow) {
+				exactWhereOnly = false
+				continue
+			}
+			v := fRow[fromColIdx]
+			if v.Kind == query.KindNull || v.Kind == query.KindMissing {
+				continue
+			}
+			if exactWhereOnly && !pkJoinValueExactType(pkCol, v) {
+				exactWhereOnly = false
+			}
+			ord, encOK := encodePKOrderedUint64(pkCol, v)
+			if !encOK {
+				// Unencodable / mixed-type join key: fall back to general evaluator.
+				return nil, false, nil
+			}
+			if uIdx, dup := seenCandU64[ord]; dup {
+				fromRowToUniqueIdx[i] = uIdx
+				continue
+			}
+			var encoded []byte
+			if idSlab != nil && idSlabPos+16 <= len(idSlab) {
+				encoded = idSlab[idSlabPos : idSlabPos+16 : idSlabPos+16]
+				encodeOrderedUint64HexInto((*[16]byte)(encoded), ord)
+				idSlabPos += 16
+			} else {
+				encoded = encodeOrderedUint64Hex(ord)
+			}
+			uIdx := len(candIDs)
+			seenCandU64[ord] = uIdx
 			candIDs = append(candIDs, encoded)
+			fromRowToUniqueIdx[i] = uIdx
+		}
+	} else {
+		seenCandStr := make(map[string]int, nFromRows)
+		for i, fRow := range fromTbl.rows {
+			if fromColIdx >= len(fRow) {
+				exactWhereOnly = false
+				continue
+			}
+			v := fRow[fromColIdx]
+			if v.Kind == query.KindNull || v.Kind == query.KindMissing {
+				continue
+			}
+			if exactWhereOnly && !pkJoinValueExactType(pkCol, v) {
+				exactWhereOnly = false
+			}
+			encoded, encOK := encodePKQueryValueForSeek(pkCol, v)
+			if !encOK {
+				// Unencodable / mixed-type join key: fall back to general evaluator.
+				return nil, false, nil
+			}
+			if len(encoded) == 0 {
+				// Empty string/byte keys cannot match a stored document ID.
+				continue
+			}
+			k := string(encoded)
+			if uIdx, dup := seenCandStr[k]; dup {
+				fromRowToUniqueIdx[i] = uIdx
+				continue
+			}
+			uIdx := len(candIDs)
+			seenCandStr[k] = uIdx
+			candIDs = append(candIDs, encoded)
+			fromRowToUniqueIdx[i] = uIdx
 		}
 	}
 
@@ -522,18 +659,19 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	if pointLoader != nil {
 		targetTbl, err = pointLoader(ec.ctx, col, targetTable, effTargetAlias, candIDs, ec.budget)
 	} else {
-		targetTbl, err = loadCollectionRowsByIDs(ec.ctx, col, nil, nil, targetTable, effTargetAlias, candIDs, ec.budget)
+		targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, candIDs, ec.budget, !multiDMLOmitDocFromCtx(ec.ctx))
 	}
 	if err != nil {
 		return nil, false, err
 	}
 	multiDMLPointFastPathHits.Add(1)
 	return &multiDMLPointLookupPlan{
-		targetTbl:      targetTbl,
-		fromColIdx:     fromColIdx,
-		pkCol:          pkCol,
-		idByFromRow:    idByFromRow,
-		exactWhereOnly: exactWhereOnly,
+		targetTbl:          targetTbl,
+		fromColIdx:         fromColIdx,
+		pkCol:              pkCol,
+		candIDs:            candIDs,
+		fromRowToUniqueIdx: fromRowToUniqueIdx,
+		exactWhereOnly:     exactWhereOnly,
 	}, true, nil
 }
 
@@ -550,6 +688,24 @@ func loadCollectionRowsByIDs(
 	ids [][]byte,
 	budget *memBudget,
 ) (*memTable, error) {
+	return loadCollectionRowsByIDsWithOptions(ctx, col, tx, stagedTemplateJSON, name, alias, ids, budget, !multiDMLOmitDocFromCtx(ctx))
+}
+
+// loadCollectionRowsByIDsWithOptions is the option-bearing implementation of
+// loadCollectionRowsByIDs. When includeDoc is false and the table does not
+// declare an explicit _doc column, it skips materializing the synthetic hidden
+// _doc JSON payload (populating the hidden _doc slot with NULL while keeping
+// the exact same column layout and indices).
+func loadCollectionRowsByIDsWithOptions(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	name, alias string,
+	ids [][]byte,
+	budget *memBudget,
+	includeDoc bool,
+) (*memTable, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -558,7 +714,7 @@ func loadCollectionRowsByIDs(
 		err  error
 	)
 	if tx != nil {
-		meta, err = tx.Meta(name)
+		meta, err = tx.MetaView(name)
 		if err != nil {
 			return nil, err
 		}
@@ -566,7 +722,7 @@ func loadCollectionRowsByIDs(
 			col = nil
 		}
 	} else {
-		meta = col.Meta()
+		meta = col.MetaView()
 	}
 
 	docFmt := docFormatForTx(col, meta)
@@ -609,8 +765,9 @@ func loadCollectionRowsByIDs(
 		return tbl.cloneWithAlias(alias, name), nil
 	}
 
+	needDoc := includeDoc || hasDoc
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
+	if needDoc && docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return nil, err
@@ -654,6 +811,47 @@ func loadCollectionRowsByIDs(
 	var rawBuf []byte
 	var docSlab []byte
 
+	// Allocate owned _id storage on demand only after a lookup returns a visible
+	// row: the first match (and any oversized key > 16 KiB) uses an exact-sized
+	// standalone copy so single-row lookups never retain a 4 KiB chunk, and
+	// subsequent matches pack into bounded chunks (4 KiB -> 16 KiB -> 64 KiB).
+	const (
+		minIDChunkBytes = 4 << 10  // 4 KiB
+		maxIDChunkBytes = 64 << 10 // 64 KiB
+		maxChunkedIDLen = 16 << 10 // 16 KiB (larger IDs use standalone copies)
+	)
+	var (
+		idChunk        []byte
+		copiedIDs      int
+		nextIDChunkCap = minIDChunkBytes
+	)
+	copyIDOwned := func(id []byte) query.Value {
+		if len(id) == 0 {
+			return query.StringValue("")
+		}
+		if copiedIDs == 0 || len(id) > maxChunkedIDLen {
+			copiedIDs++
+			return query.StringBytesValue(append([]byte(nil), id...))
+		}
+		copiedIDs++
+		if len(idChunk)+len(id) > cap(idChunk) {
+			chunkCap := nextIDChunkCap
+			if chunkCap < len(id) {
+				chunkCap = len(id)
+			}
+			idChunk = make([]byte, 0, chunkCap)
+			if nextIDChunkCap < maxIDChunkBytes {
+				nextIDChunkCap *= 4
+				if nextIDChunkCap > maxIDChunkBytes {
+					nextIDChunkCap = maxIDChunkBytes
+				}
+			}
+		}
+		start := len(idChunk)
+		idChunk = append(idChunk, id...)
+		return query.StringBytesValue(idChunk[start:len(idChunk):len(idChunk)])
+	}
+
 	nCols := len(cols)
 	var rowSlab []query.Value
 	if budget.canPreallocValuesSlab(len(ids), nCols) {
@@ -695,14 +893,14 @@ func loadCollectionRowsByIDs(
 			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
 				rawJSON = stagedRaw
 				isStaged = true
-				if len(stagedRaw) > 0 {
+				if needDoc && len(stagedRaw) > 0 {
 					start := len(docSlab)
 					docSlab = append(docSlab, stagedRaw...)
 					docVal = query.BytesValue(docSlab[start:len(docSlab):len(docSlab)])
 				} else {
 					docVal = query.NullValue()
 				}
-			} else {
+			} else if needDoc {
 				if len(raw) > 0 && raw[0] != '{' && mat != nil {
 					matBuf, err = mat.MaterializeJSONInto(matBuf[:0], raw)
 					if err != nil {
@@ -719,7 +917,11 @@ func loadCollectionRowsByIDs(
 				} else {
 					docVal = query.NullValue()
 				}
+			} else {
+				docVal = query.NullValue()
 			}
+		} else if !needDoc {
+			docVal = query.NullValue()
 		} else if docFmt == collections.DocumentFormatBSON {
 			if len(raw) > 0 {
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
@@ -773,7 +975,7 @@ func loadCollectionRowsByIDs(
 		}
 		for ci, cn := range cols {
 			if cn == "_id" {
-				row[ci] = query.StringValue(string(id))
+				row[ci] = copyIDOwned(id)
 			} else if cn == "_doc" {
 				row[ci] = docVal
 			} else {

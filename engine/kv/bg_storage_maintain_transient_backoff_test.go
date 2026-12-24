@@ -502,25 +502,108 @@ func TestBgStorageMaintain_Phase2RecoverableRootSetStaleUnderActiveWritesDoesNot
 }
 
 func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T) {
+	quickEligiblePlan := treedbdb.ValueLogRewritePlan{
+		SegmentsSelected:   1,
+		SelectedBytesTotal: 6 << 20,
+		SelectedBytesStale: 4500 << 10,
+		SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+			{FileID: 1, BytesTotal: 6 << 20, BytesStale: 4500 << 10, StaleRatio: 0.75},
+		},
+	}
+	fullOnlySmallSegPlan := treedbdb.ValueLogRewritePlan{
+		SegmentsSelected:   1,
+		SelectedBytesTotal: 24 << 20,
+		SelectedBytesStale: 4500 << 10,
+		SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+			{FileID: 1, BytesTotal: 24 << 20, BytesStale: 4500 << 10, StaleRatio: 4500.0 / 24576.0},
+		},
+	}
 	tests := []struct {
 		name        string
 		planDebt    CompactStorageDebt
+		planRewrite treedbdb.ValueLogRewritePlan
+		beforeBytes int64
 		afterDebt   CompactStorageDebt
 		advanceFg   bool
+		passes      int
 		wantBackoff bool
+		wantStreak  uint64
 	}{
 		{
-			name: "planned_rewrite_cleared_with_fresh_gc_debt_under_active_writes",
+			name: "planned_rewrite_cleared_with_fresh_gc_debt_under_active_writes_single_neutral_retry",
 			planDebt: CompactStorageDebt{
 				ValueLogRewriteSegments: 1,
 				ValueLogRewriteBytes:    4500 << 10,
 			},
+			planRewrite: quickEligiblePlan,
+			beforeBytes: 24 << 20,
 			afterDebt: CompactStorageDebt{
 				ValueLogGCSegments: 2,
 				ValueLogGCBytes:    5000 << 10,
 			},
 			advanceFg:   true,
+			passes:      1,
 			wantBackoff: false,
+			wantStreak:  0,
+		},
+		{
+			name: "consecutive_zero_work_supersession_ticks_still_back_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			planRewrite: quickEligiblePlan,
+			beforeBytes: 24 << 20,
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    5000 << 10,
+			},
+			advanceFg:   true,
+			passes:      2,
+			wantBackoff: true,
+			wantStreak:  1,
+		},
+		{
+			name: "partial_within_category_decrease_under_trickle_writes_still_backs_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 2,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			planRewrite: treedbdb.ValueLogRewritePlan{
+				SegmentsSelected:   2,
+				SelectedBytesTotal: 6 << 20,
+				SelectedBytesStale: 4500 << 10,
+				SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+					{FileID: 1, BytesTotal: 3 << 20, BytesStale: 2250 << 10, StaleRatio: 0.75},
+					{FileID: 2, BytesTotal: 3 << 20, BytesStale: 2250 << 10, StaleRatio: 0.75},
+				},
+			},
+			beforeBytes: 24 << 20,
+			afterDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			advanceFg:   true,
+			passes:      1,
+			wantBackoff: true,
+			wantStreak:  1,
+		},
+		{
+			name: "full_only_small_segment_debt_in_quick_mode_still_backs_off",
+			planDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+			planRewrite: fullOnlySmallSegPlan,
+			beforeBytes: 24 << 20,
+			afterDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    5000 << 10,
+			},
+			advanceFg:   true,
+			passes:      1,
+			wantBackoff: true,
+			wantStreak:  1,
 		},
 		{
 			name: "quiescent_rewrite_cleared_still_backs_off",
@@ -528,12 +611,16 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 				ValueLogRewriteSegments: 1,
 				ValueLogRewriteBytes:    4500 << 10,
 			},
+			planRewrite: quickEligiblePlan,
+			beforeBytes: 24 << 20,
 			afterDebt: CompactStorageDebt{
 				ValueLogGCSegments: 2,
 				ValueLogGCBytes:    5000 << 10,
 			},
 			advanceFg:   false,
+			passes:      1,
 			wantBackoff: true,
+			wantStreak:  1,
 		},
 		{
 			name: "unchanged_rewrite_debt_under_active_writes_still_backs_off",
@@ -541,12 +628,16 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 				ValueLogRewriteSegments: 1,
 				ValueLogRewriteBytes:    4500 << 10,
 			},
+			planRewrite: quickEligiblePlan,
+			beforeBytes: 24 << 20,
 			afterDebt: CompactStorageDebt{
 				ValueLogRewriteSegments: 1,
 				ValueLogRewriteBytes:    4500 << 10,
 			},
 			advanceFg:   true,
+			passes:      1,
 			wantBackoff: true,
+			wantStreak:  1,
 		},
 		{
 			name: "partial_category_clear_under_active_writes_still_backs_off",
@@ -556,12 +647,16 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 				ValueLogGCSegments:      2,
 				ValueLogGCBytes:         5000 << 10,
 			},
+			planRewrite: quickEligiblePlan,
+			beforeBytes: 24 << 20,
 			afterDebt: CompactStorageDebt{
 				ValueLogGCSegments: 2,
 				ValueLogGCBytes:    9500 << 10,
 			},
 			advanceFg:   true,
+			passes:      1,
 			wantBackoff: true,
+			wantStreak:  1,
 		},
 	}
 
@@ -584,8 +679,9 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 			w.nowFn = func() time.Time { return now }
 			w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
 				return CompactStorageStats{
-					Before:        []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
-					RemainingDebt: tc.planDebt,
+					Before:              []CompactStorageUsage{{Name: "value_vlog", Bytes: tc.beforeBytes}},
+					RemainingDebt:       tc.planDebt,
+					ValueLogRewritePlan: tc.planRewrite,
 				}, nil
 			}
 			w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
@@ -593,21 +689,26 @@ func TestBgStorageMaintain_ConcurrentDebtSupersessionAvoidsBackoff(t *testing.T)
 					w.foregroundWriteBytes.Add(256 << 10)
 				}
 				return CompactStorageStats{
-					Before:        []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
-					After:         []CompactStorageUsage{{Name: "value_vlog", Bytes: 24 << 20}},
+					Before:        []CompactStorageUsage{{Name: "value_vlog", Bytes: tc.beforeBytes}},
+					After:         []CompactStorageUsage{{Name: "value_vlog", Bytes: tc.beforeBytes}},
 					RemainingDebt: tc.afterDebt,
 				}, nil
 			}
 			w.stateMu.Unlock()
 
-			didWork, err := w.runOnceMode(context.Background(), db, true)
-			if err != nil || didWork {
-				t.Fatalf("runOnceMode: didWork=%v err=%v want false, nil", didWork, err)
+			for pass := 0; pass < tc.passes; pass++ {
+				if pass > 0 {
+					now = now.Add(time.Second)
+				}
+				didWork, err := w.runOnceMode(context.Background(), db, true)
+				if err != nil || didWork {
+					t.Fatalf("pass %d runOnceMode: didWork=%v err=%v want false, nil", pass+1, didWork, err)
+				}
 			}
 			gotBackoff := w.backoffUntilUnix.Load() != 0
-			if gotBackoff != tc.wantBackoff {
-				t.Fatalf("backoffArmed=%v want %v (noProgress=%d until=%d)",
-					gotBackoff, tc.wantBackoff, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+			if gotBackoff != tc.wantBackoff || w.noProgressStreakAtomic.Load() != tc.wantStreak {
+				t.Fatalf("backoffArmed=%v want %v (noProgress=%d want %d until=%d)",
+					gotBackoff, tc.wantBackoff, w.noProgressStreakAtomic.Load(), tc.wantStreak, w.backoffUntilUnix.Load())
 			}
 		})
 	}

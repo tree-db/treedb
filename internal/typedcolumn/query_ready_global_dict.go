@@ -784,21 +784,24 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 		var strBuf []byte
 		var strLen int
 		appendStr := func(v []byte) {
-			if len(v) == 0 {
-				return
-			}
-			if len(v) > cap(strBuf)-len(strBuf) {
-				if len(strBuf) > 0 {
-					strChunks = append(strChunks, strBuf)
+			for len(v) > 0 {
+				avail := cap(strBuf) - len(strBuf)
+				if avail == 0 {
+					if len(strBuf) > 0 {
+						strChunks = append(strChunks, strBuf)
+					}
+					chunkCap := min(max(nextStrCap, len(v)), maxStrChunkBytes)
+					strBuf = make([]byte, 0, chunkCap)
+					if nextStrCap < maxStrChunkBytes {
+						nextStrCap = min(nextStrCap*2, maxStrChunkBytes)
+					}
+					avail = chunkCap
 				}
-				chunkCap := max(nextStrCap, len(v))
-				strBuf = make([]byte, 0, chunkCap)
-				if nextStrCap < maxStrChunkBytes {
-					nextStrCap = min(nextStrCap*2, maxStrChunkBytes)
-				}
+				n := min(len(v), avail)
+				strBuf = append(strBuf, v[:n]...)
+				strLen += n
+				v = v[n:]
 			}
-			strBuf = append(strBuf, v...)
-			strLen += len(v)
 		}
 
 		// Power-of-2 tournament loser tree over m active part cursors.

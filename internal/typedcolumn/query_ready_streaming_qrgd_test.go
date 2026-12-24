@@ -650,9 +650,10 @@ func TestMergeGlobalDictColumnChunkedBoundariesAndTotalAlloc(t *testing.T) {
 		offs := make([]uint32, uniquePerPart)
 		for i := 0; i < uniquePerPart; i++ {
 			s := fmt.Sprintf("p%02d-chunked-high-card-%012d", p, i)
-			if p == 0 && i == uniquePerPart-1 {
-				// Exercise a single value larger than maxStrChunkBytes (256 KiB).
-				s = s + string(bytes.Repeat([]byte("z"), 300<<10))
+			if p == 0 && (i == uniquePerPart-1 || i == uniquePerPart-3 || i == uniquePerPart-5) {
+				// Alternate short strings with values larger than maxStrChunkBytes
+				// (256 KiB) to verify tail-filling across chunk boundaries.
+				s = s + string(bytes.Repeat([]byte(string(byte('x'+((uniquePerPart-i)%3)))), 300<<10))
 			}
 			offs[i] = uint32(len(buf))
 			var hdr [4]byte
@@ -682,19 +683,43 @@ func TestMergeGlobalDictColumnChunkedBoundariesAndTotalAlloc(t *testing.T) {
 			t.Fatalf("remap[%d] mismatch: W=1 %d vs W=4 %d", i, m1.partRemaps[i], m4.partRemaps[i])
 		}
 	}
-	// Verify flattened string bytes match between W=1 and W=4 (including >256 KiB entry).
-	flatten := func(m mergedGlobalDictColumn) []byte {
-		out := make([]byte, 0, m.totalStringBytes)
+	// Verify flattened string bytes and workerEnds/workerByteBase reconstruction
+	// match between W=1 and W=4 (including >256 KiB entry and nullable empty entry).
+	reconstruct := func(m mergedGlobalDictColumn) []string {
+		var flat []byte
 		for _, chunks := range m.workerStrings {
 			for _, ch := range chunks {
-				out = append(out, ch...)
+				flat = append(flat, ch...)
 			}
 		}
-		return out
+		vals := make([]string, 0, m.numValues)
+		prev := uint32(0)
+		for w := range m.workerEnds {
+			base := m.workerByteBase[w]
+			for _, chunk := range m.workerEnds[w] {
+				for _, endOff := range chunk {
+					absEnd := base + endOff
+					if absEnd < prev || int(absEnd) > len(flat) {
+						t.Fatalf("invalid end offset %d (prev=%d flatLen=%d worker=%d)", absEnd, prev, len(flat), w)
+					}
+					vals = append(vals, string(flat[prev:absEnd]))
+					prev = absEnd
+				}
+			}
+		}
+		if int(prev) != len(flat) {
+			t.Fatalf("reconstructed end=%d != flatLen=%d", prev, len(flat))
+		}
+		return vals
 	}
-	b1, b4 := flatten(m1), flatten(m4)
-	if !bytes.Equal(b1, b4) {
-		t.Fatalf("flattened string bytes mismatch between W=1 (%dB) and W=4 (%dB)", len(b1), len(b4))
+	v1, v4 := reconstruct(m1), reconstruct(m4)
+	if len(v1) != len(v4) {
+		t.Fatalf("reconstructed value count mismatch: W=1 %d vs W=4 %d", len(v1), len(v4))
+	}
+	for i := range v1 {
+		if v1[i] != v4[i] {
+			t.Fatalf("reconstructed value[%d] mismatch: W=1 %q vs W=4 %q", i, v1[i], v4[i])
+		}
 	}
 	// Ensure chunked backing capacity tracks actual bytes closely without 1.25x/2x doubling waste.
 	var totalStrCap int64

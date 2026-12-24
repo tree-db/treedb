@@ -96,7 +96,19 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		[]byte(`{"tenant_id":"t2","price":99.5,"code":"c4","seq":1,"category":"books","amount":100,"extra":"x4"}`),
 		[]byte(`{"tenant_id":"t2","price":50.0,"code":"c5","seq":2,"category":"music","amount":250,"extra":"x5"}`),
 		[]byte(`{"tenant_id":"t3","price":75.0,"code":"c6","seq":1,"category":"games","amount":500,"extra":"x6"}`),
+		[]byte(`{"tenant_id":"t_rare","price":88.5,"code":"c_rare1","seq":1,"category":"books","amount":7,"extra":"xr1"}`),
+		[]byte(`{"tenant_id":"t_rare","price":88.5,"code":"c_rare2","seq":2,"category":"games","amount":9,"extra":"xr2"}`),
 	}
+	// Add 70 more rows for t1 (total 73 > rareIndexedGroupByLimit=64) and 70 for t2
+	// so broad tenants execute on RouteColumnarScan while t_rare (2 rows <= 64)
+	// uses the bounded-probe RouteIndexedRowScan fast path.
+	for i := 0; i < 70; i++ {
+		docs = append(docs,
+			[]byte(fmt.Sprintf(`{"tenant_id":"t1","price":42.0,"code":"c1_extra_%03d","seq":%d,"category":"books","amount":1,"extra":"x1"}`, i, 10+i)),
+			[]byte(fmt.Sprintf(`{"tenant_id":"t2","price":43.0,"code":"c2_extra_%03d","seq":%d,"category":"music","amount":2,"extra":"x2"}`, i, 10+i)),
+		)
+	}
+	const t1RowCount = 73
 	col, mgr := w2GroupByRoutingOpenCollection(t, metaJSON, docs)
 
 	metaNoIdxJSON := `{
@@ -273,8 +285,35 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	if err != nil {
 		t.Fatalf("Execute(large unique IN): %v", err)
 	}
-	if resLargeUniqIn.Stats.PrimaryDocsRead != 0 || len(resLargeUniqIn.Rows) != 1 || resLargeUniqIn.Rows[0].Values[1].I64 != 2 || resLargeUniqIn.Rows[0].Values[2].I64 != 110 {
-		t.Fatalf("large unique IN result mismatch: stats=%+v rows=%+v", resLargeUniqIn.Stats, resLargeUniqIn.Rows)
+	// Only 2 rows match (<= rareIndexedGroupByLimit), so the bounded index probe
+	// switches execution to RouteIndexedRowScan instead of scanning all columnar rows.
+	if resLargeUniqIn.Stats.Route != RouteIndexedRowScan || resLargeUniqIn.Stats.PrimaryDocsRead != 2 || len(resLargeUniqIn.Rows) != 1 || resLargeUniqIn.Rows[0].Values[1].I64 != 2 || resLargeUniqIn.Rows[0].Values[2].I64 != 110 {
+		t.Fatalf("sparse large unique IN result mismatch: stats=%+v rows=%+v", resLargeUniqIn.Stats, resLargeUniqIn.Rows)
+	}
+
+	denseUniqIn := make([]Value, 0, 72)
+	denseUniqIn = append(denseUniqIn, StringValue("c1"), StringValue("c4"))
+	for i := 0; i < 70; i++ {
+		denseUniqIn = append(denseUniqIn, StringValue(fmt.Sprintf("c1_extra_%03d", i)))
+	}
+	planDenseUniqIn, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         &Expr{Kind: ExprInList, Child: Field("code"), List: denseUniqIn},
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(dense unique IN): %v", err)
+	}
+	if got := planDenseUniqIn.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("dense unique IN GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	resDenseUniqIn, err := planDenseUniqIn.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(dense unique IN): %v", err)
+	}
+	if resDenseUniqIn.Stats.Route != RouteColumnarScan || resDenseUniqIn.Stats.PrimaryDocsRead != 0 || len(resDenseUniqIn.Rows) != 1 || resDenseUniqIn.Rows[0].Values[1].I64 != 72 || resDenseUniqIn.Rows[0].Values[2].I64 != 180 {
+		t.Fatalf("dense large unique IN result mismatch: stats=%+v rows=%+v", resDenseUniqIn.Stats, resDenseUniqIn.Rows)
 	}
 
 	// 6. Non-GroupBy OLTP lookup (WHERE tenant_id = 't1' LIMIT 10) -> MUST stay on RouteIndexedRowScan.
@@ -311,14 +350,14 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	}
 
 	// 8. Positive MaxScanDocs budget with selective index predicate -> MUST stay on RouteIndexedRowScan
-	// so a surviving columnar granule with more total rows (6) than MaxScanDocs (3) does not
-	// spuriously fail with ErrScanLimitExceeded when only 3 rows match tenant_id = 't1'.
+	// so a surviving columnar granule with more total rows (148) than MaxScanDocs (73) does not
+	// spuriously fail with ErrScanLimitExceeded when only 73 rows match tenant_id = 't1'.
 	planMaxScan, err := Compile(col, mgr, QueryPlan{
 		CollectionName: "w2_gb_idx_hybrid",
 		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
 		GroupBy:        baseGroupBy,
 		OrderBy:        []OrderBySpec{{Field: "category"}},
-	}, QueryOptions{MaxScanDocs: 3})
+	}, QueryOptions{MaxScanDocs: t1RowCount})
 	if err != nil {
 		t.Fatalf("Compile(MaxScanDocs): %v", err)
 	}
@@ -327,7 +366,7 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	}
 	resMaxScan, err := planMaxScan.Execute(context.Background())
 	if err != nil {
-		t.Fatalf("Execute(MaxScanDocs=3): %v", err)
+		t.Fatalf("Execute(MaxScanDocs=%d): %v", t1RowCount, err)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "MaxScanDocs GROUP BY", resMaxScan.Rows, wantExplicit.Rows)
 
@@ -469,13 +508,56 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	if fbStats.Route != RouteIndexedRowScan {
 		t.Fatalf("execColumnarFallback route=%s, want %s", fbStats.Route, RouteIndexedRowScan)
 	}
-	if fbStats.PrimaryDocsRead != 3 {
-		t.Fatalf("execColumnarFallback PrimaryDocsRead=%d, want 3 (tenant t1 index candidates only)", fbStats.PrimaryDocsRead)
+	if fbStats.PrimaryDocsRead != t1RowCount {
+		t.Fatalf("execColumnarFallback PrimaryDocsRead=%d, want %d (tenant t1 index candidates only)", fbStats.PrimaryDocsRead, t1RowCount)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "execColumnarFallback GROUP BY", fbRows, wantExplicit.Rows)
 
+	// 8g2. Skewed rare dictionary-string value (t_rare has 2 rows <= rareIndexedGroupByLimit=64) ->
+	// bounded covering-count probe keeps runtime execution on RouteIndexedRowScan (PrimaryDocsRead=2).
+	planRare, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t_rare"))),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(rare dict eq): %v", err)
+	}
+	resRare, err := planRare.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(rare dict eq): %v", err)
+	}
+	if resRare.Stats.Route != RouteIndexedRowScan || resRare.Stats.PrimaryDocsRead != 2 {
+		t.Fatalf("rare dict eq stats=%+v, want RouteIndexedRowScan & PrimaryDocsRead=2", resRare.Stats)
+	}
+	if len(resRare.Rows) != 2 || resRare.Rows[0].Values[2].I64 != 7 || resRare.Rows[1].Values[2].I64 != 9 {
+		t.Fatalf("rare dict eq rows=%+v, want [{books 1 7} {games 1 9}]", resRare.Rows)
+	}
+
 	// 8h. Empty-input global aggregate parity under Mongo NullSemantics (SUM -> 0, PUSH -> []
-	// matching RouteIndexedRowScan / arenaGroupTable.Finalize).
+	// matching RouteIndexedRowScan / arenaGroupTable.Finalize) directly on columnar scan.
+	planEmptyMongoNoIdx, err := Compile(refCol, refMgr, QueryPlan{
+		CollectionName: "w2_gb_noidx_hybrid",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t_nonexistent"))),
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "cnt", Op: AggCountStar},
+				{Name: "sum_amt", Op: AggSum, Expr: Field("amount")},
+				{Name: "cats", Op: AggPush, Expr: Field("category")},
+			},
+		},
+	}, QueryOptions{NullSemantics: NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("Compile(empty Mongo global agg noidx): %v", err)
+	}
+	resEmptyMongoCol, err := planEmptyMongoNoIdx.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(empty Mongo global agg noidx): %v", err)
+	}
+	if resEmptyMongoCol.Stats.Route != RouteColumnarScan {
+		t.Fatalf("empty Mongo global agg noidx route=%s, want %s", resEmptyMongoCol.Stats.Route, RouteColumnarScan)
+	}
 	planEmptyMongo, err := Compile(col, mgr, QueryPlan{
 		CollectionName: "w2_gb_idx_hybrid",
 		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t_nonexistent"))),
@@ -490,21 +572,13 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	if err != nil {
 		t.Fatalf("Compile(empty Mongo global agg): %v", err)
 	}
-	if got := planEmptyMongo.Explain().Route; got != RouteColumnarScan {
-		t.Fatalf("empty Mongo global agg route=%s, want %s", got, RouteColumnarScan)
-	}
 	resEmptyMongo, err := planEmptyMongo.Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute(empty Mongo global agg): %v", err)
 	}
-	var fbEmptyStats ExecutionStats
-	wantEmptyMongo, err := planEmptyMongo.execColumnarFallback(context.Background(), &fbEmptyStats)
-	if err != nil {
-		t.Fatalf("execColumnarFallback(empty Mongo global agg): %v", err)
-	}
-	w2GroupByRoutingAssertRowsEqual(t, "empty Mongo global agg", resEmptyMongo.Rows, wantEmptyMongo)
-	if len(resEmptyMongo.Rows) != 1 || resEmptyMongo.Rows[0].Values[1].Kind != KindInt64 || resEmptyMongo.Rows[0].Values[1].I64 != 0 || resEmptyMongo.Rows[0].Values[2].Kind != KindArray || len(resEmptyMongo.Rows[0].Values[2].Elems) != 0 {
-		t.Fatalf("empty Mongo global agg got=%+v, want [0 0 []]", resEmptyMongo.Rows)
+	w2GroupByRoutingAssertRowsEqual(t, "empty Mongo global agg", resEmptyMongoCol.Rows, resEmptyMongo.Rows)
+	if len(resEmptyMongoCol.Rows) != 1 || resEmptyMongoCol.Rows[0].Values[1].Kind != KindInt64 || resEmptyMongoCol.Rows[0].Values[1].I64 != 0 || resEmptyMongoCol.Rows[0].Values[2].Kind != KindArray || len(resEmptyMongoCol.Rows[0].Values[2].Elems) != 0 {
+		t.Fatalf("empty Mongo global agg got=%+v, want [0 0 []]", resEmptyMongoCol.Rows)
 	}
 
 	// 8i. Indexed dictionary:false string column -> MUST preserve RouteIndexedRowScan.
@@ -554,21 +628,24 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("non-unique int eq GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
 	}
 
-	// 8k. Bound parameter ($1) literal-vs-parameter zone pruning & result parity.
+	// 8k. Bound parameter ($1) literal-vs-parameter zone pruning & compile-time snapshot parity
+	// (mutating the caller-owned Params slice between Compile and Execute must NOT change pruning or results).
+	callerParams := []Value{StringValue("t1")}
 	planParam, err := Compile(col, mgr, QueryPlan{
 		CollectionName: "w2_gb_idx_hybrid",
 		Filter:         Eq(Field("tenant_id"), &Expr{Kind: ExprParamRef, ParamIndex: 0}),
 		GroupBy:        baseGroupBy,
 		OrderBy:        []OrderBySpec{{Field: "category"}},
-	}, QueryOptions{Params: []Value{StringValue("t1")}})
+	}, QueryOptions{Params: callerParams})
 	if err != nil {
 		t.Fatalf("Compile(param eq): %v", err)
 	}
+	callerParams[0] = StringValue("t2")
 	if got := planParam.Explain().Route; got != RouteColumnarScan {
 		t.Fatalf("param GROUP BY route=%s, want %s", got, RouteColumnarScan)
 	}
 	if zpreds := planParam.extractColumnarZonePredicates(); len(zpreds) == 0 || zpreds[0].StrVal != "t1" {
-		t.Fatalf("param extractColumnarZonePredicates=%+v, want StrVal=\"t1\"", zpreds)
+		t.Fatalf("param extractColumnarZonePredicates=%+v, want StrVal=\"t1\" (compile-time snapshot)", zpreds)
 	}
 	resParam, err := planParam.Execute(context.Background())
 	if err != nil {

@@ -228,6 +228,13 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 
 	plan = rewriteQueryPlanForExecution(plan)
+	if len(opts.Params) > 0 {
+		clonedParams := make([]Value, len(opts.Params))
+		for i, p := range opts.Params {
+			clonedParams[i] = CloneValueOwned(p)
+		}
+		opts.Params = clonedParams
+	}
 
 	cp := &CompiledPlan{
 		col:             col,

@@ -1190,8 +1190,83 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 	}
 }
 
+// rareIndexedGroupByLimit bounds how many matching secondary-index entries keep
+// an analytical GROUP BY on RouteIndexedRowScan before switching to
+// RouteColumnarScan. Probing via CoveringIndexQueryCount with Limit = limit+1
+// touches zero primary documents and caps work at ~65 index keys.
+const rareIndexedGroupByLimit = 64
+
+func (cp *CompiledPlan) shouldUseIndexedFallbackForRareGroupBy(ctx context.Context) bool {
+	if cp.col == nil || len(cp.fallbackIndexPreds) == 0 || cp.fallbackIndexCombinator != collections.IndexedPredicateAnd {
+		return false
+	}
+	if cp.plan.Unnest != nil || cp.needsFullDoc || cp.scanNeedsRawDoc {
+		return false
+	}
+	for _, ip := range cp.fallbackIndexPreds {
+		switch ip.Op {
+		case collections.IndexedPredicateEq:
+			if ip.Value == nil {
+				continue
+			}
+			b := collections.IndexRangeBound{Value: ip.Value, Inclusive: true}
+			res, err := cp.col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
+				IndexName: ip.IndexName,
+				Kind:      collections.CoveringIndexQueryCount,
+				Prefix:    ip.Prefix,
+				Lower:     b,
+				Upper:     b,
+				Limit:     rareIndexedGroupByLimit + 1,
+			})
+			if err == nil && res.Count <= rareIndexedGroupByLimit {
+				return true
+			}
+		case collections.IndexedPredicateIn:
+			if len(ip.Values) == 0 || len(ip.Values) > rareIndexedGroupByLimit {
+				continue
+			}
+			var total int64
+			allOK := true
+			for _, v := range ip.Values {
+				if v == nil {
+					allOK = false
+					break
+				}
+				remaining := int(int64(rareIndexedGroupByLimit+1) - total)
+				if remaining <= 0 {
+					allOK = false
+					break
+				}
+				b := collections.IndexRangeBound{Value: v, Inclusive: true}
+				res, err := cp.col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
+					IndexName: ip.IndexName,
+					Kind:      collections.CoveringIndexQueryCount,
+					Prefix:    ip.Prefix,
+					Lower:     b,
+					Upper:     b,
+					Limit:     remaining,
+				})
+				if err != nil {
+					allOK = false
+					break
+				}
+				total += res.Count
+				if total > rareIndexedGroupByLimit {
+					allOK = false
+					break
+				}
+			}
+			if allOK && total <= rareIndexedGroupByLimit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // execColumnarFallback falls back from columnar GROUP BY execution when
-// columnar parts are unsupported or unavailable, preferring displaced
+// columnar parts are unsupported or unavailable (or when a bounded index probe
+// proves the predicate matches only a handful of rows), preferring displaced
 // secondary-index predicates when eligible before falling back to a full
 // parallel projected scan.
 func (cp *CompiledPlan) execColumnarFallback(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
@@ -1214,6 +1289,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if cp.shouldUseIndexedFallbackForRareGroupBy(ctx) {
+		return cp.execColumnarFallback(ctx, stats)
+	}
 	if rows, handled, err := cp.tryExecColumnarGroupByFoldedOrEarlyExit(ctx, workers, maxMem, maxScan, stats); handled || err != nil {
 		return rows, err
 	}

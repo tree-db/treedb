@@ -48,10 +48,10 @@ func TestCompressPolicyPresetDefaultsAndNumericVectorAuto(t *testing.T) {
 
 	t.Run("numeric_and_non_graph_vector_enable_autocodec", func(t *testing.T) {
 		fields := []TypedStorageField{
+			{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 			{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian},
 			{Name: "code", Path: "code", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
 			{Name: "emb", Path: "emb", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: 4},
-			{Name: "fixed_i64", Path: "fixed_i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian},
 		}
 		opts := typedColumnAdapterOptions{
 			AutoCodec:                       true,
@@ -65,6 +65,17 @@ func TestCompressPolicyPresetDefaultsAndNumericVectorAuto(t *testing.T) {
 			if col.Definition.CompressionSet {
 				t.Fatalf("field %s (%s) kept CompressionSet=true (Compression=%s); expected AutoCodec (CompressionSet=false)", field.Name, field.ValueType, col.Definition.Compression)
 			}
+		}
+
+		// Fixed-width little-endian int64 remains uncompressed on the writer path
+		// (matching TestTypedColumnProductionCompressionPolicySkipsUnsupportedFields2297).
+		fixedI64 := TypedStorageField{Name: "fixed_i64", Path: "fixed_i64", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian}
+		col, err := typedColumnAdapterMapFieldWithOptions(fixedI64, opts)
+		if err != nil {
+			t.Fatalf("typedColumnAdapterMapFieldWithOptions(fixed_i64): %v", err)
+		}
+		if !col.Definition.CompressionSet || col.Definition.Compression != typedcolumn.CompressionNone {
+			t.Fatalf("fixed_i64 compression=(%s, set=%v) want (none, set=true)", col.Definition.Compression, col.Definition.CompressionSet)
 		}
 	})
 

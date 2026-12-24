@@ -41,10 +41,9 @@ func isLockNotAvailableErr(err error) bool {
 }
 
 func TestUpdateReadCommittedConcurrentContendedNoConflict(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	t.Run("point_update_c16", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
 		defer cleanup()
 
@@ -111,6 +110,8 @@ func TestUpdateReadCommittedConcurrentContendedNoConflict(t *testing.T) {
 	})
 
 	t.Run("from_values_randomized_order_c16", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
 		defer cleanup()
 

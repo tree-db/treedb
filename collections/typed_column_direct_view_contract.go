@@ -279,6 +279,8 @@ func typedColumnDirectViewClassificationForAdjacencyLayout(valueType ColumnStore
 		base.Reason = "bool bitpack/RLE is not a dense fixed-width direct-view payload"
 	case ColumnStoreValueString:
 		base.Reason = "string values and dictionaries are variable-width/fallback-only for direct views"
+	case ColumnStoreValueStringList:
+		base.Reason = "dictionary-encoded string_list values are variable-width/fallback-only for direct views"
 	default:
 		base.Reason = "unknown ColumnStoreValueType requires explicit direct-view classification"
 	}
@@ -322,6 +324,7 @@ func typedColumnDirectViewAllTypeInventory() []ColumnStoreValueType {
 		ColumnStoreValuePackedUint2Vector,
 		ColumnStoreValuePackedUint4Vector,
 		ColumnStoreValueUint32List,
+		ColumnStoreValueStringList,
 		ColumnStoreValueBytes,
 		ColumnStoreValueAdjacencyList,
 	}

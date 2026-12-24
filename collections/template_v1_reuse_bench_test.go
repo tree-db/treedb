@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/internal/tree"
@@ -420,6 +421,8 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 	}
 }
 
+var testNativeTemplateDomainSeq atomic.Uint64
+
 func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
 	rec, err := buildTemplateV1Record([]string{"a", "b", "c"})
 	if err != nil {
@@ -434,7 +437,7 @@ func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
 	store := map[string][]byte{
 		string(templateV1RecordKey(1)): rec.raw,
 	}
-	domainKey := templateV1DomainCacheKey{dbID: 999999, incarnation: 1, baseRoot: 1}
+	domainKey := templateV1DomainCacheKey{dbID: 999999, incarnation: 1, baseRoot: testNativeTemplateDomainSeq.Add(1)}
 	res := &nativeTemplateResolver{
 		read: func(key []byte) ([]byte, error) {
 			if v, ok := store[string(key)]; ok {

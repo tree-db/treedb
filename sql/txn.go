@@ -5027,12 +5027,17 @@ func executeSelectInTx(
 	var rawDocArenaCap int64
 	var rawDocCaptured int
 	var rawDocArenaDropped bool
-	dropRawDocArenaIfOverBudget := func() {
-		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+rawDocArenaCap > maxMem {
+	dropRawDocArena := func() {
+		if rawDocArenaCap > 0 || captureRawForLockCache {
 			rawDocArena = nil
 			rawDocArenaCap = 0
 			captureRawForLockCache = false
 			rawDocArenaDropped = true
+		}
+	}
+	dropRawDocArenaIfOverBudget := func() {
+		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+rawDocArenaCap > maxMem {
+			dropRawDocArena()
 		}
 	}
 	appendRawDocForLockCache := func(rawDoc []byte) (int, int, bool) {
@@ -5112,6 +5117,7 @@ func executeSelectInTx(
 		if !matched {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
+		recordPointLockedDoc := false
 		if lockMode != collections.RowLockModeNone {
 			if tx.Isolation() == collections.IsolationReadCommitted {
 				prevMode, hadLock := tx.RowLockInfo(sel.From.Name, row.ID)
@@ -5139,7 +5145,7 @@ func executeSelectInTx(
 					}
 					row = refreshedRow
 				} else if lockMode == collections.RowLockModeUpdate {
-					tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
+					recordPointLockedDoc = true
 				}
 			} else {
 				acquired, err := tx.LockKey(ctx, sel.From.Name, row.ID, lockMode, lockNoWait, lockSkipLocked)
@@ -5161,6 +5167,9 @@ func executeSelectInTx(
 		outRows := []query.Row{row}
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 			return nil, nil, err
+		}
+		if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
+			tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
 		}
 		return cs, &query.QueryResult{
 			Columns: cs.Columns,
@@ -5391,11 +5400,13 @@ func executeSelectInTx(
 					}
 					if refreshed {
 						anyRefreshed = true
+						dropRawDocArena()
 					}
 					if !acquired {
 						continue
 					}
 					if refreshed || anyRefreshed {
+						dropRawDocArena()
 						docBytes, exists := refreshedDoc, refreshedExists
 						if !refreshed {
 							var readErr error
@@ -5436,10 +5447,11 @@ func executeSelectInTx(
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return nil, nil, query.ErrMemoryLimitExceeded
 						}
+						dropRawDocArenaIfOverBudget()
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
-						if !refreshed && lockMode == collections.RowLockModeUpdate {
+						if !refreshed && lockMode == collections.RowLockModeUpdate && (maxMem <= 0 || int64(len(docBytes)) <= maxMem-memUsed) {
 							tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
 						}
 					} else {
@@ -5511,11 +5523,13 @@ func executeSelectInTx(
 						// candidate (acquired=false, refreshed=true) so remaining
 						// staged rows are re-read and re-evaluated.
 						anyRefreshed = true
+						dropRawDocArena()
 					}
 					if !acquired {
 						continue
 					}
 					if refreshed || anyRefreshed {
+						dropRawDocArena()
 						// If this row conflicted (refreshed) or an earlier row in
 						// this scan already advanced tx's snapshot (anyRefreshed),
 						// re-evaluate against the latest committed row while
@@ -5558,10 +5572,11 @@ func executeSelectInTx(
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return query.ErrMemoryLimitExceeded
 						}
+						dropRawDocArenaIfOverBudget()
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
-						if !refreshed && lockMode == collections.RowLockModeUpdate {
+						if !refreshed && lockMode == collections.RowLockModeUpdate && (maxMem <= 0 || int64(len(docBytes)) <= maxMem-memUsed) {
 							tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
 						}
 					} else {

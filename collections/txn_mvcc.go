@@ -584,6 +584,11 @@ const (
 	txnLockedReadCacheMaxBytes   = 16 << 20
 )
 
+type lockedReadSpan struct {
+	start int
+	end   int
+}
+
 type txnCollectionState struct {
 	name                 string
 	col                  *Collection
@@ -597,12 +602,12 @@ type txnCollectionState struct {
 	rebases              map[string]TxnReadCommittedRebaseFunc
 	reads                map[string]struct{}
 	scanned              bool
-	snapExisted          map[string]bool   // cached snapshot existence for written/read keys
-	snapDocCache         map[string][]byte // cached snapshot doc bytes for written/read keys
-	snapBaseSeq          map[string]uint64 // per-key txn sequence when baseline was captured
-	lockedReadCache      map[string][]byte // tx-owned doc bytes for exclusively locked (RowLockModeUpdate) keys without staged writes
-	lockedReadArena      []byte            // contiguous backing arena for lockedReadCache entries
-	lockedReadCacheBytes int               // total bytes appended into lockedReadArena since last clear
+	snapExisted          map[string]bool           // cached snapshot existence for written/read keys
+	snapDocCache         map[string][]byte         // cached snapshot doc bytes for written/read keys
+	snapBaseSeq          map[string]uint64         // per-key txn sequence when baseline was captured
+	lockedReadCache      map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
+	lockedReadArena      []byte                    // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
+	lockedReadCacheBytes int                       // live bytes appended into lockedReadArena since last clear
 	hasWrites            bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
@@ -618,7 +623,7 @@ func (tx *Transaction) setLockedReadCacheLocked(st *txnCollectionState, docKey s
 		return
 	}
 	if st.lockedReadCache != nil {
-		if existing, ok := st.lockedReadCache[docKey]; ok && bytes.Equal(existing, rawDoc) {
+		if span, ok := st.lockedReadCache[docKey]; ok && bytes.Equal(st.lockedReadArena[span.start:span.end], rawDoc) {
 			return
 		}
 	}
@@ -631,24 +636,38 @@ func (tx *Transaction) setLockedReadCacheLocked(st *txnCollectionState, docKey s
 			return
 		}
 	}
-	if st.lockedReadCacheBytes+len(rawDoc) > txnLockedReadCacheMaxBytes {
+	needLen := len(st.lockedReadArena) + len(rawDoc)
+	if needLen > txnLockedReadCacheMaxBytes {
 		tx.deleteLockedReadCacheLocked(st, docKey)
 		return
 	}
 	if st.lockedReadCache == nil {
-		st.lockedReadCache = make(map[string][]byte, 16)
+		st.lockedReadCache = make(map[string]lockedReadSpan, 16)
 	}
-	var owned []byte
 	if len(rawDoc) == 0 {
-		owned = []byte{}
-	} else {
-		start := len(st.lockedReadArena)
-		st.lockedReadArena = append(st.lockedReadArena, rawDoc...)
-		end := len(st.lockedReadArena)
-		owned = st.lockedReadArena[start:end:end]
-		st.lockedReadCacheBytes += len(rawDoc)
+		st.lockedReadCache[docKey] = lockedReadSpan{}
+		return
 	}
-	st.lockedReadCache[docKey] = owned
+	if needLen > cap(st.lockedReadArena) {
+		nextCap := cap(st.lockedReadArena) * 2
+		if nextCap < needLen {
+			nextCap = needLen
+		}
+		if nextCap < 256 {
+			nextCap = 256
+		}
+		if nextCap > txnLockedReadCacheMaxBytes {
+			nextCap = txnLockedReadCacheMaxBytes
+		}
+		grown := make([]byte, len(st.lockedReadArena), nextCap)
+		copy(grown, st.lockedReadArena)
+		st.lockedReadArena = grown
+	}
+	start := len(st.lockedReadArena)
+	st.lockedReadArena = append(st.lockedReadArena, rawDoc...)
+	end := len(st.lockedReadArena)
+	st.lockedReadCacheBytes = end
+	st.lockedReadCache[docKey] = lockedReadSpan{start: start, end: end}
 }
 
 func (tx *Transaction) deleteLockedReadCacheLocked(st *txnCollectionState, docKey string) {
@@ -3403,17 +3422,17 @@ func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte
 	}
 	if !st.schemaAltered && st.lockedReadCache != nil && tx.rowLocks != nil {
 		docKey := unsafeStringFromBytes(id)
-		if cached, ok := st.lockedReadCache[docKey]; ok {
+		if span, ok := st.lockedReadCache[docKey]; ok {
 			if tx.rowLocks[txnKeyID{collection: st.name, docID: docKey}] == RowLockModeUpdate {
 				if st.writes == nil {
-					out := append(dst[:0], cached...)
+					out := append(dst[:0], st.lockedReadArena[span.start:span.end]...)
 					if out == nil {
 						out = []byte{}
 					}
 					return out, true, nil
 				}
 				if _, hasWrite := st.writes[docKey]; !hasWrite {
-					out := append(dst[:0], cached...)
+					out := append(dst[:0], st.lockedReadArena[span.start:span.end]...)
 					if out == nil {
 						out = []byte{}
 					}

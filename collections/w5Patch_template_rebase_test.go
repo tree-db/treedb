@@ -457,6 +457,109 @@ func TestW5Patch_PatchTemplateV1Document_OversizedScratchReleasedOnExitAndError(
 	}
 }
 
+func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetAccountingAndTightSkip(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	env, err := enc.EncodeDocumentJSON([]byte(`{"a":1,"b":"hello","c":true,"d":2.5}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), env); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	stored, err := col.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("Get k1: %v", err)
+	}
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	// Warm NativeJSONRead.templateCache so lookupTemplateV1 hits cache when we
+	// saturate the COW budget for optional materializer retention.
+	if _, err := mat.StoredDocumentJSON(stored); err != nil {
+		t.Fatalf("warm StoredDocumentJSON: %v", err)
+	}
+
+	// Drain remaining native allocator capacity via temporary test leases so
+	// optional record/scratch retention cannot be admitted.
+	mat.nativeRead.mu.Lock()
+	alloc := mat.nativeRead.capture.NativeAllocator()
+	mat.nativeRead.mu.Unlock()
+	if alloc == nil {
+		t.Fatalf("expected non-nil NativeAllocator")
+	}
+	var drainLeases []interface{ Close() }
+	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+		for {
+			l, lErr := alloc.AdmitNativeBytes(step)
+			if lErr != nil {
+				break
+			}
+			drainLeases = append(drainLeases, l)
+		}
+	}
+	releaseDrain := func() {
+		for _, l := range drainLeases {
+			l.Close()
+		}
+		drainLeases = nil
+	}
+	defer releaseDrain()
+
+	// Under exhausted native budget, PatchTemplateV1Document must STILL succeed
+	// while gracefully skipping optional record/scratch retention!
+	outTight, chg, err := mat.PatchTemplateV1Document(stored, []TemplateV1FieldPatch{PatchIncInt64("a", 5)})
+	if err != nil || !chg || len(outTight) == 0 {
+		t.Fatalf("PatchTemplateV1Document under tight budget: chg=%v len=%d err=%v", chg, len(outTight), err)
+	}
+	mat.mu.Lock()
+	tightLease := mat.retainLease
+	tightBytes := mat.retainLeaseBytes
+	tightTplID := mat.lastTplID
+	tightPatchCap := cap(mat.patchDocBuf)
+	tightParsedCap := cap(mat.patchScratch.parsed)
+	mat.mu.Unlock()
+	if tightLease != nil || tightBytes != 0 || tightTplID != 0 || tightPatchCap != 0 || tightParsedCap != 0 {
+		t.Fatalf("expected optional retention skipped under tight budget: lease=%v bytes=%d tplID=%d patchCap=%d parsedCap=%d",
+			tightLease, tightBytes, tightTplID, tightPatchCap, tightParsedCap)
+	}
+
+	// Release budget pressure; subsequent patch must retain and charge its lease.
+	releaseDrain()
+	outWarm, chg, err := mat.PatchTemplateV1Document(stored, []TemplateV1FieldPatch{PatchIncInt64("a", 7)})
+	if err != nil || !chg || len(outWarm) == 0 {
+		t.Fatalf("PatchTemplateV1Document after releasing budget: chg=%v len=%d err=%v", chg, len(outWarm), err)
+	}
+	mat.mu.Lock()
+	warmLease := mat.retainLease
+	warmBytes := mat.retainLeaseBytes
+	warmRecBytes := mat.recRetainedBytes
+	warmExpected := warmRecBytes + mat.computeRetainedScratchBytesLocked()
+	mat.mu.Unlock()
+	if warmLease == nil || warmBytes == 0 || warmRecBytes == 0 || warmBytes != warmExpected {
+		t.Fatalf("expected retained lease matching retained bytes: lease=%v bytes=%d recBytes=%d expected=%d",
+			warmLease, warmBytes, warmRecBytes, warmExpected)
+	}
+
+	// Close must release the native retention lease cleanly.
+	if err := mat.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if mat.retainLease != nil || mat.retainLeaseBytes != 0 || mat.recRetainedBytes != 0 {
+		t.Fatalf("expected retainLease released on Close: lease=%v bytes=%d recBytes=%d",
+			mat.retainLease, mat.retainLeaseBytes, mat.recRetainedBytes)
+	}
+}
+
 func TestW5Patch_StoredDocumentJSONMaterializer_ConcurrentPatchAndEnvelope(t *testing.T) {
 	for _, native := range []bool{false, true} {
 		name := "legacy"

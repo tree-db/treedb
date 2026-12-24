@@ -710,11 +710,6 @@ func (r *materializerNativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byt
 	if nr.capture == nil || nr.closing || nr.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
-	for _, tpl := range nr.templateCache {
-		if tpl.hash == hash {
-			return tpl, nil
-		}
-	}
 	lease, err := nr.capture.NativeAllocator().AdmitNativeBytes(0)
 	if err != nil {
 		return nil, err
@@ -772,6 +767,9 @@ type StoredDocumentJSONMaterializer struct {
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
 	nativeResolver      materializerNativeTemplateResolver
+	retainLease         *memtable.COWExternalLease
+	retainLeaseBytes    uint64
+	recRetainedBytes    uint64
 	patchScratch        TemplateV1PatchScratch
 	patchDocBuf         []byte
 	hashDocBuf          []byte
@@ -793,6 +791,12 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.retainLease != nil {
+		m.retainLease.Close()
+		m.retainLease = nil
+	}
+	m.retainLeaseBytes = 0
+	m.recRetainedBytes = 0
 	closeFn := m.closeFn
 	m.closeFn = nil
 	m.beginForegroundRead = nil
@@ -810,6 +814,112 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 		return nil
 	}
 	return closeFn()
+}
+
+func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uint64 {
+	var total uint64
+	if cap(m.patchDocBuf) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(m.patchDocBuf)))
+	}
+	if cap(m.hashDocBuf) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(m.hashDocBuf)))
+	}
+	if cap(m.recResolver.records) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(m.recResolver.records)) * uint64(unsafe.Sizeof(templateV1Record{})))
+	}
+	s := &m.patchScratch
+	if cap(s.parsed) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.parsed)) * uint64(unsafe.Sizeof(templateV1ParsedPatch{})))
+	}
+	if cap(s.additions) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.additions)) * uint64(unsafe.Sizeof(templateV1SlotAddition{})))
+	}
+	if cap(s.replacements) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.replacements)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
+	}
+	if cap(s.nestedRepls) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.nestedRepls)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
+	}
+	if cap(s.offsets) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.offsets)) * uint64(unsafe.Sizeof(int(0))))
+	}
+	if cap(s.nestedOffsets) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.nestedOffsets)) * uint64(unsafe.Sizeof(int(0))))
+	}
+	if cap(s.encBuf) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.encBuf)))
+	}
+	if cap(s.nestedEncBuf) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.nestedEncBuf)))
+	}
+	if cap(s.tplRawBuf) > 0 {
+		total += memtable.COWAllocationCharge(uint64(cap(s.tplRawBuf)))
+	}
+	return total
+}
+
+func (m *StoredDocumentJSONMaterializer) dropRetainedScratchLocked() {
+	m.patchScratch = TemplateV1PatchScratch{}
+	m.patchDocBuf = nil
+	m.hashDocBuf = nil
+	m.recResolver.records = nil
+}
+
+func (m *StoredDocumentJSONMaterializer) syncNativeRetainLeaseLocked(want uint64) bool {
+	if m.nativeRead == nil {
+		return true
+	}
+	if want == m.retainLeaseBytes {
+		return true
+	}
+	if want == 0 {
+		if m.retainLease != nil {
+			m.retainLease.Close()
+			m.retainLease = nil
+		}
+		m.retainLeaseBytes = 0
+		return true
+	}
+	if m.retainLease != nil {
+		if err := m.retainLease.Resize(want); err != nil {
+			return false
+		}
+		m.retainLeaseBytes = want
+		return true
+	}
+	nr := m.nativeRead
+	nr.mu.Lock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		nr.mu.Unlock()
+		return false
+	}
+	alloc := nr.capture.NativeAllocator()
+	nr.mu.Unlock()
+	if alloc == nil {
+		return true
+	}
+	lease, err := alloc.AdmitNativeBytes(want)
+	if err != nil {
+		return false
+	}
+	m.retainLease = lease
+	m.retainLeaseBytes = want
+	return true
+}
+
+func (m *StoredDocumentJSONMaterializer) syncRetainedScratchBudgetLocked() {
+	if m.nativeRead == nil {
+		return
+	}
+	scratchBytes := m.computeRetainedScratchBytesLocked()
+	if scratchBytes > ^uint64(0)-m.recRetainedBytes || !m.syncNativeRetainLeaseLocked(m.recRetainedBytes+scratchBytes) {
+		m.dropRetainedScratchLocked()
+		_ = m.syncNativeRetainLeaseLocked(m.recRetainedBytes)
+	}
+}
+
+func materializerTemplateRecordCharge(rec templateV1Record) uint64 {
+	return memtable.COWAllocationCharge(uint64(len(rec.raw)) + uint64(unsafe.Sizeof(templateV1Record{})) + 32)
 }
 
 func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Resolver {
@@ -855,24 +965,61 @@ func (m *StoredDocumentJSONMaterializer) lookupOrBuildTemplateRecord(id uint64, 
 		return templateV1Record{}, err
 	}
 	if allowIDCache && id != 0 && len(rec.raw) <= templateV1PatchScratchMaxRetainBytes {
-		if m.lastTplID != 0 && m.lastTplID != id {
+		entryCharge := materializerTemplateRecordCharge(rec)
+		scratchBytes := m.computeRetainedScratchBytesLocked()
+		if m.lastTplID == 0 {
+			if entryCharge <= ^uint64(0)-scratchBytes && m.syncNativeRetainLeaseLocked(entryCharge+scratchBytes) {
+				m.lastTplID = id
+				m.lastTplRec = rec
+				m.recRetainedBytes = entryCharge
+			}
+		} else if m.lastTplID == id {
+			prevCharge := materializerTemplateRecordCharge(m.lastTplRec)
+			newRecBytes := entryCharge
+			if m.recByID != nil && m.recRetainedBytes >= prevCharge {
+				newRecBytes = m.recRetainedBytes - prevCharge + entryCharge
+			}
+			if newRecBytes <= ^uint64(0)-scratchBytes && m.syncNativeRetainLeaseLocked(newRecBytes+scratchBytes) {
+				if m.recByID != nil {
+					m.recByID[id] = rec
+				}
+				m.lastTplRec = rec
+				m.recRetainedBytes = newRecBytes
+			}
+		} else {
+			if m.recByID != nil && len(m.recByID) >= materializerTemplateRecordCacheMaxEntries {
+				m.recByID = nil
+				m.lastTplID = 0
+				m.lastTplRec = templateV1Record{}
+				m.recRetainedBytes = 0
+				_ = m.syncNativeRetainLeaseLocked(scratchBytes)
+				if entryCharge <= ^uint64(0)-scratchBytes && m.syncNativeRetainLeaseLocked(entryCharge+scratchBytes) {
+					m.lastTplID = id
+					m.lastTplRec = rec
+					m.recRetainedBytes = entryCharge
+				}
+				return rec, nil
+			}
+			addCharge := entryCharge
 			if m.recByID == nil {
-				m.recByID = make(map[uint64]templateV1Record, 4)
-			} else if len(m.recByID) >= materializerTemplateRecordCacheMaxEntries {
-				clear(m.recByID)
+				addCharge += memtable.COWAllocationCharge(128)
 			}
-			if len(m.lastTplRec.raw) > 0 {
-				m.recByID[m.lastTplID] = m.lastTplRec
+			if addCharge <= ^uint64(0)-m.recRetainedBytes {
+				newRecBytes := m.recRetainedBytes + addCharge
+				if newRecBytes <= ^uint64(0)-scratchBytes && m.syncNativeRetainLeaseLocked(newRecBytes+scratchBytes) {
+					if m.recByID == nil {
+						m.recByID = make(map[uint64]templateV1Record, 4)
+						if len(m.lastTplRec.raw) > 0 {
+							m.recByID[m.lastTplID] = m.lastTplRec
+						}
+					}
+					m.recByID[id] = rec
+					m.lastTplID = id
+					m.lastTplRec = rec
+					m.recRetainedBytes = newRecBytes
+				}
 			}
-			m.recByID[id] = rec
-		} else if m.recByID != nil {
-			if len(m.recByID) >= materializerTemplateRecordCacheMaxEntries {
-				clear(m.recByID)
-			}
-			m.recByID[id] = rec
 		}
-		m.lastTplID = id
-		m.lastTplRec = rec
 	}
 	return rec, nil
 }
@@ -991,6 +1138,7 @@ func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(stored
 	m.recResolver.base = nil
 	m.recResolver.mat = nil
 	m.recResolver.seen = nil
+	m.syncRetainedScratchBudgetLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -1102,6 +1250,7 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 		} else if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
 			m.patchDocBuf = nil
 		}
+		m.syncRetainedScratchBudgetLocked()
 	}()
 	patchDst := m.patchDocBuf[:0]
 	if byteSlicesAlias(patchDst, storedDoc) {

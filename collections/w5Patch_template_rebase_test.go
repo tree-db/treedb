@@ -560,6 +560,155 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetAccountingAndTightSk
 	}
 }
 
+func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetReclaimOnCacheMiss(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	insertDoc := func(id, rawJSON string) []byte {
+		t.Helper()
+		env, err := enc.EncodeDocumentJSON([]byte(rawJSON))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON(%s): %v", id, err)
+		}
+		if _, err := col.Insert([]byte(id), env); err != nil {
+			t.Fatalf("Insert(%s): %v", id, err)
+		}
+		stored, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		return stored
+	}
+
+	// Build 32 distinct wide templates to warm materializer retained memory (>= 64 KiB),
+	// exceeding both uncached template lookup charge and StoredDocumentJSON materialization charge.
+	warmDocs := make([][]byte, 32)
+	for w := 0; w < len(warmDocs); w++ {
+		var buf bytes.Buffer
+		buf.WriteString(`{"v":1`)
+		for f := 0; f < 40; f++ {
+			fmt.Fprintf(&buf, `,"warm_tpl_%02d_long_field_name_%02d":"%s"`, w, f, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+		}
+		buf.WriteByte('}')
+		warmDocs[w] = insertDoc(fmt.Sprintf("warm-%02d", w), buf.String())
+	}
+
+	// Uncached target documents with distinct templates (never touched during warm-up).
+	docB := insertDoc("uncached-b", `{"b1":10,"b2":"beta","b3":true,"b4":2.5}`)
+	docC := insertDoc("uncached-c", `{"c1":20,"c2":"gamma","c3":false,"c4":3.5}`)
+	docD := insertDoc("uncached-d", `{"d1":30,"d2":"delta","d3":true,"d4":4.5}`)
+	docE := insertDoc("uncached-e", `{"e1":40,"e2":"epsilon","e3":false,"e4":5.5}`)
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	mat.nativeRead.mu.Lock()
+	alloc := mat.nativeRead.capture.NativeAllocator()
+	mat.nativeRead.mu.Unlock()
+	if alloc == nil {
+		t.Fatalf("expected non-nil NativeAllocator")
+	}
+
+	var drainLeases []interface{ Close() }
+	releaseDrain := func() {
+		for _, l := range drainLeases {
+			l.Close()
+		}
+		drainLeases = nil
+	}
+	defer releaseDrain()
+
+	warmAndDrain := func(stepName string) {
+		t.Helper()
+		releaseDrain()
+		for i, wd := range warmDocs {
+			if _, chg, err := mat.PatchTemplateV1Document(wd, []TemplateV1FieldPatch{PatchIncInt64("v", int64(i+1))}); err != nil || !chg {
+				t.Fatalf("%s warm(%d): chg=%v err=%v", stepName, i, chg, err)
+			}
+		}
+		mat.mu.Lock()
+		retained := mat.retainLeaseBytes
+		mat.mu.Unlock()
+		if retained < 8<<10 {
+			t.Fatalf("%s: expected >= 8 KiB retained lease bytes before drain, got %d", stepName, retained)
+		}
+		for step := uint64(64 << 20); step >= 64; step >>= 1 {
+			for {
+				l, lErr := alloc.AdmitNativeBytes(step)
+				if lErr != nil {
+					break
+				}
+				drainLeases = append(drainLeases, l)
+			}
+		}
+		if probe, pErr := alloc.AdmitNativeBytes(64); pErr == nil {
+			probe.Close()
+			t.Fatalf("%s: expected native allocator saturated below 64 bytes", stepName)
+		}
+	}
+
+	// 1. PatchTemplateV1Document on uncached Template B must reclaim retained memory and succeed.
+	warmAndDrain("patch_docB")
+	outB, chgB, err := mat.PatchTemplateV1Document(docB, []TemplateV1FieldPatch{PatchIncInt64("b1", 5)})
+	if err != nil || !chgB || len(outB) == 0 {
+		t.Fatalf("PatchTemplateV1Document(docB) after reclaim: chg=%v len=%d err=%v", chgB, len(outB), err)
+	}
+	releaseDrain()
+	jB, err := mat.StoredDocumentJSON(outB)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(outB): %v", err)
+	}
+	var mB map[string]any
+	if err := json.Unmarshal(jB, &mB); err != nil || mB["b1"] != float64(15) {
+		t.Fatalf("unexpected docB JSON: %s err=%v", jB, err)
+	}
+
+	// 2. StoredDocumentJSON on uncached Template C must reclaim retained memory and succeed.
+	warmAndDrain("json_docC")
+	jC, err := mat.StoredDocumentJSON(docC)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(docC) after reclaim: %v", err)
+	}
+	var mC map[string]any
+	if err := json.Unmarshal(jC, &mC); err != nil || mC["c1"] != float64(20) {
+		t.Fatalf("unexpected docC JSON: %s err=%v", jC, err)
+	}
+
+	// 3. MaterializeJSONInto on uncached Template D must reclaim retained memory and succeed.
+	warmAndDrain("materialize_docD")
+	jD, err := mat.MaterializeJSONInto([]byte("stale-prefix"), docD)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto(docD) after reclaim: %v", err)
+	}
+	var mD map[string]any
+	if err := json.Unmarshal(jD, &mD); err != nil || mD["d1"] != float64(30) {
+		t.Fatalf("unexpected docD JSON: %s err=%v", jD, err)
+	}
+
+	// 4. StoredDocumentTemplateV1IngestEnvelope on uncached Template E must reclaim and succeed.
+	warmAndDrain("envelope_docE")
+	envE, err := mat.StoredDocumentTemplateV1IngestEnvelope(docE)
+	if err != nil || len(envE) == 0 {
+		t.Fatalf("StoredDocumentTemplateV1IngestEnvelope(docE) after reclaim: len=%d err=%v", len(envE), err)
+	}
+	releaseDrain()
+	jE, err := mat.StoredDocumentJSON(envE)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(envE): %v", err)
+	}
+	var mE map[string]any
+	if err := json.Unmarshal(jE, &mE); err != nil || mE["e1"] != float64(40) {
+		t.Fatalf("unexpected docE JSON: %s err=%v", jE, err)
+	}
+}
+
 func TestW5Patch_StoredDocumentJSONMaterializer_ConcurrentPatchAndEnvelope(t *testing.T) {
 	for _, native := range []bool{false, true} {
 		name := "legacy"

@@ -433,9 +433,10 @@ class GitHubRemote:
         if publisher_run["status"] != "completed" or release_run["status"] != "completed":
             raise Pending("GitHub release exists and publisher receipt is still in progress")
         check(publisher_run["conclusion"] == "success", "public publisher has not completed successfully")
-        gh_client = verifier_github(self.github, verifier)
-        evidence = verified(verifier.verify(policy, "publish-" + name, request_data, pins,
-                                            gh_client, engine_request=original))
+        pub_verifier = contract if (name == "cluster" and manifest["repository"] == repo) else verifier
+        gh_client = verifier_github(self.github, pub_verifier)
+        evidence = verified(pub_verifier.verify(policy, "publish-" + name, request_data, pins,
+                                                gh_client, engine_request=original))
         public_outputs = self.github.outputs[evidence[slot]["artifact_id"]]
         archive_assets = evidence[slot].get("assets", {})
         attested = dict(public_outputs, **archive_assets)

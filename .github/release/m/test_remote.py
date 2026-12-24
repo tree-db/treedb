@@ -273,6 +273,30 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "canonical repo"):
             remote.verifier_github(BadInner(), legacy_mod).json("/repos/tree-db/treedb-cluster/actions/runs/50")
 
+        # First-time verification of a post-rename cluster publication against a pre-rename engine contract
+        # selects the canonical contract verifier (tree-db/treedb-distributed) for publish-cluster.
+        post_manifest = dict(
+            self.manifest,
+            repository="tree-db/treedb-distributed",
+            tag=CLUSTER_TAG,
+            request=ORIGINAL,
+        )
+        post_pub_run = run("cluster", 50, 1, "sync-treedb.yml")
+        self.remote.github.outputs[200] = {MANIFEST: self.receipt["manifest_sha256"]}
+        seen_verifiers = []
+        def fake_contract_verify(policy, phase, req, pins, gh, engine_request=None):
+            seen_verifiers.append((contract.REPOS["cluster"], isinstance(gh, remote.LegacyRepoGitHub)))
+            return {"passed": True, "phase": phase, "errors": {}, "evidence": {"cluster-release": {"artifact_id": 200}}}
+        with patch("remote.api", side_effect=[[release(CLUSTER_TAG, self.files)], post_pub_run, post_pub_run]), \
+             patch("remote.asset_json", side_effect=[post_manifest, self.receipt]), \
+             patch("remote.tag_sha", return_value=CLUSTER_SHA), \
+             patch("remote.proxy"), \
+             patch.object(contract, "verify", side_effect=fake_contract_verify), \
+             patch.object(legacy_mod, "verify", side_effect=AssertionError("legacy verifier should not run for post-rename publication")):
+            got = self.remote.read_publication("cluster", {"tag": TAG}, None, None)
+        self.assertEqual(seen_verifiers, [("tree-db/treedb-distributed", False)])
+        self.assertEqual(got["link"], f"https://github.com/tree-db/treedb-distributed/releases/tag/{CLUSTER_TAG}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -236,4 +236,25 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 			t.Fatalf("expected explicit uncompressed request to reject minlz, got %v", err)
 		}
 	})
+
+	t.Run("heterogeneous float32_vector auto encodings", func(t *testing.T) {
+		blocks := []typedcolumn.ColumnBlock{
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+			},
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingByteSplitFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingByteSplitFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
+			},
+		}
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); err != nil {
+			t.Fatalf("expected mixed raw+bytesplit float32_vector blocks accepted, got %v", err)
+		}
+		// Descriptor/granule encoding mismatch must still fail closed.
+		blocks[1].Granule.Encoding = typedcolumn.EncodingRawFloat32Vector
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected descriptor/granule encoding mismatch rejection, got %v", err)
+		}
+	})
 }

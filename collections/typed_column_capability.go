@@ -652,16 +652,30 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
+func typedColumnProductionBlockEncodingCompatible(wantEncoding, actualEncoding typedcolumn.Encoding) bool {
+	if actualEncoding == wantEncoding {
+		return true
+	}
+	// Non-indexed float32_vector columns may switch between raw and byte-split
+	// encodings across blocks under AutoCodec while column.Definition.Encoding
+	// records block 0's encoding.
+	return (wantEncoding == typedcolumn.EncodingRawFloat32Vector || wantEncoding == typedcolumn.EncodingByteSplitFloat32Vector) &&
+		(actualEncoding == typedcolumn.EncodingRawFloat32Vector || actualEncoding == typedcolumn.EncodingByteSplitFloat32Vector)
+}
+
 func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, explicitUncompressedRequest bool, blocks []typedcolumn.ColumnBlock) error {
 	if err := validateTypedColumnProductionCompression(requestedCompression); err != nil {
 		return err
 	}
 	for i, block := range blocks {
-		if block.Descriptor.Encoding != wantEncoding {
+		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Descriptor.Encoding) {
 			return fmt.Errorf("%w: field %q block %d descriptor encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, wantEncoding)
 		}
-		if block.Granule.Encoding != wantEncoding {
+		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Granule.Encoding) {
 			return fmt.Errorf("%w: field %q block %d granule encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Granule.Encoding, wantEncoding)
+		}
+		if block.Descriptor.Encoding != block.Granule.Encoding {
+			return fmt.Errorf("%w: field %q block %d descriptor/granule encoding mismatch %s/%s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, block.Granule.Encoding)
 		}
 		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Descriptor.Compression, explicitUncompressedRequest, block.Descriptor.StoredBytes, block.Descriptor.RawBytes, "descriptor"); err != nil {
 			return err

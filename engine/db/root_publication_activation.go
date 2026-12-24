@@ -576,8 +576,11 @@ func (db *DB) prepareRootPublicationVisibleInstallV1(
 			return nil, err
 		}
 		if staged.changed {
+			install.leafManifest = staged.manifest
+			install.installLeafManifest = true
 			install.leafGenerationView = db.leafGenerationViewForManifest(staged.manifest)
 			install.post.persistLeafGenerationManifest = true
+			install.post.persistLeafGenerationIndexesOnly = false
 			install.post.persistLeafGenerationManifestView = staged.manifest
 			install.post.persistLeafGenerationStateView = install.leafGenerationView
 			install.post.persistLeafGenerationRawFileIDs = append(install.post.persistLeafGenerationRawFileIDs, staged.rawFileIDs...)
@@ -744,6 +747,9 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 	install.post.oldState = db.state.Load()
 	if install.installLeafManifest {
 		db.setLeafGenerationManifestLocked(install.leafManifest)
+		if install.post.persistLeafGenerationManifest {
+			db.leafGenerationManifestDirty.Store(true)
+		}
 	}
 	newState := install.prepareState()
 	if install.leafGenerationView != nil {
@@ -902,6 +908,10 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 				}
 			}
 		}
+	}
+	if len(install.post.clearLeafGenerationPendingFileIDs) > 0 {
+		db.clearLeafGenerationPendingFileIDs(install.post.clearLeafGenerationPendingFileIDs)
+		install.post.clearLeafGenerationPendingFileIDs = nil
 	}
 	install.releaseReferenceCountEvidence()
 	install.post.kickPrune = db.pruner.Enabled()

@@ -2120,6 +2120,7 @@ func (db *DB) sealCompactStorageCurrentLeafGenerationWithStamp(compactLeafLog *r
 	sealedFileIDs = rawFileIDs
 	db.mu.Lock()
 	db.setLeafGenerationManifestLocked(nextManifest)
+	db.leafGenerationManifestDirty.Store(false)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
 		return false, compactStorageLeafDetachStamp{}, err

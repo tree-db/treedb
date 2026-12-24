@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -637,18 +638,166 @@ func TestValueLogRewriteChunkPlan_LedgerFastPathSkipsDirectWalk(t *testing.T) {
 		t.Fatalf("explicit SourceChunks direct walk calls=%d want 1", got)
 	}
 
-	// Valid ledger where a non-active file could meet the threshold must fall
-	// through to the direct walk.
+	// Valid ledger where an eligible single-chunk file (size <= chunkBytes) meets
+	// the chunk threshold resolves the chunk directly from the ledger with zero
+	// outer-leaf walks.
 	ledger.seed(basis, map[uint32]valueLogSegmentTotals{
 		seg1ID: {liveRefs: 1, liveBytes: size1 - 100, liveRecords: 1},
 		seg2ID: {liveRefs: 1, liveBytes: size2, liveRecords: 1},
 	}, true)
 	directCalls.Store(0)
-	if _, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes); err != nil {
-		t.Fatalf("eligible-file ValueLogRewriteChunkPlan: %v", err)
+	singleChunkPlan, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("eligible single-chunk ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("eligible single-chunk direct walk calls=%d want 0", got)
+	}
+	if singleChunkPlan.ChunksSelected != 1 || len(singleChunkPlan.SourceChunks) != 1 {
+		t.Fatalf("eligible single-chunk selected=%d/%d want 1", singleChunkPlan.ChunksSelected, len(singleChunkPlan.SourceChunks))
+	}
+	if got := singleChunkPlan.SourceChunks[0]; got.FileID != seg1ID || got.ChunkOffset != 0 || got.BytesTotal != size1 || got.BytesLive != size1-100 || got.BytesStale != 100 {
+		t.Fatalf("eligible single-chunk=%+v want file=%d off=0 total=%d live=%d stale=100", got, seg1ID, size1, size1-100)
+	}
+
+	// Age-blocked files (age < MinSegmentAge) are accounted directly from the
+	// ledger without falling back to a direct outer-leaf walk.
+	directCalls.Store(0)
+	ageBlockedOpts := opts
+	ageBlockedOpts.MinSegmentAge = time.Hour
+	agePlan, err := db.ValueLogRewriteChunkPlan(ctx, ageBlockedOpts, chunkBytes)
+	if err != nil {
+		t.Fatalf("age-blocked ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("age-blocked direct walk calls=%d want 0", got)
+	}
+	if agePlan.ChunksSelected != 0 || agePlan.AgeBlockedChunks != 1 || agePlan.AgeBlockedBytesTotal != size1 || agePlan.AgeBlockedBytesLive != size1-100 || agePlan.AgeBlockedBytesStale != 100 || agePlan.AgeBlockedMinRemainingAge <= 0 {
+		t.Fatalf("unexpected age-blocked plan: %+v", agePlan)
+	}
+
+	// Valid ledger where a mature multi-chunk file (size > chunkBytes) could meet
+	// the chunk threshold runs a targeted direct walk for that file.
+	multiChunkBytes := size1 / 2
+	if multiChunkBytes < 64 {
+		multiChunkBytes = 64
+	}
+	if size1 <= multiChunkBytes {
+		t.Fatalf("expected seg1 size %d > multiChunkBytes %d", size1, multiChunkBytes)
+	}
+	directCalls.Store(0)
+	if _, err := db.ValueLogRewriteChunkPlan(ctx, opts, multiChunkBytes); err != nil {
+		t.Fatalf("eligible multi-chunk ValueLogRewriteChunkPlan: %v", err)
 	}
 	if got := directCalls.Load(); got != 1 {
-		t.Fatalf("eligible-file direct walk calls=%d want 1", got)
+		t.Fatalf("eligible multi-chunk direct walk calls=%d want 1", got)
+	}
+}
+
+func TestValueLogRewriteChunkPlan_LedgerTargetedMultiChunkMatchesFullScan(t *testing.T) {
+	db, leafLog, dir := openLeafGenerationPackTestDB(t)
+
+	// seg1: multi-chunk (> 8 KiB) with 24 records; only half will stay live.
+	ptrs1 := appendPointersInNewSegment(t, dir, 0, 1, 263_000, 24, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('a' + (i % 26))}, 1024)
+	})
+	// seg2: single-chunk (<= 8 KiB) with 4 records; half will stay live.
+	ptrs2 := appendPointersInNewSegment(t, dir, 0, 2, 263_100, 4, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('A' + (i % 26))}, 512)
+	})
+	// seg3: active (highest seq) segment.
+	ptrs3 := appendPointersInNewSegment(t, dir, 0, 3, 263_200, 2, func(i int) []byte {
+		return bytes.Repeat([]byte("z"), 512)
+	})
+
+	b := db.NewBatch().(*Batch)
+	for i := 0; i < len(ptrs1); i += 2 {
+		if err := b.SetPointer([]byte(fmt.Sprintf("m-%04d", i)), ptrs1[i]); err != nil {
+			t.Fatalf("set m-%d: %v", i, err)
+		}
+	}
+	for i := 0; i < len(ptrs2); i += 2 {
+		if err := b.SetPointer([]byte(fmt.Sprintf("s-%04d", i)), ptrs2[i]); err != nil {
+			t.Fatalf("set s-%d: %v", i, err)
+		}
+	}
+	for i := 0; i < len(ptrs3); i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("a-%04d", i)), ptrs3[i]); err != nil {
+			t.Fatalf("set a-%d: %v", i, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("flush leafLog: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("refresh value log set: %v", err)
+	}
+
+	ctx := context.Background()
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.10,
+		MinSegmentStaleBytes: 64,
+	}
+	const chunkBytes = int64(8 << 10)
+
+	// Cold ledger: full scan baseline.
+	if ledger := db.valueLogSegmentLedger(); ledger != nil {
+		ledger.invalidate()
+	}
+	coldPlan, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cold ValueLogRewriteChunkPlan: %v", err)
+	}
+	if coldPlan.ChunksSelected < 2 {
+		t.Fatalf("expected both multi-chunk and single-chunk selections, got %+v", coldPlan)
+	}
+
+	// Warm ledger via CompactStoragePlan, then re-run chunk plan and verify
+	// exact chunk selection parity between ledger+targeted scan and cold full scan.
+	if _, err := db.CompactStoragePlan(ctx, CompactStorageOptions{}); err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	warmPlan, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warm ValueLogRewriteChunkPlan: %v", err)
+	}
+	if !reflect.DeepEqual(warmPlan.SourceChunks, coldPlan.SourceChunks) {
+		t.Fatalf("warm SourceChunks=%+v != cold SourceChunks=%+v", warmPlan.SourceChunks, coldPlan.SourceChunks)
+	}
+	if warmPlan.ChunksSelected != coldPlan.ChunksSelected ||
+		warmPlan.SelectedBytesTotal != coldPlan.SelectedBytesTotal ||
+		warmPlan.SelectedBytesLive != coldPlan.SelectedBytesLive ||
+		warmPlan.SelectedBytesStale != coldPlan.SelectedBytesStale ||
+		warmPlan.BytesLive != coldPlan.BytesLive ||
+		warmPlan.BytesStale != coldPlan.BytesStale {
+		t.Fatalf("warm plan=%+v != cold=%+v", warmPlan, coldPlan)
+	}
+
+	// Verify exact parity for age-blocked multi-chunk + single-chunk totals too.
+	ageOpts := opts
+	ageOpts.MinSegmentAge = time.Hour
+	warmAgePlan, err := db.ValueLogRewriteChunkPlan(ctx, ageOpts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warm age-blocked ValueLogRewriteChunkPlan: %v", err)
+	}
+	if ledger := db.valueLogSegmentLedger(); ledger != nil {
+		ledger.invalidate()
+	}
+	coldAgePlan, err := db.ValueLogRewriteChunkPlan(ctx, ageOpts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cold age-blocked ValueLogRewriteChunkPlan: %v", err)
+	}
+	if warmAgePlan.AgeBlockedChunks != coldAgePlan.AgeBlockedChunks ||
+		warmAgePlan.AgeBlockedBytesTotal != coldAgePlan.AgeBlockedBytesTotal ||
+		warmAgePlan.AgeBlockedBytesLive != coldAgePlan.AgeBlockedBytesLive ||
+		warmAgePlan.AgeBlockedBytesStale != coldAgePlan.AgeBlockedBytesStale ||
+		warmAgePlan.BytesLive != coldAgePlan.BytesLive ||
+		warmAgePlan.BytesStale != coldAgePlan.BytesStale {
+		t.Fatalf("warm age plan=%+v != cold age plan=%+v", warmAgePlan, coldAgePlan)
 	}
 }
 

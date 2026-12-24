@@ -369,12 +369,91 @@ func TestW5Patch_PrepareUpdateBatchItems_Contracts(t *testing.T) {
 		t.Fatalf("append to many[0].DocumentID corrupted many[1].DocumentID: %q", many[1].DocumentID)
 	}
 
-	// Duplicate ID must fail with ErrDuplicateDocumentID.
+	// Duplicate ID must fail with ErrDuplicateDocumentID, taking input-order
+	// precedence over a later empty ID or nil Update.
 	if _, err := prepareUpdateBatchItems([]UpdateBatchItem{
 		{DocumentID: []byte("dup"), Update: noop},
 		{DocumentID: []byte("dup"), Update: noop},
+		{DocumentID: nil, Update: nil},
 	}); !errors.Is(err, ErrDuplicateDocumentID) {
-		t.Fatalf("duplicate err = %v, want ErrDuplicateDocumentID", err)
+		t.Fatalf("duplicate-before-empty err = %v, want ErrDuplicateDocumentID", err)
+	}
+}
+
+func TestW5Patch_PatchTemplateV1Document_OversizedScratchReleasedOnExitAndError(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	// Build a wide document with > materializerPatchScratchMaxRetainSliceCap fields.
+	const wideFields = materializerPatchScratchMaxRetainSliceCap + 16
+	var rawBuf bytes.Buffer
+	rawBuf.WriteByte('{')
+	for i := 0; i < wideFields; i++ {
+		if i > 0 {
+			rawBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&rawBuf, `"f%03d":%d`, i, i)
+	}
+	rawBuf.WriteByte('}')
+
+	var enc TemplateV1Encoder
+	env, err := enc.EncodeDocumentJSON(rawBuf.Bytes())
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	if _, err := col.Insert([]byte("wide"), env); err != nil {
+		t.Fatalf("Insert wide: %v", err)
+	}
+	stored, err := col.Get([]byte("wide"))
+	if err != nil {
+		t.Fatalf("Get wide: %v", err)
+	}
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	// 1. Rejected oversized patch list (> 64 patches with a duplicate path at end):
+	// oversized parsed backing array must be dropped on error exit!
+	badPatches := make([]TemplateV1FieldPatch, 0, wideFields+1)
+	for i := 0; i < wideFields; i++ {
+		badPatches = append(badPatches, PatchSetInt64(fmt.Sprintf("f%03d", i), int64(i+1)))
+	}
+	badPatches = append(badPatches, PatchSetInt64("f000", 999))
+	if _, _, err := mat.PatchTemplateV1Document(stored, badPatches); err == nil {
+		t.Fatalf("expected duplicate path error on badPatches")
+	}
+	if cap(mat.patchScratch.parsed) > materializerPatchScratchMaxRetainSliceCap {
+		t.Fatalf("oversized patchScratch.parsed retained after error: cap=%d", cap(mat.patchScratch.parsed))
+	}
+
+	// 2. Successful oversized patch (> 64 fields & > 64 KiB payload):
+	// all oversized scratch slices and patchDocBuf must be released on exit!
+	bigPatches := make([]TemplateV1FieldPatch, 0, wideFields)
+	bigStr := string(bytes.Repeat([]byte("a"), templateV1PatchScratchMaxRetainBytes+1024))
+	for i := 0; i < wideFields; i++ {
+		if i == 0 {
+			bigPatches = append(bigPatches, PatchSetString("f000", bigStr))
+		} else {
+			bigPatches = append(bigPatches, PatchIncInt64(fmt.Sprintf("f%03d", i), 1))
+		}
+	}
+	if _, chg, err := mat.PatchTemplateV1Document(stored, bigPatches); err != nil || !chg {
+		t.Fatalf("bigPatches: chg=%v err=%v", chg, err)
+	}
+	if cap(mat.patchScratch.parsed) > materializerPatchScratchMaxRetainSliceCap ||
+		cap(mat.patchScratch.replacements) > materializerPatchScratchMaxRetainSliceCap ||
+		cap(mat.patchScratch.offsets) > materializerPatchScratchMaxRetainSliceCap ||
+		cap(mat.patchScratch.encBuf) > templateV1PatchScratchMaxRetainBytes ||
+		cap(mat.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+		t.Fatalf("oversized patch scratch retained: parsed=%d repls=%d offsets=%d encBuf=%d patchDocBuf=%d",
+			cap(mat.patchScratch.parsed), cap(mat.patchScratch.replacements),
+			cap(mat.patchScratch.offsets), cap(mat.patchScratch.encBuf), cap(mat.patchDocBuf))
 	}
 }
 

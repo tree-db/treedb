@@ -120,15 +120,20 @@ func NewCOWOrderedWriter(b *COWBudget) (*COWWriter, error) {
 // All fork/header storage is admitted before allocation and remains in the
 // original finite generation history until its last actual owner is released.
 func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
+	w, _, err := forkCOWWriter(root, false)
+	return w, err
+}
+
+func forkCOWWriter(root *COWRoot, staged bool) (*COWWriter, uint64, error) {
 	if !root.RetainOwned() {
-		return nil, ErrCOWClosed
+		return nil, 0, ErrCOWClosed
 	}
 	defer func() {
 		retired := root.Release()
 		retired.Drain()
 	}()
 	if root.tree == nil {
-		return nil, ErrCOWClosed
+		return nil, 0, ErrCOWClosed
 	}
 	g := root.generation
 	b := g.budget
@@ -139,7 +144,7 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return nil, ErrCOWClosed
+		return nil, 0, ErrCOWClosed
 	}
 	// Existing reservations may belong to another captured-root fork. Include
 	// their full original charge conservatively; it contains every byte that
@@ -149,14 +154,19 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 		!cowFits(b.limits.MaxGenerationBytes, history+g.pending, charge) ||
 		!b.retirementFitsLocked(charge) || !b.addLocked(charge) {
 		b.mu.Unlock()
-		return nil, ErrCOWCapacity
+		return nil, 0, ErrCOWCapacity
 	}
 	if g.retired {
 		b.stats.RetiredBytes -= g.history - g.reservedCharge
 		g.retired = false
 	}
-	g.history += charge
-	b.stats.HistoryBytes += charge
+	if staged {
+		g.pending += charge
+		b.stats.DeferredBytes += charge
+	} else {
+		g.history += charge
+		b.stats.HistoryBytes += charge
+	}
 	g.refs++
 	g.activeWriters++
 	b.updateFastHeadroomLocked()
@@ -166,7 +176,7 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 	if root.ordered != nil {
 		w.ordered = root.ordered.fork()
 	}
-	return w, nil
+	return w, charge, nil
 }
 
 // PrepareAndPublish prepares and publishes a successor root directly from an
@@ -231,21 +241,70 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 
 // COWRootPrepared holds a cancellable successor preparation staged from an
 // owned immutable COWRoot without charging generation history until Publish is
-// invoked. Callers must keep the struct at a fixed address after PrepareInto
-// and call either Publish or Cancel once; Cancel refunds all staging charges
-// (ReservedBytes, TotalBytes, and zero HistoryBytes added) and releases the
-// retained owner root.
+// invoked. Once PrepareInto completes, the root's retained bytes move out of
+// in-flight ReservedBytes into refundable staged accounting (still bounded by
+// MaxTotalBytes, MaxGenerationBytes, and MaxRetiredBytes). Callers must keep
+// the struct at a fixed address after PrepareInto and call either Publish or
+// Cancel once; Cancel refunds all staging charges (and any staged fork header
+// charge) and releases the retained owner root.
 type COWRootPrepared struct {
-	owner    *COWRoot
-	writer   COWWriter
-	forked   *COWWriter
-	prep     COWPrepared
-	prepared *COWPrepared
+	owner      *COWRoot
+	writer     COWWriter
+	forked     *COWWriter
+	forkCharge uint64
+	prep       COWPrepared
+	prepared   *COWPrepared
 }
 
-// PrepareInto stages a cancellable successor root into dst without publishing
-// or charging generation history on the common non-ordered path. Callers must
-// finish dst via Publish or Cancel.
+func (p *COWPrepared) moveReservedToStaged() {
+	w := p.writer
+	if w == nil || p.staged {
+		return
+	}
+	b := w.generation.budget
+	total := p.charge.Total()
+	b.mu.Lock()
+	b.stats.ReservedBytes -= total
+	b.stats.DeferredBytes += total
+	p.staged = true
+	b.updateFastHeadroomLocked()
+	b.mu.Unlock()
+}
+
+func refundStagedForkCharge(g *cowGeneration, charge uint64) {
+	if g == nil || charge == 0 {
+		return
+	}
+	b := g.budget
+	b.mu.Lock()
+	g.pending -= charge
+	b.stats.DeferredBytes -= charge
+	b.stats.TotalBytes -= charge
+	b.updateFastHeadroomLocked()
+	b.mu.Unlock()
+}
+
+func promoteStagedForkCharge(g *cowGeneration, charge uint64) {
+	if g == nil || charge == 0 {
+		return
+	}
+	b := g.budget
+	b.mu.Lock()
+	g.pending -= charge
+	b.stats.DeferredBytes -= charge
+	g.history += charge
+	b.stats.HistoryBytes += charge
+	if g.retired {
+		b.stats.RetiredBytes += charge
+	}
+	b.updateFastHeadroomLocked()
+	b.mu.Unlock()
+}
+
+// PrepareInto stages a cancellable successor root into dst without charging
+// generation history until Publish is called. Once staging succeeds, retained
+// bytes move out of ReservedBytes (MaxInFlightBytes) into refundable staged
+// accounting. Callers must finish dst via Publish or Cancel.
 func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts COWPrepareOptions, observeProjected bool) error {
 	if r == nil || dst == nil {
 		return ErrCOWClosed
@@ -259,7 +318,7 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 		return ErrCOWClosed
 	}
 	if r.ordered != nil || opts.ResourceSlots != 0 {
-		w, err := ForkCOWWriter(r)
+		w, forkCharge, err := forkCOWWriter(r, true)
 		if err != nil {
 			retired := r.Release()
 			retired.Drain()
@@ -272,14 +331,17 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 			prep, err = w.Prepare(entries, opts)
 		}
 		if err != nil {
+			refundStagedForkCharge(w.generation, forkCharge)
 			wret := w.Close()
 			wret.Drain()
 			retired := r.Release()
 			retired.Drain()
 			return err
 		}
+		prep.moveReservedToStaged()
 		dst.owner = r
 		dst.forked = w
+		dst.forkCharge = forkCharge
 		dst.prepared = prep
 		return nil
 	}
@@ -306,6 +368,7 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 		retired.Drain()
 		return err
 	}
+	prepared.moveReservedToStaged()
 	dst.prepared = prepared
 	return nil
 }
@@ -321,6 +384,10 @@ func (p *COWRootPrepared) Publish() *COWRoot {
 	p.prepared = nil
 	p.prep = COWPrepared{}
 	if p.forked != nil {
+		if p.forkCharge != 0 {
+			promoteStagedForkCharge(p.forked.generation, p.forkCharge)
+			p.forkCharge = 0
+		}
 		ret := p.forked.Close()
 		p.forked = nil
 		ret.Drain()
@@ -335,9 +402,9 @@ func (p *COWRootPrepared) Publish() *COWRoot {
 	return root
 }
 
-// Cancel aborts a staged root preparation, refunding all staging charges and
-// releasing the retained owner reference. Cancel is safe to call on a zero or
-// already-consumed COWRootPrepared.
+// Cancel aborts a staged root preparation, refunding all staging charges (and
+// any staged fork header charge) and releasing the retained owner reference.
+// Cancel is safe to call on a zero or already-consumed COWRootPrepared.
 func (p *COWRootPrepared) Cancel() {
 	if p == nil || p.prepared == nil {
 		return
@@ -347,6 +414,10 @@ func (p *COWRootPrepared) Cancel() {
 	p.prep = COWPrepared{}
 	ret.Drain()
 	if p.forked != nil {
+		if p.forkCharge != 0 {
+			refundStagedForkCharge(p.forked.generation, p.forkCharge)
+			p.forkCharge = 0
+		}
 		wret := p.forked.Close()
 		p.forked = nil
 		wret.Drain()
@@ -1417,6 +1488,7 @@ type COWPrepared struct {
 	logicalBytes      int64
 	logicalOverflow   bool
 	drainClaimed      bool
+	staged            bool
 }
 
 func (p *COWPrepared) Charge() COWCharge { return p.charge }
@@ -2082,7 +2154,12 @@ func (p *COWPrepared) Publish() *COWRoot {
 	b := g.budget
 	b.mu.Lock()
 	g.pending -= p.charge.Total()
-	b.stats.ReservedBytes -= p.charge.Total()
+	if p.staged {
+		b.stats.DeferredBytes -= p.charge.Total()
+		p.staged = false
+	} else {
+		b.stats.ReservedBytes -= p.charge.Total()
+	}
 	b.stats.TotalBytes -= p.charge.Temporary
 	g.history += p.charge.History()
 	b.stats.HistoryBytes += p.charge.History()
@@ -2141,7 +2218,12 @@ func (p *COWPrepared) Cancel() COWRetirement {
 	b := g.budget
 	b.mu.Lock()
 	g.pending -= p.charge.Total()
-	b.stats.ReservedBytes -= p.charge.Total()
+	if p.staged {
+		b.stats.DeferredBytes -= p.charge.Total()
+		p.staged = false
+	} else {
+		b.stats.ReservedBytes -= p.charge.Total()
+	}
 	deferred := uint64(0)
 	if len(p.owners) != 0 {
 		// The prepared wrapper is also the shared cleanup claim. Retain its

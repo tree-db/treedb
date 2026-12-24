@@ -1407,6 +1407,139 @@ func TestW6C5PrepareNativeMultiPrimaryWarmSecondRootFailureZeroHistoryLeak(t *te
 	}
 }
 
+func TestW6C5PrepareNativeMultiPrimaryTwoWarmRootsFitUnderTightMaxInFlight(t *testing.T) {
+	owner, _, cols, _ := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "if1", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "if2", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("if1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+	coldA, _ := coldBase.names.Get("if1")
+	coldB, _ := coldBase.names.Get("if2")
+
+	// Build two warm-root mutation batches (~45 KiB each) so each individual
+	// warm root fits MaxInFlightBytes, their combined retained bytes fit
+	// MaxTotalBytes/MaxGenerationBytes, while 2 * singleTotal exceeds MaxInFlightBytes.
+	const numRows = 256
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = 'w'
+	}
+	makeMuts := func(prefix string) []memtable.COWMutation {
+		muts := make([]memtable.COWMutation, numRows)
+		for i := 0; i < numRows; i++ {
+			muts[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%04d", prefix, i)),
+				Value: payload,
+				Flags: node.FlagInline,
+			}
+		}
+		return muts
+	}
+	mutsA := makeMuts("wa")
+	mutsB := makeMuts("wb")
+
+	// Measure one warm root's staging charge via an unconstrained probe budget.
+	probeBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := probeBudget.NewNativeCOWWriter(nativePendingSourceCharge())
+	if err != nil {
+		probeBudget.Close()
+		t.Fatal(err)
+	}
+	singleCharge, err := pw.Estimate(mutsA, memtable.COWPrepareOptions{})
+	pwRet := pw.Close()
+	pwRet.Drain()
+	probeBudget.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleTotal := singleCharge.Total()
+	if singleTotal < 32<<10 {
+		t.Fatalf("expected substantial warm root charge, got %+v", singleCharge)
+	}
+
+	// Set MaxInFlightBytes strictly between singleTotal and 2*singleTotal while
+	// MaxTotalBytes and MaxGenerationBytes comfortably hold both warm roots.
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxInFlightBytes = singleTotal + (16 << 10)
+	if limits.MaxInFlightBytes >= 2*singleTotal {
+		t.Fatalf("test setup error: MaxInFlightBytes (%d) must be < 2*singleTotal (%d)",
+			limits.MaxInFlightBytes, 2*singleTotal)
+	}
+	limits.MaxGenerationBytes = 4 * singleTotal
+	limits.MaxTotalBytes = 16 * singleTotal
+	limits.MaxRetiredBytes = 16 * singleTotal
+	budget, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		budget.Close()
+		stats := budget.Stats()
+		if stats.TotalBytes != 0 || stats.HistoryBytes != 0 || stats.ReservedBytes != 0 || stats.ExternalLeases != 0 || stats.Generations != 0 {
+			t.Errorf("tight MaxInFlight warm budget leaked: %+v", stats)
+		}
+	}()
+
+	seedDoc := w6c5MarshalDoc(t, "v", 2)
+	warmBase, err := prepareNativeCollectionChanges(w6c5ShallowEngine(coldBase, budget), []nativeJSONPrimaryChange{
+		{collection: coldA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+		{collection: coldB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare warmBase failed: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	warmA, _ := warmBase.names.Get("if1")
+	warmB, _ := warmBase.names.Get("if2")
+
+	next, err := prepareNativeCollectionChanges(warmBase, []nativeJSONPrimaryChange{
+		{collection: warmA, entries: mutsA},
+		{collection: warmB, entries: mutsB},
+	}, nil, false)
+	if err != nil {
+		if next != nil {
+			_ = finishPrivateNative(next.Release())
+		}
+		t.Fatalf("two warm roots under tight MaxInFlightBytes (%d, singleTotal=%d) failed: %v",
+			limits.MaxInFlightBytes, singleTotal, err)
+	}
+	gotA, _ := next.names.Get("if1")
+	gotB, _ := next.names.Get("if2")
+	domA, _ := gotA.domains.Get("primary")
+	domB, _ := gotB.domains.Get("primary")
+	if _, ok := domA.pending.Get(mutsA[numRows-1].Key); !ok {
+		t.Fatal("missing updated key on warm root A")
+	}
+	if _, ok := domB.pending.Get(mutsB[numRows-1].Key); !ok {
+		t.Fatal("missing updated key on warm root B")
+	}
+	if err := finishPrivateNative(next.Release()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {
 	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
 		{Name: "acct", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},

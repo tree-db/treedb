@@ -100,6 +100,8 @@ type NativeJSONTxn struct {
 	precomputedPayloadCRC      uint32
 	hasPrecomputedPayloadCRC   bool
 	failure                    error
+	beforeCommitNative         func()
+	afterCommitNativeFallback  func(logicalInstalled bool)
 }
 
 const nativeJSONMultiPoolMaxCount = 4
@@ -1103,6 +1105,10 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
+	beforeCommit := t.beforeCommitNative
+	t.beforeCommitNative = nil
+	afterCommitFallback := t.afterCommitNativeFallback
+	t.afterCommitNativeFallback = nil
 	releaseAfterCommit := func() {
 		if afterCommit != nil {
 			fn := afterCommit
@@ -1452,8 +1458,26 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	t.custody = nil
 	committing = native
 	commitNativeAttempted = true
+	var commitNativeLogicalInstalled bool
+	runCommitFallback := func() {
+		if afterCommitFallback != nil {
+			fn := afterCommitFallback
+			afterCommitFallback = nil
+			fn(commitNativeLogicalInstalled)
+		}
+	}
+	defer runCommitFallback()
+	if beforeCommit != nil {
+		beforeCommit()
+	}
 	result, err := t.core.CommitNative(native, intent, sync)
 	committing = nil
+	commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	if !t.beforeDurableWaitInstalled {
+		runCommitFallback()
+	} else {
+		afterCommitFallback = nil
+	}
 	if countAppliedEarly {
 		if err != nil {
 			// Logical install succeeded before BeforeDurableWait, but a later
@@ -1738,6 +1762,8 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
+	t.beforeCommitNative = nil
+	t.afterCommitNativeFallback = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
 	if cap(t.updatePayloadBuf) > 256<<10 {

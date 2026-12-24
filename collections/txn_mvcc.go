@@ -186,12 +186,14 @@ type txnRowLockWaiter struct {
 }
 
 const (
-	txnKeyVerShards                = 64
-	txnKeyVerMaxEntries            = 65536
-	txnKeyVerHardMaxEntries        = 4 * 1024 * 1024
-	txnKeyVerShardMaxEntries       = txnKeyVerMaxEntries / txnKeyVerShards
-	txnKeyVerShardHardMaxEntries   = txnKeyVerHardMaxEntries / txnKeyVerShards
-	txnCollectionVerPruneThreshold = 1024
+	txnKeyVerShards                    = 64
+	txnKeyVerMaxEntries                = 65536
+	txnKeyVerHardMaxEntries            = 4 * 1024 * 1024
+	txnKeyVerShardMaxEntries           = txnKeyVerMaxEntries / txnKeyVerShards
+	txnKeyVerShardHardMaxEntries       = txnKeyVerHardMaxEntries / txnKeyVerShards
+	txnKeyVerIncrementalPruneThreshold = 4096
+	txnKeyVerIncrementalPruneShards    = 2
+	txnCollectionVerPruneThreshold     = 1024
 )
 
 type txnKeyVerEntry struct {
@@ -223,6 +225,7 @@ type txnCommitShardTable struct {
 	evictedSeqMax     atomic.Uint64
 	totalKeyVer       atomic.Int64
 	reclaimShardScans atomic.Uint64
+	pruneCursor       atomic.Uint32
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
@@ -304,6 +307,47 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 		cs.totalKeyVer.Add(-int64(deleted))
 	}
 	return deleted
+}
+
+// pruneStaleIncremental performs a bounded non-blocking TryLock sweep over up
+// to txnKeyVerIncrementalPruneShards dirty non-held shards when totalKeyVer is
+// above txnKeyVerIncrementalPruneThreshold. It only deletes entries <= minSeq
+// and never advances any eviction watermark, preventing cold shards from
+// accumulating unbounded stale entries under continuous overlapping traffic.
+func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uint64) int {
+	if cs.totalKeyVer.Load() < txnKeyVerIncrementalPruneThreshold {
+		return 0
+	}
+	dirty := cs.dirtyMask.Load() &^ heldMask
+	if dirty == 0 {
+		return 0
+	}
+	start := int(cs.pruneCursor.Add(txnKeyVerIncrementalPruneShards)-txnKeyVerIncrementalPruneShards) & (txnKeyVerShards - 1)
+	reclaimed := 0
+	probed := 0
+	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards; step++ {
+		idx := (start + step) & (txnKeyVerShards - 1)
+		if dirty&(uint64(1)<<uint(idx)) == 0 {
+			continue
+		}
+		s := &cs.shards[idx]
+		if !s.mu.TryLock() {
+			continue
+		}
+		probed++
+		if len(s.keyVer) > 0 {
+			if deleted := cs.pruneStaleShardLocked(s, minSeq); deleted > 0 {
+				reclaimed += deleted
+				updateShardPruneAtLocked(s)
+				if len(s.keyVer) == 0 && s.peakEntries > txnKeyVerShardMaxEntries {
+					s.keyVer = nil
+					s.peakEntries = 0
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	return reclaimed
 }
 
 func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx int, minSeq uint64, scannedMask *uint64) int {
@@ -1331,6 +1375,7 @@ type Transaction struct {
 	beforeNativeBegin       func()
 	beforeNativeCommit      func()
 	testBeforeNativeSeqBump func()
+	testWrapNativeCore      func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
 	testCommitWriteErr      error
 	testBeforeELRWait       func()
 	rowLockTable            *txnRowLockTable
@@ -3998,6 +4043,14 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 				}
 				tx.manager.txnCommitMu.Unlock()
 			}
+		} else {
+			cs := tx.commitState
+			if cs == nil {
+				cs = tx.manager.txnCommitShards.Load()
+			}
+			if cs != nil && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+				cs.pruneStaleIncremental(0, tx.manager.minActiveTxnSeq(nil))
+			}
 		}
 	}
 	tx.rowLockTable = nil
@@ -4663,6 +4716,9 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	cs.colVerMu.Lock()
 	tx.recordCommittedCollectionsLocked(cs, newSeq)
 	cs.colVerMu.Unlock()
+	if cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+		cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
+	}
 }
 
 func (tx *Transaction) validateReadOnlyConflictsLocked() error {
@@ -5048,6 +5104,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				inFlightSlot.close()
 			}
 			m.txnCommitMu.RUnlock()
+			if recordedNow && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+				cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
+			}
 		}
 		defer finishInFlight(false, 0)
 		unlockCommitMu()
@@ -5083,6 +5142,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return false, ErrTxnConflict
 		}
 		return false, err
+	}
+	if tx.testWrapNativeCore != nil {
+		ntx.core = tx.testWrapNativeCore(ntx.core)
 	}
 	defer func() { _ = ntx.releasePooled() }()
 
@@ -5352,8 +5414,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	defer exitCS()
 	var (
-		seqFenceLocked bool
-		assignedSeq    uint64
+		seqFenceLocked   bool
+		assignedSeq      uint64
+		logicalInstalled bool
 	)
 	unlockSeqFence := func() {
 		if seqFenceLocked {
@@ -5364,15 +5427,33 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	defer unlockSeqFence()
 	if concurrentNative {
 		elrEarlyRelease := !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
-		// Fence logical cut installation + m.txnSeq.Add(1) against concurrent
-		// BeginTransaction/RefreshSnapshot captures, releasing nativeSeqFence
-		// BEFORE finishInFlight (preserving m.txnCommitMu -> nativeSeqFence
-		// lock order) and BEFORE any WAL durability wait.
+		// Acquire nativeSeqFence ONLY immediately before t.core.CommitNative
+		// (after private row finalization, unique checks, effect flattening,
+		// and WAL payload encoding complete) and release it immediately after
+		// logical cut installation + m.txnSeq.Add(1) BEFORE finishInFlight
+		// (preserving m.txnCommitMu -> nativeSeqFence -> db.cow lock order)
+		// and BEFORE any WAL durability wait.
+		ntx.beforeCommitNative = func() {
+			cs.nativeSeqFence.Lock()
+			seqFenceLocked = true
+		}
+		ntx.afterCommitNativeFallback = func(installed bool) {
+			if installed {
+				logicalInstalled = true
+				if assignedSeq == 0 {
+					if tx.testBeforeNativeSeqBump != nil {
+						tx.testBeforeNativeSeqBump()
+					}
+					assignedSeq = tx.manager.txnSeq.Add(1)
+				}
+			}
+			unlockSeqFence()
+		}
 		ntx.beforeDurableWait = func() {
 			if !ntx.beforeDurableWaitInstalled {
-				unlockSeqFence()
 				return
 			}
+			logicalInstalled = true
 			if tx.testBeforeNativeSeqBump != nil {
 				tx.testBeforeNativeSeqBump()
 			}
@@ -5391,23 +5472,29 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				tx.releaseRowLocksLocked()
 			}
 		}
-		cs.nativeSeqFence.Lock()
-		seqFenceLocked = true
-	} else if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-		ntx.beforeDurableWait = func() {
-			// Only run after logical install inside native.BeforeDurableWait.
-			// Skip fallback invocations from early error exits (including
-			// all-typed/columnar bindings not zeroed by
-			// releaseStageBuffersBeforeDurableWait).
-			if !ntx.beforeDurableWaitInstalled {
-				return
+	} else {
+		ntx.afterCommitNativeFallback = func(installed bool) {
+			if installed {
+				logicalInstalled = true
 			}
-			if !*recorded {
-				*recorded = true
-				newSeq := tx.manager.txnSeq.Add(1)
-				tx.recordCommittedKeysLocked(newSeq)
+		}
+		if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
+			ntx.beforeDurableWait = func() {
+				// Only run after logical install inside native.BeforeDurableWait.
+				// Skip fallback invocations from early error exits (including
+				// all-typed/columnar bindings not zeroed by
+				// releaseStageBuffersBeforeDurableWait).
+				if !ntx.beforeDurableWaitInstalled {
+					return
+				}
+				logicalInstalled = true
+				if !*recorded {
+					*recorded = true
+					newSeq := tx.manager.txnSeq.Add(1)
+					tx.recordCommittedKeysLocked(newSeq)
+				}
+				unlockCommitMu()
 			}
-			unlockCommitMu()
 		}
 	}
 	var projectedRefusal *nativeInsertProjectedRefusal
@@ -5418,7 +5505,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	unlockSeqFence()
-	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || assignedSeq != 0
+	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || logicalInstalled || assignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
@@ -5440,10 +5527,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	if err != nil {
+		if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || logicalInstalled {
+			return false, err
+		}
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return false, ErrTxnConflict
 		}
-		if projected != nil && projectedRefusal != nil && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+		if projected != nil && projectedRefusal != nil {
 			*projected = projectedRefusal
 		}
 		return false, err

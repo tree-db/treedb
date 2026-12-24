@@ -2700,6 +2700,354 @@ func TestTxnNativeCutAlignedWithMVCCSeqW6C4(t *testing.T) {
 	}
 }
 
+type w6c4SkipBeforeDurableWaitCore struct {
+	backenddb.NativeConditionalTxn
+	injectErr error
+}
+
+func (w *w6c4SkipBeforeDurableWaitCore) CommitNative(pub *backenddb.NativePreparedPublication, intent *backenddb.CommandWALIntent, sync bool) (backenddb.NativePublicationResult, error) {
+	// Skip native.BeforeDurableWait to exercise the post-CommitNative fallback
+	// path when LogicalInstalled == true and CommitNative returns an error.
+	if pub != nil {
+		pub.BeforeDurableWait = nil
+	}
+	res, err := w.NativeConditionalTxn.CommitNative(pub, intent, sync)
+	if err != nil {
+		return res, err
+	}
+	res.LogicalInstalled = true
+	return res, w.injectErr
+}
+
+func TestTxnNativeSeqFencePrivatePrepRunsOutsideFenceW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "fence_prep_seed")
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "fence_prep",
+		Indexes: []IndexDefinition{
+			{Name: "email", Field: "email", ValueType: IndexValueString, Unique: true},
+		},
+	}); err != nil {
+		t.Fatalf("create unique collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("fence_prep")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"email":"dup@example.com"}`)); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Insert("fence_prep", []byte("k2"), []byte(`{"email":"dup@example.com"}`)); err != nil {
+		_ = tx.Abort()
+		t.Fatalf("stage duplicate k2: %v", err)
+	}
+
+	// Hold nativeSeqFence exclusively (simulating a concurrent writer inside
+	// CommitNative). Because nativeSeqFence is acquired ONLY inside
+	// beforeCommitNative right before t.core.CommitNative, private row
+	// finalization + unique index check must complete and return the duplicate
+	// error without ever blocking on nativeSeqFence.
+	cs := getTxnCommitState(mgr)
+	cs.nativeSeqFence.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- tx.Commit(ctx)
+	}()
+	select {
+	case commitErr := <-done:
+		cs.nativeSeqFence.Unlock()
+		if commitErr == nil {
+			t.Fatalf("expected unique constraint error, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		cs.nativeSeqFence.Unlock()
+		<-done
+		t.Fatalf("private row finalization blocked on nativeSeqFence")
+	}
+
+	// Verify normal commits still work after releasing the fence.
+	okTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin okTx: %v", err)
+	}
+	if _, err := okTx.Insert("fence_prep", []byte("k3"), []byte(`{"email":"ok@example.com"}`)); err != nil {
+		_ = okTx.Abort()
+		t.Fatalf("insert k3: %v", err)
+	}
+	if err := okTx.Commit(ctx); err != nil {
+		t.Fatalf("okTx commit: %v", err)
+	}
+}
+
+func TestTxnNativeCommitFallbackLogicalInstalledFenceAndAmbiguousErrorW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "fence_fallback")
+
+	seedTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("seed begin: %v", err)
+	}
+	if _, err := seedTx.Insert("fence_fallback", []byte("k1"), []byte(`{"v":1}`)); err != nil {
+		_ = seedTx.Abort()
+		t.Fatalf("seed insert: %v", err)
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	txBefore, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("txBefore begin: %v", err)
+	}
+	if doc, err := txBefore.Get("fence_fallback", []byte("k1")); err != nil || string(doc) != `{"v":1}` {
+		_ = txBefore.Abort()
+		t.Fatalf("txBefore get = (%q, %v), want v=1", doc, err)
+	}
+
+	writer, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("writer begin: %v", err)
+	}
+	if _, err := writer.Replace("fence_fallback", []byte("k1"), []byte(`{"v":2}`)); err != nil {
+		_ = writer.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+
+	seqBefore := mgr.txnSeq.Load()
+	atFallback := make(chan struct{})
+	releaseFallback := make(chan struct{})
+	injectedCause := fmt.Errorf("wal completion after logical install: %w", backenddb.ErrConcurrentModification)
+	writer.testWrapNativeCore = func(inner backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn {
+		return &w6c4SkipBeforeDurableWaitCore{
+			NativeConditionalTxn: inner,
+			injectErr:            injectedCause,
+		}
+	}
+	writer.testBeforeNativeSeqBump = func() {
+		close(atFallback)
+		<-releaseFallback
+	}
+
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- writer.Commit(ctx)
+	}()
+
+	select {
+	case <-atFallback:
+	case err := <-writerDone:
+		_ = txBefore.Abort()
+		t.Fatalf("writer finished before fallback fence hook: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseFallback)
+		_ = txBefore.Abort()
+		t.Fatalf("timed out waiting for fallback fence hook")
+	}
+
+	// While writer holds nativeSeqFence inside afterCommitNativeFallback(true),
+	// a concurrent BeginTransaction MUST block instead of capturing the already-
+	// installed v=2 cut with the old seqBefore.
+	type beginRes struct {
+		tx  *Transaction
+		err error
+	}
+	beginDone := make(chan beginRes, 1)
+	go func() {
+		rtx, rerr := mgr.BeginTransaction()
+		beginDone <- beginRes{tx: rtx, err: rerr}
+	}()
+	select {
+	case res := <-beginDone:
+		close(releaseFallback)
+		<-writerDone
+		if res.tx != nil {
+			_ = res.tx.Abort()
+		}
+		_ = txBefore.Abort()
+		t.Fatalf("BeginTransaction bypassed nativeSeqFence during fallback LogicalInstalled handling (err=%v)", res.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(releaseFallback)
+	commitErr := <-writerDone
+	if commitErr == nil {
+		_ = txBefore.Abort()
+		t.Fatalf("expected ErrCommitAmbiguous from post-install WAL error, got nil")
+	}
+	if !errors.Is(commitErr, ErrCommitAmbiguous) {
+		_ = txBefore.Abort()
+		t.Fatalf("expected errors.Is(err, ErrCommitAmbiguous), got: %v", commitErr)
+	}
+	if !errors.Is(commitErr, backenddb.ErrConcurrentModification) {
+		_ = txBefore.Abort()
+		t.Fatalf("expected wrapped ErrConcurrentModification to be preserved, got: %v", commitErr)
+	}
+	if errors.Is(commitErr, ErrTxnConflict) {
+		_ = txBefore.Abort()
+		t.Fatalf("post-install ambiguous error must NOT be downgraded to ErrTxnConflict: %v", commitErr)
+	}
+
+	writerSeq := mgr.txnSeq.Load()
+	if writerSeq <= seqBefore {
+		_ = txBefore.Abort()
+		t.Fatalf("expected txnSeq > %d after LogicalInstalled fallback, got %d", seqBefore, writerSeq)
+	}
+
+	br := <-beginDone
+	if br.err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("reader BeginTransaction: %v", br.err)
+	}
+	if doc, err := br.tx.Get("fence_fallback", []byte("k1")); err != nil || string(doc) != `{"v":2}` {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("reader Get = (%q, %v), want v=2", doc, err)
+	}
+	if br.tx.startSeq < writerSeq {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("reader startSeq=%d < writerSeq=%d", br.tx.startSeq, writerSeq)
+	}
+	// Reader that saw v=2 must NOT hit a false ErrTxnConflict when replacing k1.
+	if _, err := br.tx.Replace("fence_fallback", []byte("k1"), []byte(`{"v":3}`)); err != nil {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		t.Fatalf("reader replace: %v", err)
+	}
+	if err := br.tx.Commit(ctx); err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("reader commit (false conflict check): %v", err)
+	}
+
+	// txBefore (at seqBefore < writerSeq) MUST still conflict on k1.
+	if _, err := txBefore.Replace("fence_fallback", []byte("k1"), []byte(`{"v":99}`)); err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("txBefore replace: %v", err)
+	}
+	if err := txBefore.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("txBefore commit = %v, want ErrTxnConflict", err)
+	}
+}
+
+func TestTxnKeyVerIncrementalStaleReclaimBelowHardCapW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	cs := getTxnCommitState(mgr)
+
+	// Pin an initial reader so committed keys are recorded across cold shards.
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{"cold": {name: "cold"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Populate 6,400 keys spread across all 64 shards (~100/shard, far below
+	// both txnKeyVerShardMaxEntries=1024 and txnKeyVerHardMaxEntries=4M, but
+	// above txnKeyVerIncrementalPruneThreshold=4096).
+	const staleKeys = 6400
+	writes := make(map[string]txnStagedWrite, staleKeys)
+	for i := 0; i < staleKeys; i++ {
+		k := fmt.Sprintf("cold-key-%05d", i)
+		writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+	}
+	seedWriter := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{
+			"cold": {name: "cold", hasWrites: true, writes: writes},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(seedWriter, seedWriter.startSeq)
+	seqSeed := mgr.txnSeq.Add(1)
+	seedWriter.recordCommittedKeysLocked(seqSeed)
+	mgr.unregisterActiveTxn(seedWriter)
+	mgr.activeTxnCount.Add(-1)
+
+	if got := cs.totalKeyVer.Load(); got != staleKeys {
+		t.Fatalf("expected %d recorded keys before minSeq advance, got %d", staleKeys, got)
+	}
+
+	// Open a newer overlapping transaction BEFORE closing oldTx so activeTxnCount
+	// NEVER drops to 0 (no idle reset).
+	newerSeq := mgr.txnSeq.Load()
+	newTx := &Transaction{
+		manager:     mgr,
+		startSeq:    newerSeq,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{"cold": {name: "cold"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(newTx, newTx.startSeq)
+
+	// Close oldTx: activeTxnCount stays > 0 (newTx still open), minActiveTxnSeq
+	// advances to newerSeq >= seqSeed, making all 6,400 cold-shard keys stale.
+	if err := oldTx.closeLocked(false); err != nil {
+		t.Fatalf("close oldTx: %v", err)
+	}
+	if mgr.activeTxnCount.Load() != 1 {
+		t.Fatalf("expected activeTxnCount=1 while newTx remains open, got %d", mgr.activeTxnCount.Load())
+	}
+
+	// Perform small hot-key commits while newTx remains open; incremental
+	// TryLock pruning must reclaim stale cold-shard entries below the threshold
+	// without advancing any eviction watermark.
+	for step := 0; step < 32; step++ {
+		hotKey := fmt.Sprintf("hot-%d", step%4)
+		w := &Transaction{
+			manager:     mgr,
+			startSeq:    newerSeq,
+			commitState: cs,
+			collections: map[string]*txnCollectionState{
+				"cold": {
+					name:      "cold",
+					hasWrites: true,
+					writes: map[string]txnStagedWrite{
+						hotKey: {op: txnOpPut, docID: []byte(hotKey)},
+					},
+				},
+			},
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(w, w.startSeq)
+		seq := mgr.txnSeq.Add(1)
+		w.recordCommittedKeysLocked(seq)
+		if err := w.closeLocked(false); err != nil {
+			t.Fatalf("close hot writer %d: %v", step, err)
+		}
+	}
+
+	if got := cs.totalKeyVer.Load(); got >= txnKeyVerIncrementalPruneThreshold {
+		t.Fatalf("expected incremental stale reclaim to drop totalKeyVer below %d while activeTxnCount>0, got %d", txnKeyVerIncrementalPruneThreshold, got)
+	}
+	if evicted := cs.evictedSeqMax.Load(); evicted != 0 {
+		t.Fatalf("expected zero eviction watermarks during incremental stale reclaim, got evictedSeqMax=%d", evicted)
+	}
+	if newTx.checkKeyVersionConflictLocked("cold", "unrelated-key") {
+		t.Fatalf("unexpected false conflict on unrelated key after incremental stale reclaim")
+	}
+	if !newTx.checkKeyVersionConflictLocked("cold", "hot-0") {
+		t.Fatalf("expected live conflict to remain tracked for hot-0 committed after newTx.startSeq")
+	}
+
+	if err := newTx.closeLocked(false); err != nil {
+		t.Fatalf("close newTx: %v", err)
+	}
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

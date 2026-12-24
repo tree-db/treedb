@@ -316,7 +316,18 @@ func TestPublicCommandWALGroupCommitSoloDurableTicketBlocksLaterRelaxedPublicati
 		completedTicket := db.commandWALGroupCommit.completedTicket
 		publishTicket := db.commandWALGroupCommit.publishTicket
 		db.commandWALGroupCommit.mu.Unlock()
-		if nextTicket == 2 && completedTicket == 0 && publishTicket == 1 {
+		// Because leadership is claimed by a waiter rather than reserved at
+		// registration, the relaxed waiter (ticket 2) may drive the durable
+		// sync for [1, 2] while ticket 1 is paused in testAfterRegister,
+		// advancing completedTicket to 2. Either way, publishTicket must remain
+		// 1 and the relaxed write must not take the solo relaxed bypass.
+		if nextTicket == 2 && publishTicket == 1 && (completedTicket == 0 || completedTicket == 2) {
+			if got := db.commandWALGroupCommit.bypassRelaxedNoGroup.Load(); got != 0 {
+				t.Fatalf("later relaxed publication bypassed solo ticket: bypassRelaxedNoGroup=%d", got)
+			}
+			if completedTicket == 2 && db.commandWALGroupCommit.syncs.Load() == 0 {
+				t.Fatalf("completedTicket advanced to 2 without a durable group sync")
+			}
 			break
 		}
 		if time.Now().After(deadline) {

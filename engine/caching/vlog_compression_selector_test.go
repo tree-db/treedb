@@ -1738,6 +1738,7 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_LargePayloadAndRetainedStorageFir
 
 func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ChooseSwitchesAwayFromCurrentZSTD(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.dwellBytes = 4 << 10
 	s.exploreBytes = 0
 	s.exploreRemaining = 0
@@ -1773,6 +1774,7 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ReranksSuperiorNonZSTDCodec(t *te
 	// codecs must be re-ranked so a superior codec (here LZ4: smaller and faster
 	// than MinLZ) wins instead of selecting dominated MinLZ.
 	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.dwellBytes = 4 << 10
 	s.exploreBytes = 0
 	s.exploreRemaining = 0

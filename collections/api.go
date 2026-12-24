@@ -6404,7 +6404,7 @@ func (c *Collection) ReconcileColumnSidecars(cols []ColumnStoreColumn) (int, err
 	return c.reconcileColumnSidecarsWithReplay(cols, nil)
 }
 
-func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn, replay *backenddb.CommandWALIntent) (int, error) {
+func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn, appliedIntent *backenddb.CommandWALIntent) (int, error) {
 	if c == nil {
 		return 0, errCollectionNil
 	}
@@ -6424,7 +6424,7 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
 
-	if replay == nil {
+	if appliedIntent == nil {
 		if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
 			return 0, err
 		}
@@ -6464,9 +6464,9 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 		return 0, err
 	}
 	if added == 0 {
-		if replay != nil {
-			if err := c.withCommandWALPublishCoordinatorForIntent(replay, func() error {
-				return c.db.PublishStagedCommandWALNoop(replay, false)
+		if appliedIntent != nil {
+			if err := c.withCommandWALPublishCoordinatorForIntent(appliedIntent, func() error {
+				return c.db.PublishStagedCommandWALNoop(appliedIntent, false)
 			}); err != nil {
 				return 0, err
 			}
@@ -6487,7 +6487,7 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 		return 0, err
 	}
 
-	if replay == nil && newMeta.Options.ColumnStore != nil && len(newMeta.Options.ColumnStore.Columns) > len(existingCols) {
+	if appliedIntent == nil && newMeta.Options.ColumnStore != nil && len(newMeta.Options.ColumnStore.Columns) > len(existingCols) {
 		if err := validateReconcileColumnSidecarsExistingDocs(snap, catalog, newMeta, newMeta.Options.ColumnStore.Columns[len(existingCols):]); err != nil {
 			return 0, err
 		}
@@ -6498,8 +6498,8 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 	}
 
 	var intent *backenddb.CommandWALIntent
-	if c.db.CommandWALEnabled() || replay != nil {
-		intent = replay
+	if c.db.CommandWALEnabled() || appliedIntent != nil {
+		intent = appliedIntent
 		if intent == nil {
 			intent, err = c.newCatalogColumnSidecarsCommandWALIntent(baseMeta.Name, cols)
 			if err != nil {
@@ -6812,7 +6812,7 @@ func (c *Collection) newCatalogColumnSidecarsCommandWALIntent(collection string,
 	)
 }
 
-func replayCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
+func applyCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (applyErr error) {
 	p, err := commitlog.DecodeCatalogCollectionColumnSidecarsPayload(env.Payload)
 	if err != nil {
 		return err
@@ -6822,7 +6822,7 @@ func replayCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commi
 		return commitlog.ErrCorrupt
 	}
 	manager := newCommandWALReplayCollectionManager(db)
-	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+	defer func() { applyErr = errors.Join(applyErr, manager.Close()) }()
 	col, err := manager.OpenCollection(p.Collection)
 	if err != nil {
 		return err

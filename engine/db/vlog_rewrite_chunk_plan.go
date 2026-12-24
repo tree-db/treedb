@@ -1229,6 +1229,9 @@ func evaluateValueLogChunkPlanFromLedger(
 		if f == nil {
 			continue
 		}
+		if !opts.AllowRemoteRehydration && f.IsRemote() {
+			continue
+		}
 		if _, ok := active[id]; ok {
 			continue
 		}
@@ -1607,6 +1610,9 @@ func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files
 	for _, id := range candidateFileIDs {
 		f := files[id]
 		if f == nil {
+			continue
+		}
+		if !opts.AllowRemoteRehydration && f.IsRemote() {
 			continue
 		}
 		if !explicitSources {

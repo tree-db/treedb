@@ -69,9 +69,10 @@ func TestReadLeafPagesBatch_UsesSourceBatchReaderWhenPrivateReaderNonNil(t *test
 	}
 
 	ctx := &leafRefRewriteCtx{
-		leafReader:               reader,
-		privateLeafReader:        privateReader,
-		snapshotBackedLeafReader: true,
+		leafReader:                reader,
+		privateLeafReader:         privateReader,
+		snapshotBackedLeafReader:  true,
+		enableLeafReadAheadWindow: true,
 	}
 	got, err := ctx.readLeafPagesBatch(ptrs)
 	if err != nil {
@@ -83,11 +84,61 @@ func TestReadLeafPagesBatch_UsesSourceBatchReaderWhenPrivateReaderNonNil(t *test
 	if reader.batchWindowCalls != 1 {
 		t.Fatalf("batchWindowCalls=%d want 1 (dead else-if regression)", reader.batchWindowCalls)
 	}
+	if reader.batchCalls != 0 {
+		t.Fatalf("batchCalls=%d want 0 when read-ahead window is enabled", reader.batchCalls)
+	}
 	if reader.lastWindow == nil {
 		t.Fatal("expected non-nil ReadAheadWindow passed to ReadUnsafeAppendBatchWithWindow")
 	}
 	if reader.singleCalls != 0 {
 		t.Fatalf("singleCalls=%d want 0 (expected batched grouped-frame read)", reader.singleCalls)
+	}
+	for i := range ptrs {
+		if !bytes.Equal(got[i], reader.pages[ptrs[i].ValuePtr()]) {
+			t.Fatalf("page %d mismatch", i)
+		}
+	}
+}
+
+func TestReadLeafPagesBatch_OrdinaryRelocationSkipsReadAheadWindow(t *testing.T) {
+	fileID, err := valuelog.EncodeFileID(valuelog.ReservedLeafLogLaneID, 43)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	rawFileID := page.ValueLogSegmentID(fileID)
+	reader := &countingBatchLeafReader{
+		pages: make(map[page.ValuePtr][]byte, 4),
+	}
+	ptrs := make([]page.LeafLogPtr, 4)
+	for i := range ptrs {
+		lp := page.LeafLogPtr{
+			FileID: rawFileID,
+			Offset: uint64(64 + i*4096),
+		}
+		ptrs[i] = lp
+		reader.pages[lp.ValuePtr()] = bytes.Repeat([]byte{byte('k' + i)}, page.PageSize)
+	}
+
+	// Ordinary relocation leaves enableLeafReadAheadWindow=false so scattered
+	// B+tree reads retain grouped-frame batching without 128 KiB speculative refills.
+	ctx := &leafRefRewriteCtx{
+		leafReader: reader,
+	}
+	got, err := ctx.readLeafPagesBatch(ptrs)
+	if err != nil {
+		t.Fatalf("readLeafPagesBatch: %v", err)
+	}
+	if len(got) != len(ptrs) {
+		t.Fatalf("len(got)=%d want %d", len(got), len(ptrs))
+	}
+	if reader.batchCalls != 1 {
+		t.Fatalf("batchCalls=%d want 1", reader.batchCalls)
+	}
+	if reader.batchWindowCalls != 0 {
+		t.Fatalf("batchWindowCalls=%d want 0 (ordinary relocation must not use read-ahead window)", reader.batchWindowCalls)
+	}
+	if reader.singleCalls != 0 {
+		t.Fatalf("singleCalls=%d want 0", reader.singleCalls)
 	}
 	for i := range ptrs {
 		if !bytes.Equal(got[i], reader.pages[ptrs[i].ValuePtr()]) {

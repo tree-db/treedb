@@ -1011,3 +1011,130 @@ func TestVacuumIndexOnline_PrimaryOverlayFlattenedInvalidatesVlogCaches(t *testi
 		t.Fatalf("rebuilt durable dependency metadata retained shadowed hiddenPtr.FileID=%d after flattening PRIMARY overlay", hiddenPtr.FileID)
 	}
 }
+
+func TestVacuumIndexOnline_SharedRootAliasSplitInvalidatesTrackerAndLedgers(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, d)
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	defer func() { _ = leafLog.Close() }()
+	d.SetLeafPageLog(leafLog)
+
+	// Populate a pointer-bearing user root.
+	dataPtr := appendPointersInNewSegment(t, dir, 0, 1, 50_000, 1, func(int) []byte {
+		return []byte("shared-root-alias-payload")
+	})[0]
+	appendPointersInNewSegment(t, dir, 0, 2, 60_000, 1, func(int) []byte {
+		return []byte("shared-root-active-head")
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("u-live"), dataPtr); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	aliasedUserRoot := d.State().RootPageID
+
+	// Install an inline collection descriptor aliasing the pointer-bearing user
+	// root (so systemValuePtrRemoved stays false during vacuum).
+	mt := mustFrozenSystemMemtable(t, maintenanceTestCollectionRootKey, string(encodeMaintenanceRootID(aliasedUserRoot)))
+	if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		return mt.NewIterator(nil, nil), nil
+	}); err != nil {
+		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder(inline alias): %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Warm valueLogRefTracker, valueLogSegmentLedger, and leafGenerationLedger
+	// and verify all three are valid before vacuum.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("pre-vacuum CompactStoragePlan: %v", err)
+	}
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("pre-vacuum referencedValueLogSegments: %v", err)
+	}
+	preSeq, preGen := d.currentValueLogRefView()
+	if _, ok := d.valueLogRefTracker.referencedSetGeneration(preSeq, preGen); !ok {
+		t.Fatal("expected valueLogRefTracker valid before vacuum")
+	}
+	vlogLedger := d.valueLogSegmentLedger()
+	if vlogLedger == nil {
+		t.Fatal("expected valueLogSegmentLedger on outer-leaf DB")
+	}
+	vlogLedger.mu.RLock()
+	preVlogValid := vlogLedger.valid
+	vlogLedger.mu.RUnlock()
+	if !preVlogValid {
+		t.Fatal("expected valueLogSegmentLedger valid before vacuum")
+	}
+	leafLedger := d.leafGenerationLedger()
+	if leafLedger == nil {
+		t.Fatal("expected leafGenerationLedger on outer-leaf DB")
+	}
+	leafLedger.mu.RLock()
+	preLeafValid := leafLedger.valid
+	leafLedger.mu.RUnlock()
+	if !preLeafValid {
+		t.Fatal("expected leafGenerationLedger valid before vacuum")
+	}
+
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+
+	// Confirm vacuum split the aliased user root and collection root into
+	// distinct destination page IDs.
+	postIdx := d.idx.Load()
+	postState := d.State()
+	descs, err := vacuumCollectCollectionRootDescriptors(postIdx.pager, d.valueLogManager, postState.SystemRootPageID)
+	if err != nil {
+		t.Fatalf("vacuumCollectCollectionRootDescriptors: %v", err)
+	}
+	var postCollRoot uint64
+	for _, desc := range descs {
+		if string(desc.key) == maintenanceTestCollectionRootKey {
+			postCollRoot = desc.rootID
+			break
+		}
+	}
+	if postCollRoot == 0 || postCollRoot == postState.RootPageID {
+		t.Fatalf("expected vacuum to split aliased root into distinct page IDs: user=%d coll=%d", postState.RootPageID, postCollRoot)
+	}
+
+	// Assert all three caches (tracker, vlog segment ledger, leaf generation
+	// ledger) were invalidated immediately by cutover before any reseeding.
+	postSeq, postGen := d.currentValueLogRefView()
+	if _, ok := d.valueLogRefTracker.referencedSetGeneration(postSeq, postGen); ok {
+		t.Fatal("expected valueLogRefTracker invalidated after shared-root alias split")
+	}
+	vlogLedger.mu.RLock()
+	postVlogValid := vlogLedger.valid
+	vlogLedger.mu.RUnlock()
+	if postVlogValid {
+		t.Fatal("expected valueLogSegmentLedger invalidated after shared-root alias split")
+	}
+	leafLedger.mu.RLock()
+	postLeafValid := leafLedger.valid
+	leafLedger.mu.RUnlock()
+	if postLeafValid {
+		t.Fatal("expected leafGenerationLedger invalidated after shared-root alias split")
+	}
+}

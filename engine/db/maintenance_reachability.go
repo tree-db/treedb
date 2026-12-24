@@ -1277,7 +1277,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 							wr.outerLeafRecords++
 							wr.outerLeafBytes += int64(page.PageSize)
-							subPtrs := frameSummary.SubIndexPtrs(itemPtr.GroupedSubIndex())
+							subIdx := itemPtr.GroupedSubIndex()
+							if frameSummary.K == 0 || subIdx >= frameSummary.K {
+								wr.err = fmt.Errorf("leaf frame summary subindex %d out of range for k=%d: %w", subIdx, frameSummary.K, valuelog.ErrCorrupt)
+								return wr
+							}
+							subPtrs := frameSummary.SubIndexPtrs(subIdx)
 							if len(subPtrs) > 0 {
 								wr.recordsScanned += int64(len(subPtrs))
 							} else {

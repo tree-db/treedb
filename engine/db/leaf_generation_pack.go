@@ -1000,7 +1000,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
 		writer.leafBlockZSTDLevel = blockZSTDLevel
-		if db.valueLogCompressionGoal == CompressionGoalReadLatency || opts.LeafFrameK <= 0 {
+		if packIntent.Goal == compresspolicy.GoalReadLatency || isLeafPackFastAutoIntent(packIntent) || opts.LeafFrameK <= 0 {
 			writer.blockBatchMaxKLimit = packDec.MaxFrameK
 			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
 		}

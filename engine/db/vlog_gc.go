@@ -485,7 +485,11 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						if opts.DryRun {
 							break
 						}
-						db.publishPrepareMu.Lock()
+						if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+							recoverableRoots.Release()
+							recoverableRoots = nil
+							return stats, lockErr
+						}
 						if db.currentCommitSeq() == scannedSeq {
 							revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
 							if revalErr == nil {
@@ -665,25 +669,36 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				break
 			}
 
-			if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
-				recoverableRoots.Release()
-				recoverableRoots = nil
-				return stats, lockErr
-			}
-			if db.currentCommitSeq() == scannedSeq {
-				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention(); revalErr == nil {
-					publishPrepareLocked = true
-					break
-				} else if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
-					db.publishPrepareMu.Unlock()
+			for {
+				if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
 					recoverableRoots.Release()
 					recoverableRoots = nil
+					return stats, lockErr
+				}
+				if db.currentCommitSeq() != scannedSeq {
+					db.publishPrepareMu.Unlock()
+					break
+				}
+				revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+				if revalErr == nil {
+					publishPrepareLocked = true
+					break
+				}
+				db.publishPrepareMu.Unlock()
+				if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+					// Keep the captured roots and scan result while waiting
+					// outside publishPrepareMu for the in-flight publisher so
+					// pure lock contention does not repeat a full reachability scan.
 					revalContentionRetries++
 					if revalContentionRetries > recoverableRootSetContentionAttempts {
+						recoverableRoots.Release()
+						recoverableRoots = nil
 						stats.AbortedStaleScan = true
 						return stats, nil
 					}
 					if !db.lockDurablePublishContext(ctx) {
+						recoverableRoots.Release()
+						recoverableRoots = nil
 						if ctxErr := ctx.Err(); ctxErr != nil {
 							return stats, ctxErr
 						}
@@ -691,16 +706,21 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						return stats, nil
 					}
 					db.durablePublishMu.Unlock()
-					attempt--
+					if db.currentCommitSeq() != scannedSeq {
+						break
+					}
 					continue
-				} else if !IsCompactStorageOnlyStaleRootError(revalErr) {
-					db.publishPrepareMu.Unlock()
+				}
+				if !IsCompactStorageOnlyStaleRootError(revalErr) {
 					recoverableRoots.Release()
 					recoverableRoots = nil
 					return stats, revalErr
 				}
+				break
 			}
-			db.publishPrepareMu.Unlock()
+			if publishPrepareLocked {
+				break
+			}
 			recoverableRoots.Release()
 			recoverableRoots = nil
 			if attempt == maxStaleScanRetries {

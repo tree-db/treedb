@@ -183,6 +183,110 @@ func (g *publishPrepareGate) Unlock() {
 	g.mu.Unlock()
 }
 
+// durablePublishGate serializes durable root publication like sync.Mutex while
+// supporting context-cancellable acquisition (LockContext) that removes
+// cancelled waiters cleanly from the queue without leaving background
+// goroutines blocked on the mutex.
+type durablePublishGate struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	locked  bool
+	waiters int
+}
+
+func (g *durablePublishGate) Lock() {
+	g.mu.Lock()
+	if !g.locked {
+		g.locked = true
+		g.mu.Unlock()
+		return
+	}
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	g.waiters++
+	for g.locked {
+		g.cond.Wait()
+	}
+	g.waiters--
+	g.locked = true
+	g.mu.Unlock()
+}
+
+func (g *durablePublishGate) TryLock() bool {
+	g.mu.Lock()
+	if g.locked {
+		g.mu.Unlock()
+		return false
+	}
+	g.locked = true
+	g.mu.Unlock()
+	return true
+}
+
+func (g *durablePublishGate) Unlock() {
+	g.mu.Lock()
+	if !g.locked {
+		g.mu.Unlock()
+		panic("treedb: Unlock of unlocked durablePublishGate")
+	}
+	g.locked = false
+	if g.waiters > 0 && g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+func (g *durablePublishGate) LockContext(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if ctx == nil || ctx.Done() == nil {
+		g.Lock()
+		return true
+	}
+	g.mu.Lock()
+	if !g.locked {
+		if ctx.Err() != nil {
+			g.mu.Unlock()
+			return false
+		}
+		g.locked = true
+		g.mu.Unlock()
+		return true
+	}
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	g.waiters++
+	stopCancel := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stopCancel()
+	for g.locked {
+		if ctx.Err() != nil {
+			g.waiters--
+			g.mu.Unlock()
+			return false
+		}
+		g.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		g.waiters--
+		if g.waiters > 0 {
+			g.cond.Broadcast()
+		}
+		g.mu.Unlock()
+		return false
+	}
+	g.waiters--
+	g.locked = true
+	g.mu.Unlock()
+	return true
+}
+
 // finalizeCommitPrepareGuard keeps value-log GC from scanning reachability and
 // deleting freshly flushed publish output before the root that references it is
 // either installed or abandoned.

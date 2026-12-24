@@ -273,52 +273,14 @@ func runRecoverableRootSetTryLockDurablePublishHook() {
 	}
 }
 
-// lockDurablePublishContext acquires db.durablePublishMu with proper mutex
-// queueing (avoiding TryLock starvation against continuous writers) while still
-// returning promptly if ctx is cancelled before acquisition completes.
+// lockDurablePublishContext acquires db.durablePublishMu via its cancellable
+// gate so cancelled waiters leave the queue immediately without spawning or
+// retaining background goroutines.
 func (db *DB) lockDurablePublishContext(ctx context.Context) bool {
 	if db == nil {
 		return false
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if db.durablePublishMu.TryLock() {
-		if ctx != nil && ctx.Err() != nil {
-			db.durablePublishMu.Unlock()
-			return false
-		}
-		return true
-	}
-	if ctx == nil || ctx.Done() == nil {
-		db.durablePublishMu.Lock()
-		return true
-	}
-	acquired := make(chan struct{})
-	var done atomic.Bool
-	go func() {
-		db.durablePublishMu.Lock()
-		if !done.CompareAndSwap(false, true) {
-			db.durablePublishMu.Unlock()
-			return
-		}
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		if ctx.Err() != nil {
-			db.durablePublishMu.Unlock()
-			return false
-		}
-		return true
-	case <-ctx.Done():
-		if done.CompareAndSwap(false, true) {
-			return false
-		}
-		<-acquired
-		db.durablePublishMu.Unlock()
-		return false
-	}
+	return db.durablePublishMu.LockContext(ctx)
 }
 
 const recoverableRootSetContentionAttempts = 64

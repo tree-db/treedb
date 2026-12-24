@@ -2681,16 +2681,10 @@ func treeUsesAllOuterLeafRefs(p *pager.Pager, rootID uint64) (bool, error) {
 				continue
 			}
 			if n.InternalLeafLogRefsEnabled() {
-				// All children in an InternalLeafLogRefsEnabled internal node
-				// are homogeneous ChildRefLeafLog references; inspecting index
-				// 0 validates node/prefix metadata in O(1) without rescanning
-				// every child.
-				_, childRef, err := n.GetInternalEntryRefView(0)
-				if err != nil {
+				// Validate all leaf-ref entries in a single linear,
+				// allocation-free pass without reconstructing separator keys.
+				if err := n.ValidateInternalLeafLogRefs(); err != nil {
 					return false, err
-				}
-				if childRef.Kind != page.ChildRefLeafLog {
-					return false, fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, id)
 				}
 				hasLeafRef = true
 				continue

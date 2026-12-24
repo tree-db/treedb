@@ -432,6 +432,37 @@ func (n *Node) ForEachInternalChildID(fn func(uint64) error) error {
 	return nil
 }
 
+// ValidateInternalLeafLogRefs validates all entries of an
+// InternalLeafLogRefsEnabled internal node in a single linear, allocation-free
+// pass without materializing separator keys.
+func (n *Node) ValidateInternalLeafLogRefs() error {
+	if n.Type() != page.PageTypeInternal {
+		return ErrInvalidType
+	}
+	if !n.internalLeafLogRefs() {
+		return ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.validateInternalPrefixLeafLogRefs()
+	}
+	dirOff := NodeHeaderSize
+	for i := uint16(0); i < n.count; i++ {
+		if dirOff+2 > len(n.data) {
+			return ErrCorruptedNode
+		}
+		ptr := int(getUint16At(n.data, dirOff))
+		dirOff += DirectoryEntrySize
+		if ptr+internalLeafLogRefHeaderSize > len(n.data) {
+			return ErrCorruptedNode
+		}
+		keyLen := int(binary.LittleEndian.Uint16(n.data[ptr : ptr+2]))
+		if ptr+internalLeafLogRefHeaderSize+keyLen > len(n.data) {
+			return ErrCorruptedNode
+		}
+	}
+	return nil
+}
+
 // AppendInternalChildIDs appends all child page IDs of a non-leaf-log internal
 // node to dst in a single linear pass without decoding separator keys or
 // allocating closures.
@@ -461,6 +492,10 @@ func (n *Node) AppendInternalChildIDs(dst []uint64) ([]uint64, error) {
 			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
 				return dst, ErrCorruptedNode
 			}
+			suffixLen := int(getUint16(n.data[ptr : ptr+2]))
+			if ptr+entryHeader+suffixLen > meta.footerStart {
+				return dst, ErrCorruptedNode
+			}
 			deltaStart := ptr + 2
 			var childID uint64
 			if deltaWidth == 2 {
@@ -481,6 +516,10 @@ func (n *Node) AppendInternalChildIDs(dst []uint64) ([]uint64, error) {
 		ptr := int(getUint16At(n.data, dirOff))
 		dirOff += DirectoryEntrySize
 		if ptr+10 > len(n.data) {
+			return dst, ErrCorruptedNode
+		}
+		keyLen := int(getUint16(n.data[ptr : ptr+2]))
+		if ptr+10+keyLen > len(n.data) {
 			return dst, ErrCorruptedNode
 		}
 		dst = append(dst, binary.LittleEndian.Uint64(n.data[ptr+2:ptr+10]))

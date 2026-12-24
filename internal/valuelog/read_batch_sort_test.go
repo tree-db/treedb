@@ -117,6 +117,11 @@ func TestReadUnsafeAppendBatchWithWindow_InterleavedGroupedFramesCoalesce(t *tes
 			t.Fatalf("result[%d] did not reuse preallocated arena slice", i)
 		}
 	}
+	// Verify grouped batch dispatch ran once per frame (numFrames=4), NOT once
+	// per pointer (33 point fallbacks), independently of ReadAheadWindow fills.
+	if fallbacks := f.mmapReadFallbackReadAt.Load(); fallbacks != numFrames {
+		t.Fatalf("expected mmapReadFallbackReadAt == %d (1 grouped batch per frame), got %d", numFrames, fallbacks)
+	}
 	// With ReadAheadWindow + ascending sort-grouping, all 4 frames fit in 1-2
 	// sequential ReadAheadWindow fills instead of >=33 uncoalesced single reads.
 	if calls := cra.calls.Load(); calls > numFrames*2 {

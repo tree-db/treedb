@@ -778,28 +778,91 @@ func (n *Node) appendInternalPrefixChildIDs(dst []uint64) ([]uint64, error) {
 	limit := m.streamEnd
 	pos := m.streamStart
 	var st internalPrefixChildDecodeState
+	prevKeyLen := 0
 	for i := 0; i < m.count; i++ {
 		isRestart := i%internalPrefixRestartInterval == 0
-		if !isRestart {
-			_, npos, ok := readUvarintFast(data, pos, limit)
-			if !ok {
+		sLen := 0
+		if isRestart {
+			r := i / internalPrefixRestartInterval
+			restartOff := int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+			if restartOff < m.streamStart || restartOff >= m.streamEnd || restartOff != pos {
 				return dst, ErrCorruptedNode
 			}
+			prevKeyLen = 0
+		} else {
+			sv, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sv > uint64(prevKeyLen) {
+				return dst, ErrCorruptedNode
+			}
+			sLen = int(sv)
 			pos = npos
 		}
 		sufV, npos, ok := readUvarintFast(data, pos, limit)
 		if !ok || sufV > uint64(limit-npos) {
 			return dst, ErrCorruptedNode
 		}
+		prevKeyLen = sLen + int(sufV)
 		pos = npos + int(sufV)
 		ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
 		if derr != nil {
 			return dst, derr
 		}
+		if ref.Kind != page.ChildRefPage {
+			return dst, ErrInvalidType
+		}
 		pos = np
 		dst = append(dst, ref.Page)
 	}
 	return dst, nil
+}
+
+func (n *Node) validateInternalPrefixLeafLogRefs() error {
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return err
+	}
+	if !m.leafLogRefs {
+		return ErrInvalidType
+	}
+	data := n.data
+	limit := m.streamEnd
+	pos := m.streamStart
+	var st internalPrefixChildDecodeState
+	prevKeyLen := 0
+	for i := 0; i < m.count; i++ {
+		isRestart := i%internalPrefixRestartInterval == 0
+		sLen := 0
+		if isRestart {
+			r := i / internalPrefixRestartInterval
+			restartOff := int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+			if restartOff < m.streamStart || restartOff >= m.streamEnd || restartOff != pos {
+				return ErrCorruptedNode
+			}
+			prevKeyLen = 0
+		} else {
+			sv, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sv > uint64(prevKeyLen) {
+				return ErrCorruptedNode
+			}
+			sLen = int(sv)
+			pos = npos
+		}
+		sufV, npos, ok := readUvarintFast(data, pos, limit)
+		if !ok || sufV > uint64(limit-npos) {
+			return ErrCorruptedNode
+		}
+		prevKeyLen = sLen + int(sufV)
+		pos = npos + int(sufV)
+		ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		if derr != nil {
+			return derr
+		}
+		if ref.Kind != page.ChildRefLeafLog {
+			return ErrInvalidType
+		}
+		pos = np
+	}
+	return nil
 }
 
 // --- Builder support for internalPrefixCompression ---

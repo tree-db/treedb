@@ -1408,6 +1408,8 @@ type TemplateV1Encoder struct {
 	lastFieldsInput []string
 	lastFieldOrder  []int
 	lastFieldsHash  [32]byte
+	rowSchemaPlan   *templateV1RowSchemaPlan
+	rowSchemaValBuf []byte
 }
 
 type templateV1EncoderScope struct {
@@ -1424,6 +1426,8 @@ func (e *TemplateV1Encoder) Reset() {
 	e.lastFieldsInput = nil
 	e.lastFieldOrder = nil
 	e.lastFieldsHash = [32]byte{}
+	e.rowSchemaPlan = nil
+	e.rowSchemaValBuf = nil
 }
 
 // EncodeDocumentJSON parses a JSON object document and encodes it directly to
@@ -1592,6 +1596,335 @@ func (e *TemplateV1Encoder) EncodeDocument(fields []string, values []any) ([]byt
 		return stored, err
 	}
 	return encodeTemplateV1RootWithRecords(root, &state, e.includeTemplateV1Record)
+}
+
+const templateV1RowSchemaPlanCacheSlots = 64
+
+type templateV1RowSchemaPlan struct {
+	colNames        []string
+	colTypes        []RowColumnType
+	sortedOrder     []int
+	rootRecord      templateV1Record
+	singleRecPrefix []byte
+	hasJSONColumn   bool
+}
+
+var templateV1RowSchemaPlanCache [templateV1RowSchemaPlanCacheSlots]atomic.Pointer[templateV1RowSchemaPlan]
+
+func (p *templateV1RowSchemaPlan) matches(schema *RowSchema) bool {
+	if p == nil || schema == nil || len(p.colNames) != len(schema.Columns) {
+		return false
+	}
+	for i := range schema.Columns {
+		if p.colNames[i] != schema.Columns[i].Name || p.colTypes[i] != schema.Columns[i].Type {
+			return false
+		}
+	}
+	return true
+}
+
+func fnv64aRowSchemaColumns(cols []RowColumnDef) uint64 {
+	const offset64 uint64 = 14695981039346656037
+	h := offset64 ^ uint64(len(cols))
+	h *= 1099511628211
+	for i := range cols {
+		h ^= 0xff
+		h *= 1099511628211
+		name := cols[i].Name
+		for j := 0; j < len(name); j++ {
+			h ^= uint64(name[j])
+			h *= 1099511628211
+		}
+		h ^= 0xfe
+		h *= 1099511628211
+		typ := string(cols[i].Type)
+		for j := 0; j < len(typ); j++ {
+			h ^= uint64(typ[j])
+			h *= 1099511628211
+		}
+	}
+	return h
+}
+
+func buildTemplateV1RowSchemaPlan(schema *RowSchema) (*templateV1RowSchemaPlan, error) {
+	if schema == nil {
+		return nil, errors.New("collections: nil row_schema")
+	}
+	n := len(schema.Columns)
+	slot := fnv64aRowSchemaColumns(schema.Columns) & (templateV1RowSchemaPlanCacheSlots - 1)
+	if cached := templateV1RowSchemaPlanCache[slot].Load(); cached != nil && cached.matches(schema) {
+		return cached, nil
+	}
+
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			cur := order[i]
+			curName := schema.Columns[cur].Name
+			j := i - 1
+			for j >= 0 && schema.Columns[order[j]].Name > curName {
+				order[j+1] = order[j]
+				j--
+			}
+			order[j+1] = cur
+		}
+	} else {
+		slices.SortFunc(order, func(a, b int) int {
+			return strings.Compare(schema.Columns[a].Name, schema.Columns[b].Name)
+		})
+	}
+
+	sortedFields := make([]string, n)
+	colNames := make([]string, n)
+	colTypes := make([]RowColumnType, n)
+	hasJSON := false
+	for i := range schema.Columns {
+		col := schema.Columns[i]
+		switch col.Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColFloat32Vector:
+		case RowColJSON:
+			hasJSON = true
+		default:
+			return nil, fmt.Errorf("collections: unsupported row_schema type %q for column %q", col.Type, col.Name)
+		}
+		colNames[i] = strings.Clone(col.Name)
+		colTypes[i] = col.Type
+	}
+	for sortedPos, colIdx := range order {
+		field := colNames[colIdx]
+		if err := validateTemplateV1FieldName(field); err != nil {
+			return nil, err
+		}
+		if sortedPos > 0 && sortedFields[sortedPos-1] == field {
+			return nil, fmt.Errorf("collections: duplicate template-v1 field %q", field)
+		}
+		sortedFields[sortedPos] = field
+	}
+
+	rec, err := buildTemplateV1Record(sortedFields)
+	if err != nil {
+		return nil, err
+	}
+
+	prefixCap := len(templateV1InputMagic) + 1 + 32 + templateV1UvarintLen(uint64(len(rec.raw))) + len(rec.raw) + len(templateV1InsertDocumentMagic) + 32
+	prefix := make([]byte, 0, prefixCap)
+	prefix = append(prefix, templateV1InputMagic...)
+	prefix = appendTemplateV1Uvarint(prefix, 1)
+	prefix = append(prefix, rec.hash[:]...)
+	prefix = appendTemplateV1Uvarint(prefix, uint64(len(rec.raw)))
+	prefix = append(prefix, rec.raw...)
+	prefix = append(prefix, templateV1InsertDocumentMagic...)
+	prefix = append(prefix, rec.hash[:]...)
+	prefix = prefix[:len(prefix):len(prefix)]
+
+	plan := &templateV1RowSchemaPlan{
+		colNames:        colNames,
+		colTypes:        colTypes,
+		sortedOrder:     order,
+		rootRecord:      rec,
+		singleRecPrefix: prefix,
+		hasJSONColumn:   hasJSON,
+	}
+	if len(rec.raw) <= templateV1ImmutableCacheMaxSz {
+		templateV1RowSchemaPlanCache[slot].Store(plan)
+	}
+	return plan, nil
+}
+
+func (e *TemplateV1Encoder) prepareRowSchemaPlan(schema *RowSchema) (*templateV1RowSchemaPlan, error) {
+	if e != nil && e.rowSchemaPlan != nil && e.rowSchemaPlan.matches(schema) {
+		return e.rowSchemaPlan, nil
+	}
+	plan, err := buildTemplateV1RowSchemaPlan(schema)
+	if err != nil {
+		return nil, err
+	}
+	if e != nil {
+		e.rowSchemaPlan = plan
+	}
+	return plan, nil
+}
+
+func appendTemplateV1RowSchemaScalarValue(dst []byte, col RowColumnDef, rv RowValue) ([]byte, error) {
+	if rv.IsNull {
+		return append(dst, templateV1KindNull), nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		var buf [9]byte
+		buf[0] = templateV1KindInt64
+		binary.LittleEndian.PutUint64(buf[1:], uint64(rv.Int64))
+		return append(dst, buf[:]...), nil
+	case RowColUint64:
+		var buf [9]byte
+		buf[0] = templateV1KindUint64
+		binary.LittleEndian.PutUint64(buf[1:], rv.Uint64)
+		return append(dst, buf[:]...), nil
+	case RowColFloat64:
+		if math.IsNaN(rv.Float64) || math.IsInf(rv.Float64, 0) {
+			return nil, fmt.Errorf("collections: template-v1 field %q: unsupported template-v1 float64 value %v", col.Name, rv.Float64)
+		}
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(rv.Float64))
+		return append(dst, buf[:]...), nil
+	case RowColBool:
+		if rv.Bool {
+			return append(dst, templateV1KindTrue), nil
+		}
+		return append(dst, templateV1KindFalse), nil
+	case RowColString:
+		dst = append(dst, templateV1KindString)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(rv.String)))
+		return append(dst, rv.String...), nil
+	case RowColBytes:
+		dst = append(dst, templateV1KindBytes)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(rv.Bytes)))
+		return append(dst, rv.Bytes...), nil
+	case RowColFloat32Vector:
+		if rv.Float32Vector == nil {
+			return append(dst, templateV1KindNull), nil
+		}
+		if uint64(len(rv.Float32Vector)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 field %q: template-v1 array length exceeds maximum %d", col.Name, templateV1MaxArrayElements)
+		}
+		dst = append(dst, templateV1KindArray)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(rv.Float32Vector)))
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		for _, elem := range rv.Float32Vector {
+			f := float64(elem)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, fmt.Errorf("collections: template-v1 field %q: unsupported template-v1 float32 value %v", col.Name, elem)
+			}
+			binary.BigEndian.PutUint64(buf[1:], math.Float64bits(f))
+			dst = append(dst, buf[:]...)
+		}
+		return dst, nil
+	default:
+		return nil, fmt.Errorf("collections: unsupported row_schema type %q for column %q", col.Type, col.Name)
+	}
+}
+
+func (e *TemplateV1Encoder) recycleRowSchemaValBuf(valBuf []byte) {
+	if e != nil && cap(valBuf) <= templateV1ImmutableCacheMaxSz {
+		e.rowSchemaValBuf = valBuf[:0]
+	}
+}
+
+// EncodeRowSchemaValuesSelfContainedInto appends a self-contained TD1I+TD1H
+// template-v1 ingest envelope for a single RowSchema row directly onto dst.
+//
+// Unlike EncodeDocument, every emitted document carries its full set of
+// referenced TD1T template records (ignoring e.emitted and e.ids) so each
+// encoded row can be independently inserted, staged, or rolled back in a
+// transaction, while still reusing the precomputed field order and serialized
+// root TD1I header across rows in a batch.
+func (e *TemplateV1Encoder) EncodeRowSchemaValuesSelfContainedInto(dst []byte, schema *RowSchema, cells []RowValue) ([]byte, error) {
+	if schema == nil {
+		return nil, errors.New("collections: nil row_schema")
+	}
+	if len(cells) != len(schema.Columns) {
+		return nil, fmt.Errorf("collections: row_schema cell count %d != column count %d", len(cells), len(schema.Columns))
+	}
+	plan, err := e.prepareRowSchemaPlan(schema)
+	if err != nil {
+		return nil, err
+	}
+
+	if !plan.hasJSONColumn {
+		dst = append(dst, plan.singleRecPrefix...)
+		for _, colIdx := range plan.sortedOrder {
+			dst, err = appendTemplateV1RowSchemaScalarValue(dst, schema.Columns[colIdx], cells[colIdx])
+			if err != nil {
+				return nil, err
+			}
+		}
+		return dst, nil
+	}
+
+	var state templateV1BuildState
+	state.addRecord(plan.rootRecord)
+
+	var valBuf []byte
+	if e != nil {
+		valBuf = e.rowSchemaValBuf[:0]
+	}
+	for _, colIdx := range plan.sortedOrder {
+		col := schema.Columns[colIdx]
+		rv := cells[colIdx]
+		if col.Type != RowColJSON {
+			valBuf, err = appendTemplateV1RowSchemaScalarValue(valBuf, col, rv)
+			if err != nil {
+				e.recycleRowSchemaValBuf(valBuf)
+				return nil, err
+			}
+			continue
+		}
+		if rv.IsNull {
+			valBuf = append(valBuf, templateV1KindNull)
+			continue
+		}
+		var rawJSON []byte
+		if len(rv.Bytes) > 0 {
+			rawJSON = rv.Bytes
+		} else if rv.String != "" {
+			rawJSON = []byte(rv.String)
+		} else if rv.Bytes != nil {
+			e.recycleRowSchemaValBuf(valBuf)
+			return nil, fmt.Errorf("collections: template-v1 field %q: invalid JSON payload", col.Name)
+		} else {
+			valBuf = append(valBuf, templateV1KindNull)
+			continue
+		}
+		if !json.Valid(rawJSON) {
+			e.recycleRowSchemaValBuf(valBuf)
+			return nil, fmt.Errorf("collections: template-v1 field %q: invalid JSON payload", col.Name)
+		}
+		dec := json.NewDecoder(bytes.NewReader(rawJSON))
+		dec.UseNumber()
+		var parsed any
+		if decErr := dec.Decode(&parsed); decErr != nil {
+			e.recycleRowSchemaValBuf(valBuf)
+			return nil, fmt.Errorf("collections: template-v1 field %q: %w", col.Name, decErr)
+		}
+		valBuf, err = state.appendValue(valBuf, parsed)
+		if err != nil {
+			e.recycleRowSchemaValBuf(valBuf)
+			return nil, fmt.Errorf("collections: template-v1 field %q: %w", col.Name, err)
+		}
+	}
+	e.recycleRowSchemaValBuf(valBuf)
+
+	if len(state.records) == 0 {
+		dst = append(dst, plan.singleRecPrefix...)
+		return append(dst, valBuf...), nil
+	}
+
+	var stackRecords [8]templateV1Record
+	var records []templateV1Record
+	if 1+len(state.records) <= len(stackRecords) {
+		records = stackRecords[:0]
+	} else {
+		records = make([]templateV1Record, 0, 1+len(state.records))
+	}
+	records = append(records, state.firstRecord)
+	records = append(records, state.records...)
+	sortTemplateV1Records(records)
+
+	dst = append(dst, templateV1InputMagic...)
+	dst = appendTemplateV1Uvarint(dst, uint64(len(records)))
+	for _, rec := range records {
+		dst = append(dst, rec.hash[:]...)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(rec.raw)))
+		dst = append(dst, rec.raw...)
+	}
+	dst = append(dst, templateV1InsertDocumentMagic...)
+	dst = append(dst, plan.rootRecord.hash[:]...)
+	return append(dst, valBuf...), nil
 }
 
 func (e *TemplateV1Encoder) includeTemplateV1Record(record templateV1Record) bool {
@@ -2992,6 +3325,9 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 	case json.Number:
 		return appendTemplateV1JSONNumber(dst, v)
 	case []any:
+		if uint64(len(v)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 array length exceeds maximum %d", templateV1MaxArrayElements)
+		}
 		dst = append(dst, templateV1KindArray)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
 		var err error
@@ -3003,6 +3339,9 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 		}
 		return dst, nil
 	case []string:
+		if uint64(len(v)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 array length exceeds maximum %d", templateV1MaxArrayElements)
+		}
 		dst = append(dst, templateV1KindArray)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
 		var err error

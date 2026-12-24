@@ -2517,75 +2517,7 @@ func rollbackStagedTxInserts(tx *collections.Transaction, stagedTemplateJSON map
 }
 
 func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
-	docs := make([][]byte, len(rows))
-	var rawJSONs [][]byte
-	if format == collections.DocumentFormatTemplateV1 {
-		rawJSONs = make([][]byte, len(rows))
-	}
-	for ri, cells := range rows {
-		m := make(map[string]any, len(schema.Columns))
-		for ci, col := range schema.Columns {
-			rv := cells[ci]
-			if rv.IsNull {
-				m[col.Name] = nil
-				continue
-			}
-			switch col.Type {
-			case collections.RowColInt64:
-				m[col.Name] = rv.Int64
-			case collections.RowColUint64:
-				m[col.Name] = rv.Uint64
-			case collections.RowColFloat64:
-				m[col.Name] = rv.Float64
-			case collections.RowColBool:
-				m[col.Name] = rv.Bool
-			case collections.RowColString:
-				m[col.Name] = rv.String
-			case collections.RowColBytes:
-				if rv.Bytes == nil {
-					m[col.Name] = []byte{}
-				} else {
-					m[col.Name] = rv.Bytes
-				}
-			case collections.RowColJSON:
-				m[col.Name] = json.RawMessage(rv.Bytes)
-			case collections.RowColFloat32Vector:
-				m[col.Name] = rv.Float32Vector
-			default:
-				return nil, nil, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
-			}
-		}
-		raw, err := encodeMapForFormat(m, format)
-		if err != nil {
-			return nil, nil, err
-		}
-		if format == collections.DocumentFormatTemplateV1 {
-			rawJSONs[ri] = raw
-			fields := make([]string, len(schema.Columns))
-			vals := make([]any, len(schema.Columns))
-			for ci, col := range schema.Columns {
-				fields[ci] = col.Name
-				vals[ci] = m[col.Name]
-				if col.Type == collections.RowColJSON {
-					if rawMsg, ok := vals[ci].(json.RawMessage); ok {
-						var parsed any
-						dec := json.NewDecoder(strings.NewReader(string(rawMsg)))
-						dec.UseNumber()
-						if decErr := dec.Decode(&parsed); decErr == nil {
-							vals[ci] = parsed
-						}
-					}
-				}
-			}
-			var enc collections.TemplateV1Encoder
-			raw, err = enc.EncodeDocument(fields, vals)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		docs[ri] = raw
-	}
-	return docs, rawJSONs, nil
+	return encodeRowSchemaValuesFast(schema, rows, format)
 }
 
 func execUpdateInTx(

@@ -82,14 +82,77 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		}
 		return sel, nil
 	}
+	selectReclaim := func(candidatePlan LeafGenerationPlan, selOpts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+		if selOpts.MaxGenerations <= 0 {
+			return selectLeafGenerationPackCandidatesGreedy(ctx, candidatePlan, selOpts)
+		}
+		return selectLeafGenerationPackCandidatesBounded(ctx, candidatePlan, selOpts)
+	}
+	// Select an independently profitable reclaim batch before considering
+	// optional small-generation consolidation add-ons so add-ons can never
+	// dilute a profitable batch below thresholds or stop greedy selection.
+	// When positive-dead consolidation candidates exist, prefer any in-budget
+	// reclaim batch (first without, then with those positive-dead candidates)
+	// before applying the single-oversize exception or standalone consolidation.
+	evalPlan := plan
+	var positiveDeadConsolidationCands []LeafGenerationPlanGeneration
+	if opts.allowZeroDeadConsolidation && !opts.Force && plan.ConsolidationCandidates > 0 {
+		hasExplicit := planHasExplicitConsolidationFlag(plan)
+		reclaimCands := make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+		positiveDeadConsolidationCands = make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+		hasPositiveDeadExcluded := false
+		for _, gen := range plan.Candidates {
+			if leafGenerationIsConsolidationCandidate(gen, hasExplicit) && !(opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible) {
+				if gen.BytesDead > 0 {
+					hasPositiveDeadExcluded = true
+					positiveDeadConsolidationCands = append(positiveDeadConsolidationCands, gen)
+				}
+				continue
+			}
+			reclaimCands = append(reclaimCands, gen)
+			positiveDeadConsolidationCands = append(positiveDeadConsolidationCands, gen)
+		}
+		if !hasPositiveDeadExcluded {
+			positiveDeadConsolidationCands = nil
+		}
+		if opts.MaxGenerations > 0 && len(positiveDeadConsolidationCands) > 0 {
+			// Bounded selection optimizes over all subsets within MaxGenerations
+			// and MaxBytesToCopy while enforcing reclaim thresholds, so include
+			// positive-dead consolidation candidates directly (keeping zero-dead
+			// candidates as optional add-ons or standalone consolidation).
+			evalPlan.Candidates = positiveDeadConsolidationCands
+			positiveDeadConsolidationCands = nil
+		} else {
+			evalPlan.Candidates = reclaimCands
+		}
+	}
+	inBudgetOpts := opts
+	if len(positiveDeadConsolidationCands) > 0 {
+		inBudgetOpts.allowSingleOversize = false
+	}
 	var (
 		sel LeafGenerationPackSelection
 		err error
 	)
-	if opts.MaxGenerations <= 0 {
-		sel, err = selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+	if len(evalPlan.Candidates) > 0 {
+		sel, err = selectReclaim(evalPlan, inBudgetOpts)
 	} else {
-		sel, err = selectLeafGenerationPackCandidatesBounded(ctx, plan, opts)
+		err = leafGenerationPackSelectionThresholdErr{
+			err: fmt.Errorf("leaf generation pack selection: no non-consolidation reclaim candidates"),
+		}
+	}
+	if err != nil && (errors.Is(err, errLeafGenerationPackSelectionThreshold) || errors.Is(err, errLeafGenerationPackSelectionCopyLimit)) && len(positiveDeadConsolidationCands) > 0 {
+		retryPlan := plan
+		retryPlan.Candidates = positiveDeadConsolidationCands
+		sel, err = selectReclaim(retryPlan, inBudgetOpts)
+		if err != nil && (errors.Is(err, errLeafGenerationPackSelectionThreshold) || errors.Is(err, errLeafGenerationPackSelectionCopyLimit)) && opts.allowSingleOversize {
+			if len(evalPlan.Candidates) > 0 {
+				sel, err = selectReclaim(evalPlan, opts)
+			}
+			if err != nil && (errors.Is(err, errLeafGenerationPackSelectionThreshold) || errors.Is(err, errLeafGenerationPackSelectionCopyLimit)) {
+				sel, err = selectReclaim(retryPlan, opts)
+			}
+		}
 	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
 		if err != nil {
@@ -98,6 +161,9 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 			}
 			return LeafGenerationPackSelection{}, err
 		}
+		return appendStandaloneConsolidationCandidates(sel, plan, opts), nil
+	}
+	if opts.allowZeroDeadConsolidation && err == nil && plan.ConsolidationCandidates > 0 && len(sel.GenerationIDs) > 0 {
 		return appendStandaloneConsolidationCandidates(sel, plan, opts), nil
 	}
 	return sel, err
@@ -167,6 +233,11 @@ func appendStandaloneConsolidationCandidates(sel LeafGenerationPackSelection, pl
 		}
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && sel.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
 			continue
+		}
+		if !opts.Force && plan.ConsolidationCandidates < compactStorageFullConsolidateSmallGenStandaloneCount {
+			if ok, _ := leafGenerationPackSelectionThresholdsOK(sel.BytesDead+gen.BytesDead, sel.BytesToCopy+gen.BytesToCopy, opts); !ok {
+				continue
+			}
 		}
 		appendLeafGenerationPackSelection(&sel, gen)
 		chosen[gen.GenerationID] = struct{}{}
@@ -895,7 +966,19 @@ func finalizeLeafGenerationPackBoundedSelection(plan LeafGenerationPlan, opts Le
 	return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 }
 
-var errLeafGenerationPackSelectionThreshold = errors.New("leaf generation pack selection threshold")
+var (
+	errLeafGenerationPackSelectionThreshold = errors.New("leaf generation pack selection threshold")
+	errLeafGenerationPackSelectionCopyLimit = errors.New("leaf generation pack selection copy limit")
+)
+
+type leafGenerationPackSelectionCopyLimitErr struct {
+	err error
+}
+
+func (e leafGenerationPackSelectionCopyLimitErr) Error() string { return e.err.Error() }
+func (e leafGenerationPackSelectionCopyLimitErr) Unwrap() error {
+	return errLeafGenerationPackSelectionCopyLimit
+}
 
 type leafGenerationPackSelectionThresholdErr struct {
 	err error
@@ -967,7 +1050,9 @@ func leafGenerationPackSelectionThresholdError(opts LeafGenerationPackSelectOpti
 func finalizeLeafGenerationPackSelection(out LeafGenerationPackSelection, opts LeafGenerationPackSelectOptions, rejectedOversizeActionable bool, rejected leafGenerationPackSelectionThresholdRejections) (LeafGenerationPackSelection, error) {
 	if len(out.GenerationIDs) == 0 {
 		if opts.MaxBytesToCopy > 0 && rejectedOversizeActionable {
-			return out, fmt.Errorf("leaf generation pack selection: no candidate generations fit max-bytes-to-copy=%d", opts.MaxBytesToCopy)
+			return out, leafGenerationPackSelectionCopyLimitErr{
+				err: fmt.Errorf("leaf generation pack selection: no candidate generations fit max-bytes-to-copy=%d", opts.MaxBytesToCopy),
+			}
 		}
 		if err := leafGenerationPackSelectionThresholdError(opts, rejected); err != nil {
 			return out, err
@@ -976,7 +1061,9 @@ func finalizeLeafGenerationPackSelection(out LeafGenerationPackSelection, opts L
 	}
 	if ok, thresholdRejected := leafGenerationPackSelectionThresholdsOK(out.BytesDead, out.BytesToCopy, opts); !ok {
 		if opts.MaxBytesToCopy > 0 && rejectedOversizeActionable {
-			return out, fmt.Errorf("leaf generation pack selection: no candidate generations fit max-bytes-to-copy=%d", opts.MaxBytesToCopy)
+			return out, leafGenerationPackSelectionCopyLimitErr{
+				err: fmt.Errorf("leaf generation pack selection: no candidate generations fit max-bytes-to-copy=%d", opts.MaxBytesToCopy),
+			}
 		}
 		return out, leafGenerationPackSelectionThresholdError(opts, thresholdRejected)
 	}

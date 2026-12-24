@@ -62,10 +62,12 @@ type LeafGenerationPlanOptions struct {
 	// CompactStorageFull so fragmented sealed generations (e.g., sequential
 	// LZ4 segments with 0 dead bytes) are consolidated into the packed ZSTD
 	// output without affecting CompactStorageQuick or direct LeafGenerationPlan.
-	consolidateSmallGenerationMinBytes        int64
-	consolidateSmallGenerationMaxBytes        int64
-	consolidateSmallGenerationMinCount        int
-	consolidateSmallGenerationStandaloneCount int
+	consolidateSmallGenerationMinBytes                   int64
+	consolidateSmallGenerationMaxBytes                   int64
+	consolidateSmallGenerationMinCount                   int
+	consolidateSmallGenerationStandaloneCount            int
+	consolidateSmallGenerationMinExpectedReclaimRatioPPM int
+	consolidateSmallGenerationMinReclaimPerByteCopiedPPM int
 
 	// Internal codec-upgrade knob enabled by CompactStorageFull and quiet
 	// background private-COW leaf-pack so sealed generations containing fast
@@ -531,10 +533,40 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		if standaloneCount < minCount {
 			standaloneCount = minCount
 		}
+		minRatioPPM := opts.MinExpectedReclaimRatioPPM
+		if opts.consolidateSmallGenerationMinExpectedReclaimRatioPPM > minRatioPPM {
+			minRatioPPM = opts.consolidateSmallGenerationMinExpectedReclaimRatioPPM
+		}
+		minPerCopyPPM := opts.MinReclaimPerByteCopiedPPM
+		if opts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM > minPerCopyPPM {
+			minPerCopyPPM = opts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM
+		}
+		isProfitableReclaim := func(g LeafGenerationPlanGeneration) bool {
+			if g.BytesDead <= 0 {
+				return false
+			}
+			if opts.MinExpectedReclaimBytes > 0 && g.BytesDead < opts.MinExpectedReclaimBytes {
+				return false
+			}
+			if minRatioPPM > 0 && ratioPPM(g.BytesDead, g.BytesTotal) < minRatioPPM {
+				return false
+			}
+			if minPerCopyPPM > 0 && ratioPPM(g.BytesDead, g.BytesToCopy) < minPerCopyPPM {
+				return false
+			}
+			return true
+		}
 		var smallIdxs []int
 		for i := range plan.Generations {
 			g := plan.Generations[i]
-			if g.Eligible || g.SkipReason != leafGenerationPlanSkipNoDeadBytes {
+			if g.Eligible {
+				// Keep already-profitable small generations as normal reclaim
+				// candidates (and piggyback triggers) instead of reclassifying
+				// them as consolidation candidates.
+				if g.WholeGenerationGCEligible || g.ConsolidationEligible || isProfitableReclaim(g) {
+					continue
+				}
+			} else if g.SkipReason != leafGenerationPlanSkipNoDeadBytes {
 				continue
 			}
 			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 {
@@ -548,13 +580,34 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 			}
 			smallIdxs = append(smallIdxs, i)
 		}
-		shouldConsolidate := (len(plan.Candidates) > 0 && len(smallIdxs) >= minCount) ||
-			(len(plan.Candidates) == 0 && len(smallIdxs) >= standaloneCount)
+		smallIDSet := make(map[uint64]struct{}, len(smallIdxs))
+		for _, idx := range smallIdxs {
+			smallIDSet[plan.Generations[idx].GenerationID] = struct{}{}
+		}
+		triggerCandidates := 0
+		for _, c := range plan.Candidates {
+			if _, isSmall := smallIDSet[c.GenerationID]; !isSmall {
+				triggerCandidates++
+			}
+		}
+		shouldConsolidate := (triggerCandidates > 0 && len(smallIdxs) >= minCount) ||
+			(triggerCandidates == 0 && len(smallIdxs) >= standaloneCount)
 		if shouldConsolidate {
+			existingByID := make(map[uint64]int, len(plan.Candidates))
+			for ci := range plan.Candidates {
+				existingByID[plan.Candidates[ci].GenerationID] = ci
+			}
 			for _, idx := range smallIdxs {
+				wasEligible := plan.Generations[idx].Eligible
 				plan.Generations[idx].Eligible = true
 				plan.Generations[idx].ConsolidationEligible = true
 				plan.Generations[idx].SkipReason = ""
+				if wasEligible {
+					if ci, ok := existingByID[plan.Generations[idx].GenerationID]; ok {
+						plan.Candidates[ci].ConsolidationEligible = true
+						continue
+					}
+				}
 				plan.Candidates = append(plan.Candidates, plan.Generations[idx])
 			}
 			plan.ConsolidationCandidates = len(smallIdxs)
@@ -1035,7 +1088,13 @@ func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenera
 	if opts.MinCandidateGenerations > 0 && len(plan.Candidates) < opts.MinCandidateGenerations {
 		return leafGenerationPlanAdmissionTooFewGenerations
 	}
-	if plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 && opts.consolidateSmallGenerationMaxBytes > 0 {
+	standaloneConsolidationMin := opts.consolidateSmallGenerationStandaloneCount
+	if standaloneConsolidationMin <= 0 {
+		standaloneConsolidationMin = compactStorageFullConsolidateSmallGenStandaloneCount
+	}
+	if opts.consolidateSmallGenerationMaxBytes > 0 &&
+		((plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0) ||
+			plan.ConsolidationCandidates >= standaloneConsolidationMin) {
 		return leafGenerationPlanAdmissionEligible
 	}
 	if plan.CodecUpgradeCandidates > 0 && opts.repackCodecUpgradeToZSTD {

@@ -448,3 +448,238 @@ func TestSelectLeafGenerationPackCandidates_CodecUpgradeContinuesPastThresholdRe
 		t.Fatalf("selected generation IDs = %v, want [20]", sel.GenerationIDs)
 	}
 }
+
+func TestLeafGenerationPlan_SmallGenWithMinorDeadBytesConsolidates(t *testing.T) {
+	// Four sealed <12 MiB generations each with small non-zero dead bytes
+	// (100 KiB / 8 MiB = 1.25%) must be admitted and consolidated instead of
+	// falling into the dead zone between normal pack and zero-dead consolidation.
+	var cands []LeafGenerationPlanGeneration
+	for i := uint64(1); i <= 4; i++ {
+		cands = append(cands, LeafGenerationPlanGeneration{
+			GenerationID:          i,
+			State:                 leafGenerationStateSealed,
+			BytesTotal:            8 << 20,
+			BytesLive:             (8 << 20) - (100 << 10),
+			BytesDead:             100 << 10,
+			BytesToCopy:           (8 << 20) - (100 << 10),
+			Eligible:              true,
+			ConsolidationEligible: true,
+		})
+	}
+	plan := LeafGenerationPlan{
+		Generations:             cands,
+		Candidates:              cands,
+		ConsolidationCandidates: len(cands),
+		ExpectedReclaimBytes:    4 * (100 << 10),
+		ExpectedReclaimRatioPPM: ratioPPM(4*(100<<10), 4*(8<<20)),
+	}
+	planOpts := LeafGenerationPlanOptions{
+		MinExpectedReclaimBytes:                   256 << 10,
+		MinExpectedReclaimRatioPPM:                250_000,
+		consolidateSmallGenerationMinBytes:        compactStorageFullConsolidateSmallGenMinBytes,
+		consolidateSmallGenerationMaxBytes:        compactStorageFullConsolidateSmallGenMaxBytes,
+		consolidateSmallGenerationMinCount:        compactStorageFullConsolidateSmallGenMinCount,
+		consolidateSmallGenerationStandaloneCount: compactStorageFullConsolidateSmallGenStandaloneCount,
+	}
+	plan.Admission = leafGenerationPlanAdmission(planOpts, plan)
+	if plan.Admission != leafGenerationPlanAdmissionEligible {
+		t.Fatalf("Admission=%q, want %q", plan.Admission, leafGenerationPlanAdmissionEligible)
+	}
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinExpectedReclaimBytes:    256 << 10,
+		MinExpectedReclaimRatioPPM: 250_000,
+		MaxBytesToCopy:             256 << 20,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 4 {
+		t.Fatalf("selected %d generations (%v), want 4", len(sel.GenerationIDs), sel.GenerationIDs)
+	}
+}
+
+func TestLeafGenerationPackSelect_PositiveDeadConsolidationCandidatesMeetAggregateReclaim(t *testing.T) {
+	// One non-small candidate (128 KiB dead) + two small consolidation-tagged
+	// candidates (80 KiB dead each) meet a 256 KiB aggregate reclaim floor
+	// together (288 KiB) even though only 2 consolidation candidates exist
+	// (below standalone minimum 4) and the single large candidate alone is 128 KiB.
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (128 + 80 + 80) << 10,
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   16 << 20,
+				BytesLive:    (16 << 20) - (128 << 10),
+				BytesDead:    128 << 10,
+				BytesToCopy:  (16 << 20) - (128 << 10),
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            8 << 20,
+				BytesLive:             (8 << 20) - (80 << 10),
+				BytesDead:             80 << 10,
+				BytesToCopy:           (8 << 20) - (80 << 10),
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            8 << 20,
+				BytesLive:             (8 << 20) - (80 << 10),
+				BytesDead:             80 << 10,
+				BytesToCopy:           (8 << 20) - (80 << 10),
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinExpectedReclaimBytes:    256 << 10,
+		MaxBytesToCopy:             64 << 20,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 3 {
+		t.Fatalf("selected %v, want all 3 generations meeting aggregate reclaim", sel.GenerationIDs)
+	}
+}
+
+func TestCompactStorageFullPlanOptions_ForwardsReclaimPerCopyToSmallGenClassification(t *testing.T) {
+	// Verify the production CompactStorageFull -> leafGenerationPackFromPlanPlanOptions
+	// conversion forwards default MinReclaimPerByteCopiedPPM (10,000 PPM) into
+	// small-generation classification without applying it to whole-plan admission.
+	fromPlan := compactStorageLeafPackFromPlanOptions(CompactStorageOptions{
+		Mode: CompactStorageFull,
+	}, nil, nil)
+	planOpts := leafGenerationPackFromPlanPlanOptions(fromPlan)
+	if planOpts.MinReclaimPerByteCopiedPPM != 0 {
+		t.Fatalf("whole-plan MinReclaimPerByteCopiedPPM=%d, want 0", planOpts.MinReclaimPerByteCopiedPPM)
+	}
+	if planOpts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM != leafGenerationPackDefaultMinReclaimPerByteCopiedPPM {
+		t.Fatalf("consolidateSmallGenerationMinReclaimPerByteCopiedPPM=%d, want %d",
+			planOpts.consolidateSmallGenerationMinReclaimPerByteCopiedPPM,
+			leafGenerationPackDefaultMinReclaimPerByteCopiedPPM)
+	}
+}
+
+func TestLeafGenerationPackSelect_InBudgetPositiveDeadPreferredOverOversizeAndCopyLimit(t *testing.T) {
+	// One oversized regular generation (300 MiB copy, 4 MiB dead) + two small
+	// consolidation-tagged generations (4 MiB copy, 100 KiB dead each) under
+	// a 10 MiB copy cap and 192 KiB reclaim floor.
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (4 << 20) + (200 << 10),
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   304 << 20,
+				BytesLive:    300 << 20,
+				BytesDead:    4 << 20,
+				BytesToCopy:  300 << 20,
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (4 << 20) + (100 << 10),
+				BytesLive:             4 << 20,
+				BytesDead:             100 << 10,
+				BytesToCopy:           4 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (4 << 20) + (100 << 10),
+				BytesLive:             4 << 20,
+				BytesDead:             100 << 10,
+				BytesToCopy:           4 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	for _, allowOversize := range []bool{false, true} {
+		sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+			MinExpectedReclaimBytes:    192 << 10,
+			MaxBytesToCopy:             10 << 20,
+			allowZeroDeadConsolidation: true,
+			allowSingleOversize:        allowOversize,
+		})
+		if err != nil {
+			t.Fatalf("allowOversize=%t SelectLeafGenerationPackCandidates: %v", allowOversize, err)
+		}
+		if len(sel.GenerationIDs) != 2 || sel.GenerationIDs[0] != 2 || sel.GenerationIDs[1] != 3 {
+			t.Fatalf("allowOversize=%t selected %v, want [2 3] (in-budget positive-dead batch)", allowOversize, sel.GenerationIDs)
+		}
+	}
+}
+
+func TestLeafGenerationPackSelect_BoundedOptimizesWithPositiveDeadConsolidationCandidates(t *testing.T) {
+	// Regular candidate copies 10 MiB to reclaim 256 KiB; two consolidation-tagged
+	// candidates each copy 5 MiB to reclaim 160 KiB (320 KiB total within the
+	// 10 MiB / 2-generation budget). Bounded selection must pick [2 3].
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (256 + 160 + 160) << 10,
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   (10 << 20) + (256 << 10),
+				BytesLive:    10 << 20,
+				BytesDead:    256 << 10,
+				BytesToCopy:  10 << 20,
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (5 << 20) + (160 << 10),
+				BytesLive:             5 << 20,
+				BytesDead:             160 << 10,
+				BytesToCopy:           5 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (5 << 20) + (160 << 10),
+				BytesLive:             5 << 20,
+				BytesDead:             160 << 10,
+				BytesToCopy:           5 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             2,
+		MaxBytesToCopy:             10 << 20,
+		MinExpectedReclaimBytes:    192 << 10,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 2 || sel.GenerationIDs[0] != 2 || sel.GenerationIDs[1] != 3 {
+		t.Fatalf("selected %v, want [2 3] (320 KiB > 256 KiB within budget)", sel.GenerationIDs)
+	}
+}

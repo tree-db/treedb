@@ -968,6 +968,7 @@ func TestVlogCompressionSelector_ProbeSuccessCanSwitchCurrentCandidate(t *testin
 
 func TestVlogCompressionSelector_LargePayloadBalancedPrefersBestObserved(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.dwellBytes = 0
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.12, throughput: 1.05, samples: 8}
@@ -1509,6 +1510,7 @@ func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 
 func TestVlogCompressionSelector_AutoIncludesAndSelectsMinLZ(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.dwellBytes = 0
 	s.exploreBytes = 0
 	s.exploreRemaining = 0
@@ -1722,6 +1724,7 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_LargePayloadAndRetainedStorageFir
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &lane{vlogCompressionSelector: newVlogCompressionSelector(tc.policy, 0, 0)}
+			setFreshSelectorCalibrator(l.vlogCompressionSelector)
 			for i := 0; i < largePayloadBlockCodecMinSamples; i++ {
 				observeLaneVlogBlockRatio(l, valuelog.BlockCodecSnappy, 4096, 1800)
 				observeLaneVlogBlockRatio(l, valuelog.BlockCodecLZ4, 4096, 1600)

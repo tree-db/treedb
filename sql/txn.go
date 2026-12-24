@@ -4777,19 +4777,6 @@ func cloneTxSelectValueOwned(v query.Value) query.Value {
 	}
 }
 
-func addIntClamped(a, b int) int {
-	if a < 0 {
-		a = 0
-	}
-	if b <= 0 {
-		return a
-	}
-	if a > math.MaxInt-b {
-		return math.MaxInt
-	}
-	return a + b
-}
-
 func executeSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -5025,7 +5012,7 @@ func executeSelectInTx(
 	scalars := make([]collections.ProjectedScalar, len(paths))
 	tuple := make([]query.Value, len(paths))
 
-	evalFilter := func(id, doc []byte) (query.RowMeta, bool, error) {
+	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
 		rowDoc := doc
 		rowFmt := docFmt
 		rowMat := mat
@@ -5036,31 +5023,31 @@ func executeSelectInTx(
 				rowMat = nil
 				if len(paths) > 0 {
 					if err := extractJSONFieldsForTx(stagedRaw, paths, txMeta.Options.RowSchema, tuple); err != nil {
-						return query.RowMeta{}, false, err
+						return query.Row{}, nil, false, err
 					}
 				}
 			} else if proj != nil {
 				if _, err := proj.Extract(doc, scalars); err != nil {
-					return query.RowMeta{}, false, err
+					return query.Row{}, nil, false, err
 				}
 				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
-					return query.RowMeta{}, false, err
+					return query.Row{}, nil, false, err
 				}
 			} else if len(paths) > 0 {
 				if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
-					return query.RowMeta{}, false, err
+					return query.Row{}, nil, false, err
 				}
 			}
 		} else if proj != nil {
 			if _, err := proj.Extract(doc, scalars); err != nil {
-				return query.RowMeta{}, false, err
+				return query.Row{}, nil, false, err
 			}
 			if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
-				return query.RowMeta{}, false, err
+				return query.Row{}, nil, false, err
 			}
 		} else if len(paths) > 0 {
 			if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
-				return query.RowMeta{}, false, err
+				return query.Row{}, nil, false, err
 			}
 		}
 		meta := query.RowMeta{
@@ -5072,19 +5059,11 @@ func executeSelectInTx(
 		if compiledFilter != nil {
 			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)
 			if err != nil {
-				return query.RowMeta{}, false, err
+				return query.Row{}, nil, false, err
 			}
 			if !ok {
-				return query.RowMeta{}, false, nil
+				return query.Row{}, nil, false, nil
 			}
-		}
-		return meta, true, nil
-	}
-
-	evalDoc := func(id, doc []byte, retainOrderVals bool) (query.Row, []query.Value, bool, error) {
-		meta, ok, err := evalFilter(id, doc)
-		if err != nil || !ok {
-			return query.Row{}, nil, false, err
 		}
 		vals := make([]query.Value, len(compiledProj))
 		for i, ce := range compiledProj {
@@ -5096,17 +5075,13 @@ func executeSelectInTx(
 		}
 		var orderVals []query.Value
 		if len(compiledOrder) > 0 {
-			if retainOrderVals {
-				orderVals = make([]query.Value, len(compiledOrder))
-			}
+			orderVals = make([]query.Value, len(compiledOrder))
 			for i, ce := range compiledOrder {
 				v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
 				if err != nil {
 					return query.Row{}, nil, false, err
 				}
-				if retainOrderVals {
-					orderVals[i] = cloneTxSelectValueOwned(v)
-				}
+				orderVals[i] = cloneTxSelectValueOwned(v)
 			}
 		}
 		return query.Row{
@@ -5118,7 +5093,6 @@ func executeSelectInTx(
 	type stagedRow struct {
 		row       query.Row
 		orderVals []query.Value
-		memBytes  int64
 		rawStart  int
 		rawEnd    int
 		hasRawDoc bool
@@ -5129,7 +5103,6 @@ func executeSelectInTx(
 		lockedReadArenaMaxBytes = 16 << 20
 	)
 	var memUsed int64
-	var sessionBatchMem int64
 	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
 	var rawDocArena []byte
 	var rawDocArenaCap int64
@@ -5144,7 +5117,7 @@ func executeSelectInTx(
 		}
 	}
 	dropRawDocArenaIfOverBudget := func() {
-		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+sessionBatchMem+rawDocArenaCap > maxMem {
+		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+rawDocArenaCap > maxMem {
 			dropRawDocArena()
 		}
 	}
@@ -5168,7 +5141,7 @@ func executeSelectInTx(
 				nextCap = lockedReadArenaMaxBytes
 			}
 			if maxMem > 0 {
-				avail := maxMem - (memUsed + sessionBatchMem)
+				avail := maxMem - memUsed
 				if avail < int64(needLen) {
 					captureRawForLockCache = false
 					return 0, 0, false
@@ -5215,63 +5188,10 @@ func executeSelectInTx(
 		if err != nil {
 			return nil, nil, err
 		}
-		if !found || (plan.Offset >= 1 && lockMode == collections.RowLockModeNone) {
+		if !found || plan.Offset >= 1 {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
-		if plan.Offset >= 1 {
-			// Locking point lookup consumed by OFFSET: evaluate only the
-			// predicate and acquire/revalidate the lock without projecting or
-			// budgeting discarded output expressions.
-			_, matched, err := evalFilter(pointID, rawDoc)
-			if err != nil {
-				return nil, nil, err
-			}
-			if !matched {
-				return cs, &query.QueryResult{Columns: cs.Columns}, nil
-			}
-			recordPointLockedDoc := false
-			if tx.Isolation() == collections.IsolationReadCommitted {
-				prevMode, hadLock := tx.RowLockInfo(sel.From.Name, pointID)
-				acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !acquired {
-					return cs, &query.QueryResult{Columns: cs.Columns}, nil
-				}
-				if refreshed {
-					if !refreshedExists {
-						tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
-						return cs, &query.QueryResult{Columns: cs.Columns}, nil
-					}
-					arena.Reset()
-					_, stillMatched, err := evalFilter(pointID, refreshedDoc)
-					if err != nil {
-						tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
-						return nil, nil, err
-					}
-					if !stillMatched {
-						tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
-						return cs, &query.QueryResult{Columns: cs.Columns}, nil
-					}
-				} else if lockMode == collections.RowLockModeUpdate {
-					recordPointLockedDoc = true
-				}
-			} else {
-				acquired, err := tx.LockKey(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !acquired {
-					return cs, &query.QueryResult{Columns: cs.Columns}, nil
-				}
-			}
-			if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem) {
-				tx.RecordLockedReadDoc(sel.From.Name, pointID, rawDoc)
-			}
-			return cs, &query.QueryResult{Columns: cs.Columns}, nil
-		}
-		row, _, matched, err := evalDoc(pointID, rawDoc, false)
+		row, _, matched, err := evalDoc(pointID, rawDoc)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -5295,7 +5215,7 @@ func executeSelectInTx(
 						return cs, &query.QueryResult{Columns: cs.Columns}, nil
 					}
 					arena.Reset()
-					refreshedRow, _, stillMatched, err := evalDoc(row.ID, refreshedDoc, false)
+					refreshedRow, _, stillMatched, err := evalDoc(row.ID, refreshedDoc)
 					if err != nil {
 						tx.RestoreRowLock(sel.From.Name, row.ID, prevMode, hadLock)
 						return nil, nil, err
@@ -5325,12 +5245,12 @@ func executeSelectInTx(
 		if maxMem > 0 && rowBytes > maxMem {
 			return nil, nil, query.ErrMemoryLimitExceeded
 		}
-		if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
-			tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
-		}
 		outRows := []query.Row{row}
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 			return nil, nil, err
+		}
+		if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
+			tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
 		}
 		return cs, &query.QueryResult{
 			Columns: cs.Columns,
@@ -5364,7 +5284,15 @@ func executeSelectInTx(
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
 		if lockMode == collections.RowLockModeNone && !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
-			stopAfter = addIntClamped(plan.Offset, plan.Limit)
+			off := plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			if off > math.MaxInt-plan.Limit {
+				stopAfter = math.MaxInt
+			} else {
+				stopAfter = off + plan.Limit
+			}
 		}
 		stagedCap := len(pointIDs)
 		if stopAfter > 0 && stopAfter < stagedCap {
@@ -5393,7 +5321,7 @@ func executeSelectInTx(
 				return nil, nil, query.ErrScanLimitExceeded
 			}
 			arena.Reset()
-			row, orderVals, matched, err := evalDoc(id, rawDoc, true)
+			row, orderVals, matched, err := evalDoc(id, rawDoc)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -5413,7 +5341,7 @@ func executeSelectInTx(
 			}
 			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rawDoc)
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals, memBytes: rowBytes, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				break
@@ -5422,7 +5350,11 @@ func executeSelectInTx(
 	} else {
 		// General scan path via tx.Scan (snapshot + staged RYOW merge).
 		if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
-			stopAfter = addIntClamped(plan.Offset, plan.Limit)
+			off := plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			stopAfter = off + plan.Limit
 		}
 		visit := func(rec collections.DocumentRecord) (bool, error) {
 			scanned++
@@ -5432,7 +5364,7 @@ func executeSelectInTx(
 				}
 			}
 			arena.Reset()
-			row, orderVals, matched, err := evalDoc(rec.ID, rec.Document, true)
+			row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
 			if err != nil {
 				return false, err
 			}
@@ -5447,12 +5379,12 @@ func executeSelectInTx(
 				rowBytes += query.ValueApproxBytes(v)
 			}
 			memUsed += rowBytes
-			if maxMem > 0 && memUsed+sessionBatchMem > maxMem {
+			if maxMem > 0 && memUsed > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
 			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals, memBytes: rowBytes, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				return false, nil
@@ -5463,41 +5395,29 @@ func executeSelectInTx(
 			truncated, err = tx.Scan(sel.From.Name, maxScan, visit)
 		} else {
 			// Catalog reads may reenter tx. Copy borrowed records under Scan,
-			// then evaluate predicates with the mutex released. Track the
-			// temporary copied-record buffer separately and refund it as
-			// records are consumed and when the batch goes out of scope.
+			// then evaluate predicates with the mutex released. Charge the
+			// buffered input and the matched output to the same memory limit.
 			var records []collections.DocumentRecord
-			var batchRecMem int64
 			truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
-				batchRecMem += recBytes
-				if maxMem > 0 && memUsed+batchRecMem > maxMem {
+				memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+				if maxMem > 0 && memUsed > maxMem {
 					return false, query.ErrMemoryLimitExceeded
 				}
 				records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 				return true, nil
 			})
-			sessionBatchMem = batchRecMem
 			if err == nil {
-				for i, rec := range records {
+				for _, rec := range records {
 					var more bool
 					more, err = visit(rec)
-					recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
-					records[i] = collections.DocumentRecord{}
-					sessionBatchMem -= recBytes
-					if sessionBatchMem < 0 {
-						sessionBatchMem = 0
-					}
 					if err != nil || !more {
 						break
 					}
 				}
 			}
-			records = nil
-			sessionBatchMem = 0
 		}
 		if err != nil {
 			return nil, nil, err
@@ -5553,8 +5473,7 @@ func executeSelectInTx(
 			if tx.Isolation() == collections.IsolationReadCommitted {
 				surviving := staged[:0]
 				anyRefreshed := false
-				for i := range staged {
-					sr := staged[i]
+				for _, sr := range staged {
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5565,10 +5484,6 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
-						staged[i].row.Values = nil
-						staged[i].orderVals = nil
-						memUsed -= sr.memBytes
-						sr.memBytes = 0
 						continue
 					}
 					if refreshed || anyRefreshed {
@@ -5587,25 +5502,17 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							staged[i].row.Values = nil
-							staged[i].orderVals = nil
-							memUsed -= sr.memBytes
-							sr.memBytes = 0
 							anyRefreshed = true
 							continue
 						}
 						arena.Reset()
-						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes, true)
+						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
 						if err != nil {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return nil, nil, err
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							staged[i].row.Values = nil
-							staged[i].orderVals = nil
-							memUsed -= sr.memBytes
-							sr.memBytes = 0
 							anyRefreshed = true
 							continue
 						}
@@ -5616,15 +5523,11 @@ func executeSelectInTx(
 						for _, v := range refreshedOrderVals {
 							rowBytes += query.ValueApproxBytes(v)
 						}
-						nextMem := memUsed - sr.memBytes + rowBytes
-						if maxMem > 0 && nextMem > maxMem {
+						memUsed += rowBytes
+						if maxMem > 0 && memUsed > maxMem {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return nil, nil, query.ErrMemoryLimitExceeded
 						}
-						staged[i].row.Values = nil
-						staged[i].orderVals = nil
-						memUsed = nextMem
-						sr.memBytes = rowBytes
 						dropRawDocArenaIfOverBudget()
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
@@ -5681,10 +5584,6 @@ func executeSelectInTx(
 	if start < 0 {
 		start = 0
 	}
-	limitTarget := 0
-	if plan.Limit > 0 {
-		limitTarget = addIntClamped(start, plan.Limit)
-	}
 	var outRows []query.Row
 	if lockMode != collections.RowLockModeNone {
 		if tx.Isolation() == collections.IsolationReadCommitted {
@@ -5696,8 +5595,7 @@ func executeSelectInTx(
 			lockMeta := make(map[string]rowLockPrev, len(staged))
 			anyRefreshed := false
 			lockBatch := func(candidates []stagedRow) error {
-				for idx := range candidates {
-					sr := candidates[idx]
+				for _, sr := range candidates {
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
 					if err != nil {
@@ -5711,10 +5609,6 @@ func executeSelectInTx(
 						dropRawDocArena()
 					}
 					if !acquired {
-						candidates[idx].row.Values = nil
-						candidates[idx].orderVals = nil
-						memUsed -= sr.memBytes
-						sr.memBytes = 0
 						continue
 					}
 					if refreshed || anyRefreshed {
@@ -5735,25 +5629,17 @@ func executeSelectInTx(
 						}
 						if !exists {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							candidates[idx].row.Values = nil
-							candidates[idx].orderVals = nil
-							memUsed -= sr.memBytes
-							sr.memBytes = 0
 							anyRefreshed = true
 							continue
 						}
 						arena.Reset()
-						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes, true)
+						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
 						if err != nil {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return err
 						}
 						if !stillMatched {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							candidates[idx].row.Values = nil
-							candidates[idx].orderVals = nil
-							memUsed -= sr.memBytes
-							sr.memBytes = 0
 							anyRefreshed = true
 							continue
 						}
@@ -5764,15 +5650,11 @@ func executeSelectInTx(
 						for _, v := range refreshedOrderVals {
 							rowBytes += query.ValueApproxBytes(v)
 						}
-						nextMem := memUsed - sr.memBytes + rowBytes
-						if maxMem > 0 && nextMem > maxMem {
+						memUsed += rowBytes
+						if maxMem > 0 && memUsed > maxMem {
 							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
 							return query.ErrMemoryLimitExceeded
 						}
-						candidates[idx].row.Values = nil
-						candidates[idx].orderVals = nil
-						memUsed = nextMem
-						sr.memBytes = rowBytes
 						dropRawDocArenaIfOverBudget()
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
@@ -5785,7 +5667,7 @@ func executeSelectInTx(
 					}
 					lockMeta[string(sr.row.ID)] = rowLockPrev{mode: prevMode, hadLock: hadLock}
 					surviving = append(surviving, sr)
-					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= limitTarget {
+					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
 						break
 					}
 				}
@@ -5800,10 +5682,10 @@ func executeSelectInTx(
 			// were dropped, refill incrementally strictly after the last
 			// candidate ID seen so uncontended LIMIT scans stay bounded while
 			// contended scans still satisfy LIMIT when later rows match.
-			if stopAfter > 0 && stoppedEarly && len(surviving) < limitTarget {
+			if stopAfter > 0 && stoppedEarly && len(surviving) < start+plan.Limit {
 				lastID := append([]byte(nil), staged[len(staged)-1].row.ID...)
-				for len(surviving) < limitTarget {
-					need := limitTarget - len(surviving)
+				for len(surviving) < start+plan.Limit {
+					need := (start + plan.Limit) - len(surviving)
 					var refill []stagedRow
 					refillStoppedEarly := false
 					refillVisit := func(rec collections.DocumentRecord) (bool, error) {
@@ -5817,7 +5699,7 @@ func executeSelectInTx(
 							}
 						}
 						arena.Reset()
-						row, orderVals, matched, err := evalDoc(rec.ID, rec.Document, true)
+						row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
 						if err != nil {
 							return false, err
 						}
@@ -5832,12 +5714,12 @@ func executeSelectInTx(
 							rowBytes += query.ValueApproxBytes(v)
 						}
 						memUsed += rowBytes
-						if maxMem > 0 && memUsed+sessionBatchMem > maxMem {
+						if maxMem > 0 && memUsed > maxMem {
 							return false, query.ErrMemoryLimitExceeded
 						}
 						dropRawDocArenaIfOverBudget()
 						rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
-						refill = append(refill, stagedRow{row: row, orderVals: orderVals, memBytes: rowBytes, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+						refill = append(refill, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 						if len(refill) >= need {
 							refillStoppedEarly = true
 							return false, nil
@@ -5850,7 +5732,6 @@ func executeSelectInTx(
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, refillVisit)
 					} else {
 						var records []collections.DocumentRecord
-						var batchRecMem int64
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 							if err := ctx.Err(); err != nil {
 								return false, err
@@ -5858,32 +5739,22 @@ func executeSelectInTx(
 							if bytes.Compare(rec.ID, lastID) <= 0 {
 								return true, nil
 							}
-							recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
-							batchRecMem += recBytes
-							if maxMem > 0 && memUsed+batchRecMem > maxMem {
+							memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+							if maxMem > 0 && memUsed > maxMem {
 								return false, query.ErrMemoryLimitExceeded
 							}
 							records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 							return true, nil
 						})
-						sessionBatchMem = batchRecMem
 						if refillErr == nil {
-							for i, rec := range records {
+							for _, rec := range records {
 								more, vErr := refillVisit(rec)
-								recBytes := int64(len(rec.ID)+len(rec.Document)) + 128
-								records[i] = collections.DocumentRecord{}
-								sessionBatchMem -= recBytes
-								if sessionBatchMem < 0 {
-									sessionBatchMem = 0
-								}
 								if vErr != nil || !more {
 									refillErr = vErr
 									break
 								}
 							}
 						}
-						records = nil
-						sessionBatchMem = 0
 					}
 					if refillErr != nil {
 						return nil, nil, refillErr
@@ -5911,11 +5782,10 @@ func executeSelectInTx(
 			if start > len(surviving) {
 				start = len(surviving)
 			}
-			end := len(surviving)
-			if plan.Limit > 0 && plan.Limit < end-start {
-				end = start + plan.Limit
+			keptRows := surviving
+			if plan.Limit > 0 && len(keptRows) > start+plan.Limit {
+				keptRows = keptRows[:start+plan.Limit]
 			}
-			keptRows := surviving[:end]
 			outSlice := keptRows[start:]
 			outRows = make([]query.Row, len(outSlice))
 			for i, sr := range outSlice {
@@ -5936,25 +5806,7 @@ func executeSelectInTx(
 				}
 			}
 		} else {
-			maxOut := len(staged)
-			if start >= maxOut {
-				maxOut = 0
-			} else {
-				maxOut -= start
-			}
-			var outCap int
-			if plan.Limit > 0 {
-				if plan.Limit < maxOut {
-					outCap = plan.Limit
-				} else {
-					outCap = maxOut
-				}
-			} else if !lockSkipLocked {
-				outCap = maxOut
-			}
-			if outCap > 0 {
-				outRows = make([]query.Row, 0, outCap)
-			}
+			outRows = make([]query.Row, 0, len(staged))
 			skippedOffset := 0
 			for _, sr := range staged {
 				acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
@@ -5978,13 +5830,12 @@ func executeSelectInTx(
 		if start > len(staged) {
 			start = len(staged)
 		}
-		end := len(staged)
-		if plan.Limit > 0 && plan.Limit < end-start {
-			end = start + plan.Limit
+		staged = staged[start:]
+		if plan.Limit > 0 && len(staged) > plan.Limit {
+			staged = staged[:plan.Limit]
 		}
-		outSlice := staged[start:end]
-		outRows = make([]query.Row, len(outSlice))
-		for i, sr := range outSlice {
+		outRows = make([]query.Row, len(staged))
+		for i, sr := range staged {
 			outRows[i] = sr.row
 		}
 	}

@@ -1510,7 +1510,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
-		if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
+		if _, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
 			if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -1580,7 +1580,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	} else if isPart {
 		return c.execPartitionedInsertReturningInTx(ctx, partMeta, effectiveStmt, selectColCount, params)
 	}
-	meta, err := c.activeTx.Meta(effectiveStmt.Table)
+	meta, err := c.activeTx.MetaView(effectiveStmt.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -1769,7 +1769,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	} else if isPart {
 		return c.execPartitionedUpdateReturningInTx(ctx, partMeta, stmt, params)
 	}
-	meta, err := c.activeTx.Meta(stmt.Table)
+	meta, err := c.activeTx.MetaView(stmt.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -2132,7 +2132,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	} else if isPart {
 		return c.execPartitionedDeleteReturningInTx(ctx, partMeta, stmt, params)
 	}
-	meta, err := c.activeTx.Meta(stmt.Table)
+	meta, err := c.activeTx.MetaView(stmt.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -2313,7 +2313,7 @@ func execInsertInTx(
 	if stmt.OnConflict != nil {
 		return execInsertOnConflictInTx(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
 	}
-	meta, err := tx.Meta(stmt.Table)
+	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
 		return 0, err
 	}
@@ -2600,7 +2600,7 @@ func execUpdateInTx(
 	} else if isPart {
 		return execPartitionedUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, partMeta, stmt, params, qOpts)
 	}
-	meta, err := tx.Meta(stmt.Table)
+	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
 		return 0, err
 	}
@@ -3266,7 +3266,7 @@ func execDeleteInTx(
 	} else if isPart {
 		return execPartitionedDeleteInTx(ctx, conn, mgr, tx, stagedTemplateJSON, partMeta, stmt, params, qOpts)
 	}
-	meta, err := tx.Meta(stmt.Table)
+	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
 		return 0, err
 	}
@@ -4244,7 +4244,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
 	}
-	if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
+	if _, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
 		if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 				return c.execExtendedSelectInTx(ctx, sel, params)
@@ -4324,7 +4324,7 @@ func loadCollectionToMemTableInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	meta, err := tx.Meta(name)
+	meta, err := tx.MetaView(name)
 	if err != nil {
 		return nil, err
 	}
@@ -4709,7 +4709,7 @@ func executeSelectInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	txMeta, err := tx.Meta(sel.From.Name)
+	txMeta, err := tx.MetaView(sel.From.Name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -5012,6 +5012,41 @@ func executeSelectInTx(
 	type stagedRow struct {
 		row       query.Row
 		orderVals []query.Value
+		rawStart  int
+		rawEnd    int
+		hasRawDoc bool
+	}
+
+	const (
+		lockedReadArenaMaxRows  = 8192
+		lockedReadArenaMaxBytes = 16 << 20
+	)
+	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
+	var rawDocArena []byte
+	var rawDocCaptured int
+	appendRawDocForLockCache := func(rawDoc []byte) (int, int, bool) {
+		if !captureRawForLockCache || rawDoc == nil {
+			return 0, 0, false
+		}
+		if rawDocCaptured >= lockedReadArenaMaxRows || len(rawDocArena)+len(rawDoc) > lockedReadArenaMaxBytes {
+			return 0, 0, false
+		}
+		start := len(rawDocArena)
+		rawDocArena = append(rawDocArena, rawDoc...)
+		rawDocCaptured++
+		return start, len(rawDocArena), true
+	}
+	recordStagedLockedReadDoc := func(sr stagedRow) {
+		if !sr.hasRawDoc || lockMode != collections.RowLockModeUpdate {
+			return
+		}
+		var rawSlice []byte
+		if sr.rawEnd > sr.rawStart {
+			rawSlice = rawDocArena[sr.rawStart:sr.rawEnd]
+		} else {
+			rawSlice = []byte{}
+		}
+		tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, rawSlice)
 	}
 
 	// Point-lookup fast path: WHERE _id = ? or WHERE <pk_col> = ? (uses tx.GetInto directly, zero full scan).
@@ -5061,6 +5096,8 @@ func executeSelectInTx(
 						return cs, &query.QueryResult{Columns: cs.Columns}, nil
 					}
 					row = refreshedRow
+				} else if lockMode == collections.RowLockModeUpdate {
+					tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
 				}
 			} else {
 				acquired, err := tx.LockKey(ctx, sel.From.Name, row.ID, lockMode, lockNoWait, lockSkipLocked)
@@ -5171,7 +5208,8 @@ func executeSelectInTx(
 			if maxMem > 0 && memUsed > maxMem {
 				return nil, nil, query.ErrMemoryLimitExceeded
 			}
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rawDoc)
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				break
@@ -5212,7 +5250,8 @@ func executeSelectInTx(
 			if maxMem > 0 && memUsed > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
+			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				return false, nil
@@ -5357,6 +5396,11 @@ func executeSelectInTx(
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
+						if !refreshed && lockMode == collections.RowLockModeUpdate {
+							tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
+						}
+					} else {
+						recordStagedLockedReadDoc(sr)
 					}
 					surviving = append(surviving, sr)
 				}
@@ -5474,6 +5518,11 @@ func executeSelectInTx(
 						sr.row = refreshedRow
 						sr.orderVals = refreshedOrderVals
 						anyRefreshed = true
+						if !refreshed && lockMode == collections.RowLockModeUpdate {
+							tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
+						}
+					} else {
+						recordStagedLockedReadDoc(sr)
 					}
 					lockMeta[string(sr.row.ID)] = rowLockPrev{mode: prevMode, hadLock: hadLock}
 					surviving = append(surviving, sr)
@@ -5527,7 +5576,8 @@ func executeSelectInTx(
 						if maxMem > 0 && memUsed > maxMem {
 							return false, query.ErrMemoryLimitExceeded
 						}
-						refill = append(refill, stagedRow{row: row, orderVals: orderVals})
+						rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
+						refill = append(refill, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 						if len(refill) >= need {
 							refillStoppedEarly = true
 							return false, nil

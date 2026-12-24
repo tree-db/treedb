@@ -6541,25 +6541,56 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 
 		hasActivePhysicalParts := false
 		hasActiveTypedParts := false
+		hasActiveVectorGraphRecords := false
+		hasActiveAggregateMetadataRecords := false
+		hasActiveCompatSecondaryRecords := false
+		hasOtherSecondaryRecords := false
 		for _, rec := range activeRecords {
-			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			switch {
+			case bytes.Equal(rec.key, columnManifestHeaderRecordKeyBytes),
+				bytes.HasPrefix(rec.key, columnManifestSegmentOwnershipRecordPrefixBytes):
 				continue
-			}
-			part, decErr := decodeColumnManifestPartRecord(rec.value)
-			if decErr != nil {
-				return 0, decErr
-			}
-			if part.PartRole == ColumnManifestPartRoleTombstone {
-				continue
-			}
-			if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart {
-				hasActiveTypedParts = true
-			} else {
-				hasActivePhysicalParts = true
+			case bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes):
+				part, decErr := decodeColumnManifestPartRecord(rec.value)
+				if decErr != nil {
+					return 0, decErr
+				}
+				if part.PartRole == ColumnManifestPartRoleTombstone {
+					continue
+				}
+				if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart {
+					hasActiveTypedParts = true
+				} else {
+					hasActivePhysicalParts = true
+				}
+			case bytes.HasPrefix(rec.key, columnManifestVectorGraphRecordPrefixBytes):
+				hasActiveVectorGraphRecords = true
+			case bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes),
+				bytes.HasPrefix(rec.key, columnManifestAggregateRollupRecordPrefixBytes):
+				hasActiveAggregateMetadataRecords = true
+			case bytes.HasPrefix(rec.key, columnManifestDictionaryCodesRecordPrefixBytes),
+				bytes.HasPrefix(rec.key, columnManifestInt64ValuesRecordPrefixBytes):
+				hasActiveCompatSecondaryRecords = true
+			default:
+				hasOtherSecondaryRecords = true
 			}
 		}
-		if hasActivePhysicalParts && !columnStoreHasTypedColumnPartOwners(*baseCfg) {
-			return 0, fmt.Errorf("%w: online ReconcileColumnSidecars on populated collections requires existing typed_column_part sidecars", ErrColumnSidecarSchemaConflict)
+		hasPopulatedAssets := hasActivePhysicalParts || hasActiveTypedParts ||
+			hasActiveVectorGraphRecords || hasActiveAggregateMetadataRecords ||
+			hasActiveCompatSecondaryRecords || hasOtherSecondaryRecords
+		if hasPopulatedAssets {
+			if len(baseMeta.VectorIndexes) > 0 || hasActiveVectorGraphRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with active vector indexes", ErrColumnSidecarSchemaConflict)
+			}
+			if len(baseCfg.AggregateMetadata) > 0 || baseCfg.AutoAggregateMetadata || hasActiveAggregateMetadataRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with active aggregate metadata", ErrColumnSidecarSchemaConflict)
+			}
+			if hasActiveCompatSecondaryRecords || hasOtherSecondaryRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with schema-bound secondary column assets", ErrColumnSidecarSchemaConflict)
+			}
+			if !columnStoreHasTypedColumnPartOwners(*baseCfg) {
+				return 0, fmt.Errorf("%w: online ReconcileColumnSidecars on populated collections requires existing typed_column_part sidecars", ErrColumnSidecarSchemaConflict)
+			}
 		}
 		if hasActiveTypedParts {
 			newCfg.SchemaEvolved = true

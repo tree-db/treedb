@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func evolveSidecarOpenDB(t testing.TB, dir string) *backenddb.DB {
@@ -2538,5 +2541,336 @@ func TestReconcileColumnSidecars_DuplicateJSONKeysParity(t *testing.T) {
 	post := scanDup("after_compaction")
 	if post[1] != pre[1] || post[2] != pre[2] {
 		t.Fatalf("after_compaction mismatch: pre=%+v post=%+v", pre, post)
+	}
+}
+
+func TestReconcileColumnSidecars_RejectPopulatedWithAggregateMetadata(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_with_agg_meta",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+				AggregateMetadata: []ColumnAggregateMetadata{
+					{Name: "kind_counts", Kind: ColumnAggregateCount, GroupColumn: "kind"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_with_agg_meta")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("a2")},
+		[][]byte{
+			[]byte(`{"row_id":1,"kind":"span","op_name":"chat"}`),
+			[]byte(`{"row_id":2,"kind":"event","op_name":"embed"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Verify AggregateMetadataName query succeeds before evolution attempt.
+	aggReq := ColumnPhysicalQueryRequest{
+		Kind:                  ColumnPhysicalQueryGroupCount,
+		GroupColumn:           "kind",
+		AggregateMetadataName: "kind_counts",
+	}
+	if res, err := col.RunColumnPhysicalQuery(aggReq); err != nil || len(res.Groups) != 2 {
+		t.Fatalf("pre-reconcile AggregateMetadata query = (groups=%d, err=%v), want (2, nil)", len(res.Groups), err)
+	}
+
+	// Online evolution must fail closed on a populated collection with AggregateMetadata.
+	if _, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("ReconcileColumnSidecars(populated with AggregateMetadata) err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
+	if got := col.StorageLayoutSummary().ColumnCount; got != 2 {
+		t.Fatalf("ColumnCount=%d want 2 after rejection", got)
+	}
+	// Existing AggregateMetadataName query must remain completely intact.
+	if res, err := col.RunColumnPhysicalQuery(aggReq); err != nil || len(res.Groups) != 2 {
+		t.Fatalf("post-rejection AggregateMetadata query = (groups=%d, err=%v), want (2, nil)", len(res.Groups), err)
+	}
+}
+
+func TestReconcileColumnSidecars_RejectPopulatedWithVectorIndex(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_with_vec_idx",
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:       "emb_idx",
+				Field:      "emb",
+				Metric:     VectorMetricCosine,
+				Dimensions: 4,
+				Strategy:   VectorIndexStrategyColumnGraph,
+			},
+		},
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "emb", Path: "emb", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_with_vec_idx")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("v1"), []byte("v2"), []byte("v3")},
+		[][]byte{
+			[]byte(`{"row_id":1,"emb":[1,0,0,0],"op_name":"chat"}`),
+			[]byte(`{"row_id":2,"emb":[0,1,0,0],"op_name":"embed"}`),
+			[]byte(`{"row_id":3,"emb":[0,0,1,0],"op_name":"tool"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("emb_idx"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	searchOpts := VectorIndexSearchOptions{
+		IndexName: "emb_idx",
+		Query:     []float32{1, 0, 0, 0},
+		TopK:      2,
+	}
+	if res, err := col.SearchVectorIndex(searchOpts); err != nil || len(res.Results) == 0 {
+		t.Fatalf("pre-reconcile SearchVectorIndex = (n=%d, err=%v), want >0", len(res.Results), err)
+	}
+
+	// Online evolution must fail closed on a populated collection with active vector indexes.
+	if _, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("ReconcileColumnSidecars(populated with vector index) err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
+	if got := col.StorageLayoutSummary().ColumnCount; got != 2 {
+		t.Fatalf("ColumnCount=%d want 2 after rejection", got)
+	}
+
+	// Existing vector index search and rebuild must remain completely intact.
+	if res, err := col.SearchVectorIndex(searchOpts); err != nil || len(res.Results) == 0 || string(res.Results[0].ID) != "v1" {
+		t.Fatalf("post-rejection SearchVectorIndex = (%+v, %v), want top=v1", res.Results, err)
+	}
+	if _, err := col.RebuildVectorIndex("emb_idx"); err != nil {
+		t.Fatalf("post-rejection RebuildVectorIndex: %v", err)
+	}
+}
+
+func TestReconcileColumnSidecars_CorruptedSortedRowLocatorFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	currentDB := d
+	t.Cleanup(func() {
+		if currentDB != nil {
+			_ = currentDB.Close()
+		}
+	})
+
+	sidecarCfg := NewProjectedColumnSidecarConfigForFormat(
+		DocumentFormatJSON,
+		evolveSidecarBaseColumns(),
+		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
+		nil,
+	)
+	sidecarCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+	sidecarCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+	sidecarCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_corrupt_locator",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnStore:    sidecarCfg,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_corrupt_locator")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 4 rows in non-monotonic time_us order so the sorted part reorders
+	// physical rows (primary IDs in sorted order: 1, 3, 0, 2).
+	times := []int64{300, 100, 400, 200}
+	ids := make([][]byte, len(times))
+	docs := make([][]byte, len(times))
+	for i, ts := range times {
+		ids[i] = []byte(fmt.Sprintf("s-%d", i))
+		docs[i] = evolveSidecarMarshalDoc(t, DocumentFormatJSON, evolveSidecarDocSpec{
+			rowID:     int64(i),
+			tenantID:  "t1",
+			kind:      "span",
+			timeUS:    ts,
+			opName:    fmt.Sprintf("op_%d", i),
+			hasOpName: true,
+		})
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if added, err := col.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}); err != nil || added != 1 {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v)", added, err)
+	}
+
+	// Verify baseline scan succeeds before tampering.
+	gotBefore := make(map[int64]string, len(times))
+	if _, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "op_name"}, ColumnarBatchScanOptions{
+		Workers:       1,
+		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+	}, func(_ int, batch *ProjectedColumnBatch) error {
+		for r := 0; r < batch.Rows; r++ {
+			op, _, _ := evolveSidecarDecodeStringCell(&batch.Columns[1], r)
+			gotBefore[batch.Columns[0].Int64s[r]] = op
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("baseline scan: %v", err)
+	}
+	for i := 0; i < len(times); i++ {
+		if gotBefore[int64(i)] != fmt.Sprintf("op_%d", i) {
+			t.Fatalf("baseline row %d op_name=%q want op_%d", i, gotBefore[int64(i)], i)
+		}
+	}
+
+	// Locate the typed_column_part ref and swap two row-locator entries in the
+	// .tca segment on disk while keeping a valid bijection (so ONLY full locator
+	// verification against __primary_id catches the swap under SkipChecksums, and
+	// section/full checksum verification catches it under CachedVerify).
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithSidecars(columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	if len(view.TypedColumnPartRefs) != 1 {
+		closeView()
+		t.Fatalf("expected 1 typed part ref, got %d", len(view.TypedColumnPartRefs))
+	}
+	typedRef := view.TypedColumnPartRefs[0].Ref
+	ns, err := columnAssetManagerNamespaceForRoot(view.ColumnAssetRootDir, typedRef.Namespace)
+	if err != nil {
+		closeView()
+		t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+	}
+	segPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(typedRef.FileID))
+	closeView()
+
+	segBytes, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	partBytes := segBytes[typedRef.Offset : typedRef.Offset+typedRef.Length]
+	img, err := typedcolumn.ParseColumnPartImage(partBytes)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+	var locSec typedcolumn.ColumnPartImageSection
+	foundLoc := false
+	for _, sec := range img.Sections {
+		if sec.Kind == typedcolumn.ColumnPartImageSectionRowLocators {
+			locSec = sec
+			foundLoc = true
+			break
+		}
+	}
+	if !foundLoc {
+		t.Fatalf("row locators section not found in typed part image")
+	}
+	locPayload := partBytes[locSec.Offset : locSec.Offset+locSec.Length]
+	switch locSec.Encoding {
+	case typedcolumn.EncodingRowLocatorCompact:
+		// Compact row locator: 24-byte header + 8-byte primaryID per partRow.
+		// Swap row 0 and row 1 primaryIDs (valid bijection, mismatches __primary_id).
+		var tmp [8]byte
+		copy(tmp[:], locPayload[24:32])
+		copy(locPayload[24:32], locPayload[32:40])
+		copy(locPayload[32:40], tmp[:])
+	case typedcolumn.EncodingRowLocatorRuns:
+		// Runs row locator: 32-byte header + 24-byte entries (start 8, count 8, basePrimaryID 8).
+		// Non-monotonic time_us produces 1-row runs; swap basePrimaryID of run 0 and run 1.
+		var tmp [8]byte
+		copy(tmp[:], locPayload[32+16:32+24])
+		copy(locPayload[32+16:32+24], locPayload[32+24+16:32+24+24])
+		copy(locPayload[32+24+16:32+24+24], tmp[:])
+	case 0:
+		// Raw row locator: 4-byte count + 32-byte entries (primaryID 8, partID 8, partRow 8, granule 4, rowInGranule 4).
+		var tmp [8]byte
+		copy(tmp[:], locPayload[4+16:4+24])
+		copy(locPayload[4+16:4+24], locPayload[4+32+16:4+32+24])
+		copy(locPayload[4+32+16:4+32+24], tmp[:])
+	default:
+		t.Fatalf("unexpected row locator encoding %s", locSec.Encoding)
+	}
+	// Replace segment file via rename so file identity (inode) changes cleanly
+	// and cached-verify / mmap / header caches reload the tampered segment.
+	tamperPath := segPath + ".tamper"
+	if err := os.WriteFile(tamperPath, segBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", tamperPath, err)
+	}
+	if err := os.Rename(tamperPath, segPath); err != nil {
+		t.Fatalf("Rename(%s -> %s): %v", tamperPath, segPath, err)
+	}
+	globalColumnAssetMmapPool.InvalidateSegment(segPath)
+	globalColumnPartHeaderCache.clear()
+	if bc := globalColumnBlockCache.Load(); bc != nil {
+		bc.InvalidateRoot(dir)
+	}
+
+	// 1. CachedVerify (lazy section-scoped path) MUST fail checksum verification on the tampered locator section.
+	if _, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "op_name"}, ColumnarBatchScanOptions{
+		Workers:       1,
+		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil }); err == nil {
+		t.Fatalf("expected CachedVerify scan to fail closed on tampered sorted row-locator section, got nil error")
+	}
+
+	// 2. SkipChecksums (bypassing CRC32) MUST STILL fail ValidateRowLocators against __primary_id
+	// rather than silently misjoining op_name to the wrong row.
+	if _, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "op_name"}, ColumnarBatchScanOptions{
+		Workers:       1,
+		ReadIntegrity: ColumnAssetReadIntegritySkipChecksums,
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil }); err == nil {
+		t.Fatalf("expected SkipChecksums scan to fail closed on swapped sorted row locators, got nil error")
 	}
 }

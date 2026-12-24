@@ -1897,6 +1897,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						&parsed,
 						part,
 						hasSortKey,
+						usedLazy,
+						pview,
 						rowCount,
 						ws,
 						preNames,
@@ -2077,6 +2079,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						&parsed,
 						part,
 						hasSortKey,
+						usedLazy,
+						pview,
 						rowCount,
 						ws,
 						payloadNames,
@@ -2226,6 +2230,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					&parsed,
 					part,
 					hasSortKey,
+					usedLazy,
+					pview,
 					rowCount,
 					ws,
 					resolvedNames,
@@ -3822,6 +3828,8 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 	parsed *typedColumnAdapterProjectedPart,
 	part *typedColumnAdapterPart,
 	hasSortKey bool,
+	usedLazy bool,
+	pview columnPhysicalAssetProjectedView,
 	rowCount int,
 	ws *projectedWorkerState,
 	names []string,
@@ -3912,18 +3920,21 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 		if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
 			return 0, fmt.Errorf("%w: physical ref kind=%q unsupported for pre-evolution doc fallback", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind)
 		}
-		locatorPart := part.Part
-		if hasSortKey {
-			if _, ok := locatorPart.LocatePrimaryID(0); !ok && rowCount > 0 {
-				var locErr error
-				locatorPart, locErr = typedcolumn.ColumnPartFromImageWithOptions(parsed.image, typedcolumn.ColumnPartImageReadOptions{
-					IncludeRowLocators:       true,
-					ValidateRowLocators:      false,
-					IncludeAggregateMetadata: false,
-				})
-				if locErr != nil {
-					return 0, fmt.Errorf("collections: columnar scan pre-evolution row locators generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, locErr)
+		var locatorPart *typedcolumn.ColumnPart
+		if hasSortKey && rowCount > 0 {
+			if usedLazy && pview.sectionScoped {
+				if err := ws.rc.verifyReadChecksum(pview.raw, task.typedRef.Ref, pview.reader); err != nil {
+					return 0, fmt.Errorf("collections: columnar scan pre-evolution row locators verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
 				}
+			}
+			var locErr error
+			locatorPart, locErr = typedcolumn.ColumnPartFromImageWithOptions(parsed.image, typedcolumn.ColumnPartImageReadOptions{
+				IncludeRowLocators:       true,
+				ValidateRowLocators:      true,
+				IncludeAggregateMetadata: false,
+			})
+			if locErr != nil {
+				return 0, fmt.Errorf("collections: columnar scan pre-evolution row locators generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, locErr)
 			}
 		}
 		physRC, err := newColumnPhysicalAssetReadCacheForView(view, ws.rc.readIntegrity)
@@ -3955,6 +3966,13 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 				physProj.outputByColumn[i] = -1
 			}
 		}
+		var (
+			seenDst   []bool
+			seenCount int
+		)
+		if hasSortKey && rowCount > 0 {
+			seenDst = make([]bool, rowCount)
+		}
 		_, err = scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &physCfg, physProj, task.physical.Reason, func(row columnPhysicalScanRowView) error {
 			if row.RowIndex < 0 || row.RowIndex >= rowCount {
 				return fmt.Errorf("collections: columnar scan pre-evolution doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
@@ -3966,6 +3984,11 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 					return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
 				}
 				dstIdx = loc.PartRow
+				if seenDst[dstIdx] {
+					return fmt.Errorf("collections: columnar scan duplicate sorted row locator destination=%d for row_index=%d", dstIdx, row.RowIndex)
+				}
+				seenDst[dstIdx] = true
+				seenCount++
 			}
 			if len(row.ID) > 0 {
 				start := len(ws.docIDArena)
@@ -3977,6 +4000,9 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 		_ = physRC.close()
 		if err != nil {
 			return 0, fmt.Errorf("collections: columnar scan pre-evolution doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
+		}
+		if hasSortKey && rowCount > 0 && seenCount != rowCount {
+			return 0, fmt.Errorf("collections: columnar scan sorted row locator coverage=%d want %d", seenCount, rowCount)
 		}
 		*docIDsLoaded = true
 		docIDs = ws.docIDs

@@ -1250,6 +1250,20 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		cleanupNewPager()
 		return errors.New("vacuum: missing base snapshot state")
 	}
+	// Preload any persisted leaf-generation ledger against the old index and
+	// manifest before cutover replaces the index, so a post-reopen vacuum that
+	// runs before the first maintenance plan still advances the sidecar instead
+	// of leaving it bound to the superseded index incarnation.
+	if db.indexOuterLeavesInValueLog {
+		if l := db.leafGenerationLedger(); l != nil {
+			db.mu.RLock()
+			manifest := db.leafGenerationManifest
+			db.mu.RUnlock()
+			if ledgerBasis, ok := captureLeafGenerationLedgerBasis(baseSnap, manifest); ok {
+				l.ensureLoaded(db, ledgerBasis)
+			}
+		}
+	}
 	reserveStarted := time.Now()
 	systemTreePages, err := vacuumCountPagerTreePages(basePager, baseState.SystemRootPageID)
 	if err != nil {

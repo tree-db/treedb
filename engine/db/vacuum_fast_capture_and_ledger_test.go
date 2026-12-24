@@ -1183,42 +1183,27 @@ func TestLeafGenerationLedger_EnsureLoadedRestoresIndexIDForPostReopenVacuum(t *
 	}
 	defer closeNoErr(t, reopened)
 
-	// Load the persisted leaf generation ledger before any new commit occurs.
-	snap := reopened.AcquireSnapshot()
-	if snap == nil {
-		t.Fatal("AcquireSnapshot returned nil")
-	}
-	basis, ok := captureLeafGenerationLedgerBasis(snap, reopened.leafGenerationManifest)
-	_ = snap.Close()
-	if !ok {
-		t.Fatal("captureLeafGenerationLedgerBasis returned false")
+	// Run vacuum immediately after reopen (before any post-reopen commit or
+	// explicit ledger load) and verify vacuum preloads the persisted
+	// leaf_gen_ledger.meta with the current indexID and advances it cleanly.
+	if _, err := reopened.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
 	}
 	ledger := reopened.leafGenerationLedger()
 	if ledger == nil {
 		t.Fatal("expected leafGenerationLedger on reopened DB")
 	}
-	ledger.ensureLoaded(reopened, basis)
-	ledger.mu.RLock()
-	loadedValid := ledger.valid
-	loadedIndexID := ledger.basis.incarnation.indexID
-	ledger.mu.RUnlock()
-	if !loadedValid {
-		t.Fatal("expected persisted leafGenerationLedger valid after reopen")
+	snap := reopened.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
 	}
-	if loadedIndexID == 0 || loadedIndexID != basis.incarnation.indexID {
-		t.Fatalf("loaded basis.incarnation.indexID=%d want %d", loadedIndexID, basis.incarnation.indexID)
+	postBasis, ok := captureLeafGenerationLedgerBasis(snap, reopened.leafGenerationManifest)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis returned false")
 	}
-
-	// Run vacuum immediately after reopen (before any post-reopen commit) and
-	// verify the loaded ledger survives incarnation advance.
-	if _, err := reopened.VacuumIndexOnlineWithStats(context.Background()); err != nil {
-		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
-	}
-	ledger.mu.RLock()
-	postValid := ledger.valid
-	ledger.mu.RUnlock()
-	if !postValid {
-		t.Fatal("expected persisted leafGenerationLedger to survive post-reopen vacuum without invalidation")
+	if !ledger.isValidFor(postBasis) {
+		t.Fatalf("expected persisted leafGenerationLedger preloaded and valid for post-vacuum basis %+v", postBasis)
 	}
 }
 

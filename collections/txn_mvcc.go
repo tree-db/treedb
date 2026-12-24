@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/bits"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -167,13 +168,17 @@ type txnRowLockEntry struct {
 	waitCh    chan struct{}                // lazily allocated under shard mu only when a waiter blocks
 }
 
-const txnRowLockShards = 64
+const (
+	txnRowLockShards                      = 64
+	txnRowLockShardIdleResetPeakThreshold = 1024
+)
 
 type txnRowLockShard struct {
-	mu      sync.Mutex
-	retired bool
-	locks   map[txnKeyID]*txnRowLockEntry
-	_       [64]byte // cache-line padding to prevent false sharing across shards
+	mu          sync.Mutex
+	retired     bool
+	locks       map[txnKeyID]*txnRowLockEntry
+	peakEntries int
+	_           [64]byte // cache-line padding to prevent false sharing across shards
 }
 
 type txnRowLockWaiter struct {
@@ -192,13 +197,14 @@ const (
 )
 
 type txnKeyVerShard struct {
-	mu          sync.Mutex
-	keyVer      map[txnKeyID]uint64
-	inFlight    map[txnKeyID]*txnInFlightSlot
-	pruneAt     int
-	peakEntries int
-	evictedSeq  uint64
-	_           [64]byte // cache-line padding to prevent false sharing across shards
+	mu           sync.Mutex
+	keyVer       map[txnKeyID]uint64
+	inFlight     map[txnKeyID]*txnInFlightSlot
+	pruneAt      int
+	peakEntries  int
+	inFlightPeak int
+	evictedSeq   uint64
+	_            [64]byte // cache-line padding to prevent false sharing across shards
 }
 
 type txnCommitShardTable struct {
@@ -327,6 +333,10 @@ func (cs *txnCommitShardTable) reset() {
 		}
 		if cleared > 0 {
 			cs.totalKeyVer.Add(-int64(cleared))
+		}
+		if len(s.inFlight) == 0 && s.inFlightPeak > txnKeyVerShardMaxEntries {
+			s.inFlight = nil
+			s.inFlightPeak = 0
 		}
 		s.peakEntries = 0
 		s.evictedSeq = 0
@@ -509,6 +519,9 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 		entry.owner = tx
 		entry.ownerMode = mode
 		s.locks[key] = entry
+		if n := len(s.locks); n > s.peakEntries {
+			s.peakEntries = n
+		}
 		s.mu.Unlock()
 		return true, nil, false, false
 	}
@@ -764,6 +777,18 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 	}
 }
 
+func (t *txnRowLockTable) resetIdleOversized() {
+	for i := range t.shards {
+		s := &t.shards[i]
+		s.mu.Lock()
+		if len(s.locks) == 0 && s.peakEntries > txnRowLockShardIdleResetPeakThreshold {
+			s.locks = nil
+			s.peakEntries = 0
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (t *txnRowLockTable) wakeAllAndClear() {
 	for i := range t.shards {
 		s := &t.shards[i]
@@ -779,6 +804,8 @@ func (t *txnRowLockTable) wakeAllAndClear() {
 			}
 			delete(s.locks, k)
 		}
+		s.locks = nil
+		s.peakEntries = 0
 		s.mu.Unlock()
 	}
 	t.waitMu.Lock()
@@ -4209,6 +4236,7 @@ func (m *CollectionManager) resetTxnVersionTrackingLocked() {
 	if v, ok := txnManagerRowLocks.Load(m); ok {
 		tbl := v.(*txnRowLockTable)
 		tbl.commit.reset()
+		tbl.resetIdleOversized()
 		if m.isClosing() {
 			txnManagerRowLocks.CompareAndDelete(m, tbl)
 		}
@@ -4264,6 +4292,9 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 			if s.keyVer != nil {
 				if _, exists := s.keyVer[k]; exists {
+					// Go maps preserve the existing stored key string on value
+					// update; because every new key is cloned below on !exists,
+					// updating in place never pins an InsertBatch idSlab.
 					s.keyVer[k] = newSeq
 					continue
 				}
@@ -4301,7 +4332,10 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			if s.keyVer == nil {
 				s.keyVer = make(map[txnKeyID]uint64, 16)
 			}
-			s.keyVer[k] = newSeq
+			// Clone docID on new key insert so a surviving keyVer entry cannot
+			// retain an entire InsertBatch idSlab after tx closes.
+			ownedKey := txnKeyID{collection: k.collection, docID: strings.Clone(k.docID)}
+			s.keyVer[ownedKey] = newSeq
 			if n := len(s.keyVer); n > s.peakEntries {
 				s.peakEntries = n
 			}
@@ -4689,6 +4723,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
 					}
 					s.inFlight[k] = inFlightSlot
+					if n := len(s.inFlight); n > s.inFlightPeak {
+						s.inFlightPeak = n
+					}
 					reservedKeys = append(reservedKeys, k)
 				}
 			}

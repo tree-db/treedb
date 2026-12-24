@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -1645,6 +1646,185 @@ func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
 		t.Fatalf("expected nil rowLockTable/commitState after Commit, got (%v, %v)", tx2.rowLockTable, tx2.commitState)
 	}
 	tx2.mu.Unlock()
+}
+
+func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "slab_pin")
+
+	// Keep an observer open so committed keys are retained in s.keyVer.
+	observer, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin observer: %v", err)
+	}
+	defer func() { _ = observer.Abort() }()
+
+	writer, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	const nRows = 1024
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	for i := 0; i < nRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("slab-row-%06d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"i":%d}`, i))
+	}
+	if err := writer.InsertBatch("slab_pin", ids, docs); err != nil {
+		_ = writer.Abort()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Capture the contiguous [slabStart, slabEnd) address span of InsertBatch's idSlab.
+	var slabStart, slabEnd uintptr
+	writer.mu.Lock()
+	st := writer.collections["slab_pin"]
+	for _, w := range st.writes {
+		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
+		end := ptr + uintptr(len(w.docID))
+		if slabStart == 0 || ptr < slabStart {
+			slabStart = ptr
+		}
+		if end > slabEnd {
+			slabEnd = end
+		}
+	}
+	writer.mu.Unlock()
+	if slabStart == 0 || slabEnd <= slabStart {
+		_ = writer.Abort()
+		t.Fatalf("failed to capture idSlab range: [%#x, %#x)", slabStart, slabEnd)
+	}
+
+	if err := writer.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	cs := getTxnCommitState(mgr)
+	seen := 0
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		for k := range s.keyVer {
+			if k.collection != "slab_pin" {
+				continue
+			}
+			seen++
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(k.docID)))
+			if ptr >= slabStart && ptr < slabEnd {
+				s.mu.Unlock()
+				t.Fatalf("retained keyVer docID %q points inside InsertBatch idSlab [%#x, %#x): ptr=%#x", k.docID, slabStart, slabEnd, ptr)
+			}
+		}
+		s.mu.Unlock()
+	}
+	if seen != nRows {
+		t.Fatalf("retained keyVer count for slab_pin = %d, want %d", seen, nRows)
+	}
+}
+
+func TestTxnRowLockShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "rl_reset")
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+
+	// Acquire >1024 row locks that hash to shard 0, plus 1 lock that hashes to shard 1.
+	const targetHot = txnRowLockShardIdleResetPeakThreshold + 16
+	hotCount := 0
+	smallDone := false
+	for i := 0; hotCount < targetHot || !smallDone; i++ {
+		id := []byte(fmt.Sprintf("rl-%d", i))
+		shard := txnRowLockShardIndex(txnKeyID{collection: "rl_reset", docID: string(id)})
+		if shard == 0 && hotCount < targetHot {
+			if acq, err := tx.LockKey(ctx, "rl_reset", id, RowLockModeUpdate, false, false); err != nil || !acq {
+				_ = tx.Abort()
+				t.Fatalf("LockKey shard0 #%d: acq=%v err=%v", hotCount, acq, err)
+			}
+			hotCount++
+		} else if shard == 1 && !smallDone {
+			if acq, err := tx.LockKey(ctx, "rl_reset", id, RowLockModeUpdate, false, false); err != nil || !acq {
+				_ = tx.Abort()
+				t.Fatalf("LockKey shard1: acq=%v err=%v", acq, err)
+			}
+			smallDone = true
+		}
+	}
+
+	tbl := getRowLockTable(mgr)
+	tbl.shards[0].mu.Lock()
+	peak0Before := tbl.shards[0].peakEntries
+	tbl.shards[0].mu.Unlock()
+	if peak0Before != targetHot {
+		_ = tx.Abort()
+		t.Fatalf("shard 0 peakEntries before close = %d, want %d", peak0Before, targetHot)
+	}
+
+	// Closing the sole active transaction triggers resetTxnVersionTrackingLocked -> resetIdleOversized.
+	if err := tx.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+
+	tbl.shards[0].mu.Lock()
+	locks0Nil := tbl.shards[0].locks == nil
+	peak0After := tbl.shards[0].peakEntries
+	tbl.shards[0].mu.Unlock()
+	if !locks0Nil || peak0After != 0 {
+		t.Fatalf("oversized shard 0 not released on idle reset: locksNil=%v peak=%d", locks0Nil, peak0After)
+	}
+
+	tbl.shards[1].mu.Lock()
+	locks1NonNil := tbl.shards[1].locks != nil
+	tbl.shards[1].mu.Unlock()
+	if !locks1NonNil {
+		t.Fatalf("small shard 1 map unexpectedly discarded on idle reset")
+	}
+}
+
+func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
+	cs := &txnCommitShardTable{}
+	slot := &txnInFlightSlot{}
+
+	// Populate shard 0 above 1024 peak and drain to empty.
+	s0 := &cs.shards[0]
+	s0.mu.Lock()
+	s0.inFlight = make(map[txnKeyID]*txnInFlightSlot, txnKeyVerShardMaxEntries+16)
+	for i := 0; i < txnKeyVerShardMaxEntries+16; i++ {
+		k := txnKeyID{collection: "if_reset", docID: fmt.Sprintf("k-%d", i)}
+		s0.inFlight[k] = slot
+		if n := len(s0.inFlight); n > s0.inFlightPeak {
+			s0.inFlightPeak = n
+		}
+	}
+	clear(s0.inFlight)
+	s0.mu.Unlock()
+
+	// Populate shard 1 with small peak (1) and drain to empty.
+	s1 := &cs.shards[1]
+	s1.mu.Lock()
+	s1.inFlight = map[txnKeyID]*txnInFlightSlot{{collection: "if_reset", docID: "small"}: slot}
+	s1.inFlightPeak = 1
+	clear(s1.inFlight)
+	s1.mu.Unlock()
+
+	cs.reset()
+
+	s0.mu.Lock()
+	inFlight0Nil := s0.inFlight == nil
+	peak0 := s0.inFlightPeak
+	s0.mu.Unlock()
+	if !inFlight0Nil || peak0 != 0 {
+		t.Fatalf("oversized inFlight shard 0 not released on idle reset: nil=%v peak=%d", inFlight0Nil, peak0)
+	}
+
+	s1.mu.Lock()
+	inFlight1NonNil := s1.inFlight != nil
+	s1.mu.Unlock()
+	if !inFlight1NonNil {
+		t.Fatalf("small inFlight shard 1 map unexpectedly discarded on idle reset")
+	}
 }
 
 func BenchmarkTxnRowLockUncontended(b *testing.B) {

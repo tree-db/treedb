@@ -383,10 +383,15 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	domain, stagedWarm, err := stageNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
 	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
 	}
+	defer func() {
+		if stagedWarm != nil {
+			stagedWarm.cancel()
+		}
+	}()
 	if err != nil {
 		if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
 			err = &nativeInsertProjectedRefusal{
@@ -435,11 +440,713 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 			return next, nil, err
 		}
 	}
+	// Commit point: every structural/map admission has succeeded. Infallibly
+	// publish the staged warm root so no prior failure could leak live history.
+	if stagedWarm != nil {
+		stagedWarm.publish()
+		stagedWarm = nil
+	}
 	return next, replacement, nil
 }
 
 func nativeKnownBrandNewDomain(name string) bool {
 	return name == "primary" || nativeIndexDomain(name)
+}
+
+const (
+	nativeMultiPrimaryFastMin      = 2
+	nativeMultiPrimaryFastMax      = 4
+	nativeMultiPrimarySetSingleMax = 16
+	// At most 2 domain maps per collection (8) + 3 engine maps * 4 steps (12).
+	nativeMultiPrimaryMaxMapSlices = nativeMultiPrimaryFastMax*2 + nativeMultiPrimaryFastMax*3
+)
+
+type nativeResizableExternalAllocator interface {
+	AcquireExternal(bytes uint64) (*memtable.COWExternalLease, error)
+}
+
+type nativeMultiPrimaryLeaseSlice struct {
+	parent *nativeMultiPrimaryBatchLease
+	charge uint64
+}
+
+func (s *nativeMultiPrimaryLeaseSlice) Close() {
+	if s == nil {
+		return
+	}
+	parent := s.parent
+	if parent == nil {
+		return
+	}
+	parent.releaseSlice(s)
+}
+
+// nativeMultiPrimaryBatchLease acquires one lock-free COWExternalLease for a
+// 2..4 primary-only collection update while giving every distinct lifetime
+// owner (engine version, each collection, each domain, and each OwnedMap) its
+// own independently refundable receipt. Unused map reserve and temporary
+// intermediate map copies are shrunk immediately before preparation returns;
+// each retired owner shrinks the lease immediately on Close, and the final
+// Close releases the underlying COWExternalLease. Like nativeEngineRefund and
+// nativeOwnedRefundWithLease, it holds zero backpointers to any engine
+// version, preparation, collection, domain, or map.
+type nativeMultiPrimaryBatchLease struct {
+	mu              sync.Mutex
+	refs            int64
+	liveBytes       uint64
+	admittedBytes   uint64
+	structRemaining uint64
+	mapRemaining    uint64
+	preparing       bool
+	lease           *memtable.COWExternalLease
+	engineRefund    nativeEngineRefund
+	engineSlice     nativeMultiPrimaryLeaseSlice
+	domainRefunds   [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	domainSlices    [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	colRefunds      [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	colSlices       [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	mapSlices       [nativeMultiPrimaryMaxMapSlices]nativeMultiPrimaryLeaseSlice
+	mapSliceCount   int
+}
+
+func (b *nativeMultiPrimaryBatchLease) assignStructSlice(s *nativeMultiPrimaryLeaseSlice, charge uint64) {
+	b.structRemaining -= charge
+	b.refs++
+	s.parent = b
+	s.charge = charge
+}
+
+func (b *nativeMultiPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*nativeMultiPrimaryLeaseSlice, bool) {
+	if charge > b.mapRemaining || b.mapSliceCount >= len(b.mapSlices) {
+		return nil, false
+	}
+	b.mapRemaining -= charge
+	b.refs++
+	s := &b.mapSlices[b.mapSliceCount]
+	b.mapSliceCount++
+	s.parent = b
+	s.charge = charge
+	return s, true
+}
+
+func (b *nativeMultiPrimaryBatchLease) flushShrink() {
+	b.mu.Lock()
+	if b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
+	}
+	b.mu.Unlock()
+}
+
+func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
+	b.mu.Lock()
+	if !b.preparing {
+		b.mu.Unlock()
+		return
+	}
+	unused := b.structRemaining + b.mapRemaining
+	b.structRemaining, b.mapRemaining = 0, 0
+	b.preparing = false
+	b.liveBytes -= unused
+	b.refs--
+	if b.refs < 0 {
+		b.mu.Unlock()
+		panic("collections: native multi-primary batch lease released twice")
+	}
+	if b.refs == 0 {
+		lease := b.lease
+		b.lease = nil
+		b.mu.Unlock()
+		if lease != nil {
+			lease.Close()
+		}
+		return
+	}
+	if b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
+	}
+	b.mu.Unlock()
+}
+
+func (b *nativeMultiPrimaryBatchLease) releaseSlice(s *nativeMultiPrimaryLeaseSlice) {
+	b.mu.Lock()
+	if s.charge == ^uint64(0) {
+		b.mu.Unlock()
+		return
+	}
+	charge := s.charge
+	s.charge = ^uint64(0)
+	b.refs--
+	if b.refs < 0 {
+		b.mu.Unlock()
+		panic("collections: native multi-primary batch lease released twice")
+	}
+	b.liveBytes -= charge
+	if b.refs == 0 {
+		lease := b.lease
+		b.lease = nil
+		b.mu.Unlock()
+		if lease != nil {
+			lease.Close()
+		}
+		return
+	}
+	if !b.preparing && b.lease != nil && b.liveBytes < b.admittedBytes {
+		_ = b.lease.Resize(b.liveBytes)
+		b.admittedBytes = b.liveBytes
+	}
+	b.mu.Unlock()
+}
+
+type nativeMultiPrimaryVersionHolder struct {
+	fused        nativeEngineVersionWithPrep
+	ownedDomains [nativeMultiPrimaryFastMax]*nativeDomainState
+	ownedCols    [nativeMultiPrimaryFastMax]*nativeCollectionState
+}
+
+func nativeOwnedMapSingleLeafChargeBound(newLen int) uint64 {
+	const baseBound = 768
+	if newLen <= 4 {
+		return memtable.COWAllocationCharge(baseBound)
+	}
+	return memtable.COWAllocationCharge(baseBound + uint64(newLen)*24)
+}
+
+func setSmallOwnedMap[K interface{ ~string | ~uint64 }, V any](
+	base *cowbtree.OwnedMap[K, V],
+	keys []K,
+	vals []V,
+	lifetime cowbtree.OwnedValueLifetime[V],
+	admit cowbtree.OwnedMapAdmit,
+) (*cowbtree.OwnedMap[K, V], error) {
+	if base != nil && base.Len() <= nativeMultiPrimarySetSingleMax {
+		cur := base
+		for i := range keys {
+			nextMap, err := cur.SetSingle(keys[i], vals[i], lifetime, admit)
+			if cur != base {
+				if cur.Release() {
+					done, ferr := cur.Finish()
+					done.Complete()
+					if err == nil && ferr != nil {
+						err = ferr
+					}
+				}
+			}
+			if err != nil {
+				if nextMap != nil && nextMap.Release() {
+					done, _ := nextMap.Finish()
+					done.Complete()
+				}
+				return nil, err
+			}
+			cur = nextMap
+		}
+		return cur, nil
+	}
+	b, err := cowbtree.NewOwnedMapBuilder(base, len(keys), lifetime, admit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		if err := b.Set(keys[i], vals[i]); err != nil {
+			b.Cancel().Complete()
+			return nil, err
+		}
+	}
+	return b.Seal(), nil
+}
+
+type preparedNativeDomainInput struct {
+	name           string
+	policy         backenddb.OrderedRootStoragePolicy
+	rows           []memtable.COWMutation
+	prebuilt       *memtable.COWPrebuiltBulk
+	old            *nativeDomainState
+	root           uint64
+	catalogRoot    uint64
+	interpretation uint64
+	replace        bool
+}
+
+func prepareNativeDomainsParallel(
+	inputs []preparedNativeDomainInput,
+	allocator nativeDomainAllocator,
+	reportProjection, knownBrandNewKeys bool,
+) ([]*nativeDomainState, []*stagedNativeWarmRoot, []error) {
+	domainCount := len(inputs)
+	preparedDomains := make([]*nativeDomainState, domainCount)
+	preparedStaged := make([]*stagedNativeWarmRoot, domainCount)
+	preparedErrs := make([]error, domainCount)
+	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
+	workers := min(domainCount, max(1, runtime.GOMAXPROCS(0)))
+	var nextIdx atomic.Int64
+	runWorker := func() {
+		for {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= domainCount {
+				return
+			}
+			in := &inputs[idx]
+			knownBrandNew := knownBrandNewKeys && nativeKnownBrandNewDomain(in.name)
+			preparedDomains[idx], preparedStaged[idx], preparedErrs[idx] = stageNativeDomainUpdateObservedWithAdmit(
+				in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt,
+			)
+		}
+	}
+	var wg sync.WaitGroup
+	if workers > 1 {
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				runWorker()
+			}()
+		}
+	}
+	runWorker()
+	wg.Wait()
+	return preparedDomains, preparedStaged, preparedErrs
+}
+
+// prepareNativeMultiPrimaryUpdates is the streamlined multi-collection
+// primary-only path for 2..4 distinct collections with no additional domains
+// and no typed delta. It validates all targets up front, computes exact
+// sharePending for 2..4 collections, batches structural COW admissions into a
+// single lock-free AcquireExternalValue call when supported by base.allocator,
+// avoids OwnedMapBuilder allocations on small directories via SetSingle, and
+// guarantees exact refcount and COWExternalLease cleanup on every failure path.
+func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
+	count := len(changes)
+	allocator := base.allocator
+	if allocator == nil {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	var (
+		incs         [nativeMultiPrimaryFastMax]uint64
+		names        [nativeMultiPrimaryFastMax]string
+		generations  [nativeMultiPrimaryFastMax]uint64
+		oldDomains   [nativeMultiPrimaryFastMax]*nativeDomainState
+		shareDomains [nativeMultiPrimaryFastMax]bool
+	)
+	for i := 0; i < count; i++ {
+		c := changes[i].collection
+		if c == nil {
+			return nil, backenddb.ErrNativeSemanticUnsupported
+		}
+		current, exists := base.collections.Get(c.incarnation)
+		if !exists || current != c {
+			return nil, backenddb.ErrConcurrentModification
+		}
+		gen := c.documentGeneration
+		if len(changes[i].entries) != 0 {
+			if gen == ^uint64(0) {
+				return nil, memtable.ErrCOWCapacity
+			}
+			gen++
+		}
+		incs[i] = c.incarnation
+		names[i] = c.schema.meta.Name
+		generations[i] = gen
+
+		old, ok := c.domains.Get("primary")
+		oldDomains[i] = old
+		sd := c.pending == c.domains || (c.domains.Len() == 0 && c.pending.Len() == 0)
+		if !sd && ok && c.domains.Len() == 1 {
+			if c.pending.Len() == 0 {
+				sd = true
+			} else if c.pending.Len() == 1 {
+				_, sd = c.pending.Get("primary")
+			}
+		}
+		shareDomains[i] = sd
+	}
+
+	sharePending := base.pending == base.collections
+	if !sharePending && base.collections.Len() == count {
+		pendingLen := base.pending.Len()
+		if pendingLen == 0 {
+			sharePending = true
+		} else if pendingLen <= count {
+			found := 0
+			for i := 0; i < count; i++ {
+				if _, ok := base.pending.Get(incs[i]); ok {
+					found++
+				}
+			}
+			sharePending = found == pendingLen
+		}
+	}
+
+	// Prepare all count primary roots before taking the optional batch COW
+	// reservation so the batch reserve never starves root capacity:
+	// - Cold roots (old == nil || old.pending == nil) own a fresh private
+	//   generation not shared with base; publishing each immediately and
+	//   closing its writer sheds its Temporary staging bytes before the next
+	//   root or admission runs, while Release+Drain on error refunds 100% of
+	//   its HistoryBytes and TotalBytes.
+	// - Warm roots (old != nil && old.pending != nil) stage via PrepareInto
+	//   without charging HistoryBytes to the live shared generation until all
+	//   roots and structural/map admissions have succeeded; Cancel on any
+	//   error refunds 100% of staging bytes with zero HistoryBytes leak.
+	// Count warm roots up front so the temporary staging buffer is admitted
+	// before allocation and skipped entirely when warmCount == 0.
+	warmCount := 0
+	for i := 0; i < count; i++ {
+		if oldDomains[i] != nil && oldDomains[i].pending != nil {
+			warmCount++
+		}
+	}
+	var (
+		rootIDs         [nativeMultiPrimaryFastMax]uint64
+		policies        [nativeMultiPrimaryFastMax]backenddb.OrderedRootStoragePolicy
+		interpretations [nativeMultiPrimaryFastMax]uint64
+		coldRoots       [nativeMultiPrimaryFastMax]*memtable.COWRoot
+		warmSlotIdx     [nativeMultiPrimaryFastMax]int
+		warmStaging     []memtable.COWRootPrepared
+		stagingLeaseVal memtable.COWExternalLease
+		stagingLeasePtr *memtable.COWExternalLease
+		hasStagingVal   bool
+	)
+	for i := 0; i < count; i++ {
+		warmSlotIdx[i] = -1
+	}
+	if warmCount > 0 {
+		stagingCharge := memtable.COWAllocationCharge(uint64(warmCount) * uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
+		if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
+			var serr error
+			stagingLeaseVal, serr = valAlloc.AcquireExternalValue(stagingCharge)
+			if serr != nil {
+				return nil, serr
+			}
+			hasStagingVal = true
+		} else {
+			var serr error
+			stagingLeasePtr, serr = allocator.AdmitNativeBytes(stagingCharge)
+			if serr != nil {
+				return nil, serr
+			}
+		}
+		defer func() {
+			if hasStagingVal {
+				stagingLeaseVal.Close()
+			} else if stagingLeasePtr != nil {
+				stagingLeasePtr.Close()
+			}
+		}()
+		warmStaging = make([]memtable.COWRootPrepared, warmCount)
+	}
+	defer func() {
+		for j := range warmStaging {
+			warmStaging[j].Cancel()
+		}
+		for i := 0; i < count; i++ {
+			if coldRoots[i] != nil {
+				retirement := coldRoots[i].Release()
+				coldRoots[i] = nil
+				retirement.Drain()
+			}
+		}
+	}()
+	nextWarmSlot := 0
+	for i := 0; i < count; i++ {
+		change := &changes[i]
+		c := change.collection
+		old := oldDomains[i]
+		rootID := uint64(0)
+		policy := change.primaryPolicy
+		interpretation := uint64(1)
+		if old != nil {
+			rootID = old.baseRoot
+			policy = old.storagePolicy
+			interpretation = old.interpretation
+		}
+		if err := validateNativeDomainPrepareArgs(old, "primary", rootID, interpretation, policy, allocator); err != nil {
+			return nil, err
+		}
+		rootIDs[i] = rootID
+		policies[i] = policy
+		interpretations[i] = interpretation
+		var rerr error
+		if old != nil && old.pending != nil {
+			slot := nextWarmSlot
+			nextWarmSlot++
+			warmSlotIdx[i] = slot
+			prepareOpts := memtable.COWPrepareOptions{
+				KnownBrandNewKeys: change.knownBrandNewKeys,
+				PrebuiltBulk:      change.prebuiltPrimary,
+			}
+			rerr = old.pending.PrepareInto(&warmStaging[slot], change.entries, prepareOpts, reportProjection)
+		} else {
+			coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+		}
+		if rerr != nil {
+			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+				rerr = &nativeInsertProjectedRefusal{
+					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+					schema:   weak.Make(c.schema),
+				}
+			}
+			return nil, rerr
+		}
+	}
+
+	// Only take the single batched COW reservation when every map update in
+	// this batch is guaranteed to stay on cowbtree.OwnedMap.SetSingle's
+	// single-leaf copy path (non-empty and <= nativeMultiPrimarySetSingleMax,
+	// so total items including newly inserted keys stay well below leaf max 63).
+	// When any map is empty or large enough to require an OwnedMapBuilder,
+	// skip the batch reservation and use unbatched per-allocation admission.
+	canBatch := true
+	nLen := base.names.Len()
+	cLen := base.collections.Len()
+	pLen := 0
+	if nLen == 0 || nLen > nativeMultiPrimarySetSingleMax || cLen == 0 || cLen > nativeMultiPrimarySetSingleMax {
+		canBatch = false
+	}
+	if canBatch && !sharePending {
+		pLen = base.pending.Len()
+		if pLen == 0 || pLen > nativeMultiPrimarySetSingleMax {
+			canBatch = false
+		}
+	}
+	for i := 0; i < count && canBatch; i++ {
+		c := changes[i].collection
+		dLen := c.domains.Len()
+		if dLen == 0 || dLen > nativeMultiPrimarySetSingleMax {
+			canBatch = false
+			break
+		}
+		if !shareDomains[i] {
+			cpLen := c.pending.Len()
+			if cpLen == 0 || cpLen > nativeMultiPrimarySetSingleMax {
+				canBatch = false
+				break
+			}
+		}
+	}
+
+	var (
+		batch     *nativeMultiPrimaryBatchLease
+		domCharge uint64
+		colCharge uint64
+		next      *nativeEngineVersion
+		err       error
+	)
+	if resizeAlloc, ok := allocator.(nativeResizableExternalAllocator); ok && canBatch {
+		batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
+		holderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryVersionHolder{})))
+		domCharge = nativeDomainStateCharge("primary")
+		colCharge = nativeCollectionStateCharge()
+		if uint64(count) > ^uint64(0)/domCharge || uint64(count) > ^uint64(0)/colCharge {
+			return nil, memtable.ErrCOWCapacity
+		}
+		domTotal := uint64(count) * domCharge
+		colTotal := uint64(count) * colCharge
+		if domTotal > ^uint64(0)-holderCharge || colTotal > ^uint64(0)-holderCharge-domTotal {
+			return nil, memtable.ErrCOWCapacity
+		}
+		structTotal := holderCharge + domTotal + colTotal
+		if structTotal > ^uint64(0)-batchCharge {
+			return nil, memtable.ErrCOWCapacity
+		}
+		var mapReserve uint64
+		addMap := func(n uint64) bool {
+			if n > ^uint64(0)-mapReserve {
+				return false
+			}
+			mapReserve += n
+			return true
+		}
+		for i := 0; i < count; i++ {
+			c := changes[i].collection
+			newLen := c.domains.Len()
+			if oldDomains[i] == nil {
+				newLen++
+			}
+			if !addMap(nativeOwnedMapSingleLeafChargeBound(newLen)) {
+				return nil, memtable.ErrCOWCapacity
+			}
+			if !shareDomains[i] {
+				if !addMap(nativeOwnedMapSingleLeafChargeBound(c.pending.Len() + 1)) {
+					return nil, memtable.ErrCOWCapacity
+				}
+			}
+		}
+		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(nLen)) {
+			return nil, memtable.ErrCOWCapacity
+		}
+		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(cLen)) {
+			return nil, memtable.ErrCOWCapacity
+		}
+		if !sharePending {
+			newPendingKeys := 0
+			for i := 0; i < count; i++ {
+				if _, exists := base.pending.Get(incs[i]); !exists {
+					newPendingKeys++
+				}
+			}
+			if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(pLen+newPendingKeys)) {
+				return nil, memtable.ErrCOWCapacity
+			}
+		}
+		if mapReserve > ^uint64(0)-batchCharge-structTotal {
+			return nil, memtable.ErrCOWCapacity
+		}
+		totalCharge := batchCharge + structTotal + mapReserve
+		lease, lerr := resizeAlloc.AcquireExternal(totalCharge)
+		if lerr != nil {
+			if !errors.Is(lerr, memtable.ErrCOWCapacity) {
+				return nil, lerr
+			}
+			// Upfront upper-bound batch reservation did not fit under a tight
+			// COW budget; fall through to the unbatched per-allocation path
+			// below, reusing the already-prepared roots.
+		} else {
+			batch = &nativeMultiPrimaryBatchLease{
+				refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
+				liveBytes:       totalCharge,
+				admittedBytes:   totalCharge,
+				structRemaining: structTotal,
+				mapRemaining:    mapReserve,
+				preparing:       true,
+				lease:           lease,
+			}
+			defer batch.finishPrepare()
+			batch.assignStructSlice(&batch.engineSlice, holderCharge)
+
+			holder := new(nativeMultiPrimaryVersionHolder)
+			next = &holder.fused.version
+			p := &holder.fused.prep
+			next.nextIncarnation = base.nextIncarnation
+			next.allocator = base.allocator
+			next.maintenance = base.maintenance
+			next.noPendingTyped = base.noPendingTyped
+			batch.engineRefund.lease = &batch.engineSlice
+			next.refund = &batch.engineRefund
+			next.preparation = p
+			p.ownedDomains = holder.ownedDomains[:0:count]
+			p.ownedCollections = holder.ownedCols[:0:count]
+			next.refs.Store(1)
+			next.cleanup.Work = next
+		}
+	}
+	if next == nil {
+		next, err = newNativeEnginePreparation(base, count, count, allocator)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	p := next.preparation
+	if base.catalog != nil {
+		(nativeDomainLifetime{}).Retain(base.catalog)
+		next.catalog = base.catalog
+	}
+
+	mapAdmit := func(n uint64) (cowbtree.OwnedMapLease, error) {
+		if batch != nil {
+			need := memtable.COWAllocationCharge(n)
+			if s, ok := batch.tryAssignMapSlice(need); ok {
+				return s, nil
+			}
+			batch.flushShrink()
+		}
+		return allocator.AdmitNativeBytes(n)
+	}
+
+	for i := 0; i < count; i++ {
+		c := changes[i].collection
+		old := oldDomains[i]
+		rootID := rootIDs[i]
+		policy := policies[i]
+		interpretation := interpretations[i]
+		var domain *nativeDomainState
+		if batch != nil {
+			batch.assignStructSlice(&batch.domainSlices[i], domCharge)
+			refund := &batch.domainRefunds[i]
+			refund.Init(&batch.domainSlices[i])
+			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
+		} else {
+			valAlloc, _ := allocator.(nativeExternalValueAllocator)
+			var refund *cowbtree.OwnedMapRefund
+			refund, err = admitNativeOwnedMapRefund(nativeDomainStateCharge("primary"), valAlloc, mapAdmit)
+			if err != nil {
+				return next, err
+			}
+			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
+		}
+		p.ownedDomains = append(p.ownedDomains, domain)
+
+		p.domains, err = c.domains.SetSingle("primary", domain, nativeDomainLifetime{}, mapAdmit)
+		if err != nil {
+			return next, err
+		}
+		if shareDomains[i] {
+			p.domains.Retain()
+			p.pendingDomains = p.domains
+		} else {
+			p.pendingDomains, err = c.pending.SetSingle("primary", domain, nativeDomainLifetime{}, mapAdmit)
+			if err != nil {
+				return next, err
+			}
+		}
+		c.schema.retain()
+		p.schema = c.schema
+		var replacement *nativeCollectionState
+		if batch != nil {
+			batch.assignStructSlice(&batch.colSlices[i], colCharge)
+			refund := &batch.colRefunds[i]
+			refund.Init(&batch.colSlices[i])
+			replacement = &nativeCollectionState{
+				incarnation:        c.incarnation,
+				documentGeneration: generations[i],
+				schema:             p.schema,
+				domains:            p.domains,
+				pending:            p.pendingDomains,
+				refund:             refund,
+			}
+			replacement.refs.Store(1)
+		} else {
+			valAlloc, _ := allocator.(nativeExternalValueAllocator)
+			replacement, err = newNativeCollectionStateWithValueAllocator(c.incarnation, generations[i], p.schema, p.domains, p.pendingDomains, valAlloc, mapAdmit)
+			if err != nil {
+				return next, err
+			}
+		}
+		p.schema, p.domains, p.pendingDomains = nil, nil, nil
+		p.ownedCollections = append(p.ownedCollections, replacement)
+	}
+
+	next.names, err = setSmallOwnedMap(base.names, names[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
+	if err != nil {
+		return next, err
+	}
+	next.collections, err = setSmallOwnedMap(base.collections, incs[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
+	if err != nil {
+		return next, err
+	}
+	if sharePending {
+		next.collections.Retain()
+		next.pending = next.collections
+	} else {
+		next.pending, err = setSmallOwnedMap(base.pending, incs[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
+		if err != nil {
+			return next, err
+		}
+	}
+
+	// Commit point: every primary root and every structural/map admission has
+	// succeeded. Transfer cold roots and infallibly publish staged warm roots.
+	for i := 0; i < count; i++ {
+		if coldRoots[i] != nil {
+			p.ownedDomains[i].pending = coldRoots[i]
+			coldRoots[i] = nil
+		} else if slot := warmSlotIdx[i]; slot >= 0 {
+			p.ownedDomains[i].pending = warmStaging[slot].Publish()
+		}
+	}
+	return next, nil
 }
 
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {
@@ -450,6 +1157,29 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 	if len(changes) == 1 && len(changes[0].additional) == 0 && changes[0].typed == nil {
 		next, _, err := prepareNativeSinglePrimaryUpdate(base, changes[0].collection, changes[0].entries, changes[0].primaryPolicy, false, reportProjection, changes[0].knownBrandNewKeys, changes[0].prebuiltPrimary)
 		return next, err
+	}
+	if len(changes) >= nativeMultiPrimaryFastMin && len(changes) <= nativeMultiPrimaryFastMax {
+		primaryOnly := true
+		for i := range changes {
+			if len(changes[i].additional) != 0 || changes[i].typed != nil {
+				primaryOnly = false
+				break
+			}
+			if changes[i].collection != nil {
+				for j := 0; j < i; j++ {
+					if changes[j].collection != nil && changes[j].collection.incarnation == changes[i].collection.incarnation {
+						primaryOnly = false
+						break
+					}
+				}
+				if !primaryOnly {
+					break
+				}
+			}
+		}
+		if primaryOnly {
+			return prepareNativeMultiPrimaryUpdates(base, changes, reportProjection)
+		}
 	}
 	domainCount := len(changes)
 	for _, change := range changes {
@@ -470,6 +1200,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 	}
 	p := next.preparation
 	defer p.sealPrivateBuilders(next)
+	var stagedHead *stagedNativeWarmRoot
+	defer func() {
+		if stagedHead != nil {
+			cancelStagedNativeWarmRoots(stagedHead)
+		}
+	}()
 	allocator := base.allocator
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(n) }
 	if base.catalog != nil {
@@ -556,80 +1292,30 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			domainCount = len(namedChange.domains)
 		}
 		shareDomains := c.pending == c.domains || (c.domains.Len() == 0 && c.pending.Len() == 0)
-		var singleOldDomain *nativeDomainState
-		var singleOldDomainChecked bool
 		if domainCount == 1 {
-			targetDomain := "primary"
-			if !primary {
-				targetDomain = namedChange.domains[0].name
-			}
-			var ok bool
-			singleOldDomain, ok = c.domains.Get(targetDomain)
-			singleOldDomainChecked = true
-			if !shareDomains && ok && c.domains.Len() == 1 {
-				if c.pending.Len() == 0 {
-					shareDomains = true
-				} else if c.pending.Len() == 1 {
-					_, shareDomains = c.pending.Get(targetDomain)
-				}
-			}
-		} else {
-			p.domainBuilder, err = cowbtree.NewOwnedMapBuilder(c.domains, domainCount, nativeDomainLifetime{}, admit)
-			if err != nil {
-				return next, err
-			}
-			if !shareDomains {
-				p.pendingDomainBuilder, err = cowbtree.NewOwnedMapBuilder(c.pending, domainCount, nativeDomainLifetime{}, admit)
-				if err != nil {
-					return next, err
-				}
-			}
-		}
-		type preparedDomainInput struct {
-			name           string
-			policy         backenddb.OrderedRootStoragePolicy
-			rows           []memtable.COWMutation
-			prebuilt       *memtable.COWPrebuiltBulk
-			old            *nativeDomainState
-			root           uint64
-			catalogRoot    uint64
-			interpretation uint64
-			replace        bool
-		}
-		var inputsInline [8]preparedDomainInput
-		inputs := inputsInline[:0]
-		if domainCount > len(inputsInline) {
-			inputs = make([]preparedDomainInput, 0, domainCount)
-		}
-		totalDomainRows := 0
-		distinctNames := domainCount >= 2
-		for i := 0; i < domainCount; i++ {
+			// Single-domain update (e.g. primary-only collection in a mixed
+			// multi-collection commit, typed-only primary update, or single
+			// named-domain update): use scalar locals so no inputs array is
+			// allocated or escapes.
 			name, policy, rows, prebuilt := "primary", change.primaryPolicy, entries, change.prebuiltPrimary
-			if primary && i > 0 {
-				delta := change.additional[i-1]
-				name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, delta.prebuilt
-			}
-			var delta nativeNamedDomainChange
+			var replace bool
+			var expectedInterp uint64
 			if !primary {
-				delta = namedChange.domains[i]
+				delta := namedChange.domains[0]
 				name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, nil
+				replace = delta.replace
+				expectedInterp = delta.expectedInterpretation
 				if name == "primary" || name == nativeCatalogDomainName || name == "" {
 					return next, backenddb.ErrNativeSemanticUnsupported
 				}
 			}
-			if distinctNames {
-				for j := 0; j < len(inputs); j++ {
-					if inputs[j].name == name {
-						distinctNames = false
-						break
-					}
+			old, ok := c.domains.Get(name)
+			if !shareDomains && ok && c.domains.Len() == 1 {
+				if c.pending.Len() == 0 {
+					shareDomains = true
+				} else if c.pending.Len() == 1 {
+					_, shareDomains = c.pending.Get(name)
 				}
-			}
-			var old *nativeDomainState
-			if singleOldDomainChecked {
-				old = singleOldDomain
-			} else {
-				old, _ = c.domains.Get(name)
 			}
 			root, catalogRoot := uint64(0), uint64(0)
 			if old != nil {
@@ -637,7 +1323,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				root = old.baseRoot
 				// The legacy primary-only adapter did not carry a policy.
 				// Preserve its exact original physical-domain policy.
-				if primary && i == 0 {
+				if primary {
 					policy = old.storagePolicy
 				}
 			}
@@ -650,10 +1336,10 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				if old != nil {
 					expected = old.interpretation
 				}
-				if delta.expectedInterpretation != expected {
+				if expectedInterp != expected {
 					return next, backenddb.ErrConcurrentModification
 				}
-				if delta.replace {
+				if replace {
 					if interpretation == ^uint64(0) {
 						return next, memtable.ErrCOWCapacity
 					}
@@ -663,111 +1349,29 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					old, root = nil, 0
 				}
 			}
-			totalDomainRows += len(rows)
-			inputs = append(inputs, preparedDomainInput{
-				name:           name,
-				policy:         policy,
-				rows:           rows,
-				prebuilt:       prebuilt,
-				old:            old,
-				root:           root,
-				catalogRoot:    catalogRoot,
-				interpretation: interpretation,
-				replace:        !primary && delta.replace,
-			})
-		}
-
-		// Each domain has an independent COWWriter and distinct sorted mutation
-		// slice. For large multi-domain bulk batches (e.g. primary + index-state
-		// + secondary indexes), prepare domains concurrently to slash the serial
-		// critical section under nativeBulkInsertMu while adopting all prepared
-		// domains and checking errors in deterministic index order.
-		var preparedInline [8]*nativeDomainState
-		var preparedErrsInline [8]error
-		var preparedDomains []*nativeDomainState
-		var preparedErrs []error
-		if distinctNames && domainCount >= 2 && totalDomainRows >= 1500 {
-			if domainCount <= len(preparedInline) {
-				preparedDomains = preparedInline[:domainCount]
-				preparedErrs = preparedErrsInline[:domainCount]
-			} else {
-				preparedDomains = make([]*nativeDomainState, domainCount)
-				preparedErrs = make([]error, domainCount)
+			knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
+			domain, staged, derr := stageNativeDomainUpdateObservedWithAdmit(old, name, root, interpretation, policy, rows, allocator, admit, reportProjection, knownBrandNew, prebuilt)
+			if staged != nil {
+				staged.next = stagedHead
+				stagedHead = staged
 			}
-			workers := min(domainCount, max(1, runtime.GOMAXPROCS(0)))
-			var nextIdx atomic.Int64
-			runWorker := func() {
-				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= domainCount {
-						return
+			if domain != nil {
+				p.ownedDomains = append(p.ownedDomains, domain)
+			}
+			if derr != nil {
+				if refusal, ok := derr.(*memtable.COWProjectedGenerationRefusal); ok {
+					derr = &nativeInsertProjectedRefusal{
+						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: name, Refusal: refusal},
+						schema:   weak.Make(c.schema),
 					}
-					in := &inputs[idx]
-					knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(in.name)
-					preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
-						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt,
-					)
 				}
+				return next, derr
 			}
-			var wg sync.WaitGroup
-			if workers > 1 {
-				wg.Add(workers - 1)
-				for w := 1; w < workers; w++ {
-					go func() {
-						defer wg.Done()
-						runWorker()
-					}()
-				}
-			}
-			runWorker()
-			wg.Wait()
-			// Adopt every non-nil prepared domain before checking errors so
-			// rollback cleanly aborts and refunds every domain's COW lease.
-			for i := 0; i < domainCount; i++ {
-				if preparedDomains[i] != nil {
-					p.ownedDomains = append(p.ownedDomains, preparedDomains[i])
-				}
-			}
-			for i := 0; i < domainCount; i++ {
-				if err := preparedErrs[i]; err != nil {
-					if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
-						err = &nativeInsertProjectedRefusal{
-							pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: inputs[i].name, Refusal: refusal},
-							schema:   weak.Make(c.schema),
-						}
-					}
-					return next, err
-				}
-			}
-		}
-
-		for i := 0; i < domainCount; i++ {
-			in := &inputs[i]
-			name := in.name
-			var domain *nativeDomainState
-			if preparedDomains != nil {
-				domain = preparedDomains[i]
-			} else {
-				knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
-				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
-				if domain != nil {
-					p.ownedDomains = append(p.ownedDomains, domain)
-				}
-				if err != nil {
-					if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
-						err = &nativeInsertProjectedRefusal{
-							pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: name, Refusal: refusal},
-							schema:   weak.Make(c.schema),
-						}
-					}
-					return next, err
-				}
-			}
-			if in.replace {
-				domain.catalogRoot = in.catalogRoot
+			if !primary && replace {
+				domain.catalogRoot = catalogRoot
 				domain.sourceGeneration = namedChange.sourceGeneration
 			}
-			if primary && i == 0 && change.typed != nil {
+			if primary && change.typed != nil {
 				next.noPendingTyped = false
 				// Clone only private headers: their original vector receipts remain
 				// shared, while reprepare never grafts into the staged chain itself.
@@ -784,21 +1388,193 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					return next, cloneErr
 				}
 			}
-			if domainCount == 1 {
-				p.domains, err = c.domains.SetSingle(name, domain, nativeDomainLifetime{}, admit)
+			p.domains, err = c.domains.SetSingle(name, domain, nativeDomainLifetime{}, admit)
+			if err != nil {
+				return next, err
+			}
+			if shareDomains {
+				p.domains.Retain()
+				p.pendingDomains = p.domains
+			} else {
+				p.pendingDomains, err = c.pending.SetSingle(name, domain, nativeDomainLifetime{}, admit)
 				if err != nil {
 					return next, err
 				}
-				if shareDomains {
-					p.domains.Retain()
-					p.pendingDomains = p.domains
+			}
+		} else {
+			p.domainBuilder, err = cowbtree.NewOwnedMapBuilder(c.domains, domainCount, nativeDomainLifetime{}, admit)
+			if err != nil {
+				return next, err
+			}
+			if !shareDomains {
+				p.pendingDomainBuilder, err = cowbtree.NewOwnedMapBuilder(c.pending, domainCount, nativeDomainLifetime{}, admit)
+				if err != nil {
+					return next, err
+				}
+			}
+			var inputsInline [8]preparedNativeDomainInput
+			inputs := inputsInline[:0]
+			if domainCount > len(inputsInline) {
+				inputs = make([]preparedNativeDomainInput, 0, domainCount)
+			}
+			totalDomainRows := 0
+			distinctNames := domainCount >= 2
+			for i := 0; i < domainCount; i++ {
+				name, policy, rows, prebuilt := "primary", change.primaryPolicy, entries, change.prebuiltPrimary
+				if primary && i > 0 {
+					delta := change.additional[i-1]
+					name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, delta.prebuilt
+				}
+				var delta nativeNamedDomainChange
+				if !primary {
+					delta = namedChange.domains[i]
+					name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, nil
+					if name == "primary" || name == nativeCatalogDomainName || name == "" {
+						return next, backenddb.ErrNativeSemanticUnsupported
+					}
+				}
+				if distinctNames {
+					for j := 0; j < len(inputs); j++ {
+						if inputs[j].name == name {
+							distinctNames = false
+							break
+						}
+					}
+				}
+				old, _ := c.domains.Get(name)
+				root, catalogRoot := uint64(0), uint64(0)
+				if old != nil {
+					catalogRoot = old.catalogRoot
+					root = old.baseRoot
+					// The legacy primary-only adapter did not carry a policy.
+					// Preserve its exact original physical-domain policy.
+					if primary && i == 0 {
+						policy = old.storagePolicy
+					}
+				}
+				interpretation := uint64(1)
+				if old != nil {
+					interpretation = old.interpretation
+				}
+				if !primary {
+					expected := uint64(0)
+					if old != nil {
+						expected = old.interpretation
+					}
+					if delta.expectedInterpretation != expected {
+						return next, backenddb.ErrConcurrentModification
+					}
+					if delta.replace {
+						if interpretation == ^uint64(0) {
+							return next, memtable.ErrCOWCapacity
+						}
+						if old != nil {
+							interpretation++
+						}
+						old, root = nil, 0
+					}
+				}
+				totalDomainRows += len(rows)
+				inputs = append(inputs, preparedNativeDomainInput{
+					name:           name,
+					policy:         policy,
+					rows:           rows,
+					prebuilt:       prebuilt,
+					old:            old,
+					root:           root,
+					catalogRoot:    catalogRoot,
+					interpretation: interpretation,
+					replace:        !primary && delta.replace,
+				})
+			}
+
+			// Each domain has an independent COWWriter and distinct sorted mutation
+			// slice. For large multi-domain bulk batches (e.g. primary + index-state
+			// + secondary indexes), prepare domains concurrently to slash the serial
+			// critical section under nativeBulkInsertMu while adopting all prepared
+			// domains and checking errors in deterministic index order.
+			var preparedDomains []*nativeDomainState
+			if distinctNames && domainCount >= 2 && totalDomainRows >= 1500 {
+				// Copy inputs only on the large bulk path so inputsInline stays
+				// stack-allocated for all small multi-domain updates.
+				parallelInputs := make([]preparedNativeDomainInput, len(inputs))
+				copy(parallelInputs, inputs)
+				var preparedStaged []*stagedNativeWarmRoot
+				var preparedErrs []error
+				preparedDomains, preparedStaged, preparedErrs = prepareNativeDomainsParallel(parallelInputs, allocator, reportProjection, change.knownBrandNewKeys)
+				// Adopt every non-nil prepared domain and staged warm root before
+				// checking errors so rollback cleanly cancels warm roots and
+				// refunds every domain's COW lease.
+				for i := 0; i < domainCount; i++ {
+					if preparedStaged[i] != nil {
+						preparedStaged[i].next = stagedHead
+						stagedHead = preparedStaged[i]
+					}
+					if preparedDomains[i] != nil {
+						p.ownedDomains = append(p.ownedDomains, preparedDomains[i])
+					}
+				}
+				for i := 0; i < domainCount; i++ {
+					if derr := preparedErrs[i]; derr != nil {
+						if refusal, ok := derr.(*memtable.COWProjectedGenerationRefusal); ok {
+							derr = &nativeInsertProjectedRefusal{
+								pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: inputs[i].name, Refusal: refusal},
+								schema:   weak.Make(c.schema),
+							}
+						}
+						return next, derr
+					}
+				}
+			}
+
+			for i := 0; i < domainCount; i++ {
+				in := &inputs[i]
+				name := in.name
+				var domain *nativeDomainState
+				if preparedDomains != nil {
+					domain = preparedDomains[i]
 				} else {
-					p.pendingDomains, err = c.pending.SetSingle(name, domain, nativeDomainLifetime{}, admit)
+					knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
+					var staged *stagedNativeWarmRoot
+					domain, staged, err = stageNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
+					if staged != nil {
+						staged.next = stagedHead
+						stagedHead = staged
+					}
+					if domain != nil {
+						p.ownedDomains = append(p.ownedDomains, domain)
+					}
 					if err != nil {
+						if refusal, ok := err.(*memtable.COWProjectedGenerationRefusal); ok {
+							err = &nativeInsertProjectedRefusal{
+								pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: name, Refusal: refusal},
+								schema:   weak.Make(c.schema),
+							}
+						}
 						return next, err
 					}
 				}
-			} else {
+				if in.replace {
+					domain.catalogRoot = in.catalogRoot
+					domain.sourceGeneration = namedChange.sourceGeneration
+				}
+				if primary && i == 0 && change.typed != nil {
+					next.noPendingTyped = false
+					// Clone only private headers: their original vector receipts remain
+					// shared, while reprepare never grafts into the staged chain itself.
+					typed, cloneErr := cloneNativeTypedSuffix(change.typed, nil, admit)
+					if typed != nil {
+						tail := typed
+						for tail.previous != nil {
+							tail = tail.previous
+						}
+						tail.previous = domain.typed // transfer this original inherited edge
+						domain.typed = typed         // adopt partial headers before observing error
+					}
+					if cloneErr != nil {
+						return next, cloneErr
+					}
+				}
 				if err = p.domainBuilder.Set(name, domain); err != nil {
 					return next, err
 				}
@@ -808,8 +1584,6 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					}
 				}
 			}
-		}
-		if domainCount != 1 {
 			if shareDomains {
 				domains := p.domainBuilder.Seal()
 				p.domainBuilder = nil
@@ -868,6 +1642,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		sealed.Retain()
 		next.collections = sealed
 		next.pending = sealed
+	}
+	// Commit point: every domain, collection, and engine admission has
+	// succeeded. Infallibly publish all staged warm roots.
+	if stagedHead != nil {
+		publishStagedNativeWarmRoots(stagedHead)
+		stagedHead = nil
 	}
 	return next, nil
 }

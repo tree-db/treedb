@@ -243,6 +243,36 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(refreshed["link"], "https://github.com/tree-db/treedb-distributed/releases/tag/v0.1.0")
         self.assertEqual(refreshed["evidence"], previous["evidence"])
 
+        # First-time verification (previous=None) with canonical GitHub API metadata and pre-rename artifact receipt.
+        seen_paths = []
+        class FakeInner:
+            outputs = {200: {MANIFEST: MANIFEST_DIGEST}}
+            def json(self, path):
+                seen_paths.append(path)
+                return {
+                    "id": 50,
+                    "repository": {"full_name": "tree-db/treedb-distributed"},
+                    "head_repository": {"full_name": "tree-db/treedb-distributed"},
+                }
+            def download(self, path, size):
+                seen_paths.append(path)
+                return b"zip"
+
+        adapter = remote.verifier_github(FakeInner(), legacy_mod)
+        run_obj = adapter.json("/repos/tree-db/treedb-cluster/actions/runs/50/attempts/1")
+        self.assertEqual(seen_paths[-1], "/repos/tree-db/treedb-distributed/actions/runs/50/attempts/1")
+        self.assertEqual(run_obj["repository"]["full_name"], "tree-db/treedb-cluster")
+        self.assertEqual(run_obj["head_repository"]["full_name"], "tree-db/treedb-cluster")
+        self.assertEqual(adapter.download("/repos/tree-db/treedb-cluster/actions/artifacts/200/zip", 3), b"zip")
+        self.assertEqual(seen_paths[-1], "/repos/tree-db/treedb-distributed/actions/artifacts/200/zip")
+
+        # Spoofed repository in canonical API response is strictly rejected.
+        class BadInner(FakeInner):
+            def json(self, path):
+                return {"repository": {"full_name": "other/repo"}, "head_repository": {"full_name": "other/repo"}}
+        with self.assertRaisesRegex(Blocked, "canonical repo"):
+            remote.verifier_github(BadInner(), legacy_mod).json("/repos/tree-db/treedb-cluster/actions/runs/50")
+
 
 if __name__ == "__main__":
     unittest.main()

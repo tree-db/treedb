@@ -180,6 +180,43 @@ class EvidenceGitHub(contract.GitHub):
         return data
 
 
+class LegacyRepoGitHub:
+    def __init__(self, inner, canonical, historical):
+        self.inner = inner
+        self.canonical = canonical
+        self.historical = historical
+        self.outputs = inner.outputs
+
+    def _rewrite_path(self, path):
+        prefix = f"/repos/{self.historical}/"
+        if path.startswith(prefix):
+            return f"/repos/{self.canonical}/" + path[len(prefix):]
+        return path
+
+    def json(self, path):
+        rewritten = self._rewrite_path(path)
+        data = self.inner.json(rewritten)
+        if rewritten != path and isinstance(data, dict):
+            rep = data.get("repository")
+            head_rep = data.get("head_repository")
+            if isinstance(rep, dict) and isinstance(head_rep, dict):
+                check(rep.get("full_name") == self.canonical and head_rep.get("full_name") == self.canonical,
+                      "GitHub run repository or head repository differs from canonical repo")
+                data = dict(data,
+                            repository=dict(rep, full_name=self.historical),
+                            head_repository=dict(head_rep, full_name=self.historical))
+        return data
+
+    def download(self, path, size):
+        return self.inner.download(self._rewrite_path(path), size)
+
+
+def verifier_github(github, verifier):
+    if verifier is not contract and verifier.REPOS.get("cluster") != contract.REPOS["cluster"]:
+        return LegacyRepoGitHub(github, contract.REPOS["cluster"], verifier.REPOS["cluster"])
+    return github
+
+
 def verified(result):
     if not result["passed"]:
         raise Blocked(f"{result['phase']} receipts failed: {result['errors']}")
@@ -259,8 +296,9 @@ class GitHubRemote:
                   "previously verified engine release identity changed")
             return previous
         evidence = {}
+        gh_client = verifier_github(self.github, verifier)
         for phase in ("pre-tag", "post-tag"):
-            evidence.update(verified(verifier.verify(policy, phase, original, runs, self.github)))
+            evidence.update(verified(verifier.verify(policy, phase, original, runs, gh_client)))
         return dict(identity, evidence=evidence)
 
     def candidates(self, name, tag, previous):
@@ -395,8 +433,9 @@ class GitHubRemote:
         if publisher_run["status"] != "completed" or release_run["status"] != "completed":
             raise Pending("GitHub release exists and publisher receipt is still in progress")
         check(publisher_run["conclusion"] == "success", "public publisher has not completed successfully")
+        gh_client = verifier_github(self.github, verifier)
         evidence = verified(verifier.verify(policy, "publish-" + name, request_data, pins,
-                                            self.github, engine_request=original))
+                                            gh_client, engine_request=original))
         public_outputs = self.github.outputs[evidence[slot]["artifact_id"]]
         archive_assets = evidence[slot].get("assets", {})
         attested = dict(public_outputs, **archive_assets)

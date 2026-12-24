@@ -2096,3 +2096,29 @@ func typedColumnPrefixSchemaVersionsForConfig(cfg ColumnStoreConfig) []typedColu
 	}
 	return out
 }
+
+func typedColumnSchemaVersionMatchesEvolution(gotVersion, wantVersion uint32, cfg *ColumnStoreConfig) bool {
+	if wantVersion == 0 || gotVersion == wantVersion {
+		return true
+	}
+	if cfg == nil || !cfg.Enabled || cfg.RetainedPayload != ColumnRetainedPayloadFull || len(cfg.Columns) <= 1 {
+		return false
+	}
+	for _, prefix := range typedColumnPrefixSchemaVersionsForConfig(*cfg) {
+		if prefix.SchemaVersion == gotVersion {
+			return true
+		}
+	}
+	return false
+}
+
+func columnPhysicalScanEvolutionConfig(view columnPhysicalScanSnapshotView) *ColumnStoreConfig {
+	cfg := view.FullConfig
+	if len(cfg.Columns) == 0 {
+		cfg = view.Config
+	}
+	if !cfg.Enabled || cfg.RetainedPayload != ColumnRetainedPayloadFull || len(cfg.Columns) <= 1 {
+		return nil
+	}
+	return &cfg
+}

@@ -378,7 +378,9 @@ func (s *TypedColumnBoolPredicateAggregateSession) prepareTargetedAggregateState
 			selection, err := typedcolumn.NewAllRowSelection(rows)
 			return selection, false, err
 		}
-		part, partDiag, err := typedColumnPreparePartStateFromRanges(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, s.fields, s.schemaHash, requests, readRange, blockSelection)
+		part, partDiag, err := typedColumnPreparePartStateFromRangesWithOptions(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, s.fields, s.schemaHash, requests, readRange, blockSelection, typedColumnPreparePartStateOptions{
+			EvolutionConfig: columnPhysicalScanEvolutionConfig(s.view),
+		})
 		if err != nil {
 			return fmt.Errorf("collections: typed-column bool predicate aggregate prepare generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 		}
@@ -583,12 +585,21 @@ func (s *TypedColumnBoolPredicateAggregateSession) runFullAssetAggregatePart(typ
 	result.Diagnostics.FullAssetReads++
 	result.Diagnostics.FullAssetBytes += uint64(len(raw))
 	result.Diagnostics.PhysicalBytesScanned += int64(len(raw))
-	adapterPart, err := typedColumnAdapterPartFromBytes(typedColumnAdapterOptions{Fields: s.fields, SchemaVersion: uint32(s.schemaHash)}, raw)
+	evolutionCfg := columnPhysicalScanEvolutionConfig(s.view)
+	adapterPart, err := typedColumnAdapterPartFromBytes(typedColumnAdapterOptions{
+		Fields:                s.fields,
+		SchemaVersion:         uint32(s.schemaHash),
+		AllowSchemaEvolution:  evolutionCfg != nil,
+		SchemaEvolutionConfig: evolutionCfg,
+	}, raw)
 	if err != nil {
 		return rawScratch, fmt.Errorf("collections: typed-column bool predicate aggregate decode generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 	}
-	if adapterPart.Part.Descriptor.PartID != typedRef.Ref.PartID || adapterPart.Part.Descriptor.SchemaVersion != uint32(s.schemaHash) || adapterPart.Part.Descriptor.RowCount != typedRef.Rows || adapterPart.Part.Descriptor.RowCount != physical.Rows {
+	if adapterPart.Part.Descriptor.PartID != typedRef.Ref.PartID || !typedColumnSchemaVersionMatchesEvolution(adapterPart.Part.Descriptor.SchemaVersion, uint32(s.schemaHash), evolutionCfg) || adapterPart.Part.Descriptor.RowCount != typedRef.Rows || adapterPart.Part.Descriptor.RowCount != physical.Rows {
 		return rawScratch, fmt.Errorf("collections: typed_column_part bool aggregate image/ref mismatch part_id=%d typed_ref_part_id=%d rows=%d typed_manifest_rows=%d physical_rows=%d schema=%d want %d", adapterPart.Part.Descriptor.PartID, typedRef.Ref.PartID, adapterPart.Part.Descriptor.RowCount, typedRef.Rows, physical.Rows, adapterPart.Part.Descriptor.SchemaVersion, uint32(s.schemaHash))
+	}
+	if !adapterPart.hasPhysicalColumn(s.aggregateColumn.Definition.Name) && adapterPart.isPreEvolution() {
+		return rawScratch, fmt.Errorf("%w: pre-evolution typed_column_part missing column %q", ErrColumnQueryPlanUnsupported, s.aggregateColumn.Definition.Name)
 	}
 	return rawScratch, s.scanFullAggregatePart(typedRef, physical, adapterPart.Part, result)
 }

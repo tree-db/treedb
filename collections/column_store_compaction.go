@@ -18,7 +18,6 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/typedcolumn"
 )
 
 // ColumnStoreCompactOptions controls logical column-store compaction.
@@ -908,28 +907,20 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerations(state columnSt
 			return nil, fmt.Errorf("collections: compaction pre-evolution header read generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
 		}
 		rawScratch = raw
-		img, err := typedcolumn.ParseColumnPartImage(raw)
+		gotVersion, err := typedColumnAdapterImageSchemaVersion(raw)
 		if err != nil {
 			return nil, fmt.Errorf("collections: compaction pre-evolution header parse generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
 		}
-		cp, err := typedcolumn.ColumnPartFromImageWithOptions(img, typedcolumn.ColumnPartImageReadOptions{
-			IncludeRowLocators:       false,
-			ValidateRowLocators:      false,
-			IncludeAggregateMetadata: false,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("collections: compaction pre-evolution descriptor parse generation=%d part_id=%d: %w", part.AssetRef.Generation, part.AssetRef.PartID, err)
-		}
-		if cp.Descriptor.SchemaVersion != wantVersion {
+		if gotVersion != wantVersion {
 			matched := false
 			for _, p := range prefixes {
-				if p.SchemaVersion == cp.Descriptor.SchemaVersion {
+				if p.SchemaVersion == gotVersion {
 					matched = true
 					break
 				}
 			}
 			if !matched {
-				return nil, fmt.Errorf("collections: compaction typed_column_part generation=%d part_id=%d schema_version=%d want %d", part.AssetRef.Generation, part.AssetRef.PartID, cp.Descriptor.SchemaVersion, wantVersion)
+				return nil, fmt.Errorf("collections: compaction typed_column_part generation=%d part_id=%d schema_version=%d want %d", part.AssetRef.Generation, part.AssetRef.PartID, gotVersion, wantVersion)
 			}
 			if out == nil {
 				out = make(map[uint64]bool)

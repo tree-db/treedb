@@ -959,6 +959,533 @@ func TestReconcileColumnSidecars_CommandWALReplay(t *testing.T) {
 	}
 }
 
+func TestReconcileColumnSidecars_FilterOnlyAlwaysTrueWithMissingEvolvedColumn(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_filter_only_evolve",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: evolveSidecarBaseColumns(),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_filter_only_evolve")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Pre-evolution part: time_us in [1000, 1009].
+	preIDs := make([][]byte, 10)
+	preDocs := make([][]byte, 10)
+	for i := 0; i < 10; i++ {
+		preIDs[i] = []byte(fmt.Sprintf("pre-%02d", i))
+		preDocs[i] = evolveSidecarMarshalDoc(t, DocumentFormatJSON, evolveSidecarDocSpec{
+			rowID:      int64(i),
+			tenantID:   "t1",
+			kind:       "span",
+			timeUS:     int64(1000 + i),
+			opName:     fmt.Sprintf("op_pre_%d", i),
+			hasOpName:  true,
+			costSource: fmt.Sprintf("cost_pre_%d", i),
+			hasCostSrc: true,
+		})
+	}
+	if _, err := col.InsertBatch(preIDs, preDocs); err != nil {
+		t.Fatalf("pre InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("pre Flush: %v", err)
+	}
+
+	// Evolve schema to add op_name, cost_source, error_group, latency_ms.
+	if added, err := col.ReconcileColumnSidecars(evolveSidecarAddedColumns()); err != nil || added != len(evolveSidecarAddedColumns()) {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v)", added, err)
+	}
+
+	// Post-evolution part: time_us in [2000, 2009].
+	postIDs := make([][]byte, 10)
+	postDocs := make([][]byte, 10)
+	for i := 0; i < 10; i++ {
+		rid := int64(10 + i)
+		postIDs[i] = []byte(fmt.Sprintf("post-%02d", i))
+		postDocs[i] = evolveSidecarMarshalDoc(t, DocumentFormatJSON, evolveSidecarDocSpec{
+			rowID:      rid,
+			tenantID:   "t1",
+			kind:       "span",
+			timeUS:     int64(2000 + i),
+			opName:     fmt.Sprintf("op_post_%d", i),
+			hasOpName:  true,
+			costSource: fmt.Sprintf("cost_post_%d", i),
+			hasCostSrc: true,
+		})
+	}
+	if _, err := col.InsertBatch(postIDs, postDocs); err != nil {
+		t.Fatalf("post InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("post Flush: %v", err)
+	}
+
+	// Always-true filter-only predicate on time_us (time_us >= 500) combined with
+	// projected evolved columns (op_name, cost_source). Must skip time_us decode
+	// while still materializing evolved columns on the pre-evolution part.
+	wantOp := func(rid int64) string {
+		if rid < 10 {
+			return fmt.Sprintf("op_pre_%d", rid)
+		}
+		return fmt.Sprintf("op_post_%d", rid-10)
+	}
+	wantCost := func(rid int64) string {
+		if rid < 10 {
+			return fmt.Sprintf("cost_pre_%d", rid)
+		}
+		return fmt.Sprintf("cost_post_%d", rid-10)
+	}
+
+	t.Run("standard_scan", func(t *testing.T) {
+		var mu sync.Mutex
+		gotOps := make(map[int64]string, 20)
+		gotCosts := make(map[int64]string, 20)
+		st, err := col.ScanProjectedColumnsParallel(
+			context.Background(),
+			[]string{"row_id", "time_us", "op_name", "cost_source"},
+			ColumnarBatchScanOptions{
+				Workers:           2,
+				ZonePredicates:    []ColumnZonePredicate{{Column: "time_us", Op: ColumnZoneOpGte, IntVal: 500}},
+				FilterOnlyColumns: []bool{false, true, false, false},
+			},
+			func(_ int, batch *ProjectedColumnBatch) error {
+				mu.Lock()
+				defer mu.Unlock()
+				for r := 0; r < batch.Rows; r++ {
+					rid := batch.Columns[0].Int64s[r]
+					op, okOp, missOp := evolveSidecarDecodeStringCell(&batch.Columns[2], r)
+					if !okOp || missOp {
+						return fmt.Errorf("row %d: op_name missing/invalid (ok=%v missing=%v)", rid, okOp, missOp)
+					}
+					cs, okCS, missCS := evolveSidecarDecodeStringCell(&batch.Columns[3], r)
+					if !okCS || missCS {
+						return fmt.Errorf("row %d: cost_source missing/invalid (ok=%v missing=%v)", rid, okCS, missCS)
+					}
+					gotOps[rid] = op
+					gotCosts[rid] = cs
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		if st.SkippedFilterOnlyColParts < 2 {
+			t.Fatalf("SkippedFilterOnlyColParts=%d want >= 2 (stats=%+v)", st.SkippedFilterOnlyColParts, st)
+		}
+		if st.DocFallbackParts != 1 {
+			t.Fatalf("DocFallbackParts=%d want 1 (stats=%+v)", st.DocFallbackParts, st)
+		}
+		if len(gotOps) != 20 {
+			t.Fatalf("got %d rows, want 20", len(gotOps))
+		}
+		for rid := int64(0); rid < 20; rid++ {
+			if gotOps[rid] != wantOp(rid) {
+				t.Fatalf("row %d op_name=%q want %q", rid, gotOps[rid], wantOp(rid))
+			}
+			if gotCosts[rid] != wantCost(rid) {
+				t.Fatalf("row %d cost_source=%q want %q", rid, gotCosts[rid], wantCost(rid))
+			}
+		}
+	})
+
+	t.Run("prefilter_and_payload_evolved_columns", func(t *testing.T) {
+		var mu sync.Mutex
+		gotOps := make(map[int64]string, 20)
+		gotCosts := make(map[int64]string, 20)
+		st, err := col.ScanProjectedColumnsParallel(
+			context.Background(),
+			[]string{"row_id", "time_us", "op_name", "cost_source"},
+			ColumnarBatchScanOptions{
+				Workers:           2,
+				ZonePredicates:    []ColumnZonePredicate{{Column: "time_us", Op: ColumnZoneOpGte, IntVal: 500}},
+				FilterOnlyColumns: []bool{false, true, false, false},
+				PreFilterColumns:  []string{"time_us", "op_name"},
+				PreFilter: func(_ int, batch *ProjectedColumnBatch, _ []bool) (bool, error) {
+					for r := 0; r < batch.Rows; r++ {
+						op, okOp, missOp := evolveSidecarDecodeStringCell(&batch.Columns[1], r)
+						if !okOp || missOp || op == "" {
+							return false, fmt.Errorf("prefilter row %d: op_name empty/missing (op=%q ok=%v missing=%v)", r, op, okOp, missOp)
+						}
+					}
+					return true, nil
+				},
+			},
+			func(_ int, batch *ProjectedColumnBatch) error {
+				mu.Lock()
+				defer mu.Unlock()
+				for r := 0; r < batch.Rows; r++ {
+					rid := batch.Columns[0].Int64s[r]
+					op, okOp, missOp := evolveSidecarDecodeStringCell(&batch.Columns[2], r)
+					if !okOp || missOp {
+						return fmt.Errorf("row %d: op_name missing/invalid", rid)
+					}
+					cs, okCS, missCS := evolveSidecarDecodeStringCell(&batch.Columns[3], r)
+					if !okCS || missCS {
+						return fmt.Errorf("row %d: cost_source missing/invalid", rid)
+					}
+					gotOps[rid] = op
+					gotCosts[rid] = cs
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel(PreFilter): %v", err)
+		}
+		if st.SkippedFilterOnlyColParts < 2 {
+			t.Fatalf("SkippedFilterOnlyColParts=%d want >= 2 (stats=%+v)", st.SkippedFilterOnlyColParts, st)
+		}
+		if st.DocFallbackParts != 1 {
+			t.Fatalf("DocFallbackParts=%d want 1 (stats=%+v)", st.DocFallbackParts, st)
+		}
+		if len(gotOps) != 20 {
+			t.Fatalf("got %d rows, want 20", len(gotOps))
+		}
+		for rid := int64(0); rid < 20; rid++ {
+			if gotOps[rid] != wantOp(rid) {
+				t.Fatalf("row %d op_name=%q want %q", rid, gotOps[rid], wantOp(rid))
+			}
+			if gotCosts[rid] != wantCost(rid) {
+				t.Fatalf("row %d cost_source=%q want %q", rid, gotCosts[rid], wantCost(rid))
+			}
+		}
+	})
+}
+
+func TestReconcileColumnSidecars_TypedPredicateAndInt64AggregateParity(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	baseCols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "is_error", Path: "is_error", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
+	}
+	evolveCols := []ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "latency_ms", Path: "latency_ms", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "is_cached", Path: "is_cached", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
+	}
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_typed_readers",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: baseCols,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_typed_readers")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	marshalDoc := func(i int) []byte {
+		kind := "span"
+		if i%2 == 1 {
+			kind = "event"
+		}
+		opName := "op_pre"
+		if i >= 10 {
+			opName = "op_post"
+		}
+		raw, err := json.Marshal(map[string]any{
+			"row_id":     int64(i),
+			"kind":       kind,
+			"time_us":    int64(1000 + i),
+			"is_error":   i%2 == 0,
+			"op_name":    opName,
+			"latency_ms": int64(10 + i),
+			"is_cached":  i%3 == 0,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		return raw
+	}
+
+	// Pre-evolution part: rows 0..9.
+	preIDs := make([][]byte, 10)
+	preDocs := make([][]byte, 10)
+	for i := 0; i < 10; i++ {
+		preIDs[i] = []byte(fmt.Sprintf("doc-%02d", i))
+		preDocs[i] = marshalDoc(i)
+	}
+	if _, err := col.InsertBatch(preIDs, preDocs); err != nil {
+		t.Fatalf("pre InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("pre Flush: %v", err)
+	}
+
+	// Evolve schema to append op_name, latency_ms, is_cached.
+	if added, err := col.ReconcileColumnSidecars(evolveCols); err != nil || added != len(evolveCols) {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v), want (%d, nil)", added, err, len(evolveCols))
+	}
+
+	// Post-evolution part: rows 10..19.
+	postIDs := make([][]byte, 10)
+	postDocs := make([][]byte, 10)
+	for i := 0; i < 10; i++ {
+		postIDs[i] = []byte(fmt.Sprintf("doc-%02d", 10+i))
+		postDocs[i] = marshalDoc(10 + i)
+	}
+	if _, err := col.InsertBatch(postIDs, postDocs); err != nil {
+		t.Fatalf("post InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("post Flush: %v", err)
+	}
+
+	assertExistingColumnReaders := func(t *testing.T, phase string) {
+		t.Helper()
+
+		// 1. RunTypedColumnInt64PredicateScan on existing column time_us across pre + post parts.
+		scanRes, err := col.RunTypedColumnInt64PredicateScan(TypedColumnInt64PredicateScanRequest{
+			Column: "time_us",
+			Kind:   TypedColumnInt64PredicateRange,
+			Low:    1005,
+			High:   1014,
+		})
+		if err != nil {
+			t.Fatalf("%s: RunTypedColumnInt64PredicateScan(time_us): %v", phase, err)
+		}
+		if len(scanRes.Rows) != 10 {
+			t.Fatalf("%s: int64 predicate scan rows=%d want 10", phase, len(scanRes.Rows))
+		}
+		if scanRes.Diagnostics.DirectTypedColumnAssetReads == 0 {
+			t.Fatalf("%s: expected direct typed_column_part reads, got diagnostics=%+v", phase, scanRes.Diagnostics)
+		}
+		seenDocs := make(map[string]int64, len(scanRes.Rows))
+		for _, r := range scanRes.Rows {
+			seenDocs[string(r.DocumentID)] = r.Value
+		}
+		for i := 5; i <= 14; i++ {
+			id := fmt.Sprintf("doc-%02d", i)
+			if got, ok := seenDocs[id]; !ok || got != int64(1000+i) {
+				t.Fatalf("%s: int64 scan doc %q = (%d, %v), want (%d, true)", phase, id, got, ok, 1000+i)
+			}
+		}
+
+		// 2. RunTypedColumnInt64PredicateAggregate on existing column time_us (Verify + CachedVerify).
+		const wantSum = int64(20*1000 + 19*20/2) // 20190
+		for _, integrity := range []ColumnAssetReadIntegrity{
+			ColumnAssetReadIntegrityVerify,
+			ColumnAssetReadIntegrityCachedVerify,
+		} {
+			aggRes, err := col.RunTypedColumnInt64PredicateAggregate(TypedColumnInt64PredicateAggregateRequest{
+				Column:                   "time_us",
+				Kind:                     TypedColumnInt64PredicateRange,
+				Low:                      1000,
+				High:                     1019,
+				ColumnAssetReadIntegrity: integrity,
+			})
+			if err != nil {
+				t.Fatalf("%s: RunTypedColumnInt64PredicateAggregate(time_us, %s): %v", phase, integrity, err)
+			}
+			if aggRes.Count != 20 || aggRes.Sum != wantSum {
+				t.Fatalf("%s: int64 aggregate(%s) = (count=%d sum=%d), want (20, %d)", phase, integrity, aggRes.Count, aggRes.Sum, wantSum)
+			}
+		}
+
+		// 3. RunTypedColumnStringPredicateScan on existing column kind across pre + post parts.
+		strRes, err := col.RunTypedColumnStringPredicateScan(TypedColumnStringPredicateScanRequest{
+			Column: "kind",
+			Kind:   TypedColumnStringPredicateEqual,
+			Value:  "span",
+		})
+		if err != nil {
+			t.Fatalf("%s: RunTypedColumnStringPredicateScan(kind): %v", phase, err)
+		}
+		if len(strRes.Rows) != 10 {
+			t.Fatalf("%s: string predicate scan rows=%d want 10", phase, len(strRes.Rows))
+		}
+		for _, r := range strRes.Rows {
+			if r.Value != "span" || len(r.DocumentID) == 0 {
+				t.Fatalf("%s: unexpected string scan row %+v", phase, r)
+			}
+		}
+
+		// 4. RunTypedColumnBoolPredicateAggregate on existing column is_error (Verify + CachedVerify).
+		for _, integrity := range []ColumnAssetReadIntegrity{
+			ColumnAssetReadIntegrityVerify,
+			ColumnAssetReadIntegrityCachedVerify,
+		} {
+			boolRes, err := col.RunTypedColumnBoolPredicateAggregate(TypedColumnBoolPredicateAggregateRequest{
+				Column:                   "is_error",
+				Kind:                     TypedColumnBoolPredicateEqual,
+				Value:                    true,
+				ColumnAssetReadIntegrity: integrity,
+			})
+			if err != nil {
+				t.Fatalf("%s: RunTypedColumnBoolPredicateAggregate(is_error, %s): %v", phase, integrity, err)
+			}
+			if boolRes.TrueCount != 10 {
+				t.Fatalf("%s: bool aggregate(%s) TrueCount=%d want 10", phase, integrity, boolRes.TrueCount)
+			}
+		}
+
+		// 5. RunColumnPhysicalQuery group_count on existing column kind.
+		qRes, err := col.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupCount,
+			GroupColumn: "kind",
+		})
+		if err != nil {
+			t.Fatalf("%s: RunColumnPhysicalQuery(group_count kind): %v", phase, err)
+		}
+		counts := make(map[string]int, len(qRes.Groups))
+		for _, g := range qRes.Groups {
+			counts[g.Key] = g.Count
+		}
+		if counts["span"] != 10 || counts["event"] != 10 {
+			t.Fatalf("%s: group_count(kind) = %+v, want span=10 event=10", phase, counts)
+		}
+	}
+
+	// Phase A: Before compaction — existing columns work across pre+post parts;
+	// queries directly targeting missing evolved columns fail closed with ErrColumnQueryPlanUnsupported.
+	assertExistingColumnReaders(t, "before_compaction")
+
+	if _, err := col.RunTypedColumnInt64PredicateScan(TypedColumnInt64PredicateScanRequest{
+		Column: "latency_ms",
+		Kind:   TypedColumnInt64PredicateRange,
+		Low:    10,
+		High:   29,
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("before_compaction: RunTypedColumnInt64PredicateScan(evolved latency_ms) err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+	for _, integrity := range []ColumnAssetReadIntegrity{
+		ColumnAssetReadIntegrityVerify,
+		ColumnAssetReadIntegrityCachedVerify,
+	} {
+		if _, err := col.RunTypedColumnInt64PredicateAggregate(TypedColumnInt64PredicateAggregateRequest{
+			Column:                   "latency_ms",
+			Kind:                     TypedColumnInt64PredicateRange,
+			Low:                      10,
+			High:                     29,
+			ColumnAssetReadIntegrity: integrity,
+		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			t.Fatalf("before_compaction: RunTypedColumnInt64PredicateAggregate(evolved latency_ms, %s) err=%v, want ErrColumnQueryPlanUnsupported", integrity, err)
+		}
+	}
+	if _, err := col.RunTypedColumnStringPredicateScan(TypedColumnStringPredicateScanRequest{
+		Column: "op_name",
+		Kind:   TypedColumnStringPredicateEqual,
+		Value:  "op_pre",
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("before_compaction: RunTypedColumnStringPredicateScan(evolved op_name) err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+	for _, integrity := range []ColumnAssetReadIntegrity{
+		ColumnAssetReadIntegrityVerify,
+		ColumnAssetReadIntegrityCachedVerify,
+	} {
+		if _, err := col.RunTypedColumnBoolPredicateAggregate(TypedColumnBoolPredicateAggregateRequest{
+			Column:                   "is_cached",
+			Kind:                     TypedColumnBoolPredicateEqual,
+			Value:                    true,
+			ColumnAssetReadIntegrity: integrity,
+		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			t.Fatalf("before_compaction: RunTypedColumnBoolPredicateAggregate(evolved is_cached, %s) err=%v, want ErrColumnQueryPlanUnsupported", integrity, err)
+		}
+	}
+
+	// Phase B: Compact parts -> all parts converge to evolved schema; BOTH
+	// existing AND evolved columns succeed on every typed reader.
+	if _, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+	}); err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+
+	assertExistingColumnReaders(t, "after_compaction")
+
+	latScan, err := col.RunTypedColumnInt64PredicateScan(TypedColumnInt64PredicateScanRequest{
+		Column: "latency_ms",
+		Kind:   TypedColumnInt64PredicateRange,
+		Low:    10,
+		High:   29,
+	})
+	if err != nil {
+		t.Fatalf("after_compaction: RunTypedColumnInt64PredicateScan(latency_ms): %v", err)
+	}
+	if len(latScan.Rows) != 20 {
+		t.Fatalf("after_compaction: latency_ms scan rows=%d want 20", len(latScan.Rows))
+	}
+
+	const wantLatencySum = int64(20*10 + 19*20/2) // 390
+	for _, integrity := range []ColumnAssetReadIntegrity{
+		ColumnAssetReadIntegrityVerify,
+		ColumnAssetReadIntegrityCachedVerify,
+	} {
+		latAgg, err := col.RunTypedColumnInt64PredicateAggregate(TypedColumnInt64PredicateAggregateRequest{
+			Column:                   "latency_ms",
+			Kind:                     TypedColumnInt64PredicateRange,
+			Low:                      10,
+			High:                     29,
+			ColumnAssetReadIntegrity: integrity,
+		})
+		if err != nil {
+			t.Fatalf("after_compaction: RunTypedColumnInt64PredicateAggregate(latency_ms, %s): %v", integrity, err)
+		}
+		if latAgg.Count != 20 || latAgg.Sum != wantLatencySum {
+			t.Fatalf("after_compaction: latency_ms aggregate(%s) = (count=%d sum=%d), want (20, %d)", integrity, latAgg.Count, latAgg.Sum, wantLatencySum)
+		}
+	}
+
+	opScan, err := col.RunTypedColumnStringPredicateScan(TypedColumnStringPredicateScanRequest{
+		Column: "op_name",
+		Kind:   TypedColumnStringPredicateEqual,
+		Value:  "op_pre",
+	})
+	if err != nil {
+		t.Fatalf("after_compaction: RunTypedColumnStringPredicateScan(op_name): %v", err)
+	}
+	if len(opScan.Rows) != 10 {
+		t.Fatalf("after_compaction: op_name scan rows=%d want 10", len(opScan.Rows))
+	}
+
+	for _, integrity := range []ColumnAssetReadIntegrity{
+		ColumnAssetReadIntegrityVerify,
+		ColumnAssetReadIntegrityCachedVerify,
+	} {
+		cachedAgg, err := col.RunTypedColumnBoolPredicateAggregate(TypedColumnBoolPredicateAggregateRequest{
+			Column:                   "is_cached",
+			Kind:                     TypedColumnBoolPredicateEqual,
+			Value:                    true,
+			ColumnAssetReadIntegrity: integrity,
+		})
+		if err != nil {
+			t.Fatalf("after_compaction: RunTypedColumnBoolPredicateAggregate(is_cached, %s): %v", integrity, err)
+		}
+		// Indices 0, 3, 6, 9, 12, 15, 18 -> 7 rows where i%3 == 0.
+		if cachedAgg.TrueCount != 7 {
+			t.Fatalf("after_compaction: is_cached aggregate(%s) TrueCount=%d want 7", integrity, cachedAgg.TrueCount)
+		}
+	}
+}
+
 func BenchmarkScanProjectedColumns_CoveredParts(b *testing.B) {
 	dir := b.TempDir()
 	d := evolveSidecarOpenDB(b, dir)

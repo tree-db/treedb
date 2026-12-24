@@ -1853,7 +1853,7 @@ func typedColumnAdapterInt64AggregatePartFromImage(opts typedColumnAdapterOption
 	if err != nil {
 		return nil, err
 	}
-	if err := validateTypedColumnAdapterInt64AggregateImage(part, adapterColumn, opts.SchemaVersion); err != nil {
+	if err := validateTypedColumnAdapterInt64AggregateImageWithEvolution(part, adapterColumn, opts.SchemaVersion, opts.AllowSchemaEvolution, opts.SchemaEvolutionConfig); err != nil {
 		return nil, err
 	}
 	if got, ok := part.Columns[adapterColumn.Definition.Name]; ok {
@@ -1863,10 +1863,15 @@ func typedColumnAdapterInt64AggregatePartFromImage(opts typedColumnAdapterOption
 }
 
 func validateTypedColumnAdapterInt64AggregateImage(part *typedcolumn.ColumnPart, adapterColumn typedColumnAdapterColumn, schemaVersion uint32) error {
+	return validateTypedColumnAdapterInt64AggregateImageWithEvolution(part, adapterColumn, schemaVersion, false, nil)
+}
+
+func validateTypedColumnAdapterInt64AggregateImageWithEvolution(part *typedcolumn.ColumnPart, adapterColumn typedColumnAdapterColumn, schemaVersion uint32, allowEvolution bool, cfg *ColumnStoreConfig) error {
 	if part == nil {
 		return errors.New("collections: typed-column int64 aggregate nil image part")
 	}
-	if schemaVersion != 0 && part.Descriptor.SchemaVersion != schemaVersion {
+	isPreEvolution := schemaVersion != 0 && part.Descriptor.SchemaVersion != schemaVersion
+	if isPreEvolution && (!allowEvolution || !typedColumnSchemaVersionMatchesEvolution(part.Descriptor.SchemaVersion, schemaVersion, cfg)) {
 		return fmt.Errorf("collections: typed-column adapter image schema_version=%d want %d", part.Descriptor.SchemaVersion, schemaVersion)
 	}
 	primary, ok := part.Columns[typedColumnAdapterPrimaryIDColumn]
@@ -1878,6 +1883,9 @@ func validateTypedColumnAdapterInt64AggregateImage(part *typedcolumn.ColumnPart,
 	}
 	got, ok := part.Columns[adapterColumn.Definition.Name]
 	if !ok {
+		if isPreEvolution {
+			return fmt.Errorf("%w: pre-evolution typed_column_part missing column %q", ErrColumnQueryPlanUnsupported, adapterColumn.Definition.Name)
+		}
 		return fmt.Errorf("collections: typed-column int64 aggregate image missing column %q", adapterColumn.Definition.Name)
 	}
 	if err := typedColumnAdapterValidateStoredDefinition(adapterColumn.Field, adapterColumn.Definition, got.Definition, "typed-column int64 aggregate image column"); err != nil {
@@ -1905,7 +1913,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		}
 		return nil, err
 	}
-	if err := validateTypedColumnAdapterImageSchema(part, columns, opts.SchemaVersion); err != nil {
+	if err := validateTypedColumnAdapterImageSchemaWithEvolution(part, columns, opts.SchemaVersion, opts.AllowSchemaEvolution, opts.SchemaEvolutionConfig); err != nil {
 		if prepareDiagnostics != nil {
 			prepareDiagnostics.AdapterNanos += time.Since(phaseStart).Nanoseconds()
 		}
@@ -1931,7 +1939,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		}
 		return nil, err
 	}
-	if err := validateTypedColumnAdapterMetadata(dictionaries, columns); err != nil {
+	if err := validateTypedColumnAdapterMetadataForPart(dictionaries, columns, part); err != nil {
 		if prepareDiagnostics != nil {
 			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 		}
@@ -1939,7 +1947,10 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 	}
 	for i := range columns {
 		if columns[i].Field.ValueType == ColumnStoreValueString {
-			partColumn := part.Columns[columns[i].Definition.Name]
+			partColumn, hasPartCol := part.Columns[columns[i].Definition.Name]
+			if !hasPartCol {
+				continue
+			}
 			dict := dictionaries[columns[i].Definition.Name]
 			if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
 				return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", columns[i].Definition.Name)
@@ -2223,6 +2234,22 @@ func validateTypedColumnAdapterImageSchemaWithEvolution(part *typedcolumn.Column
 	return validateTypedColumnAdapterImageSchema(part, columns, schemaVersion)
 }
 
+func typedColumnAdapterImageSchemaVersion(raw []byte) (uint32, error) {
+	img, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return 0, err
+	}
+	cp, err := typedcolumn.ColumnPartFromImageWithOptions(img, typedcolumn.ColumnPartImageReadOptions{
+		IncludeRowLocators:       false,
+		ValidateRowLocators:      false,
+		IncludeAggregateMetadata: false,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return cp.Descriptor.SchemaVersion, nil
+}
+
 func (p *typedColumnAdapterPart) buildImage() (typedcolumn.ColumnPartImage, error) {
 	if p == nil || p.Part == nil {
 		return typedcolumn.ColumnPartImage{}, errors.New("collections: nil typed-column adapter part")
@@ -2300,13 +2327,45 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 	return imageOpts
 }
 
+func typedColumnAdapterOptionsForPhysicalQueryPlan(plan columnTypedColumnPhysicalQueryPlan, schemaHash uint64, dictModes map[string]typedColumnAdapterDictionaryMode) typedColumnAdapterOptions {
+	return typedColumnAdapterOptions{
+		Fields:                plan.Fields,
+		SchemaVersion:         uint32(schemaHash),
+		DictionaryModes:       dictModes,
+		AllowSchemaEvolution:  plan.EvolutionConfig != nil && plan.EvolutionConfig.RetainedPayload == ColumnRetainedPayloadFull,
+		SchemaEvolutionConfig: plan.EvolutionConfig,
+	}
+}
+
+func validateTypedColumnPhysicalQueryPlanPartColumns(plan columnTypedColumnPhysicalQueryPlan, adapterPart *typedColumnAdapterPart) error {
+	if adapterPart == nil || !adapterPart.isPreEvolution() {
+		return nil
+	}
+	for i, selected := range plan.Selected {
+		if !selected || i >= len(plan.Fields) {
+			continue
+		}
+		name := plan.Fields[i].Name
+		if name == "" {
+			name = plan.Fields[i].Path
+		}
+		if !adapterPart.hasPhysicalColumn(name) {
+			return fmt.Errorf("%w: pre-evolution typed_column_part missing column %q", ErrColumnQueryPlanUnsupported, name)
+		}
+	}
+	return nil
+}
+
 func decodeTypedColumnPhysicalQuerySortedGroupedDistinctPart(plan columnTypedColumnPhysicalQueryPlan, schemaHash uint64, typedRef, physical columnManifestAssetRefForScan, raw []byte, includePhysicalRows bool) (columnTypedColumnPhysicalQueryPart, error) {
 	image, err := typedcolumn.ParseColumnPartImage(raw)
 	if err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
-	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptions{Fields: plan.Fields, SchemaVersion: uint32(schemaHash)}, image)
+	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, nil), image)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	summary := typedColumnAdapterImageSummary{PartID: image.PartID, Rows: image.Rows, Sections: len(image.Sections), SectionBytes: typedColumnPhysicalQueryImageSectionBytes(image), SortKey: columnSortKeysFromTypedColumnSortKeys(adapterPart.Part.Descriptor.SortKey)}
@@ -2562,12 +2621,15 @@ func decodeTypedColumnPhysicalQueryDenseGroupCountPart(plan columnTypedColumnPhy
 	if err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
-	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocatorsWithDiagnostics(typedColumnAdapterOptions{
-		Fields:          plan.Fields,
-		SchemaVersion:   uint32(schemaHash),
-		DictionaryModes: columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn}, nil),
-	}, image, prepareDiagnostics)
+	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocatorsWithDiagnostics(
+		typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn}, nil)),
+		image,
+		prepareDiagnostics,
+	)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	summary := typedColumnAdapterImageSummary{PartID: image.PartID, Rows: image.Rows, Sections: len(image.Sections), SectionBytes: typedColumnPhysicalQueryImageSectionBytes(image), SortKey: columnSortKeysFromTypedColumnSortKeys(adapterPart.Part.Descriptor.SortKey)}
@@ -2692,6 +2754,7 @@ func decodeTypedColumnPhysicalQueryDensePartFromRanges(plan columnTypedColumnPhy
 	}
 	prepared, diag, err := typedColumnPreparePartStateFromRangesWithOptions(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, plan.Fields, schemaHash, requests, reader.readRange, nil, typedColumnPreparePartStateOptions{
 		CoalescePreparedMetadataReads: true,
+		EvolutionConfig:               plan.EvolutionConfig,
 	})
 	if prepareDiagnostics != nil {
 		prepareDiagnostics.ReadImageNanos += diag.ReadImageNanos
@@ -5262,8 +5325,11 @@ func decodeTypedColumnPhysicalQueryTimeOrderTopKPart(plan columnTypedColumnPhysi
 	if err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
-	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptions{Fields: plan.Fields, SchemaVersion: uint32(schemaHash)}, image)
+	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, nil), image)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	summary := typedColumnAdapterImageSummary{PartID: image.PartID, Rows: image.Rows, Sections: len(image.Sections), SectionBytes: typedColumnPhysicalQueryImageSectionBytes(image), SortKey: columnSortKeysFromTypedColumnSortKeys(adapterPart.Part.Descriptor.SortKey)}
@@ -5496,6 +5562,7 @@ func decodeTypedColumnPhysicalQueryTimeOrderTopKPartMetaFromRanges(plan columnTy
 	}
 	prepared, diag, err := typedColumnPreparePartStateFromRangesWithOptions(input.typedRef.Ref, input.physical.Ref, input.typedRef.Rows, input.physical.Rows, plan.Fields, schemaHash, requests, reader.readRange, nil, typedColumnPreparePartStateOptions{
 		CoalescePreparedMetadataReads: true,
+		EvolutionConfig:               plan.EvolutionConfig,
 	})
 	if prepareDiagnostics != nil {
 		prepareDiagnostics.ReadImageNanos += diag.ReadImageNanos
@@ -6009,12 +6076,14 @@ func decodeTypedColumnPhysicalQueryDenseInt64SpanPart(plan columnTypedColumnPhys
 	if err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
-	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptions{
-		Fields:          plan.Fields,
-		SchemaVersion:   uint32(schemaHash),
-		DictionaryModes: columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn}, plan.PredicateSpecs),
-	}, image)
+	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(
+		typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn}, plan.PredicateSpecs)),
+		image,
+	)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	summary := typedColumnAdapterImageSummary{PartID: image.PartID, Rows: image.Rows, Sections: len(image.Sections), SectionBytes: typedColumnPhysicalQueryImageSectionBytes(image), SortKey: columnSortKeysFromTypedColumnSortKeys(adapterPart.Part.Descriptor.SortKey)}
@@ -6148,12 +6217,14 @@ func decodeTypedColumnPhysicalQueryDenseGroupCountDistinctPart(plan columnTypedC
 	if err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
-	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(typedColumnAdapterOptions{
-		Fields:          plan.Fields,
-		SchemaVersion:   uint32(schemaHash),
-		DictionaryModes: columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn, plan.DistinctColumn}, plan.PredicateSpecs),
-	}, image)
+	adapterPart, err := typedColumnAdapterPartFromImageWithoutRowLocators(
+		typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, columnTypedColumnPhysicalQueryAdapterDictionaryModes(plan, []string{plan.GroupColumn, plan.DistinctColumn}, plan.PredicateSpecs)),
+		image,
+	)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	summary := typedColumnAdapterImageSummary{PartID: image.PartID, Rows: image.Rows, Sections: len(image.Sections), SectionBytes: typedColumnPhysicalQueryImageSectionBytes(image), SortKey: columnSortKeysFromTypedColumnSortKeys(adapterPart.Part.Descriptor.SortKey)}
@@ -9513,10 +9584,18 @@ type typedColumnStringPredicatePreparedPart struct {
 }
 
 func typedColumnAdapterPrepareInt64PredicateScanPart(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
-	return typedColumnAdapterPrepareInt64PredicatePart(fields, raw, refPartID, typedRows, physicalRows, schemaHash, column, "scan", typedColumnAdapterPartFromImageForInt64PredicateScan)
+	return typedColumnAdapterPrepareInt64PredicatePartWithEvolution(fields, raw, refPartID, typedRows, physicalRows, schemaHash, column, "scan", typedColumnAdapterPartFromImageForInt64PredicateScan, nil)
+}
+
+func typedColumnAdapterPrepareInt64PredicateScanPartWithEvolution(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string, evolutionCfg *ColumnStoreConfig) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
+	return typedColumnAdapterPrepareInt64PredicatePartWithEvolution(fields, raw, refPartID, typedRows, physicalRows, schemaHash, column, "scan", typedColumnAdapterPartFromImageForInt64PredicateScan, evolutionCfg)
 }
 
 func typedColumnAdapterPrepareInt64PredicateAggregatePart(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
+	return typedColumnAdapterPrepareInt64PredicateAggregatePartWithEvolution(fields, raw, refPartID, typedRows, physicalRows, schemaHash, column, nil)
+}
+
+func typedColumnAdapterPrepareInt64PredicateAggregatePartWithEvolution(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string, evolutionCfg *ColumnStoreConfig) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
 	adapterColumn, ok, err := typedColumnInt64PredicateAdapterColumn(fields, column)
 	if err != nil {
 		return nil, typedColumnAdapterColumn{}, 0, err
@@ -9543,11 +9622,17 @@ func typedColumnAdapterPrepareInt64PredicateAggregatePart(fields []TypedStorageF
 	if image.PartID != refPartID || image.Rows != typedRows || image.Rows != physicalRows {
 		return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("collections: typed_column_part aggregate image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d physical_rows=%d", image.PartID, refPartID, image.Rows, typedRows, physicalRows)
 	}
-	adapterPart, err := typedColumnAdapterInt64AggregatePartFromImage(typedColumnAdapterOptions{Fields: []TypedStorageField{adapterColumn.Field}, SchemaVersion: uint32(schemaHash)}, image, adapterColumn)
+	allowEvolution := evolutionCfg != nil && evolutionCfg.RetainedPayload == ColumnRetainedPayloadFull
+	adapterPart, err := typedColumnAdapterInt64AggregatePartFromImage(typedColumnAdapterOptions{
+		Fields:                []TypedStorageField{adapterColumn.Field},
+		SchemaVersion:         uint32(schemaHash),
+		AllowSchemaEvolution:  allowEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
+	}, image, adapterColumn)
 	if err != nil {
 		return nil, typedColumnAdapterColumn{}, 0, err
 	}
-	if adapterPart.Part.Descriptor.SchemaVersion != uint32(schemaHash) {
+	if !typedColumnSchemaVersionMatchesEvolution(adapterPart.Part.Descriptor.SchemaVersion, uint32(schemaHash), evolutionCfg) {
 		return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("collections: typed_column_part schema_version=%d want %d", adapterPart.Part.Descriptor.SchemaVersion, uint32(schemaHash))
 	}
 	if len(adapterPart.Columns) == 1 {
@@ -9899,6 +9984,10 @@ func typedColumnAdapterColumnOffsetsListSections(image typedcolumn.ColumnPartIma
 }
 
 func typedColumnAdapterPrepareInt64PredicatePart(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string, operation string, decode typedColumnAdapterPartImageDecoder) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
+	return typedColumnAdapterPrepareInt64PredicatePartWithEvolution(fields, raw, refPartID, typedRows, physicalRows, schemaHash, column, operation, decode, nil)
+}
+
+func typedColumnAdapterPrepareInt64PredicatePartWithEvolution(fields []TypedStorageField, raw []byte, refPartID uint64, typedRows int, physicalRows int, schemaHash uint64, column string, operation string, decode typedColumnAdapterPartImageDecoder, evolutionCfg *ColumnStoreConfig) (*typedColumnAdapterPart, typedColumnAdapterColumn, int, error) {
 	adapterColumn, ok, err := typedColumnInt64PredicateAdapterColumn(fields, column)
 	if err != nil {
 		return nil, typedColumnAdapterColumn{}, 0, err
@@ -9925,12 +10014,24 @@ func typedColumnAdapterPrepareInt64PredicatePart(fields []TypedStorageField, raw
 	if image.PartID != refPartID || image.Rows != typedRows || image.Rows != physicalRows {
 		return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("collections: typed_column_part %s image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d physical_rows=%d", operation, image.PartID, refPartID, image.Rows, typedRows, physicalRows)
 	}
-	adapterPart, err := decode(typedColumnAdapterOptions{Fields: fields, SchemaVersion: uint32(schemaHash)}, image)
+	allowEvolution := evolutionCfg != nil && evolutionCfg.RetainedPayload == ColumnRetainedPayloadFull
+	adapterPart, err := decode(typedColumnAdapterOptions{
+		Fields:                fields,
+		SchemaVersion:         uint32(schemaHash),
+		AllowSchemaEvolution:  allowEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
+	}, image)
 	if err != nil {
 		return nil, typedColumnAdapterColumn{}, 0, err
 	}
-	if adapterPart.Part.Descriptor.SchemaVersion != uint32(schemaHash) {
+	if !typedColumnSchemaVersionMatchesEvolution(adapterPart.Part.Descriptor.SchemaVersion, uint32(schemaHash), evolutionCfg) {
 		return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("collections: typed_column_part schema_version=%d want %d", adapterPart.Part.Descriptor.SchemaVersion, uint32(schemaHash))
+	}
+	if !adapterPart.hasPhysicalColumn(adapterColumn.Definition.Name) {
+		if adapterPart.isPreEvolution() {
+			return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("%w: pre-evolution typed_column_part missing column %q", ErrColumnQueryPlanUnsupported, adapterColumn.Definition.Name)
+		}
+		return nil, typedColumnAdapterColumn{}, 0, fmt.Errorf("collections: typed-column int64 predicate %s missing column %q", operation, adapterColumn.Definition.Name)
 	}
 	for _, candidate := range adapterPart.Columns {
 		if candidate.Definition.Name == adapterColumn.Definition.Name {

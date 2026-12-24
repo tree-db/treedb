@@ -1871,7 +1871,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if len(preNames) > 0 {
 				effectiveSkipPre := skipPre
 				if partMissingAnyPre {
-					effectiveSkipPre = markMissingProjectedColumnsInSkipMask(part, preNames, skipPre, &ws.skipPre)
+					effectiveSkipPre = markMissingProjectedColumnsInSkipMask(part, preNames, skipPre, &ws.physSkipPre)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
 					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre); err != nil {
@@ -2053,7 +2053,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if len(payloadNames) > 0 {
 				effectiveSkipPayload := skipPayload
 				if partMissingAnyPayload {
-					effectiveSkipPayload = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.skipPayload)
+					effectiveSkipPayload = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.physSkipPayload)
 				}
 				if usedLazy && pview.sectionScoped && lc != nil {
 					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload); err != nil {
@@ -2154,7 +2154,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		} else {
 			effectiveSkipResolved := skipResolved
 			if partMissingAnyResolved {
-				effectiveSkipResolved = markMissingProjectedColumnsInSkipMask(part, resolvedNames, skipResolved, &ws.skipResolved)
+				effectiveSkipResolved = markMissingProjectedColumnsInSkipMask(part, resolvedNames, skipResolved, &ws.physSkipResolved)
 			}
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
 				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved); err != nil {
@@ -2523,6 +2523,9 @@ type projectedWorkerState struct {
 	skipResolved                  []bool
 	skipPre                       []bool
 	skipPayload                   []bool
+	physSkipResolved              []bool
+	physSkipPre                   []bool
+	physSkipPayload               []bool
 	skipUnion                     []bool
 }
 
@@ -2775,6 +2778,9 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 	ws.skipResolved = ws.skipResolved[:0]
 	ws.skipPre = ws.skipPre[:0]
 	ws.skipPayload = ws.skipPayload[:0]
+	ws.physSkipResolved = ws.physSkipResolved[:0]
+	ws.physSkipPre = ws.physSkipPre[:0]
+	ws.physSkipPayload = ws.physSkipPayload[:0]
 	ws.skipUnion = ws.skipUnion[:0]
 	projectedWorkerStatePool.Put(ws)
 }

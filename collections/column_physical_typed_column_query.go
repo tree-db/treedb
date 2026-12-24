@@ -58,6 +58,7 @@ type columnTypedColumnPhysicalQueryPlan struct {
 	DenseInt64Span          bool
 	TimeOrderTopK           bool
 	NullableStringValues    bool
+	EvolutionConfig         *ColumnStoreConfig
 }
 
 type columnTypedColumnDenseGroupCountPart struct {
@@ -2959,6 +2960,10 @@ func planColumnTypedColumnPhysicalQuery(cfg ColumnStoreConfig, req ColumnPhysica
 	plan.ValueColumn = req.ValueColumn
 	plan.DistinctColumn = req.DistinctColumn
 	plan.SortKey = sortKey
+	if cfg.Enabled && cfg.RetainedPayload == ColumnRetainedPayloadFull && len(cfg.Columns) > 1 {
+		cfgCopy := cfg.copy()
+		plan.EvolutionConfig = &cfgCopy
+	}
 	plan.ProjectedColumns = make([]string, 0, len(requiredTypes))
 	for column := range requiredTypes {
 		plan.ProjectedColumns = append(plan.ProjectedColumns, column)
@@ -3132,8 +3137,11 @@ func columnSortKeysEqual(left, right []ColumnSortKey) bool {
 }
 
 func decodeTypedColumnPhysicalQueryPart(plan columnTypedColumnPhysicalQueryPlan, schemaHash uint64, typedRef, physical columnManifestAssetRefForScan, raw []byte, includePhysicalRows bool) (columnTypedColumnPhysicalQueryPart, error) {
-	adapterPart, summary, err := typedColumnAdapterPartFromBytesForReconstructionWithSummary(typedColumnAdapterOptions{Fields: plan.Fields, SchemaVersion: uint32(schemaHash)}, raw)
+	adapterPart, summary, err := typedColumnAdapterPartFromBytesForReconstructionWithSummary(typedColumnAdapterOptionsForPhysicalQueryPlan(plan, schemaHash, nil), raw)
 	if err != nil {
+		return columnTypedColumnPhysicalQueryPart{}, err
+	}
+	if err := validateTypedColumnPhysicalQueryPlanPartColumns(plan, adapterPart); err != nil {
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 	if summary.PartID != typedRef.Ref.PartID || summary.Rows != typedRef.Rows {

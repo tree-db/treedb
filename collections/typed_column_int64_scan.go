@@ -659,7 +659,7 @@ func (c *Collection) runTypedColumnInt64PredicateScanDirect(view columnPhysicalS
 		rawScratch = raw
 		result.Diagnostics.DirectTypedColumnAssetReads++
 		result.Diagnostics.PhysicalBytesScanned += int64(len(raw))
-		adapterPart, adapterColumn, manifestBytes, err := typedColumnAdapterPrepareInt64PredicateScanPart(fields, raw, typedRef.Ref.PartID, typedRef.Rows, physical.Rows, cfg.SchemaHash, req.Column)
+		adapterPart, adapterColumn, manifestBytes, err := typedColumnAdapterPrepareInt64PredicateScanPartWithEvolution(fields, raw, typedRef.Ref.PartID, typedRef.Rows, physical.Rows, cfg.SchemaHash, req.Column, columnPhysicalScanEvolutionConfig(view))
 		if err != nil {
 			return result, fmt.Errorf("collections: typed-column int64 predicate decode generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 		}
@@ -696,7 +696,8 @@ func (c *Collection) runTypedColumnInt64PredicateScanDirect(view columnPhysicalS
 			rawScratch = physicalRaw
 			result.Diagnostics.PhysicalBytesScanned += int64(len(physicalRaw))
 			result.Diagnostics.PhysicalRowIDLookups++
-			ids, err := typedColumnInt64PredicatePhysicalRowIDs(physicalRaw, physical.Ref, view.CollectionName, view.Config, physical.Rows, result.Rows[matchedStart:])
+			partCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, physicalRaw)
+			ids, err := typedColumnInt64PredicatePhysicalRowIDs(physicalRaw, physical.Ref, view.CollectionName, partCfg, physical.Rows, result.Rows[matchedStart:])
 			if err != nil {
 				return result, fmt.Errorf("collections: typed-column int64 predicate physical id decode generation=%d part_id=%d: %w", physical.Ref.Generation, physical.Ref.PartID, err)
 			}
@@ -1001,7 +1002,7 @@ func (s *TypedColumnInt64PredicateAggregateSession) runFullAssetAggregatePart(ty
 	result.Diagnostics.FullAssetReads++
 	result.Diagnostics.FullAssetBytes += uint64(len(raw))
 	result.Diagnostics.PhysicalBytesScanned += int64(len(raw))
-	adapterPart, adapterColumn, manifestBytes, err := typedColumnAdapterPrepareInt64PredicateAggregatePart(s.fields, raw, typedRef.Ref.PartID, typedRef.Rows, physical.Rows, s.schemaHash, s.req.Column)
+	adapterPart, adapterColumn, manifestBytes, err := typedColumnAdapterPrepareInt64PredicateAggregatePartWithEvolution(s.fields, raw, typedRef.Ref.PartID, typedRef.Rows, physical.Rows, s.schemaHash, s.req.Column, columnPhysicalScanEvolutionConfig(s.view))
 	if err != nil {
 		return rawScratch, fmt.Errorf("collections: typed-column int64 predicate aggregate decode generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 	}

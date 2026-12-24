@@ -212,9 +212,15 @@ func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) 
 	return out
 }
 
-func resolveZoneLit(e *Expr, _ []Value) Value {
+func resolveZoneLit(e *Expr, params []Value) Value {
+	if e == nil {
+		return NullValue()
+	}
 	if e.Kind == ExprLiteral {
 		return e.Lit
+	}
+	if e.Kind == ExprParamRef && e.ParamIndex >= 0 && e.ParamIndex < len(params) {
+		return params[e.ParamIndex]
 	}
 	return NullValue()
 }

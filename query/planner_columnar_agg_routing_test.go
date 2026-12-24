@@ -540,6 +540,90 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("indexed dictionary:false string GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
 	}
 
+	// 8j. Skewed non-unique integer index (WHERE seq = 1 where granules span [0..3]) ->
+	// integer min/max cannot prune rare values inside range, so MUST preserve RouteIndexedRowScan.
+	planIntEq, err := Compile(colCompDouble, mgrCompDouble, QueryPlan{
+		CollectionName: "w2_gb_comp_double",
+		Filter:         Eq(Field("seq"), Lit(Int64Value(1))),
+		GroupBy:        baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(non-unique int eq): %v", err)
+	}
+	if got := planIntEq.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("non-unique int eq GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 8k. Bound parameter ($1) literal-vs-parameter zone pruning & result parity.
+	planParam, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("tenant_id"), &Expr{Kind: ExprParamRef, ParamIndex: 0}),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{Params: []Value{StringValue("t1")}})
+	if err != nil {
+		t.Fatalf("Compile(param eq): %v", err)
+	}
+	if got := planParam.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("param GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	if zpreds := planParam.extractColumnarZonePredicates(); len(zpreds) == 0 || zpreds[0].StrVal != "t1" {
+		t.Fatalf("param extractColumnarZonePredicates=%+v, want StrVal=\"t1\"", zpreds)
+	}
+	resParam, err := planParam.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(param eq): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "param GROUP BY", resParam.Rows, wantExplicit.Rows)
+
+	// 8l. Cross-namespace Name/Path collision on grouping key (group_key stored as "bucket",
+	// later field has path "bucket" -> row_asset) MUST fail closed to RouteIndexedRowScan.
+	metaColCollisionJSON := fmt.Sprintf(`{
+		"name": "w2_gb_col_collision",
+		"indexes": [
+			{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "bucket", "path": "group_key", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "other_bucket", "path": "bucket", "value_type": "string", "owner": %q},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`, string(collections.TypedStorageOwnerRowAsset))
+	collDocs := [][]byte{
+		[]byte(`{"tenant_id":"t1","group_key":"real_g","bucket":"wrong_b","amount":15}`),
+		[]byte(`{"tenant_id":"t1","group_key":"real_g","bucket":"wrong_b","amount":25}`),
+	}
+	colColl, mgrColl := w2GroupByRoutingOpenCollection(t, metaColCollisionJSON, collDocs)
+	planColl, err := Compile(colColl, mgrColl, QueryPlan{
+		CollectionName: "w2_gb_col_collision",
+		Filter:         Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "gk", Expr: Field("group_key")}},
+			Aggs: []AggSpec{
+				{Name: "cnt", Op: AggCountStar},
+				{Name: "sum_amt", Op: AggSum, Expr: Field("amount")},
+			},
+		},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(name/path collision): %v", err)
+	}
+	if got := planColl.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("name/path collision GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+	resColl, err := planColl.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(name/path collision): %v", err)
+	}
+	if len(resColl.Rows) != 1 || string(resColl.Rows[0].Values[0].Bytes) != "real_g" || resColl.Rows[0].Values[1].I64 != 2 || resColl.Rows[0].Values[2].I64 != 40 {
+		t.Fatalf("name/path collision rows=%+v, want [real_g 2 40]", resColl.Rows)
+	}
+
 	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	refCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})

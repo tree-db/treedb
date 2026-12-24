@@ -473,6 +473,13 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 		db.writeMu.Lock()
 		defer db.writeMu.Unlock()
 	}
+	if db.vacuumCutoverInProgress.Load() {
+		// Online vacuum holds durablePublishMu across its final replacement sync
+		// and will reacquire writeMu to install a fresh index. Skip opportunistic
+		// fallback convergence here so we never invert writeMu -> durablePublishMu
+		// against vacuum's durablePublishMu -> writeMu reacquisition.
+		return nil
+	}
 	if db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() {
 		return nil
 	}
@@ -658,6 +665,7 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 		// Vacuum replaces the publication runtime while holding writeMu and db.mu.
 		// Keep its cutover out through the matching durable-slot sample.
 		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime := db.rootPublication
 		visible := db.state.Load()
@@ -702,6 +710,7 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 			afterPublish()
 		}
 		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime = db.rootPublication
 		refreshed := db.state.Load()
@@ -775,6 +784,7 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 	refreshedAny := false
 	for pass := 0; pass < 2; pass++ {
 		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime := db.rootPublication
 		visible := db.state.Load()
@@ -856,6 +866,7 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 		// superseded slot's StableResourceSet (and its identity pins) are
 		// released before checking the remaining slot or returning to GC.
 		db.writeMu.RLock()
+		db.waitForVacuumCutoverReadLocked()
 		db.mu.RLock()
 		runtime = db.rootPublication
 		after := db.state.Load()

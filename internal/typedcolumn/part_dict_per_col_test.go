@@ -952,3 +952,61 @@ func TestI4PerColDictSectionByteAccounting(t *testing.T) {
 		}
 	})
 }
+
+func TestParseIndexedDictionaryTable_FSSTMinRaw(t *testing.T) {
+	buildPayload := func(entryCount uint32, rawLen uint64) []byte {
+		var buf []byte
+		name := "OpenstatAdID"
+		// header: magic(4) + version(2) + reserved(2) + count(4) = 12 bytes
+		var hdr [dictionaryIndexedHeaderBytes]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], dictionaryDenseMagic)
+		binary.LittleEndian.PutUint16(hdr[4:6], dictionaryIndexedVersion)
+		binary.LittleEndian.PutUint32(hdr[8:12], 1)
+		buf = append(buf, hdr[:]...)
+		var nameLen [4]byte
+		binary.LittleEndian.PutUint32(nameLen[:], uint32(len(name)))
+		buf = append(buf, nameLen[:]...)
+		buf = append(buf, name...)
+		var entry [32]byte
+		binary.LittleEndian.PutUint32(entry[0:4], entryCount)
+		binary.LittleEndian.PutUint16(entry[4:6], dictionaryIndexedFlagFSST)
+		binary.LittleEndian.PutUint16(entry[6:8], uint16(CompressionNone))
+		off := uint64(len(buf) + len(entry))
+		binary.LittleEndian.PutUint64(entry[8:16], off)
+		binary.LittleEndian.PutUint64(entry[16:24], rawLen)
+		binary.LittleEndian.PutUint64(entry[24:32], rawLen)
+		buf = append(buf, entry[:]...)
+		buf = append(buf, make([]byte, rawLen)...)
+		return buf
+	}
+
+	t.Run("compact_fsst_below_12b_per_entry_accepted", func(t *testing.T) {
+		// Matches real ClickBench cb-10m OpenstatAdID: 1090 entries in 9038 bytes (~8.29 B/entry).
+		payload := buildPayload(1090, 9038)
+		dec := columnPartImageDecoder{data: payload, offset: dictionaryIndexedHeaderBytes}
+		table, err := parseIndexedDictionaryTable(payload, &dec, 1)
+		if err != nil {
+			t.Fatalf("parseIndexedDictionaryTable rejected valid compact FSST dict: %v", err)
+		}
+		if len(table) != 1 || table[0].flags != dictionaryIndexedFlagFSST || table[0].entryCount != 1090 || table[0].rawLen != 9038 {
+			t.Fatalf("unexpected parsed table: %+v", table)
+		}
+	})
+
+	t.Run("truncated_fsst_below_header_plus_entries_rejected", func(t *testing.T) {
+		minRaw := uint64(dictionaryFSSTHeaderBytes) + 1 + 1090
+		payload := buildPayload(1090, minRaw-1)
+		dec := columnPartImageDecoder{data: payload, offset: dictionaryIndexedHeaderBytes}
+		if _, err := parseIndexedDictionaryTable(payload, &dec, 1); err == nil || !strings.Contains(err.Error(), "exceeds raw bytes") {
+			t.Fatalf("err=%v want exceeds raw bytes", err)
+		}
+	})
+
+	t.Run("empty_fsst_allowed", func(t *testing.T) {
+		payload := buildPayload(0, 0)
+		dec := columnPartImageDecoder{data: payload, offset: dictionaryIndexedHeaderBytes}
+		if _, err := parseIndexedDictionaryTable(payload, &dec, 1); err != nil {
+			t.Fatalf("parseIndexedDictionaryTable rejected empty FSST dict: %v", err)
+		}
+	})
+}

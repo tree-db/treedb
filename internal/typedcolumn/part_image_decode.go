@@ -3989,6 +3989,14 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 			}
 		}
 		switch flags {
+		case dictionaryIndexedFlagFSST:
+			minRaw := uint64(0)
+			if entryCount > 0 {
+				minRaw = uint64(dictionaryFSSTHeaderBytes) + 1 + uint64(entryCount)
+			}
+			if minRaw > uint64(rawLen) {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		case dictionaryIndexedFlagFrontCoded:
 			minRaw := uint64(0)
 			if entryCount > 0 || rawLen > 0 {

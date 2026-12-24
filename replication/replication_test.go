@@ -1406,6 +1406,84 @@ func TestStateApplierApplyBatch_OnlyDuplicatesAndResponseNonAliasing(t *testing.
 	}
 }
 
+func TestStateApplierApplyBatch_CancelBetweenEnvelopesAndBeforeCommit(t *testing.T) {
+	cases := []struct {
+		name      string
+		cancelAt  int
+		wantCalls int
+	}{
+		{name: "cancel_first_callback", cancelAt: 0, wantCalls: 1},
+		{name: "cancel_final_callback", cancelAt: 1, wantCalls: 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t, t.TempDir())
+			defer func() { _ = db.Close() }()
+
+			applier, err := replication.NewStateApplier(db, replication.Options{})
+			if err != nil {
+				t.Fatalf("NewStateApplier: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			envs := []replication.CommandEnvelope{
+				{
+					Version:        replication.EnvelopeVersionV1,
+					Watermark:      replication.Watermark{PartitionID: "p-cancel", Epoch: 1, Term: 1, Index: 1},
+					IdempotencyKey: "k1",
+					Payload:        []byte("v1"),
+				},
+				{
+					Version:        replication.EnvelopeVersionV1,
+					Watermark:      replication.Watermark{PartitionID: "p-cancel", Epoch: 1, Term: 1, Index: 2},
+					IdempotencyKey: "k2",
+					Payload:        []byte("v2"),
+				},
+			}
+
+			calls := 0
+			_, err = applier.ApplyBatch(ctx, envs, func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+				idx := calls
+				calls++
+				if err := batch.Set([]byte("kv/"+env.IdempotencyKey), env.Payload); err != nil {
+					return nil, err
+				}
+				if idx == tc.cancelAt {
+					cancel()
+				}
+				return env.Payload, nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ApplyBatch err = %v, want context.Canceled", err)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("callback calls = %d, want %d", calls, tc.wantCalls)
+			}
+
+			for _, k := range []string{"kv/k1", "kv/k2"} {
+				if val, gerr := db.Get([]byte(k)); gerr != nil || len(val) != 0 {
+					t.Fatalf("db.Get(%q) = (%q, %v), want empty/nil (uncommitted)", k, val, gerr)
+				}
+			}
+			for _, ik := range []string{"k1", "k2"} {
+				if found, _, lerr := applier.LookupIdempotency("p-cancel", ik); lerr != nil || found {
+					t.Fatalf("LookupIdempotency(%q) = (%v, %v), want false (uncommitted)", ik, found, lerr)
+				}
+			}
+			wm, err := applier.AppliedWatermark("p-cancel")
+			if err != nil {
+				t.Fatalf("AppliedWatermark: %v", err)
+			}
+			if wm.Index != 0 || wm.Epoch != 0 {
+				t.Fatalf("AppliedWatermark = %+v, want zero watermark", wm)
+			}
+		})
+	}
+}
+
 func BenchmarkStateApplier_ApplyVsApplyBatch(b *testing.B) {
 	ctx := context.Background()
 	val := bytes.Repeat([]byte("v"), 64)

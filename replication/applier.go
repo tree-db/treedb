@@ -588,6 +588,9 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 	// Validate every envelope upfront on local copies without mutating envs.
 	partID := ""
 	for i := range envs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		env := envs[i]
 		if env.Version == 0 {
 			env.Version = EnvelopeVersionV1
@@ -664,6 +667,9 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 	dirty := false
 
 	for i := range envs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		env := envs[i]
 		if env.Version == 0 {
 			env.Version = EnvelopeVersionV1
@@ -799,6 +805,9 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if dirty {
 		if err := batch.Set(watermarkKey(a.keyPrefix, partID), encodeWatermarkMeta(curMeta)); err != nil {
 			return nil, err

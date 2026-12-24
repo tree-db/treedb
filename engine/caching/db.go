@@ -25540,6 +25540,33 @@ func filterVlogGenerationRewritePlanToSegments(plan backenddb.ValueLogRewritePla
 	return plan
 }
 
+func effectiveVlogGenerationRewriteMinStaleBytes(totalBytes, minStaleBytes int64, minStaleBytesCapRatio float64) int64 {
+	if minStaleBytes <= 0 || minStaleBytesCapRatio <= 0 || totalBytes <= 0 {
+		return minStaleBytes
+	}
+	capBytes := int64(math.Ceil(float64(totalBytes) * minStaleBytesCapRatio))
+	if capBytes < 1 {
+		capBytes = 1
+	}
+	if minStaleBytes > capBytes {
+		return capBytes
+	}
+	return minStaleBytes
+}
+
+func vlogGenerationRewriteMinStaleBytesCapRatio(minStaleRatio float64) float64 {
+	if minStaleRatio > 0 {
+		return minStaleRatio
+	}
+	// Below vlogGenerationRewriteEfficacyMinTotalBytes, generic passes disable
+	// the separate stale-ratio check (minStaleRatio == 0). Keep
+	// MinSegmentStaleBytes at vlogGenerationRewriteMinSegmentStaleBytes (8 MiB)
+	// capped at 0.25 of each segment's size so small stale-bearing segments
+	// (e.g., 1/3 stale 288 KiB test segments) are admitted while large
+	// nearly-live segments (>= 32 MiB) still require the full 8 MiB floor.
+	return 0.25
+}
+
 func filterVlogGenerationRewriteChunkLedgerByQuality(chunks []backenddb.ValueLogRewritePlanChunk, minStaleRatio float64, minStaleBytes int64) []backenddb.ValueLogRewritePlanChunk {
 	if len(chunks) == 0 {
 		return nil
@@ -25552,7 +25579,8 @@ func filterVlogGenerationRewriteChunkLedgerByQuality(chunks []backenddb.ValueLog
 		if chunk.FileID == 0 {
 			continue
 		}
-		if minStaleBytes > 0 && chunk.BytesStale < minStaleBytes {
+		effectiveMinStaleBytes := effectiveVlogGenerationRewriteMinStaleBytes(chunk.BytesTotal, minStaleBytes, minStaleRatio)
+		if effectiveMinStaleBytes > 0 && chunk.BytesStale < effectiveMinStaleBytes {
 			continue
 		}
 		ratio := chunk.StaleRatio
@@ -25587,7 +25615,8 @@ func filterVlogGenerationRewriteLedgerByQuality(segments []backenddb.ValueLogRew
 		if !seg.CoalescePeer {
 			continue
 		}
-		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
+		effectiveMinStaleBytes := effectiveVlogGenerationRewriteMinStaleBytes(seg.BytesTotal, minStaleBytes, minStaleRatio)
+		if effectiveMinStaleBytes > 0 && seg.BytesStale < effectiveMinStaleBytes {
 			continue
 		}
 		ratio := seg.StaleRatio
@@ -25611,7 +25640,8 @@ func filterVlogGenerationRewriteLedgerByQuality(segments []backenddb.ValueLogRew
 			}
 			continue
 		}
-		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
+		effectiveMinStaleBytes := effectiveVlogGenerationRewriteMinStaleBytes(seg.BytesTotal, minStaleBytes, minStaleRatio)
+		if effectiveMinStaleBytes > 0 && seg.BytesStale < effectiveMinStaleBytes {
 			continue
 		}
 		ratio := seg.StaleRatio
@@ -27596,7 +27626,7 @@ planned:
 					MaxSourceBytes:                       maxSourceBytes,
 					MinSegmentStaleRatio:                 minStaleRatio,
 					MinSegmentStaleBytes:                 vlogGenerationRewriteMinSegmentStaleBytes,
-					MinSegmentStaleBytesCapRatio:         minStaleRatio,
+					MinSegmentStaleBytesCapRatio:         vlogGenerationRewriteMinStaleBytesCapRatio(minStaleRatio),
 					MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
 					AllowSmallRewriteLaneCoalesce:        true,
 					LeafGenerationProtectedRootIDs:       protectedRootIDs,
@@ -28246,7 +28276,7 @@ planned:
 				rewriteOpts.MaxSourceBytes = maxSourceBytes
 				rewriteOpts.MinSegmentStaleRatio = db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				rewriteOpts.MinSegmentStaleBytes = vlogGenerationRewriteMinSegmentStaleBytes
-				rewriteOpts.MinSegmentStaleBytesCapRatio = rewriteOpts.MinSegmentStaleRatio
+				rewriteOpts.MinSegmentStaleBytesCapRatio = vlogGenerationRewriteMinStaleBytesCapRatio(rewriteOpts.MinSegmentStaleRatio)
 				rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
 				rewriteOpts.AllowSmallRewriteLaneCoalesce = true
 			}

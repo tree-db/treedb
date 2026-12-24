@@ -1219,6 +1219,7 @@ func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
 	minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
 	minStaleBytes := opts.MinSegmentStaleBytes
+	minStaleBytesCapRatio := normalizeStaleRatio(opts.MinSegmentStaleBytesCapRatio)
 	maxSourceSegments := opts.MaxSourceSegments
 	maxSourceBytes := opts.MaxSourceBytes
 	minSegmentAge := opts.MinSegmentAge
@@ -1315,7 +1316,17 @@ func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files
 			if minStaleRatio > 0 && staleRatio < minStaleRatio {
 				continue
 			}
-			if minStaleBytes > 0 && stale < minStaleBytes {
+			effectiveMinStaleBytes := minStaleBytes
+			if effectiveMinStaleBytes > 0 && minStaleBytesCapRatio > 0 {
+				capBytes := int64(math.Ceil(float64(chunkTotal) * minStaleBytesCapRatio))
+				if capBytes < 1 {
+					capBytes = 1
+				}
+				if effectiveMinStaleBytes > capBytes {
+					effectiveMinStaleBytes = capBytes
+				}
+			}
+			if effectiveMinStaleBytes > 0 && stale < effectiveMinStaleBytes {
 				continue
 			}
 			candidates = append(candidates, rewriteSourceChunk{

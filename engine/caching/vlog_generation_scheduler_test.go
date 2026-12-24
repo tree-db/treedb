@@ -1420,6 +1420,48 @@ func TestFilterVlogGenerationRewriteLedgerByQuality(t *testing.T) {
 	}
 }
 
+func TestFilterVlogGenerationRewriteLedgerByQuality_CapsAbsoluteFloorByRatio(t *testing.T) {
+	segments := []backenddb.ValueLogRewritePlanSegment{
+		// Small segment meeting minStaleRatio must survive the 8 MiB floor.
+		{FileID: 11, BytesTotal: 128, BytesLive: 64, BytesStale: 64, StaleRatio: 0.50},
+		// Large segment below the 8 MiB floor must still be dropped even if
+		// StaleRatio is overridden high.
+		{FileID: 12, BytesTotal: 64 << 20, BytesLive: 60 << 20, BytesStale: 4 << 20, StaleRatio: 0.60},
+		// Large segment meeting both 8 MiB floor and minStaleRatio survives.
+		{FileID: 13, BytesTotal: 64 << 20, BytesLive: 24 << 20, BytesStale: 40 << 20, StaleRatio: 0.625},
+	}
+	filtered := filterVlogGenerationRewriteLedgerByQuality(segments, 0.50, vlogGenerationRewriteMinSegmentStaleBytes)
+	got := vlogGenerationRewriteLedgerIDs(filtered)
+	if len(got) != 2 || got[0] != 11 || got[1] != 13 {
+		t.Fatalf("ledger filtered ids=%v want=[11 13]", got)
+	}
+
+	chunks := []backenddb.ValueLogRewritePlanChunk{
+		{FileID: 21, BytesTotal: 256, BytesLive: 64, BytesStale: 192, StaleRatio: 0.75},
+		{FileID: 22, BytesTotal: 64 << 20, BytesLive: 60 << 20, BytesStale: 4 << 20, StaleRatio: 0.60},
+	}
+	filteredChunks := filterVlogGenerationRewriteChunkLedgerByQuality(chunks, 0.50, vlogGenerationRewriteMinSegmentStaleBytes)
+	if len(filteredChunks) != 1 || filteredChunks[0].FileID != 21 {
+		t.Fatalf("chunk filtered=%+v want only FileID=21", filteredChunks)
+	}
+
+	// Below 512 MiB (minStaleRatio == 0), keep a meaningful positive byte-floor
+	// cap (0.25): admit small stale-bearing segments while rejecting large
+	// nearly-live ones (>= 32 MiB retains the full 8 MiB floor).
+	zeroRatioCap := vlogGenerationRewriteMinStaleBytesCapRatio(0)
+	if zeroRatioCap != 0.25 {
+		t.Fatalf("zero ratio cap=%v want 0.25", zeroRatioCap)
+	}
+	smallCap := effectiveVlogGenerationRewriteMinStaleBytes(288<<10, vlogGenerationRewriteMinSegmentStaleBytes, zeroRatioCap)
+	if smallCap != 72<<10 {
+		t.Fatalf("effective min stale bytes for 288 KiB segment=%d want %d", smallCap, 72<<10)
+	}
+	largeCap := effectiveVlogGenerationRewriteMinStaleBytes(64<<20, vlogGenerationRewriteMinSegmentStaleBytes, zeroRatioCap)
+	if largeCap != vlogGenerationRewriteMinSegmentStaleBytes {
+		t.Fatalf("effective min stale bytes for 64 MiB segment=%d want %d", largeCap, vlogGenerationRewriteMinSegmentStaleBytes)
+	}
+}
+
 func TestShouldRunVlogGenerationGC_ReclaimableBytes(t *testing.T) {
 	db := &DB{valueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold)}
 	run := db.shouldRunVlogGenerationGC(valueLogRetainedGenerationStats{}, vlogGenerationGCMinBytes, 0)

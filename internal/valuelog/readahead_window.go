@@ -135,6 +135,8 @@ func (w *ReadAheadWindow) commitSpeculative() {
 		dst := -1
 		lru := 0
 		lruTick := ^uint64(0)
+		mru := 0
+		mruTick := uint64(0)
 		for b := 0; b < readAheadWindowSlots; b++ {
 			bs := &w.slots[b]
 			if bs.base == oslot.base && bs.fileID == oslot.fileID {
@@ -146,9 +148,15 @@ func (w *ReadAheadWindow) commitSpeculative() {
 					lru = b
 					lruTick = 0
 				}
-			} else if bs.tick < lruTick {
-				lru = b
-				lruTick = bs.tick
+			} else {
+				if bs.tick < lruTick {
+					lru = b
+					lruTick = bs.tick
+				}
+				if bs.tick >= mruTick {
+					mru = b
+					mruTick = bs.tick
+				}
 			}
 		}
 		if dst >= 0 && w.slots[dst].tick > oslot.tick {
@@ -161,6 +169,15 @@ func (w *ReadAheadWindow) commitSpeculative() {
 			continue
 		}
 		if dst < 0 {
+			if lruTick > 0 && lruTick > oslot.tick {
+				// All 24 baseline slots are strictly newer than this overflow
+				// slot; discard it instead of evicting a fresher baseline slot.
+				w.slots[o] = readAheadWindowSlot{}
+				if w.active == o {
+					w.active = mru
+				}
+				continue
+			}
 			dst = lru
 		}
 		w.ensureSlotBufLocked(dst)

@@ -1193,6 +1193,48 @@ func TestReadAheadWindow_SpeculativeCommitKeepsNewerPinnedRange(t *testing.T) {
 	}
 }
 
+func TestReadAheadWindow_SpeculativeCommitSkipsOverflowOlderThanBaselineLRU(t *testing.T) {
+	segData := make([]byte, 256<<10)
+	for i := range segData {
+		segData[i] = byte(i)
+	}
+	var readers [readAheadWindowSlots]*countingReaderAt
+	var win ReadAheadWindow
+	var buf [32]byte
+	for i := 0; i < readAheadWindowSlots; i++ {
+		readers[i] = &countingReaderAt{r: bytes.NewReader(segData)}
+		if _, err := win.Bind(uint32(i+1), readers[i]).ReadAt(buf[:], 0); err != nil {
+			t.Fatalf("warm baseline slot %d: %v", i, err)
+		}
+	}
+
+	// During speculative pass, first miss a brand-new 25th segment into an
+	// overflow slot, then hit all 24 warm baseline slots so every baseline slot
+	// has a strictly newer tick than the overflow slot.
+	extraReader := &countingReaderAt{r: bytes.NewReader(segData)}
+	win.beginSpeculative()
+	if _, err := win.Bind(readAheadWindowSlots+1, extraReader).ReadAt(buf[:], 0); err != nil {
+		t.Fatalf("speculative overflow refill for 25th segment: %v", err)
+	}
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if _, err := win.Bind(uint32(i+1), readers[i]).ReadAt(buf[:], 64); err != nil {
+			t.Fatalf("speculative hit baseline slot %d: %v", i, err)
+		}
+	}
+	win.commitSpeculative()
+
+	// All 24 fresher baseline slots must survive commit without eviction.
+	readsAfterCommit := win.Reads()
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if _, err := win.Bind(uint32(i+1), readers[i]).ReadAt(buf[:], 128); err != nil {
+			t.Fatalf("post-commit hit baseline slot %d: %v", i, err)
+		}
+	}
+	if win.Reads() != readsAfterCommit {
+		t.Fatalf("expected all 24 newer baseline slots to remain cached with 0 extra reads, got %d -> %d", readsAfterCommit, win.Reads())
+	}
+}
+
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "value-l255-000001.log")

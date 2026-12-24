@@ -126,6 +126,7 @@ type orderedRootPublishOptions struct {
 	internalCompactChildRefs  bool
 	shortestSeparators        bool
 	outerLeavesInValueLog     bool
+	isSystemRoot              bool
 	leafPageLog               bulk.LeafPageAppender
 	spanNativeRoute           OrderedRootSpanNativeRoute
 	spanNativeContext         string
@@ -1316,18 +1317,28 @@ func mergeValueLogRefDeltaInto(dst **valueLogRefDelta, src *valueLogRefDelta) {
 	}
 	if first {
 		(*dst).leafPtrsExact = src.leafPtrsExact
+		(*dst).leafPtrsMultiRoot = src.leafPtrsMultiRoot
+		(*dst).leafPtrsOrderedGroupVerified = src.leafPtrsOrderedGroupVerified
 		(*dst).leafRawIndexID, (*dst).leafRawInput = src.leafRawIndexID, src.leafRawInput
 		(*dst).leafRawOutput = src.leafRawOutput
 		if src.leafPtrsExact {
 			(*dst).leafAddedPtrs = append((*dst).leafAddedPtrs[:0], src.leafAddedPtrs...)
 			(*dst).leafRetiredPtrs = append((*dst).leafRetiredPtrs[:0], src.leafRetiredPtrs...)
 		}
-	} else if !src.leafPtrsExact || !(*dst).leafPtrsExact || (*dst).leafRawIndexID != src.leafRawIndexID || (*dst).leafRawOutput != src.leafRawInput {
+	} else if !src.leafPtrsExact || !(*dst).leafPtrsExact || (*dst).leafRawIndexID != src.leafRawIndexID {
 		(*dst).leafPtrsExact = false
+		(*dst).leafPtrsMultiRoot = false
+		(*dst).leafPtrsOrderedGroupVerified = false
 		(*dst).leafAddedPtrs = (*dst).leafAddedPtrs[:0]
 		(*dst).leafRetiredPtrs = (*dst).leafRetiredPtrs[:0]
-	} else {
+	} else if !(*dst).leafPtrsMultiRoot && !src.leafPtrsMultiRoot && (*dst).leafRawOutput == src.leafRawInput {
 		(*dst).leafRawOutput = src.leafRawOutput
+		(*dst).leafPtrsOrderedGroupVerified = (*dst).leafPtrsOrderedGroupVerified || src.leafPtrsOrderedGroupVerified
+		(*dst).leafAddedPtrs = append((*dst).leafAddedPtrs, src.leafAddedPtrs...)
+		(*dst).leafRetiredPtrs = append((*dst).leafRetiredPtrs, src.leafRetiredPtrs...)
+	} else {
+		(*dst).leafPtrsMultiRoot = true
+		(*dst).leafPtrsOrderedGroupVerified = (*dst).leafPtrsOrderedGroupVerified || src.leafPtrsOrderedGroupVerified
 		(*dst).leafAddedPtrs = append((*dst).leafAddedPtrs, src.leafAddedPtrs...)
 		(*dst).leafRetiredPtrs = append((*dst).leafRetiredPtrs, src.leafRetiredPtrs...)
 	}
@@ -1735,6 +1746,9 @@ func (db *DB) publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(baseRo
 		db.observeOrderedRootSpanNativeNoopFallback(opts, OrderedRootSpanNativeRouteDeltaBatchPublish, "ordered-root delta iterator warm no-op")
 		if trackValueLogRefs {
 			vlogRefDelta = db.newNoopValueLogRefDeltaIfTrackable(baseSeq)
+			if vlogRefDelta != nil {
+				vlogRefDelta.setExactNoopLeafPtrs(idx.id, baseRoot, baseRoot)
+			}
 		}
 		return baseRoot, nil, metrics, nil, vlogRefDelta, nil
 	}
@@ -1796,6 +1810,13 @@ func (db *DB) publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(baseRo
 				vlogRefDelta.requiresCandidateProjection = false
 				vlogRefDelta.allowEmptyDependencyReuse = true
 				vlogRefDelta.outerLeafDependencyReuse = opts.outerLeavesInValueLog
+				if opts.outerLeavesInValueLog {
+					if added, retired, ptrsExact := rootZipper.RawLeafReferencePtrs(&result, baseRoot, newRoot); ptrsExact {
+						vlogRefDelta.setExactLeafPtrs(idx.id, baseRoot, newRoot, added, retired)
+					}
+				} else if opts.isSystemRoot && db.indexSystemLeavesInPager {
+					vlogRefDelta.setExactNoopLeafPtrs(idx.id, baseRoot, newRoot)
+				}
 				if trackCollectionRootDescriptors && orderedRootDeltaMayChangeCollectionRootDescriptors(delta) {
 					// System collection descriptors attach non-system roots to
 					// the durable reachability closure. Their nested value-log
@@ -1863,10 +1884,10 @@ func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDelta(idx *indexGen, b
 	if err != nil {
 		return nil, err
 	}
-	return db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, result, rootOpts.outerLeavesInValueLog)
+	return db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, result, rootOpts.outerLeavesInValueLog, false)
 }
 
-func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx *indexGen, baseSeq uint64, input OrderedRootDeltaBatchPublishInput, result orderedRootDeltaBatchGroupApplyResult, outerLeavesInValueLog bool) (*valueLogRefDelta, error) {
+func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx *indexGen, baseSeq uint64, input OrderedRootDeltaBatchPublishInput, result orderedRootDeltaBatchGroupApplyResult, outerLeavesInValueLog, isSystemRoot bool) (*valueLogRefDelta, error) {
 	var (
 		refDelta *valueLogRefDelta
 		err      error
@@ -1891,6 +1912,17 @@ func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(i
 	if refDelta != nil {
 		refDelta.allowEmptyDependencyReuse = true
 		refDelta.outerLeafDependencyReuse = outerLeavesInValueLog
+		if idx != nil {
+			if input.Delta == nil || input.Delta.IsEmpty() {
+				refDelta.setExactNoopLeafPtrs(idx.id, input.BaseRoot, input.BaseRoot)
+			} else if outerLeavesInValueLog && idx.zipper != nil {
+				if added, retired, ptrsExact := idx.zipper.RawLeafReferencePtrs(&result.applyResult, input.BaseRoot, result.rootID); ptrsExact {
+					refDelta.setExactLeafPtrs(idx.id, input.BaseRoot, result.rootID, added, retired)
+				}
+			} else if !outerLeavesInValueLog && isSystemRoot && db.indexSystemLeavesInPager {
+				refDelta.setExactNoopLeafPtrs(idx.id, input.BaseRoot, result.rootID)
+			}
+		}
 	}
 	return refDelta, err
 }
@@ -3365,6 +3397,8 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 		if !exactValueLogRefDelta {
 			releaseValueLogRefDelta(vlogRefDelta)
 			vlogRefDelta = nil
+		} else if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
+			vlogRefDelta.leafPtrsOrderedGroupVerified = true
 		}
 		if err := addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, vlogRefDelta); err != nil {
 			return 0, nil, err
@@ -3862,10 +3896,10 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 				releaseValueLogRefDelta(refDelta)
 			}
 		}
-		systemRefDelta, refErr := db.buildAppliedOrderedRootDeltaBatchValueLogRefDelta(idx, baseSeq, OrderedRootDeltaBatchPublishInput{
+		systemRefDelta, refErr := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, OrderedRootDeltaBatchPublishInput{
 			BaseRoot: systemBaseRoot,
 			Delta:    systemDelta,
-		}, orderedRootDeltaBatchGroupApplyResult{applyResult: systemApplyResult})
+		}, orderedRootDeltaBatchGroupApplyResult{rootID: rootID, applyResult: systemApplyResult}, systemOpts.outerLeavesInValueLog, true)
 		if refErr != nil {
 			_ = systemDelta.Close()
 			return 0, nil, false, fmt.Errorf("treedb: ordered root optimistic system ref delta base=%d: %w", systemBaseRoot, refErr)
@@ -3889,6 +3923,8 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 		if !exactValueLogRefDelta {
 			releaseValueLogRefDelta(optimisticVlogRefDelta)
 			optimisticVlogRefDelta = nil
+		} else if optimisticVlogRefDelta != nil && optimisticVlogRefDelta.leafPtrsExact {
+			optimisticVlogRefDelta.leafPtrsOrderedGroupVerified = true
 		}
 		if err := addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, optimisticVlogRefDelta); err != nil {
 			_ = systemDelta.Close()
@@ -4315,6 +4351,8 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 		if !exactValueLogRefDelta {
 			releaseValueLogRefDelta(vlogRefDelta)
 			vlogRefDelta = nil
+		} else if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
+			vlogRefDelta.leafPtrsOrderedGroupVerified = true
 		}
 		if err := addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, vlogRefDelta); err != nil {
 			return 0, nil, err
@@ -4816,11 +4854,11 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	if systemRefDelta == nil {
 		exactValueLogRefDelta = false
 	} else {
-		if systemRefDelta.requiresCandidateProjection {
-			baseRoots := make([]uint64, len(allOrdered))
-			for idx := range allOrdered {
-				baseRoots[idx] = allOrdered[idx].BaseRoot
-			}
+		baseRoots := make([]uint64, len(allOrdered))
+		for idx := range allOrdered {
+			baseRoots[idx] = allOrdered[idx].BaseRoot
+		}
+		if systemRefDelta.requiresCandidateProjection || orderedRootTransitionsChanged(baseRoots, rootIDs) {
 			if baseDescriptorErr == nil && orderedRootCollectionDescriptorTransitionsCoveredByDelta(baseDescriptorEntries, systemDelta, userRoot, baseSystemRoot, rootID, baseRoots, rootIDs) {
 				systemRefDelta.requiresCandidateProjection = false
 			} else {
@@ -4848,6 +4886,8 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	if !exactValueLogRefDelta {
 		releaseValueLogRefDelta(vlogRefDelta)
 		vlogRefDelta = nil
+	} else if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
+		vlogRefDelta.leafPtrsOrderedGroupVerified = true
 	}
 	if err := addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, vlogRefDelta); err != nil {
 		return 0, nil, err

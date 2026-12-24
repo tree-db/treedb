@@ -565,6 +565,7 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 		len(group.nativeRequirements.Streams) == 0 &&
 		group.nativeRequirementsFallback == nil {
 		var err error
+		prevSystemRoot := group.systemRoot
 		piggybacked, err = db.preparePiggybackedSystemOpsLocked(group.systemRoot, group.baseSeq, syncWrite, group.tracker)
 		if err != nil {
 			return err
@@ -583,9 +584,21 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 				group.touchedValueLogSegments[fileID] = struct{}{}
 			}
 			if piggybacked.vlogRefDelta != nil {
+				if piggybacked.vlogRefDelta.requiresCandidateProjection {
+					group.vlogRefDeltaUncovered = true
+				}
 				group.mergeValueLogRefDeltaLocked(piggybacked.vlogRefDelta)
 				releaseValueLogRefDelta(piggybacked.vlogRefDelta)
 				piggybacked.vlogRefDelta = nil
+			} else if piggybacked.newSystemRoot != prevSystemRoot && group.vlogRefDelta != nil {
+				// Piggybacked system-root mutation changed SystemRootPageID
+				// without supplying leaf pointer / descriptor coverage: fail
+				// closed for leafGenerationLedger.
+				group.vlogRefDelta.leafPtrsExact = false
+				group.vlogRefDelta.leafPtrsMultiRoot = false
+				group.vlogRefDelta.leafPtrsOrderedGroupVerified = false
+				group.vlogRefDelta.leafAddedPtrs = group.vlogRefDelta.leafAddedPtrs[:0]
+				group.vlogRefDelta.leafRetiredPtrs = group.vlogRefDelta.leafRetiredPtrs[:0]
 			}
 		}
 	}

@@ -135,6 +135,7 @@ type rootPublicationVisibleInstallV1 struct {
 	next             page.MetaPageBody
 
 	post                            finalizeCommitPost
+	installedState                  *DBState
 	previousVisibleResources        *rootpublication.StableResourceSet
 	vlogRefCounts                   *candidateValueLogRefCountsV1
 	valueLogSet                     *valuelog.Set
@@ -752,6 +753,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		}
 	}
 	newState := install.prepareState()
+	install.installedState = newState
 	if install.leafGenerationView != nil {
 		db.leafGenerationStateVersion = newState.LeafGenerationStateVersion
 	}
@@ -766,6 +768,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		db.observeCommandWALCovered(previousApplied, install.next.AppliedCommandLSN)
 	}
 	db.publishSnapshotView(install.idx, newState, db.valueLogManager, install.preparedView, install.negativeCoverage)
+	db.recordLeafGenerationLedgerCommitLocked(install.idx, install.post.oldState, newState, install.post.vlogRefDelta)
 	admission.Commit()
 	db.mu.Unlock()
 	commitWriteBytes := int64(len(install.retired)) * page.PageSize

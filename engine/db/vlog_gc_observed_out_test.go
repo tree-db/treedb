@@ -58,7 +58,7 @@ func TestValueLogGC_ObservedSourceDryRunOutputSlices(t *testing.T) {
 		DryRun:                        true,
 		ObservedSourceFileIDs:         []uint32{refPtr.FileID, unrefPtr.FileID, protPtr.FileID, missingID},
 		ProtectedPaths:                []string{protFile.Path},
-		ObservedSourceReclaimActive:    true,
+		ObservedSourceReclaimActive:   true,
 		ObservedSourceReferencedOut:   &refOut,
 		ObservedSourceUnreferencedOut: &unrefOut,
 	})

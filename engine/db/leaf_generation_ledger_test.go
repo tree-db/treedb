@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -947,4 +950,615 @@ func BenchmarkLeafGenerationPlan_100KOuterLeaves_LedgerVsScan(b *testing.B) {
 			b.ReportMetric(float64(pages.Load())/float64(b.N), "pages/op")
 		}
 	})
+}
+
+func makeOrderedRootTestDelta(t *testing.T, sets map[string]string, dels []string) *batchpkg.Batch {
+	t.Helper()
+	mt := memtable.NewAppendOnlyWithEntryCapacity(len(sets) + len(dels))
+	for k, v := range sets {
+		mt.Set([]byte(k), []byte(v))
+	}
+	for _, k := range dels {
+		mt.Delete([]byte(k))
+	}
+	mt.Freeze()
+	it := mt.NewIterator(nil, nil)
+	delta, err := OrderedRootDeltaBatchFromIterator(it)
+	_ = it.Close()
+	if err != nil {
+		t.Fatalf("OrderedRootDeltaBatchFromIterator: %v", err)
+	}
+	return delta
+}
+
+func TestLeafGenerationLedger_OrderedRootCollectionCommitsStayValidAndZeroScanAudit(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	// Create an initial collection root and publish its descriptor in SystemRootPageID.
+	initDelta := makeOrderedRootTestDelta(t, map[string]string{
+		"span-0001": "payload-0001",
+		"span-0002": "payload-0002",
+		"span-0003": "payload-0003",
+	}, nil)
+	defer func() { _ = initDelta.Close() }()
+
+	descKey := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "traces"...)
+	_, roots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		[]OrderedRootDeltaBatchPublishInput{{BaseRoot: 0, Delta: initDelta}},
+		func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+			sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+			sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+			sys.Freeze()
+			return sys.NewIterator(nil, nil), nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initial PublishOrderedRootDeltaBatchGroup: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush initial: %v", err)
+	}
+	colRoot := roots[0]
+
+	// Seed both valueLogSegmentLedger and leafGenerationLedger via one audit.
+	if _, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true}); err != nil {
+		t.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+	ll := db.existingLeafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+
+	// Publish multiple collection commits (puts + deletes) that mutate both
+	// colRoot and SystemRootPageID — the exact traces-db WriteSpans/Prune pattern.
+	for round := 0; round < 4; round++ {
+		sets := map[string]string{
+			fmt.Sprintf("span-r%d-a", round): fmt.Sprintf("val-a-%d", round),
+			fmt.Sprintf("span-r%d-b", round): fmt.Sprintf("val-b-%d", round),
+		}
+		var dels []string
+		if round > 0 {
+			dels = []string{fmt.Sprintf("span-r%d-a", round-1)}
+		}
+		d := makeOrderedRootTestDelta(t, sets, dels)
+		_, nextRoots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+			[]OrderedRootDeltaBatchPublishInput{{BaseRoot: colRoot, Delta: d}},
+			func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+				sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+				sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+				sys.Freeze()
+				return sys.NewIterator(nil, nil), nil
+			},
+		)
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("round %d PublishOrderedRootDeltaBatchGroup: %v", round, err)
+		}
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush round %d: %v", round, err)
+		}
+		colRoot = nextRoots[0]
+	}
+
+	// CompactStoragePlan must hit BOTH ledgers with 0 reachability scans!
+	var scans atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scans.Add(1)
+	})
+	defer restore()
+
+	warmStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("warm CompactStoragePlan: %v", err)
+	}
+	if got := scans.Load(); got != 0 {
+		ll.mu.RLock()
+		valid, basis := ll.valid, ll.basis
+		ll.mu.RUnlock()
+		st := db.state.Load()
+		t.Fatalf("expected 0 reachability scans after ordered-root collection commits, got %d (leafLedger valid=%v basis=%+v; state commit=%d sysRoot=%d leafVer=%d)",
+			got, valid, basis, st.CommitSeq, st.SystemRootPageID, st.LeafGenerationStateVersion)
+	}
+
+	// Verify warm ledger totals match a cold full scan exactly.
+	ll.invalidate()
+	db.clearLeafGenerationReachabilityCaches()
+	scans.Store(0)
+	coldStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("cold CompactStoragePlan: %v", err)
+	}
+	if scans.Load() == 0 {
+		t.Fatal("expected cold CompactStoragePlan to run a reachability scan")
+	}
+	if !reflect.DeepEqual(warmStats.LeafGenerationPlan.Generations, coldStats.LeafGenerationPlan.Generations) {
+		t.Fatalf("warm vs cold LeafGenerationPlan mismatch:\nwarm=%+v\ncold=%+v",
+			warmStats.LeafGenerationPlan.Generations, coldStats.LeafGenerationPlan.Generations)
+	}
+}
+
+func TestLeafGenerationLedger_SeedAndCatchUpAcrossConcurrentCollectionCommits(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	// Establish initial collection root.
+	initDelta := makeOrderedRootTestDelta(t, map[string]string{
+		"c-0001": "v-0001",
+		"c-0002": "v-0002",
+	}, nil)
+	defer func() { _ = initDelta.Close() }()
+	descKey := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "traces"...)
+	_, roots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		[]OrderedRootDeltaBatchPublishInput{{BaseRoot: 0, Delta: initDelta}},
+		func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+			sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+			sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+			sys.Freeze()
+			return sys.NewIterator(nil, nil), nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initial PublishOrderedRootDeltaBatchGroup: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush initial: %v", err)
+	}
+	colRoot := roots[0]
+
+	ll := db.leafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	ll.invalidate()
+
+	// Start seed scan tracker BEFORE acquiring snapshot (simulating a long
+	// cold audit scan while foreground collection & user commits keep landing).
+	seedHandle := ll.beginSeedScanTracker()
+	defer seedHandle.release()
+
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if len(snap.leafGenerationIDs) > 0 {
+		snap.releaseLeafGenerationPins()
+	}
+	seedBasis, ok := captureLeafGenerationLedgerBasis(snap, manifest)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis failed")
+	}
+	scanStats, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions: %v", err)
+	}
+
+	// Land 5 concurrent commits (mix of collection/system-root + user-root) while
+	// the scan at seedBasis.commitSeq was in flight.
+	for i := 0; i < 3; i++ {
+		d := makeOrderedRootTestDelta(t, map[string]string{
+			fmt.Sprintf("c-live-%d", i): fmt.Sprintf("payload-%d", i),
+		}, nil)
+		_, nextRoots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+			[]OrderedRootDeltaBatchPublishInput{{BaseRoot: colRoot, Delta: d}},
+			func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+				sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+				sys.Set(descKey, encodeCollectionRootDescriptorRootID(newRoots[0]))
+				sys.Freeze()
+				return sys.NewIterator(nil, nil), nil
+			},
+		)
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("concurrent collection commit %d: %v", i, err)
+		}
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush %d: %v", i, err)
+		}
+		colRoot = nextRoots[0]
+	}
+	for i := 0; i < 2; i++ {
+		b := db.NewBatch().(*Batch)
+		if err := b.Set([]byte(fmt.Sprintf("u-live-%d", i)), []byte(fmt.Sprintf("uval-%d", i))); err != nil {
+			t.Fatalf("user Set %d: %v", i, err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("user WriteSync %d: %v", i, err)
+		}
+		closeNoErr(t, b)
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("leafLog.Flush user %d: %v", i, err)
+		}
+	}
+
+	// Seed + catch up from seedBasis across all 5 concurrent commits!
+	if !db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, seedBasis, scanStats.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to converge across concurrent collection+user commits")
+	}
+	seedHandle.release()
+
+	liveState := db.state.Load()
+	ll.mu.RLock()
+	gotValid, gotSeq := ll.valid, ll.basis.commitSeq
+	ll.mu.RUnlock()
+	if !gotValid || gotSeq != liveState.CommitSeq {
+		t.Fatalf("expected caught-up leaf ledger valid=true commitSeq=%d, got valid=%v commitSeq=%d",
+			liveState.CommitSeq, gotValid, gotSeq)
+	}
+
+	// Next LeafGenerationPlan must hit the caught-up ledger with 0 scans and
+	// match a cold scan byte-for-byte!
+	var leafScans atomic.Int64
+	restoreLeafScan := registerLeafGenerationLiveScanHook(func() { leafScans.Add(1) })
+	defer restoreLeafScan()
+
+	warmPlan, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("warm LeafGenerationPlan: %v", err)
+	}
+	if got := leafScans.Load(); got != 0 {
+		t.Fatalf("expected 0 leaf scans after seedAndCatchUp, got %d", got)
+	}
+
+	ll.invalidate()
+	db.clearLeafGenerationReachabilityCaches()
+	leafScans.Store(0)
+	coldPlan, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("cold LeafGenerationPlan: %v", err)
+	}
+	if leafScans.Load() == 0 {
+		t.Fatal("expected cold LeafGenerationPlan to scan")
+	}
+	if !reflect.DeepEqual(warmPlan.Generations, coldPlan.Generations) {
+		t.Fatalf("warm vs cold LeafGenerationPlan after catchup mismatch:\nwarm=%+v\ncold=%+v",
+			warmPlan.Generations, coldPlan.Generations)
+	}
+}
+
+func TestLeafGenerationLedger_ApplyStepRejectsNewerIndexID(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := leafGenerationLedgerBasis{
+		commitSeq:                  10,
+		userRootPageID:             1,
+		systemRootPageID:           2,
+		leafGenerationStateVersion: 1,
+		manifestRevision:           1,
+		incarnation:                inc,
+	}
+	l := newLeafGenerationLedger()
+	l.seed(basis, map[uint64]leafGenerationLiveTotals{1: {LivePages: 2, LiveBytes: 8192}})
+
+	// Step from an older indexID must be ignored without invalidating.
+	l.mu.Lock()
+	l.applyResolvedStepLocked(leafGenerationResolvedStep{
+		step: leafGenerationLedgerStep{
+			indexID:   inc.indexID - 1,
+			commitSeq: 11,
+		},
+	})
+	validAfterOlder := l.valid
+	// Step from a newer indexID must invalidate fail-closed.
+	l.applyResolvedStepLocked(leafGenerationResolvedStep{
+		step: leafGenerationLedgerStep{
+			indexID:   inc.indexID + 1,
+			commitSeq: 11,
+		},
+	})
+	validAfterNewer := l.valid
+	l.mu.Unlock()
+	if !validAfterOlder {
+		t.Fatal("older indexID step unexpectedly invalidated ledger")
+	}
+	if validAfterNewer {
+		t.Fatal("newer indexID step failed to invalidate ledger")
+	}
+}
+
+func TestLeafGenerationLedger_SeedAndCatchUpFailsClosedOnGapAndSupersededIndex(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	writeLeafGenerationKeys(t, db, "gap-init", 32, 'g')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush init: %v", err)
+	}
+	ll := db.leafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	ll.invalidate()
+
+	seedHandle := ll.beginSeedScanTracker()
+	defer seedHandle.release()
+
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if len(snap.leafGenerationIDs) > 0 {
+		snap.releaseLeafGenerationPins()
+	}
+	seedBasis, ok := captureLeafGenerationLedgerBasis(snap, manifest)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis failed")
+	}
+	scanStats, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions: %v", err)
+	}
+
+	// Commit while scan is in flight, then drop catch-up history to simulate
+	// queue eviction/gap.
+	writeLeafGenerationKeys(t, db, "gap-live", 16, 'h')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush live: %v", err)
+	}
+	ll.mu.Lock()
+	ll.clearCatchupLocked()
+	ll.mu.Unlock()
+
+	if db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, seedBasis, scanStats.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to fail closed on catch-up gap")
+	}
+	ll.mu.RLock()
+	if ll.valid {
+		ll.mu.RUnlock()
+		t.Fatal("ledger must remain invalid after failed catch-up")
+	}
+	ll.mu.RUnlock()
+
+	// Also verify superseded index cutover (VacuumIndexOnline) fails closed and
+	// never installs the pre-vacuum snapshot basis.
+	seedHandle.release()
+	snap2 := db.AcquireSnapshot()
+	if snap2 == nil {
+		t.Fatal("AcquireSnapshot 2 returned nil")
+	}
+	defer func() { _ = snap2.Close() }()
+	if len(snap2.leafGenerationIDs) > 0 {
+		snap2.releaseLeafGenerationPins()
+	}
+	db.mu.RLock()
+	manifest2 := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	seedBasis2, ok := captureLeafGenerationLedgerBasis(snap2, manifest2)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis 2 failed")
+	}
+	scanStats2, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap2, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions 2: %v", err)
+	}
+	// Keep snap2 open across VacuumIndexOnline (mirroring a live scan snapshot
+	// racing with online vacuum cutover) so snap2.idx remains non-nil and
+	// differs from db.idx.Load().
+	if err := db.VacuumIndexOnline(ctx); err != nil {
+		t.Fatalf("VacuumIndexOnline: %v", err)
+	}
+	ll.invalidate()
+	if db.seedLeafGenerationLedgerAndCatchUp(ctx, snap2, seedBasis2, scanStats2.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to fail closed after VacuumIndexOnline superseded snap.idx")
+	}
+	ll.mu.RLock()
+	if ll.valid {
+		ll.mu.RUnlock()
+		t.Fatal("ledger must remain invalid after superseded-index seed attempt")
+	}
+	ll.mu.RUnlock()
+}
+
+func TestLeafGenerationLedger_AppendCatchupCompactsInPlaceAndClearsOnRelease(t *testing.T) {
+	l := newLeafGenerationLedger()
+	handle := l.beginSeedScanTracker()
+	l.mu.Lock()
+	for i := 0; i < leafGenerationLedgerMaxPendingSteps*3; i++ {
+		l.appendCatchupLocked(leafGenerationLedgerStep{
+			commitSeq: uint64(i + 1),
+		})
+	}
+	gotLen := len(l.catchup)
+	gotCap := cap(l.catchup)
+	firstSeq := l.catchup[0].commitSeq
+	lastSeq := l.catchup[len(l.catchup)-1].commitSeq
+	l.mu.Unlock()
+
+	if gotLen != leafGenerationLedgerMaxPendingSteps {
+		t.Fatalf("catchup len=%d want %d", gotLen, leafGenerationLedgerMaxPendingSteps)
+	}
+	if gotCap > leafGenerationLedgerMaxPendingSteps*2 {
+		t.Fatalf("catchup cap=%d grew unbounded (want <= %d)", gotCap, leafGenerationLedgerMaxPendingSteps*2)
+	}
+	wantLast := uint64(leafGenerationLedgerMaxPendingSteps * 3)
+	wantFirst := wantLast - uint64(leafGenerationLedgerMaxPendingSteps) + 1
+	if firstSeq != wantFirst || lastSeq != wantLast {
+		t.Fatalf("catchup window=[%d..%d] want [%d..%d]", firstSeq, lastSeq, wantFirst, wantLast)
+	}
+
+	handle.release()
+	l.mu.Lock()
+	afterRelease := l.catchup
+	l.mu.Unlock()
+	if afterRelease != nil {
+		t.Fatalf("expected catchup slice to be nil after release(), got len=%d cap=%d", len(afterRelease), cap(afterRelease))
+	}
+}
+
+func TestLeafGenerationLedger_PiggybackedStageSystemOpsCollectionDescriptorFailsClosed(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	// Build a detached collection root whose outer leaves are NOT part of the
+	// upcoming PublishOrderedRootDeltaBatchGroup inputs.
+	detachedDelta := makeOrderedRootTestDelta(t, map[string]string{
+		"sneaky-1": "payload-1",
+		"sneaky-2": "payload-2",
+	}, nil)
+	defer func() { _ = detachedDelta.Close() }()
+	detachedRoot, err := db.PublishOrderedRootIterator(0, mustFrozenRawMemtable(t, "sneaky-k", []byte("sneaky-v")).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator detached: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush detached: %v", err)
+	}
+
+	// Establish a normal tracked collection root and seed the ledger.
+	initDelta := makeOrderedRootTestDelta(t, map[string]string{"k1": "v1"}, nil)
+	defer func() { _ = initDelta.Close() }()
+	descMain := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "main"...)
+	_, roots, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		[]OrderedRootDeltaBatchPublishInput{{BaseRoot: 0, Delta: initDelta}},
+		func(newRoots []uint64) (iterator.UnsafeIterator, error) {
+			sys := memtable.NewAppendOnlyWithEntryCapacity(1)
+			sys.Set(descMain, encodeCollectionRootDescriptorRootID(newRoots[0]))
+			sys.Freeze()
+			return sys.NewIterator(nil, nil), nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("initial PublishOrderedRootDeltaBatchGroup: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush init: %v", err)
+	}
+	mainRoot := roots[0]
+
+	if _, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{}); err != nil {
+		t.Fatalf("seed LeafGenerationPlan: %v", err)
+	}
+	ll := db.existingLeafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+
+	// Stage a piggybacked system KV op that attaches detachedRoot under a
+	// collection descriptor outside BuildNativeSystemDelta, then commit via
+	// RootPublicationBuildGroup (without nativeResources so finalizeLocked
+	// drains piggybacked StageSystemOps).
+	descSneaky := append(append([]byte(nil), collectionRootDescriptorPrefixBytes...), "sneaky"...)
+	var stagedCommitted atomic.Bool
+	if err := db.StageSystemOps([]SystemKVOp{{
+		Key:   descSneaky,
+		Value: encodeCollectionRootDescriptorRootID(detachedRoot),
+	}}, func() { stagedCommitted.Store(true) }); err != nil {
+		t.Fatalf("StageSystemOps: %v", err)
+	}
+
+	group, err := db.BeginRootPublicationBuildGroup()
+	if err != nil {
+		t.Fatalf("BeginRootPublicationBuildGroup: %v", err)
+	}
+	defer func() { _ = group.Close() }()
+	sysDelta := batchpkg.New(nil, 256)
+	_ = sysDelta.Set([]byte("catalog/main/meta"), []byte("v2"))
+	if err := group.BuildNativeSystemDelta(sysDelta); err != nil {
+		_ = sysDelta.Close()
+		t.Fatalf("BuildNativeSystemDelta: %v", err)
+	}
+	_ = sysDelta.Close()
+	_ = mainRoot
+	finalizeNativeBuildGroupEmptyCarrier(t, db, group)
+	if !stagedCommitted.Load() {
+		t.Fatal("expected finalizeLocked to piggyback and commit queued StageSystemOps")
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush post-piggyback: %v", err)
+	}
+
+	ll.drainPending(db)
+	ll.mu.RLock()
+	stillValid := ll.valid
+	ll.mu.RUnlock()
+	if stillValid {
+		t.Fatal("expected leafGenerationLedger to fail closed when piggybacked StageSystemOps mutates collection/root/*")
+	}
+
+	// Re-seeding via LeafGenerationPlan must match a fresh full scan including detachedRoot!
+	assertPlanMatchesFreshScan(t, db, "reseed-after-piggybacked-collection-descriptor", 1)
+}
+
+func TestLeafGenerationLedger_SeedAndCatchUpDrainsPendingPreservingStagedHistory(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	writeLeafGenerationKeys(t, db, "stg-init", 32, 'a')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush init: %v", err)
+	}
+	if _, err := db.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{}); err != nil {
+		t.Fatalf("seed LeafGenerationPlan: %v", err)
+	}
+	ll := db.existingLeafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	ll.mu.Lock()
+	seedSeq := ll.basis.commitSeq
+	ll.stageRetirementLocked(seedSeq, 1, 1, 4096)
+	ll.mu.Unlock()
+
+	// Commit a second user write so live commitSeq > seedSeq, then simulate an
+	// undrained no-op/manifest step still sitting in ll.pending by holding
+	// ll.basis.leafGenerationStateVersion one step behind live state with a
+	// matching manifestOnly step queued in ll.pending.
+	writeLeafGenerationKeys(t, db, "stg-next", 16, 'b')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush next: %v", err)
+	}
+	if err := db.publishLeafGenerationState(false); err != nil {
+		t.Fatalf("publishLeafGenerationState: %v", err)
+	}
+	curState := db.state.Load()
+	ll.mu.Lock()
+	// Rewind leafGenerationStateVersion by 1 and place the manifest step into
+	// ll.pending so l.isNewerBasisLocked(liveBasis) would return false unless
+	// seedLeafGenerationLedgerAndCatchUp drains ll.pending first!
+	ll.basis.leafGenerationStateVersion = curState.LeafGenerationStateVersion - 1
+	ll.pending = []leafGenerationLedgerStep{{
+		manifestOnly:           true,
+		indexID:                ll.basis.incarnation.indexID,
+		commitSeq:              curState.CommitSeq,
+		oldUserRootID:          curState.RootPageID,
+		oldSysRootID:           curState.SystemRootPageID,
+		newUserRootID:          curState.RootPageID,
+		newSysRootID:           curState.SystemRootPageID,
+		oldLeafGenStateVersion: curState.LeafGenerationStateVersion - 1,
+		newLeafGenStateVersion: curState.LeafGenerationStateVersion,
+		newManifestRevision:    ll.basis.manifestRevision,
+		oldView:                curState.LeafGenerations,
+		newView:                curState.LeafGenerations,
+	}}
+	ll.mu.Unlock()
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	basis, ok := captureLeafGenerationLedgerBasis(snap, manifest)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis failed")
+	}
+	if db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, basis, map[uint64]leafGenerationLiveTotals{1: {LivePages: 1, LiveBytes: 4096}}) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to return false when existing valid ledger already covers live basis")
+	}
+	ll.mu.RLock()
+	gotMinTracked := ll.minTrackedHistoryCommitSeq
+	gotStaged := len(ll.staged)
+	ll.mu.RUnlock()
+	if gotMinTracked != seedSeq || gotStaged == 0 {
+		t.Fatalf("expected older minTracked=%d and staged>0 preserved, got minTracked=%d staged=%d", seedSeq, gotMinTracked, gotStaged)
+	}
 }

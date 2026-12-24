@@ -188,6 +188,7 @@ func (l *noDictRewriteLeafPageLog) Sync() error {
 
 func systemRootOrderedPublishOptions(db *DB) orderedRootPublishOptions {
 	opts := defaultOrderedRootPublishOptions(db)
+	opts.isSystemRoot = true
 	opts.outerLeavesInValueLog = db.systemRootUsesOuterLeaves()
 	if !opts.outerLeavesInValueLog {
 		opts.leafPageLog = nil

@@ -2358,7 +2358,7 @@ func (db *DB) preparePiggybackedSystemOpsLocked(baseSystemRoot, baseSeq uint64, 
 		}
 	}
 	systemOpts := systemRootOrderedPublishOptions(db)
-	trackValueLogRefs := (hasPointer || hasDelete) && db.valueLogRefTracker != nil
+	trackValueLogRefs := (hasPointer || hasDelete || systemOpts.outerLeavesInValueLog) && db.valueLogRefTracker != nil
 	iter := newSystemKVOpIterator(sortedOps)
 	newSystemRoot, retired, metrics, touchedValueLogSegments, vlogRefDelta, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(
 		baseSystemRoot, iter, systemOpts, baseSeq, trackValueLogRefs, false, alloc,

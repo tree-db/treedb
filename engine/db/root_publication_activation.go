@@ -768,6 +768,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		db.observeCommandWALCovered(previousApplied, install.next.AppliedCommandLSN)
 	}
 	db.publishSnapshotView(install.idx, newState, db.valueLogManager, install.preparedView, install.negativeCoverage)
+	db.recordLeafGenerationLedgerCommitLocked(install.idx, install.post.oldState, newState, install.post.vlogRefDelta)
 	admission.Commit()
 	db.mu.Unlock()
 	commitWriteBytes := int64(len(install.retired)) * page.PageSize
@@ -910,7 +911,6 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 				}
 			}
 		}
-		db.recordLeafGenerationLedgerCommitLocked(install.idx, install.post.oldState, install.installedState, install.post.vlogRefDelta)
 	}
 	if len(install.post.clearLeafGenerationPendingFileIDs) > 0 {
 		db.clearLeafGenerationPendingFileIDs(install.post.clearLeafGenerationPendingFileIDs)

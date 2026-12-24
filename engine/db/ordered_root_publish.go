@@ -126,6 +126,7 @@ type orderedRootPublishOptions struct {
 	internalCompactChildRefs  bool
 	shortestSeparators        bool
 	outerLeavesInValueLog     bool
+	isSystemRoot              bool
 	leafPageLog               bulk.LeafPageAppender
 	spanNativeRoute           OrderedRootSpanNativeRoute
 	spanNativeContext         string
@@ -1813,7 +1814,7 @@ func (db *DB) publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(baseRo
 					if added, retired, ptrsExact := rootZipper.RawLeafReferencePtrs(&result, baseRoot, newRoot); ptrsExact {
 						vlogRefDelta.setExactLeafPtrs(idx.id, baseRoot, newRoot, added, retired)
 					}
-				} else if db.indexSystemLeavesInPager {
+				} else if opts.isSystemRoot && db.indexSystemLeavesInPager {
 					vlogRefDelta.setExactNoopLeafPtrs(idx.id, baseRoot, newRoot)
 				}
 				if trackCollectionRootDescriptors && orderedRootDeltaMayChangeCollectionRootDescriptors(delta) {
@@ -1883,10 +1884,10 @@ func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDelta(idx *indexGen, b
 	if err != nil {
 		return nil, err
 	}
-	return db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, result, rootOpts.outerLeavesInValueLog)
+	return db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, result, rootOpts.outerLeavesInValueLog, false)
 }
 
-func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx *indexGen, baseSeq uint64, input OrderedRootDeltaBatchPublishInput, result orderedRootDeltaBatchGroupApplyResult, outerLeavesInValueLog bool) (*valueLogRefDelta, error) {
+func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx *indexGen, baseSeq uint64, input OrderedRootDeltaBatchPublishInput, result orderedRootDeltaBatchGroupApplyResult, outerLeavesInValueLog, isSystemRoot bool) (*valueLogRefDelta, error) {
 	var (
 		refDelta *valueLogRefDelta
 		err      error
@@ -1918,7 +1919,7 @@ func (db *DB) buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(i
 				if added, retired, ptrsExact := idx.zipper.RawLeafReferencePtrs(&result.applyResult, input.BaseRoot, result.rootID); ptrsExact {
 					refDelta.setExactLeafPtrs(idx.id, input.BaseRoot, result.rootID, added, retired)
 				}
-			} else if !outerLeavesInValueLog && db.indexSystemLeavesInPager {
+			} else if !outerLeavesInValueLog && isSystemRoot && db.indexSystemLeavesInPager {
 				refDelta.setExactNoopLeafPtrs(idx.id, input.BaseRoot, result.rootID)
 			}
 		}
@@ -3895,10 +3896,10 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 				releaseValueLogRefDelta(refDelta)
 			}
 		}
-		systemRefDelta, refErr := db.buildAppliedOrderedRootDeltaBatchValueLogRefDelta(idx, baseSeq, OrderedRootDeltaBatchPublishInput{
+		systemRefDelta, refErr := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, OrderedRootDeltaBatchPublishInput{
 			BaseRoot: systemBaseRoot,
 			Delta:    systemDelta,
-		}, orderedRootDeltaBatchGroupApplyResult{rootID: rootID, applyResult: systemApplyResult})
+		}, orderedRootDeltaBatchGroupApplyResult{rootID: rootID, applyResult: systemApplyResult}, systemOpts.outerLeavesInValueLog, true)
 		if refErr != nil {
 			_ = systemDelta.Close()
 			return 0, nil, false, fmt.Errorf("treedb: ordered root optimistic system ref delta base=%d: %w", systemBaseRoot, refErr)
@@ -4853,11 +4854,11 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	if systemRefDelta == nil {
 		exactValueLogRefDelta = false
 	} else {
-		if systemRefDelta.requiresCandidateProjection {
-			baseRoots := make([]uint64, len(allOrdered))
-			for idx := range allOrdered {
-				baseRoots[idx] = allOrdered[idx].BaseRoot
-			}
+		baseRoots := make([]uint64, len(allOrdered))
+		for idx := range allOrdered {
+			baseRoots[idx] = allOrdered[idx].BaseRoot
+		}
+		if systemRefDelta.requiresCandidateProjection || orderedRootTransitionsChanged(baseRoots, rootIDs) {
 			if baseDescriptorErr == nil && orderedRootCollectionDescriptorTransitionsCoveredByDelta(baseDescriptorEntries, systemDelta, userRoot, baseSystemRoot, rootID, baseRoots, rootIDs) {
 				systemRefDelta.requiresCandidateProjection = false
 			} else {

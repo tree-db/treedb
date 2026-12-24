@@ -5798,6 +5798,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 		post.drainLeafGenerationPending = true
 	}
 	db.applyPhysicalRootRewriteCommit(idx.pager, retired, opts.physicalRootRewrites, nextMeta.CommitSeq)
+	db.recordLeafGenerationLedgerCommitLocked(idx, post.oldState, newState, vlogRefDelta)
 	db.mu.Unlock()
 	opts.conditionalMutation.record(db, nextMeta.CommitSeq)
 	db.rootReuseMu.Unlock()
@@ -5833,7 +5834,6 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 		post.vlogRefTrackerAdvanced = true
 	}
 	db.advanceValueLogSegmentLedgerLocked(idx, oldUserRootID, oldSysRootID, newRootID, sysRootID, post.commitSeq, post.vlogRefDelta)
-	db.recordLeafGenerationLedgerCommitLocked(idx, post.oldState, newState, post.vlogRefDelta)
 	post.kickPrune = db.pruner.Enabled()
 	post.doPrune = !post.kickPrune
 	post.sync = sync

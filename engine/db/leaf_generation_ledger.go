@@ -158,9 +158,7 @@ func (h *leafGenerationSeedScanHandle) release() {
 		if l.seedScanActive.Add(-1) == 0 {
 			l.mu.Lock()
 			if l.seedScanActive.Load() == 0 {
-				clear(l.catchup)
-				l.catchup = l.catchup[:0]
-				l.catchupPtrs = 0
+				l.clearCatchupLocked()
 			}
 			l.mu.Unlock()
 		}
@@ -170,7 +168,8 @@ func (h *leafGenerationSeedScanHandle) release() {
 type leafGenerationLedger struct {
 	disabled                   atomic.Bool
 	seedScanActive             atomic.Int32
-	persistMu                  sync.Mutex // lock order: persistMu -> mu
+	resolveMu                  sync.Mutex // outermost: serializes off-lock pointer resolution in drainPending
+	persistMu                  sync.Mutex // lock order: persistMu -> mu -> groupedMu
 	mu                         sync.RWMutex
 	valid                      bool
 	dirty                      bool
@@ -184,9 +183,14 @@ type leafGenerationLedger struct {
 	pendingPtrs                int
 	catchup                    []leafGenerationLedgerStep
 	catchupPtrs                int
+	groupedMu                  sync.Mutex // leaf lock below mu: O(1) cache get/store/clear only (no I/O)
 	grouped                    leafGenerationGroupedFrameScanCache
-	headerBuf                  [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
-	offsetsBuf                 [valuelog.MaxFrameK + 1]uint32
+}
+
+func (l *leafGenerationLedger) clearGroupedCache() {
+	l.groupedMu.Lock()
+	l.grouped.clear()
+	l.groupedMu.Unlock()
 }
 
 func (l *leafGenerationLedger) beginSeedScanTracker() *leafGenerationSeedScanHandle {
@@ -200,16 +204,16 @@ func (l *leafGenerationLedger) beginSeedScanTracker() *leafGenerationSeedScanHan
 func (l *leafGenerationLedger) clearPendingLocked() {
 	if len(l.pending) > 0 {
 		clear(l.pending)
-		l.pending = l.pending[:0]
 	}
+	l.pending = nil
 	l.pendingPtrs = 0
 }
 
 func (l *leafGenerationLedger) clearCatchupLocked() {
 	if len(l.catchup) > 0 {
 		clear(l.catchup)
-		l.catchup = l.catchup[:0]
 	}
+	l.catchup = nil
 	l.catchupPtrs = 0
 }
 
@@ -219,10 +223,18 @@ func (l *leafGenerationLedger) appendCatchupLocked(step leafGenerationLedgerStep
 		l.clearCatchupLocked()
 		return
 	}
-	for len(l.catchup) > 0 && (len(l.catchup) >= leafGenerationLedgerMaxPendingSteps || l.catchupPtrs+nPtrs > leafGenerationLedgerMaxPendingPtrs) {
-		l.catchupPtrs -= l.catchup[0].ptrCount()
-		l.catchup[0] = leafGenerationLedgerStep{}
-		l.catchup = l.catchup[1:]
+	drop := 0
+	dropPtrs := 0
+	for drop < len(l.catchup) && (len(l.catchup)-drop >= leafGenerationLedgerMaxPendingSteps || l.catchupPtrs-dropPtrs+nPtrs > leafGenerationLedgerMaxPendingPtrs) {
+		dropPtrs += l.catchup[drop].ptrCount()
+		drop++
+	}
+	if drop > 0 {
+		rem := len(l.catchup) - drop
+		copy(l.catchup, l.catchup[drop:])
+		clear(l.catchup[rem:])
+		l.catchup = l.catchup[:rem]
+		l.catchupPtrs -= dropPtrs
 	}
 	if l.catchupPtrs < 0 {
 		l.catchupPtrs = 0
@@ -381,7 +393,7 @@ func (l *leafGenerationLedger) ensureLoaded(db *DB, expected leafGenerationLedge
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.totals = totals
 	l.staged = staged
-	l.grouped.clear()
+	l.clearGroupedCache()
 	l.valid = true
 	l.dirty = false
 	l.version++
@@ -395,7 +407,7 @@ func (l *leafGenerationLedger) resetInvalidLocked() {
 	clear(l.totals)
 	l.staged = l.staged[:0]
 	l.clearPendingLocked()
-	l.grouped.clear()
+	l.clearGroupedCache()
 	l.version++
 }
 
@@ -541,7 +553,7 @@ func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[
 	l.totals = clean
 	l.staged = l.staged[:0]
 	l.clearPendingLocked()
-	l.grouped.clear()
+	l.clearGroupedCache()
 	l.version++
 	l.mu.Unlock()
 	return true
@@ -577,28 +589,78 @@ func (l *leafGenerationLedger) drainPending(db *DB) {
 	if !need {
 		return
 	}
-	pinnedSet, release := db.pinCurrentValueLogSetForLeafLedger()
-	defer release()
-	l.mu.Lock()
-	l.drainPendingLocked(db, pinnedSet)
-	l.mu.Unlock()
-}
+	l.resolveMu.Lock()
+	defer l.resolveMu.Unlock()
 
-func (l *leafGenerationLedger) drainPendingLocked(db *DB, vlogSet *valuelog.Set) {
-	if !l.valid || len(l.pending) == 0 {
-		l.clearPendingLocked()
-		return
-	}
-	steps := l.pending
-	l.pending = nil
-	l.pendingPtrs = 0
-	for i := range steps {
-		if !l.valid {
-			break
+	var headerBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
+	var offsetsBuf [valuelog.MaxFrameK + 1]uint32
+
+	const maxDrainRounds = 8
+	for round := 0; round < maxDrainRounds; round++ {
+		l.mu.RLock()
+		if !l.valid || len(l.pending) == 0 {
+			l.mu.RUnlock()
+			return
 		}
-		l.applyStepLocked(db, vlogSet, steps[i])
+		startVersion := l.version
+		snapshot := append([]leafGenerationLedgerStep(nil), l.pending...)
+		l.mu.RUnlock()
+
+		// Resolve all value-log frame/record sizes completely off l.mu so
+		// foreground commit/manifest hooks never block on disk I/O.
+		pinnedSet, release := db.pinCurrentValueLogSetForLeafLedger()
+		resolved := make([]leafGenerationResolvedStep, len(snapshot))
+		for i := range snapshot {
+			resolved[i] = l.preResolveStepOffLock(db, pinnedSet, snapshot[i], headerBuf[:], offsetsBuf[:])
+		}
+		release()
+
+		l.mu.Lock()
+		if !l.valid || len(l.pending) == 0 {
+			l.clearPendingLocked()
+			l.mu.Unlock()
+			return
+		}
+		if l.version != startVersion {
+			l.mu.Unlock()
+			continue
+		}
+		n := len(snapshot)
+		if n > len(l.pending) {
+			l.resetInvalidLocked()
+			l.mu.Unlock()
+			return
+		}
+		for i := 0; i < n; i++ {
+			if !l.valid {
+				break
+			}
+			l.applyResolvedStepLocked(resolved[i])
+		}
+		if l.valid {
+			rem := len(l.pending) - n
+			if rem == 0 {
+				l.clearPendingLocked()
+			} else {
+				removedPtrs := 0
+				for i := 0; i < n; i++ {
+					removedPtrs += l.pending[i].ptrCount()
+				}
+				copy(l.pending, l.pending[n:])
+				clear(l.pending[rem:])
+				l.pending = l.pending[:rem]
+				l.pendingPtrs -= removedPtrs
+				if l.pendingPtrs < 0 {
+					l.pendingPtrs = 0
+				}
+			}
+		}
+		more := l.valid && len(l.pending) > 0
+		l.mu.Unlock()
+		if !more {
+			return
+		}
 	}
-	clear(steps)
 }
 
 func (l *leafGenerationLedger) lookupPlanTotals(db *DB, basis leafGenerationLedgerBasis) (leafGenerationLiveScanStats, bool) {
@@ -793,14 +855,37 @@ func (l *leafGenerationLedger) compactStagedLocked(forcePerGen bool) {
 	l.staged = out
 }
 
-func (l *leafGenerationLedger) resolvePtrForDeltaLocked(db *DB, state *DBState, ptr page.LeafLogPtr) (genID uint64, liveBytes int64, ok bool) {
-	if state == nil || state.LeafGenerations == nil || ptr.FileID == 0 {
+type leafGenDelta struct {
+	pages int64
+	bytes int64
+}
+
+type leafGenerationResolvedStep struct {
+	step      leafGenerationLedgerStep
+	resolved  bool
+	resolveOK bool
+	addByGen  map[uint64]leafGenDelta
+	retByGen  map[uint64]leafGenDelta
+}
+
+// resolvePtrOffLock resolves a leaf pointer's generation ID and live-byte
+// contribution completely outside l.mu. Only O(1) cache lookups/inserts briefly
+// acquire l.groupedMu (never holding l.groupedMu across disk I/O).
+func (l *leafGenerationLedger) resolvePtrOffLock(
+	db *DB,
+	vlogSet *valuelog.Set,
+	view *leafGenerationView,
+	ptr page.LeafLogPtr,
+	headerBuf []byte,
+	offsetsBuf []uint32,
+) (genID uint64, liveBytes int64, ok bool) {
+	if view == nil || ptr.FileID == 0 {
 		return 0, 0, false
 	}
 	if ptr.Offset < 4 || ptr.Offset > math.MaxInt64 {
 		return 0, 0, false
 	}
-	genID, exists := state.LeafGenerations.FileToGeneration[ptr.FileID]
+	genID, exists := view.FileToGeneration[ptr.FileID]
 	if !exists || genID == 0 {
 		return 0, 0, false
 	}
@@ -811,24 +896,27 @@ func (l *leafGenerationLedger) resolvePtrForDeltaLocked(db *DB, state *DBState, 
 		if err != nil {
 			return 0, 0, false
 		}
+		l.groupedMu.Lock()
 		info, cached := l.grouped.get(key)
+		l.groupedMu.Unlock()
 		if !cached {
-			if state.ValueLogSet == nil {
+			if vlogSet == nil {
 				return 0, 0, false
 			}
-			f := state.ValueLogSet.Files[vptr.FileID]
+			f := vlogSet.Files[vptr.FileID]
 			if f == nil || (f.File == nil && !f.IsRemote()) {
 				return 0, 0, false
 			}
 			var decoded bool
+			state := &DBState{ValueLogSet: vlogSet, LeafGenerations: view}
 			info, decoded, err = db.decodeLeafGenerationGroupedFrameInfo(
 				&Snapshot{snapshotBody: &snapshotBody{state: state}},
 				&leafGenerationScanFileState{genID: genID, source: f},
 				ptr,
 				recordLen,
 				nil,
-				l.headerBuf[:],
-				l.offsetsBuf[:],
+				headerBuf,
+				offsetsBuf,
 			)
 			if err != nil || !decoded {
 				return 0, 0, false
@@ -836,7 +924,9 @@ func (l *leafGenerationLedger) resolvePtrForDeltaLocked(db *DB, state *DBState, 
 			if info.k > 1 {
 				// Copy offsets slice before caching since offsetsBuf is reused.
 				info.offsets = append([]uint32(nil), info.offsets...)
+				l.groupedMu.Lock()
 				l.grouped.store(key, info)
+				l.groupedMu.Unlock()
 			}
 		}
 		if contribution, contribOK := info.liveByteContribution(uint16(ptr.GroupedSubIndex())); contribOK {
@@ -848,10 +938,10 @@ func (l *leafGenerationLedger) resolvePtrForDeltaLocked(db *DB, state *DBState, 
 		return 0, 0, false
 	}
 	if recordLen == 0 {
-		if state.ValueLogSet == nil {
+		if vlogSet == nil {
 			return 0, 0, false
 		}
-		f := state.ValueLogSet.Files[ptr.ValueLogFileID()]
+		f := vlogSet.Files[ptr.ValueLogFileID()]
 		if f == nil || (f.File == nil && !f.IsRemote()) {
 			return 0, 0, false
 		}
@@ -867,6 +957,67 @@ func (l *leafGenerationLedger) resolvePtrForDeltaLocked(db *DB, state *DBState, 
 		bytesVal += 4
 	}
 	return genID, int64(bytesVal), true
+}
+
+func (l *leafGenerationLedger) preResolveStepOffLock(
+	db *DB,
+	vlogSet *valuelog.Set,
+	step leafGenerationLedgerStep,
+	headerBuf []byte,
+	offsetsBuf []uint32,
+) leafGenerationResolvedStep {
+	out := leafGenerationResolvedStep{step: step}
+	if step.manifestOnly || (step.newUserRootID == step.oldUserRootID && step.newSysRootID == step.oldSysRootID) {
+		return out
+	}
+	if !step.leafPtrsExact || leafGenerationViewHasSharedFileID(step.newView) || leafGenerationViewHasSharedFileID(step.oldView) {
+		return out
+	}
+	singleUserRootOK := !step.leafPtrsMultiRoot &&
+		step.newSysRootID == step.oldSysRootID &&
+		step.leafRawInput == step.oldUserRootID &&
+		step.leafRawOutput == step.newUserRootID
+	verifiedOrderedGroupOK := step.leafPtrsOrderedGroupVerified &&
+		step.newUserRootID == step.oldUserRootID
+	if !singleUserRootOK && !verifiedOrderedGroupOK {
+		return out
+	}
+	out.resolved = true
+	netAdded, netRetired := cancelMatchingLeafLogPtrs(step.addedPtrs, step.retiredPtrs)
+	if len(netAdded) > 0 {
+		addByGen := make(map[uint64]leafGenDelta, 4)
+		for _, ptr := range netAdded {
+			genID, b, resolveOK := l.resolvePtrOffLock(db, vlogSet, step.newView, ptr, headerBuf, offsetsBuf)
+			if !resolveOK {
+				return out
+			}
+			d := addByGen[genID]
+			d.pages++
+			d.bytes += b
+			addByGen[genID] = d
+		}
+		out.addByGen = addByGen
+	}
+	if len(netRetired) > 0 {
+		retByGen := make(map[uint64]leafGenDelta, 4)
+		for _, ptr := range netRetired {
+			view := step.oldView
+			if view == nil || view.FileToGeneration[ptr.FileID] == 0 {
+				view = step.newView
+			}
+			genID, b, resolveOK := l.resolvePtrOffLock(db, vlogSet, view, ptr, headerBuf, offsetsBuf)
+			if !resolveOK {
+				return out
+			}
+			d := retByGen[genID]
+			d.pages++
+			d.bytes += b
+			retByGen[genID] = d
+		}
+		out.retByGen = retByGen
+	}
+	out.resolveOK = true
+	return out
 }
 
 func cancelMatchingLeafLogPtrs(added, retired []page.LeafLogPtr) (netAdded, netRetired []page.LeafLogPtr) {
@@ -1088,22 +1239,29 @@ func (db *DB) recordLeafGenerationLedgerCommitLocked(
 	l.pendingPtrs += nPtrs
 }
 
-func (l *leafGenerationLedger) applyStepLocked(db *DB, vlogSet *valuelog.Set, step leafGenerationLedgerStep) {
+// applyResolvedStepLocked applies a pre-resolved step in pure RAM under l.mu
+// (zero disk I/O or external lock acquisition).
+func (l *leafGenerationLedger) applyResolvedStepLocked(rs leafGenerationResolvedStep) {
 	if !l.valid {
 		return
 	}
-	if step.indexID != 0 && l.basis.incarnation.indexID > step.indexID {
-		return
-	}
-	if step.indexID != 0 && step.indexID < l.basis.incarnation.indexID {
-		return
+	step := rs.step
+	if step.indexID != 0 {
+		if step.indexID < l.basis.incarnation.indexID {
+			return
+		}
+		if step.indexID > l.basis.incarnation.indexID {
+			l.resetInvalidLocked()
+			return
+		}
 	}
 	if step.manifestOnly {
 		if l.basis.commitSeq == step.commitSeq &&
 			l.basis.userRootPageID == step.newUserRootID &&
 			l.basis.systemRootPageID == step.newSysRootID &&
 			step.oldUserRootID == step.newUserRootID &&
-			step.oldSysRootID == step.newSysRootID {
+			step.oldSysRootID == step.newSysRootID &&
+			step.oldLeafGenStateVersion == l.basis.leafGenerationStateVersion {
 			if step.newView == nil {
 				l.resetInvalidLocked()
 				return
@@ -1148,7 +1306,8 @@ func (l *leafGenerationLedger) applyStepLocked(db *DB, vlogSet *valuelog.Set, st
 	}
 	if step.commitSeq != l.basis.commitSeq+1 ||
 		step.oldUserRootID != l.basis.userRootPageID ||
-		step.oldSysRootID != l.basis.systemRootPageID {
+		step.oldSysRootID != l.basis.systemRootPageID ||
+		step.oldLeafGenStateVersion != l.basis.leafGenerationStateVersion {
 		l.resetInvalidLocked()
 		return
 	}
@@ -1185,59 +1344,21 @@ func (l *leafGenerationLedger) applyStepLocked(db *DB, vlogSet *valuelog.Set, st
 		l.resetInvalidLocked()
 		return
 	}
-
-	netAdded, netRetired := cancelMatchingLeafLogPtrs(step.addedPtrs, step.retiredPtrs)
-	type genDelta struct {
-		pages int64
-		bytes int64
+	if !rs.resolved || !rs.resolveOK {
+		l.resetInvalidLocked()
+		return
 	}
-	newResolveState := &DBState{ValueLogSet: vlogSet, LeafGenerations: step.newView}
-	oldResolveState := &DBState{ValueLogSet: vlogSet, LeafGenerations: step.oldView}
-
-	var addByGen, retByGen map[uint64]genDelta
-	if len(netAdded) > 0 {
-		addByGen = make(map[uint64]genDelta, 4)
-		for _, ptr := range netAdded {
-			genID, b, resolveOK := l.resolvePtrForDeltaLocked(db, newResolveState, ptr)
-			if !resolveOK {
-				l.resetInvalidLocked()
-				return
-			}
-			d := addByGen[genID]
-			d.pages++
-			d.bytes += b
-			addByGen[genID] = d
-		}
+	if l.totals == nil && len(rs.addByGen) > 0 {
+		l.totals = make(map[uint64]leafGenerationLiveTotals, len(rs.addByGen))
 	}
-	if len(netRetired) > 0 {
-		retByGen = make(map[uint64]genDelta, 4)
-		for _, ptr := range netRetired {
-			resolveState := oldResolveState
-			if resolveState.LeafGenerations == nil || resolveState.LeafGenerations.FileToGeneration[ptr.FileID] == 0 {
-				resolveState = newResolveState
-			}
-			genID, b, resolveOK := l.resolvePtrForDeltaLocked(db, resolveState, ptr)
-			if !resolveOK {
-				l.resetInvalidLocked()
-				return
-			}
-			d := retByGen[genID]
-			d.pages++
-			d.bytes += b
-			retByGen[genID] = d
-		}
-	}
-	if l.totals == nil && len(addByGen) > 0 {
-		l.totals = make(map[uint64]leafGenerationLiveTotals, len(addByGen))
-	}
-	for genID, d := range addByGen {
+	for genID, d := range rs.addByGen {
 		cur := l.totals[genID]
 		cur.LivePages += int(d.pages)
 		cur.LiveBytes += d.bytes
 		l.totals[genID] = cur
 	}
 	lastReachable := l.basis.commitSeq
-	for genID, d := range retByGen {
+	for genID, d := range rs.retByGen {
 		cur := l.totals[genID]
 		if int64(cur.LivePages) < d.pages || cur.LiveBytes < d.bytes {
 			l.resetInvalidLocked()
@@ -1260,7 +1381,8 @@ func (l *leafGenerationLedger) applyStepLocked(db *DB, vlogSet *valuelog.Set, st
 // seedLeafGenerationLedgerAndCatchUp seeds leafGenerationLedger at seedBasis
 // and replays any concurrent commit/manifest steps recorded via
 // beginSeedScanTracker so the ledger converges to the live root under
-// continuous writes without performing disk I/O under durablePublishMu.
+// continuous writes without holding durablePublishMu or performing disk I/O
+// under db.mu or l.mu.
 func (db *DB) seedLeafGenerationLedgerAndCatchUp(
 	ctx context.Context,
 	snap *Snapshot,
@@ -1288,84 +1410,6 @@ func (db *DB) seedLeafGenerationLedgerAndCatchUp(
 		}
 		clean[genID] = t
 	}
-	if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
-		return false
-	}
-	view := db.snapshotViewRO.Load()
-	var (
-		targetSeq    uint64
-		targetUser   uint64
-		targetSys    uint64
-		targetVer    uint64
-		targetRev    uint64
-		replaySteps  []leafGenerationLedgerStep
-		canReplay    bool
-		alreadyNewer bool
-	)
-	if view != nil && view.state != nil && view.idx != nil &&
-		view.idx.id == seedBasis.incarnation.indexID &&
-		view.state.CommitSeq >= seedBasis.commitSeq {
-		targetSeq = view.state.CommitSeq
-		targetUser = view.state.RootPageID
-		targetSys = view.state.SystemRootPageID
-		targetVer = view.state.LeafGenerationStateVersion
-		targetRev = leafGenerationManifestRevisionFromView(view.state.LeafGenerations)
-		targetBasis := leafGenerationLedgerBasis{
-			commitSeq:                  targetSeq,
-			userRootPageID:             targetUser,
-			systemRootPageID:           targetSys,
-			leafGenerationStateVersion: targetVer,
-			manifestRevision:           targetRev,
-			incarnation:                seedBasis.incarnation,
-		}
-		l.mu.Lock()
-		if l.isNewerBasisLocked(targetBasis) {
-			alreadyNewer = true
-		} else if targetSeq == seedBasis.commitSeq &&
-			targetUser == seedBasis.userRootPageID &&
-			targetSys == seedBasis.systemRootPageID &&
-			targetVer == seedBasis.leafGenerationStateVersion {
-			canReplay = true
-		} else {
-			curSeq := seedBasis.commitSeq
-			curUser := seedBasis.userRootPageID
-			curSys := seedBasis.systemRootPageID
-			curVer := seedBasis.leafGenerationStateVersion
-			for _, st := range l.catchup {
-				if st.indexID != 0 && st.indexID != seedBasis.incarnation.indexID {
-					continue
-				}
-				if st.manifestOnly {
-					if st.commitSeq == curSeq && st.oldUserRootID == curUser && st.oldSysRootID == curSys && st.newLeafGenStateVersion > curVer {
-						replaySteps = append(replaySteps, st)
-						curVer = st.newLeafGenStateVersion
-					}
-					continue
-				}
-				if st.commitSeq == curSeq+1 && st.oldUserRootID == curUser && st.oldSysRootID == curSys {
-					replaySteps = append(replaySteps, st)
-					curSeq = st.commitSeq
-					curUser = st.newUserRootID
-					curSys = st.newSysRootID
-					curVer = st.newLeafGenStateVersion
-					if curSeq == targetSeq && curUser == targetUser && curSys == targetSys && curVer == targetVer {
-						break
-					}
-				}
-			}
-			if curSeq == targetSeq && curUser == targetUser && curSys == targetSys && curVer == targetVer {
-				canReplay = true
-			}
-		}
-		l.mu.Unlock()
-	}
-	db.durablePublishMu.Unlock()
-	if alreadyNewer || !canReplay {
-		return false
-	}
-
-	pinnedSet, releaseSet := db.pinCurrentValueLogSetForLeafLedger()
-	defer releaseSet()
 
 	tmp := newLeafGenerationLedger()
 	tmp.loadAttempted = true
@@ -1374,74 +1418,142 @@ func (db *DB) seedLeafGenerationLedgerAndCatchUp(
 	tmp.basis = seedBasis
 	tmp.minTrackedHistoryCommitSeq = seedBasis.commitSeq
 	tmp.totals = clean
-	for i := range replaySteps {
-		tmp.applyStepLocked(db, pinnedSet, replaySteps[i])
-		if !tmp.valid {
-			return false
-		}
-	}
-	if !tmp.valid ||
-		tmp.basis.commitSeq != targetSeq ||
-		tmp.basis.userRootPageID != targetUser ||
-		tmp.basis.systemRootPageID != targetSys ||
-		tmp.basis.leafGenerationStateVersion != targetVer {
-		return false
-	}
 
-	l.mu.Lock()
-	if l.isNewerBasisLocked(tmp.basis) {
-		l.mu.Unlock()
-		return false
-	}
-	// Preserve any newer commit/manifest steps that arrived after unlocking
-	// durablePublishMu (from l.catchup while the seed scan tracker is still
-	// active, plus any pending steps strictly newer than tmp.basis).
-	var tailSteps []leafGenerationLedgerStep
-	curSeq := tmp.basis.commitSeq
-	curUser := tmp.basis.userRootPageID
-	curSys := tmp.basis.systemRootPageID
-	curVer := tmp.basis.leafGenerationStateVersion
-	for _, st := range l.catchup {
-		if st.indexID != 0 && st.indexID != tmp.basis.incarnation.indexID {
-			continue
-		}
-		if st.manifestOnly {
-			if st.commitSeq == curSeq && st.oldUserRootID == curUser && st.oldSysRootID == curSys && st.newLeafGenStateVersion > curVer {
-				tailSteps = append(tailSteps, st)
-				curVer = st.newLeafGenStateVersion
-			}
-			continue
-		}
-		if st.commitSeq == curSeq+1 && st.oldUserRootID == curUser && st.oldSysRootID == curSys {
-			tailSteps = append(tailSteps, st)
-			curSeq = st.commitSeq
-			curUser = st.newUserRootID
-			curSys = st.newSysRootID
-			curVer = st.newLeafGenStateVersion
-		}
-	}
-	l.loadAttempted = true
-	l.valid = true
-	l.dirty = true
-	l.basis = tmp.basis
-	l.minTrackedHistoryCommitSeq = tmp.minTrackedHistoryCommitSeq
-	l.totals = tmp.totals
-	l.staged = tmp.staged
-	l.clearPendingLocked()
-	l.grouped.clear()
-	l.version++
-	for i := range tailSteps {
-		l.applyStepLocked(db, pinnedSet, tailSteps[i])
-		if !l.valid {
-			l.mu.Unlock()
+	var headerBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
+	var offsetsBuf [valuelog.MaxFrameK + 1]uint32
+
+	const maxCatchupRounds = 6
+	for round := 0; round < maxCatchupRounds; round++ {
+		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
+		var (
+			replaySteps []leafGenerationLedgerStep
+			pinnedSet   *valuelog.Set
+			vlogMgr     *valuelog.Manager
+			installed   bool
+			abort       bool
+		)
+		// Canonical lock order: db.mu -> l.mu -> l.groupedMu.
+		// Because commit activation, manifest publish, and vacuum cutover all
+		// mutate db.idx / db.state and record ledger steps under db.mu.Lock(),
+		// inspecting db.idx, db.state, and l.catchup under db.mu.RLock()+l.mu.Lock()
+		// is strictly atomic with live state transitions.
+		db.mu.RLock()
+		if db.idx.Load() != snap.idx {
+			db.mu.RUnlock()
+			return false
+		}
+		liveState := db.state.Load()
+		if liveState == nil || liveState.CommitSeq < tmp.basis.commitSeq {
+			db.mu.RUnlock()
+			return false
+		}
+		liveBasis := leafGenerationLedgerBasis{
+			commitSeq:                  liveState.CommitSeq,
+			userRootPageID:             liveState.RootPageID,
+			systemRootPageID:           liveState.SystemRootPageID,
+			leafGenerationStateVersion: liveState.LeafGenerationStateVersion,
+			manifestRevision:           leafGenerationManifestRevisionFromView(liveState.LeafGenerations),
+			incarnation:                seedBasis.incarnation,
+		}
+		l.mu.Lock()
+		if l.isNewerBasisLocked(liveBasis) {
+			abort = true
+		} else if tmp.basis.commitSeq == liveBasis.commitSeq &&
+			tmp.basis.userRootPageID == liveBasis.userRootPageID &&
+			tmp.basis.systemRootPageID == liveBasis.systemRootPageID &&
+			tmp.basis.leafGenerationStateVersion == liveBasis.leafGenerationStateVersion {
+			tmp.basis.manifestRevision = liveBasis.manifestRevision
+			l.loadAttempted = true
+			l.valid = true
+			l.dirty = true
+			l.basis = tmp.basis
+			l.minTrackedHistoryCommitSeq = tmp.minTrackedHistoryCommitSeq
+			l.totals = tmp.totals
+			l.staged = tmp.staged
+			l.clearPendingLocked()
+			l.clearGroupedCache()
+			l.version++
+			installed = true
+		} else {
+			curSeq := tmp.basis.commitSeq
+			curUser := tmp.basis.userRootPageID
+			curSys := tmp.basis.systemRootPageID
+			curVer := tmp.basis.leafGenerationStateVersion
+			for _, st := range l.catchup {
+				if st.indexID != 0 && st.indexID != tmp.basis.incarnation.indexID {
+					continue
+				}
+				if st.manifestOnly {
+					if st.commitSeq == curSeq &&
+						st.oldUserRootID == curUser &&
+						st.oldSysRootID == curSys &&
+						st.oldLeafGenStateVersion == curVer &&
+						st.newLeafGenStateVersion > curVer {
+						replaySteps = append(replaySteps, st)
+						curVer = st.newLeafGenStateVersion
+					}
+					continue
+				}
+				if st.commitSeq == curSeq+1 &&
+					st.oldUserRootID == curUser &&
+					st.oldSysRootID == curSys &&
+					st.oldLeafGenStateVersion == curVer {
+					replaySteps = append(replaySteps, st)
+					curSeq = st.commitSeq
+					curUser = st.newUserRootID
+					curSys = st.newSysRootID
+					curVer = st.newLeafGenStateVersion
+					if curSeq == liveBasis.commitSeq &&
+						curUser == liveBasis.userRootPageID &&
+						curSys == liveBasis.systemRootPageID &&
+						curVer == liveBasis.leafGenerationStateVersion {
+						break
+					}
+				}
+			}
+			if curSeq != liveBasis.commitSeq ||
+				curUser != liveBasis.userRootPageID ||
+				curSys != liveBasis.systemRootPageID ||
+				curVer != liveBasis.leafGenerationStateVersion ||
+				len(replaySteps) == 0 {
+				abort = true
+			} else if liveState.ValueLogSet != nil && db.valueLogManager != nil {
+				db.valueLogManager.Acquire(liveState.ValueLogSet)
+				pinnedSet = liveState.ValueLogSet
+				vlogMgr = db.valueLogManager
+			}
+		}
+		l.mu.Unlock()
+		db.mu.RUnlock()
+
+		if installed {
+			if (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
+				db.persistLeafGenerationLedger()
+			}
+			return true
+		}
+		if abort {
+			return false
+		}
+
+		// Replay the contiguous catch-up slice completely off db.mu and l.mu.
+		for i := range replaySteps {
+			rs := tmp.preResolveStepOffLock(db, pinnedSet, replaySteps[i], headerBuf[:], offsetsBuf[:])
+			tmp.applyResolvedStepLocked(rs)
+			if !tmp.valid {
+				if pinnedSet != nil && vlogMgr != nil {
+					_ = vlogMgr.Release(pinnedSet)
+				}
+				return false
+			}
+		}
+		if pinnedSet != nil && vlogMgr != nil {
+			_ = vlogMgr.Release(pinnedSet)
+		}
 	}
-	l.mu.Unlock()
-	if (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
-		db.persistLeafGenerationLedger()
-	}
-	return true
+	return false
 }
 
 func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
@@ -1506,6 +1618,9 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		step.addedPtrs = post.vlogRefDelta.leafAddedPtrs
 		step.retiredPtrs = post.vlogRefDelta.leafRetiredPtrs
 	}
+	var headerBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
+	var offsetsBuf [valuelog.MaxFrameK + 1]uint32
+	rs := l.preResolveStepOffLock(db, pinnedSet, step, headerBuf[:], offsetsBuf[:])
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.valid {
@@ -1518,7 +1633,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		l.resetInvalidLocked()
 		return
 	}
-	l.applyStepLocked(db, pinnedSet, step)
+	l.applyResolvedStepLocked(rs)
 }
 
 func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBState, manifest *leafGenerationManifest) {
@@ -1564,7 +1679,7 @@ func (db *DB) advanceLeafGenerationLedgerManifestPublish(oldState, newState *DBS
 		l.pending = append(l.pending, mStep)
 		return
 	}
-	l.applyStepLocked(db, nil, mStep)
+	l.applyResolvedStepLocked(leafGenerationResolvedStep{step: mStep})
 }
 
 func (db *DB) syncLeafGenerationLedgerManifestRevision() {

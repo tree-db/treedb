@@ -244,7 +244,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 		group.markFailed()
 		return 0, err
 	}
-	delta, err := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog)
+	delta, err := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog, false)
 	if err != nil {
 		group.markFailed()
 		return 0, err
@@ -997,7 +997,7 @@ func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input Order
 		group.failed = true
 		return 0, err
 	}
-	delta, err := group.db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(group.idx, group.baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog)
+	delta, err := group.db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(group.idx, group.baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog, systemRoot)
 	if err != nil {
 		group.failed = true
 		return 0, err

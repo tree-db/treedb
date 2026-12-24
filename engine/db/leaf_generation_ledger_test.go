@@ -1219,3 +1219,175 @@ func TestLeafGenerationLedger_SeedAndCatchUpAcrossConcurrentCollectionCommits(t 
 			warmPlan.Generations, coldPlan.Generations)
 	}
 }
+
+func TestLeafGenerationLedger_ApplyStepRejectsNewerIndexID(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	basis := leafGenerationLedgerBasis{
+		commitSeq:                  10,
+		userRootPageID:             1,
+		systemRootPageID:           2,
+		leafGenerationStateVersion: 1,
+		manifestRevision:           1,
+		incarnation:                inc,
+	}
+	l := newLeafGenerationLedger()
+	l.seed(basis, map[uint64]leafGenerationLiveTotals{1: {LivePages: 2, LiveBytes: 8192}})
+
+	// Step from an older indexID must be ignored without invalidating.
+	l.mu.Lock()
+	l.applyResolvedStepLocked(leafGenerationResolvedStep{
+		step: leafGenerationLedgerStep{
+			indexID:   inc.indexID - 1,
+			commitSeq: 11,
+		},
+	})
+	validAfterOlder := l.valid
+	// Step from a newer indexID must invalidate fail-closed.
+	l.applyResolvedStepLocked(leafGenerationResolvedStep{
+		step: leafGenerationLedgerStep{
+			indexID:   inc.indexID + 1,
+			commitSeq: 11,
+		},
+	})
+	validAfterNewer := l.valid
+	l.mu.Unlock()
+	if !validAfterOlder {
+		t.Fatal("older indexID step unexpectedly invalidated ledger")
+	}
+	if validAfterNewer {
+		t.Fatal("newer indexID step failed to invalidate ledger")
+	}
+}
+
+func TestLeafGenerationLedger_SeedAndCatchUpFailsClosedOnGapAndSupersededIndex(t *testing.T) {
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+	ctx := context.Background()
+
+	writeLeafGenerationKeys(t, db, "gap-init", 32, 'g')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush init: %v", err)
+	}
+	ll := db.leafGenerationLedger()
+	if ll == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	ll.invalidate()
+
+	seedHandle := ll.beginSeedScanTracker()
+	defer seedHandle.release()
+
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	if len(snap.leafGenerationIDs) > 0 {
+		snap.releaseLeafGenerationPins()
+	}
+	seedBasis, ok := captureLeafGenerationLedgerBasis(snap, manifest)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis failed")
+	}
+	scanStats, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions: %v", err)
+	}
+
+	// Commit while scan is in flight, then drop catch-up history to simulate
+	// queue eviction/gap.
+	writeLeafGenerationKeys(t, db, "gap-live", 16, 'h')
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush live: %v", err)
+	}
+	ll.mu.Lock()
+	ll.clearCatchupLocked()
+	ll.mu.Unlock()
+
+	if db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, seedBasis, scanStats.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to fail closed on catch-up gap")
+	}
+	ll.mu.RLock()
+	if ll.valid {
+		ll.mu.RUnlock()
+		t.Fatal("ledger must remain invalid after failed catch-up")
+	}
+	ll.mu.RUnlock()
+
+	// Also verify superseded index cutover (VacuumIndexOnline) fails closed and
+	// never installs the pre-vacuum snapshot basis.
+	seedHandle.release()
+	snap2 := db.AcquireSnapshot()
+	if snap2 == nil {
+		t.Fatal("AcquireSnapshot 2 returned nil")
+	}
+	defer func() { _ = snap2.Close() }()
+	if len(snap2.leafGenerationIDs) > 0 {
+		snap2.releaseLeafGenerationPins()
+	}
+	db.mu.RLock()
+	manifest2 := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	seedBasis2, ok := captureLeafGenerationLedgerBasis(snap2, manifest2)
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis 2 failed")
+	}
+	scanStats2, err := db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap2, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithOptions 2: %v", err)
+	}
+	// Keep snap2 open across VacuumIndexOnline (mirroring a live scan snapshot
+	// racing with online vacuum cutover) so snap2.idx remains non-nil and
+	// differs from db.idx.Load().
+	if err := db.VacuumIndexOnline(ctx); err != nil {
+		t.Fatalf("VacuumIndexOnline: %v", err)
+	}
+	ll.invalidate()
+	if db.seedLeafGenerationLedgerAndCatchUp(ctx, snap2, seedBasis2, scanStats2.Generations) {
+		t.Fatal("expected seedLeafGenerationLedgerAndCatchUp to fail closed after VacuumIndexOnline superseded snap.idx")
+	}
+	ll.mu.RLock()
+	if ll.valid {
+		ll.mu.RUnlock()
+		t.Fatal("ledger must remain invalid after superseded-index seed attempt")
+	}
+	ll.mu.RUnlock()
+}
+
+func TestLeafGenerationLedger_AppendCatchupCompactsInPlaceAndClearsOnRelease(t *testing.T) {
+	l := newLeafGenerationLedger()
+	handle := l.beginSeedScanTracker()
+	l.mu.Lock()
+	for i := 0; i < leafGenerationLedgerMaxPendingSteps*3; i++ {
+		l.appendCatchupLocked(leafGenerationLedgerStep{
+			commitSeq: uint64(i + 1),
+		})
+	}
+	gotLen := len(l.catchup)
+	gotCap := cap(l.catchup)
+	firstSeq := l.catchup[0].commitSeq
+	lastSeq := l.catchup[len(l.catchup)-1].commitSeq
+	l.mu.Unlock()
+
+	if gotLen != leafGenerationLedgerMaxPendingSteps {
+		t.Fatalf("catchup len=%d want %d", gotLen, leafGenerationLedgerMaxPendingSteps)
+	}
+	if gotCap > leafGenerationLedgerMaxPendingSteps*2 {
+		t.Fatalf("catchup cap=%d grew unbounded (want <= %d)", gotCap, leafGenerationLedgerMaxPendingSteps*2)
+	}
+	wantLast := uint64(leafGenerationLedgerMaxPendingSteps * 3)
+	wantFirst := wantLast - uint64(leafGenerationLedgerMaxPendingSteps) + 1
+	if firstSeq != wantFirst || lastSeq != wantLast {
+		t.Fatalf("catchup window=[%d..%d] want [%d..%d]", firstSeq, lastSeq, wantFirst, wantLast)
+	}
+
+	handle.release()
+	l.mu.Lock()
+	afterRelease := l.catchup
+	l.mu.Unlock()
+	if afterRelease != nil {
+		t.Fatalf("expected catchup slice to be nil after release(), got len=%d cap=%d", len(afterRelease), cap(afterRelease))
+	}
+}

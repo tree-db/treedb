@@ -148,12 +148,28 @@ func w6c5ShallowEngine(base *nativeEngineVersion, alloc backenddb.NativeSemantic
 
 func w6c5AssertBudgetEqual(t *testing.T, label string, before, after memtable.COWStats) {
 	t.Helper()
-	if after.ReservedBytes > before.ReservedBytes ||
+	if after.TotalBytes > before.TotalBytes ||
+		after.HistoryBytes > before.HistoryBytes ||
+		after.ReservedBytes > before.ReservedBytes ||
 		after.ExternalBytes > before.ExternalBytes ||
 		after.ExternalLeases > before.ExternalLeases ||
 		after.Sources > before.Sources ||
 		after.Generations > before.Generations {
 		t.Fatalf("%s COW budget leaked: before=%+v after=%+v", label, before, after)
+	}
+}
+
+// w6c5AssertBudgetExternalNoGrowth is used only after a *successful* publish
+// against a warm live pending base whose shared generation legitimately retains
+// the published successor's HistoryBytes until base itself is retired.
+func w6c5AssertBudgetExternalNoGrowth(t *testing.T, label string, before, after memtable.COWStats) {
+	t.Helper()
+	if after.ReservedBytes > before.ReservedBytes ||
+		after.ExternalBytes > before.ExternalBytes ||
+		after.ExternalLeases > before.ExternalLeases ||
+		after.Sources > before.Sources ||
+		after.Generations > before.Generations {
+		t.Fatalf("%s COW external budget leaked: before=%+v after=%+v", label, before, after)
 	}
 }
 
@@ -376,7 +392,13 @@ func TestW6C5PrepareNativeMultiPrimaryUpdatesAndSharePending(t *testing.T) {
 			if err := finishPrivateNative(next.Release()); err != nil {
 				t.Fatalf("finishPrivateNative failed: %v", err)
 			}
-			w6c5AssertBudgetEqual(t, tc.name, before, budget.Stats())
+			if !tc.postCheckpoint || tc.seedPendingCols > 0 {
+				// Successful publish onto a warm live pending base legitimately
+				// charges base's shared generation until base is closed.
+				w6c5AssertBudgetExternalNoGrowth(t, tc.name, before, budget.Stats())
+			} else {
+				w6c5AssertBudgetEqual(t, tc.name, before, budget.Stats())
+			}
 		})
 	}
 
@@ -555,7 +577,7 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			if err := finishPrivateNative(next.Release()); err != nil {
 				t.Fatal(err)
 			}
-			w6c5AssertBudgetEqual(t, "batched clean", before, budget.Stats())
+			w6c5AssertBudgetExternalNoGrowth(t, "batched clean", before, budget.Stats())
 
 			// Tight budget: when upfront AcquireExternal fails with ErrCOWCapacity,
 			// preparation must fall back cleanly to the unbatched per-allocation
@@ -596,7 +618,7 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			if err := finishPrivateNative(fallbackNext.Release()); err != nil {
 				t.Fatal(err)
 			}
-			w6c5AssertBudgetEqual(t, "tight-budget unbatched fallback", before, budget.Stats())
+			w6c5AssertBudgetExternalNoGrowth(t, "tight-budget unbatched fallback", before, budget.Stats())
 
 			// Non-ErrCOWCapacity errors from upfront AcquireExternal must
 			// propagate unchanged without attempting unbatched fallback.
@@ -1016,6 +1038,168 @@ func TestW6C5PrepareNativeMultiPrimaryEmptyPendingSkipsBatchUnderTightBudget(t *
 		t.Fatal(err)
 	}
 	w6c5AssertBudgetEqual(t, "2-of-3 empty-pending tight ceiling", before, budget.Stats())
+}
+
+func TestW6C5PrepareNativeMultiPrimaryWarmBaseFailedAdmissionZeroHistoryLeak(t *testing.T) {
+	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "wa", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "wb", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("wa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+	coldA, _ := coldBase.names.Get("wa")
+	coldB, _ := coldBase.names.Get("wb")
+
+	// Build a warm live pending base (both collections have active pending COWRoots)
+	// on top of the quiet checkpointed base so HistoryBytes/TotalBytes are exact.
+	seedDoc := w6c5MarshalDoc(t, "v", 10)
+	warmBase, err := prepareNativeCollectionChanges(coldBase, []nativeJSONPrimaryChange{
+		{collection: coldA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+		{collection: coldB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare warmBase failed: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(warmBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	warmA, _ := warmBase.names.Get("wa")
+	warmB, _ := warmBase.names.Get("wb")
+	domA, _ := warmA.domains.Get("primary")
+	domB, _ := warmB.domains.Get("primary")
+	if domA == nil || domA.pending == nil || domB == nil || domB.pending == nil {
+		t.Fatal("expected live pending COWRoots on warmBase")
+	}
+
+	updDoc := w6c5MarshalDoc(t, "v", 99)
+	changes := []nativeJSONPrimaryChange{
+		{collection: warmA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: warmB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}
+
+	// Measure how many structural/map AdmitNativeBytes calls occur on unbatched prepare.
+	measureAlloc := &w6c5CountingFailAllocator{NativeSemanticAllocator: warmBase.allocator}
+	nMeasure, err := prepareNativeCollectionChanges(w6c5ShallowEngine(warmBase, measureAlloc), changes, nil, false)
+	if err != nil {
+		t.Fatalf("measure warm prepare: %v", err)
+	}
+	if err := finishPrivateNative(nMeasure.Release()); err != nil {
+		t.Fatal(err)
+	}
+	totalAdmits := measureAlloc.calls.Load()
+	if totalAdmits < 8 {
+		t.Fatalf("expected >= 8 AdmitNativeBytes calls on unbatched warm prepare, got %d", totalAdmits)
+	}
+
+	// 1. Repeatedly fail EVERY structural/map admission site on the warm live base.
+	//    HistoryBytes and TotalBytes must return byte-for-byte to pre-attempt values
+	//    immediately after cleanup (zero leak across repeated failures).
+	for failAt := int64(1); failAt <= totalAdmits; failAt++ {
+		before := budget.Stats()
+		for repeat := 0; repeat < 3; repeat++ {
+			failAlloc := &w6c5CountingFailAllocator{NativeSemanticAllocator: warmBase.allocator, failAt: failAt}
+			next, err := prepareNativeCollectionChanges(w6c5ShallowEngine(warmBase, failAlloc), changes, nil, false)
+			if !errors.Is(err, memtable.ErrCOWCapacity) {
+				if next != nil {
+					_ = finishPrivateNative(next.Release())
+				}
+				t.Fatalf("warm failAt=%d/%d repeat=%d err=%v want ErrCOWCapacity", failAt, totalAdmits, repeat, err)
+			}
+			if next != nil {
+				if ferr := finishPrivateNative(next.Release()); ferr != nil {
+					t.Fatalf("warm failAt=%d/%d repeat=%d finishPrivateNative: %v", failAt, totalAdmits, repeat, ferr)
+				}
+			}
+			after := budget.Stats()
+			if after.HistoryBytes != before.HistoryBytes ||
+				after.TotalBytes != before.TotalBytes ||
+				after.ReservedBytes != before.ReservedBytes ||
+				after.ExternalBytes != before.ExternalBytes ||
+				after.ExternalLeases != before.ExternalLeases {
+				t.Fatalf("warm failAt=%d/%d repeat=%d leaked history/total bytes: before=%+v after=%+v",
+					failAt, totalAdmits, repeat, before, after)
+			}
+		}
+	}
+
+	// 2. Direct prepareNativeDomainUpdateObservedWithAdmit on warm live base:
+	//    failing domain-state admission must not touch HistoryBytes or TotalBytes.
+	before := budget.Stats()
+	for repeat := 0; repeat < 3; repeat++ {
+		failAlloc := &w6c5CountingFailAllocator{NativeSemanticAllocator: warmBase.allocator, failAt: 1}
+		badDom, err := prepareNativeDomainUpdateObservedWithAdmit(
+			domA, "primary", domA.baseRoot, domA.interpretation, domA.storagePolicy,
+			[]memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}},
+			failAlloc, nil, false, false, nil,
+		)
+		if !errors.Is(err, memtable.ErrCOWCapacity) || badDom != nil {
+			t.Fatalf("direct warm domain fail repeat=%d got dom=%v err=%v", repeat, badDom, err)
+		}
+		after := budget.Stats()
+		if after.HistoryBytes != before.HistoryBytes || after.TotalBytes != before.TotalBytes {
+			t.Fatalf("direct warm domain fail repeat=%d leaked history/total: before=%+v after=%+v", repeat, before, after)
+		}
+	}
+
+	// 3. Mixed warm + cold 2-collection batch where the cold root fails:
+	//    warm root must not be published before cold root succeeds, so HistoryBytes
+	//    and TotalBytes return byte-for-byte to baseline.
+	mixedBase, err := prepareNativeCollectionChanges(coldBase, []nativeJSONPrimaryChange{
+		{collection: coldA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: seedDoc, Flags: node.FlagInline}}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("prepare mixedBase: %v", err)
+	}
+	defer func() {
+		if err := finishPrivateNative(mixedBase.Release()); err != nil {
+			t.Error(err)
+		}
+	}()
+	mixA, _ := mixedBase.names.Get("wa") // warm pending root
+	mixB, _ := mixedBase.names.Get("wb") // cold (nil pending root)
+	failCold := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: mixedBase.allocator,
+		resizeAlloc:             mixedBase.allocator.(nativeResizableExternalAllocator),
+		budget:                  budget,
+		forceRejectExtern:       true,
+		failWriterAt:            1,
+	}
+	before = budget.Stats()
+	badMixed, err := prepareNativeCollectionChanges(w6c5ShallowEngine(mixedBase, failCold), []nativeJSONPrimaryChange{
+		{collection: mixA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: mixB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}, nil, false)
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		if badMixed != nil {
+			_ = finishPrivateNative(badMixed.Release())
+		}
+		t.Fatalf("mixed warm+cold failCold err=%v want ErrCOWCapacity", err)
+	}
+	if badMixed != nil {
+		if ferr := finishPrivateNative(badMixed.Release()); ferr != nil {
+			t.Fatal(ferr)
+		}
+	}
+	after := budget.Stats()
+	if after.HistoryBytes != before.HistoryBytes || after.TotalBytes != before.TotalBytes {
+		t.Fatalf("mixed warm+cold failCold leaked history/total: before=%+v after=%+v", before, after)
+	}
 }
 
 func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {

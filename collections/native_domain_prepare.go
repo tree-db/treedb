@@ -29,25 +29,26 @@ func prepareNativeDomainUpdateObserved(base *nativeDomainState, name string, bas
 	return prepareNativeDomainUpdateObservedWithAdmit(base, name, baseRoot, interpretation, policy, entries, allocator, nil, reportProjection, false, nil)
 }
 
-func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
+func validateNativeDomainPrepareArgs(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, allocator nativeDomainAllocator) error {
 	if allocator == nil || name == "" || interpretation == 0 {
-		return nil, backenddb.ErrNativeSemanticUnsupported
+		return backenddb.ErrNativeSemanticUnsupported
 	}
+	if base != nil {
+		if name != base.name || interpretation != base.interpretation || baseRoot != base.baseRoot || policy != base.storagePolicy {
+			return backenddb.ErrNativeSemanticUnsupported
+		}
+	}
+	return nil
+}
+
+func prepareNativeColdDomainRoot(entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWWriter, *memtable.COWPrepared, error) {
 	prepareOpts := memtable.COWPrepareOptions{
 		KnownBrandNewKeys: knownBrandNewKeys,
 		PrebuiltBulk:      prebuiltBulk,
 	}
-	if base != nil {
-		if name != base.name || interpretation != base.interpretation || baseRoot != base.baseRoot || policy != base.storagePolicy {
-			return nil, backenddb.ErrNativeSemanticUnsupported
-		}
-		if base.pending != nil {
-			return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
-		}
-	}
 	writer, err := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var prepared *memtable.COWPrepared
 	if reportProjection {
@@ -59,6 +60,24 @@ func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, int
 		retirement := writer.Close()
 		writer = nil
 		retirement.Drain()
+		return nil, nil, err
+	}
+	return writer, prepared, nil
+}
+
+func prepareNativeDomainRoot(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*memtable.COWRoot, error) {
+	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
+		return nil, err
+	}
+	prepareOpts := memtable.COWPrepareOptions{
+		KnownBrandNewKeys: knownBrandNewKeys,
+		PrebuiltBulk:      prebuiltBulk,
+	}
+	if base != nil && base.pending != nil {
+		return base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+	}
+	writer, prepared, err := prepareNativeColdDomainRoot(entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	if err != nil {
 		return nil, err
 	}
 	root := prepared.Publish()
@@ -100,12 +119,16 @@ func newNativeDomainStateFromPreparedRoot(base *nativeDomainState, name string, 
 }
 
 func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, error) {
-	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
-	if err != nil {
+	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, err
 	}
+	// Admit domain-state metadata before publishing a warm COWRoot so a domain
+	// admission refusal never leaves unrefunded history on the live generation.
 	charge := nativeDomainStateCharge(name)
-	var refund *cowbtree.OwnedMapRefund
+	var (
+		refund *cowbtree.OwnedMapRefund
+		err    error
+	)
 	if valAlloc, ok := allocator.(nativeExternalValueAllocator); ok {
 		refund, err = admitNativeOwnedMapRefund(charge, valAlloc, nil)
 	} else if admit != nil {
@@ -119,9 +142,11 @@ func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name st
 		}
 	}
 	if err != nil {
-		retirement := root.Release()
-		root = nil
-		retirement.Drain()
+		return nil, err
+	}
+	root, err := prepareNativeDomainRoot(base, name, baseRoot, interpretation, policy, entries, allocator, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	if err != nil {
+		refund.Completion().Complete()
 		return nil, err
 	}
 	return newNativeDomainStateFromPreparedRoot(base, name, baseRoot, interpretation, policy, root, refund), nil

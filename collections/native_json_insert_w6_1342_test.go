@@ -699,6 +699,222 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 	})
 }
 
+type w6c5TightCeilingAllocator struct {
+	backenddb.NativeSemanticAllocator
+	resizeAlloc             nativeResizableExternalAllocator
+	budget                  nativeHNSWAdmissionBudget
+	maxTotalBytes           uint64
+	failWriterAt            int64
+	forceRejectExtern       bool
+	writerCalls             atomic.Int64
+	externCalls             atomic.Int64
+	admitCalls              atomic.Int64
+	externCallsBeforeWriter atomic.Int64
+	lastExternBytes         atomic.Uint64
+	peakTotalBytes          atomic.Uint64
+}
+
+func (a *w6c5TightCeilingAllocator) recordPeak() {
+	cur := a.budget.Stats().TotalBytes
+	for {
+		prev := a.peakTotalBytes.Load()
+		if cur <= prev || a.peakTotalBytes.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func (a *w6c5TightCeilingAllocator) NewNativeCOWWriter(sourceOwnerBytes uint64) (*memtable.COWWriter, error) {
+	call := a.writerCalls.Add(1)
+	if a.externCalls.Load() > 0 {
+		a.externCallsBeforeWriter.Add(1)
+	}
+	if a.failWriterAt > 0 && call == a.failWriterAt {
+		return nil, memtable.ErrCOWCapacity
+	}
+	leaseHeader := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	if a.maxTotalBytes > 0 && a.budget.Stats().TotalBytes+sourceOwnerBytes+leaseHeader > a.maxTotalBytes {
+		return nil, memtable.ErrCOWCapacity
+	}
+	w, err := a.NativeSemanticAllocator.NewNativeCOWWriter(sourceOwnerBytes)
+	a.recordPeak()
+	return w, err
+}
+
+func (a *w6c5TightCeilingAllocator) AcquireExternal(n uint64) (*memtable.COWExternalLease, error) {
+	a.externCalls.Add(1)
+	a.lastExternBytes.Store(n)
+	if a.forceRejectExtern {
+		return nil, memtable.ErrCOWCapacity
+	}
+	leaseHeader := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	if a.maxTotalBytes > 0 && a.budget.Stats().TotalBytes+n+leaseHeader > a.maxTotalBytes {
+		return nil, memtable.ErrCOWCapacity
+	}
+	l, err := a.resizeAlloc.AcquireExternal(n)
+	a.recordPeak()
+	return l, err
+}
+
+func (a *w6c5TightCeilingAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExternalLease, error) {
+	a.admitCalls.Add(1)
+	need := memtable.COWAllocationCharge(n) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	if a.maxTotalBytes > 0 && a.budget.Stats().TotalBytes+need > a.maxTotalBytes {
+		return nil, memtable.ErrCOWCapacity
+	}
+	l, err := a.NativeSemanticAllocator.AdmitNativeBytes(n)
+	a.recordPeak()
+	return l, err
+}
+
+func TestW6C5PrepareNativeMultiPrimaryDeferredBatchDoesNotStarveRootPrepare(t *testing.T) {
+	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
+		{Name: "ta", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "tb", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	})
+	initDoc := w6c5MarshalDoc(t, "v", 1)
+	if _, err := cols[0].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cols[1].Insert([]byte("k0"), initDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture("ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	base := probe.capture.State().(*nativeEngineVersion)
+	resizeAlloc := base.allocator.(nativeResizableExternalAllocator)
+	colA, _ := base.names.Get("ta")
+	colB, _ := base.names.Get("tb")
+	updDoc := w6c5MarshalDoc(t, "v", 77)
+	changes := []nativeJSONPrimaryChange{
+		{collection: colA, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+		{collection: colB, entries: []memtable.COWMutation{{Key: []byte("k0"), Value: updDoc, Flags: node.FlagInline}}},
+	}
+	leaseHeader := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+
+	// Measure batch reserve size and unbatched peak budget usage on this exact base.
+	measureBatch := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+	}
+	before := budget.Stats()
+	nBatch, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measureBatch), changes, nil, false)
+	if err != nil {
+		t.Fatalf("measure batch prepare: %v", err)
+	}
+	batchReserve := measureBatch.lastExternBytes.Load()
+	if err := finishPrivateNative(nBatch.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "measure batch", before, budget.Stats())
+
+	measureUnbatched := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+		forceRejectExtern:       true,
+	}
+	nUnbatched, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, measureUnbatched), changes, nil, false)
+	if err != nil {
+		t.Fatalf("measure unbatched prepare: %v", err)
+	}
+	unbatchedPeak := max(measureUnbatched.peakTotalBytes.Load(), budget.Stats().TotalBytes)
+	if err := finishPrivateNative(nUnbatched.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "measure unbatched", before, budget.Stats())
+
+	// Choose a ceiling where:
+	// 1. An upfront batch reservation alone WOULD have fit (before + batchReserve + leaseHeader <= ceil),
+	// 2. Holding that batch reservation on top of the 2 prepared roots EXCEEDS ceil,
+	// 3. Deferring the batch reservation until after primary root prepare lets roots
+	//    succeed, triggers ErrCOWCapacity on AcquireExternal, and succeeds via the
+	//    unbatched fallback without repeating root preparation.
+	ceil := unbatchedPeak + 512
+	if before.TotalBytes+batchReserve+leaseHeader > ceil {
+		t.Fatalf("expected upfront batch reserve (%d) to fit under ceil (%d) from baseline (%d)",
+			batchReserve+leaseHeader, ceil, before.TotalBytes)
+	}
+
+	tight := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+		maxTotalBytes:           ceil,
+	}
+	before = budget.Stats()
+	next, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, tight), changes, nil, false)
+	if err != nil {
+		if next != nil {
+			_ = finishPrivateNative(next.Release())
+		}
+		t.Fatalf("deferred-batch tight-budget prepare failed: %v", err)
+	}
+	if tight.writerCalls.Load() != 2 {
+		t.Fatalf("writerCalls=%d want 2 (roots must not be prepared twice)", tight.writerCalls.Load())
+	}
+	if tight.externCallsBeforeWriter.Load() != 0 {
+		t.Fatalf("externCallsBeforeWriter=%d want 0 (batch reservation must not be held during root prepare)", tight.externCallsBeforeWriter.Load())
+	}
+	if tight.externCalls.Load() != 1 {
+		t.Fatalf("externCalls=%d want 1", tight.externCalls.Load())
+	}
+	if tight.admitCalls.Load() == 0 {
+		t.Fatal("expected unbatched fallback AdmitNativeBytes calls when deferred batch AcquireExternal exceeded ceil")
+	}
+	for _, name := range []string{"ta", "tb"} {
+		gotCol, ok := next.names.Get(name)
+		if !ok {
+			t.Fatalf("missing %s in next.names", name)
+		}
+		dom, ok := gotCol.domains.Get("primary")
+		if !ok || dom == nil {
+			t.Fatalf("missing primary domain on %s", name)
+		}
+		row, ok := dom.pending.Get([]byte("k0"))
+		if !ok || string(row.Value) != string(updDoc) {
+			t.Fatalf("unexpected doc on %s", name)
+		}
+	}
+	if err := finishPrivateNative(next.Release()); err != nil {
+		t.Fatal(err)
+	}
+	w6c5AssertBudgetEqual(t, "deferred-batch tight ceiling", before, budget.Stats())
+
+	// Also verify that if primary root #2 fails with ErrCOWCapacity, root #1 is
+	// cleanly released and drained with zero batch/map admissions and zero leak.
+	failRoot2 := &w6c5TightCeilingAllocator{
+		NativeSemanticAllocator: base.allocator,
+		resizeAlloc:             resizeAlloc,
+		budget:                  budget,
+		failWriterAt:            2,
+	}
+	before = budget.Stats()
+	badNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, failRoot2), changes, nil, false)
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		if badNext != nil {
+			_ = finishPrivateNative(badNext.Release())
+		}
+		t.Fatalf("failWriterAt=2 err=%v want ErrCOWCapacity", err)
+	}
+	if badNext != nil {
+		_ = finishPrivateNative(badNext.Release())
+		t.Fatal("expected nil next when root #2 fails before engine preparation")
+	}
+	if failRoot2.externCalls.Load() != 0 || failRoot2.admitCalls.Load() != 0 {
+		t.Fatalf("expected 0 extern/admit calls on root #2 failure, got extern=%d admit=%d",
+			failRoot2.externCalls.Load(), failRoot2.admitCalls.Load())
+	}
+	w6c5AssertBudgetEqual(t, "root #2 failure unwind", before, budget.Stats())
+}
+
 func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *testing.T) {
 	owner, _, cols, budget := w6c5OpenFixture(t, []CollectionMeta{
 		{Name: "acct", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},

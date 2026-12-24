@@ -753,6 +753,53 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 	}
 
+	// Prepare all count primary COWRoots before attempting the optional batch
+	// COW reservation so a tight budget is never starved of root capacity by
+	// holding the upfront upper-bound batch reserve, and an ErrCOWCapacity
+	// fallback to unbatched admission reuses the already-prepared roots.
+	var (
+		rootIDs         [nativeMultiPrimaryFastMax]uint64
+		policies        [nativeMultiPrimaryFastMax]backenddb.OrderedRootStoragePolicy
+		interpretations [nativeMultiPrimaryFastMax]uint64
+		roots           [nativeMultiPrimaryFastMax]*memtable.COWRoot
+	)
+	defer func() {
+		for i := 0; i < count; i++ {
+			if roots[i] != nil {
+				retirement := roots[i].Release()
+				roots[i] = nil
+				retirement.Drain()
+			}
+		}
+	}()
+	for i := 0; i < count; i++ {
+		change := &changes[i]
+		c := change.collection
+		old := oldDomains[i]
+		rootID := uint64(0)
+		policy := change.primaryPolicy
+		interpretation := uint64(1)
+		if old != nil {
+			rootID = old.baseRoot
+			policy = old.storagePolicy
+			interpretation = old.interpretation
+		}
+		rootIDs[i] = rootID
+		policies[i] = policy
+		interpretations[i] = interpretation
+		root, rerr := prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+		if rerr != nil {
+			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+				rerr = &nativeInsertProjectedRefusal{
+					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+					schema:   weak.Make(c.schema),
+				}
+			}
+			return nil, rerr
+		}
+		roots[i] = root
+	}
+
 	var (
 		batch     *nativeMultiPrimaryBatchLease
 		domCharge uint64
@@ -893,43 +940,28 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	}
 
 	for i := 0; i < count; i++ {
-		change := &changes[i]
-		c := change.collection
+		c := changes[i].collection
 		old := oldDomains[i]
-		rootID := uint64(0)
-		policy := change.primaryPolicy
-		interpretation := uint64(1)
-		if old != nil {
-			rootID = old.baseRoot
-			policy = old.storagePolicy
-			interpretation = old.interpretation
-		}
-		root, rerr := prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
-		if rerr != nil {
-			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
-				rerr = &nativeInsertProjectedRefusal{
-					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
-					schema:   weak.Make(c.schema),
-				}
-			}
-			return next, rerr
-		}
+		rootID := rootIDs[i]
+		policy := policies[i]
+		interpretation := interpretations[i]
 		var domain *nativeDomainState
 		if batch != nil {
 			batch.assignStructSlice(&batch.domainSlices[i], domCharge)
 			refund := &batch.domainRefunds[i]
 			refund.Init(&batch.domainSlices[i])
+			root := roots[i]
+			roots[i] = nil
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, root, refund)
 		} else {
 			valAlloc, _ := allocator.(nativeExternalValueAllocator)
 			var refund *cowbtree.OwnedMapRefund
 			refund, err = admitNativeOwnedMapRefund(nativeDomainStateCharge("primary"), valAlloc, mapAdmit)
 			if err != nil {
-				retirement := root.Release()
-				root = nil
-				retirement.Drain()
 				return next, err
 			}
+			root := roots[i]
+			roots[i] = nil
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, root, refund)
 		}
 		p.ownedDomains = append(p.ownedDomains, domain)

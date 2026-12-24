@@ -190,7 +190,8 @@ func TestEncryptionBitFlipTamperingFailsAuthentication(t *testing.T) {
 		frameFlagHasValuePtrSummary = byte(1 << 2)
 		summaryTrailerLenSize       = 4
 	)
-	tested := 0
+	testedSummary := false
+	testedValue := false
 	for _, segPath := range vlogFiles {
 		orig, err := os.ReadFile(segPath)
 		if err != nil {
@@ -211,15 +212,19 @@ func TestEncryptionBitFlipTamperingFailsAuthentication(t *testing.T) {
 		// Flip the last AEAD ciphertext byte (before any unencrypted ValuePtr
 		// summary trailer) and recompute CRC32 so AEAD must reject it with
 		// ErrAuthFailed rather than failing summary trailer parsing with ErrCorrupt.
+		hasSummary := flags&frameFlagHasValuePtrSummary != 0
 		tamperIdx := recEnd - 1
-		if flags&frameFlagHasValuePtrSummary != 0 {
+		if hasSummary {
 			if bodyLen < summaryTrailerLenSize+1 {
 				t.Fatalf("invalid summary trailer length in %s: bodyLen=%d", segPath, bodyLen)
 			}
-			trailerLen := int(binary.LittleEndian.Uint32(orig[recEnd-summaryTrailerLenSize : recEnd]))
-			tamperIdx = recEnd - summaryTrailerLenSize - trailerLen - 1
+			trailerLenU32 := binary.LittleEndian.Uint32(orig[recEnd-summaryTrailerLenSize : recEnd])
+			if uint64(trailerLenU32) >= uint64(bodyLen-summaryTrailerLenSize) {
+				t.Fatalf("invalid summary trailer length %d in %s (bodyLen=%d)", trailerLenU32, segPath, bodyLen)
+			}
+			tamperIdx = recEnd - summaryTrailerLenSize - int(trailerLenU32) - 1
 			if tamperIdx <= recordHeaderSize+1 {
-				t.Fatalf("invalid tamper index %d in %s (bodyLen=%d trailerLen=%d)", tamperIdx, segPath, bodyLen, trailerLen)
+				t.Fatalf("invalid tamper index %d in %s (bodyLen=%d trailerLen=%d)", tamperIdx, segPath, bodyLen, trailerLenU32)
 			}
 		}
 		raw := append([]byte(nil), orig...)
@@ -242,10 +247,14 @@ func TestEncryptionBitFlipTamperingFailsAuthentication(t *testing.T) {
 		if !errors.Is(getErr, ErrAuthFailed) {
 			t.Fatalf("Get(tampered %s idx=%d flags=0x%x) err=%v want ErrAuthFailed", segPath, tamperIdx, flags, getErr)
 		}
-		tested++
+		if hasSummary {
+			testedSummary = true
+		} else {
+			testedValue = true
+		}
 	}
-	if tested == 0 {
-		t.Fatalf("expected at least one encrypted value_vlog segment in %v", vlogFiles)
+	if !testedSummary || !testedValue {
+		t.Fatalf("expected both summary-bearing leaf frame and plain encrypted value frame in %v (summary=%v value=%v)", vlogFiles, testedSummary, testedValue)
 	}
 }
 

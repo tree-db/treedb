@@ -2508,3 +2508,85 @@ func TestOuterLeafCoalesce_PrimaryPairSeedsMergeGroupIntoSparseSiblingTail(t *te
 		}
 	}
 }
+
+func TestOuterLeafCoalesce_PrimaryFirstResumesSparseTailWhenDensePrimaryBridgedFromLeft(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	makeEntries := func(prefix string, count int, valSize int, tag byte) []struct {
+		key string
+		val []byte
+	} {
+		v := makeCoalesceTestValue(tag, valSize)
+		ents := make([]struct {
+			key string
+			val []byte
+		}, count)
+		for i := 0; i < count; i++ {
+			ents[i].key = fmt.Sprintf("%s/%02d", prefix, i)
+			ents[i].val = v
+		}
+		return ents
+	}
+
+	// Layout:
+	//   [0] A: sparse primary (~450B)
+	//   [1] B: sparse cross-gen (~450B), queued by A, fits with C (~3600 <= 3840)
+	//   [2] C: dense primary (~3150B), cannot pair directly with D (~1000B)
+	//   [3] D: sparse cross-gen (~1000B)
+	//   [4] E: sparse cross-gen (~1000B)
+	// Wave 1 loads B and D; because B bridges A->B->C into a merge group, C's
+	// rightward ray must continue past D to load and coalesce E too.
+	specs := []interleavedLeafSpec{
+		{genIndex: 0, entries: makeEntries("a/00", 1, 400, 'P')},
+		{genIndex: 1, entries: makeEntries("b/01", 1, 400, 'S')},
+		{genIndex: 0, entries: makeEntries("c/02", 8, 380, 'P')},
+		{genIndex: 1, entries: makeEntries("d/03", 3, 320, 'S')},
+		{genIndex: 1, entries: makeEntries("e/04", 3, 320, 'S')},
+	}
+
+	db, leafLog, rawIDs, _, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 || postByFile[raw2] != 0 {
+		t.Fatalf("expected bridged dense primary C to coalesce full sparse tail D+E: postByFile=%v", postByFile)
+	}
+	for k, want := range expected {
+		got, err := db.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: err=%v", k, err)
+		}
+	}
+}

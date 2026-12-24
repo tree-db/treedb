@@ -872,17 +872,34 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				if err := loadIndices(wave, true); err != nil {
 					return nil, true, err
 				}
+				// Update inMergeGroup across newly loaded wave leaves before
+				// evaluating probe rays so a dense primary bridged into a
+				// merge group from the left (e.g. A-B-C where A queued B)
+				// is recognized by C's rightward ray regardless of ray order.
+				for _, idx := range wave {
+					if idx > 0 && canPairMerge(idx-1, idx) {
+						inMergeGroup[idx-1] = true
+						inMergeGroup[idx] = true
+					}
+					if idx+1 < runLen && canPairMerge(idx, idx+1) {
+						inMergeGroup[idx] = true
+						inMergeGroup[idx+1] = true
+					}
+					for m := idx; m+1 < runLen && loaded[m+1]; m++ {
+						if canPairMerge(m, m+1) || (inMergeGroup[m] && sparse[m+1]) {
+							inMergeGroup[m] = true
+							inMergeGroup[m+1] = true
+						} else {
+							break
+						}
+					}
+				}
 				// Propagate frontier reachability strictly outward along each
 				// probe ray and stop at any dense barrier so speculative chunk
 				// probes never restart new waves beyond an unmergeable dense leaf.
-				inNextFrontier := make([]bool, runLen)
+				// queued assigns each leaf to at most one ray and each ray adds
+				// at most its single endpoint, so no per-wave bitmap is needed.
 				nextFrontier := frontier[:0]
-				addNext := func(k int) {
-					if !inNextFrontier[k] {
-						inNextFrontier[k] = true
-						nextFrontier = append(nextFrontier, k)
-					}
-				}
 				for _, ray := range rays {
 					streak := rightMergeStreak
 					if ray.dir == -1 {
@@ -911,7 +928,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 								streak[k] = prevStreak + 1
 							}
 							if step == ray.count {
-								addNext(k)
+								nextFrontier = append(nextFrontier, k)
 							}
 							continue
 						}
@@ -946,7 +963,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 							}
 						}
 						if step == ray.count {
-							addNext(k)
+							nextFrontier = append(nextFrontier, k)
 							break
 						}
 						// Next leaf in this same speculative chunk is already

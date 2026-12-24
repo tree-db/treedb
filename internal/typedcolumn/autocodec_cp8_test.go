@@ -630,6 +630,42 @@ func TestColumnPartBuilder_AutoSelectsPCOFSSTAndVectorByteSplit(t *testing.T) {
 				t.Fatalf("ValuesByCode[%d]=%q want %q", code, got, s)
 			}
 		}
+
+		// Cold point lookups through LookupDictionarySectionValuesAtCodes must
+		// handle DictionaryIndexedFlagFSST without falling through to sparse reader.
+		fsstSec, err := parsedFSST.singleSection(ColumnPartImageSectionDictionaries)
+		if err != nil {
+			t.Fatalf("singleSection(dictionaries): %v", err)
+		}
+		fsstPayload := parsedFSST.Bytes[fsstSec.Offset : fsstSec.Offset+fsstSec.Length]
+		for _, code := range []int64{0, int64(len(e2eDict) - 1)} {
+			gotMap, err := LookupDictionarySectionValuesAtCodes(fsstSec, fsstPayload, map[string]int64{"url": code}, nil)
+			if err != nil {
+				t.Fatalf("LookupDictionarySectionValuesAtCodes(code=%d): %v", code, err)
+			}
+			want := decodedFSST.ValuesByCode["url"][code]
+			if gotMap["url"] != want {
+				t.Fatalf("LookupDictionarySectionValuesAtCodes(code=%d)=%q want %q", code, gotMap["url"], want)
+			}
+		}
+		if _, err := LookupDictionarySectionValuesAtCodes(fsstSec, fsstPayload, map[string]int64{"url": int64(len(e2eDict))}, nil); err == nil || !strings.Contains(err.Error(), "outside cardinality") {
+			t.Fatalf("out-of-range FSST code err=%v want outside cardinality", err)
+		}
+
+		// Query-ready budget estimator must charge FSST expanded bound + framing.
+		estBytes, ok := indexedDictionarySectionUncompressedBytes(parsedFSST, fsstSec)
+		if !ok {
+			t.Fatalf("indexedDictionarySectionUncompressedBytes returned ok=false")
+		}
+		dec := columnPartImageDecoder{data: fsstPayload, offset: dictionaryIndexedHeaderBytes}
+		tbl, err := parseIndexedDictionaryTable(fsstPayload, &dec, 1)
+		if err != nil {
+			t.Fatalf("parseIndexedDictionaryTable: %v", err)
+		}
+		wantMinEst := int64(dec.offset) + int64(FSSTDictExpandedBound(uint64(tbl[0].rawLen), uint64(maxDictionaryDecodedBytes))) + int64(tbl[0].entryCount)*4
+		if estBytes != wantMinEst || estBytes <= int64(len(fsstPayload)) {
+			t.Fatalf("indexedDictionarySectionUncompressedBytes=%d want %d (raw payload=%d)", estBytes, wantMinEst, len(fsstPayload))
+		}
 	})
 }
 

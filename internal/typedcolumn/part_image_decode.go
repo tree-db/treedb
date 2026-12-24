@@ -3989,6 +3989,14 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 			}
 		}
 		switch flags {
+		case dictionaryIndexedFlagFSST:
+			minRaw := uint64(0)
+			if entryCount > 0 {
+				minRaw = uint64(dictionaryFSSTHeaderBytes) + 1 + uint64(entryCount)
+			}
+			if minRaw > uint64(rawLen) {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		case dictionaryIndexedFlagFrontCoded:
 			minRaw := uint64(0)
 			if entryCount > 0 || rawLen > 0 {
@@ -5280,6 +5288,91 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 	return nil
 }
 
+func lookupIndexedFSSTValueAtCode(name string, blockBytes []byte, entries, targetIdx int) (string, error) {
+	if targetIdx < 0 || targetIdx >= entries {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s code %d outside cardinality %d", name, targetIdx, entries)
+	}
+	nData := len(blockBytes)
+	if nData < dictionaryFSSTHeaderBytes {
+		return "", fmt.Errorf("typedcolumn: truncated fsst dictionary %s header: have %d bytes", name, nData)
+	}
+	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
+	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	if maxExpanded := FSSTDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
+	}
+	off := dictionaryFrontCodedHeaderBytes
+	tblLenU64, n := binary.Uvarint(blockBytes[off:])
+	if n <= 0 {
+		return "", fmt.Errorf("typedcolumn: corrupt fsst dictionary %s table length varint", name)
+	}
+	off += n
+	if tblLenU64 == 0 || tblLenU64 > uint64(nData-off) {
+		return "", fmt.Errorf("typedcolumn: truncated fsst dictionary %s table bytes=%d remaining=%d", name, tblLenU64, nData-off)
+	}
+	tbl, err := UnmarshalFSSTTable(blockBytes[off : off+int(tblLenU64)])
+	if err != nil {
+		return "", fmt.Errorf("typedcolumn: invalid fsst dictionary %s table: %w", name, err)
+	}
+	off += int(tblLenU64)
+	if entries > nData-off {
+		return "", fmt.Errorf("typedcolumn: truncated fsst dictionary %s entries=%d remaining=%d", name, entries, nData-off)
+	}
+
+	totalStrBytes := int(totalStrBytesU64)
+	decodedBytes := 0
+	var entryBuf []byte
+	var found string
+	for j := 0; j < entries; j++ {
+		if off >= nData {
+			return "", fmt.Errorf("typedcolumn: truncated fsst dictionary %s at entry %d", name, j)
+		}
+		encLenU64, vn := binary.Uvarint(blockBytes[off:])
+		if vn <= 0 {
+			return "", fmt.Errorf("typedcolumn: corrupt fsst dictionary %s entry %d length varint", name, j)
+		}
+		off += vn
+		if encLenU64 > uint64(nData-off) {
+			return "", fmt.Errorf("typedcolumn: truncated fsst dictionary %s entry %d payload len=%d remaining=%d", name, j, encLenU64, nData-off)
+		}
+		entryBuf = entryBuf[:0]
+		if encLenU64 > 0 {
+			entryBudget := totalStrBytes - decodedBytes
+			if entryBudget > maxColumnPartImageStringBytes {
+				entryBudget = maxColumnPartImageStringBytes
+			}
+			var decErr error
+			entryBuf, decErr = tbl.DecodeIntoBounded(entryBuf, blockBytes[off:off+int(encLenU64)], entryBudget)
+			if decErr != nil {
+				return "", fmt.Errorf("typedcolumn: decode fsst dictionary %s entry %d: %w", name, j, decErr)
+			}
+			off += int(encLenU64)
+		}
+		if len(entryBuf) > maxColumnPartImageStringBytes {
+			return "", fmt.Errorf("typedcolumn: fsst dictionary %s entry %d bytes=%d exceeds max=%d", name, j, len(entryBuf), maxColumnPartImageStringBytes)
+		}
+		decodedBytes += len(entryBuf)
+		if decodedBytes > totalStrBytes {
+			return "", fmt.Errorf("typedcolumn: fsst dictionary %s expanded bytes=%d exceeds header=%d", name, decodedBytes, totalStrBytes)
+		}
+		if !utf8.Valid(entryBuf) {
+			return "", fmt.Errorf("typedcolumn: fsst dictionary %s entry %d is invalid utf-8", name, j)
+		}
+		if j == targetIdx {
+			found = string(entryBuf)
+		}
+	}
+	if off != nData {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", name, nData-off)
+	}
+	if decodedBytes != totalStrBytes {
+		return "", fmt.Errorf("typedcolumn: fsst dictionary %s decoded bytes=%d want header=%d", name, decodedBytes, totalStrBytes)
+	}
+	return found, nil
+}
+
 func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
 	if err != nil {
@@ -5295,7 +5388,7 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
 			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
 		}
-		if col.flags&(dictionaryIndexedFlagDense|dictionaryIndexedFlagFrontCoded) != 0 {
+		if col.flags&(dictionaryIndexedFlagDense|dictionaryIndexedFlagFrontCoded|dictionaryIndexedFlagFSST) != 0 {
 			if targetCode < 0 || uint64(targetCode) >= uint64(col.entryCount) {
 				return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", col.name, targetCode, col.entryCount)
 			}
@@ -5304,6 +5397,17 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		scratch = nextScratch
 		if err != nil {
 			return nil, err
+		}
+		if col.flags == dictionaryIndexedFlagFSST {
+			val, err := lookupIndexedFSSTValueAtCode(col.name, blockBytes, col.entryCount, int(targetCode))
+			if err != nil {
+				return nil, err
+			}
+			out[col.name] = val
+			if len(out) == len(codes) {
+				return out, nil
+			}
+			continue
 		}
 		if col.flags == dictionaryIndexedFlagFrontCoded {
 			val, err := lookupIndexedFrontCodedValueAtCode(col.name, blockBytes, col.entryCount, int(targetCode))

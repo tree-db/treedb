@@ -323,6 +323,13 @@ func indexedDictionarySectionUncompressedBytes(image ColumnPartImage, sec Column
 				return math.MaxInt64, true
 			}
 			entryBytes = expanded + overhead
+		} else if entry.flags == dictionaryIndexedFlagFSST {
+			expanded := FSSTDictExpandedBound(uint64(entry.rawLen), uint64(maxDictionaryDecodedBytes))
+			overhead := uint64(entry.entryCount) * 4
+			if overhead > math.MaxUint64-expanded {
+				return math.MaxInt64, true
+			}
+			entryBytes = expanded + overhead
 		}
 		if entryBytes > uint64(math.MaxInt64-total) {
 			return math.MaxInt64, true

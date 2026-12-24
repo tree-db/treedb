@@ -795,6 +795,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			queued := make([]bool, runLen)
 			leftMergeStreak := make([]int, runLen)
 			rightMergeStreak := make([]int, runLen)
+			// inMergeGroup tracks leaves already connected into a mergeable
+			// group (via an inward pairwise fit) so a sparse leaf that cannot
+			// join a lone dense primary stops expanding instead of reading an
+			// unrelated sibling-only sparse tail.
+			inMergeGroup := make([]bool, runLen)
 			type probeRay struct {
 				start int
 				dir   int // -1 left, +1 right
@@ -875,7 +880,18 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						if prev >= 0 && prev < runLen {
 							prevStreak = streak[prev]
 						}
+						pairedInward := prev >= 0 && prev < runLen && canPairMerge(min(prev, k), max(prev, k))
 						if sparse[k] {
+							if !pairedInward && (prev < 0 || prev >= runLen || !inMergeGroup[prev]) {
+								// Sparse neighbor cannot join an ungrouped dense
+								// predecessor (e.g., dense primary ~3500B +
+								// sparse cross-gen ~1000B); stop expanding.
+								break
+							}
+							inMergeGroup[k] = true
+							if prev >= 0 && prev < runLen {
+								inMergeGroup[prev] = true
+							}
 							if prevStreak+1 > streak[k] {
 								streak[k] = prevStreak + 1
 							}
@@ -888,7 +904,6 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						// it can pair with its inward neighbor or (when moving
 						// left from a sparse right neighbor) needs a 1-hop
 						// far-left probe to check [sparse cg, dense cg, sparse].
-						pairedInward := prev >= 0 && prev < runLen && canPairMerge(min(prev, k), max(prev, k))
 						canContinue := false
 						if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed {
 							if ray.dir == -1 {
@@ -908,8 +923,12 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 							// speculatively loaded beyond k do NOT seed new waves.
 							break
 						}
-						if pairedInward && prevStreak+1 > streak[k] {
-							streak[k] = prevStreak + 1
+						if pairedInward {
+							inMergeGroup[k] = true
+							inMergeGroup[prev] = true
+							if prevStreak+1 > streak[k] {
+								streak[k] = prevStreak + 1
+							}
 						}
 						if step == ray.count {
 							addNext(k)

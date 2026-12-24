@@ -660,13 +660,17 @@ func TestCachedGenerationalMaintenance_LeafRefsRemainReopenable(t *testing.T) {
 		t.Fatalf("expected leaf generation gc maintenance to run")
 	}
 
-	preCloseCounts := collectBackendLiveFileCounts(t, backend)
-	if missingIDs := liveFileIDsMissingFromSet(backend, preCloseCounts); len(missingIDs) != 0 {
-		t.Fatalf("pre-close backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
-	}
-	if missing := missingLeafRefPaths(dir, preCloseCounts); len(missing) != 0 {
-		t.Fatalf("pre-close backend already references missing value-log files: %v", missing[:min(4, len(missing))])
-	}
+	func() {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		preCloseCounts := collectBackendLiveFileCounts(t, pinned)
+		if missingIDs := liveFileIDsMissingFromSet(pinned, preCloseCounts); len(missingIDs) != 0 {
+			t.Fatalf("pre-close backend references file IDs missing from current set: %v", missingIDs[:min(8, len(missingIDs))])
+		}
+		if missing := missingLeafRefPaths(dir, preCloseCounts); len(missing) != 0 {
+			t.Fatalf("pre-close backend already references missing value-log files: %v", missing[:min(4, len(missing))])
+		}
+	}()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -1013,16 +1017,20 @@ func TestCachedGenerationalMaintenance_LeafRefsBackgroundReopenable_WALOn(t *tes
 		forceVlogMaintenanceIdle(db)
 		db.maybeRunVlogGenerationMaintenance(false)
 
-		counts, err := tryCollectBackendLiveFileCounts(t, backend)
-		if err != nil {
-			t.Fatalf("round %d iterator error: %v", round, err)
-		}
-		if missingIDs := liveFileIDsMissingFromSet(backend, counts); len(missingIDs) != 0 {
-			t.Fatalf("round %d backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
-		}
-		if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
-			t.Fatalf("round %d backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-		}
+		func() {
+			pinned, unpin := pinPointerProjectionBackend(backend)
+			defer unpin()
+			counts, err := tryCollectBackendLiveFileCounts(t, pinned)
+			if err != nil {
+				t.Fatalf("round %d iterator error: %v", round, err)
+			}
+			if missingIDs := liveFileIDsMissingFromSet(pinned, counts); len(missingIDs) != 0 {
+				t.Fatalf("round %d backend references file IDs missing from current set: %v", round, missingIDs[:min(8, len(missingIDs))])
+			}
+			if missing := missingLeafRefPaths(dir, counts); len(missing) != 0 {
+				t.Fatalf("round %d backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+			}
+		}()
 	}
 
 	if err := db.Close(); err != nil {

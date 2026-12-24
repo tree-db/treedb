@@ -293,6 +293,14 @@ func (db *DB) queueDeferredLeafGenerationRecordLengthIndexes(rawFileIDs []uint32
 }
 
 func (db *DB) flushDeferredLeafGenerationRecordLengthIndexes() {
+	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(false)
+}
+
+func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesOnClose() {
+	db.flushDeferredLeafGenerationRecordLengthIndexesWithMode(true)
+}
+
+func (db *DB) flushDeferredLeafGenerationRecordLengthIndexesWithMode(teardown bool) {
 	if db == nil || db.readOnly {
 		return
 	}
@@ -320,6 +328,10 @@ func (db *DB) flushDeferredLeafGenerationRecordLengthIndexes() {
 		live = append(live, rawFileID)
 	}
 	if len(live) > 0 {
+		if teardown {
+			db.leafGenerationCloseTeardownScan.Store(true)
+			defer db.leafGenerationCloseTeardownScan.Store(false)
+		}
 		db.persistLeafGenerationRecordLengthIndexes(live)
 	}
 }
@@ -361,19 +373,59 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	if db == nil || rawFileID == 0 {
 		return true, nil
 	}
-	snap := db.AcquireSnapshot()
-	if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
-		if snap != nil {
-			_ = snap.Close()
+	var snap *Snapshot
+	closeSnap := false
+	if db.leafGenerationCloseTeardownScan.Load() {
+		// Teardown-only view after Close has set closing and drained publication
+		// under maintenanceMu (without reopening public snapshot admission).
+		idx := db.idx.Load()
+		state := db.state.Load()
+		if idx == nil || state == nil || idx.pager == nil {
+			return true, errors.New("leaf generation extent check: teardown index unavailable")
 		}
-		return true, nil
+		snap = &Snapshot{snapshotBody: &snapshotBody{db: db, idx: idx, state: state}}
+	} else {
+		snap = db.AcquireSnapshot()
+		if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
+			if snap != nil {
+				_ = snap.Close()
+			}
+			return true, errors.New("leaf generation extent check: snapshot unavailable")
+		}
+		closeSnap = true
 	}
-	defer func() { _ = snap.Close() }()
+	if closeSnap {
+		defer func() { _ = snap.Close() }()
+	}
 
 	// Collect all committed roots from the recoverable root set (active visible
-	// snapshot plus all durable recovery slots) without acquiring maintenanceMu,
-	// so any record reachable from visible or recoverable state is treated as
-	// committed.
+	// snapshot plus all durable recovery slots) without acquiring maintenanceMu.
+	// Fail closed unless recovery-root capture converges so a truncated record
+	// reachable only from an older recovery slot can never be misclassified.
+	var recSet *RecoverableRootSet
+	var lastCapErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		capSet, retry, capErr := db.tryCaptureRecoverableRootSet(snap)
+		if capErr == nil && !retry && capSet != nil {
+			recSet = capSet
+			break
+		}
+		if capSet != nil {
+			capSet.Release()
+		}
+		if capErr != nil {
+			lastCapErr = capErr
+			break
+		}
+	}
+	if recSet == nil {
+		if lastCapErr != nil {
+			return true, lastCapErr
+		}
+		return true, ErrRecoverableRootSetStale
+	}
+	defer recSet.Release()
+
 	var roots []uint64
 	appendRoot := func(id uint64) {
 		if id == 0 {
@@ -388,26 +440,9 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	}
 	appendRoot(snap.state.RootPageID)
 	appendRoot(snap.state.SystemRootPageID)
-	var recSet *RecoverableRootSet
-	for attempt := 0; attempt < 3; attempt++ {
-		capSet, retry, capErr := db.tryCaptureRecoverableRootSet(snap)
-		if capErr == nil && !retry && capSet != nil {
-			recSet = capSet
-			break
-		}
-		if capSet != nil {
-			capSet.Release()
-		}
-		if !retry {
-			break
-		}
-	}
-	if recSet != nil {
-		defer recSet.Release()
-		for _, r := range recSet.Roots() {
-			appendRoot(r.UserRootPageID)
-			appendRoot(r.SystemRootPageID)
-		}
+	for _, r := range recSet.Roots() {
+		appendRoot(r.UserRootPageID)
+		appendRoot(r.SystemRootPageID)
 	}
 
 	checkLeafPtr := func(ptr page.LeafLogPtr) bool {
@@ -520,8 +555,17 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 			size = info.Size()
 		}
 	}
-	if size <= 0 || size < int64(valuelog.HeaderSize) {
+	if size <= 0 {
 		return &leafGenerationRecordLengthIndex{}, nil
+	}
+	if size < int64(valuelog.HeaderSize) {
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(0, size)
+			if checkErr == nil && !committed {
+				return &leafGenerationRecordLengthIndex{}, nil
+			}
+		}
+		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=0", seg.Path)
 	}
 	buf := make([]byte, leafGenerationRecordLengthIndexChunkBytes)
 	estimated := int(size / 2048)
@@ -532,7 +576,8 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 		offsets: make([]uint32, 0, estimated),
 		lengths: make([]uint32, 0, estimated),
 	}
-	for off := int64(0); off+int64(valuelog.HeaderSize) <= size; {
+	var off int64
+	for off = int64(0); off+int64(valuelog.HeaderSize) <= size; {
 		toRead := int64(len(buf))
 		if remaining := size - off; remaining < toRead {
 			toRead = remaining
@@ -588,6 +633,17 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 			}
 			off += chunkAdvanced
 		}
+	}
+	if off < size {
+		// Trailing partial record header (< valuelog.HeaderSize bytes) at EOF:
+		// accept only when proven outside committed leaf extent.
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(off, size)
+			if checkErr == nil && !committed {
+				return idx, nil
+			}
+		}
+		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=%d", seg.Path, off)
 	}
 	return idx, nil
 }

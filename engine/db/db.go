@@ -483,6 +483,7 @@ type DB struct {
 	leafGenerationRecordLengthMu              sync.RWMutex
 	leafGenerationRecordLengthByFile          map[uint32]*leafGenerationRecordLengthIndex
 	leafGenerationDeferredRecordLengthFileIDs map[uint32]struct{}
+	leafGenerationCloseTeardownScan           atomic.Bool
 	leafGenerationStateVersion                uint64
 
 	rewritePlanLiveBytesMu      sync.RWMutex
@@ -4690,7 +4691,7 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 		if err := db.flushDeferredLeafGenerationManifest(); err != nil {
 			cleanupFailed(err)
 		}
-		db.flushDeferredLeafGenerationRecordLengthIndexes()
+		db.flushDeferredLeafGenerationRecordLengthIndexesOnClose()
 	}
 	if leafGenerationManifestStore != nil {
 		leafGenerationManifestStore.Close()

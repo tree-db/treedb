@@ -360,11 +360,19 @@ func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopen
 		t.Fatalf("standalone scanLeafGenerationRecordLengthIndexPath without committed extent must fail closed on truncated tail")
 	}
 
+	// Deferred Close flush with no cached or on-disk .lenidx must also validate
+	// the unreferenced truncated tail during Close without retaining an error.
+	_ = os.Remove(segPath + leafGenerationRecordLengthIndexSuffix)
+	db2.leafGenerationRecordLengthMu.Lock()
+	clear(db2.leafGenerationRecordLengthByFile)
+	db2.leafGenerationRecordLengthMu.Unlock()
+	db2.queueDeferredLeafGenerationRecordLengthIndexes(rawIDs)
+
 	if err := ll2.Close(); err != nil {
 		t.Fatalf("ll2.Close: %v", err)
 	}
 	if err := db2.Close(); err != nil {
-		t.Fatalf("Close 2 after unreferenced truncated tail: %v", err)
+		t.Fatalf("Close 2 after deferred flush on unreferenced truncated tail: %v", err)
 	}
 
 	// Second reopen + new writes + pack + Close must also succeed cleanly.

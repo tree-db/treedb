@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
@@ -816,26 +817,24 @@ func loadCollectionRowsByIDsWithOptions(
 	var rawBuf []byte
 	var docSlab []byte
 
-	// Allocate owned _id storage on demand only after a lookup returns a visible
-	// row: the first match (and any oversized key > 16 KiB) uses an exact-sized
-	// standalone copy so single-row lookups never retain a 4 KiB chunk, and
-	// subsequent matches pack into bounded chunks (4 KiB -> 16 KiB -> 64 KiB).
+	// Allocate owned byte storage on demand only after a lookup returns a visible
+	// row: ALL byte copies for the first visible row (len(tbl.rows) == 0) and any
+	// oversized slice (> 16 KiB) use exact-sized standalone copies so single-row
+	// lookups never allocate or retain a 4 KiB chunk. Subsequent visible rows pack
+	// into bounded non-pooled chunks (4 KiB -> 16 KiB -> 64 KiB).
 	const (
 		minIDChunkBytes = 4 << 10  // 4 KiB
 		maxIDChunkBytes = 64 << 10 // 64 KiB
-		maxChunkedIDLen = 16 << 10 // 16 KiB (larger IDs use standalone copies)
+		maxChunkedIDLen = 16 << 10 // 16 KiB (larger copies use standalone slices)
 	)
 	var (
 		idChunk        []byte
-		copiedIDs      int
 		nextIDChunkCap = minIDChunkBytes
 	)
 	copyBytesOwned := func(src []byte) []byte {
-		if copiedIDs == 0 || len(src) > maxChunkedIDLen {
-			copiedIDs++
+		if len(tbl.rows) == 0 || len(src) > maxChunkedIDLen {
 			return append([]byte(nil), src...)
 		}
-		copiedIDs++
 		if len(idChunk)+len(src) > cap(idChunk) {
 			chunkCap := nextIDChunkCap
 			if chunkCap < len(src) {
@@ -874,8 +873,20 @@ func loadCollectionRowsByIDsWithOptions(
 	}
 
 	nCols := len(cols)
+	valSize := int64(unsafe.Sizeof(query.Value{}))
 	rowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(ids), nCols)
+	var retainedSlabCharge int64
+	if rowSlab != nil && budget != nil && budget.limit > 0 {
+		// Account for all retained candidate slots in rowSlab upfront so sparse
+		// lookups (many missing/invisible IDs + >=1 survivor) cannot bypass
+		// MaxMemoryBytes via unused slots retained in the backing array.
+		retainedSlabCharge = int64(len(rowSlab)) * valSize
+		budget.used += retainedSlabCharge
+	}
 	defer func() {
+		if retainedSlabCharge > 0 {
+			budget.releaseBytes(retainedSlabCharge)
+		}
 		if rowSlabHandle != nil {
 			putPooledValuesSlab(rowSlabHandle)
 		}
@@ -989,10 +1000,14 @@ func loadCollectionRowsByIDsWithOptions(
 			}
 		}
 
-		var row []query.Value
+		var (
+			row      []query.Value
+			fromSlab bool
+		)
 		if rowSlab != nil && rowSlabPos+nCols <= len(rowSlab) {
 			row = rowSlab[rowSlabPos : rowSlabPos+nCols : rowSlabPos+nCols]
 			rowSlabPos += nCols
+			fromSlab = true
 		} else {
 			row = make([]query.Value, nCols)
 		}
@@ -1011,16 +1026,62 @@ func loadCollectionRowsByIDsWithOptions(
 			}
 		}
 		if budget != nil {
-			if err := budget.addValues(row); err != nil {
-				return nil, err
+			if fromSlab && budget.limit > 0 {
+				if err := budget.addBytes(estimateRowDynamicBytes(row)); err != nil {
+					unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
+					var poolSlack int64
+					if rowSlabHandle != nil {
+						poolSlack = rowSlabHandle.slackBytes
+					}
+					if unusedSlabBytes+poolSlack > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && budget.used-(unusedSlabBytes+poolSlack) <= budget.limit {
+						// Only unused candidate slots or pool rounding slack tipped
+						// the budget over limit: compact populated rows into an
+						// exact-size unpooled slice and refund the unused capacity.
+						compact := make([]query.Value, rowSlabPos)
+						copy(compact, rowSlab[:rowSlabPos])
+						for k := range tbl.rows {
+							base := k * nCols
+							tbl.rows[k] = compact[base : base+nCols : base+nCols]
+						}
+						base := len(tbl.rows) * nCols
+						row = compact[base : base+nCols : base+nCols]
+						if unusedSlabBytes > 0 {
+							budget.releaseBytes(unusedSlabBytes)
+							retainedSlabCharge -= unusedSlabBytes
+						}
+						if rowSlabHandle != nil {
+							putPooledValuesSlab(rowSlabHandle)
+							rowSlabHandle = nil
+						}
+						rowSlab = nil
+					} else {
+						return nil, err
+					}
+				}
+			} else {
+				if err := budget.addValues(row); err != nil {
+					return nil, err
+				}
 			}
 		}
 		tbl.rows = append(tbl.rows, row)
 	}
 	out := tbl.cloneWithAlias(alias, name)
 	if len(out.rows) > 0 {
-		out.pooledSlab = rowSlabHandle
-		rowSlabHandle = nil
+		// Surviving rows retain the allocated backing slice; keep retainedSlabCharge
+		// charged on budget.used (do not refund in defer).
+		retainedSlabCharge = 0
+		if rowSlabHandle != nil {
+			// Also refund any unused candidate slots when this pooled slab is
+			// returned to the pool (e.g. by evalMultiDMLJoin's defer release).
+			if budget != nil && budget.limit > 0 && rowSlab != nil && rowSlabPos < len(rowSlab) {
+				unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
+				rowSlabHandle.slackBytes += unusedSlabBytes
+				rowSlabHandle.budget = budget
+			}
+			out.pooledSlab = rowSlabHandle
+			rowSlabHandle = nil
+		}
 	}
 	return out, nil
 }

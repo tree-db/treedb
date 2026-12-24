@@ -4887,7 +4887,16 @@ func evalMultiDMLJoin(
 		}
 	}
 
+	budgetBeforePK := ec.budget.used
 	pkPlan, usePKFast, pkErr := ec.tryLoadMultiDMLTargetByPK(targetTable, targetAlias, effTargetAlias, fromTbl, where)
+	if pkErr != nil && errors.Is(pkErr, query.ErrMemoryLimitExceeded) && fromTbl != nil && fromTbl.pooledSlab != nil && fromTbl.pooledSlab.slackBytes > 0 {
+		// Retry once after detaching fromTbl's rounded pooled slab to exact size
+		// so pool-class rounding slack never causes a spurious OOM during PK load.
+		ec.budget.used = budgetBeforePK
+		if refunded := fromTbl.detachPooledSlabToExact(); refunded > 0 && ec.budget.used <= ec.budget.limit {
+			pkPlan, usePKFast, pkErr = ec.tryLoadMultiDMLTargetByPK(targetTable, targetAlias, effTargetAlias, fromTbl, where)
+		}
+	}
 	if pkErr != nil {
 		return nil, pkErr
 	}
@@ -5082,6 +5091,17 @@ func evalMultiDMLJoin(
 			// on-demand chunks as rows actually match and pass budget admission.
 			scratch = make([]query.Value, rowWidth)
 		}
+		detachInputsSlack := func() {
+			if budget == nil || budget.limit <= 0 {
+				return
+			}
+			if budget.used > budget.limit && fromTbl != nil && fromTbl.pooledSlab != nil && fromTbl.pooledSlab.slackBytes > 0 {
+				fromTbl.detachPooledSlabToExact()
+			}
+			if budget.used > budget.limit && targetTbl != nil && targetTbl.pooledSlab != nil && targetTbl.pooledSlab.slackBytes > 0 {
+				targetTbl.detachPooledSlabToExact()
+			}
+		}
 		for fi, fRow := range fromTbl.rows {
 			if fi&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -5108,10 +5128,20 @@ func evalMultiDMLJoin(
 					continue
 				}
 				if err := budget.addValues(scratch); err != nil {
-					return nil, err
+					if errors.Is(err, query.ErrMemoryLimitExceeded) {
+						detachInputsSlack()
+					}
+					if budget == nil || budget.limit <= 0 || budget.used > budget.limit {
+						return nil, err
+					}
 				}
 				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
-					return nil, err
+					if errors.Is(err, query.ErrMemoryLimitExceeded) {
+						detachInputsSlack()
+					}
+					if budget == nil || budget.limit <= 0 || budget.used > budget.limit {
+						return nil, err
+					}
 				}
 			}
 			seenUnique[uIdx] = true
@@ -5149,10 +5179,48 @@ func evalMultiDMLJoin(
 				copy(rowCopy[:nTarget], targetTbl.rows[ti])
 				copy(rowCopy[nTarget:], fRow)
 				if err := budget.addValues(rowCopy); err != nil {
-					return nil, err
+					if !errors.Is(err, query.ErrMemoryLimitExceeded) || budget == nil || budget.limit <= 0 {
+						return nil, err
+					}
+					if joinedSlabHandle != nil && joinedSlabHandle.slackBytes > 0 {
+						exactSlab := make([]query.Value, len(targetTbl.rows)*rowWidth)
+						copy(exactSlab[:joinedSlabPos], joinedSlab[:joinedSlabPos])
+						for k := range joinedTbl.rows {
+							base := k * rowWidth
+							joinedTbl.rows[k] = exactSlab[base : base+rowWidth : base+rowWidth]
+						}
+						base := len(joinedTbl.rows) * rowWidth
+						rowCopy = exactSlab[base : base+rowWidth : base+rowWidth]
+						putPooledValuesSlab(joinedSlabHandle)
+						joinedSlabHandle = nil
+						joinedSlab = exactSlab
+					}
+					detachInputsSlack()
+					if budget.used > budget.limit {
+						return nil, err
+					}
 				}
 				if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
-					return nil, err
+					if !errors.Is(err, query.ErrMemoryLimitExceeded) || budget == nil || budget.limit <= 0 {
+						return nil, err
+					}
+					if joinedSlabHandle != nil && joinedSlabHandle.slackBytes > 0 {
+						exactSlab := make([]query.Value, len(targetTbl.rows)*rowWidth)
+						copy(exactSlab[:joinedSlabPos], joinedSlab[:joinedSlabPos])
+						for k := range joinedTbl.rows {
+							base := k * rowWidth
+							joinedTbl.rows[k] = exactSlab[base : base+rowWidth : base+rowWidth]
+						}
+						base := len(joinedTbl.rows) * rowWidth
+						rowCopy = exactSlab[base : base+rowWidth : base+rowWidth]
+						putPooledValuesSlab(joinedSlabHandle)
+						joinedSlabHandle = nil
+						joinedSlab = exactSlab
+					}
+					detachInputsSlack()
+					if budget.used > budget.limit {
+						return nil, err
+					}
 				}
 			}
 			joinedTbl.rows = append(joinedTbl.rows, rowCopy)

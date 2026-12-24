@@ -679,6 +679,232 @@ func TestW6C1_OrdinarySelectValuesDoesNotBorrowPool(t *testing.T) {
 	}
 }
 
+func TestW6C1_PooledValuesSlackDoesNotRejectTightBudgetString(t *testing.T) {
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+
+	// 1. Direct evalValuesListPooled with 1 row containing a 1-byte string 'a':
+	// budget == 16*valSize + 24 passes rounded classCap(16) + 1 row header, then
+	// the 1-byte string payload tips 16*valSize + 25 > limit. Must detach to
+	// exact-size unpooled slab (2*valSize + 25 <= limit) instead of failing!
+	parsed, err := Parse(`VALUES (1, 'a')`)
+	if err != nil {
+		t.Fatalf("parse VALUES: %v", err)
+	}
+	sel := parsed.(*SelectStmt)
+	tightLimit := int64(16)*valSize + 24
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: &memBudget{limit: tightLimit},
+	}
+	tbl, err := ec.evalValuesListPooled(sel, nil)
+	if err != nil {
+		t.Fatalf("evalValuesListPooled with 1-byte string at rounded class boundary must not fail: %v", err)
+	}
+	if tbl.pooledSlab != nil {
+		t.Fatalf("expected detach to exact-size unpooled slab, got pooledSlab=%+v", tbl.pooledSlab)
+	}
+	wantExact := int64(2)*valSize + 24 + 1
+	if ec.budget.used != wantExact {
+		t.Fatalf("budget.used = %d, want exact %d", ec.budget.used, wantExact)
+	}
+	if len(tbl.rows) != 1 || tbl.rows[0][0].I64 != 1 || tbl.rows[0][1].AsString() != "a" {
+		t.Fatalf("unexpected row after detach: %+v", tbl.rows)
+	}
+
+	// 2. End-to-end evalMultiDMLJoin with a tight budget that fits exact rows
+	// (fromTbl + targetTbl + joinedTbl) + non-empty strings, NOT rounded pool slack.
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_tight_str (id BIGINT PRIMARY KEY, tag TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_tight_str (id, tag) VALUES (1, 'old')`); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+	updParsed, err := Parse(`UPDATE w6c1_tight_str SET tag = v.t FROM (VALUES (1, 'new_val')) AS v(id, t) WHERE w6c1_tight_str.id = v.id`)
+	if err != nil {
+		t.Fatalf("parse update: %v", err)
+	}
+	uStmt := updParsed.(*UpdateStmt)
+
+	// Measure exact unpooled memory usage first on a generous budget (post-release
+	// used reflects exact populated fromTbl + targetTbl + joinedTbl rows).
+	measureBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	measureRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where,
+		nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, measureBudget, nil,
+	)
+	if err != nil {
+		t.Fatalf("measure evalMultiDMLJoin: %v", err)
+	}
+	measureRes.releaseJoinedSlab()
+	exactUsed := measureBudget.used
+
+	// Re-run with MaxMemoryBytes == exactUsed (too tight for 3x rounded 16-cell
+	// pool slacks, but exact for the actual rows + strings): must SUCCEED.
+	tightOpts := query.QueryOptions{MaxMemoryBytes: exactUsed}
+	tightRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where,
+		nil, tightOpts, newMemBudget(tightOpts), nil,
+	)
+	if err != nil {
+		t.Fatalf("evalMultiDMLJoin at exact budget (%d bytes) failed due to pool slack: %v", exactUsed, err)
+	}
+	defer tightRes.releaseJoinedSlab()
+	if len(tightRes.matchedIDs) != 1 || len(tightRes.joinedTbl.rows) != 1 {
+		t.Fatalf("expected 1 matched row, got matched=%d rows=%d", len(tightRes.matchedIDs), len(tightRes.joinedTbl.rows))
+	}
+}
+
+func TestW6C1_SingleVisibleRowKeepsStandaloneByteCopies(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_one_row (id BIGINT PRIMARY KEY, tag TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	// Use 20-byte text values (24B allocator class) alongside 16-byte hex _id
+	// (16B allocator class): standalone copies live in distinct size-class spans
+	// and can never be adjacent at offset +16, whereas chunked copies pack
+	// contiguously inside idChunk at exact offset +16.
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_one_row (id, tag) VALUES (1, 'short_visible_tag_01'), (2, 'short_visible_tag_02')`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("w6c1_one_row")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Single visible row lookup (even with missing IDs ahead of it): both _id and
+	// tag on row 0 must use exact standalone copies (no 4 KiB idChunk allocated).
+	oneIDs := [][]byte{encodeInt64PKID(999), encodeInt64PKID(1)}
+	oneTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_one_row", "w6c1_one_row", oneIDs, newMemBudget(query.QueryOptions{}), false)
+	if err != nil {
+		t.Fatalf("load single visible row: %v", err)
+	}
+	defer oneTbl.releaseOwnedSlab()
+	if len(oneTbl.rows) != 1 {
+		t.Fatalf("expected 1 visible row, got %d", len(oneTbl.rows))
+	}
+	idIdx := oneTbl.colIndex["_id"]
+	tagIdx := oneTbl.colIndex["tag"]
+	r0ID := oneTbl.rows[0][idIdx].Bytes
+	r0Tag := oneTbl.rows[0][tagIdx].Bytes
+	if len(r0ID) != 16 || string(r0Tag) != "short_visible_tag_01" {
+		t.Fatalf("unexpected row 0 values: id=%q tag=%q", string(r0ID), string(r0Tag))
+	}
+	p0ID := uintptr(unsafe.Pointer(&r0ID[0]))
+	p0Tag := uintptr(unsafe.Pointer(&r0Tag[0]))
+	if p0Tag == p0ID+uintptr(len(r0ID)) {
+		t.Fatalf("first visible row packed _id and tag into a shared 4 KiB chunk; want standalone copies")
+	}
+
+	// Two visible rows: row 0 stays standalone, row 1 enables chunking and packs
+	// _id and tag contiguously inside idChunk.
+	twoIDs := [][]byte{encodeInt64PKID(1), encodeInt64PKID(2)}
+	twoTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_one_row", "w6c1_one_row", twoIDs, newMemBudget(query.QueryOptions{}), false)
+	if err != nil {
+		t.Fatalf("load two visible rows: %v", err)
+	}
+	defer twoTbl.releaseOwnedSlab()
+	if len(twoTbl.rows) != 2 {
+		t.Fatalf("expected 2 visible rows, got %d", len(twoTbl.rows))
+	}
+	r1ID := twoTbl.rows[1][idIdx].Bytes
+	r1Tag := twoTbl.rows[1][tagIdx].Bytes
+	if len(r1ID) != 16 || string(r1Tag) != "short_visible_tag_02" {
+		t.Fatalf("unexpected row 1 values: id=%q tag=%q", string(r1ID), string(r1Tag))
+	}
+	p1ID := uintptr(unsafe.Pointer(&r1ID[0]))
+	p1Tag := uintptr(unsafe.Pointer(&r1Tag[0]))
+	if p1Tag != p1ID+uintptr(len(r1ID)) {
+		t.Fatalf("second visible row did not pack _id and tag into shared chunk (p1ID=%x p1Tag=%x)", p1ID, p1Tag)
+	}
+}
+
+func TestW6C1_SparsePointLookupBudgetAccounting(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_sparse (id BIGINT PRIMARY KEY, payload TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	payload := strings.Repeat("x", 8192)
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_sparse (id, payload) VALUES (1, $1)`, payload); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("w6c1_sparse")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+	// Build 101 candidate IDs: 100 missing + 1 surviving row (id=1).
+	sparseIDs := make([][]byte, 0, 101)
+	for i := 1000; i < 1100; i++ {
+		sparseIDs = append(sparseIDs, encodeInt64PKID(int64(i)))
+	}
+	sparseIDs = append(sparseIDs, encodeInt64PKID(1))
+
+	// 1. Generous budget: rowSlab (101 * 4 cols = 404 -> classCap 512) is retained
+	// while out is live, so budget.used must account for ALL 512 retained cells,
+	// and releaseOwnedSlab() must refund the 508 unused cells.
+	genBudget := &memBudget{limit: 1 << 20}
+	genTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_sparse", "w6c1_sparse", sparseIDs, genBudget, false)
+	if err != nil {
+		t.Fatalf("sparse load under generous budget: %v", err)
+	}
+	nCols := len(genTbl.columns) // _id, id, payload, _doc = 4
+	_, classCap, _ := valuesSlabPoolClass(len(sparseIDs) * nCols)
+	minRetained := int64(classCap)*valSize + 24 + int64(len(payload)) + 16
+	if genBudget.used < minRetained {
+		t.Fatalf("sparse live budget.used = %d, want >= %d (all %d retained slab cells + payload)", genBudget.used, minRetained, classCap)
+	}
+	genTbl.releaseOwnedSlab()
+	wantAfterRelease := int64(nCols)*valSize + 24 + int64(len(payload)) + 16
+	if genBudget.used != wantAfterRelease {
+		t.Fatalf("sparse post-release budget.used = %d, want exact survivor charge %d", genBudget.used, wantAfterRelease)
+	}
+
+	// 2. All-missing lookup (0 survivors): all preallocated slab bytes and pool
+	// slack must be refunded cleanly on return.
+	missBudget := &memBudget{limit: 1 << 20}
+	missTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_sparse", "w6c1_sparse", sparseIDs[:100], missBudget, false)
+	if err != nil {
+		t.Fatalf("all-missing load: %v", err)
+	}
+	if len(missTbl.rows) != 0 || missTbl.pooledSlab != nil || missBudget.used != 0 {
+		t.Fatalf("all-missing load must release slab and refund budget: rows=%d pooled=%v used=%d", len(missTbl.rows), missTbl.pooledSlab, missBudget.used)
+	}
+
+	// 3. Tight budget where 101*nCols raw slab fits initially, then the 8 KiB
+	// payload on the 1 surviving row tips slab+payload > limit while the single
+	// surviving row + payload fits: must compact to exact size, refund unused
+	// candidate slots, and succeed!
+	tightLimit := int64(len(sparseIDs)*nCols)*valSize + 4096 // fits 404 cells, NOT 404 cells + 8 KiB payload
+	if tightLimit < wantAfterRelease {
+		t.Fatalf("test setup bug: tightLimit=%d < single survivor=%d", tightLimit, wantAfterRelease)
+	}
+	tightBudget := &memBudget{limit: tightLimit}
+	tightTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_sparse", "w6c1_sparse", sparseIDs, tightBudget, false)
+	if err != nil {
+		t.Fatalf("sparse load under tight budget must compact instead of failing: %v", err)
+	}
+	if tightTbl.pooledSlab != nil {
+		t.Fatalf("expected compacted exact-size unpooled table under tight budget, got pooledSlab=%+v", tightTbl.pooledSlab)
+	}
+	if len(tightTbl.rows) != 1 || tightBudget.used != wantAfterRelease || tightBudget.used > tightBudget.limit {
+		t.Fatalf("tight sparse result: rows=%d used=%d want=%d limit=%d", len(tightTbl.rows), tightBudget.used, wantAfterRelease, tightBudget.limit)
+	}
+
+	// 4. Budget smaller than the 1 surviving row + 8 KiB payload must still fail
+	// with ErrMemoryLimitExceeded.
+	tooTightBudget := &memBudget{limit: wantAfterRelease - 1}
+	if _, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_sparse", "w6c1_sparse", sparseIDs, tooTightBudget, false); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("sparse load below 1-survivor budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+}
+
 func BenchmarkPrepareInsertRowSchema_1024(b *testing.B) {
 	conn, db := w6c1OpenConnectorAndDB(b)
 	ctx := context.Background()

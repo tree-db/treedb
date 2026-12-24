@@ -95,6 +95,32 @@ func estimateRowBytes(vals []query.Value) int64 {
 	return delta
 }
 
+func estimateValueDynamicBytes(v query.Value) int64 {
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		return int64(len(v.Bytes))
+	case query.KindArray, query.KindObject:
+		var n int64
+		for _, e := range v.Elems {
+			n += estimateValueBytes(e)
+		}
+		return n
+	default:
+		return 0
+	}
+}
+
+// estimateRowDynamicBytes returns a row's slice-header plus dynamic payload
+// bytes (Bytes/Elems), excluding the top-level len(vals)*sizeof(query.Value)
+// slots when those slots were already charged upfront on a preallocated slab.
+func estimateRowDynamicBytes(vals []query.Value) int64 {
+	var delta int64 = 24
+	for _, v := range vals {
+		delta += estimateValueDynamicBytes(v)
+	}
+	return delta
+}
+
 func (b *memBudget) addBytes(delta int64) error {
 	if b == nil || b.limit <= 0 {
 		return nil
@@ -289,6 +315,36 @@ func (t *memTable) releaseOwnedSlab() {
 	t.pooledSlab = nil
 	t.rows = nil
 	putPooledValuesSlab(h)
+}
+
+// detachPooledSlabToExact copies t.rows into an exact-size unpooled
+// []query.Value backing slice and immediately returns t.pooledSlab to the pool,
+// refunding any charged pool-class slack bytes on its budget. Returns the
+// number of slack bytes refunded.
+func (t *memTable) detachPooledSlabToExact() int64 {
+	if t == nil || t.pooledSlab == nil {
+		return 0
+	}
+	slack := t.pooledSlab.slackBytes
+	if len(t.rows) > 0 {
+		totalCells := 0
+		for _, r := range t.rows {
+			totalCells += len(r)
+		}
+		exact := make([]query.Value, totalCells)
+		pos := 0
+		for i, r := range t.rows {
+			n := len(r)
+			dst := exact[pos : pos+n : pos+n]
+			copy(dst, r)
+			t.rows[i] = dst
+			pos += n
+		}
+	}
+	h := t.pooledSlab
+	t.pooledSlab = nil
+	putPooledValuesSlab(h)
+	return slack
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -7727,7 +7783,25 @@ func (ec *extendedExecCtx) evalValuesListWithPool(stmt *SelectStmt, outer *outer
 		}
 		if ec.budget != nil {
 			if err := ec.budget.addBytes(estimateRowBytes(out)); err != nil {
-				return nil, err
+				if slabHandle != nil && slabHandle.slackBytes > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && ec.budget.used-slabHandle.slackBytes <= ec.budget.limit {
+					// Pooling rounded up to a larger size class whose unused slack
+					// tipped a tight budget over the limit even though the exact
+					// rows fit: detach to an exact-size unpooled slab and refund slack.
+					exactSlab := make([]query.Value, numRows*numCols)
+					copied := (rIdx + 1) * numCols
+					copy(exactSlab[:copied], slab[:copied])
+					for k := range tbl.rows {
+						base := k * numCols
+						tbl.rows[k] = exactSlab[base : base+numCols : base+numCols]
+					}
+					base := rIdx * numCols
+					out = exactSlab[base : base+numCols : base+numCols]
+					putPooledValuesSlab(slabHandle)
+					slabHandle = nil
+					slab = exactSlab
+				} else {
+					return nil, err
+				}
 			}
 		}
 		tbl.rows = append(tbl.rows, out)

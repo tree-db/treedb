@@ -813,62 +813,62 @@ func prepHybridExtractAndEncodeTemplateV1Chunk(
 				}
 			}
 			dstRows[docIdx] = row
-			continue
-		}
-		if !gjson.ValidBytes(doc) {
-			return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		if !jsonDocumentLooksObject(doc) {
-			return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		clear(valuesRaw)
-		if fastRoot {
-			if err := jsonparser.ObjectEach(doc, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-				for colIdx, col := range cfg.Columns {
-					if string(key) == col.Path {
-						valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
-					}
-				}
-				return nil
-			}); err != nil {
-				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-			}
 		} else {
-			if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
-				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+			if !gjson.ValidBytes(doc) {
+				return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
-		}
-		for colIdx, col := range cfg.Columns {
-			value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
-			if err != nil {
-				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+			if !jsonDocumentLooksObject(doc) {
+				return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
-			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
-				if value.String != "" {
-					s, err := internString(value.String)
-					if err != nil {
-						return 0, err
+			clear(valuesRaw)
+			if fastRoot {
+				if err := jsonparser.ObjectEach(doc, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+					for colIdx, col := range cfg.Columns {
+						if string(key) == col.Path {
+							valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
+						}
 					}
-					value.String = s
-				} else if len(value.StringBytes) > 0 {
-					s, err := internString(string(value.StringBytes))
-					if err != nil {
-						return 0, err
-					}
-					value.String = s
-					value.StringBytes = nil
+					return nil
+				}); err != nil {
+					return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+				}
+			} else {
+				if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
+					return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 				}
 			}
-			if cap(value.Bytes) > 0 {
-				if err := chargeBytes(value.Bytes); err != nil {
-					return 0, err
+			for colIdx, col := range cfg.Columns {
+				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+				if err != nil {
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
 				}
+				if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
+					if value.String != "" {
+						s, err := internString(value.String)
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
+					} else if len(value.StringBytes) > 0 {
+						s, err := internString(string(value.StringBytes))
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
+						value.StringBytes = nil
+					}
+				}
+				if cap(value.Bytes) > 0 {
+					if err := chargeBytes(value.Bytes); err != nil {
+						return 0, err
+					}
+				}
+				rowVals[colIdx] = value
 			}
-			rowVals[colIdx] = value
-		}
-		dstRows[docIdx] = columnDeclaredRow{
-			ID:     entries[docIdx].id,
-			Values: rowVals,
+			dstRows[docIdx] = columnDeclaredRow{
+				ID:     entries[docIdx].id,
+				Values: rowVals,
+			}
 		}
 
 		scratchReserve := saturatingAddNonNegativeInt64(preparedInsertMul(int64(len(doc)), 48), 4096)

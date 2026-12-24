@@ -2379,3 +2379,89 @@ func TestRLS_DupKeyParity_NestedFlatIndexSurrogateAndInvalidUTF8(t *testing.T) {
 		t.Fatalf("QueryColumnMetadataAggregates(backslash path) got cnt=%d sum=%d, want 1/64", resSlash.Values[0].Int64, resSlash.Values[1].Int64)
 	}
 }
+
+func TestRLS_DupKeyParity_PreparedInsertHybridTemplateV1UnicodeEscapes(t *testing.T) {
+	col := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_prep_hybrid_tv1_unicode",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "note", Path: "note", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+
+	rawDoc := []byte(`{"tenant_id":"t1","tenant\u005fid":"t2","note":"caf\u00e9","amount":42}`)
+	prepared, err := col.PrepareInsertBatchOwned(
+		[][]byte{[]byte("p1")},
+		[][]byte{rawDoc},
+		preparedInsertTestRequestLimit,
+	)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned: %v", err)
+	}
+	if _, err := col.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("CommitPreparedInsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+
+	// Document-level RLS: t1 denied, t2 allowed, and stored bytes MUST be Template-V1 (TD1D), never raw JSON.
+	if _, err := col.GetContext(ctxT1, []byte("p1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetContext(t1, p1) err=%v, want ErrNotFound", err)
+	}
+	stored, err := col.GetContext(ctxT2, []byte("p1"))
+	if err != nil {
+		t.Fatalf("GetContext(t2, p1) err=%v, want visible", err)
+	}
+	if len(stored) < 4 || string(stored[:4]) != templateV1StoredMagic {
+		t.Fatalf("stored document prefix=%q, want %q (must be Template-V1 encoded, not raw JSON)", stored[:min(len(stored), 4)], templateV1StoredMagic)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	jsonDoc, err := mat.StoredDocumentJSON(stored)
+	_ = mat.Close()
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON: %v", err)
+	}
+	if !strings.Contains(string(jsonDoc), `"tenant_id":"t2"`) || !strings.Contains(string(jsonDoc), `"note":"café"`) {
+		t.Fatalf("materialized JSON=%s, want tenant_id=t2 and note=café", string(jsonDoc))
+	}
+
+	// Columnar metadata aggregates must agree 100% with GetContext on t2/café/42.
+	resT2, err := col.QueryColumnMetadataAggregates(ctxT2, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+		{Op: ColumnMetadataAggMin, Column: "note"},
+		{Op: ColumnMetadataAggMax, Column: "note"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t2): %v", err)
+	}
+	if resT2.Values[0].Int64 != 1 || resT2.Values[1].Int64 != 42 ||
+		resT2.Values[2].String != "café" || resT2.Values[3].String != "café" {
+		t.Fatalf("QueryColumnMetadataAggregates(t2) got=%+v, want cnt=1 sum=42 min=café max=café", resT2.Values)
+	}
+	resT1, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1): %v", err)
+	}
+	if resT1.Values[0].Int64 != 0 {
+		t.Fatalf("QueryColumnMetadataAggregates(t1) got cnt=%d, want 0", resT1.Values[0].Int64)
+	}
+}

@@ -734,6 +734,24 @@ func TestValueLogRewriteOnline_LegacySmallLane253SegmentsCoalesceAndStopWithoutC
 	}); err != nil {
 		t.Fatalf("ValueLogGC(1): %v", err)
 	}
+	// ValueLogRewriteOnline may already have marked unreferenced sources as
+	// zombies while retained by the prior durable slot, so physical deletion
+	// finishes asynchronously on retryZombieDelete's 200ms backoff after
+	// advancePastRetainedDurableSlotForTest releases the slot pin.
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		pending := false
+		for _, id := range stats1.SourceFileIDsUnreferenced {
+			if d.IsValueLogSegmentTrackedZombie(id) {
+				pending = true
+				break
+			}
+		}
+		if !pending || !time.Now().Before(waitDeadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	segsAfter1, err := listValueLogSegments(dir)
 	if err != nil {
 		t.Fatalf("listValueLogSegments(1): %v", err)

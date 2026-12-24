@@ -3114,8 +3114,12 @@ func buildTemplateV1Record(fields []string) (templateV1Record, error) {
 		fieldCount: len(fields),
 	}
 	if len(raw) <= templateV1ImmutableCacheMaxSz {
+		ownedFields := make([]string, len(fields))
+		for i, f := range fields {
+			ownedFields[i] = strings.Clone(f)
+		}
 		templateV1BuiltRecordCache[slot].Store(&cachedTemplateV1BuiltRecord{
-			fields: slices.Clone(fields),
+			fields: ownedFields,
 			record: rec,
 		})
 	}

@@ -244,7 +244,7 @@ func TestLockedRowReuse_ForShareUpgradeAndDowngradeRestore(t *testing.T) {
 	db, cleanup := openRCLockingTestDB(t)
 	defer cleanup()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT CHECK (balance >= 0)) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
@@ -266,45 +266,254 @@ func TestLockedRowReuse_ForShareUpgradeAndDowngradeRestore(t *testing.T) {
 		t.Fatalf("tx1 bal: got %d, want 100", bal)
 	}
 
-	// Session 2 holds FOR UPDATE on row 2 so an attempted multi-row FOR UPDATE NOWAIT
-	// in tx1 succeeds on row 1 (upgrading Share -> Update), then fails on row 2 and
-	// restores row 1 back to Share via RestoreRowLock.
+	// Session 1 attempts an UPDATE that upgrades row 1's lock (Share -> Update)
+	// and then fails the CHECK (balance >= 0) constraint, triggering
+	// stmtRowLockTracker.restoreAll() -> tx.RestoreRowLock(..., RowLockModeShare, true).
+	if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = -50 WHERE id = 1`); err == nil {
+		t.Fatalf("expected CHECK constraint failure on negative balance")
+	}
+
+	// Verify row 1 genuinely downgraded back to Share: Session 2 MUST be able to
+	// acquire FOR SHARE NOWAIT on row 1 immediately (which would fail if Update remained held).
 	tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatalf("tx2 BeginTx: %v", err)
 	}
-	defer func() { _ = tx2.Rollback() }()
-
-	if err := tx2.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2 FOR UPDATE`).Scan(&bal); err != nil {
-		t.Fatalf("tx2 SELECT FOR UPDATE id=2: %v", err)
+	if err := tx2.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1 FOR SHARE NOWAIT`).Scan(&bal); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("expected tx2 FOR SHARE NOWAIT to succeed after tx1 downgraded Update->Share, got %v", err)
 	}
-
-	// tx1 attempts to upgrade row 1 via FOR UPDATE with LIMIT 1 after predicate mismatch
-	// or NOWAIT conflict on row 2.
-	rows, err := tx1.QueryContext(ctx, `SELECT id, balance FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE NOWAIT`)
-	if err == nil {
-		for rows.Next() {
-		}
-		err = rows.Err()
-		_ = rows.Close()
-	}
-	if !isLockNotAvailableErr(err) {
-		t.Fatalf("expected ErrLockNotAvailable on tx1 FOR UPDATE NOWAIT, got %v", err)
-	}
-
-	// Release tx2 and verify tx1 still reads consistent row 1 and can commit cleanly.
 	if err := tx2.Rollback(); err != nil {
 		t.Fatalf("tx2 Rollback: %v", err)
 	}
+
+	// A concurrent REPEATABLE READ writer updates row 1 to 777 and commits.
+	// tx1's subsequent SELECT must observe 777 (proving lockedReadCache was invalidated
+	// on the Update->Share RestoreRowLock downgrade and is not serving stale 100).
+	tx3, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatalf("tx3 BeginTx: %v", err)
+	}
+	if _, err := tx3.ExecContext(ctx, `UPDATE accounts SET balance = 777 WHERE id = 1`); err != nil {
+		_ = tx3.Rollback()
+		t.Fatalf("tx3 UPDATE: %v", err)
+	}
+	if err := tx3.Commit(); err != nil {
+		t.Fatalf("tx3 Commit: %v", err)
+	}
+
 	if err := tx1.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
-		t.Fatalf("tx1 SELECT after failed upgrade: %v", err)
+		t.Fatalf("tx1 SELECT after downgrade + concurrent update: %v", err)
 	}
-	if bal != 100 {
-		t.Fatalf("tx1 bal after failed upgrade: got %d, want 100", bal)
+	if bal != 777 {
+		t.Fatalf("tx1 bal after Update->Share downgrade + concurrent update: got %d, want 777", bal)
 	}
-	if err := tx1.Commit(); err != nil {
-		t.Fatalf("tx1 Commit: %v", err)
-	}
+	_ = tx1.Rollback()
+}
+
+func TestLockedRowReuse_ConcurrentDropCreateAndAlterTable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("concurrent_drop_create", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+
+		var bal int64
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1 FOR UPDATE`).Scan(&bal); err != nil {
+			t.Fatalf("tx1 SELECT FOR UPDATE: %v", err)
+		}
+		if bal != 100 {
+			t.Fatalf("tx1 initial bal: got %d, want 100", bal)
+		}
+
+		// Concurrent session drops and recreates the table with a new row value.
+		if _, err := db.ExecContext(ctx, `DROP TABLE accounts`); err != nil {
+			t.Fatalf("DROP TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("recreate TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 999)`); err != nil {
+			t.Fatalf("re-INSERT: %v", err)
+		}
+
+		// Next statement in tx1 refreshes snapshot; lockedReadCache MUST be invalidated
+		// so SELECT observes the recreated table's row (999), not stale 100.
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
+			t.Fatalf("tx1 SELECT after concurrent DROP+CREATE: %v", err)
+		}
+		if bal != 999 {
+			t.Fatalf("tx1 bal after concurrent DROP+CREATE: got %d, want 999", bal)
+		}
+	})
+
+	t.Run("concurrent_alter_table", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("tx1 BeginTx: %v", err)
+		}
+		defer func() { _ = tx1.Rollback() }()
+
+		var bal int64
+		if err := tx1.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1 FOR UPDATE`).Scan(&bal); err != nil {
+			t.Fatalf("tx1 SELECT FOR UPDATE: %v", err)
+		}
+		if bal != 100 {
+			t.Fatalf("tx1 initial bal: got %d, want 100", bal)
+		}
+
+		// Concurrent session alters table and updates row 1 (via RR tx so row lock is bypassed).
+		if _, err := db.ExecContext(ctx, `ALTER TABLE accounts ADD COLUMN note TEXT`); err != nil {
+			t.Fatalf("ALTER TABLE: %v", err)
+		}
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("tx2 BeginTx: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = 555, note = 'altered' WHERE id = 1`); err != nil {
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 UPDATE: %v", err)
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		// tx1 must observe both the altered schema and updated values (not stale lockedReadCache).
+		var note stdsql.NullString
+		if err := tx1.QueryRowContext(ctx, `SELECT balance, note FROM accounts WHERE id = 1`).Scan(&bal, &note); err != nil {
+			t.Fatalf("tx1 SELECT after concurrent ALTER TABLE: %v", err)
+		}
+		if bal != 555 || !note.Valid || note.String != "altered" {
+			t.Fatalf("tx1 after concurrent ALTER TABLE: got (%d, %+v), want (555, 'altered')", bal, note)
+		}
+	})
+}
+
+func TestLockedRowReuse_ConcurrentRepeatableReadUpdateAndDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("concurrent_rr_update", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		txRC, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("txRC BeginTx: %v", err)
+		}
+		defer func() { _ = txRC.Rollback() }()
+
+		rows, err := txRC.QueryContext(ctx, `SELECT id, balance FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE`)
+		if err != nil {
+			t.Fatalf("txRC SELECT FOR UPDATE: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		// Concurrent REPEATABLE READ writer updates row 1 without waiting on RC row locks.
+		txRR, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("txRR BeginTx: %v", err)
+		}
+		if _, err := txRR.ExecContext(ctx, `UPDATE accounts SET balance = 777 WHERE id = 1`); err != nil {
+			_ = txRR.Rollback()
+			t.Fatalf("txRR UPDATE: %v", err)
+		}
+		if err := txRR.Commit(); err != nil {
+			t.Fatalf("txRR Commit: %v", err)
+		}
+
+		// txRC must see updated row 1 (777) while disjoint row 2 remains 200.
+		var bal1, bal2 int64
+		if err := txRC.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal1); err != nil {
+			t.Fatalf("txRC SELECT id=1: %v", err)
+		}
+		if bal1 != 777 {
+			t.Fatalf("txRC id=1 after concurrent RR update: got %d, want 777", bal1)
+		}
+		if err := txRC.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&bal2); err != nil {
+			t.Fatalf("txRC SELECT id=2: %v", err)
+		}
+		if bal2 != 200 {
+			t.Fatalf("txRC id=2: got %d, want 200", bal2)
+		}
+	})
+
+	t.Run("concurrent_rr_delete", func(t *testing.T) {
+		db, cleanup := openRCLockingTestDB(t)
+		defer cleanup()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		txRC, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("txRC BeginTx: %v", err)
+		}
+		defer func() { _ = txRC.Rollback() }()
+
+		var bal int64
+		if err := txRC.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1 FOR UPDATE`).Scan(&bal); err != nil {
+			t.Fatalf("txRC SELECT FOR UPDATE: %v", err)
+		}
+		if bal != 100 {
+			t.Fatalf("txRC initial bal: got %d, want 100", bal)
+		}
+
+		// Concurrent REPEATABLE READ writer deletes row 1 and commits.
+		txRR, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("txRR BeginTx: %v", err)
+		}
+		if _, err := txRR.ExecContext(ctx, `DELETE FROM accounts WHERE id = 1`); err != nil {
+			_ = txRR.Rollback()
+			t.Fatalf("txRR DELETE: %v", err)
+		}
+		if err := txRR.Commit(); err != nil {
+			t.Fatalf("txRR Commit: %v", err)
+		}
+
+		// txRC must observe row 1 as deleted (ErrNoRows), not stale cached 100.
+		if err := txRC.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != stdsql.ErrNoRows {
+			t.Fatalf("txRC SELECT id=1 after concurrent RR delete: got err=%v bal=%d, want ErrNoRows", err, bal)
+		}
+	})
 }
 
 func TestLockedRowReuse_ConcurrentUpdateBeforeAndAfterForUpdate(t *testing.T) {

@@ -3,8 +3,13 @@ package collections
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+
+	"treedb.dev/internal/tree"
 )
 
 func TestRowSchemaCompileCacheReuseAndMutationSafety(t *testing.T) {
@@ -241,6 +246,17 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		tx.mu.Unlock()
 		t.Fatalf("expected k1 in lockedReadCache")
 	}
+	bytesBeforeRelock := tx.collections["items"].lockedReadCacheBytes
+	tx.mu.Unlock()
+
+	// Identical re-lock recording must short-circuit without consuming extra arena bytes.
+	tx.RecordLockedReadDoc("items", []byte("k1"), doc1)
+	tx.RecordLockedReadDoc("items", []byte("k1"), doc1)
+	tx.mu.Lock()
+	if got := tx.collections["items"].lockedReadCacheBytes; got != bytesBeforeRelock {
+		tx.mu.Unlock()
+		t.Fatalf("identical RecordLockedReadDoc grew lockedReadCacheBytes from %d to %d", bytesBeforeRelock, got)
+	}
 	tx.mu.Unlock()
 
 	// 2. RestoreRowLock downgrade from Update -> Share MUST invalidate lockedReadCache!
@@ -319,6 +335,118 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("expected lockedReadCache cleared on StageAlterMeta")
 	}
 	tx.mu.Unlock()
+	if err := tx.Abort(); err != nil {
+		t.Fatalf("tx.Abort: %v", err)
+	}
+
+	// 6. Direct non-transactional Collection write (newSeq == tx.startSeq) must
+	// clear lockedReadCache on RefreshSnapshot so subsequent GetInto observes the new doc.
+	txDirect, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction txDirect: %v", err)
+	}
+	defer func() { _ = txDirect.Abort() }()
+	acquired, _, _, _, err = txDirect.LockKeyForReadCommittedRefresh(ctx, "items", []byte("k2"), RowLockModeUpdate, false, false)
+	if err != nil || !acquired {
+		t.Fatalf("txDirect lock k2: acquired=%v err=%v", acquired, err)
+	}
+	txDirect.RecordLockedReadDoc("items", []byte("k2"), doc2)
+
+	doc2Updated := []byte(`{"id":2,"v":222}`)
+	if _, err := col.Replace([]byte("k2"), doc2Updated); err != nil {
+		t.Fatalf("direct col.Replace k2: %v", err)
+	}
+	if err := txDirect.RefreshSnapshot(); err != nil {
+		t.Fatalf("txDirect RefreshSnapshot: %v", err)
+	}
+	got, found, err = txDirect.GetInto("items", []byte("k2"), nil)
+	if err != nil || !found || !bytes.Equal(got, doc2Updated) {
+		t.Fatalf("txDirect GetInto k2 after direct Replace + RefreshSnapshot: found=%v got=%q want=%q err=%v", found, got, doc2Updated, err)
+	}
+}
+
+func TestNativeTemplateResolverSeparatesIDAndVerifiedHashCache(t *testing.T) {
+	rec, err := buildTemplateV1Record([]string{"a", "b", "c"})
+	if err != nil {
+		t.Fatalf("buildTemplateV1Record: %v", err)
+	}
+	recOther, err := buildTemplateV1Record([]string{"x", "y"})
+	if err != nil {
+		t.Fatalf("buildTemplateV1Record other: %v", err)
+	}
+
+	// Store only 0x02 record for ID 1; omit 0x01 hash mapping.
+	store := map[string][]byte{
+		string(templateV1RecordKey(1)): rec.raw,
+	}
+	domainKey := templateV1DomainCacheKey{dbID: 999999, incarnation: 1, baseRoot: 1}
+	res := &nativeTemplateResolver{
+		read: func(key []byte) ([]byte, error) {
+			if v, ok := store[string(key)]; ok {
+				return bytes.Clone(v), nil
+			}
+			return nil, tree.ErrKeyNotFound
+		},
+		admit:        func(uint64) error { return nil },
+		domainKey:    domainKey,
+		hasDomainKey: true,
+	}
+
+	// Lookup by ID succeeds and caches ID -> tpl, but MUST NOT seed the hash cache.
+	tpl, err := res.lookupTemplateV1(1)
+	if err != nil || tpl == nil || tpl.id != 1 {
+		t.Fatalf("lookupTemplateV1(1): tpl=%+v err=%v", tpl, err)
+	}
+	if _, err := res.lookupTemplateV1ByHash(rec.hash); !errors.Is(err, errTemplateV1TemplateNotFound) {
+		t.Fatalf("expected errTemplateV1TemplateNotFound when 0x01 hash mapping is missing, got %v", err)
+	}
+
+	// Corrupt 0x01 hash mapping pointing recOther.hash -> ID 1 MUST fail hash verification.
+	store[string(templateV1HashKey(recOther.hash))] = encodeTemplateV1ID(1)
+	if _, err := res.lookupTemplateV1ByHash(recOther.hash); err == nil {
+		t.Fatalf("expected hash mismatch error for corrupt 0x01 mapping")
+	}
+
+	// Valid 0x01 mapping succeeds and populates local/global hash cache.
+	store[string(templateV1HashKey(rec.hash))] = encodeTemplateV1ID(1)
+	tplByHash, err := res.lookupTemplateV1ByHash(rec.hash)
+	if err != nil || tplByHash != tpl {
+		t.Fatalf("lookupTemplateV1ByHash valid: got (%+v, %v), want %+v", tplByHash, err, tpl)
+	}
+
+	// Verify byte accounting counts each template once across ID and hash entries
+	// and skips oversized (>64 KiB) templates.
+	var cache nativeCommittedTemplateCache
+	cache.storeID(domainKey, tpl)
+	bytesAfterID := cache.retainedBytes
+	if bytesAfterID == 0 {
+		t.Fatalf("expected non-zero retainedBytes after storeID")
+	}
+	cache.storeHash(domainKey, tpl)
+	if cache.retainedBytes != bytesAfterID {
+		t.Fatalf("storeHash double-counted retainedBytes: got %d, want %d", cache.retainedBytes, bytesAfterID)
+	}
+
+	// Build a template >64 KiB and verify it is skipped by the committed cache.
+	bigFields := make([]string, 0, 2200)
+	for i := 0; i < 2200; i++ {
+		bigFields = append(bigFields, fmt.Sprintf("field_%04d_%s", i, strings.Repeat("x", 24)))
+	}
+	bigRec, err := buildTemplateV1Record(bigFields)
+	if err != nil {
+		t.Fatalf("buildTemplateV1Record big: %v", err)
+	}
+	if len(bigRec.raw) <= nativeCommittedTemplateCacheMaxRecordSize {
+		t.Fatalf("expected big record > %d bytes, got %d", nativeCommittedTemplateCacheMaxRecordSize, len(bigRec.raw))
+	}
+	bigParsed, err := parseTemplateV1RecordWithID(2, bigRec.raw)
+	if err != nil {
+		t.Fatalf("parseTemplateV1RecordWithID big: %v", err)
+	}
+	cache.storeID(domainKey, bigParsed.tpl)
+	if _, ok := cache.lookupID(domainKey, 2); ok {
+		t.Fatalf("expected >64 KiB template to be skipped by committed cache")
+	}
 }
 
 func BenchmarkCompileRowSchemaReuse(b *testing.B) {

@@ -5021,9 +5021,20 @@ func executeSelectInTx(
 		lockedReadArenaMaxRows  = 8192
 		lockedReadArenaMaxBytes = 16 << 20
 	)
+	var memUsed int64
 	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
 	var rawDocArena []byte
+	var rawDocArenaCap int64
 	var rawDocCaptured int
+	var rawDocArenaDropped bool
+	dropRawDocArenaIfOverBudget := func() {
+		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+rawDocArenaCap > maxMem {
+			rawDocArena = nil
+			rawDocArenaCap = 0
+			captureRawForLockCache = false
+			rawDocArenaDropped = true
+		}
+	}
 	appendRawDocForLockCache := func(rawDoc []byte) (int, int, bool) {
 		if !captureRawForLockCache || rawDoc == nil {
 			return 0, 0, false
@@ -5031,13 +5042,44 @@ func executeSelectInTx(
 		if rawDocCaptured >= lockedReadArenaMaxRows || len(rawDocArena)+len(rawDoc) > lockedReadArenaMaxBytes {
 			return 0, 0, false
 		}
+		needLen := len(rawDocArena) + len(rawDoc)
+		if needLen > cap(rawDocArena) {
+			nextCap := cap(rawDocArena) * 2
+			if nextCap < needLen {
+				nextCap = needLen
+			}
+			if nextCap < 256 {
+				nextCap = 256
+			}
+			if nextCap > lockedReadArenaMaxBytes {
+				nextCap = lockedReadArenaMaxBytes
+			}
+			if maxMem > 0 {
+				avail := maxMem - memUsed
+				if avail < int64(needLen) {
+					captureRawForLockCache = false
+					return 0, 0, false
+				}
+				if int64(nextCap) > avail {
+					nextCap = int(avail)
+				}
+			}
+			if nextCap < needLen {
+				captureRawForLockCache = false
+				return 0, 0, false
+			}
+			grown := make([]byte, len(rawDocArena), nextCap)
+			copy(grown, rawDocArena)
+			rawDocArena = grown
+			rawDocArenaCap = int64(cap(rawDocArena))
+		}
 		start := len(rawDocArena)
 		rawDocArena = append(rawDocArena, rawDoc...)
 		rawDocCaptured++
 		return start, len(rawDocArena), true
 	}
 	recordStagedLockedReadDoc := func(sr stagedRow) {
-		if !sr.hasRawDoc || lockMode != collections.RowLockModeUpdate {
+		if rawDocArenaDropped || !sr.hasRawDoc || lockMode != collections.RowLockModeUpdate {
 			return
 		}
 		var rawSlice []byte
@@ -5129,7 +5171,6 @@ func executeSelectInTx(
 	// Point-ID-set fast path: WHERE _id IN (...) or WHERE <pk_col> IN (...)
 	// (O(|IN|) tx.GetInto lookups, zero full-table tx.Scan).
 	var staged []stagedRow
-	var memUsed int64
 	var scanned int64
 	maxScan := math.MaxInt
 	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
@@ -5208,6 +5249,7 @@ func executeSelectInTx(
 			if maxMem > 0 && memUsed > maxMem {
 				return nil, nil, query.ErrMemoryLimitExceeded
 			}
+			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rawDoc)
 			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
@@ -5250,6 +5292,7 @@ func executeSelectInTx(
 			if maxMem > 0 && memUsed > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
+			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
 			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
@@ -5576,6 +5619,7 @@ func executeSelectInTx(
 						if maxMem > 0 && memUsed > maxMem {
 							return false, query.ErrMemoryLimitExceeded
 						}
+						dropRawDocArenaIfOverBudget()
 						rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
 						refill = append(refill, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 						if len(refill) >= need {

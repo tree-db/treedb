@@ -16,45 +16,170 @@ import (
 	"treedb.dev/internal/txnhistory"
 )
 
+const (
+	nativeCommittedTemplateCacheMaxEntries    = 256
+	nativeCommittedTemplateCacheMaxRecordSize = templateV1ImmutableCacheMaxSz
+	nativeCommittedTemplateCacheMaxTotalBytes = 4 << 20
+)
+
+type nativeCommittedTemplateCache struct {
+	mu            sync.RWMutex
+	byID          map[templateV1IDCacheKey]*templateV1Template
+	byHash        map[templateV1HashCacheKey]*templateV1Template
+	retainedByTpl map[*templateV1Template]uint64
+	retainedBytes uint64
+}
+
+var globalNativeCommittedTemplateCache nativeCommittedTemplateCache
+
+func nativeTemplateEstimatedRawBytes(tpl *templateV1Template) int {
+	if tpl == nil {
+		return 0
+	}
+	n := len(templateV1RecordMagic) + templateV1UvarintLen(uint64(len(tpl.fields)))
+	for _, f := range tpl.fields {
+		n += templateV1UvarintLen(uint64(len(f))) + len(f)
+	}
+	return n
+}
+
+func (c *nativeCommittedTemplateCache) lookupID(domain templateV1DomainCacheKey, id uint64) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byID[templateV1IDCacheKey{domain: domain, id: id}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *nativeCommittedTemplateCache) lookupHash(domain templateV1DomainCacheKey, hash [32]byte) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byHash[templateV1HashCacheKey{domain: domain, hash: hash}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *nativeCommittedTemplateCache) resetLocked() {
+	c.byID = make(map[templateV1IDCacheKey]*templateV1Template, 32)
+	c.byHash = make(map[templateV1HashCacheKey]*templateV1Template, 32)
+	c.retainedByTpl = make(map[*templateV1Template]uint64, 32)
+	c.retainedBytes = 0
+}
+
+func (c *nativeCommittedTemplateCache) storeID(domain templateV1DomainCacheKey, tpl *templateV1Template) {
+	if tpl == nil || tpl.id == 0 || nativeTemplateEstimatedRawBytes(tpl) > nativeCommittedTemplateCacheMaxRecordSize {
+		return
+	}
+	entryBytes := nativeTemplateRetainedCharge(tpl)
+	if entryBytes > nativeCommittedTemplateCacheMaxTotalBytes {
+		return
+	}
+	key := templateV1IDCacheKey{domain: domain, id: tpl.id}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID != nil {
+		if _, exists := c.byID[key]; exists {
+			return
+		}
+	}
+	addBytes := entryBytes
+	if c.retainedByTpl != nil {
+		if _, counted := c.retainedByTpl[tpl]; counted {
+			addBytes = 0
+		}
+	}
+	if c.byID == nil || len(c.byID) >= nativeCommittedTemplateCacheMaxEntries || (addBytes > 0 && c.retainedBytes+addBytes > nativeCommittedTemplateCacheMaxTotalBytes) {
+		c.resetLocked()
+		addBytes = entryBytes
+	}
+	c.byID[key] = tpl
+	if addBytes > 0 {
+		c.retainedByTpl[tpl] = addBytes
+		c.retainedBytes += addBytes
+	}
+}
+
+func (c *nativeCommittedTemplateCache) storeHash(domain templateV1DomainCacheKey, tpl *templateV1Template) {
+	if tpl == nil || tpl.id == 0 || nativeTemplateEstimatedRawBytes(tpl) > nativeCommittedTemplateCacheMaxRecordSize {
+		return
+	}
+	entryBytes := nativeTemplateRetainedCharge(tpl)
+	if entryBytes > nativeCommittedTemplateCacheMaxTotalBytes {
+		return
+	}
+	key := templateV1HashCacheKey{domain: domain, hash: tpl.hash}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byHash != nil {
+		if _, exists := c.byHash[key]; exists {
+			return
+		}
+	}
+	addBytes := entryBytes
+	if c.retainedByTpl != nil {
+		if _, counted := c.retainedByTpl[tpl]; counted {
+			addBytes = 0
+		}
+	}
+	if c.byHash == nil || len(c.byHash) >= nativeCommittedTemplateCacheMaxEntries || (addBytes > 0 && c.retainedBytes+addBytes > nativeCommittedTemplateCacheMaxTotalBytes) {
+		c.resetLocked()
+		addBytes = entryBytes
+	}
+	c.byHash[key] = tpl
+	if addBytes > 0 {
+		c.retainedByTpl[tpl] = addBytes
+		c.retainedBytes += addBytes
+	}
+}
+
 // This resolver binds to its caller's exact captured templates domain; misses
 // spend that same operation's admission and immutable committed templates may
-// be reused from globalTemplateV1CommittedCache while preserving exact
-// dependency tracking. The maintained preparation resolver overlays new IDs.
+// be reused from globalNativeCommittedTemplateCache while preserving exact
+// dependency tracking and separating 0x02 ID lookups from verified 0x01 hash
+// lookups. The maintained preparation resolver overlays new IDs.
 type nativeTemplateResolver struct {
-	read         func([]byte) ([]byte, error)
-	admit        func(uint64) error
-	txn          *NativeJSONTxn
-	binding      *nativeJSONTxnBinding
-	domainKey    templateV1DomainCacheKey
-	hasDomainKey bool
-	localInline  [4]*templateV1Template
-	localCount   int
+	read           func([]byte) ([]byte, error)
+	admit          func(uint64) error
+	txn            *NativeJSONTxn
+	binding        *nativeJSONTxnBinding
+	domainKey      templateV1DomainCacheKey
+	hasDomainKey   bool
+	localByID      [4]*templateV1Template
+	localIDCount   int
+	localByHash    [4]*templateV1Template
+	localHashCount int
 }
 
 func (r *nativeTemplateResolver) findLocalByID(id uint64) *templateV1Template {
-	for i := 0; i < r.localCount; i++ {
-		if r.localInline[i].id == id {
-			return r.localInline[i]
+	for i := 0; i < r.localIDCount; i++ {
+		if r.localByID[i].id == id {
+			return r.localByID[i]
 		}
 	}
 	return nil
 }
 
 func (r *nativeTemplateResolver) findLocalByHash(hash [32]byte) *templateV1Template {
-	for i := 0; i < r.localCount; i++ {
-		if r.localInline[i].hash == hash {
-			return r.localInline[i]
+	for i := 0; i < r.localHashCount; i++ {
+		if r.localByHash[i].hash == hash {
+			return r.localByHash[i]
 		}
 	}
 	return nil
 }
 
-func (r *nativeTemplateResolver) rememberLocal(tpl *templateV1Template) {
-	if tpl == nil || r.localCount >= len(r.localInline) || r.findLocalByID(tpl.id) != nil {
+func (r *nativeTemplateResolver) rememberLocalByID(tpl *templateV1Template) {
+	if tpl == nil || r.localIDCount >= len(r.localByID) || r.findLocalByID(tpl.id) != nil {
 		return
 	}
-	r.localInline[r.localCount] = tpl
-	r.localCount++
+	r.localByID[r.localIDCount] = tpl
+	r.localIDCount++
+}
+
+func (r *nativeTemplateResolver) rememberLocalByHash(tpl *templateV1Template) {
+	if tpl == nil || r.localHashCount >= len(r.localByHash) || r.findLocalByHash(tpl.hash) != nil {
+		return
+	}
+	r.localByHash[r.localHashCount] = tpl
+	r.localHashCount++
 }
 
 func (r *nativeTemplateResolver) trackTemplateKey(key []byte) error {
@@ -268,14 +393,14 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 		return tpl, nil
 	}
 	if r.hasDomainKey {
-		if tpl, ok := globalTemplateV1CommittedCache.lookupID(r.domainKey, id); ok {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupID(r.domainKey, id); ok {
 			var keyBuf [1 + binary.MaxVarintLen64]byte
 			keyBuf[0] = 0x02
 			n := binary.PutUvarint(keyBuf[1:], id)
 			if err := r.trackTemplateKey(keyBuf[:1+n]); err != nil {
 				return nil, err
 			}
-			r.rememberLocal(tpl)
+			r.rememberLocalByID(tpl)
 			return tpl, nil
 		}
 	}
@@ -303,10 +428,10 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 	if err != nil {
 		return nil, err
 	}
-	if r.hasDomainKey && r.binding != nil && len(r.binding.templateRecords) == 0 {
-		globalTemplateV1CommittedCache.store(r.domainKey, record.tpl)
+	if r.hasDomainKey && r.binding != nil && len(r.binding.templateRecords) == 0 && len(raw) <= nativeCommittedTemplateCacheMaxRecordSize {
+		globalNativeCommittedTemplateCache.storeID(r.domainKey, record.tpl)
 	}
-	r.rememberLocal(record.tpl)
+	r.rememberLocalByID(record.tpl)
 	return record.tpl, nil
 }
 func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
@@ -314,7 +439,7 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 		return tpl, nil
 	}
 	if r.hasDomainKey {
-		if tpl, ok := globalTemplateV1CommittedCache.lookupHash(r.domainKey, hash); ok {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupHash(r.domainKey, hash); ok {
 			var hashKeyBuf [1 + 32]byte
 			hashKeyBuf[0] = 0x01
 			copy(hashKeyBuf[1:], hash[:])
@@ -327,7 +452,8 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 			if err := r.trackTemplateKey(recKeyBuf[:1+n]); err != nil {
 				return nil, err
 			}
-			r.rememberLocal(tpl)
+			r.rememberLocalByHash(tpl)
+			r.rememberLocalByID(tpl)
 			return tpl, nil
 		}
 	}
@@ -355,6 +481,10 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 	if tpl.hash != hash {
 		return nil, errors.New("collections: template-v1 template hash mismatch")
 	}
+	if r.hasDomainKey && r.binding != nil && len(r.binding.templateRecords) == 0 {
+		globalNativeCommittedTemplateCache.storeHash(r.domainKey, tpl)
+	}
+	r.rememberLocalByHash(tpl)
 	return tpl, nil
 }
 func (r *nativeTemplateResolver) nextTemplateV1ID() (uint64, error) {

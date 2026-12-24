@@ -50,7 +50,6 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 		rlsMu       sync.Mutex
 		mat         *StoredDocumentJSONMaterializer
 		jsonScratch []byte
-		hidden      = make([]bool, len(items))
 	)
 	if format == DocumentFormatTemplateV1 {
 		mat, err = c.NewStoredDocumentJSONMaterializer()
@@ -59,25 +58,20 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 		}
 		defer func() {
 			rlsMu.Lock()
+			defer rlsMu.Unlock()
 			if mat != nil {
 				_ = mat.Close()
 				mat = nil
 			}
-			rlsMu.Unlock()
 		}()
 		if hook := testUpdateBatchContextAfterMaterializerHook; hook != nil {
 			hook()
 		}
 	}
 
-	isRetriableTemplateLookupErr := func(err error) bool {
-		if err == nil || format != DocumentFormatTemplateV1 {
-			return false
-		}
-		if errors.Is(err, errRLSHiddenTarget) || errors.Is(err, ErrRLSDenied) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return false
-		}
-		return true
+	isMissingTemplateErr := func(err error) bool {
+		return err != nil && format == DocumentFormatTemplateV1 &&
+			(errors.Is(err, errTemplateV1TemplateNotFound) || errors.Is(err, errTemplateV1MissingTemplateRoot))
 	}
 
 	refreshMaterializerLocked := func() error {
@@ -92,9 +86,38 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 		return nil
 	}
 
+	materializeLocked := func(doc []byte) ([]byte, DocumentFormat, error) {
+		evalDoc, evalFormat, mErr := c.materializeRLSDoc(doc, format, mat, &jsonScratch)
+		if isMissingTemplateErr(mErr) {
+			if refreshErr := refreshMaterializerLocked(); refreshErr == nil {
+				evalDoc, evalFormat, mErr = c.materializeRLSDoc(doc, format, mat, &jsonScratch)
+			}
+		}
+		return evalDoc, evalFormat, mErr
+	}
+
+	checkPreimage := func(current []byte) error {
+		rlsMu.Lock()
+		defer rlsMu.Unlock()
+		evalDoc, evalFormat, mErr := materializeLocked(current)
+		if mErr != nil {
+			return mErr
+		}
+		return c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, evalFormat, evalDoc, nil, nil, errRLSHiddenTarget)
+	}
+
+	checkWrite := func(replacement []byte) error {
+		rlsMu.Lock()
+		defer rlsMu.Unlock()
+		evalDoc, evalFormat, mErr := materializeLocked(replacement)
+		if mErr != nil {
+			return mErr
+		}
+		return c.checkRLSWriteWithMaterializer(ctx, p, policy, evalFormat, evalDoc, nil, nil)
+	}
+
 	wrapped := make([]UpdateBatchItem, len(items))
 	for i := range items {
-		idx := i
 		orig := items[i]
 		wrapped[i] = UpdateBatchItem{
 			DocumentID: orig.DocumentID,
@@ -104,38 +127,15 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 						return nil, false, err
 					}
 				}
-				rlsMu.Lock()
-				hidden[idx] = false
-				preErr := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget)
-				if isRetriableTemplateLookupErr(preErr) {
-					if refreshErr := refreshMaterializerLocked(); refreshErr == nil {
-						preErr = c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget)
-					}
-				}
-				if preErr != nil {
-					if errors.Is(preErr, errRLSHiddenTarget) {
-						hidden[idx] = true
-						rlsMu.Unlock()
-						return current, false, nil
-					}
-					rlsMu.Unlock()
+				if preErr := checkPreimage(current); preErr != nil {
 					return nil, false, preErr
 				}
-				rlsMu.Unlock()
 
 				replacement, changed, err := orig.Update(current)
 				if err != nil || !changed {
 					return replacement, changed, err
 				}
-				rlsMu.Lock()
-				writeErr := c.checkRLSWriteWithMaterializer(ctx, p, policy, format, replacement, mat, &jsonScratch)
-				if isRetriableTemplateLookupErr(writeErr) {
-					if refreshErr := refreshMaterializerLocked(); refreshErr == nil {
-						writeErr = c.checkRLSWriteWithMaterializer(ctx, p, policy, format, replacement, mat, &jsonScratch)
-					}
-				}
-				rlsMu.Unlock()
-				if writeErr != nil {
+				if writeErr := checkWrite(replacement); writeErr != nil {
 					return nil, false, writeErr
 				}
 				return replacement, true, nil
@@ -150,12 +150,5 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 	if len(results) != len(items) {
 		return nil, fmt.Errorf("collections: update batch result count %d does not match input length %d", len(results), len(items))
 	}
-	rlsMu.Lock()
-	for i, isHidden := range hidden {
-		if isHidden {
-			results[i] = UpdateBatchResult{}
-		}
-	}
-	rlsMu.Unlock()
 	return results, nil
 }

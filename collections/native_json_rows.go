@@ -2014,6 +2014,10 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			document, modified, err = callCollectionUpdateCallback(item.Update, bytes.Clone(row.current))
 		}
 		if err != nil {
+			if errors.Is(err, errRLSHiddenTarget) {
+				result[i].Matched = false
+				continue
+			}
 			return nil, updateBatchItemError(i, err)
 		}
 		if !modified {

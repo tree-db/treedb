@@ -194,3 +194,253 @@ func TestRLS_UpdateBatchContext_TemplateV1ConcurrentNewTemplateRefreshesMaterial
 		t.Fatalf("unexpected results: %+v", res)
 	}
 }
+
+func TestCollectionUpdateBatchContext_PolicyHookPanicDoesNotDeadlock(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name:    "rls_update_batch_panic_tpl",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_update_batch_panic_tpl")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	mustEncode := func(raw string) []byte {
+		enc, err := EncodeTemplateV1DocumentJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		return enc
+	}
+	if _, err := col.Insert([]byte("d1"), mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	cases := []struct {
+		name   string
+		policy RLSPolicy
+	}{
+		{
+			name: "ReadPredicatePanic",
+			policy: RLSPolicy{
+				Enabled: true,
+				ReadPredicate: func(context.Context, Principal, []byte) (bool, error) {
+					panic("boom-read")
+				},
+			},
+		},
+		{
+			name: "WritePreimageCheckPanic",
+			policy: RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+				WritePreimageCheck: func(context.Context, Principal, []byte) error {
+					panic("boom-preimage")
+				},
+			},
+		},
+		{
+			name: "WriteCheckPanic",
+			policy: RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+				WriteCheck: func(context.Context, Principal, []byte) error {
+					panic("boom-write")
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			col.SetRLSPolicy(tc.policy)
+			_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+				{
+					DocumentID: []byte("d1"),
+					Update: func([]byte) ([]byte, bool, error) {
+						return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+					},
+				},
+			})
+			if err == nil {
+				t.Fatalf("%s: expected recovered panic error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestCollectionUpdateBatchContext_DoesNotRetryPolicyHookErrors(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name:    "rls_update_batch_no_hook_retry_tpl",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_update_batch_no_hook_retry_tpl")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	mustEncode := func(raw string) []byte {
+		enc, err := EncodeTemplateV1DocumentJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		return enc
+	}
+	if _, err := col.Insert([]byte("d1"), mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	sentinel := errors.New("custom policy failure")
+
+	t.Run("WritePreimageCheckNotRetried", func(t *testing.T) {
+		calls := 0
+		col.SetRLSPolicy(RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+			WritePreimageCheck: func(context.Context, Principal, []byte) error {
+				calls++
+				if calls == 1 {
+					return sentinel
+				}
+				return nil
+			},
+		})
+		_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+			{
+				DocumentID: []byte("d1"),
+				Update: func([]byte) ([]byte, bool, error) {
+					return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+				},
+			},
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err=%v want %v", err, sentinel)
+		}
+		if calls != 1 {
+			t.Fatalf("WritePreimageCheck calls=%d want 1 (must not retry policy errors)", calls)
+		}
+	})
+
+	t.Run("WriteCheckNotRetried", func(t *testing.T) {
+		calls := 0
+		col.SetRLSPolicy(RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+			WriteCheck: func(context.Context, Principal, []byte) error {
+				calls++
+				if calls == 1 {
+					return sentinel
+				}
+				return nil
+			},
+		})
+		_, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+			{
+				DocumentID: []byte("d1"),
+				Update: func([]byte) ([]byte, bool, error) {
+					return mustEncode(`{"id":"d1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+				},
+			},
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err=%v want %v", err, sentinel)
+		}
+		if calls != 1 {
+			t.Fatalf("WriteCheck calls=%d want 1 (must not retry policy errors)", calls)
+		}
+	})
+}
+
+func TestCollectionUpdateBatchContext_HiddenRowExcludedFromLastUpdateStats(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name:    "rls_update_batch_stats_no_leak",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_update_batch_stats_no_leak")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("a1"), []byte(`{"id":"a1","tenant_id":"tenant-a","val":"v1"}`)); err != nil {
+		t.Fatalf("Insert a1: %v", err)
+	}
+	if _, err := col.Insert([]byte("b1"), []byte(`{"id":"b1","tenant_id":"tenant-b","val":"secret"}`)); err != nil {
+		t.Fatalf("Insert b1: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+
+	hiddenRes, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("b1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				t.Fatal("callback must not run for hidden row")
+				return nil, false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBatchContext(hidden): %v", err)
+	}
+	hiddenStats := col.LastUpdateStats()
+
+	missingRes, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("does-not-exist"),
+			Update: func([]byte) ([]byte, bool, error) {
+				t.Fatal("callback must not run for missing row")
+				return nil, false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBatchContext(missing): %v", err)
+	}
+	missingStats := col.LastUpdateStats()
+
+	if hiddenRes[0] != missingRes[0] || hiddenRes[0].Matched || hiddenRes[0].Modified {
+		t.Fatalf("hidden vs missing item result mismatch: hidden=%+v missing=%+v", hiddenRes[0], missingRes[0])
+	}
+	if hiddenStats.Matched != 0 || missingStats.Matched != 0 {
+		t.Fatalf("LastUpdateStats().Matched leaked hidden row: hidden=%d missing=%d", hiddenStats.Matched, missingStats.Matched)
+	}
+
+	// Mixed batch: 1 visible + 1 hidden must report Matched=1, Modified=1.
+	mixedRes, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("a1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return []byte(`{"id":"a1","tenant_id":"tenant-a","val":"v2"}`), true, nil
+			},
+		},
+		{
+			DocumentID: []byte("b1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				t.Fatal("callback must not run for hidden row in mixed batch")
+				return nil, false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBatchContext(mixed): %v", err)
+	}
+	if !mixedRes[0].Matched || !mixedRes[0].Modified || mixedRes[1].Matched || mixedRes[1].Modified {
+		t.Fatalf("unexpected mixed results: %+v", mixedRes)
+	}
+	mixedStats := col.LastUpdateStats()
+	if mixedStats.Matched != 1 || mixedStats.Modified != 1 {
+		t.Fatalf("mixed batch LastUpdateStats() = {Matched:%d Modified:%d}, want {1, 1}", mixedStats.Matched, mixedStats.Modified)
+	}
+}

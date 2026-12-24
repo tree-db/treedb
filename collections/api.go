@@ -23603,6 +23603,13 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 			}
 			stats.Callback += updateBatchStatsSince(detailedStats, phaseStart)
 			if err != nil {
+				if errors.Is(err, errRLSHiddenTarget) {
+					results[i].Matched = false
+					if !current.buffered {
+						currentScratch = current.value[:0]
+					}
+					continue
+				}
 				_ = snap.Close()
 				return nil, updateBatchItemError(i, err)
 			}

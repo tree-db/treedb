@@ -56,6 +56,10 @@ func (t *NativeJSONTxn) stageNativeTypedUpdate(g *nativeJSONTxnBinding, items []
 		document, modified, err := callCollectionUpdateCallback(item.Update, current)
 		current = nil
 		if err != nil {
+			if errors.Is(err, errRLSHiddenTarget) {
+				results[i].Matched = false
+				continue
+			}
 			return nil, updateBatchItemError(i, err)
 		}
 		if !modified {

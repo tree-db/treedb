@@ -267,13 +267,16 @@ type leafRefRewriteCtx struct {
 	internalRemapInlineLen     int
 	rewrittenCommittedChildren map[uint64][]uint64 // committed oldID -> immediate committed child oldIDs rewritten
 
-	fencedRebase                 bool
-	fencedLeafAppender           LeafPageLog
-	fencedRebaseLeavesRemaining  int
-	fencedLeafAppended           bool
-	fencedLeafFileIDs            map[uint32]struct{}
-	fencedLeafEvidenceIncomplete bool
-	systemAppendLeafLog          *recordingLeafPageLog
+	fencedRebase                   bool
+	fencedLeafAppender             LeafPageLog
+	fencedRebaseLeavesRemaining    int
+	fencedLeafAppended             bool
+	fencedLeafFileIDs              map[uint32]struct{}
+	fencedLeafEvidenceIncomplete   bool
+	systemAppendLeafLog            *recordingLeafPageLog
+	systemOldPointerRefs           zipper.PointerRefCounts
+	systemOldPointerRefsCollected  bool
+	systemOldPointerRefsIncomplete bool
 
 	retired           []uint64
 	copied            int
@@ -2721,13 +2724,22 @@ func (c *leafRefRewriteCtx) applySystemRootCollectionRootReplacements(rootID uin
 	}
 	// For this collections-only maintenance path, cancellation during Apply is
 	// observed by the leaf page appender before each rewritten outer leaf is
-	// persisted.
-	newRoot, retired, _, err := c.zipper.Apply(rootID, delta)
+	// persisted. Collect OldPointerRefs so any value-log-backed collection
+	// descriptor rewritten inline is accurately decremented in packDelta.
+	applyRes, err := c.zipper.ApplyWithOptions(rootID, delta, zipper.ApplyOptions{
+		CollectOldPointerRefs: true,
+	})
 	if err != nil {
 		return rootID, false, err
 	}
-	c.retired = append(c.retired, retired...)
-	return newRoot, newRoot != rootID || len(retired) > 0, nil
+	if applyRes.OldPointerRefsCollected {
+		c.systemOldPointerRefs = applyRes.OldPointerRefs
+		c.systemOldPointerRefsCollected = true
+	} else {
+		c.systemOldPointerRefsIncomplete = true
+	}
+	c.retired = append(c.retired, applyRes.PendingRetiredPages...)
+	return applyRes.RootID, applyRes.RootID != rootID || len(applyRes.PendingRetiredPages) > 0, nil
 }
 
 // leafPackSingleSystemOuterLeaf recognizes when any collection descriptor
@@ -4021,6 +4033,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 
 	collectionPublishStarted := time.Now()
 	var collectionPublishLeafLog *recordingLeafPageLog
+	var collectionPublishCtx *leafRefRewriteCtx
 	if len(publishCollectionReplacements) > 0 {
 		if db.leafPageLog == nil {
 			return cleanupAndUnlock(errors.New("vlog-rewrite: collection root publication requires leaf page log"))
@@ -4034,6 +4047,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		}
 		publishCtx.initSystemZipper(idx.zipper, db.valueLogManager, db.leafPageLog)
 		collectionPublishLeafLog = publishCtx.systemAppendLeafLog
+		collectionPublishCtx = publishCtx
 		var changed bool
 		publishedSysRoot, changed, err = publishCtx.applySystemRootCollectionRootReplacements(publishedSysRoot, publishCollectionReplacements)
 		if err != nil {
@@ -4115,12 +4129,49 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
 	var packDelta *valueLogRefDelta
 	lateAppendIncomplete := leafCtx.fencedLeafEvidenceIncomplete ||
-		(collectionPublishLeafLog != nil && collectionPublishLeafLog.incomplete)
+		(collectionPublishLeafLog != nil && collectionPublishLeafLog.incomplete) ||
+		(collectionPublishCtx != nil && collectionPublishCtx.systemOldPointerRefsIncomplete)
 	if db.indexOuterLeavesInValueLog && !lateAppendIncomplete {
 		packDelta = newValueLogRefDelta()
 		if err := db.prepareRewriteOuterLeafDependencyReuse(packDelta, true); err != nil {
 			releaseValueLogRefDelta(packDelta)
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: prepare outer-leaf dependency reuse: %w", err))
+		}
+		if collectionPublishCtx != nil && collectionPublishCtx.systemOldPointerRefsCollected {
+			var countErr error
+			collectionPublishCtx.systemOldPointerRefs.ForEachWithBytes(func(fileID uint32, count, byteSum uint64, flags uint8) bool {
+				if !page.IsValueLogFileID(fileID) || count == 0 {
+					return true
+				}
+				if count > uint64(^uint64(0)>>1) {
+					countErr = fmt.Errorf("vlog-rewrite: collection descriptor ref decrement overflow for file %d: %d", fileID, count)
+					return false
+				}
+				packDelta.addChange(fileID, -int64(count))
+				if isOrdinaryValueLogFileID(fileID) {
+					hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
+					unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
+					var deltaBytes int64
+					if !hasGrouped && !unknownLen {
+						if byteSum > uint64(^uint64(0)>>1) {
+							unknownLen = true
+						} else {
+							deltaBytes = -int64(byteSum)
+						}
+					}
+					packDelta.addByteDelta(fileID, valueLogByteDelta{
+						bytes:      deltaBytes,
+						records:    -int64(count),
+						hasGrouped: hasGrouped,
+						unknownLen: unknownLen,
+					})
+				}
+				return true
+			})
+			if countErr != nil {
+				releaseValueLogRefDelta(packDelta)
+				return cleanupAndUnlock(countErr)
+			}
 		}
 		lateAppended := make(map[uint32]struct{}, len(leafCtx.fencedLeafFileIDs))
 		for id := range leafCtx.fencedLeafFileIDs {

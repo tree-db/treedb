@@ -303,6 +303,70 @@ func TestLeafGenerationPackPublishCapturesRotatedLateAppendLeafSegments(t *testi
 	}
 }
 
+func TestLeafGenerationPackPublishDropsValueLogBackedDescriptorSegment(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	colRoot, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(64, nil)...).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator: %v", err)
+	}
+	descVal := encodeMaintenanceRootID(colRoot)
+	ptr := appendPointersInNewSegment(t, db.dir, 0, 1, 512_000, 1, func(int) []byte { return descVal })[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	if err := db.ApplySystemOps([]SystemKVOp{{
+		Key:       []byte(collectionRootDescriptorPrefix + "vlog_backed_col"),
+		ValuePtr:  ptr,
+		IsPointer: true,
+	}}, true); err != nil {
+		t.Fatalf("ApplySystemOps(vlog descriptor): %v", err)
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "post-seal", 64, 'k')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+
+	// The value-log-backed descriptor was rewritten inline, so its old value-log
+	// segment must no longer be pinned by the newly selected durable slot.
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) && uint32(desc.Generation) == ptr.FileID {
+			_ = diag.CloseWithError()
+			t.Fatalf("newly selected durable slot still pins replaced descriptor value-log segment %d", ptr.FileID)
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+}
+
 func TestScanCandidateExternalReferencesPreservesMultiRootAndUnregisteredRetry(t *testing.T) {
 	t.Run("unregistered_producer_segment_retry", func(t *testing.T) {
 		db, _ := openLeafGenerationGCTestDB(t)

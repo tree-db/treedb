@@ -19,7 +19,7 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	// Nil safety.
 	ConfigureRowGroupValueLog(nil, 0)
 
-	// Default target + zero compression -> compresspolicy GoalBalanced/NoFsync -> Block + MinLZ.
+	// Default target + zero compression -> compresspolicy GoalBalanced/NoFsync -> Auto + MinLZ.
 	var vlog backenddb.ValueLogOptions
 	ConfigureRowGroupValueLog(&vlog, 0)
 	if !vlog.ForcePointers {
@@ -31,8 +31,8 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	if vlog.BlockTargetCompressedBytes != 32<<10 {
 		t.Fatalf("BlockTargetCompressedBytes=%d, want %d", vlog.BlockTargetCompressedBytes, 32<<10)
 	}
-	if vlog.Compression != backenddb.ValueLogCompressionBlock || vlog.BlockCodec != backenddb.ValueLogBlockMinLZ {
-		t.Fatalf("compression=(%v,%v), want (Block,MinLZ)", vlog.Compression, vlog.BlockCodec)
+	if vlog.Compression != backenddb.ValueLogCompressionAuto || vlog.BlockCodec != backenddb.ValueLogBlockMinLZ {
+		t.Fatalf("compression=(%v,%v), want (Auto,MinLZ)", vlog.Compression, vlog.BlockCodec)
 	}
 
 	// Explicit semantic goals via ConfigureRowGroupValueLogWithGoal.
@@ -40,8 +40,8 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	if err := ConfigureRowGroupValueLogWithGoal(&denseVlog, CompressionGoalStorageDense, 0); err != nil {
 		t.Fatalf("ConfigureRowGroupValueLogWithGoal(StorageDense): %v", err)
 	}
-	if denseVlog.Compression != backenddb.ValueLogCompressionBlock || denseVlog.BlockCodec != backenddb.ValueLogBlockZSTD || !denseVlog.AllowOuterLeafZSTD {
-		t.Fatalf("denseVlog=%+v, want (Block,ZSTD,AllowOuterLeafZSTD=true)", denseVlog)
+	if denseVlog.Compression != backenddb.ValueLogCompressionAuto || denseVlog.BlockCodec != backenddb.ValueLogBlockZSTD || !denseVlog.AllowOuterLeafZSTD {
+		t.Fatalf("denseVlog=%+v, want (Auto,ZSTD,AllowOuterLeafZSTD=true)", denseVlog)
 	}
 	var offVlog backenddb.ValueLogOptions
 	if err := ConfigureRowGroupValueLogWithGoal(&offVlog, CompressionGoalOff, 0); err != nil {
@@ -54,8 +54,8 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	if err := ConfigureRowGroupValueLogWithGoal(&rlVlog, CompressionGoalReadLatency, 0); err != nil {
 		t.Fatalf("ConfigureRowGroupValueLogWithGoal(ReadLatency): %v", err)
 	}
-	if rlVlog.Compression != backenddb.ValueLogCompressionBlock || rlVlog.BlockCodec != backenddb.ValueLogBlockMinLZ || rlVlog.BlockTargetCompressedBytes != 16<<10 {
-		t.Fatalf("rlVlog=%+v, want (Block,MinLZ,16KiB)", rlVlog)
+	if rlVlog.Compression != backenddb.ValueLogCompressionAuto || rlVlog.BlockCodec != backenddb.ValueLogBlockMinLZ || rlVlog.BlockTargetCompressedBytes != 16<<10 {
+		t.Fatalf("rlVlog=%+v, want (Auto,MinLZ,16KiB)", rlVlog)
 	}
 	if err := ConfigureRowGroupValueLogWithGoal(&rlVlog, CompressionGoal(99), 0); err == nil {
 		t.Fatal("expected error for invalid CompressionGoal")

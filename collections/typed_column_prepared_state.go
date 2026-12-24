@@ -858,7 +858,7 @@ func typedColumnPreparePartStateFromParsed(ref ColumnAssetRef, physical ColumnAs
 		}
 		validationColumn := column
 		validationColumn.Definition = storedDefinition
-		if err := validateTypedColumnProductionPartColumnLayout(plan.Field, validationColumn); err != nil {
+		if err := validateTypedColumnProductionPartColumnLayout(plan.Field, validationColumn, false); err != nil {
 			return nil, diag, fmt.Errorf("collections: typed-column prepared state column %q layout validation failed: %w", plan.Definition.Name, err)
 		}
 		columnCertification, _ := certification.Column(plan.Definition.Name)
@@ -2378,7 +2378,7 @@ func typedColumnPreparedValidateColumnDataSections(image typedcolumn.ColumnPartI
 			}
 			expectedBytes += block.Descriptor.StoredBytes
 		}
-		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, column.Blocks); err != nil {
+		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, false, column.Blocks); err != nil {
 			return fmt.Errorf("collections: typed-column prepared state image column %q blocks validation failed: %w", section.Column, err)
 		}
 		if section.Length != expectedBytes {

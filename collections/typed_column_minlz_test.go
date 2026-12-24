@@ -15,9 +15,9 @@ import (
 )
 
 func TestTypedColumnMinLZPolicyAndDefaultsUnchanged(t *testing.T) {
-	// Default semantic-stream-v1 retained block codec must remain unchanged (zstd).
-	if got := resolveColumnRetainedSemanticStreamV1BlockCodec(""); got != "zstd" {
-		t.Fatalf("default semantic-stream block codec=%q want zstd", got)
+	// Default semantic-stream-v1 retained block codec resolves to MinLZ via compresspolicy.
+	if got := resolveColumnRetainedSemanticStreamV1BlockCodec(""); got != TypedColumnCompressionMinLZ {
+		t.Fatalf("default semantic-stream block codec=%q want %q", got, TypedColumnCompressionMinLZ)
 	}
 
 	// Opt-in MinLZ parses cleanly for production validation, benchmark env, and

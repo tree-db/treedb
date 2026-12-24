@@ -271,7 +271,10 @@ func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []
 		ZSTDExtraSavingsRatio: opts.ZSTDExtraSavingsRatio,
 		MaxDecodeBytes:        opts.MaxDecodeBytes,
 	}
-	if opts.BalanceProfile != CompressionBalanceAuto {
+	if opts.CompressionGoal == CompressionGoalOff || opts.BalanceProfile == CompressionBalanceOff {
+		internalOpts.HasGoal = true
+		internalOpts.Goal = compresspolicy.GoalOff
+	} else if opts.BalanceProfile != CompressionBalanceAuto {
 		if !opts.BalanceProfile.Valid() {
 			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
 		}

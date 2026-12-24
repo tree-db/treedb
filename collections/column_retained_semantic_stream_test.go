@@ -832,9 +832,14 @@ func makeSemanticStreamV1ZSTDBenchBlock(tb testing.TB, rowCount int) (raw, store
 	if err != nil {
 		tb.Fatalf("encodeColumnRetainedSemanticStreamV1RawBlock: %v", err)
 	}
-	stored, err = encodeColumnRetainedSemanticStreamV1StoredBlock(raw)
+	enc, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
-		tb.Fatalf("encodeColumnRetainedSemanticStreamV1StoredBlock: %v", err)
+		tb.Fatalf("newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(zstd): %v", err)
+	}
+	defer enc.close()
+	stored, err = enc.encodeWithRawLimit(raw, 0)
+	if err != nil {
+		tb.Fatalf("encodeWithRawLimit(zstd): %v", err)
 	}
 	if !bytes.HasPrefix(stored, columnRetainedSemanticStreamV1BlockZSTDMagic) {
 		tb.Fatalf("expected ZSTD stored block magic, got %q", stored[:min(len(stored), len(columnRetainedSemanticStreamV1BlockZSTDMagic))])

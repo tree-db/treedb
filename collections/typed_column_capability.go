@@ -629,11 +629,11 @@ func typedColumnProductionEncodingKnown(encoding typedcolumn.Encoding) bool {
 	}
 }
 
-func validateTypedColumnProductionPartColumnLayout(field TypedStorageField, column typedcolumn.ColumnPartColumn) error {
+func validateTypedColumnProductionPartColumnLayout(field TypedStorageField, column typedcolumn.ColumnPartColumn, explicitUncompressedRequest bool) error {
 	if err := validateTypedColumnProductionDefinition(field, column.Definition); err != nil {
 		return err
 	}
-	return validateTypedColumnProductionBlocks(field.Path, column.Definition.Encoding, column.Definition.Compression, column.Blocks)
+	return validateTypedColumnProductionBlocks(field.Path, column.Definition.Encoding, column.Definition.Compression, explicitUncompressedRequest, column.Blocks)
 }
 
 func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnPartColumn) error {
@@ -649,10 +649,10 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 	default:
 		return fmt.Errorf("%w: primary-id column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
 	}
-	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, column.Definition.Encoding, column.Definition.Compression, column.Blocks)
+	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
-func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, blocks []typedcolumn.ColumnBlock) error {
+func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, explicitUncompressedRequest bool, blocks []typedcolumn.ColumnBlock) error {
 	if err := validateTypedColumnProductionCompression(requestedCompression); err != nil {
 		return err
 	}
@@ -663,27 +663,27 @@ func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.
 		if block.Granule.Encoding != wantEncoding {
 			return fmt.Errorf("%w: field %q block %d granule encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Granule.Encoding, wantEncoding)
 		}
-		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Descriptor.Compression, block.Descriptor.StoredBytes, block.Descriptor.RawBytes, "descriptor"); err != nil {
+		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Descriptor.Compression, explicitUncompressedRequest, block.Descriptor.StoredBytes, block.Descriptor.RawBytes, "descriptor"); err != nil {
 			return err
 		}
 		if block.Descriptor.Compression != block.Granule.Compression {
 			return fmt.Errorf("%w: field %q block %d descriptor/granule compression mismatch %s/%s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Compression, block.Granule.Compression)
 		}
-		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Granule.Compression, block.Granule.StoredBytes, block.Granule.RawBytes, "granule"); err != nil {
+		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Granule.Compression, explicitUncompressedRequest, block.Granule.StoredBytes, block.Granule.RawBytes, "granule"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateTypedColumnProductionActualCompression(label string, blockIndex int, requestedCompression, actualCompression typedcolumn.Compression, storedBytes, rawBytes int, source string) error {
+func validateTypedColumnProductionActualCompression(label string, blockIndex int, requestedCompression, actualCompression typedcolumn.Compression, explicitUncompressedRequest bool, storedBytes, rawBytes int, source string) error {
 	if err := validateTypedColumnProductionCompression(actualCompression); err != nil {
 		return err
 	}
 	// AutoCodec columns record block 0's codec in column.Definition.Compression
 	// while permitting heterogeneous legal codecs across subsequent blocks;
 	// keep explicit uncompressed requests strictly rejecting compressed blocks.
-	if requestedCompression == typedcolumn.CompressionNone && actualCompression != typedcolumn.CompressionNone {
+	if explicitUncompressedRequest && actualCompression != typedcolumn.CompressionNone {
 		return fmt.Errorf("%w: field %q block %d %s compression=%s not admitted by requested compression=%s", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
 	}
 	if actualCompression == typedcolumn.CompressionNone {

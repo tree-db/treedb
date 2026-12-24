@@ -181,7 +181,7 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 		col.Blocks[0].Descriptor.Compression = typedcolumn.CompressionSnappy
 		part.Part.Columns[field.Name] = col
 		err := validateTypedColumnAdapterImageSchema(part.Part, part.Columns, uint32(part.Part.Descriptor.SchemaVersion))
-		if !errors.Is(err, errTypedColumnProductionLayoutUnsupported) || !strings.Contains(err.Error(), "compression=snappy not admitted by requested compression=none") {
+		if !errors.Is(err, errTypedColumnProductionLayoutUnsupported) || !strings.Contains(err.Error(), "did not satisfy keep-if-smaller") {
 			t.Fatalf("err=%v want compressed declared block rejection", err)
 		}
 	})
@@ -223,11 +223,17 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 	})
 
 	t.Run("heterogeneous auto compressed blocks", func(t *testing.T) {
-		if err := validateTypedColumnProductionActualCompression(field.Path, 2, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD, 64, 128, "descriptor"); err != nil {
+		if err := validateTypedColumnProductionActualCompression(field.Path, 2, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD, false, 64, 128, "descriptor"); err != nil {
 			t.Fatalf("expected heterogeneous minlz->zstd block allowed, got %v", err)
 		}
-		if err := validateTypedColumnProductionActualCompression(field.Path, 1, typedcolumn.CompressionZSTD, typedcolumn.CompressionMinLZ, 64, 128, "descriptor"); err != nil {
+		if err := validateTypedColumnProductionActualCompression(field.Path, 1, typedcolumn.CompressionZSTD, typedcolumn.CompressionMinLZ, false, 64, 128, "descriptor"); err != nil {
 			t.Fatalf("expected heterogeneous zstd->minlz block allowed, got %v", err)
+		}
+		if err := validateTypedColumnProductionActualCompression(field.Path, 1, typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, false, 64, 128, "descriptor"); err != nil {
+			t.Fatalf("expected none->minlz allowed on auto column, got %v", err)
+		}
+		if err := validateTypedColumnProductionActualCompression(field.Path, 1, typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, true, 64, 128, "descriptor"); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected explicit uncompressed request to reject minlz, got %v", err)
 		}
 	})
 }

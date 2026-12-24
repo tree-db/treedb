@@ -712,7 +712,7 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
 	effectiveOff := out.BalanceProfile == CompressionBalanceOff || out.CompressionGoal == CompressionGoalOff
 	if effectiveOff {
-		if typedColumnCompressionDefault {
+		if typedColumnCompressionDefault || out.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
 			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 		}
 	} else if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
@@ -728,7 +728,8 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		return nil, err
 	}
 	out.TypedColumnCompression = typedColumnCompression
-	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) {
+	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) ||
+		(effectiveOff && out.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionAuto) {
 		if effectiveOff {
 			out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
 		} else if typedColumnCompressionDefault ||

@@ -433,7 +433,7 @@ func TestCompressPolicyCP8EncodingsValidateAndRoundTripPreparedState(t *testing.
 			if err != nil {
 				t.Fatalf("BuildColumnPart: %v", err)
 			}
-			if err := validateTypedColumnProductionPartColumnLayout(tc.field, part.Columns[tc.def.Name]); err != nil {
+			if err := validateTypedColumnProductionPartColumnLayout(tc.field, part.Columns[tc.def.Name], tc.def.CompressionSet && tc.def.Compression == typedcolumn.CompressionNone); err != nil {
 				t.Fatalf("validateTypedColumnProductionPartColumnLayout: %v", err)
 			}
 			image, err := typedcolumn.BuildColumnPartImage(part, typedcolumn.ColumnPartImageOptions{SectionCompression: typedcolumn.CompressionNone})

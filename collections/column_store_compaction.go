@@ -207,6 +207,15 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
 		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
 	}
+	if !opts.BalanceProfile.Valid() {
+		return stats, fmt.Errorf("collections: unsupported compaction balance profile %d", opts.BalanceProfile)
+	}
+	if opts.BalanceProfile != CompressionBalanceAuto && (opts.CompressionGoal != CompressionGoalAuto || opts.AutoCodecProfile != "") {
+		return stats, fmt.Errorf("collections: conflicting compaction overrides: balance_profile=%s cannot be combined with compression_goal=%s or auto_codec_profile=%q", opts.BalanceProfile, opts.CompressionGoal, opts.AutoCodecProfile)
+	}
+	if opts.CompressionGoal != CompressionGoalAuto && opts.AutoCodecProfile != "" {
+		return stats, fmt.Errorf("collections: conflicting compaction overrides: compression_goal=%s and auto_codec_profile=%q cannot both be set", opts.CompressionGoal, opts.AutoCodecProfile)
+	}
 	if opts.TypedColumnCompression != "" {
 		canonicalComp, err := canonicalCompactionTypedColumnCompression(opts.TypedColumnCompression)
 		if err != nil {

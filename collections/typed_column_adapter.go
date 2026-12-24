@@ -1831,7 +1831,7 @@ func validateTypedColumnAdapterInt64AggregateImage(part *typedcolumn.ColumnPart,
 	if err := typedColumnAdapterValidateStoredDefinition(adapterColumn.Field, adapterColumn.Definition, got.Definition, "typed-column int64 aggregate image column"); err != nil {
 		return err
 	}
-	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, got); err != nil {
+	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, got, false); err != nil {
 		return fmt.Errorf("collections: typed-column int64 aggregate image column %q layout validation failed: %w", adapterColumn.Definition.Name, err)
 	}
 	return nil
@@ -2139,7 +2139,7 @@ func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns
 		if err := typedColumnAdapterValidateStoredDefinition(column.Field, column.Definition, got.Definition, "typed-column adapter image column"); err != nil {
 			return err
 		}
-		if err := validateTypedColumnProductionPartColumnLayout(column.Field, got); err != nil {
+		if err := validateTypedColumnProductionPartColumnLayout(column.Field, got, false); err != nil {
 			return fmt.Errorf("collections: typed-column adapter image column %q layout validation failed: %w", column.Definition.Name, err)
 		}
 	}
@@ -9603,7 +9603,7 @@ func typedColumnAdapterPrepareInt64PredicateAggregateTargetedPartFromSections(fi
 	}
 	valueCol := part.Columns[adapterColumn.Definition.Name]
 	valueCol.Definition = adapterColumn.Definition
-	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, valueCol); err != nil {
+	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, valueCol, false); err != nil {
 		return nil, fmt.Errorf("collections: typed-column int64 aggregate column %q layout validation failed: %w", adapterColumn.Definition.Name, err)
 	}
 	if section.Blocks != 0 && section.Blocks != len(valueCol.Blocks) {
@@ -9699,7 +9699,7 @@ func validateTypedColumnAdapterInt64AggregateTargetedSections(image typedcolumn.
 			}
 			expectedBytes += block.Descriptor.StoredBytes
 		}
-		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, column.Blocks); err != nil {
+		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, false, column.Blocks); err != nil {
 			return fmt.Errorf("collections: typed-column int64 aggregate image column %q blocks validation failed: %w", section.Column, err)
 		}
 		if section.Length != expectedBytes {

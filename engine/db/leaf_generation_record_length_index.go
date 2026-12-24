@@ -350,10 +350,10 @@ func (db *DB) persistLeafGenerationRecordLengthIndex(rawFileID uint32) (sourceEr
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
-			if errors.Is(err, errLeafGenerationExtentCheckClosing) {
-				// Close() already closed public snapshot admission before
-				// draining in-flight checkpoints; requeue for the teardown-only
-				// Close flush instead of retaining a bogus source corruption error.
+			if isTransientLeafGenerationExtentCheckErr(err) {
+				// Close() snapshot-admission refusal or concurrent root-capture
+				// staleness is transient, not source corruption; requeue for a
+				// later/Close flush instead of retaining a permanent error.
 				db.queueDeferredLeafGenerationRecordLengthIndexes([]uint32{rawFileID})
 				return nil, nil
 			}
@@ -386,57 +386,93 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 	if db == nil || rawFileID == 0 {
 		return true, nil
 	}
-	var snap *Snapshot
-	var reader tree.ValueLogReader
-	closeSnap := false
-	if db.leafGenerationCloseTeardownScan.Load() {
-		// Teardown-only view after Close has set closing and drained publication
-		// under maintenanceMu (without reopening public snapshot admission).
-		idx := db.idx.Load()
-		state := db.state.Load()
-		if idx == nil || state == nil || idx.pager == nil {
-			return true, errors.New("leaf generation extent check: teardown index unavailable")
+	teardown := db.leafGenerationCloseTeardownScan.Load()
+	var (
+		snap      *Snapshot
+		reader    tree.ValueLogReader
+		closeSnap bool
+		recSet    *RecoverableRootSet
+	)
+	defer func() {
+		if recSet != nil {
+			recSet.Release()
 		}
-		snap = &Snapshot{snapshotBody: &snapshotBody{db: db, idx: idx, state: state}}
-		reader = db.valueLogManager
-	} else {
-		snap = db.AcquireSnapshot()
-		if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
-			if snap != nil {
-				_ = snap.Close()
-			}
-			if db.closing.Load() {
-				return true, errLeafGenerationExtentCheckClosing
-			}
-			return true, errors.New("leaf generation extent check: snapshot unavailable")
+		if closeSnap && snap != nil {
+			_ = snap.Close()
 		}
-		reader = &snap.reader
-		closeSnap = true
-	}
-	if closeSnap {
-		defer func() { _ = snap.Close() }()
-	}
+	}()
 
 	// Collect all committed roots from the recoverable root set (active visible
 	// snapshot plus all durable recovery slots), including collection base and
 	// overlay roots referenced via system-tree descriptors, without acquiring
-	// maintenanceMu. Fail closed unless recovery-root capture and descriptor
-	// enumeration both succeed.
-	var recSet *RecoverableRootSet
+	// maintenanceMu. Retry if capture races with a newer publication or cutover
+	// so snap's ValueLogSet always covers every captured root's descriptors.
 	var lastCapErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if closeSnap && snap != nil {
+			_ = snap.Close()
+			snap = nil
+			closeSnap = false
+		}
+		if teardown {
+			// Teardown-only view after Close has set closing and drained
+			// publication under maintenanceMu (without reopening public
+			// snapshot admission).
+			idx := db.idx.Load()
+			state := db.state.Load()
+			if idx == nil || state == nil || idx.pager == nil {
+				return true, errors.New("leaf generation extent check: teardown index unavailable")
+			}
+			snap = &Snapshot{snapshotBody: &snapshotBody{db: db, idx: idx, state: state}}
+			reader = db.valueLogManager
+		} else {
+			snap = db.AcquireSnapshot()
+			if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
+				if snap != nil {
+					_ = snap.Close()
+					snap = nil
+				}
+				if db.closing.Load() {
+					return true, errLeafGenerationExtentCheckClosing
+				}
+				return true, errors.New("leaf generation extent check: snapshot unavailable")
+			}
+			reader = &snap.reader
+			closeSnap = true
+		}
+
 		capSet, retry, capErr := db.tryCaptureRecoverableRootSet(snap)
-		if capErr == nil && !retry && capSet != nil {
-			recSet = capSet
-			break
-		}
-		if capSet != nil {
-			capSet.Release()
-		}
 		if capErr != nil {
+			if capSet != nil {
+				capSet.Release()
+			}
 			lastCapErr = capErr
 			break
 		}
+		if retry || capSet == nil {
+			if capSet != nil {
+				capSet.Release()
+			}
+			continue
+		}
+		if !teardown {
+			// Ensure snap's fixed ValueLogSet is at least as new as every
+			// captured root so pointer-backed collection descriptors in newly
+			// registered value-log segments are always readable through reader.
+			newerRootCaptured := false
+			for _, r := range capSet.Roots() {
+				if r.CommitSeq > snap.state.CommitSeq {
+					newerRootCaptured = true
+					break
+				}
+			}
+			if newerRootCaptured {
+				capSet.Release()
+				continue
+			}
+		}
+		recSet = capSet
+		break
 	}
 	if recSet == nil {
 		if lastCapErr != nil {
@@ -444,7 +480,6 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 		}
 		return true, ErrRecoverableRootSetStale
 	}
-	defer recSet.Release()
 
 	var roots []uint64
 	appendRoot := func(id uint64) {
@@ -522,6 +557,14 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 			return true, err
 		}
 		n := node.NewNodeView(raw)
+		if snap.idx.pager.VerifyOnRead() || !snap.idx.pager.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return true, fmt.Errorf("leaf generation extent check: checksum mismatch on page %d", pageID)
+			}
+			if !snap.idx.pager.VerifyOnRead() {
+				snap.idx.pager.MarkVerified(pageID)
+			}
+		}
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
 			dir, err := node.DecodePrimaryDirectory(raw)
@@ -560,6 +603,10 @@ func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size 
 			if err != nil {
 				return true, err
 			}
+		case page.PageTypeLeaf:
+			// Inline leaf page contains no outer leaf-log pointers.
+		default:
+			return true, fmt.Errorf("leaf generation extent check: unexpected page type %d on page %d", n.Type(), pageID)
 		}
 	}
 	return false, nil
@@ -569,6 +616,10 @@ var (
 	errLeafRecordCommittedStop          = errors.New("leaf generation record committed")
 	errLeafGenerationExtentCheckClosing = errors.New("leaf generation extent check: database closing")
 )
+
+func isTransientLeafGenerationExtentCheckErr(err error) bool {
+	return errors.Is(err, errLeafGenerationExtentCheckClosing) || errors.Is(err, ErrRecoverableRootSetStale)
+}
 
 func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafGenerationRecordLengthIndex, error) {
 	return scanLeafGenerationRecordLengthIndexPathWithValidator(path, fileID, nil)
@@ -606,7 +657,7 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 	if size <= 0 {
 		if isCommitted != nil {
 			committed, checkErr := isCommitted(0, 0)
-			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
 				return nil, checkErr
 			}
 			if checkErr != nil || committed {
@@ -618,7 +669,7 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 	if size < int64(valuelog.HeaderSize) {
 		if isCommitted != nil {
 			committed, checkErr := isCommitted(0, size)
-			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
 				return nil, checkErr
 			}
 			if checkErr == nil && !committed {
@@ -670,7 +721,7 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 				// persistence retains the source corruption error.
 				if isCommitted != nil {
 					committed, checkErr := isCommitted(recordOff, size)
-					if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+					if isTransientLeafGenerationExtentCheckErr(checkErr) {
 						return nil, checkErr
 					}
 					if checkErr == nil && !committed {
@@ -702,7 +753,7 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 		// accept only when proven outside committed leaf extent.
 		if isCommitted != nil {
 			committed, checkErr := isCommitted(off, size)
-			if errors.Is(checkErr, errLeafGenerationExtentCheckClosing) {
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
 				return nil, checkErr
 			}
 			if checkErr == nil && !committed {

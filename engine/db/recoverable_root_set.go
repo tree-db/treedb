@@ -288,9 +288,20 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	}); err != nil {
 		return nil, false, nil, 0, err
 	}
+	// Capture db.rootPublication once under db.mu.RLock (which synchronizes
+	// online-vacuum cutover replacement of db.rootPublication) and verify that
+	// it belongs to stable.idx before reading coordinator and visible resources.
+	db.mu.RLock()
+	if db.idx.Load() != stable.idx {
+		db.mu.RUnlock()
+		return nil, true, nil, 0, nil
+	}
+	rootPub := db.rootPublication
+	db.mu.RUnlock()
+
 	var coordinator *rootpublication.Coordinator
-	if db.rootPublication != nil {
-		coordinator = db.rootPublication.coordinator
+	if rootPub != nil {
+		coordinator = rootPub.coordinator
 	}
 	var coordinatorView rootpublication.ReachabilitySnapshot
 	if coordinator != nil {
@@ -305,8 +316,8 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 	}
 
 	var visibleResources *rootpublication.StableResourceSet
-	if db.rootPublication != nil {
-		visibleResources, err = db.rootPublication.cloneVisibleResources()
+	if rootPub != nil {
+		visibleResources, err = rootPub.cloneVisibleResources()
 		if err != nil {
 			return nil, false, nil, 0, err
 		}

@@ -129,6 +129,7 @@ type valueLogRefDelta struct {
 	allowEmptyDependencyReuse                   bool
 	outerLeafDependencyReuse                    bool
 	ordinaryRawProducer                         bool
+	evacuatedOuterLeafFileIDs                   map[uint32]struct{}
 	rawChanges                                  *valueLogRefDelta
 	rawExact                                    bool
 	rawIndexID, rawInput, rawOutput             uint64
@@ -213,6 +214,13 @@ func (d *valueLogRefDelta) resetForReuse() {
 	d.allowEmptyDependencyReuse = false
 	d.outerLeafDependencyReuse = false
 	d.ordinaryRawProducer = false
+	if d.evacuatedOuterLeafFileIDs != nil {
+		if len(d.evacuatedOuterLeafFileIDs) > valueLogRefDeltaPoolMaxRetainedEntries {
+			d.evacuatedOuterLeafFileIDs = nil
+		} else {
+			clear(d.evacuatedOuterLeafFileIDs)
+		}
+	}
 	if d.changes != nil {
 		// Keep small/typical maps warm for reuse; drop unusually large maps.
 		if len(d.changes) > valueLogRefDeltaPoolMaxRetainedEntries {
@@ -228,6 +236,16 @@ func (d *valueLogRefDelta) resetForReuse() {
 			clear(d.positives)
 		}
 	}
+}
+
+func (d *valueLogRefDelta) addEvacuatedOuterLeaf(fileID uint32) {
+	if d == nil || fileID == 0 {
+		return
+	}
+	if d.evacuatedOuterLeafFileIDs == nil {
+		d.evacuatedOuterLeafFileIDs = make(map[uint32]struct{}, 4)
+	}
+	d.evacuatedOuterLeafFileIDs[fileID] = struct{}{}
 }
 
 func (d *valueLogRefDelta) add(fileID uint32, delta int64) {

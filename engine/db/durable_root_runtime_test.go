@@ -9,6 +9,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -60,6 +61,491 @@ func TestScanCandidateExternalReferencesSinglePassWhenNoExtraCollectionRoots(t *
 	}
 	if got := scanned.counts.get(ptr.FileID); got != 1 {
 		t.Fatalf("scanned count for file %d = %d want 1", ptr.FileID, got)
+	}
+}
+
+func TestLeafGenerationPackPublishSkipsFallbackCandidateScanAndAllowsGC(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Populate generation 1, rotate to seal it, and overwrite half of its keys
+	// so generation 1 is a sealed candidate with dead bytes.
+	writeLeafGenerationKeys(t, db, "gen1", 512, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+	writeLeafGenerationKeyRange(t, db, "gen1", 0, 256, 'z')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected at least one sealed candidate generation, got plan=%+v", plan)
+	}
+	targetGen := plan.Candidates[0]
+	targetGenID := targetGen.GenerationID
+	targetFileIDs := make(map[uint32]struct{}, len(targetGen.FileIDs))
+	for _, rawID := range targetGen.FileIDs {
+		if rawID != 0 {
+			targetFileIDs[page.ValueLogFileID(rawID)] = struct{}{}
+		}
+	}
+	if len(targetFileIDs) == 0 {
+		t.Fatalf("target generation %d has no file IDs: %+v", targetGenID, targetGen)
+	}
+
+	var scanCalls atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scanCalls.Add(1)
+	})
+	defer restore()
+
+	packStats, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{targetGenID},
+		Force:         true,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if packStats.LeafPagesCopied == 0 {
+		t.Fatalf("expected LeafPagesCopied > 0, got %+v", packStats)
+	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Fatalf("LeafGenerationPack triggered %d fallback maintenanceReachabilityScan(s) under valueLogPublicationMu; want 0", got)
+	}
+	// Immediately after packing (before Checkpoint advances slots), verify the
+	// newly selected durable slot dropped the evacuated source file IDs.
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	if selectedSlot == nil {
+		t.Fatal("expected non-nil durable root slot resources after pack")
+	}
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) {
+			fid := uint32(desc.Generation)
+			if _, stillPinned := targetFileIDs[fid]; stillPinned {
+				_ = diag.CloseWithError()
+				t.Fatalf("newly selected durable slot still pins evacuated target file %d (kind=%v)", fid, desc.Kind)
+			}
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+
+	// Ensure subsequent Checkpoint + LeafGenerationGC actually retires or deletes targetGenID.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(post-pack): %v", err)
+	}
+	if _, err := db.LeafGenerationGC(t.Context(), LeafGenerationGCOptions{}); err != nil {
+		t.Fatalf("LeafGenerationGC: %v", err)
+	}
+	postPlan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("post-GC LeafGenerationPlan: %v", err)
+	}
+	for _, g := range postPlan.Generations {
+		if g.GenerationID == targetGenID && g.State != leafGenerationStateRetiring && g.State != leafGenerationStateDeleted {
+			t.Fatalf("target generation %d still in state=%q after Checkpoint+LeafGenerationGC", targetGenID, g.State)
+		}
+	}
+}
+
+type rotatingNoCreatedInventoryLeafLog struct {
+	*rewriteWriter
+	db                     *DB
+	rotateAfterFirstAppend bool
+	appends                int
+	appendedFileIDs        []uint32
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) CreatedSegments() ([]LeafPageLogSegment, error) {
+	// Simulate CommandWAL-style leaf appender that clears created-segment
+	// records once registered, leaving only CurrentSegments().
+	return nil, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	// Also override the snapshot provider interface that production
+	// prepareRewriteOuterLeafDependencyReuse queries, so the test proves the
+	// rotated late-appended segment is captured solely via recordingLeafPageLog.
+	return nil, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	ptr, err := l.rewriteWriter.AppendLeafPage(leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	l.appendedFileIDs = append(l.appendedFileIDs, ptr.ValueLogFileID())
+	l.appends++
+	if l.rotateAfterFirstAppend && l.appends == 1 {
+		if rErr := l.rewriteWriter.rotateLeaf(); rErr != nil {
+			return page.LeafLogPtr{}, rErr
+		}
+		if l.db != nil {
+			if segs, sErr := l.rewriteWriter.CurrentLeafPageLogSegmentsSnapshot(); sErr == nil {
+				for _, seg := range segs {
+					l.db.queueLeafGenerationWritableFileID(seg.FileID)
+				}
+			}
+			if l.db.valueLogManager != nil {
+				if rErr := l.db.valueLogManager.Refresh(); rErr != nil {
+					return page.LeafLogPtr{}, rErr
+				}
+			}
+		}
+	}
+	return ptr, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPages(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	ptrs := make([]page.LeafLogPtr, len(leafPages))
+	for i, lp := range leafPages {
+		ptr, err := l.AppendLeafPage(lp)
+		if err != nil {
+			return nil, err
+		}
+		ptrs[i] = ptr
+	}
+	return ptrs, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPageNoDict(leafPage []byte) (page.LeafLogPtr, error) {
+	return l.AppendLeafPage(leafPage)
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPagesNoDict(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	return l.AppendLeafPages(leafPages)
+}
+
+func TestLeafGenerationPackPublishCapturesRotatedLateAppendLeafSegments(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Create enough collection roots with long descriptor keys so SYSTEM spans
+	// multiple outer leaves and descriptor publication writes >= 2 outer leaves.
+	padName := bytes.Repeat([]byte("n"), 220)
+	sysOps := make([]SystemKVOp, 0, 24)
+	for c := 0; c < 24; c++ {
+		colRoot, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(32, nil)...).NewIterator(nil, nil))
+		if err != nil {
+			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
+		}
+		sysOps = append(sysOps, SystemKVOp{
+			Key:   []byte(fmt.Sprintf("%scol_%02d_%s", collectionRootDescriptorPrefix, c, padName)),
+			Value: encodeMaintenanceRootID(colRoot),
+		})
+	}
+	if err := db.ApplySystemOps(sysOps, true); err != nil {
+		t.Fatalf("register collection roots: %v", err)
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "after-seal", 64, 'x')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	// Rotate to a brand-new registered segment that is NOT in the predecessor
+	// durable slot closure before swapping in the rotating wrapper, so append 1
+	// lands on this fresh segment and then immediately rotates away from it.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("pre-pack rotateLeaf: %v", err)
+	}
+	if segs, err := leafLog.CurrentLeafPageLogSegmentsSnapshot(); err != nil {
+		t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: %v", err)
+	} else {
+		for _, seg := range segs {
+			db.queueLeafGenerationWritableFileID(seg.FileID)
+		}
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("pre-pack RefreshValueLogSet: %v", err)
+	}
+	prePackSlot := selectedDurableSlotPhysicalGenerations(t, db)
+
+	// Swap in a rotating leaf log that clears CreatedSegments() and
+	// CreatedLeafPageLogSegmentsSnapshot(), and rotates immediately after the
+	// first late SYSTEM descriptor append.
+	rotLog := &rotatingNoCreatedInventoryLeafLog{
+		rewriteWriter:          leafLog,
+		db:                     db,
+		rotateAfterFirstAppend: true,
+	}
+	db.SetLeafPageLog(rotLog)
+
+	var scanCalls atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scanCalls.Add(1)
+	})
+	defer restore()
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 fallback scans, got %d", got)
+	}
+	if len(rotLog.appendedFileIDs) < 2 {
+		t.Fatalf("expected >= 2 late-appended leaf writes to exercise rotation, got %v", rotLog.appendedFileIDs)
+	}
+	firstLateID := rotLog.appendedFileIDs[0]
+	if _, inPre := prePackSlot[firstLateID]; inPre {
+		t.Fatalf("expected first late-appended segment %d to be absent from predecessor closure", firstLateID)
+	}
+	if createdSnap, err := rotLog.CreatedLeafPageLogSegmentsSnapshot(); err != nil || len(createdSnap) != 0 {
+		t.Fatalf("expected empty CreatedLeafPageLogSegmentsSnapshot, got %v err=%v", createdSnap, err)
+	}
+	if createdSegs, err := rotLog.CreatedSegments(); err != nil || len(createdSegs) != 0 {
+		t.Fatalf("expected empty CreatedSegments, got %v err=%v", createdSegs, err)
+	}
+	for _, curID := range db.valueLogManager.CurrentWritableFileIDs() {
+		if curID == firstLateID {
+			t.Fatalf("expected rotated-away first late segment %d to be absent from CurrentWritableFileIDs()", firstLateID)
+		}
+	}
+	distinct := make(map[uint32]struct{})
+	for _, fid := range rotLog.appendedFileIDs {
+		distinct[fid] = struct{}{}
+	}
+	if len(distinct) < 2 {
+		t.Fatalf("expected late appends across >= 2 distinct rotated segments, got %v", rotLog.appendedFileIDs)
+	}
+
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	present := make(map[uint32]struct{})
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) {
+			present[uint32(desc.Generation)] = struct{}{}
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+	for fid := range distinct {
+		if _, ok := present[fid]; !ok {
+			t.Fatalf("late-appended rotated leaf segment %d missing from durable slot closure (present=%v)", fid, present)
+		}
+	}
+}
+
+func TestLeafGenerationPackPublishDropsValueLogBackedDescriptorSegment(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	colRoot, err := db.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(64, nil)...).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator: %v", err)
+	}
+	descVal := encodeMaintenanceRootID(colRoot)
+	ptr := appendPointersInNewSegment(t, db.dir, 0, 1, 512_000, 1, func(int) []byte { return descVal })[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	if err := db.ApplySystemOps([]SystemKVOp{{
+		Key:       []byte(collectionRootDescriptorPrefix + "vlog_backed_col"),
+		ValuePtr:  ptr,
+		IsPointer: true,
+	}}, true); err != nil {
+		t.Fatalf("ApplySystemOps(vlog descriptor): %v", err)
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "post-seal", 64, 'k')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+
+	// The value-log-backed descriptor was rewritten inline, so its old value-log
+	// segment must no longer be pinned by the newly selected durable slot.
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) && uint32(desc.Generation) == ptr.FileID {
+			_ = diag.CloseWithError()
+			t.Fatalf("newly selected durable slot still pins replaced descriptor value-log segment %d", ptr.FileID)
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+}
+
+func TestLeafGenerationPackPreservesOrdinaryRawCensusForNextWrite(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Populate gen1 with enough keys to span multiple outer leaves, rotate to
+	// seal gen1, and overwrite a subset in gen2 so gen1 has both live and dead
+	// leaves and is pack-eligible.
+	writeLeafGenerationKeys(t, db, "census/a/", 512, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "census/a/", 128, 'b')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Confirm the ordinary raw-leaf census is active before packing.
+	db.valueLogRefTracker.mu.RLock()
+	preRawValid := db.valueLogRefTracker.valid && db.valueLogRefTracker.rawValid
+	db.valueLogRefTracker.mu.RUnlock()
+	if !preRawValid {
+		t.Fatal("expected active ordinary raw-leaf census before LeafGenerationPack")
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	scans := 0
+	restoreHook := db.SetScanCandidateExternalReferencesHookForTesting(func() { scans++ })
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if scans != 0 {
+		t.Fatalf("expected 0 fallback candidate scans during LeafGenerationPack, got %d", scans)
+	}
+
+	db.valueLogRefTracker.mu.RLock()
+	postRawValid := db.valueLogRefTracker.valid && db.valueLogRefTracker.rawValid
+	db.valueLogRefTracker.mu.RUnlock()
+	if !postRawValid {
+		t.Fatal("expected ordinary raw-leaf census to remain valid after LeafGenerationPack")
+	}
+
+	// Next ordinary destructive overwrite must project via the preserved census
+	// with zero fallback candidate reachability scans.
+	b := db.NewBatch()
+	if err := b.Set([]byte("census/a/0000"), bytes.Repeat([]byte{'z'}, 128)); err != nil {
+		_ = b.Close()
+		t.Fatalf("Batch.Set: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Batch.WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if scans != 0 {
+		t.Fatalf("expected 0 fallback candidate scans on next ordinary overwrite after pack, got %d", scans)
+	}
+
+	// Verify that when optional census preservation hits metadata capacity, the
+	// required resource closure still admits and the pack succeeds (falling back
+	// to omitting only the optional census).
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "census/a/", 64, 'c')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	plan2, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan(2): %v", err)
+	}
+	if len(plan2.CandidateGenerationIDs) > 0 {
+		// Install a custom budget on the metadata owner that permits the required
+		// closure capture while refusing optional census cloning, proving
+		// preserveOrdinaryRawCensusAcrossPack swallows capacity refusal cleanly
+		// and never blocks a viable pack.
+		owner := db.StableResourceIdentityPinRegistry().MetadataOwner()
+		budget := &ordinaryCensusCapacityBudget{limit: ^uint64(0), refusal: retainedalloc.ErrCapacity}
+		enrollment, err := owner.Enroll(budget)
+		if err != nil {
+			t.Fatalf("Enroll: %v", err)
+		}
+		defer enrollment.Close()
+
+		snap := db.AcquireSnapshot()
+		next := page.MetaPageBody{
+			CommitSeq:        snap.state.CommitSeq + 1,
+			UserRootPageID:   snap.state.RootPageID,
+			SystemRootPageID: snap.state.SystemRootPageID,
+		}
+		delta := newValueLogRefDelta()
+		delta.outerLeafDependencyReuse = true
+		delta.rawExact = true
+		delta.rawIndexID = snap.idx.id
+		delta.rawInput = snap.state.RootPageID
+		delta.rawOutput = snap.state.RootPageID
+		budget.configure(owner.Bytes(), retainedalloc.ErrCapacity)
+		var cand candidateValueLogRefCountsV1
+		cErr := db.preserveOrdinaryRawCensusAcrossPack(snap.idx, next, delta, &cand)
+		budget.configure(^uint64(0), retainedalloc.ErrCapacity)
+		cand.counts.close()
+		cand.rawCounts.close()
+		releaseValueLogRefDelta(delta)
+		_ = snap.Close()
+		if cErr != nil {
+			t.Fatalf("preserveOrdinaryRawCensusAcrossPack must swallow capacity errors, got %v", cErr)
+		}
+		if cand.rawEligible {
+			t.Fatal("expected cand.rawEligible=false when metadata budget refused optional census clone")
+		}
 	}
 }
 

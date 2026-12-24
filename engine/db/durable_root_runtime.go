@@ -1306,10 +1306,12 @@ func (db *DB) planOuterLeafBaseDependencyReuseV1(base, additional *rootpublicati
 		// fail-closed contract by projecting the candidate instead.
 		return nil, false, nil
 	}
+	currentSet := make(map[uint32]struct{}, len(current))
 	for _, segment := range current {
 		if segment.FileID == 0 {
 			continue
 		}
+		currentSet[segment.FileID] = struct{}{}
 		if _, ok := known[segment.FileID]; !ok {
 			if predecessorDependencyEmpty && delta.allowEmptyDependencyReuse {
 				// The empty predecessor has no value-log or raw-leaf
@@ -1361,6 +1363,12 @@ func (db *DB) planOuterLeafBaseDependencyReuseV1(base, additional *rootpublicati
 		}
 	}
 	for fileID := range additionalReferences {
+		delete(references, fileID)
+	}
+	for fileID := range delta.evacuatedOuterLeafFileIDs {
+		if _, inCurrent := currentSet[fileID]; inCurrent {
+			continue
+		}
 		delete(references, fileID)
 	}
 	if db.valueLogManager != nil && len(references) > 0 {
@@ -1833,6 +1841,11 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 		timing.FinalizeCandidateResourceWork.FreezeOperations++
 	}
 	abandon = false
+	if reuseOuterLeafBase && scanned != nil && !scanned.rawEligible && additional != nil && idx != nil {
+		if censusErr := db.preserveOrdinaryRawCensusAcrossPack(idx, next, delta, scanned); censusErr != nil {
+			return nil, errors.Join(censusErr, db.releaseCapturedRootResources(resources))
+		}
+	}
 	return resources, nil
 }
 

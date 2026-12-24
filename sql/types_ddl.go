@@ -1279,14 +1279,16 @@ func validateRowValueForEnumContext(ctx context.Context, ut *persistedUserType, 
 	return typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, rv.String)
 }
 
-func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) error {
-	if mgr == nil || table == "" || len(ops) == 0 {
-		return nil
+func hasCheckableEnumUpdateOp(ops []compiledUpdateOp) bool {
+	for i := range ops {
+		if ops[i].Kind != updateOpInc && ops[i].DefaultCol == nil {
+			return true
+		}
 	}
-	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
-	if err != nil || len(enumCols) == 0 {
-		return err
-	}
+	return false
+}
+
+func validateUpdateOpsWithEnumCols(ctx context.Context, enumCols map[string]*persistedUserType, ops []compiledUpdateOp) error {
 	for i := range ops {
 		if ops[i].Kind == updateOpInc || ops[i].DefaultCol != nil {
 			continue
@@ -1297,6 +1299,49 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 				return err
 			}
 			ops[i].Val = coerced
+		}
+	}
+	return nil
+}
+
+func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) error {
+	if mgr == nil || table == "" || len(ops) == 0 || !hasCheckableEnumUpdateOp(ops) {
+		return nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+	if err != nil || len(enumCols) == 0 {
+		return err
+	}
+	return validateUpdateOpsWithEnumCols(ctx, enumCols, ops)
+}
+
+// validatePerRowUpdateOpsEnumColumns loads table enum/domain column metadata
+// once for a multi-row UPDATE statement and validates every row's compiled ops
+// identically to validateUpdateOpsEnumColumns.
+func validatePerRowUpdateOpsEnumColumns(ctx context.Context, mgr *collections.CollectionManager, table string, perRowOps [][]compiledUpdateOp) error {
+	if mgr == nil || table == "" || len(perRowOps) == 0 {
+		return nil
+	}
+	hasCheckable := false
+	for _, ops := range perRowOps {
+		if hasCheckableEnumUpdateOp(ops) {
+			hasCheckable = true
+			break
+		}
+	}
+	if !hasCheckable {
+		return nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+	if err != nil || len(enumCols) == 0 {
+		return err
+	}
+	for _, ops := range perRowOps {
+		if len(ops) == 0 {
+			continue
+		}
+		if err := validateUpdateOpsWithEnumCols(ctx, enumCols, ops); err != nil {
+			return err
 		}
 	}
 	return nil

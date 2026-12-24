@@ -196,6 +196,57 @@ type parser struct {
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
 	qualStar   *IdentExpr
+	// Fixed-size independent chunk slabs for leaf AST nodes (64 -> 256 -> 512).
+	// Chunks are never grown with append so returned node pointers remain
+	// permanently valid and ParseCache ASTs never retain dead backing arrays.
+	litChunk   []LiteralExpr
+	unaryChunk []UnaryExpr
+	paramChunk []ParamExpr
+}
+
+func nextParserSlabChunkSize(curCap int) int {
+	switch {
+	case curCap < 64:
+		return 64
+	case curCap < 256:
+		return 256
+	default:
+		return 512
+	}
+}
+
+func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
+	if len(p.litChunk) == cap(p.litChunk) {
+		p.litChunk = make([]LiteralExpr, 0, nextParserSlabChunkSize(cap(p.litChunk)))
+	}
+	idx := len(p.litChunk)
+	p.litChunk = p.litChunk[:idx+1]
+	e := &p.litChunk[idx]
+	e.Val = v
+	return e
+}
+
+func (p *parser) allocUnary(op query.UnaryOp, child Expr) *UnaryExpr {
+	if len(p.unaryChunk) == cap(p.unaryChunk) {
+		p.unaryChunk = make([]UnaryExpr, 0, nextParserSlabChunkSize(cap(p.unaryChunk)))
+	}
+	idx := len(p.unaryChunk)
+	p.unaryChunk = p.unaryChunk[:idx+1]
+	e := &p.unaryChunk[idx]
+	e.Op = op
+	e.Child = child
+	return e
+}
+
+func (p *parser) allocParam(index int) *ParamExpr {
+	if len(p.paramChunk) == cap(p.paramChunk) {
+		p.paramChunk = make([]ParamExpr, 0, nextParserSlabChunkSize(cap(p.paramChunk)))
+	}
+	idx := len(p.paramChunk)
+	p.paramChunk = p.paramChunk[:idx+1]
+	e := &p.paramChunk[idx]
+	e.Index = index
+	return e
 }
 
 func (p *parser) advance() {
@@ -2398,7 +2449,7 @@ func (p *parser) parseNot() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &UnaryExpr{Op: query.OpNot, Child: child}, nil
+		return p.allocUnary(query.OpNot, child), nil
 	}
 	return p.parseComparison()
 }
@@ -2483,23 +2534,23 @@ func (p *parser) parseComparison() (Expr, error) {
 				op = query.OpIsDistinctFrom
 			}
 			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
-			return &BinaryExpr{Op: op, Left: coerced, Right: &LiteralExpr{Val: query.BoolValue(want)}}, nil
+			return &BinaryExpr{Op: op, Left: coerced, Right: p.allocLiteral(query.BoolValue(want))}, nil
 		}
 		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Raw, "UNKNOWN") {
 			p.advance()
 			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
 			if negated {
-				return &UnaryExpr{Op: query.OpIsNotNull, Child: coerced}, nil
+				return p.allocUnary(query.OpIsNotNull, coerced), nil
 			}
-			return &UnaryExpr{Op: query.OpIsNull, Child: coerced}, nil
+			return p.allocUnary(query.OpIsNull, coerced), nil
 		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
 		}
 		if negated {
-			return &UnaryExpr{Op: query.OpIsNotNull, Child: left}, nil
+			return p.allocUnary(query.OpIsNotNull, left), nil
 		}
-		return &UnaryExpr{Op: query.OpIsNull, Child: left}, nil
+		return p.allocUnary(query.OpIsNull, left), nil
 
 	case TokNot:
 		if p.peekToken().Kind == TokNull {
@@ -2717,13 +2768,13 @@ func (p *parser) parseUnary() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &UnaryExpr{Op: query.OpBitNot, Child: child}, nil
+		return p.allocUnary(query.OpBitNot, child), nil
 	}
 	if p.cur.Kind == TokMinus {
 		p.advance()
 		if p.cur.Kind == TokInt && p.cur.Raw == "9223372036854775808" {
 			p.advance()
-			expr, err := p.parsePostfixCastTail(&LiteralExpr{Val: query.Int64Value(math.MinInt64)})
+			expr, err := p.parsePostfixCastTail(p.allocLiteral(query.Int64Value(math.MinInt64)))
 			if err != nil {
 				return nil, err
 			}
@@ -2733,19 +2784,18 @@ func (p *parser) parseUnary() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Fold negative numeric literals directly.
+		// Fold negative numeric literals directly in place on the freshly
+		// allocated LiteralExpr to avoid consuming a second slab slot.
 		if lit, ok := child.(*LiteralExpr); ok {
-			if lit.Val.Kind == query.KindInt64 {
-				return &LiteralExpr{Val: query.Int64Value(-lit.Val.I64)}, nil
-			}
-			if lit.Val.Kind == query.KindUint64 {
-				return &LiteralExpr{Val: query.Float64Value(-float64(lit.Val.U64))}, nil
-			}
-			if lit.Val.Kind == query.KindFloat64 {
-				return &LiteralExpr{Val: query.Float64Value(-lit.Val.F64)}, nil
+			switch lit.Val.Kind {
+			case query.KindInt64, query.KindUint64, query.KindFloat64:
+				if folded, fErr := evalStaticUnaryValue(query.OpNeg, lit.Val); fErr == nil {
+					lit.Val = folded
+					return lit, nil
+				}
 			}
 		}
-		return &UnaryExpr{Op: query.OpNeg, Child: child}, nil
+		return p.allocUnary(query.OpNeg, child), nil
 	}
 	if p.cur.Kind == TokPlus {
 		p.advance()
@@ -2857,22 +2907,22 @@ func (p *parser) parsePrimary() (Expr, error) {
 	switch p.cur.Kind {
 	case TokNull:
 		p.advance()
-		return &LiteralExpr{Val: query.NullValue()}, nil
+		return p.allocLiteral(query.NullValue()), nil
 
 	case TokTrue:
 		p.advance()
-		return &LiteralExpr{Val: query.BoolValue(true)}, nil
+		return p.allocLiteral(query.BoolValue(true)), nil
 
 	case TokFalse:
 		p.advance()
-		return &LiteralExpr{Val: query.BoolValue(false)}, nil
+		return p.allocLiteral(query.BoolValue(false)), nil
 
 	case TokInt:
 		n, err := strconv.ParseInt(p.cur.Raw, 10, 64)
 		if err != nil {
 			if u, uerr := strconv.ParseUint(p.cur.Raw, 10, 64); uerr == nil {
 				p.advance()
-				return &LiteralExpr{Val: query.Uint64Value(u)}, nil
+				return p.allocLiteral(query.Uint64Value(u)), nil
 			}
 			// Fallback to float64 for huge integers.
 			f, ferr := strconv.ParseFloat(p.cur.Raw, 64)
@@ -2880,10 +2930,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 				return nil, fmt.Errorf("%w: invalid integer %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 			}
 			p.advance()
-			return &LiteralExpr{Val: query.Float64Value(f)}, nil
+			return p.allocLiteral(query.Float64Value(f)), nil
 		}
 		p.advance()
-		return &LiteralExpr{Val: query.Int64Value(n)}, nil
+		return p.allocLiteral(query.Int64Value(n)), nil
 
 	case TokFloat:
 		f, err := strconv.ParseFloat(p.cur.Raw, 64)
@@ -2891,7 +2941,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return nil, fmt.Errorf("%w: invalid float %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
 		p.advance()
-		return &LiteralExpr{Val: query.Float64Value(f)}, nil
+		return p.allocLiteral(query.Float64Value(f)), nil
 
 	case TokString:
 		s, err := decodeSQLStringToken(p.cur)
@@ -2899,7 +2949,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return nil, err
 		}
 		p.advance()
-		return &LiteralExpr{Val: query.StringValue(s)}, nil
+		return p.allocLiteral(query.StringValue(s)), nil
 
 	case TokParamQ:
 		if p.usedParamN {
@@ -2912,7 +2962,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			p.maxParamIdx = idx + 1
 		}
 		p.advance()
-		return &ParamExpr{Index: idx}, nil
+		return p.allocParam(idx), nil
 
 	case TokParamN:
 		if p.usedParamQ {
@@ -2927,7 +2977,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			p.maxParamIdx = idx + 1
 		}
 		p.advance()
-		return &ParamExpr{Index: idx}, nil
+		return p.allocParam(idx), nil
 
 	case TokExists:
 		if p.peekToken().Kind == TokLParen {
@@ -3146,7 +3196,7 @@ func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 		return &FuncExpr{
 			Name: "EXTRACT",
 			Args: []Expr{
-				&LiteralExpr{Val: query.StringValue(strings.ToLower(field))},
+				p.allocLiteral(query.StringValue(strings.ToLower(field))),
 				arg,
 			},
 		}, nil
@@ -3229,7 +3279,7 @@ func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 				} else if namedSlots[i] != nil {
 					merged[i] = namedSlots[i]
 				} else {
-					merged[i] = &LiteralExpr{Val: query.Int64Value(0)}
+					merged[i] = p.allocLiteral(query.Int64Value(0))
 				}
 			}
 			fn.Args = merged
@@ -3578,7 +3628,7 @@ func (p *parser) tryParseTypedStringLiteral() (Expr, bool, error) {
 	}
 	p.advance()
 	return &CastExpr{
-		Expr:       &LiteralExpr{Val: query.StringValue(s)},
+		Expr:       p.allocLiteral(query.StringValue(s)),
 		TargetType: typeName,
 	}, true, nil
 }

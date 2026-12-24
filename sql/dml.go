@@ -315,7 +315,11 @@ func execUpdateCore(
 			joinRes = pf.joinRes
 			allOps = pf.perRowOps
 		} else {
-			joinRes, err = evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
+			joinCtx := ctx
+			if !dmlStatementNeedsDoc(meta, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+				joinCtx = withMultiDMLOmitDoc(ctx)
+			}
+			joinRes, err = evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -324,10 +328,8 @@ func execUpdateCore(
 				return 0, stats, err
 			}
 		}
-		for _, rowOps := range allOps {
-			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
-				return 0, stats, err
-			}
+		if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, allOps); err != nil {
+			return 0, stats, err
 		}
 		if len(joinRes.matchedIDs) == 0 {
 			return 0, stats, nil
@@ -485,7 +487,11 @@ func execDeleteCore(
 	// Multi-table DELETE ... USING execution.
 	if stmt.Using != nil {
 		budget := newMemBudget(qOpts)
-		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
+		joinCtx := ctx
+		if !dmlStatementNeedsDoc(col.MetaView(), nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+			joinCtx = withMultiDMLOmitDoc(ctx)
+		}
+		joinRes, err := evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
 		if err != nil {
 			return 0, err
 		}
@@ -2491,27 +2497,100 @@ func filterTemplateV1IncOpsForRawDoc(
 	rawDoc []byte,
 	ops []compiledUpdateOp,
 ) ([]compiledUpdateOp, error) {
-	incPaths := make([]string, 0, len(ops))
-	incOpIdx := make([]int, 0, len(ops))
+	return filterTemplateV1IncOpsForRawDocWithProj(col, rawDoc, ops, nil, nil)
+}
+
+// filterTemplateV1IncOpsForRawDocWithProj filters increment update ops against a
+// raw template-v1 document using a caller-provided RowFieldProjector when
+// non-nil and compatible with all increment target paths, avoiding per-row
+// projector construction. Falls back to a per-call projector when proj is nil
+// or does not cover every increment path in ops.
+func filterTemplateV1IncOpsForRawDocWithProj(
+	col *collections.Collection,
+	raw []byte,
+	ops []compiledUpdateOp,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+) ([]compiledUpdateOp, error) {
+	var incOpIdxBuf [8]int
+	incOpIdx := incOpIdxBuf[:0]
 	for i, op := range ops {
 		if op.Kind == updateOpInc {
-			incPaths = append(incPaths, op.Path)
 			incOpIdx = append(incOpIdx, i)
 		}
 	}
-	if len(incPaths) == 0 {
+	if len(incOpIdx) == 0 {
 		return ops, nil
 	}
-	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
-	if err != nil {
+
+	var incProjSlotBuf [8]int
+	var incProjSlot []int
+	if len(incOpIdx) <= len(incProjSlotBuf) {
+		incProjSlot = incProjSlotBuf[:len(incOpIdx)]
+	} else {
+		incProjSlot = make([]int, len(incOpIdx))
+	}
+
+	useSharedProj := false
+	if proj != nil && len(projPaths) > 0 {
+		useSharedProj = true
+		for k, oi := range incOpIdx {
+			path := ops[oi].Path
+			slot := -1
+			if k < len(projPaths) && projPaths[k] == path {
+				slot = k
+			} else {
+				for pi, pp := range projPaths {
+					if pp == path {
+						slot = pi
+						break
+					}
+				}
+			}
+			if slot < 0 {
+				useSharedProj = false
+				break
+			}
+			incProjSlot[k] = slot
+		}
+	}
+
+	activeProj := proj
+	numExtract := len(projPaths)
+	if !useSharedProj {
+		var incPathsBuf [8]string
+		incPaths := incPathsBuf[:0]
+		for k, oi := range incOpIdx {
+			incPaths = append(incPaths, ops[oi].Path)
+			incProjSlot[k] = k
+		}
+		localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+		defer localProj.Close()
+		activeProj = localProj
+		numExtract = len(incPaths)
+	}
+
+	var valsBuf [8]collections.ProjectedScalar
+	var vals []collections.ProjectedScalar
+	if numExtract <= len(valsBuf) {
+		vals = valsBuf[:numExtract]
+	} else {
+		vals = make([]collections.ProjectedScalar, numExtract)
+	}
+	if _, err := activeProj.Extract(raw, vals); err != nil {
 		return nil, err
 	}
-	defer proj.Close()
-	vals := make([]collections.ProjectedScalar, len(incPaths))
-	if _, err := proj.Extract(rawDoc, vals); err != nil {
-		return nil, err
+
+	var skipBuf [8]bool
+	var skip []bool
+	if len(ops) <= len(skipBuf) {
+		skip = skipBuf[:len(ops)]
+	} else {
+		skip = make([]bool, len(ops))
 	}
-	skip := make([]bool, len(ops))
 	skipCount := 0
 	var rewritten []compiledUpdateOp
 	ensureRewritten := func() {
@@ -2520,7 +2599,7 @@ func filterTemplateV1IncOpsForRawDoc(
 		}
 	}
 	for k, oi := range incOpIdx {
-		v := vals[k]
+		v := vals[incProjSlot[k]]
 		op := ops[oi]
 		switch v.Kind {
 		case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
@@ -4199,6 +4278,149 @@ func dmlTargetAlias(table, alias string) string {
 	return dmlImplicitAlias(table)
 }
 
+// dmlStatementNeedsDoc reports whether a DML statement may require the
+// materialized synthetic _doc JSON column on loaded target rows.
+// It is strictly conservative: it returns false ONLY when every expression in
+// assignments, where, and returning is proven to reference only non-_doc
+// declared columns, literals, parameters, and safe scalar operators/functions.
+func dmlStatementNeedsDoc(
+	meta collections.CollectionMeta,
+	assignments []Assignment,
+	where Expr,
+	returning []SelectItem,
+	hasTriggers bool,
+) bool {
+	if hasTriggers {
+		return true
+	}
+	schema := meta.Options.RowSchema
+	if schema == nil {
+		return true
+	}
+	if len(schema.CheckConstraints) > 0 || rowSchemaHasGeneratedCols(schema) {
+		return true
+	}
+	for _, c := range schema.Columns {
+		if strings.EqualFold(c.Name, "_doc") {
+			return true
+		}
+	}
+	for _, a := range assignments {
+		if strings.EqualFold(a.Column, "_doc") || strings.HasPrefix(strings.ToLower(a.Column), "_doc.") {
+			return true
+		}
+		if dmlExprReferencesDoc(a.Value) {
+			return true
+		}
+	}
+	if where != nil && dmlExprReferencesDoc(where) {
+		return true
+	}
+	for _, item := range returning {
+		if item.Star {
+			return true
+		}
+		if item.Expr != nil && dmlExprReferencesDoc(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// dmlExprReferencesDoc conservatively reports whether expr might reference the
+// synthetic _doc column or a whole-row / JSON-document / opaque expression.
+func dmlExprReferencesDoc(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr:
+		return false
+	case *IdentExpr:
+		if len(n.Parts) == 0 {
+			return true
+		}
+		for _, part := range n.Parts {
+			if strings.EqualFold(part, "_doc") || part == "*" {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return dmlExprReferencesDoc(n.Left) || dmlExprReferencesDoc(n.Right)
+	case *UnaryExpr:
+		return dmlExprReferencesDoc(n.Child)
+	case *CastExpr:
+		return dmlExprReferencesDoc(n.Expr)
+	case *BetweenExpr:
+		return dmlExprReferencesDoc(n.Child) || dmlExprReferencesDoc(n.Low) || dmlExprReferencesDoc(n.High)
+	case *LikeExpr:
+		return dmlExprReferencesDoc(n.Child) || dmlExprReferencesDoc(n.Pattern)
+	case *InExpr:
+		if dmlExprReferencesDoc(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if dmlExprReferencesDoc(item) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if dmlExprReferencesDoc(n.Operand) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if dmlExprReferencesDoc(w.Cond) || dmlExprReferencesDoc(w.Result) {
+				return true
+			}
+		}
+		return dmlExprReferencesDoc(n.Else)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if dmlExprReferencesDoc(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return dmlExprReferencesDoc(n.Target) || dmlExprReferencesDoc(n.Index)
+	case *JSONPathExpr:
+		return dmlExprReferencesDoc(n.Target)
+	case *FuncExpr:
+		if n.Star {
+			return true
+		}
+		upper := strings.ToUpper(n.Name)
+		bare := strings.TrimPrefix(upper, "PG_CATALOG.")
+		bare = strings.TrimPrefix(bare, "PUBLIC.")
+		if bare == "ROW_TO_JSON" || bare == "TO_JSON" || bare == "TO_JSONB" || bare == "ROW" ||
+			strings.HasPrefix(bare, "JSONB_") || strings.HasPrefix(bare, "JSON_") {
+			return true
+		}
+		for _, arg := range n.Args {
+			if dmlExprReferencesDoc(arg) {
+				return true
+			}
+		}
+		for _, o := range n.OrderBy {
+			if dmlExprReferencesDoc(o.Expr) {
+				return true
+			}
+		}
+		for _, o := range n.WithinGroup {
+			if dmlExprReferencesDoc(o.Expr) {
+				return true
+			}
+		}
+		return false
+	default:
+		// Conservatively treat subqueries, window expressions, and any unknown/
+		// opaque AST nodes as potentially needing _doc.
+		return true
+	}
+}
+
 type multiDMLJoinResult struct {
 	ec             *extendedExecCtx
 	curScope       *outerScope
@@ -4505,20 +4727,48 @@ func evalMultiDMLJoin(
 	}
 
 	matchedIDs := make([][]byte, 0, len(targetTbl.rows))
-	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
-		targetByID := make(map[string]int, len(targetTbl.rows))
+	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 && len(pkPlan.candIDs) > 0 {
+		numUnique := len(pkPlan.candIDs)
+		uniqueToTargetRow := make([]int, numUnique)
+		for i := range uniqueToTargetRow {
+			uniqueToTargetRow[i] = -1
+		}
+		// Match loaded target rows back to their unique candidate index.
+		// Fast path: loadCollectionRowsByIDs (and rcLock's origCandSet subset
+		// filter) preserves the relative order of pkPlan.candIDs, so we match
+		// in a single linear scan without allocating a map or strings.
+		// Fallback: if a custom pointLoader returns rows out of order, build a
+		// lookup map from pkPlan.candIDs.
+		candCursor := 0
+		var targetIDToUnique map[string]int
 		for ti, tRow := range targetTbl.rows {
 			v := tRow[targetIDSlot]
-			var k string
+			var tID []byte
 			switch v.Kind {
-			case query.KindBytes:
-				k = string(v.Bytes)
+			case query.KindBytes, query.KindString:
+				tID = v.Bytes
 			default:
-				k = v.AsString()
+				tID = []byte(v.AsString())
 			}
-			targetByID[k] = ti
+			if targetIDToUnique == nil {
+				for candCursor < numUnique && !bytes.Equal(pkPlan.candIDs[candCursor], tID) {
+					candCursor++
+				}
+				if candCursor < numUnique {
+					uniqueToTargetRow[candCursor] = ti
+					candCursor++
+					continue
+				}
+				targetIDToUnique = make(map[string]int, numUnique)
+				for u, cid := range pkPlan.candIDs {
+					targetIDToUnique[string(cid)] = u
+				}
+			}
+			if u, ok := targetIDToUnique[string(tID)]; ok {
+				uniqueToTargetRow[u] = ti
+			}
 		}
-		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
+		seenUnique := make([]bool, numUnique)
 		rowWidth := nTarget + nFrom
 		joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
 		var joinedSlab []query.Value
@@ -4536,16 +4786,12 @@ func evalMultiDMLJoin(
 					return nil, err
 				}
 			}
-			idBytes := pkPlan.idByFromRow[fi]
-			if len(idBytes) == 0 {
+			uIdx := pkPlan.fromRowToUniqueIdx[fi]
+			if uIdx < 0 || seenUnique[uIdx] {
 				continue
 			}
-			idKey := string(idBytes)
-			if _, dup := seenIDs[idKey]; dup {
-				continue
-			}
-			ti, found := targetByID[idKey]
-			if !found {
+			ti := uniqueToTargetRow[uIdx]
+			if ti < 0 {
 				continue
 			}
 			if whereCE != nil {
@@ -4559,7 +4805,8 @@ func evalMultiDMLJoin(
 					continue
 				}
 			}
-			seenIDs[idKey] = struct{}{}
+			seenUnique[uIdx] = true
+			idBytes := pkPlan.candIDs[uIdx]
 			var rowCopy []query.Value
 			if joinedSlab != nil && joinedSlabPos+rowWidth <= len(joinedSlab) {
 				rowCopy = joinedSlab[joinedSlabPos : joinedSlabPos+rowWidth : joinedSlabPos+rowWidth]

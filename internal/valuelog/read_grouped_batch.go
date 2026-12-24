@@ -97,8 +97,12 @@ func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyC
 	if recordSizeExceedsMax(valueLen) {
 		return true, ErrRecordTooLarge
 	}
+	expectedLen := uint32(headerWithoutCRC) + valueLen
+	if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+		return true, ErrCorrupt
+	}
 	end := start + HeaderSize + int64(valueLen)
-	if !fullRangeReadable {
+	if !fullRangeReadable || end > int64(len(data)) {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
 			header = data[start : start+HeaderSize]

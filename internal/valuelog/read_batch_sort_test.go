@@ -2,6 +2,7 @@ package valuelog
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -273,4 +274,76 @@ func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *t
 			t.Fatalf("got err=%v, want errHigh (caller index 0)", err)
 		}
 	})
+}
+
+func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l255-000001.log")
+	fileID, err := EncodeFileID(255, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(BlockCodecZSTD, true)
+	ptrs0, err := w.AppendFrame(0, nil, []Record{
+		{RID: 1, Value: bytes.Repeat([]byte("a"), 256)},
+		{RID: 2, Value: bytes.Repeat([]byte("b"), 256)},
+	})
+	if err != nil {
+		t.Fatalf("AppendFrame 0: %v", err)
+	}
+	ptrs1, err := w.AppendFrame(0, nil, []Record{
+		{RID: 3, Value: bytes.Repeat([]byte("c"), 256)},
+		{RID: 4, Value: bytes.Repeat([]byte("d"), 256)},
+	})
+	if err != nil {
+		t.Fatalf("AppendFrame 1: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	// Corrupt frame 1's on-disk record header ValueLen to exceed len(raw) while
+	// staying below maxRecordSize, keeping the pointer's nonzero length hint valid.
+	start := int(ptrs1[0].Offset - valueLogRecordCRCPrefixBytes)
+	corruptLen := uint32(len(raw) + 4096)
+	binary.LittleEndian.PutUint32(raw[start+16:start+20], corruptLen)
+
+	osFile, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = osFile.Close() }()
+
+	f := &File{ID: fileID, Path: path, File: osFile}
+	f.mmapData.Store(raw)
+	f.fileSize.Store(int64(len(raw)))
+
+	set := &Set{Files: map[uint32]*File{fileID: f}}
+	// Test both direct contiguous grouped batch and reordered interleaved batch:
+	// neither may panic on slice bounds; both must return ErrCorrupt directly
+	// from the mmap path without falling back to ReadAt.
+	for _, tc := range []struct {
+		name string
+		ptrs []page.ValuePtr
+	}{
+		{name: "in_order_grouped", ptrs: []page.ValuePtr{ptrs1[0], ptrs1[1]}},
+		{name: "reordered_grouped", ptrs: []page.ValuePtr{ptrs1[0], ptrs0[0], ptrs1[1]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.mmapReadFallbackReadAt.Store(0)
+			if _, err := set.ReadUnsafeAppendBatchWithWindow(tc.ptrs, nil, nil); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt for header ValueLen exceeding mapping, got %v", err)
+			}
+			if got := f.mmapReadFallbackReadAt.Load(); got != 0 {
+				t.Fatalf("expected mmap path to return ErrCorrupt directly without ReadAt fallback, got fallbacks=%d", got)
+			}
+		})
+	}
 }

@@ -210,3 +210,72 @@ func TestCompactStorageAudit_CurrentSnapshotProtectedRootsUseAndSeedLedgers(t *t
 			ok, cachedSegs, cachedLeaf)
 	}
 }
+
+func TestCompactStorageAudit_SessionHitWithDistinctProtectedRootDoesNotPoisonSnapshotCache(t *testing.T) {
+	db, leafLog, _ := openLeafLogLaneGCTestDB(t, 32<<10)
+	t.Cleanup(func() { closeLeafLogLaneGCTestDB(t, db, leafLog) })
+
+	val := bytes.Repeat([]byte("p"), 96)
+	b1 := db.NewBatch()
+	for i := 0; i < 256; i++ {
+		if err := b1.Set(leafGenerationKey("sess", i), val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b1.Close()
+
+	oldState := db.state.Load()
+	if oldState == nil || oldState.RootPageID == 0 {
+		t.Fatal("expected published state before overwrite")
+	}
+
+	b2 := db.NewBatch()
+	for i := 0; i < 256; i++ {
+		if err := b2.Set(leafGenerationKey("sess", i), bytes.Repeat([]byte("q"), 96)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b2.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b2.Close()
+
+	curState := db.state.Load()
+	if curState == nil || curState.RootPageID == oldState.RootPageID {
+		t.Fatalf("expected root to advance: old=%d cur=%d", oldState.RootPageID, curState.RootPageID)
+	}
+
+	ctx := context.Background()
+	session := &compactStorageAuditSession{}
+	csOpts := CompactStorageOptions{
+		LeafGenerationProtectedRootIDs: []uint64{oldState.RootPageID},
+	}
+
+	// First audit populates the session with inflated totals including oldState.RootPageID.
+	in1, _, _, err := db.compactStorageSharedAudit(ctx, csOpts, session)
+	if err != nil {
+		t.Fatalf("first protected audit: %v", err)
+	}
+	in1.close()
+
+	// Clear the live-stats cache, then trigger a session hit on the same state.
+	// The session hit must hash oldState.RootPageID into the cache key and must
+	// NOT write protected totals under the unprotected snapshot-only key.
+	db.clearLeafGenerationReachabilityCaches()
+	in2, _, _, err := db.compactStorageSharedAudit(ctx, csOpts, session)
+	if err != nil {
+		t.Fatalf("session-hit protected audit: %v", err)
+	}
+	in2.close()
+
+	unprotectedKey, ok := leafGenerationLiveStatsKeyForState(curState)
+	if !ok {
+		t.Fatal("expected cacheable unprotected live-stats key")
+	}
+	if leaked, found := db.loadCachedLeafGenerationLiveStats(unprotectedKey); found {
+		t.Fatalf("session hit with distinct protected root poisoned unprotected live-stats cache: %+v", leaked)
+	}
+}

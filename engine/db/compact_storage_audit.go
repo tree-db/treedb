@@ -874,6 +874,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				session.raw = raw.compactStorageAuditCachedRaw
 			}
 			if db.indexOuterLeavesInValueLog && in.snap != nil && in.snap.state != nil && raw.leafGenerationLive.Generations != nil {
+				in.resolveExtraProtectedRoots()
 				if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(in.snap.state); cacheable {
 					if len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 {
 						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(in.extraProtectedRootIDs, in.extraProtectedSystemRootIDs)

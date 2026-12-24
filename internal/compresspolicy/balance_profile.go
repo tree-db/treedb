@@ -331,6 +331,8 @@ func ResolveBalanceObjective(intent Intent, role SectionRole) (BalanceProfile, B
 			prof = BalanceReadHeavyFullSection
 		case intent.Tier == TierGen0HotLeaf && !intent.Override.AllowOuterLeafZSTD:
 			prof = BalanceReadLatency
+		case intent.Tier == TierGen0ColumnL0:
+			prof = BalanceFastestPreferSpeed
 		case intent.Tier == TierGen1ColumnL1:
 			prof = BalanceBalancedPreferFast
 		case intent.Tier == TierColdCompact:

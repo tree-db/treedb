@@ -3268,6 +3268,9 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	}
 	handled, err := scanStrictJSONObjectRootFields(document, runtimes, values)
 	if !handled {
+		if !utf8.Valid(document) || hasJSONSurrogateEscape(document) {
+			return nil, false, nil
+		}
 		if !gjson.ValidBytes(document) {
 			return nil, true, errors.New("collections: index extraction requires JSON document: invalid JSON")
 		}
@@ -3286,7 +3289,7 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			}
 			return nil
 		}); err != nil {
-			if hasNested {
+			if hasNested || errors.Is(err, jsonparser.MalformedStringEscapeError) {
 				return nil, false, nil
 			}
 			return nil, true, fmt.Errorf("collections: index extraction requires JSON document: %w", err)
@@ -3295,6 +3298,9 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 		return nil, true, err
 	}
 	if hasNested {
+		if !utf8.Valid(document) || hasJSONSurrogateEscape(document) {
+			return nil, false, nil
+		}
 		if err := resolveNestedJSONIndexValues(runtimes, values); err != nil {
 			// Fall back to encoding/json if jsonparser.ObjectEach rejects
 			// nested escapes (e.g. unpaired UTF-16 surrogates in sibling keys)
@@ -3915,11 +3921,11 @@ func (a *indexEncodeArena) appendJSONParserIndexScalar(indexValueType IndexValue
 		if valueType != jsonparser.String {
 			return nil, fmt.Errorf("collections: indexed JSON value for type %q must be string, got %s", indexValueType, valueType)
 		}
-		if bytes.IndexByte(raw, '\\') == -1 {
+		if bytes.IndexByte(raw, '\\') == -1 && utf8.Valid(raw) {
 			dst = appendIndexStringComponent(dst, raw)
 			break
 		}
-		unescaped, err := jsonparser.Unescape(raw, a.scratch[:0])
+		unescaped, err := unescapeJSONStringExact(raw, a.scratch[:0])
 		if err != nil {
 			return nil, err
 		}
@@ -4536,6 +4542,23 @@ func sortableFloat64Bits(value float64) uint64 {
 	return bits ^ (1 << 63)
 }
 
+func extendedJSONNumberMapString(m map[string]any) (field string, val string, ok bool, err error) {
+	if len(m) != 1 {
+		return "", "", false, nil
+	}
+	for k, raw := range m {
+		if !isExtendedJSONNumberField(k) {
+			return "", "", false, nil
+		}
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", "", true, fmt.Errorf("collections: extended JSON numeric wrapper %s must contain a string", k)
+		}
+		return k, s, true, nil
+	}
+	return "", "", false, nil
+}
+
 func indexInt64Value(value any) (int64, error) {
 	switch v := value.(type) {
 	case int32:
@@ -4544,6 +4567,20 @@ func indexInt64Value(value any) (int64, error) {
 		return v, nil
 	case json.Number:
 		return parseJSONInt64IndexValue(v.String())
+	case map[string]any:
+		field, raw, ok, err := extendedJSONNumberMapString(v)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			switch field {
+			case "$numberInt", "$numberLong":
+				return parseJSONInt64IndexValue(raw)
+			default:
+				return 0, fmt.Errorf("collections: indexed extended JSON value for type %q must be $numberInt or $numberLong, got %s", IndexValueInt64, field)
+			}
+		}
+		return 0, fmt.Errorf("collections: indexed value for type %q must be int64-compatible, got %T", IndexValueInt64, value)
 	default:
 		return 0, fmt.Errorf("collections: indexed value for type %q must be int64-compatible, got %T", IndexValueInt64, value)
 	}
@@ -4570,6 +4607,20 @@ func indexDoubleValue(value any) (float64, error) {
 		return int64IndexValueAsExactFloat64(v)
 	case json.Number:
 		return parseJSONDoubleIndexValue(v.String())
+	case map[string]any:
+		field, raw, ok, err := extendedJSONNumberMapString(v)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			switch field {
+			case "$numberInt", "$numberLong", "$numberDouble":
+				return parseJSONDoubleIndexValue(raw)
+			default:
+				return 0, fmt.Errorf("collections: indexed extended JSON value for type %q must be numeric, got %s", IndexValueDouble, field)
+			}
+		}
+		return 0, fmt.Errorf("collections: indexed value for type %q must be double-compatible, got %T", IndexValueDouble, value)
 	default:
 		return 0, fmt.Errorf("collections: indexed value for type %q must be double-compatible, got %T", IndexValueDouble, value)
 	}

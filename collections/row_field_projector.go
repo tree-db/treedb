@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -69,6 +70,12 @@ type RowFieldProjectorOptions struct {
 	// into ProjectedScalarInt64 / ProjectedScalarFloat64 on JSON and template-v1
 	// documents, matching secondary index numeric extraction semantics.
 	NormalizeExtendedJSONNumbers bool
+
+	// FullJSONObjectScan disables early exit once all target slots are first
+	// populated when scanning JSON objects so duplicate object keys resolve
+	// with canonical last-key-wins semantics (matching encoding/json and RLS).
+	// Automatically enabled when the collection has RLS enabled.
+	FullJSONObjectScan bool
 }
 
 type projNeedle struct {
@@ -166,6 +173,7 @@ type RowFieldProjector struct {
 	requiredNeedles              []projNeedle
 	requiredAnyNeedles           []projNeedle
 	normalizeExtendedJSONNumbers bool
+	fullJSONObjectScan           bool
 	unescapeBuf                  []byte
 	keyBuf                       []byte
 	shared                       *sharedProjectorTemplateState
@@ -328,6 +336,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	if c.nativeJSON == nil && c.db == nil {
 		return nil, errCollectionDBNil
 	}
+	fullJSONObjectScan := opts.FullJSONObjectScan || c.RLSEnabled()
 
 	// Fast path for warm RowSchema (ENGINE = row) collections: when the row
 	// template ID is already known and all requested paths are top-level
@@ -339,12 +348,13 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		if meta.Options.RowSchema != nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 			if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
 				return &RowFieldProjector{
-					format:            DocumentFormatTemplateV1,
-					numPaths:          len(paths),
-					root:              root,
-					lazyCol:           c,
-					rowSchemaFastID:   rowFastID,
-					rowSchemaFastPlan: rowFastPlan,
+					format:             DocumentFormatTemplateV1,
+					numPaths:           len(paths),
+					root:               root,
+					fullJSONObjectScan: fullJSONObjectScan,
+					lazyCol:            c,
+					rowSchemaFastID:    rowFastID,
+					rowSchemaFastPlan:  rowFastPlan,
 				}, nil
 			}
 		}
@@ -387,6 +397,7 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		requiredNeedles:              needles,
 		requiredAnyNeedles:           anyNeedles,
 		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
+		fullJSONObjectScan:           fullJSONObjectScan,
 	}
 	if format == DocumentFormatTemplateV1 {
 		proj.shared = shared
@@ -589,6 +600,7 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		requiredNeedles:              p.requiredNeedles,
 		requiredAnyNeedles:           p.requiredAnyNeedles,
 		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+		fullJSONObjectScan:           p.fullJSONObjectScan,
 		lazyCol:                      p.lazyCol,
 		rowSchemaFastID:              p.rowSchemaFastID,
 		rowSchemaFastPlan:            p.rowSchemaFastPlan,
@@ -739,6 +751,9 @@ func parseASCIIInt64(b []byte) (int64, bool) {
 // --- JSON projector ---
 
 func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool, error) {
+	if p.fullJSONObjectScan && !json.Valid(doc) {
+		return false, errors.New("collections: malformed JSON document")
+	}
 	if len(p.requiredNeedles) > 0 || len(p.requiredAnyNeedles) > 0 {
 		hasBackslash := -1
 		hasUnicodeEscape := -1
@@ -816,10 +831,34 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 	if pos >= len(doc) || doc[pos] != '{' {
 		return false, errors.New("collections: malformed JSON document")
 	}
-	if _, err := p.scanJSONObject(doc, &pos, p.root, out, false); err != nil {
+	var slotErrs []error
+	if _, err := p.scanJSONObject(doc, &pos, p.root, out, p.fullJSONObjectScan, &slotErrs); err != nil {
 		return false, err
 	}
+	for _, slotErr := range slotErrs {
+		if slotErr != nil {
+			return false, slotErr
+		}
+	}
 	return true, nil
+}
+
+func resetProjectorSubtreeSlots(node *projectorPathNode, out []ProjectedScalar, slotErrs []error) {
+	for _, slot := range node.slotIndices {
+		out[slot] = ProjectedScalar{}
+		if slot < len(slotErrs) {
+			slotErrs[slot] = nil
+		}
+	}
+	for i := range node.children {
+		resetProjectorSubtreeSlots(node.children[i].child, out, slotErrs)
+	}
+}
+
+func resetProjectorDescendantSlots(node *projectorPathNode, out []ProjectedScalar, slotErrs []error) {
+	for i := range node.children {
+		resetProjectorSubtreeSlots(node.children[i].child, out, slotErrs)
+	}
 }
 
 func skipJSONWhitespace(doc []byte, pos int) int {
@@ -834,7 +873,7 @@ func skipJSONWhitespace(doc []byte, pos int) int {
 	return pos
 }
 
-func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projectorPathNode, out []ProjectedScalar, needAdvance bool) (int, error) {
+func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projectorPathNode, out []ProjectedScalar, needAdvance bool, slotErrs *[]error) (int, error) {
 	n := len(doc)
 	i := *pos
 	if i >= n || doc[i] != '{' {
@@ -902,11 +941,17 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 						remaining--
 					}
 					out[slot] = valScalar
+					if slot < len(*slotErrs) {
+						(*slotErrs)[slot] = nil
+					}
 				}
 				if len(child.children) > 0 {
+					if p.fullJSONObjectScan {
+						resetProjectorDescendantSlots(child, out, *slotErrs)
+					}
 					subSlots := child.totalSlots - len(child.slotIndices)
 					subAdvance := needAdvance || remaining > subSlots
-					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance)
+					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance, slotErrs)
 					if err != nil {
 						return foundTotal, err
 					}
@@ -934,15 +979,42 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 				descSlots := child.totalSlots - len(child.slotIndices)
 				val, next, err := p.parseJSONScalar(doc, i, needAdvance || remaining > child.totalSlots)
 				if err != nil {
-					return foundTotal, err
-				}
-				i = next
-				for _, slot := range child.slotIndices {
-					if out[slot].Kind == ProjectedScalarMissing {
-						foundTotal++
-						remaining--
+					if !p.fullJSONObjectScan {
+						return foundTotal, err
 					}
-					out[slot] = val
+					// Defer per-slot scalar conversion errors (e.g., out-of-range
+					// numbers like 1e1000) under FullJSONObjectScan so a later
+					// duplicate key can overwrite and clear the error cleanly.
+					skipped, skipErr := skipJSONValue(doc, i)
+					if skipErr != nil {
+						return foundTotal, err
+					}
+					i = skipped
+					if *slotErrs == nil {
+						*slotErrs = make([]error, p.numPaths)
+					}
+					for _, slot := range child.slotIndices {
+						out[slot] = ProjectedScalar{}
+						(*slotErrs)[slot] = err
+					}
+					if len(child.children) > 0 {
+						resetProjectorDescendantSlots(child, out, *slotErrs)
+					}
+				} else {
+					i = next
+					for _, slot := range child.slotIndices {
+						if out[slot].Kind == ProjectedScalarMissing {
+							foundTotal++
+							remaining--
+						}
+						out[slot] = val
+						if slot < len(*slotErrs) {
+							(*slotErrs)[slot] = nil
+						}
+					}
+					if p.fullJSONObjectScan && len(child.children) > 0 {
+						resetProjectorDescendantSlots(child, out, *slotErrs)
+					}
 				}
 				if descSlots > 0 {
 					foundTotal += descSlots
@@ -951,6 +1023,9 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 			} else {
 				// Target expected nested object fields, but value is not an object.
 				// Descendant slots under child are resolved as Missing.
+				if p.fullJSONObjectScan {
+					resetProjectorDescendantSlots(child, out, *slotErrs)
+				}
 				foundTotal += child.totalSlots
 				remaining -= child.totalSlots
 				if needAdvance || remaining > 0 {
@@ -993,7 +1068,12 @@ func (p *RowFieldProjector) scanJSONKey(doc []byte, pos int) ([]byte, int, error
 	}
 	c := doc[i]
 	if c == '"' {
-		return doc[start:i], i + 1, nil
+		raw := doc[start:i]
+		if utf8.Valid(raw) {
+			return raw, i + 1, nil
+		}
+		p.keyBuf = appendNormalizedJSONUTF8(p.keyBuf[:0], raw)
+		return p.keyBuf, i + 1, nil
 	}
 	if c == '\\' {
 		p.keyBuf = p.keyBuf[:0]
@@ -1018,7 +1098,13 @@ func (p *RowFieldProjector) parseJSONScalar(doc []byte, pos int, needSkipComplex
 		}
 		c := doc[i]
 		if c == '"' {
-			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: doc[start:i]}, i + 1, nil
+			raw := doc[start:i]
+			if utf8.Valid(raw) {
+				return ProjectedScalar{Kind: ProjectedScalarString, Bytes: raw}, i + 1, nil
+			}
+			bufStart := len(p.unescapeBuf)
+			p.unescapeBuf = appendNormalizedJSONUTF8(p.unescapeBuf, raw)
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i + 1, nil
 		}
 		if c == '\\' {
 			bufStart := len(p.unescapeBuf)
@@ -1158,8 +1244,35 @@ func skipJSONString(doc []byte, pos int) (int, error) {
 	return 0, errors.New("collections: unterminated JSON string")
 }
 
+// appendNormalizedJSONUTF8 copies raw into dst while replacing each invalid
+// UTF-8 byte sequence individually with U+FFFD, matching Go's encoding/json
+// unquoteBytes behavior (which does not collapse consecutive invalid bytes).
+func appendNormalizedJSONUTF8(dst, raw []byte) []byte {
+	for len(raw) > 0 {
+		if raw[0] < utf8.RuneSelf {
+			dst = append(dst, raw[0])
+			raw = raw[1:]
+			continue
+		}
+		r, size := utf8.DecodeRune(raw)
+		if r == utf8.RuneError && size == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			raw = raw[1:]
+			continue
+		}
+		dst = append(dst, raw[:size]...)
+		raw = raw[size:]
+	}
+	return dst
+}
+
 func appendUnescapedJSONString(dst, doc []byte, start, escPos int) ([]byte, int, error) {
-	dst = append(dst, doc[start:escPos]...)
+	prefix := doc[start:escPos]
+	if utf8.Valid(prefix) {
+		dst = append(dst, prefix...)
+	} else {
+		dst = appendNormalizedJSONUTF8(dst, prefix)
+	}
 	i := escPos
 	n := len(doc)
 	for i < n {
@@ -1171,8 +1284,19 @@ func appendUnescapedJSONString(dst, doc []byte, start, escPos int) ([]byte, int,
 			if c < 0x20 {
 				return nil, 0, errors.New("collections: invalid control character in JSON string")
 			}
-			dst = append(dst, c)
-			i++
+			if c < utf8.RuneSelf {
+				dst = append(dst, c)
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRune(doc[i:])
+			if r == utf8.RuneError && size == 1 {
+				dst = utf8.AppendRune(dst, utf8.RuneError)
+				i++
+				continue
+			}
+			dst = append(dst, doc[i:i+size]...)
+			i += size
 			continue
 		}
 		i++

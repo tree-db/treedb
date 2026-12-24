@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -566,6 +567,42 @@ type columnPhysicalAsset struct {
 	Rows    []columnDeclaredRow
 }
 
+func extractColumnDeclaredRowFromJSONExact(cfg ColumnStoreConfig, docIdx int, id, doc []byte, dstValues []columnDeclaredValue) (columnDeclaredRow, error) {
+	decoder := json.NewDecoder(bytes.NewReader(doc))
+	decoder.UseNumber()
+	var root any
+	if err := decoder.Decode(&root); err != nil {
+		return columnDeclaredRow{}, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			err = errors.New("trailing JSON value")
+		}
+		return columnDeclaredRow{}, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+	}
+	obj, ok := root.(map[string]any)
+	if !ok {
+		return columnDeclaredRow{}, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
+	}
+	values := dstValues
+	if values == nil {
+		values = make([]columnDeclaredValue, len(cfg.Columns))
+	}
+	for colIdx, col := range cfg.Columns {
+		raw, exists := lookupColumnJSONPath(obj, col.Path)
+		value, err := convertColumnDeclaredValue(col, raw, exists)
+		if err != nil {
+			return columnDeclaredRow{}, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+		}
+		values[colIdx] = value
+	}
+	return columnDeclaredRow{
+		ID:     id,
+		Values: values,
+	}, nil
+}
+
 func extractColumnDeclaredRowsFromJSONDocuments(cfg ColumnStoreConfig, docs []columnWriteDocument) ([]columnDeclaredRow, error) {
 	if rows, ok, err := extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg, docs); ok || err != nil {
 		return rows, err
@@ -573,36 +610,11 @@ func extractColumnDeclaredRowsFromJSONDocuments(cfg ColumnStoreConfig, docs []co
 	rows := make([]columnDeclaredRow, 0, len(docs))
 	for docIdx, doc := range docs {
 		workstats.IndexedJSON.ColumnRows.Add(1)
-		decoder := json.NewDecoder(bytes.NewReader(doc.Document))
-		decoder.UseNumber()
-		var root any
-		if err := decoder.Decode(&root); err != nil {
-			return nil, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+		row, err := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, bytes.Clone(doc.ID), doc.Document, nil)
+		if err != nil {
+			return nil, err
 		}
-		var trailing any
-		if err := decoder.Decode(&trailing); err != io.EOF {
-			if err == nil {
-				err = errors.New("trailing JSON value")
-			}
-			return nil, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-		}
-		obj, ok := root.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		values := make([]columnDeclaredValue, len(cfg.Columns))
-		for colIdx, col := range cfg.Columns {
-			raw, exists := lookupColumnJSONPath(obj, col.Path)
-			value, err := convertColumnDeclaredValue(col, raw, exists)
-			if err != nil {
-				return nil, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
-			}
-			values[colIdx] = value
-		}
-		rows = append(rows, columnDeclaredRow{
-			ID:     bytes.Clone(doc.ID),
-			Values: values,
-		})
+		rows = append(rows, row)
 	}
 	return rows, nil
 }
@@ -645,6 +657,16 @@ func extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg ColumnStoreConfi
 		for docIdx := lo; docIdx < hi; docIdx++ {
 			doc := docs[docIdx]
 			workstats.IndexedJSON.ColumnRows.Add(1)
+			off := docIdx * numCols
+			values := valueSlab[off : off+numCols : off+numCols]
+			if !utf8.Valid(doc.Document) || bytes.Contains(doc.Document, jsonUnicodeEscapeSeq) {
+				row, err := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, bytes.Clone(doc.ID), doc.Document, values)
+				if err != nil {
+					return err
+				}
+				rows[docIdx] = row
+				continue
+			}
 			if !gjson.ValidBytes(doc.Document) {
 				return fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
@@ -660,10 +682,16 @@ func extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg ColumnStoreConfi
 				}
 				return nil
 			}); err != nil {
+				if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+					row, exactErr := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, bytes.Clone(doc.ID), doc.Document, values)
+					if exactErr != nil {
+						return exactErr
+					}
+					rows[docIdx] = row
+					continue
+				}
 				return fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 			}
-			off := docIdx * numCols
-			values := valueSlab[off : off+numCols : off+numCols]
 			for colIdx, col := range cfg.Columns {
 				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
 				if err != nil {
@@ -1004,10 +1032,10 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 }
 
 func columnJSONParserStringBytes(raw []byte, scratch *[]byte) ([]byte, error) {
-	if bytes.IndexByte(raw, '\\') == -1 {
+	if bytes.IndexByte(raw, '\\') == -1 && utf8.Valid(raw) {
 		return raw, nil
 	}
-	unescaped, err := jsonparser.Unescape(raw, (*scratch)[:0])
+	unescaped, err := unescapeJSONStringExact(raw, (*scratch)[:0])
 	if err != nil {
 		return nil, err
 	}

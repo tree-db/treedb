@@ -284,11 +284,36 @@ func TestRLS_PureTenantPartMetadata_RejectsFullJSONDuplicateKeyRisk(t *testing.T
 	}
 	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
-	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+
+	// Document-level RLS and typed-column metadata now share canonical JSON
+	// last-key-wins semantics: t1 sees count=1/sum=999, t2 sees count=0.
+	if _, err := col.GetContext(ctxT1, []byte("d1")); err != nil {
+		t.Fatalf("GetContext(t1 full JSON dup key) err=%v, want visible", err)
+	}
+	if _, err := col.GetContext(ctxT2, []byte("d1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetContext(t2 full JSON dup key) err=%v, want ErrNotFound", err)
+	}
+
+	resT1, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
 		{Op: ColumnMetadataAggCountStar},
 		{Op: ColumnMetadataAggSum, Column: "amount"},
-	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-		t.Fatalf("full-JSON duplicate-key risk err=%v, want ErrColumnQueryPlanUnsupported", err)
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1 full JSON): %v", err)
+	}
+	if resT1.Values[0].Int64 != 1 || resT1.Values[1].Int64 != 999 {
+		t.Fatalf("QueryColumnMetadataAggregates(t1 full JSON) got cnt=%d sum=%d, want 1/999", resT1.Values[0].Int64, resT1.Values[1].Int64)
+	}
+
+	resT2, err := col.QueryColumnMetadataAggregates(ctxT2, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t2 full JSON): %v", err)
+	}
+	if resT2.Values[0].Int64 != 0 || resT2.PartsScanned != 0 {
+		t.Fatalf("QueryColumnMetadataAggregates(t2 full JSON) got cnt=%d parts=%d, want 0/0", resT2.Values[0].Int64, resT2.PartsScanned)
 	}
 }
 
@@ -302,43 +327,71 @@ func TestRLS_CoveringIndexRejectsFullJSONDuplicateKeyRisk(t *testing.T) {
 	}
 	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
 
-	// CountDocuments must fall back to row-checked scan (not covering) on full JSON.
-	res, err := col.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{})
+	// Document-level RLS, secondary index, CountDocuments, and
+	// RunCoveringIndexQuery all agree on JSON last-key-wins ("t1").
+	if _, err := col.GetContext(ctxT1, []byte("dup1")); err != nil {
+		t.Fatalf("GetContext(t1 full JSON dup key) err=%v, want visible", err)
+	}
+	if _, err := col.GetContext(ctxT2, []byte("dup1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetContext(t2 full JSON dup key) err=%v, want ErrNotFound", err)
+	}
+
+	resT1, err := col.CountDocuments(ctxT1, DocumentFilter{}, CountOptions{})
 	if err != nil {
 		t.Fatalf("CountDocuments(t1 full JSON): %v", err)
 	}
-	if res.Covering {
-		t.Fatalf("CountDocuments(t1 full JSON) unexpectedly used covering index: %+v", res)
+	if !resT1.Covering || resT1.PrimaryDocsRead != 0 || resT1.Count != 1 {
+		t.Fatalf("CountDocuments(t1 full JSON) got=%+v, want count=1 covering=true primary_docs_read=0", resT1)
 	}
-	if res.Count != 0 {
-		t.Fatalf("CountDocuments(t1 full JSON) count=%d, want 0 (first duplicate key is t2)", res.Count)
+	resT2, err := col.CountDocuments(ctxT2, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(t2 full JSON): %v", err)
+	}
+	if !resT2.Covering || resT2.PrimaryDocsRead != 0 || resT2.Count != 0 {
+		t.Fatalf("CountDocuments(t2 full JSON) got=%+v, want count=0 covering=true primary_docs_read=0", resT2)
 	}
 
-	// Direct RunCoveringIndexQuery must fail closed on full JSON without RowSchema.
-	if _, err := col.RunCoveringIndexQuery(ctxT1, CoveringIndexQueryRequest{
+	covT1, err := col.RunCoveringIndexQuery(ctxT1, CoveringIndexQueryRequest{
 		IndexName: "idx_tenant",
 		Kind:      CoveringIndexQueryCount,
-		Prefix:    []any{"t1"},
-	}); !errors.Is(err, ErrRLSDenied) {
-		t.Fatalf("RunCoveringIndexQuery(t1 full JSON) err=%v, want ErrRLSDenied", err)
+		Lower:     IndexRangeBound{Value: "t1", Inclusive: true},
+		Upper:     IndexRangeBound{Value: "t1", Inclusive: true},
+	})
+	if err != nil {
+		t.Fatalf("RunCoveringIndexQuery(t1 full JSON): %v", err)
+	}
+	if covT1.Count != 1 || covT1.Diagnostics.PrimaryDocsRead != 0 {
+		t.Fatalf("RunCoveringIndexQuery(t1 full JSON) got=%+v, want count=1 primary_docs_read=0", covT1)
+	}
+	covT2, err := col.RunCoveringIndexQuery(ctxT2, CoveringIndexQueryRequest{
+		IndexName: "idx_tenant",
+		Kind:      CoveringIndexQueryCount,
+		Lower:     IndexRangeBound{Value: "t2", Inclusive: true},
+		Upper:     IndexRangeBound{Value: "t2", Inclusive: true},
+	})
+	if err != nil {
+		t.Fatalf("RunCoveringIndexQuery(t2 full JSON): %v", err)
+	}
+	if covT2.Count != 0 || covT2.Diagnostics.PrimaryDocsRead != 0 {
+		t.Fatalf("RunCoveringIndexQuery(t2 full JSON) got=%+v, want count=0 primary_docs_read=0", covT2)
 	}
 }
 
 func TestRLS_MetadataAggregates_RejectsCrossNamespaceStorageNameCollision(t *testing.T) {
-	// Real tenant_id path exists, AND another column's storage Name collides
-	// with "amount" (and a third column's storage Name collides with "tenant_id").
+	// Seed a valid typed-column part, then persist colliding Name/Path schema
+	// declarations in catalog metadata so QueryColumnMetadataAggregates
+	// exercises its defense-in-depth cross-namespace collision guard directly.
 	col := openColumnOnlyRLSTestCol(t, "rls_meta_cross_ns", nil, []ColumnStoreColumn{
-		{Name: "real_tenant", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
-		{Name: "tenant_id", Path: "spoof_tenant", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
-		{Name: "real_amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "amount", Path: "spoof_amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 	})
 	if _, err := col.InsertBatch(
 		[][]byte{[]byte("m1"), []byte("m2")},
 		[][]byte{
-			[]byte(`{"tenant_id":"t1","spoof_tenant":"t1","amount":10,"spoof_amount":999}`),
-			[]byte(`{"tenant_id":"t2","spoof_tenant":"t1","amount":20,"spoof_amount":888}`),
+			[]byte(`{"tenant_id":"t1","amount":10}`),
+			[]byte(`{"tenant_id":"t2","amount":20}`),
 		},
 	); err != nil {
 		t.Fatalf("insert: %v", err)
@@ -346,6 +399,12 @@ func TestRLS_MetadataAggregates_RejectsCrossNamespaceStorageNameCollision(t *tes
 	if err := col.Flush(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
+	w2DupKeyOverwriteCachedCatalogColumns(t, col, []ColumnStoreColumn{
+		{Name: "real_tenant", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "tenant_id", Path: "spoof_tenant", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "real_amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "spoof_amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	})
 	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
 	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{

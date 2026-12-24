@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -292,6 +293,28 @@ func prepHybridExtractDeclaredRowsChunk(
 		return nil
 	}
 
+	extractExact := func(docIdx int, doc []byte, rowVals []columnDeclaredValue) error {
+		row, err := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, orderedIDs[docIdx], doc, rowVals)
+		if err != nil {
+			return err
+		}
+		for colIdx, col := range cfg.Columns {
+			if col.ValueType == ColumnStoreValueString && row.Values[colIdx].Present && !row.Values[colIdx].Null {
+				s, err := internBytes([]byte(row.Values[colIdx].String))
+				if err != nil {
+					return err
+				}
+				row.Values[colIdx].String = s
+			} else if cap(row.Values[colIdx].Bytes) > 0 {
+				if err := chargeBytes(row.Values[colIdx].Bytes); err != nil {
+					return err
+				}
+			}
+		}
+		dstRows[docIdx] = row
+		return nil
+	}
+
 	if fastRoot {
 		var stackValues [8]jsonParserIndexValue
 		var valuesRaw []jsonParserIndexValue
@@ -304,6 +327,14 @@ func prepHybridExtractDeclaredRowsChunk(
 		for docIdx := lo; docIdx < hi; docIdx++ {
 			workstats.IndexedJSON.ColumnRows.Add(1)
 			doc := orderedDocs[docIdx]
+			off := docIdx * numCols
+			rowVals := dstValues[off : off+numCols : off+numCols]
+			if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+				if err := extractExact(docIdx, doc, rowVals); err != nil {
+					return 0, err
+				}
+				continue
+			}
 			if !gjson.ValidBytes(doc) {
 				return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
@@ -319,10 +350,14 @@ func prepHybridExtractDeclaredRowsChunk(
 				}
 				return nil
 			}); err != nil {
+				if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+					if exactErr := extractExact(docIdx, doc, rowVals); exactErr != nil {
+						return 0, exactErr
+					}
+					continue
+				}
 				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 			}
-			off := docIdx * numCols
-			rowVals := dstValues[off : off+numCols : off+numCols]
 			for colIdx, col := range cfg.Columns {
 				raw := valuesRaw[colIdx]
 				if col.ValueType == ColumnStoreValueString {
@@ -380,6 +415,14 @@ func prepHybridExtractDeclaredRowsChunk(
 	for docIdx := lo; docIdx < hi; docIdx++ {
 		workstats.IndexedJSON.ColumnRows.Add(1)
 		doc := orderedDocs[docIdx]
+		off := docIdx * numCols
+		rowVals := dstValues[off : off+numCols : off+numCols]
+		if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+			if err := extractExact(docIdx, doc, rowVals); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if !gjson.ValidBytes(doc) {
 			return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
@@ -388,10 +431,14 @@ func prepHybridExtractDeclaredRowsChunk(
 		}
 		clear(valuesRaw)
 		if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
+			if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+				if exactErr := extractExact(docIdx, doc, rowVals); exactErr != nil {
+					return 0, exactErr
+				}
+				continue
+			}
 			return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 		}
-		off := docIdx * numCols
-		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
 			raw := valuesRaw[colIdx]
 			if col.ValueType == ColumnStoreValueString {
@@ -745,62 +792,83 @@ func prepHybridExtractAndEncodeTemplateV1Chunk(
 		}
 
 		workstats.IndexedJSON.ColumnRows.Add(1)
-		if !gjson.ValidBytes(doc) {
-			return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		if !jsonDocumentLooksObject(doc) {
-			return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		clear(valuesRaw)
-		if fastRoot {
-			if err := jsonparser.ObjectEach(doc, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-				for colIdx, col := range cfg.Columns {
-					if string(key) == col.Path {
-						valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
-					}
-				}
-				return nil
-			}); err != nil {
-				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-			}
-		} else {
-			if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
-				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-			}
-		}
 		off := docIdx * numCols
 		rowVals := dstValues[off : off+numCols : off+numCols]
-		for colIdx, col := range cfg.Columns {
-			value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+		if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+			row, err := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, entries[docIdx].id, doc, rowVals)
 			if err != nil {
-				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+				return 0, err
 			}
-			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
-				if value.String != "" {
-					s, err := internString(value.String)
+			for colIdx, col := range cfg.Columns {
+				if col.ValueType == ColumnStoreValueString && row.Values[colIdx].Present && !row.Values[colIdx].Null {
+					s, err := internString(row.Values[colIdx].String)
 					if err != nil {
 						return 0, err
 					}
-					value.String = s
-				} else if len(value.StringBytes) > 0 {
-					s, err := internString(string(value.StringBytes))
-					if err != nil {
+					row.Values[colIdx].String = s
+				} else if cap(row.Values[colIdx].Bytes) > 0 {
+					if err := chargeBytes(row.Values[colIdx].Bytes); err != nil {
 						return 0, err
 					}
-					value.String = s
-					value.StringBytes = nil
 				}
 			}
-			if cap(value.Bytes) > 0 {
-				if err := chargeBytes(value.Bytes); err != nil {
-					return 0, err
+			dstRows[docIdx] = row
+		} else {
+			if !gjson.ValidBytes(doc) {
+				return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
+			}
+			if !jsonDocumentLooksObject(doc) {
+				return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
+			}
+			clear(valuesRaw)
+			if fastRoot {
+				if err := jsonparser.ObjectEach(doc, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+					for colIdx, col := range cfg.Columns {
+						if string(key) == col.Path {
+							valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
+						}
+					}
+					return nil
+				}); err != nil {
+					return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+				}
+			} else {
+				if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
+					return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 				}
 			}
-			rowVals[colIdx] = value
-		}
-		dstRows[docIdx] = columnDeclaredRow{
-			ID:     entries[docIdx].id,
-			Values: rowVals,
+			for colIdx, col := range cfg.Columns {
+				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+				if err != nil {
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+				}
+				if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
+					if value.String != "" {
+						s, err := internString(value.String)
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
+					} else if len(value.StringBytes) > 0 {
+						s, err := internString(string(value.StringBytes))
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
+						value.StringBytes = nil
+					}
+				}
+				if cap(value.Bytes) > 0 {
+					if err := chargeBytes(value.Bytes); err != nil {
+						return 0, err
+					}
+				}
+				rowVals[colIdx] = value
+			}
+			dstRows[docIdx] = columnDeclaredRow{
+				ID:     entries[docIdx].id,
+				Values: rowVals,
+			}
 		}
 
 		scratchReserve := saturatingAddNonNegativeInt64(preparedInsertMul(int64(len(doc)), 48), 4096)

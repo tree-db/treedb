@@ -978,6 +978,14 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			l.catchupEntries = 0
 		} else if !l.catchupOverflow {
 			estEntries := delta.estimatedLedgerCatchupEntries()
+			includeBytes := true
+			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+				refEntries := delta.estimatedLedgerCatchupRefEntries()
+				if l.catchupEntries+refEntries <= valueLogSegmentLedgerMaxCatchupEntries {
+					estEntries = refEntries
+					includeBytes = false
+				}
+			}
 			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
 				l.catchupOverflow = true
 				l.catchup = nil
@@ -991,7 +999,7 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					newUserRootID: newUserRootID,
 					newSysRootID:  newSysRootID,
 					commitSeq:     commitSeq,
-					delta:         delta.cloneForLedgerCatchup(),
+					delta:         delta.cloneForLedgerCatchup(includeBytes),
 				})
 			}
 		}

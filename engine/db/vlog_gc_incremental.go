@@ -389,14 +389,25 @@ func (d *valueLogRefDelta) forEachGroupedAddFrame(fn func(fileID uint32, offset 
 	return nil
 }
 
+func (d *valueLogRefDelta) estimatedLedgerCatchupRefEntries() int {
+	if d == nil {
+		return 0
+	}
+	n := 0
+	_ = d.forEachChange(func(fileID uint32, change int64) error {
+		if isOrdinaryValueLogFileID(fileID) && change != 0 {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
 func (d *valueLogRefDelta) estimatedLedgerCatchupEntries() int {
 	if d == nil {
 		return 0
 	}
-	n := d.inlineN
-	if d.changes != nil {
-		n = len(d.changes)
-	}
+	n := d.estimatedLedgerCatchupRefEntries()
 	if d.bytesExact {
 		if d.byteChanges != nil {
 			n += len(d.byteChanges)
@@ -412,12 +423,13 @@ func (d *valueLogRefDelta) estimatedLedgerCatchupEntries() int {
 	return n
 }
 
-func (d *valueLogRefDelta) cloneForLedgerCatchup() *valueLogRefDelta {
+func (d *valueLogRefDelta) cloneForLedgerCatchup(includeBytes bool) *valueLogRefDelta {
 	if d == nil {
 		return nil
 	}
+	keepBytes := includeBytes && d.bytesExact
 	out := &valueLogRefDelta{
-		bytesExact: d.bytesExact,
+		bytesExact: keepBytes,
 	}
 	_ = d.forEachChange(func(fileID uint32, change int64) error {
 		if isOrdinaryValueLogFileID(fileID) && change != 0 {
@@ -425,7 +437,7 @@ func (d *valueLogRefDelta) cloneForLedgerCatchup() *valueLogRefDelta {
 		}
 		return nil
 	})
-	if d.bytesExact {
+	if keepBytes {
 		_ = d.forEachByteDelta(func(fileID uint32, bd valueLogByteDelta) error {
 			out.addByteDelta(fileID, bd)
 			return nil

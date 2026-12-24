@@ -1344,6 +1344,47 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if !okKeep || liveBytesKeep[fid1] != 404 {
 		t.Fatalf("expected exact live-byte totals preserved when staging cap exceeded: ok=%v bytes=%v", okKeep, liveBytesKeep)
 	}
+
+	// Verify that when a concurrent commit adds >4096 distinct grouped frames
+	// to one segment (exceeding the shared byte-detail budget while using only
+	// 1 ordinary-segment ref entry), catch-up degrades to refs-only instead of
+	// overflowing the entire chain, allowing GC catch-up to succeed while
+	// marking liveBytesValid=false on replay.
+	l.invalidate()
+	finishScan6 := l.beginSeedScan()
+	dBig := newValueLogRefDelta()
+	for i := 0; i < valueLogSegmentLedgerMaxCatchupEntries+16; i++ {
+		dBig.addPtr(page.ValuePtr{
+			FileID: fid2,
+			Offset: uint64(4 + i*64),
+			Length: page.ValuePtrMarkGrouped(40, 0),
+		}, 1)
+	}
+	db.advanceValueLogSegmentLedgerLocked(idx, 50, 20, 51, 20, 6, dBig)
+	releaseValueLogRefDelta(dBig)
+	seededRefsOnly := l.seedAndCatchUp(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		},
+		true,
+		idx,
+		6, 51, 20,
+	)
+	finishScan6()
+	if !seededRefsOnly {
+		t.Fatal("expected catch-up to degrade to refs-only instead of overflowing when grouped frame details exceed budget")
+	}
+	if _, _, _, okPlanBig := l.lookupPlanTotals(db, basis6, nil); okPlanBig {
+		t.Fatal("expected liveBytesValid=false after refs-only catch-up fallback")
+	}
+	liveBig, _, okGCBig := l.lookupGCLiveAndRecoverable(db, basis6, nil, 6, false, false)
+	if !okGCBig {
+		t.Fatal("expected lookupGCLiveAndRecoverable hit after refs-only catch-up fallback")
+	}
+	if _, hasFid2 := liveBig[fid2]; !hasFid2 {
+		t.Fatalf("expected fid2 live after refs-only catch-up replay, got %v", liveBig)
+	}
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

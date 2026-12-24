@@ -208,7 +208,7 @@ func BenchmarkFragmentationReport(b *testing.B) {
 
 func openFragmentationTriggerFixture(tb testing.TB) *DB {
 	tb.Helper()
-	d, err := Open(Options{Dir: tb.TempDir(), KeepRecent: 1})
+	d, err := Open(Options{Dir: tb.TempDir(), KeepRecent: 1, DisableBackgroundPrune: true})
 	if err != nil {
 		tb.Fatalf("open: %v", err)
 	}

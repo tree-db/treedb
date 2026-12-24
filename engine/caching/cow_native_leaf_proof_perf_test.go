@@ -243,12 +243,13 @@ func TestNativeEntryAtRootCorruptCachedLeafStillDetectedBeforeMark(t *testing.T)
 			t.Fatalf("grouped leaf record payload too short: %d", len(payload))
 		}
 		k := int(payload[2])
-		if k <= int(ptr.SubIndex) {
-			t.Fatalf("grouped frame k=%d <= subIndex=%d", k, ptr.SubIndex)
+		subIndex := int(ptr.GroupedSubIndex())
+		if k <= subIndex {
+			t.Fatalf("grouped frame k=%d <= subIndex=%d", k, subIndex)
 		}
 		offTableStart := valuelog.FrameHeaderSize + k*8
 		dataStart := offTableStart + (k+1)*4
-		relStart := int(binary.LittleEndian.Uint32(payload[offTableStart+int(ptr.SubIndex)*4:]))
+		relStart := int(binary.LittleEndian.Uint32(payload[offTableStart+subIndex*4:]))
 		subStart = dataStart + relStart
 	}
 	subPayload := payload[subStart:]

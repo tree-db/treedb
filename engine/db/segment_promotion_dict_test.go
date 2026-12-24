@@ -1452,7 +1452,7 @@ func TestResolveLeafPackEncodingProfile_GoalAutoKeepCurrentMatchesUpgrade(t *tes
 				Action:          compresspolicy.PromotionKeepCurrent,
 				SkipReason:      compresspolicy.PromotionSkipAlreadyOptimal,
 				TargetCodec:     keepRes.Winner.Codec,
-				TargetZSTDLevel: keepRes.Winner.ZSTDLevel,
+				TargetZSTDLevel: tc.wantLevel,
 			}
 
 			// MinLZ generation where ZSTD beats MinLZ well beyond margin -> PromotionUpgrade.

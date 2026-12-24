@@ -845,22 +845,38 @@ func TestLeafPageLogLanes_CheckpointReopenPublishesEveryCurrentLane(t *testing.T
 		}
 	}()
 
-	putBatch(t, db, 0, 4096, "base")
+	writeLaneBatch := func(prefix string) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := 0; i < 24576; i++ {
+			key := []byte(fmt.Sprintf("key-%06d", i))
+			val := append([]byte(fmt.Sprintf("%s-%06d-", prefix, i)), bytes.Repeat([]byte{'x'}, 180)...)
+			if err := b.Set(key, val); err != nil {
+				t.Fatalf("Set %s %d: %v", prefix, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write %s: %v", prefix, err)
+		}
+	}
+	writeLaneBatch("base")
 	updates := db.NewBatch()
 	expected := map[string][]byte{
-		"key-000000": []byte("base-000000"),
+		"key-000000": append([]byte("base-000000-"), bytes.Repeat([]byte{'x'}, 180)...),
 	}
-	for _, anchor := range []int{17, 1029, 2053, 3079} {
-		for j := 0; j < 48; j++ {
-			key := []byte(fmt.Sprintf("key-%06d-%03d", anchor, j))
-			val := bytes.Repeat([]byte{byte(1 + (anchor+j)%251)}, 180)
-			if err := updates.Set(key, val); err != nil {
-				_ = updates.Close()
-				t.Fatalf("Set update anchor=%d j=%d: %v", anchor, j, err)
-			}
-			if j == 7 || j == 47 {
-				expected[string(key)] = append([]byte(nil), val...)
-			}
+	// Exceed minSpanCountForPerWorkerLeafLogLane (32) and
+	// spanNativeMinOpBytesForPerWorkerLeafLogLane (4 MiB) so parallel apply
+	// routes across multiple leaf-log worker lanes.
+	for i := 1; i < 24576; i++ {
+		key := []byte(fmt.Sprintf("key-%06d", i))
+		val := bytes.Repeat([]byte{byte(1 + i%251)}, 192)
+		if err := updates.Set(key, val); err != nil {
+			_ = updates.Close()
+			t.Fatalf("Set update %d: %v", i, err)
+		}
+		if i == 17 || i == 1029 || i == 2053 || i == 3079 || i == 16384 {
+			expected[string(key)] = append([]byte(nil), val...)
 		}
 	}
 	if err := updates.Write(); err != nil {
@@ -964,12 +980,27 @@ func TestLeafGenerationGC_RetainsCurrentUnreachableLeafLogLaneSegment(t *testing
 	db, leafLog, _ := openLeafLogLaneGCTestDB(t, 0)
 	defer closeLeafLogLaneGCTestDB(t, db, leafLog)
 
-	putBatch(t, db, 0, 4096, "old")
+	writeLaneBatch := func(prefix string) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := 0; i < 24576; i++ {
+			key := []byte(fmt.Sprintf("key-%06d", i))
+			val := append([]byte(fmt.Sprintf("%s-%06d-", prefix, i)), bytes.Repeat([]byte{'x'}, 180)...)
+			if err := b.Set(key, val); err != nil {
+				t.Fatalf("Set %s %d: %v", prefix, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write %s: %v", prefix, err)
+		}
+	}
+	writeLaneBatch("old")
 	baseSegments := requireLeafLogCurrentSegments(t, db, 1)
 	base := baseSegments[0]
 	baseRawFileID := page.ValueLogSegmentID(base.FileID)
 
-	putBatch(t, db, 0, 4096, "new")
+	writeLaneBatch("new")
 	// putBatch deliberately uses Batch.Write so other flush-apply tests can
 	// exercise asynchronous admission. This fixture edits the manifest directly,
 	// however, so it must first cross the normal publication and durability

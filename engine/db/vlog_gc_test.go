@@ -143,19 +143,24 @@ func TestValueLogGC_LeafOnlySkipsReachability(t *testing.T) {
 	ctx := context.Background()
 
 	// Verify the read counter detects an actual recoverable-root walk on this
-	// fixture. The DB uses verified reads with the decoded leaf cache disabled.
+	// fixture. Inline-only outer leaves may carry KnownNoValuePtrs and skip
+	// record CRC reads, so verify the reachability walk hook fires directly.
 	roots, err := database.CaptureRecoverableRootSetForInspection(ctx)
 	if err != nil {
 		t.Fatalf("capture recoverable roots: %v", err)
 	}
 	manager := database.valueLogManager
-	before := manager.ReadStats().RecordCRCChecks
+	var walkCalls int
+	restoreWalk := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		walkCalls++
+	})
+	defer restoreWalk()
 	_, scanErr := database.referencedValueLogSegmentsForRecoverableRootSet(ctx, roots)
 	if err := errors.Join(scanErr, roots.ReleaseWithError()); err != nil {
 		t.Fatalf("project recoverable-root value refs: %v", err)
 	}
-	if checks := manager.ReadStats().RecordCRCChecks - before; checks == 0 {
-		t.Fatal("fixture recoverable-root walk produced no leaf reads")
+	if walkCalls == 0 {
+		t.Fatal("fixture recoverable-root walk did not invoke maintenanceReachabilityScan")
 	}
 
 	for _, dryRun := range []bool{true, false} {
@@ -163,14 +168,15 @@ func TestValueLogGC_LeafOnlySkipsReachability(t *testing.T) {
 			scans := 0
 			restore := registerScanValueLogRefCountsHook(func() { scans++ })
 			defer restore()
+			walksBefore := walkCalls
 			before := manager.ReadStats().RecordCRCChecks
 			refreshes := manager.RefreshScanCount()
 			stats, err := database.ValueLogGC(ctx, ValueLogGCOptions{DryRun: dryRun})
 			if err != nil || stats != (ValueLogGCStats{}) {
 				t.Fatalf("ValueLogGC=(%+v, %v), want zero stats and no error", stats, err)
 			}
-			if checks := manager.ReadStats().RecordCRCChecks - before; scans != 0 || checks != 0 {
-				t.Errorf("zero-work GC ran %d live scans and %d leaf record CRC checks, want both zero", scans, checks)
+			if checks := manager.ReadStats().RecordCRCChecks - before; scans != 0 || checks != 0 || walkCalls != walksBefore {
+				t.Errorf("zero-work GC ran %d live scans, %d reachability walks, and %d leaf record CRC checks, want all zero", scans, walkCalls-walksBefore, checks)
 			}
 			if got := manager.RefreshScanCount() - refreshes; got != 1 {
 				t.Errorf("GC inventory refreshes=%d, want 1", got)
@@ -2410,6 +2416,14 @@ func TestValueLogRefScanCannotRewindPublication(t *testing.T) {
 			defer finish()
 			go func() {
 				defer close(done)
+				// Force the fallback scan path without permanently invalidating
+				// the live tracker so subsequent publications still advance it.
+				db.valueLogRefTracker.mu.Lock()
+				db.valueLogRefTracker.valid = false
+				db.valueLogRefTracker.mu.Unlock()
+				if ledger := db.valueLogSegmentLedger(); ledger != nil {
+					ledger.invalidate()
+				}
 				refs, source, seq, err := db.referencedValueLogSegmentsWithSourceAtSeq(context.Background())
 				if err != nil || source != valueLogRefResolutionSourceFallbackScan || seq != before {
 					t.Errorf("scan seq=%d before=%d source=%v err=%v", seq, before, source, err)
@@ -2424,6 +2438,9 @@ func TestValueLogRefScanCannotRewindPublication(t *testing.T) {
 				t.Fatal("expected fallback scan")
 			}
 			restore()
+			db.valueLogRefTracker.mu.Lock()
+			db.valueLogRefTracker.valid = true
+			db.valueLogRefTracker.mu.Unlock()
 			setValueLogPointer(t, db, []byte("new"), ptrs[0])
 			check := func() {
 				finish()

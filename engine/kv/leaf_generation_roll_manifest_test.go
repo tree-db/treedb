@@ -136,8 +136,8 @@ func TestLeafGenerationPlan_FastProfileDefaultLeafTargetIsSeparateFromHotTarget(
 	}()
 
 	stats := db.Stats()
-	if got := stats["treedb.cache.vlog_generation.leaf.segment_target_bytes"]; got != "33554432" {
-		t.Fatalf("leaf segment target stats=%q want 33554432", got)
+	if got := stats["treedb.cache.vlog_generation.leaf.segment_target_bytes"]; got != "134217728" {
+		t.Fatalf("leaf segment target stats=%q want 134217728", got)
 	}
 	if got := stats["treedb.cache.vlog_generation.hot.segment_target_bytes"]; got != "268435456" {
 		t.Fatalf("hot segment target stats=%q want 268435456", got)

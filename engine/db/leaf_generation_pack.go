@@ -396,17 +396,32 @@ func reconcileLeafPackWinnerCounters(
 
 func isLeafPackFastAutoIntent(packIntent compresspolicy.Intent) bool {
 	return packIntent.Stream == compresspolicy.StreamLeafVLog &&
-		packIntent.Goal == compresspolicy.GoalAuto &&
+		effectiveLeafPackGoal(packIntent) == compresspolicy.GoalAuto &&
 		!packIntent.Override.AllowOuterLeafZSTD &&
 		!(packIntent.Override.HasBlockCodec && compresspolicy.IsZSTDCodec(packIntent.Override.BlockCodec)) &&
 		!(packIntent.Override.HasMode && (packIntent.Override.Mode == compresspolicy.ModeDict || packIntent.Override.Mode == compresspolicy.ModeBlock))
 }
 
+// effectiveLeafPackGoal matches compresspolicy.effectiveGoal so BalanceProfile
+// overrides (e.g., BalanceReadLatency) govern leaf-pack frame caps consistently
+// with Resolve.
+func effectiveLeafPackGoal(intent compresspolicy.Intent) compresspolicy.CompressionGoal {
+	if intent.Goal == compresspolicy.GoalOff || intent.BalanceProfile == compresspolicy.BalanceOff ||
+		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeOff) {
+		return compresspolicy.GoalOff
+	}
+	if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
+		return compresspolicy.GoalForBalanceProfile(intent.BalanceProfile)
+	}
+	return intent.Goal
+}
+
 func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, requestedK int, defaultProf leafPackEncodingProfile, livePages int, sourceBytesLive int64) int {
+	effGoal := effectiveLeafPackGoal(packIntent)
 	enforceLeafCap := isLeafPackFastAutoIntent(packIntent)
 	if requestedK > 0 {
 		k := normalizeLeafGenerationPackLeafFrameK(requestedK)
-		if packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
+		if (effGoal == compresspolicy.GoalReadLatency || enforceLeafCap) && packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
 			k = packDec.MaxFrameK
 		}
 		return k
@@ -435,7 +450,7 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(packDec.TargetFrameBytes),
 		ObservedRatio:         0.70,
 		Codec:                 defaultProf.codec,
-		PointReadTrace:        packIntent.Goal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead || enforceLeafCap,
+		PointReadTrace:        effGoal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead || enforceLeafCap,
 		MaxDecodedBytes:       maxDecodedBytes,
 		IncumbentK:            leafGenerationPackDefaultLeafFrameK,
 	})
@@ -446,7 +461,7 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
 	}
-	if packDec.TargetFrameBytes > 0 && (enforceLeafCap || packIntent.Goal == compresspolicy.GoalReadLatency) {
+	if packDec.TargetFrameBytes > 0 && (enforceLeafCap || effGoal == compresspolicy.GoalReadLatency) {
 		if rawCap := packDec.TargetFrameBytes / page.PageSize; rawCap >= 1 && k > rawCap {
 			k = rawCap
 		}
@@ -1000,8 +1015,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
 		writer.leafBlockZSTDLevel = blockZSTDLevel
-		writer.blockBatchMaxKLimit = packDec.MaxFrameK
-		writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
+		if effectiveLeafPackGoal(packIntent) == compresspolicy.GoalReadLatency || isLeafPackFastAutoIntent(packIntent) || opts.LeafFrameK <= 0 {
+			writer.blockBatchMaxKLimit = packDec.MaxFrameK
+			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
+		}
 		if leafDictID != 0 && len(leafDictBytes) > 0 {
 			writer.SetLeafDictMode(leafDictID, leafDictBytes, leafDictUseRawPages)
 		}

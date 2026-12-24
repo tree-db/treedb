@@ -568,9 +568,9 @@ func TestCachingSpanNativeLeafLogOutputUsesSelectedLanes(t *testing.T) {
 		}
 	}
 	writeBatch("base", func(b *Batch) error {
-		for i := 0; i < 8192; i++ {
-			key := []byte(fmt.Sprintf("key-%06d", i))
-			val := bytes.Repeat([]byte{byte(1 + i%251)}, 180)
+		for i := 0; i < 24576; i++ {
+			key := []byte(fmt.Sprintf("key-%016d", i))
+			val := bytes.Repeat([]byte{byte(1 + i%251)}, 250)
 			if err := b.Set(key, val); err != nil {
 				return err
 			}
@@ -582,10 +582,10 @@ func TestCachingSpanNativeLeafLogOutputUsesSelectedLanes(t *testing.T) {
 	}
 
 	writeBatch("updates", func(b *Batch) error {
-		for i := 0; i < 512; i++ {
-			idx := (i * 97) % 8192
-			key := []byte(fmt.Sprintf("key-%06d", idx))
-			val := []byte(fmt.Sprintf("updated-%06d", idx))
+		for i := 0; i < 24576; i++ {
+			idx := (i * 97) % 24576
+			key := []byte(fmt.Sprintf("key-%016d", idx))
+			val := bytes.Repeat([]byte{byte(2 + idx%251)}, 250)
 			if err := b.Set(key, val); err != nil {
 				return err
 			}
@@ -619,13 +619,13 @@ func TestCachingSpanNativeLeafLogOutputUsesSelectedLanes(t *testing.T) {
 		t.Fatalf("selected leaf-log lanes=%d want >0 (snapshot len=%d, leafLog=%T, outer=%t, append_calls=%q)", nonDefault, len(lanes), captured.leafLog, db.indexOuterLeavesInValueLog, stats["treedb.flush_apply.leaf_log_output.append_calls_total"])
 	}
 
-	for _, idx := range []int{0, 97, 97 * 7 % 8192} {
-		key := []byte(fmt.Sprintf("key-%06d", idx))
+	for _, idx := range []int{0, 97, 97 * 7 % 24576} {
+		key := []byte(fmt.Sprintf("key-%016d", idx))
 		got, err := db.Get(key)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", key, err)
 		}
-		want := []byte(fmt.Sprintf("updated-%06d", idx))
+		want := bytes.Repeat([]byte{byte(2 + idx%251)}, 250)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("Get(%q)=%q want %q", key, got, want)
 		}

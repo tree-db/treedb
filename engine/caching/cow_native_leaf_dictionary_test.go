@@ -57,6 +57,7 @@ func cowNativePackedDictionaryLeafFixtureWithReadPolicy(t *testing.T, dictionary
 		Durability: backenddb.DurabilityWALOnRelaxed, DisableBackgroundPrune: true,
 		IndexOuterLeavesInValueLog: true, LeafPageReadCacheEntries: cacheEntries,
 		ValueLog: backenddb.ValueLogOptions{
+			AllowOuterLeafZSTD: true,
 			DictLookup: func(id uint64) ([]byte, error) {
 				if store == nil {
 					return nil, valuelog.ErrMissingDict

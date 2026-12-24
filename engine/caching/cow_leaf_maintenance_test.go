@@ -479,13 +479,53 @@ func testPrivateCOWLeafPackSourceRetirement(t *testing.T, closed bool) {
 	// generation seals while the unrotated lanes remain open active writers
 	// and lane 0 sits on a separate unrelated writable generation.
 	if !closed {
+		// Write enough spans/bytes (>=32 spans, >=4 MiB) across two passes
+		// BEFORE rotating lane 0 so worker lanes open inside the same writable
+		// generation as lane 0; rotating lane 0 then seals that generation
+		// while the unrotated lanes stay open as active writers on it.
+		f := &cowPressureRolloverFixture{db: cache, backend: backend.DB}
+		for round := 0; round < 2; round++ {
+			for start := 0; start < 24576; start += 4096 {
+				b := cache.NewBatchWithSize(4096)
+				for i := start; i < start+4096; i++ {
+					if err := b.Set([]byte(fmt.Sprintf("lane-%016d", i)), bytes.Repeat([]byte{byte(5 + round)}, 250)); err != nil {
+						_ = b.Close()
+						t.Fatal(err)
+					}
+				}
+				if err := f.write(b, true, nil); err != nil {
+					_ = b.Close()
+					t.Fatal(err)
+				}
+				_ = b.Close()
+			}
+			if err := cache.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Overwrite half of lane-* on lane 0 after rotating it so the sealed
+		// multi-lane generation has ~50% dead bytes and ages past
+		// minPublishedAgeCommits while worker lanes stay open on it.
 		cache.leafLog.vlogMu.Lock()
 		rotateErr := cache.rotateValueLogMuHeld(&cache.leafLog)
 		cache.leafLog.vlogMu.Unlock()
 		if rotateErr != nil {
 			t.Fatal(rotateErr)
 		}
-		privateCOWPackWrite(t, cache, backend.DB, 4, 2048)
+		for start := 0; start < 12288; start += 4096 {
+			b := cache.NewBatchWithSize(4096)
+			for i := start; i < start+4096; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("lane-%016d", i)), bytes.Repeat([]byte{byte(7)}, 250)); err != nil {
+					_ = b.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := f.write(b, true, nil); err != nil {
+				_ = b.Close()
+				t.Fatal(err)
+			}
+			_ = b.Close()
+		}
 		if err := cache.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
@@ -591,7 +631,13 @@ func testPrivateCOWLeafPackSourceRetirement(t *testing.T, closed bool) {
 		}
 	}
 	if !closed && (activeSelected == 0 || unselected == 0) {
-		t.Fatalf("fixture must include selected and unrelated active writers: selected=%d unrelated=%d", activeSelected, unselected)
+		t.Fatalf("fixture must include selected and unrelated active writers: selected=%d unrelated=%d (selectedGens=%v writers=%v gens=%+v)", activeSelected, unselected, backend.last.Selection.GenerationIDs, func() []string {
+			out := make([]string, 0, len(currentWriterPaths))
+			for p := range currentWriterPaths {
+				out = append(out, filepath.Base(p))
+			}
+			return out
+		}(), plan.Generations)
 	}
 	for _, source := range selected {
 		info, err := os.Stat(source.path)

@@ -61,6 +61,7 @@ func TestOpenBackendWithCachedLeafLog_ReclaimsSealedDeadGenerationsAndHandlesCom
 			opts.FlushApplyConcurrency = 2
 			opts.IndexOuterLeavesInValueLog = true
 			opts.KeepRecent = 1
+			opts.ValueLog.Generational.LeafSegmentTargetBytes = 32 << 10
 			opts.BackgroundCheckpointInterval = -1
 			opts.BackgroundCheckpointIdleDuration = -1
 			opts.BackgroundIndexVacuumInterval = -1

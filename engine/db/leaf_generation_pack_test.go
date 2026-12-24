@@ -16,6 +16,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/pager"
@@ -804,14 +805,42 @@ func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 		closeNoErr(t, db)
 	}()
 
-	writeLeafGenerationKeys(t, db, "zstd-pack", 16384, 'a')
+	dictVal := func(tag string, i int) string {
+		var idx uint32 = uint32(i)
+		return fmt.Sprintf(`{"t":"%s","org":"acme-corp-%02d","env":"prod","reg":"us-west-2","svc":"ingest-api","id":"%08x"}`, tag, i%16, idx*2654435761)
+	}
+	writeDictKeys := func(prefix string, start, count int, tag string) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := start; i < start+count; i++ {
+			k := leafGenerationKey(prefix, i)
+			if err := b.Set(k, []byte(dictVal(tag, i))); err != nil {
+				t.Fatalf("Set(%q): %v", k, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+	}
+	expectDictValue := func(key []byte, want string) {
+		t.Helper()
+		got, err := db.Get(key)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", key, err)
+		}
+		if string(got) != want {
+			t.Fatalf("Get(%q)=%q, want %q", key, got, want)
+		}
+	}
+	writeDictKeys("zstd-pack", 0, 16384, "alpha")
 	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
 	rawFileID1 := page.ValueLogSegmentID(fileID1)
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf: %v", err)
 	}
-	writeLeafGenerationKeyRange(t, db, "zstd-pack", 0, 8192, 'b')
-	writeLeafGenerationKeys(t, db, "zstd-pack-live", 32, 'z')
+	writeDictKeys("zstd-pack", 0, 8192, "bravo")
+	writeDictKeys("zstd-pack-live", 0, 32, "zulu")
 
 	manifest := loadLeafGenerationManifestOrFatal(t, dir)
 	gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
@@ -837,9 +866,9 @@ func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 		t.Fatalf("on-disk packed leaf frame K=%d want 9..%d", header.K, leafGenerationPackDefaultLeafFrameK)
 	}
 	// Verify post-pack readback from the packed K=32 dict-compressed leaf generation.
-	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack", 0), 'b')
-	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack", 8192), 'a')
-	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack-live", 0), 'z')
+	expectDictValue(leafGenerationKey("zstd-pack", 0), dictVal("bravo", 0))
+	expectDictValue(leafGenerationKey("zstd-pack", 8192), dictVal("alpha", 8192))
+	expectDictValue(leafGenerationKey("zstd-pack-live", 0), dictVal("zulu", 0))
 }
 
 func readFirstLeafGenerationFrameHeader(t *testing.T, dir string, rawFileID uint32) valuelog.FrameHeader {
@@ -1772,5 +1801,51 @@ func TestSelectLeafGenerationPackCandidates_StandaloneConsolidationNotStarvedByT
 	}
 	if len(sel2.GenerationIDs) != 6 {
 		t.Fatalf("selected %d generations (%v), want all 6 generations", len(sel2.GenerationIDs), sel2.GenerationIDs)
+	}
+}
+
+func TestChooseLeafPackFrameK_EffectiveGoalAndFastAuto(t *testing.T) {
+	prof := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecLZ4}
+	cases := []struct {
+		name         string
+		intent       compresspolicy.Intent
+		wantFastAuto bool
+		wantK        int
+	}{
+		{
+			name:         "goal_auto_balance_balanced_honors_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalAuto, BalanceProfile: compresspolicy.BalanceBalanced},
+			wantFastAuto: false,
+			wantK:        32,
+		},
+		{
+			name:         "goal_balanced_honors_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalBalanced},
+			wantFastAuto: false,
+			wantK:        32,
+		},
+		{
+			name:         "goal_auto_unprofiled_caps_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalAuto},
+			wantFastAuto: true,
+			wantK:        8,
+		},
+		{
+			name:         "goal_balanced_balance_read_latency_caps_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalBalanced, BalanceProfile: compresspolicy.BalanceReadLatency},
+			wantFastAuto: false,
+			wantK:        8,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLeafPackFastAutoIntent(tc.intent); got != tc.wantFastAuto {
+				t.Fatalf("isLeafPackFastAutoIntent()=%t, want %t", got, tc.wantFastAuto)
+			}
+			dec := compresspolicy.Decision{Enabled: true, MaxFrameK: 8, TargetFrameBytes: 16 << 10}
+			if got := chooseLeafPackFrameK(tc.intent, dec, 32, prof, 64, 64*page.PageSize); got != tc.wantK {
+				t.Fatalf("chooseLeafPackFrameK(req=32)=%d, want %d", got, tc.wantK)
+			}
+		})
 	}
 }

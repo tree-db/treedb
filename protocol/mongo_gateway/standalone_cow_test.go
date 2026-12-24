@@ -405,7 +405,9 @@ func TestStandaloneNativeDictionaryCachePolicy(t *testing.T) {
 
 	// OpenBackend is the maintained tooling entry point: no live native cut is
 	// bypassed, and persisted format plus dictionary publication remain real.
-	maintenance, cleanup, err := treedb.OpenBackend(treedb.OptionsFor(opts.Profile, opts.Dir))
+	maintOpts := treedb.OptionsFor(opts.Profile, opts.Dir)
+	maintOpts.ValueLog.AllowOuterLeafZSTD = true
+	maintenance, cleanup, err := treedb.OpenBackend(maintOpts)
 	if err != nil {
 		t.Fatal(err)
 	}

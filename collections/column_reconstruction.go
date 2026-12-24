@@ -876,6 +876,11 @@ func columnDeclaredValueToJSON(value columnDeclaredValue) (any, error) {
 		return columnDeclaredPackedUintVectorToJSONArray(value)
 	case ColumnStoreValueUint32List:
 		return value.Uint32List, nil
+	case ColumnStoreValueStringList:
+		if value.StringList == nil {
+			return []string{}, nil
+		}
+		return value.StringList, nil
 	case ColumnStoreValueBytes:
 		return columnDeclaredBytesToJSONArray(value.Bytes), nil
 	case ColumnStoreValueAdjacencyList:

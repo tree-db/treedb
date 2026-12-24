@@ -71,6 +71,8 @@ func columnStoreSemanticLogicalType(valueType ColumnStoreValueType) (columnseman
 		return columnsemantics.LogicalPackedUint4Vector, true
 	case ColumnStoreValueUint32List:
 		return columnsemantics.LogicalUint32List, true
+	case ColumnStoreValueStringList:
+		return columnsemantics.LogicalStringList, true
 	case ColumnStoreValueBytes:
 		return columnsemantics.LogicalBytes, true
 	case ColumnStoreValueAdjacencyList:

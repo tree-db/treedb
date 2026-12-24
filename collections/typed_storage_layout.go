@@ -345,6 +345,21 @@ func NormalizeTypedStorageLayout(in TypedStorageLayout) (TypedStorageLayout, err
 					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_degree: only adjacency_list fields may set adjacency_degree", name)
 				}
 			}
+			if valueType == ColumnStoreValueStringList {
+				name := field.Name
+				if name == "" {
+					name = field.Path
+				}
+				if field.Nullable {
+					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q nullable string_list is unsupported", name)
+				}
+				if field.Owner != TypedStorageOwnerColumnPart {
+					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q string_list requires owner %q", name, TypedStorageOwnerColumnPart)
+				}
+				if field.AdjacencyDegree != 0 {
+					return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_degree: only adjacency_list fields may set adjacency_degree", name)
+				}
+			}
 			if valueType == ColumnStoreValueBytes {
 				name := field.Name
 				if name == "" {
@@ -401,7 +416,7 @@ func NormalizeTypedStorageLayout(in TypedStorageLayout) (TypedStorageLayout, err
 				}
 				return TypedStorageLayout{}, fmt.Errorf("collections: invalid typed-storage field %q adjacency_degree: only adjacency_list fields may set adjacency_degree", name)
 			}
-			if field.Dictionary && valueType != ColumnStoreValueString {
+			if field.Dictionary && valueType != ColumnStoreValueString && valueType != ColumnStoreValueStringList {
 				name := field.Name
 				if name == "" {
 					name = field.Path
@@ -698,6 +713,13 @@ func (l TypedStorageLayout) ensureTypedColumnPartSupported() error {
 			}
 			if field.AdjacencyDegree != 0 {
 				return fmt.Errorf("%w: uint32_list field %q requires adjacency_degree=0", ErrTypedStorageColumnPartUnsupported, field.Path)
+			}
+		case ColumnStoreValueStringList:
+			if field.Nullable {
+				return fmt.Errorf("%w: nullable string_list field %q", ErrTypedStorageColumnPartUnsupported, field.Path)
+			}
+			if field.AdjacencyDegree != 0 {
+				return fmt.Errorf("%w: string_list field %q requires adjacency_degree=0", ErrTypedStorageColumnPartUnsupported, field.Path)
 			}
 		case ColumnStoreValueBytes:
 			if field.Nullable {

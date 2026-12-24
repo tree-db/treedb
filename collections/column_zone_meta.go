@@ -75,6 +75,7 @@ const (
 	ColumnZoneOpGte
 	ColumnZoneOpIn
 	ColumnZoneOpLike
+	ColumnZoneOpContainsAny
 )
 
 // ColumnZonePredicate describes a conjunctive single-column predicate used to

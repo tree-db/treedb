@@ -497,6 +497,7 @@ type columnDeclaredValue struct {
 	BitsPerElement int
 	BytesPerRow    int
 	Uint32List     []uint32
+	StringList     []string
 	AdjacencyList  []uint32
 	Bytes          []byte
 	// StringBytes is used by physical scan/query hot paths as an asset-buffer
@@ -751,7 +752,7 @@ func columnDeclaredJSONParserValueSupported(valueType ColumnStoreValueType) bool
 		ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64,
 		ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
 		ColumnStoreValueFloat32, ColumnStoreValueDouble,
-		ColumnStoreValueString, ColumnStoreValueBytes,
+		ColumnStoreValueString, ColumnStoreValueStringList, ColumnStoreValueBytes,
 		ColumnStoreValueFloat32Vector:
 		return true
 	default:
@@ -928,6 +929,9 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 	exists := raw.valueType != jsonparser.NotExist
 	value := columnDeclaredValue{Type: col.ValueType, Present: exists}
 	if !exists || raw.valueType == jsonparser.Null {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			value.Null = true
 			return value, nil
@@ -1013,6 +1017,12 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 		if stringInterner != nil && stringInterner.err != nil {
 			return columnDeclaredValue{}, stringInterner.err
 		}
+	case ColumnStoreValueStringList:
+		values, err := parseColumnJSONParserStringList(raw, scratch, stringInterner)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.StringList = values
 	case ColumnStoreValueBytes:
 		values, err := parseColumnJSONParserBytes(raw)
 		if err != nil {
@@ -1041,6 +1051,47 @@ func columnJSONParserStringBytes(raw []byte, scratch *[]byte) ([]byte, error) {
 	}
 	*scratch = unescaped[:0]
 	return unescaped, nil
+}
+
+func parseColumnJSONParserStringList(raw jsonParserIndexValue, scratch *[]byte, stringInterner *columnDeclaredStringInterner) ([]string, error) {
+	if raw.valueType != jsonparser.Array {
+		return nil, fmt.Errorf("expected string_list array got %s", raw.valueType)
+	}
+	var (
+		out      []string
+		parseErr error
+	)
+	_, err := jsonparser.ArrayEach(raw.raw, func(elem []byte, dataType jsonparser.ValueType, _ int, err error) {
+		if parseErr != nil {
+			return
+		}
+		if err != nil {
+			parseErr = err
+			return
+		}
+		if dataType != jsonparser.String {
+			parseErr = fmt.Errorf("string_list[%d] expected string got %s", len(out), dataType)
+			return
+		}
+		unescaped, uerr := columnJSONParserStringBytes(elem, scratch)
+		if uerr != nil {
+			parseErr = fmt.Errorf("string_list[%d]: %w", len(out), uerr)
+			return
+		}
+		s := stringInterner.intern(unescaped)
+		if stringInterner != nil && stringInterner.err != nil {
+			parseErr = stringInterner.err
+			return
+		}
+		out = append(out, s)
+	})
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func parseColumnJSONParserBool(raw jsonParserIndexValue) (bool, error) {
@@ -1713,6 +1764,9 @@ func lookupColumnJSONPath(obj map[string]any, path string) (any, bool) {
 func convertColumnDeclaredValue(col ColumnStoreColumn, raw any, exists bool) (columnDeclaredValue, error) {
 	value := columnDeclaredValue{Type: col.ValueType, Present: exists}
 	if !exists || raw == nil {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			value.Null = true
 			return value, nil
@@ -1850,6 +1904,12 @@ func convertColumnDeclaredValue(col ColumnStoreColumn, raw any, exists bool) (co
 			return columnDeclaredValue{}, err
 		}
 		value.Uint32List = values
+	case ColumnStoreValueStringList:
+		values, err := convertJSONStringList(raw)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.StringList = values
 	case ColumnStoreValueBytes:
 		values, err := convertJSONBytes(raw)
 		if err != nil {
@@ -1925,6 +1985,25 @@ func convertJSONUint32List(raw any, label string) ([]uint32, error) {
 			return nil, fmt.Errorf("%s[%d]=%d outside uint32 range", label, i, v)
 		}
 		out[i] = uint32(v)
+	}
+	return out, nil
+}
+
+func convertJSONStringList(raw any) ([]string, error) {
+	values, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("expected string_list array got %T", raw)
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make([]string, len(values))
+	for i, rawValue := range values {
+		s, ok := rawValue.(string)
+		if !ok {
+			return nil, fmt.Errorf("string_list[%d] expected string got %T", i, rawValue)
+		}
+		out[i] = s
 	}
 	return out, nil
 }
@@ -2803,6 +2882,10 @@ func validateColumnDeclaredPhysicalValueShape(col ColumnStoreColumn, value colum
 	case ColumnStoreValueUint32List:
 		if !value.Present || value.Null {
 			return fmt.Errorf("uint32_list is non-null in v1")
+		}
+	case ColumnStoreValueStringList:
+		if !value.Present || value.Null {
+			return fmt.Errorf("string_list is non-null in v1")
 		}
 	case ColumnStoreValueBytes:
 		if !value.Present || value.Null {

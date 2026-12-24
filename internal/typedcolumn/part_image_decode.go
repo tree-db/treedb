@@ -251,10 +251,14 @@ func parseColumnPartImage(data []byte, totalBytes int) (ColumnPartImage, error) 
 	if err != nil {
 		return ColumnPartImage{}, err
 	}
+	if headerFlags&columnPartImageFlagPolicyReservedMask != 0 {
+		return ColumnPartImage{}, fmt.Errorf("typedcolumn: unsupported TCIM header flags 0x%04x", headerFlags)
+	}
 	return ColumnPartImage{
 		Version:          version,
 		AutoCodecProfile: autoProfile,
 		PolicyStamp:      policyStamp,
+		HasStringList:    (headerFlags & columnPartImageFlagStringList) != 0,
 		PartID:           partID,
 		Rows:             imageRows,
 		ManifestBytes:    int(manifestBytes),
@@ -340,6 +344,7 @@ func ColumnPartFromImageWithOptions(image ColumnPartImage, opts ColumnPartImageR
 			return nil, err
 		}
 	}
+	hasStringListCol := false
 	optionsColumns := make([]ColumnDefinition, 0, len(desc.Columns))
 	for _, columnDescriptor := range desc.Columns {
 		column, ok := columns[columnDescriptor.Name]
@@ -353,8 +358,21 @@ func ColumnPartFromImageWithOptions(image ColumnPartImage, opts ColumnPartImageR
 			}
 			column.Definition = def
 			columns[columnDescriptor.Name] = column
+		} else if def.Type == ColumnTypeStringList {
+			hasStringListCol = true
+			if !image.HasStringList {
+				return nil, fmt.Errorf("typedcolumn: part image contains string_list column %s without required feature flag", def.Name)
+			}
+			if def.Cardinality > maxCodeCardinality {
+				return nil, fmt.Errorf("typedcolumn: invalid string_list cardinality %d for %s", def.Cardinality, def.Name)
+			}
+			column.Definition = def
+			columns[columnDescriptor.Name] = column
 		}
 		optionsColumns = append(optionsColumns, def)
+	}
+	if image.HasStringList && !hasStringListCol {
+		return nil, fmt.Errorf("typedcolumn: part image sets string_list feature flag without any string_list column")
 	}
 	var aggregateMetadata map[string]AggregateMetadata
 	if opts.IncludeAggregateMetadata {
@@ -509,9 +527,9 @@ func decodeColumnPartDescriptorSection(data []byte) (ColumnPartDescriptor, map[s
 		if err != nil {
 			return ColumnPartDescriptor{}, nil, err
 		}
-		if columnType == ColumnTypeLowCardinalityCode {
+		if columnType == ColumnTypeLowCardinalityCode || columnType == ColumnTypeStringList {
 			if cardinality > maxCodeCardinality {
-				return ColumnPartDescriptor{}, nil, fmt.Errorf("typedcolumn: invalid low-cardinality cardinality %d for %s", cardinality, name)
+				return ColumnPartDescriptor{}, nil, fmt.Errorf("typedcolumn: invalid %s cardinality %d for %s", columnType, cardinality, name)
 			}
 		} else if cardinality != 0 {
 			return ColumnPartDescriptor{}, nil, fmt.Errorf("typedcolumn: column %s type=%s has cardinality %d", name, columnType, cardinality)
@@ -552,7 +570,7 @@ func decodeColumnPartDescriptorSection(data []byte) (ColumnPartDescriptor, map[s
 			if !ok || fixedWidthElements <= 0 || bitsPerElement != wantBits {
 				return ColumnPartDescriptor{}, nil, fmt.Errorf("typedcolumn: column %s type=%s requires positive fixed-width elements and bits_per_element=%d", name, columnType, wantBits)
 			}
-		case ColumnTypeUint32List:
+		case ColumnTypeUint32List, ColumnTypeStringList:
 			if bitsPerElement != 0 {
 				return ColumnPartDescriptor{}, nil, fmt.Errorf("typedcolumn: column %s type=%s requires bits_per_element=0", name, columnType)
 			}
@@ -629,7 +647,7 @@ func decodeColumnPartDescriptorSection(data []byte) (ColumnPartDescriptor, map[s
 				}
 				column.Definition.Encoding = encoding
 				column.Definition.Compression = CompressionNone
-			case ColumnTypeUint32List:
+			case ColumnTypeUint32List, ColumnTypeStringList:
 				column.Definition.Encoding = EncodingRawUint32OffsetsList
 				column.Definition.Compression = CompressionNone
 			case ColumnTypeBytes:
@@ -717,7 +735,7 @@ func validateDecodedColumnFixedWidthElements(name string, columnType ColumnType,
 				return fmt.Errorf("typedcolumn: column %s type=%s requires encoding=%s", name, columnType, wantEncoding)
 			}
 		}
-	case ColumnTypeUint32List:
+	case ColumnTypeUint32List, ColumnTypeStringList:
 		if bitsPerElement != 0 {
 			return fmt.Errorf("typedcolumn: column %s type=%s requires bits_per_element=0", name, columnType)
 		}
@@ -840,7 +858,7 @@ func validateDecodedColumnBlockDescriptor(desc ColumnPartDescriptor, column stri
 	if block.FirstGranule != firstGranule || block.LastGranule != lastGranule {
 		return fmt.Errorf("typedcolumn: descriptor column %s block %d granule range [%d,%d] want [%d,%d] for rows [%d,%d)", column, blockIndex, block.FirstGranule, block.LastGranule, firstGranule, lastGranule, block.FirstRow, block.FirstRow+block.RowCount)
 	}
-	if (columnType == ColumnTypeUint32List || columnType == ColumnTypeAdjacencyList) && block.Encoding == EncodingRawUint32OffsetsList {
+	if (columnType == ColumnTypeUint32List || columnType == ColumnTypeStringList || columnType == ColumnTypeAdjacencyList) && block.Encoding == EncodingRawUint32OffsetsList {
 		return validateDecodedOffsetsListColumnBlockDescriptor(column, blockIndex, fixedWidthElements, block)
 	}
 	if columnType == ColumnTypeBytes && block.Encoding == EncodingRawBytesOffsets {
@@ -1093,8 +1111,8 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 			return 0, fmt.Errorf("unsupported %s encoding/bits (%d,%d)", columnType, encoding, bitsPerElement)
 		}
 		return PackedUintPayloadBytes(rows, fixedWidthElements, bitsPerElement)
-	case ColumnTypeUint32List:
-		return 0, fmt.Errorf("unsupported uint32_list encoding %d", encoding)
+	case ColumnTypeUint32List, ColumnTypeStringList:
+		return 0, fmt.Errorf("unsupported %s encoding %d", columnType, encoding)
 	case ColumnTypeBytes:
 		return 0, fmt.Errorf("unsupported bytes encoding %d", encoding)
 	case ColumnTypeAdjacencyList:
@@ -3025,7 +3043,7 @@ func (i ColumnPartImage) DictionaryValuesAtCodesWithCardinalities(codes map[stri
 func LowCardinalityColumnCardinalities(columns map[string]ColumnPartColumn) (map[string]uint32, error) {
 	lowCardinality := make(map[string]uint32)
 	for name, column := range columns {
-		if column.Definition.Type != ColumnTypeLowCardinalityCode {
+		if column.Definition.Type != ColumnTypeLowCardinalityCode && column.Definition.Type != ColumnTypeStringList {
 			continue
 		}
 		cardinality, err := imageColumnCardinalityForDescriptor(ColumnPartColumnDescriptor{
@@ -3035,7 +3053,7 @@ func LowCardinalityColumnCardinalities(columns map[string]ColumnPartColumn) (map
 		if err != nil {
 			return nil, err
 		}
-		if cardinality == 0 && column.Definition.Encoding == EncodingNullableInt64 {
+		if cardinality == 0 && (column.Definition.Encoding == EncodingNullableInt64 || column.Definition.Type == ColumnTypeStringList) {
 			continue
 		}
 		lowCardinality[name] = cardinality
@@ -5497,7 +5515,7 @@ func (i ColumnPartImage) lowCardinalityColumnCardinalities() (map[string]uint32,
 	}
 	lowCardinality := make(map[string]uint32)
 	for name, column := range columns {
-		if column.Definition.Type != ColumnTypeLowCardinalityCode {
+		if column.Definition.Type != ColumnTypeLowCardinalityCode && column.Definition.Type != ColumnTypeStringList {
 			continue
 		}
 		cardinality, err := imageColumnCardinalityForDescriptor(ColumnPartColumnDescriptor{
@@ -5507,7 +5525,7 @@ func (i ColumnPartImage) lowCardinalityColumnCardinalities() (map[string]uint32,
 		if err != nil {
 			return nil, err
 		}
-		if cardinality == 0 && column.Definition.Encoding == EncodingNullableInt64 {
+		if cardinality == 0 && (column.Definition.Encoding == EncodingNullableInt64 || column.Definition.Type == ColumnTypeStringList) {
 			continue
 		}
 		lowCardinality[name] = cardinality
@@ -6581,6 +6599,8 @@ func columnTypeFromCode(code uint16) (ColumnType, error) {
 		return ColumnTypeFloat64, nil
 	case 8:
 		return ColumnTypeUint32List, nil
+	case 34:
+		return ColumnTypeStringList, nil
 	case 9:
 		return ColumnTypeBytes, nil
 	case 10:

@@ -771,7 +771,7 @@ func typedColumnPublicationShouldUsePerColumnDictBlocks(part *typedColumnAdapter
 func typedColumnPublicationDictionaryModes(fields []TypedStorageField) map[string]typedColumnAdapterDictionaryMode {
 	modes := make(map[string]typedColumnAdapterDictionaryMode)
 	for _, field := range fields {
-		if field.ValueType != "string" {
+		if field.ValueType != ColumnStoreValueString && field.ValueType != ColumnStoreValueStringList {
 			continue
 		}
 		name := field.Name

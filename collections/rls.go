@@ -47,6 +47,8 @@ const (
 	RLSPredicateEq RLSPredicateOp = iota + 1
 	// RLSPredicateIn requires a document/column field to match one of a non-empty literal set.
 	RLSPredicateIn
+	// RLSPredicateContainsAny requires a string_list array field to contain at least one element in StrVals.
+	RLSPredicateContainsAny
 )
 
 // RLSPredicate describes a single declarative, pushable Row-Level Security
@@ -93,6 +95,8 @@ func (p RLSPredicate) ToZonePredicate(colName string) (ColumnZonePredicate, bool
 			return ColumnZonePredicate{}, false
 		}
 		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpIn, IsString: true, StrSet: p.StrVals}, true
+	case RLSPredicateContainsAny:
+		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpContainsAny, IsString: true, StrSet: p.StrVals}, true
 	}
 	return ColumnZonePredicate{}, false
 }
@@ -434,6 +438,10 @@ func (c *Collection) ResolveRLSRead(ctx context.Context) (RLSResolvedRead, error
 				if (ep.IsInt64 && len(ep.IntVals) == 0) || (!ep.IsInt64 && len(ep.StrVals) == 0) {
 					return RLSResolvedRead{}, ErrRLSDenied
 				}
+			case RLSPredicateContainsAny:
+				if ep.IsInt64 {
+					return RLSResolvedRead{}, ErrRLSDenied
+				}
 			default:
 				return RLSResolvedRead{}, ErrRLSDenied
 			}
@@ -516,6 +524,12 @@ func matchRLSDocPredicates(doc []byte, format DocumentFormat, preds []RLSPredica
 	for _, pred := range preds {
 		if pred.Field == "" {
 			return false
+		}
+		if pred.Op == RLSPredicateContainsAny {
+			if pred.IsInt64 || !matchRLSStringListContainsAny(doc, format, pred.Field, pred.StrVals) {
+				return false
+			}
+			continue
 		}
 		if pred.IsInt64 {
 			iv, ok := extractRLSInt64Value(doc, format, pred.Field)
@@ -752,7 +766,7 @@ func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
 		return false
 	}
 	if a.IsString {
-		if a.Op == ColumnZoneOpIn {
+		if a.Op == ColumnZoneOpIn || a.Op == ColumnZoneOpContainsAny {
 			return len(a.StrSet) == len(b.StrSet) && rlsStringSliceSubset(a.StrSet, b.StrSet) && rlsStringSliceSubset(b.StrSet, a.StrSet)
 		}
 		return a.StrVal == b.StrVal
@@ -1153,6 +1167,119 @@ func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
 		return string(unescaped), true
 	}
 	return string(val), true
+}
+
+func matchRLSStringListContainsAny(doc []byte, format DocumentFormat, field string, want []string) bool {
+	if len(doc) == 0 || field == "" || len(want) == 0 {
+		return false
+	}
+	isBSON := format == DocumentFormatBSON || (format == "" && looksLikeBSONDoc(doc))
+	if isBSON {
+		return matchRLSStringListContainsAnyBSON(doc, field, want)
+	}
+	if matched, handled := matchRLSStringListContainsAnyJSON(doc, field, want); handled {
+		return matched
+	}
+	if format != DocumentFormatJSON && looksLikeBSONDoc(doc) {
+		return matchRLSStringListContainsAnyBSON(doc, field, want)
+	}
+	return false
+}
+
+func matchRLSStringListContainsAnyBSON(doc []byte, field string, want []string) bool {
+	var (
+		rv  bson.RawValue
+		err error
+	)
+	if strings.IndexByte(field, '.') < 0 {
+		rv, err = bson.Raw(doc).LookupErr(field)
+	} else {
+		rv, err = bson.Raw(doc).LookupErr(strings.Split(field, ".")...)
+	}
+	if err != nil || rv.Type != bson.TypeArray {
+		return false
+	}
+	vals, err := rv.Array().Values()
+	if err != nil {
+		return false
+	}
+	matched := false
+	for _, elem := range vals {
+		if elem.Type != bson.TypeString {
+			return false
+		}
+		if !matched && rlsStringSliceContains(want, elem.StringValue()) {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func matchRLSStringListContainsAnyJSON(doc []byte, field string, want []string) (matched bool, handled bool) {
+	if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+		raw, ok := extractJSONLastKeyValueFallback(doc, field)
+		if !ok {
+			return false, true
+		}
+		arr, isArr := raw.([]any)
+		if !isArr {
+			return false, true
+		}
+		found := false
+		for _, elem := range arr {
+			s, isStr := elem.(string)
+			if !isStr {
+				return false, true
+			}
+			if !found && rlsStringSliceContains(want, s) {
+				found = true
+			}
+		}
+		return found, true
+	}
+	val, dataType, ok, err := extractJSONLastKeyValue(doc, field)
+	if err != nil || !ok {
+		return false, false
+	}
+	if dataType != jsonparser.Array {
+		return false, true
+	}
+	var (
+		found   bool
+		invalid bool
+		scratch []byte
+	)
+	_, arrErr := jsonparser.ArrayEach(val, func(elem []byte, elemType jsonparser.ValueType, _ int, elemErr error) {
+		if invalid {
+			return
+		}
+		if elemErr != nil || elemType != jsonparser.String {
+			invalid = true
+			return
+		}
+		if found {
+			return
+		}
+		if bytes.IndexByte(elem, '\\') >= 0 {
+			unescaped, uerr := unescapeJSONStringExact(elem, scratch[:0])
+			if uerr != nil {
+				invalid = true
+				return
+			}
+			scratch = unescaped[:0]
+			elem = unescaped
+		}
+		for _, w := range want {
+			if len(elem) == len(w) && string(elem) == w {
+				found = true
+				break
+			}
+		}
+	})
+	if invalid || arrErr != nil {
+		return false, true
+	}
+	return found, true
 }
 
 // rlsTrustsSecondaryTenantIndex reports whether a secondary index on the

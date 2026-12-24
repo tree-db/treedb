@@ -40,6 +40,7 @@ type ReadAheadWindow struct {
 	txSavedActive int
 	txSavedClock  uint64
 	txPinned      [readAheadWindowSlots]bool
+	txSavedTicks  [readAheadWindowSlots]uint64
 }
 
 // Reset clears all cached ranges and file bindings while preserving the
@@ -56,6 +57,7 @@ func (w *ReadAheadWindow) Reset() {
 	}
 	clear(w.slots[:])
 	clear(w.txPinned[:])
+	clear(w.txSavedTicks[:])
 	w.active = 0
 	w.clock = 0
 	w.txActive = false
@@ -76,6 +78,7 @@ func (w *ReadAheadWindow) beginSpeculative() {
 	w.txSavedClock = w.clock
 	for i := 0; i < readAheadWindowSlots; i++ {
 		w.txPinned[i] = w.slots[i].base != nil && w.slots[i].end > w.slots[i].start
+		w.txSavedTicks[i] = w.slots[i].tick
 	}
 }
 
@@ -155,6 +158,8 @@ func (w *ReadAheadWindow) rollbackSpeculative() {
 	for i := 0; i < readAheadWindowSlots; i++ {
 		if !w.txPinned[i] {
 			w.slots[i] = readAheadWindowSlot{}
+		} else {
+			w.slots[i].tick = w.txSavedTicks[i]
 		}
 	}
 	for i := readAheadWindowSlots; i < readAheadWindowTotalSlots; i++ {
@@ -167,6 +172,7 @@ func (w *ReadAheadWindow) rollbackSpeculative() {
 	w.clock = w.txSavedClock
 	w.txActive = false
 	clear(w.txPinned[:])
+	clear(w.txSavedTicks[:])
 }
 
 func (w *ReadAheadWindow) isSlotPinnedLocked(i int) bool {

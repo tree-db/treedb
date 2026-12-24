@@ -3,6 +3,7 @@ package valuelog
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -151,6 +152,11 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 			return ErrCorrupt
 		}
 	}
+	if !verifyCRC && int(valueLen) > readAheadWindowSlotBytes {
+		if done, err := f.tryReadAtSparsePlainGroupedBatch(ra, start, valueLen, ptrs, dst); done {
+			return err
+		}
+	}
 	payloadScratch := getDecodeScratch(int(valueLen))
 	payload := payloadScratch[:int(valueLen)]
 	if _, err := ra.ReadAt(payload, start+HeaderSize); err != nil {
@@ -160,6 +166,103 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 	err := f.appendGroupedRecordBatchFromRecord(header[:], payload, ptrs, verifyCRC, dst)
 	putDecodeScratch(payloadScratch)
 	return err
+}
+
+// tryReadAtSparsePlainGroupedBatch avoids reading and allocating a full
+// multi-128KiB payload when checksums are disabled and the grouped frame is a
+// plain uncompressed, unencrypted frame without a value-pointer summary. It
+// reads only the compact frame prefix and the requested sub-value slices
+// (reusing already-read slices for duplicate sub-indices), preserving
+// ReadAheadWindow hits for buffered sub-values.
+func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, valueLen uint32, ptrs []page.ValuePtr, dst [][]byte) (bool, error) {
+	if int(valueLen) < FrameHeaderSize {
+		return true, ErrCorrupt
+	}
+	var fh [FrameHeaderSize]byte
+	if _, err := ra.ReadAt(fh[:], start+HeaderSize); err != nil {
+		return true, err
+	}
+	if fh[0] != FrameVersion {
+		return true, ErrCorrupt
+	}
+	// Only handle plain frames (no compression, no encryption, no summary).
+	if fh[1] != 0 {
+		return false, nil
+	}
+	k := int(fh[2])
+	if k <= 0 || k > MaxFrameK {
+		return true, ErrCorrupt
+	}
+	ridBytes := k * 8
+	offsetBytes := (k + 1) * 4
+	prefixLen := FrameHeaderSize + ridBytes + offsetBytes
+	if int(valueLen) < prefixLen {
+		return true, ErrCorrupt
+	}
+	var metaBuf [FrameHeaderSize + MaxFrameK*8 + (MaxFrameK+1)*4]byte
+	meta := metaBuf[:prefixLen]
+	copy(meta[:FrameHeaderSize], fh[:])
+	if _, err := ra.ReadAt(meta[FrameHeaderSize:], start+HeaderSize+FrameHeaderSize); err != nil {
+		return true, err
+	}
+	ridOff := FrameHeaderSize
+	for i := 0; i < k; i++ {
+		if binary.LittleEndian.Uint64(meta[ridOff:ridOff+8]) == 0 {
+			return true, ErrCorrupt
+		}
+		ridOff += 8
+	}
+	var offsets [MaxFrameK + 1]uint32
+	offPos := FrameHeaderSize + ridBytes
+	prev := uint32(0)
+	for i := 0; i <= k; i++ {
+		cur := binary.LittleEndian.Uint32(meta[offPos : offPos+4])
+		if cur < prev {
+			return true, ErrCorrupt
+		}
+		offsets[i] = cur
+		prev = cur
+		offPos += 4
+	}
+	if uint64(prefixLen)+uint64(offsets[k]) != uint64(valueLen) {
+		return true, ErrCorrupt
+	}
+	for _, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if sub < 0 || sub >= k {
+			return true, ErrCorrupt
+		}
+	}
+
+	rawBase := start + HeaderSize + int64(prefixLen)
+	var seenIdx [MaxFrameK]int
+	for i := range seenIdx {
+		seenIdx[i] = -1
+	}
+	for j, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if prevJ := seenIdx[sub]; prevJ >= 0 {
+			dst[j] = append(dst[j][:0], dst[prevJ]...)
+			continue
+		}
+		valStart := offsets[sub]
+		valEnd := offsets[sub+1]
+		valLen := int(valEnd - valStart)
+		buf := dst[j][:0]
+		if cap(buf) < valLen {
+			buf = make([]byte, valLen)
+		} else {
+			buf = buf[:valLen]
+		}
+		if valLen > 0 {
+			if _, err := ra.ReadAt(buf, rawBase+int64(valStart)); err != nil {
+				return true, err
+			}
+		}
+		dst[j] = buf
+		seenIdx[sub] = j
+	}
+	return true, nil
 }
 
 func parseGroupedFramePayloadAll(payload []byte) (FrameHeader, int, [MaxFrameK + 1]uint32, uint32, []byte, error) {

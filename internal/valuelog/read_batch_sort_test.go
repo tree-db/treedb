@@ -564,6 +564,183 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 	}
 }
 
+func TestReadUnsafeAppendBatchWithWindow_RollbackRestoresSlotRecencyOrder(t *testing.T) {
+	dir := t.TempDir()
+	// Create 25 segments: 24 fill the window, segment 25 triggers an eviction
+	// during caller-order retry after a failed reordered batch.
+	const totalSegs = readAheadWindowSlots + 1
+	files := make(map[uint32]*File, totalSegs)
+	segPtrs := make([]page.ValuePtr, totalSegs)
+	var seg0Ptrs []page.ValuePtr
+	for sIdx := 0; sIdx < totalSegs; sIdx++ {
+		fileID, err := EncodeFileID(255, uint32(sIdx+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID %d: %v", sIdx, err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("value-l255-%06d.log", sIdx+1))
+		w, err := NewWriter(path, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter %d: %v", sIdx, err)
+		}
+		w.SetBlockCompression(BlockCodecNone, false)
+		if sIdx == 0 {
+			p0, err := w.AppendFrame(0, nil, []Record{{RID: 1, Value: bytes.Repeat([]byte("a"), 256)}})
+			if err != nil {
+				t.Fatalf("AppendFrame s0 f0: %v", err)
+			}
+			p1, err := w.AppendFrame(0, nil, []Record{{RID: 2, Value: bytes.Repeat([]byte("b"), 256)}})
+			if err != nil {
+				t.Fatalf("AppendFrame s0 f1: %v", err)
+			}
+			seg0Ptrs = []page.ValuePtr{p0[0], p1[0]}
+			segPtrs[sIdx] = p0[0]
+		} else {
+			p, err := w.AppendFrame(0, nil, []Record{{RID: uint64(10 + sIdx), Value: bytes.Repeat([]byte("x"), 256)}})
+			if err != nil {
+				t.Fatalf("AppendFrame s%d: %v", sIdx, err)
+			}
+			segPtrs[sIdx] = p[0]
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close %d: %v", sIdx, err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile %d: %v", sIdx, err)
+		}
+		if sIdx == 0 {
+			// Corrupt frame 1 of segment 0 so the reordered pass reads seg0[0]
+			// (touching slot 0's tick) and then fails on seg0[1] with ErrCorrupt.
+			raw[int(seg0Ptrs[1].Offset)+16] ^= 0xff
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatalf("WriteFile corrupt s0: %v", err)
+			}
+		}
+		osFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open %d: %v", sIdx, err)
+		}
+		t.Cleanup(func() { _ = osFile.Close() })
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat %d: %v", sIdx, err)
+		}
+		f := &File{
+			ID:   fileID,
+			Path: path,
+			remote: &remoteSegmentSource{
+				reader: osFile,
+				size:   info.Size(),
+				path:   path,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		files[fileID] = f
+	}
+	set := &Set{Files: files}
+
+	// Build two identically warmed 24-slot windows (slot 0 is LRU, slot 23 is MRU).
+	var winRetry, winInOrder ReadAheadWindow
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(segPtrs[:readAheadWindowSlots], nil, &winRetry); err != nil {
+		t.Fatalf("warm winRetry: %v", err)
+	}
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(segPtrs[:readAheadWindowSlots], nil, &winInOrder); err != nil {
+		t.Fatalf("warm winInOrder: %v", err)
+	}
+
+	// Caller asks for seg24 (new segment, must evict LRU slot 0), then seg0[0],
+	// then corrupt seg0[1]. Non-monotonic (seg24 > seg0) triggers reordered pass
+	// which touches seg0[0] first before failing on seg0[1].
+	batch := []page.ValuePtr{segPtrs[readAheadWindowSlots], seg0Ptrs[0], seg0Ptrs[1]}
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, &winRetry); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("reordered retry err=%v, want ErrCorrupt", err)
+	}
+	if _, err := set.readUnsafeAppendBatchInOrderWithWindow(batch, make([][]byte, len(batch)), &winInOrder); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("in-order err=%v, want ErrCorrupt", err)
+	}
+	// Eviction order after rollback must match the caller-order-only run identically.
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if winRetry.slots[i].fileID != winInOrder.slots[i].fileID {
+			t.Fatalf("slot %d fileID mismatch after rollback: got %d want %d", i, winRetry.slots[i].fileID, winInOrder.slots[i].fileID)
+		}
+	}
+}
+
+func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l255-000001.log")
+	fileID, err := EncodeFileID(255, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(BlockCodecNone, false)
+	// Build an uncompressed plain frame > 128 KiB (8 x 32 KiB = 256 KiB).
+	const k = 8
+	recs := make([]Record, k)
+	want := make([][]byte, k)
+	for i := 0; i < k; i++ {
+		v := bytes.Repeat([]byte{byte('a' + i)}, 32<<10)
+		recs[i] = Record{RID: uint64(i + 1), Value: v}
+		want[i] = v
+	}
+	ptrs, err := w.AppendFrame(0, nil, recs)
+	if err != nil {
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	osFile, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = osFile.Close() }()
+	info, err := osFile.Stat()
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	cra := &countingReaderAt{r: osFile}
+	f := &File{
+		ID:   fileID,
+		Path: path,
+		remote: &remoteSegmentSource{
+			reader: cra,
+			size:   info.Size(),
+			path:   path,
+		},
+	}
+	f.fileSize.Store(info.Size())
+	set := &Set{
+		Files:               map[uint32]*File{fileID: f},
+		disableReadChecksum: true,
+	}
+
+	// Warm the 128 KiB window at the start of the frame (covers header, prefix, and sub 0).
+	var win ReadAheadWindow
+	if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs[0]}, nil, &win); err != nil {
+		t.Fatalf("warm sub 0: %v", err)
+	}
+	callsAfterWarm := cra.calls.Load()
+
+	// Duplicate pointers to sub 0 (already buffered inside win!) must be served
+	// selectively from win with 0 additional backing ReadAt calls instead of
+	// bypassing win with a 256 KiB full-payload read.
+	got, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{ptrs[0], ptrs[0]}, nil, &win)
+	if err != nil {
+		t.Fatalf("selective unchecked batch: %v", err)
+	}
+	if !bytes.Equal(got[0], want[0]) || !bytes.Equal(got[1], want[0]) {
+		t.Fatalf("payload mismatch from selective unchecked plain frame batch")
+	}
+	if delta := cra.calls.Load() - callsAfterWarm; delta != 0 {
+		t.Fatalf("expected 0 backing ReadAt calls for buffered sparse plain sub-value, got %d", delta)
+	}
+}
+
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "value-l255-000001.log")

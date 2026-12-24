@@ -467,6 +467,8 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	var scannedSeq uint64
 	var recoverableRoots *RecoverableRootSet
 	revalContentionRetries := 0
+	didDirectoryRefresh := false
+	var stagedFileSizes map[uint32]int64
 	defer func() {
 		if recoverableRoots != nil {
 			recoverableRoots.Release()
@@ -501,6 +503,24 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 						// O(segments) lookup cannot be starved by continuous
 						// foreground writes.
 						lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook()
+						if lockedFastPath && !didDirectoryRefresh {
+							// Stage directory discovery and os.Stat size
+							// accounting outside durablePublishMu and
+							// publishPrepareMu so the warm-ledger critical
+							// section performs only in-memory checks.
+							if err := vm.Refresh(); err != nil {
+								return stats, err
+							}
+							didDirectoryRefresh = true
+							if preSet := valueLogGCPostRefreshCurrentSetNoRefresh(vm); preSet != nil {
+								preFiles := db.valueOnlyValueLogFiles(preSet.Files)
+								stagedFileSizes = make(map[uint32]int64, len(preFiles))
+								for id, f := range preFiles {
+									stagedFileSizes[id] = fileSize(f)
+								}
+								_ = vm.Release(preSet)
+							}
+						}
 						fastPathDurableHeld := false
 						if lockedFastPath {
 							recoverableRoots, fastPathDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
@@ -992,7 +1012,26 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	}()
 	var candidates map[uint32]candidate
 	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
-	didDirectoryRefresh := false
+	lookupFileSize := func(id uint32, f *valuelog.File) int64 {
+		if sz, ok := stagedFileSizes[id]; ok {
+			return sz
+		}
+		if finalDurableHeld {
+			if f == nil {
+				return 0
+			}
+			if f.IsRemote() {
+				return f.RemoteSize()
+			}
+			return f.SizeBestEffort()
+		}
+		sz := fileSize(f)
+		if stagedFileSizes == nil {
+			stagedFileSizes = make(map[uint32]int64)
+		}
+		stagedFileSizes[id] = sz
+		return sz
+	}
 
 	// Re-run candidate classification if final durable-root revalidation had to
 	// release and reacquire publishPrepareMu due to durable contention. We keep
@@ -1095,13 +1134,13 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 				}
 				if f != nil && f.IsRemote() {
 					stats.RemoteImmutableSkippedSegments++
-					stats.RemoteImmutableSkippedBytes += fileSize(f)
+					stats.RemoteImmutableSkippedBytes += lookupFileSize(id, f)
 					if opts.observedSourceOutcomeOut != nil {
 						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d remote=1", ErrValueLogZombieDeferred, id)
 					}
 					continue
 				}
-				size := fileSize(f)
+				size := lookupFileSize(id, f)
 				stats.ObservedSourceSegments++
 				stats.ObservedSourceBytes += size
 				stats.SegmentsTotal++
@@ -1211,7 +1250,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 				if err := ctx.Err(); err != nil {
 					return stats, err
 				}
-				size := fileSize(f)
+				size := lookupFileSize(id, f)
 				observed := false
 				if _, ok := observedSourceIDs[id]; ok {
 					observed = true

@@ -1074,6 +1074,9 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 				maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
 			}, !maintenanceLocked)
 			stats.ValueLogGC = gc
+			if err == nil && gc.AbortedStaleScan {
+				return ErrRecoverableRootSetStale
+			}
 			return err
 		}); err != nil {
 			return stats, err
@@ -1382,6 +1385,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			}
 			stats.ValueLogGC.SegmentsDeleted += gc.SegmentsDeleted
 			stats.ValueLogGC.BytesDeleted += gc.BytesDeleted
+			if gc.AbortedStaleScan {
+				stats.ValueLogGC.AbortedStaleScan = true
+				return ErrRecoverableRootSetStale
+			}
 			return nil
 		}); err != nil {
 			return stats, err
@@ -2482,6 +2489,9 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 					maxStaleRetries: compactStorageValueLogGCMaxStaleRetries,
 				}, lockMaintenance)
 				stats.ValueLogGC = gc
+				if err == nil && gc.AbortedStaleScan {
+					return ErrRecoverableRootSetStale
+				}
 				return err
 			}); err != nil {
 				return err

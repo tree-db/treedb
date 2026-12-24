@@ -950,6 +950,34 @@ func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.
 	})
 	defer restoreScan()
 
+	var statUnderDurable atomic.Int64
+	var gcEnteredMarkZombie atomic.Bool
+	database.testValueLogGCMarkZombieHook = func(uint32) error {
+		gcEnteredMarkZombie.Store(true)
+		return nil
+	}
+	defer func() { database.testValueLogGCMarkZombieHook = nil }()
+
+	fileSizeHook.mu.Lock()
+	origFileSizeHook := fileSizeHook.fn
+	fileSizeHook.fn = func(uint32) {
+		if gcEnteredMarkZombie.Load() {
+			return
+		}
+		database.durablePublishMu.mu.Lock()
+		held := database.durablePublishMu.locked
+		database.durablePublishMu.mu.Unlock()
+		if held {
+			statUnderDurable.Add(1)
+		}
+	}
+	fileSizeHook.mu.Unlock()
+	defer func() {
+		fileSizeHook.mu.Lock()
+		fileSizeHook.fn = origFileSizeHook
+		fileSizeHook.mu.Unlock()
+	}()
+
 	// Launch a serialized publisher while warm-ledger GC is classifying
 	// candidates; because warm GC retains its durable turn through final
 	// validation, the publisher must queue behind GC rather than taking
@@ -1002,6 +1030,9 @@ func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.
 	}
 	if got := refScans.Load(); got != 0 {
 		t.Fatalf("expected 0 cold ref scans on warm-ledger GC, got %d", got)
+	}
+	if got := statUnderDurable.Load(); got != 0 {
+		t.Fatalf("expected 0 fileSize/os.Stat calls while durablePublishMu was held, got %d", got)
 	}
 	if stats.SegmentsDeleted != 1 {
 		t.Fatalf("SegmentsDeleted=%d want 1 (stats=%+v)", stats.SegmentsDeleted, stats)

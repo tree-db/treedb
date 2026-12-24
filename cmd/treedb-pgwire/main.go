@@ -30,12 +30,13 @@ func main() {
 }
 
 type pgwireCLIOptions struct {
-	network       string
-	addr          string
-	storeOpts     treedb.Options
-	docFormat     collections.DocumentFormat
-	defaultEngine string
-	maxFrameBytes int
+	network                   string
+	addr                      string
+	storeOpts                 treedb.Options
+	docFormat                 collections.DocumentFormat
+	defaultEngine             string
+	defaultCompressionProfile treedb.CompressionBalanceProfile
+	maxFrameBytes             int
 }
 
 func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
@@ -50,14 +51,27 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
 	benchTuning := fs.Bool("bench-tuning", false, "apply postgres_fdw REPORT.md storage tuning (PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard)")
+	compressionProfile := fs.String("compression-profile", "", "semantic compression balance profile: auto, fastest_prefer_speed, read_latency, balanced_prefer_fast, balanced, read_heavy_full_section, best_compression_bounded_slow, or off")
+	compressionGoal := fs.String("compression-goal", "", "alias for -compression-profile")
 
 	if err := fs.Parse(args); err != nil {
 		return pgwireCLIOptions{}, err
 	}
 
+	compProfile, compSet, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
+		return pgwireCLIOptions{}, err
+	}
 	opts, err := durabilityOptions(*durability, *dir, *benchTuning)
 	if err != nil {
 		return pgwireCLIOptions{}, err
+	}
+	if compSet {
+		opts.ValueLog.BalanceProfile = compProfile
+		if *benchTuning {
+			opts.ValueLog.CompressionGoal = treedb.CompressionGoalAuto
+			opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
+		}
 	}
 	opts.MaxWALBytes = *maxWALBytes
 	if *maxCOWGenBytes > 0 {
@@ -80,13 +94,45 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		return pgwireCLIOptions{}, err
 	}
 	return pgwireCLIOptions{
-		network:       *network,
-		addr:          *addr,
-		storeOpts:     opts,
-		docFormat:     docFormat,
-		defaultEngine: eng,
-		maxFrameBytes: *maxFrameBytes,
+		network:                   *network,
+		addr:                      *addr,
+		storeOpts:                 opts,
+		docFormat:                 docFormat,
+		defaultEngine:             eng,
+		defaultCompressionProfile: compProfile,
+		maxFrameBytes:             *maxFrameBytes,
 	}, nil
+}
+
+func parseCompressionProfileFlags(profileRaw, goalRaw string) (treedb.CompressionBalanceProfile, bool, error) {
+	pTrim := strings.TrimSpace(profileRaw)
+	gTrim := strings.TrimSpace(goalRaw)
+	if pTrim == "" && gTrim == "" {
+		return treedb.CompressionBalanceAuto, false, nil
+	}
+	var (
+		profile treedb.CompressionBalanceProfile
+		has     bool
+	)
+	if pTrim != "" {
+		p, err := treedb.ParseCompressionBalanceProfile(pTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-profile %q: %w", profileRaw, err)
+		}
+		profile = p
+		has = true
+	}
+	if gTrim != "" {
+		g, err := treedb.ParseCompressionBalanceProfile(gTrim)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("invalid -compression-goal %q: %w", goalRaw, err)
+		}
+		if has && g != profile {
+			return treedb.CompressionBalanceAuto, false, fmt.Errorf("conflicting -compression-profile (%s) and -compression-goal (%s)", profile, g)
+		}
+		profile = g
+	}
+	return profile, true, nil
 }
 
 func run(args []string) (retErr error) {
@@ -101,9 +147,10 @@ func run(args []string) (retErr error) {
 	}
 
 	srv := pgwire.New(mgr, pgwire.Config{
-		DefaultEngine: cfg.defaultEngine,
-		DefaultFormat: cfg.docFormat,
-		MaxFrameBytes: cfg.maxFrameBytes,
+		DefaultEngine:             cfg.defaultEngine,
+		DefaultFormat:             cfg.docFormat,
+		DefaultCompressionProfile: cfg.defaultCompressionProfile,
+		MaxFrameBytes:             cfg.maxFrameBytes,
 	})
 
 	ln, err := srv.Listen(cfg.network, cfg.addr)

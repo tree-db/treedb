@@ -4267,7 +4267,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if ifExists {
 		return nil, fmt.Errorf("%w: ALTER TABLE IF EXISTS is only supported for ATTACH/DETACH PARTITION", ErrUnsupportedSQL)
 	}
-	if p.cur.Kind == TokDrop || p.cur.Kind == TokAlter {
+	if p.cur.Kind == TokDrop || p.cur.Kind == TokAlter || p.cur.Kind == TokSet || p.isIdentWord("RESET") {
 		return p.parseAlterTableActions(tbl)
 	}
 	if p.cur.Kind != TokAdd {
@@ -4318,7 +4318,8 @@ func (p *parser) parseAlter() (Stmt, error) {
 	return &AlterTableAddColumnStmt{Table: tbl, IfNotExists: ifNotExists, Column: col}, nil
 }
 
-// parseAlterTableActions parses comma-separated DROP [COLUMN] and ALTER [COLUMN] actions.
+// parseAlterTableActions parses comma-separated DROP [COLUMN], ALTER [COLUMN],
+// SET (...), and RESET (...) actions.
 func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 	stmt := &AlterTableStmt{Table: tbl}
 	for {
@@ -4328,10 +4329,14 @@ func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 			act, err = p.parseAlterDropColumn()
 		} else if p.cur.Kind == TokAlter {
 			act, err = p.parseAlterColumn()
+		} else if p.cur.Kind == TokSet {
+			act, err = p.parseAlterSetOptions()
+		} else if p.isIdentWord("RESET") {
+			act, err = p.parseAlterResetOptions()
 		} else if p.cur.Kind == TokAdd {
 			return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN cannot be combined with other actions", ErrUnsupportedSQL)
 		} else {
-			return nil, fmt.Errorf("%w: expected DROP or ALTER action, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			return nil, fmt.Errorf("%w: expected DROP, ALTER, SET, or RESET action, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
 		if err != nil {
 			return nil, err
@@ -4345,6 +4350,79 @@ func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 		}
 		p.advance()
 	}
+}
+
+func (p *parser) parseAlterSetOptions() (AlterTableAction, error) {
+	p.advance() // SET
+	if _, err := p.expect(TokLParen); err != nil {
+		return AlterTableAction{}, err
+	}
+	if p.cur.Kind == TokRParen {
+		return AlterTableAction{}, fmt.Errorf("%w: ALTER TABLE SET option list cannot be empty", ErrSyntax)
+	}
+	var opts []DDLOption
+	seen := make(map[string]struct{}, 4)
+	for {
+		key, err := p.expectIdent()
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		normKey := strings.ToLower(strings.TrimSpace(key))
+		if _, dup := seen[normKey]; dup {
+			return AlterTableAction{}, fmt.Errorf("%w: duplicate ALTER TABLE SET option %q", ErrSyntax, normKey)
+		}
+		seen[normKey] = struct{}{}
+		if _, err := p.expect(TokEq); err != nil {
+			return AlterTableAction{}, err
+		}
+		val, err := p.parseDDLOptionScalar()
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		opts = append(opts, DDLOption{Key: normKey, Value: val})
+		if p.cur.Kind == TokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return AlterTableAction{}, err
+	}
+	return AlterTableAction{Kind: AlterActionSetOptions, Options: opts}, nil
+}
+
+func (p *parser) parseAlterResetOptions() (AlterTableAction, error) {
+	p.advance() // RESET
+	if _, err := p.expect(TokLParen); err != nil {
+		return AlterTableAction{}, err
+	}
+	if p.cur.Kind == TokRParen {
+		return AlterTableAction{}, fmt.Errorf("%w: ALTER TABLE RESET option list cannot be empty", ErrSyntax)
+	}
+	var keys []string
+	seen := make(map[string]struct{}, 4)
+	for {
+		key, err := p.expectIdent()
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		normKey := strings.ToLower(strings.TrimSpace(key))
+		if _, dup := seen[normKey]; dup {
+			return AlterTableAction{}, fmt.Errorf("%w: duplicate ALTER TABLE RESET option %q", ErrSyntax, normKey)
+		}
+		seen[normKey] = struct{}{}
+		keys = append(keys, normKey)
+		if p.cur.Kind == TokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return AlterTableAction{}, err
+	}
+	return AlterTableAction{Kind: AlterActionResetOptions, ResetKeys: keys}, nil
 }
 
 func (p *parser) parseConstraintIdent() (string, error) {
@@ -4755,10 +4833,12 @@ func (p *parser) parseCreateTableLikeClause(insertAt int) (CreateTableLikeClause
 			lc.IncludeConstraints = include
 			lc.IncludeIndexes = include
 			lc.IncludeGenerated = include
-		case "COMMENTS", "COMPRESSION", "STATISTICS", "STORAGE":
-			// TreeDB does not persist column comments, compression, extended
-			// statistics, or storage parameters; both INCLUDING and EXCLUDING
-			// are exact no-ops.
+			lc.IncludeStorage = include
+		case "STORAGE":
+			lc.IncludeStorage = include
+		case "COMMENTS", "COMPRESSION", "STATISTICS":
+			// TreeDB does not persist column comments, compression, or extended
+			// statistics; both INCLUDING and EXCLUDING are exact no-ops.
 		case "GENERATED":
 			lc.IncludeGenerated = include
 		case "IDENTITY":

@@ -21,13 +21,278 @@ import (
 )
 
 const (
-	reservedViewsCollection     = "_treedb_sql_views"
-	reservedRoleOIDsCollection  = "_treedb_sql_role_oids"
-	reservedSequencesCollection = "_treedb_sql_sequences"
+	reservedViewsCollection               = "_treedb_sql_views"
+	reservedRoleOIDsCollection            = "_treedb_sql_role_oids"
+	reservedSequencesCollection           = "_treedb_sql_sequences"
+	reservedCompressionProfilesCollection = "_treedb_sql_compression_profiles"
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedRoleOIDsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
+	return name == reservedViewsCollection || name == reservedRoleOIDsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection || name == reservedCompressionProfilesCollection
+}
+
+type tableCompressionProfileRecord struct {
+	Table   string `json:"table"`
+	Profile string `json:"profile"`
+}
+
+func parseSQLCompressionProfile(raw string) (collections.CompressionBalanceProfile, error) {
+	p, err := collections.ParseCompressionBalanceProfile(raw)
+	if err != nil {
+		return collections.CompressionBalanceAuto, &SQLStateError{
+			Code:    "22023",
+			Message: fmt.Sprintf("invalid compression_profile %q", raw),
+		}
+	}
+	return p, nil
+}
+
+func hasExplicitCompressionOption(opts []DDLOption) bool {
+	for _, opt := range opts {
+		if opt.Key == "compression_profile" || opt.Key == "compression_goal" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLikeIncludeStorage(stmt *CreateTableStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	for _, lc := range stmt.Likes {
+		if lc.IncludeStorage {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCompressionProfileFromOptions(opts []DDLOption) (collections.CompressionBalanceProfile, bool, error) {
+	var (
+		profile  collections.CompressionBalanceProfile
+		explicit bool
+		prevKey  string
+	)
+	for _, opt := range opts {
+		if opt.Key != "compression_profile" && opt.Key != "compression_goal" {
+			continue
+		}
+		if opt.IsList {
+			return collections.CompressionBalanceAuto, false, fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+		}
+		parsed, err := parseSQLCompressionProfile(opt.Value)
+		if err != nil {
+			return collections.CompressionBalanceAuto, false, err
+		}
+		if explicit && parsed != profile {
+			return collections.CompressionBalanceAuto, false, &SQLStateError{
+				Code:    "22023",
+				Message: fmt.Sprintf("conflicting %s (%s) and %s (%s)", prevKey, profile, opt.Key, parsed),
+			}
+		}
+		profile = parsed
+		explicit = true
+		prevKey = opt.Key
+	}
+	return profile, explicit, nil
+}
+
+func metaCompressionBalanceProfile(meta collections.CollectionMeta) collections.CompressionBalanceProfile {
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.BalanceProfile != collections.CompressionBalanceAuto && meta.Options.ColumnStore.BalanceProfile.Valid() {
+		return meta.Options.ColumnStore.BalanceProfile
+	}
+	if meta.Options.ColumnSidecars != nil && meta.Options.ColumnSidecars.BalanceProfile != collections.CompressionBalanceAuto && meta.Options.ColumnSidecars.BalanceProfile.Valid() {
+		return meta.Options.ColumnSidecars.BalanceProfile
+	}
+	return collections.CompressionBalanceAuto
+}
+
+func typedColumnDeclaredTypesByName(meta collections.CollectionMeta) map[string]string {
+	var out map[string]string
+	add := func(name, path, decl string) {
+		if decl == "" {
+			return
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		if name != "" {
+			out[name] = decl
+		}
+		if path != "" {
+			out[path] = decl
+		}
+	}
+	if meta.Options.ColumnStore != nil {
+		for _, c := range meta.Options.ColumnStore.Columns {
+			add(c.Name, c.Path, c.DeclaredType)
+		}
+	}
+	if meta.Options.ColumnSidecars != nil {
+		for _, c := range meta.Options.ColumnSidecars.Columns {
+			add(c.Name, c.Path, c.DeclaredType)
+		}
+	}
+	return out
+}
+
+func lookupEffectiveTableCompressionProfile(mgr *collections.CollectionManager, meta collections.CollectionMeta) collections.CompressionBalanceProfile {
+	if mgr != nil && meta.Name != "" && !isReservedInternalCollection(meta.Name) {
+		if col, err := mgr.OpenCollection(reservedCompressionProfilesCollection); err == nil {
+			if raw, gErr := col.Get([]byte(meta.Name)); gErr == nil && len(raw) > 0 {
+				var rec tableCompressionProfileRecord
+				if json.Unmarshal(raw, &rec) == nil {
+					if parsed, pErr := collections.ParseCompressionBalanceProfile(rec.Profile); pErr == nil {
+						return parsed
+					}
+				}
+			}
+		}
+	}
+	return metaCompressionBalanceProfile(meta)
+}
+
+func recordTableCompressionProfile(ctx context.Context, mgr *collections.CollectionManager, table string, profile collections.CompressionBalanceProfile) error {
+	if mgr == nil || table == "" || isReservedInternalCollection(table) {
+		return nil
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedCompressionProfilesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := mgr.OpenCollection(reservedCompressionProfilesCollection)
+	if errors.Is(err, collections.ErrCollectionNotFound) {
+		meta := collections.CollectionMeta{
+			Name:    reservedCompressionProfilesCollection,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}
+		if _, _, err = mgr.CreateCollectionWithStatus(meta); err != nil {
+			return err
+		}
+		col, err = mgr.OpenCollection(reservedCompressionProfilesCollection)
+	}
+	if err != nil {
+		return err
+	}
+	id := []byte(table)
+	existing, err := col.Get(id)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(tableCompressionProfileRecord{
+		Table:   table,
+		Profile: profile.String(),
+	})
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		matched, err := col.Replace(id, payload)
+		if err != nil || matched {
+			return err
+		}
+	}
+	_, err = col.InsertBatch([][]byte{id}, [][]byte{payload})
+	return err
+}
+
+func deleteTableCompressionProfile(ctx context.Context, mgr *collections.CollectionManager, table string) error {
+	if mgr == nil || table == "" || isReservedInternalCollection(table) {
+		return nil
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedCompressionProfilesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := mgr.OpenCollection(reservedCompressionProfilesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	id := []byte(table)
+	existing, err := col.Get(id)
+	if err != nil || len(existing) == 0 {
+		return err
+	}
+	return col.Delete(id)
+}
+
+func isCompressionOptionsOnlyAlter(stmt *AlterTableStmt) bool {
+	if stmt == nil || len(stmt.Actions) == 0 {
+		return false
+	}
+	for _, act := range stmt.Actions {
+		if act.Kind != AlterActionSetOptions && act.Kind != AlterActionResetOptions {
+			return false
+		}
+	}
+	return true
+}
+
+func validateAlterCompressionOptions(actions []AlterTableAction) (collections.CompressionBalanceProfile, error) {
+	profile := collections.CompressionBalanceAuto
+	for _, act := range actions {
+		switch act.Kind {
+		case AlterActionSetOptions:
+			for _, opt := range act.Options {
+				if opt.Key != "compression_profile" && opt.Key != "compression_goal" {
+					return collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: unsupported ALTER TABLE SET option %q", opt.Key)
+				}
+			}
+			parsed, explicit, err := extractCompressionProfileFromOptions(act.Options)
+			if err != nil {
+				return collections.CompressionBalanceAuto, err
+			}
+			if explicit {
+				profile = parsed
+			}
+		case AlterActionResetOptions:
+			for _, key := range act.ResetKeys {
+				if key != "compression_profile" && key != "compression_goal" {
+					return collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: unsupported ALTER TABLE RESET option %q", key)
+				}
+			}
+			profile = collections.CompressionBalanceAuto
+		}
+	}
+	return profile, nil
+}
+
+func execAlterTableCompressionOptions(ctx context.Context, mgr *collections.CollectionManager, stmt *AlterTableStmt) error {
+	targetProfile, err := validateAlterCompressionOptions(stmt.Actions)
+	if err != nil {
+		return err
+	}
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
+	}
+	defer unlockBarrier()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+	}
+	return recordTableCompressionProfile(ctx, mgr, stmt.Table, targetProfile)
 }
 
 var alterTempSeq atomic.Uint64
@@ -905,6 +1170,30 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 			return err
 		}
 	}
+	if compProfile, hasComp, cErr := extractCompressionProfileFromOptions(stmt.Options); cErr == nil && hasComp {
+		metaHasProfile := (opts.ColumnStore != nil && opts.ColumnStore.BalanceProfile == compProfile) ||
+			(opts.ColumnSidecars != nil && opts.ColumnSidecars.BalanceProfile == compProfile)
+		if !metaHasProfile {
+			if err := recordTableCompressionProfile(ctx, mgr, stmt.Name, compProfile); err != nil {
+				_, _ = mgr.DropCollection(stmt.Name)
+				return err
+			}
+		}
+	} else if stmt.PartitionOf != nil && !hasExplicitCompressionOption(stmt.Options) {
+		if parentCol, pErr := mgr.OpenCollection(stmt.PartitionOf.Parent); pErr == nil {
+			parentProfile := lookupEffectiveTableCompressionProfile(mgr, parentCol.Meta())
+			if parentProfile != collections.CompressionBalanceAuto {
+				metaHasProfile := (opts.ColumnStore != nil && opts.ColumnStore.BalanceProfile == parentProfile) ||
+					(opts.ColumnSidecars != nil && opts.ColumnSidecars.BalanceProfile == parentProfile)
+				if !metaHasProfile {
+					if err := recordTableCompressionProfile(ctx, mgr, stmt.Name, parentProfile); err != nil {
+						_, _ = mgr.DropCollection(stmt.Name)
+						return err
+					}
+				}
+			}
+		}
+	}
 
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
@@ -1007,9 +1296,29 @@ func buildCreateTableMetaWithTxAndCatalog(
 			hasVectorEfSearch       bool
 			vectorRepresentation    collections.VectorIndexRepresentation
 			hasVectorRepresentation bool
+			compressionProfile      collections.CompressionBalanceProfile
+			hasCompressionProfile   bool
+			compressionProfileKey   string
 		)
 		for _, opt := range stmt.Options {
 			switch opt.Key {
+			case "compression_profile", "compression_goal":
+				if opt.IsList {
+					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+				}
+				parsed, err := parseSQLCompressionProfile(opt.Value)
+				if err != nil {
+					return err
+				}
+				if hasCompressionProfile && parsed != compressionProfile {
+					return &SQLStateError{
+						Code:    "22023",
+						Message: fmt.Sprintf("conflicting %s (%s) and %s (%s)", compressionProfileKey, compressionProfile, opt.Key, parsed),
+					}
+				}
+				compressionProfile = parsed
+				hasCompressionProfile = true
+				compressionProfileKey = opt.Key
 			case "document_format":
 				if opt.IsList {
 					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
@@ -1640,6 +1949,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 		if err := applyCreateTableOrderBySortKey(stmt.OrderBy, &cfg); err != nil {
 			return err
 		}
+		if hasCompressionProfile && (engine == collections.EngineColumn || engine == collections.EngineHybrid || (engine == collections.EngineVector && len(cfg.Columns) > 0)) {
+			cfg.BalanceProfile = compressionProfile
+		}
 		opts, err := collections.CollectionOptionsForEngine(engine, cfg)
 		if err != nil {
 			return err
@@ -2012,6 +2324,14 @@ func expandCreateTableLikes(
 			}
 			expanded.Columns = append(expanded.Columns, srcCols...)
 
+			if lc.IncludeStorage && !hasExplicitCompressionOption(expanded.Options) {
+				if srcProfile := lookupEffectiveTableCompressionProfile(mgr, srcMeta); srcProfile != collections.CompressionBalanceAuto {
+					opts := append([]DDLOption(nil), expanded.Options...)
+					opts = append(opts, DDLOption{Key: "compression_profile", Value: srcProfile.String()})
+					expanded.Options = opts
+				}
+			}
+
 			if lc.IncludeConstraints && srcMeta.Options.RowSchema != nil {
 				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
 					expanded.Checks = append(expanded.Checks, CheckConstraintDef{
@@ -2185,6 +2505,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 		return cols, nil
 	}
 	if layoutErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+		declaredByCol := typedColumnDeclaredTypesByName(meta)
 		byName := make(map[string]ColumnDef, len(layout.Fields))
 		order := make([]string, 0, len(layout.Fields))
 		for _, f := range layout.Fields {
@@ -2196,14 +2517,22 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			declaredType := declaredByCol[name]
+			if declaredType == "" && f.Path != "" {
+				declaredType = declaredByCol[f.Path]
+			}
+			if declaredType != "" {
+				typeName, _, _ = strings.Cut(declaredType, "(")
+			}
 			if _, exists := byName[name]; !exists {
 				order = append(order, name)
 			}
 			byName[name] = ColumnDef{
-				Name:       name,
-				TypeName:   typeName,
-				VectorDims: f.VectorDims,
-				Nullable:   f.Nullable,
+				Name:         name,
+				TypeName:     typeName,
+				declaredType: declaredType,
+				VectorDims:   f.VectorDims,
+				Nullable:     f.Nullable,
 			}
 		}
 		return orderLikeTypedColumns(meta, byName, order)
@@ -2216,14 +2545,19 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			declaredType := c.DeclaredType
+			if declaredType != "" {
+				typeName, _, _ = strings.Cut(declaredType, "(")
+			}
 			if _, exists := byName[c.Name]; !exists {
 				order = append(order, c.Name)
 			}
 			byName[c.Name] = ColumnDef{
-				Name:       c.Name,
-				TypeName:   typeName,
-				VectorDims: c.VectorDims,
-				Nullable:   c.Nullable,
+				Name:         c.Name,
+				TypeName:     typeName,
+				declaredType: declaredType,
+				VectorDims:   c.VectorDims,
+				Nullable:     c.Nullable,
 			}
 		}
 		return orderLikeTypedColumns(meta, byName, order)
@@ -4696,6 +5030,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
 		_ = deleteTableColumnUserTypes(ctx, mgr, stmt.Name)
+		_ = deleteTableCompressionProfile(ctx, mgr, stmt.Name)
 		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
 		_ = dropTriggersForTable(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
@@ -4741,6 +5076,7 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	if dropped {
 		resetTableSerialSequences(mgr, name)
 		_ = deleteTableColumnUserTypes(ctx, mgr, name)
+		_ = deleteTableCompressionProfile(ctx, mgr, name)
 		cleanupDroppedTablePartitionMeta(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
@@ -6368,6 +6704,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	if isPartitionAlterStmt(stmt) {
 		return execAlterTablePartition(ctx, mgr, stmt)
+	}
+	if isCompressionOptionsOnlyAlter(stmt) {
+		return execAlterTableCompressionOptions(ctx, mgr, stmt)
+	}
+	for _, act := range stmt.Actions {
+		if act.Kind == AlterActionSetOptions || act.Kind == AlterActionResetOptions {
+			return fmt.Errorf("%w: ALTER TABLE SET/RESET options cannot be combined with structural actions", ErrUnsupportedSQL)
+		}
 	}
 	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
 		return err

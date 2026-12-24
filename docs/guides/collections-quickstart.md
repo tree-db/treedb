@@ -450,3 +450,29 @@ bounded document ranges reconstruct complete rows on one captured publication;
 see [R1 complete-row reads](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-reads.md) for output ownership and
 prepared-view lifetime. Nullable/numeric typed batch carriers remain outside
 this selected string-carrier contract.
+
+## Semantic Compression Profiles
+
+Typed-column and hybrid presets default to automatic tiered `compresspolicy`
+(`CompressionBalanceAuto`: `Gen0`/`L0` -> `Gen1`/`L1` -> `Cold`). Configure a
+profile explicitly in Go via `EnginePresetConfig.BalanceProfile` or override
+during compaction via `ColumnStoreCompactOptions.BalanceProfile`:
+
+```go
+profile, err := treedb.ParseCompressionBalanceProfile("best_compression_bounded_slow")
+if err != nil {
+	return err
+}
+opts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+	Columns: []collections.ColumnStoreColumn{
+		{Name: "ts", Path: "ts", ValueType: collections.ColumnStoreValueString, DeclaredType: "TIMESTAMP"},
+		{Name: "v", Path: "v", ValueType: collections.ColumnStoreValueFloat64},
+	},
+	BalanceProfile: profile,
+})
+```
+
+Supported profiles: `auto`, `fastest_prefer_speed`, `read_latency`,
+`balanced_prefer_fast`, `balanced`, `read_heavy_full_section`,
+`best_compression_bounded_slow`, and `off`. Passing `CompressionBalanceOff`
+disables compression on the collection.

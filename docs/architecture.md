@@ -262,7 +262,33 @@ logical operand when encoding its physical slot image. Successful Finish expires
 borrowed candidate views after clearing their constructor storage; independently
 owned state, slot and reader references remain valid.
 
-## 8. Formal Verification & Crash-Consistency
+## 8. Semantic Compression Policy (`compresspolicy`)
+
+TreeDB uses a single semantic compression policy engine (`internal/compresspolicy`)
+across value logs, outer leaves, command WAL, and typed columnar storage.
+Callers choose a high-level `CompressionBalanceProfile` instead of tuning
+per-layer codec flags:
+
+| Profile | Alias(es) | Intent |
+| :--- | :--- | :--- |
+| `auto` | — | Generation-tiered Pareto default (`Gen0`/`L0` fast -> `Gen1`/`L1` balanced -> `Cold` dense). |
+| `fastest_prefer_speed` | `write_speed`, `speed` | Minimize hot encode CPU on ingest. |
+| `read_latency` | — | Optimize point-read decode latency with fast-decode codecs and no dict overhead. |
+| `balanced_prefer_fast` | `balanced_fast` | Balanced ratio with a mild encode-speed preference. |
+| `balanced` | — | Balanced write speed, read latency, and stored footprint. |
+| `read_heavy_full_section` | `read_heavy` | Optimize full-section decode throughput and density for read-heavy scans. |
+| `best_compression_bounded_slow` | `storage_dense`, `density`, `archive`, `dense` | Minimize stored bytes with a bounded encode-speed floor. |
+| `off` | `none`, `disabled` | Disable compression across all lifecycle tiers. |
+
+### Tiered Automatic Lifecycle
+
+- **`Gen0` / `L0` (hot ingest):** Fast write-oriented codecs (`MinLZ`/raw, FSST/dictionary auto on eligible strings) to avoid blocking foreground writes.
+- **`Gen1` / `L1` (warm merge/rewrite):** Compete eligible logical encodings (PCO/delta/dict/FSST/raw) and physical codecs against the table or DB `BalanceProfile`, stamping the effective policy onto `TCIM` part headers so repeated compactions converge without infinite rewrites.
+- **`Cold` (archival compaction):** Dense rewrite/pack/merge pass favoring minimum footprint within the profile's bounded speed floor.
+
+In Go, configure `treedb.Options.ValueLog.BalanceProfile`, `collections.EnginePresetConfig.BalanceProfile`, or `collections.ColumnStoreCompactOptions.BalanceProfile`, and parse strings with `treedb.ParseCompressionBalanceProfile`.
+
+## 9. Formal Verification & Crash-Consistency
 
 TreeDB's core storage, recovery, checksum, and cache-publication protocols are backed by a continuous Lean 4 formal verification and modeled power-loss testing pipeline (never a Go build or runtime dependency):
 

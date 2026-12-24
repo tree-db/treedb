@@ -407,3 +407,19 @@ overload does not exist and returns `42883`.
 
 Run `go test ./protocol/pgwire -run ViewDefinition -count=1` from the
 repository root to check the PostgreSQL 17 fixtures and reopen behavior.
+
+## Compression Profile CLI Flags & `COMPACT`
+
+All TreeDB server and maintenance binaries accept `-compression-profile` (and
+alias `-compression-goal`), validated with `treedb.ParseCompressionBalanceProfile`:
+
+- `treedb compact|compact-plan|vlog-rewrite -compression-profile <profile>`
+- `treedb-pgwire -compression-profile <profile>` (preserves `-bench-tuning`
+  explicit `off` when unset)
+- `treedb-native-server -compression-profile <profile>`
+- `treedb-document-service -compression-profile <profile>`
+- `treedb-schema-advisor inspect|apply|advise|loadtest -compression-profile <profile>`
+
+Over pgwire, `COMPACT [TABLE] <name> [WITH (mode = 'quick'|'full'|'exhaustive', compression_profile = '<profile>')]`
+returns command tag `COMPACT` and rejects execution inside an active
+transaction block with SQLSTATE `25001`.

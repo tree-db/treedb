@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 )
 
 // MaintenanceKind identifies a PostgreSQL maintenance utility statement.
@@ -19,6 +20,7 @@ const (
 	MaintenanceVacuum
 	MaintenanceCheckpoint
 	MaintenanceCluster
+	MaintenanceCompact
 )
 
 // CommandTag returns the PostgreSQL command tag for the statement kind.
@@ -32,6 +34,8 @@ func (k MaintenanceKind) CommandTag() string {
 		return "CHECKPOINT"
 	case MaintenanceCluster:
 		return "CLUSTER"
+	case MaintenanceCompact:
+		return "COMPACT"
 	default:
 		return "OK"
 	}
@@ -44,10 +48,10 @@ type MaintenanceTarget struct {
 	Columns []string
 }
 
-// MaintenanceStmt represents ANALYZE, VACUUM, CHECKPOINT or CLUSTER. TreeDB has
-// no planner statistics, dead-tuple heap or physical clustering, so these
-// statements are validated (relations, columns, indexes, transaction state)
-// and then executed as no-ops.
+// MaintenanceStmt represents ANALYZE, VACUUM, CHECKPOINT, CLUSTER, or COMPACT.
+// ANALYZE/VACUUM/CHECKPOINT/CLUSTER are validated (relations, columns, indexes,
+// transaction state) and executed as no-ops; COMPACT triggers column-store
+// and/or storage compaction.
 type MaintenanceStmt struct {
 	Kind MaintenanceKind
 	// Analyze is set for ANALYZE and for VACUUM ... ANALYZE / VACUUM (ANALYZE).
@@ -55,6 +59,11 @@ type MaintenanceStmt struct {
 	Targets []MaintenanceTarget
 	// Index is the CLUSTER ... USING index name, if any.
 	Index string
+	// CompactMode is the normalized COMPACT WITH (mode = ...) value.
+	CompactMode string
+	// CompactBalanceProfile is the optional COMPACT WITH (compression_profile = ...) override.
+	CompactBalanceProfile    collections.CompressionBalanceProfile
+	HasCompactBalanceProfile bool
 }
 
 func (*MaintenanceStmt) stmtNode() {}
@@ -71,13 +80,57 @@ func (e *maintenanceError) Unwrap() error { return e.base }
 
 func (p *parser) isMaintenanceStart() bool {
 	return p.isIdentWord("ANALYZE") || p.isIdentWord("ANALYSE") || p.isIdentWord("VACUUM") ||
-		p.isIdentWord("CHECKPOINT") || p.isIdentWord("CLUSTER")
+		p.isIdentWord("CHECKPOINT") || p.isIdentWord("CLUSTER") || p.isIdentWord("COMPACT")
 }
 
 func (p *parser) parseMaintenance() (Stmt, error) {
 	word := strings.ToUpper(p.cur.Raw)
 	p.advance()
 	switch word {
+	case "COMPACT":
+		stmt := &MaintenanceStmt{Kind: MaintenanceCompact}
+		if p.isIdentWord("TABLE") {
+			p.advance()
+		}
+		tbl, err := p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Targets = []MaintenanceTarget{{Table: tbl}}
+		if p.cur.Kind == TokWith {
+			opts, err := p.parseWithOptions()
+			if err != nil {
+				return nil, err
+			}
+			for _, opt := range opts {
+				switch opt.Key {
+				case "mode":
+					if opt.IsList {
+						return nil, fmt.Errorf("treedb/sql: COMPACT option %q does not accept a list", opt.Key)
+					}
+					mode := strings.ToLower(strings.TrimSpace(opt.Value))
+					switch mode {
+					case "quick", "full", "exhaustive":
+						stmt.CompactMode = mode
+					default:
+						return nil, &SQLStateError{
+							Code:    "22023",
+							Message: fmt.Sprintf("invalid COMPACT mode %q (expected quick, full, or exhaustive)", opt.Value),
+						}
+					}
+				case "compression_profile", "compression_goal":
+				default:
+					return nil, fmt.Errorf("treedb/sql: unsupported COMPACT option %q", opt.Key)
+				}
+			}
+			profile, explicit, err := extractCompressionProfileFromOptions(opts)
+			if err != nil {
+				return nil, err
+			}
+			stmt.CompactBalanceProfile = profile
+			stmt.HasCompactBalanceProfile = explicit
+		}
+		return stmt, nil
 	case "CHECKPOINT":
 		return &MaintenanceStmt{Kind: MaintenanceCheckpoint}, nil
 	case "ANALYZE", "ANALYSE":
@@ -327,12 +380,17 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 	}
 	inTxBlock := c.activeTx != nil || c.inReadOnlyTx
 	switch {
+	case stmt.Kind == MaintenanceCompact && inTxBlock:
+		return nil, &maintenanceError{msg: "COMPACT cannot run inside a transaction block", base: ErrActiveSQLTransaction}
 	case stmt.Kind == MaintenanceVacuum && inTxBlock:
 		return nil, &maintenanceError{msg: "VACUUM cannot run inside a transaction block", base: ErrActiveSQLTransaction}
 	case stmt.Kind == MaintenanceCluster && inTxBlock && len(stmt.Targets) == 0:
 		return nil, &maintenanceError{msg: "CLUSTER cannot run inside a transaction block", base: ErrActiveSQLTransaction}
 	case stmt.Kind == MaintenanceCluster && c.inReadOnlyTx:
 		return nil, &maintenanceError{msg: "cannot execute CLUSTER in a read-only transaction", base: ErrReadOnlyTransaction}
+	}
+	if stmt.Kind == MaintenanceCompact {
+		return c.execCompact(ctx, stmt)
 	}
 	for _, t := range stmt.Targets {
 		meta, found, err := c.maintenanceTableMeta(t.Table)
@@ -359,6 +417,68 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 			return nil, &SQLStateError{Code: "42704", Message: fmt.Sprintf("index \"%s\" for table \"%s\" does not exist", stmt.Index, t.Table)}
 		}
 	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (driver.Result, error) {
+	if len(stmt.Targets) != 1 {
+		return nil, fmt.Errorf("%w: COMPACT requires exactly one table target", ErrSyntax)
+	}
+	table := stmt.Targets[0].Table
+	if isReservedInternalCollection(table) {
+		return nil, &maintenanceError{msg: fmt.Sprintf("relation \"%s\" does not exist", table), base: collections.ErrCollectionNotFound}
+	}
+	col, err := c.connector.mgr.OpenCollection(table)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, &maintenanceError{msg: fmt.Sprintf("relation \"%s\" does not exist", table), base: collections.ErrCollectionNotFound}
+		}
+		return nil, err
+	}
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return nil, collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return nil, fmt.Errorf("%w: COMPACT on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
+		}
+	}
+	meta := col.Meta()
+	targetProfile := stmt.CompactBalanceProfile
+	if !stmt.HasCompactBalanceProfile {
+		targetProfile = lookupEffectiveTableCompressionProfile(c.connector.mgr, meta)
+	}
+	storageMode := backenddb.CompactStorageFull
+	switch stmt.CompactMode {
+	case "quick":
+		storageMode = backenddb.CompactStorageQuick
+	case "exhaustive":
+		storageMode = backenddb.CompactStorageExhaustive
+	}
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		compactOpts := collections.ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			GlobalSortMerge:      len(collections.CollectionOrderByColumns(meta)) > 0,
+			BalanceProfile:       targetProfile,
+		}
+		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
+			if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				return nil, err
+			}
+			// Native semantic backend does not support MergeInsertOnlyParts;
+			// fall back to collection storage compaction when supported.
+			if _, csErr := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); csErr != nil && !errors.Is(csErr, backenddb.ErrNativeSemanticUnsupported) {
+				return nil, csErr
+			}
+		}
+	} else {
+		if _, err := col.CompactStorage(ctx, collections.CompactStorageOptions{Mode: storageMode}); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			return nil, err
+		}
+	}
+	c.connector.invalidateCollection(table)
 	return driver.RowsAffected(0), nil
 }
 

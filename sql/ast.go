@@ -383,6 +383,7 @@ type CreateTableLikeClause struct {
 	IncludeConstraints bool // INCLUDING CONSTRAINTS / ALL
 	IncludeIndexes     bool // INCLUDING INDEXES / ALL
 	IncludeGenerated   bool // INCLUDING GENERATED / ALL
+	IncludeStorage     bool // INCLUDING STORAGE / ALL
 }
 
 // CreateTableStmt represents:
@@ -522,6 +523,8 @@ const (
 	AlterActionDropConstraint
 	AlterActionAttachPartition
 	AlterActionDetachPartition
+	AlterActionSetOptions
+	AlterActionResetOptions
 )
 
 // AlterTableAction is one action of an AlterTableStmt.
@@ -543,6 +546,8 @@ type AlterTableAction struct {
 	PartitionBound     *PartitionBoundSpec
 	DetachConcurrently bool
 	DetachFinalize     bool
+	Options            []DDLOption
+	ResetKeys          []string
 }
 
 // SetConstraintsStmt represents SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.

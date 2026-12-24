@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
 	"treedb.dev/collections"
@@ -518,16 +519,32 @@ func TestW5Txn_UpdateFromIncludeDocAndBatchedEnumParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx enum invalid: %v", err)
 	}
+	defer func() { _ = tx.Rollback() }()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE enum_orders
 		SET status = v.st
 		FROM (VALUES (1, 'open'), (2, 'bogus_status'), (3, 'closed')) AS v(id, st)
 		WHERE enum_orders.id = v.id
 	`)
-	_ = tx.Rollback()
 	if !hasSQLState(err, "22P02") {
 		t.Fatalf("invalid enum update err = %v, want SQLSTATE 22P02", err)
 	}
+	// Verify statement atomicity BEFORE rolling back tx so partial mutations
+	// on row 1 cannot be masked by Rollback.
+	var inTx1, inTx2, inTx3 string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM enum_orders WHERE id = 1`).Scan(&inTx1); err != nil {
+		t.Fatalf("in-tx SELECT enum 1: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM enum_orders WHERE id = 2`).Scan(&inTx2); err != nil {
+		t.Fatalf("in-tx SELECT enum 2: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM enum_orders WHERE id = 3`).Scan(&inTx3); err != nil {
+		t.Fatalf("in-tx SELECT enum 3: %v", err)
+	}
+	if inTx1 != "closed" || inTx2 != "closed" || inTx3 != "open" {
+		t.Fatalf("in-tx enum_orders after rejected batch = (%q, %q, %q), want (closed, closed, open)", inTx1, inTx2, inTx3)
+	}
+	_ = tx.Rollback()
 	var s1, s2, s3 string
 	if err := db.QueryRowContext(ctx, `SELECT status FROM enum_orders WHERE id = 1`).Scan(&s1); err != nil {
 		t.Fatalf("SELECT enum 1: %v", err)
@@ -1092,6 +1109,72 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 		// tinyID=48 has grp=3 with tiny big_bytes + other grp=3 rows have large big_bytes; grp=0,1,2 have 1 each => 5 distinct rows.
 		if cnt != 5 {
 			t.Fatalf("DISTINCT count = %d, want 5", cnt)
+		}
+	})
+
+	t.Run("sparse_multi_chunk_result_compacts_slabs", func(t *testing.T) {
+		// ORDER BY sort_key LIMIT 2 selects id=48 (chunk #2, sort_key=0) and
+		// id=1 (standalone, sort_key=1) out of 80 staged rows across 2 chunks.
+		// Sparse compaction must pack both rows' Values and IDs into single
+		// contiguous result-owned slices, releasing the multi-row slabs.
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2`, inList.String())
+		stmt, err := ParseUncached(q)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+
+		_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, stmt.(*SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("executeSelectInTx: %v", err)
+		}
+		if len(res.Rows) != 2 {
+			t.Fatalf("rows = %d, want 2", len(res.Rows))
+		}
+		if res.Rows[0].Values[0].I64 != tinyID || res.Rows[1].Values[0].I64 != 1 {
+			t.Fatalf("got ids (%d, %d), want (%d, 1)", res.Rows[0].Values[0].I64, res.Rows[1].Values[0].I64, tinyID)
+		}
+		// Rows originally came from different allocations (chunk #2 vs standalone);
+		// after sparse compaction they must sit contiguously in one compact slab.
+		valStep := uintptr(len(res.Rows[0].Values)) * unsafe.Sizeof(query.Value{})
+		p0 := uintptr(unsafe.Pointer(&res.Rows[0].Values[0]))
+		p1 := uintptr(unsafe.Pointer(&res.Rows[1].Values[0]))
+		if p1-p0 != valStep {
+			t.Fatalf("expected compacted Values slices to be contiguous (diff=%d, want %d)", p1-p0, valStep)
+		}
+		idStep := uintptr(len(res.Rows[0].ID))
+		id0 := uintptr(unsafe.Pointer(&res.Rows[0].ID[0]))
+		id1 := uintptr(unsafe.Pointer(&res.Rows[1].ID[0]))
+		if id1-id0 != idStep {
+			t.Fatalf("expected compacted ID slices to be contiguous (diff=%d, want %d)", id1-id0, idStep)
+		}
+	})
+
+	t.Run("non_rc_locking_bounds_out_rows_cap", func(t *testing.T) {
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1 FOR UPDATE`, inList.String())
+		stmt, err := ParseUncached(q)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+
+		_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, stmt.(*SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("executeSelectInTx RR FOR UPDATE: %v", err)
+		}
+		if len(res.Rows) != 1 || cap(res.Rows) != 1 {
+			t.Fatalf("RR FOR UPDATE LIMIT 1 len/cap = %d/%d, want 1/1", len(res.Rows), cap(res.Rows))
+		}
+		if res.Rows[0].Values[0].I64 != tinyID || res.Rows[0].Values[1].AsString() != "tiny-row-48" {
+			t.Fatalf("unexpected row: id=%d text=%q", res.Rows[0].Values[0].I64, res.Rows[0].Values[1].AsString())
 		}
 	})
 }

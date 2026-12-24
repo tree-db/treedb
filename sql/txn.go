@@ -4789,6 +4789,7 @@ func cloneTxSelectValueOwned(v query.Value) query.Value {
 type txValueRowSlab struct {
 	width         int
 	allocatedRows int
+	allocatedVals int64
 	nextChunkRows int
 	buf           []query.Value
 	pos           int
@@ -4837,6 +4838,7 @@ func (s *txValueRowSlab) allocRow(remainingHint int, maxMem, memUsed int64) []qu
 		return make([]query.Value, s.width)
 	}
 	s.buf = make([]query.Value, chunkRows*s.width)
+	s.allocatedVals += int64(len(s.buf))
 	s.pos = s.width
 	s.allocatedRows++
 	if s.nextChunkRows < txSelectMinValueChunkRows {
@@ -4852,9 +4854,10 @@ func (s *txValueRowSlab) allocRow(remainingHint int, maxMem, memUsed int64) []qu
 }
 
 type txIDByteSlab struct {
-	allocatedIDs int
-	nextChunkCap int
-	buf          []byte
+	allocatedIDs   int
+	allocatedBytes int64
+	nextChunkCap   int
+	buf            []byte
 }
 
 func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed int64) []byte {
@@ -4891,6 +4894,7 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 		return append([]byte(nil), id...)
 	}
 	s.buf = make([]byte, 0, chunkCap)
+	s.allocatedBytes += int64(chunkCap)
 	if s.nextChunkCap < txSelectMinIDChunkBytes {
 		s.nextChunkCap = txSelectMinIDChunkBytes
 	}
@@ -4903,6 +4907,54 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 	s.buf = append(s.buf, id...)
 	s.allocatedIDs++
 	return s.buf[0:len(id):len(id)]
+}
+
+// compactSparseTxSelectRows copies surviving Values slots and ID bytes into
+// compact result-owned storage when multi-row slabs are sparsely utilized
+// (>2x over-allocated relative to surviving rows), while keeping dense results
+// zero-copy.
+func compactSparseTxSelectRows(outRows []query.Row, projSlab *txValueRowSlab, idSlab *txIDByteSlab) {
+	if len(outRows) == 0 {
+		return
+	}
+	if projSlab.allocatedVals > 0 {
+		var totalVals int64
+		for i := range outRows {
+			totalVals += int64(len(outRows[i].Values))
+		}
+		if totalVals > 0 && projSlab.allocatedVals > totalVals*2 {
+			compact := make([]query.Value, totalVals)
+			pos := 0
+			for i := range outRows {
+				n := len(outRows[i].Values)
+				if n == 0 {
+					continue
+				}
+				copy(compact[pos:pos+n], outRows[i].Values)
+				outRows[i].Values = compact[pos : pos+n : pos+n]
+				pos += n
+			}
+		}
+	}
+	if idSlab.allocatedBytes > 0 {
+		var totalIDBytes int64
+		for i := range outRows {
+			totalIDBytes += int64(len(outRows[i].ID))
+		}
+		if totalIDBytes > 0 && idSlab.allocatedBytes > totalIDBytes*2 {
+			compact := make([]byte, totalIDBytes)
+			pos := 0
+			for i := range outRows {
+				n := len(outRows[i].ID)
+				if n == 0 {
+					continue
+				}
+				copy(compact[pos:pos+n], outRows[i].ID)
+				outRows[i].ID = compact[pos : pos+n : pos+n]
+				pos += n
+			}
+		}
+	}
 }
 
 func addIntClamped(a, b int) int {
@@ -5724,6 +5776,7 @@ func executeSelectInTx(
 		for i, sr := range staged {
 			outRows[i] = sr.row
 		}
+		compactSparseTxSelectRows(outRows, &projSlab, &idSlab)
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 			return nil, nil, err
 		}
@@ -5991,7 +6044,25 @@ func executeSelectInTx(
 				}
 			}
 		} else {
-			outRows = make([]query.Row, 0, len(staged))
+			maxOut := len(staged)
+			if start >= maxOut {
+				maxOut = 0
+			} else {
+				maxOut -= start
+			}
+			var outCap int
+			if plan.Limit > 0 {
+				if plan.Limit < maxOut {
+					outCap = plan.Limit
+				} else {
+					outCap = maxOut
+				}
+			} else if !lockSkipLocked && start == 0 {
+				outCap = maxOut
+			}
+			if outCap > 0 {
+				outRows = make([]query.Row, 0, outCap)
+			}
 			skippedOffset := 0
 			for idx := range staged {
 				sr := staged[idx]
@@ -6037,6 +6108,7 @@ func executeSelectInTx(
 			outRows[i] = sr.row
 		}
 	}
+	compactSparseTxSelectRows(outRows, &projSlab, &idSlab)
 	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 		return nil, nil, err
 	}

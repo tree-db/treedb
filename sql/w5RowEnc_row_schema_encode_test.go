@@ -998,6 +998,120 @@ func TestEncodeRowSchemaValuesForTx_LargeBatchChunkedSlabs(t *testing.T) {
 	}
 }
 
+func TestEncodeRowSchemaValuesForTx_EscapeHeavySlabBounds(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "html", Type: collections.RowColString},
+		},
+	}
+
+	// Case A: Below the 1 MiB unescaped batch estimate (~640 KiB raw), but 6x
+	// JSON escaping of '<' expands each 20 KiB row to ~120 KiB (~3.75 MiB total).
+	// Every shared JSON slab chunk MUST stay strictly <= 1 MiB in BOTH JSON and
+	// TemplateV1 formats.
+	lt20K := strings.Repeat("<", 20<<10)
+	const nBelowEst = 32
+	belowEstRows := make([][]collections.RowValue, nBelowEst)
+	for i := range belowEstRows {
+		belowEstRows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowString(lt20K),
+		}
+	}
+	wantEsc20K := strings.Repeat(`\u003c`, 20<<10)
+
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, belowEstRows, format)
+		if err != nil {
+			t.Fatalf("below-est escape-heavy (%s): %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			// TemplateV1 doc side does not escape '<', so all 32 rows (~640 KiB)
+			// still pack cleanly into 1 shared doc chunk <= 1 MiB.
+			docChunks, maxDocChunk := countContiguousSlabChunks(docs)
+			if docChunks != 1 || maxDocChunk > rowSchemaMaxSlabChunkBytes {
+				t.Fatalf("TemplateV1 doc side chunks=%d maxChunk=%d want 1 chunk <= %d", docChunks, maxDocChunk, rowSchemaMaxSlabChunkBytes)
+			}
+		}
+		chunks, maxChunk := countContiguousSlabChunks(jsonOut)
+		if chunks < 4 || maxChunk > rowSchemaMaxSlabChunkBytes {
+			t.Fatalf("below-est escape-heavy (%s) JSON chunks=%d maxChunk=%d want >=4 chunks and <=%d", format, chunks, maxChunk, rowSchemaMaxSlabChunkBytes)
+		}
+		for i, b := range jsonOut {
+			if cap(b) != len(b) {
+				t.Fatalf("below-est (%s) row %d missing 3-index slice", format, i)
+			}
+			want := fmt.Sprintf(`{"html":"%s","id":%d}`, wantEsc20K, i)
+			if string(b) != want {
+				t.Fatalf("below-est (%s) row %d mismatch (len got=%d want=%d)", format, i, len(b), len(want))
+			}
+		}
+	}
+
+	// Case B: Above the 1 MiB unescaped estimate (~1.2 MiB raw, ~7.2 MiB escaped)
+	// in chunked mode: every shared JSON slab chunk MUST stay strictly <= 1 MiB
+	// (never flushing only after exceeding 1 MiB).
+	const nAboveEst = 60
+	aboveEstRows := make([][]collections.RowValue, nAboveEst)
+	for i := range aboveEstRows {
+		aboveEstRows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowString(lt20K),
+		}
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, aboveEstRows, format)
+		if err != nil {
+			t.Fatalf("above-est escape-heavy (%s): %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			_, maxDocChunk := countContiguousSlabChunks(docs)
+			if maxDocChunk > rowSchemaMaxSlabChunkBytes {
+				t.Fatalf("above-est TemplateV1 doc maxChunk=%d exceeds %d", maxDocChunk, rowSchemaMaxSlabChunkBytes)
+			}
+		}
+		chunks, maxChunk := countContiguousSlabChunks(jsonOut)
+		if chunks < 7 || maxChunk > rowSchemaMaxSlabChunkBytes {
+			t.Fatalf("above-est escape-heavy (%s) JSON chunks=%d maxChunk=%d want >=7 chunks and <=%d", format, chunks, maxChunk, rowSchemaMaxSlabChunkBytes)
+		}
+	}
+
+	// Case C: Single row whose unescaped string is 50 KiB (<= 256 KiB) but
+	// expands via JSON escaping to ~300 KiB (> 256 KiB dedicated-row threshold)
+	// MUST get its own dedicated JSON buffer while surrounding normal rows stay
+	// contiguous in the active shared slab.
+	lt50K := strings.Repeat("<", 50<<10)
+	mixedEscRows := [][]collections.RowValue{
+		{collections.RowInt64(1), collections.RowString("before")},
+		{collections.RowInt64(2), collections.RowString(lt50K)},
+		{collections.RowInt64(3), collections.RowString("after")},
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, mixedEscRows, format)
+		if err != nil {
+			t.Fatalf("mixed escape-oversized (%s): %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+		}
+		if len(jsonOut[1]) <= rowSchemaOversizedRowThreshold {
+			t.Fatalf("expected escaped row 1 len=%d > %d", len(jsonOut[1]), rowSchemaOversizedRowThreshold)
+		}
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jsonOut[0])), len(jsonOut[0])) != unsafe.Pointer(unsafe.SliceData(jsonOut[2])) {
+			t.Fatalf("mixed escape-oversized (%s): rows 0 and 2 should stay contiguous in shared chunk", format)
+		}
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jsonOut[0])), len(jsonOut[0])) == unsafe.Pointer(unsafe.SliceData(jsonOut[1])) {
+			t.Fatalf("mixed escape-oversized (%s): >256KiB escaped row 1 should be in a dedicated buffer", format)
+		}
+	}
+}
+
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
 	schema := &collections.RowSchema{
 		Columns: []collections.RowColumnDef{

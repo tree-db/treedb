@@ -774,10 +774,11 @@ func (cp *CompiledPlan) selectRoute() error {
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
 	// Preserve selective indexed scans (Route 7) for non-analytical lookups, full-key
-	// unique equality predicates, and bounded MaxScanDocs budgets, while routing
-	// analytical GROUP BY queries with typedcolumn coverage to RouteColumnarScan
-	// ahead of non-unique RouteIndexedRowScan.
-	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasUniqueEqualityIndexPred(meta))) && cp.tryPlanColumnarScan(meta) {
+	// unique equality predicates, bounded MaxScanDocs budgets, and index filters that
+	// columnar prefiltering/zone pruning cannot push down (e.g. float64 equality),
+	// while routing analytical GROUP BY queries with typedcolumn coverage and a
+	// pushable indexed predicate to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasUniqueEqualityIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta))) && cp.tryPlanColumnarScan(meta) {
 		if len(cp.indexPreds) > 0 {
 			cp.indexPreds = nil
 			cp.indexCombinator = collections.IndexedPredicateAnd
@@ -831,6 +832,41 @@ func (cp *CompiledPlan) hasUniqueEqualityIndexPred(meta collections.CollectionMe
 			if idx.Name == pred.IndexName {
 				if idx.Unique && len(pred.Prefix)+1 == len(indexComponentFields(idx)) {
 					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// hasColumnarFastPredForIndex reports whether compileColumnarFastFilterSplit
+// pushes down at least one predicate targeting a field covered by cp.indexPreds,
+// so switching from RouteIndexedRowScan to RouteColumnarScan retains columnar
+// zone pruning / fast prefiltering instead of falling back to an unpruned scan
+// (e.g. selective float64 equality on a double index).
+func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta) bool {
+	if cp.filterExpr == nil {
+		return false
+	}
+	pushed, _ := compileColumnarFastFilterSplit(cp.filterExpr)
+	if len(pushed) == 0 {
+		return false
+	}
+	for _, fp := range pushed {
+		if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) {
+			continue
+		}
+		field := cp.projectedFields[fp.slotIdx]
+		for _, ip := range cp.indexPreds {
+			for _, idx := range meta.Indexes {
+				if idx.Name != ip.IndexName {
+					continue
+				}
+				for _, compField := range indexComponentFields(idx) {
+					if compField == field {
+						return true
+					}
 				}
 				break
 			}

@@ -72,6 +72,7 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		"name": "w2_gb_idx_hybrid",
 		"indexes": [
 			{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"},
+			{"name": "idx_price", "field": "price", "value_type": "double"},
 			{"name": "idx_uniq_code", "field": "code", "value_type": "string", "unique": true},
 			{"name": "idx_uniq_compound", "components": [{"field": "tenant_id", "direction": 1}, {"field": "seq", "direction": 1}], "value_type": "bson-ordered-v2", "unique": true}
 		],
@@ -79,6 +80,7 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 			"column_sidecars": {
 				"columns": [
 					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "price", "path": "price", "value_type": "double", "owner": "typed_column_part"},
 					{"name": "code", "path": "code", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
 					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
 					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
@@ -88,12 +90,12 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		}
 	}`
 	docs := [][]byte{
-		[]byte(`{"tenant_id":"t1","code":"c1","seq":1,"category":"books","amount":10,"extra":"x1"}`),
-		[]byte(`{"tenant_id":"t1","code":"c2","seq":2,"category":"books","amount":20,"extra":"x2"}`),
-		[]byte(`{"tenant_id":"t1","code":"c3","seq":3,"category":"games","amount":35,"extra":"x3"}`),
-		[]byte(`{"tenant_id":"t2","code":"c4","seq":1,"category":"books","amount":100,"extra":"x4"}`),
-		[]byte(`{"tenant_id":"t2","code":"c5","seq":2,"category":"music","amount":250,"extra":"x5"}`),
-		[]byte(`{"tenant_id":"t3","code":"c6","seq":1,"category":"games","amount":500,"extra":"x6"}`),
+		[]byte(`{"tenant_id":"t1","price":12.5,"code":"c1","seq":1,"category":"books","amount":10,"extra":"x1"}`),
+		[]byte(`{"tenant_id":"t1","price":19.5,"code":"c2","seq":2,"category":"books","amount":20,"extra":"x2"}`),
+		[]byte(`{"tenant_id":"t1","price":12.5,"code":"c3","seq":3,"category":"games","amount":35,"extra":"x3"}`),
+		[]byte(`{"tenant_id":"t2","price":99.5,"code":"c4","seq":1,"category":"books","amount":100,"extra":"x4"}`),
+		[]byte(`{"tenant_id":"t2","price":50.0,"code":"c5","seq":2,"category":"music","amount":250,"extra":"x5"}`),
+		[]byte(`{"tenant_id":"t3","price":75.0,"code":"c6","seq":1,"category":"games","amount":500,"extra":"x6"}`),
 	}
 	col, mgr := w2GroupByRoutingOpenCollection(t, metaJSON, docs)
 
@@ -301,6 +303,28 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("Execute(MaxScanDocs=3): %v", err)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "MaxScanDocs GROUP BY", resMaxScan.Rows, wantExplicit.Rows)
+
+	// 8b. Selective float64 equality on a non-unique double index -> columnar fast filter
+	// cannot push down float64 equality, so planner MUST preserve RouteIndexedRowScan.
+	planFloatEq, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         Eq(Field("price"), Lit(Float64Value(12.5))),
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(float64 eq): %v", err)
+	}
+	if got := planFloatEq.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("selective float64 eq GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+	resFloatEq, err := planFloatEq.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(float64 eq): %v", err)
+	}
+	if len(resFloatEq.Rows) != 2 || resFloatEq.Rows[0].Values[1].I64 != 1 || resFloatEq.Rows[0].Values[2].I64 != 10 || resFloatEq.Rows[1].Values[1].I64 != 1 || resFloatEq.Rows[1].Values[2].I64 != 35 {
+		t.Fatalf("float64 eq GROUP BY rows=%+v, want [{books 1 10} {games 1 35}]", resFloatEq.Rows)
+	}
 
 	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})

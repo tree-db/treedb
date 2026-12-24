@@ -283,6 +283,13 @@ func (db *DB) lockDurablePublishContext(ctx context.Context) bool {
 	return db.durablePublishMu.LockContext(ctx)
 }
 
+func (db *DB) lockDurablePublishContextDeferOnPrivateBuild(ctx context.Context) bool {
+	if db == nil {
+		return false
+	}
+	return db.durablePublishMu.LockContextDeferOnPrivateBuild(ctx)
+}
+
 const recoverableRootSetContentionAttempts = 64
 
 var errRecoverableRootSetPublishContended = errors.New("treedb: durable publish lock contended during recoverable root set capture")
@@ -367,13 +374,6 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 				durableHeld = true
 			} else {
 				db.publishPrepareMu.Unlock()
-				if db.durablePublishPrivateBuildActive.Load() {
-					if closeErr := stable.Close(); closeErr != nil {
-						db.retainOriginalCleanupError(closeErr)
-						return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
-					}
-					return nil, false, ErrRecoverableRootSetStale
-				}
 				contentionRetries++
 				if contentionRetries > recoverableRootSetContentionAttempts {
 					if closeErr := stable.Close(); closeErr != nil {
@@ -382,7 +382,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 					}
 					return nil, false, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
 				}
-				if !db.lockDurablePublishContext(ctx) {
+				if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 					waitErr := ctx.Err()
 					if waitErr == nil {
 						waitErr = ErrRecoverableRootSetStale
@@ -428,7 +428,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 			}
 			// Wait outside publishPrepareMu for our FIFO durable turn, then
 			// retain durablePublishMu into the next iteration to try capture.
-			if !db.lockDurablePublishContext(ctx) {
+			if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 				waitErr := ctx.Err()
 				if waitErr == nil {
 					waitErr = ErrRecoverableRootSetStale

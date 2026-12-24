@@ -713,3 +713,103 @@ func TestValueLogGC_FinalRevalidateContentionRechecksPendingAppendPin(t *testing
 		t.Fatalf("dead segment %s still exists after unpin + ValueLogGC: err=%v", deadPath, err)
 	}
 }
+
+func TestDurablePublishGate_DeferOnPrivateBuildWakesQueuedGCWhenPrivateBuildTakesOwnership(t *testing.T) {
+	var gate durablePublishGate
+
+	// Ordinary publisher holds gate.
+	gate.Lock()
+
+	// Private build group queues ahead of GC while ordinary publisher holds gate.
+	privAcquired := make(chan struct{})
+	privRelease := make(chan struct{})
+	privDone := make(chan struct{})
+	go func() {
+		defer close(privDone)
+		gate.LockForPrivateBuild()
+		close(privAcquired)
+		<-privRelease
+		gate.Unlock()
+	}()
+
+	// Wait until private build is queued in waiters.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		gate.mu.Lock()
+		n := len(gate.waiters)
+		gate.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			gate.Unlock()
+			close(privRelease)
+			<-privDone
+			t.Fatal("private build did not queue on durablePublishGate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// GC queues behind the private build with an unbounded background context.
+	gcRes := make(chan bool, 1)
+	go func() {
+		gcRes <- gate.LockContextDeferOnPrivateBuild(context.Background())
+	}()
+
+	for {
+		gate.mu.Lock()
+		n := len(gate.waiters)
+		gate.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			gate.Unlock()
+			close(privRelease)
+			<-privDone
+			t.Fatal("GC did not queue behind private build on durablePublishGate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Ordinary publisher unlocks -> private build takes ownership and GC must
+	// wake immediately returning false while the private build STILL holds gate.
+	gate.Unlock()
+	select {
+	case <-privAcquired:
+	case <-time.After(2 * time.Second):
+		close(privRelease)
+		<-privDone
+		t.Fatal("private build did not acquire gate after ordinary unlock")
+	}
+	select {
+	case got := <-gcRes:
+		if got {
+			gate.Unlock()
+			close(privRelease)
+			<-privDone
+			t.Fatal("expected LockContextDeferOnPrivateBuild to return false when private build took ownership")
+		}
+	case <-time.After(2 * time.Second):
+		close(privRelease)
+		<-privDone
+		t.Fatal("LockContextDeferOnPrivateBuild stalled behind private build")
+	}
+
+	// Direct attempt while private build holds gate must also return false immediately.
+	if gate.LockContextDeferOnPrivateBuild(context.Background()) {
+		gate.Unlock()
+		close(privRelease)
+		<-privDone
+		t.Fatal("expected LockContextDeferOnPrivateBuild to return false while private build holds gate")
+	}
+
+	close(privRelease)
+	<-privDone
+
+	// Once private build releases, LockContextDeferOnPrivateBuild succeeds cleanly.
+	if !gate.LockContextDeferOnPrivateBuild(context.Background()) {
+		t.Fatal("expected LockContextDeferOnPrivateBuild to succeed after private build released")
+	}
+	gate.Unlock()
+}

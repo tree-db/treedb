@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"sync"
-	"time"
 
 	"treedb.dev/internal/valuelog"
 )
@@ -257,22 +256,15 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 	if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
 		return false, revalErr
 	}
-	if db.durablePublishPrivateBuildActive.Load() {
-		return false, ErrRecoverableRootSetStale
-	}
 	for {
 		*revalContentionRetries++
 		if *revalContentionRetries > recoverableRootSetContentionAttempts {
 			return false, ErrRecoverableRootSetStale
 		}
-		if !db.lockDurablePublishContext(ctx) {
+		if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return false, ctxErr
 			}
-			return false, ErrRecoverableRootSetStale
-		}
-		if db.durablePublishPrivateBuildActive.Load() {
-			db.durablePublishMu.Unlock()
 			return false, ErrRecoverableRootSetStale
 		}
 		if !db.publishPrepareMu.TryLock() {
@@ -294,9 +286,6 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 			if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
 				return false, revalErr
 			}
-			if db.durablePublishPrivateBuildActive.Load() {
-				return false, ErrRecoverableRootSetStale
-			}
 			continue
 		}
 		if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
@@ -312,35 +301,6 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 		db.publishPrepareMu.Unlock()
 		return false, revalErr
 	}
-}
-
-// tryLockDurablePublishForBestEffortRepair acquires durablePublishMu for
-// optional tracker/ledger seeding without ever blocking indefinitely on a
-// long-lived private publication build group.
-func (db *DB) tryLockDurablePublishForBestEffortRepair(ctx context.Context) bool {
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if db.durablePublishMu.TryLock() {
-		return true
-	}
-	if db.durablePublishPrivateBuildActive.Load() {
-		return false
-	}
-	base := ctx
-	if base == nil {
-		base = context.Background()
-	}
-	waitCtx, cancel := context.WithTimeout(base, 100*time.Millisecond)
-	defer cancel()
-	if !db.lockDurablePublishContext(waitCtx) {
-		return false
-	}
-	if db.durablePublishPrivateBuildActive.Load() {
-		db.durablePublishMu.Unlock()
-		return false
-	}
-	return true
 }
 
 func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (stats ValueLogGCStats, retErr error) {
@@ -820,7 +780,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 						}
 					}
 				}
-				if db.tryLockDurablePublishForBestEffortRepair(ctx) {
+				if db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil {

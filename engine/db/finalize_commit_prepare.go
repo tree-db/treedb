@@ -184,19 +184,41 @@ func (g *publishPrepareGate) Unlock() {
 }
 
 type durablePublishWaiter struct {
-	ready chan struct{}
-	done  bool
+	ready               chan struct{}
+	done                bool
+	granted             bool
+	privateBuild        bool
+	deferOnPrivateBuild bool
 }
 
 // durablePublishGate serializes durable root publication with strict FIFO
 // waiter handoff so queued waiters cannot be starved by continuous publishers,
-// while supporting context-cancellable acquisition (LockContext) that removes
-// cancelled waiters directly from the queue without leaving background
-// goroutines behind.
+// while supporting context-cancellable acquisition (LockContext) and
+// private-build-deferring acquisition (LockContextDeferOnPrivateBuild) that
+// removes cancelled or deferred waiters directly from the queue without leaving
+// background goroutines behind.
 type durablePublishGate struct {
-	mu      sync.Mutex
-	locked  bool
-	waiters []*durablePublishWaiter
+	mu               sync.Mutex
+	locked           bool
+	privateBuildHeld bool
+	waiters          []*durablePublishWaiter
+}
+
+func (g *durablePublishGate) abortDeferredWaitersLocked() {
+	dst := g.waiters[:0]
+	for _, w := range g.waiters {
+		if w.deferOnPrivateBuild {
+			w.done = true
+			w.granted = false
+			close(w.ready)
+			continue
+		}
+		dst = append(dst, w)
+	}
+	for i := len(dst); i < len(g.waiters); i++ {
+		g.waiters[i] = nil
+	}
+	g.waiters = dst
 }
 
 func (g *durablePublishGate) Lock() {
@@ -207,6 +229,27 @@ func (g *durablePublishGate) Lock() {
 		return
 	}
 	w := &durablePublishWaiter{ready: make(chan struct{})}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+	<-w.ready
+}
+
+// LockForPrivateBuild acquires the durable publish gate on behalf of a
+// long-lived private publication build group, immediately waking and deferring
+// any queued LockContextDeferOnPrivateBuild waiters as soon as ownership
+// transfers to this group.
+func (g *durablePublishGate) LockForPrivateBuild() {
+	g.mu.Lock()
+	if !g.locked && len(g.waiters) == 0 {
+		g.locked = true
+		g.privateBuildHeld = true
+		g.mu.Unlock()
+		return
+	}
+	w := &durablePublishWaiter{
+		ready:        make(chan struct{}),
+		privateBuild: true,
+	}
 	g.waiters = append(g.waiters, w)
 	g.mu.Unlock()
 	<-w.ready
@@ -229,12 +272,18 @@ func (g *durablePublishGate) Unlock() {
 		g.mu.Unlock()
 		panic("treedb: Unlock of unlocked durablePublishGate")
 	}
+	g.privateBuildHeld = false
 	if len(g.waiters) > 0 {
 		w := g.waiters[0]
 		copy(g.waiters, g.waiters[1:])
 		g.waiters[len(g.waiters)-1] = nil
 		g.waiters = g.waiters[:len(g.waiters)-1]
 		w.done = true
+		w.granted = true
+		if w.privateBuild {
+			g.privateBuildHeld = true
+			g.abortDeferredWaitersLocked()
+		}
 		close(w.ready)
 		g.mu.Unlock()
 		return
@@ -244,16 +293,28 @@ func (g *durablePublishGate) Unlock() {
 }
 
 func (g *durablePublishGate) LockContext(ctx context.Context) bool {
+	return g.lockContext(ctx, false)
+}
+
+// LockContextDeferOnPrivateBuild acquires the durable publish gate in strict
+// FIFO order behind ordinary publishers, but returns false immediately if a
+// private build group currently owns the gate or takes ownership ahead of this
+// waiter.
+func (g *durablePublishGate) LockContextDeferOnPrivateBuild(ctx context.Context) bool {
+	return g.lockContext(ctx, true)
+}
+
+func (g *durablePublishGate) lockContext(ctx context.Context, deferOnPrivateBuild bool) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if ctx == nil || ctx.Done() == nil {
-		g.Lock()
-		return true
-	}
 	g.mu.Lock()
+	if deferOnPrivateBuild && g.privateBuildHeld {
+		g.mu.Unlock()
+		return false
+	}
 	if !g.locked && len(g.waiters) == 0 {
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			g.mu.Unlock()
 			return false
 		}
@@ -261,12 +322,22 @@ func (g *durablePublishGate) LockContext(ctx context.Context) bool {
 		g.mu.Unlock()
 		return true
 	}
-	w := &durablePublishWaiter{ready: make(chan struct{})}
+	w := &durablePublishWaiter{
+		ready:               make(chan struct{}),
+		deferOnPrivateBuild: deferOnPrivateBuild,
+	}
 	g.waiters = append(g.waiters, w)
 	g.mu.Unlock()
 
+	if ctx == nil || ctx.Done() == nil {
+		<-w.ready
+		return w.granted
+	}
 	select {
 	case <-w.ready:
+		if !w.granted {
+			return false
+		}
 		if ctx.Err() != nil {
 			g.Unlock()
 			return false
@@ -287,9 +358,12 @@ func (g *durablePublishGate) LockContext(ctx context.Context) bool {
 			g.mu.Unlock()
 			return false
 		}
+		granted := w.granted
 		g.mu.Unlock()
-		// Unlock already handed ownership to w before cancellation locked g.mu.
-		g.Unlock()
+		if granted {
+			// Unlock already handed ownership to w before cancellation locked g.mu.
+			g.Unlock()
+		}
 		return false
 	}
 }

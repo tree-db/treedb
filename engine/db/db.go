@@ -311,15 +311,14 @@ type DB struct {
 	zipperParallelMergeSource      zipper.ParallelMergePressureSource
 	commandWALDecisionStats        commitlog.CommandWALDecisionStats
 
-	mu                               sync.RWMutex
-	writeMu                          sync.RWMutex
-	teardownMu                       sync.RWMutex // Pins Close-sensitive resources outside writeMu.
-	commitMu                         sync.Mutex
-	durablePublishMu                 durablePublishGate
-	durablePublishPrivateBuildActive atomic.Bool
-	rootPublication                  *rootPublicationRuntimeV1
-	rootPublicationFixedDelay        time.Duration
-	rootPublicationClock             rootpublication.Clock
+	mu                        sync.RWMutex
+	writeMu                   sync.RWMutex
+	teardownMu                sync.RWMutex // Pins Close-sensitive resources outside writeMu.
+	commitMu                  sync.Mutex
+	durablePublishMu          durablePublishGate
+	rootPublication           *rootPublicationRuntimeV1
+	rootPublicationFixedDelay time.Duration
+	rootPublicationClock      rootpublication.Clock
 
 	// Protected by durablePublishMu.
 	ordinaryLeafManifestCache ordinaryLeafManifestCache

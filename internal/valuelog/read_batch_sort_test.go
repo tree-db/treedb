@@ -1123,7 +1123,74 @@ func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads
 		if calls := scra.calls.Load(); calls != 2 {
 			t.Fatalf("expected 2 ReadAt calls (header/prefix + 1 full-payload read), got %d", calls)
 		}
+
+		// Descending sparse sub-indices [sub 4 (>280 KiB), sub 0 (<1 KiB)]:
+		// reading sub 4 first replaces the initial [0, 128 KiB) header window,
+		// so reading sub 0 afterward would require a second backing refill.
+		// The estimator must count that backward miss and fall back to the
+		// single-ReadAt full-payload path (2 total calls: header/prefix + full payload).
+		scra.calls.Store(0)
+		var descWin ReadAheadWindow
+		gotDesc, err := scatSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{sPtrs[4], sPtrs[0]}, nil, &descWin)
+		if err != nil {
+			t.Fatalf("descending sparse unchecked batch: %v", err)
+		}
+		if !bytes.Equal(gotDesc[0], sRecs[4].Value) || !bytes.Equal(gotDesc[1], sRecs[0].Value) {
+			t.Fatalf("descending sparse payload mismatch")
+		}
+		if calls := scra.calls.Load(); calls != 2 {
+			t.Fatalf("expected 2 ReadAt calls for descending sparse sub-indices (header/prefix + 1 full-payload read), got %d", calls)
+		}
 	})
+}
+
+func TestReadAheadWindow_SpeculativeCommitKeepsNewerPinnedRange(t *testing.T) {
+	// Fill all 24 baseline slots with distinct segments; segment 0 is warmed at
+	// a high offset [256 KiB, 384 KiB).
+	const highOff = 256 << 10
+	segData := make([]byte, 512<<10)
+	for i := range segData {
+		segData[i] = byte(i)
+	}
+	var readers [readAheadWindowSlots]*countingReaderAt
+	var win ReadAheadWindow
+	var buf [32]byte
+	for i := 0; i < readAheadWindowSlots; i++ {
+		readers[i] = &countingReaderAt{r: bytes.NewReader(segData)}
+		off := int64(0)
+		if i == 0 {
+			off = highOff
+		}
+		if _, err := win.Bind(uint32(i+1), readers[i]).ReadAt(buf[:], off); err != nil {
+			t.Fatalf("warm baseline slot %d: %v", i, err)
+		}
+	}
+
+	// During a speculative pass, first miss segment 0 at low offset 0 (allocating
+	// an overflow slot), then hit segment 0's pinned baseline range at highOff
+	// (refreshing the baseline slot's tick so it is strictly newer).
+	win.beginSpeculative()
+	if _, err := win.Bind(1, readers[0]).ReadAt(buf[:], 0); err != nil {
+		t.Fatalf("speculative overflow refill at 0: %v", err)
+	}
+	readsBeforePinnedHit := win.Reads()
+	if _, err := win.Bind(1, readers[0]).ReadAt(buf[:], highOff+64); err != nil {
+		t.Fatalf("speculative hit on pinned baseline range: %v", err)
+	}
+	if win.Reads() != readsBeforePinnedHit {
+		t.Fatalf("expected pinned baseline hit without extra Reads, got %d -> %d", readsBeforePinnedHit, win.Reads())
+	}
+	win.commitSpeculative()
+
+	// Commit must keep the fresher pinned baseline range at highOff rather than
+	// overwriting it with the older overflow slot at offset 0.
+	readsAfterCommit := win.Reads()
+	if _, err := win.Bind(1, readers[0]).ReadAt(buf[:], highOff+128); err != nil {
+		t.Fatalf("follow-up read at highOff after commit: %v", err)
+	}
+	if win.Reads() != readsAfterCommit {
+		t.Fatalf("expected follow-up read in newer pinned range to hit cache with 0 extra reads, got %d -> %d", readsAfterCommit, win.Reads())
+	}
 }
 
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {

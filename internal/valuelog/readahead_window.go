@@ -110,6 +110,13 @@ func (w *ReadAheadWindow) commitSpeculative() {
 				continue
 			}
 			if w.slots[p].base == w.slots[u].base && w.slots[p].fileID == w.slots[u].fileID {
+				if w.slots[p].tick > w.slots[u].tick {
+					w.slots[u] = readAheadWindowSlot{}
+					if w.active == u {
+						w.active = p
+					}
+					break
+				}
 				w.slots[p] = readAheadWindowSlot{}
 				if w.active == p {
 					w.active = u
@@ -143,6 +150,15 @@ func (w *ReadAheadWindow) commitSpeculative() {
 				lru = b
 				lruTick = bs.tick
 			}
+		}
+		if dst >= 0 && w.slots[dst].tick > oslot.tick {
+			// A pinned baseline range for this segment was used more recently
+			// than the overflow slot; keep the fresher baseline range intact.
+			w.slots[o] = readAheadWindowSlot{}
+			if w.active == o {
+				w.active = dst
+			}
+			continue
 		}
 		if dst < 0 {
 			dst = lru
@@ -350,6 +366,25 @@ func (w *ReadAheadWindow) Contains(fileID uint32, off int64, length int) bool {
 	return false
 }
 
+// containsPinned reports whether [off, off+int64(length)) for fileID is
+// buffered in a pinned baseline slot that survives speculative refills.
+func (w *ReadAheadWindow) containsPinned(fileID uint32, off int64, length int) bool {
+	if w == nil || !w.txActive || off < 0 || length <= 0 || length > readAheadWindowSlotBytes {
+		return false
+	}
+	needEnd := off + int64(length)
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if !w.txPinned[i] {
+			continue
+		}
+		s := &w.slots[i]
+		if s.base != nil && s.fileID == fileID && off >= s.start && needEnd <= s.end {
+			return true
+		}
+	}
+	return false
+}
+
 // Name delegates to the underlying reader so leaf-log path checks preserve
 // identical diagnostics and classification.
 func (w *ReadAheadWindow) Name() string {
@@ -444,6 +479,8 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	}
 	needEnd := off + int64(len(p))
 	if off >= slot.start && needEnd <= slot.end {
+		w.clock++
+		slot.tick = w.clock
 		slotBuf := w.slotBufLocked(w.active)
 		w.hits++
 		return copy(p, slotBuf[off-slot.start:]), nil
@@ -457,6 +494,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 			}
 			s := &w.slots[i]
 			if s.base == slot.base && s.fileID == slot.fileID && off >= s.start && needEnd <= s.end {
+				w.clock++
 				s.tick = w.clock
 				sBuf := w.slotBufLocked(i)
 				w.hits++
@@ -472,6 +510,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 				w.reads++
 				return base.ReadAt(p, off)
 			}
+			w.clock++
 			w.active = u
 			slot = &w.slots[u]
 			if slot.base != base || slot.fileID != fileID {
@@ -502,6 +541,8 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	n, err := slot.base.ReadAt(slotBuf, fillStart)
 	fillEnd := fillStart + int64(n)
 	if off >= fillStart && needEnd <= fillEnd {
+		w.clock++
+		slot.tick = w.clock
 		slot.start = fillStart
 		slot.end = fillEnd
 		return copy(p, slotBuf[off-fillStart:needEnd-fillStart]), nil

@@ -247,7 +247,9 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, win *ReadAheadWi
 		uniqueSubs     int
 		requestedBytes uint64
 		uncachedMisses int
+		simWinStart    int64
 		simWinEnd      int64
+		simReplaced    bool
 	)
 	for _, ptr := range ptrs {
 		sub := int(page.ValuePtrSubIndex(ptr))
@@ -262,15 +264,23 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, win *ReadAheadWi
 		if vLen == 0 {
 			continue
 		}
-		if win.Contains(fileID, vOff, vLen) {
+		if simWinEnd > simWinStart && vOff >= simWinStart && vOff+int64(vLen) <= simWinEnd {
 			continue
 		}
-		if vOff+int64(vLen) <= simWinEnd {
+		if !simReplaced && win.Contains(fileID, vOff, vLen) {
+			continue
+		}
+		if simReplaced && win.containsPinned(fileID, vOff, vLen) {
 			continue
 		}
 		uncachedMisses++
+		if uncachedMisses > 1 {
+			break
+		}
 		if vLen <= readAheadWindowSlotBytes {
+			simWinStart = vOff
 			simWinEnd = vOff + readAheadWindowSlotBytes
+			simReplaced = true
 		}
 	}
 	if (uniqueSubs > 1 && requestedBytes*2 >= uint64(offsets[k])) || uncachedMisses > 1 {

@@ -2172,7 +2172,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		durableCaptureStarted := time.Now()
 		currentPrimaryOverlayFlattened := false
 		if st := db.state.Load(); st != nil {
-			currentPrimaryOverlayFlattened = primaryarena.IsPage(st.RootPageID) || (st.primaryRoot != nil && st.primaryRoot.dataCommit < st.CommitSeq)
+			currentPrimaryOverlayFlattened = vacuumPrimaryRootHasOverlayEntries(st.RootPageID, st.primaryRoot, oldGen.pager)
 		}
 		projectionBlockedReason := ""
 		if systemValuePtrRemoved || currentPrimaryOverlayFlattened {
@@ -2596,7 +2596,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// Advance exact trackers/ledgers when pointers and root aliases are
 		// unchanged; fail closed and invalidate otherwise.
 		sharedRootSplit := basis.splitsSharedRoot(oldState.RootPageID, oldState.SystemRootPageID, newState.RootPageID, newState.SystemRootPageID)
-		primaryOverlayFlattened := oldState != nil && (primaryarena.IsPage(oldState.RootPageID) || (oldState.primaryRoot != nil && oldState.primaryRoot.dataCommit < oldState.CommitSeq))
+		primaryOverlayFlattened := oldState != nil && vacuumPrimaryRootHasOverlayEntries(oldState.RootPageID, oldState.primaryRoot, oldGen.pager)
 		var vlogLedgerAdvanced bool
 		if systemValuePtrRemoved || sharedRootSplit || primaryOverlayFlattened {
 			db.valueLogRefTracker.invalidate()
@@ -2878,7 +2878,11 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	}
 	work.SystemLeavesAppended = systemLeafAppended || userLeavesAppended
 	sourceResources, sourceIndexID, sourceIndexIdentity, sourceExact := roots.resourcesForRootExact(root)
-	retainedPrimaryOverlayFlattened := primaryarena.IsPage(root.UserRootPageID) || (snapshot != nil && snapshot.state != nil && snapshot.state.primaryRoot != nil && snapshot.state.primaryRoot.dataCommit < root.CommitSeq)
+	var retainedPrimaryRoot *primaryStateRootV5
+	if snapshot != nil && snapshot.state != nil {
+		retainedPrimaryRoot = snapshot.state.primaryRoot
+	}
+	retainedPrimaryOverlayFlattened := vacuumPrimaryRootHasOverlayEntries(root.UserRootPageID, retainedPrimaryRoot, snapshot.idx.pager)
 	projectionBlockedReason := ""
 	if systemValuePtrRemoved || retainedPrimaryOverlayFlattened {
 		projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
@@ -2908,6 +2912,48 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	work.ReusedNonValueLogDescriptors = resourceWork.ReusedNonValueLogDescriptors
 	work.UniqueScannedExternalSegments = resourceWork.UniqueScannedExternalSegments
 	return rebuiltDurableRootV1{meta: meta, resources: resources, sharedCollectionRoots: pinnedCollectionRoots}, work, nil
+}
+
+// vacuumPrimaryRootHasOverlayEntries reports whether a PRIMARY root page (or
+// unverified PRIMARY root) carries overlay entries that vacuum reconstruction
+// will flatten into the rebuilt DATA base. Base-only PRIMARY directories
+// (directory.Count() == 0) contain zero overlay entries and preserve every
+// ValuePtr identically. If the directory cannot be decoded or verified, this
+// fails closed and returns true.
+func vacuumPrimaryRootHasOverlayEntries(rootID uint64, primaryRoot *primaryStateRootV5, dataPager *pager.Pager) bool {
+	if rootID == 0 {
+		return false
+	}
+	var (
+		data []byte
+		err  error
+	)
+	if primaryarena.IsPage(rootID) {
+		if primaryRoot == nil || primaryRoot.arena == nil || primaryRoot.arena.Pager() == nil {
+			return true
+		}
+		data, err = primaryRoot.arena.Pager().Get(primaryarena.Local(rootID))
+	} else {
+		if primaryRoot == nil {
+			return false
+		}
+		if dataPager == nil {
+			return true
+		}
+		data, err = dataPager.Get(rootID)
+	}
+	if err != nil {
+		return true
+	}
+	n := node.NewNode(data)
+	if n.Type() != page.PageTypePrimaryDirectory {
+		return primaryarena.IsPage(rootID)
+	}
+	dir, err := node.DecodePrimaryDirectory(data)
+	if err != nil {
+		return true
+	}
+	return dir.Count() > 0
 }
 
 func vacuumOlderRecordMatchesStateToken(older rootpublication.DurableRootRecordV1, visible StateToken) bool {

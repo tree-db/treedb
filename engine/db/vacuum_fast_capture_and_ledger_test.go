@@ -1299,3 +1299,71 @@ func TestCaptureRebuiltIndexOuterLeafFastPath_CounterParityWithOverlappingShared
 		t.Fatalf("ReusedNonValueLogDescriptors mismatch: fast=%d full=%d", fastWork.ReusedNonValueLogDescriptors, fullWork.ReusedNonValueLogDescriptors)
 	}
 }
+
+func TestVacuumIndexOnline_BaseOnlyPrimaryRootPreservesProjectionAndLedgers(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	opts.IndexPrimaryDirectory = true
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	livePtr := appendPointersInNewSegment(t, d.dir, 0, 1, 10_000, 1, func(int) []byte {
+		return []byte("base-only-primary-live")
+	})[0]
+	appendPointersInNewSegment(t, d.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("base-only-primary-active")
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k-live"), livePtr); err != nil {
+		_ = b.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// First vacuum materializes a base-only PRIMARY root (zero overlay entries).
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("first VacuumIndexOnlineWithStats: %v", err)
+	}
+	st := d.State()
+	idx := d.idx.Load()
+	if vacuumPrimaryRootHasOverlayEntries(st.RootPageID, st.primaryRoot, idx.pager) {
+		t.Fatalf("expected base-only PRIMARY root (root=%d) to report zero overlay entries", st.RootPageID)
+	}
+
+	// Warm value-log segment ledger and leaf-generation ledger on the base-only
+	// PRIMARY root, then run a second vacuum with zero overlay entries.
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	stats, err := d.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("second VacuumIndexOnlineWithStats: %v", err)
+	}
+	if stats.DurableResourceProjectionFallbackReason == rebuiltDurableResourceFallbackValuePtrDelta {
+		t.Fatalf("base-only PRIMARY root unexpectedly triggered ValuePtr-delta overlay fallback: %+v", stats)
+	}
+	if l := d.existingValueLogSegmentLedger(); l != nil {
+		l.mu.RLock()
+		stillValid := l.valid
+		l.mu.RUnlock()
+		if !stillValid {
+			t.Fatal("expected valueLogSegmentLedger preserved across base-only PRIMARY vacuum")
+		}
+	}
+}

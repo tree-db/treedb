@@ -929,6 +929,414 @@ func TestTxnConcurrentNativeCommit64StressW6C4(t *testing.T) {
 	}
 }
 
+func TestTxnInsertBatchRepeatedSmallCallsNoQuadraticCopyW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "small_batches")
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	const nBatches = 500
+	for i := 0; i < nBatches; i++ {
+		id := []byte(fmt.Sprintf("k-%04d", i))
+		doc := []byte(fmt.Sprintf(`{"i":%d}`, i))
+		if err := tx.InsertBatch("small_batches", [][]byte{id}, [][]byte{doc}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("InsertBatch %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("small_batches")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < nBatches; i++ {
+		got, err := col.Get([]byte(fmt.Sprintf("k-%04d", i)))
+		want := fmt.Sprintf(`{"i":%d}`, i)
+		if err != nil || string(got) != want {
+			t.Fatalf("k-%04d = (%q, %v), want %q", i, got, err, want)
+		}
+	}
+
+	// Verify repeated small InsertBatch calls after pre-sizing do not rebuild/copy existing maps.
+	tx2, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	tx2.ReserveStagedWrites("small_batches", 1024)
+	if err := tx2.InsertBatch("small_batches", [][]byte{[]byte("p-0")}, [][]byte{[]byte(`{"p":0}`)}); err != nil {
+		_ = tx2.Abort()
+		t.Fatalf("InsertBatch p-0: %v", err)
+	}
+	// Each subsequent 1-row InsertBatch should allocate O(1) objects (not proportional to len(st.writes)).
+	var seq int
+	allocs := testing.AllocsPerRun(50, func() {
+		seq++
+		id := []byte(fmt.Sprintf("p-%06d", seq))
+		doc := []byte(`{"p":1}`)
+		if err := tx2.InsertBatch("small_batches", [][]byte{id}, [][]byte{doc}); err != nil {
+			t.Fatalf("InsertBatch %d: %v", seq, err)
+		}
+	})
+	_ = tx2.Abort()
+	if allocs > 15 {
+		t.Fatalf("repeated 1-row InsertBatch allocs/op = %.1f, want <= 15 (no map rebuild/copy)", allocs)
+	}
+}
+
+func TestTxnReserveStagedWritesUntouchedCollectionDropRecreateW6C4(t *testing.T) {
+	run := func(t *testing.T, mgr *CollectionManager) {
+		ctx := context.Background()
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "col_a"}); err != nil {
+			t.Fatalf("create col_a: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "col_b"}); err != nil {
+			t.Fatalf("create col_b: %v", err)
+		}
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		// Reserve capacity hint on col_a without actually reading or writing col_a.
+		tx.ReserveStagedWrites("col_a", 1024)
+
+		tx.mu.Lock()
+		_, colATouched := tx.collections["col_a"]
+		tx.mu.Unlock()
+		if colATouched {
+			_ = tx.Abort()
+			t.Fatalf("ReserveStagedWrites must not add untouched col_a to tx.collections")
+		}
+
+		if _, err := tx.Insert("col_b", []byte("b1"), []byte(`{"ok":true}`)); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("Insert col_b: %v", err)
+		}
+
+		// Concurrently drop and recreate untouched col_a before tx commits.
+		if _, err := mgr.DropCollection("col_a"); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("DropCollection col_a: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "col_a"}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("recreate col_a: %v", err)
+		}
+
+		// Commit must succeed without spurious ErrTxnConflict from untouched col_a.
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("Commit failed after untouched reserved collection was dropped/recreated: %v", err)
+		}
+
+		colB, err := mgr.OpenCollection("col_b")
+		if err != nil {
+			t.Fatalf("OpenCollection col_b: %v", err)
+		}
+		got, err := colB.Get([]byte("b1"))
+		if err != nil || string(got) != `{"ok":true}` {
+			t.Fatalf("col_b/b1 = (%q, %v), want {\"ok\":true}", got, err)
+		}
+	}
+
+	t.Run("native", func(t *testing.T) {
+		_, mgr := w6c4OpenFastNativeDB(t)
+		run(t, mgr)
+	})
+
+	t.Run("legacy", func(t *testing.T) {
+		db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open legacy db: %v", err)
+		}
+		mgr := NewCollectionManager(db)
+		t.Cleanup(func() {
+			_ = mgr.Close()
+			_ = db.Close()
+		})
+		run(t, mgr)
+	})
+}
+
+func TestTxnCollectionVerAmortizedPruneW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	oldTx := &Transaction{manager: mgr, startSeq: 1}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Record > txnCollectionVerPruneThreshold distinct collections while oldTx is open.
+	const totalCols = txnCollectionVerPruneThreshold + 64
+	writer1 := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: make(map[string]*txnCollectionState, totalCols),
+	}
+	for i := 0; i < totalCols; i++ {
+		name := fmt.Sprintf("col-%04d", i)
+		writer1.collections[name] = &txnCollectionState{
+			name:          name,
+			stagedCreated: true,
+		}
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer1, writer1.startSeq)
+
+	seq1 := mgr.txnSeq.Add(1)
+	writer1.recordCommittedKeysLocked(seq1)
+	mgr.unregisterActiveTxn(writer1)
+	mgr.activeTxnCount.Add(-1)
+
+	cs := getTxnCommitState(mgr)
+	cs.colVerMu.Lock()
+	countBefore := len(cs.collectionVer)
+	cs.colVerMu.Unlock()
+	if countBefore != totalCols {
+		t.Fatalf("collectionVer len while oldTx open = %d, want %d", countBefore, totalCols)
+	}
+
+	// Close oldTx and open newTx at seq1 so all seq1 entries become stale (ver <= newTx.startSeq).
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+
+	newTx := &Transaction{manager: mgr, startSeq: mgr.txnSeq.Load()}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(newTx, newTx.startSeq)
+
+	// One more collection commit above colVerPruneAt triggers amortized pruning in recordCommittedCollectionsLocked.
+	writer2 := &Transaction{
+		manager:  mgr,
+		startSeq: mgr.txnSeq.Load(),
+		collections: map[string]*txnCollectionState{
+			"live-col": {name: "live-col", stagedCreated: true},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer2, writer2.startSeq)
+
+	seq2 := mgr.txnSeq.Add(1)
+	writer2.recordCommittedKeysLocked(seq2)
+	mgr.unregisterActiveTxn(writer2)
+	mgr.activeTxnCount.Add(-1)
+
+	cs.colVerMu.Lock()
+	countAfter := len(cs.collectionVer)
+	liveVer := cs.collectionVer["live-col"]
+	_, oldPresent := cs.collectionVer["col-0000"]
+	cs.colVerMu.Unlock()
+	if countAfter != 1 || liveVer != seq2 || oldPresent {
+		t.Fatalf("post-prune collectionVer: len=%d liveVer=%d (want %d) oldPresent=%v", countAfter, liveVer, seq2, oldPresent)
+	}
+	if !newTx.checkCollectionVersionConflictLocked("live-col") {
+		t.Fatalf("expected conflict on live-col committed after newTx")
+	}
+	if newTx.checkCollectionVersionConflictLocked("col-0000") {
+		t.Fatalf("unexpected conflict on pruned stale col-0000")
+	}
+
+	mgr.unregisterActiveTxn(newTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnKeyVerSkewedHotShardNoPrematureEvictionW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: map[string]*txnCollectionState{"skew": {name: "skew"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Collect txnKeyVerShardHardMaxEntries + 64 keys that ALL hash to shard 0,
+	// plus 1 unrelated key in shard 0.
+	const targetHotKeys = txnKeyVerShardHardMaxEntries + 64
+	hotWrites := make(map[string]txnStagedWrite, targetHotKeys)
+	var firstHotKey, unrelatedHotKey string
+	for i := 0; len(hotWrites) < targetHotKeys || unrelatedHotKey == ""; i++ {
+		k := fmt.Sprintf("sk-%d", i)
+		if txnKeyShardIndex("skew", k) != 0 {
+			continue
+		}
+		if len(hotWrites) < targetHotKeys {
+			if firstHotKey == "" {
+				firstHotKey = k
+			}
+			hotWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+		} else {
+			unrelatedHotKey = k
+		}
+	}
+
+	writer := &Transaction{
+		manager:  mgr,
+		startSeq: 1,
+		collections: map[string]*txnCollectionState{
+			"skew": {name: "skew", hasWrites: true, writes: hotWrites},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer, writer.startSeq)
+
+	seq := mgr.txnSeq.Add(1)
+	writer.recordCommittedKeysLocked(seq)
+	mgr.unregisterActiveTxn(writer)
+	mgr.activeTxnCount.Add(-1)
+
+	cs := getTxnCommitState(mgr)
+	cs.shards[0].mu.Lock()
+	shard0Len := len(cs.shards[0].keyVer)
+	shard0Evicted := cs.shards[0].evictedSeq
+	cs.shards[0].mu.Unlock()
+
+	if shard0Len != targetHotKeys {
+		t.Fatalf("shard 0 len = %d, want %d", shard0Len, targetHotKeys)
+	}
+	if got := cs.totalKeyVer.Load(); got != int64(targetHotKeys) {
+		t.Fatalf("totalKeyVer = %d, want %d", got, targetHotKeys)
+	}
+	if shard0Evicted != 0 || cs.evictedSeqMax.Load() != 0 {
+		t.Fatalf("premature eviction on skewed hot shard below global cap: shard0Evicted=%d globalEvicted=%d", shard0Evicted, cs.evictedSeqMax.Load())
+	}
+	if oldTx.checkKeyVersionConflictLocked("skew", unrelatedHotKey) {
+		t.Fatalf("false-positive conflict on unrelated key %q in skewed hot shard 0", unrelatedHotKey)
+	}
+	if !oldTx.checkKeyVersionConflictLocked("skew", firstHotKey) {
+		t.Fatalf("expected true conflict on modified key %q in shard 0", firstHotKey)
+	}
+
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		collections: map[string]*txnCollectionState{"cap": {name: "cap"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Find 3 distinct keys that all map to the same shard.
+	var k0, k1, kNew string
+	targetShard := txnKeyShardIndex("cap", "seed-0")
+	k0 = "seed-0"
+	for i := 1; k1 == "" || kNew == ""; i++ {
+		cand := fmt.Sprintf("seed-%d", i)
+		if txnKeyShardIndex("cap", cand) != targetShard {
+			continue
+		}
+		if k1 == "" {
+			k1 = cand
+		} else {
+			kNew = cand
+		}
+	}
+
+	cs := getTxnCommitState(mgr)
+	s := &cs.shards[targetShard]
+	s.mu.Lock()
+	s.keyVer = map[txnKeyID]uint64{
+		{collection: "cap", docID: k0}: 2,
+		{collection: "cap", docID: k1}: 2,
+	}
+	s.pruneAt = 2 // shard is at prune threshold
+	s.mu.Unlock()
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries) // aggregate is at hard cap
+	mgr.txnSeq.Store(2)
+
+	// Updating existing key k0 must overwrite in place without clearing shard or advancing evictedSeq.
+	updater := &Transaction{
+		manager:  mgr,
+		startSeq: 2,
+		collections: map[string]*txnCollectionState{
+			"cap": {
+				name:      "cap",
+				hasWrites: true,
+				writes: map[string]txnStagedWrite{
+					k0: {op: txnOpPut, docID: []byte(k0)},
+				},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(updater, updater.startSeq)
+
+	seq3 := mgr.txnSeq.Add(1)
+	updater.recordCommittedKeysLocked(seq3)
+	mgr.unregisterActiveTxn(updater)
+	mgr.activeTxnCount.Add(-1)
+
+	s.mu.Lock()
+	verK0 := s.keyVer[txnKeyID{collection: "cap", docID: k0}]
+	verK1, hasK1 := s.keyVer[txnKeyID{collection: "cap", docID: k1}]
+	evictedAfterUpdate := s.evictedSeq
+	s.mu.Unlock()
+
+	if verK0 != seq3 {
+		t.Fatalf("updated key k0 ver = %d, want %d", verK0, seq3)
+	}
+	if !hasK1 || verK1 != 2 {
+		t.Fatalf("existing sibling key k1 was evicted on in-place update: hasK1=%v ver=%d", hasK1, verK1)
+	}
+	if evictedAfterUpdate != 0 || cs.evictedSeqMax.Load() != 0 {
+		t.Fatalf("updating existing key at hard cap advanced evictedSeq: shard=%d global=%d", evictedAfterUpdate, cs.evictedSeqMax.Load())
+	}
+	if got := cs.totalKeyVer.Load(); got != txnKeyVerHardMaxEntries {
+		t.Fatalf("totalKeyVer changed on existing key update: got %d want %d", got, txnKeyVerHardMaxEntries)
+	}
+
+	// Inserting a genuinely NEW key at the hard cap must trigger eviction cleanly.
+	inserter := &Transaction{
+		manager:  mgr,
+		startSeq: seq3,
+		collections: map[string]*txnCollectionState{
+			"cap": {
+				name:      "cap",
+				hasWrites: true,
+				writes: map[string]txnStagedWrite{
+					kNew: {op: txnOpPut, docID: []byte(kNew)},
+				},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(inserter, inserter.startSeq)
+
+	seq4 := mgr.txnSeq.Add(1)
+	inserter.recordCommittedKeysLocked(seq4)
+	mgr.unregisterActiveTxn(inserter)
+	mgr.activeTxnCount.Add(-1)
+
+	s.mu.Lock()
+	evictedAfterNew := s.evictedSeq
+	verKNew := s.keyVer[txnKeyID{collection: "cap", docID: kNew}]
+	s.mu.Unlock()
+	if evictedAfterNew != seq4 || cs.evictedSeqMax.Load() != seq4 {
+		t.Fatalf("new key at hard cap did not advance evictedSeq to %d: shard=%d global=%d", seq4, evictedAfterNew, cs.evictedSeqMax.Load())
+	}
+	if verKNew != seq4 {
+		t.Fatalf("kNew ver = %d, want %d", verKNew, seq4)
+	}
+
+	mgr.unregisterActiveTxn(oldTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

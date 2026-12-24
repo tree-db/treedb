@@ -183,11 +183,12 @@ type txnRowLockWaiter struct {
 }
 
 const (
-	txnKeyVerShards              = 64
-	txnKeyVerMaxEntries          = 65536
-	txnKeyVerHardMaxEntries      = 4 * 1024 * 1024
-	txnKeyVerShardMaxEntries     = txnKeyVerMaxEntries / txnKeyVerShards
-	txnKeyVerShardHardMaxEntries = txnKeyVerHardMaxEntries / txnKeyVerShards
+	txnKeyVerShards                = 64
+	txnKeyVerMaxEntries            = 65536
+	txnKeyVerHardMaxEntries        = 4 * 1024 * 1024
+	txnKeyVerShardMaxEntries       = txnKeyVerMaxEntries / txnKeyVerShards
+	txnKeyVerShardHardMaxEntries   = txnKeyVerHardMaxEntries / txnKeyVerShards
+	txnCollectionVerPruneThreshold = 1024
 )
 
 type txnKeyVerShard struct {
@@ -204,9 +205,11 @@ type txnCommitShardTable struct {
 	colVerMu         sync.Mutex
 	inFlightCols     map[string]int
 	collectionVer    map[string]uint64
+	colVerPruneAt    int
 	inFlightCount    atomic.Int64
 	commitSerialized atomic.Bool
 	evictedSeqMax    atomic.Uint64
+	totalKeyVer      atomic.Int64
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
@@ -260,10 +263,14 @@ func (cs *txnCommitShardTable) reset() {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		if len(s.keyVer) > txnKeyVerShardMaxEntries {
+		cleared := len(s.keyVer)
+		if cleared > txnKeyVerShardMaxEntries {
 			s.keyVer = nil
 		} else {
 			clear(s.keyVer)
+		}
+		if cleared > 0 {
+			cs.totalKeyVer.Add(-int64(cleared))
 		}
 		s.evictedSeq = 0
 		s.pruneAt = 0
@@ -271,8 +278,10 @@ func (cs *txnCommitShardTable) reset() {
 	}
 	cs.colVerMu.Lock()
 	clear(cs.collectionVer)
+	cs.colVerPruneAt = 0
 	cs.colVerMu.Unlock()
 	cs.evictedSeqMax.Store(0)
+	cs.totalKeyVer.Store(0)
 }
 
 type txnRowLockTable struct {
@@ -883,12 +892,9 @@ type txnCollectionState struct {
 	reads                map[string]struct{}
 	scanned              bool
 	snapBaseline         map[string]txnSnapBaseline // cached snapshot existence, baseSeq, and doc bytes for written/read keys
-	writesReserved       int
-	rebasesReserved      int
-	snapBaselineReserved int
-	lockedReadCache      map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
-	lockedReadArena      []byte                    // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
-	lockedReadCacheBytes int                       // live bytes appended into lockedReadArena since last clear
+	lockedReadCache      map[string]lockedReadSpan  // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
+	lockedReadArena      []byte                     // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
+	lockedReadCacheBytes int                        // live bytes appended into lockedReadArena since last clear
 	hasWrites            bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
@@ -1071,6 +1077,7 @@ type Transaction struct {
 	snap               *backenddb.Snapshot             // shared DB snapshot for legacy mode
 	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
 	collections        map[string]*txnCollectionState
+	stagedWriteHints   map[string]int
 	savepoints         []txnSavepoint
 	rowLocks           map[txnKeyID]RowLockMode
 	rowLockCounts      map[string]int
@@ -1753,13 +1760,18 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	return append([]byte(nil), ownedID...), nil
 }
 
-// ReserveStagedWrites pre-sizes the transaction's internal staging maps
-// (writes, rebases under READ COMMITTED, and snapshot baselines) for
-// collectionName to hold at least n entries (clamped to a safe upper bound),
-// avoiding repeated map growth and rehashing during large batch updates or
-// commit-time READ COMMITTED rebases.
+// ReserveStagedWrites records a capacity hint for the transaction's internal
+// staging maps (writes, rebases under READ COMMITTED, and snapshot baselines)
+// for collectionName (clamped to a safe upper bound), avoiding repeated map
+// growth and rehashing during large batch updates or commit-time READ COMMITTED
+// rebases.
+//
+// ReserveStagedWrites does not open or register collectionName in the
+// transaction's touched collection set; hints are applied lazily when a real
+// write/rebase/insert allocates nil maps, and existing non-nil maps are never
+// rebuilt or copied.
 func (tx *Transaction) ReserveStagedWrites(collectionName string, n int) {
-	if tx == nil || n <= 0 {
+	if tx == nil || n <= 0 || collectionName == "" {
 		return
 	}
 	if n > txnReserveStagedWritesMax {
@@ -1770,15 +1782,29 @@ func (tx *Transaction) ReserveStagedWrites(collectionName string, n int) {
 	if tx.closed || tx.opts.ReadOnly {
 		return
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
-	if err != nil {
-		return
+	if tx.stagedWriteHints == nil {
+		tx.stagedWriteHints = make(map[string]int, 2)
 	}
-	includeRebases := tx.opts.Isolation == IsolationReadCommitted && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered
-	tx.reserveStagedWritesLocked(st, n, includeRebases)
+	if n > tx.stagedWriteHints[collectionName] {
+		tx.stagedWriteHints[collectionName] = n
+	}
+	if st, ok := tx.collections[collectionName]; ok && st != nil {
+		includeRebases := tx.opts.Isolation == IsolationReadCommitted && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered
+		tx.applyStagedWriteHintLocked(st, n, includeRebases)
+	}
 }
 
-func (tx *Transaction) reserveStagedWritesLocked(st *txnCollectionState, n int, includeRebases bool) {
+func (tx *Transaction) stagedWriteHintLocked(colName string, minCap int) int {
+	n := minCap
+	if tx.stagedWriteHints != nil {
+		if h := tx.stagedWriteHints[colName]; h > n {
+			n = h
+		}
+	}
+	return n
+}
+
+func (tx *Transaction) applyStagedWriteHintLocked(st *txnCollectionState, n int, includeRebases bool) {
 	if st == nil || n <= 0 {
 		return
 	}
@@ -1787,40 +1813,12 @@ func (tx *Transaction) reserveStagedWritesLocked(st *txnCollectionState, n int, 
 	}
 	if st.writes == nil {
 		st.writes = make(map[string]txnStagedWrite, n)
-		st.writesReserved = n
-	} else if n > st.writesReserved && len(st.writes) < n {
-		next := make(map[string]txnStagedWrite, n)
-		for k, v := range st.writes {
-			next[k] = v
-		}
-		st.writes = next
-		st.writesReserved = n
 	}
-	if includeRebases {
-		if st.rebases == nil {
-			st.rebases = make(map[string]TxnReadCommittedRebaseFunc, n)
-			st.rebasesReserved = n
-		} else if n > st.rebasesReserved && len(st.rebases) < n {
-			next := make(map[string]TxnReadCommittedRebaseFunc, n)
-			for k, v := range st.rebases {
-				next[k] = v
-			}
-			st.rebases = next
-			st.rebasesReserved = n
-		}
+	if includeRebases && st.rebases == nil {
+		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, n)
 	}
-	if !st.stagedCreated && !st.stagedDropped {
-		if st.snapBaseline == nil {
-			st.snapBaseline = make(map[string]txnSnapBaseline, n)
-			st.snapBaselineReserved = n
-		} else if n > st.snapBaselineReserved && len(st.snapBaseline) < n {
-			next := make(map[string]txnSnapBaseline, n)
-			for k, v := range st.snapBaseline {
-				next[k] = v
-			}
-			st.snapBaseline = next
-			st.snapBaselineReserved = n
-		}
+	if !st.stagedCreated && !st.stagedDropped && st.snapBaseline == nil {
+		st.snapBaseline = make(map[string]txnSnapBaseline, n)
 	}
 }
 
@@ -1897,11 +1895,16 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 			return ErrDocumentExists
 		}
 	}
-	targetCap := len(st.writes) + len(ids)
-	tx.reserveStagedWritesLocked(st, targetCap, false)
+	initCap := tx.stagedWriteHintLocked(st.name, len(ids))
+	if st.writes == nil {
+		st.writes = make(map[string]txnStagedWrite, initCap)
+	}
 	captureBaseline := !st.stagedCreated && !st.stagedDropped
+	if captureBaseline && st.snapBaseline == nil {
+		st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
+	}
 	if trackReads && st.reads == nil {
-		st.reads = make(map[string]struct{}, len(ids))
+		st.reads = make(map[string]struct{}, initCap)
 	}
 	// Pack all owned IDs and non-empty documents (up to slab cap) into two
 	// contiguous 3-index cap-clamped slabs so a batch of N rows performs O(1)
@@ -2258,10 +2261,10 @@ func (tx *Transaction) stageReadCommittedRebase(
 		w.noopRebase = !chg
 	}
 	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, 8)
+		st.writes = make(map[string]txnStagedWrite, tx.stagedWriteHintLocked(st.name, 8))
 	}
 	if st.rebases == nil {
-		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, 8)
+		st.rebases = make(map[string]TxnReadCommittedRebaseFunc, tx.stagedWriteHintLocked(st.name, 8))
 	}
 	st.writes[docKey] = w
 	st.rebases[docKey] = nextRebase
@@ -2576,7 +2579,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					return false, nil, false, false, readErr
 				}
 				if st.snapBaseline == nil {
-					st.snapBaseline = make(map[string]txnSnapBaseline, 4)
+					st.snapBaseline = make(map[string]txnSnapBaseline, tx.stagedWriteHintLocked(st.name, 4))
 				}
 				var cachedDoc []byte
 				if found {
@@ -3255,13 +3258,10 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		if saved, ok := sp.collections[colName]; ok {
 			st.writes = cloneTxnWritesMap(saved.writes)
 			st.rebases = cloneTxnRebasesMap(saved.rebases)
-			st.writesReserved = len(st.writes)
-			st.rebasesReserved = len(st.rebases)
 			st.hasWrites = saved.hasWrites
 			if len(saved.snapBaseline) > 0 {
 				if st.snapBaseline == nil {
 					st.snapBaseline = make(map[string]txnSnapBaseline, len(saved.snapBaseline))
-					st.snapBaselineReserved = len(saved.snapBaseline)
 				}
 				for k, b := range saved.snapBaseline {
 					st.snapBaseline[k] = b
@@ -3290,8 +3290,6 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			}
 			st.writes = nil
 			st.rebases = nil
-			st.writesReserved = 0
-			st.rebasesReserved = 0
 			st.hasWrites = false
 			st.stagedCreated = false
 			st.stagedDropped = false
@@ -3688,12 +3686,10 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		st.rebases = nil
 		st.reads = nil
 		st.snapBaseline = nil
-		st.writesReserved = 0
-		st.rebasesReserved = 0
-		st.snapBaselineReserved = 0
 		tx.clearLockedReadCacheLocked(st)
 	}
 	tx.collections = nil
+	tx.stagedWriteHints = nil
 	tx.savepoints = nil
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
@@ -3979,7 +3975,7 @@ func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionSta
 			return
 		}
 	} else {
-		st.snapBaseline = make(map[string]txnSnapBaseline, 8)
+		st.snapBaseline = make(map[string]txnSnapBaseline, tx.stagedWriteHintLocked(st.name, 8))
 	}
 	var doc []byte
 	if found {
@@ -4027,7 +4023,7 @@ func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite
 
 func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key string, w txnStagedWrite) {
 	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, 4)
+		st.writes = make(map[string]txnStagedWrite, tx.stagedWriteHintLocked(st.name, 4))
 	}
 	if len(st.rebases) > 0 {
 		if _, had := st.rebases[key]; had {
@@ -4165,13 +4161,23 @@ func (m *CollectionManager) resetTxnVersionTrackingLocked() {
 
 func (tx *Transaction) pruneOrEvictShardLocked(cs *txnCommitShardTable, s *txnKeyVerShard, newSeq uint64) {
 	minSeq := tx.manager.minActiveTxnSeq(tx)
+	deleted := 0
 	for k, ver := range s.keyVer {
 		if ver <= minSeq {
 			delete(s.keyVer, k)
+			deleted++
 		}
 	}
-	if len(s.keyVer) >= txnKeyVerShardHardMaxEntries {
+	if deleted > 0 {
+		cs.totalKeyVer.Add(-int64(deleted))
+	}
+	// Only hard-evict live entries when the global aggregate key-version count
+	// reaches txnKeyVerHardMaxEntries so skewed hot shards cannot trigger
+	// premature false conflicts while total live keys remain within budget.
+	if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
+		cleared := len(s.keyVer)
 		clear(s.keyVer)
+		cs.totalKeyVer.Add(-int64(cleared))
 		s.evictedSeq = newSeq
 		cs.recordEvictedSeq(newSeq)
 		s.pruneAt = txnKeyVerShardMaxEntries
@@ -4179,8 +4185,8 @@ func (tx *Transaction) pruneOrEvictShardLocked(cs *txnCommitShardTable, s *txnKe
 	}
 	if len(s.keyVer) >= txnKeyVerShardMaxEntries {
 		next := len(s.keyVer) * 2
-		if next > txnKeyVerShardHardMaxEntries {
-			next = txnKeyVerShardHardMaxEntries
+		if next > txnKeyVerHardMaxEntries {
+			next = txnKeyVerHardMaxEntries
 		}
 		s.pruneAt = next
 	} else {
@@ -4194,20 +4200,27 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
+		deleted := 0
 		for k, ver := range s.keyVer {
 			if ver <= minSeq {
 				delete(s.keyVer, k)
+				deleted++
 			}
 		}
-		if len(s.keyVer) >= txnKeyVerShardHardMaxEntries {
+		if deleted > 0 {
+			cs.totalKeyVer.Add(-int64(deleted))
+		}
+		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
+			cleared := len(s.keyVer)
 			clear(s.keyVer)
+			cs.totalKeyVer.Add(-int64(cleared))
 			s.evictedSeq = newSeq
 			cs.recordEvictedSeq(newSeq)
 			s.pruneAt = txnKeyVerShardMaxEntries
 		} else if len(s.keyVer) >= txnKeyVerShardMaxEntries {
 			next := len(s.keyVer) * 2
-			if next > txnKeyVerShardHardMaxEntries {
-				next = txnKeyVerShardHardMaxEntries
+			if next > txnKeyVerHardMaxEntries {
+				next = txnKeyVerHardMaxEntries
 			}
 			s.pruneAt = next
 		} else {
@@ -4220,6 +4233,11 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 		if ver <= minSeq {
 			delete(cs.collectionVer, col)
 		}
+	}
+	if len(cs.collectionVer) >= txnCollectionVerPruneThreshold {
+		cs.colVerPruneAt = len(cs.collectionVer) * 2
+	} else {
+		cs.colVerPruneAt = txnCollectionVerPruneThreshold
 	}
 	cs.colVerMu.Unlock()
 }
@@ -4243,6 +4261,10 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			if s.keyVer == nil {
 				s.keyVer = make(map[txnKeyID]uint64, 16)
 			}
+			if _, exists := s.keyVer[k]; exists {
+				s.keyVer[k] = newSeq
+				continue
+			}
 			if s.pruneAt == 0 {
 				s.pruneAt = txnKeyVerShardMaxEntries
 			}
@@ -4250,6 +4272,7 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				tx.pruneOrEvictShardLocked(cs, s, newSeq)
 			}
 			s.keyVer[k] = newSeq
+			cs.totalKeyVer.Add(1)
 		}
 	}
 }
@@ -4257,6 +4280,22 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable, newSeq uint64) {
 	if cs.collectionVer == nil {
 		cs.collectionVer = make(map[string]uint64, 16)
+	}
+	if cs.colVerPruneAt == 0 {
+		cs.colVerPruneAt = txnCollectionVerPruneThreshold
+	}
+	if len(cs.collectionVer) >= cs.colVerPruneAt {
+		minSeq := tx.manager.minActiveTxnSeq(tx)
+		for col, ver := range cs.collectionVer {
+			if ver <= minSeq {
+				delete(cs.collectionVer, col)
+			}
+		}
+		if len(cs.collectionVer) >= txnCollectionVerPruneThreshold {
+			cs.colVerPruneAt = len(cs.collectionVer) * 2
+		} else {
+			cs.colVerPruneAt = txnCollectionVerPruneThreshold
+		}
 	}
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
@@ -5946,12 +5985,10 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 			st.indexAltered = false
 			st.meta = *meta.copy()
 			st.writes = nil
-			st.writesReserved = 0
 			if len(st.rebases) > 0 {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
-			st.rebasesReserved = 0
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
 			return nil
@@ -5997,12 +6034,10 @@ func (tx *Transaction) StageDropCollection(name string) error {
 			st.schemaAltered = false
 			st.indexAltered = false
 			st.writes = nil
-			st.writesReserved = 0
 			if len(st.rebases) > 0 {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
-			st.rebasesReserved = 0
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
 			return nil
@@ -6036,12 +6071,10 @@ func (tx *Transaction) StageDropCollection(name string) error {
 	st.schemaAltered = false
 	st.indexAltered = false
 	st.writes = nil
-	st.writesReserved = 0
 	if len(st.rebases) > 0 {
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
-	st.rebasesReserved = 0
 	st.hasWrites = false
 	tx.clearLockedReadCacheLocked(st)
 	return nil
@@ -6115,12 +6148,10 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		return err
 	}
 	st.writes = make(map[string]txnStagedWrite, len(docs)+len(snapIDs))
-	st.writesReserved = len(docs) + len(snapIDs)
 	if len(st.rebases) > 0 {
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
-	st.rebasesReserved = 0
 	st.hasWrites = false
 	tx.forceFullRefresh = true
 	for _, id := range snapIDs {
@@ -6258,7 +6289,6 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	st.existedInSnap = false
 	if len(st.writes) > 0 {
 		st.snapBaseline = make(map[string]txnSnapBaseline, len(st.writes))
-		st.snapBaselineReserved = len(st.writes)
 		for k := range st.writes {
 			st.snapBaseline[k] = txnSnapBaseline{
 				existed: false,

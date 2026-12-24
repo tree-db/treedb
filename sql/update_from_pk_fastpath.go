@@ -1066,6 +1066,24 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		tbl.rows = append(tbl.rows, row)
 	}
+	if len(tbl.rows) > 0 && rowSlab != nil && rowSlabHandle == nil && rowSlabPos < len(rowSlab) {
+		// Unpooled sparse lookup slab (e.g. exact-fallback or above-class slab
+		// with missing/invisible candidate IDs): compact populated rows into an
+		// exact-size backing slice and refund unused candidate slots so
+		// downstream join stages never inherit dead candidate charges.
+		compact := make([]query.Value, rowSlabPos)
+		copy(compact, rowSlab[:rowSlabPos])
+		for k := range tbl.rows {
+			base := k * nCols
+			tbl.rows[k] = compact[base : base+nCols : base+nCols]
+		}
+		if budget != nil && budget.limit > 0 {
+			unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
+			budget.releaseBytes(unusedSlabBytes)
+			retainedSlabCharge -= unusedSlabBytes
+		}
+		rowSlab = nil
+	}
 	out := tbl.cloneWithAlias(alias, name)
 	if len(out.rows) > 0 {
 		// Surviving rows retain the allocated backing slice; keep retainedSlabCharge

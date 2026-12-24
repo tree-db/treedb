@@ -905,6 +905,255 @@ func TestW6C1_SparsePointLookupBudgetAccounting(t *testing.T) {
 	}
 }
 
+func TestW6C1_NonPKAndSourceJoinDoNotCarryPoolSlack(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_nonpk (id BIGINT PRIMARY KEY, code BIGINT NOT NULL, val BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create w6c1_nonpk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_nonpk (id, code, val) VALUES (1, 10, 100)`); err != nil {
+		t.Fatalf("seed w6c1_nonpk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_aux (code BIGINT PRIMARY KEY, delta BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create w6c1_aux: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_aux (code, delta) VALUES (10, 5)`); err != nil {
+		t.Fatalf("seed w6c1_aux: %v", err)
+	}
+
+	// 1. Non-PK predicate: fromTbl (1 row x 2 cols -> class 16) must detach its
+	// pooled slab before loading targetTbl so tight MaxMemoryBytes == exactUsed succeeds.
+	nonPKParsed, err := Parse(`UPDATE w6c1_nonpk SET val = val + v.d FROM (VALUES (10, 5)) AS v(code, d) WHERE w6c1_nonpk.code = v.code`)
+	if err != nil {
+		t.Fatalf("parse non-PK update: %v", err)
+	}
+	uNonPK := nonPKParsed.(*UpdateStmt)
+	measureBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	measureRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uNonPK.Table, uNonPK.Alias, uNonPK.From, uNonPK.FromJoins, uNonPK.Where,
+		nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, measureBudget, nil,
+	)
+	if err != nil {
+		t.Fatalf("measure non-PK join: %v", err)
+	}
+	if measureRes.usedPKFastPath || len(measureRes.matchedIDs) != 1 {
+		t.Fatalf("expected non-PK path with 1 match, got fast=%v matched=%d", measureRes.usedPKFastPath, len(measureRes.matchedIDs))
+	}
+	exactNonPK := measureBudget.used
+	tightNonPKOpts := query.QueryOptions{MaxMemoryBytes: exactNonPK}
+	tightNonPKRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uNonPK.Table, uNonPK.Alias, uNonPK.From, uNonPK.FromJoins, uNonPK.Where,
+		nil, tightNonPKOpts, newMemBudget(tightNonPKOpts), nil,
+	)
+	if err != nil {
+		t.Fatalf("non-PK evalMultiDMLJoin at exact budget (%d) failed due to VALUES pool slack: %v", exactNonPK, err)
+	}
+	if len(tightNonPKRes.matchedIDs) != 1 {
+		t.Fatalf("expected 1 match on tight non-PK join, got %d", len(tightNonPKRes.matchedIDs))
+	}
+
+	// 2. Source join (len(fromJoins) > 0): leading VALUES must stay unpooled so
+	// execMemJoin never carries leading VALUES pool rounding slack.
+	srcJoinParsed, err := Parse(`UPDATE w6c1_nonpk SET val = val + a.delta FROM (VALUES (10)) AS v(code) JOIN w6c1_aux AS a ON v.code = a.code WHERE w6c1_nonpk.code = v.code`)
+	if err != nil {
+		t.Fatalf("parse source-join update: %v", err)
+	}
+	uSrcJoin := srcJoinParsed.(*UpdateStmt)
+	measureSrcBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	measureSrcRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uSrcJoin.Table, uSrcJoin.Alias, uSrcJoin.From, uSrcJoin.FromJoins, uSrcJoin.Where,
+		nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, measureSrcBudget, nil,
+	)
+	if err != nil {
+		t.Fatalf("measure source-join: %v", err)
+	}
+	if len(measureSrcRes.matchedIDs) != 1 {
+		t.Fatalf("expected 1 match on source-join, got %d", len(measureSrcRes.matchedIDs))
+	}
+	exactSrcJoin := measureSrcBudget.used
+	tightSrcOpts := query.QueryOptions{MaxMemoryBytes: exactSrcJoin}
+	tightSrcRes, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uSrcJoin.Table, uSrcJoin.Alias, uSrcJoin.From, uSrcJoin.FromJoins, uSrcJoin.Where,
+		nil, tightSrcOpts, newMemBudget(tightSrcOpts), nil,
+	)
+	if err != nil {
+		t.Fatalf("source-join evalMultiDMLJoin at exact budget (%d) failed due to leading VALUES pool slack: %v", exactSrcJoin, err)
+	}
+	if len(tightSrcRes.matchedIDs) != 1 {
+		t.Fatalf("expected 1 match on tight source-join, got %d", len(tightSrcRes.matchedIDs))
+	}
+}
+
+func TestW6C1_ReturningNeverCarriesJoinedSlabPadding(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_ret_tight (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_ret_tight (id, val) VALUES (1, 100), (2, 200)`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	updParsed, err := Parse(`UPDATE w6c1_ret_tight SET val = val + v.d FROM (VALUES (1, 5)) AS v(id, d) WHERE w6c1_ret_tight.id = v.id RETURNING w6c1_ret_tight.id, w6c1_ret_tight.val, v.d`)
+	if err != nil {
+		t.Fatalf("parse update returning: %v", err)
+	}
+	uStmt := updParsed.(*UpdateStmt)
+
+	// 1. Verify evalMultiDMLJoin without withMultiDMLOmitDoc (the RETURNING path)
+	// does NOT attach a pooled slab to joinedTbl (zero pool padding carried out).
+	checkBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	joinRes, err := evalMultiDMLJoin(
+		ctx, conn.mgr,
+		uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where,
+		nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, checkBudget, nil,
+	)
+	if err != nil {
+		t.Fatalf("evalMultiDMLJoin for returning: %v", err)
+	}
+	if joinRes.joinedTbl.pooledSlab != nil {
+		t.Fatalf("RETURNING path must not carry pooled joinedSlab, got %+v", joinRes.joinedTbl.pooledSlab)
+	}
+
+	// 2. Find exact tight MaxMemoryBytes for execUpdateReturning:
+	// compute the exact post-join + returning budget (with padding it would need
+	// at least +10*sizeof(query.Value) more for a 16-cell joined class).
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+	// Exact joinUsed + returning doc/op/projection overhead for 1 row is small;
+	// verify that a tight budget strictly below (exactTotal + 8*valSize) passes.
+	genRows, _, err := execUpdateReturning(ctx, conn.mgr, uStmt, nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, defaultDMLChunkSize)
+	if err != nil {
+		t.Fatalf("execUpdateReturning generous: %v", err)
+	}
+	_ = genRows.Close()
+
+	// Reset row 1 and run execUpdateReturning with a tight MaxMemoryBytes:
+	// exact RETURNING overhead on top of checkBudget.used is ~1500 B (< 20*valSize),
+	// whereas carrying a rounded 16-cell joined slab (6 real cols -> 10*valSize
+	// padding) would require ~2300 B (~29*valSize) on top of checkBudget.used.
+	if _, err := db.ExecContext(ctx, `UPDATE w6c1_ret_tight SET val = 100 WHERE id = 1`); err != nil {
+		t.Fatalf("reset row 1: %v", err)
+	}
+	tightLimit := checkBudget.used + 20*valSize // fits exact RETURNING (~19*valSize), fails if 10*valSize joined padding were carried (~29*valSize)
+	tightRows, _, err := execUpdateReturning(ctx, conn.mgr, uStmt, nil, query.QueryOptions{MaxMemoryBytes: tightLimit}, defaultDMLChunkSize)
+	if err != nil {
+		t.Fatalf("execUpdateReturning under tight budget (%d): %v", tightLimit, err)
+	}
+	_ = tightRows.Close()
+
+	// Also verify DELETE ... USING ... RETURNING under a tight budget that fits
+	// exact RETURNING but would fail with 10*valSize joined padding.
+	delParsed, err := Parse(`DELETE FROM w6c1_ret_tight USING (VALUES (2, 'bye')) AS v(id, note) WHERE w6c1_ret_tight.id = v.id RETURNING w6c1_ret_tight.id, v.note`)
+	if err != nil {
+		t.Fatalf("parse delete returning: %v", err)
+	}
+	dStmt := delParsed.(*DeleteStmt)
+	delCheckBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	delJoinRes, err := evalMultiDMLJoin(
+		ctx, conn.mgr,
+		dStmt.Table, dStmt.Alias, dStmt.Using, dStmt.UsingJoins, dStmt.Where,
+		nil, query.QueryOptions{MaxMemoryBytes: 1 << 20}, delCheckBudget, nil,
+	)
+	if err != nil {
+		t.Fatalf("evalMultiDMLJoin for delete returning: %v", err)
+	}
+	if delJoinRes.joinedTbl.pooledSlab != nil {
+		t.Fatalf("DELETE RETURNING path must not carry pooled joinedSlab, got %+v", delJoinRes.joinedTbl.pooledSlab)
+	}
+	delRows, err := execDeleteReturning(ctx, conn.mgr, dStmt, nil, query.QueryOptions{MaxMemoryBytes: delCheckBudget.used + 20*valSize}, defaultDMLChunkSize)
+	if err != nil {
+		t.Fatalf("execDeleteReturning under tight budget: %v", err)
+	}
+	_ = delRows.Close()
+}
+
+func TestW6C1_SparseUnpooledLookupCompactsBeforeJoin(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_sparse_join (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w6c1_sparse_join (id, val) VALUES (1, 100)`); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("w6c1_sparse_join")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+	// 41 candidate IDs (40 missing + 1 surviving row): 41*4 = 164 cells, whose
+	// rounded pool class is 256 cells. Set budget so 164 cells fit (unpooled
+	// exact fallback, rowSlabHandle == nil), NOT 256 cells.
+	ids := make([][]byte, 0, 41)
+	for i := 1000; i < 1040; i++ {
+		ids = append(ids, encodeInt64PKID(int64(i)))
+	}
+	ids = append(ids, encodeInt64PKID(1))
+
+	const nCols = 4 // _id, id, val, _doc
+	exactSlabBytes := int64(len(ids)*nCols) * valSize
+	unpooledSparseLimit := exactSlabBytes + 512 // allows 164-cell unpooled slab + 1 row dynamic bytes, NOT 256-cell pool class
+	bDirect := &memBudget{limit: unpooledSparseLimit}
+	tbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_sparse_join", "w6c1_sparse_join", ids, bDirect, false)
+	if err != nil {
+		t.Fatalf("sparse exact-fallback load: %v", err)
+	}
+	if tbl.pooledSlab != nil {
+		t.Fatalf("expected unpooled exact-fallback slab, got pooledSlab=%+v", tbl.pooledSlab)
+	}
+	wantSurvivorBytes := int64(nCols)*valSize + 24 + 16 // 1 surviving row (_id=16B)
+	if bDirect.used != wantSurvivorBytes {
+		t.Fatalf("sparse unpooled lookup did not compact/refund unused slots before return: used=%d, want=%d", bDirect.used, wantSurvivorBytes)
+	}
+
+	// End-to-end evalMultiDMLJoin with 40 missing + 1 surviving row under a tight
+	// budget where the unpooled 164-cell lookup fits on its own, leaving < 100 B
+	// of headroom if NOT compacted — so the subsequent joined row (6*valSize + 24)
+	// can ONLY succeed if loadCollectionRowsByIDsWithOptions compacted & refunded
+	// the 40 unused candidate slots before returning!
+	var upd strings.Builder
+	upd.WriteString(`UPDATE w6c1_sparse_join SET val = val + v.d FROM (VALUES `)
+	for i := 1000; i < 1040; i++ {
+		fmt.Fprintf(&upd, "(%d, 1),", i)
+	}
+	upd.WriteString(`(1, 5)) AS v(id, d) WHERE w6c1_sparse_join.id = v.id`)
+	parsed, err := Parse(upd.String())
+	if err != nil {
+		t.Fatalf("parse sparse update: %v", err)
+	}
+	uStmt := parsed.(*UpdateStmt)
+
+	// Measure fromTbl exact bytes: 41 rows x (2*valSize + 24).
+	fromExact := int64(41) * (2*valSize + 24)
+	// Set limit so fromTbl + 164-cell unpooled target slab fits (with 100B margin),
+	// NOT 256-cell target pool class, AND NOT uncompacted target slab + joined row!
+	joinTightLimit := fromExact + exactSlabBytes + 100
+	if joinTightLimit >= fromExact+int64(256)*valSize {
+		t.Fatalf("test setup error: limit=%d should force unpooled fallback below 256-cell class", joinTightLimit)
+	}
+	if joinTightLimit >= fromExact+exactSlabBytes+(6*valSize+24) {
+		t.Fatalf("test setup error: limit=%d should fail join unless sparse unpooled slab was compacted", joinTightLimit)
+	}
+	tightOpts := query.QueryOptions{MaxMemoryBytes: joinTightLimit}
+	res, err := evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx), conn.mgr,
+		uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where,
+		nil, tightOpts, newMemBudget(tightOpts), nil,
+	)
+	if err != nil {
+		t.Fatalf("sparse evalMultiDMLJoin failed (unpooled lookup slab not compacted before join): %v", err)
+	}
+	defer res.releaseJoinedSlab()
+	if len(res.matchedIDs) != 1 || len(res.joinedTbl.rows) != 1 {
+		t.Fatalf("expected 1 matched row, got matched=%d rows=%d", len(res.matchedIDs), len(res.joinedTbl.rows))
+	}
+}
+
 func BenchmarkPrepareInsertRowSchema_1024(b *testing.B) {
 	conn, db := w6c1OpenConnectorAndDB(b)
 	ctx := context.Background()

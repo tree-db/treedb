@@ -4783,9 +4783,18 @@ func evalMultiDMLJoin(
 		}
 	} else if fromRef.Subquery != nil {
 		if sub := fromRef.Subquery; len(sub.Values) > 0 && len(sub.With) == 0 && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil && sub.setOp == nil && sub.recursive == nil && !sub.Distinct {
-			// Fresh unshared VALUES subquery: evaluate directly with pooled slab
-			// (released below once evalMultiDMLJoin finishes) and alias in place.
-			subTbl, sErr := ec.evalValuesListPooled(sub, nil)
+			// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
+			// Borrow from the DML slab pool only when len(fromJoins) == 0 so
+			// source joins (execMemJoin) never carry leading VALUES pool rounding slack.
+			var (
+				subTbl *memTable
+				sErr   error
+			)
+			if len(fromJoins) == 0 {
+				subTbl, sErr = ec.evalValuesListPooled(sub, nil)
+			} else {
+				subTbl, sErr = ec.evalValuesList(sub, nil)
+			}
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -4908,6 +4917,12 @@ func evalMultiDMLJoin(
 		// idChunk/docSlab/CloneValueOwned buffers).
 		defer targetTbl.releaseOwnedSlab()
 	} else {
+		// Non-PK fallback: detach any rounded pooled slab on fromTbl to exact
+		// size before loading the target table so pool rounding slack never
+		// carries into full-table scan or nested-loop join budget charges.
+		if fromTbl != nil {
+			fromTbl.detachPooledSlabToExact()
+		}
 		targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
 		if err != nil {
 			return nil, err
@@ -5083,9 +5098,16 @@ func evalMultiDMLJoin(
 		const maxResidChunkRows = 256
 		if whereCE == nil {
 			// Exact PK-only join: every loaded target row matches, so preallocate
-			// a single contiguous budget-checked pooled slab up front.
+			// a single contiguous slab up front. Borrow from the pool only on
+			// non-RETURNING / non-partitioned paths (multiDMLOmitDocFromCtx) that
+			// strictly release joinedTbl; otherwise allocate exact-size unpooled so
+			// RETURNING never carries pool-class rounding slack or leaks pool slabs.
 			joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
-			joinedSlab, joinedSlabHandle = acquireValuesSlabForBudget(ec.budget, len(targetTbl.rows), rowWidth)
+			if multiDMLOmitDocFromCtx(ctx) {
+				joinedSlab, joinedSlabHandle = acquireValuesSlabForBudget(ec.budget, len(targetTbl.rows), rowWidth)
+			} else if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
+				joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
+			}
 		} else {
 			// Residual WHERE predicate: allocate joined-row storage only in bounded
 			// on-demand chunks as rows actually match and pass budget admission.

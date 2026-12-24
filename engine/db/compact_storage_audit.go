@@ -841,13 +841,8 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			}
 			if didScan && !ledgerHit && db.indexOuterLeavesInValueLog && !in.protectedBasisDrifted && len(in.protectedRootIDs) == 0 && len(in.protectedSystemRootIDs) == 0 && in.snap != nil && in.snap.state != nil {
 				if raw.leafGenerationLive.Generations != nil {
-					if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
-						if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
-							leafLedger.seedForView(leafBasis, in.snap.state.LeafGenerations, raw.leafGenerationLive.Generations)
-							if !db.readOnly && !db.publicationPoisoned.Load() {
-								db.persistLeafGenerationLedger()
-							}
-						}
+					if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
+						db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)
 					}
 				}
 			}

@@ -311,7 +311,9 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capabi
 
 	var coordinator *rootpublication.Coordinator
 	if rootPub != nil {
+		rootPub.mu.Lock()
 		coordinator = rootPub.coordinator
+		rootPub.mu.Unlock()
 	}
 	var coordinatorView rootpublication.ReachabilitySnapshot
 	if coordinator != nil {

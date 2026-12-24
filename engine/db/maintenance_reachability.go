@@ -24,6 +24,7 @@ type maintenanceReachabilityCollectors uint8
 
 const (
 	maintenanceReachabilityValueLogRefCounts maintenanceReachabilityCollectors = 1 << iota
+	maintenanceReachabilityValueLogSegments
 	maintenanceReachabilityValueLogLiveBytes
 	maintenanceReachabilityLeafGenerationTotals
 	maintenanceReachabilityLeafFileIDs
@@ -40,10 +41,15 @@ type maintenanceReachabilityScanOptions struct {
 	// A non-nil slice bypasses descriptor discovery so durable-root publication
 	// can register primary-root value-log dependencies before decoding any
 	// pointer-backed collection descriptors.
-	ExplicitRootIDs          []uint64
-	ProtectedRootIDs         []uint64
-	ProtectedSystemRootIDs   []uint64
-	ProjectProtectedValueLog bool
+	ExplicitRootIDs []uint64
+	// PreDiscoveredVisibleRoots supplies the exact deduplicated visible roots
+	// already discovered by maintenanceReachabilityRoots(ctx, snap, nil, nil, ...)
+	// so callers can skip repeating collection-root discovery while preserving
+	// streamDirect eligibility and bounded memory.
+	PreDiscoveredVisibleRoots []maintenanceRoot
+	ProtectedRootIDs          []uint64
+	ProtectedSystemRootIDs    []uint64
+	ProjectProtectedValueLog  bool
 	// CountVisibleRootsOnly keeps result.valueLogReferencedSegments as the full
 	// union across visible and extra protected roots while counting only the
 	// snapshot's visible base roots in result.valueLogRefCounts / countRecords.
@@ -213,17 +219,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		ctx = context.Background()
 	}
 	collectRefs := opts.Collectors.has(maintenanceReachabilityValueLogRefCounts)
+	collectSegments := opts.Collectors.has(maintenanceReachabilityValueLogSegments)
 	collectLive := opts.Collectors.has(maintenanceReachabilityValueLogLiveBytes)
 	collectLeafTotals := opts.Collectors.has(maintenanceReachabilityLeafGenerationTotals)
 	collectLeafFiles := opts.Collectors.has(maintenanceReachabilityLeafFileIDs)
 	collectLeaf := collectLeafTotals || collectLeafFiles
-	collectValueLog := collectRefs || collectLive
+	collectValueLog := collectRefs || collectSegments || collectLive
 	if collectRefs {
 		if opts.CountMetadata == nil {
 			result.valueLogRefCounts = make(map[uint32]uint64)
 		} else {
 			result.countRecords.metadata = opts.CountMetadata
 		}
+	}
+	if collectRefs || collectSegments {
 		result.valueLogReferencedSegments = make(map[uint32]struct{})
 	}
 	if collectLive {
@@ -248,10 +257,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	// ordinary root appears in more than one maintenance projection.
 	var isExtraProtectedRoot bool
 	addCount := func(fileID uint32, n uint64) error {
-		if !collectRefs || n == 0 {
+		if (!collectRefs && !collectSegments) || n == 0 {
 			return nil
 		}
-		if !opts.CountVisibleRootsOnly || !isExtraProtectedRoot {
+		if collectRefs && (!opts.CountVisibleRootsOnly || !isExtraProtectedRoot) {
 			if opts.CountMetadata == nil {
 				cur := result.valueLogRefCounts[fileID]
 				if n > ^uint64(0)-cur {
@@ -301,6 +310,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			seen[rootID] = struct{}{}
 			roots = append(roots, maintenanceRoot{kind: maintenanceRootUser, rootID: rootID})
 		}
+		baseRootCount = len(roots)
+		if collectValueLog {
+			valueLogRootCount = len(roots)
+		}
+	} else if opts.PreDiscoveredVisibleRoots != nil {
+		roots = opts.PreDiscoveredVisibleRoots
 		baseRootCount = len(roots)
 		if collectValueLog {
 			valueLogRootCount = len(roots)
@@ -504,7 +519,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			tally := entry.valueLogTallies[ptr.FileID]
 			tally.pointers++
-			if collectRefs {
+			if collectRefs || collectSegments {
 				tally.references++
 			}
 			if collectLive {
@@ -1575,7 +1590,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					tally := entry.valueLogTallies[ptr.FileID]
 					tally.pointers++
-					if collectRefs {
+					if collectRefs || collectSegments {
 						tally.references++
 					}
 					if collectLive {

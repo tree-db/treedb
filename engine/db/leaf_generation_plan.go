@@ -419,13 +419,9 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		if err != nil {
 			return plan, err
 		}
+		runLeafGenerationPlanPostScanHook()
 		if haveLedBasis && !hasProtectedRoots && !liveScan.usedSubtreeCache {
-			if ledger := db.leafGenerationLedger(); ledger != nil {
-				ledger.seedForView(ledgerBasis, snap.state.LeafGenerations, liveScan.Generations)
-				if !db.readOnly {
-					db.persistLeafGenerationLedger()
-				}
-			}
+			db.seedLeafGenerationLedgerIfCurrentIndex(snap, ledgerBasis, liveScan.Generations)
 		}
 	}
 	plan, err = db.leafGenerationPlanFromLiveStatsWithActiveFiles(ctx, opts, snap.state, manifest, liveScan, currentLeafLogRawFileIDs)

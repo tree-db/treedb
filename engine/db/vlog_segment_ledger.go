@@ -1014,6 +1014,74 @@ func collapseValueLogSegmentLedgerStaged(staged []valueLogSegmentLedgerStagedRet
 	return out
 }
 
+// advanceIncarnation re-anchors a valid ledger across a physical index.db swap
+// (such as online vacuum) that preserves every logical value-log reference,
+// byte count, and staged retirement without changing logical KV state.
+func (l *valueLogSegmentLedger) advanceIncarnation(
+	oldIndexID uint64,
+	oldCommitSeq, oldUserRootID, oldSysRootID uint64,
+	newBasis valueLogSegmentLedgerBasis,
+) bool {
+	if l == nil || l.disabled.Load() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Any concurrent seed scan against the previous physical index incarnation
+	// cannot replay deltas across an index swap.
+	if len(l.catchup) > 0 || l.catchupEntries > 0 || l.catchupRefsOnly {
+		l.catchup = nil
+		l.catchupEntries = 0
+		l.catchupRefsOnly = false
+	}
+	if !l.valid {
+		return false
+	}
+	if oldIndexID == 0 || !newBasis.incarnation.valid() ||
+		l.basis.incarnation.indexID != oldIndexID ||
+		l.basis.commitSeq != oldCommitSeq ||
+		l.basis.userRootPageID != oldUserRootID ||
+		l.basis.systemRootPageID != oldSysRootID ||
+		(newBasis.commitSeq != oldCommitSeq && newBasis.commitSeq != oldCommitSeq+1) {
+		l.resetInvalidLocked()
+		return false
+	}
+	l.basis = newBasis
+	l.dirty = true
+	l.version++
+	return true
+}
+
+func (db *DB) advanceValueLogSegmentLedgerAfterVacuumLocked(
+	oldIndexID uint64,
+	oldState, newState *DBState,
+	nextIncarnation valueLogRefIncarnation,
+) bool {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false
+	}
+	l := db.existingValueLogSegmentLedger()
+	if l == nil {
+		return false
+	}
+	if oldState == nil || newState == nil {
+		l.invalidate()
+		return false
+	}
+	return l.advanceIncarnation(
+		oldIndexID,
+		oldState.CommitSeq,
+		oldState.RootPageID,
+		oldState.SystemRootPageID,
+		valueLogSegmentLedgerBasis{
+			commitSeq:        newState.CommitSeq,
+			userRootPageID:   newState.RootPageID,
+			systemRootPageID: newState.SystemRootPageID,
+			incarnation:      nextIncarnation,
+		},
+	)
+}
+
 // advanceValueLogSegmentLedgerLocked advances the outer-leaf value_vlog segment
 // ledger in commit order under durablePublishMu (zero disk I/O).
 func (db *DB) advanceValueLogSegmentLedgerLocked(

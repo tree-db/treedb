@@ -1250,6 +1250,20 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		cleanupNewPager()
 		return errors.New("vacuum: missing base snapshot state")
 	}
+	// Preload any persisted leaf-generation ledger against the old index and
+	// manifest before cutover replaces the index, so a post-reopen vacuum that
+	// runs before the first maintenance plan still advances the sidecar instead
+	// of leaving it bound to the superseded index incarnation.
+	if db.indexOuterLeavesInValueLog {
+		if l := db.leafGenerationLedger(); l != nil {
+			db.mu.RLock()
+			manifest := db.leafGenerationManifest
+			db.mu.RUnlock()
+			if ledgerBasis, ok := captureLeafGenerationLedgerBasis(baseSnap, manifest); ok {
+				l.ensureLoaded(db, ledgerBasis)
+			}
+		}
+	}
 	reserveStarted := time.Now()
 	systemTreePages, err := vacuumCountPagerTreePages(basePager, baseState.SystemRootPageID)
 	if err != nil {
@@ -1457,6 +1471,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		return checkGrowth()
 	}
 
+	var systemValuePtrRemoved bool
 	buildPreparedSystemRoot := func() (uint64, *vacuumRecordingAllocator, error) {
 		collectionRootReplacements, err := basis.replacements()
 		if err != nil {
@@ -1465,12 +1480,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		systemPages := newVacuumRecordingAllocator(systemAlloc)
 		var newSysRoot uint64
 		var systemLeafAppended bool
+		var valuePtrRemoved bool
 		effectiveInternalBaseDelta := db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog
 		systemTreeStarted := time.Now()
 		if db.indexOuterLeavesInValueLog && len(collectionRootReplacements) == 0 {
 			newSysRoot, err = vacuumClonePagerTreeWithLeafRefs(basis.snapshot.idx.pager, basis.token.systemRootPageID, systemPages, newPager, effectiveInternalBaseDelta)
 		} else {
-			newSysRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(basis.snapshot.idx.pager, &basis.snapshot.reader, basis.token.systemRootPageID, systemPages, newPager, bulk.BuildOptions{
+			newSysRoot, systemLeafAppended, valuePtrRemoved, err = db.vacuumBuildSystemRootWithValuePtrDelta(basis.snapshot.idx.pager, &basis.snapshot.reader, basis.token.systemRootPageID, systemPages, newPager, bulk.BuildOptions{
 				LeafPrefixCompression:     db.leafPrefixCompression,
 				LeafColumnar:              db.indexColumnarLeaves,
 				PackedValuePtr:            db.indexPackedValuePtr,
@@ -1486,6 +1502,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// Newly appended system leaves are outside the source resource closure.
 		rebuiltExternalClosureChanged = rebuiltExternalClosureChanged || systemLeafAppended
 		systemLeavesAppended = systemLeavesAppended || systemLeafAppended
+		systemValuePtrRemoved = valuePtrRemoved
 		if err := systemAlloc.ReleaseUnused(); err != nil {
 			return 0, nil, err
 		}
@@ -2167,12 +2184,18 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			sourceResources = db.durableRoot.slotResources[db.durableRoot.slot]
 		}
 		durableCaptureStarted := time.Now()
+		currentPrimaryOverlayFlattened := false
+		if st := db.state.Load(); st != nil {
+			currentPrimaryOverlayFlattened = vacuumPrimaryRootHasOverlayEntries(st.RootPageID, st.primaryRoot, oldGen.pager)
+		}
 		projectionBlockedReason := ""
-		if rebuiltExternalClosureChanged {
+		if systemValuePtrRemoved || currentPrimaryOverlayFlattened {
+			projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
+		} else if rebuiltExternalClosureChanged {
 			projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 		}
 		durableResources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
-			sourceResources, sourceExact, true, projectionBlockedReason, sourceIndex, sourceIndexID, sourceIndexIdentity, newPager, nextMeta,
+			ctx, sourceResources, sourceExact, true, projectionBlockedReason, sourceIndex, sourceIndexID, sourceIndexIdentity, newPager, nextMeta,
 		)
 		runStats.DurableResourceCaptureDuration += time.Since(durableCaptureStarted)
 		if err != nil {
@@ -2580,11 +2603,29 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		db.state.Store(newState)
 		publishedNewState = newState
 		// Vacuum rewrites physical index pages without changing logical value-log
-		// references, so advance the exact tracker with an empty delta.
-		if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {
+		// references unless a pointer-backed system descriptor was rewritten
+		// inline, a shared root (e.g. a collection descriptor aliasing the user
+		// root) split into distinct destination page IDs, or a PRIMARY overlay
+		// was flattened into the rebuilt base (dropping shadowed base pointers).
+		// Advance exact trackers/ledgers when pointers and root aliases are
+		// unchanged; fail closed and invalidate otherwise.
+		sharedRootSplit := basis.splitsSharedRoot(oldState.RootPageID, oldState.SystemRootPageID, newState.RootPageID, newState.SystemRootPageID)
+		primaryOverlayFlattened := oldState != nil && vacuumPrimaryRootHasOverlayEntries(oldState.RootPageID, oldState.primaryRoot, oldGen.pager)
+		var vlogLedgerAdvanced bool
+		if systemValuePtrRemoved || sharedRootSplit || primaryOverlayFlattened {
 			db.valueLogRefTracker.invalidate()
-			valueLogRefTrackerErr = err
+			if l := db.existingValueLogSegmentLedger(); l != nil {
+				l.invalidate()
+			}
+		} else {
+			if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {
+				db.valueLogRefTracker.invalidate()
+				valueLogRefTrackerErr = err
+			}
+			vlogLedgerAdvanced = db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
 		}
+		leafGenerationMembershipChanged := !leafGenerationViewsHaveSameMembership(oldState.LeafGenerations, newState.LeafGenerations)
+		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationMembershipChanged || sharedRootSplit || primaryOverlayFlattened)
 		db.publishSnapshotView(newGen, newState, db.valueLogManager, nil)
 		db.rootPublication = replacementRuntime
 		replacementRuntime = nil
@@ -2597,6 +2638,14 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		relocationCommitted = true
 		unlockCutover(true)
 		publicationCompleted = true
+		if !db.readOnly && !db.publicationPoisoned.Load() {
+			if vlogLedgerAdvanced {
+				db.persistValueLogSegmentLedger()
+			}
+			if leafLedgerAdvanced {
+				db.persistLeafGenerationLedger()
+			}
+		}
 		runStats.SwapPublishDuration += time.Since(swapPublishStarted)
 		if hook := db.vacuumAfterSwapPublishHook; hook != nil {
 			hook(*runStats)
@@ -2815,10 +2864,11 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	}
 	var systemRoot uint64
 	var systemLeafAppended bool
+	var systemValuePtrRemoved bool
 	if db.indexOuterLeavesInValueLog && len(replacements) == 0 {
 		systemRoot, err = vacuumClonePagerTreeWithLeafRefs(snapshot.idx.pager, root.SystemRootPageID, alloc, newPager, effectiveInternalBaseDelta)
 	} else {
-		systemRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(snapshot.idx.pager, &snapshot.reader, root.SystemRootPageID, alloc, newPager, bulk.BuildOptions{
+		systemRoot, systemLeafAppended, systemValuePtrRemoved, err = db.vacuumBuildSystemRootWithValuePtrDelta(snapshot.idx.pager, &snapshot.reader, root.SystemRootPageID, alloc, newPager, bulk.BuildOptions{
 			LeafPrefixCompression:     db.leafPrefixCompression,
 			LeafColumnar:              db.indexColumnarLeaves,
 			PackedValuePtr:            db.indexPackedValuePtr,
@@ -2842,12 +2892,19 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	}
 	work.SystemLeavesAppended = systemLeafAppended || userLeavesAppended
 	sourceResources, sourceIndexID, sourceIndexIdentity, sourceExact := roots.resourcesForRootExact(root)
+	var retainedPrimaryRoot *primaryStateRootV5
+	if snapshot != nil && snapshot.state != nil {
+		retainedPrimaryRoot = snapshot.state.primaryRoot
+	}
+	retainedPrimaryOverlayFlattened := vacuumPrimaryRootHasOverlayEntries(root.UserRootPageID, retainedPrimaryRoot, snapshot.idx.pager)
 	projectionBlockedReason := ""
-	if systemLeafAppended || userLeavesAppended {
+	if systemValuePtrRemoved || retainedPrimaryOverlayFlattened {
+		projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
+	} else if systemLeafAppended || userLeavesAppended {
 		projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
 	}
 	resources, resourceWork, err := db.captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
-		sourceResources, sourceExact, false, projectionBlockedReason, snapshot.idx, sourceIndexID, sourceIndexIdentity, newPager, meta,
+		ctx, sourceResources, sourceExact, false, projectionBlockedReason, snapshot.idx, sourceIndexID, sourceIndexIdentity, newPager, meta,
 	)
 	if err == nil {
 		err = ctx.Err()
@@ -2869,6 +2926,48 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	work.ReusedNonValueLogDescriptors = resourceWork.ReusedNonValueLogDescriptors
 	work.UniqueScannedExternalSegments = resourceWork.UniqueScannedExternalSegments
 	return rebuiltDurableRootV1{meta: meta, resources: resources, sharedCollectionRoots: pinnedCollectionRoots}, work, nil
+}
+
+// vacuumPrimaryRootHasOverlayEntries reports whether a PRIMARY root page (or
+// unverified PRIMARY root) carries overlay entries that vacuum reconstruction
+// will flatten into the rebuilt DATA base. Base-only PRIMARY directories
+// (directory.Count() == 0) contain zero overlay entries and preserve every
+// ValuePtr identically. If the directory cannot be decoded or verified, this
+// fails closed and returns true.
+func vacuumPrimaryRootHasOverlayEntries(rootID uint64, primaryRoot *primaryStateRootV5, dataPager *pager.Pager) bool {
+	if rootID == 0 {
+		return false
+	}
+	var (
+		data []byte
+		err  error
+	)
+	if primaryarena.IsPage(rootID) {
+		if primaryRoot == nil || primaryRoot.arena == nil || primaryRoot.arena.Pager() == nil {
+			return true
+		}
+		data, err = primaryRoot.arena.Pager().Get(primaryarena.Local(rootID))
+	} else {
+		if primaryRoot == nil {
+			return false
+		}
+		if dataPager == nil {
+			return true
+		}
+		data, err = dataPager.Get(rootID)
+	}
+	if err != nil {
+		return true
+	}
+	n := node.NewNode(data)
+	if n.Type() != page.PageTypePrimaryDirectory {
+		return primaryarena.IsPage(rootID)
+	}
+	dir, err := node.DecodePrimaryDirectory(data)
+	if err != nil {
+		return true
+	}
+	return dir.Count() > 0
 }
 
 func vacuumOlderRecordMatchesStateToken(older rootpublication.DurableRootRecordV1, visible StateToken) bool {

@@ -2188,3 +2188,194 @@ func TestPlanner_ExtendedJSONNumericWrappersWithUnicodeAndSurrogateEscapes(t *te
 		t.Fatalf("CountDocuments(age==42) got=%d, want 2", cntAge.Count)
 	}
 }
+
+func TestRLS_DupKeyParity_NestedFlatIndexSurrogateAndInvalidUTF8(t *testing.T) {
+	// 1. Nested flat IndexValueString on "org.t\U00010000" where the top-level
+	// key "org" has NO escapes (so scanStrictJSONObjectRootFields returns
+	// handled=true), while the nested object contains a malformed surrogate
+	// key "t\uD800xxDC00" that jsonparser.ObjectEach would mis-decode as
+	// "t\U00010000" ("t2") instead of "t\uFFFDxxDC00".
+	const nestedSurrField = "org.t\U00010000"
+	colSurr := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_nested_flat_surr",
+		Indexes: []IndexDefinition{
+			{Name: "idx_nested_tenant", Field: nestedSurrField, ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	docSurr := []byte("{\"org\":{\"t\U00010000\":\"t1\",\"t\\uD800xxDC00\":\"t2\"}}")
+	if _, err := colSurr.Insert([]byte("ns1"), docSurr); err != nil {
+		t.Fatalf("Insert(nested surrogate): %v", err)
+	}
+	policySurr := RLSPolicy{Enabled: true, TenantField: nestedSurrField}
+	colSurr.SetRLSPolicy(policySurr)
+
+	for _, exp := range []struct {
+		tenant string
+		want   int64
+	}{
+		{tenant: "t1", want: 1},
+		{tenant: "t2", want: 0},
+	} {
+		p := Principal{TenantID: exp.tenant}
+		ctx := WithPrincipal(context.Background(), p)
+
+		_, getErr := colSurr.GetContext(ctx, []byte("ns1"))
+		if exp.want == 1 && getErr != nil {
+			t.Fatalf("GetContext(%s) err=%v, want visible", exp.tenant, getErr)
+		}
+		if exp.want == 0 && !errors.Is(getErr, ErrNotFound) {
+			t.Fatalf("GetContext(%s) err=%v, want ErrNotFound", exp.tenant, getErr)
+		}
+
+		cntRes, err := colSurr.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("CountDocuments(%s): %v", exp.tenant, err)
+		}
+		if !cntRes.Covering || cntRes.PrimaryDocsRead != 0 || cntRes.Count != exp.want {
+			t.Fatalf("CountDocuments(%s) got=%+v, want count=%d covering=true primary_docs_read=0", exp.tenant, cntRes, exp.want)
+		}
+
+		covRes, err := colSurr.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+			IndexName: "idx_nested_tenant",
+			Kind:      CoveringIndexQueryCount,
+			Lower:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+			Upper:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+		})
+		if err != nil {
+			t.Fatalf("RunCoveringIndexQuery(%s): %v", exp.tenant, err)
+		}
+		if covRes.Count != exp.want || covRes.Diagnostics.PrimaryDocsRead != 0 {
+			t.Fatalf("RunCoveringIndexQuery(%s) got=%+v, want count=%d primary_docs_read=0", exp.tenant, covRes, exp.want)
+		}
+
+		allowed, err := colSurr.buildRLSAllowedDocIDSet(ctx, p, policySurr, nil)
+		if err != nil {
+			t.Fatalf("buildRLSAllowedDocIDSet(%s): %v", exp.tenant, err)
+		}
+		if int64(len(allowed.IDs)) != exp.want {
+			t.Fatalf("buildRLSAllowedDocIDSet(%s) got %q, want len=%d", exp.tenant, allowed.IDs, exp.want)
+		}
+	}
+
+	// 2. Nested flat IndexValueString with raw invalid UTF-8 in nested key & value.
+	const nestedFFFDField = "org.t\uFFFD"
+	colUTF8 := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_nested_flat_utf8",
+		Indexes: []IndexDefinition{
+			{Name: "idx_nested_tenant", Field: nestedFFFDField, ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	// Unescaped top-level key "org" with raw invalid UTF-8 inside nested object
+	// is rejected fail-closed by scanStrictJSONObjectRootFields.
+	if _, err := colUTF8.Insert([]byte("bad_strict"), []byte("{\"org\":{\"t\uFFFD\":\"t1\",\"t\xff\":\"t2\"}}")); err == nil {
+		t.Fatalf("Insert(unescaped org with raw invalid UTF-8) unexpectedly succeeded")
+	}
+	// Escaped top-level key "\u006frg" routes through !handled -> !utf8.Valid -> encoding/json
+	// so nested invalid-UTF-8 key ("t\xff" -> "t\uFFFD") and value ("t1\xff" -> "t1\uFFFD")
+	// match GetContext across CountDocuments, RunCoveringIndexQuery, and buildRLSAllowedDocIDSet.
+	docNestedKeyUTF8 := []byte("{\"\\u006frg\":{\"t\uFFFD\":\"t1\",\"t\xff\":\"t2\"}}")
+	docNestedValUTF8 := []byte("{\"\\u006frg\":{\"t\uFFFD\":\"t1\xff\"}}")
+	if _, err := colUTF8.InsertBatch(
+		[][]byte{[]byte("nk1"), []byte("nv1")},
+		[][]byte{docNestedKeyUTF8, docNestedValUTF8},
+	); err != nil {
+		t.Fatalf("InsertBatch(nested invalid UTF-8): %v", err)
+	}
+	policyUTF8 := RLSPolicy{Enabled: true, TenantField: nestedFFFDField}
+	colUTF8.SetRLSPolicy(policyUTF8)
+
+	for _, exp := range []struct {
+		tenant string
+		want   int64
+	}{
+		{tenant: "t1", want: 0},
+		{tenant: "t2", want: 1},
+		{tenant: "t1\uFFFD", want: 1},
+		{tenant: "t1\xff", want: 0},
+	} {
+		p := Principal{TenantID: exp.tenant}
+		ctx := WithPrincipal(context.Background(), p)
+
+		var getVisible int64
+		for _, id := range []string{"nk1", "nv1"} {
+			if _, err := colUTF8.GetContext(ctx, []byte(id)); err == nil {
+				getVisible++
+			} else if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetContext(%q, %s): %v", exp.tenant, id, err)
+			}
+		}
+		if getVisible != exp.want {
+			t.Fatalf("GetContext(%q) visible=%d, want %d", exp.tenant, getVisible, exp.want)
+		}
+
+		cntRes, err := colUTF8.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("CountDocuments(%q): %v", exp.tenant, err)
+		}
+		if !cntRes.Covering || cntRes.PrimaryDocsRead != 0 || cntRes.Count != exp.want {
+			t.Fatalf("CountDocuments(%q) got=%+v, want count=%d covering=true primary_docs_read=0", exp.tenant, cntRes, exp.want)
+		}
+
+		covRes, err := colUTF8.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+			IndexName: "idx_nested_tenant",
+			Kind:      CoveringIndexQueryCount,
+			Lower:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+			Upper:     IndexRangeBound{Value: exp.tenant, Inclusive: true},
+		})
+		if err != nil {
+			t.Fatalf("RunCoveringIndexQuery(%q): %v", exp.tenant, err)
+		}
+		if covRes.Count != exp.want || covRes.Diagnostics.PrimaryDocsRead != 0 {
+			t.Fatalf("RunCoveringIndexQuery(%q) got=%+v, want count=%d primary_docs_read=0", exp.tenant, covRes, exp.want)
+		}
+
+		allowed, err := colUTF8.buildRLSAllowedDocIDSet(ctx, p, policyUTF8, nil)
+		if err != nil {
+			t.Fatalf("buildRLSAllowedDocIDSet(%q): %v", exp.tenant, err)
+		}
+		if int64(len(allowed.IDs)) != exp.want {
+			t.Fatalf("buildRLSAllowedDocIDSet(%q) got %q, want len=%d", exp.tenant, allowed.IDs, exp.want)
+		}
+	}
+
+	// 3. Defense-in-depth: backslash-containing ColumnStoreColumn.Path in
+	// queryColumnMetadataAggregatesRetainedRLSFallback escapes '\' -> '\\'
+	// for RowFieldProjector so paths like `a\x` work cleanly.
+	colSlash := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_meta_backslash_path",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: `a\x`, ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colSlash.InsertBatch(
+		[][]byte{[]byte("b1")},
+		[][]byte{[]byte(`{"tenant_id":"t1\uD800","a\\x":64}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(backslash path): %v", err)
+	}
+	if err := colSlash.Flush(); err != nil {
+		t.Fatalf("Flush(backslash path): %v", err)
+	}
+	colSlash.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxFFFD := WithPrincipal(context.Background(), Principal{TenantID: "t1\uFFFD"})
+	resSlash, err := colSlash.QueryColumnMetadataAggregates(ctxFFFD, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(backslash path retained fallback): %v", err)
+	}
+	if resSlash.Values[0].Int64 != 1 || resSlash.Values[1].Int64 != 64 {
+		t.Fatalf("QueryColumnMetadataAggregates(backslash path) got cnt=%d sum=%d, want 1/64", resSlash.Values[0].Int64, resSlash.Values[1].Int64)
+	}
+}

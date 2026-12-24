@@ -3298,6 +3298,9 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 		return nil, true, err
 	}
 	if hasNested {
+		if !utf8.Valid(document) || hasJSONSurrogateEscape(document) {
+			return nil, false, nil
+		}
 		if err := resolveNestedJSONIndexValues(runtimes, values); err != nil {
 			// Fall back to encoding/json if jsonparser.ObjectEach rejects
 			// nested escapes (e.g. unpaired UTF-16 surrogates in sibling keys)

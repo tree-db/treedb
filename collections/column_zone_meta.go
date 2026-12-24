@@ -1474,11 +1474,16 @@ func (c *Collection) queryColumnMetadataAggregatesRetainedRLSFallback(
 		if path == "" {
 			path = sp.Column
 		}
-		idx, ok := pathIdxByPath[path]
+		// ColumnStoreColumn.Path splits literally on '.', whereas
+		// NewRowFieldProjector treats '\' as an escape prefix ('\.' / '\\').
+		// Escape literal backslashes so backslash-containing column paths
+		// resolve identically to lookupColumnJSONPath.
+		projPath := strings.ReplaceAll(path, `\`, `\\`)
+		idx, ok := pathIdxByPath[projPath]
 		if !ok {
 			idx = len(projPaths)
-			pathIdxByPath[path] = idx
-			projPaths = append(projPaths, path)
+			pathIdxByPath[projPath] = idx
+			projPaths = append(projPaths, projPath)
 		}
 		specProjIdx[i] = idx
 	}

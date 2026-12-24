@@ -873,7 +873,17 @@ func TestCachedGenerationalMaintenance_BackgroundSchedulerIdle_WALOn(t *testing.
 		writeBatch(fmt.Sprintf("seed-%02d", i), 384)
 	}
 
-	if got := db.vlogGenerationSchedulerState.Load(); got != vlogGenerationSchedulerDisabled {
+	// With IndexOuterLeavesInValueLog enabled, non-COW leaf maintenance arms
+	// the scheduler by default on WAL-on stores while keeping legacy value-log
+	// rewrite/GC gated behind vlogGenerationWALOnSteadyArmed.
+	if db.nonCOWLeafMaintenanceEnabled() {
+		if got := db.vlogGenerationSchedulerState.Load(); got == vlogGenerationSchedulerDisabled {
+			t.Fatalf("scheduler state=%d want armed for non-COW leaf maintenance", got)
+		}
+		if db.vlogGenerationWALOnSteadyArmed.Load() {
+			t.Fatalf("expected legacy WAL-on value-log scheduler to stay unarmed")
+		}
+	} else if got := db.vlogGenerationSchedulerState.Load(); got != vlogGenerationSchedulerDisabled {
 		t.Fatalf("scheduler state=%d want disabled", got)
 	}
 

@@ -930,7 +930,12 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 // internal B+Tree pages (user root, system root, and collection roots
 // discovered from the system root) without reading or decompressing user or
 // collection outer-leaf payloads from leaf_vlog.
-func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (map[uint32]struct{}, error) {
+type rebuiltOuterLeafPreflightV1 struct {
+	outerRefs map[uint32]struct{}
+	rootIDs   []uint64
+}
+
+func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (*rebuiltOuterLeafPreflightV1, error) {
 	if db == nil || db.valueLogManager == nil || snapshot == nil || snapshot.state == nil || snapshot.idx == nil || snapshot.idx.pager == nil {
 		return nil, errors.New("scan candidate outer-leaf references: missing snapshot state")
 	}
@@ -962,6 +967,48 @@ func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (map[ui
 		if err := registerOuterLeaves(rootIDs); err != nil {
 			return nil, err
 		}
+	}
+	return &rebuiltOuterLeafPreflightV1{
+		outerRefs: references,
+		rootIDs:   rootIDs,
+	}, nil
+}
+
+// scanCandidateExternalReferencesWithPreflightV1 completes an exact external
+// reference scan reusing an already-completed outer-leaf walk and discovered
+// root list so fallback never repeats leafrefscan.WalkRoots or collection-root
+// discovery.
+func (db *DB) scanCandidateExternalReferencesWithPreflightV1(snapshot *Snapshot, preflight *rebuiltOuterLeafPreflightV1) (map[uint32]struct{}, error) {
+	if preflight == nil {
+		return db.scanCandidateExternalReferencesV1(snapshot)
+	}
+	if db == nil || db.valueLogManager == nil || snapshot == nil || snapshot.state == nil || snapshot.idx == nil || snapshot.idx.pager == nil {
+		return nil, errors.New("scan candidate external references: missing snapshot state")
+	}
+	if hook := db.testScanCandidateExternalReferencesHook; hook != nil {
+		hook()
+	}
+	references := make(map[uint32]struct{}, len(preflight.outerRefs)+8)
+	for fileID := range preflight.outerRefs {
+		references[fileID] = struct{}{}
+	}
+	if err := db.rebindCandidateValueLogSetWithLimitsV1(snapshot, nil); err != nil {
+		return nil, err
+	}
+	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
+		Collectors:      maintenanceReachabilityValueLogRefCounts,
+		ExplicitRootIDs: preflight.rootIDs,
+	})
+	if err != nil {
+		result.countRecords.close()
+		return nil, err
+	}
+	defer result.countRecords.close()
+	for fileID := range result.valueLogReferencedSegments {
+		references[fileID] = struct{}{}
+	}
+	if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
+		return nil, err
 	}
 	return references, nil
 }
@@ -2157,6 +2204,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 			}
 		}
 	}
+	var fallbackPreflight *rebuiltOuterLeafPreflightV1
 	outerLeafOnlyFallback := projectionBlockedReason == "current-packed-reachability" ||
 		projectionBlockedReason == rebuiltDurableResourceFallbackOuterLeafDelta
 	if projectionBlockedReason != "" && !(db.indexOuterLeavesInValueLog && outerLeafOnlyFallback) {
@@ -2214,11 +2262,12 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 				break
 			}
 			if rebuiltDurableSourcePolicySupportedV1(diagnostics.Physical()) {
-				resources, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(rebuiltPager, meta, source, projectCurrentPacked)
+				resources, preflight, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(rebuiltPager, meta, source, sourceIndex, projectCurrentPacked)
 				if !errors.Is(err, errOuterLeafFastCaptureFallbackNeeded) {
 					exactWork.ProjectionFallbackReason = projectionBlockedReason
 					return resources, exactWork, err
 				}
+				fallbackPreflight = preflight
 			}
 			work.ProjectionFallbackReason = projectionBlockedReason
 		}
@@ -2230,7 +2279,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 		}
 	}
 	fallbackReason := work.ProjectionFallbackReason
-	resources, exactWork, err := db.captureRebuiltIndexDurableResourcesWithPackedSelectionV1(rebuiltPager, meta, source, projectCurrentPacked)
+	resources, exactWork, err := db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(rebuiltPager, meta, source, projectCurrentPacked, fallbackPreflight)
 	if fallbackReason == "" {
 		fallbackReason = rebuiltDurableResourceFallbackPolicy
 	}
@@ -2246,12 +2295,12 @@ var errOuterLeafFastCaptureFallbackNeeded = errors.New("treedb: outer-leaf fast 
 // leaf_vlog) directly from rebuiltPager's internal pages. Because online vacuum
 // preserves every logical KV entry and ValuePtr unchanged, this produces the
 // exact same durable resource closure without decompressing leaf_vlog payloads.
-func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
+func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, sourceIndex *indexGen, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, preflight *rebuiltOuterLeafPreflightV1, outputWork rebuiltDurableResourceWorkV1, retErr error) {
 	defer db.finishResourceCapture(&output, &retErr)
 	var work rebuiltDurableResourceWorkV1
 	diagnostics, captureErr := source.AcquirePhysicalDiagnostics()
 	if captureErr != nil {
-		return nil, work, captureErr
+		return nil, nil, work, captureErr
 	}
 	defer func() {
 		if err := diagnostics.CloseWithError(); err != nil {
@@ -2263,7 +2312,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		}
 	}()
 	if db == nil || db.valueLogManager == nil || p == nil || meta.UserRootPageID < 2 || meta.SystemRootPageID < 2 {
-		return nil, work, fmt.Errorf("%w: rebuilt index dependency scanner unavailable", rootpublication.ErrUnresolvedResource)
+		return nil, nil, work, fmt.Errorf("%w: rebuilt index dependency scanner unavailable", rootpublication.ErrUnresolvedResource)
 	}
 	set := db.valueLogManager.CurrentSetNoRefresh()
 	leafGenerations, leafGenerationStateVersion := db.currentLeafGenerationState()
@@ -2280,12 +2329,36 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 			registryShardHint: snapshotShardHintUnset,
 		},
 	}
-	outerRefs, scanErr := db.scanCandidateOuterLeafReferencesOnlyV1(snapshot)
+	scannedPreflight, scanErr := db.scanCandidateOuterLeafReferencesOnlyV1(snapshot)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
-		return nil, work, joinNonNilErrors(scanErr, closeErr)
+		return nil, nil, work, joinNonNilErrors(scanErr, closeErr)
 	}
+	outerRefs := scannedPreflight.outerRefs
 	work.ExactCandidateScan = true
+
+	// Build exact preserved ValuePtr proof when available (from the live
+	// value-log segment ledger or ref tracker matching sourceIndex) so
+	// ResourceValueLog descriptors are inherited only with evidence of a
+	// preserved ValuePtr or rebuilt LeafLogPtr (never pinning obsolete
+	// shared-lane leaf-only segments).
+	var preservedValuePtrRefs map[uint32]struct{}
+	if projectCurrentPacked && sourceIndex != nil {
+		if curState := db.State(); curState != nil && (curState.CommitSeq == meta.CommitSeq || curState.CommitSeq+1 == meta.CommitSeq) {
+			if l := db.existingValueLogSegmentLedger(); l != nil {
+				if basis, ok := captureValueLogSegmentLedgerBasisForIdx(sourceIndex, curState.CommitSeq, curState.RootPageID, curState.SystemRootPageID); ok {
+					if refs, ok := l.lookupReferencedSet(db, basis); ok {
+						preservedValuePtrRefs = refs
+					}
+				}
+			}
+			if preservedValuePtrRefs == nil && db.valueLogRefTracker != nil {
+				if refs, ok := db.valueLogRefTracker.referencedSetGeneration(curState.CommitSeq, sourceIndex.id); ok {
+					preservedValuePtrRefs = refs
+				}
+			}
+		}
+	}
 
 	exactPackedFileIDs := make(map[uint32]rootpublication.StableIdentity)
 	exactPackedIdentities := make(map[rootpublication.StableIdentity]struct{})
@@ -2293,6 +2366,20 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 	var inheritedValueLogCount uint64
 	for _, descriptor := range diagnostics.Physical() {
 		if descriptor.Kind == rootpublication.ResourceValueLog {
+			generation := descriptor.Generation
+			if generation == 0 || generation > uint64(^uint32(0)) || descriptor.ResourceID() != strconv.FormatUint(generation, 10) ||
+				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
+				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
+			}
+			fileID := uint32(generation)
+			_, inOuter := outerRefs[fileID]
+			_, inValuePtrs := preservedValuePtrRefs[fileID]
+			if !inOuter && !inValuePtrs {
+				// Cannot prove this non-reserved file has a surviving ValuePtr
+				// or rebuilt LeafLogPtr (it may be an obsolete shared-lane leaf
+				// segment); fall back to exact ValuePtr scan reusing preflight.
+				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
+			}
 			inheritedValueLogCount++
 			continue
 		}
@@ -2300,13 +2387,13 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 			generation := descriptor.Generation
 			if generation == 0 || generation > uint64(^uint32(0)) || descriptor.ResourceID() != strconv.FormatUint(generation, 10) ||
 				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
-				return nil, work, errOuterLeafFastCaptureFallbackNeeded
+				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
 			if _, ok := outerRefs[uint32(generation)]; !ok {
 				// Inherited reserved-lane file is absent from rebuilt LeafLogPtrs;
 				// it may still be referenced via a ValuePtr, so fall back to the
-				// full candidate scan to prove exact reachability.
-				return nil, work, errOuterLeafFastCaptureFallbackNeeded
+				// full candidate scan reusing preflight.
+				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
 			continue
 		}
@@ -2316,21 +2403,21 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		generation := descriptor.Generation
 		if generation == 0 || generation > uint64(^uint32(0)) || descriptor.ResourceID() != strconv.FormatUint(generation, 10) ||
 			descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
-			return nil, work, fmt.Errorf("%w: malformed inherited packed identity", rootpublication.ErrUnresolvedResource)
+			return nil, nil, work, fmt.Errorf("%w: malformed inherited packed identity", rootpublication.ErrUnresolvedResource)
 		}
 		fileID := uint32(generation)
 		if _, duplicate := exactPackedFileIDs[fileID]; duplicate {
-			return nil, work, fmt.Errorf("%w: ambiguous inherited packed file %d", rootpublication.ErrResourceConflict, fileID)
+			return nil, nil, work, fmt.Errorf("%w: ambiguous inherited packed file %d", rootpublication.ErrResourceConflict, fileID)
 		}
 		physicalIdentity := descriptor.Identity()
 		physicalIdentity.Generation = 0
 		if _, alias := exactPackedIdentities[physicalIdentity]; alias {
-			return nil, work, fmt.Errorf("%w: inherited packed file %d aliases another packed identity", rootpublication.ErrResourceConflict, fileID)
+			return nil, nil, work, fmt.Errorf("%w: inherited packed file %d aliases another packed identity", rootpublication.ErrResourceConflict, fileID)
 		}
 		exactPackedIdentities[physicalIdentity] = struct{}{}
 		managerIdentity, registered := db.valueLogManager.StableSegmentIdentity(fileID)
 		if !registered || !rootpublication.SamePhysicalIdentity(managerIdentity, descriptor.Identity()) {
-			return nil, work, fmt.Errorf("%w: inherited packed file %d lacks exact registered authority", rootpublication.ErrUnresolvedResource, fileID)
+			return nil, nil, work, fmt.Errorf("%w: inherited packed file %d lacks exact registered authority", rootpublication.ErrUnresolvedResource, fileID)
 		}
 		exactPackedFileIDs[fileID] = descriptor.Identity()
 		if _, reachable := outerRefs[fileID]; reachable {
@@ -2338,8 +2425,8 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		} else if projectCurrentPacked {
 			// Inherited packed file is absent from rebuilt LeafLogPtrs; it may
 			// still be referenced via an unchanged ValuePtr, so fall back to
-			// the full candidate scan before dropping it from durable resources.
-			return nil, work, errOuterLeafFastCaptureFallbackNeeded
+			// exact ValuePtr scan reusing preflight before dropping it.
+			return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 		}
 	}
 	work.UniqueScannedExternalSegments = inheritedValueLogCount + uint64(len(outerRefs))
@@ -2356,7 +2443,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 			rootpublication.ResourceIndex, rootpublication.ResourceOuterLeafLog)
 	}
 	if err != nil {
-		return nil, work, fmt.Errorf("clone rebuilt-index durable resources: %w", err)
+		return nil, nil, work, fmt.Errorf("clone rebuilt-index durable resources: %w", err)
 	}
 	work.ReusedNonValueLogDescriptors = uint64(inherited.Len())
 	metadata := source.MetadataOwner()
@@ -2365,7 +2452,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		defer func(original *rootpublication.StableResourceSet) {
 			retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 		}(inherited)
-		return nil, work, err
+		return nil, nil, work, err
 	}
 	var builder *rootpublication.StableResourceSetBuilder
 	if metadata == nil {
@@ -2379,7 +2466,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 			defer func(original *rootpublication.StableResourceSet) {
 				retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
 			}(fresh)
-			return nil, work, err
+			return nil, nil, work, err
 		}
 	}
 	defer func() { retErr = joinNonNilErrors(retErr, db.retainResourceCleanupError(builder.AbandonWithError())) }()
@@ -2397,24 +2484,28 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 		}
 		if err := builder.Merge(resources); err != nil {
 			err = joinNonNilErrors(err, db.releaseCapturedRootResources(resources))
-			return nil, work, fmt.Errorf("merge %s rebuilt-index durable resources: %w", closure.label, err)
+			return nil, nil, work, fmt.Errorf("merge %s rebuilt-index durable resources: %w", closure.label, err)
 		}
 	}
 	resources, err := builder.Freeze()
 	if err != nil {
-		return nil, work, err
+		return nil, nil, work, err
 	}
 	if resources.Len() == 0 {
-		return nil, work, db.releaseCapturedRootResources(resources)
+		return nil, nil, work, db.releaseCapturedRootResources(resources)
 	}
-	return resources, work, nil
+	return resources, nil, work, nil
 }
 
 func (db *DB) captureRebuiltIndexDurableResourcesWithWorkV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet) (*rootpublication.StableResourceSet, rebuiltDurableResourceWorkV1, error) {
-	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p, meta, source, true)
+	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p, meta, source, true, nil)
 }
 
-func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
+func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool) (*rootpublication.StableResourceSet, rebuiltDurableResourceWorkV1, error) {
+	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p, meta, source, projectCurrentPacked, nil)
+}
+
+func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool, preflight *rebuiltOuterLeafPreflightV1) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
 	defer db.finishResourceCapture(&output, &retErr)
 	var work rebuiltDurableResourceWorkV1
 	diagnostics, captureErr := source.AcquirePhysicalDiagnostics()
@@ -2448,7 +2539,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 			registryShardHint: snapshotShardHintUnset,
 		},
 	}
-	references, scanErr := db.scanCandidateExternalReferencesV1(snapshot)
+	references, scanErr := db.scanCandidateExternalReferencesWithPreflightV1(snapshot, preflight)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
 		return nil, work, joinNonNilErrors(scanErr, closeErr)

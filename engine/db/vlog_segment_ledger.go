@@ -497,13 +497,13 @@ func (l *valueLogSegmentLedger) beginSeedScan() func() {
 	return h.release
 }
 
-func (l *valueLogSegmentLedger) isCatchupBoundaryProtectedLocked(step valueLogLedgerCatchupStep) bool {
+func (l *valueLogSegmentLedger) isCatchupBoundaryProtectedLocked(step valueLogLedgerCatchupStep, includeTentative bool) bool {
 	for _, s := range l.seedScans {
 		if s.pinned {
 			if step.indexID == s.indexID && step.startCommitSeq == s.baseCommitSeq+1 {
 				return true
 			}
-		} else if s.protectCapture {
+		} else if includeTentative && s.protectCapture {
 			if s.minPossibleStartSeq == 0 || step.startCommitSeq >= s.minPossibleStartSeq {
 				return true
 			}
@@ -1519,51 +1519,60 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					delta:          delta.cloneForLedgerCatchup(includeBytes),
 					entries:        estEntries,
 				}
-				for l.catchup.len() >= 2 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
-					mergeIdx := -1
-					for i := 0; i < l.catchup.len()-1; i++ {
-						if l.isCatchupBoundaryProtectedLocked(*l.catchup.at(i + 1)) {
-							continue
+				coalesceUnderCaps := func(includeTentative bool) {
+					for l.catchup.len() >= 2 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+						mergeIdx := -1
+						for i := 0; i < l.catchup.len()-1; i++ {
+							if l.isCatchupBoundaryProtectedLocked(*l.catchup.at(i + 1), includeTentative) {
+								continue
+							}
+							mergeIdx = i
+							break
 						}
-						mergeIdx = i
-						break
+						if mergeIdx < 0 {
+							break
+						}
+						firstPtr := l.catchup.at(mergeIdx)
+						second := *l.catchup.at(mergeIdx + 1)
+						prevEntries := firstPtr.entries + second.entries
+						mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*firstPtr, second)
+						if !canMerge {
+							break
+						}
+						nextTotal := l.catchupEntries - prevEntries + mergedEntries
+						if mergedEntries > valueLogSegmentLedgerMaxCatchupEntries || (nextTotal > l.catchupEntries && nextTotal > valueLogSegmentLedgerMaxCatchupEntries) {
+							break
+						}
+						if !coalesceValueLogLedgerCatchupSteps(firstPtr, second) {
+							break
+						}
+						merged := *firstPtr
+						l.catchup.replaceMergedPair(mergeIdx, merged)
+						l.catchupEntries = l.catchupEntries - prevEntries + merged.entries
 					}
-					if mergeIdx < 0 {
-						break
-					}
-					firstPtr := l.catchup.at(mergeIdx)
-					second := *l.catchup.at(mergeIdx + 1)
-					prevEntries := firstPtr.entries + second.entries
-					mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*firstPtr, second)
-					if !canMerge {
-						break
-					}
-					nextTotal := l.catchupEntries - prevEntries + mergedEntries
-					if mergedEntries > valueLogSegmentLedgerMaxCatchupEntries || (nextTotal > l.catchupEntries && nextTotal > valueLogSegmentLedgerMaxCatchupEntries) {
-						break
-					}
-					if !coalesceValueLogLedgerCatchupSteps(firstPtr, second) {
-						break
-					}
-					merged := *firstPtr
-					l.catchup.replaceMergedPair(mergeIdx, merged)
-					l.catchupEntries = l.catchupEntries - prevEntries + merged.entries
-				}
-				// Before evicting, try merging the incoming step into the tail
-				// in place when its boundary is unprotected and preflight proves
-				// continuity + cap compliance; leave tail untouched if rejected.
-				if l.catchup.len() >= 1 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.isCatchupBoundaryProtectedLocked(newStep) {
-					tailPtr := l.catchup.at(l.catchup.len() - 1)
-					prevTail := tailPtr.entries
-					if mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*tailPtr, newStep); canMerge {
-						nextTotal := l.catchupEntries - prevTail + mergedEntries
-						if mergedEntries <= valueLogSegmentLedgerMaxCatchupEntries && nextTotal <= valueLogSegmentLedgerMaxCatchupEntries {
-							if coalesceValueLogLedgerCatchupSteps(tailPtr, newStep) {
-								l.catchupEntries = l.catchupEntries - prevTail + tailPtr.entries
-								newStep.indexID = 0 // consumed into tail
+					// Before evicting, try merging the incoming step into the tail
+					// in place when its boundary is unprotected and preflight proves
+					// continuity + cap compliance; leave tail untouched if rejected.
+					if newStep.indexID != 0 && l.catchup.len() >= 1 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.isCatchupBoundaryProtectedLocked(newStep, includeTentative) {
+						tailPtr := l.catchup.at(l.catchup.len() - 1)
+						prevTail := tailPtr.entries
+						if mergedEntries, canMerge := preflightCoalesceValueLogLedgerCatchupSteps(*tailPtr, newStep); canMerge {
+							nextTotal := l.catchupEntries - prevTail + mergedEntries
+							if mergedEntries <= valueLogSegmentLedgerMaxCatchupEntries && nextTotal <= valueLogSegmentLedgerMaxCatchupEntries {
+								if coalesceValueLogLedgerCatchupSteps(tailPtr, newStep) {
+									l.catchupEntries = l.catchupEntries - prevTail + tailPtr.entries
+									newStep.indexID = 0 // consumed into tail
+								}
 							}
 						}
 					}
+				}
+				coalesceUnderCaps(true)
+				// If tentative (unpinned) capture protections blocked coalescing
+				// and we would otherwise evict a pinned scan's boundary, relax
+				// tentative protections first so pinned scans never lose replay.
+				if newStep.indexID != 0 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+					coalesceUnderCaps(false)
 				}
 				if newStep.indexID != 0 {
 					for l.catchup.len() > 0 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {

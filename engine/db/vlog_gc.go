@@ -485,25 +485,55 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						if opts.DryRun {
 							break
 						}
-						if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
-							recoverableRoots.Release()
-							recoverableRoots = nil
-							return stats, lockErr
-						}
-						if db.currentCommitSeq() == scannedSeq {
-							revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+						for {
+							if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+								recoverableRoots.Release()
+								recoverableRoots = nil
+								return stats, lockErr
+							}
+							if db.currentCommitSeq() != scannedSeq {
+								db.publishPrepareMu.Unlock()
+								break
+							}
+							revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
 							if revalErr == nil {
 								publishPrepareLocked = true
 								break
 							}
+							db.publishPrepareMu.Unlock()
+							if errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+								revalContentionRetries++
+								if revalContentionRetries > recoverableRootSetContentionAttempts {
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								if !db.lockDurablePublishContext(ctx) {
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									if ctxErr := ctx.Err(); ctxErr != nil {
+										return stats, ctxErr
+									}
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								db.durablePublishMu.Unlock()
+								if db.currentCommitSeq() != scannedSeq {
+									break
+								}
+								continue
+							}
 							if !IsCompactStorageOnlyStaleRootError(revalErr) {
-								db.publishPrepareMu.Unlock()
 								recoverableRoots.Release()
 								recoverableRoots = nil
 								return stats, revalErr
 							}
+							break
 						}
-						db.publishPrepareMu.Unlock()
+						if publishPrepareLocked {
+							break
+						}
 						recoverableRoots.Release()
 						recoverableRoots = nil
 						if attempt == maxStaleScanRetries {

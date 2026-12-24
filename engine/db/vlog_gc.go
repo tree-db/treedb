@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"treedb.dev/internal/valuelog"
 )
@@ -276,6 +277,26 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 		}
 		if !db.publishPrepareMu.TryLock() {
 			db.durablePublishMu.Unlock()
+			// Wait for in-flight prepare readers to drain before trying again
+			// so a single long-lived prepare reader cannot burn the retry budget.
+			if err := db.publishPrepareMu.LockContext(ctx); err != nil {
+				return false, err
+			}
+			if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
+				db.publishPrepareMu.Unlock()
+				return false, ErrRecoverableRootSetStale
+			}
+			revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+			if revalErr == nil {
+				return true, nil
+			}
+			db.publishPrepareMu.Unlock()
+			if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+				return false, revalErr
+			}
+			if db.durablePublishPrivateBuildActive.Load() {
+				return false, ErrRecoverableRootSetStale
+			}
 			continue
 		}
 		if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
@@ -291,6 +312,35 @@ func (db *DB) revalidateRecoverableRootsForValueLogGC(
 		db.publishPrepareMu.Unlock()
 		return false, revalErr
 	}
+}
+
+// tryLockDurablePublishForBestEffortRepair acquires durablePublishMu for
+// optional tracker/ledger seeding without ever blocking indefinitely on a
+// long-lived private publication build group.
+func (db *DB) tryLockDurablePublishForBestEffortRepair(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if db.durablePublishMu.TryLock() {
+		return true
+	}
+	if db.durablePublishPrivateBuildActive.Load() {
+		return false
+	}
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(base, 100*time.Millisecond)
+	defer cancel()
+	if !db.lockDurablePublishContext(waitCtx) {
+		return false
+	}
+	if db.durablePublishPrivateBuildActive.Load() {
+		db.durablePublishMu.Unlock()
+		return false
+	}
+	return true
 }
 
 func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (stats ValueLogGCStats, retErr error) {
@@ -770,7 +820,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 						}
 					}
 				}
-				if db.lockDurablePublishContext(ctx) {
+				if db.tryLockDurablePublishForBestEffortRepair(ctx) {
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil {
@@ -917,6 +967,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	}()
 	var candidates map[uint32]candidate
 	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
+	didDirectoryRefresh := false
 
 	// Re-run candidate classification if final durable-root revalidation had to
 	// release and reacquire publishPrepareMu due to durable contention. That
@@ -932,15 +983,16 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			_ = vm.Release(set)
 			set = nil
 		}
-		if observedOnly {
+		if observedOnly || didDirectoryRefresh {
 			set = vm.CurrentSetNoRefresh()
 		} else {
 			if err := vm.Refresh(); err != nil {
 				return stats, err
 			}
+			didDirectoryRefresh = true
 			set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
 		}
-		if observedOnly && (set == nil || len(set.Files) == 0) {
+		if observedOnly && !didDirectoryRefresh && (set == nil || len(set.Files) == 0) {
 			if set != nil {
 				_ = vm.Release(set)
 				set = nil
@@ -948,6 +1000,7 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			if err := vm.Refresh(); err != nil {
 				return stats, err
 			}
+			didDirectoryRefresh = true
 			set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
 		}
 		var files map[uint32]*valuelog.File

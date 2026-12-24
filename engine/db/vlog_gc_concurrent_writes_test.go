@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"treedb.dev/internal/valuelog"
 )
 
 func TestValueLogGC_OuterLeafLedgerReclaimsUnderContinuousWritesWithoutStarvation(t *testing.T) {
@@ -636,10 +638,19 @@ func TestValueLogGC_FinalRevalidateContentionRechecksPendingAppendPin(t *testing
 	})
 	defer restoreScan()
 
+	var inventoryRefreshes atomic.Int64
+	origPostRefresh := valueLogGCPostRefreshCurrentSetNoRefresh
+	valueLogGCPostRefreshCurrentSetNoRefresh = func(vm *valuelog.Manager) *valuelog.Set {
+		inventoryRefreshes.Add(1)
+		return origPostRefresh(vm)
+	}
+	defer func() { valueLogGCPostRefreshCurrentSetNoRefresh = origPostRefresh }()
+
 	// Force final-revalidation contention so GC drops publishPrepareMu, then
 	// pin deadFileID under shared prepare admission before releasing
 	// durablePublishMu. GC must recheck candidate protection under the
-	// reacquired gate and refrain from marking deadFileID zombie.
+	// reacquired gate without repeating vm.Refresh or a reachability scan,
+	// and refrain from marking deadFileID zombie.
 	var hookFired atomic.Bool
 	pinInstalled := make(chan struct{})
 	database.testValueLogGCBeforeRevalidateHook = func() {
@@ -678,6 +689,9 @@ func TestValueLogGC_FinalRevalidateContentionRechecksPendingAppendPin(t *testing
 	}
 	if got := refScans.Load(); got != 1 {
 		t.Fatalf("expected 1 ref scan (recheck without rescan), got %d", got)
+	}
+	if got := inventoryRefreshes.Load(); got != 1 {
+		t.Fatalf("expected 1 directory inventory refresh (recheck without extra vm.Refresh), got %d", got)
 	}
 	if _, err := os.Stat(deadPath); err != nil {
 		t.Fatalf("pinned segment %s was deleted prematurely: %v", deadPath, err)

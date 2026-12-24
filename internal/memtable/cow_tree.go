@@ -261,11 +261,23 @@ func (p *COWPrepared) moveReservedToStaged() {
 	if w == nil || p.staged {
 		return
 	}
-	b := w.generation.budget
+	g := w.generation
+	b := g.budget
+	scratch := p.buildScratch
+	if scratch > p.charge.Temporary {
+		scratch = p.charge.Temporary
+	}
 	total := p.charge.Total()
+	retained := total - scratch
 	b.mu.Lock()
+	if scratch != 0 {
+		g.pending -= scratch
+		b.stats.TotalBytes -= scratch
+		p.charge.Temporary -= scratch
+		p.buildScratch = 0
+	}
 	b.stats.ReservedBytes -= total
-	b.stats.DeferredBytes += total
+	b.stats.DeferredBytes += retained
 	p.staged = true
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
@@ -943,6 +955,10 @@ func (w *COWWriter) canUseBulkRun(entries []COWMutation, opts COWPrepareOptions)
 }
 
 func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOptions, plan cowBulkAppendPlan, reusePrepared bool) (COWCharge, error) {
+	return w.estimateBulkRunWithScratch(entries, opts, plan, reusePrepared, nil)
+}
+
+func (w *COWWriter) estimateBulkRunWithScratch(entries []COWMutation, opts COWPrepareOptions, plan cowBulkAppendPlan, reusePrepared bool, scratchOut *uint64) (COWCharge, error) {
 	var c COWCharge
 	if opts.ResourceSlots < 0 || opts.ResourceSlots > w.generation.budget.limits.MaxResources {
 		return c, ErrCOWCapacity
@@ -1078,6 +1094,9 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 			return c, ErrCOWCapacity
 		}
 	}
+	if scratchOut != nil {
+		*scratchOut = mixedNormTemp
+	}
 	return c, nil
 }
 
@@ -1187,6 +1206,10 @@ func (w *COWWriter) estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 }
 
 func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepareOptions, preferSkipProbes bool) (COWCharge, bool, error) {
+	return w.estimateWithProbePolicyWithScratch(entries, opts, preferSkipProbes, nil)
+}
+
+func (w *COWWriter) estimateWithProbePolicyWithScratch(entries []COWMutation, opts COWPrepareOptions, preferSkipProbes bool, scratchOut *uint64) (COWCharge, bool, error) {
 	var c COWCharge
 	routing := w.ordered.routing(entries)
 	if opts.ResourceSlots < 0 || opts.ResourceSlots > w.generation.budget.limits.MaxResources {
@@ -1407,11 +1430,13 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 		cowAllocation(uint64(opts.ResourceSlots)*uint64(unsafe.Sizeof(cowResourceOwner{})))
 	c.Resources = opts.ResourceBytes
 	c.Extra = opts.ExtraBytes
+	var orderedScratch uint64
 	if w.ordered != nil {
 		ordered, err := w.ordered.estimate(entries)
 		if err != nil {
 			return c, false, err
 		}
+		orderedScratch = ordered.Temporary
 		for _, pair := range []struct {
 			dst *uint64
 			n   uint64
@@ -1432,6 +1457,9 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 		if !add(&total, n) {
 			return c, false, ErrCOWCapacity
 		}
+	}
+	if scratchOut != nil {
+		*scratchOut = orderedScratch
 	}
 	return c, skippedNonEmptyProbes, nil
 }
@@ -1480,6 +1508,7 @@ type COWPrepared struct {
 	hasTombstones     bool
 	root              *COWRoot
 	charge            COWCharge
+	buildScratch      uint64
 	ids               []COWResourceID
 	owners            []cowResourceOwner
 	maxEntries        int
@@ -1587,6 +1616,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	batchL0Len := 0
 	useBulk := false
 	skippedNonEmptyProbes := false
+	var buildScratch uint64
 	if useL0 {
 		c, singleOwnedKey, singlePrevVal, singlePrevRaw, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, dst != nil)
 	} else if idx, plan, ok := w.canMergeToL1(entries, opts); ok {
@@ -1601,9 +1631,9 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		c, err = w.estimateBatchDelta(entries, opts, nodeCharge, dst != nil)
 	} else if bp, ok := w.canUseBulkRun(entries, opts); ok {
 		bulkPlan, useBulk = bp, true
-		c, err = w.estimateBulkRun(entries, opts, bulkPlan, dst != nil)
+		c, err = w.estimateBulkRunWithScratch(entries, opts, bulkPlan, dst != nil, &buildScratch)
 	} else {
-		c, skippedNonEmptyProbes, err = w.estimateWithProbePolicy(entries, opts, true)
+		c, skippedNonEmptyProbes, err = w.estimateWithProbePolicyWithScratch(entries, opts, true, &buildScratch)
 		if err == nil && dst != nil && opts.ResourceSlots == 0 {
 			temp := cowAllocation(uint64(unsafe.Sizeof(COWPrepared{})))
 			if c.Temporary >= temp {
@@ -1642,7 +1672,8 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			// batches retain their exact tighter admission bound.
 			b.mu.Unlock()
 			skippedNonEmptyProbes = false
-			c, _, err = w.estimateWithProbePolicy(entries, opts, false)
+			buildScratch = 0
+			c, _, err = w.estimateWithProbePolicyWithScratch(entries, opts, false, &buildScratch)
 			if err != nil {
 				return nil, err
 			}
@@ -1962,6 +1993,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		b.mu.Unlock()
 		return nil, err
 	}
+	p.buildScratch = buildScratch
 	w.pending = p
 	return p, nil
 }

@@ -2358,10 +2358,20 @@ func (db *DB) preparePiggybackedSystemOpsLocked(baseSystemRoot, baseSeq uint64, 
 		}
 	}
 	systemOpts := systemRootOrderedPublishOptions(db)
-	trackValueLogRefs := (hasPointer || hasDelete || systemOpts.outerLeavesInValueLog) && db.valueLogRefTracker != nil
+	touchesCollectionDescriptors := false
+	for _, op := range sortedOps {
+		if bytes.HasPrefix(op.Key, collectionRootDescriptorPrefixBytes) ||
+			bytes.HasPrefix(op.Key, collectionRootOverlayDescriptorPrefixBytes) {
+			touchesCollectionDescriptors = true
+			break
+		}
+	}
+	trackValueLogRefs := ((hasPointer || hasDelete || touchesCollectionDescriptors) && db.valueLogRefTracker != nil) ||
+		systemOpts.outerLeavesInValueLog ||
+		(db.indexOuterLeavesInValueLog && (db.indexSystemLeavesInPager || touchesCollectionDescriptors))
 	iter := newSystemKVOpIterator(sortedOps)
 	newSystemRoot, retired, metrics, touchedValueLogSegments, vlogRefDelta, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(
-		baseSystemRoot, iter, systemOpts, baseSeq, trackValueLogRefs, false, alloc,
+		baseSystemRoot, iter, systemOpts, baseSeq, trackValueLogRefs, true, alloc,
 	)
 	if err != nil {
 		if vlogRefDelta != nil {
@@ -2369,6 +2379,14 @@ func (db *DB) preparePiggybackedSystemOpsLocked(baseSystemRoot, baseSeq uint64, 
 		}
 		db.requeueStagedSystemOpBatches(drained, token)
 		return nil, err
+	}
+	if vlogRefDelta != nil && (touchesCollectionDescriptors || vlogRefDelta.requiresCandidateProjection) {
+		vlogRefDelta.requiresCandidateProjection = true
+		vlogRefDelta.leafPtrsExact = false
+		vlogRefDelta.leafPtrsMultiRoot = false
+		vlogRefDelta.leafPtrsOrderedGroupVerified = false
+		vlogRefDelta.leafAddedPtrs = vlogRefDelta.leafAddedPtrs[:0]
+		vlogRefDelta.leafRetiredPtrs = vlogRefDelta.leafRetiredPtrs[:0]
 	}
 	hasTemplateDef := false
 	for _, op := range sortedOps {

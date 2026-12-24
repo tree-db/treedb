@@ -867,9 +867,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				return
 			}
 			if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
-				if !db.seedLeafGenerationLedgerAndCatchUp(ctx, in.snap, leafBasis, raw.leafGenerationLive.Generations) {
-					db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)
-				}
+				db.seedLeafGenerationLedgerAndCatchUp(ctx, in.snap, leafBasis, raw.leafGenerationLive.Generations)
 			}
 		}
 		// Seed both ledgers from the exact snapshot scan + recorded commit

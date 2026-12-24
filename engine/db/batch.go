@@ -833,6 +833,7 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 		}
 	}()
 	if b.db.privateCOWOwner == nil && b.db.stagedSystemOpsCount.Load() > 0 {
+		prevSysRoot := sysRoot
 		piggybacked, err = b.db.preparePiggybackedSystemOpsLocked(sysRoot, baseSeq, sync, nil)
 		if err != nil {
 			b.db.releasePendingValueLogAppendFileIDsFromBatch(b.batch)
@@ -851,6 +852,12 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 				mergeValueLogRefDeltaInto(&vlogRefDelta, piggybacked.vlogRefDelta)
 				releaseValueLogRefDelta(piggybacked.vlogRefDelta)
 				piggybacked.vlogRefDelta = nil
+			} else if piggybacked.newSystemRoot != prevSysRoot && vlogRefDelta != nil {
+				vlogRefDelta.leafPtrsExact = false
+				vlogRefDelta.leafPtrsMultiRoot = false
+				vlogRefDelta.leafPtrsOrderedGroupVerified = false
+				vlogRefDelta.leafAddedPtrs = vlogRefDelta.leafAddedPtrs[:0]
+				vlogRefDelta.leafRetiredPtrs = vlogRefDelta.leafRetiredPtrs[:0]
 			}
 		}
 	}

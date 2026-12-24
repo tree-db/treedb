@@ -435,9 +435,7 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		}
 		runLeafGenerationPlanPostScanHook()
 		if haveLedBasis && !hasProtectedRoots && !liveScan.usedSubtreeCache {
-			if !db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, ledgerBasis, liveScan.Generations) {
-				db.seedLeafGenerationLedgerIfCurrentIndex(snap, ledgerBasis, liveScan.Generations)
-			}
+			db.seedLeafGenerationLedgerAndCatchUp(ctx, snap, ledgerBasis, liveScan.Generations)
 		}
 		releaseLeafSeedScan()
 	}

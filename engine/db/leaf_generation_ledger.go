@@ -468,6 +468,7 @@ func (db *DB) seedLeafGenerationLedgerIfCurrentIndex(
 	if ledger == nil {
 		return false
 	}
+	ledger.drainPending(db)
 	db.mu.RLock()
 	seeded := false
 	if db.idx.Load() == snap.idx {
@@ -1400,6 +1401,10 @@ func (db *DB) seedLeafGenerationLedgerAndCatchUp(
 	if snapView == nil {
 		return false
 	}
+	// Drain any queued steps on an already-valid ledger first so
+	// l.isNewerBasisLocked(liveBasis) preserves older minTrackedHistoryCommitSeq
+	// and staged retirement entries rather than clobbering them with seedBasis.
+	l.drainPending(db)
 	clean := make(map[uint64]leafGenerationLiveTotals, len(totals))
 	for genID, t := range totals {
 		if genID == 0 || (t.LivePages <= 0 && t.LiveBytes <= 0) {

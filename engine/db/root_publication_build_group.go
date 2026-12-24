@@ -584,13 +584,16 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 				group.touchedValueLogSegments[fileID] = struct{}{}
 			}
 			if piggybacked.vlogRefDelta != nil {
+				if piggybacked.vlogRefDelta.requiresCandidateProjection {
+					group.vlogRefDeltaUncovered = true
+				}
 				group.mergeValueLogRefDeltaLocked(piggybacked.vlogRefDelta)
 				releaseValueLogRefDelta(piggybacked.vlogRefDelta)
 				piggybacked.vlogRefDelta = nil
-			} else if piggybacked.newSystemRoot != prevSystemRoot && group.vlogRefDelta != nil && db.systemRootUsesOuterLeaves() {
+			} else if piggybacked.newSystemRoot != prevSystemRoot && group.vlogRefDelta != nil {
 				// Piggybacked system-root mutation changed SystemRootPageID
-				// without supplying outer-leaf pointer evidence: fail closed
-				// for leafGenerationLedger.
+				// without supplying leaf pointer / descriptor coverage: fail
+				// closed for leafGenerationLedger.
 				group.vlogRefDelta.leafPtrsExact = false
 				group.vlogRefDelta.leafPtrsMultiRoot = false
 				group.vlogRefDelta.leafPtrsOrderedGroupVerified = false

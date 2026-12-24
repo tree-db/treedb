@@ -736,6 +736,32 @@ type onConflictRetryCache struct {
 
 type onConflictRetryCacheKey struct{}
 type onConflictBeforeCommitHookKey struct{}
+type onConflictAfterExecHookKey struct{}
+type onConflictSleepHookKey struct{}
+
+func withOnConflictAfterExecHook(ctx context.Context, fn func(tx *collections.Transaction) error) context.Context {
+	return context.WithValue(ctx, onConflictAfterExecHookKey{}, fn)
+}
+
+func onConflictAfterExecHookFromCtx(ctx context.Context) func(tx *collections.Transaction) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(onConflictAfterExecHookKey{}).(func(tx *collections.Transaction) error)
+	return fn
+}
+
+func withOnConflictSleepHook(ctx context.Context, fn func(ctx context.Context, d time.Duration) error) context.Context {
+	return context.WithValue(ctx, onConflictSleepHookKey{}, fn)
+}
+
+func onConflictSleepHookFromCtx(ctx context.Context) func(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(onConflictSleepHookKey{}).(func(ctx context.Context, d time.Duration) error)
+	return fn
+}
 
 func withOnConflictRetryCache(ctx context.Context, cache *onConflictRetryCache) context.Context {
 	return context.WithValue(ctx, onConflictRetryCacheKey{}, cache)
@@ -803,7 +829,11 @@ func waitOnConflictRetryBackoff(ctx context.Context, attempt, maxRetries int) er
 	if attempt+1 >= maxRetries {
 		return nil
 	}
-	timer := time.NewTimer(onConflictRetryBackoff(attempt))
+	delay := onConflictRetryBackoff(attempt)
+	if hook := onConflictSleepHookFromCtx(ctx); hook != nil {
+		return hook(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
 	select {
 	case <-ctx.Done():
 		timer.Stop()
@@ -980,7 +1010,15 @@ func execInsertOnConflictInTxWithTarget(
 		})
 		return n, target, rows, err
 	}
-	return execInsertOnConflictInTxWithTargetInner(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
+	n, target, rows, err := execInsertOnConflictInTxWithTargetInner(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
+	if err == nil {
+		if hook := onConflictAfterExecHookFromCtx(ctx); hook != nil {
+			if hErr := hook(tx); hErr != nil {
+				return 0, onConflictTarget{}, nil, hErr
+			}
+		}
+	}
+	return n, target, rows, err
 }
 
 func execInsertOnConflictInTxWithTargetInner(

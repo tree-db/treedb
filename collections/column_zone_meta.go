@@ -290,6 +290,11 @@ func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) (int, error
 	return count, nil
 }
 
+type boundRLSMetaEq struct {
+	field string
+	val   string
+}
+
 // QueryColumnMetadataAggregates answers unfiltered global aggregates directly
 // from typedcolumn part ColumnStats and string dictionary metadata with zero
 // column payload decoding (GranulesDecoded == 0, PrimaryDocsRead == 0). Returns
@@ -299,6 +304,32 @@ func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) (int, error
 func (c *Collection) QueryColumnMetadataAggregates(
 	ctx context.Context,
 	specs []ColumnMetadataAggSpec,
+) (ColumnMetadataAggResult, error) {
+	return c.queryColumnMetadataAggregates(ctx, specs, nil)
+}
+
+// QueryColumnMetadataAggregatesForBoundRLSEq answers global aggregates strictly
+// from typedcolumn part metadata (zero column payload decoding, zero internal
+// row/column fallback scans) for a single-tenant equality RLS predicate already
+// bound by the query planner. If RLS is disabled, the live policy drifted from
+// the bound (tenantField, tenantVal) equality predicate, or any part is mixed
+// or requires document fallback, it returns ErrColumnQueryPlanUnsupported so
+// the caller falls back cleanly to its tenant-filtered execution plan.
+func (c *Collection) QueryColumnMetadataAggregatesForBoundRLSEq(
+	ctx context.Context,
+	specs []ColumnMetadataAggSpec,
+	tenantField, tenantVal string,
+) (ColumnMetadataAggResult, error) {
+	return c.queryColumnMetadataAggregates(ctx, specs, &boundRLSMetaEq{
+		field: tenantField,
+		val:   tenantVal,
+	})
+}
+
+func (c *Collection) queryColumnMetadataAggregates(
+	ctx context.Context,
+	specs []ColumnMetadataAggSpec,
+	boundRLS *boundRLSMetaEq,
 ) (ColumnMetadataAggResult, error) {
 	if c == nil {
 		return ColumnMetadataAggResult{}, errCollectionNil
@@ -332,7 +363,28 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		rlsTenantCol    string
 		rlsTenantVal    string
 	)
-	if c.RLSEnabled() {
+	if boundRLS != nil {
+		if !c.RLSEnabled() {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: bound RLS metadata aggregate declined because RLS is no longer enabled", ErrColumnQueryPlanUnsupported)
+		}
+		rlsRes, err := c.ResolveRLSRead(ctx)
+		if err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+		if rlsRes.Bypass ||
+			rlsRes.RowCheckRequired ||
+			rlsRes.Policy.ReadFilter != nil ||
+			len(rlsRes.Predicates) != 1 ||
+			rlsRes.Predicates[0].IsInt64 ||
+			rlsRes.Predicates[0].Op != RLSPredicateEq ||
+			rlsRes.Predicates[0].Field != boundRLS.field ||
+			rlsRes.Predicates[0].StrVal != boundRLS.val {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: bound RLS metadata aggregate declined due to policy drift", ErrColumnQueryPlanUnsupported)
+		}
+		rlsTenantFilter = true
+		rlsTenantCol = boundRLS.field
+		rlsTenantVal = boundRLS.val
+	} else if c.RLSEnabled() {
 		rlsRes, err := c.ResolveRLSRead(ctx)
 		if err != nil {
 			return ColumnMetadataAggResult{}, err
@@ -514,6 +566,9 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				strings.ContainsRune(rlsTenantVal, utf8.RuneError) ||
 				!utf8.ValidString(rlsTenantCol) ||
 				strings.ContainsRune(rlsTenantCol, utf8.RuneError)) {
+			if boundRLS != nil {
+				return ColumnMetadataAggResult{}, fmt.Errorf("%w: bound RLS metadata aggregate requires row fallback for replacement/invalid UTF-8 tenant value or field", ErrColumnQueryPlanUnsupported)
+			}
 			// Pre-upgrade full-JSON tenant dictionaries may contain raw invalid
 			// UTF-8 member names or values that document-level RLS normalizes
 			// to U+FFFD; evaluate directly over retained documents without
@@ -1034,9 +1089,15 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{}, firstErr
 	}
 	if sawInvalidBounds.Load() {
+		if boundRLS != nil {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: bound RLS metadata aggregate requires row fallback for invalid UTF-8 dictionary bounds", ErrColumnQueryPlanUnsupported)
+		}
 		return c.queryColumnMetadataAggregatesRetainedRLSFallback(ctx, specs, resolvedPaths, resolvedIsString)
 	}
 	if sawMixed.Load() {
+		if boundRLS != nil {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: bound RLS metadata aggregate requires columnar/indexed execution for mixed-tenant parts", ErrColumnQueryPlanUnsupported)
+		}
 		return c.queryColumnMetadataAggregatesRLSFallback(ctx, specs, resolvedCols, resolvedIsString, rlsTenantCol)
 	}
 

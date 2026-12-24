@@ -19,12 +19,13 @@ func recordColumnarScanStats(stats *ExecutionStats, scanStats collections.Column
 	stats.PartsPruned += scanStats.PartsPruned
 }
 
-// tryExecColumnarMetadataAggs answers unfiltered global aggregates directly from
-// typedcolumn part metadata (ColumnStats for integer COUNT/SUM/AVG/MIN/MAX
-// including 128-bit overflow-safe SUM/AVG, and dictionary metadata for string /
-// DATE / TIMESTAMP MIN/MAX) without decoding column data payloads.
+// tryExecColumnarMetadataAggs answers unfiltered (and compiler-injected single-tenant
+// RLS-only) global aggregates directly from typedcolumn part metadata (ColumnStats
+// for integer COUNT/SUM/AVG/MIN/MAX including 128-bit overflow-safe SUM/AVG, and
+// dictionary metadata for string / DATE / TIMESTAMP MIN/MAX) without decoding column
+// data payloads.
 func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan int64, stats *ExecutionStats) ([]Row, bool, error) {
-	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 {
+	if len(cp.groupKeys) != 0 || (cp.filterExpr != nil && !cp.rlsOnlyFilter) || cp.rlsReadCheck != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 {
 		return nil, false, nil
 	}
 	specs := make([]collections.ColumnMetadataAggSpec, len(cp.groupAggs))
@@ -55,6 +56,12 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 				return nil, false, nil
 			}
 		case AggAvg:
+			// Decline bound RLS metadata AVG so pure-tenant parts and mixed/indexed
+			// fallbacks share identical float64 accumulation rounding (e.g., large
+			// cancelling int64 values > 2^53).
+			if cp.rlsOnlyFilter {
+				return nil, false, nil
+			}
 			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
 				return nil, false, nil
 			}
@@ -74,7 +81,15 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 		}
 	}
 
-	res, err := cp.col.QueryColumnMetadataAggregates(ctx, specs)
+	var (
+		res collections.ColumnMetadataAggResult
+		err error
+	)
+	if cp.rlsOnlyFilter {
+		res, err = cp.col.QueryColumnMetadataAggregatesForBoundRLSEq(ctx, specs, cp.rlsOnlyTenantField, cp.rlsOnlyTenantVal)
+	} else {
+		res, err = cp.col.QueryColumnMetadataAggregates(ctx, specs)
+	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			return nil, false, nil
@@ -87,7 +102,11 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 	tup := make([]Value, len(res.Values))
 	for i, v := range res.Values {
 		if !v.HasValue {
-			tup[i] = NullValue()
+			if cp.opts.NullSemantics == NullSemanticsMongo && i < len(cp.groupAggs) && cp.groupAggs[i].op == AggSum {
+				tup[i] = Int64Value(0)
+			} else {
+				tup[i] = NullValue()
+			}
 		} else if v.IsString {
 			tup[i] = StringValue(v.String)
 		} else if v.IsFloat {

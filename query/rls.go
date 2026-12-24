@@ -52,6 +52,17 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 	if err != nil {
 		return nil, err
 	}
+	if cp.plan.Filter == nil &&
+		readCheck == nil &&
+		!rlsRes.RowCheckRequired &&
+		rlsRes.Policy.ReadFilter == nil &&
+		len(rlsRes.Predicates) == 1 &&
+		!rlsRes.Predicates[0].IsInt64 &&
+		rlsRes.Predicates[0].Op == collections.RLSPredicateEq {
+		boundCP.rlsOnlyFilter = true
+		boundCP.rlsOnlyTenantField = rlsRes.Predicates[0].Field
+		boundCP.rlsOnlyTenantVal = rlsRes.Predicates[0].StrVal
+	}
 	return boundCP.executeUnchecked(ctx)
 }
 

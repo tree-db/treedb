@@ -26,8 +26,27 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 		if cp.canUseFastCountStar() {
 			return cp.execFastCountStar(ctx, stats)
 		}
-		// Metadata-direct fast path for unfiltered global aggregates
-		// (COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
+		// When a displaced secondary index is available, run the bounded rare-value
+		// probe (<= 65 keys) before speculative metadata aggregation so an
+		// ultra-selective tenant (<= 64 rows) never inspects metadata across many
+		// disjoint parts before taking its indexed seek, while broad tenants (> 64
+		// rows) stop at key 65 and proceed to O(parts) metadata aggregation.
+		if rarePred, ok := cp.findRareGroupByIndexPredicate(ctx); ok {
+			residual := cp.fallbackIndexResidual || len(cp.fallbackIndexPreds) > 1
+			if stats != nil {
+				stats.Route = RouteIndexedRowScan
+			}
+			return cp.execIndexedRowScanCoreWithPreds(
+				ctx,
+				stats,
+				nil,
+				[]collections.IndexedScalarPredicate{rarePred},
+				collections.IndexedPredicateAnd,
+				residual,
+			)
+		}
+		// Metadata-direct fast path for unfiltered (and bound single-tenant RLS)
+		// global aggregates (COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
 		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
 			return rows, err
 		}
@@ -1288,23 +1307,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
-	if rarePred, ok := cp.findRareGroupByIndexPredicate(ctx); ok {
-		// Fetch candidates only from the single conjunct proved bounded (<= 64
-		// index entries), and evaluate the full WHERE filter on those few rows
-		// so a common sibling conjunct never scans or materializes its posting list.
-		residual := cp.fallbackIndexResidual || len(cp.fallbackIndexPreds) > 1
-		if stats != nil {
-			stats.Route = RouteIndexedRowScan
-		}
-		return cp.execIndexedRowScanCoreWithPreds(
-			ctx,
-			stats,
-			nil,
-			[]collections.IndexedScalarPredicate{rarePred},
-			collections.IndexedPredicateAnd,
-			residual,
-		)
-	}
 	if rows, handled, err := cp.tryExecColumnarGroupByFoldedOrEarlyExit(ctx, workers, maxMem, maxScan, stats); handled || err != nil {
 		return rows, err
 	}

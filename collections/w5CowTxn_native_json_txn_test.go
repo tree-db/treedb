@@ -578,13 +578,54 @@ func TestW5CowTxnNativeJSONTxnInsertBatchUnevenIndexedTightBudget(t *testing.T) 
 		_ = tx.Close()
 		t.Fatalf("tight-budget uneven indexed InsertBatchInto failed (leave=%d): %v", leaveHeadroom, err)
 	}
-	// Verify retained scalar arena did not speculatively over-allocate 64 KiB.
+	// Verify retained scalar arena did not speculatively over-allocate 64 KiB
+	// for the large first row, while still packing the 63 small trailing rows!
 	if gotCap := cap(tx.bindings[0].retainedScalar.buf); gotCap > 8<<10 {
 		_ = tx.Close()
 		t.Fatalf("retainedScalar.buf speculatively over-allocated under tight budget: cap=%d", gotCap)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("tight-budget uneven indexed Commit failed: %v", err)
+	}
+
+	// Uniform small scalar values under tight headroom (< 512 KiB margin) MUST
+	// use a bounded packed arena refill rather than per-row allocations.
+	smallIDs := make([][]byte, n)
+	smallDocs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		smallIDs[i] = []byte(fmt.Sprintf("u-%04d", i))
+		smallDocs[i] = []byte(fmt.Sprintf(`{"s":"s%03d"}`, i))
+	}
+	txSmall, err := mgr.nativeJSON.Begin("idx_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txSmall.Close()
+		t.Fatal(err)
+	}
+	if err := smallBlocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes - (300 << 10)); err != nil {
+		smallBlocker.Close()
+		_ = txSmall.Close()
+		t.Fatal(err)
+	}
+	err = txSmall.InsertBatchInto("idx_uneven", smallIDs, smallDocs)
+	smallBlocker.Close()
+	if err != nil {
+		_ = txSmall.Close()
+		t.Fatalf("tight-budget uniform small indexed InsertBatchInto failed: %v", err)
+	}
+	if gotStatesCap := cap(txSmall.bindings[0].retainedScalar.states); gotStatesCap < n {
+		_ = txSmall.Close()
+		t.Fatalf("uniform small indexed batch fell back to per-row scalar arena: states cap=%d want >= %d", gotStatesCap, n)
+	}
+	if gotBufCap := cap(txSmall.bindings[0].retainedScalar.buf); gotBufCap < n || gotBufCap > 8<<10 {
+		_ = txSmall.Close()
+		t.Fatalf("uniform small indexed batch unexpected packed buf cap=%d", gotBufCap)
+	}
+	if err := txSmall.Commit(); err != nil {
+		t.Fatalf("tight-budget uniform small indexed Commit failed: %v", err)
 	}
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
@@ -622,6 +663,42 @@ func TestW5CowTxnNativeJSONTxnInsertGeometricGrowthAndDocSlabCharge(t *testing.T
 		t.Fatalf("expected geometric row growth: len=%d cap=%d (want len=15 cap>=16)", gotLen, gotCap)
 	}
 	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1b. Empty overlay starting directly with 9 rows (> inlineRows=8) must use
+	//     inlineRows as the geometric baseline (cap >= 16) so a 10th row fits
+	//     with zero reallocation or copy.
+	tx9, err := mgr.nativeJSON.Begin("geom_slab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nineIDs := make([][]byte, 9)
+	nineDocs := make([][]byte, 9)
+	for i := 0; i < 9; i++ {
+		nineIDs[i] = []byte(fmt.Sprintf("n9-%02d", i))
+		nineDocs[i] = []byte(`{"n":1}`)
+	}
+	if err := tx9.InsertBatchInto("geom_slab", nineIDs, nineDocs); err != nil {
+		_ = tx9.Close()
+		t.Fatalf("9-row InsertBatchInto: %v", err)
+	}
+	if gotLen, gotCap := len(tx9.bindings[0].rows.rows), cap(tx9.bindings[0].rows.rows); gotLen != 9 || gotCap < 16 {
+		_ = tx9.Close()
+		t.Fatalf("9-row first heap alloc len=%d cap=%d, want len=9 cap>=16", gotLen, gotCap)
+	}
+	ptrBefore10 := &tx9.bindings[0].rows.rows[0]
+	capBefore10 := cap(tx9.bindings[0].rows.rows)
+	if err := tx9.InsertBatchInto("geom_slab", [][]byte{[]byte("n9-09")}, [][]byte{[]byte(`{"n":2}`)}); err != nil {
+		_ = tx9.Close()
+		t.Fatalf("10th-row InsertBatchInto: %v", err)
+	}
+	if len(tx9.bindings[0].rows.rows) != 10 || cap(tx9.bindings[0].rows.rows) != capBefore10 || &tx9.bindings[0].rows.rows[0] != ptrBefore10 {
+		_ = tx9.Close()
+		t.Fatalf("10th row reallocated backing unexpectedly: len=%d cap=%d (was %d)",
+			len(tx9.bindings[0].rows.rows), cap(tx9.bindings[0].rows.rows), capBefore10)
+	}
+	if err := tx9.Commit(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1036,6 +1113,126 @@ func TestW5CowTxnNativeJSONTxnDeleteBatchUneven256And512KeysTightCOW(t *testing.
 	}
 	if err := txTight.Commit(); err != nil {
 		t.Fatalf("tight-budget uneven 256+512 DeleteBatch Commit failed: %v", err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnSpillOnlyDepSlabTightCOW(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "dep_spill")
+
+	// Exact scenario: 256 B inline free, two 128 B IDs (fit inline = 0 B) followed
+	// by twelve 33 B IDs (396 B spill).
+	// - Full heap slab (652 B): COWAllocationCharge(652) = 1024 B (on 64-bit)
+	// - Inline + separate 12x33 B copies: 12 * COWAllocationCharge(33) = 768 B
+	// - Inline + spill-only slab (396 B): COWAllocationCharge(396) = 512 B!
+	ids := make([][]byte, 14)
+	ids[0] = []byte("a" + strings.Repeat("0", 127))
+	ids[1] = []byte("b" + strings.Repeat("1", 127))
+	for i := 0; i < 12; i++ {
+		ids[2+i] = []byte(fmt.Sprintf("s%02d-%s", i, strings.Repeat("k", 29)))
+		if len(ids[2+i]) != 33 {
+			t.Fatalf("unexpected spill id len=%d", len(ids[2+i]))
+		}
+	}
+
+	fullSlabCost := memtable.COWAllocationCharge(2*128 + 12*33)
+	separateSpillCost := 12 * memtable.COWAllocationCharge(33)
+	spillSlabCost := memtable.COWAllocationCharge(12 * 33)
+	if spillSlabCost >= fullSlabCost || spillSlabCost >= separateSpillCost {
+		t.Skipf("platform rounding does not make spill-only slab cheapest (full=%d sep=%d spill=%d)",
+			fullSlabCost, separateSpillCost, spillSlabCost)
+	}
+
+	// Probe exact total tx.charge delta (dep backing + spill-only slab).
+	txProbe, err := mgr.nativeJSON.Begin("dep_spill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := txProbe.bindings[0].namespace()
+	initCharge := txProbe.charge
+	callIDs := make([][]byte, len(ids))
+	for i := range ids {
+		callIDs[i] = bytes.Clone(ids[i])
+	}
+	owned, err := txProbe.trackPointDependenciesBatch(ns, txnhistory.PointEffect, callIDs)
+	if err != nil {
+		_ = txProbe.Close()
+		t.Fatal(err)
+	}
+	gotDelta := txProbe.charge - initCharge
+	// Mutate caller IDs immediately to verify isolation across inline + spill slab.
+	for i := range callIDs {
+		callIDs[i][0] ^= 0xff
+		if !bytes.Equal(owned[i], ids[i]) {
+			_ = txProbe.Close()
+			t.Fatalf("owned[%d] aliased caller slice", i)
+		}
+	}
+	if err := txProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify spill-only slab was actually chosen: key portion == spillSlabCost,
+	// strictly cheaper than both separateSpillCost and fullSlabCost!
+	depBacking := gotDelta - spillSlabCost
+	if gotDelta >= depBacking+separateSpillCost {
+		t.Fatalf("expected spill-only slab charge (%d), got delta=%d (sep would be %d, full would be %d)",
+			depBacking+spillSlabCost, gotDelta, depBacking+separateSpillCost, depBacking+fullSlabCost)
+	}
+
+	// Tight COW budget leaving strictly less than depBacking + separateSpillCost:
+	// spill-only slab MUST succeed where both full slab and separate copies fail!
+	remainingHeadroom := func() uint64 {
+		st := budget.Stats()
+		lim := budget.Limits()
+		rem := lim.MaxInFlightBytes - st.ReservedBytes
+		if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+			rem = r
+		}
+		if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+			if r := lim.MaxRetiredBytes - used; r < rem {
+				rem = r
+			}
+		} else {
+			rem = 0
+		}
+		return rem
+	}
+
+	txTight, err := mgr.nativeJSON.Begin("dep_spill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reserve headroom = gotDelta + 64 (strictly < gotDelta + (separateSpillCost - spillSlabCost) = gotDelta + 256).
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(remainingHeadroom() - (gotDelta + 64)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	ownedTight, err := txTight.trackPointDependenciesBatch(txTight.bindings[0].namespace(), txnhistory.PointEffect, ids)
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget spill-only dep slab failed (gotDelta=%d spill=%d sep=%d full=%d): %v",
+			gotDelta, spillSlabCost, separateSpillCost, fullSlabCost, err)
+	}
+	if len(ownedTight) != len(ids) {
+		_ = txTight.Close()
+		t.Fatalf("ownedTight len=%d want=%d", len(ownedTight), len(ids))
+	}
+	if err := txTight.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := closeAll(); err != nil {

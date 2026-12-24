@@ -555,15 +555,22 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		}
 		backing = memtable.COWAllocationCharge(uint64(newCap) * depSize)
 	}
+	const (
+		depKeyLayoutFullSlab uint8 = iota
+		depKeyLayoutSpillSlab
+		depKeyLayoutSeparate
+	)
 	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
 	useSlabKeys := !useInlineKeys && totalIDBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
-	useHybridSeparate := false
+	keyLayout := depKeyLayoutFullSlab
+	var spillBytes uint64
 	var keySlabCharge uint64
 	if !useInlineKeys && !useSlabKeys {
-		slabCharge := memtable.COWAllocationCharge(totalIDBytes)
-		// Compare a single heap slab against greedy inline + existing-slab +
-		// separate per-key copies so uneven keys (e.g. 256 B inline + 512 B
-		// heap = 512 B vs 1024 B slab) never overcharge under tight budgets.
+		fullSlabCharge := memtable.COWAllocationCharge(totalIDBytes)
+		// Price all three layouts: (1) one full heap slab, (2) greedy inline/
+		// existing-slab + single spill-only slab, and (3) greedy inline/
+		// existing-slab + separate per-spill copies. Pick the minimum COW charge
+		// (breaking ties toward fewer allocations: full slab > spill slab > separate).
 		inlineRem := 0
 		if t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) {
 			inlineRem = len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed
@@ -584,18 +591,26 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 				slabRem -= idLen
 				continue
 			}
-			c := memtable.COWAllocationCharge(uint64(idLen))
-			if c > ^uint64(0)-sepCharge {
-				sepOverflow = true
-				break
+			spillBytes += uint64(idLen)
+			if !sepOverflow {
+				c := memtable.COWAllocationCharge(uint64(idLen))
+				if c > ^uint64(0)-sepCharge {
+					sepOverflow = true
+				} else {
+					sepCharge += c
+				}
 			}
-			sepCharge += c
 		}
-		if !sepOverflow && sepCharge < slabCharge {
+		keySlabCharge = fullSlabCharge
+		if spillBytes > 0 && spillBytes < totalIDBytes {
+			if spillSlabCharge := memtable.COWAllocationCharge(spillBytes); spillSlabCharge < keySlabCharge {
+				keySlabCharge = spillSlabCharge
+				keyLayout = depKeyLayoutSpillSlab
+			}
+		}
+		if !sepOverflow && sepCharge < keySlabCharge {
 			keySlabCharge = sepCharge
-			useHybridSeparate = true
-		} else {
-			keySlabCharge = slabCharge
+			keyLayout = depKeyLayoutSeparate
 		}
 	}
 	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
@@ -612,7 +627,12 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		copy(next, t.dependencies)
 		t.dependencies = next
 	}
-	if useHybridSeparate {
+	if keyLayout != depKeyLayoutFullSlab {
+		var spillSlab []byte
+		if keyLayout == depKeyLayoutSpillSlab && spillBytes > 0 {
+			spillSlab = make([]byte, spillBytes)
+		}
+		spillOff := 0
 		for i := 0; i < n; i++ {
 			id := idAt(i)
 			var dst []byte
@@ -627,6 +647,10 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 					start := len(t.depKeySlab)
 					t.depKeySlab = append(t.depKeySlab, id...)
 					dst = t.depKeySlab[start:len(t.depKeySlab):len(t.depKeySlab)]
+				} else if keyLayout == depKeyLayoutSpillSlab {
+					dst = spillSlab[spillOff : spillOff+len(id) : spillOff+len(id)]
+					copy(dst, id)
+					spillOff += len(id)
 				} else {
 					dst = bytes.Clone(id)
 				}

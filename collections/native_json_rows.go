@@ -662,12 +662,15 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 		valueSize = int(unsafe.Sizeof([]byte{}))
 	)
 	arena := &g.retainedScalar
-	capacities := func(rows int) [3]int {
+	capacitiesWithLimits := func(rows, bufSpare, sliceSpare int) [3]int {
 		return [3]int{
-			nativeJSONScalarRefillCapacity(bytesCount, cap(arena.buf)-len(arena.buf), rows, 1),
-			nativeJSONScalarRefillCapacity(stateCount, cap(arena.states)-len(arena.states), rows, stateSize),
-			nativeJSONScalarRefillCapacity(valueCount, cap(arena.valueRefs)-len(arena.valueRefs), rows, valueSize),
+			nativeJSONScalarRefillCapacityWithLimit(bytesCount, cap(arena.buf)-len(arena.buf), rows, 1, bufSpare),
+			nativeJSONScalarRefillCapacityWithLimit(stateCount, cap(arena.states)-len(arena.states), rows, stateSize, sliceSpare),
+			nativeJSONScalarRefillCapacityWithLimit(valueCount, cap(arena.valueRefs)-len(arena.valueRefs), rows, valueSize, sliceSpare),
 		}
+	}
+	capacities := func(rows int) [3]int {
+		return capacitiesWithLimits(rows, 64<<10, 64<<10)
 	}
 	chargeFor := func(caps [3]int) (uint64, bool) {
 		charge := memtable.COWAllocationCharge(uint64(caps[0]))
@@ -690,10 +693,25 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 	exact := capacities(1)
 	caps := exact
 	if rowsRemaining > 1 {
-		spec := capacities(min(rowsRemaining, 64))
+		specRows := min(rowsRemaining, 64)
+		spec := capacities(specRows)
 		if spec != exact {
 			if specCharge, ok := chargeFor(spec); ok && t.hasSpeculativeHeadroom(specCharge) {
 				caps = spec
+			} else {
+				// Below the speculative headroom margin, still try a bounded
+				// packed refill (up to 4 KiB per backing) for small uniform
+				// scalar values and deterministic slice headers so per-row
+				// allocator rounding does not inflate total charge, while
+				// keeping large single byte payloads exact to avoid unused tail.
+				bufSpare := 0
+				if bytesCount <= 256 {
+					bufSpare = 4 << 10
+				}
+				packed := capacitiesWithLimits(specRows, bufSpare, 4<<10)
+				if packed != exact {
+					caps = packed
+				}
 			}
 		}
 	}
@@ -723,11 +741,18 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 // Limit optional capacity both by remaining rows and by raw backing bytes.
 // A large single value still gets the full space it requires.
 func nativeJSONScalarRefillCapacity(needed, available, rows, unit int) int {
+	return nativeJSONScalarRefillCapacityWithLimit(needed, available, rows, unit, 64<<10)
+}
+
+func nativeJSONScalarRefillCapacityWithLimit(needed, available, rows, unit, maxSpareBytes int) int {
 	if needed <= available {
 		return 0
 	}
+	if maxSpareBytes <= 0 || rows <= 1 {
+		return needed
+	}
 	limit := int(^uint(0)>>1) / unit
-	spare := min((64<<10)/unit, limit-needed)
+	spare := min(maxSpareBytes/unit, limit-needed)
 	return needed + min(rows-1, spare/needed)*needed
 }
 
@@ -1969,8 +1994,12 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			} else {
 				rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
 				targetCap := needRows
-				if curCap := cap(g.rows.rows); curCap > 0 && curCap <= maxInt/2 && curCap*2 > targetCap {
-					targetCap = curCap * 2
+				baseCap := cap(g.rows.rows)
+				if baseCap < len(g.rows.inlineRows) {
+					baseCap = len(g.rows.inlineRows)
+				}
+				if baseCap <= maxInt/2 && baseCap*2 > targetCap {
+					targetCap = baseCap * 2
 				}
 				if uint64(targetCap) <= ^uint64(0)/rowSize {
 					if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); admitErr == nil {

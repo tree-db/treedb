@@ -2350,23 +2350,37 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 	work.ExactCandidateScan = true
 
 	// Build exact preserved ValuePtr proof when available (from the live
-	// value-log segment ledger or ref tracker matching sourceIndex) so
-	// ResourceValueLog descriptors are inherited only with evidence of a
-	// preserved ValuePtr or rebuilt LeafLogPtr (never pinning obsolete
-	// shared-lane leaf-only segments).
-	var preservedValuePtrRefs map[uint32]struct{}
-	if projectCurrentPacked && sourceIndex != nil {
-		if curState := db.State(); curState != nil && (curState.CommitSeq == meta.CommitSeq || curState.CommitSeq+1 == meta.CommitSeq) {
+	// value-log segment ledger or ref tracker matching sourceIndex) so:
+	//  - ResourceValueLog descriptors are inherited only with evidence of a
+	//    preserved ValuePtr or rebuilt LeafLogPtr (never pinning obsolete
+	//    shared-lane leaf-only segments), and
+	//  - Absent ResourceOuterLeafLog / ResourceOuterLeafPack descriptors are
+	//    dropped without a full candidate scan ONLY when preservedAllValuePtrRefs
+	//    proves zero surviving ValuePtrs across all lanes (including lane 255).
+	var (
+		preservedValuePtrRefs    map[uint32]struct{}
+		preservedAllValuePtrRefs map[uint32]struct{}
+	)
+	if sourceIndex != nil {
+		if curState := db.State(); curState != nil &&
+			(curState.CommitSeq == meta.CommitSeq || curState.CommitSeq+1 == meta.CommitSeq) &&
+			(projectCurrentPacked || (curState.RootPageID == sourceUserRoot && curState.SystemRootPageID == sourceSystemRoot)) {
 			if l := db.existingValueLogSegmentLedger(); l != nil {
 				if basis, ok := captureValueLogSegmentLedgerBasisForIdx(sourceIndex, curState.CommitSeq, curState.RootPageID, curState.SystemRootPageID); ok {
-					if refs, ok := l.lookupReferencedSet(db, basis); ok {
+					if allRefs, ok := l.lookupAllValuePtrReferencedSet(db, basis); ok {
+						preservedAllValuePtrRefs = allRefs
+						preservedValuePtrRefs = allRefs
+					} else if refs, ok := l.lookupReferencedSet(db, basis); ok {
 						preservedValuePtrRefs = refs
 					}
 				}
 			}
-			if preservedValuePtrRefs == nil && db.valueLogRefTracker != nil {
+			if preservedAllValuePtrRefs == nil && db.valueLogRefTracker != nil {
 				if refs, ok := db.valueLogRefTracker.referencedSetGeneration(curState.CommitSeq, sourceIndex.id); ok {
-					preservedValuePtrRefs = refs
+					preservedAllValuePtrRefs = refs
+					if preservedValuePtrRefs == nil {
+						preservedValuePtrRefs = refs
+					}
 				}
 			}
 		}
@@ -2464,7 +2478,15 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
-			if _, ok := outerRefs[uint32(generation)]; !ok {
+			fileID := uint32(generation)
+			if _, ok := outerRefs[fileID]; !ok {
+				if preservedAllValuePtrRefs != nil {
+					if _, inValuePtrs := preservedAllValuePtrRefs[fileID]; !inValuePtrs {
+						// Proven unreachable by both rebuilt LeafLogPtrs and all
+						// preserved ValuePtrs across all lanes; drop cleanly.
+						continue
+					}
+				}
 				// Inherited reserved-lane file is absent from rebuilt LeafLogPtrs;
 				// it may still be referenced via a ValuePtr, so fall back to the
 				// full candidate scan reusing preflight.
@@ -2498,6 +2520,14 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 		if _, reachable := outerRefs[fileID]; reachable {
 			reachablePacks = append(reachablePacks, descriptor.Identity())
 		} else if projectCurrentPacked {
+			if preservedAllValuePtrRefs != nil {
+				if _, inValuePtrs := preservedAllValuePtrRefs[fileID]; !inValuePtrs {
+					// Proven unreachable by both rebuilt LeafLogPtrs and all
+					// preserved ValuePtrs across all lanes; drop from
+					// reachablePacks without a full candidate scan.
+					continue
+				}
+			}
 			// Inherited packed file is absent from rebuilt LeafLogPtrs; it may
 			// still be referenced via an unchanged ValuePtr, so fall back to
 			// exact ValuePtr scan reusing preflight before dropping it.

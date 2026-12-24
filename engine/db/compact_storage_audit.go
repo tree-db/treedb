@@ -558,6 +558,9 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 		scanOpts.CountMetadata = db.valueLogIdentityPins.MetadataOwner()
 		scanOpts.Collectors |= maintenanceReachabilityValueLogRefCounts |
 			maintenanceReachabilityValueLogLiveBytes
+		if db.indexOuterLeavesInValueLog && len(in.extraProtectedRootIDs) == 0 && len(in.extraProtectedSystemRootIDs) == 0 {
+			scanOpts.CollectGroupedFrameCounts = true
+		}
 	}
 	result, err := db.maintenanceReachabilityScan(ctx, in.snap, scanOpts)
 	counters := result.counters
@@ -578,36 +581,42 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 	}
 	if err == nil && db.indexOuterLeavesInValueLog && db.hasOrdinaryValueLogSegments(vlogSet) && len(in.extraProtectedRootIDs) == 0 && len(in.extraProtectedSystemRootIDs) == 0 {
 		totals := make(map[uint32]valueLogSegmentTotals, len(result.valueLogReferencedSegments))
+		var nonOrdinaryRefs map[uint32]uint64
+		recordRef := func(fileID uint32, cnt uint64) {
+			if fileID == 0 || cnt == 0 {
+				return
+			}
+			if !isOrdinaryValueLogFileID(fileID) {
+				if nonOrdinaryRefs == nil {
+					nonOrdinaryRefs = make(map[uint32]uint64, 2)
+				}
+				nonOrdinaryRefs[fileID] = cnt
+				return
+			}
+			totals[fileID] = valueLogSegmentTotals{
+				liveRefs:         cnt,
+				liveBytes:        result.valueLogLiveBytesBySegment[fileID],
+				liveRecords:      result.valueLogLiveRecordsBySegment[fileID],
+				maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[fileID],
+				hasGrouped:       result.valueLogHasGroupedBySegment[fileID],
+			}
+		}
 		if scanOpts.CountMetadata != nil {
 			for _, slot := range raw.countRecords.slots {
-				if slot.fileID == 0 || slot.count == 0 || !isOrdinaryValueLogFileID(slot.fileID) {
-					continue
-				}
-				totals[slot.fileID] = valueLogSegmentTotals{
-					liveRefs:         slot.count,
-					liveBytes:        result.valueLogLiveBytesBySegment[slot.fileID],
-					liveRecords:      result.valueLogLiveRecordsBySegment[slot.fileID],
-					maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[slot.fileID],
-					hasGrouped:       result.valueLogHasGroupedBySegment[slot.fileID],
-				}
+				recordRef(slot.fileID, slot.count)
 			}
 		} else {
 			for fileID, cnt := range result.valueLogRefCounts {
-				if fileID == 0 || cnt == 0 || !isOrdinaryValueLogFileID(fileID) {
-					continue
-				}
-				totals[fileID] = valueLogSegmentTotals{
-					liveRefs:         cnt,
-					liveBytes:        result.valueLogLiveBytesBySegment[fileID],
-					liveRecords:      result.valueLogLiveRecordsBySegment[fileID],
-					maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[fileID],
-					hasGrouped:       result.valueLogHasGroupedBySegment[fileID],
-				}
+				recordRef(fileID, cnt)
 			}
 		}
 		raw.vlogSeed = &valueLogSegmentLedgerSeed{
-			totals:         totals,
-			liveBytesValid: true,
+			totals:                 totals,
+			liveBytesValid:         true,
+			groupedFrames:          result.valueLogGroupedFrames,
+			groupedFramesValid:     result.valueLogGroupedFramesComplete,
+			nonOrdinaryRefs:        nonOrdinaryRefs,
+			nonOrdinaryRefsTracked: true,
 		}
 	}
 	if err == nil {
@@ -676,8 +685,8 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 	return in, raw, stats, err
 }
 
-func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput) (compactStorageAuditCachedRaw, bool) {
-	if db == nil || !db.indexOuterLeavesInValueLog || in == nil || in.snap == nil || in.snap.state == nil || in.protectedBasisDrifted {
+func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput, allowStale bool) (compactStorageAuditCachedRaw, bool) {
+	if db == nil || !db.indexOuterLeavesInValueLog || in == nil || in.snap == nil || in.snap.state == nil || (in.protectedBasisDrifted && !allowStale) {
 		return compactStorageAuditCachedRaw{}, false
 	}
 	in.resolveExtraProtectedRoots()
@@ -780,7 +789,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = session.raw
 			aggregate.StructuralReuseHits++
-		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(in); ok {
+		} else if cached, ok := db.lookupCompactStorageAuditFromLedgers(in, allowStale); ok {
 			releaseSeedScan()
 			raw.compactStorageAuditCachedRaw = cached
 			ledgerHit = true
@@ -807,7 +816,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			in.snap.releaseLeafGenerationPins()
 		}
 		seedValueLogLedger := func() {
-			if !didScan || ledgerHit || !db.indexOuterLeavesInValueLog || in.protectedBasisDrifted ||
+			if !didScan || ledgerHit || !db.indexOuterLeavesInValueLog ||
 				len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 ||
 				in.snap == nil || in.snap.state == nil || raw.vlogSeed == nil {
 				return
@@ -820,15 +829,15 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				seeded := false
 				view := db.snapshotViewRO.Load()
 				if view != nil && view.state != nil && view.idx != nil {
-					seeded = vlogLedger.seedAndCatchUp(
+					seeded = vlogLedger.seedAndCatchUpWithDetails(
 						valueLogSegmentLedgerBasis{
 							commitSeq:        in.snap.state.CommitSeq,
 							userRootPageID:   in.snap.state.RootPageID,
 							systemRootPageID: in.snap.state.SystemRootPageID,
 							incarnation:      in.key.RefIncarnation,
 						},
-						raw.vlogSeed.totals,
-						raw.vlogSeed.liveBytesValid,
+						*raw.vlogSeed,
+						0, nil,
 						view.idx,
 						view.state.CommitSeq,
 						view.state.RootPageID,
@@ -841,11 +850,22 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				}
 			}
 		}
-		// Seed the value-log segment ledger from the exact snapshot scan +
-		// recorded commit deltas BEFORE revalidating the audit basis so any
-		// ordinary publication that lands while waiting for the FIFO durable
-		// gate is observed by compactStorageAuditRevalidate (preventing a
-		// superseded scan from being reported or cached as revalidated).
+		seedLeafLedger := func() {
+			if !didScan || ledgerHit || !db.indexOuterLeavesInValueLog ||
+				len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 ||
+				in.snap == nil || in.snap.state == nil || in.manifest == nil {
+				return
+			}
+			if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
+				db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)
+			}
+		}
+		// Seed both ledgers from the exact snapshot scan + recorded commit
+		// deltas BEFORE revalidating the audit basis so any ordinary
+		// publication that lands while waiting for the FIFO durable gate is
+		// observed by compactStorageAuditRevalidate (preventing a superseded
+		// scan from being reported or cached as revalidated).
+		seedLeafLedger()
 		seedValueLogLedger()
 		releaseSeedScan()
 		if ctx != nil {

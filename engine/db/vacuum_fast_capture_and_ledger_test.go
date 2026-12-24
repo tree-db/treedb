@@ -1547,3 +1547,136 @@ func TestCaptureRebuiltIndexOuterLeafFastPath_DroppedSharedLaneLeafSegmentFallsB
 		t.Fatalf("expected errOuterLeafFastCaptureFallbackNeeded for dropped shared-lane leaf segment, got %v", fastErr)
 	}
 }
+
+func TestCaptureRebuiltIndexOuterLeafFastPath_DropsUnreachableOuterLeafLogWithAllValuePtrProof(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	leafLog1, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{MaxSegmentBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog 1: %v", err)
+	}
+	defer func() { _ = leafLog1.Close() }()
+	d.SetLeafPageLog(leafLog1)
+
+	b1 := d.NewBatch().(*Batch)
+	if err := b1.Set([]byte("k-leaf-drop"), bytes.Repeat([]byte("a"), 64)); err != nil {
+		_ = b1.Close()
+		t.Fatalf("Set 1: %v", err)
+	}
+	if err := b1.WriteSync(); err != nil {
+		_ = b1.Close()
+		t.Fatalf("WriteSync 1: %v", err)
+	}
+	_ = b1.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+
+	// Capture source resources referencing leafLog1 (ResourceOuterLeafLog on lane 255).
+	idx := d.idx.Load()
+	d.durablePublishMu.Lock()
+	source := d.durableRoot.slotResources[d.durableRoot.slot]
+	d.durablePublishMu.Unlock()
+	d.mu.RLock()
+	sourceMeta := d.meta
+	d.mu.RUnlock()
+
+	diag, err := source.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	var oldLeafFileID uint32
+	for _, desc := range diag.Physical() {
+		if desc.Kind == rootpublication.ResourceOuterLeafLog {
+			oldLeafFileID = uint32(desc.Generation)
+			break
+		}
+	}
+	_ = diag.CloseWithError()
+	if oldLeafFileID == 0 {
+		t.Fatal("expected ResourceOuterLeafLog descriptor in source")
+	}
+
+	// Rotate to a second reserved-lane leaf log and overwrite the key so
+	// rebuiltMeta's outerRefs no longer contain oldLeafFileID.
+	leafLog2, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{MaxSegmentBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog 2: %v", err)
+	}
+	defer func() { _ = leafLog2.Close() }()
+	d.SetLeafPageLog(leafLog2)
+
+	b2 := d.NewBatch().(*Batch)
+	if err := b2.Set([]byte("k-leaf-drop"), bytes.Repeat([]byte("b"), 64)); err != nil {
+		_ = b2.Close()
+		t.Fatalf("Set 2: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("WriteSync 2: %v", err)
+	}
+	_ = b2.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	d.mu.RLock()
+	rebuiltMeta := d.meta
+	d.mu.RUnlock()
+
+	curState := d.State()
+	basis, ok := captureValueLogSegmentLedgerBasisForIdx(idx, curState.CommitSeq, curState.RootPageID, curState.SystemRootPageID)
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasisForIdx failed")
+	}
+	l := d.valueLogSegmentLedger()
+
+	// Case 1: Ledger tracks nonOrdinaryRefs with zero lane-255 ValuePtrs ->
+	// captureRebuiltIndexOuterLeafResourcesOnlyV1 drops unreachable ResourceOuterLeafLog
+	// without falling back to a full candidate scan.
+	if !l.seedAndCatchUpWithDetails(
+		basis,
+		valueLogSegmentLedgerSeed{
+			liveBytesValid:         true,
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil, idx, curState.CommitSeq, curState.RootPageID, curState.SystemRootPageID,
+	) {
+		t.Fatal("seedAndCatchUpWithDetails failed")
+	}
+	fastRes, _, _, fastErr := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(
+		context.Background(), idx.pager, rebuiltMeta, source, idx, sourceMeta.UserRootPageID, sourceMeta.SystemRootPageID, true,
+	)
+	if fastErr != nil {
+		t.Fatalf("expected fast capture to drop unreachable ResourceOuterLeafLog with all-ValuePtr proof, got %v", fastErr)
+	}
+	_ = d.releaseCapturedRootResources(fastRes)
+
+	// Case 2: Fail-closed when nonOrdinaryRefs proves a ValuePtr still targets oldLeafFileID.
+	l.invalidate()
+	if !l.seedAndCatchUpWithDetails(
+		basis,
+		valueLogSegmentLedgerSeed{
+			liveBytesValid:         true,
+			nonOrdinaryRefs:        map[uint32]uint64{oldLeafFileID: 1},
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil, idx, curState.CommitSeq, curState.RootPageID, curState.SystemRootPageID,
+	) {
+		t.Fatal("seedAndCatchUpWithDetails with nonOrdinaryRef failed")
+	}
+	_, _, _, fallbackErr := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(
+		context.Background(), idx.pager, rebuiltMeta, source, idx, sourceMeta.UserRootPageID, sourceMeta.SystemRootPageID, true,
+	)
+	if !errors.Is(fallbackErr, errOuterLeafFastCaptureFallbackNeeded) {
+		t.Fatalf("expected errOuterLeafFastCaptureFallbackNeeded when non-ordinary ValuePtr targets oldLeafFileID, got %v", fallbackErr)
+	}
+}

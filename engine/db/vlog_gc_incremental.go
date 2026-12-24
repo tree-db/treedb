@@ -122,10 +122,17 @@ type valueLogGroupedFrameKey struct {
 	offset uint64
 }
 
-type valueLogGroupedFrameAdd struct {
-	fileID    uint32
-	offset    uint64
-	recordLen uint32
+type valueLogGroupedFrameDeltaVal struct {
+	recordLen  uint32
+	refDelta   int64
+	hasAdd     bool
+	unknownLen bool
+}
+
+type valueLogGroupedFrameDelta struct {
+	fileID uint32
+	offset uint64
+	val    valueLogGroupedFrameDeltaVal
 }
 
 type valueLogRefDelta struct {
@@ -136,9 +143,9 @@ type valueLogRefDelta struct {
 	byteInline                                  [16]valueLogByteDeltaEntry
 	byteInlineN                                 int
 	byteChanges                                 map[uint32]valueLogByteDelta
-	groupedAddInline                            [8]valueLogGroupedFrameAdd
-	groupedAddInlineN                           int
-	groupedAddOverflow                          map[valueLogGroupedFrameKey]uint32
+	groupedFrameInline                          [8]valueLogGroupedFrameDelta
+	groupedFrameInlineN                         int
+	groupedFrameOverflow                        map[valueLogGroupedFrameKey]valueLogGroupedFrameDeltaVal
 	bytesExact                                  bool
 	requiresCandidateProjection                 bool
 	allowEmptyDependencyReuse                   bool
@@ -204,15 +211,15 @@ func (d *valueLogRefDelta) resetForReuse() {
 			clear(d.byteChanges)
 		}
 	}
-	if d.groupedAddInlineN > 0 {
-		clear(d.groupedAddInline[:d.groupedAddInlineN])
-		d.groupedAddInlineN = 0
+	if d.groupedFrameInlineN > 0 {
+		clear(d.groupedFrameInline[:d.groupedFrameInlineN])
+		d.groupedFrameInlineN = 0
 	}
-	if d.groupedAddOverflow != nil {
-		if len(d.groupedAddOverflow) > valueLogRefDeltaPoolMaxRetainedEntries {
-			d.groupedAddOverflow = nil
+	if d.groupedFrameOverflow != nil {
+		if len(d.groupedFrameOverflow) > valueLogRefDeltaPoolMaxRetainedEntries {
+			d.groupedFrameOverflow = nil
 		} else {
-			clear(d.groupedAddOverflow)
+			clear(d.groupedFrameOverflow)
 		}
 	}
 	d.bytesExact = true
@@ -299,16 +306,25 @@ func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
 		return
 	}
 	if page.ValuePtrIsGrouped(ptr) {
-		if sign < 0 {
-			d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true, hasGroupedRetire: true})
-			return
-		}
 		hint := page.ValuePtrRecordLength(ptr)
-		if ptr.Offset < 4 || hint == 0 || valueLogRecordLengthNeedsHeader(ptr, hint) {
-			d.addByteDelta(ptr.FileID, valueLogByteDelta{records: sign, hasGrouped: true, unknownLen: true})
+		if sign < 0 {
+			if ptr.Offset < 4 {
+				d.addByteDelta(ptr.FileID, valueLogByteDelta{hasGrouped: true, hasGroupedRetire: true, unknownLen: true})
+				return
+			}
+			var recLen uint32
+			if hint != 0 && !valueLogRecordLengthNeedsHeader(ptr, hint) {
+				recLen = hint
+			}
+			d.addGroupedFrameDelta(ptr.FileID, ptr.Offset, recLen, sign)
+			d.addByteDelta(ptr.FileID, valueLogByteDelta{hasGrouped: true, hasGroupedRetire: true})
 			return
 		}
-		d.addGroupedAddFrame(ptr.FileID, ptr.Offset, hint)
+		if ptr.Offset < 4 || hint == 0 || valueLogRecordLengthNeedsHeader(ptr, hint) {
+			d.addByteDelta(ptr.FileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
+			return
+		}
+		d.addGroupedFrameDelta(ptr.FileID, ptr.Offset, hint, sign)
 		d.addByteDelta(ptr.FileID, valueLogByteDelta{hasGrouped: true})
 		return
 	}
@@ -324,69 +340,127 @@ func (d *valueLogRefDelta) addPtr(ptr page.ValuePtr, sign int64) {
 	d.addByteDelta(ptr.FileID, valueLogByteDelta{bytes: deltaBytes, records: sign})
 }
 
-func (d *valueLogRefDelta) addGroupedAddFrame(fileID uint32, offset uint64, recordLen uint32) {
+func mergeGroupedFrameDeltaVal(dst *valueLogGroupedFrameDeltaVal, src valueLogGroupedFrameDeltaVal) {
+	if src.hasAdd {
+		dst.hasAdd = true
+	}
+	if src.unknownLen {
+		dst.unknownLen = true
+	}
+	if src.recordLen != 0 {
+		if dst.recordLen == 0 {
+			dst.recordLen = src.recordLen
+		} else if dst.recordLen != src.recordLen {
+			dst.unknownLen = true
+		}
+	}
+	nextRef, ok := addInt64Checked(dst.refDelta, src.refDelta)
+	if !ok {
+		dst.unknownLen = true
+		dst.refDelta = 0
+		return
+	}
+	dst.refDelta = nextRef
+}
+
+func (d *valueLogRefDelta) addGroupedFrameDelta(fileID uint32, offset uint64, recordLen uint32, refDelta int64) {
+	if d == nil || fileID == 0 || !isOrdinaryValueLogFileID(fileID) || refDelta == 0 {
+		return
+	}
+	val := valueLogGroupedFrameDeltaVal{
+		recordLen: recordLen,
+		refDelta:  refDelta,
+		hasAdd:    refDelta > 0,
+	}
+	if offset < 4 || (refDelta > 0 && recordLen == 0) {
+		val.unknownLen = true
+		d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
+	}
+	d.mergeGroupedFrameDelta(fileID, offset, val)
+}
+
+func (d *valueLogRefDelta) mergeGroupedFrameDelta(fileID uint32, offset uint64, val valueLogGroupedFrameDeltaVal) {
 	if d == nil || fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
 		return
 	}
-	if recordLen == 0 || offset < 4 {
+	if offset < 4 {
 		d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
 		return
 	}
-	if d.groupedAddOverflow == nil {
-		for i := 0; i < d.groupedAddInlineN; i++ {
-			if d.groupedAddInline[i].fileID == fileID && d.groupedAddInline[i].offset == offset {
-				if d.groupedAddInline[i].recordLen != recordLen {
+	if d.groupedFrameOverflow == nil {
+		for i := 0; i < d.groupedFrameInlineN; i++ {
+			if d.groupedFrameInline[i].fileID == fileID && d.groupedFrameInline[i].offset == offset {
+				mergeGroupedFrameDeltaVal(&d.groupedFrameInline[i].val, val)
+				if d.groupedFrameInline[i].val.unknownLen {
 					d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
 				}
 				return
 			}
 		}
-		if d.groupedAddInlineN < len(d.groupedAddInline) {
-			d.groupedAddInline[d.groupedAddInlineN] = valueLogGroupedFrameAdd{
-				fileID:    fileID,
-				offset:    offset,
-				recordLen: recordLen,
+		if d.groupedFrameInlineN < len(d.groupedFrameInline) {
+			d.groupedFrameInline[d.groupedFrameInlineN] = valueLogGroupedFrameDelta{
+				fileID: fileID,
+				offset: offset,
+				val:    val,
 			}
-			d.groupedAddInlineN++
+			d.groupedFrameInlineN++
 			return
 		}
-		d.groupedAddOverflow = make(map[valueLogGroupedFrameKey]uint32, len(d.groupedAddInline)*2)
-		for i := 0; i < d.groupedAddInlineN; i++ {
-			e := d.groupedAddInline[i]
-			d.groupedAddOverflow[valueLogGroupedFrameKey{fileID: e.fileID, offset: e.offset}] = e.recordLen
-			d.groupedAddInline[i] = valueLogGroupedFrameAdd{}
+		d.groupedFrameOverflow = make(map[valueLogGroupedFrameKey]valueLogGroupedFrameDeltaVal, len(d.groupedFrameInline)*2)
+		for i := 0; i < d.groupedFrameInlineN; i++ {
+			e := d.groupedFrameInline[i]
+			d.groupedFrameOverflow[valueLogGroupedFrameKey{fileID: e.fileID, offset: e.offset}] = e.val
+			d.groupedFrameInline[i] = valueLogGroupedFrameDelta{}
 		}
-		d.groupedAddInlineN = 0
+		d.groupedFrameInlineN = 0
 	}
 	key := valueLogGroupedFrameKey{fileID: fileID, offset: offset}
-	if prevLen, exists := d.groupedAddOverflow[key]; exists {
-		if prevLen != recordLen {
+	if cur, exists := d.groupedFrameOverflow[key]; exists {
+		mergeGroupedFrameDeltaVal(&cur, val)
+		d.groupedFrameOverflow[key] = cur
+		if cur.unknownLen {
 			d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, unknownLen: true})
 		}
 		return
 	}
-	d.groupedAddOverflow[key] = recordLen
+	d.groupedFrameOverflow[key] = val
+}
+
+func (d *valueLogRefDelta) forEachGroupedFrameDelta(fn func(fileID uint32, offset uint64, val valueLogGroupedFrameDeltaVal) error) error {
+	if d == nil || fn == nil {
+		return nil
+	}
+	if d.groupedFrameOverflow != nil {
+		for k, val := range d.groupedFrameOverflow {
+			if err := fn(k.fileID, k.offset, val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := 0; i < d.groupedFrameInlineN; i++ {
+		e := d.groupedFrameInline[i]
+		if err := fn(e.fileID, e.offset, e.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *valueLogRefDelta) addGroupedAddFrame(fileID uint32, offset uint64, recordLen uint32) {
+	d.addGroupedFrameDelta(fileID, offset, recordLen, 1)
 }
 
 func (d *valueLogRefDelta) forEachGroupedAddFrame(fn func(fileID uint32, offset uint64, recordLen uint32) error) error {
 	if d == nil || fn == nil {
 		return nil
 	}
-	if d.groupedAddOverflow != nil {
-		for k, recordLen := range d.groupedAddOverflow {
-			if err := fn(k.fileID, k.offset, recordLen); err != nil {
-				return err
-			}
+	return d.forEachGroupedFrameDelta(func(fileID uint32, offset uint64, val valueLogGroupedFrameDeltaVal) error {
+		if !val.hasAdd || val.unknownLen || val.recordLen == 0 {
+			return nil
 		}
-		return nil
-	}
-	for i := 0; i < d.groupedAddInlineN; i++ {
-		e := d.groupedAddInline[i]
-		if err := fn(e.fileID, e.offset, e.recordLen); err != nil {
-			return err
-		}
-	}
-	return nil
+		return fn(fileID, offset, val.recordLen)
+	})
 }
 
 func (d *valueLogRefDelta) estimatedLedgerCatchupRefEntries() int {
@@ -395,7 +469,13 @@ func (d *valueLogRefDelta) estimatedLedgerCatchupRefEntries() int {
 	}
 	n := 0
 	_ = d.forEachChange(func(fileID uint32, change int64) error {
-		if isOrdinaryValueLogFileID(fileID) && change != 0 {
+		if fileID != 0 && change != 0 {
+			n++
+		}
+		return nil
+	})
+	_ = d.forEachPositive(func(fileID uint32, count int64) error {
+		if fileID != 0 && count > 0 {
 			n++
 		}
 		return nil
@@ -414,10 +494,10 @@ func (d *valueLogRefDelta) estimatedLedgerCatchupEntries() int {
 		} else {
 			n += d.byteInlineN
 		}
-		if d.groupedAddOverflow != nil {
-			n += len(d.groupedAddOverflow)
+		if d.groupedFrameOverflow != nil {
+			n += len(d.groupedFrameOverflow)
 		} else {
-			n += d.groupedAddInlineN
+			n += d.groupedFrameInlineN
 		}
 	}
 	return n
@@ -432,8 +512,14 @@ func (d *valueLogRefDelta) cloneForLedgerCatchup(includeBytes bool) *valueLogRef
 		bytesExact: keepBytes,
 	}
 	_ = d.forEachChange(func(fileID uint32, change int64) error {
-		if isOrdinaryValueLogFileID(fileID) && change != 0 {
+		if fileID != 0 && change != 0 {
 			out.addChange(fileID, change)
+		}
+		return nil
+	})
+	_ = d.forEachPositive(func(fileID uint32, count int64) error {
+		if fileID != 0 && count > 0 {
+			out.addPositive(fileID, count)
 		}
 		return nil
 	})
@@ -442,8 +528,8 @@ func (d *valueLogRefDelta) cloneForLedgerCatchup(includeBytes bool) *valueLogRef
 			out.addByteDelta(fileID, bd)
 			return nil
 		})
-		_ = d.forEachGroupedAddFrame(func(fileID uint32, offset uint64, recordLen uint32) error {
-			out.addGroupedAddFrame(fileID, offset, recordLen)
+		_ = d.forEachGroupedFrameDelta(func(fileID uint32, offset uint64, val valueLogGroupedFrameDeltaVal) error {
+			out.mergeGroupedFrameDelta(fileID, offset, val)
 			return nil
 		})
 	}
@@ -458,9 +544,9 @@ func (d *valueLogRefDelta) stripByteDetailsForLedgerCatchup() {
 	clear(d.byteInline[:d.byteInlineN])
 	d.byteInlineN = 0
 	d.byteChanges = nil
-	clear(d.groupedAddInline[:d.groupedAddInlineN])
-	d.groupedAddInlineN = 0
-	d.groupedAddOverflow = nil
+	clear(d.groupedFrameInline[:d.groupedFrameInlineN])
+	d.groupedFrameInlineN = 0
+	d.groupedFrameOverflow = nil
 }
 
 func mergeValueLogByteDelta(dst *valueLogByteDelta, src valueLogByteDelta) {
@@ -1502,6 +1588,62 @@ func (db *DB) buildValueLogRefDelta(p *pager.Pager, rootID uint64, baseSeq uint6
 	return delta, err
 }
 
+func (d *valueLogRefDelta) addRetiredPointerRefs(refs *zipper.PointerRefCounts, errPrefix string) error {
+	if d == nil || refs == nil {
+		return nil
+	}
+	var countErr error
+	refs.ForEachWithUngroupedBytes(func(fileID uint32, count, ungroupedCount, byteSum uint64, flags uint8) bool {
+		if !page.IsValueLogFileID(fileID) || count == 0 {
+			return true
+		}
+		if count > uint64(^uint64(0)>>1) {
+			countErr = fmt.Errorf("%s ref decrement overflow for file %d: %d", errPrefix, fileID, count)
+			return false
+		}
+		d.addChange(fileID, -int64(count))
+		if isOrdinaryValueLogFileID(fileID) {
+			hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
+			unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
+			var deltaBytes, deltaRecords int64
+			if !unknownLen && ungroupedCount > 0 {
+				if ungroupedCount > uint64(^uint64(0)>>1) || byteSum > uint64(^uint64(0)>>1) {
+					unknownLen = true
+				} else {
+					deltaRecords = -int64(ungroupedCount)
+					deltaBytes = -int64(byteSum)
+				}
+			}
+			d.addByteDelta(fileID, valueLogByteDelta{
+				bytes:            deltaBytes,
+				records:          deltaRecords,
+				hasGrouped:       hasGrouped,
+				hasGroupedRetire: hasGrouped,
+				unknownLen:       unknownLen,
+			})
+		}
+		return true
+	})
+	if countErr != nil {
+		return countErr
+	}
+	groupedFramesExact := refs.ForEachGroupedFrame(func(fileID uint32, offset uint64, count uint64) bool {
+		if !page.IsValueLogFileID(fileID) || !isOrdinaryValueLogFileID(fileID) {
+			return true
+		}
+		if count > uint64(^uint64(0)>>1) {
+			d.addByteDelta(fileID, valueLogByteDelta{hasGrouped: true, hasGroupedRetire: true, unknownLen: true})
+			return true
+		}
+		d.addGroupedFrameDelta(fileID, offset, 0, -int64(count))
+		return true
+	})
+	if !groupedFramesExact {
+		d.bytesExact = false
+	}
+	return nil
+}
+
 func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, baseSeq uint64, entries []batchpkg.Entry, ranges []batchpkg.DeleteRange, oldPointerRefs *zipper.PointerRefCounts, oldEntriesRemoved uint64, oldPointerRefsCollected bool, force bool) (*valueLogRefDelta, error) {
 	if !force && !db.shouldCollectValueLogRefDelta(baseSeq) {
 		return nil, nil
@@ -1525,40 +1667,9 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 	}
 	if oldPointerRefsCollected {
 		delta.requiresCandidateProjection = db.indexOuterLeavesInValueLog && oldEntriesRemoved > 0
-		var countErr error
-		oldPointerRefs.ForEachWithBytes(func(fileID uint32, count, byteSum uint64, flags uint8) bool {
-			if !page.IsValueLogFileID(fileID) {
-				return true
-			}
-			if count > uint64(^uint64(0)>>1) {
-				countErr = fmt.Errorf("treedb: value-log ref decrement overflow for file %d: %d", fileID, count)
-				return false
-			}
-			delta.addChange(fileID, -int64(count))
-			if isOrdinaryValueLogFileID(fileID) {
-				hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
-				unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
-				var deltaBytes int64
-				if !hasGrouped && !unknownLen {
-					if byteSum > uint64(^uint64(0)>>1) {
-						unknownLen = true
-					} else {
-						deltaBytes = -int64(byteSum)
-					}
-				}
-				delta.addByteDelta(fileID, valueLogByteDelta{
-					bytes:            deltaBytes,
-					records:          -int64(count),
-					hasGrouped:       hasGrouped,
-					hasGroupedRetire: hasGrouped,
-					unknownLen:       unknownLen,
-				})
-			}
-			return true
-		})
-		if countErr != nil {
+		if err := delta.addRetiredPointerRefs(oldPointerRefs, "treedb: value-log"); err != nil {
 			releaseValueLogRefDelta(delta)
-			return nil, countErr
+			return nil, err
 		}
 		for i := range entries {
 			if entries[i].Type == batchpkg.OpPut && entries[i].IsPtr && page.IsValueLogFileID(entries[i].ValuePtr.FileID) {

@@ -2019,3 +2019,543 @@ func BenchmarkCompactStoragePlan_100KOuterLeaves_LedgerVsScan(b *testing.B) {
 		}
 	})
 }
+
+func TestValueLogSegmentLedger_GroupedFrameTrackingPreservesLiveBytesAcrossRetires(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog: true,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+
+	idx := db.idx.Load()
+	inc, err := captureValueLogRefIncarnation(idx)
+	if err != nil {
+		t.Fatalf("incarnation: %v", err)
+	}
+	fid1, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	fid2, err := valuelog.EncodeFileID(0, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	l := db.valueLogSegmentLedger()
+	seedBasis := valueLogSegmentLedgerBasis{
+		commitSeq:        10,
+		userRootPageID:   100,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	// Seed 2 grouped frames in fid1:
+	//  - offset 100 (recordLen=400, 2 live sibling refs)
+	//  - offset 600 (recordLen=300, 1 live ref)
+	// Total liveBytes = (400+4) + (300+4) = 708, liveRecords = 2, liveRefs = 3.
+	if ok := l.seedAndCatchUpWithDetails(
+		seedBasis,
+		valueLogSegmentLedgerSeed{
+			totals: map[uint32]valueLogSegmentTotals{
+				fid1: {liveRefs: 3, liveBytes: 708, liveRecords: 2, maxGroupedOffset: 600, hasGrouped: true},
+			},
+			liveBytesValid: true,
+			groupedFrames: map[uint32]map[uint64]valueLogGroupedFrameLive{
+				fid1: {
+					100: {liveRefs: 2, recordLen: 400},
+					600: {liveRefs: 1, recordLen: 300},
+				},
+			},
+			groupedFramesValid:     true,
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil,
+		idx,
+		10, 100, 20,
+	); !ok {
+		t.Fatal("seedAndCatchUpWithDetails failed")
+	}
+
+	// Commit 11: retire 1 of 2 sibling refs in frame offset=100.
+	// Physical frame is still live (1 ref remaining), so liveBytes & liveRecords
+	// must stay 708 & 2 and liveBytesValid must stay true.
+	d11 := newValueLogRefDelta()
+	d11.addPtr(page.ValuePtr{FileID: fid1, Offset: 100, Length: page.ValuePtrMarkGrouped(400, 0)}, -1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 100, 20, 101, 20, 11, d11)
+	releaseValueLogRefDelta(d11)
+
+	basis11 := valueLogSegmentLedgerBasis{commitSeq: 11, userRootPageID: 101, systemRootPageID: 20, incarnation: inc}
+	_, lb11, lc11, ok11 := l.lookupPlanTotals(db, basis11, nil)
+	if !ok11 {
+		t.Fatal("expected lookupPlanTotals hit after partial grouped frame retirement")
+	}
+	if lb11[fid1] != 708 || lc11[fid1] != 700 {
+		t.Fatalf("after partial grouped retire: liveBytes=%d copy=%d, want 708/700", lb11[fid1], lc11[fid1])
+	}
+
+	// Commit 12: retire the last sibling ref in frame offset=100 AND add a new
+	// grouped frame in fid2 (offset=40, recordLen=250, 2 sibling refs).
+	// Frame offset=100 dies -> fid1 drops to 304 bytes / 1 record; fid2 gets 254 bytes / 1 record.
+	d12 := newValueLogRefDelta()
+	d12.addPtr(page.ValuePtr{FileID: fid1, Offset: 100, Length: page.ValuePtrMarkGrouped(400, 1)}, -1)
+	d12.addPtr(page.ValuePtr{FileID: fid2, Offset: 40, Length: page.ValuePtrMarkGrouped(250, 0)}, 1)
+	d12.addPtr(page.ValuePtr{FileID: fid2, Offset: 40, Length: page.ValuePtrMarkGrouped(250, 1)}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 101, 20, 102, 20, 12, d12)
+	releaseValueLogRefDelta(d12)
+
+	basis12 := valueLogSegmentLedgerBasis{commitSeq: 12, userRootPageID: 102, systemRootPageID: 20, incarnation: inc}
+	_, lb12, lc12, ok12 := l.lookupPlanTotals(db, basis12, nil)
+	if !ok12 {
+		t.Fatal("expected lookupPlanTotals hit after full grouped frame retirement + new grouped add")
+	}
+	if lb12[fid1] != 304 || lc12[fid1] != 300 {
+		t.Fatalf("fid1 after frame death: liveBytes=%d copy=%d, want 304/300", lb12[fid1], lc12[fid1])
+	}
+	if lb12[fid2] != 254 || lc12[fid2] != 250 {
+		t.Fatalf("fid2 after grouped add: liveBytes=%d copy=%d, want 254/250", lb12[fid2], lc12[fid2])
+	}
+
+	// Commit 13: retire a non-existent frame offset on fid2 (which still has
+	// liveRefs == 2 > 1) -> must fail closed on liveBytesValid while keeping
+	// liveRefs exact for ValueLogGC.
+	d13 := newValueLogRefDelta()
+	d13.addPtr(page.ValuePtr{FileID: fid2, Offset: 999, Length: page.ValuePtrMarkGrouped(100, 0)}, -1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 102, 20, 103, 20, 13, d13)
+	releaseValueLogRefDelta(d13)
+
+	basis13 := valueLogSegmentLedgerBasis{commitSeq: 13, userRootPageID: 103, systemRootPageID: 20, incarnation: inc}
+	if _, _, _, ok13 := l.lookupPlanTotals(db, basis13, nil); ok13 {
+		t.Fatal("expected fail-closed liveBytesValid=false on unknown grouped frame retirement")
+	}
+	if refs13, okRef := l.lookupReferencedSet(db, basis13); !okRef || len(refs13) != 2 {
+		t.Fatalf("expected liveRefs exact (fid1 & fid2 live) after fail-closed grouped retire: ok=%v refs=%v", okRef, refs13)
+	}
+}
+
+func TestValueLogSegmentLedger_NonOrdinaryRefsTrackingAndPersistFlag(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog: true,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+
+	idx := db.idx.Load()
+	inc, err := captureValueLogRefIncarnation(idx)
+	if err != nil {
+		t.Fatalf("incarnation: %v", err)
+	}
+	ordID, err := valuelog.EncodeFileID(0, 5)
+	if err != nil {
+		t.Fatalf("EncodeFileID ord: %v", err)
+	}
+	leafLaneID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 7)
+	if err != nil {
+		t.Fatalf("EncodeFileID leaf: %v", err)
+	}
+	l := db.valueLogSegmentLedger()
+	basis1 := valueLogSegmentLedgerBasis{commitSeq: 1, userRootPageID: 10, systemRootPageID: 20, incarnation: inc}
+	if !l.seedAndCatchUpWithDetails(
+		basis1,
+		valueLogSegmentLedgerSeed{
+			totals:                 map[uint32]valueLogSegmentTotals{ordID: {liveRefs: 1, liveBytes: 104, liveRecords: 1}},
+			liveBytesValid:         true,
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil,
+		idx, 1, 10, 20,
+	) {
+		t.Fatal("seedAndCatchUpWithDetails failed")
+	}
+	all1, ok1 := l.lookupAllValuePtrReferencedSet(db, basis1)
+	if !ok1 || len(all1) != 1 {
+		t.Fatalf("lookupAllValuePtrReferencedSet=(%v, %v), want only ordID", all1, ok1)
+	}
+	if _, hasOrd := all1[ordID]; !hasOrd {
+		t.Fatalf("expected ordID %d in all1=%v", ordID, all1)
+	}
+
+	// Persist with zero non-ordinary refs -> reload must preserve nonOrdinaryRefsTracked=true.
+	blob, okEnc := encodeValueLogSegmentLedgerWithFlags(basis1, 1, true, true, map[uint32]valueLogSegmentTotals{ordID: {liveRefs: 1, liveBytes: 104, liveRecords: 1}}, nil)
+	if !okEnc {
+		t.Fatal("encodeValueLogSegmentLedgerWithFlags failed")
+	}
+	_, _, decLive, decNonOrdZero, _, _, decErr := decodeValueLogSegmentLedgerWithFlags(blob)
+	if decErr != nil || !decLive || !decNonOrdZero {
+		t.Fatalf("decode flags: err=%v live=%v nonOrdZero=%v", decErr, decLive, decNonOrdZero)
+	}
+
+	// Commit 2: add a reserved-lane ValuePtr -> lookupAllValuePtrReferencedSet must include it.
+	d2 := newValueLogRefDelta()
+	d2.addPtr(page.ValuePtr{FileID: leafLaneID, Offset: 4, Length: 64}, 1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 10, 20, 11, 20, 2, d2)
+	releaseValueLogRefDelta(d2)
+	basis2 := valueLogSegmentLedgerBasis{commitSeq: 2, userRootPageID: 11, systemRootPageID: 20, incarnation: inc}
+	all2, ok2 := l.lookupAllValuePtrReferencedSet(db, basis2)
+	if !ok2 {
+		t.Fatal("expected lookupAllValuePtrReferencedSet hit at commit 2")
+	}
+	if _, hasLeaf := all2[leafLaneID]; !hasLeaf {
+		t.Fatalf("expected non-ordinary leafLaneID %d in all2=%v", leafLaneID, all2)
+	}
+
+	// Commit 3: retire the reserved-lane ValuePtr -> removed cleanly.
+	d3 := newValueLogRefDelta()
+	d3.addPtr(page.ValuePtr{FileID: leafLaneID, Offset: 4, Length: 64}, -1)
+	db.advanceValueLogSegmentLedgerLocked(idx, 11, 20, 12, 20, 3, d3)
+	releaseValueLogRefDelta(d3)
+	basis3 := valueLogSegmentLedgerBasis{commitSeq: 3, userRootPageID: 12, systemRootPageID: 20, incarnation: inc}
+	all3, ok3 := l.lookupAllValuePtrReferencedSet(db, basis3)
+	if !ok3 {
+		t.Fatal("expected lookupAllValuePtrReferencedSet hit at commit 3")
+	}
+	if _, hasLeaf := all3[leafLaneID]; hasLeaf {
+		t.Fatalf("expected non-ordinary leafLaneID %d removed from all3=%v", leafLaneID, all3)
+	}
+}
+
+func appendGroupedPointersInNewSegment(t testing.TB, dir string, lane, seq uint32, ridBase uint64, n int, valueAt func(i int) []byte) []page.ValuePtr {
+	t.Helper()
+	walDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatalf("mkdir wal: %v", err)
+	}
+	fileID, err := valuelog.EncodeFileID(lane, seq)
+	if err != nil {
+		t.Fatalf("encode file id lane=%d seq=%d: %v", lane, seq, err)
+	}
+	path := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+	w, err := valuelog.NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	ptrs := make([]page.ValuePtr, 0, n)
+	const groupK = 2
+	for i := 0; i < n; i += groupK {
+		end := i + groupK
+		if end > n {
+			end = n
+		}
+		recs := make([]valuelog.Record, 0, end-i)
+		for j := i; j < end; j++ {
+			recs = append(recs, valuelog.Record{
+				RID:   ridBase + uint64(j),
+				Value: valueAt(j),
+			})
+		}
+		framePtrs, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame i=%d: %v", i, err)
+		}
+		ptrs = append(ptrs, framePtrs...)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	registerTestValueLogProducer(t, dir, path, fileID)
+	return ptrs
+}
+
+func TestCompactStorageAudit_LedgerFastPathOnDriftedStalePolicyAndGroupedRetire(t *testing.T) {
+	db, leafLog, dir := openLeafGenerationPackTestDB(t)
+	_ = dir
+
+	// Write grouped values into value_vlog segments so maintenanceReachabilityScan
+	// seeds groupedFramesValid=true on the first CompactStoragePlan.
+	seg1Ptrs := appendGroupedPointersInNewSegment(t, dir, 0, 1, 710_000, 6, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('a' + i)}, 256)
+	})
+	seg2Ptrs := appendGroupedPointersInNewSegment(t, dir, 0, 2, 710_100, 4, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('A' + i)}, 256)
+	})
+	appendGroupedPointersInNewSegment(t, dir, 0, 3, 710_200, 2, func(i int) []byte {
+		return bytes.Repeat([]byte("z"), 256)
+	})
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	b := db.NewBatch().(*Batch)
+	for i, ptr := range seg1Ptrs {
+		if err := b.SetPointer([]byte(fmt.Sprintf("g1-%02d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer g1-%d: %v", i, err)
+		}
+	}
+	for i, ptr := range seg2Ptrs {
+		if err := b.SetPointer([]byte(fmt.Sprintf("g2-%02d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer g2-%d: %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush: %v", err)
+	}
+
+	ctx := context.Background()
+	// First CompactStoragePlan seeds both ledgers including groupedFramesValid=true.
+	if _, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true}); err != nil {
+		t.Fatalf("seed CompactStoragePlan: %v", err)
+	}
+	l := db.existingValueLogSegmentLedger()
+	if l == nil {
+		t.Fatal("expected valueLogSegmentLedger")
+	}
+	l.mu.RLock()
+	gfValid := l.groupedFramesValid
+	noTracked := l.nonOrdinaryRefsTracked
+	l.mu.RUnlock()
+	if !gfValid || !noTracked {
+		t.Fatalf("expected seeded groupedFramesValid=%v nonOrdinaryRefsTracked=%v both true", gfValid, noTracked)
+	}
+
+	// Delete half the keys in seg1 (retiring grouped pointers while liveRefs > 0).
+	del := db.NewBatch().(*Batch)
+	for i := 0; i < len(seg1Ptrs)/2; i++ {
+		if err := del.Delete([]byte(fmt.Sprintf("g1-%02d", i))); err != nil {
+			t.Fatalf("Delete g1-%d: %v", i, err)
+		}
+	}
+	if err := del.WriteSync(); err != nil {
+		t.Fatalf("WriteSync delete: %v", err)
+	}
+	closeNoErr(t, del)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush after delete: %v", err)
+	}
+
+	// Next CompactStoragePlan must hit ledger fast path (0 full reachability scans!).
+	var scans atomic.Int64
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		scans.Add(1)
+	})
+	defer restore()
+
+	warmStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("warm CompactStoragePlan after grouped retire: %v", err)
+	}
+	if got := scans.Load(); got != 0 {
+		ll := db.existingLeafGenerationLedger()
+		var llValid bool
+		var llBasis leafGenerationLedgerBasis
+		if ll != nil {
+			ll.mu.RLock()
+			llValid = ll.valid
+			llBasis = ll.basis
+			ll.mu.RUnlock()
+		}
+		l.mu.RLock()
+		vlValid, vlLive, vlGF, vlBasis := l.valid, l.liveBytesValid, l.groupedFramesValid, l.basis
+		l.mu.RUnlock()
+		st := db.state.Load()
+		t.Fatalf("expected 0 reachability scans after grouped retirement, got %d (leafLedger valid=%v basis=%+v; vlogLedger valid=%v live=%v gf=%v basis=%+v; state commit=%d leafVer=%d)",
+			got, llValid, llBasis, vlValid, vlLive, vlGF, vlBasis, st.CommitSeq, st.LeafGenerationStateVersion)
+	}
+
+	// Verify drifted protectedBasis uses ledger fast path ONLY when allowStale=true.
+	in, err := db.acquireCompactStorageAuditInput(CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("acquireCompactStorageAuditInput: %v", err)
+	}
+	defer in.close()
+	in.protectedBasisDrifted = true
+	if _, ok := db.lookupCompactStorageAuditFromLedgers(in, false); ok {
+		t.Fatal("expected lookupCompactStorageAuditFromLedgers(allowStale=false) to reject drifted basis")
+	}
+	if _, ok := db.lookupCompactStorageAuditFromLedgers(in, true); !ok {
+		t.Fatal("expected lookupCompactStorageAuditFromLedgers(allowStale=true) to hit ledgers on drifted basis with no extra protected roots")
+	}
+
+	// Verify warm stats match a cold full scan.
+	l.invalidate()
+	scans.Store(0)
+	coldStats, err := db.CompactStoragePlan(ctx, CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("cold CompactStoragePlan: %v", err)
+	}
+	if scans.Load() == 0 {
+		t.Fatal("expected cold CompactStoragePlan to run a reachability scan")
+	}
+	if warmStats.ValueLogRewritePlan.BytesLive != coldStats.ValueLogRewritePlan.BytesLive ||
+		warmStats.ValueLogRewritePlan.BytesStale != coldStats.ValueLogRewritePlan.BytesStale {
+		t.Fatalf("warm vs cold rewrite plan mismatch: warm=%+v cold=%+v", warmStats.ValueLogRewritePlan, coldStats.ValueLogRewritePlan)
+	}
+}
+
+func TestValueLogSegmentLedger_GroupedFrameMapShrinkAndLockCaptureCap(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	l := newValueLogSegmentLedger()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	l.seedAndCatchUpWithDetails(
+		basis,
+		valueLogSegmentLedgerSeed{
+			totals:                 map[uint32]valueLogSegmentTotals{},
+			liveBytesValid:         true,
+			groupedFrames:          map[uint32]map[uint64]valueLogGroupedFrameLive{},
+			groupedFramesValid:     true,
+			nonOrdinaryRefsTracked: true,
+		},
+		0, nil,
+		&indexGen{id: inc.indexID}, 1, 10, 20,
+	)
+
+	// 1) Churn across 12 segments: each grows to 200 grouped frames, then
+	// retires 199 leaving 1 survivor. Each sparse map must shrink so aggregate
+	// retained capacity tracks the survivors (~12), not 12*200=2400.
+	const (
+		numSegs       = 12
+		framesPerSeg  = 200
+		frameRecLen   = uint32(128)
+		frameByteSize = int64(frameRecLen) + 4
+	)
+	commitSeq := uint64(1)
+	rootID := uint64(10)
+	for s := uint32(1); s <= numSegs; s++ {
+		fid, err := valuelog.EncodeFileID(0, s)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", s, err)
+		}
+		addDelta := newValueLogRefDelta()
+		for i := 0; i < framesPerSeg; i++ {
+			ptr := page.ValuePtr{
+				FileID: fid,
+				Offset: uint64(16 + i*256),
+				Length: page.ValuePtrMarkGrouped(frameRecLen, 0),
+			}
+			addDelta.addPtr(ptr, 1)
+		}
+		commitSeq++
+		l.mu.Lock()
+		l.applyDeltaLocked(inc.indexID, rootID, 20, rootID+1, 20, commitSeq, addDelta)
+		l.mu.Unlock()
+		rootID++
+		releaseValueLogRefDelta(addDelta)
+
+		retDelta := newValueLogRefDelta()
+		for i := 1; i < framesPerSeg; i++ {
+			ptr := page.ValuePtr{
+				FileID: fid,
+				Offset: uint64(16 + i*256),
+				Length: page.ValuePtrMarkGrouped(frameRecLen, 0),
+			}
+			retDelta.addPtr(ptr, -1)
+		}
+		commitSeq++
+		l.mu.Lock()
+		l.applyDeltaLocked(inc.indexID, rootID, 20, rootID+1, 20, commitSeq, retDelta)
+		l.mu.Unlock()
+		rootID++
+		releaseValueLogRefDelta(retDelta)
+	}
+
+	l.mu.RLock()
+	if !l.valid || !l.liveBytesValid || !l.groupedFramesValid {
+		l.mu.RUnlock()
+		t.Fatalf("expected valid grouped ledger after churn: valid=%v live=%v gf=%v", l.valid, l.liveBytesValid, l.groupedFramesValid)
+	}
+	if l.groupedFramesTotal != numSegs || l.groupedFramesRetainedCap != numSegs {
+		l.mu.RUnlock()
+		t.Fatalf("expected shrunk groupedFramesTotal=%d retainedCap=%d, got total=%d retainedCap=%d",
+			numSegs, numSegs, l.groupedFramesTotal, l.groupedFramesRetainedCap)
+	}
+	for s := uint32(1); s <= numSegs; s++ {
+		fid, _ := valuelog.EncodeFileID(0, s)
+		if got := l.totals[fid].liveBytes; got != frameByteSize {
+			l.mu.RUnlock()
+			t.Fatalf("seg %d liveBytes=%d want %d", s, got, frameByteSize)
+		}
+		if peak := l.groupedFramesPeak[fid]; peak != 1 {
+			l.mu.RUnlock()
+			t.Fatalf("seg %d peak=%d want 1 after shrink", s, peak)
+		}
+	}
+	l.mu.RUnlock()
+
+	// 2) Verify resolveMultiChunkLiveBytes caches resolved grouped segments in
+	// chunkCache and defers segments exceeding MaxGroupedLockCapture to remaining.
+	bigFID, err := valuelog.EncodeFileID(0, 99)
+	if err != nil {
+		t.Fatalf("EncodeFileID(99): %v", err)
+	}
+	bigFrames := make(map[uint64]valueLogGroupedFrameLive, valueLogSegmentLedgerMaxGroupedLockCapture+5)
+	for i := 0; i < valueLogSegmentLedgerMaxGroupedLockCapture+5; i++ {
+		bigFrames[uint64(16+i*64)] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+	}
+	smallFID, _ := valuelog.EncodeFileID(0, 1)
+	tmpPath := filepath.Join(t.TempDir(), "value-l0-test.log")
+	fObj, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := fObj.Truncate(1 << 20); err != nil {
+		_ = fObj.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	t.Cleanup(func() { _ = fObj.Close() })
+	smallFile := &valuelog.File{ID: smallFID, Path: tmpPath, File: fObj}
+	bigFile := &valuelog.File{ID: bigFID, Path: tmpPath, File: fObj}
+
+	l.mu.Lock()
+	l.totals[bigFID] = valueLogSegmentTotals{
+		liveRefs:       uint64(len(bigFrames)),
+		liveBytes:      int64(len(bigFrames)) * 36,
+		liveRecords:    int64(len(bigFrames)),
+		segmentVersion: l.bumpSegmentVersionLocked(),
+		hasGrouped:     true,
+	}
+	l.groupedFrames[bigFID] = bigFrames
+	l.groupedFramesPeak[bigFID] = len(bigFrames)
+	l.groupedFramesTotal += len(bigFrames)
+	l.groupedFramesRetainedCap += len(bigFrames)
+	epoch := l.seedEpoch
+	vers := map[uint32]uint64{
+		smallFID: l.totals[smallFID].segmentVersion,
+		bigFID:   l.totals[bigFID].segmentVersion,
+	}
+	l.mu.Unlock()
+
+	out := make(map[valueLogChunkKey]int64)
+	rem, ok := l.resolveMultiChunkLiveBytes(
+		epoch,
+		vers,
+		map[uint32]struct{}{smallFID: {}, bigFID: {}},
+		map[uint32]*valuelog.File{smallFID: smallFile, bigFID: bigFile},
+		4096,
+		out,
+	)
+	if !ok {
+		t.Fatal("expected resolveMultiChunkLiveBytes ok=true")
+	}
+	if _, smallRem := rem[smallFID]; smallRem {
+		t.Fatalf("expected smallFID resolved without remaining, rem=%v", rem)
+	}
+	if _, bigRem := rem[bigFID]; !bigRem {
+		t.Fatalf("expected oversized bigFID (> %d frames) deferred to remaining, rem=%v", valueLogSegmentLedgerMaxGroupedLockCapture, rem)
+	}
+	if got := out[valueLogChunkKey{fileID: smallFID, chunkOffset: 0}]; got != frameByteSize {
+		t.Fatalf("smallFID chunk 0 live=%d want %d", got, frameByteSize)
+	}
+	l.mu.RLock()
+	_, smallCached := l.chunkCache[smallFID]
+	l.mu.RUnlock()
+	if !smallCached {
+		t.Fatal("expected resolved smallFID grouped summary cached in chunkCache for subsequent O(1) hits")
+	}
+}

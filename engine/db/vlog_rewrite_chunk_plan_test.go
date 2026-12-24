@@ -842,3 +842,380 @@ func BenchmarkValueLogRewriteChunkPlan_InlineHeavy(b *testing.B) {
 		}
 	}
 }
+
+func TestValueLogRewriteChunkPlan_MultiChunkGroupedAndCachedZeroWalk(t *testing.T) {
+	db, leafLog, dir := openLeafGenerationPackTestDB(t)
+
+	// seg1: multi-chunk (> 4 KiB) ungrouped records; half stay live.
+	ptrs1 := appendPointersInNewSegment(t, dir, 0, 1, 273_000, 16, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('a' + (i % 26))}, 1024)
+	})
+	// seg2: multi-chunk (> 4 KiB) grouped frames; half stay live.
+	ptrs2 := appendGroupedPointersInNewSegment(t, dir, 0, 2, 273_100, 16, func(i int) []byte {
+		return bytes.Repeat([]byte{byte('A' + (i % 26))}, 1024)
+	})
+	// seg3: active (highest seq) segment.
+	ptrs3 := appendPointersInNewSegment(t, dir, 0, 3, 273_200, 4, func(i int) []byte {
+		return bytes.Repeat([]byte("z"), 512)
+	})
+
+	b := db.NewBatch().(*Batch)
+	for i := 0; i < len(ptrs1); i += 2 {
+		if err := b.SetPointer([]byte(fmt.Sprintf("u-%04d", i)), ptrs1[i]); err != nil {
+			t.Fatalf("set u-%d: %v", i, err)
+		}
+	}
+	for i := 0; i < len(ptrs2); i += 4 {
+		if err := b.SetPointer([]byte(fmt.Sprintf("g-%04d", i)), ptrs2[i]); err != nil {
+			t.Fatalf("set g-%d: %v", i, err)
+		}
+		if i+1 < len(ptrs2) {
+			if err := b.SetPointer([]byte(fmt.Sprintf("g-%04d", i+1)), ptrs2[i+1]); err != nil {
+				t.Fatalf("set g-%d: %v", i+1, err)
+			}
+		}
+	}
+	if err := b.SetPointer([]byte("a-0000"), ptrs3[0]); err != nil {
+		t.Fatalf("set a-0: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	ctx := context.Background()
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.10,
+		MinSegmentStaleBytes: 64,
+	}
+	const chunkBytes = int64(4 << 10)
+
+	// Cold baseline.
+	if l := db.existingValueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+	coldPlan, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cold ValueLogRewriteChunkPlan: %v", err)
+	}
+
+	// Seed ledger (including groupedFramesValid=true) via CompactStoragePlan.
+	if _, err := db.CompactStoragePlan(ctx, CompactStorageOptions{}); err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+
+	var directCalls atomic.Int64
+	hook := func(*DB) { directCalls.Add(1) }
+	prev := testCollectValueLogLiveBytesByChunkDirectHook.Swap(&hook)
+	t.Cleanup(func() { testCollectValueLogLiveBytesByChunkDirectHook.Store(prev) })
+
+	// 1st warm call (Path 1: groupedFramesValid=true): BOTH seg1 and seg2 are
+	// grouped segments (k=1 and k=2) and resolve directly in RAM with 0 direct
+	// outer-leaf walks!
+	directCalls.Store(0)
+	warmPlan1, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warm1 ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("warm1 (groupedFrames path) direct calls=%d want 0", got)
+	}
+	if !reflect.DeepEqual(warmPlan1.SourceChunks, coldPlan.SourceChunks) ||
+		warmPlan1.BytesLive != coldPlan.BytesLive ||
+		warmPlan1.BytesStale != coldPlan.BytesStale {
+		t.Fatalf("warm1 mismatch: got=%+v want=%+v", warmPlan1, coldPlan)
+	}
+
+	// Delete a grouped key in seg2 -> Path 1 STILL resolves with 0 walks!
+	bDelGrouped := db.NewBatch().(*Batch)
+	if err := bDelGrouped.Delete([]byte("g-0000")); err != nil {
+		t.Fatalf("delete g-0000: %v", err)
+	}
+	if err := bDelGrouped.WriteSync(); err != nil {
+		t.Fatalf("WriteSync delete g-0000: %v", err)
+	}
+	closeNoErr(t, bDelGrouped)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush delete g-0000: %v", err)
+	}
+
+	directCalls.Store(0)
+	warmPlanAfterGroupedDel, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warmAfterGroupedDel ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("warmAfterGroupedDel direct calls=%d want 0", got)
+	}
+
+	// Now simulate post-reopen / ungrouped state (liveBytesValid=true,
+	// groupedFramesValid=false) to exercise Path 2 (per-file chunkCache).
+	l := db.existingValueLogSegmentLedger()
+	l.mu.Lock()
+	l.clearGroupedFramesLocked()
+	l.clearChunkCacheLocked()
+	l.mu.Unlock()
+
+	// 1st Path 2 call scans multi-chunk targets once and populates chunkCache.
+	directCalls.Store(0)
+	cachedPlan1, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cachedPlan1 ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("cachedPlan1 direct calls=%d want 1", got)
+	}
+	if !reflect.DeepEqual(cachedPlan1.SourceChunks, warmPlanAfterGroupedDel.SourceChunks) {
+		t.Fatalf("cachedPlan1 SourceChunks=%+v != groupedFrames=%+v", cachedPlan1.SourceChunks, warmPlanAfterGroupedDel.SourceChunks)
+	}
+
+	// Commit a write to active segment (seg3) — sealed seg1 & seg2 untouched!
+	bActive := db.NewBatch().(*Batch)
+	if err := bActive.SetPointer([]byte("a-0001"), ptrs3[1]); err != nil {
+		t.Fatalf("set a-1: %v", err)
+	}
+	if err := bActive.WriteSync(); err != nil {
+		t.Fatalf("WriteSync active: %v", err)
+	}
+	closeNoErr(t, bActive)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush active: %v", err)
+	}
+
+	// 2nd Path 2 call hits chunkCache for BOTH sealed segments despite active
+	// seg3 advancing -> 0 direct outer-leaf walks!
+	directCalls.Store(0)
+	cachedPlan2, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cachedPlan2 ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("cachedPlan2 direct calls=%d want 0 (chunkCache hit across active commit)", got)
+	}
+	if !reflect.DeepEqual(cachedPlan2.SourceChunks, cachedPlan1.SourceChunks) {
+		t.Fatalf("cachedPlan2 SourceChunks=%+v want=%+v", cachedPlan2.SourceChunks, cachedPlan1.SourceChunks)
+	}
+
+	// Mutate sealed seg1 (with groupedFramesValid=false, retiring grouped ptr
+	// also invalidates liveBytesValid; re-seed liveBytesValid without groupedFrames
+	// to verify chunkCache invalidates when changeCount increments).
+	bDelSeg1 := db.NewBatch().(*Batch)
+	if err := bDelSeg1.Delete([]byte("u-0000")); err != nil {
+		t.Fatalf("delete u-0000: %v", err)
+	}
+	if err := bDelSeg1.WriteSync(); err != nil {
+		t.Fatalf("WriteSync delete u-0000: %v", err)
+	}
+	closeNoErr(t, bDelSeg1)
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush delete u-0000: %v", err)
+	}
+
+	directCalls.Store(0)
+	warmPlan4, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warm4 ValueLogRewriteChunkPlan: %v", err)
+	}
+	if got := directCalls.Load(); got != 1 {
+		t.Fatalf("warm4 direct calls=%d want 1 after seg1 mutation", got)
+	}
+
+	l.invalidate()
+	coldPlan4, err := db.ValueLogRewriteChunkPlan(ctx, opts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cold4 ValueLogRewriteChunkPlan: %v", err)
+	}
+	if !reflect.DeepEqual(warmPlan4.SourceChunks, coldPlan4.SourceChunks) ||
+		warmPlan4.BytesLive != coldPlan4.BytesLive ||
+		warmPlan4.BytesStale != coldPlan4.BytesStale {
+		t.Fatalf("warm4 mismatch vs cold4:\nwarm4=%+v\ncold4=%+v", warmPlan4, coldPlan4)
+	}
+}
+
+func TestValueLogSegmentLedger_ChunkCacheByteBudgetAndVersionSafety(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+
+	// 1) Byte-budget cap: tiny chunkWidth (1 byte) on a 1 MiB file must be
+	// skipped without allocating a huge slice, and multi-file retention must
+	// stay strictly <= valueLogSegmentLedgerMaxChunkCacheBytes.
+	l := newValueLogSegmentLedger()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 1, liveBytes: 128, liveRecords: 1},
+	}, true)
+	l.mu.RLock()
+	epoch := l.seedEpoch
+	ver1 := l.totals[fid1].segmentVersion
+	l.mu.RUnlock()
+
+	tmpPath := filepath.Join(t.TempDir(), "value-l0-000001.log")
+	fObj, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := fObj.Truncate(1 << 20); err != nil {
+		_ = fObj.Close()
+		t.Fatalf("Truncate 1MiB: %v", err)
+	}
+	t.Cleanup(func() { _ = fObj.Close() })
+	vf := &valuelog.File{ID: fid1, Path: tmpPath, File: fObj}
+
+	l.storeMultiChunkCacheEntries(
+		epoch,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: ver1},
+		map[uint32]*valuelog.File{fid1: vf},
+		1, // 1-byte chunks -> 1,048,576 chunks > entry cap -> must be skipped!
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 128},
+	)
+	l.mu.RLock()
+	if len(l.chunkCache) != 0 || l.chunkCacheBytes != 0 {
+		l.mu.RUnlock()
+		t.Fatalf("expected oversized 1-byte chunk entry skipped, got len=%d bytes=%d", len(l.chunkCache), l.chunkCacheBytes)
+	}
+	l.mu.RUnlock()
+
+	// Eviction keeps total retained chunkCacheBytes <= MaxChunkCacheBytes.
+	// Use 20 files * 32,000 chunks * 8 bytes = 5.12 MiB (> 4 MiB budget).
+	sparsePath := filepath.Join(t.TempDir(), "value-l0-sparse.log")
+	sparseFile, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatalf("Create sparse: %v", err)
+	}
+	if err := sparseFile.Truncate(32_000 * 4096); err != nil {
+		_ = sparseFile.Close()
+		t.Fatalf("Truncate sparse: %v", err)
+	}
+	t.Cleanup(func() { _ = sparseFile.Close() })
+	manyTotals := make(map[uint32]valueLogSegmentTotals, 20)
+	manyFiles := make(map[uint32]*valuelog.File, 20)
+	manyTargets := make(map[uint32]struct{}, 20)
+	for seq := uint32(1); seq <= 20; seq++ {
+		fid, err := valuelog.EncodeFileID(0, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", seq, err)
+		}
+		manyTotals[fid] = valueLogSegmentTotals{liveRefs: 1, liveBytes: 1024, liveRecords: 1}
+		f := &valuelog.File{ID: fid, Path: sparsePath, File: sparseFile}
+		manyFiles[fid] = f
+		manyTargets[fid] = struct{}{}
+	}
+	l.seed(basis, manyTotals, true)
+	l.mu.RLock()
+	epoch2 := l.seedEpoch
+	vers2 := make(map[uint32]uint64, len(manyTotals))
+	for fid, tot := range l.totals {
+		vers2[fid] = tot.segmentVersion
+	}
+	l.mu.RUnlock()
+	l.storeMultiChunkCacheEntries(epoch2, manyTargets, vers2, manyFiles, 4096, map[valueLogChunkKey]int64{})
+	l.mu.RLock()
+	gotBytes := l.chunkCacheBytes
+	gotEntries := len(l.chunkCache)
+	l.mu.RUnlock()
+	if gotBytes <= 0 || gotBytes > valueLogSegmentLedgerMaxChunkCacheBytes {
+		t.Fatalf("chunkCacheBytes=%d want (0, %d] (entries=%d)", gotBytes, valueLogSegmentLedgerMaxChunkCacheBytes, gotEntries)
+	}
+	if gotEntries >= 20 {
+		t.Fatalf("expected eviction under 4 MiB byte budget, got all %d entries", gotEntries)
+	}
+
+	// 2) Zero-net within-segment pointer replacement (old and new ungrouped
+	// pointers have identical size in different chunks of fid1) must evict the
+	// cached chunk summary and advance segmentVersion.
+	l2 := newValueLogSegmentLedger()
+	l2.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 256, liveRecords: 2},
+	}, true)
+	l2.mu.RLock()
+	epZero := l2.seedEpoch
+	verBeforeZero := l2.totals[fid1].segmentVersion
+	l2.mu.RUnlock()
+	l2.storeMultiChunkCacheEntries(
+		epZero,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: verBeforeZero},
+		map[uint32]*valuelog.File{fid1: vf},
+		4096,
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 256},
+	)
+	l2.mu.RLock()
+	if _, cached := l2.chunkCache[fid1]; !cached {
+		l2.mu.RUnlock()
+		t.Fatal("expected fid1 cached before zero-net replacement")
+	}
+	l2.mu.RUnlock()
+
+	zeroNet := newValueLogRefDelta()
+	zeroNet.addPtr(page.ValuePtr{FileID: fid1, Offset: 16, Length: 124}, -1)
+	zeroNet.addPtr(page.ValuePtr{FileID: fid1, Offset: 8192 + 16, Length: 124}, 1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 10, 20, 11, 20, 2, zeroNet)
+	_, stillCached := l2.chunkCache[fid1]
+	verAfterZero := l2.totals[fid1].segmentVersion
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(zeroNet)
+	if stillCached {
+		t.Fatal("expected zero-net pointer move within fid1 to evict chunkCache")
+	}
+	if verAfterZero <= verBeforeZero {
+		t.Fatalf("expected segmentVersion to advance on zero-net move: before=%d after=%d", verBeforeZero, verAfterZero)
+	}
+
+	// 3) Overlapping targeted scan across deleting last reference (liveRefs -> 0)
+	// and re-publishing another pointer to the same sealed file: segmentVersion
+	// must NOT repeat, so stale scan storeMultiChunkCacheEntries is rejected.
+	delLast := newValueLogRefDelta()
+	delLast.addPtr(page.ValuePtr{FileID: fid1, Offset: 16, Length: 124}, -1)
+	delLast.addPtr(page.ValuePtr{FileID: fid1, Offset: 8192 + 16, Length: 124}, -1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 11, 20, 12, 20, 3, delLast)
+	_, existsAtZero := l2.totals[fid1]
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(delLast)
+	if existsAtZero {
+		t.Fatal("expected fid1 deleted from totals at liveRefs==0")
+	}
+
+	repub := newValueLogRefDelta()
+	repub.addPtr(page.ValuePtr{FileID: fid1, Offset: 16384 + 16, Length: 124}, 1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 12, 20, 13, 20, 4, repub)
+	verAfterRepub := l2.totals[fid1].segmentVersion
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(repub)
+	if verAfterRepub <= verAfterZero {
+		t.Fatalf("expected non-repeating monotonic segmentVersion after delete+republish: prev=%d repub=%d", verAfterZero, verAfterRepub)
+	}
+
+	// Stale scan captured at verAfterZero (before delete+republish) finishes now.
+	l2.storeMultiChunkCacheEntries(
+		epZero,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: verAfterZero},
+		map[uint32]*valuelog.File{fid1: vf},
+		4096,
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 256},
+	)
+	l2.mu.RLock()
+	_, poisoned := l2.chunkCache[fid1]
+	l2.mu.RUnlock()
+	if poisoned {
+		t.Fatal("expected stale overlapping scan from before delete+republish to be rejected")
+	}
+}

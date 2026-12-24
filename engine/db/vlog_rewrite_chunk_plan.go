@@ -1345,7 +1345,7 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 		if !basisOK {
 			return valueLogChunkPlanLedgerResult{}, false, nil
 		}
-		_, ledgerLive, ledgerCopy, ok := ledger.lookupPlanTotals(db, basis, snap.state.ValueLogSet)
+		_, ledgerLive, ledgerCopy, ledgerSegmentVersions, ledgerSeedEpoch, ok := ledger.lookupChunkPlanTotals(db, basis, snap.state.ValueLogSet)
 		if !ok {
 			return valueLogChunkPlanLedgerResult{}, false, nil
 		}
@@ -1375,16 +1375,28 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 		candidates := eval.singleChunkCandidates
 
 		if len(eval.multiChunkTargets) > 0 {
-			roots, err := maintenanceRootsForSnapshotWithContext(ctx, snap)
-			if err != nil {
-				return valueLogChunkPlanLedgerResult{}, false, err
-			}
-			roots = dedupeMaintenanceRootsByRootID(roots)
 			targetLiveByChunk := make(map[valueLogChunkKey]int64)
-			if len(roots) > 0 {
-				var seenGroupedRecords map[groupedRecordKey]struct{}
-				if err := db.collectValueLogLiveBytesByChunkDirectForTargets(ctx, snap, roots, targetLiveByChunk, nil, &seenGroupedRecords, chunkBytes, eval.multiChunkTargets); err != nil {
+			scanTargets, resolvedOK := ledger.resolveMultiChunkLiveBytes(ledgerSeedEpoch, ledgerSegmentVersions, eval.multiChunkTargets, files, chunkBytes, targetLiveByChunk)
+			if !resolvedOK {
+				// Ledger re-seeded or invalidated concurrently; fall back to
+				// scanning all multi-chunk targets directly on snap.
+				targetLiveByChunk = make(map[valueLogChunkKey]int64)
+				scanTargets = eval.multiChunkTargets
+			}
+			if len(scanTargets) > 0 {
+				roots, err := maintenanceRootsForSnapshotWithContext(ctx, snap)
+				if err != nil {
 					return valueLogChunkPlanLedgerResult{}, false, err
+				}
+				roots = dedupeMaintenanceRootsByRootID(roots)
+				if len(roots) > 0 {
+					var seenGroupedRecords map[groupedRecordKey]struct{}
+					if err := db.collectValueLogLiveBytesByChunkDirectForTargets(ctx, snap, roots, targetLiveByChunk, nil, &seenGroupedRecords, chunkBytes, scanTargets); err != nil {
+						return valueLogChunkPlanLedgerResult{}, false, err
+					}
+					if resolvedOK {
+						ledger.storeMultiChunkCacheEntries(ledgerSeedEpoch, scanTargets, ledgerSegmentVersions, files, chunkBytes, targetLiveByChunk)
+					}
 				}
 			}
 			// Replace whole-file totals for scanned multi-chunk files with

@@ -4308,40 +4308,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: prepare outer-leaf dependency reuse: %w", err))
 		}
 		if collectionPublishCtx != nil && collectionPublishCtx.systemOldPointerRefsCollected {
-			var countErr error
-			collectionPublishCtx.systemOldPointerRefs.ForEachWithBytes(func(fileID uint32, count, byteSum uint64, flags uint8) bool {
-				if !page.IsValueLogFileID(fileID) || count == 0 {
-					return true
-				}
-				if count > uint64(^uint64(0)>>1) {
-					countErr = fmt.Errorf("vlog-rewrite: collection descriptor ref decrement overflow for file %d: %d", fileID, count)
-					return false
-				}
-				packDelta.addChange(fileID, -int64(count))
-				if isOrdinaryValueLogFileID(fileID) {
-					hasGrouped := flags&zipper.PointerRefFlagHasGrouped != 0
-					unknownLen := flags&zipper.PointerRefFlagUnknownLen != 0
-					var deltaBytes int64
-					if !hasGrouped && !unknownLen {
-						if byteSum > uint64(^uint64(0)>>1) {
-							unknownLen = true
-						} else {
-							deltaBytes = -int64(byteSum)
-						}
-					}
-					packDelta.addByteDelta(fileID, valueLogByteDelta{
-						bytes:            deltaBytes,
-						records:          -int64(count),
-						hasGrouped:       hasGrouped,
-						hasGroupedRetire: hasGrouped,
-						unknownLen:       unknownLen,
-					})
-				}
-				return true
-			})
-			if countErr != nil {
+			if err := packDelta.addRetiredPointerRefs(&collectionPublishCtx.systemOldPointerRefs, "vlog-rewrite: collection descriptor"); err != nil {
 				releaseValueLogRefDelta(packDelta)
-				return cleanupAndUnlock(countErr)
+				return cleanupAndUnlock(err)
 			}
 		}
 		lateAppended := make(map[uint32]struct{}, len(leafCtx.fencedLeafFileIDs))

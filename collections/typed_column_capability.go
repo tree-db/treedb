@@ -677,6 +677,9 @@ func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.
 		if block.Descriptor.Encoding != block.Granule.Encoding {
 			return fmt.Errorf("%w: field %q block %d descriptor/granule encoding mismatch %s/%s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, block.Granule.Encoding)
 		}
+		if block.Descriptor.Encoding == typedcolumn.EncodingRawFloat32Vector && block.Descriptor.Compression != typedcolumn.CompressionNone {
+			return fmt.Errorf("%w: field %q block %d raw_float32_vector cannot be compressed (got %s)", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Compression)
+		}
 		if err := validateTypedColumnProductionActualCompression(label, i, requestedCompression, block.Descriptor.Compression, explicitUncompressedRequest, block.Descriptor.StoredBytes, block.Descriptor.RawBytes, "descriptor"); err != nil {
 			return err
 		}

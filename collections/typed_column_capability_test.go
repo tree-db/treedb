@@ -251,6 +251,27 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); err != nil {
 			t.Fatalf("expected mixed raw+bytesplit float32_vector blocks accepted, got %v", err)
 		}
+		// Reverse order: bytesplit column with later raw/none block.
+		revBlocks := []typedcolumn.ColumnBlock{blocks[1], blocks[0]}
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, revBlocks); err != nil {
+			t.Fatalf("expected reverse bytesplit+raw float32_vector blocks accepted, got %v", err)
+		}
+		// Compressed raw_float32_vector must fail closed.
+		badRaw := []typedcolumn.ColumnBlock{{
+			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
+			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
+		}}
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, badRaw); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected compressed raw_float32_vector rejection, got %v", err)
+		}
+		// Non-vector cross-encoding mixing must still fail closed.
+		badScalar := []typedcolumn.ColumnBlock{{
+			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+		}}
+		if err := validateTypedColumnProductionBlocks("id", typedcolumn.EncodingRawInt64, typedcolumn.CompressionNone, false, badScalar); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected non-vector cross-encoding rejection, got %v", err)
+		}
 		// Descriptor/granule encoding mismatch must still fail closed.
 		blocks[1].Granule.Encoding = typedcolumn.EncodingRawFloat32Vector
 		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {

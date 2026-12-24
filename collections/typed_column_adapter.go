@@ -6778,6 +6778,21 @@ func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstruction(sele
 			return typedColumnPartDecodedValues{}, fmt.Errorf("collections: point reconstruction missing vector column %q", column.Definition.Name)
 		}
 		if err := validateTypedColumnPointFloat32(raw, p.Part.Descriptor.RowCount); err != nil {
+			// Mixed AutoCodec float32_vector parts (raw/none block 0 + later
+			// byte-split or compressed block) must fall back to full decoding.
+			hasMixed := false
+			for _, blk := range raw.Blocks {
+				if blk.Descriptor.Encoding == typedcolumn.EncodingByteSplitFloat32Vector ||
+					blk.Granule.Encoding == typedcolumn.EncodingByteSplitFloat32Vector ||
+					blk.Descriptor.Compression != typedcolumn.CompressionNone ||
+					blk.Granule.Compression != typedcolumn.CompressionNone {
+					hasMixed = true
+					break
+				}
+			}
+			if hasMixed {
+				continue
+			}
 			return typedColumnPartDecodedValues{}, err
 		}
 		if rawColumns == nil {
@@ -17122,7 +17137,11 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 
 		if col.Field.ValueType == ColumnStoreValueFloat32Vector &&
 			col.Definition.Encoding == typedcolumn.EncodingRawFloat32Vector &&
-			col.Definition.Compression == typedcolumn.CompressionNone {
+			col.Definition.Compression == typedcolumn.CompressionNone &&
+			blockDesc.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blockDesc.Compression == typedcolumn.CompressionNone &&
+			blockGranule.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blockGranule.Compression == typedcolumn.CompressionNone {
 			rowBytes, err := typedColumnAdapterDenseBytes(1, colDef.FixedWidthElements, 4)
 			if err != nil {
 				return nil, true, err
@@ -17756,7 +17775,9 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 			}
 		case col.Field.ValueType == ColumnStoreValueFloat32Vector &&
 			col.Definition.Encoding == typedcolumn.EncodingRawFloat32Vector &&
-			col.Definition.Compression == typedcolumn.CompressionNone:
+			col.Definition.Compression == typedcolumn.CompressionNone &&
+			blk.granule.Encoding == typedcolumn.EncodingRawFloat32Vector &&
+			blk.granule.Compression == typedcolumn.CompressionNone:
 			rowBytes, err := typedColumnAdapterDenseBytes(1, partCol.definition.FixedWidthElements, 4)
 			if err != nil {
 				return nil, true, err

@@ -551,11 +551,58 @@ func mulSaturatingBound(n, factor, extra int) int {
 	return n*factor + extra
 }
 
+const rowSchemaFloat32VecSampleLimit = 16
+
+func estimateFloat32JSONElemBytes(f float32, widenFloat64 bool) int {
+	if f == 0 {
+		if math.Signbit(float64(f)) {
+			return 3 // "-0,"
+		}
+		return 2 // "0,"
+	}
+	if f >= -999 && f <= 9999 {
+		if i := int32(f); float32(i) == f {
+			if i >= 0 && i <= 9 {
+				return 2 // "9,"
+			}
+			if i >= -9 && i < 0 {
+				return 3 // "-9,"
+			}
+			return 5 // "-999," / "9999,"
+		}
+	}
+	if widenFloat64 {
+		return 16
+	}
+	return 12
+}
+
+func float32VectorJSONEstElemWidth(v []float32, widenFloat64 bool) int {
+	n := len(v)
+	if n <= rowSchemaFloat32VecSampleLimit {
+		total := 0
+		for _, elem := range v {
+			total += estimateFloat32JSONElemBytes(elem, widenFloat64)
+		}
+		return (total + n - 1) / n
+	}
+	total := 0
+	const samples = rowSchemaFloat32VecSampleLimit
+	for k := 0; k < samples; k++ {
+		idx := int(uint64(k) * uint64(n-1) / (samples - 1))
+		total += estimateFloat32JSONElemBytes(v[idx], widenFloat64)
+	}
+	return (total + samples - 1) / samples
+}
+
 // float32VectorJSONBounds returns (min, typicalEst, strictMax) encoded JSON
 // byte sizes for a RowColFloat32Vector cell, including brackets and commas.
-// When widenFloat64 is true (TemplateV1 staging JSON sidecar), vector elements
-// are widened to float64 to match stored TemplateV1 JSON materialization, so
-// the strict upper bound uses rowSchemaJSONFloat64MaxBytes (32 + 1 comma).
+// typicalEst uses O(1) evenly-spaced value sampling so compact vectors (such as
+// zero or small-integer vectors) avoid reserving 16-24 bytes per element, while
+// strictMax remains a mathematical upper bound. When widenFloat64 is true
+// (TemplateV1 staging JSON sidecar), vector elements are widened to float64 to
+// match stored TemplateV1 JSON materialization, so strictMax uses
+// rowSchemaJSONFloat64MaxBytes (32 + 1 comma).
 func float32VectorJSONBounds(v []float32, widenFloat64 bool) (minB, estB, maxB int) {
 	if v == nil {
 		return 4, 4, 4
@@ -566,10 +613,9 @@ func float32VectorJSONBounds(v []float32, widenFloat64 bool) (minB, estB, maxB i
 	}
 	// Each element renders as >=1 byte plus (n-1) commas + 2 brackets.
 	minB = addSaturatingBound(1, mulSaturatingBound(n, 2, 0))
-	estWidth := 16
+	estWidth := float32VectorJSONEstElemWidth(v, widenFloat64)
 	maxWidth := rowSchemaJSONFloat32MaxBytes
 	if widenFloat64 {
-		estWidth = rowSchemaJSONFloat64EstBytes
 		maxWidth = rowSchemaJSONFloat64MaxBytes
 	}
 	estB = mulSaturatingBound(n, estWidth, 2)

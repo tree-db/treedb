@@ -1209,10 +1209,18 @@ func TestEncodeRowSchemaValuesForTx_TemplateV1VectorStagedVsStoredCommitConsiste
 	if want64 := 100*(rowSchemaJSONFloat64MaxBytes+1) + 2; max64 != want64 {
 		t.Fatalf("float32VectorJSONBounds(true) maxB=%d want %d", max64, want64)
 	}
-	vHuge := make([]float32, 100000)
-	_, estHuge, maxHuge := float32VectorJSONBounds(vHuge, true)
-	if estHuge != rowSchemaSlabBoundSaturation || maxHuge != rowSchemaSlabBoundSaturation {
-		t.Fatalf("huge vector bounds did not saturate: est=%d max=%d want %d", estHuge, maxHuge, rowSchemaSlabBoundSaturation)
+	vHugeZero := make([]float32, 100000)
+	_, estHugeZero, maxHugeZero := float32VectorJSONBounds(vHugeZero, true)
+	if estHugeZero != 200002 || maxHugeZero != rowSchemaSlabBoundSaturation {
+		t.Fatalf("huge zero vector bounds mismatch: est=%d (want 200002) max=%d (want %d)", estHugeZero, maxHugeZero, rowSchemaSlabBoundSaturation)
+	}
+	vHugeFrac := make([]float32, 100000)
+	for i := range vHugeFrac {
+		vHugeFrac[i] = 0.123456
+	}
+	_, estHugeFrac, maxHugeFrac := float32VectorJSONBounds(vHugeFrac, true)
+	if estHugeFrac != rowSchemaSlabBoundSaturation || maxHugeFrac != rowSchemaSlabBoundSaturation {
+		t.Fatalf("huge fractional vector bounds did not saturate: est=%d max=%d want %d", estHugeFrac, maxHugeFrac, rowSchemaSlabBoundSaturation)
 	}
 
 	// 2. Verify direct encoder output: JSON format keeps 32-bit decimal
@@ -1694,6 +1702,134 @@ func TestEncodeRowSchemaValuesForTx_ChunkLookaheadBoundedRows(t *testing.T) {
 		}
 		if cap(jsonOut[0]) != len(jsonOut[0]) || cap(docs[0]) != len(docs[0]) {
 			t.Fatalf("(%s) missing 3-index slice on row 0", format)
+		}
+	}
+}
+
+func TestEncodeRowSchemaValuesForTx_Float32ZeroVectorCompactSlabAllocation(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "vec", Type: collections.RowColFloat32Vector},
+		},
+	}
+
+	// 1. Batch of 16 rows x 2,048-element zero float32 vectors (~64 KiB JSON):
+	// stays on the single-slab path and must reserve a compact backing slab
+	// (<= 2x actual ~64 KiB JSON, NOT ~512 KiB from 16B/elem over-estimation).
+	const (
+		nRows   = 16
+		vecDims = 2048
+	)
+	zeroVec := make([]float32, vecDims)
+	zeroRows := make([][]collections.RowValue, nRows)
+	for i := range zeroRows {
+		zeroRows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i + 1)),
+			collections.RowFloat32Vector(zeroVec),
+		}
+	}
+
+	jsonDocs, _, err := encodeRowSchemaValuesForTx(schema, zeroRows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON zero vectors): %v", err)
+	}
+	actualJSONBytes := 0
+	for i := range jsonDocs {
+		actualJSONBytes += len(jsonDocs[i])
+		if cap(jsonDocs[i]) != len(jsonDocs[i]) {
+			t.Fatalf("JSON zero row %d missing 3-index slice", i)
+		}
+		if i > 0 && !slicesAreContiguous(jsonDocs[i-1], jsonDocs[i]) {
+			t.Fatalf("JSON zero rows %d and %d not contiguous on single-slab path", i-1, i)
+		}
+	}
+	jsonEst, _ := estimateRowSchemaBatchSlabs(schema, zeroRows, 16, false)
+	if jsonEst > 2*actualJSONBytes {
+		t.Fatalf("zero vector JSON slab estimate=%d exceeds 2x actual=%d", jsonEst, actualJSONBytes)
+	}
+	brJSON := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			out, _, err := encodeRowSchemaValuesForTx(schema, zeroRows, collections.DocumentFormatJSON)
+			if err != nil || len(out) != nRows {
+				b.Fatalf("encode zero JSON failed: err=%v len=%d", err, len(out))
+			}
+		}
+	})
+	if allocBytes := brJSON.AllocedBytesPerOp(); allocBytes > int64(2*actualJSONBytes) {
+		t.Fatalf("16x2048 zero vectors (JSON) allocated %d B/op (> 2x actual %d B; old 16B/elem reserved ~512 KiB)", allocBytes, actualJSONBytes)
+	}
+
+	// Verify TemplateV1 staging JSON slab estimate is also compact for zero vectors.
+	tplDocs, tplRaw, err := encodeRowSchemaValuesForTx(schema, zeroRows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1 zero vectors): %v", err)
+	}
+	tplJSONEst, _ := estimateRowSchemaBatchSlabs(schema, zeroRows, 16, true)
+	if tplJSONEst > 2*actualJSONBytes {
+		t.Fatalf("zero vector TemplateV1 staging JSON estimate=%d exceeds 2x actual=%d", tplJSONEst, actualJSONBytes)
+	}
+	if len(tplDocs) != nRows || len(tplRaw) != nRows || !bytes.Equal(tplRaw[0], jsonDocs[0]) {
+		t.Fatalf("TemplateV1 zero vector output mismatch")
+	}
+
+	// 2. Batch of 16 rows x 2,048-element fractional float32 vectors must
+	// encode cleanly with exact parity and bounded allocations.
+	fracVec := make([]float32, vecDims)
+	for j := range fracVec {
+		fracVec[j] = float32(j)*0.1234567 + 0.1
+	}
+	fracRows := make([][]collections.RowValue, nRows)
+	for i := range fracRows {
+		fracRows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i + 1)),
+			collections.RowFloat32Vector(fracVec),
+		}
+	}
+	wantFracJSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, fracRows[0], false)
+	if err != nil {
+		t.Fatalf("marshalRowSchemaReferenceJSONWithOptions(false): %v", err)
+	}
+	wantFracTplJSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, fracRows[0], true)
+	if err != nil {
+		t.Fatalf("marshalRowSchemaReferenceJSONWithOptions(true): %v", err)
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, fracRows, format)
+		if err != nil {
+			t.Fatalf("encodeRowSchemaValuesForTx(%s fractional vectors): %v", format, err)
+		}
+		jsonOut := docs
+		want0 := wantFracJSON
+		actualTotal := 0
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			want0 = wantFracTplJSON
+			for i := range docs {
+				actualTotal += len(docs[i])
+			}
+		}
+		for i := range jsonOut {
+			actualTotal += len(jsonOut[i])
+			if cap(jsonOut[i]) != len(jsonOut[i]) {
+				t.Fatalf("(%s) fractional row %d missing 3-index slice", format, i)
+			}
+		}
+		if !bytes.Equal(jsonOut[0], want0) {
+			t.Fatalf("(%s) fractional vector row 0 JSON mismatch (len got=%d want=%d)", format, len(jsonOut[0]), len(want0))
+		}
+		brFrac := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				outDocs, outRaw, err := encodeRowSchemaValuesForTx(schema, fracRows, format)
+				if err != nil || len(outDocs) != nRows || (format == collections.DocumentFormatTemplateV1 && len(outRaw) != nRows) {
+					b.Fatalf("encode fractional (%s) failed: err=%v", format, err)
+				}
+			}
+		})
+		if allocBytes := brFrac.AllocedBytesPerOp(); allocBytes > int64(3*actualTotal) {
+			t.Fatalf("16x2048 fractional vectors (%s) allocated %d B/op (> 3x actual total %d B)", format, allocBytes, actualTotal)
 		}
 	}
 }

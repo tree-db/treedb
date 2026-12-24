@@ -751,3 +751,71 @@ func TestNewColumnPartBuilder_ReusingOptionsPreservesAutoEncoding(t *testing.T) 
 		t.Fatalf("expected b2 to preserve auto encoding for val on reused opts, got %+v", b2.autoEncodingColumns)
 	}
 }
+
+func TestBuildPartDictCursorFromFSSTColumnBytes(t *testing.T) {
+	// Empty entries (0 bytes) must not panic on nil ValuesByCode map.
+	cur0, ok, err := buildPartDictCursorFromFSSTColumnBytes(nil, 0, "url")
+	if err != nil || !ok || cur0.remapLen != 0 {
+		t.Fatalf("empty FSST cursor = (%+v, %v, %v), want (empty, true, nil)", cur0, ok, err)
+	}
+
+	makeValues := func(sorted bool) ([]string, uint64) {
+		vals := make([]string, 64)
+		var total uint64
+		for i := range vals {
+			idx := i
+			if !sorted {
+				idx = len(vals) - 1 - i
+			}
+			s := fmt.Sprintf("https://api.example.org/v1/resource/segment-%03d/detail?env=prod", idx)
+			vals[i] = s
+			total += uint64(len(s))
+		}
+		return vals, total
+	}
+	for _, tc := range []struct {
+		name   string
+		sorted bool
+	}{
+		{name: "sorted", sorted: true},
+		{name: "unsorted", sorted: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vals, total := makeValues(tc.sorted)
+			encoded, ok := encodeFSSTDictionaryBlock(nil, vals, total, int(total)*2)
+			if !ok {
+				t.Fatalf("encodeFSSTDictionaryBlock returned ok=false")
+			}
+			cur, ok, err := buildPartDictCursorFromFSSTColumnBytes(encoded, len(vals), "url")
+			if err != nil || !ok {
+				t.Fatalf("buildPartDictCursorFromFSSTColumnBytes: ok=%v err=%v", ok, err)
+			}
+			if cur.remapLen != len(vals) {
+				t.Fatalf("remapLen=%d, want %d", cur.remapLen, len(vals))
+			}
+			if tc.sorted && len(cur.codes) != 0 {
+				t.Fatalf("expected sorted FSST cursor to leave codes empty, got len=%d", len(cur.codes))
+			}
+			if !tc.sorted && len(cur.codes) != len(vals) {
+				t.Fatalf("expected unsorted FSST cursor to populate codes len=%d, got %d", len(vals), len(cur.codes))
+			}
+			var prev string
+			for i := 0; i < cur.remapLen; i++ {
+				idx := i
+				if len(cur.codes) > 0 {
+					idx = int(cur.codes[i])
+				}
+				off := int(cur.offs[i])
+				n := int(binary.LittleEndian.Uint32(cur.buf[off : off+4]))
+				got := string(cur.buf[off+4 : off+4+n])
+				if got != vals[idx] {
+					t.Fatalf("entry %d = %q, want %q", idx, got, vals[idx])
+				}
+				if i > 0 && got <= prev {
+					t.Fatalf("cursor order not strictly increasing at %d: %q <= %q", i, got, prev)
+				}
+				prev = got
+			}
+		})
+	}
+}

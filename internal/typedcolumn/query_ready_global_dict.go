@@ -401,7 +401,7 @@ func buildPartDictCursorFromFSSTColumnBytes(blockBytes []byte, entries int, targ
 	if entries < 0 {
 		return partDictCursor{}, false, fmt.Errorf("typedcolumn: fsst dictionary %s negative entry count=%d", target, entries)
 	}
-	var decoded DecodedDictionaries
+	decoded := DecodedDictionaries{ValuesByCode: make(map[string][]string, 1)}
 	if err := DecodeIndexedFSSTDictionaryColumnBlock(target, blockBytes, entries, DictionaryDecodeMode{ValuesByCode: true}, &decoded); err != nil {
 		return partDictCursor{}, false, err
 	}

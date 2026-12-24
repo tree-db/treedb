@@ -229,12 +229,14 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 		l := &lane{vlogCompressionSelector: sel}
 
-		// 1. Fresh lane with 512B unmeasured records computes K=1 and caches it.
+		// 1. Fresh lane with 512B unmeasured records bootstraps a grouped frame
+		// (K=2 via CP5 largePayloadBlockBootstrapRatio=0.92 in vlogCompressionAuto)
+		// so the first batch measures the real codec ratio rather than pinning K=1.
 		const records = 64
 		const unitBytes = 512
 		k1 := db.chooseValueLogBlockWriteK(l, records, records*unitBytes, valuelog.BlockCodecMinLZ)
-		if k1 != 1 {
-			t.Fatalf("unmeasured throughput batch expected K=1, got %d", k1)
+		if k1 < 2 {
+			t.Fatalf("unmeasured auto throughput batch expected bootstrap K>=2, got %d", k1)
 		}
 
 		// 2. Once lane observations show good compressibility, later throughput
@@ -459,8 +461,9 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("in-hold probe counters mismatch: got %+v for (%v, %v)", cnt, hm, hc)
 		}
 
-		// 3. Normalized large-payload replacement updates counters and geometry
-		// to the replacement codec (not original Snappy).
+		// 3. CP5 (#1177, 81ec877e) retired the large_payload_normalized Snappy->LZ4
+		// rewrite; CompeteCandidates now selects measured Snappy directly and
+		// records its exact winner counter and geometry codec.
 		sel2 := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
 		sel2.exploreBytes = 0
 		sel2.dwellBytes = 0
@@ -468,14 +471,14 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel2.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.04, throughput: 10.0, samples: 8}
 		sel2.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.05, throughput: 0.5, samples: 8}
 		nm, nc, nprobe := sel2.choose(false, 16<<10, 16<<10)
-		if nprobe || nm != vlogWriteBlock || nc != valuelog.BlockCodecLZ4 {
-			t.Fatalf("expected Snappy normalized to LZ4 for 16KiB unit, got (%v, %v, probe=%t)", nm, nc, nprobe)
+		if nprobe || nm != vlogWriteBlock || nc != valuelog.BlockCodecSnappy {
+			t.Fatalf("expected CompeteCandidates to select faster/smaller Snappy for 16KiB unit, got (%v, %v, probe=%t)", nm, nc, nprobe)
 		}
-		if cnt := sel2.decisionCounters(); cnt.WinnerCodec != selectorWinnerCodecLabel(nm, nc) || cnt.SkipReason != "large_payload_normalized" {
-			t.Fatalf("normalized replacement counters mismatch: got %+v for codec=%v", cnt, nc)
+		if cnt := sel2.decisionCounters(); cnt.WinnerCodec != selectorWinnerCodecLabel(nm, nc) || cnt.SkipReason != "none" {
+			t.Fatalf("selected Snappy counters mismatch: got %+v for codec=%v", cnt, nc)
 		}
 		if _, geomCodec := sel2.frameGeometryWithCodec(); geomCodec != nc {
-			t.Fatalf("normalized replacement geometry codec=%v, want %v", geomCodec, nc)
+			t.Fatalf("selected Snappy geometry codec=%v, want %v", geomCodec, nc)
 		}
 	})
 
@@ -542,9 +545,12 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.80, throughput: 1.0, samples: 8}
 		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.8, samples: 8}
 
+		// CP5 (#1177, 81ec877e): GoalWriteSpeed (BalanceFastestPreferSpeed,
+		// EncodeTimeWeight=3.0) keeps faster-encoding LZ4 (1.0 B/ns) over slower
+		// MinLZ (0.8 B/ns) with unmeasured Off rather than switching on ratio alone.
 		mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
-		if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
-			t.Fatalf("GoalWriteSpeed with unmeasured Off failed to switch LZ4 -> MinLZ after dwell: got (%v, %v)", mode, codec)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("GoalWriteSpeed with unmeasured Off expected faster LZ4 incumbent retained after dwell, got (%v, %v)", mode, codec)
 		}
 	})
 

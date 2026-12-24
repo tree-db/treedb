@@ -187,7 +187,8 @@ func TestValueLogBlockRawLimitEligibility(t *testing.T) {
 		{name: "dict_write", mode: vlogCompressionAuto, write: vlogWriteDict},
 		{name: "retained", mode: vlogCompressionAuto, write: vlogWriteBlock, retained: true},
 		{name: "template", mode: vlogCompressionAuto, write: vlogWriteBlock, template: true},
-		{name: "leaf", mode: vlogCompressionAuto, write: vlogWriteBlock, leaf: true},
+		// CP5 (#1177, 81ec877e): StreamLeafVLog GoalAuto applies CP1's 16 KiB frame limit.
+		{name: "leaf", mode: vlogCompressionAuto, write: vlogWriteBlock, leaf: true, want: 16 << 10},
 		{name: "size", mode: vlogCompressionAuto, write: vlogWriteBlock, policy: vlogAutoSize},
 		{name: "throughput", mode: vlogCompressionAuto, write: vlogWriteBlock, policy: vlogAutoThroughput, want: valuelog.DefaultPointReadMaxDecodedBytes},
 		{name: "ordinary_block", mode: vlogCompressionBlock, write: vlogWriteBlock, want: 32 << 10},
@@ -216,8 +217,9 @@ func TestValueLogBlockRawLimitEligibility(t *testing.T) {
 			indexOuterLeavesInValueLog: true,
 		}
 		valueLane := &lane{id: 0}
-		if got := db.valueLogBlockRawLimit(valueLane, vlogWriteBlock, valuelog.BlockCodecZSTD, false); got != 8<<10 {
-			t.Fatalf("frame zstd raw limit=%d want %d", got, 8<<10)
+		// CP5 (#1177, 81ec877e): uniform 32 KiB raw limit across codecs (no 8 KiB ZSTD cliff).
+		if got := db.valueLogBlockRawLimit(valueLane, vlogWriteBlock, valuelog.BlockCodecZSTD, false); got != 32<<10 {
+			t.Fatalf("frame zstd raw limit=%d want %d", got, 32<<10)
 		}
 		if got := db.valueLogBlockRawLimit(valueLane, vlogWriteBlock, valuelog.BlockCodecLZ4, false); got != 32<<10 {
 			t.Fatalf("frame lz4 raw limit=%d want %d", got, 32<<10)

@@ -85,6 +85,13 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	}
 
 	// GoalStorageDense and BalanceBestCompressionBoundedSlow under StrictFsync emit v7 ZSTD and round-trip identically.
+	// Pin nominal encode elapsed so -race CPU scheduling jitter in CI cannot dip
+	// ZSTD below BalanceBestCompressionBoundedSlow's 20 MB/s MinEncodeMBps ceiling.
+	prevPolicyHook := testCommandWALEncodeElapsed
+	t.Cleanup(func() { testCommandWALEncodeElapsed = prevPolicyHook })
+	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
+		return 1000
+	}
 	for _, tc := range []struct {
 		name   string
 		intent compresspolicy.Intent
@@ -107,6 +114,7 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 			t.Fatalf("%s: DecodeRawKVBatchPayload ops=%d err=%v", tc.name, len(ops), err)
 		}
 	}
+	testCommandWALEncodeElapsed = prevPolicyHook
 
 	// Competition under GoalAuto + StrictFsync: fast MinLZ beats ZSTD; tied encode cost lets ZSTD v7 win.
 	prevHook := testCommandWALEncodeElapsed

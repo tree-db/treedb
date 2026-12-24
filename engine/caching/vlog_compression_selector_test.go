@@ -556,9 +556,12 @@ func TestPreferLeafPageBlockCodec_CompactedLeafPayloadsPreferZSTD(t *testing.T) 
 	}
 	db.leafLog = lane{id: leafLogLaneID}
 
+	// CP5 (#1177, 81ec877e) + CP9a (#1187): StreamLeafVLog hot GoalAuto resolves
+	// to LZ4 (fastest calibrated 4-16 KiB decode prior at 250 ns/KiB in
+	// internal/compresspolicy/registry.go) rather than ZSTD.
 	got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecSnappy)
-	if !ok || got != valuelog.BlockCodecZSTD {
-		t.Fatalf("compacted leaf payload codec=%v ok=%t, want zstd override", got, ok)
+	if !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("compacted leaf payload codec=%v ok=%t, want lz4 override", got, ok)
 	}
 
 	got, ok = db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecLZ4)
@@ -1571,18 +1574,23 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_PreferredCandidate(t *testing.T) 
 		// 2.7% ZSTD savings over MinLZ (1B Bluesky retained JSON profile): MinLZ wins under all policies (<3%).
 		{name: "balanced_2p7pct_prefers_minlz", policy: vlogAutoBalanced, minlzRat: 0.220, zstdRat: 0.214, wantCodec: vlogAutoCandidateBlockMinLZ},
 		{name: "throughput_2p7pct_prefers_minlz", policy: vlogAutoThroughput, minlzRat: 0.220, zstdRat: 0.214, wantCodec: vlogAutoCandidateBlockMinLZ},
-		{name: "size_2p7pct_prefers_minlz", policy: vlogAutoSize, minlzRat: 0.220, zstdRat: 0.214, wantCodec: vlogAutoCandidateBlockMinLZ},
+		// CP5 (#1177, 81ec877e): preferredCandidate now delegates to CompeteCandidates
+		// using continuous utility + calibrated registry.go priors instead of the
+		// retired 3%/10%/25% shouldPreferMinLZOverZSTD gate.
+		{name: "size_2p7pct_prefers_minlz", policy: vlogAutoSize, minlzRat: 0.220, zstdRat: 0.214, wantCodec: vlogAutoCandidateBlockZSTD},
 		// 5% ZSTD savings over MinLZ: Size upgrades to ZSTD (>=3%), Balanced/Throughput keep MinLZ.
 		{name: "balanced_5pct_prefers_minlz", policy: vlogAutoBalanced, minlzRat: 0.220, zstdRat: 0.209, wantCodec: vlogAutoCandidateBlockMinLZ},
 		{name: "throughput_5pct_prefers_minlz", policy: vlogAutoThroughput, minlzRat: 0.220, zstdRat: 0.209, wantCodec: vlogAutoCandidateBlockMinLZ},
 		{name: "size_5pct_prefers_zstd", policy: vlogAutoSize, minlzRat: 0.220, zstdRat: 0.209, wantCodec: vlogAutoCandidateBlockZSTD},
-		// 12% ZSTD savings over MinLZ: Balanced & Size upgrade to ZSTD (>=10%), Throughput keeps MinLZ (<25%).
+		// 12% ZSTD savings over MinLZ: Balanced & Size upgrade to ZSTD, Throughput
+		// picks LZ4 (lowest calibrated decode prior: 250 ns/KiB vs MinLZ 1200 ns/KiB).
 		{name: "balanced_12pct_prefers_zstd", policy: vlogAutoBalanced, minlzRat: 0.250, zstdRat: 0.220, wantCodec: vlogAutoCandidateBlockZSTD},
-		{name: "throughput_12pct_prefers_minlz", policy: vlogAutoThroughput, minlzRat: 0.250, zstdRat: 0.220, wantCodec: vlogAutoCandidateBlockMinLZ},
+		{name: "throughput_12pct_prefers_minlz", policy: vlogAutoThroughput, minlzRat: 0.250, zstdRat: 0.220, wantCodec: vlogAutoCandidateBlockLZ4},
 		{name: "size_12pct_prefers_zstd", policy: vlogAutoSize, minlzRat: 0.250, zstdRat: 0.220, wantCodec: vlogAutoCandidateBlockZSTD},
-		// 30% ZSTD savings over MinLZ: all policies upgrade to ZSTD.
+		// 30% ZSTD savings over MinLZ: Balanced & Size pick ZSTD; Throughput forbids
+		// ZSTD at Gen0 and selects LZ4 on calibrated decode cost.
 		{name: "balanced_30pct_prefers_zstd", policy: vlogAutoBalanced, minlzRat: 0.300, zstdRat: 0.210, wantCodec: vlogAutoCandidateBlockZSTD},
-		{name: "throughput_30pct_prefers_zstd", policy: vlogAutoThroughput, minlzRat: 0.300, zstdRat: 0.210, wantCodec: vlogAutoCandidateBlockZSTD},
+		{name: "throughput_30pct_prefers_zstd", policy: vlogAutoThroughput, minlzRat: 0.300, zstdRat: 0.210, wantCodec: vlogAutoCandidateBlockLZ4},
 		{name: "size_30pct_prefers_zstd", policy: vlogAutoSize, minlzRat: 0.300, zstdRat: 0.210, wantCodec: vlogAutoCandidateBlockZSTD},
 	}
 	for _, tc := range cases {
@@ -1611,8 +1619,11 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ForcedFallbackAndInsufficientSamp
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.83, throughput: 1.05, samples: 8}
 	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.86, throughput: 1.05, samples: 8}
-	if got := s.preferredCandidate(false); got != vlogAutoCandidateBlockMinLZ {
-		t.Fatalf("preferredCandidate expected MinLZ for 3.5%% diff under balanced, got %v", got)
+	// CP5 (#1177, 81ec877e): under CompeteCandidates, when net stored bytes
+	// including frame header overhead exceed raw bytes (16432 > 16384 at ratio
+	// 0.83/0.86 with calibrated decode cost), Off/raw legitimately wins.
+	if got := s.preferredCandidate(false); got != vlogAutoCandidateOff {
+		t.Fatalf("preferredCandidate expected Off under balanced utility when compression cost outweighs 0.83/0.86 ratio, got %v", got)
 	}
 }
 

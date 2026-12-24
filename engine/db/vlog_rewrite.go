@@ -6576,6 +6576,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				if err := flushBatch(root, &collectionState); err != nil {
 					return err
 				}
+				if err := ctx.Err(); err != nil {
+					canceledErr = err
+					stopScanning = true
+					return nil
+				}
 			}
 			if maxCopiedBytes > 0 && selectedSourceBytes >= maxCopiedBytes && !deferPublishForSegmentReduction {
 				stopScanning = true

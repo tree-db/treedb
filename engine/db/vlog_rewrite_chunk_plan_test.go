@@ -224,6 +224,44 @@ func TestSelectRewriteSourceChunksWithStats_PrefersHighStaleChunk(t *testing.T) 
 	}
 }
 
+func TestSelectRewriteSourceChunksWithStats_HonorsStaleBytesCapRatio(t *testing.T) {
+	const (
+		chunkBytes = 16 << 20
+		tailSize   = 4 << 20
+		tailStale  = 2 << 20
+		minStale   = 8 << 20
+		capRatio   = 0.30
+	)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-000001.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(tailSize); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files := map[uint32]*valuelog.File{1: {Path: path}}
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:         0.20,
+		MinSegmentStaleBytes:         minStale,
+		MinSegmentStaleBytesCapRatio: capRatio,
+	}
+	if !valueLogFilesCanMeetChunkThreshold(opts, files, []uint32{1}, map[uint32]struct{}{}, map[uint32]int64{1: tailSize - tailStale}, chunkBytes) {
+		t.Fatal("expected chunk precheck to accept 4 MiB tail chunk with 2 MiB stale")
+	}
+	selected, _ := selectRewriteSourceChunksWithStats(opts, files, map[uint32]struct{}{}, map[valueLogChunkKey]int64{
+		{fileID: 1, chunkOffset: 0}: tailSize - tailStale,
+	}, chunkBytes)
+	if len(selected) != 1 || selected[0].FileID != 1 || selected[0].ChunkOffset != 0 {
+		t.Fatalf("selected=%v, want 1 capped tail chunk (file=1 offset=0)", selected)
+	}
+}
+
 func TestValueLogRewriteOnline_SourceChunks_RestrictsPointerRewriteSet(t *testing.T) {
 	dir := t.TempDir()
 

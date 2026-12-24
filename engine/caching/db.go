@@ -15183,7 +15183,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		Override: compresspolicy.ExplicitOverride{
 			HasMode:             true,
 			Mode:                vlogCompressionModeToPolicy(uint8(valueLogCompressionMode)),
-			HasBlockCodec:       true,
+			HasBlockCodec:       !rawBlockCodecAuto,
 			BlockCodec:          valueLogBlockCodec,
 			HasAutoPolicy:       true,
 			AutoPolicy:          vlogAutoPolicyToPolicy(uint8(valueLogAutoPolicy)),

@@ -3320,6 +3320,7 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	}
 
 	dictFrames := 0
+	dictRecords := 0
 	blockFrames := 0
 	maxDictK := 0
 	segments, err := listValueLogSegments(dir)
@@ -3355,6 +3356,7 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 				}
 				if frameHeader.DictID == dictID {
 					dictFrames++
+					dictRecords += int(frameHeader.K)
 					if int(frameHeader.K) > maxDictK {
 						maxDictK = int(frameHeader.K)
 					}
@@ -3365,14 +3367,17 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 			}
 		}()
 	}
-	if dictFrames == 0 {
-		t.Fatalf("expected rewrite to increase dict coverage, dict frames=%d", dictFrames)
+	if dictFrames == 0 || dictRecords != 1 {
+		t.Fatalf("expected rewrite to preserve exactly 1 dict-encoded record, dict frames=%d records=%d", dictFrames, dictRecords)
 	}
-	if maxDictK < 2 {
-		t.Fatalf("expected rewrite to batch dict re-encodes, max dict k=%d", maxDictK)
+	// CP6 (#1177, 6a802326): removed allowLargeObserved bypass in
+	// verifyDictAdmissionOnSamplesForCohort; >16 KiB block records are now
+	// rewritten as grouped block frames instead of bypassing dict admission.
+	if maxDictK != 1 {
+		t.Fatalf("expected only pre-existing k=1 dict frame under >16 KiB admission gate, max dict k=%d", maxDictK)
 	}
-	if blockFrames != 0 {
-		t.Fatalf("expected no remaining block-compressed frames for test payloads, block frames=%d", blockFrames)
+	if blockFrames == 0 {
+		t.Fatalf("expected >16 KiB block frames to stay block-compressed after CP6 dict admission gate, block frames=%d", blockFrames)
 	}
 
 	db2, err := Open(opts)
@@ -3559,13 +3564,16 @@ func TestValueLogRewriteOffline_ReencodesGroupedBlockFramesWithObservedDict(t *t
 		}()
 	}
 	if dictFrames == 0 {
-		t.Fatalf("expected rewrite to produce dict frames, dictFrames=%d", dictFrames)
+		t.Fatalf("expected rewrite to preserve existing dict frame, dictFrames=%d", dictFrames)
 	}
-	if maxDictK < 3 {
-		t.Fatalf("expected grouped block re-encodes to batch under dict, maxDictK=%d", maxDictK)
+	// CP6 (#1177, 6a802326): removed allowLargeObserved bypass in
+	// verifyDictAdmissionOnSamplesForCohort; >16 KiB grouped block records are
+	// now rewritten as block frames rather than bypassing dict admission.
+	if maxDictK != 1 {
+		t.Fatalf("expected only pre-existing k=1 dict frame under >16 KiB admission gate, maxDictK=%d", maxDictK)
 	}
-	if blockFrames != 0 {
-		t.Fatalf("expected grouped block frames to be rewritten under dict, blockFrames=%d", blockFrames)
+	if blockFrames == 0 {
+		t.Fatalf("expected >16 KiB grouped block frames to stay block-compressed after CP6 dict admission gate, blockFrames=%d", blockFrames)
 	}
 
 	db2, err := Open(opts)
@@ -3968,13 +3976,16 @@ func TestValueLogRewriteOffline_ReencodesGroupedBlockOuterLeafPagesWithObservedD
 		}()
 	}
 	if dictFrames == 0 {
-		t.Fatalf("expected rewrite to produce dict frames, dictFrames=%d", dictFrames)
+		t.Fatalf("expected rewrite to preserve existing dict frame, dictFrames=%d", dictFrames)
 	}
-	if maxDictK < 3 {
-		t.Fatalf("expected grouped 4KiB block frames to batch under dict, maxDictK=%d", maxDictK)
+	// CP6 (#1177, 6a802326): unified AdmitDictionary amortization rejects an
+	// observed dict on this tiny 12 KiB cohort when plain ZSTD@Better is smaller
+	// net of amortized dict bytes.
+	if maxDictK != 1 {
+		t.Fatalf("expected only pre-existing k=1 dict frame when amortized dict fails admission, maxDictK=%d", maxDictK)
 	}
-	if blockFrames != 0 {
-		t.Fatalf("expected grouped 4KiB block frames to be rewritten under dict, blockFrames=%d", blockFrames)
+	if blockFrames == 0 {
+		t.Fatalf("expected grouped 4KiB block frames to remain block-compressed after CP6 dict admission gate, blockFrames=%d", blockFrames)
 	}
 
 	db2, err := Open(opts)

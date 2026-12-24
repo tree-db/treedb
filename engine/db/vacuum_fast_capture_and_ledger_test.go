@@ -988,4 +988,26 @@ func TestVacuumIndexOnline_PrimaryOverlayFlattenedInvalidatesVlogCaches(t *testi
 	if _, hasHidden := freshRefs[hiddenPtr.FileID]; hasHidden {
 		t.Fatalf("expected hiddenPtr.FileID=%d absent after flattening overlay: %v", hiddenPtr.FileID, freshRefs)
 	}
+
+	// Rebuilt current durable dependency metadata must retain livePtr.FileID and
+	// drop hiddenPtr.FileID (no shadowed base pointer leaked into slotResources).
+	curSet := d.durableRoot.slotResources[d.durableRoot.slot]
+	var depHasLive, depHasHidden bool
+	for _, entry := range stableResourcePhysicalIdentitiesForTest(t, curSet) {
+		if entry.Kind != rootpublication.ResourceValueLog {
+			continue
+		}
+		if entry.Generation == uint64(livePtr.FileID) {
+			depHasLive = true
+		}
+		if entry.Generation == uint64(hiddenPtr.FileID) {
+			depHasHidden = true
+		}
+	}
+	if !depHasLive {
+		t.Fatalf("rebuilt durable dependency metadata lost livePtr.FileID=%d", livePtr.FileID)
+	}
+	if depHasHidden {
+		t.Fatalf("rebuilt durable dependency metadata retained shadowed hiddenPtr.FileID=%d after flattening PRIMARY overlay", hiddenPtr.FileID)
+	}
 }

@@ -2170,8 +2170,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			sourceResources = db.durableRoot.slotResources[db.durableRoot.slot]
 		}
 		durableCaptureStarted := time.Now()
+		currentPrimaryOverlayFlattened := false
+		if st := db.state.Load(); st != nil {
+			currentPrimaryOverlayFlattened = primaryarena.IsPage(st.RootPageID) || (st.primaryRoot != nil && st.primaryRoot.dataCommit < st.CommitSeq)
+		}
 		projectionBlockedReason := ""
-		if systemValuePtrRemoved {
+		if systemValuePtrRemoved || currentPrimaryOverlayFlattened {
 			projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
 		} else if rebuiltExternalClosureChanged {
 			projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta
@@ -2592,7 +2596,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// Advance exact trackers/ledgers when pointers and root aliases are
 		// unchanged; fail closed and invalidate otherwise.
 		sharedRootSplit := basis.splitsSharedRoot(oldState.RootPageID, oldState.SystemRootPageID, newState.RootPageID, newState.SystemRootPageID)
-		primaryOverlayFlattened := oldState != nil && oldState.primaryRoot != nil && oldState.primaryRoot.dataCommit < oldState.CommitSeq
+		primaryOverlayFlattened := oldState != nil && (primaryarena.IsPage(oldState.RootPageID) || (oldState.primaryRoot != nil && oldState.primaryRoot.dataCommit < oldState.CommitSeq))
 		var vlogLedgerAdvanced bool
 		if systemValuePtrRemoved || sharedRootSplit || primaryOverlayFlattened {
 			db.valueLogRefTracker.invalidate()
@@ -2874,8 +2878,9 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	}
 	work.SystemLeavesAppended = systemLeafAppended || userLeavesAppended
 	sourceResources, sourceIndexID, sourceIndexIdentity, sourceExact := roots.resourcesForRootExact(root)
+	retainedPrimaryOverlayFlattened := primaryarena.IsPage(root.UserRootPageID) || (snapshot != nil && snapshot.state != nil && snapshot.state.primaryRoot != nil && snapshot.state.primaryRoot.dataCommit < root.CommitSeq)
 	projectionBlockedReason := ""
-	if systemValuePtrRemoved {
+	if systemValuePtrRemoved || retainedPrimaryOverlayFlattened {
 		projectionBlockedReason = rebuiltDurableResourceFallbackValuePtrDelta
 	} else if systemLeafAppended || userLeavesAppended {
 		projectionBlockedReason = rebuiltDurableResourceFallbackOuterLeafDelta

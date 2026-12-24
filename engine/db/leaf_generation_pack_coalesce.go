@@ -796,10 +796,25 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			leftMergeStreak := make([]int, runLen)
 			rightMergeStreak := make([]int, runLen)
 			// inMergeGroup tracks leaves already connected into a mergeable
-			// group (via an inward pairwise fit) so a sparse leaf that cannot
-			// join a lone dense primary stops expanding instead of reading an
-			// unrelated sibling-only sparse tail.
+			// group (via pre-existing primary forward groups or inward pairwise
+			// fits) so a primary pair extends into a trailing sparse sibling
+			// tail while a lone dense primary stops at its first non-fitting
+			// sparse neighbor.
 			inMergeGroup := make([]bool, runLen)
+			for j := 0; j+1 < runLen; {
+				if canPairMerge(j, j+1) {
+					inMergeGroup[j] = true
+					inMergeGroup[j+1] = true
+					gEnd := j + 2
+					for gEnd < runLen && loaded[gEnd] && (sparse[gEnd] || canPairMerge(gEnd-1, gEnd)) {
+						inMergeGroup[gEnd] = true
+						gEnd++
+					}
+					j = gEnd
+					continue
+				}
+				j++
+			}
 			type probeRay struct {
 				start int
 				dir   int // -1 left, +1 right
@@ -882,10 +897,10 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						}
 						pairedInward := prev >= 0 && prev < runLen && canPairMerge(min(prev, k), max(prev, k))
 						if sparse[k] {
-							if !pairedInward && (prev < 0 || prev >= runLen || !inMergeGroup[prev]) {
+							if !pairedInward && (ray.dir == -1 || prev < 0 || prev >= runLen || !inMergeGroup[prev]) {
 								// Sparse neighbor cannot join an ungrouped dense
-								// predecessor (e.g., dense primary ~3500B +
-								// sparse cross-gen ~1000B); stop expanding.
+								// predecessor (or a leftward non-fitting neighbor);
+								// stop expanding.
 								break
 							}
 							inMergeGroup[k] = true

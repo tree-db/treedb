@@ -933,6 +933,46 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		}
 		runtime.KeepAlive(surviving)
 	})
+
+	t.Run("sparse_compaction_respects_memory_budget", func(t *testing.T) {
+		projSlab := txValueRowSlab{width: 2, nextChunkRows: txSelectMinValueChunkRows}
+		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
+		var rows [32]query.Row
+		for i := 0; i < len(rows); i++ {
+			vals := projSlab.allocRow(len(rows)-i, 64<<20, 0)
+			vals[0] = query.Int64Value(int64(i))
+			vals[1] = query.StringValue(fmt.Sprintf("v-%02d", i))
+			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, 64<<20, 0)
+			rows[i] = query.Row{ID: id, Values: vals}
+		}
+		// Keep 2 sparse rows from different allocations (standalone row 0 + chunk row 31).
+		tightOut := []query.Row{rows[0], rows[31]}
+		origVal0 := &tightOut[0].Values[0]
+		origID0 := &tightOut[0].ID[0]
+		// Remaining headroom is 1 byte (smaller than both replacement buffers): must skip compaction cleanly.
+		compactSparseTxSelectRows(tightOut, &projSlab, &idSlab, 1000, 999)
+		if &tightOut[0].Values[0] != origVal0 || &tightOut[0].ID[0] != origID0 {
+			t.Fatalf("expected sparse compaction to be skipped when remaining memory budget is too small")
+		}
+		if tightOut[0].Values[0].I64 != 0 || tightOut[1].Values[0].I64 != 31 {
+			t.Fatalf("skipped compaction corrupted values: got (%d, %d)", tightOut[0].Values[0].I64, tightOut[1].Values[0].I64)
+		}
+
+		// With sufficient remaining memory budget, both Values and IDs compact cleanly.
+		compactSparseTxSelectRows(tightOut, &projSlab, &idSlab, 64<<20, 0)
+		valStep := uintptr(len(tightOut[0].Values)) * unsafe.Sizeof(query.Value{})
+		if uintptr(unsafe.Pointer(&tightOut[1].Values[0]))-uintptr(unsafe.Pointer(&tightOut[0].Values[0])) != valStep {
+			t.Fatalf("expected Values to compact contiguously when budget allows")
+		}
+		idStep := uintptr(len(tightOut[0].ID))
+		if uintptr(unsafe.Pointer(&tightOut[1].ID[0]))-uintptr(unsafe.Pointer(&tightOut[0].ID[0])) != idStep {
+			t.Fatalf("expected IDs to compact contiguously when budget allows")
+		}
+		if tightOut[0].Values[0].I64 != 0 || tightOut[0].Values[1].AsString() != "v-00" || string(tightOut[0].ID) != "k-00" ||
+			tightOut[1].Values[0].I64 != 31 || tightOut[1].Values[1].AsString() != "v-31" || string(tightOut[1].ID) != "k-31" {
+			t.Fatalf("compacted rows mismatch: %+v", tightOut)
+		}
+	})
 }
 
 func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {

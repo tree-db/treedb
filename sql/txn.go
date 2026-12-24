@@ -4911,28 +4911,36 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 
 // compactSparseTxSelectRows copies surviving Values slots and ID bytes into
 // compact result-owned storage when multi-row slabs are sparsely utilized
-// (>2x over-allocated relative to surviving rows), while keeping dense results
-// zero-copy.
-func compactSparseTxSelectRows(outRows []query.Row, projSlab *txValueRowSlab, idSlab *txIDByteSlab) {
+// (>2x over-allocated relative to surviving rows) and the temporary replacement
+// buffer fits within the remaining query memory budget. Dense results and
+// tight-budget queries stay zero-copy.
+func compactSparseTxSelectRows(outRows []query.Row, projSlab *txValueRowSlab, idSlab *txIDByteSlab, maxMem, memUsed int64) {
 	if len(outRows) == 0 {
 		return
 	}
+	const valueElemBytes = int64(unsafe.Sizeof(query.Value{}))
 	if projSlab.allocatedVals > 0 {
 		var totalVals int64
 		for i := range outRows {
 			totalVals += int64(len(outRows[i].Values))
 		}
-		if totalVals > 0 && projSlab.allocatedVals > totalVals*2 {
-			compact := make([]query.Value, totalVals)
-			pos := 0
-			for i := range outRows {
-				n := len(outRows[i].Values)
-				if n == 0 {
-					continue
+		if totalVals > 0 && projSlab.allocatedVals > totalVals*2 && totalVals <= math.MaxInt64/valueElemBytes {
+			needBytes := totalVals * valueElemBytes
+			if maxMem <= 0 || needBytes <= maxMem-memUsed {
+				memUsed += needBytes
+				compact := make([]query.Value, totalVals)
+				pos := 0
+				for i := range outRows {
+					n := len(outRows[i].Values)
+					if n == 0 {
+						continue
+					}
+					old := outRows[i].Values
+					copy(compact[pos:pos+n], old)
+					clear(old)
+					outRows[i].Values = compact[pos : pos+n : pos+n]
+					pos += n
 				}
-				copy(compact[pos:pos+n], outRows[i].Values)
-				outRows[i].Values = compact[pos : pos+n : pos+n]
-				pos += n
 			}
 		}
 	}
@@ -4942,16 +4950,19 @@ func compactSparseTxSelectRows(outRows []query.Row, projSlab *txValueRowSlab, id
 			totalIDBytes += int64(len(outRows[i].ID))
 		}
 		if totalIDBytes > 0 && idSlab.allocatedBytes > totalIDBytes*2 {
-			compact := make([]byte, totalIDBytes)
-			pos := 0
-			for i := range outRows {
-				n := len(outRows[i].ID)
-				if n == 0 {
-					continue
+			if maxMem <= 0 || totalIDBytes <= maxMem-memUsed {
+				memUsed += totalIDBytes
+				compact := make([]byte, totalIDBytes)
+				pos := 0
+				for i := range outRows {
+					n := len(outRows[i].ID)
+					if n == 0 {
+						continue
+					}
+					copy(compact[pos:pos+n], outRows[i].ID)
+					outRows[i].ID = compact[pos : pos+n : pos+n]
+					pos += n
 				}
-				copy(compact[pos:pos+n], outRows[i].ID)
-				outRows[i].ID = compact[pos : pos+n : pos+n]
-				pos += n
 			}
 		}
 	}
@@ -5776,7 +5787,7 @@ func executeSelectInTx(
 		for i, sr := range staged {
 			outRows[i] = sr.row
 		}
-		compactSparseTxSelectRows(outRows, &projSlab, &idSlab)
+		compactSparseTxSelectRows(outRows, &projSlab, &idSlab, maxMem, memUsed)
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 			return nil, nil, err
 		}
@@ -6108,7 +6119,7 @@ func executeSelectInTx(
 			outRows[i] = sr.row
 		}
 	}
-	compactSparseTxSelectRows(outRows, &projSlab, &idSlab)
+	compactSparseTxSelectRows(outRows, &projSlab, &idSlab, maxMem, memUsed)
 	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 		return nil, nil, err
 	}

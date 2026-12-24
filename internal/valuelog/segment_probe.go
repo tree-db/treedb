@@ -660,12 +660,16 @@ func probeSegmentWithOptionsContext(
 		}
 		rawLen64 := int64(len(groupRawBuf))
 		// Trial MinLZ: reuse exact on-disk MinLZ bytes when every frame in the
-		// contiguous window was already MinLZ; otherwise trial-encode MinLZ.
+		// contiguous window was already MinLZ. Only skip the encode+decode
+		// timing trial when timings are not requested or there are no competing
+		// candidates; otherwise time MinLZ with the same clock and buffers as
+		// every other candidate so policy competition never mixes an unmeasured
+		// prior/EWMA for MinLZ against live wall-clock timings for competitors.
 		minLZLen := rawLen64
 		minLZEncNs := int64(0)
 		minLZDecNs := int64(0)
 		minLZOK := true
-		if groupAllMinLZ {
+		if groupAllMinLZ && (!measureTimingAndDecode || len(candidates) <= 1) {
 			minLZLen = groupMinLZKnown
 		} else {
 			var t0 time.Time
@@ -678,7 +682,7 @@ func probeSegmentWithOptionsContext(
 			}
 			if encErr == nil {
 				encScratch = out[:0]
-				if int64(len(out)) < minLZLen {
+				if !groupAllMinLZ && int64(len(out)) < minLZLen {
 					minLZLen = int64(len(out))
 				}
 				if measureTimingAndDecode {
@@ -687,13 +691,18 @@ func probeSegmentWithOptionsContext(
 					minLZDecNs = clock().Sub(t1).Nanoseconds()
 					if decErr != nil || len(dec) != len(groupRawBuf) {
 						minLZOK = false
-						minLZLen = rawLen64
+						if !groupAllMinLZ {
+							minLZLen = rawLen64
+						}
 					} else {
 						trialDecScratch = dec[:0]
 					}
 				}
 			} else if !errors.Is(encErr, errEncodedTooLarge) {
 				minLZOK = false
+			}
+			if groupAllMinLZ {
+				minLZLen = groupMinLZKnown
 			}
 		}
 		res.MinLZBytes += minLZLen

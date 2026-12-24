@@ -671,3 +671,44 @@ func TestProbeSegmentWithOptions_DictZSTDSourceAndCandidateValidation(t *testing
 		t.Fatalf("expected dict-ZSTD trial success, got %+v", res.Candidates[0])
 	}
 }
+
+func TestProbeSegmentWithOptions_AllMinLZMultiCandidateTimesMinLZ(t *testing.T) {
+	frames := [][][]byte{{bytes.Repeat([]byte("minlz-timed-incumbent-payload-"), 128)}}
+	seg := writeMultiFrameTestSegment(t, BlockCodecMinLZ, zstd.SpeedFastest, true, frames)
+
+	var tick atomic.Int64
+	base := time.Unix(1_700_000_000, 0)
+	fakeClock := func() time.Time {
+		return base.Add(time.Duration(tick.Add(1)) * time.Microsecond)
+	}
+
+	res, err := ProbeSegmentWithOptionsContext(context.Background(), bytes.NewReader(seg), int64(len(seg)), PromotionProbeOptions{
+		TargetCodec:     BlockCodecZSTD,
+		TargetZSTDLevel: zstd.SpeedDefault,
+		Clock:           fakeClock,
+		Candidates: []PromotionProbeCandidate{
+			{Codec: BlockCodecNone},
+			{Codec: BlockCodecMinLZ},
+			{Codec: BlockCodecZSTD, ZSTDLevel: zstd.SpeedDefault},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProbeSegmentWithOptionsContext: %v", err)
+	}
+	if res.CurrentCodec != BlockCodecMinLZ {
+		t.Fatalf("CurrentCodec=%v want %v", res.CurrentCodec, BlockCodecMinLZ)
+	}
+	if res.MinLZBytes != res.CurrentStoredBytes {
+		t.Fatalf("MinLZBytes=%d want exact on-disk CurrentStoredBytes=%d", res.MinLZBytes, res.CurrentStoredBytes)
+	}
+	if res.MinLZEncodeNs <= 0 || res.MinLZDecodeNs <= 0 {
+		t.Fatalf("expected positive MinLZ timing on multi-candidate probe, got enc=%d dec=%d", res.MinLZEncodeNs, res.MinLZDecodeNs)
+	}
+	minlzCand := res.Candidates[1]
+	if minlzCand.Codec != BlockCodecMinLZ || minlzCand.StoredBytes != res.CurrentStoredBytes {
+		t.Fatalf("unexpected MinLZ candidate result: %+v (current=%d)", minlzCand, res.CurrentStoredBytes)
+	}
+	if minlzCand.EncodeNs <= 0 || minlzCand.DecodeNs <= 0 || minlzCand.TrialCount != 1 || minlzCand.ErrorCount != 0 {
+		t.Fatalf("expected timed MinLZ candidate trial, got %+v", minlzCand)
+	}
+}

@@ -7,6 +7,11 @@ import (
 	"sync"
 )
 
+// testUpdateBatchContextAfterMaterializerHook is an internal test hook invoked
+// after UpdateBatchContext opens its initial TemplateV1 materializer and before
+// updateBatchUnchecked acquires its batch snapshot.
+var testUpdateBatchContextAfterMaterializerHook func()
+
 // UpdateBatchContext updates multiple existing documents atomically while
 // enforcing engine-level Row-Level Security when enabled on c:
 //   - With a bypass principal (or when RLS is disabled), all items execute in a
@@ -41,20 +46,52 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 	}
 
 	format := c.rlsDocFormat()
-	var mat *StoredDocumentJSONMaterializer
+	var (
+		rlsMu       sync.Mutex
+		mat         *StoredDocumentJSONMaterializer
+		jsonScratch []byte
+		hidden      = make([]bool, len(items))
+	)
 	if format == DocumentFormatTemplateV1 {
 		mat, err = c.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = mat.Close() }()
+		defer func() {
+			rlsMu.Lock()
+			if mat != nil {
+				_ = mat.Close()
+				mat = nil
+			}
+			rlsMu.Unlock()
+		}()
+		if hook := testUpdateBatchContextAfterMaterializerHook; hook != nil {
+			hook()
+		}
 	}
 
-	var (
-		rlsMu       sync.Mutex
-		jsonScratch []byte
-		hidden      = make([]bool, len(items))
-	)
+	isRetriableTemplateLookupErr := func(err error) bool {
+		if err == nil || format != DocumentFormatTemplateV1 {
+			return false
+		}
+		if errors.Is(err, errRLSHiddenTarget) || errors.Is(err, ErrRLSDenied) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+
+	refreshMaterializerLocked := func() error {
+		fresh, mErr := c.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return mErr
+		}
+		if mat != nil {
+			_ = mat.Close()
+		}
+		mat = fresh
+		return nil
+	}
+
 	wrapped := make([]UpdateBatchItem, len(items))
 	for i := range items {
 		idx := i
@@ -70,22 +107,33 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 				rlsMu.Lock()
 				hidden[idx] = false
 				preErr := c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget)
-				rlsMu.Unlock()
+				if isRetriableTemplateLookupErr(preErr) {
+					if refreshErr := refreshMaterializerLocked(); refreshErr == nil {
+						preErr = c.checkRLSMutatePreimageWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch, errRLSHiddenTarget)
+					}
+				}
 				if preErr != nil {
 					if errors.Is(preErr, errRLSHiddenTarget) {
-						rlsMu.Lock()
 						hidden[idx] = true
 						rlsMu.Unlock()
 						return current, false, nil
 					}
+					rlsMu.Unlock()
 					return nil, false, preErr
 				}
+				rlsMu.Unlock()
+
 				replacement, changed, err := orig.Update(current)
 				if err != nil || !changed {
 					return replacement, changed, err
 				}
 				rlsMu.Lock()
 				writeErr := c.checkRLSWriteWithMaterializer(ctx, p, policy, format, replacement, mat, &jsonScratch)
+				if isRetriableTemplateLookupErr(writeErr) {
+					if refreshErr := refreshMaterializerLocked(); refreshErr == nil {
+						writeErr = c.checkRLSWriteWithMaterializer(ctx, p, policy, format, replacement, mat, &jsonScratch)
+					}
+				}
 				rlsMu.Unlock()
 				if writeErr != nil {
 					return nil, false, writeErr

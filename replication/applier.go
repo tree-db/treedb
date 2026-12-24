@@ -36,7 +36,7 @@ type ApplyResult struct {
 	Response  []byte    // cached deterministic response bytes (if recorded)
 }
 
-// Applier is the narrow storage-engine seam consumed by treedb-cluster Loglets.
+// Applier is the narrow storage-engine seam consumed by treedb-distributed Loglets.
 type Applier interface {
 	Apply(ctx context.Context, env CommandEnvelope, fn ApplyFunc) (ApplyResult, error)
 	AppliedWatermark(partitionID string) (Watermark, error)

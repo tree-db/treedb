@@ -851,7 +851,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	if err := db.flushDeferredLeafGenerationManifest(); err != nil {
 		return stats, err
 	}
-	db.flushDeferredLeafGenerationRecordLengthIndexes()
+	if !db.readOnly && !opts.MaintenanceLimits.enabled() {
+		db.flushDeferredLeafGenerationRecordLengthIndexesWithContext(ctx)
+	}
 	rawSourceIDs, matchedGenerations, err := db.resolveLeafGenerationPackSourceFileIDs(opts.GenerationIDs)
 	if err != nil {
 		return stats, err

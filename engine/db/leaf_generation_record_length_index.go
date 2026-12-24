@@ -14,6 +14,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
@@ -400,7 +401,8 @@ func (db *DB) scanLeafGenerationRecordLengthIndexFromDiskWithMode(ctx context.Co
 			return db.isLeafGenerationRecordCommittedWithMode(ctx, rawFileID, recordOff, size, teardown)
 		}
 	}
-	return scanLeafGenerationRecordLengthIndexPathWithValidator(
+	return scanLeafGenerationRecordLengthIndexPathWithContext(
+		ctx,
 		path,
 		page.ValueLogFileID(rawFileID),
 		validator,
@@ -479,6 +481,9 @@ func (db *DB) isLeafGenerationRecordCommittedWithMode(ctx context.Context, rawFi
 		if capErr != nil {
 			if capSet != nil {
 				capSet.Release()
+			}
+			if !teardown && db.closing.Load() && (errors.Is(capErr, rootpublication.ErrClosed) || errors.Is(capErr, ErrClosed)) {
+				return true, errLeafGenerationExtentCheckClosing
 			}
 			lastCapErr = capErr
 			break
@@ -669,22 +674,35 @@ func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafG
 }
 
 func scanLeafGenerationRecordLengthIndexPathWithValidator(path string, fileID uint32, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
+	return scanLeafGenerationRecordLengthIndexPathWithContext(context.Background(), path, fileID, isCommitted)
+}
+
+func scanLeafGenerationRecordLengthIndexPathWithContext(ctx context.Context, path string, fileID uint32, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
 	if path == "" {
 		return &leafGenerationRecordLengthIndex{}, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return scanLeafGenerationRecordLengthIndexWithValidator(&valuelog.File{ID: fileID, Path: path, File: f}, isCommitted)
+	return scanLeafGenerationRecordLengthIndexWithContext(ctx, &valuelog.File{ID: fileID, Path: path, File: f}, isCommitted)
 }
 
 func scanLeafGenerationRecordLengthIndex(seg *valuelog.File) (*leafGenerationRecordLengthIndex, error) {
-	return scanLeafGenerationRecordLengthIndexWithValidator(seg, nil)
+	return scanLeafGenerationRecordLengthIndexWithContext(context.Background(), seg, nil)
 }
 
 func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
+	return scanLeafGenerationRecordLengthIndexWithContext(context.Background(), seg, isCommitted)
+}
+
+func scanLeafGenerationRecordLengthIndexWithContext(ctx context.Context, seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
 	if seg == nil || seg.File == nil {
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
@@ -732,6 +750,11 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 	}
 	var off int64
 	for off = int64(0); off+int64(valuelog.HeaderSize) <= size; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		toRead := int64(len(buf))
 		if remaining := size - off; remaining < toRead {
 			toRead = remaining

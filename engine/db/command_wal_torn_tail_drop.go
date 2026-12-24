@@ -315,11 +315,18 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 			return 0, 0, nil, nil, nil, fcErr
 		}
 	}
+	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
+	if handled, err := recoverPrimaryJointSwapWithRegistryV6(opts.Dir, true, valueLogIdentityPins, nil); handled || err != nil {
+		valueLogIdentityPins.Close()
+		return 0, 0, nil, nil, nil, errors.Join(err, ErrRecoveryRequired)
+	}
 	idxPath := filepath.Join(opts.Dir, indexFileName)
 	if _, err := os.Stat(idxPath); err != nil {
+		valueLogIdentityPins.Close()
 		return 0, 0, nil, nil, nil, err
 	}
 	if err := resolveIndexChunkSize(&opts); err != nil {
+		valueLogIdentityPins.Close()
 		return 0, 0, nil, nil, nil, err
 	}
 	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
@@ -327,11 +334,11 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 		PrefetchOnRead: opts.PagerPrefetchOnRead,
 	})
 	if err != nil {
+		valueLogIdentityPins.Close()
 		return 0, 0, nil, nil, nil, err
 	}
 	p.SetVerifyOnRead(opts.VerifyOnRead)
 
-	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	layout := resolveStorageLayout(opts.Dir)
 	vm, err := valuelog.NewReadOnlyManagerForBoundedRecoveryWithStableResourcePinRegistry(layout.valueVLogDir, valueLogIdentityPins)
 	if err != nil {
@@ -347,6 +354,12 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 		valueLogIdentityPins.Close()
 		_ = p.Close()
 		return 0, 0, nil, nil, nil, wrapReadOnlyValueLogRecoveryError(err)
+	}
+	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
+		_ = vm.Close()
+		valueLogIdentityPins.Close()
+		_ = p.Close()
+		return 0, 0, nil, nil, nil, err
 	}
 
 	alloc := freelist.New(p, 0)

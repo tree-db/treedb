@@ -2631,12 +2631,20 @@ func InspectLogicalTailPhysicalRange(path string, logicalOffset int64) (physical
 			return 0, 0, true, fmt.Errorf("%w: fixed WAL has non-terminal incomplete extent at logical=%d", ErrCorrupt, state.extents[i].logical)
 		}
 	}
+	if state.dirtyRelaxedTail {
+		return 0, 0, true, fmt.Errorf("%w: fixed WAL has dirty relaxed tail", ErrCorrupt)
+	}
 	last := state.extents[lastIdx]
 	if last.logical != logicalOffset || state.incomplete[last.logical] == nil {
 		return 0, 0, true, fmt.Errorf("%w: fixed WAL terminal extent logical=%d does not match requested offset=%d", ErrCorrupt, last.logical, logicalOffset)
 	}
 	end := last.end
 	if state.v4 {
+		// Verify no valid current-identity witness exists in [last.end, capacity)
+		// before approving a TDBWAL4 tail replacement that zeroes through capacity.
+		if err := ensureNoCurrentIdentityWitnessBeyond(f, state.identity, last.end, state.capacity); err != nil {
+			return 0, 0, true, err
+		}
 		// TruncateLogicalFile atomically replaces the container with a fresh
 		// image zeroing [last.physical, state.capacity), so for TDBWAL4 report
 		// the full physical tail replaced by apply (including any stale
@@ -2647,6 +2655,37 @@ func InspectLogicalTailPhysicalRange(path string, logicalOffset int64) (physical
 		return 0, 0, true, ErrCorrupt
 	}
 	return last.physical, end, true, nil
+}
+
+// ensureNoCurrentIdentityWitnessBeyond scans [start, capacity) at 32-byte
+// alignment (covering 64-byte fixedWALAlignment) for any valid current-identity
+// extent header or footer witness in a TDBWAL4 container.
+func ensureNoCurrentIdentityWitnessBeyond(f *os.File, identity [16]byte, start, capacity int64) error {
+	const step = int64(32)
+	scanStart := (start + step - 1) &^ (step - 1)
+	if scanStart+fixedWALWitnessSize > capacity {
+		return nil
+	}
+	const chunkSize = int64(64 << 10)
+	buf := make([]byte, chunkSize+fixedWALWitnessSize)
+	for base := scanStart; base+fixedWALWitnessSize <= capacity; base += chunkSize {
+		readLen := min(chunkSize+fixedWALWitnessSize, capacity-base)
+		if _, err := io.ReadFull(io.NewSectionReader(f, base, readLen), buf[:readLen]); err != nil {
+			return err
+		}
+		limit := min(chunkSize, readLen-fixedWALWitnessSize+1)
+		for rel := int64(0); rel < limit; rel += step {
+			w := buf[rel : rel+fixedWALWitnessSize]
+			off := base + rel
+			if validFixedWALWitness(w, fixedWALExtentMagic, identity, off) {
+				return fmt.Errorf("%w: TDBWAL4 contains current-identity extent witness beyond terminal tail at %d", ErrCorrupt, off)
+			}
+			if bytes.Equal(w[:8], fixedWALEndMagic[:]) && bytes.Equal(w[8:24], identity[:]) && validFixedWALWitnessBodyCRC(w) {
+				return fmt.Errorf("%w: TDBWAL4 contains current-identity footer witness beyond terminal tail at %d", ErrCorrupt, off)
+			}
+		}
+	}
+	return nil
 }
 
 // InspectLogicalTailRawBytes reads the exact physical raw bytes that would be

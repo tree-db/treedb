@@ -219,6 +219,12 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 						return nil, nil, lsnErr
 					}
 					if tailEnv.LSN > appliedLSN {
+						if tailEnv.DurabilityClass == commitlog.CommandDurabilityDurable {
+							if valErr := commitlog.ValidateStreamTerminalTornTail(segment.path, start, maxSegmentBytes); valErr != nil {
+								_ = reader.Close()
+								return nil, nil, valErr
+							}
+						}
 						frames = append(frames, commandWALV2PhysicalFrame{
 							Envelope: tailEnv,
 							Coordinate: commandWALV2Coordinate{

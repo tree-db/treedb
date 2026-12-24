@@ -761,6 +761,22 @@ func TestTornDurableTail_RefusesWhenHigherLSNOrBelowFrontier(t *testing.T) {
 			t.Fatalf("WriteFile(seg10): %v", err)
 		}
 
+		// Open() must fail closed with plain ErrCorrupt (NOT
+		// *CommandWALTornDurableTailError) when an inflated outer length hides
+		// a complete successor frame.
+		if reopened, openErr := Open(opts); openErr == nil {
+			_ = reopened.Close()
+			t.Fatalf("Open(inflated outer length) unexpectedly succeeded")
+		} else {
+			if !errors.Is(openErr, commitlog.ErrCorrupt) {
+				t.Fatalf("Open(inflated outer length) err=%v want commitlog.ErrCorrupt", openErr)
+			}
+			var tornErr *CommandWALTornDurableTailError
+			if errors.As(openErr, &tornErr) {
+				t.Fatalf("Open(inflated outer length) returned *CommandWALTornDurableTailError: %v", openErr)
+			}
+		}
+
 		if _, err := InspectTerminalTornDurableWALRecord(opts); !errors.Is(err, commitlog.ErrCorrupt) {
 			t.Fatalf("Inspect(inflated outer length) err=%v want commitlog.ErrCorrupt", err)
 		}

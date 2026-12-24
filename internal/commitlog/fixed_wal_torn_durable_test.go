@@ -217,4 +217,58 @@ func TestFixedWALTDBWAL4_TornDurableExtentOverStaleReuseBytes(t *testing.T) {
 	if !bytes.Equal(raw, base[ext2Pos:capacity]) {
 		t.Fatalf("InspectLogicalTailRawBytes(TDBWAL4) raw mismatch (len=%d want %d)", len(raw), capacity-ext2Pos)
 	}
+
+	// If a valid current-identity witness exists beyond ext2End (e.g. after a
+	// gap), InspectLogicalTailPhysicalRange must refuse with ErrCorrupt.
+	withLaterWitness := bytes.Clone(base)
+	laterPos := fixedWALAlign(ext2End + 256)
+	laterRec := tdbwal4RecycleEncodeFrameRecord(t, 3, CommandDurabilityDurable, 128)
+	tdbwal4RecycleWriteExtent(t, withLaterWitness, idNew, laterPos, int64(len(rec1)+len(rec2)), laterRec, 3)
+	laterPath := filepath.Join(t.TempDir(), "tdbwal4-later-current-witness.log")
+	if err := os.WriteFile(laterPath, withLaterWitness, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := InspectLogicalTailPhysicalRange(laterPath, int64(len(rec1))); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("InspectLogicalTailPhysicalRange(TDBWAL4 with later current-identity witness) err=%v want ErrCorrupt", err)
+	}
+}
+
+func TestInspectLogicalTailPhysicalRange_RefusesDirtyRelaxedTail(t *testing.T) {
+	const capacity = int64(64 << 10)
+	base := make([]byte, capacity)
+
+	var id [16]byte
+	for i := range id {
+		id[i] = byte(0x33 + i)
+	}
+	copy(base[0:8], fixedWALMagic[:])
+	copy(base[8:24], id[:])
+	binary.LittleEndian.PutUint64(base[24:32], uint64(capacity))
+	binary.LittleEndian.PutUint32(base[32:36], crc.Checksum(base[:32]))
+
+	rec1 := tdbwal4RecycleEncodeFrameRecord(t, 1, CommandDurabilityDurable, 128)
+	ext1End, _ := tdbwal4RecycleWriteExtent(t, base, id, fixedWALHeaderSize, 0, rec1, 1)
+
+	rec2 := tdbwal4RecycleEncodeFrameRecord(t, 2, CommandDurabilityDurable, 256)
+	ext2Pos := ext1End
+	ext2End, _ := tdbwal4RecycleWriteExtent(t, base, id, ext2Pos, int64(len(rec1)), rec2, 2)
+
+	// Tear ext2 (keep start witness + 8-byte segmentHeader + 56-byte V2 header,
+	// zero remaining payload + footer).
+	clear(base[ext2Pos+fixedWALWitnessSize+segmentHeaderSize+56 : ext2End])
+
+	// Mark relaxedFrontier at ext2End and place dirty non-zero bytes there so
+	// loadFixedWAL sets state.dirtyRelaxedTail = true.
+	binary.LittleEndian.PutUint64(base[fixedWALRelaxedFrontierOffset:fixedWALRelaxedFrontierOffset+8], uint64(ext2End))
+	base[ext2End] = 0xde
+	base[ext2End+1] = 0xad
+
+	path := filepath.Join(t.TempDir(), "v3-dirty-relaxed-tail.log")
+	if err := os.WriteFile(path, base, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := InspectLogicalTailPhysicalRange(path, int64(len(rec1))); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("InspectLogicalTailPhysicalRange(dirtyRelaxedTail) err=%v want ErrCorrupt", err)
+	}
 }

@@ -5740,6 +5740,9 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 		db.setLeafGenerationManifestLocked(leafManifest)
 		post.persistLeafGenerationManifest = !opts.leafManifestAlreadyPersistent
 		post.persistLeafGenerationIndexesOnly = opts.leafManifestAlreadyPersistent
+		if post.persistLeafGenerationManifest {
+			db.leafGenerationManifestDirty.Store(true)
+		}
 		post.persistLeafGenerationManifestView = leafManifest
 		post.persistLeafGenerationRawFileIDs = append(post.persistLeafGenerationRawFileIDs[:0], leafManifestRawFileIDs...)
 		leafGenerationView = db.leafGenerationViewForManifest(leafManifest)
@@ -5751,8 +5754,11 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 			return poisonVisibleInstall(err)
 		}
 		if stagedLeafManifest.changed {
+			db.setLeafGenerationManifestLocked(stagedLeafManifest.manifest)
+			db.leafGenerationManifestDirty.Store(true)
 			leafGenerationView = db.leafGenerationViewForManifest(stagedLeafManifest.manifest)
 			post.persistLeafGenerationManifest = true
+			post.persistLeafGenerationIndexesOnly = false
 			post.persistLeafGenerationManifestView = stagedLeafManifest.manifest
 			post.persistLeafGenerationStateView = leafGenerationView
 			post.persistLeafGenerationRawFileIDs = append(post.persistLeafGenerationRawFileIDs, stagedLeafManifest.rawFileIDs...)
@@ -5844,6 +5850,10 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	if opts.recordVacuumMutation != nil {
 		opts.recordVacuumMutation()
 	}
+	if len(post.clearLeafGenerationPendingFileIDs) > 0 {
+		db.clearLeafGenerationPendingFileIDs(post.clearLeafGenerationPendingFileIDs)
+		post.clearLeafGenerationPendingFileIDs = nil
+	}
 	if hasInlineManifest {
 		db.inlineLeafManifest = nil
 		_ = inline.update.finish(true)
@@ -5905,56 +5915,41 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 			persistErr                 error
 			pendingErr                 error
 			clearPending               bool
-			assignPersisted            bool
-			manifestPersisted          bool
 			persistRecordLengthFileIDs []uint32
 		)
 		db.commitMu.Lock()
 		if post.persistLeafGenerationManifest {
-			db.durablePublishMu.Lock()
-			db.mu.RLock()
-			currentManifest := db.leafGenerationManifest
-			db.mu.RUnlock()
-			currentState := db.state.Load()
-			switch {
-			case currentManifest == post.persistLeafGenerationManifestView:
-				manifestPersisted = true
-			case post.persistLeafGenerationStateView != nil && currentState != nil && currentState.LeafGenerations == post.persistLeafGenerationStateView:
-				manifestPersisted = true
-				assignPersisted = true
-			}
-			if manifestPersisted {
-				if post.sync {
-					persistErr = db.replaceLeafGenerationManifest(post.persistLeafGenerationManifestView)
+			if post.sync {
+				db.durablePublishMu.Lock()
+				db.mu.RLock()
+				currentManifest := db.leafGenerationManifest
+				var snapshot *leafGenerationManifest
+				if currentManifest == post.persistLeafGenerationManifestView && currentManifest != nil {
+					snapshot = currentManifest.clone()
+				}
+				db.mu.RUnlock()
+				if snapshot != nil {
+					persistErr = db.replaceLeafGenerationManifest(snapshot)
 					if persistErr == nil {
-						db.leafGenerationManifestDirty.Store(false)
-						clearPending = len(post.clearLeafGenerationPendingFileIDs) > 0
-						if assignPersisted {
-							db.mu.Lock()
-							if state := db.state.Load(); state != nil && state.LeafGenerations == post.persistLeafGenerationStateView {
-								db.setLeafGenerationManifestLocked(post.persistLeafGenerationManifestView)
-							}
-							db.mu.Unlock()
-						}
-					}
-				} else {
-					// Operational manifest updates on relaxed commits are deferred
-					// until a sync commit, Checkpoint, Close, or leaf-generation
-					// maintenance call. Crash reopen reconciles any unrecorded
-					// leaf-log segments directly from disk.
-					clearPending = len(post.clearLeafGenerationPendingFileIDs) > 0
-					if assignPersisted {
 						db.mu.Lock()
-						if state := db.state.Load(); state != nil && state.LeafGenerations == post.persistLeafGenerationStateView {
-							db.setLeafGenerationManifestLocked(post.persistLeafGenerationManifestView)
+						if db.leafGenerationManifest == currentManifest {
+							db.setLeafGenerationManifestLocked(snapshot)
+							db.leafGenerationManifestDirty.Store(false)
 						}
 						db.mu.Unlock()
 					}
-					db.leafGenerationManifestDirty.Store(true)
 				}
+				db.durablePublishMu.Unlock()
 			}
-			db.durablePublishMu.Unlock()
-			if manifestPersisted && persistErr == nil {
+			// Both in-memory manifest installation and dirty marking happen
+			// atomically with DBState activation under db.mu while holding
+			// durablePublishMu. Even if a subsequent publisher has already
+			// advanced db.leafGenerationManifest past this snapshot, it was
+			// derived from this snapshot (so sync commits flush the superset
+			// via flushDeferredLeafGenerationManifest below), and the sealed
+			// raw file IDs from this transition still need their sidecar work.
+			if persistErr == nil {
+				clearPending = len(post.clearLeafGenerationPendingFileIDs) > 0
 				if post.sync {
 					persistRecordLengthFileIDs = post.persistLeafGenerationRawFileIDs
 				} else {

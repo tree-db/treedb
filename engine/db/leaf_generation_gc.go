@@ -1000,6 +1000,7 @@ func (db *DB) pruneDeletedLeafGenerations(lockMaintenance bool) (generationsDele
 	}
 	db.mu.Lock()
 	db.setLeafGenerationManifestLocked(prunedManifest)
+	db.leafGenerationManifestDirty.Store(false)
 	db.mu.Unlock()
 	if err := db.publishLeafGenerationState(false); err != nil {
 		return 0, 0, err

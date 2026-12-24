@@ -38,6 +38,7 @@ type cowBulkRun struct {
 	minKey    string
 	maxKey    string
 	entries   []cowDeltaEntry
+	bloom     cowBulkBloom
 	tier      uint8
 	rawInline bool // when true, entries[i].value stores raw FlagInline payload bytes with Ptr=={}, Revision==0
 }
@@ -47,6 +48,7 @@ type cowBulkRun struct {
 // or copying payloads inside the serialized writer lock.
 type COWPrebuiltBulk struct {
 	entries       []cowDeltaEntry
+	bloom         cowBulkBloom
 	minKey        string
 	maxKey        string
 	payloadCharge uint64
@@ -105,7 +107,11 @@ func MeasureCOWPrebuiltBulk(entries []COWMutation) (payloadCharge, sliceCharge u
 	if !pok {
 		return 0, 0, false
 	}
-	return payload, cowDeltaCharge(len(entries)), true
+	sliceCharge, sok := cowAdd(cowDeltaCharge(len(entries)), cowBulkBloomCharge(len(entries)))
+	if !sok {
+		return 0, 0, false
+	}
+	return payload, sliceCharge, true
 }
 
 //go:noinline
@@ -396,10 +402,11 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 		}
 		return &COWPrebuiltBulk{
 			entries:       runEntries,
+			bloom:         cowBulkBloomBuildEntries(runEntries),
 			minKey:        runEntries[0].key,
 			maxKey:        runEntries[len(runEntries)-1].key,
 			payloadCharge: payloadCharge,
-			sliceCharge:   cowDeltaCharge(len(entries)),
+			sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 			logicalDelta:  logicalDelta,
 		}
 	}
@@ -459,10 +466,11 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 	}
 	return &COWPrebuiltBulk{
 		entries:       runEntries,
+		bloom:         cowBulkBloomBuildEntries(runEntries),
 		minKey:        runEntries[0].key,
 		maxKey:        runEntries[len(runEntries)-1].key,
 		payloadCharge: payloadCharge,
-		sliceCharge:   cowDeltaCharge(len(entries)),
+		sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 		logicalDelta:  logicalDelta,
 	}
 }
@@ -545,10 +553,11 @@ func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge, owned
 	}
 	return &COWPrebuiltBulk{
 		entries:       runEntries,
+		bloom:         cowBulkBloomBuildEntries(runEntries),
 		minKey:        runEntries[0].key,
 		maxKey:        runEntries[len(runEntries)-1].key,
 		payloadCharge: payloadCharge,
-		sliceCharge:   cowDeltaCharge(len(entries)),
+		sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 		logicalDelta:  logicalDelta,
 		rawInline:     true,
 	}
@@ -593,10 +602,11 @@ func cowBulkRunsRawInlineNormalizeCharge(runs []cowBulkRun) (uint64, bool) {
 }
 
 type cowBulkRuns struct {
-	runs   []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
-	count  int          // sum of len(run.entries) across all runs
-	minKey string
-	maxKey string
+	runs       []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
+	count      int          // sum of len(run.entries) across all runs
+	minKey     string
+	maxKey     string
+	inlineRuns [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
 }
 
 type cowBulkAppendPlan struct {
@@ -605,12 +615,16 @@ type cowBulkAppendPlan struct {
 	outRuns     int
 	outTier     uint8
 	compact     bool
+	bloomCharge uint64
 	nodeCharge  uint64
 }
 
 func cowBulkRunsHeaderCharge(numRuns int) uint64 {
-	return cowAllocation(uint64(unsafe.Sizeof(cowBulkRuns{}))) +
-		cowAllocation(uint64(numRuns)*uint64(unsafe.Sizeof(cowBulkRun{})))
+	charge := cowAllocation(uint64(unsafe.Sizeof(cowBulkRuns{})))
+	if numRuns > len(cowBulkRuns{}.inlineRuns) {
+		charge += cowAllocation(uint64(numRuns) * uint64(unsafe.Sizeof(cowBulkRun{})))
+	}
+	return charge
 }
 
 func (b *cowBulkRuns) len() int {
@@ -627,8 +641,14 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 	if cowKeyCompare(b.maxKey, key) < 0 || cowKeyCompare(b.minKey, key) > 0 {
 		return cowDeltaEntry{}, false, false
 	}
+	h := cowBulkBloomHashBytes(key)
+	wordHash := uint(h >> 16)
+	mask := cowBulkBloomMask(uint32(h))
 	for i := len(b.runs) - 1; i >= 0; i-- {
 		run := &b.runs[i]
+		if !run.bloom.mayContainPrepared(wordHash, mask) {
+			continue
+		}
 		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
 			continue
 		}
@@ -694,7 +714,12 @@ func cowBulkPlanAppend(old *cowBulkRuns, batchLen int) (cowBulkAppendPlan, bool)
 	}
 	header := cowBulkRunsHeaderCharge(outRuns)
 	sliceBytes := cowDeltaCharge(mergeMaxLen)
-	nodeCharge, ok := cowAdd(header, sliceBytes)
+	bloomBytes := cowBulkBloomCharge(mergeMaxLen)
+	structBytes, ok := cowAdd(header, sliceBytes)
+	if !ok {
+		return cowBulkAppendPlan{}, false
+	}
+	nodeCharge, ok := cowAdd(structBytes, bloomBytes)
 	if !ok {
 		return cowBulkAppendPlan{}, false
 	}
@@ -704,6 +729,7 @@ func cowBulkPlanAppend(old *cowBulkRuns, batchLen int) (cowBulkAppendPlan, bool)
 		outRuns:     outRuns,
 		outTier:     tier,
 		compact:     mergeStart < len(oldRuns),
+		bloomCharge: bloomBytes,
 		nodeCharge:  nodeCharge,
 	}, true
 }
@@ -867,6 +893,7 @@ func cowBulkBuildAppend(
 	var added int
 	var logicalDelta cowLogicalDelta
 	var builtRun cowBulkRun
+	var actualBloom uint64
 
 	if !plan.compact {
 		if prebuilt != nil {
@@ -883,10 +910,20 @@ func cowBulkBuildAppend(
 					logicalDelta.replaceWithRaw(len(e.Key), de.value, prebuilt.rawInline, true, prev, prevRaw, hasPrev)
 				}
 			}
+			var runBloom cowBulkBloom
+			if plan.bloomCharge > 0 {
+				if len(prebuilt.bloom.words) > 0 {
+					runBloom = prebuilt.bloom
+				} else {
+					runBloom = cowBulkBloomBuildEntries(prebuilt.entries)
+				}
+				actualBloom = cowBulkBloomCharge(len(prebuilt.entries))
+			}
 			builtRun = cowBulkRun{
 				minKey:    prebuilt.minKey,
 				maxKey:    prebuilt.maxKey,
 				entries:   prebuilt.entries,
+				bloom:     runBloom,
 				tier:      plan.outTier,
 				rawInline: prebuilt.rawInline,
 			}
@@ -901,10 +938,16 @@ func cowBulkBuildAppend(
 				}
 				logicalDelta.replaceWithRaw(len(e.Key), de.value, false, true, prev, prevRaw, hasPrev)
 			}
+			var runBloom cowBulkBloom
+			if plan.bloomCharge > 0 {
+				runBloom = cowBulkBloomBuildEntries(runEntries)
+				actualBloom = cowBulkBloomCharge(len(runEntries))
+			}
 			builtRun = cowBulkRun{
 				minKey:  runEntries[0].key,
 				maxKey:  runEntries[len(runEntries)-1].key,
 				entries: runEntries,
+				bloom:   runBloom,
 				tier:    plan.outTier,
 			}
 		}
@@ -947,10 +990,16 @@ func cowBulkBuildAppend(
 		merged := cowBulkMergePrebuiltDisjoint(mergeTail, mergePB, plan.mergeMaxLen)
 		added = len(prebuilt.entries)
 		logicalDelta = prebuilt.logicalDelta
+		var runBloom cowBulkBloom
+		if plan.bloomCharge > 0 {
+			runBloom = cowBulkBloomBuildEntries(merged)
+			actualBloom = cowBulkBloomCharge(len(merged))
+		}
 		builtRun = cowBulkRun{
 			minKey:    merged[0].key,
 			maxKey:    merged[len(merged)-1].key,
 			entries:   merged,
+			bloom:     runBloom,
 			tier:      plan.outTier,
 			rawInline: allRawInline,
 		}
@@ -1165,37 +1214,58 @@ func cowBulkBuildAppend(
 			}
 		}
 
+		var runBloom cowBulkBloom
+		if plan.bloomCharge > 0 {
+			runBloom = cowBulkBloomBuildEntries(merged)
+			actualBloom = cowBulkBloomCharge(len(merged))
+		}
 		builtRun = cowBulkRun{
 			minKey:  merged[0].key,
 			maxKey:  merged[len(merged)-1].key,
 			entries: merged,
+			bloom:   runBloom,
 			tier:    plan.outTier,
 		}
 	}
 
-	outRuns := make([]cowBulkRun, plan.outRuns)
-	copy(outRuns, oldRuns[:plan.mergeStart])
-	outRuns[plan.mergeStart] = builtRun
+	var next *cowBulkRuns
+	if plan.outRuns == 1 {
+		next = &cowBulkRuns{
+			count:  len(builtRun.entries),
+			minKey: builtRun.minKey,
+			maxKey: builtRun.maxKey,
+		}
+		next.inlineRuns[0] = builtRun
+		next.runs = next.inlineRuns[:1]
+	} else {
+		outRuns := make([]cowBulkRun, plan.outRuns)
+		copy(outRuns, oldRuns[:plan.mergeStart])
+		outRuns[plan.mergeStart] = builtRun
 
-	totalCount := 0
-	minKey := outRuns[0].minKey
-	maxKey := outRuns[0].maxKey
-	for i := range outRuns {
-		totalCount += len(outRuns[i].entries)
-		if outRuns[i].minKey < minKey {
-			minKey = outRuns[i].minKey
+		totalCount := 0
+		minKey := outRuns[0].minKey
+		maxKey := outRuns[0].maxKey
+		for i := range outRuns {
+			totalCount += len(outRuns[i].entries)
+			if outRuns[i].minKey < minKey {
+				minKey = outRuns[i].minKey
+			}
+			if outRuns[i].maxKey > maxKey {
+				maxKey = outRuns[i].maxKey
+			}
 		}
-		if outRuns[i].maxKey > maxKey {
-			maxKey = outRuns[i].maxKey
+		next = &cowBulkRuns{
+			runs:   outRuns,
+			count:  totalCount,
+			minKey: minKey,
+			maxKey: maxKey,
 		}
 	}
-	next := &cowBulkRuns{
-		runs:   outRuns,
-		count:  totalCount,
-		minKey: minKey,
-		maxKey: maxKey,
+	actualCharge := plan.nodeCharge
+	if plan.bloomCharge > 0 {
+		actualCharge = plan.nodeCharge - plan.bloomCharge + actualBloom
 	}
-	return next, added, logicalDelta, plan.nodeCharge
+	return next, added, logicalDelta, actualCharge
 }
 
 //go:noinline

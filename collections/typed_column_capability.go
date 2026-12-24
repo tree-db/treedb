@@ -419,9 +419,6 @@ func validateTypedColumnProductionDenseNumericVectorDefinition(field TypedStorag
 	if def.FixedWidthElements != field.ElementsPerRow {
 		return fmt.Errorf("%w: %s field %q fixed_width_elements=%d want elements_per_row=%d", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path, def.FixedWidthElements, field.ElementsPerRow)
 	}
-	if def.Compression != typedcolumn.CompressionNone {
-		return fmt.Errorf("%w: compression %s is unsupported for field %q value_type=%s", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path, field.ValueType)
-	}
 	return nil
 }
 
@@ -440,9 +437,6 @@ func validateTypedColumnProductionFixedBytesDefinition(field TypedStorageField, 
 	}
 	if def.BitsPerElement != 0 {
 		return fmt.Errorf("%w: byte_vector field %q bits_per_element=%d want 0", errTypedColumnProductionLayoutUnsupported, field.Path, def.BitsPerElement)
-	}
-	if def.Compression != typedcolumn.CompressionNone {
-		return fmt.Errorf("%w: compression %s is unsupported for field %q value_type=%s", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path, field.ValueType)
 	}
 	return nil
 }
@@ -470,9 +464,6 @@ func validateTypedColumnProductionPackedUintVectorDefinition(field TypedStorageF
 	if def.BitsPerElement != wantBits {
 		return fmt.Errorf("%w: %s field %q bits_per_element=%d want %d", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path, def.BitsPerElement, wantBits)
 	}
-	if def.Compression != typedcolumn.CompressionNone {
-		return fmt.Errorf("%w: compression %s is unsupported for field %q value_type=%s", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path, field.ValueType)
-	}
 	return nil
 }
 
@@ -489,9 +480,6 @@ func validateTypedColumnProductionPrimitiveScalarDefinition(field TypedStorageFi
 	}
 	if def.FixedWidthElements != 0 {
 		return fmt.Errorf("%w: %s field %q requires fixed_width_elements=0", errTypedColumnProductionLayoutUnsupported, field.ValueType, field.Path)
-	}
-	if def.Compression != typedcolumn.CompressionNone {
-		return fmt.Errorf("%w: compression %s is unsupported for field %q value_type=%s", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path, field.ValueType)
 	}
 	return nil
 }
@@ -547,11 +535,25 @@ func validateTypedColumnProductionCompressionForField(field TypedStorageField, d
 		return err
 	}
 	switch field.ValueType {
-	case ColumnStoreValueBool, ColumnStoreValueString:
+	case ColumnStoreValueBool,
+		ColumnStoreValueString,
+		ColumnStoreValueBytes,
+		ColumnStoreValueInt8,
+		ColumnStoreValueUint8,
+		ColumnStoreValueInt16,
+		ColumnStoreValueUint16,
+		ColumnStoreValueInt32,
+		ColumnStoreValueUint32,
+		ColumnStoreValueInt64,
+		ColumnStoreValueUint64,
+		ColumnStoreValueFloat16,
+		ColumnStoreValueBFloat16,
+		ColumnStoreValueFloat32,
+		ColumnStoreValueDouble:
 		return nil
-	case ColumnStoreValueInt64:
-		if field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && !field.Nullable {
-			return fmt.Errorf("%w: compression %s is unsupported for fixed-width field %q value_type=%s", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path, field.ValueType)
+	case ColumnStoreValueFloat32Vector:
+		if def.Encoding != typedcolumn.EncodingByteSplitFloat32Vector {
+			return fmt.Errorf("%w: compression %s is unsupported for raw float32_vector field %q", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path)
 		}
 		return nil
 	default:
@@ -564,10 +566,15 @@ func typedColumnProductionEncodingKnown(encoding typedcolumn.Encoding) bool {
 	case typedcolumn.EncodingRawInt64,
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
+		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingPCO,
 		typedcolumn.EncodingNullableInt64,
 		typedcolumn.EncodingBoolBitpackRLE,
 		typedcolumn.EncodingLowCardinalityUint32,
 		typedcolumn.EncodingRawFloat32Vector,
+		typedcolumn.EncodingByteSplitFloat32Vector,
+		typedcolumn.EncodingByteSplitFloat16Vector,
+		typedcolumn.EncodingByteSplitBFloat16Vector,
 		typedcolumn.EncodingRawUint32Dense,
 		typedcolumn.EncodingRawFloat32,
 		typedcolumn.EncodingRawFloat64,

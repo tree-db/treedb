@@ -9,7 +9,6 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -679,12 +678,6 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 	}
 	imageStart := time.Now()
 	imageOpts := typedColumnPublicationImageOptions(part)
-	if !imageOpts.SectionAutoCodec && imageOpts.SectionCompression == typedcolumn.CompressionZSTD {
-		// L0 ingest uses SpeedFastest for explicit ZSTD sections to avoid
-		// zstd.doubleFastEncoder CPU and ~16 MiB/worker live encoder state.
-		imageOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
-		imageOpts.SectionZSTDLevelSet = true
-	}
 	img, err := typedcolumn.PrepareColumnPartImage(part.Part, imageOpts)
 	if err != nil {
 		return nil, err
@@ -725,6 +718,7 @@ func (p *preparedTypedColumnPartImage) finalize(partID uint64) (typedColumnPartI
 
 func typedColumnPublicationImageOptions(part *typedColumnAdapterPart) typedcolumn.ColumnPartImageOptions {
 	imageOpts := part.imageOptions()
+	imageOpts.AllowFSSTDictionaries = true
 	if typedColumnPublicationShouldUsePerColumnDictBlocks(part) {
 		imageOpts.PerColumnDictionaryBlocks = true
 	}

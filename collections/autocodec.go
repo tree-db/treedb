@@ -21,6 +21,27 @@ const (
 	CompressionGoalOff          = backenddb.CompressionGoalOff
 )
 
+// CompressionBalanceProfile selects a semantic compression balance profile
+// shared across value logs, outer leaves, WAL, and typed columnar storage.
+type CompressionBalanceProfile = backenddb.CompressionBalanceProfile
+
+const (
+	CompressionBalanceAuto                       = backenddb.CompressionBalanceAuto
+	CompressionBalanceFastestPreferSpeed         = backenddb.CompressionBalanceFastestPreferSpeed
+	CompressionBalanceReadLatency                = backenddb.CompressionBalanceReadLatency
+	CompressionBalanceBalancedPreferFast         = backenddb.CompressionBalanceBalancedPreferFast
+	CompressionBalanceBalanced                   = backenddb.CompressionBalanceBalanced
+	CompressionBalanceReadHeavyFullSection       = backenddb.CompressionBalanceReadHeavyFullSection
+	CompressionBalanceBestCompressionBoundedSlow = backenddb.CompressionBalanceBestCompressionBoundedSlow
+	CompressionBalanceOff                        = backenddb.CompressionBalanceOff
+)
+
+// ParseCompressionBalanceProfile parses a canonical CompressionBalanceProfile
+// name or documented alias.
+func ParseCompressionBalanceProfile(raw string) (CompressionBalanceProfile, error) {
+	return backenddb.ParseCompressionBalanceProfile(raw)
+}
+
 // AutoCodecTier selects the columnar storage lifecycle tier used when resolving
 // CompressionGoal in EncodeAutoBlock.
 type AutoCodecTier uint8
@@ -54,7 +75,7 @@ func (t AutoCodecTier) String() string {
 func toInternalAutoCodecTier(tier AutoCodecTier) (compresspolicy.LifecycleTier, error) {
 	switch tier {
 	case AutoCodecTierDefault:
-		return compresspolicy.TierGen0HotValue, nil
+		return compresspolicy.TierGen0ColumnL0, nil
 	case AutoCodecTierL0:
 		return compresspolicy.TierGen0ColumnL0, nil
 	case AutoCodecTierL1:
@@ -145,12 +166,60 @@ const (
 // fields fall back to goal/profile defaults.
 type AutoCodecOptions struct {
 	Profile               AutoCodecProfile
+	BalanceProfile        CompressionBalanceProfile
 	CompressionGoal       CompressionGoal
 	Tier                  AutoCodecTier
 	MinCompressBytes      int
 	MinSavingsRatio       float64
 	ZSTDExtraSavingsRatio float64
 	MaxDecodeBytes        int
+}
+
+func intentForBalanceProfile(bp CompressionBalanceProfile, tier compresspolicy.LifecycleTier) (compresspolicy.Intent, bool) {
+	p := compresspolicy.BalanceProfile(bp)
+	if !p.Valid() {
+		return compresspolicy.Intent{}, false
+	}
+	effTier := tier
+	switch p {
+	case compresspolicy.BalanceOff:
+		return compresspolicy.Intent{Goal: compresspolicy.GoalOff, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceFastestPreferSpeed:
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen0ColumnL0
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalWriteSpeed, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceReadLatency:
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen0ColumnL0
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalReadLatency, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceBalancedPreferFast:
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen1ColumnL1
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceBalanced:
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen1WarmRewrite
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceReadHeavyFullSection:
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen1ColumnL1
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: effTier, BalanceProfile: p}, true
+	case compresspolicy.BalanceBestCompressionBoundedSlow:
+		if effTier == 0 {
+			effTier = compresspolicy.TierColdCompact
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: effTier, BalanceProfile: p}, true
+	default: // BalanceAuto
+		if effTier == 0 {
+			effTier = compresspolicy.TierGen0ColumnL0
+		}
+		return compresspolicy.Intent{Goal: compresspolicy.GoalAuto, Tier: effTier, BalanceProfile: compresspolicy.BalanceAuto}, true
+	}
 }
 
 func toInternalAutoCodecProfile(profile AutoCodecProfile) (typedcolumn.AutoCodecProfile, error) {
@@ -202,7 +271,26 @@ func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []
 		ZSTDExtraSavingsRatio: opts.ZSTDExtraSavingsRatio,
 		MaxDecodeBytes:        opts.MaxDecodeBytes,
 	}
-	if opts.CompressionGoal != CompressionGoalAuto || opts.Tier != AutoCodecTierDefault {
+	if opts.BalanceProfile != CompressionBalanceAuto {
+		if !opts.BalanceProfile.Valid() {
+			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
+		}
+		var tier compresspolicy.LifecycleTier
+		if opts.Tier != AutoCodecTierDefault {
+			var err error
+			tier, err = toInternalAutoCodecTier(opts.Tier)
+			if err != nil {
+				return AutoBlockCodecRaw, nil, err
+			}
+		}
+		intent, ok := intentForBalanceProfile(opts.BalanceProfile, tier)
+		if !ok {
+			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
+		}
+		internalOpts.HasGoal = true
+		internalOpts.Goal = intent.Goal
+		internalOpts.Tier = intent.Tier
+	} else if opts.CompressionGoal != CompressionGoalAuto || opts.Tier != AutoCodecTierDefault {
 		goal := compresspolicy.CompressionGoal(opts.CompressionGoal)
 		if !goal.Valid() {
 			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec compression goal %d", opts.CompressionGoal)

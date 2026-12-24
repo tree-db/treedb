@@ -133,6 +133,10 @@ type columnAggregateMetadataAccumulator struct {
 }
 
 func encodeColumnAggregateMetadataAsset(asset columnAggregateMetadataAsset) ([]byte, error) {
+	return encodeColumnAggregateMetadataAssetWithPolicy(asset, CompressionBalanceAuto, CompressionGoalAuto)
+}
+
+func encodeColumnAggregateMetadataAssetWithPolicy(asset columnAggregateMetadataAsset, balanceProfile CompressionBalanceProfile, goal CompressionGoal) ([]byte, error) {
 	if asset.Collection == "" || asset.Namespace == "" || asset.AggregateName == "" || asset.GroupColumn == "" {
 		return nil, errors.New("collections: aggregate metadata asset requires collection, namespace, name, and group column")
 	}
@@ -148,7 +152,7 @@ func encodeColumnAggregateMetadataAsset(asset columnAggregateMetadataAsset) ([]b
 	}
 	codec := tcamV5CodecRaw
 	encodedPayload := rawPayload
-	if len(rawPayload) >= tcamV5MinCompressBytes {
+	if balanceProfile != CompressionBalanceOff && goal != CompressionGoalOff && len(rawPayload) >= tcamV5MinCompressBytes {
 		comp, ok, compErr := compressTCAMV5PayloadMinLZ(rawPayload)
 		if compErr != nil {
 			return nil, compErr

@@ -708,11 +708,13 @@ func BenchmarkColumnRetainedSemanticStreamV2ClusteredStorageBytes(b *testing.B) 
 func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name        string
-		compression ColumnStoreTypedColumnCompression
-		wantMagic   []byte
+		name               string
+		compression        ColumnStoreTypedColumnCompression
+		sectionCompression ColumnStoreTypedColumnCompression
+		wantMagic          []byte
 	}{
-		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
+		{name: "default_auto_minlz", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockMinLZMagic},
+		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, sectionCompression: ColumnStoreTypedColumnCompressionZSTD, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
 		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4, wantMagic: columnRetainedSemanticStreamV1BlockLZ4Magic},
 		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy, wantMagic: columnRetainedSemanticStreamV1BlockSnappyMagic},
 		{name: "minlz", compression: TypedColumnCompressionMinLZ, wantMagic: columnRetainedSemanticStreamV1BlockMinLZMagic},
@@ -738,6 +740,9 @@ func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *te
 					csCfg := semanticStreamV2TestConfig()
 					csCfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
 					csCfg.TypedColumnCompression = tc.compression
+					if tc.sectionCompression != "" {
+						csCfg.TypedColumnSectionCompression = tc.sectionCompression
+					}
 					if _, err := mgr.CreateCollection(&CollectionMeta{
 						Name: "events",
 						Options: CollectionOptions{

@@ -160,10 +160,12 @@ type ColumnSplitColumnSpec struct {
 
 // ColumnSplitWriterOptions configures a ColumnSplitWriter.
 type ColumnSplitWriterOptions struct {
-	Schema       []ColumnSplitColumnSpec
-	BlockRows    int
-	CodecProfile AutoCodecProfile
-	CodecOptions *AutoCodecOptions
+	Schema          []ColumnSplitColumnSpec
+	BlockRows       int
+	CodecProfile    AutoCodecProfile
+	BalanceProfile  CompressionBalanceProfile
+	CompressionGoal CompressionGoal
+	CodecOptions    *AutoCodecOptions
 }
 
 // ColumnSplitColumnWriteStats reports per-column encoding telemetry from
@@ -272,6 +274,7 @@ type columnSplitColBuilder struct {
 // and partition range tables.
 type ColumnSplitWriter struct {
 	blockRows int
+	codecOpts AutoCodecOptions
 	cols      []columnSplitColBuilder
 	colByName map[string]int
 }
@@ -289,9 +292,16 @@ func NewColumnSplitWriter(opts ColumnSplitWriterOptions) (*ColumnSplitWriter, er
 		return nil, fmt.Errorf("collections: ColumnSplit blockRows %d exceeds max %d", blockRows, columnSplitMaxBlockRows)
 	}
 
-	baseCodecOpts := AutoCodecOptions{Profile: opts.CodecProfile}
+	baseCodecOpts := AutoCodecOptions{
+		Profile:         opts.CodecProfile,
+		BalanceProfile:  opts.BalanceProfile,
+		CompressionGoal: opts.CompressionGoal,
+	}
 	if opts.CodecOptions != nil {
 		baseCodecOpts = *opts.CodecOptions
+	}
+	if !baseCodecOpts.BalanceProfile.Valid() {
+		return nil, fmt.Errorf("collections: unsupported ColumnSplit balance profile %d", baseCodecOpts.BalanceProfile)
 	}
 	if _, err := toInternalAutoCodecProfile(baseCodecOpts.Profile); err != nil {
 		return nil, err
@@ -372,6 +382,7 @@ func NewColumnSplitWriter(opts ColumnSplitWriterOptions) (*ColumnSplitWriter, er
 
 	return &ColumnSplitWriter{
 		blockRows: blockRows,
+		codecOpts: baseCodecOpts,
 		cols:      cols,
 		colByName: colByName,
 	}, nil
@@ -1437,7 +1448,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 		stats.TotalBytes = int64(written)
 		return stats, fmt.Errorf("collections: ColumnSplit footer raw size %d exceeds max %d", len(rawFooter), DefaultAutoCodecMaxDecodeBytes)
 	}
-	footerCodec, footerPayload, err := EncodeAutoBlock(compScratch[:0], rawFooter, AutoCodecOptions{Profile: AutoCodecBalanced})
+	footerCodec, footerPayload, err := EncodeAutoBlock(compScratch[:0], rawFooter, w.codecOpts)
 	if err != nil {
 		stats.TotalBytes = int64(written)
 		return stats, fmt.Errorf("collections: encode ColumnSplit footer: %w", err)

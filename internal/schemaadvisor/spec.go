@@ -24,6 +24,7 @@ type SchemaSpec struct {
 type CollectionSpec struct {
 	Name           string          `json:"name"`
 	DocumentFormat string          `json:"document_format,omitempty"` // "json" (default) or "bson"
+	BalanceProfile string          `json:"balance_profile,omitempty"` // optional semantic compression profile
 	Description    string          `json:"description,omitempty"`
 	Fields         []FieldSpec     `json:"fields,omitempty"`
 	Indexes        []IndexSpec     `json:"indexes,omitempty"`

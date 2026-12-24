@@ -19,11 +19,12 @@ import (
 
 // LoadTestOptions controls synthetic data generation and query execution.
 type LoadTestOptions struct {
-	DefaultDocsPerCollection int    // default 5000
-	IterationsPerQuery       int    // default 80
-	Seed                     int64  // default 42
-	ForceFullScan            bool   // ignore secondary indexes (useful for baseline comparison)
-	WorkDir                  string // optional temp dir root
+	DefaultDocsPerCollection int                              // default 5000
+	IterationsPerQuery       int                              // default 80
+	Seed                     int64                            // default 42
+	ForceFullScan            bool                             // ignore secondary indexes (useful for baseline comparison)
+	BalanceProfile           treedb.CompressionBalanceProfile // optional DB-wide semantic compression profile
+	WorkDir                  string                           // optional temp dir root
 }
 
 // QueryBenchmarkResult captures measured performance for one query.
@@ -101,6 +102,7 @@ func RunLoadTest(schema SchemaSpec, workload WorkloadSpec, opts LoadTestOptions)
 	defer os.RemoveAll(tmpDir)
 
 	dbOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, tmpDir)
+	dbOpts.ValueLog.BalanceProfile = opts.BalanceProfile
 	dbOpts.IndexOuterLeavesInValueLog = true
 	dbOpts.ValueLog.PointerThreshold = 512
 	dbOpts.BackgroundCheckpointInterval = -1

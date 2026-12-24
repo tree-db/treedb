@@ -344,6 +344,11 @@ type TextV3WriterOptions struct {
 	// textV3FlagLexBlockFilter when at least one lexicon block exists) so infix,
 	// suffix, and regexp lexicon scans can skip non-matching blocks.
 	BuildLexiconBlockFilter bool
+	// BalanceProfile and CompressionGoal optionally govern T3IX compression;
+	// setting either to Off disables lexicon, position, and footer hot-term
+	// compression.
+	BalanceProfile  CompressionBalanceProfile
+	CompressionGoal CompressionGoal
 }
 
 type textV3DocPosNode struct {
@@ -800,6 +805,15 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	}
 	if posCompressModes > 1 {
 		return 0, errors.New("collections: CompressPositions, CompressPositionsMinLZ, CompressPositionsChunkedMinLZ, and CompressPositionsBitPack256 are mutually exclusive")
+	}
+	if w.opts.BalanceProfile == CompressionBalanceOff || w.opts.CompressionGoal == CompressionGoalOff {
+		w.opts.CompressLexicon = false
+		w.opts.CompressLexiconMinLZ = false
+		w.opts.CompressPositions = false
+		w.opts.CompressPositionsMinLZ = false
+		w.opts.CompressPositionsChunkedMinLZ = false
+		w.opts.CompressPositionsBitPack256 = false
+		w.opts.FooterMinDocFreq = 0
 	}
 	lexBlockSize := w.opts.LexiconBlockTerms
 	if lexBlockSize == 0 {

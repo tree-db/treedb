@@ -1708,7 +1708,9 @@ func decodeTypedColumnPreparedDenseDictionariesSection(raw []byte, modes map[str
 const (
 	typedColumnPreparedDictIndexedFlagDense      uint16 = 1 << 0
 	typedColumnPreparedDictIndexedFlagFrontCoded uint16 = 1 << 1
+	typedColumnPreparedDictIndexedFlagFSST       uint16 = typedcolumn.DictionaryIndexedFlagFSST
 	typedColumnPreparedDictFrontCodedHeaderBytes        = 8
+	typedColumnPreparedDictFSSTHeaderBytes              = 9
 	typedColumnPreparedDictIndexedMinEntryBytes         = 36
 )
 
@@ -1754,7 +1756,10 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 		if err != nil {
 			return typedColumnPreparedDecodedDictionaries{}, err
 		}
-		if flags != 0 && flags != typedColumnPreparedDictIndexedFlagDense && flags != typedColumnPreparedDictIndexedFlagFrontCoded {
+		if flags != 0 &&
+			flags != typedColumnPreparedDictIndexedFlagDense &&
+			flags != typedColumnPreparedDictIndexedFlagFrontCoded &&
+			flags != typedColumnPreparedDictIndexedFlagFSST {
 			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s unsupported flags=0x%x", name, flags)
 		}
 		codecU16, err := dec.u16()
@@ -1805,6 +1810,14 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 			}
 		}
 		switch flags {
+		case typedColumnPreparedDictIndexedFlagFSST:
+			minRaw := uint64(0)
+			if entryCount > 0 {
+				minRaw = uint64(typedColumnPreparedDictFSSTHeaderBytes)
+			}
+			if minRaw > uint64(rawLen) {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed fsst dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		case typedColumnPreparedDictIndexedFlagFrontCoded:
 			minRaw := uint64(0)
 			if entryCount > 0 || rawLen > 0 {
@@ -1874,6 +1887,36 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 			}
 		}
 		blockDec := typedColumnPreparedDictionaryDecoder{data: blockBytes}
+		if entry.flags == typedColumnPreparedDictIndexedFlagFSST {
+			tdMode := typedcolumn.DictionaryDecodeMode{
+				Forward:      mode.Forward,
+				Reverse:      mode.Reverse,
+				ValuesByCode: mode.ValuesByCode,
+			}
+			var tmpOut typedcolumn.DecodedDictionaries
+			if mode.Forward {
+				tmpOut.Forward = make(map[string]map[string]int64, 1)
+			}
+			if mode.Reverse {
+				tmpOut.Reverse = make(map[string]map[int64]string, 1)
+			}
+			if mode.ValuesByCode {
+				tmpOut.ValuesByCode = make(map[string][]string, 1)
+			}
+			if err := typedcolumn.DecodeIndexedFSSTDictionaryColumnBlock(entry.name, blockBytes, entry.entryCount, tdMode, &tmpOut); err != nil {
+				return typedColumnPreparedDecodedDictionaries{}, err
+			}
+			if mode.Forward {
+				out.Forward[entry.name] = tmpOut.Forward[entry.name]
+			}
+			if mode.Reverse {
+				out.Reverse[entry.name] = tmpOut.Reverse[entry.name]
+			}
+			if mode.ValuesByCode {
+				out.ValuesByCode[entry.name] = tmpOut.ValuesByCode[entry.name]
+			}
+			continue
+		}
 		isFrontCoded := entry.flags == typedColumnPreparedDictIndexedFlagFrontCoded
 		isDense := entry.flags&typedColumnPreparedDictIndexedFlagDense != 0 || isFrontCoded
 		var values map[string]int64

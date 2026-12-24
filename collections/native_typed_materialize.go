@@ -1876,7 +1876,10 @@ func nativeTypedIndexedDictionarySectionBounds(asset []byte, section typedcolumn
 		rawLen := binary.LittleEndian.Uint64(payload[off+24 : off+32])
 		off += 32
 
-		if flags != 0 && flags != columnMetaDictIndexedFlagDense && flags != columnMetaDictIndexedFlagFrontCoded {
+		if flags != 0 &&
+			flags != columnMetaDictIndexedFlagDense &&
+			flags != columnMetaDictIndexedFlagFrontCoded &&
+			flags != typedcolumn.DictionaryIndexedFlagFSST {
 			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary unsupported flags=0x%x", flags)
 		}
 		if codecU16 > math.MaxUint8 {
@@ -1902,6 +1905,13 @@ func nativeTypedIndexedDictionarySectionBounds(asset []byte, section typedcolumn
 		entryBound := rawLen
 		if flags == columnMetaDictIndexedFlagFrontCoded {
 			entryBound = columnMetaFrontCodedExpandedBound(rawLen, columnMetaMaxDictSectionRawBytes)
+			if err := nativeTypedCheckedAdd(&entryBound, uint64(entryCount)*4); err != nil {
+				return 0, 0, false, err
+			}
+		} else if flags == typedcolumn.DictionaryIndexedFlagFSST {
+			// Charge CP8's bounded FSST expansion cap (bounding 8x max symbol
+			// expansion plus worst-case framing) against the COW reservation.
+			entryBound = typedcolumn.FSSTDictExpandedBound(rawLen, columnMetaMaxDictSectionRawBytes)
 			if err := nativeTypedCheckedAdd(&entryBound, uint64(entryCount)*4); err != nil {
 				return 0, 0, false, err
 			}

@@ -699,25 +699,20 @@ func TestGlobalSortMerge_DisjointFastPathAndStringLeadingKey(t *testing.T) {
 		})
 	}
 
-	// 2. Overlapping string-leading sort key (ASC & DESC) + compressed/uncompressed spill parity.
-	for _, compress := range []bool{false, true} {
-		for _, desc := range []bool{false, true} {
-			name := fmt.Sprintf("str_lead_compress=%v_desc=%v", compress, desc)
-			t.Run(name, func(t *testing.T) {
-				prevComp := globalSortCompressSpillChunks
-				globalSortCompressSpillChunks = compress
-				defer func() { globalSortCompressSpillChunks = prevComp }()
+	// 2. Overlapping string-leading sort key (ASC & DESC) spill parity.
+	for _, desc := range []bool{false, true} {
+		name := fmt.Sprintf("str_lead_desc=%v", desc)
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := openGlobalSortCompactTestDB(t, dir)
+			defer func() { _ = d.Close() }()
+			mgr := NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
 
-				dir := t.TempDir()
-				d := openGlobalSortCompactTestDB(t, dir)
-				defer func() { _ = d.Close() }()
-				mgr := NewCollectionManager(d)
-				defer func() { _ = mgr.Close() }()
-
-				sortDir := ColumnSortAscending
-				if desc {
-					sortDir = ColumnSortDescending
-				}
+			sortDir := ColumnSortAscending
+			if desc {
+				sortDir = ColumnSortDescending
+			}
 				col := i6FastCompactBuildCollection(
 					t, mgr, "str_lead", true, wideGenericCompactSpecs(),
 					[]ColumnSortKey{{Column: "K1", Direction: sortDir}, {Column: "K0", Direction: sortDir}, {Column: "K2"}},
@@ -747,7 +742,6 @@ func TestGlobalSortMerge_DisjointFastPathAndStringLeadingKey(t *testing.T) {
 					}
 				}
 			})
-		}
 	}
 }
 

@@ -2003,6 +2003,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 
 	var wantCompressionByCol map[string]typedcolumn.Compression
 	var wantAutoProfile string
+	var wantPolicyStamp typedcolumn.ColumnPartImagePolicyStamp
 	wantAutoAllowZSTD := true
 	wantSectionNone := false
 	isAutoTarget := false
@@ -2025,7 +2026,12 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 					if profErr != nil {
 						return columnCompactionScanSummary{}, profErr
 					}
+					stamp, stampErr := resolveTypedColumnPolicyStamp(prepCfg)
+					if stampErr != nil {
+						return columnCompactionScanSummary{}, stampErr
+					}
 					wantAutoProfile = profile
+					wantPolicyStamp = stamp
 					wantAutoAllowZSTD = resolveCompactionAutoCodecAllowsZSTD(prepCfg)
 				}
 				fields := columnStoreTypedColumnPartFields(prepCfg)
@@ -2149,7 +2155,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCacheOpen = true
 		}
-		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol, isAutoTarget, wantAutoProfile, wantAutoAllowZSTD, wantSectionNone)
+		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol, isAutoTarget, wantAutoProfile, wantPolicyStamp, wantAutoAllowZSTD, wantSectionNone)
 	}
 
 	// Pass 2 over genRows: count sub-target parts and oversized parts needing
@@ -2254,7 +2260,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	}, nil
 }
 
-func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression, isAutoTarget bool, wantAutoProfile string, wantAutoAllowZSTD bool, wantSectionNone bool) (bool, error) {
+func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression, isAutoTarget bool, wantAutoProfile string, wantPolicyStamp typedcolumn.ColumnPartImagePolicyStamp, wantAutoAllowZSTD bool, wantSectionNone bool) (bool, error) {
 	if len(wantByCol) == 0 && !isAutoTarget {
 		return false, nil
 	}
@@ -2284,7 +2290,7 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 	if err != nil {
 		return false, err
 	}
-	if isAutoTarget && wantAutoProfile != "" && image.AutoCodecProfile != wantAutoProfile {
+	if isAutoTarget && (wantPolicyStamp.Present || wantAutoProfile != "") && !typedColumnPartPolicyStampMatches(image, wantPolicyStamp, wantAutoProfile) {
 		return true, nil
 	}
 	for _, section := range image.Sections {

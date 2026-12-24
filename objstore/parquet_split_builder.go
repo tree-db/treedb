@@ -106,6 +106,11 @@ type ParquetSplitBuildOptions struct {
 	// (default collections.AutoCodecBalanced).
 	AutoCodecProfile collections.AutoCodecProfile
 
+	// BalanceProfile and CompressionGoal optionally select a semantic
+	// compression balance policy for ColumnSplit and TextV3 assets.
+	BalanceProfile  collections.CompressionBalanceProfile
+	CompressionGoal collections.CompressionGoal
+
 	// CustomMeta optionally supplies extra key/value metadata merged into every
 	// emitted SplitDescriptor.CustomMeta (caller map is never mutated).
 	CustomMeta map[string]string
@@ -851,7 +856,7 @@ func buildAndUploadOneSplit(
 	}
 
 	// 1. Build primary ColumnSplit asset ("cols.tcs").
-	hotBuf, hotStats, err := buildColumnSplitAssetBytes(hotSchema, hotOrigIdx, rowOrder, table, opts.BlockRows, opts.AutoCodecProfile)
+	hotBuf, hotStats, err := buildColumnSplitAssetBytes(hotSchema, hotOrigIdx, rowOrder, table, opts.BlockRows, opts.AutoCodecProfile, opts.BalanceProfile, opts.CompressionGoal)
 	if err != nil {
 		return desc, ss, fmt.Errorf("objstore: build %s %s: %w", splitID, ColumnSplitAssetName, err)
 	}
@@ -875,7 +880,7 @@ func buildAndUploadOneSplit(
 		if coldBlockRows <= 0 {
 			coldBlockRows = opts.BlockRows
 		}
-		coldBuf, coldStats, err := buildColumnSplitAssetBytes(coldSchema, coldOrigIdx, rowOrder, table, coldBlockRows, opts.AutoCodecProfile)
+		coldBuf, coldStats, err := buildColumnSplitAssetBytes(coldSchema, coldOrigIdx, rowOrder, table, coldBlockRows, opts.AutoCodecProfile, opts.BalanceProfile, opts.CompressionGoal)
 		if err != nil {
 			return desc, ss, fmt.Errorf("objstore: build %s %s: %w", splitID, ColdColumnSplitAssetName, err)
 		}
@@ -895,7 +900,14 @@ func buildAndUploadOneSplit(
 
 	// 3. Build optional TextV3 inverted-index asset ("text_v3.tca") in exact docID order.
 	if textColIdx >= 0 {
-		tw := collections.NewTextV3Writer(opts.TextIndexOptions)
+		textOpts := opts.TextIndexOptions
+		if opts.BalanceProfile != collections.CompressionBalanceAuto && textOpts.BalanceProfile == collections.CompressionBalanceAuto {
+			textOpts.BalanceProfile = opts.BalanceProfile
+		}
+		if opts.CompressionGoal != collections.CompressionGoalAuto && textOpts.CompressionGoal == collections.CompressionGoalAuto {
+			textOpts.CompressionGoal = opts.CompressionGoal
+		}
+		tw := collections.NewTextV3Writer(textOpts)
 		textCol := &table.cols[textColIdx]
 		if rowOrder == nil {
 			for docID, s := range textCol.strVals {
@@ -1017,11 +1029,15 @@ func buildColumnSplitAssetBytes(
 	table *parquetColumnarTable,
 	blockRows int,
 	profile collections.AutoCodecProfile,
+	balanceProfile collections.CompressionBalanceProfile,
+	goal collections.CompressionGoal,
 ) ([]byte, collections.ColumnSplitWriteStats, error) {
 	w, err := collections.NewColumnSplitWriter(collections.ColumnSplitWriterOptions{
-		Schema:       schema,
-		BlockRows:    blockRows,
-		CodecProfile: profile,
+		Schema:          schema,
+		BlockRows:       blockRows,
+		CodecProfile:    profile,
+		BalanceProfile:  balanceProfile,
+		CompressionGoal: goal,
 	})
 	if err != nil {
 		return nil, collections.ColumnSplitWriteStats{}, err

@@ -216,6 +216,8 @@ type typedColumnAdapterOptions struct {
 	DefaultCompressionOnlySupported bool
 	AutoCodec                       bool
 	AutoCodecOptions                typedcolumn.AutoCodecOptions
+	PolicyStamp                     typedcolumn.ColumnPartImagePolicyStamp
+	VectorIndexFields               map[string]struct{}
 	SectionCompression              typedcolumn.Compression
 	SectionCompressionSet           bool
 	SectionAutoCodec                bool
@@ -678,8 +680,21 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 			return fmt.Errorf("%w: unsupported int64 encoding override %s", errTypedColumnProductionLayoutUnsupported, opts.Int64Encoding)
 		}
 	}
+	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) {
+		// column_graph ANN traversal requires uncompressed direct-view mmap
+		// sections (validateColumnVectorGraphTypedColumnDenseVectorSection).
+		def.Encoding = typedcolumn.EncodingRawFloat32Vector
+		def.Compression = typedcolumn.CompressionNone
+		def.CompressionSet = true
+		return validateTypedColumnProductionDefinition(field, *def)
+	}
 	if opts.AutoCodec {
-		if opts.DefaultCompressionOnlySupported {
+		if field.ValueType == ColumnStoreValueFloat32Vector {
+			// Non-column_graph float32_vector columns participate in CP8's
+			// joint auto-selection (Raw uncompressed vs ByteSplit+codec).
+			def.Compression = typedcolumn.CompressionNone
+			def.CompressionSet = false
+		} else if opts.DefaultCompressionOnlySupported {
 			trialMinLZ := *def
 			trialMinLZ.Compression = typedcolumn.CompressionMinLZ
 			trialMinLZ.CompressionSet = true
@@ -709,6 +724,21 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 		}
 	}
 	return validateTypedColumnProductionDefinition(field, *def)
+}
+
+func (opts typedColumnAdapterOptions) isVectorIndexedField(field TypedStorageField) bool {
+	if len(opts.VectorIndexFields) == 0 {
+		return false
+	}
+	if _, ok := opts.VectorIndexFields[field.Name]; ok {
+		return true
+	}
+	if field.Path != "" {
+		if _, ok := opts.VectorIndexFields[field.Path]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
@@ -2126,7 +2156,13 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 			logicalTypes[column.Definition.Name] = string(logical)
 		}
 	}
-	imageOpts := typedcolumn.ColumnPartImageOptions{Dictionaries: p.Dictionary, LayoutLogicalTypes: logicalTypes, BuildCodec: p.Options.BuildCodec}
+	imageOpts := typedcolumn.ColumnPartImageOptions{
+		Dictionaries:          p.Dictionary,
+		LayoutLogicalTypes:    logicalTypes,
+		BuildCodec:            p.Options.BuildCodec,
+		AllowFSSTDictionaries: true,
+		PolicyStamp:           p.Options.PolicyStamp,
+	}
 	if p.Options.SectionAutoCodec {
 		imageOpts.SectionAutoCodec = true
 		imageOpts.SectionAutoCodecOptions = p.Options.SectionAutoCodecOptions

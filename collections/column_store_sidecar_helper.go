@@ -37,13 +37,16 @@ func NewProjectedColumnSidecarConfigForFormat(
 		encoding = ColumnRetainedPayloadEncodingJSON
 	}
 	return &ColumnStoreConfig{
-		Enabled:                 true,
-		Columns:                 slices.Clone(columns),
-		SortKey:                 slices.Clone(sortKey),
-		AggregateMetadata:       cloneColumnAggregateMetadata(aggregates),
-		RetainedPayload:         ColumnRetainedPayloadFull,
-		RetainedPayloadEncoding: encoding,
-		Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+		Enabled:                       true,
+		Columns:                       slices.Clone(columns),
+		SortKey:                       slices.Clone(sortKey),
+		AggregateMetadata:             cloneColumnAggregateMetadata(aggregates),
+		RetainedPayload:               ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding:       encoding,
+		Reconstruction:                ColumnReconstructionRetainedPayloadAndColumns,
+		CompressionPolicy:             TypedColumnTieredAutoCodec,
+		TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+		TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
 		AssetManager: &ColumnAssetManagerConfig{
 			Kind: ColumnAssetManagerValueLogShaped,
 		},
@@ -150,7 +153,16 @@ func ConfigureRowGroupValueLog(vlog *backenddb.ValueLogOptions, targetCompressed
 
 // ConfigureRowGroupValueLogWithGoal configures ValueLogOptions for packed
 // grouped value-log row micro-blocks governed by a semantic CompressionGoal.
+// It uses DurabilityStrictFsync by default; callers that know the DB's
+// DurabilityMode should prefer ConfigureRowGroupValueLogWithGoalAndDurability.
 func ConfigureRowGroupValueLogWithGoal(vlog *backenddb.ValueLogOptions, goal CompressionGoal, targetCompressedBytes int) error {
+	return ConfigureRowGroupValueLogWithGoalAndDurability(vlog, goal, backenddb.DurabilityDurable, targetCompressedBytes)
+}
+
+// ConfigureRowGroupValueLogWithGoalAndDurability configures ValueLogOptions
+// for packed grouped value-log row micro-blocks using the caller's real DB
+// DurabilityMode.
+func ConfigureRowGroupValueLogWithGoalAndDurability(vlog *backenddb.ValueLogOptions, goal CompressionGoal, durability backenddb.DurabilityMode, targetCompressedBytes int) error {
 	if vlog == nil {
 		return nil
 	}
@@ -161,6 +173,6 @@ func ConfigureRowGroupValueLogWithGoal(vlog *backenddb.ValueLogOptions, goal Com
 	vlog.ForcePointers = true
 	vlog.PointerThreshold = 1
 	vlog.CompressionGoal = goal
-	applyRowStorePresetToValueLog(vlog, g, compresspolicy.DurabilityNoFsync, targetCompressedBytes)
+	applyRowStorePresetToValueLog(vlog, g, compressPolicyDurabilityForMode(durability), targetCompressedBytes)
 	return nil
 }

@@ -261,22 +261,22 @@ func TestResolveRowStorePreset(t *testing.T) {
 	}
 
 	rl := ResolveRowStorePreset(GoalReadLatency, DurabilityStrictFsync)
-	if rl.Mode != ModeBlock || rl.BlockCodec != valuelog.BlockCodecMinLZ || rl.AllowOuterLeafZSTD || rl.ShouldUpgradeAtGen1 || rl.TargetBlockBytes != 16<<10 {
+	if rl.Mode != ModeAuto || rl.BlockCodec != valuelog.BlockCodecMinLZ || rl.AllowOuterLeafZSTD || rl.ShouldUpgradeAtGen1 || rl.TargetBlockBytes != 16<<10 {
 		t.Fatalf("GoalReadLatency preset = %+v", rl)
 	}
 
 	ws := ResolveRowStorePreset(GoalWriteSpeed, DurabilityStrictFsync)
-	if ws.Mode != ModeBlock || ws.BlockCodec != valuelog.BlockCodecMinLZ || !ws.ShouldUpgradeAtGen1 || ws.UpgradeCodec != valuelog.BlockCodecZSTD || ws.TargetBlockBytes != 32<<10 {
+	if ws.Mode != ModeAuto || ws.BlockCodec != valuelog.BlockCodecMinLZ || !ws.ShouldUpgradeAtGen1 || ws.UpgradeCodec != valuelog.BlockCodecZSTD || ws.TargetBlockBytes != 32<<10 {
 		t.Fatalf("GoalWriteSpeed preset = %+v", ws)
 	}
 
 	balNoFsync := ResolveRowStorePreset(GoalBalanced, DurabilityNoFsync)
-	if balNoFsync.Mode != ModeBlock || balNoFsync.BlockCodec != valuelog.BlockCodecMinLZ || !balNoFsync.ShouldUpgradeAtGen1 || balNoFsync.AllowOuterLeafZSTD {
+	if balNoFsync.Mode != ModeAuto || balNoFsync.BlockCodec != valuelog.BlockCodecMinLZ || !balNoFsync.ShouldUpgradeAtGen1 || balNoFsync.AllowOuterLeafZSTD {
 		t.Fatalf("GoalBalanced/NoFsync preset = %+v", balNoFsync)
 	}
 
 	balStrict := ResolveRowStorePreset(GoalBalanced, DurabilityStrictFsync)
-	if balStrict.Mode != ModeBlock || balStrict.BlockCodec != valuelog.BlockCodecZSTD || balStrict.AllowOuterLeafZSTD {
+	if balStrict.Mode != ModeAuto || balStrict.BlockCodec != valuelog.BlockCodecZSTD || balStrict.AllowOuterLeafZSTD {
 		t.Fatalf("GoalBalanced/StrictFsync preset = %+v", balStrict)
 	}
 
@@ -286,7 +286,7 @@ func TestResolveRowStorePreset(t *testing.T) {
 	}
 
 	dense := ResolveRowStorePreset(GoalStorageDense, DurabilityNoFsync)
-	if dense.Mode != ModeBlock || dense.BlockCodec != valuelog.BlockCodecZSTD || !dense.AllowOuterLeafZSTD || !dense.IndexOuterLeavesInVLog {
+	if dense.Mode != ModeAuto || dense.BlockCodec != valuelog.BlockCodecZSTD || !dense.AllowOuterLeafZSTD || !dense.IndexOuterLeavesInVLog {
 		t.Fatalf("GoalStorageDense preset = %+v", dense)
 	}
 }

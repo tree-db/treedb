@@ -1949,23 +1949,18 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
 	}
 
-	// Verify uncompressed (default) and compressed spill frame round-trips
-	// through globalSortSpillStream with pre-sized buffers.
-	for _, compress := range []bool{false, true} {
-		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
-			prev := globalSortCompressSpillChunks
-			globalSortCompressSpillChunks = compress
-			defer func() { globalSortCompressSpillChunks = prev }()
-
-			path := filepath.Join(t.TempDir(), "chunk.spill")
-			f, err := os.Create(path)
-			if err != nil {
-				t.Fatalf("create spill file: %v", err)
-			}
-			bw := bufio.NewWriterSize(f, 4096)
-			var compBuf []byte
-			p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
-			p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+	// Verify uncompressed spill frame round-trips through globalSortSpillStream
+	// with pre-sized buffers.
+	t.Run("uncompressed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "chunk.spill")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		bw := bufio.NewWriterSize(f, 4096)
+		var compBuf []byte
+		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
+		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
 			if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
 				t.Fatalf("write frame 1: %v", err)
 			}
@@ -1997,7 +1992,6 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 				t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
 			}
 		})
-	}
 }
 
 func TestGlobalSortMergePhase1InMemBetweenPerWorkerAndTotalBudget(t *testing.T) {

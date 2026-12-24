@@ -34,7 +34,7 @@ jobs:
           app-id: ${{ vars.QUALIFICATION_APP_ID }}
           private-key: ${{ secrets.QUALIFICATION_APP_PRIVATE_KEY }}
           owner: tree-db
-          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          repositories: treedb,treedb-distributed,treedb-bench,treedb-repo-mcp
           permission-contents: read
           permission-issues: read
           permission-actions: write

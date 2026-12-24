@@ -14,7 +14,7 @@ import zipfile
 VERSION = 1
 REPOS = {
     "engine": "tree-db/treedb",
-    "cluster": "tree-db/treedb-cluster",
+    "cluster": "tree-db/treedb-distributed",
     "bench": "tree-db/treedb-bench",
     "mcp": "tree-db/treedb-repo-mcp",
 }

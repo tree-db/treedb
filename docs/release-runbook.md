@@ -51,7 +51,7 @@ test "$(git rev-parse HEAD)" = "$sha"
 test -z "$(git status --porcelain)"
 python3 -B .github/release/a/contract.py request --release-id "$TAG-$sha" \
   --engine-sha "$sha" --engine-version "$TAG" \
-  --cluster-sha "$(main_sha treedb-cluster)" --cluster-version "$CLUSTER" \
+  --cluster-sha "$(main_sha treedb-distributed)" --cluster-version "$CLUSTER" \
   --bench-sha "$(main_sha treedb-bench)" --bench-version "$TAG" \
   --mcp-sha "$(main_sha treedb-repo-mcp)" --mcp-version "$MCP" \
   --out "$evidence/request.json"

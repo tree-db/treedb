@@ -7,5 +7,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	// go-dst-kit's Scheduler.Shutdown intentionally leaves killed, crashed, or
+	// never-started simulated task goroutines permanently parked in awaitBaton
+	// so deferred functions never run after a simulated power loss or kill
+	// (go-dst-kit/internal/sched/sched.go:3499-3506).
+	goleak.VerifyTestMain(m,
+		goleak.IgnoreTopFunction("github.com/prince776/go-dst-kit/internal/sched.(*Task).awaitBaton"),
+	)
 }

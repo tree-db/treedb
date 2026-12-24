@@ -936,6 +936,20 @@ func sortNativePtrReadTasksByFrame(tasks []nativePtrReadTask) {
 	})
 }
 
+// nativeByteSlabVsSeparateCharge compares the COW charge of packing non-empty
+// byte slices into a single contiguous slab of totalBytes against the
+// overflow-checked sum of separate per-slice COWAllocationCharge values.
+// When separate copies are strictly cheaper under allocator size-class rounding
+// (e.g. two 512-byte slices), it selects separate copies so tight COW budgets
+// never fail where separate clones would fit.
+func nativeByteSlabVsSeparateCharge(totalBytes, separateSum uint64, separateOverflow bool) (charge uint64, useSlab bool) {
+	slabCharge := memtable.COWAllocationCharge(totalBytes)
+	if !separateOverflow && separateSum < slabCharge {
+		return separateSum, false
+	}
+	return slabCharge, true
+}
+
 func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, docIDAt func(int) []byte) (bool, bool, error) {
 	if n <= 1 || len(g.rows.rows) != 0 || g.probe.domain.domain == nil {
 		return false, false, nil
@@ -1060,6 +1074,8 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 		memInlineRows = make([]int, 0, uniqueN)
 	}
 	var totalMemInlineBytes uint64
+	var separateMemInlineCharge uint64
+	separateMemInlineOverflow := false
 	for r := 0; r < uniqueN; r++ {
 		id := g.rows.rows[r].id
 		itemIdx := r
@@ -1094,8 +1110,16 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 						return true, false, memtable.ErrCOWCapacity
 					}
 					totalMemInlineBytes += valLen
+					if !separateMemInlineOverflow {
+						c := memtable.COWAllocationCharge(valLen)
+						if c > ^uint64(0)-separateMemInlineCharge {
+							separateMemInlineOverflow = true
+						} else {
+							separateMemInlineCharge += c
+						}
+					}
 					// Temporarily store the borrowed memtable slice in opening until
-					// copied into the single admitted slab immediately after this loop.
+					// copied into owned admitted storage immediately after this loop.
 					g.rows.rows[r].opening = entry.Value
 					memInlineRows = append(memInlineRows, r)
 				}
@@ -1114,23 +1138,33 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			g.rows.rows = g.rows.rows[:0]
 			return true, false, memtable.ErrCOWCapacity
 		}
-		if charge := memtable.COWAllocationCharge(totalMemInlineBytes); charge != 0 {
-			if err := t.admitStage(g, charge); err != nil {
+		inlineCharge, useSlab := nativeByteSlabVsSeparateCharge(totalMemInlineBytes, separateMemInlineCharge, separateMemInlineOverflow)
+		if inlineCharge != 0 {
+			if err := t.admitStage(g, inlineCharge); err != nil {
 				clear(g.rows.rows)
 				g.rows.rows = g.rows.rows[:0]
 				return true, false, err
 			}
 		}
-		slab := make([]byte, totalMemInlineBytes)
-		off := 0
-		for _, r := range memInlineRows {
-			src := g.rows.rows[r].opening
-			owned := slab[off : off+len(src) : off+len(src)]
-			copy(owned, src)
-			off += len(src)
-			g.rows.rows[r].opening = owned
-			g.rows.rows[r].current = owned
-			g.rows.rows[r].currentExclusive = true
+		if useSlab {
+			slab := make([]byte, totalMemInlineBytes)
+			off := 0
+			for _, r := range memInlineRows {
+				src := g.rows.rows[r].opening
+				owned := slab[off : off+len(src) : off+len(src)]
+				copy(owned, src)
+				off += len(src)
+				g.rows.rows[r].opening = owned
+				g.rows.rows[r].current = owned
+				g.rows.rows[r].currentExclusive = true
+			}
+		} else {
+			for _, r := range memInlineRows {
+				owned := bytes.Clone(g.rows.rows[r].opening)
+				g.rows.rows[r].opening = owned
+				g.rows.rows[r].current = owned
+				g.rows.rows[r].currentExclusive = true
+			}
 		}
 	}
 	if len(missKeys) > 0 {
@@ -1875,6 +1909,8 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 	}
 	var totalDocBytes int
+	var separateDocCharge uint64
+	separateDocOverflow := false
 	for i := range ids {
 		doc := normalized[orderedItemIndex(order, i)]
 		if doc == nil {
@@ -1884,6 +1920,14 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return memtable.ErrCOWCapacity
 		}
 		totalDocBytes += len(doc)
+		if len(doc) > 0 && !separateDocOverflow {
+			c := memtable.COWAllocationCharge(uint64(len(doc)))
+			if c > ^uint64(0)-separateDocCharge {
+				separateDocOverflow = true
+			} else {
+				separateDocCharge += c
+			}
+		}
 	}
 	var inlineTrackedIDs [32][]byte
 	var trackedIDs [][]byte
@@ -1897,7 +1941,25 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}, trackedIDs); err != nil {
 		return err
 	}
-	needRows := len(g.rows.rows) + len(ids)
+	// Count only incoming IDs absent from the existing sorted overlay so
+	// reinserting deleted overlay entries never forces unnecessary row growth.
+	newRows := len(trackedIDs)
+	if len(g.rows.rows) > 0 {
+		newRows = 0
+		existing := g.rows.rows
+		j := 0
+		for _, id := range trackedIDs {
+			for j < len(existing) && bytes.Compare(existing[j].id, id) < 0 {
+				j++
+			}
+			if j < len(existing) && bytes.Equal(existing[j].id, id) {
+				j++
+				continue
+			}
+			newRows++
+		}
+	}
+	needRows := len(g.rows.rows) + newRows
 	if needRows > cap(g.rows.rows) {
 		if cap(g.rows.rows) == 0 && needRows <= len(g.rows.inlineRows) {
 			g.rows.rows = g.rows.inlineRows[:0]
@@ -1927,11 +1989,16 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 	}
 	var docSlab []byte
+	useDocSlab := false
 	if totalDocBytes > 0 {
-		if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(totalDocBytes))); err != nil {
+		docAllocCharge, slab := nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
+		if err = t.admitStage(g, docAllocCharge); err != nil {
 			return err
 		}
-		docSlab = make([]byte, totalDocBytes)
+		useDocSlab = slab
+		if useDocSlab {
+			docSlab = make([]byte, totalDocBytes)
+		}
 	}
 	docOff := 0
 	var inlineDocs [32]commitlog.CollectionDocument
@@ -1957,10 +2024,14 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return ErrDocumentExists
 		}
 		if len(doc) > 0 {
-			copied := docSlab[docOff : docOff+len(doc) : docOff+len(doc)]
-			copy(copied, doc)
-			docOff += len(doc)
-			row.current = copied
+			if useDocSlab {
+				copied := docSlab[docOff : docOff+len(doc) : docOff+len(doc)]
+				copy(copied, doc)
+				docOff += len(doc)
+				row.current = copied
+			} else {
+				row.current = bytes.Clone(doc)
+			}
 		} else {
 			row.current = nonNilEmptyOpeningSentinel
 		}

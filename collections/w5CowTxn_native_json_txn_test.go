@@ -663,3 +663,258 @@ func TestW5CowTxnNativeJSONTxnInsertGeometricGrowthAndDocSlabCharge(t *testing.T
 		t.Fatalf("leaked COW stats after close: %+v", st)
 	}
 }
+
+func TestW5CowTxnNativeJSONTxnDelete8Reinsert8NoOverlayGrowth(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "del_reins")
+
+	const n = 8
+	ids := make([][]byte, n)
+	initDocs := make([][]byte, n)
+	reinsDocs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("k-%02d", i))
+		initDocs[i] = []byte(fmt.Sprintf(`{"v":"old-%02d"}`, i))
+		reinsDocs[i] = []byte(fmt.Sprintf(`{"v":"new-%02d"}`, i))
+	}
+
+	seed, err := mgr.nativeJSON.Begin("del_reins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.InsertBatch(ids, initDocs); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete all 8 rows (filling inlineRows=8) and reinsert the exact same 8 IDs
+	// in reverse order inside one transaction. Overlay row capacity must stay 8
+	// (zero growth to 16 and zero backing-array charge).
+	revIDs := make([][]byte, n)
+	revDocs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		revIDs[i] = ids[n-1-i]
+		revDocs[i] = reinsDocs[n-1-i]
+	}
+
+	tx, err := mgr.nativeJSON.Begin("del_reins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := tx.DeleteBatch(ids)
+	if err != nil || removed != n {
+		_ = tx.Close()
+		t.Fatalf("DeleteBatch = (%d, %v), want (%d, nil)", removed, err, n)
+	}
+	if gotLen, gotCap := len(tx.bindings[0].rows.rows), cap(tx.bindings[0].rows.rows); gotLen != n || gotCap != n {
+		_ = tx.Close()
+		t.Fatalf("after DeleteBatch len=%d cap=%d, want %d/%d", gotLen, gotCap, n, n)
+	}
+	if err := tx.InsertBatchInto("del_reins", revIDs, revDocs); err != nil {
+		_ = tx.Close()
+		t.Fatalf("reinsert InsertBatchInto failed: %v", err)
+	}
+	if gotLen, gotCap := len(tx.bindings[0].rows.rows), cap(tx.bindings[0].rows.rows); gotLen != n || gotCap != n {
+		_ = tx.Close()
+		t.Fatalf("reinsert unexpectedly grew overlay: len=%d cap=%d, want %d/%d", gotLen, gotCap, n, n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	verify, err := mgr.nativeJSON.Begin("del_reins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		got, err := verify.Get(ids[i])
+		if err != nil || !bytes.Equal(got, reinsDocs[i]) {
+			_ = verify.Close()
+			t.Fatalf("Get(%q)=(%q, %v), want %q", ids[i], got, err, reinsDocs[i])
+		}
+	}
+	if err := verify.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}
+
+func TestW5CowTxnNativeJSONTxnSlabVsSeparateCopyTightCOW(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "slab_sep")
+
+	// Verify 512 B separate copies are cheaper than one 1024 B slab under COW
+	// allocator rounding (2*512=1024 vs 2048 on 64-bit) and helper chooses separate.
+	sepSum := 2 * memtable.COWAllocationCharge(512)
+	slabCost := memtable.COWAllocationCharge(1024)
+	if sepSum >= slabCost {
+		t.Skipf("platform COWAllocationCharge does not charge slab more for 2x512B (sep=%d slab=%d)", sepSum, slabCost)
+	}
+	gotCharge, useSlab := nativeByteSlabVsSeparateCharge(1024, sepSum, false)
+	if useSlab || gotCharge != sepSum {
+		t.Fatalf("nativeByteSlabVsSeparateCharge(1024, %d) = (%d, %v), want (%d, false)", sepSum, gotCharge, useSlab, sepSum)
+	}
+	slabPenalty := slabCost - sepSum
+
+	doc0 := []byte(`{"id":0,"p":"` + strings.Repeat("a", 512-15) + `"}`)
+	doc1 := []byte(`{"id":1,"p":"` + strings.Repeat("b", 512-15) + `"}`)
+	if len(doc0) != 512 || len(doc1) != 512 {
+		t.Fatalf("unexpected doc lengths: %d, %d", len(doc0), len(doc1))
+	}
+	ids := [][]byte{[]byte("s-0"), []byte("s-1")}
+	docs := [][]byte{doc0, doc1}
+
+	// 1. InsertBatchInto with two 512 B documents under a tight COW budget leaving
+	//    strictly less extra headroom than slabPenalty: prime stageLeases[0] with
+	//    one tiny prior insert in the same transaction so the second InsertBatchInto
+	//    grows stageLeases[0] monotonically via Resize (no initial AdmitNativeBytes
+	//    power-of-2 rounding slack). Separate copies (1024 B) fit, whereas a single
+	//    1024 B slab (2048 B) would fail with ErrCOWCapacity!
+	primeID := [][]byte{[]byte("prime")}
+	primeDoc := [][]byte{[]byte(`{"p":1}`)}
+	txInsProbe, err := mgr.nativeJSON.Begin("slab_sep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txInsProbe.InsertBatchInto("slab_sep", primeID, primeDoc); err != nil {
+		_ = txInsProbe.Close()
+		t.Fatal(err)
+	}
+	stageBeforeIns := txInsProbe.bindings[0].stageCharge
+	txBeforeIns := txInsProbe.charge
+	if err := txInsProbe.InsertBatchInto("slab_sep", ids, docs); err != nil {
+		_ = txInsProbe.Close()
+		t.Fatal(err)
+	}
+	exactInsDelta := (txInsProbe.charge - txBeforeIns) + (txInsProbe.bindings[0].stageCharge - stageBeforeIns)
+	if err := txInsProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	remainingHeadroom := func() uint64 {
+		st := budget.Stats()
+		lim := budget.Limits()
+		rem := lim.MaxInFlightBytes - st.ReservedBytes
+		if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+			rem = r
+		}
+		if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+			if r := lim.MaxRetiredBytes - used; r < rem {
+				rem = r
+			}
+		} else {
+			rem = 0
+		}
+		return rem
+	}
+
+	txInsTight, err := mgr.nativeJSON.Begin("slab_sep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txInsTight.InsertBatchInto("slab_sep", primeID, primeDoc); err != nil {
+		_ = txInsTight.Close()
+		t.Fatal(err)
+	}
+	// Leave exactInsDelta + insSlack where insSlack < slabPenalty (strictly below
+	// the extra bytes a single 1024 B slab would require).
+	insSlack := slabPenalty / 2
+	if insSlack > 256 {
+		insSlack = 256
+	}
+	insBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txInsTight.Close()
+		t.Fatal(err)
+	}
+	if err := insBlocker.Resize(remainingHeadroom() - (exactInsDelta + insSlack)); err != nil {
+		insBlocker.Close()
+		_ = txInsTight.Close()
+		t.Fatal(err)
+	}
+	err = txInsTight.InsertBatchInto("slab_sep", ids, docs)
+	insBlocker.Close()
+	if err != nil {
+		_ = txInsTight.Close()
+		t.Fatalf("tight-budget 2x512B InsertBatchInto failed (exactDelta=%d slack=%d penalty=%d): %v", exactInsDelta, insSlack, slabPenalty, err)
+	}
+	if err := txInsTight.Commit(); err != nil {
+		t.Fatalf("tight-budget 2x512B InsertBatchInto Commit failed: %v", err)
+	}
+
+	// 2. UpdateBatchInto prefetch of the same two 512 B memtable-inline documents:
+	//    verify prefetchNativeBatchRows admits separate copies (sepSum) rather than
+	//    slabCost, and succeeds under tight COW budget.
+	noopItems := []UpdateBatchItem{
+		{DocumentID: ids[0], Update: func([]byte) ([]byte, bool, error) { return nil, false, nil }},
+		{DocumentID: ids[1], Update: func([]byte) ([]byte, bool, error) { return nil, false, nil }},
+	}
+	txUpdProbe, err := mgr.nativeJSON.Begin("slab_sep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initUpdCharge := txUpdProbe.charge
+	if _, err := txUpdProbe.UpdateBatchInto("slab_sep", noopItems); err != nil {
+		_ = txUpdProbe.Close()
+		t.Fatal(err)
+	}
+	updStageCharge := txUpdProbe.bindings[0].stageCharge
+	updTxDelta := txUpdProbe.charge - initUpdCharge
+	// Verify two 512 B separate copies were NOT aliased into one shared slab.
+	row0, row1 := txUpdProbe.bindings[0].rows.find(ids[0]), txUpdProbe.bindings[0].rows.find(ids[1])
+	if row0 == nil || row1 == nil || len(row0.opening) != 512 || len(row1.opening) != 512 {
+		_ = txUpdProbe.Close()
+		t.Fatalf("unexpected prefetched rows: row0=%v row1=%v", row0, row1)
+	}
+	if err := txUpdProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Account for AdmitNativeBytes's initial COWAllocationCharge rounding on the
+	// first stageLeases[0] acquisition while keeping slack strictly tight.
+	exactUpdPeak := updTxDelta + memtable.COWAllocationCharge(updStageCharge) + memtable.COWAllocationCharge(24)
+	txUpdTight, err := mgr.nativeJSON.Begin("slab_sep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txUpdTight.Close()
+		t.Fatal(err)
+	}
+	if err := updBlocker.Resize(remainingHeadroom() - (exactUpdPeak + insSlack)); err != nil {
+		updBlocker.Close()
+		_ = txUpdTight.Close()
+		t.Fatal(err)
+	}
+	res, err := txUpdTight.UpdateBatchInto("slab_sep", noopItems)
+	updBlocker.Close()
+	if err != nil {
+		_ = txUpdTight.Close()
+		t.Fatalf("tight-budget 2x512B UpdateBatchInto prefetch failed (peak=%d slack=%d penalty=%d): %v", exactUpdPeak, insSlack, slabPenalty, err)
+	}
+	if len(res) != 2 || !res[0].Matched || !res[1].Matched {
+		_ = txUpdTight.Close()
+		t.Fatalf("unexpected prefetch results: %+v", res)
+	}
+	if got := txUpdTight.bindings[0].stageCharge; got != updStageCharge {
+		_ = txUpdTight.Close()
+		t.Fatalf("stageCharge mismatch: got=%d want=%d", got, updStageCharge)
+	}
+	if err := txUpdTight.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}

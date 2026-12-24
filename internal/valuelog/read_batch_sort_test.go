@@ -274,6 +274,61 @@ func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *t
 			t.Fatalf("got err=%v, want errHigh (caller index 0)", err)
 		}
 	})
+
+	t.Run("non_nil_window_discards_speculative_refill_on_retry", func(t *testing.T) {
+		corruptPath := filepath.Join(dir, "value-l255-000003.log")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		// Corrupt a payload byte inside frame 0 (lower offset) so the low-offset
+		// ReadAheadWindow refill succeeds (buffering both frame 0 and frame 1)
+		// before frame 0 fails CRC validation with ErrCorrupt.
+		corruptOff := int(ptrs0[0].Offset) + 16
+		if corruptOff >= len(raw) {
+			t.Fatalf("corruptOff=%d >= len(raw)=%d", corruptOff, len(raw))
+		}
+		raw[corruptOff] ^= 0xff
+		if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		osFile, err := os.Open(corruptPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = osFile.Close() }()
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+
+		// Fail any direct ReadAt starting at frame 1, while allowing ReadAt
+		// starting at offset 0 (which buffers both frame 0 and frame 1 into win).
+		errHigh := errors.New("injected high-offset read failure")
+		splitAt := int64(ptrs1[0].Offset - valueLogRecordCRCPrefixBytes)
+		f := &File{
+			ID:   fileID,
+			Path: corruptPath,
+			remote: &remoteSegmentSource{
+				reader: &rangeErrReaderAt{
+					r:       osFile,
+					splitAt: splitAt,
+					highErr: errHigh,
+				},
+				size: info.Size(),
+				path: corruptPath,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		set := &Set{Files: map[uint32]*File{fileID: f}}
+
+		batchPtrs := []page.ValuePtr{ptrs1[0], ptrs0[0], ptrs0[1]}
+		var win ReadAheadWindow
+		_, err = set.ReadUnsafeAppendBatchWithWindow(batchPtrs, nil, &win)
+		if !errors.Is(err, errHigh) {
+			t.Fatalf("got err=%v, want errHigh (speculative ReadAheadWindow must be cleared before caller-order retry)", err)
+		}
+	})
 }
 
 func TestReadViaMmapAppendGroupedRecordBatch_CorruptHeaderLenBeyondMapping(t *testing.T) {

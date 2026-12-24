@@ -2096,8 +2096,12 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 				return out, nil
 			}
 			// Reordered fast path failed (missing file or read/checksum error):
-			// fall back to caller-order reads so the returned error matches the
-			// first failing pointer in caller order.
+			// discard speculative read-ahead state and fall back to caller-order
+			// reads so the returned error matches the first failing pointer in
+			// caller order.
+			if win != nil {
+				win.Reset()
+			}
 			for i := range dst {
 				dst[i] = dst[i][:0]
 			}

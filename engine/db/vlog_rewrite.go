@@ -1840,7 +1840,7 @@ func evaluateReaderAtRewriteCompetitionWithOptions(
 	}
 
 	cal := opts.Calibrator
-	if cal == nil {
+	if cal == nil && intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors {
 		cal = compresspolicy.DefaultCalibrator()
 	}
 	cohortBytes := opts.CohortRawBytes
@@ -1875,7 +1875,7 @@ func evaluateReaderAtRewriteCompetitionWithOptions(
 			continue
 		}
 		// Feed measured timings into the live EWMA calibrator (no-op in deterministic mode).
-		if cal != nil && cal.Mode() == compresspolicy.CalibrationLiveEWMA && probe.RawBytes >= compresspolicy.CalibratorMinSampleBytes {
+		if cal != nil && intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors && cal.Mode() == compresspolicy.CalibrationLiveEWMA && probe.RawBytes >= compresspolicy.CalibratorMinSampleBytes {
 			if cr.EncodeNs > 0 {
 				cal.ObserveEncode(meta.id, probe.RawBytes, cr.EncodeNs)
 			}

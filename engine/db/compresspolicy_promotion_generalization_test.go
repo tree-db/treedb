@@ -44,25 +44,28 @@ func TestValueLogRewrite_AllGoalsCompeteMeasuredBlockAndDictCandidates(t *testin
 		{
 			name: "GoalBalanced_TierGen1WarmRewrite",
 			intent: compresspolicy.Intent{
-				Goal:   compresspolicy.GoalBalanced,
-				Tier:   compresspolicy.TierGen1WarmRewrite,
-				Stream: compresspolicy.StreamValueVLog,
+				Goal:            compresspolicy.GoalBalanced,
+				Tier:            compresspolicy.TierGen1WarmRewrite,
+				Stream:          compresspolicy.StreamValueVLog,
+				CalibrationMode: compresspolicy.CalibrationDeterministicPriors,
 			},
 		},
 		{
 			name: "GoalAuto_TierGen1WarmRewrite",
 			intent: compresspolicy.Intent{
-				Goal:   compresspolicy.GoalAuto,
-				Tier:   compresspolicy.TierGen1WarmRewrite,
-				Stream: compresspolicy.StreamValueVLog,
+				Goal:            compresspolicy.GoalAuto,
+				Tier:            compresspolicy.TierGen1WarmRewrite,
+				Stream:          compresspolicy.StreamValueVLog,
+				CalibrationMode: compresspolicy.CalibrationDeterministicPriors,
 			},
 		},
 		{
 			name: "GoalStorageDense_TierColdCompact",
 			intent: compresspolicy.Intent{
-				Goal:   compresspolicy.GoalStorageDense,
-				Tier:   compresspolicy.TierColdCompact,
-				Stream: compresspolicy.StreamValueVLog,
+				Goal:            compresspolicy.GoalStorageDense,
+				Tier:            compresspolicy.TierColdCompact,
+				Stream:          compresspolicy.StreamValueVLog,
+				CalibrationMode: compresspolicy.CalibrationDeterministicPriors,
 			},
 		},
 	} {

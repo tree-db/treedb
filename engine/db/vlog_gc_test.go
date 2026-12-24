@@ -2455,3 +2455,50 @@ func TestValueLogRefScanCannotRewindPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkValueLogZombies_LocalRetirementFailureDoesNotAbortOtherSegments(t *testing.T) {
+	db, _, _ := openValueLogGCLeafFixture(t, 32)
+	p1 := appendPointersInNewSegment(t, db.dir, 0, 1, 8_100, 1, func(int) []byte { return []byte("seg-one") })
+	p2 := appendPointersInNewSegment(t, db.dir, 0, 2, 8_101, 1, func(int) []byte { return []byte("seg-two") })
+	p3 := appendPointersInNewSegment(t, db.dir, 0, 3, 8_102, 1, func(int) []byte { return []byte("seg-three") })
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatal(err)
+	}
+	failID := p2[0].FileID
+	injected := errors.New("injected local retire error")
+	db.testValueLogGCMarkZombieHook = func(id uint32) error {
+		if id == failID {
+			return injected
+		}
+		return nil
+	}
+	defer func() { db.testValueLogGCMarkZombieHook = nil }()
+
+	outcomes, err := db.MarkValueLogZombies(context.Background(), []uint32{p1[0].FileID, failID, p3[0].FileID})
+	if err != nil {
+		t.Fatalf("MarkValueLogZombies returned batch error %v, want per-ID outcome", err)
+	}
+	if !errors.Is(outcomes[failID], injected) {
+		t.Fatalf("outcomes[%d]=%v, want %v", failID, outcomes[failID], injected)
+	}
+	if outcomes[p1[0].FileID] != nil {
+		t.Fatalf("outcomes[%d]=%v, want nil", p1[0].FileID, outcomes[p1[0].FileID])
+	}
+	if outcomes[p3[0].FileID] != nil {
+		t.Fatalf("outcomes[%d]=%v, want nil", p3[0].FileID, outcomes[p3[0].FileID])
+	}
+	// Verify successful marks were published/reconciled while failed ID was not.
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set != nil {
+		defer func() { _ = db.valueLogManager.Release(set) }()
+		if _, ok := set.Files[p1[0].FileID]; ok {
+			t.Fatalf("expected file %d removed from published ValueLogSet", p1[0].FileID)
+		}
+		if _, ok := set.Files[p3[0].FileID]; ok {
+			t.Fatalf("expected file %d removed from published ValueLogSet", p3[0].FileID)
+		}
+		if _, ok := set.Files[failID]; !ok {
+			t.Fatalf("expected failed file %d retained in published ValueLogSet", failID)
+		}
+	}
+}

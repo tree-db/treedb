@@ -140,6 +140,20 @@ func newValueLogLedgerCoalescedDeltaFromRefDelta(delta *valueLogRefDelta) *value
 	return cd
 }
 
+func cloneValueLogLedgerCatchupStep(st valueLogLedgerCatchupStep) valueLogLedgerCatchupStep {
+	if st.coalesced != nil {
+		entries := make(map[uint32]valueLogLedgerCoalescedEntry, len(st.coalesced.entries))
+		for k, v := range st.coalesced.entries {
+			entries[k] = v
+		}
+		st.coalesced = &valueLogLedgerCoalescedDelta{
+			entries:  entries,
+			overflow: st.coalesced.overflow,
+		}
+	}
+	return st
+}
+
 func coalesceValueLogLedgerCatchupSteps(dst *valueLogLedgerCatchupStep, src valueLogLedgerCatchupStep) bool {
 	if dst == nil ||
 		dst.indexID == 0 ||
@@ -1411,37 +1425,36 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			l.catchupEntries = 0
 			l.catchupRefsOnly = false
 		} else {
-			includeBytes := !l.catchupRefsOnly
-			estEntries := delta.estimatedLedgerCatchupRefEntries()
-			if includeBytes {
-				estEntries = delta.estimatedLedgerCatchupEntries()
+			estExact := delta.estimatedLedgerCatchupEntries()
+			estRefs := delta.estimatedLedgerCatchupRefEntries()
+			includeBytes := estExact <= valueLogSegmentLedgerMaxCatchupEntries
+			estEntries := estExact
+			if !includeBytes {
+				estEntries = estRefs
 			}
-			if (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.catchupRefsOnly {
-				// Strip byte detail from all already-buffered steps and switch
-				// the chain to refs-only so cumulative grouped frame detail or
-				// long cold scans never drop GC's reference catch-up chain.
-				refTotal := 0
-				for i := 0; i < l.catchup.len(); i++ {
+			// Under entry-budget pressure, strip byte detail incrementally from
+			// oldest buffered steps forward so recent steps retain exact byte
+			// detail for concurrent compaction-audit seeds.
+			if l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+				for i := 0; i < l.catchup.len() && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries; i++ {
 					st := l.catchup.at(i)
-					if st.delta != nil {
+					if st.delta != nil && st.delta.bytesExact {
+						prev := st.entries
 						st.delta.stripByteDetailsForLedgerCatchup()
 						re := st.delta.estimatedLedgerCatchupRefEntries()
 						st.entries = re
-						refTotal += re
-					} else if st.coalesced != nil {
-						re := len(st.coalesced.entries)
-						st.entries = re
-						refTotal += re
+						l.catchupEntries = l.catchupEntries - prev + re
 					}
 				}
-				l.catchupEntries = refTotal
-				l.catchupRefsOnly = true
-				includeBytes = false
-				estEntries = delta.estimatedLedgerCatchupRefEntries()
+				if includeBytes && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+					includeBytes = false
+					estEntries = estRefs
+				}
 			}
-			// Coalesce oldest contiguous unprotected steps in refs-only mode
-			// before evicting so cold GC scans survive arbitrarily many
-			// concurrent commits while memory stays strictly O(active_segments).
+			// Coalesce oldest contiguous unprotected steps before evicting so
+			// cold GC scans survive arbitrarily many concurrent commits while
+			// preserving exact byte detail in the recent suffix and keeping
+			// memory strictly O(active_segments).
 			if estEntries > valueLogSegmentLedgerMaxCatchupEntries {
 				l.catchup.clear()
 				l.catchupEntries = 0
@@ -1469,28 +1482,32 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					if mergeIdx < 0 {
 						break
 					}
-					first := *l.catchup.at(mergeIdx)
+					first := cloneValueLogLedgerCatchupStep(*l.catchup.at(mergeIdx))
 					second := *l.catchup.at(mergeIdx + 1)
 					prevEntries := first.entries + second.entries
 					if !coalesceValueLogLedgerCatchupSteps(&first, second) {
 						break
 					}
-					l.catchup.replaceMergedPair(mergeIdx, first)
-					l.catchupEntries = l.catchupEntries - prevEntries + first.entries
-					if first.entries > valueLogSegmentLedgerMaxCatchupEntries {
+					nextTotal := l.catchupEntries - prevEntries + first.entries
+					if first.entries > valueLogSegmentLedgerMaxCatchupEntries || nextTotal > l.catchupEntries && nextTotal > valueLogSegmentLedgerMaxCatchupEntries {
 						break
 					}
+					l.catchup.replaceMergedPair(mergeIdx, first)
+					l.catchupEntries = nextTotal
 				}
-				// If a single head step plus the incoming step would still
-				// exceed the entry cap, coalesce directly into head when the
-				// incoming boundary is not protected by an active scan.
-				if l.catchup.len() == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.isCatchupBoundaryProtectedLocked(newStep) {
-					head := l.catchup.at(0)
-					prevHead := head.entries
-					if coalesceValueLogLedgerCatchupSteps(head, newStep) {
-						l.catchupEntries = l.catchupEntries - prevHead + head.entries
-						if head.entries <= valueLogSegmentLedgerMaxCatchupEntries {
-							newStep.indexID = 0 // consumed into head
+				// Before evicting, try merging the incoming step into the tail
+				// when its boundary is unprotected and the merged deque fits
+				// both caps; leave the original tail untouched if rejected.
+				if l.catchup.len() >= 1 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.isCatchupBoundaryProtectedLocked(newStep) {
+					tailPtr := l.catchup.at(l.catchup.len() - 1)
+					candTail := cloneValueLogLedgerCatchupStep(*tailPtr)
+					prevTail := candTail.entries
+					if coalesceValueLogLedgerCatchupSteps(&candTail, newStep) {
+						nextTotal := l.catchupEntries - prevTail + candTail.entries
+						if nextTotal <= valueLogSegmentLedgerMaxCatchupEntries {
+							*tailPtr = candTail
+							l.catchupEntries = nextTotal
+							newStep.indexID = 0 // consumed into tail
 						}
 					}
 				}

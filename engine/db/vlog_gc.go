@@ -531,33 +531,105 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					vlogSeedScan = nil
 				}
 			}
+			var pinnedSnap *Snapshot
+			var captured []RecoverableRoot
 			if opts.DryRun {
 				recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+				if err != nil {
+					releaseSeedScan()
+					return stats, err
+				}
+				captured = recoverableRoots.Roots()
+				if len(captured) == 0 {
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					return stats, ErrRecoverableRootSetStale
+				}
 			} else {
-				recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-			}
-			if err != nil {
-				releaseSeedScan()
-				return stats, err
-			}
-			captured := recoverableRoots.Roots()
-			if len(captured) == 0 {
-				releaseSeedScan()
-				recoverableRoots.Release()
-				recoverableRoots = nil
-				return stats, ErrRecoverableRootSetStale
-			}
-			visibleSeq := captured[0].CommitSeq
-			hasVisible := false
-			for _, r := range captured {
-				if r.Visible && (!hasVisible || r.CommitSeq > visibleSeq) {
-					visibleSeq = r.CommitSeq
-					hasVisible = true
+				// Capture the recoverable root set and acquire its pinned MVCC
+				// snapshot while holding publishPrepareMu for ~50us, then
+				// immediately release publishPrepareMu BEFORE running the long
+				// reachability scan. This guarantees continuous foreground
+				// writes cannot stale-abort AcquireSnapshotForRoot before the
+				// cold scan even begins.
+				recoverableRoots, err = db.captureRecoverableRootSetLockingPublishPrepare(ctx)
+				if err != nil {
+					releaseSeedScan()
+					if IsCompactStorageOnlyStaleRootError(err) {
+						if attempt == maxStaleScanRetries {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						continue
+					}
+					return stats, err
+				}
+				captured = recoverableRoots.Roots()
+				if len(captured) == 0 {
+					db.publishPrepareMu.Unlock()
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					return stats, ErrRecoverableRootSetStale
+				}
+				baseRoot := captured[0]
+				for _, r := range captured[1:] {
+					if r.Visible && (!baseRoot.Visible || r.CommitSeq > baseRoot.CommitSeq) {
+						baseRoot = r
+					}
+				}
+				scannedSeq = baseRoot.CommitSeq
+				if vlogSeedScan != nil && recoverableRoots.idx != nil {
+					vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
+				}
+				var snapErr error
+				pinnedSnap, snapErr = recoverableRoots.acquireSnapshotForRootWithPublishPrepareLockHeld(baseRoot)
+				db.publishPrepareMu.Unlock()
+				if snapErr != nil {
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					if errors.Is(snapErr, errRecoverableRootSetPublishContended) {
+						revalContentionRetries++
+						if revalContentionRetries > recoverableRootSetContentionAttempts {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						if !db.lockDurablePublishContext(ctx) {
+							if ctxErr := ctx.Err(); ctxErr != nil {
+								return stats, ctxErr
+							}
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						db.durablePublishMu.Unlock()
+						attempt--
+						continue
+					}
+					if IsCompactStorageOnlyStaleRootError(snapErr) {
+						if attempt == maxStaleScanRetries {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						continue
+					}
+					return stats, snapErr
 				}
 			}
-			scannedSeq = visibleSeq
-			if vlogSeedScan != nil && recoverableRoots != nil && recoverableRoots.idx != nil {
-				vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
+			if opts.DryRun {
+				visibleSeq := captured[0].CommitSeq
+				hasVisible := false
+				for _, r := range captured {
+					if r.Visible && (!hasVisible || r.CommitSeq > visibleSeq) {
+						visibleSeq = r.CommitSeq
+						hasVisible = true
+					}
+				}
+				scannedSeq = visibleSeq
+				if vlogSeedScan != nil && recoverableRoots != nil && recoverableRoots.idx != nil {
+					vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
+				}
 			}
 			var trackerRevisionBeforeScan uint64
 			if repairTracker {
@@ -566,7 +638,11 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			runScanValueLogRefCountsHook()
 			var visibleCounts valueLogRefCounts
 			var scanBasis valueLogRefScanBasis
-			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
+			if pinnedSnap != nil {
+				referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForPinnedSnapshot(ctx, recoverableRoots, pinnedSnap, repairTracker)
+			} else {
+				referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
+			}
 			if err != nil {
 				releaseSeedScan()
 				visibleCounts.close()

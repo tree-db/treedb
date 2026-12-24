@@ -958,6 +958,22 @@ func (set *RecoverableRootSet) acquireSnapshotForRootWithDurablePublishLockHeld(
 	return set.acquireSnapshotForRoot(root, true)
 }
 
+func (set *RecoverableRootSet) acquireSnapshotForRootWithPublishPrepareLockHeld(root RecoverableRoot) (*Snapshot, error) {
+	if set == nil || set.released.Load() || set.db == nil {
+		return nil, ErrRecoverableRootSetStale
+	}
+	db := set.db
+	if !db.durablePublishMu.TryLock() {
+		return nil, errRecoverableRootSetPublishContended
+	}
+	snap := set.acquireSnapshotForRootWithDurablePublishLockHeld(root)
+	db.durablePublishMu.Unlock()
+	if snap == nil {
+		return nil, ErrRecoverableRootSetStale
+	}
+	return snap, nil
+}
+
 func (set *RecoverableRootSet) acquireSnapshotForRoot(root RecoverableRoot, durablePublishLockHeld bool) *Snapshot {
 	if set == nil || set.released.Load() || set.db == nil || !set.containsRoot(root) {
 		return nil

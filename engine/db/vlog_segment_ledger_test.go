@@ -1681,6 +1681,59 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	}
 	scan2.release()
 	scan1.release()
+
+	// Verify exact byte detail is preserved in the recent catch-up suffix after
+	// a step-cap overrun: old Scan 1 starts before >512 commits (coalescing the
+	// head), while newer exact audit Scan 2 starts near the tail (last 3 commits)
+	// and retains liveBytesValid=true after catch-up.
+	l.invalidate()
+	oldScan := l.beginSeedScanTracker()
+	oldScan.pinBasis(idx.id, seedBasis.commitSeq)
+	curUser = uint64(50)
+	curSys = uint64(20)
+	const suffixTotal = valueLogSegmentLedgerMaxCatchupSteps + 40
+	var auditStartSeq, auditStartUser uint64
+	var auditScan *valueLogSeedScanHandle
+	for step := 1; step <= suffixTotal; step++ {
+		seq := seedBasis.commitSeq + uint64(step)
+		nextUser := curUser + 1
+		d := newValueLogRefDelta()
+		d.addPtr(page.ValuePtr{FileID: fid2, Offset: uint64(4 + step*64), Length: page.ValuePtrMarkGrouped(64, 0)}, 1)
+		db.advanceValueLogSegmentLedgerLocked(idx, curUser, curSys, nextUser, curSys, seq, d)
+		releaseValueLogRefDelta(d)
+		curUser = nextUser
+		if step == suffixTotal-3 {
+			auditStartSeq = seq
+			auditStartUser = curUser
+			auditScan = l.beginSeedScanTracker()
+			auditScan.pinBasis(idx.id, auditStartSeq)
+		}
+	}
+	suffixEndSeq := seedBasis.commitSeq + uint64(suffixTotal)
+	auditBasis := valueLogSegmentLedgerBasis{commitSeq: auditStartSeq, userRootPageID: auditStartUser, systemRootPageID: curSys, incarnation: inc}
+	if !l.seedAndCatchUp(auditBasis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+		fid2: {liveRefs: uint64(suffixTotal - 3), liveBytes: int64(suffixTotal-3) * 68, liveRecords: int64(suffixTotal - 3), maxGroupedOffset: uint64(4 + (suffixTotal-3)*64), hasGrouped: true},
+	}, true, idx, suffixEndSeq, curUser, curSys) {
+		auditScan.release()
+		oldScan.release()
+		t.Fatal("expected newer exact audit scan near suffix to catch up cleanly")
+	}
+	suffixEndBasis := valueLogSegmentLedgerBasis{commitSeq: suffixEndSeq, userRootPageID: curUser, systemRootPageID: curSys, incarnation: inc}
+	if _, liveBytesSuffix, _, okPlanSuffix := l.lookupPlanTotals(db, suffixEndBasis, nil); !okPlanSuffix || liveBytesSuffix[fid2] != int64(suffixTotal)*68 {
+		auditScan.release()
+		oldScan.release()
+		t.Fatalf("expected newer audit seed to retain exact liveBytesValid=true after head coalescing: ok=%v got=%d want=%d", okPlanSuffix, liveBytesSuffix[fid2], int64(suffixTotal)*68)
+	}
+	// Old scan still catches up via refs-only coalesced head.
+	l.invalidate()
+	if !l.seedAndCatchUp(seedBasis, map[uint32]valueLogSegmentTotals{fid1: {liveRefs: 2}}, false, idx, suffixEndSeq, curUser, curSys) {
+		auditScan.release()
+		oldScan.release()
+		t.Fatal("expected old scan to still catch up via coalesced head")
+	}
+	auditScan.release()
+	oldScan.release()
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

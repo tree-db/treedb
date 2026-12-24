@@ -1132,6 +1132,29 @@ func TestOuterLeafCoalesce_CrossGenInterleavedSparsePages(t *testing.T) {
 		t.Fatalf("expected writable gen4 (raw=%d) to stay untouched: pre=%d post=%d", raw4, preByFile[raw4], postByFile[raw4])
 	}
 
+	// Verify immediately after pack (before any checkpoint or reopen) that the
+	// newly selected durable slot dropped pins for gen1 AND the fully evacuated
+	// cross-gen siblings gen2 and gen3 while retaining live writable gen4.
+	slotFilesAfterPack := selectedDurableSlotPhysicalGenerations(t, db)
+	for _, ev := range []struct {
+		name string
+		raw  uint32
+	}{
+		{"gen1", raw1},
+		{"gen2", raw2},
+		{"gen3", raw3},
+	} {
+		encID := page.ValueLogFileID(ev.raw)
+		if _, pinned := slotFilesAfterPack[encID]; pinned {
+			_ = snapPinned.Close()
+			t.Fatalf("newly selected durable slot still pins fully evacuated %s file %d (raw=%d) immediately after pack (present=%v)", ev.name, encID, ev.raw, slotFilesAfterPack)
+		}
+	}
+	if _, pinned := slotFilesAfterPack[page.ValueLogFileID(raw4)]; !pinned {
+		_ = snapPinned.Close()
+		t.Fatalf("newly selected durable slot dropped live writable gen4 file %d (raw=%d) (present=%v)", page.ValueLogFileID(raw4), raw4, slotFilesAfterPack)
+	}
+
 	// Verify live plan totals reflect exact cross-gen retirement.
 	planAfter, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
 	if err != nil {
@@ -1236,6 +1259,138 @@ func TestOuterLeafCoalesce_CrossGenInterleavedSparsePages(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopen2.Get(%q) mismatch: err=%v len=%d want=%d", k, err, len(got), len(want))
 		}
+	}
+}
+
+func selectedDurableSlotPhysicalGenerations(t *testing.T, db *DB) map[uint32]struct{} {
+	t.Helper()
+	db.durablePublishMu.Lock()
+	selectedSlot := db.durableRoot.slotResources[db.durableRoot.slot]
+	db.durablePublishMu.Unlock()
+	if selectedSlot == nil {
+		t.Fatal("selected durable slot resource set is nil")
+	}
+	diag, err := selectedSlot.AcquirePhysicalDiagnostics()
+	if err != nil {
+		t.Fatalf("AcquirePhysicalDiagnostics: %v", err)
+	}
+	present := make(map[uint32]struct{})
+	for _, desc := range diag.Physical() {
+		if desc.Generation <= uint64(^uint32(0)) {
+			present[uint32(desc.Generation)] = struct{}{}
+		}
+	}
+	if err := diag.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+	return present
+}
+
+func TestOuterLeafCoalesce_CrossGenPartialEvacuationKeepsSiblingPinned(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	// Build 3 generations:
+	// - gen0 (selected): sparse leaves interleaved with gen1
+	// - gen1 (sibling): BOTH sparse leaves (absorbed by coalescing) AND dense leaves (stay live)
+	// - gen2 (writable): untouched
+	var specs []interleavedLeafSpec
+	for g := 0; g < 6; g++ {
+		specs = append(specs, interleavedLeafSpec{
+			genIndex: 0,
+			entries: []struct {
+				key string
+				val []byte
+			}{{key: fmt.Sprintf("pgrp/%04d/a", g), val: makeCoalesceTestValue('1', 300)}},
+		})
+		specs = append(specs, interleavedLeafSpec{
+			genIndex: 1,
+			entries: []struct {
+				key string
+				val []byte
+			}{{key: fmt.Sprintf("pgrp/%04d/b", g), val: makeCoalesceTestValue('2', 300)}},
+		})
+	}
+	// Add dense gen1 leaves that cannot coalesce and therefore remain live in gen1.
+	vDense := makeCoalesceTestValue('D', 390)
+	for g := 0; g < 4; g++ {
+		var ents []struct {
+			key string
+			val []byte
+		}
+		for j := 0; j < 9; j++ {
+			ents = append(ents, struct {
+				key string
+				val []byte
+			}{key: fmt.Sprintf("zgrp/%04d/%02d", g, j), val: vDense})
+		}
+		specs = append(specs, interleavedLeafSpec{genIndex: 1, entries: ents})
+	}
+	specs = append(specs, interleavedLeafSpec{
+		genIndex: 2,
+		entries: []struct {
+			key string
+			val []byte
+		}{{key: "zz/tail", val: makeCoalesceTestValue('3', 300)}},
+	})
+
+	db, leafLog, rawIDs, _, gens, _ := buildInterleavedOuterLeafFixture(t, opts, 3, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2, raw3 := rawIDs[0], rawIDs[1], rawIDs[2]
+	gen1 := gens[0]
+
+	_, preByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if preByFile[raw1] == 0 || preByFile[raw2] < 10 {
+		t.Fatalf("unexpected fixture leaf distribution: %v", preByFile)
+	}
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 {
+		t.Fatalf("expected selected gen1 to be fully evacuated, got %d live leaves", postByFile[raw1])
+	}
+	if postByFile[raw2] == 0 || postByFile[raw2] >= preByFile[raw2] {
+		t.Fatalf("expected gen2 sibling to be partially evacuated (absorbed sparse, retained dense): pre=%d post=%d", preByFile[raw2], postByFile[raw2])
+	}
+
+	slotFiles := selectedDurableSlotPhysicalGenerations(t, db)
+	if _, pinned := slotFiles[page.ValueLogFileID(raw1)]; pinned {
+		t.Fatalf("fully evacuated selected gen1 file %d still pinned in durable slot (present=%v)", page.ValueLogFileID(raw1), slotFiles)
+	}
+	if _, pinned := slotFiles[page.ValueLogFileID(raw2)]; !pinned {
+		t.Fatalf("partially evacuated sibling gen2 file %d was prematurely dropped from durable slot (present=%v)", page.ValueLogFileID(raw2), slotFiles)
+	}
+	if _, pinned := slotFiles[page.ValueLogFileID(raw3)]; !pinned {
+		t.Fatalf("writable gen3 file %d missing from durable slot (present=%v)", page.ValueLogFileID(raw3), slotFiles)
 	}
 }
 

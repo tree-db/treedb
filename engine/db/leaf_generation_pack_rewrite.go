@@ -238,16 +238,17 @@ type leafRefRewriteCtx struct {
 	ridAlloc *rewriteRIDAllocator
 	zipper   *zipper.Zipper
 
-	sourceIDs            map[uint32]struct{}
-	sourceChunks         map[valueLogChunkKey]ValueLogRewritePlanChunk
-	sourceChunkBytes     int64
-	singleSourceID       uint32
-	hasSingleID          bool
-	sourceGenerationIDs  map[uint64]struct{}
-	useSubtreeStatsPrune bool
-	absorbableGenByFile  map[uint32]uint64 // value-log file ID -> sealed sibling generation ID eligible for sparse cross-gen coalescing
-	absorbedCrossGenIDs  map[uint64]struct{}
-	absorbedCrossGen     bool
+	sourceIDs               map[uint32]struct{}
+	sourceChunks            map[valueLogChunkKey]ValueLogRewritePlanChunk
+	sourceChunkBytes        int64
+	singleSourceID          uint32
+	hasSingleID             bool
+	sourceGenerationIDs     map[uint64]struct{}
+	useSubtreeStatsPrune    bool
+	absorbableGenByFile     map[uint32]uint64 // value-log file ID -> sealed sibling generation ID eligible for sparse cross-gen coalescing
+	absorbedCrossGenIDs     map[uint64]struct{}
+	absorbedCrossGenFileIDs map[uint32]struct{}
+	absorbedCrossGen        bool
 
 	leafPtrMap          map[page.LeafLogPtr]page.ChildRef
 	emittedMaxPtrByFile map[uint32]page.LeafLogPtr
@@ -861,7 +862,8 @@ func (c *leafRefRewriteCtx) noteCrossGenSourceAbsorbed(ptr page.LeafLogPtr) {
 	if c == nil || len(c.absorbableGenByFile) == 0 {
 		return
 	}
-	genID := c.absorbableGenByFile[ptr.ValueLogFileID()]
+	fileID := ptr.ValueLogFileID()
+	genID := c.absorbableGenByFile[fileID]
 	if genID == 0 {
 		return
 	}
@@ -870,6 +872,99 @@ func (c *leafRefRewriteCtx) noteCrossGenSourceAbsorbed(ptr page.LeafLogPtr) {
 		c.absorbedCrossGenIDs = make(map[uint64]struct{}, 4)
 	}
 	c.absorbedCrossGenIDs[genID] = struct{}{}
+	if c.absorbedCrossGenFileIDs == nil {
+		c.absorbedCrossGenFileIDs = make(map[uint32]struct{}, 4)
+	}
+	c.absorbedCrossGenFileIDs[fileID] = struct{}{}
+}
+
+// findUnreferencedOuterLeafFileIDs inspects only internal and primary-directory
+// pages reachable from rootIDs (without reading or decompressing any outer leaf
+// pages) and returns the exact subset of candidates that have zero remaining
+// outer-leaf references.
+func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidates map[uint32]struct{}) (map[uint32]struct{}, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if p == nil {
+		return nil, errors.New("vlog-rewrite: nil pager during outer-leaf evacuation check")
+	}
+	remaining := make(map[uint32]struct{}, len(candidates))
+	for id := range candidates {
+		remaining[id] = struct{}{}
+	}
+	visited := make(map[uint64]struct{}, 128)
+	var walk func(pageID uint64) error
+	walk = func(pageID uint64) error {
+		if pageID == 0 || len(remaining) == 0 {
+			return nil
+		}
+		if _, seen := visited[pageID]; seen {
+			return nil
+		}
+		visited[pageID] = struct{}{}
+		data, err := p.Get(pageID)
+		if err != nil {
+			return err
+		}
+		n := node.NewNodeView(data)
+		if p.VerifyOnRead() || !p.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return fmt.Errorf("checksum mismatch on page %d", pageID)
+			}
+			if !p.VerifyOnRead() {
+				p.MarkVerified(pageID)
+			}
+		}
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			directory, err := node.DecodePrimaryDirectory(data)
+			if err != nil {
+				return err
+			}
+			base, _ := directory.Base()
+			if err := walk(base.Ref.Page); err != nil {
+				return err
+			}
+			for i := 0; i < directory.Count() && len(remaining) > 0; i++ {
+				component, _ := directory.Entry(i)
+				if component.InlineAbsence() {
+					continue
+				}
+				if component.Operand.Ref.Kind != page.ChildRefPage {
+					return node.ErrPrimaryDirectory
+				}
+				if err := walk(component.Operand.Ref.Page); err != nil {
+					return err
+				}
+			}
+		case page.PageTypeInternal:
+			count := n.Count()
+			for i := uint16(0); i < count && len(remaining) > 0; i++ {
+				_, childRef, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					return err
+				}
+				if childRef.Kind == page.ChildRefLeafLog {
+					delete(remaining, childRef.Log.ValueLogFileID())
+					continue
+				}
+				if err := walk(childRef.Page); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, rootID := range rootIDs {
+		if len(remaining) == 0 {
+			break
+		}
+		if err := walk(rootID); err != nil {
+			return nil, err
+		}
+	}
+	return remaining, nil
 }
 
 func (c *leafRefRewriteCtx) mergeAbsorbedCrossGenIntoBasis(state *DBState, basis *leafGenerationPackCopyBasis) {
@@ -4197,6 +4292,37 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			} else {
 				for id := range sourceIDs {
 					if _, appended := lateAppended[id]; !appended {
+						packDelta.addEvacuatedOuterLeaf(id)
+					}
+				}
+			}
+			if len(leafCtx.absorbedCrossGenFileIDs) > 0 {
+				siblingCandidates := make(map[uint32]struct{}, len(leafCtx.absorbedCrossGenFileIDs))
+				for id := range leafCtx.absorbedCrossGenFileIDs {
+					if _, appended := lateAppended[id]; appended {
+						continue
+					}
+					if hasSingleSourceID {
+						if id == singleSourceID {
+							continue
+						}
+					} else if _, selected := sourceIDs[id]; selected {
+						continue
+					}
+					siblingCandidates[id] = struct{}{}
+				}
+				if len(siblingCandidates) > 0 {
+					finalRoots := make([]uint64, 0, len(rootRelocations)+2)
+					finalRoots = append(finalRoots, publishedRoot, publishedSysRoot)
+					for _, nextRoot := range rootRelocations {
+						finalRoots = append(finalRoots, nextRoot)
+					}
+					evacuatedSiblings, sibErr := findUnreferencedOuterLeafFileIDs(idx.pager, finalRoots, siblingCandidates)
+					if sibErr != nil {
+						releaseValueLogRefDelta(packDelta)
+						return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: verify evacuated cross-gen sibling files: %w", sibErr))
+					}
+					for id := range evacuatedSiblings {
 						packDelta.addEvacuatedOuterLeaf(id)
 					}
 				}

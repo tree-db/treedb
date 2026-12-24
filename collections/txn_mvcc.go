@@ -1667,6 +1667,28 @@ func (tx *Transaction) StageReadCommittedRebase(
 	id []byte,
 	rebase TxnReadCommittedRebaseFunc,
 ) (matched bool, changed bool, err error) {
+	return tx.stageReadCommittedRebase(collectionName, id, rebase, false)
+}
+
+// StageReadCommittedRebaseReadOnly behaves identically to
+// StageReadCommittedRebase, except it relies on the stricter caller contract
+// that rebase MUST NOT mutate liveDoc and MUST return either a newly allocated
+// owned newDoc (not mutated or aliased by the caller afterwards) or nil when
+// unchanged. This avoids redundant document byte cloning on the hot path.
+func (tx *Transaction) StageReadCommittedRebaseReadOnly(
+	collectionName string,
+	id []byte,
+	rebase TxnReadCommittedRebaseFunc,
+) (matched bool, changed bool, err error) {
+	return tx.stageReadCommittedRebase(collectionName, id, rebase, true)
+}
+
+func (tx *Transaction) stageReadCommittedRebase(
+	collectionName string,
+	id []byte,
+	rebase TxnReadCommittedRebaseFunc,
+	readOnlyCallback bool,
+) (matched bool, changed bool, err error) {
 	if tx == nil {
 		return false, false, ErrTxnClosed
 	}
@@ -1695,7 +1717,8 @@ func (tx *Transaction) StageReadCommittedRebase(
 		tx.recordReadLocked(st, id)
 	}
 	var (
-		current     []byte
+		priorDoc    []byte
+		cbInput     []byte
 		prevWrite   txnStagedWrite
 		hasPrev     bool
 		prevRebase  TxnReadCommittedRebaseFunc
@@ -1708,7 +1731,15 @@ func (tx *Transaction) StageReadCommittedRebase(
 			if prevWrite.op == txnOpDelete {
 				return false, false, nil
 			}
-			current = cloneTxnDocumentBytes(prevWrite.document)
+			priorDoc = prevWrite.document
+			if priorDoc == nil {
+				priorDoc = []byte{}
+			}
+			if readOnlyCallback {
+				cbInput = priorDoc
+			} else {
+				cbInput = cloneTxnDocumentBytes(priorDoc)
+			}
 			if !ordinary {
 				prevRebase, chainRebase = st.rebases[lookupKey]
 				if !chainRebase {
@@ -1719,15 +1750,31 @@ func (tx *Transaction) StageReadCommittedRebase(
 	}
 	if !hasPrev {
 		var found bool
-		current, found, err = tx.readFromViewLocked(st, id, nil)
+		priorDoc, found, err = tx.readFromViewLocked(st, id, nil)
 		if err != nil || !found {
 			return false, false, err
 		}
+		if readOnlyCallback {
+			cbInput = priorDoc
+		} else {
+			cbInput = cloneTxnDocumentBytes(priorDoc)
+		}
 	}
-	priorDoc := cloneTxnDocumentBytes(current)
-	newDoc, chg, cbErr := rebase(current)
+	newDoc, chg, cbErr := rebase(cbInput)
 	if cbErr != nil {
 		return true, false, cbErr
+	}
+	stageNewDoc := func() []byte {
+		if !readOnlyCallback {
+			return cloneTxnDocumentBytes(newDoc)
+		}
+		if len(newDoc) == 0 {
+			return []byte{}
+		}
+		if byteSlicesAlias(newDoc, priorDoc) || (hasPrev && byteSlicesAlias(newDoc, prevWrite.rebaseInput)) {
+			return cloneTxnDocumentBytes(newDoc)
+		}
+		return newDoc
 	}
 	var ownedID []byte
 	if hasPrev && len(prevWrite.docID) > 0 {
@@ -1749,7 +1796,7 @@ func (tx *Transaction) StageReadCommittedRebase(
 		}
 		tx.stageWriteLocked(st, txnStagedWrite{
 			op: txnOpPut, changeOp: ChangeOpUpdate, docID: ownedID,
-			document: cloneTxnDocumentBytes(newDoc), priorDocument: priorDoc,
+			document: stageNewDoc(), priorDocument: priorDoc,
 		})
 		return true, true, nil
 	}
@@ -1758,7 +1805,7 @@ func (tx *Transaction) StageReadCommittedRebase(
 	}
 	w := txnStagedWrite{op: txnOpPut, changeOp: ChangeOpUpdate, docID: ownedID, priorDocument: priorDoc, rebaseInput: priorDoc}
 	if chg {
-		w.document = cloneTxnDocumentBytes(newDoc)
+		w.document = stageNewDoc()
 	} else {
 		w.document = priorDoc
 	}

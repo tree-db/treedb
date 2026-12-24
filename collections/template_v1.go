@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	backenddb "treedb.dev/engine/db"
@@ -85,7 +86,13 @@ func initTemplateV1JSONMeta(tpl *templateV1Template) {
 		est += len(field) + 4
 	}
 	buf := make([]byte, 0, est)
-	ends := make([]int, len(tpl.fields))
+	var endsBuf [32]int
+	var ends []int
+	if len(tpl.fields) <= len(endsBuf) {
+		ends = endsBuf[:len(tpl.fields)]
+	} else {
+		ends = make([]int, len(tpl.fields))
+	}
 	for i, field := range tpl.fields {
 		if i == 0 {
 			buf = append(buf, '{')
@@ -2797,14 +2804,20 @@ func (s *templateV1BuildState) encodeFieldsWithOrder(fields []string, values []a
 }
 
 func (s *templateV1BuildState) encodeObject(obj map[string]any) ([]byte, error) {
-	fields := make([]string, 0, len(obj))
+	var stackFields [16]string
+	var fields []string
+	if len(obj) <= len(stackFields) {
+		fields = stackFields[:0]
+	} else {
+		fields = make([]string, 0, len(obj))
+	}
 	for field := range obj {
 		if err := validateTemplateV1FieldName(field); err != nil {
 			return nil, err
 		}
 		fields = append(fields, field)
 	}
-	sort.Strings(fields)
+	slices.Sort(fields)
 	record, err := buildTemplateV1Record(fields)
 	if err != nil {
 		return nil, err
@@ -2823,14 +2836,20 @@ func (s *templateV1BuildState) encodeObject(obj map[string]any) ([]byte, error) 
 }
 
 func (s *templateV1BuildState) appendObjectValue(dst []byte, obj map[string]any) ([]byte, error) {
-	fields := make([]string, 0, len(obj))
+	var stackFields [16]string
+	var fields []string
+	if len(obj) <= len(stackFields) {
+		fields = stackFields[:0]
+	} else {
+		fields = make([]string, 0, len(obj))
+	}
 	for field := range obj {
 		if err := validateTemplateV1FieldName(field); err != nil {
 			return nil, err
 		}
 		fields = append(fields, field)
 	}
-	sort.Strings(fields)
+	slices.Sort(fields)
 	record, err := buildTemplateV1Record(fields)
 	if err != nil {
 		return nil, err
@@ -3001,84 +3020,237 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 	}
 }
 
+const (
+	templateV1ImmutableCacheSlots = 256
+	templateV1ImmutableCacheMaxSz = 64 << 10
+)
+
+type cachedTemplateV1ParsedRecord struct {
+	record templateV1Record // 100% immutable after construction
+}
+
+type cachedTemplateV1BuiltRecord struct {
+	fields []string         // owned immutable copy of field names
+	record templateV1Record // 100% immutable after construction
+}
+
+var (
+	templateV1ParsedRawCache    [templateV1ImmutableCacheSlots]atomic.Pointer[cachedTemplateV1ParsedRecord]
+	templateV1ParsedWithIDCache [templateV1ImmutableCacheSlots]atomic.Pointer[cachedTemplateV1ParsedRecord]
+	templateV1BuiltRecordCache  [templateV1ImmutableCacheSlots]atomic.Pointer[cachedTemplateV1BuiltRecord]
+)
+
+func fnv64aTemplateBytes(raw []byte) uint64 {
+	const offset64 uint64 = 14695981039346656037
+	h := offset64
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	return h
+}
+
+func fnv64aTemplateIDAndBytes(id uint64, raw []byte) uint64 {
+	const offset64 uint64 = 14695981039346656037
+	h := offset64 ^ id
+	h *= 1099511628211
+	h ^= id >> 32
+	h *= 1099511628211
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	return h
+}
+
+func fnv64aTemplateFields(fields []string) uint64 {
+	const offset64 uint64 = 14695981039346656037
+	h := offset64 ^ uint64(len(fields))
+	h *= 1099511628211
+	for _, f := range fields {
+		h ^= 0xff
+		h *= 1099511628211
+		for i := 0; i < len(f); i++ {
+			h ^= uint64(f[i])
+			h *= 1099511628211
+		}
+	}
+	return h
+}
+
+func templateV1UvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
 func buildTemplateV1Record(fields []string) (templateV1Record, error) {
-	raw := make([]byte, 0, len(templateV1RecordMagic)+len(fields)*8)
-	raw = append(raw, templateV1RecordMagic...)
-	raw = appendTemplateV1Uvarint(raw, uint64(len(fields)))
+	slot := fnv64aTemplateFields(fields) & (templateV1ImmutableCacheSlots - 1)
+	if cached := templateV1BuiltRecordCache[slot].Load(); cached != nil && equalStringSlices(cached.fields, fields) {
+		return cached.record, nil
+	}
+	rawLen := len(templateV1RecordMagic) + templateV1UvarintLen(uint64(len(fields)))
 	for _, field := range fields {
 		if err := validateTemplateV1FieldName(field); err != nil {
 			return templateV1Record{}, err
 		}
+		rawLen += templateV1UvarintLen(uint64(len(field))) + len(field)
+	}
+	raw := make([]byte, 0, rawLen)
+	raw = append(raw, templateV1RecordMagic...)
+	raw = appendTemplateV1Uvarint(raw, uint64(len(fields)))
+	for _, field := range fields {
 		raw = appendTemplateV1Uvarint(raw, uint64(len(field)))
 		raw = append(raw, field...)
 	}
+	raw = raw[:len(raw):len(raw)]
 	hash := sha256.Sum256(raw)
-	return templateV1Record{
+	rec := templateV1Record{
 		hash:       hash,
 		raw:        raw,
 		fieldCount: len(fields),
-	}, nil
+	}
+	if len(raw) <= templateV1ImmutableCacheMaxSz {
+		ownedFields := make([]string, len(fields))
+		for i, f := range fields {
+			ownedFields[i] = strings.Clone(f)
+		}
+		templateV1BuiltRecordCache[slot].Store(&cachedTemplateV1BuiltRecord{
+			fields: ownedFields,
+			record: rec,
+		})
+	}
+	return rec, nil
 }
 
-func parseTemplateV1Record(raw []byte) (templateV1Record, error) {
+func parseTemplateV1RecordFields(raw []byte) ([]string, [32]byte, error) {
 	pos := 0
 	if !consumeMagic(raw, &pos, templateV1RecordMagic) {
-		return templateV1Record{}, errors.New("collections: malformed template-v1 template record")
+		return nil, [32]byte{}, errors.New("collections: malformed template-v1 template record")
 	}
 	fieldCount, err := readTemplateV1Uvarint(raw, &pos)
 	if err != nil {
-		return templateV1Record{}, err
+		return nil, [32]byte{}, err
 	}
 	if fieldCount > uint64(len(raw)) {
-		return templateV1Record{}, errors.New("collections: malformed template-v1 field count")
+		return nil, [32]byte{}, errors.New("collections: malformed template-v1 field count")
 	}
+	// Allocate one backing string for all field names on miss instead of one
+	// string allocation per field.
+	rawStr := string(raw)
 	fields := make([]string, 0, int(fieldCount))
 	for i := uint64(0); i < fieldCount; i++ {
 		fieldLen, err := readTemplateV1Uvarint(raw, &pos)
 		if err != nil {
-			return templateV1Record{}, err
+			return nil, [32]byte{}, err
 		}
 		if fieldLen > uint64(len(raw)-pos) {
-			return templateV1Record{}, errors.New("collections: malformed template-v1 field length")
+			return nil, [32]byte{}, errors.New("collections: malformed template-v1 field length")
 		}
-		field := string(raw[pos : pos+int(fieldLen)])
+		field := rawStr[pos : pos+int(fieldLen)]
 		pos += int(fieldLen)
 		if err := validateTemplateV1FieldName(field); err != nil {
-			return templateV1Record{}, err
+			return nil, [32]byte{}, err
 		}
 		if len(fields) > 0 && fields[len(fields)-1] >= field {
-			return templateV1Record{}, errors.New("collections: template-v1 fields are not strictly sorted")
+			return nil, [32]byte{}, errors.New("collections: template-v1 fields are not strictly sorted")
 		}
 		fields = append(fields, field)
 	}
 	if pos != len(raw) {
-		return templateV1Record{}, errors.New("collections: trailing template-v1 template bytes")
+		return nil, [32]byte{}, errors.New("collections: trailing template-v1 template bytes")
 	}
-	hash := sha256.Sum256(raw)
+	return fields, sha256.Sum256(raw), nil
+}
+
+func parseTemplateV1Record(raw []byte) (templateV1Record, error) {
+	if len(raw) <= templateV1ImmutableCacheMaxSz {
+		slot := fnv64aTemplateBytes(raw) & (templateV1ImmutableCacheSlots - 1)
+		if cached := templateV1ParsedRawCache[slot].Load(); cached != nil && bytes.Equal(cached.record.raw, raw) {
+			return cached.record, nil
+		}
+		fields, hash, err := parseTemplateV1RecordFields(raw)
+		if err != nil {
+			return templateV1Record{}, err
+		}
+		ownedRaw := bytes.Clone(raw)
+		ownedRaw = ownedRaw[:len(ownedRaw):len(ownedRaw)]
+		rec := templateV1Record{
+			hash:       hash,
+			raw:        ownedRaw,
+			tpl:        &templateV1Template{hash: hash, fields: fields},
+			fieldCount: len(fields),
+		}
+		templateV1ParsedRawCache[slot].Store(&cachedTemplateV1ParsedRecord{record: rec})
+		return rec, nil
+	}
+	fields, hash, err := parseTemplateV1RecordFields(raw)
+	if err != nil {
+		return templateV1Record{}, err
+	}
+	ownedRaw := bytes.Clone(raw)
+	ownedRaw = ownedRaw[:len(ownedRaw):len(ownedRaw)]
 	return templateV1Record{
 		hash:       hash,
-		raw:        bytes.Clone(raw),
+		raw:        ownedRaw,
 		tpl:        &templateV1Template{hash: hash, fields: fields},
 		fieldCount: len(fields),
 	}, nil
 }
 
 func parseTemplateV1RecordWithID(id uint64, raw []byte) (templateV1Record, error) {
-	record, err := parseTemplateV1Record(raw)
+	if id != 0 && len(raw) <= templateV1ImmutableCacheMaxSz {
+		slot := fnv64aTemplateIDAndBytes(id, raw) & (templateV1ImmutableCacheSlots - 1)
+		if cached := templateV1ParsedWithIDCache[slot].Load(); cached != nil && cached.record.id == id && bytes.Equal(cached.record.raw, raw) {
+			return cached.record, nil
+		}
+		fields, hash, err := parseTemplateV1RecordFields(raw)
+		if err != nil {
+			return templateV1Record{}, err
+		}
+		ownedRaw := bytes.Clone(raw)
+		ownedRaw = ownedRaw[:len(ownedRaw):len(ownedRaw)]
+		tpl := &templateV1Template{
+			hash:   hash,
+			id:     id,
+			fields: fields,
+		}
+		initTemplateV1JSONMeta(tpl)
+		rec := templateV1Record{
+			hash:       hash,
+			id:         id,
+			raw:        ownedRaw,
+			tpl:        tpl,
+			fieldCount: len(fields),
+		}
+		templateV1ParsedWithIDCache[slot].Store(&cachedTemplateV1ParsedRecord{record: rec})
+		return rec, nil
+	}
+	fields, hash, err := parseTemplateV1RecordFields(raw)
 	if err != nil {
 		return templateV1Record{}, err
 	}
 	if id == 0 {
 		return templateV1Record{}, errors.New("collections: template-v1 template id must be non-zero")
 	}
-	record.id = id
-	record.tpl = &templateV1Template{
-		hash:   record.hash,
+	ownedRaw := bytes.Clone(raw)
+	ownedRaw = ownedRaw[:len(ownedRaw):len(ownedRaw)]
+	tpl := &templateV1Template{
+		hash:   hash,
 		id:     id,
-		fields: record.tpl.fields,
+		fields: fields,
 	}
-	initTemplateV1JSONMeta(record.tpl)
-	return record, nil
+	initTemplateV1JSONMeta(tpl)
+	return templateV1Record{
+		hash:       hash,
+		id:         id,
+		raw:        ownedRaw,
+		tpl:        tpl,
+		fieldCount: len(fields),
+	}, nil
 }
 
 func parseTemplateV1InsertHashDocument(raw []byte) (templateV1HashObjectRef, error) {

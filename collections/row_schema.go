@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // RowColumnType declares the strict column type of a RowSchema column.
@@ -634,6 +635,123 @@ func (c *Collection) storeCompiledRowSchema(compiled *compiledRowSchema) {
 	}
 }
 
+const compiledRowSchemaCacheSlots = 256
+
+var compiledRowSchemaCache [compiledRowSchemaCacheSlots]atomic.Pointer[compiledRowSchema]
+
+func fnv64aAddByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * 1099511628211
+}
+
+func fnv64aAddString(h uint64, s string) uint64 {
+	h = fnv64aAddByte(h, 0xff)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func rowSchemaHash(s *RowSchema) uint64 {
+	const offset64 uint64 = 14695981039346656037
+	h := offset64
+	if s.OrderedPrimaryKeyIDs {
+		h = fnv64aAddByte(h, 1)
+	} else {
+		h = fnv64aAddByte(h, 0)
+	}
+	h = fnv64aAddByte(h, byte(len(s.Columns)))
+	for i := range s.Columns {
+		col := &s.Columns[i]
+		h = fnv64aAddString(h, col.Name)
+		h = fnv64aAddString(h, string(col.Type))
+		h = fnv64aAddString(h, col.DeclaredType)
+		h = fnv64aAddByte(h, col.SQLIntegerBits)
+		var flags byte
+		if col.FoldName {
+			flags |= 1 << 0
+		}
+		if col.Nullable {
+			flags |= 1 << 1
+		}
+		if col.PrimaryKey {
+			flags |= 1 << 2
+		}
+		if col.AutoIncrement {
+			flags |= 1 << 3
+		}
+		h = fnv64aAddByte(h, flags)
+		if col.ArrayElementType != "" {
+			h = fnv64aAddString(h, col.ArrayElementType)
+		}
+		if col.GeneratedExpr != "" {
+			h = fnv64aAddString(h, col.GeneratedExpr)
+		}
+		if col.DefaultExpr != "" {
+			h = fnv64aAddString(h, col.DefaultExpr)
+		}
+	}
+	if len(s.TypedColumnOrderBy) > 0 {
+		h = fnv64aAddByte(h, byte(len(s.TypedColumnOrderBy)))
+		for _, ob := range s.TypedColumnOrderBy {
+			h = fnv64aAddString(h, ob)
+		}
+	}
+	if len(s.CheckConstraints) > 0 {
+		h = fnv64aAddByte(h, byte(len(s.CheckConstraints)))
+		for i := range s.CheckConstraints {
+			h = fnv64aAddString(h, s.CheckConstraints[i].Name)
+			h = fnv64aAddString(h, s.CheckConstraints[i].Expr)
+		}
+	}
+	if len(s.ForeignKeys) > 0 {
+		h = fnv64aAddByte(h, byte(len(s.ForeignKeys)))
+		for i := range s.ForeignKeys {
+			fk := &s.ForeignKeys[i]
+			h = fnv64aAddString(h, fk.Name)
+			h = fnv64aAddString(h, fk.RefTable)
+			h = fnv64aAddString(h, fk.OnDelete)
+			h = fnv64aAddString(h, fk.OnUpdate)
+			var fkFlags byte
+			if fk.Deferrable {
+				fkFlags |= 1 << 0
+			}
+			if fk.InitiallyDeferred {
+				fkFlags |= 1 << 1
+			}
+			h = fnv64aAddByte(h, fkFlags)
+			for _, c := range fk.Columns {
+				h = fnv64aAddString(h, c)
+			}
+			for _, rc := range fk.RefColumns {
+				h = fnv64aAddString(h, rc)
+			}
+		}
+	}
+	return h
+}
+
+// compileRowSchemaCached returns a shared immutable *compiledRowSchema for
+// schema from a bounded lock-free cache, falling back to compileRowSchema on
+// miss. Full structural equality is verified on every lookup so in-place
+// mutations to caller-owned *RowSchema values can never observe stale metadata.
+func compileRowSchemaCached(schema *RowSchema) (*compiledRowSchema, error) {
+	if schema == nil {
+		return nil, errors.New("collections: collection has no row_schema configured")
+	}
+	slot := rowSchemaHash(schema) & (compiledRowSchemaCacheSlots - 1)
+	if cached := compiledRowSchemaCache[slot].Load(); cached != nil && rowSchemaEqual(&cached.schema, schema) {
+		return cached, nil
+	}
+	compiled, err := compileRowSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	compiledRowSchemaCache[slot].Store(compiled)
+	return compiled, nil
+}
+
 func (c *Collection) compiledRowSchema() (*compiledRowSchema, error) {
 	if c == nil {
 		return nil, errCollectionNil
@@ -645,7 +763,7 @@ func (c *Collection) compiledRowSchema() (*compiledRowSchema, error) {
 	if meta.Options.RowSchema == nil {
 		return nil, errors.New("collections: collection does not declare a row_schema")
 	}
-	compiled, err := compileRowSchema(meta.Options.RowSchema)
+	compiled, err := compileRowSchemaCached(meta.Options.RowSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -2088,7 +2206,7 @@ func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *Row
 	}
 	var err error
 	if compiled == nil {
-		compiled, err = compileRowSchema(schema)
+		compiled, err = compileRowSchemaCached(schema)
 		if err != nil {
 			return err
 		}
@@ -2097,6 +2215,8 @@ func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *Row
 	var lastID uint64
 	var lastTpl *templateV1Template
 	var lastSlotToCol []int
+	var stackSlotToCol [64]int
+	var stackPresent [64]bool
 
 	for docIdx, doc := range documents {
 		root, err := parseTemplateV1StoredDocument(doc)
@@ -2108,19 +2228,34 @@ func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *Row
 			if err != nil {
 				return err
 			}
-			slotToCol := make([]int, len(tpl.fields))
-			present := make([]bool, numCols)
-			for i, f := range tpl.fields {
-				colIdx, ok := compiled.colByName[f]
-				if !ok {
-					return fmt.Errorf("collections: row_schema document[%d] contains undeclared field %q", docIdx, f)
+			var slotToCol []int
+			if tpl.hash == compiled.templateHash && equalStringSlices(tpl.fields, compiled.sortedFields) {
+				slotToCol = compiled.sortedToCol
+			} else {
+				if len(tpl.fields) <= len(stackSlotToCol) {
+					slotToCol = stackSlotToCol[:len(tpl.fields)]
+				} else {
+					slotToCol = make([]int, len(tpl.fields))
 				}
-				slotToCol[i] = colIdx
-				present[colIdx] = true
-			}
-			for colIdx, col := range compiled.schema.Columns {
-				if !present[colIdx] && !col.Nullable {
-					return fmt.Errorf("collections: row_schema document[%d] missing required NOT NULL column %q", docIdx, col.Name)
+				var present []bool
+				if numCols <= len(stackPresent) {
+					present = stackPresent[:numCols]
+					clear(present)
+				} else {
+					present = make([]bool, numCols)
+				}
+				for i, f := range tpl.fields {
+					colIdx, ok := compiled.colByName[f]
+					if !ok {
+						return fmt.Errorf("collections: row_schema document[%d] contains undeclared field %q", docIdx, f)
+					}
+					slotToCol[i] = colIdx
+					present[colIdx] = true
+				}
+				for colIdx, col := range compiled.schema.Columns {
+					if !present[colIdx] && !col.Nullable {
+						return fmt.Errorf("collections: row_schema document[%d] missing required NOT NULL column %q", docIdx, col.Name)
+					}
 				}
 			}
 			lastID = root.templateID

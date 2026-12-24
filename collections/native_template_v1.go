@@ -16,12 +16,179 @@ import (
 	"treedb.dev/internal/txnhistory"
 )
 
-// This resolver has no cache or independent lifetime. Each read is against its
-// caller's exact captured templates domain; parsing and copies spend that same
-// operation's admission. The maintained preparation resolver overlays new IDs.
+const (
+	nativeCommittedTemplateCacheMaxEntries    = 256
+	nativeCommittedTemplateCacheMaxRecordSize = templateV1ImmutableCacheMaxSz
+	nativeCommittedTemplateCacheMaxTotalBytes = 4 << 20
+)
+
+type nativeCommittedTemplateCache struct {
+	mu            sync.RWMutex
+	byID          map[templateV1IDCacheKey]*templateV1Template
+	byHash        map[templateV1HashCacheKey]*templateV1Template
+	retainedByTpl map[*templateV1Template]uint64
+	retainedBytes uint64
+}
+
+var globalNativeCommittedTemplateCache nativeCommittedTemplateCache
+
+func nativeTemplateEstimatedRawBytes(tpl *templateV1Template) int {
+	if tpl == nil {
+		return 0
+	}
+	n := len(templateV1RecordMagic) + templateV1UvarintLen(uint64(len(tpl.fields)))
+	for _, f := range tpl.fields {
+		n += templateV1UvarintLen(uint64(len(f))) + len(f)
+	}
+	return n
+}
+
+func (c *nativeCommittedTemplateCache) lookupID(domain templateV1DomainCacheKey, id uint64) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byID[templateV1IDCacheKey{domain: domain, id: id}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *nativeCommittedTemplateCache) lookupHash(domain templateV1DomainCacheKey, hash [32]byte) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byHash[templateV1HashCacheKey{domain: domain, hash: hash}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *nativeCommittedTemplateCache) resetLocked() {
+	c.byID = make(map[templateV1IDCacheKey]*templateV1Template, 32)
+	c.byHash = make(map[templateV1HashCacheKey]*templateV1Template, 32)
+	c.retainedByTpl = make(map[*templateV1Template]uint64, 32)
+	c.retainedBytes = 0
+}
+
+func (c *nativeCommittedTemplateCache) storeID(domain templateV1DomainCacheKey, tpl *templateV1Template) {
+	if tpl == nil || tpl.id == 0 || nativeTemplateEstimatedRawBytes(tpl) > nativeCommittedTemplateCacheMaxRecordSize {
+		return
+	}
+	entryBytes := nativeTemplateRetainedCharge(tpl)
+	if entryBytes > nativeCommittedTemplateCacheMaxTotalBytes {
+		return
+	}
+	key := templateV1IDCacheKey{domain: domain, id: tpl.id}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID != nil {
+		if _, exists := c.byID[key]; exists {
+			return
+		}
+	}
+	addBytes := entryBytes
+	if c.retainedByTpl != nil {
+		if _, counted := c.retainedByTpl[tpl]; counted {
+			addBytes = 0
+		}
+	}
+	if c.byID == nil || len(c.byID) >= nativeCommittedTemplateCacheMaxEntries || (addBytes > 0 && c.retainedBytes+addBytes > nativeCommittedTemplateCacheMaxTotalBytes) {
+		c.resetLocked()
+		addBytes = entryBytes
+	}
+	c.byID[key] = tpl
+	if addBytes > 0 {
+		c.retainedByTpl[tpl] = addBytes
+		c.retainedBytes += addBytes
+	}
+}
+
+func (c *nativeCommittedTemplateCache) storeHash(domain templateV1DomainCacheKey, tpl *templateV1Template) {
+	if tpl == nil || tpl.id == 0 || nativeTemplateEstimatedRawBytes(tpl) > nativeCommittedTemplateCacheMaxRecordSize {
+		return
+	}
+	entryBytes := nativeTemplateRetainedCharge(tpl)
+	if entryBytes > nativeCommittedTemplateCacheMaxTotalBytes {
+		return
+	}
+	key := templateV1HashCacheKey{domain: domain, hash: tpl.hash}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byHash != nil {
+		if _, exists := c.byHash[key]; exists {
+			return
+		}
+	}
+	addBytes := entryBytes
+	if c.retainedByTpl != nil {
+		if _, counted := c.retainedByTpl[tpl]; counted {
+			addBytes = 0
+		}
+	}
+	if c.byHash == nil || len(c.byHash) >= nativeCommittedTemplateCacheMaxEntries || (addBytes > 0 && c.retainedBytes+addBytes > nativeCommittedTemplateCacheMaxTotalBytes) {
+		c.resetLocked()
+		addBytes = entryBytes
+	}
+	c.byHash[key] = tpl
+	if addBytes > 0 {
+		c.retainedByTpl[tpl] = addBytes
+		c.retainedBytes += addBytes
+	}
+}
+
+// This resolver binds to its caller's exact captured templates domain; misses
+// spend that same operation's admission and immutable committed templates may
+// be reused from globalNativeCommittedTemplateCache while preserving exact
+// dependency tracking and separating 0x02 ID lookups from verified 0x01 hash
+// lookups. The maintained preparation resolver overlays new IDs.
 type nativeTemplateResolver struct {
-	read  func([]byte) ([]byte, error)
-	admit func(uint64) error
+	read           func([]byte) ([]byte, error)
+	admit          func(uint64) error
+	txn            *NativeJSONTxn
+	binding        *nativeJSONTxnBinding
+	domainKey      templateV1DomainCacheKey
+	hasDomainKey   bool
+	localByID      [4]*templateV1Template
+	localIDCount   int
+	localByHash    [4]*templateV1Template
+	localHashCount int
+}
+
+func (r *nativeTemplateResolver) findLocalByID(id uint64) *templateV1Template {
+	for i := 0; i < r.localIDCount; i++ {
+		if r.localByID[i].id == id {
+			return r.localByID[i]
+		}
+	}
+	return nil
+}
+
+func (r *nativeTemplateResolver) findLocalByHash(hash [32]byte) *templateV1Template {
+	for i := 0; i < r.localHashCount; i++ {
+		if r.localByHash[i].hash == hash {
+			return r.localByHash[i]
+		}
+	}
+	return nil
+}
+
+func (r *nativeTemplateResolver) rememberLocalByID(tpl *templateV1Template) {
+	if tpl == nil || r.localIDCount >= len(r.localByID) || r.findLocalByID(tpl.id) != nil {
+		return
+	}
+	r.localByID[r.localIDCount] = tpl
+	r.localIDCount++
+}
+
+func (r *nativeTemplateResolver) rememberLocalByHash(tpl *templateV1Template) {
+	if tpl == nil || r.localHashCount >= len(r.localByHash) || r.findLocalByHash(tpl.hash) != nil {
+		return
+	}
+	r.localByHash[r.localHashCount] = tpl
+	r.localHashCount++
+}
+
+func (r *nativeTemplateResolver) trackTemplateKey(key []byte) error {
+	if r.txn == nil || r.binding == nil {
+		return nil
+	}
+	ns := r.binding.namespace()
+	ns.Domain = 2
+	return r.txn.trackDependency(ns, txnhistory.PointEffect, key, nil)
 }
 
 func nativeTemplateParseCharge(source int) (uint64, error) {
@@ -222,10 +389,28 @@ func nativeTemplateBatchParseAndConversionCharge(documents [][]byte) (parseCharg
 	return parseCharge, conversionCharge, nil
 }
 func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if tpl := r.findLocalByID(id); tpl != nil {
+		return tpl, nil
+	}
+	if r.hasDomainKey {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupID(r.domainKey, id); ok {
+			var keyBuf [1 + binary.MaxVarintLen64]byte
+			keyBuf[0] = 0x02
+			n := binary.PutUvarint(keyBuf[1:], id)
+			if err := r.trackTemplateKey(keyBuf[:1+n]); err != nil {
+				return nil, err
+			}
+			r.rememberLocalByID(tpl)
+			return tpl, nil
+		}
+	}
 	if err := r.admit(memtable.COWAllocationCharge(12)); err != nil {
 		return nil, err
 	}
-	raw, err := r.read(templateV1RecordKey(id))
+	var keyBuf [1 + binary.MaxVarintLen64]byte
+	keyBuf[0] = 0x02
+	n := binary.PutUvarint(keyBuf[1:], id)
+	raw, err := r.read(keyBuf[:1+n])
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return nil, errTemplateV1TemplateNotFound
 	}
@@ -240,13 +425,45 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 		return nil, err
 	}
 	record, err := parseTemplateV1RecordWithID(id, raw)
-	return record.tpl, err
+	if err != nil {
+		return nil, err
+	}
+	if r.hasDomainKey && r.binding != nil && len(r.binding.templateRecords) == 0 && len(raw) <= nativeCommittedTemplateCacheMaxRecordSize {
+		globalNativeCommittedTemplateCache.storeID(r.domainKey, record.tpl)
+	}
+	r.rememberLocalByID(record.tpl)
+	return record.tpl, nil
 }
 func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if tpl := r.findLocalByHash(hash); tpl != nil {
+		return tpl, nil
+	}
+	if r.hasDomainKey {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupHash(r.domainKey, hash); ok {
+			var hashKeyBuf [1 + 32]byte
+			hashKeyBuf[0] = 0x01
+			copy(hashKeyBuf[1:], hash[:])
+			if err := r.trackTemplateKey(hashKeyBuf[:]); err != nil {
+				return nil, err
+			}
+			var recKeyBuf [1 + binary.MaxVarintLen64]byte
+			recKeyBuf[0] = 0x02
+			n := binary.PutUvarint(recKeyBuf[1:], tpl.id)
+			if err := r.trackTemplateKey(recKeyBuf[:1+n]); err != nil {
+				return nil, err
+			}
+			r.rememberLocalByHash(tpl)
+			r.rememberLocalByID(tpl)
+			return tpl, nil
+		}
+	}
 	if err := r.admit(memtable.COWAllocationCharge(33)); err != nil {
 		return nil, err
 	}
-	raw, err := r.read(templateV1HashKey(hash))
+	var hashKeyBuf [1 + 32]byte
+	hashKeyBuf[0] = 0x01
+	copy(hashKeyBuf[1:], hash[:])
+	raw, err := r.read(hashKeyBuf[:])
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return nil, errTemplateV1TemplateNotFound
 	}
@@ -264,6 +481,10 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 	if tpl.hash != hash {
 		return nil, errors.New("collections: template-v1 template hash mismatch")
 	}
+	if r.hasDomainKey && r.binding != nil && len(r.binding.templateRecords) == 0 {
+		globalNativeCommittedTemplateCache.storeHash(r.domainKey, tpl)
+	}
+	r.rememberLocalByHash(tpl)
 	return tpl, nil
 }
 func (r *nativeTemplateResolver) nextTemplateV1ID() (uint64, error) {
@@ -340,14 +561,22 @@ func (t *NativeJSONTxn) templateOptions(g *nativeJSONTxnBinding, opts collection
 		if err := t.admitStage(g, charge); err != nil {
 			return opts, err
 		}
-		g.templates = &nativeTemplateResolver{read: func(key []byte) ([]byte, error) {
-			namespace := g.namespace()
-			namespace.Domain = 2
-			if err := t.trackDependency(namespace, txnhistory.PointEffect, key, nil); err != nil {
-				return nil, err
-			}
-			return g.probe.templateValue(key, func(n uint64) error { return t.admitStage(g, n) })
-		}, admit: func(n uint64) error { return t.admitStage(g, n) }}
+		domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
+		g.templates = &nativeTemplateResolver{
+			read: func(key []byte) ([]byte, error) {
+				namespace := g.namespace()
+				namespace.Domain = 2
+				if err := t.trackDependency(namespace, txnhistory.PointEffect, key, nil); err != nil {
+					return nil, err
+				}
+				return g.probe.templateValue(key, func(n uint64) error { return t.admitStage(g, n) })
+			},
+			admit:        func(n uint64) error { return t.admitStage(g, n) },
+			txn:          t,
+			binding:      g,
+			domainKey:    domainKey,
+			hasDomainKey: hasDomainKey,
+		}
 	}
 	opts.templateResolver = g.templates
 	opts.allowTemplateV1Stored = g.allowStored
@@ -384,20 +613,24 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 	if err != nil {
 		return nil, opts, err
 	}
-	if err = admitNativeInsertArray(len(g.templateRecords)+len(records), uint64(unsafe.Sizeof(templateV1Record{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
-		return nil, opts, err
+	if len(records) > 0 {
+		if err = admitNativeInsertArray(len(g.templateRecords)+len(records), uint64(unsafe.Sizeof(templateV1Record{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+			return nil, opts, err
+		}
+		all := make([]templateV1Record, len(g.templateRecords)+len(records))
+		copy(all, g.templateRecords)
+		copy(all[len(g.templateRecords):], records)
+		g.templateRecords = all
 	}
-	if err = admitNativeInsertArray(len(g.templateLearned)+len(learned), uint64(unsafe.Sizeof(templateV1LearnedTemplate{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
-		return nil, opts, err
+	if len(learned) > 0 {
+		if err = admitNativeInsertArray(len(g.templateLearned)+len(learned), uint64(unsafe.Sizeof(templateV1LearnedTemplate{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+			return nil, opts, err
+		}
+		ids := make([]templateV1LearnedTemplate, len(g.templateLearned)+len(learned))
+		copy(ids, g.templateLearned)
+		copy(ids[len(g.templateLearned):], learned)
+		g.templateLearned = ids
 	}
-	all := make([]templateV1Record, len(g.templateRecords)+len(records))
-	copy(all, g.templateRecords)
-	copy(all[len(g.templateRecords):], records)
-	g.templateRecords = all
-	ids := make([]templateV1LearnedTemplate, len(g.templateLearned)+len(learned))
-	copy(ids, g.templateLearned)
-	copy(ids[len(g.templateLearned):], learned)
-	g.templateLearned = ids
 	g.templates = resolver
 	opts.templateResolver = resolver
 	return prepared, opts, nil

@@ -935,13 +935,16 @@ type rebuiltOuterLeafPreflightV1 struct {
 	rootIDs   []uint64
 }
 
-func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (*rebuiltOuterLeafPreflightV1, error) {
+func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(ctx context.Context, snapshot *Snapshot) (*rebuiltOuterLeafPreflightV1, error) {
 	if db == nil || db.valueLogManager == nil || snapshot == nil || snapshot.state == nil || snapshot.idx == nil || snapshot.idx.pager == nil {
 		return nil, errors.New("scan candidate outer-leaf references: missing snapshot state")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	references := make(map[uint32]struct{})
 	registerOuterLeaves := func(rootIDs []uint64) error {
-		if err := leafrefscan.WalkRoots(context.Background(), rootIDs, snapshot.idx.pager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if err := leafrefscan.WalkRoots(ctx, rootIDs, snapshot.idx.pager.Get, nil, func(ptr page.LeafLogPtr) error {
 			if ptr.FileID != 0 {
 				references[ptr.ValueLogFileID()] = struct{}{}
 			}
@@ -958,7 +961,7 @@ func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (*rebui
 	if err := registerOuterLeaves(primaryRootIDs); err != nil {
 		return nil, err
 	}
-	roots, _, _, err := maintenanceReachabilityRoots(context.Background(), snapshot, nil, nil, false, false)
+	roots, _, _, err := maintenanceReachabilityRoots(ctx, snapshot, nil, nil, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -978,12 +981,18 @@ func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(snapshot *Snapshot) (*rebui
 // reference scan reusing an already-completed outer-leaf walk and discovered
 // root list so fallback never repeats leafrefscan.WalkRoots or collection-root
 // discovery.
-func (db *DB) scanCandidateExternalReferencesWithPreflightV1(snapshot *Snapshot, preflight *rebuiltOuterLeafPreflightV1) (map[uint32]struct{}, error) {
+func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context, snapshot *Snapshot, preflight *rebuiltOuterLeafPreflightV1) (map[uint32]struct{}, error) {
 	if preflight == nil {
 		return db.scanCandidateExternalReferencesV1(snapshot)
 	}
 	if db == nil || db.valueLogManager == nil || snapshot == nil || snapshot.state == nil || snapshot.idx == nil || snapshot.idx.pager == nil {
 		return nil, errors.New("scan candidate external references: missing snapshot state")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if hook := db.testScanCandidateExternalReferencesHook; hook != nil {
 		hook()
@@ -995,7 +1004,7 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(snapshot *Snapshot,
 	if err := db.rebindCandidateValueLogSetWithLimitsV1(snapshot, nil); err != nil {
 		return nil, err
 	}
-	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
+	result, err := db.maintenanceReachabilityScan(ctx, snapshot, maintenanceReachabilityScanOptions{
 		Collectors:      maintenanceReachabilityValueLogRefCounts,
 		ExplicitRootIDs: preflight.rootIDs,
 	})
@@ -2171,6 +2180,7 @@ func rebuiltDurableSourcePolicySupportedV1(descriptors []rootpublication.StableR
 }
 
 func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
+	ctx context.Context,
 	source *rootpublication.StableResourceSet,
 	sourceExact bool,
 	projectCurrentPacked bool,
@@ -2262,7 +2272,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 				break
 			}
 			if rebuiltDurableSourcePolicySupportedV1(diagnostics.Physical()) {
-				resources, preflight, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(rebuiltPager, meta, source, sourceIndex, projectCurrentPacked)
+				resources, preflight, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx, rebuiltPager, meta, source, sourceIndex, projectCurrentPacked)
 				if !errors.Is(err, errOuterLeafFastCaptureFallbackNeeded) {
 					exactWork.ProjectionFallbackReason = projectionBlockedReason
 					return resources, exactWork, err
@@ -2279,7 +2289,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 		}
 	}
 	fallbackReason := work.ProjectionFallbackReason
-	resources, exactWork, err := db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(rebuiltPager, meta, source, projectCurrentPacked, fallbackPreflight)
+	resources, exactWork, err := db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(ctx, rebuiltPager, meta, source, projectCurrentPacked, fallbackPreflight)
 	if fallbackReason == "" {
 		fallbackReason = rebuiltDurableResourceFallbackPolicy
 	}
@@ -2295,7 +2305,7 @@ var errOuterLeafFastCaptureFallbackNeeded = errors.New("treedb: outer-leaf fast 
 // leaf_vlog) directly from rebuiltPager's internal pages. Because online vacuum
 // preserves every logical KV entry and ValuePtr unchanged, this produces the
 // exact same durable resource closure without decompressing leaf_vlog payloads.
-func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, sourceIndex *indexGen, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, preflight *rebuiltOuterLeafPreflightV1, outputWork rebuiltDurableResourceWorkV1, retErr error) {
+func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, sourceIndex *indexGen, projectCurrentPacked bool) (output *rootpublication.StableResourceSet, preflight *rebuiltOuterLeafPreflightV1, outputWork rebuiltDurableResourceWorkV1, retErr error) {
 	defer db.finishResourceCapture(&output, &retErr)
 	var work rebuiltDurableResourceWorkV1
 	diagnostics, captureErr := source.AcquirePhysicalDiagnostics()
@@ -2329,7 +2339,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 			registryShardHint: snapshotShardHintUnset,
 		},
 	}
-	scannedPreflight, scanErr := db.scanCandidateOuterLeafReferencesOnlyV1(snapshot)
+	scannedPreflight, scanErr := db.scanCandidateOuterLeafReferencesOnlyV1(ctx, snapshot)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
 		return nil, nil, work, joinNonNilErrors(scanErr, closeErr)
@@ -2498,14 +2508,14 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 }
 
 func (db *DB) captureRebuiltIndexDurableResourcesWithWorkV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet) (*rootpublication.StableResourceSet, rebuiltDurableResourceWorkV1, error) {
-	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p, meta, source, true, nil)
+	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(context.Background(), p, meta, source, true, nil)
 }
 
 func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool) (*rootpublication.StableResourceSet, rebuiltDurableResourceWorkV1, error) {
-	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p, meta, source, projectCurrentPacked, nil)
+	return db.captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(context.Background(), p, meta, source, projectCurrentPacked, nil)
 }
 
-func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool, preflight *rebuiltOuterLeafPreflightV1) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
+func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflightV1(ctx context.Context, p *pager.Pager, meta page.MetaPageBody, source *rootpublication.StableResourceSet, projectCurrentPacked bool, preflight *rebuiltOuterLeafPreflightV1) (output *rootpublication.StableResourceSet, outputWork rebuiltDurableResourceWorkV1, retErr error) {
 	defer db.finishResourceCapture(&output, &retErr)
 	var work rebuiltDurableResourceWorkV1
 	diagnostics, captureErr := source.AcquirePhysicalDiagnostics()
@@ -2539,7 +2549,7 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionAndPreflight
 			registryShardHint: snapshotShardHintUnset,
 		},
 	}
-	references, scanErr := db.scanCandidateExternalReferencesWithPreflightV1(snapshot, preflight)
+	references, scanErr := db.scanCandidateExternalReferencesWithPreflightV1(ctx, snapshot, preflight)
 	closeErr := snapshot.Close()
 	if scanErr != nil || closeErr != nil {
 		return nil, work, joinNonNilErrors(scanErr, closeErr)

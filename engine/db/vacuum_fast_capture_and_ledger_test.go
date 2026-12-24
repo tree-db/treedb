@@ -1138,3 +1138,86 @@ func TestVacuumIndexOnline_SharedRootAliasSplitInvalidatesTrackerAndLedgers(t *t
 		t.Fatal("expected leafGenerationLedger invalidated after shared-root alias split")
 	}
 }
+
+func TestLeafGenerationLedger_EnsureLoadedRestoresIndexIDForPostReopenVacuum(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	b := d.NewBatch()
+	for i := 0; i < 64; i++ {
+		k := []byte(fmt.Sprintf("reopen-vacuum-key-%03d", i))
+		v := bytes.Repeat([]byte{'a' + byte(i%26)}, 128)
+		if err := b.Set(k, v); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if _, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+
+	// Load the persisted leaf generation ledger before any new commit occurs.
+	snap := reopened.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	basis, ok := captureLeafGenerationLedgerBasis(snap, reopened.leafGenerationManifest)
+	_ = snap.Close()
+	if !ok {
+		t.Fatal("captureLeafGenerationLedgerBasis returned false")
+	}
+	ledger := reopened.leafGenerationLedger()
+	if ledger == nil {
+		t.Fatal("expected leafGenerationLedger on reopened DB")
+	}
+	ledger.ensureLoaded(reopened, basis)
+	ledger.mu.RLock()
+	loadedValid := ledger.valid
+	loadedIndexID := ledger.basis.incarnation.indexID
+	ledger.mu.RUnlock()
+	if !loadedValid {
+		t.Fatal("expected persisted leafGenerationLedger valid after reopen")
+	}
+	if loadedIndexID == 0 || loadedIndexID != basis.incarnation.indexID {
+		t.Fatalf("loaded basis.incarnation.indexID=%d want %d", loadedIndexID, basis.incarnation.indexID)
+	}
+
+	// Run vacuum immediately after reopen (before any post-reopen commit) and
+	// verify the loaded ledger survives incarnation advance.
+	if _, err := reopened.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	ledger.mu.RLock()
+	postValid := ledger.valid
+	ledger.mu.RUnlock()
+	if !postValid {
+		t.Fatal("expected persisted leafGenerationLedger to survive post-reopen vacuum without invalidation")
+	}
+}

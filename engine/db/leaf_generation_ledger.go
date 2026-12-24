@@ -272,9 +272,11 @@ func (l *leafGenerationLedger) ensureLoaded(db *DB, expected leafGenerationLedge
 	if !basis.matchesPersisted(expected) {
 		return
 	}
-	// Adopt the current process's in-memory leafGenerationStateVersion now that
-	// durable commit/roots, manifestRevision, and physical incarnation matched.
+	// Adopt the current process's in-memory leafGenerationStateVersion and
+	// index incarnation (including indexID) now that durable commit/roots,
+	// manifestRevision, and physical incarnation matched.
 	basis.leafGenerationStateVersion = expected.leafGenerationStateVersion
+	basis.incarnation = expected.incarnation
 	l.basis = basis
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.totals = totals

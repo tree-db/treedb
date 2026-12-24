@@ -1,12 +1,24 @@
 package valuelog
 
-import "io"
+import (
+	"io"
+	"sync"
+)
+
+type readAheadOverflowBuf struct {
+	data []byte
+}
+
+var readAheadOverflowBufPool sync.Pool
 
 const (
-	readAheadWindowSlots        = 24
-	readAheadWindowSlotBytes    = 128 << 10                                       // 128 KiB per slot
-	ReadAheadWindowSlotBytes    = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)
-	defaultReadAheadWindowBytes = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max total (grown lazily per used slot)
+	readAheadWindowSlots            = 24
+	readAheadWindowSpeculativeSlots = readAheadWindowSlots
+	readAheadWindowTotalSlots       = readAheadWindowSlots + readAheadWindowSpeculativeSlots
+	readAheadWindowSlotBytes        = 128 << 10                                       // 128 KiB per slot
+	ReadAheadWindowSlotBytes        = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)
+	defaultReadAheadWindowBytes     = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max baseline (grown lazily per used slot)
+	maxSpeculativeWindowBytes       = readAheadWindowSpeculativeSlots * readAheadWindowSlotBytes
 )
 
 type readAheadWindowSlot struct {
@@ -26,13 +38,20 @@ type readAheadWindowSlot struct {
 // allocate only 128 KiB. It supports both forward and reverse scans, is not
 // concurrency-safe, and must be Reset before reuse.
 type ReadAheadWindow struct {
-	frame  *snapshotFrame
-	slots  [readAheadWindowSlots]readAheadWindowSlot
-	active int
-	clock  uint64
-	buf    []byte
-	reads  uint64
-	hits   uint64
+	frame         *snapshotFrame
+	slots         [readAheadWindowTotalSlots]readAheadWindowSlot
+	active        int
+	clock         uint64
+	buf           []byte
+	txBuf         []byte
+	txBufObj      *readAheadOverflowBuf
+	reads         uint64
+	hits          uint64
+	txActive      bool
+	txSavedActive int
+	txSavedClock  uint64
+	txPinned      [readAheadWindowSlots]bool
+	txSavedTicks  [readAheadWindowSlots]uint64
 }
 
 // Reset clears all cached ranges and file bindings while preserving the
@@ -48,8 +67,267 @@ func (w *ReadAheadWindow) Reset() {
 		w.frame = nil
 	}
 	clear(w.slots[:])
+	clear(w.txPinned[:])
+	clear(w.txSavedTicks[:])
 	w.active = 0
 	w.clock = 0
+	w.releaseTxBufLocked()
+	w.txActive = false
+	w.txSavedActive = 0
+	w.txSavedClock = 0
+}
+
+// beginSpeculative pins all currently warm baseline slots so a speculative
+// reordered batch read can hit them while isolating any new refills into
+// unpinned slots (including dedicated overflow slots when all 24 baseline
+// slots are warm).
+func (w *ReadAheadWindow) beginSpeculative() {
+	if w == nil {
+		return
+	}
+	w.txActive = true
+	w.txSavedActive = w.active
+	w.txSavedClock = w.clock
+	for i := 0; i < readAheadWindowSlots; i++ {
+		w.txPinned[i] = w.slots[i].base != nil && w.slots[i].end > w.slots[i].start
+		w.txSavedTicks[i] = w.slots[i].tick
+	}
+}
+
+// commitSpeculative promotes speculative refills into the baseline slots and
+// drops any older pinned baseline slot superseded by a newer refill for the
+// same segment.
+func (w *ReadAheadWindow) commitSpeculative() {
+	if w == nil || !w.txActive {
+		return
+	}
+	for u := 0; u < readAheadWindowSlots; u++ {
+		if w.txPinned[u] || w.slots[u].base == nil || w.slots[u].end <= w.slots[u].start {
+			continue
+		}
+		for p := 0; p < readAheadWindowSlots; p++ {
+			if !w.txPinned[p] {
+				continue
+			}
+			if w.slots[p].base == w.slots[u].base && w.slots[p].fileID == w.slots[u].fileID {
+				if w.slots[p].tick > w.slots[u].tick {
+					w.slots[u] = readAheadWindowSlot{}
+					if w.active == u {
+						w.active = p
+					}
+					break
+				}
+				w.slots[p] = readAheadWindowSlot{}
+				if w.active == p {
+					w.active = u
+				}
+			}
+		}
+	}
+	// Promote populated speculative overflow slots [24..27] into baseline [0..23]
+	// so subsequent batches benefit from their buffered read-ahead ranges.
+	for o := readAheadWindowSlots; o < readAheadWindowTotalSlots; o++ {
+		oslot := w.slots[o]
+		if oslot.base == nil || oslot.end <= oslot.start {
+			w.slots[o] = readAheadWindowSlot{}
+			continue
+		}
+		dst := -1
+		lru := 0
+		lruTick := ^uint64(0)
+		mru := 0
+		mruTick := uint64(0)
+		for b := 0; b < readAheadWindowSlots; b++ {
+			bs := &w.slots[b]
+			if bs.base == oslot.base && bs.fileID == oslot.fileID {
+				dst = b
+				break
+			}
+			if bs.base == nil {
+				if lruTick != 0 {
+					lru = b
+					lruTick = 0
+				}
+			} else {
+				if bs.tick < lruTick {
+					lru = b
+					lruTick = bs.tick
+				}
+				if bs.tick >= mruTick {
+					mru = b
+					mruTick = bs.tick
+				}
+			}
+		}
+		if dst >= 0 && w.slots[dst].tick > oslot.tick {
+			// A pinned baseline range for this segment was used more recently
+			// than the overflow slot; keep the fresher baseline range intact.
+			w.slots[o] = readAheadWindowSlot{}
+			if w.active == o {
+				w.active = dst
+			}
+			continue
+		}
+		if dst < 0 {
+			if lruTick > 0 && lruTick > oslot.tick {
+				// All 24 baseline slots are strictly newer than this overflow
+				// slot; discard it instead of evicting a fresher baseline slot.
+				w.slots[o] = readAheadWindowSlot{}
+				if w.active == o {
+					w.active = mru
+				}
+				continue
+			}
+			dst = lru
+		}
+		w.ensureSlotBufLocked(dst)
+		copy(w.slotBufLocked(dst), w.slotBufLocked(o))
+		w.slots[dst] = oslot
+		w.slots[o] = readAheadWindowSlot{}
+		if w.active == o {
+			w.active = dst
+		}
+	}
+	w.releaseTxBufLocked()
+	w.txActive = false
+	clear(w.txPinned[:])
+}
+
+// rollbackSpeculative discards only refills created during the speculative pass
+// while preserving every pre-existing warm baseline slot intact.
+func (w *ReadAheadWindow) rollbackSpeculative() {
+	if w == nil || !w.txActive {
+		return
+	}
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if !w.txPinned[i] {
+			w.slots[i] = readAheadWindowSlot{}
+		} else {
+			w.slots[i].tick = w.txSavedTicks[i]
+		}
+	}
+	for i := readAheadWindowSlots; i < readAheadWindowTotalSlots; i++ {
+		w.slots[i] = readAheadWindowSlot{}
+	}
+	if w.frame != nil {
+		w.frame.encoded = w.frame.encoded[:0]
+	}
+	w.releaseTxBufLocked()
+	w.active = w.txSavedActive
+	w.clock = w.txSavedClock
+	w.txActive = false
+	clear(w.txPinned[:])
+	clear(w.txSavedTicks[:])
+}
+
+func (w *ReadAheadWindow) releaseTxBufLocked() {
+	if w.txBuf == nil && w.txBufObj == nil {
+		return
+	}
+	b := w.txBuf[:0]
+	obj := w.txBufObj
+	w.txBuf = nil
+	w.txBufObj = nil
+	if cap(b) >= readAheadWindowSlotBytes && cap(b) <= maxSpeculativeWindowBytes {
+		if obj == nil {
+			obj = &readAheadOverflowBuf{}
+		}
+		obj.data = b
+		readAheadOverflowBufPool.Put(obj)
+	}
+}
+
+func (w *ReadAheadWindow) isSlotPinnedLocked(i int) bool {
+	return w.txActive && i < readAheadWindowSlots && w.txPinned[i]
+}
+
+func (w *ReadAheadWindow) slotBufLocked(slotIdx int) []byte {
+	if slotIdx >= readAheadWindowSlots {
+		off := (slotIdx - readAheadWindowSlots) * readAheadWindowSlotBytes
+		return w.txBuf[off : off+readAheadWindowSlotBytes]
+	}
+	off := slotIdx * readAheadWindowSlotBytes
+	return w.buf[off : off+readAheadWindowSlotBytes]
+}
+
+func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
+	if slotIdx >= readAheadWindowSlots {
+		needCap := (slotIdx - readAheadWindowSlots + 1) * readAheadWindowSlotBytes
+		if len(w.txBuf) >= needCap {
+			return
+		}
+		if w.txBuf == nil {
+			if pooled, ok := readAheadOverflowBufPool.Get().(*readAheadOverflowBuf); ok && pooled != nil {
+				w.txBufObj = pooled
+				b := pooled.data
+				if cap(b) >= needCap {
+					w.txBuf = b[:needCap]
+					return
+				}
+				w.txBuf = b[:0]
+			}
+		}
+		if cap(w.txBuf) >= needCap {
+			w.txBuf = w.txBuf[:needCap]
+			return
+		}
+		nextCap := max(needCap, cap(w.txBuf)*2)
+		if nextCap > maxSpeculativeWindowBytes {
+			nextCap = maxSpeculativeWindowBytes
+		}
+		if nextCap < needCap {
+			nextCap = needCap
+		}
+		nextBuf := make([]byte, nextCap)
+		copy(nextBuf, w.txBuf)
+		w.txBuf = nextBuf
+		return
+	}
+	needCap := (slotIdx + 1) * readAheadWindowSlotBytes
+	if len(w.buf) >= needCap {
+		return
+	}
+	if cap(w.buf) >= needCap {
+		w.buf = w.buf[:needCap]
+		return
+	}
+	nextCap := max(needCap, len(w.buf)*2)
+	if nextCap > defaultReadAheadWindowBytes {
+		nextCap = defaultReadAheadWindowBytes
+	}
+	if nextCap < needCap {
+		nextCap = needCap
+	}
+	nextBuf := make([]byte, nextCap)
+	copy(nextBuf, w.buf)
+	w.buf = nextBuf
+}
+
+func (w *ReadAheadWindow) selectUnpinnedSlotLocked(fileID uint32, base io.ReaderAt) (int, bool) {
+	evict := -1
+	evictTick := ^uint64(0)
+	for i := 0; i < readAheadWindowTotalSlots; i++ {
+		if w.isSlotPinnedLocked(i) {
+			continue
+		}
+		s := &w.slots[i]
+		if s.base == base && s.fileID == fileID {
+			return i, true
+		}
+		if s.base == nil {
+			if evict == -1 || evictTick != 0 {
+				evict = i
+				evictTick = 0
+			}
+		} else if s.tick < evictTick {
+			evict = i
+			evictTick = s.tick
+		}
+	}
+	if evict < 0 {
+		return -1, false
+	}
+	return evict, true
 }
 
 // ReleaseBacking returns the backing buffer for pool retention and resets the
@@ -105,6 +383,25 @@ func (w *ReadAheadWindow) Contains(fileID uint32, off int64, length int) bool {
 	return false
 }
 
+// containsPinned reports whether [off, off+int64(length)) for fileID is
+// buffered in a pinned baseline slot that survives speculative refills.
+func (w *ReadAheadWindow) containsPinned(fileID uint32, off int64, length int) bool {
+	if w == nil || !w.txActive || off < 0 || length <= 0 || length > readAheadWindowSlotBytes {
+		return false
+	}
+	needEnd := off + int64(length)
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if !w.txPinned[i] {
+			continue
+		}
+		s := &w.slots[i]
+		if s.base != nil && s.fileID == fileID && off >= s.start && needEnd <= s.end {
+			return true
+		}
+	}
+	return false
+}
+
 // Name delegates to the underlying reader so leaf-log path checks preserve
 // identical diagnostics and classification.
 func (w *ReadAheadWindow) Name() string {
@@ -134,17 +431,31 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 		w.frame.encoded = w.frame.encoded[:0]
 	}
 	// Check other slots for an existing warm window for this segment.
-	evict := 0
+	scanSlots := readAheadWindowSlots
+	if w.txActive {
+		scanSlots = readAheadWindowTotalSlots
+	}
+	evict := -1
 	evictTick := ^uint64(0)
-	for i := range w.slots {
+	pinnedMatch := -1
+	for i := 0; i < scanSlots; i++ {
 		s := &w.slots[i]
 		if s.base == base && s.fileID == fileID {
-			w.active = i
-			s.tick = w.clock
-			return w
+			if !w.isSlotPinnedLocked(i) {
+				w.active = i
+				s.tick = w.clock
+				return w
+			}
+			if pinnedMatch < 0 {
+				pinnedMatch = i
+			}
+			continue
+		}
+		if w.isSlotPinnedLocked(i) {
+			continue
 		}
 		if s.base == nil {
-			if evictTick != 0 {
+			if evict == -1 || evictTick != 0 {
 				evict = i
 				evictTick = 0
 			}
@@ -152,6 +463,14 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 			evict = i
 			evictTick = s.tick
 		}
+	}
+	if pinnedMatch >= 0 {
+		w.active = pinnedMatch
+		w.slots[pinnedMatch].tick = w.clock
+		return w
+	}
+	if evict < 0 {
+		return base
 	}
 	w.active = evict
 	w.slots[evict] = readAheadWindowSlot{
@@ -175,28 +494,56 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 		w.reads++
 		return slot.base.ReadAt(p, off)
 	}
-	needCap := (w.active + 1) * readAheadWindowSlotBytes
-	if len(w.buf) < needCap {
-		if cap(w.buf) >= needCap {
-			w.buf = w.buf[:needCap]
-		} else {
-			nextCap := max(needCap, len(w.buf)*2)
-			if nextCap > defaultReadAheadWindowBytes {
-				nextCap = defaultReadAheadWindowBytes
-			}
-			nextBuf := make([]byte, nextCap)
-			copy(nextBuf, w.buf)
-			w.buf = nextBuf
-		}
-	}
-	slotOff := w.active * readAheadWindowSlotBytes
-	slotBuf := w.buf[slotOff : slotOff+readAheadWindowSlotBytes]
-
 	needEnd := off + int64(len(p))
 	if off >= slot.start && needEnd <= slot.end {
+		w.clock++
+		slot.tick = w.clock
+		slotBuf := w.slotBufLocked(w.active)
 		w.hits++
 		return copy(p, slotBuf[off-slot.start:]), nil
 	}
+	if w.txActive {
+		// Check any sibling slot (e.g. a pinned baseline slot for the same
+		// segment) before refilling.
+		for i := 0; i < readAheadWindowTotalSlots; i++ {
+			if i == w.active {
+				continue
+			}
+			s := &w.slots[i]
+			if s.base == slot.base && s.fileID == slot.fileID && off >= s.start && needEnd <= s.end {
+				w.clock++
+				s.tick = w.clock
+				sBuf := w.slotBufLocked(i)
+				w.hits++
+				return copy(p, sBuf[off-s.start:]), nil
+			}
+		}
+		// Never overwrite a pinned baseline slot's buffer during a speculative
+		// pass; divert the refill to an unpinned slot (including overflow slots).
+		if w.isSlotPinnedLocked(w.active) {
+			fileID, base := slot.fileID, slot.base
+			u, ok := w.selectUnpinnedSlotLocked(fileID, base)
+			if !ok {
+				w.reads++
+				return base.ReadAt(p, off)
+			}
+			w.clock++
+			w.active = u
+			slot = &w.slots[u]
+			if slot.base != base || slot.fileID != fileID {
+				*slot = readAheadWindowSlot{
+					fileID: fileID,
+					base:   base,
+					tick:   w.clock,
+				}
+			} else {
+				slot.tick = w.clock
+			}
+		}
+	}
+	w.ensureSlotBufLocked(w.active)
+	slotBuf := w.slotBufLocked(w.active)
+
 	fillStart := off
 	// If the caller stepped backwards into the region immediately preceding the
 	// previous window, align the refill so earlier offsets land inside the window.
@@ -211,6 +558,8 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	n, err := slot.base.ReadAt(slotBuf, fillStart)
 	fillEnd := fillStart + int64(n)
 	if off >= fillStart && needEnd <= fillEnd {
+		w.clock++
+		slot.tick = w.clock
 		slot.start = fillStart
 		slot.end = fillEnd
 		return copy(p, slotBuf[off-fillStart:needEnd-fillStart]), nil

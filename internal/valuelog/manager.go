@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2076,6 +2077,43 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 	} else {
 		dst = dst[:len(ptrs)]
 	}
+	if len(ptrs) > 2 {
+		monotonic := true
+		sameFileNonIncreasing := true
+		hasGrouped := page.ValuePtrIsGrouped(ptrs[0])
+		prev := ptrs[0]
+		for i := 1; i < len(ptrs); i++ {
+			cur := ptrs[i]
+			if page.ValuePtrIsGrouped(cur) {
+				hasGrouped = true
+			}
+			if cur.FileID < prev.FileID || (cur.FileID == prev.FileID && cur.Offset < prev.Offset) {
+				monotonic = false
+			}
+			if cur.FileID != prev.FileID || cur.Offset > prev.Offset {
+				sameFileNonIncreasing = false
+			}
+			prev = cur
+		}
+		if !monotonic && !sameFileNonIncreasing && (hasGrouped || win != nil) {
+			if out, err := s.readUnsafeAppendBatchReorderedWithWindow(ptrs, dst, win); err == nil {
+				return out, nil
+			}
+			// Reordered fast path failed (missing file or read/checksum error):
+			// readUnsafeAppendBatchReorderedWithWindow already left win intact
+			// on preflight failure and rolled back only speculative refills on
+			// read failure, so fall back to caller-order reads to preserve exact
+			// first-error semantics and any pre-existing warm window slots.
+			for i := range dst {
+				dst[i] = dst[i][:0]
+			}
+			return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
+		}
+	}
+	return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
+}
+
+func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
 	var (
 		fileID    uint32
 		f         *File
@@ -2120,6 +2158,178 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 			}
 		}
 		i++
+	}
+	return dst, nil
+}
+
+// readUnsafeAppendBatchReorderedWithWindow sorts a lightweight index
+// permutation by (FileID, Offset, RecordLength, SubIndex) so interleaved
+// pointers referencing the same grouped value-log frame are decoded in a single
+// grouped batch read and ReadAheadWindow sees ascending offsets, while still
+// populating dst in the caller's original pointer order.
+func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
+	// Validate file membership in original index order BEFORE touching win so
+	// missing-file preflight failures leave any warm caller window intact.
+	var lastCheckedFile uint32
+	for i, ptr := range ptrs {
+		if i == 0 || ptr.FileID != lastCheckedFile {
+			if _, ok := s.Files[ptr.FileID]; !ok {
+				return nil, &fileNotFoundError{id: ptr.FileID, inSnapshot: true}
+			}
+			lastCheckedFile = ptr.FileID
+		}
+	}
+
+	var reorderedErr error
+	if win != nil {
+		win.beginSpeculative()
+		defer func() {
+			if reorderedErr != nil {
+				win.rollbackSpeculative()
+			} else {
+				win.commitSpeculative()
+			}
+		}()
+	}
+
+	var orderStack [64]int
+	var order []int
+	if len(ptrs) <= len(orderStack) {
+		order = orderStack[:len(ptrs)]
+	} else {
+		order = make([]int, len(ptrs))
+	}
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		pa, pb := ptrs[a], ptrs[b]
+		if pa.FileID != pb.FileID {
+			if pa.FileID < pb.FileID {
+				return -1
+			}
+			return 1
+		}
+		if pa.Offset != pb.Offset {
+			if pa.Offset < pb.Offset {
+				return -1
+			}
+			return 1
+		}
+		ga, gb := page.ValuePtrIsGrouped(pa), page.ValuePtrIsGrouped(pb)
+		if ga != gb {
+			if ga {
+				return -1
+			}
+			return 1
+		}
+		if ga {
+			la, lb := page.ValuePtrRecordLength(pa), page.ValuePtrRecordLength(pb)
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			sa, sb := page.ValuePtrSubIndex(pa), page.ValuePtrSubIndex(pb)
+			if sa != sb {
+				if sa < sb {
+					return -1
+				}
+				return 1
+			}
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+
+	var (
+		fileID      uint32
+		f           *File
+		verifyCRC   = !s.disableReadChecksum
+		runPtrStack [32]page.ValuePtr
+		runDstStack [32][]byte
+		runPtrBuf   []page.ValuePtr
+		runDstBuf   [][]byte
+	)
+	for k := 0; k < len(order); {
+		origIdx := order[k]
+		ptr := ptrs[origIdx]
+		if k == 0 || ptr.FileID != fileID {
+			fileID = ptr.FileID
+			f = s.Files[fileID]
+		}
+		if ptr.Offset >= valueLogRecordCRCPrefixBytes && page.ValuePtrIsGrouped(ptr) {
+			recLen := page.ValuePtrRecordLength(ptr)
+			runEnd := k + 1
+			for runEnd < len(order) {
+				nextPtr := ptrs[order[runEnd]]
+				if nextPtr.FileID != ptr.FileID || nextPtr.Offset != ptr.Offset || !page.ValuePtrIsGrouped(nextPtr) || page.ValuePtrRecordLength(nextPtr) != recLen {
+					break
+				}
+				runEnd++
+			}
+			runCount := runEnd - k
+			if runCount > 1 {
+				var runPtrs []page.ValuePtr
+				var runDst [][]byte
+				if runCount <= len(runPtrStack) {
+					runPtrs = runPtrStack[:runCount]
+					runDst = runDstStack[:runCount]
+				} else {
+					if cap(runPtrBuf) < runCount {
+						runPtrBuf = make([]page.ValuePtr, runCount)
+					}
+					if cap(runDstBuf) < runCount {
+						runDstBuf = make([][]byte, runCount)
+					}
+					runPtrs = runPtrBuf[:runCount]
+					runDst = runDstBuf[:runCount]
+				}
+				for j := 0; j < runCount; j++ {
+					idx := order[k+j]
+					runPtrs[j] = ptrs[idx]
+					runDst[j] = dst[idx][:0]
+				}
+				ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(runPtrs, verifyCRC, runDst, win)
+				if err != nil {
+					reorderedErr = err
+					return nil, err
+				}
+				if ok {
+					for j := 0; j < runCount; j++ {
+						dst[order[k+j]] = runDst[j]
+					}
+					k = runEnd
+					continue
+				}
+			}
+		}
+		if win != nil {
+			val, usedDst, err := f.ReadUnsafeToWithWindow(ptr, verifyCRC, dst[origIdx][:0], win)
+			if err != nil {
+				reorderedErr = err
+				return nil, err
+			}
+			if usedDst {
+				dst[origIdx] = val
+			} else {
+				dst[origIdx] = append(dst[origIdx][:0], val...)
+			}
+		} else {
+			var err error
+			dst[origIdx], err = f.ReadUnsafeAppend(ptr, verifyCRC, dst[origIdx][:0])
+			if err != nil {
+				reorderedErr = err
+				return nil, err
+			}
+		}
+		k++
 	}
 	return dst, nil
 }

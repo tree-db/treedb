@@ -3,10 +3,13 @@ package db
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -283,6 +286,306 @@ func TestValueLogRewriteOnline_LazyAndCachedCollectionRootStorageInspection(t *t
 				if !bytes.Equal(got, want) {
 					t.Fatalf("doc/%02d value mismatch after rewrite", i)
 				}
+			}
+		})
+	}
+}
+
+func TestTreeUsesAllOuterLeafRefs_MultiLevelPrefixCompressedZeroAllocs(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		LeafPrefixCompression:          true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	d.SetLeafPageLog(leafLog)
+	t.Cleanup(func() { closeNoErr(t, leafLog) })
+	t.Cleanup(func() { closeNoErr(t, d) })
+
+	mt := memtable.NewAppendOnlyWithEntryCapacity(4096)
+	val := bytes.Repeat([]byte("v"), 512)
+	for i := 0; i < 4096; i++ {
+		mt.Set([]byte(fmt.Sprintf("trace/prefix/%06d/payload", i)), val)
+	}
+	mt.Freeze()
+
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          mt.NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t,
+			"collections/root/traces/docs", encodeMaintenanceRootID(rootIDs[0]),
+		).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("publish multi-level collection root: %v", err)
+	}
+	rootID := rootIDs[0]
+
+	// Confirm the published root is height >= 2, uses internal prefix compression,
+	// and has at least one prefix-compressed leaf-ref child with a nonempty first separator.
+	rootData, err := d.Pager().Get(rootID)
+	if err != nil {
+		t.Fatalf("pager.Get(root): %v", err)
+	}
+	rootNode := node.NewNodeView(rootData)
+	if rootNode.InternalLeafLogRefsEnabled() {
+		t.Fatalf("expected height >= 2 multi-level internal tree, got height-1 leaf-log root")
+	}
+	if !rootNode.InternalPrefixCompressedEnabled() {
+		t.Fatalf("expected prefix-compressed root internal node")
+	}
+	childIter, err := rootNode.NewInternalChildIter()
+	if err != nil {
+		t.Fatalf("NewInternalChildIter(root): %v", err)
+	}
+	foundPrefixLeafRefNonEmptySep := false
+	childCount := 0
+	for {
+		cid, ok, err := childIter.Next()
+		if err != nil {
+			t.Fatalf("childIter.Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		childCount++
+		cdata, err := d.Pager().Get(cid)
+		if err != nil {
+			t.Fatalf("pager.Get(child %d): %v", cid, err)
+		}
+		cn := node.NewNodeView(cdata)
+		if cn.InternalLeafLogRefsEnabled() && cn.InternalPrefixCompressedEnabled() && cn.Count() > 0 {
+			sep0, _, err := cn.GetInternalEntryRefView(0)
+			if err != nil {
+				t.Fatalf("GetInternalEntryRefView(0) on child %d: %v", cid, err)
+			}
+			if len(sep0) > 0 {
+				foundPrefixLeafRefNonEmptySep = true
+				break
+			}
+		}
+	}
+	if childCount == 0 {
+		t.Fatalf("expected non-empty root children")
+	}
+	if !foundPrefixLeafRefNonEmptySep {
+		t.Fatalf("expected prefix-compressed leaf-ref internal child with nonempty first separator")
+	}
+
+	_, wantCollect, err := vacuumCollectLeafRefChildrenIfComplete(d.Pager(), rootID)
+	if err != nil {
+		t.Fatalf("vacuumCollectLeafRefChildrenIfComplete: %v", err)
+	}
+	got, err := treeUsesAllOuterLeafRefs(d.Pager(), rootID)
+	if err != nil {
+		t.Fatalf("treeUsesAllOuterLeafRefs: %v", err)
+	}
+	if !got || !wantCollect {
+		t.Fatalf("treeUsesAllOuterLeafRefs=%v wantCollect=%v, want both true", got, wantCollect)
+	}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		ok, err := treeUsesAllOuterLeafRefs(d.Pager(), rootID)
+		if err != nil || !ok {
+			t.Fatalf("treeUsesAllOuterLeafRefs=(%v,%v) want (true,nil)", ok, err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("treeUsesAllOuterLeafRefs multi-level allocated %.1f allocs/op, want 0", allocs)
+	}
+}
+
+func TestTreeUsesAllOuterLeafRefs_RejectsMalformedLaterLeafRef(t *testing.T) {
+	for _, prefixComp := range []bool{false, true} {
+		name := "plain_leaf_refs"
+		if prefixComp {
+			name = "prefix_leaf_refs"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, err := Open(Options{
+				Dir:                            dir,
+				Durability:                     DurabilityWALOffRelaxed,
+				DisableBackgroundPrune:         true,
+				IndexOuterLeavesInValueLog:     true,
+				IndexInternalPrefixCompression: prefixComp,
+				IndexInternalCompactChildRefs:  prefixComp,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer closeNoErr(t, d)
+
+			pageID, err := d.Pager().Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc: %v", err)
+			}
+			buf := make([]byte, page.PageSize)
+			b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+				InternalPrefixCompression: prefixComp,
+				InternalCompactChildRefs:  false,
+			})
+			b.SetPageID(pageID)
+			for i := 0; i < 4; i++ {
+				ptr := page.LeafLogPtr{FileID: 1, Offset: uint64(64 + i*64)}
+				if err := b.AddInternalChildRef([]byte(fmt.Sprintf("key/sep/%04d", i)), page.LeafLogChildRef(ptr)); err != nil {
+					t.Fatalf("AddInternalChildRef %d: %v", i, err)
+				}
+			}
+			b.Finish()
+
+			// Sanity check: valid page classifies as outer-leaf true.
+			if err := d.Pager().Write(pageID, buf); err != nil {
+				t.Fatalf("Write valid: %v", err)
+			}
+			ok, err := treeUsesAllOuterLeafRefs(d.Pager(), pageID)
+			if err != nil || !ok {
+				t.Fatalf("valid page: ok=%v err=%v want (true,nil)", ok, err)
+			}
+
+			// Keep entry 0 valid and corrupt entry 1's separator length
+			// so a partial entry-0-only check would miss the corruption.
+			corrupt := append([]byte(nil), buf...)
+			if prefixComp {
+				restart0 := int(binary.LittleEndian.Uint16(corrupt[node.NodeHeaderSize : node.NodeHeaderSize+2]))
+				n := node.NewNodeView(corrupt)
+				sep0, _, err := n.GetInternalEntryRefView(0)
+				if err != nil {
+					t.Fatalf("GetInternalEntryRefView(0): %v", err)
+				}
+				// Entry 0 layout (non-compact leaf ref): uvarint(len(sep0)) + sep0 + LogRecordRefSize.
+				entry1Pos := restart0 + 1 + len(sep0) + page.LogRecordRefSize
+				corrupt[entry1Pos] = 0x7f
+			} else {
+				off1 := int(binary.LittleEndian.Uint16(corrupt[node.NodeHeaderSize+2 : node.NodeHeaderSize+4]))
+				binary.LittleEndian.PutUint16(corrupt[off1:off1+2], 0xffff)
+			}
+			// Recompute page checksum so pager.Get succeeds and node validation runs.
+			page.UpdateChecksum(corrupt)
+			if err := d.Pager().Write(pageID, corrupt); err != nil {
+				t.Fatalf("Write corrupt: %v", err)
+			}
+			// Confirm entry 0 itself still decodes cleanly while full-page validation fails.
+			corruptNode := node.NewNodeView(corrupt)
+			if _, _, err := corruptNode.GetInternalEntryRefView(0); err != nil {
+				t.Fatalf("expected entry 0 to remain valid, got %v", err)
+			}
+			if _, err := treeUsesAllOuterLeafRefs(d.Pager(), pageID); !errors.Is(err, node.ErrCorruptedNode) {
+				t.Fatalf("expected ErrCorruptedNode for malformed later leaf ref, got %v", err)
+			}
+			if !prefixComp {
+				// Also verify a directory offset pointing into the page header (< NodeHeaderSize) is rejected.
+				hdrCorrupt := append([]byte(nil), buf...)
+				binary.LittleEndian.PutUint16(hdrCorrupt[node.NodeHeaderSize+2:node.NodeHeaderSize+4], 0)
+				page.UpdateChecksum(hdrCorrupt)
+				if err := d.Pager().Write(pageID, hdrCorrupt); err != nil {
+					t.Fatalf("Write hdrCorrupt: %v", err)
+				}
+				if _, err := treeUsesAllOuterLeafRefs(d.Pager(), pageID); !errors.Is(err, node.ErrCorruptedNode) {
+					t.Fatalf("expected ErrCorruptedNode for header-pointing leaf-ref offset, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestTreeUsesAllOuterLeafRefs_LazyStopsAtFirstPagerLeaf(t *testing.T) {
+	for _, prefixComp := range []bool{false, true} {
+		name := "plain_internal"
+		if prefixComp {
+			name = "prefix_internal"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, err := Open(Options{
+				Dir:                            dir,
+				Durability:                     DurabilityWALOffRelaxed,
+				DisableBackgroundPrune:         true,
+				IndexInternalPrefixCompression: prefixComp,
+				IndexInternalCompactChildRefs:  false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer closeNoErr(t, d)
+
+			leafPageID, err := d.Pager().Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc leaf: %v", err)
+			}
+			leafBuf := make([]byte, page.PageSize)
+			lb := node.NewBuilderWithOptions(leafBuf, page.PageTypeLeaf, node.BuilderOptions{})
+			lb.SetPageID(leafPageID)
+			if err := lb.AddLeafEntry([]byte("k0"), []byte("v0"), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatalf("AddLeafEntry: %v", err)
+			}
+			lb.Finish()
+			if err := d.Pager().Write(leafPageID, leafBuf); err != nil {
+				t.Fatalf("Write leaf: %v", err)
+			}
+
+			rootPageID, err := d.Pager().Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc root: %v", err)
+			}
+			rootBuf := make([]byte, page.PageSize)
+			rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, node.BuilderOptions{
+				InternalPrefixCompression: prefixComp,
+				InternalCompactChildRefs:  false,
+			})
+			rb.SetPageID(rootPageID)
+			// Slot 0 points to a valid pager leaf; slot 1 points to an invalid/unallocated page
+			// and will also have its separator length corrupted below.
+			if err := rb.AddInternalChildRef([]byte("key/sep/0000"), page.PageChildRef(leafPageID)); err != nil {
+				t.Fatalf("AddInternalChildRef 0: %v", err)
+			}
+			if err := rb.AddInternalChildRef([]byte("key/sep/0001"), page.PageChildRef(999_999)); err != nil {
+				t.Fatalf("AddInternalChildRef 1: %v", err)
+			}
+			rb.Finish()
+
+			// Corrupt entry 1's separator length while keeping entry 0 intact.
+			corrupt := append([]byte(nil), rootBuf...)
+			if prefixComp {
+				restart0 := int(binary.LittleEndian.Uint16(corrupt[node.NodeHeaderSize : node.NodeHeaderSize+2]))
+				n := node.NewNodeView(corrupt)
+				sep0, _, err := n.GetInternalEntryRefView(0)
+				if err != nil {
+					t.Fatalf("GetInternalEntryRefView(0): %v", err)
+				}
+				// Entry 0 layout (non-compact page child): uvarint(len(sep0)) + sep0 + uint64(childID).
+				entry1Pos := restart0 + 1 + len(sep0) + 8
+				corrupt[entry1Pos] = 0x7f
+			} else {
+				off1 := int(binary.LittleEndian.Uint16(corrupt[node.NodeHeaderSize+2 : node.NodeHeaderSize+4]))
+				binary.LittleEndian.PutUint16(corrupt[off1:off1+2], 0xffff)
+			}
+			page.UpdateChecksum(corrupt)
+			if err := d.Pager().Write(rootPageID, corrupt); err != nil {
+				t.Fatalf("Write root: %v", err)
+			}
+
+			// Lazy forward slot-order walk visits slot 0's pager leaf first and
+			// returns (false, nil) without decoding malformed slot 1 or reading
+			// unallocated child 999_999.
+			ok, err := treeUsesAllOuterLeafRefs(d.Pager(), rootPageID)
+			if err != nil || ok {
+				t.Fatalf("treeUsesAllOuterLeafRefs=(%v,%v), want (false,nil)", ok, err)
 			}
 		})
 	}

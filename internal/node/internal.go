@@ -432,6 +432,165 @@ func (n *Node) ForEachInternalChildID(fn func(uint64) error) error {
 	return nil
 }
 
+// ValidateInternalLeafLogRefs validates all entries of an
+// InternalLeafLogRefsEnabled internal node in a single linear, allocation-free
+// pass without materializing separator keys.
+func (n *Node) ValidateInternalLeafLogRefs() error {
+	if n.Type() != page.PageTypeInternal {
+		return ErrInvalidType
+	}
+	if !n.internalLeafLogRefs() {
+		return ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.validateInternalPrefixLeafLogRefs()
+	}
+	dirOff := NodeHeaderSize
+	for i := uint16(0); i < n.count; i++ {
+		if dirOff+2 > len(n.data) {
+			return ErrCorruptedNode
+		}
+		ptr := int(getUint16At(n.data, dirOff))
+		dirOff += DirectoryEntrySize
+		if ptr < NodeHeaderSize || ptr+internalLeafLogRefHeaderSize > len(n.data) {
+			return ErrCorruptedNode
+		}
+		keyLen := int(binary.LittleEndian.Uint16(n.data[ptr : ptr+2]))
+		if ptr+internalLeafLogRefHeaderSize+keyLen > len(n.data) {
+			return ErrCorruptedNode
+		}
+	}
+	return nil
+}
+
+type internalChildIterMode uint8
+
+const (
+	internalChildIterPlain internalChildIterMode = iota
+	internalChildIterBaseDelta
+	internalChildIterPrefix
+)
+
+// InternalChildIter lazily decodes and validates child page IDs of a
+// non-leaf-log internal node in forward slot order (0..Count-1) with zero
+// heap allocations and without reconstructing separator keys.
+type InternalChildIter struct {
+	data        []byte
+	mode        internalChildIterMode
+	deltaWidth  uint8
+	entryHeader uint8
+	count       uint16
+	idx         uint16
+	dirOff      int
+	footerStart int
+	baseChildID uint64
+
+	prefixMeta internalPrefixMeta
+	pos        int
+	prevKeyLen int
+	prefixSt   internalPrefixChildDecodeState
+}
+
+// NewInternalChildIter initializes a lazy, allocation-free forward slot
+// iterator over a non-leaf-log internal node's child page IDs.
+func (n *Node) NewInternalChildIter() (InternalChildIter, error) {
+	if n.Type() != page.PageTypeInternal {
+		return InternalChildIter{}, ErrInvalidType
+	}
+	if n.internalLeafLogRefs() {
+		return InternalChildIter{}, ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		m, err := n.parseInternalPrefixMeta()
+		if err != nil {
+			return InternalChildIter{}, err
+		}
+		if m.leafLogRefs {
+			return InternalChildIter{}, ErrInvalidType
+		}
+		return InternalChildIter{
+			data:       n.data,
+			mode:       internalChildIterPrefix,
+			count:      uint16(m.count),
+			prefixMeta: m,
+			pos:        m.streamStart,
+		}, nil
+	}
+	if n.internalBaseDelta() {
+		meta, err := n.internalBaseDeltaMeta()
+		if err != nil {
+			return InternalChildIter{}, err
+		}
+		deltaWidth, entryHeader := n.internalBaseDeltaEntryWidths()
+		return InternalChildIter{
+			data:        n.data,
+			mode:        internalChildIterBaseDelta,
+			deltaWidth:  uint8(deltaWidth),
+			entryHeader: uint8(entryHeader),
+			count:       n.count,
+			dirOff:      NodeHeaderSize,
+			footerStart: meta.footerStart,
+			baseChildID: meta.baseChildID,
+		}, nil
+	}
+	return InternalChildIter{
+		data:   n.data,
+		mode:   internalChildIterPlain,
+		count:  n.count,
+		dirOff: NodeHeaderSize,
+	}, nil
+}
+
+// Next decodes and validates only the next slot in forward order.
+func (it *InternalChildIter) Next() (uint64, bool, error) {
+	if it.idx >= it.count {
+		return 0, false, nil
+	}
+	switch it.mode {
+	case internalChildIterPrefix:
+		return it.nextPrefix()
+	case internalChildIterBaseDelta:
+		if it.dirOff+2 > len(it.data) {
+			return 0, false, ErrCorruptedNode
+		}
+		ptr := int(getUint16At(it.data, it.dirOff))
+		it.dirOff += DirectoryEntrySize
+		entryHeader := int(it.entryHeader)
+		if ptr < NodeHeaderSize || ptr+entryHeader > it.footerStart {
+			return 0, false, ErrCorruptedNode
+		}
+		suffixLen := int(getUint16(it.data[ptr : ptr+2]))
+		if ptr+entryHeader+suffixLen > it.footerStart {
+			return 0, false, ErrCorruptedNode
+		}
+		deltaStart := ptr + 2
+		var childID uint64
+		if it.deltaWidth == 2 {
+			childID = it.baseChildID + uint64(getUint16At(it.data, deltaStart))
+		} else {
+			childID = it.baseChildID + uint64(binary.LittleEndian.Uint32(it.data[deltaStart:deltaStart+4]))
+		}
+		it.idx++
+		return childID, true, nil
+	default:
+		if it.dirOff+2 > len(it.data) {
+			return 0, false, ErrCorruptedNode
+		}
+		ptr := int(getUint16At(it.data, it.dirOff))
+		it.dirOff += DirectoryEntrySize
+		if ptr < NodeHeaderSize || ptr+10 > len(it.data) {
+			return 0, false, ErrCorruptedNode
+		}
+		keyLen := int(getUint16(it.data[ptr : ptr+2]))
+		if ptr+10+keyLen > len(it.data) {
+			return 0, false, ErrCorruptedNode
+		}
+		childID := binary.LittleEndian.Uint64(it.data[ptr+2 : ptr+10])
+		it.idx++
+		return childID, true, nil
+	}
+}
+
 // GetInternalEntry reads the entry at the given index.
 func (n *Node) GetInternalEntry(index uint16) (InternalEntry, error) {
 	keyView, childRef, err := n.GetInternalEntryRefView(index)

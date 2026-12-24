@@ -3,6 +3,7 @@ package valuelog
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -97,8 +98,12 @@ func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyC
 	if recordSizeExceedsMax(valueLen) {
 		return true, ErrRecordTooLarge
 	}
+	expectedLen := uint32(headerWithoutCRC) + valueLen
+	if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+		return true, ErrCorrupt
+	}
 	end := start + HeaderSize + int64(valueLen)
-	if !fullRangeReadable {
+	if !fullRangeReadable || end > int64(len(data)) {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
 			header = data[start : start+HeaderSize]
@@ -147,6 +152,11 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 			return ErrCorrupt
 		}
 	}
+	if !verifyCRC && win != nil && int(valueLen) > readAheadWindowSlotBytes {
+		if done, err := f.tryReadAtSparsePlainGroupedBatch(ra, win, start, valueLen, ptrs, dst); done {
+			return err
+		}
+	}
 	payloadScratch := getDecodeScratch(int(valueLen))
 	payload := payloadScratch[:int(valueLen)]
 	if _, err := ra.ReadAt(payload, start+HeaderSize); err != nil {
@@ -156,6 +166,198 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 	err := f.appendGroupedRecordBatchFromRecord(header[:], payload, ptrs, verifyCRC, dst)
 	putDecodeScratch(payloadScratch)
 	return err
+}
+
+// tryReadAtSparsePlainGroupedBatch avoids reading and allocating a full
+// multi-128KiB payload when checksums are disabled and the grouped frame is a
+// plain uncompressed, unencrypted frame without a value-pointer summary. It
+// reads only the compact frame prefix and the requested sub-value slices
+// (reusing already-read slices for duplicate sub-indices), preserving
+// ReadAheadWindow hits for buffered sub-values.
+func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, win *ReadAheadWindow, start int64, valueLen uint32, ptrs []page.ValuePtr, dst [][]byte) (bool, error) {
+	if int(valueLen) < FrameHeaderSize {
+		return true, ErrCorrupt
+	}
+	var fh [FrameHeaderSize]byte
+	if _, err := ra.ReadAt(fh[:], start+HeaderSize); err != nil {
+		return true, err
+	}
+	if fh[0] != FrameVersion {
+		return true, ErrCorrupt
+	}
+	// Only handle plain frames (no compression, no encryption, no summary).
+	if fh[1] != 0 {
+		return false, nil
+	}
+	k := int(fh[2])
+	if k <= 0 || k > MaxFrameK {
+		return true, ErrCorrupt
+	}
+	ridBytes := k * 8
+	offsetBytes := (k + 1) * 4
+	prefixLen := FrameHeaderSize + ridBytes + offsetBytes
+	if int(valueLen) < prefixLen {
+		return true, ErrCorrupt
+	}
+	var metaBuf [FrameHeaderSize + MaxFrameK*8 + (MaxFrameK+1)*4]byte
+	meta := metaBuf[:prefixLen]
+	copy(meta[:FrameHeaderSize], fh[:])
+	if _, err := ra.ReadAt(meta[FrameHeaderSize:], start+HeaderSize+FrameHeaderSize); err != nil {
+		return true, err
+	}
+	ridOff := FrameHeaderSize
+	for i := 0; i < k; i++ {
+		if binary.LittleEndian.Uint64(meta[ridOff:ridOff+8]) == 0 {
+			return true, ErrCorrupt
+		}
+		ridOff += 8
+	}
+	var offsets [MaxFrameK + 1]uint32
+	offPos := FrameHeaderSize + ridBytes
+	prev := uint32(0)
+	for i := 0; i <= k; i++ {
+		cur := binary.LittleEndian.Uint32(meta[offPos : offPos+4])
+		if cur < prev {
+			return true, ErrCorrupt
+		}
+		offsets[i] = cur
+		prev = cur
+		offPos += 4
+	}
+	if uint64(prefixLen)+uint64(offsets[k]) != uint64(valueLen) {
+		return true, ErrCorrupt
+	}
+	if limits.MaxRecordSize > 0 && int64(offsets[k]) > limits.MaxRecordSize {
+		return true, ErrRecordTooLarge
+	}
+	for _, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if sub < 0 || sub >= k {
+			return true, ErrCorrupt
+		}
+	}
+	// Estimate both byte coverage and additional backing ReadAt calls across
+	// distinct requested sub-indices. Fall back to the single-ReadAt full-payload
+	// path when coverage is dense (>=50%) OR when scattered unbuffered sub-values
+	// would trigger more than one extra backing ReadAt refill.
+	rawBase := start + HeaderSize + int64(prefixLen)
+	fileID := ptrs[0].FileID
+	var (
+		uniqueMask     [MaxFrameK]bool
+		uniqueSubs     int
+		requestedBytes uint64
+		uncachedMisses int
+		simWinStart    int64
+		simWinEnd      int64
+		simReplaced    bool
+	)
+	for _, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if uniqueMask[sub] {
+			continue
+		}
+		uniqueMask[sub] = true
+		uniqueSubs++
+		vOff := rawBase + int64(offsets[sub])
+		vLen := int(offsets[sub+1] - offsets[sub])
+		requestedBytes += uint64(vLen)
+		if vLen == 0 {
+			continue
+		}
+		if simWinEnd > simWinStart && vOff >= simWinStart && vOff+int64(vLen) <= simWinEnd {
+			continue
+		}
+		if !simReplaced && win.Contains(fileID, vOff, vLen) {
+			continue
+		}
+		if simReplaced && win.containsPinned(fileID, vOff, vLen) {
+			continue
+		}
+		uncachedMisses++
+		if uncachedMisses > 1 {
+			break
+		}
+		if vLen <= readAheadWindowSlotBytes {
+			simWinStart = vOff
+			simWinEnd = vOff + readAheadWindowSlotBytes
+			simReplaced = true
+		}
+	}
+	if (uniqueSubs > 1 && requestedBytes*2 >= uint64(offsets[k])) || uncachedMisses > 1 {
+		return false, nil
+	}
+
+	declaredEnd := start + HeaderSize + int64(valueLen)
+	extentChecked := false
+	if f.File != nil {
+		if info, err := f.File.Stat(); err == nil {
+			extentChecked = true
+			if declaredEnd > info.Size() {
+				return true, io.ErrUnexpectedEOF
+			}
+		}
+	}
+	if !extentChecked && f.remote != nil && f.remote.size > 0 {
+		extentChecked = true
+		if declaredEnd > f.remote.size {
+			return true, io.ErrUnexpectedEOF
+		}
+	}
+	if !extentChecked {
+		if sz := f.fileSize.Load(); sz > 0 {
+			extentChecked = true
+			if declaredEnd > sz {
+				return true, io.ErrUnexpectedEOF
+			}
+		}
+	}
+	if !extentChecked && valueLen > 0 {
+		var tailByte [1]byte
+		if _, err := f.readerAt().ReadAt(tailByte[:], declaredEnd-1); err != nil {
+			return true, err
+		}
+	}
+
+	var seenIdx [MaxFrameK]int
+	for i := range seenIdx {
+		seenIdx[i] = -1
+	}
+	var rawScratch []byte
+	defer func() {
+		if rawScratch != nil {
+			putDecodeScratch(rawScratch)
+		}
+	}()
+	for j, ptr := range ptrs {
+		sub := int(page.ValuePtrSubIndex(ptr))
+		if prevJ := seenIdx[sub]; prevJ >= 0 {
+			dst[j] = append(dst[j][:0], dst[prevJ]...)
+			continue
+		}
+		valStart := offsets[sub]
+		valEnd := offsets[sub+1]
+		valLen := int(valEnd - valStart)
+		var rawVal []byte
+		if valLen > 0 {
+			if cap(rawScratch) < valLen {
+				if rawScratch != nil {
+					putDecodeScratch(rawScratch)
+				}
+				rawScratch = getDecodeScratch(valLen)
+			}
+			rawVal = rawScratch[:valLen]
+			if _, err := ra.ReadAt(rawVal, rawBase+int64(valStart)); err != nil {
+				return true, err
+			}
+		}
+		out, err := f.appendGroupedBatchValue(dst[j][:0], rawVal)
+		if err != nil {
+			return true, err
+		}
+		dst[j] = out
+		seenIdx[sub] = j
+	}
+	return true, nil
 }
 
 func parseGroupedFramePayloadAll(payload []byte) (FrameHeader, int, [MaxFrameK + 1]uint32, uint32, []byte, error) {

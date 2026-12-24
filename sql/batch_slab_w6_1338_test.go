@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -535,6 +536,146 @@ func TestW6C1_MemoryBudgetAndInsertErrorPaths(t *testing.T) {
 	}
 	if _, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_bud", "w6c1_bud", ids, newMemBudget(tightOpts), false); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 		t.Fatalf("loadCollectionRowsByIDsWithOptions under tight budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+}
+
+func TestW6C1_BudgetClassCapFallbackAndSlackAccounting(t *testing.T) {
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+
+	// 1. Boundary where exact 32769 cells fit in MaxMemoryBytes, but rounded
+	// classCap (65536 cells) does NOT fit: must fall back to exact-size unpooled slab.
+	const exactLarge = 32769
+	exactLargeBytes := int64(exactLarge) * valSize
+	bLarge := &memBudget{limit: exactLargeBytes + int64(exactLarge)*24}
+	slabLarge, hLarge := acquireValuesSlabForBudget(bLarge, exactLarge, 1)
+	if len(slabLarge) != exactLarge || cap(slabLarge) != exactLarge || hLarge != nil {
+		t.Fatalf("exact-size fallback for 32769 cells failed: len=%d cap=%d handle=%v", len(slabLarge), cap(slabLarge), hLarge)
+	}
+	if bLarge.used != 0 {
+		t.Fatalf("unpooled fallback must not charge slack to budget.used: got %d", bLarge.used)
+	}
+
+	// 2. Boundary with evalValuesListPooled on 33 rows x 1 col (next class = 64):
+	// budget allows exact 33 rows (33*(valSize+24)), NOT 64 cells -> must succeed
+	// via exact-size unpooled fallback with pooledSlab == nil.
+	var sb strings.Builder
+	sb.WriteString("VALUES ")
+	for i := 1; i <= 33; i++ {
+		if i > 1 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "(%d)", i)
+	}
+	parsed, err := Parse(sb.String())
+	if err != nil {
+		t.Fatalf("parse VALUES(33): %v", err)
+	}
+	sel33 := parsed.(*SelectStmt)
+	exact33Total := int64(33) * (valSize + 24)
+	ecExact := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: &memBudget{limit: exact33Total},
+	}
+	tblExact, err := ecExact.evalValuesListPooled(sel33, nil)
+	if err != nil {
+		t.Fatalf("evalValuesListPooled at exact 33-row budget failed: %v", err)
+	}
+	if tblExact.pooledSlab != nil {
+		t.Fatalf("expected unpooled exact-size fallback when classCap(64) exceeds budget, got pooledSlab=%+v", tblExact.pooledSlab)
+	}
+	if len(tblExact.rows) != 33 || ecExact.budget.used != exact33Total {
+		t.Fatalf("exact 33-row eval: len=%d used=%d want 33, %d", len(tblExact.rows), ecExact.budget.used, exact33Total)
+	}
+
+	// 1 byte tighter than exact 33 rows must still fail with ErrMemoryLimitExceeded.
+	ecTooTight := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: &memBudget{limit: exact33Total - 1},
+	}
+	if _, err := ecTooTight.evalValuesListPooled(sel33, nil); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("evalValuesListPooled 1 byte under exact budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// 3. When budget fits full rounded classCap(64) + 33*24 headers, must borrow
+	// pooled slab, account for (64-33)*valSize unused slack while live, and refund
+	// that slack cleanly on releaseOwnedSlab().
+	class64BudgetLimit := int64(64)*valSize + int64(33)*24
+	wantSlack := int64(64-33) * valSize
+	ecPooled := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: &memBudget{limit: class64BudgetLimit},
+	}
+	tblPooled, err := ecPooled.evalValuesListPooled(sel33, nil)
+	if err != nil {
+		t.Fatalf("evalValuesListPooled at full classCap budget failed: %v", err)
+	}
+	if tblPooled.pooledSlab == nil || cap(tblPooled.pooledSlab.buf) != 64 {
+		t.Fatalf("expected pooled class-64 slab, got %+v", tblPooled.pooledSlab)
+	}
+	if ecPooled.budget.used != exact33Total+wantSlack {
+		t.Fatalf("live budget.used = %d, want %d (rows %d + slack %d)", ecPooled.budget.used, exact33Total+wantSlack, exact33Total, wantSlack)
+	}
+	tblPooled.releaseOwnedSlab()
+	if ecPooled.budget.used != exact33Total {
+		t.Fatalf("post-release budget.used = %d, want %d (slack refunded)", ecPooled.budget.used, exact33Total)
+	}
+}
+
+func TestW6C1_OrdinarySelectValuesDoesNotBorrowPool(t *testing.T) {
+	parsed, err := Parse(`VALUES (1, 'a'), (2, 'b'), (3, 'c')`)
+	if err != nil {
+		t.Fatalf("parse VALUES: %v", err)
+	}
+	sel := parsed.(*SelectStmt)
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: newMemBudget(query.QueryOptions{}),
+	}
+
+	// Default evalValuesList (used by evalValuesSource / ordinary SELECT) must NOT
+	// borrow from the DML slab pool.
+	ordinaryTbl, err := ec.evalValuesList(sel, nil)
+	if err != nil {
+		t.Fatalf("evalValuesList: %v", err)
+	}
+	if ordinaryTbl.pooledSlab != nil {
+		t.Fatalf("ordinary evalValuesList must not attach pooledSlab, got %+v", ordinaryTbl.pooledSlab)
+	}
+	if len(ordinaryTbl.rows) != 3 || ordinaryTbl.rows[2][1].AsString() != "c" {
+		t.Fatalf("unexpected ordinary VALUES rows: %+v", ordinaryTbl.rows)
+	}
+
+	// Explicit opt-in evalValuesListPooled (used by evalMultiDMLJoin) borrows and releases cleanly.
+	pooledTbl, err := ec.evalValuesListPooled(sel, nil)
+	if err != nil {
+		t.Fatalf("evalValuesListPooled: %v", err)
+	}
+	if pooledTbl.pooledSlab == nil {
+		t.Fatalf("evalValuesListPooled should attach pooledSlab when within budget")
+	}
+	pooledTbl.releaseOwnedSlab()
+	if pooledTbl.pooledSlab != nil || pooledTbl.rows != nil {
+		t.Fatalf("releaseOwnedSlab did not clear pooledTbl")
+	}
+
+	// End-to-end ordinary SELECT * FROM (VALUES ...) executes cleanly.
+	_, db := w6c1OpenConnectorAndDB(t)
+	rows, err := db.Query(`SELECT id, lbl FROM (VALUES (10, 'x'), (20, 'y')) AS v(id, lbl) ORDER BY id`)
+	if err != nil {
+		t.Fatalf("select from values: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var id int64
+		var lbl string
+		if err := rows.Scan(&id, &lbl); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, fmt.Sprintf("%d:%s", id, lbl))
+	}
+	if strings.Join(got, ",") != "10:x,20:y" {
+		t.Fatalf("select from values = %v, want [10:x 20:y]", got)
 	}
 }
 

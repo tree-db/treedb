@@ -113,6 +113,17 @@ func (b *memBudget) addValues(vals []query.Value) error {
 	return b.addBytes(estimateRowBytes(vals))
 }
 
+func (b *memBudget) releaseBytes(delta int64) {
+	if b == nil || delta <= 0 {
+		return
+	}
+	if delta >= b.used {
+		b.used = 0
+	} else {
+		b.used -= delta
+	}
+}
+
 func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 	if b == nil || b.maxResultBytes <= 0 {
 		return nil
@@ -140,8 +151,10 @@ const (
 )
 
 type pooledValuesSlab struct {
-	buf      []query.Value
-	classIdx uint8
+	buf        []query.Value
+	classIdx   uint8
+	budget     *memBudget
+	slackBytes int64
 }
 
 var valuesSlabPools [valuesSlabPoolCount]sync.Pool
@@ -178,10 +191,57 @@ func getPooledValuesSlab(n int) ([]query.Value, *pooledValuesSlab) {
 	return buf[:n:n], h
 }
 
+// acquireValuesSlabForBudget acquires a []query.Value slab for rows*cols
+// elements while respecting b's memory budget:
+//   - If the requested rows*cols cells do not fit in b, returns (nil, nil).
+//   - If the rounded power-of-two pool class (including unused class slack and
+//     per-row slice headers) fits in b, borrows a pooled slab and charges the
+//     unused class slack to b until putPooledValuesSlab releases it.
+//   - If only the requested rows*cols cells fit (not the larger pool class),
+//     falls back to an exact-size unpooled allocation (handle == nil).
+func acquireValuesSlabForBudget(b *memBudget, rows, cols int) ([]query.Value, *pooledValuesSlab) {
+	if !b.canPreallocValuesSlab(rows, cols) {
+		return nil, nil
+	}
+	n := rows * cols
+	_, classCap, ok := valuesSlabPoolClass(n)
+	if !ok {
+		return make([]query.Value, n), nil
+	}
+	valBytes := int64(unsafe.Sizeof(query.Value{}))
+	if b != nil && b.limit > 0 {
+		// Ensure the full rounded class capacity (plus row slice headers) fits
+		// in the remaining budget before leasing a larger size class; otherwise
+		// fall back to exact-size unpooled allocation so rounding never exceeds
+		// MaxMemoryBytes or spuriously rejects a query whose exact rows fit.
+		if !b.canPreallocValuesSlab(classCap, 1) {
+			return make([]query.Value, n), nil
+		}
+		headerBytes := int64(rows) * 24
+		classBytes := int64(classCap) * valBytes
+		if headerBytes > math.MaxInt64-classBytes || b.used > b.limit-(classBytes+headerBytes) {
+			return make([]query.Value, n), nil
+		}
+	}
+	slab, handle := getPooledValuesSlab(n)
+	if handle != nil && b != nil && b.limit > 0 && classCap > n {
+		slackBytes := int64(classCap-n) * valBytes
+		b.used += slackBytes
+		handle.budget = b
+		handle.slackBytes = slackBytes
+	}
+	return slab, handle
+}
+
 func putPooledValuesSlab(h *pooledValuesSlab) {
 	if h == nil || cap(h.buf) == 0 {
 		return
 	}
+	if h.budget != nil && h.slackBytes > 0 {
+		h.budget.releaseBytes(h.slackBytes)
+	}
+	h.budget = nil
+	h.slackBytes = 0
 	idx := int(h.classIdx)
 	if idx >= len(valuesSlabPools) {
 		return
@@ -7582,8 +7642,21 @@ func evalSimpleValuesScalar(e Expr, params []ParamValue) (query.Value, bool) {
 }
 
 // evalValuesList materializes a VALUES (...), (...) list as a memTable with
-// default column names column1, column2, ...
+// default column names column1, column2, ... using exact-size unpooled slabs
+// (safe for ordinary SELECT / CTE / derived-table queries that do not release
+// pooled slabs).
 func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	return ec.evalValuesListWithPool(stmt, outer, false)
+}
+
+// evalValuesListPooled materializes a VALUES list backed by a budget-checked
+// pooled []query.Value slab. Callers MUST guarantee releaseOwnedSlab() runs
+// once the returned memTable's rows are no longer referenced (e.g. evalMultiDMLJoin).
+func (ec *extendedExecCtx) evalValuesListPooled(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	return ec.evalValuesListWithPool(stmt, outer, true)
+}
+
+func (ec *extendedExecCtx) evalValuesListWithPool(stmt *SelectStmt, outer *outerScope, usePool bool) (*memTable, error) {
 	if len(stmt.Values) == 0 {
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
@@ -7605,8 +7678,10 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 		slab       []query.Value
 		slabHandle *pooledValuesSlab
 	)
-	if ec.budget.canPreallocValuesSlab(numRows, numCols) {
-		slab, slabHandle = getPooledValuesSlab(numRows * numCols)
+	if usePool {
+		slab, slabHandle = acquireValuesSlabForBudget(ec.budget, numRows, numCols)
+	} else if ec.budget.canPreallocValuesSlab(numRows, numCols) {
+		slab = make([]query.Value, numRows*numCols)
 	}
 	defer func() {
 		if slabHandle != nil {

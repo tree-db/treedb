@@ -4783,8 +4783,9 @@ func evalMultiDMLJoin(
 		}
 	} else if fromRef.Subquery != nil {
 		if sub := fromRef.Subquery; len(sub.Values) > 0 && len(sub.With) == 0 && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil && sub.setOp == nil && sub.recursive == nil && !sub.Distinct {
-			// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
-			subTbl, sErr := ec.evalValuesList(sub, nil)
+			// Fresh unshared VALUES subquery: evaluate directly with pooled slab
+			// (released below once evalMultiDMLJoin finishes) and alias in place.
+			subTbl, sErr := ec.evalValuesListPooled(sub, nil)
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -5073,11 +5074,9 @@ func evalMultiDMLJoin(
 		const maxResidChunkRows = 256
 		if whereCE == nil {
 			// Exact PK-only join: every loaded target row matches, so preallocate
-			// a single contiguous pooled slab up front.
+			// a single contiguous budget-checked pooled slab up front.
 			joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
-			if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
-				joinedSlab, joinedSlabHandle = getPooledValuesSlab(len(targetTbl.rows) * rowWidth)
-			}
+			joinedSlab, joinedSlabHandle = acquireValuesSlabForBudget(ec.budget, len(targetTbl.rows), rowWidth)
 		} else {
 			// Residual WHERE predicate: allocate joined-row storage only in bounded
 			// on-demand chunks as rows actually match and pass budget admission.

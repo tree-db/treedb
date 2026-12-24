@@ -874,13 +874,7 @@ func loadCollectionRowsByIDsWithOptions(
 	}
 
 	nCols := len(cols)
-	var (
-		rowSlab       []query.Value
-		rowSlabHandle *pooledValuesSlab
-	)
-	if budget.canPreallocValuesSlab(len(ids), nCols) {
-		rowSlab, rowSlabHandle = getPooledValuesSlab(len(ids) * nCols)
-	}
+	rowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(ids), nCols)
 	defer func() {
 		if rowSlabHandle != nil {
 			putPooledValuesSlab(rowSlabHandle)

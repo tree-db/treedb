@@ -847,6 +847,7 @@ func TestVectorIndexSearcherQuantizedSearchWithBufferSuccessAndErrorReset1926(t 
 	if !enterIsolatedVectorAllocationGate(t, "searcher-quantized-buffer-success-error-reset") {
 		return
 	}
+	completeVectorAllocationSetup(t, d)
 	quantizedAllocs := testing.AllocsPerRun(100, func() {
 		got, err := searcher.SearchWithBuffer(quantizedOpts, &buffer)
 		if err != nil || len(got.Results) != 2 {

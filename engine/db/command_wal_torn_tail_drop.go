@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
@@ -303,6 +304,9 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	if err := applyReadOnlyDefaults(&opts); err != nil {
 		return 0, 0, nil, nil, nil, err
 	}
+	if err := collectionwal.RequireCleanForReadOnlyOpen(opts.Dir); err != nil {
+		return 0, 0, nil, nil, nil, err
+	}
 	requiresDependencyDirectory, err := requiredFormatFeatureEnabled(opts.Dir, RequiredFeatureDependencyDirectoryV2)
 	if err != nil {
 		return 0, 0, nil, nil, nil, err
@@ -361,6 +365,13 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 		_ = p.Close()
 		return 0, 0, nil, nil, nil, err
 	}
+	remoteColAssets, remoteColUnregs, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
+	if err != nil {
+		_ = vm.Close()
+		valueLogIdentityPins.Close()
+		_ = p.Close()
+		return 0, 0, nil, nil, nil, err
+	}
 
 	alloc := freelist.New(p, 0)
 	z := zipper.New(p, alloc)
@@ -368,6 +379,9 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	db := &DB{
 		dependencyDirectoryRequiredFeature: requiresDependencyDirectory,
 		dir:                                opts.Dir,
+		columnAssetRootDir:                 layout.columnAssetDir,
+		remoteColumnAssets:                 remoteColAssets,
+		remoteColumnUnregisters:            remoteColUnregs,
 		readOnly:                           true,
 		frameCipher:                        frameCipher,
 		valueLogManager:                    vm,
@@ -388,6 +402,11 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 				db.durableRoot.primary = nil
 			}
 			_ = gen.primary.Close()
+		}
+		for _, unreg := range remoteColUnregs {
+			if unreg != nil {
+				_ = unreg()
+			}
 		}
 		_ = vm.Close()
 		valueLogIdentityPins.Close()

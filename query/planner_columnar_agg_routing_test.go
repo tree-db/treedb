@@ -326,6 +326,29 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("float64 eq GROUP BY rows=%+v, want [{books 1 10} {games 1 35}]", resFloatEq.Rows)
 	}
 
+	// 8c. Adding `AND price IS NOT NULL` to selective float64 equality MUST STILL preserve
+	// RouteIndexedRowScan (nullability-only fast predicates must not discard a selective double index).
+	planFloatEqNotNull, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter: And(
+			Eq(Field("price"), Lit(Float64Value(12.5))),
+			IsNotNull(Field("price")),
+		),
+		GroupBy: baseGroupBy,
+		OrderBy: []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(float64 eq AND IS NOT NULL): %v", err)
+	}
+	if got := planFloatEqNotNull.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("selective float64 eq + IS NOT NULL GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+	resFloatEqNN, err := planFloatEqNotNull.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(float64 eq AND IS NOT NULL): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "float64 eq + IS NOT NULL GROUP BY", resFloatEqNN.Rows, resFloatEq.Rows)
+
 	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	refCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})

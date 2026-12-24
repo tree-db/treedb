@@ -840,39 +840,140 @@ func (cp *CompiledPlan) hasUniqueEqualityIndexPred(meta collections.CollectionMe
 	return false
 }
 
-// hasColumnarFastPredForIndex reports whether compileColumnarFastFilterSplit
-// pushes down at least one predicate targeting a field covered by cp.indexPreds,
-// so switching from RouteIndexedRowScan to RouteColumnarScan retains columnar
-// zone pruning / fast prefiltering instead of falling back to an unpruned scan
-// (e.g. selective float64 equality on a double index).
+// hasColumnarFastPredForIndex reports whether every selected index predicate in
+// cp.indexPreds has a matching value-selective columnar fast predicate (Eq/In/Range
+// matching the constrained component field and typed-column value type, excluding
+// nullability-only predicates like IS NOT NULL and non-pushable types like double).
+// This guarantees switching from RouteIndexedRowScan to RouteColumnarScan retains
+// columnar zone pruning / fast prefiltering on the actual indexed constraint.
 func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta) bool {
-	if cp.filterExpr == nil {
+	if cp.filterExpr == nil || len(cp.indexPreds) == 0 {
 		return false
 	}
 	pushed, _ := compileColumnarFastFilterSplit(cp.filterExpr)
 	if len(pushed) == 0 {
 		return false
 	}
-	for _, fp := range pushed {
-		if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) {
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled {
+		return false
+	}
+	colTypeByField := make(map[string]collections.ColumnStoreValueType, len(layout.Fields))
+	for _, f := range layout.Fields {
+		if f.Owner != collections.TypedStorageOwnerColumnPart {
 			continue
 		}
-		field := cp.projectedFields[fp.slotIdx]
-		for _, ip := range cp.indexPreds {
-			for _, idx := range meta.Indexes {
-				if idx.Name != ip.IndexName {
-					continue
-				}
-				for _, compField := range indexComponentFields(idx) {
-					if compField == field {
+		if f.Path != "" {
+			colTypeByField[f.Path] = f.ValueType
+		}
+		if f.Name != "" {
+			colTypeByField[f.Name] = f.ValueType
+		}
+	}
+
+	isIntColType := func(vt collections.ColumnStoreValueType) bool {
+		switch vt {
+		case collections.ColumnStoreValueInt64,
+			collections.ColumnStoreValueInt32,
+			collections.ColumnStoreValueInt16,
+			collections.ColumnStoreValueInt8,
+			collections.ColumnStoreValueUint64,
+			collections.ColumnStoreValueUint32,
+			collections.ColumnStoreValueUint16,
+			collections.ColumnStoreValueUint8:
+			return true
+		default:
+			return false
+		}
+	}
+
+	hasMatchingFastPred := func(field string, op collections.IndexedPredicateOp, wantVal any, wantVals []any, lower, upper collections.IndexRangeBound) bool {
+		vt, ok := colTypeByField[field]
+		if !ok {
+			return false
+		}
+		for _, fp := range pushed {
+			if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) || cp.projectedFields[fp.slotIdx] != field {
+				continue
+			}
+			switch op {
+			case collections.IndexedPredicateEq:
+				switch v := wantVal.(type) {
+				case string:
+					if vt == collections.ColumnStoreValueString && fp.kind == colPredDictEq && string(fp.strVal) == v {
+						return true
+					}
+				case int64:
+					if isIntColType(vt) && fp.kind == colPredIntEq && fp.intVal == v {
 						return true
 					}
 				}
+			case collections.IndexedPredicateIn:
+				if len(wantVals) == 0 {
+					continue
+				}
+				switch wantVals[0].(type) {
+				case string:
+					if vt == collections.ColumnStoreValueString && ((fp.kind == colPredDictIn && !fp.negated) || fp.kind == colPredDictEq) {
+						return true
+					}
+				case int64:
+					if isIntColType(vt) && ((fp.kind == colPredIntIn && !fp.negated) || fp.kind == colPredIntEq) {
+						return true
+					}
+				}
+			case collections.IndexedPredicateRange:
+				boundVal := lower.Value
+				if lower.Unbounded {
+					boundVal = upper.Value
+				}
+				switch boundVal.(type) {
+				case string:
+					if vt == collections.ColumnStoreValueString {
+						switch fp.kind {
+						case colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte:
+							return true
+						}
+					}
+				case int64:
+					if isIntColType(vt) {
+						switch fp.kind {
+						case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	for _, ip := range cp.indexPreds {
+		var comps []string
+		for _, idx := range meta.Indexes {
+			if idx.Name == ip.IndexName {
+				comps = indexComponentFields(idx)
 				break
 			}
 		}
+		if len(ip.Prefix) >= len(comps) {
+			return false
+		}
+		matched := false
+		for pi, pv := range ip.Prefix {
+			if hasMatchingFastPred(comps[pi], collections.IndexedPredicateEq, pv, nil, collections.IndexRangeBound{Unbounded: true}, collections.IndexRangeBound{Unbounded: true}) {
+				matched = true
+				break
+			}
+		}
+		if !matched && hasMatchingFastPred(comps[len(ip.Prefix)], ip.Op, ip.Value, ip.Values, ip.Lower, ip.Upper) {
+			matched = true
+		}
+		if !matched {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 func resolveTextIndexName(meta collections.CollectionMeta, requested string) (string, error) {

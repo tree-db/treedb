@@ -740,7 +740,11 @@ func (n *Node) forEachInternalPrefixEntryRef(fn func(key []byte, ref page.ChildR
 	limit := m.streamEnd
 	pos := m.streamStart
 	var st internalPrefixChildDecodeState
-	keyBuf := n.keyScratch[:0]
+	// Keep callback key reconstruction isolated from n.keyScratch so a same-node
+	// GetInternalEntry* call inside fn cannot corrupt the current key or next
+	// entry's prefix state.
+	var stackKey [256]byte
+	keyBuf := stackKey[:0]
 	for i := 0; i < m.count; i++ {
 		isRestart := i%internalPrefixRestartInterval == 0
 		sLen := 0
@@ -763,7 +767,7 @@ func (n *Node) forEachInternalPrefixEntryRef(fn func(key []byte, ref page.ChildR
 			return ErrCorruptedNode
 		}
 		sufLen := int(sufV)
-		if n.fixedKeyScratch && sLen+sufLen > cap(keyBuf) {
+		if n.fixedKeyScratch && sLen+sufLen > cap(n.keyScratch) {
 			return ErrCorruptedNode
 		}
 		keyBuf = append(keyBuf[:sLen], data[npos:npos+sufLen]...)
@@ -773,12 +777,10 @@ func (n *Node) forEachInternalPrefixEntryRef(fn func(key []byte, ref page.ChildR
 			return derr
 		}
 		pos = np
-		if err := fn(keyBuf, ref); err != nil {
-			n.keyScratch = keyBuf
+		if err := fn(keyBuf[:len(keyBuf):len(keyBuf)], ref); err != nil {
 			return err
 		}
 	}
-	n.keyScratch = keyBuf
 	return nil
 }
 

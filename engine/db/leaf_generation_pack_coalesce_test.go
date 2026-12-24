@@ -1762,3 +1762,115 @@ func TestOuterLeafCoalesce_PrimaryFirstSkipsDistantDenseCrossGenReads(t *testing
 		}
 	}
 }
+
+func TestOuterLeafCoalesce_PrimaryFirstPreservesMergeAcrossDenseCrossGenPredecessor(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	// Layout:
+	//   [0..9]  10 distant dense cross-gen leaves (must remain unread)
+	//   [10]    very sparse cross-gen leaf (~160 B used)
+	//   [11]    dense cross-gen leaf (~3000 B used): pairs with [10] (3160 <= 3840),
+	//           cannot pair with [12] (3000 + 1600 = 4600 > 3840)
+	//   [12]    sparse primary leaf (~1600 B used, < 50% of 4096):
+	//           extends group [10, 11] -> [10, 11, 12], compacting 3 leaves into 2!
+	makeEntries := func(prefix string, count int, valSize int, tag byte) []struct {
+		key string
+		val []byte
+	} {
+		v := makeCoalesceTestValue(tag, valSize)
+		ents := make([]struct {
+			key string
+			val []byte
+		}, count)
+		for i := 0; i < count; i++ {
+			ents[i].key = fmt.Sprintf("%s/%02d", prefix, i)
+			ents[i].val = v
+		}
+		return ents
+	}
+
+	specs := make([]interleavedLeafSpec, 0, 13)
+	for i := 0; i < 10; i++ {
+		specs = append(specs, interleavedLeafSpec{
+			genIndex: 1,
+			entries:  makeEntries(fmt.Sprintf("a/%02d", i), 9, 415, 'X'),
+		})
+	}
+	specs = append(specs,
+		interleavedLeafSpec{genIndex: 1, entries: makeEntries("b/00", 1, 120, 'S')},
+		interleavedLeafSpec{genIndex: 1, entries: makeEntries("c/00", 7, 390, 'D')},
+		interleavedLeafSpec{genIndex: 0, entries: makeEntries("d/00", 4, 380, 'P')},
+	)
+
+	db, leafLog, rawIDs, _, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	preTotal, preByFile, _, preH1 := collectHeight1LeafPtrsByFileID(t, db)
+	if preH1 != 1 || preByFile[raw1] != 1 || preByFile[raw2] != 12 {
+		t.Fatalf("unexpected fixture layout: total=%d h1=%d byFile=%v", preTotal, preH1, preByFile)
+	}
+
+	var readCrossGen int
+	restoreHook := registerLeafGenerationCoalesceReadBatchHook(func(ptrs []page.LeafLogPtr) {
+		for _, p := range ptrs {
+			if p.FileID == raw2 {
+				readCrossGen++
+			}
+		}
+	})
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+
+	postTotal, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	// The 3 leaves [10, 11, 12] must compact into 2 leaves (total drops by 1),
+	// leaving the 10 distant dense cross-gen leaves untouched in raw2.
+	if postTotal != preTotal-1 {
+		t.Fatalf("expected 3-leaf group [sparse cross-gen, dense cross-gen, sparse primary] to compact into 2 leaves: preTotal=%d postTotal=%d byFile=%v", preTotal, postTotal, postByFile)
+	}
+	if postByFile[raw1] != 0 || postByFile[raw2] != 10 {
+		t.Fatalf("expected raw1=0 raw2=10 after compacting [10,11,12], got byFile=%v", postByFile)
+	}
+	// Only [11], [10], and at most immediate dense neighbor [9] should be read
+	// (never the remaining 9 distant dense cross-gen leaves).
+	if readCrossGen > 3 {
+		t.Fatalf("expected bounded cross-gen reads (<=3), got %d", readCrossGen)
+	}
+	for k, want := range expected {
+		got, err := db.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch after coalesce: err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
+	}
+}

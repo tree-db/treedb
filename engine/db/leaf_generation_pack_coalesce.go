@@ -816,8 +816,15 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						nextFrontier = append(nextFrontier, k)
 						continue
 					}
+					// Dense cross-gen neighbor: expand further if it pairs with
+					// an already-loaded neighbor, OR if its right neighbor is a
+					// loaded sparse leaf — in a [sparse cross-gen, dense
+					// cross-gen, sparse primary] triple, the dense leaf can pair
+					// with its left neighbor and extend that group into the
+					// sparse primary on its right.
 					if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed &&
-						((k > 0 && canPairMerge(k-1, k)) || (k+1 < runLen && canPairMerge(k, k+1))) {
+						((k > 0 && canPairMerge(k-1, k)) ||
+							(k+1 < runLen && (canPairMerge(k, k+1) || (loaded[k+1] && sparse[k+1])))) {
 						nextFrontier = append(nextFrontier, k)
 					}
 				}

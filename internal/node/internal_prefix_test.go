@@ -844,3 +844,70 @@ func TestForEachInternalEntryRef_MatchesGetInternalEntryRefView(t *testing.T) {
 		})
 	}
 }
+
+func TestForEachInternalEntryRef_IsolatedFromSameNodeReadsInCallback(t *testing.T) {
+	cases := []struct {
+		name string
+		opts BuilderOptions
+	}{
+		{
+			name: "prefix_compressed",
+			opts: BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			},
+		},
+		{
+			name: "base_delta",
+			opts: BuilderOptions{
+				InternalBaseDelta: true,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := make([]byte, page.PageSize)
+			b := NewBuilderWithOptions(buf, page.PageTypeInternal, tc.opts)
+			defer b.ReleaseScratch()
+			b.SetPageID(19)
+			const nEntries = 40
+			wantKeys := make([][]byte, nEntries)
+			for i := 0; i < nEntries; i++ {
+				k := []byte(fmt.Sprintf("tenant/shared-prefix/%04d/val", i))
+				wantKeys[i] = k
+				if err := b.AddInternalChildRef(k, page.PageChildRef(uint64(2000+i*2))); err != nil {
+					t.Fatalf("AddInternalChildRef %d: %v", i, err)
+				}
+			}
+			n := b.Finish()
+			// Attach reusable fixed scratch to verify same-node reads inside fn
+			// cannot corrupt the callback key or subsequent prefix reconstruction.
+			scratch := make([]byte, 0, 128)
+			n.SetFixedKeyScratch(scratch)
+			idx := 0
+			if err := n.ForEachInternalEntryRef(func(k []byte, ref page.ChildRef) error {
+				otherIdx := uint16((idx + 17) % nEntries)
+				otherKey, _, err := n.GetInternalEntryRefView(otherIdx)
+				if err != nil {
+					return fmt.Errorf("nested GetInternalEntryRefView(%d): %w", otherIdx, err)
+				}
+				if !bytes.Equal(otherKey, wantKeys[otherIdx]) {
+					return fmt.Errorf("nested read %d mismatch: got %q want %q", otherIdx, otherKey, wantKeys[otherIdx])
+				}
+				if !bytes.Equal(k, wantKeys[idx]) {
+					return fmt.Errorf("callback key %d corrupted after same-node read: got %q want %q", idx, k, wantKeys[idx])
+				}
+				if ref != page.PageChildRef(uint64(2000+idx*2)) {
+					return fmt.Errorf("callback ref %d mismatch: got %+v", idx, ref)
+				}
+				idx++
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachInternalEntryRef: %v", err)
+			}
+			if idx != nEntries {
+				t.Fatalf("visited %d entries, want %d", idx, nEntries)
+			}
+		})
+	}
+}

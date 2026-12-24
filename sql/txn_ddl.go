@@ -2231,9 +2231,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			continue
 		}
 		if st.StagedDropped {
-			if st.ExistedInSnap {
-				profileDeletes = append(profileDeletes, st.Name)
-			}
+			// Delete DROP-only sidecar profiles in Phase 6 after DropCollection
+			// succeeds under the DDL barrier (not Phase 4, before commit finishes).
 			continue
 		}
 		if st.StagedCreated {
@@ -2441,6 +2440,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if dropped {
 			resetTableSerialSequences(mgr, st.Name)
 			_ = deleteTableColumnUserTypes(ctx, mgr, st.Name)
+			_ = deleteTableCompressionProfile(ctx, mgr, st.Name)
 			tempTableOwnerMu.Lock()
 			delete(tempTableOwners, makeTableLockKey(mgr, st.Name))
 			tempTableOwnerMu.Unlock()

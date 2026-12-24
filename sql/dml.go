@@ -4522,7 +4522,7 @@ func evalMultiDMLJoin(
 		rowWidth := nTarget + nFrom
 		joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
 		var joinedSlab []query.Value
-		if rowWidth > 0 && len(targetTbl.rows) <= (1<<30)/rowWidth {
+		if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
 			joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
 		}
 		joinedSlabPos := 0
@@ -5375,8 +5375,12 @@ func tryCompileMultiUpdateIntDeltaOps(
 
 	nAssign := len(assignments)
 	nRows := len(joinRes.joinedTbl.rows)
+	var opsBudget *memBudget
+	if joinRes.ec != nil {
+		opsBudget = joinRes.ec.budget
+	}
 	var opsSlab []compiledUpdateOp
-	if nAssign > 0 && nRows > 0 && nRows <= (1<<30)/nAssign {
+	if opsBudget.canPreallocBytes(nRows, nAssign, 64) {
 		opsSlab = make([]compiledUpdateOp, nRows*nAssign)
 	}
 	opsSlabPos := 0

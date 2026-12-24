@@ -121,6 +121,14 @@ func TestValuesSlabAndMultiDMLFastPathCorrectness(t *testing.T) {
 		t.Fatalf("shadow _doc rows affected = %d, want 0", n)
 	}
 	checkBal(1, 750)
+	resShadowQualified, err := db.Exec(`UPDATE vals_acct SET balance = balance + v.d FROM (VALUES (1, 50)) AS v("vals_acct.balance", d) WHERE vals_acct.id = "vals_acct.balance"`)
+	if err != nil {
+		t.Fatalf("shadow qualified-name update: %v", err)
+	}
+	if n, _ := resShadowQualified.RowsAffected(); n != 0 {
+		t.Fatalf("shadow qualified-name rows affected = %d, want 0", n)
+	}
+	checkBal(1, 750)
 
 	// 7. Float literals (including -0.0) and boolean literals in VALUES.
 	rowsLit, err := db.Query(`SELECT a, b, c, d FROM (VALUES (-0.0, 1.25, -2.5, true), (0.0, -3.5, 4.0, false)) AS v(a, b, c, d)`)

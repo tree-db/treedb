@@ -29,6 +29,29 @@ type memBudget struct {
 	maxResultBytes int64
 }
 
+// canPreallocValuesSlab reports whether eagerly allocating rows*cols query.Value
+// slots fits within the remaining query memory budget and hard cell cap.
+func (b *memBudget) canPreallocValuesSlab(rows, cols int) bool {
+	return b.canPreallocBytes(rows, cols, int64(unsafe.Sizeof(query.Value{})))
+}
+
+// canPreallocBytes reports whether eagerly allocating rows*cols elements of
+// elemBytes fits within the remaining query memory budget and hard cell cap.
+func (b *memBudget) canPreallocBytes(rows, cols int, elemBytes int64) bool {
+	if rows <= 0 || cols <= 0 || elemBytes <= 0 || rows > (1<<24)/cols {
+		return false
+	}
+	if b == nil || b.limit <= 0 {
+		return true
+	}
+	cells := int64(rows) * int64(cols)
+	if cells > math.MaxInt64/elemBytes {
+		return false
+	}
+	est := cells * elemBytes
+	return b.used <= b.limit-est
+}
+
 func newMemBudget(opts query.QueryOptions) *memBudget {
 	limit := opts.MaxMemoryBytes
 	if limit <= 0 {
@@ -7488,18 +7511,8 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 	numRows := len(stmt.Values)
 	tbl.rows = make([][]query.Value, 0, numRows)
 	var slab []query.Value
-	if numCols > 0 && numRows <= (1<<24)/numCols {
-		slabCells := numRows * numCols
-		allowSlab := true
-		if ec.budget != nil && ec.budget.limit > 0 {
-			estBytes := int64(slabCells) * int64(unsafe.Sizeof(query.Value{}))
-			if ec.budget.used+estBytes > ec.budget.limit {
-				allowSlab = false
-			}
-		}
-		if allowSlab {
-			slab = make([]query.Value, slabCells)
-		}
+	if ec.budget.canPreallocValuesSlab(numRows, numCols) {
+		slab = make([]query.Value, numRows*numCols)
 	}
 	var emptyTbl *memTable
 	for rIdx, row := range stmt.Values {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -321,6 +322,11 @@ func extractMultiDMLPKJoinCol(
 			return false, -1, false
 		case 1:
 			col := id.Parts[0]
+			if strings.ContainsRune(col, '.') {
+				// Quoted unqualified identifiers containing '.' (e.g. "t.balance")
+				// can collide with qualified target entries in joinedTbl.colIndex.
+				return false, -1, false
+			}
 			if _, isTargetCol := targetColSet[col]; isTargetCol {
 				if col == pkColName {
 					return true, -1, true
@@ -645,7 +651,7 @@ func loadCollectionRowsByIDs(
 
 	nCols := len(cols)
 	var rowSlab []query.Value
-	if nCols > 0 && len(ids) > 0 && len(ids) <= (1<<30)/nCols {
+	if budget.canPreallocValuesSlab(len(ids), nCols) {
 		rowSlab = make([]query.Value, len(ids)*nCols)
 	}
 	rowSlabPos := 0

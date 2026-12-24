@@ -1384,8 +1384,8 @@ func (l *valueLogSegmentLedger) advanceIncarnation(
 	defer l.mu.Unlock()
 	// Any concurrent seed scan against the previous physical index incarnation
 	// cannot replay deltas across an index swap.
-	if len(l.catchup) > 0 || l.catchupEntries > 0 || l.catchupRefsOnly {
-		l.catchup = nil
+	if l.catchup.len() > 0 || l.catchupEntries > 0 || l.catchupRefsOnly {
+		l.catchup.clear()
 		l.catchupEntries = 0
 		l.catchupRefsOnly = false
 	}

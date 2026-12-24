@@ -143,34 +143,88 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	}
 	copy(colRootIDs, publishedColRoots)
 
-	// Publish a 4th base collection root branching off colRootIDs[0] so c00 and
-	// c03 share internal subtrees containing value-log pointers (baseRootCount=6).
+	// Branch a 4th base collection root off colRootIDs[0] so c00 and c03 share
+	// internal subtrees containing value-log pointers (baseRootCount=6).
+	// Do not use PublishOrderedRootDeltaGroupWithSystemBuilder here: it assumes
+	// BaseRoot is superseded and retires colRootIDs[0] and its replaced path
+	// pages even when buildSystemIter keeps c00 live in the system root.
 	mtOverlap, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
 	if err != nil {
 		t.Fatalf("new memtable overlap: %v", err)
 	}
 	mtOverlap.Set([]byte("col-00/p-01799"), bytes.Repeat([]byte("col3-branch"), 12))
 	mtOverlap.Freeze()
-	_, overlapRoots, err := d.PublishOrderedRootDeltaGroupWithSystemBuilder([]OrderedRootDeltaPublishInput{{
-		BaseRoot:      colRootIDs[0],
-		Iter:          mtOverlap.NewIterator(nil, nil),
-		StoragePolicy: OrderedRootStorageValueLogLeaves,
-	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		raw, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
-		if err != nil {
-			return nil, err
-		}
-		for c, rid := range colRootIDs {
-			raw.Set([]byte(fmt.Sprintf("collections/root/c%02d/primary", c)), encodeMaintenanceRootID(rid))
-		}
-		raw.Set([]byte("collections/root/c03/primary"), encodeMaintenanceRootID(rootIDs[0]))
-		raw.Freeze()
-		return raw.NewIterator(nil, nil), nil
-	})
+	overlapOpts, err := d.orderedRootPublishOptionsForPolicy(OrderedRootStorageValueLogLeaves)
 	if err != nil {
-		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder(overlap): %v", err)
+		t.Fatalf("orderedRootPublishOptionsForPolicy(overlap): %v", err)
 	}
-	overlapColRootID := overlapRoots[0]
+	d.mu.RLock()
+	col0RetiredBefore := d.physicalRootRetiredSeq[colRootIDs[0]]
+	d.mu.RUnlock()
+	d.teardownMu.RLock()
+	d.publishPrepareMu.WaitWhileWriterWaiting()
+	d.writeMu.Lock()
+	d.mu.RLock()
+	overlapUserRoot := d.meta.UserRootPageID
+	overlapBaseSysRoot := d.meta.SystemRootPageID
+	overlapBaseSeq := d.meta.CommitSeq
+	d.mu.RUnlock()
+	overlapColRootID, _, overlapMetrics, overlapTouched, err := d.publishOrderedRootDeltaIterator(colRootIDs[0], mtOverlap.NewIterator(nil, nil), overlapOpts)
+	if err != nil {
+		d.writeMu.Unlock()
+		d.teardownMu.RUnlock()
+		t.Fatalf("publishOrderedRootDeltaIterator(overlap): %v", err)
+	}
+	sysRaw, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+	if err != nil {
+		d.writeMu.Unlock()
+		d.teardownMu.RUnlock()
+		t.Fatalf("new memtable system overlap: %v", err)
+	}
+	for c, rid := range colRootIDs {
+		sysRaw.Set([]byte(fmt.Sprintf("collections/root/c%02d/primary", c)), encodeMaintenanceRootID(rid))
+	}
+	sysRaw.Set([]byte("collections/root/c03/primary"), encodeMaintenanceRootID(overlapColRootID))
+	sysRaw.Freeze()
+	overlapSysRoot, overlapSysRetired, overlapSysMetrics, _, _, err := d.publishOrderedRootIterator(overlapBaseSysRoot, sysRaw.NewIterator(nil, nil), systemRootOrderedPublishOptions(d), true)
+	if err != nil {
+		d.writeMu.Unlock()
+		d.teardownMu.RUnlock()
+		t.Fatalf("publishOrderedRootIterator(system overlap): %v", err)
+	}
+	mergeOrderedRootPublishMetrics(&overlapMetrics, overlapSysMetrics)
+	// Deliberately omit the delta root's retired pages because c00
+	// (colRootIDs[0]) remains live in the system root alongside c03.
+	overlapWriteLocked := true
+	overlapPost, err := d.finalizeCommitReleasingRootSerialization(
+		overlapUserRoot, overlapSysRoot, overlapSysRetired, false, overlapMetrics, overlapTouched, true, nil, nil, nil,
+		finalizeCommitOptions{closeTeardownPinned: true}, overlapBaseSeq,
+		func() {
+			if overlapWriteLocked {
+				d.writeMu.Unlock()
+				overlapWriteLocked = false
+			}
+		},
+		nil,
+	)
+	if overlapWriteLocked {
+		d.writeMu.Unlock()
+	}
+	d.teardownMu.RUnlock()
+	if overlapPost.accepted {
+		d.observeLogicalOrderedRootPublication()
+	}
+	if err != nil {
+		t.Fatalf("finalizeCommit(overlap): %v", err)
+	}
+	d.finalizeCommitPostWork(overlapPost)
+	d.mu.RLock()
+	col0RetiredAfter := d.physicalRootRetiredSeq[colRootIDs[0]]
+	d.mu.RUnlock()
+	if col0RetiredAfter != col0RetiredBefore {
+		t.Fatalf("branching c03 retired live colRootIDs[0] (%d): retiredSeq %d -> %d",
+			colRootIDs[0], col0RetiredBefore, col0RetiredAfter)
+	}
 	if overlapColRootID == colRootIDs[0] {
 		t.Fatalf("expected distinct overlapping collection root != colRootIDs[0] (%d)", colRootIDs[0])
 	}
@@ -232,6 +286,12 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		t.Fatal("AcquireSnapshot(current) returned nil")
 	}
 	defer closeNoErr(t, snap)
+	if snap.state.RootPageID == 0 || snap.state.SystemRootPageID == 0 ||
+		colRootIDs[0] == 0 || colRootIDs[1] == 0 || colRootIDs[2] == 0 ||
+		overlapColRootID == 0 || protRoot1 == 0 || protRoot2 == 0 {
+		t.Fatalf("expected all 8 roots non-zero: user=%d system=%d colRootIDs=%v overlapColRootID=%d protRoot1=%d protRoot2=%d",
+			snap.state.RootPageID, snap.state.SystemRootPageID, colRootIDs, overlapColRootID, protRoot1, protRoot2)
+	}
 	if protRoot1 == snap.state.RootPageID || protRoot2 == snap.state.RootPageID || protRoot1 == protRoot2 {
 		t.Fatalf("expected distinct roots: current=%d prot1=%d prot2=%d", snap.state.RootPageID, protRoot1, protRoot2)
 	}
@@ -288,7 +348,24 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 			streamRes.rootUsesAllOuterLeafRefs, baseStreamRes.rootUsesAllOuterLeafRefs)
 	}
 	if streamRes.counters.RootSets < 8 {
-		t.Fatalf("expected RootSets >= 8 (user + system + 4 collections + 2 protected), got %d", streamRes.counters.RootSets)
+		roots, vrc, brc, rerr := maintenanceReachabilityRoots(ctx, snap, protectedRoots, nil, true, false)
+		type rootDump struct {
+			Kind          maintenanceRootKind
+			RootID        uint64
+			DescriptorKey string
+		}
+		dumped := make([]rootDump, len(roots))
+		for i, r := range roots {
+			dumped[i] = rootDump{
+				Kind:          r.kind,
+				RootID:        r.rootID,
+				DescriptorKey: string(r.descriptorKey),
+			}
+		}
+		t.Fatalf("expected RootSets >= 8 (user + system + 4 collections + 2 protected), got %d; user=%d system=%d colRootIDs=%v overlapColRootID=%d protRoot1=%d protRoot2=%d protectedRoots=%v collectedErr=%v baseRootCount=%d valueLogRootCount=%d collected=%+v",
+			streamRes.counters.RootSets, snap.state.RootPageID, snap.state.SystemRootPageID,
+			colRootIDs, overlapColRootID, protRoot1, protRoot2, protectedRoots,
+			rerr, brc, vrc, dumped)
 	}
 	if streamRes.counters.MemoHits == 0 {
 		t.Fatalf("expected shared internal pages to be skipped via visitedPages (MemoHits > 0)")

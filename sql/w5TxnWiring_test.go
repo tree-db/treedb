@@ -928,6 +928,7 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE big_slab_t (
 			id INT PRIMARY KEY,
+			sort_key INT,
 			grp INT,
 			big_text TEXT,
 			big_bytes BYTEA
@@ -936,24 +937,33 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
 
-	const totalRows = 64
-	const largeSize = 64 << 10 // 64 KiB string + 64 KiB bytes = 128 KiB per discarded row (~8 MiB total)
+	// PK-IN evaluates keys in ascending encoded PK order:
+	//   id=1      -> standalone 1st row
+	//   id=2..17  -> 16-row slab chunk #1
+	//   id=18..80 -> 63-row slab chunk #2 (~7.75 MiB of 128 KiB neighbor payloads)
+	// Placing the tiny surviving row at id=48 (with sort_key=0) guarantees it
+	// shares slab chunk #2 with 62 large discarded neighbor rows.
+	const totalRows = 80
+	const tinyID = 48
+	const largeSize = 64 << 10 // 64 KiB string + 64 KiB bytes = 128 KiB per discarded row
 	bigStrPrefix := strings.Repeat("A", largeSize-16)
 	bigBytesHex := "\\x" + strings.Repeat("ab", largeSize)
 
 	for i := 1; i <= totalRows; i++ {
 		var txt, bhex string
-		if i == 1 {
-			txt = "tiny-row-1"
+		sortKey := i
+		if i == tinyID {
+			txt = "tiny-row-48"
 			bhex = "\\x01020304"
+			sortKey = 0
 		} else {
 			txt = fmt.Sprintf("%s-%04d", bigStrPrefix, i)
 			bhex = bigBytesHex
 		}
 		grp := (i - 1) % 4
 		if _, err := db.ExecContext(ctx, fmt.Sprintf(
-			`INSERT INTO big_slab_t (id, grp, big_text, big_bytes) VALUES (%d, %d, '%s', '%s')`,
-			i, grp, txt, bhex,
+			`INSERT INTO big_slab_t (id, sort_key, grp, big_text, big_bytes) VALUES (%d, %d, %d, '%s', '%s')`,
+			i, sortKey, grp, txt, bhex,
 		)); err != nil {
 			t.Fatalf("INSERT %d: %v", i, err)
 		}
@@ -964,12 +974,9 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 		t.Fatalf("OpenCollection: %v", err)
 	}
 
-	// Build reverse-order IN list (64, 63, ..., 1) so row id=1 is evaluated
-	// LAST inside a shared 64-row txValueRowSlab chunk alongside large discarded
-	// neighbor rows.
 	var inList strings.Builder
-	for i := totalRows; i >= 1; i-- {
-		if i < totalRows {
+	for i := 1; i <= totalRows; i++ {
+		if i > 1 {
 			inList.WriteByte(',')
 		}
 		fmt.Fprintf(&inList, "%d", i)
@@ -1005,12 +1012,12 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 			if gotID := res.Rows[i].Values[0].I64; gotID != wantID {
 				t.Fatalf("row %d id = %d, want %d", i, gotID, wantID)
 			}
-			if wantID == 1 {
-				if got := res.Rows[i].Values[1].AsString(); got != "tiny-row-1" {
-					t.Fatalf("row 1 big_text = %q, want tiny-row-1", got)
+			if wantID == tinyID {
+				if got := res.Rows[i].Values[1].AsString(); got != "tiny-row-48" {
+					t.Fatalf("row %d big_text = %q, want tiny-row-48", tinyID, got)
 				}
 				if !bytes.Equal(res.Rows[i].Values[2].Bytes, []byte{1, 2, 3, 4}) {
-					t.Fatalf("row 1 big_bytes = %x, want 01020304", res.Rows[i].Values[2].Bytes)
+					t.Fatalf("row %d big_bytes = %x, want 01020304", tinyID, res.Rows[i].Values[2].Bytes)
 				}
 			} else {
 				wantSuffix := fmt.Sprintf("-%04d", wantID)
@@ -1032,32 +1039,33 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 		runtime.ReadMemStats(&after)
 		runtime.KeepAlive(res)
 
-		// All 63 discarded rows total ~8 MiB; with cleared slab slots, keeping
-		// a single small row alive must retain far less than 3 MiB above baseline.
-		if len(wantIDs) == 1 && wantIDs[0] == 1 && after.HeapAlloc > before.HeapAlloc+(3<<20) {
-			t.Fatalf("query %q pinned excessive heap while holding 1 small row: before=%d after=%d delta=%d",
+		// The 62 discarded neighbors sharing chunk #2 with tinyID total ~7.75 MiB;
+		// with cleared slab slots, keeping tinyID alive must retain far less than
+		// 3 MiB above baseline.
+		if len(wantIDs) == 1 && wantIDs[0] == tinyID && after.HeapAlloc > before.HeapAlloc+(3<<20) {
+			t.Fatalf("query %q pinned excessive heap while holding 1 shared-slab small row: before=%d after=%d delta=%d",
 				querySQL, before.HeapAlloc, after.HeapAlloc, after.HeapAlloc-before.HeapAlloc)
 		}
 	}
 
 	t.Run("order_by_limit_1_unlocked", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY id LIMIT 1`, inList.String())
-		measureRetained(t, q, []int64{1})
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1`, inList.String())
+		measureRetained(t, q, []int64{tinyID})
 	})
 
 	t.Run("order_by_offset_limit_unlocked", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY id LIMIT 2 OFFSET 3`, inList.String())
-		measureRetained(t, q, []int64{4, 5})
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2 OFFSET 3`, inList.String())
+		measureRetained(t, q, []int64{3, 4})
 	})
 
 	t.Run("order_by_limit_1_for_update_rc", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY id LIMIT 1 FOR UPDATE`, inList.String())
-		measureRetained(t, q, []int64{1})
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 1 FOR UPDATE`, inList.String())
+		measureRetained(t, q, []int64{tinyID})
 	})
 
 	t.Run("order_by_offset_limit_for_update_rc", func(t *testing.T) {
-		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY id LIMIT 2 OFFSET 3 FOR UPDATE`, inList.String())
-		measureRetained(t, q, []int64{4, 5})
+		q := fmt.Sprintf(`SELECT id, big_text, big_bytes FROM big_slab_t WHERE id IN (%s) ORDER BY sort_key LIMIT 2 OFFSET 3 FOR UPDATE`, inList.String())
+		measureRetained(t, q, []int64{3, 4})
 	})
 
 	t.Run("distinct_discards_duplicate_large_payloads", func(t *testing.T) {
@@ -1081,11 +1089,93 @@ func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {
 			cnt++
 		}
 		_ = rows.Close()
-		// grp=0 has two distinct big_bytes (row 1 tiny + rows 5,9,... large); grp=1,2,3 have 1 each => 5 distinct rows.
+		// tinyID=48 has grp=3 with tiny big_bytes + other grp=3 rows have large big_bytes; grp=0,1,2 have 1 each => 5 distinct rows.
 		if cnt != 5 {
 			t.Fatalf("DISTINCT count = %d, want 5", cnt)
 		}
 	})
+}
+
+func TestW5Txn_ExecuteSelectInTx_MaxIntLimitWithOffsetNoOverflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openW5TxnTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE maxlim_t (id INT PRIMARY KEY, val BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO maxlim_t (id, val) VALUES (1, 10), (2, 20), (3, 30), (4, 40)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	queries := []struct {
+		name string
+		sql  string
+		want []int64
+	}{
+		{
+			name: "pk_in_unlocked_order_by_maxint_limit_offset_1",
+			sql:  fmt.Sprintf(`SELECT id FROM maxlim_t WHERE id IN (1, 2, 3, 4) ORDER BY id LIMIT %d OFFSET 1`, math.MaxInt),
+			want: []int64{2, 3, 4},
+		},
+		{
+			name: "pk_in_rc_for_update_order_by_maxint_limit_offset_1",
+			sql:  fmt.Sprintf(`SELECT id FROM maxlim_t WHERE id IN (1, 2, 3, 4) ORDER BY id LIMIT %d OFFSET 1 FOR UPDATE`, math.MaxInt),
+			want: []int64{2, 3, 4},
+		},
+		{
+			name: "scan_unlocked_maxint_limit_offset_1",
+			sql:  fmt.Sprintf(`SELECT id FROM maxlim_t WHERE id > 0 LIMIT %d OFFSET 1`, math.MaxInt),
+			want: []int64{2, 3, 4},
+		},
+		{
+			name: "scan_rc_for_update_maxint_limit_offset_2",
+			sql:  fmt.Sprintf(`SELECT id FROM maxlim_t WHERE id > 0 ORDER BY id LIMIT %d OFFSET 2 FOR UPDATE`, math.MaxInt),
+			want: []int64{3, 4},
+		},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+
+			rows, err := tx.QueryContext(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("QueryContext %q: %v", tc.sql, err)
+			}
+			var got []int64
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					t.Fatalf("Scan: %v", err)
+				}
+				got = append(got, id)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				t.Fatalf("rows.Err: %v", err)
+			}
+			_ = rows.Close()
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+		})
+	}
 }
 
 func BenchmarkUpdateFromValuesDeltaRebase_1024(b *testing.B) {

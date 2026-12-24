@@ -4905,6 +4905,19 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 	return s.buf[0:len(id):len(id)]
 }
 
+func addIntClamped(a, b int) int {
+	if a < 0 {
+		a = 0
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
 func executeSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -5416,15 +5429,7 @@ func executeSelectInTx(
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
 		if lockMode == collections.RowLockModeNone && !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
-			off := plan.Offset
-			if off < 0 {
-				off = 0
-			}
-			if off > math.MaxInt-plan.Limit {
-				stopAfter = math.MaxInt
-			} else {
-				stopAfter = off + plan.Limit
-			}
+			stopAfter = addIntClamped(plan.Offset, plan.Limit)
 		}
 		stagedCap := len(pointIDs)
 		if stopAfter > 0 && stopAfter < stagedCap {
@@ -5488,11 +5493,7 @@ func executeSelectInTx(
 	} else {
 		// General scan path via tx.Scan (snapshot + staged RYOW merge).
 		if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
-			off := plan.Offset
-			if off < 0 {
-				off = 0
-			}
-			stopAfter = off + plan.Limit
+			stopAfter = addIntClamped(plan.Offset, plan.Limit)
 		}
 		visit := func(rec collections.DocumentRecord) (bool, error) {
 			scanned++
@@ -5743,6 +5744,10 @@ func executeSelectInTx(
 	if start < 0 {
 		start = 0
 	}
+	limitTarget := 0
+	if plan.Limit > 0 {
+		limitTarget = addIntClamped(start, plan.Limit)
+	}
 	var outRows []query.Row
 	if lockMode != collections.RowLockModeNone {
 		if tx.Isolation() == collections.IsolationReadCommitted {
@@ -5831,7 +5836,7 @@ func executeSelectInTx(
 					}
 					lockMeta[string(sr.row.ID)] = rowLockPrev{mode: prevMode, hadLock: hadLock}
 					surviving = append(surviving, sr)
-					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= start+plan.Limit {
+					if (!anyRefreshed || len(plan.OrderBy) == 0) && !plan.Distinct && plan.Limit > 0 && len(surviving) >= limitTarget {
 						for j := idx + 1; j < len(candidates); j++ {
 							releaseStagedRowPayloads(&candidates[j])
 						}
@@ -5849,10 +5854,10 @@ func executeSelectInTx(
 			// were dropped, refill incrementally strictly after the last
 			// candidate ID seen so uncontended LIMIT scans stay bounded while
 			// contended scans still satisfy LIMIT when later rows match.
-			if stopAfter > 0 && stoppedEarly && len(surviving) < start+plan.Limit {
+			if stopAfter > 0 && stoppedEarly && len(surviving) < limitTarget {
 				lastID := append([]byte(nil), staged[len(staged)-1].row.ID...)
-				for len(surviving) < start+plan.Limit {
-					need := (start + plan.Limit) - len(surviving)
+				for len(surviving) < limitTarget {
+					need := limitTarget - len(surviving)
 					var refill []stagedRow
 					refillStoppedEarly := false
 					refillVisit := func(rec collections.DocumentRecord) (bool, error) {
@@ -5954,7 +5959,7 @@ func executeSelectInTx(
 				start = len(surviving)
 			}
 			end := len(surviving)
-			if plan.Limit > 0 && end > start+plan.Limit {
+			if plan.Limit > 0 && plan.Limit < end-start {
 				end = start + plan.Limit
 			}
 			keptRows := surviving[:end]
@@ -6017,7 +6022,7 @@ func executeSelectInTx(
 			start = len(staged)
 		}
 		end := len(staged)
-		if plan.Limit > 0 && end > start+plan.Limit {
+		if plan.Limit > 0 && plan.Limit < end-start {
 			end = start + plan.Limit
 		}
 		for i := 0; i < start; i++ {

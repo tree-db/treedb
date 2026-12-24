@@ -243,6 +243,65 @@ type valueLogSegmentLedgerSeed struct {
 //     CompactStoragePlan live-byte planning while ValueLogGC stays O(segments)).
 //   - Persists strictly as a standalone binary metadata file
 //     (vlog_seg_ledger.meta) adding 0 leaf_vlog records and 0 value_vlog pointers.
+type valueLogSeedScanEntry struct {
+	id                  uint64
+	indexID             uint64
+	baseCommitSeq       uint64
+	minPossibleStartSeq uint64
+	pinned              bool
+	protectCapture      bool
+}
+
+type valueLogSeedScanHandle struct {
+	ledger *valueLogSegmentLedger
+	id     uint64
+	once   sync.Once
+}
+
+func (h *valueLogSeedScanHandle) pinBasis(indexID, baseCommitSeq uint64) {
+	if h == nil || h.ledger == nil || h.id == 0 {
+		return
+	}
+	l := h.ledger
+	l.mu.Lock()
+	for i := range l.seedScans {
+		if l.seedScans[i].id == h.id {
+			l.seedScans[i].indexID = indexID
+			l.seedScans[i].baseCommitSeq = baseCommitSeq
+			l.seedScans[i].pinned = true
+			l.seedScans[i].protectCapture = false
+			break
+		}
+	}
+	l.mu.Unlock()
+}
+
+func (h *valueLogSeedScanHandle) release() {
+	if h == nil || h.ledger == nil {
+		return
+	}
+	h.once.Do(func() {
+		l := h.ledger
+		l.mu.Lock()
+		for i := range l.seedScans {
+			if l.seedScans[i].id == h.id {
+				last := len(l.seedScans) - 1
+				l.seedScans[i] = l.seedScans[last]
+				l.seedScans[last] = valueLogSeedScanEntry{}
+				l.seedScans = l.seedScans[:last]
+				break
+			}
+		}
+		if l.seedScanActive.Add(-1) == 0 && l.seedScanActive.Load() == 0 {
+			l.catchup = nil
+			l.catchupEntries = 0
+			l.catchupRefsOnly = false
+			l.seedScans = l.seedScans[:0]
+		}
+		l.mu.Unlock()
+	})
+}
+
 type valueLogSegmentLedger struct {
 	disabled                   atomic.Bool
 	seedScanActive             atomic.Int32
@@ -260,27 +319,56 @@ type valueLogSegmentLedger struct {
 	catchup                    []valueLogLedgerCatchupStep
 	catchupEntries             int
 	catchupRefsOnly            bool
+	nextSeedScanID             uint64
+	seedScans                  []valueLogSeedScanEntry
+}
+
+func (l *valueLogSegmentLedger) beginSeedScanTracker() *valueLogSeedScanHandle {
+	return l.beginSeedScanInternal(true)
+}
+
+func (l *valueLogSegmentLedger) beginSeedScanInternal(protectCapture bool) *valueLogSeedScanHandle {
+	if l == nil || l.disabled.Load() {
+		return nil
+	}
+	l.mu.Lock()
+	l.nextSeedScanID++
+	id := l.nextSeedScanID
+	var minStart uint64
+	if n := len(l.catchup); n > 0 {
+		minStart = l.catchup[n-1].commitSeq + 1
+	}
+	l.seedScans = append(l.seedScans, valueLogSeedScanEntry{
+		id:                  id,
+		minPossibleStartSeq: minStart,
+		protectCapture:      protectCapture,
+	})
+	l.seedScanActive.Add(1)
+	l.mu.Unlock()
+	return &valueLogSeedScanHandle{ledger: l, id: id}
 }
 
 func (l *valueLogSegmentLedger) beginSeedScan() func() {
-	if l == nil || l.disabled.Load() {
+	h := l.beginSeedScanInternal(false)
+	if h == nil {
 		return func() {}
 	}
-	l.seedScanActive.Add(1)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			if l.seedScanActive.Add(-1) == 0 {
-				l.mu.Lock()
-				if l.seedScanActive.Load() == 0 {
-					l.catchup = nil
-					l.catchupEntries = 0
-					l.catchupRefsOnly = false
-				}
-				l.mu.Unlock()
+	return h.release
+}
+
+func (l *valueLogSegmentLedger) isCatchupBoundaryProtectedLocked(step valueLogLedgerCatchupStep) bool {
+	for _, s := range l.seedScans {
+		if s.pinned {
+			if step.indexID == s.indexID && step.startCommitSeq == s.baseCommitSeq+1 {
+				return true
 			}
-		})
+		} else if s.protectCapture {
+			if s.minPossibleStartSeq == 0 || step.startCommitSeq >= s.minPossibleStartSeq {
+				return true
+			}
+		}
 	}
+	return false
 }
 
 func (l *valueLogSegmentLedger) noteCatchupGap() {
@@ -1291,22 +1379,33 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					entries:        estEntries,
 				}
 				for len(l.catchup) >= 2 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
-					prevEntries := l.catchup[0].entries + l.catchup[1].entries
-					if !coalesceValueLogLedgerCatchupSteps(&l.catchup[0], l.catchup[1]) {
+					mergeIdx := -1
+					for i := 0; i < len(l.catchup)-1; i++ {
+						if l.isCatchupBoundaryProtectedLocked(l.catchup[i+1]) {
+							continue
+						}
+						mergeIdx = i
 						break
 					}
-					l.catchupEntries = l.catchupEntries - prevEntries + l.catchup[0].entries
-					copy(l.catchup[1:], l.catchup[2:])
+					if mergeIdx < 0 {
+						break
+					}
+					prevEntries := l.catchup[mergeIdx].entries + l.catchup[mergeIdx+1].entries
+					if !coalesceValueLogLedgerCatchupSteps(&l.catchup[mergeIdx], l.catchup[mergeIdx+1]) {
+						break
+					}
+					l.catchupEntries = l.catchupEntries - prevEntries + l.catchup[mergeIdx].entries
+					copy(l.catchup[mergeIdx+1:], l.catchup[mergeIdx+2:])
 					l.catchup[len(l.catchup)-1] = valueLogLedgerCatchupStep{}
 					l.catchup = l.catchup[:len(l.catchup)-1]
-					if l.catchup[0].entries > valueLogSegmentLedgerMaxCatchupEntries {
+					if l.catchup[mergeIdx].entries > valueLogSegmentLedgerMaxCatchupEntries {
 						break
 					}
 				}
 				// If a single head step plus the incoming step would still
-				// exceed the entry cap, coalesce directly into head if it stays
-				// within the O(active_segments) bound.
-				if len(l.catchup) == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries {
+				// exceed the entry cap, coalesce directly into head when the
+				// incoming boundary is not protected by an active scan.
+				if len(l.catchup) == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.isCatchupBoundaryProtectedLocked(newStep) {
 					prevHead := l.catchup[0].entries
 					if coalesceValueLogLedgerCatchupSteps(&l.catchup[0], newStep) {
 						l.catchupEntries = l.catchupEntries - prevHead + l.catchup[0].entries

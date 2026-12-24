@@ -341,3 +341,71 @@ func TestLockDurablePublishContext_CancelsPromptlyWhenContended(t *testing.T) {
 	}
 	database.durablePublishMu.Unlock()
 }
+
+func TestCaptureRecoverableRootSetLockingPublishPrepare_WaitsForSlowPublisherWithoutStaleAbort(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	reachedContendedLock := make(chan struct{})
+	var reachedOnce sync.Once
+	restoreHook := registerRecoverableRootSetTryLockDurablePublishHook(func() {
+		reachedOnce.Do(func() {
+			close(reachedContendedLock)
+		})
+	})
+	defer restoreHook()
+
+	database.durablePublishMu.Lock()
+	durableHeld := true
+	releaseDurable := func() {
+		if durableHeld {
+			durableHeld = false
+			database.durablePublishMu.Unlock()
+		}
+	}
+	defer releaseDurable()
+
+	captureDone := make(chan error, 1)
+	go func() {
+		database.maintenanceMu.Lock()
+		defer database.maintenanceMu.Unlock()
+		set, err := database.captureRecoverableRootSetLockingPublishPrepare(context.Background())
+		if err != nil {
+			captureDone <- err
+			return
+		}
+		database.publishPrepareMu.Unlock()
+		set.Release()
+		captureDone <- nil
+	}()
+
+	select {
+	case <-reachedContendedLock:
+	case <-time.After(5 * time.Second):
+		releaseDurable()
+		<-captureDone
+		t.Fatal("capture did not reach contested durablePublishMu")
+	}
+
+	// Hold durablePublishMu well past 8x1ms to prove mutex contention waits for
+	// the publisher rather than burning the root-drift retry budget.
+	time.Sleep(50 * time.Millisecond)
+	releaseDurable()
+
+	select {
+	case err := <-captureDone:
+		if err != nil {
+			t.Fatalf("capture failed while waiting on slow publisher: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("capture timed out after slow publisher released durablePublishMu")
+	}
+}

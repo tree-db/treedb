@@ -719,16 +719,16 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		allowDriftedFallback := allowStale && attempt+1 == maxAttempts
-		var finishVlogSeedScan func()
+		var vlogSeedScan *valueLogSeedScanHandle
 		if db.indexOuterLeavesInValueLog {
 			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
-				finishVlogSeedScan = vlogLedger.beginSeedScan()
+				vlogSeedScan = vlogLedger.beginSeedScanTracker()
 			}
 		}
 		releaseSeedScan := func() {
-			if finishVlogSeedScan != nil {
-				finishVlogSeedScan()
-				finishVlogSeedScan = nil
+			if vlogSeedScan != nil {
+				vlogSeedScan.release()
+				vlogSeedScan = nil
 			}
 		}
 		in, err := db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, allowDriftedFallback)
@@ -742,6 +742,9 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				return nil, compactStorageAuditRaw{}, aggregate, false, ErrCompactStorageAuditStale
 			}
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
+		}
+		if vlogSeedScan != nil && in.snap != nil && in.snap.state != nil && in.snap.idx != nil {
+			vlogSeedScan.pinBasis(in.snap.idx.id, in.snap.state.CommitSeq)
 		}
 		var (
 			raw       compactStorageAuditRaw

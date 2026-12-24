@@ -490,16 +490,16 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			// scan covering both the current root and any alternate recoverable
 			// roots. This avoids scanning the full tree twice back-to-back and
 			// keeps publishPrepareMu held directly once the scan matches.
-			var finishVlogSeedScan func()
+			var vlogSeedScan *valueLogSeedScanHandle
 			if repairTracker && db.indexOuterLeavesInValueLog {
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
-					finishVlogSeedScan = ledger.beginSeedScan()
+					vlogSeedScan = ledger.beginSeedScanTracker()
 				}
 			}
 			releaseSeedScan := func() {
-				if finishVlogSeedScan != nil {
-					finishVlogSeedScan()
-					finishVlogSeedScan = nil
+				if vlogSeedScan != nil {
+					vlogSeedScan.release()
+					vlogSeedScan = nil
 				}
 			}
 			if opts.DryRun {
@@ -527,6 +527,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				}
 			}
 			scannedSeq = visibleSeq
+			if vlogSeedScan != nil && recoverableRoots != nil && recoverableRoots.idx != nil {
+				vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
+			}
 			var trackerRevisionBeforeScan uint64
 			if repairTracker {
 				trackerRevisionBeforeScan = db.valueLogRefTracker.revisionSnapshot()

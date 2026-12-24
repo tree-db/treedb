@@ -1628,6 +1628,59 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if _, hasTransientRec := recEndCoalesced[fidTransient]; hasTransientRec {
 		t.Fatalf("fidTransient should drain once minRecSeq reaches endSeq: %v", recEndCoalesced)
 	}
+
+	// Verify concurrent mid-stream scan boundary preservation across >512
+	// commits: Scan 1 starts at seedBasis (seq=5); commits 6..35 arrive; Scan 2
+	// starts mid-stream, pins at seq=35 (needing boundary 36), and commits
+	// 36..700 exceed the 512-step cap. Coalescing must preserve BOTH boundary
+	// 6 and boundary 36 so Scan 2 catches up cleanly from seq=35 -> 700.
+	l.invalidate()
+	scan1 := l.beginSeedScanTracker()
+	scan1.pinBasis(idx.id, seedBasis.commitSeq)
+	curUser = uint64(50)
+	curSys = uint64(20)
+	var midUser, midSeq uint64
+	var scan2 *valueLogSeedScanHandle
+	const totalMidOverrun = valueLogSegmentLedgerMaxCatchupSteps + 200
+	for step := 1; step <= totalMidOverrun; step++ {
+		if step == 26 {
+			// Scan 2 begins recording before capturing its snapshot at step 30.
+			scan2 = l.beginSeedScanTracker()
+		}
+		seq := seedBasis.commitSeq + uint64(step)
+		nextUser := curUser + 1
+		d := newValueLogRefDelta()
+		d.addPtr(page.ValuePtr{FileID: fid2, Offset: uint64(4 + step*64), Length: page.ValuePtrMarkGrouped(64, 0)}, 1)
+		db.advanceValueLogSegmentLedgerLocked(idx, curUser, curSys, nextUser, curSys, seq, d)
+		releaseValueLogRefDelta(d)
+		curUser = nextUser
+		if step == 30 {
+			midSeq = seq
+			midUser = curUser
+			scan2.pinBasis(idx.id, midSeq)
+		}
+	}
+	midEndSeq := seedBasis.commitSeq + uint64(totalMidOverrun)
+	midBasis := valueLogSegmentLedgerBasis{commitSeq: midSeq, userRootPageID: midUser, systemRootPageID: curSys, incarnation: inc}
+	scan2Totals := map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2},
+		fid2: {liveRefs: 30},
+	}
+	if !l.seedAndCatchUp(midBasis, scan2Totals, false, idx, midEndSeq, curUser, curSys) {
+		scan2.release()
+		scan1.release()
+		t.Fatalf("expected mid-stream Scan 2 (pinned at seq=%d) to catch up to seq=%d across coalesced >512 steps", midSeq, midEndSeq)
+	}
+	// Also verify Scan 1 (pinned at seedBasis) can still catch up from seq=5 -> midEndSeq
+	// after invalidation while both boundaries remained intact.
+	l.invalidate()
+	if !l.seedAndCatchUp(seedBasis, map[uint32]valueLogSegmentTotals{fid1: {liveRefs: 2}}, false, idx, midEndSeq, curUser, curSys) {
+		scan2.release()
+		scan1.release()
+		t.Fatalf("expected Scan 1 (pinned at seq=%d) to also catch up to seq=%d", seedBasis.commitSeq, midEndSeq)
+	}
+	scan2.release()
+	scan1.release()
 }
 
 func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {

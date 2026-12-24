@@ -9,7 +9,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
@@ -322,6 +321,8 @@ func (db *DB) lockDurablePublishContext(ctx context.Context) bool {
 	}
 }
 
+var errRecoverableRootSetPublishContended = errors.New("treedb: durable publish lock contended during recoverable root set capture")
+
 // captureRecoverableRootSetLockingPublishPrepare captures the exact recoverable
 // root set and returns with db.publishPrepareMu exclusively held so an
 // O(segments) in-memory ledger lookup cannot be starved by concurrent foreground
@@ -349,7 +350,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 		return nil, errors.New("treedb: capture recoverable root set stable index")
 	}
 
-	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; attempt++ {
+	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; {
 		if err := ctx.Err(); err != nil {
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
@@ -359,7 +360,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 		}
 		db.publishPrepareMu.Lock()
 		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true)
-		if err != nil {
+		if err != nil && !(retry && errors.Is(err, errRecoverableRootSetPublishContended)) {
 			db.publishPrepareMu.Unlock()
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
@@ -371,7 +372,25 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			return capability, nil
 		}
 		db.publishPrepareMu.Unlock()
-		if waitCoordinator != nil && waitDurableSeq != 0 && attempt+1 < recoverableRootSetCaptureAttempts {
+		if errors.Is(err, errRecoverableRootSetPublishContended) {
+			// Wait outside publishPrepareMu for the in-flight durable publisher
+			// to finish without charging the root-drift retry budget.
+			if !db.lockDurablePublishContext(ctx) {
+				waitErr := ctx.Err()
+				if waitErr == nil {
+					waitErr = ErrRecoverableRootSetStale
+				}
+				if closeErr := stable.Close(); closeErr != nil {
+					db.retainOriginalCleanupError(closeErr)
+					return nil, errors.Join(waitErr, closeErr)
+				}
+				return nil, waitErr
+			}
+			db.durablePublishMu.Unlock()
+			continue
+		}
+		attempt++
+		if waitCoordinator != nil && waitDurableSeq != 0 && attempt < recoverableRootSetCaptureAttempts {
 			if waitErr := waitCoordinator.WaitForInFlightDurableFrontier(ctx, waitDurableSeq); waitErr != nil {
 				waitErr = publicRootPublicationErrorV1(waitErr)
 				if closeErr := stable.Close(); closeErr != nil {
@@ -379,21 +398,6 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 					return nil, errors.Join(waitErr, closeErr)
 				}
 				return nil, waitErr
-			}
-		} else if attempt+1 < recoverableRootSetCaptureAttempts {
-			// Yield briefly outside publishPrepareMu so any in-flight durable
-			// publisher holding durablePublishMu that needs nested
-			// publishPrepareMu admission can complete cleanly before retry.
-			timer := time.NewTimer(time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				if closeErr := stable.Close(); closeErr != nil {
-					db.retainOriginalCleanupError(closeErr)
-					return nil, errors.Join(ctx.Err(), closeErr)
-				}
-				return nil, ctx.Err()
-			case <-timer.C:
 			}
 		}
 	}
@@ -505,7 +509,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 	if publishPrepareHeld {
 		runRecoverableRootSetTryLockDurablePublishHook()
 		if !db.durablePublishMu.TryLock() {
-			return nil, true, nil, 0, nil
+			return nil, true, nil, 0, errRecoverableRootSetPublishContended
 		}
 	} else {
 		db.durablePublishMu.Lock()
@@ -688,7 +692,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 	if publishPrepareHeld {
 		runRecoverableRootSetTryLockDurablePublishHook()
 		if !db.durablePublishMu.TryLock() {
-			return nil, true, nil, 0, nil
+			return nil, true, nil, 0, errRecoverableRootSetPublishContended
 		}
 	} else {
 		db.durablePublishMu.Lock()

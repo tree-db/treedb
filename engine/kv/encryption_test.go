@@ -184,32 +184,68 @@ func TestEncryptionBitFlipTamperingFailsAuthentication(t *testing.T) {
 	if len(vlogFiles) == 0 {
 		t.Fatalf("expected value_vlog file")
 	}
-	// Flip last byte of first record and recompute its CRC32 so AEAD must reject it.
-	raw, err := os.ReadFile(vlogFiles[0])
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if len(raw) < 24 {
-		t.Fatalf("unexpectedly small value_vlog file: %d", len(raw))
-	}
-	bodyLen := int(binary.LittleEndian.Uint32(raw[16:20]))
-	recEnd := 20 + bodyLen
-	if recEnd > len(raw) {
-		t.Fatalf("invalid recEnd %d > %d", recEnd, len(raw))
-	}
-	raw[recEnd-1] ^= 0x01
-	binary.LittleEndian.PutUint32(raw[0:4], crc.Checksum(raw[4:recEnd]))
-	if err := os.WriteFile(vlogFiles[0], raw, 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	const (
+		recordHeaderSize            = 20
+		frameFlagEncrypted          = byte(1 << 1)
+		frameFlagHasValuePtrSummary = byte(1 << 2)
+		summaryTrailerLenSize       = 4
+	)
+	tested := 0
+	for _, segPath := range vlogFiles {
+		orig, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", segPath, err)
+		}
+		if len(orig) < recordHeaderSize+summaryTrailerLenSize {
+			t.Fatalf("unexpectedly small value_vlog file %s: %d", segPath, len(orig))
+		}
+		bodyLen := int(binary.LittleEndian.Uint32(orig[16:20]))
+		recEnd := recordHeaderSize + bodyLen
+		if recEnd > len(orig) || bodyLen < 2 {
+			t.Fatalf("invalid recEnd %d > %d in %s", recEnd, len(orig), segPath)
+		}
+		flags := orig[recordHeaderSize+1]
+		if flags&frameFlagEncrypted == 0 {
+			continue
+		}
+		// Flip the last AEAD ciphertext byte (before any unencrypted ValuePtr
+		// summary trailer) and recompute CRC32 so AEAD must reject it with
+		// ErrAuthFailed rather than failing summary trailer parsing with ErrCorrupt.
+		tamperIdx := recEnd - 1
+		if flags&frameFlagHasValuePtrSummary != 0 {
+			if bodyLen < summaryTrailerLenSize+1 {
+				t.Fatalf("invalid summary trailer length in %s: bodyLen=%d", segPath, bodyLen)
+			}
+			trailerLen := int(binary.LittleEndian.Uint32(orig[recEnd-summaryTrailerLenSize : recEnd]))
+			tamperIdx = recEnd - summaryTrailerLenSize - trailerLen - 1
+			if tamperIdx <= recordHeaderSize+1 {
+				t.Fatalf("invalid tamper index %d in %s (bodyLen=%d trailerLen=%d)", tamperIdx, segPath, bodyLen, trailerLen)
+			}
+		}
+		raw := append([]byte(nil), orig...)
+		raw[tamperIdx] ^= 0x01
+		binary.LittleEndian.PutUint32(raw[0:4], crc.Checksum(raw[4:recEnd]))
+		if err := os.WriteFile(segPath, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", segPath, err)
+		}
 
-	d2, err := Open(opts)
-	if err != nil {
-		t.Fatalf("Reopen: %v", err)
+		d2, err := Open(opts)
+		if err != nil {
+			_ = os.WriteFile(segPath, orig, 0o600)
+			t.Fatalf("Reopen(%s): %v", segPath, err)
+		}
+		_, getErr := d2.Get([]byte("tamper-key"))
+		_ = d2.Close()
+		if err := os.WriteFile(segPath, orig, 0o600); err != nil {
+			t.Fatalf("restore %s: %v", segPath, err)
+		}
+		if !errors.Is(getErr, ErrAuthFailed) {
+			t.Fatalf("Get(tampered %s idx=%d flags=0x%x) err=%v want ErrAuthFailed", segPath, tamperIdx, flags, getErr)
+		}
+		tested++
 	}
-	defer d2.Close()
-	if _, err := d2.Get([]byte("tamper-key")); !errors.Is(err, ErrAuthFailed) {
-		t.Fatalf("Get(tampered) err=%v want ErrAuthFailed", err)
+	if tested == 0 {
+		t.Fatalf("expected at least one encrypted value_vlog segment in %v", vlogFiles)
 	}
 }
 

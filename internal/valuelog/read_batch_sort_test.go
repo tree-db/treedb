@@ -2,7 +2,9 @@ package valuelog
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,4 +129,148 @@ func TestReadUnsafeAppendBatchWithWindow_InterleavedGroupedFramesCoalesce(t *tes
 	if calls := cra.calls.Load(); calls > numFrames*2 {
 		t.Fatalf("expected coalesced ReadAt calls <= %d, got %d", numFrames*2, calls)
 	}
+}
+
+type rangeErrReaderAt struct {
+	r       io.ReaderAt
+	splitAt int64
+	lowErr  error
+	highErr error
+}
+
+func (e *rangeErrReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < e.splitAt && e.lowErr != nil {
+		return 0, e.lowErr
+	}
+	if off >= e.splitAt && e.highErr != nil {
+		return 0, e.highErr
+	}
+	return e.r.ReadAt(p, off)
+}
+
+func TestReadUnsafeAppendBatchWithWindow_ReorderedPreservesCallerOrderError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l255-000001.log")
+	fileID, err := EncodeFileID(255, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(BlockCodecZSTD, true)
+
+	makeRecs := func(frameIdx int, baseRID uint64) []Record {
+		recs := make([]Record, 4)
+		for i := range recs {
+			recs[i] = Record{
+				RID:   baseRID + uint64(i),
+				Value: bytes.Repeat([]byte(fmt.Sprintf("f%d-s%d-", frameIdx, i)), 128),
+			}
+		}
+		return recs
+	}
+	ptrs0, err := w.AppendFrame(0, nil, makeRecs(0, 1))
+	if err != nil {
+		t.Fatalf("AppendFrame 0: %v", err)
+	}
+	ptrs1, err := w.AppendFrame(0, nil, makeRecs(1, 100))
+	if err != nil {
+		t.Fatalf("AppendFrame 1: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	t.Run("earlier_corrupt_before_missing_file", func(t *testing.T) {
+		corruptPath := filepath.Join(dir, "value-l255-000002.log")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		// Corrupt a payload byte inside frame 1 (higher offset) while leaving frame 0 intact.
+		corruptOff := int(ptrs1[0].Offset) + 16
+		if corruptOff >= len(raw) {
+			t.Fatalf("corruptOff=%d >= len(raw)=%d", corruptOff, len(raw))
+		}
+		raw[corruptOff] ^= 0xff
+		if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		osFile, err := os.Open(corruptPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = osFile.Close() }()
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+
+		f := &File{
+			ID:   fileID,
+			Path: corruptPath,
+			remote: &remoteSegmentSource{
+				reader: osFile,
+				size:   info.Size(),
+				path:   corruptPath,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		set := &Set{Files: map[uint32]*File{fileID: f}}
+
+		missingPtr := ptrs0[0]
+		missingPtr.FileID = fileID + 999
+		// Non-monotonic order (frame 1 then frame 0 then missing file) triggers the
+		// reordered path; caller-order error MUST be ErrCorrupt from ptrs[0], not
+		// missing-file from ptrs[2].
+		batchPtrs := []page.ValuePtr{ptrs1[0], ptrs0[0], missingPtr}
+		var win ReadAheadWindow
+		_, err = set.ReadUnsafeAppendBatchWithWindow(batchPtrs, nil, &win)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("got err=%v, want ErrCorrupt (caller index 0)", err)
+		}
+	})
+
+	t.Run("reversed_physical_order_two_read_errors", func(t *testing.T) {
+		osFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = osFile.Close() }()
+		info, err := osFile.Stat()
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+
+		errLow := errors.New("injected low-offset read failure")
+		errHigh := errors.New("injected high-offset read failure")
+		splitAt := int64(ptrs1[0].Offset - valueLogRecordCRCPrefixBytes)
+		f := &File{
+			ID:   fileID,
+			Path: path,
+			remote: &remoteSegmentSource{
+				reader: &rangeErrReaderAt{
+					r:       osFile,
+					splitAt: splitAt,
+					lowErr:  errLow,
+					highErr: errHigh,
+				},
+				size: info.Size(),
+				path: path,
+			},
+		}
+		f.fileSize.Store(info.Size())
+		set := &Set{Files: map[uint32]*File{fileID: f}}
+
+		// Caller asks for high offset (frame 1) first, then low offset (frame 0).
+		// Reordered path reads frame 0 first and hits errLow, then must fall back
+		// to caller order and return errHigh from ptrs[0].
+		batchPtrs := []page.ValuePtr{ptrs1[0], ptrs0[0], ptrs0[1]}
+		_, err = set.ReadUnsafeAppendBatchWithWindow(batchPtrs, nil, nil)
+		if !errors.Is(err, errHigh) {
+			t.Fatalf("got err=%v, want errHigh (caller index 0)", err)
+		}
+	})
 }

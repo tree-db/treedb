@@ -2654,8 +2654,10 @@ func vacuumCopyCollectionRootWithOptionsAndObserver(oldPager *pager.Pager, rootI
 // treeUsesAllOuterLeafRefs reports whether rootID is an outer-leaf B+Tree whose
 // every leaf child is a ChildRefLeafLog (at least one leaf ref and zero
 // pager-backed leaves or primary directories). Unlike
-// vacuumCollectLeafRefChildrenIfComplete, it allocates no slice or key copies
-// and stops on the first pager-backed leaf or primary directory.
+// vacuumCollectLeafRefChildrenIfComplete, it allocates no slice or key copies,
+// validates leaf-log internal pages linearly, and walks pager children lazily
+// in forward slot order so it stops immediately on the first pager-backed leaf
+// or primary directory.
 func treeUsesAllOuterLeafRefs(p *pager.Pager, rootID uint64) (bool, error) {
 	if p == nil {
 		return false, errors.New("vacuum: missing pager")
@@ -2663,48 +2665,62 @@ func treeUsesAllOuterLeafRefs(p *pager.Pager, rootID uint64) (bool, error) {
 	if rootID == 0 {
 		return false, errors.New("vacuum: missing root id")
 	}
-	var stackBuf [512]uint64
-	stack := append(stackBuf[:0], rootID)
-	hasLeafRef := false
-	for len(stack) > 0 {
-		id := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		data, err := p.Get(id)
-		if err != nil {
-			return false, err
-		}
-		n := node.NewNodeView(data)
-		switch n.Type() {
-		case page.PageTypeInternal:
-			count := n.Count()
-			if count == 0 {
-				continue
-			}
-			if n.InternalLeafLogRefsEnabled() {
-				// Validate all leaf-ref entries in a single linear,
-				// allocation-free pass without reconstructing separator keys.
-				if err := n.ValidateInternalLeafLogRefs(); err != nil {
-					return false, err
-				}
-				hasLeafRef = true
-				continue
-			}
-			stack, err = n.AppendInternalChildIDs(stack)
-			if err != nil {
-				return false, err
-			}
-		case page.PageTypePrimaryDirectory:
-			if _, err := node.DecodePrimaryDirectory(data); err != nil {
-				return false, err
-			}
-			return false, nil
-		case page.PageTypeLeaf:
-			return false, nil
-		default:
-			return false, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
-		}
+	allOuter, hasLeafRef, err := treeUsesAllOuterLeafRefsWalk(p, rootID)
+	if err != nil || !allOuter {
+		return false, err
 	}
 	return hasLeafRef, nil
+}
+
+func treeUsesAllOuterLeafRefsWalk(p *pager.Pager, id uint64) (allOuter bool, hasLeafRef bool, err error) {
+	data, err := p.Get(id)
+	if err != nil {
+		return false, false, err
+	}
+	n := node.NewNodeView(data)
+	switch n.Type() {
+	case page.PageTypeInternal:
+		if n.Count() == 0 {
+			return true, false, nil
+		}
+		if n.InternalLeafLogRefsEnabled() {
+			// Validate all leaf-ref entries in a single linear,
+			// allocation-free pass without reconstructing separator keys.
+			if err := n.ValidateInternalLeafLogRefs(); err != nil {
+				return false, false, err
+			}
+			return true, true, nil
+		}
+		it, err := n.NewInternalChildIter()
+		if err != nil {
+			return false, false, err
+		}
+		for {
+			childID, ok, err := it.Next()
+			if err != nil {
+				return false, false, err
+			}
+			if !ok {
+				return true, hasLeafRef, nil
+			}
+			childAllOuter, childHasLeafRef, err := treeUsesAllOuterLeafRefsWalk(p, childID)
+			if err != nil || !childAllOuter {
+				return false, false, err
+			}
+			if childHasLeafRef {
+				hasLeafRef = true
+			}
+		}
+	case page.PageTypePrimaryDirectory:
+		if _, err := node.DecodePrimaryDirectory(data); err != nil {
+			return false, false, err
+		}
+		return false, false, nil
+	case page.PageTypeLeaf:
+		return false, false, nil
+	default:
+		return false, false, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
+	}
 }
 
 func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]vacuumLeafChild, bool, error) {

@@ -2092,9 +2092,22 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 			prev = cur
 		}
 		if !monotonic && (hasGrouped || win != nil) {
-			return s.readUnsafeAppendBatchReorderedWithWindow(ptrs, dst, win)
+			if out, err := s.readUnsafeAppendBatchReorderedWithWindow(ptrs, dst, win); err == nil {
+				return out, nil
+			}
+			// Reordered fast path failed (missing file or read/checksum error):
+			// fall back to caller-order reads so the returned error matches the
+			// first failing pointer in caller order.
+			for i := range dst {
+				dst[i] = dst[i][:0]
+			}
+			return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
 		}
 	}
+	return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
+}
+
+func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
 	var (
 		fileID    uint32
 		f         *File

@@ -169,10 +169,13 @@ func (c *Collection) FetchProjectedColumnRows(
 		readIntegrity = ColumnAssetReadIntegrityCachedVerify
 	}
 
+	evolutionCfg := columnPhysicalScanEvolutionConfig(view)
 	adapterOpts := typedColumnAdapterOptions{
-		Fields:          fields,
-		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
-		DictionaryModes: dictModes,
+		Fields:                fields,
+		SchemaVersion:         uint32(view.FullConfig.SchemaHash),
+		DictionaryModes:       dictModes,
+		AllowSchemaEvolution:  evolutionCfg != nil,
+		SchemaEvolutionConfig: evolutionCfg,
 	}
 	schemaCtx, err := newTypedColumnAdapterProjectedSchemaContext(adapterOpts)
 	if err != nil {
@@ -291,6 +294,14 @@ func (c *Collection) FetchProjectedColumnRows(
 		if err != nil {
 			setErr(fmt.Errorf("collections: targeted row fetch parse generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
 			return false
+		}
+		if parsed.part.isPreEvolution() {
+			for _, name := range resolvedNames {
+				if !parsed.part.hasPhysicalColumn(name) {
+					setErr(fmt.Errorf("%w: pre-evolution typed_column_part missing column %q", ErrColumnQueryPlanUnsupported, name))
+					return false
+				}
+			}
 		}
 		if len(dictModes) > 0 {
 			if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, blockCache, partKey, cacheable); err != nil {

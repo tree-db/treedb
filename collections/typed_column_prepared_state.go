@@ -34,6 +34,7 @@ type typedColumnPreparedRangeReader func(offset int, length int, section bool) (
 
 type typedColumnPreparePartStateOptions struct {
 	CoalescePreparedMetadataReads bool
+	EvolutionConfig               *ColumnStoreConfig
 }
 
 type typedColumnPreparedRangeReadCache struct {
@@ -692,7 +693,7 @@ func typedColumnPreparePartStateFromRangesWithOptions(ref ColumnAssetRef, physic
 		return nil, typedColumnPreparedStateDiagnostics{ReadImageNanos: readImageNanos}, err
 	}
 	phaseStart = time.Now()
-	part, diag, err := typedColumnPreparePartStateFromParsed(ref, physical, typedRows, physicalRows, fields, schemaHash, image, desc, columns, manifestBytes, descriptorRaw, contractRaw, columnRequests, blockSelection)
+	part, diag, err := typedColumnPreparePartStateFromParsedWithOptions(ref, physical, typedRows, physicalRows, fields, schemaHash, image, desc, columns, manifestBytes, descriptorRaw, contractRaw, columnRequests, blockSelection, opts)
 	diag.ReadImageNanos += readImageNanos
 	diag.StateBuildNanos += time.Since(phaseStart).Nanoseconds()
 	if err != nil || part == nil || diag.Fallback {
@@ -741,7 +742,11 @@ func typedColumnPreparePartStateFromRangesWithOptions(ref ColumnAssetRef, physic
 	return part, diag, nil
 }
 
-func typedColumnPreparePartStateFromParsed(ref ColumnAssetRef, physical ColumnAssetRef, typedRows int, physicalRows int, _ []TypedStorageField, schemaHash uint64, image typedcolumn.ColumnPartImage, desc typedcolumn.ColumnPartDescriptor, columns map[string]typedcolumn.ColumnPartColumn, manifestBytes int, descriptorRaw []byte, contractRaw []byte, columnRequests []typedColumnPreparedColumnRequest, blockSelection func(typedcolumn.EncodedGranule, int) (typedcolumn.RowSelection, bool, error)) (*typedColumnPreparedPartState, typedColumnPreparedStateDiagnostics, error) {
+func typedColumnPreparePartStateFromParsed(ref ColumnAssetRef, physical ColumnAssetRef, typedRows int, physicalRows int, fields []TypedStorageField, schemaHash uint64, image typedcolumn.ColumnPartImage, desc typedcolumn.ColumnPartDescriptor, columns map[string]typedcolumn.ColumnPartColumn, manifestBytes int, descriptorRaw []byte, contractRaw []byte, columnRequests []typedColumnPreparedColumnRequest, blockSelection func(typedcolumn.EncodedGranule, int) (typedcolumn.RowSelection, bool, error)) (*typedColumnPreparedPartState, typedColumnPreparedStateDiagnostics, error) {
+	return typedColumnPreparePartStateFromParsedWithOptions(ref, physical, typedRows, physicalRows, fields, schemaHash, image, desc, columns, manifestBytes, descriptorRaw, contractRaw, columnRequests, blockSelection, typedColumnPreparePartStateOptions{})
+}
+
+func typedColumnPreparePartStateFromParsedWithOptions(ref ColumnAssetRef, physical ColumnAssetRef, typedRows int, physicalRows int, _ []TypedStorageField, schemaHash uint64, image typedcolumn.ColumnPartImage, desc typedcolumn.ColumnPartDescriptor, columns map[string]typedcolumn.ColumnPartColumn, manifestBytes int, descriptorRaw []byte, contractRaw []byte, columnRequests []typedColumnPreparedColumnRequest, blockSelection func(typedcolumn.EncodedGranule, int) (typedcolumn.RowSelection, bool, error), opts typedColumnPreparePartStateOptions) (*typedColumnPreparedPartState, typedColumnPreparedStateDiagnostics, error) {
 	var diag typedColumnPreparedStateDiagnostics
 	if image.PartID != ref.PartID || image.Rows != typedRows {
 		return nil, diag, fmt.Errorf("collections: typed_column_part prepared image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d", image.PartID, ref.PartID, image.Rows, typedRows)
@@ -755,7 +760,8 @@ func typedColumnPreparePartStateFromParsed(ref ColumnAssetRef, physical ColumnAs
 	// The typed-column descriptor stores the schema identity in its uint32
 	// SchemaVersion carrier; publication writes uint32(cfg.SchemaHash), so
 	// prepared readers must compare against the same persisted representation.
-	if desc.SchemaVersion != uint32(schemaHash) {
+	isPreEvolution := desc.SchemaVersion != uint32(schemaHash)
+	if isPreEvolution && !typedColumnSchemaVersionMatchesEvolution(desc.SchemaVersion, uint32(schemaHash), opts.EvolutionConfig) {
 		return nil, diag, fmt.Errorf("collections: typed_column_part schema_version=%d want %d", desc.SchemaVersion, uint32(schemaHash))
 	}
 	if err := typedColumnPreparedValidateColumnDataSections(image, desc, columns); err != nil {
@@ -827,6 +833,11 @@ func typedColumnPreparePartStateFromParsed(ref ColumnAssetRef, physical ColumnAs
 		}
 		column, ok := storedColumns[plan.Definition.Name]
 		if !ok {
+			if isPreEvolution {
+				diag.Fallback = true
+				diag.FallbackReason = fmt.Sprintf("pre-evolution typed_column_part missing column %q", plan.Definition.Name)
+				return part, diag, nil
+			}
 			return nil, diag, fmt.Errorf("collections: typed-column prepared state missing column %q", plan.Definition.Name)
 		}
 		section, ok := typedColumnAdapterColumnDataSection(image, plan.Definition.Name)

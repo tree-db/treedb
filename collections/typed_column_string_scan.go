@@ -252,7 +252,9 @@ func (c *Collection) runTypedColumnStringPredicateScanDirect(view columnPhysical
 			}
 		}
 		requests := typedColumnStringPreparedColumnRequests(adapterColumn, op)
-		preparedPart, partDiag, err := typedColumnPreparePartStateFromRanges(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, fields, cfg.SchemaHash, requests, readRange, nil)
+		preparedPart, partDiag, err := typedColumnPreparePartStateFromRangesWithOptions(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, fields, cfg.SchemaHash, requests, readRange, nil, typedColumnPreparePartStateOptions{
+			EvolutionConfig: columnPhysicalScanEvolutionConfig(view),
+		})
 		if err != nil {
 			return result, fmt.Errorf("collections: typed-column string predicate prepare generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 		}
@@ -308,7 +310,8 @@ func (c *Collection) runTypedColumnStringPredicateScanDirect(view columnPhysical
 			rawScratch = physicalRaw
 			result.Diagnostics.PhysicalBytesScanned += int64(len(physicalRaw))
 			result.Diagnostics.PhysicalRowIDLookups++
-			ids, err := typedColumnStringPredicatePhysicalRowIDs(physicalRaw, physical.Ref, view.CollectionName, view.Config, physical.Rows, result.Rows[matchedStart:])
+			partCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, physicalRaw)
+			ids, err := typedColumnStringPredicatePhysicalRowIDs(physicalRaw, physical.Ref, view.CollectionName, partCfg, physical.Rows, result.Rows[matchedStart:])
 			if err != nil {
 				return result, fmt.Errorf("collections: typed-column string predicate physical id decode generation=%d part_id=%d: %w", physical.Ref.Generation, physical.Ref.PartID, err)
 			}

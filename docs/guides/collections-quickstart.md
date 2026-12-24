@@ -476,3 +476,22 @@ Supported profiles: `auto`, `fastest_prefer_speed`, `read_latency`,
 `balanced_prefer_fast`, `balanced`, `read_heavy_full_section`,
 `best_compression_bounded_slow`, and `off`. Passing `CompressionBalanceOff`
 disables compression on the collection.
+
+## Online Additive Column Sidecar Evolution
+
+Row-primary collections configured with `ProjectedColumnSidecarsConfig`
+(`RetainedPayload: ColumnRetainedPayloadFull`) can append new projected typed
+columns online without dropping or rebuilding the database:
+
+```go
+added, err := col.ReconcileColumnSidecars([]collections.ColumnStoreColumn{
+	{Name: "op_name", Path: "op_name", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+	{Name: "cost_source", Path: "cost_source", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+})
+```
+
+Contract:
+
+- **Idempotent:** Existing columns matching `(Name, Path, ValueType, Nullable, Dictionary, Owner)` are skipped (`added == 0, err == nil`).
+- **Fail-closed:** Incompatible changes to an existing column name (or path collisions) return `ErrColumnSidecarSchemaConflict` without mutating persisted metadata. Collections without projected column sidecars return `ErrColumnSidecarsNotEnabled`.
+- **Exact mixed-generation reads:** Newly flushed and compacted `typed_column_part` assets populate all evolved columns natively. Pre-evolution parts are never falsely pruned by `ZonePredicates` on missing columns and materialize only missing evolved columns from surviving visible primary documents (preserving `EnforceRLS` `batch.Visible`). Once parts are compacted via `ColumnStoreCompact`, scans return to the zero-doc-fetch fast path.

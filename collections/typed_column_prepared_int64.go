@@ -116,7 +116,9 @@ func (s *TypedColumnInt64PredicateAggregateSession) prepareTargetedAggregateStat
 			}
 			return selection, !typedColumnInt64PredicateCoversGranule(typedColumnInt64PredicateAggregateScanRequest(s.req), g), nil
 		}
-		part, partDiag, err := typedColumnPreparePartStateFromRanges(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, s.fields, s.schemaHash, requests, readRange, blockSelection)
+		part, partDiag, err := typedColumnPreparePartStateFromRangesWithOptions(typedRef.Ref, physical.Ref, typedRef.Rows, physical.Rows, s.fields, s.schemaHash, requests, readRange, blockSelection, typedColumnPreparePartStateOptions{
+			EvolutionConfig: columnPhysicalScanEvolutionConfig(s.view),
+		})
 		if err != nil {
 			return fmt.Errorf("collections: typed-column int64 predicate aggregate prepare generation=%d part_id=%d: %w", typedRef.Ref.Generation, typedRef.Ref.PartID, err)
 		}

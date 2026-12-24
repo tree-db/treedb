@@ -6385,6 +6385,471 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 	return newMeta.copy(), nil
 }
 
+// ReconcileColumnSidecars performs online, idempotent, additive schema
+// evolution for a collection configured with projected column sidecars.
+//
+// Existing columns matching (Name, Path, ValueType, Nullable, Dictionary,
+// Owner) are skipped. If an existing column with the same Name differs in any
+// of those attributes (or a new column collides on Path), ReconcileColumnSidecars
+// returns ErrColumnSidecarSchemaConflict without mutating persisted metadata.
+// If projected column sidecars are not enabled on the collection, it returns
+// ErrColumnSidecarsNotEnabled.
+//
+// Newly flushed and compacted typed_column_part assets populate the evolved
+// columns natively; pre-evolution parts remain readable without backfill via
+// per-part missing-column primary-document fallback in ScanProjectedColumnsParallel.
+func (c *Collection) ReconcileColumnSidecars(cols []ColumnStoreColumn) (int, error) {
+	return c.reconcileColumnSidecarsWithReplay(cols, nil)
+}
+
+func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn, replay *backenddb.CommandWALIntent) (int, error) {
+	if c == nil {
+		return 0, errCollectionNil
+	}
+	if c.nativeJSON != nil {
+		return 0, backenddb.ErrNativeSemanticUnsupported
+	}
+	if c.db == nil {
+		return 0, errCollectionDBNil
+	}
+
+	unlockSchema := c.lockCollectionSchemaWrite()
+	defer unlockSchema()
+
+	unlockAdmission := c.lockVectorIndexSynchronousPublicationAdmission()
+	defer unlockAdmission()
+
+	unlockMutation := c.lockMutation()
+	defer unlockMutation.Unlock()
+
+	if replay == nil {
+		if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
+			return 0, err
+		}
+	}
+
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return 0, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return 0, err
+	}
+	if catalog == nil {
+		return 0, errCollectionNotFound
+	}
+	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
+		return 0, err
+	}
+
+	baseMeta := catalog.meta
+	if !collectionHasColumnSidecars(baseMeta) {
+		return 0, ErrColumnSidecarsNotEnabled
+	}
+
+	var existingCols []ColumnStoreColumn
+	if baseMeta.Options.ColumnStore != nil {
+		existingCols = baseMeta.Options.ColumnStore.Columns
+	} else if baseMeta.Options.ColumnSidecars != nil {
+		existingCols = baseMeta.Options.ColumnSidecars.Columns
+	}
+
+	mergedCols, added, err := reconcileColumnSidecarsColumns(existingCols, cols)
+	if err != nil {
+		return 0, err
+	}
+	if added == 0 {
+		if replay != nil {
+			if err := c.withCommandWALPublishCoordinatorForIntent(replay, func() error {
+				return c.db.PublishStagedCommandWALNoop(replay, false)
+			}); err != nil {
+				return 0, err
+			}
+		}
+		c.setMeta(baseMeta)
+		return 0, nil
+	}
+
+	nextMeta := *baseMeta.copy()
+	if nextMeta.Options.ColumnStore != nil {
+		nextMeta.Options.ColumnStore.Columns = mergedCols
+	}
+	if nextMeta.Options.ColumnSidecars != nil {
+		nextMeta.Options.ColumnSidecars.Columns = mergedCols
+	}
+	newMeta, err := normalizeCollectionMeta(nextMeta)
+	if err != nil {
+		return 0, err
+	}
+
+	if replay == nil && newMeta.Options.ColumnStore != nil && len(newMeta.Options.ColumnStore.Columns) > len(existingCols) {
+		if err := validateReconcileColumnSidecarsExistingDocs(snap, catalog, newMeta, newMeta.Options.ColumnStore.Columns[len(existingCols):]); err != nil {
+			return 0, err
+		}
+	}
+
+	preflight := func() error {
+		return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), snapshotSystemRoot(snap), snapshotCommitSeq(snap))
+	}
+
+	var intent *backenddb.CommandWALIntent
+	if c.db.CommandWALEnabled() || replay != nil {
+		intent = replay
+		if intent == nil {
+			intent, err = c.newCatalogColumnSidecarsCommandWALIntent(baseMeta.Name, cols)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	baseCfg := baseMeta.Options.ColumnStore
+	newCfg := newMeta.Options.ColumnStore
+	if baseCfg != nil && baseCfg.ActiveManifest != nil && newCfg != nil && newCfg.ActiveManifest != nil {
+		if baseCfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+			return 0, errors.New("collections: ReconcileColumnSidecars does not support incremental source directory V2 manifests")
+		}
+		manifestRootName := collectionColumnManifestRootName(baseMeta.Name)
+		if baseCfg.ManifestRoot != nil && baseCfg.ManifestRoot.Name != "" {
+			manifestRootName = baseCfg.ManifestRoot.Name
+		}
+		manifestBaseRoot := catalog.rootID(manifestRootName)
+		if manifestBaseRoot == 0 {
+			return 0, fmt.Errorf("collections: active column manifest root %q missing", manifestRootName)
+		}
+		if err := validateColumnManifestIdentityAtRoot(snap, manifestBaseRoot, *baseCfg.ActiveManifest); err != nil {
+			return 0, err
+		}
+		records, err := loadColumnManifestRecordsFromRoot(snap, manifestBaseRoot)
+		if err != nil {
+			return 0, err
+		}
+		manifestSnap, err := decodeColumnManifestSnapshotForScan(records)
+		if err != nil {
+			return 0, err
+		}
+		if err := validateColumnManifestSnapshot(manifestSnap, records, *baseCfg, *baseCfg.ActiveManifest, baseMeta.Name, "column sidecars reconcile"); err != nil {
+			return 0, err
+		}
+		activeRecords, err := activeColumnManifestRecordsForScan(records, manifestSnap.Generation)
+		if err != nil {
+			return 0, err
+		}
+
+		hasActivePhysicalParts := false
+		hasActiveTypedParts := false
+		hasActiveVectorGraphRecords := false
+		hasActiveAggregateMetadataRecords := false
+		hasActiveCompatSecondaryRecords := false
+		hasOtherSecondaryRecords := false
+		for _, rec := range activeRecords {
+			switch {
+			case bytes.Equal(rec.key, columnManifestHeaderRecordKeyBytes),
+				bytes.HasPrefix(rec.key, columnManifestSegmentOwnershipRecordPrefixBytes):
+				continue
+			case bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes):
+				part, decErr := decodeColumnManifestPartRecord(rec.value)
+				if decErr != nil {
+					return 0, decErr
+				}
+				if part.PartRole == ColumnManifestPartRoleTombstone {
+					continue
+				}
+				if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart {
+					hasActiveTypedParts = true
+				} else {
+					hasActivePhysicalParts = true
+				}
+			case bytes.HasPrefix(rec.key, columnManifestVectorGraphRecordPrefixBytes):
+				hasActiveVectorGraphRecords = true
+			case bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes),
+				bytes.HasPrefix(rec.key, columnManifestAggregateRollupRecordPrefixBytes):
+				hasActiveAggregateMetadataRecords = true
+			case bytes.HasPrefix(rec.key, columnManifestDictionaryCodesRecordPrefixBytes),
+				bytes.HasPrefix(rec.key, columnManifestInt64ValuesRecordPrefixBytes):
+				hasActiveCompatSecondaryRecords = true
+			default:
+				hasOtherSecondaryRecords = true
+			}
+		}
+		hasPopulatedAssets := hasActivePhysicalParts || hasActiveTypedParts ||
+			hasActiveVectorGraphRecords || hasActiveAggregateMetadataRecords ||
+			hasActiveCompatSecondaryRecords || hasOtherSecondaryRecords
+		if hasPopulatedAssets {
+			if len(baseMeta.VectorIndexes) > 0 || hasActiveVectorGraphRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with active vector indexes", ErrColumnSidecarSchemaConflict)
+			}
+			if len(baseCfg.AggregateMetadata) > 0 || baseCfg.AutoAggregateMetadata || hasActiveAggregateMetadataRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with active aggregate metadata", ErrColumnSidecarSchemaConflict)
+			}
+			if hasActiveCompatSecondaryRecords || hasOtherSecondaryRecords {
+				return 0, fmt.Errorf("%w: cannot evolve column sidecars online on populated collection with schema-bound secondary column assets", ErrColumnSidecarSchemaConflict)
+			}
+			if !columnStoreHasTypedColumnPartOwners(*baseCfg) {
+				return 0, fmt.Errorf("%w: online ReconcileColumnSidecars on populated collections requires existing typed_column_part sidecars", ErrColumnSidecarSchemaConflict)
+			}
+		}
+		if hasActiveTypedParts {
+			newCfg.SchemaEvolved = true
+		}
+
+		updatedHeader := encodeColumnManifestHeaderRecordForSchemaHash(manifestSnap, newCfg.SchemaHash)
+		updatedActive := make([]columnManifestRecord, len(activeRecords))
+		replacedHeader := false
+		for i, rec := range activeRecords {
+			if bytes.Equal(rec.key, columnManifestHeaderRecordKeyBytes) {
+				updatedActive[i] = columnManifestRecord{key: rec.key, value: updatedHeader}
+				replacedHeader = true
+			} else {
+				updatedActive[i] = rec
+			}
+		}
+		if !replacedHeader {
+			return 0, errors.New("collections: column manifest missing binary header record")
+		}
+
+		newChecksum := checksumColumnManifestRecords(ColumnPublishManifestEncodeInput{
+			Collection:        manifestSnap.Collection,
+			ColumnStore:       *newCfg,
+			Operation:         manifestSnap.Operation,
+			AppliedCommandLSN: manifestSnap.AppliedCommandLSN,
+		}, manifestSnap.Generation, updatedActive)
+		newMeta.Options.ColumnStore.ActiveManifest.Checksum = newChecksum
+		if newMeta.Options.ColumnStore.RecoveryAuthoritativeManifest != nil {
+			newMeta.Options.ColumnStore.RecoveryAuthoritativeManifest.Checksum = newChecksum
+		}
+
+		identityRecord := encodeColumnManifestIdentityRecordArray(*newMeta.Options.ColumnStore.ActiveManifest)
+		manifestEntries := []systemTargetEntry{
+			{key: newColumnManifestIdentityRecordKey(), value: identityRecord[:]},
+			{key: append([]byte(nil), columnManifestHeaderRecordKeyBytes...), value: updatedHeader},
+		}
+		manifestIter := &systemTargetIterator{entries: manifestEntries}
+		defer func() { _ = manifestIter.Close() }()
+
+		manifestPolicy, err := collectionRootStoragePolicyForDB(c.db, newMeta, manifestRootName)
+		if err != nil {
+			return 0, err
+		}
+		rootNames := []string{manifestRootName}
+		baseRootIDs := map[string]uint64{manifestRootName: manifestBaseRoot}
+		ordered := []backenddb.OrderedRootDeltaPublishInput{{
+			BaseRoot:      manifestBaseRoot,
+			Iter:          manifestIter,
+			StoragePolicy: manifestPolicy,
+		}}
+
+		var (
+			newSystemRoot uint64
+			rootIDs       []uint64
+		)
+		if intent != nil {
+			err = c.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+				var publishErr error
+				newSystemRoot, rootIDs, publishErr = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+					ordered,
+					preflight,
+					intent,
+					func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+						return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, rootNames, baseRootIDs, rootIDs)
+					},
+				)
+				return publishErr
+			})
+		} else {
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
+				ordered,
+				preflight,
+				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, rootNames, baseRootIDs, rootIDs)
+				},
+			)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(rootIDs) != len(rootNames) {
+			return 0, unexpectedOrderedRootCountError(newMeta.Name, len(rootNames), len(rootIDs))
+		}
+		c.setMeta(newMeta)
+		nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, rootNames, rootIDs)
+		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+		c.invalidateTypedGraphPublication()
+		return added, nil
+	}
+
+	encodedMeta, err := encodeCollectionMeta(newMeta)
+	if err != nil {
+		return 0, err
+	}
+	var newSystemRoot uint64
+	if intent != nil {
+		err = c.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			var publishErr error
+			newSystemRoot, _, publishErr = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+				nil,
+				preflight,
+				intent,
+				func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildSchemaOnlySystemDeltaIterator(baseMeta, encodedMeta, nil)
+				},
+			)
+			return publishErr
+		})
+	} else {
+		newSystemRoot, _, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
+			nil,
+			preflight,
+			func([]uint64) (iterator.UnsafeIterator, error) {
+				return c.buildSchemaOnlySystemDeltaIterator(baseMeta, encodedMeta, nil)
+			},
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	c.setMeta(newMeta)
+	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, nil, nil)
+	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+	c.invalidateTypedGraphPublication()
+	return added, nil
+}
+
+func validateReconcileColumnSidecarsExistingDocs(snap *backenddb.Snapshot, catalog *collectionCatalog, newMeta CollectionMeta, addedCols []ColumnStoreColumn) error {
+	if snap == nil || catalog == nil || len(addedCols) == 0 || newMeta.Options.ColumnStore == nil {
+		return nil
+	}
+	primaryRootName := catalog.primaryRootName
+	if primaryRootName == "" {
+		primaryRootName = collectionPrimaryRootName(newMeta.Name)
+	}
+	primaryRootID := catalog.rootID(primaryRootName)
+	if primaryRootID == 0 {
+		return nil
+	}
+	addedMeta := *newMeta.copy()
+	addedCfg := addedMeta.Options.ColumnStore.copy()
+	addedCfg.Columns = slices.Clone(addedCols)
+	addedMeta.Options.ColumnStore = &addedCfg
+
+	var resolver templateV1Resolver
+	if normalizedDocumentFormat(addedMeta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		resolver = &templateV1SnapshotResolver{
+			snap:   snap,
+			rootID: catalog.rootID(collectionTemplateRootName(newMeta.Name)),
+			byID:   make(map[uint64]*templateV1Template),
+			byHash: make(map[[32]byte]*templateV1Template),
+		}
+	}
+
+	it, err := snap.IteratorAtRoot(primaryRootID, nil, nil)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+
+	const batchSize = 256
+	batch := make([]columnWriteDocument, 0, batchSize)
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if _, err := extractColumnDeclaredRowsFromDocumentsForFormat(addedMeta, batch, resolver); err != nil {
+			return fmt.Errorf("collections: reconcile column sidecars existing document validation failed: %w", err)
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for it.Valid() {
+		if it.IsDeleted() {
+			it.Next()
+			continue
+		}
+		batch = append(batch, columnWriteDocument{
+			ID:       bytes.Clone(it.UnsafeKey()),
+			Document: it.ValueCopy(nil),
+		})
+		if len(batch) >= batchSize {
+			if err := flushBatch(); err != nil {
+				return err
+			}
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return flushBatch()
+}
+
+func (c *Collection) newCatalogColumnSidecarsCommandWALIntent(collection string, cols []ColumnStoreColumn) (*backenddb.CommandWALIntent, error) {
+	colsJSON, err := json.Marshal(cols)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := commitlog.EncodeCatalogCollectionColumnSidecarsPayload(commitlog.CatalogCollectionColumnSidecarsPayload{
+		Collection:  collection,
+		ColumnsJSON: colsJSON,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.db.NewCommandWALIntent(
+		commitlog.CommandKindCatalogCollectionColumnSidecars,
+		commitlog.CommandScopeCatalog,
+		commitlog.PayloadFormatCatalogCollectionColumnSidecarsV1,
+		payload,
+	)
+}
+
+func replayCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
+	p, err := commitlog.DecodeCatalogCollectionColumnSidecarsPayload(env.Payload)
+	if err != nil {
+		return err
+	}
+	var cols []ColumnStoreColumn
+	if err := json.Unmarshal(p.ColumnsJSON, &cols); err != nil {
+		return commitlog.ErrCorrupt
+	}
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+	col, err := manager.OpenCollection(p.Collection)
+	if err != nil {
+		return err
+	}
+	intent, err := db.NewCommandWALReplayIntent(env)
+	if err != nil {
+		return err
+	}
+	_, err = col.reconcileColumnSidecarsWithReplay(cols, intent)
+	return err
+}
+
+func encodeColumnManifestHeaderRecordForSchemaHash(snapshot columnManifestSnapshot, schemaHash uint64) []byte {
+	var b bytes.Buffer
+	writeManifestUint32(&b, columnManifestHeaderMagic)
+	writeManifestUint16(&b, columnManifestRecordVersion)
+	writeManifestString(&b, snapshot.Collection)
+	writeManifestString(&b, string(snapshot.Operation))
+	writeManifestUint64(&b, snapshot.Generation)
+	writeManifestUint64(&b, snapshot.AppliedCommandLSN)
+	writeManifestUint64(&b, schemaHash)
+	writeManifestUint64(&b, uint64(snapshot.RowCount))
+	writeManifestUint64(&b, uint64(snapshot.CommandBytes))
+	writeManifestUint64(&b, uint64(snapshot.RowRemainderBytes))
+	writeManifestUint64(&b, uint64(snapshot.ColumnPayloadBytes))
+	writeManifestUint64(&b, snapshot.ExpectedParts)
+	return b.Bytes()
+}
+
 func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	if err := ValidateIndexName(name); err != nil {
 		return nil, err

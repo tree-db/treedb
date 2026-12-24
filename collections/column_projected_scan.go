@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
+	"github.com/zeebo/xxh3"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -279,6 +282,8 @@ type ColumnarBatchScanStats struct {
 	PreFilterGranulesPruned   int64 // subset of GranulesPruned skipped by PreFilter
 	AlwaysTrueParts           int64 // surviving parts where >= 1 ZonePredicate was proven always-true
 	SkippedFilterOnlyColParts int64 // (part, filter-only column) decodes skipped via always-true zone stats
+	DocFallbackParts          int64 // pre-evolution parts that materialized >= 1 missing evolved column from primary documents
+	DocFallbackRows           int64 // primary document lookups performed for pre-evolution missing-column fallback
 }
 
 // HasPreparedQueryReadyColumnGeneration reports whether the collection already
@@ -839,6 +844,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		preFilterGranulesPruned   atomic.Int64
 		alwaysTrueParts           atomic.Int64
 		skippedFilterOnlyColParts atomic.Int64
+		docFallbackParts          atomic.Int64
+		docFallbackRows           atomic.Int64
 		firstErr                  error
 		errOnce                   sync.Once
 		cancelFlag                atomic.Bool
@@ -1027,15 +1034,24 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			payloadDictModes[name] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 		}
 	}
+	allowSchemaEvolution := view.FullConfig.Enabled && view.FullConfig.RetainedPayload == ColumnRetainedPayloadFull && len(view.FullConfig.Columns) > 1
+	var evolutionCfg *ColumnStoreConfig
+	if allowSchemaEvolution {
+		evolutionCfg = &view.FullConfig
+	}
 	adapterOpts := typedColumnAdapterOptions{
-		Fields:          fields,
-		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
-		DictionaryModes: dictModes,
+		Fields:                fields,
+		SchemaVersion:         uint32(view.FullConfig.SchemaHash),
+		DictionaryModes:       dictModes,
+		AllowSchemaEvolution:  allowSchemaEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
 	}
 	payloadAdapterOpts := typedColumnAdapterOptions{
-		Fields:          fields,
-		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
-		DictionaryModes: payloadDictModes,
+		Fields:                fields,
+		SchemaVersion:         uint32(view.FullConfig.SchemaHash),
+		DictionaryModes:       payloadDictModes,
+		AllowSchemaEvolution:  allowSchemaEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
 	}
 	schemaCtx, err := newTypedColumnAdapterProjectedSchemaContext(adapterOpts)
 	if err != nil {
@@ -1116,6 +1132,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			return nil, err
 		}
 		rc.returnViews = true
+		if columnProjectedScanForceReadAtFallback.Load() {
+			rc.forceReadAtFallback = true
+		}
 		scanCap := len(resolvedNames)
 		if hasAnyPreFilter {
 			scanCap = len(payloadNames)
@@ -1235,6 +1254,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			return false
 		}
 		part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
+		partIsPreEvolution := part.isPreEvolution()
 
 		// Evaluate header/ColumnStats non-string zone predicates and dynamic
 		// non-string Top-K bounds BEFORE decoding any dictionary section payload.
@@ -1288,6 +1308,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					continue
 				}
 				colName := stringZoneColNames[si]
+				if partIsPreEvolution && !part.hasPhysicalColumn(colName) {
+					allStrTrue = false
+					continue
+				}
 				nullable := stringZoneNullable[si]
 				var (
 					hit      bool
@@ -1378,21 +1402,33 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						break
 					}
 				}
-				if skipAnyDict {
-					if ws.partDictModes == nil {
-						ws.partDictModes = make(map[string]typedColumnAdapterDictionaryMode, len(dictModes))
-					} else {
-						clear(ws.partDictModes)
+			}
+			if partIsPreEvolution {
+				for colName := range dictModes {
+					if !part.hasPhysicalColumn(colName) {
+						skipAnyDict = true
+						break
 					}
-					for colName, mode := range dictModes {
-						if !dictColRequiredByNonFilterOnly[colName] &&
-							zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zonePredsByCol[colName]) {
-							continue
-						}
-						ws.partDictModes[colName] = mode
-					}
-					decodeOpts.DictionaryModes = ws.partDictModes
 				}
+			}
+			if skipAnyDict {
+				if ws.partDictModes == nil {
+					ws.partDictModes = make(map[string]typedColumnAdapterDictionaryMode, len(dictModes))
+				} else {
+					clear(ws.partDictModes)
+				}
+				for colName, mode := range dictModes {
+					if partIsPreEvolution && !part.hasPhysicalColumn(colName) {
+						continue
+					}
+					if hasSkippableDictCol && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) &&
+						!dictColRequiredByNonFilterOnly[colName] &&
+						zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zonePredsByCol[colName]) {
+						continue
+					}
+					ws.partDictModes[colName] = mode
+				}
+				decodeOpts.DictionaryModes = ws.partDictModes
 			}
 			if len(decodeOpts.DictionaryModes) > 0 {
 				if usedLazy && pview.sectionScoped && lc != nil {
@@ -1639,7 +1675,29 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
-		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 {
+		var (
+			partMissingAnyPre      bool
+			partMissingAnyPayload  bool
+			partMissingAnyResolved bool
+			docIDsLoaded           bool
+			partDocFallbackCounted bool
+		)
+		if partIsPreEvolution {
+			if hasAnyPreFilter {
+				partMissingAnyPre = projectedPartHasMissingColumns(part, preNames, skipPre)
+				partMissingAnyPayload = projectedPartHasMissingColumns(part, payloadNames, skipPayload)
+			} else {
+				partMissingAnyResolved = projectedPartHasMissingColumns(part, resolvedNames, skipResolved)
+			}
+		}
+		partMissingAny := partMissingAnyPre || partMissingAnyPayload || partMissingAnyResolved
+		if partMissingAny {
+			// Keep batch rows 1:1 with physical part rows for missing-column
+			// primary-document fallback so row indices stay exact.
+			keepBlock = nil
+		}
+
+		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 && !partMissingAny {
 			preFilterGranuleFn := opts.PreFilterGranule
 			if usedLazy && pview.sectionScoped && lc != nil {
 				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
@@ -1748,7 +1806,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var preKeepGranules []bool
 			var preGranuleRowOffsets []int
 			var preGranulePhysicalFirstRows []int
-			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 {
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny {
 				if firstCol, ok := part.columnByName(unionNames[0]); ok {
 					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
 						numBlocks = len(pc.Blocks)
@@ -1814,19 +1872,52 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			ws.preBatch.ZonePredicates = ws.batch.ZonePredicates
 
 			if len(preNames) > 0 {
+				effectiveSkipPre := skipPre
+				if partMissingAnyPre {
+					effectiveSkipPre = markMissingProjectedColumnsInSkipMask(part, preNames, skipPre, &ws.physSkipPre)
+				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
+					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, effectiveSkipPre); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
 				}
-				preDecodedGranules, prePrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, preNames, preFields, skipPre, ws.preScanDst, &ws.preScanColNames, keepBlock, &ws.preBatch, blockCache, partKey, cacheable, &ws.preBatchScratch)
+				preDecodedGranules, prePrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, preNames, preFields, effectiveSkipPre, ws.preScanDst, &ws.preScanColNames, keepBlock, &ws.preBatch, blockCache, partKey, cacheable, &ws.preBatchScratch)
 				if err != nil {
 					setErr(err)
 					return false
 				}
 				if prePrunedUsed {
 					ws.preBatch.Granules = preDecodedGranules
+				}
+				if partMissingAnyPre {
+					fetched, err := c.materializeMissingProjectedColumnsForPart(
+						view,
+						task,
+						&parsed,
+						part,
+						hasSortKey,
+						usedLazy,
+						pview,
+						rowCount,
+						ws,
+						preNames,
+						preFields,
+						skipPre,
+						ws.preBatch.Visible,
+						opts,
+						&docIDsLoaded,
+						&ws.preBatch,
+					)
+					if err != nil {
+						setErr(err)
+						return false
+					}
+					if !partDocFallbackCounted {
+						docFallbackParts.Add(1)
+						partDocFallbackCounted = true
+					}
+					docFallbackRows.Add(fetched)
 				}
 			} else if keepBlock != nil && canSubPrune {
 				ws.preBatch.Rows = preSurvivingRows
@@ -1941,29 +2032,74 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 			// Part survived PreFilter: decode remaining payload dictionaries and columns.
 			if len(payloadDictModes) > 0 {
-				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadDictModes); err != nil {
-						setErr(fmt.Errorf("collections: columnar scan payload dictionaries verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+				partPayloadOpts := payloadAdapterOpts
+				if partIsPreEvolution {
+					filtered := make(map[string]typedColumnAdapterDictionaryMode, len(payloadDictModes))
+					for colName, mode := range payloadDictModes {
+						if part.hasPhysicalColumn(colName) {
+							filtered[colName] = mode
+						}
+					}
+					partPayloadOpts.DictionaryModes = filtered
+				}
+				if len(partPayloadOpts.DictionaryModes) > 0 {
+					if usedLazy && pview.sectionScoped && lc != nil {
+						if err := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, partPayloadOpts.DictionaryModes); err != nil {
+							setErr(fmt.Errorf("collections: columnar scan payload dictionaries verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+							return false
+						}
+					}
+					if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, partPayloadOpts, blockCache, partKey, cacheable); err != nil {
+						setErr(fmt.Errorf("collections: columnar scan payload dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
 				}
-				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, payloadAdapterOpts, blockCache, partKey, cacheable); err != nil {
-					setErr(fmt.Errorf("collections: columnar scan payload dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
-					return false
-				}
 			}
 			if len(payloadNames) > 0 {
+				effectiveSkipPayload := skipPayload
+				if partMissingAnyPayload {
+					effectiveSkipPayload = markMissingProjectedColumnsInSkipMask(part, payloadNames, skipPayload, &ws.physSkipPayload)
+				}
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); err != nil {
+					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, effectiveSkipPayload); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
 				}
 				ws.payloadBatch.Rows = rowCount
 				ws.payloadBatch.Granules = granuleCount
-				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, skipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
+				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, effectiveSkipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
 					setErr(err)
 					return false
+				}
+				if partMissingAnyPayload {
+					fetched, err := c.materializeMissingProjectedColumnsForPart(
+						view,
+						task,
+						&parsed,
+						part,
+						hasSortKey,
+						usedLazy,
+						pview,
+						rowCount,
+						ws,
+						payloadNames,
+						payloadFields,
+						skipPayload,
+						ws.batch.Visible,
+						opts,
+						&docIDsLoaded,
+						&ws.payloadBatch,
+					)
+					if err != nil {
+						setErr(err)
+						return false
+					}
+					if !partDocFallbackCounted {
+						docFallbackParts.Add(1)
+						partDocFallbackCounted = true
+					}
+					docFallbackRows.Add(fetched)
 				}
 			}
 
@@ -2023,13 +2159,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 		} else {
+			effectiveSkipResolved := skipResolved
+			if partMissingAnyResolved {
+				effectiveSkipResolved = markMissingProjectedColumnsInSkipMask(part, resolvedNames, skipResolved, &ws.physSkipResolved)
+			}
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
-				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, skipResolved); err != nil {
+				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, effectiveSkipResolved); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
 			}
-			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 {
+			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 && !partMissingAnyResolved {
 				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
 					part,
 					resolvedNames,
@@ -2078,10 +2218,39 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
 			// rc's internal scratch buffer cannot overwrite part's backing bytes.
-			decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, resolvedNames, resolvedFields, skipResolved, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
+			decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, resolvedNames, resolvedFields, effectiveSkipResolved, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
 			if err != nil {
 				setErr(err)
 				return false
+			}
+			if partMissingAnyResolved {
+				fetched, err := c.materializeMissingProjectedColumnsForPart(
+					view,
+					task,
+					&parsed,
+					part,
+					hasSortKey,
+					usedLazy,
+					pview,
+					rowCount,
+					ws,
+					resolvedNames,
+					resolvedFields,
+					skipResolved,
+					ws.batch.Visible,
+					opts,
+					&docIDsLoaded,
+					&ws.batch,
+				)
+				if err != nil {
+					setErr(err)
+					return false
+				}
+				if !partDocFallbackCounted {
+					docFallbackParts.Add(1)
+					partDocFallbackCounted = true
+				}
+				docFallbackRows.Add(fetched)
 			}
 			if prunedUsed {
 				if decodedGranules < granuleCount {
@@ -2114,49 +2283,61 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 
 		if (visState == nil || visState.resolver == nil) && opts.IncludeDocIDs {
-			if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
-				setErr(fmt.Errorf("%w: physical ref kind=%q unsupported for doc ID projection", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind))
-				return false
-			}
-			physRaw, err := ws.rc.read(task.physical.Ref, ws.physScratch)
-			if err != nil {
-				setErr(fmt.Errorf("collections: columnar scan physical read generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
-				return false
-			}
-			ws.physScratch = physRaw
-			if cap(ws.docIDs) < rowCount {
-				ws.docIDs = make([][]byte, rowCount)
+			if docIDsLoaded {
+				ws.batch.DocIDs = ws.docIDs
 			} else {
-				ws.docIDs = ws.docIDs[:rowCount]
-				for i := range ws.docIDs {
-					ws.docIDs[i] = nil
+				if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
+					setErr(fmt.Errorf("%w: physical ref kind=%q unsupported for doc ID projection", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind))
+					return false
 				}
-			}
-			ws.docIDArena = ws.docIDArena[:0]
-			_, err = scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &view.Config, idOnlyProjection, task.physical.Reason, func(row columnPhysicalScanRowView) error {
-				if row.RowIndex < 0 || row.RowIndex >= rowCount {
-					return fmt.Errorf("collections: columnar scan doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
+				physRaw, err := ws.rc.read(task.physical.Ref, ws.physScratch)
+				if err != nil {
+					setErr(fmt.Errorf("collections: columnar scan physical read generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
+					return false
 				}
-				dstIdx := row.RowIndex
-				if hasSortKey && part.Part != nil {
-					loc, ok := part.Part.LocatePrimaryID(int64(row.RowIndex))
-					if !ok || loc.PartRow < 0 || loc.PartRow >= rowCount {
-						return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
+				ws.physScratch = physRaw
+				if cap(ws.docIDs) < rowCount {
+					ws.docIDs = make([][]byte, rowCount)
+				} else {
+					ws.docIDs = ws.docIDs[:rowCount]
+					for i := range ws.docIDs {
+						ws.docIDs[i] = nil
 					}
-					dstIdx = loc.PartRow
 				}
-				if len(row.ID) > 0 {
-					start := len(ws.docIDArena)
-					ws.docIDArena = append(ws.docIDArena, row.ID...)
-					ws.docIDs[dstIdx] = ws.docIDArena[start:len(ws.docIDArena)]
+				ws.docIDArena = ws.docIDArena[:0]
+				physCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, physRaw)
+				physProj := idOnlyProjection
+				if len(physCfg.Columns) != len(physProj.outputByColumn) {
+					physProj.outputByColumn = make([]int, len(physCfg.Columns))
+					for i := range physProj.outputByColumn {
+						physProj.outputByColumn[i] = -1
+					}
 				}
-				return nil
-			})
-			if err != nil {
-				setErr(fmt.Errorf("collections: columnar scan doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
-				return false
+				_, err = scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &physCfg, physProj, task.physical.Reason, func(row columnPhysicalScanRowView) error {
+					if row.RowIndex < 0 || row.RowIndex >= rowCount {
+						return fmt.Errorf("collections: columnar scan doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
+					}
+					dstIdx := row.RowIndex
+					if hasSortKey && part.Part != nil {
+						loc, ok := part.Part.LocatePrimaryID(int64(row.RowIndex))
+						if !ok || loc.PartRow < 0 || loc.PartRow >= rowCount {
+							return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
+						}
+						dstIdx = loc.PartRow
+					}
+					if len(row.ID) > 0 {
+						start := len(ws.docIDArena)
+						ws.docIDArena = append(ws.docIDArena, row.ID...)
+						ws.docIDs[dstIdx] = ws.docIDArena[start:len(ws.docIDArena)]
+					}
+					return nil
+				})
+				if err != nil {
+					setErr(fmt.Errorf("collections: columnar scan doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
+					return false
+				}
+				ws.batch.DocIDs = ws.docIDs
 			}
-			ws.batch.DocIDs = ws.docIDs
 		}
 
 		rowsScanned.Add(int64(rowCount))
@@ -2300,6 +2481,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		PreFilterGranulesPruned:   preFilterGranulesPruned.Load(),
 		AlwaysTrueParts:           alwaysTrueParts.Load(),
 		SkippedFilterOnlyColParts: skippedFilterOnlyColParts.Load(),
+		DocFallbackParts:          docFallbackParts.Load(),
+		DocFallbackRows:           docFallbackRows.Load(),
 	}
 	if firstErr != nil {
 		return stats, firstErr
@@ -2349,6 +2532,9 @@ type projectedWorkerState struct {
 	skipResolved                  []bool
 	skipPre                       []bool
 	skipPayload                   []bool
+	physSkipResolved              []bool
+	physSkipPre                   []bool
+	physSkipPayload               []bool
 	skipUnion                     []bool
 }
 
@@ -2601,6 +2787,9 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 	ws.skipResolved = ws.skipResolved[:0]
 	ws.skipPre = ws.skipPre[:0]
 	ws.skipPayload = ws.skipPayload[:0]
+	ws.physSkipResolved = ws.physSkipResolved[:0]
+	ws.physSkipPre = ws.physSkipPre[:0]
+	ws.physSkipPayload = ws.physSkipPayload[:0]
 	ws.skipUnion = ws.skipUnion[:0]
 	projectedWorkerStatePool.Put(ws)
 }
@@ -3581,4 +3770,517 @@ func populateAndOrderProjectedPartTasksByZone(
 		return tasks[i].partIdx < tasks[j].partIdx
 	})
 	return nil
+}
+
+// columnProjectedScanForceReadAtFallback forces ScanProjectedColumnsParallel
+// workers onto the non-mmap ReadAt-backed path (used by tests to verify
+// buffer-isolation invariants matching Windows/remote asset readers).
+var columnProjectedScanForceReadAtFallback atomic.Bool
+
+func projectedPartHasMissingColumns(part *typedColumnAdapterPart, names []string, skipCols []bool) bool {
+	if part == nil || part.Part == nil {
+		return false
+	}
+	for i, name := range names {
+		if i < len(skipCols) && skipCols[i] {
+			continue
+		}
+		if !part.hasPhysicalColumn(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func markMissingProjectedColumnsInSkipMask(part *typedColumnAdapterPart, names []string, baseSkip []bool, buf *[]bool) []bool {
+	if cap(*buf) < len(names) {
+		*buf = make([]bool, len(names))
+	} else {
+		*buf = (*buf)[:len(names)]
+	}
+	mask := *buf
+	for i, name := range names {
+		mask[i] = (i < len(baseSkip) && baseSkip[i]) || !part.hasPhysicalColumn(name)
+	}
+	return mask
+}
+
+type projectedMissingColBuilder struct {
+	batchColIdx int
+	field       TypedStorageField
+	kind        ProjectedColumnKind
+	int64s      []int64
+	float64s    []float64
+	bools       []bool
+	strings     []string
+	tempCodes   []int32
+	dictMap     map[string]int32
+	dictVals    []string
+	valid       []bool
+	missing     []bool
+	anyInvalid  bool
+	anyMissing  bool
+}
+
+func (c *Collection) materializeMissingProjectedColumnsForPart(
+	view columnPhysicalScanSnapshotView,
+	task projectedScanPartTask,
+	parsed *typedColumnAdapterProjectedPart,
+	part *typedColumnAdapterPart,
+	hasSortKey bool,
+	usedLazy bool,
+	pview columnPhysicalAssetProjectedView,
+	rowCount int,
+	ws *projectedWorkerState,
+	names []string,
+	fields []TypedStorageField,
+	baseSkip []bool,
+	visible []bool,
+	opts ColumnarBatchScanOptions,
+	docIDsLoaded *bool,
+	batch *ProjectedColumnBatch,
+) (int64, error) {
+	if view.snapshot == nil || view.Catalog == nil || view.FullConfig.RetainedPayload != ColumnRetainedPayloadFull {
+		return 0, fmt.Errorf("%w: pre-evolution missing-column fallback requires full retained payload snapshot", ErrColumnQueryPlanUnsupported)
+	}
+
+	var (
+		builders    []projectedMissingColBuilder
+		missingCols []ColumnStoreColumn
+	)
+	declaredByName := make(map[string]ColumnStoreColumn, len(view.FullConfig.Columns))
+	for _, col := range view.FullConfig.Columns {
+		key := col.Name
+		if key == "" {
+			key = col.Path
+		}
+		declaredByName[key] = col
+	}
+	for i, name := range names {
+		if i < len(baseSkip) && baseSkip[i] {
+			continue
+		}
+		if part.hasPhysicalColumn(name) {
+			continue
+		}
+		f := fields[i]
+		kind := projectedColumnKindForValueType(f.ValueType)
+		path := f.Path
+		if path == "" {
+			path = f.Name
+		}
+		b := projectedMissingColBuilder{
+			batchColIdx: i,
+			field:       f,
+			kind:        kind,
+			valid:       make([]bool, rowCount),
+			missing:     make([]bool, rowCount),
+		}
+		switch kind {
+		case ProjectedColumnInt64:
+			b.int64s = make([]int64, rowCount)
+		case ProjectedColumnFloat64:
+			b.float64s = make([]float64, rowCount)
+		case ProjectedColumnBool:
+			b.bools = make([]bool, rowCount)
+		case ProjectedColumnString:
+			if f.Dictionary {
+				b.tempCodes = make([]int32, rowCount)
+				b.dictMap = make(map[string]int32, 32)
+			} else {
+				b.strings = make([]string, rowCount)
+			}
+		default:
+			return 0, fmt.Errorf("%w: pre-evolution missing column %q value_type %q unsupported", ErrColumnQueryPlanUnsupported, name, f.ValueType)
+		}
+		colSpec, ok := declaredByName[name]
+		if !ok {
+			colSpec = ColumnStoreColumn{
+				Name:       f.Name,
+				Path:       path,
+				ValueType:  f.ValueType,
+				Nullable:   f.Nullable,
+				Dictionary: f.Dictionary,
+				Owner:      f.Owner,
+			}
+		}
+		builders = append(builders, b)
+		missingCols = append(missingCols, colSpec)
+	}
+	if len(builders) == 0 {
+		return 0, nil
+	}
+
+	var docIDs [][]byte
+	if ws.batch.DocIDs != nil && len(ws.batch.DocIDs) == rowCount {
+		docIDs = ws.batch.DocIDs
+	} else if *docIDsLoaded && len(ws.docIDs) == rowCount {
+		docIDs = ws.docIDs
+	} else {
+		if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
+			return 0, fmt.Errorf("%w: physical ref kind=%q unsupported for pre-evolution doc fallback", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind)
+		}
+		var locatorPart *typedcolumn.ColumnPart
+		if hasSortKey && rowCount > 0 {
+			if usedLazy && pview.sectionScoped {
+				if err := ws.rc.verifyReadChecksum(pview.raw, task.typedRef.Ref, pview.reader); err != nil {
+					return 0, fmt.Errorf("collections: columnar scan pre-evolution row locators verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+				}
+			}
+			var locErr error
+			locatorPart, locErr = typedcolumn.ColumnPartFromImageWithOptions(parsed.image, typedcolumn.ColumnPartImageReadOptions{
+				IncludeRowLocators:       true,
+				ValidateRowLocators:      true,
+				IncludeAggregateMetadata: false,
+			})
+			if locErr != nil {
+				return 0, fmt.Errorf("collections: columnar scan pre-evolution row locators generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, locErr)
+			}
+		}
+		physRC, err := newColumnPhysicalAssetReadCacheForView(view, ws.rc.readIntegrity)
+		if err != nil {
+			return 0, fmt.Errorf("collections: columnar scan pre-evolution physical cache generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
+		}
+		physRC.returnViews = ws.rc.returnViews
+		physRC.forceReadAtFallback = ws.rc.forceReadAtFallback
+		physRC.operationLocal = ws.rc.operationLocal
+		physRaw, err := physRC.read(task.physical.Ref, nil)
+		if err != nil {
+			_ = physRC.close()
+			return 0, fmt.Errorf("collections: columnar scan pre-evolution physical read generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
+		}
+		if cap(ws.docIDs) < rowCount {
+			ws.docIDs = make([][]byte, rowCount)
+		} else {
+			ws.docIDs = ws.docIDs[:rowCount]
+			for i := range ws.docIDs {
+				ws.docIDs[i] = nil
+			}
+		}
+		ws.docIDArena = ws.docIDArena[:0]
+		physCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, physRaw)
+		var physProj columnPhysicalScanProjection
+		if len(physCfg.Columns) > 0 {
+			physProj.outputByColumn = make([]int, len(physCfg.Columns))
+			for i := range physProj.outputByColumn {
+				physProj.outputByColumn[i] = -1
+			}
+		}
+		var (
+			seenDst   []bool
+			seenCount int
+		)
+		if hasSortKey && rowCount > 0 {
+			seenDst = make([]bool, rowCount)
+		}
+		_, err = scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &physCfg, physProj, task.physical.Reason, func(row columnPhysicalScanRowView) error {
+			if row.RowIndex < 0 || row.RowIndex >= rowCount {
+				return fmt.Errorf("collections: columnar scan pre-evolution doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
+			}
+			dstIdx := row.RowIndex
+			if hasSortKey && locatorPart != nil {
+				loc, ok := locatorPart.LocatePrimaryID(int64(row.RowIndex))
+				if !ok || loc.PartRow < 0 || loc.PartRow >= rowCount {
+					return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
+				}
+				dstIdx = loc.PartRow
+				if seenDst[dstIdx] {
+					return fmt.Errorf("collections: columnar scan duplicate sorted row locator destination=%d for row_index=%d", dstIdx, row.RowIndex)
+				}
+				seenDst[dstIdx] = true
+				seenCount++
+			}
+			if len(row.ID) > 0 {
+				start := len(ws.docIDArena)
+				ws.docIDArena = append(ws.docIDArena, row.ID...)
+				ws.docIDs[dstIdx] = ws.docIDArena[start:len(ws.docIDArena)]
+			}
+			return nil
+		})
+		_ = physRC.close()
+		if err != nil {
+			return 0, fmt.Errorf("collections: columnar scan pre-evolution doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
+		}
+		if hasSortKey && rowCount > 0 && seenCount != rowCount {
+			return 0, fmt.Errorf("collections: columnar scan sorted row locator coverage=%d want %d", seenCount, rowCount)
+		}
+		*docIDsLoaded = true
+		docIDs = ws.docIDs
+	}
+
+	extractMeta := *view.Catalog.meta.copy()
+	extractCfg := view.FullConfig.copy()
+	extractCfg.Columns = missingCols
+	extractMeta.Options.ColumnStore = &extractCfg
+
+	var resolver templateV1Resolver
+	if normalizedDocumentFormat(extractMeta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		resolver = &templateV1SnapshotResolver{
+			snap:   view.snapshot,
+			rootID: view.Catalog.rootID(collectionTemplateRootName(view.CollectionName)),
+			byID:   make(map[uint64]*templateV1Template),
+			byHash: make(map[[32]byte]*templateV1Template),
+		}
+	}
+
+	var fetchedRows int64
+	primaryRoot := view.Catalog.primaryRootName
+	if primaryRoot == "" {
+		primaryRoot = collectionPrimaryRootName(view.CollectionName)
+	}
+
+	const extractBatchCap = 128
+	docBatch := make([]columnWriteDocument, 0, extractBatchCap)
+	rowBatch := make([]int, 0, extractBatchCap)
+	flushExtractBatch := func() error {
+		if len(docBatch) == 0 {
+			return nil
+		}
+		extracted, extErr := extractColumnDeclaredRowsFromDocumentsForFormat(extractMeta, docBatch, resolver)
+		if extErr != nil {
+			return fmt.Errorf("collections: columnar scan pre-evolution doc extract: %w", extErr)
+		}
+		if len(extracted) != len(rowBatch) {
+			return fmt.Errorf("collections: columnar scan pre-evolution doc extract rows=%d want %d", len(extracted), len(rowBatch))
+		}
+		for di, r := range rowBatch {
+			vals := extracted[di].Values
+			for bi := range builders {
+				b := &builders[bi]
+				v := vals[bi]
+				if !v.Present {
+					b.missing[r] = true
+					b.anyMissing = true
+					b.anyInvalid = true
+					continue
+				}
+				if v.Null {
+					b.anyInvalid = true
+					continue
+				}
+				switch b.field.ValueType {
+				case ColumnStoreValueInt64:
+					b.int64s[r] = v.Int64
+				case ColumnStoreValueInt32:
+					b.int64s[r] = int64(v.Int32)
+				case ColumnStoreValueInt16:
+					b.int64s[r] = int64(v.Int16)
+				case ColumnStoreValueInt8:
+					b.int64s[r] = int64(v.Int8)
+				case ColumnStoreValueUint64:
+					if v.Uint64 > math.MaxInt64 {
+						return fmt.Errorf("%w: uint64 value %d in column %q exceeds int64 range", ErrColumnQueryPlanUnsupported, v.Uint64, b.field.Name)
+					}
+					b.int64s[r] = int64(v.Uint64)
+				case ColumnStoreValueUint32:
+					b.int64s[r] = int64(v.Uint32)
+				case ColumnStoreValueUint16:
+					b.int64s[r] = int64(v.Uint16)
+				case ColumnStoreValueUint8:
+					b.int64s[r] = int64(v.Uint8)
+				case ColumnStoreValueFloat32:
+					b.float64s[r] = float64(v.Float32)
+				case ColumnStoreValueDouble:
+					b.float64s[r] = v.Double
+				case ColumnStoreValueBool:
+					b.bools[r] = v.Bool
+				case ColumnStoreValueString:
+					if b.field.Dictionary {
+						code, exists := b.dictMap[v.String]
+						if !exists {
+							code = int32(len(b.dictVals))
+							b.dictVals = append(b.dictVals, v.String)
+							b.dictMap[v.String] = code
+						}
+						b.tempCodes[r] = code
+					} else {
+						b.strings[r] = v.String
+					}
+				}
+				b.valid[r] = true
+			}
+		}
+		docBatch = docBatch[:0]
+		rowBatch = rowBatch[:0]
+		return nil
+	}
+
+	for r := 0; r < rowCount; r++ {
+		if visible != nil && !visible[r] {
+			continue
+		}
+		docID := docIDs[r]
+		if len(docID) == 0 {
+			for bi := range builders {
+				if !builders[bi].field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document missing non-null declared column %q", ErrColumnDeclaredValueUnsupported, builders[bi].field.Name)
+				}
+				builders[bi].missing[r] = true
+				builders[bi].anyMissing = true
+				builders[bi].anyInvalid = true
+			}
+			continue
+		}
+		docBytes, found, getErr := collectionGetAppendAtCatalogRoot(view.snapshot, view.Catalog, primaryRoot, docID, nil)
+		if getErr != nil {
+			return fetchedRows, fmt.Errorf("collections: columnar scan pre-evolution primary doc read: %w", getErr)
+		}
+		if !found {
+			for bi := range builders {
+				if !builders[bi].field.Nullable {
+					return fetchedRows, fmt.Errorf("%w: pre-evolution document missing non-null declared column %q", ErrColumnDeclaredValueUnsupported, builders[bi].field.Name)
+				}
+				builders[bi].missing[r] = true
+				builders[bi].anyMissing = true
+				builders[bi].anyInvalid = true
+			}
+			continue
+		}
+		fetchedRows++
+		docBatch = append(docBatch, columnWriteDocument{ID: docID, Document: docBytes})
+		rowBatch = append(rowBatch, r)
+		if len(docBatch) >= extractBatchCap {
+			if err := flushExtractBatch(); err != nil {
+				return fetchedRows, err
+			}
+		}
+	}
+	if err := flushExtractBatch(); err != nil {
+		return fetchedRows, err
+	}
+
+	for bi := range builders {
+		b := &builders[bi]
+		slice := ProjectedColumnSlice{
+			Name: names[b.batchColIdx],
+			Kind: b.kind,
+		}
+		switch b.kind {
+		case ProjectedColumnInt64:
+			slice.Int64s = b.int64s
+		case ProjectedColumnFloat64:
+			slice.Float64s = b.float64s
+		case ProjectedColumnBool:
+			slice.Bools = b.bools
+		case ProjectedColumnString:
+			if b.field.Dictionary {
+				finalizeFallbackStringDictSlice(&slice, b.dictVals, b.tempCodes, b.valid, rowCount, opts)
+			} else {
+				slice.Strings = b.strings
+			}
+		}
+		if b.anyInvalid {
+			slice.Valid = b.valid
+		}
+		if b.anyMissing {
+			slice.Missing = b.missing
+		}
+		batch.Columns[b.batchColIdx] = slice
+	}
+
+	return fetchedRows, nil
+}
+
+func finalizeFallbackStringDictSlice(
+	dst *ProjectedColumnSlice,
+	dictVals []string,
+	tempCodes []int32,
+	valid []bool,
+	rowCount int,
+	opts ColumnarBatchScanOptions,
+) {
+	n := len(dictVals)
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return dictVals[order[i]] < dictVals[order[j]]
+	})
+	oldToNew := make([]int32, n)
+	totalBytes := 0
+	for newCode, oldCode := range order {
+		oldToNew[oldCode] = int32(newCode)
+		totalBytes += len(dictVals[oldCode])
+	}
+
+	arena := make([]byte, 0, totalBytes)
+	offsets := make([]uint32, n+1)
+	allASCII := true
+	validUTF8 := true
+	for newCode, oldCode := range order {
+		s := dictVals[oldCode]
+		arena = append(arena, s...)
+		offsets[newCode+1] = uint32(len(arena))
+		if allASCII {
+			for i := 0; i < len(s); i++ {
+				if s[i] >= 0x80 {
+					allASCII = false
+					break
+				}
+			}
+		}
+		if !allASCII && validUTF8 && !utf8.ValidString(s) {
+			validUTF8 = false
+		}
+	}
+
+	dst.DictArena = arena
+	dst.DictOffsets = offsets
+	dst.DictAllASCII = allASCII
+	dst.DictValidUTF8 = validUTF8
+	dst.DictSorted = true
+	dst.DictImmutable = false
+
+	if !opts.SkipDictBytesMaterialization {
+		dictBytes := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			dictBytes[i] = arena[offsets[i]:offsets[i+1]]
+		}
+		dst.DictBytes = dictBytes
+	}
+	if !opts.SkipStringDictMaterialization {
+		dict := make([]string, n)
+		for newCode, oldCode := range order {
+			dict[newCode] = dictVals[oldCode]
+		}
+		dst.Dict = dict
+	}
+	if opts.PopulateDictRuneLens && validUTF8 && !allASCII {
+		runeLens := make([]uint32, n)
+		for i := 0; i < n; i++ {
+			runeLens[i] = uint32(utf8.RuneCount(arena[offsets[i]:offsets[i+1]]))
+		}
+		dst.DictRuneLens = runeLens
+	}
+	if opts.PopulateDictHashes {
+		hashes := make([]uint64, n)
+		for i := 0; i < n; i++ {
+			entry := arena[offsets[i]:offsets[i+1]]
+			if len(entry) == 0 {
+				hashes[i] = xxh3.Hash(nil)
+			} else {
+				hashes[i] = xxh3.Hash(entry)
+			}
+		}
+		dst.DictHashes = hashes
+	}
+
+	if opts.AcceptDictCodesU32 {
+		codes := make([]uint32, rowCount)
+		for r := 0; r < rowCount; r++ {
+			if valid[r] {
+				codes[r] = uint32(oldToNew[tempCodes[r]])
+			}
+		}
+		dst.DictCodesU32 = codes
+	} else {
+		codes := make([]int64, rowCount)
+		for r := 0; r < rowCount; r++ {
+			if valid[r] {
+				codes[r] = int64(oldToNew[tempCodes[r]])
+			}
+		}
+		dst.DictCodes = codes
+	}
 }

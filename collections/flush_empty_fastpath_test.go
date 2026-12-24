@@ -10,6 +10,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testing.T) {
@@ -191,6 +192,9 @@ func TestFlushBufferedWrites_EmptyFastPathUsesRLockAndPreservesOrdering(t *testi
 }
 
 func TestEnsureQueryReadyColumnGeneration_SkipFlushAvoidsDuplicateFlush(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
 	d, err := backenddb.Open(backenddb.Options{
 		Dir:             t.TempDir(),
 		ResolvedProfile: backenddb.ProfileCommandWALDurable,

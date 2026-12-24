@@ -766,6 +766,42 @@ func (n *Node) forEachInternalPrefixChildID(fn func(uint64) error) error {
 	return nil
 }
 
+func (n *Node) appendInternalPrefixChildIDs(dst []uint64) ([]uint64, error) {
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return dst, err
+	}
+	if m.leafLogRefs {
+		return dst, ErrInvalidType
+	}
+	data := n.data
+	limit := m.streamEnd
+	pos := m.streamStart
+	var st internalPrefixChildDecodeState
+	for i := 0; i < m.count; i++ {
+		isRestart := i%internalPrefixRestartInterval == 0
+		if !isRestart {
+			_, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok {
+				return dst, ErrCorruptedNode
+			}
+			pos = npos
+		}
+		sufV, npos, ok := readUvarintFast(data, pos, limit)
+		if !ok || sufV > uint64(limit-npos) {
+			return dst, ErrCorruptedNode
+		}
+		pos = npos + int(sufV)
+		ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		if derr != nil {
+			return dst, derr
+		}
+		pos = np
+		dst = append(dst, ref.Page)
+	}
+	return dst, nil
+}
+
 // --- Builder support for internalPrefixCompression ---
 
 func internalPrefixChildBytes(

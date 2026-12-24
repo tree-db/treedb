@@ -2663,54 +2663,54 @@ func treeUsesAllOuterLeafRefs(p *pager.Pager, rootID uint64) (bool, error) {
 	if rootID == 0 {
 		return false, errors.New("vacuum: missing root id")
 	}
-	hasLeafRef, allLeafRefs, err := treeUsesAllOuterLeafRefsWalk(p, rootID)
-	if err != nil || !allLeafRefs {
-		return false, err
-	}
-	return hasLeafRef, nil
-}
-
-func treeUsesAllOuterLeafRefsWalk(p *pager.Pager, id uint64) (bool, bool, error) {
-	data, err := p.Get(id)
-	if err != nil {
-		return false, false, err
-	}
-	n := node.NewNodeView(data)
-	switch n.Type() {
-	case page.PageTypeInternal:
-		hasLeafRef := false
-		count := n.Count()
-		for i := uint16(0); i < count; i++ {
-			_, childRef, err := n.GetInternalEntryRefView(i)
-			if err != nil {
-				return false, false, err
+	var stackBuf [512]uint64
+	stack := append(stackBuf[:0], rootID)
+	hasLeafRef := false
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		data, err := p.Get(id)
+		if err != nil {
+			return false, err
+		}
+		n := node.NewNodeView(data)
+		switch n.Type() {
+		case page.PageTypeInternal:
+			count := n.Count()
+			if count == 0 {
+				continue
 			}
-			if childRef.Kind == page.ChildRefLeafLog {
+			if n.InternalLeafLogRefsEnabled() {
+				// All children in an InternalLeafLogRefsEnabled internal node
+				// are homogeneous ChildRefLeafLog references; inspecting index
+				// 0 validates node/prefix metadata in O(1) without rescanning
+				// every child.
+				_, childRef, err := n.GetInternalEntryRefView(0)
+				if err != nil {
+					return false, err
+				}
+				if childRef.Kind != page.ChildRefLeafLog {
+					return false, fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, id)
+				}
 				hasLeafRef = true
 				continue
 			}
-			if childRef.Kind != page.ChildRefPage {
-				return false, false, fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, id)
+			stack, err = n.AppendInternalChildIDs(stack)
+			if err != nil {
+				return false, err
 			}
-			childHasLeafRef, allLeafRefs, err := treeUsesAllOuterLeafRefsWalk(p, childRef.Page)
-			if err != nil || !allLeafRefs {
-				return false, allLeafRefs, err
+		case page.PageTypePrimaryDirectory:
+			if _, err := node.DecodePrimaryDirectory(data); err != nil {
+				return false, err
 			}
-			if childHasLeafRef {
-				hasLeafRef = true
-			}
+			return false, nil
+		case page.PageTypeLeaf:
+			return false, nil
+		default:
+			return false, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
 		}
-		return hasLeafRef, true, nil
-	case page.PageTypePrimaryDirectory:
-		if _, err := node.DecodePrimaryDirectory(data); err != nil {
-			return false, false, err
-		}
-		return false, false, nil
-	case page.PageTypeLeaf:
-		return false, false, nil
-	default:
-		return false, false, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
 	}
+	return hasLeafRef, nil
 }
 
 func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]vacuumLeafChild, bool, error) {

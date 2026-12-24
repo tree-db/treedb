@@ -432,6 +432,62 @@ func (n *Node) ForEachInternalChildID(fn func(uint64) error) error {
 	return nil
 }
 
+// AppendInternalChildIDs appends all child page IDs of a non-leaf-log internal
+// node to dst in a single linear pass without decoding separator keys or
+// allocating closures.
+func (n *Node) AppendInternalChildIDs(dst []uint64) ([]uint64, error) {
+	if n.Type() != page.PageTypeInternal {
+		return dst, ErrInvalidType
+	}
+	if n.internalLeafLogRefs() {
+		return dst, ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.appendInternalPrefixChildIDs(dst)
+	}
+	if n.internalBaseDelta() {
+		meta, err := n.internalBaseDeltaMeta()
+		if err != nil {
+			return dst, err
+		}
+		deltaWidth, entryHeader := n.internalBaseDeltaEntryWidths()
+		dirOff := NodeHeaderSize
+		for i := uint16(0); i < n.count; i++ {
+			if dirOff+2 > len(n.data) {
+				return dst, ErrCorruptedNode
+			}
+			ptr := int(getUint16At(n.data, dirOff))
+			dirOff += DirectoryEntrySize
+			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				return dst, ErrCorruptedNode
+			}
+			deltaStart := ptr + 2
+			var childID uint64
+			if deltaWidth == 2 {
+				childID = meta.baseChildID + uint64(getUint16At(n.data, deltaStart))
+			} else {
+				childID = meta.baseChildID + uint64(binary.LittleEndian.Uint32(n.data[deltaStart:deltaStart+4]))
+			}
+			dst = append(dst, childID)
+		}
+		return dst, nil
+	}
+
+	dirOff := NodeHeaderSize
+	for i := uint16(0); i < n.count; i++ {
+		if dirOff+2 > len(n.data) {
+			return dst, ErrCorruptedNode
+		}
+		ptr := int(getUint16At(n.data, dirOff))
+		dirOff += DirectoryEntrySize
+		if ptr+10 > len(n.data) {
+			return dst, ErrCorruptedNode
+		}
+		dst = append(dst, binary.LittleEndian.Uint64(n.data[ptr+2:ptr+10]))
+	}
+	return dst, nil
+}
+
 // GetInternalEntry reads the entry at the given index.
 func (n *Node) GetInternalEntry(index uint16) (InternalEntry, error) {
 	keyView, childRef, err := n.GetInternalEntryRefView(index)

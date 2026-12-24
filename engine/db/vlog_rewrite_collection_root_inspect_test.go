@@ -287,3 +287,62 @@ func TestValueLogRewriteOnline_LazyAndCachedCollectionRootStorageInspection(t *t
 		})
 	}
 }
+
+func TestTreeUsesAllOuterLeafRefs_MultiLevelPrefixCompressedZeroAllocs(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	mt := memtable.NewAppendOnlyWithEntryCapacity(4096)
+	val := bytes.Repeat([]byte("v"), 512)
+	for i := 0; i < 4096; i++ {
+		mt.Set([]byte(fmt.Sprintf("trace/prefix/%06d/payload", i)), val)
+	}
+	mt.Freeze()
+
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          mt.NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t,
+			"collections/root/traces/docs", encodeMaintenanceRootID(rootIDs[0]),
+		).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("publish multi-level collection root: %v", err)
+	}
+	rootID := rootIDs[0]
+
+	// Confirm the published root is actually height >= 2 (root internal node
+	// points to child internal pages rather than directly to outer leaf refs).
+	rootData, err := d.Pager().Get(rootID)
+	if err != nil {
+		t.Fatalf("pager.Get(root): %v", err)
+	}
+	rootNode := node.NewNodeView(rootData)
+	if rootNode.InternalLeafLogRefsEnabled() {
+		t.Fatalf("expected height >= 2 multi-level internal tree, got height-1 leaf-log root")
+	}
+
+	_, wantCollect, err := vacuumCollectLeafRefChildrenIfComplete(d.Pager(), rootID)
+	if err != nil {
+		t.Fatalf("vacuumCollectLeafRefChildrenIfComplete: %v", err)
+	}
+	got, err := treeUsesAllOuterLeafRefs(d.Pager(), rootID)
+	if err != nil {
+		t.Fatalf("treeUsesAllOuterLeafRefs: %v", err)
+	}
+	if !got || !wantCollect {
+		t.Fatalf("treeUsesAllOuterLeafRefs=%v wantCollect=%v, want both true", got, wantCollect)
+	}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		ok, err := treeUsesAllOuterLeafRefs(d.Pager(), rootID)
+		if err != nil || !ok {
+			t.Fatalf("treeUsesAllOuterLeafRefs=(%v,%v) want (true,nil)", ok, err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("treeUsesAllOuterLeafRefs multi-level allocated %.1f allocs/op, want 0", allocs)
+	}
+}

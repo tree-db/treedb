@@ -203,4 +203,18 @@ func TestFixedWALTDBWAL4_TornDurableExtentOverStaleReuseBytes(t *testing.T) {
 	if _, err := r.ReadCommandFrameV2(); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF after terminal torn durable extent over stale idOld bytes, got err=%v", err)
 	}
+
+	// For TDBWAL4, TruncateLogicalFile zeroes [ext2Pos, capacity), so
+	// InspectLogicalTailRawBytes must back up the full replaced tail including
+	// stale prior-identity bytes beyond ext2End.
+	raw, physStart, physEnd, isFixed, err := InspectLogicalTailRawBytes(path, int64(len(rec1)))
+	if err != nil {
+		t.Fatalf("InspectLogicalTailRawBytes(TDBWAL4): %v", err)
+	}
+	if !isFixed || physStart != ext2Pos || physEnd != capacity {
+		t.Fatalf("InspectLogicalTailRawBytes(TDBWAL4) got isFixed=%v range=%d..%d want true %d..%d", isFixed, physStart, physEnd, ext2Pos, capacity)
+	}
+	if !bytes.Equal(raw, base[ext2Pos:capacity]) {
+		t.Fatalf("InspectLogicalTailRawBytes(TDBWAL4) raw mismatch (len=%d want %d)", len(raw), capacity-ext2Pos)
+	}
 }

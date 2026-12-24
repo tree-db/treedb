@@ -2638,13 +2638,21 @@ func InspectLogicalTailRawBytes(path string, logicalOffset int64) (raw []byte, p
 	if last.logical != logicalOffset || state.incomplete[last.logical] == nil {
 		return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL terminal extent logical=%d does not match requested offset=%d", ErrCorrupt, last.logical, logicalOffset)
 	}
-	if last.end <= last.physical || last.end > state.capacity {
+	end := last.end
+	if state.v4 {
+		// TruncateLogicalFile atomically replaces the container with a fresh
+		// image zeroing [last.physical, state.capacity), so for TDBWAL4 back up
+		// the full physical tail replaced by apply (including any stale
+		// prior-identity reserve bytes beyond last.end).
+		end = state.capacity
+	}
+	if end <= last.physical || end > state.capacity {
 		return nil, 0, 0, true, ErrCorrupt
 	}
-	length := last.end - last.physical
+	length := end - last.physical
 	buf := make([]byte, length)
 	if _, readErr := io.ReadFull(io.NewSectionReader(f, last.physical, length), buf); readErr != nil {
 		return nil, 0, 0, true, readErr
 	}
-	return buf, last.physical, last.end, true, nil
+	return buf, last.physical, end, true, nil
 }

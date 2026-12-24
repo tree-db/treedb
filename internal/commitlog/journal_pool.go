@@ -421,17 +421,17 @@ type poolInitialScanResult struct {
 // logical size, and subsequent fsync refer to the exact same physical inode
 // and match production V2 recovery format rules (rejecting V1 and outer-compressed
 // stream frames).
-func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) error) (maxLSN uint64, typed bool, completeEnd int64, logicalSize int64, tailLSN uint64, isFixed bool, err error) {
+func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) error) (maxLSN uint64, typed bool, completeEnd int64, logicalSize int64, tailLSN uint64, tailClass CommandDurabilityClass, isFixed bool, err error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, false, 0, 0, 0, false, err
+		return 0, false, 0, 0, 0, 0, false, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		return 0, false, 0, 0, 0, false, err
+		return 0, false, 0, 0, 0, 0, false, err
 	}
 	r, err := NewReaderFromFileWithOptions(f, opts)
 	if err != nil {
-		return 0, false, 0, 0, 0, false, err
+		return 0, false, 0, 0, 0, 0, false, err
 	}
 	defer r.Close()
 
@@ -441,27 +441,27 @@ func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) e
 		isFixed = true
 	}
 	if logicalSize == 0 {
-		return 0, false, 0, 0, 0, isFixed, nil
+		return 0, false, 0, 0, 0, 0, isFixed, nil
 	}
 
 	var lastLSN uint64
 	for {
 		start, seekErr := r.Offset()
 		if seekErr != nil {
-			return 0, typed, completeEnd, logicalSize, 0, isFixed, seekErr
+			return 0, typed, completeEnd, logicalSize, 0, 0, isFixed, seekErr
 		}
 		env, err := r.ReadCommandFrameV2()
 		if err != nil {
 			var partial *CommandWALIncompleteFrame
 			if errors.As(err, &partial) {
 				if isFixed && partial.EndOffset != logicalSize {
-					return 0, typed, completeEnd, logicalSize, 0, isFixed, fmt.Errorf("%w: non-terminal incomplete fixed WAL extent", ErrCorrupt)
+					return 0, typed, completeEnd, logicalSize, 0, 0, isFixed, fmt.Errorf("%w: non-terminal incomplete fixed WAL extent", ErrCorrupt)
 				}
 				validEnd := start
 				if logicalSize > 0 && validEnd >= logicalSize {
 					validEnd = logicalSize - 1
 				}
-				return maxLSN, typed, validEnd, logicalSize, partial.Envelope.LSN, isFixed, nil
+				return maxLSN, typed, validEnd, logicalSize, partial.Envelope.LSN, partial.Envelope.DurabilityClass, isFixed, nil
 			}
 			if errors.Is(err, ErrCommandWALTerminalTail) || errors.Is(err, io.ErrUnexpectedEOF) {
 				validEnd := start
@@ -470,26 +470,26 @@ func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) e
 				}
 				tailEnv, _, tailErr := inspectCommandFrameV2TerminalTailFromFile(f, start)
 				if tailErr != nil {
-					return maxLSN, typed, validEnd, logicalSize, 0, isFixed, nil
+					return maxLSN, typed, validEnd, logicalSize, 0, 0, isFixed, nil
 				}
-				return maxLSN, typed, validEnd, logicalSize, tailEnv.LSN, isFixed, nil
+				return maxLSN, typed, validEnd, logicalSize, tailEnv.LSN, tailEnv.DurabilityClass, isFixed, nil
 			}
 			if errors.Is(err, io.EOF) {
-				return maxLSN, typed, start, logicalSize, 0, isFixed, nil
+				return maxLSN, typed, start, logicalSize, 0, 0, isFixed, nil
 			}
 			if errors.Is(err, ErrCommandWALLegacyPayload) && !typed {
-				return 0, false, completeEnd, logicalSize, 0, isFixed, err
+				return 0, false, completeEnd, logicalSize, 0, 0, isFixed, err
 			}
-			return 0, typed, completeEnd, logicalSize, 0, isFixed, err
+			return 0, typed, completeEnd, logicalSize, 0, 0, isFixed, err
 		}
 		if lastLSN != 0 && env.LSN <= lastLSN {
-			return 0, true, completeEnd, logicalSize, 0, isFixed, ErrCommandWALDuplicateLSN
+			return 0, true, completeEnd, logicalSize, 0, 0, isFixed, ErrCommandWALDuplicateLSN
 		}
 		lastLSN = env.LSN
 		typed = true
 		if onLSN != nil {
 			if err := onLSN(env.LSN); err != nil {
-				return 0, typed, completeEnd, logicalSize, 0, isFixed, err
+				return 0, typed, completeEnd, logicalSize, 0, 0, isFixed, err
 			}
 		}
 		if env.LSN > maxLSN {
@@ -497,7 +497,7 @@ func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) e
 		}
 		completeEnd, err = r.Offset()
 		if err != nil {
-			return 0, typed, completeEnd, logicalSize, 0, isFixed, err
+			return 0, typed, completeEnd, logicalSize, 0, 0, isFixed, err
 		}
 	}
 }
@@ -647,7 +647,7 @@ func commandJournalPoolInitialScan(
 			res.activeIdentityByLane[targetLane] = scannedID
 		}
 		hasSuffixLSN := false
-		maxLSN, typed, completeEnd, logicalSize, tailLSN, isFixed, err := scanCommandSegmentV2FromFile(segFile, Options{
+		maxLSN, typed, completeEnd, logicalSize, tailLSN, tailClass, isFixed, err := scanCommandSegmentV2FromFile(segFile, Options{
 			MaxSegmentSize: opts.MaxSegmentSize,
 			Cipher:         opts.Cipher,
 			LaneID:         uint32(seg.lane),
@@ -683,6 +683,11 @@ func commandJournalPoolInitialScan(
 		}
 		deferredRepair := false
 		if completeEnd < logicalSize {
+			if isFixed && tailClass == CommandDurabilityDurable {
+				_ = segFile.Close()
+				cleanupHandles()
+				return res, fmt.Errorf("%w: durable incomplete fixed WAL extent in %s lsn=%d", ErrCorrupt, seg.name, tailLSN)
+			}
 			coveredActiveTail := allowCoveredActiveTerminalTails && isActive &&
 				(!typed || maxLSN <= opts.InitialLSN) && tailLSN != 0 && tailLSN <= opts.InitialLSN
 			if !coveredActiveTail {

@@ -568,6 +568,225 @@ func TestTornDurableTail_RefusesWhenHigherLSNOrBelowFrontier(t *testing.T) {
 			t.Fatalf("refused foreign-StoreID drop mutated segment (err=%v)", err)
 		}
 	})
+
+	t.Run("backup_inside_db_dir_refused_without_mutation", func(t *testing.T) {
+		dir, opts, applied := setupTwoLaneBase(t)
+		seg0 := filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 10))
+		writeStreamSegmentWithTornTail(t, seg0, applied+1, applied+2, commitlog.CommandDurabilityDurable)
+		seg0Before, _ := os.ReadFile(seg0)
+
+		for _, badBackup := range []string{
+			filepath.Join(dir, "torn.bak"),
+			filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 99)),
+		} {
+			if _, err := DropTerminalTornDurableWALRecord(opts, badBackup); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("Drop(backup=%s) err=%v want os.ErrInvalid", badBackup, err)
+			}
+			if _, err := os.Stat(badBackup); !os.IsNotExist(err) {
+				t.Fatalf("refused inside-dir backup created %s", badBackup)
+			}
+		}
+		seg0After, _ := os.ReadFile(seg0)
+		if !bytes.Equal(seg0Before, seg0After) {
+			t.Fatalf("segment mutated when inside-dir backupPath was refused")
+		}
+	})
+
+	t.Run("covered_non_active_relaxed_tail_refused_without_mutation", func(t *testing.T) {
+		dir, opts, applied := setupTwoLaneBase(t)
+		if applied < 2 {
+			// Ensure we have at least 2 applied LSNs so seg9 can hold a covered
+			// relaxed frame + covered torn relaxed tail below applied.
+			d2, err := Open(opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			if err := d2.SetSync([]byte("base2"), []byte("val2")); err != nil {
+				_ = d2.Close()
+				t.Fatalf("SetSync(base2): %v", err)
+			}
+			if err := d2.Checkpoint(); err != nil {
+				_ = d2.Close()
+				t.Fatalf("Checkpoint(2): %v", err)
+			}
+			applied = d2.meta.AppliedCommandLSN
+			if err := d2.Close(); err != nil {
+				t.Fatalf("Close(2): %v", err)
+			}
+		}
+		// Clear any existing WAL segments so lane 0 has only seg9 (non-active)
+		// and seg10 (active).
+		if entries, err := os.ReadDir(WALDirPath(dir)); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasPrefix(entry.Name(), "commit-") {
+					_ = os.Remove(filepath.Join(WALDirPath(dir), entry.Name()))
+				}
+			}
+		}
+
+		// Non-active segment (seq 9) on lane 0: complete covered relaxed frame
+		// (applied-1) + covered torn relaxed tail (applied), which produces a
+		// coveredTailRepairs entry in readCommandWALV2PhysicalFramesWithRepair
+		// because seg10 starts at firstCompleteLSN = applied+1.
+		seg9 := filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 9))
+		w9, err := commitlog.NewWriter(seg9)
+		if err != nil {
+			t.Fatalf("NewWriter(seg9): %v", err)
+		}
+		if err := w9.AppendCommand(encodeRawKVTestEnvelope(t, applied-1, commitlog.CommandDurabilityRelaxed, []byte("cov-r1"), []byte("v1"))); err != nil {
+			_ = w9.Close()
+			t.Fatalf("AppendCommand(seg9 complete): %v", err)
+		}
+		if err := w9.AppendCommand(encodeRawKVTestEnvelope(t, applied, commitlog.CommandDurabilityRelaxed, []byte("cov-r2"), bytes.Repeat([]byte("R"), 128))); err != nil {
+			_ = w9.Close()
+			t.Fatalf("AppendCommand(seg9 tail): %v", err)
+		}
+		if err := w9.Close(); err != nil {
+			t.Fatalf("Close(seg9): %v", err)
+		}
+		info9, err := os.Stat(seg9)
+		if err != nil {
+			t.Fatalf("Stat(seg9): %v", err)
+		}
+		if err := os.Truncate(seg9, info9.Size()-4); err != nil {
+			t.Fatalf("Truncate(seg9): %v", err)
+		}
+
+		// Active segment (seq 10) on lane 0: complete durable applied+1 +
+		// terminal torn durable applied+2.
+		seg10 := filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 10))
+		w10, err := commitlog.NewWriter(seg10)
+		if err != nil {
+			t.Fatalf("NewWriter(seg10): %v", err)
+		}
+		if err := w10.AppendCommand(encodeRawKVTestEnvelope(t, applied+1, commitlog.CommandDurabilityDurable, []byte("ack-10"), []byte("v10"))); err != nil {
+			_ = w10.Close()
+			t.Fatalf("AppendCommand(seg10 complete): %v", err)
+		}
+		if err := w10.AppendCommand(encodeRawKVTestEnvelope(t, applied+2, commitlog.CommandDurabilityDurable, []byte("torn-10"), bytes.Repeat([]byte("T"), 128))); err != nil {
+			_ = w10.Close()
+			t.Fatalf("AppendCommand(seg10 tail): %v", err)
+		}
+		if err := w10.Close(); err != nil {
+			t.Fatalf("Close(seg10): %v", err)
+		}
+		info10, err := os.Stat(seg10)
+		if err != nil {
+			t.Fatalf("Stat(seg10): %v", err)
+		}
+		if err := os.Truncate(seg10, info10.Size()-4); err != nil {
+			t.Fatalf("Truncate(seg10): %v", err)
+		}
+
+		seg9Before, _ := os.ReadFile(seg9)
+		seg10Before, _ := os.ReadFile(seg10)
+
+		if _, err := InspectTerminalTornDurableWALRecord(opts); !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("Inspect(covered non-active relaxed tail) err=%v want ErrRecoveryRequired", err)
+		}
+		backupPath := filepath.Join(t.TempDir(), "should-not-exist.bak")
+		if _, err := DropTerminalTornDurableWALRecord(opts, backupPath); !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("Drop(covered non-active relaxed tail) err=%v want ErrRecoveryRequired", err)
+		}
+		if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("refused drop created backup file")
+		}
+		seg9After, _ := os.ReadFile(seg9)
+		seg10After, _ := os.ReadFile(seg10)
+		if !bytes.Equal(seg9Before, seg9After) || !bytes.Equal(seg10Before, seg10After) {
+			t.Fatalf("refused drop mutated WAL segments")
+		}
+	})
+}
+
+func TestPooledOpen_CoveredTornDurableFixedWALExtentFailsClosed(t *testing.T) {
+	if !commitlog.FixedWALCreationSupported() {
+		t.Skip("fixed-container publication is unsupported on this platform")
+	}
+	dir := t.TempDir()
+	restoreAPFS := commitlog.UseFixedWALOnAPFSForTest(WALDirPath(dir))
+	defer restoreAPFS()
+
+	opts := Options{
+		Dir:                          dir,
+		Durability:                   DurabilityDurable,
+		CommandWAL:                   true,
+		JournalLanes:                 2,
+		CommandWALSegmentTargetBytes: 4 << 20,
+	}
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(2 lanes): %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := database.SetSync([]byte{byte('a' + i)}, []byte("val")); err != nil {
+			_ = database.Close()
+			t.Fatalf("SetSync(%d): %v", i, err)
+		}
+	}
+	if err := database.Checkpoint(); err != nil {
+		_ = database.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := database.CleanupCommandWALCoveredSegments(true); err != nil {
+		_ = database.Close()
+		t.Fatalf("CleanupCommandWALCoveredSegments: %v", err)
+	}
+	applied := database.meta.AppliedCommandLSN
+	storeID := database.storeID
+	if err := database.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Write a fixed WAL segment on lane 0 with a covered torn durable extent
+	// (LSN == applied, CommandDurabilityDurable).
+	j, err := commitlog.OpenCommandJournal(WALDirPath(dir), commitlog.CommandJournalOptions{
+		InitialLSN:         applied - 2,
+		SegmentSeq:         20,
+		SegmentTargetBytes: 4 << 20,
+		StoreID:            storeID,
+	})
+	if err != nil {
+		t.Fatalf("OpenCommandJournal: %v", err)
+	}
+	segPath := j.ActivePath()
+	if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-1"), []byte("v1"))); err != nil {
+		_ = j.Close()
+		t.Fatalf("AppendCommand(1): %v", err)
+	}
+	if err := j.Sync(); err != nil {
+		_ = j.Close()
+		t.Fatalf("Sync(1): %v", err)
+	}
+	if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-torn"), bytes.Repeat([]byte("C"), 256))); err != nil {
+		_ = j.Close()
+		t.Fatalf("AppendCommand(2): %v", err)
+	}
+	if err := j.Sync(); err != nil {
+		_ = j.Close()
+		t.Fatalf("Sync(2): %v", err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatalf("Close journal: %v", err)
+	}
+	tearLastFixedWALExtentZeroPayloadAndFooter(t, segPath)
+	before, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile torn covered fixed WAL: %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err == nil {
+		_ = reopened.Close()
+		t.Fatalf("pooled Open() unexpectedly succeeded and auto-repaired a covered torn durable fixed-WAL extent")
+	}
+	if !errors.Is(err, commitlog.ErrCorrupt) {
+		t.Fatalf("pooled Open() err=%v want commitlog.ErrCorrupt", err)
+	}
+	after, err := os.ReadFile(segPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("pooled Open() mutated covered torn durable fixed-WAL segment (err=%v)", err)
+	}
 }
 
 func TestPrimaryArena_TornTerminalDurableTail_InspectAndDrop(t *testing.T) {
@@ -749,14 +968,23 @@ func TestFixedWALTDBWAL4_TornTerminalDurableTail_IgnoresStaleReuseBytes(t *testi
 		t.Fatalf("tornErr=%+v want lsn=%d frontier=%d", tornErr, tornLSN, ackLSN)
 	}
 
-	// Explicit drop succeeds despite stale reuse bytes from earlier identity.
+	// Explicit drop succeeds despite stale reuse bytes from earlier identity,
+	// and backs up the full replaced tail [ext2Pos, capacity) including stale
+	// prior-identity bytes beyond ext2End.
 	backupPath := filepath.Join(t.TempDir(), "tdbwal4-torn.bak")
 	res, err := DropTerminalTornDurableWALRecord(opts, backupPath)
 	if err != nil {
 		t.Fatalf("DropTerminalTornDurableWALRecord(TDBWAL4): %v", err)
 	}
-	if !res.IsFixedWAL || res.LSN != tornLSN {
-		t.Fatalf("unexpected TDBWAL4 drop result: %+v", res)
+	if !res.IsFixedWAL || res.LSN != tornLSN || res.PhysicalStart != ext2Pos || res.PhysicalEnd != capacity || res.RemovedBytes != capacity-ext2Pos {
+		t.Fatalf("unexpected TDBWAL4 drop result: %+v want range %d..%d", res, ext2Pos, capacity)
+	}
+	backupBytes, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("ReadFile TDBWAL4 backup: %v", err)
+	}
+	if !bytes.Equal(backupBytes, buf[ext2Pos:capacity]) {
+		t.Fatalf("TDBWAL4 backup bytes mismatch: got %d bytes want %d", len(backupBytes), capacity-ext2Pos)
 	}
 
 	recovered, err := Open(opts)

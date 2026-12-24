@@ -398,7 +398,8 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	plan.CurrentCommitSeq = snap.state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
 
-	hasProtectedRoots := len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0
+	extraProtectedRoots, extraProtectedSystemRoots := filterExtraProtectedRootsForSnapshot(snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+	hasProtectedRoots := len(extraProtectedRoots) > 0 || len(extraProtectedSystemRoots) > 0
 	var (
 		liveScan     leafGenerationLiveScanStats
 		ledgerHit    bool
@@ -415,7 +416,7 @@ func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 		}
 	}
 	if !ledgerHit {
-		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs, opts.scanPageBudget)
+		liveScan, err = db.leafGenerationLiveStatsForSnapshotWithOptions(ctx, snap, extraProtectedRoots, extraProtectedSystemRoots, opts.scanPageBudget)
 		if err != nil {
 			return plan, err
 		}
@@ -1407,6 +1408,33 @@ func (db *DB) leafGenerationLiveStatsForSnapshotWithOptions(ctx context.Context,
 		db.storeCachedLeafGenerationLiveStats(cacheKey, stats)
 	}
 	return stats, nil
+}
+
+// filterExtraProtectedRootsForSnapshot strips protected root IDs that are
+// trivially covered by snap.state.RootPageID or snap.state.SystemRootPageID
+// without performing any catalog or page I/O. CachingDB's
+// publishedLeafGenerationProtectionIDs always includes the currently published
+// user and system roots; in steady state they match snap.state and add no
+// reachability beyond what the incremental ledgers track.
+func filterExtraProtectedRootsForSnapshot(snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (extraRoots, extraSystemRoots []uint64) {
+	if snap == nil || snap.state == nil {
+		return protectedRootIDs, protectedSystemRootIDs
+	}
+	userRootID := snap.state.RootPageID
+	sysRootID := snap.state.SystemRootPageID
+	for _, id := range protectedRootIDs {
+		if id == 0 || id == userRootID || id == sysRootID {
+			continue
+		}
+		extraRoots = append(extraRoots, id)
+	}
+	for _, id := range protectedSystemRootIDs {
+		if id == 0 || id == sysRootID {
+			continue
+		}
+		extraSystemRoots = append(extraSystemRoots, id)
+	}
+	return extraRoots, extraSystemRoots
 }
 
 // leafGenerationProtectedRootsHash makes cache identity independent of caller

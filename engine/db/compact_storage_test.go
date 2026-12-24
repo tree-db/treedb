@@ -3400,6 +3400,10 @@ func TestCompactStorageLeafPackCarryRescansWhenProtectedRootsChange(t *testing.T
 	d, leafLog, _ := openLeafGenerationPackTestDB(t)
 
 	writeLeafGenerationKeys(t, d, "main", 512, 'a')
+	prevPublished := d.State()
+	if prevPublished == nil || prevPublished.RootPageID == 0 {
+		t.Fatal("expected initial published root")
+	}
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf: %v", err)
 	}
@@ -3407,8 +3411,8 @@ func TestCompactStorageLeafPackCarryRescansWhenProtectedRootsChange(t *testing.T
 	d.SetLeafPageLog(nil)
 
 	published := d.State()
-	if published == nil || published.RootPageID == 0 {
-		t.Fatal("expected published root")
+	if published == nil || published.RootPageID == 0 || published.RootPageID == prevPublished.RootPageID {
+		t.Fatalf("expected root to advance: prev=%v cur=%v", prevPublished, published)
 	}
 	opts := leafGenerationPackFromPlanPlanOptions(compactStorageLeafPackFromPlanOptions(
 		normalizeCompactStorageOptions(CompactStorageOptions{
@@ -3429,7 +3433,7 @@ func TestCompactStorageLeafPackCarryRescansWhenProtectedRootsChange(t *testing.T
 		t.Fatal("initial plan did not perform a live scan")
 	}
 
-	opts.ProtectedRootIDs = []uint64{published.RootPageID}
+	opts.ProtectedRootIDs = []uint64{prevPublished.RootPageID}
 	if _, err := d.compactStorageLeafGenerationPlan(context.Background(), opts, &carry); err != nil {
 		t.Fatalf("changed protected-root plan: %v", err)
 	}

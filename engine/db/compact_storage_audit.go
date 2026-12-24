@@ -64,15 +64,26 @@ func (b compactStorageProtectedBasis) equal(other compactStorageProtectedBasis) 
 }
 
 type compactStorageAuditInput struct {
-	db                     *DB
-	snap                   *Snapshot
-	manifest               *leafGenerationManifest
-	protectedPaths         []string
-	protectedRootIDs       []uint64
-	protectedSystemRootIDs []uint64
-	protectedBasis         compactStorageProtectedBasis
-	protectedBasisDrifted  bool
-	key                    compactStorageAuditKey
+	db                          *DB
+	snap                        *Snapshot
+	manifest                    *leafGenerationManifest
+	protectedPaths              []string
+	protectedRootIDs            []uint64
+	protectedSystemRootIDs      []uint64
+	extraProtectedResolved      bool
+	extraProtectedRootIDs       []uint64
+	extraProtectedSystemRootIDs []uint64
+	protectedBasis              compactStorageProtectedBasis
+	protectedBasisDrifted       bool
+	key                         compactStorageAuditKey
+}
+
+func (in *compactStorageAuditInput) resolveExtraProtectedRoots() {
+	if in == nil || in.extraProtectedResolved {
+		return
+	}
+	in.extraProtectedRootIDs, in.extraProtectedSystemRootIDs = filterExtraProtectedRootsForSnapshot(in.snap, in.protectedRootIDs, in.protectedSystemRootIDs)
+	in.extraProtectedResolved = true
 }
 
 func (in *compactStorageAuditInput) close() {
@@ -532,10 +543,11 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 	if in == nil {
 		return compactStorageAuditRaw{}, fmt.Errorf("compact storage audit: missing input")
 	}
+	in.resolveExtraProtectedRoots()
 	scanOpts := maintenanceReachabilityScanOptions{
 		Collectors:              maintenanceReachabilityLeafGenerationTotals,
-		ProtectedRootIDs:        in.protectedRootIDs,
-		ProtectedSystemRootIDs:  in.protectedSystemRootIDs,
+		ProtectedRootIDs:        in.extraProtectedRootIDs,
+		ProtectedSystemRootIDs:  in.extraProtectedSystemRootIDs,
 		DisableLeafSubtreeCache: db.indexOuterLeavesInValueLog,
 	}
 	var vlogSet *valuelog.Set
@@ -564,7 +576,7 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			counters:                         counters,
 		},
 	}
-	if err == nil && db.indexOuterLeavesInValueLog && db.hasOrdinaryValueLogSegments(vlogSet) && len(in.protectedRootIDs) == 0 && len(in.protectedSystemRootIDs) == 0 {
+	if err == nil && db.indexOuterLeavesInValueLog && db.hasOrdinaryValueLogSegments(vlogSet) && len(in.extraProtectedRootIDs) == 0 && len(in.extraProtectedSystemRootIDs) == 0 {
 		totals := make(map[uint32]valueLogSegmentTotals, len(result.valueLogReferencedSegments))
 		if scanOpts.CountMetadata != nil {
 			for _, slot := range raw.countRecords.slots {
@@ -668,7 +680,8 @@ func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput)
 	if db == nil || !db.indexOuterLeavesInValueLog || in == nil || in.snap == nil || in.snap.state == nil || in.protectedBasisDrifted {
 		return compactStorageAuditCachedRaw{}, false
 	}
-	if len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 {
+	in.resolveExtraProtectedRoots()
+	if len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 {
 		return compactStorageAuditCachedRaw{}, false
 	}
 	leafLedger := db.leafGenerationLedger()
@@ -703,11 +716,23 @@ func (db *DB) lookupCompactStorageAuditFromLedgers(in *compactStorageAuditInput)
 	if !vlogOK {
 		return compactStorageAuditCachedRaw{}, false
 	}
+	var (
+		segmentsByRoot           map[uint64]map[uint32]struct{}
+		rootUsesAllOuterLeafRefs map[uint64]bool
+	)
+	if cacheKey, ok := rewritePlanLiveBytesKeyForState(in.snap.state); ok {
+		if cachedSegs, cachedLeaf, ok := db.loadCachedValueLogRewriteRootHints(cacheKey); ok {
+			segmentsByRoot = cachedSegs
+			rootUsesAllOuterLeafRefs = cachedLeaf
+		}
+	}
 	return compactStorageAuditCachedRaw{
-		valueLogReferencedSegments:     refs,
-		valueLogLiveBytesBySegment:     liveBytes,
-		valueLogLiveCopyBytesBySegment: liveCopyBytes,
-		leafGenerationLive:             leafLive,
+		valueLogReferencedSegments:       refs,
+		valueLogReferencedSegmentsByRoot: segmentsByRoot,
+		rootUsesAllOuterLeafRefs:         rootUsesAllOuterLeafRefs,
+		valueLogLiveBytesBySegment:       liveBytes,
+		valueLogLiveCopyBytesBySegment:   liveCopyBytes,
+		leafGenerationLive:               leafLive,
 	}, true
 }
 
@@ -761,6 +786,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			ledgerHit = true
 			aggregate.StructuralReuseHits++
 		} else {
+			in.resolveExtraProtectedRoots()
 			raw, err = db.scanCompactStorageAudit(ctx, in)
 			if err != nil {
 				releaseSeedScan()
@@ -782,7 +808,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		}
 		seedValueLogLedger := func() {
 			if !didScan || ledgerHit || !db.indexOuterLeavesInValueLog || in.protectedBasisDrifted ||
-				len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 ||
+				len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 ||
 				in.snap == nil || in.snap.state == nil || raw.vlogSeed == nil {
 				return
 			}
@@ -848,14 +874,15 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				session.raw = raw.compactStorageAuditCachedRaw
 			}
 			if db.indexOuterLeavesInValueLog && in.snap != nil && in.snap.state != nil && raw.leafGenerationLive.Generations != nil {
+				in.resolveExtraProtectedRoots()
 				if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(in.snap.state); cacheable {
-					if len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 {
-						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(in.protectedRootIDs, in.protectedSystemRootIDs)
+					if len(in.extraProtectedRootIDs) > 0 || len(in.extraProtectedSystemRootIDs) > 0 {
+						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(in.extraProtectedRootIDs, in.extraProtectedSystemRootIDs)
 					}
 					db.storeCachedLeafGenerationLiveStats(cacheKey, raw.leafGenerationLive)
 				}
 			}
-			if didScan && !ledgerHit && db.indexOuterLeavesInValueLog && !in.protectedBasisDrifted && len(in.protectedRootIDs) == 0 && len(in.protectedSystemRootIDs) == 0 && in.snap != nil && in.snap.state != nil {
+			if didScan && !ledgerHit && db.indexOuterLeavesInValueLog && !in.protectedBasisDrifted && len(in.extraProtectedRootIDs) == 0 && len(in.extraProtectedSystemRootIDs) == 0 && in.snap != nil && in.snap.state != nil {
 				if raw.leafGenerationLive.Generations != nil {
 					if leafBasis, ok := captureLeafGenerationLedgerBasis(in.snap, in.manifest); ok {
 						db.seedLeafGenerationLedgerIfCurrentIndex(in.snap, leafBasis, raw.leafGenerationLive.Generations)

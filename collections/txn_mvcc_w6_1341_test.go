@@ -69,12 +69,17 @@ func w6c4TxnHasCommitInFlight(m *CollectionManager) bool {
 
 func w6c4TxnInjectInFlightSlot(m *CollectionManager, k txnKeyID, slot *txnInFlightSlot) {
 	cs := getTxnCommitState(m)
-	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+	idx := txnKeyShardIndex(k.collection, k.docID)
+	s := &cs.shards[idx]
 	s.mu.Lock()
 	if s.inFlight == nil {
 		s.inFlight = make(map[txnKeyID]*txnInFlightSlot)
 	}
 	s.inFlight[k] = slot
+	if n := len(s.inFlight); n > s.inFlightPeak {
+		s.inFlightPeak = n
+	}
+	cs.markShardDirty(idx)
 	s.mu.Unlock()
 	cs.inFlightCount.Add(1)
 }
@@ -1251,11 +1256,12 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 	cs := getTxnCommitState(mgr)
 	s := &cs.shards[targetShard]
 	s.mu.Lock()
-	s.keyVer = map[txnKeyID]uint64{
-		{collection: "cap", docID: k0}: 2,
-		{collection: "cap", docID: k1}: 2,
+	s.keyVer = map[txnKeyID]*txnKeyVerEntry{
+		{collection: "cap", docID: k0}: {ver: 2},
+		{collection: "cap", docID: k1}: {ver: 2},
 	}
 	s.pruneAt = 2 // shard is at prune threshold
+	cs.markShardDirty(targetShard)
 	s.mu.Unlock()
 	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries) // aggregate is at hard cap
 	mgr.txnSeq.Store(2)
@@ -1283,16 +1289,16 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 	mgr.activeTxnCount.Add(-1)
 
 	s.mu.Lock()
-	verK0 := s.keyVer[txnKeyID{collection: "cap", docID: k0}]
-	verK1, hasK1 := s.keyVer[txnKeyID{collection: "cap", docID: k1}]
+	eK0 := s.keyVer[txnKeyID{collection: "cap", docID: k0}]
+	eK1, hasK1 := s.keyVer[txnKeyID{collection: "cap", docID: k1}]
 	evictedAfterUpdate := s.evictedSeq
 	s.mu.Unlock()
 
-	if verK0 != seq3 {
-		t.Fatalf("updated key k0 ver = %d, want %d", verK0, seq3)
+	if eK0 == nil || eK0.ver != seq3 {
+		t.Fatalf("updated key k0 entry = %+v, want ver=%d", eK0, seq3)
 	}
-	if !hasK1 || verK1 != 2 {
-		t.Fatalf("existing sibling key k1 was evicted on in-place update: hasK1=%v ver=%d", hasK1, verK1)
+	if !hasK1 || eK1 == nil || eK1.ver != 2 {
+		t.Fatalf("existing sibling key k1 was evicted on in-place update: hasK1=%v entry=%+v", hasK1, eK1)
 	}
 	if evictedAfterUpdate != 0 || cs.evictedSeqMax.Load() != 0 {
 		t.Fatalf("updating existing key at hard cap advanced evictedSeq: shard=%d global=%d", evictedAfterUpdate, cs.evictedSeqMax.Load())
@@ -1325,13 +1331,13 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 
 	s.mu.Lock()
 	evictedAfterNew := s.evictedSeq
-	verKNew := s.keyVer[txnKeyID{collection: "cap", docID: kNew}]
+	eKNew := s.keyVer[txnKeyID{collection: "cap", docID: kNew}]
 	s.mu.Unlock()
 	if evictedAfterNew != seq4 || cs.evictedSeqMax.Load() != seq4 {
 		t.Fatalf("new key at hard cap did not advance evictedSeq to %d: shard=%d global=%d", seq4, evictedAfterNew, cs.evictedSeqMax.Load())
 	}
-	if verKNew != seq4 {
-		t.Fatalf("kNew ver = %d, want %d", verKNew, seq4)
+	if eKNew == nil || eKNew.ver != seq4 {
+		t.Fatalf("kNew entry = %+v, want ver=%d", eKNew, seq4)
 	}
 
 	mgr.unregisterActiveTxn(oldTx)
@@ -1432,12 +1438,13 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		cs := getTxnCommitState(mgr)
 		s := &cs.shards[targetShard]
 		s.mu.Lock()
-		s.keyVer = map[txnKeyID]uint64{
-			{collection: "col", docID: k0}: 2,
-			{collection: "col", docID: k1}: 2,
+		s.keyVer = map[txnKeyID]*txnKeyVerEntry{
+			{collection: "col", docID: k0}: {ver: 2},
+			{collection: "col", docID: k1}: {ver: 2},
 		}
 		s.pruneAt = txnKeyVerShardMaxEntries // 1024 >> len(s.keyVer)=2 (below threshold!)
 		s.peakEntries = 2
+		cs.markShardDirty(targetShard)
 		s.mu.Unlock()
 		cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
 		mgr.txnSeq.Store(2)
@@ -1469,13 +1476,13 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		s.mu.Lock()
 		shardLen := len(s.keyVer)
 		shardEvicted := s.evictedSeq
-		verK2 := s.keyVer[txnKeyID{collection: "col", docID: k2}]
+		eK2 := s.keyVer[txnKeyID{collection: "col", docID: k2}]
 		s.mu.Unlock()
 		if shardEvicted != seq3 || cs.evictedSeqMax.Load() != seq3 {
 			t.Fatalf("expected hard eviction on below-threshold shard at global cap: shard=%d global=%d want=%d", shardEvicted, cs.evictedSeqMax.Load(), seq3)
 		}
-		if shardLen != 1 || verK2 != seq3 {
-			t.Fatalf("expected fresh shard with k2@%d: len=%d verK2=%d", seq3, shardLen, verK2)
+		if shardLen != 1 || eK2 == nil || eK2.ver != seq3 {
+			t.Fatalf("expected fresh shard with k2@%d: len=%d eK2=%+v", seq3, shardLen, eK2)
 		}
 
 		mgr.unregisterActiveTxn(oldTx)
@@ -1600,8 +1607,9 @@ func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
 	// 1. Verify cs.reset() discards oversized map backing based on peakEntries even when current len <= threshold.
 	cs := &txnCommitShardTable{}
 	s := &cs.shards[0]
-	s.keyVer = map[txnKeyID]uint64{{collection: "c", docID: "only-one"}: 5}
+	s.keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "c", docID: "only-one"}: {ver: 5}}
 	s.peakEntries = txnKeyVerShardMaxEntries + 500
+	cs.markShardDirty(0)
 	cs.totalKeyVer.Store(1)
 	cs.reset()
 	if s.keyVer != nil {
@@ -1720,6 +1728,70 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	if seen != nRows {
 		t.Fatalf("retained keyVer count for slab_pin = %d, want %d", seen, nRows)
 	}
+
+	// Now update EXISTING keys in s.keyVer via a second InsertBatch (delete then
+	// InsertBatch re-inserting the same IDs so the staged keys live in a brand-new
+	// idSlab and hit the exists == true branch in recordCommittedKeysIntoLockedShards).
+	delTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin delTx: %v", err)
+	}
+	for i := 0; i < nRows; i++ {
+		if _, err := delTx.Delete("slab_pin", ids[i]); err != nil {
+			_ = delTx.Abort()
+			t.Fatalf("Delete %d: %v", i, err)
+		}
+	}
+	if err := delTx.Commit(ctx); err != nil {
+		t.Fatalf("delTx Commit: %v", err)
+	}
+
+	writer2, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer2: %v", err)
+	}
+	if err := writer2.InsertBatch("slab_pin", ids, docs); err != nil {
+		_ = writer2.Abort()
+		t.Fatalf("writer2 InsertBatch: %v", err)
+	}
+	var slab2Start, slab2End uintptr
+	writer2.mu.Lock()
+	st2 := writer2.collections["slab_pin"]
+	for _, w := range st2.writes {
+		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
+		end := ptr + uintptr(len(w.docID))
+		if slab2Start == 0 || ptr < slab2Start {
+			slab2Start = ptr
+		}
+		if end > slab2End {
+			slab2End = end
+		}
+	}
+	writer2.mu.Unlock()
+	if err := writer2.Commit(ctx); err != nil {
+		t.Fatalf("writer2 Commit: %v", err)
+	}
+
+	seen2 := 0
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		for k := range s.keyVer {
+			if k.collection != "slab_pin" {
+				continue
+			}
+			seen2++
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(k.docID)))
+			if (ptr >= slabStart && ptr < slabEnd) || (ptr >= slab2Start && ptr < slab2End) {
+				s.mu.Unlock()
+				t.Fatalf("existing-key update replaced keyVer docID %q with slab pointer %#x", k.docID, ptr)
+			}
+		}
+		s.mu.Unlock()
+	}
+	if seen2 != nRows {
+		t.Fatalf("retained keyVer count after existing-key InsertBatch = %d, want %d", seen2, nRows)
+	}
 }
 
 func TestTxnRowLockShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
@@ -1799,6 +1871,7 @@ func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
 		}
 	}
 	clear(s0.inFlight)
+	cs.markShardDirty(0)
 	s0.mu.Unlock()
 
 	// Populate shard 1 with small peak (1) and drain to empty.
@@ -1807,6 +1880,7 @@ func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
 	s1.inFlight = map[txnKeyID]*txnInFlightSlot{{collection: "if_reset", docID: "small"}: slot}
 	s1.inFlightPeak = 1
 	clear(s1.inFlight)
+	cs.markShardDirty(1)
 	s1.mu.Unlock()
 
 	cs.reset()
@@ -1824,6 +1898,204 @@ func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
 	s1.mu.Unlock()
 	if !inFlight1NonNil {
 		t.Fatalf("small inFlight shard 1 map unexpectedly discarded on idle reset")
+	}
+}
+
+func TestTxnKeyVerCrossShardStaleReclaimAtGlobalCapW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(10)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	// Active transaction starts at seq 10, so entries with ver <= 10 on other
+	// shards are stale and reclaimable, while entries with ver > 10 are live.
+	activeTx := &Transaction{
+		manager:     mgr,
+		startSeq:    10,
+		collections: map[string]*txnCollectionState{"col": {name: "col"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(activeTx, activeTx.startSeq)
+
+	// Pick destination key on shard dstShard and stale keys on a different shard staleShard.
+	dstKey := "dst-live-key"
+	dstShard := txnKeyShardIndex("col", dstKey)
+	var liveKeyOnDst, staleKeyOnOther string
+	staleShard := (dstShard + 1) & (txnKeyVerShards - 1)
+	for i := 0; liveKeyOnDst == "" || staleKeyOnOther == ""; i++ {
+		cand := fmt.Sprintf("probe-%d", i)
+		idx := txnKeyShardIndex("col", cand)
+		if idx == dstShard && cand != dstKey && liveKeyOnDst == "" {
+			liveKeyOnDst = cand
+		} else if idx == staleShard && staleKeyOnOther == "" {
+			staleKeyOnOther = cand
+		}
+	}
+
+	cs := getTxnCommitState(mgr)
+	// Destination shard holds ONLY a live entry (ver 11 > 10) — cannot reclaim locally.
+	cs.shards[dstShard].mu.Lock()
+	cs.shards[dstShard].keyVer = map[txnKeyID]*txnKeyVerEntry{
+		{collection: "col", docID: liveKeyOnDst}: {ver: 11},
+	}
+	cs.shards[dstShard].pruneAt = txnKeyVerShardMaxEntries
+	cs.markShardDirty(dstShard)
+	cs.shards[dstShard].mu.Unlock()
+
+	// Other shard holds stale entries (ver 5 <= 10) — reclaimable via cross-shard TryLock pass.
+	cs.shards[staleShard].mu.Lock()
+	cs.shards[staleShard].keyVer = map[txnKeyID]*txnKeyVerEntry{
+		{collection: "col", docID: staleKeyOnOther}: {ver: 5},
+	}
+	cs.shards[staleShard].pruneAt = txnKeyVerShardMaxEntries
+	cs.markShardDirty(staleShard)
+	cs.shards[staleShard].mu.Unlock()
+
+	cs.totalKeyVer.Store(txnKeyVerHardMaxEntries)
+	mgr.txnSeq.Store(11)
+
+	writer := &Transaction{
+		manager:  mgr,
+		startSeq: 11,
+		collections: map[string]*txnCollectionState{
+			"col": {
+				name:      "col",
+				hasWrites: true,
+				writes: map[string]txnStagedWrite{
+					dstKey: {op: txnOpPut, docID: []byte(dstKey)},
+				},
+			},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(writer, writer.startSeq)
+
+	seq12 := mgr.txnSeq.Add(1)
+	writer.recordCommittedKeysLocked(seq12)
+	mgr.unregisterActiveTxn(writer)
+	mgr.activeTxnCount.Add(-1)
+
+	// Stale entry on staleShard must have been reclaimed and NO eviction watermark advanced.
+	if got := cs.evictedSeqMax.Load(); got != 0 {
+		t.Fatalf("premature global eviction despite reclaimable stale shard: evictedSeqMax=%d", got)
+	}
+	cs.shards[dstShard].mu.Lock()
+	dstEvicted := cs.shards[dstShard].evictedSeq
+	eDst := cs.shards[dstShard].keyVer[txnKeyID{collection: "col", docID: dstKey}]
+	eLive := cs.shards[dstShard].keyVer[txnKeyID{collection: "col", docID: liveKeyOnDst}]
+	cs.shards[dstShard].mu.Unlock()
+	if dstEvicted != 0 {
+		t.Fatalf("premature destination shard eviction: dstEvicted=%d", dstEvicted)
+	}
+	if eDst == nil || eDst.ver != seq12 {
+		t.Fatalf("dstKey not recorded after cross-shard reclaim: %+v", eDst)
+	}
+	if eLive == nil || eLive.ver != 11 {
+		t.Fatalf("live entry on destination shard was unexpectedly evicted: %+v", eLive)
+	}
+
+	cs.shards[staleShard].mu.Lock()
+	staleRemaining := len(cs.shards[staleShard].keyVer)
+	cs.shards[staleShard].mu.Unlock()
+	if staleRemaining != 0 {
+		t.Fatalf("stale shard entries not reclaimed: remaining=%d", staleRemaining)
+	}
+	if got := cs.totalKeyVer.Load(); got > txnKeyVerHardMaxEntries {
+		t.Fatalf("totalKeyVer exceeded cap: %d > %d", got, txnKeyVerHardMaxEntries)
+	}
+
+	mgr.unregisterActiveTxn(activeTx)
+	mgr.activeTxnCount.Add(-1)
+}
+
+func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "idle_dirty")
+	tbl := getRowLockTable(mgr)
+
+	// 1. Lone read-only transaction close must touch 0 shards on both tables.
+	// Hold locks on clean shards 7 (row locks) and 11 (commit keyVer); if reset
+	// swept all 64 shards it would block here.
+	roTx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin roTx: %v", err)
+	}
+	tbl.shards[7].mu.Lock()
+	tbl.commit.shards[11].mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- roTx.Abort()
+	}()
+	select {
+	case err := <-done:
+		tbl.commit.shards[11].mu.Unlock()
+		tbl.shards[7].mu.Unlock()
+		if err != nil {
+			t.Fatalf("roTx.Abort: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		tbl.commit.shards[11].mu.Unlock()
+		tbl.shards[7].mu.Unlock()
+		t.Fatalf("lone read-only transaction close blocked on clean shard mutex (full 64-shard sweep occurred)")
+	}
+
+	// 2. Dirty shards (watermarks, keyVer, oversized inFlight, oversized row-lock maps)
+	// must still be completely cleaned up when the last transaction closes.
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	// Dirty commit shard 3 with keyVer + evictedSeq + oversized empty inFlight.
+	cs := &tbl.commit
+	cs.shards[3].mu.Lock()
+	cs.shards[3].keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "idle_dirty", docID: "d1"}: {ver: 9}}
+	cs.shards[3].peakEntries = txnKeyVerShardMaxEntries + 10
+	cs.shards[3].evictedSeq = 9
+	cs.shards[3].inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
+	cs.shards[3].inFlightPeak = txnKeyVerShardMaxEntries + 10
+	cs.markShardDirty(3)
+	cs.shards[3].mu.Unlock()
+	cs.recordEvictedSeq(9)
+	cs.totalKeyVer.Add(1)
+
+	// Dirty row-lock shard 5 with oversized peak (> 1024) via real lock + release on abort.
+	const targetLocks = txnRowLockShardIdleResetPeakThreshold + 5
+	for i, n := 0, 0; n < targetLocks; i++ {
+		id := []byte(fmt.Sprintf("d5-%d", i))
+		if txnRowLockShardIndex(txnKeyID{collection: "idle_dirty", docID: string(id)}) != 5 {
+			continue
+		}
+		if acq, err := tx.LockKey(ctx, "idle_dirty", id, RowLockModeUpdate, false, false); err != nil || !acq {
+			_ = tx.Abort()
+			t.Fatalf("LockKey d5 #%d: acq=%v err=%v", n, acq, err)
+		}
+		n++
+	}
+
+	// Closing tx drops activeTxnCount to 0 -> triggers resetTxnVersionTrackingLocked().
+	if err := tx.Abort(); err != nil {
+		t.Fatalf("tx.Abort: %v", err)
+	}
+
+	cs.shards[3].mu.Lock()
+	kv3Nil := cs.shards[3].keyVer == nil
+	if3Nil := cs.shards[3].inFlight == nil
+	ev3 := cs.shards[3].evictedSeq
+	peak3 := cs.shards[3].peakEntries
+	ifPeak3 := cs.shards[3].inFlightPeak
+	cs.shards[3].mu.Unlock()
+	if !kv3Nil || !if3Nil || ev3 != 0 || peak3 != 0 || ifPeak3 != 0 {
+		t.Fatalf("dirty commit shard 3 not cleaned: kvNil=%v ifNil=%v ev=%d peak=%d ifPeak=%d", kv3Nil, if3Nil, ev3, peak3, ifPeak3)
+	}
+	if cs.evictedSeqMax.Load() != 0 || cs.totalKeyVer.Load() != 0 || cs.dirtyMask.Load() != 0 {
+		t.Fatalf("commit table not clean after reset: evictedMax=%d total=%d dirtyMask=%#x", cs.evictedSeqMax.Load(), cs.totalKeyVer.Load(), cs.dirtyMask.Load())
+	}
+
+	tbl.shards[5].mu.Lock()
+	locks5Nil := tbl.shards[5].locks == nil
+	peak5 := tbl.shards[5].peakEntries
+	tbl.shards[5].mu.Unlock()
+	if !locks5Nil || peak5 != 0 || tbl.dirtyMask.Load() != 0 {
+		t.Fatalf("dirty row-lock shard 5 not cleaned: locksNil=%v peak=%d dirtyMask=%#x", locks5Nil, peak5, tbl.dirtyMask.Load())
 	}
 }
 

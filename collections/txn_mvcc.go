@@ -196,9 +196,13 @@ const (
 	txnCollectionVerPruneThreshold = 1024
 )
 
+type txnKeyVerEntry struct {
+	ver uint64
+}
+
 type txnKeyVerShard struct {
 	mu           sync.Mutex
-	keyVer       map[txnKeyID]uint64
+	keyVer       map[txnKeyID]*txnKeyVerEntry
 	inFlight     map[txnKeyID]*txnInFlightSlot
 	pruneAt      int
 	peakEntries  int
@@ -209,7 +213,9 @@ type txnKeyVerShard struct {
 
 type txnCommitShardTable struct {
 	shards           [txnKeyVerShards]txnKeyVerShard
+	dirtyMask        atomic.Uint64
 	colVerMu         sync.Mutex
+	colVerDirty      atomic.Bool
 	inFlightCols     map[string]int
 	collectionVer    map[string]uint64
 	colVerPruneAt    int
@@ -266,6 +272,14 @@ func (cs *txnCommitShardTable) unlockShardMask(mask uint64) {
 	}
 }
 
+func (cs *txnCommitShardTable) markShardDirty(idx int) {
+	bit := uint64(1) << uint(idx)
+	if cs.dirtyMask.Load()&bit != 0 {
+		return
+	}
+	cs.dirtyMask.Or(bit)
+}
+
 func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 	for {
 		cur := cs.totalKeyVer.Load()
@@ -280,8 +294,8 @@ func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 
 func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
 	deleted := 0
-	for k, ver := range s.keyVer {
-		if ver <= minSeq {
+	for k, e := range s.keyVer {
+		if e == nil || e.ver <= minSeq {
 			delete(s.keyVer, k)
 			deleted++
 		}
@@ -292,7 +306,42 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 	return deleted
 }
 
-func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, newSeq uint64) int {
+func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx int, minSeq uint64) int {
+	reclaimed := 0
+	// 1. Prune any other shards already held by the caller in heldMask.
+	otherHeld := heldMask &^ (uint64(1) << uint(curIdx))
+	for m := otherHeld; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if len(other.keyVer) > 0 {
+			if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
+				updateShardPruneAtLocked(other)
+				reclaimed += deleted
+			}
+		}
+	}
+	// 2. Opportunistically prune dirty unlocked shards using non-blocking TryLock()
+	// so lock order is never violated and deadlock is impossible.
+	candidates := cs.dirtyMask.Load() &^ heldMask
+	for m := candidates; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		other := &cs.shards[idx]
+		if !other.mu.TryLock() {
+			continue
+		}
+		if len(other.keyVer) > 0 {
+			if deleted := cs.pruneStaleShardLocked(other, minSeq); deleted > 0 {
+				updateShardPruneAtLocked(other)
+				reclaimed += deleted
+			}
+		}
+		other.mu.Unlock()
+	}
+	return reclaimed
+}
+
+func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64) int {
+	cs.markShardDirty(idx)
 	freed := len(s.keyVer)
 	// Replace map with nil (rather than clear) so any multi-million-entry map
 	// bucket backing is released promptly to GC.
@@ -322,8 +371,11 @@ func updateShardPruneAtLocked(s *txnKeyVerShard) {
 }
 
 func (cs *txnCommitShardTable) reset() {
-	for i := range cs.shards {
-		s := &cs.shards[i]
+	mask := cs.dirtyMask.Swap(0)
+	var stillDirty uint64
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		s := &cs.shards[idx]
 		s.mu.Lock()
 		cleared := len(s.keyVer)
 		if cleared > txnKeyVerShardMaxEntries || s.peakEntries > txnKeyVerShardMaxEntries {
@@ -341,22 +393,43 @@ func (cs *txnCommitShardTable) reset() {
 		s.peakEntries = 0
 		s.evictedSeq = 0
 		s.pruneAt = 0
+		if len(s.inFlight) > 0 || s.inFlightPeak > txnKeyVerShardMaxEntries {
+			stillDirty |= uint64(1) << uint(idx)
+		}
 		s.mu.Unlock()
 	}
-	cs.colVerMu.Lock()
-	clear(cs.collectionVer)
-	cs.colVerPruneAt = 0
-	cs.colVerMu.Unlock()
-	cs.evictedSeqMax.Store(0)
-	cs.totalKeyVer.Store(0)
+	if stillDirty != 0 {
+		cs.dirtyMask.Or(stillDirty)
+	}
+	if cs.colVerDirty.Swap(false) {
+		cs.colVerMu.Lock()
+		clear(cs.collectionVer)
+		cs.colVerPruneAt = 0
+		cs.colVerMu.Unlock()
+	}
+	if cs.evictedSeqMax.Load() != 0 {
+		cs.evictedSeqMax.Store(0)
+	}
+	if mask != 0 || cs.totalKeyVer.Load() != 0 {
+		cs.totalKeyVer.Store(0)
+	}
 }
 
 type txnRowLockTable struct {
 	shards      [txnRowLockShards]txnRowLockShard
+	dirtyMask   atomic.Uint64
 	waitMu      sync.Mutex
 	waiting     map[*Transaction]txnRowLockWaiter
 	waiterCount atomic.Int64
 	commit      txnCommitShardTable
+}
+
+func (t *txnRowLockTable) markShardDirty(idx uint64) {
+	bit := uint64(1) << idx
+	if t.dirtyMask.Load()&bit != 0 {
+		return
+	}
+	t.dirtyMask.Or(bit)
 }
 
 var txnManagerCommitState sync.Map // *CollectionManager -> *txnCommitShardTable (fallback for mock managers with nil db/nativeJSON)
@@ -504,7 +577,8 @@ func (t *txnRowLockTable) tryAcquireCore(key txnKeyID, tx *Transaction, mode Row
 }
 
 func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, mode RowLockMode, checkDeadlock bool, needWaitCh bool) (acquired bool, waitCh <-chan struct{}, deadlock bool, closed bool) {
-	s := &t.shards[txnRowLockShardIndex(key)]
+	shardIdx := txnRowLockShardIndex(key)
+	s := &t.shards[shardIdx]
 	s.mu.Lock()
 	if s.retired {
 		s.mu.Unlock()
@@ -522,6 +596,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 		if n := len(s.locks); n > s.peakEntries {
 			s.peakEntries = n
 		}
+		t.markShardDirty(shardIdx)
 		s.mu.Unlock()
 		return true, nil, false, false
 	}
@@ -778,14 +853,27 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 }
 
 func (t *txnRowLockTable) resetIdleOversized() {
-	for i := range t.shards {
-		s := &t.shards[i]
+	mask := t.dirtyMask.Swap(0)
+	if mask == 0 {
+		return
+	}
+	var stillDirty uint64
+	for m := mask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		s := &t.shards[idx]
 		s.mu.Lock()
-		if len(s.locks) == 0 && s.peakEntries > txnRowLockShardIdleResetPeakThreshold {
-			s.locks = nil
-			s.peakEntries = 0
+		if len(s.locks) == 0 {
+			if s.peakEntries > txnRowLockShardIdleResetPeakThreshold {
+				s.locks = nil
+				s.peakEntries = 0
+			}
+		} else {
+			stillDirty |= uint64(1) << uint(idx)
 		}
 		s.mu.Unlock()
+	}
+	if stillDirty != 0 {
+		t.dirtyMask.Or(stillDirty)
 	}
 }
 
@@ -808,6 +896,7 @@ func (t *txnRowLockTable) wakeAllAndClear() {
 		s.peakEntries = 0
 		s.mu.Unlock()
 	}
+	t.dirtyMask.Store(0)
 	t.waitMu.Lock()
 	clear(t.waiting)
 	t.waiterCount.Store(0)
@@ -4215,7 +4304,7 @@ func (tx *Transaction) checkKeyVersionConflictShardLocked(s *txnKeyVerShard, col
 		return true
 	}
 	if s.keyVer != nil {
-		if ver, ok := s.keyVer[txnKeyID{collection: colName, docID: docKey}]; ok && ver > baseSeq {
+		if e, ok := s.keyVer[txnKeyID{collection: colName, docID: docKey}]; ok && e != nil && e.ver > baseSeq {
 			return true
 		}
 	}
@@ -4254,10 +4343,11 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 		s.mu.Lock()
 		cs.pruneStaleShardLocked(s, minSeq)
 		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
-			cs.hardEvictShardLocked(s, newSeq)
+			cs.hardEvictShardLocked(s, i, newSeq)
 		} else {
 			updateShardPruneAtLocked(s)
 		}
+		cs.markShardDirty(i)
 		s.mu.Unlock()
 	}
 	cs.colVerMu.Lock()
@@ -4271,10 +4361,11 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 	} else {
 		cs.colVerPruneAt = txnCollectionVerPruneThreshold
 	}
+	cs.colVerDirty.Store(true)
 	cs.colVerMu.Unlock()
 }
 
-func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, newSeq uint64) {
+func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, heldShardMask uint64, newSeq uint64) {
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			continue
@@ -4289,16 +4380,18 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 					continue
 				}
 			}
-			s := &cs.shards[txnKeyShardIndex(colName, docKey)]
+			shardIdx := txnKeyShardIndex(colName, docKey)
+			s := &cs.shards[shardIdx]
 			if s.keyVer != nil {
-				if _, exists := s.keyVer[k]; exists {
-					// Go maps preserve the existing stored key string on value
-					// update; because every new key is cloned below on !exists,
-					// updating in place never pins an InsertBatch idSlab.
-					s.keyVer[k] = newSeq
+				if e, exists := s.keyVer[k]; exists && e != nil {
+					// Mutate the entry pointer in place so Go 1.26 map
+					// assignment never replaces the cloned stored key string
+					// with an InsertBatch idSlab slice.
+					e.ver = newSeq
 					continue
 				}
 			}
+			cs.markShardDirty(shardIdx)
 			if s.pruneAt == 0 {
 				s.pruneAt = txnKeyVerShardMaxEntries
 			}
@@ -4316,9 +4409,12 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 					updateShardPruneAtLocked(s)
 					reserved = cs.tryReserveKeyVerSlot()
 				}
+				if !reserved && cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, minSeq) > 0 {
+					reserved = cs.tryReserveKeyVerSlot()
+				}
 			}
 			if !reserved {
-				if cs.hardEvictShardLocked(s, newSeq) > 0 {
+				if cs.hardEvictShardLocked(s, shardIdx, newSeq) > 0 {
 					reserved = cs.tryReserveKeyVerSlot()
 				}
 			}
@@ -4330,12 +4426,12 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				continue
 			}
 			if s.keyVer == nil {
-				s.keyVer = make(map[txnKeyID]uint64, 16)
+				s.keyVer = make(map[txnKeyID]*txnKeyVerEntry, 16)
 			}
 			// Clone docID on new key insert so a surviving keyVer entry cannot
 			// retain an entire InsertBatch idSlab after tx closes.
 			ownedKey := txnKeyID{collection: k.collection, docID: strings.Clone(k.docID)}
-			s.keyVer[ownedKey] = newSeq
+			s.keyVer[ownedKey] = &txnKeyVerEntry{ver: newSeq}
 			if n := len(s.keyVer); n > s.peakEntries {
 				s.peakEntries = n
 			}
@@ -4363,9 +4459,11 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 			cs.colVerPruneAt = txnCollectionVerPruneThreshold
 		}
 	}
+	wroteCol := false
 	for colName, st := range tx.collections {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			cs.collectionVer[colName] = newSeq
+			wroteCol = true
 			continue
 		}
 		if st.hasWrites && len(st.writes) > 0 {
@@ -4381,8 +4479,12 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 			}
 			if wroteAny {
 				cs.collectionVer[colName] = newSeq
+				wroteCol = true
 			}
 		}
+	}
+	if wroteCol {
+		cs.colVerDirty.Store(true)
 	}
 }
 
@@ -4413,7 +4515,7 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	}
 	if writeShardMask != 0 {
 		cs.lockShardMask(writeShardMask)
-		tx.recordCommittedKeysIntoLockedShards(cs, newSeq)
+		tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
 		cs.unlockShardMask(writeShardMask)
 	}
 	cs.colVerMu.Lock()
@@ -4726,6 +4828,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					if n := len(s.inFlight); n > s.inFlightPeak {
 						s.inFlightPeak = n
 					}
+					cs.markShardDirty(idx)
 					reservedKeys = append(reservedKeys, k)
 				}
 			}
@@ -4763,7 +4866,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					recordedNow = true
 					newSeq = m.txnSeq.Add(1)
 					if m.activeTxnCount.Load() > 1 {
-						tx.recordCommittedKeysIntoLockedShards(cs, newSeq)
+						tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
 					}
 				}
 				for _, k := range reservedKeys {

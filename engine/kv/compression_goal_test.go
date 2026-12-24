@@ -317,7 +317,10 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		}
 
 		// Reopen backend with explicit CompressionGoalReadLatency: must override
-		// persisted format.json ZSTD and rewrite all segments to MinLZ.
+		// persisted format.json ZSTD and rewrite all segments to a fast
+		// non-ZSTD block codec (MinLZ/LZ4/Snappy; BalanceReadLatency weights
+		// measured decode latency, so LZ4 legitimately beats MinLZ on hosts
+		// where its decode timing is lower).
 		backendOpts := OptionsFor(ProfileCommandWALDurable, dir)
 		backendOpts.ValueLog.CompressionGoal = CompressionGoalReadLatency
 		be, closeFn, err := OpenBackend(backendOpts)
@@ -367,8 +370,9 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 			t.Fatalf("closeFn(read_latency): %v", err)
 		}
 		after := scanValueVlogCodecs(t, dir)
-		if after.minlzFiles == 0 || after.zstdFiles != 0 {
-			t.Fatalf("after OpenBackend(read_latency) rewrite+gc: expected MinLZ-only value_vlog, got %+v (rewrite=%+v gc=%+v)", after, rewriteStats, gcStats)
+		fastFiles := after.minlzFiles + after.lz4Files + after.snappyFiles
+		if fastFiles == 0 || after.zstdFiles != 0 {
+			t.Fatalf("after OpenBackend(read_latency) rewrite+gc: expected fast non-ZSTD-only value_vlog (minlz/lz4/snappy), got %+v (rewrite=%+v gc=%+v)", after, rewriteStats, gcStats)
 		}
 
 		// Reopen via OpenBackend with TREEDB_COMPRESSION_GOAL=storage_dense env override:
@@ -416,7 +420,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 			t.Fatalf("closeEnvFn(storage_dense): %v", err)
 		}
 		afterEnv := scanValueVlogCodecs(t, dir)
-		if afterEnv.zstdFiles == 0 || afterEnv.minlzFiles != 0 {
+		if afterEnv.zstdFiles == 0 || afterEnv.minlzFiles != 0 || afterEnv.lz4Files != 0 || afterEnv.snappyFiles != 0 {
 			t.Fatalf("after OpenBackend(env storage_dense) rewrite+gc: expected ZSTD-only value_vlog, got %+v (rewrite=%+v gc=%+v)", afterEnv, envRewriteStats, envGCStats)
 		}
 		t.Setenv("TREEDB_COMPRESSION_GOAL", "")

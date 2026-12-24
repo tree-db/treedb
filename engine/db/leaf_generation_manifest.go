@@ -552,51 +552,60 @@ func (db *DB) noteLeafGenerationPendingFileIDs(currentFileID uint32, commitSeq u
 			return nil
 		}
 	}
-	db.durablePublishMu.Lock()
-	defer db.durablePublishMu.Unlock()
-	// An in-flight successor can consume the IDs before we get the gate.
-	// Copy them only once, after acquiring publication ownership.
-	pending := db.snapshotLeafGenerationPendingFileIDs(currentFileID)
-	if len(pending) == 0 {
-		return nil
-	}
-	batch := make([]uint32, 0, len(pending))
-	batchCommitSeq := uint64(0)
-	flushBatch := func() error {
-		if len(batch) == 0 {
+	var sealedToPersist []uint32
+	flushErr := func() error {
+		db.durablePublishMu.Lock()
+		defer db.durablePublishMu.Unlock()
+		// An in-flight successor can consume the IDs before we get the gate.
+		// Copy them only once, after acquiring publication ownership.
+		pending := db.snapshotLeafGenerationPendingFileIDs(currentFileID)
+		if len(pending) == 0 {
 			return nil
 		}
-		flushed := append([]uint32(nil), batch...)
-		if err := db.noteLeafGenerationWritableFileIDs(flushed, batchCommitSeq); err != nil {
-			return err
-		}
-		db.clearLeafGenerationPendingFileIDs(flushed)
-		batch = batch[:0]
-		batchCommitSeq = 0
-		return nil
-	}
-	for _, item := range pending {
-		itemCommitSeq := item.commitSeq
-		if itemCommitSeq == 0 {
-			itemCommitSeq = commitSeq
-		}
-		if itemCommitSeq == 0 {
-			continue
-		}
-		if batchCommitSeq != 0 && itemCommitSeq != batchCommitSeq {
-			if err := flushBatch(); err != nil {
+		batch := make([]uint32, 0, len(pending))
+		batchCommitSeq := uint64(0)
+		flushBatch := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			flushed := append([]uint32(nil), batch...)
+			sealed, err := db.noteLeafGenerationWritableFileIDsLocked(flushed, batchCommitSeq)
+			if err != nil {
 				return err
 			}
+			sealedToPersist = append(sealedToPersist, sealed...)
+			db.clearLeafGenerationPendingFileIDs(flushed)
+			batch = batch[:0]
+			batchCommitSeq = 0
+			return nil
 		}
-		if batchCommitSeq == 0 {
-			batchCommitSeq = itemCommitSeq
+		for _, item := range pending {
+			itemCommitSeq := item.commitSeq
+			if itemCommitSeq == 0 {
+				itemCommitSeq = commitSeq
+			}
+			if itemCommitSeq == 0 {
+				continue
+			}
+			if batchCommitSeq != 0 && itemCommitSeq != batchCommitSeq {
+				if err := flushBatch(); err != nil {
+					return err
+				}
+			}
+			if batchCommitSeq == 0 {
+				batchCommitSeq = itemCommitSeq
+			}
+			batch = append(batch, item.rawFileID)
 		}
-		batch = append(batch, item.rawFileID)
+		return flushBatch()
+	}()
+	for _, rawFileID := range sealedToPersist {
+		// Persist after releasing durablePublishMu because disk extent
+		// validation calls tryCaptureRecoverableRootSet, which acquires
+		// durablePublishMu.
+		_, _ = db.persistLeafGenerationRecordLengthIndex(rawFileID)
 	}
-	if err := flushBatch(); err != nil {
-		return err
-	}
-	return nil
+	return flushErr
 }
 
 func noteLeafGenerationWritableFileIDsInManifest(manifest *leafGenerationManifest, fileIDs []uint32, commitSeq uint64) ([]uint32, bool, error) {
@@ -777,37 +786,8 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 }
 
 func (db *DB) noteLeafGenerationWritableFileIDs(fileIDs []uint32, commitSeq uint64) error {
-	if db == nil || commitSeq == 0 || len(fileIDs) == 0 {
-		return nil
-	}
-	db.mu.RLock()
-	baseManifest := db.leafGenerationManifest
-	db.mu.RUnlock()
-	if baseManifest == nil {
-		return nil
-	}
-	registrable, err := db.filterLeafGenerationRegistrableRawFileIDs(baseManifest, fileIDs)
+	sealedFileIDs, err := db.noteLeafGenerationWritableFileIDsLocked(fileIDs, commitSeq)
 	if err != nil {
-		return err
-	}
-	if len(registrable) == 0 {
-		return nil
-	}
-	nextManifest := baseManifest.clone()
-	sealedFileIDs, changedAny, err := noteLeafGenerationWritableFileIDsInManifest(nextManifest, registrable, commitSeq)
-	if err != nil {
-		return err
-	}
-	if !changedAny {
-		return nil
-	}
-	if err := db.replaceLeafGenerationManifest(nextManifest); err != nil {
-		return err
-	}
-	db.mu.Lock()
-	db.setLeafGenerationManifestLocked(nextManifest)
-	db.mu.Unlock()
-	if err := db.publishLeafGenerationState(false); err != nil {
 		return err
 	}
 	for _, rawFileID := range sealedFileIDs {
@@ -815,6 +795,46 @@ func (db *DB) noteLeafGenerationWritableFileIDs(fileIDs []uint32, commitSeq uint
 		_, _ = db.persistLeafGenerationRecordLengthIndex(rawFileID)
 	}
 	return nil
+}
+
+// noteLeafGenerationWritableFileIDsLocked registers fileIDs in the manifest and
+// returns newly sealed raw file IDs whose record-length indexes must be
+// persisted AFTER releasing db.durablePublishMu.
+func (db *DB) noteLeafGenerationWritableFileIDsLocked(fileIDs []uint32, commitSeq uint64) ([]uint32, error) {
+	if db == nil || commitSeq == 0 || len(fileIDs) == 0 {
+		return nil, nil
+	}
+	db.mu.RLock()
+	baseManifest := db.leafGenerationManifest
+	db.mu.RUnlock()
+	if baseManifest == nil {
+		return nil, nil
+	}
+	registrable, err := db.filterLeafGenerationRegistrableRawFileIDs(baseManifest, fileIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(registrable) == 0 {
+		return nil, nil
+	}
+	nextManifest := baseManifest.clone()
+	sealedFileIDs, changedAny, err := noteLeafGenerationWritableFileIDsInManifest(nextManifest, registrable, commitSeq)
+	if err != nil {
+		return nil, err
+	}
+	if !changedAny {
+		return nil, nil
+	}
+	if err := db.replaceLeafGenerationManifest(nextManifest); err != nil {
+		return nil, err
+	}
+	db.mu.Lock()
+	db.setLeafGenerationManifestLocked(nextManifest)
+	db.mu.Unlock()
+	if err := db.publishLeafGenerationState(false); err != nil {
+		return nil, err
+	}
+	return sealedFileIDs, nil
 }
 
 func (db *DB) noteLeafGenerationWritableFileID(fileID uint32, commitSeq uint64) error {

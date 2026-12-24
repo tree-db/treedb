@@ -628,3 +628,58 @@ func TestLeafGenerationPackSelect_InBudgetPositiveDeadPreferredOverOversizeAndCo
 		}
 	}
 }
+
+func TestLeafGenerationPackSelect_BoundedOptimizesWithPositiveDeadConsolidationCandidates(t *testing.T) {
+	// Regular candidate copies 10 MiB to reclaim 256 KiB; two consolidation-tagged
+	// candidates each copy 5 MiB to reclaim 160 KiB (320 KiB total within the
+	// 10 MiB / 2-generation budget). Bounded selection must pick [2 3].
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		ConsolidationCandidates: 2,
+		ExpectedReclaimBytes:    (256 + 160 + 160) << 10,
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID: 1,
+				State:        leafGenerationStateSealed,
+				BytesTotal:   (10 << 20) + (256 << 10),
+				BytesLive:    10 << 20,
+				BytesDead:    256 << 10,
+				BytesToCopy:  10 << 20,
+				Eligible:     true,
+			},
+			{
+				GenerationID:          2,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (5 << 20) + (160 << 10),
+				BytesLive:             5 << 20,
+				BytesDead:             160 << 10,
+				BytesToCopy:           5 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+			{
+				GenerationID:          3,
+				State:                 leafGenerationStateSealed,
+				BytesTotal:            (5 << 20) + (160 << 10),
+				BytesLive:             5 << 20,
+				BytesDead:             160 << 10,
+				BytesToCopy:           5 << 20,
+				Eligible:              true,
+				ConsolidationEligible: true,
+			},
+		},
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             2,
+		MaxBytesToCopy:             10 << 20,
+		MinExpectedReclaimBytes:    192 << 10,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 2 || sel.GenerationIDs[0] != 2 || sel.GenerationIDs[1] != 3 {
+		t.Fatalf("selected %v, want [2 3] (320 KiB > 256 KiB within budget)", sel.GenerationIDs)
+	}
+}

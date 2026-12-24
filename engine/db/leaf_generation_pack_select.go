@@ -115,7 +115,16 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		if !hasPositiveDeadExcluded {
 			positiveDeadConsolidationCands = nil
 		}
-		evalPlan.Candidates = reclaimCands
+		if opts.MaxGenerations > 0 && len(positiveDeadConsolidationCands) > 0 {
+			// Bounded selection optimizes over all subsets within MaxGenerations
+			// and MaxBytesToCopy while enforcing reclaim thresholds, so include
+			// positive-dead consolidation candidates directly (keeping zero-dead
+			// candidates as optional add-ons or standalone consolidation).
+			evalPlan.Candidates = positiveDeadConsolidationCands
+			positiveDeadConsolidationCands = nil
+		} else {
+			evalPlan.Candidates = reclaimCands
+		}
 	}
 	inBudgetOpts := opts
 	if len(positiveDeadConsolidationCands) > 0 {

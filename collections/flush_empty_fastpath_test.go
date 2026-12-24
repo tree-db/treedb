@@ -211,12 +211,15 @@ func TestEnsureQueryReadyColumnGeneration_SkipFlushAvoidsDuplicateFlush(t *testi
 	var meta CollectionMeta
 	if err := json.Unmarshal([]byte(`{
 		"name": "qr_skip_flush",
+		"text_indexes": [
+			{"name": "idx_txt_cat", "fields": [{"field": "category"}]}
+		],
 		"options": {
 			"document_format": "json",
-			"primary_layout": "column_shredded",
+			"buffered_indexed_writes": true,
 			"column_store": {
 				"enabled": true,
-				"retained_payload": "none",
+				"retained_payload": "full",
 				"columns": [
 					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
 					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
@@ -296,13 +299,19 @@ func TestEnsureQueryReadyColumnGeneration_SkipFlushAvoidsDuplicateFlush(t *testi
 		t.Fatalf("ensurePinnedQueryReadyFiles(skipFlush=false) after unlock: %v", prepErr)
 	}
 
-	// 3. Unflushed buffered writes must still become visible to RunColumnAnalyticalQuery
-	// via its single upfront flushBufferedWrites() call.
+	// 3. Genuinely buffered (unflushed) writes must become visible to
+	// RunColumnAnalyticalQuery via its single upfront flushBufferedWrites() call.
 	if _, err := col.InsertBatch(
 		[][]byte{[]byte("r3")},
 		[][]byte{[]byte(`{"tenant_id":"t1","category":"books","amount":30}`)},
 	); err != nil {
 		t.Fatalf("InsertBatch(buffered): %v", err)
+	}
+	domain.mu.RLock()
+	pending := domain.count
+	domain.mu.RUnlock()
+	if pending == 0 {
+		t.Fatalf("expected InsertBatch(buffered) to stage pending writes in writeDomain before RunColumnAnalyticalQuery")
 	}
 	req := ColumnPhysicalQueryRequest{
 		Kind:        ColumnPhysicalQueryGroupCount,

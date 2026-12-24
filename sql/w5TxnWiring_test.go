@@ -827,20 +827,21 @@ func TestW5Txn_ExecuteSelectInTx_SlabsAndArenaIsolation(t *testing.T) {
 func TestW5Txn_SelectSlabUnits(t *testing.T) {
 	t.Run("value_row_slab_bounds_and_isolation", func(t *testing.T) {
 		slab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
+		var unused int64
 		// 1st row: standalone exact slice.
-		r0 := slab.allocRow(1024, 64<<20, 0)
+		r0 := slab.allocRow(1024, 64<<20, 0, &unused)
 		if len(r0) != 3 || cap(r0) != 3 {
 			t.Fatalf("row 0 len/cap = %d/%d, want 3/3", len(r0), cap(r0))
 		}
-		if slab.buf != nil {
-			t.Fatalf("row 0 unexpectedly allocated chunk buf")
+		if slab.buf != nil || unused != 0 {
+			t.Fatalf("row 0 unexpectedly allocated chunk buf (unused=%d)", unused)
 		}
 		// Rows 2..1024: bounded chunked slices with 3-index cap == width.
 		rows := make([][]query.Value, 1024)
 		rows[0] = r0
 		rows[0][0] = query.Int64Value(0)
 		for i := 1; i < 1024; i++ {
-			r := slab.allocRow(1024-i, 64<<20, 0)
+			r := slab.allocRow(1024-i, 64<<20, 0, &unused)
 			if len(r) != 3 || cap(r) != 3 {
 				t.Fatalf("row %d len/cap = %d/%d, want 3/3", i, len(r), cap(r))
 			}
@@ -848,6 +849,9 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 			r[1] = query.Int64Value(int64(i * 10))
 			r[2] = query.BoolValue(i%2 == 0)
 			rows[i] = r
+		}
+		if unused != 0 {
+			t.Fatalf("expected 0 unused bytes after filling exact 1024 rows, got %d", unused)
 		}
 		// Appending to row i must NOT clobber row i+1 (enforced by 3-index cap).
 		_ = append(rows[1], query.Int64Value(999999))
@@ -863,15 +867,16 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 
 	t.Run("id_byte_slab_bounds_and_isolation", func(t *testing.T) {
 		slab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
-		id0 := slab.copyOwned([]byte("id-0000"), 1024, 64<<20, 0)
-		if string(id0) != "id-0000" || slab.buf != nil {
-			t.Fatalf("first ID should use standalone copy, got %q buf=%v", id0, slab.buf != nil)
+		var unused int64
+		id0 := slab.copyOwned([]byte("id-0000"), 1024, 64<<20, 0, &unused)
+		if string(id0) != "id-0000" || slab.buf != nil || unused != 0 {
+			t.Fatalf("first ID should use standalone copy, got %q buf=%v unused=%d", id0, slab.buf != nil, unused)
 		}
 		ids := make([][]byte, 1024)
 		ids[0] = id0
 		for i := 1; i < 1024; i++ {
 			src := []byte(fmt.Sprintf("id-%04d", i))
-			copied := slab.copyOwned(src, 1024-i, 64<<20, 0)
+			copied := slab.copyOwned(src, 1024-i, 64<<20, 0, &unused)
 			if len(copied) != len(src) || cap(copied) != len(src) {
 				t.Fatalf("id %d len/cap = %d/%d, want %d/%d", i, len(copied), cap(copied), len(src), len(src))
 			}
@@ -896,7 +901,7 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		rows := make([][]query.Value, n)
 		weaks := make([]weak.Pointer[byte], n)
 		for i := 0; i < n; i++ {
-			r := slab.allocRow(n-i, 64<<20, 0)
+			r := slab.allocRow(n-i, 64<<20, 0, nil)
 			buf := make([]byte, 8192)
 			buf[0] = byte(i + 1)
 			r[0] = query.Int64Value(int64(i))
@@ -937,12 +942,13 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 	t.Run("sparse_compaction_respects_memory_budget", func(t *testing.T) {
 		projSlab := txValueRowSlab{width: 2, nextChunkRows: txSelectMinValueChunkRows}
 		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
+		var unused int64
 		var rows [32]query.Row
 		for i := 0; i < len(rows); i++ {
-			vals := projSlab.allocRow(len(rows)-i, 64<<20, 0)
+			vals := projSlab.allocRow(len(rows)-i, 64<<20, 0, &unused)
 			vals[0] = query.Int64Value(int64(i))
 			vals[1] = query.StringValue(fmt.Sprintf("v-%02d", i))
-			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, 64<<20, 0)
+			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, 64<<20, 0, &unused)
 			rows[i] = query.Row{ID: id, Values: vals}
 		}
 		// Keep 2 sparse rows from different allocations (standalone row 0 + chunk row 31).
@@ -973,6 +979,87 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 			t.Fatalf("compacted rows mismatch: %+v", tightOut)
 		}
 	})
+
+	t.Run("shared_unused_budget_zero_double_counting", func(t *testing.T) {
+		valSize := int64(unsafe.Sizeof(query.Value{}))
+		projSlab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
+		orderSlab := txValueRowSlab{width: 1, nextChunkRows: txSelectMinValueChunkRows}
+		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
+		var memUsed, unused int64
+		var standaloneBytes int64
+
+		for i := 0; i < 64; i++ {
+			id := []byte(fmt.Sprintf("key-%04d", i))
+			vals := projSlab.allocRow(0, 64<<20, memUsed, &unused)
+			ord := orderSlab.allocRow(0, 64<<20, memUsed, &unused)
+			ownID := idSlab.copyOwned(id, 0, 64<<20, memUsed, &unused)
+			if i == 0 {
+				standaloneBytes += int64(len(vals)+len(ord))*valSize + int64(len(ownID))
+			}
+			// Simulate row admission charging exactly the populated row slots + ID bytes.
+			memUsed += int64(len(vals)+len(ord))*valSize + int64(len(ownID))
+
+			wantTotal := standaloneBytes + (projSlab.allocatedVals+orderSlab.allocatedVals)*valSize + idSlab.allocatedBytes
+			if gotTotal := memUsed + unused; gotTotal != wantTotal {
+				t.Fatalf("row %d: memUsed(%d)+unused(%d)=%d, want exact backing total %d", i, memUsed, unused, gotTotal, wantTotal)
+			}
+		}
+	})
+}
+
+func TestW5Txn_ExecuteSelectInTx_ThreeSlabsTightBudgetAccounting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openW5TxnTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tight_slab_t (id INT PRIMARY KEY, sort_key INT, payload TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	bigPayload := strings.Repeat("x", 5000)
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO tight_slab_t (id, sort_key, payload) VALUES (1, 2, 'a'), (2, 1, '%s')`, bigPayload)); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	col, err := conn.mgr.OpenCollection("tight_slab_t")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// General scan (remainingHint=0) with ORDER BY grows projSlab (width=3),
+	// orderSlab (width=1), and idSlab on the 2nd matched row while the 2nd
+	// row's 5000-byte payload nearly exhausts MaxMemoryBytes=6000.
+	stmt, err := ParseUncached(`SELECT id, sort_key, payload FROM tight_slab_t WHERE id > 0 ORDER BY sort_key`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sel := stmt.(*SelectStmt)
+
+	tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Logical 2-row memUsed is ~5785 bytes, but the 3 chunks allocated on row 2
+	// reserve ~2893 bytes of unused backing capacity (~8678 bytes total > 6000).
+	// Charging unused slab capacity must reject MaxMemoryBytes=6000.
+	_, _, err = executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 6000})
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("MaxMemoryBytes=6000 err = %v, want ErrMemoryLimitExceeded (unused 3-slab capacity must be charged)", err)
+	}
+
+	// With enough budget for both logical rows + unused chunk capacity, it succeeds.
+	_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 12000})
+	if err != nil {
+		t.Fatalf("MaxMemoryBytes=12000 err = %v, want nil", err)
+	}
+	if len(res.Rows) != 2 || res.Rows[0].Values[0].I64 != 2 || res.Rows[1].Values[0].I64 != 1 {
+		t.Fatalf("unexpected rows: len=%d", len(res.Rows))
+	}
+	if got := res.Rows[0].Values[2].AsString(); got != bigPayload {
+		t.Fatalf("row 2 payload len = %d, want %d", len(got), len(bigPayload))
+	}
 }
 
 func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {

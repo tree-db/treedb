@@ -1005,7 +1005,7 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context
 		return nil, err
 	}
 	result, err := db.maintenanceReachabilityScan(ctx, snapshot, maintenanceReachabilityScanOptions{
-		Collectors:                maintenanceReachabilityValueLogRefCounts,
+		Collectors:                maintenanceReachabilityValueLogSegments,
 		PreDiscoveredVisibleRoots: preflight.roots,
 	})
 	if err != nil {

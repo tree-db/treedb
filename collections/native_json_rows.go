@@ -700,13 +700,19 @@ func (t *NativeJSONTxn) refillNativeJSONScalarArena(g *nativeJSONTxnBinding, byt
 				caps = spec
 			} else {
 				// Below the speculative headroom margin, still try a bounded
-				// packed refill (up to 4 KiB per backing) for small uniform
-				// scalar values and deterministic slice headers so per-row
-				// allocator rounding does not inflate total charge, while
-				// keeping large single byte payloads exact to avoid unused tail.
+				// packed refill (up to 4 KiB spare per backing) when packing
+				// strictly reduces COW charge compared to equivalent per-row
+				// exact refills, keeping exact-size ErrCOWCapacity fallback.
 				bufSpare := 0
-				if bytesCount <= 256 {
-					bufSpare = 4 << 10
+				if bytesCount > 0 {
+					packedBufCap := nativeJSONScalarRefillCapacityWithLimit(bytesCount, cap(arena.buf)-len(arena.buf), specRows, 1, 4<<10)
+					if packedBufRows := packedBufCap / bytesCount; packedBufRows > 1 {
+						exactRowBuf := memtable.COWAllocationCharge(uint64(bytesCount))
+						if uint64(packedBufRows) <= ^uint64(0)/exactRowBuf &&
+							memtable.COWAllocationCharge(uint64(packedBufCap)) < uint64(packedBufRows)*exactRowBuf {
+							bufSpare = 4 << 10
+						}
+					}
 				}
 				packed := capacitiesWithLimits(specRows, bufSpare, 4<<10)
 				if packed != exact {
@@ -2262,32 +2268,6 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			}
 		}
 	}
-	preAdmittedCallbackClone := false
-	if prefetched && !primaryOnlyBSONSet && len(g.rows.rows) == len(items) {
-		var totalCloneCharge uint64
-		overflow := false
-		for j := range g.rows.rows {
-			row := &g.rows.rows[j]
-			if row.current == nil {
-				continue
-			}
-			c := memtable.COWAllocationCharge(uint64(len(row.current)))
-			if c > ^uint64(0)-totalCloneCharge {
-				overflow = true
-				break
-			}
-			totalCloneCharge += c
-		}
-		if !overflow {
-			if totalCloneCharge == 0 {
-				preAdmittedCallbackClone = true
-			} else if admitErr := t.admitStage(g, totalCloneCharge); admitErr == nil {
-				preAdmittedCallbackClone = true
-			} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
-				return nil, admitErr
-			}
-		}
-	}
 	var singleDocInput [1][]byte
 	isJSONFormat := !primaryOnlyBSONSet && !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
 	for i := range items {
@@ -2329,10 +2309,15 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			document, modified, err = callCollectionUpdateCallback(item.Update, row.current)
 		} else {
 			// A callback may mutate its input. It never receives the retained overlay.
-			if !preAdmittedCallbackClone {
-				if err = t.admitRowDocument(g, row.id, row.current); err != nil {
+			// Admit only this row's clone charge right before its callback (prefetched
+			// IDs were already admitted up front) so later rows never consume headroom
+			// before earlier callbacks run.
+			if prefetched {
+				if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(row.current)))); err != nil {
 					return nil, err
 				}
+			} else if err = t.admitRowDocument(g, row.id, row.current); err != nil {
+				return nil, err
 			}
 			document, modified, err = callCollectionUpdateCallback(item.Update, bytes.Clone(row.current))
 		}

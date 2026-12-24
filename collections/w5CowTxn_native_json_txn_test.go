@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
@@ -492,6 +493,104 @@ func TestW5CowTxnNativeJSONTxnUpdateBatchDuplicateIDAndTightBudget(t *testing.T)
 	if err := txCheck.Close(); err != nil {
 		t.Fatal(err)
 	}
+
+	// 3. Per-callback clone admission ordering: with 2 prefetched rows where row 0
+	//    replaces a 4 KiB document and row 1 returns a sentinel error, row 1's clone
+	//    charge MUST NOT be pre-reserved before row 0's callback & replacement run,
+	//    so under a tight budget row 0's replacement succeeds and row 1 returns its
+	//    sentinel error (not ErrCOWCapacity on row 0).
+	bigInit := []byte(`{"id":900,"p":"` + strings.Repeat("m", 4096-19) + `"}`)
+	bigRepl := []byte(`{"id":900,"p":"` + strings.Repeat("r", 4096-19) + `"}`)
+	seedBig, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigIDs := [][]byte{[]byte("cb-ord-0"), []byte("cb-ord-1")}
+	if err := seedBig.InsertBatch(bigIDs, [][]byte{bigInit, bigInit}); err != nil {
+		_ = seedBig.Close()
+		t.Fatal(err)
+	}
+	if err := seedBig.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	errSentinel := errors.New("callback-1-sentinel")
+	cbItems := []UpdateBatchItem{
+		{DocumentID: bigIDs[0], Update: func([]byte) ([]byte, bool, error) { return bigRepl, true, nil }},
+		{DocumentID: bigIDs[1], Update: func([]byte) ([]byte, bool, error) { return nil, false, errSentinel }},
+	}
+	// Measure exact charge reached when row 0 finishes replacement + row 1 clone
+	// runs and returns errSentinel, then verify tight budget still surfaces errSentinel
+	// even if a 3rd large row (cb-ord-2) is also in the batch (whose clone must NOT
+	// be pre-reserved before cb-ord-1 runs!).
+	seedThird, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigID2 := []byte("cb-ord-2")
+	bigDoc2 := []byte(`{"id":902,"p":"` + strings.Repeat("z", 16384-19) + `"}`)
+	if err := seedThird.InsertBatch([][]byte{bigID2}, [][]byte{bigDoc2}); err != nil {
+		_ = seedThird.Close()
+		t.Fatal(err)
+	}
+	if err := seedThird.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	cbItems3 := append(cbItems, UpdateBatchItem{
+		DocumentID: bigID2,
+		Update:     func([]byte) ([]byte, bool, error) { return nil, false, nil },
+	})
+	txOrdProbe, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initOrdTx := txOrdProbe.charge
+	if _, err := txOrdProbe.UpdateBatchInto("tight_upd", cbItems3); !errors.Is(err, errSentinel) {
+		_ = txOrdProbe.Close()
+		t.Fatalf("probe 3-item callback ordering err=%v, want %v", err, errSentinel)
+	}
+	ordStageCharge := txOrdProbe.bindings[0].stageCharge
+	ordTxDelta := txOrdProbe.charge - initOrdTx
+	if err := txOrdProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Leave headroom for ordStageCharge (rounded for AdmitNativeBytes) + 1 KiB —
+	// strictly LESS than ordStageCharge + 16 KiB (what pre-reserving cb-ord-2's
+	// 16 KiB clone up front would require!).
+	ordNeed := ordTxDelta + memtable.COWAllocationCharge(ordStageCharge) + memtable.COWAllocationCharge(24) + (1 << 10)
+	txOrdTight, err := mgr.nativeJSON.Begin("tight_upd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txOrdTight.Close()
+		t.Fatal(err)
+	}
+	stOrd := budget.Stats()
+	limOrd := budget.Limits()
+	remOrd := limOrd.MaxInFlightBytes - stOrd.ReservedBytes
+	if r := limOrd.MaxTotalBytes - stOrd.TotalBytes; r < remOrd {
+		remOrd = r
+	}
+	if usedOrd := stOrd.HistoryBytes + stOrd.ReservedBytes + stOrd.DeferredBytes; limOrd.MaxRetiredBytes > usedOrd {
+		if r := limOrd.MaxRetiredBytes - usedOrd; r < remOrd {
+			remOrd = r
+		}
+	}
+	if err := ordBlocker.Resize(remOrd - ordNeed); err != nil {
+		ordBlocker.Close()
+		_ = txOrdTight.Close()
+		t.Fatal(err)
+	}
+	_, err = txOrdTight.UpdateBatchInto("tight_upd", cbItems3)
+	ordBlocker.Close()
+	if errClose := txOrdTight.Close(); errClose != nil {
+		t.Fatal(errClose)
+	}
+	if !errors.Is(err, errSentinel) {
+		t.Fatalf("tight-budget callback ordering err=%v, want %v (later row clone starved earlier callback!)", err, errSentinel)
+	}
+
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
 	}
@@ -626,6 +725,45 @@ func TestW5CowTxnNativeJSONTxnInsertBatchUnevenIndexedTightBudget(t *testing.T) 
 	}
 	if err := txSmall.Commit(); err != nil {
 		t.Fatalf("tight-budget uniform small indexed Commit failed: %v", err)
+	}
+
+	// Uniform medium-sized scalar keys (> 256 B, e.g. 6 x 320 B = 1,920 B ->
+	// 2,048 B packed vs 6 x 512 = 3,072 B separate) under tight headroom MUST
+	// also choose bounded packing rather than falling back to per-row backings.
+	const medN = 6
+	medIDs := make([][]byte, medN)
+	medDocs := make([][]byte, medN)
+	for i := 0; i < medN; i++ {
+		medIDs[i] = []byte(fmt.Sprintf("med-%02d", i))
+		// Encoded string key length ~320 B (> 256 B).
+		medDocs[i] = []byte(fmt.Sprintf(`{"s":"m%02d-%s"}`, i, strings.Repeat("q", 312)))
+	}
+	txMed, err := mgr.nativeJSON.Begin("idx_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	medBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txMed.Close()
+		t.Fatal(err)
+	}
+	if err := medBlocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes - (300 << 10)); err != nil {
+		medBlocker.Close()
+		_ = txMed.Close()
+		t.Fatal(err)
+	}
+	err = txMed.InsertBatchInto("idx_uneven", medIDs, medDocs)
+	medBlocker.Close()
+	if err != nil {
+		_ = txMed.Close()
+		t.Fatalf("tight-budget uniform medium (>256B) indexed InsertBatchInto failed: %v", err)
+	}
+	if gotBufCap := cap(txMed.bindings[0].retainedScalar.buf); gotBufCap < medN*312 {
+		_ = txMed.Close()
+		t.Fatalf("uniform medium (>256B) indexed batch did not pack scalar buf: cap=%d want >= %d", gotBufCap, medN*312)
+	}
+	if err := txMed.Commit(); err != nil {
+		t.Fatalf("tight-budget uniform medium indexed Commit failed: %v", err)
 	}
 	if err := closeAll(); err != nil {
 		t.Fatal(err)
@@ -1178,16 +1316,38 @@ func TestW5CowTxnNativeJSONTxnSpillOnlyDepSlabTightCOW(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify spill-only slab was actually chosen: key portion == spillSlabCost,
-	// strictly cheaper than both separateSpillCost and fullSlabCost!
-	depBacking := gotDelta - spillSlabCost
-	if gotDelta >= depBacking+separateSpillCost {
-		t.Fatalf("expected spill-only slab charge (%d), got delta=%d (sep would be %d, full would be %d)",
-			depBacking+spillSlabCost, gotDelta, depBacking+separateSpillCost, depBacking+fullSlabCost)
+	// Independently derive expected dependency-array backing charge from a fresh
+	// transaction's initial len/cap (do NOT derive depBacking from gotDelta!).
+	txCheckCap, err := mgr.nativeJSON.Begin("dep_spill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initDepLen := len(txCheckCap.dependencies)
+	initDepCap := cap(txCheckCap.dependencies)
+	if err := txCheckCap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	needDepLen := initDepLen + len(ids)
+	wantDepBacking := uint64(0)
+	if needDepLen > initDepCap {
+		newDepCap := initDepCap
+		if newDepCap > 0 && newDepCap*2 > needDepLen {
+			newDepCap *= 2
+		} else {
+			newDepCap = needDepLen
+		}
+		wantDepBacking = memtable.COWAllocationCharge(uint64(newDepCap) * uint64(unsafe.Sizeof(txnhistory.Dependency{})))
+	}
+	wantSpillTotal := wantDepBacking + spillSlabCost
+	if gotDelta != wantSpillTotal {
+		t.Fatalf("observed dep charge delta=%d, want exact wantDepBacking(%d)+spillSlab(%d)=%d (sep=%d full=%d)",
+			gotDelta, wantDepBacking, spillSlabCost, wantSpillTotal,
+			wantDepBacking+separateSpillCost, wantDepBacking+fullSlabCost)
 	}
 
-	// Tight COW budget leaving strictly less than depBacking + separateSpillCost:
-	// spill-only slab MUST succeed where both full slab and separate copies fail!
+	// Tight COW budget derived strictly from wantSpillTotal (< wantDepBacking +
+	// separateSpillCost AND < wantDepBacking + fullSlabCost): spill-only slab
+	// MUST succeed while any regression to separate copies or full slab fails!
 	remainingHeadroom := func() uint64 {
 		st := budget.Stats()
 		lim := budget.Limits()
@@ -1205,17 +1365,20 @@ func TestW5CowTxnNativeJSONTxnSpillOnlyDepSlabTightCOW(t *testing.T) {
 		return rem
 	}
 
+	slack := (separateSpillCost - spillSlabCost) / 2
+	if slack > 64 {
+		slack = 64
+	}
 	txTight, err := mgr.nativeJSON.Begin("dep_spill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reserve headroom = gotDelta + 64 (strictly < gotDelta + (separateSpillCost - spillSlabCost) = gotDelta + 256).
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
 		_ = txTight.Close()
 		t.Fatal(err)
 	}
-	if err := blocker.Resize(remainingHeadroom() - (gotDelta + 64)); err != nil {
+	if err := blocker.Resize(remainingHeadroom() - (wantSpillTotal + slack)); err != nil {
 		blocker.Close()
 		_ = txTight.Close()
 		t.Fatal(err)
@@ -1224,8 +1387,8 @@ func TestW5CowTxnNativeJSONTxnSpillOnlyDepSlabTightCOW(t *testing.T) {
 	blocker.Close()
 	if err != nil {
 		_ = txTight.Close()
-		t.Fatalf("tight-budget spill-only dep slab failed (gotDelta=%d spill=%d sep=%d full=%d): %v",
-			gotDelta, spillSlabCost, separateSpillCost, fullSlabCost, err)
+		t.Fatalf("tight-budget spill-only dep slab failed (wantSpillTotal=%d slack=%d spill=%d sep=%d full=%d): %v",
+			wantSpillTotal, slack, spillSlabCost, separateSpillCost, fullSlabCost, err)
 	}
 	if len(ownedTight) != len(ids) {
 		_ = txTight.Close()

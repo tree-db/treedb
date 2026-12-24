@@ -643,13 +643,12 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 				// Empty string/byte keys cannot match a stored document ID.
 				continue
 			}
-			k := string(encoded)
-			if uIdx, dup := seenCandStr[k]; dup {
+			if uIdx, dup := seenCandStr[string(encoded)]; dup {
 				fromRowToUniqueIdx[i] = uIdx
 				continue
 			}
 			uIdx := len(candIDs)
-			seenCandStr[k] = uIdx
+			seenCandStr[string(encoded)] = uIdx
 			candIDs = append(candIDs, encoded)
 			fromRowToUniqueIdx[i] = uIdx
 		}
@@ -778,8 +777,14 @@ func loadCollectionRowsByIDsWithOptions(
 
 	projPaths := make([]string, 0, len(cols))
 	colToProj := make([]int, len(cols))
+	idSlotIdx := -1
 	for i, cn := range cols {
-		if cn == "_id" || cn == "_doc" {
+		if cn == "_id" {
+			idSlotIdx = i
+			colToProj[i] = -1
+			continue
+		}
+		if cn == "_doc" {
 			colToProj[i] = -1
 			continue
 		}
@@ -825,19 +830,16 @@ func loadCollectionRowsByIDsWithOptions(
 		copiedIDs      int
 		nextIDChunkCap = minIDChunkBytes
 	)
-	copyIDOwned := func(id []byte) query.Value {
-		if len(id) == 0 {
-			return query.StringValue("")
-		}
-		if copiedIDs == 0 || len(id) > maxChunkedIDLen {
+	copyBytesOwned := func(src []byte) []byte {
+		if copiedIDs == 0 || len(src) > maxChunkedIDLen {
 			copiedIDs++
-			return query.StringBytesValue(append([]byte(nil), id...))
+			return append([]byte(nil), src...)
 		}
 		copiedIDs++
-		if len(idChunk)+len(id) > cap(idChunk) {
+		if len(idChunk)+len(src) > cap(idChunk) {
 			chunkCap := nextIDChunkCap
-			if chunkCap < len(id) {
-				chunkCap = len(id)
+			if chunkCap < len(src) {
+				chunkCap = len(src)
 			}
 			idChunk = make([]byte, 0, chunkCap)
 			if nextIDChunkCap < maxIDChunkBytes {
@@ -848,15 +850,42 @@ func loadCollectionRowsByIDsWithOptions(
 			}
 		}
 		start := len(idChunk)
-		idChunk = append(idChunk, id...)
-		return query.StringBytesValue(idChunk[start:len(idChunk):len(idChunk)])
+		idChunk = append(idChunk, src...)
+		return idChunk[start:len(idChunk):len(idChunk)]
+	}
+	copyIDOwned := func(id []byte) query.Value {
+		if len(id) == 0 {
+			return query.StringValue("")
+		}
+		return query.StringBytesValue(copyBytesOwned(id))
+	}
+	cloneValOwned := func(v query.Value) query.Value {
+		switch v.Kind {
+		case query.KindString, query.KindBytes, query.KindObjectID:
+			if len(v.Bytes) == 0 {
+				return query.Value{Kind: v.Kind, I64: v.I64}
+			}
+			return query.Value{Kind: v.Kind, I64: v.I64, Bytes: copyBytesOwned(v.Bytes)}
+		case query.KindArray, query.KindObject:
+			return query.CloneValueOwned(v)
+		default:
+			return v
+		}
 	}
 
 	nCols := len(cols)
-	var rowSlab []query.Value
+	var (
+		rowSlab       []query.Value
+		rowSlabHandle *pooledValuesSlab
+	)
 	if budget.canPreallocValuesSlab(len(ids), nCols) {
-		rowSlab = make([]query.Value, len(ids)*nCols)
+		rowSlab, rowSlabHandle = getPooledValuesSlab(len(ids) * nCols)
 	}
+	defer func() {
+		if rowSlabHandle != nil {
+			putPooledValuesSlab(rowSlabHandle)
+		}
+	}()
 	rowSlabPos := 0
 
 	tbl.rows = make([][]query.Value, 0, len(ids))
@@ -973,18 +1002,18 @@ func loadCollectionRowsByIDsWithOptions(
 		} else {
 			row = make([]query.Value, nCols)
 		}
-		for ci, cn := range cols {
-			if cn == "_id" {
-				row[ci] = copyIDOwned(id)
-			} else if cn == "_doc" {
-				row[ci] = docVal
-			} else {
-				v := tuple[colToProj[ci]]
+		for ci := 0; ci < nCols; ci++ {
+			if pi := colToProj[ci]; pi >= 0 {
+				v := tuple[pi]
 				if v.Kind == query.KindMissing {
 					row[ci] = query.NullValue()
 				} else {
-					row[ci] = query.CloneValueOwned(v)
+					row[ci] = cloneValOwned(v)
 				}
+			} else if ci == idSlotIdx {
+				row[ci] = copyIDOwned(id)
+			} else {
+				row[ci] = docVal
 			}
 		}
 		if budget != nil {
@@ -994,5 +1023,10 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		tbl.rows = append(tbl.rows, row)
 	}
-	return tbl.cloneWithAlias(alias, name), nil
+	out := tbl.cloneWithAlias(alias, name)
+	if len(out.rows) > 0 {
+		out.pooledSlab = rowSlabHandle
+		rowSlabHandle = nil
+	}
+	return out, nil
 }

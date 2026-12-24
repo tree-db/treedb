@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -125,6 +127,75 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 	return nil
 }
 
+// Bounded power-of-two size-classed sync.Pool for transient []query.Value batch
+// slabs (16 .. 65536 values). Allocations above maxPooledValuesSlabLen stay
+// unpooled. Every returned slab is cleared across its full capacity before Put
+// so GC never retains dead string/byte/elem references and subsequent queries
+// never observe stale values.
+const (
+	minPooledValuesSlabShift = 4                             // 16 values
+	maxPooledValuesSlabShift = 16                            // 65536 values
+	maxPooledValuesSlabLen   = 1 << maxPooledValuesSlabShift // 65536 values
+	valuesSlabPoolCount      = maxPooledValuesSlabShift - minPooledValuesSlabShift + 1
+)
+
+type pooledValuesSlab struct {
+	buf      []query.Value
+	classIdx uint8
+}
+
+var valuesSlabPools [valuesSlabPoolCount]sync.Pool
+
+func valuesSlabPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > maxPooledValuesSlabLen {
+		return 0, 0, false
+	}
+	if n <= (1 << minPooledValuesSlabShift) {
+		return 0, 1 << minPooledValuesSlabShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - minPooledValuesSlabShift, 1 << shift, true
+}
+
+func getPooledValuesSlab(n int) ([]query.Value, *pooledValuesSlab) {
+	if n <= 0 {
+		return nil, nil
+	}
+	classIdx, classCap, ok := valuesSlabPoolClass(n)
+	if !ok {
+		return make([]query.Value, n), nil
+	}
+	if v := valuesSlabPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*pooledValuesSlab); valid && cap(h.buf) == classCap && int(h.classIdx) == classIdx {
+			return h.buf[:n:n], h
+		}
+	}
+	buf := make([]query.Value, classCap)
+	h := &pooledValuesSlab{
+		buf:      buf,
+		classIdx: uint8(classIdx),
+	}
+	return buf[:n:n], h
+}
+
+func putPooledValuesSlab(h *pooledValuesSlab) {
+	if h == nil || cap(h.buf) == 0 {
+		return
+	}
+	idx := int(h.classIdx)
+	if idx >= len(valuesSlabPools) {
+		return
+	}
+	classCap := 1 << (minPooledValuesSlabShift + idx)
+	if cap(h.buf) != classCap {
+		return
+	}
+	full := h.buf[:classCap:classCap]
+	clear(full)
+	h.buf = full
+	valuesSlabPools[idx].Put(h)
+}
+
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
@@ -144,6 +215,20 @@ type memTable struct {
 	catalogCtx        context.Context
 	sessionLookup     func(string) (string, bool)
 	rows              [][]query.Value
+	pooledSlab        *pooledValuesSlab // non-nil only when this memTable exclusively owns a pooled []query.Value backing slab
+}
+
+// releaseOwnedSlab clears and returns this memTable's exclusively owned pooled
+// []query.Value backing slab (if any) and detaches t.rows. Callers MUST invoke
+// this only after all references to t.rows and its row slices are unreachable.
+func (t *memTable) releaseOwnedSlab() {
+	if t == nil || t.pooledSlab == nil {
+		return
+	}
+	h := t.pooledSlab
+	t.pooledSlab = nil
+	t.rows = nil
+	putPooledValuesSlab(h)
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -7516,10 +7601,18 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 	tbl.databaseName = dbName
 	numRows := len(stmt.Values)
 	tbl.rows = make([][]query.Value, 0, numRows)
-	var slab []query.Value
+	var (
+		slab       []query.Value
+		slabHandle *pooledValuesSlab
+	)
 	if ec.budget.canPreallocValuesSlab(numRows, numCols) {
-		slab = make([]query.Value, numRows*numCols)
+		slab, slabHandle = getPooledValuesSlab(numRows * numCols)
 	}
+	defer func() {
+		if slabHandle != nil {
+			putPooledValuesSlab(slabHandle)
+		}
+	}()
 	var emptyTbl *memTable
 	for rIdx, row := range stmt.Values {
 		if len(row) != numCols {
@@ -7564,5 +7657,7 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 		}
 		tbl.rows = append(tbl.rows, out)
 	}
+	tbl.pooledSlab = slabHandle
+	slabHandle = nil
 	return tbl, nil
 }

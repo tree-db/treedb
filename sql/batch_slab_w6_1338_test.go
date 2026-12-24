@@ -1,0 +1,636 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+func w6c1OpenConnectorAndDB(tb testing.TB) (*Connector, *sql.DB) {
+	tb.Helper()
+	dc, err := (&treedbDriver{}).OpenConnector(tb.TempDir())
+	if err != nil {
+		tb.Fatalf("open connector: %v", err)
+	}
+	conn := dc.(*Connector)
+	db := sql.OpenDB(conn)
+	tb.Cleanup(func() {
+		_ = db.Close()
+		_ = conn.Close()
+	})
+	return conn, db
+}
+
+func w6c1BuildInsertSQL(table string, n int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "INSERT INTO %s (id, balance, tag, active) VALUES ", table)
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "(%d, %d, 'row_%d', %t)", i, i*100, i, i%2 == 0)
+	}
+	return b.String()
+}
+
+func w6c1BuildUpdateFromValuesSQL(table string, n int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "UPDATE %s SET balance = balance + v.delta FROM (VALUES ", table)
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteByte(',')
+		}
+		delta := int64((i % 100) + 1)
+		if i%2 == 0 {
+			delta = -delta
+		}
+		fmt.Fprintf(&b, "(%d, %d)", i, delta)
+	}
+	fmt.Fprintf(&b, ") AS v(id, delta) WHERE %s.id = v.id", table)
+	return b.String()
+}
+
+func TestW6C1_ValuesSlabPoolClassesAndZeroRetention(t *testing.T) {
+	cases := []struct {
+		n       int
+		wantOK  bool
+		wantIdx int
+		wantCap int
+	}{
+		{-1, false, 0, 0},
+		{0, false, 0, 0},
+		{1, true, 0, 16},
+		{16, true, 0, 16},
+		{17, true, 1, 32},
+		{32, true, 1, 32},
+		{33, true, 2, 64},
+		{65536, true, valuesSlabPoolCount - 1, 65536},
+		{65537, false, 0, 0},
+	}
+	for _, tc := range cases {
+		idx, capGot, ok := valuesSlabPoolClass(tc.n)
+		if ok != tc.wantOK || idx != tc.wantIdx || capGot != tc.wantCap {
+			t.Fatalf("valuesSlabPoolClass(%d) = (%d, %d, %v), want (%d, %d, %v)",
+				tc.n, idx, capGot, ok, tc.wantIdx, tc.wantCap, tc.wantOK)
+		}
+	}
+
+	// Oversized slabs must stay unpooled (handle == nil).
+	big, bigHandle := getPooledValuesSlab(maxPooledValuesSlabLen + 1)
+	if len(big) != maxPooledValuesSlabLen+1 || bigHandle != nil {
+		t.Fatalf("oversized slab: len=%d handle=%v, want len=%d handle=nil", len(big), bigHandle, maxPooledValuesSlabLen+1)
+	}
+
+	// Verify putPooledValuesSlab zeroes every slot across full capacity (including tail beyond n).
+	slab, h := getPooledValuesSlab(17)
+	if len(slab) != 17 || h == nil || cap(h.buf) != 32 {
+		t.Fatalf("getPooledValuesSlab(17): len=%d h=%+v", len(slab), h)
+	}
+	full := h.buf[:cap(h.buf)]
+	for i := range full {
+		full[i] = query.StringValue(fmt.Sprintf("secret_%d", i))
+	}
+	putPooledValuesSlab(h)
+	for i, v := range h.buf[:cap(h.buf)] {
+		if v.Kind != 0 || v.Bytes != nil || v.Elems != nil || v.I64 != 0 {
+			t.Fatalf("slot %d not cleared after putPooledValuesSlab: %+v", i, v)
+		}
+	}
+}
+
+func TestW6C1_RowValuesSlabPoolAndLease(t *testing.T) {
+	if _, _, ok := rowValuesSlabPoolClass(0); ok {
+		t.Fatalf("expected class(0) to be unpooled")
+	}
+	if _, _, ok := rowValuesSlabPoolClass(maxPooledRowValuesSlabLen + 1); ok {
+		t.Fatalf("expected class(max+1) to be unpooled")
+	}
+	big, bigH := getPooledRowValuesSlab(maxPooledRowValuesSlabLen + 1)
+	if len(big) != maxPooledRowValuesSlabLen+1 || bigH != nil {
+		t.Fatalf("oversized row slab should be unpooled")
+	}
+
+	// Exercise inline + overflow lease slots (>8 chunks).
+	var lease insertRowValuesLease
+	handles := make([]*pooledRowValuesSlab, 0, 10)
+	for i := 0; i < 10; i++ {
+		s, h := getPooledRowValuesSlab(17)
+		if h == nil || len(s) != 17 || cap(h.buf) != 32 {
+			t.Fatalf("chunk %d invalid: len=%d h=%+v", i, len(s), h)
+		}
+		for j := range h.buf[:cap(h.buf)] {
+			h.buf[j] = collections.RowString(fmt.Sprintf("chunk_%d_%d", i, j))
+		}
+		lease.add(h)
+		handles = append(handles, h)
+	}
+	lease.release()
+	for i, h := range handles {
+		for j, rv := range h.buf[:cap(h.buf)] {
+			if rv.String != "" || rv.Bytes != nil || rv.Float32Vector != nil || rv.IsNull {
+				t.Fatalf("handle %d slot %d not cleared: %+v", i, j, rv)
+			}
+		}
+	}
+}
+
+func TestW6C1_MemTableReleaseAndCloneOwnership(t *testing.T) {
+	slab, h := getPooledValuesSlab(16)
+	tbl := newMemTable([]string{"id", "lbl"})
+	tbl.rows = [][]query.Value{slab[0:2:2]}
+	tbl.rows[0][0] = query.Int64Value(42)
+	tbl.rows[0][1] = query.StringValue("alpha")
+	tbl.pooledSlab = h
+
+	cloned := tbl.cloneWithAlias("a", "t")
+	if cloned.pooledSlab != nil {
+		t.Fatalf("cloneWithAlias must not duplicate pooledSlab ownership")
+	}
+	// Releasing clone must be a safe no-op and leave tbl intact.
+	cloned.releaseOwnedSlab()
+	if tbl.pooledSlab == nil || len(tbl.rows) != 1 || tbl.rows[0][1].AsString() != "alpha" {
+		t.Fatalf("clone release mutated original memTable")
+	}
+	// Releasing owner detaches rows, clears slab, and is idempotent.
+	tbl.releaseOwnedSlab()
+	if tbl.pooledSlab != nil || tbl.rows != nil {
+		t.Fatalf("releaseOwnedSlab did not clear pooledSlab/rows")
+	}
+	if h.buf[1].Bytes != nil || h.buf[0].I64 != 0 {
+		t.Fatalf("pooled slab not cleared on releaseOwnedSlab")
+	}
+	tbl.releaseOwnedSlab() // idempotent second call
+}
+
+func TestW6C1_EncodeOrderedRowPKIDIntoParity(t *testing.T) {
+	intCol := collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}
+	for _, v := range []int64{math.MinInt64, -1000, -1, 0, 1, 1000, math.MaxInt64} {
+		rv := collections.RowInt64(v)
+		want, err := collections.EncodeRowPrimaryKeyID(intCol, rv)
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(int64 %d): %v", v, err)
+		}
+		var got [16]byte
+		if !encodeOrderedRowPKIDInto(got[:], intCol, rv) {
+			t.Fatalf("encodeOrderedRowPKIDInto(int64 %d) returned false", v)
+		}
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("int64 %d: got %x, want %x", v, got[:], want)
+		}
+	}
+
+	uintCol := collections.RowColumnDef{Name: "id", Type: collections.RowColUint64, PrimaryKey: true}
+	for _, v := range []uint64{0, 1, 42, math.MaxInt64, math.MaxUint64} {
+		rv := collections.RowUint64(v)
+		want, err := collections.EncodeRowPrimaryKeyID(uintCol, rv)
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(uint64 %d): %v", v, err)
+		}
+		var got [16]byte
+		if !encodeOrderedRowPKIDInto(got[:], uintCol, rv) {
+			t.Fatalf("encodeOrderedRowPKIDInto(uint64 %d) returned false", v)
+		}
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("uint64 %d: got %x, want %x", v, got[:], want)
+		}
+	}
+
+	floatCol := collections.RowColumnDef{Name: "id", Type: collections.RowColFloat64, PrimaryKey: true}
+	for _, v := range []float64{-1e100, -1.5, math.Copysign(0, -1), 0.0, 1.5, 1e100} {
+		rv := collections.RowFloat64(v)
+		want, err := collections.EncodeRowPrimaryKeyID(floatCol, rv)
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(float64 %v): %v", v, err)
+		}
+		var got [16]byte
+		if !encodeOrderedRowPKIDInto(got[:], floatCol, rv) {
+			t.Fatalf("encodeOrderedRowPKIDInto(float64 %v) returned false", v)
+		}
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("float64 %v: got %x, want %x", v, got[:], want)
+		}
+	}
+	var got [16]byte
+	if encodeOrderedRowPKIDInto(got[:], floatCol, collections.RowFloat64(math.NaN())) {
+		t.Fatalf("NaN must return false and fall back to error path")
+	}
+	if encodeOrderedRowPKIDInto(got[:], floatCol, collections.RowFloat64(math.Inf(1))) {
+		t.Fatalf("+Inf must return false and fall back to error path")
+	}
+	if encodeOrderedRowPKIDInto(got[:], intCol, collections.RowNull()) {
+		t.Fatalf("NULL must return false and fall back to error path")
+	}
+}
+
+func TestW6C1_ZeroCrossQueryContaminationSequentialAndConcurrent(t *testing.T) {
+	_, db := w6c1OpenConnectorAndDB(t)
+	if _, err := db.Exec(`CREATE TABLE w6c1_items (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	// Sequential inserts across 1-row, 16-row, 80-row, and 300-row chunk boundaries.
+	if _, err := db.Exec(`INSERT INTO w6c1_items (id, balance, tag) VALUES (1, 100, 'single_row_1')`); err != nil {
+		t.Fatalf("insert 1 row: %v", err)
+	}
+	const totalRows = 300
+	var ins strings.Builder
+	ins.WriteString(`INSERT INTO w6c1_items (id, balance, tag) VALUES `)
+	for i := 2; i <= totalRows; i++ {
+		if i > 2 {
+			ins.WriteByte(',')
+		}
+		fmt.Fprintf(&ins, "(%d, %d, 'init_%04d')", i, i*10, i)
+	}
+	if _, err := db.Exec(ins.String()); err != nil {
+		t.Fatalf("insert multi-row: %v", err)
+	}
+
+	// Run multiple sequential UPDATE ... FROM (VALUES ...) batches of identical size
+	// with distinct strings so pooled []query.Value slabs are aggressively reused.
+	for round := 0; round < 6; round++ {
+		var upd strings.Builder
+		upd.WriteString(`UPDATE w6c1_items SET balance = balance + v.d, tag = v.t FROM (VALUES `)
+		for i := 1; i <= 64; i++ {
+			if i > 1 {
+				upd.WriteByte(',')
+			}
+			id := i + (round%3)*64
+			fmt.Fprintf(&upd, "(%d, %d, 'r%d_row%03d_payload')", id, round+1, round, id)
+		}
+		upd.WriteString(`) AS v(id, d, t) WHERE w6c1_items.id = v.id`)
+		if _, err := db.Exec(upd.String()); err != nil {
+			t.Fatalf("round %d update: %v", round, err)
+		}
+	}
+
+	// Verify exact strings and balances (no cross-round bleed).
+	for id := 1; id <= 192; id++ {
+		var bal int64
+		var tag string
+		if err := db.QueryRow(`SELECT balance, tag FROM w6c1_items WHERE id = $1`, id).Scan(&bal, &tag); err != nil {
+			t.Fatalf("select id=%d: %v", id, err)
+		}
+		// group 0 (1..64) updated in rounds 0, 3 -> deltas 1+4 = 5, last round 3
+		// group 1 (65..128) updated in rounds 1, 4 -> deltas 2+5 = 7, last round 4
+		// group 2 (129..192) updated in rounds 2, 5 -> deltas 3+6 = 9, last round 5
+		group := (id - 1) / 64
+		lastRound := group + 3
+		wantDelta := int64((group + 1) + (group + 4))
+		initBal := int64(id * 10)
+		if id == 1 {
+			initBal = 100
+		}
+		wantTag := fmt.Sprintf("r%d_row%03d_payload", lastRound, id)
+		if bal != initBal+wantDelta || tag != wantTag {
+			t.Fatalf("id=%d got (bal=%d, tag=%q), want (bal=%d, tag=%q)", id, bal, tag, initBal+wantDelta, wantTag)
+		}
+	}
+
+	// Concurrent non-overlapping UPDATE ... FROM (VALUES ...) in READ COMMITTED txs under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			base := 201 + worker*20
+			for iter := 0; iter < 5; iter++ {
+				tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				var q strings.Builder
+				q.WriteString(`UPDATE w6c1_items SET balance = balance + v.d, tag = v.t FROM (VALUES `)
+				for j := 0; j < 20; j++ {
+					if j > 0 {
+						q.WriteByte(',')
+					}
+					id := base + j
+					fmt.Fprintf(&q, "(%d, 1, 'w%d_i%d_id%d')", id, worker, iter, id)
+				}
+				q.WriteString(`) AS v(id, d, t) WHERE w6c1_items.id = v.id`)
+				if _, err := tx.Exec(q.String()); err != nil {
+					_ = tx.Rollback()
+					errCh <- err
+					return
+				}
+				if err := tx.Commit(); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent update error: %v", err)
+	}
+	for worker := 0; worker < 4; worker++ {
+		base := 201 + worker*20
+		for j := 0; j < 20; j++ {
+			id := base + j
+			var bal int64
+			var tag string
+			if err := db.QueryRow(`SELECT balance, tag FROM w6c1_items WHERE id = $1`, id).Scan(&bal, &tag); err != nil {
+				t.Fatalf("verify concurrent id=%d: %v", id, err)
+			}
+			wantBal := int64(id*10 + 5)
+			wantTag := fmt.Sprintf("w%d_i4_id%d", worker, id)
+			if bal != wantBal || tag != wantTag {
+				t.Fatalf("concurrent id=%d got (%d, %q), want (%d, %q)", id, bal, tag, wantBal, wantTag)
+			}
+		}
+	}
+}
+
+func TestW6C1_UpdateFromValuesReturningAndResidualWhereAndFirstMatch(t *testing.T) {
+	_, db := w6c1OpenConnectorAndDB(t)
+	if _, err := db.Exec(`CREATE TABLE w6c1_ret (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, tag TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO w6c1_ret (id, balance, tag) VALUES (1, 100, 'a'), (2, 200, 'b'), (3, 300, 'c'), (4, 400, 'd')`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// 1. Autocommit UPDATE ... FROM (VALUES ...) with duplicate keys, residual WHERE, and RETURNING referencing both target and FROM columns.
+	rows, err := db.Query(`
+		UPDATE w6c1_ret AS t
+		SET balance = t.balance + v.delta, tag = v.note
+		FROM (VALUES (1, 50, 'first_1'), (1, 999, 'dup_1'), (2, -250, 'skip_neg'), (3, 75, 'ok_3')) AS v(id, delta, note)
+		WHERE t.id = v.id AND t.balance + v.delta >= 0
+		RETURNING t.id, t.balance, t.tag, v.delta, v.note
+	`)
+	if err != nil {
+		t.Fatalf("autocommit update returning: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type retRow struct {
+		id, bal, delta int64
+		tag, note      string
+	}
+	var got []retRow
+	for rows.Next() {
+		var r retRow
+		if err := rows.Scan(&r.id, &r.bal, &r.tag, &r.delta, &r.note); err != nil {
+			t.Fatalf("scan returning: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	want := []retRow{
+		{id: 1, bal: 150, tag: "first_1", delta: 50, note: "first_1"},
+		{id: 3, bal: 375, tag: "ok_3", delta: 75, note: "ok_3"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("autocommit returning rows = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// 2. Transactional UPDATE ... FROM (VALUES ...) RETURNING (exact PK join, no residual WHERE).
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	txRows, err := tx.Query(`
+		UPDATE w6c1_ret
+		SET balance = balance + v.delta
+		FROM (VALUES (2, 10, 'tx_2'), (2, 888, 'tx_2_dup'), (4, -40, 'tx_4')) AS v(id, delta, note)
+		WHERE w6c1_ret.id = v.id
+		RETURNING w6c1_ret.id, w6c1_ret.balance, v.note
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx update returning: %v", err)
+	}
+	var txGot []string
+	for txRows.Next() {
+		var id, bal int64
+		var note string
+		if err := txRows.Scan(&id, &bal, &note); err != nil {
+			_ = txRows.Close()
+			_ = tx.Rollback()
+			t.Fatalf("scan tx returning: %v", err)
+		}
+		txGot = append(txGot, fmt.Sprintf("%d:%d:%s", id, bal, note))
+	}
+	_ = txRows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+	wantTx := []string{"2:210:tx_2", "4:360:tx_4"}
+	if strings.Join(txGot, ",") != strings.Join(wantTx, ",") {
+		t.Fatalf("tx returning = %v, want %v", txGot, wantTx)
+	}
+
+	// 3. DELETE ... USING (VALUES ...) RETURNING + non-RETURNING DELETE ... USING.
+	delRows, err := db.Query(`
+		DELETE FROM w6c1_ret
+		USING (VALUES (4, 'bye_4')) AS v(id, reason)
+		WHERE w6c1_ret.id = v.id
+		RETURNING w6c1_ret.id, v.reason
+	`)
+	if err != nil {
+		t.Fatalf("delete using returning: %v", err)
+	}
+	var delID int64
+	var delReason string
+	if !delRows.Next() {
+		t.Fatalf("expected 1 deleted returning row")
+	}
+	if err := delRows.Scan(&delID, &delReason); err != nil {
+		t.Fatalf("scan delete returning: %v", err)
+	}
+	_ = delRows.Close()
+	if delID != 4 || delReason != "bye_4" {
+		t.Fatalf("delete returning = (%d, %q), want (4, \"bye_4\")", delID, delReason)
+	}
+	res, err := db.Exec(`DELETE FROM w6c1_ret USING (VALUES (3)) AS v(id) WHERE w6c1_ret.id = v.id`)
+	if err != nil {
+		t.Fatalf("delete using: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("delete using affected = %d, want 1", n)
+	}
+}
+
+func TestW6C1_MemoryBudgetAndInsertErrorPaths(t *testing.T) {
+	conn, db := w6c1OpenConnectorAndDB(t)
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w6c1_bud (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, note TEXT DEFAULT 'def') ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	// Insert with NOT NULL error mid-batch across chunk boundary (row 20 violates NOT NULL).
+	var badIns strings.Builder
+	badIns.WriteString(`INSERT INTO w6c1_bud (id, val, note) VALUES `)
+	for i := 1; i <= 25; i++ {
+		if i > 1 {
+			badIns.WriteByte(',')
+		}
+		if i == 20 {
+			fmt.Fprintf(&badIns, "(%d, NULL, 'bad')", i)
+		} else {
+			fmt.Fprintf(&badIns, "(%d, %d, DEFAULT)", i, i*10)
+		}
+	}
+	if _, err := db.ExecContext(ctx, badIns.String()); err == nil {
+		t.Fatalf("expected NOT NULL error on mid-batch row 20")
+	}
+
+	// Seed 64 valid rows cleanly after error path (verifies pooled slabs were released cleanly).
+	var goodIns strings.Builder
+	goodIns.WriteString(`INSERT INTO w6c1_bud (id, val, note) VALUES `)
+	for i := 1; i <= 64; i++ {
+		if i > 1 {
+			goodIns.WriteByte(',')
+		}
+		fmt.Fprintf(&goodIns, "(%d, %d, DEFAULT)", i, i*10)
+	}
+	if _, err := db.ExecContext(ctx, goodIns.String()); err != nil {
+		t.Fatalf("seed valid rows: %v", err)
+	}
+
+	// Tight MaxMemoryBytes on evalValuesList, loadCollectionRowsByIDsWithOptions, and evalMultiDMLJoin.
+	tightOpts := query.QueryOptions{MaxMemoryBytes: 512}
+	updSQL := w6c1BuildUpdateFromValuesSQL("w6c1_bud", 64)
+	parsed, err := Parse(strings.ReplaceAll(updSQL, "balance", "val"))
+	if err != nil {
+		t.Fatalf("parse update: %v", err)
+	}
+	uStmt := parsed.(*UpdateStmt)
+	_, err = evalMultiDMLJoin(
+		withMultiDMLOmitDoc(ctx),
+		conn.mgr,
+		uStmt.Table, uStmt.Alias, uStmt.From, uStmt.FromJoins, uStmt.Where,
+		nil, tightOpts, newMemBudget(tightOpts), nil,
+	)
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("evalMultiDMLJoin under tight budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+
+	col, err := conn.mgr.OpenCollection("w6c1_bud")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	ids := make([][]byte, 64)
+	for i := 0; i < 64; i++ {
+		ids[i] = encodeInt64PKID(int64(i + 1))
+	}
+	if _, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "w6c1_bud", "w6c1_bud", ids, newMemBudget(tightOpts), false); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("loadCollectionRowsByIDsWithOptions under tight budget: got err=%v, want ErrMemoryLimitExceeded", err)
+	}
+}
+
+func BenchmarkPrepareInsertRowSchema_1024(b *testing.B) {
+	conn, db := w6c1OpenConnectorAndDB(b)
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bench_ins (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, tag TEXT NOT NULL, active BOOLEAN NOT NULL) ENGINE = row`); err != nil {
+		b.Fatalf("create table: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("bench_ins")
+	if err != nil {
+		b.Fatalf("open col: %v", err)
+	}
+	schema := col.Meta().Options.RowSchema
+	parsed, err := Parse(w6c1BuildInsertSQL("bench_ins", 1024))
+	if err != nil {
+		b.Fatalf("parse insert: %v", err)
+	}
+	stmt := parsed.(*InsertStmt)
+
+	b.Run("Direct", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ids, rows, err := prepareInsertRowSchema(ctx, conn.mgr, col, schema, stmt, nil, -1)
+			if err != nil || len(ids) != 1024 || len(rows) != 1024 {
+				b.Fatalf("prepareInsertRowSchema: ids=%d rows=%d err=%v", len(ids), len(rows), err)
+			}
+		}
+	})
+
+	b.Run("PooledCore", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ids, rows, lease, err := prepareInsertRowSchemaCore(ctx, conn.mgr, col, schema, stmt, nil, -1, true)
+			if err != nil || len(ids) != 1024 || len(rows) != 1024 {
+				b.Fatalf("prepareInsertRowSchemaCore: ids=%d rows=%d err=%v", len(ids), len(rows), err)
+			}
+			lease.release()
+		}
+	})
+}
+
+func BenchmarkEvalMultiDMLJoin_UpdateFromValues_1024(b *testing.B) {
+	conn, db := w6c1OpenConnectorAndDB(b)
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bench_join (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, tag TEXT NOT NULL, active BOOLEAN NOT NULL) ENGINE = row`); err != nil {
+		b.Fatalf("create table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, w6c1BuildInsertSQL("bench_join", 1024)); err != nil {
+		b.Fatalf("seed rows: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("bench_join")
+	if err != nil {
+		b.Fatalf("open col: %v", err)
+	}
+	schema := col.Meta().Options.RowSchema
+	parsed, err := Parse(w6c1BuildUpdateFromValuesSQL("bench_join", 1024))
+	if err != nil {
+		b.Fatalf("parse update: %v", err)
+	}
+	stmt := parsed.(*UpdateStmt)
+	joinCtx := withMultiDMLOmitDoc(ctx)
+
+	b.Run("IntDeltaFastPath", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			budget := newMemBudget(query.QueryOptions{})
+			joinRes, err := evalMultiDMLJoin(joinCtx, conn.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, nil, query.QueryOptions{}, budget, nil)
+			if err != nil || len(joinRes.matchedIDs) != 1024 {
+				b.Fatalf("evalMultiDMLJoin: matched=%d err=%v", len(joinRes.matchedIDs), err)
+			}
+			ops, ok, err := tryCompileMultiUpdateIntDeltaOps(joinRes, stmt.Assignments, nil, schema)
+			if err != nil || !ok || len(ops) != 1024 {
+				b.Fatalf("tryCompileMultiUpdateIntDeltaOps: ok=%v len=%d err=%v", ok, len(ops), err)
+			}
+		}
+	})
+
+	b.Run("EvalMultiUpdateOps", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			budget := newMemBudget(query.QueryOptions{})
+			joinRes, err := evalMultiDMLJoin(joinCtx, conn.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, nil, query.QueryOptions{}, budget, nil)
+			if err != nil || len(joinRes.matchedIDs) != 1024 {
+				b.Fatalf("evalMultiDMLJoin: matched=%d err=%v", len(joinRes.matchedIDs), err)
+			}
+			ops, err := evalMultiUpdateOps(joinRes, stmt.Assignments, nil, schema)
+			if err != nil || len(ops) != 1024 {
+				b.Fatalf("evalMultiUpdateOps: len=%d err=%v", len(ops), err)
+			}
+		}
+	})
+}

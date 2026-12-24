@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,6 +33,11 @@ var (
 	// SAVEPOINT references a savepoint name that does not exist (PostgreSQL
 	// SQLSTATE 3B001).
 	ErrSavepointNotFound = collections.ErrSavepointNotFound
+
+	// txPKFilterElidedHits counts transactional SELECT statements whose exact
+	// single-PK or PK-IN WHERE filter was elided because the point lookup
+	// fast path already satisfies the predicate with exact schema equivalence.
+	txPKFilterElidedHits atomic.Int64
 )
 
 type sqlTxnControlKind uint8
@@ -4629,6 +4635,62 @@ func loadCollectionToMemTableInTx(
 	return tbl.cloneWithAlias(alias, name), nil
 }
 
+// canElideExactPKFilter reports whether executeSelectInTx can safely omit
+// compiling and evaluating plan.Filter because the non-grouped single-PK or
+// PK-IN point-lookup fast path already satisfies sel.Where with exact schema
+// equivalence and zero residual or injected predicates. Fails closed on any
+// grouped, joined, unnested, ranked, RLS-enabled, or non-exact predicate shape.
+func canElideExactPKFilter(
+	sel *SelectStmt,
+	plan query.QueryPlan,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	hasPointID bool,
+	hasPointIDs bool,
+) bool {
+	if !hasPointID && !hasPointIDs {
+		return false
+	}
+	if plan.GroupBy != nil || sel.Join != nil || sel.Unnest != nil || plan.Lookup != nil || plan.Unnest != nil {
+		return false
+	}
+	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
+		return false
+	}
+	if col != nil && col.RLSPolicy().Enabled {
+		return false
+	}
+	if sel.Where == nil || plan.Filter == nil {
+		return false
+	}
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	matchesExactField := func(field *query.Expr) bool {
+		if field == nil || field.Kind != query.ExprFieldRef {
+			return false
+		}
+		if field.Path == "_id" {
+			return true
+		}
+		return hasPK && field.Path == pkCol.Name
+	}
+	if hasPointID {
+		if plan.Filter.Kind != query.ExprBinary || plan.Filter.BinOp != query.OpEq || plan.Filter.MatchArrayElem || plan.Filter.MongoTypeBracket {
+			return false
+		}
+		if matchesExactField(plan.Filter.Left) {
+			return plan.Filter.Right != nil && (plan.Filter.Right.Kind == query.ExprLiteral || plan.Filter.Right.Kind == query.ExprParamRef)
+		}
+		if matchesExactField(plan.Filter.Right) {
+			return plan.Filter.Left != nil && (plan.Filter.Left.Kind == query.ExprLiteral || plan.Filter.Left.Kind == query.ExprParamRef)
+		}
+		return false
+	}
+	if plan.Filter.Kind != query.ExprInList || plan.Filter.Negated || plan.Filter.MatchArrayElem || len(plan.Filter.List) == 0 {
+		return false
+	}
+	return matchesExactField(plan.Filter.Child)
+}
+
 func executeSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -4750,20 +4812,13 @@ func executeSelectInTx(
 		return idx
 	}
 
-	var compiledFilter *query.CompiledExpr
-	if plan.Filter != nil {
-		compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
 	maxMem := opts.MaxMemoryBytes
 	if maxMem <= 0 {
 		maxMem = query.DefaultMaxMemoryBytes
 	}
 
-	// Grouped / Aggregate query path.
+	// Grouped / Aggregate query path: executes via tx.Scan (never PK point fast
+	// paths), so always compile plan.Filter when present.
 	if plan.GroupBy != nil {
 		if sessionEval {
 			return nil, nil, schemaErr("0A000", "session functions in a grouped transaction scan require extended evaluation")
@@ -4771,7 +4826,14 @@ func executeSelectInTx(
 		if lockMode != collections.RowLockModeNone {
 			return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with GROUP BY or aggregate functions", ErrUnsupportedSQL)
 		}
-		res, err := executeGroupedSelectInTx(ctx, col, tx, txMeta, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
+		var groupedFilter *query.CompiledExpr
+		if plan.Filter != nil {
+			groupedFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		res, err := executeGroupedSelectInTx(ctx, col, tx, txMeta, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, groupedFilter, docFmt, opts, maxMem)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -4780,6 +4842,40 @@ func executeSelectInTx(
 	}
 	if plan.Distinct && lockMode != collections.RowLockModeNone {
 		return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with DISTINCT", ErrUnsupportedSQL)
+	}
+
+	// Recognize exact single-PK / PK-IN point-lookup predicates before compiling
+	// plan.Filter so exact PK predicates can skip filter compilation, PK slot
+	// projection (when unprojected), and per-row filter evaluation.
+	var (
+		pointID     []byte
+		hasPointID  bool
+		pointIDs    [][]byte
+		hasPointIDs bool
+	)
+	if sel.Join == nil && sel.Unnest == nil && plan.Lookup == nil && plan.Unnest == nil {
+		pointID, hasPointID, err = extractPointIDPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !hasPointID {
+			pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	var compiledFilter *query.CompiledExpr
+	if plan.Filter != nil {
+		if canElideExactPKFilter(sel, plan, col, sc.meta.Options.RowSchema, hasPointID, hasPointIDs) {
+			txPKFilterElidedHits.Add(1)
+		} else {
+			compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	// Non-grouped query path: compile PostProject and OrderBy against doc slots.
@@ -4914,9 +5010,7 @@ func executeSelectInTx(
 	}
 
 	// Point-lookup fast path: WHERE _id = ? or WHERE <pk_col> = ? (uses tx.GetInto directly, zero full scan).
-	if pointID, ok, err := extractPointIDPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias); err != nil {
-		return nil, nil, err
-	} else if ok {
+	if hasPointID {
 		bufPtr := pkPointDocPool.Get().(*[]byte)
 		rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, (*bufPtr)[:0])
 		if cap(rawDoc) <= 1<<20 {
@@ -5010,9 +5104,7 @@ func executeSelectInTx(
 		}
 	}()
 
-	if pointIDs, ok, err := extractPointIDSetPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias); err != nil {
-		return nil, nil, err
-	} else if ok {
+	if hasPointIDs {
 		txPKInPointFastPathHits.Add(1)
 		usedPKInFastPath = true
 		if len(pointIDs) == 0 {

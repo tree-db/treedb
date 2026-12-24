@@ -887,6 +887,75 @@ func TestDecodeColumnRetainedSemanticStreamV1StoredBlockZSTDPoolConcurrent(t *te
 	}
 }
 
+func TestResolveColumnRetainedSemanticStreamV1BlockCodecForConfig_ImplicitDefaultVsExplicitAuto(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  ColumnStoreConfig
+		want ColumnStoreTypedColumnCompression
+	}{
+		{
+			name: "omitted_unnormalized_default",
+			cfg:  ColumnStoreConfig{},
+			want: TypedColumnCompressionMinLZ,
+		},
+		{
+			name: "explicit_default_unnormalized",
+			cfg: ColumnStoreConfig{
+				TypedColumnCompression:        ColumnStoreTypedColumnCompressionDefault,
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionDefault,
+			},
+			want: TypedColumnCompressionMinLZ,
+		},
+		{
+			name: "explicit_single_tier_auto_reaches_intent_resolver",
+			cfg: ColumnStoreConfig{
+				TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
+			},
+			want: ColumnStoreTypedColumnCompressionZSTD,
+		},
+		{
+			name: "explicit_section_auto_with_omitted_column_codec_reaches_intent_resolver",
+			cfg: ColumnStoreConfig{
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
+			},
+			want: ColumnStoreTypedColumnCompressionZSTD,
+		},
+		{
+			name: "explicit_column_auto_with_omitted_section_codec_reaches_intent_resolver",
+			cfg: ColumnStoreConfig{
+				TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+			},
+			want: ColumnStoreTypedColumnCompressionZSTD,
+		},
+		{
+			name: "normalized_explicit_single_tier_auto",
+			cfg: func() ColumnStoreConfig {
+				norm, err := normalizeColumnStoreConfig("events", &ColumnStoreConfig{
+					Enabled:                true,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+					Columns: []ColumnStoreColumn{
+						{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				})
+				if err != nil {
+					t.Fatalf("normalizeColumnStoreConfig: %v", err)
+				}
+				return *norm
+			}(),
+			want: ColumnStoreTypedColumnCompressionZSTD,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(tc.cfg); got != tc.want {
+				t.Fatalf("resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(%+v) = %q, want %q", tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkDecodeColumnRetainedSemanticStreamV1StoredBlockZSTD(b *testing.B) {
 	for _, rows := range []int{64, 512, 2048} {
 		raw, stored := makeSemanticStreamV1ZSTDBenchBlock(b, rows)

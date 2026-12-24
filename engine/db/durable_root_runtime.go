@@ -932,7 +932,7 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 // collection outer-leaf payloads from leaf_vlog.
 type rebuiltOuterLeafPreflightV1 struct {
 	outerRefs map[uint32]struct{}
-	rootIDs   []uint64
+	roots     []maintenanceRoot
 }
 
 func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(ctx context.Context, snapshot *Snapshot) (*rebuiltOuterLeafPreflightV1, error) {
@@ -973,14 +973,14 @@ func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(ctx context.Context, snapsh
 	}
 	return &rebuiltOuterLeafPreflightV1{
 		outerRefs: references,
-		rootIDs:   rootIDs,
+		roots:     roots,
 	}, nil
 }
 
 // scanCandidateExternalReferencesWithPreflightV1 completes an exact external
 // reference scan reusing an already-completed outer-leaf walk and discovered
 // root list so fallback never repeats leafrefscan.WalkRoots or collection-root
-// discovery.
+// discovery while keeping streamDirect enabled for bounded memory.
 func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context, snapshot *Snapshot, preflight *rebuiltOuterLeafPreflightV1) (map[uint32]struct{}, error) {
 	if preflight == nil {
 		return db.scanCandidateExternalReferencesV1(snapshot)
@@ -1005,8 +1005,8 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context
 		return nil, err
 	}
 	result, err := db.maintenanceReachabilityScan(ctx, snapshot, maintenanceReachabilityScanOptions{
-		Collectors:      maintenanceReachabilityValueLogRefCounts,
-		ExplicitRootIDs: preflight.rootIDs,
+		Collectors:                maintenanceReachabilityValueLogRefCounts,
+		PreDiscoveredVisibleRoots: preflight.roots,
 	})
 	if err != nil {
 		result.countRecords.close()

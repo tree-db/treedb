@@ -40,10 +40,15 @@ type maintenanceReachabilityScanOptions struct {
 	// A non-nil slice bypasses descriptor discovery so durable-root publication
 	// can register primary-root value-log dependencies before decoding any
 	// pointer-backed collection descriptors.
-	ExplicitRootIDs          []uint64
-	ProtectedRootIDs         []uint64
-	ProtectedSystemRootIDs   []uint64
-	ProjectProtectedValueLog bool
+	ExplicitRootIDs []uint64
+	// PreDiscoveredVisibleRoots supplies the exact deduplicated visible roots
+	// already discovered by maintenanceReachabilityRoots(ctx, snap, nil, nil, ...)
+	// so callers can skip repeating collection-root discovery while preserving
+	// streamDirect eligibility and bounded memory.
+	PreDiscoveredVisibleRoots []maintenanceRoot
+	ProtectedRootIDs          []uint64
+	ProtectedSystemRootIDs    []uint64
+	ProjectProtectedValueLog  bool
 	// CountVisibleRootsOnly keeps result.valueLogReferencedSegments as the full
 	// union across visible and extra protected roots while counting only the
 	// snapshot's visible base roots in result.valueLogRefCounts / countRecords.
@@ -301,6 +306,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			seen[rootID] = struct{}{}
 			roots = append(roots, maintenanceRoot{kind: maintenanceRootUser, rootID: rootID})
 		}
+		baseRootCount = len(roots)
+		if collectValueLog {
+			valueLogRootCount = len(roots)
+		}
+	} else if opts.PreDiscoveredVisibleRoots != nil {
+		roots = opts.PreDiscoveredVisibleRoots
 		baseRootCount = len(roots)
 		if collectValueLog {
 			valueLogRootCount = len(roots)

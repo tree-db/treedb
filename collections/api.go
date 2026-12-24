@@ -687,7 +687,56 @@ type collectionRootOverlayCompactionResult struct {
 const (
 	materializerTemplateRecordCacheMaxEntries = 64
 	materializerPatchScratchMaxRetainSliceCap = 64
+	materializerLocalTemplateIDBaseInput      = uint64(1) << 62
+	materializerLocalTemplateIDBasePatched    = (uint64(1) << 62) + (uint64(1) << 60)
 )
+
+func prepareStagedTemplateV1ForLocalPatch(document []byte, fallback templateV1Resolver, localIDBase uint64) ([]byte, templateV1Resolver, error) {
+	if hasTemplateV1Magic(document, templateV1InputMagic) {
+		parsed, err := parseTemplateV1InsertEnvelope(document)
+		if err != nil {
+			return nil, nil, err
+		}
+		records := parsed.records
+		var mem *templateV1MemoryResolver
+		if len(records) > 0 {
+			sortTemplateV1Records(records)
+			records, err = dedupeTemplateV1Records(records)
+			if err != nil {
+				return nil, nil, err
+			}
+			mem = &templateV1MemoryResolver{
+				templatesByID:   make(map[uint64]*templateV1Template, len(records)),
+				templatesByHash: make(map[[32]byte]*templateV1Template, len(records)),
+			}
+			nextID := localIDBase
+			for _, rec := range records {
+				rec.id = nextID
+				nextID++
+				rec.tpl = &templateV1Template{
+					hash:   rec.hash,
+					id:     rec.id,
+					fields: rec.tpl.fields,
+				}
+				if err := mem.addRecord(rec); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		localRes := templateV1PreparedResolver(mem, fallback)
+		hashDoc := document[parsed.hashDocumentOffset:]
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{hashDoc}, localRes, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return prepared[0], nextResolver, nil
+	}
+	prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, fallback, false, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return prepared[0], nextResolver, nil
+}
 
 type materializerNativeTemplateResolver struct {
 	read      *NativeJSONRead
@@ -898,6 +947,15 @@ func (m *StoredDocumentJSONMaterializer) releaseRetainedMemoryLocked() bool {
 	m.lastTplRec = templateV1Record{}
 	m.recByID = nil
 	m.dropRetainedScratchLocked()
+	if nr := m.nativeRead; nr != nil {
+		nr.mu.Lock()
+		lease := nr.detachTemplateCache()
+		nr.mu.Unlock()
+		if lease != nil {
+			lease.Close()
+			released = true
+		}
+	}
 	return released
 }
 
@@ -1283,11 +1341,11 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
-		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
+		preparedDoc, nextResolver, err := prepareStagedTemplateV1ForLocalPatch(document, resolver, materializerLocalTemplateIDBaseInput)
 		if err != nil {
 			return nil, false, err
 		}
-		storedDoc = prepared[0]
+		storedDoc = preparedDoc
 		resolver = nextResolver
 		allowIDCache = false
 	}
@@ -1321,11 +1379,11 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(document 
 	patchedResolver := resolver
 	patchedAllowIDCache := allowIDCache
 	if hasTemplateV1Magic(patched, templateV1InputMagic) || hasTemplateV1Magic(patched, templateV1InsertDocumentMagic) {
-		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{patched}, resolver, false, false)
+		preparedDoc, nextResolver, err := prepareStagedTemplateV1ForLocalPatch(patched, resolver, materializerLocalTemplateIDBasePatched)
 		if err != nil {
 			return nil, false, err
 		}
-		patchedStored = prepared[0]
+		patchedStored = preparedDoc
 		patchedResolver = nextResolver
 		patchedAllowIDCache = false
 	}
@@ -1378,11 +1436,11 @@ func (m *StoredDocumentJSONMaterializer) storedDocumentTemplateV1IngestEnvelopeL
 	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
-		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
+		preparedDoc, nextResolver, err := prepareStagedTemplateV1ForLocalPatch(document, resolver, materializerLocalTemplateIDBaseInput)
 		if err != nil {
 			return nil, err
 		}
-		storedDoc = prepared[0]
+		storedDoc = preparedDoc
 		resolver = nextResolver
 		allowIDCache = false
 	}

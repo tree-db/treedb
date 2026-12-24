@@ -709,6 +709,206 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetReclaimOnCacheMiss(t
 	}
 }
 
+func TestW5Patch_StoredDocumentJSONMaterializer_ReclaimNativeTemplateCacheOnCapacity(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	insertDoc := func(id, rawJSON string) []byte {
+		t.Helper()
+		env, err := enc.EncodeDocumentJSON([]byte(rawJSON))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON(%s): %v", id, err)
+		}
+		if _, err := col.Insert([]byte(id), env); err != nil {
+			t.Fatalf("Insert(%s): %v", id, err)
+		}
+		stored, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		return stored
+	}
+
+	// Populate NativeJSONRead.templateCache ONLY (via StoredDocumentJSON, so
+	// mat.retainLeaseBytes remains 0) with 32 distinct wide templates.
+	warmDocs := make([][]byte, 32)
+	for w := 0; w < len(warmDocs); w++ {
+		var buf bytes.Buffer
+		buf.WriteString(`{"v":1`)
+		for f := 0; f < 32; f++ {
+			fmt.Fprintf(&buf, `,"parsed_cache_tpl_%02d_field_%02d":"%s"`, w, f, "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+		}
+		buf.WriteByte('}')
+		warmDocs[w] = insertDoc(fmt.Sprintf("pc-%02d", w), buf.String())
+	}
+	targetDoc := insertDoc("pc-target", `{"t1":7,"t2":"target","t3":true,"t4":1.25}`)
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	for i, wd := range warmDocs {
+		if _, err := mat.StoredDocumentJSON(wd); err != nil {
+			t.Fatalf("warm StoredDocumentJSON(%d): %v", i, err)
+		}
+	}
+	mat.mu.Lock()
+	matRetain := mat.retainLeaseBytes
+	mat.mu.Unlock()
+	mat.nativeRead.mu.Lock()
+	parsedCacheEntries := len(mat.nativeRead.templateCache)
+	parsedCacheBytes := mat.nativeRead.templateCacheBytes
+	alloc := mat.nativeRead.capture.NativeAllocator()
+	mat.nativeRead.mu.Unlock()
+	if matRetain != 0 {
+		t.Fatalf("expected mat.retainLeaseBytes == 0 before patch, got %d", matRetain)
+	}
+	if parsedCacheEntries < len(warmDocs) || parsedCacheBytes == 0 {
+		t.Fatalf("expected NativeJSONRead.templateCache populated: entries=%d bytes=%d", parsedCacheEntries, parsedCacheBytes)
+	}
+
+	// Saturate remaining native budget so ONLY reclaiming NativeJSONRead.templateCache
+	// can free enough COW budget to load targetDoc's uncached template.
+	var drainLeases []interface{ Close() }
+	defer func() {
+		for _, l := range drainLeases {
+			l.Close()
+		}
+	}()
+	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+		for {
+			l, lErr := alloc.AdmitNativeBytes(step)
+			if lErr != nil {
+				break
+			}
+			drainLeases = append(drainLeases, l)
+		}
+	}
+
+	out, chg, err := mat.PatchTemplateV1Document(targetDoc, []TemplateV1FieldPatch{PatchIncInt64("t1", 3)})
+	if err != nil || !chg || len(out) == 0 {
+		t.Fatalf("PatchTemplateV1Document(targetDoc) after reclaiming NativeJSONRead.templateCache: chg=%v len=%d err=%v", chg, len(out), err)
+	}
+	mat.nativeRead.mu.Lock()
+	afterEntries := len(mat.nativeRead.templateCache)
+	mat.nativeRead.mu.Unlock()
+	if afterEntries >= parsedCacheEntries {
+		t.Fatalf("expected NativeJSONRead.templateCache reclaimed: before=%d after=%d", parsedCacheEntries, afterEntries)
+	}
+	for _, l := range drainLeases {
+		l.Close()
+	}
+	drainLeases = nil
+	jOut, err := mat.StoredDocumentJSON(out)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(out): %v", err)
+	}
+	var mOut map[string]any
+	if err := json.Unmarshal(jOut, &mOut); err != nil || mOut["t1"] != float64(10) {
+		t.Fatalf("unexpected targetDoc JSON: %s err=%v", jOut, err)
+	}
+}
+
+func TestW5Patch_StoredDocumentJSONMaterializer_StagedTD1ISelfContainedUnderTightBudget(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	stagedFlat, err := enc.EncodeDocumentJSON([]byte(`{"a":10,"b":"staged","c":true,"d":2.5}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON flat: %v", err)
+	}
+	stagedNested, err := enc.EncodeDocumentJSON([]byte(`{"a":20,"b":"nested","meta":{"k":"v1","n":5}}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON nested: %v", err)
+	}
+	if _, err := col.Insert([]byte("flat"), stagedFlat); err != nil {
+		t.Fatalf("Insert flat: %v", err)
+	}
+	if _, err := col.Insert([]byte("nested"), stagedNested); err != nil {
+		t.Fatalf("Insert nested: %v", err)
+	}
+
+	// Open a fresh materializer with empty caches, then saturate the native COW
+	// budget to 0 free bytes so ANY fallback native lookup would fail with ErrCOWCapacity.
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	mat.nativeRead.mu.Lock()
+	alloc := mat.nativeRead.capture.NativeAllocator()
+	mat.nativeRead.mu.Unlock()
+	var drainLeases []interface{ Close() }
+	defer func() {
+		for _, l := range drainLeases {
+			l.Close()
+		}
+	}()
+	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+		for {
+			l, lErr := alloc.AdmitNativeBytes(step)
+			if lErr != nil {
+				break
+			}
+			drainLeases = append(drainLeases, l)
+		}
+	}
+
+	// Same-shape patch on self-contained staged flat TD1I must NOT touch native fallback.
+	patchedFlat, chg, err := mat.PatchTemplateV1Document(stagedFlat, []TemplateV1FieldPatch{
+		PatchIncInt64("a", 5),
+		PatchSetString("b", "updated"),
+	})
+	if err != nil || !chg {
+		t.Fatalf("same-shape staged flat patch under tight budget: chg=%v err=%v", chg, err)
+	}
+	jFlat, err := mat.StoredDocumentJSON(patchedFlat)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(patchedFlat): %v", err)
+	}
+	var mFlat map[string]any
+	if err := json.Unmarshal(jFlat, &mFlat); err != nil || mFlat["a"] != float64(15) || mFlat["b"] != "updated" {
+		t.Fatalf("unexpected patchedFlat JSON: %s err=%v", jFlat, err)
+	}
+
+	// Same-shape patch on self-contained staged nested TD1I must NOT touch native fallback.
+	patchedNested, chg, err := mat.PatchTemplateV1Document(stagedNested, []TemplateV1FieldPatch{
+		PatchIncInt64("meta.n", 7),
+	})
+	if err != nil || !chg {
+		t.Fatalf("same-shape staged nested patch under tight budget: chg=%v err=%v", chg, err)
+	}
+	jNested, err := mat.StoredDocumentJSON(patchedNested)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(patchedNested): %v", err)
+	}
+	var mNested map[string]any
+	if err := json.Unmarshal(jNested, &mNested); err != nil || mNested["meta"].(map[string]any)["n"] != float64(12) {
+		t.Fatalf("unexpected patchedNested JSON: %s err=%v", jNested, err)
+	}
+
+	// StoredDocumentTemplateV1IngestEnvelope on self-contained staged TD1I must NOT touch native fallback.
+	envFlat, err := mat.StoredDocumentTemplateV1IngestEnvelope(stagedFlat)
+	if err != nil || len(envFlat) == 0 {
+		t.Fatalf("StoredDocumentTemplateV1IngestEnvelope(stagedFlat) under tight budget: len=%d err=%v", len(envFlat), err)
+	}
+	envNested, err := mat.StoredDocumentTemplateV1IngestEnvelope(stagedNested)
+	if err != nil || len(envNested) == 0 {
+		t.Fatalf("StoredDocumentTemplateV1IngestEnvelope(stagedNested) under tight budget: len=%d err=%v", len(envNested), err)
+	}
+}
+
 func TestW5Patch_StoredDocumentJSONMaterializer_ConcurrentPatchAndEnvelope(t *testing.T) {
 	for _, native := range []bool{false, true} {
 		name := "legacy"

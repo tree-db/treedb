@@ -12,6 +12,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -347,10 +348,150 @@ func (db *DB) scanLeafGenerationRecordLengthIndexFromDisk(rawFileID uint32) (*le
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
 	path := leafGenerationFallbackPath(db.dir, rawFileID)
-	return scanLeafGenerationRecordLengthIndexPath(path, page.ValueLogFileID(rawFileID))
+	return scanLeafGenerationRecordLengthIndexPathWithValidator(
+		path,
+		page.ValueLogFileID(rawFileID),
+		func(recordOff, size int64) (bool, error) {
+			return db.isLeafGenerationRecordCommitted(rawFileID, recordOff, size)
+		},
+	)
 }
 
+func (db *DB) isLeafGenerationRecordCommitted(rawFileID uint32, recordOff, size int64) (bool, error) {
+	if db == nil || rawFileID == 0 {
+		return true, nil
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		return true, nil
+	}
+	defer func() { _ = snap.Close() }()
+
+	// Collect all committed roots from the recoverable root set (active visible
+	// snapshot plus all durable recovery slots) without acquiring maintenanceMu,
+	// so any record reachable from visible or recoverable state is treated as
+	// committed.
+	var roots []uint64
+	appendRoot := func(id uint64) {
+		if id == 0 {
+			return
+		}
+		for _, existing := range roots {
+			if existing == id {
+				return
+			}
+		}
+		roots = append(roots, id)
+	}
+	appendRoot(snap.state.RootPageID)
+	appendRoot(snap.state.SystemRootPageID)
+	var recSet *RecoverableRootSet
+	for attempt := 0; attempt < 3; attempt++ {
+		capSet, retry, capErr := db.tryCaptureRecoverableRootSet(snap)
+		if capErr == nil && !retry && capSet != nil {
+			recSet = capSet
+			break
+		}
+		if capSet != nil {
+			capSet.Release()
+		}
+		if !retry {
+			break
+		}
+	}
+	if recSet != nil {
+		defer recSet.Release()
+		for _, r := range recSet.Roots() {
+			appendRoot(r.UserRootPageID)
+			appendRoot(r.SystemRootPageID)
+		}
+	}
+
+	checkLeafPtr := func(ptr page.LeafLogPtr) bool {
+		if ptr.FileID != rawFileID {
+			return false
+		}
+		if ptr.Offset >= 4 && int64(ptr.Offset)-4 >= recordOff {
+			return true
+		}
+		if recLen := int64(ptr.RecordLength()); recLen > 0 && int64(ptr.Offset)+recLen > size {
+			return true
+		}
+		return false
+	}
+
+	visited := make(map[uint64]struct{}, 64)
+	stack := make([]uint64, 0, len(roots)+16)
+	stack = append(stack, roots...)
+	committed := false
+	for len(stack) > 0 {
+		pageID := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if pageID == 0 {
+			continue
+		}
+		if _, seen := visited[pageID]; seen {
+			continue
+		}
+		visited[pageID] = struct{}{}
+		raw, err := snap.idx.pager.Get(pageID)
+		if err != nil {
+			return true, err
+		}
+		n := node.NewNodeView(raw)
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			dir, err := node.DecodePrimaryDirectory(raw)
+			if err != nil {
+				return true, err
+			}
+			base, _ := dir.Base()
+			if base.Ref.Kind == page.ChildRefPage && base.Ref.Page != 0 {
+				stack = append(stack, base.Ref.Page)
+			}
+			for i := 0; i < dir.Count(); i++ {
+				component, err := dir.Entry(i)
+				if err != nil {
+					return true, err
+				}
+				if component.InlineAbsence() {
+					continue
+				}
+				if component.Operand.Ref.Kind == page.ChildRefPage && component.Operand.Ref.Page != 0 {
+					stack = append(stack, component.Operand.Ref.Page)
+				} else if component.Operand.Ref.Kind == page.ChildRefLeafLog && checkLeafPtr(component.Operand.Ref.Log) {
+					return true, nil
+				}
+			}
+		case page.PageTypeInternal:
+			err := n.WalkInternalChildren(&stack, func(ptr page.LeafLogPtr) error {
+				if checkLeafPtr(ptr) {
+					committed = true
+					return errLeafRecordCommittedStop
+				}
+				return nil
+			})
+			if errors.Is(err, errLeafRecordCommittedStop) || committed {
+				return true, nil
+			}
+			if err != nil {
+				return true, err
+			}
+		}
+	}
+	return false, nil
+}
+
+var errLeafRecordCommittedStop = errors.New("leaf generation record committed")
+
 func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafGenerationRecordLengthIndex, error) {
+	return scanLeafGenerationRecordLengthIndexPathWithValidator(path, fileID, nil)
+}
+
+func scanLeafGenerationRecordLengthIndexPathWithValidator(path string, fileID uint32, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
 	if path == "" {
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
@@ -359,10 +500,14 @@ func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafG
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return scanLeafGenerationRecordLengthIndex(&valuelog.File{ID: fileID, Path: path, File: f})
+	return scanLeafGenerationRecordLengthIndexWithValidator(&valuelog.File{ID: fileID, Path: path, File: f}, isCommitted)
 }
 
 func scanLeafGenerationRecordLengthIndex(seg *valuelog.File) (*leafGenerationRecordLengthIndex, error) {
+	return scanLeafGenerationRecordLengthIndexWithValidator(seg, nil)
+}
+
+func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
 	if seg == nil || seg.File == nil {
 		return &leafGenerationRecordLengthIndex{}, nil
 	}
@@ -413,12 +558,18 @@ func scanLeafGenerationRecordLengthIndex(seg *valuelog.File) (*leafGenerationRec
 			recordOff := off + int64(pos)
 			if bodyLen > size-recordOff-int64(valuelog.HeaderSize) {
 				// A hard crash (e.g. SIGKILL) mid-write can leave an
-				// unreferenced incomplete record at the tail of an active leaf
-				// log segment. Stop indexing complete records cleanly at the
-				// truncated tail; if any committed root references recordOff,
-				// direct value-log reads and source record-length lookups still
-				// fail with EOF/truncation errors.
-				return idx, nil
+				// unreferenced incomplete record at the tail of a leaf log
+				// segment. Accept the clean prefix ONLY when a trusted
+				// committed-extent check proves recordOff lies beyond all
+				// committed leaf references; otherwise fail closed so sidecar
+				// persistence retains the source corruption error.
+				if isCommitted != nil {
+					committed, checkErr := isCommitted(recordOff, size)
+					if checkErr == nil && !committed {
+						return idx, nil
+					}
+				}
+				return nil, fmt.Errorf("leaf generation plan: record exceeds file size at %s offset=%d", seg.Path, recordOff)
 			}
 			idx.offsets = append(idx.offsets, uint32(recordOff+4))
 			idx.lengths = append(idx.lengths, uint32(valuelog.HeaderSize-4)+uint32(bodyLen))

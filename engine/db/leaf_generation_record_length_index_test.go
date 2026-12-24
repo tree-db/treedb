@@ -342,24 +342,29 @@ func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopen
 	if _, err := db2.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true}); err != nil {
 		t.Fatalf("LeafGenerationPlan after truncated tail: %v", err)
 	}
-	if err := ll2.Close(); err != nil {
-		t.Fatalf("ll2.Close: %v", err)
-	}
-	if err := db2.Close(); err != nil {
-		t.Fatalf("Close 2 after unreferenced truncated tail: %v", err)
-	}
-
-	// Verify the scanned index indexed complete records before origSize and
-	// excluded the incomplete tail record at origSize+4.
-	idx, err := scanLeafGenerationRecordLengthIndexPath(segPath, page.ValueLogFileID(rawIDs[0]))
+	// Verify the scanned index via db2 (with trusted committed-extent check)
+	// indexed complete records before origSize and excluded the incomplete tail
+	// record at origSize+4, while standalone scan without committed-extent proof
+	// fails closed.
+	idx, err := db2.scanLeafGenerationRecordLengthIndexFromDisk(rawIDs[0])
 	if err != nil {
-		t.Fatalf("scanLeafGenerationRecordLengthIndexPath: %v", err)
+		t.Fatalf("scanLeafGenerationRecordLengthIndexFromDisk: %v", err)
 	}
 	if idx.len() == 0 {
 		t.Fatalf("expected complete records indexed before truncated tail")
 	}
 	if _, ok := idx.lookup(uint64(origSize + 4)); ok {
 		t.Fatalf("truncated tail offset %d must not be indexed", origSize+4)
+	}
+	if _, err := scanLeafGenerationRecordLengthIndexPath(segPath, page.ValueLogFileID(rawIDs[0])); err == nil {
+		t.Fatalf("standalone scanLeafGenerationRecordLengthIndexPath without committed extent must fail closed on truncated tail")
+	}
+
+	if err := ll2.Close(); err != nil {
+		t.Fatalf("ll2.Close: %v", err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("Close 2 after unreferenced truncated tail: %v", err)
 	}
 
 	// Second reopen + new writes + pack + Close must also succeed cleanly.
@@ -385,8 +390,9 @@ func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopen
 	}
 
 	// Contrast: truncating inside a live committed record referenced by all
-	// durable roots must still fail Open or Get (never silently drop data).
-	t.Run("referenced_truncated_record_still_fails_open_or_read", func(t *testing.T) {
+	// durable roots must fail sidecar persistence (retaining the source error
+	// for Close) as well as Open or Get (never silently drop committed data).
+	t.Run("referenced_truncated_record_fails_sidecar_persist_and_read", func(t *testing.T) {
 		dir2 := t.TempDir()
 		opts2 := opts
 		opts2.Dir = dir2
@@ -427,16 +433,30 @@ func TestLeafGenerationRecordLengthIndex_UnreferencedTruncatedTailSurvivesReopen
 		if err != nil {
 			return // failing closed at Open when all durable roots reference truncated record is expected
 		}
-		defer func() { _ = d2.Close() }()
-		sawErr := false
+		manifest2 := loadLeafGenerationManifestOrFatal(t, dir2)
+		var rawIDs2 []uint32
+		for _, g := range manifest2.Generations {
+			rawIDs2 = append(rawIDs2, g.FileIDs...)
+		}
+		d2.persistLeafGenerationRecordLengthIndexes(rawIDs2)
+		retainedErr := d2.backgroundError()
+		if retainedErr == nil || !strings.Contains(retainedErr.Error(), "record exceeds file size") {
+			_ = d2.Close()
+			t.Fatalf("expected persistLeafGenerationRecordLengthIndexes to retain committed truncation error, got %v", retainedErr)
+		}
+		sawReadErr := false
 		for i := 0; i < 256; i++ {
 			if _, err := d2.Get([]byte(fmt.Sprintf("live/0/%04d", i))); err != nil {
-				sawErr = true
+				sawReadErr = true
 				break
 			}
 		}
-		if !sawErr {
-			t.Fatalf("expected truncating a live committed leaf record to fail Open or Get")
+		if !sawReadErr {
+			_ = d2.Close()
+			t.Fatalf("expected truncating a live committed leaf record to fail Get")
+		}
+		if closeErr := d2.Close(); closeErr == nil || !errors.Is(closeErr, retainedErr) {
+			t.Fatalf("Close = %v, want retained source error %v", closeErr, retainedErr)
 		}
 	})
 }

@@ -146,12 +146,38 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 		return c.checkRLSWriteWithMaterializer(ctx, p, policy, evalFormat, evalDoc, nil, nil)
 	}
 
+	checkPreparedWrite := func(prepared []byte, resolver templateV1Resolver) error {
+		rlsMu.Lock()
+		defer rlsMu.Unlock()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return &rlsTerminalError{err: err}
+			}
+		}
+		evalDoc := prepared
+		evalFormat := format
+		if format == DocumentFormatTemplateV1 && hasTemplateV1Magic(prepared, templateV1StoredMagic) {
+			rawJSON, mErr := templateV1StoredDocumentJSON(prepared, resolver)
+			if mErr != nil {
+				return &rlsTerminalError{err: mErr}
+			}
+			evalDoc = rawJSON
+			evalFormat = DocumentFormatJSON
+		}
+		if writeErr := c.checkRLSWriteWithMaterializer(ctx, p, policy, evalFormat, evalDoc, nil, nil); writeErr != nil {
+			return &rlsTerminalError{err: writeErr}
+		}
+		return nil
+	}
+
 	wrapped := make([]UpdateBatchItem, len(items))
 	for i := range items {
 		orig := items[i]
+		deferredCheck := false
 		wrapped[i] = UpdateBatchItem{
 			DocumentID: orig.DocumentID,
 			Update: func(current []byte) ([]byte, bool, error) {
+				deferredCheck = false
 				if ctx != nil {
 					if err := ctx.Err(); err != nil {
 						return nil, false, err
@@ -168,10 +194,23 @@ func (c *Collection) UpdateBatchContext(ctx context.Context, items []UpdateBatch
 				if err != nil || !changed {
 					return replacement, changed, err
 				}
+				// Bare TD1H replacements reference templates that may be stored
+				// or supplied by a later TD1I envelope in the same batch; defer
+				// write-policy evaluation until after batch template preparation.
+				if format == DocumentFormatTemplateV1 && hasTemplateV1Magic(replacement, templateV1InsertDocumentMagic) {
+					deferredCheck = true
+					return replacement, true, nil
+				}
 				if writeErr := checkWrite(replacement); writeErr != nil {
 					return nil, false, &rlsTerminalError{err: writeErr}
 				}
 				return replacement, true, nil
+			},
+			checkPreparedReplacement: func(prepared []byte, resolver templateV1Resolver) error {
+				if !deferredCheck {
+					return nil
+				}
+				return checkPreparedWrite(prepared, resolver)
 			},
 		}
 	}

@@ -452,3 +452,146 @@ func TestCollectionUpdateBatchContext_HiddenRowExcludedFromLastUpdateStats(t *te
 		t.Fatalf("mixed batch LastUpdateStats() = {Matched:%d Modified:%d}, want {1, 1}", mixedStats.Matched, mixedStats.Modified)
 	}
 }
+
+func TestCollectionUpdateBatchContext_TemplateV1TD1HBatchAndStoredTemplates(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name:    "rls_update_batch_td1h",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_update_batch_td1h")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxBypass := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+
+	// Seed two tenant-a docs using a stored schema (storedEnc1 is TD1I, storedEnc2 is TD1H).
+	var storedEnc TemplateV1Encoder
+	seed1, err := storedEnc.EncodeDocumentJSON([]byte(`{"id":"d1","tenant_id":"tenant-a","val":"v1"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON seed1: %v", err)
+	}
+	seed2, err := storedEnc.EncodeDocumentJSON([]byte(`{"id":"d2","tenant_id":"tenant-a","val":"v1"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON seed2: %v", err)
+	}
+	if _, err := col.InsertContext(ctxBypass, []byte("d1"), seed1); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.InsertContext(ctxBypass, []byte("d2"), seed2); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+
+	// Case 1: TD1H replacement referencing an already-stored template (allowed for tenant-a).
+	storedTD1H, err := storedEnc.EncodeDocumentJSON([]byte(`{"id":"d1","tenant_id":"tenant-a","val":"stored-td1h"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON storedTD1H: %v", err)
+	}
+	if !hasTemplateV1Magic(storedTD1H, templateV1InsertDocumentMagic) {
+		t.Fatalf("expected TD1H magic for second encoded doc, got %q", storedTD1H[:min(4, len(storedTD1H))])
+	}
+	res, err := col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return storedTD1H, true, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBatchContext(stored TD1H): %v", err)
+	}
+	if len(res) != 1 || !res[0].Matched || !res[0].Modified {
+		t.Fatalf("unexpected results for stored TD1H: %+v", res)
+	}
+
+	// Case 2: TD1H replacement appearing BEFORE its defining TD1I in the same batch (allowed).
+	var batchEnc TemplateV1Encoder
+	batchTD1I, err := batchEnc.EncodeDocumentJSON([]byte(`{"id":"d2","tenant_id":"tenant-a","batch_only_field":"ok-i","val":"v2"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON batchTD1I: %v", err)
+	}
+	batchTD1H, err := batchEnc.EncodeDocumentJSON([]byte(`{"id":"d1","tenant_id":"tenant-a","batch_only_field":"ok-h","val":"v2"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON batchTD1H: %v", err)
+	}
+	if !hasTemplateV1Magic(batchTD1I, templateV1InputMagic) || !hasTemplateV1Magic(batchTD1H, templateV1InsertDocumentMagic) {
+		t.Fatalf("expected TD1I + TD1H pair")
+	}
+	res, err = col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return batchTD1H, true, nil
+			},
+		},
+		{
+			DocumentID: []byte("d2"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return batchTD1I, true, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBatchContext(TD1H before TD1I): %v", err)
+	}
+	if len(res) != 2 || !res[0].Modified || !res[1].Modified {
+		t.Fatalf("unexpected results for TD1H+TD1I batch: %+v", res)
+	}
+
+	// Case 3: Cross-tenant smuggling via TD1H before its defining TD1I must fail
+	// with ErrRLSDenied and roll back atomically (neither d1 nor d2 updated).
+	var smuggleEnc TemplateV1Encoder
+	smuggleTD1I, err := smuggleEnc.EncodeDocumentJSON([]byte(`{"id":"d2","tenant_id":"tenant-a","smuggle_field":"a-ok","val":"v3"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON smuggleTD1I: %v", err)
+	}
+	smuggleTD1H, err := smuggleEnc.EncodeDocumentJSON([]byte(`{"id":"d1","tenant_id":"tenant-b","smuggle_field":"forged","val":"v3"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON smuggleTD1H: %v", err)
+	}
+	_, err = col.UpdateBatchContext(ctxA, []UpdateBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return smuggleTD1H, true, nil
+			},
+		},
+		{
+			DocumentID: []byte("d2"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return smuggleTD1I, true, nil
+			},
+		},
+	})
+	if !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("expected ErrRLSDenied for cross-tenant TD1H replacement, got %v", err)
+	}
+	// Verify atomic rollback: d2 must still have val="v2" (not "v3").
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+	rawD2, err := col.GetContext(ctxBypass, []byte("d2"))
+	if err != nil {
+		t.Fatalf("GetContext d2: %v", err)
+	}
+	jsonD2, err := mat.MaterializeJSONInto(nil, rawD2)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto d2: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(jsonD2, &obj); err != nil {
+		t.Fatalf("Unmarshal d2: %v", err)
+	}
+	if obj["val"] != "v2" {
+		t.Fatalf("atomic rollback failed: d2 val=%v want v2", obj["val"])
+	}
+}

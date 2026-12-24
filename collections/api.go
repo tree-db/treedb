@@ -316,8 +316,9 @@ func commandWALBufferedDeleteCommitAmbiguous(err error) error {
 // replacement must be a complete valid stored document for the collection
 // format; returning replacement=nil, changed=false is the supported no-op form.
 type UpdateBatchItem struct {
-	DocumentID []byte
-	Update     func(current []byte) (replacement []byte, changed bool, err error)
+	DocumentID               []byte
+	Update                   func(current []byte) (replacement []byte, changed bool, err error)
+	checkPreparedReplacement func(prepared []byte, resolver templateV1Resolver) error
 }
 
 type updateBatchItem struct {
@@ -18760,8 +18761,9 @@ func prepareUpdateBatchItems(items []UpdateBatchItem) ([]updateBatchItem, error)
 		}
 		out[i] = updateBatchItem{
 			UpdateBatchItem: UpdateBatchItem{
-				DocumentID: bytes.Clone(item.DocumentID),
-				Update:     item.Update,
+				DocumentID:               bytes.Clone(item.DocumentID),
+				Update:                   item.Update,
+				checkPreparedReplacement: item.checkPreparedReplacement,
 			},
 		}
 	}
@@ -20775,6 +20777,15 @@ func recoverCollectionUpdateCallback(update func(current []byte) (replacement []
 	return func(current []byte) (replacement []byte, changed bool, err error) {
 		return callCollectionUpdateCallback(update, current)
 	}
+}
+
+func callCollectionPreparedCheck(check func(prepared []byte, resolver templateV1Resolver) error, prepared []byte, resolver templateV1Resolver) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = collectionUpdatePanicError("callback", recovered)
+		}
+	}()
+	return check(prepared, resolver)
 }
 
 func callCollectionUpdateCallback(update func(current []byte) (replacement []byte, changed bool, err error), current []byte) (replacement []byte, changed bool, err error) {
@@ -23715,6 +23726,15 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	}
 	if templateResolver != nil {
 		plannerOptions.templateResolver = templateResolver
+	}
+	for idx, preparedDoc := range preparedDocuments {
+		itemIdx := changed[idx].itemIndex
+		if check := items[itemIdx].checkPreparedReplacement; check != nil {
+			if err := callCollectionPreparedCheck(check, preparedDoc, plannerOptions.templateResolver); err != nil {
+				_ = snap.Close()
+				return nil, updateBatchItemError(itemIdx, err)
+			}
+		}
 	}
 	var templateV1CommandWALDocuments []commitlog.CollectionDocument
 	useCompactTD1DUpdateCommandWAL := normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 &&

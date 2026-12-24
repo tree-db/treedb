@@ -1196,12 +1196,12 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 // touches zero primary documents and caps work at ~65 index keys.
 const rareIndexedGroupByLimit = 64
 
-func (cp *CompiledPlan) shouldUseIndexedFallbackForRareGroupBy(ctx context.Context) bool {
+func (cp *CompiledPlan) findRareGroupByIndexPredicate(ctx context.Context) (collections.IndexedScalarPredicate, bool) {
 	if cp.col == nil || len(cp.fallbackIndexPreds) == 0 || cp.fallbackIndexCombinator != collections.IndexedPredicateAnd {
-		return false
+		return collections.IndexedScalarPredicate{}, false
 	}
 	if cp.plan.Unnest != nil || cp.needsFullDoc || cp.scanNeedsRawDoc {
-		return false
+		return collections.IndexedScalarPredicate{}, false
 	}
 	for _, ip := range cp.fallbackIndexPreds {
 		switch ip.Op {
@@ -1219,7 +1219,7 @@ func (cp *CompiledPlan) shouldUseIndexedFallbackForRareGroupBy(ctx context.Conte
 				Limit:     rareIndexedGroupByLimit + 1,
 			})
 			if err == nil && res.Count <= rareIndexedGroupByLimit {
-				return true
+				return ip, true
 			}
 		case collections.IndexedPredicateIn:
 			if len(ip.Values) == 0 || len(ip.Values) > rareIndexedGroupByLimit {
@@ -1257,16 +1257,15 @@ func (cp *CompiledPlan) shouldUseIndexedFallbackForRareGroupBy(ctx context.Conte
 				}
 			}
 			if allOK && total <= rareIndexedGroupByLimit {
-				return true
+				return ip, true
 			}
 		}
 	}
-	return false
+	return collections.IndexedScalarPredicate{}, false
 }
 
 // execColumnarFallback falls back from columnar GROUP BY execution when
-// columnar parts are unsupported or unavailable (or when a bounded index probe
-// proves the predicate matches only a handful of rows), preferring displaced
+// columnar parts are unsupported or unavailable, preferring displaced
 // secondary-index predicates when eligible before falling back to a full
 // parallel projected scan.
 func (cp *CompiledPlan) execColumnarFallback(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
@@ -1289,8 +1288,22 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
-	if cp.shouldUseIndexedFallbackForRareGroupBy(ctx) {
-		return cp.execColumnarFallback(ctx, stats)
+	if rarePred, ok := cp.findRareGroupByIndexPredicate(ctx); ok {
+		// Fetch candidates only from the single conjunct proved bounded (<= 64
+		// index entries), and evaluate the full WHERE filter on those few rows
+		// so a common sibling conjunct never scans or materializes its posting list.
+		residual := cp.fallbackIndexResidual || len(cp.fallbackIndexPreds) > 1
+		if stats != nil {
+			stats.Route = RouteIndexedRowScan
+		}
+		return cp.execIndexedRowScanCoreWithPreds(
+			ctx,
+			stats,
+			nil,
+			[]collections.IndexedScalarPredicate{rarePred},
+			collections.IndexedPredicateAnd,
+			residual,
+		)
 	}
 	if rows, handled, err := cp.tryExecColumnarGroupByFoldedOrEarlyExit(ctx, workers, maxMem, maxScan, stats); handled || err != nil {
 		return rows, err

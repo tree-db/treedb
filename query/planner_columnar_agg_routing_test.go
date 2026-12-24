@@ -750,3 +750,128 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "RLS multi GROUP BY", resRLSMulti.Rows, wantRLSMulti.Rows)
 }
+
+func TestPlannerGroupBy_RareConjunctWithCommonSiblingIndex(t *testing.T) {
+	metaJSON := `{
+		"name": "w2_gb_rare_sibling_idx",
+		"indexes": [
+			{"name": "idx_status", "field": "status", "value_type": "string"},
+			{"name": "idx_tenant", "field": "tenant_id", "value_type": "string"}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "status", "path": "status", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	metaNoIdxJSON := `{
+		"name": "w2_gb_rare_sibling_noidx",
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "status", "path": "status", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+
+	docs := make([][]byte, 0, 152)
+	for i := 0; i < 150; i++ {
+		docs = append(docs, []byte(fmt.Sprintf(`{"status":"active","tenant_id":"t_common","category":"books","amount":%d}`, i+1)))
+	}
+	docs = append(docs,
+		[]byte(`{"status":"active","tenant_id":"t_rare","category":"books","amount":7}`),
+		[]byte(`{"status":"archived","tenant_id":"t_rare","category":"games","amount":9}`),
+	)
+
+	col, mgr := w2GroupByRoutingOpenCollection(t, metaJSON, docs)
+	refCol, refMgr := w2GroupByRoutingOpenCollection(t, metaNoIdxJSON, docs)
+
+	gb := &GroupBySpec{
+		Keys: []NamedExpr{{Name: "category", Expr: Field("category")}},
+		Aggs: []AggSpec{
+			{Name: "cnt", Op: AggCountStar},
+			{Name: "sum_amt", Op: AggSum, Expr: Field("amount")},
+		},
+	}
+
+	// Common conjunct listed first + rare conjunct listed second:
+	// the runtime fallback must fetch candidates ONLY from the rare conjunct (2 candidates),
+	// never materializing the 151-row posting list for status = 'active', and must apply the
+	// full WHERE filter so the archived t_rare row is excluded.
+	filterRareAndCommon := And(
+		Eq(Field("status"), Lit(StringValue("active"))),
+		Eq(Field("tenant_id"), Lit(StringValue("t_rare"))),
+	)
+	planRare, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_rare_sibling_idx",
+		Filter:         filterRareAndCommon,
+		GroupBy:        gb,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(rare+common): %v", err)
+	}
+	if got := planRare.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("rare+common Explain route=%s, want %s", got, RouteColumnarScan)
+	}
+	resRare, err := planRare.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(rare+common): %v", err)
+	}
+	if resRare.Stats.Route != RouteIndexedRowScan {
+		t.Fatalf("rare+common Exec route=%s, want %s", resRare.Stats.Route, RouteIndexedRowScan)
+	}
+	if resRare.Stats.IndexCandidates != 2 || resRare.Stats.PrimaryDocsRead != 2 {
+		t.Fatalf("rare+common stats=%+v, want IndexCandidates=2 and PrimaryDocsRead=2 (must not scan common status index)", resRare.Stats)
+	}
+	refPlanRare, err := Compile(refCol, refMgr, QueryPlan{
+		CollectionName: "w2_gb_rare_sibling_noidx",
+		Filter:         filterRareAndCommon,
+		GroupBy:        gb,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(ref rare+common): %v", err)
+	}
+	wantRare, err := refPlanRare.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(ref rare+common): %v", err)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "rare+common GROUP BY", resRare.Rows, wantRare.Rows)
+	if len(resRare.Rows) != 1 || string(resRare.Rows[0].Values[0].Bytes) != "books" || resRare.Rows[0].Values[1].I64 != 1 || resRare.Rows[0].Values[2].I64 != 7 {
+		t.Fatalf("rare+common rows=%+v, want [books 1 7]", resRare.Rows)
+	}
+
+	// Both conjuncts common (> 64 rows each) -> stays on RouteColumnarScan with zero primary reads.
+	planBothCommon, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_rare_sibling_idx",
+		Filter: And(
+			Eq(Field("status"), Lit(StringValue("active"))),
+			Eq(Field("tenant_id"), Lit(StringValue("t_common"))),
+		),
+		GroupBy: gb,
+		OrderBy: []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(both common): %v", err)
+	}
+	resBothCommon, err := planBothCommon.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(both common): %v", err)
+	}
+	if resBothCommon.Stats.Route != RouteColumnarScan || resBothCommon.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("both common stats=%+v, want RouteColumnarScan & PrimaryDocsRead=0", resBothCommon.Stats)
+	}
+	if len(resBothCommon.Rows) != 1 || resBothCommon.Rows[0].Values[1].I64 != 150 {
+		t.Fatalf("both common rows=%+v, want cnt=150", resBothCommon.Rows)
+	}
+}

@@ -343,12 +343,19 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					// O(segments) lookup cannot be starved by continuous
 					// foreground writes.
 					lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook() && ledger.isValid()
+					fastPathDurableHeld := false
 					if lockedFastPath {
-						recoverableRoots, err = db.captureRecoverableRootSetLockingPublishPrepare(ctx)
+						recoverableRoots, fastPathDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
 					} else if opts.DryRun {
 						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
 					} else {
 						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+					}
+					releaseFastPathDurable := func() {
+						if fastPathDurableHeld {
+							db.durablePublishMu.Unlock()
+							fastPathDurableHeld = false
+						}
 					}
 					if err != nil {
 						if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
@@ -394,17 +401,25 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 								runValueLogGCPostScanHook()
 							}
 							if opts.DryRun {
+								releaseFastPathDurable()
 								break
 							}
 							if !lockedFastPath {
 								if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+									releaseFastPathDurable()
 									recoverableRoots.Release()
 									recoverableRoots = nil
 									return stats, lockErr
 								}
 							}
 							if db.currentCommitSeq() == scannedSeq {
-								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+								var revalErr error
+								if fastPathDurableHeld {
+									revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+									releaseFastPathDurable()
+								} else {
+									revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+								}
 								if revalErr == nil {
 									publishPrepareLocked = true
 									break
@@ -436,6 +451,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 									return stats, revalErr
 								}
 							}
+							releaseFastPathDurable()
 							db.publishPrepareMu.Unlock()
 							recoverableRoots.Release()
 							recoverableRoots = nil
@@ -446,6 +462,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 							continue
 						}
 					}
+					releaseFastPathDurable()
 					if lockedFastPath {
 						db.publishPrepareMu.Unlock()
 					}
@@ -583,7 +600,8 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				// reachability scan. This guarantees continuous foreground
 				// writes cannot stale-abort AcquireSnapshotForRoot before the
 				// cold scan even begins.
-				recoverableRoots, err = db.captureRecoverableRootSetLockingPublishPrepare(ctx)
+				var coldDurableHeld bool
+				recoverableRoots, coldDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
 				if err != nil {
 					releaseSeedScan()
 					if IsCompactStorageOnlyStaleRootError(err) {
@@ -597,6 +615,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				}
 				captured = recoverableRoots.Roots()
 				if len(captured) == 0 {
+					if coldDurableHeld {
+						db.durablePublishMu.Unlock()
+					}
 					db.publishPrepareMu.Unlock()
 					releaseSeedScan()
 					recoverableRoots.Release()
@@ -614,7 +635,15 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
 				}
 				var snapErr error
-				pinnedSnap, snapErr = recoverableRoots.acquireSnapshotForRootWithPublishPrepareLockHeld(baseRoot)
+				if coldDurableHeld {
+					pinnedSnap = recoverableRoots.acquireSnapshotForRootWithDurablePublishLockHeld(baseRoot)
+					db.durablePublishMu.Unlock()
+					if pinnedSnap == nil {
+						snapErr = ErrRecoverableRootSetStale
+					}
+				} else {
+					pinnedSnap, snapErr = recoverableRoots.acquireSnapshotForRootWithPublishPrepareLockHeld(baseRoot)
+				}
 				db.publishPrepareMu.Unlock()
 				if snapErr != nil {
 					releaseSeedScan()

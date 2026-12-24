@@ -294,24 +294,38 @@ var errRecoverableRootSetPublishContended = errors.New("treedb: durable publish 
 // converges, db.publishPrepareMu is unlocked across the wait so durable
 // publication can never deadlock.
 func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context) (*RecoverableRootSet, error) {
+	set, durableHeld, err := db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
+	if durableHeld {
+		db.durablePublishMu.Unlock()
+	}
+	return set, err
+}
+
+// captureRecoverableRootSetLockingPublishPrepareWithDurable captures the exact
+// recoverable root set with publishPrepareMu exclusively held. When capture
+// succeeded on a granted FIFO durable turn, durableHeld is returned true so
+// callers can complete immediate O(segments) revalidation or snapshot pinning
+// under durablePublishMu before releasing it (preventing a queued publisher
+// from grabbing durablePublishMu and causing a spurious TryLock contention).
+func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx context.Context) (*RecoverableRootSet, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	stable := db.acquireStableSnapshotWithMaintenanceLockHeld()
 	if stable == nil || stable.idx == nil || stable.idx.registry == nil {
 		if stable != nil {
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
-				return nil, errors.Join(errors.New("treedb: capture recoverable root set stable index"), closeErr)
+				return nil, false, errors.Join(errors.New("treedb: capture recoverable root set stable index"), closeErr)
 			}
 		}
-		return nil, errors.New("treedb: capture recoverable root set stable index")
+		return nil, false, errors.New("treedb: capture recoverable root set stable index")
 	}
 
 	contentionRetries := 0
@@ -324,9 +338,9 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			}
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
-				return nil, errors.Join(err, closeErr)
+				return nil, false, errors.Join(err, closeErr)
 			}
-			return nil, err
+			return nil, false, err
 		}
 		if durableHeld {
 			// We hold the FIFO durable turn: try non-blocking prepare admission
@@ -340,26 +354,29 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			if err := db.publishPrepareMu.LockContext(ctx); err != nil {
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
-					return nil, errors.Join(err, closeErr)
+					return nil, false, errors.Join(err, closeErr)
 				}
-				return nil, err
+				return nil, false, err
 			}
 		}
 		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true, durableHeld)
-		if durableHeld {
-			db.durablePublishMu.Unlock()
-			durableHeld = false
-		}
 		if err != nil && !(retry && errors.Is(err, errRecoverableRootSetPublishContended)) {
+			if durableHeld {
+				db.durablePublishMu.Unlock()
+			}
 			db.publishPrepareMu.Unlock()
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
-				return nil, errors.Join(err, closeErr)
+				return nil, false, errors.Join(err, closeErr)
 			}
-			return nil, err
+			return nil, false, err
 		}
 		if !retry {
-			return capability, nil
+			return capability, durableHeld, nil
+		}
+		if durableHeld {
+			db.durablePublishMu.Unlock()
+			durableHeld = false
 		}
 		db.publishPrepareMu.Unlock()
 		if errors.Is(err, errRecoverableRootSetPublishContended) {
@@ -367,9 +384,9 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			if contentionRetries > recoverableRootSetContentionAttempts {
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
-					return nil, errors.Join(ErrRecoverableRootSetStale, closeErr)
+					return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
 				}
-				return nil, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
+				return nil, false, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
 			}
 			// Wait outside publishPrepareMu for our FIFO durable turn, then
 			// retain durablePublishMu into the next iteration to try capture.
@@ -380,9 +397,9 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 				}
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
-					return nil, errors.Join(waitErr, closeErr)
+					return nil, false, errors.Join(waitErr, closeErr)
 				}
-				return nil, waitErr
+				return nil, false, waitErr
 			}
 			durableHeld = true
 			continue
@@ -393,17 +410,17 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 				waitErr = publicRootPublicationErrorV1(waitErr)
 				if closeErr := stable.Close(); closeErr != nil {
 					db.retainOriginalCleanupError(closeErr)
-					return nil, errors.Join(waitErr, closeErr)
+					return nil, false, errors.Join(waitErr, closeErr)
 				}
-				return nil, waitErr
+				return nil, false, waitErr
 			}
 		}
 	}
 	if closeErr := stable.Close(); closeErr != nil {
 		db.retainOriginalCleanupError(closeErr)
-		return nil, errors.Join(ErrRecoverableRootSetStale, closeErr)
+		return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
 	}
-	return nil, fmt.Errorf("%w: capture did not converge", ErrRecoverableRootSetStale)
+	return nil, false, fmt.Errorf("%w: capture did not converge", ErrRecoverableRootSetStale)
 }
 
 func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *RecoverableRootSet, retry bool, resultErr error) {

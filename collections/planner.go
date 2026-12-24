@@ -3268,6 +3268,9 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	}
 	handled, err := scanStrictJSONObjectRootFields(document, runtimes, values)
 	if !handled {
+		if !utf8.Valid(document) || bytes.Contains(document, jsonUnicodeEscapeSeq) {
+			return nil, false, nil
+		}
 		if !gjson.ValidBytes(document) {
 			return nil, true, errors.New("collections: index extraction requires JSON document: invalid JSON")
 		}

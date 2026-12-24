@@ -1140,10 +1140,10 @@ func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
 // indexes raw bytes into IndexValueString while RLS materializes base64 JSON)
 // and BSON (first-key-wins) remain fail-closed.
 func rlsTrustsSecondaryTenantIndex(meta CollectionMeta, tenantField string) bool {
+	if tenantField == "" {
+		return false
+	}
 	if meta.Options.RowSchema != nil {
-		if tenantField == "" {
-			return true
-		}
 		for _, col := range meta.Options.RowSchema.Columns {
 			if col.Name == tenantField {
 				return col.Type == RowColString

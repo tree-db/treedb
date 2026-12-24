@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crc"
@@ -363,6 +364,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	if !view.ColumnStoreEnabled {
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
 	}
+	var rlsFullJSONPayload bool
 	if rlsTenantFilter {
 		// Fail closed unless the stored tenant column is guaranteed to agree
 		// with document-level RLS: column-only RetainedPayloadNone, strict
@@ -376,6 +378,15 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			docFmt != DocumentFormatJSON &&
 			docFmt != DocumentFormatTemplateV1 {
 			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require RetainedPayload=none, strict RowSchema, or JSON/template-v1 format to guarantee agreement with document-level RLS", ErrColumnQueryPlanUnsupported)
+		}
+		rlsFullJSONPayload = view.FullConfig.RetainedPayload != ColumnRetainedPayloadNone &&
+			meta.Options.RowSchema == nil &&
+			docFmt == DocumentFormatJSON
+		if rlsFullJSONPayload && (!utf8.ValidString(rlsTenantVal) || strings.ContainsRune(rlsTenantVal, utf8.RuneError)) {
+			// Pre-upgrade full-JSON tenant dictionaries may contain raw invalid
+			// UTF-8 that document-level RLS normalizes to U+FFFD; fail closed
+			// to retained-document RLS for invalid-UTF-8 or U+FFFD principals.
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require valid UTF-8 tenant principal without U+FFFD on retained-payload JSON collections", ErrColumnQueryPlanUnsupported)
 		}
 	}
 	if view.MutationParts != 0 {
@@ -862,6 +873,10 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					// about other tenants' part contents.
 					sawMixed.Store(true)
 					cancelFlag.Store(true)
+					return
+				}
+				if rlsFullJSONPayload && (!utf8.ValidString(sv.minStr) || !utf8.ValidString(sv.maxStr)) {
+					setErr(fmt.Errorf("%w: invalid UTF-8 tenant dictionary bounds on retained-payload JSON collection", ErrColumnQueryPlanUnsupported))
 					return
 				}
 				if sv.maxStr < rlsTenantVal || sv.minStr > rlsTenantVal {

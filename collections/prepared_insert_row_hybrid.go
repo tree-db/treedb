@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -292,6 +293,28 @@ func prepHybridExtractDeclaredRowsChunk(
 		return nil
 	}
 
+	extractExact := func(docIdx int, doc []byte, rowVals []columnDeclaredValue) error {
+		row, err := extractColumnDeclaredRowFromJSONExact(cfg, docIdx, orderedIDs[docIdx], doc, rowVals)
+		if err != nil {
+			return err
+		}
+		for colIdx, col := range cfg.Columns {
+			if col.ValueType == ColumnStoreValueString && row.Values[colIdx].Present && !row.Values[colIdx].Null {
+				s, err := internBytes([]byte(row.Values[colIdx].String))
+				if err != nil {
+					return err
+				}
+				row.Values[colIdx].String = s
+			} else if cap(row.Values[colIdx].Bytes) > 0 {
+				if err := chargeBytes(row.Values[colIdx].Bytes); err != nil {
+					return err
+				}
+			}
+		}
+		dstRows[docIdx] = row
+		return nil
+	}
+
 	if fastRoot {
 		var stackValues [8]jsonParserIndexValue
 		var valuesRaw []jsonParserIndexValue
@@ -304,6 +327,14 @@ func prepHybridExtractDeclaredRowsChunk(
 		for docIdx := lo; docIdx < hi; docIdx++ {
 			workstats.IndexedJSON.ColumnRows.Add(1)
 			doc := orderedDocs[docIdx]
+			off := docIdx * numCols
+			rowVals := dstValues[off : off+numCols : off+numCols]
+			if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+				if err := extractExact(docIdx, doc, rowVals); err != nil {
+					return 0, err
+				}
+				continue
+			}
 			if !gjson.ValidBytes(doc) {
 				return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
@@ -319,10 +350,14 @@ func prepHybridExtractDeclaredRowsChunk(
 				}
 				return nil
 			}); err != nil {
+				if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+					if exactErr := extractExact(docIdx, doc, rowVals); exactErr != nil {
+						return 0, exactErr
+					}
+					continue
+				}
 				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 			}
-			off := docIdx * numCols
-			rowVals := dstValues[off : off+numCols : off+numCols]
 			for colIdx, col := range cfg.Columns {
 				raw := valuesRaw[colIdx]
 				if col.ValueType == ColumnStoreValueString {
@@ -380,6 +415,14 @@ func prepHybridExtractDeclaredRowsChunk(
 	for docIdx := lo; docIdx < hi; docIdx++ {
 		workstats.IndexedJSON.ColumnRows.Add(1)
 		doc := orderedDocs[docIdx]
+		off := docIdx * numCols
+		rowVals := dstValues[off : off+numCols : off+numCols]
+		if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
+			if err := extractExact(docIdx, doc, rowVals); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if !gjson.ValidBytes(doc) {
 			return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
@@ -388,10 +431,14 @@ func prepHybridExtractDeclaredRowsChunk(
 		}
 		clear(valuesRaw)
 		if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
+			if errors.Is(err, jsonparser.MalformedStringEscapeError) {
+				if exactErr := extractExact(docIdx, doc, rowVals); exactErr != nil {
+					return 0, exactErr
+				}
+				continue
+			}
 			return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 		}
-		off := docIdx * numCols
-		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
 			raw := valuesRaw[colIdx]
 			if col.ValueType == ColumnStoreValueString {

@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -750,6 +751,9 @@ func parseASCIIInt64(b []byte) (int64, bool) {
 // --- JSON projector ---
 
 func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool, error) {
+	if p.fullJSONObjectScan && !json.Valid(doc) {
+		return false, errors.New("collections: malformed JSON document")
+	}
 	if len(p.requiredNeedles) > 0 || len(p.requiredAnyNeedles) > 0 {
 		hasBackslash := -1
 		hasUnicodeEscape := -1
@@ -827,24 +831,33 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 	if pos >= len(doc) || doc[pos] != '{' {
 		return false, errors.New("collections: malformed JSON document")
 	}
-	if _, err := p.scanJSONObject(doc, &pos, p.root, out, p.fullJSONObjectScan); err != nil {
+	var slotErrs []error
+	if _, err := p.scanJSONObject(doc, &pos, p.root, out, p.fullJSONObjectScan, &slotErrs); err != nil {
 		return false, err
+	}
+	for _, slotErr := range slotErrs {
+		if slotErr != nil {
+			return false, slotErr
+		}
 	}
 	return true, nil
 }
 
-func resetProjectorSubtreeSlots(node *projectorPathNode, out []ProjectedScalar) {
+func resetProjectorSubtreeSlots(node *projectorPathNode, out []ProjectedScalar, slotErrs []error) {
 	for _, slot := range node.slotIndices {
 		out[slot] = ProjectedScalar{}
+		if slot < len(slotErrs) {
+			slotErrs[slot] = nil
+		}
 	}
 	for i := range node.children {
-		resetProjectorSubtreeSlots(node.children[i].child, out)
+		resetProjectorSubtreeSlots(node.children[i].child, out, slotErrs)
 	}
 }
 
-func resetProjectorDescendantSlots(node *projectorPathNode, out []ProjectedScalar) {
+func resetProjectorDescendantSlots(node *projectorPathNode, out []ProjectedScalar, slotErrs []error) {
 	for i := range node.children {
-		resetProjectorSubtreeSlots(node.children[i].child, out)
+		resetProjectorSubtreeSlots(node.children[i].child, out, slotErrs)
 	}
 }
 
@@ -860,7 +873,7 @@ func skipJSONWhitespace(doc []byte, pos int) int {
 	return pos
 }
 
-func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projectorPathNode, out []ProjectedScalar, needAdvance bool) (int, error) {
+func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projectorPathNode, out []ProjectedScalar, needAdvance bool, slotErrs *[]error) (int, error) {
 	n := len(doc)
 	i := *pos
 	if i >= n || doc[i] != '{' {
@@ -928,14 +941,17 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 						remaining--
 					}
 					out[slot] = valScalar
+					if slot < len(*slotErrs) {
+						(*slotErrs)[slot] = nil
+					}
 				}
 				if len(child.children) > 0 {
 					if p.fullJSONObjectScan {
-						resetProjectorDescendantSlots(child, out)
+						resetProjectorDescendantSlots(child, out, *slotErrs)
 					}
 					subSlots := child.totalSlots - len(child.slotIndices)
 					subAdvance := needAdvance || remaining > subSlots
-					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance)
+					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance, slotErrs)
 					if err != nil {
 						return foundTotal, err
 					}
@@ -963,18 +979,42 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 				descSlots := child.totalSlots - len(child.slotIndices)
 				val, next, err := p.parseJSONScalar(doc, i, needAdvance || remaining > child.totalSlots)
 				if err != nil {
-					return foundTotal, err
-				}
-				i = next
-				for _, slot := range child.slotIndices {
-					if out[slot].Kind == ProjectedScalarMissing {
-						foundTotal++
-						remaining--
+					if !p.fullJSONObjectScan {
+						return foundTotal, err
 					}
-					out[slot] = val
-				}
-				if p.fullJSONObjectScan && len(child.children) > 0 {
-					resetProjectorDescendantSlots(child, out)
+					// Defer per-slot scalar conversion errors (e.g., out-of-range
+					// numbers like 1e1000) under FullJSONObjectScan so a later
+					// duplicate key can overwrite and clear the error cleanly.
+					skipped, skipErr := skipJSONValue(doc, i)
+					if skipErr != nil {
+						return foundTotal, err
+					}
+					i = skipped
+					if *slotErrs == nil {
+						*slotErrs = make([]error, p.numPaths)
+					}
+					for _, slot := range child.slotIndices {
+						out[slot] = ProjectedScalar{}
+						(*slotErrs)[slot] = err
+					}
+					if len(child.children) > 0 {
+						resetProjectorDescendantSlots(child, out, *slotErrs)
+					}
+				} else {
+					i = next
+					for _, slot := range child.slotIndices {
+						if out[slot].Kind == ProjectedScalarMissing {
+							foundTotal++
+							remaining--
+						}
+						out[slot] = val
+						if slot < len(*slotErrs) {
+							(*slotErrs)[slot] = nil
+						}
+					}
+					if p.fullJSONObjectScan && len(child.children) > 0 {
+						resetProjectorDescendantSlots(child, out, *slotErrs)
+					}
 				}
 				if descSlots > 0 {
 					foundTotal += descSlots
@@ -984,7 +1024,7 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 				// Target expected nested object fields, but value is not an object.
 				// Descendant slots under child are resolved as Missing.
 				if p.fullJSONObjectScan {
-					resetProjectorDescendantSlots(child, out)
+					resetProjectorDescendantSlots(child, out, *slotErrs)
 				}
 				foundTotal += child.totalSlots
 				remaining -= child.totalSlots

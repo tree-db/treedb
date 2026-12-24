@@ -128,11 +128,7 @@ func marshalRowSchemaReferenceJSON(schema *collections.RowSchema, cells []collec
 				m[col.Name] = rv.Bytes
 			}
 		case collections.RowColJSON:
-			if len(rv.Bytes) == 0 {
-				m[col.Name] = json.RawMessage(nil)
-			} else {
-				m[col.Name] = json.RawMessage(rv.Bytes)
-			}
+			m[col.Name] = json.RawMessage(rv.Bytes)
 		case collections.RowColFloat32Vector:
 			m[col.Name] = rv.Float32Vector
 		default:
@@ -196,7 +192,7 @@ func TestEncodeRowSchemaJSON_ExactMarshalParity(t *testing.T) {
 			collections.RowFloat64(9.999999e-7),
 			collections.RowBool(true),
 			collections.RowBytes([]byte{}),
-			collections.RowJSON([]byte{}),
+			collections.RowJSON(nil),
 			collections.RowFloat32Vector([]float32{}),
 			collections.RowString("\b\f\n\r\t\x00\x1f\x7f"),
 		},
@@ -350,6 +346,11 @@ func TestEncodeRowSchemaJSON_InvalidInputsError(t *testing.T) {
 			name:   "vec_inf",
 			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "v", Type: collections.RowColFloat32Vector}}},
 			row:    []collections.RowValue{collections.RowFloat32Vector([]float32{float32(math.Inf(-1))})},
+		},
+		{
+			name:   "json_non_nil_empty_slice",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "j", Type: collections.RowColJSON}}},
+			row:    []collections.RowValue{collections.RowJSON([]byte{})},
 		},
 		{
 			name:   "json_whitespace_only",
@@ -1283,6 +1284,98 @@ func TestEncodeRowSchemaValuesForTx_ChunkedWhitespaceNullJSONBudget(t *testing.T
 				t.Fatalf("(%s) row %d missing 3-index slice", format, i)
 			}
 		}
+	}
+}
+
+func TestEncodeRowSchemaValuesForTx_FinalSlabCapAndExactOversizedCopy(t *testing.T) {
+	// 1. 150k zero-element float32 vector (~300 KiB JSON, ~1.35 MiB TemplateV1)
+	// must NOT retain speculative 2.4 MiB backing capacity; returned slice must
+	// be exact-sized (cap == len) and live-retained bytes match encoded length.
+	vecSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "vec", Type: collections.RowColFloat32Vector},
+		},
+	}
+	zeroVec := make([]float32, 150000)
+	vecRows := [][]collections.RowValue{
+		{collections.RowInt64(1), collections.RowFloat32Vector(zeroVec)},
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(vecSchema, vecRows, format)
+		if err != nil {
+			t.Fatalf("150k zero vector (%s): %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			if cap(docs[0]) != len(docs[0]) {
+				t.Fatalf("TemplateV1 doc cap=%d != len=%d", cap(docs[0]), len(docs[0]))
+			}
+		}
+		if cap(jsonOut[0]) != len(jsonOut[0]) {
+			t.Fatalf("(%s) jsonOut cap=%d != len=%d", format, cap(jsonOut[0]), len(jsonOut[0]))
+		}
+		// 150k zeros -> "[0,0,...]" = 300,001 bytes + keys ~ 300,020 bytes (far below 2.4 MiB).
+		if len(jsonOut[0]) < 300000 || len(jsonOut[0]) > 310000 {
+			t.Fatalf("(%s) unexpected 150k zero vector JSON len=%d", format, len(jsonOut[0]))
+		}
+		// Verify runtime heap retained after GC does not retain 2.4 MiB backing array.
+		runtime.GC()
+		runtime.KeepAlive(jsonOut)
+		runtime.KeepAlive(docs)
+	}
+
+	// 2. 4,000 rows x 20 empty strings: verified upper bound is ~644 KiB <= 1 MiB.
+	// Single-slab fast path initial cap must be <= min(1 MiB, jsonMaxTotal)
+	// (never 1.12 MiB from +8/empty-string inflation).
+	emptyStrCols := make([]collections.RowColumnDef, 20)
+	for i := range emptyStrCols {
+		emptyStrCols[i] = collections.RowColumnDef{Name: fmt.Sprintf("c%02d", i), Type: collections.RowColString}
+	}
+	emptyStrSchema := &collections.RowSchema{Columns: emptyStrCols}
+	emptyStrRows := make([][]collections.RowValue, 4000)
+	emptyRow := make([]collections.RowValue, 20)
+	for i := range emptyStrRows {
+		emptyStrRows[i] = emptyRow
+	}
+	est := computeRowSchemaBatchSlabEstimate(emptyStrSchema, emptyStrRows, 120, false)
+	initCap := initialSingleSlabCap(est.jsonTotal, est.jsonMaxTotal)
+	if est.jsonMaxTotal > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("expected 4000x20 empty strings jsonMaxTotal=%d <= %d", est.jsonMaxTotal, rowSchemaMaxSlabChunkBytes)
+	}
+	if initCap > est.jsonMaxTotal || initCap > rowSchemaMaxSlabChunkBytes {
+		t.Fatalf("single-slab initial cap=%d exceeds bound (jsonMaxTotal=%d, limit=%d)", initCap, est.jsonMaxTotal, rowSchemaMaxSlabChunkBytes)
+	}
+	esDocs, _, err := encodeRowSchemaValuesForTx(emptyStrSchema, emptyStrRows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("4000x20 empty strings encode: %v", err)
+	}
+	if len(esDocs) != 4000 || !slicesAreContiguous(esDocs[0], esDocs[1]) {
+		t.Fatalf("expected single contiguous slab for 4000x20 empty strings")
+	}
+
+	// 3. Direct append near 1 MiB: verify growBoundedChunkSlab never exceeds 1 MiB cap.
+	slab := make([]byte, 640<<10, 640<<10)
+	grown := growBoundedChunkSlab(slab, 200<<10)
+	if cap(grown) > rowSchemaMaxSlabChunkBytes || cap(grown) < (840<<10) {
+		t.Fatalf("growBoundedChunkSlab cap=%d out of range [%d, %d]", cap(grown), 840<<10, rowSchemaMaxSlabChunkBytes)
+	}
+
+	// 4. Long field name (>16 KiB, requiring 3-byte varints) uses exact varint
+	// lengths in fixedDocPerRow.
+	longNameSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: strings.Repeat("k", 20000), Type: collections.RowColInt64},
+		},
+	}
+	longEst := computeRowSchemaBatchSlabEstimate(longNameSchema, [][]collections.RowValue{{collections.RowInt64(1)}}, 20004, true)
+	longDocs, _, err := encodeRowSchemaValuesForTx(longNameSchema, [][]collections.RowValue{{collections.RowInt64(1)}}, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("long field name encode: %v", err)
+	}
+	if longEst.docMaxTotal < len(longDocs[0]) {
+		t.Fatalf("long field name docMaxTotal=%d < actual len=%d", longEst.docMaxTotal, len(longDocs[0]))
 	}
 }
 

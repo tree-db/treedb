@@ -51,7 +51,7 @@ func TestEncodeRowSchemaValuesSelfContainedInto_AllTypesAndParity(t *testing.T) 
 			RowFloat64(1.5e25),
 			RowBool(true),
 			RowBytes([]byte{}),
-			RowJSON([]byte{}), // non-null empty slice JSON -> null
+			RowJSON(nil), // non-null nil JSON -> null
 			RowValue{Float32Vector: nil},
 		},
 		{
@@ -398,8 +398,11 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 		}
 	}
 
-	// RowColJSON malformed / trailing garbage / whitespace-only.
+	// RowColJSON non-nil empty slice / malformed / trailing garbage / whitespace-only.
 	jSchema := &RowSchema{Columns: []RowColumnDef{{Name: "j", Type: RowColJSON}}}
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, jSchema, []RowValue{RowJSON([]byte{})}); err == nil {
+		t.Fatal("expected error for non-nil empty RowJSON([]byte{})")
+	}
 	for _, badJSON := range []string{
 		"   ",
 		"{bad}",

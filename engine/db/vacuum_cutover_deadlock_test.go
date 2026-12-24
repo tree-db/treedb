@@ -134,17 +134,11 @@ func TestRefreshCommandWALCheckpointFallback_NoDeadlockDuringVacuumCutover(t *te
 	d.beginVacuumCutoverGateLocked()
 	d.writeMu.Unlock()
 
-	var releaseSimOnce sync.Once
-	releaseSim := func(withWriteLock bool) {
-		releaseSimOnce.Do(func() {
-			if withWriteLock {
-				d.writeMu.Lock()
-			}
+	var closeGateOnce sync.Once
+	closeGateAndUnlockPublish := func() {
+		closeGateOnce.Do(func() {
 			d.endVacuumCutoverGateLocked()
 			d.durablePublishMu.Unlock()
-			if withWriteLock {
-				d.writeMu.Unlock()
-			}
 		})
 	}
 
@@ -159,25 +153,33 @@ func TestRefreshCommandWALCheckpointFallback_NoDeadlockDuringVacuumCutover(t *te
 	select {
 	case <-parked:
 	case err := <-refreshDone:
-		releaseSim(false)
+		closeGateAndUnlockPublish()
 		t.Fatalf("RefreshCommandWALCheckpointFallback returned before cutover gate closed: %v", err)
 	case <-time.After(5 * time.Second):
-		releaseSim(false)
-		<-refreshDone
+		closeGateAndUnlockPublish()
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+		}
 		t.Fatal("timed out waiting for RefreshCommandWALCheckpointFallback to park on vacuum cutover gate")
 	}
 
 	reacquired := make(chan struct{})
 	go func() {
-		releaseSim(true)
+		d.writeMu.Lock()
+		closeGateAndUnlockPublish()
+		d.writeMu.Unlock()
 		close(reacquired)
 	}()
 
 	select {
 	case <-reacquired:
 	case <-time.After(5 * time.Second):
-		releaseSim(false)
-		<-refreshDone
+		closeGateAndUnlockPublish()
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+		}
 		t.Fatal("deadlock: vacuum writeMu reacquisition blocked by RefreshCommandWALCheckpointFallback holding writeMu.RLock")
 	}
 
@@ -188,5 +190,108 @@ func TestRefreshCommandWALCheckpointFallback_NoDeadlockDuringVacuumCutover(t *te
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RefreshCommandWALCheckpointFallback did not complete after vacuum cutover gate closed")
+	}
+}
+
+// TestRefreshCommandWALCheckpointFallback_PostPublishCutoverNoDeadlock verifies
+// the second writeMu.RLock -> durablePublishMu.Lock verification site in
+// refreshCommandWALCheckpointFallbackWithHook (immediately after publication).
+func TestRefreshCommandWALCheckpointFallback_PostPublishCutoverNoDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	enableCommandWALFormat(t, dir)
+	d, err := Open(Options{Dir: dir, CommandWAL: true, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	state := d.State()
+	if err := d.publishCommandWALRoots(state.RootPageID, state.SystemRootPageID, 1, []CommandWALLSNRange{{First: 1, Last: 1}}, true); err != nil {
+		t.Fatalf("publishCommandWALRoots: %v", err)
+	}
+	if err := d.rootPublication.coordinator.WaitThrough(context.Background(), d.State().CommitSeq); err != nil {
+		t.Fatalf("WaitThrough: %v", err)
+	}
+
+	parked := make(chan struct{})
+	var parkedOnce sync.Once
+	hook := func() {
+		parkedOnce.Do(func() { close(parked) })
+	}
+	prevHook := testOnWaitForVacuumCutoverReadParked.Swap(&hook)
+	t.Cleanup(func() {
+		testOnWaitForVacuumCutoverReadParked.Store(prevHook)
+	})
+
+	gateStarted := make(chan struct{})
+	var closeGateOnce sync.Once
+	closeGateAndUnlockPublish := func() {
+		closeGateOnce.Do(func() {
+			d.endVacuumCutoverGateLocked()
+			d.durablePublishMu.Unlock()
+		})
+	}
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- d.refreshDurableRootFallbackWithOwnerAndHook(nil, func() {
+			// Raise the simulated vacuum cutover gate after publication, right
+			// before the post-publication verification acquires writeMu.RLock.
+			d.writeMu.Lock()
+			d.durablePublishMu.Lock()
+			d.beginVacuumCutoverGateLocked()
+			d.writeMu.Unlock()
+			close(gateStarted)
+		})
+	}()
+
+	select {
+	case <-gateStarted:
+	case err := <-refreshDone:
+		t.Fatalf("refresh returned before afterPublish fired: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for afterPublish cutover hook")
+	}
+
+	select {
+	case <-parked:
+	case err := <-refreshDone:
+		closeGateAndUnlockPublish()
+		t.Fatalf("refresh returned before post-publish cutover gate closed: %v", err)
+	case <-time.After(5 * time.Second):
+		closeGateAndUnlockPublish()
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+		}
+		t.Fatal("timed out waiting for post-publish verification to park on vacuum cutover gate")
+	}
+
+	reacquired := make(chan struct{})
+	go func() {
+		d.writeMu.Lock()
+		closeGateAndUnlockPublish()
+		d.writeMu.Unlock()
+		close(reacquired)
+	}()
+
+	select {
+	case <-reacquired:
+	case <-time.After(5 * time.Second):
+		closeGateAndUnlockPublish()
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+		}
+		t.Fatal("deadlock: vacuum writeMu reacquisition blocked during post-publish verification")
+	}
+
+	select {
+	case err := <-refreshDone:
+		if err != nil {
+			t.Fatalf("refreshCommandWALCheckpointFallbackWithHook: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("post-publish refresh did not complete after vacuum cutover gate closed")
 	}
 }

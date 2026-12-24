@@ -596,3 +596,106 @@ func TestValueLogGC_FinalRevalidateContentionReclaimsWithoutRescan(t *testing.T)
 		t.Fatalf("dead segment %s still exists after ValueLogGC: err=%v", deadPath, err)
 	}
 }
+
+func TestValueLogGC_FinalRevalidateContentionRechecksPendingAppendPin(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	deadPtrs := appendPointersInNewSegment(t, database.dir, 0, 1, 10_000, 2, func(i int) []byte {
+		return []byte(fmt.Sprintf("recheck-pin-dead-%d", i))
+	})
+	deadFileID := deadPtrs[0].FileID
+	deadPath := filepath.Join(ValueLogDirPath(database.dir), "value-l0-000001.log")
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("recheck-pin-live")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 3, 30_000, 1, func(int) []byte {
+		return []byte("recheck-pin-active")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("live-key"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if l := database.valueLogSegmentLedger(); l != nil {
+		l.invalidate()
+	}
+
+	var refScans atomic.Int64
+	restoreScan := registerScanValueLogRefCountsHook(func() {
+		refScans.Add(1)
+	})
+	defer restoreScan()
+
+	// Force final-revalidation contention so GC drops publishPrepareMu, then
+	// pin deadFileID under shared prepare admission before releasing
+	// durablePublishMu. GC must recheck candidate protection under the
+	// reacquired gate and refrain from marking deadFileID zombie.
+	var hookFired atomic.Bool
+	pinInstalled := make(chan struct{})
+	database.testValueLogGCBeforeRevalidateHook = func() {
+		if !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		database.durablePublishMu.Lock()
+		go func() {
+			defer close(pinInstalled)
+			// Acquire shared prepare admission once GC releases publishPrepareMu.
+			database.publishPrepareMu.RLock()
+			database.pendingValueLogAppendMu.Lock()
+			if database.pendingValueLogAppendFileIDRefs == nil {
+				database.pendingValueLogAppendFileIDRefs = make(map[uint32]int)
+			}
+			database.pendingValueLogAppendFileIDRefs[deadFileID]++
+			database.pendingValueLogAppendMu.Unlock()
+			database.publishPrepareMu.RUnlock()
+			database.durablePublishMu.Unlock()
+		}()
+	}
+	defer func() { database.testValueLogGCBeforeRevalidateHook = nil }()
+
+	stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if hookFired.Load() {
+		<-pinInstalled
+	}
+	if gcErr != nil {
+		t.Fatalf("ValueLogGC with concurrent pending-append pin: %v", gcErr)
+	}
+	if !hookFired.Load() {
+		t.Fatal("expected testValueLogGCBeforeRevalidateHook to fire")
+	}
+	if stats.SegmentsDeleted != 0 {
+		t.Fatalf("SegmentsDeleted=%d want 0 while segment is pending-append pinned (stats=%+v)", stats.SegmentsDeleted, stats)
+	}
+	if got := refScans.Load(); got != 1 {
+		t.Fatalf("expected 1 ref scan (recheck without rescan), got %d", got)
+	}
+	if _, err := os.Stat(deadPath); err != nil {
+		t.Fatalf("pinned segment %s was deleted prematurely: %v", deadPath, err)
+	}
+
+	// Release the pending-append pin and verify a subsequent GC pass reclaims it.
+	database.pendingValueLogAppendMu.Lock()
+	delete(database.pendingValueLogAppendFileIDRefs, deadFileID)
+	database.pendingValueLogAppendMu.Unlock()
+
+	stats2, gcErr2 := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if gcErr2 != nil {
+		t.Fatalf("ValueLogGC after unpin: %v", gcErr2)
+	}
+	if stats2.SegmentsDeleted != 1 {
+		t.Fatalf("SegmentsDeleted=%d want 1 after unpin (stats=%+v)", stats2.SegmentsDeleted, stats2)
+	}
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("dead segment %s still exists after unpin + ValueLogGC: err=%v", deadPath, err)
+	}
+}

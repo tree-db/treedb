@@ -358,6 +358,44 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx cont
 				}
 				return nil, false, err
 			}
+			// Acquire durablePublishMu non-blockingly while holding
+			// publishPrepareMu so capture and the caller's immediate ledger
+			// revalidation / cold snapshot pin always execute in a single
+			// uninterrupted durablePublishMu + publishPrepareMu critical section.
+			runRecoverableRootSetTryLockDurablePublishHook()
+			if db.durablePublishMu.TryLock() {
+				durableHeld = true
+			} else {
+				db.publishPrepareMu.Unlock()
+				if db.durablePublishPrivateBuildActive.Load() {
+					if closeErr := stable.Close(); closeErr != nil {
+						db.retainOriginalCleanupError(closeErr)
+						return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
+					}
+					return nil, false, ErrRecoverableRootSetStale
+				}
+				contentionRetries++
+				if contentionRetries > recoverableRootSetContentionAttempts {
+					if closeErr := stable.Close(); closeErr != nil {
+						db.retainOriginalCleanupError(closeErr)
+						return nil, false, errors.Join(ErrRecoverableRootSetStale, closeErr)
+					}
+					return nil, false, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
+				}
+				if !db.lockDurablePublishContext(ctx) {
+					waitErr := ctx.Err()
+					if waitErr == nil {
+						waitErr = ErrRecoverableRootSetStale
+					}
+					if closeErr := stable.Close(); closeErr != nil {
+						db.retainOriginalCleanupError(closeErr)
+						return nil, false, errors.Join(waitErr, closeErr)
+					}
+					return nil, false, waitErr
+				}
+				durableHeld = true
+				continue
+			}
 		}
 		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true, durableHeld)
 		if err != nil && !(retry && errors.Is(err, errRecoverableRootSetPublishContended)) {

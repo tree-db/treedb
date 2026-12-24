@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -748,6 +749,74 @@ func TestEncodeRowSchemaTemplateV1_ScalarJSONSlabCap(t *testing.T) {
 	}
 	if got, want := string(rawJSONs[n-1]), fmt.Sprintf(`{"id":%d,"j1":true,"j2":123,"j3":false}`, n-1); got != want {
 		t.Fatalf("last row JSON got=%q want=%q", got, want)
+	}
+}
+
+func TestEncodeRowSchemaValuesForTx_PostLoopSlabGrowthSingleBackingArray(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+
+	// Each row's compacted JSON is ~8 KiB, exceeding the 4 KiB per-cell
+	// preallocation cap so both jsonSlab and docSlab grow multiple times.
+	// Post-loop slicing ensures every returned row references the single final
+	// slab backing array (never pinning intermediate grown buffers).
+	bigPayload := []byte(`{"blob":"` + strings.Repeat("a", 8192) + `"}`)
+	const n = 32
+	rows := make([][]collections.RowValue, n)
+	for i := range rows {
+		rows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowJSON(bigPayload),
+		}
+	}
+
+	docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1): %v", err)
+	}
+	for i := 0; i < n-1; i++ {
+		if cap(docs[i]) != len(docs[i]) || cap(rawJSONs[i]) != len(rawJSONs[i]) {
+			t.Fatalf("row %d missing 3-index slice", i)
+		}
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(docs[i])), len(docs[i])) != unsafe.Pointer(unsafe.SliceData(docs[i+1])) {
+			t.Fatalf("docs[%d] and docs[%d] are not contiguous in the final docSlab backing array", i, i+1)
+		}
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(rawJSONs[i])), len(rawJSONs[i])) != unsafe.Pointer(unsafe.SliceData(rawJSONs[i+1])) {
+			t.Fatalf("rawJSONs[%d] and rawJSONs[%d] are not contiguous in the final jsonSlab backing array", i, i+1)
+		}
+	}
+
+	jsonDocs, _, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON): %v", err)
+	}
+	for i := 0; i < n-1; i++ {
+		if cap(jsonDocs[i]) != len(jsonDocs[i]) {
+			t.Fatalf("jsonDocs[%d] missing 3-index slice", i)
+		}
+		if unsafe.Add(unsafe.Pointer(unsafe.SliceData(jsonDocs[i])), len(jsonDocs[i])) != unsafe.Pointer(unsafe.SliceData(jsonDocs[i+1])) {
+			t.Fatalf("jsonDocs[%d] and jsonDocs[%d] are not contiguous in the final jsonSlab backing array", i, i+1)
+		}
+	}
+
+	// String-backed RowColJSON parity across JSON and TemplateV1.
+	strRows := [][]collections.RowValue{{
+		collections.RowInt64(99),
+		{String: `{"from":"string"}`},
+	}}
+	strDocs, strRaw, err := encodeRowSchemaValuesForTx(schema, strRows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("string-backed RowColJSON encodeRowSchemaValuesForTx: %v", err)
+	}
+	if got, want := string(strRaw[0]), `{"id":99,"meta":{"from":"string"}}`; got != want {
+		t.Fatalf("string-backed RowColJSON rawJSON got=%q want=%q", got, want)
+	}
+	if len(strDocs[0]) == 0 {
+		t.Fatal("string-backed RowColJSON empty template-v1 doc")
 	}
 }
 

@@ -336,7 +336,11 @@ func appendRowSchemaCellJSON(dst []byte, col collections.RowColumnDef, rv collec
 		dst = base64.StdEncoding.AppendEncode(dst, rv.Bytes)
 		return append(dst, '"'), nil
 	case collections.RowColJSON:
-		return appendRowSchemaJSONRaw(dst, rv.Bytes, col.Name)
+		raw := rv.Bytes
+		if raw == nil && rv.String != "" {
+			raw = []byte(rv.String)
+		}
+		return appendRowSchemaJSONRaw(dst, raw, col.Name)
 	case collections.RowColFloat32Vector:
 		if rv.Float32Vector == nil {
 			return append(dst, "null"...), nil
@@ -480,6 +484,24 @@ func jsonValueMayContainObject(raw []byte) bool {
 	return false
 }
 
+func jsonStringMayContainObject(raw string) bool {
+	limit := len(raw)
+	if limit > 64 {
+		limit = 64
+	}
+	for i := 0; i < limit; i++ {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collections.RowValue, jsonKeyOverhead int, wantTemplateV1 bool) (int, int) {
 	cols := schema.Columns
 	numRows := len(rows)
@@ -562,7 +584,12 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 				// Cap raw-JSON preallocation contribution so whitespace-heavy
 				// JSON payloads never pin huge oversized slab backing arrays
 				// when compacted output is small; append grows naturally if needed.
-				est := len(rv.Bytes)
+				raw := rv.Bytes
+				rawLen := len(raw)
+				if raw == nil && rv.String != "" {
+					rawLen = len(rv.String)
+				}
+				est := rawLen
 				if est > rowSchemaJSONCellPreallocCap {
 					est = rowSchemaJSONCellPreallocCap
 				}
@@ -573,9 +600,17 @@ func estimateRowSchemaBatchSlabs(schema *collections.RowSchema, rows [][]collect
 				jsonEst += est + 4
 				if wantTemplateV1 {
 					docEst += 1 + est
-					if jsonNestedRecBudget >= 64 && jsonValueMayContainObject(rv.Bytes) {
-						docEst += 64
-						jsonNestedRecBudget -= 64
+					if jsonNestedRecBudget >= 64 {
+						var mayObj bool
+						if raw != nil {
+							mayObj = jsonValueMayContainObject(raw)
+						} else if rv.String != "" {
+							mayObj = jsonStringMayContainObject(rv.String)
+						}
+						if mayObj {
+							docEst += 64
+							jsonNestedRecBudget -= 64
+						}
 					}
 				}
 			case collections.RowColFloat32Vector:
@@ -688,39 +723,69 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 	jsonEst, docEst := estimateRowSchemaBatchSlabs(schema, rows, len(prefixBytes), wantTemplateV1)
 	jsonSlab := make([]byte, 0, jsonEst)
 
+	// Record per-row end offsets during the encoding loop and construct
+	// 3-index-clipped slices after all appends finish so slab growth never
+	// retains earlier backing arrays.
 	if !wantTemplateV1 {
+		var endsBuf [64]int
+		var jsonEnds []int
+		if len(rows) <= len(endsBuf) {
+			jsonEnds = endsBuf[:len(rows)]
+		} else {
+			jsonEnds = make([]int, len(rows))
+		}
 		var err error
 		for ri, cells := range rows {
-			jStart := len(jsonSlab)
 			jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
 			if err != nil {
 				return nil, nil, err
 			}
-			jEnd := len(jsonSlab)
+			jsonEnds[ri] = len(jsonSlab)
+		}
+		jStart := 0
+		for ri, jEnd := range jsonEnds {
 			docs[ri] = jsonSlab[jStart:jEnd:jEnd]
+			jStart = jEnd
 		}
 		return docs, nil, nil
 	}
+
+	var endsBuf [128]int
+	var ends []int
+	if 2*len(rows) <= len(endsBuf) {
+		ends = endsBuf[:2*len(rows)]
+	} else {
+		ends = make([]int, 2*len(rows))
+	}
+	jsonEnds := ends[:len(rows)]
+	docEnds := ends[len(rows):]
 
 	docSlab := make([]byte, 0, docEst)
 	var enc collections.TemplateV1Encoder
 	var err error
 	for ri, cells := range rows {
-		jStart := len(jsonSlab)
 		jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
 		if err != nil {
 			return nil, nil, err
 		}
-		jEnd := len(jsonSlab)
-		rawJSONs[ri] = jsonSlab[jStart:jEnd:jEnd]
+		jsonEnds[ri] = len(jsonSlab)
 
-		dStart := len(docSlab)
 		docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
 		if err != nil {
 			return nil, nil, err
 		}
-		dEnd := len(docSlab)
+		docEnds[ri] = len(docSlab)
+	}
+	jStart := 0
+	dStart := 0
+	for ri := range rows {
+		jEnd := jsonEnds[ri]
+		rawJSONs[ri] = jsonSlab[jStart:jEnd:jEnd]
+		jStart = jEnd
+
+		dEnd := docEnds[ri]
 		docs[ri] = docSlab[dStart:dEnd:dEnd]
+		dStart = dEnd
 	}
 	return docs, rawJSONs, nil
 }

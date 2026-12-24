@@ -433,4 +433,36 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 	if bytes.Equal(doc1, doc2) {
 		t.Fatal("in-place mutated schema produced identical template bytes (stale cache hit)")
 	}
+
+	// String-backed RowColJSON (Bytes == nil, String != "") must encode valid
+	// JSON, reject malformed JSON, and honor IsNull authoritatively.
+	strJSONSchema := &RowSchema{Columns: []RowColumnDef{{Name: "j", Type: RowColJSON, Nullable: true}}}
+	validStrDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{String: `{"k":"v","n":42}`}})
+	if err != nil {
+		t.Fatalf("string-backed RowColJSON valid failed: %v", err)
+	}
+	validBytesDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{Bytes: []byte(`{"k":"v","n":42}`)}})
+	if err != nil {
+		t.Fatalf("bytes-backed RowColJSON valid failed: %v", err)
+	}
+	if !bytes.Equal(validStrDoc, validBytesDoc) {
+		t.Fatalf("string-backed RowColJSON bytes mismatch:\n got=%x\nwant=%x", validStrDoc, validBytesDoc)
+	}
+	for _, badStr := range []string{"{bad}", "   ", `{"a":1} trailing`} {
+		if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{String: badStr}}); err == nil {
+			t.Fatalf("expected error for malformed string-backed RowColJSON %q", badStr)
+		}
+	}
+	// IsNull must take precedence even when String is populated (and malformed).
+	nullStrDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{IsNull: true, String: "{not-json"}})
+	if err != nil {
+		t.Fatalf("IsNull string-backed RowColJSON failed: %v", err)
+	}
+	nullPlainDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{RowNull()})
+	if err != nil {
+		t.Fatalf("RowNull failed: %v", err)
+	}
+	if !bytes.Equal(nullStrDoc, nullPlainDoc) {
+		t.Fatalf("IsNull string-backed RowColJSON did not encode as null")
+	}
 }

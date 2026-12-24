@@ -1856,15 +1856,23 @@ func (e *TemplateV1Encoder) EncodeRowSchemaValuesSelfContainedInto(dst []byte, s
 			}
 			continue
 		}
-		if rv.IsNull || len(rv.Bytes) == 0 {
+		if rv.IsNull {
 			valBuf = append(valBuf, templateV1KindNull)
 			continue
 		}
-		if !json.Valid(rv.Bytes) {
+		rawJSON := rv.Bytes
+		if rawJSON == nil && rv.String != "" {
+			rawJSON = []byte(rv.String)
+		}
+		if len(rawJSON) == 0 {
+			valBuf = append(valBuf, templateV1KindNull)
+			continue
+		}
+		if !json.Valid(rawJSON) {
 			e.recycleRowSchemaValBuf(valBuf)
 			return nil, fmt.Errorf("collections: template-v1 field %q: invalid JSON payload", col.Name)
 		}
-		dec := json.NewDecoder(bytes.NewReader(rv.Bytes))
+		dec := json.NewDecoder(bytes.NewReader(rawJSON))
 		dec.UseNumber()
 		var parsed any
 		if decErr := dec.Decode(&parsed); decErr != nil {

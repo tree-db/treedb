@@ -498,9 +498,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
 			})
 			if err != nil {
-				if errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
-					errors.Is(err, ErrColumnAssetGCPlanStale) ||
-					errors.Is(err, ErrConcurrentMutation) {
+				if isRetryableConcurrentCompactError(err) {
 					continue
 				}
 				errCh <- fmt.Errorf("concurrent ColumnStoreCompact round %d: %w", r, err)
@@ -551,9 +549,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 					}
 					continue
 				}
-				if errors.Is(err, ErrColumnAssetGCPlanStale) ||
-					errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
-					errors.Is(err, rootpublication.ErrResourcePinned) {
+				if isRetryableConcurrentGCError(err) {
 					continue
 				}
 				errCh <- fmt.Errorf("concurrent ColumnAssetGC round %d: %w (plan=%+v)", r, err, gcStats.Plan.Segments)
@@ -659,6 +655,112 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	}
 	if !reopenPlan.Complete || reopenPlan.Segments.Unknown != 0 || reopenPlan.Segments.Missing != 0 {
 		t.Fatalf("reopen reachability plan not clean: %+v", reopenPlan.Segments)
+	}
+}
+
+func isRetryableConcurrentCompactError(err error) bool {
+	if err == nil {
+		return false
+	}
+	hasContention := errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, ErrConcurrentMutation)
+	return hasContention && isRetryableConcurrentErrorTree(err, true)
+}
+
+func isRetryableConcurrentGCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	hasContention := errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, rootpublication.ErrResourcePinned)
+	return hasContention && isRetryableConcurrentErrorTree(err, false)
+}
+
+func isRetryableConcurrentErrorTree(err error, allowConcurrentMutation bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isRetryableConcurrentErrorTree(sub, allowConcurrentMutation) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isRetryableConcurrentErrorTree(wrapped, allowConcurrentMutation)
+	}
+	if errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) {
+		return true
+	}
+	if allowConcurrentMutation {
+		return errors.Is(err, ErrConcurrentMutation) ||
+			errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
+			errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed)
+	}
+	return errors.Is(err, rootpublication.ErrResourcePinned)
+}
+
+func TestStoragefuzzAssetRetryableConcurrentErrors(t *testing.T) {
+	cleanupErr := errors.New("cleanup wave failed")
+	persistErr := errors.New("sync parent dir failed")
+	closeErr := errors.New("close parent dir failed")
+
+	compactCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "wrapped_concurrent_mutation", err: fmt.Errorf("publish failed: %w", ErrConcurrentMutation), want: true},
+		{name: "rewrite_preflight_race", err: errors.Join(backenddb.ErrStorageMaintenancePublishPreApplyFailed, errors.Join(errColumnAssetRewritePublishPreflightFailed, fmt.Errorf("%w: concurrent root modification detected", ErrConcurrentMutation))), want: true},
+		{name: "wrapped_recoverable_root_stale", err: fmt.Errorf("plan: %w", backenddb.ErrRecoverableRootSetStale), want: true},
+		{name: "wrapped_gc_plan_stale", err: fmt.Errorf("gc: %w", ErrColumnAssetGCPlanStale), want: true},
+		{name: "concurrent_mutation_joined_cleanup_failure", err: errors.Join(fmt.Errorf("%w: root conflict", ErrConcurrentMutation), cleanupErr), want: false},
+		{name: "preflight_marker_without_contention", err: errors.Join(backenddb.ErrStorageMaintenancePublishPreApplyFailed, errColumnAssetRewritePublishPreflightFailed, cleanupErr), want: false},
+		{name: "pre_apply_non_contention", err: errors.Join(backenddb.ErrStorageMaintenancePublishPreApplyFailed, backenddb.ErrRecoveryRequired), want: false},
+	}
+	for _, tc := range compactCases {
+		t.Run("compact/"+tc.name, func(t *testing.T) {
+			if got := isRetryableConcurrentCompactError(tc.err); got != tc.want {
+				t.Fatalf("isRetryableConcurrentCompactError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	gcCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "wrapped_plan_stale", err: fmt.Errorf("revalidate: %w", ErrColumnAssetGCPlanStale), want: true},
+		{name: "joined_plan_and_recoverable_stale", err: errors.Join(ErrColumnAssetGCPlanStale, backenddb.ErrRecoverableRootSetStale), want: true},
+		{name: "wrapped_resource_pinned", err: fmt.Errorf("delete: %w", rootpublication.ErrResourcePinned), want: true},
+		{name: "stale_joined_sync_failure", err: errors.Join(ErrColumnAssetGCPlanStale, persistErr), want: false},
+		{name: "stale_joined_close_failure", err: errors.Join(backenddb.ErrRecoverableRootSetStale, closeErr), want: false},
+		{name: "wrapped_stale_joined_persist_failure", err: fmt.Errorf("finish: %w", errors.Join(ErrColumnAssetGCPlanStale, persistErr)), want: false},
+		{name: "concurrent_mutation_not_gc_retryable", err: ErrConcurrentMutation, want: false},
+	}
+	for _, tc := range gcCases {
+		t.Run("gc/"+tc.name, func(t *testing.T) {
+			if got := isRetryableConcurrentGCError(tc.err); got != tc.want {
+				t.Fatalf("isRetryableConcurrentGCError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 

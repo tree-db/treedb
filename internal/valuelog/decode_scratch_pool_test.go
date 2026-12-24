@@ -152,6 +152,7 @@ func TestDecodeScratchPool_ReusesLargeBuffer(t *testing.T) {
 
 func TestFileDecodeScratch_RetainsParallelSmallBuffers(t *testing.T) {
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	first := make([]byte, 0, 32<<10)
 	second := make([]byte, 0, 64<<10)
 	f.releaseDecodeScratch(first)
@@ -171,6 +172,7 @@ func TestFileDecodeScratch_RetainsParallelSmallBuffers(t *testing.T) {
 
 func TestFileDecodeScratch_BoundsPerFileSmallSpares(t *testing.T) {
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	for i := 0; i < fileDecodeScratchSpareKeep+4; i++ {
 		f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	}
@@ -191,6 +193,7 @@ func TestFileDecodeScratch_TrimsAfterPrimaryRefill(t *testing.T) {
 	t.Cleanup(drainDecodeScratchPoolsForTest)
 
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	checkedOut := f.takeDecodeScratch(fileDecodeScratchRetainMaxBytes / 2)
@@ -213,6 +216,93 @@ func TestFileDecodeScratch_TrimsAfterPrimaryRefill(t *testing.T) {
 	}
 }
 
+func TestFileDecodeScratch_BoundsGlobalRetentionAcrossManyFiles(t *testing.T) {
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+	beforeGlobal := fileDecodeScratchGlobalBytes.Load()
+
+	const numFiles = 128 // 128 * 128 KiB = 16 MiB > 8 MiB global cap
+	files := make([]*File, numFiles)
+	for i := range files {
+		files[i] = &File{}
+		files[i].releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			f.dropReadCaches()
+		}
+	})
+
+	var stats DecodeScratchStats
+	for _, f := range files {
+		f.addDecodeScratchStats(&stats)
+	}
+	if stats.FileRetainedBytes == 0 {
+		t.Fatal("expected some files to retain decode scratch within global cap")
+	}
+	if stats.FileRetainedBytes > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("total retained bytes across %d files=%d want <=%d", numFiles, stats.FileRetainedBytes, fileDecodeScratchGlobalMaxBytes)
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("fileDecodeScratchGlobalBytes=%d want <=%d", got, fileDecodeScratchGlobalMaxBytes)
+	}
+
+	// Dropping read caches releases all per-file reservations cleanly.
+	for _, f := range files {
+		f.dropReadCaches()
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("fileDecodeScratchGlobalBytes after dropReadCaches=%d want %d", got, beforeGlobal)
+	}
+
+	// Closed or zombie files must not retain scratch or consume global budget.
+	closedFile := &File{}
+	closedFile.closed.Store(true)
+	closedFile.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	zombieFile := &File{}
+	zombieFile.IsZombie.Store(true)
+	zombieFile.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("closed/zombie files leaked global budget: got=%d want=%d", got, beforeGlobal)
+	}
+
+	// Net-delta replacement: with only 64 KiB of global headroom remaining,
+	// a file already holding a 64 KiB primary must still be allowed to replace
+	// it with a 128 KiB buffer (charging only the +64 KiB net increase).
+	target := &File{}
+	t.Cleanup(target.dropReadCaches)
+	target.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
+	fillerCount := int((fileDecodeScratchGlobalMaxBytes - beforeGlobal - fileDecodeScratchRetainMaxBytes) / fileDecodeScratchRetainMaxBytes)
+	fillers := make([]*File, 0, fillerCount)
+	for i := 0; i < fillerCount; i++ {
+		ff := &File{}
+		ff.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+		fillers = append(fillers, ff)
+	}
+	t.Cleanup(func() {
+		for _, ff := range fillers {
+			ff.dropReadCaches()
+		}
+	})
+	// Headroom is now exactly 64 KiB; target holds 64 KiB primary + 64 KiB spare?
+	// No, target holds only 64 KiB primary, so replacing with 128 KiB trims the
+	// displaced 64 KiB spare and grows retained bytes by exactly +64 KiB.
+	target.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	if got := cap(target.decodeScratch); got != fileDecodeScratchRetainMaxBytes {
+		t.Fatalf("net-delta replacement cap=%d want %d (global=%d/%d)",
+			got, fileDecodeScratchRetainMaxBytes, fileDecodeScratchGlobalBytes.Load(), fileDecodeScratchGlobalMaxBytes)
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("net-delta replacement exceeded global cap: got=%d want<=%d", got, fileDecodeScratchGlobalMaxBytes)
+	}
+	target.dropReadCaches()
+	for _, ff := range fillers {
+		ff.dropReadCaches()
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("global bytes after net-delta cleanup=%d want %d", got, beforeGlobal)
+	}
+}
+
 func TestFileDecodeScratch_ReusesLargeBuffer(t *testing.T) {
 	minCap := maxDecodeScratchKeep + (64 << 10) // 320KiB
 	if minCap > maxLargeDecodeScratchKeep {
@@ -220,6 +310,7 @@ func TestFileDecodeScratch_ReusesLargeBuffer(t *testing.T) {
 	}
 
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	buf := f.takeDecodeScratch(minCap)
 	if cap(buf) < minCap {
 		t.Fatalf("cap(buf)=%d < minCap=%d", cap(buf), minCap)

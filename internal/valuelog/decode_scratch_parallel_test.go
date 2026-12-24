@@ -19,6 +19,7 @@ func TestFileDecodeScratch_ContendedTryLockFallsBackToPool(t *testing.T) {
 
 func BenchmarkFileDecodeScratchParallel(b *testing.B) {
 	f := &File{}
+	b.Cleanup(f.dropReadCaches)
 	f.releaseDecodeScratch(make([]byte, 0, 16<<10))
 	b.ReportAllocs()
 	b.ResetTimer()

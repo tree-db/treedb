@@ -1070,6 +1070,7 @@ func (m *Manager) finishDeletionAdmission(file *File) {
 func (m *Manager) finishDirectSegmentDeletion(file *File, identity rootpublication.StableIdentity, lease *rootpublication.IdentityDeleteLease) error {
 	defer m.retryWorkers.Done()
 	defer m.finishDeletionAdmission(file)
+	file.dropDecodeScratch()
 	if m.directDeleteAdmissionHook != nil {
 		m.directDeleteAdmissionHook()
 	}

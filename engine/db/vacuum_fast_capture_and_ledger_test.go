@@ -483,3 +483,78 @@ func TestLeafGenerationPlan_StaleOldIncarnationScanDoesNotOverwriteRebasedLedger
 			rebasedMinTracked, afterMinTracked, rebasedStagedLen, afterStagedLen)
 	}
 }
+
+func TestAdvanceLeafGenerationLedgerAfterCommit_DelayedOldIncarnationCallbackDoesNotInvalidateRebasedLedger(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, database)
+
+	writeLeafGenerationKeys(t, database, "cb-live", 256, 'a')
+	writeLeafGenerationKeys(t, database, "cb-drop", 256, 'b')
+	if _, err := database.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+		t.Fatalf("initial CompactStorage: %v", err)
+	}
+	if _, err := database.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true}); err != nil {
+		t.Fatalf("warm LeafGenerationPlan: %v", err)
+	}
+
+	oldIndexID := database.idx.Load().id
+	oldState := database.State()
+	writeLeafGenerationKeys(t, database, "cb-drop", 256, 'c')
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	preVacState := database.State()
+
+	if _, err := database.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	newIndexID := database.idx.Load().id
+	if newIndexID <= oldIndexID {
+		t.Fatalf("expected newIndexID > oldIndexID, got %d <= %d", newIndexID, oldIndexID)
+	}
+
+	leafLedger := database.leafGenerationLedger()
+	if leafLedger == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	leafLedger.mu.RLock()
+	beforeValid := leafLedger.valid
+	beforeBasis := leafLedger.basis
+	beforeMinTracked := leafLedger.minTrackedHistoryCommitSeq
+	leafLedger.mu.RUnlock()
+	if !beforeValid || beforeBasis.incarnation.indexID != newIndexID {
+		t.Fatalf("expected valid rebased leaf ledger at indexID=%d, got valid=%v indexID=%d", newIndexID, beforeValid, beforeBasis.incarnation.indexID)
+	}
+
+	// Simulate a delayed pre-cutover commit callback resuming after vacuum
+	// rebased the ledger onto newIndexID (both matching old commitSeq and a
+	// stale commitSeq mismatch with db.state.Load()).
+	database.advanceLeafGenerationLedgerAfterCommit(finalizeCommitPost{
+		commitSeq:      preVacState.CommitSeq,
+		oldState:       oldState,
+		vlogRefIndexID: oldIndexID,
+	})
+	// Also verify direct invalidateIfNotSuperseded preserves rebased ledger.
+	leafLedger.invalidateIfNotSuperseded(oldIndexID)
+
+	leafLedger.mu.RLock()
+	afterValid := leafLedger.valid
+	afterBasis := leafLedger.basis
+	afterMinTracked := leafLedger.minTrackedHistoryCommitSeq
+	leafLedger.mu.RUnlock()
+	if !afterValid {
+		t.Fatal("delayed pre-cutover commit callback invalidated rebased leafGenerationLedger")
+	}
+	if afterBasis != beforeBasis || afterMinTracked != beforeMinTracked {
+		t.Fatalf("delayed pre-cutover callback mutated rebased ledger: basis %+v->%+v minTracked %d->%d",
+			beforeBasis, afterBasis, beforeMinTracked, afterMinTracked)
+	}
+}

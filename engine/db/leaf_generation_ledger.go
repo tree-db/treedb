@@ -812,6 +812,17 @@ func (db *DB) advanceLeafGenerationLedgerAfterVacuumLocked(
 	)
 }
 
+func (l *leafGenerationLedger) invalidateIfNotSuperseded(indexID uint64) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.valid && (indexID == 0 || l.basis.incarnation.indexID <= indexID) {
+		l.resetInvalidLocked()
+	}
+	l.mu.Unlock()
+}
+
 func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	l := db.existingLeafGenerationLedger()
 	if l == nil {
@@ -819,8 +830,9 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	}
 	l.mu.RLock()
 	valid := l.valid
+	superseded := valid && post.vlogRefIndexID != 0 && l.basis.incarnation.indexID > post.vlogRefIndexID
 	l.mu.RUnlock()
-	if !valid {
+	if !valid || superseded {
 		return
 	}
 	var (
@@ -840,17 +852,23 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		defer func() { _ = vlogMgr.Release(pinnedSet) }()
 	}
 	if state == nil || state.CommitSeq != post.commitSeq || post.oldState == nil {
-		l.invalidate()
+		l.invalidateIfNotSuperseded(post.vlogRefIndexID)
 		return
 	}
 	nextBasis, ok := db.captureCurrentLeafGenerationLedgerBasis(state)
 	if !ok {
-		l.invalidate()
+		l.invalidateIfNotSuperseded(post.vlogRefIndexID)
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.valid {
+		return
+	}
+	if post.vlogRefIndexID != 0 && l.basis.incarnation.indexID > post.vlogRefIndexID {
+		return
+	}
+	if nextBasis.incarnation.indexID < l.basis.incarnation.indexID {
 		return
 	}
 	if nextBasis.commitSeq == l.basis.commitSeq {

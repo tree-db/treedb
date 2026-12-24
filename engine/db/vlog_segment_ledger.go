@@ -42,11 +42,15 @@ const (
 	// staged entries).
 	valueLogSegmentLedgerMaxDiskBytes = 64 << 10
 
-	// Per-process memory bounds: strictly O(active_segments).
-	valueLogSegmentLedgerMaxStagedTotal = 2048
+	// Per-process memory bounds: strictly O(active_segments) for totals/staged,
+	// plus hard caps on tracked live grouped frames and cached chunk summaries.
+	valueLogSegmentLedgerMaxStagedTotal     = 2048
+	valueLogSegmentLedgerMaxGroupedFrames   = 1_000_000
+	valueLogSegmentLedgerMaxChunkCacheFiles = 4096
 
-	valueLogSegmentLedgerFlagClean          = uint32(1 << 0)
-	valueLogSegmentLedgerFlagLiveBytesValid = uint32(1 << 1)
+	valueLogSegmentLedgerFlagClean           = uint32(1 << 0)
+	valueLogSegmentLedgerFlagLiveBytesValid  = uint32(1 << 1)
+	valueLogSegmentLedgerFlagNonOrdinaryZero = uint32(1 << 2)
 
 	valueLogSegmentEntryFlagHasGrouped = uint32(1 << 0)
 )
@@ -82,6 +86,7 @@ type valueLogSegmentTotals struct {
 	liveBytes        int64
 	liveRecords      int64
 	maxGroupedOffset uint64
+	changeCount      uint64
 	hasGrouped       bool
 }
 
@@ -97,8 +102,9 @@ type valueLogLedgerCoalescedEntry struct {
 }
 
 type valueLogLedgerCoalescedDelta struct {
-	entries  map[uint32]valueLogLedgerCoalescedEntry
-	overflow bool
+	entries        map[uint32]valueLogLedgerCoalescedEntry
+	overflow       bool
+	anyNonOrdinary bool
 }
 
 type valueLogLedgerCatchupStep struct {
@@ -126,7 +132,11 @@ func newValueLogLedgerCoalescedDeltaFromRefDelta(delta *valueLogRefDelta) *value
 		return cd
 	}
 	_ = delta.forEachChange(func(fileID uint32, change int64) error {
-		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+		if fileID == 0 || change == 0 {
+			return nil
+		}
+		if !isOrdinaryValueLogFileID(fileID) {
+			cd.anyNonOrdinary = true
 			return nil
 		}
 		entry := valueLogLedgerCoalescedEntry{net: change}
@@ -222,6 +232,9 @@ func coalesceValueLogLedgerCatchupSteps(dst *valueLogLedgerCatchupStep, src valu
 		if src.coalesced.overflow {
 			dst.coalesced.overflow = true
 		}
+		if src.coalesced.anyNonOrdinary {
+			dst.coalesced.anyNonOrdinary = true
+		}
 		for fileID, se := range src.coalesced.entries {
 			cur := dst.coalesced.entries[fileID]
 			candMin, ok1 := addInt64Checked(cur.net, se.minPrefix)
@@ -239,7 +252,11 @@ func coalesceValueLogLedgerCatchupSteps(dst *valueLogLedgerCatchupStep, src valu
 		}
 	} else {
 		_ = src.delta.forEachChange(func(fileID uint32, change int64) error {
-			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+			if fileID == 0 || change == 0 {
+				return nil
+			}
+			if !isOrdinaryValueLogFileID(fileID) {
+				dst.coalesced.anyNonOrdinary = true
 				return nil
 			}
 			cur := dst.coalesced.entries[fileID]
@@ -277,8 +294,12 @@ type valueLogSegmentLedgerStagedRetirement struct {
 }
 
 type valueLogSegmentLedgerSeed struct {
-	totals         map[uint32]valueLogSegmentTotals
-	liveBytesValid bool
+	totals                 map[uint32]valueLogSegmentTotals
+	liveBytesValid         bool
+	groupedFrames          map[uint32]map[uint64]valueLogGroupedFrameLive
+	groupedFramesValid     bool
+	nonOrdinaryRefs        map[uint32]uint64
+	nonOrdinaryRefsTracked bool
 }
 
 // valueLogSegmentLedger maintains compact O(active_segments) live-reference,
@@ -443,6 +464,15 @@ func (q *valueLogLedgerCatchupDeque) replaceMergedPair(idx int, merged valueLogL
 	q.size--
 }
 
+type valueLogChunkCacheEntry struct {
+	seedEpoch   uint64
+	changeCount uint64
+	fileSize    int64
+	chunkBytes  int64
+	filePtr     *valuelog.File
+	chunks      []int64
+}
+
 type valueLogSegmentLedger struct {
 	disabled                   atomic.Bool
 	seedScanActive             atomic.Int32
@@ -452,16 +482,47 @@ type valueLogSegmentLedger struct {
 	liveBytesValid             bool
 	dirty                      bool
 	version                    uint64
+	seedEpoch                  uint64
 	loadAttempted              bool
 	basis                      valueLogSegmentLedgerBasis
 	minTrackedHistoryCommitSeq uint64
 	totals                     map[uint32]valueLogSegmentTotals
+	groupedFramesValid         bool
+	groupedFrames              map[uint32]map[uint64]valueLogGroupedFrameLive
+	groupedFramesTotal         int
+	chunkCache                 map[uint32]valueLogChunkCacheEntry
+	nonOrdinaryRefsTracked     bool
+	nonOrdinaryRefs            map[uint32]uint64
 	staged                     []valueLogSegmentLedgerStagedRetirement
 	catchup                    valueLogLedgerCatchupDeque
 	catchupEntries             int
 	catchupRefsOnly            bool
 	nextSeedScanID             uint64
 	seedScans                  []valueLogSeedScanEntry
+}
+
+func (l *valueLogSegmentLedger) clearGroupedFramesLocked() {
+	l.groupedFramesValid = false
+	l.groupedFrames = nil
+	l.groupedFramesTotal = 0
+}
+
+func (l *valueLogSegmentLedger) deleteGroupedFramesLocked(fileID uint32) {
+	if len(l.groupedFrames) == 0 {
+		return
+	}
+	if seg, ok := l.groupedFrames[fileID]; ok {
+		l.groupedFramesTotal -= len(seg)
+		if l.groupedFramesTotal < 0 {
+			l.groupedFramesTotal = 0
+		}
+		delete(l.groupedFrames, fileID)
+	}
+}
+
+func (l *valueLogSegmentLedger) invalidateGroupedAndLiveBytesLocked() {
+	l.liveBytesValid = false
+	l.clearGroupedFramesLocked()
 }
 
 func (l *valueLogSegmentLedger) beginSeedScanTracker() *valueLogSeedScanHandle {
@@ -651,7 +712,7 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	if err != nil || len(data) == 0 || len(data) > valueLogSegmentLedgerMaxDiskBytes {
 		return
 	}
-	basis, minTracked, liveBytesValid, totals, staged, err := decodeValueLogSegmentLedger(data)
+	basis, minTracked, liveBytesValid, nonOrdinaryZero, totals, staged, err := decodeValueLogSegmentLedgerWithFlags(data)
 	if err != nil {
 		return
 	}
@@ -688,9 +749,14 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.liveBytesValid = liveBytesValid
 	l.totals = totals
+	l.clearGroupedFramesLocked()
+	l.chunkCache = nil
+	l.nonOrdinaryRefsTracked = nonOrdinaryZero
+	l.nonOrdinaryRefs = nil
 	l.staged = staged
 	l.valid = true
 	l.dirty = false
+	l.seedEpoch++
 	l.version++
 }
 
@@ -734,7 +800,12 @@ func (l *valueLogSegmentLedger) resetInvalidLocked() {
 	l.basis = valueLogSegmentLedgerBasis{}
 	l.minTrackedHistoryCommitSeq = 0
 	clear(l.totals)
+	l.clearGroupedFramesLocked()
+	l.chunkCache = nil
+	l.nonOrdinaryRefsTracked = false
+	l.nonOrdinaryRefs = nil
 	l.staged = l.staged[:0]
+	l.seedEpoch++
 	l.version++
 }
 
@@ -794,6 +865,60 @@ func (l *valueLogSegmentLedger) seed(basis valueLogSegmentLedgerBasis, totals ma
 	l.mu.Unlock()
 }
 
+func cleanGroupedFramesForSeed(src map[uint32]map[uint64]valueLogGroupedFrameLive, valid bool, cleanTotals map[uint32]valueLogSegmentTotals) (map[uint32]map[uint64]valueLogGroupedFrameLive, int, bool) {
+	if !valid {
+		return nil, 0, false
+	}
+	if len(src) == 0 {
+		return nil, 0, true
+	}
+	out := make(map[uint32]map[uint64]valueLogGroupedFrameLive, len(src))
+	total := 0
+	for fileID, seg := range src {
+		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || len(seg) == 0 {
+			continue
+		}
+		if _, exists := cleanTotals[fileID]; !exists {
+			continue
+		}
+		segCopy := make(map[uint64]valueLogGroupedFrameLive, len(seg))
+		for off, fr := range seg {
+			if off < 4 || fr.liveRefs == 0 || fr.recordLen == 0 {
+				return nil, 0, false
+			}
+			total++
+			if total > valueLogSegmentLedgerMaxGroupedFrames {
+				return nil, 0, false
+			}
+			segCopy[off] = fr
+		}
+		if len(segCopy) > 0 {
+			out[fileID] = segCopy
+		}
+	}
+	return out, total, true
+}
+
+func cleanNonOrdinaryRefsForSeed(src map[uint32]uint64, tracked bool) (map[uint32]uint64, bool) {
+	if !tracked {
+		return nil, false
+	}
+	if len(src) == 0 {
+		return nil, true
+	}
+	out := make(map[uint32]uint64, len(src))
+	for fileID, cnt := range src {
+		if fileID == 0 || cnt == 0 || isOrdinaryValueLogFileID(fileID) {
+			continue
+		}
+		out[fileID] = cnt
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, true
+}
+
 func (l *valueLogSegmentLedger) seedLocked(basis valueLogSegmentLedgerBasis, clean map[uint32]valueLogSegmentTotals, liveBytesValid bool) {
 	// Never overwrite a valid ledger that has already advanced past this scan's
 	// basis on the same physical index incarnation; also preserve staged
@@ -814,7 +939,12 @@ func (l *valueLogSegmentLedger) seedLocked(basis valueLogSegmentLedgerBasis, cle
 			l.loadAttempted = true
 			l.liveBytesValid = liveBytesValid
 			l.totals = clean
+			l.clearGroupedFramesLocked()
+			l.chunkCache = nil
+			l.nonOrdinaryRefsTracked = false
+			l.nonOrdinaryRefs = nil
 			l.dirty = true
+			l.seedEpoch++
 			l.version++
 			return
 		}
@@ -826,7 +956,12 @@ func (l *valueLogSegmentLedger) seedLocked(basis valueLogSegmentLedgerBasis, cle
 	l.basis = basis
 	l.minTrackedHistoryCommitSeq = basis.commitSeq
 	l.totals = clean
+	l.clearGroupedFramesLocked()
+	l.chunkCache = nil
+	l.nonOrdinaryRefsTracked = false
+	l.nonOrdinaryRefs = nil
 	l.staged = l.staged[:0]
+	l.seedEpoch++
 	l.version++
 }
 
@@ -861,6 +996,29 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	viewIdx *indexGen,
 	viewCommitSeq, viewUserRootID, viewSysRootID uint64,
 ) bool {
+	return l.seedAndCatchUpWithDetails(
+		seedBasis,
+		valueLogSegmentLedgerSeed{
+			totals:         totals,
+			liveBytesValid: liveBytesValid,
+		},
+		minRecoverableCommitSeq,
+		recoverableOnlyFileIDs,
+		viewIdx,
+		viewCommitSeq,
+		viewUserRootID,
+		viewSysRootID,
+	)
+}
+
+func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
+	seedBasis valueLogSegmentLedgerBasis,
+	seed valueLogSegmentLedgerSeed,
+	minRecoverableCommitSeq uint64,
+	recoverableOnlyFileIDs []uint32,
+	viewIdx *indexGen,
+	viewCommitSeq, viewUserRootID, viewSysRootID uint64,
+) bool {
 	if l == nil || l.disabled.Load() || viewIdx == nil {
 		return false
 	}
@@ -874,11 +1032,18 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		(viewUserRootID != seedBasis.userRootPageID || viewSysRootID != seedBasis.systemRootPageID) {
 		return false
 	}
-	clean, liveBytesValid := cleanValueLogSegmentTotalsForSeed(totals, liveBytesValid)
+	clean, liveBytesValid := cleanValueLogSegmentTotalsForSeed(seed.totals, seed.liveBytesValid)
+	cleanGrouped, cleanGroupedTotal, cleanGroupedValid := cleanGroupedFramesForSeed(seed.groupedFrames, seed.groupedFramesValid && liveBytesValid, clean)
+	cleanNonOrd, cleanNonOrdTracked := cleanNonOrdinaryRefsForSeed(seed.nonOrdinaryRefs, seed.nonOrdinaryRefsTracked)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.valid && l.basis.incarnation.samePhysical(seedBasis.incarnation) && l.basis.commitSeq >= viewCommitSeq {
-		if l.liveBytesValid || !liveBytesValid {
+		wantUpgrade := (!l.liveBytesValid && liveBytesValid) ||
+			(l.basis.commitSeq == viewCommitSeq &&
+				l.basis.userRootPageID == viewUserRootID &&
+				l.basis.systemRootPageID == viewSysRootID &&
+				((!l.groupedFramesValid && cleanGroupedValid) || (!l.nonOrdinaryRefsTracked && cleanNonOrdTracked)))
+		if !wantUpgrade {
 			// If a GC scan also discovered full recoverable coverage back to an
 			// older durable slot (minRecoverableCommitSeq < l.minTrackedHistoryCommitSeq),
 			// allow extending history downward once the chain to viewCommitSeq is validated.
@@ -948,7 +1113,33 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	prevBasis := l.basis
 	prevMinTracked := l.minTrackedHistoryCommitSeq
 	prevTotals := l.totals
+	prevGroupedFramesValid := l.groupedFramesValid
+	prevGroupedFrames := l.groupedFrames
+	prevGroupedFramesTotal := l.groupedFramesTotal
+	prevChunkCache := l.chunkCache
+	prevNonOrdinaryTracked := l.nonOrdinaryRefsTracked
+	prevNonOrdinaryRefs := l.nonOrdinaryRefs
 	prevStaged := l.staged
+	prevSeedEpoch := l.seedEpoch
+	restorePrev := func() {
+		if !prevValid {
+			return
+		}
+		l.valid = prevValid
+		l.liveBytesValid = prevLiveBytesValid
+		l.dirty = prevDirty
+		l.basis = prevBasis
+		l.minTrackedHistoryCommitSeq = prevMinTracked
+		l.totals = prevTotals
+		l.groupedFramesValid = prevGroupedFramesValid
+		l.groupedFrames = prevGroupedFrames
+		l.groupedFramesTotal = prevGroupedFramesTotal
+		l.chunkCache = prevChunkCache
+		l.nonOrdinaryRefsTracked = prevNonOrdinaryTracked
+		l.nonOrdinaryRefs = prevNonOrdinaryRefs
+		l.staged = prevStaged
+		l.seedEpoch = prevSeedEpoch
+	}
 
 	// Preserve existing pre-seedBasis retirement history when upgrading an
 	// already-valid ledger on the same physical incarnation.
@@ -1053,21 +1244,20 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	l.basis = seedBasis
 	l.minTrackedHistoryCommitSeq = nextMinTracked
 	l.totals = clean
+	l.groupedFramesValid = cleanGroupedValid
+	l.groupedFrames = cleanGrouped
+	l.groupedFramesTotal = cleanGroupedTotal
+	l.chunkCache = nil
+	l.nonOrdinaryRefsTracked = cleanNonOrdTracked
+	l.nonOrdinaryRefs = cleanNonOrd
 	l.staged = nextStaged
+	l.seedEpoch++
 	l.version++
 
 	for i := startIdx; i < endIdx; i++ {
 		l.replayCatchupStepLocked(*l.catchup.at(i))
 		if !l.valid {
-			if prevValid {
-				l.valid = prevValid
-				l.liveBytesValid = prevLiveBytesValid
-				l.dirty = prevDirty
-				l.basis = prevBasis
-				l.minTrackedHistoryCommitSeq = prevMinTracked
-				l.totals = prevTotals
-				l.staged = prevStaged
-			}
+			restorePrev()
 			return false
 		}
 	}
@@ -1075,15 +1265,19 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		l.basis.commitSeq != viewCommitSeq ||
 		l.basis.userRootPageID != viewUserRootID ||
 		l.basis.systemRootPageID != viewSysRootID {
-		if prevValid {
-			l.valid = prevValid
-			l.liveBytesValid = prevLiveBytesValid
-			l.dirty = prevDirty
-			l.basis = prevBasis
-			l.minTrackedHistoryCommitSeq = prevMinTracked
-			l.totals = prevTotals
-			l.staged = prevStaged
-		}
+		restorePrev()
+		return false
+	}
+	// If we attempted an in-place upgrade at the exact same commitSeq purely
+	// to add groupedFrames or nonOrdinaryRefs and replay downgraded
+	// liveBytesValid (e.g. due to coalesced catch-up steps), keep the existing
+	// stronger liveBytesValid state.
+	if prevValid && prevLiveBytesValid && !l.liveBytesValid &&
+		prevBasis.incarnation.samePhysical(l.basis.incarnation) &&
+		prevBasis.commitSeq == l.basis.commitSeq &&
+		prevBasis.userRootPageID == l.basis.userRootPageID &&
+		prevBasis.systemRootPageID == l.basis.systemRootPageID {
+		restorePrev()
 		return false
 	}
 	if prevValid && prevBasis.incarnation.samePhysical(seedBasis.incarnation) &&
@@ -1105,13 +1299,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 				merged = collapseValueLogSegmentLedgerStaged(merged)
 			}
 			if len(merged) > valueLogSegmentLedgerMaxStagedTotal {
-				l.valid = prevValid
-				l.liveBytesValid = prevLiveBytesValid
-				l.dirty = prevDirty
-				l.basis = prevBasis
-				l.minTrackedHistoryCommitSeq = prevMinTracked
-				l.totals = prevTotals
-				l.staged = prevStaged
+				restorePrev()
 				return false
 			}
 			l.staged = merged
@@ -1170,24 +1358,65 @@ func (l *valueLogSegmentLedger) lookupReferencedSet(db *DB, basis valueLogSegmen
 	return refs, true
 }
 
+// lookupAllValuePtrReferencedSet returns the exact set of ALL ValuePtr-referenced
+// value-log file IDs (both ordinary lanes and any reserved/non-ordinary lane)
+// when nonOrdinaryRefsTracked is true. Callers can use this to prove an absent
+// ResourceOuterLeafLog or ResourceOuterLeafPack has zero surviving ValuePtrs.
+func (l *valueLogSegmentLedger) lookupAllValuePtrReferencedSet(db *DB, basis valueLogSegmentLedgerBasis) (map[uint32]struct{}, bool) {
+	if l == nil || l.disabled.Load() {
+		return nil, false
+	}
+	l.ensureLoaded(db, basis)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.valid || !l.nonOrdinaryRefsTracked || !l.basis.matchesLive(basis) {
+		return nil, false
+	}
+	refs := make(map[uint32]struct{}, len(l.totals)+len(l.nonOrdinaryRefs))
+	for fileID, t := range l.totals {
+		if t.liveRefs > 0 && isOrdinaryValueLogFileID(fileID) {
+			refs[fileID] = struct{}{}
+		}
+	}
+	for fileID, cnt := range l.nonOrdinaryRefs {
+		if cnt > 0 {
+			refs[fileID] = struct{}{}
+		}
+	}
+	return refs, true
+}
+
 func (l *valueLogSegmentLedger) lookupPlanTotals(db *DB, basis valueLogSegmentLedgerBasis, vlogSet *valuelog.Set) (
 	refs map[uint32]struct{},
 	liveBytes map[uint32]int64,
 	liveCopyBytes map[uint32]int64,
 	ok bool,
 ) {
+	refs, liveBytes, liveCopyBytes, _, _, ok = l.lookupChunkPlanTotals(db, basis, vlogSet)
+	return refs, liveBytes, liveCopyBytes, ok
+}
+
+func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegmentLedgerBasis, vlogSet *valuelog.Set) (
+	refs map[uint32]struct{},
+	liveBytes map[uint32]int64,
+	liveCopyBytes map[uint32]int64,
+	changeCounts map[uint32]uint64,
+	seedEpoch uint64,
+	ok bool,
+) {
 	if l == nil || l.disabled.Load() {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, 0, false
 	}
 	l.ensureLoaded(db, basis)
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if !l.valid || !l.liveBytesValid || !l.basis.matchesLive(basis) {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, 0, false
 	}
 	refs = make(map[uint32]struct{}, len(l.totals))
 	liveBytes = make(map[uint32]int64, len(l.totals))
 	liveCopyBytes = make(map[uint32]int64, len(l.totals))
+	changeCounts = make(map[uint32]uint64, len(l.totals))
 	for fileID, t := range l.totals {
 		if t.liveRefs == 0 || !isOrdinaryValueLogFileID(fileID) {
 			continue
@@ -1195,7 +1424,7 @@ func (l *valueLogSegmentLedger) lookupPlanTotals(db *DB, basis valueLogSegmentLe
 		if vlogSet != nil {
 			f := vlogSet.Files[fileID]
 			if f == nil || (f.File == nil && !f.IsRemote()) || f.IsZombie.Load() {
-				return nil, nil, nil, false
+				return nil, nil, nil, nil, 0, false
 			}
 		}
 		refs[fileID] = struct{}{}
@@ -1205,8 +1434,143 @@ func (l *valueLogSegmentLedger) lookupPlanTotals(db *DB, basis valueLogSegmentLe
 			copyBytes = 0
 		}
 		liveCopyBytes[fileID] = copyBytes
+		changeCounts[fileID] = t.changeCount
 	}
-	return refs, liveBytes, liveCopyBytes, true
+	return refs, liveBytes, liveCopyBytes, changeCounts, l.seedEpoch, true
+}
+
+// resolveMultiChunkLiveBytes resolves exact per-chunk live bytes for as many
+// target multi-chunk files as possible without reading leaf_vlog:
+//  1. Pure-grouped segments when groupedFramesValid is true (exact per-frame
+//     offsets and lengths already reside in l.groupedFrames[fileID]), and
+//  2. Unchanged sealed segments present in l.chunkCache matching the exact
+//     (seedEpoch, changeCount, fileSize, chunkBytes, filePtr) tuple.
+//
+// Matching (seedEpoch, expectedChangeCounts[fileID]) instead of global
+// commitSeq allows sealed segments untouched by concurrent commits on active
+// segments to resolve cleanly at the snapshot's exact state. Any target whose
+// segment changed or cannot be resolved in memory is returned in remaining.
+func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
+	seedEpoch uint64,
+	expectedChangeCounts map[uint32]uint64,
+	targets map[uint32]struct{},
+	files map[uint32]*valuelog.File,
+	chunkBytes int64,
+	out map[valueLogChunkKey]int64,
+) (remaining map[uint32]struct{}, ok bool) {
+	if l == nil || l.disabled.Load() || len(targets) == 0 {
+		return nil, true
+	}
+	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.valid || !l.liveBytesValid || l.seedEpoch != seedEpoch {
+		return nil, false
+	}
+	for fileID := range targets {
+		f := files[fileID]
+		size := fileSize(f)
+		if f == nil || size <= 0 {
+			continue
+		}
+		wantChange, hasChange := expectedChangeCounts[fileID]
+		t, exists := l.totals[fileID]
+		if !hasChange || !exists || t.liveRefs == 0 || t.changeCount != wantChange {
+			if remaining == nil {
+				remaining = make(map[uint32]struct{}, len(targets))
+			}
+			remaining[fileID] = struct{}{}
+			continue
+		}
+		// Path 1: Pure-grouped segment with exact per-frame tracking in RAM.
+		if l.groupedFramesValid {
+			segFrames := l.groupedFrames[fileID]
+			if t.liveRecords == int64(len(segFrames)) {
+				validOffsets := true
+				for off := range segFrames {
+					if off < 4 || off-4 > math.MaxInt64 {
+						validOffsets = false
+						break
+					}
+				}
+				if validOffsets {
+					for off, fr := range segFrames {
+						chunkOffset := (int64(off-4) / chunkBytes) * chunkBytes
+						out[valueLogChunkKey{fileID: fileID, chunkOffset: chunkOffset}] += int64(fr.recordLen) + 4
+					}
+					continue
+				}
+			}
+		}
+		// Path 2: Unchanged sealed segment cached from an earlier targeted walk.
+		if ce, cached := l.chunkCache[fileID]; cached &&
+			ce.seedEpoch == seedEpoch &&
+			ce.changeCount == wantChange &&
+			ce.fileSize == size &&
+			ce.chunkBytes == chunkBytes &&
+			ce.filePtr == f {
+			for idx, live := range ce.chunks {
+				if live != 0 {
+					out[valueLogChunkKey{fileID: fileID, chunkOffset: int64(idx) * chunkBytes}] = live
+				}
+			}
+			continue
+		}
+		if remaining == nil {
+			remaining = make(map[uint32]struct{}, len(targets))
+		}
+		remaining[fileID] = struct{}{}
+	}
+	return remaining, true
+}
+
+func (l *valueLogSegmentLedger) storeMultiChunkCacheEntries(
+	seedEpoch uint64,
+	scannedTargets map[uint32]struct{},
+	expectedChangeCounts map[uint32]uint64,
+	files map[uint32]*valuelog.File,
+	chunkBytes int64,
+	liveByChunk map[valueLogChunkKey]int64,
+) {
+	if l == nil || l.disabled.Load() || len(scannedTargets) == 0 {
+		return
+	}
+	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.valid || !l.liveBytesValid || l.seedEpoch != seedEpoch {
+		return
+	}
+	if l.chunkCache == nil {
+		l.chunkCache = make(map[uint32]valueLogChunkCacheEntry, len(scannedTargets))
+	}
+	for fileID := range scannedTargets {
+		f := files[fileID]
+		size := fileSize(f)
+		if f == nil || size <= 0 {
+			continue
+		}
+		t, exists := l.totals[fileID]
+		if !exists || t.liveRefs == 0 || t.changeCount != expectedChangeCounts[fileID] {
+			continue
+		}
+		if _, already := l.chunkCache[fileID]; !already && len(l.chunkCache) >= valueLogSegmentLedgerMaxChunkCacheFiles {
+			clear(l.chunkCache)
+		}
+		nChunks := int((size-1)/chunkBytes + 1)
+		chunks := make([]int64, nChunks)
+		for idx := 0; idx < nChunks; idx++ {
+			chunks[idx] = liveByChunk[valueLogChunkKey{fileID: fileID, chunkOffset: int64(idx) * chunkBytes}]
+		}
+		l.chunkCache[fileID] = valueLogChunkCacheEntry{
+			seedEpoch:   seedEpoch,
+			changeCount: t.changeCount,
+			fileSize:    size,
+			chunkBytes:  chunkBytes,
+			filePtr:     f,
+			chunks:      chunks,
+		}
+	}
 }
 
 func (l *valueLogSegmentLedger) lookupGCLiveAndRecoverable(
@@ -1668,8 +2032,11 @@ func (l *valueLogSegmentLedger) applyCoalescedCatchupStepLocked(st valueLogLedge
 		}
 		cur.liveBytes = 0
 		cur.liveRecords = 0
+		cur.changeCount++
+		delete(l.chunkCache, fileID)
 		if cur.liveRefs == 0 {
 			delete(l.totals, fileID)
+			l.deleteGroupedFramesLocked(fileID)
 		} else {
 			l.totals[fileID] = cur
 		}
@@ -1681,7 +2048,11 @@ func (l *valueLogSegmentLedger) applyCoalescedCatchupStepLocked(st valueLogLedge
 			}
 		}
 	}
-	l.liveBytesValid = false
+	l.invalidateGroupedAndLiveBytesLocked()
+	if st.coalesced.anyNonOrdinary {
+		l.nonOrdinaryRefsTracked = false
+		l.nonOrdinaryRefs = nil
+	}
 	l.basis.commitSeq = st.commitSeq
 	l.basis.userRootPageID = st.newUserRootID
 	l.basis.systemRootPageID = st.newSysRootID
@@ -1724,11 +2095,41 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 		return
 	}
 
-	// Collect ordinary value_vlog ref deltas (+ then -).
+	// Collect ordinary value_vlog ref deltas (+ then -) and optional
+	// non-ordinary ref deltas (when nonOrdinaryRefsTracked is active).
 	var addRefs, retRefs map[uint32]uint64
+	var nonOrdAdd, nonOrdRet map[uint32]uint64
 	overflow := false
+	nonOrdOverflow := false
 	_ = delta.forEachChange(func(fileID uint32, change int64) error {
-		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || change == 0 {
+		if fileID == 0 || change == 0 {
+			return nil
+		}
+		if !isOrdinaryValueLogFileID(fileID) {
+			if !l.nonOrdinaryRefsTracked {
+				return nil
+			}
+			if change > 0 {
+				if nonOrdAdd == nil {
+					nonOrdAdd = make(map[uint32]uint64, 2)
+				}
+				u := uint64(change)
+				if u > math.MaxUint64-nonOrdAdd[fileID] {
+					nonOrdOverflow = true
+					return nil
+				}
+				nonOrdAdd[fileID] += u
+			} else {
+				if nonOrdRet == nil {
+					nonOrdRet = make(map[uint32]uint64, 2)
+				}
+				u := absNegInt64(change)
+				if u > math.MaxUint64-nonOrdRet[fileID] {
+					nonOrdOverflow = true
+					return nil
+				}
+				nonOrdRet[fileID] += u
+			}
 			return nil
 		}
 		if change > 0 {
@@ -1745,7 +2146,7 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			if retRefs == nil {
 				retRefs = make(map[uint32]uint64, 4)
 			}
-			u := uint64(-change)
+			u := absNegInt64(change)
 			if u > math.MaxUint64-retRefs[fileID] {
 				overflow = true
 				return nil
@@ -1759,14 +2160,14 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 		return
 	}
 
-	// Collect ordinary value_vlog byte/record deltas and append-only grouped
-	// frame additions if exact.
+	// Collect ordinary value_vlog byte/record deltas and grouped frame deltas
+	// if exact.
 	var byteDeltas map[uint32]valueLogByteDelta
-	type groupedFrameEntry struct {
-		offset    uint64
-		recordLen uint32
+	type groupedFrameDeltaItem struct {
+		offset uint64
+		val    valueLogGroupedFrameDeltaVal
 	}
-	var groupedAdds map[uint32][]groupedFrameEntry
+	var groupedDeltas map[uint32][]groupedFrameDeltaItem
 	bytesExact := delta.bytesExact && l.liveBytesValid
 	if bytesExact {
 		_ = delta.forEachByteDelta(func(fileID uint32, d valueLogByteDelta) error {
@@ -1799,16 +2200,16 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			byteDeltas[fileID] = cur
 			return nil
 		})
-		_ = delta.forEachGroupedAddFrame(func(fileID uint32, offset uint64, recordLen uint32) error {
+		_ = delta.forEachGroupedFrameDelta(func(fileID uint32, offset uint64, val valueLogGroupedFrameDeltaVal) error {
 			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) {
 				return nil
 			}
-			if groupedAdds == nil {
-				groupedAdds = make(map[uint32][]groupedFrameEntry, 4)
+			if groupedDeltas == nil {
+				groupedDeltas = make(map[uint32][]groupedFrameDeltaItem, 4)
 			}
-			groupedAdds[fileID] = append(groupedAdds[fileID], groupedFrameEntry{
-				offset:    offset,
-				recordLen: recordLen,
+			groupedDeltas[fileID] = append(groupedDeltas[fileID], groupedFrameDeltaItem{
+				offset: offset,
+				val:    val,
 			})
 			return nil
 		})
@@ -1834,6 +2235,8 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			return
 		}
 		cur.liveRefs += inc
+		cur.changeCount++
+		delete(l.chunkCache, fileID)
 		l.totals[fileID] = cur
 	}
 
@@ -1842,6 +2245,10 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 	for fileID, dec := range retRefs {
 		cur := l.totals[fileID]
 		cur.liveRefs -= dec
+		if _, alreadyCounted := addRefs[fileID]; !alreadyCounted {
+			cur.changeCount++
+			delete(l.chunkCache, fileID)
+		}
 		var stagedBytes int64
 		if bd, ok := byteDeltas[fileID]; ok && !bd.hasGrouped && !bd.unknownLen && bd.bytes < 0 {
 			stagedBytes = -bd.bytes
@@ -1851,18 +2258,177 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 		}
 		if cur.liveRefs == 0 {
 			delete(l.totals, fileID)
+			l.deleteGroupedFramesLocked(fileID)
 		} else {
 			l.totals[fileID] = cur
 		}
 	}
 
-	// Apply byte/record deltas. Append-only grouped frame additions strictly
-	// above cur.maxGroupedOffset (deduplicated per commit) preserve exact
-	// liveBytesValid; grouped retirements while liveRefs > 0, non-monotonic
-	// grouped offsets, unknown lengths, or arithmetic inconsistencies fail
-	// closed for liveBytesValid while keeping liveRefs exact for ValueLogGC.
+	// Apply non-ordinary ValuePtr ref deltas (fail closed on underflow/overflow
+	// without invalidating ordinary totals).
+	if l.nonOrdinaryRefsTracked {
+		nonOrdOK := !nonOrdOverflow
+		if nonOrdOK {
+			for fileID, inc := range nonOrdAdd {
+				if inc > math.MaxUint64-l.nonOrdinaryRefs[fileID] {
+					nonOrdOK = false
+					break
+				}
+			}
+		}
+		if nonOrdOK {
+			for fileID, dec := range nonOrdRet {
+				avail := l.nonOrdinaryRefs[fileID] + nonOrdAdd[fileID]
+				if dec > avail {
+					nonOrdOK = false
+					break
+				}
+			}
+		}
+		if !nonOrdOK {
+			l.nonOrdinaryRefsTracked = false
+			l.nonOrdinaryRefs = nil
+		} else {
+			for fileID, inc := range nonOrdAdd {
+				if l.nonOrdinaryRefs == nil {
+					l.nonOrdinaryRefs = make(map[uint32]uint64, len(nonOrdAdd))
+				}
+				l.nonOrdinaryRefs[fileID] += inc
+			}
+			for fileID, dec := range nonOrdRet {
+				next := l.nonOrdinaryRefs[fileID] - dec
+				if next == 0 {
+					delete(l.nonOrdinaryRefs, fileID)
+				} else {
+					l.nonOrdinaryRefs[fileID] = next
+				}
+			}
+		}
+	}
+
+	// Apply byte/record deltas.
+	//  - When l.groupedFramesValid is true, per-frame liveRefs & recordLen
+	//    keep exact liveBytes/liveRecords across both grouped adds AND grouped
+	//    retirements (bounded by valueLogSegmentLedgerMaxGroupedFrames).
+	//  - Otherwise (e.g. cold reopen before first audit seed), append-only
+	//    grouped frame additions strictly above cur.maxGroupedOffset preserve
+	//    exact liveBytesValid, while grouped retirements fail closed on
+	//    liveBytesValid until one audit scan seeds groupedFrames.
 	if !delta.bytesExact {
-		l.liveBytesValid = false
+		l.invalidateGroupedAndLiveBytesLocked()
+	} else if bytesExact && l.groupedFramesValid {
+		failedGrouped := false
+		for fileID, bd := range byteDeltas {
+			cur, exists := l.totals[fileID]
+			if !exists {
+				continue
+			}
+			if bd.unknownLen {
+				failedGrouped = true
+				break
+			}
+			nextBytes, ok1 := addInt64Checked(cur.liveBytes, bd.bytes)
+			nextRecs, ok2 := addInt64Checked(cur.liveRecords, bd.records)
+			if !ok1 || !ok2 {
+				failedGrouped = true
+				break
+			}
+			frames := groupedDeltas[fileID]
+			if bd.hasGrouped && len(frames) == 0 {
+				failedGrouped = true
+				break
+			}
+			for _, item := range frames {
+				gd := item.val
+				if gd.unknownLen {
+					failedGrouped = true
+					break
+				}
+				if gd.refDelta == 0 && !gd.hasAdd {
+					continue
+				}
+				segFrames := l.groupedFrames[fileID]
+				curFr, frExists := segFrames[item.offset]
+				nextFrRefs, okRef := addInt64Checked(int64(curFr.liveRefs), gd.refDelta)
+				if !okRef || nextFrRefs < 0 || nextFrRefs > math.MaxUint32 {
+					failedGrouped = true
+					break
+				}
+				if !frExists {
+					if nextFrRefs == 0 {
+						// Added and retired the exact same new frame within one
+						// commit: net 0 live refs, 0 live bytes, 0 records.
+						if !gd.hasAdd || gd.recordLen == 0 {
+							failedGrouped = true
+							break
+						}
+						continue
+					}
+					if !gd.hasAdd || gd.recordLen == 0 || l.groupedFramesTotal >= valueLogSegmentLedgerMaxGroupedFrames {
+						failedGrouped = true
+						break
+					}
+					if l.groupedFrames == nil {
+						l.groupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
+					}
+					if segFrames == nil {
+						segFrames = make(map[uint64]valueLogGroupedFrameLive, 16)
+						l.groupedFrames[fileID] = segFrames
+					}
+					segFrames[item.offset] = valueLogGroupedFrameLive{
+						liveRefs:  uint32(nextFrRefs),
+						recordLen: gd.recordLen,
+					}
+					l.groupedFramesTotal++
+					var okB, okR bool
+					nextBytes, okB = addInt64Checked(nextBytes, int64(gd.recordLen)+4)
+					nextRecs, okR = addInt64Checked(nextRecs, 1)
+					if !okB || !okR {
+						failedGrouped = true
+						break
+					}
+					cur.hasGrouped = true
+					if item.offset > cur.maxGroupedOffset {
+						cur.maxGroupedOffset = item.offset
+					}
+				} else {
+					if gd.hasAdd && gd.recordLen != 0 && gd.recordLen != curFr.recordLen {
+						failedGrouped = true
+						break
+					}
+					if nextFrRefs == 0 {
+						var okB, okR bool
+						nextBytes, okB = addInt64Checked(nextBytes, -(int64(curFr.recordLen) + 4))
+						nextRecs, okR = addInt64Checked(nextRecs, -1)
+						if !okB || !okR {
+							failedGrouped = true
+							break
+						}
+						delete(segFrames, item.offset)
+						l.groupedFramesTotal--
+						if l.groupedFramesTotal < 0 {
+							l.groupedFramesTotal = 0
+						}
+						if len(segFrames) == 0 {
+							delete(l.groupedFrames, fileID)
+						}
+					} else {
+						curFr.liveRefs = uint32(nextFrRefs)
+						segFrames[item.offset] = curFr
+					}
+				}
+			}
+			if failedGrouped || nextBytes < 0 || nextRecs < 0 {
+				failedGrouped = true
+				break
+			}
+			cur.liveBytes = nextBytes
+			cur.liveRecords = nextRecs
+			l.totals[fileID] = cur
+		}
+		if failedGrouped {
+			l.invalidateGroupedAndLiveBytesLocked()
+		}
 	} else if bytesExact {
 		for fileID, bd := range byteDeltas {
 			cur, exists := l.totals[fileID]
@@ -1881,11 +2447,12 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			addBytes := bd.bytes
 			addRecs := bd.records
 			newMaxGroupedOffset := cur.maxGroupedOffset
-			if frames := groupedAdds[fileID]; len(frames) > 0 {
+			if frames := groupedDeltas[fileID]; len(frames) > 0 {
 				prevMax := cur.maxGroupedOffset
 				validGroupedAdds := true
-				for _, fr := range frames {
-					if fr.offset <= prevMax {
+				for _, item := range frames {
+					gd := item.val
+					if gd.unknownLen || !gd.hasAdd || gd.recordLen == 0 || item.offset <= prevMax {
 						// Frame offset is not strictly above the segment's
 						// high-water mark, so it may alias an already-counted
 						// physical frame. Fail closed for liveBytesValid.
@@ -1893,14 +2460,14 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 						break
 					}
 					var ok1, ok2 bool
-					addBytes, ok1 = addInt64Checked(addBytes, int64(fr.recordLen)+4)
+					addBytes, ok1 = addInt64Checked(addBytes, int64(gd.recordLen)+4)
 					addRecs, ok2 = addInt64Checked(addRecs, 1)
 					if !ok1 || !ok2 {
 						validGroupedAdds = false
 						break
 					}
-					if fr.offset > newMaxGroupedOffset {
-						newMaxGroupedOffset = fr.offset
+					if item.offset > newMaxGroupedOffset {
+						newMaxGroupedOffset = item.offset
 					}
 				}
 				if !validGroupedAdds {
@@ -1979,11 +2546,12 @@ func (db *DB) persistValueLogSegmentLedger() {
 	snapVersion := l.version
 	minTracked := l.minTrackedHistoryCommitSeq
 	liveBytesValid := l.liveBytesValid
+	nonOrdinaryZero := l.nonOrdinaryRefsTracked && len(l.nonOrdinaryRefs) == 0
 	totals := cloneValueLogSegmentTotalsMap(l.totals)
 	staged := append([]valueLogSegmentLedgerStagedRetirement(nil), l.staged...)
 	l.mu.Unlock()
 
-	blob, ok := encodeValueLogSegmentLedger(basis, minTracked, liveBytesValid, totals, staged)
+	blob, ok := encodeValueLogSegmentLedgerWithFlags(basis, minTracked, liveBytesValid, nonOrdinaryZero, totals, staged)
 	if !ok {
 		return
 	}
@@ -2002,6 +2570,17 @@ func encodeValueLogSegmentLedger(
 	basis valueLogSegmentLedgerBasis,
 	minTracked uint64,
 	liveBytesValid bool,
+	totals map[uint32]valueLogSegmentTotals,
+	staged []valueLogSegmentLedgerStagedRetirement,
+) ([]byte, bool) {
+	return encodeValueLogSegmentLedgerWithFlags(basis, minTracked, liveBytesValid, false, totals, staged)
+}
+
+func encodeValueLogSegmentLedgerWithFlags(
+	basis valueLogSegmentLedgerBasis,
+	minTracked uint64,
+	liveBytesValid bool,
+	nonOrdinaryZero bool,
 	totals map[uint32]valueLogSegmentTotals,
 	staged []valueLogSegmentLedgerStagedRetirement,
 ) ([]byte, bool) {
@@ -2052,6 +2631,9 @@ func encodeValueLogSegmentLedger(
 	flags := valueLogSegmentLedgerFlagClean
 	if liveBytesValid {
 		flags |= valueLogSegmentLedgerFlagLiveBytesValid
+	}
+	if nonOrdinaryZero {
+		flags |= valueLogSegmentLedgerFlagNonOrdinaryZero
 	}
 	totalSize := calcSize(len(entries), len(activeStaged))
 	buf := make([]byte, 0, totalSize)
@@ -2112,23 +2694,37 @@ func decodeValueLogSegmentLedger(data []byte) (
 	staged []valueLogSegmentLedgerStagedRetirement,
 	err error,
 ) {
+	basis, minTracked, liveBytesValid, _, totals, staged, err = decodeValueLogSegmentLedgerWithFlags(data)
+	return basis, minTracked, liveBytesValid, totals, staged, err
+}
+
+func decodeValueLogSegmentLedgerWithFlags(data []byte) (
+	basis valueLogSegmentLedgerBasis,
+	minTracked uint64,
+	liveBytesValid bool,
+	nonOrdinaryZero bool,
+	totals map[uint32]valueLogSegmentTotals,
+	staged []valueLogSegmentLedgerStagedRetirement,
+	err error,
+) {
 	if len(data) < valueLogSegmentLedgerHeaderSize+valueLogSegmentLedgerTrailerSize {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	payload := data[:len(data)-valueLogSegmentLedgerTrailerSize]
 	wantCRC := binary.LittleEndian.Uint32(data[len(data)-valueLogSegmentLedgerTrailerSize:])
 	if crc.Checksum(payload) != wantCRC {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	if string(payload[:8]) != string(valueLogSegmentLedgerMagic[:]) {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	version := binary.LittleEndian.Uint32(payload[8:12])
 	flags := binary.LittleEndian.Uint32(payload[12:16])
 	if version != valueLogSegmentLedgerVersion || flags&valueLogSegmentLedgerFlagClean == 0 {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	liveBytesValid = flags&valueLogSegmentLedgerFlagLiveBytesValid != 0
+	nonOrdinaryZero = flags&valueLogSegmentLedgerFlagNonOrdinaryZero != 0
 	basis.commitSeq = binary.LittleEndian.Uint64(payload[16:24])
 	minTracked = binary.LittleEndian.Uint64(payload[24:32])
 	basis.userRootPageID = binary.LittleEndian.Uint64(payload[32:40])
@@ -2137,7 +2733,7 @@ func decodeValueLogSegmentLedger(data []byte) (
 	incEnd := incOff + valueLogRefIncarnationDiskSize
 	inc, incErr := decodeValueLogRefIncarnation(payload[incOff:incEnd])
 	if incErr != nil {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	basis.incarnation = inc
 	totalsCount := binary.LittleEndian.Uint32(payload[incEnd : incEnd+4])
@@ -2146,7 +2742,7 @@ func decodeValueLogSegmentLedger(data []byte) (
 		uint64(totalsCount)*uint64(valueLogSegmentLedgerEntrySize) +
 		uint64(stagedCount)*uint64(valueLogSegmentLedgerStagedSize)
 	if expectedLen != uint64(len(payload)) {
-		return basis, 0, false, nil, nil, errValueLogSegmentLedger
+		return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 	}
 	off := valueLogSegmentLedgerHeaderSize
 	totals = make(map[uint32]valueLogSegmentTotals, totalsCount)
@@ -2159,7 +2755,7 @@ func decodeValueLogSegmentLedger(data []byte) (
 		liveRecords := int64(binary.LittleEndian.Uint64(payload[off+24 : off+32]))
 		off += valueLogSegmentLedgerEntrySize
 		if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || (i > 0 && fileID <= prevFileID) || liveRefs == 0 || liveBytes < 0 || liveRecords < 0 {
-			return basis, 0, false, nil, nil, errValueLogSegmentLedger
+			return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 		}
 		prevFileID = fileID
 		totals[fileID] = valueLogSegmentTotals{
@@ -2178,7 +2774,7 @@ func decodeValueLogSegmentLedger(data []byte) (
 			bytesVal := int64(binary.LittleEndian.Uint64(payload[off+24 : off+32]))
 			off += valueLogSegmentLedgerStagedSize
 			if fileID == 0 || !isOrdinaryValueLogFileID(fileID) || bytesVal < 0 {
-				return basis, 0, false, nil, nil, errValueLogSegmentLedger
+				return basis, 0, false, false, nil, nil, errValueLogSegmentLedger
 			}
 			if refs == 0 && bytesVal == 0 {
 				continue
@@ -2191,5 +2787,5 @@ func decodeValueLogSegmentLedger(data []byte) (
 			})
 		}
 	}
-	return basis, minTracked, liveBytesValid, totals, staged, nil
+	return basis, minTracked, liveBytesValid, nonOrdinaryZero, totals, staged, nil
 }

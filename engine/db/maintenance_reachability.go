@@ -70,6 +70,17 @@ type maintenanceReachabilityScanOptions struct {
 	// resumePageBudget, when > 0, caps index.db page reads performed in this
 	// slice before yielding ErrLeafGenerationScanIncomplete.
 	resumePageBudget int
+	// CollectGroupedFrameCounts collects per-(fileID, offset) live reference
+	// counts and record lengths for ordinary grouped value-log frames during
+	// direct scans (capped at valueLogSegmentLedgerMaxGroupedFrames) so
+	// valueLogSegmentLedger can track grouped retirements without losing
+	// liveBytesValid.
+	CollectGroupedFrameCounts bool
+}
+
+type valueLogGroupedFrameLive struct {
+	liveRefs  uint32
+	recordLen uint32
 }
 
 type maintenanceReachabilityResult struct {
@@ -83,6 +94,8 @@ type maintenanceReachabilityResult struct {
 	valueLogLiveRecordsBySegment      map[uint32]int64
 	valueLogHasGroupedBySegment       map[uint32]bool
 	valueLogMaxGroupedOffsetBySegment map[uint32]uint64
+	valueLogGroupedFrames             map[uint32]map[uint64]valueLogGroupedFrameLive
+	valueLogGroupedFramesComplete     bool
 	leafGenerationLive                leafGenerationLiveScanStats
 	leafFileIDs                       map[uint32]struct{}
 	baseLeafFileIDs                   map[uint32]struct{}
@@ -453,6 +466,46 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		activeRootSegments[fileID] = struct{}{}
 	}
+	collectDirectGroupedFrames := directValueLogProjection && collectLive && opts.CollectGroupedFrameCounts
+	var directGroupedFrames map[uint32]map[uint64]valueLogGroupedFrameLive
+	var directGroupedFramesTotal int
+	directGroupedFramesOverflow := false
+	recordDirectGroupedFrameNew := func(fileID uint32, offset uint64, recordLen uint32) {
+		if !collectDirectGroupedFrames || directGroupedFramesOverflow || !isOrdinaryValueLogFileID(fileID) {
+			return
+		}
+		if directGroupedFramesTotal >= valueLogSegmentLedgerMaxGroupedFrames {
+			directGroupedFramesOverflow = true
+			directGroupedFrames = nil
+			directGroupedFramesTotal = 0
+			return
+		}
+		if directGroupedFrames == nil {
+			directGroupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
+		}
+		seg := directGroupedFrames[fileID]
+		if seg == nil {
+			seg = make(map[uint64]valueLogGroupedFrameLive, 16)
+			directGroupedFrames[fileID] = seg
+		}
+		seg[offset] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: recordLen}
+		directGroupedFramesTotal++
+	}
+	incDirectGroupedFrame := func(fileID uint32, offset uint64) {
+		if !collectDirectGroupedFrames || directGroupedFramesOverflow || !isOrdinaryValueLogFileID(fileID) {
+			return
+		}
+		seg := directGroupedFrames[fileID]
+		fr, ok := seg[offset]
+		if !ok || fr.liveRefs == math.MaxUint32 {
+			directGroupedFramesOverflow = true
+			directGroupedFrames = nil
+			directGroupedFramesTotal = 0
+			return
+		}
+		fr.liveRefs++
+		seg[offset] = fr
+	}
 
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
 		count := n.Count()
@@ -490,6 +543,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						if _, ok := starts[start]; ok {
 							tally.hasGrouped = true
 							result.counters.GroupedRecordDedupeHits++
+							incDirectGroupedFrame(ptr.FileID, ptr.Offset)
 							segmentTallies[ptr.FileID] = tally
 							return nil
 						}
@@ -503,6 +557,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					if hint == 0 {
 						result.counters.PhysicalBytesRead += valuelog.HeaderSize
+					}
+					if page.ValuePtrIsGrouped(ptr) {
+						recordDirectGroupedFrameNew(ptr.FileID, ptr.Offset, recordLen)
 					}
 					// Pointer lengths begin after the CRC; file sizes include it.
 					tally.liveBytes += int64(recordLen) + 4
@@ -1564,6 +1621,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								if _, ok := starts[start]; ok {
 									tally.hasGrouped = true
 									result.counters.GroupedRecordDedupeHits++
+									incDirectGroupedFrame(ptr.FileID, ptr.Offset)
 									segmentTallies[ptr.FileID] = tally
 									continue
 								}
@@ -1577,6 +1635,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 							if hint == 0 {
 								result.counters.PhysicalBytesRead += valuelog.HeaderSize
+							}
+							if page.ValuePtrIsGrouped(ptr) {
+								recordDirectGroupedFrameNew(ptr.FileID, ptr.Offset, recordLen)
 							}
 							tally.liveBytes += int64(recordLen) + 4
 							tally.liveRecords++
@@ -1717,6 +1778,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.valueLogHasGroupedBySegment[fileID] = true
 			}
 		}
+	}
+	if collectDirectGroupedFrames && !directGroupedFramesOverflow {
+		result.valueLogGroupedFrames = directGroupedFrames
+		result.valueLogGroupedFramesComplete = true
 	}
 	result.counters.SharedScans = 1
 	runMaintenanceReachabilityScanHook(result)

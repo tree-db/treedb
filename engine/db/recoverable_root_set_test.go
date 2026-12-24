@@ -1,8 +1,10 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -388,5 +390,130 @@ func TestRecoverableRootSetCaptureHonorsContextCancelAcrossInFlightDurablePublis
 	close(release)
 	if err := <-publishDone; err != nil {
 		t.Fatalf("WaitThrough: %v", err)
+	}
+}
+
+func TestRecoverableRootsForBasisExcludesSupersededPendingCommits(t *testing.T) {
+	durable := recoverableDurableBasis{slotRecord: [2]rootpublication.DurableRootRecordV1{
+		{CommitSeq: 10, UserRootPageID: 100, SystemRootPageID: 3, AppliedCommandLSN: 10, MaxEntryRevision: 10},
+		{CommitSeq: 12, UserRootPageID: 120, SystemRootPageID: 3, AppliedCommandLSN: 12, MaxEntryRevision: 12},
+	}}
+	coord := rootpublication.ReachabilitySnapshot{
+		Durable: rootpublication.NewFrontier(12, 120, 3, 12, 12),
+		Visible: rootpublication.NewFrontier(16, 160, 3, 16, 16),
+		Pending: []rootpublication.Frontier{
+			rootpublication.NewFrontier(13, 130, 3, 13, 13), // superseded
+			rootpublication.NewFrontier(14, 140, 3, 14, 14), // in-flight activeSeal
+			rootpublication.NewFrontier(15, 150, 3, 15, 15), // superseded
+			rootpublication.NewFrontier(16, 160, 3, 16, 16), // visible tail
+		},
+	}
+	state := StateToken{CommitSeq: 16, RootPageID: 160, SystemRootPageID: 3, AppliedCommandLSN: 16, MaxEntryRevision: 16}
+
+	roots := recoverableRootsForBasisInto(nil, state, durable, coord, 14)
+	seen := make(map[uint64]bool, len(roots))
+	for _, r := range roots {
+		seen[r.CommitSeq] = true
+	}
+	for _, want := range []uint64{10, 12, 14, 16} {
+		if !seen[want] {
+			t.Fatalf("missing expected commitSeq %d in roots=%+v", want, roots)
+		}
+	}
+	for _, forbid := range []uint64{13, 15} {
+		if seen[forbid] {
+			t.Fatalf("superseded pending commitSeq %d must not appear in roots=%+v", forbid, roots)
+		}
+	}
+}
+
+func TestRecoverableRootSet_PostPinReuseExcludesSupersededPendingRoots(t *testing.T) {
+	database, err := Open(Options{
+		Dir:                       t.TempDir(),
+		DisableBackgroundPrune:    true,
+		PostPinLagThreshold:       4,
+		rootPublicationFixedDelay: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	payload := bytes.Repeat([]byte("a"), 256)
+	for i := 0; i < 64; i++ {
+		if err := database.Set([]byte(fmt.Sprintf("k-%03d", i)), payload); err != nil {
+			t.Fatalf("seed Set %d: %v", i, err)
+		}
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("seed Checkpoint: %v", err)
+	}
+	snap := database.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	// Perform un-synced overwrite commits so multiple commits queue in
+	// coordinator.Pending behind the durable slots while snap lags.
+	for r := 0; r < 24; r++ {
+		b := database.NewBatch()
+		val := bytes.Repeat([]byte{byte('b' + (r % 20))}, 256)
+		for i := 0; i < 64; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%03d", i)), val); err != nil {
+				t.Fatalf("round %d Set: %v", r, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("round %d Write: %v", r, err)
+		}
+		_ = b.Close()
+	}
+
+	view, err := database.rootPublication.coordinator.CaptureReachability()
+	if err != nil {
+		t.Fatalf("CaptureReachability: %v", err)
+	}
+	pendingCount := len(view.Pending)
+	if view.Resources != nil {
+		view.Resources.Release()
+	}
+	if pendingCount < 2 {
+		t.Fatalf("expected queued superseded pending commits, got pending=%d", pendingCount)
+	}
+	if pp := database.PinAndFreelistFloorSnapshot().PostPin; pp.Promoted == 0 {
+		t.Fatalf("expected PostPinTracker to promote pages from superseded pending commits, got %+v", pp)
+	}
+
+	set, err := database.CaptureRecoverableRootSet(context.Background())
+	if err != nil {
+		t.Fatalf("CaptureRecoverableRootSet: %v", err)
+	}
+	defer set.Release()
+
+	// Every root in RecoverableRootSet must be durable, visible, or the active
+	// seal — never a superseded intermediate pending commit.
+	var maxDurable uint64
+	for _, r := range set.Roots() {
+		if r.Durable && r.CommitSeq > maxDurable {
+			maxDurable = r.CommitSeq
+		}
+	}
+	visibleSeq := set.visible.CommitSeq
+	activeSealCommit, _ := database.activeSealProtectedCommitsV1()
+	for _, r := range set.Roots() {
+		if !r.Durable && r.CommitSeq > maxDurable && r.CommitSeq < visibleSeq && r.CommitSeq != activeSealCommit {
+			t.Fatalf("superseded pending root leaked into RecoverableRootSet: %+v (maxDurable=%d visible=%d activeSeal=%d)",
+				r, maxDurable, visibleSeq, activeSealCommit)
+		}
+	}
+
+	// Walking the captured recoverable root set must succeed even after
+	// PostPinTracker has promoted pages from superseded pending commits.
+	if _, _, _, err := database.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(context.Background(), set, false); err != nil {
+		t.Fatalf("referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet: %v", err)
+	}
+	if got, err := snap.Get([]byte("k-000")); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("pinned snapshot corrupted: err=%v len=%d", err, len(got))
 	}
 }

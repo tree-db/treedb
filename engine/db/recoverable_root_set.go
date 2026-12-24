@@ -654,6 +654,11 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 	durable := db.recoverableDurableBasisLocked()
 	durable.ambiguous = append([]*durableRootPublishCandidateV1(nil), durable.ambiguous...)
 	set.durable = durable
+	activeSealPin := db.activeSealPin.Load()
+	var activeSealCommit uint64
+	if activeSealPin != nil {
+		activeSealCommit = activeSealPin.commitSeq
+	}
 	sources := make([]*rootpublication.StableResourceSet, 0, sourceCapacity)
 	sources = append(sources, db.durableRoot.slotResources[:]...)
 	if primary := db.durableRoot.primary; primary != nil {
@@ -756,7 +761,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 		return nil, false, nil, 0, err
 	}
 	set.metadataCharge += rootCharge
-	roots := recoverableRootsForBasisInto(make([]RecoverableRoot, 0, rootCapacity), state, durable, coordinatorView)
+	roots := recoverableRootsForBasisInto(make([]RecoverableRoot, 0, rootCapacity), state, durable, coordinatorView, activeSealCommit)
 	set.roots = roots
 	oldest := state.CommitSeq
 	for _, root := range roots {
@@ -811,7 +816,7 @@ func (db *DB) tryCaptureRecoverableRootSetWithWaitHintMode(stable *Snapshot, pub
 		}
 	}
 	currentDurable := db.recoverableDurableBasisLocked()
-	currentMatches := durable.equal(currentDurable)
+	currentMatches := durable.equal(currentDurable) && (activeSealPin == nil || db.activeSealPin.Load() == activeSealPin)
 	unlockDurable()
 	if !currentMatches {
 		if coordinator != nil {
@@ -913,9 +918,9 @@ func cloneRecoverableResourceUnion(sources ...*rootpublication.StableResourceSet
 }
 
 func recoverableRootsForBasis(state StateToken, durable recoverableDurableBasis, coordinator rootpublication.ReachabilitySnapshot) []RecoverableRoot {
-	return recoverableRootsForBasisInto(make([]RecoverableRoot, 0, 9+len(coordinator.Pending)+len(durable.ambiguous)), state, durable, coordinator)
+	return recoverableRootsForBasisInto(make([]RecoverableRoot, 0, 9+len(coordinator.Pending)+len(durable.ambiguous)), state, durable, coordinator, 0)
 }
-func recoverableRootsForBasisInto(roots []RecoverableRoot, state StateToken, durable recoverableDurableBasis, coordinator rootpublication.ReachabilitySnapshot) []RecoverableRoot {
+func recoverableRootsForBasisInto(roots []RecoverableRoot, state StateToken, durable recoverableDurableBasis, coordinator rootpublication.ReachabilitySnapshot, activeSealCommit uint64) []RecoverableRoot {
 	add := func(root RecoverableRoot) {
 		if root.CommitSeq == 0 || root.UserRootPageID == 0 || root.SystemRootPageID == 0 {
 			return
@@ -964,8 +969,18 @@ func recoverableRootsForBasisInto(roots []RecoverableRoot, state StateToken, dur
 	})
 	add(recoverableRootFromFrontier(coordinator.Visible, false, true))
 	add(recoverableRootFromFrontier(coordinator.Durable, true, false))
-	for _, pending := range coordinator.Pending {
-		add(recoverableRootFromFrontier(pending, false, true))
+	if n := len(coordinator.Pending); n > 0 {
+		// Superseded intermediate queued commits are never sealed by the
+		// coordinator (it coalesces and seals only the latest pending member,
+		// or an in-flight activeSeal's latestSequence). Their physical files
+		// remain pinned via coordinator.Resources, while PostPinTracker may
+		// legitimately reuse their unpinned B-tree pages once a newer visible
+		// root has replaced them.
+		for i, pending := range coordinator.Pending {
+			if i == n-1 || pending.CommitSeq() == coordinator.Visible.CommitSeq() || (activeSealCommit != 0 && pending.CommitSeq() == activeSealCommit) {
+				add(recoverableRootFromFrontier(pending, false, true))
+			}
+		}
 	}
 	return roots
 }

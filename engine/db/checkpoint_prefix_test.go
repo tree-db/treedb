@@ -53,6 +53,9 @@ func TestCheckpointPrefix(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
 	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
 	full, err := d.FragmentationReport()
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +115,9 @@ func TestCheckpointPrefix_DuplicatesCancelAndPageVisits(t *testing.T) {
 		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
 	}
 
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
 	full, err := d.FragmentationReport()
 	if err != nil {
 		t.Fatalf("FragmentationReport: %v", err)

@@ -103,6 +103,10 @@ func legacyEncodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]co
 }
 
 func marshalRowSchemaReferenceJSON(schema *collections.RowSchema, cells []collections.RowValue) ([]byte, error) {
+	return marshalRowSchemaReferenceJSONWithOptions(schema, cells, false)
+}
+
+func marshalRowSchemaReferenceJSONWithOptions(schema *collections.RowSchema, cells []collections.RowValue, widenFloat32Vector bool) ([]byte, error) {
 	m := make(map[string]any, len(schema.Columns))
 	for ci, col := range schema.Columns {
 		rv := cells[ci]
@@ -130,7 +134,15 @@ func marshalRowSchemaReferenceJSON(schema *collections.RowSchema, cells []collec
 		case collections.RowColJSON:
 			m[col.Name] = json.RawMessage(rv.Bytes)
 		case collections.RowColFloat32Vector:
-			m[col.Name] = rv.Float32Vector
+			if widenFloat32Vector && rv.Float32Vector != nil {
+				widened := make([]float64, len(rv.Float32Vector))
+				for i, elem := range rv.Float32Vector {
+					widened[i] = float64(elem)
+				}
+				m[col.Name] = widened
+			} else {
+				m[col.Name] = rv.Float32Vector
+			}
 		default:
 			return nil, fmt.Errorf("unsupported type %q", col.Type)
 		}
@@ -274,15 +286,19 @@ func TestEncodeRowSchemaJSON_ExactMarshalParity(t *testing.T) {
 		t.Fatalf("unexpected lengths: tplDocs=%d tplRawJSONs=%d want=%d", len(tplDocs), len(tplRawJSONs), len(rows))
 	}
 	for i, row := range rows {
-		want, err := marshalRowSchemaReferenceJSON(schema, row)
+		wantJSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, row, false)
 		if err != nil {
-			t.Fatalf("row %d ref marshal: %v", i, err)
+			t.Fatalf("row %d ref JSON marshal: %v", i, err)
 		}
-		if !bytes.Equal(jsonDocs[i], want) {
-			t.Fatalf("row %d JSON doc mismatch:\n got=%s\nwant=%s", i, jsonDocs[i], want)
+		wantTemplateJSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, row, true)
+		if err != nil {
+			t.Fatalf("row %d ref TemplateV1 JSON marshal: %v", i, err)
 		}
-		if !bytes.Equal(tplRawJSONs[i], want) {
-			t.Fatalf("row %d TemplateV1 rawJSON mismatch:\n got=%s\nwant=%s", i, tplRawJSONs[i], want)
+		if !bytes.Equal(jsonDocs[i], wantJSON) {
+			t.Fatalf("row %d JSON doc mismatch:\n got=%s\nwant=%s", i, jsonDocs[i], wantJSON)
+		}
+		if !bytes.Equal(tplRawJSONs[i], wantTemplateJSON) {
+			t.Fatalf("row %d TemplateV1 rawJSON mismatch:\n got=%s\nwant=%s", i, tplRawJSONs[i], wantTemplateJSON)
 		}
 	}
 
@@ -1143,12 +1159,16 @@ func TestEncodeRowSchemaValuesForTx_Float32VectorWideElementsDedicatedRow(t *tes
 		{collections.RowInt64(2), collections.RowFloat32Vector(vec)},
 		{collections.RowInt64(3), collections.RowFloat32Vector([]float32{3, 4})},
 	}
-	wantRow1JSON, err := marshalRowSchemaReferenceJSON(schema, rows[1])
+	wantRow1JSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, rows[1], false)
 	if err != nil {
-		t.Fatalf("marshalRowSchemaReferenceJSON: %v", err)
+		t.Fatalf("marshalRowSchemaReferenceJSONWithOptions(false): %v", err)
 	}
-	if len(wantRow1JSON) <= rowSchemaOversizedRowThreshold {
-		t.Fatalf("expected wide float32 vector JSON len=%d > %d", len(wantRow1JSON), rowSchemaOversizedRowThreshold)
+	wantRow1TemplateJSON, err := marshalRowSchemaReferenceJSONWithOptions(schema, rows[1], true)
+	if err != nil {
+		t.Fatalf("marshalRowSchemaReferenceJSONWithOptions(true): %v", err)
+	}
+	if len(wantRow1JSON) <= rowSchemaOversizedRowThreshold || len(wantRow1TemplateJSON) <= rowSchemaOversizedRowThreshold {
+		t.Fatalf("expected wide float32 vector JSON lens=(%d,%d) > %d", len(wantRow1JSON), len(wantRow1TemplateJSON), rowSchemaOversizedRowThreshold)
 	}
 
 	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
@@ -1157,11 +1177,13 @@ func TestEncodeRowSchemaValuesForTx_Float32VectorWideElementsDedicatedRow(t *tes
 			t.Fatalf("encodeRowSchemaValuesForTx(%s): %v", format, err)
 		}
 		jsonOut := docs
+		wantRow1 := wantRow1JSON
 		if format == collections.DocumentFormatTemplateV1 {
 			jsonOut = rawJSONs
+			wantRow1 = wantRow1TemplateJSON
 		}
-		if !bytes.Equal(jsonOut[1], wantRow1JSON) {
-			t.Fatalf("(%s) wide float32 vector JSON mismatch (len got=%d want=%d)", format, len(jsonOut[1]), len(wantRow1JSON))
+		if !bytes.Equal(jsonOut[1], wantRow1) {
+			t.Fatalf("(%s) wide float32 vector JSON mismatch (len got=%d want=%d)", format, len(jsonOut[1]), len(wantRow1))
 		}
 		if cap(jsonOut[1]) != len(jsonOut[1]) {
 			t.Fatalf("(%s) row 1 missing 3-index slice", format)
@@ -1172,6 +1194,149 @@ func TestEncodeRowSchemaValuesForTx_Float32VectorWideElementsDedicatedRow(t *tes
 		if slicesAreContiguous(jsonOut[0], jsonOut[1]) {
 			t.Fatalf("(%s) >256KiB wide float32 vector row 1 must be in a dedicated buffer", format)
 		}
+	}
+}
+
+func TestEncodeRowSchemaValuesForTx_TemplateV1VectorStagedVsStoredCommitConsistency(t *testing.T) {
+	// 1. Verify slab upper bounds distinguish 32-bit JSON format vs 64-bit
+	// TemplateV1 staging JSON format and saturate cleanly for huge slices.
+	v100 := make([]float32, 100)
+	_, _, max32 := float32VectorJSONBounds(v100, false)
+	_, _, max64 := float32VectorJSONBounds(v100, true)
+	if want32 := 100*(rowSchemaJSONFloat32MaxBytes+1) + 2; max32 != want32 {
+		t.Fatalf("float32VectorJSONBounds(false) maxB=%d want %d", max32, want32)
+	}
+	if want64 := 100*(rowSchemaJSONFloat64MaxBytes+1) + 2; max64 != want64 {
+		t.Fatalf("float32VectorJSONBounds(true) maxB=%d want %d", max64, want64)
+	}
+	vHuge := make([]float32, 100000)
+	_, estHuge, maxHuge := float32VectorJSONBounds(vHuge, true)
+	if estHuge != rowSchemaSlabBoundSaturation || maxHuge != rowSchemaSlabBoundSaturation {
+		t.Fatalf("huge vector bounds did not saturate: est=%d max=%d want %d", estHuge, maxHuge, rowSchemaSlabBoundSaturation)
+	}
+
+	// 2. Verify direct encoder output: JSON format keeps 32-bit decimal
+	// formatting (0.1), while TemplateV1 staging sidecar matches stored
+	// TemplateV1 JSON materialization (float64(float32(0.1)) -> 0.10000000149011612).
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "emb", Type: collections.RowColFloat32Vector},
+		},
+	}
+	vec := []float32{0.1, 1e-6, -1e20, float32(math.Copysign(0, -1)), math.SmallestNonzeroFloat32, math.MaxFloat32}
+	rows := [][]collections.RowValue{{collections.RowInt64(1), collections.RowFloat32Vector(vec)}}
+
+	jsonDocs, _, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON): %v", err)
+	}
+	wantJSON32, err := marshalRowSchemaReferenceJSONWithOptions(schema, rows[0], false)
+	if err != nil {
+		t.Fatalf("marshalRowSchemaReferenceJSONWithOptions(false): %v", err)
+	}
+	if !bytes.Equal(jsonDocs[0], wantJSON32) || !strings.Contains(string(jsonDocs[0]), `[0.1,`) {
+		t.Fatalf("JSON format unexpectedly changed 32-bit formatting:\n got=%s\nwant=%s", jsonDocs[0], wantJSON32)
+	}
+
+	tplDocs, tplRawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1): %v", err)
+	}
+	if !strings.Contains(string(tplRawJSONs[0]), `[0.10000000149011612,`) {
+		t.Fatalf("TemplateV1 staging JSON missing widened float64 formatting: got=%s", tplRawJSONs[0])
+	}
+
+	// Insert tplDocs[0] into a real TemplateV1 collection and verify stored JSON
+	// materialization is byte-for-byte identical to the staging sidecar JSON.
+	colDir := filepath.Join(t.TempDir(), "tpl_vec_mat")
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: colDir})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	colOpts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, schema)
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "vecs", Options: colOpts}); err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("vecs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), tplDocs[0]); err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("Insert: %v", err)
+	}
+	rawStored, err := col.Get([]byte("k1"))
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("Get: %v", err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	gotStoredJSON, err := mat.StoredDocumentJSON(rawStored)
+	_ = mat.Close()
+	_ = mgr.Close()
+	_ = cleanup()
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON: %v", err)
+	}
+	if !bytes.Equal(tplRawJSONs[0], gotStoredJSON) {
+		t.Fatalf("TemplateV1 staged vs stored materialized JSON mismatch:\nstaged=%s\nstored=%s", tplRawJSONs[0], gotStoredJSON)
+	}
+
+	// 3. End-to-end SQL transaction before-commit vs after-commit read parity
+	// on TemplateV1 (and confirm JSON-format storage remains unchanged at 0.1).
+	ctx := context.Background()
+	db, err := stdsql.Open("treedb", filepath.Join(t.TempDir(), "sql_vec_tx"))
+	if err != nil {
+		t.Fatalf("stdsql.Open(sql_vec_tx): %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w5_vec_tpl (id BIGINT PRIMARY KEY, emb VECTOR NOT NULL) ENGINE = row WITH (document_format = 'template-v1')`); err != nil {
+		t.Fatalf("CREATE TABLE w5_vec_tpl: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(tpl): %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO w5_vec_tpl (id, emb) VALUES ($1, $2)`, int64(1), []float32{0.1, 1e-6, -1e20}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT w5_vec_tpl: %v", err)
+	}
+	var beforeCommit string
+	if err := tx.QueryRowContext(ctx, `SELECT emb FROM w5_vec_tpl WHERE id = 1`).Scan(&beforeCommit); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT before commit (tpl): %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(tpl): %v", err)
+	}
+	var afterCommit string
+	if err := db.QueryRowContext(ctx, `SELECT emb FROM w5_vec_tpl WHERE id = 1`).Scan(&afterCommit); err != nil {
+		t.Fatalf("SELECT after commit (tpl): %v", err)
+	}
+	if beforeCommit != afterCommit {
+		t.Fatalf("TemplateV1 vector read changed across commit:\nbefore=%q\n after=%q", beforeCommit, afterCommit)
+	}
+	if !strings.Contains(beforeCommit, "0.10000000149011612") {
+		t.Fatalf("expected widened float64 formatting in TemplateV1 vector read, got %q", beforeCommit)
 	}
 }
 

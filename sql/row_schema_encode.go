@@ -314,7 +314,7 @@ func appendRowSchemaJSONRaw(dst []byte, raw []byte, colName string) ([]byte, err
 	return dst, nil
 }
 
-func appendRowSchemaCellJSON(dst []byte, col collections.RowColumnDef, rv collections.RowValue) ([]byte, error) {
+func appendRowSchemaCellJSON(dst []byte, col collections.RowColumnDef, rv collections.RowValue, widenFloat32Vector bool) ([]byte, error) {
 	if rv.IsNull {
 		return append(dst, "null"...), nil
 	}
@@ -352,7 +352,11 @@ func appendRowSchemaCellJSON(dst []byte, col collections.RowColumnDef, rv collec
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst, err = appendRowSchemaJSONFloat32(dst, elem, col.Name)
+			if widenFloat32Vector {
+				dst, err = appendRowSchemaJSONFloat64(dst, float64(elem), col.Name)
+			} else {
+				dst, err = appendRowSchemaJSONFloat32(dst, elem, col.Name)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -441,7 +445,7 @@ func appendRowSchemaJSON(dst []byte, schema *collections.RowSchema, sortedOrder 
 		col := schema.Columns[ci]
 		dst = appendRowSchemaJSONString(dst, col.Name)
 		dst = append(dst, ':')
-		dst, err = appendRowSchemaCellJSON(dst, col, cells[ci])
+		dst, err = appendRowSchemaCellJSON(dst, col, cells[ci], false)
 		if err != nil {
 			return nil, err
 		}
@@ -449,7 +453,7 @@ func appendRowSchemaJSON(dst []byte, schema *collections.RowSchema, sortedOrder 
 	return append(dst, '}'), nil
 }
 
-func appendRowSchemaJSONWithPrefixes(dst []byte, schema *collections.RowSchema, sortedOrder []int, keyPrefixes [][]byte, cells []collections.RowValue) ([]byte, error) {
+func appendRowSchemaJSONWithPrefixes(dst []byte, schema *collections.RowSchema, sortedOrder []int, keyPrefixes [][]byte, cells []collections.RowValue, widenFloat32Vector bool) ([]byte, error) {
 	if len(cells) != len(schema.Columns) {
 		return nil, fmt.Errorf("treedb/sql: row_schema cell count %d != column count %d", len(cells), len(schema.Columns))
 	}
@@ -459,7 +463,7 @@ func appendRowSchemaJSONWithPrefixes(dst []byte, schema *collections.RowSchema, 
 	var err error
 	for i, ci := range sortedOrder {
 		dst = append(dst, keyPrefixes[i]...)
-		dst, err = appendRowSchemaCellJSON(dst, schema.Columns[ci], cells[ci])
+		dst, err = appendRowSchemaCellJSON(dst, schema.Columns[ci], cells[ci], widenFloat32Vector)
 		if err != nil {
 			return nil, err
 		}
@@ -548,7 +552,10 @@ func mulSaturatingBound(n, factor, extra int) int {
 
 // float32VectorJSONBounds returns (min, typicalEst, strictMax) encoded JSON
 // byte sizes for a RowColFloat32Vector cell, including brackets and commas.
-func float32VectorJSONBounds(v []float32) (minB, estB, maxB int) {
+// When widenFloat64 is true (TemplateV1 staging JSON sidecar), vector elements
+// are widened to float64 to match stored TemplateV1 JSON materialization, so
+// the strict upper bound uses rowSchemaJSONFloat64MaxBytes (32 + 1 comma).
+func float32VectorJSONBounds(v []float32, widenFloat64 bool) (minB, estB, maxB int) {
 	if v == nil {
 		return 4, 4, 4
 	}
@@ -558,9 +565,15 @@ func float32VectorJSONBounds(v []float32) (minB, estB, maxB int) {
 	}
 	// Each element renders as >=1 byte plus (n-1) commas + 2 brackets.
 	minB = addSaturatingBound(1, mulSaturatingBound(n, 2, 0))
-	estB = 2 + n*16
-	// Worst-case element width (24 bytes) + 1 comma per element + brackets.
-	maxB = mulSaturatingBound(n, rowSchemaJSONFloat32MaxBytes+1, 2)
+	estWidth := 16
+	maxWidth := rowSchemaJSONFloat32MaxBytes
+	if widenFloat64 {
+		estWidth = rowSchemaJSONFloat64EstBytes
+		maxWidth = rowSchemaJSONFloat64MaxBytes
+	}
+	estB = mulSaturatingBound(n, estWidth, 2)
+	// Worst-case element width + 1 comma per element + brackets.
+	maxB = mulSaturatingBound(n, maxWidth+1, 2)
 	return minB, estB, maxB
 }
 
@@ -590,6 +603,7 @@ func rowColJSONTemplateV1MaxBytes(raw []byte, rawStr string) (maxB int, mayObj b
 }
 
 type rowSchemaBatchSlabEstimate struct {
+	wantTemplateV1  bool
 	jsonTotal       int
 	jsonMaxTotal    int
 	maxJSONRowMax   int
@@ -673,6 +687,7 @@ func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]c
 			docMaxTotal = mulSaturatingBound(numRows, fixedDocPerRow, 0)
 		}
 		return rowSchemaBatchSlabEstimate{
+			wantTemplateV1:  wantTemplateV1,
 			jsonTotal:       jsonEst,
 			jsonMaxTotal:    jsonMaxTotal,
 			maxJSONRowMax:   fixedJSONMax,
@@ -788,14 +803,15 @@ func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]c
 					rowDocMax = addSaturatingBound(rowDocMax, dMax)
 				}
 			case collections.RowColFloat32Vector:
-				_, jEst, jMax := float32VectorJSONBounds(rv.Float32Vector)
+				_, jEst, jMax := float32VectorJSONBounds(rv.Float32Vector, wantTemplateV1)
 				jsonEst += jEst
 				jsonMaxTotal = addSaturatingBound(jsonMaxTotal, jMax)
 				rowJSONMax = addSaturatingBound(rowJSONMax, jMax)
 				if wantTemplateV1 {
 					dExact := 1
 					if rv.Float32Vector != nil {
-						dExact = 1 + rowSchemaUvarintLen(uint64(len(rv.Float32Vector))) + len(rv.Float32Vector)*9
+						n := len(rv.Float32Vector)
+						dExact = mulSaturatingBound(n, 9, 1+rowSchemaUvarintLen(uint64(n)))
 					}
 					docEst += dExact
 					docMaxTotal = addSaturatingBound(docMaxTotal, dExact)
@@ -814,6 +830,7 @@ func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]c
 		}
 	}
 	return rowSchemaBatchSlabEstimate{
+		wantTemplateV1:  wantTemplateV1,
 		jsonTotal:       jsonEst,
 		jsonMaxTotal:    jsonMaxTotal,
 		maxJSONRowMax:   maxJSONRowMax,
@@ -914,14 +931,15 @@ func computeSingleRowSlabBounds(cols []collections.RowColumnDef, cells []collect
 				b.docMax = addSaturatingBound(b.docMax, dMax)
 			}
 		case collections.RowColFloat32Vector:
-			jMin, jEst, jMax := float32VectorJSONBounds(rv.Float32Vector)
+			jMin, jEst, jMax := float32VectorJSONBounds(rv.Float32Vector, est.wantTemplateV1)
 			b.jsonMin = addSaturatingBound(b.jsonMin, jMin)
 			b.jsonBaseEst += jEst
 			b.jsonMax = addSaturatingBound(b.jsonMax, jMax)
 			if wantTemplateV1 {
 				dExact := 1
 				if rv.Float32Vector != nil {
-					dExact = 1 + rowSchemaUvarintLen(uint64(len(rv.Float32Vector))) + len(rv.Float32Vector)*9
+					n := len(rv.Float32Vector)
+					dExact = mulSaturatingBound(n, 9, 1+rowSchemaUvarintLen(uint64(n)))
 				}
 				b.docMin = addSaturatingBound(b.docMin, dExact)
 				b.docBaseEst += dExact
@@ -1153,12 +1171,12 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 			var err error
 			for ri, cells := range rows {
 				if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
-					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
 						return nil, nil, err
 					}
 				} else {
-					jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+					jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -1196,12 +1214,12 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 		var err error
 		for ri, cells := range rows {
 			if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
-				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
 					return nil, nil, err
 				}
 			} else {
-				jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+				jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1263,7 +1281,7 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 					jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, 0))
 				}
 				if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
-					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -1271,7 +1289,7 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 					continue
 				}
 			}
-			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1316,7 +1334,7 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 				jsonSlab = make([]byte, 0, nextChunkCapForRows(schema.Columns, rows, ri, est, false, &jsonRawPreallocBudget, 0))
 			}
 			if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
-				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells)
+				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1325,7 +1343,7 @@ func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collectio
 			}
 		}
 		if !directJSON {
-			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells)
+			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, true)
 			if err != nil {
 				return nil, nil, err
 			}

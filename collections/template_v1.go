@@ -3326,6 +3326,9 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 	case json.Number:
 		return appendTemplateV1JSONNumber(dst, v)
 	case []any:
+		if uint64(len(v)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 array length exceeds maximum %d", templateV1MaxArrayElements)
+		}
 		dst = append(dst, templateV1KindArray)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
 		var err error
@@ -3337,6 +3340,9 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 		}
 		return dst, nil
 	case []string:
+		if uint64(len(v)) > templateV1MaxArrayElements {
+			return nil, fmt.Errorf("collections: template-v1 array length exceeds maximum %d", templateV1MaxArrayElements)
+		}
 		dst = append(dst, templateV1KindArray)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
 		var err error

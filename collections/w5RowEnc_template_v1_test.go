@@ -6,6 +6,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -485,5 +486,61 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 	}
 	if !bytes.Equal(nullStrDoc, nullPlainDoc) {
 		t.Fatalf("IsNull string-backed RowColJSON did not encode as null")
+	}
+}
+
+func buildZeroJSONArrayBytes(n int) []byte {
+	if n <= 0 {
+		return []byte("[]")
+	}
+	buf := make([]byte, 0, 2*n+1)
+	buf = append(buf, '[', '0')
+	for i := 1; i < n; i++ {
+		buf = append(buf, ',', '0')
+	}
+	return append(buf, ']')
+}
+
+func TestEncodeRowSchemaValuesSelfContainedInto_JSONArrayMaxElements(t *testing.T) {
+	var enc TemplateV1Encoder
+	jSchema := &RowSchema{Columns: []RowColumnDef{{Name: "j", Type: RowColJSON}}}
+
+	maxLen := int(templateV1MaxArrayElements)
+	// Exact limit (templateV1MaxArrayElements) must be accepted.
+	maxArrJSON := buildZeroJSONArrayBytes(maxLen)
+	maxDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, jSchema, []RowValue{RowJSON(maxArrJSON)})
+	if err != nil {
+		t.Fatalf("expected JSON array of len=%d to succeed: %v", maxLen, err)
+	}
+	if !bytes.HasPrefix(maxDoc, []byte(templateV1InputMagic)) {
+		t.Fatalf("max-length JSON array doc missing TD1I magic")
+	}
+
+	// One element over limit (top-level JSON array) must be rejected fail-closed.
+	overArrJSON := buildZeroJSONArrayBytes(maxLen + 1)
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, jSchema, []RowValue{RowJSON(overArrJSON)}); err == nil {
+		t.Fatalf("expected error for top-level JSON array of len=%d (> max %d)", maxLen+1, maxLen)
+	} else if !strings.Contains(err.Error(), "array length exceeds maximum") {
+		t.Fatalf("unexpected error for oversized top-level JSON array: %v", err)
+	}
+
+	// One element over limit nested inside a JSON object must also be rejected.
+	nestedOverJSON := make([]byte, 0, len(overArrJSON)+12)
+	nestedOverJSON = append(nestedOverJSON, `{"nested":`...)
+	nestedOverJSON = append(nestedOverJSON, overArrJSON...)
+	nestedOverJSON = append(nestedOverJSON, '}')
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, jSchema, []RowValue{RowJSON(nestedOverJSON)}); err == nil {
+		t.Fatalf("expected error for nested JSON array of len=%d (> max %d)", maxLen+1, maxLen)
+	} else if !strings.Contains(err.Error(), "array length exceeds maximum") {
+		t.Fatalf("unexpected error for oversized nested JSON array: %v", err)
+	}
+
+	// Verify appendValue also enforces the limit directly for []string.
+	var state templateV1BuildState
+	overStrs := make([]string, maxLen+1)
+	if _, err := state.appendValue(nil, overStrs); err == nil {
+		t.Fatalf("expected error for []string of len=%d (> max %d)", len(overStrs), maxLen)
+	} else if !strings.Contains(err.Error(), "array length exceeds maximum") {
+		t.Fatalf("unexpected error for oversized []string: %v", err)
 	}
 }

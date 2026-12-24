@@ -828,8 +828,9 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 	t.Run("value_row_slab_bounds_and_isolation", func(t *testing.T) {
 		slab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
 		var unused int64
+		slack := int64(64 << 20)
 		// 1st row: standalone exact slice.
-		r0 := slab.allocRow(1024, 64<<20, 0, &unused)
+		r0 := slab.allocRow(1024, &slack, &unused)
 		if len(r0) != 3 || cap(r0) != 3 {
 			t.Fatalf("row 0 len/cap = %d/%d, want 3/3", len(r0), cap(r0))
 		}
@@ -841,7 +842,7 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		rows[0] = r0
 		rows[0][0] = query.Int64Value(0)
 		for i := 1; i < 1024; i++ {
-			r := slab.allocRow(1024-i, 64<<20, 0, &unused)
+			r := slab.allocRow(1024-i, &slack, &unused)
 			if len(r) != 3 || cap(r) != 3 {
 				t.Fatalf("row %d len/cap = %d/%d, want 3/3", i, len(r), cap(r))
 			}
@@ -868,7 +869,8 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 	t.Run("id_byte_slab_bounds_and_isolation", func(t *testing.T) {
 		slab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
 		var unused int64
-		id0 := slab.copyOwned([]byte("id-0000"), 1024, 64<<20, 0, &unused)
+		slack := int64(64 << 20)
+		id0 := slab.copyOwned([]byte("id-0000"), 1024, &slack, &unused)
 		if string(id0) != "id-0000" || slab.buf != nil || unused != 0 {
 			t.Fatalf("first ID should use standalone copy, got %q buf=%v unused=%d", id0, slab.buf != nil, unused)
 		}
@@ -876,7 +878,7 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		ids[0] = id0
 		for i := 1; i < 1024; i++ {
 			src := []byte(fmt.Sprintf("id-%04d", i))
-			copied := slab.copyOwned(src, 1024-i, 64<<20, 0, &unused)
+			copied := slab.copyOwned(src, 1024-i, &slack, &unused)
 			if len(copied) != len(src) || cap(copied) != len(src) {
 				t.Fatalf("id %d len/cap = %d/%d, want %d/%d", i, len(copied), cap(copied), len(src), len(src))
 			}
@@ -901,7 +903,7 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		rows := make([][]query.Value, n)
 		weaks := make([]weak.Pointer[byte], n)
 		for i := 0; i < n; i++ {
-			r := slab.allocRow(n-i, 64<<20, 0, nil)
+			r := slab.allocRow(n-i, nil, nil)
 			buf := make([]byte, 8192)
 			buf[0] = byte(i + 1)
 			r[0] = query.Int64Value(int64(i))
@@ -943,12 +945,13 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		projSlab := txValueRowSlab{width: 2, nextChunkRows: txSelectMinValueChunkRows}
 		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
 		var unused int64
+		slack := int64(64 << 20)
 		var rows [32]query.Row
 		for i := 0; i < len(rows); i++ {
-			vals := projSlab.allocRow(len(rows)-i, 64<<20, 0, &unused)
+			vals := projSlab.allocRow(len(rows)-i, &slack, &unused)
 			vals[0] = query.Int64Value(int64(i))
 			vals[1] = query.StringValue(fmt.Sprintf("v-%02d", i))
-			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, 64<<20, 0, &unused)
+			id := idSlab.copyOwned([]byte(fmt.Sprintf("k-%02d", i)), len(rows)-i, &slack, &unused)
 			rows[i] = query.Row{ID: id, Values: vals}
 		}
 		// Keep 2 sparse rows from different allocations (standalone row 0 + chunk row 31).
@@ -985,14 +988,18 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 		projSlab := txValueRowSlab{width: 3, nextChunkRows: txSelectMinValueChunkRows}
 		orderSlab := txValueRowSlab{width: 1, nextChunkRows: txSelectMinValueChunkRows}
 		idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
+		const maxMem = int64(64 << 20)
 		var memUsed, unused int64
 		var standaloneBytes int64
 
 		for i := 0; i < 64; i++ {
 			id := []byte(fmt.Sprintf("key-%04d", i))
-			vals := projSlab.allocRow(0, 64<<20, memUsed, &unused)
-			ord := orderSlab.allocRow(0, 64<<20, memUsed, &unused)
-			ownID := idSlab.copyOwned(id, 0, 64<<20, memUsed, &unused)
+			rowSlotBytes := int64(3+1)*valSize + int64(len(id))
+			alreadyReserved := projSlab.reservedForNextRow() + orderSlab.reservedForNextRow() + idSlab.reservedForNextID(len(id))
+			slack := maxMem - (memUsed + unused + rowSlotBytes - alreadyReserved)
+			vals := projSlab.allocRow(0, &slack, &unused)
+			ord := orderSlab.allocRow(0, &slack, &unused)
+			ownID := idSlab.copyOwned(id, 0, &slack, &unused)
 			if i == 0 {
 				standaloneBytes += int64(len(vals)+len(ord))*valSize + int64(len(ownID))
 			}
@@ -1002,6 +1009,9 @@ func TestW5Txn_SelectSlabUnits(t *testing.T) {
 			wantTotal := standaloneBytes + (projSlab.allocatedVals+orderSlab.allocatedVals)*valSize + idSlab.allocatedBytes
 			if gotTotal := memUsed + unused; gotTotal != wantTotal {
 				t.Fatalf("row %d: memUsed(%d)+unused(%d)=%d, want exact backing total %d", i, memUsed, unused, gotTotal, wantTotal)
+			}
+			if slack < 0 {
+				t.Fatalf("row %d: slack went negative (%d)", i, slack)
 			}
 		}
 	})
@@ -1026,7 +1036,7 @@ func TestW5Txn_ExecuteSelectInTx_ThreeSlabsTightBudgetAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	// General scan (remainingHint=0) with ORDER BY grows projSlab (width=3),
+	// General scan (remainingHint=0) with ORDER BY would grow projSlab (width=3),
 	// orderSlab (width=1), and idSlab on the 2nd matched row while the 2nd
 	// row's 5000-byte payload nearly exhausts MaxMemoryBytes=6000.
 	stmt, err := ParseUncached(`SELECT id, sort_key, payload FROM tight_slab_t WHERE id > 0 ORDER BY sort_key`)
@@ -1041,18 +1051,12 @@ func TestW5Txn_ExecuteSelectInTx_ThreeSlabsTightBudgetAccounting(t *testing.T) {
 	}
 	defer func() { _ = tx.Abort() }()
 
-	// Logical 2-row memUsed is ~5785 bytes, but the 3 chunks allocated on row 2
-	// reserve ~2893 bytes of unused backing capacity (~8678 bytes total > 6000).
-	// Charging unused slab capacity must reject MaxMemoryBytes=6000.
-	_, _, err = executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 6000})
-	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
-		t.Fatalf("MaxMemoryBytes=6000 err = %v, want ErrMemoryLimitExceeded (unused 3-slab capacity must be charged)", err)
-	}
-
-	// With enough budget for both logical rows + unused chunk capacity, it succeeds.
-	_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 12000})
+	// Logical 2-row footprint is ~5785 bytes. At MaxMemoryBytes=6000, slabs
+	// size from post-row headroom (~215 bytes), falling back to exact
+	// standalone allocations instead of spuriously failing the query.
+	_, res, err := executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 6000})
 	if err != nil {
-		t.Fatalf("MaxMemoryBytes=12000 err = %v, want nil", err)
+		t.Fatalf("MaxMemoryBytes=6000 err = %v, want nil (slabs must fall back to exact allocation when slack does not fit)", err)
 	}
 	if len(res.Rows) != 2 || res.Rows[0].Values[0].I64 != 2 || res.Rows[1].Values[0].I64 != 1 {
 		t.Fatalf("unexpected rows: len=%d", len(res.Rows))
@@ -1060,6 +1064,79 @@ func TestW5Txn_ExecuteSelectInTx_ThreeSlabsTightBudgetAccounting(t *testing.T) {
 	if got := res.Rows[0].Values[2].AsString(); got != bigPayload {
 		t.Fatalf("row 2 payload len = %d, want %d", len(got), len(bigPayload))
 	}
+
+	// Below the 2-row footprint (~5785 bytes), the query must still be rejected.
+	_, _, err = executeSelectInTx(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: 5700})
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("MaxMemoryBytes=5700 err = %v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// Session-evaluated RC locking LIMIT scan with refill: releasing the
+	// initial copied-record batch charge before refill lets the refill succeed
+	// within a budget that fits (staged rows + live refill batch) but would
+	// exceed MaxMemoryBytes if the unreachable initial batch stayed charged.
+	t.Run("session_eval_releases_batch_mem_before_refill", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE sess_refill_t (id INT PRIMARY KEY, payload TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE sess_refill_t: %v", err)
+		}
+		p5k := strings.Repeat("y", 5000)
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO sess_refill_t (id, payload) VALUES (1, '%s'), (2, '%s')`, p5k, p5k)); err != nil {
+			t.Fatalf("INSERT sess_refill_t: %v", err)
+		}
+		refCol, err := conn.mgr.OpenCollection("sess_refill_t")
+		if err != nil {
+			t.Fatalf("OpenCollection sess_refill_t: %v", err)
+		}
+
+		// Begin tx1 and force snapshot initialization so tx1 still sees row 1
+		// during its initial scan even after tx2 deletes row 1.
+		tx1, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx1: %v", err)
+		}
+		defer func() { _ = tx1.Abort() }()
+		if _, _, err := tx1.GetInto("sess_refill_t", encodeInt64PKID(1), nil); err != nil {
+			t.Fatalf("tx1 warm snapshot GetInto: %v", err)
+		}
+
+		// Delete row 1 via a committed transaction so MVCC records the new
+		// version and tx1's RC FOR UPDATE LIMIT 1 refreshes, drops row 1, and
+		// refills row 2 via the sessionEval refill path.
+		tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx tx2: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `DELETE FROM sess_refill_t WHERE id = 1`); err != nil {
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 DELETE row 1: %v", err)
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+
+		refStmt, err := ParseUncached(`SELECT id, to_regnamespace('public'), payload FROM sess_refill_t WHERE id > 0 LIMIT 1 FOR UPDATE`)
+		if err != nil {
+			t.Fatalf("Parse session refill: %v", err)
+		}
+		refSel := refStmt.(*SelectStmt)
+		if !selectNeedsSession(refSel) {
+			t.Fatalf("expected selectNeedsSession=true for to_regnamespace() query")
+		}
+
+		// Initial batch copies rows 1+2 (~10.3 KiB), stages row 1 (~5.4 KiB) -> peak ~15.7 KiB.
+		// After releasing initial batch, refill copies row 2 (~5.2 KiB) and stages row 2 (~5.4 KiB) -> peak ~16.0 KiB.
+		// Without releasing the initial batch, refill peak would be ~26.3 KiB (> 18 KiB).
+		_, refRes, err := executeSelectInTx(ctx, refCol, conn.mgr, tx1, nil, refSel, nil, query.QueryOptions{MaxMemoryBytes: 18 << 10})
+		if err != nil {
+			t.Fatalf("sessionEval refill under MaxMemoryBytes=18KiB failed: %v", err)
+		}
+		if len(refRes.Rows) != 1 || refRes.Rows[0].Values[0].I64 != 2 {
+			t.Fatalf("sessionEval refill rows = %+v, want [id=2]", refRes.Rows)
+		}
+		if got := refRes.Rows[0].Values[2].AsString(); got != p5k {
+			t.Fatalf("sessionEval refill payload len = %d, want %d", len(got), len(p5k))
+		}
+	})
 }
 
 func TestW5Txn_ExecuteSelectInTx_DiscardedSlabPayloadsReleased(t *testing.T) {

@@ -4795,7 +4795,14 @@ type txValueRowSlab struct {
 	pos           int
 }
 
-func (s *txValueRowSlab) allocRow(remainingHint int, maxMem, memUsed int64, slabUnusedBytes *int64) []query.Value {
+func (s *txValueRowSlab) reservedForNextRow() int64 {
+	if s.width <= 0 || s.pos+s.width > len(s.buf) {
+		return 0
+	}
+	return int64(s.width) * int64(unsafe.Sizeof(query.Value{}))
+}
+
+func (s *txValueRowSlab) allocRow(remainingHint int, slackBudget *int64, slabUnusedBytes *int64) []query.Value {
 	if s.width <= 0 {
 		return []query.Value{}
 	}
@@ -4827,16 +4834,10 @@ func (s *txValueRowSlab) allocRow(remainingHint int, maxMem, memUsed int64, slab
 		if maxByBytes := txSelectMaxValueChunkBytes / rowValBytes; maxByBytes < int64(chunkRows) {
 			chunkRows = int(maxByBytes)
 		}
-		if maxMem > 0 {
-			used := memUsed
-			if slabUnusedBytes != nil {
-				used += *slabUnusedBytes
-			}
-			avail := maxMem - used
-			if avail <= 0 {
-				chunkRows = 1
-			} else if maxByMem := (avail / 4) / rowValBytes; maxByMem < int64(chunkRows) {
-				chunkRows = int(maxByMem)
+		if slackBudget != nil && *slackBudget >= 0 {
+			maxExtra := (*slackBudget / 4) / rowValBytes
+			if 1+maxExtra < int64(chunkRows) {
+				chunkRows = int(1 + maxExtra)
 			}
 		}
 	}
@@ -4846,8 +4847,12 @@ func (s *txValueRowSlab) allocRow(remainingHint int, maxMem, memUsed int64, slab
 	}
 	s.buf = make([]query.Value, chunkRows*s.width)
 	s.allocatedVals += int64(len(s.buf))
+	extraBytes := int64(chunkRows-1) * rowValBytes
 	if slabUnusedBytes != nil {
-		*slabUnusedBytes += int64(chunkRows-1) * rowValBytes
+		*slabUnusedBytes += extraBytes
+	}
+	if slackBudget != nil && *slackBudget >= 0 {
+		*slackBudget -= extraBytes
 	}
 	s.pos = s.width
 	s.allocatedRows++
@@ -4870,7 +4875,14 @@ type txIDByteSlab struct {
 	buf            []byte
 }
 
-func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed int64, slabUnusedBytes *int64) []byte {
+func (s *txIDByteSlab) reservedForNextID(idLen int) int64 {
+	if idLen <= 0 || len(s.buf)+idLen > cap(s.buf) {
+		return 0
+	}
+	return int64(idLen)
+}
+
+func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, slackBudget *int64, slabUnusedBytes *int64) []byte {
 	if len(id) == 0 {
 		return nil
 	}
@@ -4896,14 +4908,10 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 			chunkCap = hintCap
 		}
 	}
-	if maxMem > 0 {
-		used := memUsed
-		if slabUnusedBytes != nil {
-			used += *slabUnusedBytes
-		}
-		avail := (maxMem - used) / 4
-		if avail < int64(chunkCap) {
-			chunkCap = int(avail)
+	if slackBudget != nil && *slackBudget >= 0 {
+		maxExtra := *slackBudget / 4
+		if maxCap := int64(len(id)) + maxExtra; maxCap < int64(chunkCap) {
+			chunkCap = int(maxCap)
 		}
 	}
 	if chunkCap < len(id)*2 {
@@ -4912,8 +4920,12 @@ func (s *txIDByteSlab) copyOwned(id []byte, remainingHint int, maxMem, memUsed i
 	}
 	s.buf = make([]byte, 0, chunkCap)
 	s.allocatedBytes += int64(chunkCap)
+	extraBytes := int64(chunkCap - len(id))
 	if slabUnusedBytes != nil {
-		*slabUnusedBytes += int64(chunkCap - len(id))
+		*slabUnusedBytes += extraBytes
+	}
+	if slackBudget != nil && *slackBudget >= 0 {
+		*slackBudget -= extraBytes
 	}
 	if s.nextChunkCap < txSelectMinIDChunkBytes {
 		s.nextChunkCap = txSelectMinIDChunkBytes
@@ -5235,9 +5247,15 @@ func executeSelectInTx(
 
 	scalars := make([]collections.ProjectedScalar, len(paths))
 	tuple := make([]query.Value, len(paths))
+	projScratch := make([]query.Value, len(compiledProj))
+	var orderScratch []query.Value
+	if len(compiledOrder) > 0 {
+		orderScratch = make([]query.Value, len(compiledOrder))
+	}
 
 	var memUsed int64
 	var slabUnusedBytes int64
+	var sessionBatchMem int64
 	projSlab := txValueRowSlab{width: len(compiledProj), nextChunkRows: txSelectMinValueChunkRows}
 	orderSlab := txValueRowSlab{width: len(compiledOrder), nextChunkRows: txSelectMinValueChunkRows}
 	idSlab := txIDByteSlab{nextChunkCap: txSelectMinIDChunkBytes}
@@ -5295,27 +5313,54 @@ func executeSelectInTx(
 				return query.Row{}, nil, false, nil
 			}
 		}
-		vals := projSlab.allocRow(remainingHint, maxMem, memUsed, &slabUnusedBytes)
+		// Evaluate the current row's payloads and exact memory charge BEFORE
+		// growing any slab so new multi-row chunks are sized strictly from
+		// post-row headroom (falling back to exact standalone allocations when
+		// slack would exceed MaxMemoryBytes).
+		rowBytes := int64(len(id)) + 64
 		for i, ce := range compiledProj {
 			v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
 			if err != nil {
+				clear(projScratch[:i])
 				return query.Row{}, nil, false, err
 			}
-			vals[i] = cloneTxSelectValueOwned(v)
+			owned := cloneTxSelectValueOwned(v)
+			projScratch[i] = owned
+			rowBytes += query.ValueApproxBytes(owned)
 		}
+		for i, ce := range compiledOrder {
+			v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				clear(projScratch)
+				clear(orderScratch[:i])
+				return query.Row{}, nil, false, err
+			}
+			owned := cloneTxSelectValueOwned(v)
+			orderScratch[i] = owned
+			rowBytes += query.ValueApproxBytes(owned)
+		}
+		alreadyReserved := projSlab.reservedForNextRow() + orderSlab.reservedForNextRow() + idSlab.reservedForNextID(len(id))
+		postRowUsed := memUsed + slabUnusedBytes + sessionBatchMem + rowBytes - alreadyReserved
+		var slackBudget int64 = -1
+		if maxMem > 0 {
+			if postRowUsed > maxMem {
+				clear(projScratch)
+				clear(orderScratch)
+				return query.Row{}, nil, false, query.ErrMemoryLimitExceeded
+			}
+			slackBudget = maxMem - postRowUsed
+		}
+		vals := projSlab.allocRow(remainingHint, &slackBudget, &slabUnusedBytes)
+		copy(vals, projScratch)
+		clear(projScratch)
 		var orderVals []query.Value
 		if len(compiledOrder) > 0 {
-			orderVals = orderSlab.allocRow(remainingHint, maxMem, memUsed, &slabUnusedBytes)
-			for i, ce := range compiledOrder {
-				v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
-				if err != nil {
-					return query.Row{}, nil, false, err
-				}
-				orderVals[i] = cloneTxSelectValueOwned(v)
-			}
+			orderVals = orderSlab.allocRow(remainingHint, &slackBudget, &slabUnusedBytes)
+			copy(orderVals, orderScratch)
+			clear(orderScratch)
 		}
 		return query.Row{
-			ID:     idSlab.copyOwned(id, remainingHint, maxMem, memUsed, &slabUnusedBytes),
+			ID:     idSlab.copyOwned(id, remainingHint, &slackBudget, &slabUnusedBytes),
 			Values: vals,
 		}, orderVals, true, nil
 	}
@@ -5346,7 +5391,7 @@ func executeSelectInTx(
 		}
 	}
 	dropRawDocArenaIfOverBudget := func() {
-		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+slabUnusedBytes+rawDocArenaCap > maxMem {
+		if rawDocArenaCap > 0 && maxMem > 0 && memUsed+slabUnusedBytes+sessionBatchMem+rawDocArenaCap > maxMem {
 			dropRawDocArena()
 		}
 	}
@@ -5370,7 +5415,7 @@ func executeSelectInTx(
 				nextCap = lockedReadArenaMaxBytes
 			}
 			if maxMem > 0 {
-				avail := maxMem - (memUsed + slabUnusedBytes)
+				avail := maxMem - (memUsed + slabUnusedBytes + sessionBatchMem)
 				if avail < int64(needLen) {
 					captureRawForLockCache = false
 					return 0, 0, false
@@ -5626,28 +5671,34 @@ func executeSelectInTx(
 		} else {
 			// Catalog reads may reenter tx. Copy borrowed records under Scan,
 			// then evaluate predicates with the mutex released. Charge the
-			// buffered input and the matched output to the same memory limit.
+			// temporary copied-record batch while live and release it once the
+			// batch is no longer referenced (before locking/refills).
 			var records []collections.DocumentRecord
+			var batchRecMem int64
 			truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
-				if maxMem > 0 && memUsed+slabUnusedBytes > maxMem {
+				batchRecMem += int64(len(rec.ID)+len(rec.Document)) + 128
+				if maxMem > 0 && memUsed+slabUnusedBytes+batchRecMem > maxMem {
 					return false, query.ErrMemoryLimitExceeded
 				}
 				records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 				return true, nil
 			})
+			sessionBatchMem = batchRecMem
 			if err == nil {
-				for _, rec := range records {
+				for i, rec := range records {
 					var more bool
 					more, err = visit(rec)
+					records[i] = collections.DocumentRecord{}
 					if err != nil || !more {
 						break
 					}
 				}
 			}
+			records = nil
+			sessionBatchMem = 0
 		}
 		if err != nil {
 			return nil, nil, err
@@ -5993,6 +6044,7 @@ func executeSelectInTx(
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, refillVisit)
 					} else {
 						var records []collections.DocumentRecord
+						var batchRecMem int64
 						refillTrunc, refillErr = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 							if err := ctx.Err(); err != nil {
 								return false, err
@@ -6000,22 +6052,26 @@ func executeSelectInTx(
 							if bytes.Compare(rec.ID, lastID) <= 0 {
 								return true, nil
 							}
-							memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
-							if maxMem > 0 && memUsed+slabUnusedBytes > maxMem {
+							batchRecMem += int64(len(rec.ID)+len(rec.Document)) + 128
+							if maxMem > 0 && memUsed+slabUnusedBytes+batchRecMem > maxMem {
 								return false, query.ErrMemoryLimitExceeded
 							}
 							records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 							return true, nil
 						})
+						sessionBatchMem = batchRecMem
 						if refillErr == nil {
-							for _, rec := range records {
+							for i, rec := range records {
 								more, vErr := refillVisit(rec)
+								records[i] = collections.DocumentRecord{}
 								if vErr != nil || !more {
 									refillErr = vErr
 									break
 								}
 							}
 						}
+						records = nil
+						sessionBatchMem = 0
 					}
 					if refillErr != nil {
 						return nil, nil, refillErr

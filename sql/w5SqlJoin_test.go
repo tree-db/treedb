@@ -321,7 +321,8 @@ func TestW5SqlJoin_SelectivePointLookupAndResidualJoin(t *testing.T) {
 		t.Fatalf("expected 0 rows for missing IDs, got %d", len(emptyTbl.rows))
 	}
 
-	// 2. Point lookup with 500 missing IDs + 1 existing ID returns exactly 1 row.
+	// 2. Point lookup with 500 missing IDs + 1 existing ID returns exactly 1 row
+	//    and retains only a key-sized copy (not a 4 KiB chunk).
 	mixedIDs := append(append([][]byte(nil), missingIDs...), encodeInt64PKID(42))
 	oneTbl, err := loadCollectionRowsByIDsWithOptions(ctx, col, nil, nil, "sel_acct", "sel_acct", mixedIDs, newMemBudget(query.QueryOptions{}), false)
 	if err != nil {
@@ -329,6 +330,9 @@ func TestW5SqlJoin_SelectivePointLookupAndResidualJoin(t *testing.T) {
 	}
 	if len(oneTbl.rows) != 1 || oneTbl.rows[0][oneTbl.colIndex["id"]].I64 != 42 {
 		t.Fatalf("expected 1 row (id=42), got %d", len(oneTbl.rows))
+	}
+	if idBytes := oneTbl.rows[0][oneTbl.colIndex["_id"]].Bytes; cap(idBytes) > 64 {
+		t.Fatalf("single matched _id retained oversized backing array: len=%d cap=%d", len(idBytes), cap(idBytes))
 	}
 
 	// 3. Selective residual-predicate UPDATE FROM (VALUES ...) over 100 existing PKs:

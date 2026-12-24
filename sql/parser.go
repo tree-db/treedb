@@ -196,18 +196,23 @@ type parser struct {
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
 	qualStar   *IdentExpr
-	// Fixed-size independent chunk slabs for leaf AST nodes (4 -> 16 -> 64 -> 256 -> 512).
-	// Chunks are never grown with append so returned node pointers remain
-	// permanently valid and ParseCache ASTs never retain dead backing arrays.
+	// Standalone allocation for the first few leaf AST nodes of each type so
+	// short statements (e.g. SELECT 1) retain exact single-node storage, then
+	// fixed-size independent chunk slabs (16 -> 64 -> 256 -> 512) that are never
+	// grown with append so returned pointers stay permanently valid and
+	// ParseCache ASTs never retain dead backing arrays.
+	litCount   uint8
+	unaryCount uint8
+	paramCount uint8
 	litChunk   []LiteralExpr
 	unaryChunk []UnaryExpr
 	paramChunk []ParamExpr
 }
 
+const parserStandaloneNodeLimit = 4
+
 func nextParserSlabChunkSize(curCap int) int {
 	switch {
-	case curCap < 4:
-		return 4
 	case curCap < 16:
 		return 16
 	case curCap < 64:
@@ -220,6 +225,10 @@ func nextParserSlabChunkSize(curCap int) int {
 }
 
 func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
+	if p.litCount < parserStandaloneNodeLimit {
+		p.litCount++
+		return &LiteralExpr{Val: v}
+	}
 	if len(p.litChunk) == cap(p.litChunk) {
 		p.litChunk = make([]LiteralExpr, 0, nextParserSlabChunkSize(cap(p.litChunk)))
 	}
@@ -231,6 +240,10 @@ func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
 }
 
 func (p *parser) allocUnary(op query.UnaryOp, child Expr) *UnaryExpr {
+	if p.unaryCount < parserStandaloneNodeLimit {
+		p.unaryCount++
+		return &UnaryExpr{Op: op, Child: child}
+	}
 	if len(p.unaryChunk) == cap(p.unaryChunk) {
 		p.unaryChunk = make([]UnaryExpr, 0, nextParserSlabChunkSize(cap(p.unaryChunk)))
 	}
@@ -243,6 +256,10 @@ func (p *parser) allocUnary(op query.UnaryOp, child Expr) *UnaryExpr {
 }
 
 func (p *parser) allocParam(index int) *ParamExpr {
+	if p.paramCount < parserStandaloneNodeLimit {
+		p.paramCount++
+		return &ParamExpr{Index: index}
+	}
 	if len(p.paramChunk) == cap(p.paramChunk) {
 		p.paramChunk = make([]ParamExpr, 0, nextParserSlabChunkSize(cap(p.paramChunk)))
 	}

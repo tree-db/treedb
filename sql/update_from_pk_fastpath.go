@@ -811,23 +811,29 @@ func loadCollectionRowsByIDsWithOptions(
 	var rawBuf []byte
 	var docSlab []byte
 
-	// Allocate owned _id storage on demand in bounded chunks only after a lookup
-	// returns a visible row (so missing/invisible candidates allocate 0 bytes and
-	// a single matched row never pins a multi-MiB backing array).
+	// Allocate owned _id storage on demand only after a lookup returns a visible
+	// row: the first match (and any oversized key > 16 KiB) uses an exact-sized
+	// standalone copy so single-row lookups never retain a 4 KiB chunk, and
+	// subsequent matches pack into bounded chunks (4 KiB -> 16 KiB -> 64 KiB).
 	const (
 		minIDChunkBytes = 4 << 10  // 4 KiB
 		maxIDChunkBytes = 64 << 10 // 64 KiB
 		maxChunkedIDLen = 16 << 10 // 16 KiB (larger IDs use standalone copies)
 	)
-	var idChunk []byte
-	nextIDChunkCap := minIDChunkBytes
+	var (
+		idChunk        []byte
+		copiedIDs      int
+		nextIDChunkCap = minIDChunkBytes
+	)
 	copyIDOwned := func(id []byte) query.Value {
 		if len(id) == 0 {
 			return query.StringValue("")
 		}
-		if len(id) > maxChunkedIDLen {
+		if copiedIDs == 0 || len(id) > maxChunkedIDLen {
+			copiedIDs++
 			return query.StringBytesValue(append([]byte(nil), id...))
 		}
+		copiedIDs++
 		if len(idChunk)+len(id) > cap(idChunk) {
 			chunkCap := nextIDChunkCap
 			if chunkCap < len(id) {

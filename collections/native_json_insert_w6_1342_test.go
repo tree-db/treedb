@@ -32,11 +32,13 @@ func (a *w6c5CountingFailAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExt
 
 type w6c5CountingFailValueAllocator struct {
 	backenddb.NativeSemanticAllocator
-	resizeAlloc  nativeResizableExternalAllocator
-	admitCalls   atomic.Int64
-	externCalls  atomic.Int64
-	failAdmitAt  int64
-	failExternAt int64
+	resizeAlloc    nativeResizableExternalAllocator
+	admitCalls     atomic.Int64
+	externCalls    atomic.Int64
+	failAdmitAt    int64
+	failExternAt   int64
+	failExternErr  error
+	maxExternBytes uint64
 }
 
 func (a *w6c5CountingFailValueAllocator) AdmitNativeBytes(n uint64) (*memtable.COWExternalLease, error) {
@@ -50,6 +52,12 @@ func (a *w6c5CountingFailValueAllocator) AdmitNativeBytes(n uint64) (*memtable.C
 func (a *w6c5CountingFailValueAllocator) AcquireExternal(n uint64) (*memtable.COWExternalLease, error) {
 	call := a.externCalls.Add(1)
 	if a.failExternAt > 0 && call == a.failExternAt {
+		if a.failExternErr != nil {
+			return nil, a.failExternErr
+		}
+		return nil, memtable.ErrCOWCapacity
+	}
+	if a.maxExternBytes > 0 && n > a.maxExternBytes {
 		return nil, memtable.ErrCOWCapacity
 	}
 	return a.resizeAlloc.AcquireExternal(n)
@@ -549,26 +557,72 @@ func TestW6C5PrepareNativeMultiPrimarySingleBatchedAdmit(t *testing.T) {
 			}
 			w6c5AssertBudgetEqual(t, "batched clean", before, budget.Stats())
 
-			// Inject ErrCOWCapacity on the single AcquireExternal call.
-			failExt := &w6c5CountingFailValueAllocator{
+			// Tight budget: when upfront AcquireExternal fails with ErrCOWCapacity,
+			// preparation must fall back cleanly to the unbatched per-allocation
+			// path and succeed with zero COW leak.
+			tight := &w6c5CountingFailValueAllocator{
+				NativeSemanticAllocator: base.allocator,
+				resizeAlloc:             resizeAlloc,
+				maxExternBytes:          4096, // below upfront batch reserve, above individual allocs
+			}
+			before = budget.Stats()
+			fallbackNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, tight), changes, nil, false)
+			if err != nil {
+				t.Fatalf("tight-budget unbatched fallback failed: %v", err)
+			}
+			if tight.externCalls.Load() != 1 {
+				t.Fatalf("expected 1 upfront AcquireExternal attempt, got %d", tight.externCalls.Load())
+			}
+			if tight.admitCalls.Load() == 0 {
+				t.Fatal("expected unbatched fallback to use AdmitNativeBytes")
+			}
+			if fallbackNext.collections.Len() != count || fallbackNext.pending != fallbackNext.collections {
+				t.Fatalf("unexpected fallback state: collections=%d shared=%t", fallbackNext.collections.Len(), fallbackNext.pending == fallbackNext.collections)
+			}
+			for i := 0; i < count; i++ {
+				gotCol, ok := fallbackNext.names.Get(metas[i].Name)
+				if !ok {
+					t.Fatalf("fallback missing collection %s", metas[i].Name)
+				}
+				dom, ok := gotCol.domains.Get("primary")
+				if !ok || dom == nil {
+					t.Fatalf("fallback missing primary domain on %s", metas[i].Name)
+				}
+				row, ok := dom.pending.Get([]byte("k0"))
+				if !ok || string(row.Value) != string(updDoc) {
+					t.Fatalf("fallback doc mismatch on %s", metas[i].Name)
+				}
+			}
+			if err := finishPrivateNative(fallbackNext.Release()); err != nil {
+				t.Fatal(err)
+			}
+			w6c5AssertBudgetEqual(t, "tight-budget unbatched fallback", before, budget.Stats())
+
+			// Non-ErrCOWCapacity errors from upfront AcquireExternal must
+			// propagate unchanged without attempting unbatched fallback.
+			closedExt := &w6c5CountingFailValueAllocator{
 				NativeSemanticAllocator: base.allocator,
 				resizeAlloc:             resizeAlloc,
 				failExternAt:            1,
+				failExternErr:           memtable.ErrCOWClosed,
 			}
 			before = budget.Stats()
-			failNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, failExt), changes, nil, false)
-			if !errors.Is(err, memtable.ErrCOWCapacity) {
-				if failNext != nil {
-					_ = finishPrivateNative(failNext.Release())
+			closedNext, err := prepareNativeCollectionChanges(w6c5ShallowEngine(base, closedExt), changes, nil, false)
+			if !errors.Is(err, memtable.ErrCOWClosed) {
+				if closedNext != nil {
+					_ = finishPrivateNative(closedNext.Release())
 				}
-				t.Fatalf("failExternAt=1 err=%v want ErrCOWCapacity", err)
+				t.Fatalf("failExternErr=ErrCOWClosed got err=%v want ErrCOWClosed", err)
 			}
-			if failNext != nil {
-				if ferr := finishPrivateNative(failNext.Release()); ferr != nil {
+			if closedExt.admitCalls.Load() != 0 {
+				t.Fatalf("expected 0 fallback AdmitNativeBytes on ErrCOWClosed, got %d", closedExt.admitCalls.Load())
+			}
+			if closedNext != nil {
+				if ferr := finishPrivateNative(closedNext.Release()); ferr != nil {
 					t.Fatal(ferr)
 				}
 			}
-			w6c5AssertBudgetEqual(t, "batched failExternAt=1", before, budget.Stats())
+			w6c5AssertBudgetEqual(t, "batched failExternErr=ErrCOWClosed", before, budget.Stats())
 		})
 	}
 

@@ -834,35 +834,42 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		totalCharge := batchCharge + structTotal + mapReserve
 		lease, lerr := resizeAlloc.AcquireExternal(totalCharge)
 		if lerr != nil {
-			return nil, lerr
-		}
-		batch = &nativeMultiPrimaryBatchLease{
-			refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
-			liveBytes:       totalCharge,
-			admittedBytes:   totalCharge,
-			structRemaining: structTotal,
-			mapRemaining:    mapReserve,
-			preparing:       true,
-			lease:           lease,
-		}
-		defer batch.finishPrepare()
-		batch.assignStructSlice(&batch.engineSlice, holderCharge)
+			if !errors.Is(lerr, memtable.ErrCOWCapacity) {
+				return nil, lerr
+			}
+			// Upfront upper-bound batch reservation did not fit under a tight
+			// COW budget; fall through to the unbatched per-allocation path
+			// below, which releases intermediate map copies as it goes.
+		} else {
+			batch = &nativeMultiPrimaryBatchLease{
+				refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
+				liveBytes:       totalCharge,
+				admittedBytes:   totalCharge,
+				structRemaining: structTotal,
+				mapRemaining:    mapReserve,
+				preparing:       true,
+				lease:           lease,
+			}
+			defer batch.finishPrepare()
+			batch.assignStructSlice(&batch.engineSlice, holderCharge)
 
-		holder := new(nativeMultiPrimaryVersionHolder)
-		next = &holder.fused.version
-		p := &holder.fused.prep
-		next.nextIncarnation = base.nextIncarnation
-		next.allocator = base.allocator
-		next.maintenance = base.maintenance
-		next.noPendingTyped = base.noPendingTyped
-		batch.engineRefund.lease = &batch.engineSlice
-		next.refund = &batch.engineRefund
-		next.preparation = p
-		p.ownedDomains = holder.ownedDomains[:0:count]
-		p.ownedCollections = holder.ownedCols[:0:count]
-		next.refs.Store(1)
-		next.cleanup.Work = next
-	} else {
+			holder := new(nativeMultiPrimaryVersionHolder)
+			next = &holder.fused.version
+			p := &holder.fused.prep
+			next.nextIncarnation = base.nextIncarnation
+			next.allocator = base.allocator
+			next.maintenance = base.maintenance
+			next.noPendingTyped = base.noPendingTyped
+			batch.engineRefund.lease = &batch.engineSlice
+			next.refund = &batch.engineRefund
+			next.preparation = p
+			p.ownedDomains = holder.ownedDomains[:0:count]
+			p.ownedCollections = holder.ownedCols[:0:count]
+			next.refs.Store(1)
+			next.cleanup.Work = next
+		}
+	}
+	if next == nil {
 		next, err = newNativeEnginePreparation(base, count, count, allocator)
 		if err != nil {
 			return nil, err
@@ -914,8 +921,9 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			refund.Init(&batch.domainSlices[i])
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, root, refund)
 		} else {
+			valAlloc, _ := allocator.(nativeExternalValueAllocator)
 			var refund *cowbtree.OwnedMapRefund
-			refund, err = admitNativeOwnedMapRefund(nativeDomainStateCharge("primary"), nil, mapAdmit)
+			refund, err = admitNativeOwnedMapRefund(nativeDomainStateCharge("primary"), valAlloc, mapAdmit)
 			if err != nil {
 				retirement := root.Release()
 				root = nil
@@ -956,7 +964,8 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			}
 			replacement.refs.Store(1)
 		} else {
-			replacement, err = newNativeCollectionStateWithValueAllocator(c.incarnation, generations[i], p.schema, p.domains, p.pendingDomains, nil, mapAdmit)
+			valAlloc, _ := allocator.(nativeExternalValueAllocator)
+			replacement, err = newNativeCollectionStateWithValueAllocator(c.incarnation, generations[i], p.schema, p.domains, p.pendingDomains, valAlloc, mapAdmit)
 			if err != nil {
 				return next, err
 			}

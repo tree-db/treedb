@@ -4346,6 +4346,40 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				}
 			}
 		}
+		// When an ordinary DATA raw-leaf census is active on the predecessor
+		// roots, compute the exact O(rewritten-pages) COW subtree diff so the
+		// census stays valid across pack publication regardless of tree size.
+		if db.valueLogRefTracker != nil && len(descriptors) == 0 && idx.primary == nil {
+			db.valueLogRefTracker.mu.RLock()
+			needRawDelta := db.valueLogRefTracker.valid && db.valueLogRefTracker.rawValid &&
+				db.valueLogRefTracker.rawUserRoot == curSnap.state.RootPageID &&
+				db.valueLogRefTracker.rawSystemRoot == curSnap.state.SystemRootPageID
+			db.valueLogRefTracker.mu.RUnlock()
+			if needRawDelta {
+				oldElig, oldSysPtr, oldHasSys := db.ordinaryRawRootEligibleWithReader(idx, curSnap.state.RootPageID, curSnap.state.SystemRootPageID, &curSnap.reader)
+				newElig, newSysPtr, newHasSys := db.ordinaryRawRootEligibleWithReader(idx, publishedRoot, publishedSysRoot, nil)
+				if oldElig && newElig {
+					rawDelta, rawErr := diffOuterLeafFileIDCounts(idx.pager, curSnap.state.RootPageID, publishedRoot, publishAlloc.Pages())
+					if rawErr == nil {
+						if oldHasSys {
+							rawErr = rawDelta.addRawChangeChecked(oldSysPtr.ValueLogFileID(), -1)
+						}
+						if rawErr == nil && newHasSys {
+							rawErr = rawDelta.addRawChangeChecked(newSysPtr.ValueLogFileID(), 1)
+						}
+						if rawErr == nil {
+							packDelta.rawChanges = rawDelta
+							packDelta.rawExact = true
+							packDelta.rawIndexID = idx.id
+							packDelta.rawInput = curSnap.state.RootPageID
+							packDelta.rawOutput = publishedRoot
+						} else {
+							releaseValueLogRefDelta(rawDelta)
+						}
+					}
+				}
+			}
+		}
 	}
 	defer func() {
 		if packDelta != nil {

@@ -1643,9 +1643,6 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 	ordinaryData := delta != nil && delta.ordinaryRawProducer && db.indexOuterLeavesInValueLog
 	if !reuseOuterLeafBase && !ordinaryData {
 		freshOuterLeafReferences, reuseOuterLeafBase, err = db.planOuterLeafBaseDependencyReuseV1(base, additional, next, delta)
-		if err == nil && reuseOuterLeafBase && scanned != nil && !scanned.rawEligible && additional != nil && idx != nil {
-			err = db.preserveOrdinaryRawCensusAcrossPack(idx, next, delta, scanned)
-		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("plan outer-leaf candidate dependencies: %w", err)
@@ -1844,6 +1841,11 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 		timing.FinalizeCandidateResourceWork.FreezeOperations++
 	}
 	abandon = false
+	if reuseOuterLeafBase && scanned != nil && !scanned.rawEligible && additional != nil && idx != nil {
+		if censusErr := db.preserveOrdinaryRawCensusAcrossPack(idx, next, delta, scanned); censusErr != nil {
+			return nil, errors.Join(censusErr, db.releaseCapturedRootResources(resources))
+		}
+	}
 	return resources, nil
 }
 

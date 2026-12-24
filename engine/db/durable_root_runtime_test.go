@@ -9,6 +9,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -162,6 +163,7 @@ func TestLeafGenerationPackPublishSkipsFallbackCandidateScanAndAllowsGC(t *testi
 
 type rotatingNoCreatedInventoryLeafLog struct {
 	*rewriteWriter
+	db                     *DB
 	rotateAfterFirstAppend bool
 	appends                int
 	appendedFileIDs        []uint32
@@ -170,6 +172,13 @@ type rotatingNoCreatedInventoryLeafLog struct {
 func (l *rotatingNoCreatedInventoryLeafLog) CreatedSegments() ([]LeafPageLogSegment, error) {
 	// Simulate CommandWAL-style leaf appender that clears created-segment
 	// records once registered, leaving only CurrentSegments().
+	return nil, nil
+}
+
+func (l *rotatingNoCreatedInventoryLeafLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	// Also override the snapshot provider interface that production
+	// prepareRewriteOuterLeafDependencyReuse queries, so the test proves the
+	// rotated late-appended segment is captured solely via recordingLeafPageLog.
 	return nil, nil
 }
 
@@ -183,6 +192,18 @@ func (l *rotatingNoCreatedInventoryLeafLog) AppendLeafPage(leafPage []byte) (pag
 	if l.rotateAfterFirstAppend && l.appends == 1 {
 		if rErr := l.rewriteWriter.rotateLeaf(); rErr != nil {
 			return page.LeafLogPtr{}, rErr
+		}
+		if l.db != nil {
+			if segs, sErr := l.rewriteWriter.CurrentLeafPageLogSegmentsSnapshot(); sErr == nil {
+				for _, seg := range segs {
+					l.db.queueLeafGenerationWritableFileID(seg.FileID)
+				}
+			}
+			if l.db.valueLogManager != nil {
+				if rErr := l.db.valueLogManager.Refresh(); rErr != nil {
+					return page.LeafLogPtr{}, rErr
+				}
+			}
 		}
 	}
 	return ptr, nil
@@ -245,10 +266,30 @@ func TestLeafGenerationPackPublishCapturesRotatedLateAppendLeafSegments(t *testi
 		t.Fatalf("expected sealed candidate generation, got %+v", plan)
 	}
 
-	// Swap in a rotating leaf log that clears CreatedSegments() and rotates
-	// immediately after the first late SYSTEM descriptor append.
+	// Rotate to a brand-new registered segment that is NOT in the predecessor
+	// durable slot closure before swapping in the rotating wrapper, so append 1
+	// lands on this fresh segment and then immediately rotates away from it.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("pre-pack rotateLeaf: %v", err)
+	}
+	if segs, err := leafLog.CurrentLeafPageLogSegmentsSnapshot(); err != nil {
+		t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: %v", err)
+	} else {
+		for _, seg := range segs {
+			db.queueLeafGenerationWritableFileID(seg.FileID)
+		}
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("pre-pack RefreshValueLogSet: %v", err)
+	}
+	prePackSlot := selectedDurableSlotPhysicalGenerations(t, db)
+
+	// Swap in a rotating leaf log that clears CreatedSegments() and
+	// CreatedLeafPageLogSegmentsSnapshot(), and rotates immediately after the
+	// first late SYSTEM descriptor append.
 	rotLog := &rotatingNoCreatedInventoryLeafLog{
 		rewriteWriter:          leafLog,
+		db:                     db,
 		rotateAfterFirstAppend: true,
 	}
 	db.SetLeafPageLog(rotLog)
@@ -271,6 +312,21 @@ func TestLeafGenerationPackPublishCapturesRotatedLateAppendLeafSegments(t *testi
 	}
 	if len(rotLog.appendedFileIDs) < 2 {
 		t.Fatalf("expected >= 2 late-appended leaf writes to exercise rotation, got %v", rotLog.appendedFileIDs)
+	}
+	firstLateID := rotLog.appendedFileIDs[0]
+	if _, inPre := prePackSlot[firstLateID]; inPre {
+		t.Fatalf("expected first late-appended segment %d to be absent from predecessor closure", firstLateID)
+	}
+	if createdSnap, err := rotLog.CreatedLeafPageLogSegmentsSnapshot(); err != nil || len(createdSnap) != 0 {
+		t.Fatalf("expected empty CreatedLeafPageLogSegmentsSnapshot, got %v err=%v", createdSnap, err)
+	}
+	if createdSegs, err := rotLog.CreatedSegments(); err != nil || len(createdSegs) != 0 {
+		t.Fatalf("expected empty CreatedSegments, got %v err=%v", createdSegs, err)
+	}
+	for _, curID := range db.valueLogManager.CurrentWritableFileIDs() {
+		if curID == firstLateID {
+			t.Fatalf("expected rotated-away first late segment %d to be absent from CurrentWritableFileIDs()", firstLateID)
+		}
 	}
 	distinct := make(map[uint32]struct{})
 	for _, fid := range rotLog.appendedFileIDs {
@@ -435,6 +491,61 @@ func TestLeafGenerationPackPreservesOrdinaryRawCensusForNextWrite(t *testing.T) 
 	_ = b.Close()
 	if scans != 0 {
 		t.Fatalf("expected 0 fallback candidate scans on next ordinary overwrite after pack, got %d", scans)
+	}
+
+	// Verify that when optional census preservation hits metadata capacity, the
+	// required resource closure still admits and the pack succeeds (falling back
+	// to omitting only the optional census).
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "census/a/", 64, 'c')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	plan2, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan(2): %v", err)
+	}
+	if len(plan2.CandidateGenerationIDs) > 0 {
+		// Install a custom budget on the metadata owner that permits the required
+		// closure capture while refusing optional census cloning, proving
+		// preserveOrdinaryRawCensusAcrossPack swallows capacity refusal cleanly
+		// and never blocks a viable pack.
+		owner := db.StableResourceIdentityPinRegistry().MetadataOwner()
+		budget := &ordinaryCensusCapacityBudget{limit: ^uint64(0), refusal: retainedalloc.ErrCapacity}
+		enrollment, err := owner.Enroll(budget)
+		if err != nil {
+			t.Fatalf("Enroll: %v", err)
+		}
+		defer enrollment.Close()
+
+		snap := db.AcquireSnapshot()
+		next := page.MetaPageBody{
+			CommitSeq:        snap.state.CommitSeq + 1,
+			UserRootPageID:   snap.state.RootPageID,
+			SystemRootPageID: snap.state.SystemRootPageID,
+		}
+		delta := newValueLogRefDelta()
+		delta.outerLeafDependencyReuse = true
+		delta.rawExact = true
+		delta.rawIndexID = snap.idx.id
+		delta.rawInput = snap.state.RootPageID
+		delta.rawOutput = snap.state.RootPageID
+		budget.configure(owner.Bytes(), retainedalloc.ErrCapacity)
+		var cand candidateValueLogRefCountsV1
+		cErr := db.preserveOrdinaryRawCensusAcrossPack(snap.idx, next, delta, &cand)
+		budget.configure(^uint64(0), retainedalloc.ErrCapacity)
+		cand.counts.close()
+		cand.rawCounts.close()
+		releaseValueLogRefDelta(delta)
+		_ = snap.Close()
+		if cErr != nil {
+			t.Fatalf("preserveOrdinaryRawCensusAcrossPack must swallow capacity errors, got %v", cErr)
+		}
+		if cand.rawEligible {
+			t.Fatal("expected cand.rawEligible=false when metadata budget refused optional census clone")
+		}
 	}
 }
 

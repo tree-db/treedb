@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
 )
@@ -282,16 +284,147 @@ func (db *DB) projectOrdinaryRawReferences(idx *indexGen, next page.MetaPageBody
 	return references, true, nil
 }
 
-var errOrdinaryRawCensusPageBudget = errors.New("ordinary raw census page budget exceeded")
+// diffOuterLeafFileIDCounts computes the exact per-file outer-leaf reference
+// delta between oldRoot and newRoot in a COW B+Tree by walking only pages
+// newly allocated for newRoot (in allocatedPages) and replaced pages in oldRoot
+// (stopping at every unchanged subtree boundary shared with newRoot).
+// It visits O(rewritten pages), never reads or decompresses outer leaf pages,
+// and handles arbitrary tree height growth or shrinkage.
+func diffOuterLeafFileIDCounts(p *pager.Pager, oldRoot, newRoot uint64, allocatedPages []uint64) (*valueLogRefDelta, error) {
+	raw := newValueLogRefDelta()
+	if oldRoot == newRoot {
+		return raw, nil
+	}
+	if p == nil {
+		releaseValueLogRefDelta(raw)
+		return nil, errors.New("vlog-rewrite: nil pager during raw leaf diff")
+	}
+	allocSet := make(map[uint64]struct{}, len(allocatedPages))
+	for _, pid := range allocatedPages {
+		if pid != 0 {
+			allocSet[pid] = struct{}{}
+		}
+	}
+	keptBoundaries := make(map[uint64]struct{}, 32)
+	visitedNew := make(map[uint64]struct{}, len(allocatedPages))
+	var walkNew func(pageID uint64) error
+	walkNew = func(pageID uint64) error {
+		if pageID == 0 {
+			return nil
+		}
+		if _, isNew := allocSet[pageID]; !isNew {
+			keptBoundaries[pageID] = struct{}{}
+			return nil
+		}
+		if _, seen := visitedNew[pageID]; seen {
+			return nil
+		}
+		visitedNew[pageID] = struct{}{}
+		data, err := p.Get(pageID)
+		if err != nil {
+			return err
+		}
+		n := node.NewNodeView(data)
+		if p.VerifyOnRead() || !p.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return fmt.Errorf("checksum mismatch on page %d", pageID)
+			}
+			if !p.VerifyOnRead() {
+				p.MarkVerified(pageID)
+			}
+		}
+		if n.Type() != page.PageTypeInternal {
+			return nil
+		}
+		count := n.Count()
+		for i := uint16(0); i < count; i++ {
+			_, childRef, err := n.GetInternalEntryRefView(i)
+			if err != nil {
+				return err
+			}
+			if childRef.Kind == page.ChildRefLeafLog {
+				if err := raw.addRawChangeChecked(childRef.Log.ValueLogFileID(), 1); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := walkNew(childRef.Page); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walkNew(newRoot); err != nil {
+		releaseValueLogRefDelta(raw)
+		return nil, err
+	}
 
-// preserveOrdinaryRawCensusAcrossPack keeps an already-valid ordinary raw-leaf
-// census alive across a LeafGenerationPack publication (which uses dependency
-// reuse instead of a full candidate scan) so the next ordinary DATA overwrite
-// does not suffer a fallback reachability scan. It walks only internal pages
-// (zero leaf reads/decompression) up to leafGenerationPackSiblingEvacuationScanMaxPages
-// and fails safe (leaves candidate unset) on budget or capacity limits.
+	visitedOld := make(map[uint64]struct{}, len(visitedNew)+8)
+	var walkOld func(pageID uint64) error
+	walkOld = func(pageID uint64) error {
+		if pageID == 0 {
+			return nil
+		}
+		if _, kept := keptBoundaries[pageID]; kept {
+			return nil
+		}
+		if _, seen := visitedOld[pageID]; seen {
+			return nil
+		}
+		visitedOld[pageID] = struct{}{}
+		data, err := p.Get(pageID)
+		if err != nil {
+			return err
+		}
+		n := node.NewNodeView(data)
+		if p.VerifyOnRead() || !p.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return fmt.Errorf("checksum mismatch on page %d", pageID)
+			}
+			if !p.VerifyOnRead() {
+				p.MarkVerified(pageID)
+			}
+		}
+		if n.Type() != page.PageTypeInternal {
+			return nil
+		}
+		count := n.Count()
+		for i := uint16(0); i < count; i++ {
+			_, childRef, err := n.GetInternalEntryRefView(i)
+			if err != nil {
+				return err
+			}
+			if childRef.Kind == page.ChildRefLeafLog {
+				if err := raw.addRawChangeChecked(childRef.Log.ValueLogFileID(), -1); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := walkOld(childRef.Page); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walkOld(oldRoot); err != nil {
+		releaseValueLogRefDelta(raw)
+		return nil, err
+	}
+	return raw, nil
+}
+
+// preserveOrdinaryRawCensusAcrossPack advances an already-valid ordinary
+// raw-leaf census across a LeafGenerationPack publication using the exact
+// raw-edge delta carried on delta.rawChanges so the next ordinary DATA
+// overwrite avoids a fallback reachability scan regardless of tree size.
+// Must be called AFTER required resource-closure admission succeeds so optional
+// census allocations can never reject a viable pack.
 func (db *DB) preserveOrdinaryRawCensusAcrossPack(idx *indexGen, next page.MetaPageBody, delta *valueLogRefDelta, candidate *candidateValueLogRefCountsV1) error {
-	if candidate == nil || candidate.rawEligible || delta == nil || !delta.outerLeafDependencyReuse || !db.indexOuterLeavesInValueLog || db.valueLogRefTracker == nil || idx == nil {
+	if candidate == nil || candidate.rawEligible || delta == nil || !delta.outerLeafDependencyReuse || !delta.rawExact || delta.rawIndexID != idx.id || delta.rawOutput != next.UserRootPageID || !db.indexOuterLeavesInValueLog || db.valueLogRefTracker == nil || idx == nil {
+		return nil
+	}
+	eligible, _, _ := db.ordinaryRawRootEligibleWithReader(idx, next.UserRootPageID, next.SystemRootPageID, nil)
+	if !eligible {
 		return nil
 	}
 	tracker := db.valueLogRefTracker
@@ -300,16 +433,26 @@ func (db *DB) preserveOrdinaryRawCensusAcrossPack(idx *indexGen, next page.MetaP
 	valid := tracker.valid && tracker.rawValid &&
 		tracker.commitSeq == next.CommitSeq-1 &&
 		tracker.rawCommitSeq == next.CommitSeq-1 &&
+		tracker.rawUserRoot == delta.rawInput &&
 		tracker.rawIncarnation == incarnation &&
 		incarnation.indexID == idx.id && incarnation.valid()
 	if !valid {
 		tracker.mu.RUnlock()
 		return nil
 	}
+	raw, err := tracker.rawCounts.clone()
+	if err != nil {
+		tracker.mu.RUnlock()
+		if errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil
+		}
+		return err
+	}
 	counts, err := tracker.counts.clone()
 	owner := tracker.metadata
 	tracker.mu.RUnlock()
 	if err != nil {
+		raw.close()
 		if errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
 			return nil
 		}
@@ -318,48 +461,36 @@ func (db *DB) preserveOrdinaryRawCensusAcrossPack(idx *indexGen, next page.MetaP
 	if counts.metadata == nil {
 		counts.metadata = owner
 	}
+	defer raw.close()
 	defer counts.close()
 
-	eligible, sysLeafPtr, hasSysLeafPtr := db.ordinaryRawRootEligibleWithReader(idx, next.UserRootPageID, next.SystemRootPageID, nil)
-	if !eligible {
-		return nil
+	if delta.rawChanges != nil {
+		err = delta.rawChanges.forEachChange(func(id uint32, change int64) error {
+			old := raw.get(id)
+			if change > 0 {
+				if uint64(change) > ^uint64(0)-old {
+					return errors.New("raw leaf census overflow")
+				}
+				return raw.set(id, old+uint64(change))
+			}
+			if change < 0 {
+				n := uint64(-change)
+				if n > old {
+					return errors.New("raw leaf census underflow")
+				}
+				return raw.set(id, old-n)
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
+				return nil
+			}
+			return nil
+		}
 	}
 	if err := applyProjectedReferenceChanges(&counts, delta); err != nil {
 		return nil
-	}
-
-	raw := valueLogRefCounts{metadata: owner}
-	defer raw.close()
-	visited := 0
-	boundedGet := func(pageID uint64) ([]byte, error) {
-		if visited >= leafGenerationPackSiblingEvacuationScanMaxPages {
-			return nil, errOrdinaryRawCensusPageBudget
-		}
-		visited++
-		return idx.pager.Get(pageID)
-	}
-	err = leafrefscan.Walk(context.Background(), next.UserRootPageID, boundedGet, nil, func(ptr page.LeafLogPtr) error {
-		id := ptr.ValueLogFileID()
-		n := raw.get(id)
-		if n == ^uint64(0) {
-			return errors.New("raw leaf census overflow")
-		}
-		return raw.set(id, n+1)
-	})
-	if err == nil && hasSysLeafPtr {
-		id := sysLeafPtr.ValueLogFileID()
-		n := raw.get(id)
-		if n == ^uint64(0) {
-			err = errors.New("raw leaf census overflow")
-		} else {
-			err = raw.set(id, n+1)
-		}
-	}
-	if err != nil {
-		if errors.Is(err, errOrdinaryRawCensusPageBudget) || errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
-			return nil
-		}
-		return err
 	}
 
 	*candidate = candidateValueLogRefCountsV1{

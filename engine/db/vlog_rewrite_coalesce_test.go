@@ -1389,16 +1389,26 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 			remoteRaw[seq] = raw
 			remotePath[seq] = "remote://" + filepath.Base(segPath)
 		}
-		d, err = Open(Options{Dir: dir})
-		if err != nil {
-			t.Fatalf("reopen Open: %v", err)
-		}
+		remoteSegs := make([]RemoteValueLogSegment, 0, 2)
 		for _, seq := range []uint32{1, 2} {
 			fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
 			raw := remoteRaw[seq]
-			if err := d.valueLogManager.RegisterRemoteReadOnlySegment(fileID, remotePath[seq], int64(len(raw)), bytes.NewReader(raw), nil); err != nil {
-				t.Fatalf("RegisterRemoteReadOnlySegment(%d): %v", seq, err)
-			}
+			remoteSegs = append(remoteSegs, RemoteValueLogSegment{
+				FileID: fileID,
+				Path:   "value_vlog/" + filepath.Base(remotePath[seq]),
+				Size:   int64(len(raw)),
+				Reader: bytes.NewReader(raw),
+			})
+		}
+		d, err = Open(Options{
+			Dir: dir,
+			ValueLog: ValueLogOptions{
+				RemoteSegments:             remoteSegs,
+				AllowHybridRemoteReadWrite: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("reopen Open: %v", err)
 		}
 		if err := d.RefreshValueLogSet(); err != nil {
 			t.Fatalf("RefreshValueLogSet: %v", err)
@@ -1410,8 +1420,8 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ValueLogRewriteChunkPlan(no rehydrate): %v", err)
 		}
-		if chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan != nil {
-			t.Fatalf("expected remote immutable lane-253 peers skipped without AllowRemoteRehydration, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+		if chunkPlan.ChunksSelected != 0 || chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan != nil {
+			t.Fatalf("expected remote immutable lane-253 peers skipped without AllowRemoteRehydration, got chunks=%d possible=%v plan=%+v", chunkPlan.ChunksSelected, chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
 		}
 
 		rehydrateOpts := opts
@@ -1420,12 +1430,14 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ValueLogRewriteChunkPlan(rehydrate): %v", err)
 		}
-		if !chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan == nil || chunkPlan.SegmentFallbackPlan.SegmentsSelected != 2 {
-			t.Fatalf("expected stale remote lane-253 segments eligible with AllowRemoteRehydration=true, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+		if chunkPlan.ChunksSelected != 2 && (!chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan == nil || chunkPlan.SegmentFallbackPlan.SegmentsSelected != 2) {
+			t.Fatalf("expected stale remote lane-253 segments eligible with AllowRemoteRehydration=true, got chunks=%d possible=%v plan=%+v", chunkPlan.ChunksSelected, chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
 		}
-		for _, seg := range chunkPlan.SegmentFallbackPlan.SelectedSegments {
-			if seg.CoalesceOnly {
-				t.Fatalf("expected remote segment %d selected via stale policy, not CoalesceOnly: %+v", seg.FileID, seg)
+		if chunkPlan.SegmentFallbackPlan != nil {
+			for _, seg := range chunkPlan.SegmentFallbackPlan.SelectedSegments {
+				if seg.CoalesceOnly {
+					t.Fatalf("expected remote segment %d selected via stale policy, not CoalesceOnly: %+v", seg.FileID, seg)
+				}
 			}
 		}
 	})

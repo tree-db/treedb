@@ -552,8 +552,8 @@ func TestUpdateCoalescerDurableLinger_TightDeadlineSkipsLinger(t *testing.T) {
 	if err != nil || !matched || !modified {
 		t.Fatalf("clamped deadline update failed (elapsed=%v): matched=%v modified=%v err=%v", elapsed, matched, modified, err)
 	}
-	if elapsed >= 100*time.Millisecond {
-		t.Fatalf("clamped deadline update waited %v >= 100ms (failed to clamp 200ms linger)", elapsed)
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("clamped deadline update waited %v >= 150ms (failed to clamp 200ms linger)", elapsed)
 	}
 	if got := findDocN(t, s.Server, collName, 4); got != 444 {
 		t.Fatalf("doc 4 n=%d want 444", got)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/pager"
@@ -1800,5 +1801,51 @@ func TestSelectLeafGenerationPackCandidates_StandaloneConsolidationNotStarvedByT
 	}
 	if len(sel2.GenerationIDs) != 6 {
 		t.Fatalf("selected %d generations (%v), want all 6 generations", len(sel2.GenerationIDs), sel2.GenerationIDs)
+	}
+}
+
+func TestChooseLeafPackFrameK_EffectiveGoalAndFastAuto(t *testing.T) {
+	prof := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecLZ4}
+	cases := []struct {
+		name         string
+		intent       compresspolicy.Intent
+		wantFastAuto bool
+		wantK        int
+	}{
+		{
+			name:         "goal_auto_balance_balanced_honors_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalAuto, BalanceProfile: compresspolicy.BalanceBalanced},
+			wantFastAuto: false,
+			wantK:        32,
+		},
+		{
+			name:         "goal_balanced_honors_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalBalanced},
+			wantFastAuto: false,
+			wantK:        32,
+		},
+		{
+			name:         "goal_auto_unprofiled_caps_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalAuto},
+			wantFastAuto: true,
+			wantK:        8,
+		},
+		{
+			name:         "goal_balanced_balance_read_latency_caps_explicit_k",
+			intent:       compresspolicy.Intent{Stream: compresspolicy.StreamLeafVLog, Goal: compresspolicy.GoalBalanced, BalanceProfile: compresspolicy.BalanceReadLatency},
+			wantFastAuto: false,
+			wantK:        8,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLeafPackFastAutoIntent(tc.intent); got != tc.wantFastAuto {
+				t.Fatalf("isLeafPackFastAutoIntent()=%t, want %t", got, tc.wantFastAuto)
+			}
+			dec := compresspolicy.Decision{Enabled: true, MaxFrameK: 8, TargetFrameBytes: 16 << 10}
+			if got := chooseLeafPackFrameK(tc.intent, dec, 32, prof, 64, 64*page.PageSize); got != tc.wantK {
+				t.Fatalf("chooseLeafPackFrameK(req=32)=%d, want %d", got, tc.wantK)
+			}
+		})
 	}
 }

@@ -154,8 +154,8 @@ func TestValueLogGC_LeafOnlySkipsReachability(t *testing.T) {
 	restoreWalk := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
 		walkCalls++
 	})
+	defer restoreWalk()
 	_, scanErr := database.referencedValueLogSegmentsForRecoverableRootSet(ctx, roots)
-	restoreWalk()
 	if err := errors.Join(scanErr, roots.ReleaseWithError()); err != nil {
 		t.Fatalf("project recoverable-root value refs: %v", err)
 	}
@@ -168,14 +168,15 @@ func TestValueLogGC_LeafOnlySkipsReachability(t *testing.T) {
 			scans := 0
 			restore := registerScanValueLogRefCountsHook(func() { scans++ })
 			defer restore()
+			walksBefore := walkCalls
 			before := manager.ReadStats().RecordCRCChecks
 			refreshes := manager.RefreshScanCount()
 			stats, err := database.ValueLogGC(ctx, ValueLogGCOptions{DryRun: dryRun})
 			if err != nil || stats != (ValueLogGCStats{}) {
 				t.Fatalf("ValueLogGC=(%+v, %v), want zero stats and no error", stats, err)
 			}
-			if checks := manager.ReadStats().RecordCRCChecks - before; scans != 0 || checks != 0 {
-				t.Errorf("zero-work GC ran %d live scans and %d leaf record CRC checks, want both zero", scans, checks)
+			if checks := manager.ReadStats().RecordCRCChecks - before; scans != 0 || checks != 0 || walkCalls != walksBefore {
+				t.Errorf("zero-work GC ran %d live scans, %d reachability walks, and %d leaf record CRC checks, want all zero", scans, walkCalls-walksBefore, checks)
 			}
 			if got := manager.RefreshScanCount() - refreshes; got != 1 {
 				t.Errorf("GC inventory refreshes=%d, want 1", got)

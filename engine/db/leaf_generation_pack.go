@@ -396,7 +396,7 @@ func reconcileLeafPackWinnerCounters(
 
 func isLeafPackFastAutoIntent(packIntent compresspolicy.Intent) bool {
 	return packIntent.Stream == compresspolicy.StreamLeafVLog &&
-		packIntent.Goal == compresspolicy.GoalAuto &&
+		effectiveLeafPackGoal(packIntent) == compresspolicy.GoalAuto &&
 		!packIntent.Override.AllowOuterLeafZSTD &&
 		!(packIntent.Override.HasBlockCodec && compresspolicy.IsZSTDCodec(packIntent.Override.BlockCodec)) &&
 		!(packIntent.Override.HasMode && (packIntent.Override.Mode == compresspolicy.ModeDict || packIntent.Override.Mode == compresspolicy.ModeBlock))

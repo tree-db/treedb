@@ -429,10 +429,10 @@ func TestRecoverableRootsForBasisExcludesSupersededPendingCommits(t *testing.T) 
 
 func TestRecoverableRootSet_PostPinReuseExcludesSupersededPendingRoots(t *testing.T) {
 	database, err := Open(Options{
-		Dir:                       t.TempDir(),
-		DisableBackgroundPrune:    true,
-		PostPinLagThreshold:       4,
-		rootPublicationFixedDelay: 100 * time.Millisecond,
+		Dir:                    t.TempDir(),
+		DisableBackgroundPrune: true,
+		PostPinLagThreshold:    4,
+		rootPublicationClock:   rootpublication.NewFakeClock(time.Now()),
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

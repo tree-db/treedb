@@ -2079,6 +2079,7 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 	}
 	if len(ptrs) > 2 {
 		monotonic := true
+		sameFileNonIncreasing := true
 		hasGrouped := page.ValuePtrIsGrouped(ptrs[0])
 		prev := ptrs[0]
 		for i := 1; i < len(ptrs); i++ {
@@ -2089,9 +2090,12 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 			if cur.FileID < prev.FileID || (cur.FileID == prev.FileID && cur.Offset < prev.Offset) {
 				monotonic = false
 			}
+			if cur.FileID != prev.FileID || cur.Offset > prev.Offset {
+				sameFileNonIncreasing = false
+			}
 			prev = cur
 		}
-		if !monotonic && (hasGrouped || win != nil) {
+		if !monotonic && !sameFileNonIncreasing && (hasGrouped || win != nil) {
 			if out, err := s.readUnsafeAppendBatchReorderedWithWindow(ptrs, dst, win); err == nil {
 				return out, nil
 			}

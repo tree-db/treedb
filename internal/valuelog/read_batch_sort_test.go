@@ -975,12 +975,14 @@ func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		defer func() { _ = sf.Close() }()
 		ff := &File{
 			ID:   fileID,
 			Path: path,
 			File: sf,
 		}
+		// Close via ff.Close so any background maybeScheduleRemap goroutine
+		// synchronizes before closing the underlying *os.File.
+		defer func() { _ = ff.Close() }()
 		// Smaller positive cached size than the actual on-disk frame.
 		ff.fileSize.Store(1024)
 		staleSet := &Set{
@@ -1232,6 +1234,76 @@ func TestReadAheadWindow_SpeculativeCommitSkipsOverflowOlderThanBaselineLRU(t *t
 	}
 	if win.Reads() != readsAfterCommit {
 		t.Fatalf("expected all 24 newer baseline slots to remain cached with 0 extra reads, got %d -> %d", readsAfterCommit, win.Reads())
+	}
+}
+
+func TestSetReadUnsafeAppendBatchWithWindow_DescendingSingletonsPreserveReverseReadahead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l0-000001.log")
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	const numRecs = 24
+	ptrs := make([]page.ValuePtr, numRecs)
+	vals := make([][]byte, numRecs)
+	for i := 0; i < numRecs; i++ {
+		v := bytes.Repeat([]byte{byte('a' + (i % 26))}, 4096)
+		vals[i] = v
+		ptr, err := w.Append(0, nil, uint64(i+1), v)
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		ptrs[i] = ptr
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	cra := &countingReaderAt{r: f}
+	ff := &File{
+		ID:   fileID,
+		Path: path,
+		remote: &remoteSegmentSource{
+			reader: cra,
+			size:   info.Size(),
+			path:   path,
+		},
+	}
+	ff.fileSize.Store(info.Size())
+	set := &Set{Files: map[uint32]*File{fileID: ff}}
+
+	// Issue 6 successive descending 4-record singleton batches (~98 KiB total <
+	// 128 KiB window) sharing one ReadAheadWindow. Keeping descending singletons
+	// in caller order lets the reverse-aligned refill cover all subsequent
+	// descending batches with <=2 backing ReadAt calls (vs 6 forward refills).
+	var win ReadAheadWindow
+	for end := numRecs; end > 0; end -= 4 {
+		batch := []page.ValuePtr{ptrs[end-1], ptrs[end-2], ptrs[end-3], ptrs[end-4]}
+		got, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, &win)
+		if err != nil {
+			t.Fatalf("descending batch end=%d: %v", end, err)
+		}
+		for j := 0; j < 4; j++ {
+			if !bytes.Equal(got[j], vals[end-1-j]) {
+				t.Fatalf("descending batch end=%d idx=%d payload mismatch", end, j)
+			}
+		}
+	}
+	if calls := cra.calls.Load(); calls > 2 {
+		t.Fatalf("expected <=2 backing ReadAt calls across 6 descending batches sharing one 128 KiB window, got %d", calls)
 	}
 }
 

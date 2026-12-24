@@ -346,6 +346,29 @@ func TestBalanceProfile_ExplicitModeBlockAndEffectiveGoalLegality(t *testing.T) 
 	if rFast.Winner != rSlow.Winner {
 		t.Fatalf("deterministic priors changed winner with measured timings: fast=%+v slow=%+v", rFast.Winner, rSlow.Winner)
 	}
+	// CalibrationDeterministicPriors preserves explicit ObjectiveNetBytesCold.
+	rCold, err := CompeteCandidates(detIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, cSlow)
+	if err != nil {
+		t.Fatalf("CompeteCandidates(det, cold): %v", err)
+	}
+	if rCold.Objective != ObjectiveNetBytesCold || rCold.Winner.Codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("deterministic cold objective = (%v, %+v), want (ObjectiveNetBytesCold, ZSTD)", rCold.Objective, rCold.Winner)
+	}
+	// Gen0CandidateAllowed matches Resolve/IsCandidateLegalForStream for ModeBlock + ZSTD pin.
+	zstdPin := Intent{
+		Goal:           GoalAuto,
+		Tier:           TierGen0HotValue,
+		BalanceProfile: BalanceReadLatency,
+		Override: ExplicitOverride{
+			HasMode:       true,
+			Mode:          ModeBlock,
+			HasBlockCodec: true,
+			BlockCodec:    valuelog.BlockCodecZSTD,
+		},
+	}
+	if !Gen0CandidateAllowed(zstdPin, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
+		t.Fatalf("expected Gen0CandidateAllowed to allow pinned ZSTD under BalanceReadLatency+ModeBlock")
+	}
 }
 
 func TestBalanceObjectiveOverrides_ChangeCompetitionOutcome(t *testing.T) {

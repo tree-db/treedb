@@ -953,9 +953,27 @@ func CompeteCandidates(
 	cands []CandidateObservation,
 ) (CompetitionResult, error) {
 	if (intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid()) ||
-		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) ||
-		intent.CalibrationMode == CalibrationDeterministicPriors {
+		intent.ObjectiveOverrides != (BalanceObjectiveOverrides{}) {
 		return CompeteCandidatesWithProfile(intent, stream, SectionRoleDefault, lim, incompressibleStreak, cands)
+	}
+	var detReg *CodecRegistry
+	if intent.CalibrationMode == CalibrationDeterministicPriors {
+		detReg = intent.Registry
+		if detReg == nil {
+			detReg = DefaultCodecRegistry()
+		}
+	}
+	effectiveCPUNs := func(obs CandidateObservation) int64 {
+		if detReg != nil && obs.RawBytes > 0 {
+			if desc, ok := detReg.Lookup(obs.ID); ok {
+				priors := desc.PriorsForBytes(obs.RawBytes)
+				sum := (priors.PriorEncodeNsPerKiB + priors.PriorDecodeNsPerKiB) * float64(obs.RawBytes) / 1024.0
+				if sum > 0 {
+					return int64(sum)
+				}
+			}
+		}
+		return obs.TotalCPUNs()
 	}
 	effObj := resolveCompetitionObjective(intent, obj)
 	effLim := normalizeCompetitionLimits(intent, effObj, lim)
@@ -1086,7 +1104,7 @@ func CompeteCandidates(
 			incumbentNet = net
 			incumbentRatio = ratio
 		}
-		if cpu := obs.TotalCPUNs(); cpu > 0 {
+		if cpu := effectiveCPUNs(obs); cpu > 0 {
 			tp := float64(obs.RawBytes) / float64(cpu)
 			if tp > fastestTP {
 				fastestTP = tp
@@ -1160,7 +1178,7 @@ func CompeteCandidates(
 			return 1.0 / ratio, net, ratio
 		}
 		tp := fastestTP
-		if cpu := obs.TotalCPUNs(); cpu > 0 {
+		if cpu := effectiveCPUNs(obs); cpu > 0 {
 			tp = float64(obs.RawBytes) / float64(cpu)
 		} else if !obs.ID.IsRaw() {
 			tp = 0

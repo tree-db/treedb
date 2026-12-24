@@ -169,6 +169,17 @@ func Gen0CandidateAllowed(intent Intent, cand Gen0CandidateStats) bool {
 	if effGoal == GoalOff {
 		return false
 	}
+	// Match Resolve / IsCandidateLegalForStream for explicit GoalAuto + ModeBlock
+	// concrete codec pins so BalanceProfile cannot reject a pinned codec.
+	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
+		intent.Override.HasBlockCodec &&
+		(isExplicitAutoBlockCodec(intent.Override.BlockCodec) || intent.Override.BlockCodec == valuelog.BlockCodecSnappy) {
+		if cand.IsDict {
+			return false
+		}
+		dec := Resolve(intent, StreamObservation{})
+		return dec.Enabled && cand.Codec == dec.Codec
+	}
 	if cand.IsDict && !AllowsDict(intent) {
 		return false
 	}

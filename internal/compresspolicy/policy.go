@@ -414,7 +414,7 @@ func isExplicitAutoBlockCodec(codec valuelog.BlockCodec) bool {
 }
 
 func frameGeometry(intent Intent) (targetBytes int, maxK int) {
-	goal, tier, access := intent.Goal, intent.Tier, intent.Access
+	goal, tier, access := effectiveGoal(intent), intent.Tier, intent.Access
 	if goal == GoalOff {
 		return 0, 0
 	}
@@ -918,11 +918,6 @@ func AllowsGen1CodecUpgrade(intent Intent) bool {
 		dec.UpgradeCodec != dec.Codec
 }
 
-// AllowsDict reports whether dictionary compression is permitted for intent.
-// Goals that forbid dictionary overhead (GoalOff, GoalReadLatency,
-// GoalWriteSpeed) and tiers that never use dictionaries (TierGen0CommandWAL,
-// TierGen0ColumnL0) return false, while GoalBalanced, GoalStorageDense, and
-// compatible GoalAuto intents return true.
 // effectiveGoal returns the semantic Goal governing intent after applying
 // explicit Off/ModeOff checks and valid non-Auto BalanceProfile precedence
 // (matching Resolve).
@@ -937,6 +932,11 @@ func effectiveGoal(intent Intent) CompressionGoal {
 	return intent.Goal
 }
 
+// AllowsDict reports whether dictionary compression is permitted for intent.
+// Goals that forbid dictionary overhead (GoalOff, GoalReadLatency,
+// GoalWriteSpeed) and tiers that never use dictionaries (TierGen0CommandWAL,
+// TierGen0ColumnL0) return false, while GoalBalanced, GoalStorageDense, and
+// compatible GoalAuto intents return true.
 func AllowsDict(intent Intent) bool {
 	dec := Resolve(intent, StreamObservation{})
 	if !dec.Enabled {

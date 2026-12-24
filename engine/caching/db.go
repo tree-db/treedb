@@ -25558,12 +25558,13 @@ func vlogGenerationRewriteMinStaleBytesCapRatio(minStaleRatio float64) float64 {
 	if minStaleRatio > 0 {
 		return minStaleRatio
 	}
-	// Below vlogGenerationRewriteEfficacyMinTotalBytes, generic passes
-	// intentionally disable the stale-ratio floor (minStaleRatio == 0). Keep
+	// Below vlogGenerationRewriteEfficacyMinTotalBytes, generic passes disable
+	// the separate stale-ratio check (minStaleRatio == 0). Keep
 	// MinSegmentStaleBytes at vlogGenerationRewriteMinSegmentStaleBytes (8 MiB)
-	// for contract parity, but cap the effective per-segment floor to 1 byte so
-	// small-DB explicit triggers are not rejected by an uncapped 8 MiB floor.
-	return math.Exp2(-62)
+	// capped at 0.25 of each segment's size so small stale-bearing segments
+	// (e.g., 1/3 stale 288 KiB test segments) are admitted while large
+	// nearly-live segments (>= 32 MiB) still require the full 8 MiB floor.
+	return 0.25
 }
 
 func filterVlogGenerationRewriteChunkLedgerByQuality(chunks []backenddb.ValueLogRewritePlanChunk, minStaleRatio float64, minStaleBytes int64) []backenddb.ValueLogRewritePlanChunk {

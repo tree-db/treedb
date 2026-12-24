@@ -1445,8 +1445,20 @@ func TestFilterVlogGenerationRewriteLedgerByQuality_CapsAbsoluteFloorByRatio(t *
 		t.Fatalf("chunk filtered=%+v want only FileID=21", filteredChunks)
 	}
 
-	if gotCap := effectiveVlogGenerationRewriteMinStaleBytes(288<<10, vlogGenerationRewriteMinSegmentStaleBytes, vlogGenerationRewriteMinStaleBytesCapRatio(0)); gotCap != 1 {
-		t.Fatalf("effective min stale bytes with zero ratio=%d want 1", gotCap)
+	// Below 512 MiB (minStaleRatio == 0), keep a meaningful positive byte-floor
+	// cap (0.25): admit small stale-bearing segments while rejecting large
+	// nearly-live ones (>= 32 MiB retains the full 8 MiB floor).
+	zeroRatioCap := vlogGenerationRewriteMinStaleBytesCapRatio(0)
+	if zeroRatioCap != 0.25 {
+		t.Fatalf("zero ratio cap=%v want 0.25", zeroRatioCap)
+	}
+	smallCap := effectiveVlogGenerationRewriteMinStaleBytes(288<<10, vlogGenerationRewriteMinSegmentStaleBytes, zeroRatioCap)
+	if smallCap != 72<<10 {
+		t.Fatalf("effective min stale bytes for 288 KiB segment=%d want %d", smallCap, 72<<10)
+	}
+	largeCap := effectiveVlogGenerationRewriteMinStaleBytes(64<<20, vlogGenerationRewriteMinSegmentStaleBytes, zeroRatioCap)
+	if largeCap != vlogGenerationRewriteMinSegmentStaleBytes {
+		t.Fatalf("effective min stale bytes for 64 MiB segment=%d want %d", largeCap, vlogGenerationRewriteMinSegmentStaleBytes)
 	}
 }
 

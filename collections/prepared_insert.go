@@ -428,7 +428,7 @@ func preparedDeclaredBackingBytes(rows []columnDeclaredRow, stringBackingBytes i
 		for j := range rows[i].Values {
 			v := &rows[i].Values[j]
 			owned += int64(cap(v.Float32Vector)*4 + cap(v.DenseNumericVector) +
-				cap(v.Uint32List)*4 + cap(v.AdjacencyList)*4 + cap(v.Bytes) + cap(v.StringBytes))
+				cap(v.Uint32List)*4 + cap(v.StringList)*16 + cap(v.AdjacencyList)*4 + cap(v.Bytes) + cap(v.StringBytes))
 		}
 	}
 	return owned

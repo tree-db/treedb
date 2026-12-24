@@ -68,8 +68,9 @@ func TestColumnPartImage_PolicyStampRoundTripAndReservedReject(t *testing.T) {
 		t.Fatal("expected error for TierCode=8")
 	}
 
-	// Reserved bits 10..14 (0x7C00) with bit 15 == 1 must fail closed.
-	for bit := uint(10); bit <= 14; bit++ {
+	// Reserved bits 11..14 (0x7800) with bit 15 == 1 must fail closed.
+	// Bit 10 (0x0400) is allocated to columnPartImageFlagStringList.
+	for bit := uint(11); bit <= 14; bit++ {
 		badFlags := uint16(0x8000) | (1 << bit) | columnPartImageFlagAutoCodecProfileBalanced
 		_, _, err := DecodeColumnPartImagePolicyStampFlags(badFlags)
 		if err == nil || !strings.Contains(err.Error(), "unsupported TCIM policy stamp flags") {
@@ -127,10 +128,10 @@ func TestColumnPartImage_PolicyStampRoundTripAndReservedReject(t *testing.T) {
 		t.Fatalf("parsed image PolicyStamp=%+v want %+v", parsed.PolicyStamp, wantStamp)
 	}
 
-	// Mutate reserved bit 10 in headerFlags [6:8] and verify ParseColumnPartImage fails closed.
+	// Mutate reserved bit 11 in headerFlags [6:8] and verify ParseColumnPartImage fails closed.
 	corrupt := append([]byte(nil), img.Bytes...)
 	hdrFlags := binary.LittleEndian.Uint16(corrupt[6:8])
-	binary.LittleEndian.PutUint16(corrupt[6:8], hdrFlags|0x0400)
+	binary.LittleEndian.PutUint16(corrupt[6:8], hdrFlags|0x0800)
 	if _, err := ParseColumnPartImage(corrupt); err == nil || !strings.Contains(err.Error(), "unsupported TCIM policy stamp flags") {
 		t.Fatalf("corrupt reserved bit: got err=%v, want unsupported TCIM policy stamp flags", err)
 	}

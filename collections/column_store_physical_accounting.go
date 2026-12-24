@@ -761,6 +761,11 @@ func skipColumnStoreRowAssetValuePayload(cur *manifestCursor, col ColumnStoreCol
 		cur.skipDenseNumericVectorBytesWithExpectedLength(col)
 	case ColumnStoreValueUint32List, ColumnStoreValueAdjacencyList:
 		cur.skipUint32Slice()
+	case ColumnStoreValueStringList:
+		n := cur.u32()
+		for i := uint32(0); i < n && cur.err == nil; i++ {
+			_ = cur.stringBytes()
+		}
 	default:
 		return fmt.Errorf("unsupported column physical value type %q", col.ValueType)
 	}

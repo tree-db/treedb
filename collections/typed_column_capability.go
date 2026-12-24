@@ -72,7 +72,7 @@ func typedColumnProductionDefinitionForField(field TypedStorageField) (typedcolu
 		switch field.ValueType {
 		case ColumnStoreValueBool, ColumnStoreValueInt64, ColumnStoreValueFloat32, ColumnStoreValueDouble, ColumnStoreValueString:
 			mapping.Encoding = typedcolumn.EncodingNullableInt64
-		case ColumnStoreValueFloat32Vector, ColumnStoreValueUint32List, ColumnStoreValueBytes, ColumnStoreValueAdjacencyList,
+		case ColumnStoreValueFloat32Vector, ColumnStoreValueUint32List, ColumnStoreValueStringList, ColumnStoreValueBytes, ColumnStoreValueAdjacencyList,
 			ColumnStoreValueByteVector, ColumnStoreValuePackedBitVector, ColumnStoreValuePackedUint2Vector, ColumnStoreValuePackedUint4Vector,
 			ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueInt16, ColumnStoreValueUint16, ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64, ColumnStoreValueFloat16, ColumnStoreValueBFloat16,
 			ColumnStoreValueUint8Vector, ColumnStoreValueInt8Vector, ColumnStoreValueUint16Vector, ColumnStoreValueInt16Vector, ColumnStoreValueUint32Vector, ColumnStoreValueInt32Vector, ColumnStoreValueUint64Vector, ColumnStoreValueInt64Vector, ColumnStoreValueFloat16Vector, ColumnStoreValueBFloat16Vector, ColumnStoreValueFloat64Vector:
@@ -146,6 +146,18 @@ func typedColumnProductionDefinitionForField(field TypedStorageField) (typedcolu
 		}
 		if field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault {
 			return typedcolumn.ColumnDefinition{}, fmt.Errorf("%w: uint32_list fixed_width_encoding is unsupported", errTypedColumnAdapterUnsupportedType)
+		}
+		def.Encoding = typedcolumn.EncodingRawUint32OffsetsList
+		def.FixedWidthElements = 0
+	case ColumnStoreValueStringList:
+		if field.AdjacencyDegree != 0 {
+			return typedcolumn.ColumnDefinition{}, fmt.Errorf("%w: string_list adjacency_degree=%d must be zero", errTypedColumnAdapterUnsupportedType, field.AdjacencyDegree)
+		}
+		if field.AdjacencyLayout != "" {
+			return typedcolumn.ColumnDefinition{}, fmt.Errorf("%w: string_list must not set adjacency_layout %q", errTypedColumnAdapterUnsupportedType, field.AdjacencyLayout)
+		}
+		if field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault {
+			return typedcolumn.ColumnDefinition{}, fmt.Errorf("%w: string_list fixed_width_encoding is unsupported", errTypedColumnAdapterUnsupportedType)
 		}
 		def.Encoding = typedcolumn.EncodingRawUint32OffsetsList
 		def.FixedWidthElements = 0
@@ -270,6 +282,14 @@ func validateTypedColumnProductionDefinition(field TypedStorageField, def typedc
 			err = e
 		} else if def.FixedWidthElements != 0 {
 			err = fmt.Errorf("%w: uint32_list field %q requires fixed_width_elements=0", errTypedColumnProductionLayoutUnsupported, field.Path)
+		}
+	case ColumnStoreValueStringList:
+		if field.Nullable {
+			err = fmt.Errorf("%w: nullable string_list field %q is unsupported", errTypedColumnProductionLayoutUnsupported, field.Path)
+		} else if e := requireTypedColumnProductionTypeEncoding(field, def, typedcolumn.ColumnTypeStringList, typedcolumn.EncodingRawUint32OffsetsList); e != nil {
+			err = e
+		} else if def.FixedWidthElements != 0 {
+			err = fmt.Errorf("%w: string_list field %q requires fixed_width_elements=0", errTypedColumnProductionLayoutUnsupported, field.Path)
 		}
 	case ColumnStoreValueBytes:
 		if field.Nullable {

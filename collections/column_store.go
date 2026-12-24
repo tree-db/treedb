@@ -95,6 +95,7 @@ const (
 	ColumnStoreValuePackedUint2Vector ColumnStoreValueType = "packed_uint2_vector"
 	ColumnStoreValuePackedUint4Vector ColumnStoreValueType = "packed_uint4_vector"
 	ColumnStoreValueUint32List        ColumnStoreValueType = "uint32_list"
+	ColumnStoreValueStringList        ColumnStoreValueType = "string_list"
 	ColumnStoreValueBytes             ColumnStoreValueType = "bytes"
 	// AdjacencyList is the current compatibility name for graph adjacency data.
 	// It must not become the target variable-list datastore primitive; #1984/#1985
@@ -767,6 +768,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		if bitsPerElement, ok := columnStorePackedUintVectorBits(out.Columns[i].ValueType); ok && out.Columns[i].BitsPerElement == 0 {
 			out.Columns[i].BitsPerElement = bitsPerElement
 		}
+		if out.Columns[i].ValueType == ColumnStoreValueStringList {
+			out.Columns[i].Dictionary = true
+		}
 	}
 	for i := range out.SortKey {
 		sk := &out.SortKey[i]
@@ -984,6 +988,23 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 				return fmt.Errorf("collections: invalid column %q fixed_width_encoding: unsupported for value_type %q", col.Name, valueType)
 			}
 		}
+		if valueType == ColumnStoreValueStringList {
+			if col.Nullable {
+				return fmt.Errorf("collections: invalid column %q nullable string_list is unsupported", col.Name)
+			}
+			if owner != TypedStorageOwnerColumnPart {
+				return fmt.Errorf("collections: invalid column %q string_list requires owner %q", col.Name, TypedStorageOwnerColumnPart)
+			}
+			if col.AdjacencyDegree != 0 {
+				return fmt.Errorf("collections: invalid column %q adjacency_degree: only adjacency_list columns may set adjacency_degree", col.Name)
+			}
+			if adjacencyLayout != ColumnAdjacencyListLayoutFixedDense {
+				return fmt.Errorf("collections: invalid column %q adjacency_layout: only adjacency_list columns may set adjacency_layout", col.Name)
+			}
+			if fixedWidthEncoding != ColumnFixedWidthEncodingDefault {
+				return fmt.Errorf("collections: invalid column %q fixed_width_encoding: unsupported for value_type %q", col.Name, valueType)
+			}
+		}
 		if valueType == ColumnStoreValueBytes {
 			if col.Nullable {
 				return fmt.Errorf("collections: invalid column %q nullable bytes is unsupported", col.Name)
@@ -1036,7 +1057,7 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 		} else if col.AdjacencyDegree != 0 {
 			return fmt.Errorf("collections: invalid column %q adjacency_degree: only adjacency_list columns may set adjacency_degree", col.Name)
 		}
-		if col.Dictionary && valueType != ColumnStoreValueString {
+		if col.Dictionary && valueType != ColumnStoreValueString && valueType != ColumnStoreValueStringList {
 			return fmt.Errorf("collections: invalid column %q dictionary: unsupported for value_type %q", col.Name, valueType)
 		}
 		if _, ok := columnNames[col.Name]; ok {
@@ -1241,7 +1262,7 @@ func normalizeColumnStoreValueType(valueType ColumnStoreValueType) (ColumnStoreV
 		ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueInt16, ColumnStoreValueUint16, ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64, ColumnStoreValueFloat16, ColumnStoreValueBFloat16,
 		ColumnStoreValueUint8Vector, ColumnStoreValueInt8Vector, ColumnStoreValueUint16Vector, ColumnStoreValueInt16Vector, ColumnStoreValueUint32Vector, ColumnStoreValueInt32Vector, ColumnStoreValueUint64Vector, ColumnStoreValueInt64Vector, ColumnStoreValueFloat16Vector, ColumnStoreValueBFloat16Vector, ColumnStoreValueFloat32Vector, ColumnStoreValueFloat64Vector,
 		ColumnStoreValueByteVector, ColumnStoreValuePackedBitVector, ColumnStoreValuePackedUint2Vector, ColumnStoreValuePackedUint4Vector,
-		ColumnStoreValueUint32List, ColumnStoreValueBytes, ColumnStoreValueAdjacencyList:
+		ColumnStoreValueUint32List, ColumnStoreValueStringList, ColumnStoreValueBytes, ColumnStoreValueAdjacencyList:
 		return valueType, nil
 	case "":
 		return "", errors.New("value_type is required")
@@ -1315,7 +1336,7 @@ func columnStoreValueTypeHasScalarFixedWidthPayload(valueType ColumnStoreValueTy
 }
 
 func columnStoreValueTypeSupportsDictionary(valueType ColumnStoreValueType) bool {
-	return valueType == ColumnStoreValueString
+	return valueType == ColumnStoreValueString || valueType == ColumnStoreValueStringList
 }
 
 func columnStoreValueTypeSupportsSort(valueType ColumnStoreValueType) bool {
@@ -1388,7 +1409,7 @@ func validateColumnAggregateMetadataPhysicalSpec(aggregate ColumnAggregateMetada
 		if !ok {
 			return fmt.Errorf("collections: aggregate metadata %q references unknown column %q", aggregate.Name, aggregate.Column)
 		}
-		if valueType == ColumnStoreValueFloat32Vector || columnStoreValueTypeIsDenseNumericVector(valueType) || valueType == ColumnStoreValueUint32List || valueType == ColumnStoreValueBytes || valueType == ColumnStoreValueAdjacencyList {
+		if valueType == ColumnStoreValueFloat32Vector || columnStoreValueTypeIsDenseNumericVector(valueType) || valueType == ColumnStoreValueUint32List || valueType == ColumnStoreValueStringList || valueType == ColumnStoreValueBytes || valueType == ColumnStoreValueAdjacencyList {
 			return fmt.Errorf("collections: aggregate metadata %q kind %q does not support value_type %q", aggregate.Name, aggregate.Kind, valueType)
 		}
 		if aggregate.GroupColumn == "" {
@@ -1417,7 +1438,7 @@ func validateColumnAggregateMetadataPhysicalSpec(aggregate ColumnAggregateMetada
 		if !ok {
 			return fmt.Errorf("collections: aggregate metadata %q references unknown column %q", aggregate.Name, aggregate.Column)
 		}
-		if valueType == ColumnStoreValueFloat32Vector || columnStoreValueTypeIsDenseNumericVector(valueType) || valueType == ColumnStoreValueUint32List || valueType == ColumnStoreValueBytes || valueType == ColumnStoreValueAdjacencyList {
+		if valueType == ColumnStoreValueFloat32Vector || columnStoreValueTypeIsDenseNumericVector(valueType) || valueType == ColumnStoreValueUint32List || valueType == ColumnStoreValueStringList || valueType == ColumnStoreValueBytes || valueType == ColumnStoreValueAdjacencyList {
 			return fmt.Errorf("collections: aggregate metadata %q kind %q does not support value_type %q", aggregate.Name, aggregate.Kind, valueType)
 		}
 	}
@@ -2056,6 +2077,12 @@ func canonicalizeColumnStoreColumnForReconcile(col ColumnStoreColumn) (ColumnSto
 	}
 	if !columnStoreValueTypeIsPackedUintVector(out.ValueType) && out.BitsPerElement != 0 {
 		return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q bits_per_element: only packed_uint vector columns may set bits_per_element", col.Name)
+	}
+	if out.ValueType == ColumnStoreValueStringList {
+		if out.Nullable {
+			return ColumnStoreColumn{}, fmt.Errorf("collections: invalid column %q nullable string_list is unsupported", col.Name)
+		}
+		out.Dictionary = true
 	}
 	return out, nil
 }

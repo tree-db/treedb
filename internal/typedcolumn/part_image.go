@@ -35,7 +35,8 @@ const (
 	columnPartImageFlagPolicyTierMask  uint16 = 0x0380
 	columnPartImagePolicyTierMax       uint8  = 7
 
-	columnPartImageFlagPolicyReservedMask uint16 = 0x7C00
+	columnPartImageFlagStringList         uint16 = 0x0400 // bit 10: part contains ColumnTypeStringList column(s)
+	columnPartImageFlagPolicyReservedMask uint16 = 0x7800 // bits 11..14
 	columnPartImageFlagHasPolicyStampV1   uint16 = 0x8000
 )
 
@@ -88,8 +89,8 @@ func EncodeColumnPartImagePolicyStampFlags(stamp ColumnPartImagePolicyStamp, leg
 
 // DecodeColumnPartImagePolicyStampFlags decodes TCIM v4 headerFlags into a
 // ColumnPartImagePolicyStamp and legacy 2-bit AutoCodecProfile name. Images
-// with bit 15 == 1 and any reserved bit (bits 10..14, mask 0x7C00) set fail
-// closed.
+// with bit 15 == 1 and any reserved bit (bits 11..14, mask 0x7800) set fail
+// closed. Bit 10 (columnPartImageFlagStringList) is an allocated feature flag.
 func DecodeColumnPartImagePolicyStampFlags(flags uint16) (ColumnPartImagePolicyStamp, string, error) {
 	legacyProfile := decodeColumnPartImageAutoCodecProfileFlag(flags)
 	if flags&columnPartImageFlagHasPolicyStampV1 == 0 {
@@ -174,6 +175,18 @@ func columnPartImageEffectivePolicyStamp(part *ColumnPart, opts ColumnPartImageO
 	}
 }
 
+func partHasStringListColumn(part *ColumnPart) bool {
+	if part == nil {
+		return false
+	}
+	for _, col := range part.Descriptor.Columns {
+		if col.Type == ColumnTypeStringList {
+			return true
+		}
+	}
+	return false
+}
+
 func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageOptions) (uint16, string, error) {
 	var flags uint16
 	var legacyProfile string
@@ -194,6 +207,9 @@ func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageO
 		if err != nil {
 			return 0, "", err
 		}
+	}
+	if partHasStringListColumn(part) {
+		flags |= columnPartImageFlagStringList
 	}
 	return flags, legacyProfile, nil
 }
@@ -350,6 +366,7 @@ type ColumnPartImage struct {
 	Version          uint16                     `json:"version"`
 	AutoCodecProfile string                     `json:"auto_codec_profile,omitempty"`
 	PolicyStamp      ColumnPartImagePolicyStamp `json:"policy_stamp,omitempty"`
+	HasStringList    bool                       `json:"has_string_list,omitempty"`
 	PartID           uint64                     `json:"part_id"`
 	Rows             int                        `json:"rows"`
 	ManifestBytes    int                        `json:"manifest_bytes"`
@@ -1051,6 +1068,7 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 		Version:          columnPartImageVersion,
 		AutoCodecProfile: autoProfile,
 		PolicyStamp:      columnPartImageEffectivePolicyStamp(b.part, b.opts),
+		HasStringList:    partHasStringListColumn(b.part),
 		PartID:           b.part.Descriptor.PartID,
 		Rows:             b.part.Descriptor.RowCount,
 		ManifestBytes:    len(manifest),
@@ -1174,7 +1192,7 @@ func (b *columnPartImageBuilder) addDescriptorSection() error {
 					return fmt.Errorf("typedcolumn: descriptor column %s type=%s requires encoding=%s", column.Name, column.Type, wantEncoding)
 				}
 			}
-		case ColumnTypeUint32List:
+		case ColumnTypeUint32List, ColumnTypeStringList:
 			if column.BitsPerElement != 0 {
 				return fmt.Errorf("typedcolumn: descriptor column %s type=%s requires bits_per_element=0", column.Name, column.Type)
 			}
@@ -2004,9 +2022,9 @@ func dictionaryCodecRegistry() (*compresspolicy.CodecRegistry, *[3][5]compresspo
 				large.PriorEncodeNsPerKiB += encAdders[rep]
 				large.PriorDecodeNsPerKiB += decAdders[rep]
 				desc := compresspolicy.CodecDescriptor{
-					Name:              "dict_" + repNames[rep] + "_" + baseDesc.Name,
-					OrderRank:         uint16(100 + rep*10 + ci),
-					LegalStreams:      compresspolicy.StreamMaskColumn,
+					Name:         "dict_" + repNames[rep] + "_" + baseDesc.Name,
+					OrderRank:    uint16(100 + rep*10 + ci),
+					LegalStreams: compresspolicy.StreamMaskColumn,
 					// Leave MaxBlockBytes unset (0): obs.RawBytes holds the
 					// shared denseRawLen baseline for ratio scoring, built-in
 					// ZSTD's 1 MiB vlog cap does not apply to typedcolumn
@@ -3194,6 +3212,8 @@ func columnTypeCode(t ColumnType) (uint16, error) {
 		return 7, nil
 	case ColumnTypeUint32List:
 		return 8, nil
+	case ColumnTypeStringList:
+		return 34, nil
 	case ColumnTypeBytes:
 		return 9, nil
 	case ColumnTypeInt8:

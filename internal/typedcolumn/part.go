@@ -56,6 +56,7 @@ const (
 	ColumnTypePackedUint2Vector ColumnType = "packed_uint2_vector"
 	ColumnTypePackedUint4Vector ColumnType = "packed_uint4_vector"
 	ColumnTypeUint32List        ColumnType = "uint32_list"
+	ColumnTypeStringList        ColumnType = "string_list"
 	ColumnTypeBytes             ColumnType = "bytes"
 	ColumnTypeAdjacencyList     ColumnType = "adjacency_list"
 )
@@ -1297,6 +1298,25 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Compression != CompressionNone {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: uint32_list column %s requires uncompressed offsets-list sections", def.Name)
 		}
+	case ColumnTypeStringList:
+		if def.Encoding == 0 {
+			def.Encoding = EncodingRawUint32OffsetsList
+		}
+		if def.Encoding != EncodingRawUint32OffsetsList {
+			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported string_list encoding %s for %s", def.Encoding, def.Name)
+		}
+		if def.FixedWidthElements != 0 {
+			return ColumnDefinition{}, fmt.Errorf("typedcolumn: string_list column %s requires fixed-width elements=0", def.Name)
+		}
+		if def.BitsPerElement != 0 {
+			return ColumnDefinition{}, fmt.Errorf("typedcolumn: string_list column %s requires bits_per_element=0", def.Name)
+		}
+		if def.Cardinality > maxCodeCardinality {
+			return ColumnDefinition{}, fmt.Errorf("typedcolumn: string_list column %s cardinality %d exceeds cap %d", def.Name, def.Cardinality, maxCodeCardinality)
+		}
+		if def.Compression != CompressionNone {
+			return ColumnDefinition{}, fmt.Errorf("typedcolumn: string_list column %s requires uncompressed offsets-list sections", def.Name)
+		}
 	case ColumnTypeBytes:
 		if def.Encoding == 0 {
 			def.Encoding = EncodingRawBytesOffsets
@@ -1341,7 +1361,7 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 	default:
 		return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported column type %s for %s", def.Type, def.Name)
 	}
-	if !IsDenseFixedWidthVectorColumnType(def.Type) && !IsPackedUintVectorColumnType(def.Type) && def.Type != ColumnTypeFixedBytes && def.Type != ColumnTypeAdjacencyList && def.Type != ColumnTypeUint32List && def.Type != ColumnTypeBytes && def.FixedWidthElements != 0 {
+	if !IsDenseFixedWidthVectorColumnType(def.Type) && !IsPackedUintVectorColumnType(def.Type) && def.Type != ColumnTypeFixedBytes && def.Type != ColumnTypeAdjacencyList && def.Type != ColumnTypeUint32List && def.Type != ColumnTypeStringList && def.Type != ColumnTypeBytes && def.FixedWidthElements != 0 {
 		return ColumnDefinition{}, fmt.Errorf("typedcolumn: scalar column %s has fixed-width elements=%d", def.Name, def.FixedWidthElements)
 	}
 	if !IsPackedUintVectorColumnType(def.Type) && def.BitsPerElement != 0 {
@@ -1558,13 +1578,26 @@ func validateBatch(batch Batch, defs []ColumnDefinition) (int, error) {
 			if values.Rows != rows {
 				return 0, fmt.Errorf("typedcolumn: column %s rows=%d want=%d", def.Name, values.Rows, rows)
 			}
-		case ColumnTypeUint32List:
+		case ColumnTypeUint32List, ColumnTypeStringList:
 			list, ok := batch.Uint32OffsetsLists[def.Name]
 			if !ok {
-				return 0, fmt.Errorf("typedcolumn: missing uint32_list offsets-list column %s", def.Name)
+				return 0, fmt.Errorf("typedcolumn: missing %s offsets-list column %s", def.Type, def.Name)
 			}
 			if err := ValidateRawUint32OffsetsListShape(list.Rows, list.Offsets, uint64(len(list.Values))); err != nil {
 				return 0, fmt.Errorf("typedcolumn: column %s: %w", def.Name, err)
+			}
+			if def.Type == ColumnTypeStringList {
+				if def.Cardinality == 0 {
+					if len(list.Values) != 0 {
+						return 0, fmt.Errorf("typedcolumn: string_list column %s has %d codes with cardinality 0", def.Name, len(list.Values))
+					}
+				} else {
+					for idx, code := range list.Values {
+						if code >= def.Cardinality {
+							return 0, fmt.Errorf("typedcolumn: string_list column %s code[%d]=%d outside cardinality %d", def.Name, idx, code, def.Cardinality)
+						}
+					}
+				}
 			}
 			columnRows := list.Rows
 			if rows == 0 {
@@ -1819,7 +1852,7 @@ func batchAllowsZeroRowsForOffsetsList(batch Batch, defs []ColumnDefinition) boo
 	hasOffsetsList := false
 	for _, def := range defs {
 		switch def.Type {
-		case ColumnTypeUint32List, ColumnTypeAdjacencyList:
+		case ColumnTypeUint32List, ColumnTypeStringList, ColumnTypeAdjacencyList:
 			if def.Encoding != EncodingRawUint32OffsetsList {
 				return false
 			}
@@ -2798,7 +2831,7 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 			return EncodedGranule{}, err
 		}
 		return b.builder.BuildPackedUint(values, end-start, def.FixedWidthElements, def.BitsPerElement)
-	case ColumnTypeUint32List:
+	case ColumnTypeUint32List, ColumnTypeStringList:
 		list, err := b.gatherUint32OffsetsList(batch.Uint32OffsetsLists[def.Name], start, end)
 		if err != nil {
 			return EncodedGranule{}, err

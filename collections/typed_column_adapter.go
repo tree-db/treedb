@@ -583,6 +583,7 @@ func typedColumnAdapterTypeMatrix() []typedColumnAdapterTypeMapping {
 		{ValueType: ColumnStoreValuePackedUint2Vector, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypePackedUint2Vector, Encoding: typedcolumn.EncodingRawPackedUint2Vector, Reason: "stored as row-major packed 2-bit unsigned code vector sections with zero padding"},
 		{ValueType: ColumnStoreValuePackedUint4Vector, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypePackedUint4Vector, Encoding: typedcolumn.EncodingRawPackedUint4Vector, Reason: "stored as row-major packed 4-bit unsigned code vector sections with zero padding"},
 		{ValueType: ColumnStoreValueUint32List, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypeUint32List, Encoding: typedcolumn.EncodingRawUint32OffsetsList, Reason: "stored as generic non-null uint32_list sections with uint64 offsets plus flattened uint32 values"},
+		{ValueType: ColumnStoreValueStringList, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypeStringList, Encoding: typedcolumn.EncodingRawUint32OffsetsList, Reason: "stored as non-null dictionary-encoded string_list sections with uint64 offsets plus uint32 dictionary codes"},
 		{ValueType: ColumnStoreValueBytes, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypeBytes, Encoding: typedcolumn.EncodingRawBytesOffsets, Reason: "stored as generic non-null bytes sections with uint64 offsets plus exact opaque payload bytes"},
 		{ValueType: ColumnStoreValueAdjacencyList, Status: typedColumnAdapterRepresented, ColumnType: typedcolumn.ColumnTypeAdjacencyList, Encoding: typedcolumn.EncodingRawUint32Dense, Reason: "stored as fixed-degree dense little-endian uint32 sections by default; explicit adjacency_layout uint32_offsets_list selects the variable offsets-list writer/fallback/direct reader"},
 	}
@@ -1060,6 +1061,7 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 			typedcolumn.ColumnTypeFixedBytes,
 			typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector,
 			typedcolumn.ColumnTypeUint32List,
+			typedcolumn.ColumnTypeStringList,
 			typedcolumn.ColumnTypeBytes,
 			typedcolumn.ColumnTypeInt8,
 			typedcolumn.ColumnTypeUint8,
@@ -1179,7 +1181,7 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 				batch.PackedUintColumns = make(map[string]typedcolumn.PackedUintRows)
 			}
 			batch.PackedUintColumns[column.Definition.Name] = typedcolumn.PackedUintRows{Rows: rowCount, ElementsPerRow: column.Definition.FixedWidthElements, BitsPerElement: bitsPerElement, BytesPerRow: rowBytes, Values: make([]byte, bytes)}
-		case typedcolumn.ColumnTypeUint32List:
+		case typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeStringList:
 			if batch.Uint32OffsetsLists == nil {
 				batch.Uint32OffsetsLists = make(map[string]typedcolumn.RawUint32OffsetsList)
 			}
@@ -1356,6 +1358,20 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			list := batch.Uint32OffsetsLists[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				updated, err := encodeTypedColumnAdapterUint32ListValue(list, rowIdx, column, rows[rowIdx].Values[valueIdx])
+				if err != nil {
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+				}
+				list = updated
+			}
+			wb.u32List = &list
+		case typedcolumn.ColumnTypeStringList:
+			list := batch.Uint32OffsetsLists[colName]
+			state := stringDictionaryStates[columnIdx]
+			if state == nil {
+				return wb, fmt.Errorf("collections: typed-column adapter missing string_list dictionary build state for %q", column.Field.Path)
+			}
+			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+				updated, err := encodeTypedColumnAdapterStringListValue(list, rowIdx, column, rows[rowIdx].Values[valueIdx], state)
 				if err != nil {
 					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
@@ -1639,6 +1655,17 @@ func fillTypedColumnAdapterBatchFromGenericSource(
 			case typedcolumn.ColumnTypeUint32List:
 				list := batch.Uint32OffsetsLists[column.Definition.Name]
 				updated, err := encodeTypedColumnAdapterUint32ListValue(list, rowIdx, column, value)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+				}
+				batch.Uint32OffsetsLists[column.Definition.Name] = updated
+			case typedcolumn.ColumnTypeStringList:
+				list := batch.Uint32OffsetsLists[column.Definition.Name]
+				state := stringDictionaryStates[columnIdx]
+				if state == nil {
+					return fmt.Errorf("collections: typed-column adapter missing string_list dictionary build state for %q", column.Field.Path)
+				}
+				updated, err := encodeTypedColumnAdapterStringListValue(list, rowIdx, column, value, state)
 				if err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
@@ -1946,13 +1973,13 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		return nil, err
 	}
 	for i := range columns {
-		if columns[i].Field.ValueType == ColumnStoreValueString {
+		if columns[i].Field.ValueType == ColumnStoreValueString || columns[i].Field.ValueType == ColumnStoreValueStringList {
 			partColumn, hasPartCol := part.Columns[columns[i].Definition.Name]
 			if !hasPartCol {
 				continue
 			}
 			dict := dictionaries[columns[i].Definition.Name]
-			if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(dict) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", columns[i].Definition.Name)
 			}
 			if err := validateTypedColumnAdapterStringDictionary(columns[i], partColumn.Definition.Cardinality, dict); err != nil {
@@ -2008,7 +2035,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 	}
 	var dictModes map[string]typedcolumn.DictionaryDecodeMode
 	for i := range columns {
-		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+		if !typedColumnAdapterIsDictionaryColumnType(columns[i].Definition.Type) {
 			continue
 		}
 		if part != nil {
@@ -2058,7 +2085,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		return nil, err
 	}
 	for i := range columns {
-		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+		if !typedColumnAdapterIsDictionaryColumnType(columns[i].Definition.Type) {
 			continue
 		}
 		partColumn, hasPartCol := part.Columns[columns[i].Definition.Name]
@@ -2073,7 +2100,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		name := columns[i].Definition.Name
 		if mode.ValuesByCode {
 			valuesByCode := decoded.ValuesByCode[name]
-			if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(valuesByCode) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				if prepareDiagnostics != nil {
 					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 				}
@@ -2096,7 +2123,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		}
 		if mode.Forward {
 			dict := decoded.Forward[name]
-			if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(dict) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				if prepareDiagnostics != nil {
 					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 				}
@@ -2116,7 +2143,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 		}
 		if mode.Reverse {
 			rev := decoded.Reverse[name]
-			if len(rev) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(rev) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				if prepareDiagnostics != nil {
 					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 				}
@@ -7262,6 +7289,32 @@ func (p *typedColumnAdapterPart) scanColumnValues(columnName string) ([]columnDe
 		}
 		return out, nil
 	}
+	if column.Field.ValueType == ColumnStoreValueStringList {
+		list, err := p.Part.StringListColumn(column.Definition.Name, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]columnDeclaredValue, list.Rows)
+		for i := 0; i < list.Rows; i++ {
+			rowCodes, err := list.Row(i)
+			if err != nil {
+				return nil, err
+			}
+			var strVals []string
+			if len(rowCodes) > 0 {
+				strVals = make([]string, len(rowCodes))
+				for j, code := range rowCodes {
+					s, ok := decodeTypedColumnAdapterDictionaryCode(column, int64(code))
+					if !ok {
+						return nil, fmt.Errorf("collections: typed-column adapter string_list row %d code %d missing from dictionary for %q", i, code, column.Definition.Name)
+					}
+					strVals[j] = s
+				}
+			}
+			out[i] = columnDeclaredValue{Type: column.Field.ValueType, Present: true, StringList: strVals}
+		}
+		return out, nil
+	}
 	if column.Field.ValueType == ColumnStoreValueBytes {
 		bytesColumn, err := p.Part.BytesColumn(column.Definition.Name, nil, nil)
 		if err != nil {
@@ -8086,9 +8139,43 @@ func encodeTypedColumnAdapterStringDictionaryValue(column typedColumnAdapterColu
 	return state.temporaryCode(value.String), false, false, nil
 }
 
+func typedColumnAdapterIsDictionaryColumnType(t typedcolumn.ColumnType) bool {
+	return t == typedcolumn.ColumnTypeLowCardinalityCode || t == typedcolumn.ColumnTypeStringList
+}
+
+func typedColumnAdapterAllowsEmptyDictionary(column typedColumnAdapterColumn) bool {
+	return column.Field.Nullable || column.Field.ValueType == ColumnStoreValueStringList
+}
+
+func decodeTypedColumnAdapterDictionaryCode(column typedColumnAdapterColumn, code int64) (string, bool) {
+	if code < 0 {
+		return "", false
+	}
+	if cd := column.cachedProjectedDict; cd != nil && int(code) < cd.count() {
+		return cd.valueAt(int(code))
+	}
+	if int(code) < len(column.DictionaryValuesByCode) {
+		return column.DictionaryValuesByCode[code], true
+	}
+	if column.ReverseDictionary != nil {
+		s, ok := column.ReverseDictionary[code]
+		return s, ok
+	}
+	if len(column.Dictionary) > 0 {
+		for s, c := range column.Dictionary {
+			if c == code {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}
+
 func typedColumnAdapterFusedStringDictionaryColumn(column typedColumnAdapterColumn) bool {
-	return column.Field.ValueType == ColumnStoreValueString &&
-		column.Definition.Type == typedcolumn.ColumnTypeLowCardinalityCode
+	return (column.Field.ValueType == ColumnStoreValueString &&
+		column.Definition.Type == typedcolumn.ColumnTypeLowCardinalityCode) ||
+		(column.Field.ValueType == ColumnStoreValueStringList &&
+			column.Definition.Type == typedcolumn.ColumnTypeStringList)
 }
 
 func encodeTypedColumnAdapterValue(column typedColumnAdapterColumn, value columnDeclaredValue) (int64, error) {
@@ -8285,6 +8372,30 @@ func encodeTypedColumnAdapterUint32ListValue(list typedcolumn.Uint32List, rowIdx
 		return typedcolumn.Uint32List{}, fmt.Errorf("uint32_list column type=%s encoding=%s fixed_width_elements=%d", column.Definition.Type, column.Definition.Encoding, column.Definition.FixedWidthElements)
 	}
 	return appendTypedColumnAdapterUint32ListRow(list, rowIdx, value.Uint32List, "uint32_list")
+}
+
+func encodeTypedColumnAdapterStringListValue(list typedcolumn.Uint32List, rowIdx int, column typedColumnAdapterColumn, value columnDeclaredValue, state *typedColumnAdapterStringDictionaryBuildState) (typedcolumn.Uint32List, error) {
+	if err := validateTypedColumnAdapterDeclaredValue(column, value); err != nil {
+		return typedcolumn.Uint32List{}, err
+	}
+	if column.Definition.Type != typedcolumn.ColumnTypeStringList || column.Definition.Encoding != typedcolumn.EncodingRawUint32OffsetsList || column.Definition.FixedWidthElements != 0 {
+		return typedcolumn.Uint32List{}, fmt.Errorf("string_list column type=%s encoding=%s fixed_width_elements=%d", column.Definition.Type, column.Definition.Encoding, column.Definition.FixedWidthElements)
+	}
+	if rowIdx < 0 || rowIdx >= list.Rows || len(list.Offsets) != list.Rows+1 {
+		return typedcolumn.Uint32List{}, fmt.Errorf("string_list row %d outside rows=%d offsets=%d", rowIdx, list.Rows, len(list.Offsets))
+	}
+	if uint64(len(list.Values)) > uint64(int(^uint(0)>>1))-uint64(len(value.StringList)) {
+		return typedcolumn.Uint32List{}, fmt.Errorf("string_list values overflow")
+	}
+	for _, s := range value.StringList {
+		tmp := state.temporaryCode(s)
+		if tmp < 0 || uint64(tmp) > uint64(^uint32(0)) {
+			return typedcolumn.Uint32List{}, fmt.Errorf("string_list temporary code %d overflows uint32", tmp)
+		}
+		list.Values = append(list.Values, uint32(tmp))
+	}
+	list.Offsets[rowIdx+1] = uint64(len(list.Values))
+	return list, nil
 }
 
 func encodeTypedColumnAdapterAdjacencyOffsetsListValue(list typedcolumn.RawUint32OffsetsList, rowIdx int, column typedColumnAdapterColumn, value columnDeclaredValue) (typedcolumn.RawUint32OffsetsList, error) {
@@ -8644,6 +8755,27 @@ func finalizeTypedColumnAdapterStringDictionaries(opts typedColumnAdapterOptions
 }
 
 func recodeTypedColumnAdapterStringBatchColumn(column typedColumnAdapterColumn, batch typedcolumn.Batch, temporaryToFinal []int64, isIdentity bool) error {
+	if column.Definition.Type == typedcolumn.ColumnTypeStringList {
+		list, ok := batch.Uint32OffsetsLists[column.Definition.Name]
+		if !ok {
+			return fmt.Errorf("collections: typed-column adapter missing string_list batch column %q", column.Definition.Name)
+		}
+		if isIdentity || len(list.Values) == 0 {
+			return nil
+		}
+		limit := int64(len(temporaryToFinal))
+		for idx, temporary := range list.Values {
+			if int64(temporary) >= limit {
+				return fmt.Errorf("collections: typed-column adapter string_list element %d column %q temporary dictionary code %d outside cardinality %d", idx, column.Definition.Name, temporary, len(temporaryToFinal))
+			}
+			finalCode := temporaryToFinal[temporary]
+			if finalCode < 0 || uint64(finalCode) > uint64(^uint32(0)) {
+				return fmt.Errorf("collections: typed-column adapter string_list element %d column %q final code %d overflows uint32", idx, column.Definition.Name, finalCode)
+			}
+			list.Values[idx] = uint32(finalCode)
+		}
+		return nil
+	}
 	values, ok := batch.Columns[column.Definition.Name]
 	if !ok {
 		return fmt.Errorf("collections: typed-column adapter missing string batch column %q", column.Definition.Name)
@@ -8797,7 +8929,7 @@ func typedColumnAdapterDictionaryValueByCode(column typedColumnAdapterColumn, co
 
 func validateTypedColumnAdapterStringDictionary(column typedColumnAdapterColumn, cardinality uint32, dict map[string]int64) error {
 	if cardinality == 0 {
-		if column.Field.Nullable && len(dict) == 0 {
+		if typedColumnAdapterAllowsEmptyDictionary(column) && len(dict) == 0 {
 			return nil
 		}
 		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
@@ -8831,7 +8963,7 @@ func validateTypedColumnAdapterStringDictionary(column typedColumnAdapterColumn,
 
 func validateTypedColumnAdapterStringDictionaryValuesByCode(column typedColumnAdapterColumn, cardinality uint32, valuesByCode []string) error {
 	if cardinality == 0 {
-		if column.Field.Nullable && len(valuesByCode) == 0 {
+		if typedColumnAdapterAllowsEmptyDictionary(column) && len(valuesByCode) == 0 {
 			return nil
 		}
 		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
@@ -8850,7 +8982,7 @@ func validateTypedColumnAdapterStringDictionaryValuesByCode(column typedColumnAd
 func validateTypedColumnAdapterStringDictionaryFlat(column typedColumnAdapterColumn, cardinality uint32, flat typedcolumn.FlatDictionary) error {
 	n := flat.Len()
 	if cardinality == 0 {
-		if column.Field.Nullable && n == 0 {
+		if typedColumnAdapterAllowsEmptyDictionary(column) && n == 0 {
 			return nil
 		}
 		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
@@ -8883,7 +9015,7 @@ func validateTypedColumnAdapterStringDictionaryFlat(column typedColumnAdapterCol
 
 func validateTypedColumnAdapterStringReverseDictionary(column typedColumnAdapterColumn, cardinality uint32, reverse map[int64]string) error {
 	if cardinality == 0 {
-		if column.Field.Nullable && len(reverse) == 0 {
+		if typedColumnAdapterAllowsEmptyDictionary(column) && len(reverse) == 0 {
 			return nil
 		}
 		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
@@ -8953,7 +9085,7 @@ func validateTypedColumnAdapterMetadataForPart(dictionaries map[string]map[strin
 		if !typedColumnAdapterMetadataHasEntry(metadata, column.Definition.Name, typedColumnAdapterMetadataValueTypeMark, string(column.Field.ValueType)) {
 			return fmt.Errorf("collections: typed-column adapter image value type metadata mismatch for column %q", column.Definition.Name)
 		}
-		if column.Field.ValueType == ColumnStoreValueString {
+		if column.Field.ValueType == ColumnStoreValueString || column.Field.ValueType == ColumnStoreValueStringList {
 			if !typedColumnAdapterMetadataEntryExists(metadata, *column, typedColumnAdapterMetadataDictionaryIdentityMark, typedColumnAdapterStringDictionaryIdentity) {
 				return fmt.Errorf("collections: typed-column adapter image dictionary identity metadata mismatch for column %q", column.Definition.Name)
 			}
@@ -8984,7 +9116,7 @@ func typedColumnAdapterDictionaries(columns []typedColumnAdapterColumn) map[stri
 	for _, column := range columns {
 		metadata[typedColumnAdapterMetadataKey(column)] = metadataCode
 		metadataCode++
-		if column.Field.ValueType == ColumnStoreValueString {
+		if column.Field.ValueType == ColumnStoreValueString || column.Field.ValueType == ColumnStoreValueStringList {
 			metadata[typedColumnAdapterMetadataEntryKey(column, typedColumnAdapterMetadataDictionaryIdentityMark, typedColumnAdapterStringDictionaryIdentity)] = metadataCode
 			metadataCode++
 			metadata[typedColumnAdapterMetadataEntryKey(column, typedColumnAdapterMetadataDictionaryOrderMark, typedColumnAdapterStringDictionaryOrder)] = metadataCode
@@ -11337,7 +11469,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 	)
 
 	processCol := func(i int, mode typedColumnAdapterDictionaryMode) {
-		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+		if !typedColumnAdapterIsDictionaryColumnType(columns[i].Definition.Type) {
 			return
 		}
 		name := columns[i].Definition.Name
@@ -11347,6 +11479,11 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		}
 		partColumn, hasPartCol := part.Columns[name]
 		if !hasPartCol {
+			return
+		}
+		if partColumn.Definition.Cardinality == 0 && typedColumnAdapterAllowsEmptyDictionary(columns[i]) {
+			colMut := parsed.part.columnMutPtrByIndex(i)
+			colMut.Definition.Cardinality = 0
 			return
 		}
 		colID := cache.internCol(name)
@@ -11419,7 +11556,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		}
 	} else {
 		for i := range columns {
-			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+			if !typedColumnAdapterIsDictionaryColumnType(columns[i].Definition.Type) {
 				continue
 			}
 			name := columns[i].Definition.Name
@@ -11476,7 +11613,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			var hasFlat bool
 			flat, hasFlat = decoded.FlatValuesByCode[name]
 			if hasFlat {
-				if flat.Len() == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+				if flat.Len() == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 					return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
 				}
 				if err := validateTypedColumnAdapterStringDictionaryFlat(columns[i], partColumn.Definition.Cardinality, flat); err != nil {
@@ -11485,7 +11622,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 				knownSorted = true
 			} else {
 				valuesByCode = decoded.ValuesByCode[name]
-				if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+				if len(valuesByCode) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 					return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
 				}
 				if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
@@ -11500,7 +11637,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		} else if mode.Forward {
 			fwd = decoded.Forward[name]
-			if len(fwd) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(fwd) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
 			}
 			if err := validateTypedColumnAdapterStringDictionary(columns[i], partColumn.Definition.Cardinality, fwd); err != nil {
@@ -11511,7 +11648,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		} else if mode.Reverse {
 			rev = decoded.Reverse[name]
-			if len(rev) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+			if len(rev) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(columns[i]) && partColumn.Definition.Cardinality == 0) {
 				return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
 			}
 			if err := validateTypedColumnAdapterStringReverseDictionary(columns[i], partColumn.Definition.Cardinality, rev); err != nil {
@@ -11709,6 +11846,9 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 		return n == totalBlocks
 	}
 	for _, pred := range preds {
+		if pred.Op == ColumnZoneOpContainsAny {
+			continue
+		}
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
 			if !ok || !col.Field.Dictionary ||
@@ -16367,6 +16507,32 @@ func typedColumnAdapterPartMatchesZone(
 		return false
 	}
 	for _, pred := range preds {
+		if pred.Op == ColumnZoneOpContainsAny {
+			if !pred.IsString || pred.Negated || pred.CaseInsensitive {
+				continue
+			}
+			if len(pred.StrSet) == 0 {
+				return false
+			}
+			col, ok := part.columnByName(pred.Column)
+			if !ok || col.Field.ValueType != ColumnStoreValueStringList {
+				continue
+			}
+			partCol, hasPhys := part.Part.Columns[col.Definition.Name]
+			if !hasPhys {
+				continue
+			}
+			if partCol.Definition.Cardinality == 0 {
+				return false
+			}
+			if len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0 {
+				continue
+			}
+			if !evalStringColumnZonePredicate(col, pred) {
+				return false
+			}
+			continue
+		}
 		if pred.IsString {
 			if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.StrSet) == 0 {
 				return false
@@ -18399,6 +18565,16 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 				}
 			}
 			return false
+		case ColumnZoneOpContainsAny:
+			if pred.Negated || pred.CaseInsensitive || len(pred.StrSet) == 0 {
+				return false
+			}
+			for _, cand := range pred.StrSet {
+				if _, ok := typedColumnAdapterLookupDictCode(col, cand); ok {
+					return true
+				}
+			}
+			return false
 		case ColumnZoneOpLike:
 			for i := 0; i < nSorted; i++ {
 				okMatch := matchSimpleLike(getSorted(i), pred.StrVal, pred.CaseInsensitive)
@@ -18417,6 +18593,17 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 
 	if len(col.Dictionary) == 0 {
 		return true
+	}
+	if pred.Op == ColumnZoneOpContainsAny {
+		if pred.Negated || pred.CaseInsensitive || len(pred.StrSet) == 0 {
+			return false
+		}
+		for _, cand := range pred.StrSet {
+			if _, ok := col.Dictionary[cand]; ok {
+				return true
+			}
+		}
+		return false
 	}
 	for s := range col.Dictionary {
 		var okMatch bool
@@ -18641,4 +18828,64 @@ func PruneTypedColumnAdapterBlocksByZoneMap(
 		keepBlock[idx] = true
 	}
 	return keepBlock, gStats, true
+}
+
+// typedColumnAdapterStringListPayloadReadCalls counts how many times a
+// string_list column's row offsets/codes sections were read for bitset
+// evaluation (used by tests to verify zero payload decodes on pruned parts).
+var typedColumnAdapterStringListPayloadReadCalls atomic.Int64
+
+// typedColumnAdapterBuildStringListAllowedCodeBitset builds a per-part uint64
+// bitset of dictionary codes present in strVals using O(|strVals| * log|dict|)
+// zero-allocation lookups against col's decoded dictionary.
+func typedColumnAdapterBuildStringListAllowedCodeBitset(col typedColumnAdapterColumn, strVals []string, dst []uint64) ([]uint64, bool) {
+	if len(strVals) == 0 || col.Definition.Cardinality == 0 {
+		return dst[:0], false
+	}
+	words := int((uint64(col.Definition.Cardinality) + 63) / 64)
+	if cap(dst) < words {
+		dst = make([]uint64, words)
+	} else {
+		dst = dst[:words]
+		clear(dst)
+	}
+	anyAllowed := false
+	for _, s := range strVals {
+		code, ok := typedColumnAdapterLookupDictCode(col, s)
+		if !ok || code < 0 || uint64(code) >= uint64(col.Definition.Cardinality) {
+			continue
+		}
+		w := int(uint64(code) >> 6)
+		dst[w] |= uint64(1) << (uint64(code) & 63)
+		anyAllowed = true
+	}
+	return dst, anyAllowed
+}
+
+// typedColumnAdapterMaskStringListPart masks visible[0:rowCount] in place for a
+// surviving typed_column_part using a per-part allowed-code bitset and zero
+// per-row string allocations. Returns the surviving visible row count.
+func typedColumnAdapterMaskStringListPart(
+	image typedcolumn.ColumnPartImage,
+	col typedColumnAdapterColumn,
+	rowCount int,
+	strVals []string,
+	bitsetDst []uint64,
+	visible []bool,
+) (kept int, bitsetOut []uint64, err error) {
+	if rowCount == 0 {
+		return 0, bitsetDst[:0], nil
+	}
+	if col.Definition.Cardinality == 0 || len(strVals) == 0 {
+		clear(visible[:rowCount])
+		return 0, bitsetDst[:0], nil
+	}
+	bitsetOut, anyAllowed := typedColumnAdapterBuildStringListAllowedCodeBitset(col, strVals, bitsetDst)
+	if !anyAllowed {
+		clear(visible[:rowCount])
+		return 0, bitsetOut, nil
+	}
+	typedColumnAdapterStringListPayloadReadCalls.Add(1)
+	kept, err = typedcolumn.StringListMaskAllowedCodes(image, col.Definition.Name, rowCount, col.Definition.Cardinality, bitsetOut, visible)
+	return kept, bitsetOut, err
 }

@@ -443,7 +443,7 @@ func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, columnDesc
 		StreamingCertified:  layout.streaming,
 		StatsCertified:      layout.stats,
 		PruningCertified:    layout.pruning,
-		Dictionary:          column.Definition.Type == ColumnTypeLowCardinalityCode,
+		Dictionary:          column.Definition.Type == ColumnTypeLowCardinalityCode || column.Definition.Type == ColumnTypeStringList,
 		DictionaryOrdered:   dictOrdered,
 		DictionaryCollation: dictCollation,
 		Blocks:              make([]ColumnPartLayoutContractBlock, 0, len(column.Blocks)),
@@ -642,7 +642,7 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 		// The primitive is sectioned into uint64 offsets and uint32 values. The
 		// shared element identity is the value width; direct-view validation checks
 		// offsets-section (8-byte) and values-section (4-byte) alignment separately.
-		direct := def.Compression == CompressionNone && def.FixedWidthElements == 0 && ((logicalType == "uint32_list" && def.Type == ColumnTypeUint32List) || (logicalType == "adjacency_list" && def.Type == ColumnTypeAdjacencyList))
+		direct := def.Compression == CompressionNone && def.FixedWidthElements == 0 && ((logicalType == "uint32_list" && def.Type == ColumnTypeUint32List) || (logicalType == "string_list" && def.Type == ColumnTypeStringList) || (logicalType == "adjacency_list" && def.Type == ColumnTypeAdjacencyList))
 		return columnPartContractLayout{elementSize: 4, alignment: 4, endian: ColumnPartLayoutEndianLittle, lengthMultiple: 4, direct: direct}
 	case EncodingRawBytesOffsets:
 		// The bytes primitive is sectioned into uint64 offsets and uninterpreted
@@ -779,7 +779,7 @@ func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPa
 	if !ok {
 		return fmt.Errorf("typedcolumn: layout contract column %s missing offsets-list image sections", columnDesc.Name)
 	}
-	if contract.Type != columnDesc.Type || contract.Type != column.Definition.Type || (contract.Type != ColumnTypeUint32List && contract.Type != ColumnTypeAdjacencyList) {
+	if contract.Type != columnDesc.Type || contract.Type != column.Definition.Type || (contract.Type != ColumnTypeUint32List && contract.Type != ColumnTypeStringList && contract.Type != ColumnTypeAdjacencyList) {
 		return fmt.Errorf("typedcolumn: layout contract column %s offsets-list type=%s descriptor=%s definition=%s", columnDesc.Name, contract.Type, columnDesc.Type, column.Definition.Type)
 	}
 	if contract.Encoding != EncodingRawUint32OffsetsList || column.Definition.Encoding != EncodingRawUint32OffsetsList || offsetsSection.Encoding != EncodingRawUint32OffsetsList || valuesSection.Encoding != EncodingRawUint32OffsetsList {
@@ -801,7 +801,26 @@ func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPa
 	if contract.DirectViewCertified != expectedLayout.direct || contract.StreamingCertified != expectedLayout.streaming || contract.StatsCertified != expectedLayout.stats || contract.PruningCertified != expectedLayout.pruning {
 		return fmt.Errorf("typedcolumn: layout contract column %s offsets-list capability flags direct=%v streaming=%v stats=%v pruning=%v want direct=%v streaming=%v stats=%v pruning=%v", columnDesc.Name, contract.DirectViewCertified, contract.StreamingCertified, contract.StatsCertified, contract.PruningCertified, expectedLayout.direct, expectedLayout.streaming, expectedLayout.stats, expectedLayout.pruning)
 	}
-	if contract.Dictionary || contract.DictionarySection != (ColumnPartLayoutContractSection{}) {
+	if contract.Type == ColumnTypeStringList {
+		if !contract.Dictionary {
+			return fmt.Errorf("typedcolumn: layout contract column %s string_list missing dictionary flag", columnDesc.Name)
+		}
+		if contract.DictionaryOrdered && contract.DictionaryCollation == "" {
+			return fmt.Errorf("typedcolumn: layout contract column %s dictionary order requires collation", columnDesc.Name)
+		}
+		dictSection, err := image.singleSection(ColumnPartImageSectionDictionaries)
+		if err != nil {
+			if contract.DictionarySection != (ColumnPartLayoutContractSection{}) {
+				return fmt.Errorf("typedcolumn: layout contract column %s dictionary identity: %w", columnDesc.Name, err)
+			}
+		} else if contract.DictionarySection.Offset != dictSection.Offset || contract.DictionarySection.Length != dictSection.Length {
+			return fmt.Errorf("typedcolumn: layout contract column %s dictionary section offset/length=(%d,%d) want (%d,%d)", columnDesc.Name, contract.DictionarySection.Offset, contract.DictionarySection.Length, dictSection.Offset, dictSection.Length)
+		} else if dictSection.Offset >= 0 && dictSection.Length >= 0 && dictSection.Offset <= len(image.Bytes)-dictSection.Length {
+			if err := certifyLayoutContractSection("column "+columnDesc.Name+" dictionary", contract.DictionarySection, dictSection, image.sectionBytes(dictSection), verifyChecksums); err != nil {
+				return err
+			}
+		}
+	} else if contract.Dictionary || contract.DictionarySection != (ColumnPartLayoutContractSection{}) {
 		return fmt.Errorf("typedcolumn: layout contract column %s offsets-list dictionary metadata present", columnDesc.Name)
 	}
 	if err := certifyLayoutContractSection("column "+columnDesc.Name+" offsets", contract.OffsetsSection, offsetsSection, image.sectionBytes(offsetsSection), verifyChecksums); err != nil {

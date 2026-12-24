@@ -623,7 +623,7 @@ func columnStoreConfigNeedsDirectViewTypedColumnAlignment(cfg ColumnStoreConfig)
 			}
 		case ColumnStoreValueUint8Vector, ColumnStoreValueInt8Vector, ColumnStoreValueUint16Vector, ColumnStoreValueInt16Vector, ColumnStoreValueUint32Vector, ColumnStoreValueInt32Vector, ColumnStoreValueUint64Vector, ColumnStoreValueInt64Vector, ColumnStoreValueFloat16Vector, ColumnStoreValueBFloat16Vector, ColumnStoreValueFloat64Vector:
 			return true
-		case ColumnStoreValueUint32List, ColumnStoreValueBytes:
+		case ColumnStoreValueUint32List, ColumnStoreValueStringList, ColumnStoreValueBytes:
 			return true
 		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueInt16, ColumnStoreValueUint16, ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64, ColumnStoreValueFloat16, ColumnStoreValueBFloat16:
 			return true

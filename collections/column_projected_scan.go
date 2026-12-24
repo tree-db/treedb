@@ -420,7 +420,16 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		colIdx  int
 		zoneIdx int
 	}
-	var rlsBindings []projectedRLSBinding
+	type projectedRLSStringListBinding struct {
+		pred    RLSPredicate
+		colName string
+		field   TypedStorageField
+		zoneIdx int
+	}
+	var (
+		rlsBindings           []projectedRLSBinding
+		rlsStringListBindings []projectedRLSStringListBinding
+	)
 	if rlsEnforcePushdown {
 		// Resolve strictly by document Path (falling back to Name only when Path is empty)
 		// so a storage Name can never shadow an authoritative RLS document path.
@@ -451,7 +460,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if !ok {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS field %q not declared in typed storage", ErrColumnQueryPlanUnsupported, pred.Field)
 			}
-			if !ColumnarProjectedScanSupportsType(f.ValueType) {
+			if pred.Op == RLSPredicateContainsAny {
+				if pred.IsInt64 {
+					return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS contains_any predicate on %q requires string values", ErrColumnQueryPlanUnsupported, pred.Field)
+				}
+				if f.ValueType != ColumnStoreValueStringList {
+					return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS contains_any field %q value_type %q requires string_list", ErrColumnQueryPlanUnsupported, pred.Field, f.ValueType)
+				}
+			} else if !ColumnarProjectedScanSupportsType(f.ValueType) {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: RLS field %q value_type %q unsupported for columnar projection", ErrColumnQueryPlanUnsupported, pred.Field, f.ValueType)
 			}
 			colName := f.Name
@@ -472,27 +488,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				if other.Name == colName || other.Path == colName {
 					return ColumnarBatchScanStats{}, fmt.Errorf("%w: ambiguous RLS storage column %q for path %q", ErrColumnQueryPlanUnsupported, colName, pred.Field)
-				}
-			}
-			colIdx := -1
-			for i, existing := range resolvedNames {
-				if existing == colName {
-					colIdx = i
-					break
-				}
-			}
-			if colIdx < 0 {
-				colIdx = len(resolvedNames)
-				resolvedNames = append(resolvedNames, colName)
-				resolvedFields = append(resolvedFields, f)
-				if len(opts.FilterOnlyColumns) == origColCount && !filterOnlyCloned {
-					fo := make([]bool, len(opts.FilterOnlyColumns), len(opts.FilterOnlyColumns)+len(rlsResolved.Predicates))
-					copy(fo, opts.FilterOnlyColumns)
-					opts.FilterOnlyColumns = fo
-					filterOnlyCloned = true
-				}
-				if filterOnlyCloned {
-					opts.FilterOnlyColumns = append(opts.FilterOnlyColumns, true)
 				}
 			}
 			zp, ok := pred.ToZonePredicate(colName)
@@ -516,11 +511,66 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				zoneIdx = len(opts.ZonePredicates)
 				opts.ZonePredicates = append(opts.ZonePredicates, zp)
 			}
+			if pred.Op == RLSPredicateContainsAny {
+				rlsStringListBindings = append(rlsStringListBindings, projectedRLSStringListBinding{
+					pred:    pred,
+					colName: colName,
+					field:   f,
+					zoneIdx: zoneIdx,
+				})
+				continue
+			}
+			colIdx := -1
+			for i, existing := range resolvedNames {
+				if existing == colName {
+					colIdx = i
+					break
+				}
+			}
+			if colIdx < 0 {
+				colIdx = len(resolvedNames)
+				resolvedNames = append(resolvedNames, colName)
+				resolvedFields = append(resolvedFields, f)
+				if len(opts.FilterOnlyColumns) == origColCount && !filterOnlyCloned {
+					fo := make([]bool, len(opts.FilterOnlyColumns), len(opts.FilterOnlyColumns)+len(rlsResolved.Predicates))
+					copy(fo, opts.FilterOnlyColumns)
+					opts.FilterOnlyColumns = fo
+					filterOnlyCloned = true
+				}
+				if filterOnlyCloned {
+					opts.FilterOnlyColumns = append(opts.FilterOnlyColumns, true)
+				}
+			}
 			rlsBindings = append(rlsBindings, projectedRLSBinding{
 				pred:    pred,
 				colIdx:  colIdx,
 				zoneIdx: zoneIdx,
 			})
+		}
+	}
+
+	// Validate ColumnZoneOpContainsAny and string_list zone predicates fail-closed.
+	hasAlwaysEmptyZonePred := false
+	for _, zp := range opts.ZonePredicates {
+		f, hasField := fieldByName[zp.Column]
+		if zp.Op == ColumnZoneOpContainsAny {
+			if !zp.IsString {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q requires IsString=true", ErrColumnQueryPlanUnsupported, zp.Column)
+			}
+			if zp.Negated {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support Negated=true", ErrColumnQueryPlanUnsupported, zp.Column)
+			}
+			if zp.CaseInsensitive {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support CaseInsensitive=true", ErrColumnQueryPlanUnsupported, zp.Column)
+			}
+			if !hasField || f.ValueType != ColumnStoreValueStringList {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q requires a declared string_list column", ErrColumnQueryPlanUnsupported, zp.Column)
+			}
+			if len(zp.StrSet) == 0 {
+				hasAlwaysEmptyZonePred = true
+			}
+		} else if hasField && f.ValueType == ColumnStoreValueStringList {
+			return ColumnarBatchScanStats{}, fmt.Errorf("%w: column %q value_type string_list only supports ColumnZoneOpContainsAny", ErrColumnQueryPlanUnsupported, zp.Column)
 		}
 	}
 
@@ -907,7 +957,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		zonePredsByCol[colName] = append(zonePredsByCol[colName], zi)
 		if zp.IsString {
-			if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+			if f, ok := fieldByName[zp.Column]; ok && (projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString || f.ValueType == ColumnStoreValueStringList) {
 				if dictModes == nil {
 					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
 				}
@@ -915,7 +965,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				m.ValuesByCode = true
 				dictModes[colName] = m
 				hasStringZonePred = true
-				if zp.Op == ColumnZoneOpLike {
+				if zp.Op == ColumnZoneOpLike || zp.Op == ColumnZoneOpContainsAny {
 					if dictColRequiredByNonFilterOnly == nil {
 						dictColRequiredByNonFilterOnly = make(map[string]bool, 4)
 					}
@@ -1256,6 +1306,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
 		partIsPreEvolution := part.isPreEvolution()
 
+		if hasAlwaysEmptyZonePred {
+			partsPruned.Add(1)
+			granulesPruned.Add(int64(granuleCount))
+			return true
+		}
+
 		// Evaluate header/ColumnStats non-string zone predicates and dynamic
 		// non-string Top-K bounds BEFORE decoding any dictionary section payload.
 		var (
@@ -1303,7 +1359,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				headerCacheKey, hasHeaderCacheKey = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 			}
 			for si, zp := range stringZonePreds {
-				if !metaCacheable {
+				if !metaCacheable || zp.Op == ColumnZoneOpContainsAny {
 					allStrTrue = false
 					continue
 				}
@@ -1643,11 +1699,95 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
+		var (
+			partMissingAnyPre      bool
+			partMissingAnyPayload  bool
+			partMissingAnyResolved bool
+			docIDsLoaded           bool
+			partDocFallbackCounted bool
+		)
+
+		if len(rlsStringListBindings) > 0 && rowCount > 0 {
+			if ws.batch.Visible == nil {
+				if cap(ws.visibleBuf) < rowCount {
+					ws.visibleBuf = make([]bool, rowCount)
+				} else {
+					ws.visibleBuf = ws.visibleBuf[:rowCount]
+				}
+				for r := 0; r < rowCount; r++ {
+					ws.visibleBuf[r] = true
+				}
+				ws.batch.Visible = ws.visibleBuf
+			}
+			var missingStringListPreds []RLSPredicate
+			for _, sb := range rlsStringListBindings {
+				if !part.hasPhysicalColumn(sb.colName) {
+					missingStringListPreds = append(missingStringListPreds, sb.pred)
+					continue
+				}
+				col, ok := part.columnByName(sb.colName)
+				if !ok {
+					setErr(fmt.Errorf("%w: string_list RLS column %q missing from part", ErrColumnQueryPlanUnsupported, sb.colName))
+					return false
+				}
+				if col.Definition.Cardinality > 0 && usedLazy && pview.sectionScoped && lc != nil {
+					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, []string{sb.colName}, nil); err != nil {
+						setErr(fmt.Errorf("collections: columnar scan string_list verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+						return false
+					}
+				}
+				kept, bitsetOut, err := typedColumnAdapterMaskStringListPart(parsed.image, col, rowCount, sb.pred.StrVals, ws.stringListBitset, ws.batch.Visible)
+				ws.stringListBitset = bitsetOut
+				if err != nil {
+					setErr(fmt.Errorf("collections: columnar scan string_list mask generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+					return false
+				}
+				visCount = int64(kept)
+				if kept == 0 {
+					rowsScanned.Add(int64(rowCount))
+					partsScanned.Add(1)
+					return true
+				}
+			}
+			if len(missingStringListPreds) > 0 {
+				kept, fetched, err := c.applyMissingStringListRLSPredicatesForPart(
+					view,
+					task,
+					&parsed,
+					part,
+					hasSortKey,
+					rowCount,
+					ws,
+					missingStringListPreds,
+					ws.batch.Visible,
+					&docIDsLoaded,
+				)
+				if err != nil {
+					setErr(err)
+					return false
+				}
+				if !partDocFallbackCounted {
+					docFallbackParts.Add(1)
+					partDocFallbackCounted = true
+				}
+				docFallbackRows.Add(fetched)
+				visCount = int64(kept)
+				if kept == 0 {
+					rowsScanned.Add(int64(rowCount))
+					partsScanned.Add(1)
+					return true
+				}
+			}
+			// Keep batch rows 1:1 with physical part rows when string_list RLS
+			// has populated ws.batch.Visible (ZeroCopyGranules still skips 0-visible granules).
+			keepBlock = nil
+		}
+
 		if opts.EnableTopKGranulePruning && opts.TopKBound != nil && opts.TopKBound.hasActiveBound() {
 			activeTopKForBlocks = opts.TopKBound
 		}
 		allZonePredsTrue := (!hasNonStringZonePred || allNonStrTrue) && (!hasStringZonePred || allStrTrue)
-		if visState == nil && !opts.IncludeDocIDs {
+		if visState == nil && len(rlsStringListBindings) == 0 && !opts.IncludeDocIDs {
 			if preDictBlockPruned {
 				if (hasStringZonePred && !allStrTrue) || activeTopKForBlocks != nil {
 					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, activeTopKForBlocks, topKNullsLast, keepBlock, ws.zoneKeepBlock)
@@ -1675,13 +1815,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
-		var (
-			partMissingAnyPre      bool
-			partMissingAnyPayload  bool
-			partMissingAnyResolved bool
-			docIDsLoaded           bool
-			partDocFallbackCounted bool
-		)
 		if partIsPreEvolution {
 			if hasAnyPreFilter {
 				partMissingAnyPre = projectedPartHasMissingColumns(part, preNames, skipPre)
@@ -1806,7 +1939,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var preKeepGranules []bool
 			var preGranuleRowOffsets []int
 			var preGranulePhysicalFirstRows []int
-			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny {
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(rlsStringListBindings) == 0 && ws.batch.Visible == nil {
 				if firstCol, ok := part.columnByName(unionNames[0]); ok {
 					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
 						numBlocks = len(pc.Blocks)
@@ -2503,6 +2636,7 @@ type projectedWorkerState struct {
 	docIDArena                    []byte
 	docIDs                        [][]byte
 	visibleBuf                    []bool
+	stringListBitset              []uint64
 	zoneKeepBlock                 []bool
 	reusePart                     typedColumnAdapterPart
 	batchScratch                  typedColumnProjectedBatchScratch
@@ -2723,6 +2857,11 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 		ws.visibleBuf = nil
 	} else {
 		ws.visibleBuf = ws.visibleBuf[:0]
+	}
+	if cap(ws.stringListBitset) > 4096 {
+		ws.stringListBitset = nil
+	} else {
+		ws.stringListBitset = ws.stringListBitset[:0]
 	}
 	clear(ws.batch.Columns)
 	ws.batch.Visible = nil
@@ -4283,4 +4422,140 @@ func finalizeFallbackStringDictSlice(
 		}
 		dst.DictCodes = codes
 	}
+}
+
+func (c *Collection) applyMissingStringListRLSPredicatesForPart(
+	view columnPhysicalScanSnapshotView,
+	task projectedScanPartTask,
+	parsed *typedColumnAdapterProjectedPart,
+	part *typedColumnAdapterPart,
+	hasSortKey bool,
+	rowCount int,
+	ws *projectedWorkerState,
+	preds []RLSPredicate,
+	visible []bool,
+	docIDsLoaded *bool,
+) (kept int, fetchedRows int64, err error) {
+	if view.snapshot == nil || view.Catalog == nil || view.FullConfig.RetainedPayload != ColumnRetainedPayloadFull {
+		return 0, 0, fmt.Errorf("%w: pre-evolution missing string_list RLS fallback requires full retained payload snapshot", ErrColumnQueryPlanUnsupported)
+	}
+	var docIDs [][]byte
+	if ws.batch.DocIDs != nil && len(ws.batch.DocIDs) == rowCount {
+		docIDs = ws.batch.DocIDs
+	} else if *docIDsLoaded && len(ws.docIDs) == rowCount {
+		docIDs = ws.docIDs
+	} else {
+		if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
+			return 0, 0, fmt.Errorf("%w: physical ref kind=%q unsupported for pre-evolution string_list RLS fallback", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind)
+		}
+		locatorPart := part.Part
+		if hasSortKey {
+			if _, ok := locatorPart.LocatePrimaryID(0); !ok && rowCount > 0 {
+				var locErr error
+				locatorPart, locErr = typedcolumn.ColumnPartFromImageWithOptions(parsed.image, typedcolumn.ColumnPartImageReadOptions{
+					IncludeRowLocators:       true,
+					ValidateRowLocators:      false,
+					IncludeAggregateMetadata: false,
+				})
+				if locErr != nil {
+					return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution row locators generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, locErr)
+				}
+			}
+		}
+		physRaw, readErr := ws.rc.read(task.physical.Ref, ws.physScratch)
+		if readErr != nil {
+			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution physical read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, readErr)
+		}
+		ws.physScratch = physRaw
+		if cap(ws.docIDs) < rowCount {
+			ws.docIDs = make([][]byte, rowCount)
+		} else {
+			ws.docIDs = ws.docIDs[:rowCount]
+			for i := range ws.docIDs {
+				ws.docIDs[i] = nil
+			}
+		}
+		ws.docIDArena = ws.docIDArena[:0]
+		physCfg := columnPhysicalAssetConfigForHeader(view.Config, view.FullConfig, physRaw)
+		var physProj columnPhysicalScanProjection
+		if len(physCfg.Columns) > 0 {
+			physProj.outputByColumn = make([]int, len(physCfg.Columns))
+			for i := range physProj.outputByColumn {
+				physProj.outputByColumn[i] = -1
+			}
+		}
+		_, scanErr := scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &physCfg, physProj, task.physical.Reason, func(row columnPhysicalScanRowView) error {
+			if row.RowIndex < 0 || row.RowIndex >= rowCount {
+				return fmt.Errorf("collections: columnar scan pre-evolution doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
+			}
+			dstIdx := row.RowIndex
+			if hasSortKey && locatorPart != nil {
+				loc, ok := locatorPart.LocatePrimaryID(int64(row.RowIndex))
+				if !ok || loc.PartRow < 0 || loc.PartRow >= rowCount {
+					return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
+				}
+				dstIdx = loc.PartRow
+			}
+			if len(row.ID) > 0 {
+				start := len(ws.docIDArena)
+				ws.docIDArena = append(ws.docIDArena, row.ID...)
+				ws.docIDs[dstIdx] = ws.docIDArena[start:len(ws.docIDArena)]
+			}
+			return nil
+		})
+		if scanErr != nil {
+			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution doc ID decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, scanErr)
+		}
+		*docIDsLoaded = true
+		docIDs = ws.docIDs
+	}
+
+	docFormat := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if docFormat == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution template materializer: %w", err)
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	primaryRoot := view.Catalog.primaryRootName
+	if primaryRoot == "" {
+		primaryRoot = collectionPrimaryRootName(view.CollectionName)
+	}
+	var (
+		docBuf      []byte
+		jsonScratch []byte
+	)
+	for r := 0; r < rowCount; r++ {
+		if !visible[r] {
+			continue
+		}
+		docID := docIDs[r]
+		if len(docID) == 0 {
+			visible[r] = false
+			continue
+		}
+		var found bool
+		docBuf, found, err = collectionGetAppendAtCatalogRoot(view.snapshot, view.Catalog, primaryRoot, docID, docBuf[:0])
+		if err != nil {
+			return kept, fetchedRows, fmt.Errorf("collections: columnar scan pre-evolution primary doc read: %w", err)
+		}
+		if !found {
+			visible[r] = false
+			continue
+		}
+		fetchedRows++
+		evalDoc, evalFormat, matErr := c.materializeRLSDoc(docBuf, docFormat, mat, &jsonScratch)
+		if matErr != nil {
+			return kept, fetchedRows, fmt.Errorf("collections: columnar scan pre-evolution doc materialize: %w", matErr)
+		}
+		if !matchRLSDocPredicates(evalDoc, evalFormat, preds) {
+			visible[r] = false
+			continue
+		}
+		kept++
+	}
+	return kept, fetchedRows, nil
 }

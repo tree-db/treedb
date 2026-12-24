@@ -1429,6 +1429,12 @@ func encodeDeclaredValueBinary(dst []byte, v columnDeclaredValue) []byte {
 		for _, u := range v.Uint32List {
 			dst = binary.LittleEndian.AppendUint32(dst, u)
 		}
+	case ColumnStoreValueStringList:
+		dst = appendUvarint(dst, uint64(len(v.StringList)))
+		for _, s := range v.StringList {
+			dst = appendUvarint(dst, uint64(len(s)))
+			dst = append(dst, s...)
+		}
 	case ColumnStoreValueAdjacencyList:
 		dst = appendUvarint(dst, uint64(len(v.AdjacencyList)))
 		for _, u := range v.AdjacencyList {
@@ -1645,6 +1651,26 @@ func decodeDeclaredValueBinary(r *spillChunkReader, vt ColumnStoreValueType) (co
 			list[i] = u
 		}
 		out.Uint32List = list
+	case ColumnStoreValueStringList:
+		n, err := r.readUvarint()
+		if err != nil {
+			return out, err
+		}
+		if n > 0 {
+			list := make([]string, int(n))
+			for i := range list {
+				sl, err := r.readUvarint()
+				if err != nil {
+					return out, err
+				}
+				b, err := r.readBytes(int(sl))
+				if err != nil {
+					return out, err
+				}
+				list[i] = string(b)
+			}
+			out.StringList = list
+		}
 	case ColumnStoreValueAdjacencyList:
 		n, err := r.readUvarint()
 		if err != nil {
@@ -3680,6 +3706,10 @@ func (w *globalSortSpillBucketWriter) close() error {
 func estimateColumnDeclaredValueBytes(dv columnDeclaredValue) int64 {
 	// Include the struct footprint plus all retained variable-sized backing slices.
 	const structBytes int64 = 256
+	stringListBytes := int64(len(dv.StringList)) * 16
+	for _, s := range dv.StringList {
+		stringListBytes += int64(len(s))
+	}
 	return structBytes +
 		int64(len(dv.String)) +
 		int64(len(dv.StringBytes)) +
@@ -3687,7 +3717,8 @@ func estimateColumnDeclaredValueBytes(dv columnDeclaredValue) int64 {
 		int64(len(dv.DenseNumericVector)) +
 		int64(len(dv.Float32Vector))*4 +
 		int64(len(dv.Uint32List))*4 +
-		int64(len(dv.AdjacencyList))*4
+		int64(len(dv.AdjacencyList))*4 +
+		stringListBytes
 }
 
 func (b *compactSortBucket) recomputeEstimatedBytes() int64 {

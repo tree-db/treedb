@@ -321,7 +321,7 @@ func logicalColumnValueBytes(def ColumnDefinition, rows int) int {
 			return rows * def.FixedWidthElements * width
 		}
 		return 0
-	case ColumnTypeUint32List:
+	case ColumnTypeUint32List, ColumnTypeStringList:
 		return 0
 	default:
 		return rows * 8

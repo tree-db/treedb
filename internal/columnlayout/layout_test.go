@@ -445,3 +445,73 @@ func TestFloatAndNonInt64LayoutsDoNotAdvertiseUnsafeScalarCapabilities(t *testin
 		}
 	}
 }
+
+func TestStringListLayoutCapabilitiesAndValidateGranule(t *testing.T) {
+	desc := Descriptor{
+		Logical:     columnsemantics.LogicalStringList,
+		Physical:    typedcolumn.ColumnTypeStringList,
+		Encoding:    typedcolumn.EncodingRawUint32OffsetsList,
+		Compression: typedcolumn.CompressionNone,
+	}
+	caps := CapabilitiesFor(desc)
+	if caps.Layout.Kind != LayoutVariableWidth || !caps.Layout.VariableWidth || caps.Layout.FixedWidth || caps.Layout.ElementsPerRow != 0 {
+		t.Fatalf("string_list caps=%+v want variable-length offsets/value layout", caps)
+	}
+	for _, op := range []Operation{OpInt64RangePredicate, OpScalarNumericAggregate} {
+		if cap := caps.Supports(op); cap.Supported() || cap.Reason != ReasonUint32ListScalarUnsupported {
+			t.Fatalf("string_list scalar %s cap=%+v want %s", op, cap, ReasonUint32ListScalarUnsupported)
+		}
+	}
+	for _, op := range []Operation{OpDirectView, OpUint32ListDirectView} {
+		if cap := caps.Supports(op); cap.Supported() || cap.Reason != ReasonOperationUnsupported {
+			t.Fatalf("string_list direct %s cap=%+v want %s", op, cap, ReasonOperationUnsupported)
+		}
+	}
+	if cap := caps.SupportsSemanticOperation(columnsemantics.OpDirectScalarValueCarrier); cap.Supported() || cap.Reason != ReasonUint32ListScalarUnsupported {
+		t.Fatalf("string_list semantic direct scalar cap=%+v want %s", cap, ReasonUint32ListScalarUnsupported)
+	}
+	for _, granule := range []typedcolumn.EncodedGranule{
+		{Rows: 0, Encoding: typedcolumn.EncodingRawUint32OffsetsList, Compression: typedcolumn.CompressionNone, RawBytes: 0, StoredBytes: 0},
+		{Rows: 3, Encoding: typedcolumn.EncodingRawUint32OffsetsList, Compression: typedcolumn.CompressionNone, RawBytes: 40, StoredBytes: 40},
+	} {
+		if err := caps.ValidateGranule(granule); err != nil {
+			t.Fatalf("string_list ValidateGranule(%+v): %v", granule, err)
+		}
+	}
+
+	withFixedWidth := CapabilitiesFor(Descriptor{
+		Logical:            columnsemantics.LogicalStringList,
+		Physical:           typedcolumn.ColumnTypeStringList,
+		Encoding:           typedcolumn.EncodingRawUint32OffsetsList,
+		Compression:        typedcolumn.CompressionNone,
+		FixedWidthElements: 2,
+	})
+	if withFixedWidth.DirectView.Eligible || withFixedWidth.DirectView.Reason != ReasonEncodingPhysicalMismatch {
+		t.Fatalf("string_list fixed-width direct=%+v want %s", withFixedWidth.DirectView, ReasonEncodingPhysicalMismatch)
+	}
+
+	nullableStringList := CapabilitiesFor(Descriptor{
+		Logical:     columnsemantics.LogicalStringList,
+		Physical:    typedcolumn.ColumnTypeStringList,
+		Encoding:    typedcolumn.EncodingRawUint32OffsetsList,
+		Compression: typedcolumn.CompressionNone,
+		Nullable:    true,
+	})
+	if err := nullableStringList.ValidateGranule(typedcolumn.EncodedGranule{
+		Rows: 1, Encoding: typedcolumn.EncodingRawUint32OffsetsList, Compression: typedcolumn.CompressionNone, RawBytes: 20, StoredBytes: 20,
+	}); err == nil || !strings.Contains(err.Error(), string(ReasonEncodingPhysicalMismatch)) {
+		t.Fatalf("nullable string_list ValidateGranule err=%v want %s", err, ReasonEncodingPhysicalMismatch)
+	}
+
+	wrongEnc := CapabilitiesFor(Descriptor{
+		Logical:     columnsemantics.LogicalStringList,
+		Physical:    typedcolumn.ColumnTypeStringList,
+		Encoding:    typedcolumn.EncodingRawUint32,
+		Compression: typedcolumn.CompressionNone,
+	})
+	if err := wrongEnc.ValidateGranule(typedcolumn.EncodedGranule{
+		Rows: 1, Encoding: typedcolumn.EncodingRawUint32, Compression: typedcolumn.CompressionNone, RawBytes: 4, StoredBytes: 4,
+	}); err == nil || !strings.Contains(err.Error(), string(ReasonEncodingPhysicalMismatch)) {
+		t.Fatalf("string_list wrong-encoding ValidateGranule err=%v want %s", err, ReasonEncodingPhysicalMismatch)
+	}
+}

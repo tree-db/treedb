@@ -44,6 +44,7 @@ const (
 	LogicalPackedUint2Vector LogicalType = "packed_uint2_vector"
 	LogicalPackedUint4Vector LogicalType = "packed_uint4_vector"
 	LogicalUint32List        LogicalType = "uint32_list"
+	LogicalStringList        LogicalType = "string_list"
 	LogicalBytes             LogicalType = "bytes"
 	LogicalAdjacencyList     LogicalType = "adjacency_list"
 )
@@ -147,6 +148,7 @@ const (
 	ReasonNotNullable                          ReasonCode = "not_nullable"
 	ReasonVectorScalarOperationUnsupported     ReasonCode = "vector_scalar_operation_unsupported"
 	ReasonUint32ListScalarOperationUnsupported ReasonCode = "uint32_list_scalar_operation_unsupported"
+	ReasonStringListScalarOperationUnsupported ReasonCode = "string_list_scalar_operation_unsupported"
 	ReasonBytesScalarOperationUnsupported      ReasonCode = "bytes_scalar_operation_unsupported"
 	ReasonAdjacencyScalarOperationUnsupported  ReasonCode = "adjacency_scalar_operation_unsupported"
 	ReasonVectorCapabilityDeferred             ReasonCode = "vector_capability_deferred"
@@ -206,11 +208,11 @@ func Fallback(op Operation, reason ReasonCode, msg string) Capability {
 }
 
 func LogicalTypes() []LogicalType {
-	return []LogicalType{LogicalBool, LogicalInt64, LogicalFloat32, LogicalDouble, LogicalString, LogicalInt8, LogicalUint8, LogicalInt16, LogicalUint16, LogicalInt32, LogicalUint32, LogicalUint64, LogicalFloat16, LogicalBFloat16, LogicalUint8Vector, LogicalInt8Vector, LogicalUint16Vector, LogicalInt16Vector, LogicalUint32Vector, LogicalInt32Vector, LogicalUint64Vector, LogicalInt64Vector, LogicalFloat16Vector, LogicalBFloat16Vector, LogicalFloat32Vector, LogicalFloat64Vector, LogicalByteVector, LogicalPackedBitVector, LogicalPackedUint2Vector, LogicalPackedUint4Vector, LogicalUint32List, LogicalBytes, LogicalAdjacencyList}
+	return []LogicalType{LogicalBool, LogicalInt64, LogicalFloat32, LogicalDouble, LogicalString, LogicalInt8, LogicalUint8, LogicalInt16, LogicalUint16, LogicalInt32, LogicalUint32, LogicalUint64, LogicalFloat16, LogicalBFloat16, LogicalUint8Vector, LogicalInt8Vector, LogicalUint16Vector, LogicalInt16Vector, LogicalUint32Vector, LogicalInt32Vector, LogicalUint64Vector, LogicalInt64Vector, LogicalFloat16Vector, LogicalBFloat16Vector, LogicalFloat32Vector, LogicalFloat64Vector, LogicalByteVector, LogicalPackedBitVector, LogicalPackedUint2Vector, LogicalPackedUint4Vector, LogicalUint32List, LogicalStringList, LogicalBytes, LogicalAdjacencyList}
 }
 
 func ColumnTypes() []typedcolumn.ColumnType {
-	return []typedcolumn.ColumnType{typedcolumn.ColumnTypeInt64, typedcolumn.ColumnTypeLowCardinalityCode, typedcolumn.ColumnTypeBool, typedcolumn.ColumnTypeFloat32, typedcolumn.ColumnTypeFloat64, typedcolumn.ColumnTypeInt8, typedcolumn.ColumnTypeUint8, typedcolumn.ColumnTypeInt16, typedcolumn.ColumnTypeUint16, typedcolumn.ColumnTypeInt32, typedcolumn.ColumnTypeUint32, typedcolumn.ColumnTypeUint64, typedcolumn.ColumnTypeFloat16, typedcolumn.ColumnTypeBFloat16, typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector, typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector, typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector, typedcolumn.ColumnTypeUint64Vector, typedcolumn.ColumnTypeInt64Vector, typedcolumn.ColumnTypeFloat16Vector, typedcolumn.ColumnTypeBFloat16Vector, typedcolumn.ColumnTypeFloat32Vector, typedcolumn.ColumnTypeFloat64Vector, typedcolumn.ColumnTypeFixedBytes, typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector, typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeBytes, typedcolumn.ColumnTypeAdjacencyList}
+	return []typedcolumn.ColumnType{typedcolumn.ColumnTypeInt64, typedcolumn.ColumnTypeLowCardinalityCode, typedcolumn.ColumnTypeBool, typedcolumn.ColumnTypeFloat32, typedcolumn.ColumnTypeFloat64, typedcolumn.ColumnTypeInt8, typedcolumn.ColumnTypeUint8, typedcolumn.ColumnTypeInt16, typedcolumn.ColumnTypeUint16, typedcolumn.ColumnTypeInt32, typedcolumn.ColumnTypeUint32, typedcolumn.ColumnTypeUint64, typedcolumn.ColumnTypeFloat16, typedcolumn.ColumnTypeBFloat16, typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector, typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector, typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector, typedcolumn.ColumnTypeUint64Vector, typedcolumn.ColumnTypeInt64Vector, typedcolumn.ColumnTypeFloat16Vector, typedcolumn.ColumnTypeBFloat16Vector, typedcolumn.ColumnTypeFloat32Vector, typedcolumn.ColumnTypeFloat64Vector, typedcolumn.ColumnTypeFixedBytes, typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector, typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeStringList, typedcolumn.ColumnTypeBytes, typedcolumn.ColumnTypeAdjacencyList}
 }
 
 func Encodings() []typedcolumn.Encoding {
@@ -296,6 +298,8 @@ func CapabilityFor(desc Descriptor, op Operation) Capability {
 		return packedUintVectorCapability(desc, op)
 	case LogicalUint32List:
 		return uint32ListCapability(desc, op)
+	case LogicalStringList:
+		return stringListCapability(desc, op)
 	case LogicalBytes:
 		return bytesCapability(desc, op)
 	case LogicalAdjacencyList:
@@ -362,7 +366,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	case typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector:
 		want, ok := typedcolumn.PackedUintVectorEncoding(physical)
 		return ReasonEncodingPhysicalMismatch, ok && encoding == want
-	case typedcolumn.ColumnTypeUint32List:
+	case typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeStringList:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32OffsetsList
 	case typedcolumn.ColumnTypeBytes:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawBytesOffsets
@@ -779,6 +783,27 @@ func uint32ListCapability(desc Descriptor, op Operation) Capability {
 		return Unsupported(op, ReasonNotNullable, "non-null uint32_list column")
 	default:
 		return Unsupported(op, ReasonOperationUnsupported, "operation is not a uint32_list semantic capability")
+	}
+}
+
+func stringListCapability(desc Descriptor, op Operation) Capability {
+	if desc.Physical != typedcolumn.ColumnTypeStringList || desc.Encoding != typedcolumn.EncodingRawUint32OffsetsList {
+		return Unsupported(op, ReasonLogicalPhysicalMismatch, "string_list semantics require string_list physical type and raw_uint32_offsets_list encoding")
+	}
+	if desc.Nullable {
+		return Unsupported(op, ReasonEncodingPhysicalMismatch, "string_list v1 is non-null")
+	}
+	switch op {
+	case OpAllRows:
+		return Supported(op)
+	case OpCountRows, OpCountNonNull:
+		return SupportedResult(op, ResultSemantics{ResultType: "int64", OverflowPolicy: "checked row count"})
+	case OpEquality, OpInequality, OpOrderedRange, OpInList, OpSum, OpAvg, OpMin, OpMax, OpStatsMinMax, OpStatsSum, OpPruneEquality, OpPruneOrderedRange, OpDirectScalarValueCarrier:
+		return Unsupported(op, ReasonStringListScalarOperationUnsupported, "string_list columns are not scalar comparable or scalar aggregate values")
+	case OpIsNull, OpIsNotNull:
+		return Unsupported(op, ReasonNotNullable, "non-null string_list column")
+	default:
+		return Unsupported(op, ReasonOperationUnsupported, "operation is not a string_list semantic capability")
 	}
 }
 

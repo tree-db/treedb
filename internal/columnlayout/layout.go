@@ -424,11 +424,11 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 		caps.Layout.Endian = EndianLittle
 		caps.Layout.AlignmentBytes = 4
 		caps.Layout.LengthMultipleBytes = 4
-		if ((desc.Logical == columnsemantics.LogicalUint32List && desc.Physical == typedcolumn.ColumnTypeUint32List) || (desc.Logical == columnsemantics.LogicalAdjacencyList && desc.Physical == typedcolumn.ColumnTypeAdjacencyList)) && desc.FixedWidthElements == 0 {
+		if ((desc.Logical == columnsemantics.LogicalUint32List && desc.Physical == typedcolumn.ColumnTypeUint32List) || (desc.Logical == columnsemantics.LogicalStringList && desc.Physical == typedcolumn.ColumnTypeStringList) || (desc.Logical == columnsemantics.LogicalAdjacencyList && desc.Physical == typedcolumn.ColumnTypeAdjacencyList)) && desc.FixedWidthElements == 0 {
 			caps.DirectView = directView(desc, 4, EndianLittle, 4)
 			caps.DirectView.Lifetime = "caller-owned prepared/session offsets and values resource handles"
 			caps.DirectView.ValidationBoundary = "prepare_and_offsets_values_read"
-		} else if (desc.Logical == columnsemantics.LogicalUint32List && desc.Physical == typedcolumn.ColumnTypeUint32List) || (desc.Logical == columnsemantics.LogicalAdjacencyList && desc.Physical == typedcolumn.ColumnTypeAdjacencyList) {
+		} else if (desc.Logical == columnsemantics.LogicalUint32List && desc.Physical == typedcolumn.ColumnTypeUint32List) || (desc.Logical == columnsemantics.LogicalStringList && desc.Physical == typedcolumn.ColumnTypeStringList) || (desc.Logical == columnsemantics.LogicalAdjacencyList && desc.Physical == typedcolumn.ColumnTypeAdjacencyList) {
 			caps.DirectView = DirectViewCapability{Eligible: false, Reason: ReasonEncodingPhysicalMismatch, Endian: EndianLittle, WidthBytes: 4, AlignmentBytes: 4, RequiresUncompressed: true, RequiresRowCount: true, RequiresNoNulls: true, RequiresNoDefaults: true, ValidationBoundary: "prepare"}
 		} else {
 			caps.DirectView = DirectViewCapability{Eligible: false, Reason: ReasonLogicalPhysicalMismatch, Endian: EndianLittle, WidthBytes: 4, AlignmentBytes: 4, RequiresUncompressed: true, RequiresRowCount: true, RequiresNoNulls: true, RequiresNoDefaults: true, ValidationBoundary: "prepare"}
@@ -834,6 +834,14 @@ func (c Capabilities) Supports(op Operation) Capability {
 			}
 		}
 	}
+	if c.Descriptor.Logical == columnsemantics.LogicalStringList {
+		switch op {
+		case OpInt64NumericReducer, OpInt64RangePredicate, OpMinMaxPruning, OpValueRowPruning, OpMinMaxStats, OpSumStats, OpLexicalRangePredicate, OpScalarNumericAggregate:
+			return Unsupported(op, ReasonUint32ListScalarUnsupported, "string_list layouts reject scalar aggregate/range shortcuts")
+		case OpDirectView, OpUint32ListDirectView:
+			return Unsupported(op, ReasonOperationUnsupported, "string_list direct projection is unsupported")
+		}
+	}
 	if c.Descriptor.Logical == columnsemantics.LogicalBytes {
 		switch op {
 		case OpInt64NumericReducer, OpInt64RangePredicate, OpMinMaxPruning, OpValueRowPruning, OpMinMaxStats, OpSumStats, OpLexicalRangePredicate, OpScalarNumericAggregate:
@@ -1085,8 +1093,8 @@ func (c Capabilities) supportsDirectScalarValueCarrier() Capability {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, "primitive scalar logical type does not match physical encoding")
 	case columnsemantics.LogicalFloat32Vector:
 		return Unsupported(op, ReasonVectorScalarUnsupported, "vector layouts reject scalar direct-value carriers")
-	case columnsemantics.LogicalUint32List:
-		return Unsupported(op, ReasonUint32ListScalarUnsupported, "uint32_list layouts reject scalar direct-value carriers")
+	case columnsemantics.LogicalUint32List, columnsemantics.LogicalStringList:
+		return Unsupported(op, ReasonUint32ListScalarUnsupported, "list layouts reject scalar direct-value carriers")
 	case columnsemantics.LogicalBytes:
 		return Unsupported(op, ReasonBytesScalarUnsupported, "bytes layouts reject scalar direct-value carriers")
 	case columnsemantics.LogicalAdjacencyList:
@@ -1224,7 +1232,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	case typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector:
 		want, ok := typedcolumn.PackedUintVectorEncoding(physical)
 		return ReasonEncodingPhysicalMismatch, ok && encoding == want
-	case typedcolumn.ColumnTypeUint32List:
+	case typedcolumn.ColumnTypeUint32List, typedcolumn.ColumnTypeStringList:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32OffsetsList
 	case typedcolumn.ColumnTypeBytes:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawBytesOffsets

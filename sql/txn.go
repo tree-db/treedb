@@ -724,6 +724,99 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 	}
 }
 
+func openCollectionSharedOptionalInTx(mgr *collections.CollectionManager, tx *collections.Transaction, name string) *collections.Collection {
+	if mgr == nil || name == "" {
+		return nil
+	}
+	if tx != nil && tx.IsStagedCreated(name) {
+		return nil
+	}
+	col, err := mgr.OpenCollectionShared(name)
+	if err != nil {
+		return nil
+	}
+	return col
+}
+
+const (
+	stagedTemplateJSONChunkMinBytes  = 4 << 10  // 4 KiB initial multi-row chunk
+	stagedTemplateJSONChunkMaxBytes  = 64 << 10 // 64 KiB max chunk so surviving entries never pin > 64 KiB
+	stagedTemplateJSONDirectMinBytes = 32 << 10 // entries > 32 KiB get an exact independent copy
+)
+
+type stagedTemplateJSONSlab struct {
+	singleOnly bool
+	chunkCap   int
+	buf        []byte
+	off        int
+}
+
+func newStagedTemplateJSONSlab(expectedCount, exactBytesHint int) stagedTemplateJSONSlab {
+	if expectedCount <= 1 {
+		return stagedTemplateJSONSlab{singleOnly: true}
+	}
+	if exactBytesHint > 0 && exactBytesHint <= stagedTemplateJSONChunkMaxBytes {
+		return stagedTemplateJSONSlab{chunkCap: exactBytesHint}
+	}
+	if exactBytesHint > stagedTemplateJSONChunkMaxBytes {
+		return stagedTemplateJSONSlab{chunkCap: stagedTemplateJSONChunkMaxBytes}
+	}
+	return stagedTemplateJSONSlab{chunkCap: stagedTemplateJSONChunkMinBytes}
+}
+
+func (s *stagedTemplateJSONSlab) copyBytes(rawJSON []byte) []byte {
+	if len(rawJSON) == 0 {
+		return nil
+	}
+	if s.singleOnly || len(rawJSON) > stagedTemplateJSONDirectMinBytes {
+		cp := make([]byte, len(rawJSON))
+		copy(cp, rawJSON)
+		return cp
+	}
+	if len(s.buf)-s.off < len(rawJSON) {
+		nextCap := s.chunkCap
+		if s.buf != nil {
+			nextCap *= 4
+			if nextCap < stagedTemplateJSONChunkMinBytes {
+				nextCap = stagedTemplateJSONChunkMinBytes
+			}
+			if nextCap > stagedTemplateJSONChunkMaxBytes {
+				nextCap = stagedTemplateJSONChunkMaxBytes
+			}
+		}
+		if nextCap < len(rawJSON) {
+			nextCap = len(rawJSON)
+		}
+		if nextCap > stagedTemplateJSONChunkMaxBytes {
+			nextCap = stagedTemplateJSONChunkMaxBytes
+		}
+		s.chunkCap = nextCap
+		s.buf = make([]byte, nextCap)
+		s.off = 0
+	}
+	start := s.off
+	end := start + len(rawJSON)
+	s.off = end
+	copy(s.buf[start:end], rawJSON)
+	return s.buf[start:end:end]
+}
+
+func (s *stagedTemplateJSONSlab) set(m *map[string]map[string][]byte, table string, id, rawJSON []byte, mapSizeHint int) {
+	if *m == nil {
+		*m = make(map[string]map[string][]byte)
+	}
+	tbl := (*m)[table]
+	if tbl == nil {
+		if mapSizeHint > 1 {
+			tbl = make(map[string][]byte, mapSizeHint)
+		} else {
+			tbl = make(map[string][]byte)
+		}
+		(*m)[table] = tbl
+	}
+	tbl[string(id)] = s.copyBytes(rawJSON)
+}
+
 func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {
 	if *m == nil {
 		*m = make(map[string]map[string][]byte)
@@ -733,7 +826,75 @@ func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, ra
 		tbl = make(map[string][]byte)
 		(*m)[table] = tbl
 	}
-	tbl[string(id)] = append([]byte(nil), rawJSON...)
+	if len(rawJSON) == 0 {
+		tbl[string(id)] = nil
+		return
+	}
+	cp := make([]byte, len(rawJSON))
+	copy(cp, rawJSON)
+	tbl[string(id)] = cp
+}
+
+func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, ids, rawJSONs [][]byte) {
+	n := len(ids)
+	if len(rawJSONs) < n {
+		n = len(rawJSONs)
+	}
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		setStagedTemplateJSON(m, table, ids[0], rawJSONs[0])
+		return
+	}
+	if *m == nil {
+		*m = make(map[string]map[string][]byte)
+	}
+	tbl := (*m)[table]
+	if tbl == nil {
+		tbl = make(map[string][]byte, n)
+		(*m)[table] = tbl
+	}
+	var (
+		buf []byte
+		off int
+	)
+	for i := 0; i < n; i++ {
+		raw := rawJSONs[i]
+		if len(raw) == 0 {
+			tbl[string(ids[i])] = nil
+			continue
+		}
+		if len(raw) > stagedTemplateJSONDirectMinBytes {
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			tbl[string(ids[i])] = cp
+			continue
+		}
+		if len(buf)-off < len(raw) {
+			chunkBytes := 0
+			for j := i; j < n; j++ {
+				sz := len(rawJSONs[j])
+				if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
+					continue
+				}
+				if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
+					break
+				}
+				chunkBytes += sz
+			}
+			if chunkBytes < len(raw) {
+				chunkBytes = len(raw)
+			}
+			buf = make([]byte, chunkBytes)
+			off = 0
+		}
+		start := off
+		end := start + len(raw)
+		off = end
+		copy(buf[start:end], raw)
+		tbl[string(ids[i])] = buf[start:end:end]
+	}
 }
 
 func deleteStagedTemplateJSON(m map[string]map[string][]byte, table string, id []byte) {
@@ -1527,7 +1688,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 				return 0, nil, metaErr
 			}
 		} else {
-			col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
+			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return 0, nil, err
@@ -1590,7 +1751,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
+	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
 	format := docFormatForTx(col, meta)
 	dbName := DatabaseNameFromContext(ctx)
 	if err := prevalidateReturningProjection(meta, effectiveStmt.Table, dbName, effectiveStmt.Returning, params); err != nil {
@@ -1661,6 +1822,19 @@ func (c *sqlConn) execInsertReturningInTx(
 			}
 		}
 		runInsert := func() error {
+			if len(ids) > 8 {
+				c.activeTx.ReserveStagedWrites(effectiveStmt.Table, len(ids))
+			}
+			var stagedSlab stagedTemplateJSONSlab
+			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
+				stagedBytes := 0
+				for i := 0; i < len(ids) && i < len(rawJSONs); i++ {
+					if sz := len(rawJSONs[i]); sz > 0 && sz <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
+						stagedBytes += sz
+					}
+				}
+				stagedSlab = newStagedTemplateJSONSlab(len(ids), stagedBytes)
+			}
 			for i := range ids {
 				if err := ctx.Err(); err != nil {
 					rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
@@ -1671,7 +1845,7 @@ func (c *sqlConn) execInsertReturningInTx(
 					return err
 				}
 				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
-					setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
+					stagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
 				}
 			}
 			if len(meta.Options.RowSchema.ForeignKeys) > 0 {
@@ -1734,6 +1908,19 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err := precheckTxInsertIDs(ctx, c.activeTx, effectiveStmt.Table, ids); err != nil {
 		return nil, err
 	}
+	if len(ids) > 8 {
+		c.activeTx.ReserveStagedWrites(effectiveStmt.Table, len(ids))
+	}
+	var docStagedSlab stagedTemplateJSONSlab
+	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
+		stagedBytes := 0
+		for i := 0; i < len(ids) && i < len(rawJSONs); i++ {
+			if sz := len(rawJSONs[i]); sz > 0 && sz <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
+				stagedBytes += sz
+			}
+		}
+		docStagedSlab = newStagedTemplateJSONSlab(len(ids), stagedBytes)
+	}
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
 			rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
@@ -1744,7 +1931,7 @@ func (c *sqlConn) execInsertReturningInTx(
 			return nil, err
 		}
 		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
-			setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
+			docStagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
 		}
 	}
 	return rows, nil
@@ -1779,7 +1966,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
+	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
@@ -1993,12 +2180,13 @@ func (c *sqlConn) execUpdateReturningInTx(
 	}
 
 	rollbackUpdates := func(limit int) {
+		restoreSlab := newStagedTemplateJSONSlab(limit, 0)
 		for j := limit - 1; j >= 0; j-- {
 			if pending[j].changed {
 				_, _ = c.activeTx.Replace(stmt.Table, pending[j].id, pending[j].original)
 				if format == collections.DocumentFormatTemplateV1 {
 					if pending[j].hadPrevRaw {
-						setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+						restoreSlab.set(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON, limit)
 					} else {
 						deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pending[j].id)
 					}
@@ -2043,6 +2231,23 @@ func (c *sqlConn) execUpdateReturningInTx(
 		}
 	}
 	runUpdate := func() error {
+		if len(pending) > 8 {
+			c.activeTx.ReserveStagedWrites(stmt.Table, len(pending))
+		}
+		var stagedSlab stagedTemplateJSONSlab
+		if format == collections.DocumentFormatTemplateV1 && len(pending) > 0 {
+			stagedCount := 0
+			stagedBytes := 0
+			for _, pu := range pending {
+				if pu.changed && len(pu.newRawJSON) > 0 {
+					stagedCount++
+					if len(pu.newRawJSON) <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
+						stagedBytes += len(pu.newRawJSON)
+					}
+				}
+			}
+			stagedSlab = newStagedTemplateJSONSlab(stagedCount, stagedBytes)
+		}
 		if touchesPK {
 			for _, pu := range pending {
 				if pu.changed && string(pu.newID) != string(pu.id) {
@@ -2063,7 +2268,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 					}
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
-							setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON)
+							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.newID)
 						}
@@ -2075,7 +2280,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 					}
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
-							setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
 						}
@@ -2142,7 +2347,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
+	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
@@ -2239,11 +2444,12 @@ func (c *sqlConn) execDeleteReturningInTx(
 	}
 
 	rollbackDeletes := func(limit int) {
+		restoreSlab := newStagedTemplateJSONSlab(limit, 0)
 		for j := limit - 1; j >= 0; j-- {
 			if pending[j].deleted {
 				_, _ = c.activeTx.Insert(stmt.Table, pending[j].id, pending[j].original)
 				if pending[j].hadPrevRaw {
-					setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+					restoreSlab.set(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON, limit)
 				}
 			}
 		}
@@ -2265,6 +2471,9 @@ func (c *sqlConn) execDeleteReturningInTx(
 		}
 	}
 	runDelete := func() error {
+		if len(pending) > 8 {
+			c.activeTx.ReserveStagedWrites(stmt.Table, len(pending))
+		}
 		var actualDeleted [][]query.Value
 		for i := range pending {
 			deleted, err := c.activeTx.Delete(stmt.Table, pending[i].id)
@@ -2323,7 +2532,7 @@ func execInsertInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
+	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 
 	effectiveStmt := stmt
@@ -2374,11 +2583,7 @@ func execInsertInTx(
 			if format != collections.DocumentFormatTemplateV1 || len(rawJSONs) == 0 {
 				return
 			}
-			for i := range ids {
-				if i < len(rawJSONs) {
-					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
-				}
-			}
+			setStagedTemplateJSONBatch(stagedTemplateJSON, stmt.Table, ids, rawJSONs)
 		}
 		if !hasChecks && !hasFKs {
 			if err := ctx.Err(); err != nil {
@@ -2478,11 +2683,7 @@ func execInsertInTx(
 		return 0, err
 	}
 	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
-		for i := range ids {
-			if i < len(rawJSONs) {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
-			}
-		}
+		setStagedTemplateJSONBatch(stagedTemplateJSON, stmt.Table, ids, rawJSONs)
 	}
 	return int64(len(ids)), nil
 }
@@ -2542,7 +2743,7 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
+	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0
 	hasFKs := conn != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table)
@@ -2678,6 +2879,9 @@ func execUpdateInTx(
 
 		var affected int64
 		run := func() error {
+			if len(targetIDs) > 8 {
+				tx.ReserveStagedWrites(stmt.Table, len(targetIDs))
+			}
 			for i, rawID := range targetIDs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -2812,6 +3016,7 @@ func execUpdateInTx(
 					if jErr != nil {
 						return 0, jErr
 					}
+					defer joinRes.releaseJoinedSlab()
 					if usedPKFast && joinRes.fromTbl != nil {
 						fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
 						for k := range joinRes.fromTbl.colIndex {
@@ -2856,6 +3061,9 @@ func execUpdateInTx(
 							}
 						}
 					}
+					// Speculative path did not commit; return joined slab before
+					// re-running evalMultiDMLJoinWithRCLock below.
+					joinRes.releaseJoinedSlab()
 				}
 			}
 		}
@@ -2864,6 +3072,7 @@ func execUpdateInTx(
 			return 0, err
 		}
 		perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+		joinRes.releaseJoinedSlab()
 		if err != nil {
 			return 0, err
 		}
@@ -3081,12 +3290,13 @@ func execUpdateInTx(
 		})
 	}
 	rollbackUpdates := func(limit int) {
+		restoreSlab := newStagedTemplateJSONSlab(limit, 0)
 		for j := limit - 1; j >= 0; j-- {
 			if pending[j].changed {
 				_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
 				if format == collections.DocumentFormatTemplateV1 {
 					if pending[j].hadPrevRaw {
-						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+						restoreSlab.set(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON, limit)
 					} else {
 						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pending[j].id)
 					}
@@ -3144,6 +3354,23 @@ func execUpdateInTx(
 	}
 	var affected int64
 	runUpdate := func() error {
+		if len(pending) > 8 {
+			tx.ReserveStagedWrites(stmt.Table, len(pending))
+		}
+		var stagedSlab stagedTemplateJSONSlab
+		if format == collections.DocumentFormatTemplateV1 && len(pending) > 0 {
+			stagedCount := 0
+			stagedBytes := 0
+			for _, pu := range pending {
+				if pu.changed && len(pu.newRawJSON) > 0 {
+					stagedCount++
+					if len(pu.newRawJSON) <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
+						stagedBytes += len(pu.newRawJSON)
+					}
+				}
+			}
+			stagedSlab = newStagedTemplateJSONSlab(stagedCount, stagedBytes)
+		}
 		if touchesPK {
 			for _, pu := range pending {
 				if pu.changed && string(pu.newID) != string(pu.id) {
@@ -3164,7 +3391,7 @@ func execUpdateInTx(
 					}
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
-							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON)
+							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
 						}
@@ -3176,7 +3403,7 @@ func execUpdateInTx(
 					}
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
-							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
 						}
@@ -3338,7 +3565,7 @@ func execDeleteInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
+	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
@@ -3361,6 +3588,7 @@ func execDeleteInTx(
 			return 0, err
 		}
 		ids = joinRes.matchedIDs
+		joinRes.releaseJoinedSlab()
 	} else {
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if !hasConstraints {
@@ -3429,11 +3657,12 @@ func execDeleteInTx(
 		})
 	}
 	rollbackDeletes := func(limit int) {
+		restoreSlab := newStagedTemplateJSONSlab(limit, 0)
 		for j := limit - 1; j >= 0; j-- {
 			if pending[j].deleted {
 				_, _ = tx.Insert(stmt.Table, pending[j].id, pending[j].original)
 				if pending[j].hadPrevRaw {
-					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+					restoreSlab.set(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON, limit)
 				}
 			}
 		}
@@ -3455,6 +3684,9 @@ func execDeleteInTx(
 	}
 	var deletedCount int64
 	runDelete := func() error {
+		if len(pending) > 8 {
+			tx.ReserveStagedWrites(stmt.Table, len(pending))
+		}
 		var actualDeleted [][]query.Value
 		for i := range pending {
 			deleted, err := tx.Delete(stmt.Table, pending[i].id)
@@ -3648,6 +3880,7 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {
+			joinRes.releaseJoinedSlab()
 			return nil, nil, false, err
 		}
 		if !anyRefreshed {
@@ -3670,6 +3903,7 @@ func evalMultiDMLJoinWithRCLock(
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
 			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
+		joinRes.releaseJoinedSlab()
 	}
 }
 
@@ -4320,7 +4554,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return nil, metaErr
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
+	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 	if sel.Explain {
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
@@ -4768,6 +5002,117 @@ func canElideExactPKFilter(
 // while preserving query.CloneValueOwned for every pointer/slice-backed kind
 // (strings, bytes, JSON, arrays, objects, etc.) so arena.Reset() never aliases
 // returned row payloads.
+const (
+	txSelectValChunkStartRows = 16
+	txSelectValChunkMaxRows   = 256
+	txSelectValChunkMaxElems  = 4096 // cap total []query.Value elements per chunk (~128 KiB) for wide schemas
+	txSelectIDChunkBytes      = 4096 // 4 KiB bounded chunk for owned ID bytes
+	txSelectIDDirectMinBytes  = 2048 // IDs > 2 KiB get an exact single copy
+)
+
+type txSelectValueChunker struct {
+	cols      int
+	exactOnly bool
+	emitted   int
+	chunkRows int
+	buf       []query.Value
+	off       int
+}
+
+func (c *txSelectValueChunker) alloc(maxMem, memUsed int64) []query.Value {
+	n := c.cols
+	if n == 0 {
+		return make([]query.Value, 0)
+	}
+	if c.exactOnly || c.emitted == 0 {
+		c.emitted++
+		return make([]query.Value, n)
+	}
+	c.emitted++
+	if len(c.buf)-c.off < n {
+		rows := c.chunkRows
+		if rows == 0 {
+			rows = txSelectValChunkStartRows
+		} else {
+			rows *= 4
+			if rows > txSelectValChunkMaxRows {
+				rows = txSelectValChunkMaxRows
+			}
+		}
+		if maxRowsByElems := txSelectValChunkMaxElems / n; maxRowsByElems < rows {
+			rows = maxRowsByElems
+		}
+		if maxMem > 0 {
+			rem := maxMem - memUsed
+			rowBacking := int64(n) * int64(unsafe.Sizeof(query.Value{}))
+			if rem <= 0 || rowBacking <= 0 {
+				rows = 1
+			} else {
+				budgetRows := int(rem / rowBacking)
+				if budgetRows < rows {
+					rows = budgetRows
+				}
+			}
+		}
+		if rows <= 1 {
+			return make([]query.Value, n)
+		}
+		c.chunkRows = rows
+		c.buf = make([]query.Value, rows*n)
+		c.off = 0
+	}
+	s := c.off
+	e := s + n
+	c.off = e
+	return c.buf[s:e:e]
+}
+
+type txSelectByteChunker struct {
+	exactOnly bool
+	emitted   int
+	buf       []byte
+	off       int
+}
+
+func (c *txSelectByteChunker) copyID(id []byte, maxMem, memUsed int64) []byte {
+	if len(id) == 0 {
+		return nil
+	}
+	if c.exactOnly || c.emitted == 0 || len(id) > txSelectIDDirectMinBytes {
+		c.emitted++
+		out := make([]byte, len(id))
+		copy(out, id)
+		return out
+	}
+	c.emitted++
+	if len(c.buf)-c.off < len(id) {
+		chunkCap := txSelectIDChunkBytes
+		if maxMem > 0 {
+			rem := maxMem - memUsed
+			if rem < int64(len(id)*2) {
+				out := make([]byte, len(id))
+				copy(out, id)
+				return out
+			}
+			if rem < int64(chunkCap) {
+				chunkCap = int(rem)
+			}
+		}
+		if chunkCap < len(id) {
+			out := make([]byte, len(id))
+			copy(out, id)
+			return out
+		}
+		c.buf = make([]byte, chunkCap)
+		c.off = 0
+	}
+	s := c.off
+	e := s + len(id)
+	c.off = e
+	copy(c.buf[s:e], id)
+	return c.buf[s:e:e]
+}
+
 func cloneTxSelectValueOwned(v query.Value) query.Value {
 	switch v.Kind {
 	case query.KindNull, query.KindBool, query.KindInt64, query.KindUint64, query.KindFloat64:
@@ -5011,6 +5356,10 @@ func executeSelectInTx(
 
 	scalars := make([]collections.ProjectedScalar, len(paths))
 	tuple := make([]query.Value, len(paths))
+	var memUsed int64
+	valChunker := txSelectValueChunker{cols: len(compiledProj), exactOnly: hasPointID}
+	orderChunker := txSelectValueChunker{cols: len(compiledOrder), exactOnly: hasPointID}
+	idChunker := txSelectByteChunker{exactOnly: hasPointID}
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
 		rowDoc := doc
@@ -5065,7 +5414,7 @@ func executeSelectInTx(
 				return query.Row{}, nil, false, nil
 			}
 		}
-		vals := make([]query.Value, len(compiledProj))
+		vals := valChunker.alloc(maxMem, memUsed)
 		for i, ce := range compiledProj {
 			v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
 			if err != nil {
@@ -5075,7 +5424,7 @@ func executeSelectInTx(
 		}
 		var orderVals []query.Value
 		if len(compiledOrder) > 0 {
-			orderVals = make([]query.Value, len(compiledOrder))
+			orderVals = orderChunker.alloc(maxMem, memUsed)
 			for i, ce := range compiledOrder {
 				v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
 				if err != nil {
@@ -5085,7 +5434,7 @@ func executeSelectInTx(
 			}
 		}
 		return query.Row{
-			ID:     append([]byte(nil), id...),
+			ID:     idChunker.copyID(id, maxMem, memUsed),
 			Values: vals,
 		}, orderVals, true, nil
 	}
@@ -5102,7 +5451,6 @@ func executeSelectInTx(
 		lockedReadArenaMaxRows  = 8192
 		lockedReadArenaMaxBytes = 16 << 20
 	)
-	var memUsed int64
 	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
 	var rawDocArena []byte
 	var rawDocArenaCap int64

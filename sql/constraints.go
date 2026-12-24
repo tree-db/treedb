@@ -221,7 +221,7 @@ func lookupRowSchemaForConstraint(
 		}
 		return meta.Options.RowSchema, nil
 	}
-	col, err := mgr.OpenCollection(tableName)
+	col, err := mgr.OpenCollectionShared(tableName)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			return nil, fmt.Errorf("treedb/sql: referenced table %q does not exist", tableName)
@@ -466,11 +466,17 @@ func (c *sqlConn) updateTouchesTablePrimaryKey(table string, assignments []Assig
 	if c == nil || c.connector == nil || c.connector.mgr == nil {
 		return false
 	}
-	col, err := c.connector.mgr.OpenCollection(table)
+	col, err := c.connector.mgr.OpenCollectionShared(table)
 	if err != nil {
 		return false
 	}
-	return updateAssignmentsTouchPrimaryKey(col.Meta().Options.RowSchema, assignments)
+	touches := false
+	col.WithMetaView(func(meta *collections.CollectionMeta) {
+		if meta != nil {
+			touches = updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, assignments)
+		}
+	})
+	return touches
 }
 
 func rowValuesToQueryTuple(schema *collections.RowSchema, rv []collections.RowValue) []query.Value {
@@ -781,7 +787,7 @@ func txParentRowExists(
 	}
 
 	// General RYOW scan fallback for non-PK or composite referenced keys.
-	refCol := openCollectionOptionalInTx(mgr, tx, refTable)
+	refCol := openCollectionSharedOptionalInTx(mgr, tx, refTable)
 	refFmt := docFormatForTx(refCol, refMeta)
 	found := false
 	_, err = tx.Scan(refTable, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
@@ -834,7 +840,70 @@ func listAllVisibleMetasInTx(mgr *collections.CollectionManager, tx *collections
 	return out, nil
 }
 
+func cloneRowForeignKeyConstraint(fk collections.RowForeignKeyConstraint) collections.RowForeignKeyConstraint {
+	out := collections.RowForeignKeyConstraint{
+		Name:              strings.Clone(fk.Name),
+		RefTable:          strings.Clone(fk.RefTable),
+		OnDelete:          strings.Clone(fk.OnDelete),
+		OnUpdate:          strings.Clone(fk.OnUpdate),
+		Deferrable:        fk.Deferrable,
+		InitiallyDeferred: fk.InitiallyDeferred,
+	}
+	if len(fk.Columns) > 0 {
+		out.Columns = make([]string, len(fk.Columns))
+		for i, c := range fk.Columns {
+			out.Columns[i] = strings.Clone(c)
+		}
+	}
+	if len(fk.RefColumns) > 0 {
+		out.RefColumns = make([]string, len(fk.RefColumns))
+		for i, c := range fk.RefColumns {
+			out.RefColumns[i] = strings.Clone(c)
+		}
+	}
+	return out
+}
+
 func listReferencingFKsInTx(mgr *collections.CollectionManager, tx *collections.Transaction, parentTable string) ([]referencingFK, error) {
+	if mgr != nil && (tx == nil || !tx.HasStagedDDL()) {
+		var out []referencingFK
+		handled, err := mgr.InspectNativeCatalogMetas(func(name string, meta *collections.CollectionMeta) bool {
+			if isReservedInternalCollection(name) || meta == nil || isReservedInternalCollection(meta.Name) {
+				return true
+			}
+			rs := meta.Options.RowSchema
+			if rs == nil || len(rs.ForeignKeys) == 0 {
+				return true
+			}
+			var clonedMeta collections.CollectionMeta
+			var clonedChildTable string
+			hasClonedMeta := false
+			for _, fk := range rs.ForeignKeys {
+				if fk.RefTable != parentTable {
+					continue
+				}
+				if !hasClonedMeta {
+					clonedMeta = meta.Clone()
+					clonedChildTable = strings.Clone(meta.Name)
+					hasClonedMeta = true
+				}
+				out = append(out, referencingFK{
+					childTable: clonedChildTable,
+					childMeta:  clonedMeta,
+					fk:         cloneRowForeignKeyConstraint(fk),
+				})
+			}
+			return true
+		})
+		if err == nil && handled {
+			if len(out) > 1 {
+				slices.SortStableFunc(out, func(a, b referencingFK) int {
+					return strings.Compare(a.childTable, b.childTable)
+				})
+			}
+			return out, nil
+		}
+	}
 	metas, err := listAllVisibleMetasInTx(mgr, tx)
 	if err != nil {
 		return nil, err
@@ -983,7 +1052,7 @@ func (c *sqlConn) validateDeferredFKChecksInTx(ctx context.Context, tx *collecti
 		if targetFK == nil {
 			continue // constraint was dropped inside the transaction
 		}
-		col := openCollectionOptionalInTx(c.connector.mgr, tx, item.childTable)
+		col := openCollectionSharedOptionalInTx(c.connector.mgr, tx, item.childTable)
 		format := docFormatForTx(col, meta)
 		var pendingVals [][]query.Value
 		_, scanErr := tx.Scan(item.childTable, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
@@ -1061,7 +1130,7 @@ func (c *sqlConn) enforceParentDeleteFKsInTx(
 		}
 
 		childSchema := ref.childMeta.Options.RowSchema
-		childCol := openCollectionOptionalInTx(c.connector.mgr, tx, ref.childTable)
+		childCol := openCollectionSharedOptionalInTx(c.connector.mgr, tx, ref.childTable)
 		childFmt := docFormatForTx(childCol, ref.childMeta)
 
 		type matchedChild struct {
@@ -1232,7 +1301,7 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 		}
 
 		childSchema := ref.childMeta.Options.RowSchema
-		childCol := openCollectionOptionalInTx(c.connector.mgr, tx, ref.childTable)
+		childCol := openCollectionSharedOptionalInTx(c.connector.mgr, tx, ref.childTable)
 		childFmt := docFormatForTx(childCol, ref.childMeta)
 
 		type matchedChildUpdate struct {
@@ -1512,15 +1581,40 @@ func (c *sqlConn) tableInvolvesConstraints(tableName string, checkIncoming bool)
 	if c == nil || c.connector == nil || c.connector.mgr == nil || tableName == "" {
 		return false
 	}
-	if col, err := c.connector.mgr.OpenCollection(tableName); err == nil {
-		meta := col.Meta()
-		if meta.Options.RowSchema != nil {
-			if len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0 {
-				return true
+	if col, err := c.connector.mgr.OpenCollectionShared(tableName); err == nil {
+		hasOwn := false
+		col.WithMetaView(func(meta *collections.CollectionMeta) {
+			if meta != nil && meta.Options.RowSchema != nil {
+				if len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0 {
+					hasOwn = true
+				}
 			}
+		})
+		if hasOwn {
+			return true
 		}
 	}
 	if checkIncoming {
+		hasIncoming := false
+		handled, err := c.connector.mgr.InspectNativeCatalogMetas(func(name string, meta *collections.CollectionMeta) bool {
+			if isReservedInternalCollection(name) || meta == nil || isReservedInternalCollection(meta.Name) {
+				return true
+			}
+			rs := meta.Options.RowSchema
+			if rs == nil {
+				return true
+			}
+			for _, fk := range rs.ForeignKeys {
+				if fk.RefTable == tableName {
+					hasIncoming = true
+					return false
+				}
+			}
+			return true
+		})
+		if err == nil && handled {
+			return hasIncoming
+		}
 		if metas, err := c.connector.mgr.ListCollections(); err == nil {
 			for _, m := range metas {
 				if m.Options.RowSchema == nil {
@@ -1629,7 +1723,7 @@ func (c *sqlConn) tableHasForeignKeysInTx(tx *collections.Transaction, tableName
 	if c == nil || tx == nil || tableName == "" {
 		return false
 	}
-	meta, err := tx.Meta(tableName)
+	meta, err := tx.MetaView(tableName)
 	if err != nil {
 		return true
 	}
@@ -1649,7 +1743,7 @@ func (c *sqlConn) tableHasConstraintsInTx(tx *collections.Transaction, tableName
 	if c == nil || tx == nil || tableName == "" {
 		return false
 	}
-	if meta, err := tx.Meta(tableName); err == nil && meta.Options.RowSchema != nil {
+	if meta, err := tx.MetaView(tableName); err == nil && meta.Options.RowSchema != nil {
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
 			return true
 		}

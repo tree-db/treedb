@@ -6,6 +6,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -1526,8 +1527,15 @@ func TestVlogCompressionSelector_AutoIncludesAndSelectsMinLZ(t *testing.T) {
 	}
 }
 
+func setFreshSelectorCalibrator(s *vlogCompressionSelector) {
+	intent := s.effectiveIntent()
+	intent.Calibrator = compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	s.setIntent(intent)
+}
+
 func TestVlogCompressionSelector_MinLZAdaptive16KiBDictCutoff(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoSize, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.dwellBytes = 0
 	s.exploreBytes = 0
 	s.exploreRemaining = 0
@@ -1547,6 +1555,7 @@ func TestVlogCompressionSelector_MinLZAdaptive16KiBDictCutoff(t *testing.T) {
 	// Under vlogAutoBalanced (hot decode+encode aware), fast MinLZ beats dict
 	// when MinLZ is within 4% ratio at higher throughput.
 	sBal := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(sBal)
 	sBal.dwellBytes = 0
 	sBal.exploreBytes = 0
 	sBal.exploreRemaining = 0
@@ -1596,6 +1605,7 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_PreferredCandidate(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newVlogCompressionSelector(tc.policy, 0, 0)
+			setFreshSelectorCalibrator(s)
 			s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
 			s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 16}
 			s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.90, samples: 16}
@@ -1616,6 +1626,7 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ForcedFallbackAndInsufficientSamp
 	// Under CompeteCandidates, MinLZ wins over ZSTD when the ratio gap is
 	// small (~3.5%) under balanced durability-aware hot scoring.
 	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	setFreshSelectorCalibrator(s)
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.83, throughput: 1.05, samples: 8}
 	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.86, throughput: 1.05, samples: 8}
@@ -1624,6 +1635,71 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ForcedFallbackAndInsufficientSamp
 	// 0.83/0.86 with calibrated decode cost), Off/raw legitimately wins.
 	if got := s.preferredCandidate(false); got != vlogAutoCandidateOff {
 		t.Fatalf("preferredCandidate expected Off under balanced utility when compression cost outweighs 0.83/0.86 ratio, got %v", got)
+	}
+}
+
+func TestVlogCompressionSelector_RespectsDeterministicPriorsAndIntentCalibrator(t *testing.T) {
+	// Poison a private calibrator to make MinLZ decode absurdly cheap and LZ4
+	// absurdly expensive, then confirm competeGen0Locked and unprobedPriorScore
+	// honor intent.Calibrator and ignore live EWMA under CalibrationDeterministicPriors.
+	poisoned := compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	poisoned.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16<<10, 16)
+	poisoned.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, 16<<20)
+	poisoned.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, 16<<20)
+
+	setup := func(mode compresspolicy.CalibrationMode, cal *compresspolicy.Calibrator) *vlogCompressionSelector {
+		s := newVlogCompressionSelector(vlogAutoThroughput, 0, 0)
+		intent := s.effectiveIntent()
+		intent.CalibrationMode = mode
+		intent.Calibrator = cal
+		s.setIntent(intent)
+		s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
+		s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.90, samples: 16}
+		s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.21, throughput: 1.15, samples: 16}
+		s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.30, throughput: 1.05, samples: 16}
+		return s
+	}
+
+	// Deterministic mode ignores the poisoned calibrator and is invariant across calibrators.
+	// Live mode honors intent.Calibrator and switches to MinLZ.
+	fresh := compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	detPoisoned := setup(compresspolicy.CalibrationDeterministicPriors, poisoned).preferredCandidate(false)
+	detFresh := setup(compresspolicy.CalibrationDeterministicPriors, fresh).preferredCandidate(false)
+	if detPoisoned != detFresh {
+		t.Fatalf("deterministic mode varied with calibrator: poisoned=%v fresh=%v", detPoisoned, detFresh)
+	}
+	if got := setup(compresspolicy.CalibrationLiveEWMA, poisoned).preferredCandidate(false); got != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("live mode ignored intent.Calibrator: got %v, want %v", got, vlogAutoCandidateBlockMinLZ)
+	}
+
+	// Also exercise unprobedPriorScore via preferredProbeCandidateForPayload
+	// with multiple eligible zero-sample codecs.
+	poisonedProbe := compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16<<10, 16)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecSnappy}, 16<<10, 16<<20)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4}, 16<<10, 16<<20)
+	poisonedProbe.ObserveDecode(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD}, 16<<10, 16<<20)
+	setupProbe := func(mode compresspolicy.CalibrationMode, cal *compresspolicy.Calibrator) *vlogCompressionSelector {
+		s := newVlogCompressionSelector(vlogAutoThroughput, 0, 0)
+		intent := s.effectiveIntent()
+		intent.CalibrationMode = mode
+		intent.Calibrator = cal
+		s.setIntent(intent)
+		// Leave Snappy, LZ4, and MinLZ unprobed (samples=0).
+		return s
+	}
+	detProbePoisoned := setupProbe(compresspolicy.CalibrationDeterministicPriors, poisonedProbe).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	detProbeFresh := setupProbe(compresspolicy.CalibrationDeterministicPriors, fresh).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	if detProbePoisoned != detProbeFresh {
+		t.Fatalf("deterministic probe mode varied with calibrator: poisoned=%v fresh=%v", detProbePoisoned, detProbeFresh)
+	}
+	liveProbeFresh := setupProbe(compresspolicy.CalibrationLiveEWMA, fresh).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	liveProbePoisoned := setupProbe(compresspolicy.CalibrationLiveEWMA, poisonedProbe).preferredProbeCandidateForPayload(false, 16<<10, 16<<10)
+	if liveProbePoisoned != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("live probe mode ignored intent.Calibrator: got %v (fresh=%v), want %v", liveProbePoisoned, liveProbeFresh, vlogAutoCandidateBlockMinLZ)
+	}
+	if liveProbePoisoned == liveProbeFresh {
+		t.Fatalf("expected poisoned probe calibrator to change live winner, both got %v", liveProbePoisoned)
 	}
 }
 

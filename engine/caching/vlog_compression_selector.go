@@ -815,6 +815,16 @@ func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unit
 	})
 }
 
+func selectorCalibratorForIntent(intent compresspolicy.Intent) *compresspolicy.Calibrator {
+	if intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		return nil
+	}
+	if intent.Calibrator != nil {
+		return intent.Calibrator
+	}
+	return compresspolicy.DefaultCalibrator()
+}
+
 // competeGen0Locked evaluates measured non-seeded candidates through the shared
 // CompeteCandidates engine and ChooseFrameGeometry budget, populating real
 // HeaderBytes, EncodeNs, calibrated DecodeNs, FrameK, ReadAmpFactor, and
@@ -844,7 +854,7 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	n := 0
 	const refRaw int64 = 16 << 10
 	byteSplitAligned := isAligned4(unitPayloadBytes) && (rawPayloadBytes <= 0 || isAligned4(rawPayloadBytes))
-	cal := compresspolicy.DefaultCalibrator()
+	cal := selectorCalibratorForIntent(intent)
 	lim := compresspolicy.CompetitionLimits{
 		MaxReadAmpFactor: valuelog.DefaultPointReadMaxReadAmpFactor,
 	}
@@ -1799,7 +1809,7 @@ func (s *vlogCompressionSelector) candidateScore(c vlogAutoCandidate) float64 {
 func (s *vlogCompressionSelector) unprobedPriorScore(c vlogAutoCandidate, refRaw int64) float64 {
 	intent := s.effectiveIntent()
 	id := candidateIDFromVlogAutoForIntent(c, intent)
-	encNsPerKiB, decNsPerKiB := compresspolicy.DefaultCalibrator().EffectiveCosts(id, refRaw)
+	encNsPerKiB, decNsPerKiB := selectorCalibratorForIntent(intent).EffectiveCosts(id, refRaw)
 	_, spec := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleDefault)
 	ratio := 1.0
 	if s.seededCandidates[c] && s.seededRatios[c] > 0 {

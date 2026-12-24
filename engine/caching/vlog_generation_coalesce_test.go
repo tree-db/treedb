@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,12 +279,24 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	segPlanErr      error
 	segPlan         backenddb.ValueLogRewritePlan
 	segPlanFn       func() backenddb.ValueLogRewritePlan
+	rewriteMu       sync.Mutex
 	rewriteCalls    int
 	rewriteErr      error
 	rewriteAborted  bool
 	rewriteStats    backenddb.ValueLogRewriteStats
 	rewriteStatsSet bool
 	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
+	// retryRelease, when non-nil, parks any background retry after the first
+	// rewrite call until closed. Callers must close retryRelease before
+	// cleanup() (db.Close()) so db.wg.Wait() cannot deadlock (e.g. via a LIFO
+	// t.Cleanup registered after t.Cleanup(cleanup)).
+	retryRelease <-chan struct{}
+}
+
+func (b *chunkEmptyThenSegmentCoalesceBackend) getRewriteCalls() int {
+	b.rewriteMu.Lock()
+	defer b.rewriteMu.Unlock()
+	return b.rewriteCalls
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, _ backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
@@ -319,22 +332,33 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.C
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteOnline(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	b.rewriteMu.Lock()
+	if b.rewriteCalls >= 1 && b.retryRelease != nil {
+		release := b.retryRelease
+		b.rewriteMu.Unlock()
+		<-release
+		return backenddb.ValueLogRewriteStats{}, nil
+	}
 	b.rewriteCalls++
 	b.lastRewrite = opts
-	if b.rewriteStatsSet {
-		st := b.rewriteStats
+	rewriteStatsSet := b.rewriteStatsSet
+	st := b.rewriteStats
+	rewriteErr := b.rewriteErr
+	rewriteAborted := b.rewriteAborted
+	b.rewriteMu.Unlock()
+	if rewriteStatsSet {
 		if st.SourceSegmentsRequested == 0 {
 			st.SourceSegmentsRequested = len(opts.SourceFileIDs)
 		}
-		if b.rewriteErr != nil {
-			return st, b.rewriteErr
+		if rewriteErr != nil {
+			return st, rewriteErr
 		}
 		return st, nil
 	}
-	if b.rewriteErr != nil {
-		return backenddb.ValueLogRewriteStats{}, b.rewriteErr
+	if rewriteErr != nil {
+		return backenddb.ValueLogRewriteStats{}, rewriteErr
 	}
-	if b.rewriteAborted {
+	if rewriteAborted {
 		return backenddb.ValueLogRewriteStats{
 			SourceSegmentsRequested:      len(opts.SourceFileIDs),
 			SegmentCountReductionAborted: true,
@@ -2848,14 +2872,19 @@ func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T
 			if err != nil {
 				t.Fatalf("open backend: %v", err)
 			}
+			retryRelease := make(chan struct{})
 			stub := &chunkEmptyThenSegmentCoalesceBackend{
 				DB:              backend,
 				rewriteErr:      errRet,
 				rewriteStats:    statsRet,
 				rewriteStatsSet: true,
+				retryRelease:    retryRelease,
 			}
 			db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+			// Register cleanup first, then release any parked background retry
+			// before db.Close waits on db.wg (t.Cleanup runs LIFO).
 			t.Cleanup(cleanup)
+			t.Cleanup(func() { close(retryRelease) })
 
 			const startTokens = int64(64 << 20)
 			db.valueLogGenerationWarmTarget = 4 << 20
@@ -2865,6 +2894,10 @@ func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T
 			db.valueLogRewriteTriggerRatioPPM = 300_000
 			db.valueLogRewriteBudgetBytes = startTokens
 			db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+			// Freeze budget accrual so a queued retry goroutine entering
+			// maintenance before ValueLogRewriteOnline parks cannot add tokens
+			// ahead of the exact balance assertion below.
+			db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(time.Hour).UnixNano())
 
 			if err := db.setVlogGenerationRewriteLedger(ledger); err != nil {
 				t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
@@ -2876,8 +2909,8 @@ func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T
 				rewriteDebtDrain:      true,
 				debugSource:           "rewrite_queue_pending",
 			})
-			if stub.rewriteCalls != 1 {
-				t.Fatalf("expected 1 rewrite call, got=%d", stub.rewriteCalls)
+			if gotCalls := stub.getRewriteCalls(); gotCalls != 1 {
+				t.Fatalf("expected 1 rewrite call, got=%d", gotCalls)
 			}
 			gotTokens := db.vlogGenerationRewriteBudgetTokensBytes.Load()
 			if gotTokens != startTokens-wantDeduct {

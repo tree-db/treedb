@@ -16,6 +16,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func w6c4TxnKeyVerLen(m *CollectionManager) int {
@@ -3600,6 +3601,239 @@ func TestTxnReserveStagedWritesLazyAfterReadW6C4(t *testing.T) {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("Commit: %v", err)
+	}
+}
+
+func TestTxnNativeSeqFenceNotHeldDuringCheckpointAdmissionW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "ckpt_fence", true)
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	atAdmission := make(chan struct{})
+	releaseAdmission := make(chan struct{})
+	var pauseOnce sync.Once
+	undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+		if e.Point == durabilitycut.BeforeCOWAdmission {
+			pauseOnce.Do(func() {
+				close(atAdmission)
+				<-releaseAdmission
+			})
+		}
+		return nil
+	})
+	defer undo()
+
+	writer, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := writer.Replace("ckpt_fence", []byte("k1"), []byte(`{"v":2}`)); err != nil {
+		_ = writer.Abort()
+		t.Fatalf("stage replace: %v", err)
+	}
+
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- writer.Commit(ctx)
+	}()
+
+	select {
+	case <-atAdmission:
+	case err := <-writerDone:
+		t.Fatalf("writer finished before COW/checkpoint admission pause: %v", err)
+	case <-time.After(5 * time.Second):
+		close(releaseAdmission)
+		t.Fatalf("timed out waiting for BeforeCOWAdmission pause")
+	}
+
+	// While writer is blocked in CommitNative before checkpoint admission /
+	// logical install, BeginTransaction and RefreshSnapshot MUST NOT block on
+	// nativeSeqFence.
+	readerDone := make(chan error, 1)
+	go func() {
+		rtx, rerr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if rerr != nil {
+			readerDone <- rerr
+			return
+		}
+		defer func() { _ = rtx.Abort() }()
+		if doc, gerr := rtx.Get("ckpt_fence", []byte("k1")); gerr != nil || string(doc) != `{"v":1}` {
+			readerDone <- fmt.Errorf("unexpected Get during admission pause: (%q, %v)", doc, gerr)
+			return
+		}
+		if rerr := rtx.RefreshSnapshot(); rerr != nil {
+			readerDone <- rerr
+			return
+		}
+		readerDone <- nil
+	}()
+
+	select {
+	case rerr := <-readerDone:
+		if rerr != nil {
+			close(releaseAdmission)
+			<-writerDone
+			t.Fatalf("reader failed while writer paused in admission: %v", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseAdmission)
+		<-writerDone
+		t.Fatalf("BeginTransaction/RefreshSnapshot blocked on nativeSeqFence during checkpoint/COW admission")
+	}
+
+	close(releaseAdmission)
+	if err := <-writerDone; err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+	if got, err := col.Get([]byte("k1")); err != nil || string(got) != `{"v":2}` {
+		t.Fatalf("col.Get(k1) = (%q, %v), want v=2", got, err)
+	}
+}
+
+func TestTxnCloseO1MinActiveSeqNoScanWhenPinnedW6C4(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+	defer mgr.resetTxnVersionTrackingLocked()
+
+	cs := getTxnCommitState(mgr)
+	oldTx := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{"pin_close": {name: "pin_close"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(oldTx, oldTx.startSeq)
+
+	// Populate 5,000 keys at seq=2 (> oldTx.startSeq=1) so totalKeyVer >= 4096.
+	const totalKeys = 5000
+	writes := make(map[string]txnStagedWrite, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		k := fmt.Sprintf("pc-%05d", i)
+		writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+	}
+	seedW := &Transaction{
+		manager:     mgr,
+		startSeq:    1,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{
+			"pin_close": {name: "pin_close", hasWrites: true, writes: writes},
+		},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(seedW, seedW.startSeq)
+	seq2 := mgr.txnSeq.Add(1) // seq=2
+	seedW.recordCommittedKeysLocked(seq2)
+	mgr.unregisterActiveTxn(seedW)
+	mgr.activeTxnCount.Add(-1)
+
+	// Open a newer overlapping reader at seq=2 so closing oldTx leaves activeTxnCount > 0.
+	newerTx := &Transaction{
+		manager:     mgr,
+		startSeq:    seq2,
+		commitState: cs,
+		collections: map[string]*txnCollectionState{"pin_close": {name: "pin_close"}},
+	}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(newerTx, newerTx.startSeq)
+
+	// Reset counters and open/close 200 newer transactions while oldTx pins minSeq=1.
+	mgr.txnActiveRecomputes.Store(0)
+	cs.incrementalPruneLocks.Store(0)
+	cs.incrementalPruneEntries.Store(0)
+
+	for i := 0; i < 200; i++ {
+		nt := &Transaction{
+			manager:     mgr,
+			startSeq:    seq2,
+			commitState: cs,
+		}
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(nt, nt.startSeq)
+		if err := nt.closeLocked(false); err != nil {
+			t.Fatalf("close newer tx %d: %v", i, err)
+		}
+	}
+
+	if scans := mgr.txnActiveRecomputes.Load(); scans != 0 {
+		t.Fatalf("expected 0 txnActiveSeqs recompute scans when closing newer txns under pinning snapshot, got %d", scans)
+	}
+	if locks := cs.incrementalPruneLocks.Load(); locks != 0 {
+		t.Fatalf("expected 0 prune locks when minActiveSeq did not advance, got %d", locks)
+	}
+	if entries := cs.incrementalPruneEntries.Load(); entries != 0 {
+		t.Fatalf("expected 0 prune entries scanned when minActiveSeq did not advance, got %d", entries)
+	}
+
+	// Closing the pinning oldTx MUST advance txnMinActiveSeq to seq2 in 1
+	// recompute and immediately trigger incremental stale reclamation.
+	if err := oldTx.closeLocked(false); err != nil {
+		t.Fatalf("close oldTx: %v", err)
+	}
+	if got := mgr.txnActiveRecomputes.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 recompute when closing pinning oldTx, got %d", got)
+	}
+	if got := mgr.txnMinActiveSeq.Load(); got != seq2 {
+		t.Fatalf("expected txnMinActiveSeq=%d after closing oldTx, got %d", seq2, got)
+	}
+	if locks := cs.incrementalPruneLocks.Load(); locks == 0 {
+		t.Fatalf("expected closing pinning oldTx to trigger incremental stale prune")
+	}
+	if got := cs.totalKeyVer.Load(); got >= totalKeys {
+		t.Fatalf("expected stale entries reclaimed when oldTx closed, totalKeyVer=%d (was %d)", got, totalKeys)
+	}
+
+	if err := newerTx.closeLocked(false); err != nil {
+		t.Fatalf("close newerTx: %v", err)
+	}
+}
+
+func TestTxnReserveStagedWritesTrackedReadDoesNotSpendHintW6C4(t *testing.T) {
+	_, mgr := w6c4OpenFastNativeDB(t, "read_hint")
+	col, err := mgr.OpenCollection("read_hint")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationRepeatableRead,
+		TrackReadSet: true,
+	})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Reserve a large write hint (32,768 entries -> >2 MiB if eagerly
+	// allocated on snapBaseline) and perform only a single tracked read.
+	tx.ReserveStagedWrites("read_hint", 32768)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, found, err := tx.GetInto("read_hint", []byte("k1"), make([]byte, 0, 64))
+	runtime.ReadMemStats(&after)
+	if err != nil || !found || string(got) != `{"v":1}` {
+		t.Fatalf("GetInto = (%q, %v, %v), want (v=1, true, nil)", got, found, err)
+	}
+	// A 32,768-entry map[string]txnSnapBaseline allocates > 2 MiB; a cap=4 map
+	// plus view setup stays well under 256 KiB even under -race.
+	allocBytes := after.TotalAlloc - before.TotalAlloc
+	if allocBytes >= 256<<10 {
+		t.Fatalf("tracked GetInto allocated %d bytes after ReserveStagedWrites(32768), expected < 256 KiB (write hint must not pre-size snapBaseline on reads)", allocBytes)
+	}
+
+	tx.mu.Lock()
+	st := tx.collections["read_hint"]
+	writesNil := st != nil && st.writes == nil
+	baselineOK := st != nil && st.snapBaseline != nil && st.snapBaseline["k1"].existed
+	tx.mu.Unlock()
+	if !writesNil || !baselineOK {
+		t.Fatalf("expected writes==nil and baseline captured for k1, got writesNil=%v baselineOK=%v", writesNil, baselineOK)
 	}
 }
 

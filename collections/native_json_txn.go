@@ -100,7 +100,8 @@ type NativeJSONTxn struct {
 	precomputedPayloadCRC      uint32
 	hasPrecomputedPayloadCRC   bool
 	failure                    error
-	beforeCommitNative         func()
+	beforeLogicalInstall       func()
+	afterLogicalInstall        func(installed bool)
 	afterCommitNativeFallback  func(logicalInstalled bool)
 }
 
@@ -1105,8 +1106,10 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
-	beforeCommit := t.beforeCommitNative
-	t.beforeCommitNative = nil
+	beforeLogical := t.beforeLogicalInstall
+	t.beforeLogicalInstall = nil
+	afterLogical := t.afterLogicalInstall
+	t.afterLogicalInstall = nil
 	afterCommitFallback := t.afterCommitNativeFallback
 	t.afterCommitNativeFallback = nil
 	releaseAfterCommit := func() {
@@ -1455,6 +1458,12 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			}
 		}
 	}
+	if beforeLogical != nil {
+		native.BeforeLogicalInstall = beforeLogical
+	}
+	if afterLogical != nil {
+		native.AfterLogicalInstall = afterLogical
+	}
 	t.custody = nil
 	committing = native
 	commitNativeAttempted = true
@@ -1467,9 +1476,6 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		}
 	}
 	defer runCommitFallback()
-	if beforeCommit != nil {
-		beforeCommit()
-	}
 	result, err := t.core.CommitNative(native, intent, sync)
 	committing = nil
 	commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
@@ -1762,7 +1768,8 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
-	t.beforeCommitNative = nil
+	t.beforeLogicalInstall = nil
+	t.afterLogicalInstall = nil
 	t.afterCommitNativeFallback = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false

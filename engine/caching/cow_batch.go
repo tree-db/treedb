@@ -657,7 +657,23 @@ func (b *Batch) writeCOWPublication(syncWrite bool, unlock func()) error {
 	// only accepted installation remains under this short authority cut.
 	admission := b.db.beginMVCCInputCut()
 	admission.ObserveSummary(b.mvccSummary)
+	var (
+		beforeLogicalInstall func()
+		afterLogicalInstall  func(bool)
+	)
+	if native != nil && native.plan != nil {
+		beforeLogicalInstall = native.plan.BeforeLogicalInstall
+		native.plan.BeforeLogicalInstall = nil
+		afterLogicalInstall = native.plan.AfterLogicalInstall
+		native.plan.AfterLogicalInstall = nil
+	}
+	if beforeLogicalInstall != nil {
+		beforeLogicalInstall()
+	}
 	old, returnedCustody, publishErr := p.cut.publishAccepted(b.cowState.accepted)
+	if afterLogicalInstall != nil {
+		afterLogicalInstall(publishErr == nil)
+	}
 	if publishErr != nil {
 		// BeginInstall is the only error return and precedes any installation.
 		admission.Abort()

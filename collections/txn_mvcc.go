@@ -1496,32 +1496,95 @@ func (tx *Transaction) getCommitState() *txnCommitShardTable {
 	return getTxnCommitState(tx.manager)
 }
 
-func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
-	m.txnActiveMu.Lock()
+func (m *CollectionManager) registerActiveTxnLocked(tx *Transaction, startSeq uint64) {
+	wasEmpty := len(m.txnActiveSeqs) == 0
 	if m.txnActiveSeqs == nil {
 		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
 	}
+	old, existed := m.txnActiveSeqs[tx]
 	m.txnActiveSeqs[tx] = startSeq
-	m.txnActiveMu.Unlock()
-}
-
-func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) {
-	m.txnActiveMu.Lock()
-	if _, ok := m.txnActiveSeqs[tx]; ok {
-		m.txnActiveSeqs[tx] = seq
+	if wasEmpty || startSeq < m.txnMinActiveSeq.Load() {
+		m.txnMinActiveSeq.Store(startSeq)
+	} else if existed && old <= m.txnMinActiveSeq.Load() && startSeq > old {
+		m.recomputeMinActiveSeqLocked()
 	}
+}
+
+func (m *CollectionManager) recomputeMinActiveSeqLocked() uint64 {
+	m.txnActiveRecomputes.Add(1)
+	minSeq := m.txnSeq.Load()
+	for _, seq := range m.txnActiveSeqs {
+		if seq < minSeq {
+			minSeq = seq
+		}
+	}
+	m.txnMinActiveSeq.Store(minSeq)
+	return minSeq
+}
+
+func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
+	m.txnActiveMu.Lock()
+	m.registerActiveTxnLocked(tx, startSeq)
 	m.txnActiveMu.Unlock()
 }
 
-func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) {
+func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) (advanced bool, newMin uint64) {
 	m.txnActiveMu.Lock()
+	defer m.txnActiveMu.Unlock()
+	old, ok := m.txnActiveSeqs[tx]
+	if !ok {
+		return false, m.txnSeq.Load()
+	}
+	m.txnActiveSeqs[tx] = seq
+	curMin := m.txnMinActiveSeq.Load()
+	if seq < curMin {
+		m.txnMinActiveSeq.Store(seq)
+		return false, seq
+	}
+	if old > curMin || seq == old {
+		return false, curMin
+	}
+	newMin = m.recomputeMinActiveSeqLocked()
+	return newMin > curMin, newMin
+}
+
+func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) (advanced bool, newMin uint64) {
+	m.txnActiveMu.Lock()
+	defer m.txnActiveMu.Unlock()
+	old, ok := m.txnActiveSeqs[tx]
+	if !ok {
+		if len(m.txnActiveSeqs) == 0 {
+			return false, m.txnSeq.Load()
+		}
+		return false, m.txnMinActiveSeq.Load()
+	}
 	delete(m.txnActiveSeqs, tx)
-	m.txnActiveMu.Unlock()
+	curMin := m.txnMinActiveSeq.Load()
+	if len(m.txnActiveSeqs) == 0 {
+		now := m.txnSeq.Load()
+		m.txnMinActiveSeq.Store(now)
+		return now > curMin, now
+	}
+	if old > curMin {
+		return false, curMin
+	}
+	newMin = m.recomputeMinActiveSeqLocked()
+	return newMin > curMin, newMin
 }
 
 func (m *CollectionManager) minActiveTxnSeq(exclude *Transaction) uint64 {
 	m.txnActiveMu.Lock()
 	defer m.txnActiveMu.Unlock()
+	if len(m.txnActiveSeqs) == 0 {
+		return m.txnSeq.Load()
+	}
+	curMin := m.txnMinActiveSeq.Load()
+	if exclude == nil {
+		return curMin
+	}
+	if old, ok := m.txnActiveSeqs[exclude]; !ok || old > curMin {
+		return curMin
+	}
 	minSeq := m.txnSeq.Load()
 	for t, seq := range m.txnActiveSeqs {
 		if t == exclude {
@@ -1584,10 +1647,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	m.activeTxnCount.Add(1)
 	startSeq := m.txnSeq.Load()
 	tx.startSeq = startSeq
-	if m.txnActiveSeqs == nil {
-		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
-	}
-	m.txnActiveSeqs[tx] = startSeq
+	m.registerActiveTxnLocked(tx, startSeq)
 	m.txnActiveMu.Unlock()
 
 	rollbackBegin := func() {
@@ -2985,7 +3045,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					return false, nil, false, false, readErr
 				}
 				if st.snapBaseline == nil {
-					st.snapBaseline = make(map[string]txnSnapBaseline, tx.stagedWriteHintLocked(st.name, 4))
+					// Do not spend a large ReserveStagedWrites hint on a row
+					// lock acquisition that may never write.
+					st.snapBaseline = make(map[string]txnSnapBaseline, 4)
 				}
 				var cachedDoc []byte
 				if found {
@@ -4107,7 +4169,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 	}
 	if tx.manager != nil {
 		tx.releaseRowLocksLocked()
-		tx.manager.unregisterActiveTxn(tx)
+		advanced, newMin := tx.manager.unregisterActiveTxn(tx)
 		remaining := tx.manager.activeTxnCount.Add(-1)
 		if remaining == 0 {
 			if commitMuHeld {
@@ -4118,13 +4180,13 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 				}
 				tx.manager.txnCommitMu.Unlock()
 			}
-		} else {
+		} else if advanced {
 			cs := tx.commitState
 			if cs == nil {
 				cs = tx.manager.txnCommitShards.Load()
 			}
 			if cs != nil && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
-				cs.pruneStaleIncremental(0, tx.manager.minActiveTxnSeq(nil))
+				cs.pruneStaleIncremental(0, newMin)
 			}
 		}
 	}
@@ -4378,7 +4440,7 @@ func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool,
 	return found, err
 }
 
-func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
+func (tx *Transaction) captureSnapshotBaselineWithDocCapLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte, initCap int) {
 	if st.stagedCreated || st.stagedDropped {
 		return
 	}
@@ -4387,7 +4449,7 @@ func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionSta
 			return
 		}
 	} else {
-		st.snapBaseline = make(map[string]txnSnapBaseline, tx.stagedWriteHintLocked(st.name, 8))
+		st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
 	}
 	var doc []byte
 	if found {
@@ -4400,7 +4462,11 @@ func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionSta
 	}
 }
 
-func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
+	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, ownedDoc, tx.stagedWriteHintLocked(st.name, 8))
+}
+
+func (tx *Transaction) captureSnapshotBaselineCapLocked(st *txnCollectionState, id []byte, initCap int) error {
 	if st.stagedCreated || st.stagedDropped {
 		return nil
 	}
@@ -4414,8 +4480,12 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 	if err != nil {
 		return err
 	}
-	tx.captureSnapshotBaselineWithDocLocked(st, key, found, doc)
+	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, doc, initCap)
 	return nil
+}
+
+func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+	return tx.captureSnapshotBaselineCapLocked(st, id, tx.stagedWriteHintLocked(st.name, 8))
 }
 
 func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
@@ -4425,7 +4495,9 @@ func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
 	key := string(id)
 	if _, ok := st.reads[key]; !ok {
 		st.reads[key] = struct{}{}
-		_ = tx.captureSnapshotBaselineLocked(st, id)
+		// Do not spend a ReserveStagedWrites write-capacity hint on a tracked
+		// read; use a small default map capacity instead.
+		_ = tx.captureSnapshotBaselineCapLocked(st, id, 4)
 	}
 }
 
@@ -5498,20 +5570,36 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	defer unlockSeqFence()
 	if concurrentNative {
 		elrEarlyRelease := !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
-		// Acquire nativeSeqFence ONLY immediately before t.core.CommitNative
-		// (after private row finalization, unique checks, effect flattening,
-		// and WAL payload encoding complete) and release it immediately after
-		// logical cut installation + m.txnSeq.Add(1) BEFORE finishInFlight
-		// (preserving m.txnCommitMu -> nativeSeqFence -> db.cow lock order)
-		// and BEFORE any WAL durability wait.
-		ntx.beforeCommitNative = func() {
+		// Acquire nativeSeqFence ONLY inside BeforeLogicalInstall immediately
+		// before publishing the logical COW cut (after checkpoint admission
+		// waits, rollover/pressure retries, canonical preparation, and command-
+		// WAL append complete) and release it immediately in AfterLogicalInstall
+		// after bumping m.txnSeq.Add(1), BEFORE writerMu.Unlock(), any
+		// checkpoint/WAL durability wait, or finishInFlight.
+		ntx.beforeLogicalInstall = func() {
 			cs.nativeSeqFence.Lock()
 			seqFenceLocked = true
+		}
+		ntx.afterLogicalInstall = func(installed bool) {
+			if installed {
+				logicalInstalled = true
+				if tx.testBeforeNativeSeqBump != nil {
+					tx.testBeforeNativeSeqBump()
+				}
+				if assignedSeq == 0 {
+					assignedSeq = tx.manager.txnSeq.Add(1)
+				}
+			}
+			unlockSeqFence()
 		}
 		ntx.afterCommitNativeFallback = func(installed bool) {
 			if installed {
 				logicalInstalled = true
 				if assignedSeq == 0 {
+					if !seqFenceLocked {
+						cs.nativeSeqFence.Lock()
+						seqFenceLocked = true
+					}
 					if tx.testBeforeNativeSeqBump != nil {
 						tx.testBeforeNativeSeqBump()
 					}
@@ -5525,10 +5613,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return
 			}
 			logicalInstalled = true
-			if tx.testBeforeNativeSeqBump != nil {
-				tx.testBeforeNativeSeqBump()
-			}
 			if assignedSeq == 0 {
+				if tx.testBeforeNativeSeqBump != nil {
+					tx.testBeforeNativeSeqBump()
+				}
 				assignedSeq = tx.manager.txnSeq.Add(1)
 			}
 			unlockSeqFence()
@@ -5537,10 +5625,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			// baseline, so release changeStreamCommitMu.RLock() BEFORE
 			// finishInFlight reacquires m.txnCommitMu.RLock() (and before WAL
 			// durability wait). This preserves strict global lock order
-			// (txnCommitMu -> changeStreamCommitMu -> nativeSeqFence) and
-			// prevents a 3-way deadlock with Watch (changeStreamCommitMu.Lock)
-			// and serialized/mixed-DDL commits (txnCommitMu.Lock ->
-			// changeStreamCommitMu.RLock).
+			// (txnCommitMu -> changeStreamCommitMu -> writeMu -> writerMu ->
+			// nativeSeqFence -> cutMu) and prevents a 3-way deadlock with Watch
+			// (changeStreamCommitMu.Lock) and serialized/mixed-DDL commits
+			// (txnCommitMu.Lock -> changeStreamCommitMu.RLock).
 			if !csCaptured {
 				exitCS()
 			}

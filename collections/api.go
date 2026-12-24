@@ -540,6 +540,8 @@ type CollectionManager struct {
 	txnKeyVerPruneAt    int
 	txnActiveMu         sync.Mutex
 	txnActiveSeqs       map[*Transaction]uint64
+	txnMinActiveSeq     atomic.Uint64
+	txnActiveRecomputes atomic.Uint64
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex

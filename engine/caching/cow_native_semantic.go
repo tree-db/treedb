@@ -277,6 +277,11 @@ func (b *Batch) releaseNativePublication() error {
 	b.cowState.native = nil
 	cache, opening, native := owner.cache, owner.opening, owner.plan
 	owner.opening, owner.plan = nil, nil
+	if native != nil {
+		native.BeforeLogicalInstall = nil
+		native.AfterLogicalInstall = nil
+		native.BeforeDurableWait = nil
+	}
 	if native != nil && native.State != nil {
 		record := native.State.Release()
 		native.State = nil

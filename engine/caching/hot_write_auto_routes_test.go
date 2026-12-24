@@ -309,6 +309,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
 			Durability: compresspolicy.DurabilityRelaxed,
+			Calibrator: compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA),
 		})
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
@@ -410,6 +411,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
 			Durability: compresspolicy.DurabilityRelaxed,
+			Calibrator: compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA),
 		})
 		sel.exploreBytes = 0
 		sel.dwellBytes = 4 << 10
@@ -536,6 +538,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
 			Durability: compresspolicy.DurabilityRelaxed,
+			Calibrator: compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA),
 		})
 		sel.exploreBytes = 0
 		sel.dwellBytes = defaultVlogModeDwellBytes

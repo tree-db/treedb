@@ -1,8 +1,10 @@
 package caching
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -38,9 +40,38 @@ func privateCOWActiveLeafSources(t *testing.T, cache *DB) ([]*lane, []backenddb.
 	return lanes, sources
 }
 
+func preparePrivateCOWMultiLaneLeafSources(t *testing.T, cache *DB, disk *backenddb.DB) {
+	t.Helper()
+	// Write enough spans/bytes (>=32 spans, >=4 MiB) across two passes
+	// before handoff so parallel leaf flush opens worker lane 1 alongside
+	// lane 0 (matching testPrivateCOWLeafPackSourceRetirement).
+	f := &cowPressureRolloverFixture{db: cache, backend: disk}
+	for round := 0; round < 2; round++ {
+		for start := 0; start < 24576; start += 4096 {
+			b := cache.NewBatchWithSize(4096)
+			for i := start; i < start+4096; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("lane-%016d", i)), bytes.Repeat([]byte{byte(5 + round)}, 250)); err != nil {
+					_ = b.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := f.write(b, true, nil); err != nil {
+				_ = b.Close()
+				t.Fatal(err)
+			}
+			_ = b.Close()
+		}
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+}
+
 func TestPrivateCOWLeafSourceHandoffValidatesAllBeforeRotation(t *testing.T) {
 	cache, backend := privateCOWPackFixture(t)
-	preparePrivateCOWPack(t, cache, backend.DB)
+	preparePrivateCOWMultiLaneLeafSources(t, cache, backend.DB)
 	lanes, sources := privateCOWActiveLeafSources(t, cache)
 	if len(lanes) < 2 {
 		t.Fatal("need two real active source writers")
@@ -98,7 +129,7 @@ func TestPrivateCOWLeafSourceHandoffPartialRotationFailureKeepsInstalledOwner(t 
 	for _, installed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not-installed", true: "installed"}[installed], func(t *testing.T) {
 			cache, backend := privateCOWPackFixture(t)
-			preparePrivateCOWPack(t, cache, backend.DB)
+			preparePrivateCOWMultiLaneLeafSources(t, cache, backend.DB)
 			lanes, sources := privateCOWActiveLeafSources(t, cache)
 			if len(lanes) < 2 {
 				t.Fatal("need two real active source writers")

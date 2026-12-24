@@ -44,9 +44,12 @@ const (
 
 	// Per-process memory bounds: strictly O(active_segments) for totals/staged,
 	// plus hard caps on tracked live grouped frames and cached chunk summaries.
-	valueLogSegmentLedgerMaxStagedTotal     = 2048
-	valueLogSegmentLedgerMaxGroupedFrames   = 1_000_000
-	valueLogSegmentLedgerMaxChunkCacheFiles = 4096
+	valueLogSegmentLedgerMaxStagedTotal           = 2048
+	valueLogSegmentLedgerMaxGroupedFrames         = 1_000_000
+	valueLogSegmentLedgerMaxChunkCacheFiles       = 4096
+	valueLogSegmentLedgerMaxChunkCacheBytes       = 4 << 20
+	valueLogSegmentLedgerMaxChunkCacheEntryBytes  = 256 << 10
+	valueLogSegmentLedgerMaxChunkCacheEntryChunks = valueLogSegmentLedgerMaxChunkCacheEntryBytes / 8
 
 	valueLogSegmentLedgerFlagClean           = uint32(1 << 0)
 	valueLogSegmentLedgerFlagLiveBytesValid  = uint32(1 << 1)
@@ -86,7 +89,7 @@ type valueLogSegmentTotals struct {
 	liveBytes        int64
 	liveRecords      int64
 	maxGroupedOffset uint64
-	changeCount      uint64
+	segmentVersion   uint64
 	hasGrouped       bool
 }
 
@@ -465,12 +468,12 @@ func (q *valueLogLedgerCatchupDeque) replaceMergedPair(idx int, merged valueLogL
 }
 
 type valueLogChunkCacheEntry struct {
-	seedEpoch   uint64
-	changeCount uint64
-	fileSize    int64
-	chunkBytes  int64
-	filePtr     *valuelog.File
-	chunks      []int64
+	seedEpoch      uint64
+	segmentVersion uint64
+	fileSize       int64
+	chunkBytes     int64
+	filePtr        *valuelog.File
+	chunks         []int64
 }
 
 type valueLogSegmentLedger struct {
@@ -483,6 +486,7 @@ type valueLogSegmentLedger struct {
 	dirty                      bool
 	version                    uint64
 	seedEpoch                  uint64
+	nextSegmentVersion         uint64
 	loadAttempted              bool
 	basis                      valueLogSegmentLedgerBasis
 	minTrackedHistoryCommitSeq uint64
@@ -491,6 +495,7 @@ type valueLogSegmentLedger struct {
 	groupedFrames              map[uint32]map[uint64]valueLogGroupedFrameLive
 	groupedFramesTotal         int
 	chunkCache                 map[uint32]valueLogChunkCacheEntry
+	chunkCacheBytes            int64
 	nonOrdinaryRefsTracked     bool
 	nonOrdinaryRefs            map[uint32]uint64
 	staged                     []valueLogSegmentLedgerStagedRetirement
@@ -499,6 +504,36 @@ type valueLogSegmentLedger struct {
 	catchupRefsOnly            bool
 	nextSeedScanID             uint64
 	seedScans                  []valueLogSeedScanEntry
+}
+
+func (l *valueLogSegmentLedger) bumpSegmentVersionLocked() uint64 {
+	l.nextSegmentVersion++
+	return l.nextSegmentVersion
+}
+
+func (l *valueLogSegmentLedger) assignFreshSegmentVersionsLocked(totals map[uint32]valueLogSegmentTotals) {
+	for fileID, t := range totals {
+		t.segmentVersion = l.bumpSegmentVersionLocked()
+		totals[fileID] = t
+	}
+}
+
+func (l *valueLogSegmentLedger) clearChunkCacheLocked() {
+	l.chunkCache = nil
+	l.chunkCacheBytes = 0
+}
+
+func (l *valueLogSegmentLedger) deleteChunkCacheEntryLocked(fileID uint32) {
+	if len(l.chunkCache) == 0 {
+		return
+	}
+	if ce, ok := l.chunkCache[fileID]; ok {
+		l.chunkCacheBytes -= int64(len(ce.chunks)) * 8
+		if l.chunkCacheBytes < 0 {
+			l.chunkCacheBytes = 0
+		}
+		delete(l.chunkCache, fileID)
+	}
 }
 
 func (l *valueLogSegmentLedger) clearGroupedFramesLocked() {
@@ -523,6 +558,7 @@ func (l *valueLogSegmentLedger) deleteGroupedFramesLocked(fileID uint32) {
 func (l *valueLogSegmentLedger) invalidateGroupedAndLiveBytesLocked() {
 	l.liveBytesValid = false
 	l.clearGroupedFramesLocked()
+	l.clearChunkCacheLocked()
 }
 
 func (l *valueLogSegmentLedger) beginSeedScanTracker() *valueLogSeedScanHandle {
@@ -748,9 +784,10 @@ func (l *valueLogSegmentLedger) ensureLoaded(db *DB, expected valueLogSegmentLed
 	l.basis = basis
 	l.minTrackedHistoryCommitSeq = minTracked
 	l.liveBytesValid = liveBytesValid
+	l.assignFreshSegmentVersionsLocked(totals)
 	l.totals = totals
 	l.clearGroupedFramesLocked()
-	l.chunkCache = nil
+	l.clearChunkCacheLocked()
 	l.nonOrdinaryRefsTracked = nonOrdinaryZero
 	l.nonOrdinaryRefs = nil
 	l.staged = staged
@@ -801,7 +838,7 @@ func (l *valueLogSegmentLedger) resetInvalidLocked() {
 	l.minTrackedHistoryCommitSeq = 0
 	clear(l.totals)
 	l.clearGroupedFramesLocked()
-	l.chunkCache = nil
+	l.clearChunkCacheLocked()
 	l.nonOrdinaryRefsTracked = false
 	l.nonOrdinaryRefs = nil
 	l.staged = l.staged[:0]
@@ -938,9 +975,10 @@ func (l *valueLogSegmentLedger) seedLocked(basis valueLogSegmentLedgerBasis, cle
 			// minTrackedHistoryCommitSeq and staged retirements.
 			l.loadAttempted = true
 			l.liveBytesValid = liveBytesValid
+			l.assignFreshSegmentVersionsLocked(clean)
 			l.totals = clean
 			l.clearGroupedFramesLocked()
-			l.chunkCache = nil
+			l.clearChunkCacheLocked()
 			l.nonOrdinaryRefsTracked = false
 			l.nonOrdinaryRefs = nil
 			l.dirty = true
@@ -955,9 +993,10 @@ func (l *valueLogSegmentLedger) seedLocked(basis valueLogSegmentLedgerBasis, cle
 	l.dirty = true
 	l.basis = basis
 	l.minTrackedHistoryCommitSeq = basis.commitSeq
+	l.assignFreshSegmentVersionsLocked(clean)
 	l.totals = clean
 	l.clearGroupedFramesLocked()
-	l.chunkCache = nil
+	l.clearChunkCacheLocked()
 	l.nonOrdinaryRefsTracked = false
 	l.nonOrdinaryRefs = nil
 	l.staged = l.staged[:0]
@@ -1117,6 +1156,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 	prevGroupedFrames := l.groupedFrames
 	prevGroupedFramesTotal := l.groupedFramesTotal
 	prevChunkCache := l.chunkCache
+	prevChunkCacheBytes := l.chunkCacheBytes
 	prevNonOrdinaryTracked := l.nonOrdinaryRefsTracked
 	prevNonOrdinaryRefs := l.nonOrdinaryRefs
 	prevStaged := l.staged
@@ -1135,6 +1175,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 		l.groupedFrames = prevGroupedFrames
 		l.groupedFramesTotal = prevGroupedFramesTotal
 		l.chunkCache = prevChunkCache
+		l.chunkCacheBytes = prevChunkCacheBytes
 		l.nonOrdinaryRefsTracked = prevNonOrdinaryTracked
 		l.nonOrdinaryRefs = prevNonOrdinaryRefs
 		l.staged = prevStaged
@@ -1243,11 +1284,12 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithDetails(
 	l.dirty = true
 	l.basis = seedBasis
 	l.minTrackedHistoryCommitSeq = nextMinTracked
+	l.assignFreshSegmentVersionsLocked(clean)
 	l.totals = clean
 	l.groupedFramesValid = cleanGroupedValid
 	l.groupedFrames = cleanGrouped
 	l.groupedFramesTotal = cleanGroupedTotal
-	l.chunkCache = nil
+	l.clearChunkCacheLocked()
 	l.nonOrdinaryRefsTracked = cleanNonOrdTracked
 	l.nonOrdinaryRefs = cleanNonOrd
 	l.staged = nextStaged
@@ -1400,7 +1442,7 @@ func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegm
 	refs map[uint32]struct{},
 	liveBytes map[uint32]int64,
 	liveCopyBytes map[uint32]int64,
-	changeCounts map[uint32]uint64,
+	segmentVersions map[uint32]uint64,
 	seedEpoch uint64,
 	ok bool,
 ) {
@@ -1416,7 +1458,7 @@ func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegm
 	refs = make(map[uint32]struct{}, len(l.totals))
 	liveBytes = make(map[uint32]int64, len(l.totals))
 	liveCopyBytes = make(map[uint32]int64, len(l.totals))
-	changeCounts = make(map[uint32]uint64, len(l.totals))
+	segmentVersions = make(map[uint32]uint64, len(l.totals))
 	for fileID, t := range l.totals {
 		if t.liveRefs == 0 || !isOrdinaryValueLogFileID(fileID) {
 			continue
@@ -1434,9 +1476,9 @@ func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegm
 			copyBytes = 0
 		}
 		liveCopyBytes[fileID] = copyBytes
-		changeCounts[fileID] = t.changeCount
+		segmentVersions[fileID] = t.segmentVersion
 	}
-	return refs, liveBytes, liveCopyBytes, changeCounts, l.seedEpoch, true
+	return refs, liveBytes, liveCopyBytes, segmentVersions, l.seedEpoch, true
 }
 
 // resolveMultiChunkLiveBytes resolves exact per-chunk live bytes for as many
@@ -1444,15 +1486,17 @@ func (l *valueLogSegmentLedger) lookupChunkPlanTotals(db *DB, basis valueLogSegm
 //  1. Pure-grouped segments when groupedFramesValid is true (exact per-frame
 //     offsets and lengths already reside in l.groupedFrames[fileID]), and
 //  2. Unchanged sealed segments present in l.chunkCache matching the exact
-//     (seedEpoch, changeCount, fileSize, chunkBytes, filePtr) tuple.
+//     (seedEpoch, segmentVersion, fileSize, chunkBytes, filePtr) tuple.
 //
-// Matching (seedEpoch, expectedChangeCounts[fileID]) instead of global
-// commitSeq allows sealed segments untouched by concurrent commits on active
-// segments to resolve cleanly at the snapshot's exact state. Any target whose
-// segment changed or cannot be resolved in memory is returned in remaining.
+// Matching (seedEpoch, expectedSegmentVersions[fileID]) with a strictly
+// monotonic ledger-wide segmentVersion allows sealed segments untouched by
+// concurrent commits on active segments to resolve cleanly at the snapshot's
+// exact state while never reusing versions across delete-and-republish or
+// zero-net within-segment pointer replacements. Any target whose segment
+// changed or cannot be resolved in memory is returned in remaining.
 func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 	seedEpoch uint64,
-	expectedChangeCounts map[uint32]uint64,
+	expectedSegmentVersions map[uint32]uint64,
 	targets map[uint32]struct{},
 	files map[uint32]*valuelog.File,
 	chunkBytes int64,
@@ -1473,9 +1517,9 @@ func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 		if f == nil || size <= 0 {
 			continue
 		}
-		wantChange, hasChange := expectedChangeCounts[fileID]
+		wantVer, hasVer := expectedSegmentVersions[fileID]
 		t, exists := l.totals[fileID]
-		if !hasChange || !exists || t.liveRefs == 0 || t.changeCount != wantChange {
+		if !hasVer || !exists || t.liveRefs == 0 || t.segmentVersion != wantVer {
 			if remaining == nil {
 				remaining = make(map[uint32]struct{}, len(targets))
 			}
@@ -1505,7 +1549,7 @@ func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 		// Path 2: Unchanged sealed segment cached from an earlier targeted walk.
 		if ce, cached := l.chunkCache[fileID]; cached &&
 			ce.seedEpoch == seedEpoch &&
-			ce.changeCount == wantChange &&
+			ce.segmentVersion == wantVer &&
 			ce.fileSize == size &&
 			ce.chunkBytes == chunkBytes &&
 			ce.filePtr == f {
@@ -1527,7 +1571,7 @@ func (l *valueLogSegmentLedger) resolveMultiChunkLiveBytes(
 func (l *valueLogSegmentLedger) storeMultiChunkCacheEntries(
 	seedEpoch uint64,
 	scannedTargets map[uint32]struct{},
-	expectedChangeCounts map[uint32]uint64,
+	expectedSegmentVersions map[uint32]uint64,
 	files map[uint32]*valuelog.File,
 	chunkBytes int64,
 	liveByChunk map[valueLogChunkKey]int64,
@@ -1536,6 +1580,9 @@ func (l *valueLogSegmentLedger) storeMultiChunkCacheEntries(
 		return
 	}
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
+	if chunkBytes <= 0 {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.valid || !l.liveBytesValid || l.seedEpoch != seedEpoch {
@@ -1550,26 +1597,44 @@ func (l *valueLogSegmentLedger) storeMultiChunkCacheEntries(
 		if f == nil || size <= 0 {
 			continue
 		}
+		wantVer, hasVer := expectedSegmentVersions[fileID]
 		t, exists := l.totals[fileID]
-		if !exists || t.liveRefs == 0 || t.changeCount != expectedChangeCounts[fileID] {
+		if !hasVer || !exists || t.liveRefs == 0 || t.segmentVersion != wantVer {
 			continue
 		}
-		if _, already := l.chunkCache[fileID]; !already && len(l.chunkCache) >= valueLogSegmentLedgerMaxChunkCacheFiles {
-			clear(l.chunkCache)
+		nChunks64 := (size-1)/chunkBytes + 1
+		if nChunks64 <= 0 || nChunks64 > valueLogSegmentLedgerMaxChunkCacheEntryChunks {
+			// Refuse to allocate an unbounded dense slice for tiny chunk widths
+			// or extreme chunk counts; remove any stale cache entry for fileID.
+			l.deleteChunkCacheEntryLocked(fileID)
+			continue
 		}
-		nChunks := int((size-1)/chunkBytes + 1)
-		chunks := make([]int64, nChunks)
-		for idx := 0; idx < nChunks; idx++ {
+		entryBytes := nChunks64 * 8
+		if entryBytes > valueLogSegmentLedgerMaxChunkCacheBytes {
+			l.deleteChunkCacheEntryLocked(fileID)
+			continue
+		}
+		l.deleteChunkCacheEntryLocked(fileID)
+		for len(l.chunkCache) >= valueLogSegmentLedgerMaxChunkCacheFiles ||
+			(len(l.chunkCache) > 0 && l.chunkCacheBytes+entryBytes > valueLogSegmentLedgerMaxChunkCacheBytes) {
+			for evictID := range l.chunkCache {
+				l.deleteChunkCacheEntryLocked(evictID)
+				break
+			}
+		}
+		chunks := make([]int64, int(nChunks64))
+		for idx := 0; idx < len(chunks); idx++ {
 			chunks[idx] = liveByChunk[valueLogChunkKey{fileID: fileID, chunkOffset: int64(idx) * chunkBytes}]
 		}
 		l.chunkCache[fileID] = valueLogChunkCacheEntry{
-			seedEpoch:   seedEpoch,
-			changeCount: t.changeCount,
-			fileSize:    size,
-			chunkBytes:  chunkBytes,
-			filePtr:     f,
-			chunks:      chunks,
+			seedEpoch:      seedEpoch,
+			segmentVersion: t.segmentVersion,
+			fileSize:       size,
+			chunkBytes:     chunkBytes,
+			filePtr:        f,
+			chunks:         chunks,
 		}
+		l.chunkCacheBytes += entryBytes
 	}
 }
 
@@ -2032,8 +2097,8 @@ func (l *valueLogSegmentLedger) applyCoalescedCatchupStepLocked(st valueLogLedge
 		}
 		cur.liveBytes = 0
 		cur.liveRecords = 0
-		cur.changeCount++
-		delete(l.chunkCache, fileID)
+		cur.segmentVersion = l.bumpSegmentVersionLocked()
+		l.deleteChunkCacheEntryLocked(fileID)
 		if cur.liveRefs == 0 {
 			delete(l.totals, fileID)
 			l.deleteGroupedFramesLocked(fileID)
@@ -2228,6 +2293,13 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 	if l.totals == nil && len(addRefs) > 0 {
 		l.totals = make(map[uint32]valueLogSegmentTotals, len(addRefs))
 	}
+	var touchedOrdinary map[uint32]struct{}
+	markTouched := func(fileID uint32) {
+		if touchedOrdinary == nil {
+			touchedOrdinary = make(map[uint32]struct{}, len(addRefs)+len(retRefs)+2)
+		}
+		touchedOrdinary[fileID] = struct{}{}
+	}
 	for fileID, inc := range addRefs {
 		cur := l.totals[fileID]
 		if inc > math.MaxUint64-cur.liveRefs {
@@ -2235,9 +2307,8 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			return
 		}
 		cur.liveRefs += inc
-		cur.changeCount++
-		delete(l.chunkCache, fileID)
 		l.totals[fileID] = cur
+		markTouched(fileID)
 	}
 
 	// Apply negative retirements and stage behind lastReachableCommitSeq.
@@ -2245,10 +2316,7 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 	for fileID, dec := range retRefs {
 		cur := l.totals[fileID]
 		cur.liveRefs -= dec
-		if _, alreadyCounted := addRefs[fileID]; !alreadyCounted {
-			cur.changeCount++
-			delete(l.chunkCache, fileID)
-		}
+		markTouched(fileID)
 		var stagedBytes int64
 		if bd, ok := byteDeltas[fileID]; ok && !bd.hasGrouped && !bd.unknownLen && bd.bytes < 0 {
 			stagedBytes = -bd.bytes
@@ -2260,6 +2328,24 @@ func (l *valueLogSegmentLedger) applyDeltaLocked(
 			delete(l.totals, fileID)
 			l.deleteGroupedFramesLocked(fileID)
 		} else {
+			l.totals[fileID] = cur
+		}
+	}
+
+	// Also mark segments touched by positive pointer additions that netted to
+	// zero (e.g. replacing a pointer in one chunk with a same-sized pointer in
+	// another chunk of the same sealed segment) so stale chunk summaries are
+	// evicted and their monotonic segmentVersion advances.
+	_ = delta.forEachPositive(func(fileID uint32, count int64) error {
+		if fileID != 0 && count > 0 && isOrdinaryValueLogFileID(fileID) {
+			markTouched(fileID)
+		}
+		return nil
+	})
+	for fileID := range touchedOrdinary {
+		l.deleteChunkCacheEntryLocked(fileID)
+		if cur, exists := l.totals[fileID]; exists {
+			cur.segmentVersion = l.bumpSegmentVersionLocked()
 			l.totals[fileID] = cur
 		}
 	}

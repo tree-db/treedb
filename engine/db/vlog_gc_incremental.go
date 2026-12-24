@@ -474,6 +474,12 @@ func (d *valueLogRefDelta) estimatedLedgerCatchupRefEntries() int {
 		}
 		return nil
 	})
+	_ = d.forEachPositive(func(fileID uint32, count int64) error {
+		if fileID != 0 && count > 0 {
+			n++
+		}
+		return nil
+	})
 	return n
 }
 
@@ -508,6 +514,12 @@ func (d *valueLogRefDelta) cloneForLedgerCatchup(includeBytes bool) *valueLogRef
 	_ = d.forEachChange(func(fileID uint32, change int64) error {
 		if fileID != 0 && change != 0 {
 			out.addChange(fileID, change)
+		}
+		return nil
+	})
+	_ = d.forEachPositive(func(fileID uint32, count int64) error {
+		if fileID != 0 && count > 0 {
+			out.addPositive(fileID, count)
 		}
 		return nil
 	})

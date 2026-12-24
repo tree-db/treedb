@@ -1345,7 +1345,7 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 		if !basisOK {
 			return valueLogChunkPlanLedgerResult{}, false, nil
 		}
-		_, ledgerLive, ledgerCopy, ledgerChangeCounts, ledgerSeedEpoch, ok := ledger.lookupChunkPlanTotals(db, basis, snap.state.ValueLogSet)
+		_, ledgerLive, ledgerCopy, ledgerSegmentVersions, ledgerSeedEpoch, ok := ledger.lookupChunkPlanTotals(db, basis, snap.state.ValueLogSet)
 		if !ok {
 			return valueLogChunkPlanLedgerResult{}, false, nil
 		}
@@ -1376,7 +1376,7 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 
 		if len(eval.multiChunkTargets) > 0 {
 			targetLiveByChunk := make(map[valueLogChunkKey]int64)
-			scanTargets, resolvedOK := ledger.resolveMultiChunkLiveBytes(ledgerSeedEpoch, ledgerChangeCounts, eval.multiChunkTargets, files, chunkBytes, targetLiveByChunk)
+			scanTargets, resolvedOK := ledger.resolveMultiChunkLiveBytes(ledgerSeedEpoch, ledgerSegmentVersions, eval.multiChunkTargets, files, chunkBytes, targetLiveByChunk)
 			if !resolvedOK {
 				// Ledger re-seeded or invalidated concurrently; fall back to
 				// scanning all multi-chunk targets directly on snap.
@@ -1395,7 +1395,7 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 						return valueLogChunkPlanLedgerResult{}, false, err
 					}
 					if resolvedOK {
-						ledger.storeMultiChunkCacheEntries(ledgerSeedEpoch, scanTargets, ledgerChangeCounts, files, chunkBytes, targetLiveByChunk)
+						ledger.storeMultiChunkCacheEntries(ledgerSeedEpoch, scanTargets, ledgerSegmentVersions, files, chunkBytes, targetLiveByChunk)
 					}
 				}
 			}

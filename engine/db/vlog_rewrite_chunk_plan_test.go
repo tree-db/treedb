@@ -959,7 +959,7 @@ func TestValueLogRewriteChunkPlan_MultiChunkGroupedAndCachedZeroWalk(t *testing.
 	l := db.existingValueLogSegmentLedger()
 	l.mu.Lock()
 	l.clearGroupedFramesLocked()
-	l.chunkCache = nil
+	l.clearChunkCacheLocked()
 	l.mu.Unlock()
 
 	// 1st Path 2 call scans multi-chunk targets once and populates chunkCache.
@@ -1035,5 +1035,187 @@ func TestValueLogRewriteChunkPlan_MultiChunkGroupedAndCachedZeroWalk(t *testing.
 		warmPlan4.BytesLive != coldPlan4.BytesLive ||
 		warmPlan4.BytesStale != coldPlan4.BytesStale {
 		t.Fatalf("warm4 mismatch vs cold4:\nwarm4=%+v\ncold4=%+v", warmPlan4, coldPlan4)
+	}
+}
+
+func TestValueLogSegmentLedger_ChunkCacheByteBudgetAndVersionSafety(t *testing.T) {
+	inc := testLeafGenIncarnation()
+	fid1, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+
+	// 1) Byte-budget cap: tiny chunkWidth (1 byte) on a 1 MiB file must be
+	// skipped without allocating a huge slice, and multi-file retention must
+	// stay strictly <= valueLogSegmentLedgerMaxChunkCacheBytes.
+	l := newValueLogSegmentLedger()
+	basis := valueLogSegmentLedgerBasis{
+		commitSeq:        1,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc,
+	}
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 1, liveBytes: 128, liveRecords: 1},
+	}, true)
+	l.mu.RLock()
+	epoch := l.seedEpoch
+	ver1 := l.totals[fid1].segmentVersion
+	l.mu.RUnlock()
+
+	tmpPath := filepath.Join(t.TempDir(), "value-l0-000001.log")
+	fObj, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := fObj.Truncate(1 << 20); err != nil {
+		_ = fObj.Close()
+		t.Fatalf("Truncate 1MiB: %v", err)
+	}
+	t.Cleanup(func() { _ = fObj.Close() })
+	vf := &valuelog.File{ID: fid1, Path: tmpPath, File: fObj}
+
+	l.storeMultiChunkCacheEntries(
+		epoch,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: ver1},
+		map[uint32]*valuelog.File{fid1: vf},
+		1, // 1-byte chunks -> 1,048,576 chunks > entry cap -> must be skipped!
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 128},
+	)
+	l.mu.RLock()
+	if len(l.chunkCache) != 0 || l.chunkCacheBytes != 0 {
+		l.mu.RUnlock()
+		t.Fatalf("expected oversized 1-byte chunk entry skipped, got len=%d bytes=%d", len(l.chunkCache), l.chunkCacheBytes)
+	}
+	l.mu.RUnlock()
+
+	// Eviction keeps total retained chunkCacheBytes <= MaxChunkCacheBytes.
+	// Use 20 files * 32,000 chunks * 8 bytes = 5.12 MiB (> 4 MiB budget).
+	sparsePath := filepath.Join(t.TempDir(), "value-l0-sparse.log")
+	sparseFile, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatalf("Create sparse: %v", err)
+	}
+	if err := sparseFile.Truncate(32_000 * 4096); err != nil {
+		_ = sparseFile.Close()
+		t.Fatalf("Truncate sparse: %v", err)
+	}
+	t.Cleanup(func() { _ = sparseFile.Close() })
+	manyTotals := make(map[uint32]valueLogSegmentTotals, 20)
+	manyFiles := make(map[uint32]*valuelog.File, 20)
+	manyTargets := make(map[uint32]struct{}, 20)
+	for seq := uint32(1); seq <= 20; seq++ {
+		fid, err := valuelog.EncodeFileID(0, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", seq, err)
+		}
+		manyTotals[fid] = valueLogSegmentTotals{liveRefs: 1, liveBytes: 1024, liveRecords: 1}
+		f := &valuelog.File{ID: fid, Path: sparsePath, File: sparseFile}
+		manyFiles[fid] = f
+		manyTargets[fid] = struct{}{}
+	}
+	l.seed(basis, manyTotals, true)
+	l.mu.RLock()
+	epoch2 := l.seedEpoch
+	vers2 := make(map[uint32]uint64, len(manyTotals))
+	for fid, tot := range l.totals {
+		vers2[fid] = tot.segmentVersion
+	}
+	l.mu.RUnlock()
+	l.storeMultiChunkCacheEntries(epoch2, manyTargets, vers2, manyFiles, 4096, map[valueLogChunkKey]int64{})
+	l.mu.RLock()
+	gotBytes := l.chunkCacheBytes
+	gotEntries := len(l.chunkCache)
+	l.mu.RUnlock()
+	if gotBytes <= 0 || gotBytes > valueLogSegmentLedgerMaxChunkCacheBytes {
+		t.Fatalf("chunkCacheBytes=%d want (0, %d] (entries=%d)", gotBytes, valueLogSegmentLedgerMaxChunkCacheBytes, gotEntries)
+	}
+	if gotEntries >= 20 {
+		t.Fatalf("expected eviction under 4 MiB byte budget, got all %d entries", gotEntries)
+	}
+
+	// 2) Zero-net within-segment pointer replacement (old and new ungrouped
+	// pointers have identical size in different chunks of fid1) must evict the
+	// cached chunk summary and advance segmentVersion.
+	l2 := newValueLogSegmentLedger()
+	l2.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 256, liveRecords: 2},
+	}, true)
+	l2.mu.RLock()
+	epZero := l2.seedEpoch
+	verBeforeZero := l2.totals[fid1].segmentVersion
+	l2.mu.RUnlock()
+	l2.storeMultiChunkCacheEntries(
+		epZero,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: verBeforeZero},
+		map[uint32]*valuelog.File{fid1: vf},
+		4096,
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 256},
+	)
+	l2.mu.RLock()
+	if _, cached := l2.chunkCache[fid1]; !cached {
+		l2.mu.RUnlock()
+		t.Fatal("expected fid1 cached before zero-net replacement")
+	}
+	l2.mu.RUnlock()
+
+	zeroNet := newValueLogRefDelta()
+	zeroNet.addPtr(page.ValuePtr{FileID: fid1, Offset: 16, Length: 124}, -1)
+	zeroNet.addPtr(page.ValuePtr{FileID: fid1, Offset: 8192 + 16, Length: 124}, 1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 10, 20, 11, 20, 2, zeroNet)
+	_, stillCached := l2.chunkCache[fid1]
+	verAfterZero := l2.totals[fid1].segmentVersion
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(zeroNet)
+	if stillCached {
+		t.Fatal("expected zero-net pointer move within fid1 to evict chunkCache")
+	}
+	if verAfterZero <= verBeforeZero {
+		t.Fatalf("expected segmentVersion to advance on zero-net move: before=%d after=%d", verBeforeZero, verAfterZero)
+	}
+
+	// 3) Overlapping targeted scan across deleting last reference (liveRefs -> 0)
+	// and re-publishing another pointer to the same sealed file: segmentVersion
+	// must NOT repeat, so stale scan storeMultiChunkCacheEntries is rejected.
+	delLast := newValueLogRefDelta()
+	delLast.addPtr(page.ValuePtr{FileID: fid1, Offset: 16, Length: 124}, -1)
+	delLast.addPtr(page.ValuePtr{FileID: fid1, Offset: 8192 + 16, Length: 124}, -1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 11, 20, 12, 20, 3, delLast)
+	_, existsAtZero := l2.totals[fid1]
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(delLast)
+	if existsAtZero {
+		t.Fatal("expected fid1 deleted from totals at liveRefs==0")
+	}
+
+	repub := newValueLogRefDelta()
+	repub.addPtr(page.ValuePtr{FileID: fid1, Offset: 16384 + 16, Length: 124}, 1)
+	l2.mu.Lock()
+	l2.applyDeltaLocked(inc.indexID, 12, 20, 13, 20, 4, repub)
+	verAfterRepub := l2.totals[fid1].segmentVersion
+	l2.mu.Unlock()
+	releaseValueLogRefDelta(repub)
+	if verAfterRepub <= verAfterZero {
+		t.Fatalf("expected non-repeating monotonic segmentVersion after delete+republish: prev=%d repub=%d", verAfterZero, verAfterRepub)
+	}
+
+	// Stale scan captured at verAfterZero (before delete+republish) finishes now.
+	l2.storeMultiChunkCacheEntries(
+		epZero,
+		map[uint32]struct{}{fid1: {}},
+		map[uint32]uint64{fid1: verAfterZero},
+		map[uint32]*valuelog.File{fid1: vf},
+		4096,
+		map[valueLogChunkKey]int64{{fileID: fid1, chunkOffset: 0}: 256},
+	)
+	l2.mu.RLock()
+	_, poisoned := l2.chunkCache[fid1]
+	l2.mu.RUnlock()
+	if poisoned {
+		t.Fatal("expected stale overlapping scan from before delete+republish to be rejected")
 	}
 }

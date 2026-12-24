@@ -9361,10 +9361,10 @@ func (db *DB) reportRetiredVlogReconcileError(err error) {
 		return
 	}
 	guard := db.ownedCloseGuard
-	if enterErr := guard.EnterCheckpointNotification(); enterErr != nil {
+	if enterErr := guard.EnterReconcileNotification(); enterErr != nil {
 		return
 	}
-	defer guard.LeaveCheckpointNotification()
+	defer guard.LeaveReconcileNotification()
 	db.notifyError(err)
 }
 

@@ -123,6 +123,41 @@ func TestOwnedCallbackCloseGuardEnterCleanupWithGoroutineIDProtocolAndCrossLane(
 	guard.LeaveCleanup()
 }
 
+func TestOwnedCallbackCloseGuardCheckpointAndReconcileOverlap(t *testing.T) {
+	var guard OwnedCallbackCloseGuard
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		if err := guard.EnterReconcileNotification(); err != nil {
+			close(entered)
+			done <- err
+			return
+		}
+		defer guard.LeaveReconcileNotification()
+		close(entered)
+		<-release
+		done <- guard.CheckClose()
+	}()
+
+	<-entered
+	if err := guard.EnterCheckpointNotification(); err != nil {
+		close(release)
+		t.Fatalf("EnterCheckpointNotification blocked by reconcile lane: %v", err)
+	}
+	if err := guard.CheckClose(); !errors.Is(err, errPublicationCallbackCloseV6) {
+		guard.LeaveCheckpointNotification()
+		close(release)
+		t.Fatalf("CheckClose on checkpoint lane=%v, want %v", err, errPublicationCallbackCloseV6)
+	}
+	guard.LeaveCheckpointNotification()
+	close(release)
+	if err := <-done; !errors.Is(err, errPublicationCallbackCloseV6) {
+		t.Fatalf("CheckClose on reconcile lane=%v, want %v", err, errPublicationCallbackCloseV6)
+	}
+}
+
 func BenchmarkOwnedCallbackCloseGuardEnterCleanup(b *testing.B) {
 	b.Run("Uncached", func(b *testing.B) {
 		var guard OwnedCallbackCloseGuard

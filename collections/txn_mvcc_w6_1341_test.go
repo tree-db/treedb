@@ -2524,6 +2524,182 @@ func TestTxnInsertBatchDocChunksBounded64KiBW6C4(t *testing.T) {
 	}
 }
 
+func TestTxnNativeCutAlignedWithMVCCSeqW6C4(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := w6c4OpenFastNativeDB(t, "seq_align")
+
+	seed, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("seed begin: %v", err)
+	}
+	if _, err := seed.Insert("seq_align", []byte("k1"), []byte(`{"v":1}`)); err != nil {
+		_ = seed.Abort()
+		t.Fatalf("seed insert: %v", err)
+	}
+	if err := seed.Commit(ctx); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	// txBefore opens strictly before writer commits (sees v=1); must later get ErrTxnConflict.
+	txBefore, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("begin txBefore: %v", err)
+	}
+	if doc, err := txBefore.Get("seq_align", []byte("k1")); err != nil || string(doc) != `{"v":1}` {
+		_ = txBefore.Abort()
+		t.Fatalf("txBefore Get = (%q, %v), want v=1", doc, err)
+	}
+
+	// rcTx opens before writer and will call RefreshSnapshot while writer is
+	// paused between native cut install and txnSeq.Add(1).
+	rcTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("begin rcTx: %v", err)
+	}
+	if doc, err := rcTx.Get("seq_align", []byte("k1")); err != nil || string(doc) != `{"v":1}` {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("rcTx initial Get = (%q, %v), want v=1", doc, err)
+	}
+
+	writer, err := mgr.BeginTransaction()
+	if err != nil {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("begin writer: %v", err)
+	}
+	if _, err := writer.Replace("seq_align", []byte("k1"), []byte(`{"v":2}`)); err != nil {
+		_ = writer.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("writer replace: %v", err)
+	}
+
+	installed := make(chan struct{})
+	release := make(chan struct{})
+	writer.testBeforeNativeSeqBump = func() {
+		close(installed)
+		<-release
+	}
+
+	writerDone := make(chan error, 1)
+	go func() { writerDone <- writer.Commit(ctx) }()
+
+	// Wait until writer has logically installed the v=2 cut and is paused right
+	// before txnSeq.Add(1) while holding nativeSeqFence.Lock().
+	<-installed
+	seqBeforeBump := mgr.txnSeq.Load()
+
+	type beginRes struct {
+		tx  *Transaction
+		err error
+	}
+	beginDone := make(chan beginRes, 1)
+	go func() {
+		tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+		beginDone <- beginRes{tx: tx, err: bErr}
+	}()
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- rcTx.RefreshSnapshot()
+	}()
+
+	// Neither reader should slip through with old seqBeforeBump while v=2 cut is installed.
+	select {
+	case r := <-beginDone:
+		close(release)
+		if r.tx != nil {
+			_ = r.tx.Abort()
+		}
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("BeginTransaction bypassed nativeSeqFence before txnSeq bump (seq=%d)", seqBeforeBump)
+	case err := <-refreshDone:
+		close(release)
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("RefreshSnapshot bypassed nativeSeqFence before txnSeq bump (err=%v)", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-writerDone; err != nil {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("writer commit: %v", err)
+	}
+	writerSeq := mgr.txnSeq.Load()
+	if writerSeq <= seqBeforeBump {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("expected txnSeq to advance past %d, got %d", seqBeforeBump, writerSeq)
+	}
+
+	br := <-beginDone
+	if br.err != nil {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("reader BeginTransaction: %v", br.err)
+	}
+	if err := <-refreshDone; err != nil {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("rcTx RefreshSnapshot: %v", err)
+	}
+
+	// Invariant 1 (no false ErrTxnConflict): both readers observed v=2 AND got
+	// startSeq >= writerSeq, so subsequent writes to k1 succeed without false conflict.
+	if doc, err := br.tx.Get("seq_align", []byte("k1")); err != nil || string(doc) != `{"v":2}` {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("br.tx Get = (%q, %v), want v=2", doc, err)
+	}
+	if br.tx.startSeq < writerSeq {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("br.tx startSeq=%d < writerSeq=%d", br.tx.startSeq, writerSeq)
+	}
+	if doc, err := rcTx.Get("seq_align", []byte("k1")); err != nil || string(doc) != `{"v":2}` {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("rcTx Get after refresh = (%q, %v), want v=2", doc, err)
+	}
+	if rcTx.startSeq < writerSeq {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("rcTx startSeq=%d < writerSeq=%d", rcTx.startSeq, writerSeq)
+	}
+
+	if _, err := br.tx.Replace("seq_align", []byte("k1"), []byte(`{"v":3}`)); err != nil {
+		_ = br.tx.Abort()
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("br.tx replace: %v", err)
+	}
+	if err := br.tx.Commit(ctx); err != nil {
+		_ = txBefore.Abort()
+		_ = rcTx.Abort()
+		t.Fatalf("br.tx commit (false ErrTxnConflict check): %v", err)
+	}
+	_ = rcTx.Abort()
+
+	// Invariant 2 (no missed snapshot-isolation conflict): txBefore saw v=1 at
+	// startSeq < writerSeq and MUST fail with ErrTxnConflict when replacing k1.
+	if _, err := txBefore.Replace("seq_align", []byte("k1"), []byte(`{"v":99}`)); err != nil {
+		_ = txBefore.Abort()
+		t.Fatalf("txBefore replace: %v", err)
+	}
+	if err := txBefore.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("txBefore commit = %v, want ErrTxnConflict", err)
+	}
+}
+
 func BenchmarkTxnRowLockUncontended(b *testing.B) {
 	tbl := &txnRowLockTable{}
 	tx := &Transaction{}

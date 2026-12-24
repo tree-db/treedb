@@ -383,15 +383,20 @@ func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
 }
 
 func BenchmarkTxnRowLockTableStriped(b *testing.B) {
-	mgr := &CollectionManager{}
-	tbl := getRowLockTable(mgr)
-	defer mgr.closeTxnRowLocks()
+	tbl := &txnRowLockTable{}
 
+	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
-		tx := &Transaction{manager: mgr}
+		tx := &Transaction{}
 		key := txnKeyID{collection: "items", docID: fmt.Sprintf("k-%p", tx)}
+		if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+			b.Fatalf("warmup tryAcquire failed")
+		}
+		tbl.releaseOne(tx, key)
 		for pb.Next() {
-			tbl.tryAcquire(key, tx, RowLockModeUpdate)
+			if acq, _ := tbl.tryAcquire(key, tx, RowLockModeUpdate); !acq {
+				b.Fatalf("tryAcquire failed")
+			}
 			tbl.releaseOne(tx, key)
 		}
 	})

@@ -212,6 +212,7 @@ type txnKeyVerShard struct {
 type txnCommitShardTable struct {
 	shards            [txnKeyVerShards]txnKeyVerShard
 	dirtyMask         atomic.Uint64
+	nativeSeqFence    sync.RWMutex
 	colVerMu          sync.Mutex
 	colVerDirty       atomic.Bool
 	inFlightCols      map[string]int
@@ -1309,31 +1310,32 @@ type txnSavepoint struct {
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu                 sync.Mutex
-	manager            *CollectionManager
-	opts               TransactionOptions
-	startSeq           uint64
-	snap               *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	collections        map[string]*txnCollectionState
-	stagedWriteHints   map[string]int
-	savepoints         []txnSavepoint
-	rowLocks           map[txnKeyID]RowLockMode
-	rowLockCounts      map[string]int
-	hasRowLocks        bool
-	elrDepTicket       uint64
-	rebaseSetSeq       uint64
-	forceFullRefresh   bool
-	closed             bool
-	closeCh            chan struct{}
-	noopRebaseKeys     map[txnKeyID]struct{}
-	beforeNativeBegin  func()
-	beforeNativeCommit func()
-	testCommitWriteErr error
-	testBeforeELRWait  func()
-	rowLockTable       *txnRowLockTable
-	commitState        *txnCommitShardTable
-	inFlightSlot       txnInFlightSlot
+	mu                      sync.Mutex
+	manager                 *CollectionManager
+	opts                    TransactionOptions
+	startSeq                uint64
+	snap                    *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture           backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	collections             map[string]*txnCollectionState
+	stagedWriteHints        map[string]int
+	savepoints              []txnSavepoint
+	rowLocks                map[txnKeyID]RowLockMode
+	rowLockCounts           map[string]int
+	hasRowLocks             bool
+	elrDepTicket            uint64
+	rebaseSetSeq            uint64
+	forceFullRefresh        bool
+	closed                  bool
+	closeCh                 chan struct{}
+	noopRebaseKeys          map[txnKeyID]struct{}
+	beforeNativeBegin       func()
+	beforeNativeCommit      func()
+	testBeforeNativeSeqBump func()
+	testCommitWriteErr      error
+	testBeforeELRWait       func()
+	rowLockTable            *txnRowLockTable
+	commitState             *txnCommitShardTable
+	inFlightSlot            txnInFlightSlot
 }
 
 func (tx *Transaction) getRowLockTable() *txnRowLockTable {
@@ -1421,10 +1423,16 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		m.txnCommitMu.RUnlock()
 		return nil, backenddb.ErrClosed
 	}
+	cs := getTxnCommitState(m)
 	tx := &Transaction{
 		manager:     m,
 		opts:        opt,
-		commitState: getTxnCommitState(m),
+		commitState: cs,
+	}
+	if m.nativeJSON != nil {
+		// Fence native cut capture with concurrent writers' {installCut; txnSeq.Add(1)}
+		// so startSeq is aligned with the captured cut (zero false conflicts, zero missed conflicts).
+		cs.nativeSeqFence.RLock()
 	}
 	// Increment activeTxnCount and register tx in txnActiveSeqs atomically
 	// BEFORE loading txnSeq so concurrent RLock finishInFlight commits that
@@ -1452,11 +1460,13 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
+			cs.nativeSeqFence.RUnlock()
 			rollbackBegin()
 			return nil, backenddb.ErrClosed
 		}
 		var err error
 		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		cs.nativeSeqFence.RUnlock()
 		if err != nil {
 			rollbackBegin()
 			return nil, err
@@ -1530,8 +1540,11 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		m.txnCommitMu.RUnlock()
 		return backenddb.ErrClosed
 	}
-	newSeq := m.txnSeq.Load()
 	cs := tx.getCommitState()
+	if m.nativeJSON != nil {
+		cs.nativeSeqFence.RLock()
+	}
+	newSeq := m.txnSeq.Load()
 	// Fast-path skip when the retained native COW cut itself is still live, no
 	// transaction commit is in flight, and no newer ELR WAL ticket exists.
 	// Comparing cut identity (not just semanticRootSet pointer) also catches
@@ -1542,10 +1555,12 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		cs.inFlightCount.Load() == 0 && !cs.commitSerialized.Load() &&
 		tx.elrDepTicket == m.currentELRTicket() {
 		if m.nativeJSON.db == nil {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		if checker, ok := tx.nativeCapture.(interface{ IsCurrentNativeCut() bool }); ok && checker.IsCurrentNativeCut() {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return nil
 		}
@@ -1556,11 +1571,13 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
+			cs.nativeSeqFence.RUnlock()
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
 		var err error
 		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		cs.nativeSeqFence.RUnlock()
 		if err != nil {
 			m.txnCommitMu.RUnlock()
 			return err
@@ -4901,7 +4918,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		reservedColsBuf  [2]string
 		writeShardMask   uint64
 		inFlightReleased bool
-		finishInFlight   func(shouldRecord bool)
+		finishInFlight   func(shouldRecord bool, preAssignedSeq uint64)
 	)
 	if shardMask != 0 {
 		cs.lockShardMask(shardMask)
@@ -4974,7 +4991,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		cs.colVerMu.Unlock()
 
-		finishInFlight = func(shouldRecord bool) {
+		finishInFlight = func(shouldRecord bool, preAssignedSeq uint64) {
 			if inFlightReleased {
 				return
 			}
@@ -4989,7 +5006,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if shouldRecord && !*recorded {
 					*recorded = true
 					recordedNow = true
-					newSeq = m.txnSeq.Add(1)
+					if preAssignedSeq != 0 {
+						newSeq = preAssignedSeq
+					} else {
+						newSeq = m.txnSeq.Add(1)
+					}
 					if m.activeTxnCount.Load() > 1 {
 						tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
 					}
@@ -5004,7 +5025,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			} else if shouldRecord && !*recorded {
 				*recorded = true
 				recordedNow = true
-				newSeq = m.txnSeq.Add(1)
+				if preAssignedSeq != 0 {
+					newSeq = preAssignedSeq
+				} else {
+					newSeq = m.txnSeq.Add(1)
+				}
 			}
 			cs.colVerMu.Lock()
 			if recordedNow && m.activeTxnCount.Load() > 1 {
@@ -5024,7 +5049,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 			m.txnCommitMu.RUnlock()
 		}
-		defer finishInFlight(false)
+		defer finishInFlight(false, 0)
 		unlockCommitMu()
 	} else if tx.opts.Isolation == IsolationSerializable {
 		for colName, st := range tx.collections {
@@ -5326,42 +5351,63 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	defer exitCS()
-	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-		if concurrentNative {
-			// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
-			// appended (ticket1 assigned) and its COW cut is logically installed,
-			// publish committed key versions and clear in-flight reservations
-			// under m.txnCommitMu via finishInFlight(true), and ONLY AFTER
-			// m.txnCommitMu is released, release tx.rowLocks so lock order never
-			// nests m.txnCommitMu and txnRowLockShard.mu.
-			//
-			// Dependent mutating transactions append strictly after ticket1
-			// (ticket2 > ticket1) and automatically wait for ticket1's fdatasync
-			// before ACKing; read-only and rejected transactions wait on their
-			// captured elrDepTicket outside all locks before returning.
-			ntx.beforeDurableWait = func() {
-				if !ntx.beforeDurableWaitInstalled {
-					return
-				}
-				finishInFlight(true)
+	var (
+		seqFenceLocked bool
+		assignedSeq    uint64
+	)
+	unlockSeqFence := func() {
+		if seqFenceLocked {
+			seqFenceLocked = false
+			cs.nativeSeqFence.Unlock()
+		}
+	}
+	defer unlockSeqFence()
+	if concurrentNative {
+		elrEarlyRelease := !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		// Fence logical cut installation + m.txnSeq.Add(1) against concurrent
+		// BeginTransaction/RefreshSnapshot captures, releasing nativeSeqFence
+		// BEFORE finishInFlight (preserving m.txnCommitMu -> nativeSeqFence
+		// lock order) and BEFORE any WAL durability wait.
+		ntx.beforeDurableWait = func() {
+			if !ntx.beforeDurableWaitInstalled {
+				unlockSeqFence()
+				return
+			}
+			if tx.testBeforeNativeSeqBump != nil {
+				tx.testBeforeNativeSeqBump()
+			}
+			if assignedSeq == 0 {
+				assignedSeq = tx.manager.txnSeq.Add(1)
+			}
+			unlockSeqFence()
+			if elrEarlyRelease {
+				// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
+				// appended (ticket1 assigned) and its COW cut is logically installed,
+				// publish committed key versions and clear in-flight reservations
+				// under m.txnCommitMu via finishInFlight, and ONLY AFTER
+				// m.txnCommitMu is released, release tx.rowLocks so lock order never
+				// nests m.txnCommitMu and txnRowLockShard.mu.
+				finishInFlight(true, assignedSeq)
 				tx.releaseRowLocksLocked()
 			}
-		} else {
-			ntx.beforeDurableWait = func() {
-				// Only run after logical install inside native.BeforeDurableWait.
-				// Skip fallback invocations from early error exits (including
-				// all-typed/columnar bindings not zeroed by
-				// releaseStageBuffersBeforeDurableWait).
-				if !ntx.beforeDurableWaitInstalled {
-					return
-				}
-				if !*recorded {
-					*recorded = true
-					newSeq := tx.manager.txnSeq.Add(1)
-					tx.recordCommittedKeysLocked(newSeq)
-				}
-				unlockCommitMu()
+		}
+		cs.nativeSeqFence.Lock()
+		seqFenceLocked = true
+	} else if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
+		ntx.beforeDurableWait = func() {
+			// Only run after logical install inside native.BeforeDurableWait.
+			// Skip fallback invocations from early error exits (including
+			// all-typed/columnar bindings not zeroed by
+			// releaseStageBuffersBeforeDurableWait).
+			if !ntx.beforeDurableWaitInstalled {
+				return
 			}
+			if !*recorded {
+				*recorded = true
+				newSeq := tx.manager.txnSeq.Add(1)
+				tx.recordCommittedKeysLocked(newSeq)
+			}
+			unlockCommitMu()
 		}
 	}
 	var projectedRefusal *nativeInsertProjectedRefusal
@@ -5371,7 +5417,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		observeProjection = &projectedRefusal
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
-	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	unlockSeqFence()
+	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || assignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
@@ -5380,7 +5427,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	exitCS()
 	if concurrentNative {
-		finishInFlight(mustRecord)
+		finishInFlight(mustRecord, assignedSeq)
 	}
 	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
 		if mustRecord && !*recorded {

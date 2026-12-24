@@ -208,19 +208,26 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 			}
 		}
 
-		// ALTER TABLE SET compression_profile on ENGINE = column.
+		// ALTER TABLE SET compression_profile on ENGINE = column updates CollectionMeta immediately.
 		if _, err := db.Exec(`ALTER TABLE t SET (compression_profile = 'best_compression_bounded_slow')`); err != nil {
 			t.Fatalf("ALTER TABLE SET compression_profile: %v", err)
 		}
 		if ddl := showCreateTableDDL(t, db, "t"); !strings.Contains(ddl, "WITH (compression_profile = 'best_compression_bounded_slow')") {
 			t.Fatalf("SHOW CREATE TABLE t after ALTER SET = %q", ddl)
 		}
+		col, err := mgr.OpenCollection("t")
+		if err != nil {
+			t.Fatalf("OpenCollection(t) after ALTER SET: %v", err)
+		}
+		if got := col.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceBestCompressionBoundedSlow {
+			t.Fatalf("col.Meta().BalanceProfile after ALTER SET = %s, want best_compression_bounded_slow", got)
+		}
 
 		// First COMPACT TABLE recompresses existing parts to new policy stamp.
 		if _, err := db.Exec(`COMPACT TABLE t`); err != nil {
 			t.Fatalf("first COMPACT TABLE t: %v", err)
 		}
-		col, err := mgr.OpenCollection("t")
+		col, err = mgr.OpenCollection("t")
 		if err != nil {
 			t.Fatalf("OpenCollection(t): %v", err)
 		}
@@ -231,7 +238,14 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		if len(partsAfterFirst) == 0 {
 			t.Fatalf("expected non-empty typed column parts after first COMPACT")
 		}
-		// Second COMPACT TABLE converges cleanly with identical part count, generation, and bytes.
+		wantDenseCode := uint8(collections.CompressionBalanceBestCompressionBoundedSlow)
+		for i, p := range partsAfterFirst {
+			if !p.HasPolicyStamp || p.PolicyProfileCode != wantDenseCode {
+				t.Fatalf("part %d after ALTER SET + COMPACT has stamp=(present=%v code=%d), want (true, %d)",
+					i, p.HasPolicyStamp, p.PolicyProfileCode, wantDenseCode)
+			}
+		}
+		// Second COMPACT TABLE converges cleanly with identical part count, generation, bytes, and policy stamp.
 		if _, err := db.Exec(`COMPACT TABLE t`); err != nil {
 			t.Fatalf("second COMPACT TABLE t: %v", err)
 		}
@@ -244,12 +258,36 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 		for i := range partsAfterFirst {
 			if partsAfterSecond[i].Generation != partsAfterFirst[i].Generation ||
-				partsAfterSecond[i].TypedPartBytes != partsAfterFirst[i].TypedPartBytes {
-				t.Fatalf("part %d drifted on 2nd compact: (%d, %dB) vs (%d, %dB)",
+				partsAfterSecond[i].TypedPartBytes != partsAfterFirst[i].TypedPartBytes ||
+				partsAfterSecond[i].PolicyProfileCode != partsAfterFirst[i].PolicyProfileCode {
+				t.Fatalf("part %d drifted on 2nd compact: (%d, %dB, code=%d) vs (%d, %dB, code=%d)",
 					i,
-					partsAfterFirst[i].Generation, partsAfterFirst[i].TypedPartBytes,
-					partsAfterSecond[i].Generation, partsAfterSecond[i].TypedPartBytes)
+					partsAfterFirst[i].Generation, partsAfterFirst[i].TypedPartBytes, partsAfterFirst[i].PolicyProfileCode,
+					partsAfterSecond[i].Generation, partsAfterSecond[i].TypedPartBytes, partsAfterSecond[i].PolicyProfileCode)
 			}
+		}
+
+		// Explicit COMPACT WITH (compression_profile = 'auto') overrides table profile.
+		if _, err := db.Exec(`COMPACT TABLE t WITH (compression_profile = 'auto')`); err != nil {
+			t.Fatalf("COMPACT TABLE t WITH (compression_profile = 'auto'): %v", err)
+		}
+		partsAfterAutoOverride, err := col.InspectTypedColumnPartMetadata(ctx)
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata after explicit auto compact: %v", err)
+		}
+		wantAutoL1Code := uint8(collections.CompressionBalanceBalancedPreferFast)
+		if len(partsAfterAutoOverride) == 0 {
+			t.Fatalf("expected non-empty parts after explicit auto compact")
+		}
+		for i, p := range partsAfterAutoOverride {
+			if !p.HasPolicyStamp || p.PolicyProfileCode != wantAutoL1Code {
+				t.Fatalf("part %d after COMPACT WITH auto has stamp=(present=%v code=%d), want (true, %d)",
+					i, p.HasPolicyStamp, p.PolicyProfileCode, wantAutoL1Code)
+			}
+		}
+		// Explicit COMPACT override must NOT mutate CollectionMeta.
+		if got := col.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceBestCompressionBoundedSlow {
+			t.Fatalf("col.Meta().BalanceProfile after COMPACT WITH auto = %s, want best_compression_bounded_slow", got)
 		}
 
 		// COMPACT rejects active transaction blocks (SQLSTATE 25001).
@@ -261,6 +299,22 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 			t.Fatalf("COMPACT in tx err = %v, want ErrActiveSQLTransaction", err)
 		}
 		_ = tx.Rollback()
+
+		// ALTER TABLE SET/RESET (compression_profile) inside tx fails closed cleanly with ErrTransactionsUnsupported.
+		wtx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx write: %v", err)
+		}
+		if _, err := wtx.Exec(`ALTER TABLE t SET (compression_profile = 'read_latency')`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("ALTER TABLE SET in tx err = %v, want ErrTransactionsUnsupported", err)
+		}
+		if _, err := wtx.Exec(`ALTER TABLE t RESET (compression_profile)`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("ALTER TABLE RESET in tx err = %v, want ErrTransactionsUnsupported", err)
+		}
+		if _, err := wtx.Exec(`ALTER TABLE t SET (bogus = 'x')`); err == nil {
+			t.Fatalf("expected error for unsupported ALTER TABLE SET option in tx")
+		}
+		_ = wtx.Rollback()
 
 		// COMPACT enforces RLS AllowBypass guard on RLS-enabled tables.
 		mgr.SetCollectionRLSPolicy("t", collections.RLSPolicy{Enabled: true, TenantField: "url"})
@@ -277,12 +331,39 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 		mgr.SetCollectionRLSPolicy("t", collections.RLSPolicy{})
 
-		// RESET restores auto default.
+		// RESET restores auto default in CollectionMeta and converges parts back to L1 balanced (auto).
 		if _, err := db.Exec(`ALTER TABLE t RESET (compression_profile)`); err != nil {
 			t.Fatalf("ALTER TABLE RESET compression_profile: %v", err)
 		}
 		if ddl := showCreateTableDDL(t, db, "t"); strings.Contains(ddl, "compression_profile") {
 			t.Fatalf("SHOW CREATE TABLE t after RESET should omit compression_profile, got %q", ddl)
+		}
+		col, err = mgr.OpenCollection("t")
+		if err != nil {
+			t.Fatalf("OpenCollection(t) after RESET: %v", err)
+		}
+		if got := col.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceAuto {
+			t.Fatalf("col.Meta().BalanceProfile after RESET = %s, want auto", got)
+		}
+		// Stamp parts back to dense first so RESET + COMPACT genuinely flips stamp from 6 -> 4.
+		if _, err := db.Exec(`COMPACT TABLE t WITH (compression_profile = 'best_compression_bounded_slow')`); err != nil {
+			t.Fatalf("re-stamp dense before RESET compact: %v", err)
+		}
+		if _, err := db.Exec(`COMPACT TABLE t`); err != nil {
+			t.Fatalf("COMPACT TABLE t after RESET: %v", err)
+		}
+		partsAfterReset, err := col.InspectTypedColumnPartMetadata(ctx)
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata after RESET compact: %v", err)
+		}
+		if len(partsAfterReset) == 0 {
+			t.Fatalf("expected non-empty parts after RESET compact")
+		}
+		for i, p := range partsAfterReset {
+			if !p.HasPolicyStamp || p.PolicyProfileCode != wantAutoL1Code {
+				t.Fatalf("part %d after RESET + COMPACT has stamp=(present=%v code=%d), want (true, %d)",
+					i, p.HasPolicyStamp, p.PolicyProfileCode, wantAutoL1Code)
+			}
 		}
 
 		// COMPACT nonexistent table and invalid options fail closed.
@@ -300,6 +381,190 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 		}
 	})
 
+	t.Run("hybrid_alter_meta_and_compact", func(t *testing.T) {
+		db, mgr := openCachedLeafLogSQLDB(t)
+		if _, err := db.Exec(`CREATE TABLE h (id BIGINT PRIMARY KEY, ts TIMESTAMPTZ, v DOUBLE, url TEXT) ENGINE = hybrid`); err != nil {
+			t.Fatalf("CREATE TABLE h: %v", err)
+		}
+		for i := 0; i < 64; i++ {
+			if _, err := db.Exec(
+				`INSERT INTO h (id, ts, v, url) VALUES (?, ?, ?, ?)`,
+				i,
+				fmt.Sprintf("2026-01-01T00:00:%02dZ", i%60),
+				float64(i)*2.5,
+				fmt.Sprintf("https://example.com/h/%d/repeat/repeat/repeat", i%4),
+			); err != nil {
+				t.Fatalf("INSERT h row %d: %v", i, err)
+			}
+		}
+		hCol, err := mgr.OpenCollection("h")
+		if err != nil {
+			t.Fatalf("OpenCollection(h): %v", err)
+		}
+		if _, err := hCol.FlushColumnarBuffer(); err != nil {
+			t.Fatalf("FlushColumnarBuffer(h): %v", err)
+		}
+
+		if _, err := db.Exec(`ALTER TABLE h SET (compression_profile = 'best_compression_bounded_slow')`); err != nil {
+			t.Fatalf("ALTER TABLE h SET: %v", err)
+		}
+		hCol, err = mgr.OpenCollection("h")
+		if err != nil {
+			t.Fatalf("OpenCollection(h) after SET: %v", err)
+		}
+		if got := hCol.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceBestCompressionBoundedSlow {
+			t.Fatalf("hybrid Meta().BalanceProfile after SET = %s, want best_compression_bounded_slow", got)
+		}
+		if _, err := db.Exec(`COMPACT TABLE h`); err != nil {
+			t.Fatalf("COMPACT TABLE h: %v", err)
+		}
+		hParts, err := hCol.InspectTypedColumnPartMetadata(ctx)
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata(h): %v", err)
+		}
+		wantDense := uint8(collections.CompressionBalanceBestCompressionBoundedSlow)
+		if len(hParts) == 0 {
+			t.Fatalf("expected non-empty hybrid typed column parts after COMPACT")
+		}
+		for i, p := range hParts {
+			if !p.HasPolicyStamp || p.PolicyProfileCode != wantDense {
+				t.Fatalf("hybrid part %d stamp=(present=%v code=%d), want (true, %d)", i, p.HasPolicyStamp, p.PolicyProfileCode, wantDense)
+			}
+		}
+
+		if _, err := db.Exec(`ALTER TABLE h RESET (compression_profile)`); err != nil {
+			t.Fatalf("ALTER TABLE h RESET: %v", err)
+		}
+		hCol, err = mgr.OpenCollection("h")
+		if err != nil {
+			t.Fatalf("OpenCollection(h) after RESET: %v", err)
+		}
+		if got := hCol.Meta().Options.ColumnStore.BalanceProfile; got != collections.CompressionBalanceAuto {
+			t.Fatalf("hybrid Meta().BalanceProfile after RESET = %s, want auto", got)
+		}
+		if _, err := db.Exec(`COMPACT TABLE h`); err != nil {
+			t.Fatalf("COMPACT TABLE h after RESET: %v", err)
+		}
+		hPartsReset, err := hCol.InspectTypedColumnPartMetadata(ctx)
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata(h) after RESET: %v", err)
+		}
+		wantAutoL1 := uint8(collections.CompressionBalanceBalancedPreferFast)
+		for i, p := range hPartsReset {
+			if !p.HasPolicyStamp || p.PolicyProfileCode != wantAutoL1 {
+				t.Fatalf("hybrid part %d after RESET stamp=(present=%v code=%d), want (true, %d)", i, p.HasPolicyStamp, p.PolicyProfileCode, wantAutoL1)
+			}
+		}
+	})
+
+	t.Run("tx_create_drop_sidecar_cleanup_and_declared_types", func(t *testing.T) {
+		db, _ := openCachedLeafLogSQLDB(t)
+
+		// Transactional CREATE TABLE records explicit profile only on commit.
+		txCommit, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx commit: %v", err)
+		}
+		if _, err := txCommit.Exec(`CREATE TABLE tx_row (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("tx CREATE TABLE tx_row: %v", err)
+		}
+		if err := txCommit.Commit(); err != nil {
+			t.Fatalf("commit tx_row: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "tx_row"); !strings.Contains(ddl, "read_latency") {
+			t.Fatalf("tx_row SHOW CREATE TABLE = %q, want read_latency", ddl)
+		}
+
+		// Rolled-back CREATE TABLE must NOT leak profile into sidecar.
+		txRollback, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx rollback: %v", err)
+		}
+		if _, err := txRollback.Exec(`CREATE TABLE tx_rb (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json', compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("tx CREATE TABLE tx_rb: %v", err)
+		}
+		if err := txRollback.Rollback(); err != nil {
+			t.Fatalf("rollback tx_rb: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE tx_rb (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("recreate tx_rb: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "tx_rb"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("recreated tx_rb leaked rolled-back profile: %q", ddl)
+		}
+
+		// Transactional DROP TABLE cleans up sidecar so recreate starts clean.
+		txDrop, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx drop: %v", err)
+		}
+		if _, err := txDrop.Exec(`DROP TABLE tx_row`); err != nil {
+			t.Fatalf("tx DROP TABLE tx_row: %v", err)
+		}
+		if err := txDrop.Commit(); err != nil {
+			t.Fatalf("commit tx drop: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE tx_row (id BIGINT, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("recreate tx_row: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "tx_row"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("recreated tx_row resurrected stale profile after tx DROP: %q", ddl)
+		}
+
+		// Direct DROP TABLE cleans up sidecar so recreate starts clean.
+		if _, err := db.Exec(`CREATE TABLE direct_row (id BIGINT PRIMARY KEY, tag TEXT) ENGINE = row WITH (compression_profile = 'read_latency')`); err != nil {
+			t.Fatalf("CREATE TABLE direct_row: %v", err)
+		}
+		if _, err := db.Exec(`DROP TABLE direct_row`); err != nil {
+			t.Fatalf("DROP TABLE direct_row: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE direct_row (id BIGINT PRIMARY KEY, tag TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("recreate direct_row: %v", err)
+		}
+		if ddl := showCreateTableDDL(t, db, "direct_row"); strings.Contains(ddl, "compression_profile") {
+			t.Fatalf("recreated direct_row resurrected stale profile after DROP: %q", ddl)
+		}
+
+		// DATE, UUID, and TIMESTAMPTZ DeclaredType preservation across SHOW CREATE TABLE and LIKE.
+		if _, err := db.Exec(`CREATE TABLE t_types (id BIGINT PRIMARY KEY, d DATE, u UUID, ts TIMESTAMPTZ) ENGINE = hybrid`); err != nil {
+			t.Fatalf("CREATE TABLE t_types: %v", err)
+		}
+		typesDDL := strings.ToUpper(showCreateTableDDL(t, db, "t_types"))
+		for _, want := range []string{"DATE", "UUID", "TIMESTAMPTZ"} {
+			if !strings.Contains(typesDDL, want) {
+				t.Fatalf("t_types SHOW CREATE TABLE missing %s: %q", want, typesDDL)
+			}
+		}
+		if _, err := db.Exec(`CREATE TABLE t_types_like (LIKE t_types INCLUDING ALL) ENGINE = hybrid`); err != nil {
+			t.Fatalf("CREATE TABLE t_types_like: %v", err)
+		}
+		likeDDL := strings.ToUpper(showCreateTableDDL(t, db, "t_types_like"))
+		for _, want := range []string{"DATE", "UUID", "TIMESTAMPTZ"} {
+			if !strings.Contains(likeDDL, want) {
+				t.Fatalf("t_types_like SHOW CREATE TABLE missing %s: %q", want, likeDDL)
+			}
+		}
+		// DATE and TIMESTAMPTZ DeclaredType preservation on ENGINE = column as well.
+		if _, err := db.Exec(`CREATE TABLE t_col_types (id BIGINT, d DATE, ts TIMESTAMPTZ) ENGINE = column`); err != nil {
+			t.Fatalf("CREATE TABLE t_col_types: %v", err)
+		}
+		colTypesDDL := strings.ToUpper(showCreateTableDDL(t, db, "t_col_types"))
+		for _, want := range []string{"DATE", "TIMESTAMPTZ"} {
+			if !strings.Contains(colTypesDDL, want) {
+				t.Fatalf("t_col_types SHOW CREATE TABLE missing %s: %q", want, colTypesDDL)
+			}
+		}
+		if _, err := db.Exec(`CREATE TABLE t_col_types_like (LIKE t_col_types INCLUDING ALL) ENGINE = column`); err != nil {
+			t.Fatalf("CREATE TABLE t_col_types_like: %v", err)
+		}
+		colLikeDDL := strings.ToUpper(showCreateTableDDL(t, db, "t_col_types_like"))
+		for _, want := range []string{"DATE", "TIMESTAMPTZ"} {
+			if !strings.Contains(colLikeDDL, want) {
+				t.Fatalf("t_col_types_like SHOW CREATE TABLE missing %s: %q", want, colLikeDDL)
+			}
+		}
+	})
+
 	t.Run("invalid_profile_and_dsn_fail_closed", func(t *testing.T) {
 		db, mgr := openCachedLeafLogSQLDB(t)
 		if _, err := db.Exec(`CREATE TABLE bad_prof (id BIGINT) ENGINE = column WITH (compression_profile = 'bogus')`); err == nil {
@@ -312,19 +577,37 @@ func TestSQL_CompressionProfileCreateAlterShowLikePartitionCompactAndDSN(t *test
 			t.Fatalf("expected error for conflicting compression_profile and compression_goal")
 		}
 
-		// Invalid DSN fails closed before creating the directory.
-		badDir := filepath.Join(t.TempDir(), "should-not-exist")
-		badDB, err := stdsql.Open("treedb", fmt.Sprintf("file://%s?compression_profile=bogus", badDir))
-		if err == nil {
-			err = badDB.Ping()
-			_ = badDB.Close()
+		// Invalid DSN and duplicate conflicting DSN query keys fail closed before creating the directory.
+		for _, q := range []string{
+			"compression_profile=bogus",
+			"compression_profile=balanced&compression_profile=off",
+			"compression_goal=balanced&compression_goal=read_latency",
+		} {
+			badDir := filepath.Join(t.TempDir(), "should-not-exist")
+			badDB, err := stdsql.Open("treedb", fmt.Sprintf("file://%s?%s", badDir, q))
+			if err == nil {
+				err = badDB.Ping()
+				_ = badDB.Close()
+			}
+			if err == nil {
+				t.Fatalf("expected error for DSN query %q", q)
+			}
+			if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
+				t.Fatalf("invalid DSN %q should not create directory %s (statErr=%v)", q, badDir, statErr)
+			}
 		}
-		if err == nil {
-			t.Fatalf("expected error for invalid DSN compression_profile")
+
+		// Valid duplicate identical DSN query key succeeds.
+		dupOKDir := filepath.Join(t.TempDir(), "dup-ok-dsn")
+		dupOKDB, err := stdsql.Open("treedb", fmt.Sprintf("file://%s?compression_profile=balanced&compression_profile=balanced", dupOKDir))
+		if err != nil {
+			t.Fatalf("Open identical duplicate DSN: %v", err)
 		}
-		if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
-			t.Fatalf("invalid DSN should not create directory %s (statErr=%v)", badDir, statErr)
+		if err := dupOKDB.Ping(); err != nil {
+			_ = dupOKDB.Close()
+			t.Fatalf("Ping identical duplicate DSN: %v", err)
 		}
+		_ = dupOKDB.Close()
 
 		// Valid DSN propagates default compression_profile to new tables.
 		goodDir := filepath.Join(t.TempDir(), "good-dsn")

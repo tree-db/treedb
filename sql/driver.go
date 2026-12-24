@@ -734,20 +734,22 @@ func parseDSNQueryParams(rawQuery string) (collections.DocumentFormat, string, c
 	var hasProfile bool
 	var prevKey string
 	for _, key := range []string{"compression_profile", "compression_goal"} {
-		if !q.Has(key) {
+		vals, ok := q[key]
+		if !ok {
 			continue
 		}
-		raw := q.Get(key)
-		parsed, err := treedb.ParseCompressionBalanceProfile(raw)
-		if err != nil {
-			return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: invalid DSN %s %q: %w", key, raw, err)
+		for _, raw := range vals {
+			parsed, err := treedb.ParseCompressionBalanceProfile(raw)
+			if err != nil {
+				return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: invalid DSN %s %q: %w", key, raw, err)
+			}
+			if hasProfile && parsed != compProfile {
+				return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: conflicting DSN %s (%s) and %s (%s)", prevKey, compProfile, key, parsed)
+			}
+			compProfile = parsed
+			hasProfile = true
+			prevKey = key
 		}
-		if hasProfile && parsed != compProfile {
-			return "", "", collections.CompressionBalanceAuto, fmt.Errorf("treedb/sql: conflicting DSN %s (%s) and %s (%s)", prevKey, compProfile, key, parsed)
-		}
-		compProfile = parsed
-		hasProfile = true
-		prevKey = key
 	}
 	return format, durability, compProfile, nil
 }
@@ -866,6 +868,8 @@ type sqlConn struct {
 	txStagedCreateRefs        map[string]struct{}
 	txStagedSerial            map[string]map[string]int64
 	txTypeBindings            map[string]map[string]string
+	txCompressionProfilesTx   *collections.Transaction
+	txCompressionProfiles     map[string]collections.CompressionBalanceProfile
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool
 	txDeferredFKChecks        []deferredFKCheck

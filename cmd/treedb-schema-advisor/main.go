@@ -12,6 +12,11 @@ import (
 	"treedb.dev/internal/schemaadvisor"
 )
 
+var (
+	compareSchemasFn = schemaadvisor.CompareSchemas
+	runLoadTestFn    = schemaadvisor.RunLoadTest
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -303,7 +308,8 @@ func runAdvise(args []string) error {
 	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
 	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
-	if _, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal); err != nil {
+	bp, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(*schemaPath) == "" || strings.TrimSpace(*workloadPath) == "" {
@@ -325,10 +331,11 @@ func runAdvise(args []string) error {
 	}
 	var comp *schemaadvisor.ComparisonReport
 	if *verify {
-		comp, err = schemaadvisor.CompareSchemas(spec, advice.RecommendedSchema, wl, schemaadvisor.LoadTestOptions{
+		comp, err = compareSchemasFn(spec, advice.RecommendedSchema, wl, schemaadvisor.LoadTestOptions{
 			DefaultDocsPerCollection: *scale,
 			IterationsPerQuery:       *iters,
 			ForceFullScan:            *baselineFullScan,
+			BalanceProfile:           bp,
 		})
 		if err != nil {
 			return err
@@ -357,7 +364,8 @@ func runLoadTest(args []string) error {
 	compressionProfile := fs.String("compression-profile", "", "Semantic compression balance profile")
 	compressionGoal := fs.String("compression-goal", "", "Alias for -compression-profile")
 	_ = fs.Parse(args)
-	if _, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal); err != nil {
+	bp, _, err := parseCompressionProfileFlags(*compressionProfile, *compressionGoal)
+	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(*schemaPath) == "" || strings.TrimSpace(*workloadPath) == "" {
@@ -375,13 +383,14 @@ func runLoadTest(args []string) error {
 		DefaultDocsPerCollection: *scale,
 		IterationsPerQuery:       *iters,
 		ForceFullScan:            *baselineFullScan,
+		BalanceProfile:           bp,
 	}
 	if strings.TrimSpace(*comparePath) != "" {
 		cand, err := schemaadvisor.LoadSchemaFile(*comparePath)
 		if err != nil {
 			return err
 		}
-		comp, err := schemaadvisor.CompareSchemas(spec, cand, wl, opts)
+		comp, err := compareSchemasFn(spec, cand, wl, opts)
 		if err != nil {
 			return err
 		}
@@ -391,7 +400,7 @@ func runLoadTest(args []string) error {
 		fmt.Print(schemaadvisor.FormatComparisonMarkdown(comp))
 		return nil
 	}
-	rep, err := schemaadvisor.RunLoadTest(spec, wl, opts)
+	rep, err := runLoadTestFn(spec, wl, opts)
 	if err != nil {
 		return err
 	}

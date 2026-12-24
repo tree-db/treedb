@@ -89,6 +89,9 @@ type CompactedPartMetadataSummary struct {
 	ColumnCodecs           map[string]typedcolumn.Compression
 	HasColumnStats         bool
 	HasFullMinMax          bool
+	HasPolicyStamp         bool
+	PolicyProfileCode      uint8
+	PolicyTierCode         uint8
 	AggregateMetadataNames []string
 }
 
@@ -202,6 +205,9 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 					if err != nil {
 						return nil, err
 					}
+					summary.HasPolicyStamp = image.PolicyStamp.Present
+					summary.PolicyProfileCode = image.PolicyStamp.ProfileCode
+					summary.PolicyTierCode = image.PolicyStamp.TierCode
 					for _, section := range image.Sections {
 						if section.Kind == typedcolumn.ColumnPartImageSectionColumnData {
 							summary.ColumnCodecs[section.Column] = section.Compression

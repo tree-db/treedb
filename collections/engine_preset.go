@@ -144,7 +144,7 @@ func applyPresetColumnCompressionDefaults(colCfg *ColumnStoreConfig, balanceProf
 	}
 	colCfg.BalanceProfile = balanceProfile
 	colCfg.CompressionGoal = goal
-	if balanceProfile == CompressionBalanceOff || goal == CompressionGoalOff {
+	if goal == CompressionGoalOff {
 		colCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
 		colCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 		colCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone

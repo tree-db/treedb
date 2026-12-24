@@ -457,11 +457,12 @@ func (c *sqlConn) execCompact(ctx context.Context, stmt *MaintenanceStmt) (drive
 	case "exhaustive":
 		storageMode = backenddb.CompactStorageExhaustive
 	}
-	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+	if (meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled) || meta.Options.ColumnSidecars != nil {
 		compactOpts := collections.ColumnStoreCompactOptions{
-			MergeInsertOnlyParts: true,
-			GlobalSortMerge:      len(collections.CollectionOrderByColumns(meta)) > 0,
-			BalanceProfile:       targetProfile,
+			MergeInsertOnlyParts:   true,
+			GlobalSortMerge:        len(collections.CollectionOrderByColumns(meta)) > 0,
+			BalanceProfile:         targetProfile,
+			OverrideBalanceProfile: stmt.HasCompactBalanceProfile,
 		}
 		if _, err := col.ColumnStoreCompact(ctx, compactOpts); err != nil {
 			if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {

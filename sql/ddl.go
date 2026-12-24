@@ -138,6 +138,9 @@ func typedColumnDeclaredTypesByName(meta collections.CollectionMeta) map[string]
 }
 
 func lookupEffectiveTableCompressionProfile(mgr *collections.CollectionManager, meta collections.CollectionMeta) collections.CompressionBalanceProfile {
+	if meta.Options.ColumnStore != nil || meta.Options.ColumnSidecars != nil {
+		return metaCompressionBalanceProfile(meta)
+	}
 	if mgr != nil && meta.Name != "" && !isReservedInternalCollection(meta.Name) {
 		if col, err := mgr.OpenCollection(reservedCompressionProfilesCollection); err == nil {
 			if raw, gErr := col.Get([]byte(meta.Name)); gErr == nil && len(raw) > 0 {
@@ -150,7 +153,7 @@ func lookupEffectiveTableCompressionProfile(mgr *collections.CollectionManager, 
 			}
 		}
 	}
-	return metaCompressionBalanceProfile(meta)
+	return collections.CompressionBalanceAuto
 }
 
 func recordTableCompressionProfile(ctx context.Context, mgr *collections.CollectionManager, table string, profile collections.CompressionBalanceProfile) error {
@@ -291,6 +294,17 @@ func execAlterTableCompressionOptions(ctx context.Context, mgr *collections.Coll
 		if !p.AllowBypass {
 			return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
 		}
+	}
+	meta := col.Meta()
+	if meta.Options.ColumnStore != nil || meta.Options.ColumnSidecars != nil {
+		if err := col.SetBalanceProfile(ctx, targetProfile); err != nil {
+			return err
+		}
+		_ = deleteTableCompressionProfile(ctx, mgr, stmt.Table)
+		return nil
+	}
+	if targetProfile == collections.CompressionBalanceAuto {
+		return deleteTableCompressionProfile(ctx, mgr, stmt.Table)
 	}
 	return recordTableCompressionProfile(ctx, mgr, stmt.Table, targetProfile)
 }

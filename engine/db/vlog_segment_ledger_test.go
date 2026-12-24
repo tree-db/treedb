@@ -1307,6 +1307,118 @@ func TestValueLogSegmentLedger_SeedAndCatchUpUnderConcurrentCommits(t *testing.T
 	if !okPlan || liveBytesExt[fid1] != 404 || liveBytesExt[fid2] != 304 {
 		t.Fatalf("expected liveBytesValid and totals preserved after history extension: ok=%v bytes=%v", okPlan, liveBytesExt)
 	}
+
+	// Verify that a refs-only GC seed at the same verified live basis whose
+	// recoverable-only segment list exceeds the staging cap (2048) preserves
+	// the existing liveBytesValid=true ledger and exact totals instead of
+	// overwriting them with a refs-only seed.
+	overflowRec := make([]uint32, valueLogSegmentLedgerMaxStagedTotal+10)
+	for i := range overflowRec {
+		fid, err := valuelog.EncodeFileID(0, uint32(100+i))
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", i, err)
+		}
+		overflowRec[i] = fid
+	}
+	l.invalidate()
+	l.seed(seedBasis, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 2, liveBytes: 404, liveRecords: 1, maxGroupedOffset: 100, hasGrouped: true},
+	}, true)
+	finishScan5 := l.beginSeedScan()
+	seededOverflow := l.seedAndCatchUpWithRecoverable(
+		seedBasis,
+		map[uint32]valueLogSegmentTotals{
+			fid1: {liveRefs: 2},
+		},
+		false, // refs-only GC scan
+		2,
+		overflowRec,
+		idx,
+		seedBasis.commitSeq, seedBasis.userRootPageID, seedBasis.systemRootPageID,
+	)
+	finishScan5()
+	if seededOverflow {
+		t.Fatal("expected refs-only seed exceeding staging cap at same live basis to preserve existing ledger")
+	}
+	_, liveBytesKeep, _, okKeep := l.lookupPlanTotals(db, seedBasis, nil)
+	if !okKeep || liveBytesKeep[fid1] != 404 {
+		t.Fatalf("expected exact live-byte totals preserved when staging cap exceeded: ok=%v bytes=%v", okKeep, liveBytesKeep)
+	}
+}
+
+func TestValueLogSegmentLedger_ApplyFedGroupedRetireAndAppendSameSegmentFailsClosed(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	initPtrs := appendPointersInNewSegment(t, d.Dir(), 0, 1, 80_000, 1, func(i int) []byte {
+		return bytes.Repeat([]byte("grouped-retire-seed"), 16)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	fid := initPtrs[0].FileID
+
+	// Seed two keys pointing to a grouped frame at offset 128 in fid.
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("g/1"), page.ValuePtr{FileID: fid, Offset: 128, Length: page.ValuePtrMarkGrouped(300, 0)}); err != nil {
+		t.Fatalf("SetPointer g/1: %v", err)
+	}
+	if err := b.SetPointer([]byte("g/2"), page.ValuePtr{FileID: fid, Offset: 128, Length: page.ValuePtrMarkGrouped(300, 1)}); err != nil {
+		t.Fatalf("SetPointer g/2: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync initial: %v", err)
+	}
+	closeNoErr(t, b)
+
+	// Seed ledger with exact liveBytesValid=true at the current live basis.
+	snap1 := d.AcquireSnapshot()
+	basis, ok := captureValueLogSegmentLedgerBasis(snap1)
+	_ = snap1.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis(snap1) failed")
+	}
+	l := d.valueLogSegmentLedger()
+	l.seed(basis, map[uint32]valueLogSegmentTotals{
+		fid: {liveRefs: 2, liveBytes: 304, liveRecords: 1, maxGroupedOffset: 128, hasGrouped: true},
+	}, true)
+
+	// In ONE apply-fed commit, retire g/1 (grouped removal in fid) AND append a
+	// new grouped frame at a strictly higher offset (500 > 128) in the same
+	// still-live segment fid. hasGroupedRetire must fail liveBytesValid closed
+	// rather than taking the append-only path, while keeping liveRefs exact.
+	b2 := d.NewBatch().(*Batch)
+	if err := b2.Delete([]byte("g/1")); err != nil {
+		t.Fatalf("Delete g/1: %v", err)
+	}
+	if err := b2.SetPointer([]byte("g/3"), page.ValuePtr{FileID: fid, Offset: 500, Length: page.ValuePtrMarkGrouped(200, 0)}); err != nil {
+		t.Fatalf("SetPointer g/3: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		t.Fatalf("WriteSync mixed grouped retire+append: %v", err)
+	}
+	closeNoErr(t, b2)
+
+	snap2 := d.AcquireSnapshot()
+	basis2, ok := captureValueLogSegmentLedgerBasis(snap2)
+	_ = snap2.Close()
+	if !ok {
+		t.Fatal("captureValueLogSegmentLedgerBasis(snap2) failed")
+	}
+	if _, _, _, ok := l.lookupPlanTotals(d, basis2, nil); ok {
+		t.Fatal("expected liveBytesValid=false after apply-fed grouped retire+append in same still-live segment")
+	}
+	live, _, ok := l.lookupGCLiveAndRecoverable(d, basis2, nil, basis2.commitSeq, false, false)
+	if !ok {
+		t.Fatal("expected lookupGCLiveAndRecoverable to remain valid after grouped retire+append")
+	}
+	if _, stillLive := live[fid]; !stillLive {
+		t.Fatalf("expected fid=%d still live after retiring 1 and adding 1 grouped pointer, got %v", fid, live)
+	}
+	l.mu.Lock()
+	gotRefs := l.totals[fid].liveRefs
+	l.mu.Unlock()
+	if gotRefs != 2 {
+		t.Fatalf("expected liveRefs[%d]=2 after retiring 1 and adding 1 grouped pointer, got %d", fid, gotRefs)
+	}
 }
 
 func TestValueLogRefTracker_EnabledForOuterLeafDB(t *testing.T) {

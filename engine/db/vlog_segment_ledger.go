@@ -656,15 +656,18 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		}
 	}
 
-	// When a refs-only GC scan only extends older recoverable history on an
-	// already-valid ledger at the exact verified live basis (even if concurrent
-	// writes advanced the ledger during the scan), merge the older coverage
-	// without replacing current totals, liveBytesValid, or newer retirements.
+	// When a refs-only GC scan matches an already-valid ledger at the exact
+	// verified live basis (even if concurrent writes advanced the ledger during
+	// the scan), either merge strictly older recoverable history without
+	// replacing current totals/liveBytesValid, or preserve the existing ledger
+	// when history could not be extended within the staging cap.
 	if !liveBytesValid && prevValid && prevBasis.incarnation.samePhysical(seedBasis.incarnation) &&
 		prevBasis.commitSeq == viewCommitSeq &&
 		prevBasis.userRootPageID == viewUserRootID &&
-		prevBasis.systemRootPageID == viewSysRootID &&
-		nextMinTracked < prevMinTracked {
+		prevBasis.systemRootPageID == viewSysRootID {
+		if nextMinTracked >= prevMinTracked {
+			return false
+		}
 		mergedStaged := append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...)
 		for _, s := range prevStaged {
 			if s.lastReachableCommitSeq >= seedBasis.commitSeq {

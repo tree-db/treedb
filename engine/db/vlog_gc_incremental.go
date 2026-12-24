@@ -1507,10 +1507,11 @@ func (db *DB) buildValueLogRefDeltaWithOptions(p *pager.Pager, rootID uint64, ba
 					}
 				}
 				delta.addByteDelta(fileID, valueLogByteDelta{
-					bytes:      deltaBytes,
-					records:    -int64(count),
-					hasGrouped: hasGrouped,
-					unknownLen: unknownLen,
+					bytes:            deltaBytes,
+					records:          -int64(count),
+					hasGrouped:       hasGrouped,
+					hasGroupedRetire: hasGrouped,
+					unknownLen:       unknownLen,
 				})
 			}
 			return true

@@ -620,6 +620,33 @@ func (n *Node) GetInternalEntryView(index uint16) (key []byte, childID uint64, e
 	return key, childRef.Page, nil
 }
 
+// ForEachInternalEntryRef visits every (key, childRef) entry of an internal
+// node in ascending order in O(N) time. The key slice passed to fn is a view
+// valid only for the duration of that callback invocation; callers that retain
+// keys must copy them.
+func (n *Node) ForEachInternalEntryRef(fn func(key []byte, childRef page.ChildRef) error) error {
+	if fn == nil {
+		return nil
+	}
+	if n.Type() != page.PageTypeInternal {
+		return ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.forEachInternalPrefixEntryRef(fn)
+	}
+	count := n.Count()
+	for i := uint16(0); i < count; i++ {
+		keyView, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return err
+		}
+		if err := fn(keyView, childRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (n *Node) GetInternalEntryRefView(index uint16) (key []byte, childRef page.ChildRef, err error) {
 	if n.internalPrefixCompressed() {
 		return n.getInternalPrefixEntryRefView(index)

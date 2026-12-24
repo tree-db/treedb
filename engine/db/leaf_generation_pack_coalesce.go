@@ -19,6 +19,25 @@ import (
 // coalescing.
 var leafGenerationPackCoalesceDisabled atomic.Bool
 
+// leafGenerationCoalesceReadBatchHook allows regression tests to observe
+// exactly which LeafLogPtrs planHeight1InternalCoalescing reads.
+var leafGenerationCoalesceReadBatchHook struct {
+	mu sync.Mutex
+	fn func(ptrs []page.LeafLogPtr)
+}
+
+func registerLeafGenerationCoalesceReadBatchHook(fn func(ptrs []page.LeafLogPtr)) func() {
+	leafGenerationCoalesceReadBatchHook.mu.Lock()
+	prev := leafGenerationCoalesceReadBatchHook.fn
+	leafGenerationCoalesceReadBatchHook.fn = fn
+	leafGenerationCoalesceReadBatchHook.mu.Unlock()
+	return func() {
+		leafGenerationCoalesceReadBatchHook.mu.Lock()
+		leafGenerationCoalesceReadBatchHook.fn = prev
+		leafGenerationCoalesceReadBatchHook.mu.Unlock()
+	}
+}
+
 // SetLeafGenerationPackCoalesceDisabledForTest toggles sparse outer-leaf
 // coalescing during LeafGenerationPack for A/B benchmarks and tests.
 func SetLeafGenerationPackCoalesceDisabledForTest(disabled bool) func() {
@@ -484,6 +503,8 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 	return out, nil
 }
 
+var errHeight1NeedsRewrite = errors.New("height1 needs rewrite")
+
 // planHeight1InternalCoalescing inspects a height-1 internal node n, coalesces
 // any contiguous sparse outer-leaf runs (<67% full) into dense 4 KiB pages,
 // and appends all emitted leaf pages to pendingEmits (binding each emit to its
@@ -493,31 +514,54 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	if count == 0 {
 		return nil, false, nil
 	}
-	hasLeafLog := false
-	for i := uint16(0); i < count; i++ {
-		_, childRef, err := n.GetInternalEntryRefView(i)
-		if err != nil {
-			return nil, false, err
-		}
-		if childRef.Kind == page.ChildRefLeafLog {
-			hasLeafLog = true
-			break
-		}
-	}
-	if !hasLeafLog {
+	if !n.InternalLeafLogRefsEnabled() {
 		return nil, false, nil
 	}
 
-	origEntries := make([]internalRewriteEntry, int(count))
-	for i := uint16(0); i < count; i++ {
-		keyView, childRef, err := n.GetInternalEntryRefView(i)
-		if err != nil {
-			return nil, true, err
+	// Fast zero-alloc pre-scan: in height-1 internal nodes whose children are
+	// all LeafLog refs, if no child is remapped or selected as a primary rewrite
+	// source, the node is guaranteed untouched — skip copying all separator keys
+	// and allocating origEntries completely.
+	budgetExhausted := func() bool {
+		return c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0
+	}
+	needsRewrite := false
+	budgetDone := budgetExhausted()
+	var dummyStack []uint64
+	err := n.WalkInternalChildren(&dummyStack, func(ptr page.LeafLogPtr) error {
+		if _, ok := c.lookupLeafPtrRemap(ptr); ok {
+			needsRewrite = true
+			return errHeight1NeedsRewrite
 		}
-		origEntries[int(i)] = internalRewriteEntry{
+		if budgetDone {
+			return nil
+		}
+		shouldRewrite, err := c.shouldRewriteLeafRef(ptr)
+		if err != nil {
+			return err
+		}
+		if shouldRewrite {
+			needsRewrite = true
+			return errHeight1NeedsRewrite
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errHeight1NeedsRewrite) {
+		return nil, false, err
+	}
+	if !needsRewrite && (!allowRecursiveChildren || len(dummyStack) == 0) {
+		return &prepackedHeight1Node{changed: false}, true, nil
+	}
+
+	origEntries := make([]internalRewriteEntry, 0, int(count))
+	if err := n.ForEachInternalEntryRef(func(keyView []byte, childRef page.ChildRef) error {
+		origEntries = append(origEntries, internalRewriteEntry{
 			key: append([]byte(nil), keyView...),
 			ref: childRef,
-		}
+		})
+		return nil
+	}); err != nil {
+		return nil, true, err
 	}
 
 	h1 := &prepackedHeight1Node{
@@ -541,9 +585,6 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		em.targetNode = h1
 		*pendingEmits = append(*pendingEmits, em)
 		h1.pendingCount++
-	}
-	budgetExhausted := func() bool {
-		return c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0
 	}
 	allowCrossGen := !c.fencedRebase && c.sourceChunks == nil && c.maxCopiedBytes == 0 && len(c.absorbableGenByFile) > 0
 	classifyLeafRef := func(ptr page.LeafLogPtr) (isPrimary bool, isCrossGen bool, err error) {
@@ -648,27 +689,75 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			return allowCrossGen && runIsCrossGen[idx]
 		}
 		runPtrs := make([]page.LeafLogPtr, runLen)
+		primaryIndices := make([]int, 0, runLen)
 		for j := 0; j < runLen; j++ {
 			runPtrs[j] = origEntries[runStart+j].ref.Log
+			if !isCrossGenAt(j) {
+				primaryIndices = append(primaryIndices, j)
+			}
 		}
-		rawPages, err := c.readLeafPagesBatch(runPtrs)
-		if err != nil {
-			return nil, true, err
-		}
+
+		rawPages := make([][]byte, runLen)
 		freeSpaces := make([]int, runLen)
 		entryCounts := make([]uint16, runLen)
 		sparse := make([]bool, runLen)
-		for j := 0; j < runLen; j++ {
-			leafNode := node.NewNodeView(rawPages[j])
-			if leafNode.Type() != page.PageTypeLeaf {
-				return nil, true, fmt.Errorf("leaf coalesce: unexpected leaf page type %d", leafNode.Type())
+		loaded := make([]bool, runLen)
+
+		loadIndices := func(indices []int, copyPages bool) error {
+			if len(indices) == 0 {
+				return nil
 			}
-			freeSpaces[j] = leafNode.FreeSpace()
-			entryCounts[j] = leafNode.Count()
-			sparse[j] = freeSpaces[j] > outerLeafCoalesceSparseFreeSpaceThreshold
+			ptrs := make([]page.LeafLogPtr, len(indices))
+			for k, idx := range indices {
+				ptrs[k] = runPtrs[idx]
+			}
+			leafGenerationCoalesceReadBatchHook.mu.Lock()
+			hook := leafGenerationCoalesceReadBatchHook.fn
+			leafGenerationCoalesceReadBatchHook.mu.Unlock()
+			if hook != nil {
+				hook(ptrs)
+			}
+			pages, err := c.readLeafPagesBatch(ptrs)
+			if err != nil {
+				return err
+			}
+			// readLeafPagesBatch reuses c.leafBatchArena across calls; when
+			// loading a mixed run in multiple waves, copy each wave into an
+			// owned slab so later waves never overwrite earlier rawPages slices.
+			var slab []byte
+			if copyPages {
+				totalBytes := 0
+				for _, p := range pages {
+					totalBytes += len(p)
+				}
+				slab = make([]byte, totalBytes)
+			}
+			slabOff := 0
+			for k, idx := range indices {
+				raw := pages[k]
+				leafNode := node.NewNodeView(raw)
+				if leafNode.Type() != page.PageTypeLeaf {
+					return fmt.Errorf("leaf coalesce: unexpected leaf page type %d", leafNode.Type())
+				}
+				if copyPages {
+					end := slabOff + len(raw)
+					copy(slab[slabOff:end], raw)
+					raw = slab[slabOff:end:end]
+					slabOff = end
+				}
+				rawPages[idx] = raw
+				freeSpaces[idx] = leafNode.FreeSpace()
+				entryCounts[idx] = leafNode.Count()
+				sparse[idx] = freeSpaces[idx] > outerLeafCoalesceSparseFreeSpaceThreshold
+				loaded[idx] = true
+			}
+			return nil
 		}
 
 		canPairMerge := func(a, b int) bool {
+			if !loaded[a] || !loaded[b] {
+				return false
+			}
 			if sparse[a] && sparse[b] {
 				return true
 			}
@@ -676,6 +765,64 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				return leafPageUsedBytes(freeSpaces[a])+leafPageUsedBytes(freeSpaces[b]) <= page.PageSize-outerLeafCoalesceMergeSlackBytes
 			}
 			return false
+		}
+
+		if len(primaryIndices) == runLen {
+			// Pure primary run: read the full run in one batch.
+			allIdx := make([]int, runLen)
+			for j := 0; j < runLen; j++ {
+				allIdx[j] = j
+			}
+			if err := loadIndices(allIdx, false); err != nil {
+				return nil, true, err
+			}
+		} else {
+			// Mixed primary + cross-gen run: read primary leaves first, then
+			// lazily wave-expand into adjacent cross-gen neighbors only where a
+			// primary leaf can actually coalesce, avoiding decompressing dense
+			// distant cross-gen leaves that will pass through untouched.
+			if err := loadIndices(primaryIndices, true); err != nil {
+				return nil, true, err
+			}
+			const maxMergeableDenseUsed = page.PageSize - outerLeafCoalesceMergeSlackBytes - node.NodeHeaderSize
+			frontier := make([]int, 0, len(primaryIndices))
+			for _, j := range primaryIndices {
+				if sparse[j] || leafPageUsedBytes(freeSpaces[j]) <= maxMergeableDenseUsed {
+					frontier = append(frontier, j)
+				}
+			}
+			queued := make([]bool, runLen)
+			for len(frontier) > 0 {
+				var wave []int
+				for _, j := range frontier {
+					if j > 0 && isCrossGenAt(j-1) && !loaded[j-1] && !queued[j-1] {
+						queued[j-1] = true
+						wave = append(wave, j-1)
+					}
+					if j+1 < runLen && isCrossGenAt(j+1) && !loaded[j+1] && !queued[j+1] {
+						queued[j+1] = true
+						wave = append(wave, j+1)
+					}
+				}
+				if len(wave) == 0 {
+					break
+				}
+				if err := loadIndices(wave, true); err != nil {
+					return nil, true, err
+				}
+				nextFrontier := frontier[:0]
+				for _, k := range wave {
+					if sparse[k] {
+						nextFrontier = append(nextFrontier, k)
+						continue
+					}
+					if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed &&
+						((k > 0 && canPairMerge(k-1, k)) || (k+1 < runLen && canPairMerge(k, k+1))) {
+						nextFrontier = append(nextFrontier, k)
+					}
+				}
+				frontier = nextFrontier
+			}
 		}
 
 		runHasNonEmptyPrimaryAfter := func(afterIdx int) bool {
@@ -689,10 +836,29 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 
 		h1.changed = true
 		for j := 0; j < runLen; {
+			if !loaded[j] {
+				appendOutEntry(origEntries[runStart+j])
+				j++
+				continue
+			}
 			if j+1 < runLen && canPairMerge(j, j+1) {
 				gEnd := j + 2
 				for gEnd < runLen && (sparse[gEnd] || canPairMerge(gEnd-1, gEnd)) {
 					gEnd++
+				}
+				groupHasPrimary := false
+				for g := j; g < gEnd; g++ {
+					if !isCrossGenAt(g) {
+						groupHasPrimary = true
+						break
+					}
+				}
+				if !groupHasPrimary {
+					for g := j; g < gEnd; g++ {
+						appendOutEntry(origEntries[runStart+g])
+					}
+					j = gEnd
+					continue
 				}
 				packedPages, packedSeps, err := c.packSparseLeafGroup(rawPages[j:gEnd])
 				if err != nil {
@@ -945,23 +1111,11 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 			base, _ := directory.Base()
 			return walk(base.Ref.Page)
 		case page.PageTypeInternal:
-			// Check if this is a height-1 internal node (has LeafLog children)
-			// or a higher internal node.
 			count := n.Count()
-			hasLeafLog := false
-			hasPageChild := false
-			for i := uint16(0); i < count; i++ {
-				_, childRef, err := n.GetInternalEntryRefView(i)
-				if err != nil {
-					return err
-				}
-				if childRef.Kind == page.ChildRefLeafLog {
-					hasLeafLog = true
-				} else {
-					hasPageChild = true
-				}
+			if count == 0 {
+				return nil
 			}
-			if hasLeafLog && !hasPageChild {
+			if n.InternalLeafLogRefsEnabled() {
 				h1, handled, err := c.planHeight1InternalCoalescing(&n, false, &pending)
 				if err != nil {
 					return err
@@ -982,18 +1136,7 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 				}
 				return nil
 			}
-			for i := uint16(0); i < count; i++ {
-				_, childRef, err := n.GetInternalEntryRefView(i)
-				if err != nil {
-					return err
-				}
-				if childRef.Kind != page.ChildRefLeafLog {
-					if err := walk(childRef.Page); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
+			return n.ForEachInternalChildID(walk)
 		default:
 			return nil
 		}

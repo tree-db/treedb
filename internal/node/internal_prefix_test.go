@@ -787,3 +787,60 @@ func TestBuilderInternalBaseDeltaOnlyBorrowsBaseEntries(t *testing.T) {
 		t.Fatalf("InternalBaseDelta builder erroneously borrowed internalPrefixFilesPool")
 	}
 }
+
+func TestForEachInternalEntryRef_MatchesGetInternalEntryRefView(t *testing.T) {
+	for _, leafRefs := range []bool{false, true} {
+		name := "page_refs"
+		if leafRefs {
+			name = "leaf_log_refs"
+		}
+		t.Run(name, func(t *testing.T) {
+			buf := make([]byte, page.PageSize)
+			b := NewBuilderWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			})
+			defer b.ReleaseScratch()
+			b.SetPageID(11)
+			const nEntries = 48 // crosses multiple 16-entry restart intervals
+			for i := 0; i < nEntries; i++ {
+				key := []byte(fmt.Sprintf("tenant/prefix/%04d/suffix", i))
+				var ref page.ChildRef
+				if leafRefs {
+					ref = page.LeafLogChildRef(page.LeafLogPtr{
+						FileID:           uint32(10 + i/10),
+						Offset:           uint64(64 + i*128),
+						RecordLengthHint: 128,
+					})
+				} else {
+					ref = page.PageChildRef(uint64(1000 + i*3))
+				}
+				if err := b.AddInternalChildRef(key, ref); err != nil {
+					t.Fatalf("AddInternalChildRef %d: %v", i, err)
+				}
+			}
+			n := b.Finish()
+			var gotKeys [][]byte
+			var gotRefs []page.ChildRef
+			if err := n.ForEachInternalEntryRef(func(k []byte, ref page.ChildRef) error {
+				gotKeys = append(gotKeys, append([]byte(nil), k...))
+				gotRefs = append(gotRefs, ref)
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachInternalEntryRef: %v", err)
+			}
+			if len(gotKeys) != nEntries {
+				t.Fatalf("visited %d entries, want %d", len(gotKeys), nEntries)
+			}
+			for i := 0; i < nEntries; i++ {
+				wantKey, wantRef, err := n.GetInternalEntryRefView(uint16(i))
+				if err != nil {
+					t.Fatalf("GetInternalEntryRefView(%d): %v", i, err)
+				}
+				if !bytes.Equal(gotKeys[i], wantKey) || gotRefs[i] != wantRef {
+					t.Fatalf("entry %d mismatch: got (%q, %+v) want (%q, %+v)", i, gotKeys[i], gotRefs[i], wantKey, wantRef)
+				}
+			}
+		})
+	}
+}

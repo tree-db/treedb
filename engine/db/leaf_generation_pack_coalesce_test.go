@@ -1662,3 +1662,103 @@ func TestOuterLeafCoalesce_CrossGenBasisMergeProtectsAbsorbedSibling(t *testing.
 		t.Fatal("expected retiring absorbed sibling gen2 to fail leafGenerationPackSourceGenerationsMatch")
 	}
 }
+
+func TestOuterLeafCoalesce_PrimaryFirstSkipsDistantDenseCrossGenReads(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	// Build 1 sparse gen0 leaf followed by 20 dense gen1 leaves in a single
+	// height-1 internal node. Packing gen0 should read gen0's 1 primary leaf
+	// plus at most its 1 immediate dense gen1 neighbor — NEVER the 19 distant
+	// dense gen1 leaves.
+	specs := make([]interleavedLeafSpec, 0, 21)
+	specs = append(specs, interleavedLeafSpec{
+		genIndex: 0,
+		entries: []struct {
+			key string
+			val []byte
+		}{{key: "a/0000/00", val: makeCoalesceTestValue('1', 390)}},
+	})
+	vDense := makeCoalesceTestValue('D', 390)
+	for g := 1; g <= 20; g++ {
+		var ents []struct {
+			key string
+			val []byte
+		}
+		for j := 0; j < 9; j++ {
+			ents = append(ents, struct {
+				key string
+				val []byte
+			}{key: fmt.Sprintf("b/%04d/%02d", g, j), val: vDense})
+		}
+		specs = append(specs, interleavedLeafSpec{genIndex: 1, entries: ents})
+	}
+
+	db, leafLog, rawIDs, _, gens, _ := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1 := gens[0]
+
+	_, preByFile, prePtrsByFile, preH1 := collectHeight1LeafPtrsByFileID(t, db)
+	if preH1 != 1 || preByFile[raw1] != 1 || preByFile[raw2] != 20 {
+		t.Fatalf("unexpected fixture layout: h1=%d byFile=%v", preH1, preByFile)
+	}
+
+	var readPrimary, readCrossGen int
+	restoreHook := registerLeafGenerationCoalesceReadBatchHook(func(ptrs []page.LeafLogPtr) {
+		for _, p := range ptrs {
+			if p.FileID == raw1 {
+				readPrimary++
+			} else if p.FileID == raw2 {
+				readCrossGen++
+			}
+		}
+	})
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+
+	if readPrimary != 1 {
+		t.Fatalf("expected exactly 1 primary leaf read, got %d", readPrimary)
+	}
+	if readCrossGen > 1 {
+		t.Fatalf("expected primary-first expansion to read <=1 immediate dense cross-gen neighbor (not all 20), got %d", readCrossGen)
+	}
+	_, postByFile, postPtrsByFile, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 || postByFile[raw2] != 20 {
+		t.Fatalf("unexpected post-pack leaf counts: %v", postByFile)
+	}
+	for i := range prePtrsByFile[raw2] {
+		if prePtrsByFile[raw2][i] != postPtrsByFile[raw2][i] {
+			t.Fatalf("dense gen2 pointer %d unexpectedly changed", i)
+		}
+	}
+}

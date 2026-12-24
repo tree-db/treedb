@@ -728,6 +728,60 @@ func (n *Node) walkInternalPrefixChildren(stack *[]uint64, visit func(page.LeafL
 	return nil
 }
 
+func (n *Node) forEachInternalPrefixEntryRef(fn func(key []byte, ref page.ChildRef) error) error {
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return err
+	}
+	if m.count == 0 {
+		return nil
+	}
+	data := n.data
+	limit := m.streamEnd
+	pos := m.streamStart
+	var st internalPrefixChildDecodeState
+	keyBuf := n.keyScratch[:0]
+	for i := 0; i < m.count; i++ {
+		isRestart := i%internalPrefixRestartInterval == 0
+		sLen := 0
+		if isRestart {
+			r := i / internalPrefixRestartInterval
+			restartOff := int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+			if restartOff < m.streamStart || restartOff >= m.streamEnd || restartOff != pos {
+				return ErrCorruptedNode
+			}
+		} else {
+			sv, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sv > uint64(len(keyBuf)) {
+				return ErrCorruptedNode
+			}
+			sLen = int(sv)
+			pos = npos
+		}
+		sufV, npos, ok := readUvarintFast(data, pos, limit)
+		if !ok || sufV > uint64(limit-npos) {
+			return ErrCorruptedNode
+		}
+		sufLen := int(sufV)
+		if n.fixedKeyScratch && sLen+sufLen > cap(keyBuf) {
+			return ErrCorruptedNode
+		}
+		keyBuf = append(keyBuf[:sLen], data[npos:npos+sufLen]...)
+		pos = npos + sufLen
+		ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		if derr != nil {
+			return derr
+		}
+		pos = np
+		if err := fn(keyBuf, ref); err != nil {
+			n.keyScratch = keyBuf
+			return err
+		}
+	}
+	n.keyScratch = keyBuf
+	return nil
+}
+
 func (n *Node) forEachInternalPrefixChildID(fn func(uint64) error) error {
 	m, err := n.parseInternalPrefixMeta()
 	if err != nil {

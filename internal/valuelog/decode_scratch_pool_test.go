@@ -191,6 +191,7 @@ func TestFileDecodeScratch_TrimsAfterPrimaryRefill(t *testing.T) {
 	t.Cleanup(drainDecodeScratchPoolsForTest)
 
 	f := &File{}
+	t.Cleanup(f.dropReadCaches)
 	f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	f.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes/2))
 	checkedOut := f.takeDecodeScratch(fileDecodeScratchRetainMaxBytes / 2)
@@ -210,6 +211,56 @@ func TestFileDecodeScratch_TrimsAfterPrimaryRefill(t *testing.T) {
 	f.addDecodeScratchStats(&stats)
 	if got := stats.FileRetainedBytes; got > fileDecodeScratchRetainMaxBytes {
 		t.Fatalf("file retained bytes=%d want <=%d", got, fileDecodeScratchRetainMaxBytes)
+	}
+}
+
+func TestFileDecodeScratch_BoundsGlobalRetentionAcrossManyFiles(t *testing.T) {
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+	beforeGlobal := fileDecodeScratchGlobalBytes.Load()
+
+	const numFiles = 128 // 128 * 128 KiB = 16 MiB > 8 MiB global cap
+	files := make([]*File, numFiles)
+	for i := range files {
+		files[i] = &File{}
+		files[i].releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			f.dropReadCaches()
+		}
+	})
+
+	var stats DecodeScratchStats
+	for _, f := range files {
+		f.addDecodeScratchStats(&stats)
+	}
+	if stats.FileRetainedBytes == 0 {
+		t.Fatal("expected some files to retain decode scratch within global cap")
+	}
+	if stats.FileRetainedBytes > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("total retained bytes across %d files=%d want <=%d", numFiles, stats.FileRetainedBytes, fileDecodeScratchGlobalMaxBytes)
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got > fileDecodeScratchGlobalMaxBytes {
+		t.Fatalf("fileDecodeScratchGlobalBytes=%d want <=%d", got, fileDecodeScratchGlobalMaxBytes)
+	}
+
+	// Dropping read caches releases all per-file reservations cleanly.
+	for _, f := range files {
+		f.dropReadCaches()
+	}
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("fileDecodeScratchGlobalBytes after dropReadCaches=%d want %d", got, beforeGlobal)
+	}
+
+	// Closed or zombie files must not retain scratch or consume global budget.
+	closedFile := &File{}
+	closedFile.closed.Store(true)
+	closedFile.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	zombieFile := &File{}
+	zombieFile.IsZombie.Store(true)
+	zombieFile.releaseDecodeScratch(make([]byte, 0, fileDecodeScratchRetainMaxBytes))
+	if got := fileDecodeScratchGlobalBytes.Load(); got != beforeGlobal {
+		t.Fatalf("closed/zombie files leaked global budget: got=%d want=%d", got, beforeGlobal)
 	}
 }
 

@@ -978,6 +978,29 @@ func extractRLSTenantValueBSON(doc []byte, field string) (string, bool) {
 
 var jsonUnicodeEscapeSeq = []byte(`\u`)
 
+// hasJSONSurrogateEscape reports whether b contains a JSON \uD8xx..\uDFxx
+// (case-insensitive) UTF-16 surrogate escape sequence — the exact escape class
+// that buger/jsonparser mis-decodes or rejects differently from encoding/json.
+func hasJSONSurrogateEscape(b []byte) bool {
+	for i := 0; i+4 <= len(b); {
+		idx := bytes.Index(b[i:], jsonUnicodeEscapeSeq)
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		if pos+4 <= len(b) {
+			h1 := b[pos+2]
+			h2 := b[pos+3]
+			if (h1 == 'd' || h1 == 'D') &&
+				((h2 >= '8' && h2 <= '9') || (h2 >= 'a' && h2 <= 'f') || (h2 >= 'A' && h2 <= 'F')) {
+				return true
+			}
+		}
+		i = pos + 2
+	}
+	return false
+}
+
 // unescapeJSONStringExact unescapes raw JSON string content (without outer
 // quotes) with exact encoding/json semantics: all UTF-16 surrogates (paired,
 // unpaired, or malformed pairs like \uD800xxDC00 / \uD800\uE000 / \uDC00\uDC00)

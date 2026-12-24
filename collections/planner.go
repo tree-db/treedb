@@ -3268,7 +3268,7 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	}
 	handled, err := scanStrictJSONObjectRootFields(document, runtimes, values)
 	if !handled {
-		if !utf8.Valid(document) || bytes.Contains(document, jsonUnicodeEscapeSeq) {
+		if !utf8.Valid(document) || hasJSONSurrogateEscape(document) {
 			return nil, false, nil
 		}
 		if !gjson.ValidBytes(document) {
@@ -4539,6 +4539,23 @@ func sortableFloat64Bits(value float64) uint64 {
 	return bits ^ (1 << 63)
 }
 
+func extendedJSONNumberMapString(m map[string]any) (field string, val string, ok bool, err error) {
+	if len(m) != 1 {
+		return "", "", false, nil
+	}
+	for k, raw := range m {
+		if !isExtendedJSONNumberField(k) {
+			return "", "", false, nil
+		}
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", "", true, fmt.Errorf("collections: extended JSON numeric wrapper %s must contain a string", k)
+		}
+		return k, s, true, nil
+	}
+	return "", "", false, nil
+}
+
 func indexInt64Value(value any) (int64, error) {
 	switch v := value.(type) {
 	case int32:
@@ -4547,6 +4564,20 @@ func indexInt64Value(value any) (int64, error) {
 		return v, nil
 	case json.Number:
 		return parseJSONInt64IndexValue(v.String())
+	case map[string]any:
+		field, raw, ok, err := extendedJSONNumberMapString(v)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			switch field {
+			case "$numberInt", "$numberLong":
+				return parseJSONInt64IndexValue(raw)
+			default:
+				return 0, fmt.Errorf("collections: indexed extended JSON value for type %q must be $numberInt or $numberLong, got %s", IndexValueInt64, field)
+			}
+		}
+		return 0, fmt.Errorf("collections: indexed value for type %q must be int64-compatible, got %T", IndexValueInt64, value)
 	default:
 		return 0, fmt.Errorf("collections: indexed value for type %q must be int64-compatible, got %T", IndexValueInt64, value)
 	}
@@ -4573,6 +4604,20 @@ func indexDoubleValue(value any) (float64, error) {
 		return int64IndexValueAsExactFloat64(v)
 	case json.Number:
 		return parseJSONDoubleIndexValue(v.String())
+	case map[string]any:
+		field, raw, ok, err := extendedJSONNumberMapString(v)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			switch field {
+			case "$numberInt", "$numberLong", "$numberDouble":
+				return parseJSONDoubleIndexValue(raw)
+			default:
+				return 0, fmt.Errorf("collections: indexed extended JSON value for type %q must be numeric, got %s", IndexValueDouble, field)
+			}
+		}
+		return 0, fmt.Errorf("collections: indexed value for type %q must be double-compatible, got %T", IndexValueDouble, value)
 	default:
 		return 0, fmt.Errorf("collections: indexed value for type %q must be double-compatible, got %T", IndexValueDouble, value)
 	}

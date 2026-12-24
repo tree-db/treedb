@@ -1050,13 +1050,12 @@ func TestRLS_DupKeyParity_UnpairedUTF16SurrogatesAndInvalidEscapes(t *testing.T)
 	colMeta.SetRLSPolicy(policy)
 
 	for _, exp := range []struct {
-		tenant  string
-		id      string
-		sum     int64
-		hasFFFD bool
+		tenant string
+		id     string
+		sum    int64
 	}{
-		{tenant: "t1", id: "m1", sum: 999, hasFFFD: false},
-		{tenant: tenantSurrogateCanon, id: "m2", sum: 555, hasFFFD: true},
+		{tenant: "t1", id: "m1", sum: 999},
+		{tenant: tenantSurrogateCanon, id: "m2", sum: 555},
 	} {
 		ctx := WithPrincipal(context.Background(), Principal{TenantID: exp.tenant})
 		if _, err := colMeta.GetContext(ctx, []byte(exp.id)); err != nil {
@@ -1066,32 +1065,6 @@ func TestRLS_DupKeyParity_UnpairedUTF16SurrogatesAndInvalidEscapes(t *testing.T)
 			{Op: ColumnMetadataAggCountStar},
 			{Op: ColumnMetadataAggSum, Column: "amount"},
 		})
-		if exp.hasFFFD {
-			// On RetainedPayloadFull JSON collections, principals containing
-			// U+FFFD fail closed on metadata-direct aggregates so pre-upgrade
-			// invalid-UTF-8 tenant dictionaries never diverge from retained docs.
-			if !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-				t.Fatalf("surrogate meta QueryColumnMetadataAggregates(%q) err=%v, want ErrColumnQueryPlanUnsupported", exp.tenant, err)
-			}
-			// Verify column store still extracted the canonical U+FFFD tenant via columnar scan.
-			var scanCnt, scanSum int64
-			if _, scanErr := colMeta.ScanProjectedColumnsParallel(ctx, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, b *ProjectedColumnBatch) error {
-				for r := 0; r < b.Rows; r++ {
-					if b.Visible != nil && !b.Visible[r] {
-						continue
-					}
-					scanCnt++
-					scanSum += b.Columns[0].Int64s[r]
-				}
-				return nil
-			}); scanErr != nil {
-				t.Fatalf("surrogate meta ScanProjectedColumnsParallel(%q): %v", exp.tenant, scanErr)
-			}
-			if scanCnt != 1 || scanSum != exp.sum {
-				t.Fatalf("surrogate meta ScanProjectedColumnsParallel(%q) got cnt=%d sum=%d, want 1/%d", exp.tenant, scanCnt, scanSum, exp.sum)
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatalf("surrogate meta QueryColumnMetadataAggregates(%q): %v", exp.tenant, err)
 		}
@@ -1457,14 +1430,20 @@ func TestRLS_DupKeyParity_MalformedSurrogatesAndInvalidUTF8AcrossAllPaths(t *tes
 	colFlatCS.SetRLSPolicy(policy)
 	for _, exp := range expectedCounts {
 		ctx := WithPrincipal(context.Background(), Principal{TenantID: exp.tenant})
-		// All expectedCounts tenants here contain U+FFFD or invalid UTF-8:
-		// RetainedPayloadFull metadata-direct aggregates must fail closed,
-		// while ScanProjectedColumnsParallel verifies exact canonical extraction.
-		if _, err := colFlatCS.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		// Oracle-free retained-document fallback returns exact GetContext-consistent
+		// aggregates even for U+FFFD / invalid-UTF-8 principals on RetainedPayloadFull JSON.
+		res, err := colFlatCS.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
 			{Op: ColumnMetadataAggCountStar},
 			{Op: ColumnMetadataAggSum, Column: "amount"},
-		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-			t.Fatalf("flatCS QueryColumnMetadataAggregates(%q) err=%v, want ErrColumnQueryPlanUnsupported", exp.tenant, err)
+		})
+		if err != nil {
+			t.Fatalf("flatCS QueryColumnMetadataAggregates(%q): %v", exp.tenant, err)
+		}
+		if res.Values[0].Int64 != exp.count {
+			t.Fatalf("flatCS QueryColumnMetadataAggregates(%q) cnt=%d, want %d", exp.tenant, res.Values[0].Int64, exp.count)
+		}
+		if exp.count > 0 && res.Values[1].Int64 != exp.sum {
+			t.Fatalf("flatCS QueryColumnMetadataAggregates(%q) sum=%d, want %d", exp.tenant, res.Values[1].Int64, exp.sum)
 		}
 		var scanCnt, scanSum int64
 		if _, err := colFlatCS.ScanProjectedColumnsParallel(ctx, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, b *ProjectedColumnBatch) error {
@@ -1522,11 +1501,18 @@ func TestRLS_DupKeyParity_MalformedSurrogatesAndInvalidUTF8AcrossAllPaths(t *tes
 	colNestedCS.SetRLSPolicy(policy)
 	for _, exp := range expectedCounts {
 		ctx := WithPrincipal(context.Background(), Principal{TenantID: exp.tenant})
-		if _, err := colNestedCS.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		res, err := colNestedCS.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
 			{Op: ColumnMetadataAggCountStar},
 			{Op: ColumnMetadataAggSum, Column: "amount"},
-		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-			t.Fatalf("nestedCS QueryColumnMetadataAggregates(%q) err=%v, want ErrColumnQueryPlanUnsupported", exp.tenant, err)
+		})
+		if err != nil {
+			t.Fatalf("nestedCS QueryColumnMetadataAggregates(%q): %v", exp.tenant, err)
+		}
+		if res.Values[0].Int64 != exp.count {
+			t.Fatalf("nestedCS QueryColumnMetadataAggregates(%q) cnt=%d, want %d", exp.tenant, res.Values[0].Int64, exp.count)
+		}
+		if exp.count > 0 && res.Values[1].Int64 != exp.sum {
+			t.Fatalf("nestedCS QueryColumnMetadataAggregates(%q) sum=%d, want %d", exp.tenant, res.Values[1].Int64, exp.sum)
 		}
 		var scanCnt, scanSum int64
 		if _, err := colNestedCS.ScanProjectedColumnsParallel(ctx, []string{"amount"}, ColumnarBatchScanOptions{EnforceRLS: true}, func(_ int, b *ProjectedColumnBatch) error {
@@ -1874,14 +1860,27 @@ func TestRLS_MetadataAggregates_RetainedFullJSONRejectsInvalidUTF8AndReplacement
 			},
 		},
 	})
+	// Flush two separate parts: part 1 for t1 (amount=100), part 2 for t2 (amount=500).
 	if _, err := col.InsertBatch(
 		[][]byte{[]byte("d1")},
 		[][]byte{[]byte(`{"tenant_id":"t1","amount":100}`)},
 	); err != nil {
-		t.Fatalf("InsertBatch: %v", err)
+		t.Fatalf("InsertBatch(t1): %v", err)
 	}
 	if err := col.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
+		t.Fatalf("Flush(t1): %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d2"), []byte("d3")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t2","amount":500}`),
+			[]byte(`{"tenant_id":"t1\uD800","amount":77}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(t2+fffd): %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush(t2+fffd): %v", err)
 	}
 	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 
@@ -1898,43 +1897,143 @@ func TestRLS_MetadataAggregates_RetainedFullJSONRejectsInvalidUTF8AndReplacement
 		t.Fatalf("QueryColumnMetadataAggregates(t1) got cnt=%d sum=%d parts=%d, want 1/100/1", resOK.Values[0].Int64, resOK.Values[1].Int64, resOK.PartsScanned)
 	}
 
-	// 2. Invalid-UTF-8 principal and U+FFFD-containing principal must fail closed.
-	for _, badTenant := range []string{"t1\xff", "t1\uFFFD"} {
-		ctxBad := WithPrincipal(context.Background(), Principal{TenantID: badTenant})
-		if _, err := col.QueryColumnMetadataAggregates(ctxBad, []ColumnMetadataAggSpec{
-			{Op: ColumnMetadataAggCountStar},
-		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-			t.Fatalf("QueryColumnMetadataAggregates(%q) err=%v, want ErrColumnQueryPlanUnsupported", badTenant, err)
-		}
+	// 2. U+FFFD-containing principal and invalid-UTF-8 principal fall back
+	// transparently to retained-document RLS (exact results, zero error oracle).
+	ctxFFFD := WithPrincipal(context.Background(), Principal{TenantID: "t1\uFFFD"})
+	resFFFD, err := col.QueryColumnMetadataAggregates(ctxFFFD, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+		{Op: ColumnMetadataAggMin, Column: "amount"},
+		{Op: ColumnMetadataAggMax, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1\\uFFFD): %v", err)
+	}
+	if resFFFD.Values[0].Int64 != 1 || resFFFD.Values[1].Int64 != 77 || resFFFD.Values[2].Int64 != 77 || resFFFD.Values[3].Int64 != 77 {
+		t.Fatalf("QueryColumnMetadataAggregates(t1\\uFFFD) got=%+v, want cnt=1 sum=77 min=77 max=77", resFFFD.Values)
+	}
+	ctxInvalid := WithPrincipal(context.Background(), Principal{TenantID: "t1\xff"})
+	resInvalid, err := col.QueryColumnMetadataAggregates(ctxInvalid, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1\\xff): %v", err)
+	}
+	if resInvalid.Values[0].Int64 != 0 {
+		t.Fatalf("QueryColumnMetadataAggregates(t1\\xff) cnt=%d, want 0", resInvalid.Values[0].Int64)
 	}
 
-	// 3. Part with pre-upgrade invalid-UTF-8 dictionary bounds must fail closed
-	// even when queried by a normal valid-UTF-8 principal.
+	// 3. Unrelated part with pre-upgrade invalid-UTF-8 tenant dictionary bounds
+	// must NOT expose an error oracle: valid tenant t1 and disjoint tenant t9
+	// both succeed via retained-document fallback with exact authorized results.
 	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanNoSidecars())
 	if err != nil {
 		t.Fatalf("prepareColumnPhysicalScanSnapshotView: %v", err)
 	}
 	defer closeView()
-	if len(view.TypedColumnPartRefs) == 0 {
-		t.Fatalf("expected non-empty TypedColumnPartRefs")
+	if len(view.TypedColumnPartRefs) < 2 {
+		t.Fatalf("expected >= 2 TypedColumnPartRefs, got %d", len(view.TypedColumnPartRefs))
 	}
-	cacheKey, ok := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, view.TypedColumnPartRefs[0].Ref, "tenant_id")
+	// Poison the second (t2/t1\uFFFD) part's cached tenant bounds with invalid UTF-8.
+	cacheKey, ok := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, view.TypedColumnPartRefs[1].Ref, "tenant_id")
 	if !ok {
 		t.Fatalf("expected cacheable columnMetaStringMinMaxCacheKeyForRef")
 	}
 	t.Cleanup(globalColumnMetaStringMinMaxCache.reset)
 	globalColumnMetaStringMinMaxCache.put(cacheKey, columnMetaStringMinMaxCacheVal{
-		rows:     1,
+		rows:     2,
 		granules: 1,
 		found:    true,
 		hasValue: true,
 		minStr:   "a\xff",
 		maxStr:   "z\xff",
 	})
-	if _, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+	resOracleFreeT1, err := col.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
 		{Op: ColumnMetadataAggCountStar},
-	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
-		t.Fatalf("QueryColumnMetadataAggregates(invalid-UTF-8 part bounds) err=%v, want ErrColumnQueryPlanUnsupported", err)
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t1 with invalid-UTF-8 unrelated part bounds) err=%v, want exact fallback", err)
+	}
+	if resOracleFreeT1.Values[0].Int64 != 1 || resOracleFreeT1.Values[1].Int64 != 100 {
+		t.Fatalf("QueryColumnMetadataAggregates(t1 invalid bounds fallback) got cnt=%d sum=%d, want 1/100", resOracleFreeT1.Values[0].Int64, resOracleFreeT1.Values[1].Int64)
+	}
+	ctxT9 := WithPrincipal(context.Background(), Principal{TenantID: "t9"})
+	resOracleFreeT9, err := col.QueryColumnMetadataAggregates(ctxT9, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(t9 with invalid-UTF-8 part bounds) err=%v, want 0 (no error oracle)", err)
+	}
+	if resOracleFreeT9.Values[0].Int64 != 0 {
+		t.Fatalf("QueryColumnMetadataAggregates(t9 invalid bounds fallback) cnt=%d, want 0", resOracleFreeT9.Values[0].Int64)
+	}
+
+	// 4. U+FFFD-containing configured tenant field name (rlsTenantCol) MUST
+	// bypass the tenant column dictionary (even when cached bounds claim a
+	// stale pre-upgrade value) and return exact GetContext-consistent rows.
+	const fffdField = "t\uFFFD"
+	colField := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_meta_fffd_field_path",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadFull,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_col", Path: fffdField, ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if _, err := colField.InsertBatch(
+		[][]byte{[]byte("f1")},
+		[][]byte{[]byte("{\"t\uFFFD\":\"t1\",\"t\xff\":\"t2\",\"amount\":42}")},
+	); err != nil {
+		t.Fatalf("InsertBatch(fffdField): %v", err)
+	}
+	if err := colField.Flush(); err != nil {
+		t.Fatalf("Flush(fffdField): %v", err)
+	}
+	// Simulate a pre-upgrade part whose dictionary claimed min=max="t1" instead of "t2".
+	fieldView, closeFieldView, err := colField.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepareColumnPhysicalScanSnapshotView(fffdField): %v", err)
+	}
+	defer closeFieldView()
+	if fKey, ok := columnMetaStringMinMaxCacheKeyForRef(fieldView.ColumnAssetRootDir, fieldView.TypedColumnPartRefs[0].Ref, "tenant_col"); ok {
+		globalColumnMetaStringMinMaxCache.put(fKey, columnMetaStringMinMaxCacheVal{
+			rows:     1,
+			granules: 1,
+			found:    true,
+			hasValue: true,
+			minStr:   "t1",
+			maxStr:   "t1",
+		})
+	}
+	colField.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: fffdField})
+
+	// Must bypass stale pre-upgrade dictionary and match GetContext (t1 sees 0, t2 sees 1/42).
+	resFieldT1, err := colField.QueryColumnMetadataAggregates(ctxT1, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+	})
+	if err != nil {
+		t.Fatalf("fffdField QueryColumnMetadataAggregates(t1): %v", err)
+	}
+	if resFieldT1.Values[0].Int64 != 0 {
+		t.Fatalf("fffdField QueryColumnMetadataAggregates(t1) cnt=%d, want 0 (must not trust stale pre-upgrade dictionary)", resFieldT1.Values[0].Int64)
+	}
+	ctxT2 := WithPrincipal(context.Background(), Principal{TenantID: "t2"})
+	resFieldT2, err := colField.QueryColumnMetadataAggregates(ctxT2, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "amount"},
+	})
+	if err != nil {
+		t.Fatalf("fffdField QueryColumnMetadataAggregates(t2): %v", err)
+	}
+	if resFieldT2.Values[0].Int64 != 1 || resFieldT2.Values[1].Int64 != 42 {
+		t.Fatalf("fffdField QueryColumnMetadataAggregates(t2) got cnt=%d sum=%d, want 1/42", resFieldT2.Values[0].Int64, resFieldT2.Values[1].Int64)
 	}
 }
 
@@ -2031,5 +2130,61 @@ func TestRowFieldProjector_FullJSONObjectScan_MalformedDocsAndDeferredSlotErrors
 		if len(res.Groups) != 1 || res.Groups[0].Int64 != 10 {
 			t.Fatalf("RunColumnAnalyticalQuery(plain malformed) groups=%+v, want error or sum=10 (never leaking bad1)", res.Groups)
 		}
+	}
+}
+
+func TestPlanner_ExtendedJSONNumericWrappersWithUnicodeAndSurrogateEscapes(t *testing.T) {
+	// 1. Ordinary ASCII \u escape alongside Extended JSON numeric wrappers stays
+	// on the fast ObjectEach path (ok=true) AND indexes cleanly.
+	runtimes := mustCompileIndexRuntimes(t, []IndexDefinition{
+		{Name: "idx_age", Field: "age", ValueType: IndexValueInt64},
+		{Name: "idx_score", Field: "score", ValueType: IndexValueDouble},
+		{Name: "idx_note", Field: "note", ValueType: IndexValueString},
+	})
+	opts := collectionOptions{documentFormat: DocumentFormatJSON}
+
+	docASCIIEsc := []byte(`{"age":{"$numberLong":"42"},"score":{"$numberDouble":"3.5"},"n\u006fte":"ok"}`)
+	var fastEnc indexEncodeArena
+	gotFast, okFast, err := orderedJSONRootIndexStateForDocumentFastPath(docASCIIEsc, runtimes, opts, &fastEnc)
+	if err != nil || !okFast {
+		t.Fatalf("orderedJSONRootIndexStateForDocumentFastPath(ASCII \\u + Extended JSON) ok=%v err=%v, want ok=true err=nil", okFast, err)
+	}
+	if len(gotFast.valuesAt(0)) != 1 || len(gotFast.valuesAt(1)) != 1 || len(gotFast.valuesAt(2)) != 1 {
+		t.Fatalf("fast path missing encoded values: age=%d score=%d note=%d", len(gotFast.valuesAt(0)), len(gotFast.valuesAt(1)), len(gotFast.valuesAt(2)))
+	}
+
+	// 2. Surrogate escape alongside Extended JSON numeric wrappers falls back
+	// to encoding/json (ok=false on fast path) AND still indexes Extended JSON
+	// $numberLong/$numberDouble cleanly via indexInt64Value / indexDoubleValue.
+	docSurrEsc := []byte(`{"age":{"$numberLong":"42"},"score":{"$numberDouble":"3.5"},"\uD800":"x","note":"ok"}`)
+	var surrFastEnc indexEncodeArena
+	_, okSurrFast, err := orderedJSONRootIndexStateForDocumentFastPath(docSurrEsc, runtimes, opts, &surrFastEnc)
+	if err != nil || okSurrFast {
+		t.Fatalf("orderedJSONRootIndexStateForDocumentFastPath(surrogate \\uD800) ok=%v err=%v, want ok=false err=nil", okSurrFast, err)
+	}
+
+	col := w2DupKeyOpenCol(t, &CollectionMeta{
+		Name: "w2_dupkey_extjson_unicode",
+		Indexes: []IndexDefinition{
+			{Name: "idx_age", Field: "age", ValueType: IndexValueInt64},
+			{Name: "idx_score", Field: "score", ValueType: IndexValueDouble},
+			{Name: "idx_note", Field: "note", ValueType: IndexValueString},
+		},
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("e1"), []byte("e2")},
+		[][]byte{docASCIIEsc, docSurrEsc},
+	); err != nil {
+		t.Fatalf("InsertBatch(extjson unicode + surrogate): %v", err)
+	}
+	cntAge, err := col.CountDocuments(context.Background(), DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "age", Op: FilterOpEq, Value: FieldInt64(42)}},
+	}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(age==42): %v", err)
+	}
+	if cntAge.Count != 2 {
+		t.Fatalf("CountDocuments(age==42) got=%d, want 2", cntAge.Count)
 	}
 }

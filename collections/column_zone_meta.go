@@ -382,12 +382,6 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		rlsFullJSONPayload = view.FullConfig.RetainedPayload != ColumnRetainedPayloadNone &&
 			meta.Options.RowSchema == nil &&
 			docFmt == DocumentFormatJSON
-		if rlsFullJSONPayload && (!utf8.ValidString(rlsTenantVal) || strings.ContainsRune(rlsTenantVal, utf8.RuneError)) {
-			// Pre-upgrade full-JSON tenant dictionaries may contain raw invalid
-			// UTF-8 that document-level RLS normalizes to U+FFFD; fail closed
-			// to retained-document RLS for invalid-UTF-8 or U+FFFD principals.
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct RLS aggregates require valid UTF-8 tenant principal without U+FFFD on retained-payload JSON collections", ErrColumnQueryPlanUnsupported)
-		}
 	}
 	if view.MutationParts != 0 {
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata aggregates require insert-only manifest", ErrColumnQueryPlanUnsupported)
@@ -416,6 +410,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		}
 	}
 	resolvedCols := make([]string, len(specs))
+	resolvedPaths := make([]string, len(specs))
 	resolvedIsString := make([]bool, len(specs))
 	resolvedNullable := make([]bool, len(specs))
 	specStringIdx := make([]int, len(specs))
@@ -437,7 +432,12 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		if name == "" {
 			name = f.Path
 		}
+		path := f.Path
+		if path == "" {
+			path = name
+		}
 		resolvedCols[i] = name
+		resolvedPaths[i] = path
 		resolvedNullable[i] = f.Nullable
 		if columnMetadataAggSupportsIntStats(f.ValueType) {
 			needIntStats = true
@@ -508,6 +508,17 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					return ColumnMetadataAggResult{}, fmt.Errorf("%w: ambiguous aggregate column %q across Name/Path namespaces", ErrColumnQueryPlanUnsupported, sp.Column)
 				}
 			}
+		}
+		if rlsFullJSONPayload &&
+			(!utf8.ValidString(rlsTenantVal) ||
+				strings.ContainsRune(rlsTenantVal, utf8.RuneError) ||
+				!utf8.ValidString(rlsTenantCol) ||
+				strings.ContainsRune(rlsTenantCol, utf8.RuneError)) {
+			// Pre-upgrade full-JSON tenant dictionaries may contain raw invalid
+			// UTF-8 member names or values that document-level RLS normalizes
+			// to U+FFFD; evaluate directly over retained documents without
+			// trusting the tenant dictionary and without exposing an error oracle.
+			return c.queryColumnMetadataAggregatesRetainedRLSFallback(ctx, specs, resolvedPaths, resolvedIsString)
 		}
 		idx, seen := stringColsIdx[name]
 		if !seen {
@@ -591,11 +602,12 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	cacheable := len(stringCols) > 0 && view.ColumnAssetRootDir != ""
 
 	var (
-		nextTask   atomic.Int64
-		firstErr   error
-		errOnce    sync.Once
-		cancelFlag atomic.Bool
-		sawMixed   atomic.Bool
+		nextTask         atomic.Int64
+		firstErr         error
+		errOnce          sync.Once
+		cancelFlag       atomic.Bool
+		sawMixed         atomic.Bool
+		sawInvalidBounds atomic.Bool
 	)
 	setErr := func(e error) {
 		if e != nil {
@@ -876,7 +888,11 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					return
 				}
 				if rlsFullJSONPayload && (!utf8.ValidString(sv.minStr) || !utf8.ValidString(sv.maxStr)) {
-					setErr(fmt.Errorf("%w: invalid UTF-8 tenant dictionary bounds on retained-payload JSON collection", ErrColumnQueryPlanUnsupported))
+					// Pre-upgrade part with invalid-UTF-8 tenant dictionary
+					// bounds: fall back internally to retained documents so
+					// callers never observe an error oracle from unrelated parts.
+					sawInvalidBounds.Store(true)
+					cancelFlag.Store(true)
 					return
 				}
 				if sv.maxStr < rlsTenantVal || sv.minStr > rlsTenantVal {
@@ -1016,6 +1032,9 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	}
 	if firstErr != nil {
 		return ColumnMetadataAggResult{}, firstErr
+	}
+	if sawInvalidBounds.Load() {
+		return c.queryColumnMetadataAggregatesRetainedRLSFallback(ctx, specs, resolvedPaths, resolvedIsString)
 	}
 	if sawMixed.Load() {
 		return c.queryColumnMetadataAggregatesRLSFallback(ctx, specs, resolvedCols, resolvedIsString, rlsTenantCol)
@@ -1424,6 +1443,286 @@ func (c *Collection) queryColumnMetadataAggregatesRLSFallback(
 		Values:       out,
 		RowsExamined: totalRows,
 		PartsScanned: scanStats.PartsScanned,
+	}, nil
+}
+
+// queryColumnMetadataAggregatesRetainedRLSFallback evaluates specs directly
+// over retained JSON documents using ScanBorrowedDocumentsParallel (which
+// enforces document-level CheckRLSRead) and RowFieldProjector with
+// FullJSONObjectScan enabled. Used on RetainedPayloadFull JSON collections when
+// the tenant field name, tenant principal, or part tenant dictionary bounds
+// contain invalid UTF-8 or U+FFFD so pre-upgrade raw-UTF-8 dictionaries are
+// never trusted and callers never observe an error oracle.
+func (c *Collection) queryColumnMetadataAggregatesRetainedRLSFallback(
+	ctx context.Context,
+	specs []ColumnMetadataAggSpec,
+	resolvedPaths []string,
+	resolvedIsString []bool,
+) (ColumnMetadataAggResult, error) {
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return ColumnMetadataAggResult{}, fmt.Errorf("%w: retained primary index omitted", ErrColumnQueryPlanUnsupported)
+	}
+	pathIdxByPath := make(map[string]int, len(specs))
+	projPaths := make([]string, 0, len(specs))
+	specProjIdx := make([]int, len(specs))
+	for i, sp := range specs {
+		if sp.Op == ColumnMetadataAggCountStar {
+			specProjIdx[i] = -1
+			continue
+		}
+		path := resolvedPaths[i]
+		if path == "" {
+			path = sp.Column
+		}
+		idx, ok := pathIdxByPath[path]
+		if !ok {
+			idx = len(projPaths)
+			pathIdxByPath[path] = idx
+			projPaths = append(projPaths, path)
+		}
+		specProjIdx[i] = idx
+	}
+
+	var baseProj *RowFieldProjector
+	if len(projPaths) > 0 {
+		var err error
+		baseProj, err = c.NewRowFieldProjector(projPaths, RowFieldProjectorOptions{FullJSONObjectScan: true})
+		if err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+		defer func() { _ = baseProj.Close() }()
+	}
+
+	type retainedAcc struct {
+		count  int64
+		sumBig *big.Int
+		hasMin bool
+		minVal int64
+		minStr string
+		hasMax bool
+		maxVal int64
+		maxStr string
+	}
+	makeAccs := func() []retainedAcc {
+		a := make([]retainedAcc, len(specs))
+		for i, sp := range specs {
+			switch sp.Op {
+			case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
+				a[i].sumBig = new(big.Int)
+			}
+		}
+		return a
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	workerAccs := make([][]retainedAcc, workers)
+	workerRows := make([]int64, workers)
+
+	if err := c.ScanBorrowedDocumentsParallel(ctx, ParallelRowScanOptions{Workers: workers}, func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		var proj *RowFieldProjector
+		if baseProj != nil {
+			var cloneErr error
+			proj, cloneErr = baseProj.Clone()
+			if cloneErr != nil {
+				return cloneErr
+			}
+			defer func() { _ = proj.Close() }()
+		}
+		scalars := make([]ProjectedScalar, len(projPaths))
+		la := makeAccs()
+		var rows int64
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
+			}
+			rows++
+			if proj != nil {
+				matched, projErr := proj.Extract(rec.Document, scalars)
+				if projErr != nil {
+					return projErr
+				}
+				if !matched {
+					continue
+				}
+			}
+			for i, sp := range specs {
+				if sp.Op == ColumnMetadataAggCountStar {
+					la[i].count++
+					continue
+				}
+				pi := specProjIdx[i]
+				if pi < 0 || pi >= len(scalars) {
+					continue
+				}
+				sc := scalars[pi]
+				if sc.Kind == ProjectedScalarMissing || sc.Kind == ProjectedScalarNull {
+					continue
+				}
+				if resolvedIsString[i] {
+					if sc.Kind != ProjectedScalarString {
+						continue
+					}
+					s := string(sc.Bytes)
+					if sp.Op == ColumnMetadataAggMin {
+						if !la[i].hasMin || s < la[i].minStr {
+							la[i].minStr = s
+							la[i].hasMin = true
+						}
+					} else if sp.Op == ColumnMetadataAggMax {
+						if !la[i].hasMax || s > la[i].maxStr {
+							la[i].maxStr = s
+							la[i].hasMax = true
+						}
+					}
+					continue
+				}
+				if sc.Kind != ProjectedScalarInt64 {
+					continue
+				}
+				v := sc.Int64
+				switch sp.Op {
+				case ColumnMetadataAggCount:
+					la[i].count++
+				case ColumnMetadataAggSum, ColumnMetadataAggAvg:
+					la[i].count++
+					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
+				case ColumnMetadataAggSumAddConst:
+					if addInt64Overflows(v, sp.Const) {
+						return fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, sp.Column)
+					}
+					la[i].count++
+					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
+				case ColumnMetadataAggSumSubConst:
+					if subInt64Overflows(v, sp.Const) {
+						return fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, sp.Column)
+					}
+					la[i].count++
+					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
+				case ColumnMetadataAggSumMulConst:
+					if mulInt64Overflows(v, sp.Const) {
+						return fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, sp.Column)
+					}
+					la[i].count++
+					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
+				case ColumnMetadataAggMin:
+					if !la[i].hasMin || v < la[i].minVal {
+						la[i].minVal = v
+						la[i].hasMin = true
+					}
+				case ColumnMetadataAggMax:
+					if !la[i].hasMax || v > la[i].maxVal {
+						la[i].maxVal = v
+						la[i].hasMax = true
+					}
+				}
+			}
+		}
+		workerAccs[workerID] = la
+		workerRows[workerID] = rows
+		return nil
+	}); err != nil {
+		return ColumnMetadataAggResult{}, err
+	}
+
+	accs := makeAccs()
+	var totalRows int64
+	for w := 0; w < workers; w++ {
+		totalRows += workerRows[w]
+		la := workerAccs[w]
+		if la == nil {
+			continue
+		}
+		for i, sp := range specs {
+			accs[i].count += la[i].count
+			if accs[i].sumBig != nil && la[i].sumBig != nil {
+				accs[i].sumBig.Add(accs[i].sumBig, la[i].sumBig)
+			}
+			if sp.Op == ColumnMetadataAggMin && la[i].hasMin {
+				if resolvedIsString[i] {
+					if !accs[i].hasMin || la[i].minStr < accs[i].minStr {
+						accs[i].minStr = la[i].minStr
+						accs[i].hasMin = true
+					}
+				} else if !accs[i].hasMin || la[i].minVal < accs[i].minVal {
+					accs[i].minVal = la[i].minVal
+					accs[i].hasMin = true
+				}
+			} else if sp.Op == ColumnMetadataAggMax && la[i].hasMax {
+				if resolvedIsString[i] {
+					if !accs[i].hasMax || la[i].maxStr > accs[i].maxStr {
+						accs[i].maxStr = la[i].maxStr
+						accs[i].hasMax = true
+					}
+				} else if !accs[i].hasMax || la[i].maxVal > accs[i].maxVal {
+					accs[i].maxVal = la[i].maxVal
+					accs[i].hasMax = true
+				}
+			}
+		}
+	}
+
+	out := make([]ColumnMetadataAggValue, len(specs))
+	for i, sp := range specs {
+		a := accs[i]
+		switch sp.Op {
+		case ColumnMetadataAggCountStar, ColumnMetadataAggCount:
+			out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.count}
+		case ColumnMetadataAggSum:
+			if a.count > 0 {
+				out[i] = bigIntToMetadataAggValue(a.sumBig)
+			}
+		case ColumnMetadataAggSumAddConst:
+			if a.count > 0 {
+				total := new(big.Int).Set(a.sumBig)
+				total.Add(total, new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const)))
+				out[i] = bigIntToMetadataAggValue(total)
+			}
+		case ColumnMetadataAggSumSubConst:
+			if a.count > 0 {
+				total := new(big.Int).Set(a.sumBig)
+				total.Sub(total, new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const)))
+				out[i] = bigIntToMetadataAggValue(total)
+			}
+		case ColumnMetadataAggSumMulConst:
+			if a.count > 0 {
+				total := new(big.Int).Set(a.sumBig)
+				total.Mul(total, big.NewInt(sp.Const))
+				out[i] = bigIntToMetadataAggValue(total)
+			}
+		case ColumnMetadataAggAvg:
+			if a.count > 0 {
+				avg, _ := new(big.Rat).SetFrac(a.sumBig, big.NewInt(a.count)).Float64()
+				out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: avg}
+			}
+		case ColumnMetadataAggMin:
+			if a.hasMin {
+				if resolvedIsString[i] {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.minStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.minVal}
+				}
+			}
+		case ColumnMetadataAggMax:
+			if a.hasMax {
+				if resolvedIsString[i] {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.maxStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.maxVal}
+				}
+			}
+		}
+	}
+
+	return ColumnMetadataAggResult{
+		Values:       out,
+		RowsExamined: totalRows,
 	}, nil
 }
 

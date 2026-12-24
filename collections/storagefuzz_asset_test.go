@@ -487,7 +487,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	}()
 
 	// Compactor + Reachability + GC goroutine.
-	var gcAttempts atomic.Int64
+	var completedCycleWithPin atomic.Bool
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -538,7 +538,6 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				Detailed:                 true,
 				CandidateRefs:            candidates,
 			}
-			gcAttempts.Add(1)
 			gcStats, err := col.ColumnAssetGC(ctx, gcOpts)
 			if err != nil {
 				if errors.Is(err, ErrColumnAssetReachabilityIncomplete) {
@@ -571,33 +570,53 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 					r, gcStats.Plan.Complete, gcStats.Plan.Segments.Unknown, gcStats.Plan.Segments)
 				return
 			}
+			if len(candidates) > 0 {
+				completedCycleWithPin.Store(true)
+			}
 		}
 	}()
 
 	wg.Wait()
-	var fallbackGCErr error
-	if gcAttempts.Load() == 0 {
-		supersededMu.Lock()
-		candidates := append([]ColumnAssetRef(nil), allSuperseded...)
-		supersededMu.Unlock()
-		gcAttempts.Add(1)
-		fallbackGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-			DryRun:                   !exactDeleteSupported,
-			TruncateUnpublishedTails: false,
-			Detailed:                 true,
-			CandidateRefs:            candidates,
-		})
-		if err != nil {
-			if !isRetryableConcurrentGCError(err) {
-				fallbackGCErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned: %w (plan=%+v)", err, fallbackGC.Plan.Segments)
+	var fallbackErr error
+	if len(errCh) == 0 {
+		if len(allSuperseded) == 0 {
+			fallbackMerge, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				TargetMergedPartRows:   DefaultTargetMergedPartRows,
+				TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+			})
+			if err != nil {
+				fallbackErr = fmt.Errorf("fallback ColumnStoreCompact while snapshot pinned: %w", err)
+			} else if len(fallbackMerge.SupersededRefs) > 0 {
+				allSuperseded = append(allSuperseded, fallbackMerge.SupersededRefs...)
 			}
-		} else if !fallbackGC.Plan.Complete || fallbackGC.Plan.Segments.Unknown > 0 {
-			fallbackGCErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned incomplete/unknown plan: complete=%v unknown_segments=%d (%+v)",
-				fallbackGC.Plan.Complete, fallbackGC.Plan.Segments.Unknown, fallbackGC.Plan.Segments)
+		}
+		if fallbackErr == nil && !completedCycleWithPin.Load() {
+			fallbackGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+				DryRun:                   !exactDeleteSupported,
+				TruncateUnpublishedTails: false,
+				Detailed:                 true,
+				CandidateRefs:            append([]ColumnAssetRef(nil), allSuperseded...),
+			})
+			if err != nil {
+				fallbackErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned: %w (plan=%+v)", err, fallbackGC.Plan.Segments)
+			} else if !fallbackGC.Plan.Complete || fallbackGC.Plan.Segments.Unknown > 0 {
+				fallbackErr = fmt.Errorf("fallback ColumnAssetGC while snapshot pinned incomplete/unknown plan: complete=%v unknown_segments=%d (%+v)",
+					fallbackGC.Plan.Complete, fallbackGC.Plan.Segments.Unknown, fallbackGC.Plan.Segments)
+			}
 		}
 	}
+	// Stop the concurrent reader before reading pinnedView on the test goroutine
+	// (CollectionReadView reuses per-view scratch and is not safe for concurrent calls).
 	close(stopReaders)
 	readerWG.Wait()
+	if len(errCh) == 0 && fallbackErr == nil {
+		pinnedRaw, _, pinnedFound, pinnedErr := pinnedView.GetIntoWithFormat([]byte("evt-00000"), nil)
+		if pinnedErr != nil || !pinnedFound || !strings.Contains(string(pinnedRaw), `"did:plc:00000"`) {
+			fallbackErr = fmt.Errorf("post-cycle pinnedView.GetIntoWithFormat(evt-00000) = (len=%d, found=%v, err=%v, body=%q)",
+				len(pinnedRaw), pinnedFound, pinnedErr, string(pinnedRaw))
+		}
+	}
 	if err := pinnedView.Close(); err != nil {
 		t.Fatalf("pinnedView.Close: %v", err)
 	}
@@ -606,8 +625,8 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	for err := range errCh {
 		t.Fatalf("concurrent asset worker error: %v", err)
 	}
-	if fallbackGCErr != nil {
-		t.Fatal(fallbackGCErr)
+	if fallbackErr != nil {
+		t.Fatal(fallbackErr)
 	}
 
 	// Final settle: compact any remaining parts, checkpoint, advance fallback, GC, close, reopen, verify.

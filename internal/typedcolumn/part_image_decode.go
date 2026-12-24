@@ -4417,6 +4417,10 @@ func DecodeIndexedFSSTDictionaryColumnBlock(name string, blockBytes []byte, entr
 	}
 	off += int(tblLenU64)
 
+	if entries < 0 || entries > nData-off {
+		return fmt.Errorf("typedcolumn: truncated fsst dictionary %s entries=%d remaining=%d", name, entries, nData-off)
+	}
+
 	totalStrBytes := int(totalStrBytesU64)
 	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
 	arena := make([]byte, 0, totalStrBytes)

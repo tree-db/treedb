@@ -19,11 +19,12 @@ import (
 
 // LoadTestOptions controls synthetic data generation and query execution.
 type LoadTestOptions struct {
-	DefaultDocsPerCollection int    // default 5000
-	IterationsPerQuery       int    // default 80
-	Seed                     int64  // default 42
-	ForceFullScan            bool   // ignore secondary indexes (useful for baseline comparison)
-	WorkDir                  string // optional temp dir root
+	DefaultDocsPerCollection int                              // default 5000
+	IterationsPerQuery       int                              // default 80
+	Seed                     int64                            // default 42
+	ForceFullScan            bool                             // ignore secondary indexes (useful for baseline comparison)
+	BalanceProfile           treedb.CompressionBalanceProfile // optional DB-wide semantic compression profile
+	WorkDir                  string                           // optional temp dir root
 }
 
 // QueryBenchmarkResult captures measured performance for one query.
@@ -81,6 +82,33 @@ type ComparisonReport struct {
 	WriteDeltaPct    float64           `json:"write_delta_pct"`
 }
 
+func resolveLoadTestBalanceProfile(schema SchemaSpec, override treedb.CompressionBalanceProfile) (treedb.CompressionBalanceProfile, error) {
+	resolved := override
+	var fromCollection treedb.CompressionBalanceProfile
+	var fromCollectionName string
+	for _, cs := range schema.Collections {
+		bp, err := parseCollectionBalanceProfile(cs.BalanceProfile)
+		if err != nil {
+			return treedb.CompressionBalanceAuto, fmt.Errorf("collection %q balance_profile: %w", cs.Name, err)
+		}
+		if bp == collections.CompressionBalanceAuto {
+			continue
+		}
+		if fromCollectionName != "" && fromCollection != bp {
+			return treedb.CompressionBalanceAuto, fmt.Errorf(
+				"conflicting collection balance_profile values: %q=%s vs %q=%s",
+				fromCollectionName, fromCollection, cs.Name, bp,
+			)
+		}
+		fromCollection = bp
+		fromCollectionName = cs.Name
+	}
+	if resolved == treedb.CompressionBalanceAuto && fromCollectionName != "" {
+		resolved = fromCollection
+	}
+	return resolved, nil
+}
+
 // RunLoadTest seeds a temporary TreeDB database with schema and benchmarks all
 // queries in workload.
 func RunLoadTest(schema SchemaSpec, workload WorkloadSpec, opts LoadTestOptions) (*LoadTestReport, error) {
@@ -94,6 +122,11 @@ func RunLoadTest(schema SchemaSpec, workload WorkloadSpec, opts LoadTestOptions)
 		opts.Seed = 42
 	}
 
+	resolvedBalanceProfile, err := resolveLoadTestBalanceProfile(schema, opts.BalanceProfile)
+	if err != nil {
+		return nil, err
+	}
+
 	tmpDir, err := os.MkdirTemp(opts.WorkDir, "treedb-schema-advisor-*")
 	if err != nil {
 		return nil, err
@@ -101,6 +134,7 @@ func RunLoadTest(schema SchemaSpec, workload WorkloadSpec, opts LoadTestOptions)
 	defer os.RemoveAll(tmpDir)
 
 	dbOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, tmpDir)
+	dbOpts.ValueLog.BalanceProfile = resolvedBalanceProfile
 	dbOpts.IndexOuterLeavesInValueLog = true
 	dbOpts.ValueLog.PointerThreshold = 512
 	dbOpts.BackgroundCheckpointInterval = -1

@@ -496,6 +496,14 @@ func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, f
 	if !ok {
 		return false
 	}
+	for _, blk := range partCol.Blocks {
+		if blk.Descriptor.Encoding == typedcolumn.EncodingPCO || blk.Granule.Encoding == typedcolumn.EncodingPCO {
+			return false
+		}
+		if blk.Descriptor.Encoding != partCol.Definition.Encoding || blk.Granule.Encoding != partCol.Definition.Encoding {
+			return false
+		}
+	}
 	if !field.Nullable {
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueBool:

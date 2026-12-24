@@ -216,6 +216,8 @@ type typedColumnAdapterOptions struct {
 	DefaultCompressionOnlySupported bool
 	AutoCodec                       bool
 	AutoCodecOptions                typedcolumn.AutoCodecOptions
+	PolicyStamp                     typedcolumn.ColumnPartImagePolicyStamp
+	VectorIndexFields               map[string]struct{}
 	SectionCompression              typedcolumn.Compression
 	SectionCompressionSet           bool
 	SectionAutoCodec                bool
@@ -678,8 +680,21 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 			return fmt.Errorf("%w: unsupported int64 encoding override %s", errTypedColumnProductionLayoutUnsupported, opts.Int64Encoding)
 		}
 	}
+	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) {
+		// column_graph ANN traversal requires uncompressed direct-view mmap
+		// sections (validateColumnVectorGraphTypedColumnDenseVectorSection).
+		def.Encoding = typedcolumn.EncodingRawFloat32Vector
+		def.Compression = typedcolumn.CompressionNone
+		def.CompressionSet = true
+		return validateTypedColumnProductionDefinition(field, *def)
+	}
 	if opts.AutoCodec {
-		if opts.DefaultCompressionOnlySupported {
+		if field.ValueType == ColumnStoreValueFloat32Vector {
+			// Non-column_graph float32_vector columns participate in CP8's
+			// joint auto-selection (Raw uncompressed vs ByteSplit+codec).
+			def.Compression = typedcolumn.CompressionNone
+			def.CompressionSet = false
+		} else if opts.DefaultCompressionOnlySupported {
 			trialMinLZ := *def
 			trialMinLZ.Compression = typedcolumn.CompressionMinLZ
 			trialMinLZ.CompressionSet = true
@@ -709,6 +724,44 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 		}
 	}
 	return validateTypedColumnProductionDefinition(field, *def)
+}
+
+func typedColumnPartPolicyStampMatches(image typedcolumn.ColumnPartImage, wantStamp typedcolumn.ColumnPartImagePolicyStamp, wantLegacyProfile string) bool {
+	if wantStamp.Present && image.PolicyStamp.Present {
+		return image.PolicyStamp.ProfileCode == wantStamp.ProfileCode &&
+			image.PolicyStamp.TierCode == wantStamp.TierCode
+	}
+	// Legacy unstamped (bit 15 == 0) images fall back to the 2-bit AutoCodec profile.
+	return wantLegacyProfile == "" || image.AutoCodecProfile == wantLegacyProfile
+}
+
+func vectorIndexFieldsFromMeta(meta CollectionMeta) map[string]struct{} {
+	var out map[string]struct{}
+	for _, idx := range meta.VectorIndexes {
+		if (idx.Strategy != "" && idx.Strategy != VectorIndexStrategyColumnGraph) || idx.Field == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{}, len(meta.VectorIndexes))
+		}
+		out[idx.Field] = struct{}{}
+	}
+	return out
+}
+
+func (opts typedColumnAdapterOptions) isVectorIndexedField(field TypedStorageField) bool {
+	if len(opts.VectorIndexFields) == 0 {
+		return false
+	}
+	if _, ok := opts.VectorIndexFields[field.Name]; ok {
+		return true
+	}
+	if field.Path != "" {
+		if _, ok := opts.VectorIndexFields[field.Path]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
@@ -1778,7 +1831,7 @@ func validateTypedColumnAdapterInt64AggregateImage(part *typedcolumn.ColumnPart,
 	if err := typedColumnAdapterValidateStoredDefinition(adapterColumn.Field, adapterColumn.Definition, got.Definition, "typed-column int64 aggregate image column"); err != nil {
 		return err
 	}
-	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, got); err != nil {
+	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, got, false); err != nil {
 		return fmt.Errorf("collections: typed-column int64 aggregate image column %q layout validation failed: %w", adapterColumn.Definition.Name, err)
 	}
 	return nil
@@ -2034,10 +2087,21 @@ func typedColumnAdapterValidateStoredDefinition(field TypedStorageField, want ty
 }
 
 func typedColumnAdapterRequiresExactStoredEncoding(field TypedStorageField) bool {
-	if field.ValueType == ColumnStoreValueInt64 && !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault {
-		return false
+	if field.Nullable {
+		return true
 	}
-	return true
+	switch field.ValueType {
+	case ColumnStoreValueInt64:
+		return field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault
+	case ColumnStoreValueFloat32Vector:
+		return false
+	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64:
+		return false
+	case ColumnStoreValueFloat32, ColumnStoreValueDouble:
+		return field.FixedWidthEncoding != ColumnFixedWidthEncodingLittleEndian
+	default:
+		return true
+	}
 }
 
 func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32) error {
@@ -2075,7 +2139,7 @@ func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns
 		if err := typedColumnAdapterValidateStoredDefinition(column.Field, column.Definition, got.Definition, "typed-column adapter image column"); err != nil {
 			return err
 		}
-		if err := validateTypedColumnProductionPartColumnLayout(column.Field, got); err != nil {
+		if err := validateTypedColumnProductionPartColumnLayout(column.Field, got, false); err != nil {
 			return fmt.Errorf("collections: typed-column adapter image column %q layout validation failed: %w", column.Definition.Name, err)
 		}
 	}
@@ -2091,6 +2155,10 @@ func (p *typedColumnAdapterPart) buildImage() (typedcolumn.ColumnPartImage, erro
 
 // imageOptions is shared by the actual encoder and its encoded-size proof.
 func typedColumnPublicationFP32EncodedBound(cfg ColumnStoreConfig, rows int) (int64, error) {
+	return typedColumnPublicationFP32EncodedBoundWithVectorIndexFields(cfg, rows, nil)
+}
+
+func typedColumnPublicationFP32EncodedBoundWithVectorIndexFields(cfg ColumnStoreConfig, rows int, vectorIndexFields map[string]struct{}) (int64, error) {
 	fields := columnStoreTypedColumnPartFields(cfg)
 	if len(fields) != 1 || fields[0].ValueType != ColumnStoreValueFloat32Vector {
 		return 0, ErrHybridSearchUnsupported
@@ -2099,7 +2167,7 @@ func typedColumnPublicationFP32EncodedBound(cfg ColumnStoreConfig, rows int) (in
 	if err != nil {
 		return 0, err
 	}
-	opts, err := typedColumnPublicationAdapterOptionsFromConfig(cfg, typedColumnPartAssetPartID, fields, sortKey)
+	opts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, typedColumnPartAssetPartID, fields, sortKey, false, vectorIndexFields)
 	if err != nil {
 		return 0, err
 	}
@@ -2126,7 +2194,13 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 			logicalTypes[column.Definition.Name] = string(logical)
 		}
 	}
-	imageOpts := typedcolumn.ColumnPartImageOptions{Dictionaries: p.Dictionary, LayoutLogicalTypes: logicalTypes, BuildCodec: p.Options.BuildCodec}
+	imageOpts := typedcolumn.ColumnPartImageOptions{
+		Dictionaries:          p.Dictionary,
+		LayoutLogicalTypes:    logicalTypes,
+		BuildCodec:            p.Options.BuildCodec,
+		AllowFSSTDictionaries: true,
+		PolicyStamp:           p.Options.PolicyStamp,
+	}
 	if p.Options.SectionAutoCodec {
 		imageOpts.SectionAutoCodec = true
 		imageOpts.SectionAutoCodecOptions = p.Options.SectionAutoCodecOptions
@@ -9529,7 +9603,7 @@ func typedColumnAdapterPrepareInt64PredicateAggregateTargetedPartFromSections(fi
 	}
 	valueCol := part.Columns[adapterColumn.Definition.Name]
 	valueCol.Definition = adapterColumn.Definition
-	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, valueCol); err != nil {
+	if err := validateTypedColumnProductionPartColumnLayout(adapterColumn.Field, valueCol, false); err != nil {
 		return nil, fmt.Errorf("collections: typed-column int64 aggregate column %q layout validation failed: %w", adapterColumn.Definition.Name, err)
 	}
 	if section.Blocks != 0 && section.Blocks != len(valueCol.Blocks) {
@@ -9625,7 +9699,7 @@ func validateTypedColumnAdapterInt64AggregateTargetedSections(image typedcolumn.
 			}
 			expectedBytes += block.Descriptor.StoredBytes
 		}
-		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, column.Blocks); err != nil {
+		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, false, column.Blocks); err != nil {
 			return fmt.Errorf("collections: typed-column int64 aggregate image column %q blocks validation failed: %w", section.Column, err)
 		}
 		if section.Length != expectedBytes {

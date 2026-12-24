@@ -283,7 +283,7 @@ func ResolveRowStorePreset(goal CompressionGoal, durability DurabilitySensitivit
 
 	preset := RowStoreStoragePreset{
 		Goal:                effectiveGoal,
-		Mode:                ModeBlock,
+		Mode:                ModeAuto,
 		BlockCodec:          valDec.Codec,
 		ZSTDLevel:           valDec.ZSTDLevel,
 		TargetBlockBytes:    valDec.TargetFrameBytes,

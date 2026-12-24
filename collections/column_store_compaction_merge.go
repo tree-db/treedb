@@ -189,13 +189,19 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	allowCompactionZSTD := plan.allowCompactionZSTD
 	isAutoTarget := plan.isAutoTarget
 	var wantAutoProfile string
+	var wantPolicyStamp typedcolumn.ColumnPartImagePolicyStamp
 	wantAutoAllowZSTD := true
 	if isAutoTarget {
 		profile, err := resolveCompactionAutoCodecProfile(prepCfg)
 		if err != nil {
 			return nil, false, err
 		}
+		stamp, err := resolveTypedColumnPolicyStamp(prepCfg)
+		if err != nil {
+			return nil, false, err
+		}
 		wantAutoProfile = profile
+		wantPolicyStamp = stamp
 		wantAutoAllowZSTD = resolveCompactionAutoCodecAllowsZSTD(prepCfg)
 	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
@@ -206,7 +212,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	if err != nil {
 		return nil, false, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 	if err != nil {
 		return nil, false, err
 	}
@@ -249,9 +255,9 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		if err != nil {
 			return false, err
 		}
-		if isAutoTarget && image.AutoCodecProfile != wantAutoProfile {
-			// Upgrade L0 AutoCodecSpeed parts (and untagged legacy parts) to the
-			// target L1 AutoCodec profile once; converged parts share wantAutoProfile
+		if isAutoTarget && !typedColumnPartPolicyStampMatches(image, wantPolicyStamp, wantAutoProfile) {
+			// Upgrade L0 parts (and untagged legacy parts) to the target L1
+			// TCIM policy stamp once; converged parts share wantPolicyStamp
 			// and skip recompaction cleanly.
 			return true, nil
 		}
@@ -346,7 +352,7 @@ func resolveCompactionAutoCodecAllowsZSTD(cfg ColumnStoreConfig) bool {
 	return compresspolicy.ResolveColumnarSpec(intent, 0).AllowZSTD
 }
 
-func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string, allowZSTD bool) (bool, error) {
+func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string, wantPolicyStamp typedcolumn.ColumnPartImagePolicyStamp, allowZSTD bool) (bool, error) {
 	var ref ColumnAssetRef
 	found := false
 	for _, rec := range state.records {
@@ -378,7 +384,7 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 	if err != nil {
 		return false, err
 	}
-	if wantAutoProfile != "" && image.AutoCodecProfile != wantAutoProfile {
+	if isAuto := wantPolicyStamp.Present || wantAutoProfile != ""; isAuto && !typedColumnPartPolicyStampMatches(image, wantPolicyStamp, wantAutoProfile) {
 		return true, nil
 	}
 	for _, section := range image.Sections {
@@ -420,7 +426,7 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	if err != nil {
 		return false, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 	if err != nil {
 		return false, err
 	}
@@ -3259,7 +3265,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
-				allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+				allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfile(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile)
 
 				var prepared ColumnPublishPreparedAssets
 				var physBytes int64

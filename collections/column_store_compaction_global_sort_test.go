@@ -1949,55 +1949,49 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
 	}
 
-	// Verify uncompressed (default) and compressed spill frame round-trips
-	// through globalSortSpillStream with pre-sized buffers.
-	for _, compress := range []bool{false, true} {
-		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
-			prev := globalSortCompressSpillChunks
-			globalSortCompressSpillChunks = compress
-			defer func() { globalSortCompressSpillChunks = prev }()
+	// Verify uncompressed spill frame round-trips through globalSortSpillStream
+	// with pre-sized buffers.
+	t.Run("uncompressed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "chunk.spill")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		bw := bufio.NewWriterSize(f, 4096)
+		var compBuf []byte
+		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
+		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+		if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
+			t.Fatalf("write frame 1: %v", err)
+		}
+		if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
+			t.Fatalf("write frame 2: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
 
-			path := filepath.Join(t.TempDir(), "chunk.spill")
-			f, err := os.Create(path)
-			if err != nil {
-				t.Fatalf("create spill file: %v", err)
-			}
-			bw := bufio.NewWriterSize(f, 4096)
-			var compBuf []byte
-			p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
-			p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
-			if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
-				t.Fatalf("write frame 1: %v", err)
-			}
-			if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
-				t.Fatalf("write frame 2: %v", err)
-			}
-			if err := bw.Flush(); err != nil {
-				t.Fatalf("flush: %v", err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatalf("close writer: %v", err)
-			}
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
 
-			stream, err := openGlobalSortSpillStream(path)
-			if err != nil {
-				t.Fatalf("openGlobalSortSpillStream: %v", err)
-			}
-			defer func() { _ = stream.close() }()
-
-			got1, ok, err := stream.nextChunk()
-			if err != nil || !ok || !bytes.Equal(got1, p1) {
-				t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
-			}
-			got2, ok, err := stream.nextChunk()
-			if err != nil || !ok || !bytes.Equal(got2, p2) {
-				t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
-			}
-			if _, ok, err := stream.nextChunk(); err != nil || ok {
-				t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
-			}
-		})
-	}
+		got1, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got1, p1) {
+			t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
+		}
+		got2, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got2, p2) {
+			t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+		}
+		if _, ok, err := stream.nextChunk(); err != nil || ok {
+			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
+		}
+	})
 }
 
 func TestGlobalSortMergePhase1InMemBetweenPerWorkerAndTotalBudget(t *testing.T) {

@@ -214,7 +214,7 @@ func ColumnTypes() []typedcolumn.ColumnType {
 }
 
 func Encodings() []typedcolumn.Encoding {
-	return []typedcolumn.Encoding{typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingNullableInt64, typedcolumn.EncodingBoolBitpackRLE, typedcolumn.EncodingLowCardinalityUint32, typedcolumn.EncodingRawFloat32Vector, typedcolumn.EncodingRawUint32Dense, typedcolumn.EncodingRawFloat32, typedcolumn.EncodingRawFloat64, typedcolumn.EncodingRawUint32OffsetsList, typedcolumn.EncodingRawBytesOffsets, typedcolumn.EncodingRawFixedBytes, typedcolumn.EncodingRawPackedBitVector, typedcolumn.EncodingRawPackedUint2Vector, typedcolumn.EncodingRawPackedUint4Vector, typedcolumn.EncodingRawInt8, typedcolumn.EncodingRawUint8, typedcolumn.EncodingRawInt16, typedcolumn.EncodingRawUint16, typedcolumn.EncodingRawInt32, typedcolumn.EncodingRawUint32, typedcolumn.EncodingRawUint64, typedcolumn.EncodingRawFloat16, typedcolumn.EncodingRawBFloat16, typedcolumn.EncodingRawUint8Vector, typedcolumn.EncodingRawInt8Vector, typedcolumn.EncodingRawUint16Vector, typedcolumn.EncodingRawInt16Vector, typedcolumn.EncodingRawUint32Vector, typedcolumn.EncodingRawInt32Vector, typedcolumn.EncodingRawUint64Vector, typedcolumn.EncodingRawInt64Vector, typedcolumn.EncodingRawFloat16Vector, typedcolumn.EncodingRawBFloat16Vector, typedcolumn.EncodingRawFloat64Vector}
+	return []typedcolumn.Encoding{typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64, typedcolumn.EncodingBoolBitpackRLE, typedcolumn.EncodingLowCardinalityUint32, typedcolumn.EncodingRawFloat32Vector, typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.EncodingRawUint32Dense, typedcolumn.EncodingRawFloat32, typedcolumn.EncodingRawFloat64, typedcolumn.EncodingRawUint32OffsetsList, typedcolumn.EncodingRawBytesOffsets, typedcolumn.EncodingRawFixedBytes, typedcolumn.EncodingRawPackedBitVector, typedcolumn.EncodingRawPackedUint2Vector, typedcolumn.EncodingRawPackedUint4Vector, typedcolumn.EncodingRawInt8, typedcolumn.EncodingRawUint8, typedcolumn.EncodingRawInt16, typedcolumn.EncodingRawUint16, typedcolumn.EncodingRawInt32, typedcolumn.EncodingRawUint32, typedcolumn.EncodingRawUint64, typedcolumn.EncodingRawFloat16, typedcolumn.EncodingRawBFloat16, typedcolumn.EncodingRawUint8Vector, typedcolumn.EncodingRawInt8Vector, typedcolumn.EncodingRawUint16Vector, typedcolumn.EncodingRawInt16Vector, typedcolumn.EncodingRawUint32Vector, typedcolumn.EncodingRawInt32Vector, typedcolumn.EncodingRawUint64Vector, typedcolumn.EncodingRawInt64Vector, typedcolumn.EncodingRawFloat16Vector, typedcolumn.EncodingRawBFloat16Vector, typedcolumn.EncodingRawFloat64Vector}
 }
 
 func IsKnownLogicalType(t LogicalType) bool {
@@ -317,7 +317,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	switch physical {
 	case typedcolumn.ColumnTypeInt64:
 		switch encoding {
-		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingNullableInt64:
+		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeLowCardinalityCode:
@@ -331,9 +331,9 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeFloat32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeFloat64:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat64
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat64 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeInt8:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt8
 	case typedcolumn.ColumnTypeUint8:
@@ -343,17 +343,17 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	case typedcolumn.ColumnTypeUint16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint16
 	case typedcolumn.ColumnTypeInt32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawInt32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeUint32:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint32 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeUint64:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint64
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawUint64 || encoding == typedcolumn.EncodingPCO
 	case typedcolumn.ColumnTypeFloat16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat16
 	case typedcolumn.ColumnTypeBFloat16:
 		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawBFloat16
 	case typedcolumn.ColumnTypeFloat32Vector:
-		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32Vector
+		return ReasonEncodingPhysicalMismatch, encoding == typedcolumn.EncodingRawFloat32Vector || encoding == typedcolumn.EncodingByteSplitFloat32Vector
 	case typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector, typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector, typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector, typedcolumn.ColumnTypeUint64Vector, typedcolumn.ColumnTypeInt64Vector, typedcolumn.ColumnTypeFloat16Vector, typedcolumn.ColumnTypeBFloat16Vector, typedcolumn.ColumnTypeFloat64Vector:
 		want, ok := typedcolumn.DenseFixedWidthVectorEncoding(physical)
 		return ReasonEncodingPhysicalMismatch, ok && encoding == want
@@ -433,13 +433,15 @@ func floatCapability(desc Descriptor, op Operation) Capability {
 			return Unsupported(op, ReasonNativeFloatLayoutMissing, "native float semantic capability is not implemented; NaN, signed-zero, infinity, and precision/accumulation policy is deferred")
 		}
 	}
-	if desc.Logical == LogicalFloat32 && (desc.Physical != typedcolumn.ColumnTypeFloat32 || desc.Encoding != typedcolumn.EncodingRawFloat32) {
-		return Unsupported(op, ReasonLogicalPhysicalMismatch, "float32 semantics require native float32 physical type and raw_float32 encoding")
+	f32OK := desc.Logical == LogicalFloat32 && desc.Physical == typedcolumn.ColumnTypeFloat32 && (desc.Encoding == typedcolumn.EncodingRawFloat32 || desc.Encoding == typedcolumn.EncodingPCO)
+	f64OK := desc.Logical == LogicalDouble && desc.Physical == typedcolumn.ColumnTypeFloat64 && (desc.Encoding == typedcolumn.EncodingRawFloat64 || desc.Encoding == typedcolumn.EncodingPCO)
+	if desc.Logical == LogicalFloat32 && !f32OK {
+		return Unsupported(op, ReasonLogicalPhysicalMismatch, "float32 semantics require native float32 physical type and raw_float32 or pco encoding")
 	}
-	if desc.Logical == LogicalDouble && (desc.Physical != typedcolumn.ColumnTypeFloat64 || desc.Encoding != typedcolumn.EncodingRawFloat64) {
-		return Unsupported(op, ReasonLogicalPhysicalMismatch, "double semantics require native float64 physical type and raw_float64 encoding")
+	if desc.Logical == LogicalDouble && !f64OK {
+		return Unsupported(op, ReasonLogicalPhysicalMismatch, "double semantics require native float64 physical type and raw_float64 or pco encoding")
 	}
-	if (desc.Logical != LogicalFloat32 || desc.Physical != typedcolumn.ColumnTypeFloat32 || desc.Encoding != typedcolumn.EncodingRawFloat32) && (desc.Logical != LogicalDouble || desc.Physical != typedcolumn.ColumnTypeFloat64 || desc.Encoding != typedcolumn.EncodingRawFloat64) {
+	if !f32OK && !f64OK {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, "native float semantics require matching float32/float64 physical encoding")
 	}
 	scalar := "float64"
@@ -507,7 +509,9 @@ func primitiveIntegerCapability(desc Descriptor, op Operation) Capability {
 	if !ok {
 		return Unsupported(op, ReasonUnknownLogicalType, fmt.Sprintf("logical_type=%q", desc.Logical))
 	}
-	if desc.Physical != wantPhysical || desc.Encoding != wantEncoding {
+	pcoAllowed := desc.Encoding == typedcolumn.EncodingPCO &&
+		(desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32 || desc.Physical == typedcolumn.ColumnTypeUint64)
+	if desc.Physical != wantPhysical || (desc.Encoding != wantEncoding && !pcoAllowed) {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, fmt.Sprintf("%s semantics require physical type %s and encoding %s", desc.Logical, wantPhysical, wantEncoding))
 	}
 	integerName := string(desc.Logical)
@@ -603,6 +607,9 @@ func vectorCapability(desc Descriptor, op Operation) Capability {
 	case OpCountRows, OpCountNonNull:
 		return SupportedResult(op, ResultSemantics{ResultType: "int64", OverflowPolicy: "checked row count"})
 	case OpVectorDirectPayload:
+		if desc.Encoding != typedcolumn.EncodingRawFloat32Vector {
+			return Unsupported(op, ReasonEncodingPhysicalMismatch, "direct vector payload requires raw float32_vector encoding")
+		}
 		return Supported(op)
 	case OpVectorSimilarity:
 		return SupportedResult(op, ResultSemantics{ResultType: "top-k vector scores", Accumulator: "specialized vector kernel", Comparison: "vector metric order"})

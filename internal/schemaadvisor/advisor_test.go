@@ -366,3 +366,63 @@ func TestLoadTestNamedIndexAndResidualFiltersMatchBaseline(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionSpecBalanceProfileValidationAndResolution(t *testing.T) {
+	t.Run("invalid_rejected_in_validate_and_to_meta", func(t *testing.T) {
+		cs := CollectionSpec{Name: "events", BalanceProfile: "not_a_real_profile"}
+		if _, err := cs.ToCollectionMeta(); err == nil || !strings.Contains(err.Error(), "balance_profile") {
+			t.Fatalf("ToCollectionMeta err=%v want balance_profile error", err)
+		}
+		issues := ValidateSchema(SchemaSpec{Collections: []CollectionSpec{cs}})
+		found := false
+		for _, iss := range issues {
+			if iss.Severity == "error" && strings.Contains(iss.Message, "balance_profile") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected balance_profile error issue, got %+v", issues)
+		}
+	})
+
+	t.Run("valid_accepted_and_resolved", func(t *testing.T) {
+		schema := SchemaSpec{
+			Collections: []CollectionSpec{
+				{Name: "a", BalanceProfile: "balanced"},
+				{Name: "b", BalanceProfile: ""},
+			},
+		}
+		if issues := ValidateSchema(schema); len(issues) != 0 {
+			t.Fatalf("unexpected issues: %+v", issues)
+		}
+		if _, err := schema.Collections[0].ToCollectionMeta(); err != nil {
+			t.Fatalf("ToCollectionMeta: %v", err)
+		}
+		got, err := resolveLoadTestBalanceProfile(schema, treedb.CompressionBalanceAuto)
+		if err != nil {
+			t.Fatalf("resolveLoadTestBalanceProfile: %v", err)
+		}
+		if got != treedb.CompressionBalanceBalanced {
+			t.Fatalf("resolved=%v want %v", got, treedb.CompressionBalanceBalanced)
+		}
+		override, err := resolveLoadTestBalanceProfile(schema, treedb.CompressionBalanceOff)
+		if err != nil {
+			t.Fatalf("resolveLoadTestBalanceProfile(override): %v", err)
+		}
+		if override != treedb.CompressionBalanceOff {
+			t.Fatalf("override=%v want %v", override, treedb.CompressionBalanceOff)
+		}
+	})
+
+	t.Run("conflicting_collection_profiles_fail", func(t *testing.T) {
+		schema := SchemaSpec{
+			Collections: []CollectionSpec{
+				{Name: "a", BalanceProfile: "balanced"},
+				{Name: "b", BalanceProfile: "off"},
+			},
+		}
+		if _, err := resolveLoadTestBalanceProfile(schema, treedb.CompressionBalanceAuto); err == nil || !strings.Contains(err.Error(), "conflicting collection balance_profile") {
+			t.Fatalf("expected conflicting profile error, got %v", err)
+		}
+	})
+}

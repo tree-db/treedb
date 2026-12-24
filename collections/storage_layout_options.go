@@ -43,6 +43,8 @@ type ProjectedColumnSidecarsConfig struct {
 	SortKey           []ColumnSortKey           `json:"sort_key,omitempty"`
 	AggregateMetadata []ColumnAggregateMetadata `json:"aggregate_metadata,omitempty"`
 	ProfileSupport    ColumnStoreProfileSupport `json:"profile_support,omitempty"`
+	BalanceProfile    CompressionBalanceProfile `json:"balance_profile,omitempty"`
+	CompressionGoal   CompressionGoal           `json:"compression_goal,omitempty"`
 }
 
 func (c *ProjectedColumnSidecarsConfig) copy() *ProjectedColumnSidecarsConfig {
@@ -54,6 +56,8 @@ func (c *ProjectedColumnSidecarsConfig) copy() *ProjectedColumnSidecarsConfig {
 		SortKey:           slices.Clone(c.SortKey),
 		AggregateMetadata: cloneColumnAggregateMetadata(c.AggregateMetadata),
 		ProfileSupport:    c.ProfileSupport,
+		BalanceProfile:    c.BalanceProfile,
+		CompressionGoal:   c.CompressionGoal,
 	}
 }
 
@@ -62,6 +66,8 @@ func projectedColumnSidecarsConfigEqual(a, b *ProjectedColumnSidecarsConfig) boo
 		return a == b
 	}
 	if a.ProfileSupport != b.ProfileSupport ||
+		a.BalanceProfile != b.BalanceProfile ||
+		a.CompressionGoal != b.CompressionGoal ||
 		len(a.Columns) != len(b.Columns) ||
 		len(a.SortKey) != len(b.SortKey) ||
 		len(a.AggregateMetadata) != len(b.AggregateMetadata) {
@@ -247,6 +253,7 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 		if meta.Options.ColumnSidecars.ProfileSupport != "" {
 			sidecarCfg.ProfileSupport = meta.Options.ColumnSidecars.ProfileSupport
 		}
+		applyPresetColumnCompressionDefaults(sidecarCfg, meta.Options.ColumnSidecars.BalanceProfile, meta.Options.ColumnSidecars.CompressionGoal)
 		meta.Options.ColumnStore = sidecarCfg
 		meta.Options.ColumnSidecars = nil
 	}

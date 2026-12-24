@@ -2073,9 +2073,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 				} else if input.preparedTypedBatch != nil {
 					build, err = buildTypedColumnPartImageFromPreparedBatchWithCodec(input.preparedTypedBatch, typedPartID, context.codec)
 				} else if typedSource == nil {
-					build, err = buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(hookInput.ColumnStore, generation, typedPartID, rows, context.codec, input.allowCompactionZSTD)
+					build, err = buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTDAndVectorIndexFields(hookInput.ColumnStore, generation, typedPartID, rows, context.codec, input.allowCompactionZSTD, vectorIndexFieldsFromMeta(input.meta))
 				} else {
-					build, err = buildTypedColumnPartImageFromSourceWithResult(hookInput.ColumnStore, generation, typedPartID, typedSource)
+					build, err = buildTypedColumnPartImageFromSourceWithResultAndVectorIndexFields(hookInput.ColumnStore, generation, typedPartID, typedSource, vectorIndexFieldsFromMeta(input.meta))
 				}
 			} else {
 				preparedBatch := input.preparedTypedBatch
@@ -2091,7 +2091,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 						// codec locally; validation does not change that owner.
 						codec = nil
 					}
-					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator, input.allowCompactionZSTD)
+					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator, input.allowCompactionZSTD, vectorIndexFieldsFromMeta(input.meta))
 					if preparedBatch != nil {
 						defer preparedBatch.release()
 					}
@@ -2219,7 +2219,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		}
 		var typedMetadataBytes int64
 		for _, metadata := range typedMetadataAssets {
-			encodedMetadata, err := encodeColumnAggregateMetadataAsset(metadata)
+			encodedMetadata, err := encodeColumnAggregateMetadataAssetWithPolicy(metadata, hookInput.ColumnStore.BalanceProfile, hookInput.ColumnStore.CompressionGoal)
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}
@@ -2310,7 +2310,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		}
 		var rowMetadataBytes int64
 		for _, metadata := range rowMetadataAssets {
-			encodedMetadata, err := encodeColumnAggregateMetadataAsset(metadata)
+			encodedMetadata, err := encodeColumnAggregateMetadataAssetWithPolicy(metadata, hookInput.ColumnStore.BalanceProfile, hookInput.ColumnStore.CompressionGoal)
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}

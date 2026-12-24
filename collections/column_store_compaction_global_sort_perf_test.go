@@ -699,55 +699,49 @@ func TestGlobalSortMerge_DisjointFastPathAndStringLeadingKey(t *testing.T) {
 		})
 	}
 
-	// 2. Overlapping string-leading sort key (ASC & DESC) + compressed/uncompressed spill parity.
-	for _, compress := range []bool{false, true} {
-		for _, desc := range []bool{false, true} {
-			name := fmt.Sprintf("str_lead_compress=%v_desc=%v", compress, desc)
-			t.Run(name, func(t *testing.T) {
-				prevComp := globalSortCompressSpillChunks
-				globalSortCompressSpillChunks = compress
-				defer func() { globalSortCompressSpillChunks = prevComp }()
+	// 2. Overlapping string-leading sort key (ASC & DESC) spill parity.
+	for _, desc := range []bool{false, true} {
+		name := fmt.Sprintf("str_lead_desc=%v", desc)
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := openGlobalSortCompactTestDB(t, dir)
+			defer func() { _ = d.Close() }()
+			mgr := NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
 
-				dir := t.TempDir()
-				d := openGlobalSortCompactTestDB(t, dir)
-				defer func() { _ = d.Close() }()
-				mgr := NewCollectionManager(d)
-				defer func() { _ = mgr.Close() }()
+			sortDir := ColumnSortAscending
+			if desc {
+				sortDir = ColumnSortDescending
+			}
+			col := i6FastCompactBuildCollection(
+				t, mgr, "str_lead", true, wideGenericCompactSpecs(),
+				[]ColumnSortKey{{Column: "K1", Direction: sortDir}, {Column: "K0", Direction: sortDir}, {Column: "K2"}},
+			)
+			seedWideGenericCompactBatches(t, col, 10, 120)
+			want := scanWideCompactRows(t, col)
 
-				sortDir := ColumnSortAscending
-				if desc {
-					sortDir = ColumnSortDescending
-				}
-				col := i6FastCompactBuildCollection(
-					t, mgr, "str_lead", true, wideGenericCompactSpecs(),
-					[]ColumnSortKey{{Column: "K1", Direction: sortDir}, {Column: "K0", Direction: sortDir}, {Column: "K2"}},
-				)
-				seedWideGenericCompactBatches(t, col, 10, 120)
-				want := scanWideCompactRows(t, col)
-
-				stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-					MergeInsertOnlyParts:   true,
-					GlobalSortMerge:        true,
-					TargetMergedPartRows:   240,
-					TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
-				})
-				if err != nil {
-					t.Fatalf("ColumnStoreCompact: %v", err)
-				}
-				if !stats.Compacted || stats.RowsCompacted != 1200 {
-					t.Fatalf("unexpected stats: %+v", stats)
-				}
-				got := scanWideCompactRows(t, col)
-				if len(got) != len(want) {
-					t.Fatalf("row count=%d want %d", len(got), len(want))
-				}
-				for i := range want {
-					if got[i] != want[i] {
-						t.Fatalf("row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
-					}
-				}
+			stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        true,
+				TargetMergedPartRows:   240,
+				TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
 			})
-		}
+			if err != nil {
+				t.Fatalf("ColumnStoreCompact: %v", err)
+			}
+			if !stats.Compacted || stats.RowsCompacted != 1200 {
+				t.Fatalf("unexpected stats: %+v", stats)
+			}
+			got := scanWideCompactRows(t, col)
+			if len(got) != len(want) {
+				t.Fatalf("row count=%d want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
+				}
+			}
+		})
 	}
 }
 

@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
@@ -42,14 +41,6 @@ const (
 	globalSortExternalRunChunkRows                   = 2048
 	globalSortMergeMaxFanIn                          = 64
 )
-
-// globalSortCompressSpillChunks controls whether temporary local spill chunks
-// use adaptive s2 compression (storing compressed bytes only when s2 achieves
-// meaningful shrinkage, otherwise storing raw bytes without decode overhead).
-// Disabled by default because ephemeral Phase 1/3 spill chunks already use
-// columnar + local-dictionary encoding on local storage; avoiding s2 saves
-// substantial CPU and decode allocations during large compactions.
-var globalSortCompressSpillChunks = false
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
 // scatter total budget when callers do not specify GlobalSortMergeMemoryBudgetBytes.
@@ -3615,23 +3606,8 @@ type globalSortSpillBucketWriter struct {
 	rows int
 }
 
-func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, compBuf *[]byte) error {
+func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
 	var hdr [4]byte
-	if globalSortCompressSpillChunks && len(raw) >= 256 {
-		maxComp := s2.MaxEncodedLen(len(raw))
-		if cap(*compBuf) < maxComp {
-			*compBuf = make([]byte, maxComp)
-		}
-		comp := s2.Encode((*compBuf)[:maxComp], raw)
-		if len(comp) < len(raw)-(len(raw)>>4) {
-			binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp))|globalSortSpillChunkCompressedFlag)
-			if _, err := bw.Write(hdr[:]); err != nil {
-				return err
-			}
-			_, err := bw.Write(comp)
-			return err
-		}
-	}
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(raw)))
 	if _, err := bw.Write(hdr[:]); err != nil {
 		return err
@@ -4648,26 +4624,14 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	rawHdr := binary.LittleEndian.Uint32(s.hdr[:])
 	compressed := (rawHdr & globalSortSpillChunkCompressedFlag) != 0
 	payloadLen := int(rawHdr &^ globalSortSpillChunkCompressedFlag)
-	if !compressed {
-		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, payloadLen)
-		if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
-			return nil, false, err
-		}
-		return s.rawBuf, true, nil
+	if compressed {
+		return nil, false, fmt.Errorf("collections: global sort-merge unexpected compressed spill chunk (len=%d)", payloadLen)
 	}
-	s.compBuf = growGlobalSortByteBuf(s.compBuf, payloadLen)
-	if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
+	s.rawBuf = growGlobalSortByteBuf(s.rawBuf, payloadLen)
+	if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
 		return nil, false, err
 	}
-	if decLen, decErr := s2.DecodedLen(s.compBuf); decErr == nil && decLen > cap(s.rawBuf) {
-		s.rawBuf = growGlobalSortByteBuf(s.rawBuf, decLen)
-	}
-	decoded, err := s2.Decode(s.rawBuf[:cap(s.rawBuf)], s.compBuf)
-	if err != nil {
-		return nil, false, fmt.Errorf("collections: global sort-merge decompress spill chunk: %w", err)
-	}
-	s.rawBuf = decoded
-	return decoded, true, nil
+	return s.rawBuf, true, nil
 }
 
 func (s *globalSortSpillStream) close() error {
@@ -6409,7 +6373,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}
-			adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+			adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD, vectorIndexFieldsFromMeta(state.meta))
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
 			}
@@ -6425,12 +6389,13 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 				return ColumnPublishPreparedAssets{}, err
 			}
 			if !usedFast {
-				preparedTypedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(
+				preparedTypedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(
 					cfg,
 					typedColumnPartAssetPartID,
 					view,
 					nil,
 					allowCompactionZSTD,
+					vectorIndexFieldsFromMeta(state.meta),
 				)
 				if err != nil {
 					return ColumnPublishPreparedAssets{}, err
@@ -6530,8 +6495,12 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			if err != nil {
 				return stats, true, err
 			}
+			wantPolicyStamp, err := resolveTypedColumnPolicyStamp(plan.prepCfg)
+			if err != nil {
+				return stats, true, err
+			}
 			allowZSTD := resolveCompactionAutoCodecAllowsZSTD(plan.prepCfg)
-			need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, allowZSTD)
+			need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, wantPolicyStamp, allowZSTD)
 			if err != nil {
 				return stats, true, err
 			}
@@ -7016,7 +6985,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prepCfg := state.cfg.copy()
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
-			allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+			allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfile(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile)
 			// Dynamically scale inner column-fill workers as sibling bucket
 			// workers finish, eliminating single-core tail stragglers.
 			colWorkers := maxProcs
@@ -8230,7 +8199,6 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			keyBuf := make([]globalSortKeyAtom, len(sortColIdxInTyped))
 			var col0StrLookup globalSortPartCol0StringLookup
 			var chunkRaw []byte
-			var chunkComp []byte
 			var encodeScratch globalSortSpillEncodeScratch
 
 			for {
@@ -8423,17 +8391,6 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					rawPayload := chunkRaw[4:]
 					framed := chunkRaw
 					hdrVal := uint32(len(rawPayload))
-					if globalSortCompressSpillChunks && len(rawPayload) >= 256 {
-						maxComp := s2.MaxEncodedLen(len(rawPayload))
-						if cap(chunkComp) < 4+maxComp {
-							chunkComp = make([]byte, 4+maxComp)
-						}
-						comp := s2.Encode(chunkComp[4:4+maxComp], rawPayload)
-						if len(comp) < len(rawPayload)-(len(rawPayload)>>4) {
-							hdrVal = uint32(len(comp)) | globalSortSpillChunkCompressedFlag
-							framed = chunkComp[:4+len(comp)]
-						}
-					}
 					binary.LittleEndian.PutUint32(framed[:4], hdrVal)
 					if err := writers[b].appendFramedChunk(framed, len(refs)); err != nil {
 						partBuf.resetRefs()

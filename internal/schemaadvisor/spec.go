@@ -24,6 +24,7 @@ type SchemaSpec struct {
 type CollectionSpec struct {
 	Name           string          `json:"name"`
 	DocumentFormat string          `json:"document_format,omitempty"` // "json" (default) or "bson"
+	BalanceProfile string          `json:"balance_profile,omitempty"` // optional semantic compression profile
 	Description    string          `json:"description,omitempty"`
 	Fields         []FieldSpec     `json:"fields,omitempty"`
 	Indexes        []IndexSpec     `json:"indexes,omitempty"`
@@ -183,6 +184,10 @@ func (c CollectionSpec) ToCollectionMeta() (*collections.CollectionMeta, error) 
 		return nil, fmt.Errorf("collection name is required")
 	}
 	docFmt := normalizeDocFormat(c.DocumentFormat)
+	bp, err := parseCollectionBalanceProfile(c.BalanceProfile)
+	if err != nil {
+		return nil, fmt.Errorf("collection %q balance_profile: %w", name, err)
+	}
 	meta := &collections.CollectionMeta{
 		Name: name,
 		Options: collections.CollectionOptions{
@@ -190,6 +195,12 @@ func (c CollectionSpec) ToCollectionMeta() (*collections.CollectionMeta, error) 
 			DataRootStoragePolicy:   collections.RootStorageDefault,
 			IndexStateStoragePolicy: collections.RootStorageDefault,
 		},
+	}
+	// Note: collections.normalizeColumnStoreConfig rejects a non-empty
+	// ColumnStoreConfig when Enabled=false, so BalanceProfile is propagated to
+	// meta.Options.ColumnStore only when ColumnStore is enabled.
+	if bp != collections.CompressionBalanceAuto && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		meta.Options.ColumnStore.BalanceProfile = bp
 	}
 	for _, idx := range c.Indexes {
 		def, err := idx.ToIndexDefinition(docFmt)
@@ -280,6 +291,14 @@ func (idx IndexSpec) ToIndexDefinition(docFmt collections.DocumentFormat) (colle
 	}, nil
 }
 
+func parseCollectionBalanceProfile(raw string) (collections.CompressionBalanceProfile, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return collections.CompressionBalanceAuto, nil
+	}
+	return collections.ParseCompressionBalanceProfile(trimmed)
+}
+
 // ValidateSchema validates a SchemaSpec and returns errors and warnings.
 func ValidateSchema(spec SchemaSpec) []ValidationIssue {
 	var issues []ValidationIssue
@@ -302,6 +321,9 @@ func ValidateSchema(spec SchemaSpec) []ValidationIssue {
 			continue
 		}
 		seenCols[cname] = true
+		if _, err := parseCollectionBalanceProfile(col.BalanceProfile); err != nil {
+			issues = append(issues, ValidationIssue{Severity: "error", Collection: cname, Message: fmt.Sprintf("invalid balance_profile: %v", err)})
+		}
 		docFmt := normalizeDocFormat(col.DocumentFormat)
 		fieldTypes := map[string]string{}
 		for _, f := range col.Fields {

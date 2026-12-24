@@ -1127,7 +1127,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		}
 	}()
 	if columnStoreHasTypedColumnPartOwners(*cfg) {
-		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
+		typedBatch, err = prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows), vectorIndexFieldsFromMeta(meta))
 		if err != nil {
 			return nil, err
 		}

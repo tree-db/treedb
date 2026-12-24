@@ -2285,7 +2285,10 @@ func scanColumnMetaDictIndexedV2(
 		rawLenU64 := binary.LittleEndian.Uint64(data[off+24 : off+32])
 		off += 32
 
-		if flags != 0 && flags != columnMetaDictIndexedFlagDense && flags != columnMetaDictIndexedFlagFrontCoded {
+		if flags != 0 &&
+			flags != columnMetaDictIndexedFlagDense &&
+			flags != columnMetaDictIndexedFlagFrontCoded &&
+			flags != typedcolumn.DictionaryIndexedFlagFSST {
 			return fmt.Errorf("indexed dictionary %q unsupported flags=0x%x", name, flags)
 		}
 		if codecU16 > math.MaxUint8 {
@@ -2320,6 +2323,14 @@ func scanColumnMetaDictIndexedV2(
 			}
 		}
 		switch flags {
+		case typedcolumn.DictionaryIndexedFlagFSST:
+			minRaw := uint64(0)
+			if entryCount > 0 {
+				minRaw = uint64(typedColumnPreparedDictFSSTHeaderBytes)
+			}
+			if minRaw > uint64(rawLen) {
+				return fmt.Errorf("indexed fsst dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		case columnMetaDictIndexedFlagFrontCoded:
 			minRaw := uint64(0)
 			if entryCount > 0 || rawLen > 0 {
@@ -2388,6 +2399,33 @@ func scanColumnMetaDictIndexedV2(
 		blockOff := 0
 		var hasVal bool
 		var minB, maxB []byte
+		if entry.flags == typedcolumn.DictionaryIndexedFlagFSST {
+			tmpOut := typedcolumn.DecodedDictionaries{
+				ValuesByCode: make(map[string][]string, 1),
+			}
+			if err := typedcolumn.DecodeIndexedFSSTDictionaryColumnBlock(entry.name, blockBytes, int(entry.entryCount), typedcolumn.DictionaryDecodeMode{ValuesByCode: true}, &tmpOut); err != nil {
+				ws.trimDictScratch()
+				return err
+			}
+			for _, v := range tmpOut.ValuesByCode[entry.name] {
+				if !hasVal {
+					minB = append(minB[:0], v...)
+					maxB = append(maxB[:0], v...)
+					hasVal = true
+				} else if bytes.Compare([]byte(v), minB) < 0 {
+					minB = append(minB[:0], v...)
+				} else if bytes.Compare([]byte(v), maxB) > 0 {
+					maxB = append(maxB[:0], v...)
+				}
+			}
+			if hasVal {
+				out[colIdx].minStr = string(minB)
+				out[colIdx].maxStr = string(maxB)
+				out[colIdx].hasValue = true
+			}
+			ws.trimDictScratch()
+			continue
+		}
 		if entry.flags == columnMetaDictIndexedFlagFrontCoded {
 			if len(blockBytes) < columnMetaDictFrontCodedHeaderBytes {
 				ws.trimDictScratch()

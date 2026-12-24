@@ -292,9 +292,11 @@ type TypedStorageAutoCompactionConfig struct {
 // TCMR rollup consolidation, and eager superseded-segment reclamation.
 func DefaultAutoConvergenceTypedStorageConfig() *ColumnStoreConfig {
 	return &ColumnStoreConfig{
-		Enabled:               true,
-		CompressionPolicy:     TypedColumnTieredAutoCodec,
-		AutoAggregateMetadata: true,
+		Enabled:                       true,
+		CompressionPolicy:             TypedColumnTieredAutoCodec,
+		TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+		TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionAuto,
+		AutoAggregateMetadata:         true,
 		AutoCompaction: &TypedStorageAutoCompactionConfig{
 			Enabled:                true,
 			AdaptiveTargetRows:     true,
@@ -350,6 +352,7 @@ type ColumnStoreConfig struct {
 	TypedColumnSectionCompression          ColumnStoreTypedColumnCompression `json:"typed_column_section_compression,omitempty"`
 	CompressionPolicy                      TypedColumnCompressionPolicy      `json:"compression_policy,omitempty"`
 	CompressionGoal                        CompressionGoal                   `json:"compression_goal,omitempty"`
+	BalanceProfile                         CompressionBalanceProfile         `json:"balance_profile,omitempty"`
 	AutoCodecProfile                       string                            `json:"auto_codec_profile,omitempty"`
 	L0Buffer                               *TypedColumnL0BufferConfig        `json:"l0_buffer,omitempty"`
 	AutoAggregateMetadata                  bool                              `json:"auto_aggregate_metadata,omitempty"`
@@ -672,6 +675,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	if out.ProfileSupport == "" {
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
+	if !out.BalanceProfile.Valid() {
+		return nil, fmt.Errorf("collections: unsupported typed-column balance profile %d", out.BalanceProfile)
+	}
 	if !compresspolicy.CompressionGoal(out.CompressionGoal).Valid() {
 		return nil, fmt.Errorf("collections: unsupported typed-column compression goal %d", out.CompressionGoal)
 	}
@@ -704,36 +710,33 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		return nil, err
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
-	if out.CompressionGoal == CompressionGoalOff {
-		if typedColumnCompressionDefault {
+	effectiveOff := out.BalanceProfile == CompressionBalanceOff || out.CompressionGoal == CompressionGoalOff
+	if effectiveOff {
+		if typedColumnCompressionDefault || out.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
 			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
-		}
-	} else if out.CompressionGoal != CompressionGoalAuto {
-		if typedColumnCompressionDefault {
-			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-			if out.CompressionPolicy == TypedColumnCompressionPolicyDefault {
-				out.CompressionPolicy = TypedColumnTieredAutoCodec
-			}
 		}
 	} else if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
 		out.TypedColumnCompression = TypedColumnCompressionMinLZ
-	} else if out.CompressionPolicy == TypedColumnTieredAutoCodec && typedColumnCompressionDefault {
+	} else if typedColumnCompressionDefault {
 		out.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+		if out.CompressionPolicy == TypedColumnCompressionPolicyDefault {
+			out.CompressionPolicy = TypedColumnTieredAutoCodec
+		}
 	}
 	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
 	if err != nil {
 		return nil, err
 	}
 	out.TypedColumnCompression = typedColumnCompression
-	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) {
-		if typedColumnCompressionDefault {
-			if out.CompressionGoal == CompressionGoalOff {
-				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
-			} else if out.CompressionGoal != CompressionGoalAuto || out.CompressionPolicy == TypedColumnTieredAutoCodec {
-				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
-			} else {
-				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
-			}
+	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) ||
+		(effectiveOff && out.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionAuto) {
+		if effectiveOff {
+			out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+		} else if typedColumnCompressionDefault ||
+			out.BalanceProfile != CompressionBalanceAuto ||
+			out.CompressionGoal != CompressionGoalAuto ||
+			out.CompressionPolicy == TypedColumnTieredAutoCodec {
+			out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
 		} else {
 			out.TypedColumnSectionCompression = out.TypedColumnCompression
 		}
@@ -1163,6 +1166,9 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	if err := validateColumnStoreProfileSupport(cfg.ProfileSupport); err != nil {
 		return err
 	}
+	if !cfg.BalanceProfile.Valid() {
+		return fmt.Errorf("collections: unsupported typed-column balance profile %d", cfg.BalanceProfile)
+	}
 	if !compresspolicy.CompressionGoal(cfg.CompressionGoal).Valid() {
 		return fmt.Errorf("collections: unsupported typed-column compression goal %d", cfg.CompressionGoal)
 	}
@@ -1561,6 +1567,7 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 		cfg.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.CompressionPolicy == TypedColumnCompressionPolicyDefault &&
 		cfg.CompressionGoal == CompressionGoalAuto &&
+		cfg.BalanceProfile == CompressionBalanceAuto &&
 		cfg.AutoCodecProfile == "" &&
 		cfg.L0Buffer == nil &&
 		!cfg.AutoAggregateMetadata &&
@@ -1712,6 +1719,7 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		a.TypedColumnSectionCompression != b.TypedColumnSectionCompression ||
 		a.CompressionPolicy != b.CompressionPolicy ||
 		a.CompressionGoal != b.CompressionGoal ||
+		a.BalanceProfile != b.BalanceProfile ||
 		a.AutoCodecProfile != b.AutoCodecProfile ||
 		a.AutoAggregateMetadata != b.AutoAggregateMetadata ||
 		!typedColumnL0BufferConfigEqual(a.L0Buffer, b.L0Buffer) ||
@@ -1823,6 +1831,10 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	if cfg.CompressionGoal != CompressionGoalAuto {
 		writeHashString(&d, "compression_goal")
 		writeHashUint64(&d, uint64(cfg.CompressionGoal))
+	}
+	if cfg.BalanceProfile != CompressionBalanceAuto {
+		writeHashString(&d, "balance_profile")
+		writeHashUint64(&d, uint64(cfg.BalanceProfile))
 	}
 	if cfg.AutoCodecProfile != "" {
 		writeHashString(&d, cfg.AutoCodecProfile)

@@ -233,7 +233,7 @@ func TestCanonicalCompactionTypedColumnCompression(t *testing.T) {
 		{"OFF", ColumnStoreTypedColumnCompressionNone},
 		{"compression_off", ColumnStoreTypedColumnCompressionNone},
 		{" none ", ColumnStoreTypedColumnCompressionNone},
-		{"default", ColumnStoreTypedColumnCompressionLZ4},
+		{"default", ColumnStoreTypedColumnCompressionAuto},
 		{"LZ4", ColumnStoreTypedColumnCompressionLZ4},
 		{" Snappy ", ColumnStoreTypedColumnCompressionSnappy},
 		{"MiNLz", TypedColumnCompressionMinLZ},

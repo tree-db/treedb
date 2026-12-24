@@ -60,6 +60,10 @@ type ColumnStoreCompactOptions struct {
 	// CompressionGoalStorageDense, CompressionGoalOff). Zero
 	// (CompressionGoalAuto) preserves the collection's configured goal/policy.
 	CompressionGoal CompressionGoal
+	// BalanceProfile optionally overrides the semantic CompressionBalanceProfile
+	// used for L1 compaction parts. Zero (CompressionBalanceAuto) preserves the
+	// collection's configured balance profile / goal / policy.
+	BalanceProfile CompressionBalanceProfile
 	// GlobalSortMerge globally re-partitions and sort-merges insert-only
 	// generations according to the collection's declared SortKey so output L1
 	// parts have tightly bounded sort-key zone maps (adjacent parts may share a
@@ -202,6 +206,15 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	}
 	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
 		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
+	}
+	if !opts.BalanceProfile.Valid() {
+		return stats, fmt.Errorf("collections: unsupported compaction balance profile %d", opts.BalanceProfile)
+	}
+	if opts.BalanceProfile != CompressionBalanceAuto && (opts.CompressionGoal != CompressionGoalAuto || opts.AutoCodecProfile != "") {
+		return stats, fmt.Errorf("collections: conflicting compaction overrides: balance_profile=%s cannot be combined with compression_goal=%s or auto_codec_profile=%q", opts.BalanceProfile, opts.CompressionGoal, opts.AutoCodecProfile)
+	}
+	if opts.CompressionGoal != CompressionGoalAuto && opts.AutoCodecProfile != "" {
+		return stats, fmt.Errorf("collections: conflicting compaction overrides: compression_goal=%s and auto_codec_profile=%q cannot both be set", opts.CompressionGoal, opts.AutoCodecProfile)
 	}
 	if opts.TypedColumnCompression != "" {
 		canonicalComp, err := canonicalCompactionTypedColumnCompression(opts.TypedColumnCompression)
@@ -355,25 +368,37 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		}
 		opts.AutoCodecProfile = canonicalProfile
 	}
+	if !opts.BalanceProfile.Valid() {
+		return stats, fmt.Errorf("collections: unsupported compaction balance profile %d", opts.BalanceProfile)
+	}
+	if opts.BalanceProfile != CompressionBalanceAuto && (opts.CompressionGoal != CompressionGoalAuto || opts.AutoCodecProfile != "") {
+		return stats, fmt.Errorf("collections: conflicting compaction overrides: balance_profile=%s cannot be combined with compression_goal=%s or auto_codec_profile=%q", opts.BalanceProfile, opts.CompressionGoal, opts.AutoCodecProfile)
+	}
 	if opts.CompressionGoal != CompressionGoalAuto && opts.AutoCodecProfile != "" {
 		return stats, fmt.Errorf("collections: conflicting compaction overrides: compression_goal=%s and auto_codec_profile=%q cannot both be set", opts.CompressionGoal, opts.AutoCodecProfile)
 	}
+	effectiveBalanceProfile := state.cfg.BalanceProfile
 	effectiveGoal := state.cfg.CompressionGoal
-	if opts.CompressionGoal != CompressionGoalAuto {
+	if opts.BalanceProfile != CompressionBalanceAuto {
+		effectiveBalanceProfile = opts.BalanceProfile
+		effectiveGoal = CompressionGoalAuto
+	} else if opts.CompressionGoal != CompressionGoalAuto {
 		effectiveGoal = opts.CompressionGoal
+		effectiveBalanceProfile = CompressionBalanceAuto
 	}
-	if opts.CompressionGoal == CompressionGoalOff {
+	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
 		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 	} else if opts.TypedColumnCompression == "" {
 		if opts.AutoCodecProfile != "" {
 			if state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
 				state.cfg.CompressionPolicy == TypedColumnTieredAutoCodec ||
+				state.cfg.BalanceProfile != CompressionBalanceAuto ||
 				state.cfg.CompressionGoal != CompressionGoalAuto {
 				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 			}
-		} else if effectiveGoal == CompressionGoalOff {
+		} else if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
-		} else if effectiveGoal != CompressionGoalAuto {
+		} else if effectiveBalanceProfile != CompressionBalanceAuto || effectiveGoal != CompressionGoalAuto {
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 		} else {
 			switch state.cfg.CompressionPolicy {
@@ -425,7 +450,7 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 
 	prepState := state
 	prepState.cfg = state.cfg.copy()
-	allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+	allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfile(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile)
 	prepared, err := c.prepareColumnStoreCompactionAssets(prepState, allowCompactionZSTD, rows)
 	if err != nil {
 		return stats, err
@@ -792,11 +817,13 @@ type resolvedCompactionCompressionPlan struct {
 
 func resolveCompactionCompressionPlan(stateCfg ColumnStoreConfig, opts ColumnStoreCompactOptions) resolvedCompactionCompressionPlan {
 	prepCfg := stateCfg.copy()
-	allowZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
-	effectiveGoalOff := prepCfg.CompressionGoal == CompressionGoalOff
+	allowZSTD := applyCompactionCompressionOverridesWithBalanceProfile(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile)
+	effectiveGoalOff := prepCfg.BalanceProfile == CompressionBalanceOff || prepCfg.CompressionGoal == CompressionGoalOff
 	hasOverride := opts.TypedColumnCompression != "" ||
 		opts.AutoCodecProfile != "" ||
 		opts.CompressionGoal != CompressionGoalAuto ||
+		opts.BalanceProfile != CompressionBalanceAuto ||
+		stateCfg.BalanceProfile != CompressionBalanceAuto ||
 		stateCfg.CompressionGoal != CompressionGoalAuto ||
 		stateCfg.CompressionPolicy != TypedColumnCompressionPolicyDefault
 	isAutoTarget := hasOverride && !allowZSTD && !effectiveGoalOff && prepCfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
@@ -814,21 +841,31 @@ func resolveCompactionCompressionPlan(stateCfg ColumnStoreConfig, opts ColumnSto
 	}
 }
 
-func applyCompactionCompressionOverridesWithGoal(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string, compressionGoal CompressionGoal) bool {
+func applyCompactionCompressionOverridesWithBalanceProfile(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string, compressionGoal CompressionGoal, balanceProfile CompressionBalanceProfile) bool {
 	if prepCfg != nil {
-		if compressionGoal != CompressionGoalAuto {
+		if balanceProfile != CompressionBalanceAuto {
+			prepCfg.BalanceProfile = balanceProfile
+			prepCfg.CompressionGoal = CompressionGoalAuto
+			prepCfg.AutoCodecProfile = ""
+		} else if compressionGoal != CompressionGoalAuto {
 			// Explicit compaction CompressionGoal is authoritative over any
-			// inherited AutoCodecProfile on the collection config.
+			// inherited BalanceProfile/AutoCodecProfile on the collection config.
+			prepCfg.BalanceProfile = CompressionBalanceAuto
 			prepCfg.CompressionGoal = compressionGoal
 			prepCfg.AutoCodecProfile = ""
 		} else if autoCodecProfile != "" {
 			// Explicit compaction AutoCodecProfile override supersedes any
-			// inherited CompressionGoal on the collection config.
+			// inherited BalanceProfile/CompressionGoal on the collection config.
+			prepCfg.BalanceProfile = CompressionBalanceAuto
 			prepCfg.CompressionGoal = CompressionGoalAuto
 			prepCfg.AutoCodecProfile = autoCodecProfile
 		}
 	}
 	return applyCompactionTypedColumnCompressionOverride(prepCfg, override)
+}
+
+func applyCompactionCompressionOverridesWithGoal(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string, compressionGoal CompressionGoal) bool {
+	return applyCompactionCompressionOverridesWithBalanceProfile(prepCfg, override, autoCodecProfile, compressionGoal, CompressionBalanceAuto)
 }
 
 func applyCompactionCompressionOverrides(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string) bool {
@@ -839,11 +876,12 @@ func applyCompactionTypedColumnCompressionOverride(prepCfg *ColumnStoreConfig, o
 	if prepCfg == nil {
 		return false
 	}
-	if prepCfg.CompressionGoal != CompressionGoalAuto {
+	if prepCfg.BalanceProfile != CompressionBalanceAuto || prepCfg.CompressionGoal != CompressionGoalAuto {
 		// L1 compaction clears CompressionPolicy so policy resolution evaluates
-		// TierGen1ColumnL1 via compresspolicy instead of TierGen0ColumnL0.
+		// TierGen1ColumnL1 (or explicit BalanceProfile tier) via compresspolicy
+		// instead of TierGen0ColumnL0.
 		prepCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
-		if prepCfg.CompressionGoal == CompressionGoalOff {
+		if prepCfg.BalanceProfile == CompressionBalanceOff || prepCfg.CompressionGoal == CompressionGoalOff {
 			prepCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
 			prepCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
 			return false

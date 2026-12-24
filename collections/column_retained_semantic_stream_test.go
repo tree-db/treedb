@@ -708,11 +708,13 @@ func BenchmarkColumnRetainedSemanticStreamV2ClusteredStorageBytes(b *testing.B) 
 func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name        string
-		compression ColumnStoreTypedColumnCompression
-		wantMagic   []byte
+		name               string
+		compression        ColumnStoreTypedColumnCompression
+		sectionCompression ColumnStoreTypedColumnCompression
+		wantMagic          []byte
 	}{
-		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
+		{name: "default_auto_minlz", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockMinLZMagic},
+		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, sectionCompression: ColumnStoreTypedColumnCompressionZSTD, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
 		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4, wantMagic: columnRetainedSemanticStreamV1BlockLZ4Magic},
 		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy, wantMagic: columnRetainedSemanticStreamV1BlockSnappyMagic},
 		{name: "minlz", compression: TypedColumnCompressionMinLZ, wantMagic: columnRetainedSemanticStreamV1BlockMinLZMagic},
@@ -738,6 +740,9 @@ func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *te
 					csCfg := semanticStreamV2TestConfig()
 					csCfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
 					csCfg.TypedColumnCompression = tc.compression
+					if tc.sectionCompression != "" {
+						csCfg.TypedColumnSectionCompression = tc.sectionCompression
+					}
 					if _, err := mgr.CreateCollection(&CollectionMeta{
 						Name: "events",
 						Options: CollectionOptions{
@@ -827,9 +832,14 @@ func makeSemanticStreamV1ZSTDBenchBlock(tb testing.TB, rowCount int) (raw, store
 	if err != nil {
 		tb.Fatalf("encodeColumnRetainedSemanticStreamV1RawBlock: %v", err)
 	}
-	stored, err = encodeColumnRetainedSemanticStreamV1StoredBlock(raw)
+	enc, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
-		tb.Fatalf("encodeColumnRetainedSemanticStreamV1StoredBlock: %v", err)
+		tb.Fatalf("newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(zstd): %v", err)
+	}
+	defer enc.close()
+	stored, err = enc.encodeWithRawLimit(raw, 0)
+	if err != nil {
+		tb.Fatalf("encodeWithRawLimit(zstd): %v", err)
 	}
 	if !bytes.HasPrefix(stored, columnRetainedSemanticStreamV1BlockZSTDMagic) {
 		tb.Fatalf("expected ZSTD stored block magic, got %q", stored[:min(len(stored), len(columnRetainedSemanticStreamV1BlockZSTDMagic))])

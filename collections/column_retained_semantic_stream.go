@@ -26,6 +26,7 @@ import (
 	"github.com/tree-db/minlz"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/jsonsimd"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -1761,7 +1762,7 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBloc
 	defer streams.release()
 	rows := prepared.rows
 	encoderStart := time.Now()
-	storedBlockEncoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(cfg.TypedColumnSectionCompression, localScratch)
+	storedBlockEncoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(cfg), localScratch)
 	if err != nil {
 		return columnRetainedSemanticStreamV1PreparedBlock{}, err
 	}
@@ -2984,8 +2985,45 @@ func releaseColumnDeclaredValueSlabs(slabs [][]columnDeclaredValue) {
 	}
 }
 
+func resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(cfg ColumnStoreConfig) ColumnStoreTypedColumnCompression {
+	if cfg.BalanceProfile == CompressionBalanceOff || cfg.CompressionGoal == CompressionGoalOff {
+		return ColumnStoreTypedColumnCompressionNone
+	}
+	raw := cfg.TypedColumnSectionCompression
+	if raw == ColumnStoreTypedColumnCompressionNone {
+		return ColumnStoreTypedColumnCompressionNone
+	}
+	if raw == ColumnStoreTypedColumnCompressionLZ4 ||
+		raw == ColumnStoreTypedColumnCompressionSnappy ||
+		raw == TypedColumnCompressionMinLZ ||
+		raw == ColumnStoreTypedColumnCompressionZSTD {
+		return raw
+	}
+	intent, err := resolveTypedColumnAutoCodecIntent(cfg)
+	if err != nil {
+		return TypedColumnCompressionMinLZ
+	}
+	spec := compresspolicy.ResolveColumnarSpec(intent, 0)
+	if !spec.Enabled {
+		return ColumnStoreTypedColumnCompressionNone
+	}
+	if !spec.AllowZSTD || spec.ZSTDLevel == compresspolicy.ZSTDLevelFastest || spec.SkipZSTDWhenMinLZRatioLE > 0 {
+		return TypedColumnCompressionMinLZ
+	}
+	return ColumnStoreTypedColumnCompressionZSTD
+}
+
+func encodeColumnRetainedSemanticStreamV1StoredBlockForConfig(cfg ColumnStoreConfig, raw []byte, compressedRawLimit int) ([]byte, error) {
+	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(cfg), false)
+	if err != nil {
+		return nil, err
+	}
+	defer encoder.close()
+	return encoder.encodeWithRawLimit(raw, compressedRawLimit)
+}
+
 func newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(localScratch bool) (*columnRetainedSemanticStreamV1StoredBlockEncoder, error) {
-	return newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, localScratch)
+	return newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(TypedColumnCompressionMinLZ, localScratch)
 }
 
 func resolveColumnRetainedSemanticStreamV1BlockCodec(compression ColumnStoreTypedColumnCompression) ColumnStoreTypedColumnCompression {
@@ -2993,7 +3031,7 @@ func resolveColumnRetainedSemanticStreamV1BlockCodec(compression ColumnStoreType
 	case ColumnStoreTypedColumnCompressionNone, ColumnStoreTypedColumnCompressionLZ4, ColumnStoreTypedColumnCompressionSnappy, ColumnStoreTypedColumnCompressionZSTD, TypedColumnCompressionMinLZ:
 		return compression
 	default:
-		return ColumnStoreTypedColumnCompressionZSTD
+		return TypedColumnCompressionMinLZ
 	}
 }
 

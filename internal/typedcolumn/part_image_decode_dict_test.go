@@ -560,3 +560,33 @@ func BenchmarkFlatDictionaryDecode_NonASCII_UTF8Validation(b *testing.B) {
 		}
 	})
 }
+
+func TestDecodeIndexedFSSTDictionaryColumnBlock_RejectsOversizedEntryCount(t *testing.T) {
+	// Malformed 10-byte FSST dictionary: total_str_bytes=0, table_len=1, empty table=0x00,
+	// paired with a huge entryCount (1<<30) that must fail before allocating entry slices/maps.
+	block := make([]byte, 10)
+	block[8] = 1
+	block[9] = 0
+	out := DecodedDictionaries{
+		Forward:          make(map[string]map[string]int64),
+		Reverse:          make(map[string]map[int64]string),
+		ValuesByCode:     make(map[string][]string),
+		FlatValuesByCode: make(map[string]FlatDictionary),
+	}
+	err := DecodeIndexedFSSTDictionaryColumnBlock("col", block, 1<<30, DictionaryDecodeMode{
+		Forward:          true,
+		Reverse:          true,
+		ValuesByCode:     true,
+		FlatValuesByCode: true,
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "truncated fsst dictionary") {
+		t.Fatalf("err=%v want truncated fsst dictionary error", err)
+	}
+	// Empty dictionary must remain valid.
+	if err := DecodeIndexedFSSTDictionaryColumnBlock("col", nil, 0, DictionaryDecodeMode{ValuesByCode: true}, &out); err != nil {
+		t.Fatalf("empty fsst dict decode: %v", err)
+	}
+	if len(out.ValuesByCode["col"]) != 0 {
+		t.Fatalf("empty fsst dict len=%d want 0", len(out.ValuesByCode["col"]))
+	}
+}

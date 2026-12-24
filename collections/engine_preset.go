@@ -42,6 +42,8 @@ type EnginePresetConfig struct {
 	AggregateMetadata   []ColumnAggregateMetadata
 	RetainedPayload     ColumnRetainedPayloadPolicy
 	ProfileSupport      ColumnStoreProfileSupport
+	BalanceProfile      CompressionBalanceProfile
+	CompressionGoal     CompressionGoal
 	OmitPrimaryKeyIndex bool
 }
 
@@ -131,7 +133,26 @@ func presetConfigHasColumnFields(cfg EnginePresetConfig) bool {
 		len(cfg.AggregateMetadata) > 0 ||
 		cfg.RetainedPayload != "" ||
 		cfg.ProfileSupport != "" ||
+		cfg.BalanceProfile != CompressionBalanceAuto ||
+		cfg.CompressionGoal != CompressionGoalAuto ||
 		cfg.OmitPrimaryKeyIndex
+}
+
+func applyPresetColumnCompressionDefaults(colCfg *ColumnStoreConfig, balanceProfile CompressionBalanceProfile, goal CompressionGoal) {
+	if colCfg == nil {
+		return
+	}
+	colCfg.BalanceProfile = balanceProfile
+	colCfg.CompressionGoal = goal
+	if balanceProfile == CompressionBalanceOff || goal == CompressionGoalOff {
+		colCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
+		colCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		colCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+		return
+	}
+	colCfg.CompressionPolicy = TypedColumnTieredAutoCodec
+	colCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+	colCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
 }
 
 // NewDocumentCollectionOptions returns validated CollectionOptions for a
@@ -213,6 +234,7 @@ func NewColumnCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 		RetainedPayload:     retained,
 		ProfileSupport:      cfg.ProfileSupport,
 	}
+	applyPresetColumnCompressionDefaults(colCfg, cfg.BalanceProfile, cfg.CompressionGoal)
 	if cfg.OmitPrimaryKeyIndex && retained == ColumnRetainedPayloadNonColumn {
 		colCfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
 	}
@@ -256,6 +278,8 @@ func NewHybridCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 			SortKey:           slices.Clone(cfg.SortKey),
 			AggregateMetadata: cloneColumnAggregateMetadata(cfg.AggregateMetadata),
 			ProfileSupport:    cfg.ProfileSupport,
+			BalanceProfile:    cfg.BalanceProfile,
+			CompressionGoal:   cfg.CompressionGoal,
 		},
 	}
 	if _, err := normalizeCollectionMetaSyntax(CollectionMeta{Name: "_preset", Options: copyCollectionOptions(opts)}); err != nil {
@@ -295,18 +319,20 @@ func NewVectorCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 		if cfg.RetainedPayload != ColumnRetainedPayloadNonColumn && cfg.RetainedPayload != ColumnRetainedPayloadNone {
 			return CollectionOptions{}, fmt.Errorf("collections: vector engine unsupported retained_payload %q", cfg.RetainedPayload)
 		}
+		colCfg := &ColumnStoreConfig{
+			Enabled:           true,
+			Columns:           slices.Clone(cfg.Columns),
+			SortKey:           slices.Clone(cfg.SortKey),
+			AggregateMetadata: cloneColumnAggregateMetadata(cfg.AggregateMetadata),
+			RetainedPayload:   cfg.RetainedPayload,
+			ProfileSupport:    cfg.ProfileSupport,
+		}
+		applyPresetColumnCompressionDefaults(colCfg, cfg.BalanceProfile, cfg.CompressionGoal)
 		opts = CollectionOptions{
 			Engine:         EngineVector,
 			DocumentFormat: docFormat,
 			PrimaryLayout:  PrimaryLayoutColumnShredded,
-			ColumnStore: &ColumnStoreConfig{
-				Enabled:           true,
-				Columns:           slices.Clone(cfg.Columns),
-				SortKey:           slices.Clone(cfg.SortKey),
-				AggregateMetadata: cloneColumnAggregateMetadata(cfg.AggregateMetadata),
-				RetainedPayload:   cfg.RetainedPayload,
-				ProfileSupport:    cfg.ProfileSupport,
-			},
+			ColumnStore:    colCfg,
 		}
 	} else {
 		opts = CollectionOptions{
@@ -318,6 +344,8 @@ func NewVectorCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 				SortKey:           slices.Clone(cfg.SortKey),
 				AggregateMetadata: cloneColumnAggregateMetadata(cfg.AggregateMetadata),
 				ProfileSupport:    cfg.ProfileSupport,
+				BalanceProfile:    cfg.BalanceProfile,
+				CompressionGoal:   cfg.CompressionGoal,
 			},
 		}
 	}

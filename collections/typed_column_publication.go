@@ -9,7 +9,6 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -496,7 +495,11 @@ func buildTypedColumnPartImageForDeclaredRowsWithResult(cfg ColumnStoreConfig, g
 }
 
 func buildTypedColumnPartImageFromSourceWithResult(cfg ColumnStoreConfig, generation, partID uint64, rows typedColumnAdapterRowSource) (typedColumnPartImageBuildResult, error) {
-	prepared, err := prepareTypedColumnPartBatchFromSource(cfg, partID, rows)
+	return buildTypedColumnPartImageFromSourceWithResultAndVectorIndexFields(cfg, generation, partID, rows, nil)
+}
+
+func buildTypedColumnPartImageFromSourceWithResultAndVectorIndexFields(cfg ColumnStoreConfig, generation, partID uint64, rows typedColumnAdapterRowSource, vectorIndexFields map[string]struct{}) (typedColumnPartImageBuildResult, error) {
+	prepared, err := prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(cfg, partID, rows, vectorIndexFields)
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}
@@ -510,7 +513,11 @@ func buildTypedColumnPartImageFromSourceWithResult(cfg ColumnStoreConfig, genera
 type typedColumnPartOptionsValidator func(ColumnStoreConfig, typedColumnAdapterOptions, []typedColumnAdapterColumn) error
 
 func prepareTypedColumnPartBatchFromSource(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource) (*typedColumnAdapterPreparedBatch, error) {
-	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, nil, false)
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg, partID, rows, nil, false, nil)
+}
+
+func prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, vectorIndexFields map[string]struct{}) (*typedColumnAdapterPreparedBatch, error) {
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg, partID, rows, nil, false, vectorIndexFields)
 }
 
 func prepareTypedColumnPartBatchFromCompactBucketViewForConfig(
@@ -519,6 +526,17 @@ func prepareTypedColumnPartBatchFromCompactBucketViewForConfig(
 	view *compactBucketRowView,
 	colFillMaxWorkers int,
 	scratch *compactBucketBatchScratch,
+) (*typedColumnAdapterPreparedBatch, error) {
+	return prepareTypedColumnPartBatchFromCompactBucketViewForConfigWithVectorIndexFields(cfg, partID, view, colFillMaxWorkers, scratch, nil)
+}
+
+func prepareTypedColumnPartBatchFromCompactBucketViewForConfigWithVectorIndexFields(
+	cfg ColumnStoreConfig,
+	partID uint64,
+	view *compactBucketRowView,
+	colFillMaxWorkers int,
+	scratch *compactBucketBatchScratch,
+	vectorIndexFields map[string]struct{},
 ) (*typedColumnAdapterPreparedBatch, error) {
 	if !columnStoreHasTypedColumnPartOwners(cfg) {
 		return nil, nil
@@ -531,7 +549,7 @@ func prepareTypedColumnPartBatchFromCompactBucketViewForConfig(
 	if err != nil {
 		return nil, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, false)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, partID, fields, sortKey, false, vectorIndexFields)
 	if err != nil {
 		return nil, err
 	}
@@ -547,10 +565,14 @@ func prepareTypedColumnPartBatchFromCompactBucketViewForConfig(
 }
 
 func prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator) (*typedColumnAdapterPreparedBatch, error) {
-	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, validate, false)
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg, partID, rows, validate, false, nil)
 }
 
 func prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator, allowCompactionZSTD bool) (*typedColumnAdapterPreparedBatch, error) {
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg, partID, rows, validate, allowCompactionZSTD, nil)
+}
+
+func prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator, allowCompactionZSTD bool, vectorIndexFields map[string]struct{}) (*typedColumnAdapterPreparedBatch, error) {
 	if !columnStoreHasTypedColumnPartOwners(cfg) {
 		return nil, nil
 	}
@@ -562,7 +584,7 @@ func prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(
 	if err != nil {
 		return nil, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, allowCompactionZSTD)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTDAndVectorIndexFields(cfg, partID, fields, sortKey, allowCompactionZSTD, vectorIndexFields)
 	if err != nil {
 		return nil, err
 	}
@@ -580,11 +602,15 @@ func prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(
 }
 
 func buildTypedColumnPartImageForDeclaredRowsWithCodec(cfg ColumnStoreConfig, generation, partID uint64, rows []columnDeclaredRow, codec *typedcolumn.BuildCodec) (typedColumnPartImageBuildResult, error) {
-	return buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(cfg, generation, partID, rows, codec, false)
+	return buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTDAndVectorIndexFields(cfg, generation, partID, rows, codec, false, nil)
 }
 
 func buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(cfg ColumnStoreConfig, generation, partID uint64, rows []columnDeclaredRow, codec *typedcolumn.BuildCodec, allowCompactionZSTD bool) (typedColumnPartImageBuildResult, error) {
-	prepared, err := prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, newTypedColumnDeclaredRowSource(cfg.Columns, rows), nil, allowCompactionZSTD)
+	return buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTDAndVectorIndexFields(cfg, generation, partID, rows, codec, allowCompactionZSTD, nil)
+}
+
+func buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTDAndVectorIndexFields(cfg ColumnStoreConfig, generation, partID uint64, rows []columnDeclaredRow, codec *typedcolumn.BuildCodec, allowCompactionZSTD bool, vectorIndexFields map[string]struct{}) (typedColumnPartImageBuildResult, error) {
+	prepared, err := prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTDAndVectorIndexFields(cfg, partID, newTypedColumnDeclaredRowSource(cfg.Columns, rows), nil, allowCompactionZSTD, vectorIndexFields)
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}
@@ -679,12 +705,6 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 	}
 	imageStart := time.Now()
 	imageOpts := typedColumnPublicationImageOptions(part)
-	if !imageOpts.SectionAutoCodec && imageOpts.SectionCompression == typedcolumn.CompressionZSTD {
-		// L0 ingest uses SpeedFastest for explicit ZSTD sections to avoid
-		// zstd.doubleFastEncoder CPU and ~16 MiB/worker live encoder state.
-		imageOpts.SectionZSTDLevel = compresspolicy.ZSTDLevelFastest
-		imageOpts.SectionZSTDLevelSet = true
-	}
 	img, err := typedcolumn.PrepareColumnPartImage(part.Part, imageOpts)
 	if err != nil {
 		return nil, err
@@ -725,6 +745,7 @@ func (p *preparedTypedColumnPartImage) finalize(partID uint64) (typedColumnPartI
 
 func typedColumnPublicationImageOptions(part *typedColumnAdapterPart) typedcolumn.ColumnPartImageOptions {
 	imageOpts := part.imageOptions()
+	imageOpts.AllowFSSTDictionaries = true
 	if typedColumnPublicationShouldUsePerColumnDictBlocks(part) {
 		imageOpts.PerColumnDictionaryBlocks = true
 	}

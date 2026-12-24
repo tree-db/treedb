@@ -620,6 +620,76 @@ func (n *Node) GetInternalEntryView(index uint16) (key []byte, childID uint64, e
 	return key, childRef.Page, nil
 }
 
+// ForEachInternalEntryRef visits every (key, childRef) entry of an internal
+// node in ascending order in O(N) time. The key slice passed to fn is a view
+// valid only for the duration of that callback invocation; callers that retain
+// keys must copy them.
+func (n *Node) ForEachInternalEntryRef(fn func(key []byte, childRef page.ChildRef) error) error {
+	if fn == nil {
+		return nil
+	}
+	if n.Type() != page.PageTypeInternal {
+		return ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.forEachInternalPrefixEntryRef(fn)
+	}
+	if n.internalBaseDelta() {
+		meta, err := n.internalBaseDeltaMeta()
+		if err != nil {
+			return err
+		}
+		deltaWidth, entryHeader := n.internalBaseDeltaEntryWidths()
+		var stackKey [256]byte
+		keyBuf := stackKey[:0]
+		count := n.Count()
+		for i := uint16(0); i < count; i++ {
+			offset, err := n.getOffset(i)
+			if err != nil {
+				return err
+			}
+			ptr := int(offset)
+			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				return ErrCorruptedNode
+			}
+			suffixLen := int(getUint16(n.data[ptr : ptr+2]))
+			deltaStart := ptr + 2
+			var delta uint64
+			if deltaWidth == 2 {
+				delta = uint64(getUint16(n.data[deltaStart : deltaStart+2]))
+			} else {
+				delta = uint64(binary.LittleEndian.Uint32(n.data[deltaStart : deltaStart+4]))
+			}
+			suffixStart := ptr + entryHeader
+			suffixEnd := suffixStart + suffixLen
+			if suffixLen < 0 || suffixEnd > meta.footerStart {
+				return ErrCorruptedNode
+			}
+			keyLen := len(meta.prefix) + suffixLen
+			if n.fixedKeyScratch && keyLen > cap(n.keyScratch) {
+				return ErrCorruptedNode
+			}
+			keyBuf = append(keyBuf[:0], meta.prefix...)
+			keyBuf = append(keyBuf, n.data[suffixStart:suffixEnd]...)
+			if err := fn(keyBuf[:len(keyBuf):len(keyBuf)], page.PageChildRef(meta.baseChildID+delta)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	count := n.Count()
+	for i := uint16(0); i < count; i++ {
+		keyView, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return err
+		}
+		if err := fn(keyView, childRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (n *Node) GetInternalEntryRefView(index uint16) (key []byte, childRef page.ChildRef, err error) {
 	if n.internalPrefixCompressed() {
 		return n.getInternalPrefixEntryRefView(index)

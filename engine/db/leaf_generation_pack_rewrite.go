@@ -290,7 +290,11 @@ type leafRefRewriteCtx struct {
 	sourceLeafProfileByFile map[uint32]leafPackEncodingProfile
 	defaultLeafProfile      leafPackEncodingProfile
 
-	readRefreshRetried bool
+	readRefreshRetried        bool
+	snapshotBackedLeafReader  bool
+	enableLeafReadAheadWindow bool
+	leafReadWindow            valuelog.ReadAheadWindow
+	leafReadWindowInit        bool
 }
 
 type leafPackFrameRange struct {
@@ -719,7 +723,17 @@ func (c *leafRefRewriteCtx) readLeafPage(ptr page.ValuePtr) ([]byte, error) {
 		} else {
 			c.leafScratch = c.leafScratch[:0]
 		}
-		leafPage, usedScratch, err := c.leafToer.ReadUnsafeTo(ptr, c.leafScratch[:0])
+		var (
+			leafPage    []byte
+			usedScratch bool
+			err         error
+		)
+		if winToer, ok := c.leafToer.(unsafeToWindowReader); ok {
+			c.ensureLeafReadWindowInit()
+			leafPage, usedScratch, err = winToer.ReadUnsafeToWithWindow(ptr, c.leafScratch[:0], &c.leafReadWindow)
+		} else {
+			leafPage, usedScratch, err = c.leafToer.ReadUnsafeTo(ptr, c.leafScratch[:0])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1070,6 +1084,31 @@ func (c *leafRefRewriteCtx) rewriteLeafRef(ptr page.LeafLogPtr) (page.ChildRef, 
 	return next, true, nil
 }
 
+func (c *leafRefRewriteCtx) ensureLeafReadWindowInit() {
+	if c.leafReadWindowInit {
+		return
+	}
+	if c.snapshotBackedLeafReader {
+		c.leafReadWindow.EnableSnapshotFrameReuse()
+	} else {
+		switch r := c.leafReader.(type) {
+		case snapshotLogs:
+			c.leafReadWindow.EnableSnapshotFrameReuse()
+		case valueReader:
+			if _, ok := r.vlogs.(snapshotLogs); ok {
+				c.leafReadWindow.EnableSnapshotFrameReuse()
+			}
+		case *valueReader:
+			if r != nil {
+				if _, ok := r.vlogs.(snapshotLogs); ok {
+					c.leafReadWindow.EnableSnapshotFrameReuse()
+				}
+			}
+		}
+	}
+	c.leafReadWindowInit = true
+}
+
 func (c *leafRefRewriteCtx) readLeafPagesBatch(ptrs []page.LeafLogPtr) ([][]byte, error) {
 	if len(ptrs) == 0 {
 		return nil, nil
@@ -1096,19 +1135,34 @@ func (c *leafRefRewriteCtx) readLeafPagesBatch(ptrs []page.LeafLogPtr) ([][]byte
 		c.leafBatchPages[i] = c.leafBatchArena[start : start : start+page.PageSize]
 	}
 
+	allPrivate := false
+	nonePrivate := true
 	if c.privateLeafReader != nil {
-		allPrivate := true
+		allPrivate = true
 		for _, vp := range c.leafBatchValuePtrs {
-			if !c.privateLeafReader.HasSegment(vp.FileID) {
+			if c.privateLeafReader.HasSegment(vp.FileID) {
+				nonePrivate = false
+			} else {
 				allPrivate = false
+			}
+			if !allPrivate && !nonePrivate {
 				break
 			}
 		}
 		if allPrivate {
 			return c.privateLeafReader.ReadUnsafeAppendBatch(c.leafBatchValuePtrs, c.leafBatchPages)
 		}
-	} else if batcher, ok := c.leafReader.(unsafeAppendBatchReader); ok {
-		return batcher.ReadUnsafeAppendBatch(c.leafBatchValuePtrs, c.leafBatchPages)
+	}
+	if nonePrivate {
+		if c.enableLeafReadAheadWindow {
+			if batcher, ok := c.leafReader.(unsafeAppendBatchWindowReader); ok {
+				c.ensureLeafReadWindowInit()
+				return batcher.ReadUnsafeAppendBatchWithWindow(c.leafBatchValuePtrs, c.leafBatchPages, &c.leafReadWindow)
+			}
+		}
+		if batcher, ok := c.leafReader.(unsafeAppendBatchReader); ok {
+			return batcher.ReadUnsafeAppendBatch(c.leafBatchValuePtrs, c.leafBatchPages)
+		}
 	}
 
 	for i, vp := range c.leafBatchValuePtrs {
@@ -3243,23 +3297,25 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	copyStarted := time.Now()
 	leafCtx := &leafRefRewriteCtx{
-		ctx:                  ctx,
-		db:                   db,
-		pager:                stagingPager,
-		leafReader:           &snap.reader,
-		alloc:                tracker,
-		writer:               writer,
-		ridAlloc:             ridAlloc,
-		sourceIDs:            sourceIDs,
-		sourceChunks:         sourceChunks,
-		sourceChunkBytes:     normalizeValueLogRewriteChunkBytes(sourceChunkBytes),
-		singleSourceID:       singleSourceID,
-		hasSingleID:          hasSingleSourceID,
-		sourceGenerationIDs:  sourceGenerationIDs,
-		useSubtreeStatsPrune: len(sourceGenerationIDs) > 0,
-		absorbableGenByFile:  absorbableGenByFile,
-		maxCopiedBytes:       maxCopiedBytes,
-		leafFrameK:           leafFrameK,
+		ctx:                       ctx,
+		db:                        db,
+		pager:                     stagingPager,
+		leafReader:                &snap.reader,
+		snapshotBackedLeafReader:  true,
+		enableLeafReadAheadWindow: true,
+		alloc:                     tracker,
+		writer:                    writer,
+		ridAlloc:                  ridAlloc,
+		sourceIDs:                 sourceIDs,
+		sourceChunks:              sourceChunks,
+		sourceChunkBytes:          normalizeValueLogRewriteChunkBytes(sourceChunkBytes),
+		singleSourceID:            singleSourceID,
+		hasSingleID:               hasSingleSourceID,
+		sourceGenerationIDs:       sourceGenerationIDs,
+		useSubtreeStatsPrune:      len(sourceGenerationIDs) > 0,
+		absorbableGenByFile:       absorbableGenByFile,
+		maxCopiedBytes:            maxCopiedBytes,
+		leafFrameK:                leafFrameK,
 	}
 	if runStats != nil {
 		if len(runStats.sourceLeafProfileByFile) > 0 {
@@ -3390,6 +3446,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		rewriteErr error,
 	) {
 		leafCtx.leafReader = &targetSnap.reader
+		leafCtx.snapshotBackedLeafReader = true
+		leafCtx.leafReadWindow.Reset()
+		leafCtx.leafReadWindowInit = false
 		if toer, ok := leafCtx.leafReader.(unsafeToReader); ok {
 			leafCtx.leafToer = toer
 			if leafCtx.leafScratch == nil {

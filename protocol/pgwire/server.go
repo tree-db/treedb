@@ -2497,6 +2497,9 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
 	}
+	if !isTxnControlStatement(s) {
+		return false, nil
+	}
 	toks, err := tokenizeSQL(s)
 	if err != nil {
 		return false, nil
@@ -2809,32 +2812,27 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 // --- Session Compatibility ---
 
 func isSessionStatement(s string) bool {
-	fields := strings.Fields(strings.ToUpper(s))
-	if len(fields) == 0 {
-		return false
-	}
-	switch fields[0] {
+	kw, rest := firstKeywordUpperAndRest(s)
+	switch kw {
 	case "SET":
-		if len(fields) >= 2 && fields[1] == "CONSTRAINTS" {
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false
 		}
-		if key, _, _, ok := parseSetSessionCmd(s); ok && key == "search_path" {
+		if key, _, _, ok := parseSetSessionCmd(rest); ok && key == "search_path" {
 			return false
 		}
 		return true
 	case "RESET", "DISCARD", "DEALLOCATE":
 		return true
 	case "SHOW":
-		if len(fields) >= 2 && (fields[1] == "TABLES" || strings.EqualFold(normalizeShowParam(fields), "search_path")) {
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 && (strings.EqualFold(fields[1], "TABLES") || strings.EqualFold(normalizeShowParam(fields), "search_path")) {
 			return false
 		}
 		return true
 	case "SELECT":
-		norm := normalizeNoSpaceLower(s)
-		switch norm {
-		case "selectpg_backend_pid()", "selectversion()", "selectcurrent_database()", "select1":
-			return true
-		}
+		return matchSessionSelect(rest) != ""
 	}
 	return false
 }
@@ -2850,17 +2848,15 @@ func normalizeShowParam(fields []string) string {
 }
 
 func describeSessionStatement(s string) ([]colDesc, bool) {
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return nil, false
-	}
-	switch strings.ToUpper(fields[0]) {
+	kw, rest := firstKeywordUpperAndRest(s)
+	switch kw {
 	case "SHOW":
+		fields := strings.Fields(rest)
 		if len(fields) >= 2 && !strings.EqualFold(fields[1], "TABLES") {
 			return []colDesc{{Name: normalizeShowParam(fields), OID: OIDText}}, true
 		}
 	case "SELECT":
-		switch normalizeNoSpaceLower(s) {
+		switch matchSessionSelect(rest) {
 		case "selectpg_backend_pid()":
 			return []colDesc{{Name: "pg_backend_pid", OID: OIDInt4}}, true
 		case "selectversion()":
@@ -2875,6 +2871,9 @@ func describeSessionStatement(s string) ([]colDesc, bool) {
 }
 
 func isUnsupportedSetTxnMode(s string) (string, bool) {
+	if firstKeywordUpper(s) != "SET" {
+		return "", false
+	}
 	var parts []string
 	if toks, err := tokenizeSQL(s); err == nil && len(toks) > 0 {
 		parts = make([]string, 0, len(toks))
@@ -2919,25 +2918,23 @@ func isUnsupportedSetTxnMode(s string) (string, bool) {
 }
 
 func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16) (bool, error) {
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return false, nil
-	}
-	switch strings.ToUpper(fields[0]) {
+	kw, rest := firstKeywordUpperAndRest(s)
+	switch kw {
 	case "SET":
+		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
 		}
-		if handled, err := c.handleIsolation(s); handled {
+		if handled, err := c.handleIsolation(rest); handled {
 			return true, err
 		}
-		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
+		if mode, unsupported := isUnsupportedSetTxnMode(rest); unsupported {
 			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
 		}
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
-		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
+		if key, val, isLocal, ok := parseSetSessionCmd(rest); ok {
 			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
-				c.recordSearchPathSetting(s, val, isLocal)
+				c.recordSearchPathSetting(rest, val, isLocal)
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
 			key = canonicalPGSessionParamKey(key)
@@ -2957,6 +2954,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("SET")
 
 	case "SHOW":
+		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "TABLES") {
 			return false, nil // Forward SHOW TABLES to TreeDB/sql.
 		}
@@ -2983,12 +2981,13 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("SHOW")
 
 	case "RESET":
-		if handled, err := c.handleIsolation(s); handled {
+		if handled, err := c.handleIsolation(rest); handled {
 			return true, err
 		}
 		return true, c.wc.writeCommandComplete("RESET")
 
 	case "DISCARD":
+		fields := strings.Fields(rest)
 		all := len(fields) > 1 && strings.EqualFold(fields[1], "ALL")
 		if all && (c.tx != nil || c.implicitTx != nil) {
 			return true, &PGError{Code: SQLStateActiveSQLTransaction, Message: "DISCARD ALL cannot run inside a transaction block"}
@@ -3010,6 +3009,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 
 	case "DEALLOCATE":
+		fields := strings.Fields(rest)
 		if len(fields) >= 2 && strings.EqualFold(fields[len(fields)-1], "ALL") {
 			for name, ps := range c.stmts {
 				ps.release()
@@ -3029,7 +3029,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 				delete(c.stmts, target)
 			} else if c.srv.mgr != nil && c.sqlConn != nil {
 				// Not a protocol statement: target the SQL-level PREPARE registry.
-				if err := c.execSessionSQL(s); err != nil {
+				if err := c.execSessionSQL(rest); err != nil {
 					return true, err
 				}
 			}
@@ -3037,7 +3037,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("DEALLOCATE")
 
 	case "SELECT":
-		switch normalizeNoSpaceLower(s) {
+		switch matchSessionSelect(rest) {
 		case "selectpg_backend_pid()":
 			if c.tx != nil {
 				c.txHasExecutedQuery = true
@@ -6439,12 +6439,324 @@ func matchDollarQuoteTag(s string, pos int) int {
 }
 
 func firstKeywordUpper(s string) string {
-	lex := tdbsql.NewLexer(s)
+	kw, _ := firstKeywordUpperAndRest(s)
+	return kw
+}
+
+// skipLeadingSQLSpaceAndComments advances past ASCII whitespace, -- line
+// comments, and PostgreSQL nested /* ... */ block comments. Returns (pos, true)
+// on success or (len(s), false) on an unterminated block comment.
+func skipLeadingSQLSpaceAndComments(s string) (int, bool) {
+	i := 0
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth > 0 {
+				return n, false
+			}
+			continue
+		}
+		break
+	}
+	return i, true
+}
+
+func equalFoldASCII(s, upper string) bool {
+	if len(s) != len(upper) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalSQLKeywordUpper(raw string) (string, bool) {
+	switch len(raw) {
+	case 2:
+		if equalFoldASCII(raw, "DO") {
+			return "DO", true
+		}
+	case 3:
+		switch raw[0] | 0x20 {
+		case 'e':
+			if equalFoldASCII(raw, "END") {
+				return "END", true
+			}
+		case 's':
+			if equalFoldASCII(raw, "SET") {
+				return "SET", true
+			}
+		}
+	case 4:
+		switch raw[0] | 0x20 {
+		case 's':
+			if equalFoldASCII(raw, "SHOW") {
+				return "SHOW", true
+			}
+		case 'w':
+			if equalFoldASCII(raw, "WITH") {
+				return "WITH", true
+			}
+		case 'd':
+			if equalFoldASCII(raw, "DROP") {
+				return "DROP", true
+			}
+		case 'c':
+			if equalFoldASCII(raw, "COPY") {
+				return "COPY", true
+			}
+			if equalFoldASCII(raw, "CALL") {
+				return "CALL", true
+			}
+		case 'l':
+			if equalFoldASCII(raw, "LOCK") {
+				return "LOCK", true
+			}
+		case 'm':
+			if equalFoldASCII(raw, "MOVE") {
+				return "MOVE", true
+			}
+		}
+	case 5:
+		switch raw[0] | 0x20 {
+		case 'b':
+			if equalFoldASCII(raw, "BEGIN") {
+				return "BEGIN", true
+			}
+		case 's':
+			if equalFoldASCII(raw, "START") {
+				return "START", true
+			}
+		case 'a':
+			if equalFoldASCII(raw, "ABORT") {
+				return "ABORT", true
+			}
+			if equalFoldASCII(raw, "ALTER") {
+				return "ALTER", true
+			}
+		case 'r':
+			if equalFoldASCII(raw, "RESET") {
+				return "RESET", true
+			}
+		case 'f':
+			if equalFoldASCII(raw, "FETCH") {
+				return "FETCH", true
+			}
+		case 'c':
+			if equalFoldASCII(raw, "CLOSE") {
+				return "CLOSE", true
+			}
+		case 'g':
+			if equalFoldASCII(raw, "GRANT") {
+				return "GRANT", true
+			}
+		case 't':
+			if equalFoldASCII(raw, "TABLE") {
+				return "TABLE", true
+			}
+		}
+	case 6:
+		switch raw[0] | 0x20 {
+		case 's':
+			if equalFoldASCII(raw, "SELECT") {
+				return "SELECT", true
+			}
+		case 'i':
+			if equalFoldASCII(raw, "INSERT") {
+				return "INSERT", true
+			}
+		case 'u':
+			if equalFoldASCII(raw, "UPDATE") {
+				return "UPDATE", true
+			}
+		case 'd':
+			if equalFoldASCII(raw, "DELETE") {
+				return "DELETE", true
+			}
+		case 'c':
+			if equalFoldASCII(raw, "COMMIT") {
+				return "COMMIT", true
+			}
+			if equalFoldASCII(raw, "CREATE") {
+				return "CREATE", true
+			}
+		case 'v':
+			if equalFoldASCII(raw, "VALUES") {
+				return "VALUES", true
+			}
+			if equalFoldASCII(raw, "VACUUM") {
+				return "VACUUM", true
+			}
+		case 'l':
+			if equalFoldASCII(raw, "LISTEN") {
+				return "LISTEN", true
+			}
+		case 'n':
+			if equalFoldASCII(raw, "NOTIFY") {
+				return "NOTIFY", true
+			}
+		case 'r':
+			if equalFoldASCII(raw, "REVOKE") {
+				return "REVOKE", true
+			}
+		}
+	case 7:
+		switch raw[0] | 0x20 {
+		case 'r':
+			if equalFoldASCII(raw, "RELEASE") {
+				return "RELEASE", true
+			}
+		case 'd':
+			if equalFoldASCII(raw, "DISCARD") {
+				return "DISCARD", true
+			}
+			if equalFoldASCII(raw, "DECLARE") {
+				return "DECLARE", true
+			}
+		case 'e':
+			if equalFoldASCII(raw, "EXPLAIN") {
+				return "EXPLAIN", true
+			}
+			if equalFoldASCII(raw, "EXECUTE") {
+				return "EXECUTE", true
+			}
+		case 'p':
+			if equalFoldASCII(raw, "PREPARE") {
+				return "PREPARE", true
+			}
+		case 'a':
+			if equalFoldASCII(raw, "ANALYZE") {
+				return "ANALYZE", true
+			}
+		}
+	case 8:
+		switch raw[0] | 0x20 {
+		case 'r':
+			if equalFoldASCII(raw, "ROLLBACK") {
+				return "ROLLBACK", true
+			}
+		case 't':
+			if equalFoldASCII(raw, "TRUNCATE") {
+				return "TRUNCATE", true
+			}
+		case 'u':
+			if equalFoldASCII(raw, "UNLISTEN") {
+				return "UNLISTEN", true
+			}
+		}
+	case 9:
+		if equalFoldASCII(raw, "SAVEPOINT") {
+			return "SAVEPOINT", true
+		}
+	case 10:
+		if equalFoldASCII(raw, "DEALLOCATE") {
+			return "DEALLOCATE", true
+		}
+	}
+	return "", false
+}
+
+// firstKeywordUpperAndRest scans the first SQL keyword without allocating on
+// common unquoted statements, returning its canonical uppercase keyword and the
+// slice of s starting at that keyword (stripping leading whitespace/comments).
+func firstKeywordUpperAndRest(s string) (string, string) {
+	start, ok := skipLeadingSQLSpaceAndComments(s)
+	if !ok || start >= len(s) {
+		return "", ""
+	}
+	b := s[start]
+	if isSQLIdentStart(b) {
+		end := start + 1
+		for end < len(s) && isSQLIdentContinue(s[end]) {
+			end++
+		}
+		raw := s[start:end]
+		if kw, known := canonicalSQLKeywordUpper(raw); known {
+			return kw, s[start:]
+		}
+		return strings.ToUpper(raw), s[start:]
+	}
+	// Fallback to the full lexer for quoted identifiers or punctuation tokens.
+	lex := tdbsql.NewLexer(s[start:])
 	tok := lex.Next()
 	if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokError {
-		return ""
+		return "", ""
 	}
-	return strings.ToUpper(tok.Raw)
+	return strings.ToUpper(tok.Raw), s[start:]
+}
+
+// matchSessionSelect matches the 4 short built-in session SELECT shortcuts
+// without heap allocation. Non-matching queries (including large SELECTs) exit
+// in O(1) as soon as non-space bytes exceed 24.
+func matchSessionSelect(s string) string {
+	const maxLen = len("selectcurrent_database()") // 24
+	var buf [maxLen]byte
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isSpaceByte(c) {
+			continue
+		}
+		if n >= maxLen {
+			return ""
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[n] = c
+		n++
+	}
+	switch n {
+	case len("select1"):
+		if string(buf[:n]) == "select1" {
+			return "select1"
+		}
+	case len("selectversion()"):
+		if string(buf[:n]) == "selectversion()" {
+			return "selectversion()"
+		}
+	case len("selectpg_backend_pid()"):
+		if string(buf[:n]) == "selectpg_backend_pid()" {
+			return "selectpg_backend_pid()"
+		}
+	case len("selectcurrent_database()"):
+		if string(buf[:n]) == "selectcurrent_database()" {
+			return "selectcurrent_database()"
+		}
+	}
+	return ""
 }
 
 func isSpaceByte(b byte) bool {

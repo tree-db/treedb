@@ -2133,20 +2133,6 @@ func TestW6C3_StageNativeInsertOpeningSnapshotDuplicateNotMaskedByEagerReserve(t
 		_ = txTight.Close()
 		t.Fatalf("blocker.Resize: %v", err)
 	}
-	// Verify tryReserveWithTxn is strictly optional on tight budget and never
-	// latches tx.failure or mutates stageCharge/rows.
-	stageBeforeTry := txTight.bindings[0].stageCharge
-	if err := txTight.bindings[0].rows.tryReserveWithTxn(txTight, &txTight.bindings[0], n); err != nil {
-		blocker.Close()
-		_ = txTight.Close()
-		t.Fatalf("tryReserveWithTxn returned error on tight budget: %v", err)
-	}
-	if txTight.failure != nil || txTight.bindings[0].stageCharge != stageBeforeTry || cap(txTight.bindings[0].rows.rows) != 0 {
-		blocker.Close()
-		_ = txTight.Close()
-		t.Fatalf("tryReserveWithTxn mutated txn on tight budget: failure=%v stageCharge=%d->%d cap=%d",
-			txTight.failure, stageBeforeTry, txTight.bindings[0].stageCharge, cap(txTight.bindings[0].rows.rows))
-	}
 
 	err = txTight.InsertBatchInto("open_dup", ids, docs)
 	tightStage := txTight.bindings[0].stageCharge
@@ -2165,6 +2151,104 @@ func TestW6C3_StageNativeInsertOpeningSnapshotDuplicateNotMaskedByEagerReserve(t
 	if !errors.Is(txTight.failure, ErrDocumentExists) {
 		_ = txTight.Close()
 		t.Fatalf("tx.failure=%v, want ErrDocumentExists", txTight.failure)
+	}
+	if err := txTight.Close(); err != nil {
+		t.Fatalf("tight Close: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_StageNativeInsertGrowthBoundarySnapshotDuplicateNotStarved(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "open_dup_b8")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// 256-row batch where sorted index 8 (the exact inlineRows=8 first growth
+	// boundary) already exists in the opening snapshot with a 768 KiB document.
+	// Remaining headroom at idx=8 exceeds 768 KiB, so speculative 256-row growth
+	// (~32 KiB) would succeed under a point-in-time headroom check and then
+	// starve ids[8]'s 768 KiB opening-snapshot value copy with ErrCOWCapacity.
+	// Incremental on-demand growth (8 -> 16) leaves full headroom for ids[8] and
+	// returns ErrDocumentExists cleanly.
+	const n = 256
+	const dupIdx = 8
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+	largeOpeningDoc := []byte(`{"id":8,"p":"` + strings.Repeat("z", (768<<10)-15) + `"}`)
+
+	seed, err := mgr.nativeJSON.Begin("open_dup_b8")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatchInto("open_dup_b8", ids[dupIdx:dupIdx+1], [][]byte{largeOpeningDoc}); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatchInto: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	txProbe, err := mgr.nativeJSON.Begin("open_dup_b8")
+	if err != nil {
+		t.Fatalf("probe Begin: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	reservedBefore := budget.Stats().ReservedBytes
+	err = txProbe.InsertBatchInto("open_dup_b8", ids, docs)
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txProbe.Close()
+		t.Fatalf("probe InsertBatchInto err=%v, want ErrDocumentExists", err)
+	}
+	if gotLen, gotCap := len(txProbe.bindings[0].rows.rows), cap(txProbe.bindings[0].rows.rows); gotLen != dupIdx+1 || gotCap != 16 {
+		_ = txProbe.Close()
+		t.Fatalf("expected incremental 8->16 growth at boundary, got len=%d cap=%d", gotLen, gotCap)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	exactDelta := budget.Stats().ReservedBytes - reservedBefore
+	if err := txProbe.Close(); err != nil {
+		t.Fatalf("probe Close: %v", err)
+	}
+
+	rowSize := uint64(reflect.TypeOf(nativeJSONRow{}).Size())
+	specExtra := memtable.COWAllocationCharge(uint64(n)*rowSize) - memtable.COWAllocationCharge(16*rowSize)
+	tightHeadroom := exactDelta + 2048
+	if tightHeadroom >= exactDelta+specExtra {
+		t.Fatalf("test setup: tightHeadroom=%d must be < exactDelta+specExtra=%d", tightHeadroom, exactDelta+specExtra)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+	txTight, err := mgr.nativeJSON.Begin("open_dup_b8")
+	if err != nil {
+		t.Fatalf("tight Begin: %v", err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+	rem := w6c3RemainingHeadroom(budget)
+	if err := blocker.Resize(rem - tightHeadroom); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+
+	err = txTight.InsertBatchInto("open_dup_b8", ids, docs)
+	blocker.Close()
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txTight.Close()
+		t.Fatalf("tight boundary InsertBatchInto err=%v, want ErrDocumentExists", err)
+	}
+	if errors.Is(txTight.failure, memtable.ErrCOWCapacity) || !errors.Is(txTight.failure, ErrDocumentExists) {
+		_ = txTight.Close()
+		t.Fatalf("unexpected tx.failure=%v, want ErrDocumentExists", txTight.failure)
 	}
 	if err := txTight.Close(); err != nil {
 		t.Fatalf("tight Close: %v", err)

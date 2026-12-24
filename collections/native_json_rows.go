@@ -89,52 +89,6 @@ func (p *nativeJSONRows) insertTouchedOwnedWithTxn(t *NativeJSONTxn, g *nativeJS
 	return p.insertTouchedOwnedCore(id, value, idOwnedAndAdmitted, valueOwnedAndAdmitted, nil, t, g)
 }
 
-func (p *nativeJSONRows) tryReserveWithTxn(t *NativeJSONTxn, g *nativeJSONTxnBinding, need int) error {
-	if need <= cap(p.rows) {
-		return nil
-	}
-	if cap(p.rows) == 0 && need <= len(p.inlineRows) {
-		p.rows = p.inlineRows[:0]
-		return nil
-	}
-	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-	if need < 0 || uint64(need) > ^uint64(0)/rowSize {
-		return nil
-	}
-	// Preserve inlineRows as the geometric baseline so crossing inlineRows=8
-	// (e.g. a 9-row first batch) allocates at least cap=16 rather than 9.
-	baseCap := cap(p.rows)
-	if baseCap < len(p.inlineRows) {
-		baseCap = len(p.inlineRows)
-	}
-	targetCap := need
-	if baseCap <= int(^uint(0)>>1)/2 && baseCap*2 > targetCap {
-		targetCap = baseCap * 2
-	}
-	if uint64(targetCap) > ^uint64(0)/rowSize {
-		targetCap = need
-	}
-	targetCharge := memtable.COWAllocationCharge(uint64(targetCap) * rowSize)
-	if !t.hasSpeculativeHeadroom(targetCharge) {
-		return nil
-	}
-	if err := t.admitStage(g, targetCharge); err != nil {
-		if errors.Is(err, memtable.ErrCOWCapacity) {
-			return nil
-		}
-		return err
-	}
-	var next []nativeJSONRow
-	if t != nil && t.pooled {
-		next = t.allocBatchRows(targetCap)[:len(p.rows):targetCap]
-	} else {
-		next = make([]nativeJSONRow, len(p.rows), targetCap)
-	}
-	copy(next, p.rows)
-	p.rows = next
-	return nil
-}
-
 func (p *nativeJSONRows) insertTouchedOwnedCore(id, value []byte, idOwnedAndAdmitted, valueOwnedAndAdmitted bool, admit func(uint64) error, txn *NativeJSONTxn, g *nativeJSONTxnBinding) (*nativeJSONRow, error) {
 	var charge uint64
 	if !idOwnedAndAdmitted {
@@ -2318,27 +2272,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		state, err := t.validateDocument(g, doc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
 			return err
-		}
-		if rem := len(ids) - i; len(g.rows.rows) == cap(g.rows.rows) &&
-			cap(g.rows.rows) > 0 &&
-			rem > cap(g.rows.rows) &&
-			len(g.rows.rows) <= int(^uint(0)>>1)-rem &&
-			g.rows.find(trackedIDs[i]) == nil {
-			absent := 1
-			hasLiveDup := false
-			for j := i + 1; j < len(trackedIDs); j++ {
-				if existing := g.rows.find(trackedIDs[j]); existing == nil {
-					absent++
-				} else if existing.current != nil {
-					hasLiveDup = true
-					break
-				}
-			}
-			if !hasLiveDup && absent > cap(g.rows.rows) {
-				if err = g.rows.tryReserveWithTxn(t, g, len(g.rows.rows)+absent); err != nil {
-					return err
-				}
-			}
 		}
 		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
 		if err != nil {

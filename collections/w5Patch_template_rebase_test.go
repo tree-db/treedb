@@ -1,0 +1,887 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func w5PatchSetupRowSchemaBench(tb testing.TB, count int) (borrowedScanFixtureDB, *CollectionManager, *Collection, [][]byte, [][]byte) {
+	tb.Helper()
+	owner, mgr, _ := openBorrowedScanFixture(tb, tb.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	schema := &RowSchema{
+		OrderedPrimaryKeyIDs: true,
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "bucket", Type: RowColInt64},
+			{Name: "counter", Type: RowColInt64},
+			{Name: "score", Type: RowColFloat64},
+			{Name: "tag", Type: RowColString},
+			{Name: "payload", Type: RowColBytes},
+		},
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "w5_patch_rows",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema:      schema,
+		},
+	}); err != nil {
+		tb.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w5_patch_rows")
+	if err != nil {
+		tb.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, count)
+	rows := make([][]RowValue, count)
+	payload := []byte("0123456789abcdef0123456789abcdef")
+	for i := 0; i < count; i++ {
+		idBytes, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(int64(i+1)))
+		if err != nil {
+			tb.Fatalf("EncodeRowPrimaryKeyID(%d): %v", i, err)
+		}
+		ids[i] = idBytes
+		rows[i] = []RowValue{
+			RowInt64(int64(i + 1)),
+			RowInt64(int64(i % 16)),
+			RowInt64(int64(i * 10)),
+			RowFloat64(float64(i) * 0.5),
+			RowString(fmt.Sprintf("tag-%04d", i%32)),
+			RowBytes(payload),
+		}
+	}
+	if _, err := col.InsertRowBatch(ids, rows); err != nil {
+		tb.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	storedDocs := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		doc, err := col.Get(ids[i])
+		if err != nil {
+			tb.Fatalf("Get(%d): %v", i, err)
+		}
+		storedDocs[i] = doc
+	}
+	return owner, mgr, col, ids, storedDocs
+}
+
+func TestW5Patch_PatchTemplateV1Document_SingleAndMultiTemplateAndAliasing(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		name := "legacy"
+		if native {
+			name = "native"
+		}
+		t.Run(name, func(t *testing.T) {
+			owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), native, 64, DocumentFormatTemplateV1, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}()
+
+			// Insert:
+			// 1) flat slotted TD1D (>= 4 fields) with scalar array
+			// 2) flat unslotted TD1D (< 4 fields)
+			// 3) nested multi-template TD1D (nested object + array of objects)
+			// 4) second flat template with different schema
+			docs := []struct {
+				id  string
+				raw string
+			}{
+				{"flat_slotted", `{"a":1,"b":"hello","c":true,"d":3.5,"e":[1,2,3]}`},
+				{"flat_unslotted", `{"x":10,"y":"short"}`},
+				{"nested_multi", `{"a":1,"b":"keep","meta":{"k":"v1","n":7},"items":[{"sku":"s1","qty":2},{"sku":"s2","qty":5}]}`},
+				{"other_flat", `{"alpha":100,"beta":"b","gamma":false,"delta":99}`},
+			}
+			var enc TemplateV1Encoder
+			stored := make(map[string][]byte, len(docs))
+			for _, d := range docs {
+				env, err := enc.EncodeDocumentJSON([]byte(d.raw))
+				if err != nil {
+					t.Fatalf("EncodeDocumentJSON(%s): %v", d.id, err)
+				}
+				if _, err := col.Insert([]byte(d.id), env); err != nil {
+					t.Fatalf("Insert(%s): %v", d.id, err)
+				}
+				raw, err := col.Get([]byte(d.id))
+				if err != nil {
+					t.Fatalf("Get(%s): %v", d.id, err)
+				}
+				stored[d.id] = raw
+			}
+
+			mat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+			}
+			defer func() { _ = mat.Close() }()
+
+			// 1. Flat slotted patch + verify byte-for-byte parity with reference envelope.
+			out1, chg1, err := mat.PatchTemplateV1Document(stored["flat_slotted"], []TemplateV1FieldPatch{
+				PatchIncInt64("a", 5),
+				PatchSetString("b", "world-longer-value"),
+			})
+			if err != nil || !chg1 {
+				t.Fatalf("flat_slotted patch: chg=%v err=%v", chg1, err)
+			}
+			snap1 := bytes.Clone(out1)
+
+			// Verify JSON materialization of returned TD1I+TD1H envelope.
+			j1, err := mat.StoredDocumentJSON(out1)
+			if err != nil {
+				t.Fatalf("StoredDocumentJSON(out1): %v", err)
+			}
+			var m1 map[string]any
+			if err := json.Unmarshal(j1, &m1); err != nil {
+				t.Fatalf("Unmarshal(j1): %v", err)
+			}
+			if m1["a"] != float64(6) || m1["b"] != "world-longer-value" || m1["c"] != true {
+				t.Fatalf("unexpected flat_slotted patched JSON: %s", string(j1))
+			}
+
+			// 2. Flat unslotted patch (< 4 fields).
+			out2, chg2, err := mat.PatchTemplateV1Document(stored["flat_unslotted"], []TemplateV1FieldPatch{
+				PatchIncInt64("x", 3),
+			})
+			if err != nil || !chg2 {
+				t.Fatalf("flat_unslotted patch: chg=%v err=%v", chg2, err)
+			}
+			snap2 := bytes.Clone(out2)
+
+			// 3. Nested multi-template patch (both direct nested update & schema-changing field addition).
+			out3, chg3, err := mat.PatchTemplateV1Document(stored["nested_multi"], []TemplateV1FieldPatch{
+				PatchIncInt64("meta.n", 10),
+				PatchSetString("b", "mutated"),
+			})
+			if err != nil || !chg3 {
+				t.Fatalf("nested_multi patch: chg=%v err=%v", chg3, err)
+			}
+			snap3 := bytes.Clone(out3)
+			j3, err := mat.StoredDocumentJSON(out3)
+			if err != nil {
+				t.Fatalf("StoredDocumentJSON(out3): %v", err)
+			}
+			var m3 map[string]any
+			if err := json.Unmarshal(j3, &m3); err != nil {
+				t.Fatalf("Unmarshal(j3): %v", err)
+			}
+			if m3["b"] != "mutated" || m3["meta"].(map[string]any)["n"] != float64(17) {
+				t.Fatalf("unexpected nested_multi JSON: %s", string(j3))
+			}
+
+			// 4. Schema-changing patch on nested_multi (introduces new root template while keeping nested templates!).
+			out4, chg4, err := mat.PatchTemplateV1Document(stored["nested_multi"], []TemplateV1FieldPatch{
+				PatchSetString("brand_new_field", "added"),
+			})
+			if err != nil || !chg4 {
+				t.Fatalf("nested_multi schema-change patch: chg=%v err=%v", chg4, err)
+			}
+			j4, err := mat.StoredDocumentJSON(out4)
+			if err != nil {
+				t.Fatalf("StoredDocumentJSON(out4): %v", err)
+			}
+			var m4 map[string]any
+			if err := json.Unmarshal(j4, &m4); err != nil {
+				t.Fatalf("Unmarshal(j4): %v", err)
+			}
+			if m4["brand_new_field"] != "added" || m4["meta"].(map[string]any)["k"] != "v1" {
+				t.Fatalf("unexpected schema-changed nested_multi JSON: %s", string(j4))
+			}
+
+			// 5. Patch different flat template and verify out1/out2/out3 NEVER aliased scratch!
+			out5, chg5, err := mat.PatchTemplateV1Document(stored["other_flat"], []TemplateV1FieldPatch{
+				PatchIncInt64("alpha", 1),
+				PatchSetString("beta", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+			})
+			if err != nil || !chg5 {
+				t.Fatalf("other_flat patch: chg=%v err=%v", chg5, err)
+			}
+			if !bytes.Equal(out1, snap1) {
+				t.Fatalf("out1 mutated after subsequent calls (scratch aliasing!)")
+			}
+			if !bytes.Equal(out2, snap2) {
+				t.Fatalf("out2 mutated after subsequent calls (scratch aliasing!)")
+			}
+			if !bytes.Equal(out3, snap3) {
+				t.Fatalf("out3 mutated after subsequent calls (scratch aliasing!)")
+			}
+			if byteSlicesAlias(out1, mat.patchDocBuf) || byteSlicesAlias(out1, mat.hashDocBuf) ||
+				byteSlicesAlias(out3, mat.patchDocBuf) || byteSlicesAlias(out3, mat.hashDocBuf) ||
+				byteSlicesAlias(out5, mat.patchDocBuf) || byteSlicesAlias(out5, mat.hashDocBuf) {
+				t.Fatalf("returned envelope aliases materializer scratch buffer")
+			}
+
+			// 6. No-op patch returns (nil, false, nil) and leaves materializer intact.
+			outNoop, chgNoop, err := mat.PatchTemplateV1Document(stored["flat_slotted"], []TemplateV1FieldPatch{
+				PatchSetInt64("a", 1),
+				PatchSetString("b", "hello"),
+			})
+			if err != nil || chgNoop || outNoop != nil {
+				t.Fatalf("noop patch: out=%v chg=%v err=%v, want (nil,false,nil)", outNoop, chgNoop, err)
+			}
+
+			// 7. Staged TD1I+TD1H input (chaining PatchTemplateV1Document on out1 and out4).
+			out1Chained, chg1Chained, err := mat.PatchTemplateV1Document(out1, []TemplateV1FieldPatch{
+				PatchIncInt64("a", 4),
+			})
+			if err != nil || !chg1Chained {
+				t.Fatalf("staged TD1I input patch: chg=%v err=%v", chg1Chained, err)
+			}
+			j1c, err := mat.StoredDocumentJSON(out1Chained)
+			if err != nil {
+				t.Fatalf("StoredDocumentJSON(out1Chained): %v", err)
+			}
+			var m1c map[string]any
+			if err := json.Unmarshal(j1c, &m1c); err != nil {
+				t.Fatalf("Unmarshal(j1c): %v", err)
+			}
+			if m1c["a"] != float64(10) || m1c["b"] != "world-longer-value" {
+				t.Fatalf("unexpected staged chained JSON: %s", string(j1c))
+			}
+
+			// Verify StoredDocumentTemplateV1IngestEnvelope on flat, nested, and staged inputs.
+			for _, id := range []string{"flat_slotted", "flat_unslotted", "nested_multi", "other_flat"} {
+				env, err := mat.StoredDocumentTemplateV1IngestEnvelope(stored[id])
+				if err != nil {
+					t.Fatalf("StoredDocumentTemplateV1IngestEnvelope(%s): %v", id, err)
+				}
+				jOrig, err := mat.StoredDocumentJSON(stored[id])
+				if err != nil {
+					t.Fatalf("StoredDocumentJSON(orig %s): %v", id, err)
+				}
+				jEnv, err := mat.StoredDocumentJSON(env)
+				if err != nil {
+					t.Fatalf("StoredDocumentJSON(env %s): %v", id, err)
+				}
+				if !bytes.Equal(jOrig, jEnv) {
+					t.Fatalf("envelope JSON mismatch for %s:\n got: %s\nwant: %s", id, jEnv, jOrig)
+				}
+			}
+
+			// Verify Close() clears all cached materializer state.
+			if err := mat.Close(); err != nil {
+				t.Fatalf("mat.Close: %v", err)
+			}
+			if mat.cachedResolver != nil || mat.patchDocBuf != nil || mat.hashDocBuf != nil || mat.recByID != nil || mat.lastTplID != 0 {
+				t.Fatalf("Close() did not clear cached materializer fields")
+			}
+		})
+	}
+}
+
+func TestW5Patch_PatchTemplateV1Document_ManyTemplateIDsAndCacheBound(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	const distinctTemplates = materializerTemplateRecordCacheMaxEntries + 12
+	storedDocs := make([][]byte, distinctTemplates)
+	for i := 0; i < distinctTemplates; i++ {
+		id := []byte(fmt.Sprintf("doc-%03d", i))
+		raw := fmt.Sprintf(`{"v":%d,"k%03d":"val","c":1,"d":2}`, i, i)
+		env, err := enc.EncodeDocumentJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON(%d): %v", i, err)
+		}
+		if _, err := col.Insert(id, env); err != nil {
+			t.Fatalf("Insert(%d): %v", i, err)
+		}
+		doc, err := col.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		storedDocs[i] = doc
+	}
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	// Interleave patches across > 64 distinct template IDs and verify cache stays bounded.
+	for i := 0; i < distinctTemplates; i++ {
+		env, chg, err := mat.PatchTemplateV1Document(storedDocs[i], []TemplateV1FieldPatch{PatchIncInt64("v", 100)})
+		if err != nil || !chg {
+			t.Fatalf("PatchTemplateV1Document(%d): chg=%v err=%v", i, chg, err)
+		}
+		if len(mat.recByID) > materializerTemplateRecordCacheMaxEntries {
+			t.Fatalf("recByID exceeded bound: %d > %d", len(mat.recByID), materializerTemplateRecordCacheMaxEntries)
+		}
+		j, err := mat.StoredDocumentJSON(env)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON(%d): %v", i, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(j, &m); err != nil {
+			t.Fatalf("Unmarshal(%d): %v", i, err)
+		}
+		if m["v"] != float64(i+100) {
+			t.Fatalf("doc %d v = %v, want %d", i, m["v"], i+100)
+		}
+	}
+}
+
+func TestW5Patch_PrepareUpdateBatchItems_Contracts(t *testing.T) {
+	noop := func(doc []byte) ([]byte, bool, error) { return doc, false, nil }
+
+	if got, err := prepareUpdateBatchItems(nil); err != nil || got != nil {
+		t.Fatalf("empty batch: got=%v err=%v", got, err)
+	}
+	id0 := []byte("id-alpha")
+	one, err := prepareUpdateBatchItems([]UpdateBatchItem{{DocumentID: id0, Update: noop}})
+	if err != nil || len(one) != 1 || !bytes.Equal(one[0].DocumentID, id0) {
+		t.Fatalf("single item: got=%v err=%v", one, err)
+	}
+	id0[0] = 'X'
+	if string(one[0].DocumentID) != "id-alpha" {
+		t.Fatalf("single item DocumentID aliased caller slice: %q", one[0].DocumentID)
+	}
+
+	idA := []byte("doc-a")
+	idB := []byte("doc-b")
+	many, err := prepareUpdateBatchItems([]UpdateBatchItem{
+		{DocumentID: idA, Update: noop},
+		{DocumentID: idB, Update: noop},
+	})
+	if err != nil || len(many) != 2 {
+		t.Fatalf("multi item: len=%d err=%v", len(many), err)
+	}
+	// Mutating caller slices must not affect prepared IDs.
+	idA[0] = 'Z'
+	idB[0] = 'Y'
+	if string(many[0].DocumentID) != "doc-a" || string(many[1].DocumentID) != "doc-b" {
+		t.Fatalf("multi item DocumentIDs aliased caller: %q, %q", many[0].DocumentID, many[1].DocumentID)
+	}
+	// Appending to many[0].DocumentID must NOT overwrite many[1].DocumentID (3-index cap check).
+	_ = append(many[0].DocumentID, '!', '!', '!')
+	if string(many[1].DocumentID) != "doc-b" {
+		t.Fatalf("append to many[0].DocumentID corrupted many[1].DocumentID: %q", many[1].DocumentID)
+	}
+
+	// Duplicate ID must fail with ErrDuplicateDocumentID.
+	if _, err := prepareUpdateBatchItems([]UpdateBatchItem{
+		{DocumentID: []byte("dup"), Update: noop},
+		{DocumentID: []byte("dup"), Update: noop},
+	}); !errors.Is(err, ErrDuplicateDocumentID) {
+		t.Fatalf("duplicate err = %v, want ErrDuplicateDocumentID", err)
+	}
+}
+
+func TestW5Patch_StageReadCommittedRebase_MutatingCallbackIsolation(t *testing.T) {
+	ctx := context.Background()
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+	elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Public callback that aggressively mutates liveDoc IN PLACE AND mutates returned slice later!
+	var retainedNewDoc []byte
+	mutatingRebase := func(delta int64) TxnReadCommittedRebaseFunc {
+		return func(liveDoc []byte) ([]byte, bool, error) {
+			var acct rebaseAccountDoc
+			if err := json.Unmarshal(liveDoc, &acct); err != nil {
+				return nil, false, err
+			}
+			// Corrupt liveDoc in place!
+			for i := range liveDoc {
+				liveDoc[i] = 'X'
+			}
+			acct.Balance += delta
+			encoded, err := json.Marshal(acct)
+			if err != nil {
+				return nil, false, err
+			}
+			retainedNewDoc = encoded
+			return encoded, true, nil
+		}
+	}
+
+	// First write (!hasPrev): liveDoc mutated in place must NOT corrupt snapDocCache / priorDocument / rebaseInput.
+	matched, changed, err := tx.StageReadCommittedRebase("accounts", []byte("1"), mutatingRebase(10))
+	if err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("first mutating rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	// Mutate returned newDoc after StageReadCommittedRebase returns!
+	for i := range retainedNewDoc {
+		retainedNewDoc[i] = 'Z'
+	}
+
+	tx.mu.Lock()
+	st := tx.collections["accounts"]
+	snapDoc := string(st.snapDocCache["1"])
+	w1 := st.writes["1"]
+	tx.mu.Unlock()
+	if snapDoc != `{"balance":100}` {
+		_ = tx.Abort()
+		t.Fatalf("snapDocCache corrupted by mutating callback: %q", snapDoc)
+	}
+	if string(w1.priorDocument) != `{"balance":100}` || string(w1.rebaseInput) != `{"balance":100}` {
+		_ = tx.Abort()
+		t.Fatalf("priorDocument/rebaseInput corrupted: prior=%q input=%q", w1.priorDocument, w1.rebaseInput)
+	}
+	if string(w1.document) != `{"balance":110}` {
+		_ = tx.Abort()
+		t.Fatalf("w1.document corrupted by post-call mutation: %q", w1.document)
+	}
+
+	// Second write (hasPrev): mutating callback must STILL not corrupt prior state or w2.document.
+	matched, changed, err = tx.StageReadCommittedRebase("accounts", []byte("1"), mutatingRebase(25))
+	if err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("second mutating rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	for i := range retainedNewDoc {
+		retainedNewDoc[i] = 'Q'
+	}
+	tx.mu.Lock()
+	w2 := tx.collections["accounts"].writes["1"]
+	tx.mu.Unlock()
+	if string(w2.priorDocument) != `{"balance":100}` || string(w2.rebaseInput) != `{"balance":100}` {
+		_ = tx.Abort()
+		t.Fatalf("chained priorDocument/rebaseInput corrupted: prior=%q input=%q", w2.priorDocument, w2.rebaseInput)
+	}
+	if string(w2.document) != `{"balance":135}` {
+		_ = tx.Abort()
+		t.Fatalf("w2.document corrupted: %q", w2.document)
+	}
+
+	// Intervening concurrent commit (+50) -> commit-time rebase must yield 100+50+10+25 = 185.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":150}`)); err != nil {
+		_ = tx.Abort()
+		_ = tx2.Abort()
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+	if got := mustGetRebaseBalance(t, col, "1"); got != 185 {
+		t.Fatalf("final balance = %d, want 185", got)
+	}
+}
+
+func TestW5Patch_StageReadCommittedRebaseReadOnly_ContractsAndSavepoints(t *testing.T) {
+	ctx := context.Background()
+	errCheck := errors.New("check constraint violated")
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+	elrMustSeedBalance(t, mgr, "accounts", "1", 100)
+
+	// Guard checks mirror StageReadCommittedRebase.
+	var nilTx *Transaction
+	if _, _, err := nilTx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnClosed) {
+		t.Fatalf("nil tx err = %v, want ErrTxnClosed", err)
+	}
+	roTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := roTx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnReadOnly) {
+		_ = roTx.Abort()
+		t.Fatalf("ro tx err = %v, want ErrTxnReadOnly", err)
+	}
+	_ = roTx.Abort()
+
+	rrTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rrTx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(1, 0, errCheck)); !errors.Is(err, ErrTxnRebaseUnsupported) {
+		_ = rrTx.Abort()
+		t.Fatalf("rr tx err = %v, want ErrTxnRebaseUnsupported", err)
+	}
+	_ = rrTx.Abort()
+
+	// Chained ReadOnly rebases + savepoint rollback + re-read + aliasing guard + commit-time rebase.
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(10, 0, errCheck)); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("first ReadOnly rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	if err := tx.Savepoint("sp1"); err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	// Chained rebase inside savepoint (+50) -> RYOW = 160.
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(50, 0, errCheck)); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("second ReadOnly rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	raw, err := tx.Get("accounts", []byte("1"))
+	if err != nil || decodeRebaseBalance(t, raw) != 160 {
+		_ = tx.Abort()
+		t.Fatalf("RYOW before rollback = %q err=%v, want 160", raw, err)
+	}
+	// Rollback to savepoint -> RYOW must revert to 110.
+	if err := tx.RollbackToSavepoint("sp1"); err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	raw, err = tx.Get("accounts", []byte("1"))
+	if err != nil || decodeRebaseBalance(t, raw) != 110 {
+		_ = tx.Abort()
+		t.Fatalf("RYOW after rollback = %q err=%v, want 110", raw, err)
+	}
+
+	// Verify defensive aliasing guard if a callback returns a subslice of liveDoc.
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), func(liveDoc []byte) ([]byte, bool, error) {
+		return liveDoc[:len(liveDoc)], true, nil
+	}); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("aliasing guard rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	tx.mu.Lock()
+	wAlias := tx.collections["accounts"].writes["1"]
+	tx.mu.Unlock()
+	if byteSlicesAlias(wAlias.document, wAlias.priorDocument) || byteSlicesAlias(wAlias.document, wAlias.rebaseInput) {
+		_ = tx.Abort()
+		t.Fatalf("expected defensive clone when callback returns slice aliasing liveDoc")
+	}
+
+	// Rollback back to sp1 (which has +10), then chain +15 => net +25.
+	if err := tx.RollbackToSavepoint("sp1"); err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), rebaseAddDelta(15, 0, errCheck)); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("post-rollback chained rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+
+	// Intervening commit sets balance to 200 -> commit-time rebase produces 200+10+15 = 225.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	if _, err := tx2.Replace("accounts", []byte("1"), []byte(`{"balance":200}`)); err != nil {
+		_ = tx.Abort()
+		_ = tx2.Abort()
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+	if got := mustGetRebaseBalance(t, col, "1"); got != 225 {
+		t.Fatalf("final balance = %d, want 225", got)
+	}
+}
+
+func TestW5Patch_StageReadCommittedRebaseReadOnly_LockedReadCacheHitMiss(t *testing.T) {
+	ctx := context.Background()
+	errCheck := errors.New("check")
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
+	elrMustSeedBalance(t, mgr, "accounts", "k_hit", 100)
+	elrMustSeedBalance(t, mgr, "accounts", "k_miss", 200)
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate lockedReadCache for k_hit only.
+	acquired, _, _, _, err := tx.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte("k_hit"), RowLockModeUpdate, false, false)
+	if err != nil || !acquired {
+		_ = tx.Abort()
+		t.Fatalf("LockKeyForReadCommittedRefresh: acquired=%v err=%v", acquired, err)
+	}
+	rawHit, err := col.Get([]byte("k_hit"))
+	if err != nil {
+		_ = tx.Abort()
+		t.Fatal(err)
+	}
+	tx.RecordLockedReadDoc("accounts", []byte("k_hit"), rawHit)
+
+	// StageReadCommittedRebaseReadOnly on lockedReadCache HIT.
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("k_hit"), rebaseAddDelta(7, 0, errCheck)); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("lockedReadCache hit rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	// lockedReadCache entry for k_hit must be evicted once staged, and priorDocument must not alias lockedReadArena.
+	tx.mu.Lock()
+	st := tx.collections["accounts"]
+	_, stillCached := st.lockedReadCache["k_hit"]
+	wHit := st.writes["k_hit"]
+	arena := st.lockedReadArena
+	tx.mu.Unlock()
+	if stillCached {
+		_ = tx.Abort()
+		t.Fatalf("expected k_hit evicted from lockedReadCache after StageReadCommittedRebaseReadOnly")
+	}
+	if byteSlicesAlias(wHit.priorDocument, arena) || byteSlicesAlias(wHit.document, arena) {
+		_ = tx.Abort()
+		t.Fatalf("staged write aliased lockedReadArena")
+	}
+
+	// StageReadCommittedRebaseReadOnly on lockedReadCache MISS.
+	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("k_miss"), rebaseAddDelta(13, 0, errCheck)); err != nil || !matched || !changed {
+		_ = tx.Abort()
+		t.Fatalf("lockedReadCache miss rebase: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if got := mustGetRebaseBalance(t, col, "k_hit"); got != 107 {
+		t.Fatalf("k_hit balance = %d, want 107", got)
+	}
+	if got := mustGetRebaseBalance(t, col, "k_miss"); got != 213 {
+		t.Fatalf("k_miss balance = %d, want 213", got)
+	}
+}
+
+func TestW5Patch_StageReadCommittedRebaseReadOnly_ConcurrentHotKey(t *testing.T) {
+	const (
+		goroutines = 16
+		itersPerG  = 4
+		delta      = int64(5)
+		initialVal = int64(1000)
+	)
+	ctx := context.Background()
+	owner, mgr, col, ids, _ := w5PatchSetupRowSchemaBench(t, 1)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+	// Seed row 0 counter to initialVal via UpdateTemplateV1Patch.
+	if _, _, _, err := col.UpdateTemplateV1Patch(ids[0], []TemplateV1FieldPatch{PatchSetInt64("counter", initialVal)}); err != nil {
+		t.Fatalf("seed counter: %v", err)
+	}
+
+	var startBarrier sync.WaitGroup
+	startBarrier.Add(goroutines)
+	release := make(chan struct{})
+	var conflictCount atomic.Int64
+	errCh := make(chan error, goroutines*itersPerG)
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func(gid int) {
+			defer wg.Done()
+			startBarrier.Done()
+			<-release
+			patches := []TemplateV1FieldPatch{PatchIncInt64("counter", delta)}
+			for iter := 0; iter < itersPerG; iter++ {
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if err != nil {
+					errCh <- fmt.Errorf("g%d iter%d begin: %w", gid, iter, err)
+					return
+				}
+				rebaseFn := func(liveDoc []byte) ([]byte, bool, error) {
+					mat, mErr := col.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						return nil, false, mErr
+					}
+					defer func() { _ = mat.Close() }()
+					return mat.PatchTemplateV1Document(liveDoc, patches)
+				}
+				matched, changed, err := tx.StageReadCommittedRebaseReadOnly("w5_patch_rows", ids[0], rebaseFn)
+				if err != nil || !matched || !changed {
+					_ = tx.Abort()
+					errCh <- fmt.Errorf("g%d iter%d stage: matched=%v changed=%v err=%v", gid, iter, matched, changed, err)
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					if errors.Is(err, ErrTxnConflict) {
+						conflictCount.Add(1)
+					}
+					errCh <- fmt.Errorf("g%d iter%d commit: %w", gid, iter, err)
+					return
+				}
+			}
+		}(g)
+	}
+	startBarrier.Wait()
+	close(release)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("worker error: %v", err)
+	}
+	if got := conflictCount.Load(); got != 0 {
+		t.Fatalf("expected 0 ErrTxnConflict, got %d", got)
+	}
+
+	finalRaw, err := col.Get(ids[0])
+	if err != nil {
+		t.Fatalf("Get final: %v", err)
+	}
+	finalJSON, err := col.StoredDocumentJSON(finalRaw)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON final: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(finalJSON, &doc); err != nil {
+		t.Fatalf("Unmarshal final: %v", err)
+	}
+	want := float64(initialVal + int64(goroutines*itersPerG)*delta)
+	if doc["counter"] != want {
+		t.Fatalf("final counter = %v, want %v (json=%s)", doc["counter"], want, finalJSON)
+	}
+}
+
+func BenchmarkPatchTemplateV1Document_RowSchema_1024(b *testing.B) {
+	const numRows = 1024
+	owner, mgr, col, _, storedDocs := w5PatchSetupRowSchemaBench(b, numRows)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		b.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	patches := []TemplateV1FieldPatch{
+		PatchIncInt64("counter", 1),
+		PatchSetString("tag", "updated-hot"),
+	}
+	// Warm up one call so one-time setup is outside the loop.
+	if _, chg, err := mat.PatchTemplateV1Document(storedDocs[0], patches); err != nil || !chg {
+		b.Fatalf("warmup PatchTemplateV1Document: chg=%v err=%v", chg, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink []byte
+	for i := 0; i < b.N; i++ {
+		out, changed, err := mat.PatchTemplateV1Document(storedDocs[i&(numRows-1)], patches)
+		if err != nil || !changed {
+			b.Fatalf("PatchTemplateV1Document: changed=%v err=%v", changed, err)
+		}
+		sink = out
+	}
+	_ = sink
+}
+
+func BenchmarkStageReadCommittedRebaseReadOnly_RowSchema_1024(b *testing.B) {
+	const numRows = 1024
+	owner, mgr, col, ids, _ := w5PatchSetupRowSchemaBench(b, numRows)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		b.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	patches := []TemplateV1FieldPatch{
+		PatchIncInt64("counter", 1),
+	}
+	patchRebaseFn := func(liveDoc []byte) ([]byte, bool, error) {
+		return mat.PatchTemplateV1Document(liveDoc, patches)
+	}
+	pureRebaseFn := func(liveDoc []byte) ([]byte, bool, error) {
+		out := make([]byte, len(liveDoc))
+		copy(out, liveDoc)
+		return out, true, nil
+	}
+
+	runFirstWrite := func(b *testing.B, readOnly bool, cb TxnReadCommittedRebaseFunc) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				b.Fatalf("BeginTransaction: %v", err)
+			}
+			b.StartTimer()
+			for r := 0; r < numRows; r++ {
+				var (
+					matched, changed bool
+					err              error
+				)
+				if readOnly {
+					matched, changed, err = tx.StageReadCommittedRebaseReadOnly("w5_patch_rows", ids[r], cb)
+				} else {
+					matched, changed, err = tx.StageReadCommittedRebase("w5_patch_rows", ids[r], cb)
+				}
+				if err != nil || !matched || !changed {
+					b.Fatalf("stage(%d): matched=%v changed=%v err=%v", r, matched, changed, err)
+				}
+			}
+			b.StopTimer()
+			_ = tx.Abort()
+		}
+	}
+
+	runChained := func(b *testing.B, readOnly bool, cb TxnReadCommittedRebaseFunc) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				b.Fatalf("BeginTransaction: %v", err)
+			}
+			for r := 0; r < numRows; r++ {
+				if _, _, err := tx.StageReadCommittedRebaseReadOnly("w5_patch_rows", ids[r], cb); err != nil {
+					b.Fatalf("seed(%d): %v", r, err)
+				}
+			}
+			b.StartTimer()
+			for r := 0; r < numRows; r++ {
+				var (
+					matched, changed bool
+					err              error
+				)
+				if readOnly {
+					matched, changed, err = tx.StageReadCommittedRebaseReadOnly("w5_patch_rows", ids[r], cb)
+				} else {
+					matched, changed, err = tx.StageReadCommittedRebase("w5_patch_rows", ids[r], cb)
+				}
+				if err != nil || !matched || !changed {
+					b.Fatalf("chained(%d): matched=%v changed=%v err=%v", r, matched, changed, err)
+				}
+			}
+			b.StopTimer()
+			_ = tx.Abort()
+		}
+	}
+
+	b.Run("Public_FirstWrite", func(b *testing.B) { runFirstWrite(b, false, patchRebaseFn) })
+	b.Run("ReadOnly_FirstWrite", func(b *testing.B) { runFirstWrite(b, true, patchRebaseFn) })
+	b.Run("Public_Chained", func(b *testing.B) { runChained(b, false, patchRebaseFn) })
+	b.Run("ReadOnly_Chained", func(b *testing.B) { runChained(b, true, patchRebaseFn) })
+	b.Run("Public_Pure_FirstWrite", func(b *testing.B) { runFirstWrite(b, false, pureRebaseFn) })
+	b.Run("ReadOnly_Pure_FirstWrite", func(b *testing.B) { runFirstWrite(b, true, pureRebaseFn) })
+	b.Run("Public_Pure_Chained", func(b *testing.B) { runChained(b, false, pureRebaseFn) })
+	b.Run("ReadOnly_Pure_Chained", func(b *testing.B) { runChained(b, true, pureRebaseFn) })
+}

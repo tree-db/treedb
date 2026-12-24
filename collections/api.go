@@ -684,6 +684,10 @@ type collectionRootOverlayCompactionResult struct {
 	systemRootID uint64
 }
 
+const materializerTemplateRecordCacheMaxEntries = 64
+
+var noOpTemplateV1Admit = func(uint64) error { return nil }
+
 // StoredDocumentJSONMaterializer reuses any resources needed to materialize
 // stored collection documents as JSON.
 type StoredDocumentJSONMaterializer struct {
@@ -691,13 +695,21 @@ type StoredDocumentJSONMaterializer struct {
 	documentFormat      DocumentFormat
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
+	cachedResolver      templateV1Resolver
+	patchScratch        TemplateV1PatchScratch
+	patchDocBuf         []byte
+	hashDocBuf          []byte
+	lastTplID           uint64
+	lastTplRec          templateV1Record
+	recByID             map[uint64]templateV1Record
+	recResolver         recordingTemplateV1Resolver
 	closeFn             func() error
 	beginForegroundRead func() func()
 }
 
 // Close releases resources held by the materializer.
 func (m *StoredDocumentJSONMaterializer) Close() error {
-	if m == nil || m.closeFn == nil {
+	if m == nil {
 		return nil
 	}
 	closeFn := m.closeFn
@@ -705,6 +717,17 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.beginForegroundRead = nil
 	m.nativeRead = nil
 	m.templateResolver = nil
+	m.cachedResolver = nil
+	m.patchScratch = TemplateV1PatchScratch{}
+	m.patchDocBuf = nil
+	m.hashDocBuf = nil
+	m.lastTplID = 0
+	m.lastTplRec = templateV1Record{}
+	m.recByID = nil
+	m.recResolver = recordingTemplateV1Resolver{}
+	if closeFn == nil {
+		return nil
+	}
 	return closeFn()
 }
 
@@ -712,10 +735,59 @@ func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Re
 	if m == nil {
 		return nil
 	}
-	if m.nativeRead != nil {
-		return m.nativeRead.templateResolver(func(uint64) error { return nil })
+	if m.cachedResolver != nil {
+		return m.cachedResolver
 	}
-	return m.templateResolver
+	if m.nativeRead != nil {
+		m.cachedResolver = m.nativeRead.templateResolver(noOpTemplateV1Admit)
+		return m.cachedResolver
+	}
+	m.cachedResolver = m.templateResolver
+	return m.cachedResolver
+}
+
+func (m *StoredDocumentJSONMaterializer) lookupOrBuildTemplateRecord(id uint64, tpl *templateV1Template, allowIDCache bool) (templateV1Record, error) {
+	if allowIDCache && id != 0 {
+		if m.lastTplID == id && m.lastTplRec.hash == tpl.hash && len(m.lastTplRec.raw) > 0 {
+			return m.lastTplRec, nil
+		}
+		if m.recByID != nil {
+			if rec, ok := m.recByID[id]; ok && rec.hash == tpl.hash && len(rec.raw) > 0 {
+				m.lastTplID = id
+				m.lastTplRec = rec
+				return rec, nil
+			}
+		}
+	}
+	rec, err := buildTemplateV1Record(tpl.fields)
+	if err != nil {
+		return templateV1Record{}, err
+	}
+	if allowIDCache && id != 0 {
+		if m.lastTplID != 0 && m.lastTplID != id {
+			if len(m.lastTplRec.raw) <= templateV1PatchScratchMaxRetainBytes || len(rec.raw) <= templateV1PatchScratchMaxRetainBytes {
+				if m.recByID == nil {
+					m.recByID = make(map[uint64]templateV1Record, 4)
+				} else if len(m.recByID) >= materializerTemplateRecordCacheMaxEntries {
+					clear(m.recByID)
+				}
+				if len(m.lastTplRec.raw) > 0 && len(m.lastTplRec.raw) <= templateV1PatchScratchMaxRetainBytes {
+					m.recByID[m.lastTplID] = m.lastTplRec
+				}
+				if len(rec.raw) <= templateV1PatchScratchMaxRetainBytes {
+					m.recByID[id] = rec
+				}
+			}
+		} else if m.recByID != nil && len(rec.raw) <= templateV1PatchScratchMaxRetainBytes {
+			if len(m.recByID) >= materializerTemplateRecordCacheMaxEntries {
+				clear(m.recByID)
+			}
+			m.recByID[id] = rec
+		}
+		m.lastTplID = id
+		m.lastTplRec = rec
+	}
+	return rec, nil
 }
 
 // DocumentFormat returns the collection storage format this materializer was
@@ -728,9 +800,11 @@ func (m *StoredDocumentJSONMaterializer) DocumentFormat() DocumentFormat {
 }
 
 type recordingTemplateV1Resolver struct {
-	base    templateV1Resolver
-	seen    map[[32]byte]struct{}
-	records []templateV1Record
+	base         templateV1Resolver
+	mat          *StoredDocumentJSONMaterializer
+	allowIDCache bool
+	seen         map[[32]byte]struct{}
+	records      []templateV1Record
 }
 
 func (r *recordingTemplateV1Resolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
@@ -738,13 +812,34 @@ func (r *recordingTemplateV1Resolver) lookupTemplateV1(id uint64) (*templateV1Te
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := r.seen[tpl.hash]; !ok {
-		rec, err := buildTemplateV1Record(tpl.fields)
-		if err != nil {
-			return nil, err
+	if r.seen != nil {
+		if _, ok := r.seen[tpl.hash]; ok {
+			return tpl, nil
 		}
+	} else {
+		for i := range r.records {
+			if r.records[i].hash == tpl.hash {
+				return tpl, nil
+			}
+		}
+	}
+	var rec templateV1Record
+	if r.mat != nil {
+		rec, err = r.mat.lookupOrBuildTemplateRecord(id, tpl, r.allowIDCache)
+	} else {
+		rec, err = buildTemplateV1Record(tpl.fields)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.records = append(r.records, rec)
+	if r.seen != nil {
 		r.seen[tpl.hash] = struct{}{}
-		r.records = append(r.records, rec)
+	} else if len(r.records) > 8 {
+		r.seen = make(map[[32]byte]struct{}, len(r.records)*2)
+		for i := range r.records {
+			r.seen[r.records[i].hash] = struct{}{}
+		}
 	}
 	return tpl, nil
 }
@@ -755,6 +850,64 @@ func (r *recordingTemplateV1Resolver) lookupTemplateV1ByHash(hash [32]byte) (*te
 
 func (r *recordingTemplateV1Resolver) nextTemplateV1ID() (uint64, error) {
 	return r.base.nextTemplateV1ID()
+}
+
+func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelope(storedDoc []byte, resolver templateV1Resolver, allowIDCache bool) ([]byte, error) {
+	if resolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	objRef, err := parseTemplateV1StoredDocument(storedDoc)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := resolver.lookupTemplateV1(objRef.templateID)
+	if err != nil {
+		return nil, err
+	}
+	rawValues, flat, err := extractFlatStoredTemplateV1Values(objRef, tpl)
+	if err != nil {
+		return nil, err
+	}
+	if flat {
+		rec, err := m.lookupOrBuildTemplateRecord(objRef.templateID, tpl, allowIDCache)
+		if err != nil {
+			return nil, err
+		}
+		return wrapSingleTemplateV1IngestEnvelope(rec, tpl.hash, rawValues), nil
+	}
+
+	m.recResolver.base = resolver
+	m.recResolver.mat = m
+	m.recResolver.allowIDCache = allowIDCache
+	m.recResolver.seen = nil
+	m.recResolver.records = m.recResolver.records[:0]
+	hashDst := m.hashDocBuf[:0]
+	if byteSlicesAlias(hashDst, storedDoc) {
+		hashDst = nil
+	}
+	hashDoc, err := convertStoredTemplateV1ToHashDocument(hashDst, storedDoc, &m.recResolver)
+	var out []byte
+	if err == nil {
+		out = wrapTemplateV1IngestEnvelopeInto(nil, m.recResolver.records, hashDoc)
+	}
+	if err == nil && cap(hashDoc) <= templateV1PatchScratchMaxRetainBytes {
+		m.hashDocBuf = hashDoc[:0]
+	} else if cap(hashDoc) > templateV1PatchScratchMaxRetainBytes {
+		m.hashDocBuf = nil
+	}
+	clear(m.recResolver.records)
+	if cap(m.recResolver.records) > 32 {
+		m.recResolver.records = nil
+	} else {
+		m.recResolver.records = m.recResolver.records[:0]
+	}
+	m.recResolver.base = nil
+	m.recResolver.mat = nil
+	m.recResolver.seen = nil
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // PatchTemplateV1Document applies native TemplateV1FieldPatch operations to a
@@ -770,6 +923,7 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 		return nil, false, fmt.Errorf("collections: PatchTemplateV1Document requires template-v1 format, got %q", m.documentFormat)
 	}
 	resolver := m.activeTemplateV1Resolver()
+	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
 		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
@@ -778,30 +932,58 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 		}
 		storedDoc = prepared[0]
 		resolver = nextResolver
+		allowIDCache = false
 	}
-	patched, changed, _, err := PatchTemplateV1StoredDocumentInto(nil, storedDoc, patches, resolver, nil)
+	patchDst := m.patchDocBuf[:0]
+	if byteSlicesAlias(patchDst, storedDoc) {
+		patchDst = nil
+	}
+	patched, changed, _, err := PatchTemplateV1StoredDocumentInto(patchDst, storedDoc, patches, resolver, &m.patchScratch)
+	clear(m.patchScratch.parsed)
+	clear(m.patchScratch.additions)
+	if cap(m.patchScratch.encBuf) > templateV1PatchScratchMaxRetainBytes {
+		m.patchScratch.encBuf = nil
+	}
+	if cap(m.patchScratch.nestedEncBuf) > templateV1PatchScratchMaxRetainBytes {
+		m.patchScratch.nestedEncBuf = nil
+	}
+	if cap(m.patchScratch.tplRawBuf) > templateV1PatchScratchMaxRetainBytes {
+		m.patchScratch.tplRawBuf = nil
+	}
 	if err != nil || !changed {
 		return nil, false, err
 	}
 	patchedStored := patched
 	patchedResolver := resolver
+	patchedAllowIDCache := allowIDCache
 	if hasTemplateV1Magic(patched, templateV1InputMagic) || hasTemplateV1Magic(patched, templateV1InsertDocumentMagic) {
 		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{patched}, resolver, false, false)
 		if err != nil {
+			if !byteSlicesAlias(patched, storedDoc) {
+				if cap(patched) <= templateV1PatchScratchMaxRetainBytes {
+					m.patchDocBuf = patched[:0]
+				} else {
+					m.patchDocBuf = nil
+				}
+			}
 			return nil, false, err
 		}
 		patchedStored = prepared[0]
 		patchedResolver = nextResolver
+		patchedAllowIDCache = false
 	}
-	recResolver := &recordingTemplateV1Resolver{
-		base: patchedResolver,
-		seen: make(map[[32]byte]struct{}, 4),
+	out, err := m.storedTemplateV1ToIngestEnvelope(patchedStored, patchedResolver, patchedAllowIDCache)
+	if !byteSlicesAlias(patched, storedDoc) {
+		if cap(patched) <= templateV1PatchScratchMaxRetainBytes {
+			m.patchDocBuf = patched[:0]
+		} else {
+			m.patchDocBuf = nil
+		}
 	}
-	hashDoc, err := convertStoredTemplateV1ToHashDocument(nil, patchedStored, recResolver)
 	if err != nil {
 		return nil, false, err
 	}
-	return wrapTemplateV1IngestEnvelope(recResolver.records, hashDoc), true, nil
+	return out, true, nil
 }
 
 // StoredDocumentTemplateV1IngestEnvelope converts a stored (TD1D) or ingest
@@ -821,6 +1003,7 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(
 		defer endRead()
 	}
 	resolver := m.activeTemplateV1Resolver()
+	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
 		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
@@ -829,16 +1012,9 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(
 		}
 		storedDoc = prepared[0]
 		resolver = nextResolver
+		allowIDCache = false
 	}
-	recResolver := &recordingTemplateV1Resolver{
-		base: resolver,
-		seen: make(map[[32]byte]struct{}, 4),
-	}
-	hashDoc, err := convertStoredTemplateV1ToHashDocument(nil, storedDoc, recResolver)
-	if err != nil {
-		return nil, err
-	}
-	return wrapTemplateV1IngestEnvelope(recResolver.records, hashDoc), nil
+	return m.storedTemplateV1ToIngestEnvelope(storedDoc, resolver, allowIDCache)
 }
 
 // StoredDocumentJSON materializes one stored collection document as JSON bytes.
@@ -18753,15 +18929,52 @@ func validateUpdateBatchItems(items []UpdateBatchItem) error {
 }
 
 func prepareUpdateBatchItems(items []UpdateBatchItem) ([]updateBatchItem, error) {
-	out := make([]updateBatchItem, len(items))
-	seen := make(map[string]struct{}, len(items))
-	for i, item := range items {
-		if err := validateUpdateBatchItem(item, i, seen); err != nil {
-			return nil, err
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if len(items) == 1 {
+		item := items[0]
+		if len(item.DocumentID) == 0 {
+			return nil, fmt.Errorf("collections: document id cannot be empty at index 0")
 		}
-		out[i] = updateBatchItem{
+		if item.Update == nil {
+			return nil, fmt.Errorf("collections: update function is nil at index 0")
+		}
+		return []updateBatchItem{{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID:               bytes.Clone(item.DocumentID),
+				Update:                   item.Update,
+				checkPreparedReplacement: item.checkPreparedReplacement,
+			},
+		}}, nil
+	}
+	totalIDBytes := 0
+	for i, item := range items {
+		if len(item.DocumentID) == 0 {
+			return nil, fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+		if item.Update == nil {
+			return nil, fmt.Errorf("collections: update function is nil at index %d", i)
+		}
+		totalIDBytes += len(item.DocumentID)
+	}
+	out := make([]updateBatchItem, len(items))
+	idSlab := make([]byte, totalIDBytes)
+	seen := make(map[string]struct{}, len(items))
+	off := 0
+	for i, item := range items {
+		n := len(item.DocumentID)
+		ownedID := idSlab[off : off+n : off+n]
+		copy(ownedID, item.DocumentID)
+		off += n
+		key := unsafeStringFromBytes(ownedID)
+		if _, ok := seen[key]; ok {
+			return nil, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+		}
+		seen[key] = struct{}{}
+		out[i] = updateBatchItem{
+			UpdateBatchItem: UpdateBatchItem{
+				DocumentID:               ownedID,
 				Update:                   item.Update,
 				checkPreparedReplacement: item.checkPreparedReplacement,
 			},

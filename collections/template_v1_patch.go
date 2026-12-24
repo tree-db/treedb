@@ -2884,6 +2884,106 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 }
 
+func scanStoredTemplateV1ScalarOnlyValue(raw []byte, pos *int) (bool, error) {
+	if *pos >= len(raw) {
+		return false, errors.New("collections: malformed template-v1 stored value")
+	}
+	start := *pos
+	kind := raw[start]
+	switch kind {
+	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
+		*pos = start + 1
+		return true, nil
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
+		if len(raw)-start < 9 {
+			return false, errors.New("collections: malformed template-v1 number")
+		}
+		*pos = start + 9
+		return true, nil
+	case templateV1KindString, templateV1KindJSONNumber, templateV1KindBytes:
+		*pos = start + 1
+		n, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil || n > uint64(len(raw)-*pos) {
+			return false, errors.New("collections: malformed template-v1 string/number")
+		}
+		*pos += int(n)
+		return true, nil
+	case templateV1KindArray:
+		*pos = start + 1
+		count, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return false, err
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return false, err
+		}
+		for i := uint64(0); i < count; i++ {
+			ok, err := scanStoredTemplateV1ScalarOnlyValue(raw, pos)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	case templateV1KindObject, templateV1KindSlottedObject:
+		return false, nil
+	default:
+		return false, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
+	}
+}
+
+func extractFlatStoredTemplateV1Values(objRef templateV1ObjectRef, tpl *templateV1Template) ([]byte, bool, error) {
+	if objRef.slotted {
+		table, fieldValues, err := td1sSplitSlottedBody(objRef.values, objRef.wide, len(tpl.fields))
+		if err != nil {
+			return nil, false, err
+		}
+		for i := range tpl.fields {
+			s, e, err := td1sSlotRange(table, fieldValues, objRef.wide, len(tpl.fields), i)
+			if err != nil {
+				return nil, false, err
+			}
+			slotPos := 0
+			ok, err := scanStoredTemplateV1ScalarOnlyValue(fieldValues[s:e], &slotPos)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok || slotPos != e-s {
+				return nil, false, nil
+			}
+		}
+		return fieldValues, true, nil
+	}
+	pos := 0
+	for range tpl.fields {
+		ok, err := scanStoredTemplateV1ScalarOnlyValue(objRef.values, &pos)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			return nil, false, nil
+		}
+	}
+	if pos != len(objRef.values) {
+		return nil, false, errors.New("collections: trailing template-v1 stored document bytes")
+	}
+	return objRef.values, true, nil
+}
+
+func wrapSingleTemplateV1IngestEnvelope(rec templateV1Record, tplHash [32]byte, rawValues []byte) []byte {
+	recLenVarint := templateV1UvarintLen(uint64(len(rec.raw)))
+	totalLen := len(templateV1InputMagic) + 1 + len(rec.hash) + recLenVarint + len(rec.raw) +
+		len(templateV1InsertDocumentMagic) + len(tplHash) + len(rawValues)
+	out := make([]byte, 0, totalLen)
+	out = append(out, templateV1InputMagic...)
+	out = append(out, 1)
+	out = append(out, rec.hash[:]...)
+	out = appendTemplateV1Uvarint(out, uint64(len(rec.raw)))
+	out = append(out, rec.raw...)
+	out = append(out, templateV1InsertDocumentMagic...)
+	out = append(out, tplHash[:]...)
+	return append(out, rawValues...)
+}
+
 func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver templateV1Resolver) ([]byte, error) {
 	if resolver == nil {
 		return nil, errTemplateV1MissingResolver
@@ -2929,21 +3029,58 @@ func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver t
 	return dst, nil
 }
 
-func wrapTemplateV1IngestEnvelope(records []templateV1Record, hashDoc []byte) []byte {
-	sorted := make([]templateV1Record, len(records))
-	copy(sorted, records)
-	sort.Slice(sorted, func(i, j int) bool {
-		return bytes.Compare(sorted[i].hash[:], sorted[j].hash[:]) < 0
-	})
-	out := make([]byte, 0, len(hashDoc)+len(sorted)*64)
+func wrapTemplateV1IngestEnvelopeInto(dst []byte, records []templateV1Record, hashDoc []byte) []byte {
+	var sorted []templateV1Record
+	var inline [8]templateV1Record
+	switch len(records) {
+	case 0, 1:
+		sorted = records
+	default:
+		if len(records) <= len(inline) {
+			sorted = inline[:len(records)]
+			copy(sorted, records)
+			for i := 1; i < len(sorted); i++ {
+				cur := sorted[i]
+				j := i - 1
+				for j >= 0 && bytes.Compare(sorted[j].hash[:], cur.hash[:]) > 0 {
+					sorted[j+1] = sorted[j]
+					j--
+				}
+				sorted[j+1] = cur
+			}
+		} else {
+			sorted = make([]templateV1Record, len(records))
+			copy(sorted, records)
+			sort.Slice(sorted, func(i, j int) bool {
+				return bytes.Compare(sorted[i].hash[:], sorted[j].hash[:]) < 0
+			})
+		}
+	}
+	totalLen := len(templateV1InputMagic) + templateV1UvarintLen(uint64(len(sorted))) + len(hashDoc)
+	for i := range sorted {
+		totalLen += len(sorted[i].hash) + templateV1UvarintLen(uint64(len(sorted[i].raw))) + len(sorted[i].raw)
+	}
+	var out []byte
+	if dst == nil {
+		out = make([]byte, 0, totalLen)
+	} else {
+		out = dst[:0]
+		if cap(out) < totalLen {
+			out = make([]byte, 0, totalLen)
+		}
+	}
 	out = append(out, templateV1InputMagic...)
 	out = appendTemplateV1Uvarint(out, uint64(len(sorted)))
-	for _, rec := range sorted {
-		out = append(out, rec.hash[:]...)
-		out = appendTemplateV1Uvarint(out, uint64(len(rec.raw)))
-		out = append(out, rec.raw...)
+	for i := range sorted {
+		out = append(out, sorted[i].hash[:]...)
+		out = appendTemplateV1Uvarint(out, uint64(len(sorted[i].raw)))
+		out = append(out, sorted[i].raw...)
 	}
 	return append(out, hashDoc...)
+}
+
+func wrapTemplateV1IngestEnvelope(records []templateV1Record, hashDoc []byte) []byte {
+	return wrapTemplateV1IngestEnvelopeInto(nil, records, hashDoc)
 }
 
 func templateV1PatchItemsMayTouchAnyIndex(meta *CollectionMeta, items []TemplateV1PatchBatchItem) bool {

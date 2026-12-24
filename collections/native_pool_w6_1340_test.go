@@ -565,50 +565,77 @@ func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) 
 		}
 	}()
 
-	c1, err := mgr.OpenCollection("shared_col")
+	// 1. Exported OpenCollection MUST return distinct handles with independent
+	//    LastInsertStats and LastUpdateStats.
+	pub1, err := mgr.OpenCollection("shared_col")
 	if err != nil {
 		t.Fatalf("OpenCollection(1): %v", err)
 	}
-	c2, err := mgr.OpenCollection("shared_col")
+	pub2, err := mgr.OpenCollection("shared_col")
 	if err != nil {
 		t.Fatalf("OpenCollection(2): %v", err)
 	}
-	if c1 != c2 {
-		t.Fatalf("expected warm OpenCollection to return shared *Collection handle, got distinct pointers %p != %p", c1, c2)
+	if pub1 == pub2 {
+		t.Fatalf("expected OpenCollection to return distinct handles, got same pointer %p", pub1)
+	}
+	if _, err := pub1.InsertBatch([][]byte{[]byte("s1")}, [][]byte{[]byte(`{"v":1}`)}); err != nil {
+		t.Fatalf("pub1.InsertBatch: %v", err)
+	}
+	if pub1.LastInsertStats().Documents == 0 {
+		t.Fatalf("expected pub1.LastInsertStats().Documents > 0")
+	}
+	if got := pub2.LastInsertStats(); got.Documents != 0 {
+		t.Fatalf("pub2.LastInsertStats() leaked pub1 stats: %+v", got)
+	}
+	pub1.setLastUpdateStats(CollectionUpdateStats{Items: 7})
+	if got := pub2.LastUpdateStats(); got.Items != 0 {
+		t.Fatalf("pub2.LastUpdateStats() leaked pub1 stats: %+v", got)
 	}
 
-	// Verify 0 allocs/op on warm OpenCollection hit!
+	// 2. OpenCollectionShared returns cached shared *Collection with 0 allocs/op.
+	s1, err := mgr.OpenCollectionShared("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared(1): %v", err)
+	}
+	s2, err := mgr.OpenCollectionShared("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared(2): %v", err)
+	}
+	if s1 != s2 {
+		t.Fatalf("expected warm OpenCollectionShared to return shared *Collection handle, got distinct pointers %p != %p", s1, s2)
+	}
+
 	allocs := testing.AllocsPerRun(200, func() {
-		c, openErr := mgr.OpenCollection("shared_col")
-		if openErr != nil || c != c1 {
-			t.Fatalf("warm OpenCollection: c=%p err=%v", c, openErr)
+		c, openErr := mgr.OpenCollectionShared("shared_col")
+		if openErr != nil || c != s1 {
+			t.Fatalf("warm OpenCollectionShared: c=%p err=%v", c, openErr)
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("warm OpenCollection allocated %.1f allocs/op, want 0", allocs)
+		t.Fatalf("warm OpenCollectionShared allocated %.1f allocs/op, want 0", allocs)
 	}
 
 	// Schema change (CreateIndex) must invalidate cached handle and return a fresh one with updated meta.
-	if _, err := c1.CreateIndex(IndexDefinition{Name: "idx_k", Field: "k", ValueType: IndexValueString}); err != nil {
+	if _, err := s1.CreateIndex(IndexDefinition{Name: "idx_k", Field: "k", ValueType: IndexValueString}); err != nil {
 		t.Fatalf("CreateIndex: %v", err)
 	}
-	cAfterIdx, err := mgr.OpenCollection("shared_col")
+	sAfterIdx, err := mgr.OpenCollectionShared("shared_col")
 	if err != nil {
-		t.Fatalf("OpenCollection after CreateIndex: %v", err)
+		t.Fatalf("OpenCollectionShared after CreateIndex: %v", err)
 	}
-	if cAfterIdx == c1 {
+	if sAfterIdx == s1 {
 		t.Fatalf("expected CreateIndex schema change to invalidate cached sharedCol")
 	}
-	if len(cAfterIdx.Meta().Indexes) != 1 || cAfterIdx.Meta().Indexes[0].Name != "idx_k" {
-		t.Fatalf("unexpected meta after CreateIndex: %+v", cAfterIdx.Meta().Indexes)
+	if len(sAfterIdx.Meta().Indexes) != 1 || sAfterIdx.Meta().Indexes[0].Name != "idx_k" {
+		t.Fatalf("unexpected meta after CreateIndex: %+v", sAfterIdx.Meta().Indexes)
 	}
 
 	// Drop + recreate must invalidate and return fresh incarnation.
 	if dropped, err := mgr.DropCollection("shared_col"); err != nil || !dropped {
 		t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
 	}
-	if cMissing, err := mgr.OpenCollection("shared_col"); cMissing != nil || !errors.Is(err, ErrCollectionNotFound) {
-		t.Fatalf("OpenCollection after drop: col=%v err=%v", cMissing, err)
+	if cMissing, err := mgr.OpenCollectionShared("shared_col"); cMissing != nil || !errors.Is(err, ErrCollectionNotFound) {
+		t.Fatalf("OpenCollectionShared after drop: col=%v err=%v", cMissing, err)
 	}
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name:    "shared_col",
@@ -616,17 +643,17 @@ func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("recreate CreateCollection: %v", err)
 	}
-	cRecreated, err := mgr.OpenCollection("shared_col")
+	sRecreated, err := mgr.OpenCollectionShared("shared_col")
 	if err != nil {
-		t.Fatalf("OpenCollection after recreate: %v", err)
+		t.Fatalf("OpenCollectionShared after recreate: %v", err)
 	}
-	if cRecreated == cAfterIdx || cRecreated.nativeIncarnation == cAfterIdx.nativeIncarnation {
+	if sRecreated == sAfterIdx || sRecreated.nativeIncarnation == sAfterIdx.nativeIncarnation {
 		t.Fatalf("expected recreated collection to have new handle and incarnation: old=%d new=%d",
-			cAfterIdx.nativeIncarnation, cRecreated.nativeIncarnation)
+			sAfterIdx.nativeIncarnation, sRecreated.nativeIncarnation)
 	}
 
 	// Concurrent -race stress over shared handle reads & opens.
-	if _, err := cRecreated.Insert([]byte("k1"), []byte(`{"v":42}`)); err != nil {
+	if _, err := sRecreated.Insert([]byte("k1"), []byte(`{"v":42}`)); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 	var wg sync.WaitGroup
@@ -636,7 +663,7 @@ func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) 
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 50; i++ {
-				c, oerr := mgr.OpenCollection("shared_col")
+				c, oerr := mgr.OpenCollectionShared("shared_col")
 				if oerr != nil {
 					errCh <- oerr
 					return
@@ -653,6 +680,232 @@ func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) 
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestW6C3_UpdateBatchIntoCallbackRetainsCurrentAndMutatesLaterItem(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "upd_retain")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	ids := [][]byte{[]byte("id-0"), []byte("id-1"), []byte("id-2")}
+	docs := [][]byte{
+		[]byte(`{"id":0,"v":"zero"}`),
+		[]byte(`{"id":1,"v":"one"}`),
+		[]byte(`{"id":2,"v":"two"}`),
+	}
+	seed, err := mgr.nativeJSON.Begin("upd_retain")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	tx, err := mgr.nativeJSON.beginPooled("upd_retain")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	retained := make([][]byte, len(ids))
+	checkCalled := make([]bool, len(ids))
+	items := make([]UpdateBatchItem, len(ids))
+	for i := range ids {
+		idx := i
+		items[i] = UpdateBatchItem{
+			DocumentID: bytes.Clone(ids[i]),
+			Update: func(cur []byte) ([]byte, bool, error) {
+				// Retain current past return (must NOT be overwritten by later callbacks!).
+				retained[idx] = cur
+				// Aggressively clobber later caller slice entries (Update & checkPreparedReplacement).
+				if idx == 0 {
+					items[1].Update = nil
+					items[1].checkPreparedReplacement = nil
+					items[2].Update = func([]byte) ([]byte, bool, error) {
+						return nil, false, errors.New("mutated callback invoked")
+					}
+					items[2].checkPreparedReplacement = func([]byte, templateV1Resolver) error {
+						return errors.New("mutated check invoked")
+					}
+				}
+				return []byte(fmt.Sprintf(`{"id":%d,"v":"new-%d"}`, idx, idx)), true, nil
+			},
+			checkPreparedReplacement: func([]byte, templateV1Resolver) error {
+				checkCalled[idx] = true
+				return nil
+			},
+		}
+	}
+	res, err := tx.UpdateBatchInto("upd_retain", items)
+	if err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("UpdateBatchInto: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+	for i := range ids {
+		if !res[i].Matched || !res[i].Modified || !checkCalled[i] {
+			t.Fatalf("item %d: res=%+v checkCalled=%v", i, res[i], checkCalled[i])
+		}
+		if !bytes.Equal(retained[i], docs[i]) {
+			t.Fatalf("retained current[%d]=%q want %q (aliased across callbacks!)", i, retained[i], docs[i])
+		}
+	}
+}
+
+func TestW6C3_BatchPoolOverflowStandaloneNoOversizedBacking(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "pool_ovf")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	tx, err := mgr.nativeJSON.beginPooled("pool_ovf")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	defer func() {
+		if err := tx.releasePooled(); err != nil {
+			t.Fatalf("releasePooled: %v", err)
+		}
+	}()
+
+	// Pre-populate each pool buffer with cap=10, then request overflow n=20.
+	m1 := tx.allocBatchMutations(10)
+	m1[0].Key = []byte("k0")
+	m2 := tx.allocBatchMutations(20)
+	if len(m2) != 20 || cap(m2) != 20 || cap(tx.batchMutations) != 10 || string(m1[0].Key) != "k0" {
+		t.Fatalf("allocBatchMutations overflow: m2=(%d,%d) pooledCap=%d m1[0]=%q", len(m2), cap(m2), cap(tx.batchMutations), m1[0].Key)
+	}
+
+	e1 := tx.allocBatchEffects(10)
+	e1[0].Key = []byte("e0")
+	e2 := tx.allocBatchEffects(20)
+	if len(e2) != 20 || cap(e2) != 20 || cap(tx.batchEffects) != 10 || string(e1[0].Key) != "e0" {
+		t.Fatalf("allocBatchEffects overflow: e2=(%d,%d) pooledCap=%d e1[0]=%q", len(e2), cap(e2), cap(tx.batchEffects), e1[0].Key)
+	}
+
+	r1 := tx.allocBatchRows(10)
+	r1[0].id = []byte("r0")
+	r2 := tx.allocBatchRows(20)
+	if len(r2) != 20 || cap(r2) != 20 || cap(tx.batchRows) != 10 || string(r1[0].id) != "r0" {
+		t.Fatalf("allocBatchRows overflow: r2=(%d,%d) pooledCap=%d r1[0]=%q", len(r2), cap(r2), cap(tx.batchRows), r1[0].id)
+	}
+
+	c1 := tx.allocBatchChanged(10)
+	c1[0].documentID = []byte("c0")
+	c2 := tx.allocBatchChanged(20)
+	if len(c2) != 20 || cap(c2) != 20 || cap(tx.batchChanged) != 10 || string(c1[0].documentID) != "c0" {
+		t.Fatalf("allocBatchChanged overflow: c2=(%d,%d) pooledCap=%d c1[0]=%q", len(c2), cap(c2), cap(tx.batchChanged), c1[0].documentID)
+	}
+}
+
+func TestW6C3_ReinsertDeletedStagedRowsNoSpuriousReserveGrowth(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "reinsert_del")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	const n = 16
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("reinsert_del")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	tx, err := mgr.nativeJSON.beginPooled("reinsert_del")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	if removed, err := tx.DeleteBatch(ids); err != nil || removed != n {
+		_ = tx.releasePooled()
+		t.Fatalf("DeleteBatch = (%d, %v), want (%d, nil)", removed, err, n)
+	}
+	capAfterDelete := cap(tx.bindings[0].rows.rows)
+	ptrAfterDelete := &tx.bindings[0].rows.rows[0]
+	if err := tx.InsertBatch(ids, docs); err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("reinsert InsertBatch: %v", err)
+	}
+	if cap(tx.bindings[0].rows.rows) != capAfterDelete || &tx.bindings[0].rows.rows[0] != ptrAfterDelete {
+		_ = tx.releasePooled()
+		t.Fatalf("reinserting already-staged deleted rows spuriously grew rows backing: cap %d -> %d",
+			capAfterDelete, cap(tx.bindings[0].rows.rows))
+	}
+	if err := tx.Commit(); err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+}
+
+func TestW6C3_ReleaseStageBuffersBeforeDurableWaitClearsPooledSpans(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "dur_clear")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	tx, err := mgr.nativeJSON.beginPooled("dur_clear")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	defer func() {
+		if err := tx.releasePooled(); err != nil {
+			t.Fatalf("releasePooled: %v", err)
+		}
+	}()
+
+	m := tx.allocBatchMutations(4)
+	m[0].Key = []byte("mk")
+	e := tx.allocBatchEffects(4)
+	e[0].Key = []byte("ek")
+	r := tx.allocBatchRows(4)
+	r[0].id = []byte("rk")
+	c := tx.allocBatchChanged(4)
+	c[0].documentID = []byte("ck")
+
+	tx.releaseStageBuffersBeforeDurableWait()
+
+	if tx.batchMutationsUsed != 0 || len(tx.batchMutations) != 0 || m[0].Key != nil {
+		t.Fatalf("batchMutations not cleared before durable wait: used=%d len=%d key=%v", tx.batchMutationsUsed, len(tx.batchMutations), m[0].Key)
+	}
+	if tx.batchEffectsUsed != 0 || len(tx.batchEffects) != 0 || e[0].Key != nil {
+		t.Fatalf("batchEffects not cleared before durable wait: used=%d len=%d key=%v", tx.batchEffectsUsed, len(tx.batchEffects), e[0].Key)
+	}
+	if tx.batchRowsUsed != 0 || len(tx.batchRows) != 0 || r[0].id != nil {
+		t.Fatalf("batchRows not cleared before durable wait: used=%d len=%d id=%v", tx.batchRowsUsed, len(tx.batchRows), r[0].id)
+	}
+	if tx.batchChangedUsed != 0 || len(tx.batchChanged) != 0 || c[0].documentID != nil {
+		t.Fatalf("batchChanged not cleared before durable wait: used=%d len=%d id=%v", tx.batchChangedUsed, len(tx.batchChanged), c[0].documentID)
 	}
 }
 
@@ -1003,15 +1256,15 @@ func BenchmarkOpenNativeCollection(b *testing.B) {
 	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_open")
 	defer func() { _ = closeAll() }()
 
-	if _, err := mgr.OpenCollection("bench_open"); err != nil {
-		b.Fatalf("warmup OpenCollection: %v", err)
+	if _, err := mgr.OpenCollectionShared("bench_open"); err != nil {
+		b.Fatalf("warmup OpenCollectionShared: %v", err)
 	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := mgr.OpenCollection("bench_open"); err != nil {
-			b.Fatalf("OpenCollection: %v", err)
+		if _, err := mgr.OpenCollectionShared("bench_open"); err != nil {
+			b.Fatalf("OpenCollectionShared: %v", err)
 		}
 	}
 }

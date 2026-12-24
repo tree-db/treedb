@@ -91,9 +91,32 @@ func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) 
 	return true
 }
 
+// OpenCollectionShared opens a collection by name and, for native collections
+// on a warm semantic cut, returns a shared cached *Collection handle without
+// allocating a per-open wrapper.
+//
+// Callers MUST treat the returned handle as shared across openers: handle-scoped
+// diagnostic fields such as LastInsertStats, LastUpdateStats, and
+// LastDocumentScanStats are NOT isolated per caller. Intended for internal SQL
+// and transaction execution paths that never read per-handle stats. Exported
+// OpenCollection continues to return an independent handle per call.
+func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, error) {
+	if m != nil && m.nativeJSON != nil {
+		if m.isClosing() {
+			return nil, backenddb.ErrClosed
+		}
+		return m.openNativeCollectionWithShared(name, true)
+	}
+	return m.OpenCollection(name)
+}
+
 // The existing API's native role owns no legacy coordinator, write domain or
 // raw barrier. Both public frontends use the same NativeJSONTxn preparation.
 func (m *CollectionManager) openNativeCollection(name string) (collection *Collection, resultErr error) {
+	return m.openNativeCollectionWithShared(name, false)
+}
+
+func (m *CollectionManager) openNativeCollectionWithShared(name string, shared bool) (collection *Collection, resultErr error) {
 	if err := ValidateCollectionName(name); err != nil {
 		return nil, err
 	}
@@ -122,7 +145,7 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 					}
 					return nil, errNativeCollectionNotFound
 				}
-			} else if entry != nil && entry.coord != nil && entry.sharedCol != nil && state != nil &&
+			} else if entry != nil && entry.coord != nil && (!shared || entry.sharedCol != nil) && state != nil &&
 				state.incarnation == entry.incarnation &&
 				state.schema == entry.schema.Value() {
 				domainOK := true
@@ -133,7 +156,10 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 					if relErr := cut.Release(); relErr != nil {
 						return nil, relErr
 					}
-					return entry.sharedCol, nil
+					if shared {
+						return entry.sharedCol, nil
+					}
+					return newOpenedNativeCollection(m, name, entry), nil
 				}
 			}
 		}
@@ -167,8 +193,11 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
-		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil && entry.sharedCol != nil {
-			return entry.sharedCol, nil
+		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil && (!shared || entry.sharedCol != nil) {
+			if shared {
+				return entry.sharedCol, nil
+			}
+			return newOpenedNativeCollection(m, name, entry), nil
 		}
 	}
 	meta := state.schema.meta.copy()
@@ -188,7 +217,10 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	entry.sharedCol = newOpenedNativeCollection(m, name, entry)
 	m.nativeJSON.openCache.Store(name, entry)
-	return entry.sharedCol, nil
+	if shared {
+		return entry.sharedCol, nil
+	}
+	return newOpenedNativeCollection(m, name, entry), nil
 }
 
 // InsertBatchValidatedBSONNoResultIDs inserts validated BSON documents without

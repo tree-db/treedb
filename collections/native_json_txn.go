@@ -1896,12 +1896,6 @@ func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
 			t.batchMutationsUsed = end
 			return t.batchMutations[used:end:end]
 		}
-		if used+n <= nativeJSONTxnBatchPoolMaxCap {
-			next := make([]memtable.COWMutation, used+n)
-			t.batchMutations = next
-			t.batchMutationsUsed = used + n
-			return next[used : used+n : used+n]
-		}
 	}
 	return make([]memtable.COWMutation, n)
 }
@@ -1923,12 +1917,6 @@ func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
 			t.batchEffects = t.batchEffects[:end]
 			t.batchEffectsUsed = end
 			return t.batchEffects[used:end:end]
-		}
-		if used+n <= nativeJSONTxnBatchPoolMaxCap {
-			next := make([]txnhistory.Effect, used+n)
-			t.batchEffects = next
-			t.batchEffectsUsed = used + n
-			return next[used : used+n : used+n]
 		}
 	}
 	return make([]txnhistory.Effect, n)
@@ -1955,12 +1943,6 @@ func (t *NativeJSONTxn) allocBatchRows(n int) []nativeJSONRow {
 			clear(out)
 			return out
 		}
-		if used+n <= nativeJSONTxnBatchPoolMaxCap {
-			next := make([]nativeJSONRow, used+n)
-			t.batchRows = next
-			t.batchRowsUsed = used + n
-			return next[used : used+n : used+n]
-		}
 	}
 	return make([]nativeJSONRow, n)
 }
@@ -1986,12 +1968,6 @@ func (t *NativeJSONTxn) allocBatchChanged(n int) []preparedBatchUpdate {
 			clear(out)
 			return out
 		}
-		if used+n <= nativeJSONTxnBatchPoolMaxCap {
-			next := make([]preparedBatchUpdate, used+n)
-			t.batchChanged = next
-			t.batchChangedUsed = used + n
-			return next[used : used+n : used+n]
-		}
 	}
 	return make([]preparedBatchUpdate, n)
 }
@@ -2003,6 +1979,30 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 	// COW leases here prevents overlapping durable group-commit producers from
 	// stacking multiple full batch staging charges against MaxInFlightBytes
 	// while waiting on the same WAL sync wave.
+	t.preparedPub.Effects = nil
+	t.preparedPub.Dependencies = nil
+	// Clear pooled batch spans before closing stage leases so no slice on t
+	// retains byte references into refunded staging buffers during durable wait.
+	if cap(t.batchRows) > 0 {
+		clear(t.batchRows[:cap(t.batchRows)])
+		t.batchRows = t.batchRows[:0]
+	}
+	t.batchRowsUsed = 0
+	if cap(t.batchChanged) > 0 {
+		clear(t.batchChanged[:cap(t.batchChanged)])
+		t.batchChanged = t.batchChanged[:0]
+	}
+	t.batchChangedUsed = 0
+	if cap(t.batchMutations) > 0 {
+		clear(t.batchMutations[:cap(t.batchMutations)])
+		t.batchMutations = t.batchMutations[:0]
+	}
+	t.batchMutationsUsed = 0
+	if cap(t.batchEffects) > 0 {
+		clear(t.batchEffects[:cap(t.batchEffects)])
+		t.batchEffects = t.batchEffects[:0]
+	}
+	t.batchEffectsUsed = 0
 	for i := range t.bindings {
 		g := &t.bindings[i]
 		if g.typed != nil {
@@ -2028,8 +2028,6 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 			lease.Close()
 		}
 	}
-	t.preparedPub.Effects = nil
-	t.preparedPub.Dependencies = nil
 }
 
 func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *memtable.COWExternalLease) {

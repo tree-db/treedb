@@ -338,11 +338,11 @@ func resolveNativeJSONFinalRowsWithSchemaAndTxn(name string, schema *nativeSchem
 	if maxDocument > int(^uint(0)>>1)-bytesCap {
 		return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
 	}
-	byteArenaCap := bytesCap + maxDocument
-	// Admit each actual backing once. Source-sized scalar/value bounds cover
-	// encoded images before parsing; decoder scratch has its separate high-water
-	// receipt. The final arena never grows while old/new states borrow it.
-	if !addArrayCharge(byteArenaCap, 1) ||
+	// Admit each actual backing separately: byteBuf (bytesCap) and scratchBuf
+	// (maxDocument) are distinct allocations, so sum their rounded charges
+	// independently before allocating.
+	if !addArrayCharge(bytesCap, 1) ||
+		!addArrayCharge(maxDocument, 1) ||
 		!addArrayCharge(stateCount, uint64(unsafe.Sizeof([][]byte{}))) ||
 		!addArrayCharge(stateCount, uint64(unsafe.Sizeof([]byte{}))) {
 		return collectionOptions{}, nil, nil, memtable.ErrCOWCapacity
@@ -2249,9 +2249,23 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}, trackedIDs); err != nil {
 		return err
 	}
-	if len(ids) > len(g.rows.inlineRows) && len(g.rows.rows) <= int(^uint(0)>>1)-len(ids) {
-		if err = g.rows.reserveWithTxn(t, g, len(g.rows.rows)+len(ids)); err != nil {
-			return err
+	if len(ids) > 0 && len(g.rows.rows) <= int(^uint(0)>>1)-len(ids) {
+		upperNeed := len(g.rows.rows) + len(ids)
+		if upperNeed > cap(g.rows.rows) && upperNeed > len(g.rows.inlineRows) {
+			absent := len(ids)
+			if len(g.rows.rows) > 0 {
+				absent = 0
+				for i := range trackedIDs {
+					if g.rows.find(trackedIDs[i]) == nil {
+						absent++
+					}
+				}
+			}
+			if absent > 0 && len(g.rows.rows)+absent > cap(g.rows.rows) {
+				if err = g.rows.reserveWithTxn(t, g, len(g.rows.rows)+absent); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	var docSlab []byte
@@ -2528,12 +2542,34 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			}
 		}
 	}
+	var (
+		inlineCallbacks [1]struct {
+			update                   func([]byte) ([]byte, bool, error)
+			checkPreparedReplacement func([]byte, templateV1Resolver) error
+		}
+		callbacks []struct {
+			update                   func([]byte) ([]byte, bool, error)
+			checkPreparedReplacement func([]byte, templateV1Resolver) error
+		}
+	)
+	if !primaryOnlyBSONSet {
+		if len(items) == 1 {
+			callbacks = inlineCallbacks[:1]
+		} else {
+			callbacks = make([]struct {
+				update                   func([]byte) ([]byte, bool, error)
+				checkPreparedReplacement func([]byte, templateV1Resolver) error
+			}, len(items))
+		}
+		for i := range items {
+			callbacks[i].update = items[i].Update
+			callbacks[i].checkPreparedReplacement = items[i].checkPreparedReplacement
+		}
+	}
 	var singleDocInput [1][]byte
-	var cbInputBuf []byte
 	var ownedDocChunk []byte
 	isJSONFormat := !primaryOnlyBSONSet && !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
 	for i := range items {
-		item := items[i]
 		var row *nativeJSONRow
 		if prefetched {
 			if directRowOrder {
@@ -2541,7 +2577,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			} else if prefetchedUnsortedIDs != nil {
 				row = g.rows.find(prefetchedUnsortedIDs[i])
 			} else {
-				row = g.rows.find(item.DocumentID)
+				row = g.rows.find(items[i].DocumentID)
 			}
 		} else if trackedIDs != nil {
 			row, err = t.touchNativeRowTracked(g, trackedIDs[i], false, false)
@@ -2549,7 +2585,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 				return nil, err
 			}
 		} else {
-			row, err = t.touchNativeRow(g, item.DocumentID)
+			row, err = t.touchNativeRow(g, items[i].DocumentID)
 			if err != nil {
 				return nil, err
 			}
@@ -2565,28 +2601,16 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		if primaryOnlyBSONSet {
 			// prepareNativeBSONSetItems callbacks only read current and write into
 			// a freshly admitted replacement slice, so no defensive clone is needed.
-			document, modified, err = callCollectionUpdateCallback(item.Update, row.current)
+			document, modified, err = callCollectionUpdateCallback(items[i].Update, row.current)
 		} else {
-			// A callback may mutate its input. It never receives the retained overlay.
-			// Admit only this row's clone charge right before its callback (all item
-			// IDs were already admitted up front via docIDCharge in admitRowControlsAndExtra)
-			// so later rows never consume headroom before earlier callbacks run.
+			// A callback may mutate or retain its input past return. Give each
+			// ordinary callback its own cloned backing array, admitting this
+			// row's clone charge right before its callback so later rows never
+			// consume headroom before earlier callbacks run.
 			if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(row.current)))); err != nil {
 				return nil, err
 			}
-			var cbInput []byte
-			if len(row.current) == 0 {
-				cbInput = []byte{}
-			} else {
-				if cap(cbInputBuf) < len(row.current) {
-					cbInputBuf = make([]byte, len(row.current))
-				} else {
-					cbInputBuf = cbInputBuf[:len(row.current)]
-				}
-				copy(cbInputBuf, row.current)
-				cbInput = cbInputBuf[:len(row.current):len(row.current)]
-			}
-			document, modified, err = callCollectionUpdateCallback(item.Update, cbInput)
+			document, modified, err = callCollectionUpdateCallback(callbacks[i].update, bytes.Clone(row.current))
 		}
 		if err != nil {
 			if errors.Is(err, errRLSHiddenTarget) {
@@ -2675,7 +2699,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			}
 			preparedDoc = normalized[0]
 		}
-		if check := item.checkPreparedReplacement; check != nil {
+		if check := callbacks[i].checkPreparedReplacement; check != nil {
 			if err := callCollectionPreparedCheck(check, preparedDoc, planner.options.templateResolver); err != nil {
 				return nil, updateBatchItemError(i, err)
 			}
@@ -2705,7 +2729,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		}
 		planner.options = options
 		for i, document := range normalized {
-			if check := items[changedIndices[i]].checkPreparedReplacement; check != nil {
+			if check := callbacks[changedIndices[i]].checkPreparedReplacement; check != nil {
 				if err := callCollectionPreparedCheck(check, document, planner.options.templateResolver); err != nil {
 					return nil, updateBatchItemError(changedIndices[i], err)
 				}

@@ -279,7 +279,7 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		group.writeLocked = true
 		break
 	}
-	db.durablePublishMu.Lock()
+	db.durablePublishMu.LockForPrivateBuild()
 	group.durablePublishLocked = true
 	db.beginBuildGroupLeafSegmentObservation()
 	group.leafSegmentObservationActive = true

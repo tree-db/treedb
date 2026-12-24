@@ -1347,6 +1347,21 @@ func (db *DB) referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ct
 	if snap == nil {
 		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
 	}
+	return db.referencedValueLogSegmentsAndVisibleCountsForPinnedSnapshot(ctx, roots, snap, countVisible)
+}
+
+func (db *DB) referencedValueLogSegmentsAndVisibleCountsForPinnedSnapshot(ctx context.Context, roots *RecoverableRootSet, snap *Snapshot, countVisible bool) (map[uint32]struct{}, valueLogRefCounts, valueLogRefScanBasis, error) {
+	if roots == nil || snap == nil {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
+	}
+	captured := roots.Roots()
+	if len(captured) == 0 {
+		_ = snap.Close()
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
+	}
 	var basis valueLogRefScanBasis
 	var scanOpts maintenanceReachabilityScanOptions
 	scanOpts.Collectors = maintenanceReachabilityValueLogRefCounts

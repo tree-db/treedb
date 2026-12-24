@@ -46,6 +46,13 @@ func registerValueLogGCPostScanHook(hook func()) func() {
 	}
 }
 
+func hasValueLogGCPostScanHook() bool {
+	valueLogGCPostScanHook.mu.Lock()
+	set := valueLogGCPostScanHook.fn != nil
+	valueLogGCPostScanHook.mu.Unlock()
+	return set
+}
+
 func runValueLogGCPostScanHook() {
 	valueLogGCPostScanHook.mu.Lock()
 	hook := valueLogGCPostScanHook.fn
@@ -93,6 +100,11 @@ type ValueLogGCOptions struct {
 	// ErrFileNotFound = missing from manager, ErrValueLogZombieDeferred =
 	// referenced/active/protected/remote).
 	observedSourceOutcomeOut map[uint32]error
+	// maxStaleRetries allows internal maintenance callers (such as
+	// CompactStorage) to configure the retry budget when concurrent foreground
+	// writes advance CommitSeq during GC. Zero preserves the default 1 retry
+	// (2 attempts total) for direct ValueLogGC callers.
+	maxStaleRetries int
 }
 
 // ValueLogGCStats summarizes value-log GC work.
@@ -195,6 +207,189 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			}
 		}
 	}
+	observedOnly := len(opts.ObservedSourceFileIDs) > 0 && opts.ObservedSourceAssumeUnreferenced
+	staleRetriesRemaining := 1
+	if opts.maxStaleRetries > 0 {
+		staleRetriesRemaining = opts.maxStaleRetries
+	}
+	allowFinalDriftRetry := !observedOnly && !opts.DryRun && opts.maxStaleRetries > 0
+	for {
+		attemptStats, err := db.valueLogGCAttempt(ctx, opts, &staleRetriesRemaining)
+		if errors.Is(err, errValueLogGCFinalRootDrifted) {
+			if allowFinalDriftRetry && staleRetriesRemaining > 0 {
+				staleRetriesRemaining--
+				continue
+			}
+			return attemptStats, ErrRecoverableRootSetStale
+		}
+		return attemptStats, err
+	}
+}
+
+// errValueLogGCFinalRootDrifted marks ordinary root/commit drift during
+// revalidation (as distinct from private-build deferral) so ordinary GC with a
+// configured retry budget can restart capture and classification instead of
+// deferring after a single overlapping commit.
+var errValueLogGCFinalRootDrifted = fmt.Errorf("%w: root drifted during GC revalidation", ErrRecoverableRootSetStale)
+
+// revalidateRecoverableRootsForValueLogGC validates recoverableRoots under
+// publishPrepareMu (acquiring it if not already held). When durablePublishMu is
+// contended by a non-private publisher, it waits outside publishPrepareMu for
+// its FIFO durable turn and revalidates directly while holding that turn and a
+// non-blocking publishPrepareMu.TryLock(), avoiding wasted turns and redundant
+// reachability rescans.
+//
+// On nil error, publishPrepareMu is held by the caller, droppedPrepareGate
+// reports whether publishPrepareMu was released and reacquired while waiting on
+// durablePublishMu contention, and durableHeld reports whether durablePublishMu
+// was retained across the return (only possible when keepDurableOnDrop is true
+// and droppedPrepareGate is true, allowing callers to reclassify candidate pins
+// without surrendering their granted FIFO durable turn).
+// On non-nil error, neither publishPrepareMu nor durablePublishMu is held.
+func (db *DB) revalidateRecoverableRootsForValueLogGC(
+	ctx context.Context,
+	recoverableRoots *RecoverableRootSet,
+	publishPrepareHeld bool,
+	checkCommitSeq bool,
+	expectedCommitSeq uint64,
+	keepDurableOnDrop bool,
+	revalContentionRetries *int,
+) (bool, bool, error) {
+	held := publishPrepareHeld
+	releaseHeld := func() {
+		if held {
+			db.publishPrepareMu.Unlock()
+			held = false
+		}
+	}
+	if !held {
+		if err := db.publishPrepareMu.LockContext(ctx); err != nil {
+			return false, false, err
+		}
+		held = true
+	}
+	if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
+		releaseHeld()
+		return false, false, errValueLogGCFinalRootDrifted
+	}
+	revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+	if revalErr == nil {
+		return false, false, nil
+	}
+	if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+		releaseHeld()
+		if IsCompactStorageOnlyStaleRootError(revalErr) {
+			return false, false, errValueLogGCFinalRootDrifted
+		}
+		return false, false, revalErr
+	}
+	// Atomically downgrade exclusive prepare ownership to a writerWaiting
+	// reservation so fresh top-level RLock callers cannot barge in while GC
+	// waits on its FIFO durable turn, while existing publishers drain freely
+	// via RLockNested.
+	db.publishPrepareMu.UnlockToWriterReservation()
+	held = false
+	prepareReserved := true
+	releaseReservation := func() {
+		if prepareReserved {
+			db.publishPrepareMu.EndWriterReservation()
+			prepareReserved = false
+		}
+	}
+	defer releaseReservation()
+	for {
+		*revalContentionRetries++
+		if *revalContentionRetries > recoverableRootSetContentionAttempts {
+			return false, false, ErrRecoverableRootSetStale
+		}
+		if !db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, false, ctxErr
+			}
+			return false, false, ErrRecoverableRootSetStale
+		}
+		acquiredPrepare := false
+		if prepareReserved {
+			acquiredPrepare = db.publishPrepareMu.TryLockFromWriterReservation()
+			if acquiredPrepare {
+				prepareReserved = false
+			}
+		} else {
+			acquiredPrepare = db.publishPrepareMu.TryLock()
+		}
+		if !acquiredPrepare {
+			db.durablePublishMu.Unlock()
+			// Wait for in-flight prepare readers to drain before trying again
+			// so a single long-lived prepare reader cannot burn the retry budget.
+			var lockErr error
+			if prepareReserved {
+				prepareReserved = false
+				lockErr = db.publishPrepareMu.LockContextFromWriterReservation(ctx)
+			} else {
+				lockErr = db.publishPrepareMu.LockContext(ctx)
+			}
+			if lockErr != nil {
+				return false, false, lockErr
+			}
+			if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
+				db.publishPrepareMu.Unlock()
+				return false, false, errValueLogGCFinalRootDrifted
+			}
+			if keepDurableOnDrop {
+				if db.durablePublishMu.TryLock() {
+					revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+					if revalErr == nil {
+						return true, true, nil
+					}
+					db.durablePublishMu.Unlock()
+					db.publishPrepareMu.Unlock()
+					if IsCompactStorageOnlyStaleRootError(revalErr) {
+						return false, false, errValueLogGCFinalRootDrifted
+					}
+					return false, false, revalErr
+				}
+				db.publishPrepareMu.UnlockToWriterReservation()
+				prepareReserved = true
+				continue
+			}
+			revalErr = recoverableRoots.revalidateWithPublishPrepareLockHeldDistinguishingContention()
+			if revalErr == nil {
+				return true, false, nil
+			}
+			if !errors.Is(revalErr, errRecoverableRootSetPublishContended) {
+				db.publishPrepareMu.Unlock()
+				if IsCompactStorageOnlyStaleRootError(revalErr) {
+					return false, false, errValueLogGCFinalRootDrifted
+				}
+				return false, false, revalErr
+			}
+			db.publishPrepareMu.UnlockToWriterReservation()
+			prepareReserved = true
+			continue
+		}
+		if checkCommitSeq && db.currentCommitSeq() != expectedCommitSeq {
+			db.durablePublishMu.Unlock()
+			db.publishPrepareMu.Unlock()
+			return false, false, errValueLogGCFinalRootDrifted
+		}
+		revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+		if revalErr == nil {
+			if keepDurableOnDrop {
+				return true, true, nil
+			}
+			db.durablePublishMu.Unlock()
+			return true, false, nil
+		}
+		db.durablePublishMu.Unlock()
+		db.publishPrepareMu.Unlock()
+		if IsCompactStorageOnlyStaleRootError(revalErr) {
+			return false, false, errValueLogGCFinalRootDrifted
+		}
+		return false, false, revalErr
+	}
+}
+
+func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions, staleRetriesRemaining *int) (stats ValueLogGCStats, retErr error) {
 	vm := db.valueLogManager
 	if vm == nil {
 		return stats, fmt.Errorf("value log manager unavailable")
@@ -219,6 +414,15 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		}
 	}
 	defer unlockPublishPrepare()
+
+	var finalDurableHeld bool
+	releaseFinalDurable := func() {
+		if finalDurableHeld {
+			db.durablePublishMu.Unlock()
+			finalDurableHeld = false
+		}
+	}
+	defer releaseFinalDurable()
 
 	runPostValueLogGCHook := func() error {
 		if opts.DryRun {
@@ -297,6 +501,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 	var referenced map[uint32]struct{}
 	var scannedSeq uint64
 	var recoverableRoots *RecoverableRootSet
+	revalContentionRetries := 0
+	didDirectoryRefresh := false
+	var stagedFileSizes map[uint32]int64
 	defer func() {
 		if recoverableRoots != nil {
 			recoverableRoots.Release()
@@ -307,87 +514,201 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		// exclusively held. Safety invariant: GC never zombifies a segment from a
 		// referenced set older than the root visible while the exclusive lock is
 		// held. A post-scan root can first-reference an old segment, so a changed
-		// commit sequence is retried outside the lock once and then conservatively
-		// aborts this GC pass.
-		const maxStaleScanRetries = 1
+		// commit sequence is retried outside the lock and then conservatively
+		// aborts this GC pass. Both scan-stage staleness and final-validation
+		// drift draw from one shared staleRetriesRemaining budget per GC phase.
+		consumeStaleRetry := func() bool {
+			if staleRetriesRemaining == nil || *staleRetriesRemaining <= 0 {
+				return false
+			}
+			*staleRetriesRemaining--
+			return true
+		}
 		repairTracker := db.valueLogRefTracker != nil
 		useTracker := repairTracker
 		refreshedForMissingFile := false
-		for attempt := 0; ; attempt++ {
+		for {
 			var err error
 			if useTracker {
 				// Fast path for outer-leaf DBs with a valid value_vlog segment
 				// ledger covering the full recoverable horizon (O(segments),
 				// 0 B+Tree or leaf_vlog reads).
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
-					if opts.DryRun {
-						recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
-					} else {
-						recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-					}
-					if err != nil {
-						return stats, err
-					}
-					if snap := db.AcquireSnapshot(); snap != nil {
-						ledgerBasis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
-						vlogSet := (*valuelog.Set)(nil)
-						if snap.state != nil {
-							vlogSet = snap.state.ValueLogSet
+					ledger.ensureLoadedForDB(db)
+					if ledger.isValid() {
+						// When running destructive GC without a test post-scan hook
+						// and the ledger is already valid, capture the recoverable
+						// root set while acquiring publishPrepareMu so the ~50us
+						// O(segments) lookup cannot be starved by continuous
+						// foreground writes.
+						lockedFastPath := !opts.DryRun && !hasValueLogGCPostScanHook()
+						var (
+							preBasisIdx   *indexGen
+							preBasisInc   valueLogRefIncarnation
+							preBasisValid bool
+						)
+						if lockedFastPath {
+							if !didDirectoryRefresh {
+								// Stage directory discovery and os.Stat size
+								// accounting outside durablePublishMu and
+								// publishPrepareMu so the warm-ledger critical
+								// section performs only in-memory checks.
+								if err := vm.Refresh(); err != nil {
+									return stats, err
+								}
+								didDirectoryRefresh = true
+								if preSet := valueLogGCPostRefreshCurrentSetNoRefresh(vm); preSet != nil {
+									preFiles := db.valueOnlyValueLogFiles(preSet.Files)
+									stagedFileSizes = make(map[uint32]int64, len(preFiles))
+									for id, f := range preFiles {
+										stagedFileSizes[id] = fileSize(f)
+									}
+									_ = vm.Release(preSet)
+								}
+							}
+							// Pre-resolve the current index incarnation outside
+							// both publication gates so the locked warm-ledger
+							// lookup never calls fstat under durablePublishMu.
+							if preSnap := db.AcquireSnapshot(); preSnap != nil {
+								if b, ok := captureValueLogSegmentLedgerBasis(preSnap); ok {
+									preBasisIdx = preSnap.idx
+									preBasisInc = b.incarnation
+									preBasisValid = true
+								}
+								_ = preSnap.Close()
+							}
 						}
-						allMatchVisible := haveBasis && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state)
-						var minRecSeq uint64
-						if haveBasis && !allMatchVisible {
-							for _, r := range recoverableRoots.Roots() {
-								if r.CommitSeq == 0 {
-									minRecSeq = 0
+						fastPathDurableHeld := false
+						if lockedFastPath {
+							recoverableRoots, fastPathDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
+						} else if opts.DryRun {
+							recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+						} else {
+							recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+						}
+						releaseFastPathDurable := func() {
+							if fastPathDurableHeld {
+								db.durablePublishMu.Unlock()
+								fastPathDurableHeld = false
+							}
+						}
+						if err != nil {
+							releaseFastPathDurable()
+							if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
+								if !consumeStaleRetry() {
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								continue
+							}
+							return stats, err
+						}
+						if snap := db.AcquireSnapshot(); snap != nil {
+							var (
+								ledgerBasis valueLogSegmentLedgerBasis
+								haveBasis   bool
+							)
+							if lockedFastPath {
+								if preBasisValid && snap.idx == preBasisIdx && snap.state != nil {
+									ledgerBasis = valueLogSegmentLedgerBasis{
+										commitSeq:        snap.state.CommitSeq,
+										userRootPageID:   snap.state.RootPageID,
+										systemRootPageID: snap.state.SystemRootPageID,
+										incarnation:      preBasisInc,
+									}
+									haveBasis = true
+								}
+							} else {
+								ledgerBasis, haveBasis = captureValueLogSegmentLedgerBasis(snap)
+							}
+							vlogSet := (*valuelog.Set)(nil)
+							if snap.state != nil {
+								vlogSet = snap.state.ValueLogSet
+							}
+							allMatchVisible := haveBasis && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state)
+							var minRecSeq uint64
+							if haveBasis && !allMatchVisible {
+								for _, r := range recoverableRoots.Roots() {
+									if r.CommitSeq == 0 {
+										minRecSeq = 0
+										break
+									}
+									if minRecSeq == 0 || r.CommitSeq < minRecSeq {
+										minRecSeq = r.CommitSeq
+									}
+								}
+							}
+							var (
+								rec map[uint32]struct{}
+								ok  bool
+							)
+							if haveBasis {
+								_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun)
+							}
+							_ = snap.Close()
+							if ok {
+								referenced = rec
+								scannedSeq = ledgerBasis.commitSeq
+								if !lockedFastPath {
+									runValueLogGCPostScanHook()
+								}
+								if opts.DryRun {
+									releaseFastPathDurable()
 									break
 								}
-								if minRecSeq == 0 || r.CommitSeq < minRecSeq {
-									minRecSeq = r.CommitSeq
+								if fastPathDurableHeld {
+									var revalErr error
+									if db.currentCommitSeq() == scannedSeq {
+										revalErr = recoverableRoots.revalidateWithDurablePublishLockHeld()
+									} else {
+										revalErr = ErrRecoverableRootSetStale
+									}
+									if revalErr == nil {
+										// Transfer the granted durable turn directly to
+										// candidate classification and final validation so a
+										// queued publisher cannot slip in before MarkZombie.
+										fastPathDurableHeld = false
+										finalDurableHeld = true
+										publishPrepareLocked = true
+										break
+									}
+									releaseFastPathDurable()
+									db.publishPrepareMu.Unlock()
+									recoverableRoots.Release()
+									recoverableRoots = nil
+									if !IsCompactStorageOnlyStaleRootError(revalErr) {
+										return stats, revalErr
+									}
+									if !consumeStaleRetry() {
+										stats.AbortedStaleScan = true
+										return stats, nil
+									}
+									continue
 								}
-							}
-						}
-						var (
-							rec map[uint32]struct{}
-							ok  bool
-						)
-						if haveBasis {
-							_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, ledgerBasis, vlogSet, minRecSeq, allMatchVisible, opts.DryRun)
-						}
-						_ = snap.Close()
-						if ok {
-							referenced = rec
-							scannedSeq = ledgerBasis.commitSeq
-							runValueLogGCPostScanHook()
-							if opts.DryRun {
-								break
-							}
-							db.publishPrepareMu.Lock()
-							if db.currentCommitSeq() == scannedSeq {
-								revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+								_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, lockedFastPath, true, scannedSeq, false, &revalContentionRetries)
 								if revalErr == nil {
 									publishPrepareLocked = true
 									break
 								}
+								recoverableRoots.Release()
+								recoverableRoots = nil
 								if !IsCompactStorageOnlyStaleRootError(revalErr) {
-									db.publishPrepareMu.Unlock()
-									recoverableRoots.Release()
-									recoverableRoots = nil
 									return stats, revalErr
 								}
+								if revalContentionRetries > recoverableRootSetContentionAttempts || !consumeStaleRetry() {
+									stats.AbortedStaleScan = true
+									return stats, nil
+								}
+								continue
 							}
-							db.publishPrepareMu.Unlock()
-							recoverableRoots.Release()
-							recoverableRoots = nil
-							if attempt == maxStaleScanRetries {
-								stats.AbortedStaleScan = true
-								return stats, nil
-							}
-							continue
 						}
+						releaseFastPathDurable()
+						if lockedFastPath {
+							db.publishPrepareMu.Unlock()
+						}
+						recoverableRoots.Release()
+						recoverableRoots = nil
 					}
-					recoverableRoots.Release()
-					recoverableRoots = nil
 				}
 				if !db.indexOuterLeavesInValueLog {
 					seq, gen := db.currentValueLogRefView()
@@ -405,7 +726,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 							recoverableRoots.Release()
 							recoverableRoots = nil
 							if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
-								if attempt == maxStaleScanRetries {
+								if !consumeStaleRetry() {
 									stats.AbortedStaleScan = true
 									return stats, nil
 								}
@@ -422,24 +743,17 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						if opts.DryRun {
 							break
 						}
-						db.publishPrepareMu.Lock()
-						if db.currentCommitSeq() == scannedSeq {
-							revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
-							if revalErr == nil {
-								publishPrepareLocked = true
-								break
-							}
-							if !IsCompactStorageOnlyStaleRootError(revalErr) {
-								db.publishPrepareMu.Unlock()
-								recoverableRoots.Release()
-								recoverableRoots = nil
-								return stats, revalErr
-							}
+						_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, false, &revalContentionRetries)
+						if revalErr == nil {
+							publishPrepareLocked = true
+							break
 						}
-						db.publishPrepareMu.Unlock()
 						recoverableRoots.Release()
 						recoverableRoots = nil
-						if attempt == maxStaleScanRetries {
+						if !IsCompactStorageOnlyStaleRootError(revalErr) {
+							return stats, revalErr
+						}
+						if revalContentionRetries > recoverableRootSetContentionAttempts || !consumeStaleRetry() {
 							stats.AbortedStaleScan = true
 							return stats, nil
 						}
@@ -452,43 +766,113 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			// scan covering both the current root and any alternate recoverable
 			// roots. This avoids scanning the full tree twice back-to-back and
 			// keeps publishPrepareMu held directly once the scan matches.
-			var finishVlogSeedScan func()
+			var vlogSeedScan *valueLogSeedScanHandle
 			if repairTracker && db.indexOuterLeavesInValueLog {
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
-					finishVlogSeedScan = ledger.beginSeedScan()
+					vlogSeedScan = ledger.beginSeedScanTracker()
 				}
 			}
 			releaseSeedScan := func() {
-				if finishVlogSeedScan != nil {
-					finishVlogSeedScan()
-					finishVlogSeedScan = nil
+				if vlogSeedScan != nil {
+					vlogSeedScan.release()
+					vlogSeedScan = nil
+				}
+			}
+			var pinnedSnap *Snapshot
+			var captured []RecoverableRoot
+			if opts.DryRun {
+				recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
+				if err != nil {
+					releaseSeedScan()
+					return stats, err
+				}
+				captured = recoverableRoots.Roots()
+				if len(captured) == 0 {
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					return stats, ErrRecoverableRootSetStale
+				}
+			} else {
+				// Capture the recoverable root set and acquire its pinned MVCC
+				// snapshot while holding publishPrepareMu for ~50us, then
+				// immediately release publishPrepareMu BEFORE running the long
+				// reachability scan. This guarantees continuous foreground
+				// writes cannot stale-abort AcquireSnapshotForRoot before the
+				// cold scan even begins.
+				var coldDurableHeld bool
+				recoverableRoots, coldDurableHeld, err = db.captureRecoverableRootSetLockingPublishPrepareWithDurable(ctx)
+				if err != nil {
+					releaseSeedScan()
+					if IsCompactStorageOnlyStaleRootError(err) {
+						if !consumeStaleRetry() {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						continue
+					}
+					return stats, err
+				}
+				captured = recoverableRoots.Roots()
+				if len(captured) == 0 {
+					if coldDurableHeld {
+						db.durablePublishMu.Unlock()
+					}
+					db.publishPrepareMu.Unlock()
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					return stats, ErrRecoverableRootSetStale
+				}
+				baseRoot := captured[0]
+				for _, r := range captured[1:] {
+					if r.Visible && (!baseRoot.Visible || r.CommitSeq > baseRoot.CommitSeq) {
+						baseRoot = r
+					}
+				}
+				scannedSeq = baseRoot.CommitSeq
+				if vlogSeedScan != nil && recoverableRoots.idx != nil {
+					vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
+				}
+				var snapErr error
+				if coldDurableHeld {
+					pinnedSnap = recoverableRoots.acquireSnapshotForRootWithDurablePublishLockHeld(baseRoot)
+					db.durablePublishMu.Unlock()
+					if pinnedSnap == nil {
+						snapErr = ErrRecoverableRootSetStale
+					}
+				} else {
+					pinnedSnap, snapErr = recoverableRoots.acquireSnapshotForRootWithPublishPrepareLockHeld(baseRoot)
+				}
+				db.publishPrepareMu.Unlock()
+				if snapErr != nil {
+					releaseSeedScan()
+					recoverableRoots.Release()
+					recoverableRoots = nil
+					if IsCompactStorageOnlyStaleRootError(snapErr) || errors.Is(snapErr, errRecoverableRootSetPublishContended) {
+						if !consumeStaleRetry() {
+							stats.AbortedStaleScan = true
+							return stats, nil
+						}
+						continue
+					}
+					return stats, snapErr
 				}
 			}
 			if opts.DryRun {
-				recoverableRoots, err = db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
-			} else {
-				recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-			}
-			if err != nil {
-				releaseSeedScan()
-				return stats, err
-			}
-			captured := recoverableRoots.Roots()
-			if len(captured) == 0 {
-				releaseSeedScan()
-				recoverableRoots.Release()
-				recoverableRoots = nil
-				return stats, ErrRecoverableRootSetStale
-			}
-			visibleSeq := captured[0].CommitSeq
-			hasVisible := false
-			for _, r := range captured {
-				if r.Visible && (!hasVisible || r.CommitSeq > visibleSeq) {
-					visibleSeq = r.CommitSeq
-					hasVisible = true
+				visibleSeq := captured[0].CommitSeq
+				hasVisible := false
+				for _, r := range captured {
+					if r.Visible && (!hasVisible || r.CommitSeq > visibleSeq) {
+						visibleSeq = r.CommitSeq
+						hasVisible = true
+					}
+				}
+				scannedSeq = visibleSeq
+				if vlogSeedScan != nil && recoverableRoots != nil && recoverableRoots.idx != nil {
+					vlogSeedScan.pinBasis(recoverableRoots.idx.id, scannedSeq)
 				}
 			}
-			scannedSeq = visibleSeq
 			var trackerRevisionBeforeScan uint64
 			if repairTracker {
 				trackerRevisionBeforeScan = db.valueLogRefTracker.revisionSnapshot()
@@ -496,7 +880,11 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			runScanValueLogRefCountsHook()
 			var visibleCounts valueLogRefCounts
 			var scanBasis valueLogRefScanBasis
-			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
+			if pinnedSnap != nil {
+				referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForPinnedSnapshot(ctx, recoverableRoots, pinnedSnap, repairTracker)
+			} else {
+				referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, repairTracker)
+			}
 			if err != nil {
 				releaseSeedScan()
 				visibleCounts.close()
@@ -507,11 +895,10 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
 						return stats, refreshErr
 					}
-					attempt--
 					continue
 				}
 				if !opts.DryRun && IsCompactStorageOnlyStaleRootError(err) {
-					if attempt == maxStaleScanRetries {
+					if !consumeStaleRetry() {
 						stats.AbortedStaleScan = true
 						return stats, nil
 					}
@@ -550,7 +937,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						}
 					}
 				}
-				if db.durablePublishMu.TryLock() {
+				if db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 					seededLedger := false
 					view := db.snapshotViewRO.Load()
 					if view != nil && view.state != nil && view.idx != nil {
@@ -582,34 +969,34 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 						}
 					}
 					db.durablePublishMu.Unlock()
-					if seededLedger && !db.readOnly && !db.publicationPoisoned.Load() {
+					if seededLedger && (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
 						db.persistValueLogSegmentLedger()
 					}
 				}
 				visibleCounts.close()
 			}
 			releaseSeedScan()
+			if err := ctx.Err(); err != nil {
+				recoverableRoots.Release()
+				recoverableRoots = nil
+				return stats, err
+			}
 			runValueLogGCPostScanHook()
 			if opts.DryRun {
 				break
 			}
 
-			db.publishPrepareMu.Lock()
-			if db.currentCommitSeq() == scannedSeq {
-				if revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld(); revalErr == nil {
-					publishPrepareLocked = true
-					break
-				} else if !IsCompactStorageOnlyStaleRootError(revalErr) {
-					db.publishPrepareMu.Unlock()
-					recoverableRoots.Release()
-					recoverableRoots = nil
-					return stats, revalErr
-				}
+			_, _, revalErr := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, false, true, scannedSeq, false, &revalContentionRetries)
+			if revalErr == nil {
+				publishPrepareLocked = true
+				break
 			}
-			db.publishPrepareMu.Unlock()
 			recoverableRoots.Release()
 			recoverableRoots = nil
-			if attempt == maxStaleScanRetries {
+			if !IsCompactStorageOnlyStaleRootError(revalErr) {
+				return stats, revalErr
+			}
+			if revalContentionRetries > recoverableRootSetContentionAttempts || !consumeStaleRetry() {
 				stats.AbortedStaleScan = true
 				return stats, nil
 			}
@@ -637,7 +1024,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		}
 
 		if !opts.DryRun {
-			db.publishPrepareMu.Lock()
+			if lockErr := db.publishPrepareMu.LockContext(ctx); lockErr != nil {
+				return stats, lockErr
+			}
 			publishPrepareLocked = true
 			if !observedOnly && db.currentCommitSeq() != scannedSeq {
 				return stats, ErrRecoverableRootSetStale
@@ -653,67 +1042,10 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 	// subset: externally created unreferenced siblings are precisely what GC is
 	// expected to discover. Observed-source reclamation remains bounded to the
 	// caller's already-registered identities and avoids that scan.
-	var set *valuelog.Set
-	if observedOnly {
-		set = vm.CurrentSetNoRefresh()
-	} else {
-		if err := vm.Refresh(); err != nil {
-			return stats, err
-		}
-		set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
-	}
-	if observedOnly && (set == nil || len(set.Files) == 0) {
-		if set != nil {
-			_ = vm.Release(set)
-		}
-		if err := vm.Refresh(); err != nil {
-			return stats, err
-		}
-		set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
-	}
-	var files map[uint32]*valuelog.File
-	if set != nil {
-		files = db.valueOnlyValueLogFiles(set.Files)
-	}
-	if len(files) == 0 {
-		_ = vm.Release(set)
-		return stats, finishEmptyInventory()
-	}
-	defer func() {
-		if set != nil {
-			_ = vm.Release(set)
-		}
-	}()
-	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
-	if !observedOnly {
-		stats.RemoteImmutableSkippedSegments = remoteSegs
-		stats.RemoteImmutableSkippedBytes = remoteBytes
-		if len(localFiles) == 0 {
-			_ = vm.Release(set)
-			set = nil
-			return stats, finishEmptyInventory()
-		}
-	}
-	valueSet := &valuelog.Set{Files: localFiles}
-	keptIDs := currentValueLogIDs(valueSet)
-	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
-	if len(protectedAll) > 0 {
-		if recent := recentValueLogIDsForProtectedPaths(valueSet, valueLogKeepRecentSegmentsPerLane, protectedAll); len(recent) > 0 {
-			// Protected-path mode should keep a narrow recent window only for the
-			// protected lanes so historical rewrite lanes remain eligible. Keep the
-			// current primary-lane segment as a safety guard for live writes.
-			keptIDs = recent
-			for id := range currentValueLogIDs(valueSet) {
-				lane, _ := valuelog.DecodeFileID(id)
-				if lane == 0 {
-					keptIDs[id] = struct{}{}
-				}
-			}
-		}
-	}
-	pendingAppendIDs := db.pendingValueLogAppendFileIDs()
-	for id := range pendingAppendIDs {
-		keptIDs[id] = struct{}{}
+	type candidate struct {
+		path     string
+		size     int64
+		observed bool
 	}
 	protectedPaths := make(map[string]struct{}, len(opts.ProtectedPaths))
 	for _, path := range opts.ProtectedPaths {
@@ -736,12 +1068,6 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		}
 		protectedRetainedPaths[path] = struct{}{}
 	}
-	type candidate struct {
-		path     string
-		size     int64
-		observed bool
-	}
-	candidates := make(map[uint32]candidate)
 	observedSourceIDs := make(map[uint32]struct{}, len(opts.ObservedSourceFileIDs))
 	for _, id := range opts.ObservedSourceFileIDs {
 		if id == 0 {
@@ -750,253 +1076,386 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		observedSourceIDs[id] = struct{}{}
 	}
 
-	if observedOnly {
-		for id := range observedSourceIDs {
-			if err := ctx.Err(); err != nil {
-				return stats, err
-			}
-			f, ok := files[id]
-			if !ok {
-				if opts.observedSourceMissingIsError {
-					// MarkValueLogZombie historically delegated directly to the
-					// manager, whose missing-ID result is part of the caching backend
-					// contract: callers use ErrFileNotFound to remove an orphaned
-					// retained path that the manager no longer tracks.
-					return stats, fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
-				}
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
-				}
-				continue
-			}
-			if f != nil && f.IsRemote() {
-				stats.RemoteImmutableSkippedSegments++
-				stats.RemoteImmutableSkippedBytes += fileSize(f)
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d remote=1", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-			size := fileSize(f)
-			stats.ObservedSourceSegments++
-			stats.ObservedSourceBytes += size
-			stats.SegmentsTotal++
-			stats.BytesTotal += size
-
-			if _, ok := referenced[id]; ok {
-				stats.SegmentsReferenced++
-				stats.BytesReferenced += size
-				stats.ObservedSourceSegmentsReferenced++
-				stats.ObservedSourceBytesReferenced += size
-				if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
-					*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
-				}
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=1 active=0 protected=0", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-			if opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
-				*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
-			}
-
-			if _, ok := pendingAppendIDs[id]; ok {
-				stats.SegmentsProtected++
-				stats.BytesProtected += size
-				stats.SegmentsProtectedOther++
-				stats.BytesProtectedOther += size
-				stats.ObservedSourceSegmentsProtected++
-				stats.ObservedSourceBytesProtected += size
-				stats.ObservedSourceSegmentsProtectedOther++
-				stats.ObservedSourceBytesProtectedOther += size
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-			if _, ok := keptIDs[id]; ok && !opts.ObservedSourceReclaimActive {
-				stats.SegmentsActive++
-				stats.BytesActive += size
-				stats.ObservedSourceSegmentsActive++
-				stats.ObservedSourceBytesActive += size
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=1 protected=0", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-			_, inUseProtected := protectedInUsePaths[f.Path]
-			_, retainedProtected := protectedRetainedPaths[f.Path]
-			if inUseProtected || retainedProtected {
-				stats.SegmentsProtected++
-				stats.BytesProtected += size
-				stats.ObservedSourceSegmentsProtected++
-				stats.ObservedSourceBytesProtected += size
-				switch {
-				case inUseProtected && retainedProtected:
-					stats.SegmentsProtectedOverlap++
-					stats.BytesProtectedOverlap += size
-					stats.ObservedSourceSegmentsProtectedOverlap++
-					stats.ObservedSourceBytesProtectedOverlap += size
-				case inUseProtected:
-					stats.SegmentsProtectedInUse++
-					stats.BytesProtectedInUse += size
-					stats.ObservedSourceSegmentsProtectedInUse++
-					stats.ObservedSourceBytesProtectedInUse += size
-				default:
-					stats.SegmentsProtectedRetained++
-					stats.BytesProtectedRetained += size
-					stats.ObservedSourceSegmentsProtectedRetained++
-					stats.ObservedSourceBytesProtectedRetained += size
-				}
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-			if _, ok := protectedPaths[f.Path]; ok {
-				stats.SegmentsProtected++
-				stats.BytesProtected += size
-				stats.SegmentsProtectedOther++
-				stats.BytesProtectedOther += size
-				stats.ObservedSourceSegmentsProtected++
-				stats.ObservedSourceBytesProtected += size
-				stats.ObservedSourceSegmentsProtectedOther++
-				stats.ObservedSourceBytesProtectedOther += size
-				if opts.observedSourceOutcomeOut != nil {
-					opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
-				}
-				continue
-			}
-
-			stats.SegmentsEligible++
-			stats.BytesEligible += size
-			stats.ObservedSourceSegmentsEligible++
-			stats.ObservedSourceBytesEligible += size
-
-			if opts.DryRun {
-				stats.SegmentsPending++
-				stats.BytesPending += size
-				stats.ObservedSourceSegmentsPending++
-				stats.ObservedSourceBytesPending += size
-				continue
-			}
-			candidates[id] = candidate{path: f.Path, size: size, observed: true}
+	var set *valuelog.Set
+	defer func() {
+		if set != nil {
+			_ = vm.Release(set)
 		}
-	} else {
-		for id, f := range localFiles {
-			if err := ctx.Err(); err != nil {
+	}()
+	var candidates map[uint32]candidate
+	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
+	lookupFileSize := func(id uint32, f *valuelog.File) int64 {
+		if sz, ok := stagedFileSizes[id]; ok {
+			return sz
+		}
+		if finalDurableHeld {
+			if f == nil {
+				return 0
+			}
+			if f.IsRemote() {
+				return f.RemoteSize()
+			}
+			return f.SizeNoStat()
+		}
+		sz := fileSize(f)
+		if stagedFileSizes == nil {
+			stagedFileSizes = make(map[uint32]int64)
+		}
+		stagedFileSizes[id] = sz
+		return sz
+	}
+
+	// Re-run candidate classification if final durable-root revalidation had to
+	// release and reacquire publishPrepareMu due to durable contention. We keep
+	// the granted FIFO durable turn held across the in-memory reclassification
+	// so MarkZombie only mutates segments classified (including pending-append
+	// and pre-spill file pins) within the same uninterrupted publishPrepareMu
+	// critical section without surrendering the durable turn.
+	for {
+		stats = ValueLogGCStats{}
+		if opts.observedSourceOutcomeOut != nil {
+			clear(opts.observedSourceOutcomeOut)
+		}
+		if set != nil {
+			_ = vm.Release(set)
+			set = nil
+		}
+		if observedOnly || didDirectoryRefresh {
+			set = vm.CurrentSetNoRefresh()
+		} else {
+			if err := vm.Refresh(); err != nil {
 				return stats, err
 			}
-			size := fileSize(f)
-			observed := false
-			if _, ok := observedSourceIDs[id]; ok {
-				observed = true
+			didDirectoryRefresh = true
+			set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
+		}
+		if observedOnly && !didDirectoryRefresh && (set == nil || len(set.Files) == 0) {
+			if set != nil {
+				_ = vm.Release(set)
+				set = nil
+			}
+			if err := vm.Refresh(); err != nil {
+				return stats, err
+			}
+			didDirectoryRefresh = true
+			set = valueLogGCPostRefreshCurrentSetNoRefresh(vm)
+		}
+		var files map[uint32]*valuelog.File
+		if set != nil {
+			files = db.valueOnlyValueLogFiles(set.Files)
+		}
+		if len(files) == 0 {
+			if set != nil {
+				_ = vm.Release(set)
+				set = nil
+			}
+			releaseFinalDurable()
+			return stats, finishEmptyInventory()
+		}
+		localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+		if !observedOnly {
+			stats.RemoteImmutableSkippedSegments = remoteSegs
+			stats.RemoteImmutableSkippedBytes = remoteBytes
+			if len(localFiles) == 0 {
+				_ = vm.Release(set)
+				set = nil
+				releaseFinalDurable()
+				return stats, finishEmptyInventory()
+			}
+		}
+		valueSet := &valuelog.Set{Files: localFiles}
+		keptIDs := currentValueLogIDs(valueSet)
+		if len(protectedAll) > 0 {
+			if recent := recentValueLogIDsForProtectedPaths(valueSet, valueLogKeepRecentSegmentsPerLane, protectedAll); len(recent) > 0 {
+				// Protected-path mode should keep a narrow recent window only for the
+				// protected lanes so historical rewrite lanes remain eligible. Keep the
+				// current primary-lane segment as a safety guard for live writes.
+				keptIDs = recent
+				for id := range currentValueLogIDs(valueSet) {
+					lane, _ := valuelog.DecodeFileID(id)
+					if lane == 0 {
+						keptIDs[id] = struct{}{}
+					}
+				}
+			}
+		}
+		pendingAppendIDs := db.pendingValueLogAppendFileIDs()
+		for id := range pendingAppendIDs {
+			keptIDs[id] = struct{}{}
+		}
+		candidates = make(map[uint32]candidate)
+
+		if observedOnly {
+			for id := range observedSourceIDs {
+				if err := ctx.Err(); err != nil {
+					return stats, err
+				}
+				f, ok := files[id]
+				if !ok {
+					if opts.observedSourceMissingIsError {
+						// MarkValueLogZombie historically delegated directly to the
+						// manager, whose missing-ID result is part of the caching backend
+						// contract: callers use ErrFileNotFound to remove an orphaned
+						// retained path that the manager no longer tracks.
+						return stats, fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
+					}
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
+					}
+					continue
+				}
+				if f != nil && f.IsRemote() {
+					stats.RemoteImmutableSkippedSegments++
+					stats.RemoteImmutableSkippedBytes += lookupFileSize(id, f)
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d remote=1", ErrValueLogZombieDeferred, id)
+					}
+					continue
+				}
+				size := lookupFileSize(id, f)
 				stats.ObservedSourceSegments++
 				stats.ObservedSourceBytes += size
-			}
-			stats.SegmentsTotal++
-			stats.BytesTotal += size
+				stats.SegmentsTotal++
+				stats.BytesTotal += size
 
-			if _, ok := referenced[id]; ok {
-				stats.SegmentsReferenced++
-				stats.BytesReferenced += size
-				if observed {
+				if _, ok := referenced[id]; ok {
+					stats.SegmentsReferenced++
+					stats.BytesReferenced += size
 					stats.ObservedSourceSegmentsReferenced++
 					stats.ObservedSourceBytesReferenced += size
 					if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
 						*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
 					}
-				}
-				continue
-			}
-			if observed && opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
-				*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
-			}
-			if _, ok := keptIDs[id]; ok {
-				stats.SegmentsActive++
-				stats.BytesActive += size
-				if observed {
-					stats.ObservedSourceSegmentsActive++
-					stats.ObservedSourceBytesActive += size
-				}
-				continue
-			}
-			_, inUseProtected := protectedInUsePaths[f.Path]
-			_, retainedProtected := protectedRetainedPaths[f.Path]
-			if inUseProtected || retainedProtected {
-				stats.SegmentsProtected++
-				stats.BytesProtected += size
-				if observed {
-					stats.ObservedSourceSegmentsProtected++
-					stats.ObservedSourceBytesProtected += size
-				}
-				switch {
-				case inUseProtected && retainedProtected:
-					stats.SegmentsProtectedOverlap++
-					stats.BytesProtectedOverlap += size
-					if observed {
-						stats.ObservedSourceSegmentsProtectedOverlap++
-						stats.ObservedSourceBytesProtectedOverlap += size
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=1 active=0 protected=0", ErrValueLogZombieDeferred, id)
 					}
-				case inUseProtected:
-					stats.SegmentsProtectedInUse++
-					stats.BytesProtectedInUse += size
-					if observed {
-						stats.ObservedSourceSegmentsProtectedInUse++
-						stats.ObservedSourceBytesProtectedInUse += size
-					}
-				default:
-					stats.SegmentsProtectedRetained++
-					stats.BytesProtectedRetained += size
-					if observed {
-						stats.ObservedSourceSegmentsProtectedRetained++
-						stats.ObservedSourceBytesProtectedRetained += size
-					}
+					continue
 				}
-				continue
-			}
-			if _, ok := protectedPaths[f.Path]; ok {
-				stats.SegmentsProtected++
-				stats.BytesProtected += size
-				stats.SegmentsProtectedOther++
-				stats.BytesProtectedOther += size
-				if observed {
+				if opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
+					*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
+				}
+
+				if _, ok := pendingAppendIDs[id]; ok {
+					stats.SegmentsProtected++
+					stats.BytesProtected += size
+					stats.SegmentsProtectedOther++
+					stats.BytesProtectedOther += size
 					stats.ObservedSourceSegmentsProtected++
 					stats.ObservedSourceBytesProtected += size
 					stats.ObservedSourceSegmentsProtectedOther++
 					stats.ObservedSourceBytesProtectedOther += size
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+					}
+					continue
 				}
-				continue
-			}
+				if _, ok := keptIDs[id]; ok && !opts.ObservedSourceReclaimActive {
+					stats.SegmentsActive++
+					stats.BytesActive += size
+					stats.ObservedSourceSegmentsActive++
+					stats.ObservedSourceBytesActive += size
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=1 protected=0", ErrValueLogZombieDeferred, id)
+					}
+					continue
+				}
+				_, inUseProtected := protectedInUsePaths[f.Path]
+				_, retainedProtected := protectedRetainedPaths[f.Path]
+				if inUseProtected || retainedProtected {
+					stats.SegmentsProtected++
+					stats.BytesProtected += size
+					stats.ObservedSourceSegmentsProtected++
+					stats.ObservedSourceBytesProtected += size
+					switch {
+					case inUseProtected && retainedProtected:
+						stats.SegmentsProtectedOverlap++
+						stats.BytesProtectedOverlap += size
+						stats.ObservedSourceSegmentsProtectedOverlap++
+						stats.ObservedSourceBytesProtectedOverlap += size
+					case inUseProtected:
+						stats.SegmentsProtectedInUse++
+						stats.BytesProtectedInUse += size
+						stats.ObservedSourceSegmentsProtectedInUse++
+						stats.ObservedSourceBytesProtectedInUse += size
+					default:
+						stats.SegmentsProtectedRetained++
+						stats.BytesProtectedRetained += size
+						stats.ObservedSourceSegmentsProtectedRetained++
+						stats.ObservedSourceBytesProtectedRetained += size
+					}
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+					}
+					continue
+				}
+				if _, ok := protectedPaths[f.Path]; ok {
+					stats.SegmentsProtected++
+					stats.BytesProtected += size
+					stats.SegmentsProtectedOther++
+					stats.BytesProtectedOther += size
+					stats.ObservedSourceSegmentsProtected++
+					stats.ObservedSourceBytesProtected += size
+					stats.ObservedSourceSegmentsProtectedOther++
+					stats.ObservedSourceBytesProtectedOther += size
+					if opts.observedSourceOutcomeOut != nil {
+						opts.observedSourceOutcomeOut[id] = fmt.Errorf("%w: file_id=%d referenced=0 active=0 protected=1", ErrValueLogZombieDeferred, id)
+					}
+					continue
+				}
 
-			stats.SegmentsEligible++
-			stats.BytesEligible += size
-			if observed {
+				stats.SegmentsEligible++
+				stats.BytesEligible += size
 				stats.ObservedSourceSegmentsEligible++
 				stats.ObservedSourceBytesEligible += size
-			}
 
-			if opts.DryRun {
-				stats.SegmentsPending++
-				stats.BytesPending += size
-				if observed {
+				if opts.DryRun {
+					stats.SegmentsPending++
+					stats.BytesPending += size
 					stats.ObservedSourceSegmentsPending++
 					stats.ObservedSourceBytesPending += size
+					continue
 				}
-				continue
+				candidates[id] = candidate{path: f.Path, size: size, observed: true}
 			}
-			candidates[id] = candidate{path: f.Path, size: size, observed: observed}
-		}
-	}
+		} else {
+			for id, f := range localFiles {
+				if err := ctx.Err(); err != nil {
+					return stats, err
+				}
+				size := lookupFileSize(id, f)
+				observed := false
+				if _, ok := observedSourceIDs[id]; ok {
+					observed = true
+					stats.ObservedSourceSegments++
+					stats.ObservedSourceBytes += size
+				}
+				stats.SegmentsTotal++
+				stats.BytesTotal += size
 
-	if opts.DryRun {
-		if set != nil {
-			_ = vm.Release(set)
-			set = nil
+				if _, ok := referenced[id]; ok {
+					stats.SegmentsReferenced++
+					stats.BytesReferenced += size
+					if observed {
+						stats.ObservedSourceSegmentsReferenced++
+						stats.ObservedSourceBytesReferenced += size
+						if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
+							*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
+						}
+					}
+					continue
+				}
+				if observed && opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
+					*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
+				}
+				if _, ok := keptIDs[id]; ok {
+					stats.SegmentsActive++
+					stats.BytesActive += size
+					if observed {
+						stats.ObservedSourceSegmentsActive++
+						stats.ObservedSourceBytesActive += size
+					}
+					continue
+				}
+				_, inUseProtected := protectedInUsePaths[f.Path]
+				_, retainedProtected := protectedRetainedPaths[f.Path]
+				if inUseProtected || retainedProtected {
+					stats.SegmentsProtected++
+					stats.BytesProtected += size
+					if observed {
+						stats.ObservedSourceSegmentsProtected++
+						stats.ObservedSourceBytesProtected += size
+					}
+					switch {
+					case inUseProtected && retainedProtected:
+						stats.SegmentsProtectedOverlap++
+						stats.BytesProtectedOverlap += size
+						if observed {
+							stats.ObservedSourceSegmentsProtectedOverlap++
+							stats.ObservedSourceBytesProtectedOverlap += size
+						}
+					case inUseProtected:
+						stats.SegmentsProtectedInUse++
+						stats.BytesProtectedInUse += size
+						if observed {
+							stats.ObservedSourceSegmentsProtectedInUse++
+							stats.ObservedSourceBytesProtectedInUse += size
+						}
+					default:
+						stats.SegmentsProtectedRetained++
+						stats.BytesProtectedRetained += size
+						if observed {
+							stats.ObservedSourceSegmentsProtectedRetained++
+							stats.ObservedSourceBytesProtectedRetained += size
+						}
+					}
+					continue
+				}
+				if _, ok := protectedPaths[f.Path]; ok {
+					stats.SegmentsProtected++
+					stats.BytesProtected += size
+					stats.SegmentsProtectedOther++
+					stats.BytesProtectedOther += size
+					if observed {
+						stats.ObservedSourceSegmentsProtected++
+						stats.ObservedSourceBytesProtected += size
+						stats.ObservedSourceSegmentsProtectedOther++
+						stats.ObservedSourceBytesProtectedOther += size
+					}
+					continue
+				}
+
+				stats.SegmentsEligible++
+				stats.BytesEligible += size
+				if observed {
+					stats.ObservedSourceSegmentsEligible++
+					stats.ObservedSourceBytesEligible += size
+				}
+
+				if opts.DryRun {
+					stats.SegmentsPending++
+					stats.BytesPending += size
+					if observed {
+						stats.ObservedSourceSegmentsPending++
+						stats.ObservedSourceBytesPending += size
+					}
+					continue
+				}
+				candidates[id] = candidate{path: f.Path, size: size, observed: observed}
+			}
 		}
-		return stats, nil
-	}
-	if len(candidates) > 0 {
+
+		if opts.DryRun {
+			if set != nil {
+				_ = vm.Release(set)
+				set = nil
+			}
+			return stats, nil
+		}
+		if len(candidates) == 0 {
+			releaseFinalDurable()
+			break
+		}
+		if hook := db.testValueLogGCBeforeRevalidateHook; hook != nil {
+			hook()
+		}
+		if finalDurableHeld {
+			// We already hold both publishPrepareMu and our granted FIFO
+			// durablePublishMu turn across classification; validate directly
+			// and release the durable turn before MarkZombie.
+			if !observedOnly && scannedSeq != 0 && db.currentCommitSeq() != scannedSeq {
+				releaseFinalDurable()
+				return stats, errValueLogGCFinalRootDrifted
+			}
+			if err := recoverableRoots.revalidateWithDurablePublishLockHeld(); err != nil {
+				releaseFinalDurable()
+				if IsCompactStorageOnlyStaleRootError(err) {
+					return stats, errValueLogGCFinalRootDrifted
+				}
+				return stats, err
+			}
+			releaseFinalDurable()
+			break
+		}
 		// Consume the exact recovery authority only after classification is
 		// complete. publishPrepareMu remains held, so no new visible root can make
 		// one of these segments reachable between the final validation and zombie
@@ -1004,12 +1463,25 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		// during classification; eligible rewritten sources leave the current
 		// ValueLogSet here, while snapshot/resource pins retain their exact physical
 		// identities until every remaining reader releases them.
-		if hook := db.testValueLogGCBeforeRevalidateHook; hook != nil {
-			hook()
-		}
-		if err := recoverableRoots.revalidateWithPublishPrepareLockHeld(); err != nil {
+		wasPublishPrepareLocked := publishPrepareLocked
+		publishPrepareLocked = false
+		droppedPrepareGate, heldDurable, err := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, wasPublishPrepareLocked, !observedOnly && scannedSeq != 0, scannedSeq, true, &revalContentionRetries)
+		if err != nil {
 			return stats, err
 		}
+		publishPrepareLocked = true
+		finalDurableHeld = heldDurable
+		if droppedPrepareGate {
+			// Re-run candidate classification under the freshly-acquired
+			// publishPrepareMu (keeping the granted FIFO durable turn held) so
+			// any pending-append or pre-spill file pin added while the gate was
+			// released is observed before MarkZombie without surrendering the turn.
+			continue
+		}
+		releaseFinalDurable()
+		break
+	}
+	if len(candidates) > 0 {
 		zombieFileIDs := make(map[uint32]struct{}, len(candidates))
 		for id := range candidates {
 			var retireErr error

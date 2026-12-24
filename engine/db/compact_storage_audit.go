@@ -719,16 +719,16 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		allowDriftedFallback := allowStale && attempt+1 == maxAttempts
-		var finishVlogSeedScan func()
+		var vlogSeedScan *valueLogSeedScanHandle
 		if db.indexOuterLeavesInValueLog {
 			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
-				finishVlogSeedScan = vlogLedger.beginSeedScan()
+				vlogSeedScan = vlogLedger.beginSeedScanTracker()
 			}
 		}
 		releaseSeedScan := func() {
-			if finishVlogSeedScan != nil {
-				finishVlogSeedScan()
-				finishVlogSeedScan = nil
+			if vlogSeedScan != nil {
+				vlogSeedScan.release()
+				vlogSeedScan = nil
 			}
 		}
 		in, err := db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, allowDriftedFallback)
@@ -742,6 +742,9 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				return nil, compactStorageAuditRaw{}, aggregate, false, ErrCompactStorageAuditStale
 			}
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
+		}
+		if vlogSeedScan != nil && in.snap != nil && in.snap.state != nil && in.snap.idx != nil {
+			vlogSeedScan.pinBasis(in.snap.idx.id, in.snap.state.CommitSeq)
 		}
 		var (
 			raw       compactStorageAuditRaw
@@ -787,7 +790,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			if vlogLedger == nil {
 				return
 			}
-			if db.durablePublishMu.TryLock() {
+			if db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
 				seeded := false
 				view := db.snapshotViewRO.Load()
 				if view != nil && view.state != nil && view.idx != nil {
@@ -807,14 +810,27 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					)
 				}
 				db.durablePublishMu.Unlock()
-				if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
+				if seeded && (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
 					db.persistValueLogSegmentLedger()
 				}
 			}
 		}
+		// Seed the value-log segment ledger from the exact snapshot scan +
+		// recorded commit deltas BEFORE revalidating the audit basis so any
+		// ordinary publication that lands while waiting for the FIFO durable
+		// gate is observed by compactStorageAuditRevalidate (preventing a
+		// superseded scan from being reported or cached as revalidated).
+		seedValueLogLedger()
+		releaseSeedScan()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				raw.countRecords.close()
+				in.close()
+				return nil, compactStorageAuditRaw{}, aggregate, false, err
+			}
+		}
 		valid, err := db.compactStorageAuditRevalidate(in, opts, &raw, attempt)
 		if err != nil {
-			releaseSeedScan()
 			raw.countRecords.close()
 			in.close()
 			return nil, compactStorageAuditRaw{}, aggregate, false, err
@@ -846,16 +862,8 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					}
 				}
 			}
-			seedValueLogLedger()
-			releaseSeedScan()
 			return in, raw, aggregate, true, nil
 		}
-		// Even when concurrent writes advanced CommitSeq during a long cold
-		// scan, catch-up-seed the value-log segment ledger from the exact
-		// snapshot scan + recorded commit deltas so subsequent maintenance
-		// passes hit the ledger in O(segments).
-		seedValueLogLedger()
-		releaseSeedScan()
 		if allowStale {
 			// The scan already completed against a pinned MVCC snapshot (and did
 			// not publish to valueLogRefTracker because valid is false). For

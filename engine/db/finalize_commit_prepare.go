@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -102,6 +103,62 @@ func (g *publishPrepareGate) Lock() {
 	g.mu.Unlock()
 }
 
+// LockContext acquires exclusive gate ownership while preserving writer
+// preference, removing the queued writer and returning ctx.Err() if ctx is
+// cancelled before active readers drain.
+func (g *publishPrepareGate) LockContext(ctx context.Context) error {
+	if ctx == nil || ctx.Done() == nil {
+		g.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	if !g.writerActive && g.readers == 0 {
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		g.writerActive = true
+		g.mu.Unlock()
+		return nil
+	}
+	g.writerWaiting++
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stopCancel()
+	for g.writerActive || g.readers > 0 {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+		g.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		g.writerWaiting--
+		if g.writerWaiting == 0 && !g.writerActive {
+			g.cond.Broadcast()
+		}
+		g.mu.Unlock()
+		return err
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return nil
+}
+
 func (g *publishPrepareGate) TryLock() bool {
 	g.mu.Lock()
 	if g.writerActive || g.readers > 0 {
@@ -124,6 +181,298 @@ func (g *publishPrepareGate) Unlock() {
 		g.cond.Broadcast()
 	}
 	g.mu.Unlock()
+}
+
+// UnlockToWriterReservation atomically releases exclusive ownership while
+// keeping a pending writerWaiting claim so fresh top-level RLock callers cannot
+// barge in while GC waits for durablePublishMu, whereas existing publishers
+// calling RLockNested continue to drain freely without deadlock.
+func (g *publishPrepareGate) UnlockToWriterReservation() {
+	g.mu.Lock()
+	if !g.writerActive {
+		g.mu.Unlock()
+		panic("treedb: UnlockToWriterReservation of unlocked publishPrepareGate")
+	}
+	g.writerActive = false
+	g.writerWaiting++
+	if g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+// TryLockFromWriterReservation upgrades a held writerWaiting reservation into
+// exclusive ownership without blocking if no readers or writers are active.
+// On false, the reservation remains held.
+func (g *publishPrepareGate) TryLockFromWriterReservation() bool {
+	g.mu.Lock()
+	if g.writerActive || g.readers > 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return true
+}
+
+// LockContextFromWriterReservation upgrades a held writerWaiting reservation
+// into exclusive ownership, releasing the reservation on cancellation.
+func (g *publishPrepareGate) LockContextFromWriterReservation(ctx context.Context) error {
+	g.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive && g.cond != nil {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+	}
+	if !g.writerActive && g.readers == 0 {
+		g.writerWaiting--
+		g.writerActive = true
+		g.mu.Unlock()
+		return nil
+	}
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	var stopCancel func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			g.mu.Lock()
+			g.cond.Broadcast()
+			g.mu.Unlock()
+		})
+	}
+	if stopCancel != nil {
+		defer stopCancel()
+	}
+	for g.writerActive || g.readers > 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				g.writerWaiting--
+				if g.writerWaiting == 0 && !g.writerActive {
+					g.cond.Broadcast()
+				}
+				g.mu.Unlock()
+				return err
+			}
+		}
+		g.cond.Wait()
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return nil
+}
+
+// EndWriterReservation releases a pending writerWaiting reservation acquired
+// via UnlockToWriterReservation without acquiring exclusive ownership.
+func (g *publishPrepareGate) EndWriterReservation() {
+	g.mu.Lock()
+	g.writerWaiting--
+	if g.writerWaiting == 0 && !g.writerActive && g.cond != nil {
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+type durablePublishWaiter struct {
+	ready               chan struct{}
+	done                bool
+	granted             bool
+	privateBuild        bool
+	deferOnPrivateBuild bool
+}
+
+// durablePublishGate serializes durable root publication with strict FIFO
+// waiter handoff so queued waiters cannot be starved by continuous publishers,
+// while supporting context-cancellable acquisition (LockContext) and
+// private-build-deferring acquisition (LockContextDeferOnPrivateBuild) that
+// removes cancelled or deferred waiters directly from the queue without leaving
+// background goroutines behind.
+type durablePublishGate struct {
+	mu               sync.Mutex
+	locked           bool
+	privateBuildHeld bool
+	waiters          []*durablePublishWaiter
+}
+
+func (g *durablePublishGate) abortDeferredWaitersLocked() {
+	dst := g.waiters[:0]
+	for _, w := range g.waiters {
+		if w.deferOnPrivateBuild {
+			w.done = true
+			w.granted = false
+			close(w.ready)
+			continue
+		}
+		dst = append(dst, w)
+	}
+	for i := len(dst); i < len(g.waiters); i++ {
+		g.waiters[i] = nil
+	}
+	g.waiters = dst
+}
+
+func (g *durablePublishGate) Lock() {
+	g.mu.Lock()
+	if !g.locked && len(g.waiters) == 0 {
+		g.locked = true
+		g.mu.Unlock()
+		return
+	}
+	w := &durablePublishWaiter{ready: make(chan struct{})}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+	<-w.ready
+}
+
+// LockForPrivateBuild acquires the durable publish gate on behalf of a
+// long-lived private publication build group, immediately waking and deferring
+// any queued LockContextDeferOnPrivateBuild waiters as soon as ownership
+// transfers to this group.
+func (g *durablePublishGate) LockForPrivateBuild() {
+	g.mu.Lock()
+	if !g.locked && len(g.waiters) == 0 {
+		g.locked = true
+		g.privateBuildHeld = true
+		g.mu.Unlock()
+		return
+	}
+	w := &durablePublishWaiter{
+		ready:        make(chan struct{}),
+		privateBuild: true,
+	}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+	<-w.ready
+}
+
+func (g *durablePublishGate) TryLock() bool {
+	g.mu.Lock()
+	if g.locked || len(g.waiters) > 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.locked = true
+	g.mu.Unlock()
+	return true
+}
+
+func (g *durablePublishGate) Unlock() {
+	g.mu.Lock()
+	if !g.locked {
+		g.mu.Unlock()
+		panic("treedb: Unlock of unlocked durablePublishGate")
+	}
+	g.privateBuildHeld = false
+	if len(g.waiters) > 0 {
+		w := g.waiters[0]
+		copy(g.waiters, g.waiters[1:])
+		g.waiters[len(g.waiters)-1] = nil
+		g.waiters = g.waiters[:len(g.waiters)-1]
+		w.done = true
+		w.granted = true
+		if w.privateBuild {
+			g.privateBuildHeld = true
+			g.abortDeferredWaitersLocked()
+		}
+		close(w.ready)
+		g.mu.Unlock()
+		return
+	}
+	g.locked = false
+	g.mu.Unlock()
+}
+
+func (g *durablePublishGate) LockContext(ctx context.Context) bool {
+	return g.lockContext(ctx, false)
+}
+
+// LockContextDeferOnPrivateBuild acquires the durable publish gate in strict
+// FIFO order behind ordinary publishers, but returns false immediately if a
+// private build group currently owns the gate or takes ownership ahead of this
+// waiter.
+func (g *durablePublishGate) LockContextDeferOnPrivateBuild(ctx context.Context) bool {
+	return g.lockContext(ctx, true)
+}
+
+func (g *durablePublishGate) lockContext(ctx context.Context, deferOnPrivateBuild bool) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	g.mu.Lock()
+	if deferOnPrivateBuild && g.privateBuildHeld {
+		g.mu.Unlock()
+		return false
+	}
+	if !g.locked && len(g.waiters) == 0 {
+		if ctx != nil && ctx.Err() != nil {
+			g.mu.Unlock()
+			return false
+		}
+		g.locked = true
+		g.mu.Unlock()
+		return true
+	}
+	w := &durablePublishWaiter{
+		ready:               make(chan struct{}),
+		deferOnPrivateBuild: deferOnPrivateBuild,
+	}
+	g.waiters = append(g.waiters, w)
+	g.mu.Unlock()
+
+	if ctx == nil || ctx.Done() == nil {
+		<-w.ready
+		return w.granted
+	}
+	select {
+	case <-w.ready:
+		if !w.granted {
+			return false
+		}
+		if ctx.Err() != nil {
+			g.Unlock()
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		g.mu.Lock()
+		if !w.done {
+			for i, cand := range g.waiters {
+				if cand == w {
+					copy(g.waiters[i:], g.waiters[i+1:])
+					g.waiters[len(g.waiters)-1] = nil
+					g.waiters = g.waiters[:len(g.waiters)-1]
+					break
+				}
+			}
+			w.done = true
+			g.mu.Unlock()
+			return false
+		}
+		granted := w.granted
+		g.mu.Unlock()
+		if granted {
+			// Unlock already handed ownership to w before cancellation locked g.mu.
+			g.Unlock()
+		}
+		return false
+	}
 }
 
 // finalizeCommitPrepareGuard keeps value-log GC from scanning reachability and

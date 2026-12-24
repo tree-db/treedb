@@ -315,7 +315,7 @@ type DB struct {
 	writeMu                   sync.RWMutex
 	teardownMu                sync.RWMutex // Pins Close-sensitive resources outside writeMu.
 	commitMu                  sync.Mutex
-	durablePublishMu          sync.Mutex
+	durablePublishMu          durablePublishGate
 	rootPublication           *rootPublicationRuntimeV1
 	rootPublicationFixedDelay time.Duration
 	rootPublicationClock      rootpublication.Clock

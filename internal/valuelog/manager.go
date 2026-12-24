@@ -4619,6 +4619,12 @@ func (f *File) SizeBestEffort() int64 {
 	return int64(valueLogFileSizeBestEffort(f))
 }
 
+// SizeNoStat returns the cached or mapped segment size without issuing any
+// filesystem stat syscall.
+func (f *File) SizeNoStat() int64 {
+	return int64(valueLogFileSizeNoStat(f))
+}
+
 // ZombieStats reports tracked zombie segments and their approximate byte totals.
 // A zombie remains on disk until all snapshots release it (RefCount reaches 0).
 func (m *Manager) ZombieStats() (segments uint64, bytes uint64, pinnedSegments uint64, pinnedBytes uint64, unpinnedSegments uint64, unpinnedBytes uint64) {

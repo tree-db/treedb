@@ -6558,8 +6558,8 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 				hasActivePhysicalParts = true
 			}
 		}
-		if hasActivePhysicalParts && !columnStoreHasTypedColumnPartOwners(*baseCfg) && columnStoreHasTypedColumnPartOwners(*newCfg) {
-			return 0, fmt.Errorf("%w: cannot add first typed_column_part column to populated row-only collection (existing generations have no typed_column_part sidecars)", ErrColumnSidecarSchemaConflict)
+		if hasActivePhysicalParts && !columnStoreHasTypedColumnPartOwners(*baseCfg) {
+			return 0, fmt.Errorf("%w: online ReconcileColumnSidecars on populated collections requires existing typed_column_part sidecars", ErrColumnSidecarSchemaConflict)
 		}
 		if hasActiveTypedParts {
 			newCfg.SchemaEvolved = true

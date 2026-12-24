@@ -1934,8 +1934,18 @@ func TestReconcileColumnSidecars_RejectPopulatedRowOnlyToTypedTransition(t *test
 	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
 		t.Fatalf("ReconcileColumnSidecars(populated row-only -> typed) err=%v, want ErrColumnSidecarSchemaConflict", err)
 	}
+	// Adding another row-asset-owned column to a populated row-only collection must also be rejected
+	// (so forced compaction cannot fail against pre-evolution row-only parts).
+	if _, err := popCol.ReconcileColumnSidecars([]ColumnStoreColumn{
+		{Name: "op_name", Path: "op_name", ValueType: ColumnStoreValueString, Nullable: true, Owner: TypedStorageOwnerRowAsset},
+	}); !errors.Is(err, ErrColumnSidecarSchemaConflict) {
+		t.Fatalf("ReconcileColumnSidecars(populated row-only -> row-only) err=%v, want ErrColumnSidecarSchemaConflict", err)
+	}
 	if got := popCol.StorageLayoutSummary().ColumnCount; got != 1 {
 		t.Fatalf("rejected transition mutated ColumnCount=%d want 1", got)
+	}
+	if _, err := popCol.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{Force: true}); err != nil {
+		t.Fatalf("ColumnStoreCompact after rejected row-only evolution: %v", err)
 	}
 
 	// 2. Empty row-only collection permits adding first typed_column_part column.
@@ -2173,5 +2183,125 @@ func TestReconcileColumnSidecars_CompactionHeaderScanOverhead(t *testing.T) {
 	}
 	if got := columnStoreCompactionPreEvolHeaderScanCount.Load(); got != 0 {
 		t.Fatalf("post-converged compaction performed %d pre-evolution header scans, want 0", got)
+	}
+}
+
+func TestReconcileColumnSidecars_ReadAtPreFilterDoesNotCorruptPayload(t *testing.T) {
+	dir := t.TempDir()
+	d := evolveSidecarOpenDB(t, dir)
+	t.Cleanup(func() { _ = d.Close() })
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "spans_readat_prefilter",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: evolveSidecarBaseColumns(),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spans_readat_prefilter")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Write a pre-evolution part with varied string & numeric values across 32 rows.
+	const n = 32
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("ra-%03d", i))
+		docs[i] = evolveSidecarMarshalDoc(t, DocumentFormatJSON, evolveSidecarDocSpec{
+			rowID:      int64(i),
+			tenantID:   fmt.Sprintf("tenant_%02d", i%5),
+			kind:       fmt.Sprintf("kind_%02d", i%3),
+			timeUS:     int64(10_000 + i*7),
+			opName:     fmt.Sprintf("op_%02d", i%4),
+			hasOpName:  true,
+			costSource: "api",
+			hasCostSrc: true,
+		})
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if added, err := col.ReconcileColumnSidecars(evolveSidecarAddedColumns()); err != nil || added != len(evolveSidecarAddedColumns()) {
+		t.Fatalf("ReconcileColumnSidecars = (%d, %v)", added, err)
+	}
+
+	// Force non-mmap ReadAt-backed reads (Windows / remote asset path) while
+	// PreFilter materializes the evolved op_name column BEFORE remaining payload
+	// columns (tenant_id, kind, time_us) and their dictionaries are decoded from
+	// parsed.image.
+	columnProjectedScanForceReadAtFallback.Store(true)
+	t.Cleanup(func() { columnProjectedScanForceReadAtFallback.Store(false) })
+
+	type gotRow struct {
+		tenant string
+		kind   string
+		timeUS int64
+		opName string
+	}
+	got := make(map[int64]gotRow, n)
+	st, err := col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"row_id", "tenant_id", "kind", "time_us", "op_name"},
+		ColumnarBatchScanOptions{
+			Workers:          1,
+			ReadIntegrity:    ColumnAssetReadIntegrityVerify,
+			PreFilterColumns: []string{"op_name"},
+			PreFilter: func(_ int, batch *ProjectedColumnBatch, _ []bool) (bool, error) {
+				if batch.Rows != n {
+					return false, fmt.Errorf("prefilter rows=%d want %d", batch.Rows, n)
+				}
+				return true, nil
+			},
+		},
+		func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				rid := batch.Columns[0].Int64s[r]
+				tenant, okT, _ := evolveSidecarDecodeStringCell(&batch.Columns[1], r)
+				kind, okK, _ := evolveSidecarDecodeStringCell(&batch.Columns[2], r)
+				op, okO, _ := evolveSidecarDecodeStringCell(&batch.Columns[4], r)
+				if !okT || !okK || !okO {
+					return fmt.Errorf("row %d missing decoded string (okT=%v okK=%v okO=%v)", rid, okT, okK, okO)
+				}
+				got[rid] = gotRow{
+					tenant: tenant,
+					kind:   kind,
+					timeUS: batch.Columns[3].Int64s[r],
+					opName: op,
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(ReadAt PreFilter): %v", err)
+	}
+	if st.DocFallbackParts != 1 {
+		t.Fatalf("DocFallbackParts=%d want 1", st.DocFallbackParts)
+	}
+	if len(got) != n {
+		t.Fatalf("got %d rows want %d", len(got), n)
+	}
+	for i := 0; i < n; i++ {
+		want := gotRow{
+			tenant: fmt.Sprintf("tenant_%02d", i%5),
+			kind:   fmt.Sprintf("kind_%02d", i%3),
+			timeUS: int64(10_000 + i*7),
+			opName: fmt.Sprintf("op_%02d", i%4),
+		}
+		if got[int64(i)] != want {
+			t.Fatalf("row %d corrupted under ReadAt PreFilter: got=%+v want=%+v", i, got[int64(i)], want)
+		}
 	}
 }

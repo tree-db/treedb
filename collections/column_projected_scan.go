@@ -1132,6 +1132,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			return nil, err
 		}
 		rc.returnViews = true
+		if columnProjectedScanForceReadAtFallback.Load() {
+			rc.forceReadAtFallback = true
+		}
 		scanCap := len(resolvedNames)
 		if hasAnyPreFilter {
 			scanCap = len(payloadNames)
@@ -3763,6 +3766,11 @@ func populateAndOrderProjectedPartTasksByZone(
 	return nil
 }
 
+// columnProjectedScanForceReadAtFallback forces ScanProjectedColumnsParallel
+// workers onto the non-mmap ReadAt-backed path (used by tests to verify
+// buffer-isolation invariants matching Windows/remote asset readers).
+var columnProjectedScanForceReadAtFallback atomic.Bool
+
 func projectedPartHasMissingColumns(part *typedColumnAdapterPart, names []string, skipCols []bool) bool {
 	if part == nil || part.Part == nil {
 		return false
@@ -3899,11 +3907,18 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 				}
 			}
 		}
-		physRaw, err := ws.rc.read(task.physical.Ref, ws.physScratch)
+		physRC, err := newColumnPhysicalAssetReadCacheForView(view, ws.rc.readIntegrity)
 		if err != nil {
+			return 0, fmt.Errorf("collections: columnar scan pre-evolution physical cache generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
+		}
+		physRC.returnViews = ws.rc.returnViews
+		physRC.forceReadAtFallback = ws.rc.forceReadAtFallback
+		physRC.operationLocal = ws.rc.operationLocal
+		physRaw, err := physRC.read(task.physical.Ref, nil)
+		if err != nil {
+			_ = physRC.close()
 			return 0, fmt.Errorf("collections: columnar scan pre-evolution physical read generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
 		}
-		ws.physScratch = physRaw
 		if cap(ws.docIDs) < rowCount {
 			ws.docIDs = make([][]byte, rowCount)
 		} else {
@@ -3940,6 +3955,7 @@ func (c *Collection) materializeMissingProjectedColumnsForPart(
 			}
 			return nil
 		})
+		_ = physRC.close()
 		if err != nil {
 			return 0, fmt.Errorf("collections: columnar scan pre-evolution doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err)
 		}

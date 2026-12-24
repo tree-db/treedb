@@ -1,0 +1,1220 @@
+package collections
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"testing"
+
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/txnhistory"
+)
+
+func w6c3MakeOrderedHexIDs(n int) [][]byte {
+	ids := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("%016x", uint64(i)+1))
+	}
+	return ids
+}
+
+func w6c3DrainCOWBudget(t testing.TB, mgr *CollectionManager, budget *memtable.COWBudget) {
+	t.Helper()
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
+	if probe, err := budget.AcquireExternal(budget.Limits().MaxInFlightBytes); err == nil {
+		probe.Close()
+		t.Fatalf("expected MaxInFlightBytes probe to fail with ErrCOWCapacity")
+	}
+}
+
+func w6c3RemainingHeadroom(budget *memtable.COWBudget) uint64 {
+	st := budget.Stats()
+	lim := budget.Limits()
+	rem := lim.MaxInFlightBytes - st.ReservedBytes
+	if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+		rem = r
+	}
+	if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+		if r := lim.MaxRetiredBytes - used; r < rem {
+			rem = r
+		}
+	} else {
+		rem = 0
+	}
+	return rem
+}
+
+func TestW6C3_TrackPointDependenciesBatchChunkedSlabsAndCOWCapacity(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "dep_chunk")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	for _, batchN := range []int{1024, 4096} {
+		ids := w6c3MakeOrderedHexIDs(batchN)
+		orig := make([][]byte, batchN)
+		for i := range ids {
+			orig[i] = bytes.Clone(ids[i])
+		}
+
+		// Warm pooled txn once so pooledDeps is populated.
+		txWarm, err := mgr.nativeJSON.beginPooled("dep_chunk")
+		if err != nil {
+			t.Fatalf("beginPooled warmup(%d): %v", batchN, err)
+		}
+		nsWarm := txWarm.bindings[0].namespace()
+		if _, err := txWarm.trackPointDependenciesBatch(nsWarm, txnhistory.PointEffect, ids); err != nil {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup trackPointDependenciesBatch(%d): %v", batchN, err)
+		}
+		if err := txWarm.releasePooled(); err != nil {
+			t.Fatalf("releasePooled warmup(%d): %v", batchN, err)
+		}
+
+		// Verify chunked dep-key slab drastically drops allocs compared to per-key bytes.Clone.
+		ownedDst := make([][]byte, batchN)
+		allocs := testing.AllocsPerRun(5, func() {
+			tx, err := mgr.nativeJSON.beginPooled("dep_chunk")
+			if err != nil {
+				t.Fatalf("beginPooled(%d): %v", batchN, err)
+			}
+			ns := tx.bindings[0].namespace()
+			if err := tx.trackPointDependenciesBatchInto(ns, txnhistory.PointEffect, batchN, func(i int) []byte { return ids[i] }, ownedDst); err != nil {
+				_ = tx.releasePooled()
+				t.Fatalf("trackPointDependenciesBatchInto(%d): %v", batchN, err)
+			}
+			if err := tx.releasePooled(); err != nil {
+				t.Fatalf("releasePooled(%d): %v", batchN, err)
+			}
+		})
+		// Without chunked slabs, 1024/4096 16-byte keys trigger ~1008/4080 bytes.Clone allocs!
+		if allocs > 60 {
+			t.Fatalf("batchN=%d trackPointDependenciesBatchInto allocs=%.1f, want <= 60 (chunked slabs)", batchN, allocs)
+		}
+
+		// Verify isolation from caller slice mutation.
+		txIso, err := mgr.nativeJSON.beginPooled("dep_chunk")
+		if err != nil {
+			t.Fatalf("beginPooled iso(%d): %v", batchN, err)
+		}
+		ns := txIso.bindings[0].namespace()
+		mutIDs := make([][]byte, batchN)
+		for i := range ids {
+			mutIDs[i] = bytes.Clone(ids[i])
+		}
+		if err := txIso.trackPointDependenciesBatchInto(ns, txnhistory.PointEffect, batchN, func(i int) []byte { return mutIDs[i] }, ownedDst); err != nil {
+			_ = txIso.releasePooled()
+			t.Fatalf("iso trackPointDependenciesBatchInto(%d): %v", batchN, err)
+		}
+		for i := range mutIDs {
+			mutIDs[i][0] ^= 0xff
+		}
+		for i := 0; i < batchN; i++ {
+			if !bytes.Equal(ownedDst[i], orig[i]) {
+				_ = txIso.releasePooled()
+				t.Fatalf("batchN=%d ownedDst[%d]=%q want %q", batchN, i, ownedDst[i], orig[i])
+			}
+			depKey := txIso.dependencies[1+i].Key
+			if !bytes.Equal(depKey, orig[i]) {
+				_ = txIso.releasePooled()
+				t.Fatalf("batchN=%d dep[%d]=%q want %q", batchN, i, depKey, orig[i])
+			}
+		}
+		if err := txIso.releasePooled(); err != nil {
+			t.Fatalf("releasePooled iso(%d): %v", batchN, err)
+		}
+	}
+
+	// Verify strict COW capacity boundary: even with warm pooledDeps, ErrCOWCapacity
+	// must refuse without mutating tx state or leaking receipts, AND tight headroom
+	// matching strict zero-waste chunk charge succeeds via fallback.
+	ids1024 := w6c3MakeOrderedHexIDs(1024)
+	w6c3DrainCOWBudget(t, mgr, budget)
+	beforeStats := budget.Stats()
+
+	txCap, err := mgr.nativeJSON.beginPooled("dep_chunk")
+	if err != nil {
+		t.Fatalf("beginPooled cap: %v", err)
+	}
+	ns := txCap.bindings[0].namespace()
+	depsBefore := len(txCap.dependencies)
+	chargeBefore := txCap.charge
+	inlineBefore := txCap.inlinePrefetchIDsUsed
+
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txCap.releasePooled()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	// Leave strictly less headroom than the required backing + key charge.
+	if err := blocker.Resize(w6c3RemainingHeadroom(budget) - 256); err != nil {
+		blocker.Close()
+		_ = txCap.releasePooled()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	ownedDst := make([][]byte, len(ids1024))
+	err = txCap.trackPointDependenciesBatchInto(ns, txnhistory.PointEffect, len(ids1024), func(i int) []byte { return ids1024[i] }, ownedDst)
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		blocker.Close()
+		_ = txCap.releasePooled()
+		t.Fatalf("expected ErrCOWCapacity under exhausted budget, got %v", err)
+	}
+	if len(txCap.dependencies) != depsBefore || txCap.charge != chargeBefore || txCap.inlinePrefetchIDsUsed != inlineBefore {
+		blocker.Close()
+		_ = txCap.releasePooled()
+		t.Fatalf("state mutated on ErrCOWCapacity: deps=%d->%d charge=%d->%d inline=%d->%d",
+			depsBefore, len(txCap.dependencies), chargeBefore, txCap.charge, inlineBefore, txCap.inlinePrefetchIDsUsed)
+	}
+	blocker.Close()
+
+	// Now leave exact headroom for strict zero-waste chunked spill (sepCharge) +
+	// dependency backing (strictly below fullSlabCharge = 32768!), verifying
+	// fallback succeeds under tight COW budget.
+	depSize := uint64(len(txCap.dependencies)+len(ids1024)) * uint64(reflect.TypeOf(txnhistory.Dependency{}).Size())
+	depBacking := memtable.COWAllocationCharge(depSize)
+	strictKeyCharge := uint64(1024-16) * 16 // 256 B inline + 1008*16 B strict 512 B chunks
+	exactStrictNeed := depBacking + strictKeyCharge
+	fullSlabNeed := depBacking + memtable.COWAllocationCharge(1024*16)
+	if exactStrictNeed >= fullSlabNeed {
+		_ = txCap.releasePooled()
+		t.Fatalf("expected strict need (%d) < full slab need (%d)", exactStrictNeed, fullSlabNeed)
+	}
+	tightBlocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txCap.releasePooled()
+		t.Fatalf("AcquireExternal tight: %v", err)
+	}
+	if err := tightBlocker.Resize(w6c3RemainingHeadroom(budget) - (exactStrictNeed + 64)); err != nil {
+		tightBlocker.Close()
+		_ = txCap.releasePooled()
+		t.Fatalf("tightBlocker.Resize: %v", err)
+	}
+	err = txCap.trackPointDependenciesBatchInto(ns, txnhistory.PointEffect, len(ids1024), func(i int) []byte { return ids1024[i] }, ownedDst)
+	tightBlocker.Close()
+	if err != nil {
+		_ = txCap.releasePooled()
+		t.Fatalf("strict chunked fallback failed under tight COW budget (need=%d): %v", exactStrictNeed, err)
+	}
+	if gotDelta := txCap.charge - chargeBefore; gotDelta > exactStrictNeed {
+		_ = txCap.releasePooled()
+		t.Fatalf("tight COW charge=%d > strict need=%d", gotDelta, exactStrictNeed)
+	}
+	if err := txCap.releasePooled(); err != nil {
+		t.Fatalf("releasePooled cap: %v", err)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+	afterStats := budget.Stats()
+	if afterStats.ReservedBytes != beforeStats.ReservedBytes || afterStats.ExternalLeases != beforeStats.ExternalLeases {
+		t.Fatalf("COW budget leak: before=%+v after=%+v", beforeStats, afterStats)
+	}
+}
+
+func TestW6C3_MultiCollectionPooledBatchMutationsAndEffectsIsolation(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "accounts")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "transfers",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(transfers): %v", err)
+	}
+
+	const batchN = 128 // > old 64 cap
+	for round := 0; round < 3; round++ {
+		accIDs := make([][]byte, batchN)
+		accDocs := make([][]byte, batchN)
+		xfIDs := make([][]byte, batchN)
+		xfDocs := make([][]byte, batchN)
+		for i := 0; i < batchN; i++ {
+			accIDs[i] = []byte(fmt.Sprintf("acc-%02d-%04d", round, i))
+			accDocs[i] = []byte(fmt.Sprintf(`{"kind":"acc","r":%d,"i":%d}`, round, i))
+			xfIDs[i] = []byte(fmt.Sprintf("xf-%02d-%04d", round, i))
+			xfDocs[i] = []byte(fmt.Sprintf(`{"kind":"xf","r":%d,"i":%d}`, round, i))
+		}
+
+		tx, err := mgr.nativeJSON.beginPooled("accounts", "transfers")
+		if err != nil {
+			t.Fatalf("round %d beginPooled: %v", round, err)
+		}
+		if err := tx.InsertBatchInto("accounts", accIDs, accDocs); err != nil {
+			_ = tx.releasePooled()
+			t.Fatalf("round %d InsertBatchInto(accounts): %v", round, err)
+		}
+		if err := tx.InsertBatchInto("transfers", xfIDs, xfDocs); err != nil {
+			_ = tx.releasePooled()
+			t.Fatalf("round %d InsertBatchInto(transfers): %v", round, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = tx.releasePooled()
+			t.Fatalf("round %d Commit: %v", round, err)
+		}
+		if err := tx.releasePooled(); err != nil {
+			t.Fatalf("round %d releasePooled: %v", round, err)
+		}
+	}
+
+	// Verify both collections have all committed documents intact (no cross-collection aliasing).
+	accCol, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("OpenCollection(accounts): %v", err)
+	}
+	xfCol, err := mgr.OpenCollection("transfers")
+	if err != nil {
+		t.Fatalf("OpenCollection(transfers): %v", err)
+	}
+	for round := 0; round < 3; round++ {
+		for _, idx := range []int{0, 63, 64, batchN - 1} {
+			accGot, err := accCol.Get([]byte(fmt.Sprintf("acc-%02d-%04d", round, idx)))
+			accWant := fmt.Sprintf(`{"kind":"acc","r":%d,"i":%d}`, round, idx)
+			if err != nil || string(accGot) != accWant {
+				t.Fatalf("accounts[%d,%d] = (%q, %v), want %q", round, idx, accGot, err, accWant)
+			}
+			xfGot, err := xfCol.Get([]byte(fmt.Sprintf("xf-%02d-%04d", round, idx)))
+			xfWant := fmt.Sprintf(`{"kind":"xf","r":%d,"i":%d}`, round, idx)
+			if err != nil || string(xfGot) != xfWant {
+				t.Fatalf("transfers[%d,%d] = (%q, %v), want %q", round, idx, xfGot, err, xfWant)
+			}
+		}
+	}
+
+	// Verify oversized allocations (> nativeJSONTxnBatchPoolMaxCap) are dropped on releasePooled.
+	txBig, err := mgr.nativeJSON.beginPooled("accounts")
+	if err != nil {
+		t.Fatalf("beginPooled big: %v", err)
+	}
+	bigMuts := txBig.allocBatchMutations(nativeJSONTxnBatchPoolMaxCap + 1)
+	if len(bigMuts) != nativeJSONTxnBatchPoolMaxCap+1 {
+		_ = txBig.releasePooled()
+		t.Fatalf("bigMuts len=%d", len(bigMuts))
+	}
+	if cap(txBig.batchMutations) > nativeJSONTxnBatchPoolMaxCap {
+		_ = txBig.releasePooled()
+		t.Fatalf("oversized batchMutations retained on txn: cap=%d", cap(txBig.batchMutations))
+	}
+	if err := txBig.releasePooled(); err != nil {
+		t.Fatalf("releasePooled big: %v", err)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_UpdateBatchIntoZeroCloneAndIsolation(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "upd_iso")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	const n = 96
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"v":"v0"}`, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("upd_iso")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	// Validation error parity: empty ID, nil Update, duplicate ID.
+	txErr, err := mgr.nativeJSON.Begin("upd_iso")
+	if err != nil {
+		t.Fatalf("txErr Begin: %v", err)
+	}
+	if _, err := txErr.UpdateBatchInto("upd_iso", []UpdateBatchItem{{DocumentID: nil, Update: func(b []byte) ([]byte, bool, error) { return b, false, nil }}}); err == nil {
+		t.Fatal("expected error for empty DocumentID")
+	}
+	_ = txErr.Close()
+
+	txErr2, err := mgr.nativeJSON.Begin("upd_iso")
+	if err != nil {
+		t.Fatalf("txErr2 Begin: %v", err)
+	}
+	if _, err := txErr2.UpdateBatchInto("upd_iso", []UpdateBatchItem{{DocumentID: ids[0], Update: nil}}); err == nil {
+		t.Fatal("expected error for nil Update")
+	}
+	_ = txErr2.Close()
+
+	txErr3, err := mgr.nativeJSON.Begin("upd_iso")
+	if err != nil {
+		t.Fatalf("txErr3 Begin: %v", err)
+	}
+	if _, err := txErr3.UpdateBatchInto("upd_iso", []UpdateBatchItem{
+		{DocumentID: ids[2], Update: func(b []byte) ([]byte, bool, error) { return b, false, nil }},
+		{DocumentID: ids[0], Update: func(b []byte) ([]byte, bool, error) { return b, false, nil }},
+		{DocumentID: ids[2], Update: func(b []byte) ([]byte, bool, error) { return b, false, nil }},
+	}); !errors.Is(err, ErrDuplicateDocumentID) {
+		t.Fatalf("expected ErrDuplicateDocumentID, got %v", err)
+	}
+	_ = txErr3.Close()
+
+	// Unsorted batch where callbacks aggressively mutate current, later item DocumentIDs,
+	// and a shared returned buffer.
+	tx, err := mgr.nativeJSON.beginPooled("upd_iso")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	items := make([]UpdateBatchItem, n)
+	var sharedOut []byte
+	for i := 0; i < n; i++ {
+		// Reverse order so !directRowOrder path is exercised.
+		srcIdx := n - 1 - i
+		itemIdx := i
+		idCopy := bytes.Clone(ids[srcIdx])
+		items[i] = UpdateBatchItem{
+			DocumentID: idCopy,
+			Update: func(cur []byte) ([]byte, bool, error) {
+				for j := range cur {
+					cur[j] = 'X'
+				}
+				// Mutate a future item's DocumentID mid-batch!
+				if itemIdx+1 < n {
+					items[itemIdx+1].DocumentID[0] = '!'
+				}
+				if srcIdx%3 == 0 {
+					return nil, false, nil
+				}
+				sharedOut = append(sharedOut[:0], fmt.Sprintf(`{"id":%d,"v":"v1"}`, srcIdx)...)
+				return sharedOut, true, nil
+			},
+		}
+	}
+	res, err := tx.UpdateBatchInto("upd_iso", items)
+	if err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("UpdateBatchInto: %v", err)
+	}
+	for j := range sharedOut {
+		sharedOut[j] = '?'
+	}
+	if err := tx.Commit(); err != nil {
+		_ = tx.releasePooled()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+	if len(res) != n {
+		t.Fatalf("res len=%d want %d", len(res), n)
+	}
+
+	col, err := mgr.OpenCollection("upd_iso")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		want := fmt.Sprintf(`{"id":%d,"v":"v1"}`, i)
+		if i%3 == 0 {
+			want = fmt.Sprintf(`{"id":%d,"v":"v0"}`, i)
+		}
+		if string(got) != want {
+			t.Fatalf("row %d got=%q want=%q", i, got, want)
+		}
+	}
+}
+
+func TestW6C3_PrefetchNativeBatchRowsUniqueCountsAndRace(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "pf_rows")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	const totalSeed = 72
+	ids := w6c3MakeOrderedHexIDs(totalSeed)
+	docs := make([][]byte, totalSeed)
+	for i := 0; i < totalSeed; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"payload":"row-%04d"}`, i, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("pf_rows")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	// Test uniqueN = 1 (duplicate IDs in a 3-item batch), 2, 32, 64.
+	cases := []struct {
+		name    string
+		query   [][]byte
+		uniqueN int
+	}{
+		{name: "uniqueN=1_existing", query: [][]byte{ids[5], ids[5], ids[5]}, uniqueN: 1},
+		{name: "uniqueN=1_missing", query: [][]byte{[]byte("missing-00000001"), []byte("missing-00000001")}, uniqueN: 1},
+		{name: "uniqueN=2", query: [][]byte{ids[0], ids[1]}, uniqueN: 2},
+		{name: "uniqueN=32", query: ids[:32], uniqueN: 32},
+		{name: "uniqueN=64", query: ids[:64], uniqueN: 64},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := mgr.nativeJSON.beginPooled("pf_rows")
+			if err != nil {
+				t.Fatalf("beginPooled: %v", err)
+			}
+			defer func() {
+				if err := tx.releasePooled(); err != nil {
+					t.Fatalf("releasePooled: %v", err)
+				}
+			}()
+			g := &tx.bindings[0]
+			ok, _, err := tx.prefetchNativeBatchRows(g, len(tc.query), func(i int) []byte { return tc.query[i] })
+			if err != nil || !ok {
+				t.Fatalf("prefetchNativeBatchRows(%s): ok=%v err=%v", tc.name, ok, err)
+			}
+			if len(g.rows.rows) != tc.uniqueN {
+				t.Fatalf("rows len=%d want %d", len(g.rows.rows), tc.uniqueN)
+			}
+			if tc.name == "uniqueN=1_existing" {
+				if !bytes.Equal(g.rows.rows[0].opening, docs[5]) {
+					t.Fatalf("uniqueN=1 opening=%q want %q", g.rows.rows[0].opening, docs[5])
+				}
+			} else if tc.name == "uniqueN=1_missing" {
+				if g.rows.rows[0].opening != nil {
+					t.Fatalf("uniqueN=1 missing opening=%q want nil", g.rows.rows[0].opening)
+				}
+			} else {
+				for i := 0; i < tc.uniqueN; i++ {
+					if !bytes.Equal(g.rows.rows[i].id, ids[i]) || !bytes.Equal(g.rows.rows[i].opening, docs[i]) {
+						t.Fatalf("row[%d] id=%q doc=%q want id=%q doc=%q", i, g.rows.rows[i].id, g.rows.rows[i].opening, ids[i], docs[i])
+					}
+				}
+			}
+		})
+	}
+
+	// Concurrent -race stress over prefetchBatchScratchPool.
+	const workers = 8
+	const iters = 30
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				tx, err := mgr.nativeJSON.beginPooled("pf_rows")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				g := &tx.bindings[0]
+				batch := ids[:32]
+				if (worker+i)%3 == 0 {
+					batch = [][]byte{ids[worker], ids[worker]}
+				} else if (worker+i)%3 == 1 {
+					batch = ids[:64]
+				}
+				ok, _, pErr := tx.prefetchNativeBatchRows(g, len(batch), func(k int) []byte { return batch[k] })
+				cErr := tx.releasePooled()
+				if pErr != nil || !ok {
+					errCh <- fmt.Errorf("prefetch ok=%v err=%v", ok, pErr)
+					return
+				}
+				if cErr != nil {
+					errCh <- cErr
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_OpenNativeCollectionSharedHandleInvalidationAndRace(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "shared_col")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	c1, err := mgr.OpenCollection("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollection(1): %v", err)
+	}
+	c2, err := mgr.OpenCollection("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollection(2): %v", err)
+	}
+	if c1 != c2 {
+		t.Fatalf("expected warm OpenCollection to return shared *Collection handle, got distinct pointers %p != %p", c1, c2)
+	}
+
+	// Verify 0 allocs/op on warm OpenCollection hit!
+	allocs := testing.AllocsPerRun(200, func() {
+		c, openErr := mgr.OpenCollection("shared_col")
+		if openErr != nil || c != c1 {
+			t.Fatalf("warm OpenCollection: c=%p err=%v", c, openErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm OpenCollection allocated %.1f allocs/op, want 0", allocs)
+	}
+
+	// Schema change (CreateIndex) must invalidate cached handle and return a fresh one with updated meta.
+	if _, err := c1.CreateIndex(IndexDefinition{Name: "idx_k", Field: "k", ValueType: IndexValueString}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	cAfterIdx, err := mgr.OpenCollection("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollection after CreateIndex: %v", err)
+	}
+	if cAfterIdx == c1 {
+		t.Fatalf("expected CreateIndex schema change to invalidate cached sharedCol")
+	}
+	if len(cAfterIdx.Meta().Indexes) != 1 || cAfterIdx.Meta().Indexes[0].Name != "idx_k" {
+		t.Fatalf("unexpected meta after CreateIndex: %+v", cAfterIdx.Meta().Indexes)
+	}
+
+	// Drop + recreate must invalidate and return fresh incarnation.
+	if dropped, err := mgr.DropCollection("shared_col"); err != nil || !dropped {
+		t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
+	}
+	if cMissing, err := mgr.OpenCollection("shared_col"); cMissing != nil || !errors.Is(err, ErrCollectionNotFound) {
+		t.Fatalf("OpenCollection after drop: col=%v err=%v", cMissing, err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "shared_col",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	cRecreated, err := mgr.OpenCollection("shared_col")
+	if err != nil {
+		t.Fatalf("OpenCollection after recreate: %v", err)
+	}
+	if cRecreated == cAfterIdx || cRecreated.nativeIncarnation == cAfterIdx.nativeIncarnation {
+		t.Fatalf("expected recreated collection to have new handle and incarnation: old=%d new=%d",
+			cAfterIdx.nativeIncarnation, cRecreated.nativeIncarnation)
+	}
+
+	// Concurrent -race stress over shared handle reads & opens.
+	if _, err := cRecreated.Insert([]byte("k1"), []byte(`{"v":42}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				c, oerr := mgr.OpenCollection("shared_col")
+				if oerr != nil {
+					errCh <- oerr
+					return
+				}
+				doc, gerr := c.Get([]byte("k1"))
+				if gerr != nil || string(doc) != `{"v":42}` {
+					errCh <- fmt.Errorf("Get=%q err=%v", doc, gerr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestW6C3_NativeJSONReadAndReadViewPoolDoubleCloseAndCOWAccounting(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "rv_a")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "rv_b",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(rv_b): %v", err)
+	}
+	colA, err := mgr.OpenCollection("rv_a")
+	if err != nil {
+		t.Fatalf("OpenCollection(rv_a): %v", err)
+	}
+	colB, err := mgr.OpenCollection("rv_b")
+	if err != nil {
+		t.Fatalf("OpenCollection(rv_b): %v", err)
+	}
+	if _, err := colA.Insert([]byte("k"), []byte(`{"from":"a"}`)); err != nil {
+		t.Fatalf("Insert(a): %v", err)
+	}
+	if _, err := colB.Insert([]byte("k"), []byte(`{"from":"b"}`)); err != nil {
+		t.Fatalf("Insert(b): %v", err)
+	}
+
+	sharedCap, err := mgr.nativeJSON.db.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	defer func() { _ = sharedCap.Close() }()
+
+	// Warm pools.
+	vWarm, err := colA.openNativeReadViewFromCapturePooled(sharedCap)
+	if err != nil {
+		t.Fatalf("warmup openNativeReadViewFromCapturePooled: %v", err)
+	}
+	if err := vWarm.releasePooled(); err != nil {
+		t.Fatalf("warmup releasePooled: %v", err)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+	before := budget.Stats()
+
+	// 1. Double-Close safety on openNativeReadViewFromCapture (even while concurrent goroutines open/close).
+	v1, err := colA.openNativeReadViewFromCapture(sharedCap)
+	if err != nil {
+		t.Fatalf("openNativeReadViewFromCapture: %v", err)
+	}
+	if !v1.nativeRead.pooled || v1.pooled {
+		t.Fatalf("unexpected pooling flags: view.pooled=%v read.pooled=%v", v1.pooled, v1.nativeRead.pooled)
+	}
+	if err := v1.Close(); err != nil {
+		t.Fatalf("v1.Close(1): %v", err)
+	}
+	// Concurrent reuse of pooled NativeJSONRead while v1 is closed a second time.
+	v2, err := colB.openNativeReadViewFromCapture(sharedCap)
+	if err != nil {
+		t.Fatalf("openNativeReadViewFromCapture(b): %v", err)
+	}
+	if err := v1.Close(); err != nil {
+		t.Fatalf("v1.Close(2): %v", err)
+	}
+	// v2 must still be open and read colB's document cleanly!
+	docB, _, foundB, err := v2.GetIntoWithFormat([]byte("k"), nil)
+	if err != nil || !foundB || string(docB) != `{"from":"b"}` {
+		_ = v2.Close()
+		t.Fatalf("v2 read after v1 double-close: found=%v doc=%q err=%v", foundB, docB, err)
+	}
+	if err := v2.Close(); err != nil {
+		t.Fatalf("v2.Close: %v", err)
+	}
+
+	// 2. Pooled CollectionReadView reuse isolation across collections & concurrent -race stress.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				col := colA
+				want := `{"from":"a"}`
+				if (worker+i)%2 == 1 {
+					col = colB
+					want = `{"from":"b"}`
+				}
+				v, verr := col.openNativeReadViewFromCapturePooled(sharedCap)
+				if verr != nil {
+					errCh <- verr
+					return
+				}
+				got, _, found, gerr := v.GetIntoWithFormat([]byte("k"), nil)
+				rerr := v.releasePooled()
+				if gerr != nil || !found || string(got) != want {
+					errCh <- fmt.Errorf("worker %d iter %d: found=%v got=%q want=%q err=%v", worker, i, found, got, want, gerr)
+					return
+				}
+				if rerr != nil {
+					errCh <- rerr
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// 3. COW capacity refusal on pooled view leaks zero leases/bytes.
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	if err := blocker.Resize(w6c3RemainingHeadroom(budget)); err != nil {
+		blocker.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	if refused, rerr := colA.openNativeReadViewFromCapturePooled(sharedCap); refused != nil || !errors.Is(rerr, memtable.ErrCOWCapacity) {
+		blocker.Close()
+		if refused != nil {
+			_ = refused.releasePooled()
+		}
+		t.Fatalf("expected ErrCOWCapacity on pooled view, got view=%v err=%v", refused, rerr)
+	}
+	blocker.Close()
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+	after := budget.Stats()
+	if after.ReservedBytes != before.ReservedBytes || after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("COW budget leak after read view pooling: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestW6C3_CollectionMetaCloneAndInspectNativeCatalogMetas(t *testing.T) {
+	// 1. CollectionMeta.Clone() deep-copy isolation.
+	orig := CollectionMeta{
+		Name: "orders",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, PrimaryKey: true},
+					{Name: "user_id", Type: RowColInt64},
+				},
+				ForeignKeys: []RowForeignKeyConstraint{
+					{Name: "fk_user", Columns: []string{"user_id"}, RefTable: "users", RefColumns: []string{"id"}},
+				},
+			},
+		},
+		Indexes: []IndexDefinition{{Name: "idx_uid", Field: "user_id", ValueType: IndexValueInt64}},
+	}
+	cloned := orig.Clone()
+	cloned.Options.RowSchema.Columns[0].Name = "mutated"
+	cloned.Options.RowSchema.ForeignKeys[0].RefTable = "mutated_ref"
+	cloned.Indexes[0].Name = "mutated_idx"
+	if orig.Options.RowSchema.Columns[0].Name != "id" ||
+		orig.Options.RowSchema.ForeignKeys[0].RefTable != "users" ||
+		orig.Indexes[0].Name != "idx_uid" {
+		t.Fatalf("CollectionMeta.Clone aliased original: orig=%+v", orig)
+	}
+
+	// 2. InspectNativeCatalogMetas nil / error / live / drop+create / early-stop / inventory / closed parity.
+	var nilMgr *CollectionManager
+	if handled, err := nilMgr.InspectNativeCatalogMetas(func(string, *CollectionMeta) bool { return true }); handled || err != nil {
+		t.Fatalf("nil manager InspectNativeCatalogMetas = (%v, %v), want (false, nil)", handled, err)
+	}
+
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "cat_b")
+	if handled, err := mgr.InspectNativeCatalogMetas(nil); handled || err == nil {
+		_ = closeAll()
+		t.Fatalf("nil fn InspectNativeCatalogMetas = (%v, %v), want (false, non-nil)", handled, err)
+	}
+
+	for _, name := range []string{"cat_a", "cat_c"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: name,
+			Options: CollectionOptions{
+				Engine:         EngineRow,
+				DocumentFormat: DocumentFormatTemplateV1,
+				RowSchema: &RowSchema{
+					Columns: []RowColumnDef{{Name: "id", Type: RowColInt64, PrimaryKey: true}},
+					ForeignKeys: []RowForeignKeyConstraint{
+						{Name: "fk_" + name, Columns: []string{"id"}, RefTable: "cat_b", RefColumns: []string{"id"}},
+					},
+				},
+			},
+		}); err != nil {
+			_ = closeAll()
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+
+	checkParity := func(label string) {
+		t.Helper()
+		wantList, err := mgr.ListCollections()
+		if err != nil {
+			t.Fatalf("%s ListCollections: %v", label, err)
+		}
+		var gotList []CollectionMeta
+		handled, err := mgr.InspectNativeCatalogMetas(func(name string, meta *CollectionMeta) bool {
+			if name != meta.Name {
+				t.Fatalf("%s name mismatch: arg=%q meta.Name=%q", label, name, meta.Name)
+			}
+			gotList = append(gotList, meta.Clone())
+			return true
+		})
+		if !handled || err != nil {
+			t.Fatalf("%s InspectNativeCatalogMetas = (%v, %v), want (true, nil)", label, handled, err)
+		}
+		if !reflect.DeepEqual(gotList, wantList) {
+			t.Fatalf("%s parity mismatch:\ngot  = %+v\nwant = %+v", label, gotList, wantList)
+		}
+	}
+
+	checkParity("initial")
+
+	// Early stop returning false.
+	var seen []string
+	handled, err := mgr.InspectNativeCatalogMetas(func(name string, _ *CollectionMeta) bool {
+		seen = append(seen, name)
+		return false
+	})
+	if !handled || err != nil || len(seen) != 1 || seen[0] != "cat_a" {
+		_ = closeAll()
+		t.Fatalf("early stop: handled=%v err=%v seen=%v", handled, err, seen)
+	}
+
+	// Zero-allocation read-only scan check.
+	w6c3DrainCOWBudget(t, mgr, budget)
+	beforeBudget := budget.Stats()
+	var count int
+	var fkCount int
+	allocs := testing.AllocsPerRun(200, func() {
+		count = 0
+		fkCount = 0
+		h, ierr := mgr.InspectNativeCatalogMetas(func(_ string, meta *CollectionMeta) bool {
+			count++
+			if meta.Options.RowSchema != nil {
+				fkCount += len(meta.Options.RowSchema.ForeignKeys)
+			}
+			return true
+		})
+		if !h || ierr != nil {
+			t.Fatalf("InspectNativeCatalogMetas alloc check: handled=%v err=%v", h, ierr)
+		}
+	})
+	if count != 3 || fkCount != 2 {
+		_ = closeAll()
+		t.Fatalf("unexpected counts: count=%d fkCount=%d", count, fkCount)
+	}
+	if allocs > 1 {
+		_ = closeAll()
+		t.Fatalf("InspectNativeCatalogMetas allocated %.1f allocs/op, want <= 1", allocs)
+	}
+	afterBudget := budget.Stats()
+	if afterBudget.ReservedBytes != beforeBudget.ReservedBytes || afterBudget.ExternalLeases != beforeBudget.ExternalLeases {
+		_ = closeAll()
+		t.Fatalf("InspectNativeCatalogMetas leaked COW budget: before=%+v after=%+v", beforeBudget, afterBudget)
+	}
+
+	// Drop and recreate parity.
+	if dropped, err := mgr.DropCollection("cat_a"); err != nil || !dropped {
+		_ = closeAll()
+		t.Fatalf("DropCollection(cat_a): dropped=%v err=%v", dropped, err)
+	}
+	checkParity("after-drop")
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "cat_d",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		_ = closeAll()
+		t.Fatalf("CreateCollection(cat_d): %v", err)
+	}
+	checkParity("after-create")
+
+	// engine.inventory != nil must fall back (handled=false, err=nil).
+	cut, err := mgr.nativeJSON.db.BorrowNativeSemanticCut()
+	if err != nil {
+		_ = closeAll()
+		t.Fatalf("BorrowNativeSemanticCut: %v", err)
+	}
+	engine := cut.State().(*nativeEngineVersion)
+	engine.inventory = &nativeResourceInventory{}
+	_ = cut.Release()
+	invHandled, invErr := mgr.InspectNativeCatalogMetas(func(string, *CollectionMeta) bool { return true })
+	engine.inventory = nil
+	if invHandled || invErr != nil {
+		_ = closeAll()
+		t.Fatalf("inventory != nil: handled=%v err=%v, want (false, nil)", invHandled, invErr)
+	}
+
+	// Closed manager must return (false, ErrClosed).
+	if err := closeAll(); err != nil {
+		t.Fatalf("closeAll: %v", err)
+	}
+	closedHandled, closedErr := mgr.InspectNativeCatalogMetas(func(string, *CollectionMeta) bool { return true })
+	if closedHandled || !errors.Is(closedErr, backenddb.ErrClosed) {
+		t.Fatalf("closed manager InspectNativeCatalogMetas = (%v, %v), want (false, ErrClosed)", closedHandled, closedErr)
+	}
+}
+
+func BenchmarkTrackPointDependenciesBatch_1024(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_dep")
+	defer func() { _ = closeAll() }()
+
+	ids := w6c3MakeOrderedHexIDs(1024)
+	ownedDst := make([][]byte, len(ids))
+
+	// Warm pool once.
+	txWarm, err := mgr.nativeJSON.beginPooled("bench_dep")
+	if err != nil {
+		b.Fatalf("warmup beginPooled: %v", err)
+	}
+	if err := txWarm.trackPointDependenciesBatchInto(txWarm.bindings[0].namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte { return ids[i] }, ownedDst); err != nil {
+		_ = txWarm.releasePooled()
+		b.Fatalf("warmup track: %v", err)
+	}
+	_ = txWarm.releasePooled()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := mgr.nativeJSON.beginPooled("bench_dep")
+		if err != nil {
+			b.Fatalf("beginPooled: %v", err)
+		}
+		if err := tx.trackPointDependenciesBatchInto(tx.bindings[0].namespace(), txnhistory.PointEffect, len(ids), func(k int) []byte { return ids[k] }, ownedDst); err != nil {
+			_ = tx.releasePooled()
+			b.Fatalf("trackPointDependenciesBatchInto: %v", err)
+		}
+		if err := tx.releasePooled(); err != nil {
+			b.Fatalf("releasePooled: %v", err)
+		}
+	}
+}
+
+func BenchmarkOpenNativeCollection(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_open")
+	defer func() { _ = closeAll() }()
+
+	if _, err := mgr.OpenCollection("bench_open"); err != nil {
+		b.Fatalf("warmup OpenCollection: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := mgr.OpenCollection("bench_open"); err != nil {
+			b.Fatalf("OpenCollection: %v", err)
+		}
+	}
+}
+
+func BenchmarkOpenNativeReadViewFromCapture(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_rv")
+	defer func() { _ = closeAll() }()
+
+	col, err := mgr.OpenCollection("bench_rv")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	sharedCap, err := mgr.nativeJSON.db.CaptureNativeSemanticState()
+	if err != nil {
+		b.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	defer func() { _ = sharedCap.Close() }()
+
+	v0, err := col.openNativeReadViewFromCapture(sharedCap)
+	if err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	_ = v0.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v, err := col.openNativeReadViewFromCapture(sharedCap)
+		if err != nil {
+			b.Fatalf("openNativeReadViewFromCapture: %v", err)
+		}
+		if err := v.Close(); err != nil {
+			b.Fatalf("Close: %v", err)
+		}
+	}
+}
+
+func BenchmarkOpenNativeReadViewFromCapturePooled(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_rvp")
+	defer func() { _ = closeAll() }()
+
+	col, err := mgr.OpenCollection("bench_rvp")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	sharedCap, err := mgr.nativeJSON.db.CaptureNativeSemanticState()
+	if err != nil {
+		b.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	defer func() { _ = sharedCap.Close() }()
+
+	v0, err := col.openNativeReadViewFromCapturePooled(sharedCap)
+	if err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	_ = v0.releasePooled()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v, err := col.openNativeReadViewFromCapturePooled(sharedCap)
+		if err != nil {
+			b.Fatalf("openNativeReadViewFromCapturePooled: %v", err)
+		}
+		if err := v.releasePooled(); err != nil {
+			b.Fatalf("releasePooled: %v", err)
+		}
+	}
+}
+
+func BenchmarkPrefetchNativeBatchRows_Single(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_pf")
+	defer func() { _ = closeAll() }()
+
+	ids := w6c3MakeOrderedHexIDs(4)
+	docs := [][]byte{
+		[]byte(`{"id":0,"v":1}`),
+		[]byte(`{"id":1,"v":2}`),
+		[]byte(`{"id":2,"v":3}`),
+		[]byte(`{"id":3,"v":4}`),
+	}
+	seed, err := mgr.nativeJSON.Begin("bench_pf")
+	if err != nil {
+		b.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		b.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		b.Fatalf("seed Commit: %v", err)
+	}
+
+	dupIDs := [][]byte{ids[0], ids[0]}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := mgr.nativeJSON.beginPooled("bench_pf")
+		if err != nil {
+			b.Fatalf("beginPooled: %v", err)
+		}
+		if ok, _, err := tx.prefetchNativeBatchRows(&tx.bindings[0], len(dupIDs), func(k int) []byte { return dupIDs[k] }); err != nil || !ok {
+			_ = tx.releasePooled()
+			b.Fatalf("prefetchNativeBatchRows: ok=%v err=%v", ok, err)
+		}
+		if err := tx.releasePooled(); err != nil {
+			b.Fatalf("releasePooled: %v", err)
+		}
+	}
+}
+
+func BenchmarkInspectNativeCatalogMetas(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_cat_0")
+	defer func() { _ = closeAll() }()
+
+	for i := 1; i <= 8; i++ {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: fmt.Sprintf("bench_cat_%d", i),
+			Options: CollectionOptions{
+				Engine:         EngineRow,
+				DocumentFormat: DocumentFormatTemplateV1,
+				RowSchema: &RowSchema{
+					Columns: []RowColumnDef{
+						{Name: "id", Type: RowColInt64, PrimaryKey: true},
+						{Name: "parent_id", Type: RowColInt64},
+					},
+					ForeignKeys: []RowForeignKeyConstraint{
+						{Name: "fk_parent", Columns: []string{"parent_id"}, RefTable: "bench_cat_0", RefColumns: []string{"id"}},
+					},
+				},
+			},
+		}); err != nil {
+			b.Fatalf("CreateCollection(%d): %v", i, err)
+		}
+	}
+
+	// Warm cut.
+	if handled, err := mgr.InspectNativeCatalogMetas(func(string, *CollectionMeta) bool { return true }); !handled || err != nil {
+		b.Fatalf("warmup InspectNativeCatalogMetas: handled=%v err=%v", handled, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var fks int
+		handled, err := mgr.InspectNativeCatalogMetas(func(_ string, meta *CollectionMeta) bool {
+			if meta.Options.RowSchema != nil {
+				fks += len(meta.Options.RowSchema.ForeignKeys)
+			}
+			return true
+		})
+		if !handled || err != nil || fks != 8 {
+			b.Fatalf("InspectNativeCatalogMetas: handled=%v err=%v fks=%d", handled, err, fks)
+		}
+	}
+}
+
+func BenchmarkUpdateBatchInto_256(b *testing.B) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(b, "bench_upd")
+	defer func() { _ = closeAll() }()
+
+	const n = 256
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	repl := []byte(`{"id":1,"v":"updated-payload-value-00000001"}`)
+	for i := 0; i < n; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"v":"initial-payload-value-%08d"}`, i, i))
+	}
+	seed, err := mgr.nativeJSON.Begin("bench_upd")
+	if err != nil {
+		b.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		b.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		b.Fatalf("seed Commit: %v", err)
+	}
+
+	items := make([]UpdateBatchItem, n)
+	for i := 0; i < n; i++ {
+		items[i] = UpdateBatchItem{
+			DocumentID: ids[i],
+			Update: func([]byte) ([]byte, bool, error) {
+				return repl, true, nil
+			},
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := mgr.nativeJSON.beginPooled("bench_upd")
+		if err != nil {
+			b.Fatalf("beginPooled: %v", err)
+		}
+		if _, err := tx.UpdateBatchInto("bench_upd", items); err != nil {
+			_ = tx.releasePooled()
+			b.Fatalf("UpdateBatchInto: %v", err)
+		}
+		if err := tx.releasePooled(); err != nil {
+			b.Fatalf("releasePooled: %v", err)
+		}
+	}
+}

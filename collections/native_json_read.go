@@ -41,6 +41,13 @@ type NativeJSONRead struct {
 	failure                    error
 	oneShot                    bool
 	scratchPooled              bool
+	pooled                     bool
+}
+
+var nativeJSONReadPool = sync.Pool{
+	New: func() any {
+		return new(NativeJSONRead)
+	},
 }
 
 type nativePhysicalEntryIntoReader interface {
@@ -68,7 +75,7 @@ func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, result
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCapture(capture, lease, false, name)
+	return m.newReadFromCapture(capture, lease, false, false, name)
 }
 
 // captureFromSharedCapture derives a per-collection NativeJSONRead from an
@@ -76,6 +83,18 @@ func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, result
 // Closing the returned NativeJSONRead releases its private leases/engine without
 // closing the shared capture.
 func (m *NativeJSONManager) captureFromSharedCapture(capture backenddb.NativeSemanticCapture, name string) (*NativeJSONRead, error) {
+	return m.captureFromSharedCaptureWithPool(capture, name, false)
+}
+
+// captureFromSharedCapturePooled derives a single-owner pooled NativeJSONRead
+// from an already-pinned shared capture. The caller MUST terminate it with a
+// single releasePooled() call and MUST NOT expose it externally or retain it
+// past releasePooled().
+func (m *NativeJSONManager) captureFromSharedCapturePooled(capture backenddb.NativeSemanticCapture, name string) (*NativeJSONRead, error) {
+	return m.captureFromSharedCaptureWithPool(capture, name, true)
+}
+
+func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.NativeSemanticCapture, name string, pooled bool) (*NativeJSONRead, error) {
 	if err := ValidateCollectionName(name); err != nil {
 		return nil, err
 	}
@@ -90,14 +109,24 @@ func (m *NativeJSONManager) captureFromSharedCapture(capture backenddb.NativeSem
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCapture(capture, lease, true, name)
+	return m.newReadFromCapture(capture, lease, true, pooled, name)
 }
 
-func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, lease *memtable.COWExternalLease, borrowedCapture bool, name string) (result *NativeJSONRead, resultErr error) {
-	r := &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db}
+func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, lease *memtable.COWExternalLease, borrowedCapture, pooled bool, name string) (result *NativeJSONRead, resultErr error) {
+	var r *NativeJSONRead
+	if pooled {
+		r = nativeJSONReadPool.Get().(*NativeJSONRead)
+		*r = NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db, pooled: true}
+	} else {
+		r = &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db}
+	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = joinErrors(resultErr, r.Close())
+			if pooled {
+				resultErr = joinErrors(resultErr, r.releasePooled())
+			} else {
+				resultErr = joinErrors(resultErr, r.Close())
+			}
 		}
 	}()
 	var err error
@@ -1181,4 +1210,27 @@ func (r *NativeJSONRead) Close() error {
 	}
 	lease.Close()
 	return err
+}
+
+// releasePooled closes r (if still open) and returns a single-owner pooled read
+// handle to nativeJSONReadPool once no active visitors remain and disposal
+// succeeded cleanly. Exported Close() never pools r; only internal single-owner
+// lifecycles (such as CollectionReadView.Close after detaching v.nativeRead)
+// may invoke releasePooled().
+func (r *NativeJSONRead) releasePooled() error {
+	if r == nil {
+		return nil
+	}
+	err := r.Close()
+	r.mu.Lock()
+	if !r.pooled || r.visits != 0 || r.closing || r.capture != nil || r.failure != nil || err != nil {
+		r.pooled = false
+		r.mu.Unlock()
+		return err
+	}
+	r.pooled = false
+	r.mu.Unlock()
+	*r = NativeJSONRead{}
+	nativeJSONReadPool.Put(r)
+	return nil
 }

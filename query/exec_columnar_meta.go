@@ -56,6 +56,12 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 				return nil, false, nil
 			}
 		case AggAvg:
+			// Decline bound RLS metadata AVG so pure-tenant parts and mixed/indexed
+			// fallbacks share identical float64 accumulation rounding (e.g., large
+			// cancelling int64 values > 2^53).
+			if cp.rlsOnlyFilter {
+				return nil, false, nil
+			}
 			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
 				return nil, false, nil
 			}

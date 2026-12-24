@@ -549,15 +549,17 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 		t.Fatalf("OpenCollection: %v", err)
 	}
 
-	// First part: pure-tenant part for t_pure (3 rows).
-	if _, err := col.InsertBatch(
-		[][]byte{[]byte("p1"), []byte("p2"), []byte("p3")},
-		[][]byte{
-			[]byte(`{"tenant_id":"t_pure","amount":10}`),
-			[]byte(`{"tenant_id":"t_pure","amount":20}`),
-			[]byte(`{"tenant_id":"t_pure","amount":30}`),
-		},
-	); err != nil {
+	// First part: pure-tenant part for t_pure (70 rows > rareIndexedGroupByLimit=64).
+	pureIDs := make([][]byte, 0, 70)
+	pureDocs := make([][]byte, 0, 70)
+	var pureSum int64
+	for i := 0; i < 70; i++ {
+		amt := int64(10 + i)
+		pureSum += amt
+		pureIDs = append(pureIDs, []byte(fmt.Sprintf("p%03d", i)))
+		pureDocs = append(pureDocs, []byte(fmt.Sprintf(`{"tenant_id":"t_pure","amount":%d}`, amt)))
+	}
+	if _, err := col.InsertBatch(pureIDs, pureDocs); err != nil {
 		t.Fatalf("InsertBatch(pure): %v", err)
 	}
 	if err := col.Flush(); err != nil {
@@ -578,7 +580,8 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 		t.Fatalf("Compile: %v", err)
 	}
 
-	// Pure-tenant part uses metadata-direct fast path with zero primary reads even though t_pure has <= 64 rows.
+	// Broad pure-tenant part (> 64 rows) stops the rare-index probe at key 65
+	// and uses the metadata-direct fast path with zero primary reads.
 	ctxPure := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t_pure"})
 	resPure, err := plan.Execute(ctxPure)
 	if err != nil {
@@ -587,11 +590,26 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 	if resPure.Stats.Route != RouteColumnarScan || resPure.Stats.PrimaryDocsRead != 0 || resPure.Stats.PartsTotal != 1 || resPure.Stats.PartsPruned != 1 {
 		t.Fatalf("pure indexed hybrid stats=%+v, want RouteColumnarScan PrimaryDocsRead=0 PartsTotal=1 PartsPruned=1", resPure.Stats)
 	}
-	if len(resPure.Rows) != 1 || resPure.Rows[0].Values[0].I64 != 3 || resPure.Rows[0].Values[1].I64 != 60 {
-		t.Fatalf("pure indexed hybrid rows=%+v, want [3 60]", resPure.Rows)
+	if len(resPure.Rows) != 1 || resPure.Rows[0].Values[0].I64 != 70 || resPure.Rows[0].Values[1].I64 != pureSum {
+		t.Fatalf("pure indexed hybrid rows=%+v, want [70 %d]", resPure.Rows, pureSum)
 	}
 
-	// Second part: mixed part with 100 rows of t_big + 2 rows of t_rare.
+	// Add 15 disjoint parts before the mixed part so a late-visited mixed part
+	// cannot force a collection-wide metadata scan ahead of the rare-tenant seek.
+	col.SetRLSPolicy(collections.RLSPolicy{})
+	for p := 0; p < 15; p++ {
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte(fmt.Sprintf("d%02d", p))},
+			[][]byte{[]byte(fmt.Sprintf(`{"tenant_id":"t_other_%02d","amount":1}`, p))},
+		); err != nil {
+			t.Fatalf("InsertBatch(disjoint %d): %v", p, err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("Flush(disjoint %d): %v", p, err)
+		}
+	}
+
+	// Final part: mixed part with 100 rows of t_big + 2 rows of t_rare.
 	ids := make([][]byte, 0, 102)
 	docs := make([][]byte, 0, 102)
 	for i := 0; i < 100; i++ {
@@ -600,7 +618,6 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 	}
 	ids = append(ids, []byte("r1"), []byte("r2"))
 	docs = append(docs, []byte(`{"tenant_id":"t_rare","amount":7}`), []byte(`{"tenant_id":"t_rare","amount":11}`))
-	col.SetRLSPolicy(collections.RLSPolicy{})
 	if _, err := col.InsertBatch(ids, docs); err != nil {
 		t.Fatalf("InsertBatch(mixed): %v", err)
 	}
@@ -609,14 +626,15 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 	}
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 
-	// Rare tenant inside mixed part declines bound metadata agg and hits PR #1246's indexed row seek (2 candidates/reads).
+	// Rare tenant inside late mixed part takes the O(1) bounded indexed seek
+	// BEFORE any metadata part inspection (PartsTotal == 0, IndexCandidates == 2, PrimaryDocsRead == 2).
 	ctxRare := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t_rare"})
 	resRare, err := plan.Execute(ctxRare)
 	if err != nil {
 		t.Fatalf("Execute(rare mixed): %v", err)
 	}
-	if resRare.Stats.Route != RouteIndexedRowScan || resRare.Stats.IndexCandidates != 2 || resRare.Stats.PrimaryDocsRead != 2 {
-		t.Fatalf("rare mixed stats=%+v, want RouteIndexedRowScan IndexCandidates=2 PrimaryDocsRead=2", resRare.Stats)
+	if resRare.Stats.Route != RouteIndexedRowScan || resRare.Stats.IndexCandidates != 2 || resRare.Stats.PrimaryDocsRead != 2 || resRare.Stats.PartsTotal != 0 {
+		t.Fatalf("rare mixed stats=%+v, want RouteIndexedRowScan IndexCandidates=2 PrimaryDocsRead=2 PartsTotal=0", resRare.Stats)
 	}
 	if len(resRare.Rows) != 1 || resRare.Rows[0].Values[0].I64 != 2 || resRare.Rows[0].Values[1].I64 != 18 {
 		t.Fatalf("rare mixed rows=%+v, want [2 18]", resRare.Rows)
@@ -633,14 +651,75 @@ func TestExecColumnarMetaRLS_IndexedHybridPureVsMixedRareTenant(t *testing.T) {
 			}
 			tID, _ := m["tenant_id"].(string)
 			amt, _ := m["amount"].(float64)
-			return tID == p.TenantID && amt >= 20, nil
+			return tID == p.TenantID && amt >= 78, nil
 		},
 	})
 	resABAC, err := plan.Execute(ctxPure)
 	if err != nil {
 		t.Fatalf("Execute(ABAC pure): %v", err)
 	}
-	if len(resABAC.Rows) != 1 || resABAC.Rows[0].Values[0].I64 != 2 || resABAC.Rows[0].Values[1].I64 != 50 {
-		t.Fatalf("ABAC pure rows=%+v, want [2 50]", resABAC.Rows)
+	if len(resABAC.Rows) != 1 || resABAC.Rows[0].Values[0].I64 != 2 || resABAC.Rows[0].Values[1].I64 != 157 {
+		t.Fatalf("ABAC pure rows=%+v, want [2 157]", resABAC.Rows)
+	}
+}
+
+func TestExecColumnarMetaRLS_IntegerAvgParityPureVsMixed(t *testing.T) {
+	colPure, mgrPure := w2MetaRLSOpenColOnly(t, "w2_meta_rls_avg_pure")
+	if _, err := colPure.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("a2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","category":"api","amount":9007199254740993}`),
+			[]byte(`{"tenant_id":"t1","category":"api","amount":-9007199254740992}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(pure): %v", err)
+	}
+	if err := colPure.Flush(); err != nil {
+		t.Fatalf("Flush(pure): %v", err)
+	}
+	colPure.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	colMixed, mgrMixed := w2MetaRLSOpenColOnly(t, "w2_meta_rls_avg_mixed")
+	if _, err := colMixed.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("a2"), []byte("b1")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","category":"api","amount":9007199254740993}`),
+			[]byte(`{"tenant_id":"t1","category":"api","amount":-9007199254740992}`),
+			[]byte(`{"tenant_id":"t2","category":"api","amount":1}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(mixed): %v", err)
+	}
+	if err := colMixed.Flush(); err != nil {
+		t.Fatalf("Flush(mixed): %v", err)
+	}
+	colMixed.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	planPure, err := Compile(colPure, mgrPure, QueryPlan{
+		CollectionName: "w2_meta_rls_avg_pure",
+		GroupBy:        &GroupBySpec{Aggs: []AggSpec{{Name: "avg_amt", Op: AggAvg, Expr: Field("amount")}}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(pure avg): %v", err)
+	}
+	planMixed, err := Compile(colMixed, mgrMixed, QueryPlan{
+		CollectionName: "w2_meta_rls_avg_mixed",
+		GroupBy:        &GroupBySpec{Aggs: []AggSpec{{Name: "avg_amt", Op: AggAvg, Expr: Field("amount")}}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(mixed avg): %v", err)
+	}
+
+	ctxT1 := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+	resPure, err := planPure.Execute(ctxT1)
+	if err != nil {
+		t.Fatalf("Execute(pure avg): %v", err)
+	}
+	resMixed, err := planMixed.Execute(ctxT1)
+	if err != nil {
+		t.Fatalf("Execute(mixed avg): %v", err)
+	}
+	if len(resPure.Rows) != 1 || len(resMixed.Rows) != 1 || resPure.Rows[0].Values[0].F64 != resMixed.Rows[0].Values[0].F64 {
+		t.Fatalf("RLS integer AVG pure vs mixed mismatch: pure=%+v mixed=%+v", resPure.Rows, resMixed.Rows)
 	}
 }

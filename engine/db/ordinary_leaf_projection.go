@@ -7,7 +7,9 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -278,6 +280,99 @@ func (db *DB) projectOrdinaryRawReferences(idx *indexGen, next page.MetaPageBody
 	}
 	*candidate = candidateValueLogRefCountsV1{idx: idx, incarnation: incarnation, commitSeq: next.CommitSeq, userRootID: next.UserRootPageID, systemRootID: next.SystemRootPageID, counts: counts.take(), rawCounts: raw.take(), rawEligible: true}
 	return references, true, nil
+}
+
+var errOrdinaryRawCensusPageBudget = errors.New("ordinary raw census page budget exceeded")
+
+// preserveOrdinaryRawCensusAcrossPack keeps an already-valid ordinary raw-leaf
+// census alive across a LeafGenerationPack publication (which uses dependency
+// reuse instead of a full candidate scan) so the next ordinary DATA overwrite
+// does not suffer a fallback reachability scan. It walks only internal pages
+// (zero leaf reads/decompression) up to leafGenerationPackSiblingEvacuationScanMaxPages
+// and fails safe (leaves candidate unset) on budget or capacity limits.
+func (db *DB) preserveOrdinaryRawCensusAcrossPack(idx *indexGen, next page.MetaPageBody, delta *valueLogRefDelta, candidate *candidateValueLogRefCountsV1) error {
+	if candidate == nil || candidate.rawEligible || delta == nil || !delta.outerLeafDependencyReuse || !db.indexOuterLeavesInValueLog || db.valueLogRefTracker == nil || idx == nil {
+		return nil
+	}
+	tracker := db.valueLogRefTracker
+	tracker.mu.RLock()
+	incarnation := tracker.incarnation
+	valid := tracker.valid && tracker.rawValid &&
+		tracker.commitSeq == next.CommitSeq-1 &&
+		tracker.rawCommitSeq == next.CommitSeq-1 &&
+		tracker.rawIncarnation == incarnation &&
+		incarnation.indexID == idx.id && incarnation.valid()
+	if !valid {
+		tracker.mu.RUnlock()
+		return nil
+	}
+	counts, err := tracker.counts.clone()
+	owner := tracker.metadata
+	tracker.mu.RUnlock()
+	if err != nil {
+		if errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil
+		}
+		return err
+	}
+	if counts.metadata == nil {
+		counts.metadata = owner
+	}
+	defer counts.close()
+
+	eligible, sysLeafPtr, hasSysLeafPtr := db.ordinaryRawRootEligibleWithReader(idx, next.UserRootPageID, next.SystemRootPageID, nil)
+	if !eligible {
+		return nil
+	}
+	if err := applyProjectedReferenceChanges(&counts, delta); err != nil {
+		return nil
+	}
+
+	raw := valueLogRefCounts{metadata: owner}
+	defer raw.close()
+	visited := 0
+	boundedGet := func(pageID uint64) ([]byte, error) {
+		if visited >= leafGenerationPackSiblingEvacuationScanMaxPages {
+			return nil, errOrdinaryRawCensusPageBudget
+		}
+		visited++
+		return idx.pager.Get(pageID)
+	}
+	err = leafrefscan.Walk(context.Background(), next.UserRootPageID, boundedGet, nil, func(ptr page.LeafLogPtr) error {
+		id := ptr.ValueLogFileID()
+		n := raw.get(id)
+		if n == ^uint64(0) {
+			return errors.New("raw leaf census overflow")
+		}
+		return raw.set(id, n+1)
+	})
+	if err == nil && hasSysLeafPtr {
+		id := sysLeafPtr.ValueLogFileID()
+		n := raw.get(id)
+		if n == ^uint64(0) {
+			err = errors.New("raw leaf census overflow")
+		} else {
+			err = raw.set(id, n+1)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, errOrdinaryRawCensusPageBudget) || errors.Is(err, retainedalloc.ErrCapacity) || errors.Is(err, memtable.ErrCOWCapacity) {
+			return nil
+		}
+		return err
+	}
+
+	*candidate = candidateValueLogRefCountsV1{
+		idx:          idx,
+		incarnation:  incarnation,
+		commitSeq:    next.CommitSeq,
+		userRootID:   next.UserRootPageID,
+		systemRootID: next.SystemRootPageID,
+		counts:       counts.take(),
+		rawCounts:    raw.take(),
+		rawEligible:  true,
+	}
+	return nil
 }
 
 // SetScanCandidateExternalReferencesHookForTesting installs a test observer for

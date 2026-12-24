@@ -367,6 +367,77 @@ func TestLeafGenerationPackPublishDropsValueLogBackedDescriptorSegment(t *testin
 	}
 }
 
+func TestLeafGenerationPackPreservesOrdinaryRawCensusForNextWrite(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	db, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	// Populate gen1 with enough keys to span multiple outer leaves, rotate to
+	// seal gen1, and overwrite a subset in gen2 so gen1 has both live and dead
+	// leaves and is pack-eligible.
+	writeLeafGenerationKeys(t, db, "census/a/", 512, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "census/a/", 128, 'b')
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Confirm the ordinary raw-leaf census is active before packing.
+	db.valueLogRefTracker.mu.RLock()
+	preRawValid := db.valueLogRefTracker.valid && db.valueLogRefTracker.rawValid
+	db.valueLogRefTracker.mu.RUnlock()
+	if !preRawValid {
+		t.Fatal("expected active ordinary raw-leaf census before LeafGenerationPack")
+	}
+
+	plan, err := db.LeafGenerationPlan(t.Context(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected sealed candidate generation, got %+v", plan)
+	}
+
+	scans := 0
+	restoreHook := db.SetScanCandidateExternalReferencesHookForTesting(func() { scans++ })
+	defer restoreHook()
+
+	if _, err := db.LeafGenerationPack(t.Context(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{plan.CandidateGenerationIDs[0]},
+		Force:         true,
+		Sync:          true,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if scans != 0 {
+		t.Fatalf("expected 0 fallback candidate scans during LeafGenerationPack, got %d", scans)
+	}
+
+	db.valueLogRefTracker.mu.RLock()
+	postRawValid := db.valueLogRefTracker.valid && db.valueLogRefTracker.rawValid
+	db.valueLogRefTracker.mu.RUnlock()
+	if !postRawValid {
+		t.Fatal("expected ordinary raw-leaf census to remain valid after LeafGenerationPack")
+	}
+
+	// Next ordinary destructive overwrite must project via the preserved census
+	// with zero fallback candidate reachability scans.
+	b := db.NewBatch()
+	if err := b.Set([]byte("census/a/0000"), bytes.Repeat([]byte{'z'}, 128)); err != nil {
+		_ = b.Close()
+		t.Fatalf("Batch.Set: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Batch.WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if scans != 0 {
+		t.Fatalf("expected 0 fallback candidate scans on next ordinary overwrite after pack, got %d", scans)
+	}
+}
+
 func TestScanCandidateExternalReferencesPreservesMultiRootAndUnregisteredRetry(t *testing.T) {
 	t.Run("unregistered_producer_segment_retry", func(t *testing.T) {
 		db, _ := openLeafGenerationGCTestDB(t)

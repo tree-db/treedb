@@ -338,7 +338,7 @@ func appendRowSchemaCellJSON(dst []byte, col collections.RowColumnDef, rv collec
 		return append(dst, '"'), nil
 	case collections.RowColJSON:
 		raw := rv.Bytes
-		if raw == nil && rv.String != "" {
+		if len(raw) == 0 && rv.String != "" {
 			raw = []byte(rv.String)
 		}
 		return appendRowSchemaJSONRaw(dst, raw, col.Name)
@@ -630,13 +630,13 @@ func float32VectorJSONBounds(v []float32, widenFloat64 bool) (minB, estB, maxB i
 // by json.Decoder as well as nested object TD1T record expansion.
 func rowColJSONTemplateV1MaxBytes(raw []byte, rawStr string) (maxB int, mayObj bool) {
 	rawLen := len(raw)
-	if raw == nil && rawStr != "" {
+	if rawLen == 0 && rawStr != "" {
 		rawLen = len(rawStr)
 	}
 	if rawLen == 0 {
 		return 1, false
 	}
-	if raw != nil {
+	if len(raw) > 0 {
 		mayObj = jsonValueMayContainObject(raw)
 	} else if rawStr != "" {
 		mayObj = jsonStringMayContainObject(rawStr)
@@ -817,7 +817,7 @@ func computeRowSchemaBatchSlabEstimate(schema *collections.RowSchema, rows [][]c
 				// remain exact and independent of the prealloc budget.
 				raw := rv.Bytes
 				rawLen := len(raw)
-				if raw == nil && rv.String != "" {
+				if rawLen == 0 && rv.String != "" {
 					rawLen = len(rv.String)
 				}
 				cellSpec := rawLen
@@ -959,7 +959,7 @@ func computeSingleRowSlabBounds(cols []collections.RowColumnDef, cells []collect
 		case collections.RowColJSON:
 			raw := rv.Bytes
 			rawLen := len(raw)
-			if raw == nil && rv.String != "" {
+			if rawLen == 0 && rv.String != "" {
 				rawLen = len(rv.String)
 			}
 			capped := rawLen
@@ -1026,14 +1026,26 @@ func nextChunkCapForRowsCounted(cols []collections.RowColumnDef, rows [][]collec
 		endRow = startRow + rowSchemaChunkLookaheadMaxRows
 	}
 	for j := startRow; j < endRow; j++ {
+		if j == startRow && minCap > 0 {
+			// startRow was already measured into scratch and fits in this slab;
+			// charge its exact measured length instead of re-estimating it.
+			sum += minCap
+			if sum >= rowSchemaMaxSlabChunkBytes {
+				sum = rowSchemaMaxSlabChunkBytes
+				break
+			}
+			continue
+		}
 		inspected++
 		b := computeSingleRowSlabBounds(cols, rows[j], est, forDoc)
-		rowMin, rowBase, rowRawSpec := b.jsonMin, b.jsonBaseEst, b.jsonRawSpec
+		rowMax, rowBase, rowRawSpec := b.jsonMax, b.jsonBaseEst, b.jsonRawSpec
 		if forDoc {
-			rowMin, rowBase, rowRawSpec = b.docMin, b.docBaseEst, b.docRawSpec
+			rowMax, rowBase, rowRawSpec = b.docMax, b.docBaseEst, b.docRawSpec
 		}
-		if rowMin > rowSchemaOversizedRowThreshold {
-			// Guaranteed dedicated oversized rows never enter the shared chunk.
+		if rowMax > rowSchemaOversizedRowThreshold {
+			// Skip unmeasured rows whose upper bound exceeds the dedicated-row
+			// threshold so candidates that may take dedicated buffers do not
+			// inflate shared-slab preallocation.
 			continue
 		}
 		spec := 0
@@ -1129,7 +1141,11 @@ func encodeRowSchemaValuesBSON(schema *collections.RowSchema, rows [][]collectio
 					m[col.Name] = rv.Bytes
 				}
 			case collections.RowColJSON:
-				m[col.Name] = json.RawMessage(rv.Bytes)
+				raw := rv.Bytes
+				if len(raw) == 0 && rv.String != "" {
+					raw = []byte(rv.String)
+				}
+				m[col.Name] = json.RawMessage(raw)
 			case collections.RowColFloat32Vector:
 				m[col.Name] = rv.Float32Vector
 			default:

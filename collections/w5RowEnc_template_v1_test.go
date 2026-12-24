@@ -456,12 +456,17 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 		t.Fatal("in-place mutated schema produced identical template bytes (stale cache hit)")
 	}
 
-	// String-backed RowColJSON (Bytes == nil, String != "") must encode valid
-	// JSON, reject malformed JSON, and honor IsNull authoritatively.
+	// String-backed RowColJSON (Bytes == nil OR non-nil empty Bytes == []byte{},
+	// with non-empty String) must match rowValueJSONBytes fallback semantics,
+	// reject malformed JSON, reject empty Bytes with empty String, and honor IsNull.
 	strJSONSchema := &RowSchema{Columns: []RowColumnDef{{Name: "j", Type: RowColJSON, Nullable: true}}}
 	validStrDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{String: `{"k":"v","n":42}`}})
 	if err != nil {
 		t.Fatalf("string-backed RowColJSON valid failed: %v", err)
+	}
+	validEmptyBytesWithStrDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{Bytes: []byte{}, String: `{"k":"v","n":42}`}})
+	if err != nil {
+		t.Fatalf("empty-Bytes + String RowColJSON fallback failed: %v", err)
 	}
 	validBytesDoc, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{Bytes: []byte(`{"k":"v","n":42}`)}})
 	if err != nil {
@@ -469,6 +474,12 @@ func TestEncodeRowSchemaValuesSelfContainedInto_ErrorsAndEdgeCases(t *testing.T)
 	}
 	if !bytes.Equal(validStrDoc, validBytesDoc) {
 		t.Fatalf("string-backed RowColJSON bytes mismatch:\n got=%x\nwant=%x", validStrDoc, validBytesDoc)
+	}
+	if !bytes.Equal(validEmptyBytesWithStrDoc, validBytesDoc) {
+		t.Fatalf("empty-Bytes + String RowColJSON bytes mismatch:\n got=%x\nwant=%x", validEmptyBytesWithStrDoc, validBytesDoc)
+	}
+	if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{Bytes: []byte{}, String: ""}}); err == nil {
+		t.Fatal("expected error for empty Bytes with empty String RowColJSON")
 	}
 	for _, badStr := range []string{"{bad}", "   ", `{"a":1} trailing`} {
 		if _, err := enc.EncodeRowSchemaValuesSelfContainedInto(nil, strJSONSchema, []RowValue{{String: badStr}}); err == nil {

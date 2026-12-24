@@ -1834,6 +1834,98 @@ func TestEncodeRowSchemaValuesForTx_Float32ZeroVectorCompactSlabAllocation(t *te
 	}
 }
 
+func TestEncodeRowSchemaValuesForTx_JSONEmptyBytesStringFallbackAndUnmeasuredOversizedLookahead(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+
+	// 1. RowValue{Bytes: []byte{}, String: `{"ok":true}`} must fall back to
+	// String in both JSON and TemplateV1 formats (matching rowValueJSONBytes),
+	// while RowValue{Bytes: []byte{}, String: ""} stays rejected fail-closed.
+	fallbackRows := [][]collections.RowValue{
+		{collections.RowInt64(1), {Bytes: []byte{}, String: `{"ok":true}`}},
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, fallbackRows, format)
+		if err != nil {
+			t.Fatalf("empty-Bytes + String RowColJSON (%s) failed: %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+			if len(docs[0]) == 0 {
+				t.Fatalf("empty-Bytes + String RowColJSON (%s) empty TemplateV1 doc", format)
+			}
+		}
+		if got, want := string(jsonOut[0]), `{"id":1,"meta":{"ok":true}}`; got != want {
+			t.Fatalf("empty-Bytes + String RowColJSON (%s) got=%q want=%q", format, got, want)
+		}
+	}
+	// Estimators must also see the String payload length when Bytes is empty non-nil.
+	estFallback := computeRowSchemaBatchSlabEstimate(schema, fallbackRows, 16, true)
+	estBytes := computeRowSchemaBatchSlabEstimate(schema, [][]collections.RowValue{
+		{collections.RowInt64(1), {Bytes: []byte(`{"ok":true}`)}},
+	}, 16, true)
+	if estFallback.jsonMaxTotal != estBytes.jsonMaxTotal || estFallback.docMaxTotal != estBytes.docMaxTotal {
+		t.Fatalf("empty-Bytes + String estimator mismatch: got (jsonMax=%d, docMax=%d) want (%d, %d)",
+			estFallback.jsonMaxTotal, estFallback.docMaxTotal, estBytes.jsonMaxTotal, estBytes.docMaxTotal)
+	}
+	emptyNoStr := [][]collections.RowValue{
+		{collections.RowInt64(1), {Bytes: []byte{}, String: ""}},
+	}
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		if _, _, err := encodeRowSchemaValuesForTx(schema, emptyNoStr, format); err == nil {
+			t.Fatalf("expected error for empty Bytes with empty String (%s)", format)
+		}
+	}
+
+	// 2. Unmeasured oversized lookahead exclusion: 1 tiny row followed by 64
+	// JSON cells each containing a quoted string of 50,000 '<' characters
+	// (each expands to >300 KiB and takes a dedicated buffer). Lookahead for
+	// row 0's shared slab MUST skip rows whose upper bound > 256 KiB so row 0
+	// retains a tiny shared slab (NOT ~256 KiB of wasted prealloc budget).
+	bigEscJSON := []byte(`"` + strings.Repeat("<", 50000) + `"`)
+	rows := make([][]collections.RowValue, 65)
+	rows[0] = []collections.RowValue{collections.RowInt64(0), collections.RowJSON([]byte("1"))}
+	for i := 1; i < len(rows); i++ {
+		rows[i] = []collections.RowValue{collections.RowInt64(int64(i)), collections.RowJSON(bigEscJSON)}
+	}
+	est := computeRowSchemaBatchSlabEstimate(schema, rows, 16, true)
+	budget := rowSchemaJSONTotalPreallocCap
+	capRow0JSON := nextChunkCapForRows(schema.Columns, rows, 0, est, false, &budget, 0)
+	if capRow0JSON > 4096 {
+		t.Fatalf("tiny row 0 shared JSON slab prealloc=%d exceeds 4 KiB (unmeasured >256KiB candidates leaked into lookahead)", capRow0JSON)
+	}
+	if budget != rowSchemaJSONTotalPreallocCap-1 {
+		t.Fatalf("unmeasured >256KiB candidates consumed rawJSONBudget: remaining=%d want %d", budget, rowSchemaJSONTotalPreallocCap-1)
+	}
+
+	// End-to-end encode check: row 0 stays in a tiny slab while rows 1..64 get
+	// dedicated exact-sized buffers.
+	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, format)
+		if err != nil {
+			t.Fatalf("encode tiny+64x50K'<' (%s): %v", format, err)
+		}
+		jsonOut := docs
+		if format == collections.DocumentFormatTemplateV1 {
+			jsonOut = rawJSONs
+		}
+		if got, want := string(jsonOut[0]), `{"id":0,"meta":1}`; got != want {
+			t.Fatalf("(%s) row 0 got=%q want=%q", format, got, want)
+		}
+		if len(jsonOut[1]) <= rowSchemaOversizedRowThreshold || cap(jsonOut[1]) != len(jsonOut[1]) {
+			t.Fatalf("(%s) row 1 expected dedicated >256KiB exact slice, got len=%d cap=%d", format, len(jsonOut[1]), cap(jsonOut[1]))
+		}
+		if slicesAreContiguous(jsonOut[0], jsonOut[1]) {
+			t.Fatalf("(%s) row 0 unexpectedly shared slab with oversized row 1", format)
+		}
+	}
+}
+
 func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
 	schema := &collections.RowSchema{
 		Columns: []collections.RowColumnDef{

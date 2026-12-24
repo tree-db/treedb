@@ -2202,7 +2202,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			row []Expr
 			err error
 		)
-		if len(stmt.Rows) == 0 {
+		if len(stmt.Rows) < 2 {
 			row, err = p.parseExprRowExact(len(stmt.Columns), &stmt.hasCurrentTimestamp)
 		} else if len(stmt.Columns) > 0 {
 			row, err = p.parseExprRowSlab(&rowSlab, len(stmt.Columns), &stmt.hasCurrentTimestamp)
@@ -6743,7 +6743,7 @@ func (p *parser) parseValuesSource() (*SelectStmt, error) {
 			row []Expr
 			err error
 		)
-		if len(rows) == 0 {
+		if len(rows) < 2 {
 			row, err = p.parseExprRowExact(0, nil)
 		} else {
 			row, err = p.parseExprRowSlab(&rowSlab, len(rows[0]), nil)

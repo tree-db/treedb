@@ -337,6 +337,77 @@ func TestW6C2_InsertAndValuesRowSlabNoAliasingAndParseCacheHygiene(t *testing.T)
 		}
 	})
 
+	t.Run("two_row_insert_and_values_no_oversized_slab_retained", func(t *testing.T) {
+		// 2-row INSERT / VALUES cached in ParseCache must allocate exact per-row
+		// slices rather than retaining a 64-element (1024 B) chunk slab for row 2.
+		for _, tc := range []struct {
+			name   string
+			oneRow string
+			twoRow string
+		}{
+			{
+				name:   "insert_with_cols",
+				oneRow: `INSERT INTO t (a, b) VALUES (1, 2)`,
+				twoRow: `INSERT INTO t (a, b) VALUES (1, 2), (3, 4)`,
+			},
+			{
+				name:   "insert_no_cols",
+				oneRow: `INSERT INTO t VALUES (1, 2)`,
+				twoRow: `INSERT INTO t VALUES (1, 2), (3, 4)`,
+			},
+			{
+				name:   "values_source",
+				oneRow: `WITH c AS (SELECT 1) VALUES (1, 2)`,
+				twoRow: `WITH c AS (SELECT 1) VALUES (1, 2), (3, 4)`,
+			},
+		} {
+			stmt, err := parseSQL(tc.twoRow, true)
+			if err != nil {
+				t.Fatalf("%s: parseSQL: %v", tc.name, err)
+			}
+			var rows [][]Expr
+			if ins, ok := stmt.(*InsertStmt); ok {
+				rows = ins.Rows
+			} else {
+				rows = stmt.(*SelectStmt).Values
+			}
+			if len(rows) != 2 {
+				t.Fatalf("%s: rows=%d, want 2", tc.name, len(rows))
+			}
+			for i, r := range rows {
+				if len(r) != 2 || cap(r) != 2 {
+					t.Fatalf("%s: row %d len=%d cap=%d, want 2/2", tc.name, i, len(r), cap(r))
+				}
+			}
+			// Compare 2-row vs 1-row allocated bytes: exact storage for row 2 adds
+			// only ~64-80 B, whereas allocating a 64-elem []Expr slab adds >= 1024 B.
+			res1 := testing.Benchmark(func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					s, err := parseSQL(tc.oneRow, true)
+					if err != nil {
+						b.Fatal(err)
+					}
+					w6c2BenchStmtSink = s
+				}
+			})
+			res2 := testing.Benchmark(func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					s, err := parseSQL(tc.twoRow, true)
+					if err != nil {
+						b.Fatal(err)
+					}
+					w6c2BenchStmtSink = s
+				}
+			})
+			if delta := res2.AllocedBytesPerOp() - res1.AllocedBytesPerOp(); delta >= 256 {
+				t.Fatalf("%s: 2-row vs 1-row delta = %d B/op (1-row=%d, 2-row=%d), expected < 256 B/op without 64-elem slab",
+					tc.name, delta, res1.AllocedBytesPerOp(), res2.AllocedBytesPerOp())
+			}
+		}
+	})
+
 	t.Run("multi_row_insert_no_cross_row_aliasing", func(t *testing.T) {
 		const nRows = 1024
 		sqlStr := w6c2BuildInsertMultiRowSQL(nRows, true)

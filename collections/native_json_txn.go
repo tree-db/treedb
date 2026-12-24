@@ -86,6 +86,7 @@ type NativeJSONTxn struct {
 	rawStaged                  bool
 	structuredBSONUpdate       bool
 	pooled                     bool
+	multiBacking               *nativeJSONMultiBacking
 	lease                      *memtable.COWExternalLease
 	stageLeases                []*memtable.COWExternalLease
 	singleStageLease           [1]*memtable.COWExternalLease
@@ -100,16 +101,47 @@ type NativeJSONTxn struct {
 	failure                    error
 }
 
+const nativeJSONMultiPoolMaxCount = 4
+
+type nativeJSONMultiBacking struct {
+	bindings    []nativeJSONTxnBinding
+	stageLeases []*memtable.COWExternalLease
+	members     []commitlog.CompositeMutationMember
+	changes     []nativeJSONPrimaryChange
+}
+
 var nativeJSONTxnPool = sync.Pool{
 	New: func() any {
 		return new(NativeJSONTxn)
 	},
 }
 
+var nativeJSONMultiBackingPools = [nativeJSONMultiPoolMaxCount - 1]sync.Pool{
+	{New: func() any { return newNativeJSONMultiBacking(2) }},
+	{New: func() any { return newNativeJSONMultiBacking(3) }},
+	{New: func() any { return newNativeJSONMultiBacking(4) }},
+}
+
+func newNativeJSONMultiBacking(count int) *nativeJSONMultiBacking {
+	return &nativeJSONMultiBacking{
+		bindings:    make([]nativeJSONTxnBinding, count),
+		stageLeases: make([]*memtable.COWExternalLease, count),
+		members:     make([]commitlog.CompositeMutationMember, 0, count),
+		changes:     make([]nativeJSONPrimaryChange, count),
+	}
+}
+
 // Begin binds the collection's original logical incarnation and interpretation.
 // Close must be called on every outcome. Database.Close retains database ownership.
 func (m *NativeJSONManager) Begin(name string, additional ...string) (result *NativeJSONTxn, resultErr error) {
 	return m.begin(name, additional, false, false)
+}
+
+// beginPooled opens a pooled transaction for internal callers (such as
+// Transaction.commitNativeLocked) that never expose the handle externally and
+// terminate with a single final releasePooled() call.
+func (m *NativeJSONManager) beginPooled(name string, additional ...string) (*NativeJSONTxn, error) {
+	return m.begin(name, additional, false, true)
 }
 
 // beginPrepared shares the original opening and planner, but never checkpoints
@@ -177,7 +209,13 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 	if err != nil {
 		return nil, err
 	}
+	useMultiPool := pooled && count >= 2 && count <= nativeJSONMultiPoolMaxCount
 	charge := memtable.COWAllocationCharge(uint64(count)*uint64(unsafe.Sizeof(nativeJSONTxnBinding{}))) + memtable.COWAllocationCharge(uint64(count)*uint64(unsafe.Sizeof((*memtable.COWExternalLease)(nil)))) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeJSONTxn{}))) + memtable.COWAllocationCharge(uint64(count)*uint64(unsafe.Sizeof(txnhistory.Dependency{})))
+	if useMultiPool {
+		charge += memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeJSONMultiBacking{}))) +
+			memtable.COWAllocationCharge(uint64(count)*uint64(unsafe.Sizeof(commitlog.CompositeMutationMember{}))) +
+			memtable.COWAllocationCharge(uint64(count)*uint64(unsafe.Sizeof(nativeJSONPrimaryChange{})))
+	}
 	for i := 0; i < count; i++ {
 		charge += 2 * memtable.COWAllocationCharge(uint64(len(nameAt(i))))
 		for _, n := range valuelog.COWInspectionMetadataAllocationSizes() {
@@ -189,11 +227,11 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 		return nil, joinErrors(err, releaseNativeConditionalCore(core))
 	}
 	var t *NativeJSONTxn
-	if count == 1 && pooled {
+	if pooled && count <= nativeJSONMultiPoolMaxCount {
 		t = nativeJSONTxnPool.Get().(*NativeJSONTxn)
 		t.db = m.db
 		t.core = core
-		t.count = 1
+		t.count = count
 		t.lease = lease
 		t.charge = charge
 		t.pooled = true
@@ -205,8 +243,19 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 		t.stageLeases = t.singleStageLease[:1]
 		t.dependencies = t.inlineDeps[:0]
 		t.members = t.singleMember[:0]
+	} else if useMultiPool {
+		backing := nativeJSONMultiBackingPools[count-2].Get().(*nativeJSONMultiBacking)
+		t.multiBacking = backing
+		t.bindings = backing.bindings[:count]
+		t.stageLeases = backing.stageLeases[:count]
+		t.members = backing.members[:0]
+		t.dependencies = t.inlineDeps[:0]
 	} else {
-		t.dependencies = make([]txnhistory.Dependency, 0, count)
+		if count <= len(t.inlineDeps) {
+			t.dependencies = t.inlineDeps[:0]
+		} else {
+			t.dependencies = make([]txnhistory.Dependency, 0, count)
+		}
 		t.bindings = make([]nativeJSONTxnBinding, count)
 		t.stageLeases = make([]*memtable.COWExternalLease, count)
 	}
@@ -355,6 +404,97 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 		t.dependencies = next
 	}
 	t.dependencies = append(t.dependencies, txnhistory.Dependency{Namespace: namespace, Kind: kind, Key: bytes.Clone(id), End: bytes.Clone(end)})
+	return nil
+}
+
+// trackPointDependenciesBatch admits one dependency-slice growth (if needed)
+// and one contiguous key slab for all ids, performs a single COW lease Resize,
+// appends every point dependency, and returns the owned key slices.
+func (t *NativeJSONTxn) trackPointDependenciesBatch(namespace txnhistory.Namespace, kind txnhistory.EffectKind, ids [][]byte) ([][]byte, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	owned := make([][]byte, len(ids))
+	if err := t.trackPointDependenciesBatchInto(namespace, kind, len(ids), func(i int) []byte { return ids[i] }, owned); err != nil {
+		return nil, err
+	}
+	return owned, nil
+}
+
+func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Namespace, kind txnhistory.EffectKind, n int, idAt func(int) []byte, ownedDst [][]byte) error {
+	if n <= 0 {
+		return nil
+	}
+	if n > int(^uint(0)>>1)-len(t.dependencies) {
+		return memtable.ErrCOWCapacity
+	}
+	var totalIDBytes uint64
+	for i := 0; i < n; i++ {
+		idLen := uint64(len(idAt(i)))
+		if idLen > ^uint64(0)-totalIDBytes {
+			return memtable.ErrCOWCapacity
+		}
+		totalIDBytes += idLen
+	}
+	depSize := uint64(unsafe.Sizeof(txnhistory.Dependency{}))
+	needLen := len(t.dependencies) + n
+	newCap := cap(t.dependencies)
+	var backing uint64
+	if needLen > newCap {
+		if newCap > 0 && newCap <= int(^uint(0)>>1)/2 && newCap*2 > needLen {
+			newCap *= 2
+		} else {
+			newCap = needLen
+		}
+		if uint64(newCap) > ^uint64(0)/depSize {
+			return memtable.ErrCOWCapacity
+		}
+		backing = memtable.COWAllocationCharge(uint64(newCap) * depSize)
+	}
+	keySlabCharge := memtable.COWAllocationCharge(totalIDBytes)
+	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
+		return memtable.ErrCOWCapacity
+	}
+	if err := t.lease.Resize(t.charge + backing + keySlabCharge); err != nil {
+		return err
+	}
+	t.charge += backing + keySlabCharge
+	if needLen > cap(t.dependencies) {
+		next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
+		copy(next, t.dependencies)
+		t.dependencies = next
+	}
+	var keySlab []byte
+	if totalIDBytes > 0 {
+		if avail := len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed; avail >= 0 && totalIDBytes <= uint64(avail) {
+			start := t.inlinePrefetchIDsUsed
+			end := start + int(totalIDBytes)
+			keySlab = t.inlinePrefetchIDs[start:end:end]
+			t.inlinePrefetchIDsUsed = end
+		} else {
+			keySlab = make([]byte, totalIDBytes)
+		}
+	}
+	off := 0
+	for i := 0; i < n; i++ {
+		id := idAt(i)
+		var dst []byte
+		if len(id) > 0 {
+			dst = keySlab[off : off+len(id) : off+len(id)]
+			copy(dst, id)
+			off += len(id)
+		} else if id != nil {
+			dst = []byte{}
+		}
+		if i < len(ownedDst) {
+			ownedDst[i] = dst
+		}
+		t.dependencies = append(t.dependencies, txnhistory.Dependency{
+			Namespace: namespace,
+			Kind:      kind,
+			Key:       dst,
+		})
+	}
 	return nil
 }
 
@@ -825,7 +965,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		}
 	}
 	var rawGrowth int
-	var memberBuf [2]commitlog.CompositeMutationMember
+	var memberBuf [5]commitlog.CompositeMutationMember
 	var members []commitlog.CompositeMutationMember
 	if len(t.members)+1 <= len(memberBuf) {
 		members = memberBuf[:len(t.members)+1]
@@ -898,6 +1038,8 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	plan := &t.logicalGroup
 	if t.count <= len(plan.singleChange) {
 		plan.changes = plan.singleChange[:t.count]
+	} else if t.multiBacking != nil && len(t.multiBacking.changes) >= t.count {
+		plan.changes = t.multiBacking.changes[:t.count]
 	} else {
 		plan.changes = make([]nativeJSONPrimaryChange, t.count)
 	}
@@ -1018,7 +1160,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		// ownership, the original native descriptor is still cancelled below.
 		t.bindings[0].plan.custody = nil
 	}
-	var countCoordBuf [2]*collectionSchemaCoordinator
+	var countCoordBuf [4]*collectionSchemaCoordinator
 	var countCoords []*collectionSchemaCoordinator
 	if t.count <= len(countCoordBuf) {
 		countCoords = countCoordBuf[:t.count]
@@ -1219,39 +1361,58 @@ func (t *NativeJSONTxn) Close() error {
 	return err
 }
 
-// releasePooled closes t (if still open) and returns a single-binding pooled
-// transaction to nativeJSONTxnPool. Only internal one-shot owners that created
-// t via beginPreparedPooled and hold no remaining references may call this.
+// releasePooled closes t (if still open) and returns a pooled transaction (and
+// any 2..4-collection backing) to its pool. Only internal owners that created t
+// via beginPooled or beginPreparedPooled and hold no remaining references may
+// call this.
 func (t *NativeJSONTxn) releasePooled() error {
 	if t == nil {
 		return nil
 	}
 	err := t.Close()
-	if t.pooled && t.count == 1 {
-		admit0 := t.admitStage0
-		buf := t.updatePayloadBuf
-		muts := t.batchMutations
-		if cap(muts) > 64 {
-			muts = nil
-		} else if len(muts) > 0 {
-			clear(muts)
-			muts = muts[:0]
-		}
-		effs := t.batchEffects
-		if cap(effs) > 64 {
-			effs = nil
-		} else if len(effs) > 0 {
-			clear(effs)
-			effs = effs[:0]
-		}
-		*t = NativeJSONTxn{
-			admitStage0:      admit0,
-			updatePayloadBuf: buf,
-			batchMutations:   muts,
-			batchEffects:     effs,
-		}
-		nativeJSONTxnPool.Put(t)
+	t.mu.Lock()
+	if !t.pooled {
+		t.mu.Unlock()
+		return err
 	}
+	t.pooled = false
+	count := t.count
+	multi := t.multiBacking
+	t.multiBacking = nil
+	admit0 := t.admitStage0
+	buf := t.updatePayloadBuf
+	muts := t.batchMutations
+	if cap(muts) > 64 {
+		muts = nil
+	} else if len(muts) > 0 {
+		clear(muts)
+		muts = muts[:0]
+	}
+	effs := t.batchEffects
+	if cap(effs) > 64 {
+		effs = nil
+	} else if len(effs) > 0 {
+		clear(effs)
+		effs = effs[:0]
+	}
+	t.mu.Unlock()
+	if multi != nil {
+		clear(multi.bindings)
+		clear(multi.stageLeases)
+		clear(multi.members[:cap(multi.members)])
+		multi.members = multi.members[:0]
+		clear(multi.changes)
+		if count >= 2 && count <= nativeJSONMultiPoolMaxCount {
+			nativeJSONMultiBackingPools[count-2].Put(multi)
+		}
+	}
+	*t = NativeJSONTxn{
+		admitStage0:      admit0,
+		updatePayloadBuf: buf,
+		batchMutations:   muts,
+		batchEffects:     effs,
+	}
+	nativeJSONTxnPool.Put(t)
 	return err
 }
 

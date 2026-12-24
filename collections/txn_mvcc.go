@@ -3841,14 +3841,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if tx.beforeNativeBegin != nil {
 		tx.beforeNativeBegin()
 	}
-	ntx, err := tx.manager.nativeJSON.Begin(boundColNames[0], boundColNames[1:]...)
+	ntx, err := tx.manager.nativeJSON.beginPooled(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
 		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 			return false, ErrTxnConflict
 		}
 		return false, err
 	}
-	defer func() { _ = ntx.Close() }()
+	defer func() { _ = ntx.releasePooled() }()
 
 	// Close the ABA window between releasing txnCommitMu and nativeJSON.Begin:
 	// write keys are reserved in txnInFlightKeys and serializable scans stay

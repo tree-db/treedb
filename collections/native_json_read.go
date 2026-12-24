@@ -40,6 +40,7 @@ type NativeJSONRead struct {
 	lease                      *memtable.COWExternalLease
 	failure                    error
 	oneShot                    bool
+	scratchPooled              bool
 }
 
 type nativePhysicalEntryIntoReader interface {
@@ -582,6 +583,12 @@ func (r *NativeJSONRead) cursorReadLeaf() func(page.LeafLogPtr, []byte) ([]byte,
 	return r.readLeaf
 }
 
+var nativeDomainReadScratchPool = sync.Pool{
+	New: func() any {
+		return new(nativeDomainReadScratch)
+	},
+}
+
 // physicalScratch is private to this read scope and serialized by its owner.
 // Borrowed txn/import probes retain their original capture; only scratch owns
 // this independent receipt. No page storage is needed for a logical-source hit.
@@ -591,8 +598,9 @@ func (r *NativeJSONRead) physicalScratch() (*nativeDomainReadScratch, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.scratch = &nativeDomainReadScratch{}
+		r.scratch = nativeDomainReadScratchPool.Get().(*nativeDomainReadScratch)
 		r.scratchLease = lease
+		r.scratchPooled = true
 	}
 	return r.scratch, nil
 }
@@ -622,9 +630,18 @@ func (r *NativeJSONRead) lookupEntry(id []byte, copyValue bool) (node.LeafEntry,
 // detachScratch ends every scope alias before the independent receipt refunds.
 // It never closes a borrowed capture, including the original P1 txn core.
 func (r *NativeJSONRead) detachScratch() *memtable.COWExternalLease {
+	s := r.scratch
+	pooled := r.scratchPooled
 	r.scratch = nil
+	r.scratchPooled = false
 	lease := r.scratchLease
 	r.scratchLease = nil
+	if s != nil && pooled {
+		s.successor.EndLeafBatch()
+		s.leafRef = page.LeafLogPtr{}
+		s.leafValid = false
+		nativeDomainReadScratchPool.Put(s)
+	}
 	return lease
 }
 

@@ -808,8 +808,11 @@ func TestValueLogRewriteOffline_KeepsDefaultFrameCap(t *testing.T) {
 		t.Fatalf("ValueLogRewriteOffline: %v", err)
 	}
 	after := scanSnapshotValueLogFrames(t, dir)
-	if after.maxGroupedRaw <= rewriteBlockBatchZSTDMaxRawBytes {
-		t.Fatalf("expected ordinary ValueLogRewriteOffline to keep >256 KiB non-ZSTD frame, got %+v", after)
+	// CP6 (#1177, 6a802326): ValueLogRewriteOffline applies offlineDec.TargetFrameBytes
+	// unconditionally across codecs (128 KiB for GoalAuto at TierColdCompact), bounding
+	// grouped LZ4 frames to <= 128 KiB instead of keeping oversized >256 KiB frames.
+	if after.maxGroupedRaw <= 0 || after.maxGroupedRaw > 128<<10 {
+		t.Fatalf("expected ordinary ValueLogRewriteOffline to cap grouped LZ4 frames at 128 KiB, got %+v", after)
 	}
 	verifySnapshotLogicalParity(t, dir, opts, expected)
 }

@@ -101,7 +101,11 @@ func TestValueLogRawFrames_DurableSizingAndFallback(t *testing.T) {
 					}
 					if rawBytes > shape.target && count != 1 {
 						oversizedGrouped = true
-						if shape.name == "auto_block_reject_characterization" && !queued {
+						// CP5 (#1177, 81ec877e): unmeasured vlogCompressionAuto uses
+						// largePayloadBlockBootstrapRatio=0.92, so auto_raw_bypass (without a
+						// selector) enters the same unqueued block-reject grouping path as
+						// auto_block_reject_characterization.
+						if (shape.name == "auto_block_reject_characterization" || shape.name == "auto_raw_bypass") && !queued {
 							// Block bootstrap/rejection keeps its separate grouping policy.
 							// This is measured scope, not the chooser-selected raw path.
 							off += valuelog.HeaderSize + size

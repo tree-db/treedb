@@ -439,9 +439,11 @@ func TestBalancedZSTDDefaultTargetAppliesPointReadCap(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecZSTD, 256, 256, 64, false, 1000)
 	}
+	// CP5 (#1177, 81ec877e): valueLogBlockRawLimit bounds cold point-read decode
+	// work uniformly at 32 KiB across codecs (arbitrary 8 KiB ZSTD cliff retired).
 	rawLimit := db.valueLogBlockRawLimit(l, vlogWriteBlock, valuelog.BlockCodecZSTD, false)
-	if rawLimit != 8<<10 {
-		t.Fatalf("balanced ZSTD rawLimit=%d want %d", rawLimit, 8<<10)
+	if rawLimit != 32<<10 {
+		t.Fatalf("balanced ZSTD rawLimit=%d want %d", rawLimit, 32<<10)
 	}
 	k := db.chooseValueLogBlockWriteK(l, 128, 128*256, valuelog.BlockCodecZSTD)
 	if k < 1 || k > 16 {

@@ -318,12 +318,17 @@ func TestValueLogRewritePlan_CodecUpgradeToZSTD(t *testing.T) {
 		t.Fatalf("planOff codec upgrade = (%d, %d), want (0, 0)", planOff.CodecUpgradeSegments, planOff.CodecUpgradeBytes)
 	}
 
-	// 2. CodecUpgradeToZSTD=true: seg1, seg2 (MinLZ) + seg5 (stale) selected;
-	// seg3 (already ZSTD), seg4 (raw), seg6 (active highest seq in lane 0) excluded.
+	// 2. CodecUpgradeToZSTD=true under TierColdCompact (ObjectiveNetBytesCold):
+	// seg1, seg2 (MinLZ) + seg5 (stale) selected; seg3 (already ZSTD), seg4
+	// (raw), seg6 (active highest seq in lane 0) excluded.
+	// CP6 (#1177, 6a802326): at TierGen1WarmRewrite, GoalAuto uses
+	// ObjectiveBalanced where LZ4 legitimately beats MinLZ and ZSTD on this
+	// compressible pattern; cold ZSTD upgrades run at TierColdCompact.
 	planOn, err := d.ValueLogRewritePlan(context.Background(), ValueLogRewriteOnlineOptions{
 		MinSegmentStaleRatio: 0.30,
 		MinSegmentStaleBytes: 1,
 		CodecUpgradeToZSTD:   true,
+		compressionTier:      compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(on): %v", err)
@@ -354,6 +359,7 @@ func TestValueLogRewritePlan_CodecUpgradeToZSTD(t *testing.T) {
 		MinSegmentStaleBytes: 1,
 		MaxSourceSegments:    1,
 		CodecUpgradeToZSTD:   true,
+		compressionTier:      compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(top1): %v", err)
@@ -368,6 +374,7 @@ func TestValueLogRewritePlan_CodecUpgradeToZSTD(t *testing.T) {
 		MinSegmentStaleBytes: 1,
 		MaxSourceSegments:    2,
 		CodecUpgradeToZSTD:   true,
+		compressionTier:      compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(top2): %v", err)
@@ -382,6 +389,7 @@ func TestValueLogRewritePlan_CodecUpgradeToZSTD(t *testing.T) {
 		MinSegmentStaleBytes: 1,
 		ProtectedPaths:       []string{seg1Path},
 		CodecUpgradeToZSTD:   true,
+		compressionTier:      compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(protected): %v", err)
@@ -402,6 +410,7 @@ func TestValueLogRewritePlan_CodecUpgradeToZSTD(t *testing.T) {
 		MinSegmentStaleBytes: 1,
 		MinSegmentAge:        30 * time.Minute,
 		CodecUpgradeToZSTD:   true,
+		compressionTier:      compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(aged): %v", err)
@@ -471,8 +480,12 @@ func runCodecUpgradeOnlineTest(t *testing.T, usePrivateCOW bool) {
 	commitPointersToDB(t, d, keys, ptrs)
 	commitPointersToDB(t, d, activeKeys, activePtrs)
 
+	// CP6 (#1177, 6a802326): cold ZSTD codec upgrade runs at TierColdCompact
+	// (ObjectiveNetBytesCold); at TierGen1WarmRewrite GoalAuto uses
+	// ObjectiveBalanced where LZ4 legitimately wins over ZSTD.
 	opts := ValueLogRewriteOnlineOptions{
 		CodecUpgradeToZSTD: true,
+		compressionTier:    compresspolicy.TierColdCompact,
 	}
 	var stats ValueLogRewriteStats
 	if usePrivateCOW {
@@ -546,6 +559,7 @@ func runCodecUpgradeOnlineTest(t *testing.T, usePrivateCOW bool) {
 	// Second plan must return 0 candidates (no rewrite loop!).
 	plan2, err := d.ValueLogRewritePlan(context.Background(), ValueLogRewriteOnlineOptions{
 		CodecUpgradeToZSTD: true,
+		compressionTier:    compresspolicy.TierColdCompact,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewritePlan(2nd): %v", err)
@@ -1077,10 +1091,13 @@ func TestSelectRewriteSourceSegments_ZeroStaleCodecUpgradeTotalOrder(t *testing.
 		idC: sizeC,
 	}
 
+	// CP6 (#1177, 6a802326): run cold ZSTD upgrade selection at TierColdCompact
+	// (ObjectiveNetBytesCold) so idA selects ZSTD instead of warm-tier LZ4.
 	opts := ValueLogRewriteOnlineOptions{
 		RotateActiveSegments: true,
 		CodecUpgradeToZSTD:   true,
 		MaxSourceSegments:    1,
+		compressionTier:      compresspolicy.TierColdCompact,
 	}
 	// Run repeatedly across map-iteration orders to ensure deterministic selection of idA.
 	for iter := 0; iter < 32; iter++ {

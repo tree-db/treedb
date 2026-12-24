@@ -107,8 +107,11 @@ func TestAutoRewriteCompetition(t *testing.T) {
 		if rwDec.Counters.RequestedIntent == "" || rwDec.Counters.EffectiveIntent == "" || rwDec.Counters.WinnerCodec == "" || rwDec.Counters.SkipReason == "" {
 			t.Fatalf("missing bounded 5-key counters: %+v", rwDec.Counters)
 		}
-		if rwDec.Geometry.K < 1 || rwDec.ProbesRun < 2 {
-			t.Fatalf("expected valid geometry and multi-candidate probes, got geom=%+v probes=%d", rwDec.Geometry, rwDec.ProbesRun)
+		// CP6 (#1177, 6a802326): all legal candidates compete in one combined
+		// ProbeSegmentWithOptionsContext pass (ProbesRun == 1; matches
+		// TestValueLogRewrite_AllGoalsCompeteMeasuredBlockAndDictCandidates).
+		if rwDec.Geometry.K < 1 || rwDec.ProbesRun != 1 || rwDec.Competition.EligibleCount < 2 {
+			t.Fatalf("expected valid geometry and single combined multi-candidate probe, got geom=%+v probes=%d eligible=%d", rwDec.Geometry, rwDec.ProbesRun, rwDec.Competition.EligibleCount)
 		}
 		t.Logf("vector: winner=%v probes=%d sampled=%d raw=%d geom_k=%d counters=%+v",
 			rwDec.WinnerCodec, rwDec.ProbesRun, rwDec.SampledFrames, rwDec.RawBytes, rwDec.Geometry.K, rwDec.Counters)

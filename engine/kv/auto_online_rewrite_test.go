@@ -42,9 +42,10 @@ func TestAutoOnlineMaintenanceParity_PublicKV(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("ValueLogRewriteOnline: %v", err)
 	}
-	if rwStats.CompressionCounters.RequestedIntent == "" || rwStats.CompressionCounters.EffectiveIntent != "value_vlog:net_bytes_cold" || rwStats.CompressionCounters.WinnerCodec == "" || rwStats.CompressionCounters.SkipReason == "" {
+	if rwStats.CompressionCounters.RequestedIntent == "" || rwStats.CompressionCounters.EffectiveIntent != "value_vlog:balanced" || rwStats.CompressionCounters.WinnerCodec == "" || rwStats.CompressionCounters.SkipReason == "" {
 		_ = db.Close()
-		t.Fatalf("expected GoalAuto warm rewrite effective_intent=value_vlog:net_bytes_cold and bounded counters from public kv.ValueLogRewriteOnline, got %+v", rwStats.CompressionCounters)
+		// CP6 (#1177, 6a802326): GoalAuto at TierGen1WarmRewrite resolves to ObjectiveBalanced.
+		t.Fatalf("expected GoalAuto warm rewrite effective_intent=value_vlog:balanced and bounded counters from public kv.ValueLogRewriteOnline, got %+v", rwStats.CompressionCounters)
 	}
 	stats := db.Stats()
 	for _, key := range []string{
@@ -151,8 +152,10 @@ func TestAutoOnlineRewrite_NoSourceCountersAndGoalEffectiveIntents(t *testing.T)
 		goal CompressionGoal
 		want string
 	}{
-		{name: "auto_warm", goal: CompressionGoalAuto, want: "value_vlog:net_bytes_cold"},
-		{name: "write_speed_warm", goal: CompressionGoalWriteSpeed, want: "value_vlog:balanced"},
+		// CP6 (#1177, 6a802326): rewriteCompetitionObjective maps GoalAuto@Gen1 to
+		// balanced and GoalWriteSpeed@Gen1 to throughput_hot.
+		{name: "auto_warm", goal: CompressionGoalAuto, want: "value_vlog:balanced"},
+		{name: "write_speed_warm", goal: CompressionGoalWriteSpeed, want: "value_vlog:throughput_hot"},
 		{name: "read_latency", goal: CompressionGoalReadLatency, want: "value_vlog:throughput_hot"},
 		{name: "storage_dense", goal: CompressionGoalStorageDense, want: "value_vlog:net_bytes_cold"},
 	}

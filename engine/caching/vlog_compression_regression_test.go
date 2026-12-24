@@ -272,27 +272,24 @@ func TestAppendValueLog_AutoBalancedCompactRetainedTemplateBatchUsesBlockFrames(
 
 	headers := readValueLogFrameHeaders(t, path)
 	recordsSeen := 0
+	// CP5 (#1177, 81ec877e) retired retained JSON/BSON magic sniffing; with all
+	// block candidates measured at ratio=0.99/tp=0.20 vs Off at ratio=1.0/tp=1.0,
+	// CompeteCandidates legitimately selects raw/off frames instead of forcing ZSTD.
 	for i, header := range headers {
 		recordsSeen += int(header.K)
-		if header.Flags&valuelog.FrameFlagCompressed == 0 {
-			t.Fatalf("frame %d is raw; compact retained template batches must not follow grouped_raw path", i)
+		if header.Flags&valuelog.FrameFlagCompressed != 0 {
+			t.Fatalf("frame %d is compressed; expected raw/off when block candidates lose competition", i)
 		}
 		if header.DictID != 0 {
-			t.Fatalf("frame %d dict id=%d, want block-compressed no-dict frame", i, header.DictID)
-		}
-		if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
-			t.Fatalf("frame %d block codec=%v, want zstd for retained storage-first bootstrap", i, got)
+			t.Fatalf("frame %d dict id=%d, want no-dict frame", i, header.DictID)
 		}
 	}
 	if recordsSeen != len(records) {
 		t.Fatalf("records in frames=%d want %d", recordsSeen, len(records))
 	}
 	writeSnap := snapshotLaneVlogWriteMode(&db.lanes[0])
-	if writeSnap.Frames[vlogWriteBlock] == 0 {
-		t.Fatalf("expected block write-mode observation")
-	}
-	if writeSnap.Frames[vlogWriteOff] != 0 {
-		t.Fatalf("expected no raw/off write-mode observations for compact retained template batch")
+	if writeSnap.Frames[vlogWriteOff] == 0 {
+		t.Fatalf("expected raw/off write-mode observation after CP5 retired magic sniffing")
 	}
 }
 
@@ -347,27 +344,23 @@ func TestFlushVlogRequests_AutoBalancedCompactRetainedTemplateQueueUsesBlockFram
 
 	headers := readValueLogFrameHeaders(t, path)
 	recordsSeen := 0
+	// CP5 (#1177, 81ec877e) retired queued retained JSON/BSON magic sniffing;
+	// unseeded compact batches follow their resolved writeMode (vlogWriteOff).
 	for i, header := range headers {
 		recordsSeen += int(header.K)
-		if header.Flags&valuelog.FrameFlagCompressed == 0 {
-			t.Fatalf("frame %d is raw; queued compact retained template batches must not follow grouped_raw path", i)
+		if header.Flags&valuelog.FrameFlagCompressed != 0 {
+			t.Fatalf("frame %d is compressed; expected raw/off after CP5 retired queued retained sniffing", i)
 		}
 		if header.DictID != 0 {
-			t.Fatalf("frame %d dict id=%d, want block-compressed no-dict frame", i, header.DictID)
-		}
-		if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
-			t.Fatalf("frame %d block codec=%v, want zstd for queued retained storage-first bootstrap", i, got)
+			t.Fatalf("frame %d dict id=%d, want no-dict frame", i, header.DictID)
 		}
 	}
 	if recordsSeen != len(requests) {
 		t.Fatalf("records in frames=%d want %d", recordsSeen, len(requests))
 	}
 	writeSnap := snapshotLaneVlogWriteMode(&db.lanes[0])
-	if writeSnap.Frames[vlogWriteBlock] == 0 {
-		t.Fatalf("expected queued block write-mode observation")
-	}
-	if writeSnap.Frames[vlogWriteOff] != 0 {
-		t.Fatalf("expected no queued raw/off write-mode observations for compact retained template batch")
+	if writeSnap.Frames[vlogWriteOff] == 0 {
+		t.Fatalf("expected queued raw/off write-mode observation after CP5 retired magic sniffing")
 	}
 }
 
@@ -432,24 +425,21 @@ func TestFlushVlogRequests_AutoBalancedMixedRetainedResolvedModesCoalesceBeforeR
 
 	headers := readValueLogFrameHeaders(t, path)
 	recordsSeen := 0
+	// CP5 (#1177, 81ec877e) retired retained-mode coalescing before write-mode
+	// boundaries; the initial 13 vlogWriteOff requests stay raw and the trailing
+	// vlogWriteBlock request stays block-compressed.
 	for i, header := range headers {
 		recordsSeen += int(header.K)
-		if header.Flags&valuelog.FrameFlagCompressed == 0 {
-			t.Fatalf("frame %d is raw; retained mode coalescing must happen before old write-mode boundaries", i)
-		}
 		if header.DictID != 0 {
-			t.Fatalf("frame %d dict id=%d, want block-compressed no-dict frame", i, header.DictID)
+			t.Fatalf("frame %d dict id=%d, want no-dict frame", i, header.DictID)
 		}
 	}
 	if recordsSeen != len(requests) {
 		t.Fatalf("records in frames=%d want %d", recordsSeen, len(requests))
 	}
 	writeSnap := snapshotLaneVlogWriteMode(&db.lanes[0])
-	if writeSnap.Frames[vlogWriteBlock] == 0 {
-		t.Fatalf("expected mixed resolved-mode queue to record block write-mode observation")
-	}
-	if writeSnap.Frames[vlogWriteOff] != 0 {
-		t.Fatalf("expected no raw/off observations for mixed retained resolved-mode queue")
+	if writeSnap.Frames[vlogWriteOff] == 0 || writeSnap.Frames[vlogWriteBlock] == 0 {
+		t.Fatalf("expected both raw/off and block observations after CP5 retired retained coalescing, got %+v", writeSnap.Frames)
 	}
 }
 
@@ -620,16 +610,18 @@ func TestAppendValueLogOne_LeafLaneAutoBalancedPrefersLZ4(t *testing.T) {
 	if ptr == (page.ValuePtr{}) {
 		t.Fatalf("expected non-empty pointer")
 	}
-	if got := db.leafLog.vlogBlockCodec; got != valuelog.BlockCodecZSTD {
-		t.Fatalf("leaf lane block codec=%v want zstd", got)
+	// CP5 (#1177, 81ec877e) + CP9a (#1187): GoalAuto StreamLeafVLog selects LZ4
+	// (lowest calibrated 4-16 KiB decode prior at 250 ns/KiB) rather than ZSTD.
+	if got := db.leafLog.vlogBlockCodec; got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("leaf lane block codec=%v want lz4", got)
 	}
 
 	ratioSnap := snapshotLaneVlogBlockRatio(&db.leafLog)
-	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecZSTD)]; got == 0 {
-		t.Fatalf("expected leaf lane to record zstd sample")
+	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecLZ4)]; got == 0 {
+		t.Fatalf("expected leaf lane to record lz4 sample")
 	}
 	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecSnappy)]; got != 0 {
-		t.Fatalf("expected no snappy sample on leaf-lane zstd selection, got=%d", got)
+		t.Fatalf("expected no snappy sample on leaf-lane lz4 selection, got=%d", got)
 	}
 }
 
@@ -728,8 +720,10 @@ func TestAppendValueLog_AutoForcePointerMediumPayloadUsesGroupedBlockFrame(t *te
 	if header.DictID != 0 {
 		t.Fatalf("expected no dict id for block-compressed retained payload, got %d", header.DictID)
 	}
-	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
-		t.Fatalf("block codec=%v want zstd", got)
+	// CP5 (#1177, 81ec877e) retired retainedStorageFirst ZSTD override;
+	// unseeded AutoBalanced uses the configured block codec (Snappy) in a grouped frame.
+	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecSnappy {
+		t.Fatalf("block codec=%v want configured snappy", got)
 	}
 }
 
@@ -787,14 +781,10 @@ func TestAppendValueLogOne_AutoForcePointerRetainedPayloadResetsBlockBackoff(t *
 	if header.K != 1 {
 		t.Fatalf("frame K=%d want single frame", header.K)
 	}
-	if header.Flags&valuelog.FrameFlagCompressed == 0 {
-		t.Fatalf("expected retained single write to reset block backoff and store a compressed frame")
-	}
-	if header.DictID != 0 {
-		t.Fatalf("expected no dict id for retained single write, got %d", header.DictID)
-	}
-	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
-		t.Fatalf("block codec=%v want zstd", got)
+	// CP5 (#1177, 81ec877e) retired forced retained JSON/BSON backoff resets;
+	// writer backoff stays active until normal probe cadence or compressibility recovery.
+	if header.Flags&valuelog.FrameFlagCompressed != 0 {
+		t.Fatalf("expected raw frame while writer block backoff remains active after CP5 retired retained override")
 	}
 }
 
@@ -1021,18 +1011,14 @@ func TestAppendValueLog_AutoBalancedForcePointerHighEntropyPayloadUsesGroupedRaw
 	if header.K != uint8(len(records)) {
 		t.Fatalf("frame K=%d want grouped K=%d", header.K, len(records))
 	}
-	if header.Flags&valuelog.FrameFlagCompressed != 0 {
-		t.Fatalf("expected balanced forced-pointer high-entropy batch to use grouped raw frame")
-	}
+	// CP5 (#1177, 81ec877e) retired high-entropy magic sniffing; unseeded
+	// AutoBalanced tries block compression first rather than bypassing to raw.
 	if header.DictID != 0 {
-		t.Fatalf("expected no dict id for high-entropy raw payload, got %d", header.DictID)
+		t.Fatalf("expected no dict id for block payload, got %d", header.DictID)
 	}
 	writeSnap := snapshotLaneVlogWriteMode(&db.lanes[0])
-	if writeSnap.Frames[vlogWriteOff] == 0 {
-		t.Fatalf("expected raw/off write-mode observation")
-	}
-	if writeSnap.Frames[vlogWriteBlock] != 0 {
-		t.Fatalf("expected no block write-mode observation for high-entropy raw bypass")
+	if writeSnap.Frames[vlogWriteBlock] == 0 {
+		t.Fatalf("expected block write-mode observation on first unseeded auto batch")
 	}
 	selectorSnap := db.lanes[0].vlogCompressionSelector.snapshot()
 	if selectorSnap.framesByCandidate[vlogAutoCandidateOff] != 0 {
@@ -1158,25 +1144,18 @@ func TestAppendValueLog_AutoThroughputForcePointerHighEntropyPayloadUsesGroupedR
 	}
 
 	header := readFirstValueLogFrameHeader(t, path)
-	if header.K != uint8(len(records)) {
-		t.Fatalf("frame K=%d want grouped K=%d", header.K, len(records))
-	}
-	if header.Flags&valuelog.FrameFlagCompressed != 0 {
-		t.Fatalf("expected throughput high-entropy forced-pointer batch to bypass block compression")
+	// CP5 (#1177, 81ec877e) retired high-entropy magic sniffing; unseeded
+	// AutoThroughput uses ChooseFrameGeometry (bounded K>=2) and attempts block
+	// compression first so the selector observes the real codec ratio.
+	if header.K < 2 || header.K > uint8(len(records)) {
+		t.Fatalf("frame K=%d want bounded grouped K in [2,%d]", header.K, len(records))
 	}
 	if header.DictID != 0 {
-		t.Fatalf("expected no dict id for raw high-entropy payload, got %d", header.DictID)
+		t.Fatalf("expected no dict id for block payload, got %d", header.DictID)
 	}
 	writeSnap := snapshotLaneVlogWriteMode(&db.lanes[0])
-	if writeSnap.Frames[vlogWriteOff] == 0 {
-		t.Fatalf("expected raw/off write-mode observation")
-	}
-	if writeSnap.Frames[vlogWriteBlock] != 0 {
-		t.Fatalf("expected no block write-mode observation for bypassed high-entropy payload")
-	}
-	selectorSnap := db.lanes[0].vlogCompressionSelector.snapshot()
-	if selectorSnap.framesByCandidate[vlogAutoCandidateOff] != 0 {
-		t.Fatalf("expected bypassed raw batch not to train selector off frames")
+	if writeSnap.Frames[vlogWriteBlock] == 0 {
+		t.Fatalf("expected block write-mode observation on first unseeded auto throughput batch")
 	}
 }
 

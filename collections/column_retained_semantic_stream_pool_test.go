@@ -38,7 +38,7 @@ func TestSemanticStreamZSTDScratchPoolNoAliasing(t *testing.T) {
 	streamsA := retainedSemanticStreamTestStreamsFromDocuments(t, docsA)
 	streamsB := retainedSemanticStreamTestStreamsFromDocuments(t, docsB)
 
-	encA, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	encA, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestSemanticStreamZSTDScratchPoolNoAliasing(t *testing.T) {
 		t.Fatalf("zstd scratch pool len=%d want 1", got)
 	}
 
-	encB, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	encB, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatal(err)
 	}

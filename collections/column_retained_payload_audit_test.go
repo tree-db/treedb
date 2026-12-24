@@ -558,7 +558,12 @@ func TestColumnRetainedSemanticStreamV1StoredBlockZSTDWrapper2662(t *testing.T) 
 	if err != nil {
 		t.Fatalf("encode raw semantic-stream-v1 block: %v", err)
 	}
-	stored, err := encodeColumnRetainedSemanticStreamV1Block(documents)
+	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
+	if err != nil {
+		t.Fatalf("new zstd semantic-stream-v1 block encoder: %v", err)
+	}
+	defer encoder.close()
+	stored, err := encoder.encodeWithRawLimit(raw, maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes)
 	if err != nil {
 		t.Fatalf("encode stored semantic-stream-v1 block: %v", err)
 	}

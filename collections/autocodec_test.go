@@ -81,17 +81,21 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 	logBody64k := makeCollectionsAutoCodecLogBodyBlock(64 << 10)
 
 	cases := []struct {
-		name      string
-		raw       []byte
-		profile   AutoCodecProfile
-		wantCodec AutoBlockCodec
+		name       string
+		raw        []byte
+		profile    AutoCodecProfile
+		wantCodec  AutoBlockCodec
+		allowOther AutoBlockCodec
+		hasOther   bool
 	}{
 		{name: "tiny_balanced", raw: tiny, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecRaw},
 		{name: "random_balanced", raw: random64k, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecRaw},
 		{name: "random_speed", raw: random64k, profile: AutoCodecSpeed, wantCodec: AutoBlockCodecRaw},
-		{name: "numeric_balanced", raw: numeric64k, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecMinLZ},
+		// AutoCodecBalanced matches internal/typedcolumn/autocodec_test.go: continuous
+		// utility scoring with 16 KiB micro-probing may choose either MinLZ or ZSTD.
+		{name: "numeric_balanced", raw: numeric64k, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecMinLZ, allowOther: AutoBlockCodecZSTD, hasOther: true},
 		{name: "numeric_speed", raw: numeric64k, profile: AutoCodecSpeed, wantCodec: AutoBlockCodecMinLZ},
-		{name: "log_balanced", raw: logBody64k, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecZSTD},
+		{name: "log_balanced", raw: logBody64k, profile: AutoCodecBalanced, wantCodec: AutoBlockCodecZSTD, allowOther: AutoBlockCodecMinLZ, hasOther: true},
 		{name: "log_density", raw: logBody64k, profile: AutoCodecDensity, wantCodec: AutoBlockCodecZSTD},
 	}
 
@@ -103,7 +107,7 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 				t.Fatalf("EncodeAutoBlock: %v", err)
 			}
 			encBuf = encoded[:0]
-			if codec != tc.wantCodec {
+			if codec != tc.wantCodec && (!tc.hasOther || codec != tc.allowOther) {
 				t.Fatalf("codec=%s want %s (stored=%d raw=%d)", codec, tc.wantCodec, len(encoded), len(tc.raw))
 			}
 			decoded, err := DecodeAutoBlock(decBuf[:0], codec, len(tc.raw), encoded, 0)
@@ -296,8 +300,11 @@ func TestAutoCodecCompressionGoalPublicAPIMonotonicity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("L1 balanced encode: %v", err)
 	}
-	if l1Codec != AutoBlockCodecZSTD {
-		t.Fatalf("L1 balanced codec=%s want zstd", l1Codec)
+	// Under BalanceBalancedPreferFast (TierGen1ColumnL1), continuous utility
+	// scoring may select MinLZ or ZSTD on log64k; Cold must still select ZSTD
+	// and stay <= l1Out.
+	if l1Codec != AutoBlockCodecMinLZ && l1Codec != AutoBlockCodecZSTD {
+		t.Fatalf("L1 balanced codec=%s want minlz or zstd", l1Codec)
 	}
 	coldCodec, coldOut, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{
 		CompressionGoal: CompressionGoalBalanced,

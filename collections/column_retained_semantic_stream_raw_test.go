@@ -553,7 +553,7 @@ func TestPreparedSemanticStreamStoredBlockEncodingRejectsBeforeOutputAllocation(
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func TestPreparedSemanticStreamStoredBlockEncodingRejectsBeforeOutputAllocation(
 }
 
 func TestPreparedSemanticStreamMultiBlockOutputGrowthFitsReserve(t *testing.T) {
-	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatal(err)
 	}

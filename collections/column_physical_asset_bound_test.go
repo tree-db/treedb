@@ -81,7 +81,11 @@ func TestColumnPhysicalAssetEncodedUpperBoundSelectedProducer(t *testing.T) {
 		if err != nil || combined < int64(len(actual.Bytes)+len(rowImage))+locatorBytes {
 			t.Fatalf("combined actual producer=%d locator=%d bound=%d err=%v", len(actual.Bytes)+len(rowImage), locatorBytes, combined, err)
 		}
-		bound, err := typedcolumn.FP32ImageEncodedUpperBound(part.Part.Options, count, imageOpts)
+		// Use the pre-build publication bound: after BuildColumnPart runs, CP8
+		// auto-selection may rewrite the vector column's post-build definition
+		// to ByteSplit+MinLZ (CompressionSet=false), while FP32ImageEncodedUpperBound
+		// intentionally validates the strict pre-build Raw+None contract.
+		bound, err := typedColumnPublicationFP32EncodedBound(*cfg, count)
 		if err != nil {
 			t.Fatalf("actual selected options %+v image %+v: %v", part.Part.Options, imageOpts, err)
 		}

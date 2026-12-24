@@ -274,7 +274,25 @@ func TestColumnPrimaryRowLocatorRangePreparedInsert(t *testing.T) {
 	enableColumnRetainedPlacementCommandWAL(t, dir)
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
 	defer func() { _ = d.Close() }()
-	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
+	// Explicit MinLZ keeps typed granules inside prepared-insert eligibility
+	// (default TypedColumnTieredAutoCodec sets AutoCodec=true, which
+	// preparedTypedBatchHasZSTDGranule intentionally rejects).
+	cfg := &ColumnStoreConfig{
+		Enabled: true,
+		Columns: []ColumnStoreColumn{
+			{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerRowAsset},
+			{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		},
+		RetainedPayload:         ColumnRetainedPayloadNonColumn,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+		Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+		TypedColumnCompression:  TypedColumnCompressionMinLZ,
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg}}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col := openColumnRetainedPlacementCollection(t, d, "events")
 
 	for batchIdx := 0; batchIdx < 2; batchIdx++ {
 		ids := make([][]byte, 32)

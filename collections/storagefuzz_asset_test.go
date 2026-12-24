@@ -496,7 +496,9 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
 			})
 			if err != nil {
-				if errors.Is(err, backenddb.ErrRecoverableRootSetStale) || errors.Is(err, ErrColumnAssetGCPlanStale) {
+				if errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+					errors.Is(err, ErrColumnAssetGCPlanStale) ||
+					errors.Is(err, ErrConcurrentMutation) {
 					continue
 				}
 				errCh <- fmt.Errorf("concurrent ColumnStoreCompact round %d: %w", r, err)

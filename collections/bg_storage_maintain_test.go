@@ -3569,9 +3569,14 @@ func TestBgStorageMaintain_CoordinatorDefersBlockedMixedRewriteToLaterHook(t *te
 		t.Fatalf("expected coordinator to defer blocked rewrite and run subsequent hook: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
 	}
 
-	// Release the mutation lock and confirm the next coordinator pass rewrites
-	// the mixed segment cleanly.
+	// Release the mutation lock, confirm #1208 recorded rewrite backoff after
+	// the lock timeout, reset backoff (simulating retry window elapsed), and
+	// confirm the next coordinator pass rewrites the mixed segment cleanly.
 	releaseLock()
+	if !mgr.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseRewrite, "aa_mixed_locked") {
+		t.Fatalf("expected rewrite backoff to be recorded after lock timeout")
+	}
+	mgr.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseRewrite, "aa_mixed_locked")
 	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
 		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after lock release: %v", err)
 	}

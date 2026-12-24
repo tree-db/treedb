@@ -2999,6 +2999,15 @@ func resolveColumnRetainedSemanticStreamV1BlockCodecForConfig(cfg ColumnStoreCon
 		raw == ColumnStoreTypedColumnCompressionZSTD {
 		return raw
 	}
+	// Unnormalized configs with no explicit policy/goal/balance/profile match
+	// normalizeColumnStoreConfig's hot L0 default (TierGen0ColumnL0 -> MinLZ)
+	// and newColumnRetainedSemanticStreamV1StoredBlockEncoder().
+	if cfg.CompressionPolicy == TypedColumnCompressionPolicyDefault &&
+		cfg.BalanceProfile == CompressionBalanceAuto &&
+		cfg.CompressionGoal == CompressionGoalAuto &&
+		cfg.AutoCodecProfile == "" {
+		return TypedColumnCompressionMinLZ
+	}
 	intent, err := resolveTypedColumnAutoCodecIntent(cfg)
 	if err != nil {
 		return TypedColumnCompressionMinLZ

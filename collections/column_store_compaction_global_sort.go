@@ -6472,6 +6472,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	opts ColumnStoreCompactOptions,
 	initialStats ColumnStoreCompactStats,
 	closeStatePtr *func(),
+	mutationLockTimeout time.Duration,
 ) (ColumnStoreCompactStats, bool, error) {
 	stats := initialStats
 	if !columnStoreHasTypedColumnPartOwners(state.cfg) {
@@ -7796,6 +7797,19 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			StoragePolicy: locatorPolicy,
 		})
 	}
+	unlock, err := c.lockMutationWithOptionalTimeout(ctx, mutationLockTimeout)
+	if err != nil {
+		if publishResources != nil {
+			publishResources.Release()
+			publishResources = nil
+		}
+		_ = deltaIter.Close()
+		if locatorIter != nil {
+			_ = locatorIter.Close()
+		}
+		return stats, true, cleanupWave(err)
+	}
+	defer unlock.Unlock()
 	newSystemRoot, rootIDs, err := runTypedStorageCompactionPublish(
 		func() {
 			if publishResources != nil {

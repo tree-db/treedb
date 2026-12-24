@@ -51,6 +51,8 @@ type columnAssetRewriteOptions struct {
 	// mutationLockTimeout optionally bounds mutation-lock acquisition without
 	// bounding the subsequent rewrite copy or post-publication serving restore.
 	mutationLockTimeout time.Duration
+	// mutationLocked indicates the caller already holds domain.mutationMu.
+	mutationLocked bool
 	// evacuateUnknownSegments permits rewriting manifest-protected refs out of
 	// segments classified as Unknown (untracked dead prefix/gap bytes) when no
 	// integrity or completeness hazard exists. This lets CompactStorage
@@ -120,19 +122,6 @@ func (c *Collection) columnAssetRewriteWithOptions(ctx context.Context, opts col
 		if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 			return stats, err
 		}
-		lockCtx := ctx
-		var lockCancel context.CancelFunc
-		if opts.mutationLockTimeout > 0 {
-			lockCtx, lockCancel = autoMaintainBoundedSubContext(ctx, opts.mutationLockTimeout)
-		}
-		unlock, err := c.lockMutationWithContext(lockCtx)
-		if lockCancel != nil {
-			lockCancel()
-		}
-		if err != nil {
-			return stats, err
-		}
-		defer unlock.Unlock()
 	}
 	return c.columnAssetRewrite(ctx, opts)
 }
@@ -294,6 +283,17 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 	if err := ctx.Err(); err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
+	}
+	// Acquire domain.mutationMu only for the brief preflight + publish + catalog
+	// update critical section so foreground writes are never blocked across
+	// reachability planning or .tca segment copying.
+	if !opts.mutationLocked {
+		unlock, err := c.lockMutationWithOptionalTimeout(ctx, opts.mutationLockTimeout)
+		if err != nil {
+			stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
+			return stats, err
+		}
+		defer unlock.Unlock()
 	}
 	// This preflight still runs before the publish attempt. A stale copy remains
 	// a persistent GC orphan because pathname cleanup cannot prove that the

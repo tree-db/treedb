@@ -496,7 +496,46 @@ func TestNativeJSONTrackPointDependenciesBatchParityAndCOWRollback(t *testing.T)
 		t.Fatalf("expected ErrConcurrentModification on InsertBatch overlap, got %v", err)
 	}
 
-	// 3. Conflict-detection parity for UpdateBatch (both prefetched and non-prefetched fallback).
+	// 3a. Conflict-detection parity for prefetched multi-item UpdateBatch.
+	p1, err := mgr.nativeJSON.Begin("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := mgr.nativeJSON.Begin("items")
+	if err != nil {
+		_ = p1.Close()
+		t.Fatal(err)
+	}
+	if _, err := p1.UpdateBatch([]UpdateBatchItem{
+		{DocumentID: ids[4], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":104}`), true, nil }},
+		{DocumentID: ids[5], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":105}`), true, nil }},
+		{DocumentID: ids[6], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":106}`), true, nil }},
+	}); err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatal(err)
+	}
+	if got, want := len(p1.dependencies), 1+3; got != want {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatalf("prefetched UpdateBatch dependencies=%d want=%d", got, want)
+	}
+	if _, err := p2.UpdateBatch([]UpdateBatchItem{
+		{DocumentID: ids[5], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":205}`), true, nil }},
+	}); err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatal(err)
+	}
+	if err := p2.Commit(); err != nil {
+		_ = p1.Close()
+		t.Fatal(err)
+	}
+	if err := p1.Commit(); !errors.Is(err, backenddb.ErrConcurrentModification) {
+		t.Fatalf("expected ErrConcurrentModification on prefetched UpdateBatch overlap, got %v", err)
+	}
+
+	// 3b. Conflict-detection parity for non-prefetched multi-item UpdateBatch fallback.
 	u1, err := mgr.nativeJSON.Begin("items")
 	if err != nil {
 		t.Fatal(err)
@@ -506,11 +545,19 @@ func TestNativeJSONTrackPointDependenciesBatchParityAndCOWRollback(t *testing.T)
 		_ = u1.Close()
 		t.Fatal(err)
 	}
-	// Pre-touch one row in u1 so UpdateBatch exercises the non-prefetched batch-dependency path.
-	if _, err := u1.Get(ids[0]); err != nil {
+	// Stage an update to an unrelated row so g.rows.rows is non-empty and
+	// prefetchNativeBatchRows returns false, forcing the fallback batch path.
+	if _, err := u1.UpdateBatch([]UpdateBatchItem{
+		{DocumentID: ids[0], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":100}`), true, nil }},
+	}); err != nil {
 		_ = u1.Close()
 		_ = u2.Close()
 		t.Fatal(err)
+	}
+	if len(u1.bindings[0].rows.rows) == 0 {
+		_ = u1.Close()
+		_ = u2.Close()
+		t.Fatal("expected staged row in u1 to disable prefetch")
 	}
 	if _, err := u1.UpdateBatch([]UpdateBatchItem{
 		{DocumentID: ids[1], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":101}`), true, nil }},
@@ -520,6 +567,12 @@ func TestNativeJSONTrackPointDependenciesBatchParityAndCOWRollback(t *testing.T)
 		_ = u1.Close()
 		_ = u2.Close()
 		t.Fatal(err)
+	}
+	// Exact dependency count: 1 catalog + 1 initial row + 3 fallback batch rows.
+	if got, want := len(u1.dependencies), 1+1+3; got != want {
+		_ = u1.Close()
+		_ = u2.Close()
+		t.Fatalf("non-prefetched UpdateBatch fallback dependencies=%d want=%d", got, want)
 	}
 	if _, err := u2.UpdateBatch([]UpdateBatchItem{
 		{DocumentID: ids[2], Update: func([]byte) ([]byte, bool, error) { return []byte(`{"n":202}`), true, nil }},
@@ -533,17 +586,17 @@ func TestNativeJSONTrackPointDependenciesBatchParityAndCOWRollback(t *testing.T)
 		t.Fatal(err)
 	}
 	if err := u1.Commit(); !errors.Is(err, backenddb.ErrConcurrentModification) {
-		t.Fatalf("expected ErrConcurrentModification on UpdateBatch overlap, got %v", err)
+		t.Fatalf("expected ErrConcurrentModification on non-prefetched UpdateBatch overlap, got %v", err)
 	}
 
-	// 4. ErrCOWCapacity rollback on trackPointDependenciesBatch leaves dependencies and charge unchanged.
+	// 4. Inline-buffer zero-extra-COW-charge fast path & ErrCOWCapacity rollback on overflow.
 	txCap, err := mgr.nativeJSON.Begin("items")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ns := txCap.bindings[0].namespace()
-	depsBefore := len(txCap.dependencies)
-	chargeBefore := txCap.charge
+	depsInitial := len(txCap.dependencies)
+	chargeInitial := txCap.charge
 
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
@@ -555,9 +608,49 @@ func TestNativeJSONTrackPointDependenciesBatchParityAndCOWRollback(t *testing.T)
 		_ = txCap.Close()
 		t.Fatal(err)
 	}
-	batchIDs := make([][]byte, 32)
+
+	// 4a. Small batch fitting in both inlineDeps (cap 8) and inlinePrefetchIDs (256 B)
+	// must succeed with zero extra COW headroom and zero change to txCap.charge.
+	smallIDs := [][]byte{[]byte("in-0"), []byte("in-1"), []byte("in-2"), []byte("in-3")}
+	ownedSmall, err := txCap.trackPointDependenciesBatch(ns, txnhistory.PointEffect, smallIDs)
+	if err != nil {
+		blocker.Close()
+		_ = txCap.Close()
+		t.Fatalf("inline trackPointDependenciesBatch with zero headroom failed: %v", err)
+	}
+	if len(ownedSmall) != len(smallIDs) || len(txCap.dependencies) != depsInitial+len(smallIDs) || txCap.charge != chargeInitial {
+		blocker.Close()
+		_ = txCap.Close()
+		t.Fatalf("inline batch unexpected state: owned=%d deps=%d (want %d) charge=%d (want %d)",
+			len(ownedSmall), len(txCap.dependencies), depsInitial+len(smallIDs), txCap.charge, chargeInitial)
+	}
+	for i := range smallIDs {
+		if !bytes.Equal(ownedSmall[i], smallIDs[i]) {
+			blocker.Close()
+			_ = txCap.Close()
+			t.Fatalf("ownedSmall[%d]=%q want=%q", i, ownedSmall[i], smallIDs[i])
+		}
+	}
+
+	// 4b. Larger batch exceeding inline buffers must fail with ErrCOWCapacity and
+	// leave dependencies and charge unchanged. Re-saturate budget in case async
+	// COW cleanup reclaimed retired generations since 4a.
+	blocker.Close()
+	blocker, err = budget.AcquireExternal(0)
+	if err != nil {
+		_ = txCap.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes); err != nil {
+		blocker.Close()
+		_ = txCap.Close()
+		t.Fatal(err)
+	}
+	depsBefore := len(txCap.dependencies)
+	chargeBefore := txCap.charge
+	batchIDs := make([][]byte, 2048)
 	for i := range batchIDs {
-		batchIDs[i] = []byte(fmt.Sprintf("cap-key-%04d", i))
+		batchIDs[i] = []byte(fmt.Sprintf("cap-key-%04d-padding-to-exceed-any-async-reclaim-headroom", i))
 	}
 	owned, err := txCap.trackPointDependenciesBatch(ns, txnhistory.PointEffect, batchIDs)
 	if !errors.Is(err, memtable.ErrCOWCapacity) || owned != nil {

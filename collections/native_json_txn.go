@@ -451,14 +451,20 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		}
 		backing = memtable.COWAllocationCharge(uint64(newCap) * depSize)
 	}
-	keySlabCharge := memtable.COWAllocationCharge(totalIDBytes)
+	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
+	var keySlabCharge uint64
+	if !useInlineKeys {
+		keySlabCharge = memtable.COWAllocationCharge(totalIDBytes)
+	}
 	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
 	}
-	if err := t.lease.Resize(t.charge + backing + keySlabCharge); err != nil {
-		return err
+	if backing+keySlabCharge != 0 {
+		if err := t.lease.Resize(t.charge + backing + keySlabCharge); err != nil {
+			return err
+		}
+		t.charge += backing + keySlabCharge
 	}
-	t.charge += backing + keySlabCharge
 	if needLen > cap(t.dependencies) {
 		next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
 		copy(next, t.dependencies)
@@ -466,7 +472,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 	}
 	var keySlab []byte
 	if totalIDBytes > 0 {
-		if avail := len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed; avail >= 0 && totalIDBytes <= uint64(avail) {
+		if useInlineKeys {
 			start := t.inlinePrefetchIDsUsed
 			end := start + int(totalIDBytes)
 			keySlab = t.inlinePrefetchIDs[start:end:end]

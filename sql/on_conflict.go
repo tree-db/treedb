@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -775,6 +776,43 @@ func equalRowSchemaCols(a []collections.RowColumnDef, schema *collections.RowSch
 	return true
 }
 
+const (
+	onConflictRetryBaseBackoff = 250 * time.Microsecond
+	onConflictRetryMaxBackoff  = 25 * time.Millisecond
+)
+
+// onConflictRetryBackoff returns an exponential half-jittered backoff in
+// [limit/2, limit] (capped at onConflictRetryMaxBackoff) to avoid lockstep
+// retry storms across contending autocommit writers.
+func onConflictRetryBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	limit := onConflictRetryBaseBackoff
+	for i := 0; i < attempt && limit < onConflictRetryMaxBackoff; i++ {
+		limit *= 2
+	}
+	if limit > onConflictRetryMaxBackoff {
+		limit = onConflictRetryMaxBackoff
+	}
+	half := limit / 2
+	return half + time.Duration(rand.Int64N(int64(limit-half)+1))
+}
+
+func waitOnConflictRetryBackoff(ctx context.Context, attempt, maxRetries int) error {
+	if attempt+1 >= maxRetries {
+		return nil
+	}
+	timer := time.NewTimer(onConflictRetryBackoff(attempt))
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // execInsertOnConflictAutocommitCore executes an autocommit INSERT ... ON CONFLICT
 // with optimistic conflict retries. It pins the statement clock once and memoizes
 // prepared INSERT rows (including volatile defaults and auto-IDs) and DO UPDATE
@@ -811,6 +849,13 @@ func execInsertOnConflictAutocommitCore(
 		n, target, rows, err := execInsertOnConflictInTxWithTarget(ctx, nil, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
 		if err != nil {
 			_ = tx.Abort()
+			if errors.Is(err, collections.ErrTxnConflict) {
+				consecutiveUntargetedUnique = 0
+				if bErr := waitOnConflictRetryBackoff(ctx, attempt, maxConflictRetries); bErr != nil {
+					return 0, nil, bErr
+				}
+				continue
+			}
 			return 0, nil, err
 		}
 		if beforeCommitHook != nil {
@@ -838,15 +883,8 @@ func execInsertOnConflictAutocommitCore(
 			consecutiveUntargetedUnique = 0
 		}
 		if retryable {
-			if attempt+1 < maxConflictRetries {
-				backoff := time.Duration(1+attempt%8) * 500 * time.Microsecond
-				timer := time.NewTimer(backoff)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return 0, nil, ctx.Err()
-				case <-timer.C:
-				}
+			if bErr := waitOnConflictRetryBackoff(ctx, attempt, maxConflictRetries); bErr != nil {
+				return 0, nil, bErr
 			}
 			continue
 		}

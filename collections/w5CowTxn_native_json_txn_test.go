@@ -918,3 +918,130 @@ func TestW5CowTxnNativeJSONTxnSlabVsSeparateCopyTightCOW(t *testing.T) {
 		t.Fatalf("leaked COW stats after close: %+v", st)
 	}
 }
+
+func TestW5CowTxnNativeJSONTxnDeleteBatchUneven256And512KeysTightCOW(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "del_uneven")
+
+	id256 := []byte(strings.Repeat("a", 256))
+	id512 := []byte(strings.Repeat("b", 512))
+	seed, err := mgr.nativeJSON.Begin("del_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.InsertBatch([][]byte{id256, id512}, [][]byte{[]byte(`{"n":1}`), []byte(`{"n":2}`)}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify trackPointDependenciesBatchInto charges ONLY 512 B (256 B inline +
+	// 512 B separate copy) rather than COWAllocationCharge(768) = 1024 B!
+	txDep, err := mgr.nativeJSON.Begin("del_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := txDep.bindings[0].namespace()
+	initDepCharge := txDep.charge
+	callIDs := [][]byte{bytes.Clone(id256), bytes.Clone(id512)}
+	owned, err := txDep.trackPointDependenciesBatch(ns, txnhistory.PointEffect, callIDs)
+	if err != nil {
+		_ = txDep.Close()
+		t.Fatal(err)
+	}
+	depDelta := txDep.charge - initDepCharge
+	wantMaxDepDelta := memtable.COWAllocationCharge(512)
+	if depDelta > wantMaxDepDelta {
+		_ = txDep.Close()
+		t.Fatalf("uneven 256+512 dep charge=%d > inline+separate %d (slab charge=%d)",
+			depDelta, wantMaxDepDelta, memtable.COWAllocationCharge(768))
+	}
+	// Mutate caller IDs to verify isolation for both the inline 256 B and heap 512 B keys.
+	callIDs[0][0] ^= 0xff
+	callIDs[1][0] ^= 0xff
+	if !bytes.Equal(owned[0], id256) || !bytes.Equal(owned[1], id512) {
+		_ = txDep.Close()
+		t.Fatalf("hybrid inline+separate dependency keys aliased caller slices")
+	}
+	if err := txDep.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify DeleteBatchFrom with the uneven 256 B + 512 B keys succeeds under
+	// tight headroom where a 1024 B slab charge (extra +512 B) would fail.
+	txProbe, err := mgr.nativeJSON.Begin("del_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initProbeTx := txProbe.charge
+	if removed, err := txProbe.DeleteBatch([][]byte{id256, id512}); err != nil || removed != 2 {
+		_ = txProbe.Close()
+		t.Fatalf("probe DeleteBatch = (%d, %v), want (2, nil)", removed, err)
+	}
+	probeTxDelta := txProbe.charge - initProbeTx
+	probeStageCharge := txProbe.bindings[0].stageCharge
+	if probeTxDelta > wantMaxDepDelta {
+		_ = txProbe.Close()
+		t.Fatalf("DeleteBatch tx.charge delta=%d > %d (did not use inline+separate)", probeTxDelta, wantMaxDepDelta)
+	}
+	if err := txProbe.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	remainingHeadroom := func() uint64 {
+		st := budget.Stats()
+		lim := budget.Limits()
+		rem := lim.MaxInFlightBytes - st.ReservedBytes
+		if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+			rem = r
+		}
+		if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+			if r := lim.MaxRetiredBytes - used; r < rem {
+				rem = r
+			}
+		} else {
+			rem = 0
+		}
+		return rem
+	}
+
+	txTight, err := mgr.nativeJSON.Begin("del_uneven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime stageLeases[0] with one tiny row touch? Not needed if we reserve
+	// exact probeTxDelta + COWAllocationCharge(probeStageCharge) + 64 (< +512 slab penalty).
+	slabPenalty := memtable.COWAllocationCharge(768) - memtable.COWAllocationCharge(512)
+	slack := slabPenalty / 2
+	if slack > 128 {
+		slack = 128
+	}
+	exactNeed := probeTxDelta + memtable.COWAllocationCharge(probeStageCharge) + memtable.COWAllocationCharge(24)
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(remainingHeadroom() - (exactNeed + slack)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	removed, err := txTight.DeleteBatch([][]byte{id256, id512})
+	blocker.Close()
+	if err != nil || removed != 2 {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget uneven 256+512 DeleteBatch = (%d, %v), want (2, nil)", removed, err)
+	}
+	if err := txTight.Commit(); err != nil {
+		t.Fatalf("tight-budget uneven 256+512 DeleteBatch Commit failed: %v", err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}

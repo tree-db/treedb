@@ -557,9 +557,46 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 	}
 	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
 	useSlabKeys := !useInlineKeys && totalIDBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
+	useHybridSeparate := false
 	var keySlabCharge uint64
 	if !useInlineKeys && !useSlabKeys {
-		keySlabCharge = memtable.COWAllocationCharge(totalIDBytes)
+		slabCharge := memtable.COWAllocationCharge(totalIDBytes)
+		// Compare a single heap slab against greedy inline + existing-slab +
+		// separate per-key copies so uneven keys (e.g. 256 B inline + 512 B
+		// heap = 512 B vs 1024 B slab) never overcharge under tight budgets.
+		inlineRem := 0
+		if t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) {
+			inlineRem = len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed
+		}
+		slabRem := cap(t.depKeySlab) - len(t.depKeySlab)
+		var sepCharge uint64
+		sepOverflow := false
+		for i := 0; i < n; i++ {
+			idLen := len(idAt(i))
+			if idLen == 0 {
+				continue
+			}
+			if idLen <= inlineRem {
+				inlineRem -= idLen
+				continue
+			}
+			if idLen <= slabRem {
+				slabRem -= idLen
+				continue
+			}
+			c := memtable.COWAllocationCharge(uint64(idLen))
+			if c > ^uint64(0)-sepCharge {
+				sepOverflow = true
+				break
+			}
+			sepCharge += c
+		}
+		if !sepOverflow && sepCharge < slabCharge {
+			keySlabCharge = sepCharge
+			useHybridSeparate = true
+		} else {
+			keySlabCharge = slabCharge
+		}
 	}
 	if keySlabCharge > ^uint64(0)-backing || backing+keySlabCharge > ^uint64(0)-t.charge {
 		return memtable.ErrCOWCapacity
@@ -574,6 +611,38 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 		next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
 		copy(next, t.dependencies)
 		t.dependencies = next
+	}
+	if useHybridSeparate {
+		for i := 0; i < n; i++ {
+			id := idAt(i)
+			var dst []byte
+			if len(id) > 0 {
+				if t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && len(id) <= len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed {
+					start := t.inlinePrefetchIDsUsed
+					end := start + len(id)
+					dst = t.inlinePrefetchIDs[start:end:end]
+					copy(dst, id)
+					t.inlinePrefetchIDsUsed = end
+				} else if len(id) <= cap(t.depKeySlab)-len(t.depKeySlab) {
+					start := len(t.depKeySlab)
+					t.depKeySlab = append(t.depKeySlab, id...)
+					dst = t.depKeySlab[start:len(t.depKeySlab):len(t.depKeySlab)]
+				} else {
+					dst = bytes.Clone(id)
+				}
+			} else if id != nil {
+				dst = []byte{}
+			}
+			if i < len(ownedDst) {
+				ownedDst[i] = dst
+			}
+			t.dependencies = append(t.dependencies, txnhistory.Dependency{
+				Namespace: namespace,
+				Kind:      kind,
+				Key:       dst,
+			})
+		}
+		return nil
 	}
 	var keySlab []byte
 	if totalIDBytes > 0 {

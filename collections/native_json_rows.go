@@ -1941,49 +1941,53 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}, trackedIDs); err != nil {
 		return err
 	}
-	// Count only incoming IDs absent from the existing sorted overlay so
-	// reinserting deleted overlay entries never forces unnecessary row growth.
-	newRows := len(trackedIDs)
-	if len(g.rows.rows) > 0 {
-		newRows = 0
-		existing := g.rows.rows
-		j := 0
-		for _, id := range trackedIDs {
-			for j < len(existing) && bytes.Compare(existing[j].id, id) < 0 {
-				j++
+	if len(g.rows.rows)+len(trackedIDs) > cap(g.rows.rows) {
+		// Count only incoming IDs absent from the existing sorted overlay so
+		// reinserting deleted overlay entries never forces unnecessary row growth.
+		// Skip the scan in O(1) when the overlay is empty or every incoming ID
+		// sorts strictly after the last existing overlay row.
+		newRows := len(trackedIDs)
+		if len(g.rows.rows) > 0 && bytes.Compare(g.rows.rows[len(g.rows.rows)-1].id, trackedIDs[0]) >= 0 {
+			newRows = 0
+			existing := g.rows.rows
+			j := 0
+			for _, id := range trackedIDs {
+				for j < len(existing) && bytes.Compare(existing[j].id, id) < 0 {
+					j++
+				}
+				if j < len(existing) && bytes.Equal(existing[j].id, id) {
+					j++
+					continue
+				}
+				newRows++
 			}
-			if j < len(existing) && bytes.Equal(existing[j].id, id) {
-				j++
-				continue
-			}
-			newRows++
 		}
-	}
-	needRows := len(g.rows.rows) + newRows
-	if needRows > cap(g.rows.rows) {
-		if cap(g.rows.rows) == 0 && needRows <= len(g.rows.inlineRows) {
-			g.rows.rows = g.rows.inlineRows[:0]
-		} else {
-			rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-			targetCap := needRows
-			if curCap := cap(g.rows.rows); curCap > 0 && curCap <= maxInt/2 && curCap*2 > targetCap {
-				targetCap = curCap * 2
-			}
-			if uint64(targetCap) <= ^uint64(0)/rowSize {
-				if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); admitErr == nil {
-					next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
-					copy(next, g.rows.rows)
-					g.rows.rows = next
-				} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) && uint64(needRows) <= ^uint64(0)/rowSize {
-					if exactErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(needRows)*rowSize)); exactErr == nil {
-						next := make([]nativeJSONRow, len(g.rows.rows), needRows)
+		needRows := len(g.rows.rows) + newRows
+		if needRows > cap(g.rows.rows) {
+			if cap(g.rows.rows) == 0 && needRows <= len(g.rows.inlineRows) {
+				g.rows.rows = g.rows.inlineRows[:0]
+			} else {
+				rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
+				targetCap := needRows
+				if curCap := cap(g.rows.rows); curCap > 0 && curCap <= maxInt/2 && curCap*2 > targetCap {
+					targetCap = curCap * 2
+				}
+				if uint64(targetCap) <= ^uint64(0)/rowSize {
+					if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); admitErr == nil {
+						next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
 						copy(next, g.rows.rows)
 						g.rows.rows = next
-					} else if !errors.Is(exactErr, memtable.ErrCOWCapacity) {
-						return exactErr
+					} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) && uint64(needRows) <= ^uint64(0)/rowSize {
+						if exactErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(needRows)*rowSize)); exactErr == nil {
+							next := make([]nativeJSONRow, len(g.rows.rows), needRows)
+							copy(next, g.rows.rows)
+							g.rows.rows = next
+						} else if !errors.Is(exactErr, memtable.ErrCOWCapacity) {
+							return exactErr
+						}
+					} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
+						return admitErr
 					}
-				} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
-					return admitErr
 				}
 			}
 		}

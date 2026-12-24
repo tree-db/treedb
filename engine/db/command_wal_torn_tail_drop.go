@@ -1,0 +1,354 @@
+package db
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/stableio"
+	"treedb.dev/internal/valuelog"
+)
+
+// TornDurableWALDropWarning explains the inherent ambiguity of dropping a
+// terminal torn durable WAL record: from the WAL alone, recovery cannot
+// distinguish an unacknowledged in-flight write from a torn or damaged
+// acknowledged commit at the tail.
+const TornDurableWALDropWarning = "WARNING: dropping a terminal torn durable WAL record may discard an acknowledged commit if the tear occurred after acknowledgement; a backup copy of the removed bytes is preserved."
+
+// ErrNoTerminalTornDurableWALTail is returned by
+// InspectTerminalTornDurableWALRecord and DropTerminalTornDurableWALRecord when
+// the WAL does not have a terminal torn durable record blocking recovery.
+var ErrNoTerminalTornDurableWALTail = errors.New("treedb: no terminal torn durable WAL tail found")
+
+// TornDurableWALDropPlan describes the single terminal torn durable WAL record
+// identified by a read-only inspection.
+type TornDurableWALDropPlan struct {
+	Segment         string
+	SegmentPath     string
+	LSN             uint64
+	DurableFrontier uint64
+	AppliedLSN      uint64
+	StartOffset     int64
+	EndOffset       int64
+	PhysicalStart   int64
+	PhysicalEnd     int64
+	RemovedBytes    int64
+	IsFixedWAL      bool
+	Warning         string
+}
+
+// TornDurableWALDropResult reports the exact terminal torn durable WAL record
+// removed by DropTerminalTornDurableWALRecord and the backup file preserving
+// the removed raw bytes.
+type TornDurableWALDropResult struct {
+	Segment         string
+	SegmentPath     string
+	LSN             uint64
+	DurableFrontier uint64
+	AppliedLSN      uint64
+	StartOffset     int64
+	EndOffset       int64
+	PhysicalStart   int64
+	PhysicalEnd     int64
+	RemovedBytes    int64
+	IsFixedWAL      bool
+	BackupPath      string
+	Warning         string
+}
+
+// InspectTerminalTornDurableWALRecord inspects the database WAL read-only and
+// reports the single terminal torn durable record if and only if it is the sole
+// recovery blocker strictly above the durable frontier with no higher LSN in
+// any segment. It never mutates storage.
+func InspectTerminalTornDurableWALRecord(opts Options) (*TornDurableWALDropPlan, error) {
+	if opts.Dir == "" {
+		return nil, errors.New("db dir required")
+	}
+	lockPath := filepath.Join(opts.Dir, "LOCK")
+	var lock *lockfile.Lock
+	if l, err := lockfile.AcquireShared(lockPath); err == nil {
+		lock = l
+		defer func() { _ = lock.Close() }()
+	} else if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, lockfile.ErrUnsupported)) {
+		return nil, err
+	}
+	plan, _, err := inspectTerminalTornDurableWALRecordLocked(opts)
+	if err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+// DropTerminalTornDurableWALRecord is an explicit, never-automatic escape hatch
+// for a single terminal torn durable WAL record strictly above DurableFrontier.
+//
+// It acquires the exclusive database lock, inspects the WAL read-only first,
+// refuses without mutating anything if any segment contains a higher LSN, if
+// damage is at or below DurableFrontier, if any other recovery blocker exists,
+// or if there is no terminal torn durable tail. Before mutating the segment, it
+// writes and fsyncs an exact backup copy of the removed raw bytes to
+// backupPath, truncates/clears only the terminal torn durable record, and syncs
+// both the segment and the WAL directory.
+func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDurableWALDropResult, error) {
+	if opts.Dir == "" {
+		return nil, errors.New("db dir required")
+	}
+	if backupPath == "" {
+		return nil, fmt.Errorf("%w: backupPath required", os.ErrInvalid)
+	}
+	lock, err := lockfile.Acquire(filepath.Join(opts.Dir, "LOCK"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = lock.Close() }()
+
+	plan, raw, err := inspectTerminalTornDurableWALRecordLocked(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := writeAndSyncTornTailBackup(backupPath, raw); err != nil {
+		return nil, err
+	}
+
+	walDir := WALDirPath(opts.Dir)
+	if err := truncateAndSyncCommandWALV2(walDir, plan.SegmentPath, plan.StartOffset, commandWALV2TruncatePlan{
+		pathMode:      commandWALV2TruncateRetained,
+		retainedFloor: plan.StartOffset,
+	}); err != nil {
+		return nil, err
+	}
+	if err := syncDeletionNamespaceDirectory(walDir, durabilitycut.ResourceCommandWAL); err != nil {
+		return nil, err
+	}
+
+	return &TornDurableWALDropResult{
+		Segment:         plan.Segment,
+		SegmentPath:     plan.SegmentPath,
+		LSN:             plan.LSN,
+		DurableFrontier: plan.DurableFrontier,
+		AppliedLSN:      plan.AppliedLSN,
+		StartOffset:     plan.StartOffset,
+		EndOffset:       plan.EndOffset,
+		PhysicalStart:   plan.PhysicalStart,
+		PhysicalEnd:     plan.PhysicalEnd,
+		RemovedBytes:    plan.RemovedBytes,
+		IsFixedWAL:      plan.IsFixedWAL,
+		BackupPath:      backupPath,
+		Warning:         TornDurableWALDropWarning,
+	}, nil
+}
+
+func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDropPlan, []byte, error) {
+	appliedLSN, frameCipher, err := readRecoveredAppliedCommandLSN(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	segments, err := listRecoverySegmentsWithOptions(opts.Dir, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	physicalFrames, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, appliedLSN, opts.WALMaxSegmentBytes, frameCipher, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ridMap map[uint64]page.ValuePtr
+	needsRIDMap := false
+	for i := range physicalFrames {
+		if len(physicalFrames[i].RequiredRIDs) != 0 {
+			needsRIDMap = true
+			break
+		}
+	}
+	if needsRIDMap {
+		ridMap, err = scanValueLogSegmentsWithCipher(segments, opts.ValueLog.DictLookup, frameCipher)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	hasRID := func(rid uint64) bool {
+		_, ok := ridMap[rid]
+		return ok
+	}
+
+	_, err = classifyCommandWALV2Frames(physicalFrames, appliedLSN, hasRID)
+	if err == nil {
+		return nil, nil, ErrNoTerminalTornDurableWALTail
+	}
+	var tornErr *CommandWALTornDurableTailError
+	if !errors.As(err, &tornErr) {
+		return nil, nil, err
+	}
+	if tornErr.LSN <= tornErr.DurableFrontier || tornErr.LSN <= appliedLSN {
+		return nil, nil, fmt.Errorf("%w: torn durable record lsn=%d is not strictly above durable_frontier=%d applied=%d", commitlog.ErrCorrupt, tornErr.LSN, tornErr.DurableFrontier, appliedLSN)
+	}
+	if tornErr.SegmentPath == "" {
+		return nil, nil, fmt.Errorf("%w: torn durable record missing segment path", commitlog.ErrCorrupt)
+	}
+
+	// Verify no segment contains a higher LSN and isolate the exact single
+	// terminal torn durable frame.
+	matchIdx := -1
+	for i := range physicalFrames {
+		f := &physicalFrames[i]
+		if f.Envelope.LSN > tornErr.LSN {
+			return nil, nil, fmt.Errorf("%w: higher lsn=%d exists after torn durable lsn=%d", commitlog.ErrCorrupt, f.Envelope.LSN, tornErr.LSN)
+		}
+		if f.Incomplete &&
+			f.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable &&
+			f.Envelope.LSN == tornErr.LSN &&
+			f.Coordinate.SourceSegment == tornErr.SegmentPath &&
+			f.Coordinate.StartOffset == tornErr.StartOffset {
+			if matchIdx >= 0 {
+				return nil, nil, fmt.Errorf("%w: duplicate torn durable frame at lsn=%d", commitlog.ErrCorrupt, tornErr.LSN)
+			}
+			matchIdx = i
+		}
+	}
+	if matchIdx < 0 {
+		return nil, nil, fmt.Errorf("%w: torn durable frame lsn=%d not located in physical scan", commitlog.ErrCorrupt, tornErr.LSN)
+	}
+
+	// Confirm dropping ONLY this single terminal torn durable record leaves a
+	// completely clean WAL with zero remaining blockers or discard suffix.
+	remaining := make([]commandWALV2PhysicalFrame, 0, len(physicalFrames)-1)
+	remaining = append(remaining, physicalFrames[:matchIdx]...)
+	remaining = append(remaining, physicalFrames[matchIdx+1:]...)
+	afterClass, afterErr := classifyCommandWALV2Frames(remaining, appliedLSN, hasRID)
+	if afterErr != nil {
+		return nil, nil, fmt.Errorf("treedb: WAL has additional recovery blockers besides terminal torn durable tail lsn=%d: %w", tornErr.LSN, afterErr)
+	}
+	if len(afterClass.DiscardSuffix) != 0 {
+		return nil, nil, fmt.Errorf("%w: WAL has additional unapplied suffix (first_lsn=%d) besides terminal torn durable tail lsn=%d", ErrRecoveryRequired, afterClass.Diagnostic.FirstDiscardedLSN, tornErr.LSN)
+	}
+
+	raw, physStart, physEnd, isFixed, err := commitlog.InspectLogicalTailRawBytes(tornErr.SegmentPath, tornErr.StartOffset)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return &TornDurableWALDropPlan{
+		Segment:         filepath.Base(tornErr.SegmentPath),
+		SegmentPath:     tornErr.SegmentPath,
+		LSN:             tornErr.LSN,
+		DurableFrontier: tornErr.DurableFrontier,
+		AppliedLSN:      appliedLSN,
+		StartOffset:     tornErr.StartOffset,
+		EndOffset:       tornErr.EndOffset,
+		PhysicalStart:   physStart,
+		PhysicalEnd:     physEnd,
+		RemovedBytes:    physEnd - physStart,
+		IsFixedWAL:      isFixed,
+		Warning:         TornDurableWALDropWarning,
+	}, raw, nil
+}
+
+func readRecoveredAppliedCommandLSN(opts Options) (uint64, *crypto.FrameCipher, error) {
+	if err := applyReadOnlyDefaults(&opts); err != nil {
+		return 0, nil, err
+	}
+	var frameCipher *crypto.FrameCipher
+	if opts.EncryptionKeyRing != nil {
+		var fcErr error
+		frameCipher, fcErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if fcErr != nil {
+			return 0, nil, fcErr
+		}
+	}
+	idxPath := filepath.Join(opts.Dir, indexFileName)
+	if _, err := os.Stat(idxPath); err != nil {
+		return 0, nil, err
+	}
+	if err := resolveIndexChunkSize(&opts); err != nil {
+		return 0, nil, err
+	}
+	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
+		MmapPopulate:   opts.PagerMmapPopulate,
+		PrefetchOnRead: opts.PagerPrefetchOnRead,
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = p.Close() }()
+	p.SetVerifyOnRead(opts.VerifyOnRead)
+
+	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
+	defer valueLogIdentityPins.Close()
+	layout := resolveStorageLayout(opts.Dir)
+	vm, err := valuelog.NewReadOnlyManagerForBoundedRecoveryWithStableResourcePinRegistry(layout.valueVLogDir, valueLogIdentityPins)
+	if err != nil {
+		return 0, nil, wrapReadOnlyValueLogRecoveryError(err)
+	}
+	defer func() { _ = vm.Close() }()
+	if frameCipher != nil {
+		vm.SetCipher(frameCipher)
+	}
+	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
+		return 0, nil, wrapReadOnlyValueLogRecoveryError(err)
+	}
+
+	gen := &indexGen{id: 1, pager: p, allocator: freelist.New(p, 0)}
+	db := &DB{
+		dir:                  opts.Dir,
+		readOnly:             true,
+		frameCipher:          frameCipher,
+		valueLogManager:      vm,
+		valueLogIdentityPins: valueLogIdentityPins,
+		idxAll:               map[uint64]*indexGen{gen.id: gen},
+		idxNext:              gen.id + 1,
+	}
+	db.idx.Store(gen)
+	if err := db.attachPrimaryArenaV5(gen, opts); err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		if gen.primary != nil {
+			_ = gen.primary.Close()
+		}
+	}()
+	if err := db.recover(); err != nil {
+		return 0, nil, err
+	}
+	return db.meta.AppliedCommandLSN, frameCipher, nil
+}
+
+func writeAndSyncTornTailBackup(backupPath string, raw []byte) error {
+	f, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("treedb: create torn WAL tail backup %s: %w", backupPath, err)
+	}
+	writeErr := error(nil)
+	if len(raw) > 0 {
+		n, err := f.Write(raw)
+		if err != nil {
+			writeErr = err
+		} else if n != len(raw) {
+			writeErr = fmt.Errorf("short write (%d/%d)", n, len(raw))
+		}
+	}
+	if writeErr == nil {
+		writeErr = stableio.SyncFile(f)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(backupPath)
+		return fmt.Errorf("treedb: write/sync torn WAL tail backup %s: %w", backupPath, writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(backupPath)
+		return fmt.Errorf("treedb: close torn WAL tail backup %s: %w", backupPath, closeErr)
+	}
+	if err := syncDirFn(filepath.Dir(backupPath)); err != nil {
+		return fmt.Errorf("treedb: sync backup directory %s: %w", filepath.Dir(backupPath), err)
+	}
+	return nil
+}

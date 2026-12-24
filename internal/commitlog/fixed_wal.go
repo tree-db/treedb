@@ -1265,7 +1265,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			if !dataComplete {
 				// Only a positively bounded new extent whose end is still exactly
 				// initialized reserve (or stale non-current-identity bytes for
-				// TDBWAL4) can represent an interrupted relaxed frame.
+				// TDBWAL4) can represent an interrupted relaxed or durable frame.
 				// An intact or partly written current-identity end plus damaged data stays corrupt.
 				if state.v4 {
 					if bytes.Equal(footer[8:24], state.identity[:]) {
@@ -1281,7 +1281,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 				if e != nil {
 					return nil, nil, e
 				}
-				if env.DurabilityClass != CommandDurabilityRelaxed {
+				if env.DurabilityClass != CommandDurabilityRelaxed && env.DurabilityClass != CommandDurabilityDurable {
 					return nil, nil, ErrCorrupt
 				}
 				if e = validateCommandEnvelopeV2Identity(env); e != nil {
@@ -1580,7 +1580,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 				if e != nil {
 					return nil, nil, e
 				}
-				if env.DurabilityClass != CommandDurabilityRelaxed {
+				if env.DurabilityClass != CommandDurabilityRelaxed && env.DurabilityClass != CommandDurabilityDurable {
 					return nil, nil, ErrCorrupt
 				}
 				if e = validateCommandEnvelopeV2Identity(env); e != nil {
@@ -2579,8 +2579,9 @@ func (stream *fixedWALStream) Seek(offset int64, whence int) (int64, error) {
 }
 
 // CommandWALIncompleteFrame retains only independently validated V2 identity
-// from a bounded interrupted relaxed extent. It is not a valid replay frame or
-// durability authority. Readers continue so later positive barriers are seen.
+// from a bounded interrupted relaxed or durable extent. It is not a valid
+// replay frame or durability authority. Readers continue so later positive
+// barriers are seen.
 type CommandWALIncompleteFrame struct {
 	Envelope  CommandEnvelope
 	EndOffset int64
@@ -2588,3 +2589,62 @@ type CommandWALIncompleteFrame struct {
 
 func (*CommandWALIncompleteFrame) Error() string { return ErrCommandWALTerminalTail.Error() }
 func (*CommandWALIncompleteFrame) Unwrap() error { return ErrCommandWALTerminalTail }
+
+// InspectLogicalTailRawBytes reads the exact physical raw bytes that would be
+// removed if path were truncated to logicalOffset. For stream WALs it returns
+// [logicalOffset, fileSize). For fixed WAL containers it verifies that the
+// extent beginning at logicalOffset is the terminal extent, is marked
+// incomplete, and no earlier extent is incomplete, and returns its exact
+// physical extent bytes [extent.physical, extent.end).
+func InspectLogicalTailRawBytes(path string, logicalOffset int64) (raw []byte, physicalStart int64, physicalEnd int64, isFixed bool, err error) {
+	if logicalOffset < 0 {
+		return nil, 0, 0, false, os.ErrInvalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+	defer f.Close()
+	state, _, err := loadFixedWAL(f)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+	if state == nil {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, 0, 0, false, statErr
+		}
+		if logicalOffset >= info.Size() {
+			return nil, 0, 0, false, fmt.Errorf("%w: logical offset %d beyond stream size %d", ErrCorrupt, logicalOffset, info.Size())
+		}
+		length := info.Size() - logicalOffset
+		buf := make([]byte, length)
+		if _, readErr := io.ReadFull(io.NewSectionReader(f, logicalOffset, length), buf); readErr != nil {
+			return nil, 0, 0, false, readErr
+		}
+		return buf, logicalOffset, info.Size(), false, nil
+	}
+	defer state.releaseReaderSlices()
+	if len(state.extents) == 0 {
+		return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL has no extents", ErrCorrupt)
+	}
+	lastIdx := len(state.extents) - 1
+	for i := 0; i < lastIdx; i++ {
+		if state.incomplete[state.extents[i].logical] != nil {
+			return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL has non-terminal incomplete extent at logical=%d", ErrCorrupt, state.extents[i].logical)
+		}
+	}
+	last := state.extents[lastIdx]
+	if last.logical != logicalOffset || state.incomplete[last.logical] == nil {
+		return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL terminal extent logical=%d does not match requested offset=%d", ErrCorrupt, last.logical, logicalOffset)
+	}
+	if last.end <= last.physical || last.end > state.capacity {
+		return nil, 0, 0, true, ErrCorrupt
+	}
+	length := last.end - last.physical
+	buf := make([]byte, length)
+	if _, readErr := io.ReadFull(io.NewSectionReader(f, last.physical, length), buf); readErr != nil {
+		return nil, 0, 0, true, readErr
+	}
+	return buf, last.physical, last.end, true, nil
+}

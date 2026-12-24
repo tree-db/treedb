@@ -5205,7 +5205,7 @@ func executeSelectInTx(
 		if err != nil {
 			return nil, nil, err
 		}
-		if !found || plan.Offset >= 1 {
+		if !found || (plan.Offset >= 1 && lockMode == collections.RowLockModeNone) {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
 		row, _, matched, err := evalDoc(pointID, rawDoc, false)
@@ -5262,12 +5262,15 @@ func executeSelectInTx(
 		if maxMem > 0 && rowBytes > maxMem {
 			return nil, nil, query.ErrMemoryLimitExceeded
 		}
+		if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
+			tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
+		}
+		if plan.Offset >= 1 {
+			return cs, &query.QueryResult{Columns: cs.Columns}, nil
+		}
 		outRows := []query.Row{row}
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 			return nil, nil, err
-		}
-		if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
-			tx.RecordLockedReadDoc(sel.From.Name, row.ID, rawDoc)
 		}
 		return cs, &query.QueryResult{
 			Columns: cs.Columns,
@@ -5829,7 +5832,7 @@ func executeSelectInTx(
 				} else {
 					outCap = maxOut
 				}
-			} else if !lockSkipLocked && start == 0 {
+			} else if !lockSkipLocked {
 				outCap = maxOut
 			}
 			if outCap > 0 {

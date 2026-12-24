@@ -853,6 +853,49 @@ func TestW5Txn_ExecuteSelectInTx_PKInForUpdateAndArenaIsolation(t *testing.T) {
 		if len(limRes.Rows) != 1 || cap(limRes.Rows) != 1 || limRes.Rows[0].Values[0].I64 != 1 {
 			t.Fatalf("RR LIMIT 1 len/cap=%d/%d id=%v, want 1/1 id=1", len(limRes.Rows), cap(limRes.Rows), limRes.Rows)
 		}
+
+		// Non-RC unbounded locking SELECT with OFFSET preallocates exact maxOut.
+		offStmt, err := Parse(`SELECT id, balance FROM select_slab_t WHERE id IN (1,2,3,4,5,6,7,8,9,10) ORDER BY id OFFSET 3 FOR UPDATE`)
+		if err != nil {
+			t.Fatalf("Parse RR OFFSET 3: %v", err)
+		}
+		_, offRes, err := executeSelectInTx(ctx, col, conn.mgr, rrTx, nil, offStmt.(*SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("executeSelectInTx RR OFFSET 3: %v", err)
+		}
+		if len(offRes.Rows) != 7 || cap(offRes.Rows) != 7 || offRes.Rows[0].Values[0].I64 != 4 {
+			t.Fatalf("RR OFFSET 3 len/cap=%d/%d first=%v, want 7/7 first=4", len(offRes.Rows), cap(offRes.Rows), offRes.Rows)
+		}
+		_ = rrTx.Abort()
+
+		// Point-lookup locking SELECT consumed by OFFSET must still acquire and
+		// hold the row lock so a concurrent FOR UPDATE NOWAIT fails with 55P03.
+		txLock, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx txLock: %v", err)
+		}
+		defer func() { _ = txLock.Rollback() }()
+		rows, err := txLock.QueryContext(ctx, `SELECT id FROM select_slab_t WHERE id = 1 OFFSET 1 FOR UPDATE`)
+		if err != nil {
+			t.Fatalf("txLock point OFFSET 1 FOR UPDATE: %v", err)
+		}
+		if rows.Next() {
+			_ = rows.Close()
+			t.Fatalf("expected 0 rows for point lookup with OFFSET 1")
+		}
+		_ = rows.Close()
+
+		txNowait, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx txNowait: %v", err)
+		}
+		defer func() { _ = txNowait.Rollback() }()
+		_, nowaitErr := txNowait.QueryContext(ctx, `SELECT id FROM select_slab_t WHERE id = 1 FOR UPDATE NOWAIT`)
+		if !errors.Is(nowaitErr, collections.ErrLockNotAvailable) && !hasSQLState(nowaitErr, "55P03") {
+			t.Fatalf("concurrent FOR UPDATE NOWAIT err = %v, want ErrLockNotAvailable / SQLSTATE 55P03 (row must stay locked after OFFSET 1)", nowaitErr)
+		}
+		_ = txNowait.Rollback()
+		_ = txLock.Rollback()
 	})
 }
 

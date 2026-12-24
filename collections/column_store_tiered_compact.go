@@ -1674,6 +1674,10 @@ func isBackgroundCompactionBenignCancelErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
 }
 
+func isBackgroundCompactionRetryablePreApplyErr(err error) bool {
+	return errors.Is(err, ErrConcurrentMutation) && errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed)
+}
+
 func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
@@ -1749,7 +1753,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 			TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
 		})
 		if err != nil {
-			if isBackgroundCompactionBenignCancelErr(err) {
+			if isBackgroundCompactionBenignCancelErr(err) || isBackgroundCompactionRetryablePreApplyErr(err) {
 				return
 			}
 			cycle.Err = err
@@ -1803,7 +1807,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 		if runRollup {
 			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(ctrl.ctx)
 			if rollupErr != nil {
-				if isBackgroundCompactionBenignCancelErr(rollupErr) {
+				if isBackgroundCompactionBenignCancelErr(rollupErr) || isBackgroundCompactionRetryablePreApplyErr(rollupErr) {
 					if cycle.CompactStats.Compacted {
 						ctrl.recordCycle(cycle)
 					}

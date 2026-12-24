@@ -164,8 +164,7 @@ func TestTxnKeyVer_EndToEndNoFalseConflictBeyond65536(t *testing.T) {
 
 func TestTxnRowLockTable_StripedConcurrentAcquireRelease(t *testing.T) {
 	mgr := &CollectionManager{}
-	tbl := getRowLockTable(mgr)
-	defer txnManagerRowLocks.Delete(mgr)
+	tbl := &txnRowLockTable{}
 
 	const goroutines = 32
 	const keysPerG = 8

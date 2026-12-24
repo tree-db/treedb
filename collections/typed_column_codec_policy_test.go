@@ -194,11 +194,11 @@ func TestTypedColumnProductionCompressionPolicyDefaultsDurable2297(t *testing.T)
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	if got := col.Meta().Options.ColumnStore.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionLZ4 {
-		t.Fatalf("typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionLZ4)
+	if got := col.Meta().Options.ColumnStore.TypedColumnCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("typed_column_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
-	if got := col.Meta().Options.ColumnStore.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionZSTD {
-		t.Fatalf("typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionZSTD)
+	if got := col.Meta().Options.ColumnStore.TypedColumnSectionCompression; got != ColumnStoreTypedColumnCompressionAuto {
+		t.Fatalf("typed_column_section_compression=%q want %q", got, ColumnStoreTypedColumnCompressionAuto)
 	}
 	values := make([]int64, 4096)
 	for i := range values {
@@ -227,25 +227,25 @@ func TestTypedColumnProductionCompressionPolicyDefaultsDurable2297(t *testing.T)
 				continue
 			}
 			foundPrimaryID = true
-			if column.Encoding != typedcolumn.EncodingDeltaVarint.String() || column.RequestedCompression != string(ColumnStoreTypedColumnCompressionLZ4) || column.StoredBytes >= column.LogicalValueBytes {
-				t.Fatalf("primary-id column accounting=%+v want compact delta_varint/lz4 storage", column)
+			if column.Encoding != typedcolumn.EncodingDeltaVarint.String() || column.RequestedCompression != string(TypedColumnCompressionMinLZ) || column.StoredBytes >= column.LogicalValueBytes {
+				t.Fatalf("primary-id column accounting=%+v want compact delta_varint/minlz storage", column)
 			}
 		}
 		for _, detail := range part.Image.CompressionDetail {
-			if detail.Column != "time_us" || detail.RequestedCompression != string(ColumnStoreTypedColumnCompressionLZ4) {
+			if detail.Column != "time_us" || detail.RequestedCompression != string(TypedColumnCompressionMinLZ) {
 				continue
 			}
 			foundColumnPolicy = true
 			if detail.Blocks == 0 || detail.CompressionAttempted == 0 || detail.EncodedRawBytes == 0 || detail.StoredBytes == 0 {
-				t.Fatalf("compression detail=%+v want production LZ4 attempted with byte accounting", detail)
+				t.Fatalf("compression detail=%+v want production MinLZ attempted with byte accounting", detail)
 			}
 		}
 		for _, section := range part.Image.SerializedSections {
 			if section.Kind != string(typedcolumn.ColumnPartImageSectionRowLocators) {
 				if section.Kind == string(typedcolumn.ColumnPartImageSectionPruningMetadata) {
 					foundPruningSection = true
-					if section.Compression != string(ColumnStoreTypedColumnCompressionZSTD) || section.RawBytes <= section.StoredBytes || section.StoredBytes != section.Bytes {
-						t.Fatalf("pruning metadata section=%+v want kept zstd section compression", section)
+					if (section.Compression != string(TypedColumnCompressionMinLZ) && section.Compression != string(ColumnStoreTypedColumnCompressionZSTD)) || section.RawBytes <= section.StoredBytes || section.StoredBytes != section.Bytes {
+						t.Fatalf("pruning metadata section=%+v want kept minlz/zstd section compression", section)
 					}
 				}
 				continue
@@ -257,7 +257,7 @@ func TestTypedColumnProductionCompressionPolicyDefaultsDurable2297(t *testing.T)
 		}
 	}
 	if !foundColumnPolicy {
-		t.Fatalf("missing production LZ4 compression detail in %+v", accounting.TypedColumnParts)
+		t.Fatalf("missing production MinLZ compression detail in %+v", accounting.TypedColumnParts)
 	}
 	if !foundLocatorSection {
 		t.Fatalf("missing compact row locator section in %+v", accounting.TypedColumnParts)

@@ -618,8 +618,8 @@ func TestColumnRetainedPayloadSemanticStreamV1InsertBatchRoundTripReopen(t *test
 	if err != nil {
 		t.Fatalf("decode stored semantic stream block: %v", err)
 	}
-	if !bytes.HasPrefix(storedBlock, columnRetainedSemanticStreamV1BlockZSTDMagic) || len(storedBlock) >= len(rawBlock) {
-		t.Fatalf("semantic stream block stored_len=%d raw_len=%d magic=%q want compressed zstd wrapper", len(storedBlock), len(rawBlock), storedBlock[:len(columnRetainedSemanticStreamV1BlockMagic)])
+	if !bytes.HasPrefix(storedBlock, columnRetainedSemanticStreamV1BlockMinLZMagic) || len(storedBlock) >= len(rawBlock) {
+		t.Fatalf("semantic stream block stored_len=%d raw_len=%d magic=%q want compressed minlz wrapper", len(storedBlock), len(rawBlock), storedBlock[:len(columnRetainedSemanticStreamV1BlockMagic)])
 	}
 	if got, err := col.Get(ids[17]); err != nil {
 		t.Fatalf("Get semantic stream doc: %v", err)
@@ -684,7 +684,7 @@ func TestColumnRetainedPayloadSemanticStreamV1StoredBlockEncoderReuse(t *testing
 		t.Fatalf("encode raw block B: %v", err)
 	}
 
-	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	encoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatalf("new stored block encoder: %v", err)
 	}
@@ -809,7 +809,7 @@ func TestPreparedSemanticStreamEncoderReturnsOnlyUnownedScratchToBoundedPool(t *
 	streamsA := retainedSemanticStreamTestStreamsFromDocuments(t, docsA)
 	streamsB := retainedSemanticStreamTestStreamsFromDocuments(t, docsB)
 
-	first, err := newColumnRetainedSemanticStreamV1StoredBlockEncoder()
+	first, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(ColumnStoreTypedColumnCompressionZSTD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1606,6 +1606,10 @@ func createColumnRetainedSemanticStreamCollection(t testing.TB, d *backenddb.DB,
 		RetainedPayload:         ColumnRetainedPayloadNonColumn,
 		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
 		Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+		// Explicit MinLZ keeps typed granules inside prepared-insert eligibility
+		// (default TypedColumnTieredAutoCodec sets AutoCodec=true, which
+		// preparedTypedBatchHasZSTDGranule intentionally rejects; see #1314).
+		TypedColumnCompression: TypedColumnCompressionMinLZ,
 	}
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg}}); err != nil {

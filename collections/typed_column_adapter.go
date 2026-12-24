@@ -680,9 +680,12 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 			return fmt.Errorf("%w: unsupported int64 encoding override %s", errTypedColumnProductionLayoutUnsupported, opts.Int64Encoding)
 		}
 	}
-	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) {
+	if field.ValueType == ColumnStoreValueFloat32Vector && opts.isVectorIndexedField(field) &&
+		(opts.AutoCodec || !opts.DefaultCompressionSet || opts.DefaultCompression == typedcolumn.CompressionNone || opts.DefaultCompressionOnlySupported) {
 		// column_graph ANN traversal requires uncompressed direct-view mmap
 		// sections (validateColumnVectorGraphTypedColumnDenseVectorSection).
+		// Explicit benchmark/env overrides (DefaultCompressionOnlySupported==false)
+		// continue through definition validation so unsupported codecs fail closed.
 		def.Encoding = typedcolumn.EncodingRawFloat32Vector
 		def.Compression = typedcolumn.CompressionNone
 		def.CompressionSet = true

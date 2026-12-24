@@ -219,6 +219,7 @@ func TestCollectionsCommandWAL_PrepareInsertBatchOwned_HonorsDBGoalOff(t *testin
 		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
 		nil,
 	)
+	sidecarCfg.TypedColumnCompression = TypedColumnCompressionMinLZ
 	mgr := NewCollectionManager(d)
 	meta := &CollectionMeta{
 		Name: "cp7_prep_owned_off",

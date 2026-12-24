@@ -179,6 +179,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.PointerThreshold = 1
 		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.AutoPolicy = backenddb.ValueLogAutoSize
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
 		if targetBlockBytes > 0 {
@@ -190,6 +191,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		next.ValueLog.PointerThreshold = 1
 		next.ValueLog.Compression = backenddb.ValueLogCompressionDict
 		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.AutoPolicy = backenddb.ValueLogAutoSize
 		next.ValueLogIntent.CallerMode = true
 		next.ValueLogIntent.CallerCodec = true
 		if targetBlockBytes > 0 {

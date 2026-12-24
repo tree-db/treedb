@@ -6125,10 +6125,10 @@ func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*Collecti
 	return c.createIndexOnceSchemaLockedWithReplay(def, nil)
 }
 
-func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, replay *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, appliedIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
 	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
-	if replay == nil {
+	if appliedIntent == nil {
 		if err := c.flushBufferedWrites(); err != nil {
 			return nil, err
 		}
@@ -6222,8 +6222,8 @@ func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, 
 		newSystemRoot uint64
 		rootIDs       []uint64
 	)
-	if c.db.CommandWALEnabled() || replay != nil {
-		intent := replay
+	if c.db.CommandWALEnabled() || appliedIntent != nil {
+		intent := appliedIntent
 		if intent == nil {
 			intent, err = c.newCatalogCreateIndexCommandWALIntent(baseMeta.Name, normalizedDef)
 			if err != nil {
@@ -6514,7 +6514,7 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 	return c.dropIndexesWithReplay(names, all, nil)
 }
 
-func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, replay *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -6531,7 +6531,7 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 	defer unlockSchema()
 	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
-	if replay == nil {
+	if appliedIntent == nil {
 		if err := c.flushBufferedWrites(); err != nil {
 			return nil, err
 		}
@@ -6579,9 +6579,9 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 		return nil, ErrIndexNotFound
 	}
 	if dropped == 0 {
-		if replay != nil {
-			if err := c.withCommandWALPublishCoordinatorForIntent(replay, func() error {
-				return c.db.PublishStagedCommandWALNoop(replay, false)
+		if appliedIntent != nil {
+			if err := c.withCommandWALPublishCoordinatorForIntent(appliedIntent, func() error {
+				return c.db.PublishStagedCommandWALNoop(appliedIntent, false)
 			}); err != nil {
 				return nil, err
 			}
@@ -6609,8 +6609,8 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 		return nil, err
 	}
 	var newSystemRoot uint64
-	if c.db.CommandWALEnabled() || replay != nil {
-		intent := replay
+	if c.db.CommandWALEnabled() || appliedIntent != nil {
+		intent := appliedIntent
 		if intent == nil {
 			intent, err = c.newCatalogDropIndexesCommandWALIntent(baseMeta.Name, names, all)
 			if err != nil {

@@ -563,12 +563,15 @@ func validateTypedColumnProductionCompressionForField(field TypedStorageField, d
 		ColumnStoreValueUint16,
 		ColumnStoreValueInt32,
 		ColumnStoreValueUint32,
-		ColumnStoreValueInt64,
-		ColumnStoreValueUint64,
 		ColumnStoreValueFloat16,
 		ColumnStoreValueBFloat16,
 		ColumnStoreValueFloat32,
 		ColumnStoreValueDouble:
+		return nil
+	case ColumnStoreValueInt64:
+		if field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian {
+			return fmt.Errorf("%w: compression %s is unsupported for fixed-width field %q", errTypedColumnProductionLayoutUnsupported, def.Compression, field.Path)
+		}
 		return nil
 	case ColumnStoreValueFloat32Vector:
 		if def.Encoding != typedcolumn.EncodingByteSplitFloat32Vector {

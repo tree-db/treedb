@@ -415,6 +415,7 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 		},
 	}
 	sidecarCfg := NewProjectedColumnSidecarConfig(cols, sortKey, aggs)
+	sidecarCfg.TypedColumnCompression = TypedColumnCompressionMinLZ
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name: "hybrid_events",
@@ -768,11 +769,13 @@ func TestPreparedInsertHybridHTAP_LinearDeclaredValueCapAccounting(t *testing.T)
 		{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 	}
 	mgr := NewCollectionManager(d)
+	cfg5k := NewProjectedColumnSidecarConfig(cols, nil, nil)
+	cfg5k.TypedColumnCompression = TypedColumnCompressionMinLZ
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name: "hybrid_5k",
 		Options: CollectionOptions{
 			DocumentFormat: DocumentFormatJSON,
-			ColumnStore:    NewProjectedColumnSidecarConfig(cols, nil, nil),
+			ColumnStore:    cfg5k,
 		},
 	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -961,11 +964,13 @@ func TestPreparedInsertHybridHTAP_ForeignWALPrefixDrainRetriesCleanly(t *testing
 		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
 	}
+	cfgTwoHandles := NewProjectedColumnSidecarConfig(cols, nil, nil)
+	cfgTwoHandles.TypedColumnCompression = TypedColumnCompressionMinLZ
 	if _, err := mgr1.CreateCollection(&CollectionMeta{
 		Name: "hybrid_two_handles",
 		Options: CollectionOptions{
 			DocumentFormat: DocumentFormatJSON,
-			ColumnStore:    NewProjectedColumnSidecarConfig(cols, nil, nil),
+			ColumnStore:    cfgTwoHandles,
 		},
 	}); err != nil {
 		t.Fatalf("CreateCollection hybrid_two_handles: %v", err)
@@ -1077,6 +1082,7 @@ func TestPreparedInsertHybridHTAP_NestedPathBoundedDecode(t *testing.T) {
 		{Name: "a_n", Path: "a.n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
 	}
 	cfg := NewProjectedColumnSidecarConfig(cols, nil, nil)
+	cfg.TypedColumnCompression = TypedColumnCompressionMinLZ
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name: "hybrid_nested",
@@ -1310,17 +1316,21 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 				{Name: "count_by_kind", GroupColumn: "kind", Kind: ColumnAggregateCount},
 				{Name: "min_time_us_by_kind", GroupColumn: "kind", Column: "time_us", Kind: ColumnAggregateMin},
 			}
+			sidecarCfg := NewProjectedColumnSidecarConfig(cols, sortKey, aggs)
+			sidecarCfg.TypedColumnCompression = TypedColumnCompressionMinLZ
+			switch format {
+			case DocumentFormatTemplateV1:
+				sidecarCfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingTemplateV1
+			case DocumentFormatBSON:
+				sidecarCfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingBSON
+			}
 			mgr := NewCollectionManager(d)
 			if _, err := mgr.CreateCollection(&CollectionMeta{
 				Name: "hybrid_binary",
 				Options: CollectionOptions{
 					DocumentFormat: format,
 					PrimaryLayout:  PrimaryLayoutRow,
-					ColumnSidecars: &ProjectedColumnSidecarsConfig{
-						Columns:           cols,
-						SortKey:           sortKey,
-						AggregateMetadata: aggs,
-					},
+					ColumnStore:    sidecarCfg,
 				},
 			}); err != nil {
 				_ = d.Close()
@@ -1634,6 +1644,7 @@ func TestPreparedInsertHybridHTAP_WALReserveSkipsWhenWorkspaceExceedsBudget(t *t
 		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
 		nil,
 	)
+	sidecarCfg.TypedColumnCompression = TypedColumnCompressionMinLZ
 	mgr := NewCollectionManager(d)
 	meta := &CollectionMeta{
 		Name: "hybrid_ws_gate",

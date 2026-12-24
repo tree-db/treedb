@@ -1,0 +1,785 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+// legacyEncodeRowSchemaValuesForTx preserves the exact pre-#1287 reflection
+// path for differential parity testing and A/B benchmarking.
+func legacyEncodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
+	docs := make([][]byte, len(rows))
+	var rawJSONs [][]byte
+	if format == collections.DocumentFormatTemplateV1 {
+		rawJSONs = make([][]byte, len(rows))
+	}
+	for ri, cells := range rows {
+		m := make(map[string]any, len(schema.Columns))
+		for ci, col := range schema.Columns {
+			rv := cells[ci]
+			if rv.IsNull {
+				m[col.Name] = nil
+				continue
+			}
+			switch col.Type {
+			case collections.RowColInt64:
+				m[col.Name] = rv.Int64
+			case collections.RowColUint64:
+				m[col.Name] = rv.Uint64
+			case collections.RowColFloat64:
+				m[col.Name] = rv.Float64
+			case collections.RowColBool:
+				m[col.Name] = rv.Bool
+			case collections.RowColString:
+				m[col.Name] = rv.String
+			case collections.RowColBytes:
+				if rv.Bytes == nil {
+					m[col.Name] = []byte{}
+				} else {
+					m[col.Name] = rv.Bytes
+				}
+			case collections.RowColJSON:
+				m[col.Name] = json.RawMessage(rv.Bytes)
+			case collections.RowColFloat32Vector:
+				m[col.Name] = rv.Float32Vector
+			default:
+				return nil, nil, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
+			}
+		}
+		raw, err := encodeMapForFormat(m, format)
+		if err != nil {
+			return nil, nil, err
+		}
+		if format == collections.DocumentFormatTemplateV1 {
+			rawJSONs[ri] = raw
+			fields := make([]string, len(schema.Columns))
+			vals := make([]any, len(schema.Columns))
+			for ci, col := range schema.Columns {
+				fields[ci] = col.Name
+				vals[ci] = m[col.Name]
+				if col.Type == collections.RowColJSON {
+					if rawMsg, ok := vals[ci].(json.RawMessage); ok {
+						var parsed any
+						dec := json.NewDecoder(strings.NewReader(string(rawMsg)))
+						dec.UseNumber()
+						if decErr := dec.Decode(&parsed); decErr == nil {
+							vals[ci] = parsed
+						}
+					}
+				}
+			}
+			var enc collections.TemplateV1Encoder
+			raw, err = enc.EncodeDocument(fields, vals)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		docs[ri] = raw
+	}
+	return docs, rawJSONs, nil
+}
+
+func marshalRowSchemaReferenceJSON(schema *collections.RowSchema, cells []collections.RowValue) ([]byte, error) {
+	m := make(map[string]any, len(schema.Columns))
+	for ci, col := range schema.Columns {
+		rv := cells[ci]
+		if rv.IsNull {
+			m[col.Name] = nil
+			continue
+		}
+		switch col.Type {
+		case collections.RowColInt64:
+			m[col.Name] = rv.Int64
+		case collections.RowColUint64:
+			m[col.Name] = rv.Uint64
+		case collections.RowColFloat64:
+			m[col.Name] = rv.Float64
+		case collections.RowColBool:
+			m[col.Name] = rv.Bool
+		case collections.RowColString:
+			m[col.Name] = rv.String
+		case collections.RowColBytes:
+			if rv.Bytes == nil {
+				m[col.Name] = []byte{}
+			} else {
+				m[col.Name] = rv.Bytes
+			}
+		case collections.RowColJSON:
+			if len(rv.Bytes) == 0 {
+				m[col.Name] = json.RawMessage(nil)
+			} else {
+				m[col.Name] = json.RawMessage(rv.Bytes)
+			}
+		case collections.RowColFloat32Vector:
+			m[col.Name] = rv.Float32Vector
+		default:
+			return nil, fmt.Errorf("unsupported type %q", col.Type)
+		}
+	}
+	return json.Marshal(m)
+}
+
+func TestEncodeRowSchemaJSON_ExactMarshalParity(t *testing.T) {
+	// Build a string containing every single ASCII byte 0x00..0x7F plus
+	// invalid UTF-8 bytes, valid U+FFFD, U+2028, U+2029, and multibyte runes.
+	var allBytes strings.Builder
+	for b := 0; b < 128; b++ {
+		allBytes.WriteByte(byte(b))
+	}
+	allBytes.Write([]byte{0x80, 0xbf, 0xc0, 0xc1, 0xe0, 0x80, 0xfe, 0xff})
+	allBytes.WriteString("\ufffd\u2028\u2029日本語🚀")
+
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "z_str", Type: collections.RowColString, Nullable: true},
+			{Name: "a_i64", Type: collections.RowColInt64, Nullable: true},
+			{Name: "m_u64", Type: collections.RowColUint64, Nullable: true},
+			{Name: "b_f64", Type: collections.RowColFloat64, Nullable: true},
+			{Name: "c_bool", Type: collections.RowColBool, Nullable: true},
+			{Name: "d_bytes", Type: collections.RowColBytes, Nullable: true},
+			{Name: "e_json", Type: collections.RowColJSON, Nullable: true},
+			{Name: "f_vec", Type: collections.RowColFloat32Vector, Nullable: true},
+			{Name: "k<html&>\"\\", Type: collections.RowColString, Nullable: true},
+		},
+	}
+
+	rows := [][]collections.RowValue{
+		{
+			collections.RowString(allBytes.String()),
+			collections.RowInt64(math.MinInt64),
+			collections.RowUint64(math.MaxUint64),
+			collections.RowFloat64(math.Copysign(0, -1)),
+			collections.RowBool(true),
+			collections.RowBytes([]byte{0, 1, 2, 127, 128, 255}),
+			collections.RowJSON([]byte("  { \"z\": 1, \"a\": \"<b>x&y</b>\\u003c\\\\<\\\"\\\"\u2028\u2029\", \"big\": 9223372036854775807 } \t\n ")),
+			collections.RowFloat32Vector([]float32{float32(math.Copysign(0, -1)), 0.1, 1e-6, 9.999999e-7, 1e-7, 1e-9, 1e-10, 1e20, 1e21, math.MaxFloat32, math.SmallestNonzeroFloat32}),
+			collections.RowString("plain_ascii_fast_path_1234567890"),
+		},
+		{
+			collections.RowString(""),
+			collections.RowInt64(math.MaxInt64),
+			collections.RowUint64(0),
+			collections.RowFloat64(1e-6),
+			collections.RowBool(false),
+			collections.RowValue{Bytes: nil},
+			collections.RowValue{Bytes: nil},
+			collections.RowValue{Float32Vector: nil},
+			collections.RowString("a<b>&c"),
+		},
+		{
+			collections.RowString("abc"),
+			collections.RowInt64(0),
+			collections.RowUint64(1),
+			collections.RowFloat64(9.999999e-7),
+			collections.RowBool(true),
+			collections.RowBytes([]byte{}),
+			collections.RowJSON([]byte{}),
+			collections.RowFloat32Vector([]float32{}),
+			collections.RowString("\b\f\n\r\t\x00\x1f\x7f"),
+		},
+		{
+			collections.RowNull(),
+			collections.RowNull(),
+			collections.RowNull(),
+			collections.RowFloat64(1e-9),
+			collections.RowNull(),
+			collections.RowNull(),
+			collections.RowNull(),
+			collections.RowNull(),
+			collections.RowNull(),
+		},
+		{
+			collections.RowString("tiny-huge"),
+			collections.RowInt64(-1),
+			collections.RowUint64(1<<63 + 1),
+			collections.RowFloat64(1e21),
+			collections.RowBool(false),
+			collections.RowBytes([]byte("hello")),
+			collections.RowJSON([]byte(`[1, 2, {"nested": true}]`)),
+			collections.RowFloat32Vector([]float32{-1e-8, 1e22}),
+			collections.RowString("short"),
+		},
+		{
+			collections.RowString("max-float"),
+			collections.RowInt64(42),
+			collections.RowUint64(42),
+			collections.RowFloat64(math.MaxFloat64),
+			collections.RowBool(true),
+			collections.RowBytes([]byte{0xde, 0xad, 0xbe, 0xef}),
+			collections.RowJSON([]byte(`null`)),
+			collections.RowFloat32Vector([]float32{0}),
+			collections.RowString("ok"),
+		},
+		{
+			collections.RowString("smallest-nonzero"),
+			collections.RowInt64(100),
+			collections.RowUint64(200),
+			collections.RowFloat64(math.SmallestNonzeroFloat64),
+			collections.RowBool(false),
+			collections.RowBytes([]byte{42}),
+			collections.RowJSON([]byte(`"escaped \" quote & <tag>"`)),
+			collections.RowFloat32Vector([]float32{-math.MaxFloat32}),
+			collections.RowString("end"),
+		},
+	}
+
+	// Verify appendRowSchemaJSON directly.
+	order := rowSchemaSortedColumnOrderInto(nil, schema)
+	for i, row := range rows {
+		want, err := marshalRowSchemaReferenceJSON(schema, row)
+		if err != nil {
+			t.Fatalf("row %d ref marshal: %v", i, err)
+		}
+		got, err := appendRowSchemaJSON(nil, schema, order, row)
+		if err != nil {
+			t.Fatalf("row %d appendRowSchemaJSON: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("row %d appendRowSchemaJSON mismatch:\n got=%s\nwant=%s", i, got, want)
+		}
+	}
+
+	// Verify encodeRowSchemaValuesForTx in JSON and TemplateV1 formats.
+	jsonDocs, rawNil, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON): %v", err)
+	}
+	if rawNil != nil {
+		t.Fatalf("expected nil rawJSONs for DocumentFormatJSON, got len=%d", len(rawNil))
+	}
+	tplDocs, tplRawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1): %v", err)
+	}
+	if len(tplDocs) != len(rows) || len(tplRawJSONs) != len(rows) {
+		t.Fatalf("unexpected lengths: tplDocs=%d tplRawJSONs=%d want=%d", len(tplDocs), len(tplRawJSONs), len(rows))
+	}
+	for i, row := range rows {
+		want, err := marshalRowSchemaReferenceJSON(schema, row)
+		if err != nil {
+			t.Fatalf("row %d ref marshal: %v", i, err)
+		}
+		if !bytes.Equal(jsonDocs[i], want) {
+			t.Fatalf("row %d JSON doc mismatch:\n got=%s\nwant=%s", i, jsonDocs[i], want)
+		}
+		if !bytes.Equal(tplRawJSONs[i], want) {
+			t.Fatalf("row %d TemplateV1 rawJSON mismatch:\n got=%s\nwant=%s", i, tplRawJSONs[i], want)
+		}
+	}
+
+	// Verify >32 columns (exercises heap order/prefix path).
+	wideCols := make([]collections.RowColumnDef, 40)
+	wideRow := make([]collections.RowValue, 40)
+	for i := range wideCols {
+		wideCols[i] = collections.RowColumnDef{Name: fmt.Sprintf("col_%02d", 39-i), Type: collections.RowColInt64}
+		wideRow[i] = collections.RowInt64(int64(i * 10))
+	}
+	wideSchema := &collections.RowSchema{Columns: wideCols}
+	wideGot, _, err := encodeRowSchemaValuesForTx(wideSchema, [][]collections.RowValue{wideRow}, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("wide schema encode: %v", err)
+	}
+	wideWant, err := marshalRowSchemaReferenceJSON(wideSchema, wideRow)
+	if err != nil {
+		t.Fatalf("wide schema ref: %v", err)
+	}
+	if !bytes.Equal(wideGot[0], wideWant) {
+		t.Fatalf("wide schema mismatch:\n got=%s\nwant=%s", wideGot[0], wideWant)
+	}
+
+	// Verify empty schema.
+	emptyGot, _, err := encodeRowSchemaValuesForTx(&collections.RowSchema{}, [][]collections.RowValue{{}}, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("empty schema encode: %v", err)
+	}
+	if string(emptyGot[0]) != "{}" {
+		t.Fatalf("empty schema got %q want {}", emptyGot[0])
+	}
+}
+
+func TestEncodeRowSchemaJSON_InvalidInputsError(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema *collections.RowSchema
+		row    []collections.RowValue
+	}{
+		{
+			name:   "float64_nan",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "f", Type: collections.RowColFloat64}}},
+			row:    []collections.RowValue{collections.RowFloat64(math.NaN())},
+		},
+		{
+			name:   "float64_pos_inf",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "f", Type: collections.RowColFloat64}}},
+			row:    []collections.RowValue{collections.RowFloat64(math.Inf(1))},
+		},
+		{
+			name:   "float64_neg_inf",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "f", Type: collections.RowColFloat64}}},
+			row:    []collections.RowValue{collections.RowFloat64(math.Inf(-1))},
+		},
+		{
+			name:   "vec_nan",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "v", Type: collections.RowColFloat32Vector}}},
+			row:    []collections.RowValue{collections.RowFloat32Vector([]float32{1, float32(math.NaN())})},
+		},
+		{
+			name:   "vec_inf",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "v", Type: collections.RowColFloat32Vector}}},
+			row:    []collections.RowValue{collections.RowFloat32Vector([]float32{float32(math.Inf(-1))})},
+		},
+		{
+			name:   "json_whitespace_only",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "j", Type: collections.RowColJSON}}},
+			row:    []collections.RowValue{collections.RowJSON([]byte("   \t\n "))},
+		},
+		{
+			name:   "json_malformed",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "j", Type: collections.RowColJSON}}},
+			row:    []collections.RowValue{collections.RowJSON([]byte(`{"a":}`))},
+		},
+		{
+			name:   "json_trailing_garbage",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "j", Type: collections.RowColJSON}}},
+			row:    []collections.RowValue{collections.RowJSON([]byte(`{"a":1} trailing`))},
+		},
+		{
+			name:   "json_two_values",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "j", Type: collections.RowColJSON}}},
+			row:    []collections.RowValue{collections.RowJSON([]byte(`123 456`))},
+		},
+		{
+			name:   "unsupported_col_type",
+			schema: &collections.RowSchema{Columns: []collections.RowColumnDef{{Name: "x", Type: collections.RowColumnType("unknown")}}},
+			row:    []collections.RowValue{collections.RowInt64(1)},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1} {
+			t.Run(tc.name+"_"+string(format), func(t *testing.T) {
+				if _, _, err := encodeRowSchemaValuesForTx(tc.schema, [][]collections.RowValue{tc.row}, format); err == nil {
+					t.Fatalf("expected error for %s (%s), got nil", tc.name, format)
+				}
+			})
+		}
+	}
+}
+
+func TestEncodeRowSchemaJSON_FuzzParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(1287))
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "str", Type: collections.RowColString, Nullable: true},
+			{Name: "i64", Type: collections.RowColInt64, Nullable: true},
+			{Name: "u64", Type: collections.RowColUint64, Nullable: true},
+			{Name: "f64", Type: collections.RowColFloat64, Nullable: true},
+			{Name: "flag", Type: collections.RowColBool, Nullable: true},
+			{Name: "raw", Type: collections.RowColBytes, Nullable: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+			{Name: "vec", Type: collections.RowColFloat32Vector, Nullable: true},
+		},
+	}
+	jsonSamples := [][]byte{
+		nil,
+		[]byte(`null`),
+		[]byte(`true`),
+		[]byte(` 42 `),
+		[]byte(`{"k": "a<b>&c", "arr": [1, 2, 3]}`),
+		[]byte("{\"sep\": \"x\u2028y\u2029z\", \"esc\": \"\\\\<\\\"\"}"),
+	}
+
+	const numRows = 512
+	rows := make([][]collections.RowValue, numRows)
+	for i := 0; i < numRows; i++ {
+		strLen := rng.Intn(24)
+		sb := make([]byte, strLen)
+		for j := range sb {
+			switch rng.Intn(6) {
+			case 0:
+				sb[j] = byte(rng.Intn(32))
+			case 1:
+				sb[j] = []byte{'<', '>', '&', '"', '\\', 0x7f}[rng.Intn(6)]
+			case 2:
+				sb[j] = byte(128 + rng.Intn(128))
+			default:
+				sb[j] = byte('a' + rng.Intn(26))
+			}
+		}
+		f := math.Float64frombits(rng.Uint64())
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			f = float64(rng.Intn(1000)-500) * 1e-7
+		}
+		var vec []float32
+		if rng.Intn(4) != 0 {
+			vec = make([]float32, rng.Intn(5))
+			for j := range vec {
+				fv := float32(rng.NormFloat64()) * float32(math.Pow10(rng.Intn(20)-10))
+				if math.IsNaN(float64(fv)) || math.IsInf(float64(fv), 0) {
+					fv = 0
+				}
+				vec[j] = fv
+			}
+		}
+		var rawBytes []byte
+		if rng.Intn(4) != 0 {
+			rawBytes = make([]byte, rng.Intn(12))
+			for j := range rawBytes {
+				rawBytes[j] = byte(rng.Intn(256))
+			}
+		}
+		row := []collections.RowValue{
+			collections.RowString(string(sb)),
+			collections.RowInt64(int64(rng.Uint64())),
+			collections.RowUint64(rng.Uint64()),
+			collections.RowFloat64(f),
+			collections.RowBool(rng.Intn(2) == 0),
+			collections.RowValue{Bytes: rawBytes},
+			collections.RowValue{Bytes: jsonSamples[rng.Intn(len(jsonSamples))]},
+			collections.RowValue{Float32Vector: vec},
+		}
+		if rng.Intn(8) == 0 {
+			row[rng.Intn(len(row))] = collections.RowNull()
+		}
+		rows[i] = row
+	}
+
+	gotDocs, _, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(JSON): %v", err)
+	}
+	for i, row := range rows {
+		want, err := marshalRowSchemaReferenceJSON(schema, row)
+		if err != nil {
+			t.Fatalf("row %d ref marshal: %v", i, err)
+		}
+		if !bytes.Equal(gotDocs[i], want) {
+			t.Fatalf("fuzz row %d mismatch:\n got=%s\nwant=%s", i, gotDocs[i], want)
+		}
+	}
+}
+
+func TestEncodeRowSchemaValuesForTx_SelfContainedAndAliasSafe(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "name", Type: collections.RowColString},
+			{Name: "score", Type: collections.RowColFloat64},
+			{Name: "payload", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+
+	const n = 16
+	rows := make([][]collections.RowValue, n)
+	for i := 0; i < n; i++ {
+		var js []byte
+		if i%2 == 0 {
+			js = []byte(fmt.Sprintf(`{"nested":{"v":%d},"tag":"t%d"}`, i*10, i))
+		} else {
+			js = []byte(fmt.Sprintf(`[%d, "item"]`, i))
+		}
+		rows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i + 1)),
+			collections.RowString(fmt.Sprintf("user-%02d", i)),
+			collections.RowFloat64(float64(i) * 1.25),
+			collections.RowJSON(js),
+		}
+	}
+
+	docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(TemplateV1): %v", err)
+	}
+
+	// Verify 3-index slicing (cap == len) so callers appending to one row's
+	// slice can never overwrite the next row's bytes in the shared slab.
+	nextCopy := make([][]byte, n)
+	nextJSONCopy := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		if cap(docs[i]) != len(docs[i]) {
+			t.Fatalf("docs[%d] cap=%d != len=%d (missing 3-index slice)", i, cap(docs[i]), len(docs[i]))
+		}
+		if cap(rawJSONs[i]) != len(rawJSONs[i]) {
+			t.Fatalf("rawJSONs[%d] cap=%d != len=%d (missing 3-index slice)", i, cap(rawJSONs[i]), len(rawJSONs[i]))
+		}
+		nextCopy[i] = append([]byte(nil), docs[i]...)
+		nextJSONCopy[i] = append([]byte(nil), rawJSONs[i]...)
+	}
+	for i := 0; i < n-1; i++ {
+		_ = append(docs[i], 0xAA, 0xBB, 0xCC)
+		_ = append(rawJSONs[i], 'X', 'Y', 'Z')
+		if !bytes.Equal(docs[i+1], nextCopy[i+1]) {
+			t.Fatalf("appending to docs[%d] corrupted docs[%d]", i, i+1)
+		}
+		if !bytes.Equal(rawJSONs[i+1], nextJSONCopy[i+1]) {
+			t.Fatalf("appending to rawJSONs[%d] corrupted rawJSONs[%d]", i, i+1)
+		}
+	}
+
+	// Verify every row is independently self-contained (can be inserted alone
+	// into a fresh collection, including row 15 without rows 0..14).
+	for _, idx := range []int{0, 1, n - 1} {
+		dir := filepath.Join(t.TempDir(), fmt.Sprintf("single_%d", idx))
+		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		colOpts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, schema)
+		if err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "users",
+			Options: colOpts,
+		}); err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("users")
+		if err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		id := []byte(fmt.Sprintf("id-%d", idx))
+		if _, err := col.Insert(id, docs[idx]); err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("independent Insert row %d failed: %v", idx, err)
+		}
+		rawStored, err := col.Get(id)
+		if err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("Get row %d: %v", idx, err)
+		}
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+		}
+		gotJSON, err := mat.StoredDocumentJSON(rawStored)
+		_ = mat.Close()
+		if err != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("StoredDocumentJSON row %d: %v", idx, err)
+		}
+		if !bytes.Equal(gotJSON, rawJSONs[idx]) {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("row %d materialized JSON mismatch:\n got=%s\nwant=%s", idx, gotJSON, rawJSONs[idx])
+		}
+		_ = mgr.Close()
+		_ = cleanup()
+	}
+
+	// Verify BSON format still works identically.
+	bsonDocs, bsonRaw, err := encodeRowSchemaValuesForTx(schema, rows[:2], collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(BSON): %v", err)
+	}
+	if bsonRaw != nil || len(bsonDocs) != 2 || len(bsonDocs[0]) == 0 {
+		t.Fatalf("unexpected BSON output: docs=%d raw=%v", len(bsonDocs), bsonRaw)
+	}
+
+	// End-to-end SQL transaction batch INSERT + reopen verification.
+	dir := filepath.Join(t.TempDir(), "sql_tx_batch")
+	stdDB, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("stdsql.Open: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := stdDB.ExecContext(ctx, `CREATE TABLE w5_users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION, active BOOLEAN) ENGINE = row`); err != nil {
+		_ = stdDB.Close()
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	tx, err := stdDB.BeginTx(ctx, nil)
+	if err != nil {
+		_ = stdDB.Close()
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO w5_users (id, name, score, active) VALUES (1, 'alice', 10.5, true), (2, 'bob<1>&2', -0.0, false), (3, 'carol', 99.25, true)`); err != nil {
+		_ = tx.Rollback()
+		_ = stdDB.Close()
+		t.Fatalf("INSERT batch: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		_ = stdDB.Close()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := stdDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	stdDB2, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("reopen stdsql.Open: %v", err)
+	}
+	defer func() { _ = stdDB2.Close() }()
+	var count int
+	var bobName string
+	if err := stdDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM w5_users`).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("reopen COUNT: count=%d err=%v", count, err)
+	}
+	if err := stdDB2.QueryRowContext(ctx, `SELECT name FROM w5_users WHERE id = 2`).Scan(&bobName); err != nil || bobName != "bob<1>&2" {
+		t.Fatalf("reopen name: got=%q err=%v", bobName, err)
+	}
+}
+
+func TestEncodeRowSchemaJSON_WhitespaceHeavySlabCap(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+
+	// Single row with 1 MiB of whitespace around a tiny JSON object.
+	hugeWhitespace := make([]byte, 0, (1<<20)+16)
+	hugeWhitespace = append(hugeWhitespace, bytes.Repeat([]byte(" "), 1<<20)...)
+	hugeWhitespace = append(hugeWhitespace, `{"a":1}`...)
+	singleRow := [][]collections.RowValue{{
+		collections.RowInt64(1),
+		collections.RowJSON(hugeWhitespace),
+	}}
+	jsonEst, docEst := estimateRowSchemaBatchSlabs(schema, singleRow, 16, true)
+	if jsonEst > 16<<10 {
+		t.Fatalf("single-row whitespace-heavy jsonEst=%d exceeds cap bound (want <= %d)", jsonEst, 16<<10)
+	}
+	if docEst > 16<<10 {
+		t.Fatalf("single-row whitespace-heavy docEst=%d exceeds cap bound (want <= %d)", docEst, 16<<10)
+	}
+	docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, singleRow, collections.DocumentFormatTemplateV1)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(single whitespace-heavy): %v", err)
+	}
+	if got := string(rawJSONs[0]); got != `{"id":1,"meta":{"a":1}}` {
+		t.Fatalf("compacted JSON got=%q want=%q", got, `{"id":1,"meta":{"a":1}}`)
+	}
+	if len(docs[0]) == 0 || cap(docs[0]) != len(docs[0]) || cap(rawJSONs[0]) != len(rawJSONs[0]) {
+		t.Fatalf("invalid 3-index slice invariant: doc=%d/%d raw=%d/%d", len(docs[0]), cap(docs[0]), len(rawJSONs[0]), cap(rawJSONs[0]))
+	}
+
+	// Multi-row batch with 100 x 64 KiB (6.4 MiB) whitespace-heavy JSON cells.
+	paddedNum := append(bytes.Repeat([]byte(" \t\n"), 20000), '7')
+	batch := make([][]collections.RowValue, 100)
+	for i := range batch {
+		batch[i] = []collections.RowValue{
+			collections.RowInt64(int64(i)),
+			collections.RowJSON(paddedNum),
+		}
+	}
+	batchJSONEst, batchDocEst := estimateRowSchemaBatchSlabs(schema, batch, 16, true)
+	if batchJSONEst > 320<<10 {
+		t.Fatalf("batch whitespace-heavy jsonEst=%d exceeds total cap bound (want <= %d)", batchJSONEst, 320<<10)
+	}
+	if batchDocEst > 320<<10 {
+		t.Fatalf("batch whitespace-heavy docEst=%d exceeds total cap bound (want <= %d)", batchDocEst, 320<<10)
+	}
+	batchDocs, _, err := encodeRowSchemaValuesForTx(schema, batch, collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("encodeRowSchemaValuesForTx(batch whitespace-heavy JSON): %v", err)
+	}
+	for i, d := range batchDocs {
+		want := fmt.Sprintf(`{"id":%d,"meta":7}`, i)
+		if string(d) != want {
+			t.Fatalf("batch row %d got=%q want=%q", i, d, want)
+		}
+	}
+}
+
+func makeBenchRowSchemaAndRows1024() (*collections.RowSchema, [][]collections.RowValue) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "tenant_id", Type: collections.RowColInt64},
+			{Name: "seq", Type: collections.RowColUint64},
+			{Name: "amount", Type: collections.RowColFloat64},
+			{Name: "active", Type: collections.RowColBool},
+			{Name: "name", Type: collections.RowColString},
+			{Name: "region", Type: collections.RowColString},
+			{Name: "tag", Type: collections.RowColBytes},
+		},
+	}
+	const n = 1024
+	rows := make([][]collections.RowValue, n)
+	regions := []string{"us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"}
+	for i := 0; i < n; i++ {
+		rows[i] = []collections.RowValue{
+			collections.RowInt64(int64(i + 1)),
+			collections.RowInt64(int64(i % 64)),
+			collections.RowUint64(uint64(1000000 + i)),
+			collections.RowFloat64(float64(i)*1.375 + 0.5),
+			collections.RowBool(i%2 == 0),
+			collections.RowString(fmt.Sprintf("customer-account-%06d", i)),
+			collections.RowString(regions[i%len(regions)]),
+			collections.RowBytes([]byte{byte(i), byte(i >> 8), 0x42, 0x99}),
+		}
+	}
+	return schema, rows
+}
+
+func BenchmarkEncodeRowSchemaValuesForTx_Batch1024_TemplateV1(b *testing.B) {
+	schema, rows := makeBenchRowSchemaAndRows1024()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+		if err != nil || len(docs) != len(rows) || len(rawJSONs) != len(rows) {
+			b.Fatalf("encode failed: err=%v docs=%d raw=%d", err, len(docs), len(rawJSONs))
+		}
+	}
+}
+
+func BenchmarkEncodeRowSchemaValuesForTx_Batch1024_TemplateV1_LegacyBaseline(b *testing.B) {
+	schema, rows := makeBenchRowSchemaAndRows1024()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		docs, rawJSONs, err := legacyEncodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatTemplateV1)
+		if err != nil || len(docs) != len(rows) || len(rawJSONs) != len(rows) {
+			b.Fatalf("encode failed: err=%v docs=%d raw=%d", err, len(docs), len(rawJSONs))
+		}
+	}
+}
+
+func BenchmarkEncodeRowSchemaValuesForTx_Batch1024_JSON(b *testing.B) {
+	schema, rows := makeBenchRowSchemaAndRows1024()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		docs, _, err := encodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+		if err != nil || len(docs) != len(rows) {
+			b.Fatalf("encode failed: err=%v docs=%d", err, len(docs))
+		}
+	}
+}
+
+func BenchmarkEncodeRowSchemaValuesForTx_Batch1024_JSON_LegacyBaseline(b *testing.B) {
+	schema, rows := makeBenchRowSchemaAndRows1024()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		docs, _, err := legacyEncodeRowSchemaValuesForTx(schema, rows, collections.DocumentFormatJSON)
+		if err != nil || len(docs) != len(rows) {
+			b.Fatalf("encode failed: err=%v docs=%d", err, len(docs))
+		}
+	}
+}

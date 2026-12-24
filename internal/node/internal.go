@@ -452,7 +452,7 @@ func (n *Node) ValidateInternalLeafLogRefs() error {
 		}
 		ptr := int(getUint16At(n.data, dirOff))
 		dirOff += DirectoryEntrySize
-		if ptr+internalLeafLogRefHeaderSize > len(n.data) {
+		if ptr < NodeHeaderSize || ptr+internalLeafLogRefHeaderSize > len(n.data) {
 			return ErrCorruptedNode
 		}
 		keyLen := int(binary.LittleEndian.Uint16(n.data[ptr : ptr+2]))
@@ -578,7 +578,7 @@ func (it *InternalChildIter) Next() (uint64, bool, error) {
 		}
 		ptr := int(getUint16At(it.data, it.dirOff))
 		it.dirOff += DirectoryEntrySize
-		if ptr+10 > len(it.data) {
+		if ptr < NodeHeaderSize || ptr+10 > len(it.data) {
 			return 0, false, ErrCorruptedNode
 		}
 		keyLen := int(getUint16(it.data[ptr : ptr+2]))

@@ -488,6 +488,18 @@ func TestTreeUsesAllOuterLeafRefs_RejectsMalformedLaterLeafRef(t *testing.T) {
 			if _, err := treeUsesAllOuterLeafRefs(d.Pager(), pageID); !errors.Is(err, node.ErrCorruptedNode) {
 				t.Fatalf("expected ErrCorruptedNode for malformed later leaf ref, got %v", err)
 			}
+			if !prefixComp {
+				// Also verify a directory offset pointing into the page header (< NodeHeaderSize) is rejected.
+				hdrCorrupt := append([]byte(nil), buf...)
+				binary.LittleEndian.PutUint16(hdrCorrupt[node.NodeHeaderSize+2:node.NodeHeaderSize+4], 0)
+				page.UpdateChecksum(hdrCorrupt)
+				if err := d.Pager().Write(pageID, hdrCorrupt); err != nil {
+					t.Fatalf("Write hdrCorrupt: %v", err)
+				}
+				if _, err := treeUsesAllOuterLeafRefs(d.Pager(), pageID); !errors.Is(err, node.ErrCorruptedNode) {
+					t.Fatalf("expected ErrCorruptedNode for header-pointing leaf-ref offset, got %v", err)
+				}
+			}
 		})
 	}
 }

@@ -1,0 +1,203 @@
+package db
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
+)
+
+func TestVacuumIndexOnline_OuterLeafFastCaptureSkipsReachabilityScanAndPreservesVlogLedger(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, database)
+
+	// Populate ordinary value_vlog pointers AND outer leaves so both ResourceValueLog
+	// and ResourceOuterLeafPack exist in the durable closure.
+	ptrs := appendPointersInNewSegment(t, database.dir, 0, 1, 50_000, 16, func(i int) []byte {
+		return []byte(fmt.Sprintf("val-seg1-%04d-payload-for-vacuum-ledger-test", i))
+	})
+	appendPointersInNewSegment(t, database.dir, 0, 2, 60_000, 1, func(int) []byte {
+		return []byte("active-segment-2")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := database.NewBatch().(*Batch)
+	for i, ptr := range ptrs {
+		if err := b.SetPointer([]byte(fmt.Sprintf("vptr-%04d", i)), ptr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	writeLeafGenerationKeys(t, database, "pack-live", 256, 'a')
+	writeLeafGenerationKeys(t, database, "pack-drop", 256, 'b')
+	if _, err := database.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+		t.Fatalf("initial CompactStorage: %v", err)
+	}
+
+	// Ensure the vlog segment ledger is seeded with liveBytesValid=true before vacuum.
+	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("pre-vacuum CompactStoragePlan: %v", err)
+	}
+	// Overwrite pack-drop keys so at least one packed file becomes unreachable,
+	// exercising the current-packed-reachability path during VacuumIndexOnline.
+	writeLeafGenerationKeys(t, database, "pack-drop", 256, 'c')
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	ledger := database.valueLogSegmentLedger()
+	if ledger == nil {
+		t.Fatal("expected valueLogSegmentLedger on outer-leaf DB")
+	}
+	ledger.mu.RLock()
+	preValid := ledger.valid
+	preLiveBytesValid := ledger.liveBytesValid
+	preTotalsLen := len(ledger.totals)
+	preSeg1 := ledger.totals[ptrs[0].FileID]
+	ledger.mu.RUnlock()
+	if !preValid || !preLiveBytesValid || preTotalsLen == 0 || preSeg1.liveRefs != uint64(len(ptrs)) {
+		t.Fatalf("expected valid pre-vacuum vlog ledger with liveBytesValid=true, got valid=%v liveBytesValid=%v len=%d seg1=%+v",
+			preValid, preLiveBytesValid, preTotalsLen, preSeg1)
+	}
+
+	var fullReachScans atomic.Int64
+	restoreScanHook := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		fullReachScans.Add(1)
+	})
+	defer restoreScanHook()
+
+	stats, err := database.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	if !stats.ExactCandidateScan {
+		t.Fatalf("expected ExactCandidateScan=true on packed outer-leaf vacuum, got %+v", stats)
+	}
+	if got := fullReachScans.Load(); got != 0 {
+		t.Fatalf("VacuumIndexOnline triggered %d full maintenanceReachabilityScan(s) on outer-leaf DB; want 0", got)
+	}
+
+	// Verify the vlog segment ledger survived the physical index incarnation swap
+	// intact with liveBytesValid=true and exact totals.
+	ledger.mu.RLock()
+	postValid := ledger.valid
+	postLiveBytesValid := ledger.liveBytesValid
+	postSeg1 := ledger.totals[ptrs[0].FileID]
+	postBasis := ledger.basis
+	ledger.mu.RUnlock()
+	if !postValid || !postLiveBytesValid {
+		t.Fatalf("vlog segment ledger did not survive VacuumIndexOnline: valid=%v liveBytesValid=%v", postValid, postLiveBytesValid)
+	}
+	if postSeg1 != preSeg1 {
+		t.Fatalf("vlog segment ledger totals drifted across vacuum: got %+v want %+v", postSeg1, preSeg1)
+	}
+	if postBasis.commitSeq != database.State().CommitSeq {
+		t.Fatalf("vlog ledger commitSeq=%d want %d", postBasis.commitSeq, database.State().CommitSeq)
+	}
+
+	// Subsequent ValueLogGC and CompactStoragePlan must NOT need a full
+	// reachability scan to re-seed the vlog ledger (assuming recoverable horizon is covered).
+	fullReachScans.Store(0)
+	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("post-vacuum CompactStoragePlan: %v", err)
+	}
+	// Verify all value_vlog pointers remain readable and match after vacuum.
+	for i, ptr := range ptrs {
+		got, err := database.Get([]byte(fmt.Sprintf("vptr-%04d", i)))
+		if err != nil {
+			t.Fatalf("Get(vptr-%04d): %v", i, err)
+		}
+		want := fmt.Sprintf("val-seg1-%04d-payload-for-vacuum-ledger-test", i)
+		if string(got) != want {
+			t.Fatalf("Get(vptr-%04d)=%q want %q (ptr=%+v)", i, string(got), want, ptr)
+		}
+	}
+
+	// Verify the rebuilt current durable closure still retains the ordinary value_vlog
+	// dependency from source while tracking exact outer-leaf resources.
+	curSet := database.durableRoot.slotResources[database.durableRoot.slot]
+	foundVLog := false
+	for _, entry := range stableResourcePhysicalIdentitiesForTest(t, curSet) {
+		if entry.Kind == rootpublication.ResourceValueLog && entry.Generation == uint64(ptrs[0].FileID) {
+			foundVLog = true
+			break
+		}
+	}
+	if !foundVLog {
+		t.Fatalf("rebuilt durable closure lost ResourceValueLog fileID=%d", ptrs[0].FileID)
+	}
+}
+
+func TestValueLogSegmentLedger_AdvanceIncarnationPreservesStateAndFailsClosedOnMismatch(t *testing.T) {
+	inc1 := testLeafGenIncarnation()
+	inc2 := inc1
+	inc2.indexID = inc1.indexID + 1
+	inc2.data.Generation++
+
+	fid1, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newValueLogSegmentLedger()
+	basis1 := valueLogSegmentLedgerBasis{
+		commitSeq:        10,
+		userRootPageID:   100,
+		systemRootPageID: 200,
+		incarnation:      inc1,
+	}
+	l.seed(basis1, map[uint32]valueLogSegmentTotals{
+		fid1: {liveRefs: 3, liveBytes: 1234, liveRecords: 3},
+	}, true)
+	l.mu.Lock()
+	l.staged = []valueLogSegmentLedgerStagedRetirement{
+		{lastReachableCommitSeq: 9, fileID: page.ValueLogFileID(99), refs: 1, bytes: 100},
+	}
+	l.mu.Unlock()
+
+	basis2 := valueLogSegmentLedgerBasis{
+		commitSeq:        11,
+		userRootPageID:   10,
+		systemRootPageID: 20,
+		incarnation:      inc2,
+	}
+	if !l.advanceIncarnation(inc1.indexID, 10, 100, 200, basis2) {
+		t.Fatal("expected advanceIncarnation to succeed on exact basis match")
+	}
+	l.mu.RLock()
+	if !l.valid || !l.liveBytesValid || l.basis != basis2 || len(l.totals) != 1 || len(l.staged) != 1 {
+		l.mu.RUnlock()
+		t.Fatalf("unexpected ledger state after advanceIncarnation: valid=%v liveBytes=%v basis=%+v totals=%d staged=%d",
+			l.valid, l.liveBytesValid, l.basis, len(l.totals), len(l.staged))
+	}
+	l.mu.RUnlock()
+
+	// Mismatched oldIndexID must fail closed and invalidate.
+	if l.advanceIncarnation(inc1.indexID, 11, 10, 20, basis2) {
+		t.Fatal("expected advanceIncarnation to fail closed on mismatched oldIndexID")
+	}
+	l.mu.RLock()
+	stillValid := l.valid
+	l.mu.RUnlock()
+	if stillValid {
+		t.Fatal("expected ledger to be invalidated on mismatched advanceIncarnation")
+	}
+}

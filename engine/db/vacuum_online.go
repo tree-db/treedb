@@ -2580,11 +2580,14 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		db.state.Store(newState)
 		publishedNewState = newState
 		// Vacuum rewrites physical index pages without changing logical value-log
-		// references, so advance the exact tracker with an empty delta.
+		// references, so advance the exact tracker and outer-leaf ledgers across
+		// the physical incarnation swap instead of forcing post-vacuum full scans.
 		if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {
 			db.valueLogRefTracker.invalidate()
 			valueLogRefTrackerErr = err
 		}
+		vlogLedgerAdvanced := db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
+		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationChanged)
 		db.publishSnapshotView(newGen, newState, db.valueLogManager, nil)
 		db.rootPublication = replacementRuntime
 		replacementRuntime = nil
@@ -2597,6 +2600,14 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		relocationCommitted = true
 		unlockCutover(true)
 		publicationCompleted = true
+		if !db.readOnly && !db.publicationPoisoned.Load() {
+			if vlogLedgerAdvanced {
+				db.persistValueLogSegmentLedger()
+			}
+			if leafLedgerAdvanced {
+				db.persistLeafGenerationLedger()
+			}
+		}
 		runStats.SwapPublishDuration += time.Since(swapPublishStarted)
 		if hook := db.vacuumAfterSwapPublishHook; hook != nil {
 			hook(*runStats)

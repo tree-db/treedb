@@ -688,6 +688,68 @@ func cancelMatchingLeafLogPtrs(added, retired []page.LeafLogPtr) (netAdded, netR
 	return netAdded, netRetired
 }
 
+func (l *leafGenerationLedger) advanceIncarnation(
+	oldIndexID uint64,
+	oldCommitSeq, oldUserRootID, oldSysRootID uint64,
+	newBasis leafGenerationLedgerBasis,
+) bool {
+	if l == nil || l.disabled.Load() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.valid {
+		return false
+	}
+	if oldIndexID == 0 || !newBasis.incarnation.valid() ||
+		l.basis.incarnation.indexID != oldIndexID ||
+		l.basis.commitSeq != oldCommitSeq ||
+		l.basis.userRootPageID != oldUserRootID ||
+		l.basis.systemRootPageID != oldSysRootID ||
+		(newBasis.commitSeq != oldCommitSeq && newBasis.commitSeq != oldCommitSeq+1) {
+		l.resetInvalidLocked()
+		return false
+	}
+	l.basis = newBasis
+	l.dirty = true
+	l.version++
+	return true
+}
+
+func (db *DB) advanceLeafGenerationLedgerAfterVacuumLocked(
+	oldIndexID uint64,
+	oldState, newState *DBState,
+	nextIncarnation valueLogRefIncarnation,
+	outerLeavesChanged bool,
+) bool {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false
+	}
+	l := db.existingLeafGenerationLedger()
+	if l == nil {
+		return false
+	}
+	if outerLeavesChanged || oldState == nil || newState == nil ||
+		newState.LeafGenerations == nil || newState.LeafGenerations.sourceManifest == nil {
+		l.invalidate()
+		return false
+	}
+	return l.advanceIncarnation(
+		oldIndexID,
+		oldState.CommitSeq,
+		oldState.RootPageID,
+		oldState.SystemRootPageID,
+		leafGenerationLedgerBasis{
+			commitSeq:                  newState.CommitSeq,
+			userRootPageID:             newState.RootPageID,
+			systemRootPageID:           newState.SystemRootPageID,
+			leafGenerationStateVersion: newState.LeafGenerationStateVersion,
+			manifestRevision:           newState.LeafGenerations.sourceManifest.ManifestRevision,
+			incarnation:                nextIncarnation,
+		},
+	)
+}
+
 func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 	l := db.existingLeafGenerationLedger()
 	if l == nil {

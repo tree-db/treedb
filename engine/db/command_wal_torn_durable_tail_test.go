@@ -194,6 +194,17 @@ func TestFixedWAL_TornTerminalDurableTail_ErrorAndExplicitDrop(t *testing.T) {
 		t.Fatalf("failed-closed Open() mutated fixed WAL segment (err=%v)", err)
 	}
 
+	// Read-only Open() must also fail closed with ErrCorrupt on a torn durable
+	// fixed-WAL extent (must not silently stop at ErrCommandWALTerminalTail).
+	roOpts := opts
+	roOpts.ReadOnly = true
+	if roDB, roErr := Open(roOpts); roErr == nil {
+		_ = roDB.Close()
+		t.Fatalf("read-only Open() unexpectedly succeeded with torn durable fixed-WAL extent")
+	} else if !errors.Is(roErr, commitlog.ErrCorrupt) {
+		t.Fatalf("read-only Open() err=%v want commitlog.ErrCorrupt", roErr)
+	}
+
 	// 2. Read-only inspection returns exact plan without mutating storage.
 	plan, err := InspectTerminalTornDurableWALRecord(opts)
 	if err != nil {
@@ -697,6 +708,74 @@ func TestTornDurableTail_RefusesWhenHigherLSNOrBelowFrontier(t *testing.T) {
 			t.Fatalf("refused drop mutated WAL segments")
 		}
 	})
+
+	t.Run("inflated_stream_outer_length_hiding_successor_refused", func(t *testing.T) {
+		dir, opts, applied := setupTwoLaneBase(t)
+		if entries, err := os.ReadDir(WALDirPath(dir)); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasPrefix(entry.Name(), "commit-") {
+					_ = os.Remove(filepath.Join(WALDirPath(dir), entry.Name()))
+				}
+			}
+		}
+		seg10 := filepath.Join(WALDirPath(dir), commitlog.CommandSegmentName(0, 10))
+		w, err := commitlog.NewWriter(seg10)
+		if err != nil {
+			t.Fatalf("NewWriter(seg10): %v", err)
+		}
+		if err := w.AppendCommand(encodeRawKVTestEnvelope(t, applied+1, commitlog.CommandDurabilityDurable, []byte("k1"), []byte("v1"))); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand(1): %v", err)
+		}
+		if err := w.Flush(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Flush(1): %v", err)
+		}
+		info1, err := os.Stat(seg10)
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Stat(1): %v", err)
+		}
+		rec2Start := info1.Size()
+		if err := w.AppendCommand(encodeRawKVTestEnvelope(t, applied+2, commitlog.CommandDurabilityDurable, []byte("k2"), []byte("v2"))); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand(2): %v", err)
+		}
+		if err := w.AppendCommand(encodeRawKVTestEnvelope(t, applied+3, commitlog.CommandDurabilityDurable, []byte("k3"), []byte("v3"))); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand(3): %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(seg10): %v", err)
+		}
+
+		// Inflate record 2's outer length so it spans past EOF, hiding the
+		// complete successor record 3 in the same stream segment.
+		raw, err := os.ReadFile(seg10)
+		if err != nil {
+			t.Fatalf("ReadFile(seg10): %v", err)
+		}
+		inflatedLen := uint32(int64(len(raw))-rec2Start) + 64
+		binary.LittleEndian.PutUint32(raw[rec2Start:rec2Start+4], inflatedLen)
+		if err := os.WriteFile(seg10, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile(seg10): %v", err)
+		}
+
+		if _, err := InspectTerminalTornDurableWALRecord(opts); !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("Inspect(inflated outer length) err=%v want commitlog.ErrCorrupt", err)
+		}
+		backupPath := filepath.Join(t.TempDir(), "inflated.bak")
+		if _, err := DropTerminalTornDurableWALRecord(opts, backupPath); !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("Drop(inflated outer length) err=%v want commitlog.ErrCorrupt", err)
+		}
+		if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("refused inflated-length drop created backup file")
+		}
+		after, err := os.ReadFile(seg10)
+		if err != nil || !bytes.Equal(raw, after) {
+			t.Fatalf("refused inflated-length drop mutated segment (err=%v)", err)
+		}
+	})
 }
 
 func TestPooledOpen_CoveredTornDurableFixedWALExtentFailsClosed(t *testing.T) {
@@ -738,6 +817,16 @@ func TestPooledOpen_CoveredTornDurableFixedWALExtentFailsClosed(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
+	// Clear covered WAL segments so OpenCommandJournal assigns exact covered
+	// LSNs (applied-1 and applied) in a fresh fixed WAL segment.
+	if entries, err := os.ReadDir(WALDirPath(dir)); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasPrefix(entry.Name(), "commit-") {
+				_ = os.Remove(filepath.Join(WALDirPath(dir), entry.Name()))
+			}
+		}
+	}
+
 	// Write a fixed WAL segment on lane 0 with a covered torn durable extent
 	// (LSN == applied, CommandDurabilityDurable).
 	j, err := commitlog.OpenCommandJournal(WALDirPath(dir), commitlog.CommandJournalOptions{
@@ -750,17 +839,27 @@ func TestPooledOpen_CoveredTornDurableFixedWALExtentFailsClosed(t *testing.T) {
 		t.Fatalf("OpenCommandJournal: %v", err)
 	}
 	segPath := j.ActivePath()
-	if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-1"), []byte("v1"))); err != nil {
+	gotLSN1, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-1"), []byte("v1")))
+	if err != nil {
 		_ = j.Close()
 		t.Fatalf("AppendCommand(1): %v", err)
+	}
+	if gotLSN1 != applied-1 {
+		_ = j.Close()
+		t.Fatalf("gotLSN1=%d want %d", gotLSN1, applied-1)
 	}
 	if err := j.Sync(); err != nil {
 		_ = j.Close()
 		t.Fatalf("Sync(1): %v", err)
 	}
-	if _, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-torn"), bytes.Repeat([]byte("C"), 256))); err != nil {
+	gotLSN2, err := j.AppendCommand(encodeRawKVTestEnvelope(t, 0, commitlog.CommandDurabilityDurable, []byte("cov-torn"), bytes.Repeat([]byte("C"), 256)))
+	if err != nil {
 		_ = j.Close()
 		t.Fatalf("AppendCommand(2): %v", err)
+	}
+	if gotLSN2 != applied {
+		_ = j.Close()
+		t.Fatalf("gotLSN2=%d want %d (covered)", gotLSN2, applied)
 	}
 	if err := j.Sync(); err != nil {
 		_ = j.Close()
@@ -783,9 +882,34 @@ func TestPooledOpen_CoveredTornDurableFixedWALExtentFailsClosed(t *testing.T) {
 	if !errors.Is(err, commitlog.ErrCorrupt) {
 		t.Fatalf("pooled Open() err=%v want commitlog.ErrCorrupt", err)
 	}
+	// Single-lane Open(), read-only Open(), and explicit Drop must all fail
+	// closed on a covered torn durable fixed-WAL extent without mutation.
+	singleOpts := opts
+	singleOpts.JournalLanes = 1
+	if singleDB, sErr := Open(singleOpts); sErr == nil {
+		_ = singleDB.Close()
+		t.Fatalf("single-lane Open() unexpectedly succeeded on covered torn durable fixed-WAL extent")
+	} else if !errors.Is(sErr, commitlog.ErrCorrupt) {
+		t.Fatalf("single-lane Open() err=%v want commitlog.ErrCorrupt", sErr)
+	}
+	roOpts := singleOpts
+	roOpts.ReadOnly = true
+	if roDB, roErr := Open(roOpts); roErr == nil {
+		_ = roDB.Close()
+		t.Fatalf("read-only Open() unexpectedly succeeded on covered torn durable fixed-WAL extent")
+	} else if !errors.Is(roErr, commitlog.ErrCorrupt) {
+		t.Fatalf("read-only Open() err=%v want commitlog.ErrCorrupt", roErr)
+	}
+	backupPath := filepath.Join(t.TempDir(), "covered-durable.bak")
+	if _, dErr := DropTerminalTornDurableWALRecord(singleOpts, backupPath); !errors.Is(dErr, commitlog.ErrCorrupt) {
+		t.Fatalf("Drop(covered torn durable extent) err=%v want commitlog.ErrCorrupt", dErr)
+	}
+	if _, statErr := os.Stat(backupPath); !os.IsNotExist(statErr) {
+		t.Fatalf("refused covered-durable drop created backup file")
+	}
 	after, err := os.ReadFile(segPath)
 	if err != nil || !bytes.Equal(before, after) {
-		t.Fatalf("pooled Open() mutated covered torn durable fixed-WAL segment (err=%v)", err)
+		t.Fatalf("covered torn durable fixed-WAL segment was mutated (err=%v)", err)
 	}
 }
 

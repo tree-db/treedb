@@ -2590,69 +2590,81 @@ type CommandWALIncompleteFrame struct {
 func (*CommandWALIncompleteFrame) Error() string { return ErrCommandWALTerminalTail.Error() }
 func (*CommandWALIncompleteFrame) Unwrap() error { return ErrCommandWALTerminalTail }
 
-// InspectLogicalTailRawBytes reads the exact physical raw bytes that would be
-// removed if path were truncated to logicalOffset. For stream WALs it returns
-// [logicalOffset, fileSize). For fixed WAL containers it verifies that the
-// extent beginning at logicalOffset is the terminal extent, is marked
-// incomplete, and no earlier extent is incomplete, and returns its exact
-// physical extent bytes [extent.physical, extent.end).
-func InspectLogicalTailRawBytes(path string, logicalOffset int64) (raw []byte, physicalStart int64, physicalEnd int64, isFixed bool, err error) {
+// InspectLogicalTailPhysicalRange validates the terminal tail starting at
+// logicalOffset and returns its exact physical byte range [physicalStart,
+// physicalEnd) without allocating or reading the tail bytes. For stream WALs
+// it returns [logicalOffset, fileSize). For fixed WAL containers it verifies
+// that the extent beginning at logicalOffset is the terminal extent, is marked
+// incomplete, and no earlier extent is incomplete; for TDBWAL4 it returns
+// [extent.physical, capacity) (the full physical tail replaced by
+// TruncateLogicalFile).
+func InspectLogicalTailPhysicalRange(path string, logicalOffset int64) (physicalStart int64, physicalEnd int64, isFixed bool, err error) {
 	if logicalOffset < 0 {
-		return nil, 0, 0, false, os.ErrInvalid
+		return 0, 0, false, os.ErrInvalid
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, 0, false, err
+		return 0, 0, false, err
 	}
 	defer f.Close()
 	state, _, err := loadFixedWAL(f)
 	if err != nil {
-		return nil, 0, 0, false, err
+		return 0, 0, false, err
 	}
 	if state == nil {
 		info, statErr := f.Stat()
 		if statErr != nil {
-			return nil, 0, 0, false, statErr
+			return 0, 0, false, statErr
 		}
 		if logicalOffset >= info.Size() {
-			return nil, 0, 0, false, fmt.Errorf("%w: logical offset %d beyond stream size %d", ErrCorrupt, logicalOffset, info.Size())
+			return 0, 0, false, fmt.Errorf("%w: logical offset %d beyond stream size %d", ErrCorrupt, logicalOffset, info.Size())
 		}
-		length := info.Size() - logicalOffset
-		buf := make([]byte, length)
-		if _, readErr := io.ReadFull(io.NewSectionReader(f, logicalOffset, length), buf); readErr != nil {
-			return nil, 0, 0, false, readErr
-		}
-		return buf, logicalOffset, info.Size(), false, nil
+		return logicalOffset, info.Size(), false, nil
 	}
 	defer state.releaseReaderSlices()
 	if len(state.extents) == 0 {
-		return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL has no extents", ErrCorrupt)
+		return 0, 0, true, fmt.Errorf("%w: fixed WAL has no extents", ErrCorrupt)
 	}
 	lastIdx := len(state.extents) - 1
 	for i := 0; i < lastIdx; i++ {
 		if state.incomplete[state.extents[i].logical] != nil {
-			return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL has non-terminal incomplete extent at logical=%d", ErrCorrupt, state.extents[i].logical)
+			return 0, 0, true, fmt.Errorf("%w: fixed WAL has non-terminal incomplete extent at logical=%d", ErrCorrupt, state.extents[i].logical)
 		}
 	}
 	last := state.extents[lastIdx]
 	if last.logical != logicalOffset || state.incomplete[last.logical] == nil {
-		return nil, 0, 0, true, fmt.Errorf("%w: fixed WAL terminal extent logical=%d does not match requested offset=%d", ErrCorrupt, last.logical, logicalOffset)
+		return 0, 0, true, fmt.Errorf("%w: fixed WAL terminal extent logical=%d does not match requested offset=%d", ErrCorrupt, last.logical, logicalOffset)
 	}
 	end := last.end
 	if state.v4 {
 		// TruncateLogicalFile atomically replaces the container with a fresh
-		// image zeroing [last.physical, state.capacity), so for TDBWAL4 back up
+		// image zeroing [last.physical, state.capacity), so for TDBWAL4 report
 		// the full physical tail replaced by apply (including any stale
 		// prior-identity reserve bytes beyond last.end).
 		end = state.capacity
 	}
 	if end <= last.physical || end > state.capacity {
-		return nil, 0, 0, true, ErrCorrupt
+		return 0, 0, true, ErrCorrupt
 	}
-	length := end - last.physical
+	return last.physical, end, true, nil
+}
+
+// InspectLogicalTailRawBytes reads the exact physical raw bytes that would be
+// removed if path were truncated to logicalOffset.
+func InspectLogicalTailRawBytes(path string, logicalOffset int64) (raw []byte, physicalStart int64, physicalEnd int64, isFixed bool, err error) {
+	physicalStart, physicalEnd, isFixed, err = InspectLogicalTailPhysicalRange(path, logicalOffset)
+	if err != nil {
+		return nil, 0, 0, isFixed, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, 0, isFixed, err
+	}
+	defer f.Close()
+	length := physicalEnd - physicalStart
 	buf := make([]byte, length)
-	if _, readErr := io.ReadFull(io.NewSectionReader(f, last.physical, length), buf); readErr != nil {
-		return nil, 0, 0, true, readErr
+	if _, readErr := io.ReadFull(io.NewSectionReader(f, physicalStart, length), buf); readErr != nil {
+		return nil, 0, 0, isFixed, readErr
 	}
-	return buf, last.physical, end, true, nil
+	return buf, physicalStart, physicalEnd, isFixed, nil
 }

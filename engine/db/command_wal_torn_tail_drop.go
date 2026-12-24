@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +84,7 @@ func InspectTerminalTornDurableWALRecord(opts Options) (*TornDurableWALDropPlan,
 	} else if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, lockfile.ErrUnsupported)) {
 		return nil, err
 	}
-	plan, _, err := inspectTerminalTornDurableWALRecordLocked(opts)
+	plan, err := inspectTerminalTornDurableWALRecordLocked(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +98,7 @@ func InspectTerminalTornDurableWALRecord(opts Options) (*TornDurableWALDropPlan,
 // refuses without mutating anything if any segment contains a higher LSN, if
 // damage is at or below DurableFrontier, if any other recovery blocker exists,
 // or if there is no terminal torn durable tail. Before mutating the segment, it
-// writes and fsyncs an exact backup copy of the removed raw bytes to
+// streams and fsyncs an exact backup copy of the removed raw bytes to
 // backupPath, truncates/clears only the terminal torn durable record, and syncs
 // both the segment and the WAL directory.
 func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDurableWALDropResult, error) {
@@ -113,12 +114,12 @@ func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDur
 	}
 	defer func() { _ = lock.Close() }()
 
-	plan, raw, err := inspectTerminalTornDurableWALRecordLocked(opts)
+	plan, err := inspectTerminalTornDurableWALRecordLocked(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := writeAndSyncTornTailBackup(backupPath, raw); err != nil {
+	if err := writeAndSyncTornTailBackupFromRange(plan.SegmentPath, plan.PhysicalStart, plan.PhysicalEnd, backupPath); err != nil {
 		return nil, err
 	}
 
@@ -150,32 +151,32 @@ func DropTerminalTornDurableWALRecord(opts Options, backupPath string) (*TornDur
 	}, nil
 }
 
-func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDropPlan, []byte, error) {
+func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDropPlan, error) {
 	appliedLSN, storeID, frameCipher, dictLookup, cleanup, err := openRecoveredReadOnlyState(opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer cleanup()
 	if err := ValidateStoreIDGate(opts.Dir, storeID); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	expectedStoreID, err := effectiveStoreIDForWALValidation(opts.Dir, storeID)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	segments, err := listRecoverySegmentsWithOptions(opts.Dir, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, frameCipher); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	physicalFrames, coveredTailRepairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, appliedLSN, opts.WALMaxSegmentBytes, frameCipher, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(coveredTailRepairs) > 0 {
-		return nil, nil, fmt.Errorf("%w: WAL has %d covered non-active tail repair(s) besides terminal torn durable tail", ErrRecoveryRequired, len(coveredTailRepairs))
+		return nil, fmt.Errorf("%w: WAL has %d covered non-active tail repair(s) besides terminal torn durable tail", ErrRecoveryRequired, len(coveredTailRepairs))
 	}
 	var ridMap map[uint64]page.ValuePtr
 	needsRIDMap := false
@@ -188,7 +189,7 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	if needsRIDMap {
 		ridMap, err = scanValueLogSegmentsWithCipher(segments, dictLookup, frameCipher)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	hasRID := func(rid uint64) bool {
@@ -198,17 +199,17 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 
 	_, err = classifyCommandWALV2Frames(physicalFrames, appliedLSN, hasRID)
 	if err == nil {
-		return nil, nil, ErrNoTerminalTornDurableWALTail
+		return nil, ErrNoTerminalTornDurableWALTail
 	}
 	var tornErr *CommandWALTornDurableTailError
 	if !errors.As(err, &tornErr) {
-		return nil, nil, err
+		return nil, err
 	}
 	if tornErr.LSN <= tornErr.DurableFrontier || tornErr.LSN <= appliedLSN {
-		return nil, nil, fmt.Errorf("%w: torn durable record lsn=%d is not strictly above durable_frontier=%d applied=%d", commitlog.ErrCorrupt, tornErr.LSN, tornErr.DurableFrontier, appliedLSN)
+		return nil, fmt.Errorf("%w: torn durable record lsn=%d is not strictly above durable_frontier=%d applied=%d", commitlog.ErrCorrupt, tornErr.LSN, tornErr.DurableFrontier, appliedLSN)
 	}
 	if tornErr.SegmentPath == "" {
-		return nil, nil, fmt.Errorf("%w: torn durable record missing segment path", commitlog.ErrCorrupt)
+		return nil, fmt.Errorf("%w: torn durable record missing segment path", commitlog.ErrCorrupt)
 	}
 
 	// Verify no segment contains a higher LSN and isolate the exact single
@@ -217,7 +218,7 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	for i := range physicalFrames {
 		f := &physicalFrames[i]
 		if f.Envelope.LSN > tornErr.LSN {
-			return nil, nil, fmt.Errorf("%w: higher lsn=%d exists after torn durable lsn=%d", commitlog.ErrCorrupt, f.Envelope.LSN, tornErr.LSN)
+			return nil, fmt.Errorf("%w: higher lsn=%d exists after torn durable lsn=%d", commitlog.ErrCorrupt, f.Envelope.LSN, tornErr.LSN)
 		}
 		if f.Incomplete &&
 			f.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable &&
@@ -225,13 +226,13 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 			f.Coordinate.SourceSegment == tornErr.SegmentPath &&
 			f.Coordinate.StartOffset == tornErr.StartOffset {
 			if matchIdx >= 0 {
-				return nil, nil, fmt.Errorf("%w: duplicate torn durable frame at lsn=%d", commitlog.ErrCorrupt, tornErr.LSN)
+				return nil, fmt.Errorf("%w: duplicate torn durable frame at lsn=%d", commitlog.ErrCorrupt, tornErr.LSN)
 			}
 			matchIdx = i
 		}
 	}
 	if matchIdx < 0 {
-		return nil, nil, fmt.Errorf("%w: torn durable frame lsn=%d not located in physical scan", commitlog.ErrCorrupt, tornErr.LSN)
+		return nil, fmt.Errorf("%w: torn durable frame lsn=%d not located in physical scan", commitlog.ErrCorrupt, tornErr.LSN)
 	}
 
 	// Confirm dropping ONLY this single terminal torn durable record leaves a
@@ -241,15 +242,20 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 	remaining = append(remaining, physicalFrames[matchIdx+1:]...)
 	afterClass, afterErr := classifyCommandWALV2Frames(remaining, appliedLSN, hasRID)
 	if afterErr != nil {
-		return nil, nil, fmt.Errorf("treedb: WAL has additional recovery blockers besides terminal torn durable tail lsn=%d: %w", tornErr.LSN, afterErr)
+		return nil, fmt.Errorf("treedb: WAL has additional recovery blockers besides terminal torn durable tail lsn=%d: %w", tornErr.LSN, afterErr)
 	}
 	if len(afterClass.DiscardSuffix) != 0 {
-		return nil, nil, fmt.Errorf("%w: WAL has additional unapplied suffix (first_lsn=%d) besides terminal torn durable tail lsn=%d", ErrRecoveryRequired, afterClass.Diagnostic.FirstDiscardedLSN, tornErr.LSN)
+		return nil, fmt.Errorf("%w: WAL has additional unapplied suffix (first_lsn=%d) besides terminal torn durable tail lsn=%d", ErrRecoveryRequired, afterClass.Diagnostic.FirstDiscardedLSN, tornErr.LSN)
 	}
 
-	raw, physStart, physEnd, isFixed, err := commitlog.InspectLogicalTailRawBytes(tornErr.SegmentPath, tornErr.StartOffset)
+	physStart, physEnd, isFixed, err := commitlog.InspectLogicalTailPhysicalRange(tornErr.SegmentPath, tornErr.StartOffset)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if !isFixed {
+		if err := commitlog.ValidateStreamTerminalTornTail(tornErr.SegmentPath, tornErr.StartOffset, opts.WALMaxSegmentBytes); err != nil {
+			return nil, err
+		}
 	}
 
 	return &TornDurableWALDropPlan{
@@ -265,7 +271,7 @@ func inspectTerminalTornDurableWALRecordLocked(opts Options) (*TornDurableWALDro
 		RemovedBytes:    physEnd - physStart,
 		IsFixedWAL:      isFixed,
 		Warning:         TornDurableWALDropWarning,
-	}, raw, nil
+	}, nil
 }
 
 func validateTornTailBackupPath(dbDir, backupPath string) error {
@@ -392,34 +398,54 @@ func openRecoveredReadOnlyState(opts Options) (uint64, uint64, *crypto.FrameCiph
 	return db.meta.AppliedCommandLSN, db.storeID, frameCipher, dictLookup, cleanup, nil
 }
 
-func writeAndSyncTornTailBackup(backupPath string, raw []byte) error {
-	f, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+func writeAndSyncTornTailBackupFromRange(segPath string, physStart, physEnd int64, backupPath string) error {
+	if physStart < 0 || physEnd < physStart {
+		return fmt.Errorf("%w: invalid backup physical range %d..%d", commitlog.ErrCorrupt, physStart, physEnd)
+	}
+	src, err := os.Open(segPath)
+	if err != nil {
+		return fmt.Errorf("treedb: open WAL segment %s for backup: %w", segPath, err)
+	}
+	defer func() { _ = src.Close() }()
+
+	parentDir := filepath.Dir(backupPath)
+	childName := filepath.Base(backupPath)
+	parent, err := rootpublication.OpenStableParent(parentDir)
+	if err != nil {
+		return fmt.Errorf("treedb: open backup directory %s: %w", parentDir, err)
+	}
+	defer func() { _ = parent.Close() }()
+
+	dst, err := rootpublication.OpenStableChildFile(parent, childName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("treedb: create torn WAL tail backup %s: %w", backupPath, err)
 	}
-	writeErr := error(nil)
-	if len(raw) > 0 {
-		n, err := f.Write(raw)
+
+	length := physEnd - physStart
+	var writeErr error
+	if length > 0 {
+		buf := make([]byte, 32<<10)
+		copied, err := io.CopyBuffer(dst, io.NewSectionReader(src, physStart, length), buf)
 		if err != nil {
 			writeErr = err
-		} else if n != len(raw) {
-			writeErr = fmt.Errorf("short write (%d/%d)", n, len(raw))
+		} else if copied != length {
+			writeErr = fmt.Errorf("short copy (%d/%d)", copied, length)
 		}
 	}
 	if writeErr == nil {
-		writeErr = stableio.SyncFile(f)
+		writeErr = stableio.SyncFile(dst)
 	}
-	closeErr := f.Close()
+	closeErr := dst.Close()
 	if writeErr != nil {
-		_ = os.Remove(backupPath)
+		_ = rootpublication.RemoveStableChildFile(parent, childName)
 		return fmt.Errorf("treedb: write/sync torn WAL tail backup %s: %w", backupPath, writeErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(backupPath)
+		_ = rootpublication.RemoveStableChildFile(parent, childName)
 		return fmt.Errorf("treedb: close torn WAL tail backup %s: %w", backupPath, closeErr)
 	}
-	if err := syncDirFn(filepath.Dir(backupPath)); err != nil {
-		return fmt.Errorf("treedb: sync backup directory %s: %w", filepath.Dir(backupPath), err)
+	if err := stableio.SyncFile(parent); err != nil {
+		return fmt.Errorf("treedb: sync backup directory %s: %w", parentDir, err)
 	}
 	return nil
 }

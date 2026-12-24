@@ -191,6 +191,10 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 					_ = reader.Close()
 					return nil, nil, commitlog.ErrCorrupt
 				}
+				if partial.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable && partial.Envelope.LSN <= appliedLSN {
+					_ = reader.Close()
+					return nil, nil, fmt.Errorf("%w: covered incomplete durable command frame lsn=%d applied=%d", commitlog.ErrCorrupt, partial.Envelope.LSN, appliedLSN)
+				}
 				if lsnErr := acceptPhysicalLSN(partial.Envelope.LSN); lsnErr != nil {
 					_ = reader.Close()
 					return nil, nil, lsnErr

@@ -1168,6 +1168,10 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 			}
 			return scan, nil
 		}
+		var partial *commitlog.CommandWALIncompleteFrame
+		if errors.As(err, &partial) && partial.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable {
+			return scan, fmt.Errorf("%w: incomplete durable command frame lsn=%d", commitlog.ErrCorrupt, partial.Envelope.LSN)
+		}
 		if errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
 			scan.terminalTail = true
 			if allowTerminalTail {

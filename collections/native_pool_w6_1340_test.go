@@ -1708,3 +1708,265 @@ func BenchmarkPrefetchNativeBatchRows_1536(b *testing.B) {
 		}
 	}
 }
+
+func TestW6C3_UpdateBatchIntoDepKeysNeverStarveLaterCallback(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "dep_nostarve")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// 50 16-byte keys = 800 B total (256 B inline + 544 B spill).
+	// Coarse single-spill rounding would charge COWAllocationCharge(544)=1024 B
+	// (+480 B padding over strict sepCharge=544 B). Row 49 holds a 768 KiB doc so
+	// remaining headroom before prefetch exceeds 528 KiB, yet +480 B padding would
+	// starve Row 49's 768 KiB input clone under tight exact headroom.
+	const n = 50
+	ids := w6c3MakeOrderedHexIDs(n)
+	docs := make([][]byte, n)
+	for i := 0; i < n-1; i++ {
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+	largeDoc := []byte(`{"id":49,"p":"` + strings.Repeat("y", (768<<10)-16) + `"}`)
+	docs[n-1] = largeDoc
+
+	seed, err := mgr.nativeJSON.Begin("dep_nostarve")
+	if err != nil {
+		t.Fatalf("seed Begin: %v", err)
+	}
+	if err := seed.InsertBatch(ids, docs); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("seed Commit: %v", err)
+	}
+
+	makeItems := func() []UpdateBatchItem {
+		items := make([]UpdateBatchItem, n)
+		for i := 0; i < n; i++ {
+			idx := i
+			items[i] = UpdateBatchItem{
+				DocumentID: ids[i],
+				Update: func(cur []byte) ([]byte, bool, error) {
+					if idx == n-1 && len(cur) != len(largeDoc) {
+						return nil, false, fmt.Errorf("unexpected large doc len=%d", len(cur))
+					}
+					return nil, false, nil
+				},
+			}
+		}
+		return items
+	}
+
+	// Verify dep-key charge never exceeds strict sepCharge (544 B) + dep slice backing.
+	txDep, err := mgr.nativeJSON.Begin("dep_nostarve")
+	if err != nil {
+		t.Fatalf("Begin dep: %v", err)
+	}
+	depInit := txDep.charge
+	depBacking := memtable.COWAllocationCharge(uint64(len(txDep.dependencies)+n) * uint64(reflect.TypeOf(txnhistory.Dependency{}).Size()))
+	strictKeyCharge := uint64(n-16) * 16 // 544 B
+	if _, err := txDep.trackPointDependenciesBatch(txDep.bindings[0].namespace(), txnhistory.PointEffect, ids); err != nil {
+		_ = txDep.Close()
+		t.Fatalf("trackPointDependenciesBatch: %v", err)
+	}
+	if got := txDep.charge - depInit; got > depBacking+strictKeyCharge {
+		_ = txDep.Close()
+		t.Fatalf("dep-key charge=%d exceeded strict backing+sepCharge=%d (optional padding retained!)", got, depBacking+strictKeyCharge)
+	}
+	if err := txDep.Close(); err != nil {
+		t.Fatalf("dep Close: %v", err)
+	}
+
+	// Measure exact UpdateBatchInto delta and verify it succeeds with only +128 B slack.
+	txProbe, err := mgr.nativeJSON.Begin("dep_nostarve")
+	if err != nil {
+		t.Fatalf("probe Begin: %v", err)
+	}
+	txBefore := txProbe.charge
+	if _, err := txProbe.UpdateBatchInto("dep_nostarve", makeItems()); err != nil {
+		_ = txProbe.Close()
+		t.Fatalf("probe UpdateBatchInto: %v", err)
+	}
+	exactPeak := (txProbe.charge - txBefore) + memtable.COWAllocationCharge(txProbe.bindings[0].stageCharge) + memtable.COWAllocationCharge(24)
+	if err := txProbe.Close(); err != nil {
+		t.Fatalf("probe Close: %v", err)
+	}
+
+	w6c3DrainCOWBudget(t, mgr, budget)
+	txTight, err := mgr.nativeJSON.Begin("dep_nostarve")
+	if err != nil {
+		t.Fatalf("tight Begin: %v", err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	rem := w6c3RemainingHeadroom(budget)
+	if err := blocker.Resize(rem - (exactPeak + 128)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	res, err := txTight.UpdateBatchInto("dep_nostarve", makeItems())
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight UpdateBatchInto failed (dep-key padding starved later callback?): %v", err)
+	}
+	if len(res) != n || !res[n-1].Matched {
+		_ = txTight.Close()
+		t.Fatalf("unexpected tight results len=%d last=%+v", len(res), res[n-1])
+	}
+	if err := txTight.Close(); err != nil {
+		t.Fatalf("tight Close: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_StageNativeInsertLiveDuplicateNotMaskedByEagerReserveCapacity(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "dup_nomask")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	// Stage 8 live rows so g.rows.rows fills inlineRows (len=8, cap=8) and
+	// stageLeases[0] is already primed.
+	ids8 := w6c3MakeOrderedHexIDs(8)
+	docs8 := make([][]byte, 8)
+	for i := 0; i < 8; i++ {
+		docs8[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+
+	// Probe exact COW delta of the failing duplicate InsertBatchInto([ids8[0], unseen])
+	// WITHOUT eager row-table growth (should hit ErrDocumentExists before any row growth).
+	unseenID := []byte("00000000000000ff")
+	dupBatchIDs := [][]byte{ids8[0], unseenID}
+	dupBatchDocs := [][]byte{[]byte(`{"id":0}`), []byte(`{"id":255}`)}
+
+	txProbe, err := mgr.nativeJSON.Begin("dup_nomask")
+	if err != nil {
+		t.Fatalf("probe Begin: %v", err)
+	}
+	if err := txProbe.InsertBatchInto("dup_nomask", ids8, docs8); err != nil {
+		_ = txProbe.Close()
+		t.Fatalf("probe seed InsertBatchInto: %v", err)
+	}
+	stageBefore := txProbe.bindings[0].stageCharge
+	txBefore := txProbe.charge
+	err = txProbe.InsertBatchInto("dup_nomask", dupBatchIDs, dupBatchDocs)
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txProbe.Close()
+		t.Fatalf("probe duplicate InsertBatchInto err=%v, want ErrDocumentExists", err)
+	}
+	exactDelta := (txProbe.charge - txBefore) + (txProbe.bindings[0].stageCharge - stageBefore)
+	if err := txProbe.Close(); err != nil {
+		t.Fatalf("probe Close: %v", err)
+	}
+
+	// Eagerly growing g.rows.rows from 8 -> 16 costs COWAllocationCharge(16 * sizeof(nativeJSONRow)) >= 1536 B.
+	// Leave exactDelta + 128 B (< row-table growth cost!) and verify ErrDocumentExists is still returned,
+	// never masked by ErrCOWCapacity.
+	w6c3DrainCOWBudget(t, mgr, budget)
+	txTight, err := mgr.nativeJSON.Begin("dup_nomask")
+	if err != nil {
+		t.Fatalf("tight Begin: %v", err)
+	}
+	if err := txTight.InsertBatchInto("dup_nomask", ids8, docs8); err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight seed InsertBatchInto: %v", err)
+	}
+	if len(txTight.bindings[0].rows.rows) != 8 || cap(txTight.bindings[0].rows.rows) != 8 {
+		_ = txTight.Close()
+		t.Fatalf("expected full inlineRows (8/8), got %d/%d", len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows))
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	rem := w6c3RemainingHeadroom(budget)
+	if err := blocker.Resize(rem - (exactDelta + 128)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+	err = txTight.InsertBatchInto("dup_nomask", dupBatchIDs, dupBatchDocs)
+	blocker.Close()
+	if !errors.Is(err, ErrDocumentExists) {
+		_ = txTight.Close()
+		t.Fatalf("tight duplicate InsertBatchInto err=%v, want ErrDocumentExists (masked by eager reserve?)", err)
+	}
+	if err := txTight.Close(); err != nil {
+		t.Fatalf("tight Close: %v", err)
+	}
+	w6c3DrainCOWBudget(t, mgr, budget)
+}
+
+func TestW6C3_PooledBuffersClearOnlyUsedPrefix(t *testing.T) {
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "clear_prefix")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+
+	tx, err := mgr.nativeJSON.beginPooled("clear_prefix")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+
+	// Keep backing slice handles to inspect both used prefix [0:4] and untouched tail [4:16].
+	mutBacking := make([]memtable.COWMutation, 16)
+	effBacking := make([]txnhistory.Effect, 16)
+	rowBacking := make([]nativeJSONRow, 16)
+	chgBacking := make([]preparedBatchUpdate, 16)
+	depBacking := make([]txnhistory.Dependency, 16)
+	sentinel := []byte("keep")
+	for i := 0; i < 16; i++ {
+		mutBacking[i].Key = sentinel
+		effBacking[i].Key = sentinel
+		rowBacking[i].id = sentinel
+		chgBacking[i].documentID = sentinel
+		depBacking[i].Key = sentinel
+	}
+	tx.batchMutations = mutBacking[:4]
+	tx.batchMutationsUsed = 4
+	tx.batchEffects = effBacking[:4]
+	tx.batchEffectsUsed = 4
+	tx.batchRows = rowBacking[:4]
+	tx.batchRowsUsed = 4
+	tx.batchChanged = chgBacking[:4]
+	tx.batchChangedUsed = 4
+	tx.pooledDeps = depBacking[:0]
+	tx.pooledDepsUsed = 0
+	tx.dependencies = depBacking[:4:16]
+
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+
+	// Used prefix [0:4] MUST be cleared to nil across all 5 pooled buffers.
+	for i := 0; i < 4; i++ {
+		if mutBacking[i].Key != nil || effBacking[i].Key != nil || rowBacking[i].id != nil || chgBacking[i].documentID != nil || depBacking[i].Key != nil {
+			t.Fatalf("used slot %d was not cleared", i)
+		}
+	}
+	// Untouched tail [4:16] MUST NOT have been scanned/cleared by closeLocked or releasePooled.
+	for i := 4; i < 16; i++ {
+		if mutBacking[i].Key == nil || effBacking[i].Key == nil || rowBacking[i].id == nil || chgBacking[i].documentID == nil || depBacking[i].Key == nil {
+			t.Fatalf("untouched tail slot %d was redundantly cleared", i)
+		}
+	}
+	// Clean up test sentinel references so the pooled slices remain zeroed.
+	clear(mutBacking[4:])
+	clear(effBacking[4:])
+	clear(rowBacking[4:])
+	clear(chgBacking[4:])
+	clear(depBacking[4:])
+}

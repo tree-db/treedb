@@ -2276,15 +2276,19 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		upperNeed := len(g.rows.rows) + len(ids)
 		if upperNeed > cap(g.rows.rows) && upperNeed > len(g.rows.inlineRows) {
 			absent := len(ids)
+			hasLiveDup := false
 			if len(g.rows.rows) > 0 {
 				absent = 0
 				for i := range trackedIDs {
-					if g.rows.find(trackedIDs[i]) == nil {
+					if existing := g.rows.find(trackedIDs[i]); existing == nil {
 						absent++
+					} else if existing.current != nil {
+						hasLiveDup = true
+						break
 					}
 				}
 			}
-			if absent > 0 && len(g.rows.rows)+absent > cap(g.rows.rows) {
+			if !hasLiveDup && absent > 0 && len(g.rows.rows)+absent > cap(g.rows.rows) {
 				if err = g.rows.reserveWithTxn(t, g, len(g.rows.rows)+absent); err != nil {
 					return err
 				}

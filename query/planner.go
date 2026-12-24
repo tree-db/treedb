@@ -64,6 +64,9 @@ type CompiledPlan struct {
 	indexPreds                []collections.IndexedScalarPredicate
 	indexCombinator           collections.IndexedPredicateCombinator
 	indexResidual             bool // true if filter has predicates not fully covered by indexPreds
+	fallbackIndexPreds        []collections.IndexedScalarPredicate
+	fallbackIndexCombinator   collections.IndexedPredicateCombinator
+	fallbackIndexResidual     bool
 	vectorIndex               string
 	textIndex                 string
 	rlsReadCheck              func(doc []byte) (bool, error)
@@ -778,8 +781,11 @@ func (cp *CompiledPlan) selectRoute() error {
 	// columnar prefiltering/zone pruning cannot push down (e.g. float64 equality),
 	// while routing analytical GROUP BY queries with typedcolumn coverage and a
 	// pushable indexed predicate to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
-	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasUniqueEqualityIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta))) && cp.tryPlanColumnarScan(meta) {
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasSelectiveUniqueIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta))) && cp.tryPlanColumnarScan(meta) {
 		if len(cp.indexPreds) > 0 {
+			cp.fallbackIndexPreds = cp.indexPreds
+			cp.fallbackIndexCombinator = cp.indexCombinator
+			cp.fallbackIndexResidual = cp.indexResidual
 			cp.indexPreds = nil
 			cp.indexCombinator = collections.IndexedPredicateAnd
 			cp.indexResidual = false
@@ -818,14 +824,19 @@ func (cp *CompiledPlan) selectRoute() error {
 	return nil
 }
 
-// hasUniqueEqualityIndexPred reports whether cp.indexPreds contains an AND-conjunctive
-// full-key equality predicate against a unique secondary index, bounding matches to <= 1 row.
-func (cp *CompiledPlan) hasUniqueEqualityIndexPred(meta collections.CollectionMeta) bool {
+const maxSelectiveUniqueInList = 16
+
+// hasSelectiveUniqueIndexPred reports whether cp.indexPreds contains an AND-conjunctive
+// full-key equality or short IN list (<= maxSelectiveUniqueInList) against a unique
+// secondary index, bounding matches to a handful of rows.
+func (cp *CompiledPlan) hasSelectiveUniqueIndexPred(meta collections.CollectionMeta) bool {
 	if cp.indexCombinator != collections.IndexedPredicateAnd {
 		return false
 	}
 	for _, pred := range cp.indexPreds {
-		if pred.Op != collections.IndexedPredicateEq {
+		isSelectiveOp := pred.Op == collections.IndexedPredicateEq ||
+			(pred.Op == collections.IndexedPredicateIn && len(pred.Values) > 0 && len(pred.Values) <= maxSelectiveUniqueInList)
+		if !isSelectiveOp {
 			continue
 		}
 		for _, idx := range meta.Indexes {
@@ -841,11 +852,10 @@ func (cp *CompiledPlan) hasUniqueEqualityIndexPred(meta collections.CollectionMe
 }
 
 // hasColumnarFastPredForIndex reports whether every selected index predicate in
-// cp.indexPreds has a matching value-selective columnar fast predicate (Eq/In/Range
-// matching the constrained component field and typed-column value type, excluding
-// nullability-only predicates like IS NOT NULL and non-pushable types like double).
-// This guarantees switching from RouteIndexedRowScan to RouteColumnarScan retains
-// columnar zone pruning / fast prefiltering on the actual indexed constraint.
+// cp.indexPreds (including every leading prefix equality and the trailing
+// Eq/In/Range constraint, with both bounded ends of a range checked for exact
+// direction, inclusivity, and literal value) has a matching value-selective
+// columnar fast predicate on a compatible typed-column value type.
 func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta) bool {
 	if cp.filterExpr == nil || len(cp.indexPreds) == 0 {
 		return false
@@ -887,63 +897,158 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 		}
 	}
 
+	hasBoundPred := func(field string, vt collections.ColumnStoreValueType, bound collections.IndexRangeBound, isUpper bool) bool {
+		switch v := bound.Value.(type) {
+		case string:
+			if vt != collections.ColumnStoreValueString {
+				return false
+			}
+			wantKind := colPredDictGt
+			if isUpper {
+				if bound.Inclusive {
+					wantKind = colPredDictLte
+				} else {
+					wantKind = colPredDictLt
+				}
+			} else if bound.Inclusive {
+				wantKind = colPredDictGte
+			}
+			for _, fp := range pushed {
+				if fp.slotIdx >= 0 && fp.slotIdx < len(cp.projectedFields) && cp.projectedFields[fp.slotIdx] == field && fp.kind == wantKind && string(fp.strVal) == v {
+					return true
+				}
+			}
+		case int64:
+			if !isIntColType(vt) {
+				return false
+			}
+			wantKind := colPredIntGt
+			if isUpper {
+				if bound.Inclusive {
+					wantKind = colPredIntLte
+				} else {
+					wantKind = colPredIntLt
+				}
+			} else if bound.Inclusive {
+				wantKind = colPredIntGte
+			}
+			for _, fp := range pushed {
+				if fp.slotIdx >= 0 && fp.slotIdx < len(cp.projectedFields) && cp.projectedFields[fp.slotIdx] == field && fp.kind == wantKind && fp.intVal == v {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	hasMatchingFastPred := func(field string, op collections.IndexedPredicateOp, wantVal any, wantVals []any, lower, upper collections.IndexRangeBound) bool {
 		vt, ok := colTypeByField[field]
 		if !ok {
 			return false
 		}
-		for _, fp := range pushed {
-			if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) || cp.projectedFields[fp.slotIdx] != field {
-				continue
-			}
-			switch op {
-			case collections.IndexedPredicateEq:
-				switch v := wantVal.(type) {
-				case string:
-					if vt == collections.ColumnStoreValueString && fp.kind == colPredDictEq && string(fp.strVal) == v {
-						return true
-					}
-				case int64:
-					if isIntColType(vt) && fp.kind == colPredIntEq && fp.intVal == v {
+		switch op {
+		case collections.IndexedPredicateEq:
+			switch v := wantVal.(type) {
+			case string:
+				if vt != collections.ColumnStoreValueString {
+					return false
+				}
+				for _, fp := range pushed {
+					if fp.slotIdx >= 0 && fp.slotIdx < len(cp.projectedFields) && cp.projectedFields[fp.slotIdx] == field && fp.kind == colPredDictEq && string(fp.strVal) == v {
 						return true
 					}
 				}
-			case collections.IndexedPredicateIn:
-				if len(wantVals) == 0 {
-					continue
+			case int64:
+				if !isIntColType(vt) {
+					return false
 				}
-				switch wantVals[0].(type) {
-				case string:
-					if vt == collections.ColumnStoreValueString && ((fp.kind == colPredDictIn && !fp.negated) || fp.kind == colPredDictEq) {
+				for _, fp := range pushed {
+					if fp.slotIdx >= 0 && fp.slotIdx < len(cp.projectedFields) && cp.projectedFields[fp.slotIdx] == field && fp.kind == colPredIntEq && fp.intVal == v {
 						return true
-					}
-				case int64:
-					if isIntColType(vt) && ((fp.kind == colPredIntIn && !fp.negated) || fp.kind == colPredIntEq) {
-						return true
-					}
-				}
-			case collections.IndexedPredicateRange:
-				boundVal := lower.Value
-				if lower.Unbounded {
-					boundVal = upper.Value
-				}
-				switch boundVal.(type) {
-				case string:
-					if vt == collections.ColumnStoreValueString {
-						switch fp.kind {
-						case colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte:
-							return true
-						}
-					}
-				case int64:
-					if isIntColType(vt) {
-						switch fp.kind {
-						case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
-							return true
-						}
 					}
 				}
 			}
+			return false
+		case collections.IndexedPredicateIn:
+			if len(wantVals) == 0 {
+				return false
+			}
+			switch wantVals[0].(type) {
+			case string:
+				if vt != collections.ColumnStoreValueString {
+					return false
+				}
+				for _, fp := range pushed {
+					if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) || cp.projectedFields[fp.slotIdx] != field {
+						continue
+					}
+					if fp.kind == colPredDictEq && len(wantVals) == 1 {
+						if s, ok := wantVals[0].(string); ok && string(fp.strVal) == s {
+							return true
+						}
+					}
+					if fp.kind == colPredDictIn && !fp.negated && len(fp.strSet) == len(wantVals) {
+						allMatch := true
+						for _, wv := range wantVals {
+							s, ok := wv.(string)
+							if !ok {
+								allMatch = false
+								break
+							}
+							if _, exists := fp.strSet[s]; !exists {
+								allMatch = false
+								break
+							}
+						}
+						if allMatch {
+							return true
+						}
+					}
+				}
+			case int64:
+				if !isIntColType(vt) {
+					return false
+				}
+				for _, fp := range pushed {
+					if fp.slotIdx < 0 || fp.slotIdx >= len(cp.projectedFields) || cp.projectedFields[fp.slotIdx] != field {
+						continue
+					}
+					if fp.kind == colPredIntEq && len(wantVals) == 1 {
+						if n, ok := wantVals[0].(int64); ok && fp.intVal == n {
+							return true
+						}
+					}
+					if fp.kind == colPredIntIn && !fp.negated && len(fp.intSet) == len(wantVals) {
+						allMatch := true
+						for _, wv := range wantVals {
+							n, ok := wv.(int64)
+							if !ok {
+								allMatch = false
+								break
+							}
+							if _, exists := fp.intSet[n]; !exists {
+								allMatch = false
+								break
+							}
+						}
+						if allMatch {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		case collections.IndexedPredicateRange:
+			if lower.Unbounded && upper.Unbounded {
+				return false
+			}
+			if !lower.Unbounded && !hasBoundPred(field, vt, lower, false) {
+				return false
+			}
+			if !upper.Unbounded && !hasBoundPred(field, vt, upper, true) {
+				return false
+			}
+			return true
 		}
 		return false
 	}
@@ -959,17 +1064,12 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 		if len(ip.Prefix) >= len(comps) {
 			return false
 		}
-		matched := false
 		for pi, pv := range ip.Prefix {
-			if hasMatchingFastPred(comps[pi], collections.IndexedPredicateEq, pv, nil, collections.IndexRangeBound{Unbounded: true}, collections.IndexRangeBound{Unbounded: true}) {
-				matched = true
-				break
+			if !hasMatchingFastPred(comps[pi], collections.IndexedPredicateEq, pv, nil, collections.IndexRangeBound{Unbounded: true}, collections.IndexRangeBound{Unbounded: true}) {
+				return false
 			}
 		}
-		if !matched && hasMatchingFastPred(comps[len(ip.Prefix)], ip.Op, ip.Value, ip.Values, ip.Lower, ip.Upper) {
-			matched = true
-		}
-		if !matched {
+		if !hasMatchingFastPred(comps[len(ip.Prefix)], ip.Op, ip.Value, ip.Values, ip.Lower, ip.Upper) {
 			return false
 		}
 	}

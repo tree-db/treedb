@@ -226,7 +226,8 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("partial-prefix compound unique stale SelectedIndexes=%v, want empty", planPartialPrefix.Explain().SelectedIndexes)
 	}
 
-	// 5. OR combinator on unique index (code = 'c1' OR code = 'c4') -> NOT <= 1 row, routes to RouteColumnarScan.
+	// 5. Short 2-value OR on unique index (code = 'c1' OR code = 'c4', folded to 2-value IN) ->
+	// bounded to <= 2 rows, so RouteIndexedRowScan is preserved; large (> 16) unique IN routes to RouteColumnarScan.
 	planOrUniq, err := Compile(col, mgr, QueryPlan{
 		CollectionName: "w2_gb_idx_hybrid",
 		Filter: Or(
@@ -239,15 +240,41 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 	if err != nil {
 		t.Fatalf("Compile(OR unique): %v", err)
 	}
-	if got := planOrUniq.Explain().Route; got != RouteColumnarScan {
-		t.Fatalf("OR unique GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	if got := planOrUniq.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("short OR unique GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
 	}
 	resOrUniq, err := planOrUniq.Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute(OR unique): %v", err)
 	}
-	if resOrUniq.Stats.PrimaryDocsRead != 0 || len(resOrUniq.Rows) != 1 || resOrUniq.Rows[0].Values[1].I64 != 2 || resOrUniq.Rows[0].Values[2].I64 != 110 {
-		t.Fatalf("OR unique result mismatch: stats=%+v rows=%+v", resOrUniq.Stats, resOrUniq.Rows)
+	if len(resOrUniq.Rows) != 1 || resOrUniq.Rows[0].Values[1].I64 != 2 || resOrUniq.Rows[0].Values[2].I64 != 110 {
+		t.Fatalf("short OR unique result mismatch: stats=%+v rows=%+v", resOrUniq.Stats, resOrUniq.Rows)
+	}
+
+	largeUniqIn := make([]Value, 20)
+	largeUniqIn[0] = StringValue("c1")
+	largeUniqIn[1] = StringValue("c4")
+	for i := 2; i < len(largeUniqIn); i++ {
+		largeUniqIn[i] = StringValue(fmt.Sprintf("c_miss_%02d", i))
+	}
+	planLargeUniqIn, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         &Expr{Kind: ExprInList, Child: Field("code"), List: largeUniqIn},
+		GroupBy:        baseGroupBy,
+		OrderBy:        []OrderBySpec{{Field: "category"}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(large unique IN): %v", err)
+	}
+	if got := planLargeUniqIn.Explain().Route; got != RouteColumnarScan {
+		t.Fatalf("large unique IN GROUP BY route=%s, want %s", got, RouteColumnarScan)
+	}
+	resLargeUniqIn, err := planLargeUniqIn.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(large unique IN): %v", err)
+	}
+	if resLargeUniqIn.Stats.PrimaryDocsRead != 0 || len(resLargeUniqIn.Rows) != 1 || resLargeUniqIn.Rows[0].Values[1].I64 != 2 || resLargeUniqIn.Rows[0].Values[2].I64 != 110 {
+		t.Fatalf("large unique IN result mismatch: stats=%+v rows=%+v", resLargeUniqIn.Stats, resLargeUniqIn.Rows)
 	}
 
 	// 6. Non-GroupBy OLTP lookup (WHERE tenant_id = 't1' LIMIT 10) -> MUST stay on RouteIndexedRowScan.
@@ -348,6 +375,104 @@ func TestPlannerGroupBy_PrefersColumnarOverNonUniqueIndexedRowScan(t *testing.T)
 		t.Fatalf("Execute(float64 eq AND IS NOT NULL): %v", err)
 	}
 	w2GroupByRoutingAssertRowsEqual(t, "float64 eq + IS NOT NULL GROUP BY", resFloatEqNN.Rows, resFloatEq.Rows)
+
+	// 8d. Short positive IN list on single-field unique index and compound unique index -> RouteIndexedRowScan.
+	planUniqInSingle, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter:         &Expr{Kind: ExprInList, Child: Field("code"), List: []Value{StringValue("c1"), StringValue("c4")}},
+		GroupBy:        baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(unique single IN): %v", err)
+	}
+	if got := planUniqInSingle.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("unique single IN GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+	planUniqInCompound, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "w2_gb_idx_hybrid",
+		Filter: And(
+			Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+			&Expr{Kind: ExprInList, Child: Field("seq"), List: []Value{Int64Value(1), Int64Value(2)}},
+		),
+		GroupBy: baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(unique compound IN): %v", err)
+	}
+	if got := planUniqInCompound.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("unique compound IN GROUP BY route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 8e. Compound non-unique index (tenant_id, price) with pushable string prefix AND
+	// unpushable double equality -> MUST preserve RouteIndexedRowScan.
+	metaCompDoubleJSON := `{
+		"name": "w2_gb_comp_double",
+		"indexes": [
+			{"name": "idx_tenant_price", "components": [{"field": "tenant_id", "direction": 1}, {"field": "price", "direction": 1}], "value_type": "bson-ordered-v2"},
+			{"name": "idx_seq_v2", "components": [{"field": "seq", "direction": 1}], "value_type": "bson-ordered-v2"}
+		],
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "price", "path": "price", "value_type": "double", "owner": "typed_column_part"},
+					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`
+	colCompDouble, mgrCompDouble := w2GroupByRoutingOpenCollection(t, metaCompDoubleJSON, docs)
+	planCompDouble, err := Compile(colCompDouble, mgrCompDouble, QueryPlan{
+		CollectionName: "w2_gb_comp_double",
+		Filter: And(
+			Eq(Field("tenant_id"), Lit(StringValue("t1"))),
+			Eq(Field("price"), Lit(Float64Value(12.5))),
+		),
+		GroupBy: baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(compound prefix+double): %v", err)
+	}
+	if got := planCompDouble.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("compound (tenant_id, price) with double eq route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 8f. Indexed range with broad integer lower bound + selective fractional upper bound
+	// (seq >= 0 AND seq <= 1.5) -> fractional upper bound is residual, MUST preserve RouteIndexedRowScan.
+	planFracRange, err := Compile(colCompDouble, mgrCompDouble, QueryPlan{
+		CollectionName: "w2_gb_comp_double",
+		Filter: And(
+			Gte(Field("seq"), Lit(Int64Value(0))),
+			Lte(Field("seq"), Lit(Float64Value(1.5))),
+		),
+		GroupBy: baseGroupBy,
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile(fractional upper range): %v", err)
+	}
+	if got := planFracRange.Explain().Route; got != RouteIndexedRowScan {
+		t.Fatalf("broad int lower + fractional upper range route=%s, want %s", got, RouteIndexedRowScan)
+	}
+
+	// 8g. Columnar GROUP BY runtime fallback preserves displaced index predicates (RouteIndexedRowScan)
+	// instead of falling back to full-collection RouteParallelProjectedScan.
+	if len(planExplicit.fallbackIndexPreds) == 0 {
+		t.Fatalf("expected planExplicit to retain fallbackIndexPreds for displaced idx_tenant")
+	}
+	var fbStats ExecutionStats
+	fbRows, err := planExplicit.execColumnarFallback(context.Background(), &fbStats)
+	if err != nil {
+		t.Fatalf("execColumnarFallback: %v", err)
+	}
+	if fbStats.Route != RouteIndexedRowScan {
+		t.Fatalf("execColumnarFallback route=%s, want %s", fbStats.Route, RouteIndexedRowScan)
+	}
+	if fbStats.PrimaryDocsRead != 3 {
+		t.Fatalf("execColumnarFallback PrimaryDocsRead=%d, want 3 (tenant t1 index candidates only)", fbStats.PrimaryDocsRead)
+	}
+	w2GroupByRoutingAssertRowsEqual(t, "execColumnarFallback GROUP BY", fbRows, wantExplicit.Rows)
 
 	// 9. RLS single-tenant and multi-org TenantIDs GROUP BY on indexed hybrid collection -> RouteColumnarScan + parity.
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})

@@ -1184,6 +1184,23 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 	}
 }
 
+// execColumnarFallback falls back from columnar GROUP BY execution when
+// columnar parts are unsupported or unavailable, preferring displaced
+// secondary-index predicates when eligible before falling back to a full
+// parallel projected scan.
+func (cp *CompiledPlan) execColumnarFallback(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	if len(cp.fallbackIndexPreds) > 0 && cp.plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc {
+		if stats != nil {
+			stats.Route = RouteIndexedRowScan
+		}
+		return cp.execIndexedRowScanCoreWithPreds(ctx, stats, nil, cp.fallbackIndexPreds, cp.fallbackIndexCombinator, cp.fallbackIndexResidual)
+	}
+	if stats != nil {
+		stats.Route = RouteParallelProjectedScan
+	}
+	return cp.execParallelProjectedScan(ctx, stats)
+}
+
 func (cp *CompiledPlan) execColumnarGroupBy(
 	ctx context.Context,
 	workers int,
@@ -1208,8 +1225,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
 			if err != nil {
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-					stats.Route = RouteParallelProjectedScan
-					return cp.execParallelProjectedScan(ctx, stats)
+					return cp.execColumnarFallback(ctx, stats)
 				}
 				return nil, err
 			}
@@ -1220,22 +1236,19 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	if rows, used, err := cp.tryExecColumnarRadixGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
 	if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
 	if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return rows, err
 	}
@@ -1562,8 +1575,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	})
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			stats.Route = RouteParallelProjectedScan
-			return cp.execParallelProjectedScan(ctx, stats)
+			return cp.execColumnarFallback(ctx, stats)
 		}
 		return nil, err
 	}

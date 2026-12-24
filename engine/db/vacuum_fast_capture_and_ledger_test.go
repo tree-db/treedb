@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -556,5 +557,136 @@ func TestAdvanceLeafGenerationLedgerAfterCommit_DelayedOldIncarnationCallbackDoe
 	if afterBasis != beforeBasis || afterMinTracked != beforeMinTracked {
 		t.Fatalf("delayed pre-cutover callback mutated rebased ledger: basis %+v->%+v minTracked %d->%d",
 			beforeBasis, afterBasis, beforeMinTracked, afterMinTracked)
+	}
+}
+
+func TestVacuumIndexOnline_RetainsReservedLeafLaneFileReachedOnlyViaValuePtrAcrossReopen(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leafLog *rewriteWriter
+	closeFirst := func() {
+		if d != nil {
+			_ = d.Close()
+			d = nil
+		}
+		if leafLog != nil {
+			_ = leafLog.Close()
+			leafLog = nil
+		}
+	}
+	defer closeFirst()
+
+	// Create and pack outer leaves first using DB's internally-owned leaf log,
+	// then overwrite rll-drop keys so a packed leaf file becomes unreachable
+	// and VacuumIndexOnline enters outer-leaf fast capture.
+	writeLeafGenerationKeys(t, d, "rll-live", 256, 'a')
+	writeLeafGenerationKeys(t, d, "rll-drop", 256, 'b')
+	if _, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+		t.Fatalf("initial CompactStorage: %v", err)
+	}
+	writeLeafGenerationKeys(t, d, "rll-drop", 256, 'c')
+
+	// Attach a leaf log writer after CompactStorage, append a payload to a
+	// fresh manifest-registered raw leaf-log segment, and rotate before writing
+	// the batch so valPtr.FileID is referenced ONLY via ValuePtr (zero LeafLogPtrs).
+	leafLog = newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 500)
+	d.SetLeafPageLog(leafLog)
+	wantPayload := bytes.Repeat([]byte("R"), page.PageSize)
+	leafPtr, err := leafLog.AppendLeafPage(wantPayload)
+	if err != nil {
+		t.Fatalf("AppendLeafPage: %v", err)
+	}
+	if err := leafLog.Flush(); err != nil {
+		t.Fatalf("leafLog.Flush: %v", err)
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf after append: %v", err)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	valPtr := leafPtr.ValuePtr()
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("reserved-val-key"), valPtr); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	if _, err := d.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+
+	// Rebuilt durable closure MUST retain valPtr.FileID (classified as ResourceOuterLeafLog).
+	curSet := d.durableRoot.slotResources[d.durableRoot.slot]
+	foundReserved := false
+	for _, entry := range stableResourcePhysicalIdentitiesForTest(t, curSet) {
+		if entry.Kind == rootpublication.ResourceOuterLeafLog && entry.Generation == uint64(valPtr.FileID) {
+			foundReserved = true
+			break
+		}
+	}
+	if !foundReserved {
+		t.Fatalf("rebuilt durable closure dropped reserved-lane fileID=%d referenced via ValuePtr", valPtr.FileID)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	d = nil
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+	leafLog = nil
+
+	// Reopen and verify the ValuePtr payload remains intact and readable.
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+	got, err := reopened.Get([]byte("reserved-val-key"))
+	if err != nil {
+		t.Fatalf("Reopen Get: %v", err)
+	}
+	if !bytes.Equal(got, wantPayload) {
+		t.Fatalf("Reopen Get len=%d mismatch want len=%d", len(got), len(wantPayload))
+	}
+}
+
+func TestCollectionBasis_SplitsSharedRootDetectsAliasSplit(t *testing.T) {
+	b := &collectionBasis{
+		sourceToDest: map[uint64]uint64{10: 100, 20: 200},
+		entries: []collectionEntry{
+			{key: []byte("collections/root/a"), sourceRootIDs: []uint64{10}, clonedRootIDs: []uint64{100}},
+			{key: []byte("collections/root/b"), sourceRootIDs: []uint64{20}, clonedRootIDs: []uint64{200}},
+		},
+	}
+	if b.splitsSharedRoot(5, 6, 50, 60) {
+		t.Fatal("expected distinct roots to report splitsSharedRoot=false")
+	}
+	// Collection root 10 aliased oldUserRoot=10, but newUserRoot=50 != 100 -> split!
+	if !b.splitsSharedRoot(10, 6, 50, 60) {
+		t.Fatal("expected user-root alias split to report splitsSharedRoot=true")
+	}
+	// Same destination page ID preserves alias -> not split.
+	if b.splitsSharedRoot(10, 6, 100, 60) {
+		t.Fatal("expected preserved user-root alias to report splitsSharedRoot=false")
 	}
 }

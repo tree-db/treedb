@@ -2215,8 +2215,10 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 			}
 			if rebuiltDurableSourcePolicySupportedV1(diagnostics.Physical()) {
 				resources, exactWork, err := db.captureRebuiltIndexOuterLeafResourcesOnlyV1(rebuiltPager, meta, source, projectCurrentPacked)
-				exactWork.ProjectionFallbackReason = projectionBlockedReason
-				return resources, exactWork, err
+				if !errors.Is(err, errOuterLeafFastCaptureFallbackNeeded) {
+					exactWork.ProjectionFallbackReason = projectionBlockedReason
+					return resources, exactWork, err
+				}
 			}
 			work.ProjectionFallbackReason = projectionBlockedReason
 		}
@@ -2235,6 +2237,8 @@ func (db *DB) captureRebuiltIndexDurableResourcesProjectedWithFallbackV1(
 	exactWork.ProjectionFallbackReason = fallbackReason
 	return resources, exactWork, err
 }
+
+var errOuterLeafFastCaptureFallbackNeeded = errors.New("treedb: outer-leaf fast capture requires full candidate scan")
 
 // captureRebuiltIndexOuterLeafResourcesOnlyV1 preserves all ordinary value_vlog
 // and non-outer-leaf descriptors from an authoritative exact vacuum source
@@ -2290,6 +2294,20 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(p *pager.Pager, meta p
 	for _, descriptor := range diagnostics.Physical() {
 		if descriptor.Kind == rootpublication.ResourceValueLog {
 			inheritedValueLogCount++
+			continue
+		}
+		if descriptor.Kind == rootpublication.ResourceOuterLeafLog {
+			generation := descriptor.Generation
+			if generation == 0 || generation > uint64(^uint32(0)) || descriptor.ResourceID() != strconv.FormatUint(generation, 10) ||
+				descriptor.Identity().Generation != generation || !page.IsValueLogFileID(uint32(generation)) {
+				return nil, work, errOuterLeafFastCaptureFallbackNeeded
+			}
+			if _, ok := outerRefs[uint32(generation)]; !ok {
+				// Inherited reserved-lane file is absent from rebuilt LeafLogPtrs;
+				// it may still be referenced via a ValuePtr, so fall back to the
+				// full candidate scan to prove exact reachability.
+				return nil, work, errOuterLeafFastCaptureFallbackNeeded
+			}
 			continue
 		}
 		if descriptor.Kind != rootpublication.ResourceOuterLeafPack {

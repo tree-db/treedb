@@ -2586,10 +2586,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		publishedNewState = newState
 		// Vacuum rewrites physical index pages without changing logical value-log
 		// references unless a pointer-backed system descriptor was rewritten
-		// inline. Advance exact trackers/ledgers when pointers are unchanged;
-		// fail closed and invalidate when a system descriptor ValuePtr was removed.
+		// inline or a shared root (e.g. a collection descriptor aliasing the user
+		// root) split into distinct destination page IDs. Advance exact
+		// trackers/ledgers when pointers and root aliases are unchanged; fail
+		// closed and invalidate otherwise.
+		sharedRootSplit := basis.splitsSharedRoot(oldState.RootPageID, oldState.SystemRootPageID, newState.RootPageID, newState.SystemRootPageID)
 		var vlogLedgerAdvanced bool
-		if systemValuePtrRemoved {
+		if systemValuePtrRemoved || sharedRootSplit {
 			db.valueLogRefTracker.invalidate()
 			if l := db.existingValueLogSegmentLedger(); l != nil {
 				l.invalidate()
@@ -2601,7 +2604,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}
 			vlogLedgerAdvanced = db.advanceValueLogSegmentLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation)
 		}
-		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationChanged)
+		leafLedgerAdvanced := db.advanceLeafGenerationLedgerAfterVacuumLocked(oldGen.id, oldState, newState, nextRefIncarnation, rebuiltExternalClosureChanged || systemLeavesAppended || leafGenerationChanged || sharedRootSplit)
 		db.publishSnapshotView(newGen, newState, db.valueLogManager, nil)
 		db.rootPublication = replacementRuntime
 		replacementRuntime = nil

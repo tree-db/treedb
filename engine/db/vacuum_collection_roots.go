@@ -70,6 +70,43 @@ type collectionBasis struct {
 	destPages    map[uint64][]uint64
 }
 
+func (b *collectionBasis) splitsSharedRoot(oldUserRoot, oldSysRoot, newUserRoot, newSysRoot uint64) bool {
+	if b == nil {
+		return false
+	}
+	if dest, ok := b.sourceToDest[oldUserRoot]; ok && dest != newUserRoot {
+		return true
+	}
+	if dest, ok := b.sourceToDest[oldSysRoot]; ok && dest != newSysRoot {
+		return true
+	}
+	seenDest := make(map[uint64]uint64, len(b.sourceToDest))
+	for src, dst := range b.sourceToDest {
+		if prevSrc, dup := seenDest[dst]; dup && prevSrc != src {
+			return true
+		}
+		seenDest[dst] = src
+	}
+	for _, entry := range b.entries {
+		if len(entry.sourceRootIDs) != len(entry.clonedRootIDs) {
+			return true
+		}
+		for i, src := range entry.sourceRootIDs {
+			dst := entry.clonedRootIDs[i]
+			if mapped, ok := b.sourceToDest[src]; ok && mapped != dst {
+				return true
+			}
+			if src == oldUserRoot && dst != newUserRoot {
+				return true
+			}
+			if src == oldSysRoot && dst != newSysRoot {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type collectionRootCloneFunc func(sourceRootID uint64) (destRootID uint64, allocatedPages []uint64, err error)
 type collectionRootCloneWithKeyFunc func(descriptorKey []byte, rootIndex int, sourceRootID uint64) (destRootID uint64, allocatedPages []uint64, err error)
 type collectionRootReclaimFunc func(destRootID uint64, allocatedPages []uint64) error

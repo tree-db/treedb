@@ -7416,28 +7416,103 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 
 var _ = math.MaxInt64
 
+var defaultValuesColNames = [...]string{
+	"column1", "column2", "column3", "column4",
+	"column5", "column6", "column7", "column8",
+	"column9", "column10", "column11", "column12",
+	"column13", "column14", "column15", "column16",
+}
+
+// evalSimpleValuesScalar fast-evaluates scalar literal, signed numeric literal,
+// and non-vector parameter expressions inside VALUES lists without invoking the
+// full expression compiler. Returns ok=false for complex expressions, subqueries,
+// PG array literals, unary negation overflow (e.g. -MinInt64), or vector params.
+func evalSimpleValuesScalar(e Expr, params []ParamValue) (query.Value, bool) {
+	switch x := e.(type) {
+	case *LiteralExpr:
+		if x == nil || x.AsPGArray {
+			return query.Value{}, false
+		}
+		return x.Val, true
+	case *UnaryExpr:
+		if x == nil || x.Op != query.OpNeg {
+			return query.Value{}, false
+		}
+		lit, ok := x.Child.(*LiteralExpr)
+		if !ok || lit == nil || lit.AsPGArray {
+			return query.Value{}, false
+		}
+		switch lit.Val.Kind {
+		case query.KindInt64:
+			if lit.Val.I64 == math.MinInt64 {
+				return query.Value{}, false
+			}
+			return query.Int64Value(-lit.Val.I64), true
+		case query.KindFloat64:
+			return query.Float64Value(-lit.Val.F64), true
+		default:
+			return query.Value{}, false
+		}
+	case *ParamExpr:
+		if x == nil || x.Index < 0 || x.Index >= len(params) {
+			return query.Value{}, false
+		}
+		p := params[x.Index]
+		if p.IsVec {
+			return query.Value{}, false
+		}
+		return p.Val, true
+	default:
+		return query.Value{}, false
+	}
+}
+
 // evalValuesList materializes a VALUES (...), (...) list as a memTable with
 // default column names column1, column2, ...
 func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
 	if len(stmt.Values) == 0 {
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
-	emptyTbl := newMemTable(nil)
-	emptyTbl.catalogCtx = ec.ctx
-	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
-	cols := make([]string, len(stmt.Values[0]))
+	numCols := len(stmt.Values[0])
+	cols := make([]string, numCols)
 	for i := range cols {
-		cols[i] = fmt.Sprintf("column%d", i+1)
+		if i < len(defaultValuesColNames) {
+			cols[i] = defaultValuesColNames[i]
+		} else {
+			cols[i] = fmt.Sprintf("column%d", i+1)
+		}
 	}
+	dbName := DatabaseNameFromContext(ec.ctx)
 	tbl := newMemTable(cols)
-	tbl.databaseName = emptyTbl.databaseName
-	tbl.rows = make([][]query.Value, 0, len(stmt.Values))
-	for _, row := range stmt.Values {
-		if len(row) != len(cols) {
+	tbl.databaseName = dbName
+	numRows := len(stmt.Values)
+	tbl.rows = make([][]query.Value, 0, numRows)
+	var slab []query.Value
+	if numCols > 0 && numRows <= math.MaxInt/numCols {
+		slab = make([]query.Value, numRows*numCols)
+	}
+	var emptyTbl *memTable
+	for rIdx, row := range stmt.Values {
+		if len(row) != numCols {
 			return nil, fmt.Errorf("%w: VALUES lists must all be the same length", ErrSyntax)
 		}
-		out := make([]query.Value, len(row))
+		var out []query.Value
+		if slab != nil {
+			base := rIdx * numCols
+			out = slab[base : base+numCols : base+numCols]
+		} else {
+			out = make([]query.Value, numCols)
+		}
 		for i, e := range row {
+			if val, ok := evalSimpleValuesScalar(e, ec.params); ok {
+				out[i] = val
+				continue
+			}
+			if emptyTbl == nil {
+				emptyTbl = newMemTable(nil)
+				emptyTbl.catalogCtx = ec.ctx
+				emptyTbl.databaseName = dbName
+			}
 			re, err := ec.resolveSubqueriesInExpr(e, outer, emptyTbl)
 			if err != nil {
 				return nil, err

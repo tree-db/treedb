@@ -726,6 +726,15 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 	return validateTypedColumnProductionDefinition(field, *def)
 }
 
+func typedColumnPartPolicyStampMatches(image typedcolumn.ColumnPartImage, wantStamp typedcolumn.ColumnPartImagePolicyStamp, wantLegacyProfile string) bool {
+	if wantStamp.Present && image.PolicyStamp.Present {
+		return image.PolicyStamp.ProfileCode == wantStamp.ProfileCode &&
+			image.PolicyStamp.TierCode == wantStamp.TierCode
+	}
+	// Legacy unstamped (bit 15 == 0) images fall back to the 2-bit AutoCodec profile.
+	return wantLegacyProfile == "" || image.AutoCodecProfile == wantLegacyProfile
+}
+
 func vectorIndexFieldsFromMeta(meta CollectionMeta) map[string]struct{} {
 	var out map[string]struct{}
 	for _, idx := range meta.VectorIndexes {

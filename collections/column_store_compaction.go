@@ -18,7 +18,6 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/typedcolumn"
 )
 
 // ColumnStoreCompactOptions controls logical column-store compaction.
@@ -804,15 +803,6 @@ type resolvedCompactionCompressionPlan struct {
 	effectiveGoalOff    bool
 	isAutoTarget        bool
 	forceRecompress     bool
-}
-
-func typedColumnPartPolicyStampMatches(image typedcolumn.ColumnPartImage, wantStamp typedcolumn.ColumnPartImagePolicyStamp, wantLegacyProfile string) bool {
-	if wantStamp.Present && image.PolicyStamp.Present {
-		return image.PolicyStamp.ProfileCode == wantStamp.ProfileCode &&
-			image.PolicyStamp.TierCode == wantStamp.TierCode
-	}
-	// Legacy unstamped (bit 15 == 0) images fall back to the 2-bit AutoCodec profile.
-	return wantLegacyProfile == "" || image.AutoCodecProfile == wantLegacyProfile
 }
 
 func resolveCompactionCompressionPlan(stateCfg ColumnStoreConfig, opts ColumnStoreCompactOptions) resolvedCompactionCompressionPlan {

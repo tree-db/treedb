@@ -303,7 +303,8 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 			caps.Stats.Sum = true
 			caps.Pruning.OrderedMinMax = true
 			caps.Pruning.ValueRows = true
-		} else if !caps.Wrappers.Nullable && (desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32) {
+		} else if !caps.Wrappers.Nullable && (desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32) &&
+			string(desc.Logical) == string(desc.Physical) && desc.FixedWidthElements == 0 {
 			caps.Stats.MinMax = true
 			caps.Stats.Sum = true
 			caps.Pruning.OrderedMinMax = true

@@ -545,9 +545,7 @@ func storageOnlyFloatBitsCapability(desc Descriptor, op Operation) Capability {
 	if !ok {
 		return Unsupported(op, ReasonUnknownLogicalType, fmt.Sprintf("logical_type=%q", desc.Logical))
 	}
-	pcoAllowed := desc.Encoding == typedcolumn.EncodingPCO &&
-		(desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32 || desc.Physical == typedcolumn.ColumnTypeUint64)
-	if desc.Physical != wantPhysical || (desc.Encoding != wantEncoding && !pcoAllowed) {
+	if desc.Physical != wantPhysical || desc.Encoding != wantEncoding {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, fmt.Sprintf("%s semantics require physical type %s and encoding %s", desc.Logical, wantPhysical, wantEncoding))
 	}
 	scalar := string(desc.Logical)
@@ -609,6 +607,9 @@ func vectorCapability(desc Descriptor, op Operation) Capability {
 	case OpCountRows, OpCountNonNull:
 		return SupportedResult(op, ResultSemantics{ResultType: "int64", OverflowPolicy: "checked row count"})
 	case OpVectorDirectPayload:
+		if desc.Encoding != typedcolumn.EncodingRawFloat32Vector {
+			return Unsupported(op, ReasonEncodingPhysicalMismatch, "direct vector payload requires raw float32_vector encoding")
+		}
 		return Supported(op)
 	case OpVectorSimilarity:
 		return SupportedResult(op, ResultSemantics{ResultType: "top-k vector scores", Accumulator: "specialized vector kernel", Comparison: "vector metric order"})
@@ -630,9 +631,7 @@ func denseNumericVectorCapability(desc Descriptor, op Operation) Capability {
 	if !ok {
 		return Unsupported(op, ReasonUnknownLogicalType, fmt.Sprintf("logical_type=%q", desc.Logical))
 	}
-	pcoAllowed := desc.Encoding == typedcolumn.EncodingPCO &&
-		(desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32 || desc.Physical == typedcolumn.ColumnTypeUint64)
-	if desc.Physical != wantPhysical || (desc.Encoding != wantEncoding && !pcoAllowed) {
+	if desc.Physical != wantPhysical || desc.Encoding != wantEncoding {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, fmt.Sprintf("%s semantics require physical type %s and encoding %s", desc.Logical, wantPhysical, wantEncoding))
 	}
 	scalar := string(desc.Logical)
@@ -717,9 +716,7 @@ func packedUintVectorCapability(desc Descriptor, op Operation) Capability {
 	if !ok {
 		return Unsupported(op, ReasonUnknownLogicalType, fmt.Sprintf("logical_type=%q", desc.Logical))
 	}
-	pcoAllowed := desc.Encoding == typedcolumn.EncodingPCO &&
-		(desc.Physical == typedcolumn.ColumnTypeInt32 || desc.Physical == typedcolumn.ColumnTypeUint32 || desc.Physical == typedcolumn.ColumnTypeUint64)
-	if desc.Physical != wantPhysical || (desc.Encoding != wantEncoding && !pcoAllowed) {
+	if desc.Physical != wantPhysical || desc.Encoding != wantEncoding {
 		return Unsupported(op, ReasonLogicalPhysicalMismatch, fmt.Sprintf("%s semantics require physical type %s and encoding %s", desc.Logical, wantPhysical, wantEncoding))
 	}
 	if desc.Nullable {

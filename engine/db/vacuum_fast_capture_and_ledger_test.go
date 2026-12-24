@@ -3,8 +3,10 @@ package db
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
@@ -97,8 +99,8 @@ func TestVacuumIndexOnline_OuterLeafFastCaptureSkipsReachabilityScanAndPreserves
 		t.Fatalf("VacuumIndexOnline triggered %d full maintenanceReachabilityScan(s) on outer-leaf DB; want 0", got)
 	}
 
-	// Verify the vlog segment ledger survived the physical index incarnation swap
-	// intact with liveBytesValid=true and exact totals.
+	// Verify both the vlog segment ledger and leaf generation ledger survived
+	// the physical index incarnation swap intact.
 	ledger.mu.RLock()
 	postValid := ledger.valid
 	postLiveBytesValid := ledger.liveBytesValid
@@ -114,12 +116,47 @@ func TestVacuumIndexOnline_OuterLeafFastCaptureSkipsReachabilityScanAndPreserves
 	if postBasis.commitSeq != database.State().CommitSeq {
 		t.Fatalf("vlog ledger commitSeq=%d want %d", postBasis.commitSeq, database.State().CommitSeq)
 	}
+	leafLedger := database.leafGenerationLedger()
+	if leafLedger == nil {
+		t.Fatal("expected leafGenerationLedger on outer-leaf DB")
+	}
+	leafLedger.mu.RLock()
+	postLeafValid := leafLedger.valid
+	postLeafIndexID := leafLedger.basis.incarnation.indexID
+	leafLedger.mu.RUnlock()
+	if !postLeafValid || postLeafIndexID != database.idx.Load().id {
+		t.Fatalf("leafGenerationLedger did not survive VacuumIndexOnline: valid=%v indexID=%d want %d", postLeafValid, postLeafIndexID, database.idx.Load().id)
+	}
 
-	// Subsequent ValueLogGC and CompactStoragePlan must NOT need a full
-	// reachability scan to re-seed the vlog ledger (assuming recoverable horizon is covered).
+	// Follow-up CompactStoragePlan must serve directly from the surviving
+	// ledgers with 0 full reachability scans.
 	fullReachScans.Store(0)
 	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
 		t.Fatalf("post-vacuum CompactStoragePlan: %v", err)
+	}
+	if got := fullReachScans.Load(); got != 0 {
+		t.Fatalf("post-vacuum CompactStoragePlan ran %d full reachability scan(s); want 0 (both ledgers survived vacuum)", got)
+	}
+
+	// Advance both durable meta-page slots past the ledger's tracked history
+	// floor and verify follow-up ValueLogGC also skips full ref scans.
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("post-vacuum Checkpoint 1: %v", err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("post-vacuum Checkpoint 2: %v", err)
+	}
+	var refScans atomic.Int64
+	restoreRefHook := registerScanValueLogRefCountsHook(func() {
+		refScans.Add(1)
+	})
+	_, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{DryRun: true})
+	restoreRefHook()
+	if gcErr != nil {
+		t.Fatalf("post-vacuum ValueLogGC(DryRun): %v", gcErr)
+	}
+	if got := refScans.Load(); got != 0 {
+		t.Fatalf("post-vacuum ValueLogGC(DryRun) ran %d full ref scan(s); want 0", got)
 	}
 	// Verify all value_vlog pointers remain readable and match after vacuum.
 	for i, ptr := range ptrs {
@@ -311,5 +348,138 @@ func TestVacuumIndexOnline_PointerBackedCollectionDescriptorRewriteDropsDeadValu
 		if _, stale := refs[descPtr.FileID]; stale {
 			t.Fatalf("valueLogRefTracker retained stale descPtr.FileID=%d after inline descriptor rewrite: %v", descPtr.FileID, refs)
 		}
+	}
+}
+
+func TestLeafGenerationPlan_StaleOldIncarnationScanDoesNotOverwriteRebasedLedger(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, database)
+
+	writeLeafGenerationKeys(t, database, "plan-live", 256, 'a')
+	writeLeafGenerationKeys(t, database, "plan-drop", 256, 'b')
+	if _, err := database.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+		t.Fatalf("initial CompactStorage: %v", err)
+	}
+	if _, err := database.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true}); err != nil {
+		t.Fatalf("warm LeafGenerationPlan: %v", err)
+	}
+	// Overwrite keys so the ledger holds staged retirements prior to vacuum.
+	writeLeafGenerationKeys(t, database, "plan-drop", 256, 'c')
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	leafLedger := database.leafGenerationLedger()
+	if leafLedger == nil {
+		t.Fatal("expected leafGenerationLedger")
+	}
+	// Clear the ledger momentarily so a concurrent LeafGenerationPlan takes the
+	// cache-miss full-scan path on oldGen, then pause right before seeding.
+	leafLedger.mu.Lock()
+	savedBasis := leafLedger.basis
+	savedMinTracked := leafLedger.minTrackedHistoryCommitSeq
+	savedTotals := make(map[uint64]leafGenerationLiveTotals, len(leafLedger.totals))
+	for id, totals := range leafLedger.totals {
+		savedTotals[id] = totals
+	}
+	savedStaged := append([]leafGenerationLedgerStagedRetirement(nil), leafLedger.staged...)
+	leafLedger.resetInvalidLocked()
+	leafLedger.mu.Unlock()
+	database.clearLeafGenerationReachabilityCaches()
+
+	scanFinished := make(chan struct{})
+	releaseSeed := make(chan struct{})
+	var pausedOnce sync.Once
+	restoreHook := registerLeafGenerationPlanPostScanHook(func() {
+		pausedOnce.Do(func() {
+			close(scanFinished)
+			<-releaseSeed
+		})
+	})
+	defer restoreHook()
+
+	planDone := make(chan error, 1)
+	go func() {
+		_, planErr := database.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+		planDone <- planErr
+	}()
+
+	select {
+	case <-scanFinished:
+	case <-time.After(5 * time.Second):
+		close(releaseSeed)
+		<-planDone
+		t.Fatal("LeafGenerationPlan did not reach post-scan hook")
+	}
+
+	// Restore the valid pre-vacuum ledger state (with staged retirement history)
+	// and run VacuumIndexOnline so cutover rebases the ledger onto newGen.id.
+	leafLedger.mu.Lock()
+	leafLedger.valid = true
+	leafLedger.basis = savedBasis
+	leafLedger.minTrackedHistoryCommitSeq = savedMinTracked
+	leafLedger.totals = savedTotals
+	leafLedger.staged = savedStaged
+	leafLedger.mu.Unlock()
+
+	oldIndexID := database.idx.Load().id
+	if _, err := database.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		close(releaseSeed)
+		<-planDone
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	newIndexID := database.idx.Load().id
+	if newIndexID <= oldIndexID {
+		close(releaseSeed)
+		<-planDone
+		t.Fatalf("expected newIndexID > oldIndexID, got %d <= %d", newIndexID, oldIndexID)
+	}
+
+	leafLedger.mu.RLock()
+	rebasedBasis := leafLedger.basis
+	rebasedMinTracked := leafLedger.minTrackedHistoryCommitSeq
+	rebasedStagedLen := len(leafLedger.staged)
+	leafLedger.mu.RUnlock()
+	if rebasedBasis.incarnation.indexID != newIndexID {
+		close(releaseSeed)
+		<-planDone
+		t.Fatalf("expected rebased ledger indexID=%d, got %d", newIndexID, rebasedBasis.incarnation.indexID)
+	}
+
+	// Unblock the stale old-incarnation planner scan and verify it does NOT
+	// overwrite the rebased ledger or wipe its tracked history/staged entries.
+	close(releaseSeed)
+	select {
+	case err := <-planDone:
+		if err != nil {
+			t.Fatalf("concurrent LeafGenerationPlan: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent LeafGenerationPlan timed out after release")
+	}
+
+	leafLedger.mu.RLock()
+	afterValid := leafLedger.valid
+	afterBasis := leafLedger.basis
+	afterMinTracked := leafLedger.minTrackedHistoryCommitSeq
+	afterStagedLen := len(leafLedger.staged)
+	leafLedger.mu.RUnlock()
+	if !afterValid {
+		t.Fatal("stale old-incarnation planner scan invalidated the rebased leafGenerationLedger")
+	}
+	if afterBasis.incarnation.indexID != newIndexID {
+		t.Fatalf("stale old-incarnation planner scan overwrote rebased indexID=%d with %d", newIndexID, afterBasis.incarnation.indexID)
+	}
+	if afterMinTracked != rebasedMinTracked || afterStagedLen != rebasedStagedLen {
+		t.Fatalf("stale planner scan altered rebased history: minTracked %d->%d staged %d->%d",
+			rebasedMinTracked, afterMinTracked, rebasedStagedLen, afterStagedLen)
 	}
 }

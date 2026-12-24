@@ -315,17 +315,82 @@ func (l *leafGenerationLedger) isValidFor(basis leafGenerationLedgerBasis) bool 
 	return ok
 }
 
-func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view *leafGenerationView, totals map[uint64]leafGenerationLiveTotals) {
+var leafGenerationPlanPostScanHook struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func registerLeafGenerationPlanPostScanHook(hook func()) func() {
+	leafGenerationPlanPostScanHook.mu.Lock()
+	prev := leafGenerationPlanPostScanHook.fn
+	leafGenerationPlanPostScanHook.fn = hook
+	leafGenerationPlanPostScanHook.mu.Unlock()
+	return func() {
+		leafGenerationPlanPostScanHook.mu.Lock()
+		leafGenerationPlanPostScanHook.fn = prev
+		leafGenerationPlanPostScanHook.mu.Unlock()
+	}
+}
+
+func runLeafGenerationPlanPostScanHook() {
+	leafGenerationPlanPostScanHook.mu.Lock()
+	hook := leafGenerationPlanPostScanHook.fn
+	leafGenerationPlanPostScanHook.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+func (db *DB) seedLeafGenerationLedgerIfCurrentIndex(
+	snap *Snapshot,
+	basis leafGenerationLedgerBasis,
+	totals map[uint64]leafGenerationLiveTotals,
+) bool {
+	if db == nil || snap == nil || snap.state == nil || snap.idx == nil {
+		return false
+	}
+	ledger := db.leafGenerationLedger()
+	if ledger == nil {
+		return false
+	}
+	db.mu.RLock()
+	seeded := false
+	if db.idx.Load() == snap.idx {
+		seeded = ledger.seedForView(basis, snap.state.LeafGenerations, totals)
+	}
+	db.mu.RUnlock()
+	if seeded && !db.readOnly && !db.publicationPoisoned.Load() {
+		db.persistLeafGenerationLedger()
+	}
+	return seeded
+}
+
+func (l *leafGenerationLedger) isNewerBasisLocked(basis leafGenerationLedgerBasis) bool {
+	if !l.valid {
+		return false
+	}
+	if l.basis.incarnation.indexID > basis.incarnation.indexID {
+		return true
+	}
+	if !l.basis.incarnation.samePhysical(basis.incarnation) {
+		return false
+	}
+	return l.basis.commitSeq > basis.commitSeq ||
+		(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion > basis.leafGenerationStateVersion) ||
+		(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion == basis.leafGenerationStateVersion && l.basis.manifestRevision >= basis.manifestRevision)
+}
+
+func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view *leafGenerationView, totals map[uint64]leafGenerationLiveTotals) bool {
 	if l == nil || l.disabled.Load() {
-		return
+		return false
 	}
 	if view == nil {
 		l.mu.Lock()
-		if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+		if !l.isNewerBasisLocked(basis) {
 			l.resetInvalidLocked()
 		}
 		l.mu.Unlock()
-		return
+		return false
 	}
 	for genID, t := range totals {
 		if genID == 0 || (t.LivePages <= 0 && t.LiveBytes <= 0) {
@@ -334,21 +399,21 @@ func (l *leafGenerationLedger) seedForView(basis leafGenerationLedgerBasis, view
 		if _, exists := view.Generations[genID]; !exists {
 			// Refuse to seed a ledger containing a generation absent from the
 			// snapshot's active view (e.g. deleted or retiring), without
-			// needlessly dropping a newer valid ledger on the same incarnation.
+			// needlessly dropping a newer valid ledger on the current or newer incarnation.
 			l.mu.Lock()
-			if !(l.valid && l.basis.incarnation.samePhysical(basis.incarnation) && l.basis.commitSeq > basis.commitSeq) {
+			if !l.isNewerBasisLocked(basis) {
 				l.resetInvalidLocked()
 			}
 			l.mu.Unlock()
-			return
+			return false
 		}
 	}
-	l.seed(basis, totals)
+	return l.seed(basis, totals)
 }
 
-func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[uint64]leafGenerationLiveTotals) {
+func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[uint64]leafGenerationLiveTotals) bool {
 	if l == nil || l.disabled.Load() {
-		return
+		return false
 	}
 	clean := make(map[uint64]leafGenerationLiveTotals, len(totals))
 	for genID, t := range totals {
@@ -359,15 +424,11 @@ func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[
 	}
 	l.mu.Lock()
 	// Never overwrite a valid ledger that matches or has already advanced past
-	// this scan's basis on the same physical index incarnation (preserving staged
-	// retirement history and avoiding sequence-gap invalidation).
-	if l.valid && l.basis.incarnation.samePhysical(basis.incarnation) {
-		if l.basis.commitSeq > basis.commitSeq ||
-			(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion > basis.leafGenerationStateVersion) ||
-			(l.basis.commitSeq == basis.commitSeq && l.basis.leafGenerationStateVersion == basis.leafGenerationStateVersion && l.basis.manifestRevision >= basis.manifestRevision) {
-			l.mu.Unlock()
-			return
-		}
+	// this scan's basis on the same or a newer index incarnation (preserving
+	// staged retirement history and avoiding vacuum-cutover regression).
+	if l.isNewerBasisLocked(basis) {
+		l.mu.Unlock()
+		return false
 	}
 	l.loadAttempted = true
 	l.valid = true
@@ -379,6 +440,7 @@ func (l *leafGenerationLedger) seed(basis leafGenerationLedgerBasis, totals map[
 	l.grouped.clear()
 	l.version++
 	l.mu.Unlock()
+	return true
 }
 
 func (l *leafGenerationLedger) lookupPlanTotals(db *DB, basis leafGenerationLedgerBasis) (leafGenerationLiveScanStats, bool) {

@@ -1352,6 +1352,10 @@ func mergeValueLogRefDeltaInto(dst **valueLogRefDelta, src *valueLogRefDelta) {
 			(*dst).addByteDelta(fileID, bd)
 			return nil
 		})
+		_ = src.forEachGroupedAddFrame(func(fileID uint32, offset uint64, recordLen uint32) error {
+			(*dst).addGroupedAddFrame(fileID, offset, recordLen)
+			return nil
+		})
 	}
 }
 

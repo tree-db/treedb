@@ -883,6 +883,11 @@ func (install *rootPublicationVisibleInstallV1) completeOrderedPostActivationAft
 			}
 		}
 		if !advancedExact {
+			if install.post.vlogRefDelta == nil {
+				if ledger := db.existingValueLogSegmentLedger(); ledger != nil {
+					ledger.noteCatchupGap()
+				}
+			}
 			if haveCapturedLedger {
 				if ledger := db.valueLogSegmentLedger(); ledger != nil {
 					ledger.seed(capturedLedgerBasis, capturedLedgerTotals, false)

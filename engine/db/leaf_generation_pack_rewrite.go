@@ -4330,10 +4330,11 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 						}
 					}
 					packDelta.addByteDelta(fileID, valueLogByteDelta{
-						bytes:      deltaBytes,
-						records:    -int64(count),
-						hasGrouped: hasGrouped,
-						unknownLen: unknownLen,
+						bytes:            deltaBytes,
+						records:          -int64(count),
+						hasGrouped:       hasGrouped,
+						hasGroupedRetire: hasGrouped,
+						unknownLen:       unknownLen,
 					})
 				}
 				return true

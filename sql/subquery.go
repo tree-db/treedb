@@ -7488,8 +7488,18 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 	numRows := len(stmt.Values)
 	tbl.rows = make([][]query.Value, 0, numRows)
 	var slab []query.Value
-	if numCols > 0 && numRows <= math.MaxInt/numCols {
-		slab = make([]query.Value, numRows*numCols)
+	if numCols > 0 && numRows <= (1<<24)/numCols {
+		slabCells := numRows * numCols
+		allowSlab := true
+		if ec.budget != nil && ec.budget.limit > 0 {
+			estBytes := int64(slabCells) * int64(unsafe.Sizeof(query.Value{}))
+			if ec.budget.used+estBytes > ec.budget.limit {
+				allowSlab = false
+			}
+		}
+		if allowSlab {
+			slab = make([]query.Value, slabCells)
+		}
 	}
 	var emptyTbl *memTable
 	for rIdx, row := range stmt.Values {

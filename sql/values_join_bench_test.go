@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
@@ -104,7 +103,54 @@ func TestValuesSlabAndMultiDMLFastPathCorrectness(t *testing.T) {
 	checkBal(8, 1025)
 	checkBal(9, 975)
 
-	// 6. -math.MinInt64 fallback guard in evalSimpleValuesScalar.
+	// 6. Unqualified _id and _doc column shadowing in FROM VALUES must NOT elide WHERE
+	// (unqualified _id/_doc resolve to target table's synthetic _id/_doc columns).
+	resShadowID, err := db.Exec(`UPDATE vals_acct SET balance = balance + v.d FROM (VALUES (1, 50)) AS v(_id, d) WHERE vals_acct.id = _id`)
+	if err != nil {
+		t.Fatalf("shadow _id update: %v", err)
+	}
+	if n, _ := resShadowID.RowsAffected(); n != 0 {
+		t.Fatalf("shadow _id rows affected = %d, want 0", n)
+	}
+	checkBal(1, 750)
+	resShadowDoc, err := db.Exec(`UPDATE vals_acct SET balance = balance + v.d FROM (VALUES (1, 50)) AS v(_doc, d) WHERE vals_acct.id = _doc`)
+	if err != nil {
+		t.Fatalf("shadow _doc update: %v", err)
+	}
+	if n, _ := resShadowDoc.RowsAffected(); n != 0 {
+		t.Fatalf("shadow _doc rows affected = %d, want 0", n)
+	}
+	checkBal(1, 750)
+
+	// 7. Float literals (including -0.0) and boolean literals in VALUES.
+	rowsLit, err := db.Query(`SELECT a, b, c, d FROM (VALUES (-0.0, 1.25, -2.5, true), (0.0, -3.5, 4.0, false)) AS v(a, b, c, d)`)
+	if err != nil {
+		t.Fatalf("float/bool values query: %v", err)
+	}
+	defer func() { _ = rowsLit.Close() }()
+	var gotLitCount int
+	for rowsLit.Next() {
+		var a, b, c float64
+		var d bool
+		if err := rowsLit.Scan(&a, &b, &c, &d); err != nil {
+			t.Fatalf("scan float/bool row: %v", err)
+		}
+		if gotLitCount == 0 {
+			if !math.Signbit(a) || b != 1.25 || c != -2.5 || !d {
+				t.Fatalf("row 0 = (%v sign=%v, %v, %v, %v)", a, math.Signbit(a), b, c, d)
+			}
+		} else if gotLitCount == 1 {
+			if math.Signbit(a) || b != -3.5 || c != 4.0 || d {
+				t.Fatalf("row 1 = (%v sign=%v, %v, %v, %v)", a, math.Signbit(a), b, c, d)
+			}
+		}
+		gotLitCount++
+	}
+	if gotLitCount != 2 {
+		t.Fatalf("float/bool row count = %d, want 2", gotLitCount)
+	}
+
+	// 8. -math.MinInt64, AsPGArray, out-of-bounds $param, vector $param fallback guards, and memBudget enforcement.
 	negMin := &UnaryExpr{Op: query.OpNeg, Child: &LiteralExpr{Val: query.Int64Value(math.MinInt64)}}
 	if _, ok := evalSimpleValuesScalar(negMin, nil); ok {
 		t.Fatalf("expected evalSimpleValuesScalar(-MinInt64) to fall back (ok=false)")
@@ -112,6 +158,26 @@ func TestValuesSlabAndMultiDMLFastPathCorrectness(t *testing.T) {
 	arrLit := &LiteralExpr{Val: query.StringValue("{1,2}"), AsPGArray: true}
 	if _, ok := evalSimpleValuesScalar(arrLit, nil); ok {
 		t.Fatalf("expected evalSimpleValuesScalar(AsPGArray) to fall back (ok=false)")
+	}
+	if _, ok := evalSimpleValuesScalar(&ParamExpr{Index: -1}, []ParamValue{{Val: query.Int64Value(1)}}); ok {
+		t.Fatalf("expected evalSimpleValuesScalar(Index=-1) to fall back (ok=false)")
+	}
+	if _, ok := evalSimpleValuesScalar(&ParamExpr{Index: 2}, []ParamValue{{Val: query.Int64Value(1)}}); ok {
+		t.Fatalf("expected evalSimpleValuesScalar(Index=2) to fall back (ok=false)")
+	}
+	if _, ok := evalSimpleValuesScalar(&ParamExpr{Index: 0}, []ParamValue{{IsVec: true}}); ok {
+		t.Fatalf("expected evalSimpleValuesScalar(IsVec) to fall back (ok=false)")
+	}
+	budgetStmt, err := Parse(`VALUES (1, 2), (3, 4), (5, 6), (7, 8)`)
+	if err != nil {
+		t.Fatalf("parse budget values: %v", err)
+	}
+	budgetEC := &extendedExecCtx{
+		ctx:    context.Background(),
+		budget: &memBudget{limit: 64},
+	}
+	if _, err := budgetEC.evalValuesList(budgetStmt.(*SelectStmt), nil); err == nil {
+		t.Fatalf("expected evalValuesList to fail under tight memBudget")
 	}
 }
 
@@ -185,7 +251,6 @@ func BenchmarkUpdateFromValuesJoin_1024(b *testing.B) {
 		b.Fatalf("commit seed: %v", err)
 	}
 	q := buildValuesUpdateSQLForBench(1024)
-	_ = collections.DocumentFormatTemplateV1
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

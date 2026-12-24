@@ -294,10 +294,12 @@ func extractMultiDMLPKJoinCol(
 			targetQuals[bare] = struct{}{}
 		}
 	}
-	targetColSet := make(map[string]struct{}, len(targetCols))
+	targetColSet := make(map[string]struct{}, len(targetCols)+2)
 	for _, c := range targetCols {
 		targetColSet[c] = struct{}{}
 	}
+	targetColSet["_id"] = struct{}{}
+	targetColSet["_doc"] = struct{}{}
 
 	resolveOperand := func(id *IdentExpr) (isTargetPK bool, fromIdx int, ok bool) {
 		if id == nil {

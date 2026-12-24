@@ -1440,57 +1440,60 @@ func testCachedRepeatedRewriteVacuumLeafRefsRemainReopenable(t *testing.T, disab
 		}()
 
 		err := db.runWithBackendMaintenance(func() error {
-			pinned, unpin := pinPointerProjectionBackend(backend)
-			defer unpin()
-			postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
-			if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
-				liveIDs, liveErr := db.collectValueLogLiveIDs()
-				liveSample := make([]uint32, 0, min(8, len(missingIDs)))
-				for _, id := range missingIDs[:min(8, len(missingIDs))] {
-					if _, ok := liveIDs[id]; ok {
-						liveSample = append(liveSample, id)
+			leafCounts, currentSet, sourceIDs := func() (map[uint32]int, *valuelog.Set, []uint32) {
+				pinned, unpin := pinPointerProjectionBackend(backend)
+				defer unpin()
+				postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
+				if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
+					liveIDs, liveErr := db.collectValueLogLiveIDs()
+					liveSample := make([]uint32, 0, min(8, len(missingIDs)))
+					for _, id := range missingIDs[:min(8, len(missingIDs))] {
+						if _, ok := liveIDs[id]; ok {
+							liveSample = append(liveSample, id)
+						}
+					}
+					t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
+						round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
+				}
+				if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
+					t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+				}
+
+				state := pinned.State()
+				if state == nil {
+					t.Fatalf("missing backend state round %d", round)
+				}
+				leafCounts := collectLeafRefFileCounts(t, pinned.Pager(), state.RootPageID)
+				currentSet := state.ValueLogSet
+				if currentSet == nil {
+					t.Fatalf("missing current value-log set round %d", round)
+				}
+				maxByLane := make(map[uint32]uint32)
+				for id := range currentSet.Files {
+					seg := page.ValueLogSegmentID(id)
+					lane := seg >> 23
+					seq := seg & ((1 << 23) - 1)
+					if cur, ok := maxByLane[lane]; !ok || seq > cur {
+						maxByLane[lane] = seq
 					}
 				}
-				t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
-					round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
-			}
-			if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
-				t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-			}
 
-			state := backend.State()
-			if state == nil {
-				t.Fatalf("missing backend state round %d", round)
-			}
-			leafCounts := collectLeafRefFileCounts(t, backend.Pager(), state.RootPageID)
-			currentSet := backend.State().ValueLogSet
-			if currentSet == nil {
-				t.Fatalf("missing current value-log set round %d", round)
-			}
-			maxByLane := make(map[uint32]uint32)
-			for id := range currentSet.Files {
-				seg := page.ValueLogSegmentID(id)
-				lane := seg >> 23
-				seq := seg & ((1 << 23) - 1)
-				if cur, ok := maxByLane[lane]; !ok || seq > cur {
-					maxByLane[lane] = seq
+				sourceIDs := make([]uint32, 0, 8)
+				for fileID, count := range leafCounts {
+					if count < 8 {
+						continue
+					}
+					seg := page.ValueLogSegmentID(fileID)
+					lane := seg >> 23
+					seq := seg & ((1 << 23) - 1)
+					if maxByLane[lane] == seq {
+						continue
+					}
+					sourceIDs = append(sourceIDs, fileID)
 				}
-			}
-
-			sourceIDs := make([]uint32, 0, 8)
-			for fileID, count := range leafCounts {
-				if count < 8 {
-					continue
-				}
-				seg := page.ValueLogSegmentID(fileID)
-				lane := seg >> 23
-				seq := seg & ((1 << 23) - 1)
-				if maxByLane[lane] == seq {
-					continue
-				}
-				sourceIDs = append(sourceIDs, fileID)
-			}
-			sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				return leafCounts, currentSet, sourceIDs
+			}()
 			if len(sourceIDs) < 4 {
 				return nil
 			}
@@ -1747,51 +1750,54 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		}()
 
 		err := db.runWithBackendMaintenance(func() error {
-			pinned, unpin := pinPointerProjectionBackend(backend)
-			defer unpin()
-			postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
-			if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
-				liveIDs, liveErr := db.collectValueLogLiveIDs()
-				liveSample := make([]uint32, 0, min(8, len(missingIDs)))
-				for _, id := range missingIDs[:min(8, len(missingIDs))] {
-					if _, ok := liveIDs[id]; ok {
-						liveSample = append(liveSample, id)
+			postCheckpointCounts, sourceIDs := func() (map[uint32]int, []uint32) {
+				pinned, unpin := pinPointerProjectionBackend(backend)
+				defer unpin()
+				postCheckpointCounts := collectBackendLiveFileCounts(t, pinned)
+				if missingIDs := liveFileIDsMissingFromSet(pinned, postCheckpointCounts); len(missingIDs) != 0 {
+					liveIDs, liveErr := db.collectValueLogLiveIDs()
+					liveSample := make([]uint32, 0, min(8, len(missingIDs)))
+					for _, id := range missingIDs[:min(8, len(missingIDs))] {
+						if _, ok := liveIDs[id]; ok {
+							liveSample = append(liveSample, id)
+						}
+					}
+					t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
+						round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
+				}
+				if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
+					t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
+				}
+
+				state := pinned.State()
+				if state == nil || state.ValueLogSet == nil {
+					t.Fatalf("missing backend state/value-log set round %d", round)
+				}
+				maxByLane := make(map[uint32]uint32)
+				for id := range state.ValueLogSet.Files {
+					lane, seq := uint32(page.ValueLogSegmentID(id)>>23), uint32(page.ValueLogSegmentID(id)&((1<<23)-1))
+					if cur, ok := maxByLane[lane]; !ok || seq > cur {
+						maxByLane[lane] = seq
 					}
 				}
-				t.Fatalf("round %d post-checkpoint backend references file IDs missing from current set: %v (collect_live_sample=%v collect_live_err=%v retained=%v)",
-					round, missingIDs[:min(8, len(missingIDs))], liveSample, liveErr, db.valueLogRetainedPaths())
-			}
-			if missing := missingLeafRefPaths(dir, postCheckpointCounts); len(missing) != 0 {
-				t.Fatalf("round %d post-checkpoint backend references missing value-log files: %v", round, missing[:min(8, len(missing))])
-			}
 
-			state := backend.State()
-			if state == nil || state.ValueLogSet == nil {
-				t.Fatalf("missing backend state/value-log set round %d", round)
-			}
-			maxByLane := make(map[uint32]uint32)
-			for id := range state.ValueLogSet.Files {
-				lane, seq := uint32(page.ValueLogSegmentID(id)>>23), uint32(page.ValueLogSegmentID(id)&((1<<23)-1))
-				if cur, ok := maxByLane[lane]; !ok || seq > cur {
-					maxByLane[lane] = seq
+				sourceIDs := make([]uint32, 0, 8)
+				for fileID, count := range postCheckpointCounts {
+					if count < 32 {
+						continue
+					}
+					lane, seq := uint32(page.ValueLogSegmentID(fileID)>>23), uint32(page.ValueLogSegmentID(fileID)&((1<<23)-1))
+					if lane >= 248 {
+						continue
+					}
+					if maxByLane[lane] == seq {
+						continue
+					}
+					sourceIDs = append(sourceIDs, fileID)
 				}
-			}
-
-			sourceIDs := make([]uint32, 0, 8)
-			for fileID, count := range postCheckpointCounts {
-				if count < 32 {
-					continue
-				}
-				lane, seq := uint32(page.ValueLogSegmentID(fileID)>>23), uint32(page.ValueLogSegmentID(fileID)&((1<<23)-1))
-				if lane >= 248 {
-					continue
-				}
-				if maxByLane[lane] == seq {
-					continue
-				}
-				sourceIDs = append(sourceIDs, fileID)
-			}
-			sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
+				return postCheckpointCounts, sourceIDs
+			}()
 			if len(sourceIDs) < 4 {
 				t.Logf("round %d has %d eligible sealed sources among direct pointers %v", round, len(sourceIDs), postCheckpointCounts)
 				return nil

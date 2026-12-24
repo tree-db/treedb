@@ -665,3 +665,92 @@ func TestCOWRelaxedSoftReservationBackgroundErrorReachesCheckedClose(t *testing.
 		t.Fatalf("checked Close=%v, want %v", err, injected)
 	}
 }
+
+func TestRetiredVlogReconcileAndCOWPressureNotifyErrorOverlap(t *testing.T) {
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxInFlightBytes = 8 << 20
+	limits.MaxTotalBytes = 32 << 20
+	limits.MaxRetiredBytes = 32 << 20
+	limits.MaxGenerationBytes = 4 << 20
+	cache, backend := nativeDurableBridgeFixtureWithLimits(t, limits)
+
+	if err := cache.Set([]byte("k-overlap"), []byte("v-overlap")); err != nil {
+		t.Fatal(err)
+	}
+	reconcileErr := errors.New("injected reconcile overlap error")
+	pressureErr := errors.New("injected cow pressure overlap error")
+	var failOnce sync.Once
+	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Root == backend.Dir() && event.Resource == durabilitycut.ResourceMeta && event.Point == durabilitycut.BeforeMetaWrite {
+			var err error
+			failOnce.Do(func() { err = pressureErr })
+			return err
+		}
+		return nil
+	})
+	defer restore()
+
+	reconcileEntered := make(chan struct{})
+	pressureEntered := make(chan struct{})
+	release := make(chan struct{})
+	reconcileCloseErr := make(chan error, 1)
+	pressureCloseErr := make(chan error, 1)
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	cache.notifyError = func(err error) {
+		switch {
+		case errors.Is(err, reconcileErr):
+			close(reconcileEntered)
+			select {
+			case <-pressureEntered:
+				reconcileCloseErr <- cache.ownedCloseGuard.CheckClose()
+			case <-release:
+				reconcileCloseErr <- errors.New("released before pressure callback entered")
+			}
+			<-release
+		case errors.Is(err, pressureErr):
+			close(pressureEntered)
+			pressureCloseErr <- cache.ownedCloseGuard.CheckClose()
+			<-release
+		}
+	}
+
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		cache.reportRetiredVlogReconcileError(reconcileErr)
+	}()
+	select {
+	case <-reconcileEntered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("reconcile notification did not enter")
+	}
+
+	cache.StartAutoCheckpoint(0, 1<<40, 0)
+	soft := limits.MaxInFlightBytes - limits.MaxInFlightBytes/4
+	lease := acquireReservedToTarget(t, cache.cow.budget, soft+64<<10)
+	t.Cleanup(lease.Close)
+	if err := cache.PrepareNativeProducer(); err != nil {
+		t.Fatalf("PrepareNativeProducer: %v", err)
+	}
+
+	select {
+	case <-pressureEntered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("pressure notification was suppressed while reconcile notification was active")
+	}
+	if err := <-pressureCloseErr; err == nil {
+		t.Fatal("expected CheckClose to refuse reentry from pressure notification")
+	}
+	if err := <-reconcileCloseErr; err == nil {
+		t.Fatal("expected CheckClose to refuse reentry from reconcile notification")
+	}
+	unblock()
+	<-reconcileDone
+	lease.Close()
+	if err := cache.Close(); err == nil {
+		t.Fatal("expected checked Close to report original error")
+	}
+}

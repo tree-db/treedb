@@ -793,7 +793,8 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				}
 			}
 			queued := make([]bool, runLen)
-			sparseCrossGenRun := make([]int, runLen)
+			leftMergeStreak := make([]int, runLen)
+			rightMergeStreak := make([]int, runLen)
 			type probeRay struct {
 				start int
 				dir   int // -1 left, +1 right
@@ -811,16 +812,17 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					return true
 				}
 				for _, j := range frontier {
-					probeSpan := 1
-					if sparseCrossGenRun[j] >= 2 {
-						// Confirmed multi-leaf sparse cross-gen run: batch ahead
-						// in bounded contiguous chunks so long sparse sibling
-						// runs do not devolve into serial 1-leaf read batches,
-						// while single isolated sparse leaves stay 1-hop bounded.
-						probeSpan = sparseCrossGenProbeChunk
+					// Confirmed multi-leaf mergeable cross-gen runs batch ahead
+					// in bounded contiguous chunks per direction so long sparse
+					// or alternating dense/sparse runs do not devolve into
+					// serial 1-leaf read batches, while isolated leaves stay
+					// 1-hop bounded.
+					leftSpan := 1
+					if leftMergeStreak[j] >= 2 {
+						leftSpan = sparseCrossGenProbeChunk
 					}
 					leftCount := 0
-					for step := 1; step <= probeSpan; step++ {
+					for step := 1; step <= leftSpan; step++ {
 						if !queueNeighbor(j - step) {
 							break
 						}
@@ -829,8 +831,12 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					if leftCount > 0 {
 						rays = append(rays, probeRay{start: j, dir: -1, count: leftCount})
 					}
+					rightSpan := 1
+					if rightMergeStreak[j] >= 2 {
+						rightSpan = sparseCrossGenProbeChunk
+					}
 					rightCount := 0
-					for step := 1; step <= probeSpan; step++ {
+					for step := 1; step <= rightSpan; step++ {
 						if !queueNeighbor(j + step) {
 							break
 						}
@@ -858,16 +864,20 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					}
 				}
 				for _, ray := range rays {
+					streak := rightMergeStreak
+					if ray.dir == -1 {
+						streak = leftMergeStreak
+					}
 					for step := 1; step <= ray.count; step++ {
 						k := ray.start + ray.dir*step
+						prev := k - ray.dir
+						prevStreak := 0
+						if prev >= 0 && prev < runLen {
+							prevStreak = streak[prev]
+						}
 						if sparse[k] {
-							prev := k - ray.dir
-							prevRun := 0
-							if prev >= 0 && prev < runLen {
-								prevRun = sparseCrossGenRun[prev]
-							}
-							if prevRun+1 > sparseCrossGenRun[k] {
-								sparseCrossGenRun[k] = prevRun + 1
+							if prevStreak+1 > streak[k] {
+								streak[k] = prevStreak + 1
 							}
 							if step == ray.count {
 								addNext(k)
@@ -878,15 +888,17 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						// it can pair with its inward neighbor or (when moving
 						// left from a sparse right neighbor) needs a 1-hop
 						// far-left probe to check [sparse cg, dense cg, sparse].
+						pairedInward := prev >= 0 && prev < runLen && canPairMerge(min(prev, k), max(prev, k))
 						canContinue := false
 						if leafPageUsedBytes(freeSpaces[k]) <= maxMergeableDenseUsed {
 							if ray.dir == -1 {
-								if (k+1 < runLen && (canPairMerge(k, k+1) || (loaded[k+1] && sparse[k+1]))) ||
+								if pairedInward ||
+									(k+1 < runLen && loaded[k+1] && sparse[k+1]) ||
 									(k > 0 && canPairMerge(k-1, k)) {
 									canContinue = true
 								}
 							} else {
-								if (k > 0 && canPairMerge(k-1, k)) || (k+1 < runLen && canPairMerge(k, k+1)) {
+								if pairedInward || (k+1 < runLen && canPairMerge(k, k+1)) {
 									canContinue = true
 								}
 							}
@@ -896,15 +908,21 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 							// speculatively loaded beyond k do NOT seed new waves.
 							break
 						}
+						if pairedInward && prevStreak+1 > streak[k] {
+							streak[k] = prevStreak + 1
+						}
 						if step == ray.count {
 							addNext(k)
 							break
 						}
 						// Next leaf in this same speculative chunk is already
-						// loaded; only allow continuing into it if k actually
-						// pairs with it (or when moving left, it is sparse and
-						// pairs with k).
+						// loaded. Moving right, an established group extends
+						// over any sparse successor even without pairwise fit;
+						// otherwise require a pairwise fit with nextIdx.
 						nextIdx := k + ray.dir
+						if ray.dir == +1 && pairedInward && sparse[nextIdx] {
+							continue
+						}
 						if !canPairMerge(min(k, nextIdx), max(k, nextIdx)) {
 							break
 						}

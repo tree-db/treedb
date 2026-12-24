@@ -684,6 +684,9 @@ func validateTypedColumnProductionActualCompression(label string, blockIndex int
 	// while permitting heterogeneous legal codecs across subsequent blocks;
 	// keep explicit uncompressed requests strictly rejecting compressed blocks.
 	if explicitUncompressedRequest && actualCompression != typedcolumn.CompressionNone {
+		if requestedCompression != typedcolumn.CompressionNone {
+			return fmt.Errorf("%w: field %q block %d %s compression=%s rejected by explicit uncompressed request (column definition compression=%s)", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
+		}
 		return fmt.Errorf("%w: field %q block %d %s compression=%s not admitted by requested compression=%s", errTypedColumnProductionLayoutUnsupported, label, blockIndex, source, actualCompression, requestedCompression)
 	}
 	if actualCompression == typedcolumn.CompressionNone {

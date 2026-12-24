@@ -271,45 +271,47 @@ func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []
 		ZSTDExtraSavingsRatio: opts.ZSTDExtraSavingsRatio,
 		MaxDecodeBytes:        opts.MaxDecodeBytes,
 	}
+	if !opts.BalanceProfile.Valid() {
+		return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
+	}
+	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
+		return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec compression goal %d", opts.CompressionGoal)
+	}
+	tier, err := toInternalAutoCodecTier(opts.Tier)
+	if err != nil {
+		return AutoBlockCodecRaw, nil, err
+	}
+	profile, err := toInternalAutoCodecProfile(opts.Profile)
+	if err != nil {
+		return AutoBlockCodecRaw, nil, err
+	}
 	if opts.CompressionGoal == CompressionGoalOff || opts.BalanceProfile == CompressionBalanceOff {
 		internalOpts.HasGoal = true
 		internalOpts.Goal = compresspolicy.GoalOff
+		internalOpts.Tier = tier
+		if opts.BalanceProfile == CompressionBalanceOff {
+			internalOpts.BalanceProfile = compresspolicy.BalanceOff
+		} else {
+			internalOpts.BalanceProfile = compresspolicy.BalanceProfile(opts.BalanceProfile)
+		}
 	} else if opts.BalanceProfile != CompressionBalanceAuto {
-		if !opts.BalanceProfile.Valid() {
-			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
-		}
-		var tier compresspolicy.LifecycleTier
+		var bpTier compresspolicy.LifecycleTier
 		if opts.Tier != AutoCodecTierDefault {
-			var err error
-			tier, err = toInternalAutoCodecTier(opts.Tier)
-			if err != nil {
-				return AutoBlockCodecRaw, nil, err
-			}
+			bpTier = tier
 		}
-		intent, ok := intentForBalanceProfile(opts.BalanceProfile, tier)
+		intent, ok := intentForBalanceProfile(opts.BalanceProfile, bpTier)
 		if !ok {
 			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec balance profile %d", opts.BalanceProfile)
 		}
 		internalOpts.HasGoal = true
 		internalOpts.Goal = intent.Goal
 		internalOpts.Tier = intent.Tier
+		internalOpts.BalanceProfile = intent.BalanceProfile
 	} else if opts.CompressionGoal != CompressionGoalAuto || opts.Tier != AutoCodecTierDefault {
-		goal := compresspolicy.CompressionGoal(opts.CompressionGoal)
-		if !goal.Valid() {
-			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec compression goal %d", opts.CompressionGoal)
-		}
-		tier, err := toInternalAutoCodecTier(opts.Tier)
-		if err != nil {
-			return AutoBlockCodecRaw, nil, err
-		}
 		internalOpts.HasGoal = true
-		internalOpts.Goal = goal
+		internalOpts.Goal = compresspolicy.CompressionGoal(opts.CompressionGoal)
 		internalOpts.Tier = tier
 	} else {
-		profile, err := toInternalAutoCodecProfile(opts.Profile)
-		if err != nil {
-			return AutoBlockCodecRaw, nil, err
-		}
 		internalOpts.Profile = profile
 	}
 	internalCodec, out, err := typedcolumn.EncodeAutoBlock(dst, raw, internalOpts)

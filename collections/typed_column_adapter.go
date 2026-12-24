@@ -692,6 +692,9 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 		if field.ValueType == ColumnStoreValueFloat32Vector {
 			// Non-column_graph float32_vector columns participate in CP8's
 			// joint auto-selection (Raw uncompressed vs ByteSplit+codec).
+			// Encoding is cleared to 0 at the BuildColumnPart builder boundary
+			// in buildTypedColumnAdapterPartFromPreparedBatch so production
+			// definition validation and FP32ImageEncodedUpperBound remain strict.
 			def.Compression = typedcolumn.CompressionNone
 			def.CompressionSet = false
 		} else if opts.DefaultCompressionOnlySupported {
@@ -1671,6 +1674,19 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
+	if opts.AutoCodec {
+		for i := range columns {
+			if columns[i].Field.ValueType != ColumnStoreValueFloat32Vector || opts.isVectorIndexedField(columns[i].Field) {
+				continue
+			}
+			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+			if i+1 < len(partOpts.Columns) &&
+				partOpts.Columns[i+1].Name == columns[i].Definition.Name &&
+				partOpts.Columns[i+1].Encoding == typedcolumn.EncodingRawFloat32Vector {
+				partOpts.Columns[i+1].Encoding = 0
+			}
+		}
+	}
 	part, err := typedcolumn.BuildColumnPart(opts.PartID, partOpts, batch)
 	if err != nil {
 		return nil, err
@@ -1679,6 +1695,7 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 		synced := append([]typedColumnAdapterColumn(nil), columns...)
 		for i := range synced {
 			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
+				synced[i].Definition.Encoding = built.Definition.Encoding
 				synced[i].Definition.Compression = built.Definition.Compression
 			}
 		}

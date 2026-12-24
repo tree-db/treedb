@@ -142,10 +142,11 @@ func resolveTypedColumnAutoCodecOptions(cfg ColumnStoreConfig) (typedcolumn.Auto
 	}
 	spec := compresspolicy.ResolveColumnarSpec(intent, 0)
 	return typedcolumn.AutoCodecOptions{
-		Profile: typedColumnAutoCodecProfileForSpec(spec),
-		HasGoal: true,
-		Goal:    intent.Goal,
-		Tier:    intent.Tier,
+		Profile:        typedColumnAutoCodecProfileForSpec(spec),
+		BalanceProfile: intent.BalanceProfile,
+		HasGoal:        true,
+		Goal:           intent.Goal,
+		Tier:           intent.Tier,
 	}, nil
 }
 

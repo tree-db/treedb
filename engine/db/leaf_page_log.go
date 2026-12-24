@@ -1177,10 +1177,25 @@ func (db *DB) setLeafPageLog(log LeafPageLog, wrap bool) {
 	installed := log
 	if wrap {
 		installed = wrapLeafPageLogWithLaneSelection(wrapLeafPageLogWithRecordLengthHints(db, log))
-		if group, ok := installed.(*leafPageLogLaneGroup); ok && group != nil && group.seqAlloc != nil && group.seqAlloc.recycler == nil {
-			group.seqAlloc.recycler = db.valueLogSeqRecycler
-			group.seqAlloc.onRecycled = db.noteRecycledLeafRawFileID
-			group.seqAlloc.onAborted = db.forgetRecycledLeafRawFileID
+		if group, ok := installed.(*leafPageLogLaneGroup); ok && group != nil {
+			if group.seqAlloc != nil && group.seqAlloc.recycler == nil {
+				group.seqAlloc.recycler = db.valueLogSeqRecycler
+				group.seqAlloc.onRecycled = db.noteRecycledLeafRawFileID
+				group.seqAlloc.onAborted = db.forgetRecycledLeafRawFileID
+			}
+			// Keep standalone leaf-page logs installed on a CommandWAL DB in
+			// the same monotonic RID namespace as replayInlineAppender so
+			// subsequent leaf-generation packs never allocate overlapping RIDs.
+			if group.ridAlloc != nil && group.ridAlloc.reserve == nil {
+				if reserver := db.currentValueLogRIDReserver(); reserver != nil {
+					if adv, ok := reserver.(interface{ advanceMinRID(uint64) }); ok {
+						group.ridAlloc.mu.Lock()
+						adv.advanceMinRID(group.ridAlloc.next)
+						group.ridAlloc.reserve = reserver.ReserveRIDs
+						group.ridAlloc.mu.Unlock()
+					}
+				}
+			}
 		}
 	}
 	db.writeMu.Lock()

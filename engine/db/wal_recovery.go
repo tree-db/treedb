@@ -1611,6 +1611,17 @@ func (a *replayInlineAppender) reserveLocalRIDsLocked(count int) (uint64, error)
 	return start, nil
 }
 
+func (a *replayInlineAppender) advanceMinRID(minRID uint64) {
+	if a == nil || minRID == 0 {
+		return
+	}
+	a.mu.Lock()
+	if a.nextRID != 0 && minRID > a.nextRID {
+		a.nextRID = minRID
+	}
+	a.mu.Unlock()
+}
+
 // reserveAppendRIDsLocked keeps command-WAL inline leaf/value appends in the
 // same RID namespace as any appender installed after replay, such as cached
 // mode's persistent value-log appender.

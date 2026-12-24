@@ -251,6 +251,20 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
 	}
+	// Reject stale reachability plans before copying any asset bytes: concurrent
+	// writes/compactions may have replaced plan's manifest refs between
+	// planColumnAssetReachability and loadColumnAssetRewriteManifestState.
+	if state.baseRoot != plan.ManifestRootID || state.manifest.Generation != plan.ActiveManifestGeneration {
+		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
+		return stats, fmt.Errorf("%w: collection=%q manifest advanced during rewrite planning (plan gen=%d root=%d, current gen=%d root=%d)",
+			ErrColumnAssetGCPlanStale,
+			plan.Collection,
+			plan.ActiveManifestGeneration,
+			plan.ManifestRootID,
+			state.manifest.Generation,
+			state.baseRoot,
+		)
+	}
 	if err := c.columnAssetRewriteRootDescriptorPreflight(state)(); err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err

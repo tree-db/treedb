@@ -563,7 +563,10 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 				packRefused = true
 			}
 		}
-		if !packRefused || remaining.LeafPackGenerations != 1 || remaining.LeafPackBytes <= 0 || remaining.LeafPackBytes > 8<<10 ||
+		// Value-log upgrade rewrites outer-leaf pointers for all 512 keys into
+		// the single sealed generation (~14.8 KiB dead outer-leaf bytes before
+		// leaf-generation-pack-1 is refused on unsupported platforms).
+		if !packRefused || remaining.LeafPackGenerations != 1 || remaining.LeafPackBytes <= 0 || remaining.LeafPackBytes > 24<<10 ||
 			fullStats.FullyCompacted || fullStats.PolicyFullyCompacted || fullStats.ByteMinimized {
 			t.Fatalf("expected one unsupported leaf pack after successful value-log compaction: %+v phases=%+v", remaining, fullStats.Phases)
 		}

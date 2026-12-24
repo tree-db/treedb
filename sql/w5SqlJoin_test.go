@@ -70,29 +70,42 @@ func TestW5SqlJoin_ParserChunkSlabs(t *testing.T) {
 	})
 
 	t.Run("negative_minint64_and_uint64_edge_cases", func(t *testing.T) {
-		stmt, err := ParseUncached(`SELECT -(9223372036854775808), - +9223372036854775808, -(-9223372036854775808), -(-(-9223372036854775808))`)
+		stmt, err := ParseUncached(`SELECT -450, -9223372036854775808, -(9223372036854775808), - +9223372036854775808, -(-9223372036854775808)`)
 		if err != nil {
 			t.Fatalf("ParseUncached minint64 edge cases: %v", err)
 		}
 		sel := stmt.(*SelectStmt)
-		if len(sel.Select) != 4 {
-			t.Fatalf("select items = %d, want 4", len(sel.Select))
+		if len(sel.Select) != 5 {
+			t.Fatalf("select items = %d, want 5", len(sel.Select))
 		}
+		// Immediate unparenthesized numeric literals fold directly in place.
 		v0 := sel.Select[0].Expr.(*LiteralExpr).Val
-		if v0.Kind != query.KindInt64 || v0.I64 != math.MinInt64 {
-			t.Fatalf("-(9223372036854775808) = %+v, want Int64(MinInt64)", v0)
+		if v0.Kind != query.KindInt64 || v0.I64 != -450 {
+			t.Fatalf("-450 = %+v, want Int64(-450)", v0)
 		}
 		v1 := sel.Select[1].Expr.(*LiteralExpr).Val
 		if v1.Kind != query.KindInt64 || v1.I64 != math.MinInt64 {
-			t.Fatalf("- +9223372036854775808 = %+v, want Int64(MinInt64)", v1)
+			t.Fatalf("-9223372036854775808 = %+v, want Int64(MinInt64)", v1)
 		}
-		v2 := sel.Select[2].Expr.(*LiteralExpr).Val
-		if v2.Kind != query.KindUint64 || v2.U64 != uint64(1)<<63 {
-			t.Fatalf("-(-9223372036854775808) = %+v, want Uint64(1<<63)", v2)
+		// Parenthesized -(...) and nested - +... / -(-...) remain UnaryExpr{OpNeg}
+		// so downstream evaluation preserves exact MinInt64/overflow semantics.
+		for idx, label := range []string{"-(9223372036854775808)", "- +9223372036854775808", "-(-9223372036854775808)"} {
+			u, ok := sel.Select[idx+2].Expr.(*UnaryExpr)
+			if !ok || u.Op != query.OpNeg {
+				t.Fatalf("%s = %T (%+v), want *UnaryExpr{OpNeg}", label, sel.Select[idx+2].Expr, sel.Select[idx+2].Expr)
+			}
 		}
-		v3 := sel.Select[3].Expr.(*LiteralExpr).Val
-		if v3.Kind != query.KindInt64 || v3.I64 != math.MinInt64 {
-			t.Fatalf("-(-(-9223372036854775808)) = %+v, want Int64(MinInt64)", v3)
+		lit2 := sel.Select[2].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
+		if lit2.Kind != query.KindUint64 || lit2.U64 != uint64(1)<<63 {
+			t.Fatalf("-(9223372036854775808) child = %+v, want Uint64(1<<63)", lit2)
+		}
+		lit3 := sel.Select[3].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
+		if lit3.Kind != query.KindUint64 || lit3.U64 != uint64(1)<<63 {
+			t.Fatalf("- +9223372036854775808 child = %+v, want Uint64(1<<63)", lit3)
+		}
+		lit4 := sel.Select[4].Expr.(*UnaryExpr).Child.(*LiteralExpr).Val
+		if lit4.Kind != query.KindInt64 || lit4.I64 != math.MinInt64 {
+			t.Fatalf("-(-9223372036854775808) child = %+v, want Int64(MinInt64)", lit4)
 		}
 	})
 
@@ -251,23 +264,28 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 	}
 
 	stdStmt := mustParseUpdate(`UPDATE accounts SET balance = balance + v.d FROM (VALUES (1, 10)) AS v(id, d) WHERE accounts.id = v.id`)
-	if dmlStatementNeedsDoc(baseMeta, stdStmt.Assignments, stdStmt.Where, stdStmt.Returning, false) {
+	if dmlStatementNeedsDoc(baseMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, stdStmt.Returning, false) {
 		t.Fatalf("expected standard UPDATE FROM to NOT need _doc")
 	}
 
+	aliasStdStmt := mustParseUpdate(`UPDATE accounts AS a SET balance = balance + v.d FROM (VALUES (1, 10)) AS v(id, d) WHERE a.id = v.id`)
+	if dmlStatementNeedsDoc(baseMeta, aliasStdStmt.Alias, aliasStdStmt.Assignments, aliasStdStmt.Where, aliasStdStmt.Returning, false) {
+		t.Fatalf("expected aliased standard UPDATE FROM with declared cols to NOT need _doc")
+	}
+
 	retColsStmt := mustParseUpdate(`UPDATE accounts SET balance = balance + v.d FROM (VALUES (1, 10)) AS v(id, d) WHERE accounts.id = v.id RETURNING accounts.id, balance`)
-	if dmlStatementNeedsDoc(baseMeta, retColsStmt.Assignments, retColsStmt.Where, retColsStmt.Returning, false) {
+	if dmlStatementNeedsDoc(baseMeta, retColsStmt.Alias, retColsStmt.Assignments, retColsStmt.Where, retColsStmt.Returning, false) {
 		t.Fatalf("expected RETURNING explicit columns to NOT need _doc")
 	}
 
 	// Nil RowSchema must NOT panic and MUST return true.
 	nilSchemaMeta := collections.CollectionMeta{Name: "raw_docs"}
-	if !dmlStatementNeedsDoc(nilSchemaMeta, stdStmt.Assignments, stdStmt.Where, nil, false) {
+	if !dmlStatementNeedsDoc(nilSchemaMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, nil, false) {
 		t.Fatalf("expected nil RowSchema to conservatively need _doc")
 	}
 
 	// Triggers must return true.
-	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Assignments, stdStmt.Where, nil, true) {
+	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, nil, true) {
 		t.Fatalf("expected hasTriggers=true to need _doc")
 	}
 
@@ -276,7 +294,7 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 	checkSchema := *baseMeta.Options.RowSchema
 	checkSchema.CheckConstraints = []collections.RowCheckConstraint{{Name: "pos", Expr: "balance >= 0"}}
 	checkMeta.Options.RowSchema = &checkSchema
-	if !dmlStatementNeedsDoc(checkMeta, stdStmt.Assignments, stdStmt.Where, nil, false) {
+	if !dmlStatementNeedsDoc(checkMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, nil, false) {
 		t.Fatalf("expected CheckConstraints to need _doc")
 	}
 
@@ -289,7 +307,7 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 		GeneratedExpr: "balance * 2",
 	})
 	genMeta.Options.RowSchema = &genSchema
-	if !dmlStatementNeedsDoc(genMeta, stdStmt.Assignments, stdStmt.Where, nil, false) {
+	if !dmlStatementNeedsDoc(genMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, nil, false) {
 		t.Fatalf("expected generated columns to need _doc")
 	}
 
@@ -302,6 +320,7 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 		{"quoted_dotted_doc_in_where", `UPDATE accounts SET balance = 1 WHERE "accounts._doc" IS NOT NULL`},
 		{"three_part_path_in_where", `UPDATE accounts SET balance = 1 WHERE public.accounts.balance > 0`},
 		{"undeclared_target_field_in_where", `UPDATE accounts SET balance = 1 WHERE accounts.undeclared_field = 1`},
+		{"undeclared_aliased_target_field_in_where", `UPDATE accounts AS a SET balance = 0 FROM (VALUES (1)) AS v(id) WHERE a.id = v.id AND a.extra = 1`},
 		{"json_path_on_target", `UPDATE accounts SET balance = 1 WHERE accounts->'balance' IS NOT NULL`},
 		{"returning_star", `UPDATE accounts SET balance = balance + 1 WHERE id = 1 RETURNING *`},
 		{"row_to_json", `UPDATE accounts SET balance = 1 WHERE row_to_json(accounts) IS NOT NULL`},
@@ -313,19 +332,19 @@ func TestW5SqlJoin_DMLStatementNeedsDoc(t *testing.T) {
 	}
 	for _, tc := range mustNeedDocQueries {
 		u := mustParseUpdate(tc.sql)
-		if !dmlStatementNeedsDoc(baseMeta, u.Assignments, u.Where, u.Returning, false) {
+		if !dmlStatementNeedsDoc(baseMeta, u.Alias, u.Assignments, u.Where, u.Returning, false) {
 			t.Fatalf("%s: expected dmlStatementNeedsDoc=true for %q", tc.name, tc.sql)
 		}
 	}
 
 	// Qualified RETURNING tbl.* AST must also return true.
 	qualStarRet := []SelectItem{{Star: true, Expr: &IdentExpr{Parts: []string{"accounts"}}}}
-	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Assignments, stdStmt.Where, qualStarRet, false) {
+	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Alias, stdStmt.Assignments, stdStmt.Where, qualStarRet, false) {
 		t.Fatalf("expected RETURNING accounts.* to need _doc")
 	}
 
 	// Opaque/unknown Expr must return true.
-	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Assignments, &opaqueTestExpr{}, nil, false) {
+	if !dmlStatementNeedsDoc(baseMeta, stdStmt.Alias, stdStmt.Assignments, &opaqueTestExpr{}, nil, false) {
 		t.Fatalf("expected opaque Expr to conservatively need _doc")
 	}
 }
@@ -482,6 +501,73 @@ func TestW5SqlJoin_MultiDMLJoinSemantics(t *testing.T) {
 	}
 	if bal1After != 160 || bal2After != 220 {
 		t.Fatalf("balances after quoted _doc update = (%d, %d), want (160, 220)", bal1After, bal2After)
+	}
+
+	// 1c. Joined PK-fast-path UPDATE with explicit target alias referencing an
+	// undeclared field (`a.extra = 1`) must retain _doc so memTable.resolvePath
+	// can resolve `a.extra` from `a._doc`.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alias_extra (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE alias_extra: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO alias_extra (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+		t.Fatalf("INSERT alias_extra: %v", err)
+	}
+	aliasCol, err := conn.mgr.OpenCollection("alias_extra")
+	if err != nil {
+		t.Fatalf("OpenCollection alias_extra: %v", err)
+	}
+	aliasSQL := `UPDATE alias_extra AS a SET balance = 0 FROM (VALUES (1), (2)) AS v(id) WHERE a.id = v.id AND a.extra = 1`
+	aliasParsed, err := ParseUncached(aliasSQL)
+	if err != nil {
+		t.Fatalf("ParseUncached aliasSQL: %v", err)
+	}
+	aliasUpdate := aliasParsed.(*UpdateStmt)
+	if !dmlStatementNeedsDoc(aliasCol.MetaView(), aliasUpdate.Alias, aliasUpdate.Assignments, aliasUpdate.Where, aliasUpdate.Returning, false) {
+		t.Fatalf("expected dmlStatementNeedsDoc=true for aliased undeclared field a.extra")
+	}
+	// Run evalMultiDMLJoin using execUpdateCore's exact omit-doc gate and a
+	// pointLoader whose documents carry an extra undeclared JSON field in _doc.
+	// If _doc were erroneously omitted, `a.extra = 1` would match 0 rows instead of 1.
+	aliasJoinCtx := ctx
+	if !dmlStatementNeedsDoc(aliasCol.MetaView(), aliasUpdate.Alias, aliasUpdate.Assignments, aliasUpdate.Where, aliasUpdate.Returning, false) {
+		aliasJoinCtx = withMultiDMLOmitDoc(ctx)
+	}
+	stagedExtra := map[string]map[string][]byte{
+		"alias_extra": {
+			string(encodeInt64PKID(1)): []byte(`{"id":1,"balance":100,"extra":1}`),
+			string(encodeInt64PKID(2)): []byte(`{"id":2,"balance":200,"extra":2}`),
+		},
+	}
+	aliasPointLoader := func(loadCtx context.Context, col *collections.Collection, tblName, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
+		return loadCollectionRowsByIDs(loadCtx, col, nil, stagedExtra, tblName, alias, candIDs, b)
+	}
+	aliasRes, err := evalMultiDMLJoin(
+		withMultiDMLPointLoader(aliasJoinCtx, aliasPointLoader),
+		conn.mgr,
+		aliasUpdate.Table, aliasUpdate.Alias, aliasUpdate.From, aliasUpdate.FromJoins, aliasUpdate.Where,
+		nil, query.QueryOptions{}, newMemBudget(query.QueryOptions{}), nil,
+	)
+	if err != nil {
+		t.Fatalf("evalMultiDMLJoin aliased undeclared field: %v", err)
+	}
+	if !aliasRes.usedPKFastPath {
+		t.Fatalf("expected PK fast path for aliased undeclared field UPDATE FROM")
+	}
+	if len(aliasRes.matchedIDs) != 1 || !bytes.Equal(aliasRes.matchedIDs[0], encodeInt64PKID(1)) {
+		t.Fatalf("aliased undeclared field matched %d rows (ids=%x), want 1 row (id=1)", len(aliasRes.matchedIDs), aliasRes.matchedIDs)
+	}
+	if docIdx, ok := aliasRes.joinedTbl.colIndex["a._doc"]; !ok || aliasRes.joinedTbl.rows[0][docIdx].Kind != query.KindBytes {
+		t.Fatalf("expected non-null a._doc on joined row, got ok=%v val=%+v", ok, aliasRes.joinedTbl.rows[0][docIdx])
+	}
+	// End-to-end autocommit SQL execution also hits PK fast path cleanly.
+	beforeAliasHits := multiDMLPointFastPathHits.Load()
+	if resAliasExtra, err := db.ExecContext(ctx, aliasSQL); err != nil {
+		t.Fatalf("autocommit aliased undeclared field UPDATE FROM: %v", err)
+	} else if n, err := resAliasExtra.RowsAffected(); err != nil || n != 0 {
+		t.Fatalf("autocommit alias_extra rows affected = %d (err=%v), want 0", n, err)
+	}
+	if multiDMLPointFastPathHits.Load() == beforeAliasHits {
+		t.Fatalf("expected PK fast path hit for autocommit aliased undeclared field UPDATE FROM")
 	}
 
 	// 2. Simulate rcLock origCandSet subset filtering (only IDs {2, 4} returned by pointLoader)

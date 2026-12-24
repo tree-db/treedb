@@ -2784,17 +2784,27 @@ func (p *parser) parseUnary() (Expr, error) {
 			}
 			return p.parsePostfixJSONTail(expr)
 		}
+		isImmediateNumeric := p.cur.Kind == TokInt || p.cur.Kind == TokFloat
 		child, err := p.parseUnary()
 		if err != nil {
 			return nil, err
 		}
-		// Fold negative numeric literals directly in place on the freshly
-		// allocated LiteralExpr to avoid consuming a second slab slot.
-		if lit, ok := child.(*LiteralExpr); ok {
-			switch lit.Val.Kind {
-			case query.KindInt64, query.KindUint64, query.KindFloat64:
-				if folded, fErr := evalStaticUnaryValue(query.OpNeg, lit.Val); fErr == nil {
-					lit.Val = folded
+		// Fold immediate unparenthesized negative numeric literals (e.g. -450,
+		// -3.14) directly in place on the freshly allocated LiteralExpr.
+		// Parenthesized -(...) and nested - -... / - +... remain UnaryExpr{OpNeg}
+		// so downstream evaluation handles MinInt64/overflow identically.
+		if isImmediateNumeric {
+			if lit, ok := child.(*LiteralExpr); ok {
+				if lit.Val.Kind == query.KindInt64 {
+					lit.Val = query.Int64Value(-lit.Val.I64)
+					return lit, nil
+				}
+				if lit.Val.Kind == query.KindUint64 {
+					lit.Val = query.Float64Value(-float64(lit.Val.U64))
+					return lit, nil
+				}
+				if lit.Val.Kind == query.KindFloat64 {
+					lit.Val = query.Float64Value(-lit.Val.F64)
 					return lit, nil
 				}
 			}

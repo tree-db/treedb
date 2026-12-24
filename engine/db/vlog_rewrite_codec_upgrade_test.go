@@ -642,7 +642,7 @@ func TestValueLogRewriteOnline_WarmTierCodecUpgradePreservesValues(t *testing.T)
 		keys[i] = []byte(fmt.Sprintf("kw-%03d", i))
 		vals[i] = makeCompressibleValue(i, 4096)
 	}
-	_, _, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, vals)
+	oldID, _, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, vals)
 	activeVals := [][]byte{makeCompressibleValue(999, 1024)}
 	activeKeys := [][]byte{[]byte("kw-active")}
 	_, _, activePtrs := writeCustomValueLogSegment(t, dir, 0, 2, valuelog.BlockCodecZSTD, true, 1000, activeVals)
@@ -656,43 +656,44 @@ func TestValueLogRewriteOnline_WarmTierCodecUpgradePreservesValues(t *testing.T)
 	commitPointersToDB(t, d, activeKeys, activePtrs)
 
 	// Default warm tier (TierGen1WarmRewrite) allows balanced codecs (e.g. LZ4/MinLZ/ZSTD)
-	// without requiring ZSTD to win.
+	// without requiring ZSTD to win. Pass SourceFileIDs explicitly so the rewrite
+	// always runs instead of silently skipping on promotion decline.
 	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs:      []uint32{oldID},
 		CodecUpgradeToZSTD: true,
 	})
 	if err != nil {
 		t.Fatalf("ValueLogRewriteOnline(warm): %v", err)
 	}
-	if stats.SourceSegmentsRequested > 0 && stats.RecordsCopied != len(vals) {
-		t.Fatalf("unexpected warm rewrite stats: %+v", stats)
+	if stats.SourceSegmentsRequested != 1 || stats.RecordsCopied != len(vals) {
+		t.Fatalf("unexpected warm rewrite stats: requested=%d copied=%d want (1, %d)",
+			stats.SourceSegmentsRequested, stats.RecordsCopied, len(vals))
 	}
-	if stats.SourceSegmentsRequested > 0 {
-		if err := d.valueLogManager.Refresh(); err != nil {
-			t.Fatalf("Refresh post-rewrite: %v", err)
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh post-rewrite: %v", err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	var newPath string
+	for id, vf := range set.Files {
+		if vf == nil || d.isLeafLogValueFile(id, vf) {
+			continue
 		}
-		set := d.valueLogManager.CurrentSetNoRefresh()
-		var newPath string
-		for id, vf := range set.Files {
-			if vf == nil || d.isLeafLogValueFile(id, vf) {
-				continue
-			}
-			lane, _ := valuelog.DecodeFileID(id)
-			if lane != 0 {
-				newPath = vf.Path
-			}
+		lane, _ := valuelog.DecodeFileID(id)
+		if lane != 0 {
+			newPath = vf.Path
 		}
-		_ = d.valueLogManager.Release(set)
-		if newPath == "" {
-			t.Fatal("could not find warm rewritten output segment")
-		}
-		frameStats := scanValueLogSegmentCodecStats(t, newPath)
-		var totalFrames int
-		for _, c := range frameStats.codecCounts {
-			totalFrames += c
-		}
-		if totalFrames == 0 {
-			t.Fatalf("warm rewritten segment %s has zero frames: %+v", newPath, frameStats.codecCounts)
-		}
+	}
+	_ = d.valueLogManager.Release(set)
+	if newPath == "" {
+		t.Fatal("could not find warm rewritten output segment")
+	}
+	frameStats := scanValueLogSegmentCodecStats(t, newPath)
+	var totalFrames int
+	for _, c := range frameStats.codecCounts {
+		totalFrames += c
+	}
+	if totalFrames == 0 {
+		t.Fatalf("warm rewritten segment %s has zero frames: %+v", newPath, frameStats.codecCounts)
 	}
 
 	verify := func(h *DB) {

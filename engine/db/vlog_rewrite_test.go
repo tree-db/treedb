@@ -3320,6 +3320,7 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	}
 
 	dictFrames := 0
+	dictRecords := 0
 	blockFrames := 0
 	maxDictK := 0
 	segments, err := listValueLogSegments(dir)
@@ -3355,6 +3356,7 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 				}
 				if frameHeader.DictID == dictID {
 					dictFrames++
+					dictRecords += int(frameHeader.K)
 					if int(frameHeader.K) > maxDictK {
 						maxDictK = int(frameHeader.K)
 					}
@@ -3365,8 +3367,8 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 			}
 		}()
 	}
-	if dictFrames == 0 {
-		t.Fatalf("expected rewrite to preserve existing dict frame, dict frames=%d", dictFrames)
+	if dictFrames == 0 || dictRecords != 1 {
+		t.Fatalf("expected rewrite to preserve exactly 1 dict-encoded record, dict frames=%d records=%d", dictFrames, dictRecords)
 	}
 	// CP6 (#1177, 6a802326): removed allowLargeObserved bypass in
 	// verifyDictAdmissionOnSamplesForCohort; >16 KiB block records are now

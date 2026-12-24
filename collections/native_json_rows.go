@@ -743,6 +743,58 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 	return retained, err
 }
 
+func nativeInsertMemberPayloadCharge(name string, docCount, totalIDBytes, totalDocBytes int) (uint64, bool) {
+	if docCount < 0 || totalIDBytes < 0 || totalDocBytes < 0 {
+		return 0, false
+	}
+	n := uint64(10 + len(name))
+	perDoc := uint64(8)
+	if uint64(docCount) > (^uint64(0)-n)/perDoc {
+		return 0, false
+	}
+	n += uint64(docCount) * perDoc
+	if uint64(totalIDBytes) > ^uint64(0)-n {
+		return 0, false
+	}
+	n += uint64(totalIDBytes)
+	if uint64(totalDocBytes) > ^uint64(0)-n {
+		return 0, false
+	}
+	n += uint64(totalDocBytes)
+	docSize := uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
+	if uint64(docCount) > ^uint64(0)/docSize {
+		return 0, false
+	}
+	docHeaders := memtable.COWAllocationCharge(uint64(docCount) * docSize)
+	charge := memtable.COWAllocationCharge(n)
+	if docHeaders > ^uint64(0)-charge {
+		return 0, false
+	}
+	return charge + docHeaders, true
+}
+
+func (t *NativeJSONTxn) nativeAppendMemberSlotCharge() (uint64, bool) {
+	limit := commitlog.MaxCompositeMutationMembersV1
+	if t.rawStaged {
+		limit--
+	}
+	if len(t.members) < cap(t.members) || len(t.members) >= limit {
+		return 0, true
+	}
+	nextCap := cap(t.members) * 2
+	if nextCap == 0 {
+		nextCap = 1
+	}
+	if nextCap > limit {
+		nextCap = limit
+	}
+	elemSize := uint64(unsafe.Sizeof(commitlog.CompositeMutationMember{}))
+	if uint64(nextCap) > ^uint64(0)/elemSize {
+		return 0, false
+	}
+	return memtable.COWAllocationCharge(uint64(nextCap) * elemSize), true
+}
+
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
 	// v1 header=10+name; canonical encoders copy one header array before sort.
 	n := uint64(10 + len(g.name))
@@ -1893,11 +1945,14 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return ErrDuplicateDocumentID
 		}
 	}
+	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	var totalDocBytes int
+	var totalCanonicalDocBytes int
 	var separateDocCharge uint64
 	separateDocOverflow := false
 	for i := range ids {
-		doc := normalized[orderedItemIndex(order, i)]
+		origIdx := orderedItemIndex(order, i)
+		doc := normalized[origIdx]
 		if doc == nil {
 			return backenddb.ErrNativeSemanticUnsupported
 		}
@@ -1905,6 +1960,12 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return memtable.ErrCOWCapacity
 		}
 		totalDocBytes += len(doc)
+		if isTemplateV1 {
+			if len(documents[origIdx]) > maxInt-totalCanonicalDocBytes {
+				return memtable.ErrCOWCapacity
+			}
+			totalCanonicalDocBytes += len(documents[origIdx])
+		}
 		if len(doc) > 0 && !separateDocOverflow {
 			c := memtable.COWAllocationCharge(uint64(len(doc)))
 			if c > ^uint64(0)-separateDocCharge {
@@ -1913,6 +1974,9 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				separateDocCharge += c
 			}
 		}
+	}
+	if !isTemplateV1 {
+		totalCanonicalDocBytes = totalDocBytes
 	}
 	var inlineTrackedIDs [32][]byte
 	var trackedIDs [][]byte
@@ -1925,6 +1989,20 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		return ids[orderedItemIndex(order, i)]
 	}, trackedIDs); err != nil {
 		return err
+	}
+	// Reserve mandatory document-copy storage BEFORE optional geometric row
+	// pre-growth so unused row slots can never starve the document copy.
+	var docSlab []byte
+	useDocSlab := false
+	if totalDocBytes > 0 {
+		docAllocCharge, slab := nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
+		if err = t.admitStage(g, docAllocCharge); err != nil {
+			return err
+		}
+		useDocSlab = slab
+		if useDocSlab {
+			docSlab = make([]byte, totalDocBytes)
+		}
 	}
 	if len(g.rows.rows)+len(trackedIDs) > cap(g.rows.rows) {
 		// Count only incoming IDs absent from the existing sorted overlay so
@@ -1962,21 +2040,44 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				g.rows.rows = g.rows.inlineRows[:0]
 			} else {
 				rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
-				targetCap := needRows
-				baseCap := cap(g.rows.rows)
-				if baseCap < len(g.rows.inlineRows) {
-					baseCap = len(g.rows.inlineRows)
-				}
-				if baseCap <= maxInt/2 && baseCap*2 > targetCap {
-					targetCap = baseCap * 2
-				}
-				if uint64(targetCap) <= ^uint64(0)/rowSize {
-					if admitErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(targetCap)*rowSize)); admitErr == nil {
+				if uint64(needRows) <= ^uint64(0)/rowSize {
+					exactCharge := memtable.COWAllocationCharge(uint64(needRows) * rowSize)
+					targetCap := needRows
+					baseCap := cap(g.rows.rows)
+					if baseCap < len(g.rows.inlineRows) {
+						baseCap = len(g.rows.inlineRows)
+					}
+					if baseCap <= maxInt/2 && baseCap*2 > needRows {
+						doubledCap := baseCap * 2
+						if uint64(doubledCap) <= ^uint64(0)/rowSize {
+							doubledCharge := memtable.COWAllocationCharge(uint64(doubledCap) * rowSize)
+							if doubledCharge == exactCharge {
+								targetCap = doubledCap
+							} else {
+								// Only double beyond needRows when ample COW headroom
+								// exists beyond doubledCharge plus the mandatory
+								// downstream WAL payload and member-slot charges.
+								memberCharge, okPayload := nativeInsertMemberPayloadCharge(g.name, len(ids), totalIDBytes, totalCanonicalDocBytes)
+								slotCharge, okSlot := t.nativeAppendMemberSlotCharge()
+								if okPayload && okSlot && slotCharge <= ^uint64(0)-memberCharge {
+									downstream := memberCharge + slotCharge
+									if doubledCharge <= ^uint64(0)-downstream && t.hasSpeculativeHeadroom(doubledCharge+downstream) {
+										targetCap = doubledCap
+									}
+								}
+							}
+						}
+					}
+					targetCharge := exactCharge
+					if targetCap != needRows {
+						targetCharge = memtable.COWAllocationCharge(uint64(targetCap) * rowSize)
+					}
+					if admitErr := t.admitStage(g, targetCharge); admitErr == nil {
 						next := make([]nativeJSONRow, len(g.rows.rows), targetCap)
 						copy(next, g.rows.rows)
 						g.rows.rows = next
-					} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) && uint64(needRows) <= ^uint64(0)/rowSize {
-						if exactErr := t.admitStage(g, memtable.COWAllocationCharge(uint64(needRows)*rowSize)); exactErr == nil {
+					} else if targetCap > needRows && errors.Is(admitErr, memtable.ErrCOWCapacity) {
+						if exactErr := t.admitStage(g, exactCharge); exactErr == nil {
 							next := make([]nativeJSONRow, len(g.rows.rows), needRows)
 							copy(next, g.rows.rows)
 							g.rows.rows = next
@@ -1990,18 +2091,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			}
 		}
 	}
-	var docSlab []byte
-	useDocSlab := false
-	if totalDocBytes > 0 {
-		docAllocCharge, slab := nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
-		if err = t.admitStage(g, docAllocCharge); err != nil {
-			return err
-		}
-		useDocSlab = slab
-		if useDocSlab {
-			docSlab = make([]byte, totalDocBytes)
-		}
-	}
 	docOff := 0
 	var inlineDocs [32]commitlog.CollectionDocument
 	var docs []commitlog.CollectionDocument
@@ -2010,7 +2099,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	} else {
 		docs = make([]commitlog.CollectionDocument, len(ids))
 	}
-	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	for i := range ids {
 		origIdx := orderedItemIndex(order, i)
 		doc := normalized[origIdx]

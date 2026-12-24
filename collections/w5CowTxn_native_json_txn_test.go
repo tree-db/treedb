@@ -1466,3 +1466,148 @@ func TestW5CowTxnNativeJSONTxnTrackDependencyLargeKeyStandalone(t *testing.T) {
 		t.Fatalf("leaked COW stats after close: %+v", st)
 	}
 }
+
+func TestW5CowTxnNativeJSONTxnInsertRowGrowthExactUnderTightHeadroom(t *testing.T) {
+	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "row_tight")
+
+	rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
+	exactRowCharge := memtable.COWAllocationCharge(17 * rowSize)
+	doubledRowCharge := memtable.COWAllocationCharge(32 * rowSize)
+	if doubledRowCharge <= exactRowCharge {
+		t.Skipf("platform rounding makes 17 and 32 rows equal charge (%d vs %d)", exactRowCharge, doubledRowCharge)
+	}
+	doublingPenalty := doubledRowCharge - exactRowCharge
+
+	// Batch 1 primes 16 rows (len=16, cap=16) and primes stageLeases[0].
+	primeIDs := make([][]byte, 16)
+	primeDocs := make([][]byte, 16)
+	for i := 0; i < 16; i++ {
+		primeIDs[i] = []byte(fmt.Sprintf("p-%02d", i))
+		primeDocs[i] = []byte(`{"v":1}`)
+	}
+	// Batch 2 adds the 17th row with a 1 KiB document so exact row growth (17)
+	// + document copy + WAL payload fits, whereas doubled row growth (32) would
+	// fit by itself and then starve the downstream document copy / WAL payload!
+	id17 := []byte("z-17")
+	doc17 := []byte(`{"v":17,"p":"` + strings.Repeat("x", 1024-15) + `"}`)
+	if len(doc17) != 1024 {
+		t.Fatalf("unexpected doc17 len=%d", len(doc17))
+	}
+
+	remainingHeadroom := func() uint64 {
+		st := budget.Stats()
+		lim := budget.Limits()
+		rem := lim.MaxInFlightBytes - st.ReservedBytes
+		if r := lim.MaxTotalBytes - st.TotalBytes; r < rem {
+			rem = r
+		}
+		if used := st.HistoryBytes + st.ReservedBytes + st.DeferredBytes; lim.MaxRetiredBytes > used {
+			if r := lim.MaxRetiredBytes - used; r < rem {
+				rem = r
+			}
+		} else {
+			rem = 0
+		}
+		return rem
+	}
+
+	// 1. Ample headroom: batch 2 doubles cap 16 -> 32.
+	txFull, err := mgr.nativeJSON.Begin("row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txFull.InsertBatchInto("row_tight", primeIDs, primeDocs); err != nil {
+		_ = txFull.Close()
+		t.Fatal(err)
+	}
+	if len(txFull.bindings[0].rows.rows) != 16 || cap(txFull.bindings[0].rows.rows) != 16 {
+		_ = txFull.Close()
+		t.Fatalf("unexpected primed rows len=%d cap=%d", len(txFull.bindings[0].rows.rows), cap(txFull.bindings[0].rows.rows))
+	}
+	fullStageBefore := txFull.bindings[0].stageCharge
+	fullTxBefore := txFull.charge
+	if err := txFull.InsertBatchInto("row_tight", [][]byte{id17}, [][]byte{doc17}); err != nil {
+		_ = txFull.Close()
+		t.Fatal(err)
+	}
+	if gotCap := cap(txFull.bindings[0].rows.rows); gotCap != 32 {
+		_ = txFull.Close()
+		t.Fatalf("ample-headroom batch 2 cap=%d, want 32", gotCap)
+	}
+	fullStageDelta := txFull.bindings[0].stageCharge - fullStageBefore
+	fullTxDelta := txFull.charge - fullTxBefore
+	if err := txFull.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Independently derive the exact-row budget from fullStageDelta - doublingPenalty
+	//    so any regression that attempts doubled cap=32 under tight headroom MUST fail!
+	exactStageNeed := fullStageDelta - doublingPenalty
+	exactNeed := fullTxDelta + exactStageNeed
+	if doubledRowCharge >= exactNeed {
+		t.Fatalf("test setup invariant: doubledRowCharge(%d) must be < exactNeed(%d) so doubling alone would fit",
+			doubledRowCharge, exactNeed)
+	}
+	slack := doublingPenalty / 4
+	if slack > 256 {
+		slack = 256
+	}
+
+	txTight, err := mgr.nativeJSON.Begin("row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txTight.InsertBatchInto("row_tight", primeIDs, primeDocs); err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	if err := blocker.Resize(remainingHeadroom() - (exactNeed + slack)); err != nil {
+		blocker.Close()
+		_ = txTight.Close()
+		t.Fatal(err)
+	}
+	tightStageBefore := txTight.bindings[0].stageCharge
+	err = txTight.InsertBatchInto("row_tight", [][]byte{id17}, [][]byte{doc17})
+	blocker.Close()
+	if err != nil {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget exact row growth InsertBatchInto failed (exactNeed=%d slack=%d penalty=%d): %v",
+			exactNeed, slack, doublingPenalty, err)
+	}
+	if gotLen, gotCap := len(txTight.bindings[0].rows.rows), cap(txTight.bindings[0].rows.rows); gotLen != 17 || gotCap != 17 {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget row backing len=%d cap=%d, want 17/17", gotLen, gotCap)
+	}
+	if gotStageDelta := txTight.bindings[0].stageCharge - tightStageBefore; gotStageDelta != exactStageNeed {
+		_ = txTight.Close()
+		t.Fatalf("tight-budget stageDelta=%d, want exact %d (doubled=%d)", gotStageDelta, exactStageNeed, fullStageDelta)
+	}
+	if err := txTight.Commit(); err != nil {
+		t.Fatalf("tight-budget exact row growth Commit failed: %v", err)
+	}
+
+	verify, err := mgr.nativeJSON.Begin("row_tight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got17, err := verify.Get(id17)
+	if err != nil || !bytes.Equal(got17, doc17) {
+		_ = verify.Close()
+		t.Fatalf("Get(%q) = (%q, %v), want %q", id17, got17, err, doc17)
+	}
+	if err := verify.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if st := budget.Stats(); st.ExternalBytes != 0 || st.ExternalLeases != 0 {
+		t.Fatalf("leaked COW stats after close: %+v", st)
+	}
+}

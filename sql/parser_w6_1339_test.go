@@ -66,9 +66,9 @@ func TestW6C2_SmallIntLiteralInterningAndImmutability(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for iter := 0; iter < 50; iter++ {
-				stmt, err := ParseUncached(sqlStr)
+				stmt, err := parseSQL(sqlStr, true)
 				if err != nil {
-					t.Errorf("ParseUncached: %v", err)
+					t.Errorf("parseSQL(intern=true): %v", err)
 					return
 				}
 				sel := stmt.(*SelectStmt)
@@ -114,6 +114,190 @@ func TestW6C2_SmallIntLiteralInterningAndImmutability(t *testing.T) {
 		got := smallIntLiteral(n)
 		if got == nil || got.Val.Kind != query.KindInt64 || got.Val.I64 != n {
 			t.Fatalf("smallIntLiteral(%d) corrupted: %+v", n, got)
+		}
+	}
+}
+
+func TestW6C2_ParseUncachedMutableLiteralsIsolated(t *testing.T) {
+	const sqlStr = `SELECT 1, 1, -1, -1, -(-1), -42, -42, true, true, false, false, NULL, NULL`
+	cache := NewParseCache(8)
+
+	// Populate cached read-only AST first so we verify ParseUncached mutations
+	// cannot corrupt cached Parse ASTs or the static intern tables.
+	cachedBefore, err := cache.Parse(sqlStr)
+	if err != nil {
+		t.Fatalf("cache.Parse: %v", err)
+	}
+
+	mutStmt, err := ParseUncached(sqlStr)
+	if err != nil {
+		t.Fatalf("ParseUncached: %v", err)
+	}
+	mutSel := mutStmt.(*SelectStmt)
+	if len(mutSel.Select) != 13 {
+		t.Fatalf("select len = %d, want 13", len(mutSel.Select))
+	}
+
+	// Verify every literal occurrence in ParseUncached is a private, non-interned node.
+	seen := make(map[*LiteralExpr]int, len(mutSel.Select))
+	for i, item := range mutSel.Select {
+		lit := item.Expr.(*LiteralExpr)
+		if prev, dup := seen[lit]; dup {
+			t.Fatalf("ParseUncached col %d aliases col %d LiteralExpr pointer", i, prev)
+		}
+		seen[lit] = i
+		if lit == &nullLiteral || lit == &trueLiteral || lit == &falseLiteral {
+			t.Fatalf("ParseUncached col %d returned static null/bool literal", i)
+		}
+		if lit.Val.Kind == query.KindInt64 && lit == smallIntLiteral(lit.Val.I64) {
+			t.Fatalf("ParseUncached col %d (%d) returned static smallIntLiterals entry", i, lit.Val.I64)
+		}
+	}
+
+	// Mutate the first occurrence of every literal kind (including folded negatives).
+	mutSel.Select[0].Expr.(*LiteralExpr).Val = query.Int64Value(999001)  // 1
+	mutSel.Select[2].Expr.(*LiteralExpr).Val = query.Int64Value(-999002) // -1
+	mutSel.Select[4].Expr.(*LiteralExpr).Val = query.Int64Value(999003)  // -(-1)
+	mutSel.Select[5].Expr.(*LiteralExpr).Val = query.Int64Value(-999004) // -42
+	mutSel.Select[7].Expr.(*LiteralExpr).Val = query.BoolValue(false)    // true
+	mutSel.Select[9].Expr.(*LiteralExpr).Val = query.BoolValue(true)     // false
+	mutSel.Select[11].Expr.(*LiteralExpr).Val = query.Int64Value(999005) // NULL
+
+	// Verify sibling occurrences in the same AST are untouched.
+	if got := mutSel.Select[1].Expr.(*LiteralExpr).Val; got.Kind != query.KindInt64 || got.I64 != 1 {
+		t.Fatalf("sibling 1 corrupted: %+v", got)
+	}
+	if got := mutSel.Select[3].Expr.(*LiteralExpr).Val; got.Kind != query.KindInt64 || got.I64 != -1 {
+		t.Fatalf("sibling -1 corrupted: %+v", got)
+	}
+	if got := mutSel.Select[6].Expr.(*LiteralExpr).Val; got.Kind != query.KindInt64 || got.I64 != -42 {
+		t.Fatalf("sibling -42 corrupted: %+v", got)
+	}
+	if got := mutSel.Select[8].Expr.(*LiteralExpr).Val; got.Kind != query.KindBool || !got.Bool {
+		t.Fatalf("sibling true corrupted: %+v", got)
+	}
+	if got := mutSel.Select[10].Expr.(*LiteralExpr).Val; got.Kind != query.KindBool || got.Bool {
+		t.Fatalf("sibling false corrupted: %+v", got)
+	}
+	if got := mutSel.Select[12].Expr.(*LiteralExpr).Val; got.Kind != query.KindNull {
+		t.Fatalf("sibling NULL corrupted: %+v", got)
+	}
+
+	// Verify cached AST and fresh Parse/ParseUncached calls remain completely intact.
+	freshCached, err := cache.Parse(sqlStr)
+	if err != nil {
+		t.Fatalf("cache.Parse after mutation: %v", err)
+	}
+	freshUncached, err := ParseUncached(sqlStr)
+	if err != nil {
+		t.Fatalf("ParseUncached after mutation: %v", err)
+	}
+	wantVals := []query.Value{
+		query.Int64Value(1), query.Int64Value(1),
+		query.Int64Value(-1), query.Int64Value(-1),
+		query.Int64Value(1),
+		query.Int64Value(-42), query.Int64Value(-42),
+		query.BoolValue(true), query.BoolValue(true),
+		query.BoolValue(false), query.BoolValue(false),
+		query.NullValue(), query.NullValue(),
+	}
+	for label, st := range map[string]Stmt{
+		"cachedBefore":  cachedBefore,
+		"freshCached":   freshCached,
+		"freshUncached": freshUncached,
+	} {
+		sel := st.(*SelectStmt)
+		for i, want := range wantVals {
+			got := sel.Select[i].Expr.(*LiteralExpr).Val
+			if got.Kind != want.Kind || got.I64 != want.I64 || got.Bool != want.Bool {
+				t.Fatalf("%s col %d corrupted: got %+v, want %+v", label, i, got, want)
+			}
+		}
+	}
+}
+
+func TestW6C2_InsertNoColsWideThenNarrowLinearMemory(t *testing.T) {
+	// Wide first row (1,024 exprs) followed by 1,000 narrow 1-expr rows
+	// (total 2,024 exprs) must allocate O(total exprs), NOT O(1024 * 1000).
+	const (
+		wideWidth  = 1024
+		narrowRows = 1000
+	)
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO t VALUES (")
+	for c := 0; c < wideWidth; c++ {
+		if c > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "%d", c)
+	}
+	sb.WriteByte(')')
+	for r := 0; r < narrowRows; r++ {
+		fmt.Fprintf(&sb, ",(%d)", r%500)
+	}
+	wideThenNarrowSQL := sb.String()
+
+	stmt, err := parseSQL(wideThenNarrowSQL, true)
+	if err != nil {
+		t.Fatalf("parseSQL wide-then-narrow: %v", err)
+	}
+	ins := stmt.(*InsertStmt)
+	if len(ins.Rows) != 1+narrowRows {
+		t.Fatalf("rows = %d, want %d", len(ins.Rows), 1+narrowRows)
+	}
+	if len(ins.Rows[0]) != wideWidth || cap(ins.Rows[0]) != wideWidth {
+		t.Fatalf("row 0 len=%d cap=%d, want %d/%d", len(ins.Rows[0]), cap(ins.Rows[0]), wideWidth, wideWidth)
+	}
+	for r := 1; r <= narrowRows; r++ {
+		if len(ins.Rows[r]) != 1 || cap(ins.Rows[r]) != 1 {
+			t.Fatalf("row %d len=%d cap=%d, want 1/1", r, len(ins.Rows[r]), cap(ins.Rows[r]))
+		}
+		if got := ins.Rows[r][0].(*LiteralExpr).Val.I64; got != int64((r-1)%500) {
+			t.Fatalf("row %d val=%d, want %d", r, got, (r-1)%500)
+		}
+	}
+
+	// Verify allocated bytes per parse are strictly O(totalExprs) (well under 512 KiB;
+	// reserving firstRowWidth per narrow row would allocate >16 MiB).
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			s, err := parseSQL(wideThenNarrowSQL, true)
+			if err != nil {
+				b.Fatal(err)
+			}
+			w6c2BenchStmtSink = s
+		}
+	})
+	if bpo := res.AllocedBytesPerOp(); bpo > 512*1024 {
+		t.Fatalf("wide-then-narrow allocated %d B/op (> 512 KiB), indicates O(firstRowWidth * numRows) blowup", bpo)
+	}
+
+	// Also verify alternating narrow (1 expr) and wide (1,024 exprs) rows never
+	// abandon mostly-empty slab chunks.
+	var alt strings.Builder
+	alt.WriteString("INSERT INTO t VALUES (1)")
+	for pair := 0; pair < 20; pair++ {
+		alt.WriteString(",(")
+		for c := 0; c < wideWidth; c++ {
+			if c > 0 {
+				alt.WriteByte(',')
+			}
+			fmt.Fprintf(&alt, "%d", c%100)
+		}
+		alt.WriteString("),(1)")
+	}
+	altStmt, err := parseSQL(alt.String(), true)
+	if err != nil {
+		t.Fatalf("parseSQL alternating narrow/wide: %v", err)
+	}
+	altIns := altStmt.(*InsertStmt)
+	if len(altIns.Rows) != 1+40 {
+		t.Fatalf("alt rows = %d, want 41", len(altIns.Rows))
+	}
+	for i, row := range altIns.Rows {
+		if cap(row) != len(row) {
+			t.Fatalf("alt row %d len=%d cap=%d, want cap==len", i, len(row), cap(row))
 		}
 	}
 }
@@ -298,7 +482,7 @@ func BenchmarkParseInsertMultiRow_1024(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		stmt, err := ParseUncached(sqlStr)
+		stmt, err := parseSQL(sqlStr, true)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -311,7 +495,7 @@ func BenchmarkParseValuesMultiRow_1024(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		stmt, err := ParseUncached(sqlStr)
+		stmt, err := parseSQL(sqlStr, true)
 		if err != nil {
 			b.Fatal(err)
 		}

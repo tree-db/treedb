@@ -147,26 +147,14 @@ func TestW5SqlJoin_ParserChunkSlabs(t *testing.T) {
 			if deltaLit.Val.Kind != query.KindInt64 || deltaLit.Val.I64 != wantDelta {
 				t.Fatalf("row %d delta = %+v, want %d", i, deltaLit.Val, wantDelta)
 			}
-			if expected := smallIntLiteral(wantID); expected != nil {
-				if idLit != expected {
-					t.Fatalf("row %d id=%d did not use interned LiteralExpr", i, wantID)
-				}
-			} else {
-				if _, dup := seenPtrs[idLit]; dup {
-					t.Fatalf("row %d reused id LiteralExpr pointer", i)
-				}
-				seenPtrs[idLit] = struct{}{}
+			if _, dup := seenPtrs[idLit]; dup {
+				t.Fatalf("row %d reused id LiteralExpr pointer", i)
 			}
-			if expected := smallIntLiteral(wantDelta); expected != nil {
-				if deltaLit != expected {
-					t.Fatalf("row %d delta=%d did not use interned LiteralExpr", i, wantDelta)
-				}
-			} else {
-				if _, dup := seenPtrs[deltaLit]; dup {
-					t.Fatalf("row %d reused delta LiteralExpr pointer", i)
-				}
-				seenPtrs[deltaLit] = struct{}{}
+			seenPtrs[idLit] = struct{}{}
+			if _, dup := seenPtrs[deltaLit]; dup {
+				t.Fatalf("row %d reused delta LiteralExpr pointer", i)
 			}
+			seenPtrs[deltaLit] = struct{}{}
 		}
 	})
 

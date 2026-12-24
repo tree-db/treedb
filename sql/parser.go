@@ -104,7 +104,7 @@ func (c *ParseCache) Parse(sqlStr string) (Stmt, error) {
 	if stmt, ok := c.Get(sqlStr); ok {
 		return stmt, nil
 	}
-	stmt, err := ParseUncached(sqlStr)
+	stmt, err := parseSQL(sqlStr, true)
 	if err != nil {
 		return nil, err
 	}
@@ -167,9 +167,16 @@ func Parse(sqlStr string) (Stmt, error) {
 }
 
 // ParseUncached parses sqlStr without consulting or populating any cache.
+// Every literal node in the returned AST is privately allocated so callers may
+// safely mutate the returned AST without affecting cached or concurrent parses.
 func ParseUncached(sqlStr string) (Stmt, error) {
+	return parseSQL(sqlStr, false)
+}
+
+func parseSQL(sqlStr string, internLiterals bool) (Stmt, error) {
 	p := parser{
-		lex: NewLexer(sqlStr),
+		lex:            NewLexer(sqlStr),
+		internLiterals: internLiterals,
 	}
 	p.advance()
 	stmt, err := p.parseStatement()
@@ -183,15 +190,16 @@ func ParseUncached(sqlStr string) (Stmt, error) {
 }
 
 type parser struct {
-	lex          Lexer
-	cur          Token
-	peek         Token
-	hasPeek      bool
-	nextParamIdx int
-	maxParamIdx  int
-	usedParamQ   bool
-	usedParamN   bool
-	populateBase *populateCastCapture
+	lex            Lexer
+	cur            Token
+	peek           Token
+	hasPeek        bool
+	internLiterals bool
+	nextParamIdx   int
+	maxParamIdx    int
+	usedParamQ     bool
+	usedParamN     bool
+	populateBase   *populateCastCapture
 	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
@@ -213,6 +221,7 @@ const (
 	parserStandaloneNodeLimit = 4
 	minSmallIntLiteral        = -1024
 	maxSmallIntLiteral        = 16383
+	maxExprRowSlabChunkSize   = 1024
 )
 
 var (
@@ -252,7 +261,7 @@ func nextParserSlabChunkSize(curCap int) int {
 }
 
 func nextExprRowSlabChunkSize(curCap, minNeed int) int {
-	next := 1024
+	next := maxExprRowSlabChunkSize
 	switch {
 	case curCap < 64:
 		next = 64
@@ -266,8 +275,9 @@ func nextExprRowSlabChunkSize(curCap, minNeed int) int {
 }
 
 type exprRowSlab struct {
-	chunk []Expr
-	used  int
+	chunk   []Expr
+	used    int
+	scratch []Expr
 }
 
 func (p *parser) parseExprRowExact(colHint int, checkCurrentTS *bool) ([]Expr, error) {
@@ -374,19 +384,73 @@ func (p *parser) parseExprRowSlab(slab *exprRowSlab, expectedWidth int, checkCur
 	return slab.chunk[start:end:end], nil
 }
 
+// parseExprRowRagged parses a parenthesized row whose width is not fixed ahead
+// of time (INSERT without an explicit column list). It parses into a reusable
+// scratch slice first, then carves the exact len(row) elements from slab.chunk
+// (or allocates an exact standalone slice if a wide row would abandon a
+// less-than-half-full chunk), keeping retained storage strictly O(total exprs).
+func (p *parser) parseExprRowRagged(slab *exprRowSlab, checkCurrentTS *bool) ([]Expr, error) {
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	scratch := slab.scratch[:0]
+	for {
+		e, err := p.parseExpr()
+		if err != nil {
+			clear(scratch)
+			slab.scratch = scratch[:0]
+			return nil, err
+		}
+		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+			*checkCurrentTS = true
+		}
+		scratch = append(scratch, e)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		clear(scratch)
+		slab.scratch = scratch[:0]
+		return nil, err
+	}
+	n := len(scratch)
+	if n > len(slab.chunk)-slab.used {
+		if (len(slab.chunk) > 0 && slab.used < len(slab.chunk)/2) || n > maxExprRowSlabChunkSize/2 {
+			row := make([]Expr, n)
+			copy(row, scratch)
+			clear(scratch)
+			slab.scratch = scratch[:0]
+			return row, nil
+		}
+		slab.chunk = make([]Expr, nextExprRowSlabChunkSize(len(slab.chunk), n))
+		slab.used = 0
+	}
+	start := slab.used
+	end := start + n
+	copy(slab.chunk[start:end], scratch)
+	clear(scratch)
+	slab.scratch = scratch[:0]
+	slab.used = end
+	return slab.chunk[start:end:end], nil
+}
+
 func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
-	switch v.Kind {
-	case query.KindInt64:
-		if lit := smallIntLiteral(v.I64); lit != nil {
-			return lit
+	if p.internLiterals {
+		switch v.Kind {
+		case query.KindInt64:
+			if lit := smallIntLiteral(v.I64); lit != nil {
+				return lit
+			}
+		case query.KindNull:
+			return &nullLiteral
+		case query.KindBool:
+			if v.Bool {
+				return &trueLiteral
+			}
+			return &falseLiteral
 		}
-	case query.KindNull:
-		return &nullLiteral
-	case query.KindBool:
-		if v.Bool {
-			return &trueLiteral
-		}
-		return &falseLiteral
 	}
 	if p.litCount < parserStandaloneNodeLimit {
 		p.litCount++
@@ -2140,12 +2204,10 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		)
 		if len(stmt.Rows) == 0 {
 			row, err = p.parseExprRowExact(len(stmt.Columns), &stmt.hasCurrentTimestamp)
+		} else if len(stmt.Columns) > 0 {
+			row, err = p.parseExprRowSlab(&rowSlab, len(stmt.Columns), &stmt.hasCurrentTimestamp)
 		} else {
-			expectedWidth := len(stmt.Columns)
-			if expectedWidth == 0 {
-				expectedWidth = len(stmt.Rows[0])
-			}
-			row, err = p.parseExprRowSlab(&rowSlab, expectedWidth, &stmt.hasCurrentTimestamp)
+			row, err = p.parseExprRowRagged(&rowSlab, &stmt.hasCurrentTimestamp)
 		}
 		if err != nil {
 			return nil, err
@@ -2975,11 +3037,13 @@ func (p *parser) parseUnary() (Expr, error) {
 			case query.KindInt64:
 				if lit.Val.I64 != math.MinInt64 {
 					neg := -lit.Val.I64
-					if interned := smallIntLiteral(neg); interned != nil {
-						return interned, nil
-					}
-					if lit == smallIntLiteral(lit.Val.I64) {
-						return p.allocLiteral(query.Int64Value(neg)), nil
+					if p.internLiterals {
+						if interned := smallIntLiteral(neg); interned != nil {
+							return interned, nil
+						}
+						if lit == smallIntLiteral(lit.Val.I64) {
+							return p.allocLiteral(query.Int64Value(neg)), nil
+						}
 					}
 					lit.Val = query.Int64Value(neg)
 					return lit, nil
@@ -2991,8 +3055,10 @@ func (p *parser) parseUnary() (Expr, error) {
 				}
 				if lit.Val.U64 <= math.MaxInt64 {
 					neg := -int64(lit.Val.U64)
-					if interned := smallIntLiteral(neg); interned != nil {
-						return interned, nil
+					if p.internLiterals {
+						if interned := smallIntLiteral(neg); interned != nil {
+							return interned, nil
+						}
 					}
 					lit.Val = query.Int64Value(neg)
 					return lit, nil

@@ -1221,3 +1221,81 @@ func TestLeafGenerationLedger_EnsureLoadedRestoresIndexIDForPostReopenVacuum(t *
 		t.Fatal("expected persisted leafGenerationLedger to survive post-reopen vacuum without invalidation")
 	}
 }
+
+func TestCaptureRebuiltIndexOuterLeafFastPath_CounterParityWithOverlappingSharedLaneSegment(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.Durability = DurabilityDurable
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	// Attach a shared-lane (lane 0) leaf page log so the rebuilt outer-leaf
+	// file ID appears both in inherited ResourceValueLog descriptors and in
+	// rebuilt outerRefs, plus add an ordinary value_vlog pointer on a separate
+	// file ID so both overlapping and non-overlapping ResourceValueLog cases
+	// are exercised.
+	sharedLeafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 10, 64<<20)
+	defer func() { _ = sharedLeafLog.Close() }()
+	d.SetLeafPageLog(sharedLeafLog)
+
+	valPtr := appendPointersInNewSegment(t, dir, 0, 1, 10_000, 1, func(int) []byte {
+		return []byte("counter-parity-value")
+	})[0]
+	appendPointersInNewSegment(t, dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("counter-parity-active")
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k-val"), valPtr); err != nil {
+		_ = b.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Set([]byte("k-inline"), bytes.Repeat([]byte("z"), 64)); err != nil {
+		_ = b.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("referencedValueLogSegments: %v", err)
+	}
+
+	idx := d.idx.Load()
+	d.durablePublishMu.Lock()
+	source := d.durableRoot.slotResources[d.durableRoot.slot]
+	d.durablePublishMu.Unlock()
+	d.mu.RLock()
+	meta := d.meta
+	d.mu.RUnlock()
+
+	fastRes, _, fastWork, err := d.captureRebuiltIndexOuterLeafResourcesOnlyV1(context.Background(), idx.pager, meta, source, idx, true)
+	if err != nil {
+		t.Fatalf("captureRebuiltIndexOuterLeafResourcesOnlyV1: %v", err)
+	}
+	defer func() { _ = d.releaseCapturedRootResources(fastRes) }()
+
+	fullRes, fullWork, err := d.captureRebuiltIndexDurableResourcesWithWorkV1(idx.pager, meta, source)
+	if err != nil {
+		t.Fatalf("captureRebuiltIndexDurableResourcesWithWorkV1: %v", err)
+	}
+	defer func() { _ = d.releaseCapturedRootResources(fullRes) }()
+
+	if fastWork.UniqueScannedExternalSegments != fullWork.UniqueScannedExternalSegments {
+		t.Fatalf("UniqueScannedExternalSegments mismatch: fast=%d full=%d", fastWork.UniqueScannedExternalSegments, fullWork.UniqueScannedExternalSegments)
+	}
+	if fastWork.ReusedNonValueLogDescriptors != fullWork.ReusedNonValueLogDescriptors {
+		t.Fatalf("ReusedNonValueLogDescriptors mismatch: fast=%d full=%d", fastWork.ReusedNonValueLogDescriptors, fullWork.ReusedNonValueLogDescriptors)
+	}
+}

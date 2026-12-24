@@ -2374,6 +2374,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 	exactPackedIdentities := make(map[rootpublication.StableIdentity]struct{})
 	var reachablePacks []rootpublication.StableIdentity
 	var inheritedValueLogCount uint64
+	var inheritedOnlyValueLogIDs map[uint32]struct{}
 	for _, descriptor := range diagnostics.Physical() {
 		if descriptor.Kind == rootpublication.ResourceValueLog {
 			generation := descriptor.Generation
@@ -2391,6 +2392,12 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 				return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 			}
 			inheritedValueLogCount++
+			if !inOuter {
+				if inheritedOnlyValueLogIDs == nil {
+					inheritedOnlyValueLogIDs = make(map[uint32]struct{})
+				}
+				inheritedOnlyValueLogIDs[fileID] = struct{}{}
+			}
 			continue
 		}
 		if descriptor.Kind == rootpublication.ResourceOuterLeafLog {
@@ -2439,7 +2446,7 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 			return nil, scannedPreflight, work, errOuterLeafFastCaptureFallbackNeeded
 		}
 	}
-	work.UniqueScannedExternalSegments = inheritedValueLogCount + uint64(len(outerRefs))
+	work.UniqueScannedExternalSegments = uint64(len(outerRefs)) + uint64(len(inheritedOnlyValueLogIDs))
 	for fileID := range exactPackedFileIDs {
 		delete(outerRefs, fileID)
 	}
@@ -2455,7 +2462,9 @@ func (db *DB) captureRebuiltIndexOuterLeafResourcesOnlyV1(ctx context.Context, p
 	if err != nil {
 		return nil, nil, work, fmt.Errorf("clone rebuilt-index durable resources: %w", err)
 	}
-	work.ReusedNonValueLogDescriptors = uint64(inherited.Len())
+	if uint64(inherited.Len()) >= inheritedValueLogCount {
+		work.ReusedNonValueLogDescriptors = uint64(inherited.Len()) - inheritedValueLogCount
+	}
 	metadata := source.MetadataOwner()
 	fresh, err := db.captureRegisteredDurableValueLogResourcesWithMetadataV1(outerRefs, nil, metadata, source)
 	if err != nil {

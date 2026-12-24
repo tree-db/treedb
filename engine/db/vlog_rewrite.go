@@ -693,10 +693,14 @@ func (db *DB) recordSizeRotatedCoalescePairs(opts ValueLogRewriteOnlineOptions, 
 	type smallCreatedSeg struct {
 		fileID            uint32
 		size              int64
+		minRecordEstimate int64
 		rotatedForMaxSize bool
+		ok                bool
 	}
-	eligible := make([]smallCreatedSeg, 0, len(created))
-	for _, seg := range created {
+	// Preserve original created-slice indices so an ineligible middle segment
+	// never makes two non-adjacent segments look adjacent.
+	slots := make([]smallCreatedSeg, len(created))
+	for i, seg := range created {
 		if seg.fileID == 0 || seg.path == "" {
 			continue
 		}
@@ -712,14 +716,13 @@ func (db *DB) recordSizeRotatedCoalescePairs(opts ValueLogRewriteOnlineOptions, 
 		if size <= 0 || size > smallMax {
 			continue
 		}
-		eligible = append(eligible, smallCreatedSeg{
+		slots[i] = smallCreatedSeg{
 			fileID:            seg.fileID,
 			size:              size,
+			minRecordEstimate: seg.minRecordEstimate,
 			rotatedForMaxSize: seg.rotatedForMaxSize,
-		})
-	}
-	if len(eligible) < 2 {
-		return
+			ok:                true,
+		}
 	}
 	recordPair := func(a, b smallCreatedSeg) {
 		ids := map[uint32]struct{}{a.fileID: {}, b.fileID: {}}
@@ -728,23 +731,31 @@ func (db *DB) recordSizeRotatedCoalescePairs(opts ValueLogRewriteOnlineOptions, 
 		db.recordCoalesceSkipKey(rewriteCoalesceSwapCapGroupKey(maxBytes, batchSize, ids, sizes, live))
 	}
 	recorded := 0
-	for i := 0; i < len(eligible)-1 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
-		if !eligible[i].rotatedForMaxSize {
+	for i := 0; i < len(slots)-1 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
+		if !slots[i].rotatedForMaxSize || !slots[i].ok || !slots[i+1].ok {
 			continue
 		}
-		recordPair(eligible[i], eligible[i+1])
+		recordPair(slots[i], slots[i+1])
 		recorded++
 	}
 	// Phase 2 of selectRewriteSourceSegments can drop a middle segment and
-	// propose a non-adjacent pair from the same size-rotated run. Record
-	// bounded non-adjacent pairs too so sealed all-live outputs do not retain
-	// false coalesce debt (e.g. macOS arm64 producing 4x<=504B instead of 3).
-	for i := 0; i < len(eligible)-2 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
-		if !eligible[i].rotatedForMaxSize {
+	// propose a non-adjacent pair from the same size-rotated run. Only record
+	// non-adjacent pairs that are strictly proven unable to accept even one
+	// record from the other segment in either order under maxBytes.
+	for i := 0; i < len(slots)-2 && recorded < maxSizeRotatedCoalescePairsPerCall; i++ {
+		a := slots[i]
+		if !a.rotatedForMaxSize || !a.ok || a.minRecordEstimate <= 0 {
 			continue
 		}
-		for j := i + 2; j < len(eligible) && recorded < maxSizeRotatedCoalescePairsPerCall; j++ {
-			recordPair(eligible[i], eligible[j])
+		for j := i + 2; j < len(slots) && recorded < maxSizeRotatedCoalescePairsPerCall; j++ {
+			b := slots[j]
+			if !b.ok || b.minRecordEstimate <= 0 {
+				continue
+			}
+			if a.size+b.minRecordEstimate <= maxBytes || b.size+a.minRecordEstimate <= maxBytes {
+				continue
+			}
+			recordPair(a, b)
 			recorded++
 		}
 	}
@@ -9723,6 +9734,7 @@ type rewriteCreatedSegment struct {
 	identity           rootpublication.StableIdentity
 	exclusivelyCreated bool
 	rotatedForMaxSize  bool
+	minRecordEstimate  int64
 }
 
 type rewriteWriter struct {
@@ -10126,6 +10138,16 @@ func (w *rewriteWriter) flushPendingBlockBatch() error {
 	return nil
 }
 
+func (w *rewriteWriter) noteCurrentSegmentRecordEstimate(estimate int64) {
+	if w == nil || estimate <= 0 || len(w.createdSegments) == 0 {
+		return
+	}
+	seg := &w.createdSegments[len(w.createdSegments)-1]
+	if seg.minRecordEstimate == 0 || estimate < seg.minRecordEstimate {
+		seg.minRecordEstimate = estimate
+	}
+}
+
 func (w *rewriteWriter) maybeRotateForEstimate(estimate int64) error {
 	if w == nil || w.w == nil {
 		return nil
@@ -10137,9 +10159,11 @@ func (w *rewriteWriter) maybeRotateForEstimate(estimate int64) error {
 		estimate = 0
 	}
 	if w.w.Size() == 0 {
+		w.noteCurrentSegmentRecordEstimate(estimate)
 		return nil
 	}
 	if w.w.Size()+estimate <= w.maxSize {
+		w.noteCurrentSegmentRecordEstimate(estimate)
 		return nil
 	}
 	prevIdx := len(w.createdSegments) - 1
@@ -10149,6 +10173,7 @@ func (w *rewriteWriter) maybeRotateForEstimate(estimate int64) error {
 	if prevIdx >= 0 && prevIdx < len(w.createdSegments) {
 		w.createdSegments[prevIdx].rotatedForMaxSize = true
 	}
+	w.noteCurrentSegmentRecordEstimate(estimate)
 	return nil
 }
 
@@ -11739,6 +11764,7 @@ func (w *rewriteWriter) appendRaw(raw []byte, length uint32) (page.ValuePtr, err
 			w.createdSegments[prevIdx].rotatedForMaxSize = true
 		}
 	}
+	w.noteCurrentSegmentRecordEstimate(int64(len(raw)))
 	ptr, err := w.w.AppendRawRecord(raw, length)
 	if err != nil {
 		return page.ValuePtr{}, err
@@ -11878,6 +11904,7 @@ func (w *rewriteWriter) appendBlockValue(class rewriteTemplateClass, rid uint64,
 		Value: ownedValue,
 	})
 	w.pendingBlockRaw += len(ownedValue)
+	w.noteCurrentSegmentRecordEstimate(rewriteDictFrameRecordLen(len(ownedValue), 1))
 	subIndex := len(w.pendingBlockRecords) - 1
 	ptr := page.ValuePtr{
 		Offset: uint64(w.pendingBlockStart + 4),
@@ -11980,6 +12007,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 		Value: ownedValue,
 	})
 	w.pendingDictRaw += len(ownedValue)
+	w.noteCurrentSegmentRecordEstimate(rewriteDictFrameRecordLen(len(ownedValue), 1))
 	subIndex := len(w.pendingDictRecords) - 1
 	ptr := page.ValuePtr{
 		Offset: uint64(w.pendingDictStart + 4),

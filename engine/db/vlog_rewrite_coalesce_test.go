@@ -5988,41 +5988,80 @@ func TestCleanupUnpublishedRewriteWriterWithRegistered_RemovesBeforeUnlink(t *te
 }
 
 func TestRecordSizeRotatedCoalescePairs_IncludesNonAdjacentPairs(t *testing.T) {
-	dir := t.TempDir()
-	d, err := Open(Options{Dir: dir})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer closeNoErr(t, d)
-
-	sizes := []int64{504, 504, 504, 216}
-	created := make([]rewriteCreatedSegment, len(sizes))
-	for i, sz := range sizes {
-		id := mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+1))
-		p := filepath.Join(dir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, i+1))
-		if err := os.WriteFile(p, make([]byte, sz), 0o600); err != nil {
-			t.Fatalf("WriteFile(%s): %v", p, err)
+	mkCreated := func(dir string, sizes []int64, minEst []int64, rotated []bool) []rewriteCreatedSegment {
+		created := make([]rewriteCreatedSegment, len(sizes))
+		for i, sz := range sizes {
+			id := mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+1))
+			p := filepath.Join(dir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, i+1))
+			if err := os.WriteFile(p, make([]byte, sz), 0o600); err != nil {
+				t.Fatalf("WriteFile(%s): %v", p, err)
+			}
+			created[i] = rewriteCreatedSegment{
+				path:              p,
+				fileID:            id,
+				rotatedForMaxSize: rotated[i],
+				minRecordEstimate: minEst[i],
+			}
 		}
-		created[i] = rewriteCreatedSegment{
-			path:              p,
-			fileID:            id,
-			rotatedForMaxSize: i < len(sizes)-1,
-		}
+		return created
 	}
-
 	opts := ValueLogRewriteOnlineOptions{BatchSize: 1, MaxSegmentBytes: 1024}
-	d.recordSizeRotatedCoalescePairs(opts, created)
-	skipGroups, saturated := d.snapshotRewriteCoalesceSkipState()
-	if saturated {
-		t.Fatalf("did not expect saturation for 4 created segments")
-	}
-	id0, id2 := created[0].fileID, created[2].fileID
-	nonAdj := map[uint32]struct{}{id0: {}, id2: {}}
-	sizeMap := map[uint32]int64{id0: 504, id2: 504}
-	if !rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, nonAdj, sizeMap, sizeMap) {
-		t.Fatalf("expected non-adjacent pair (%d, %d) to be skipped, got skipGroups=%v", id0, id2, skipGroups)
-	}
-	if got := len(skipGroups); got != 6 {
-		t.Fatalf("len(skipGroups)=%d want 6 (3 adjacent + 3 non-adjacent)", got)
-	}
+
+	t.Run("ProvenIrreducibleOnlyAndFittingPairSelectable", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer closeNoErr(t, d)
+
+		created := mkCreated(
+			dir,
+			[]int64{504, 504, 504, 216},
+			[]int64{560, 560, 560, 560},
+			[]bool{true, true, true, false},
+		)
+		d.recordSizeRotatedCoalescePairs(opts, created)
+		skipGroups, saturated := d.snapshotRewriteCoalesceSkipState()
+		if saturated {
+			t.Fatalf("did not expect saturation for 4 created segments")
+		}
+		// Non-adjacent (0, 2) has 504+560=1064 > 1024 in both directions -> skipped.
+		id0, id2, id3 := created[0].fileID, created[2].fileID, created[3].fileID
+		if !rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, map[uint32]struct{}{id0: {}, id2: {}}, map[uint32]int64{id0: 504, id2: 504}, map[uint32]int64{id0: 504, id2: 504}) {
+			t.Fatalf("expected proven-irreducible non-adjacent pair (%d, %d) skipped, got=%v", id0, id2, skipGroups)
+		}
+		// Fitting non-adjacent (0, 3) has 216+560=776 <= 1024 -> must stay selectable.
+		if rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, map[uint32]struct{}{id0: {}, id3: {}}, map[uint32]int64{id0: 504, id3: 216}, map[uint32]int64{id0: 504, id3: 216}) {
+			t.Fatalf("expected fitting non-adjacent pair (%d, %d) to stay selectable, got=%v", id0, id3, skipGroups)
+		}
+		// 3 adjacent pairs + 1 proven-irreducible non-adjacent pair (0, 2).
+		if got := len(skipGroups); got != 4 {
+			t.Fatalf("len(skipGroups)=%d want 4 (skipGroups=%v)", got, skipGroups)
+		}
+	})
+
+	t.Run("IneligibleMiddleSegmentPreservesOriginalAdjacency", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer closeNoErr(t, d)
+
+		// Segment 1 (900B > smallMax=512B) is ineligible; segments 0 and 2 must
+		// NOT be treated as adjacent, and unknown minRecordEstimate (0) must
+		// prevent speculative non-adjacent recording.
+		created := mkCreated(
+			dir,
+			[]int64{504, 900, 504},
+			[]int64{0, 0, 0},
+			[]bool{true, false, false},
+		)
+		d.recordSizeRotatedCoalescePairs(opts, created)
+		skipGroups, _ := d.snapshotRewriteCoalesceSkipState()
+		if len(skipGroups) != 0 {
+			t.Fatalf("expected 0 skip groups with ineligible middle segment and unknown estimates, got=%v", skipGroups)
+		}
+	})
 }

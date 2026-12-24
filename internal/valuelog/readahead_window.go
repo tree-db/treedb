@@ -9,7 +9,7 @@ const (
 	readAheadWindowSlotBytes        = 128 << 10                                       // 128 KiB per slot
 	ReadAheadWindowSlotBytes        = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)
 	defaultReadAheadWindowBytes     = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max baseline (grown lazily per used slot)
-	maxReadAheadWindowBytes         = readAheadWindowTotalSlots * readAheadWindowSlotBytes
+	maxSpeculativeWindowBytes       = readAheadWindowSpeculativeSlots * readAheadWindowSlotBytes
 )
 
 type readAheadWindowSlot struct {
@@ -34,6 +34,7 @@ type ReadAheadWindow struct {
 	active        int
 	clock         uint64
 	buf           []byte
+	txBuf         []byte
 	reads         uint64
 	hits          uint64
 	txActive      bool
@@ -60,6 +61,7 @@ func (w *ReadAheadWindow) Reset() {
 	clear(w.txSavedTicks[:])
 	w.active = 0
 	w.clock = 0
+	w.txBuf = nil
 	w.txActive = false
 	w.txSavedActive = 0
 	w.txSavedClock = 0
@@ -136,15 +138,14 @@ func (w *ReadAheadWindow) commitSpeculative() {
 			dst = lru
 		}
 		w.ensureSlotBufLocked(dst)
-		dstOff := dst * readAheadWindowSlotBytes
-		srcOff := o * readAheadWindowSlotBytes
-		copy(w.buf[dstOff:dstOff+readAheadWindowSlotBytes], w.buf[srcOff:srcOff+readAheadWindowSlotBytes])
+		copy(w.slotBufLocked(dst), w.slotBufLocked(o))
 		w.slots[dst] = oslot
 		w.slots[o] = readAheadWindowSlot{}
 		if w.active == o {
 			w.active = dst
 		}
 	}
+	w.txBuf = nil
 	w.txActive = false
 	clear(w.txPinned[:])
 }
@@ -168,6 +169,7 @@ func (w *ReadAheadWindow) rollbackSpeculative() {
 	if w.frame != nil {
 		w.frame.encoded = w.frame.encoded[:0]
 	}
+	w.txBuf = nil
 	w.active = w.txSavedActive
 	w.clock = w.txSavedClock
 	w.txActive = false
@@ -179,7 +181,37 @@ func (w *ReadAheadWindow) isSlotPinnedLocked(i int) bool {
 	return w.txActive && i < readAheadWindowSlots && w.txPinned[i]
 }
 
+func (w *ReadAheadWindow) slotBufLocked(slotIdx int) []byte {
+	if slotIdx >= readAheadWindowSlots {
+		off := (slotIdx - readAheadWindowSlots) * readAheadWindowSlotBytes
+		return w.txBuf[off : off+readAheadWindowSlotBytes]
+	}
+	off := slotIdx * readAheadWindowSlotBytes
+	return w.buf[off : off+readAheadWindowSlotBytes]
+}
+
 func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
+	if slotIdx >= readAheadWindowSlots {
+		needCap := (slotIdx - readAheadWindowSlots + 1) * readAheadWindowSlotBytes
+		if len(w.txBuf) >= needCap {
+			return
+		}
+		if cap(w.txBuf) >= needCap {
+			w.txBuf = w.txBuf[:needCap]
+			return
+		}
+		nextCap := max(needCap, len(w.txBuf)*2)
+		if nextCap > maxSpeculativeWindowBytes {
+			nextCap = maxSpeculativeWindowBytes
+		}
+		if nextCap < needCap {
+			nextCap = needCap
+		}
+		nextBuf := make([]byte, nextCap)
+		copy(nextBuf, w.txBuf)
+		w.txBuf = nextBuf
+		return
+	}
 	needCap := (slotIdx + 1) * readAheadWindowSlotBytes
 	if len(w.buf) >= needCap {
 		return
@@ -188,13 +220,9 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 		w.buf = w.buf[:needCap]
 		return
 	}
-	limit := defaultReadAheadWindowBytes
-	if slotIdx >= readAheadWindowSlots {
-		limit = maxReadAheadWindowBytes
-	}
 	nextCap := max(needCap, len(w.buf)*2)
-	if nextCap > limit {
-		nextCap = limit
+	if nextCap > defaultReadAheadWindowBytes {
+		nextCap = defaultReadAheadWindowBytes
 	}
 	if nextCap < needCap {
 		nextCap = needCap
@@ -377,8 +405,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	}
 	needEnd := off + int64(len(p))
 	if off >= slot.start && needEnd <= slot.end {
-		slotOff := w.active * readAheadWindowSlotBytes
-		slotBuf := w.buf[slotOff : slotOff+readAheadWindowSlotBytes]
+		slotBuf := w.slotBufLocked(w.active)
 		w.hits++
 		return copy(p, slotBuf[off-slot.start:]), nil
 	}
@@ -391,8 +418,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 			}
 			s := &w.slots[i]
 			if s.base == slot.base && s.fileID == slot.fileID && off >= s.start && needEnd <= s.end {
-				sOff := i * readAheadWindowSlotBytes
-				sBuf := w.buf[sOff : sOff+readAheadWindowSlotBytes]
+				sBuf := w.slotBufLocked(i)
 				w.hits++
 				return copy(p, sBuf[off-s.start:]), nil
 			}
@@ -420,8 +446,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 		}
 	}
 	w.ensureSlotBufLocked(w.active)
-	slotOff := w.active * readAheadWindowSlotBytes
-	slotBuf := w.buf[slotOff : slotOff+readAheadWindowSlotBytes]
+	slotBuf := w.slotBufLocked(w.active)
 
 	fillStart := off
 	// If the caller stepped backwards into the region immediately preceding the

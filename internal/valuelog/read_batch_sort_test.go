@@ -562,7 +562,11 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 	}
 
 	// Subsequent reads on all 5 refreshed segments must hit promoted baseline
-	// slots with 0 extra ReadAt calls.
+	// slots with 0 extra ReadAt calls, and overflow backing must be released.
+	if cap(win.buf) > defaultReadAheadWindowBytes || win.txBuf != nil {
+		t.Fatalf("expected baseline buf <= %d and txBuf == nil after commit, got cap(buf)=%d txBuf=%d",
+			defaultReadAheadWindowBytes, cap(win.buf), len(win.txBuf))
+	}
 	for sIdx := 0; sIdx < refreshedSegs; sIdx++ {
 		if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{segFar2[sIdx][1]}, nil, &win); err != nil {
 			t.Fatalf("follow-up read seg %d after commit: %v", sIdx, err)
@@ -956,6 +960,73 @@ func TestReadUnsafeAppendBatchWithWindow_UncheckedSparsePlainFrameSelectiveReads
 		// ReadAt (total 2), instead of separate 140 KiB reads for each sub-value (3+).
 		if calls := dcra.calls.Load(); calls != 2 {
 			t.Fatalf("expected 2 ReadAt calls (window header/prefix + 1 full-payload read), got %d", calls)
+		}
+	})
+
+	// Verify scattered small values (>128 KiB apart, <50% byte coverage) fall
+	// back to 1 full-payload ReadAt instead of issuing multiple backing refills.
+	t.Run("scattered_small_values_use_full_payload_read", func(t *testing.T) {
+		scatPath := filepath.Join(dir, "value-l255-000005.log")
+		scatFileID, err := EncodeFileID(255, 5)
+		if err != nil {
+			t.Fatalf("EncodeFileID scattered: %v", err)
+		}
+		sw, err := NewWriter(scatPath, scatFileID)
+		if err != nil {
+			t.Fatalf("NewWriter scattered: %v", err)
+		}
+		sw.SetBlockCompression(BlockCodecNone, false)
+		// Sub 0 (1 KiB) + sub 1 (140 KiB) + sub 2 (1 KiB) + sub 3 (140 KiB) + sub 4 (1 KiB):
+		// requesting sub 0, sub 2, sub 4 is <2% byte coverage but >128 KiB apart.
+		sRecs := []Record{
+			{RID: 1, Value: bytes.Repeat([]byte("a"), 1024)},
+			{RID: 2, Value: bytes.Repeat([]byte("P"), 140<<10)},
+			{RID: 3, Value: bytes.Repeat([]byte("b"), 1024)},
+			{RID: 4, Value: bytes.Repeat([]byte("Q"), 140<<10)},
+			{RID: 5, Value: bytes.Repeat([]byte("c"), 1024)},
+		}
+		sPtrs, err := sw.AppendFrame(0, nil, sRecs)
+		if err != nil {
+			t.Fatalf("AppendFrame scattered: %v", err)
+		}
+		if err := sw.Close(); err != nil {
+			t.Fatalf("Close scattered: %v", err)
+		}
+		sf, err := os.Open(scatPath)
+		if err != nil {
+			t.Fatalf("Open scattered: %v", err)
+		}
+		defer func() { _ = sf.Close() }()
+		sInfo, err := sf.Stat()
+		if err != nil {
+			t.Fatalf("Stat scattered: %v", err)
+		}
+		scra := &countingReaderAt{r: sf}
+		ff := &File{
+			ID:   scatFileID,
+			Path: scatPath,
+			remote: &remoteSegmentSource{
+				reader: scra,
+				size:   sInfo.Size(),
+				path:   scatPath,
+			},
+		}
+		ff.fileSize.Store(sInfo.Size())
+		scatSet := &Set{
+			Files:               map[uint32]*File{scatFileID: ff},
+			disableReadChecksum: true,
+		}
+		var sWin ReadAheadWindow
+		gotScat, err := scatSet.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{sPtrs[0], sPtrs[2], sPtrs[4]}, nil, &sWin)
+		if err != nil {
+			t.Fatalf("scattered unchecked batch: %v", err)
+		}
+		if !bytes.Equal(gotScat[0], sRecs[0].Value) || !bytes.Equal(gotScat[1], sRecs[2].Value) || !bytes.Equal(gotScat[2], sRecs[4].Value) {
+			t.Fatalf("scattered payload mismatch")
+		}
+		// 1 window fill (header+prefix) + 1 full-payload ReadAt = 2 calls (vs 3+ refills).
+		if calls := scra.calls.Load(); calls != 2 {
+			t.Fatalf("expected 2 ReadAt calls (header/prefix + 1 full-payload read), got %d", calls)
 		}
 	})
 }

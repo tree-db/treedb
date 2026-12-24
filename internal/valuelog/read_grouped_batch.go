@@ -152,8 +152,8 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 			return ErrCorrupt
 		}
 	}
-	if !verifyCRC && int(valueLen) > readAheadWindowSlotBytes {
-		if done, err := f.tryReadAtSparsePlainGroupedBatch(ra, start, valueLen, ptrs, dst); done {
+	if !verifyCRC && win != nil && int(valueLen) > readAheadWindowSlotBytes {
+		if done, err := f.tryReadAtSparsePlainGroupedBatch(ra, win, start, valueLen, ptrs, dst); done {
 			return err
 		}
 	}
@@ -174,7 +174,7 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 // reads only the compact frame prefix and the requested sub-value slices
 // (reusing already-read slices for duplicate sub-indices), preserving
 // ReadAheadWindow hits for buffered sub-values.
-func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, valueLen uint32, ptrs []page.ValuePtr, dst [][]byte) (bool, error) {
+func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, win *ReadAheadWindow, start int64, valueLen uint32, ptrs []page.ValuePtr, dst [][]byte) (bool, error) {
 	if int(valueLen) < FrameHeaderSize {
 		return true, ErrCorrupt
 	}
@@ -236,13 +236,18 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 			return true, ErrCorrupt
 		}
 	}
-	// Estimate coverage across distinct requested sub-indices: for dense
-	// multi-sub reads covering >=50% of the raw payload, a single full-payload
-	// ReadAt is cheaper than issuing multiple selective ReadAt calls.
+	// Estimate both byte coverage and additional backing ReadAt calls across
+	// distinct requested sub-indices. Fall back to the single-ReadAt full-payload
+	// path when coverage is dense (>=50%) OR when scattered unbuffered sub-values
+	// would trigger more than one extra backing ReadAt refill.
+	rawBase := start + HeaderSize + int64(prefixLen)
+	fileID := ptrs[0].FileID
 	var (
 		uniqueMask     [MaxFrameK]bool
 		uniqueSubs     int
 		requestedBytes uint64
+		uncachedMisses int
+		simWinEnd      int64
 	)
 	for _, ptr := range ptrs {
 		sub := int(page.ValuePtrSubIndex(ptr))
@@ -251,9 +256,24 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 		}
 		uniqueMask[sub] = true
 		uniqueSubs++
-		requestedBytes += uint64(offsets[sub+1] - offsets[sub])
+		vOff := rawBase + int64(offsets[sub])
+		vLen := int(offsets[sub+1] - offsets[sub])
+		requestedBytes += uint64(vLen)
+		if vLen == 0 {
+			continue
+		}
+		if win.Contains(fileID, vOff, vLen) {
+			continue
+		}
+		if vOff+int64(vLen) <= simWinEnd {
+			continue
+		}
+		uncachedMisses++
+		if vLen <= readAheadWindowSlotBytes {
+			simWinEnd = vOff + readAheadWindowSlotBytes
+		}
 	}
-	if uniqueSubs > 1 && requestedBytes*2 >= uint64(offsets[k]) {
+	if (uniqueSubs > 1 && requestedBytes*2 >= uint64(offsets[k])) || uncachedMisses > 1 {
 		return false, nil
 	}
 
@@ -288,7 +308,6 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, start int64, val
 		}
 	}
 
-	rawBase := start + HeaderSize + int64(prefixLen)
 	var seenIdx [MaxFrameK]int
 	for i := range seenIdx {
 		seenIdx[i] = -1

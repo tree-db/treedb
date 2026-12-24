@@ -771,8 +771,33 @@ func TestValueLogRewriteChunkPlan_LedgerTargetedMultiChunkMatchesFullScan(t *tes
 	if warmPlan.ChunksSelected != coldPlan.ChunksSelected ||
 		warmPlan.SelectedBytesTotal != coldPlan.SelectedBytesTotal ||
 		warmPlan.SelectedBytesLive != coldPlan.SelectedBytesLive ||
-		warmPlan.SelectedBytesStale != coldPlan.SelectedBytesStale {
-		t.Fatalf("warm selection summary=%+v != cold=%+v", warmPlan, coldPlan)
+		warmPlan.SelectedBytesStale != coldPlan.SelectedBytesStale ||
+		warmPlan.BytesLive != coldPlan.BytesLive ||
+		warmPlan.BytesStale != coldPlan.BytesStale {
+		t.Fatalf("warm plan=%+v != cold=%+v", warmPlan, coldPlan)
+	}
+
+	// Verify exact parity for age-blocked multi-chunk + single-chunk totals too.
+	ageOpts := opts
+	ageOpts.MinSegmentAge = time.Hour
+	warmAgePlan, err := db.ValueLogRewriteChunkPlan(ctx, ageOpts, chunkBytes)
+	if err != nil {
+		t.Fatalf("warm age-blocked ValueLogRewriteChunkPlan: %v", err)
+	}
+	if ledger := db.valueLogSegmentLedger(); ledger != nil {
+		ledger.invalidate()
+	}
+	coldAgePlan, err := db.ValueLogRewriteChunkPlan(ctx, ageOpts, chunkBytes)
+	if err != nil {
+		t.Fatalf("cold age-blocked ValueLogRewriteChunkPlan: %v", err)
+	}
+	if warmAgePlan.AgeBlockedChunks != coldAgePlan.AgeBlockedChunks ||
+		warmAgePlan.AgeBlockedBytesTotal != coldAgePlan.AgeBlockedBytesTotal ||
+		warmAgePlan.AgeBlockedBytesLive != coldAgePlan.AgeBlockedBytesLive ||
+		warmAgePlan.AgeBlockedBytesStale != coldAgePlan.AgeBlockedBytesStale ||
+		warmAgePlan.BytesLive != coldAgePlan.BytesLive ||
+		warmAgePlan.BytesStale != coldAgePlan.BytesStale {
+		t.Fatalf("warm age plan=%+v != cold age plan=%+v", warmAgePlan, coldAgePlan)
 	}
 }
 

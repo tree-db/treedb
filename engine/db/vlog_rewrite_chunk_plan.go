@@ -1087,6 +1087,7 @@ type valueLogChunkPlanLedgerEval struct {
 	singleChunkCandidates []rewriteSourceChunk
 	multiChunkTargets     map[uint32]struct{}
 	multiChunkTargetIDs   []uint32
+	youngMultiChunkIDs    []uint32
 	ageBlockedStats       rewriteSourceSelectionStats
 }
 
@@ -1257,11 +1258,25 @@ func evaluateValueLogChunkPlanFromLedger(
 					if eval.ageBlockedStats.ageBlockedMinRemainingAge == 0 || remaining < eval.ageBlockedStats.ageBlockedMinRemainingAge {
 						eval.ageBlockedStats.ageBlockedMinRemainingAge = remaining
 					}
-					chunks := int((size-1)/chunkBytes + 1)
-					eval.ageBlockedStats.ageBlockedSegments += chunks
-					eval.ageBlockedStats.ageBlockedBytesTotal += size
-					eval.ageBlockedStats.ageBlockedBytesLive += live
-					eval.ageBlockedStats.ageBlockedBytesStale += stale
+					if size <= chunkBytes || live == 0 {
+						// Single-chunk and zero-live files cannot have a record
+						// cross a chunk boundary, so file-level ledger totals
+						// match per-chunk clamped AgeBlocked* totals exactly.
+						chunks := int((size-1)/chunkBytes + 1)
+						eval.ageBlockedStats.ageBlockedSegments += chunks
+						eval.ageBlockedStats.ageBlockedBytesTotal += size
+						eval.ageBlockedStats.ageBlockedBytesLive += live
+						eval.ageBlockedStats.ageBlockedBytesStale += stale
+					} else {
+						// Multi-chunk young files with live records are scanned
+						// via the targeted walk so per-chunk clamping matches
+						// the full-scan AgeBlocked* accounting exactly.
+						if eval.multiChunkTargets == nil {
+							eval.multiChunkTargets = make(map[uint32]struct{})
+						}
+						eval.multiChunkTargets[id] = struct{}{}
+						eval.youngMultiChunkIDs = append(eval.youngMultiChunkIDs, id)
+					}
 					continue
 				}
 			}
@@ -1372,10 +1387,54 @@ func (db *DB) tryValueLogChunkPlanFromLedger(
 					return valueLogChunkPlanLedgerResult{}, false, err
 				}
 			}
+			// Replace whole-file totals for scanned multi-chunk files with
+			// exact per-chunk clamped totals to match the full-scan path.
+			updateScannedTotals := func(id uint32, isYoung bool) {
+				f := files[id]
+				if f == nil {
+					return
+				}
+				size := fileSize(f)
+				if size <= 0 {
+					return
+				}
+				prevLive := res.liveByFile[id]
+				res.bytesLive -= prevLive
+				res.bytesStale -= size - prevLive
+				var fileClampedLive, fileClampedStale int64
+				for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
+					chunkTotal := chunkBytes
+					if remaining := size - chunkOffset; remaining < chunkTotal {
+						chunkTotal = remaining
+					}
+					live := targetLiveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
+					if live < 0 {
+						live = 0
+					}
+					if live > chunkTotal {
+						live = chunkTotal
+					}
+					stale := chunkTotal - live
+					fileClampedLive += live
+					fileClampedStale += stale
+					if isYoung {
+						res.selectionStats.ageBlockedSegments++
+						res.selectionStats.ageBlockedBytesTotal += chunkTotal
+						res.selectionStats.ageBlockedBytesLive += live
+						res.selectionStats.ageBlockedBytesStale += stale
+					}
+				}
+				res.bytesLive += fileClampedLive
+				res.bytesStale += fileClampedStale
+			}
+			for _, id := range eval.youngMultiChunkIDs {
+				updateScannedTotals(id, true)
+			}
 			minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
 			minStaleBytes := opts.MinSegmentStaleBytes
 			minStaleBytesCapRatio := normalizeStaleRatio(opts.MinSegmentStaleBytesCapRatio)
 			for _, id := range eval.multiChunkTargetIDs {
+				updateScannedTotals(id, false)
 				f := files[id]
 				if f == nil {
 					continue
@@ -1486,10 +1545,9 @@ func valueLogChunkSizeCanMeetThreshold(chunkTotal, fileStale int64, minStaleRati
 }
 
 // valueLogFilesCanMeetChunkThreshold reports whether any non-active,
-// non-protected, mature multi-chunk file (size > chunkBytes) in files could
-// contain a chunk selectable by selectRewriteSourceChunksWithStats given
-// per-file live byte totals. Single-chunk (size <= chunkBytes) and age-blocked
-// files are resolved directly from the ledger without an outer-leaf walk.
+// non-protected file in files could contain a chunk selectable by
+// selectRewriteSourceChunksWithStats (or requires a multi-chunk scan for exact
+// AgeBlocked* accounting) given per-file live byte totals.
 func valueLogFilesCanMeetChunkThreshold(
 	opts ValueLogRewriteOnlineOptions,
 	files map[uint32]*valuelog.File,
@@ -1499,7 +1557,7 @@ func valueLogFilesCanMeetChunkThreshold(
 	chunkBytes int64,
 ) bool {
 	eval := evaluateValueLogChunkPlanFromLedger(opts, files, fileIDs, active, liveByFile, chunkBytes, time.Now())
-	return len(eval.multiChunkTargets) > 0
+	return len(eval.singleChunkCandidates) > 0 || len(eval.multiChunkTargets) > 0
 }
 
 func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByChunk map[valueLogChunkKey]int64, chunkBytes int64) ([]ValueLogRewritePlanChunk, rewriteSourceSelectionStats) {

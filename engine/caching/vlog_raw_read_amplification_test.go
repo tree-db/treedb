@@ -30,8 +30,12 @@ func TestValueLogRawFrames_DurableSizingAndFallback(t *testing.T) {
 			{"off_oversized", []int{8192, 128}, vlogCompressionOff, 4096},
 			{"off_configured_target", []int{512}, vlogCompressionOff, 1024},
 			{"auto_raw_bypass", []int{512}, vlogCompressionAuto, 4096},
+			{"auto_selector_raw", []int{512}, vlogCompressionAuto, 4096},
 		} {
 			t.Run(fmt.Sprintf("queued_%t/%s", queued, shape.name), func(t *testing.T) {
+				if shape.name == "auto_selector_raw" && queued {
+					t.Skip("queued path injects writeMode directly rather than consulting selector")
+				}
 				dir := t.TempDir()
 				fileID, _ := valuelog.EncodeFileID(0, 1)
 				path := valuelog.SegmentPath(dir, fileID)
@@ -41,6 +45,16 @@ func TestValueLogRawFrames_DurableSizingAndFallback(t *testing.T) {
 				}
 				defer writer.Close()
 				db := &DB{closeCh: make(chan struct{}), valueLogCompressionMode: uint8(shape.mode), valueLogBlockTargetBytes: shape.target, forceValueLogPointers: true, valueLogThreshold: 1, lanes: []lane{{id: 0, vlog: writer}}}
+				var rawSelector *vlogCompressionSelector
+				if shape.name == "auto_selector_raw" {
+					rawSelector = newVlogCompressionSelector(vlogAutoBalanced, 1<<20, 0)
+					rawSelector.mu.Lock()
+					rawSelector.holdRemaining = 1 << 20
+					rawSelector.probeRemaining = 1 << 20
+					rawSelector.syncFastStateLocked()
+					rawSelector.mu.Unlock()
+					db.lanes[0].vlogCompressionSelector = rawSelector
+				}
 				if shape.name == "off_4k_writer_fallback" {
 					// Hide optional raw batch/stats capabilities to cover AppendFrame.
 					db.lanes[0].vlog = struct{ valueWriter }{writer}
@@ -117,6 +131,11 @@ func TestValueLogRawFrames_DurableSizingAndFallback(t *testing.T) {
 				}
 				if shape.name == "auto_block_reject_characterization" && !queued && !oversizedGrouped {
 					t.Fatal("auto block bootstrap/rejection grouping changed; reassess characterization")
+				}
+				if rawSelector != nil {
+					if rawSelector.holdRemaining >= 1<<20 || rawSelector.probeAttempts != 0 {
+						t.Fatalf("expected seeded raw selector holdoff (no probe) to handle auto_selector_raw, holdRemaining=%d probeAttempts=%d", rawSelector.holdRemaining, rawSelector.probeAttempts)
+					}
 				}
 				manager, err := valuelog.NewManager(dir)
 				if err != nil {

@@ -615,6 +615,118 @@ func TestValueLogRewriteOnlineForPrivateCOW_CodecUpgradeMinLZToZSTD(t *testing.T
 	runCodecUpgradeOnlineTest(t, true)
 }
 
+func TestValueLogRewriteOnline_WarmTierCodecUpgradePreservesValues(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if d != nil {
+			_ = d.Close()
+		}
+	}()
+
+	const n = 24
+	keys := make([][]byte, n)
+	vals := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		keys[i] = []byte(fmt.Sprintf("kw-%03d", i))
+		vals[i] = makeCompressibleValue(i, 4096)
+	}
+	_, _, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, vals)
+	activeVals := [][]byte{makeCompressibleValue(999, 1024)}
+	activeKeys := [][]byte{[]byte("kw-active")}
+	_, _, activePtrs := writeCustomValueLogSegment(t, dir, 0, 2, valuelog.BlockCodecZSTD, true, 1000, activeVals)
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := d.publishValueLogSetNoRefresh(); err != nil {
+		t.Fatalf("publishValueLogSetNoRefresh: %v", err)
+	}
+	commitPointersToDB(t, d, keys, ptrs)
+	commitPointersToDB(t, d, activeKeys, activePtrs)
+
+	// Default warm tier (TierGen1WarmRewrite) allows balanced codecs (e.g. LZ4/MinLZ/ZSTD)
+	// without requiring ZSTD to win.
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		CodecUpgradeToZSTD: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(warm): %v", err)
+	}
+	if stats.SourceSegmentsRequested > 0 && stats.RecordsCopied != len(vals) {
+		t.Fatalf("unexpected warm rewrite stats: %+v", stats)
+	}
+	if stats.SourceSegmentsRequested > 0 {
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh post-rewrite: %v", err)
+		}
+		set := d.valueLogManager.CurrentSetNoRefresh()
+		var newPath string
+		for id, vf := range set.Files {
+			if vf == nil || d.isLeafLogValueFile(id, vf) {
+				continue
+			}
+			lane, _ := valuelog.DecodeFileID(id)
+			if lane != 0 {
+				newPath = vf.Path
+			}
+		}
+		_ = d.valueLogManager.Release(set)
+		if newPath == "" {
+			t.Fatal("could not find warm rewritten output segment")
+		}
+		frameStats := scanValueLogSegmentCodecStats(t, newPath)
+		var totalFrames int
+		for _, c := range frameStats.codecCounts {
+			totalFrames += c
+		}
+		if totalFrames == 0 {
+			t.Fatalf("warm rewritten segment %s has zero frames: %+v", newPath, frameStats.codecCounts)
+		}
+	}
+
+	verify := func(h *DB) {
+		for i, k := range keys {
+			got, err := h.Get(k)
+			if err != nil || !bytes.Equal(got, vals[i]) {
+				t.Fatalf("Get(%q): err=%v len=%d want=%d", k, err, len(got), len(vals[i]))
+			}
+		}
+		if got, err := h.Get(activeKeys[0]); err != nil || !bytes.Equal(got, activeVals[0]) {
+			t.Fatalf("active key mismatch: err=%v len=%d", err, len(got))
+		}
+	}
+	verify(d)
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	d = nil
+	reopened, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	verify(reopened)
+}
+
 func TestCompactStorage_CodecUpgradeFullVsQuick(t *testing.T) {
 	dir := t.TempDir()
 	d, err := Open(Options{

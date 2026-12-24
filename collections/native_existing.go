@@ -18,10 +18,49 @@ import (
 )
 
 type nativeOpenCacheEntry struct {
-	incarnation uint64
-	schema      weak.Pointer[nativeSchemaState]
-	meta        CollectionMeta
-	coord       *collectionSchemaCoordinator
+	incarnation      uint64
+	schema           weak.Pointer[nativeSchemaState]
+	meta             CollectionMeta
+	coord            *collectionSchemaCoordinator
+	rowTemplateCache catalogRowTemplateCache
+}
+
+type nativeCollectionNotFoundError struct{}
+
+var (
+	nativeCollectionNotFoundMsg       = ErrCollectionNotFound.Error() + "\n" + tree.ErrKeyNotFound.Error()
+	errNativeCollectionNotFound error = nativeCollectionNotFoundError{}
+)
+
+func (nativeCollectionNotFoundError) Error() string {
+	return nativeCollectionNotFoundMsg
+}
+
+func (nativeCollectionNotFoundError) Is(target error) bool {
+	return target == ErrCollectionNotFound || target == tree.ErrKeyNotFound
+}
+
+func (nativeCollectionNotFoundError) Unwrap() []error {
+	return []error{ErrCollectionNotFound, tree.ErrKeyNotFound}
+}
+
+func newOpenedNativeCollection(m *CollectionManager, name string, entry *nativeOpenCacheEntry) *Collection {
+	col := &Collection{
+		manager:                 m,
+		nativeJSON:              m.nativeJSON,
+		nativeIncarnation:       entry.incarnation,
+		nativeSchemaCoordinator: entry.coord,
+		name:                    name,
+		rowTemplateCache:        &entry.rowTemplateCache,
+	}
+	col.setMetaPtr(&entry.meta)
+	if tid := entry.rowTemplateCache.rowTemplateID.Load(); tid != 0 {
+		col.rowTemplateID.Store(tid)
+	}
+	if compiled := entry.rowTemplateCache.rowSchemaCompiled.Load(); compiled != nil {
+		col.rowSchemaCompiled.Store(compiled)
+	}
+	return col
 }
 
 var nativeBulkCapacityDrainHook atomic.Pointer[func()]
@@ -60,41 +99,45 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if m.nativeJSON == nil || m.nativeJSON.db == nil {
 		return nil, backenddb.ErrClosed
 	}
+	var entry *nativeOpenCacheEntry
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
-		entry := cached.(*nativeOpenCacheEntry)
-		if entry.coord != nil {
-			cut, err := m.nativeJSON.db.BorrowNativeSemanticCut()
-			if errors.Is(err, backenddb.ErrClosed) {
-				return nil, err
-			}
-			if err == nil {
-				engine, engineOK := cut.State().(*nativeEngineVersion)
-				if engineOK && engine != nil {
-					if state, found := engine.names.Get(name); found && state != nil &&
-						state.incarnation == entry.incarnation &&
-						state.schema == entry.schema.Value() {
-						domainOK := true
-						if domain, hasDomain := state.domains.Get("primary"); hasDomain {
-							domainOK = domain != nil && domain.refs.Load() > 0
-						}
-						if domainOK {
-							if relErr := cut.Release(); relErr != nil {
-								return nil, relErr
-							}
-							col := &Collection{
-								manager:                 m,
-								nativeJSON:              m.nativeJSON,
-								nativeIncarnation:       entry.incarnation,
-								nativeSchemaCoordinator: entry.coord,
-								name:                    name,
-							}
-							col.setMetaPtr(&entry.meta)
-							return col, nil
-						}
+		entry = cached.(*nativeOpenCacheEntry)
+	}
+	cut, err := m.nativeJSON.db.BorrowNativeSemanticCut()
+	if errors.Is(err, backenddb.ErrClosed) {
+		return nil, err
+	}
+	if err == nil {
+		engine, engineOK := cut.State().(*nativeEngineVersion)
+		if engineOK && engine != nil {
+			state, found := engine.names.Get(name)
+			if !found {
+				if engine.inventory == nil {
+					if relErr := cut.Release(); relErr != nil {
+						return nil, relErr
 					}
+					if entry != nil {
+						m.nativeJSON.openCache.CompareAndDelete(name, entry)
+					}
+					return nil, errNativeCollectionNotFound
 				}
-				_ = cut.Release()
+			} else if entry != nil && entry.coord != nil && state != nil &&
+				state.incarnation == entry.incarnation &&
+				state.schema == entry.schema.Value() {
+				domainOK := true
+				if domain, hasDomain := state.domains.Get("primary"); hasDomain {
+					domainOK = domain != nil && domain.refs.Load() > 0
+				}
+				if domainOK {
+					if relErr := cut.Release(); relErr != nil {
+						return nil, relErr
+					}
+					return newOpenedNativeCollection(m, name, entry), nil
+				}
 			}
+		}
+		if relErr := cut.Release(); relErr != nil {
+			return nil, relErr
 		}
 	}
 	capture, err := m.nativeJSON.db.CaptureNativeSemanticState()
@@ -105,6 +148,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	defer func() { resultErr = joinErrors(resultErr, closeNativeCatalog(capture, privateEngine)) }()
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		m.nativeJSON.openCache.Delete(name)
+		if err == tree.ErrKeyNotFound {
+			return nil, errNativeCollectionNotFound
+		}
 		return nil, joinErrors(ErrCollectionNotFound, err)
 	}
 	if err != nil {
@@ -121,15 +167,7 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
 		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil {
-			col := &Collection{
-				manager:                 m,
-				nativeJSON:              m.nativeJSON,
-				nativeIncarnation:       state.incarnation,
-				nativeSchemaCoordinator: entry.coord,
-				name:                    name,
-			}
-			col.setMetaPtr(&entry.meta)
-			return col, nil
+			return newOpenedNativeCollection(m, name, entry), nil
 		}
 	}
 	meta := state.schema.meta.copy()
@@ -141,22 +179,14 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 		coord.hasNativeVectorIndexes.Store(true)
 	}
 	coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
-	entry := &nativeOpenCacheEntry{
+	entry = &nativeOpenCacheEntry{
 		incarnation: state.incarnation,
 		schema:      weak.Make(state.schema),
 		meta:        *meta,
 		coord:       coord,
 	}
 	m.nativeJSON.openCache.Store(name, entry)
-	col := &Collection{
-		manager:                 m,
-		nativeJSON:              m.nativeJSON,
-		nativeIncarnation:       state.incarnation,
-		nativeSchemaCoordinator: coord,
-		name:                    name,
-	}
-	col.setMetaPtr(&entry.meta)
-	return col, nil
+	return newOpenedNativeCollection(m, name, entry), nil
 }
 
 // InsertBatchValidatedBSONNoResultIDs inserts validated BSON documents without

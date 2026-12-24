@@ -1342,19 +1342,62 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
 		return nil, false, nil
 	}
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
+	fieldIdxByPath := make(map[string]int, len(layout.Fields))
+	ambiguousPath := make(map[string]bool)
+	for i, f := range layout.Fields {
 		key := f.Path
 		if key == "" {
 			key = f.Name
 		}
-		if key != "" {
-			fieldByPath[key] = f
+		if key == "" {
+			continue
 		}
+		if _, exists := fieldIdxByPath[key]; exists {
+			ambiguousPath[key] = true
+			continue
+		}
+		fieldIdxByPath[key] = i
 	}
 
-	fkField, ok := fieldByPath[spec.ForeignField]
-	if !ok || fkField.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(fkField.ValueType) {
+	resolveCol := func(reqPath string) (collections.TypedStorageField, string, bool) {
+		if reqPath == "" || ambiguousPath[reqPath] {
+			return collections.TypedStorageField{}, "", false
+		}
+		idx, ok := fieldIdxByPath[reqPath]
+		if !ok {
+			return collections.TypedStorageField{}, "", false
+		}
+		f := layout.Fields[idx]
+		if f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+			return collections.TypedStorageField{}, "", false
+		}
+		colName := f.Name
+		if colName == "" {
+			colName = f.Path
+		}
+		if colName == "" {
+			return collections.TypedStorageField{}, "", false
+		}
+		// Reject order-independently if either the requested document path or
+		// the resolved physical storage column name collides with any other
+		// field's Name or Path across layout.Fields, since
+		// ScanProjectedColumnsParallel resolves columns through a shared
+		// Name/Path map.
+		for fi := range layout.Fields {
+			if fi == idx {
+				continue
+			}
+			other := &layout.Fields[fi]
+			if other.Name == reqPath || other.Path == reqPath ||
+				other.Name == colName || other.Path == colName {
+				return collections.TypedStorageField{}, "", false
+			}
+		}
+		return f, colName, true
+	}
+
+	fkField, fkName, ok := resolveCol(spec.ForeignField)
+	if !ok {
 		return nil, false, nil
 	}
 	if firstKind == KindInt64 && !isColumnarIntZoneType(fkField.ValueType) {
@@ -1365,19 +1408,11 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	}
 
 	colNames := make([]string, 1+len(spec.ForeignFields))
-	fkName := fkField.Name
-	if fkName == "" {
-		fkName = fkField.Path
-	}
 	colNames[0] = fkName
 	for i, path := range spec.ForeignFields {
-		f, exists := fieldByPath[path]
-		if !exists || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+		_, name, exists := resolveCol(path)
+		if !exists {
 			return nil, false, nil
-		}
-		name := f.Name
-		if name == "" {
-			name = f.Path
 		}
 		colNames[i+1] = name
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -574,6 +575,100 @@ func TestReadUnsafeAppendBatchWithWindow_All24SlotsWarmKeepsReadAhead(t *testing
 		if delta := segCRAs[sIdx].calls.Load() - callsAfter[sIdx]; delta != 0 {
 			t.Fatalf("seg %d: expected 0 ReadAt calls after overflow slot promoted on commit, got %d", sIdx, delta)
 		}
+	}
+
+	// Verify repeated all-24-warm reordered batches reuse pooled txBuf without
+	// allocating a fresh 128 KiB+ overflow buffer per batch.
+	dst := make([][]byte, 4)
+	for i := range dst {
+		dst[i] = make([]byte, 0, 4096)
+	}
+	repeatBatch := []page.ValuePtr{segFar2[0][0], segFar1[0][0], segFar2[0][1], segFar1[0][1]}
+	// Warm the pool once with an overflow batch on segment 0 (back to early[0] then far).
+	if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{warmPtrs[0]}, nil, &win); err != nil {
+		t.Fatalf("rewarm early: %v", err)
+	}
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(repeatBatch, dst, &win); err != nil {
+		t.Fatalf("prime pool: %v", err)
+	}
+	if win.txBuf != nil {
+		t.Fatalf("expected txBuf == nil after commit")
+	}
+	// Repeated saturated batches must borrow from readAheadOverflowBufPool
+	// rather than allocating a fresh >=128 KiB overflow slice each batch.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const repeatRuns = 10
+	for r := 0; r < repeatRuns; r++ {
+		if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{warmPtrs[0]}, dst[:1], &win); err != nil {
+			t.Fatalf("repeat %d rewarm: %v", r, err)
+		}
+		if _, err := set.ReadUnsafeAppendBatchWithWindow(repeatBatch, dst, &win); err != nil {
+			t.Fatalf("repeat %d overflow: %v", r, err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	allocPerBatch := (after.TotalAlloc - before.TotalAlloc) / repeatRuns
+	if allocPerBatch >= readAheadWindowSlotBytes {
+		t.Fatalf("expected pooled overflow reuse (< %d B/batch), got %d B/batch", readAheadWindowSlotBytes, allocPerBatch)
+	}
+
+	// Verify a successful reordered batch hitting an older pinned slot (slot 5,
+	// older than slot 6) refreshes slot 5's recency so promoting a new 25th
+	// segment evicts untouched slot 6 instead of recently-hit slot 5.
+	extraID, err := EncodeFileID(255, uint32(readAheadWindowSlots+10))
+	if err != nil {
+		t.Fatalf("EncodeFileID extra: %v", err)
+	}
+	extraPath := filepath.Join(dir, fmt.Sprintf("value-l255-%06d.log", readAheadWindowSlots+10))
+	ew, err := NewWriter(extraPath, extraID)
+	if err != nil {
+		t.Fatalf("NewWriter extra: %v", err)
+	}
+	ew.SetBlockCompression(BlockCodecNone, false)
+	extraPtrs, err := ew.AppendFrame(0, nil, []Record{{RID: 999999, Value: bytes.Repeat([]byte("z"), 256)}})
+	if err != nil {
+		t.Fatalf("AppendFrame extra: %v", err)
+	}
+	if err := ew.Close(); err != nil {
+		t.Fatalf("Close extra: %v", err)
+	}
+	ef, err := os.Open(extraPath)
+	if err != nil {
+		t.Fatalf("Open extra: %v", err)
+	}
+	t.Cleanup(func() { _ = ef.Close() })
+	eInfo, err := ef.Stat()
+	if err != nil {
+		t.Fatalf("Stat extra: %v", err)
+	}
+	eFile := &File{ID: extraID, Path: extraPath, remote: &remoteSegmentSource{reader: ef, size: eInfo.Size(), path: extraPath}}
+	eFile.fileSize.Store(eInfo.Size())
+	files[extraID] = eFile
+
+	// Re-warm baseline slots 0..23 in exact order so slot 0 is oldest, slot 1 is second oldest.
+	var winRecency ReadAheadWindow
+	if _, err := set.ReadUnsafeAppendBatchWithWindow(warmPtrs, nil, &winRecency); err != nil {
+		t.Fatalf("warm winRecency: %v", err)
+	}
+	// Non-monotonic batch: extra (new 25th seg) + warmPtrs[0] (oldest pinned slot 0).
+	// Hitting warmPtrs[0] must refresh slot 0's tick so promoting extra evicts
+	// untouched slot 1 instead of slot 0!
+	if _, err := set.ReadUnsafeAppendBatchWithWindow([]page.ValuePtr{extraPtrs[0], warmPtrs[0], warmPtrs[0]}, nil, &winRecency); err != nil {
+		t.Fatalf("recency batch: %v", err)
+	}
+	hasSlot0 := false
+	hasSlot1 := false
+	for i := 0; i < readAheadWindowSlots; i++ {
+		if winRecency.slots[i].fileID == warmPtrs[0].FileID {
+			hasSlot0 = true
+		}
+		if winRecency.slots[i].fileID == warmPtrs[1].FileID {
+			hasSlot1 = true
+		}
+	}
+	if !hasSlot0 || hasSlot1 {
+		t.Fatalf("expected refreshed pinned slot 0 kept and untouched slot 1 evicted, got hasSlot0=%v hasSlot1=%v", hasSlot0, hasSlot1)
 	}
 }
 

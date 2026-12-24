@@ -1,6 +1,15 @@
 package valuelog
 
-import "io"
+import (
+	"io"
+	"sync"
+)
+
+type readAheadOverflowBuf struct {
+	data []byte
+}
+
+var readAheadOverflowBufPool sync.Pool
 
 const (
 	readAheadWindowSlots            = 24
@@ -35,6 +44,7 @@ type ReadAheadWindow struct {
 	clock         uint64
 	buf           []byte
 	txBuf         []byte
+	txBufObj      *readAheadOverflowBuf
 	reads         uint64
 	hits          uint64
 	txActive      bool
@@ -61,7 +71,7 @@ func (w *ReadAheadWindow) Reset() {
 	clear(w.txSavedTicks[:])
 	w.active = 0
 	w.clock = 0
-	w.txBuf = nil
+	w.releaseTxBufLocked()
 	w.txActive = false
 	w.txSavedActive = 0
 	w.txSavedClock = 0
@@ -145,7 +155,7 @@ func (w *ReadAheadWindow) commitSpeculative() {
 			w.active = dst
 		}
 	}
-	w.txBuf = nil
+	w.releaseTxBufLocked()
 	w.txActive = false
 	clear(w.txPinned[:])
 }
@@ -169,12 +179,29 @@ func (w *ReadAheadWindow) rollbackSpeculative() {
 	if w.frame != nil {
 		w.frame.encoded = w.frame.encoded[:0]
 	}
-	w.txBuf = nil
+	w.releaseTxBufLocked()
 	w.active = w.txSavedActive
 	w.clock = w.txSavedClock
 	w.txActive = false
 	clear(w.txPinned[:])
 	clear(w.txSavedTicks[:])
+}
+
+func (w *ReadAheadWindow) releaseTxBufLocked() {
+	if w.txBuf == nil && w.txBufObj == nil {
+		return
+	}
+	b := w.txBuf[:0]
+	obj := w.txBufObj
+	w.txBuf = nil
+	w.txBufObj = nil
+	if cap(b) >= readAheadWindowSlotBytes && cap(b) <= maxSpeculativeWindowBytes {
+		if obj == nil {
+			obj = &readAheadOverflowBuf{}
+		}
+		obj.data = b
+		readAheadOverflowBufPool.Put(obj)
+	}
 }
 
 func (w *ReadAheadWindow) isSlotPinnedLocked(i int) bool {
@@ -196,11 +223,22 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 		if len(w.txBuf) >= needCap {
 			return
 		}
+		if w.txBuf == nil {
+			if pooled, ok := readAheadOverflowBufPool.Get().(*readAheadOverflowBuf); ok && pooled != nil {
+				w.txBufObj = pooled
+				b := pooled.data
+				if cap(b) >= needCap {
+					w.txBuf = b[:needCap]
+					return
+				}
+				w.txBuf = b[:0]
+			}
+		}
 		if cap(w.txBuf) >= needCap {
 			w.txBuf = w.txBuf[:needCap]
 			return
 		}
-		nextCap := max(needCap, len(w.txBuf)*2)
+		nextCap := max(needCap, cap(w.txBuf)*2)
 		if nextCap > maxSpeculativeWindowBytes {
 			nextCap = maxSpeculativeWindowBytes
 		}
@@ -376,6 +414,7 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 	}
 	if pinnedMatch >= 0 {
 		w.active = pinnedMatch
+		w.slots[pinnedMatch].tick = w.clock
 		return w
 	}
 	if evict < 0 {
@@ -418,6 +457,7 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 			}
 			s := &w.slots[i]
 			if s.base == slot.base && s.fileID == slot.fileID && off >= s.start && needEnd <= s.end {
+				s.tick = w.clock
 				sBuf := w.slotBufLocked(i)
 				w.hits++
 				return copy(p, sBuf[off-s.start:]), nil

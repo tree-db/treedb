@@ -457,6 +457,112 @@ func TestW5Patch_PatchTemplateV1Document_OversizedScratchReleasedOnExitAndError(
 	}
 }
 
+func TestW5Patch_StoredDocumentJSONMaterializer_ConcurrentPatchAndEnvelope(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	flatEnv, err := enc.EncodeDocumentJSON([]byte(`{"a":10,"b":"base","c":true,"d":1.5}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON flat: %v", err)
+	}
+	nestedEnv, err := enc.EncodeDocumentJSON([]byte(`{"a":20,"b":"nested","meta":{"k":"v","n":3}}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON nested: %v", err)
+	}
+	if _, err := col.Insert([]byte("flat"), flatEnv); err != nil {
+		t.Fatalf("Insert flat: %v", err)
+	}
+	if _, err := col.Insert([]byte("nested"), nestedEnv); err != nil {
+		t.Fatalf("Insert nested: %v", err)
+	}
+	flatStored, err := col.Get([]byte("flat"))
+	if err != nil {
+		t.Fatalf("Get flat: %v", err)
+	}
+	nestedStored, err := col.Get([]byte("nested"))
+	if err != nil {
+		t.Fatalf("Get nested: %v", err)
+	}
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	const (
+		goroutines = 8
+		iters      = 32
+	)
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines*iters)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				delta := int64(gid*100 + i + 1)
+				outFlat, chg, err := mat.PatchTemplateV1Document(flatStored, []TemplateV1FieldPatch{
+					PatchIncInt64("a", delta),
+					PatchSetString("b", fmt.Sprintf("g%d-%d", gid, i)),
+				})
+				if err != nil || !chg {
+					errCh <- fmt.Errorf("g%d i%d flat patch: chg=%v err=%v", gid, i, chg, err)
+					return
+				}
+				jFlat, err := mat.StoredDocumentJSON(outFlat)
+				if err != nil {
+					errCh <- fmt.Errorf("g%d i%d flat json: %w", gid, i, err)
+					return
+				}
+				var mFlat map[string]any
+				if err := json.Unmarshal(jFlat, &mFlat); err != nil || mFlat["a"] != float64(10+delta) {
+					errCh <- fmt.Errorf("g%d i%d flat decode mismatch: %s err=%v", gid, i, jFlat, err)
+					return
+				}
+
+				outNested, chg, err := mat.PatchTemplateV1Document(nestedStored, []TemplateV1FieldPatch{
+					PatchIncInt64("meta.n", delta),
+				})
+				if err != nil || !chg {
+					errCh <- fmt.Errorf("g%d i%d nested patch: chg=%v err=%v", gid, i, chg, err)
+					return
+				}
+				jNested, err := mat.StoredDocumentJSON(outNested)
+				if err != nil {
+					errCh <- fmt.Errorf("g%d i%d nested json: %w", gid, i, err)
+					return
+				}
+				var mNested map[string]any
+				if err := json.Unmarshal(jNested, &mNested); err != nil || mNested["meta"].(map[string]any)["n"] != float64(3+delta) {
+					errCh <- fmt.Errorf("g%d i%d nested decode mismatch: %s err=%v", gid, i, jNested, err)
+					return
+				}
+
+				envFlat, err := mat.StoredDocumentTemplateV1IngestEnvelope(flatStored)
+				if err != nil || len(envFlat) == 0 {
+					errCh <- fmt.Errorf("g%d i%d env flat: len=%d err=%v", gid, i, len(envFlat), err)
+					return
+				}
+				envNested, err := mat.StoredDocumentTemplateV1IngestEnvelope(nestedStored)
+				if err != nil || len(envNested) == 0 {
+					errCh <- fmt.Errorf("g%d i%d env nested: len=%d err=%v", gid, i, len(envNested), err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
 func TestW5Patch_StageReadCommittedRebase_MutatingCallbackIsolation(t *testing.T) {
 	ctx := context.Background()
 	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "accounts", true)
@@ -628,7 +734,9 @@ func TestW5Patch_StageReadCommittedRebaseReadOnly_ContractsAndSavepoints(t *test
 	}
 
 	// Verify defensive aliasing guard if a callback returns a subslice of liveDoc.
+	var observedLiveDoc []byte
 	if matched, changed, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("1"), func(liveDoc []byte) ([]byte, bool, error) {
+		observedLiveDoc = liveDoc
 		return liveDoc[:len(liveDoc)], true, nil
 	}); err != nil || !matched || !changed {
 		_ = tx.Abort()
@@ -637,7 +745,7 @@ func TestW5Patch_StageReadCommittedRebaseReadOnly_ContractsAndSavepoints(t *test
 	tx.mu.Lock()
 	wAlias := tx.collections["accounts"].writes["1"]
 	tx.mu.Unlock()
-	if byteSlicesAlias(wAlias.document, wAlias.priorDocument) || byteSlicesAlias(wAlias.document, wAlias.rebaseInput) {
+	if byteSlicesAlias(wAlias.document, observedLiveDoc) || byteSlicesAlias(wAlias.document, wAlias.priorDocument) || byteSlicesAlias(wAlias.document, wAlias.rebaseInput) {
 		_ = tx.Abort()
 		t.Fatalf("expected defensive clone when callback returns slice aliasing liveDoc")
 	}

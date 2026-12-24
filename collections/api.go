@@ -694,6 +694,7 @@ var noOpTemplateV1Admit = func(uint64) error { return nil }
 // StoredDocumentJSONMaterializer reuses any resources needed to materialize
 // stored collection documents as JSON.
 type StoredDocumentJSONMaterializer struct {
+	mu                  sync.Mutex
 	nativeRead          *NativeJSONRead
 	documentFormat      DocumentFormat
 	columnReconstructed bool
@@ -715,6 +716,8 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	closeFn := m.closeFn
 	m.closeFn = nil
 	m.beginForegroundRead = nil
@@ -735,6 +738,20 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 }
 
 func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Resolver {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	nativeRead := m.nativeRead
+	tplResolver := m.templateResolver
+	m.mu.Unlock()
+	if nativeRead != nil {
+		return nativeRead.templateResolver(noOpTemplateV1Admit)
+	}
+	return tplResolver
+}
+
+func (m *StoredDocumentJSONMaterializer) activeTemplateV1ResolverLocked() templateV1Resolver {
 	if m == nil {
 		return nil
 	}
@@ -972,7 +989,9 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 	if m.documentFormat != DocumentFormatTemplateV1 {
 		return nil, false, fmt.Errorf("collections: PatchTemplateV1Document requires template-v1 format, got %q", m.documentFormat)
 	}
-	resolver := m.activeTemplateV1Resolver()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	resolver := m.activeTemplateV1ResolverLocked()
 	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
@@ -1040,11 +1059,13 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(
 	if m.documentFormat != DocumentFormatTemplateV1 {
 		return nil, fmt.Errorf("collections: StoredDocumentTemplateV1IngestEnvelope requires template-v1 format, got %q", m.documentFormat)
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.beginForegroundRead != nil {
 		endRead := m.beginForegroundRead()
 		defer endRead()
 	}
-	resolver := m.activeTemplateV1Resolver()
+	resolver := m.activeTemplateV1ResolverLocked()
 	allowIDCache := true
 	storedDoc := document
 	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {

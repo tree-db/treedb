@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -100,6 +101,62 @@ func (g *publishPrepareGate) Lock() {
 	g.writerWaiting--
 	g.writerActive = true
 	g.mu.Unlock()
+}
+
+// LockContext acquires exclusive gate ownership while preserving writer
+// preference, removing the queued writer and returning ctx.Err() if ctx is
+// cancelled before active readers drain.
+func (g *publishPrepareGate) LockContext(ctx context.Context) error {
+	if ctx == nil || ctx.Done() == nil {
+		g.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	if !g.writerActive && g.readers == 0 {
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		g.writerActive = true
+		g.mu.Unlock()
+		return nil
+	}
+	g.writerWaiting++
+	if g.cond == nil {
+		g.cond = sync.NewCond(&g.mu)
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stopCancel()
+	for g.writerActive || g.readers > 0 {
+		if err := ctx.Err(); err != nil {
+			g.writerWaiting--
+			if g.writerWaiting == 0 && !g.writerActive {
+				g.cond.Broadcast()
+			}
+			g.mu.Unlock()
+			return err
+		}
+		g.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		g.writerWaiting--
+		if g.writerWaiting == 0 && !g.writerActive {
+			g.cond.Broadcast()
+		}
+		g.mu.Unlock()
+		return err
+	}
+	g.writerWaiting--
+	g.writerActive = true
+	g.mu.Unlock()
+	return nil
 }
 
 func (g *publishPrepareGate) TryLock() bool {

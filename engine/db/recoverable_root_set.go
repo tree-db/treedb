@@ -321,6 +321,8 @@ func (db *DB) lockDurablePublishContext(ctx context.Context) bool {
 	}
 }
 
+const recoverableRootSetContentionAttempts = 64
+
 var errRecoverableRootSetPublishContended = errors.New("treedb: durable publish lock contended during recoverable root set capture")
 
 // captureRecoverableRootSetLockingPublishPrepare captures the exact recoverable
@@ -350,6 +352,7 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 		return nil, errors.New("treedb: capture recoverable root set stable index")
 	}
 
+	contentionRetries := 0
 	for attempt := 0; attempt < recoverableRootSetCaptureAttempts; {
 		if err := ctx.Err(); err != nil {
 			if closeErr := stable.Close(); closeErr != nil {
@@ -358,7 +361,13 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 			}
 			return nil, err
 		}
-		db.publishPrepareMu.Lock()
+		if err := db.publishPrepareMu.LockContext(ctx); err != nil {
+			if closeErr := stable.Close(); closeErr != nil {
+				db.retainOriginalCleanupError(closeErr)
+				return nil, errors.Join(err, closeErr)
+			}
+			return nil, err
+		}
 		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHintMode(stable, true)
 		if err != nil && !(retry && errors.Is(err, errRecoverableRootSetPublishContended)) {
 			db.publishPrepareMu.Unlock()
@@ -373,6 +382,14 @@ func (db *DB) captureRecoverableRootSetLockingPublishPrepare(ctx context.Context
 		}
 		db.publishPrepareMu.Unlock()
 		if errors.Is(err, errRecoverableRootSetPublishContended) {
+			contentionRetries++
+			if contentionRetries > recoverableRootSetContentionAttempts {
+				if closeErr := stable.Close(); closeErr != nil {
+					db.retainOriginalCleanupError(closeErr)
+					return nil, errors.Join(ErrRecoverableRootSetStale, closeErr)
+				}
+				return nil, fmt.Errorf("%w: durable publish contention budget exhausted", ErrRecoverableRootSetStale)
+			}
 			// Wait outside publishPrepareMu for the in-flight durable publisher
 			// to finish without charging the root-drift retry budget.
 			if !db.lockDurablePublishContext(ctx) {

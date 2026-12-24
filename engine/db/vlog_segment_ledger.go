@@ -293,13 +293,91 @@ func (h *valueLogSeedScanHandle) release() {
 			}
 		}
 		if l.seedScanActive.Add(-1) == 0 && l.seedScanActive.Load() == 0 {
-			l.catchup = nil
+			l.catchup.clear()
 			l.catchupEntries = 0
 			l.catchupRefsOnly = false
 			l.seedScans = l.seedScans[:0]
 		}
 		l.mu.Unlock()
 	})
+}
+
+// valueLogLedgerCatchupDeque is a bounded circular ring buffer of catch-up
+// steps so common head merges and evictions execute in O(1) without shifting
+// the remaining suffix under durablePublishMu.
+type valueLogLedgerCatchupDeque struct {
+	buf  []valueLogLedgerCatchupStep
+	head int
+	size int
+}
+
+func (q *valueLogLedgerCatchupDeque) len() int {
+	return q.size
+}
+
+func (q *valueLogLedgerCatchupDeque) clear() {
+	if q.size > 0 && len(q.buf) > 0 {
+		capLen := len(q.buf)
+		for i := 0; i < q.size; i++ {
+			q.buf[(q.head+i)%capLen] = valueLogLedgerCatchupStep{}
+		}
+	}
+	q.buf = nil
+	q.head = 0
+	q.size = 0
+}
+
+func (q *valueLogLedgerCatchupDeque) at(i int) *valueLogLedgerCatchupStep {
+	return &q.buf[(q.head+i)%len(q.buf)]
+}
+
+func (q *valueLogLedgerCatchupDeque) pushBack(st valueLogLedgerCatchupStep) {
+	if len(q.buf) == 0 {
+		q.buf = make([]valueLogLedgerCatchupStep, valueLogSegmentLedgerMaxCatchupSteps)
+		q.head = 0
+		q.size = 0
+	}
+	q.buf[(q.head+q.size)%len(q.buf)] = st
+	q.size++
+}
+
+func (q *valueLogLedgerCatchupDeque) popFront() valueLogLedgerCatchupStep {
+	st := q.buf[q.head]
+	q.buf[q.head] = valueLogLedgerCatchupStep{}
+	q.head = (q.head + 1) % len(q.buf)
+	q.size--
+	if q.size == 0 {
+		q.head = 0
+	}
+	return st
+}
+
+// removeAfterMerge removes index idx+1 after merging at(idx) and at(idx+1)
+// into merged. For the common head merge (idx == 0), this writes merged into
+// at(1) and advances head in O(1) with zero suffix shifts.
+func (q *valueLogLedgerCatchupDeque) replaceMergedPair(idx int, merged valueLogLedgerCatchupStep) {
+	if idx == 0 {
+		*q.at(1) = merged
+		q.popFront()
+		return
+	}
+	if idx <= q.size/2 {
+		// Shift the shorter prefix [0..idx-1] right by 1 into [1..idx] and popFront.
+		*q.at(idx + 1) = merged
+		for k := idx; k > 0; k-- {
+			*q.at(k) = *q.at(k - 1)
+		}
+		q.popFront()
+		return
+	}
+	// Shift the shorter suffix [idx+2..size-1] left by 1 and popBack.
+	*q.at(idx) = merged
+	for k := idx + 1; k < q.size-1; k++ {
+		*q.at(k) = *q.at(k + 1)
+	}
+	tail := (q.head + q.size - 1) % len(q.buf)
+	q.buf[tail] = valueLogLedgerCatchupStep{}
+	q.size--
 }
 
 type valueLogSegmentLedger struct {
@@ -316,7 +394,7 @@ type valueLogSegmentLedger struct {
 	minTrackedHistoryCommitSeq uint64
 	totals                     map[uint32]valueLogSegmentTotals
 	staged                     []valueLogSegmentLedgerStagedRetirement
-	catchup                    []valueLogLedgerCatchupStep
+	catchup                    valueLogLedgerCatchupDeque
 	catchupEntries             int
 	catchupRefsOnly            bool
 	nextSeedScanID             uint64
@@ -335,8 +413,8 @@ func (l *valueLogSegmentLedger) beginSeedScanInternal(protectCapture bool) *valu
 	l.nextSeedScanID++
 	id := l.nextSeedScanID
 	var minStart uint64
-	if n := len(l.catchup); n > 0 {
-		minStart = l.catchup[n-1].commitSeq + 1
+	if n := l.catchup.len(); n > 0 {
+		minStart = l.catchup.at(n-1).commitSeq + 1
 	}
 	l.seedScans = append(l.seedScans, valueLogSeedScanEntry{
 		id:                  id,
@@ -379,7 +457,7 @@ func (l *valueLogSegmentLedger) noteCatchupGap() {
 	if l.seedScanActive.Load() > 0 {
 		// Clear the stale prefix before the gap, but keep recording commits
 		// after the gap so newer concurrent seed scans can still catch up.
-		l.catchup = nil
+		l.catchup.clear()
 		l.catchupEntries = 0
 		l.catchupRefsOnly = false
 	}
@@ -755,13 +833,13 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 
 	var startIdx, endIdx int
 	if viewCommitSeq > seedBasis.commitSeq {
-		if len(l.catchup) == 0 {
+		if l.catchup.len() == 0 {
 			return false
 		}
 		// Verify a gap-free contiguous chain from seedBasis.commitSeq -> viewCommitSeq.
 		startIdx = -1
-		for i := range l.catchup {
-			if l.catchup[i].startCommitSeq == seedBasis.commitSeq+1 {
+		for i := 0; i < l.catchup.len(); i++ {
+			if l.catchup.at(i).startCommitSeq == seedBasis.commitSeq+1 {
 				startIdx = i
 				break
 			}
@@ -773,8 +851,8 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 		expectUser := seedBasis.userRootPageID
 		expectSys := seedBasis.systemRootPageID
 		endIdx = startIdx
-		for i := startIdx; i < len(l.catchup); i++ {
-			st := l.catchup[i]
+		for i := startIdx; i < l.catchup.len(); i++ {
+			st := *l.catchup.at(i)
 			if st.startCommitSeq > viewCommitSeq {
 				break
 			}
@@ -876,7 +954,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 			staged:                     append([]valueLogSegmentLedgerStagedRetirement(nil), nextStaged...),
 		}
 		for i := startIdx; i < endIdx; i++ {
-			tmp.replayCatchupStepLocked(l.catchup[i])
+			tmp.replayCatchupStepLocked(*l.catchup.at(i))
 			if !tmp.valid {
 				return false
 			}
@@ -916,7 +994,7 @@ func (l *valueLogSegmentLedger) seedAndCatchUpWithRecoverable(
 	l.version++
 
 	for i := startIdx; i < endIdx; i++ {
-		l.replayCatchupStepLocked(l.catchup[i])
+		l.replayCatchupStepLocked(*l.catchup.at(i))
 		if !l.valid {
 			if prevValid {
 				l.valid = prevValid
@@ -1329,7 +1407,7 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 		if idx == nil || delta == nil {
 			// Gap in the delta stream: drop the discontinuous prefix but keep
 			// recording subsequent commits so newer seed scans can still catch up.
-			l.catchup = nil
+			l.catchup.clear()
 			l.catchupEntries = 0
 			l.catchupRefsOnly = false
 		} else {
@@ -1338,20 +1416,21 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 			if includeBytes {
 				estEntries = delta.estimatedLedgerCatchupEntries()
 			}
-			if (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.catchupRefsOnly {
+			if (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) && !l.catchupRefsOnly {
 				// Strip byte detail from all already-buffered steps and switch
 				// the chain to refs-only so cumulative grouped frame detail or
 				// long cold scans never drop GC's reference catch-up chain.
 				refTotal := 0
-				for i := range l.catchup {
-					if l.catchup[i].delta != nil {
-						l.catchup[i].delta.stripByteDetailsForLedgerCatchup()
-						re := l.catchup[i].delta.estimatedLedgerCatchupRefEntries()
-						l.catchup[i].entries = re
+				for i := 0; i < l.catchup.len(); i++ {
+					st := l.catchup.at(i)
+					if st.delta != nil {
+						st.delta.stripByteDetailsForLedgerCatchup()
+						re := st.delta.estimatedLedgerCatchupRefEntries()
+						st.entries = re
 						refTotal += re
-					} else if l.catchup[i].coalesced != nil {
-						re := len(l.catchup[i].coalesced.entries)
-						l.catchup[i].entries = re
+					} else if st.coalesced != nil {
+						re := len(st.coalesced.entries)
+						st.entries = re
 						refTotal += re
 					}
 				}
@@ -1360,11 +1439,11 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 				includeBytes = false
 				estEntries = delta.estimatedLedgerCatchupRefEntries()
 			}
-			// Coalesce oldest contiguous head steps in refs-only mode before
-			// evicting so cold GC scans survive arbitrarily many concurrent
-			// commits while memory stays strictly O(active_segments).
+			// Coalesce oldest contiguous unprotected steps in refs-only mode
+			// before evicting so cold GC scans survive arbitrarily many
+			// concurrent commits while memory stays strictly O(active_segments).
 			if estEntries > valueLogSegmentLedgerMaxCatchupEntries {
-				l.catchup = nil
+				l.catchup.clear()
 				l.catchupEntries = 0
 			} else {
 				newStep := valueLogLedgerCatchupStep{
@@ -1378,10 +1457,10 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					delta:          delta.cloneForLedgerCatchup(includeBytes),
 					entries:        estEntries,
 				}
-				for len(l.catchup) >= 2 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+				for l.catchup.len() >= 2 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
 					mergeIdx := -1
-					for i := 0; i < len(l.catchup)-1; i++ {
-						if l.isCatchupBoundaryProtectedLocked(l.catchup[i+1]) {
+					for i := 0; i < l.catchup.len()-1; i++ {
+						if l.isCatchupBoundaryProtectedLocked(*l.catchup.at(i + 1)) {
 							continue
 						}
 						mergeIdx = i
@@ -1390,43 +1469,43 @@ func (db *DB) advanceValueLogSegmentLedgerLocked(
 					if mergeIdx < 0 {
 						break
 					}
-					prevEntries := l.catchup[mergeIdx].entries + l.catchup[mergeIdx+1].entries
-					if !coalesceValueLogLedgerCatchupSteps(&l.catchup[mergeIdx], l.catchup[mergeIdx+1]) {
+					first := *l.catchup.at(mergeIdx)
+					second := *l.catchup.at(mergeIdx + 1)
+					prevEntries := first.entries + second.entries
+					if !coalesceValueLogLedgerCatchupSteps(&first, second) {
 						break
 					}
-					l.catchupEntries = l.catchupEntries - prevEntries + l.catchup[mergeIdx].entries
-					copy(l.catchup[mergeIdx+1:], l.catchup[mergeIdx+2:])
-					l.catchup[len(l.catchup)-1] = valueLogLedgerCatchupStep{}
-					l.catchup = l.catchup[:len(l.catchup)-1]
-					if l.catchup[mergeIdx].entries > valueLogSegmentLedgerMaxCatchupEntries {
+					l.catchup.replaceMergedPair(mergeIdx, first)
+					l.catchupEntries = l.catchupEntries - prevEntries + first.entries
+					if first.entries > valueLogSegmentLedgerMaxCatchupEntries {
 						break
 					}
 				}
 				// If a single head step plus the incoming step would still
 				// exceed the entry cap, coalesce directly into head when the
 				// incoming boundary is not protected by an active scan.
-				if len(l.catchup) == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.isCatchupBoundaryProtectedLocked(newStep) {
-					prevHead := l.catchup[0].entries
-					if coalesceValueLogLedgerCatchupSteps(&l.catchup[0], newStep) {
-						l.catchupEntries = l.catchupEntries - prevHead + l.catchup[0].entries
-						if l.catchup[0].entries <= valueLogSegmentLedgerMaxCatchupEntries {
-							newStep.indexID = 0 // consumed into l.catchup[0]
+				if l.catchup.len() == 1 && l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries && !l.isCatchupBoundaryProtectedLocked(newStep) {
+					head := l.catchup.at(0)
+					prevHead := head.entries
+					if coalesceValueLogLedgerCatchupSteps(head, newStep) {
+						l.catchupEntries = l.catchupEntries - prevHead + head.entries
+						if head.entries <= valueLogSegmentLedgerMaxCatchupEntries {
+							newStep.indexID = 0 // consumed into head
 						}
 					}
 				}
 				if newStep.indexID != 0 {
-					for len(l.catchup) > 0 && (len(l.catchup) >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
-						l.catchupEntries -= l.catchup[0].entries
-						l.catchup[0] = valueLogLedgerCatchupStep{}
-						l.catchup = l.catchup[1:]
+					for l.catchup.len() > 0 && (l.catchup.len() >= valueLogSegmentLedgerMaxCatchupSteps || l.catchupEntries+estEntries > valueLogSegmentLedgerMaxCatchupEntries) {
+						evicted := l.catchup.popFront()
+						l.catchupEntries -= evicted.entries
 					}
 					if l.catchupEntries < 0 {
 						l.catchupEntries = 0
 					}
 					l.catchupEntries += estEntries
-					l.catchup = append(l.catchup, newStep)
+					l.catchup.pushBack(newStep)
 				} else if l.catchupEntries > valueLogSegmentLedgerMaxCatchupEntries {
-					l.catchup = nil
+					l.catchup.clear()
 					l.catchupEntries = 0
 				}
 			}

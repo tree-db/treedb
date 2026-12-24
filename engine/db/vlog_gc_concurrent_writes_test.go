@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -408,4 +409,64 @@ func TestCaptureRecoverableRootSetLockingPublishPrepare_WaitsForSlowPublisherWit
 	case <-time.After(5 * time.Second):
 		t.Fatal("capture timed out after slow publisher released durablePublishMu")
 	}
+}
+
+func TestCaptureRecoverableRootSetLockingPublishPrepare_CancelsWhileReaderHoldsGate(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	// Hold a read slot on publishPrepareMu so exclusive gate acquisition blocks.
+	database.publishPrepareMu.RLock()
+	readerHeld := true
+	releaseReader := func() {
+		if readerHeld {
+			readerHeld = false
+			database.publishPrepareMu.RUnlock()
+		}
+	}
+	defer releaseReader()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	database.maintenanceMu.Lock()
+	set, capErr := database.captureRecoverableRootSetLockingPublishPrepare(ctx)
+	database.maintenanceMu.Unlock()
+	if set != nil {
+		database.publishPrepareMu.Unlock()
+		set.Release()
+		t.Fatal("expected captureRecoverableRootSetLockingPublishPrepare to cancel while reader held gate")
+	}
+	if !errors.Is(capErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", capErr)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("capture blocked %v after context deadline", elapsed)
+	}
+
+	// Verify writerWaiting was cleaned up so fresh readers are not blocked while
+	// the existing reader still holds the gate.
+	readerDone := make(chan struct{})
+	go func() {
+		database.publishPrepareMu.RLock()
+		database.publishPrepareMu.RUnlock()
+		close(readerDone)
+	}()
+	select {
+	case <-readerDone:
+	case <-time.After(2 * time.Second):
+		releaseReader()
+		<-readerDone
+		t.Fatal("fresh reader blocked after cancelled LockContext waiter")
+	}
+	releaseReader()
 }

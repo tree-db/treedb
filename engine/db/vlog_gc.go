@@ -380,6 +380,15 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	}
 	defer unlockPublishPrepare()
 
+	var finalDurableHeld bool
+	releaseFinalDurable := func() {
+		if finalDurableHeld {
+			db.durablePublishMu.Unlock()
+			finalDurableHeld = false
+		}
+	}
+	defer releaseFinalDurable()
+
 	runPostValueLogGCHook := func() error {
 		if opts.DryRun {
 			return nil
@@ -561,11 +570,16 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 									} else {
 										revalErr = ErrRecoverableRootSetStale
 									}
-									releaseFastPathDurable()
 									if revalErr == nil {
+										// Transfer the granted durable turn directly to
+										// candidate classification and final validation so a
+										// queued publisher cannot slip in before MarkZombie.
+										fastPathDurableHeld = false
+										finalDurableHeld = true
 										publishPrepareLocked = true
 										break
 									}
+									releaseFastPathDurable()
 									db.publishPrepareMu.Unlock()
 									recoverableRoots.Release()
 									recoverableRoots = nil
@@ -979,14 +993,6 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 	var candidates map[uint32]candidate
 	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
 	didDirectoryRefresh := false
-	finalDurableHeld := false
-	releaseFinalDurable := func() {
-		if finalDurableHeld {
-			db.durablePublishMu.Unlock()
-			finalDurableHeld = false
-		}
-	}
-	defer releaseFinalDurable()
 
 	// Re-run candidate classification if final durable-root revalidation had to
 	// release and reacquire publishPrepareMu due to durable contention. We keep
@@ -1318,9 +1324,12 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 			releaseFinalDurable()
 			break
 		}
+		if hook := db.testValueLogGCBeforeRevalidateHook; hook != nil {
+			hook()
+		}
 		if finalDurableHeld {
 			// We already hold both publishPrepareMu and our granted FIFO
-			// durablePublishMu turn across reclassification; validate directly
+			// durablePublishMu turn across classification; validate directly
 			// and release the durable turn before MarkZombie.
 			if !observedOnly && scannedSeq != 0 && db.currentCommitSeq() != scannedSeq {
 				releaseFinalDurable()
@@ -1343,9 +1352,6 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions) (st
 		// during classification; eligible rewritten sources leave the current
 		// ValueLogSet here, while snapshot/resource pins retain their exact physical
 		// identities until every remaining reader releases them.
-		if hook := db.testValueLogGCBeforeRevalidateHook; hook != nil {
-			hook()
-		}
 		wasPublishPrepareLocked := publishPrepareLocked
 		publishPrepareLocked = false
 		droppedPrepareGate, heldDurable, err := db.revalidateRecoverableRootsForValueLogGC(ctx, recoverableRoots, wasPublishPrepareLocked, !observedOnly && scannedSeq != 0, scannedSeq, true, &revalContentionRetries)

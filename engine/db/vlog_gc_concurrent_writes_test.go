@@ -842,9 +842,10 @@ func TestValueLogGC_FinalRevalidateRootDriftRetriesAndReclaims(t *testing.T) {
 	if err := database.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	// Warm the ledger before GC so the first attempt uses the warm-ledger fast path.
-	if _, err := database.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
-		t.Fatalf("CompactStoragePlan: %v", err)
+	// Invalidate the ledger so GC uses the cold-scan path where durablePublishMu
+	// is released across the reachability scan and re-checked at final validation.
+	if l := database.valueLogSegmentLedger(); l != nil {
+		l.invalidate()
 	}
 
 	// On the first final-revalidation attempt, launch a real serialized batch
@@ -908,5 +909,104 @@ func TestValueLogGC_FinalRevalidateRootDriftRetriesAndReclaims(t *testing.T) {
 	}
 	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
 		t.Fatalf("dead segment %s still exists after ValueLogGC retry: err=%v", deadPath, err)
+	}
+}
+
+func TestValueLogGC_WarmLedgerKeepsDurableTurnThroughFinalValidation(t *testing.T) {
+	dir := t.TempDir()
+	opts := leafGenerationPackPublicationTestOptions(dir)
+	opts.CommandWAL = true
+	opts.Durability = DurabilityDurable
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, database)
+
+	appendPointersInNewSegment(t, database.dir, 0, 1, 10_000, 2, func(i int) []byte {
+		return []byte(fmt.Sprintf("warm-turn-dead-%d", i))
+	})
+	deadPath := filepath.Join(ValueLogDirPath(database.dir), "value-l0-000001.log")
+	livePtr := appendPointersInNewSegment(t, database.dir, 0, 2, 20_000, 1, func(int) []byte {
+		return []byte("warm-turn-live")
+	})[0]
+	appendPointersInNewSegment(t, database.dir, 0, 3, 30_000, 1, func(int) []byte {
+		return []byte("warm-turn-active")
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	setValueLogPointer(t, database, []byte("live-key"), livePtr)
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if _, err := database.ValueLogGC(context.Background(), ValueLogGCOptions{DryRun: true}); err != nil {
+		t.Fatalf("warm ValueLogGC(DryRun): %v", err)
+	}
+
+	var refScans atomic.Int64
+	restoreScan := registerScanValueLogRefCountsHook(func() {
+		refScans.Add(1)
+	})
+	defer restoreScan()
+
+	// Launch a serialized publisher while warm-ledger GC is classifying
+	// candidates; because warm GC retains its durable turn through final
+	// validation, the publisher must queue behind GC rather than taking
+	// durablePublishMu and forcing a reclassification or stale deferral.
+	var hookCalls atomic.Int64
+	writerDone := make(chan error, 1)
+	database.testValueLogGCBeforeRevalidateHook = func() {
+		if hookCalls.Add(1) != 1 {
+			return
+		}
+		go func() {
+			b := database.NewBatch().(*Batch)
+			err := b.Set([]byte("queued-behind-warm-gc"), []byte("val"))
+			if err == nil {
+				var intent *commandWALBatchIntent
+				intent, err = database.prepareRawKVCommandWALIntent(b, true)
+				if err == nil {
+					defer releaseUnassignedCommandWALIntent(intent)
+					err = b.writeSerialized(true, intent, 0, nil)
+				}
+			}
+			_ = b.Close()
+			writerDone <- err
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			database.durablePublishMu.mu.Lock()
+			held := database.durablePublishMu.locked
+			waiters := len(database.durablePublishMu.waiters)
+			database.durablePublishMu.mu.Unlock()
+			if held && waiters > 0 {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	defer func() { database.testValueLogGCBeforeRevalidateHook = nil }()
+
+	stats, gcErr := database.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if hookCalls.Load() > 0 {
+		if wErr := <-writerDone; wErr != nil {
+			t.Fatalf("queued serialized writer: %v", wErr)
+		}
+	}
+	if gcErr != nil {
+		t.Fatalf("warm-ledger ValueLogGC failed with queued publisher: %v (stats=%+v)", gcErr, stats)
+	}
+	if got := hookCalls.Load(); got != 1 {
+		t.Fatalf("expected single warm-ledger validation pass without reclassification/retry, got %d", got)
+	}
+	if got := refScans.Load(); got != 0 {
+		t.Fatalf("expected 0 cold ref scans on warm-ledger GC, got %d", got)
+	}
+	if stats.SegmentsDeleted != 1 {
+		t.Fatalf("SegmentsDeleted=%d want 1 (stats=%+v)", stats.SegmentsDeleted, stats)
+	}
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("dead segment %s still exists after warm-ledger ValueLogGC: err=%v", deadPath, err)
 	}
 }

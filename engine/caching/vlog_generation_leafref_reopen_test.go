@@ -1164,15 +1164,22 @@ func TestCachedGenerationalMaintenance_DirectPointersSeedPhaseLarge_WALOn(t *tes
 		t.Fatalf("checkpoint: %v", err)
 	}
 
-	pinned, unpin := pinPointerProjectionBackend(backend)
-	after, err := tryCollectBackendLiveFileCounts(t, pinned)
-	if err != nil {
-		unpin()
-		t.Fatalf("post-checkpoint iterator error: %v", err)
-	}
-	if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
-		sources := collectBackendLiveFileSources(t, pinned)
-		unpin()
+	missingIDs, sources := func() ([]uint32, backendLiveFileSources) {
+		pinned, unpin := pinPointerProjectionBackend(backend)
+		defer unpin()
+		after, err := tryCollectBackendLiveFileCounts(t, pinned)
+		if err != nil {
+			t.Fatalf("post-checkpoint iterator error: %v", err)
+		}
+		if missingIDs := liveFileIDsMissingFromSet(pinned, after); len(missingIDs) != 0 {
+			return missingIDs, collectBackendLiveFileSources(t, pinned)
+		}
+		if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
+			t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
+		}
+		return nil, backendLiveFileSources{}
+	}()
+	if len(missingIDs) != 0 {
 		type sourceKind struct {
 			id           uint32
 			direct       int
@@ -1206,11 +1213,6 @@ func TestCachedGenerationalMaintenance_DirectPointersSeedPhaseLarge_WALOn(t *tes
 		}
 		t.Fatalf("post-checkpoint backend references file IDs missing from current set: %v (sample=%+v rewrite_runs=%d gc_runs=%d retained=%v)", missingIDs[:min(8, len(missingIDs))], sample, db.vlogGenerationRewriteRuns.Load(), db.vlogGenerationGCRuns.Load(), db.valueLogRetainedPaths())
 	}
-	if missing := missingLeafRefPaths(dir, after); len(missing) != 0 {
-		unpin()
-		t.Fatalf("post-checkpoint backend references missing value-log files: %v", missing[:min(8, len(missing))])
-	}
-	unpin()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)

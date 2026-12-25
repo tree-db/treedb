@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -163,6 +164,14 @@ func TestW9_1434_EvalMultiDMLJoinWithRCLock_AllLockedAndRefreshParity(t *testing
 	if err != nil {
 		t.Fatalf("BeginTx holder: %v", err)
 	}
+	// Explicitly acquire an exclusive row lock on id=5 (the plain increment below
+	// takes the lock-free commutative delta-rebase path) so txWaiter blocks until
+	// txHolder commits.
+	var lockedID int64
+	if err := txHolder.QueryRowContext(ctx, `SELECT id FROM accounts WHERE id = 5 FOR UPDATE`).Scan(&lockedID); err != nil {
+		_ = txHolder.Rollback()
+		t.Fatalf("holder SELECT FOR UPDATE: %v", err)
+	}
 	if _, err := txHolder.ExecContext(ctx, `UPDATE accounts SET balance = balance + 500 WHERE id = 5`); err != nil {
 		_ = txHolder.Rollback()
 		t.Fatalf("holder UPDATE: %v", err)
@@ -188,12 +197,24 @@ func TestW9_1434_EvalMultiDMLJoinWithRCLock_AllLockedAndRefreshParity(t *testing
 		t.Fatalf("holder INSERT 99: %v", err)
 	}
 
+	waiterStarted := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
+		close(waiterStarted)
 		// Non-inc SET expression forces evalMultiDMLJoinWithRCLock (not RC delta rebase).
 		_, err := txWaiter.ExecContext(ctx, `UPDATE accounts SET balance = v.target FROM (VALUES (5, 7777), (99, 8888)) AS v(id, target) WHERE accounts.id = v.id`)
 		done <- err
 	}()
+	<-waiterStarted
+	// Confirm txWaiter has evaluated its initial join and blocked on txHolder's lock on id=5
+	// before committing txHolder (matches sql/update_rc_locking_test.go handshake).
+	select {
+	case err := <-done:
+		_ = txHolder.Rollback()
+		_ = txWaiter.Rollback()
+		t.Fatalf("waiter UPDATE did not block on holder row lock: err=%v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 
 	// Commit holder so waiter wakes, refreshes snapshot, and retries join restricted to origCandSet={5}.
 	if err := txHolder.Commit(); err != nil {
@@ -227,7 +248,7 @@ func TestW9_1434_CommitTimeRebase_TxMaterializerReuseAndNewTemplateRefresh(t *te
 	_, _, db := w9_1434_openNativeCOWDB(t)
 	ctx := context.Background()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT, meta JSONB)`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
 	const numAccounts = 64
@@ -276,19 +297,29 @@ func TestW9_1434_CommitTimeRebase_TxMaterializerReuseAndNewTemplateRefresh(t *te
 		_ = tx2.Rollback()
 		t.Fatalf("tx2 UPDATE: %v", err)
 	}
-	// Introduce a new template shape on id=1 in tx1 before committing tx1.
-	if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET note = 'new_template_shape' WHERE id = 1`); err != nil {
+	// Introduce a genuinely new nested JSON template shape on id=1 in tx1 before committing tx1
+	// so tx2's cached pre-commit materializer hits template-not-found and exercises
+	// replaceOrReuseRegisteredTxMaterializer during tx2.Commit().
+	if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET note = 'new_template_shape', meta = '{"w9_4_brand_new_tpl":{"deep":7,"arr":[1,2,3]}}' WHERE id = 1`); err != nil {
 		_ = tx1.Rollback()
 		_ = tx2.Rollback()
-		t.Fatalf("tx1 UPDATE note: %v", err)
+		t.Fatalf("tx1 UPDATE note/meta: %v", err)
 	}
 	if err := tx1.Commit(); err != nil {
 		_ = tx2.Rollback()
 		t.Fatalf("tx1 Commit: %v", err)
 	}
 	// tx2 commits after tx1, triggering commit-time rebase on all 64 rows (including id=1's new template).
+	reusesBefore := txMaterializerReuseHits.Load()
+	replacesBefore := txMatReplaceCount.Load()
 	if err := tx2.Commit(); err != nil {
 		t.Fatalf("tx2 Commit: %v", err)
+	}
+	if gotReuses := txMaterializerReuseHits.Load() - reusesBefore; gotReuses < numAccounts {
+		t.Fatalf("commit-time rebase txMaterializerReuseHits delta = %d, want >= %d", gotReuses, numAccounts)
+	}
+	if gotReplaces := txMatReplaceCount.Load() - replacesBefore; gotReplaces < 1 {
+		t.Fatalf("commit-time rebase txMatReplaceCount delta = %d, want >= 1 (stale template miss refresh not exercised)", gotReplaces)
 	}
 	if regLen := txMatRegistryLen(); regLen != 0 {
 		t.Fatalf("post-commit txMatRegistryLen = %d, want 0 (leaked materializer)", regLen)

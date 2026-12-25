@@ -3581,6 +3581,9 @@ func execUpdateInTx(
 						activeProjPaths = incPaths
 					} else if !ownStmtMat {
 						activeMat = lookupCachedTxMaterializer(tx, col)
+						if activeMat != nil {
+							txMaterializerReuseHits.Add(1)
+						}
 					}
 					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
 					if pErr != nil {

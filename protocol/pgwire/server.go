@@ -643,6 +643,15 @@ func cloneTxOptions(opts *stdsql.TxOptions) *stdsql.TxOptions {
 	return &cp
 }
 
+type reusableCancelSlot struct {
+	parent   context.Context
+	ctx      context.Context
+	cancel   context.CancelFunc
+	canceled bool
+}
+
+func noopActiveCancel() {}
+
 type connHandler struct {
 	srv               *Server
 	nc                net.Conn
@@ -703,8 +712,11 @@ type connHandler struct {
 	streamValidateFn func(cols []string, schema *collections.RowSchema) bool
 	streamEmitFn     func(vals []query.Value) error
 
-	activeMu     sync.Mutex
-	activeCancel context.CancelFunc
+	activeMu       sync.Mutex
+	activeCancel   context.CancelFunc
+	activeIsBatch  bool
+	connCancelSlot reusableCancelSlot
+	connBatchSlot  reusableCancelSlot
 }
 
 func (c *connHandler) databaseName() string {
@@ -751,7 +763,30 @@ func (c *connHandler) baseDatabaseCtx() context.Context {
 	c.dbCtx = ctx
 	c.dbCtxName = dbName
 	c.dbBatchCtx = tdbsql.WithImplicitBatch(ctx)
+	c.resetReusableCancelSlots()
+	if c.cachedQueryParent != nil {
+		c.cachedQueryParent = nil
+		c.cachedQueryCtx = nil
+		c.cachedQueryDB = ""
+		c.cachedQueryImplicitBatch = false
+	}
 	return ctx
+}
+
+func (c *connHandler) resetReusableCancelSlots() {
+	c.activeMu.Lock()
+	c1 := c.connCancelSlot.cancel
+	c2 := c.connBatchSlot.cancel
+	c.connCancelSlot = reusableCancelSlot{}
+	c.connBatchSlot = reusableCancelSlot{}
+	c.activeCancel = nil
+	c.activeMu.Unlock()
+	if c1 != nil {
+		c1()
+	}
+	if c2 != nil {
+		c2()
+	}
 }
 
 func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
@@ -763,18 +798,56 @@ func (c *connHandler) beginActiveCtxForBatch(implicitBatch bool) (context.Contex
 	if implicitBatch {
 		base = c.dbBatchCtx
 	}
-	ctx, cancel := context.WithCancel(base)
+	var staleCancel context.CancelFunc
 	c.activeMu.Lock()
-	c.activeCancel = cancel
+	slot := &c.connCancelSlot
+	if implicitBatch {
+		slot = &c.connBatchSlot
+	}
+	if slot.ctx == nil || slot.parent != base || slot.canceled || slot.ctx.Err() != nil {
+		staleCancel = slot.cancel
+		ctx, cancel := context.WithCancel(base)
+		*slot = reusableCancelSlot{
+			parent: base,
+			ctx:    ctx,
+			cancel: cancel,
+		}
+	}
+	ctx := slot.ctx
+	c.activeCancel = slot.cancel
+	c.activeIsBatch = implicitBatch
 	c.activeMu.Unlock()
+	if staleCancel != nil {
+		staleCancel()
+	}
 	c.activeCtx = ctx
 	c.activeCtxDB = c.dbCtxName
 	c.activeCtxImplicit = implicitBatch
-	return ctx, cancel
+	return ctx, noopActiveCancel
 }
 
 func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
-	if c.activeCtx != nil && c.cachedQueryParent == c.activeCtx {
+	var canceledCancel context.CancelFunc
+	var wasCanceled bool
+	c.activeMu.Lock()
+	c.activeCancel = nil
+	slot := &c.connCancelSlot
+	if c.activeIsBatch {
+		slot = &c.connBatchSlot
+	}
+	if slot.canceled || (slot.ctx != nil && slot.ctx.Err() != nil) {
+		wasCanceled = true
+		canceledCancel = slot.cancel
+		*slot = reusableCancelSlot{}
+	}
+	c.activeMu.Unlock()
+	if canceledCancel != nil {
+		canceledCancel()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if wasCanceled && c.activeCtx != nil && c.cachedQueryParent == c.activeCtx {
 		c.cachedQueryParent = nil
 		c.cachedQueryCtx = nil
 		c.cachedQueryDB = ""
@@ -783,10 +856,6 @@ func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
 	c.activeCtx = nil
 	c.activeCtxDB = ""
 	c.activeCtxImplicit = false
-	c.activeMu.Lock()
-	c.activeCancel = nil
-	c.activeMu.Unlock()
-	cancel()
 }
 
 func (c *connHandler) ensureStreamCallbacks() {
@@ -813,6 +882,14 @@ func (c *connHandler) ensureStreamCallbacks() {
 func (c *connHandler) cancelActiveQuery() {
 	c.activeMu.Lock()
 	cancel := c.activeCancel
+	if cancel != nil {
+		c.activeCancel = nil
+		if c.activeIsBatch {
+			c.connBatchSlot.canceled = true
+		} else {
+			c.connCancelSlot.canceled = true
+		}
+	}
 	c.activeMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -963,6 +1040,7 @@ func (c *connHandler) releaseSessionAdvisoryLocks() {
 
 func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
+	c.resetReusableCancelSlots()
 	c.closeAllPortals()
 	for _, ps := range c.stmts {
 		ps.release()

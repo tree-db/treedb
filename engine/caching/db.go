@@ -6289,6 +6289,9 @@ func (db *DB) PruneRetainedValueLogsForMaintenanceWithProgress(ctx context.Conte
 		if err := db.waitForRetainedValueLogPruneContext(ctx); err != nil {
 			return false, err
 		}
+		if !db.hasClosedNonActiveRetainedOrdinaryValueLogs() {
+			return false, ctx.Err()
+		}
 		if stats, ran := db.runRetainedValueLogPruneInlineWithContext(ctx, true, nil); ran {
 			return stats.RemovedSegments > 0 || stats.ZombieMarkedSegments > 0, ctx.Err()
 		}
@@ -6309,6 +6312,52 @@ func (db *DB) PruneRetainedValueLogsForMaintenanceWithProgress(ctx context.Conte
 			return false, ctx.Err()
 		}
 	}
+}
+
+func (db *DB) hasClosedNonActiveRetainedOrdinaryValueLogs() bool {
+	if db == nil || !db.valueLogEnabled() {
+		return false
+	}
+	db.valueLogMu.Lock()
+	if len(db.valueLogRetain) == 0 {
+		db.valueLogMu.Unlock()
+		return false
+	}
+	var ordinaryRetained []string
+	for path := range db.valueLogRetain {
+		if path == "" || db.isLeafValueLogPath(path) {
+			continue
+		}
+		ordinaryRetained = append(ordinaryRetained, path)
+	}
+	db.valueLogMu.Unlock()
+	if len(ordinaryRetained) == 0 {
+		return false
+	}
+	active := make(map[string]struct{}, len(db.lanes)+1)
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		l.vlogMu.Lock()
+		p := l.vlogPath
+		l.vlogMu.Unlock()
+		if p != "" && !db.isLeafValueLogPath(p) {
+			active[p] = struct{}{}
+		}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		l.vlogMu.Lock()
+		p := l.vlogPath
+		l.vlogMu.Unlock()
+		if p != "" && !db.isLeafValueLogPath(p) {
+			active[p] = struct{}{}
+		}
+	}
+	for _, path := range ordinaryRetained {
+		if _, isActive := active[path]; !isActive {
+			return true
+		}
+	}
+	return false
 }
 
 // PruneMissingRetainedValueLogs removes retained value-log tracking entries

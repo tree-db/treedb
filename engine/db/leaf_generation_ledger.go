@@ -893,6 +893,22 @@ func (l *leafGenerationLedger) resolvePtrOffLock(
 	recordLen := ptr.RecordLength()
 	if ptr.IsGrouped() {
 		vptr := ptr.ValuePtr()
+		subIdx := ptr.GroupedSubIndex()
+		if recordLen != 0 && vlogSet != nil {
+			if f := vlogSet.Files[vptr.FileID]; f != nil {
+				fidx := f.LeafFrameIndex()
+				if fidx == nil && f.File != nil && !f.IsRemote() {
+					fidx, _ = db.ensureLeafGenerationFrameIndexForFile(context.Background(), f)
+				}
+				if fidx != nil {
+					if meta, found := fidx.Lookup(ptr.Offset, recordLen); found && meta.Grouped && subIdx < meta.K {
+						if share, shareOK := meta.ByteShare(subIdx); shareOK {
+							return genID, int64(share), true
+						}
+					}
+				}
+			}
+		}
 		key, err := groupedRecordKeyForPtr(vptr)
 		if err != nil {
 			return 0, 0, false

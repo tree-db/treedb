@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
 )
@@ -1122,20 +1123,87 @@ func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts Compac
 		}
 
 		basis := db.captureCompactStorageProtectedBasis(opts)
+		extraProtectedRoots, extraProtectedSystemRoots := filterExtraProtectedRootsForSnapshot(snap, basis.rootIDs, basis.systemRootIDs)
+		hasExtraProtectedRoots := len(extraProtectedRoots) > 0 || len(extraProtectedSystemRoots) > 0
 		set := snap.state.ValueLogSet
 
-		if set != nil && db.valueLogRefTracker != nil {
-			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(snap.state.CommitSeq, snap.idx.id); ok {
-				valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, refs, basis.paths)
-				if err != nil {
-					return stats, false, err
+		var (
+			vlogRefs          map[uint32]struct{}
+			haveVlogRefs      bool
+			vlogLiveBytes     map[uint32]int64
+			vlogLiveCopyBytes map[uint32]int64
+			haveVlogLiveBytes bool
+		)
+		if set != nil && !hasExtraProtectedRoots {
+			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+				if vlogBasis, ok := captureValueLogSegmentLedgerBasis(snap); ok {
+					if refs, liveBytes, liveCopyBytes, planOK := vlogLedger.lookupPlanTotals(db, vlogBasis, set); planOK {
+						vlogRefs = refs
+						haveVlogRefs = true
+						vlogLiveBytes = liveBytes
+						vlogLiveCopyBytes = liveCopyBytes
+						haveVlogLiveBytes = true
+					} else if refs, refOK := vlogLedger.lookupReferencedSet(db, vlogBasis); refOK {
+						vlogRefs = refs
+						haveVlogRefs = true
+					}
 				}
-				stats.ValueLogGC = valueGC
-				debt.ValueLogGCSegments = valueGC.SegmentsEligible
-				debt.ValueLogGCBytes = valueGC.BytesEligible
-				debt.RemoteImmutableSkippedSegments += valueGC.RemoteImmutableSkippedSegments
-				debt.RemoteImmutableSkippedBytes += valueGC.RemoteImmutableSkippedBytes
 			}
+		}
+		if !haveVlogRefs && set != nil && !hasExtraProtectedRoots && db.valueLogRefTracker != nil {
+			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(snap.state.CommitSeq, snap.idx.id); ok {
+				vlogRefs = refs
+				haveVlogRefs = true
+			}
+		}
+		if set != nil && haveVlogLiveBytes {
+			rewritePlanOpts := compactStorageRewritePlanOptions(opts, basis.paths)
+			rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
+			// Never probe value_vlog frames on disk for codec upgrades on the
+			// metadata-only path.
+			rewritePlanOpts.CodecUpgradeToZSTD = false
+			rewritePlanOpts.promotionIntent = nil
+			rewritePlanOpts.coalesceCopyBytesByID = vlogLiveCopyBytes
+			rewritePlan, _, selectionFileSizes, _, err := db.compactStorageRewritePlanFromAuditWithActive(
+				ctx,
+				rewritePlanOpts,
+				set,
+				vlogLiveBytes,
+			)
+			if err != nil {
+				return stats, false, err
+			}
+			stats.ValueLogRewritePlan = rewritePlan
+			debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected
+			debt.ValueLogRewriteBytes = rewritePlan.SelectedBytesStale
+			if debt.ValueLogRewriteBytes == 0 {
+				debt.ValueLogRewriteBytes = rewritePlan.SelectedBytesTotal
+			}
+			valueGC, err := db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, vlogRefs, basis.paths, selectionFileSizes)
+			if err != nil {
+				return stats, false, err
+			}
+			stats.ValueLogGC = valueGC
+			debt.ValueLogGCSegments = valueGC.SegmentsEligible
+			debt.ValueLogGCBytes = valueGC.BytesEligible
+			fencedValueLogIDs, fencedValueLogBytes := db.compactStorageFencedUnreferencedFromAudit(opts, set, vlogRefs, basis.paths)
+			debt.ValueLogGCSegments += len(fencedValueLogIDs)
+			debt.ValueLogGCBytes += fencedValueLogBytes
+			debt.RemoteImmutableSkippedSegments += valueGC.RemoteImmutableSkippedSegments
+			debt.RemoteImmutableSkippedBytes += valueGC.RemoteImmutableSkippedBytes
+		} else if set != nil && haveVlogRefs {
+			valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, vlogRefs, basis.paths)
+			if err != nil {
+				return stats, false, err
+			}
+			stats.ValueLogGC = valueGC
+			debt.ValueLogGCSegments = valueGC.SegmentsEligible
+			debt.ValueLogGCBytes = valueGC.BytesEligible
+			fencedValueLogIDs, fencedValueLogBytes := db.compactStorageFencedUnreferencedFromAudit(opts, set, vlogRefs, basis.paths)
+			debt.ValueLogGCSegments += len(fencedValueLogIDs)
+			debt.ValueLogGCBytes += fencedValueLogBytes
+			debt.RemoteImmutableSkippedSegments += valueGC.RemoteImmutableSkippedSegments
+			debt.RemoteImmutableSkippedBytes += valueGC.RemoteImmutableSkippedBytes
 		}
 
 		if db.indexOuterLeavesInValueLog && snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
@@ -1144,49 +1212,67 @@ func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts Compac
 					debt.LeafSealedGenerations++
 				}
 			}
-			if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(snap.state); cacheable {
-				if len(basis.rootIDs) > 0 || len(basis.systemRootIDs) > 0 {
-					cacheKey.protectedRoots = leafGenerationProtectedRootsHash(basis.rootIDs, basis.systemRootIDs)
+			var (
+				liveScan   leafGenerationLiveScanStats
+				haveLeafOK bool
+			)
+			if !hasExtraProtectedRoots {
+				if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
+					if leafBasis, ok := captureLeafGenerationLedgerBasis(snap, snap.state.LeafGenerations.sourceManifest); ok {
+						liveScan, haveLeafOK = leafLedger.lookupPlanTotals(db, leafBasis)
+					}
 				}
-				if liveScan, ok := db.loadCachedLeafGenerationLiveStats(cacheKey); ok {
-					debt.LeafGenerationStatsKnown = true
-					metaInput := &compactStorageAuditInput{
-						db:                     db,
-						snap:                   snap,
-						manifest:               snap.state.LeafGenerations.sourceManifest,
-						protectedPaths:         basis.paths,
-						protectedRootIDs:       basis.rootIDs,
-						protectedSystemRootIDs: basis.systemRootIDs,
-						protectedBasis:         basis,
+			}
+			if !haveLeafOK {
+				if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(snap.state); cacheable {
+					if hasExtraProtectedRoots {
+						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(extraProtectedRoots, extraProtectedSystemRoots)
 					}
-					leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, basis.rootIDs, basis.systemRootIDs)
-					leafPlanOpts := leafGenerationPackFromPlanPlanOptions(leafPackOpts)
-					// Never probe leaf_vlog frames for codec upgrades on the
-					// metadata-only path.
-					leafPlanOpts.repackCodecUpgradeToZSTD = false
-					leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafPlanOpts, metaInput, liveScan)
-					if err != nil {
-						return stats, false, err
+					liveScan, haveLeafOK = db.loadCachedLeafGenerationLiveStats(cacheKey)
+					if !haveLeafOK && (len(basis.rootIDs) > 0 || len(basis.systemRootIDs) > 0) {
+						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(basis.rootIDs, basis.systemRootIDs)
+						liveScan, haveLeafOK = db.loadCachedLeafGenerationLiveStats(cacheKey)
 					}
-					stats.LeafGenerationPlan = leafPlan
-					leafPackGenerations, leafPackBytes, err := compactStorageLeafPackDebtFromPlan(leafPlan, leafPackOpts)
-					if err != nil {
-						return stats, false, err
-					}
-					debt.LeafPackGenerations = leafPackGenerations
-					debt.LeafPackBytes = leafPackBytes
+				}
+			}
+			if haveLeafOK {
+				debt.LeafGenerationStatsKnown = true
+				metaInput := &compactStorageAuditInput{
+					db:                     db,
+					snap:                   snap,
+					manifest:               snap.state.LeafGenerations.sourceManifest,
+					protectedPaths:         basis.paths,
+					protectedRootIDs:       basis.rootIDs,
+					protectedSystemRootIDs: basis.systemRootIDs,
+					protectedBasis:         basis,
+				}
+				leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, basis.rootIDs, basis.systemRootIDs)
+				leafPlanOpts := leafGenerationPackFromPlanPlanOptions(leafPackOpts)
+				// Never probe leaf_vlog frames for codec upgrades on the
+				// metadata-only path.
+				leafPlanOpts.repackCodecUpgradeToZSTD = false
+				leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafPlanOpts, metaInput, liveScan)
+				if err != nil {
+					return stats, false, err
+				}
+				stats.LeafGenerationPlan = leafPlan
+				leafPackGenerations, leafPackBytes, err := compactStorageLeafPackDebtFromPlan(leafPlan, leafPackOpts)
+				if err != nil {
+					return stats, false, err
+				}
+				debt.LeafPackGenerations = leafPackGenerations
+				debt.LeafPackBytes = leafPackBytes
 
-					leafGC, err := db.compactStorageLeafGenerationGCFromAudit(ctx, metaInput, liveScan)
-					if err != nil {
-						return stats, false, err
-					}
-					stats.LeafGenerationGC = leafGC
-					debt.LeafGCGenerations = leafGC.GenerationsEligible
-					debt.LeafGCBytes = leafGC.BytesEligible
-					debt.RemoteImmutableSkippedSegments += leafGC.RemoteImmutableSkippedGenerations
-					debt.RemoteImmutableSkippedBytes += leafGC.RemoteImmutableSkippedBytes
-					compactStorageApplyLeafGenerationIndexDebt(&debt, leafGC)
+				leafGC, err := db.compactStorageLeafGenerationGCFromAudit(ctx, metaInput, liveScan)
+				if err != nil {
+					return stats, false, err
 				}
+				stats.LeafGenerationGC = leafGC
+				debt.LeafGCGenerations = leafGC.GenerationsEligible
+				debt.LeafGCBytes = leafGC.BytesEligible
+				debt.RemoteImmutableSkippedSegments += leafGC.RemoteImmutableSkippedGenerations
+				debt.RemoteImmutableSkippedBytes += leafGC.RemoteImmutableSkippedBytes
+				compactStorageApplyLeafGenerationIndexDebt(&debt, leafGC)
 			}
 		}
 

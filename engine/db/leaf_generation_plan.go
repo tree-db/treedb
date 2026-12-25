@@ -149,9 +149,22 @@ type leafGenerationLiveTotals struct {
 type leafGenerationSubtreeStats map[uint64]leafGenerationLiveTotals
 
 type leafGenerationScanFileState struct {
-	genID        uint64
-	source       *valuelog.File
-	sealedExtent uint64
+	genID             uint64
+	source            *valuelog.File
+	frameIdx          *valuelog.LeafFrameIndex
+	frameIdxAttempted bool
+	frameIdxRefreshed bool
+	sealedExtent      uint64
+}
+
+type leafFrameInlineCursor struct {
+	fileID      uint32
+	fileState   *leafGenerationScanFileState
+	offset      uint64
+	expectedLen uint32
+	physicalLen uint32
+	k           uint8
+	hasFrame    bool
 }
 
 func leafGenerationSourceReaderAt(f *valuelog.File) io.ReaderAt {
@@ -237,6 +250,7 @@ type leafGenerationScanContext struct {
 	fileStateByID   map[uint32]*leafGenerationScanFileState
 	lastFileID      uint32
 	lastFileState   *leafGenerationScanFileState
+	inlineCursor    leafFrameInlineCursor
 	groupedFrames   leafGenerationGroupedFrameScanCache
 	headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
 }
@@ -812,27 +826,51 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 			continue
 		}
 		if set != nil {
-			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
+			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && (f.File != nil || f.LeafFrameIndex() != nil) && !f.IsRemote() {
 				if has, known := f.CachedSealedHasFastBlockCodec(); known {
 					if has {
 						return true, nil
 					}
 					continue
 				}
-				epoch, cacheable := f.SealedCodecEpoch()
-				if info, err := f.File.Stat(); err == nil {
-					has, complete, scanErr := valuelogReaderAtHasFastBlockCodecFramesContext(ctx, f.File, info.Size())
-					if scanErr != nil {
-						if ctx != nil && ctx.Err() != nil {
-							return false, ctx.Err()
-						}
-						continue
-					}
-					if complete && cacheable {
+				if fidx := f.LeafFrameIndex(); fidx != nil && fidx.FastBlockCodecKnown() {
+					has := fidx.HasFastBlockCodec()
+					if epoch, cacheable := f.SealedCodecEpoch(); cacheable {
 						f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, has)
 					}
 					if has {
 						return true, nil
+					}
+					continue
+				}
+				if f.File != nil {
+					if fidx, idxErr := db.ensureLeafGenerationFrameIndexForFile(ctx, f); idxErr == nil && fidx != nil && fidx.FastBlockCodecKnown() {
+						has := fidx.HasFastBlockCodec()
+						if epoch, cacheable := f.SealedCodecEpoch(); cacheable {
+							f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, has)
+						}
+						if has {
+							return true, nil
+						}
+						continue
+					} else if idxErr != nil && ctx != nil && ctx.Err() != nil {
+						return false, ctx.Err()
+					}
+					epoch, cacheable := f.SealedCodecEpoch()
+					if info, err := f.File.Stat(); err == nil {
+						has, complete, scanErr := valuelogReaderAtHasFastBlockCodecFramesContext(ctx, f.File, info.Size())
+						if scanErr != nil {
+							if ctx != nil && ctx.Err() != nil {
+								return false, ctx.Err()
+							}
+							continue
+						}
+						if complete && cacheable {
+							f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, has)
+						}
+						if has {
+							return true, nil
+						}
 					}
 				}
 				continue
@@ -845,6 +883,18 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 		f, err := os.Open(path)
 		if err != nil {
 			continue
+		}
+		tempSeg := &valuelog.File{ID: page.ValueLogFileID(rawFileID), Path: path, File: f}
+		if fidx, idxErr := db.ensureLeafGenerationFrameIndexForFile(ctx, tempSeg); idxErr == nil && fidx != nil && fidx.FastBlockCodecKnown() {
+			hasFast := fidx.HasFastBlockCodec()
+			_ = f.Close()
+			if hasFast {
+				return true, nil
+			}
+			continue
+		} else if idxErr != nil && ctx != nil && ctx.Err() != nil {
+			_ = f.Close()
+			return false, ctx.Err()
 		}
 		info, statErr := f.Stat()
 		var (
@@ -1605,39 +1655,26 @@ func (cache *leafGenerationGroupedFrameScanCache) clear() {
 
 func (info leafGenerationGroupedFrameInfo) liveByteContribution(subIndex uint16) (uint32, bool) {
 	if info.k <= 1 {
-		if info.recordLen == 0 {
+		if info.recordLen == 0 || (info.k == 1 && subIndex > 0) {
 			return 0, false
 		}
 		return info.recordLen, true
 	}
 	idx := int(subIndex)
-	if idx < 0 || idx >= info.k || info.recordLen == 0 {
+	if idx < 0 || idx >= info.k || info.k > valuelog.MaxFrameK || info.recordLen == 0 {
 		return 0, false
 	}
-	if info.rawLen == 0 {
-		start := (uint64(info.recordLen) * uint64(idx)) / uint64(info.k)
-		end := (uint64(info.recordLen) * uint64(idx+1)) / uint64(info.k)
-		contribution := uint32(end - start)
-		if contribution == 0 {
-			contribution = 1
+	if info.rawLen != 0 {
+		if idx+1 >= len(info.offsets) {
+			return 0, false
 		}
-		return contribution, true
+		startRaw := info.offsets[idx]
+		endRaw := info.offsets[idx+1]
+		if endRaw < startRaw || endRaw > info.rawLen {
+			return 0, false
+		}
 	}
-	if idx+1 >= len(info.offsets) {
-		return 0, false
-	}
-	startRaw := info.offsets[idx]
-	endRaw := info.offsets[idx+1]
-	if endRaw < startRaw || endRaw > info.rawLen {
-		return 0, false
-	}
-	start := (uint64(info.recordLen) * uint64(startRaw)) / uint64(info.rawLen)
-	end := (uint64(info.recordLen) * uint64(endRaw)) / uint64(info.rawLen)
-	contribution := uint32(end - start)
-	if contribution == 0 {
-		contribution = 1
-	}
-	return contribution, true
+	return valuelog.UniformGroupedFrameByteShare(info.recordLen, uint8(info.k), uint8(idx))
 }
 
 func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, ptr page.LeafLogPtr, recordLen uint32) (leafGenerationGroupedFrameInfo, bool, error) {
@@ -1828,9 +1865,147 @@ func (db *DB) newLeafGenerationScanContext(snap *Snapshot) (*leafGenerationScanC
 	}, nil
 }
 
+func (db *DB) resolveLeafPtrTotalsInline(
+	ctx context.Context,
+	scan *leafGenerationScanContext,
+	cursor *leafFrameInlineCursor,
+	ptr page.LeafLogPtr,
+) (genID uint64, liveBytes uint32, resolved bool, err error) {
+	if scan == nil {
+		return 0, 0, false, fmt.Errorf("leaf generation plan: missing scan context")
+	}
+	fileState := cursor.fileState
+	if fileState == nil || cursor.fileID != ptr.FileID {
+		var ok bool
+		fileState, ok = scan.fileStateByID[ptr.FileID]
+		if !ok {
+			return 0, 0, false, fmt.Errorf("leaf generation plan: missing generation for leaf file %d", ptr.FileID)
+		}
+		cursor.fileID = ptr.FileID
+		cursor.fileState = fileState
+		cursor.hasFrame = false
+	}
+	if fileState.source == nil {
+		return 0, 0, false, fmt.Errorf("leaf generation plan: no retained leaf file %d: %w", ptr.FileID, valuelog.ErrFileNotFound)
+	}
+	if ptr.Offset < 4 || ptr.Offset > math.MaxInt64 {
+		return 0, 0, false, valuelog.ErrCorrupt
+	}
+	recordLen := ptr.RecordLength()
+	if recordLen == 0 {
+		return fileState.genID, 0, false, nil
+	}
+	if !ptr.IsGrouped() {
+		bytesVal := recordLen
+		if bytesVal <= ^uint32(0)-4 {
+			bytesVal += 4
+		}
+		return fileState.genID, bytesVal, true, nil
+	}
+	subIdx := ptr.GroupedSubIndex()
+	if cursor.hasFrame && cursor.offset == ptr.Offset && cursor.expectedLen == recordLen {
+		if subIdx < cursor.k {
+			if share, ok := valuelog.UniformGroupedFrameByteShare(cursor.physicalLen, cursor.k, subIdx); ok {
+				return fileState.genID, share, true, nil
+			}
+		}
+		return fileState.genID, 0, false, nil
+	}
+	fidx := fileState.frameIdx
+	if fidx == nil {
+		fidx = fileState.source.LeafFrameIndex()
+		if fidx == nil && !fileState.frameIdxAttempted && fileState.source.File != nil && !fileState.source.IsRemote() {
+			fileState.frameIdxAttempted = true
+			var idxErr error
+			fidx, idxErr = db.ensureLeafGenerationFrameIndexForFile(ctx, fileState.source)
+			if idxErr != nil {
+				if errors.Is(idxErr, context.Canceled) ||
+					errors.Is(idxErr, context.DeadlineExceeded) ||
+					errors.Is(idxErr, os.ErrClosed) ||
+					errors.Is(idxErr, valuelog.ErrFileNotFound) {
+					return 0, 0, false, idxErr
+				}
+				fidx = nil
+			}
+		}
+		fileState.frameIdx = fidx
+	}
+	if fidx != nil {
+		meta, ok := fidx.Lookup(ptr.Offset, recordLen)
+		if (!ok || !meta.Grouped) && !fileState.frameIdxRefreshed && fileState.source.File != nil && !fileState.source.IsRemote() {
+			fileState.frameIdxRefreshed = true
+			if !fileState.source.IsCurrentWritable() || fileState.source.EnsureCurrentWritableReadableFor(ptr.ValuePtr()) == nil {
+				var validator func(recordOff, size int64) (bool, error)
+				rawFileID := ptr.FileID
+				if db != nil && rawFileID != 0 && db.idx.Load() != nil && db.state.Load() != nil {
+					validator = func(recordOff, size int64) (bool, error) {
+						return db.isLeafGenerationRecordCommittedWithMode(ctx, rawFileID, recordOff, size, false)
+					}
+				}
+				if refreshed, scanErr := scanLeafGenerationFrameIndexRecordWithContext(ctx, fileState.source, validator); scanErr == nil && refreshed != nil {
+					if fileState.source.IsCurrentWritable() {
+						fileState.source.MergeLeafFrameIndex(refreshed.toLeafFrameIndex(false))
+						if db != nil && rawFileID != 0 {
+							db.mergeLeafGenerationRecordLengthIndex(rawFileID, refreshed)
+						}
+					} else {
+						fileState.source.SetSealedLeafFrameIndex(refreshed.toLeafFrameIndex(true))
+						if db != nil && rawFileID != 0 {
+							db.storeLeafGenerationRecordLengthIndex(rawFileID, refreshed)
+						}
+					}
+					fidx = fileState.source.LeafFrameIndex()
+					fileState.frameIdx = fidx
+					if fidx != nil {
+						meta, ok = fidx.Lookup(ptr.Offset, recordLen)
+					}
+				}
+			}
+		}
+		if ok && meta.Grouped && subIdx < meta.K {
+			physLen := meta.PhysicalLen()
+			cursor.offset = ptr.Offset
+			cursor.expectedLen = meta.ExpectedLen
+			cursor.physicalLen = physLen
+			cursor.k = meta.K
+			cursor.hasFrame = true
+			if share, shareOK := valuelog.UniformGroupedFrameByteShare(physLen, meta.K, subIdx); shareOK {
+				return fileState.genID, share, true, nil
+			}
+		}
+	}
+	return fileState.genID, 0, false, nil
+}
+
 func (db *DB) scanLeafGenerationPtrTotals(scan *leafGenerationScanContext, dst leafGenerationSubtreeStats, ptr page.LeafLogPtr) (leafGenerationSubtreeStats, error) {
+	return db.scanLeafGenerationPtrTotalsWithContext(context.Background(), scan, dst, ptr, false)
+}
+
+func (db *DB) scanLeafGenerationPtrTotalsWithContext(
+	ctx context.Context,
+	scan *leafGenerationScanContext,
+	dst leafGenerationSubtreeStats,
+	ptr page.LeafLogPtr,
+	forceRetainedRead bool,
+) (leafGenerationSubtreeStats, error) {
 	if scan == nil {
 		return dst, fmt.Errorf("leaf generation plan: missing scan context")
+	}
+	if !forceRetainedRead {
+		genID, liveBytes, resolved, err := db.resolveLeafPtrTotalsInline(ctx, scan, &scan.inlineCursor, ptr)
+		if err != nil {
+			return dst, err
+		}
+		if resolved {
+			if dst == nil {
+				dst = make(leafGenerationSubtreeStats, 1)
+			}
+			totals := dst[genID]
+			totals.LivePages++
+			totals.LiveBytes += int64(liveBytes)
+			dst[genID] = totals
+			return dst, nil
+		}
 	}
 	fileState := scan.lastFileState
 	if fileState == nil || scan.lastFileID != ptr.FileID {

@@ -457,6 +457,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	// scattered preads.
 	const maxPendingOuterLeaves = 4 << 20
 	childStacks := make([][]uint64, 0, 8)
+	var inlineLeafCursor leafFrameInlineCursor
 	var pendingOuterLeaves []pendingOuterLeaf
 	var flushPendingOuterLeaves func(runValueLog bool) error
 	var activeRootSegments map[uint32]struct{}
@@ -888,45 +889,94 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				}
 			}
-			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
-				if streamDirect {
-					activeRootHasLeafRef = true
-				}
-				if collectLeafFiles && ptr.FileID != 0 {
-					if recordLeafFiles {
-						result.leafFileIDs[ptr.FileID] = struct{}{}
-						if resumeGC {
-							idx := min(depth, maxLeafGenerationResumeDepth)
-							resumeFileIDStacks[idx] = append(resumeFileIDStacks[idx], ptr.FileID)
-						}
-					} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
-						entry.leafFileIDs = append(entry.leafFileIDs, ptr.FileID)
+			var err error
+			if collectLeafFiles && !collectLeafTotals && !valueLogProjection && !verifyAlways && n.InternalLeafLogRefsEnabled() {
+				err = n.ForEachInternalLeafLogFileID(func(fileID uint32) error {
+					if streamDirect {
+						activeRootHasLeafRef = true
 					}
-				}
-				if streamDirect {
-					if leafScan != nil || valueLogProjection {
-						pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, leafWeight))
-						if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
-							if flushErr := flushPendingOuterLeaves(valueLogProjection); flushErr != nil {
-								return flushErr
+					if fileID != 0 {
+						if recordLeafFiles {
+							result.leafFileIDs[fileID] = struct{}{}
+							if resumeGC {
+								idx := min(depth, maxLeafGenerationResumeDepth)
+								resumeFileIDStacks[idx] = append(resumeFileIDStacks[idx], fileID)
 							}
+						} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
+							entry.leafFileIDs = append(entry.leafFileIDs, fileID)
 						}
 					}
 					return nil
-				}
-				if leafScan != nil {
-					result.leafFrameProjections++
-					var visitErr error
-					entry.leafTotals, visitErr = db.scanLeafGenerationPtrTotals(leafScan, entry.leafTotals, ptr)
-					if visitErr != nil {
-						return visitErr
+				})
+			} else {
+				err = n.WalkInternalChildrenBatch(&children, func(ptrs []page.LeafLogPtr) error {
+					if streamDirect && len(ptrs) > 0 {
+						activeRootHasLeafRef = true
 					}
-				}
-				if valueLogProjection {
-					pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
-				}
-				return nil
-			})
+					for i := range ptrs {
+						ptr := ptrs[i]
+						if collectLeafFiles && ptr.FileID != 0 {
+							if recordLeafFiles {
+								result.leafFileIDs[ptr.FileID] = struct{}{}
+								if resumeGC {
+									idx := min(depth, maxLeafGenerationResumeDepth)
+									resumeFileIDStacks[idx] = append(resumeFileIDStacks[idx], ptr.FileID)
+								}
+							} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
+								entry.leafFileIDs = append(entry.leafFileIDs, ptr.FileID)
+							}
+						}
+						if streamDirect {
+							needValueLog := valueLogProjection && !ptr.HasKnownNoValuePtrs()
+							needLeafTotals := false
+							if leafScan != nil {
+								if !verifyAlways {
+									genID, liveBytes, resolved, resolveErr := db.resolveLeafPtrTotalsInline(ctx, leafScan, &inlineLeafCursor, ptr)
+									if resolveErr != nil {
+										return resolveErr
+									}
+									if resolved {
+										result.leafFrameProjections++
+										w := int64(1)
+										if leafWeight > 0 {
+											w = int64(leafWeight)
+										}
+										totals := result.leafGenerationLive.Generations[genID]
+										totals.LivePages += int(w)
+										totals.LiveBytes += int64(liveBytes) * w
+										result.leafGenerationLive.Generations[genID] = totals
+									} else {
+										needLeafTotals = true
+									}
+								} else {
+									needLeafTotals = true
+								}
+							}
+							if needValueLog || needLeafTotals {
+								pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeafWithTotals(pageID, ptr, leafWeight, needLeafTotals))
+								if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
+									if flushErr := flushPendingOuterLeaves(valueLogProjection); flushErr != nil {
+										return flushErr
+									}
+								}
+							}
+							continue
+						}
+						if leafScan != nil {
+							result.leafFrameProjections++
+							var visitErr error
+							entry.leafTotals, visitErr = db.scanLeafGenerationPtrTotalsWithContext(ctx, leafScan, entry.leafTotals, ptr, verifyAlways)
+							if visitErr != nil {
+								return visitErr
+							}
+						}
+						if valueLogProjection && !ptr.HasKnownNoValuePtrs() {
+							pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
+						}
+					}
+					return nil
+				})
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1137,8 +1187,18 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				lastFileValid = true
 				return &lastFileState, nil
 			}
-			accumulateLeafRun := func(j, runEnd int) error {
-				first := pendingOuterLeaves[j]
+			accumulateLeafRun := func(j, runEnd int, runNeedValueLog bool) error {
+				firstIdx := -1
+				for idx := j; idx < runEnd; idx++ {
+					if pendingOuterLeaves[idx].needLeafTotals {
+						firstIdx = idx
+						break
+					}
+				}
+				if firstIdx < 0 {
+					return nil
+				}
+				first := pendingOuterLeaves[firstIdx]
 				firstPtr := first.ptr()
 				fileState, err := resolveWorkerFileState(firstPtr.FileID)
 				if err != nil {
@@ -1152,13 +1212,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if firstPtr.IsGrouped() {
 					// Choose whether to route header decode through the worker's
-					// 128 KiB ReadAheadWindow: always share &win when runValueLog
+					// 128 KiB ReadAheadWindow: share &win only when runNeedValueLog
 					// is about to read the same frame payload immediately below,
-					// or when the next distinct frame in this chunk falls within
-					// the same 128 KiB window. Otherwise issue a direct <=3 KiB
+					// or when the next distinct fallback frame in this chunk falls
+					// within the same 128 KiB window. Otherwise issue a direct <=3 KiB
 					// header ReadAt to avoid 32x read amplification on sparse runs.
 					var frameWin *valuelog.ReadAheadWindow
-					if runValueLog {
+					if runNeedValueLog {
 						frameWin = &win
 					} else {
 						vptr := firstPtr.ValuePtr()
@@ -1166,6 +1226,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						if win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
 							frameWin = &win
 						} else if runEnd < r.end &&
+							pendingOuterLeaves[runEnd].needLeafTotals &&
 							pendingOuterLeaves[runEnd].fileID == first.fileID &&
 							pendingOuterLeaves[runEnd].offset >= first.offset &&
 							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
@@ -1180,14 +1241,17 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						return err
 					}
 					totals := wr.leafTotals[fileState.genID]
-					for idx := j; idx < runEnd; idx++ {
+					for idx := firstIdx; idx < runEnd; idx++ {
 						item := pendingOuterLeaves[idx]
+						if !item.needLeafTotals {
+							continue
+						}
 						ptr := item.ptr()
 						weight := item.leafWeight()
 						wr.leafFrameProjections++
 						recLen := ptr.RecordLength()
 						if grouped {
-							if idx > j {
+							if idx > firstIdx {
 								if recLen != 0 && recLen != frameInfo.expectedLen {
 									return valuelog.ErrCorrupt
 								}
@@ -1323,13 +1387,23 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						runEnd++
 					}
 				}
-				if computeLeafTotals {
-					if err := accumulateLeafRun(j, runEnd); err != nil {
+				runNeedLeafTotals := false
+				runNeedValueLog := false
+				for idx := j; idx < runEnd; idx++ {
+					if pendingOuterLeaves[idx].needLeafTotals {
+						runNeedLeafTotals = true
+					}
+					if runValueLog && !pendingOuterLeaves[idx].ptr().HasKnownNoValuePtrs() {
+						runNeedValueLog = true
+					}
+				}
+				if computeLeafTotals && runNeedLeafTotals {
+					if err := accumulateLeafRun(j, runEnd, runNeedValueLog); err != nil {
 						wr.err = err
 						return wr
 					}
 				}
-				if !runValueLog {
+				if !runNeedValueLog {
 					j = runEnd
 					continue
 				}
@@ -1797,9 +1871,14 @@ type pendingOuterLeaf struct {
 	recordLengthHint uint32
 	weight           uint32 // 0 means 1
 	subIndex         uint16
+	needLeafTotals   bool
 }
 
 func makePendingOuterLeaf(pageID uint64, ptr page.LeafLogPtr, weight uint32) pendingOuterLeaf {
+	return makePendingOuterLeafWithTotals(pageID, ptr, weight, false)
+}
+
+func makePendingOuterLeafWithTotals(pageID uint64, ptr page.LeafLogPtr, weight uint32, needLeafTotals bool) pendingOuterLeaf {
 	return pendingOuterLeaf{
 		pageID:           pageID,
 		offset:           ptr.Offset,
@@ -1807,6 +1886,7 @@ func makePendingOuterLeaf(pageID uint64, ptr page.LeafLogPtr, weight uint32) pen
 		recordLengthHint: ptr.RecordLengthHint,
 		weight:           weight,
 		subIndex:         ptr.SubIndex,
+		needLeafTotals:   needLeafTotals,
 	}
 }
 
@@ -1928,10 +2008,20 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		case page.PageTypeLeaf:
 			continue
 		case page.PageTypeInternal:
-			err := n.WalkInternalChildren(&childScratch, func(page.LeafLogPtr) error {
-				hasLeafRefs = true
-				return nil
-			})
+			var err error
+			if !verifyAlways && n.InternalLeafLogRefsEnabled() {
+				err = n.ForEachInternalLeafLogFileID(func(uint32) error {
+					hasLeafRefs = true
+					return nil
+				})
+			} else {
+				err = n.WalkInternalChildrenBatch(&childScratch, func(ptrs []page.LeafLogPtr) error {
+					if len(ptrs) > 0 {
+						hasLeafRefs = true
+					}
+					return nil
+				})
+			}
 			if err != nil {
 				return nil, 0, 0, err
 			}
@@ -2052,7 +2142,9 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 		if sampleProtectedRoots != nil {
 			protectedRootIDs, protectedSystemRootIDs = sampleProtectedRoots()
 		}
-		if !db.indexOuterLeavesInValueLog && len(protectedRootIDs) == 0 && len(protectedSystemRootIDs) == 0 && db.valueLogRefTracker != nil {
+		extraProtectedRoots, extraProtectedSystemRoots := filterExtraProtectedRootsForSnapshot(snap, protectedRootIDs, protectedSystemRootIDs)
+		hasExtraProtectedRoots := len(extraProtectedRoots) > 0 || len(extraProtectedSystemRoots) > 0
+		if !db.indexOuterLeavesInValueLog && !hasExtraProtectedRoots && db.valueLogRefTracker != nil {
 			seq, generation := db.currentValueLogRefView()
 			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, generation); ok {
 				if closeErr := snap.Close(); closeErr != nil {
@@ -2061,8 +2153,61 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 				return refs, RetainedValueLogLiveIDScanStats{FromTracker: true}, nil
 			}
 		}
+		hasOrdinaryVLog := db.hasOrdinaryValueLogSegments(snap.state.ValueLogSet)
+		if db.indexOuterLeavesInValueLog && !hasExtraProtectedRoots && snap.state.LeafGenerations != nil && !leafGenerationViewHasSharedFileID(snap.state.LeafGenerations) {
+			view := snap.state.LeafGenerations
+			if leafLedger := db.leafGenerationLedger(); leafLedger != nil {
+				if leafBasis, haveLeafBasis := captureLeafGenerationLedgerBasis(snap, view.sourceManifest); haveLeafBasis {
+					if leafLive, leafOK := leafLedger.lookupPlanTotals(db, leafBasis); leafOK {
+						var vlogRefs map[uint32]struct{}
+						vlogOK := !hasOrdinaryVLog
+						if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+							if vlogBasis, haveVlogBasis := captureValueLogSegmentLedgerBasis(snap); haveVlogBasis {
+								if allRefs, allOK := vlogLedger.lookupAllValuePtrReferencedSet(db, vlogBasis); allOK {
+									vlogRefs = allRefs
+									vlogOK = true
+								} else if ordRefs, ordOK := vlogLedger.lookupReferencedSet(db, vlogBasis); ordOK {
+									vlogRefs = ordRefs
+									vlogOK = true
+								}
+							}
+						}
+						if vlogOK {
+							live := make(map[uint32]struct{}, len(vlogRefs)+len(leafLive.Generations)*2)
+							for id := range vlogRefs {
+								if id != 0 {
+									live[id] = struct{}{}
+								}
+							}
+							viewValid := true
+							for genID, totals := range leafLive.Generations {
+								if totals.LivePages <= 0 {
+									continue
+								}
+								gen, exists := view.Generations[genID]
+								if !exists {
+									viewValid = false
+									break
+								}
+								for _, rawFileID := range gen.FileIDs {
+									if rawFileID != 0 {
+										live[page.ValueLogFileID(rawFileID)] = struct{}{}
+									}
+								}
+							}
+							if viewValid {
+								if closeErr := snap.Close(); closeErr != nil {
+									return nil, RetainedValueLogLiveIDScanStats{}, closeErr
+								}
+								return live, RetainedValueLogLiveIDScanStats{FromTracker: true}, nil
+							}
+						}
+					}
+				}
+			}
+		}
 		collectors := maintenanceReachabilityLeafFileIDs
-		if db.hasOrdinaryValueLogSegments(snap.state.ValueLogSet) {
+		if hasOrdinaryVLog {
 			collectors |= maintenanceReachabilityValueLogRefCounts
 		}
 		res, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{

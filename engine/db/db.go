@@ -429,17 +429,18 @@ type DB struct {
 	closeHooksBefore []func() error
 	closeHooks       []func() error
 
-	storageMaintenanceHooksMu    sync.Mutex
-	storageMaintenanceHooks      []storageMaintenanceHookEntry
-	storageMaintenanceCoordHooks []storageMaintenanceCoordHookEntry
-	storageMaintenanceCoordEpoch atomic.Uint64
-	nextStorageMaintenanceHookID uint64
-	publishedWriteBytes          atomic.Uint64
-	lastPublishedDepBytes        atomic.Uint64
-	writeVolumeObserver          atomic.Pointer[func(int64)]
-	statsProvidersMu             sync.Mutex
-	statsProviders               []statsProviderEntry
-	nextStatsProviderID          uint64
+	storageMaintenanceHooksMu      sync.Mutex
+	storageMaintenanceHooks        []storageMaintenanceHookEntry
+	storageMaintenanceCoordHooks   []storageMaintenanceCoordHookEntry
+	storageMaintenanceCoordEpoch   atomic.Uint64
+	nextStorageMaintenanceHookID   uint64
+	publishedWriteBytes            atomic.Uint64
+	lastPublishedDepBytes          atomic.Uint64
+	writeVolumeObserver            atomic.Pointer[func(int64)]
+	storageMaintenanceWakeObserver atomic.Pointer[func()]
+	statsProvidersMu               sync.Mutex
+	statsProviders                 []statsProviderEntry
+	nextStatsProviderID            uint64
 	// closeHooksClosed is set when close hook draining begins. Close hooks run
 	// while writes are still available, so registrations after that point would
 	// otherwise be silently lost.

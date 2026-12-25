@@ -5,6 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2138,5 +2143,566 @@ func TestBackgroundStorageCompaction_AutonomousPassTimeoutUnwindsAndTracksInFlig
 	}
 	if afterPass2["treedb.bg_storage_compact.in_flight"] != "false" {
 		t.Fatalf("expected in_flight=false after pass 2, got %q", afterPass2["treedb.bg_storage_compact.in_flight"])
+	}
+}
+
+func e3AllGoroutineStacks() string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return string(buf[:n])
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func e3DirLogBytes(t *testing.T, dir string) (int, int64) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0
+		}
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	var count int
+	var total int64
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		count++
+		total += info.Size()
+	}
+	return count, total
+}
+
+func e3IndexDBBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("Stat index.db: %v", err)
+	}
+	return info.Size()
+}
+
+func TestOpenBackendWithCachedLeafLog_SingleMaintenanceControllerNoCompetingVlogLoop(t *testing.T) {
+	dir := t.TempDir()
+	opts := OptionsFor(ProfileCommandWALDurable, dir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.JournalLanes = 1
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	// Leave BackgroundIndexVacuumInterval at 0 (default) to verify coalescing
+	// into bgStorageMaintainWorker when storageCompactInterval > 0.
+	opts.BackgroundIndexVacuumInterval = 0
+	opts.BackgroundStorageCompactionInterval = 60 * time.Millisecond
+	opts.ValueLog.PointerThreshold = 128
+	opts.ValueLog.ForcePointers = true
+	opts.ValueLog.Compression = ValueLogCompressionOff
+	opts.ValueLog.Generational.Policy = ValueLogGenerationHotWarmCold
+	opts.ValueLog.Generational.HotSegmentTargetBytes = 32 << 10
+	opts.ValueLog.Generational.WarmSegmentTargetBytes = 32 << 10
+	opts.ValueLog.Generational.ColdSegmentTargetBytes = 32 << 10
+	opts.ValueLog.Generational.LeafSegmentTargetBytes = 16 << 10
+
+	backend, cleanup, statsFn, err := OpenBackendWithCachedLeafLogStats(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLogStats: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = cleanup()
+		}
+	}()
+
+	stacks := e3AllGoroutineStacks()
+	if strings.Contains(stacks, "vlogGenerationLoop") {
+		t.Fatalf("expected 0 vlogGenerationLoop goroutines when ExternalStorageMaintenanceOwner is active:\n%s", stacks)
+	}
+	if strings.Contains(stacks, "flushLoop") {
+		t.Fatalf("expected 0 flushLoop goroutines when BackendOnly is active:\n%s", stacks)
+	}
+
+	initStats := statsFn()
+	if got := initStats["treedb.cache.vlog_generation.scheduler_state"]; got != "disabled" {
+		t.Fatalf("expected vlog_generation.scheduler_state=disabled, got %q", got)
+	}
+	if got := initStats["treedb.bg_storage_compact.enabled"]; got != "true" {
+		t.Fatalf("expected bg_storage_compact.enabled=true, got %q", got)
+	}
+	if got := initStats["treedb.bg_vacuum.enabled"]; got != "false" {
+		t.Fatalf("expected default bg_vacuum.enabled=false (coalesced into bgStorageMaintainWorker), got %q", got)
+	}
+
+	// Hold BulkIngest while seeding multi-round churn across leaf_vlog, value_vlog,
+	// and index.db so peak uncompacted sizes are observed cleanly before release.
+	endBulk := backend.BeginBulkIngest()
+	const numKeys = 384
+	var finalVal []byte
+	for round := 0; round < 6; round++ {
+		val := bytes.Repeat([]byte{byte('a' + round)}, 512)
+		finalVal = val
+		vals := make([][]byte, numKeys+256)
+		for i := range vals {
+			vals[i] = val
+		}
+		ptrs, err := backend.AppendValueLogValues(vals)
+		if err != nil {
+			endBulk()
+			t.Fatalf("AppendValueLogValues: %v", err)
+		}
+		b := backend.NewBatch().(*treedbdb.Batch)
+		for i := 0; i < numKeys; i++ {
+			if err := b.SetPointer([]byte(fmt.Sprintf("e3/k/%05d", i)), ptrs[i]); err != nil {
+				_ = b.Close()
+				endBulk()
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		// Also churn extra ephemeral keys to create index.db freelist/page debt.
+		for i := 0; i < 256; i++ {
+			ephemKey := []byte(fmt.Sprintf("e3/ephem/%02d/%05d", round, i))
+			if err := b.SetPointer(ephemKey, ptrs[numKeys+i]); err != nil {
+				_ = b.Close()
+				endBulk()
+				t.Fatalf("SetPointer ephem: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			_ = b.Close()
+			endBulk()
+			t.Fatalf("Write: %v", err)
+		}
+		_ = b.Close()
+
+		del := backend.NewBatch()
+		for i := 0; i < 256; i++ {
+			ephemKey := []byte(fmt.Sprintf("e3/ephem/%02d/%05d", round, i))
+			if err := del.Delete(ephemKey); err != nil {
+				_ = del.Close()
+				endBulk()
+				t.Fatalf("Delete ephem: %v", err)
+			}
+		}
+		if err := del.Write(); err != nil {
+			_ = del.Close()
+			endBulk()
+			t.Fatalf("Delete Write: %v", err)
+		}
+		_ = del.Close()
+	}
+	if err := backend.Checkpoint(); err != nil {
+		endBulk()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	leafDir := treedbdb.LeafLogDirPath(dir)
+	valueDir := treedbdb.ValueLogDirPath(dir)
+	peakLeafFiles, peakLeafBytes := e3DirLogBytes(t, leafDir)
+	peakValueFiles, peakValueBytes := e3DirLogBytes(t, valueDir)
+	_ = e3IndexDBBytes(t, dir)
+	if peakLeafFiles < 2 || peakValueFiles < 2 {
+		endBulk()
+		t.Fatalf("expected multi-segment leaf_vlog (%d) and value_vlog (%d) churn before compaction", peakLeafFiles, peakValueFiles)
+	}
+
+	endBulk()
+
+	// Wait for single maintenance controller (bgStorageMaintainWorker) to compact
+	// leaf_vlog, value_vlog, and index.db without any competing vlogGeneration runs.
+	deadline := time.Now().Add(15 * time.Second)
+	var compactions uint64
+	var curLeafBytes, curValueBytes int64
+	for time.Now().Before(deadline) {
+		st := statsFn()
+		compactions, _ = strconv.ParseUint(st["treedb.bg_storage_compact.compactions"], 10, 64)
+		_, curLeafBytes = e3DirLogBytes(t, leafDir)
+		_, curValueBytes = e3DirLogBytes(t, valueDir)
+		if compactions > 0 && curLeafBytes < peakLeafBytes && curValueBytes < peakValueBytes && st["treedb.bg_storage_compact.band"] == "0" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	finalStats := statsFn()
+	if compactions == 0 || curLeafBytes >= peakLeafBytes || curValueBytes >= peakValueBytes {
+		t.Fatalf("expected bgStorageMaintainWorker to compact leaf_vlog (%d -> %d) and value_vlog (%d -> %d), compactions=%d stats=%v",
+			peakLeafBytes, curLeafBytes, peakValueBytes, curValueBytes, compactions, finalStats)
+	}
+	for _, key := range []string{
+		"treedb.cache.vlog_generation.checkpoint_kick.runs",
+		"treedb.cache.vlog_generation.leaf_gc.runs",
+		"treedb.cache.vlog_generation.leaf_pack.runs",
+		"treedb.cache.vlog_generation.rewrite.runs",
+	} {
+		if got := finalStats[key]; got != "" && got != "0" {
+			t.Fatalf("expected 0 competing caching vlog_generation activity for %s, got %q", key, got)
+		}
+	}
+
+	// Verify Close() completes cleanly without deadlocking in db.wg.Wait() when flushLoop is skipped.
+	if err := cleanup(); err != nil {
+		t.Fatalf("cleanup (Close): %v", err)
+	}
+	closed = true
+
+	reopened, reopenCleanup, err := OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopenCleanup() }()
+	for i := 0; i < numKeys; i++ {
+		got, err := reopened.Get([]byte(fmt.Sprintf("e3/k/%05d", i)))
+		if err != nil || !bytes.Equal(got, finalVal) {
+			t.Fatalf("reopen Get(%d) mismatch: len=%d err=%v", i, len(got), err)
+		}
+	}
+}
+
+func TestBgIndexVacuum_CoalescedDefaultAndExplicitOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("background index vacuum disabled on windows")
+	}
+
+	// 1. Default BackgroundIndexVacuumInterval == 0 coalesces into bgStorageMaintainWorker.
+	dbCoalesced, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open coalesced: %v", err)
+	}
+	if dbCoalesced.bgVac.Enabled() || !dbCoalesced.bgVac.coalesced.Load() {
+		_ = dbCoalesced.Close()
+		t.Fatalf("expected default bgVac coalesced=true enabled=false, got coalesced=%v enabled=%v",
+			dbCoalesced.bgVac.coalesced.Load(), dbCoalesced.bgVac.Enabled())
+	}
+	_ = dbCoalesced.Close()
+
+	// 2. Explicit BackgroundIndexVacuumInterval > 0 retains standalone bgIndexVacuumWorker.
+	dbExplicit, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundIndexVacuumInterval:       time.Hour,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open explicit vacuum: %v", err)
+	}
+	if !dbExplicit.bgVac.Enabled() || dbExplicit.bgVac.coalesced.Load() {
+		_ = dbExplicit.Close()
+		t.Fatalf("expected explicit bgVac enabled=true coalesced=false, got enabled=%v coalesced=%v",
+			dbExplicit.bgVac.Enabled(), dbExplicit.bgVac.coalesced.Load())
+	}
+	_ = dbExplicit.Close()
+
+	// 3. Disabled BackgroundStorageCompactionInterval < 0 retains standalone bgIndexVacuumWorker.
+	dbNoStorageCompact, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open storageCompact=-1: %v", err)
+	}
+	if !dbNoStorageCompact.bgVac.Enabled() || dbNoStorageCompact.bgVac.coalesced.Load() {
+		_ = dbNoStorageCompact.Close()
+		t.Fatalf("expected standalone bgVac when storageCompact=-1, got enabled=%v coalesced=%v",
+			dbNoStorageCompact.bgVac.Enabled(), dbNoStorageCompact.bgVac.coalesced.Load())
+	}
+	_ = dbNoStorageCompact.Close()
+
+	// 4. Explicit BackgroundIndexVacuum* threshold knobs (with Interval == 0) retain standalone bgIndexVacuumWorker.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Options)
+	}{
+		{"SpanRatioPPM", func(o *Options) { o.BackgroundIndexVacuumSpanRatioPPM = 1_500_000 }},
+		{"MaxBacklogSkips", func(o *Options) { o.BackgroundIndexVacuumMaxBacklogSkips = 5 }},
+		{"FreelistReclaimableRatioPPM", func(o *Options) { o.BackgroundIndexVacuumFreelistReclaimableRatioPPM = 300_000 }},
+		{"FreelistReclaimablePages", func(o *Options) { o.BackgroundIndexVacuumFreelistReclaimablePages = 128 }},
+		{"CollectionRootSpanRatioPPM", func(o *Options) { o.BackgroundIndexVacuumCollectionRootSpanRatioPPM = 1_400_000 }},
+		{"CollectionRootPages", func(o *Options) { o.BackgroundIndexVacuumCollectionRootPages = 32 }},
+	} {
+		opts := Options{
+			Dir:                                 t.TempDir(),
+			BackgroundStorageCompactionInterval: time.Hour,
+		}
+		tc.mutate(&opts)
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open explicit %s: %v", tc.name, err)
+		}
+		if !d.bgVac.Enabled() || d.bgVac.coalesced.Load() {
+			_ = d.Close()
+			t.Fatalf("%s: expected standalone bgVac (enabled=true coalesced=false), got enabled=%v coalesced=%v",
+				tc.name, d.bgVac.Enabled(), d.bgVac.coalesced.Load())
+		}
+		_ = d.Close()
+	}
+}
+
+func e3WaitParkedClean(t *testing.T, w *bgStorageMaintainWorker) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		w.stateMu.Lock()
+		parked := w.hasCleanLatch && w.timerParked
+		w.stateMu.Unlock()
+		if parked && !w.inFlight.Load() {
+			if s, r := w.startedRuns.Load(), w.runs.Load(); s != r {
+				t.Fatalf("started_runs=%d != runs=%d while parked", s, r)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	w.stateMu.Lock()
+	latched, timerParked := w.hasCleanLatch, w.timerParked
+	w.stateMu.Unlock()
+	t.Fatalf("timed out waiting for 0-Hz clean-latched park (hasCleanLatch=%v timerParked=%v runs=%d started=%d)",
+		latched, timerParked, w.runs.Load(), w.startedRuns.Load())
+}
+
+func TestBgStorageMaintain_LateHookRegistrationAndDirtyNotifyWakeParkedZeroHzWorker(t *testing.T) {
+	const interval = 25 * time.Millisecond
+	db, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundCheckpointInterval:        -1,
+		BackgroundCheckpointIdleDuration:    -1,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: interval,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	e3WaitParkedClean(t, w)
+	runsAtPark := w.runs.Load()
+	time.Sleep(4 * interval)
+	if got := w.runs.Load(); got != runsAtPark {
+		t.Fatalf("expected 0 idle wakeups while parked at 0 Hz, runs %d -> %d", runsAtPark, got)
+	}
+
+	// 1. Late coordinator hook registration with zero post-registration writes must wake the parked worker.
+	var coordDirty atomic.Bool
+	coordDirty.Store(true)
+	var coordRuns atomic.Int32
+	unregCoord := db.backend.RegisterStorageMaintenanceCoordinatorHook("e3-late-coord", treedbdb.StorageMaintenanceCoordinatorHook{
+		HasDirtyState: func() bool {
+			return coordDirty.Load()
+		},
+		PlanCollectionMaintenance: func(_ context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			if coordDirty.Load() {
+				return treedbdb.CollectionMaintenancePlan{StructuralDebt: true}, nil
+			}
+			return treedbdb.CollectionMaintenancePlan{}, nil
+		},
+		RunCollectionMaintenance: func(_ context.Context) (bool, error) {
+			if coordDirty.CompareAndSwap(true, false) {
+				coordRuns.Add(1)
+				return true, nil
+			}
+			return false, nil
+		},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && coordRuns.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if coordRuns.Load() != 1 {
+		t.Fatalf("expected late coordinator hook registration to wake 0-Hz worker without writes, coordRuns=%d", coordRuns.Load())
+	}
+
+	// Wait for worker to re-audit clean and park back at 0 Hz.
+	e3WaitParkedClean(t, w)
+
+	// 2. Flipping dirty state and calling NotifyStorageMaintenanceDirty() with zero writes must wake the parked worker.
+	coordDirty.Store(true)
+	db.backend.NotifyStorageMaintenanceDirty()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && coordRuns.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if coordRuns.Load() != 2 {
+		t.Fatalf("expected NotifyStorageMaintenanceDirty to wake 0-Hz worker without writes, coordRuns=%d", coordRuns.Load())
+	}
+
+	unregCoord()
+	e3WaitParkedClean(t, w)
+
+	// 3. Late legacy StorageMaintenanceHook registration must also wake the parked worker without writes.
+	var legacyRuns atomic.Int32
+	unregLegacy := db.backend.RegisterStorageMaintenanceHook("e3-late-legacy", func(_ context.Context) (bool, error) {
+		return legacyRuns.Add(1) == 1, nil
+	})
+	defer unregLegacy()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && legacyRuns.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if legacyRuns.Load() < 1 {
+		t.Fatalf("expected late legacy hook registration to wake 0-Hz worker without writes, legacyRuns=%d", legacyRuns.Load())
+	}
+	if s, r := w.startedRuns.Load(), w.runs.Load(); !w.inFlight.Load() && s != r {
+		t.Fatalf("expected started_runs == runs at rest, got started=%d runs=%d", s, r)
+	}
+}
+
+func TestDeferredVectorBuildMaintenance_FinalizeKicksExternalStorageMaintainWithExplicitVacuumInterval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("background index vacuum disabled on windows")
+	}
+	db, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundCheckpointInterval:        -1,
+		BackgroundCheckpointIdleDuration:    -1,
+		BackgroundIndexVacuumInterval:       time.Hour, // explicit > 0: bgVac.coalesced == false
+		BackgroundStorageCompactionInterval: time.Hour, // 1h interval: relies strictly on Finalize kick
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if db.bgVac.coalesced.Load() {
+		t.Fatal("expected bgVac.coalesced=false when BackgroundIndexVacuumInterval > 0")
+	}
+	if db.cached == nil || !db.cached.ExternalNonCOWStorageMaintenanceOwned() {
+		t.Fatal("expected ExternalNonCOWStorageMaintenanceOwned() == true")
+	}
+
+	w := &db.bgStorageMaintain
+	var debtPending atomic.Bool
+	var compactCalls atomic.Int32
+	w.stateMu.Lock()
+	w.writeKickThresholdBytes = 1024
+	w.writeQuietWindow = 10 * time.Millisecond
+	w.writeKickMaxWait = 20 * time.Millisecond
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		if debtPending.Load() {
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 256 << 20}},
+				RemainingDebt: CompactStorageDebt{
+					ValueLogGCSegments: 2,
+					ValueLogGCBytes:    128 << 20,
+				},
+			}, nil
+		}
+		return CompactStorageStats{}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		debtPending.Store(false)
+		compactCalls.Add(1)
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 256 << 20}},
+			After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: 128 << 20}},
+			ValueLogGC: treedbdb.ValueLogGCStats{
+				SegmentsEligible: 2,
+				SegmentsDeleted:  2,
+				BytesDeleted:     128 << 20,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Kick once while clean so the 1h worker latches clean and parks at 0 Hz.
+	db.KickBackgroundStorageCompaction()
+	e3WaitParkedClean(t, w)
+
+	// Begin a deferred vector-build epoch.
+	ctrl := db.DeferredVectorBuildMaintenance().Scoped()
+	resID := ctrl.AdmitInsert(context.Background(), "vec_idx", 1)
+	if resID == 0 || !ctrl.CommitInsert(resID) {
+		t.Fatal("failed to start deferred vector-build epoch")
+	}
+
+	// Simulate value_vlog debt + write-kick threshold crossed during the deferred epoch.
+	debtPending.Store(true)
+	w.noteWriteActivity(4096, true, db.backend)
+	if !w.deferredVectorBuildDeferred.Load() {
+		t.Fatal("expected noteWriteActivity during deferred vector-build epoch to set deferredVectorBuildDeferred=true")
+	}
+	if compactCalls.Load() != 0 {
+		t.Fatalf("expected 0 compactions while deferred vector-build epoch active, got %d", compactCalls.Load())
+	}
+
+	// Finalize must wake & kick bgStorageMaintainWorker even though bgVac.coalesced == false
+	// and caching.FinalizeDeferredVectorBuildMaintenance returned nil without servicing non-COW vlog debt.
+	if err := ctrl.Finalize(context.Background(), "vec_idx", 1, nil, nil); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && compactCalls.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if compactCalls.Load() != 1 {
+		t.Fatalf("expected Finalize to kick bgStorageMaintainWorker once (compactCalls=1), got %d", compactCalls.Load())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && w.inFlight.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s, r := w.startedRuns.Load(), w.runs.Load(); s != r {
+		t.Fatalf("expected started_runs == runs (%d == %d) after Finalize kick", s, r)
+	}
+
+	// Subcase: stale deferred vector-build epoch (> 2*interval idle) expiring
+	// inside noteWriteActivity must NOT self-deadlock on w.stateMu when
+	// deferredVectorBuildActive triggers releaseDeferredVectorBuildVlogMaintenance -> wakeFromCleanLatch.
+	db.KickBackgroundStorageCompaction()
+	e3WaitParkedClean(t, w)
+
+	resID2 := ctrl.AdmitInsert(context.Background(), "vec_idx", 2)
+	if resID2 == 0 || !ctrl.CommitInsert(resID2) {
+		t.Fatal("failed to start second deferred vector-build epoch")
+	}
+	curEpoch := db.bgVac.deferredVectorBuildEpoch.Load()
+	if curEpoch == nil {
+		t.Fatal("expected active deferredVectorBuildEpoch")
+	}
+	staleEpoch := &deferredVectorBuildEpoch{
+		owner:        curEpoch.owner,
+		index:        curEpoch.index,
+		generation:   curEpoch.generation,
+		accepted:     curEpoch.accepted,
+		reservations: append([]uint64(nil), curEpoch.reservations...),
+		lastActivity: time.Now().Add(-3 * time.Hour).UnixNano(),
+	}
+	if !db.bgVac.deferredVectorBuildEpoch.CompareAndSwap(curEpoch, staleEpoch) {
+		t.Fatal("failed to backdate deferredVectorBuildEpoch.lastActivity")
+	}
+
+	debtPending.Store(true)
+	noteDone := make(chan struct{})
+	go func() {
+		w.noteWriteActivity(4096, true, db.backend)
+		close(noteDone)
+	}()
+	select {
+	case <-noteDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("noteWriteActivity deadlocked expiring stale deferred vector-build epoch")
+	}
+	if db.bgVac.deferredVectorBuildEpoch.Load() != nil || db.bgVac.deferredVectorBuildExpired.Load() == 0 {
+		t.Fatalf("expected stale deferred vector-build epoch to expire, epoch=%v expired=%d",
+			db.bgVac.deferredVectorBuildEpoch.Load(), db.bgVac.deferredVectorBuildExpired.Load())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && compactCalls.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if compactCalls.Load() != 2 {
+		t.Fatalf("expected expired deferred vector-build epoch release to wake & compact (compactCalls=2), got %d", compactCalls.Load())
 	}
 }

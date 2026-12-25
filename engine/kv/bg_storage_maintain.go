@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"os"
 	"runtime"
@@ -32,7 +33,6 @@ const (
 	defaultBgCompactMaxBacklogDeferrals                     = 3
 	defaultBgCompactMaxBacklogDeferAge                      = 2 * time.Minute
 	defaultBgCompactBacklogRetryInterval                    = 30 * time.Second
-	defaultBgCompactGateRetryInterval                       = 5 * time.Second
 	defaultBgCompactWriteKickBytes                          = 32 << 20
 	defaultBgCompactWriteQuietWindow                        = 5 * time.Second
 	defaultBgCompactWriteKickMaxWait                        = 30 * time.Second
@@ -106,23 +106,31 @@ type bgStorageDebtAssessment struct {
 	collectionActionable  bool
 }
 
-// bgStorageMaintainGate bounds concurrent process-wide automatic background
+// bgStorageMaintainSched bounds concurrent process-wide automatic background
 // storage maintenance passes (coordinator hooks, planning, CompactStorage, and
-// inline vacuum) across all DBs in a multi-repo daemon so dozens of
-// repositories sharing CPU/NVMe cannot stampede in parallel.
-var bgStorageMaintainGate = make(chan struct{}, 1)
+// inline vacuum) across all DBs in a multi-repo daemon using a fair reactive
+// priority + FIFO queue (Band 2 ahead of Band 0/1) with zero retry-spin timers.
+var bgStorageMaintainSched = newMaintScheduler(1)
 
-func tryAcquireBgStorageMaintainGate() bool {
-	select {
-	case bgStorageMaintainGate <- struct{}{}:
-		return true
-	default:
-		return false
-	}
+func isBackgroundStorageCompactionDisabledByEnv() bool {
+	v := strings.TrimSpace(os.Getenv(envDisableBackgroundStorageCompaction))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
-func releaseBgStorageMaintainGate() {
-	<-bgStorageMaintainGate
+// initialBgStorageAuditDelay staggers the first post-open autonomous audit
+// across [interval/2, 3*interval/2) using a deterministic hash of dir so dozens
+// of repositories opening together do not fire synchronized periodic bursts.
+func initialBgStorageAuditDelay(dir string, interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	if dir == "" || interval < 4*time.Millisecond {
+		return interval
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(dir))
+	jitter := time.Duration(h.Sum64() % uint64(interval))
+	return interval/2 + jitter
 }
 
 type bgStorageMaintainWorker struct {
@@ -135,26 +143,31 @@ type bgStorageMaintainWorker struct {
 	stopOnce       sync.Once
 	doneCh         chan struct{}
 	kickCh         chan struct{}
+	rearmCh        chan struct{}
 	cancel         context.CancelFunc
 	clearObservers func()
 
-	runSemOnce           sync.Once
-	runSem               chan struct{}
-	inMaintenance        atomic.Bool
-	inHookMaintenance    atomic.Bool
-	bulkIngestDeferred   atomic.Bool
-	foregroundWriteBytes atomic.Uint64
+	runSemOnce                  sync.Once
+	runSem                      chan struct{}
+	ownerDB                     atomic.Pointer[DB]
+	inMaintenance               atomic.Bool
+	inHookMaintenance           atomic.Bool
+	bulkIngestDeferred          atomic.Bool
+	deferredVectorBuildDeferred atomic.Bool
+	hasLeafSettlePending        atomic.Bool
+	foregroundWriteBytes        atomic.Uint64
 
 	stateMu              sync.Mutex
 	stopped              bool
+	timerParked          bool
 	debounceTimer        *time.Timer
 	debounceFirstArmedAt time.Time
 	backlogRetryTimer    *time.Timer
-	gateRetryTimer       *time.Timer
 	lastWriteKickFgBytes uint64
 	hasCleanLatch        bool
 	lastCleanCommitSeq   uint64
 	lastCleanWriteBytes  uint64
+	lastCleanFgBytes     uint64
 	lastCleanCoordEpoch  uint64
 	backlogDeferCount    int
 	backlogDeferSince    time.Time
@@ -165,8 +178,8 @@ type bgStorageMaintainWorker struct {
 	collectionPlanRetried       bool
 	coreDebtSupersessionRetried bool
 	leafRetryArmed              bool
-	leafRetryCommitSeq    uint64
-	leafRetryQuietSince   time.Time
+	leafRetryCommitSeq          uint64
+	leafRetryQuietSince         time.Time
 
 	// Guarded by runSem. A core pass can release the last pins only
 	// after its final GC. Allow one quiet whole-generation sweep.
@@ -181,7 +194,6 @@ type bgStorageMaintainWorker struct {
 	writeQuietWindow        time.Duration
 	writeKickMaxWait        time.Duration
 	backlogRetryInterval    time.Duration
-	gateRetryInterval       time.Duration
 	maxBacklogDeferrals     int
 	maxBacklogDeferAge      time.Duration
 	planCoreFn              func(ctx context.Context, db *DB, opts CompactStorageOptions) (CompactStorageStats, error)
@@ -194,6 +206,7 @@ type bgStorageMaintainWorker struct {
 	activeSinceUnix        atomic.Int64
 	compactions            atomic.Uint64
 	bulkIngestSkips        atomic.Uint64
+	gateWaits              atomic.Uint64
 	gateSkips              atomic.Uint64
 	lastRunUnix            atomic.Int64
 	lastCompactUnix        atomic.Int64
@@ -317,7 +330,7 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 		w.enabled.Store(false)
 		return
 	}
-	if v := strings.TrimSpace(os.Getenv(envDisableBackgroundStorageCompaction)); v == "1" || strings.EqualFold(v, "true") {
+	if isBackgroundStorageCompactionDisabledByEnv() {
 		w.enabled.Store(false)
 		return
 	}
@@ -327,13 +340,16 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	w.closed.Store(false)
 	w.stateMu.Lock()
 	w.stopped = false
+	w.timerParked = false
 	w.lastWriteKickFgBytes = w.foregroundWriteBytes.Load()
 	w.stateMu.Unlock()
 
 	w.enabled.Store(true)
+	w.ownerDB.Store(db)
 	w.interval = interval
 	w.doneCh = make(chan struct{})
 	w.kickCh = make(chan struct{}, 1)
+	w.rearmCh = make(chan struct{}, 1)
 	w.cancel = cancel
 	w.lastErr.Store("")
 	w.lastBloatRatioMilli.Store(1000)
@@ -352,6 +368,7 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	}
 	if backend != nil {
 		backend.SetWriteVolumeObserver(backendObserver)
+		backend.SetStorageMaintenanceWakeObserver(w.wakeFromCleanLatch)
 		backend.SetBulkIngestEndObserver(func() {
 			if w.closed.Load() || !w.Enabled() {
 				return
@@ -363,34 +380,145 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	}
 	if cached != nil {
 		cached.SetWriteVolumeObserver(cachedObserver)
+		cached.SetForegroundWriteWake(w.wakeFromCleanLatch)
 	}
 	w.clearObservers = func() {
 		if backend != nil {
 			backend.SetWriteVolumeObserver(nil)
+			backend.SetStorageMaintenanceWakeObserver(nil)
 			backend.SetBulkIngestEndObserver(nil)
 		}
 		if cached != nil {
 			cached.SetWriteVolumeObserver(nil)
+			cached.SetForegroundWriteWake(nil)
 		}
 	}
 
+	initialDelay := initialBgStorageAuditDelay(db.Dir(), interval)
 	go func() {
 		defer close(w.doneCh)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		timer := time.NewTimer(initialDelay)
+		timerActive := true
+		stopTimer := func() {
+			if !timerActive {
+				return
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerActive = false
+		}
+		resetTimer := func(d time.Duration) {
+			stopTimer()
+			timer.Reset(d)
+			timerActive = true
+		}
+		defer stopTimer()
 
 		for {
+			var timerC <-chan time.Time
+			if timerActive {
+				timerC = timer.C
+			}
 			select {
 			case <-stopCh:
 				return
+			case <-w.rearmCh:
+				if !timerActive {
+					resetTimer(interval)
+				}
+				continue
 			case <-w.kickCh:
-			case <-ticker.C:
+			case <-timerC:
+				timerActive = false
 			}
 			passCtx, passCancel := context.WithTimeout(ctx, w.autonomousPassTimeout())
 			_, _ = w.runOnceMode(passCtx, db, true)
 			passCancel()
+
+			if w.shouldParkIdleTimer(db) {
+				stopTimer()
+				// Dekker re-check: if wakeFromCleanLatch / noteWriteActivity
+				// cleared timerParked concurrently after shouldParkIdleTimer,
+				// drain rearmCh and re-arm the periodic timer immediately.
+				w.stateMu.Lock()
+				stillParked := w.timerParked && !w.stopped
+				w.stateMu.Unlock()
+				if !stillParked {
+					select {
+					case <-w.rearmCh:
+					default:
+					}
+					resetTimer(interval)
+				}
+			} else {
+				resetTimer(interval)
+			}
 		}
 	}()
+}
+
+func (w *bgStorageMaintainWorker) wakeFromCleanLatch() {
+	if w == nil || w.closed.Load() || !w.Enabled() {
+		return
+	}
+	w.stateMu.Lock()
+	if w.stopped {
+		w.stateMu.Unlock()
+		return
+	}
+	needRearm := w.hasCleanLatch || w.timerParked
+	w.hasCleanLatch = false
+	w.timerParked = false
+	w.stateMu.Unlock()
+	if needRearm && w.rearmCh != nil {
+		select {
+		case w.rearmCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (w *bgStorageMaintainWorker) shouldParkIdleTimer(db *DB) bool {
+	if w == nil || db == nil || w.closed.Load() || db.backend == nil {
+		return false
+	}
+	if w.hasLeafSettlePending.Load() {
+		return false
+	}
+	if db.backend.HasLegacyStorageMaintenanceHooks() || db.backend.HasDirtyStorageMaintenanceCoordinatorHooks() {
+		return false
+	}
+	if db.cached != nil {
+		db.cached.ArmForegroundWriteWake()
+		if db.cached.QueueBacklogBytes() > 0 || db.cached.MutableBytes() > 0 {
+			return false
+		}
+	}
+	commitSeq := w.readCommitSeq(db)
+	writeBytes := w.readWriteBytes(db)
+	fgBytes := w.foregroundWriteBytes.Load()
+	coordEpoch := db.backend.StorageMaintenanceCoordinatorEpoch()
+
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.stopped || !w.hasCleanLatch || !w.backoffUntil.IsZero() {
+		w.timerParked = false
+		return false
+	}
+	if commitSeq != w.lastCleanCommitSeq ||
+		writeBytes != w.lastCleanWriteBytes ||
+		fgBytes != w.lastCleanFgBytes ||
+		coordEpoch != w.lastCleanCoordEpoch {
+		w.hasCleanLatch = false
+		w.timerParked = false
+		return false
+	}
+	w.timerParked = true
+	return true
 }
 
 func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysForeground bool, backend *treedbdb.DB) {
@@ -414,12 +542,20 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 		return
 	}
 	now := w.now()
+	owner := w.ownerDB.Load()
+	deferredVecActive := owner != nil && owner.bgVac.deferredVectorBuildActive(now, owner)
 
 	shouldKickNow := false
+	needRearm := false
 	w.stateMu.Lock()
 	if w.stopped {
 		w.stateMu.Unlock()
 		return
+	}
+	if w.hasCleanLatch || w.timerParked {
+		w.hasCleanLatch = false
+		w.timerParked = false
+		needRearm = true
 	}
 	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
 		if curFgBytes >= w.backoffStartFgBytes && curFgBytes-w.backoffStartFgBytes >= defaultBgCompactBackoffResetWriteBytes {
@@ -445,10 +581,36 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 			w.debounceFirstArmedAt = time.Time{}
 			w.bulkIngestDeferred.Store(true)
 			w.stateMu.Unlock()
+			if needRearm && w.rearmCh != nil {
+				select {
+				case w.rearmCh <- struct{}{}:
+				default:
+				}
+			}
 			// Dekker re-check: if the final BeginBulkIngest scope ended
 			// concurrently before bulkIngestDeferred was stored, kick now so
 			// the deferred maintenance check is never lost.
 			if !backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
+				w.Kick()
+			}
+			return
+		}
+		if deferredVecActive {
+			if w.debounceTimer != nil {
+				w.debounceTimer.Stop()
+				w.debounceTimer = nil
+			}
+			w.debounceFirstArmedAt = time.Time{}
+			w.deferredVectorBuildDeferred.Store(true)
+			owner.bgVac.deferredVectorBuildDebt.Store(true)
+			w.stateMu.Unlock()
+			if needRearm && w.rearmCh != nil {
+				select {
+				case w.rearmCh <- struct{}{}:
+				default:
+				}
+			}
+			if !owner.bgVac.deferredVectorBuildActive(now, owner) && w.deferredVectorBuildDeferred.Swap(false) {
 				w.Kick()
 			}
 			return
@@ -493,6 +655,12 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 	}
 	w.stateMu.Unlock()
 
+	if needRearm && w.rearmCh != nil {
+		select {
+		case w.rearmCh <- struct{}{}:
+		default:
+		}
+	}
 	if shouldKickNow {
 		w.Kick()
 	}
@@ -532,32 +700,6 @@ func (w *bgStorageMaintainWorker) clearBacklogRetryLocked() {
 	}
 }
 
-func (w *bgStorageMaintainWorker) armGateRetryLocked() {
-	if w.stopped || !w.Enabled() || w.kickCh == nil || w.gateRetryTimer != nil {
-		return
-	}
-	retry := w.gateRetryInterval
-	if retry <= 0 {
-		retry = defaultBgCompactGateRetryInterval
-	}
-	w.gateRetryTimer = time.AfterFunc(retry, func() {
-		w.stateMu.Lock()
-		w.gateRetryTimer = nil
-		stopped := w.stopped
-		w.stateMu.Unlock()
-		if !stopped {
-			w.Kick()
-		}
-	})
-}
-
-func (w *bgStorageMaintainWorker) clearGateRetryLocked() {
-	if w.gateRetryTimer != nil {
-		w.gateRetryTimer.Stop()
-		w.gateRetryTimer = nil
-	}
-}
-
 // A stalled leaf pass can be overtaken by many small publications without
 // reaching the byte threshold for resetting backoff. Observe a newer stable
 // root on ordinary worker ticks before allowing one fresh assessment. There
@@ -582,6 +724,7 @@ func (w *bgStorageMaintainWorker) armLeafSettle(db *DB, stats CompactStorageStat
 	}
 	w.leafSettleAfter = w.now().Add(defaultBgCompactWriteQuietWindow)
 	w.leafSettleSeq, w.leafSettleFgBytes = w.readCommitSeq(db), w.foregroundWriteBytes.Load()
+	w.hasLeafSettlePending.Store(true)
 }
 
 func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, beforeFgBytes, afterFgBytes uint64) {
@@ -640,6 +783,7 @@ func (w *bgStorageMaintainWorker) Stop() {
 			w.clearObservers()
 			w.clearObservers = nil
 		}
+		w.ownerDB.Store(nil)
 		w.stateMu.Lock()
 		w.stopped = true
 		w.debounceFirstArmedAt = time.Time{}
@@ -648,7 +792,6 @@ func (w *bgStorageMaintainWorker) Stop() {
 			w.debounceTimer = nil
 		}
 		w.clearBacklogRetryLocked()
-		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
 
 		if w.cancel != nil {
@@ -763,6 +906,45 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		}()
 	}
 
+	if autonomous {
+		proceed, reqBand, preErr := w.precheckAutonomousAdmission(runCtx, db)
+		if !proceed || preErr != nil {
+			return false, preErr
+		}
+		ticket := bgStorageMaintainSched.Acquire(reqBand)
+		waitedForSched := ticket.Waited()
+		if waitedForSched {
+			stopCh := w.ensureStopCh()
+			select {
+			case <-ticket.Ready():
+				w.gateWaits.Add(1)
+			case <-stopCh:
+				ticket.Cancel()
+				w.gateSkips.Add(1)
+				return false, nil
+			case <-runCtx.Done():
+				ticket.Cancel()
+				w.gateSkips.Add(1)
+				return false, runCtx.Err()
+			}
+		}
+		defer ticket.Release()
+
+		if err := w.acquireRunLock(runCtx); err != nil {
+			return false, err
+		}
+		defer func() { <-w.runSem }()
+		if waitedForSched && w.kickCh != nil {
+			// Coalesce any duplicate kick token that arrived while waiting for
+			// admission; we are about to sample fresh DB state right below.
+			select {
+			case <-w.kickCh:
+			default:
+			}
+		}
+		return w.runOnceUnderLocks(runCtx, db, true, waitedForSched)
+	}
+
 	if err := w.acquireRunLock(runCtx); err != nil {
 		if w.closed.Load() && !autonomous {
 			return false, ErrClosed
@@ -770,7 +952,132 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		return false, err
 	}
 	defer func() { <-w.runSem }()
+	return w.runOnceUnderLocks(runCtx, db, false, false)
+}
 
+// precheckAutonomousAdmission performs fast, zero-I/O DB-local gates under a
+// brief runSem hold before touching the process-wide scheduler so clean-latched,
+// backed-off, bulk-ingesting, or backlog-deferring DBs never contend on the
+// global maintenance queue.
+func (w *bgStorageMaintainWorker) precheckAutonomousAdmission(runCtx context.Context, db *DB) (bool, maintBand, error) {
+	if err := w.acquireRunLock(runCtx); err != nil {
+		return false, 0, err
+	}
+	defer func() { <-w.runSem }()
+
+	if w.closed.Load() || db.backend == nil || db.backend.IsClosing() {
+		return false, 0, nil
+	}
+	now := w.now()
+	if db.backend.BulkIngestActive() {
+		w.bulkIngestDeferred.Store(true)
+		if !db.backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
+			w.Kick()
+		}
+		w.bulkIngestSkips.Add(1)
+		w.startedRuns.Add(1)
+		w.runs.Add(1)
+		w.lastRunUnix.Store(now.Unix())
+		return false, 0, nil
+	}
+	if db.bgVac.deferredVectorBuildActive(now, db) {
+		w.deferredVectorBuildDeferred.Store(true)
+		if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+			w.Kick()
+		}
+		db.bgVac.deferredVectorBuildDebt.Store(true)
+		db.bgVac.deferredVectorBuildSkips.Add(1)
+		w.startedRuns.Add(1)
+		w.runs.Add(1)
+		w.lastRunUnix.Store(now.Unix())
+		return false, 0, nil
+	}
+
+	beforeCommitSeq := w.readCommitSeq(db)
+	beforeWriteBytes := w.readWriteBytes(db)
+	beforeFgBytes := w.foregroundWriteBytes.Load()
+	beforeCoordEpoch := db.backend.StorageMaintenanceCoordinatorEpoch()
+	hasLegacyHooks := db.backend.HasLegacyStorageMaintenanceHooks()
+
+	leafSettleReady := false
+	if !w.leafSettleAfter.IsZero() {
+		if w.leafSettleSeq != beforeCommitSeq || w.leafSettleFgBytes != beforeFgBytes {
+			w.leafSettleAfter = now.Add(defaultBgCompactWriteQuietWindow)
+			w.leafSettleSeq, w.leafSettleFgBytes = beforeCommitSeq, beforeFgBytes
+			w.hasLeafSettlePending.Store(true)
+		}
+		leafSettleReady = !now.Before(w.leafSettleAfter)
+	}
+
+	w.stateMu.Lock()
+	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
+		if beforeFgBytes >= w.backoffStartFgBytes && beforeFgBytes-w.backoffStartFgBytes >= defaultBgCompactBackoffResetWriteBytes {
+			w.noProgressStreak = 0
+			w.backoffUntil = time.Time{}
+			w.noProgressStreakAtomic.Store(0)
+			w.backoffUntilUnix.Store(0)
+		} else if w.leafRetryReadyLocked(now, beforeCommitSeq) {
+			w.leafRetryArmed = false
+			w.backoffUntil = time.Time{}
+			w.backoffUntilUnix.Store(0)
+		} else {
+			w.stateMu.Unlock()
+			w.startedRuns.Add(1)
+			w.runs.Add(1)
+			w.lastRunUnix.Store(now.Unix())
+			return false, 0, nil
+		}
+	}
+	cleanLatched := !hasLegacyHooks &&
+		w.hasCleanLatch &&
+		beforeCommitSeq == w.lastCleanCommitSeq &&
+		beforeWriteBytes == w.lastCleanWriteBytes &&
+		beforeCoordEpoch == w.lastCleanCoordEpoch
+	w.stateMu.Unlock()
+
+	if cleanLatched && !leafSettleReady && !db.backend.HasDirtyStorageMaintenanceCoordinatorHooks() {
+		w.startedRuns.Add(1)
+		w.runs.Add(1)
+		w.lastRunUnix.Store(now.Unix())
+		return false, 0, nil
+	}
+
+	backlog := w.readQueueBacklogBytes(db)
+	if backlog > 0 {
+		w.stateMu.Lock()
+		maxDefers := w.maxBacklogDeferrals
+		if maxDefers <= 0 {
+			maxDefers = defaultBgCompactMaxBacklogDeferrals
+		}
+		maxAge := w.maxBacklogDeferAge
+		if maxAge <= 0 {
+			maxAge = defaultBgCompactMaxBacklogDeferAge
+		}
+		bypassAllowed := w.backlogDeferCount >= maxDefers ||
+			(!w.backlogDeferSince.IsZero() && now.Sub(w.backlogDeferSince) >= maxAge)
+		if !bypassAllowed {
+			if w.backlogDeferCount == 0 {
+				w.backlogDeferSince = now
+			}
+			w.backlogDeferCount++
+			w.armBacklogRetryLocked(now, maxAge)
+			w.stateMu.Unlock()
+			w.startedRuns.Add(1)
+			w.runs.Add(1)
+			w.lastRunUnix.Store(now.Unix())
+			return false, 0, nil
+		}
+		w.stateMu.Unlock()
+	}
+
+	reqBand := maintBand(w.lastBand.Load())
+	if reqBand < maintBandBloated && db.bgVac.priorityDebtPending(db) {
+		reqBand = maintBandBloated
+	}
+	return true, reqBand, nil
+}
+
+func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *DB, autonomous bool, waitedForSched bool) (bool, error) {
 	if w.closed.Load() {
 		if autonomous {
 			return false, nil
@@ -784,24 +1091,27 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	if db.backend == nil || db.backend.IsClosing() {
 		return false, nil
 	}
-	w.startedRuns.Add(1)
-	w.inFlight.Store(true)
-	w.activeSinceUnix.Store(now.Unix())
-	defer func() {
-		w.inFlight.Store(false)
-		w.activeSinceUnix.Store(0)
-	}()
 	if autonomous && db.backend.BulkIngestActive() {
 		w.bulkIngestDeferred.Store(true)
 		if !db.backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
 			w.Kick()
 		}
 		w.bulkIngestSkips.Add(1)
+		w.startedRuns.Add(1)
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
 		return false, nil
 	}
-	if db.bgVac.deferredVectorBuildEpoch.Load() != nil {
+	if db.bgVac.deferredVectorBuildActive(now, db) {
+		if autonomous {
+			w.deferredVectorBuildDeferred.Store(true)
+			if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+				w.Kick()
+			}
+			db.bgVac.deferredVectorBuildDebt.Store(true)
+			db.bgVac.deferredVectorBuildSkips.Add(1)
+		}
+		w.startedRuns.Add(1)
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
 		return false, nil
@@ -818,13 +1128,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		if w.leafSettleSeq != beforeCommitSeq || w.leafSettleFgBytes != beforeFgBytes {
 			w.leafSettleAfter = now.Add(defaultBgCompactWriteQuietWindow)
 			w.leafSettleSeq, w.leafSettleFgBytes = beforeCommitSeq, beforeFgBytes
+			w.hasLeafSettlePending.Store(true)
 		}
 		leafSettleReady = !now.Before(w.leafSettleAfter)
 	}
 
-	// Autonomous-only pre-plan gates:
-	// 1. Exponential backoff takes precedence over ticks, write kicks, and backlog deadline.
-	// 2. 0-I/O dirty gate parks unchanged converged DBs with 0 plans and 0 hook calls.
+	// Re-evaluate pre-plan gates if state changed while waiting for admission.
 	if autonomous {
 		w.stateMu.Lock()
 		if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
@@ -834,13 +1143,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.noProgressStreakAtomic.Store(0)
 				w.backoffUntilUnix.Store(0)
 			} else if w.leafRetryReadyLocked(now, beforeCommitSeq) {
-				// Consume the retry without crediting progress. A second
-				// stall must escalate the original exponential backoff.
 				w.leafRetryArmed = false
 				w.backoffUntil = time.Time{}
 				w.backoffUntilUnix.Store(0)
 			} else {
 				w.stateMu.Unlock()
+				w.startedRuns.Add(1)
 				w.runs.Add(1)
 				w.lastRunUnix.Store(now.Unix())
 				return false, nil
@@ -854,11 +1162,23 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		w.stateMu.Unlock()
 
 		if cleanLatched && !leafSettleReady && !db.backend.HasDirtyStorageMaintenanceCoordinatorHooks() {
-			w.runs.Add(1)
-			w.lastRunUnix.Store(now.Unix())
+			if !waitedForSched {
+				w.startedRuns.Add(1)
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+			}
 			return false, nil
 		}
 	}
+
+	w.deferredVectorBuildDeferred.Store(false)
+	w.startedRuns.Add(1)
+	w.inFlight.Store(true)
+	w.activeSinceUnix.Store(now.Unix())
+	defer func() {
+		w.inFlight.Store(false)
+		w.activeSinceUnix.Store(0)
+	}()
 
 	backlog := w.readQueueBacklogBytes(db)
 	if backlog > 0 {
@@ -890,35 +1210,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			return false, nil
 		}
 		w.clearBacklogRetryLocked()
-		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
 	} else {
 		w.stateMu.Lock()
 		w.backlogDeferCount = 0
 		w.backlogDeferSince = time.Time{}
 		w.clearBacklogRetryLocked()
-		w.clearGateRetryLocked()
 		w.stateMu.Unlock()
-	}
-
-	// Bound automatic background maintenance to one active DB per process.
-	// Explicit/manual calls (autonomous == false and direct CompactStorage)
-	// bypass this gate. When busy, yield cleanly without failing, recording
-	// backoff, or losing a pending kick.
-	if autonomous {
-		if !tryAcquireBgStorageMaintainGate() {
-			w.stateMu.Lock()
-			w.armGateRetryLocked()
-			w.stateMu.Unlock()
-			w.gateSkips.Add(1)
-			w.runs.Add(1)
-			w.lastRunUnix.Store(now.Unix())
-			return false, nil
-		}
-		w.stateMu.Lock()
-		w.clearGateRetryLocked()
-		w.stateMu.Unlock()
-		defer releaseBgStorageMaintainGate()
 	}
 
 	// Legacy opaque hooks (kept for backwards compatibility with callers/tests).
@@ -1042,20 +1340,36 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			eligible := corePlan.RemainingDebt.LeafGCGenerations > 0
 			if leafSettleReady || (!eligible && corePlan.LeafGenerationGC.GenerationsRetiring == 0) {
 				w.leafSettleAfter = time.Time{}
+				w.hasLeafSettlePending.Store(false)
 			}
 			settleOnly = leafSettleReady && eligible && backlog == 0 &&
 				!assessment.collectionActionable && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut &&
 				beforeCommitSeq == w.readCommitSeq(db) && beforeFgBytes == w.foregroundWriteBytes.Load()
 		}
 		if assessment.band == bgStorageBandConverged && !settleOnly {
-			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut
 			afterFgBytes := w.foregroundWriteBytes.Load()
+			afterCommitSeq := w.readCommitSeq(db)
+			afterWriteBytes := w.readWriteBytes(db)
+			afterCoordEpoch := db.backend.StorageMaintenanceCoordinatorEpoch()
+			unchangedDuringPlan := afterFgBytes == beforeFgBytes &&
+				afterCommitSeq == beforeCommitSeq &&
+				afterWriteBytes == beforeWriteBytes &&
+				afterCoordEpoch == beforeCoordEpoch
+			canLatch := unchangedDuringPlan &&
+				!w.planHasHiddenPinnedDebtForDB(db, corePlan) &&
+				!hookPlan.HasHiddenPinnedDebt &&
+				!hookPlan.IncompleteScan &&
+				!hookPlan.PlanTimedOut &&
+				!db.backend.HasDirtyStorageMaintenanceCoordinatorHooks()
 			w.stateMu.Lock()
 			w.hasCleanLatch = canLatch
 			if canLatch {
 				w.lastCleanCommitSeq = beforeCommitSeq
 				w.lastCleanWriteBytes = beforeWriteBytes
+				w.lastCleanFgBytes = beforeFgBytes
 				w.lastCleanCoordEpoch = beforeCoordEpoch
+			} else {
+				w.timerParked = false
 			}
 			w.backlogDeferCount = 0
 			w.backlogDeferSince = time.Time{}
@@ -1186,6 +1500,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			coreStats.LeafGenerationGC.FilesDeleted = gc.FilesDeleted
 		} else {
 			w.leafSettleAfter = time.Time{}
+			w.hasLeafSettlePending.Store(false)
 			coreStats, err = w.compactCore(runCtx, db, coreOpts)
 		}
 		if err != nil {
@@ -1467,6 +1782,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx context.Context, db *DB, now time.Time, beforeFgBytes uint64) (bool, error) {
 	w.inMaintenance.Store(true)
 	w.leafSettleAfter = time.Time{}
+	w.hasLeafSettlePending.Store(false)
 	coreStats, err := w.compactCore(ctx, db, autonomousCompactStorageOptions(CompactStorageFull))
 	w.inMaintenance.Store(false)
 
@@ -1525,6 +1841,52 @@ func planHasHiddenPinnedDebt(plan CompactStorageStats) bool {
 		plan.ValueLogGC.SegmentsProtectedOther > 0 ||
 		plan.ValueLogGC.ObservedSourceSegmentsProtected > 0 ||
 		plan.LeafGenerationGC.GenerationsRetiring > 0
+}
+
+// planHasHiddenPinnedDebtForDB checks hidden pinned storage debt while
+// excluding open active caching.DB writer segments (ActiveValueLogWriterPaths)
+// from SegmentsProtectedOther so converged stores with open active writer lanes
+// outside valueLogKeepRecentSegmentsPerLane latch clean after their first audit.
+func (w *bgStorageMaintainWorker) planHasHiddenPinnedDebtForDB(db *DB, plan CompactStorageStats) bool {
+	if plan.ValueLogGC.SegmentsProtectedRetained > 0 ||
+		plan.ValueLogGC.ObservedSourceSegmentsProtected > 0 ||
+		plan.LeafGenerationGC.GenerationsRetiring > 0 {
+		return true
+	}
+	if plan.ValueLogGC.SegmentsProtectedOther <= 0 {
+		return false
+	}
+	if db == nil || db.cached == nil || db.backend == nil {
+		return true
+	}
+	activeWriters := db.cached.ActiveValueLogWriterPaths()
+	if len(activeWriters) == 0 {
+		return true
+	}
+	activeSet := make(map[string]struct{}, len(activeWriters))
+	for _, p := range activeWriters {
+		if p != "" {
+			activeSet[p] = struct{}{}
+		}
+	}
+	var protected []string
+	if db.cached.COWMode() {
+		protected = db.cached.ValueLogProtectedPaths()
+	} else {
+		protected = db.cached.ValueLogInUsePaths()
+	}
+	for _, p := range protected {
+		if p == "" {
+			continue
+		}
+		if _, isActive := activeSet[p]; isActive {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil || !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }
 
 func usageDomainBytes(usages []CompactStorageUsage, name string) int64 {
@@ -1828,7 +2190,12 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	out["treedb.bg_storage_compact.active_since_unix"] = fmt.Sprintf("%d", w.activeSinceUnix.Load())
 	out["treedb.bg_storage_compact.compactions"] = fmt.Sprintf("%d", w.compactions.Load())
 	out["treedb.bg_storage_compact.bulk_ingest_skips_total"] = fmt.Sprintf("%d", w.bulkIngestSkips.Load())
-	out["treedb.bg_storage_compact.gate_skips_total"] = fmt.Sprintf("%d", w.gateSkips.Load())
+	gateWaits := fmt.Sprintf("%d", w.gateWaits.Load())
+	gateSkips := fmt.Sprintf("%d", w.gateSkips.Load())
+	out["treedb.bg_storage_compact.gate_waits"] = gateWaits
+	out["treedb.bg_storage_compact.gate_waits_total"] = gateWaits
+	out["treedb.bg_storage_compact.gate_skips"] = gateSkips
+	out["treedb.bg_storage_compact.gate_skips_total"] = gateSkips
 	out["treedb.bg_storage_compact.last_run_unix"] = fmt.Sprintf("%d", w.lastRunUnix.Load())
 	out["treedb.bg_storage_compact.last_compact_unix"] = fmt.Sprintf("%d", w.lastCompactUnix.Load())
 	out["treedb.bg_storage_compact.band"] = fmt.Sprintf("%d", w.lastBand.Load())

@@ -6393,6 +6393,77 @@ func (db *DB) ValueLogInUsePaths() []string {
 	return db.valueOnlyLogPaths(db.valueLogInUsePaths())
 }
 
+// ActiveValueLogWriterPaths returns the non-leaf value-log segment paths
+// currently open as active writers on this cached DB's writer lanes (excluding
+// sealed retained lifecycle paths and queued unflushed memtable segments).
+func (db *DB) ActiveValueLogWriterPaths() []string {
+	if db == nil || !db.valueLogEnabled() {
+		return nil
+	}
+	raw := db.valueOnlyLogPaths(db.currentValueLogPaths())
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, path := range raw {
+		if path == "" {
+			continue
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (db *DB) externalNonCOWStorageMaintenanceOwned() bool {
+	return db != nil && db.externalStorageMaintenanceOwner && db.cow == nil
+}
+
+// ExternalNonCOWStorageMaintenanceOwned reports whether an outer maintenance
+// scheduler (such as kv.DB's bgStorageMaintainWorker) owns automatic non-COW
+// value-log and leaf-generation storage maintenance for this cached DB.
+func (db *DB) ExternalNonCOWStorageMaintenanceOwned() bool {
+	return db.externalNonCOWStorageMaintenanceOwned()
+}
+
+// MutableBytes returns the current unflushed mutable memtable bytes in non-COW
+// modes (or 0 in COW / nil receivers).
+func (db *DB) MutableBytes() int64 {
+	if db == nil || db.cow != nil {
+		return 0
+	}
+	return db.mutableBytes.Load()
+}
+
+// SetForegroundWriteWake installs (or clears, when fn == nil) a one-shot wake
+// callback fired on the next foreground write after ArmForegroundWriteWake().
+func (db *DB) SetForegroundWriteWake(fn func()) {
+	if db == nil {
+		return
+	}
+	if fn == nil {
+		db.foregroundWriteWakeArmed.Store(false)
+		db.foregroundWriteWakeFn.Store(nil)
+		return
+	}
+	db.foregroundWriteWakeFn.Store(&fn)
+}
+
+// ArmForegroundWriteWake arms a one-shot notification on the next foreground
+// noteWrite() so an idle 0-Hz maintenance scheduler wakes immediately even for
+// sub-threshold cached writes.
+func (db *DB) ArmForegroundWriteWake() {
+	if db == nil || db.foregroundWriteWakeFn.Load() == nil {
+		return
+	}
+	db.foregroundWriteWakeArmed.Store(true)
+}
+
 // ActiveDictIDs returns the dictionary IDs currently cached by active writers
 // in this cached DB instance so SystemMetadataAudit/SystemMetadataGC can pin
 // them during online maintenance.
@@ -10261,6 +10332,17 @@ type Options struct {
 	// ValueLogTemplateReadStrict controls strict template decode behavior.
 	ValueLogTemplateReadStrict bool
 
+	// BackendOnly indicates that the backend owns logical publication and no
+	// cached memtable flush worker is needed (for example,
+	// OpenBackendWithCachedLeafLog).
+	BackendOnly bool
+	// ExternalStorageMaintenanceOwner indicates that an outer public
+	// maintenance scheduler (such as kv.DB's debt-driven
+	// bgStorageMaintainWorker) owns automatic value-log and leaf-generation
+	// storage maintenance for non-COW modes, retiring the competing internal
+	// vlogGenerationLoop and post-checkpoint rewrite kicks.
+	ExternalStorageMaintenanceOwner bool
+
 	// NotifyError is an optional hook for background maintenance failures.
 	NotifyError func(error)
 }
@@ -10949,6 +11031,10 @@ type DB struct {
 	disableJournal                                               bool
 	externalCommandWAL                                           bool
 	disablePrivateCOWLeafPack                                    bool
+	backendOnly                                                  bool
+	externalStorageMaintenanceOwner                              bool
+	foregroundWriteWakeArmed                                     atomic.Bool
+	foregroundWriteWakeFn                                        atomic.Pointer[func()]
 	relaxedSync                                                  bool
 	notifyError                                                  func(error)
 	debugFlushPointers                                           bool
@@ -15554,6 +15640,8 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		journalLanesPhysicalCores:                  journalLaneDefaults.PhysicalCores,
 		lanes:                                      lanes,
 		flushLaneMu:                                make([]sync.Mutex, len(lanes)),
+		backendOnly:                                opts.BackendOnly,
+		externalStorageMaintenanceOwner:            opts.ExternalStorageMaintenanceOwner,
 	}
 	db.nextEntryRevisionFn = db.nextEntryRevision
 	if guarded, ok := backend.(interface {
@@ -15776,14 +15864,20 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		db.unregisterForegroundReadObserver = registrar.RegisterForegroundReadObserver(db.noteRead, db.beginRawForegroundRead)
 	}
 
-	// Start background flusher and retired value-log reader reconciler
-	db.wg.Add(2)
+	// Start background flusher (unless backend-only non-COW) and retired
+	// value-log reader reconciler.
 	if db.cow != nil {
 		db.cow.flushWake = db.flushCh
 		db.cow.ownerDB = db
 	}
-	go db.flushLoop()
-	go db.retiredVlogReconcileLoop()
+	if db.backendOnly && db.cow == nil {
+		db.wg.Add(1)
+		go db.retiredVlogReconcileLoop()
+	} else {
+		db.wg.Add(2)
+		go db.flushLoop()
+		go db.retiredVlogReconcileLoop()
+	}
 	db.startVlogGenerationLoop()
 	db.startVlogShapeLoop()
 	registerTreeDBExpvarStatsDB(db)
@@ -16669,6 +16763,11 @@ func (db *DB) endForegroundWrite() {
 func (db *DB) noteWrite() {
 	if db == nil {
 		return
+	}
+	if db.foregroundWriteWakeArmed.Load() && db.foregroundWriteWakeArmed.CompareAndSwap(true, false) {
+		if fnPtr := db.foregroundWriteWakeFn.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)()
+		}
 	}
 	now := time.Now().UnixNano()
 	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
@@ -22825,6 +22924,10 @@ func (db *DB) startVlogGenerationLoop() {
 	if db == nil {
 		return
 	}
+	if db.externalNonCOWStorageMaintenanceOwned() {
+		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
+		return
+	}
 	if envBool(envDisableVlogGenerationLoop) {
 		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 		return
@@ -22852,6 +22955,10 @@ func (db *DB) startVlogGenerationLoop() {
 
 func (db *DB) maybeArmWALOnVlogGenerationLoopForSteadyPhase() {
 	if db == nil || db.disableJournal || db.closing.Load() {
+		return
+	}
+	if db.externalNonCOWStorageMaintenanceOwned() {
+		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 		return
 	}
 	if envBool(envDisableVlogGenerationLoop) {
@@ -22893,7 +23000,7 @@ func (db *DB) vlogGenerationLoop() {
 }
 
 func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
-	if db == nil {
+	if db == nil || db.externalNonCOWStorageMaintenanceOwned() {
 		return false
 	}
 	// The bounded private-COW path owns no full cache maintenance fence. It
@@ -26017,6 +26124,9 @@ func (db *DB) EndDeferredVectorBuildMaintenance(serviced bool) {
 	pendingUntil := db.vlogGenerationRewriteDeadlineWakePendingUntilNS.Swap(0)
 	auto := db.vlogGenerationRewriteDeadlineWakeAutomatic.Load()
 	db.vlogGenerationMaintenancePendingMu.Unlock()
+	if db.externalNonCOWStorageMaintenanceOwned() {
+		return
+	}
 	if pendingUntil > 0 {
 		db.scheduleVlogGenerationRewriteDeadlineWake(pendingUntil, auto)
 	}
@@ -29496,7 +29606,7 @@ func (db *DB) SetMaintenancePhase(phase MaintenancePhase) {
 		return
 	}
 	db.debugVlogMaintf("maintenance_phase_change from=%s to=%s", maintenancePhaseString(uint32(prev)), maintenancePhaseString(uint32(phase)))
-	if phase == MaintenancePhaseSteady {
+	if phase == MaintenancePhaseSteady && !db.externalNonCOWStorageMaintenanceOwned() {
 		db.maybeArmWALOnVlogGenerationLoopForSteadyPhase()
 		db.scheduleDueVlogGenerationDeferredMaintenance(false)
 		db.schedulePendingVlogGenerationCheckpointKick()
@@ -29517,6 +29627,10 @@ func (db *DB) maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic bool) 
 		if db != nil {
 			db.debugVlogMaintf("checkpoint_kick_skip reason=closing")
 		}
+		return
+	}
+	if db.externalNonCOWStorageMaintenanceOwned() {
+		db.debugVlogMaintf("checkpoint_kick_skip reason=external_owner")
 		return
 	}
 	if db.coalesceDeferredVectorBuildVlogMaintenance() {

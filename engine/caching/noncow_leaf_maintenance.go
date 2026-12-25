@@ -269,7 +269,7 @@ func (db *DB) ensureNonCOWLeafMaintenanceState() *nonCOWLeafMaintenanceState {
 }
 
 func (db *DB) nonCOWLeafMaintenanceEnabled() bool {
-	if db == nil || db.cow != nil || db.disablePrivateCOWLeafPack || !db.indexOuterLeavesInValueLog ||
+	if db == nil || db.cow != nil || db.externalStorageMaintenanceOwner || db.disablePrivateCOWLeafPack || !db.indexOuterLeavesInValueLog ||
 		db.valueLogGenerationPolicy != uint8(backenddb.ValueLogGenerationHotWarmCold) ||
 		envBool(envDisableVlogGenerationLoop) {
 		return false

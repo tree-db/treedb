@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -86,12 +86,6 @@ func shouldRCLockDML(ctx context.Context, tx *collections.Transaction, table str
 		!multiDMLSkipRCLockFromCtx(ctx)
 }
 
-type lockedRowRecord struct {
-	id       []byte
-	prevMode collections.RowLockMode
-	hadLock  bool
-}
-
 // stmtRowLockTracker records row locks newly touched by a single SQL DML
 // statement under READ COMMITTED so mid-statement errors, predicate re-checks,
 // and deadlock-free join restarts restore only locks acquired by this statement
@@ -99,9 +93,10 @@ type lockedRowRecord struct {
 type stmtRowLockTracker struct {
 	tx      *collections.Transaction
 	table   string
-	records []lockedRowRecord
-	buf     [8]lockedRowRecord
+	records []collections.RowLockBatchEntry
+	buf     [8]collections.RowLockBatchEntry
 	seen    map[string]int
+	sorted  bool
 }
 
 func (t *stmtRowLockTracker) init(tx *collections.Transaction, table string) {
@@ -109,6 +104,7 @@ func (t *stmtRowLockTracker) init(tx *collections.Transaction, table string) {
 	t.table = table
 	t.records = t.buf[:0]
 	t.seen = nil
+	t.sorted = true
 }
 
 func (t *stmtRowLockTracker) len() int {
@@ -116,6 +112,34 @@ func (t *stmtRowLockTracker) len() int {
 }
 
 func (t *stmtRowLockTracker) indexOf(id []byte) int {
+	n := len(t.records)
+	if n == 0 {
+		return -1
+	}
+	if t.sorted || n == 1 {
+		if bytes.Compare(t.records[n-1].ID, id) < 0 {
+			return -1
+		}
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			cmp := bytes.Compare(t.records[mid].ID, id)
+			if cmp < 0 {
+				lo = mid + 1
+			} else if cmp > 0 {
+				hi = mid
+			} else {
+				return mid
+			}
+		}
+		return -1
+	}
+	if t.seen == nil && n > len(t.buf) {
+		t.seen = make(map[string]int, n*2)
+		for i := range t.records {
+			t.seen[string(t.records[i].ID)] = i
+		}
+	}
 	if t.seen != nil {
 		if idx, ok := t.seen[string(id)]; ok {
 			return idx
@@ -123,7 +147,7 @@ func (t *stmtRowLockTracker) indexOf(id []byte) int {
 		return -1
 	}
 	for i := range t.records {
-		if bytes.Equal(t.records[i].id, id) {
+		if bytes.Equal(t.records[i].ID, id) {
 			return i
 		}
 	}
@@ -135,78 +159,291 @@ func (t *stmtRowLockTracker) hasLocked(id []byte) bool {
 }
 
 func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode, hadLock bool) {
+	n := len(t.records)
+	if n == 0 {
+		t.records = append(t.records, collections.RowLockBatchEntry{
+			ID:       id,
+			PrevMode: prevMode,
+			HadLock:  hadLock,
+			Acquired: true,
+		})
+		t.sorted = true
+		t.seen = nil
+		return
+	}
+	if t.sorted {
+		cmp := bytes.Compare(t.records[n-1].ID, id)
+		if cmp < 0 {
+			t.records = append(t.records, collections.RowLockBatchEntry{
+				ID:       id,
+				PrevMode: prevMode,
+				HadLock:  hadLock,
+				Acquired: true,
+			})
+			return
+		}
+		if cmp == 0 || t.indexOf(id) >= 0 {
+			return
+		}
+		t.records = append(t.records, collections.RowLockBatchEntry{
+			ID:       id,
+			PrevMode: prevMode,
+			HadLock:  hadLock,
+			Acquired: true,
+		})
+		t.sorted = false
+		return
+	}
 	if t.indexOf(id) >= 0 {
 		return
 	}
 	idx := len(t.records)
-	t.records = append(t.records, lockedRowRecord{
-		id:       id,
-		prevMode: prevMode,
-		hadLock:  hadLock,
+	t.records = append(t.records, collections.RowLockBatchEntry{
+		ID:       id,
+		PrevMode: prevMode,
+		HadLock:  hadLock,
+		Acquired: true,
 	})
 	if t.seen != nil {
 		t.seen[string(id)] = idx
-	} else if len(t.records) > len(t.buf) {
-		t.seen = make(map[string]int, len(t.records)*2)
-		for i := range t.records {
-			t.seen[string(t.records[i].id)] = i
+	}
+}
+
+func isStrictlySortedNonEmptyIDs(ids [][]byte) bool {
+	if len(ids) == 0 || len(ids[0]) == 0 {
+		return false
+	}
+	for i := 1; i < len(ids); i++ {
+		if len(ids[i]) == 0 || bytes.Compare(ids[i-1], ids[i]) >= 0 {
+			return false
 		}
 	}
+	return true
 }
 
 func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (sortedLive [][]byte, anyRefreshed bool, err error) {
 	if len(ids) == 0 {
 		return nil, false, nil
 	}
-	if len(ids) == 1 {
-		id := ids[0]
-		if len(id) == 0 {
+	var uniqueIDs [][]byte
+	if isStrictlySortedNonEmptyIDs(ids) {
+		uniqueIDs = ids
+	} else {
+		var stackIDs [8][]byte
+		var buf [][]byte
+		if len(ids) <= len(stackIDs) {
+			buf = stackIDs[:0]
+		} else {
+			buf = make([][]byte, 0, len(ids))
+		}
+		for _, id := range ids {
+			if len(id) > 0 {
+				buf = append(buf, id)
+			}
+		}
+		if len(buf) == 0 {
 			return nil, false, nil
 		}
-		prevMode, hadLock := t.tx.RowLockInfo(t.table, id)
-		already := t.hasLocked(id)
-		acquired, _, _, refreshed, lErr := t.tx.LockKeyForReadCommittedRefresh(ctx, t.table, id, collections.RowLockModeUpdate, false, false)
+		if len(buf) > 1 {
+			slices.SortFunc(buf, bytes.Compare)
+			w := 1
+			for i := 1; i < len(buf); i++ {
+				if !bytes.Equal(buf[w-1], buf[i]) {
+					buf[w] = buf[i]
+					w++
+				}
+			}
+			buf = buf[:w]
+		}
+		if len(ids) <= len(stackIDs) {
+			// Copy escaping return slice only when needed; uniqueIDs on stack is
+			// fine for batch locking, and we allocate live below if returned.
+			owned := make([][]byte, len(buf))
+			copy(owned, buf)
+			uniqueIDs = owned
+		} else {
+			uniqueIDs = buf
+		}
+	}
+
+	if len(t.records) == 0 {
+		entries, refreshed, lErr := t.tx.LockKeysForReadCommittedRefreshBatch(
+			ctx,
+			t.table,
+			uniqueIDs,
+			collections.RowLockModeUpdate,
+			false,
+			false,
+			t.records[:0],
+		)
 		if lErr != nil {
 			return nil, false, lErr
 		}
-		if !acquired {
+		allAcquired := true
+		acquiredCount := 0
+		for i := range entries {
+			if entries[i].Acquired {
+				acquiredCount++
+			} else {
+				allAcquired = false
+			}
+		}
+		if allAcquired {
+			t.records = entries
+			t.sorted = true
+			t.seen = nil
+			return uniqueIDs, refreshed, nil
+		}
+		if acquiredCount == 0 {
+			clear(entries)
+			t.records = entries[:0]
+			t.sorted = true
+			t.seen = nil
 			return nil, refreshed, nil
 		}
-		if !already {
-			t.record(id, prevMode, hadLock)
+		live := make([][]byte, 0, acquiredCount)
+		w := 0
+		for i := range entries {
+			if !entries[i].Acquired {
+				continue
+			}
+			entries[w] = entries[i]
+			w++
+			live = append(live, entries[i].ID)
 		}
-		return ids, refreshed, nil
+		clear(entries[w:])
+		t.records = entries[:w]
+		t.sorted = true
+		t.seen = nil
+		return live, refreshed, nil
 	}
-	sorted := make([][]byte, len(ids))
-	copy(sorted, ids)
-	sort.Slice(sorted, func(i, j int) bool {
-		return bytes.Compare(sorted[i], sorted[j]) < 0
-	})
-	live := sorted[:0]
-	var prev []byte
-	for _, id := range sorted {
-		if len(id) == 0 || (prev != nil && bytes.Equal(prev, id)) {
+
+	var stackEntries [16]collections.RowLockBatchEntry
+	entries, refreshed, lErr := t.tx.LockKeysForReadCommittedRefreshBatch(
+		ctx,
+		t.table,
+		uniqueIDs,
+		collections.RowLockModeUpdate,
+		false,
+		false,
+		stackEntries[:0],
+	)
+	if lErr != nil {
+		return nil, false, lErr
+	}
+
+	allAcquired := true
+	acquiredCount := 0
+	for i := range entries {
+		if entries[i].Acquired {
+			acquiredCount++
+		} else {
+			allAcquired = false
+		}
+	}
+	if acquiredCount == 0 {
+		return nil, refreshed, nil
+	}
+
+	var live [][]byte
+	if allAcquired {
+		live = uniqueIDs
+	} else {
+		live = make([][]byte, 0, acquiredCount)
+		for i := range entries {
+			if entries[i].Acquired {
+				live = append(live, entries[i].ID)
+			}
+		}
+	}
+
+	if !t.sorted {
+		for i := range entries {
+			if entries[i].Acquired {
+				t.record(entries[i].ID, entries[i].PrevMode, entries[i].HadLock)
+			}
+		}
+		return live, refreshed, nil
+	}
+
+	// Fast append when all newly locked IDs are strictly greater than t.records[last].
+	oldLen := len(t.records)
+	firstAcqIdx := 0
+	for firstAcqIdx < len(entries) && !entries[firstAcqIdx].Acquired {
+		firstAcqIdx++
+	}
+	if bytes.Compare(t.records[oldLen-1].ID, entries[firstAcqIdx].ID) < 0 {
+		for i := firstAcqIdx; i < len(entries); i++ {
+			if entries[i].Acquired {
+				t.records = append(t.records, entries[i])
+			}
+		}
+		return live, refreshed, nil
+	}
+
+	// Two-pointer count + backwards in-place merge preserving existing PrevMode/HadLock
+	// and maintaining t.sorted = true with zero string/map allocations.
+	i, j := 0, firstAcqIdx
+	newCount := 0
+	for j < len(entries) {
+		if !entries[j].Acquired {
+			j++
 			continue
 		}
-		prev = id
-		prevMode, hadLock := t.tx.RowLockInfo(t.table, id)
-		already := t.hasLocked(id)
-		acquired, _, _, refreshed, lErr := t.tx.LockKeyForReadCommittedRefresh(ctx, t.table, id, collections.RowLockModeUpdate, false, false)
-		if lErr != nil {
-			return nil, false, lErr
+		for i < oldLen && bytes.Compare(t.records[i].ID, entries[j].ID) < 0 {
+			i++
 		}
-		if refreshed {
-			anyRefreshed = true
-		}
-		if !acquired {
+		if i < oldLen && bytes.Equal(t.records[i].ID, entries[j].ID) {
+			i++
+			j++
 			continue
 		}
-		if !already {
-			t.record(id, prevMode, hadLock)
-		}
-		live = append(live, id)
+		newCount++
+		j++
 	}
-	return live, anyRefreshed, nil
+	if newCount == 0 {
+		return live, refreshed, nil
+	}
+	if cap(t.records)-oldLen >= newCount {
+		t.records = t.records[:oldLen+newCount]
+	} else {
+		newCap := oldLen * 2
+		if newCap < oldLen+newCount {
+			newCap = oldLen + newCount
+		}
+		grown := make([]collections.RowLockBatchEntry, oldLen+newCount, newCap)
+		copy(grown, t.records)
+		t.records = grown
+	}
+	i = oldLen - 1
+	j = len(entries) - 1
+	w := oldLen + newCount - 1
+	for j >= 0 && w > i {
+		if !entries[j].Acquired {
+			j--
+			continue
+		}
+		if i >= 0 {
+			cmp := bytes.Compare(t.records[i].ID, entries[j].ID)
+			if cmp > 0 {
+				t.records[w] = t.records[i]
+				w--
+				i--
+				continue
+			}
+			if cmp == 0 {
+				t.records[w] = t.records[i]
+				w--
+				i--
+				j--
+				continue
+			}
+		}
+		t.records[w] = entries[j]
+		w--
+		j--
+	}
+	return live, refreshed, nil
 }
 
 func (t *stmtRowLockTracker) restoreOne(id []byte) {
@@ -215,27 +452,63 @@ func (t *stmtRowLockTracker) restoreOne(id []byte) {
 		return
 	}
 	rec := t.records[idx]
-	t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
+	t.tx.RestoreRowLock(t.table, rec.ID, rec.PrevMode, rec.HadLock)
 	last := len(t.records) - 1
 	if idx != last {
 		t.records[idx] = t.records[last]
+		t.sorted = false
 		if t.seen != nil {
-			t.seen[string(t.records[idx].id)] = idx
+			t.seen[string(t.records[idx].ID)] = idx
 		}
 	}
+	t.records[last] = collections.RowLockBatchEntry{}
 	t.records = t.records[:last]
 	if t.seen != nil {
 		delete(t.seen, string(id))
 	}
+	if len(t.records) <= 1 {
+		t.sorted = true
+		t.seen = nil
+	}
 }
 
 func (t *stmtRowLockTracker) restoreAll() {
-	for i := len(t.records) - 1; i >= 0; i-- {
-		rec := t.records[i]
-		t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
+	if len(t.records) > 0 {
+		t.tx.RestoreRowLockBatch(t.table, t.records)
+		clear(t.records)
 	}
-	t.records = t.buf[:0]
+	if cap(t.records) > 0 && cap(t.records) <= 4096 {
+		t.records = t.records[:0]
+	} else {
+		t.records = t.buf[:0]
+	}
 	t.seen = nil
+	t.sorted = true
+}
+
+func isNonDecreasingIDs(ids [][]byte) bool {
+	for i := 1; i < len(ids); i++ {
+		if bytes.Compare(ids[i-1], ids[i]) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func binarySearchByteSlice(sorted [][]byte, target []byte) bool {
+	lo, hi := 0, len(sorted)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cmp := bytes.Compare(sorted[mid], target)
+		if cmp < 0 {
+			lo = mid + 1
+		} else if cmp > 0 {
+			hi = mid
+		} else {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *stmtRowLockTracker) restoreUnmatched(keepIDs [][]byte) {
@@ -246,41 +519,71 @@ func (t *stmtRowLockTracker) restoreUnmatched(keepIDs [][]byte) {
 		t.restoreAll()
 		return
 	}
-	var keepSet map[string]struct{}
-	if len(t.records) > 8 || len(keepIDs) > 8 {
-		keepSet = make(map[string]struct{}, len(keepIDs))
-		for _, kid := range keepIDs {
-			keepSet[string(kid)] = struct{}{}
-		}
-	}
-	for i := len(t.records) - 1; i >= 0; i-- {
-		keep := false
-		if keepSet != nil {
-			_, keep = keepSet[string(t.records[i].id)]
+
+	var keepStack [64][]byte
+	sortedKeep := keepIDs
+	if !isNonDecreasingIDs(keepIDs) {
+		var buf [][]byte
+		if len(keepIDs) <= len(keepStack) {
+			buf = keepStack[:len(keepIDs)]
 		} else {
-			for _, kid := range keepIDs {
-				if bytes.Equal(t.records[i].id, kid) {
-					keep = true
-					break
-				}
+			buf = make([][]byte, len(keepIDs))
+		}
+		copy(buf, keepIDs)
+		slices.SortFunc(buf, bytes.Compare)
+		sortedKeep = buf
+	}
+
+	var unmatchedStack [128]collections.RowLockBatchEntry
+	u := 0
+	w := 0
+	if t.sorted || len(t.records) == 1 {
+		j := 0
+		for i := 0; i < len(t.records); i++ {
+			rec := t.records[i]
+			for j < len(sortedKeep) && bytes.Compare(sortedKeep[j], rec.ID) < 0 {
+				j++
+			}
+			if j < len(sortedKeep) && bytes.Equal(sortedKeep[j], rec.ID) {
+				t.records[w] = rec
+				w++
+				continue
+			}
+			unmatchedStack[u] = rec
+			u++
+			if u == len(unmatchedStack) {
+				t.tx.RestoreRowLockBatch(t.table, unmatchedStack[:u])
+				u = 0
 			}
 		}
-		if keep {
-			continue
-		}
-		rec := t.records[i]
-		t.tx.RestoreRowLock(t.table, rec.id, rec.prevMode, rec.hadLock)
-		last := len(t.records) - 1
-		if i != last {
-			t.records[i] = t.records[last]
-			if t.seen != nil {
-				t.seen[string(t.records[i].id)] = i
+	} else {
+		for i := 0; i < len(t.records); i++ {
+			rec := t.records[i]
+			if binarySearchByteSlice(sortedKeep, rec.ID) {
+				t.records[w] = rec
+				w++
+				continue
+			}
+			unmatchedStack[u] = rec
+			u++
+			if u == len(unmatchedStack) {
+				t.tx.RestoreRowLockBatch(t.table, unmatchedStack[:u])
+				u = 0
 			}
 		}
-		if t.seen != nil {
-			delete(t.seen, string(rec.id))
+		t.seen = nil
+	}
+	if u > 0 {
+		t.tx.RestoreRowLockBatch(t.table, unmatchedStack[:u])
+	}
+	clear(t.records[w:])
+	t.records = t.records[:w]
+	if len(t.records) <= 1 {
+		t.sorted = true
+		t.seen = nil
+		if len(t.records) == 0 && cap(t.records) > 4096 {
+			t.records = t.buf[:0]
 		}
-		t.records = t.records[:last]
 	}
 }
 
@@ -546,7 +849,11 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 
 	var meta collections.CollectionMeta
 	if col != nil {
-		meta = col.MetaView()
+		if cm := col.CachedMeta(); cm != nil {
+			meta = *cm
+		} else {
+			meta = col.MetaView()
+		}
 	} else {
 		// Staged-created collection in tx: fall back unless meta is available via loader.
 		return nil, false, nil
@@ -623,6 +930,17 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		}
 	} else {
 		seenCandStr := make(map[string]int, nFromRows)
+		const (
+			minCandChunkBytes = 4 << 10
+			maxCandChunkBytes = 64 << 10
+			maxChunkedCandLen = 16 << 10
+		)
+		var (
+			candChunk        []byte
+			nextCandChunkCap = minCandChunkBytes
+			tmpBuf           [16]byte
+		)
+		isUUIDPK := pkCol.Type == collections.RowColString && isUUIDDeclaredType(pkCol.DeclaredType)
 		for i, fRow := range fromTbl.rows {
 			if fromColIdx >= len(fRow) {
 				exactWhereOnly = false
@@ -635,21 +953,47 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 			if exactWhereOnly && !pkJoinValueExactType(pkCol, v) {
 				exactWhereOnly = false
 			}
-			encoded, encOK := encodePKQueryValueForSeek(pkCol, v)
+			// Empty string/byte keys cannot match a stored document ID (preserve
+			// fast-path eligibility rather than aborting to full-table scan).
+			if (pkCol.Type == collections.RowColString && !isUUIDPK && v.Kind == query.KindString && len(v.Bytes) == 0) ||
+				(pkCol.Type == collections.RowColBytes && v.Kind == query.KindBytes && len(v.Bytes) == 0) {
+				continue
+			}
+			rawEnc, encOK := encodePKQueryValueForSeekInto(pkCol, v, &tmpBuf)
 			if !encOK {
 				// Unencodable / mixed-type join key: fall back to general evaluator.
 				return nil, false, nil
 			}
-			if len(encoded) == 0 {
-				// Empty string/byte keys cannot match a stored document ID.
+			if len(rawEnc) == 0 {
 				continue
 			}
-			if uIdx, dup := seenCandStr[string(encoded)]; dup {
+			if uIdx, dup := seenCandStr[string(rawEnc)]; dup {
 				fromRowToUniqueIdx[i] = uIdx
 				continue
 			}
+			var encoded []byte
+			if nFromRows <= 1 || len(rawEnc) > maxChunkedCandLen {
+				encoded = append([]byte(nil), rawEnc...)
+			} else {
+				if len(candChunk)+len(rawEnc) > cap(candChunk) {
+					chunkCap := nextCandChunkCap
+					if chunkCap < len(rawEnc) {
+						chunkCap = len(rawEnc)
+					}
+					candChunk = make([]byte, 0, chunkCap)
+					if nextCandChunkCap < maxCandChunkBytes {
+						nextCandChunkCap *= 4
+						if nextCandChunkCap > maxCandChunkBytes {
+							nextCandChunkCap = maxCandChunkBytes
+						}
+					}
+				}
+				start := len(candChunk)
+				candChunk = append(candChunk, rawEnc...)
+				encoded = candChunk[start:len(candChunk):len(candChunk)]
+			}
 			uIdx := len(candIDs)
-			seenCandStr[string(encoded)] = uIdx
+			seenCandStr[unsafe.String(unsafe.SliceData(encoded), len(encoded))] = uIdx
 			candIDs = append(candIDs, encoded)
 			fromRowToUniqueIdx[i] = uIdx
 		}
@@ -721,8 +1065,12 @@ func loadCollectionRowsByIDsWithOptions(
 		if tx.IsStagedCreated(name) {
 			col = nil
 		}
-	} else {
-		meta = col.MetaView()
+	} else if col != nil {
+		if cm := col.CachedMeta(); cm != nil {
+			meta = *cm
+		} else {
+			meta = col.MetaView()
+		}
 	}
 
 	docFmt := docFormatForTx(col, meta)

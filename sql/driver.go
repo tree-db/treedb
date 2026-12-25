@@ -899,6 +899,7 @@ type sqlConn struct {
 	aggMetaMode               aggregateMetadataMode
 	aggMetaModeSet            bool
 	sessionMaxMemBytes        int64
+	sessionSettingsCache      connSessionSettingsCache
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -1087,6 +1088,7 @@ func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 	case "max_memory_bytes":
 		c.sessionMaxMemBytes = 0
 	}
+	c.invalidateSessionSettingsCache()
 	return nil
 }
 
@@ -1122,6 +1124,7 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 		c.sessionParams = make(map[string]string)
 	}
 	c.sessionParams[key] = value
+	c.invalidateSessionSettingsCache()
 	return value, nil
 }
 
@@ -1150,10 +1153,12 @@ func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt, allowLocal bool
 	}
 	if stmt.ResetToDefault {
 		c.searchPath, c.searchPathSet = nil, false
+		c.invalidateSessionSettingsCache()
 		return
 	}
 	c.searchPath = append([]string(nil), stmt.Schemas...)
 	c.searchPathSet = true
+	c.invalidateSessionSettingsCache()
 }
 
 func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bool) {
@@ -1198,6 +1203,7 @@ func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bo
 			delete(c.sessionParams, u.key)
 		}
 	}
+	c.invalidateSessionSettingsCache()
 }
 
 func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
@@ -1230,9 +1236,11 @@ func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
 		}
 	}
 	c.txLocalSessionUndo = c.txLocalSessionUndo[:undoLen]
+	c.invalidateSessionSettingsCache()
 }
 
 func (c *sqlConn) Close() error {
+	c.clearSessionSettingsCache()
 	c.seqSess = nil
 	c.searchPath = nil
 	c.searchPathSet = false
@@ -1256,6 +1264,7 @@ func (c *sqlConn) Close() error {
 }
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
+	c.invalidateSessionSettingsCache()
 	c.seqSess = nil
 	c.prepared = nil
 	c.searchPath = nil

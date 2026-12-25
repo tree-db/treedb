@@ -2290,11 +2290,14 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 			}
 		} else {
 			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
-			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
+			cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
 			if err != nil {
+				if releaseValues != nil {
+					releaseValues()
+				}
 				return 0, nil, err
 			}
-			rows = newQueryRows(cs, res)
+			rows = newQueryRowsPooled(cs, res, releaseValues)
 		}
 	}
 	if qErr != nil {
@@ -5277,11 +5280,14 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		plan := cs.Plan.Explain()
 		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
 			start := time.Now()
-			txCS, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
+			txCS, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
 			if err != nil {
+				if releaseValues != nil {
+					releaseValues()
+				}
 				return nil, err
 			}
-			rowCount, err := countDriverRows(newQueryRows(txCS, res))
+			rowCount, err := countDriverRows(newQueryRowsPooled(txCS, res, releaseValues))
 			if err != nil {
 				return nil, err
 			}
@@ -5289,11 +5295,14 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}
-	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
+	cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
 	if err != nil {
+		if releaseValues != nil {
+			releaseValues()
+		}
 		return nil, err
 	}
-	return newQueryRowsWithSelect(cs, sel, res), nil
+	return newQueryRowsWithSelectPooled(cs, sel, res, releaseValues), nil
 }
 
 // execExtendedSelectInTx executes extended SELECTs (JOINs, CTEs, subqueries,

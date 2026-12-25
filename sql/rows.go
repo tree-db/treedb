@@ -19,8 +19,7 @@ type explainRows struct {
 
 func newExplainRows(col *collections.Collection, plan query.ExplainPlan) *explainRows {
 	if col != nil && len(plan.SelectedIndexes) > 0 {
-		meta := col.Meta()
-		if len(meta.VectorIndexes) > 0 {
+		if meta := col.CachedMeta(); meta != nil && len(meta.VectorIndexes) > 0 {
 			for _, selected := range plan.SelectedIndexes {
 				for _, vi := range meta.VectorIndexes {
 					if vi.Name != selected {
@@ -73,7 +72,10 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 	if col == nil || len(cols) == 0 {
 		return nil
 	}
-	meta := col.Meta()
+	meta := col.CachedMeta()
+	if meta == nil {
+		return nil
+	}
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
 	if !hasRow && !hasCol {
@@ -123,7 +125,11 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	if col == nil || len(outCols) == 0 {
 		return nil
 	}
-	meta := col.Meta()
+	metaPtr := col.CachedMeta()
+	if metaPtr == nil {
+		return nil
+	}
+	meta := *metaPtr
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
 	if !hasRow && !hasCol {
@@ -360,13 +366,22 @@ type queryRows struct {
 	col           *collections.Collection
 	mat           *collections.StoredDocumentJSONMaterializer
 	matBuf        []byte
+	releaseValues func()
 }
 
 func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
-	return newQueryRowsWithSelect(cs, nil, res)
+	return newQueryRowsWithSelectPooled(cs, nil, res, nil)
+}
+
+func newQueryRowsPooled(cs *CompiledSelect, res *query.QueryResult, releaseValues func()) *queryRows {
+	return newQueryRowsWithSelectPooled(cs, nil, res, releaseValues)
 }
 
 func newQueryRowsWithSelect(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult) *queryRows {
+	return newQueryRowsWithSelectPooled(cs, sel, res, nil)
+}
+
+func newQueryRowsWithSelectPooled(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult, releaseValues func()) *queryRows {
 	cols := cs.Columns
 	if len(cols) == 0 && res != nil {
 		cols = res.Columns
@@ -393,6 +408,7 @@ func newQueryRowsWithSelect(cs *CompiledSelect, sel *SelectStmt, res *query.Quer
 		docColIdx:     cs.DocColIdx,
 		docFormat:     cs.DocFormat,
 		col:           cs.Collection,
+		releaseValues: releaseValues,
 	}
 }
 
@@ -445,6 +461,11 @@ func (r *queryRows) Close() error {
 	}
 	r.rows = nil
 	r.matBuf = nil
+	if r.releaseValues != nil {
+		release := r.releaseValues
+		r.releaseValues = nil
+		release()
+	}
 	return err
 }
 

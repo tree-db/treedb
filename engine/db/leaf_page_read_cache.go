@@ -450,10 +450,37 @@ func (c *leafPageReadCache) storeWriteWithRecordChecksumState(ptr page.LeafLogPt
 		return
 	}
 	if c.writeAdmissionPolicy != LeafPageReadCacheWriteAdmissionAdaptive {
-		c.storeWithRecordChecksumState(ptr, leafPage, recordChecksumVerified)
+		c.storeWriteImmediateWithRecordChecksumState(ptr, leafPage, recordChecksumVerified)
 		return
 	}
 	c.storeWriteAdaptiveWithRecordChecksumState(ptr, leafPage, recordChecksumVerified)
+}
+
+func (c *leafPageReadCache) storeWriteImmediateWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(leafPage) != page.PageSize {
+		return
+	}
+	tbl := c.ensureTable()
+	if tbl == nil {
+		return
+	}
+	key := newLeafPageReadCacheKey(ptr)
+	bucketIndex := c.bucketIndex(key)
+	bucket := &tbl.buckets[bucketIndex]
+	if !bucket.mu.TryLock() {
+		c.recordWriteAdmissionLockSkip()
+		return
+	}
+	result, ok := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, true)
+	if ok {
+		c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
+	}
+	bucket.mu.Unlock()
+	if !ok {
+		c.recordWriteAdmissionLockSkip()
+		return
+	}
+	c.recordStore(result, key, recordChecksumVerified)
 }
 
 func (c *leafPageReadCache) storeWriteAdaptiveWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
@@ -1660,9 +1687,20 @@ func (c *leafPageReadCache) getToWithRecordPolicy(ptr page.LeafLogPtr, dst []byt
 	return c.getToWithCOWPolicy(ptr, dst, requireVerified, valuelog.COWReadLimits{})
 }
 
+// peekToWithState serves cache hits (updating recent and checksum hit counters)
+// without recording misses on a cache miss. Used by range/iterator scans so
+// cold sequential scans never inflate misses or poison adaptive admission.
+func (c *leafPageReadCache) peekToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, leafPageReadCacheState, bool) {
+	return c.getToWithCOWPolicyInternal(ptr, dst, false, valuelog.COWReadLimits{}, false)
+}
+
 // A nonzero caller policy additionally requires credit from an actual bounded
 // dictionary decode. No canonical-policy exception may bypass that credit.
 func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, requireVerified bool, limits valuelog.COWReadLimits) ([]byte, bool, leafPageReadCacheState, bool) {
+	return c.getToWithCOWPolicyInternal(ptr, dst, requireVerified, limits, true)
+}
+
+func (c *leafPageReadCache) getToWithCOWPolicyInternal(ptr page.LeafLogPtr, dst []byte, requireVerified bool, limits valuelog.COWReadLimits, recordMissOnMiss bool) ([]byte, bool, leafPageReadCacheState, bool) {
 	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 {
 		return nil, false, leafPageReadCacheState{}, false
 	}
@@ -1670,7 +1708,9 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	tbl := c.table.Load()
 	if tbl == nil {
-		c.recordMiss(keyFP)
+		if recordMissOnMiss {
+			c.recordMiss(keyFP)
+		}
 		return nil, false, leafPageReadCacheState{}, false
 	}
 	start, end := c.bucketRange(bucketIndex)
@@ -1687,7 +1727,9 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 		if (requireVerified && (c.disabled.Load() || !slot.recordChecksumVerified || cap(dst) < len(slot.data))) ||
 			(limits != (valuelog.COWReadLimits{}) && !cowReadPolicyAllows(slot.cowReadPolicy, limits)) {
 			slot.mu.RUnlock()
-			c.recordMiss(keyFP)
+			if recordMissOnMiss {
+				c.recordMiss(keyFP)
+			}
 			return nil, false, leafPageReadCacheState{}, false
 		}
 		state := leafPageReadCacheState{RecordChecksumVerified: slot.recordChecksumVerified, CacheEntryPresent: true}
@@ -1710,7 +1752,9 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 		c.recordHitState(keyFP, state)
 		return data, false, state, true
 	}
-	c.recordMiss(keyFP)
+	if recordMissOnMiss {
+		c.recordMiss(keyFP)
+	}
 	return nil, false, leafPageReadCacheState{}, false
 }
 
@@ -2492,12 +2536,13 @@ func (r *cachedLeafPageReader) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]by
 }
 
 // ReadUnsafeView borrows a zero-copy read-only view from leafPageReadCache on
-// cache hits when adaptive write admission is active. Adaptive write admission
-// uses strictly non-blocking TryLock() on cache buckets and slots, preventing
-// self-deadlock if a zipper merge writes a new leaf that hashes to the same
-// cache slot while the old leaf's read lease is still held.
+// cache hits across all write-admission policies. Both Immediate and Adaptive
+// production write-admission paths use strictly non-blocking TryLock() on cache
+// buckets and slots, preventing self-deadlock if a zipper merge writes a new
+// leaf that hashes to the same cache slot while the old leaf's read lease is
+// still held.
 func (r *cachedLeafPageReader) ReadUnsafeView(ptr page.ValuePtr) ([]byte, zipper.LeafPageViewLease, bool, error) {
-	if r == nil || r.cache == nil || r.cache.writeAdmissionPolicy != LeafPageReadCacheWriteAdmissionAdaptive {
+	if r == nil || r.cache == nil || r.cache.disabled.Load() {
 		return nil, nil, false, nil
 	}
 	key, err := page.LeafLogPtrFromValuePtr(ptr)

@@ -24,6 +24,7 @@ const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
 const leafGenerationPackDirectIntentPrefix = ".leaf-pack-direct-"
 const defaultLeafGenerationPackMaxSegmentBytes int64 = 128 << 20
+const leafPackAutoColdCommitAge uint64 = 64
 
 var leafGenerationPackMaxSegmentBytesOverrides sync.Map // map[*DB]int64
 
@@ -901,7 +902,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	if !db.readOnly && !opts.MaintenanceLimits.enabled() {
 		db.flushDeferredLeafGenerationRecordLengthIndexesWithContext(ctx)
 	}
-	rawSourceIDs, matchedGenerations, err := db.resolveLeafGenerationPackSourceFileIDs(opts.GenerationIDs)
+	rawSourceIDs, matchedGenerations, allAged, err := db.resolveLeafGenerationPackSourceFileIDsWithAge(opts.GenerationIDs)
 	if err != nil {
 		return stats, err
 	}
@@ -949,7 +950,11 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 
 	// Locks held: maintenanceMu only (db.mu and db.writeMu are not held during
 	// per-file promotion evaluation or candidate scoring).
-	packTier := effectiveRewriteTier(opts.compressionTier)
+	packTierInput := opts.compressionTier
+	if packTierInput == 0 && allAged {
+		packTierInput = compresspolicy.TierColdCompact
+	}
+	packTier := effectiveRewriteTier(packTierInput)
 	packIntent := db.compressPolicyIntent(packTier)
 	packIntent.Stream = compresspolicy.StreamLeafVLog
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
@@ -1344,16 +1349,25 @@ func (db *DB) validateLeafGenerationPackSelection(ctx context.Context, opts Leaf
 }
 
 func (db *DB) resolveLeafGenerationPackSourceFileIDs(generationIDs []uint64) ([]uint32, int, error) {
+	fileIDs, matched, _, err := db.resolveLeafGenerationPackSourceFileIDsWithAge(generationIDs)
+	return fileIDs, matched, err
+}
+
+func (db *DB) resolveLeafGenerationPackSourceFileIDsWithAge(generationIDs []uint64) ([]uint32, int, bool, error) {
 	if len(generationIDs) == 0 {
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
 	db.writeMu.RLock()
 	db.mu.RLock()
 	manifest := db.leafGenerationManifest.clone()
+	var curCommitSeq uint64
+	if st := db.state.Load(); st != nil {
+		curCommitSeq = st.CommitSeq
+	}
 	db.mu.RUnlock()
 	db.writeMu.RUnlock()
 	if manifest == nil {
-		return nil, 0, fmt.Errorf("leaf generation pack: manifest unavailable")
+		return nil, 0, false, fmt.Errorf("leaf generation pack: manifest unavailable")
 	}
 
 	generationByID := make(map[uint64]leafGenerationRecord, len(manifest.Generations))
@@ -1364,6 +1378,7 @@ func (db *DB) resolveLeafGenerationPackSourceFileIDs(generationIDs []uint64) ([]
 	seenFiles := make(map[uint32]struct{}, len(generationIDs))
 	out := make([]uint32, 0, len(generationIDs))
 	matched := 0
+	allAged := true
 	for _, generationID := range generationIDs {
 		if generationID == 0 {
 			continue
@@ -1374,12 +1389,15 @@ func (db *DB) resolveLeafGenerationPackSourceFileIDs(generationIDs []uint64) ([]
 		seenGenerations[generationID] = struct{}{}
 		gen, ok := generationByID[generationID]
 		if !ok {
-			return nil, 0, fmt.Errorf("leaf generation pack: generation %d not found", generationID)
+			return nil, 0, false, fmt.Errorf("leaf generation pack: generation %d not found", generationID)
 		}
 		if gen.State != leafGenerationStateSealed {
-			return nil, 0, fmt.Errorf("leaf generation pack: generation %d state=%q, want %q", generationID, gen.State, leafGenerationStateSealed)
+			return nil, 0, false, fmt.Errorf("leaf generation pack: generation %d state=%q, want %q", generationID, gen.State, leafGenerationStateSealed)
 		}
 		matched++
+		if gen.SealedCommitSeq == 0 || curCommitSeq < gen.SealedCommitSeq || curCommitSeq-gen.SealedCommitSeq < leafPackAutoColdCommitAge {
+			allAged = false
+		}
 		for _, rawID := range gen.FileIDs {
 			if rawID == 0 {
 				continue
@@ -1394,7 +1412,7 @@ func (db *DB) resolveLeafGenerationPackSourceFileIDs(generationIDs []uint64) ([]
 	sort.Slice(out, func(i, j int) bool {
 		return out[i] < out[j]
 	})
-	return out, matched, nil
+	return out, matched, allAged && matched >= 2, nil
 }
 
 func noteCreatedLeafGenerationFileIDsInManifest(manifest *leafGenerationManifest, commitSeq uint64, fileIDs []uint32) ([]uint32, bool, error) {

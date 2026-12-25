@@ -141,11 +141,26 @@ func (r valueReader) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst [
 }
 
 func (r valueReader) ReadLeafLogPageUnsafeToWithStateAndWindow(ptr page.LeafLogPtr, dst []byte, win *valuelog.ReadAheadWindow) ([]byte, bool, tree.LeafLogPageReadState, error) {
+	return r.readLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, win, true)
+}
+
+func (r valueReader) readLeafLogPageUnsafeToWithStateAndWindow(ptr page.LeafLogPtr, dst []byte, win *valuelog.ReadAheadWindow, admitOnMiss bool) ([]byte, bool, tree.LeafLogPageReadState, error) {
 	if r.vlogs == nil {
 		return nil, false, tree.LeafLogPageReadState{}, errors.New("treedb: missing value-log reader")
 	}
 	if r.leafPageCache != nil && cap(dst) >= page.PageSize {
-		if val, usedDst, state, ok := r.leafPageCache.getToWithState(ptr, dst); ok {
+		var (
+			val     []byte
+			usedDst bool
+			state   leafPageReadCacheState
+			ok      bool
+		)
+		if admitOnMiss {
+			val, usedDst, state, ok = r.leafPageCache.getToWithState(ptr, dst)
+		} else {
+			val, usedDst, state, ok = r.leafPageCache.peekToWithState(ptr, dst)
+		}
+		if ok {
 			return val, usedDst, tree.LeafLogPageReadState{RecordChecksumVerified: state.RecordChecksumVerified, CacheEntryPresent: state.CacheEntryPresent, PageChecksumVerified: state.PageChecksumVerified}, nil
 		}
 	}
@@ -155,7 +170,7 @@ func (r valueReader) ReadLeafLogPageUnsafeToWithStateAndWindow(ptr page.LeafLogP
 	}
 	recordChecksumVerified := r.ReadChecksumEnabled()
 	cacheEntryPresent := false
-	if r.leafPageCache != nil && cap(dst) >= page.PageSize && len(val) == page.PageSize {
+	if admitOnMiss && r.leafPageCache != nil && cap(dst) >= page.PageSize && len(val) == page.PageSize {
 		cacheEntryPresent = r.leafPageCache.storeReadMiss(ptr, val, recordChecksumVerified)
 	}
 	return val, usedDst, tree.LeafLogPageReadState{RecordChecksumVerified: recordChecksumVerified, CacheEntryPresent: cacheEntryPresent}, nil
@@ -183,7 +198,7 @@ func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
 }
 
 func (s *leafLogReadAheadSession) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, tree.LeafLogPageReadState, error) {
-	return s.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, &s.win)
+	return s.reader.readLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, &s.win, false)
 }
 
 func (s *leafLogReadAheadSession) Close() {
@@ -222,7 +237,7 @@ func (r valueReader) readLeafLogPagesUncheckedBatch(ptrs []page.LeafLogPtr, dst 
 	scratch.missIndexes = scratch.missIndexes[:0]
 	for i, ptr := range ptrs {
 		if r.leafPageCache != nil && cap(dst[i]) >= page.PageSize {
-			if val, _, _, ok := r.leafPageCache.getToWithState(ptr, dst[i][:0]); ok {
+			if val, _, _, ok := r.leafPageCache.peekToWithState(ptr, dst[i][:0]); ok {
 				dst[i] = val
 				continue
 			}
@@ -241,9 +256,6 @@ func (r valueReader) readLeafLogPagesUncheckedBatch(ptrs []page.LeafLogPtr, dst 
 	for i, val := range values {
 		index := scratch.missIndexes[i]
 		dst[index] = val
-		if r.leafPageCache != nil && len(val) == page.PageSize {
-			r.leafPageCache.storeReadMiss(ptrs[index], val, false)
-		}
 	}
 	return dst, nil
 }

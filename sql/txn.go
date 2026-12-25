@@ -4072,25 +4072,36 @@ func execUpdateInTx(
 				}
 			}
 		}
-		for i, pu := range pending {
-			if pu.changed {
-				if touchesPK && string(pu.newID) != string(pu.id) {
-					if _, err := tx.Insert(stmt.Table, pu.newID, pu.replacement); err != nil {
-						return err
-					}
-					if format == collections.DocumentFormatTemplateV1 {
-						if len(pu.newRawJSON) > 0 {
-							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
-						} else {
-							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
+		if !touchesPK && len(pending) > 1 {
+			var (
+				idsBuf  [16][]byte
+				docsBuf [16][]byte
+				ids     [][]byte
+				docs    [][]byte
+			)
+			if len(pending) <= len(idsBuf) {
+				ids = idsBuf[:0]
+				docs = docsBuf[:0]
+			} else {
+				ids = make([][]byte, 0, len(pending))
+				docs = make([][]byte, 0, len(pending))
+			}
+			for i := range pending {
+				if pending[i].changed {
+					ids = append(ids, pending[i].id)
+					docs = append(docs, pending[i].replacement)
+				}
+			}
+			if len(ids) > 0 {
+				if _, err := tx.ReplaceBatch(stmt.Table, ids, docs); err != nil {
+					return err
+				}
+				if format == collections.DocumentFormatTemplateV1 {
+					for i := range pending {
+						pu := &pending[i]
+						if !pu.changed {
+							continue
 						}
-					}
-				} else {
-					if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-						rollbackUpdates(i)
-						return err
-					}
-					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
 						} else {
@@ -4099,7 +4110,37 @@ func execUpdateInTx(
 					}
 				}
 			}
-			affected++
+			affected += int64(len(pending))
+		} else {
+			for i, pu := range pending {
+				if pu.changed {
+					if touchesPK && string(pu.newID) != string(pu.id) {
+						if _, err := tx.Insert(stmt.Table, pu.newID, pu.replacement); err != nil {
+							return err
+						}
+						if format == collections.DocumentFormatTemplateV1 {
+							if len(pu.newRawJSON) > 0 {
+								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
+							} else {
+								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
+							}
+						}
+					} else {
+						if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+							rollbackUpdates(i)
+							return err
+						}
+						if format == collections.DocumentFormatTemplateV1 {
+							if len(pu.newRawJSON) > 0 {
+								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+							} else {
+								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+							}
+						}
+					}
+				}
+				affected++
+			}
 		}
 		if hasConstraints && meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema

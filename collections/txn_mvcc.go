@@ -2025,7 +2025,8 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	cleanupRebuilt := func() {
 		for i := range rebuilt {
 			if rebuilt[i].view != nil {
-				_ = rebuilt[i].view.Close()
+				_ = rebuilt[i].view.releasePooled()
+				rebuilt[i].view = nil
 			}
 		}
 		if newNativeCapture != nil {
@@ -2050,7 +2051,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			err         error
 		)
 		if m.nativeJSON != nil {
-			view, err = st.col.openNativeReadViewFromCapture(newNativeCapture)
+			view, err = st.col.openNativeReadViewFromCapturePooled(newNativeCapture)
 			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
 				cleanupRebuilt()
 				return err
@@ -2078,7 +2079,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		meta, err = viewMetaReadOnly(view, st.col)
 		if err != nil {
 			if view != nil {
-				_ = view.Close()
+				_ = view.releasePooled()
 			}
 			cleanupRebuilt()
 			return err
@@ -2103,7 +2104,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			clearLockedCache = !nativeReadViewSameCollectionCut(st.view, rv.view, st.nativeIncarnation)
 		}
 		if st.view != nil {
-			closeErr = errors.Join(closeErr, st.view.Close())
+			closeErr = errors.Join(closeErr, st.view.releasePooled())
 		}
 		st.view = rv.view
 		if clearLockedCache {
@@ -2683,6 +2684,333 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 		document: cloneTxnDocumentBytes(document),
 	})
 	return true, nil
+}
+
+// ReplaceBatch validates and stages replacements of existing documents in
+// collectionName under a single transaction lock acquisition, matching
+// sequential Replace semantics. Rows that do not exist in the transaction view
+// are skipped without error and do not increment the returned replaced count
+// (while still recording read-set entries under read tracking). Empty
+// replacement documents are permitted identically to Replace, and duplicate IDs
+// within the batch follow last-write-wins semantics. If any pre-validation or
+// view-read error occurs, ReplaceBatch returns without mutating st.writes,
+// st.reads, or st.snapBaseline.
+func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]byte) (int, error) {
+	if tx == nil {
+		return 0, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return 0, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return 0, ErrTxnReadOnly
+	}
+	if len(ids) != len(documents) {
+		return 0, errors.New("collections: ids and documents length mismatch")
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	sortedUnique := true
+	for i, id := range ids {
+		if len(id) == 0 {
+			return 0, errors.New("collections: document id cannot be empty")
+		}
+		if sortedUnique && i > 0 && bytes.Compare(ids[i-1], id) >= 0 {
+			sortedUnique = false
+		}
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return 0, err
+	}
+
+	trackReads := tx.shouldTrackReadsLocked()
+	captureBaseline := !st.stagedCreated && !st.stagedDropped
+	useLockedCache := !st.stagedCreated && !st.stagedDropped && st.view != nil && !st.schemaAltered && len(st.lockedReadCache) > 0 && tx.rowLocks != nil
+
+	type replaceBatchPlanItem struct {
+		exists        bool
+		needBaseline  bool
+		baselineFound bool
+		baselineDoc   []byte
+		superseded    bool
+	}
+	var planBuf [16]replaceBatchPlanItem
+	var plan []replaceBatchPlanItem
+	if len(ids) <= len(planBuf) {
+		plan = planBuf[:len(ids)]
+	} else {
+		plan = make([]replaceBatchPlanItem, len(ids))
+	}
+
+	var (
+		seenIdx       map[string]int
+		readScratch   []byte
+		baselineChunk []byte
+		baselineOff   int
+	)
+	if !sortedUnique {
+		seenIdx = make(map[string]int, len(ids))
+	}
+	cloneBaselineDoc := func(src []byte, remainingKeys int) []byte {
+		if len(src) == 0 {
+			return []byte{}
+		}
+		if len(src) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(baselineChunk)-baselineOff < len(src) {
+				chunkSize := txnInsertBatchDocChunkBytes
+				if remainingKeys > 0 && remainingKeys <= txnInsertBatchDocChunkBytes/len(src) {
+					est := len(src) * remainingKeys
+					if est < chunkSize {
+						chunkSize = est
+					}
+				}
+				if chunkSize < len(src) {
+					chunkSize = len(src)
+				}
+				baselineChunk = make([]byte, chunkSize)
+				baselineOff = 0
+			}
+			end := baselineOff + len(src)
+			copy(baselineChunk[baselineOff:end], src)
+			owned := baselineChunk[baselineOff:end:end]
+			baselineOff = end
+			return owned
+		}
+		return cloneTxnDocumentBytes(src)
+	}
+
+	// Pre-validate every row and resolve view existence/baselines before
+	// mutating st.writes, st.reads, or st.snapBaseline so any read error
+	// leaves zero partial mutations staged.
+	for i, id := range ids {
+		key := unsafeStringFromBytes(id)
+		if seenIdx != nil {
+			if prevIdx, dup := seenIdx[key]; dup {
+				// Replace never creates or deletes rows, so existence is
+				// invariant across duplicates within the same batch.
+				plan[i] = plan[prevIdx]
+				plan[i].superseded = false
+				plan[prevIdx].superseded = true
+				plan[prevIdx].needBaseline = false
+				plan[prevIdx].baselineDoc = nil
+				seenIdx[key] = i
+				continue
+			}
+			seenIdx[key] = i
+		}
+		inWrites := false
+		if st.writes != nil {
+			if w, ok := st.writes[key]; ok {
+				inWrites = true
+				plan[i].exists = w.op == txnOpPut
+			}
+		}
+		hasBaseline := !captureBaseline
+		if !hasBaseline && len(st.snapBaseline) > 0 {
+			_, hasBaseline = st.snapBaseline[key]
+		}
+		if inWrites {
+			if !hasBaseline && (plan[i].exists || trackReads) {
+				doc, found, readErr := tx.readFromViewUncachedLocked(st, id, readScratch[:0])
+				if readErr != nil {
+					return 0, readErr
+				}
+				plan[i].needBaseline = true
+				plan[i].baselineFound = found
+				if found {
+					plan[i].baselineDoc = cloneBaselineDoc(doc, len(ids)-i)
+				}
+				if cap(doc) <= txnInsertBatchDocChunkBytes {
+					readScratch = doc[:0]
+				}
+			}
+			continue
+		}
+		if useLockedCache {
+			if span, ok := st.lockedReadCache[key]; ok && tx.rowLocks[txnKeyID{collection: st.name, docID: key}] == RowLockModeUpdate {
+				plan[i].exists = true
+				if !hasBaseline {
+					plan[i].needBaseline = true
+					plan[i].baselineFound = true
+					plan[i].baselineDoc = cloneBaselineDoc(st.lockedReadArena[span.start:span.end], len(ids)-i)
+				}
+				continue
+			}
+		}
+		doc, found, readErr := tx.readFromViewUncachedLocked(st, id, readScratch[:0])
+		if readErr != nil {
+			return 0, readErr
+		}
+		plan[i].exists = found
+		if !hasBaseline && (found || trackReads) {
+			plan[i].needBaseline = true
+			plan[i].baselineFound = found
+			if found {
+				plan[i].baselineDoc = cloneBaselineDoc(doc, len(ids)-i)
+			}
+		}
+		if cap(doc) <= txnInsertBatchDocChunkBytes {
+			readScratch = doc[:0]
+		}
+	}
+
+	writeCount := 0
+	readCount := 0
+	baselineCount := 0
+	remainingIDBytes := 0
+	remainingDocBytes := 0
+	for i := range plan {
+		p := &plan[i]
+		if p.superseded {
+			continue
+		}
+		if !p.exists && !trackReads {
+			continue
+		}
+		if trackReads {
+			readCount++
+		}
+		if p.needBaseline {
+			baselineCount++
+		}
+		if p.exists {
+			writeCount++
+			if docLen := len(documents[i]); docLen > 0 && docLen <= txnInsertBatchDocSlabMaxDocSize {
+				remainingDocBytes += docLen
+			}
+		}
+		if len(ids[i]) <= txnInsertBatchDocSlabMaxDocSize {
+			remainingIDBytes += len(ids[i])
+		}
+	}
+	if writeCount == 0 && readCount == 0 {
+		return 0, nil
+	}
+	if writeCount > 0 {
+		st.ensureWritesMap(tx.stagedWriteHintLocked(st.name, writeCount))
+	}
+	if baselineCount > 0 {
+		baseCap := baselineCount
+		if writeCount > 0 {
+			baseCap = tx.stagedWriteHintLocked(st.name, baselineCount)
+		} else if baseCap < 4 {
+			baseCap = 4
+		}
+		st.ensureSnapBaselineMap(baseCap)
+	}
+	if readCount > 0 {
+		readCap := readCount
+		if readCap < 4 {
+			readCap = 4
+		}
+		st.ensureReadsMap(readCap)
+	}
+
+	var (
+		idChunk  []byte
+		docChunk []byte
+		idOff    int
+		docOff   int
+		replaced int
+	)
+	for i := range plan {
+		p := &plan[i]
+		if p.exists {
+			replaced++
+		}
+		if p.superseded {
+			continue
+		}
+		if !p.exists && !trackReads {
+			continue
+		}
+		id := ids[i]
+		var ownedID []byte
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(idChunk)-idOff < len(id) {
+				chunkSize := remainingIDBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(id) {
+					chunkSize = len(id)
+				}
+				idChunk = make([]byte, chunkSize)
+				idOff = 0
+			}
+			idEnd := idOff + len(id)
+			copy(idChunk[idOff:idEnd], id)
+			ownedID = idChunk[idOff:idEnd:idEnd]
+			idOff = idEnd
+			remainingIDBytes -= len(id)
+		} else {
+			ownedID = append([]byte(nil), id...)
+		}
+		key := unsafeStringFromBytes(ownedID)
+
+		if trackReads {
+			st.reads[key] = struct{}{}
+		}
+		if p.needBaseline {
+			if _, captured := st.snapBaseline[key]; !captured {
+				var bdoc []byte
+				if p.baselineFound {
+					bdoc = p.baselineDoc
+				}
+				st.snapBaseline[key] = txnSnapBaseline{
+					existed: p.baselineFound,
+					baseSeq: tx.startSeq,
+					doc:     bdoc,
+				}
+			}
+		}
+		if !p.exists {
+			continue
+		}
+
+		var ownedDoc []byte
+		srcDoc := documents[i]
+		if len(srcDoc) == 0 {
+			ownedDoc = []byte{}
+		} else if len(srcDoc) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(docChunk)-docOff < len(srcDoc) {
+				chunkSize := remainingDocBytes
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(srcDoc) {
+					chunkSize = len(srcDoc)
+				}
+				docChunk = make([]byte, chunkSize)
+				docOff = 0
+			}
+			docEnd := docOff + len(srcDoc)
+			copy(docChunk[docOff:docEnd], srcDoc)
+			ownedDoc = docChunk[docOff:docEnd:docEnd]
+			docOff = docEnd
+			remainingDocBytes -= len(srcDoc)
+		} else {
+			ownedDoc = cloneTxnDocumentBytes(srcDoc)
+		}
+
+		tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
+			op:       txnOpPut,
+			changeOp: ChangeOpReplace,
+			docID:    ownedID,
+			document: ownedDoc,
+		})
+	}
+	if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedReads
+	}
+	if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedSnapBaseline
+	}
+	return replaced, nil
 }
 
 // Update reads the current document in the transaction view, invokes update,
@@ -3507,14 +3835,14 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 		if len(src) <= txnInsertBatchDocSlabMaxDocSize {
 			if len(docChunk)-docOff < len(src) {
 				chunkSize := txnInsertBatchDocChunkBytes
-				if chunkSize < len(src) {
-					chunkSize = len(src)
-				}
-				if remainingKeys <= 4 {
+				if remainingKeys > 0 && remainingKeys <= txnInsertBatchDocChunkBytes/len(src) {
 					est := len(src) * remainingKeys
 					if est < chunkSize {
 						chunkSize = est
 					}
+				}
+				if chunkSize < len(src) {
+					chunkSize = len(src)
 				}
 				docChunk = make([]byte, chunkSize)
 				docOff = 0
@@ -4499,7 +4827,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.existedInSnap = saved.existedInSnap
 		} else if !st.existedInSnap {
 			if st.view != nil {
-				_ = st.view.Close()
+				_ = st.view.releasePooled()
 				st.view = nil
 			}
 			delete(tx.collections, colName)
@@ -4902,7 +5230,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 	var closeErr error
 	for name, st := range tx.collections {
 		if st.view != nil {
-			closeErr = errors.Join(closeErr, st.view.Close())
+			closeErr = errors.Join(closeErr, st.view.releasePooled())
 			st.view = nil
 		}
 		delete(tx.collections, name)
@@ -5003,7 +5331,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		legacyDomain      *collectionWriteDomain
 	)
 	if tx.manager.nativeJSON != nil {
-		view, err = col.openNativeReadViewFromCapture(tx.nativeCapture)
+		view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
 		if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
 			return nil, err
 		}
@@ -5017,7 +5345,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
 			if liveErr != nil {
 				if view != nil {
-					_ = view.Close()
+					_ = view.releasePooled()
 				}
 				if errors.Is(liveErr, ErrCollectionNotFound) || errors.Is(liveErr, tree.ErrKeyNotFound) {
 					return nil, ErrTxnConflict
@@ -5032,7 +5360,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 			}
 			if nativeIncarnation == 0 {
 				if view != nil {
-					_ = view.Close()
+					_ = view.releasePooled()
 				}
 				return nil, ErrTxnConflict
 			}
@@ -5053,31 +5381,31 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	meta, err := viewMetaReadOnly(view, col)
 	if err != nil {
 		if view != nil {
-			_ = view.Close()
+			_ = view.releasePooled()
 		}
 		return nil, err
 	}
 	if tx.manager.nativeJSON == nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 		if view != nil {
-			_ = view.Close()
+			_ = view.releasePooled()
 		}
 		return nil, fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
 	if tx.manager.nativeJSON == nil && (columnStoreWriteEnabled(meta) || meta.Options.ColumnSidecars != nil) {
 		if view != nil {
-			_ = view.Close()
+			_ = view.releasePooled()
 		}
 		return nil, fmt.Errorf("%w: collection %q uses typed storage not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
 	if columnStoreCanReconstructDocument(meta) || nativeColumnNeedsReconstruct(&meta) {
 		if view != nil {
-			_ = view.Close()
+			_ = view.releasePooled()
 		}
 		return nil, fmt.Errorf("%w: collection %q uses retained columnar storage not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
 	if (view != nil && view.catalog != nil && len(view.catalog.rootOverlays) > 0) || collectionMetaUsesIndexedOverlayRoots(meta) {
 		if view != nil {
-			_ = view.Close()
+			_ = view.releasePooled()
 		}
 		return nil, fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
@@ -5762,12 +6090,13 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 }
 
 type txnNativeColBatch struct {
-	colName    string
-	insertIDs  [][]byte
-	insertDocs [][]byte
-	updates    []UpdateBatchItem
-	rebaseKeys []string
-	deleteIDs  [][]byte
+	colName     string
+	insertIDs   [][]byte
+	insertDocs  [][]byte
+	replaceIDs  [][]byte
+	replaceDocs [][]byte
+	rebaseKeys  []string
+	deleteIDs   [][]byte
 }
 
 type txnNativeCommitPrep struct {
@@ -5823,13 +6152,8 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 					b.insertIDs = append(b.insertIDs, w.docID)
 					b.insertDocs = append(b.insertDocs, w.document)
 				} else {
-					replacement := w.document
-					b.updates = append(b.updates, UpdateBatchItem{
-						DocumentID: w.docID,
-						Update: func(current []byte) ([]byte, bool, error) {
-							return replacement, true, nil
-						},
-					})
+					b.replaceIDs = append(b.replaceIDs, w.docID)
+					b.replaceDocs = append(b.replaceDocs, w.document)
 				}
 			case txnOpDelete:
 				if snapExists {
@@ -5837,7 +6161,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 				}
 			}
 		}
-		if len(b.insertIDs) > 0 || len(b.updates) > 0 || len(b.rebaseKeys) > 0 || len(b.deleteIDs) > 0 {
+		if len(b.insertIDs) > 0 || len(b.replaceIDs) > 0 || len(b.rebaseKeys) > 0 || len(b.deleteIDs) > 0 {
 			batches = append(batches, b)
 		}
 	}
@@ -6253,34 +6577,47 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return false, err
 			}
 		}
-		updates := b.updates
+		replaceIDs := b.replaceIDs
+		replaceDocs := b.replaceDocs
 		if len(b.rebaseKeys) > 0 {
-			updates = make([]UpdateBatchItem, 0, len(b.updates)+len(b.rebaseKeys))
-			updates = append(updates, b.updates...)
 			st := tx.collections[b.colName]
+			changedRebases := 0
 			for _, rk := range b.rebaseKeys {
-				out := attemptRebaseUpdates[txnKeyID{collection: b.colName, docID: rk}]
-				if !out.changed {
-					continue
+				if attemptRebaseUpdates[txnKeyID{collection: b.colName, docID: rk}].changed {
+					changedRebases++
 				}
-				docID := st.writes[rk].docID
-				replacement := out.doc
-				updates = append(updates, UpdateBatchItem{
-					DocumentID: docID,
-					Update: func(current []byte) ([]byte, bool, error) {
-						return replacement, true, nil
-					},
-				})
 			}
-			if len(b.updates) > 0 && len(updates) > len(b.updates) {
-				sort.Slice(updates, func(i, j int) bool {
-					return bytes.Compare(updates[i].DocumentID, updates[j].DocumentID) < 0
-				})
+			if changedRebases > 0 {
+				total := len(b.replaceIDs) + changedRebases
+				mergedIDs := make([][]byte, 0, total)
+				mergedDocs := make([][]byte, 0, total)
+				ri := 0
+				for _, rk := range b.rebaseKeys {
+					out := attemptRebaseUpdates[txnKeyID{collection: b.colName, docID: rk}]
+					if !out.changed {
+						continue
+					}
+					docID := st.writes[rk].docID
+					for ri < len(b.replaceIDs) && bytes.Compare(b.replaceIDs[ri], docID) < 0 {
+						mergedIDs = append(mergedIDs, b.replaceIDs[ri])
+						mergedDocs = append(mergedDocs, b.replaceDocs[ri])
+						ri++
+					}
+					mergedIDs = append(mergedIDs, docID)
+					mergedDocs = append(mergedDocs, out.doc)
+				}
+				for ri < len(b.replaceIDs) {
+					mergedIDs = append(mergedIDs, b.replaceIDs[ri])
+					mergedDocs = append(mergedDocs, b.replaceDocs[ri])
+					ri++
+				}
+				replaceIDs = mergedIDs
+				replaceDocs = mergedDocs
 			}
 		}
-		if len(updates) > 0 {
+		if len(replaceIDs) > 0 {
 			anyPhysicalMutation = true
-			if _, err := ntx.UpdateBatchInto(b.colName, updates); err != nil {
+			if _, err := ntx.replaceBatchInto(b.colName, replaceIDs, replaceDocs); err != nil {
 				return false, err
 			}
 		}
@@ -7665,7 +8002,7 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	}
 	st.col = col
 	if st.view != nil {
-		_ = st.view.Close()
+		_ = st.view.releasePooled()
 		st.view = nil
 	}
 	tx.clearLockedReadCacheLocked(st)
@@ -7697,7 +8034,7 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 	defer tx.mu.Unlock()
 	if st, ok := tx.collections[name]; ok {
 		if st.view != nil {
-			_ = st.view.Close()
+			_ = st.view.releasePooled()
 			st.view = nil
 		}
 		if len(st.rebases) > 0 {

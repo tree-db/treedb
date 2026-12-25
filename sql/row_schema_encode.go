@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"treedb.dev/collections"
@@ -1161,32 +1162,139 @@ func encodeRowSchemaValuesBSON(schema *collections.RowSchema, rows [][]collectio
 	return docs, nil, nil
 }
 
+const (
+	rowSchemaEncodePoolMaxRowCap    = 16384    // <= 384 KiB per [][]byte header slice
+	rowSchemaEncodePoolMaxEndsCap   = 32768    // <= 256 KiB per []int slice
+	rowSchemaEncodePoolMaxPrefixCap = 64 << 10 // <= 64 KiB for precomputed JSON key prefixes
+)
+
+// rowSchemaEncodeLease holds bounded reusable backing buffers for
+// encodeRowSchemaValuesFastPooled. Callers MUST invoke release() (nil-safe)
+// once the returned docs and rawJSONs slices are no longer referenced.
+type rowSchemaEncodeLease struct {
+	inUse       bool
+	docs        [][]byte
+	rawJSONs    [][]byte
+	jsonSlab    []byte
+	docSlab     []byte
+	jsonScratch []byte
+	docScratch  []byte
+	prefixBytes []byte
+	ends        []int
+}
+
+var rowSchemaEncodePool = sync.Pool{
+	New: func() any {
+		return &rowSchemaEncodeLease{}
+	},
+}
+
+func acquireRowSchemaEncodeLease() *rowSchemaEncodeLease {
+	l := rowSchemaEncodePool.Get().(*rowSchemaEncodeLease)
+	l.inUse = true
+	return l
+}
+
+func (l *rowSchemaEncodeLease) release() {
+	if l == nil || !l.inUse {
+		return
+	}
+	l.inUse = false
+	if cap(l.docs) > rowSchemaEncodePoolMaxRowCap {
+		l.docs = nil
+	} else if cap(l.docs) > 0 {
+		full := l.docs[:cap(l.docs)]
+		clear(full)
+		l.docs = full[:0]
+	}
+	if cap(l.rawJSONs) > rowSchemaEncodePoolMaxRowCap {
+		l.rawJSONs = nil
+	} else if cap(l.rawJSONs) > 0 {
+		full := l.rawJSONs[:cap(l.rawJSONs)]
+		clear(full)
+		l.rawJSONs = full[:0]
+	}
+	if cap(l.jsonSlab) > rowSchemaMaxSlabChunkBytes {
+		l.jsonSlab = nil
+	} else {
+		l.jsonSlab = l.jsonSlab[:0]
+	}
+	if cap(l.docSlab) > rowSchemaMaxSlabChunkBytes {
+		l.docSlab = nil
+	} else {
+		l.docSlab = l.docSlab[:0]
+	}
+	if cap(l.jsonScratch) > rowSchemaMaxSlabChunkBytes {
+		l.jsonScratch = nil
+	} else {
+		l.jsonScratch = l.jsonScratch[:0]
+	}
+	if cap(l.docScratch) > rowSchemaMaxSlabChunkBytes {
+		l.docScratch = nil
+	} else {
+		l.docScratch = l.docScratch[:0]
+	}
+	if cap(l.prefixBytes) > rowSchemaEncodePoolMaxPrefixCap {
+		l.prefixBytes = nil
+	} else {
+		l.prefixBytes = l.prefixBytes[:0]
+	}
+	if cap(l.ends) > rowSchemaEncodePoolMaxEndsCap {
+		l.ends = nil
+	} else {
+		l.ends = l.ends[:0]
+	}
+	rowSchemaEncodePool.Put(l)
+}
+
 func encodeRowSchemaValuesFast(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
 	return encodeRowSchemaValuesFastWithBoundsCount(schema, rows, format, nil)
 }
 
 func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat, boundsCount *int) ([][]byte, [][]byte, error) {
+	docs, rawJSONs, _, err := encodeRowSchemaValuesFastCore(schema, rows, format, boundsCount, false)
+	return docs, rawJSONs, err
+}
+
+// encodeRowSchemaValuesFastPooled encodes rows identically to
+// encodeRowSchemaValuesFast while borrowing reusable single-slab buffers from
+// rowSchemaEncodePool when !useChunked. On BSON, empty batches, or chunked
+// oversized batches it returns lease == nil. Callers MUST call lease.release()
+// (nil-safe) and MUST NOT retain any returned slice references after release().
+func encodeRowSchemaValuesFastPooled(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, *rowSchemaEncodeLease, error) {
+	return encodeRowSchemaValuesFastCore(schema, rows, format, nil, true)
+}
+
+func encodeRowSchemaValuesFastCore(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat, boundsCount *int, usePool bool) ([][]byte, [][]byte, *rowSchemaEncodeLease, error) {
 	if schema == nil {
-		return nil, nil, fmt.Errorf("treedb/sql: nil row_schema")
+		return nil, nil, nil, fmt.Errorf("treedb/sql: nil row_schema")
 	}
 	if format == collections.DocumentFormatBSON {
-		return encodeRowSchemaValuesBSON(schema, rows)
+		docs, rawJSONs, err := encodeRowSchemaValuesBSON(schema, rows)
+		return docs, rawJSONs, nil, err
 	}
-	docs := make([][]byte, len(rows))
 	wantTemplateV1 := format == collections.DocumentFormatTemplateV1
-	var rawJSONs [][]byte
-	if wantTemplateV1 {
-		rawJSONs = make([][]byte, len(rows))
-	}
 	if len(rows) == 0 {
-		return docs, rawJSONs, nil
+		docs := make([][]byte, 0)
+		var rawJSONs [][]byte
+		if wantTemplateV1 {
+			rawJSONs = make([][]byte, 0)
+		}
+		return docs, rawJSONs, nil, nil
 	}
 
 	var orderBuf [32]int
 	sortedOrder := rowSchemaSortedColumnOrderInto(orderBuf[:0], schema)
 
-	var prefixByteBuf [512]byte
-	prefixBytes := prefixByteBuf[:0]
+	var lease *rowSchemaEncodeLease
+	var prefixBytes []byte
+	if usePool {
+		lease = acquireRowSchemaEncodeLease()
+		prefixBytes = lease.prefixBytes[:0]
+	} else {
+		var prefixByteBuf [512]byte
+		prefixBytes = prefixByteBuf[:0]
+	}
 	var prefixEndBuf [32]int
 	var prefixEnds []int
 	if len(sortedOrder) <= len(prefixEndBuf) {
@@ -1203,6 +1311,9 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 		prefixBytes = appendRowSchemaJSONString(prefixBytes, schema.Columns[ci].Name)
 		prefixBytes = append(prefixBytes, ':')
 		prefixEnds[i] = len(prefixBytes)
+	}
+	if lease != nil {
+		lease.prefixBytes = prefixBytes[:0]
 	}
 	var prefixSliceBuf [32][]byte
 	var keyPrefixes [][]byte
@@ -1232,74 +1343,171 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 	// scratch and grow using the measured byte length so padded/escapable rows
 	// never inflate backing storage to worst-case bounds.
 	if !useChunked {
+		var docs [][]byte
+		if lease != nil && cap(lease.docs) >= len(rows) {
+			docs = lease.docs[:len(rows)]
+		} else {
+			docs = make([][]byte, len(rows))
+			if lease != nil {
+				lease.docs = docs
+			}
+		}
+
 		jsonLimit := est.jsonMaxTotal
 		if jsonLimit > rowSchemaMaxSlabChunkBytes {
 			jsonLimit = rowSchemaMaxSlabChunkBytes
 		}
 		if !wantTemplateV1 {
-			var endsBuf [64]int
 			var jsonEnds []int
-			if len(rows) <= len(endsBuf) {
-				jsonEnds = endsBuf[:len(rows)]
+			if lease != nil {
+				if cap(lease.ends) >= len(rows) {
+					jsonEnds = lease.ends[:len(rows)]
+				} else {
+					jsonEnds = make([]int, len(rows))
+					lease.ends = jsonEnds
+				}
 			} else {
-				jsonEnds = make([]int, len(rows))
+				var endsBuf [64]int
+				if len(rows) <= len(endsBuf) {
+					jsonEnds = endsBuf[:len(rows)]
+				} else {
+					jsonEnds = make([]int, len(rows))
+				}
 			}
-			jsonSlab := make([]byte, 0, initialSingleSlabCap(est.jsonTotal, jsonLimit))
+			initJSONCap := initialSingleSlabCap(est.jsonTotal, jsonLimit)
+			var jsonSlab []byte
 			var jsonScratch []byte
+			if lease != nil {
+				if cap(lease.jsonSlab) >= initJSONCap {
+					jsonSlab = lease.jsonSlab[:0]
+				} else {
+					jsonSlab = make([]byte, 0, initJSONCap)
+				}
+				jsonScratch = lease.jsonScratch[:0]
+			} else {
+				jsonSlab = make([]byte, 0, initJSONCap)
+			}
 			var err error
 			for ri, cells := range rows {
 				if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
 					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
-						return nil, nil, err
+						if lease != nil {
+							lease.jsonSlab = jsonSlab[:0]
+							lease.jsonScratch = jsonScratch[:0]
+							lease.release()
+						}
+						return nil, nil, nil, err
 					}
 				} else {
 					jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
-						return nil, nil, err
+						if lease != nil {
+							lease.jsonSlab = jsonSlab[:0]
+							lease.jsonScratch = jsonScratch[:0]
+							lease.release()
+						}
+						return nil, nil, nil, err
 					}
 					jsonSlab = growSlabUpTo(jsonSlab, len(jsonScratch), jsonLimit)
 					jsonSlab = append(jsonSlab, jsonScratch...)
 				}
 				jsonEnds[ri] = len(jsonSlab)
 			}
+			if lease != nil {
+				lease.jsonSlab = jsonSlab[:0]
+				lease.jsonScratch = jsonScratch[:0]
+			}
 			jStart := 0
 			for ri, jEnd := range jsonEnds {
 				docs[ri] = jsonSlab[jStart:jEnd:jEnd]
 				jStart = jEnd
 			}
-			return docs, nil, nil
+			return docs, nil, lease, nil
+		}
+
+		var rawJSONs [][]byte
+		if lease != nil && cap(lease.rawJSONs) >= len(rows) {
+			rawJSONs = lease.rawJSONs[:len(rows)]
+		} else {
+			rawJSONs = make([][]byte, len(rows))
+			if lease != nil {
+				lease.rawJSONs = rawJSONs
+			}
 		}
 
 		docLimit := est.docMaxTotal
 		if docLimit > rowSchemaMaxSlabChunkBytes {
 			docLimit = rowSchemaMaxSlabChunkBytes
 		}
-		var endsBuf [128]int
 		var ends []int
-		if 2*len(rows) <= len(endsBuf) {
-			ends = endsBuf[:2*len(rows)]
+		needEnds := 2 * len(rows)
+		if lease != nil {
+			if cap(lease.ends) >= needEnds {
+				ends = lease.ends[:needEnds]
+			} else {
+				ends = make([]int, needEnds)
+				lease.ends = ends
+			}
 		} else {
-			ends = make([]int, 2*len(rows))
+			var endsBuf [128]int
+			if needEnds <= len(endsBuf) {
+				ends = endsBuf[:needEnds]
+			} else {
+				ends = make([]int, needEnds)
+			}
 		}
 		jsonEnds := ends[:len(rows)]
 		docEnds := ends[len(rows):]
-		jsonSlab := make([]byte, 0, initialSingleSlabCap(est.jsonTotal, jsonLimit))
-		docSlab := make([]byte, 0, initialSingleSlabCap(est.docTotal, docLimit))
+		initJSONCap := initialSingleSlabCap(est.jsonTotal, jsonLimit)
+		initDocCap := initialSingleSlabCap(est.docTotal, docLimit)
+		var jsonSlab []byte
+		var docSlab []byte
 		var jsonScratch []byte
 		var docScratch []byte
+		if lease != nil {
+			if cap(lease.jsonSlab) >= initJSONCap {
+				jsonSlab = lease.jsonSlab[:0]
+			} else {
+				jsonSlab = make([]byte, 0, initJSONCap)
+			}
+			if cap(lease.docSlab) >= initDocCap {
+				docSlab = lease.docSlab[:0]
+			} else {
+				docSlab = make([]byte, 0, initDocCap)
+			}
+			jsonScratch = lease.jsonScratch[:0]
+			docScratch = lease.docScratch[:0]
+		} else {
+			jsonSlab = make([]byte, 0, initJSONCap)
+			docSlab = make([]byte, 0, initDocCap)
+		}
 		var enc collections.TemplateV1Encoder
 		var err error
 		for ri, cells := range rows {
 			if cap(jsonSlab)-len(jsonSlab) >= est.maxJSONRowMax {
 				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
-					return nil, nil, err
+					if lease != nil {
+						lease.jsonSlab = jsonSlab[:0]
+						lease.docSlab = docSlab[:0]
+						lease.jsonScratch = jsonScratch[:0]
+						lease.docScratch = docScratch[:0]
+						lease.release()
+					}
+					return nil, nil, nil, err
 				}
 			} else {
 				jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
-					return nil, nil, err
+					if lease != nil {
+						lease.jsonSlab = jsonSlab[:0]
+						lease.docSlab = docSlab[:0]
+						lease.jsonScratch = jsonScratch[:0]
+						lease.docScratch = docScratch[:0]
+						lease.release()
+					}
+					return nil, nil, nil, err
 				}
 				jsonSlab = growSlabUpTo(jsonSlab, len(jsonScratch), jsonLimit)
 				jsonSlab = append(jsonSlab, jsonScratch...)
@@ -1309,17 +1517,37 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			if cap(docSlab)-len(docSlab) >= est.maxDocRowMax {
 				docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
 				if err != nil {
-					return nil, nil, err
+					if lease != nil {
+						lease.jsonSlab = jsonSlab[:0]
+						lease.docSlab = docSlab[:0]
+						lease.jsonScratch = jsonScratch[:0]
+						lease.docScratch = docScratch[:0]
+						lease.release()
+					}
+					return nil, nil, nil, err
 				}
 			} else {
 				docScratch, err = enc.EncodeRowSchemaValuesSelfContainedInto(docScratch[:0], schema, cells)
 				if err != nil {
-					return nil, nil, err
+					if lease != nil {
+						lease.jsonSlab = jsonSlab[:0]
+						lease.docSlab = docSlab[:0]
+						lease.jsonScratch = jsonScratch[:0]
+						lease.docScratch = docScratch[:0]
+						lease.release()
+					}
+					return nil, nil, nil, err
 				}
 				docSlab = growSlabUpTo(docSlab, len(docScratch), docLimit)
 				docSlab = append(docSlab, docScratch...)
 			}
 			docEnds[ri] = len(docSlab)
+		}
+		if lease != nil {
+			lease.jsonSlab = jsonSlab[:0]
+			lease.docSlab = docSlab[:0]
+			lease.jsonScratch = jsonScratch[:0]
+			lease.docScratch = docScratch[:0]
 		}
 		jStart := 0
 		dStart := 0
@@ -1332,7 +1560,19 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			docs[ri] = docSlab[dStart:dEnd:dEnd]
 			dStart = dEnd
 		}
-		return docs, rawJSONs, nil
+		return docs, rawJSONs, lease, nil
+	}
+
+	// Chunked path does not lend pooled output slabs to the caller; release
+	// the prefix lease once the chunked loop finishes and return lease == nil.
+	if lease != nil {
+		defer lease.release()
+	}
+
+	docs := make([][]byte, len(rows))
+	var rawJSONs [][]byte
+	if wantTemplateV1 {
+		rawJSONs = make([][]byte, len(rows))
 	}
 
 	// Chunked path using strict encoded-byte bounds:
@@ -1368,7 +1608,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 				if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
 					jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, false)
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, nil, err
 					}
 					jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
 					continue
@@ -1376,7 +1616,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			}
 			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, false)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			n := len(jsonScratch)
 			if n > rowSchemaOversizedRowThreshold {
@@ -1403,7 +1643,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
 		}
 		flushRowSchemaChunkEntries(docs, jsonSlab, jsonEntries)
-		return docs, nil, nil
+		return docs, nil, nil, nil
 	}
 
 	var docEntriesBuf [64]rowSchemaChunkEntry
@@ -1432,7 +1672,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			if cap(jsonSlab)-len(jsonSlab) >= b.jsonMax {
 				jsonSlab, err = appendRowSchemaJSONWithPrefixes(jsonSlab, schema, sortedOrder, keyPrefixes, cells, true)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				jsonEntries = append(jsonEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(jsonSlab)})
 				directJSON = true
@@ -1441,7 +1681,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 		if !directJSON {
 			jsonScratch, err = appendRowSchemaJSONWithPrefixes(jsonScratch[:0], schema, sortedOrder, keyPrefixes, cells, true)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			n := len(jsonScratch)
 			if n > rowSchemaOversizedRowThreshold {
@@ -1481,7 +1721,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 			if cap(docSlab)-len(docSlab) >= b.docMax {
 				docSlab, err = enc.EncodeRowSchemaValuesSelfContainedInto(docSlab, schema, cells)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				docEntries = append(docEntries, rowSchemaChunkEntry{rowIdx: ri, end: len(docSlab)})
 				directDoc = true
@@ -1490,7 +1730,7 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 		if !directDoc {
 			docScratch, err = enc.EncodeRowSchemaValuesSelfContainedInto(docScratch[:0], schema, cells)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			n := len(docScratch)
 			if n > rowSchemaOversizedRowThreshold {
@@ -1519,5 +1759,5 @@ func encodeRowSchemaValuesFastWithBoundsCount(schema *collections.RowSchema, row
 	}
 	flushRowSchemaChunkEntries(rawJSONs, jsonSlab, jsonEntries)
 	flushRowSchemaChunkEntries(docs, docSlab, docEntries)
-	return docs, rawJSONs, nil
+	return docs, rawJSONs, nil, nil
 }

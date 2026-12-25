@@ -58,29 +58,60 @@ func InspectClusterCommandEntryV1(entry []byte) (ClusterCommandEntryMetadataV1, 
 	}, nil
 }
 
+const (
+	clusterSubmitResultFlagCommittedRecoverable byte = 1 << 0
+	clusterSubmitResultFlagCommittedApplied     byte = 1 << 1
+	clusterSubmitResultFlagHasCatalogVersion    byte = 1 << 2
+	clusterSubmitResultKnownFlags                    = clusterSubmitResultFlagCommittedRecoverable |
+		clusterSubmitResultFlagCommittedApplied |
+		clusterSubmitResultFlagHasCatalogVersion
+)
+
+func validClusterSubmitResultAck(ack AckPolicy) bool {
+	switch ack {
+	case 0, AckVisible, AckFlushed, AckSynced, AckRaftCommitted:
+		return true
+	default:
+		return false
+	}
+}
+
 // EncodeClusterSubmitResultV1 serializes result into a deterministic binary
 // payload suitable for caching in a replication idempotency ring or returning
 // across a peer RPC forwarding hop.
 func EncodeClusterSubmitResultV1(result ClusterSubmitResult) ([]byte, error) {
+	if !validClusterSubmitResultAck(result.ActualAck) {
+		return nil, protocolError(iwire.ErrInvalidCommand, "unsupported ClusterSubmitResultV1 ack policy %d", result.ActualAck)
+	}
+	limits := iwire.DefaultLimits()
+	if limits.MaxSections > 0 && len(result.ResponseSections) > limits.MaxSections {
+		return nil, protocolError(iwire.ErrResourceExhausted, "ClusterSubmitResultV1 section count %d exceeds limit %d", len(result.ResponseSections), limits.MaxSections)
+	}
 	var flags byte
 	if result.CommittedRecoverable {
-		flags |= 1 << 0
+		flags |= clusterSubmitResultFlagCommittedRecoverable
 	}
 	if result.CommittedApplied {
-		flags |= 1 << 1
+		flags |= clusterSubmitResultFlagCommittedApplied
 	}
 	if result.HasCatalogVersion {
-		flags |= 1 << 2
+		flags |= clusterSubmitResultFlagHasCatalogVersion
 	}
 	out := make([]byte, 0, 16)
 	out = append(out, 'T', 'C', 'R', '1', flags, byte(result.ActualAck))
 	out = binary.AppendUvarint(out, result.CatalogVersion)
 	out = binary.AppendUvarint(out, uint64(len(result.ResponseSections)))
 	for _, sec := range result.ResponseSections {
+		if limits.MaxSectionLen > 0 && uint64(len(sec.Bytes)) > limits.MaxSectionLen {
+			return nil, protocolError(iwire.ErrResourceExhausted, "ClusterSubmitResultV1 section %d length %d exceeds limit %d", sec.ID, len(sec.Bytes), limits.MaxSectionLen)
+		}
 		var err error
 		out, err = iwire.AppendSection(out, sec)
 		if err != nil {
 			return nil, err
+		}
+		if limits.MaxFrameSize > 0 && uint64(len(out)) > limits.MaxFrameSize {
+			return nil, protocolError(iwire.ErrResourceExhausted, "ClusterSubmitResultV1 encoded size %d exceeds limit %d", len(out), limits.MaxFrameSize)
 		}
 	}
 	return out, nil
@@ -89,11 +120,21 @@ func EncodeClusterSubmitResultV1(result ClusterSubmitResult) ([]byte, error) {
 // DecodeClusterSubmitResultV1 decodes a payload produced by
 // EncodeClusterSubmitResultV1.
 func DecodeClusterSubmitResultV1(raw []byte) (ClusterSubmitResult, error) {
+	limits := iwire.DefaultLimits()
+	if limits.MaxFrameSize > 0 && uint64(len(raw)) > limits.MaxFrameSize {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrResourceExhausted, "ClusterSubmitResultV1 payload length %d exceeds limit %d", len(raw), limits.MaxFrameSize)
+	}
 	if len(raw) < 6 || string(raw[:4]) != "TCR1" {
 		return ClusterSubmitResult{}, protocolError(iwire.ErrMalformedFrame, "invalid encoded ClusterSubmitResultV1 header")
 	}
 	flags := raw[4]
+	if flags&^clusterSubmitResultKnownFlags != 0 {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrUnsupportedFeature, "ClusterSubmitResultV1 contains unknown flags 0x%02x", flags)
+	}
 	ack := AckPolicy(raw[5])
+	if !validClusterSubmitResultAck(ack) {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrMalformedFrame, "ClusterSubmitResultV1 has unsupported ack policy %d", ack)
+	}
 	off := 6
 	catVer, n, err := readUvarint(raw[off:])
 	if err != nil {
@@ -105,7 +146,10 @@ func DecodeClusterSubmitResultV1(raw []byte) (ClusterSubmitResult, error) {
 		return ClusterSubmitResult{}, err
 	}
 	off += n
-	sections, err := iwire.DecodeSections(raw[off:], iwire.DefaultLimits())
+	if limits.MaxSections > 0 && secCount > uint64(limits.MaxSections) {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrResourceExhausted, "ClusterSubmitResultV1 section count %d exceeds limit %d", secCount, limits.MaxSections)
+	}
+	sections, err := iwire.DecodeSections(raw[off:], limits)
 	if err != nil {
 		return ClusterSubmitResult{}, err
 	}
@@ -114,9 +158,9 @@ func DecodeClusterSubmitResultV1(raw []byte) (ClusterSubmitResult, error) {
 	}
 	return ClusterSubmitResult{
 		ActualAck:            ack,
-		CommittedRecoverable: flags&(1<<0) != 0,
-		CommittedApplied:     flags&(1<<1) != 0,
-		HasCatalogVersion:    flags&(1<<2) != 0,
+		CommittedRecoverable: flags&clusterSubmitResultFlagCommittedRecoverable != 0,
+		CommittedApplied:     flags&clusterSubmitResultFlagCommittedApplied != 0,
+		HasCatalogVersion:    flags&clusterSubmitResultFlagHasCatalogVersion != 0,
 		CatalogVersion:       catVer,
 		ResponseSections:     cloneSections(sections),
 	}, nil
@@ -156,9 +200,23 @@ func ApplyClusterCommandEntryV1(
 	if requestedAck == 0 {
 		requestedAck = AckVisible
 	}
-	localAck := requestedAck
-	if localAck == AckRaftCommitted {
+	var localAck AckPolicy
+	switch requestedAck {
+	case AckVisible, AckFlushed:
+		localAck = requestedAck
+	case AckRaftCommitted:
 		localAck = AckVisible
+	case AckSynced:
+		return ClusterSubmitResult{}, protocolError(
+			iwire.ErrDurabilityUnavailable,
+			"ApplyClusterCommandEntryV1 cannot satisfy AckSynced without a backend checkpoint owner (use AckRaftCommitted or AckVisible/AckFlushed)",
+		)
+	default:
+		return ClusterSubmitResult{}, protocolError(
+			iwire.ErrInvalidCommand,
+			"ApplyClusterCommandEntryV1 unsupported ack policy %d",
+			requestedAck,
+		)
 	}
 
 	// Build a local non-cluster Server facade over mgr so we reuse the exact

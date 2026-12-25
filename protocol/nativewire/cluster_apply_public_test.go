@@ -212,4 +212,64 @@ func TestApplyClusterCommandEntryV1_PublicReplayParityAcrossReplicas(t *testing.
 	if err != nil || string(gotEvent) != string(jPayload) {
 		t.Fatalf("follower event mismatch: got=(%q, %v) want=%q", gotEvent, err, jPayload)
 	}
+
+	// Verify OmitResultIDs / OmitResponseMeta shaping on ApplyClusterCommandEntryV1.
+	shapedMeta := submitter.metadata[6]
+	shapedMeta.OmitResultIDs = true
+	shapedMeta.OmitResponseMeta = true
+	omitMgr, _ := openTestCollectionManager(t)
+	if _, err := nativewire.ApplyClusterCommandEntryV1(ctx, omitMgr, submitter.entries[5], submitter.metadata[5]); err != nil {
+		t.Fatalf("omitMgr create: %v", err)
+	}
+	shapedRes, err := nativewire.ApplyClusterCommandEntryV1(ctx, omitMgr, submitter.entries[6], shapedMeta)
+	if err != nil {
+		t.Fatalf("omitMgr insert: %v", err)
+	}
+	if len(shapedRes.ResponseSections) != 0 {
+		t.Fatalf("expected 0 response sections when OmitResultIDs && OmitResponseMeta, got %d", len(shapedRes.ResponseSections))
+	}
+
+	// Verify upfront AckPolicy validation on CommandCreateCollection fails closed
+	// WITHOUT mutating CollectionManager (neither AckSynced nor invalid policies).
+	strictMgr, _ := openTestCollectionManager(t)
+	for _, badAck := range []nativewire.AckPolicy{nativewire.AckSynced, nativewire.AckPolicy(99)} {
+		meta := submitter.metadata[0]
+		meta.AckPolicy = badAck
+		if _, err := nativewire.ApplyClusterCommandEntryV1(ctx, strictMgr, submitter.entries[0], meta); err == nil {
+			t.Fatalf("expected CommandCreateCollection with ack=%d to fail closed", badAck)
+		}
+		if cols, err := strictMgr.ListCollections(); err != nil || len(cols) != 0 {
+			t.Fatalf("failed CommandCreateCollection mutated CollectionManager: cols=%v err=%v", cols, err)
+		}
+	}
+
+	// Verify canceled context and nil CollectionManager fail closed.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := nativewire.ApplyClusterCommandEntryV1(canceledCtx, strictMgr, submitter.entries[0], submitter.metadata[0]); err == nil {
+		t.Fatalf("expected canceled ctx to fail")
+	}
+	if _, err := nativewire.ApplyClusterCommandEntryV1(ctx, nil, submitter.entries[0], submitter.metadata[0]); err == nil {
+		t.Fatalf("expected nil CollectionManager to fail")
+	}
+
+	// Verify Encode/DecodeClusterSubmitResultV1 fail-closed validation.
+	if _, err := nativewire.EncodeClusterSubmitResultV1(nativewire.ClusterSubmitResult{ActualAck: nativewire.AckPolicy(260)}); err == nil {
+		t.Fatalf("expected >255 ActualAck to be rejected by EncodeClusterSubmitResultV1")
+	}
+	if _, err := nativewire.DecodeClusterSubmitResultV1([]byte("BAD!")); err == nil {
+		t.Fatalf("expected bad magic to fail")
+	}
+	if _, err := nativewire.DecodeClusterSubmitResultV1([]byte{'T', 'C', 'R', '1', 0x80, byte(nativewire.AckVisible), 0, 0}); err == nil {
+		t.Fatalf("expected unknown flags byte to fail")
+	}
+	if _, err := nativewire.DecodeClusterSubmitResultV1([]byte{'T', 'C', 'R', '1', 0x00, 99, 0, 0}); err == nil {
+		t.Fatalf("expected invalid ack policy byte to fail")
+	}
+	if _, err := nativewire.DecodeClusterSubmitResultV1([]byte{'T', 'C', 'R', '1', 0x00, byte(nativewire.AckVisible), 0, 2}); err == nil {
+		t.Fatalf("expected section count mismatch to fail")
+	}
+	if _, err := nativewire.DecodeClusterSubmitResultV1(make([]byte, (64<<20)+1)); err == nil {
+		t.Fatalf("expected >MaxFrameSize payload to fail")
+	}
 }

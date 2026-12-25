@@ -2302,27 +2302,28 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if err != nil {
 		return err
 	}
-	var inlineOrder [32]int
 	var order []int
-	for i := 1; i < len(ids); i++ {
-		if bytes.Compare(ids[i-1], ids[i]) > 0 {
-			if len(ids) <= len(inlineOrder) {
-				order = inlineOrder[:len(ids)]
-			} else {
-				order = make([]int, len(ids))
+	if len(ids) > 1 {
+		for i := 1; i < len(ids); i++ {
+			if bytes.Compare(ids[i-1], ids[i]) > 0 {
+				if len(ids) <= len(t.inlineStageOrder) {
+					order = t.inlineStageOrder[:len(ids)]
+				} else {
+					order = make([]int, len(ids))
+				}
+				for j := range order {
+					order[j] = j
+				}
+				slices.SortFunc(order, func(a, b int) int {
+					return bytes.Compare(ids[a], ids[b])
+				})
+				break
 			}
-			for j := range order {
-				order[j] = j
-			}
-			slices.SortFunc(order, func(a, b int) int {
-				return bytes.Compare(ids[a], ids[b])
-			})
-			break
 		}
-	}
-	for i := 1; i < len(ids); i++ {
-		if bytes.Equal(ids[orderedItemIndex(order, i-1)], ids[orderedItemIndex(order, i)]) {
-			return ErrDuplicateDocumentID
+		for i := 1; i < len(ids); i++ {
+			if bytes.Equal(ids[orderedItemIndex(order, i-1)], ids[orderedItemIndex(order, i)]) {
+				return ErrDuplicateDocumentID
+			}
 		}
 	}
 	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
@@ -2348,16 +2349,24 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			}
 		}
 	}
-	var inlineTrackedIDs [32][]byte
+	useInlineTrackedIDs := len(ids) <= len(t.inlineStageIDs)
 	var trackedIDs [][]byte
-	if len(ids) <= len(inlineTrackedIDs) {
-		trackedIDs = inlineTrackedIDs[:len(ids)]
+	if useInlineTrackedIDs {
+		trackedIDs = t.inlineStageIDs[:len(ids)]
 	} else {
 		trackedIDs = make([][]byte, len(ids))
 	}
-	if err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
-		return ids[orderedItemIndex(order, i)]
-	}, trackedIDs); err != nil {
+	if order == nil {
+		err = t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, ids, trackedIDs)
+	} else {
+		err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
+			return ids[order[i]]
+		}, trackedIDs)
+	}
+	if err != nil {
+		if useInlineTrackedIDs {
+			clear(trackedIDs)
+		}
 		return err
 	}
 	var docSlab []byte
@@ -2365,6 +2374,9 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if totalDocBytes > 0 {
 		docAllocCharge, slab := nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
 		if err = t.admitStage(g, docAllocCharge); err != nil {
+			if useInlineTrackedIDs {
+				clear(trackedIDs)
+			}
 			return err
 		}
 		useDocSlab = slab
@@ -2373,10 +2385,10 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 	}
 	docOff := 0
-	var inlineDocs [32]commitlog.CollectionDocument
+	useInlineDocs := len(ids) <= len(t.inlineStageDocs)
 	var docs []commitlog.CollectionDocument
-	if len(ids) <= len(inlineDocs) {
-		docs = inlineDocs[:len(ids)]
+	if useInlineDocs {
+		docs = t.inlineStageDocs[:len(ids)]
 	} else {
 		docs = make([]commitlog.CollectionDocument, len(ids))
 	}
@@ -2385,13 +2397,31 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		doc := normalized[origIdx]
 		state, err := t.validateDocument(g, doc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
+			if useInlineTrackedIDs {
+				clear(trackedIDs)
+			}
+			if useInlineDocs {
+				clear(docs)
+			}
 			return err
 		}
 		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
 		if err != nil {
+			if useInlineTrackedIDs {
+				clear(trackedIDs)
+			}
+			if useInlineDocs {
+				clear(docs)
+			}
 			return err
 		}
 		if row.current != nil {
+			if useInlineTrackedIDs {
+				clear(trackedIDs)
+			}
+			if useInlineDocs {
+				clear(docs)
+			}
 			return ErrDocumentExists
 		}
 		if len(doc) > 0 {
@@ -2413,10 +2443,17 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		docs[i] = commitlog.CollectionDocument{ID: row.id, Document: canonical}
 	}
+	if useInlineTrackedIDs {
+		clear(trackedIDs)
+	}
 	if err = t.admitMemberPayload(g, docs, nil); err != nil {
+		if useInlineDocs {
+			clear(docs)
+		}
 		return err
 	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	reusePayloadBuf := t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0
 	var payload []byte
 	var releaseWorkspace func()
 	if compressWAL {
@@ -2424,6 +2461,9 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
 		if wsErr != nil {
 			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
+				if useInlineDocs {
+					clear(docs)
+				}
 				return wsErr
 			}
 			// Optional compression workspace failed admission after the raw
@@ -2432,18 +2472,37 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 	}
 	if compressWAL {
+		var dst []byte
+		if reusePayloadBuf {
+			dst = t.updatePayloadBuf[:0]
+		}
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+			dst, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
 		)
 		if releaseWorkspace != nil {
 			releaseWorkspace()
 		}
 		if err == nil {
+			if reusePayloadBuf {
+				t.updatePayloadBuf = payload
+			}
 			t.db.RecordCommandWALDecision(counters)
+		}
+	} else if reusePayloadBuf {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
+		if err == nil {
+			t.updatePayloadBuf = payload
+			if len(payload) >= 4096 {
+				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
+				t.hasPrecomputedPayloadCRC = true
+			}
 		}
 	} else {
 		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
+	}
+	if useInlineDocs {
+		clear(docs)
 	}
 	if err != nil {
 		return err

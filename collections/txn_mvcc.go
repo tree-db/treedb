@@ -1935,13 +1935,14 @@ const (
 )
 
 type txnStagedWrite struct {
-	op            txnStagedOp
-	changeOp      ChangeOperationType
-	docID         []byte
-	document      []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
-	priorDocument []byte
-	rebaseInput   []byte // first rebase callback's actual input bytes (preserved across RefreshSnapshot & chaining)
-	noopRebase    bool   // statement-time rebase net effect equals rebaseInput; retained for commit validation
+	op               txnStagedOp
+	changeOp         ChangeOperationType
+	docID            []byte
+	document         []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+	priorDocument    []byte
+	rebaseInput      []byte // first rebase callback's actual input bytes (preserved across RefreshSnapshot & chaining)
+	noopRebase       bool   // statement-time rebase net effect equals rebaseInput; retained for commit validation
+	readOnlyCallback bool   // rebase callback guarantees it never mutates input and returns an owned slice
 }
 
 func cloneTxnDocumentBytes(doc []byte) []byte {
@@ -3939,7 +3940,14 @@ func (tx *Transaction) stageReadCommittedRebase(
 	if !hasPrev {
 		tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
 	}
-	w := txnStagedWrite{op: txnOpPut, changeOp: ChangeOpUpdate, docID: ownedID, priorDocument: priorDoc, rebaseInput: priorDoc}
+	w := txnStagedWrite{
+		op:               txnOpPut,
+		changeOp:         ChangeOpUpdate,
+		docID:            ownedID,
+		priorDocument:    priorDoc,
+		rebaseInput:      priorDoc,
+		readOnlyCallback: readOnlyCallback,
+	}
 	if chg {
 		w.document = stageNewDoc()
 	} else {
@@ -3947,6 +3955,7 @@ func (tx *Transaction) stageReadCommittedRebase(
 	}
 	nextRebase := rebase
 	if chainRebase {
+		w.readOnlyCallback = prevWrite.readOnlyCallback && readOnlyCallback
 		if prevWrite.rebaseInput != nil {
 			w.rebaseInput = prevWrite.rebaseInput
 		}
@@ -3995,6 +4004,322 @@ func (tx *Transaction) stageReadCommittedRebase(
 		c.staged.Add(1)
 	}
 	return true, chg, nil
+}
+
+// StageReadCommittedRebaseBatchReadOnly validates and stages read-committed
+// rebase operations for multiple document IDs in collectionName under a single
+// transaction lock acquisition, matching sequential StageReadCommittedRebaseReadOnly
+// semantics. Callers MUST guarantee that rebase and every callback returned by
+// buildCommitRebase never mutate their input document bytes and return either a
+// newly allocated owned document slice or nil when unchanged.
+func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
+	collectionName string,
+	ids [][]byte,
+	rebase func(idx int, current []byte) ([]byte, bool, error),
+	buildCommitRebase func(idx int) TxnReadCommittedRebaseFunc,
+) (matched int, err error) {
+	if tx == nil {
+		return 0, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return 0, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return 0, ErrTxnReadOnly
+	}
+	if rebase == nil {
+		return 0, errors.New("collections: update callback is nil")
+	}
+	if buildCommitRebase == nil {
+		return 0, errors.New("collections: commit rebase callback builder is nil")
+	}
+	if tx.opts.Isolation != IsolationReadCommitted {
+		return 0, ErrTxnRebaseUnsupported
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	remainingIDBytes := 0
+	for _, id := range ids {
+		if len(id) == 0 {
+			return 0, errors.New("collections: document id cannot be empty")
+		}
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			remainingIDBytes += len(id)
+		}
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return 0, err
+	}
+	trackReads := tx.shouldTrackReadsLocked()
+	colOrdinary := st.stagedCreated || st.stagedDropped || st.schemaAltered
+
+	var (
+		readScratch  []byte
+		idChunk      []byte
+		idOff        int
+		inputChunk   []byte
+		inputOff     int
+		mapsEnsured  bool
+		stagedRebase uint64
+	)
+	defer func() {
+		if len(st.writes) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedWrites
+		}
+		if len(st.rebases) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedRebases
+		}
+		if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedSnapBaseline
+		}
+		if stagedRebase > 0 {
+			tx.rebaseSetSeq++
+			if c := getTxnRebaseCounters(tx.manager); c != nil {
+				c.staged.Add(stagedRebase)
+			}
+		}
+	}()
+
+	allocOwnedID := func(id []byte) []byte {
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(idChunk)-idOff < len(id) {
+				chunkSize := remainingIDBytes + len(id)
+				if chunkSize > txnInsertBatchDocChunkBytes {
+					chunkSize = txnInsertBatchDocChunkBytes
+				}
+				if chunkSize < len(id) {
+					chunkSize = len(id)
+				}
+				idChunk = make([]byte, chunkSize)
+				idOff = 0
+			}
+			end := idOff + len(id)
+			copy(idChunk[idOff:end], id)
+			owned := idChunk[idOff:end:end]
+			idOff = end
+			return owned
+		}
+		return append([]byte(nil), id...)
+	}
+
+	copyIntoInputSlab := func(src []byte, remainingRows int) []byte {
+		if len(src) == 0 {
+			return []byte{}
+		}
+		if len(src) <= txnInsertBatchDocSlabMaxDocSize {
+			if len(inputChunk)-inputOff < len(src) {
+				chunkSize := txnInsertBatchDocChunkBytes
+				if remainingRows > 0 && remainingRows <= txnInsertBatchDocChunkBytes/len(src) {
+					est := len(src) * remainingRows
+					if est < chunkSize {
+						chunkSize = est
+					}
+				}
+				if chunkSize < len(src) {
+					chunkSize = len(src)
+				}
+				inputChunk = make([]byte, chunkSize)
+				inputOff = 0
+			}
+			end := inputOff + len(src)
+			copy(inputChunk[inputOff:end], src)
+			owned := inputChunk[inputOff:end:end]
+			inputOff = end
+			return owned
+		}
+		return cloneTxnDocumentBytes(src)
+	}
+
+	for i, id := range ids {
+		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+			remainingIDBytes -= len(id)
+		}
+		if trackReads {
+			tx.recordReadLocked(st, id)
+		}
+		var (
+			current     []byte
+			prevWrite   txnStagedWrite
+			hasPrev     bool
+			prevRebase  TxnReadCommittedRebaseFunc
+			chainRebase bool
+		)
+		lookupKey := unsafeStringFromBytes(id)
+		ordinary := colOrdinary
+		if st.writes != nil {
+			if prevWrite, hasPrev = st.writes[lookupKey]; hasPrev {
+				if prevWrite.op == txnOpDelete {
+					continue
+				}
+				current = prevWrite.document
+				if current == nil {
+					current = []byte{}
+				}
+				if !ordinary {
+					prevRebase, chainRebase = st.rebases[lookupKey]
+					if !chainRebase {
+						ordinary = true
+					}
+				}
+			}
+		}
+		if !hasPrev {
+			doc, found, readErr := tx.readFromViewLocked(st, id, readScratch[:0])
+			if readErr != nil {
+				return matched, readErr
+			}
+			if cap(doc) <= txnInsertBatchDocChunkBytes {
+				readScratch = doc[:0]
+			}
+			if !found {
+				continue
+			}
+			current = doc
+		}
+		newDoc, chg, cbErr := rebase(i, current)
+		if cbErr != nil {
+			return matched + 1, cbErr
+		}
+		matched++
+
+		stageNewDoc := func() []byte {
+			if len(newDoc) == 0 {
+				return []byte{}
+			}
+			if byteSlicesAlias(newDoc, current) || (hasPrev && byteSlicesAlias(newDoc, prevWrite.rebaseInput)) {
+				return cloneTxnDocumentBytes(newDoc)
+			}
+			return newDoc
+		}
+
+		if ordinary {
+			if !chg {
+				continue
+			}
+			if !mapsEnsured {
+				hint := tx.stagedWriteHintLocked(st.name, len(ids)-i)
+				st.ensureWritesMap(hint)
+				if !st.stagedCreated && !st.stagedDropped {
+					st.ensureSnapBaselineMap(hint)
+				}
+				mapsEnsured = true
+			}
+			var ownedID []byte
+			if hasPrev && len(prevWrite.docID) > 0 {
+				ownedID = prevWrite.docID
+			} else {
+				ownedID = allocOwnedID(id)
+			}
+			docKey := unsafeStringFromBytes(ownedID)
+			var priorDoc []byte
+			if hasPrev {
+				priorDoc = current
+				if err := tx.captureSnapshotBaselineWithKeyCapLocked(st, ownedID, docKey, tx.stagedWriteHintLocked(st.name, len(ids)-i)); err != nil {
+					return matched, err
+				}
+			} else {
+				priorDoc = copyIntoInputSlab(current, len(ids)-i)
+				tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+			}
+			tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
+				op:            txnOpPut,
+				changeOp:      ChangeOpUpdate,
+				docID:         ownedID,
+				document:      stageNewDoc(),
+				priorDocument: priorDoc,
+			})
+			continue
+		}
+
+		commitRebase := buildCommitRebase(i)
+		if commitRebase == nil {
+			return matched, errors.New("collections: update callback is nil")
+		}
+		if !mapsEnsured {
+			hint := tx.stagedWriteHintLocked(st.name, len(ids)-i)
+			st.ensureWritesMap(hint)
+			st.ensureRebasesMap(hint)
+			if !st.stagedCreated && !st.stagedDropped {
+				st.ensureSnapBaselineMap(hint)
+			}
+			mapsEnsured = true
+		}
+		var ownedID []byte
+		if hasPrev && len(prevWrite.docID) > 0 {
+			ownedID = prevWrite.docID
+		} else {
+			ownedID = allocOwnedID(id)
+		}
+		docKey := unsafeStringFromBytes(ownedID)
+
+		var priorDoc []byte
+		if hasPrev {
+			priorDoc = current
+		} else {
+			priorDoc = copyIntoInputSlab(current, len(ids)-i)
+			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
+		}
+
+		w := txnStagedWrite{
+			op:               txnOpPut,
+			changeOp:         ChangeOpUpdate,
+			docID:            ownedID,
+			priorDocument:    priorDoc,
+			rebaseInput:      priorDoc,
+			readOnlyCallback: true,
+		}
+		if chg {
+			w.document = stageNewDoc()
+		} else {
+			w.document = priorDoc
+		}
+		nextRebase := commitRebase
+		if chainRebase {
+			w.readOnlyCallback = prevWrite.readOnlyCallback
+			if prevWrite.rebaseInput != nil {
+				w.rebaseInput = prevWrite.rebaseInput
+			}
+			w.noopRebase = bytes.Equal(w.document, w.rebaseInput)
+			if len(prevWrite.priorDocument) > 0 {
+				w.priorDocument = prevWrite.priorDocument
+			}
+			prevFn := prevRebase
+			curFn := commitRebase
+			nextRebase = func(live []byte) ([]byte, bool, error) {
+				mid, chg1, err1 := prevFn(live)
+				if err1 != nil {
+					return nil, false, err1
+				}
+				base := live
+				if chg1 {
+					base = mid
+				}
+				final, chg2, err2 := curFn(base)
+				if err2 != nil {
+					return nil, false, err2
+				}
+				if !chg1 && !chg2 {
+					return nil, false, nil
+				}
+				if !chg2 {
+					final = base
+				}
+				return final, !bytes.Equal(final, live), nil
+			}
+		} else {
+			w.noopRebase = !chg
+		}
+		st.writes[docKey] = w
+		st.rebases[docKey] = nextRebase
+		st.hasWrites = true
+		tx.deleteLockedReadCacheLocked(st, docKey)
+		stagedRebase++
+	}
+	return matched, nil
 }
 
 // Delete stages a tombstone for document id in collectionName. Returns
@@ -5270,17 +5595,37 @@ func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKe
 		}
 		return out, false, ErrTxnConflict
 	}
-	if keepOldDoc {
-		out.oldDoc = cloneTxnDocumentBytes(liveDoc)
-	}
-	if w := st.writes[docKey]; w.rebaseInput != nil && bytes.Equal(w.rebaseInput, liveDoc) {
+	w := st.writes[docKey]
+	if w.rebaseInput != nil && bytes.Equal(w.rebaseInput, liveDoc) {
 		out.doc = w.document
 		out.changed = !w.noopRebase
+		if keepOldDoc && (out.changed || !w.readOnlyCallback) {
+			out.oldDoc = cloneTxnDocumentBytes(liveDoc)
+		}
 		return out, true, nil
 	}
-	var oldCopy []byte
-	if !keepOldDoc {
-		oldCopy = cloneTxnDocumentBytes(liveDoc)
+	if w.readOnlyCallback {
+		newDoc, chg, cbErr := rebaseFn(liveDoc)
+		if cbErr != nil {
+			if !validateOnly {
+				tx.addRebaseRejected()
+			}
+			return out, false, cbErr
+		}
+		out.changed = chg
+		if chg {
+			if len(newDoc) == 0 {
+				out.doc = []byte{}
+			} else if byteSlicesAlias(newDoc, liveDoc) {
+				out.doc = cloneTxnDocumentBytes(newDoc)
+			} else {
+				out.doc = newDoc
+			}
+		}
+		if keepOldDoc || chg {
+			out.oldDoc = cloneTxnDocumentBytes(liveDoc)
+		}
+		return out, false, nil
 	}
 	newDoc, chg, cbErr := rebaseFn(cloneTxnDocumentBytes(liveDoc))
 	if cbErr != nil {
@@ -5292,9 +5637,9 @@ func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKe
 	out.changed = chg
 	if chg {
 		out.doc = cloneTxnDocumentBytes(newDoc)
-		if !keepOldDoc {
-			out.oldDoc = oldCopy
-		}
+	}
+	if keepOldDoc || chg {
+		out.oldDoc = cloneTxnDocumentBytes(liveDoc)
 	}
 	return out, false, nil
 }
@@ -6776,16 +7121,23 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 				}
 			}
 		}
+		var (
+			liveDocBuf []byte
+			docIDBuf   []byte
+		)
 		for _, colName := range colNames {
 			st := tx.collections[colName]
 			for docKey := range st.reads {
-				liveDoc, err := ntx.GetFrom(colName, []byte(docKey))
+				docIDBuf = append(docIDBuf[:0], docKey...)
+				liveDoc, err := ntx.GetFromInto(colName, docIDBuf, liveDocBuf[:0])
 				if err != nil {
 					if errors.Is(err, tree.ErrKeyNotFound) {
 						liveDoc = nil
 					} else {
 						return err
 					}
+				} else if cap(liveDoc) > cap(liveDocBuf) {
+					liveDocBuf = liveDoc
 				}
 				b := st.snapBaseline[docKey]
 				if b.existed != (liveDoc != nil) || (b.existed && !bytes.Equal(b.doc, liveDoc)) {
@@ -7232,6 +7584,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		attemptRebaseUpdates map[txnKeyID]txnRebaseOutcome
 		fastPathCount        uint64
 		rebasedCount         uint64
+		liveDocBuf           []byte
+		docIDBuf             []byte
 	)
 	tx.noopRebaseKeys = nil
 	for colName, st := range tx.collections {
@@ -7258,14 +7612,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		checkKey := func(docKey string, docID []byte, allowRebase bool) error {
 			if len(docID) == 0 {
-				docID = []byte(docKey)
+				docIDBuf = append(docIDBuf[:0], docKey...)
+				docID = docIDBuf
 			}
 			var liveDoc []byte
 			var liveErr error
 			if bound {
-				liveDoc, liveErr = ntx.GetFrom(colName, docID)
+				liveDoc, liveErr = ntx.GetFromInto(colName, docID, liveDocBuf[:0])
 			} else {
-				liveDoc, liveErr = roLiveRead.Get(docID)
+				var found bool
+				liveDoc, _, found, liveErr = roLiveRead.getIntoWithFormat(docID, liveDocBuf[:0])
+				if liveErr == nil {
+					if !found {
+						liveDoc = nil
+					} else if liveDoc == nil {
+						liveDoc = []byte{}
+					}
+				}
 			}
 			if liveErr != nil {
 				if errors.Is(liveErr, tree.ErrKeyNotFound) {
@@ -7273,6 +7636,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				} else {
 					return liveErr
 				}
+			} else if cap(liveDoc) > cap(liveDocBuf) {
+				liveDocBuf = liveDoc
 			}
 			b := st.snapBaseline[docKey]
 			snapExists := b.existed

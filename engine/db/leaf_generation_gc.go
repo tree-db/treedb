@@ -195,11 +195,11 @@ func (db *DB) leafGenerationGCWithOwnerAndTryLock(ctx context.Context, opts Leaf
 	defer db.maintenanceMu.Unlock()
 
 	outcome, err := db.leafGenerationGCWithOutcome(ctx, opts, false)
-	if err != nil || opts.DryRun || !opts.ConvergeFallback || (db.nativeSemanticActive.Load() && owner != db.privateCOWOwner) {
+	if err != nil || opts.DryRun || (db.nativeSemanticActive.Load() && owner != db.privateCOWOwner) {
 		return outcome.stats, err
 	}
 	stats := outcome.stats
-	if outcome.retiringRecoverableOnly && !db.closing.Load() {
+	if opts.ConvergeFallback && outcome.retiringRecoverableOnly && !db.closing.Load() {
 		// Unpinned dead generations were retained solely because the alternate
 		// durable root slot still points to a pre-pack / older root. Converge
 		// both durable slots to the current root while holding maintenanceMu
@@ -219,7 +219,7 @@ func (db *DB) leafGenerationGCWithOwnerAndTryLock(ctx context.Context, opts Leaf
 		}
 	}
 	if outcome.hasUnprunedDeleted && !db.closing.Load() {
-		refreshed, err := db.refreshDurableRootSlotsForDeletedOuterLeafFiles(owner)
+		refreshed, err := db.refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(owner, opts.ConvergeFallback)
 		if err != nil {
 			return stats, err
 		}

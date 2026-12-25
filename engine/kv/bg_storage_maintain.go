@@ -312,7 +312,7 @@ func (w *bgStorageMaintainWorker) planCore(ctx context.Context, db *DB, opts Com
 	return db.CompactStoragePlan(ctx, opts)
 }
 
-func (w *bgStorageMaintainWorker) compactCore(ctx context.Context, db *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+func (w *bgStorageMaintainWorker) compactCore(ctx context.Context, db *DB, opts CompactStorageOptions, autonomous bool) (CompactStorageStats, error) {
 	if w != nil {
 		w.stateMu.Lock()
 		fn := w.compactCoreFn
@@ -321,7 +321,7 @@ func (w *bgStorageMaintainWorker) compactCore(ctx context.Context, db *DB, opts 
 			return fn(ctx, db, opts)
 		}
 	}
-	return db.CompactStorage(ctx, opts)
+	return db.compactStorage(ctx, opts, autonomous)
 }
 
 // Start launches the adaptive bloat-driven background storage compaction loop.
@@ -1501,11 +1501,27 @@ func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *
 		} else {
 			w.leafSettleAfter = time.Time{}
 			w.hasLeafSettlePending.Store(false)
-			coreStats, err = w.compactCore(runCtx, db, coreOpts)
+			coreStats, err = w.compactCore(runCtx, db, coreOpts, autonomous)
 		}
 		if err != nil {
 			partialCoreWork := compactStorageDidWork(coreStats)
 			anyWork := hookDidWork || partialCoreWork
+			if autonomous && errors.Is(err, errCompactStorageDeferredVectorBuildActive) {
+				w.deferredVectorBuildDeferred.Store(true)
+				if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+					w.Kick()
+				}
+				db.bgVac.deferredVectorBuildDebt.Store(true)
+				db.bgVac.deferredVectorBuildSkips.Add(1)
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+				if anyWork {
+					w.compactions.Add(1)
+					w.lastCompactUnix.Store(now.Unix())
+				}
+				w.lastErr.Store("")
+				return anyWork, nil
+			}
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
 			if anyWork {
@@ -1783,7 +1799,7 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 	w.inMaintenance.Store(true)
 	w.leafSettleAfter = time.Time{}
 	w.hasLeafSettlePending.Store(false)
-	coreStats, err := w.compactCore(ctx, db, autonomousCompactStorageOptions(CompactStorageFull))
+	coreStats, err := w.compactCore(ctx, db, autonomousCompactStorageOptions(CompactStorageFull), true)
 	w.inMaintenance.Store(false)
 
 	w.runs.Add(1)
@@ -1791,6 +1807,16 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 	afterFgBytes := w.foregroundWriteBytes.Load()
 
 	if err != nil {
+		if errors.Is(err, errCompactStorageDeferredVectorBuildActive) {
+			w.deferredVectorBuildDeferred.Store(true)
+			if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+				w.Kick()
+			}
+			db.bgVac.deferredVectorBuildDebt.Store(true)
+			db.bgVac.deferredVectorBuildSkips.Add(1)
+			w.lastErr.Store("")
+			return false, nil
+		}
 		w.stateMu.Lock()
 		w.backlogDeferCount = 0
 		w.backlogDeferSince = time.Time{}

@@ -382,3 +382,65 @@ func TestLeafGenerationPackAndGC_ReclaimsSourcesWithoutManualFallbackRefresh(t *
 		t.Fatalf("pack-0900=%q err=%v", got900, err)
 	}
 }
+
+func TestLeafGenerationGC_OrdinaryGCReclaimsDeletedGenerationWithConservativePinsAfterFallbackRefresh(t *testing.T) {
+	d, leafLog, dir := openCommandWALLeafGCTestDB(t)
+
+	writeLeafGenerationKeys(t, d, "k", 64, 'a')
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen1: %v", err)
+	}
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen1: %v", err)
+	}
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, d, "k", 64, 'b')
+	path2, _ := currentLeafSegmentOrFatal(t, leafLog)
+
+	// Before fallback refresh, ordinary GC (ConvergeFallback: false) must preserve
+	// the older fallback root and keep gen1 retiring.
+	beforeStats, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
+	if err != nil {
+		t.Fatalf("ordinary LeafGenerationGC before fallback refresh: %v", err)
+	}
+	if beforeStats.GenerationsRetiring != 1 || beforeStats.GenerationsDeleted != 0 {
+		t.Fatalf("ordinary GC before fallback refresh=%+v want retiring=1 deleted=0", beforeStats)
+	}
+	if _, err := os.Stat(path1); err != nil {
+		t.Fatalf("ordinary GC removed fallback-protected gen1: %v", err)
+	}
+
+	// Converge the fallback slot via RefreshCommandWALCheckpointFallback. Even if
+	// both durable slots still hold conservative outerLeafDependencyReuse pins for
+	// gen1, ordinary LeafGenerationGC (ConvergeFallback: false) must drop those
+	// stale pins and reclaim the already-deleted generation.
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen2: %v", err)
+	}
+	afterStats, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
+	if err != nil {
+		t.Fatalf("ordinary LeafGenerationGC after fallback refresh: %v", err)
+	}
+	if afterStats.GenerationsDeleted != 1 || afterStats.FilesDeleted != 1 || afterStats.BytesDeleted <= 0 {
+		t.Fatalf("ordinary GC after fallback refresh did not reclaim dead gen1: %+v", afterStats)
+	}
+	if err := waitForPathRemoval(path1, 5*time.Second); err != nil {
+		t.Fatalf("waitForPathRemoval(%s): %v", path1, err)
+	}
+	if _, err := os.Stat(path2); err != nil {
+		t.Fatalf("live leaf segment removed: %v", err)
+	}
+	manifest := loadLeafGenerationManifestOrFatal(t, dir)
+	for _, gen := range manifest.Generations {
+		for _, fid := range gen.FileIDs {
+			if fid == rawFileID1 {
+				t.Fatalf("deleted generation file %d still in manifest: %+v", rawFileID1, gen)
+			}
+		}
+	}
+}

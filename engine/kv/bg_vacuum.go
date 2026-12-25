@@ -673,9 +673,9 @@ func (db *DB) releaseDeferredVectorBuildMaintenance(cachedServiced, bgStorageSer
 		db.cached.EndDeferredVectorBuildMaintenance(cachedServiced)
 	}
 	wasDeferred := db.bgStorageMaintain.deferredVectorBuildDeferred.Swap(false)
-	if db.bgStorageMaintain.Enabled() {
+	if db.bgStorageMaintain.Enabled() && wasDeferred {
 		db.bgStorageMaintain.wakeFromCleanLatch()
-		if wasDeferred || !bgStorageServiced {
+		if !bgStorageServiced {
 			db.bgStorageMaintain.Kick()
 		}
 	}

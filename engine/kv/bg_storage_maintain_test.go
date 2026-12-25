@@ -2706,3 +2706,132 @@ func TestDeferredVectorBuildMaintenance_FinalizeKicksExternalStorageMaintainWith
 		t.Fatalf("expected expired deferred vector-build epoch release to wake & compact (compactCalls=2), got %d", compactCalls.Load())
 	}
 }
+
+func TestDeferredVectorBuildMaintenance_NoSpuriousKickOnIdleEndOrManualMaintenance(t *testing.T) {
+	db, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundCheckpointInterval:        -1,
+		BackgroundCheckpointIdleDuration:    -1,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+		ResolvedProfile:                     treedbdb.ProfileNoWALFast,
+		Durability:                          DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	var planCalls atomic.Int32
+	w.stateMu.Lock()
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	db.KickBackgroundStorageCompaction()
+	e3WaitParkedClean(t, w)
+	runsBefore := w.runs.Load()
+	plansBefore := planCalls.Load()
+
+	// Manual maintenance paths (CompactIndex, ValueLogGC) call endDeferredVectorBuild()
+	// and must not spuriously kick bgStorageMaintainWorker when no deferred work occurred.
+	if err := db.CompactIndex(); err != nil {
+		t.Fatalf("CompactIndex: %v", err)
+	}
+	if _, err := db.ValueLogGC(context.Background(), ValueLogGCOptions{Mode: ValueLogGCModeStrict}); err != nil {
+		t.Fatalf("ValueLogGC: %v", err)
+	}
+
+	// Ending a deferred vector-build epoch with zero deferred maintenance work
+	// must also not spuriously kick bgStorageMaintainWorker.
+	ctrl := db.DeferredVectorBuildMaintenance().Scoped()
+	resID := ctrl.AdmitInsert(context.Background(), "docs", 1)
+	if resID == 0 || !ctrl.CommitInsert(resID) {
+		t.Fatal("failed to start deferred vector-build epoch")
+	}
+	ctrl.End()
+
+	time.Sleep(100 * time.Millisecond)
+	if got := w.runs.Load(); got != runsBefore {
+		t.Fatalf("spurious bgStorageMaintain runs after CompactIndex/ValueLogGC/End: got=%d want=%d", got, runsBefore)
+	}
+	if got := planCalls.Load(); got != plansBefore {
+		t.Fatalf("spurious bgStorageMaintain plans after CompactIndex/ValueLogGC/End: got=%d want=%d", got, plansBefore)
+	}
+}
+
+func TestBgStorageMaintain_AutonomousCompactStorageRespectsActiveDeferredVectorBuild(t *testing.T) {
+	db, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundCheckpointInterval:        -1,
+		BackgroundCheckpointIdleDuration:    -1,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	ctrl := db.DeferredVectorBuildMaintenance().Scoped()
+	var activatedDuringPlan atomic.Bool
+	w.stateMu.Lock()
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		if activatedDuringPlan.CompareAndSwap(false, true) {
+			// Simulate a foreground deferred vector-build epoch starting after
+			// runOnceUnderLocks's entry check and before compactCore runs.
+			resID := ctrl.AdmitInsert(context.Background(), "docs", 1)
+			if resID == 0 || !ctrl.CommitInsert(resID) {
+				return CompactStorageStats{}, errors.New("failed to start deferred epoch during plan")
+			}
+		}
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 256 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogGCSegments: 2,
+				ValueLogGCBytes:    128 << 20,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	acted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("runOnceMode: %v", err)
+	}
+	if acted {
+		t.Fatal("expected autonomous pass to defer while deferred vector-build epoch is active")
+	}
+	if got := db.Stats()["treedb.bg_vacuum.deferred_vector_build.active"]; got != "true" {
+		t.Fatalf("autonomous compactStorage cleared active deferred vector-build epoch: active=%q", got)
+	}
+	if !w.deferredVectorBuildDeferred.Load() {
+		t.Fatal("expected deferredVectorBuildDeferred=true after autonomous compactStorage deferred")
+	}
+	if got := db.bgVac.deferredVectorBuildSkips.Load(); got == 0 {
+		t.Fatalf("expected deferredVectorBuildSkips > 0, got %d", got)
+	}
+
+	// Ending the epoch after deferral must clear active state and kick the worker.
+	runsBeforeEnd := w.runs.Load()
+	w.stateMu.Lock()
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+	ctrl.End()
+	if got := db.Stats()["treedb.bg_vacuum.deferred_vector_build.active"]; got != "false" {
+		t.Fatalf("expected deferred vector-build inactive after End, got %q", got)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && w.runs.Load() <= runsBeforeEnd {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w.runs.Load() <= runsBeforeEnd {
+		t.Fatalf("expected End() after deferral to kick bgStorageMaintainWorker: runs=%d before=%d", w.runs.Load(), runsBeforeEnd)
+	}
+}

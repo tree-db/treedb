@@ -764,8 +764,14 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 // and recoverable roots (State == deleted). Each refresh is a same-root,
 // same-LSN metadata publication using an exact dependency scan so both durable
 // slots drop those dead leaf identity pins safely on disk before GC unlinks
-// the files.
+// the files. When allowConvergeFallback is false, refresh only proceeds when
+// both durable root slots are already converged onto the current visible root
+// so ordinary GC never overwrites a distinct older fallback slot.
 func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transactionowner.Owner) (bool, error) {
+	return db.refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(owner, true)
+}
+
+func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(owner *transactionowner.Owner, allowConvergeFallback bool) (bool, error) {
 	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
 		return false, nil
 	}
@@ -841,10 +847,23 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 			})
 		}
 		db.durablePublishMu.Lock()
-		checkSet(db.durableRoot.slotResources[0])
-		checkSet(db.durableRoot.slotResources[1])
+		canRefreshSlots := allowConvergeFallback
+		if !canRefreshSlots && db.durableRoot.slot <= 1 {
+			selected := db.durableRoot.slotRecord[db.durableRoot.slot]
+			fallback := db.durableRoot.slotRecord[db.durableRoot.slot^1]
+			canRefreshSlots = selected.CommitSeq > 0 &&
+				selected.CommitSeq == visible.CommitSeq &&
+				selected.AppliedCommandLSN == visible.AppliedCommandLSN &&
+				(fallback.CommitSeq == 0 ||
+					(fallback.AppliedCommandLSN == selected.AppliedCommandLSN &&
+						db.commandWALCheckpointRootsEqualLocked(selected, fallback)))
+		}
+		if canRefreshSlots {
+			checkSet(db.durableRoot.slotResources[0])
+			checkSet(db.durableRoot.slotResources[1])
+		}
 		db.durablePublishMu.Unlock()
-		if !needsRefresh && runtime != nil {
+		if canRefreshSlots && !needsRefresh && runtime != nil {
 			runtime.mu.Lock()
 			if runtime.poison == nil {
 				checkSet(runtime.visibleResources)

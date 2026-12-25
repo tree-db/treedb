@@ -1012,7 +1012,12 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions, sta
 		if err != nil {
 			return stats, err
 		}
-		recoverableReferenced, err := db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+		var recoverableReferenced map[uint32]struct{}
+		if observedOnly {
+			recoverableReferenced, err = db.referencedValueLogSegmentsForObservedGC(ctx, recoverableRoots)
+		} else {
+			recoverableReferenced, err = db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+		}
 		if err != nil {
 			return stats, err
 		}

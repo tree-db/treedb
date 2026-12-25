@@ -133,6 +133,7 @@ type leafGenerationLedgerStep struct {
 	leafPtrsExact                bool
 	leafPtrsMultiRoot            bool
 	leafPtrsOrderedGroupVerified bool
+	leafPtrsPackVerified         bool
 	leafRawIndexID               uint64
 	leafRawInput                 uint64
 	leafRawOutput                uint64
@@ -996,7 +997,12 @@ func (l *leafGenerationLedger) preResolveStepOffLock(
 		step.leafRawOutput == step.newUserRootID
 	verifiedOrderedGroupOK := step.leafPtrsOrderedGroupVerified &&
 		step.newUserRootID == step.oldUserRootID
-	if !singleUserRootOK && !verifiedOrderedGroupOK {
+	verifiedPackOK := step.leafPtrsPackVerified &&
+		step.leafRawIndexID != 0 &&
+		(step.indexID == 0 || step.leafRawIndexID == step.indexID) &&
+		step.leafRawInput == step.oldUserRootID &&
+		step.leafRawOutput == step.newUserRootID
+	if !singleUserRootOK && !verifiedOrderedGroupOK && !verifiedPackOK {
 		return out
 	}
 	out.resolved = true
@@ -1225,6 +1231,7 @@ func (db *DB) recordLeafGenerationLedgerCommitLocked(
 			step.leafPtrsExact = true
 			step.leafPtrsMultiRoot = delta.leafPtrsMultiRoot
 			step.leafPtrsOrderedGroupVerified = delta.leafPtrsOrderedGroupVerified
+			step.leafPtrsPackVerified = delta.leafPtrsPackVerified
 			step.leafRawIndexID = delta.leafRawIndexID
 			step.leafRawInput = delta.leafRawInput
 			step.leafRawOutput = delta.leafRawOutput
@@ -1357,7 +1364,10 @@ func (l *leafGenerationLedger) applyResolvedStepLocked(rs leafGenerationResolved
 		step.leafRawOutput == step.newUserRootID
 	verifiedOrderedGroupOK := step.leafPtrsOrderedGroupVerified &&
 		step.newUserRootID == step.oldUserRootID
-	if !singleUserRootOK && !verifiedOrderedGroupOK {
+	verifiedPackOK := step.leafPtrsPackVerified &&
+		step.leafRawInput == step.oldUserRootID &&
+		step.leafRawOutput == step.newUserRootID
+	if !singleUserRootOK && !verifiedOrderedGroupOK && !verifiedPackOK {
 		l.resetInvalidLocked()
 		return
 	}
@@ -1633,6 +1643,7 @@ func (db *DB) advanceLeafGenerationLedgerAfterCommit(post finalizeCommitPost) {
 		step.leafPtrsExact = true
 		step.leafPtrsMultiRoot = post.vlogRefDelta.leafPtrsMultiRoot
 		step.leafPtrsOrderedGroupVerified = post.vlogRefDelta.leafPtrsOrderedGroupVerified
+		step.leafPtrsPackVerified = post.vlogRefDelta.leafPtrsPackVerified
 		step.leafRawIndexID = post.vlogRefDelta.leafRawIndexID
 		step.leafRawInput = post.vlogRefDelta.leafRawInput
 		step.leafRawOutput = post.vlogRefDelta.leafRawOutput

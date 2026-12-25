@@ -249,11 +249,22 @@ const (
 	ownedMapSmallBatchMax       = 8
 )
 
+type ownedMapSingleEntrySlab[K ordered, V any] struct {
+	alloc  ownedMapAllocation
+	out    OwnedMap[K, V]
+	owned  mapOwnedLeafNode[K, V]
+	inline [1]mapPair[K, V]
+}
+
 type ownedMapSingleLeafSlab[K ordered, V any] struct {
 	alloc  ownedMapAllocation
 	out    OwnedMap[K, V]
 	owned  mapOwnedLeafNode[K, V]
 	inline [ownedMapSingleLeafInlineCap]mapPair[K, V]
+}
+
+func ownedMapSingleEntryCharge[K ordered, V any]() uint64 {
+	return uint64(unsafe.Sizeof(ownedMapSingleEntrySlab[K, V]{})) + 256
 }
 
 func ownedMapSingleLeafCharge[K ordered, V any](newLen int) (uint64, error) {
@@ -290,6 +301,48 @@ func (m *OwnedMap[K, V]) SetSingle(key K, value V, lifetime OwnedValueLifetime[V
 			newLen := len(src)
 			if !found {
 				newLen++
+			}
+			if newLen == 1 {
+				charge := ownedMapSingleEntryCharge[K, V]()
+				lease, err := admit(charge)
+				if err != nil {
+					return nil, err
+				}
+				// Co-allocate allocation header, OwnedMap, single leaf node,
+				// and 1-entry inline pair into a compact slab for len==1 maps
+				// (such as single-domain native collection maps).
+				slab := &ownedMapSingleEntrySlab[K, V]{}
+				alloc := &slab.alloc
+				alloc.refund.Init(lease)
+				alloc.refs.Store(2) // 1 for OwnedMap header + 1 for the single mapOwnedLeafNode
+				out := &slab.out
+				out.allocation = alloc
+				out.lifetime = lifetime
+				out.refs.Store(1)
+				owned := &slab.owned
+				owned.ownership.refs.Store(1)
+				owned.ownership.allocation = alloc
+				owned.ownership.lifetime = lifetime
+
+				items := slab.inline[:1:1]
+				items[0] = mapPair[K, V]{key: key, value: value}
+				lifetime.Retain(value)
+
+				iso := newIsoID()
+				owned.node = mapNode[K, V]{
+					ownership: &owned.ownership,
+					isoid:     iso,
+					count:     1,
+					items:     items,
+				}
+				out.tree = m.tree
+				out.tree.isoid = iso
+				out.tree.root = &owned.node
+				out.tree.count = 1
+				out.tree.sealed = true
+				out.tree.ownedNodes = true
+				out.tree.allocationCharge = 0
+				return out, nil
 			}
 			charge, err := ownedMapSingleLeafCharge[K, V](newLen)
 			if err != nil {
